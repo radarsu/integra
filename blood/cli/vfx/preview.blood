@@ -1,0 +1,230 @@
+/// `vfx preview`: one effect on the stage at each quality asked for: a contact sheet and a film per quality, the
+/// qualities side by side, and `report.json` (what it costs, what it looks like, what is wrong with it).
+namespace ig.cli
+
+/// Draw an effect headlessly over its life, at each quality, over dark and bright: sheets, films, costs, findings.
+///
+/// Every picture is measured against the empty stage. With `--strict`, fails if a warning stands or anything is over
+/// budget.
+@derive(cli.Command)
+priv struct VfxPreviewArgs {
+    /// The effect, by name (`effects/<name>.json` of the library), or an effect file's path.
+    @cli.Command(positional: true)
+    effect: str
+    /// Hold it to the bar: fail if any `warn` finding stands, or anything is over its budget at a quality drawn.
+    strict: bool = false
+    stage: StageArgs
+}
+
+pub fn vfx_preview(mut p: Program, studio: Studio) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+} {
+    p.offer<VfxPreviewArgs>("vfx preview") { a => try a.preview(studio) }
+}
+
+/// What `take` of `subject` at the quality named `preset` looks like (its pictures and series are taken out of it).
+fn Shoot.judged(s: Shoot, subject: Subject, preset: str, mut take: Take) -> LookReport {
+    let (size, duration) = match s.library.get(subject.effect) {
+        .Some(e) => (e.size, e.duration), .None => (0.0f32, 0.0f32),
+    }
+    let until = subject.until.min(duration)
+    let context = LookContext {
+        quality: preset.clone(), size: size * s.plan.stage.scale, moving: s.plan.stage.speed > 0.0
+        until: if until.is_finite() { .Some(until) } else { .None }
+        ends: if subject.lasts.is_finite() { .Some(subject.lasts) } else { .None }, span: s.plan.span
+    }
+    LookReport.new(context, s.thresholds, s.noise, std.mem.take(mut take.pictures), std.mem.take(mut take.series))
+}
+
+/// One effect at one quality as the report says it: what it costs against the budget, what it looks like, what is wrong
+/// with it, and its visual target where it declares one.
+fn quality_section(
+    mut out: ig.vfx.Fields, take: Take, report: LookReport, target: TargetMeasured, quality: ig.vfx.Quality,
+) {
+    let budget = ig.vfx.Budget.of(quality)
+    out.set("peak", take.most.json())
+    out.set("ms", ms_told(take.most, quality))
+    out.set("budget", budget.json())
+    out.set("over", told_texts(take.most.over(budget)))
+    out.set("ages", .List([told([("age", told_finite(c.0)), ("cost", c.1.json())]) for c in take.costs]))
+    out.set("look", report.json())
+    out.set("findings", .List([f.json() for f in report.findings]))
+    if !target.beats.is_empty() { out.set("beats", .List(target.beats.clone())) }
+    if !target.low.is_empty() { out.set("low", .List(target.low.clone())) }
+}
+
+/// How many things are over the budget in a quality's section.
+fn section_over(section: ig.vfx.Json) -> u64 {
+    if section.get("over") is .Some(over) && over.list() is .Some(things) { things.len() } else { 0 }
+}
+
+/// What a report says of a renderer: which layers it draws, and which stand-ins play instead.
+fn Shoot.told_renderer(s: Shoot, mut out: ig.vfx.Fields) {
+    let r = s.output.renderer
+    out.set("quality", told_text(s.quality.name()))
+    out.set("volumes", .Bool(r.volumes))
+    out.set("fog", .Bool(r.fog))
+    out.set("simulated", told_text(s.simulated()))
+}
+
+/// A report as the command answers with it: all of it but every picture's numbers and the frame-by-frame timelines, which
+/// are the file's.
+fn brief_report(value: ig.vfx.Json) -> ig.vfx.Json {
+    match value {
+        .Object(fields) => {
+            let out = ig.vfx.Fields {}
+            for i in 0..fields.len() {
+                let name = fields.name(i).to_owned()
+                if name == "pictures" || name == "timeline" { continue }
+                out.set(name, brief_report(fields.value(i)))
+            }
+            .Object(out)
+        },
+        .List(items) => .List([brief_report(i) for i in items]),
+        _ => value.clone(),
+    }
+}
+
+/// `report` written to `report.json` in `out`; what the command answers.
+fn write_report(report: ig.vfx.Fields, out: str) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let path = std.path.join(out, "report.json")
+    let whole = ig.vfx.Json.Object(report.clone())
+    let text = ig.kernel.json_text(printable(whole)?)
+    write_text(path, std.json.format_pretty(text) ?? text)?
+    let .Object(brief) = brief_report(whole) else { return .Null }
+    brief.set("report", told_text(path))
+    printable(.Object(brief))?
+}
+
+fn make_folder(path: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.make_dir_all(path) catch { why => fail file_failed(path, why) }
+}
+
+/// The labels of a sheet: the ages across, a row of them over each backdrop.
+priv fn age_labels(plan: VfxPlan) -> Vec<str> {
+    let labels: Vec<str> = []
+    for b in plan.backdrops {
+        let over = if plan.backdrops.len() > 1 { " ${b.name()}" } else { "" }
+        for age in plan.ages { labels.push("${fixed(age, 2)} s$over") }
+    }
+    labels
+}
+
+priv fn VfxPreviewArgs.preview(a: VfxPreviewArgs, studio: Studio) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    let start = std.perf.now_ns()
+    let files = EffectFiles.read(a.stage.library.clone() ?? studio.library.clone())?
+    let named = files.effect(a.effect)?
+    let name = named.name.clone()
+    let EffectsNamed { library, ids, .. } = files.named([move named])?
+    // The copies of it its visual target is weighed with.
+    let copies = TargetCopies.add(mut library, ids[0])
+    let layers = files.layers(library)?
+    let cast: Vec<StageBody> = []
+    let plan = VfxPlan.new(library, [name.clone()], a.stage, studio, EVERY_QUALITY, name, mut cast)?
+    let reference: Option<TargetReference> = match library.get(ids[0]) { .Some(e) => TargetReference.of(e, plan.library), .None => .None }
+    // The pictures it must stand beside: those asked for, else its file's `reference` where that is a picture.
+    let references: Vec<Reference> = []
+    for path in a.stage.reference { references.push(Reference.load(path)?) }
+    if references.is_empty() && reference is .Some(r) && r.found && r.picture {
+        references.push(Reference.load(r.path)?)
+    }
+    make_folder(plan.out)?
+    let s = Shoot.open(move library, move layers, move plan)?
+    let subject = s.plan.subjects[0].clone()
+    let ages = s.plan.ages.clone()
+    // A row of the comparison: up to six ages over the first backdrop.
+    let step = std.num.max((ages.len() + 5) / 6, 1)
+    let (side_by_side, side_labels): (Vec<Image>, Vec<str>) = ([], [])
+    let columns = std.num.max(a.stage.cols, 1)
+    let (sections, takes): (Vec<ig.vfx.Fields>, Vec<Take>) = ([], [])
+    let (reports, targets): (Vec<LookReport>, Vec<TargetMeasured>) = ([], [])
+    for preset in s.plan.qualities.clone() {
+        s.set_quality(preset)?
+        let base = std.path.join(s.plan.out, "$name.${preset.name}")
+        let film: Option<(str, u32)> = if a.stage.fps > 0 { .Some(("$base.mp4", a.stage.fps)) } else { .None }
+        let taken = record(mut s, film, a.stage.masks)?
+        let labels = age_labels(s.plan)
+        let said = ig.vfx.Fields {}
+        s.told_renderer(mut said)
+        said.set("decals", .Bool(s.output.renderer.decals))
+        said.set("film", match film { .Some(f) => told_text(f.0), .None => .Null })
+        for k in 0..std.num.min(ages.len(), taken[0].cells.len()) {
+            if k % step != 0 { continue }
+            side_by_side.push(taken[0].cells[k].scaled(0.75, true))
+            side_labels.push("${preset.name} ${fixed(ages[k], 2)} s")
+        }
+        sheet(std.mem.take(mut taken[0].cells), labels, columns, references).save("$base.png")?
+        said.set("sheet", told_text("$base.png"))
+        if a.stage.masks {
+            sheet(std.mem.take(mut taken[0].masks), labels, columns, []).save("$base.masks.png")?
+            said.set("masks", told_text("$base.masks.png"))
+        }
+        let report = s.judged(subject, preset.name, mut taken[0])
+        let target = s.measure_target(subject, copies, preset.name)?
+        for f in target.findings { report.findings.push(f.clone()) }
+        sections.push(said)
+        takes.append_move(move taken)
+        reports.push(report)
+        targets.push(target)
+    }
+    look_drift(mut reports)
+    let compare: ig.vfx.Json = .Null
+    if reports.len() > 1 {
+        let path = std.path.join(s.plan.out, "$name.qualities.png")
+        let across = (side_by_side.len() / reports.len()).to_u32()
+        sheet(side_by_side, side_labels, across, references).save(path)?
+        compare = told_text(path)
+    }
+    let (qualities, over) = (ig.vfx.Fields {}, 0u64)
+    for k in 0..reports.len() {
+        quality_section(mut sections[k], takes[k], reports[k], targets[k], s.plan.qualities[k].quality)
+        let section = ig.vfx.Json.Object(sections[k].clone())
+        over += section_over(section)
+        qualities.set(reports[k].quality, section)
+    }
+    // What the data alone shows, then what the pictures do; and whether that is within the bar.
+    let found = static_findings(s.library, subject.effect)
+    if reference is .Some(r) && !r.found { found.push(missing_reference(r.path, s.plan.library)) }
+    let line = static_line(found)
+    for r in reports { for f in r.findings { found.push(f.clone()) } }
+    let findings = look_merged(found)
+    let (warn, note) = look_counts(findings)
+    let summary: Vec<str> = []
+    for k in 0..reports.len() {
+        for l in reports[k].lines() { summary.push(l.clone()) }
+        for l in targets[k].lines { summary.push(l.clone()) }
+    }
+    if line is .Some(l) { summary.push(l.clone()) }
+    let out = s.plan.fields()
+    out.set("ok", .Bool(look_passes(warn, over, a.strict)))
+    out.set("warn", told_count(warn))
+    out.set("note", told_count(note))
+    out.set("over", told_count(over))
+    out.set("effect", told_text(name))
+    if s.library.get(subject.effect) is .Some(effect) {
+        out.set("about", told_text(effect.about))
+        out.set("duration", told_finite(effect.duration))
+        out.set("size", told_finite(effect.size))
+        out.set("target", declared_target(effect, reference))
+    }
+    out.set("findings", .List([f.json() for f in findings]))
+    out.set("summary", told_texts(summary))
+    out.set("qualities", .Object(qualities))
+    out.set("compare", compare)
+    let ShootDone { adapter, plan, .. } = s.close()?
+    out.set("out", told_text(plan.out))
+    out.set("adapter", told_text(adapter))
+    out.set("ms", told_round((std.perf.now_ns() - start).to_f64() / 1e6, 0))
+    write_report(out, plan.out)?
+}
+
+priv fn missing_reference(path: str, library: str) -> LookFinding {
+    LookFinding {
+        severity: .Note, code: "reference-missing", source: "static", quality: "any", message: as_said("""
+            Its file's `reference` is `$path`, and nothing is there (a path is read from the library's folder, `$library`,
+            unless it is absolute): put the clip or picture it was matched against there, or mend the path.
+            """)
+    }
+}

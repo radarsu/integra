@@ -1,0 +1,246 @@
+/// An effect's look over time: when its body peaks, how fast it comes and goes, whether it pops out, flickers, whites
+/// out, or leaves a faint tail, over a film's frames, else a sheet's ages.
+namespace ig.cli
+
+/// The least body (share of the picture) that is something to measure: a few dozen pixels.
+const LOOK_SPECK: f32 = 0.0004
+/// The least coverage that is a remainder still showing.
+const LOOK_TRACE: f32 = 0.002
+/// One frame of the game, seconds: what a pop is measured over where there is no film.
+const LOOK_FRAME: f32 = 1.0 / 30.0
+/// `whiteout`: this share of the body white, over this share of the picture. The shipped bursts' flashes reach 15 % of
+/// the body and 0.4 % of the picture for a frame or two; a flash made 0.7 s long and half as big again, 31 % and 2.9 %
+/// for 0.54 s.
+priv const WHITEOUT_SHARE: f32 = 0.2
+priv const WHITEOUT_AREA: f32 = 0.02
+/// `pink-fire`: a body with this share of saturated warm pixels is fire; its bright part reads pink below this
+/// saturation, and it is driven flat into the top of the display where this share of it has a channel there. The shipped
+/// fire's bright part keeps 0.47 to 0.54 by day and 0.33 to 0.6 by night; `glow` times ten clips a channel over 24 to
+/// 73 % of the body by day, against 13 % at most (one age) as shipped.
+const FIRE_SHARE: f32 = 0.05
+const PINK_SATURATION: f32 = 0.45
+priv const HOT_SHARE: f32 = 0.2
+/// `pop-out`: this share of the peak body gone in one frame, later than this age (seconds): before it, what goes at once
+/// is the flash, which is meant to (28 % of the peak at 0.1 s in the shipped burst). Sprites whose `alpha` ends at 1:
+/// all of it; the shipped pops 51 to 79 %; what dies by its curves, 22 % at most.
+const LOOK_POP: f32 = 0.35
+const LOOK_FLASH: f32 = 0.2
+
+/// An effect over time on one backdrop: a film's frames, else a sheet's ages.
+struct LookSeries {
+    backdrop: Backdrop
+    /// The film's pictures a second (none: a sheet's ages, further apart and uneven).
+    film: Option<u32>
+    samples: Vec<(f32, Look)>
+    /// Where there is no film: the one-frame drops found between a sheet's ages, each gap the body falls far over halved
+    /// down to one frame ([[look_suspects]]).
+    pops: Vec<LookDrop> = []
+}
+
+/// A drop of the body from one frame to the next: the share of the peak gone, when, and the body (shares of the picture)
+/// before and after.
+@derive(Copy, Eq, Show)
+struct LookDrop { share: f32, age: f32, from: f32, to: f32 }
+
+/// A run of samples alike: when it starts and how long it holds (a sheet's lone age: no time), and the sample of it that
+/// shows it most.
+@derive(Copy, Eq, Show)
+struct LookRun { age: f32, seconds: f32, worst: u64 }
+
+/// A gap between two ages the body falls far over: from an age and its body there, to an age and its body there.
+@derive(Copy, Eq, Show)
+struct LookGap { from: f32, body: f32, to: f32, left: f32 }
+
+@derive(Copy, Eq, Show, Default)
+struct LookMotion {
+    /// The largest body (share of the picture) and its age.
+    peak: f32 = 0.0
+    peak_age: f32 = 0.0
+    /// From its start to 80 % of the peak; from the last time at 80 % down to 10 %.
+    attack: Option<f32> = .None
+    decay: Option<f32> = .None
+    /// The largest one-frame drop of the body after its flash (a film's frames; without one, what was found between the
+    /// sheet's ages), and the drop where another effect may take over from it (as it is let go, or its `duration` ends:
+    /// by design).
+    pop: Option<LookDrop> = .None
+    let_go: Option<LookDrop> = .None
+    /// The mean frame-to-frame turn of the brightness it adds, as a share of the most it adds (a film only): 0 a steady
+    /// rise and fall, towards 1 a strobe.
+    flicker: Option<f32> = .None
+    /// How long a faint difference remains after the body is gone, and when the body went.
+    tail: Option<f32> = .None
+    body_until: Option<f32> = .None
+    /// The longest white-out and the longest stretch of fire reading pink.
+    whiteout: Option<LookRun> = .None
+    pink: Option<LookRun> = .None
+}
+
+/// The body's peak over `samples`, to say a drop as a share of.
+fn look_peak(samples: [(f32, Look)]) -> f32 {
+    let most: f32 = 0.0
+    for s in samples { most = most.max(s.1.body) }
+    most
+}
+
+/// The gaps between the samples of a sheet's ages (and from the last to `ends`, where nothing is left) over which the
+/// body falls by enough of its peak to hide a pop: the largest falls first, at most two.
+fn look_suspects(samples: [(f32, Look)], ends: Option<f32>) -> Vec<LookGap> {
+    let peak = look_peak(samples)
+    if peak < LOOK_SPECK { return [] }
+    let gaps: Vec<LookGap> = []
+    for i in 1..samples.len() {
+        let (a, b) = (samples[i - 1], samples[i])
+        gaps.push(LookGap { from: a.0, body: a.1.body, to: b.0, left: b.1.body })
+    }
+    let last = samples[samples.len() - 1]
+    if ends is .Some(end) && end > last.0 { gaps.push(LookGap { from: last.0, body: last.1.body, to: end, left: 0.0 }) }
+    gaps.retain { g => (g.body - g.left) / peak >= LOOK_POP }
+    gaps.sort_by { a, b => in_order((b.body - b.left).to_f64(), (a.body - a.left).to_f64()) }
+    gaps.truncate(2)
+    gaps
+}
+
+priv fn white_out(look: Look) -> bool {
+    look.clipped >= WHITEOUT_SHARE && look.clipped * look.body >= WHITEOUT_AREA
+}
+
+/// Fire (enough of it saturated red to yellow) too bright for its ramp: its bright part washed out towards pink, or
+/// driven flat into the top of the display.
+fn reads_pink(look: Look) -> bool {
+    if look.body < LOOK_SPECK * 10.0 || look.fire < FIRE_SHARE { return false }
+    let hue = look.hue ?? return false
+    warm_hue(hue) && (look.saturation < PINK_SATURATION || look.hot >= HOT_SHARE)
+}
+
+/// The longest run of consecutive samples `flag` holds for, and of it the sample `weight` is most at.
+priv fn longest_run(series: LookSeries, flag: |Look| -> bool, weight: |Look| -> f32) -> Option<LookRun> {
+    let samples = series.samples
+    // The time one sample stands for: a film's frame (a sheet's age: none, a moment).
+    let step: f32 = match series.film { .Some(fps) => 1.0 / fps.to_f32(), .None => 0.0 }
+    let best: Option<LookRun> = .None
+    let k: u64 = 0
+    while k < samples.len() {
+        if !flag(samples[k].1) { k += 1; continue }
+        let first = k
+        let worst = k
+        while k < samples.len() && flag(samples[k].1) {
+            if weight(samples[k].1) >= weight(samples[worst].1) { worst = k }
+            k += 1
+        }
+        let seconds = samples[k - 1].0 - samples[first].0 + step
+        if best is .Some(b) && seconds <= b.seconds { continue }
+        best = .Some(LookRun { age: samples[first].0, seconds, worst })
+    }
+    best
+}
+
+/// The drops of `series` from one frame to the next, and from the last frame to nothing where it `ends`; without a film,
+/// those found between the sheet's ages.
+priv fn drops(series: LookSeries, peak: f32, ends: Option<f32>) -> Vec<LookDrop> {
+    if series.film is .None { return series.pops.clone() }
+    let samples = series.samples
+    let steps: Vec<LookDrop> = []
+    for i in 1..samples.len() {
+        let (from, to) = (samples[i - 1].1.body, samples[i].1.body)
+        steps.push(LookDrop { share: (from - to) / peak, age: samples[i].0, from, to })
+    }
+    let last = samples[samples.len() - 1]
+    if ends is .Some(end) && end >= last.0 {
+        steps.push(LookDrop { share: last.1.body / peak, age: end, from: last.1.body, to: 0.0 })
+    }
+    steps
+}
+
+/// `series` summed up. `ends`: the age the last of it is gone at (none: it is kept as long as whoever plays it likes);
+/// `until`: the age it is let go at.
+fn look_motion(series: LookSeries, ends: Option<f32>, until: Option<f32>) -> LookMotion {
+    let samples = series.samples
+    let m = LookMotion {
+        whiteout: longest_run(series, { l => white_out(l) }, { l => l.clipped * l.body })
+        pink: longest_run(series, { l => reads_pink(l) }, { l => l.body * (1.0 - l.saturation).max(l.hot) })
+    }
+    // The first of its largest.
+    let top: u64 = 0
+    for k in 0..samples.len() { if samples[k].1.body > samples[top].1.body { top = k } }
+    if samples.is_empty() || samples[top].1.body < LOOK_SPECK { return m }
+    let peak = samples[top].1.body
+    m.peak = peak
+    m.peak_age = samples[top].0
+    // The last time it is still large, the last with a body, and the last with anything.
+    let (high, gone, trace) = (top, top, 0u64)
+    for k in 0..samples.len() {
+        let (age, look) = samples[k]
+        if look.body >= 0.8 * peak {
+            if m.attack is .None { m.attack = .Some(age) }
+            high = k
+        }
+        if look.body > (0.02 * peak).max(LOOK_SPECK * 0.5) { gone = k }
+        if look.coverage > LOOK_TRACE { trace = k }
+    }
+    let low: Option<f32> = .None
+    for k in high..samples.len() { if samples[k].1.body <= 0.1 * peak { low = .Some(samples[k].0); break } }
+    if low is .None && ends is .Some(end) && end >= samples[high].0 { low = .Some(end) }
+    if low is .Some(age) { m.decay = .Some(age - samples[high].0) }
+    m.body_until = .Some(samples[gone].0)
+    m.tail = .Some(samples[std.num.max(trace, gone)].0 - samples[gone].0)
+    let step = match series.film { .Some(fps) => 1.0 / fps.to_f32(), .None => LOOK_FRAME }
+    for d in drops(series, peak, ends) {
+        let released = match until { .Some(u) => u > d.age - step - 1e-4 && u <= d.age + 1e-4, .None => false }
+        if released { larger(mut m.let_go, d) } else if d.age > LOOK_FLASH { larger(mut m.pop, d) }
+    }
+    if series.film is .Some(_) { m.flicker = flicker(samples) }
+    m
+}
+
+/// The larger of the drop held and `d`.
+priv fn larger(mut held: Option<LookDrop>, d: LookDrop) {
+    if d.share <= 0.0 { return }
+    if held is .Some(h) && h.share > d.share { return }
+    held = .Some(d)
+}
+
+priv fn flicker(samples: [(f32, Look)]) -> Option<f32> {
+    let most: f32 = 0.0
+    for s in samples { most = most.max(s.1.brightness.abs()) }
+    if samples.len() < 3 || most <= 1e-4 { return .None }
+    let turns: f32 = 0.0
+    for i in 2..samples.len() {
+        turns += (samples[i - 2].1.brightness - 2.0 * samples[i - 1].1.brightness + samples[i].1.brightness).abs()
+    }
+    .Some(turns / (2.0 * (samples.len() - 2).to_f32()) / most)
+}
+
+fn LookMotion.json(m: LookMotion, series: LookSeries) -> ig.vfx.Json {
+    let .Object(out) = told([
+        ("from", told_text(if series.film is .Some(_) { "film" } else { "sheet" }))
+        ("samples", told_count(series.samples.len()))
+        ("peak", told([("body", told_round(m.peak.to_f64(), 4)), ("age", told_finite(m.peak_age))]))
+        ("attack", told_number(m.attack, 3)), ("decay", told_number(m.decay, 3))
+        ("pop", told_drop(m.pop)), ("let_go", told_drop(m.let_go)), ("flicker", told_number(m.flicker, 3))
+        ("tail", told_number(m.tail, 3)), ("body_until", told_number(m.body_until, 3))
+        ("whiteout", told_run(m.whiteout)), ("pink", told_run(m.pink))
+    ]) else { return .Null }
+    if series.film is .Some(fps) {
+        let samples = series.samples
+        out.set("timeline", told([
+            ("fps", told_count(fps.to_u64()))
+            ("body", told_numbers([s.1.body for s in samples], 4))
+            ("coverage", told_numbers([s.1.coverage for s in samples], 4))
+            ("brightness", told_numbers([s.1.brightness for s in samples], 4))
+            ("clipped", told_numbers([s.1.clipped for s in samples], 3))
+        ]))
+    }
+    .Object(out)
+}
+
+priv fn told_drop(d: Option<LookDrop>) -> ig.vfx.Json {
+    let .Some(d) = d else { return .Null }
+    told([
+        ("drop", told_finite(d.share)), ("age", told_finite(d.age))
+        ("from", told_round(d.from.to_f64(), 4)), ("to", told_round(d.to.to_f64(), 4))
+    ])
+}
+priv fn told_run(r: Option<LookRun>) -> ig.vfx.Json {
+    let .Some(r) = r else { return .Null }
+    told([("age", told_finite(r.age)), ("seconds", told_finite(r.seconds))])
+}

@@ -500,9 +500,9 @@ fn layer_surface(model: &Model, field: &Field) -> Result<Option<LayerSurface>, S
     let Some((lo, hi)) = field.bounds() else { return Ok(None) };
     let origin = lo - V3::splat(res * 2.0);
     let size = hi + V3::splat(res * 2.0) - origin;
-    let n = [size.x, size.y, size.z].map(|s| (s / res).ceil() as usize + 1);
-    let samples = n[0] * n[1] * n[2];
-    if samples > MAX_SAMPLES {
+    // (Saturating: a big part at a fine resolution has more than an integer holds.)
+    let n = [size.x, size.y, size.z].map(|s| ((s / res).ceil() as usize).saturating_add(1));
+    if n[0].saturating_mul(n[1]).saturating_mul(n[2]) > MAX_SAMPLES {
         return Err(format!(
             "{}×{}×{} grid samples at resolution {res} m is too many; use a coarser resolution",
             n[0], n[1], n[2]

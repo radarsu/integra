@@ -1,0 +1,244 @@
+/// Colour: the sRGB transfer curve (to and from linear light, in floats and bytes) and `#rrggbb`
+/// colours.
+///
+/// - **The curve** is sRGB's own, piecewise (a line through the darks, a 2.4 power above it), not a
+///   2.2 gamma: content is authored in sRGB (a colour picker, CSS, an image) and the GPU decodes an
+///   `*UnormSrgb` texture and encodes an sRGB target with exactly this curve, so a colour read here
+///   lands where the GPU puts the same bytes. Every conversion clamps its input to 0..1 first and
+///   reads NaN as 0 (as a GPU's `saturate` and a fixed-point target do), so out-of-range light
+///   encodes to black or white rather than to garbage. The shaders' copies (`srgb_decode`,
+///   `srgb_encode` in the renderer's WGSL, the WebGL present program) are this curve.
+/// - **Bytes**: [[srgb8_to_linear]] and [[linear_to_srgb8]] are the curve at 8 bits, rounding to
+///   the nearest byte; every byte survives the round trip.
+/// - **`#` colours**: [[hex]] reads what CSS writes (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, any
+///   case) and never traps: anything else, non-ASCII text included, is a [[HexError]]. A caller
+///   that wants a stand-in for a bad colour says which itself ([[MISSING]] where it should show).
+namespace ig.math
+
+/// An sRGB-encoded value (0..1) in linear light.
+@inline pub fn srgb_to_linear(c: f32) -> f32 { decode(unit_range(c)) }
+
+/// Linear light (0..1) sRGB-encoded.
+@inline
+pub fn linear_to_srgb(l: f32) -> f32 {
+    let x = unit_range(l).to_f64()
+    if x <= 0.003_130_8 { return (x * 12.92).to_f32() }
+    (curve(x, ENCODE[(x.to_bits() >> 48) & 255], 5.0 / 12.0) - 0.055).to_f32()
+}
+
+/// An sRGB byte in linear light: [[srgb_to_linear]] of `byte / 255`, from a table of all 256.
+@inline pub fn srgb8_to_linear(byte: u8) -> f32 { DECODE_BYTES[byte.to_u64()] }
+
+/// `x` clamped to 0..1, NaN to 0.
+@inline priv fn unit_range(x: f32) -> f32 { if x > 0.0 { x.min(1.0) } else { 0.0 } }
+
+priv fn decode(srgb: f32) -> f32 {
+    let x = srgb.to_f64()
+    if x <= 0.04045 { return (x * (1.0 / 12.92)).to_f32() }
+    let y = x + 0.055
+    curve(y, DECODE[(y.to_bits() >> 48) & 127], 12.0 / 5.0).to_f32()
+}
+
+/// `x` to the power `exponent` near an anchor `(1 / midpoint, midpoint^exponent)`: the midpoint
+/// bounds |r| by 1/33, so the quartic binomial expansion of (1 + r)^exponent has less than 1e-9
+/// relative error for either exponent before rounding.
+@inline
+priv fn curve(x: f64, anchor: (f64, f64), exponent: f64) -> f64 {
+    let r = x * anchor.0 - 1.0
+    let c2 = exponent * (exponent - 1.0) / 2.0
+    let c3 = c2 * (exponent - 2.0) / 3.0
+    let c4 = c3 * (exponent - 3.0) / 4.0
+    let r2 = r * r
+    anchor.1 * ((1.0 + exponent * r) + r2 * (c2 + c3 * r + c4 * r2))
+}
+
+// Sixteen midpoint buckets per binary exponent, ending at exponent zero. The smallest nonlinear
+// decode argument has exponent -4 and encode has -9.
+priv const DECODE: [(f64, f64); 128] = decode_anchors()
+priv const ENCODE: [(f64, f64); 256] = encode_anchors()
+priv const DECODE_BYTES: [f32; 256] = decoded_bytes()
+
+priv fn decode_anchors() -> [(f64, f64); 128] {
+    let table: [(f64, f64); 128] = [(0.0, 0.0); 128]
+    for i in 48u64..128 {
+        let midpoint = bucket_midpoint(0x4000 - 128 + i)
+        table[i] = (1.0 / midpoint, fractional_power(midpoint / 1.055, 12, 5))
+    }
+    table
+}
+
+priv fn encode_anchors() -> [(f64, f64); 256] {
+    let table: [(f64, f64); 256] = [(0.0, 0.0); 256]
+    for i in 96u64..256 {
+        let midpoint = bucket_midpoint(0x4000 - 256 + i)
+        table[i] = (1.0 / midpoint, 1.055 * fractional_power(midpoint, 5, 12))
+    }
+    table
+}
+
+priv fn bucket_midpoint(top: u64) -> f64 { std.f64.from_bits((top << 48) | 0x8000_0000_0000) }
+
+priv fn decoded_bytes() -> [f32; 256] {
+    let bytes: [f32; 256] = [0.0; 256]
+    for i in 0u64..256 { bytes[i] = decode(i.to_f32() / 255.0) }
+    bytes
+}
+
+priv fn integer_power(base: f64, exponent: u64) -> f64 {
+    let value: f64 = 1.0
+    let square = base
+    let left = exponent
+    while left != 0 {
+        if left & 1 != 0 { value *= square }
+        square *= square
+        left = left >> 1
+    }
+    value
+}
+
+/// All the anchor roots lie in [0, 2]. This bisection runs only at compile time.
+priv fn fractional_power(x: f64, numerator: u64, denominator: u64) -> f64 {
+    let lo: f64 = 0.0
+    let hi: f64 = 2.0
+    for _ in 0..55 {
+        let mid = (lo + hi) * 0.5
+        if integer_power(mid, denominator) < x { lo = mid } else { hi = mid }
+    }
+    integer_power((lo + hi) * 0.5, numerator)
+}
+
+/// Linear light as the nearest sRGB byte, half steps rounded up: exact quantization thresholds of
+/// the curve, avoiding the intermediate float rounding of [[linear_to_srgb]].
+///
+/// Positive floats sort by their unsigned bits. Index with the exponent and high seven mantissa
+/// bits; every bucket contains at most one byte boundary, so its entry holds the lower byte less
+/// the boundary, and adding the input's bits carries into the byte exactly at the boundary. A
+/// clamp, one load, one add and one shift replace a power function and float-to-integer rounding,
+/// without a branch. After Giesen (https://gist.github.com/rygorous/2203834), with exact decision
+/// thresholds in place of interpolation.
+@inline
+pub fn linear_to_srgb8(l: f32) -> u8 {
+    let bits = l.max(std.f32.from_bits(BASE)).min(1.0).to_bits()
+    (QUANTIZE[((bits - BASE) >> 16).to_u64()].wrapping_add(bits) >> 17).to_u8()
+}
+
+// The first threshold's bit pattern at a 16-bit bucket boundary: everything up to it encodes to 0.
+// The last bucket starts at 1.0, which encodes to 255.
+priv const BASE: u32 = 0x391f_0000
+priv const QUANTIZE: [u32; 1634] = quantize_table()
+
+priv fn quantize_table() -> [u32; 1634] {
+    let entries: [u32; 1634] = [0; 1634]
+    let byte: u64 = 0
+    for bucket in 0u64..1634 {
+        let start = BASE + (bucket.to_u32() << 16)
+        while byte < 255 && THRESHOLDS[byte] <= start { byte += 1 }
+        // 65536 marks a bucket with no crossing: no 16-bit mantissa tail reaches it.
+        let boundary: u32 = 65536
+        if byte < 255 && THRESHOLDS[byte] - start < boundary { boundary = THRESHOLDS[byte] - start }
+        // Adding the input's bits leaves (byte << 17) + 2^17 - boundary + tail, where tail is its
+        // low sixteen bits: bit 17 carries exactly when tail >= boundary, and never twice.
+        entries[bucket] = ((byte.to_u32() << 17) + 0x2_0000 - boundary).wrapping_sub(start)
+    }
+    entries
+}
+
+/// First f32 at or above inverse_sRGB((byte - 0.5) / 255), bytes 1..=255. Generated independently
+/// at 100 and 160 decimal digits; see scripts/math/srgb8.py.
+priv const THRESHOLDS: [u32; 255] = [
+    0x391f22b4, 0x39eeb40e, 0x3a46eb61, 0x3a8b3e5e, 0x3ab3070b, 0x3adacfb8, 0x3b014c33, 0x3b153089, 0x3b2914df,
+    0x3b3cf936, 0x3b50f2d1, 0x3b65fb9b, 0x3b7c3403, 0x3b89d060, 0x3b962333, 0x3ba314bd, 0x3bb0a731, 0x3bbedcb7,
+    0x3bcdb76d, 0x3bdd3967, 0x3bed64af, 0x3bfe3b46, 0x3c07df91, 0x3c10f91b, 0x3c1a6b32, 0x3c2436c8, 0x3c2e5cc7,
+    0x3c38de1a, 0x3c43bba4, 0x3c4ef648, 0x3c5a8ee4, 0x3c668654, 0x3c72dd71, 0x3c7f950f, 0x3c865702, 0x3c8d148f,
+    0x3c940396, 0x3c9b247c, 0x3ca277a6, 0x3ca9fd78, 0x3cb1b653, 0x3cb9a298, 0x3cc1c2a9, 0x3cca16e3, 0x3cd29fa4,
+    0x3cdb5d4b, 0x3ce45032, 0x3ced78b5, 0x3cf6d72e, 0x3d0035fc, 0x3d051bb4, 0x3d0a1cec, 0x3d0f39d0, 0x3d14728a,
+    0x3d19c745, 0x3d1f382c, 0x3d24c567, 0x3d2a6f22, 0x3d303584, 0x3d3618b7, 0x3d3c18e4, 0x3d423632, 0x3d4870ca,
+    0x3d4ec8d2, 0x3d553e73, 0x3d5bd1d3, 0x3d628318, 0x3d69526a, 0x3d703fee, 0x3d774bca, 0x3d7e7624, 0x3d82df90,
+    0x3d869372, 0x3d8a56cb, 0x3d8e29ab, 0x3d920c27, 0x3d95fe4f, 0x3d9a0035, 0x3d9e11ec, 0x3da23384, 0x3da66510,
+    0x3daaa6a0, 0x3daef847, 0x3db35a15, 0x3db7cc1b, 0x3dbc4e6b, 0x3dc0e114, 0x3dc58429, 0x3dca37b9, 0x3dcefbd6,
+    0x3dd3d08f, 0x3dd8b5f5, 0x3dddac19, 0x3de2b30a, 0x3de7cad9, 0x3decf395, 0x3df22d50, 0x3df77817, 0x3dfcd3fc,
+    0x3e012087, 0x3e03dfae, 0x3e06a77b, 0x3e0977f6, 0x3e0c5126, 0x3e0f3314, 0x3e121dc5, 0x3e151143, 0x3e180d95,
+    0x3e1b12c2, 0x3e1e20d1, 0x3e2137cb, 0x3e2457b6, 0x3e278099, 0x3e2ab27d, 0x3e2ded68, 0x3e313161, 0x3e347e70,
+    0x3e37d49c, 0x3e3b33ec, 0x3e3e9c67, 0x3e420e15, 0x3e4588fb, 0x3e490d22, 0x3e4c9a90, 0x3e50314c, 0x3e53d15d,
+    0x3e577aca, 0x3e5b2d9a, 0x3e5ee9d4, 0x3e62af7e, 0x3e667e9f, 0x3e6a573e, 0x3e6e3962, 0x3e722511, 0x3e761a52,
+    0x3e7a192c, 0x3e7e21a5, 0x3e8119e2, 0x3e8327c7, 0x3e853a86, 0x3e875222, 0x3e896e9d, 0x3e8b8ffc, 0x3e8db641,
+    0x3e8fe170, 0x3e92118b, 0x3e944696, 0x3e968095, 0x3e98bf89, 0x3e9b0377, 0x3e9d4c62, 0x3e9f9a4c, 0x3ea1ed38,
+    0x3ea4452b, 0x3ea6a226, 0x3ea9042e, 0x3eab6b44, 0x3eadd76d, 0x3eb048aa, 0x3eb2bf00, 0x3eb53a71, 0x3eb7bb00,
+    0x3eba40b1, 0x3ebccb85, 0x3ebf5b81, 0x3ec1f0a7, 0x3ec48af9, 0x3ec72a7c, 0x3ec9cf32, 0x3ecc791e, 0x3ecf2842,
+    0x3ed1dca2, 0x3ed49641, 0x3ed75521, 0x3eda1946, 0x3edce2b2, 0x3edfb168, 0x3ee2856a, 0x3ee55ebd, 0x3ee83d63,
+    0x3eeb215d, 0x3eee0ab1, 0x3ef0f95f, 0x3ef3ed6b, 0x3ef6e6d8, 0x3ef9e5a8, 0x3efce9de, 0x3efff37e, 0x3f018145,
+    0x3f030b82, 0x3f049877, 0x3f062827, 0x3f07ba92, 0x3f094fb9, 0x3f0ae79f, 0x3f0c8244, 0x3f0e1faa, 0x3f0fbfd2,
+    0x3f1162be, 0x3f13086e, 0x3f14b0e4, 0x3f165c22, 0x3f180a29, 0x3f19bafa, 0x3f1b6e96, 0x3f1d24ff, 0x3f1ede36,
+    0x3f209a3c, 0x3f225913, 0x3f241abc, 0x3f25df38, 0x3f27a689, 0x3f2970af, 0x3f2b3dad, 0x3f2d0d83, 0x3f2ee032,
+    0x3f30b5bd, 0x3f328e24, 0x3f346968, 0x3f36478b, 0x3f38288f, 0x3f3a0c73, 0x3f3bf33a, 0x3f3ddce5, 0x3f3fc975,
+    0x3f41b8eb, 0x3f43ab48, 0x3f45a08f, 0x3f4798bf, 0x3f4993db, 0x3f4b91e3, 0x3f4d92d8, 0x3f4f96bd, 0x3f519d92,
+    0x3f53a758, 0x3f55b411, 0x3f57c3be, 0x3f59d65f, 0x3f5bebf7, 0x3f5e0486, 0x3f60200e, 0x3f623e90, 0x3f64600c,
+    0x3f668485, 0x3f68abfb, 0x3f6ad670, 0x3f6d03e5, 0x3f6f345a, 0x3f7167d2, 0x3f739e4d, 0x3f75d7cc, 0x3f781451,
+    0x3f7a53dd, 0x3f7c9671, 0x3f7edc0e,
+]
+
+/// What a caller draws in place of a colour it cannot read (linear): magenta, which no content
+/// uses, so the mistake shows.
+pub const MISSING: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 1.0 }
+
+/// Why text is not a `#` colour.
+@derive(Copy, Eq)
+pub enum HexError {
+    /// It does not start with `#`.
+    NoHash
+    /// Not 3, 4, 6 or 8 digits after the `#` (bytes, so a non-ASCII character counts its own).
+    Length { digits: u64 }
+    /// A character after the `#` that is not a hex digit.
+    Digit
+    /// An alpha (`#rgba`, `#rrggbbaa`) where only an opaque colour is taken ([[hex_rgb]]).
+    Alpha
+}
+
+impl std.Show for HexError {
+    fn show(e: HexError, mut out: str) {
+        match e {
+            .NoHash => out.push("a colour starts with `#`"),
+            .Length(digits) => out.push("a colour has 3, 4, 6 or 8 hex digits, not $digits"),
+            .Digit => out.push("a colour's digits are hex (0-9, a-f)"),
+            .Alpha => out.push("an opaque colour (#rgb or #rrggbb) is wanted here, without alpha"),
+        }
+    }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` (sRGB, as CSS writes it; a short digit `d` is `dd`) as
+/// sRGB bytes and alpha; alpha 255 where it has none.
+pub fn hex(text: str) -> [u8; 4] fails { HexError } {
+    if !text.starts_with("#") { fail .NoHash }
+    let digits = text.len() - 1
+    let out: [u8; 4] = [255, 255, 255, 255]
+    match digits {
+        3 | 4 => {
+            for i in 0..digits { out[i] = hex_digit(text.byte(1 + i))? * (if fault("math.hex_short_digit_times_16") { 16 } else { 17 }) }
+        }
+        6 | 8 => {
+            for i in 0..digits / 2 { out[i] = (hex_digit(text.byte(1 + 2 * i))? << 4) | hex_digit(text.byte(2 + 2 * i))? }
+        }
+        _ => fail .Length(digits),
+    }
+    out
+}
+
+priv fn hex_digit(d: u8) -> u8 fails { HexError } {
+    if d >= '0' && d <= '9' { return d - '0' }
+    let lower = d | 0x20
+    if lower >= 'a' && lower <= 'f' { return lower - 'a' + 10 }
+    fail .Digit
+}
+
+/// An opaque colour, `#rgb` or `#rrggbb`, as sRGB bytes.
+pub fn hex_rgb(text: str) -> [u8; 3] fails { HexError } {
+    let bytes = hex(text)?
+    if text.len() == 5 || text.len() == 9 { fail .Alpha }
+    [bytes[0], bytes[1], bytes[2]]
+}
+
+/// An opaque colour, `#rgb` or `#rrggbb`, in linear light.
+pub fn hex_linear(text: str) -> Vec3 fails { HexError } {
+    let c = hex_rgb(text)?
+    Vec3 { x: srgb8_to_linear(c[0]), y: srgb8_to_linear(c[1]), z: srgb8_to_linear(c[2]) }
+}

@@ -1,0 +1,477 @@
+/// The checker's expressions: every node gets its type, whether it is a place in memory, and its value if
+/// it is constant. A literal without a suffix, and what is worked out from such literals alone, keeps a
+/// type of its own until something beside it asks for a real one; as its value is known, taking that type
+/// is converting the value.
+namespace ig.webgl.shader
+
+/// What an expression has if one it is made of has it.
+priv const CARRIED: u8 = SETTLES | EFFECTS | DERIVES
+
+/// Where the text of an expression starts (an operator's node is at the operator).
+priv fn start_of(m: Module, e: u32) -> u32 {
+    let at = e
+    loop {
+        let expr = m.exprs[at]
+        match expr.op {
+            .Literal | .Name | .Local | .Constant | .Override | .Variable | .Call | .CallFunction | .CallBuiltin
+            | .Construct | .AddressOf | .Deref | .Negate | .Not | .BitNot => break expr.at,
+            _ => at = expr.a,
+        }
+    }
+}
+
+/// Finds an expression's type, after those of what it is made of.
+priv fn check(mut c: Checker, e: u32) -> u32 fails { Fault } {
+    let expr = c.m.exprs[e]
+    match expr.op {
+        .Literal => expr.ty,
+        .Name => name_expr(mut c, e, expr)?,
+        .Call => call_expr(mut c, e, expr)?,
+        .Member => member_expr(mut c, e, expr)?,
+        .Index => index_expr(mut c, e, expr)?,
+        .AddressOf => address_expr(mut c, e, expr)?,
+        .Deref => {
+            let of = c.m.types[check(mut c, expr.a)?]
+            if of.kind != .Pointer { fail Fault { at: expr.at, message: "`*` takes a pointer" } }
+            finish(mut c, e, Expr { ty: of.elem, flags: carried(c, expr.a) | PLACE, ..expr })
+        }
+        .Negate | .Not | .BitNot => unary_expr(mut c, e, expr)?,
+        // Already checked, for what is looked at twice.
+        .Local | .Constant | .Override | .Variable | .Field | .Swizzle => expr.ty,
+        .CallFunction | .CallBuiltin | .Construct => expr.ty,
+        _ => binary_expr(mut c, e, expr)?,
+    }
+}
+
+/// Stores a node as checked; its type.
+@inline
+priv fn finish(mut c: Checker, e: u32, expr: Expr) -> u32 {
+    c.m.exprs[e] = expr
+    expr.ty
+}
+
+@inline priv fn carried(c: Checker, e: u32) -> u8 { c.m.exprs[e].flags & CARRIED }
+@inline priv fn is_constant(c: Checker, e: u32) -> bool { c.m.exprs[e].value != NONE }
+@inline priv fn term_of(c: Checker, e: u32) -> Term {
+    Term { value: c.m.exprs[e].value, of: c.m.types[c.m.exprs[e].ty] }
+}
+
+/// Checks an expression whose value is used.
+@inline
+priv fn check_value(mut c: Checker, e: u32) -> u32 fails { Fault } {
+    let ty = check(mut c, e)?
+    let of = c.m.types[ty]
+    if of.leaves == 0 && !(of.kind is .Pointer | .Texture | .StorageTexture | .Sampler) { no_value(c, e, of)? }
+    ty
+}
+
+@cold
+priv fn no_value(c: Checker, e: u32, of: Type) fails { Fault } {
+    let at = start_of(c.m, e)
+    match of.kind {
+        .Void => fail Fault { at, message: "this call gives no value" },
+        .Atomic => fail Fault { at, message: "an atomic is read with `atomicLoad`" },
+        _ => fail Fault {
+            at
+            message: "${shown_type(c, c.m.exprs[e].ty)} cannot be used as a value: take a member or element"
+        },
+    }
+}
+
+/// Makes an expression one of `ty` if WGSL does so by itself; whether it is.
+@inline
+priv fn convert(mut c: Checker, e: u32, ty: u32) -> bool fails { Fault } {
+    if c.m.exprs[e].ty == ty { return true }
+    if c.m.exprs[e].value == NONE { return false }
+    convert_constant(mut c, e, ty)?
+}
+
+priv fn convert_constant(mut c: Checker, e: u32, ty: u32) -> bool fails { Fault } {
+    let expr = c.m.exprs[e]
+    let of = c.m.types[expr.ty]
+    let from = of.scalar.to_u32()
+    let to = c.m.types[ty].scalar.to_u32()
+    if !is_abstract_scalar(from) || !converts(from, to) || with_scalar(mut c.m.types, expr.ty, to) != ty {
+        return false
+    }
+    let at = start_of(c.m, e)
+    if expr.op == .Literal {
+        // Its number is its own: changed where it is.
+        c.m.numbers[expr.value] = converted(c.m.numbers[expr.value], from, to, at)?
+        c.m.exprs[e].ty = ty
+        return true
+    }
+    let value = evaluate_conversion(mut c.m.numbers, expr.value, of.leaves, from, to, false, at)?
+    c.m.exprs[e].ty = ty
+    c.m.exprs[e].value = value
+    true
+}
+
+/// Makes an expression one of `ty`, or refuses it.
+@inline
+priv fn coerce(mut c: Checker, e: u32, ty: u32) fails { Fault } {
+    if !convert(mut c, e, ty)? { mismatch(c, e, shown_type(c, ty))? }
+}
+
+@cold
+priv fn mismatch(c: Checker, e: u32, wanted: str) fails { Fault } {
+    fail Fault { at: start_of(c.m, e), message: "expected $wanted, found ${shown_type(c, c.m.exprs[e].ty)}" }
+}
+
+/// Gives an expression whose type is a literal's the type it has when nothing asks for another.
+@inline
+priv fn make_concrete(mut c: Checker, e: u32) -> u32 fails { Fault } {
+    let ty = c.m.exprs[e].ty
+    if !is_abstract(c.m.types, ty) { return ty }
+    let ty = concrete_type(mut c.m.types, ty)
+    coerce(mut c, e, ty)?
+    ty
+}
+
+/// Makes the scalars of two expressions the same; which, or `VOID` if they cannot be.
+@inline
+priv fn unify(mut c: Checker, a: u32, b: u32) -> u32 fails { Fault } {
+    let x = c.m.types[c.m.exprs[a].ty].scalar.to_u32()
+    let y = c.m.types[c.m.exprs[b].ty].scalar.to_u32()
+    if x == y { return x }
+    if is_abstract_scalar(x) && converts(x, y) {
+        coerce(mut c, a, with_scalar(mut c.m.types, c.m.exprs[a].ty, y))?
+        return y
+    }
+    if is_abstract_scalar(y) && converts(y, x) {
+        coerce(mut c, b, with_scalar(mut c.m.types, c.m.exprs[b].ty, x))?
+        return x
+    }
+    VOID
+}
+
+// ---- names ------------------------------------------------------------------------------------
+
+priv fn name_expr(mut c: Checker, e: u32, expr: Expr) -> u32 fails { Fault } {
+    let bound = c.bound[expr.a]
+    if bound == 0 {
+        if expr.a >= FIRST_TYPE && expr.a < FIRST_BUILTIN + BUILTIN_COUNT {
+            fail Fault { at: expr.at, message: "${shown_name(c, expr.a)} is not a value: it needs `(…)`" }
+        }
+        undeclared(c, expr.a, expr.at)?
+    }
+    if expr.b != NONE { fail Fault { at: expr.at, message: "${shown_name(c, expr.a)} takes no `<…>`" } }
+    if bound & LOCAL != 0 {
+        let a = (bound & ~LOCAL) - 1
+        let local = c.m.locals[a]
+        let flags: u8 = if local.kind == .Var { PLACE } else { 0 }
+        let value = if local.kind == .Const { c.m.exprs[local.init].value } else { NONE }
+        return finish(mut c, e, Expr { op: .Local, a, ty: local.ty, flags, value, ..expr })
+    }
+    resolve(mut c, bound - 1, expr.at)?
+    let decl = c.m.decls[bound - 1]
+    let a = decl.index
+    match decl.kind {
+        .Const => {
+            let of = c.m.constants[a]
+            finish(mut c, e, Expr { op: .Constant, a, ty: of.ty, value: of.value, ..expr })
+        }
+        .Override => finish(mut c, e, Expr { op: .Override, a, ty: c.m.overrides[a].ty, flags: SETTLES, ..expr }),
+        .Variable => {
+            if c.function == NONE {
+                fail Fault { at: expr.at, message: "${shown_name(c, expr.a)} is a variable: its value is not constant" }
+            }
+            use_variable(mut c, a)
+            let of = c.m.variables[a]
+            let flags: u8 = if of.place == .Handle { 0 } else { PLACE }
+            finish(mut c, e, Expr { op: .Variable, a, ty: of.ty, flags, ..expr })
+        }
+        .Function => fail Fault { at: expr.at, message: "${shown_name(c, expr.a)} is a function: it needs `(…)`" },
+        _ => fail Fault { at: expr.at, message: "${shown_name(c, expr.a)} is a type, not a value" },
+    }
+}
+
+/// Notes that the function being checked uses a variable of the module.
+@inline
+priv fn use_variable(mut c: Checker, variable: u32) {
+    if c.used_by[variable] == c.function + 1 { return }
+    c.used_by[variable] = c.function + 1
+    c.m.uses.push(variable)
+}
+
+// ---- members and elements ---------------------------------------------------------------------
+
+/// The type a member or element is taken of, and whether it is in memory: a pointer stands for what it
+/// points at.
+@inline
+priv fn aggregate(c: Checker, e: u32) -> (u32, u8) {
+    let expr = c.m.exprs[e]
+    let of = c.m.types[expr.ty]
+    if of.kind == .Pointer { (of.elem, expr.flags & CARRIED | PLACE) } else { (expr.ty, expr.flags) }
+}
+
+priv fn member_expr(mut c: Checker, e: u32, expr: Expr) -> u32 fails { Fault } {
+    check(mut c, expr.a)?
+    let (ty, flags) = aggregate(c, expr.a)
+    let of = c.m.types[ty]
+    let value = c.m.exprs[expr.a].value
+    match of.kind {
+        .Vector => {
+            let pattern = swizzle(c, expr, of.n.to_u32())?
+            let count = pattern & 7
+            let picked = value
+            if value != NONE {
+                picked = c.m.numbers.len().to_u32()
+                for i in 0..count { c.m.numbers.push(c.m.numbers[value + component(pattern, i)]) }
+            }
+            finish(mut c, e, Expr {
+                op: .Swizzle, b: pattern, ty: shaped(of.scalar.to_u32(), count), value: picked
+                flags: if count == 1 { flags } else { flags & CARRIED }, ..expr
+            })
+        }
+        .Struct => {
+            let s = c.m.structs[of.elem]
+            let before: u32 = 0
+            for i in 0..s.count {
+                let member = c.m.members[s.first + i]
+                if member.name == expr.b {
+                    let value = if value == NONE { NONE } else { value + before }
+                    return finish(mut c, e, Expr { op: .Field, b: i, ty: member.ty, flags, value, ..expr })
+                }
+                before += c.m.types[member.ty].leaves
+            }
+            fail Fault { at: expr.at + 1, message: "${shown_type(c, ty)} has no member ${shown_name(c, expr.b)}" }
+        }
+        _ => fail Fault { at: expr.at + 1, message: "${shown_type(c, ty)} has no members" },
+    }
+}
+
+/// A swizzle packed in a number: how many components it takes, then two bits for each.
+priv fn swizzle(c: Checker, expr: Expr, n: u32) -> u32 fails { Fault } {
+    let text = name_bytes(c.m.names, expr.b)
+    let out = text.len().to_u32()
+    let colours = text[0] == 'r' || text[0] == 'g' || text[0] == 'b' || text[0] == 'a'
+    let good = out <= 4
+    for i in 0..std.num.min(text.len(), 4) {
+        let which: u32 = match text[i] {
+            'x' | 'r' => 0,
+            'y' | 'g' => 1,
+            'z' | 'b' => 2,
+            'w' | 'a' => 3,
+            _ => 4,
+        }
+        let colour = text[i] == 'r' || text[i] == 'g' || text[i] == 'b' || text[i] == 'a'
+        if which >= n || colour != colours {
+            good = false
+        } else {
+            out |= which << (3 + 2 * i.to_u32())
+        }
+    }
+    if !good { fail Fault { at: expr.at + 1, message: "${shown_name(c, expr.b)} is not made of a vec$n's components" } }
+    out
+}
+
+/// The `i`-th component a [[swizzle]] takes.
+@inline priv fn component(pattern: u32, i: u32) -> u32 { (pattern >> (3 + 2 * i)) & 3 }
+
+priv fn index_expr(mut c: Checker, e: u32, expr: Expr) -> u32 fails { Fault } {
+    check(mut c, expr.a)?
+    let index_ty = check_value(mut c, expr.b)?
+    if index_ty == ABSTRACT_INT { coerce(mut c, expr.b, I32)? } else if index_ty != I32 && index_ty != U32 {
+        mismatch(c, expr.b, "an `i32` or a `u32`")?
+    }
+    let index = c.m.exprs[expr.b]
+    if index.value == NONE { make_concrete(mut c, expr.a)? }
+    let (ty, flags) = aggregate(c, expr.a)
+    let of = c.m.types[ty]
+    let count = match of.kind {
+        .Vector | .Matrix => of.n.to_u32(),
+        .Array => of.count,
+        _ => fail Fault { at: expr.at, message: "${shown_type(c, ty)} has no elements" },
+    }
+    let value = NONE
+    if index.value != NONE {
+        let i = whole_of(c.m.numbers[index.value])
+        if i < 0 || (count > 0 && i >= count.to_i64()) {
+            fail Fault { at: start_of(c.m, expr.b), message: "there is no element $i in ${shown_type(c, ty)}" }
+        }
+        let base = c.m.exprs[expr.a].value
+        if base != NONE { value = base + i.to_u32() * c.m.types[of.elem].leaves }
+    }
+    finish(mut c, e, Expr { ty: of.elem, value, flags: flags | index.flags & CARRIED, ..expr })
+}
+
+// ---- memory -----------------------------------------------------------------------------------
+
+/// Where a place is, and what may be done there.
+priv fn home_of(c: Checker, e: u32) -> (Space, Access) {
+    let at = e
+    loop {
+        let expr = c.m.exprs[at]
+        let of = c.m.types[expr.ty]
+        if at != e && of.kind == .Pointer { break (space_named(of.count), access_named(of.rows)) }
+        match expr.op {
+            .Variable => break (c.m.variables[expr.a].place, c.m.variables[expr.a].reach),
+            .Deref | .Field | .Swizzle | .Index => at = expr.a,
+            _ => break (Space.Function, Access.ReadWrite),
+        }
+    }
+}
+
+priv fn address_expr(mut c: Checker, e: u32, expr: Expr) -> u32 fails { Fault } {
+    let ty = check(mut c, expr.a)?
+    let of = c.m.exprs[expr.a]
+    if of.flags & PLACE == 0 {
+        fail Fault { at: expr.at, message: "`&` takes something in memory: a `var`, or part of one" }
+    }
+    if of.op is .Swizzle | .Index && c.m.types[aggregate(c, of.a).0].kind == .Vector {
+        fail Fault { at: expr.at, message: "a vector's component has no address" }
+    }
+    let (space, access) = home_of(c, expr.a)
+    let pointer = pointer_to(mut c.m.types, ty, space, access)
+    finish(mut c, e, Expr { ty: pointer, flags: of.flags & CARRIED, ..expr })
+}
+
+// ---- operators --------------------------------------------------------------------------------
+
+priv fn unary_expr(mut c: Checker, e: u32, expr: Expr) -> u32 fails { Fault } {
+    let ty = check_value(mut c, expr.a)?
+    let of = c.m.types[ty]
+    let scalar = of.scalar.to_u32()
+    let (allowed, sign) = match expr.op {
+        .Not => (scalar == BOOL, "!"),
+        .BitNot => (is_integer(scalar), "~"),
+        _ => (scalar != BOOL && scalar != U32, "-"),
+    }
+    if !allowed || !(of.kind is .Scalar | .Vector) {
+        fail Fault { at: expr.at, message: "`$sign` does not take ${shown_type(c, ty)}" }
+    }
+    let term = term_of(c, expr.a)
+    let value = if term.value == NONE { NONE } else { evaluate_unary(mut c.m.numbers, expr.op, term, expr.at)? }
+    finish(mut c, e, Expr { ty, value, flags: carried(c, expr.a), ..expr })
+}
+
+@cold
+priv fn operator_text(op: Op) -> str {
+    match op {
+        .Add => "+",
+        .Subtract => "-",
+        .Multiply => "*",
+        .Divide => "/",
+        .Remainder => "%",
+        .And => "&",
+        .Or => "|",
+        .Xor => "^",
+        .ShiftLeft => "<<",
+        .ShiftRight => ">>",
+        .AndAnd => "&&",
+        .OrOr => "||",
+        .Less => "<",
+        .LessEqual => "<=",
+        .Greater => ">",
+        .GreaterEqual => ">=",
+        .Equal => "==",
+        _ => "!=",
+    }
+}
+
+@cold
+priv fn bad_operands(c: Checker, op: Op, a: u32, b: u32, at: u32) fails { Fault } {
+    let left = shown_type(c, c.m.exprs[a].ty)
+    let right = shown_type(c, c.m.exprs[b].ty)
+    fail Fault { at, message: "`${operator_text(op)}` does not take $left and $right" }
+}
+
+priv fn binary_expr(mut c: Checker, e: u32, expr: Expr) -> u32 fails { Fault } {
+    check_value(mut c, expr.a)?
+    check_value(mut c, expr.b)?
+    let ty = operate(mut c, expr.op, expr.a, expr.b, expr.at)?
+    let value = NONE
+    let flags = carried(c, expr.a) | carried(c, expr.b)
+    if is_constant(c, expr.a) && is_constant(c, expr.b) {
+        value = evaluate_binary(mut c.m.numbers, expr.op, term_of(c, expr.a), term_of(c, expr.b), expr.at)?
+    } else if expr.op is .AndAnd | .OrOr && is_constant(c, expr.a) {
+        flags |= SETTLES
+    }
+    finish(mut c, e, Expr { ty, value, flags, ..expr })
+}
+
+/// The type of `a op b`, both made of the scalars the operator wants.
+priv fn operate(mut c: Checker, op: Op, a: u32, b: u32, at: u32) -> u32 fails { Fault } {
+    if op is .ShiftLeft | .ShiftRight { return shift(mut c, op, a, b, at)? }
+    let scalar = unify(mut c, a, b)?
+    let left = c.m.types[c.m.exprs[a].ty]
+    let right = c.m.types[c.m.exprs[b].ty]
+    let ty = c.m.exprs[a].ty
+    let same = ty == c.m.exprs[b].ty
+    let plain = scalar != VOID && left.kind is .Scalar | .Vector && right.kind is .Scalar | .Vector
+    match op {
+        .AndAnd | .OrOr => if ty == BOOL && same { return BOOL },
+        .And | .Or => if plain && same && !is_float(scalar) { return ty },
+        .Xor => if plain && same && is_integer(scalar) { return ty },
+        .Equal | .NotEqual => if plain && same { return shaped(BOOL, left.n.to_u32()) },
+        .Less | .LessEqual | .Greater | .GreaterEqual => {
+            if plain && same && scalar != BOOL { return shaped(BOOL, left.n.to_u32()) }
+        }
+        _ => {
+            if scalar != VOID && scalar != BOOL {
+                let out = arithmetic(op, left, right, ty, c.m.exprs[b].ty)
+                if out != VOID {
+                    if op is .Divide | .Remainder && is_integer(scalar) && !is_constant(c, a) { divisor(c, b, at)? }
+                    return out
+                }
+            }
+        }
+    }
+    bad_operands(c, op, a, b, at)?
+    VOID
+}
+
+/// The type `+ - * / %` gives for operands of the same scalar, or `VOID`.
+priv fn arithmetic(op: Op, left: Type, right: Type, a: u32, b: u32) -> u32 {
+    let scalar = left.scalar.to_u32()
+    if left.kind is .Scalar | .Vector && right.kind is .Scalar | .Vector {
+        return if a == b || right.kind == .Scalar { a } else if left.kind == .Scalar { b } else { VOID }
+    }
+    if op != .Multiply { return if op is .Add | .Subtract && a == b && left.kind == .Matrix { a } else { VOID } }
+    match left.kind {
+        .Scalar => if right.kind == .Matrix { b } else { VOID },
+        .Vector if right.kind == .Matrix && right.rows == left.n => vector_of(scalar, right.n.to_u32()),
+        .Matrix => match right.kind {
+            .Scalar => a,
+            .Vector if right.n == left.n => vector_of(scalar, left.rows.to_u32()),
+            .Matrix if right.rows == left.n => matrix_of(scalar, right.n.to_u32(), left.rows.to_u32()),
+            _ => VOID,
+        }
+        _ => VOID,
+    }
+}
+
+/// Refuses to divide by a constant zero.
+priv fn divisor(c: Checker, b: u32, at: u32) fails { Fault } {
+    let term = term_of(c, b)
+    if term.value == NONE { return }
+    for i in 0..term.of.leaves {
+        if c.m.numbers[term.value + i] == 0 { fail Fault { at, message: "division by zero" } }
+    }
+}
+
+priv fn shift(mut c: Checker, op: Op, a: u32, b: u32, at: u32) -> u32 fails { Fault } {
+    let left = c.m.types[c.m.exprs[a].ty]
+    let right = c.m.types[c.m.exprs[b].ty]
+    let whole = left.kind is .Scalar | .Vector && is_integer(left.scalar.to_u32())
+    if !whole || right.n != left.n || right.kind != left.kind {
+        bad_operands(c, op, a, b, at)?
+    }
+    if !convert(mut c, b, shaped(U32, right.n.to_u32()))? {
+        fail Fault {
+            at
+            message: "what `${operator_text(op)}` shifts by is a `u32`, not ${shown_type(c, c.m.exprs[b].ty)}"
+        }
+    }
+    let by = term_of(c, b)
+    if by.value == NONE {
+        make_concrete(mut c, a)?
+    } else if !is_constant(c, a) {
+        for i in 0..by.of.leaves {
+            let bits = c.m.numbers[by.value + i]
+            if bits >= 32 { fail Fault { at, message: "shifted by $bits: an integer has 32 bits" } }
+        }
+    }
+    c.m.exprs[a].ty
+}

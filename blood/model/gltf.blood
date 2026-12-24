@@ -1,0 +1,803 @@
+/// Imported meshes: the subset of glTF 2.0 binary (`.glb`) a skinned, morphable character needs, and
+/// a static one (a scan: no joints, [[bake_scan]]).
+///
+/// Read: every node with a `mesh` (its primitives, in triangles, moved by the node's transform);
+/// attributes `POSITION`, `NORMAL`, `TEXCOORD_0`, `JOINTS_0`, `WEIGHTS_0` in any component type glTF
+/// allows (normalised integers included, `KHR_mesh_quantization`, sparse accessors); morph targets
+/// (`POSITION` deltas) named by `mesh.extras.targetNames`; the skin's joints (by node name; a joint's
+/// rest position is its node's world translation, its rest orientation is taken as the identity, as
+/// everywhere in this package); materials (base colour factor and texture, metallic-roughness, normal
+/// and occlusion textures, `alphaMode`, `doubleSided`, `extras.subsurface`, `extras.coat`,
+/// `extras.coatRoughness`); images embedded in the binary chunk (PNG or JPEG), kept encoded until a
+/// bake needs them.
+///
+/// Two extensions of our own: `mesh.extras.jointTargets`, per target name, a model-space offset per
+/// skin joint, so a morph that makes the body taller also moves its joints (without it the joints stay
+/// where the rest pose has them); and `mesh.extras.groom`, a coat of strands rooted on the mesh's skin
+/// ([[MeshGroom]]). The groom names its material, strand width, level-of-detail size and point spacing,
+/// and accessors (one element per lock unless said):
+///
+/// - `counts` (SCALAR): points per lock; `points` (VEC3): every lock's points one after another, root
+///   first, bind space;
+/// - `normals` (VEC3): out of the skin at the lock's root (the lock's depth is along it);
+/// - `shape` (VEC4): width at the root (metres), taper, clump (0..1 each), wave (metres at the tip);
+///   `spread` (VEC2): roundness and how unevenly its tips end (0..1 each);
+/// - `strands` (SCALAR): strands grown in it;
+/// - `root`, `tip` (VEC3): linear RGB at its root and at its tip;
+/// - `joints` (VEC2, integers): the skin's joints it moves with (its strongest under the root, and the
+///   one it blends towards); `blend` (VEC2): the second joint's weight at the root and at the tip.
+namespace ig.model
+
+/// An image file as stored: PNG or JPEG bytes.
+@derive(Eq, Show)
+pub struct EncodedImage { pub name: str, pub bytes: Vec<u8> }
+
+pub fn EncodedImage.decode(image: EncodedImage) -> Image fails { Unreadable } {
+    try { decode_image(image.bytes)? } catch { Unreadable { why } => fail Unreadable { why: "image `${image.name}`: $why" } }
+}
+
+@derive(Eq, Show)
+pub struct MeshMaterial {
+    pub name: str
+    /// Linear RGBA factor (multiplies the texture).
+    pub base_color: ig.math.Vec4 = ig.math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    /// Indices into [[MeshAsset.images]].
+    pub base_color_texture: Option<u64> = .None
+    pub metallic_roughness_texture: Option<u64> = .None
+    pub normal_texture: Option<u64> = .None
+    pub occlusion_texture: Option<u64> = .None
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    /// How much light enters the surface (skin), 0..1, from `extras.subsurface`.
+    pub subsurface: f32 = 0.0
+    /// A clear layer over it and that layer's roughness (`extras.coat`, `extras.coatRoughness`):
+    /// recipe materials that tint this one and give no `coat` take these.
+    pub coat: f32 = 0.0
+    pub coat_roughness: f32 = COAT_ROUGHNESS
+    /// Cut out where the base colour's alpha is below this (`alphaMode: MASK`).
+    pub alpha_cutoff: Option<f32> = .None
+    pub double_sided: bool = false
+}
+
+/// One vertex a morph target moves, and by how much.
+@derive(Copy, Eq, Show)
+pub struct Moved { pub vertex: u32, pub by: ig.math.Vec3 }
+
+/// One primitive: triangles of one material.
+@derive(Eq)
+pub struct Primitive {
+    pub material: u64
+    pub positions: Vec<ig.math.Vec3>
+    pub normals: Option<Vec<ig.math.Vec3>>
+    pub uvs: Vec<ig.math.Vec2>
+    /// Per vertex, indices into [[MeshAsset.joints]], with weights summing to 1.
+    pub joints: Vec<[u16; 4]>
+    pub weights: Vec<[f32; 4]>
+    pub triangles: Vec<ig.math.Triangle>
+    /// Per morph target (in [[MeshAsset.morphs]] order), what it moves.
+    pub morphs: Vec<Vec<Moved>>
+}
+
+/// A morph target.
+@derive(Eq, Show)
+pub struct Morph {
+    pub name: str
+    /// Per joint, how far a full-weight morph moves it.
+    pub joints: Vec<ig.math.Vec3>
+}
+
+/// Named morph targets, e.g. `body`, `face` and `expression`: what [[appeal]] measures distinctiveness
+/// over.
+@derive(Eq, Show)
+pub struct MorphGroup { pub name: str, pub morphs: Vec<str> }
+
+/// A parsed `.glb`.
+@derive(Eq)
+pub struct MeshAsset {
+    pub primitives: Vec<Primitive> = []
+    /// Its skin's joints, in its own rest pose.
+    pub skeleton: Skeleton = Skeleton {}
+    pub materials: Vec<MeshMaterial> = []
+    pub images: Vec<EncodedImage> = []
+    pub morphs: Vec<Morph> = []
+    /// `mesh.extras.targetGroups` (group to target names), by name.
+    pub groups: Vec<MorphGroup> = []
+    /// The coat of strands its mesh carries (`mesh.extras.groom`), if any.
+    pub groom: Option<MeshGroom> = .None
+}
+
+pub fn MeshAsset.morph(a: MeshAsset, name: str) -> Option<u64> { a.morphs.find_index({ m => m.name == name }) }
+pub fn MeshAsset.material(a: MeshAsset, name: str) -> Option<u64> { a.materials.find_index({ m => m.name == name }) }
+
+/// Joint rest positions with morph `weights` (one per [[MeshAsset.morphs]]) applied.
+pub fn MeshAsset.joint_positions(a: MeshAsset, weights: [f32]) -> Vec<ig.math.Vec3> {
+    let at = [j.at for j in a.skeleton.bones]
+    for m in 0..std.num.min(a.morphs.len(), weights.len()) {
+        if weights[m] == 0.0 { continue }
+        for j in 0..at.len() { at[j] = at[j].add(a.morphs[m].joints[j].scale(weights[m])) }
+    }
+    at
+}
+
+pub fn MeshAsset.triangles(a: MeshAsset) -> u64 { a.primitives.fold(0, { n, p => n + p.triangles.len() }) }
+
+// ---- the file's JSON -----------------------------------------------------------------------------
+// Its numbers are read as doubles and narrowed where they are used: a value halfway between two `f32`s (what
+// quantising tools write) then rounds as it does for everyone who reads the file so.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfFile {
+    nodes: Vec<GltfNode> = []
+    skins: Vec<GltfSkin> = []
+    meshes: Vec<GltfMesh> = []
+    materials: Vec<GltfMaterial> = []
+    textures: Vec<GltfTexture> = []
+    images: Vec<GltfImage> = []
+    accessors: Vec<GltfAccessor> = []
+    buffer_views: Vec<GltfView> = []
+}
+
+@derive(std.Json)
+priv struct GltfNode {
+    name: Option<str> = .None
+    children: Vec<u64> = []
+    matrix: Vec<f64> = []
+    translation: Vec<f64> = [0.0, 0.0, 0.0]
+    rotation: Vec<f64> = [0.0, 0.0, 0.0, 1.0]
+    scale: Vec<f64> = [1.0, 1.0, 1.0]
+    mesh: Option<u64> = .None
+    skin: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct GltfSkin { joints: Vec<u64> = [] }
+
+@derive(std.Json)
+priv struct GltfMesh { primitives: Vec<GltfPrimitive> = [], extras: GltfMeshExtras = GltfMeshExtras {} }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfMeshExtras {
+    target_names: Vec<str> = []
+    joint_targets: std.Map<str, Vec<Vec<f64>>> = std.Map.new()
+    target_groups: std.Map<str, Vec<str>> = std.Map.new()
+    groom: Option<GltfGroom> = .None
+}
+
+@derive(std.Json)
+priv struct GltfGroom {
+    material: u64
+    width: f64 = 0.0005
+    detail: Option<f64> = .None
+    segment: f64 = 0.02
+    counts: u64
+    points: u64
+    normals: u64
+    shape: u64
+    spread: u64
+    strands: u64
+    root: u64
+    tip: u64
+    joints: u64
+    blend: u64
+}
+
+@derive(std.Json)
+priv struct GltfPrimitive {
+    mode: u32 = 4
+    attributes: GltfAttributes
+    indices: Option<u64> = .None
+    material: Option<u64> = .None
+    targets: Vec<GltfTarget> = []
+}
+
+@derive(std.Json)
+priv struct GltfAttributes {
+    @std.Json(rename: "POSITION") position: u64
+    @std.Json(rename: "NORMAL") normal: Option<u64> = .None
+    @std.Json(rename: "TEXCOORD_0") uv: Option<u64> = .None
+    @std.Json(rename: "JOINTS_0") joints: Option<u64> = .None
+    @std.Json(rename: "WEIGHTS_0") weights: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct GltfTarget { @std.Json(rename: "POSITION") position: Option<u64> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfMaterial {
+    name: Option<str> = .None
+    pbr_metallic_roughness: GltfPbr = GltfPbr {}
+    normal_texture: Option<GltfTextureRef> = .None
+    occlusion_texture: Option<GltfTextureRef> = .None
+    alpha_mode: str = "OPAQUE"
+    alpha_cutoff: f64 = 0.5
+    double_sided: bool = false
+    extras: GltfMaterialExtras = GltfMaterialExtras {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfPbr {
+    base_color_factor: Vec<f64> = [1.0, 1.0, 1.0, 1.0]
+    base_color_texture: Option<GltfTextureRef> = .None
+    metallic_roughness_texture: Option<GltfTextureRef> = .None
+    metallic_factor: f64 = 1.0
+    roughness_factor: f64 = 1.0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfMaterialExtras { subsurface: f64 = 0.0, coat: f64 = 0.0, coat_roughness: Option<f64> = .None }
+
+@derive(std.Json)
+priv struct GltfTextureRef { index: u64 }
+
+@derive(std.Json)
+priv struct GltfTexture { source: Option<u64> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfImage { name: Option<str> = .None, buffer_view: Option<u64> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfAccessor {
+    buffer_view: Option<u64> = .None
+    byte_offset: u64 = 0
+    component_type: u32
+    normalized: bool = false
+    count: u64
+    @std.Json(rename: "type") kind: str
+    sparse: Option<GltfSparse> = .None
+}
+
+@derive(std.Json)
+priv struct GltfSparse { count: u64, indices: GltfSparseIndices, values: GltfSparseValues }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfSparseIndices { buffer_view: u64, byte_offset: u64 = 0, component_type: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfSparseValues { buffer_view: u64, byte_offset: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfView { buffer: u64, byte_offset: u64 = 0, byte_length: u64, byte_stride: u64 = 0 }
+
+// ---- the binary chunk ----------------------------------------------------------------------------
+
+/// Elements of the binary chunk: `count` of `components` numbers each, `stride` bytes apart.
+@derive(Copy)
+priv struct Elements {
+    from: u64
+    stride: u64
+    count: u64
+    components: u64
+    /// glTF's component type, and whether integers stand for 0..1 (or -1..1).
+    kind: u32
+    normalized: bool
+}
+
+priv fn component_size(kind: u32) -> u64 fails { Unreadable } {
+    match kind {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        _ => fail Unreadable { why: "component type $kind unsupported" },
+    }
+}
+
+/// Refuses the kinds of component glTF gives no indices, joints and counts in.
+priv fn unsigned(kind: u32) -> () fails { Unreadable } {
+    match kind {
+        5121 | 5123 | 5125 => {},
+        _ => fail Unreadable { why: "component type $kind, where unsigned integers are wanted" },
+    }
+}
+
+/// Where element `i` starts. [[GltfFile.elements]] saw that all of them are in the chunk, so nothing overflows; were
+/// it not so, the read would stop at the chunk's end.
+@inline(always)
+@overflow(wrap)
+priv fn Elements.at(e: Elements, i: u64) -> u64 { e.from + i * e.stride }
+
+@inline(always)
+priv fn float_at(bin: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bin, at)) }
+
+/// Number `component` of element `element`, as a float.
+@inline
+@overflow(wrap)
+priv fn Elements.float(e: Elements, bin: [u8], element: u64, component: u64) -> f32 {
+    let at = e.at(element)
+    match e.kind {
+        5126 => float_at(bin, at + component * 4),
+        5125 => std.bytes.load_u32_le(bin, at + component * 4).to_f32(),
+        5123 => {
+            let x = std.bytes.load_u16_le(bin, at + component * 2).to_f32()
+            if e.normalized { x / 65535.0 } else { x }
+        }
+        5122 => {
+            let raw = std.bytes.load_u16_le(bin, at + component * 2).to_i32()
+            let x = (raw - ((raw & 0x8000) << 1)).to_f32()
+            if e.normalized { (x / 32767.0).max(-1.0) } else { x }
+        }
+        5121 => {
+            let x = bin[at + component].to_f32()
+            if e.normalized { x / 255.0 } else { x }
+        }
+        _ => {
+            let raw = bin[at + component].to_i32()
+            let x = (raw - ((raw & 0x80) << 1)).to_f32()
+            if e.normalized { (x / 127.0).max(-1.0) } else { x }
+        }
+    }
+}
+
+/// The same number as the unsigned integer it is stored as (indices, joints, counts): [[unsigned]] kinds only.
+@inline
+@overflow(wrap)
+priv fn Elements.integer(e: Elements, bin: [u8], element: u64, component: u64) -> u64 {
+    let at = e.at(element)
+    match e.kind {
+        5125 => std.bytes.load_u32_le(bin, at + component * 4).to_u64(),
+        5123 => std.bytes.load_u16_le(bin, at + component * 2).to_u64(),
+        _ => bin[at + component].to_u64(),
+    }
+}
+
+/// Where buffer view `index` starts and how long it is.
+priv fn GltfFile.view_span(g: GltfFile, bin: [u8], index: u64) -> (u64, u64) fails { Unreadable } {
+    let .Some(v) = g.buffer_views.get_view(index) else { fail Unreadable { why: "bufferView $index missing" } }
+    if v.buffer != 0 { fail Unreadable { why: "only the binary chunk's buffer (0) is supported" } }
+    if v.byte_offset > bin.len() || v.byte_length > bin.len() - v.byte_offset {
+        fail Unreadable { why: "bufferView $index outside the buffer" }
+    }
+    (v.byte_offset, v.byte_length)
+}
+
+/// `count` elements `offset` bytes into view `view`.
+priv fn GltfFile.elements(
+    g: GltfFile, bin: [u8], view: u64, offset: u64, stride: u64, kind: u32, normalized: bool, count: u64, components: u64,
+) -> Elements fails { Unreadable } {
+    let (from, length) = g.view_span(bin, view)?
+    let size = component_size(kind)? * components
+    let step = if stride == 0 { size } else { stride }
+    let fits = offset <= length && size <= length - offset && count <= 1 + (length - offset - size) / step
+    if !fits {
+        if count > 0 { fail Unreadable { why: "accessor reaches past its bufferView" } }
+        return Elements { from, stride: step, count, components, kind, normalized }
+    }
+    Elements { from: from + offset, stride: step, count, components, kind, normalized }
+}
+
+/// The most elements an accessor may say it has (a sparse one needs no bytes for them).
+priv const MAX_ELEMENTS: u64 = 1 << 24
+
+priv fn GltfFile.accessor(g: GltfFile, index: u64, components: u64) -> view GltfAccessor fails { Unreadable } {
+    let .Some(a) = g.accessors.get_view(index) else { fail Unreadable { why: "accessor $index missing" } }
+    let has: u64 = match a.kind {
+        "SCALAR" => 1,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        _ => fail Unreadable { why: "accessor $index: type ${a.kind} unsupported" },
+    }
+    if a.count > MAX_ELEMENTS { fail Unreadable { why: "accessor $index has ${a.count} elements (at most $MAX_ELEMENTS)" } }
+    if has != components { fail Unreadable { why: "accessor $index has $has components, not $components" } }
+    a
+}
+
+/// Accessor `index`'s numbers, `components` an element (normalised integers mapped to 0..1 or -1..1).
+priv fn GltfFile.floats(g: GltfFile, bin: [u8], index: u64, components: u64) -> Vec<f32> fails { Unreadable } {
+    let a = g.accessor(index, components)?
+    let out: Vec<f32> = Vec.filled(a.count * components, 0.0)
+    if a.buffer_view is .Some(view) {
+        let e = g.elements(bin, view, a.byte_offset, g.stride(view), a.component_type, a.normalized, a.count, components)?
+        if e.kind == 5126 {
+            let n: u64 = 0
+            for i in 0..e.count {
+                let at = e.at(i)
+                for _ in 0..components {
+                    out[n] = float_at(bin, at)
+                    at += 4
+                    n += 1
+                }
+            }
+        } else {
+            for i in 0..e.count {
+                for c in 0..components { out[i * components + c] = e.float(bin, i, c) }
+            }
+        }
+    }
+    if a.sparse is .Some(s) {
+        unsigned(s.indices.component_type)?
+        let which = g.elements(bin, s.indices.buffer_view, s.indices.byte_offset, 0, s.indices.component_type, false, s.count, 1)?
+        let to = g.elements(bin, s.values.buffer_view, s.values.byte_offset, 0, a.component_type, a.normalized, s.count, components)?
+        for i in 0..s.count {
+            let at = which.integer(bin, i, 0)
+            if at >= a.count { fail Unreadable { why: "sparse index out of range" } }
+            for c in 0..components { out[at * components + c] = to.float(bin, i, c) }
+        }
+    }
+    out
+}
+
+priv fn GltfFile.stride(g: GltfFile, view: u64) -> u64 {
+    if g.buffer_views.get_view(view) is .Some(v) { v.byte_stride } else { 0 }
+}
+
+/// An accessor of integers (indices, joints, counts), to read with [[Elements.integer]].
+priv fn GltfFile.integers(g: GltfFile, bin: [u8], index: u64, components: u64) -> Elements fails { Unreadable } {
+    let a = g.accessor(index, components)?
+    if a.sparse.is_some() { fail Unreadable { why: "sparse integer accessors are unsupported" } }
+    unsigned(a.component_type)?
+    let .Some(view) = a.buffer_view else { fail Unreadable { why: "integer accessor without bufferView" } }
+    g.elements(bin, view, a.byte_offset, g.stride(view), a.component_type, false, a.count, components)?
+}
+
+priv fn GltfFile.points(g: GltfFile, bin: [u8], index: u64) -> Vec<ig.math.Vec3> fails { Unreadable } {
+    let a = g.accessor(index, 3)?
+    if a.component_type == 5126 && a.sparse is .None && a.buffer_view is .Some(view) {
+        let e = g.elements(bin, view, a.byte_offset, g.stride(view), a.component_type, false, a.count, 3)?
+        return Vec.from_fn(e.count, { i =>
+            let at = e.at(i)
+            ig.math.vec3(float_at(bin, at), float_at(bin, at + 4), float_at(bin, at + 8))
+        })
+    }
+    triples(g.floats(bin, index, 3)?)
+}
+
+priv fn triples(xs: [f32]) -> Vec<ig.math.Vec3> {
+    Vec.from_fn(xs.len() / 3, { i => ig.math.vec3(xs[i * 3], xs[i * 3 + 1], xs[i * 3 + 2]) })
+}
+
+// ---- nodes ---------------------------------------------------------------------------------------
+
+priv fn triple(xs: [f64]) -> ig.math.Vec3 fails { Unreadable } {
+    if xs.len() != 3 { fail Unreadable { why: "3 numbers wanted, not ${xs.len()}" } }
+    ig.math.vec3(xs[0].to_f32(), xs[1].to_f32(), xs[2].to_f32())
+}
+
+priv fn quad(xs: [f64], at: u64) -> ig.math.Vec4 fails { Unreadable } {
+    if at + 4 > xs.len() { fail Unreadable { why: "4 numbers wanted, not ${xs.len()}" } }
+    ig.math.Vec4 { x: xs[at].to_f32(), y: xs[at + 1].to_f32(), z: xs[at + 2].to_f32(), w: xs[at + 3].to_f32() }
+}
+
+/// Where a node puts what it holds, in its parent.
+priv fn GltfNode.local(node: GltfNode) -> ig.math.Mat4 fails { Unreadable } {
+    let m = node.matrix
+    if m.len() == 16 {
+        return ig.math.Mat4 { x: quad(m, 0)?, y: quad(m, 4)?, z: quad(m, 8)?, w: quad(m, 12)? }
+    }
+    let ig.math.Vec4 { x, y, z, w } = quad(node.rotation, 0)?
+    let s = triple(node.scale)?
+    let t = triple(node.translation)?
+    ig.math.Mat4 {
+        x: ig.math.Vec4 { x: (1.0 - 2.0 * (y * y + z * z)) * s.x, y: 2.0 * (x * y + z * w) * s.x, z: 2.0 * (x * z - y * w) * s.x, w: 0.0 },
+        y: ig.math.Vec4 { x: 2.0 * (x * y - z * w) * s.y, y: (1.0 - 2.0 * (x * x + z * z)) * s.y, z: 2.0 * (y * z + x * w) * s.y, w: 0.0 },
+        z: ig.math.Vec4 { x: 2.0 * (x * z + y * w) * s.z, y: 2.0 * (y * z - x * w) * s.z, z: (1.0 - 2.0 * (x * x + y * y)) * s.z, w: 0.0 },
+        w: ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: 1.0 },
+    }
+}
+
+/// The file's nodes as a tree: each one's parent, how it stands in the scene, and which of the skins'
+/// joints it is.
+priv struct Tree { parent: Vec<Option<u64>>, world: Vec<ig.math.Mat4>, joint: Vec<Option<u64>>, skeleton: Skeleton = Skeleton {} }
+
+/// The joint nearest above node `n`.
+priv fn Tree.joint_above(t: Tree, n: u64) -> Option<u64> {
+    let up = t.parent[n]
+    while up is .Some(p) {
+        if t.joint[p].is_some() { return t.joint[p] }
+        up = t.parent[p]
+    }
+    .None
+}
+
+priv fn GltfFile.tree(g: GltfFile) -> Tree fails { Unreadable } {
+    let n = g.nodes.len()
+    let t = Tree { parent: Vec.filled(n, .None), world: [node.local()? for node in g.nodes], joint: Vec.filled(n, .None) }
+    for i in 0..n {
+        for c in g.nodes[i].children {
+            if c < n { t.parent[c] = .Some(i) }
+        }
+    }
+    // Parents before children.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..n {
+        let depth: u64 = 0
+        let up = t.parent[i]
+        while up is .Some(p) {
+            if depth == n { fail Unreadable { why: "node $i is its own ancestor" } }
+            depth += 1
+            up = t.parent[p]
+        }
+        order.push((depth, i))
+    }
+    order.sort()
+    let joints: std.Set<u64> = std.Set.new()
+    for skin in g.skins {
+        for j in skin.joints {
+            if j >= n { fail Unreadable { why: "skin joint $j is not a node" } }
+            joints.insert(j)
+        }
+    }
+    let names: std.Set<str> = std.Set.new()
+    for (_, i) in order {
+        if t.parent[i] is .Some(p) {
+            let m = t.world[i]
+            let up = t.world[p]
+            t.world[i] = up.mul(m)
+        }
+        if !joints.contains(i) { continue }
+        let at = t.world[i].w
+        let name = g.nodes[i].name.clone() ?? "joint$i"
+        if names.contains(name) { fail Unreadable { why: "two joints are named `$name`" } }
+        names.insert(name.clone())
+        t.joint[i] = .Some(t.skeleton.bones.len())
+        t.skeleton.bones.push(Bone { name, parent: t.joint_above(i), at: ig.math.vec3(at.x, at.y, at.z) })
+    }
+    t
+}
+
+// ---- the asset -----------------------------------------------------------------------------------
+
+/// Parse a glTF 2.0 binary.
+pub fn parse_glb(bytes: [u8]) -> MeshAsset fails { Unreadable } {
+    if bytes.len() < 20 || bytes[0..4] != b"glTF" { fail Unreadable { why: "not a glTF binary (.glb)" } }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != 2 { fail Unreadable { why: "glTF container version $version; only 2 is supported" } }
+    let json: Option<(u64, u64)> = .None
+    let bin: (u64, u64) = (0, 0)
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let end = at + 8 + std.bytes.load_u32_le(bytes, at).to_u64()
+        if end > bytes.len() { fail Unreadable { why: "truncated chunk" } }
+        match std.bytes.load_u32_le(bytes, at + 4) {
+            0x4e4f_534a => json = .Some((at + 8, end)),
+            0x004e_4942 => bin = (at + 8, end),
+            _ => {}
+        }
+        at = (end + 3) / 4 * 4
+    }
+    let .Some((from, to)) = json else { fail Unreadable { why: "no JSON chunk" } }
+    let file: GltfFile = try { std.json.decode_bytes(bytes[from..to])? } catch {
+        bad => fail Unreadable { why: "glTF JSON: ${bad.format()}" }
+    }
+    file.asset(bytes[bin.0..bin.1])?
+}
+
+priv fn GltfFile.image_of(g: GltfFile, texture: Option<GltfTextureRef>) -> Option<u64> {
+    let .Some(t) = texture else { return .None }
+    let .Some(entry) = g.textures.get_view(t.index) else { return .None }
+    let .Some(source) = entry.source else { return .None }
+    if source < g.images.len() { .Some(source) } else { .None }
+}
+
+priv fn GltfFile.material(g: GltfFile, index: u64) -> MeshMaterial fails { Unreadable } {
+    let m = g.materials[index]
+    let pbr = m.pbr_metallic_roughness
+    MeshMaterial {
+        name: m.name.clone() ?? "material$index",
+        base_color: quad(pbr.base_color_factor, 0)?,
+        base_color_texture: g.image_of(pbr.base_color_texture),
+        metallic_roughness_texture: g.image_of(pbr.metallic_roughness_texture),
+        normal_texture: g.image_of(m.normal_texture),
+        occlusion_texture: g.image_of(m.occlusion_texture),
+        metallic: pbr.metallic_factor.to_f32(),
+        roughness: pbr.roughness_factor.to_f32(),
+        subsurface: m.extras.subsurface.to_f32().clamp(0.0, 1.0),
+        coat: m.extras.coat.to_f32().clamp(0.0, 1.0),
+        coat_roughness: if m.extras.coat_roughness is .Some(r) { r.to_f32().clamp(0.02, 1.0) } else { COAT_ROUGHNESS },
+        alpha_cutoff: match m.alpha_mode {
+            "MASK" => .Some(m.alpha_cutoff.to_f32()),
+            "BLEND" => .Some(0.5),
+            _ => .None,
+        },
+        double_sided: m.double_sided,
+    }
+}
+
+/// Which of `asset`'s morphs is `name`, added if there is none.
+priv fn MeshAsset.ensure_morph(mut asset: MeshAsset, move name: str) -> u64 {
+    if asset.morph(name) is .Some(k) { return k }
+    asset.morphs.push(Morph { name, joints: Vec.filled(asset.skeleton.bones.len(), ig.math.Vec3.ZERO) })
+    asset.morphs.len() - 1
+}
+
+priv fn GltfFile.asset(g: GltfFile, bin: [u8]) -> MeshAsset fails { Unreadable } {
+    let tree = g.tree()?
+    let asset = MeshAsset { skeleton: tree.skeleton.clone() }
+    for i in 0..g.images.len() {
+        let .Some(view) = g.images[i].buffer_view else {
+            fail Unreadable { why: "image $i: only images embedded in the .glb are supported (no external URIs)" }
+        }
+        let (from, length) = g.view_span(bin, view)?
+        asset.images.push(EncodedImage { name: g.images[i].name.clone() ?? "image$i", bytes: bin[from..from + length].to_vec() })
+    }
+    for i in 0..g.materials.len() { asset.materials.push(g.material(i)?) }
+    // Meshes, through the nodes that place them.
+    for n in 0..g.nodes.len() {
+        let .Some(which) = g.nodes[n].mesh else { continue }
+        let .Some(mesh) = g.meshes.get_view(which) else { continue }
+        // The skin's joint list, mapped to ours.
+        let joints: Vec<u64> = []
+        if g.nodes[n].skin is .Some(s) {
+            if g.skins.get_view(s) is .Some(skin) {
+                for j in skin.joints { joints.push(tree.joint[j] ?? 0) }
+            }
+        }
+        for name in mesh.extras.target_names {
+            let .Some(offsets) = mesh.extras.joint_targets.get_view(name) else { continue }
+            let k = asset.ensure_morph(name.clone())
+            for j in mut asset.morphs[k].joints { j = ig.math.Vec3.ZERO }
+            for i in 0..std.num.min(offsets.len(), joints.len()) { asset.morphs[k].joints[joints[i]] = triple(offsets[i])? }
+        }
+        for name in mesh.extras.target_names { let _ = asset.ensure_morph(name.clone()) }
+        if mesh.extras.groom is .Some(groom) {
+            if asset.groom.is_some() { fail Unreadable { why: "two meshes carry a groom" } }
+            asset.groom = .Some(try { g.groom(bin, groom, joints)? } catch {
+                Unreadable { why } => fail Unreadable { why: "mesh node $n: groom: $why" }
+            })
+        }
+        // A mesh without a skin follows the nearest joint above its node, or the first joint (with none at
+        // all, a scan, its vertices name joint 0 of none), and stands where its node does. Skinned meshes
+        // are in bind space already.
+        let place = if joints.is_empty() { tree.world[n] } else { Rigid.IDENTITY.to_mat4() }
+        let rigid = (tree.joint_above(n) ?? 0).to_u16()
+        for p in 0..mesh.primitives.len() {
+            try { g.primitive(bin, mesh.primitives[p], mesh.extras.target_names, joints, rigid, place, mut asset)? } catch {
+                Unreadable { why } => fail Unreadable { why: "mesh node $n, primitive $p: $why" }
+            }
+        }
+    }
+    for p in mut asset.primitives {
+        while p.morphs.len() < asset.morphs.len() { p.morphs.push([]) }
+    }
+    if asset.primitives.is_empty() { fail Unreadable { why: "no meshes" } }
+    for mesh in g.meshes {
+        if mesh.extras.target_groups.is_empty() { continue }
+        mesh.extras.target_groups.for_each({ name, morphs => asset.groups.push(MorphGroup { name: name.clone(), morphs: morphs.clone() }) })
+        asset.groups.sort_by({ a, b => a.name.cmp(b.name) })
+        break
+    }
+    asset
+}
+
+priv fn GltfFile.primitive(
+    g: GltfFile, bin: [u8], p: GltfPrimitive, targets: [str], joints: [u64], rigid: u16, place: ig.math.Mat4, mut asset: MeshAsset,
+) -> () fails { Unreadable } {
+    if p.mode != 4 { fail Unreadable { why: "only triangle lists are supported" } }
+    let positions = g.points(bin, p.attributes.position)?
+    let count = positions.len()
+    for v in mut positions { v = place.point(v) }
+    let normals: Option<Vec<ig.math.Vec3>> = .None
+    if p.attributes.normal is .Some(a) {
+        let read = g.points(bin, a)?
+        if read.len() != count { fail Unreadable { why: "${read.len()} normals for $count vertices" } }
+        for v in mut read { v = place.turn(v).normalize_or_zero() }
+        normals = .Some(read)
+    }
+    let uvs: Vec<ig.math.Vec2> = Vec.filled(count, ig.math.Vec2.ZERO)
+    if p.attributes.uv is .Some(a) {
+        let xs = g.floats(bin, a, 2)?
+        if xs.len() != count * 2 { fail Unreadable { why: "${xs.len() / 2} TEXCOORD_0 for $count vertices" } }
+        for i in 0..count { uvs[i] = ig.math.vec2(xs[i * 2], xs[i * 2 + 1]) }
+    }
+    let bound: Vec<[u16; 4]> = Vec.filled(count, [rigid, 0, 0, 0])
+    let weights: Vec<[f32; 4]> = Vec.filled(count, [1.0, 0.0, 0.0, 0.0])
+    if !joints.is_empty() && p.attributes.joints is .Some(ja) && p.attributes.weights is .Some(wa) {
+        let js = g.integers(bin, ja, 4)?
+        let ws = g.floats(bin, wa, 4)?
+        if js.count != count || ws.len() != count * 4 { fail Unreadable { why: "JOINTS_0 / WEIGHTS_0 are not one per vertex" } }
+        for v in 0..count {
+            let total = 0.0f32
+            for k in 0..4 { total += ws[v * 4 + k].max(0.0) }
+            if total <= 0.0 { continue }
+            for k in 0..4 {
+                let w = ws[v * 4 + k].max(0.0)
+                weights[v][k] = w / total
+                if w > 0.0 {
+                    let j = js.integer(bin, v, k)
+                    if j >= joints.len() { fail Unreadable { why: "joint $j outside the skin" } }
+                    bound[v][k] = joints[j].to_u16()
+                } else {
+                    bound[v][k] = 0
+                }
+            }
+        }
+    }
+    let indices: Vec<u32> = if p.indices is .Some(a) {
+        let e = g.integers(bin, a, 1)?
+        Vec.from_fn(e.count, { i => e.integer(bin, i, 0).to_u32() })
+    } else {
+        Vec.from_fn(count, { i => i.to_u32() })
+    }
+    if indices.len() % 3 != 0 || indices.any({ i => i.to_u64() >= count }) { fail Unreadable { why: "bad triangle indices" } }
+    let morphs: Vec<Vec<Moved>> = Vec.from_fn(asset.morphs.len(), { _ => [] })
+    for t in 0..p.targets.len() {
+        let .Some(a) = p.targets[t].position else { continue }
+        let k = asset.ensure_morph(if t < targets.len() { targets[t].clone() } else { "target$t" })
+        while morphs.len() <= k { morphs.push([]) }
+        let by = g.points(bin, a)?
+        if by.len() != count { fail Unreadable { why: "target $t has ${by.len()} deltas for $count vertices" } }
+        morphs[k] = []
+        for v in 0..count {
+            if by[v] == ig.math.Vec3.ZERO { continue }
+            morphs[k].push(Moved { vertex: v.to_u32(), by: place.turn(by[v]) })
+        }
+    }
+    let material = if p.material is .Some(m) {
+        if m >= g.materials.len() { fail Unreadable { why: "material $m missing" } }
+        m
+    } else {
+        if asset.material("default").is_none() { asset.materials.push(MeshMaterial { name: "default" }) }
+        asset.material("default") ?? 0
+    }
+    let triangles = Vec.from_fn(indices.len() / 3, { t =>
+        ig.math.Triangle { a: indices[t * 3], b: indices[t * 3 + 1], c: indices[t * 3 + 2] }
+    })
+    asset.primitives.push(Primitive { material, positions, normals, uvs, joints: bound, weights, triangles, morphs })
+}
+
+/// A mesh's coat; `joints` maps its skin's joints to ours.
+priv fn GltfFile.groom(g: GltfFile, bin: [u8], spec: GltfGroom, joints: [u64]) -> MeshGroom fails { Unreadable } {
+    if spec.material >= g.materials.len() { fail Unreadable { why: "no `material` of the asset's" } }
+    let counts = g.integers(bin, spec.counts, 1)?
+    let pairs = g.integers(bin, spec.joints, 2)?
+    let points = g.points(bin, spec.points)?
+    let normals = g.points(bin, spec.normals)?
+    let shape = g.floats(bin, spec.shape, 4)?
+    let spread = g.floats(bin, spec.spread, 2)?
+    let strands = g.floats(bin, spec.strands, 1)?
+    let root = g.points(bin, spec.root)?
+    let tip = g.points(bin, spec.tip)?
+    let blend = g.floats(bin, spec.blend, 2)?
+    let n = counts.count
+    let per_lock = [
+        pairs.count, normals.len(), shape.len() / 4, spread.len() / 2, strands.len(), root.len(), tip.len(), blend.len() / 2,
+    ]
+    if per_lock.any({ k => k != n }) { fail Unreadable { why: "its per-lock accessors do not all have $n elements" } }
+    let locks: Vec<MeshLock> = []
+    let at: u64 = 0
+    for l in 0..n {
+        let count = counts.integer(bin, l, 0)
+        if count < 2 || count > MAX_LOCK_POINTS { fail Unreadable { why: "lock $l has $count points (2 to $MAX_LOCK_POINTS)" } }
+        if at + count > points.len() { fail Unreadable { why: "`counts` does not add up to the points" } }
+        let bound: [u64; 2] = [0, 0]
+        for k in 0..2 {
+            let j = pairs.integer(bin, l, k)
+            if j >= joints.len() { fail Unreadable { why: "joint $j outside the skin" } }
+            bound[k] = joints[j]
+        }
+        locks.push(MeshLock {
+            points: points[at..at + count].to_vec(),
+            normal: normals[l].normalize_or_zero(),
+            width: shape[l * 4].max(0.0),
+            taper: shape[l * 4 + 1].clamp(0.0, 1.0),
+            clump: shape[l * 4 + 2].clamp(0.0, 1.0),
+            wave: shape[l * 4 + 3].max(0.0),
+            round: spread[l * 2].clamp(0.0, 1.0),
+            stagger: spread[l * 2 + 1].clamp(0.0, 1.0),
+            strands: strands[l].clamp(1.0, 400.0).to_u16(),
+            root: root[l],
+            tip: tip[l],
+            joints: (bound[0], bound[1]),
+            blend: (blend[l * 2].clamp(0.0, 1.0), blend[l * 2 + 1].clamp(0.0, 1.0)),
+        })
+        at += count
+    }
+    if at != points.len() { fail Unreadable { why: "`counts` does not add up to the points" } }
+    let detail = if spec.detail is .Some(d) { d.to_f32() } else { HEAD_DETAIL }
+    MeshGroom {
+        material: spec.material,
+        width: spec.width.to_f32(),
+        detail: detail.max(0.01),
+        segment: spec.segment.to_f32().max(0.002),
+        locks,
+    }
+}

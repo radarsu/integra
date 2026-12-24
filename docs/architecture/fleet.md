@@ -36,12 +36,13 @@ while a write is in progress go out in one write, and every link is bounded in f
 queued bytes (`Bounds`): past them a call fails with `LinkError::Full` rather than wait.
 
 **Sign-in.** A node asks the control plane who a name, password or token is
-(`ControlRequest::Authenticate`; throttled per name and per address, fleet-wide), makes and deletes
-characters through it, and asks where the character plays (`Route`): a match that holds it, else
-its home, else the place its `Hello` wants if open, else founding (`Found`, built on a node of the
-player's region) or `PlaceNeeded`. If that partition is here, the node takes a seat, asks the
-control plane to `Claim` the character (which ends the account's session anywhere else with a
-`Kick`: an account plays one character at a time, fleet-wide), and seats it. If it is elsewhere,
+(`ControlRequest::Authenticate`; throttled per name and per address, fleet-wide; a few passwords
+hashed at once and `MOST_HASHING` waiting at most, whoever comes with one more refused as `Full`),
+makes and deletes characters through it, and asks where the character plays (`Route`): a match that
+holds it, else its home, else the place its `Hello` wants if open, else founding (`Found`, built on
+a node of the player's region) or `PlaceNeeded`. If that partition is here, the node takes a seat,
+asks the control plane to `Claim` the character (which ends the account's session anywhere else with
+a `Kick`: an account plays one character at a time, fleet-wide), and seats it. If it is elsewhere,
 the node asks that node to admit the player (`PeerRequest::Admit`); that node keeps a seat with
 the traveller's character, profile, record and arrival, and answers a ticket (good once, for
 `TICKET_LIFE`), and the client hears `Redirect { url, ticket, partition, token }` and connects
@@ -101,7 +102,8 @@ out), saves the partition, flushes its journal, lets it go and says `Unhosted` o
 written; only then is it given, under a new epoch, to a node of the new region (or to any node
 once it has waited `--grace-secs` for one there), which loads it journal and all. Nobody is
 seated in it meanwhile, and whoever arrives is asked to come back in a moment. A holder lost
-mid-move leaves the partition to the new region all the same.
+mid-move leaves the partition to the new region all the same; one that comes back with it still
+hosted is told `Unhost` again.
 
 **Running one.** Every server is the same binary, and every node and the control plane must run
 the same build (`Build`: game, schema, protocol, commit; a node of another build, or an unknown

@@ -296,10 +296,7 @@ pub fn resources(p: &mut Planner) {
             };
             if !from.is_some_and(|from| link(p, kind_index, &kind, from)) {
                 if let Some((_, before)) = graded {
-                    for (i, j, height, weight) in before {
-                        p.land.ground.heights.set(i, j, height);
-                        p.graded.set(i, j, weight);
-                    }
+                    give_back(p, before);
                 }
                 for (i, j) in held.unwrap_or_default() {
                     p.claim.set(i, j, Claim::Free as u8);
@@ -389,10 +386,7 @@ pub fn after_town(p: &mut Planner) {
                     Some(road)
                 });
                 if laid.is_none() {
-                    for (i, j, height, weight) in before {
-                        p.land.ground.heights.set(i, j, height);
-                        p.graded.set(i, j, weight);
-                    }
+                    give_back(p, before);
                     continue;
                 }
                 p.claim_disc([x, z], resource.radius, Claim::Yard);
@@ -558,18 +552,31 @@ fn open_yard(p: &Planner, centre: [f32; 2], radius: f32) -> bool {
             .all(|(i, j)| p.claim.get(i, j) != Claim::Building as u8)
 }
 
+/// A sample of the ground as it was before a yard was levelled: `(i, j, height, graded, graded_by)`.
+type Was = (usize, usize, f32, f32, u32);
+
 /// Level a yard of `radius` round `centre` to the mean ground under it, blending into the land
-/// round it: the level, and the ground it changed as it was (`(i, j, height, graded)`).
-fn grade_yard(p: &mut Planner, centre: [f32; 2], radius: f32) -> (f32, Vec<(usize, usize, f32, f32)>) {
+/// round it: the level, and the ground it changed as it was (see [`give_back`]).
+fn grade_yard(p: &mut Planner, centre: [f32; 2], radius: f32) -> (f32, Vec<Was>) {
     let [x, z] = centre;
     let reach = radius + p.recipe.grading.blend * 2.0;
-    let before: Vec<(usize, usize, f32, f32)> = p
+    let before: Vec<Was> = p
         .samples_in([x - reach, z - reach, x + reach, z + reach])
-        .map(|(i, j)| (i, j, p.land.ground.heights.get(i, j), p.graded.get(i, j)))
+        .map(|(i, j)| (i, j, p.land.ground.heights.get(i, j), p.graded.get(i, j), p.graded_by.get(i, j)))
         .collect();
     let level = p.ground_under([x - radius, z - radius, x + radius, z + radius]).mean;
     p.grade_disc(centre, radius, level, p.recipe.grading.blend * 2.0);
     (level, before)
+}
+
+/// Give a levelled yard up: the ground as it was `before`, whoever graded it included, so a road
+/// taken up later still gives back what it had graded there (`crate::prune`).
+fn give_back(p: &mut Planner, before: Vec<Was>) {
+    for (i, j, height, weight, by) in before {
+        p.land.ground.heights.set(i, j, height);
+        p.graded.set(i, j, weight);
+        p.graded_by.set(i, j, by);
+    }
 }
 
 /// Join node `n` to the network (searched from `n`, so only the ground round it is explored):
@@ -1343,4 +1350,41 @@ fn grade_road(p: &mut Planner, index: u32) {
         }
     }
     p.grading = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use integra_terrain::Land;
+    use serde_json::json;
+
+    use super::*;
+    use crate::tests::{town_json, valley};
+    use crate::{Blocks, Recipe};
+
+    /// A yard is levelled before its road is sought, and given up again where none reaches it: a
+    /// road whose shoulder it reached over still owns the ground it graded, so taken up later it
+    /// gives it back.
+    #[test]
+    fn a_yard_given_up_leaves_a_road_the_ground_it_graded() {
+        let land = Land::shape(&valley(), 3);
+        let patch = json!({ "prune": { "detour": 2.0, "past": 2.0 } });
+        let recipe = Recipe::patched(&town_json().to_string(), &patch).unwrap();
+        let mut p = Planner::new(&land, &recipe, &Blocks, 3);
+        place_core(&mut p, None);
+        let untouched = p.land.ground.heights.clone();
+        // A lane that serves nothing, and a yard whose edge reaches over its shoulder.
+        let [cx, _, cz] = p.core;
+        let start = [cx - 12.0, cz + recipe.core.keep + 12.0];
+        let lane = recipe.roads.iter().position(|r| r.name == "lane").unwrap();
+        lay(&mut p, lane, &[start, [start[0] + 24.0, start[1]]], &[]).expect("a lane");
+        let (heights, graded, graded_by) = (p.land.ground.heights.clone(), p.graded.clone(), p.graded_by.clone());
+        let (_, before) = grade_yard(&mut p, [start[0] + 12.0, start[1] + 8.0], 6.0);
+        assert!(p.graded_by.data != graded_by.data, "the yard reaches the lane's shoulder");
+        give_back(&mut p, before);
+        assert!(p.graded_by.data == graded_by.data, "the lane's ground is the lane's again");
+        assert!(p.land.ground.heights.data == heights.data && p.graded.data == graded.data);
+        crate::prune::prune(&mut p);
+        assert!(p.roads.is_empty());
+        assert!(p.land.ground.heights.data == untouched.data, "the lane taken up gave its ground back");
+    }
 }

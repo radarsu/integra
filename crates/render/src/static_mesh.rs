@@ -102,7 +102,7 @@ use integra_math::hash::Fnv64;
 
 use crate::bound::Bound;
 use crate::cull::{self, CullCamera, Culling};
-use crate::{packed, uploads};
+use crate::{gpu, packed, uploads};
 use crate::visibility::{
     Buckets, Fades, InstanceSet, Leaving, MeshView, Sphere, ViewCull, ViewPlan, enclosing, instance_sphere, view_ranges,
 };
@@ -121,7 +121,7 @@ pub(crate) use chunks::{Page, multi_draw_features};
 pub use lods::{LOD_BAND, Level, Lods, MAX_LEVELS};
 
 use layouts::{merged_bytes, merged_vertex_bytes, plain_offsets, plain_strides};
-use retained::write_merged;
+use retained::{mergeable, write_merged};
 
 pub(crate) use layouts::{VertexLayouts, vertex_layouts};
 
@@ -698,6 +698,7 @@ struct Draw {
     /// It leaves out no fragment in the camera's view (*Solid draws*).
     solid: bool,
 }
+#[derive(Clone)]
 struct MergeSource {
     vertices: Vec<MeshVertex>,
     indices: Vec<u32>,

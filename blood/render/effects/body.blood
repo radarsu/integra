@@ -1,0 +1,245 @@
+/// The skinned surface of a character an effect plays on, for its emitters to spawn from: an aura clinging to the
+/// body, flames running over it, light streaming from the limbs.
+///
+/// - **Kept once a model** ([[BodySurface.of]]): its skin's triangles (not its hair's), at most [[MOST_TRIANGLES]] of
+///   them (every so many, evenly over the mesh), each one's share of the area, and for each bone the triangles it
+///   moves most (with those of the bones under it: a hand's are its fingers' too). It stays after the model's own
+///   vertices are dropped.
+/// - **Posed a frame** ([[BodySurface.pose]]): each bone's way from the rest pose to the world, once; then a point is
+///   picked area-weighted over the whole skin or over some bones' and skinned on the CPU ([[BodySurface.at]]). The
+///   picture's skinning blends about optimised centres of rotation, this one linearly: a few millimetres apart at a
+///   bent joint, under any particle.
+///
+/// Sampling the skin the GPU already skinned would spare the CPU this; it is done here because a renderer without
+/// compute needs it too, and an effect spawns at most a few hundred points a frame.
+namespace ig.render
+
+/// The most triangles of a model's skin kept to spawn from.
+pub const MOST_TRIANGLES: u64 = 6000
+
+/// One corner of a kept triangle: its rest position and normal, model space, and its bones.
+@derive(Copy, Eq)
+priv struct BodyCorner {
+    position: ig.math.Vec3 = ig.math.Vec3.ZERO
+    normal: ig.math.Vec3 = ig.math.Vec3.ZERO
+    joints: [u8; 4] = [0; 4]
+    weights: [f32; 4] = [0.0; 4]
+}
+
+/// The triangles a bone (or one under it) moves most, and their areas, each summed with those before it.
+priv struct BodyRegion { triangles: Vec<u32> = [], areas: Vec<f32> = [] }
+
+/// A model's skin, kept to spawn from.
+pub struct BodySurface {
+    priv corners: Vec<[BodyCorner; 3]> = []
+    /// Each triangle's area summed with those before it.
+    priv areas: Vec<f32> = []
+    priv regions: Vec<BodyRegion> = []
+    priv bones: Vec<str> = []
+}
+
+/// `baked`'s skin (its vertices and indices still there: read before a client drops them).
+pub fn BodySurface.of(baked: ig.model.Baked) -> BodySurface {
+    let out = BodySurface {}
+    let skeleton = baked.skeleton.bones
+    for bone in skeleton {
+        out.regions.push(BodyRegion {})
+        out.bones.push(bone.name.clone())
+    }
+    let whole = baked.indices.len() / 3
+    let skin: u64 = 0
+    for t in 0..whole { if is_skin(baked, t) { skin += 1 } }
+    let stride = std.num.max((skin + MOST_TRIANGLES - 1) / MOST_TRIANGLES, 1)
+    let seen: u64 = 0
+    let sum: f32 = 0.0
+    for t in 0..whole {
+        if !is_skin(baked, t) { continue }
+        seen += 1
+        if (seen - 1) % stride != 0 { continue }
+        let corners: [BodyCorner; 3] = [BodyCorner {}; 3]
+        for k in 0..3 {
+            let v = baked.vertices[baked.indices[t * 3 + k].to_u64()]
+            corners[k] = BodyCorner { position: v.position, normal: v.normal, joints: v.joints }
+            for w in 0..4 { corners[k].weights[w] = v.weights[w].to_f32() / 255.0 }
+        }
+        let at = out.corners.len().to_u32()
+        let area = body_area(corners)
+        sum += area
+        out.corners.push(corners)
+        out.areas.push(sum)
+        // Of the bone that moves it most, and of each above that.
+        let bone: Option<u64> = .Some(body_owner(corners))
+        while bone is .Some(b) && b < skeleton.len() {
+            let before = area_sum(out.regions[b].areas)
+            out.regions[b].triangles.push(at)
+            out.regions[b].areas.push(before + area)
+            bone = skeleton[b].parent
+        }
+    }
+    out
+}
+
+/// Whether triangle `t` is skin, not hair.
+priv fn is_skin(baked: ig.model.Baked, t: u64) -> bool {
+    baked.indices[t * 3..t * 3 + 3].all(|i| baked.vertices[i.to_u64()].material & ig.model.HAIR == 0)
+}
+
+priv fn body_area(c: [BodyCorner; 3]) -> f32 {
+    c[1].position.sub(c[0].position).cross(c[2].position.sub(c[0].position)).length() * 0.5
+}
+
+/// The bone weighing most over a triangle's corners together (the last of those alike).
+priv fn body_owner(corners: [BodyCorner; 3]) -> u64 {
+    let bones: [u8; 12] = [0; 12]
+    let totals: [f32; 12] = [0.0; 12]
+    let used: u64 = 0
+    for corner in corners {
+        for k in 0..4 {
+            let at: u64 = 0
+            while at < used && bones[at] != corner.joints[k] { at += 1 }
+            if at == used { bones[at] = corner.joints[k]; totals[at] = corner.weights[k]; used += 1 } else {
+                totals[at] += corner.weights[k]
+            }
+        }
+    }
+    let best: u64 = 0
+    for i in 1..used { if totals[i] >= totals[best] { best = i } }
+    bones[best].to_u64()
+}
+
+/// Whether it has no skin to spawn from.
+pub fn BodySurface.is_empty(s: BodySurface) -> bool { s.corners.is_empty() }
+
+/// The bytes it keeps.
+pub fn BodySurface.bytes(s: BodySurface) -> u64 {
+    let total = s.corners.len() * 3 * std.mem.size_of<BodyCorner>() + s.areas.len() * 4
+    for held in s.regions { total += held.triangles.len() * 8 }
+    total
+}
+
+/// The bone named `name`, if the model has one.
+pub fn BodySurface.bone(s: BodySurface, name: str) -> Option<u32> {
+    for i in 0..s.bones.len() { if s.bones[i] == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// It posed by `bones` (rest-pose model space to posed model space, one per bone: the model instance's skinning) and
+/// placed by `transform` (model space to world): fills `joints` with each bone's way from rest-pose model space to the
+/// world, as [[BodySurface.at]] takes them (a bone missing from `bones` stays put).
+pub fn BodySurface.pose(s: BodySurface, bones: [ig.model.Rigid], transform: ig.math.Mat4, mut joints: Vec<ig.math.Mat4>) {
+    joints.clear()
+    for j in 0..std.num.max(s.bones.len(), bones.len()) {
+        let bone = if j < bones.len() { bones[j] } else { ig.model.Rigid.IDENTITY }
+        joints.push(ig.math.Mat4 {
+            x: placed_axis(transform, bone.rotation.rotate(ig.math.Vec3.X), 0.0)
+            y: placed_axis(transform, bone.rotation.rotate(ig.math.Vec3.UP), 0.0)
+            z: placed_axis(transform, bone.rotation.rotate(ig.math.Vec3.Z), 0.0)
+            w: placed_axis(transform, bone.translation, 1.0)
+        })
+    }
+}
+
+@inline
+priv fn placed_axis(t: ig.math.Mat4, v: ig.math.Vec3, w: f32) -> ig.math.Vec4 {
+    vec4(
+        t.x.x * v.x + t.y.x * v.y + t.z.x * v.z + t.w.x * w, t.x.y * v.x + t.y.y * v.y + t.z.y * v.z + t.w.y * w
+        t.x.z * v.x + t.y.z * v.y + t.z.z * v.z + t.w.z * w, w,
+    )
+}
+
+/// What areas summed each with those before it come to.
+@inline
+priv fn area_sum(sums: [f32]) -> f32 { if sums.len() == 0 { 0.0 } else { sums[sums.len() - 1] } }
+
+/// Which of the areas summed in `sums` holds the share `u` of them all; none where they are nothing.
+priv fn body_pick(sums: [f32], u: f32) -> Option<u64> {
+    let total = area_sum(sums)
+    if !(total > 0.0) { return .None }
+    let at = u.clamp(0.0, 0.999_999) * total
+    .Some(std.num.min(sums.partition_point(|sum| sum <= at), sums.len() - 1))
+}
+
+/// The triangle picked by `u`, evenly by area over the skin `bones` move: which bone's, by how much of it there is,
+/// then where on it.
+priv fn BodySurface.pick(s: BodySurface, u: f32, bones: [u32]) -> Option<u64> {
+    if bones.len() == 0 { return body_pick(s.areas, u) }
+    let total: f32 = 0.0
+    for b in bones { total += s.region_area(b) }
+    if !(total > 0.0) { return .None }
+    let at = u.clamp(0.0, 0.999_999) * total
+    let before: f32 = 0.0
+    for b in bones {
+        let area = s.region_area(b)
+        if area > 0.0 && at < before + area {
+            let skin = s.regions[b.to_u64()]
+            let within = body_pick(skin.areas, ((at - before) / area).clamp(0.0, 1.0)) ?? return .None
+            return .Some(skin.triangles[within].to_u64())
+        }
+        before += area
+    }
+    .None
+}
+
+priv fn BodySurface.region_area(s: BodySurface, bone: u32) -> f32 {
+    if bone.to_u64() < s.regions.len() { area_sum(s.regions[bone.to_u64()].areas) } else { 0.0 }
+}
+
+/// What the corners of one bone add up to.
+@derive(Copy)
+priv struct BoneSum {
+    bone: u8 = 0
+    position: ig.math.Vec3 = ig.math.Vec3.ZERO
+    normal: ig.math.Vec3 = ig.math.Vec3.ZERO
+    weight: f32 = 0.0
+}
+
+/// A point on its skin as `joints` pose it, picked by three numbers 0..1, evenly by area over the whole skin (no
+/// `bones`) or over the skin the bones named move (with the bones under them): where it is in the world and its outward
+/// normal. None where there is no such skin.
+///
+/// Skinning is linear: the corners' rest positions and normals, weighted by where the point lies and by their bones,
+/// are summed bone by bone, and each bone's sum placed once.
+pub fn BodySurface.at(
+    s: BodySurface, joints: [ig.math.Mat4], pick: ig.math.Vec3, bones: [u32],
+) -> Option<(ig.math.Vec3, ig.math.Vec3)> {
+    let triangle = s.pick(pick.x, bones) ?? return .None
+    // Even over the triangle.
+    let folded = pick.y + pick.z > 1.0
+    let u = if folded { 1.0 - pick.y } else { pick.y }
+    let v = if folded { 1.0 - pick.z } else { pick.z }
+    let weights = [1.0 - u - v, u, v]
+    let sums: [BoneSum; 12] = [BoneSum {}; 12]
+    let used: u64 = 0
+    for c in 0..3 {
+        let corner = s.corners[triangle][c]
+        for j in 0..4 {
+            let k = weights[c] * corner.weights[j]
+            if k <= 0.0 { continue }
+            let at: u64 = 0
+            while at < used && sums[at].bone != corner.joints[j] { at += 1 }
+            if at == used { sums[at].bone = corner.joints[j]; used += 1 }
+            sums[at].position = sums[at].position.add(corner.position.scale(k))
+            sums[at].normal = sums[at].normal.add(corner.normal.scale(k))
+            sums[at].weight += k
+        }
+    }
+    let position = ig.math.Vec3.ZERO
+    let normal = ig.math.Vec3.ZERO
+    let total: f32 = 0.0
+    for i in 0..used {
+        let sum = sums[i]
+        if sum.bone.to_u64() >= joints.len() { return .None }
+        let m = joints[sum.bone.to_u64()]
+        let p = sum.position
+        let n = sum.normal
+        position = position.add(
+            xyz(m.x).scale(p.x).add(xyz(m.y).scale(p.y)).add(xyz(m.z).scale(p.z)).add(xyz(m.w).scale(sum.weight)),
+        )
+        normal = normal.add(xyz(m.x).scale(n.x).add(xyz(m.y).scale(n.y)).add(xyz(m.z).scale(n.z)))
+        total += sum.weight
+    }
+    if !(total > 0.0) { return .None }
+    let length = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt().max(1e-9)
+    let at = ig.math.vec3(position.x / total, position.y / total, position.z / total)
+    .Some((at, ig.math.vec3(normal.x / length, normal.y / length, normal.z / length)))
+}

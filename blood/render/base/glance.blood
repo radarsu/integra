@@ -1,0 +1,200 @@
+/// A look at frames as they were presented, where nobody is watching: how bright each was, for noticing a
+/// picture gone wrong (black or white between ordinary ones, flickering), and small pictures of some, for a
+/// player's report of the moments before something went wrong.
+///
+/// Both copy a few rows of the finished picture (the surface, interface and all, or an image) into a ring of
+/// `ReadSlot`s: nothing waits. Reading a picture any other way (a canvas's bitmap) waits there and then for the
+/// GPU to finish what it is drawing, a frame's worth or more. A picture that cannot be copied from, or is not
+/// 8-bit RGBA or BGRA, is never looked at.
+namespace ig.render
+
+/// Rows of the picture read, evenly spaced from top to bottom; of each, every so many pixels are weighed.
+priv const GLANCE_ROWS: u32 = 8
+priv const GLANCE_STRIDE: u64 = 4
+/// Frames on their way back at once.
+priv const GLANCE_RING: u64 = 4
+/// Under this luma (0..1, as encoded) a pixel is dark; over the other, bright.
+priv const DARK: f32 = 0.03
+priv const BRIGHT: f32 = 0.97
+
+/// One frame's picture, glanced at.
+@derive(Copy, Eq, Show)
+pub struct Glance {
+    /// `FrameStats.frame`.
+    frame: u64
+    /// Mean luma, 0..1 as encoded; the shares of dark and of bright pixels.
+    mean: f32
+    dark: f32
+    bright: f32
+}
+
+priv struct GlanceSlot { read: ReadSlot, frame: u64 = 0 }
+
+pub struct Glancer { priv slots: Vec<GlanceSlot> = [], priv width: u32 = 0, priv channels: [u64; 3] = [0, 1, 2] }
+
+/// Copies rows of frame `frame`'s finished picture, if there is room for them.
+pub fn Glancer.look(
+    mut g: Glancer,
+    mut core: Core,
+    mut encoder: ig.gpu.Encoder,
+    texture: ig.gpu.Texture,
+    frame: u64,
+) {
+    let size = readable_picture(core.gpu, texture) ?? return
+    if size.height < GLANCE_ROWS { return }
+    if core.gpu.texture_info(texture) is .Some(info) { g.channels = picture_channels(info.format) ?? g.channels }
+    let bytes = (picture_row_bytes(size.width) * GLANCE_ROWS).to_u64()
+    if size.width != g.width {
+        for i in 0..g.slots.len() { g.slots[i].read.destroy(mut core) }
+        g.width = size.width
+        g.slots = [GlanceSlot { read: ReadSlot.new(mut core, "glance", bytes) } for _ in 0..GLANCE_RING]
+    }
+    for i in 0..g.slots.len() {
+        if !g.slots[i].read.is_free() { continue }
+        for row in 0..GLANCE_ROWS {
+            let y = (2 * row + 1) * size.height / (2 * GLANCE_ROWS)
+            copy_row(mut encoder, texture, size.width, y, g.slots[i].read.buffer, row)
+        }
+        g.slots[i].frame = frame
+        g.slots[i].read.recorded(bytes)
+        return
+    }
+}
+
+/// The frame was submitted.
+pub fn Glancer.submitted(mut g: Glancer, mut core: Core) {
+    for i in 0..g.slots.len() { g.slots[i].read.ask(mut core) }
+}
+
+/// The glances that have come back since the last call, oldest first.
+pub fn Glancer.collect(mut g: Glancer, mut core: Core) -> Vec<Glance> {
+    let found: Vec<Glance> = []
+    for i in 0..g.slots.len() {
+        let readback = g.slots[i].read.arrived(mut core) ?? continue
+        found.push(weigh(core.gpu.read_bytes(readback), g.width.to_u64(), g.channels, g.slots[i].frame))
+        g.slots[i].read.done(mut core)
+    }
+    found.sort_by_key(|glance| glance.frame)
+    found
+}
+
+/// The glance of rows `width` pixels wide.
+priv fn weigh(bytes: [u8], width: u64, channels: [u64; 3], frame: u64) -> Glance {
+    let row_bytes = picture_row_bytes(width.to_u32()).to_u64()
+    let sum: f32 = 0.0
+    let dark: u32 = 0
+    let bright: u32 = 0
+    let count: u32 = 0
+    for row in 0..bytes.len() / row_bytes {
+        let at = row * row_bytes
+        while at < row * row_bytes + width * 4 {
+            let luma = (0.2126 * bytes[at + channels[0]].to_f32() + 0.7152 * bytes[at + channels[1]].to_f32()
+                + 0.0722 * bytes[at + channels[2]].to_f32()) / 255.0
+            sum += luma
+            if luma < DARK { dark += 1 }
+            if luma > BRIGHT { bright += 1 }
+            count += 1
+            at += 4 * GLANCE_STRIDE
+        }
+    }
+    let n = std.num.max(count, 1).to_f32()
+    Glance { frame, mean: sum / n, dark: dark.to_f32() / n, bright: bright.to_f32() / n }
+}
+
+// Small pictures -------------------------------------------------------------------------------------
+
+/// A frame's picture made smaller: RGBA, opaque, row by row from the top.
+@derive(Eq)
+pub struct Snap { tag: u64, size: Size, rgba: Vec<u8> }
+
+/// Pictures on their way back at once: one more waits for a later frame.
+priv const SNAP_RING: u64 = 2
+
+priv struct SnapSlot { read: ReadSlot, tag: u64 = 0 }
+
+pub struct Snapper {
+    /// The next frame's picture, if asked for: its tag, and how wide.
+    priv wanted: Option<(u64, u32)> = .None
+    priv slots: Vec<SnapSlot> = []
+    /// What the slots are made for: the picture and what is made of it.
+    priv source: Size = Size { width: 0, height: 0 }
+    priv size: Size = Size { width: 0, height: 0 }
+    priv channels: [u64; 3] = [0, 1, 2]
+}
+
+/// Pictures the next frame, about `width` wide and never wider than it is. One asked for and not yet copied is
+/// asked for no more.
+pub fn Snapper.want(mut s: Snapper, width: u32, tag: u64) { s.wanted = .Some((tag, std.num.max(width, 1))) }
+
+/// Copies the rows of the finished picture that its small one keeps, if one is asked for and there is room (else it waits
+/// for a later frame). A picture that cannot be looked at never comes: it is asked for no more.
+pub fn Snapper.look(mut s: Snapper, mut core: Core, mut encoder: ig.gpu.Encoder, texture: ig.gpu.Texture) {
+    let .Some((tag, width)) = s.wanted else { return }
+    let .Some(source) = readable_picture(core.gpu, texture) else {
+        s.wanted = .None
+        return
+    }
+    if core.gpu.texture_info(texture) is .Some(info) { s.channels = picture_channels(info.format) ?? s.channels }
+    let size = snap_size(source, width)
+    let bytes = (picture_row_bytes(source.width) * size.height).to_u64()
+    if source != s.source || size != s.size {
+        for i in 0..s.slots.len() { s.slots[i].read.destroy(mut core) }
+        s.source = source
+        s.size = size
+        s.slots = [SnapSlot { read: ReadSlot.new(mut core, "snap", bytes) } for _ in 0..SNAP_RING]
+    }
+    for i in 0..s.slots.len() {
+        if !s.slots[i].read.is_free() { continue }
+        for row in 0..size.height {
+            let y = middle(row, size.height, source.height)
+            copy_row(mut encoder, texture, source.width, y, s.slots[i].read.buffer, row)
+        }
+        s.slots[i].tag = tag
+        s.slots[i].read.recorded(bytes)
+        s.wanted = .None
+        return
+    }
+}
+
+/// The frame was submitted.
+pub fn Snapper.submitted(mut s: Snapper, mut core: Core) {
+    for i in 0..s.slots.len() { s.slots[i].read.ask(mut core) }
+}
+
+/// The pictures that have come back since the last call, by tag.
+pub fn Snapper.collect(mut s: Snapper, mut core: Core) -> Vec<Snap> {
+    let found: Vec<Snap> = []
+    for i in 0..s.slots.len() {
+        let readback = s.slots[i].read.arrived(mut core) ?? continue
+        let rgba = thin_out(core.gpu.read_bytes(readback), s.source.width, s.size, s.channels)
+        found.push(.{ tag: s.slots[i].tag, size: s.size, rgba })
+        s.slots[i].read.done(mut core)
+    }
+    found.sort_by_key(|snap| snap.tag)
+    found
+}
+
+/// The size of a picture about `width` wide of one of `source`, in its shape.
+priv fn snap_size(source: Size, width: u32) -> Size {
+    let wide = std.num.max(std.num.min(width, source.width), 1)
+    let high = source.height.to_u64() * wide.to_u64() / std.num.max(source.width, 1).to_u64()
+    Size { width: wide, height: std.num.clamp(high.to_u32(), 1, std.num.max(source.height, 1)) }
+}
+
+/// Which of `source` pixels the `i`th of `count` is made of: the middle of its span.
+priv fn middle(i: u32, count: u32, source: u32) -> u32 {
+    ((2 * i.to_u64() + 1) * source.to_u64() / (2 * count.to_u64())).to_u32()
+}
+
+/// The small picture of `size` from its rows of a picture `width` wide.
+priv fn thin_out(bytes: [u8], width: u32, size: Size, channels: [u64; 3]) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.with_capacity(size.width.to_u64() * size.height.to_u64() * 4)
+    for row in 0..size.height.to_u64() {
+        for x in 0..size.width {
+            let at = row * picture_row_bytes(width).to_u64() + middle(x, size.width, width).to_u64() * 4
+            for channel in channels { rgba.push(bytes[at + channel]) }
+            rgba.push(255)
+        }
+    }
+    rgba
+}

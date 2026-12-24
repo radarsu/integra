@@ -1,0 +1,326 @@
+/// The local lights, their clusters and the hero shadows, held to the Rust's by hashes (`oracle-render light`).
+namespace ig.render
+
+priv fn lit_camera(mut r: Lcg) -> Camera {
+    let ex = r.signed() * 20.0
+    let ey = 1.0 + r.unit() * 10.0
+    let eye = ig.math.vec3(ex, ey, r.signed() * 20.0)
+    let x = r.signed()
+    let y = r.signed() * 0.6
+    let to = ig.math.vec3(x, y, r.signed())
+    let fov_y = 0.6 + r.unit() * 0.8
+    Camera { eye, target: eye.add(to.scale(9.0)), fov_y, near: 0.1, far: 60.0 + r.unit() * 400.0 }
+}
+
+priv fn lit_point(mut r: Lcg, eye: ig.math.Vec3, spread: f32) -> PointLight {
+    let x = eye.x + r.signed() * spread
+    let y = eye.y + r.signed() * 8.0
+    let position = ig.math.vec3(x, y, eye.z + r.signed() * spread)
+    let radius = 0.5 + r.unit() * 12.0
+    let red = r.unit()
+    let green = r.unit()
+    let color = ig.math.vec3(red, green, r.unit())
+    PointLight { position, radius, color, intensity: r.unit() * 4.0 }
+}
+
+priv fn lit_points(mut r: Lcg, eye: ig.math.Vec3, spread: f32, count: u64) -> Vec<PointLight> {
+    [lit_point(mut r, eye, spread) for _ in 0..count]
+}
+
+priv fn lit_lamps(mut r: Lcg, eye: ig.math.Vec3, spread: f32, count: u64) -> Vec<Lamp> {
+    let lamps: Vec<Lamp> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let lamp = Lamp { light: lit_point(mut r, eye, spread) }
+        let kind = r.next() >> 28
+        if kind & 3 == 0 {
+            let direction = r.vec3(1.0)
+            let inner = r.unit() * 0.8
+            lamp.cone = .Some(.{ direction, inner, outer: inner + r.unit() * 0.6 })
+        }
+        if kind & 4 != 0 { lamp.shape = .Paper }
+        if kind & 8 != 0 { lamp.flicker = r.unit() }
+        lamp.seed = r.next()
+        lamp.shadow = kind & 1 == 0
+        lamps.push(lamp)
+    }
+    lamps
+}
+
+/// What the oracle hashes: numbers as their bytes.
+priv fn write_floats<T: ig.gpu.Packed>(mut h: ig.math.Fnv64, items: [T]) {
+    let bytes: Vec<u8> = Vec.filled(items.len() * ig.gpu.Packed.size<T>(), 0u8)
+    let _ = ig.gpu.put_all(items, mut bytes, 0)
+    h.write(bytes)
+}
+
+test "a frame's lights and the clusters that list them are the Rust's" {
+    let r = Lcg { state: 401 }
+    let lit = ig.math.Fnv64 {}
+    let clusters = ig.math.Fnv64 {}
+    let budget = ig.math.Fnv64 {}
+    let aspects: [f32; 3] = [16.0 / 9.0, 1.0, 0.6]
+    for k in 0..90 {
+        let camera = lit_camera(mut r)
+        let reach = 30.0 + r.unit() * 120.0
+        let some = (r.next() >> 24).to_u64()
+        let more = (r.next() >> 23).to_u64()
+        let spread = 6.0 + r.unit() * reach
+        let points = lit_points(mut r, camera.eye, spread, some)
+        let lamps = lit_lamps(mut r, camera.eye, spread, if k % 9 == 8 { more * 4 } else { more })
+        let grid = LightGrid.new(camera, aspects[k % 3], reach)
+        budget.write_u32(grid.assign(points, lamps, r.unit() * 100.0).to_u32())
+        write_floats(mut lit, grid.gathered.lights)
+        write_floats(mut lit, grid.gathered.importance)
+        for s in grid.gathered.shadow { lit.write([if s { 1u8 } else { 0u8 }]) }
+        write_floats(mut clusters, grid.clusters.words[0..grid.clusters.used])
+        let s = grid.clusters.stats
+        for v in [s.lights, s.listings, s.most, s.dropped, s.visits] { budget.write_u32(v) }
+    }
+    std.r#test.assert_eq("gathered", lit.hash, 0x88b77b4590716bd0)
+    std.r#test.assert_eq("clusters", clusters.hash, 0x23ef40379768d813)
+    std.r#test.assert_eq("cluster stats", budget.hash, 0x7b051bff64215112)
+}
+
+test "who casts and who is shown, walking past a street's lamps, is the Rust's" {
+    let r = Lcg { state: 77 }
+    let eye = ig.math.vec3(0.0, 2.0, 0.0)
+    let lamps = lit_lamps(mut r, eye, 26.0, 60)
+    for i in 0..60 { lamps[i].shadow = lamps[i].shadow || lamps[i].seed & 1 == 0 }
+    let casting = ig.math.Fnv64 {}
+    let shown = ig.math.Fnv64 {}
+    let heroes: Vec<HeroShadow> = []
+    let order = DepthOrder {}
+    let steady = Steady {}
+    let g = Gathered {}
+    let points: [PointLight; 0] = []
+    let settled: u64 = 0
+    for k in 0..400 {
+        let time = k.to_f32() / 30.0
+        eye.x += 0.04
+        eye.z += r.signed() * 0.05
+        let before = std.perf.heap_allocs()
+        g.gather(points, lamps, .{ eye, time, reach: 40.0 }, |_, _| true)
+        steady.pick(g, time, k == 200, if k < 300 { 64 } else { 5 })
+        choose_heroes(mut heroes, mut g, 1 + k / 100, eye, mut order)
+        if k > 100 { settled += std.perf.heap_allocs() - before }
+        write_floats(mut shown, steady.lights)
+        for hero in heroes {
+            write_floats(mut casting, [extended(hero.position, hero.reach)])
+            casting.write_f32(hero.scale)
+            write_floats(mut casting, [hero.view_proj])
+        }
+        for light in g.lights { casting.write_f32(light.tile) }
+    }
+    assert settled == 0
+    std.r#test.assert_eq("heroes", casting.hash, 0xf3fa69cfee110668)
+    std.r#test.assert_eq("steady", shown.hash, 0x92939029e38998d3)
+}
+
+priv fn town_camera() -> ClusterCamera {
+    ClusterCamera {
+        eye: ig.math.vec3(0.0, 2.0, 0.0), right: ig.math.Vec3.X, up: ig.math.Vec3.UP
+        forward: ig.math.vec3(0.0, 0.0, -1.0), tan_half_fov: 0.52056706, aspect: 16.0 / 9.0
+        far: cluster_far(120.0, 400.0)
+    }
+}
+
+priv fn town_light(x: f32, y: f32, z: f32, radius: f32) -> GpuLight {
+    GpuLight {
+        position: ig.math.vec3(x, y, z), radius, color: ig.math.vec3(1.0, 0.7, 0.4), shape: 1.0
+        axis: ig.math.vec3(0.0, -1.0, 0.0), outer: -2.0, tile: -1.0
+    }
+}
+
+/// A town at dusk, lit end to end ahead of the camera: a lamp, a window or a doorway every few metres over a couple of
+/// hundred metres square.
+priv fn town_lights(count: u64) -> Vec<GpuLight> {
+    [town_light(
+        -100.0 + (i % 24).to_f32() * 8.5 + (i / 24 % 2).to_f32() * 4.0, 1.0 + (i % 3).to_f32() * 1.5
+        -4.0 - (i / 24).to_f32() * 9.0, 5.0 + (i % 5).to_f32() * 2.0
+    ) for i in 0..count]
+}
+
+/// A point's cluster as the shader finds it (lights_high.wgsl `light_cluster`); none out of view.
+priv fn shaded_cluster(camera: ClusterCamera, p: ig.math.Vec3) -> Option<u64> {
+    let rel = p.sub(camera.eye)
+    let z = rel.dot(camera.forward)
+    if z <= 0.0 { return .None }
+    let u = rel.dot(camera.right) / (z * camera.tan_half_fov * camera.aspect)
+    let v = rel.dot(camera.up) / (z * camera.tan_half_fov)
+    if u.abs() > 1.0 || v.abs() > 1.0 { return .None }
+    let d = camera.depth()
+    let s = if z <= d.x { 0 } else { (ig.math.ln(z / d.x) * d.y).floor().to_u32() + 1 }
+    let row = std.num.min(s, CLUSTER_SLICES - 1) * CLUSTERS_UP + tile_of(v, CLUSTERS_UP)
+    .Some((row * CLUSTERS_ACROSS + tile_of(u, CLUSTERS_ACROSS)).to_u64())
+}
+
+test "every point a light reaches lists it" {
+    let camera = town_camera()
+    // Near the camera, where clusters list every light that reaches them.
+    let lights = town_lights(200)
+    lights.retain(|l| l.position.z > -25.0)
+    let clusters = Clusters.new()
+    clusters.bin(lights, camera)
+    assert clusters.stats.dropped == 0
+    let checked: u64 = 0
+    for i: u32 in 0..lights.len().to_u32() {
+        let l = lights[i.to_u64()]
+        for k in 0..64 {
+            let p = l.position.add(sphere_direction(k, 64).scale(l.radius * 0.97))
+            let c = shaded_cluster(camera, p) ?? continue
+            assert clusters.lists(c).any(|light| light == i)
+            checked += 1
+        }
+    }
+    assert checked > 500
+}
+
+test "the budgets hold for a lantern-lit town" {
+    let clusters = Clusters.new()
+    clusters.bin(town_lights(480), town_camera())
+    let s = clusters.stats
+    // Only far clusters, crowded, may leave their least important out.
+    assert s.dropped < s.listings / 10
+    // A cluster's lights are what every pixel in it loops over.
+    assert s.most <= 48
+    assert s.listings.to_u64() < CLUSTER_INDICES / 2
+    // A few dozen cluster tests per light.
+    assert s.visits < 120 * 480
+    assert light_list_bytes() <= 512 * 1024
+}
+
+test "over the budget every cluster keeps its most important" {
+    let camera = town_camera()
+    // Lamps crowding round the camera fill the whole view, slice after slice; then one far down the street, least
+    // important of all.
+    let lights = [town_light(
+        -9.5 + (i % 20).to_f32(), 1.0 + (i % 3).to_f32(), -1.5 - (i / 20).to_f32() * 1.5, 30.0
+    ) for i in 0..400]
+    lights.push(town_light(0.0, 2.0, -90.0, 4.0))
+    let clusters = Clusters.new()
+    clusters.bin(lights, camera)
+    assert clusters.stats.listings.to_u64() == CLUSTER_INDICES
+    assert clusters.stats.dropped > 0
+    // The far lamp is still listed where it shines: a cluster's cap, not its rank among all.
+    let far = shaded_cluster(camera, ig.math.vec3(0.0, 2.0, -90.0)) ?? CLUSTER_COUNT
+    assert clusters.lists(far).any(|light| light == 400)
+    // Every cluster kept a prefix of the lights that reach it, in order.
+    for c in 0..CLUSTER_COUNT {
+        let list = clusters.lists(c)
+        for i in 1..list.len() { assert list[i - 1] < list[i] }
+    }
+}
+
+test "the fill cap is the largest that fits" {
+    let above: Vec<u32> = []
+    assert fill_cap([5, 1, 3, 0], 9, mut above) == (5, 0)
+    assert fill_cap([5, 1, 3, 0], 6, mut above) == (2, 1)
+    assert fill_cap([5, 1, 3, 0], 4, mut above) == (1, 1)
+    assert fill_cap([2, 2], 10, mut above) == (2, 0)
+    assert fill_cap([4, 4, 4], 0, mut above) == (0, 0)
+}
+
+test "a full cluster keeps its most important" {
+    let camera = town_camera()
+    let clusters = Clusters.new()
+    let crowd: Vec<GpuLight> = [town_light(0.0, 2.0, -20.0, 0.5) for _ in 0..84]
+    clusters.bin(crowd, camera)
+    let list = clusters.lists(shaded_cluster(camera, ig.math.vec3(0.0, 2.0, -20.0)) ?? CLUSTER_COUNT)
+    assert list.len() == CLUSTER_LIGHTS.to_u64()
+    for i in 0..list.len() { assert list[i].to_u64() == i }
+    assert clusters.stats.dropped >= 20
+}
+
+/// Lights at `x`, 1 m up, that ask for shadows, each with its importance.
+priv fn ranked_lights(lights: [(f32, f32)]) -> Gathered {
+    let g = Gathered {}
+    for (importance, x) in lights {
+        g.lights.push(town_light(x, 3.0, 0.0, 8.0))
+        g.importance.push(importance)
+        g.shadow.push(true)
+    }
+    g
+}
+
+test "fallback keeps its lights until clearly outranked, and fades them" {
+    let steady = Steady {}
+    let lights: Vec<(f32, f32)> = [(10.0 - i.to_f32(), i.to_f32() * 3.0) for i in 0..10]
+    steady.pick(ranked_lights(lights), 0.0, true, 64)
+    assert steady.lights.len() == FALLBACK_LIGHTS
+    assert steady.lights.all(|l| l.color.x > 0.99)
+    // The ninth draws level with the eighth: nothing changes.
+    lights[8].0 = lights[7].0 * 1.2
+    steady.pick(ranked_lights(lights), 0.1, false, 64)
+    assert steady.lights.all(|l| l.position.x != 24.0 && l.color.x > 0.99)
+    // It clearly outranks it: the eighth fades out while the ninth waits for its slot, then fades in.
+    lights[8].0 = lights[7].0 * 2.0
+    let going: f32 = 1.0
+    let coming: f32 = 0.0
+    for k in 0..60 {
+        steady.pick(ranked_lights(lights), 0.1 + (k + 1).to_f32() / 60.0, false, 64)
+        assert steady.lights.len() <= FALLBACK_LIGHTS
+        let now: (f32, f32) = (0.0, 0.0)
+        for l in steady.lights {
+            if l.position.x == 21.0 { now.0 = l.color.x }
+            if l.position.x == 24.0 { now.1 = l.color.x }
+        }
+        assert now.0 <= going + 1e-6 && going - now.0 < 0.2
+        assert now.1 >= coming - 1e-6 && now.1 - coming < 0.2
+        going = now.0
+        coming = now.1
+    }
+    assert going == 0.0 && coming == 1.0
+}
+
+test "hero shadows stay with their lamps, go to those that matter, and coarsen with distance" {
+    let heroes: Vec<HeroShadow> = []
+    let order = DepthOrder {}
+    let g = ranked_lights([(10.0, 0.0), (9.0, 5.0), (8.0, 10.0)])
+    choose_heroes(mut heroes, mut g, 2, ig.math.Vec3.ZERO, mut order)
+    assert heroes.len() == 2 && heroes[0].position.x == 0.0 && heroes[1].position.x == 5.0
+    // Not outranked by enough.
+    g = ranked_lights([(10.0, 0.0), (9.0, 5.0), (12.0, 10.0)])
+    choose_heroes(mut heroes, mut g, 2, ig.math.Vec3.ZERO, mut order)
+    assert heroes.len() == 2 && heroes[0].position.x == 0.0 && heroes[1].position.x == 5.0
+    assert g.lights[0].tile == 0.0 && g.lights[2].tile == -1.0
+    // One lamp matters far less than the most important: it casts none.
+    heroes.clear()
+    g = ranked_lights([(10.0, 0.0), (10.0 * HERO_SHARE * 0.5, 5.0)])
+    choose_heroes(mut heroes, mut g, 2, ig.math.Vec3.ZERO, mut order)
+    assert heroes.len() == 1
+    assert hero_scale(8.0, 8.0) == 1.0
+    for d in 1..200 { assert hero_scale(8.0, d.to_f32()) <= hero_scale(8.0, (d - 1).to_f32()) }
+    assert hero_scale(8.0, 199.0) == HERO_COARSEST
+    heroes.clear()
+    g = ranked_lights([(10.0, 0.0)])
+    choose_heroes(mut heroes, mut g, 1, ig.math.vec3(500.0, 3.0, 0.0), mut order)
+    assert heroes.len() == 1 && heroes[0].scale == HERO_COARSEST
+}
+
+test "a hero shadow draws only what its lamp reaches and what shows" {
+    let view = MeshView.local(frustum_planes(hero_view(town_light(0.0, 3.0, 0.0, 8.0))), vec4(0.0, 3.0, 0.0, 8.0))
+    // (Culling spheres carry the metres wind may move them.) Below the lamp and within its reach.
+    assert view.sees(vec4(2.0, 0.5, 0.0, 0.5 + SWAY_MARGIN))
+    // Inside the view's wide frustum, past the light's reach.
+    assert !view.sees(vec4(20.0, -10.0, 0.0, 0.5 + SWAY_MARGIN))
+    // Within reach, but too small to show from the lamp: by its own size, not the margin's.
+    assert !view.sees(vec4(0.0, -4.0, 0.0, HERO_LEAST * 0.5 * 7.0 + SWAY_MARGIN))
+}
+
+test "lamps fade with distance and flicker about their light" {
+    assert distance_fade(10.0, 100.0) == 1.0 && distance_fade(100.0, 100.0) == 0.0
+    for d in 1..101 {
+        let fallen = distance_fade((d - 1).to_f32(), 100.0) - distance_fade(d.to_f32(), 100.0)
+        assert fallen >= 0.0 && fallen < 0.05
+    }
+    let least: f32 = 2.0
+    let most: f32 = 0.0
+    for k in 0..600 {
+        let f = lamp_flicker(1.0, 7, k.to_f32() / 60.0)
+        least = least.min(f)
+        most = most.max(f)
+    }
+    assert least >= 0.8 && least < 0.95 && most > 1.05 && most <= 1.2
+    assert lamp_flicker(1.0, 7, 1.0) != lamp_flicker(1.0, 8, 1.0)
+    assert lamp_flicker(0.0, 7, 1.0) == 1.0
+}

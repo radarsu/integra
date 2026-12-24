@@ -1,0 +1,317 @@
+/// Asks: what an actor asks of the rules once (buy this, join that party, set out for there), typed,
+/// carried out exactly once, and answered.
+///
+/// A command is what an actor does all the time: one a tick, repeated while none arrives, folded
+/// together when a link stalls, guessed on for others. An ask is the other kind of input, made once,
+/// and none of that may happen to it: repeated it would buy twice, folded away it would be lost. So it
+/// is no field of the command. It is a value of a type of its own ([[Ask]]), and the engine does for
+/// every kind what a feature would otherwise do by hand:
+///
+/// - One place says all of it. The type is what may be asked (an enum, as rich as [[Wire]] writes), a
+///   system ([[carry_out]]) what it does and why it may not be done, and [[Rules.ask]] registers both.
+///   No bits to pack, no field to add to a command, no line in what folds, guesses or stalls one.
+/// - Exactly once, in order. A client numbers its asks ([[Asked]]) and sends each until the server says
+///   it took it; the server hands each one to one tick, in the order asked, however many messages
+///   carried it and whatever became of the commands they came with. The rules never see a repeat, so
+///   they keep no serials and need not be idempotent.
+/// - Input like any other. Asks enter a world in its [[TickInput]]: they are recorded and replayed, and
+///   a client predicts its own by the same code the server runs.
+/// - Answered. What became of one is a signal to whoever asked, and to nobody else ([[Answered]]):
+///   done, or refused and why, in the ask's own type. A client reads it as it is predicted and again as
+///   the server says it, so no component keeps a last refusal for a panel to find.
+///
+/// Who asks. An actor is a number; a rule acts for an entity. Whoever carries an ask out says which: the
+/// entity it is carried out for, or none while none may be (the actor has no body here, the world is
+/// held still). An ask with nobody to be carried out for, or whose bytes are no ask of its kind (a client
+/// may send anything), does nothing and is not answered; the client learns it was taken and came to
+/// nothing.
+namespace ig.kernel
+
+/// The longest an ask may be on the way, in bytes: an ask names what it is about, it carries no
+/// content.
+pub const MAX_ASK_BYTES: u64 = 128
+
+/// The longest why-not of an ask, in bytes ([[Answered]] has the room of it).
+pub const MAX_REFUSED_BYTES: u64 = 32
+
+/// The most asks one command carries on the way ([[Sent]]): what more were made wait for the next.
+pub const MAX_ASKS: u64 = 2
+
+/// Something an actor asks of the rules once.
+///
+/// ```blood
+/// @derive(std.Json, ig.kernel.Wire, ig.kernel.Ask)
+/// @ig.kernel.Ask(name: "duel.Trade")
+/// pub enum Trade { Buy { what: u32, for_price: u32 }, Leave }
+/// ```
+///
+/// Why one may not be done is a type of its own, as small ([[Wire]]): it says which reason, and the
+/// words are whoever shows it's.
+@deriver(ig.kernel.derive_ask, attrs: ig.kernel.AskAttrs)
+pub trait Ask {
+    /// The stable name, with the game's own prefix: also the name of the system that carries it out.
+    fn name() -> str
+    fn version() -> u32
+    /// Its name, hashed: the number it goes by on the way.
+    fn kind() -> u32
+    fn size() -> u64
+}
+
+/// What `@ig.kernel.Ask(..)` takes.
+pub struct AskAttrs {
+    pub name: str = ""
+    /// Bump when a value of it comes to mean something else with its shape unchanged (its variants and
+    /// fields are in the fingerprint already).
+    pub version: i64 = 1
+    /// The bytes a value took in the Rust build whose snapshots the game still reads, which their
+    /// fingerprint holds. A game with none leaves it out.
+    pub size: i64 = 0
+}
+
+@budget(max_steps: 200000)
+pub fn derive_ask(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let attrs = std.meta.def_attrs(s, s.target)
+        let name = std.meta.attr_str(attrs, "name", "")?
+        if name == "" { fail std.meta.Refused { field: "", reason: "name it: `@ig.kernel.Ask(name: \"game.Trade\")`" } }
+        let b = std.meta.builder(s)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "name", overflow: .Default, body: std.meta.str_lit(mut b, name) },
+            std.meta.ImplFn { name: "version", overflow: .Default, body: std.meta.uint_lit(mut b, std.meta.attr_int(attrs, "version", 1)?.to_u64()) },
+            std.meta.ImplFn { name: "kind", overflow: .Default, body: std.meta.uint_lit(mut b, name_hash(name) & 0xFFFF_FFFF), always_inline: true },
+            std.meta.ImplFn { name: "size", overflow: .Default, body: std.meta.uint_lit(mut b, std.meta.attr_int(attrs, "size", 0)?.to_u64()) },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// A name as the number it goes by.
+priv fn name_hash(name: str) -> u64 {
+    let hash = ig.math.Fnv64 {}
+    hash.write(std.bytes.of_str(name))
+    hash.hash
+}
+
+/// `ask`, numbered `serial`, as it travels. One longer than [[MAX_ASK_BYTES]] is a mistake of the
+/// rules: what may be asked is theirs.
+pub fn Asked.new<T: Ask + Wire>(serial: u32, ask: T) -> Asked {
+    let body = to_wire(ask)
+    assert body.len() <= MAX_ASK_BYTES
+    Asked { serial, kind: Ask.kind<T>(), body }
+}
+
+/// The value, if it is a `T` and its bytes are one, whole.
+pub fn Asked.read<T: Ask + Wire>(a: Asked) -> Option<T> {
+    if a.kind != Ask.kind<T>() { return .None }
+    (try from_wire<T>(a.body)).ok()
+}
+
+/// A command as it is sent, with the asks made since the one before it (at most [[MAX_ASKS]]).
+@derive(Eq, Wire)
+pub struct Sent<C> { pub command: C, pub asks: Vec<Asked> = [] }
+
+/// Whether it is within what a command may carry.
+pub fn Sent.fits<C>(s: Sent<C>) -> bool {
+    for a in s.asks { if a.body.len() > MAX_ASK_BYTES { return false } }
+    s.asks.len() <= MAX_ASKS
+}
+
+/// One standing for two: `dropped`, let go of unapplied, and `kept`, the next one applied, their commands
+/// made one by the game ([[Game.coalesced_command]]). Every ask of both goes on, in the order made.
+pub fn Game.coalesced_sent<S, C: Copy>(game: Game<S, C>, move dropped: Sent<C>, move kept: Sent<C>) -> Sent<C> {
+    let asks = dropped.asks
+    for a in kept.asks { asks.push(a.clone()) }
+    Sent<C> { command: game.coalesced_command(dropped.command, kept.command), asks }
+}
+
+/// `actor` asks `ask` this tick, after whatever it asked already (numbered after it): for a driver with
+/// no client of its own (a test, a tool).
+pub fn TickInput.ask<C, T: Ask + Wire>(mut input: TickInput<C>, actor: ActorId, ask: T) {
+    let last: u32 = 0
+    for a in input.asks { if a.actor == actor { last = std.num.max(last, a.ask.serial) } }
+    input.add_ask(actor, Asked.new(last + 1, ask))
+}
+
+/// What `actor` sent for this tick: its command, and the asks that came with it.
+pub fn TickInput.set_sent<C: Copy>(mut input: TickInput<C>, actor: ActorId, move sent: Sent<C>) {
+    input.set_command(actor, sent.command)
+    for ask in sent.asks { input.add_ask(actor, ask) }
+}
+
+/// What became of an ask, told to whoever asked it alone.
+@derive(Copy, Eq, std.Json, Pod, Signal)
+@Signal(name: "integra.Answered", own: true, parties: "who")
+pub struct Answered {
+    /// Whom it was carried out for.
+    who: EntityId
+    /// The ask's kind ([[Ask.kind]]) and number.
+    kind: u32
+    serial: u32
+    /// How many bytes of `why` say why it was refused; none: it was done.
+    priv len: u32
+    priv unused: u32
+    priv why: Bytes32
+}
+
+/// Its bytes, every one, as a list.
+impl std.Json for Bytes32 {
+    fn to_json(b: Bytes32, mut out: [u8], mut at: u64) { std.Json.to_json(b.raw.to_vec(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Bytes32 fails { std.json.Bad } {
+        let raw: [u8; 32] = [0; 32]
+        get_bytes(bytes, mut at, mut raw)?
+        Bytes32 { raw }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Bytes32 fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Bytes32 fails { std.json.Bad } { fail bad_json("32 bytes") }
+}
+
+/// An ask of `kind`, numbered `serial`, carried out for `who`.
+pub fn Answered.new<R: Wire>(who: EntityId, kind: u32, serial: u32, done: Result<(), R>) -> Answered {
+    let why: Vec<u8> = []
+    if done is .Err(refused) {
+        // A byte of its own first, so a refusal of a type with no bytes is one still.
+        Wire.put_wire(true, mut why)
+        Wire.put_wire(refused, mut why)
+    }
+    // It says which reason, nothing more.
+    assert why.len() <= MAX_REFUSED_BYTES
+    let held: [u8; 32] = [0; 32]
+    for i in 0..why.len() { held[i] = why[i] }
+    Answered { who, kind, serial, len: why.len().to_u32(), unused: 0, why: Bytes32 { raw: held } }
+}
+
+/// Whether it was done.
+pub fn Answered.done(a: Answered) -> bool { a.len == 0 }
+
+/// What became of it, if it was a `T`: done, or why not.
+pub fn Answered.of<T: Ask, R: Wire>(a: Answered) -> Option<Result<(), R>> {
+    if a.kind != Ask.kind<T>() { return .None }
+    if a.done() { return .Some(.Ok(())) }
+    let (_, refused) = from_wire<(bool, R)>(a.said()) catch { NotWire { .. } => return .None }
+    .Some(.Err(refused))
+}
+
+/// The bytes that say why it was refused.
+priv fn Answered.said(a: Answered) -> Vec<u8> {
+    [a.why.raw[i] for i in 0..std.num.min(a.len.to_u64(), MAX_REFUSED_BYTES)]
+}
+
+/// What became of the asks of kind `T` the tick carried out, in the order they were: whom each was for,
+/// and whether it was done or why not.
+pub fn Signals.answers<T: Ask, R: Wire>(s: Signals) -> Vec<(EntityId, Result<(), R>)> {
+    let out: Vec<(EntityId, Result<(), R>)> = []
+    for a in s.all<Answered>() { match a.of<T, R>() { .Some(done) => out.push((a.who, done)), .None => {} } }
+    out
+}
+
+/// The system of kind `T`: every ask of it in the tick's input, by actor and then in the order asked,
+/// carried out by `act` for whom `asker` says, and answered. A refusal must leave the world as it was.
+///
+/// ```blood
+/// pub fn trades(mut w: World<Duel>, input: TickInput<Move>) {
+///     ig.kernel.carry_out(mut w, input, body_of) { mut w, who, move trade: Trade => buy(mut w, who, trade) }
+/// }
+/// ```
+pub fn carry_out<T: Ask + Wire, R: Wire, S, C>(
+    mut w: World<S>, input: TickInput<C>, asker: (World<S>, ActorId) -> Option<EntityId>,
+    act: (mut World<S>, EntityId, move T) -> Result<(), R>,
+) {
+    for a in input.asks {
+        if a.ask.kind != Ask.kind<T>() { continue }
+        let (.Some(who), .Some(value)) = (asker(w, a.actor), a.ask.read<T>()) else { continue }
+        let done = act(mut w, who, value)
+        w.signals.emit(Answered.new(who, a.ask.kind, a.ask.serial, done))
+    }
+}
+
+/// What tools know about one kind of ask, without its type.
+pub struct AskInfo {
+    name: str
+    version: u32
+    /// The number it goes by.
+    kind: u32
+    /// What it may be, and why it may be refused.
+    says: WireShape
+    refused: WireShape
+    /// A hash of its variants, their fields and its size: two builds that would read each other's asks
+    /// as something else differ in it.
+    priv shape: u64
+}
+
+/// The kind of ask `T` is, refused with an `R`.
+pub fn ask_info<T: Ask + Wire, R: Wire>() -> AskInfo {
+    let says = Wire.wire_shape<T>()
+    AskInfo {
+        name: Ask.name<T>(), version: Ask.version<T>(), kind: Ask.kind<T>(),
+        shape: shape_hash(says, Ask.size<T>()), says, refused: Wire.wire_shape<R>(),
+    }
+}
+
+priv fn shape_hash(shape: WireShape, size: u64) -> u64 {
+    let hash = ig.math.Fnv64 {}
+    match shape {
+        .Struct { name, .. } | .Enum { name, .. } => hash.write(std.bytes.of_str(name)),
+        _ => {},
+    }
+    for name in shape.names() { hash.write(std.bytes.of_str("$name,")) }
+    hash.write_u64(size)
+    hash.hash
+}
+
+/// An ask of this kind held as `bytes`, as JSON (null: they are none).
+pub fn AskInfo.json(info: AskInfo, bytes: [u8]) -> str { json_text(info.says.json(bytes) ?? .Null) }
+
+/// The ask of this kind that `text`, JSON, says, numbered `serial`.
+pub fn AskInfo.parse(info: AskInfo, serial: u32, text: str) -> Asked fails { BadUse } {
+    let value = parse_json(text) catch { std.json.Bad { .. } => fail BadUse { why: "`${info.name}`: ${json_mistake(text)}" } }
+    let body: Vec<u8> = []
+    info.says.write(value, mut body) catch { BadUse { why } => fail BadUse { why: "`${info.name}`: $why" } }
+    if body.len() > MAX_ASK_BYTES { fail BadUse { why: "`${info.name}`: ${body.len()} bytes: at most $MAX_ASK_BYTES" } }
+    Asked { serial, kind: info.kind, body }
+}
+
+/// What an answer to an ask of this kind says, as JSON: `{"done": true}`, or `{"done": false, "refused":
+/// why}`.
+pub fn AskInfo.answer(info: AskInfo, answer: Answered) -> str {
+    if answer.done() { return "{\"done\":true}" }
+    let said = WireShape.Tuple { items: [.Bool, info.refused.clone()] }
+    let pair = said.json(answer.said()) ?? .Null
+    json_text(json_object([("done", .Bool { value: false }), ("refused", pair.at(1) ?? .Null)]))
+}
+
+/// Something actors may ask of this feature once: what it is ([[ask_info]]), and the system that carries
+/// it out ([[carry_out]]), named as the ask is, where `when` says.
+pub fn Rules.ask<S, C>(
+    mut r: Rules<S, C>, move info: AskInfo, run: fn(mut World<S>, TickInput<C>) -> (), when: When = When {}
+) {
+    if r.asks.len() == 0 { r.signal(signal_info<Answered>(answered_json)) }
+    r.system(info.name.clone(), run, when.clone())
+    r.asks.push(info)
+}
+
+priv fn answered_json(bytes: [u8]) -> str { std.json.encode(Pod.load<Answered>(bytes, 0)) }
+
+/// The kind of ask that goes by the number `kind`.
+pub fn Game.ask_info<S, C>(game: Game<S, C>, kind: u32) -> Option<view AskInfo> from { game } {
+    for i in 0..game.rules.asks.len() { if game.rules.asks[i].kind == kind { return game.rules.asks.get_view(i) } }
+    .None
+}
+
+/// Every kind of ask as JSON: its name, its version and what it may say (its variants, or its fields).
+pub fn Game.describe_asks<S, C>(game: Game<S, C>) -> str {
+    json_text(json_list([json_object([
+        ("name", json_str(a.name)),
+        ("version", std.json.Value.from_u64(a.version.to_u64())),
+        ("says", json_list([json_str(n) for n in a.says.names()])),
+    ]) for a in game.rules.asks]))
+}
+
+/// What two builds must agree on about the asks they read of each other.
+priv fn fold_asks(asks: Vec<AskInfo>, mut hash: ig.math.Fnv64) {
+    for a in asks {
+        hash.write(std.bytes.of_str("ask${a.name}"))
+        hash.write_u32(a.version)
+        hash.write_u64(a.shape)
+    }
+}

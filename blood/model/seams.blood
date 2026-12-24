@@ -1,0 +1,213 @@
+/// Seam lines of a mesh, with arc length along them, for the stitches and seams of [[Layer]].
+namespace ig.model
+
+/// A stretch of a seam.
+@derive(Copy, Eq, Show)
+priv struct SeamLine {
+    a: ig.math.Vec3
+    b: ig.math.Vec3
+    /// Arc length along its chain at `a` and `b`.
+    from: f32
+    to: f32
+    /// The materials on its two sides (equal for a boundary between parts of one material).
+    sides: (u8, u8)
+}
+
+/// A stretch of a seam before it is chained to its neighbours.
+@derive(Copy)
+priv struct LooseSeam { a: ig.math.Vec3, b: ig.math.Vec3, sides: (u8, u8) }
+
+priv struct Seams { lines: Vec<SeamLine>, grid: Map<Cell, Vec<u32>> }
+
+/// Where the nearest seam is from a point.
+@derive(Copy, Eq, Show)
+priv struct SeamHit {
+    distance: f32
+    along: f32
+    /// Unit directions: away from the seam, and along it.
+    away: ig.math.Vec3
+    tangent: ig.math.Vec3
+}
+
+/// A place to a hundredth of a millimetre: what is there is one point.
+@derive(Copy, Eq, Hash)
+priv struct SeamPlace { x: i64, y: i64, z: i64 }
+
+@inline
+priv fn SeamPlace.of(p: ig.math.Vec3) -> SeamPlace {
+    SeamPlace { x: (p.x * 1.0e5).round().to_i64(), y: (p.y * 1.0e5).round().to_i64(), z: (p.z * 1.0e5).round().to_i64() }
+}
+
+@inline priv fn SeamPlace.cmp(a: SeamPlace, b: SeamPlace) -> std.Ordering { a.x.cmp(b.x).then(a.y.cmp(b.y)).then(a.z.cmp(b.z)) }
+
+@inline
+priv fn SeamPlace.at(p: SeamPlace) -> ig.math.Vec3 { ig.math.vec3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()).scale(1.0e-5) }
+
+/// An edge between two places, the lesser first.
+@derive(Copy, Eq, Hash)
+priv struct SeamEdge { a: SeamPlace, b: SeamPlace }
+
+/// The materials of an edge's first two triangles, and how many it has.
+@derive(Copy)
+priv struct EdgeSides { first: u8, second: u8 = 0, count: u32 = 1 }
+
+/// Seams of a triangle mesh: edges between triangles of different materials, and (where `dominant` gives the
+/// vertices of parts' surface their parts) lines where one part's surface gives way to another's within a
+/// material.
+priv fn seams_of(
+    positions: [ig.math.Vec3],
+    materials: [u8],
+    triangles: [ig.math.Triangle],
+    field: Field,
+    dominant: [Option<u64>],
+) -> Seams {
+    let loose: Vec<LooseSeam> = []
+    // Material boundaries: an edge (by position) with exactly two triangles, of two materials.
+    let edges: Map<SeamEdge, EdgeSides> = Map.new()
+    for t in triangles {
+        let m = materials[t.a.to_u64()]
+        let at = [SeamPlace.of(positions[t.a.to_u64()]), SeamPlace.of(positions[t.b.to_u64()]), SeamPlace.of(positions[t.c.to_u64()])]
+        for k in 0u64..3 {
+            let (a, b) = (at[k], at[(k + 1) % 3])
+            if a == b { continue }
+            let edge = if a.cmp(b) == .Less { SeamEdge { a, b } } else { SeamEdge { a: b, b: a } }
+            if edges.index_of_opt(edge) is .Some(i) {
+                let sides = edges.values_view()[i]
+                if sides.count == 1 { sides.second = m }
+                sides.count += 1
+                edges.insert(edge, sides)
+            } else {
+                edges.insert(edge, EdgeSides { first: m })
+            }
+        }
+    }
+    let borders: Vec<(SeamEdge, EdgeSides)> = [e for e in edges.entries() if e.1.count == 2 && e.1.first != e.1.second]
+    borders.sort_by { x, y => x.0.a.cmp(y.0.a).then(x.0.b.cmp(y.0.b)) }
+    for (edge, sides) in borders {
+        loose.push(LooseSeam {
+            a: edge.a.at(),
+            b: edge.b.at(),
+            sides: (std.num.min(sides.first, sides.second), std.num.max(sides.first, sides.second)),
+        })
+    }
+    // Part boundaries within a material.
+    for t in triangles {
+        let corners: [u64; 3] = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
+        let m = materials[corners[0]]
+        if materials[corners[1]] != m || materials[corners[2]] != m { continue }
+        let d = [dominant[corners[0]], dominant[corners[1]], dominant[corners[2]]]
+        if d[0].is_none() || d[1].is_none() || d[2].is_none() { continue }
+        // Crossed twice, or not at all: a corner where three parts meet is left out.
+        let ends: Vec<ig.math.Vec3> = Vec.with_capacity(3)
+        for k in 0u64..3 {
+            if d[k] != d[(k + 1) % 3] { ends.push(part_crossing(positions, field, dominant, corners[k], corners[(k + 1) % 3])) }
+        }
+        if ends.len() == 2 && ends[0].distance(ends[1]) > 1e-6 { loose.push(LooseSeam { a: ends[0], b: ends[1], sides: (m, m) }) }
+    }
+    Seams.chained(loose)
+}
+
+/// Where on edge `u`–`v` the surface of `u`'s part gives way to that of `v`'s.
+priv fn part_crossing(
+    positions: [ig.math.Vec3],
+    field: Field,
+    dominant: [Option<u64>],
+    u: u64,
+    v: u64,
+) -> ig.math.Vec3 {
+    let (u, v) = (std.num.min(u, v), std.num.max(u, v))
+    let (a, b) = (dominant[u] ?? 0, dominant[v] ?? 0)
+    let at_u = field.eval(a, positions[u]) - field.eval(b, positions[u])
+    let at_v = field.eval(a, positions[v]) - field.eval(b, positions[v])
+    let t = if (at_u - at_v).abs() > 1e-9 { (at_u / (at_u - at_v)).clamp(0.0, 1.0) } else { 0.5 }
+    positions[u].lerp(positions[v], t)
+}
+
+/// Seams being chained: the loose stretches, which of them meet at each place, and which are done.
+priv struct SeamWalk { loose: Vec<LooseSeam>, meet: Map<SeamPlace, Vec<u64>>, done: Vec<bool>, lines: Vec<SeamLine> = [] }
+
+/// Link stretches into chains (by shared endpoints) and measure arc length along them.
+priv fn Seams.chained(move loose: Vec<LooseSeam>) -> Seams {
+    let meet: Map<SeamPlace, Vec<u64>> = Map.new()
+    for i in 0..loose.len() {
+        meet.push_entry(SeamPlace.of(loose[i].a), i)
+        meet.push_entry(SeamPlace.of(loose[i].b), i)
+    }
+    let count = loose.len()
+    let walk = SeamWalk { loose, meet, done: Vec.filled(count, false) }
+    // Open chains from their ends (and junctions) first, then closed loops.
+    let ends: Vec<SeamPlace> = [p for p in walk.meet.keys() if (walk.meet.lookup(p) ?? []).len() != 2]
+    ends.sort_by { a, b => a.cmp(b) }
+    for place in ends {
+        for i in walk.meet.lookup(place) ?? [] {
+            if !walk.done[i] { walk.follow(i, SeamPlace.of(walk.loose[i].a) == place) }
+        }
+    }
+    for i in 0..count {
+        if !walk.done[i] { walk.follow(i, true) }
+    }
+    let grid: Map<Cell, Vec<u32>> = Map.new()
+    let rim = ig.math.Vec3.splat(SEAM_REACH)
+    for i in 0..walk.lines.len() {
+        let lo = cell_of(walk.lines[i].a.min(walk.lines[i].b).sub(rim), SEAM_REACH)
+        let hi = cell_of(walk.lines[i].a.max(walk.lines[i].b).add(rim), SEAM_REACH)
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x { grid.push_entry(Cell { x, y, z }, i.to_u32()) }
+            }
+        }
+    }
+    Seams { lines: walk.lines, grid }
+}
+
+/// Follows the chain from stretch `start`, from its `a` or its `b`, to its end or a junction.
+priv fn SeamWalk.follow(mut w: SeamWalk, start: u64, forward: bool) {
+    let i = start
+    let onward = forward
+    let along: f32 = 0.0
+    loop {
+        w.done[i] = true
+        let s = w.loose[i]
+        let (a, b) = if onward { (s.a, s.b) } else { (s.b, s.a) }
+        let length = b.distance(a)
+        w.lines.push(SeamLine { a, b, from: along, to: along + length, sides: s.sides })
+        along += length
+        let end = SeamPlace.of(b)
+        let here = w.meet.lookup(end) ?? []
+        if here.len() != 2 { return }
+        let next = here.find_index({ j => !w.done[j] })
+        if next is .Some(k) && w.done[here[1 - k]] {
+            i = here[k]
+            onward = SeamPlace.of(w.loose[i].a) == end
+        } else {
+            return
+        }
+    }
+}
+
+/// The nearest seam of material `m` within [[SEAM_REACH]] of `p`.
+priv fn nearest_seam(s: Seams, p: ig.math.Vec3, m: u8) -> Option<SeamHit> {
+    let .Some(cell) = s.grid.index_of_opt(cell_of(p, SEAM_REACH)) else { return .None }
+    let distance = SEAM_REACH
+    let hit: Option<(u64, ig.math.Vec3, f32)> = .None
+    for i in s.grid.values_view()[cell] {
+        let line = s.lines[i.to_u64()]
+        if line.sides.0 != m && line.sides.1 != m { continue }
+        let ab = line.b.sub(line.a)
+        let t = (p.sub(line.a).dot(ab) / ab.dot(ab).max(1e-12)).clamp(0.0, 1.0)
+        let q = line.a.add(ab.scale(t))
+        let d = p.distance(q)
+        if d < distance {
+            distance = d
+            hit = .Some((i.to_u64(), q, t))
+        }
+    }
+    let .Some((i, q, t)) = hit else { return .None }
+    let line = s.lines[i]
+    .Some(SeamHit {
+        distance,
+        along: line.from + (line.to - line.from) * t,
+        away: p.sub(q).normalize_or_zero(),
+        tangent: line.b.sub(line.a).normalize_or_zero(),
+    })
+}

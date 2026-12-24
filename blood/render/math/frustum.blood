@@ -1,0 +1,132 @@
+/// What a view can see: spheres against six planes, four planes or four spheres to a vector register.
+///
+/// Boulos, Wald and Shirley, *Geometric and Arithmetic Culling Methods for Entire Ray Packets* (2006), section
+/// 4 (https://graphics.stanford.edu/~boulos/papers/ia.pdf): tests against independent planes go in lanes.
+/// Rejecting between packets avoids a branch a plane and still saves the rest of the tests on what lies off
+/// the screen together.
+///
+/// The planes are kept negated: `((-a x + -b y) + -c z) + -d` is exactly `-(((a x + b y) + c z) + d)` for every
+/// input, NaN and infinities included, and `d >= -r` is asked as `-d <= r` without negating each radius.
+/// Tangency is seen; anything that is not a number is not.
+namespace ig.render
+
+/// Six inward planes with unit normals, prepared once a view.
+@derive(Copy)
+pub struct Frustum {
+    /// `a x + b y + c z + d >= 0` inside.
+    planes: [ig.math.Vec4; 6]
+    /// Four planes a packet, their negated x, y, z and offsets a row each; the second packet repeats its two.
+    priv packets: [simd<f32, 4>; 8]
+    /// Each plane's negated coefficients, each in all four lanes: what four spheres multiply theirs by.
+    priv rows: [simd<f32, 4>; 24]
+}
+
+pub fn Frustum.new(planes: [ig.math.Vec4; 6]) -> Frustum {
+    let packets: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    let rows: [simd<f32, 4>; 24] = [std.simd.f32x4.splat(0.0); 24]
+    for packet in 0..2 {
+        let of: [ig.math.Vec4; 4] = if packet == 0 {
+            [planes[0], planes[1], planes[2], planes[3]]
+        } else {
+            [planes[4], planes[5], planes[4], planes[5]]
+        }
+        packets[packet * 4] = std.simd.f32x4.from_array([-of[0].x, -of[1].x, -of[2].x, -of[3].x])
+        packets[packet * 4 + 1] = std.simd.f32x4.from_array([-of[0].y, -of[1].y, -of[2].y, -of[3].y])
+        packets[packet * 4 + 2] = std.simd.f32x4.from_array([-of[0].z, -of[1].z, -of[2].z, -of[3].z])
+        packets[packet * 4 + 3] = std.simd.f32x4.from_array([-of[0].w, -of[1].w, -of[2].w, -of[3].w])
+    }
+    for i in 0..6 {
+        rows[i * 4] = std.simd.f32x4.splat(-planes[i].x)
+        rows[i * 4 + 1] = std.simd.f32x4.splat(-planes[i].y)
+        rows[i * 4 + 2] = std.simd.f32x4.splat(-planes[i].z)
+        rows[i * 4 + 3] = std.simd.f32x4.splat(-planes[i].w)
+    }
+    Frustum { planes, packets, rows }
+}
+
+/// What a view-projection shows.
+pub fn Frustum.of(view_proj: ig.math.Mat4) -> Frustum { Frustum.new(frustum_planes(view_proj)) }
+
+/// The planes of a view-projection: left, right, bottom, top, then those at depth 0 and 1.
+pub fn frustum_planes(view_proj: ig.math.Mat4) -> [ig.math.Vec4; 6] {
+    let x = view_proj.row(0)
+    let y = view_proj.row(1)
+    let z = view_proj.row(2)
+    let w = view_proj.row(3)
+    [unit_plane(w, x, 1.0), unit_plane(w, x, -1.0), unit_plane(w, y, 1.0), unit_plane(w, y, -1.0)
+        unit_plane(z, w, 0.0), unit_plane(w, z, -1.0)]
+}
+
+/// `a + b * times` with a unit normal.
+priv fn unit_plane(a: ig.math.Vec4, b: ig.math.Vec4, times: f32) -> ig.math.Vec4 {
+    let p = if times == 0.0 { a } else {
+        vec4(a.x + b.x * times, a.y + b.y * times, a.z + b.z * times, a.w + b.w * times)
+    }
+    let length = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt().max(1e-12)
+    vec4(p.x / length, p.y / length, p.z / length, p.w / length)
+}
+
+/// Whether a sphere reaches inside every plane.
+@inline
+pub fn Frustum.sees(f: Frustum, center: ig.math.Vec3, radius: f32) -> bool {
+    f.packet(0, center, radius) && f.packet(4, center, radius)
+}
+
+@inline
+priv fn Frustum.packet(f: Frustum, at: u64, c: ig.math.Vec3, radius: f32) -> bool {
+    let d = f.packets[at] * std.simd.f32x4.splat(c.x) + f.packets[at + 1] * std.simd.f32x4.splat(c.y)
+        + f.packets[at + 2] * std.simd.f32x4.splat(c.z) + f.packets[at + 3]
+    (d <= std.simd.f32x4.splat(radius)).all()
+}
+
+/// Four spheres, their centres and radii in `x`, `y`, `z`, `w`, from `spheres[at]`: bit `i` for each that is
+/// seen. Once none is left inside the first plane, or the first two (left and right: what rejects what is off
+/// the screen or behind the camera), the rest are not asked.
+@inline
+pub fn Frustum.sees4(f: Frustum, spheres: [ig.math.Vec4], at: u64) -> u32 requires at + 4 <= spheres.len() {
+    let a = spheres[at]
+    let b = spheres[at + 1]
+    let c = spheres[at + 2]
+    let d = spheres[at + 3]
+    let x = std.simd.f32x4.from_array([a.x, b.x, c.x, d.x])
+    let y = std.simd.f32x4.from_array([a.y, b.y, c.y, d.y])
+    let z = std.simd.f32x4.from_array([a.z, b.z, c.z, d.z])
+    let r = std.simd.f32x4.from_array([a.w, b.w, c.w, d.w])
+    let seen = f.inside4(0, x, y, z, r)
+    if !seen.any() { return 0 }
+    seen = seen & f.inside4(4, x, y, z, r)
+    if !seen.any() { return 0 }
+    seen = seen & f.inside4(8, x, y, z, r) & f.inside4(12, x, y, z, r) & f.inside4(16, x, y, z, r)
+        & f.inside4(20, x, y, z, r)
+    seen.bitmask()
+}
+
+@inline
+priv fn Frustum.inside4(
+    f: Frustum, row: u64, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, r: simd<f32, 4>,
+) -> simd<bool, 4> {
+    x * f.rows[row] + y * f.rows[row + 1] + z * f.rows[row + 2] + f.rows[row + 3] <= r
+}
+
+/// `|= bit` on `marks[i]` for each of `spheres` that is seen. Four at a time; what is left over is asked in one
+/// more packet with the last ones, which are marked the same again, and a list too short for one by itself.
+pub fn Frustum.mark(f: Frustum, spheres: [ig.math.Vec4], mut marks: [u16], bit: u16)
+    requires marks.len() >= spheres.len() {
+    let n = spheres.len()
+    if n < 4 {
+        for i in 0..n { if f.sees(xyz(spheres[i]), spheres[i].w) { marks[i] |= bit } }
+        return
+    }
+    let at: u64 = 0
+    while at < n {
+        if at + 4 > n { at = n - 4 }
+        let seen = f.sees4(spheres, at)
+        if seen != 0 {
+            for lane: u32 in 0..4 {
+                let i = at + lane.to_u64()
+                marks[i] |= if (seen >> lane) & 1 != 0 { bit } else { 0 }
+            }
+        }
+        at += 4
+    }
+}

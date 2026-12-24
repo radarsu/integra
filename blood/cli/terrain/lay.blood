@@ -1,0 +1,250 @@
+/// A terrain on the GPU: its ground, its water and every prop layer, each by its model.
+namespace ig.cli
+
+/// Where the model files a terrain's prop layers name come from: paths under a folder, or a game's files by path.
+struct ModelFiles { folder: str = "", files: Option<fn(str) -> Option<str>> = .None }
+
+fn ModelFiles.path(m: ModelFiles, name: str) -> str needs { std.sys.Fs } {
+    if m.files.is_some() { name.clone() } else { absolute(std.path.join(m.folder, name)) }
+}
+
+fn ModelFiles.read(m: ModelFiles, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    let .Some(files) = m.files else { return read_bytes(path)? }
+    let .Some(text) = files(path) else { fail Failed { why: "$path: no such file" } }
+    std.bytes.of_str(text).clone()
+}
+
+/// Where a terrain is drawn, and how finely it is furnished.
+struct Furnished {
+    models: ModelFiles
+    /// Where the map's origin goes in the world.
+    offset: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The finest level of detail props are built and drawn at (`Far` for land only seen from afar).
+    finest: ig.props.Detail = .Full
+    /// Props further than this from the eye are not drawn, metres.
+    prop_range: f32 = std.f32.INFINITY
+}
+
+/// How many variants (seeds) of a prop recipe a view builds.
+priv const PROP_VARIANTS: u64 = 4
+
+/// A prop layer's model, ready to draw: its variants (a prop recipe's seeds; else one), each the meshes of its parts at
+/// each level of detail.
+priv struct LayerModel { variants: Vec<PropVariant>, by_distance: bool }
+
+/// `low` and `high`: its full-detail bounds in Y.
+priv struct PropVariant { levels: Vec<Vec<ig.render.MeshId>>, low: f32, high: f32 }
+
+/// Terrain vertices as the renderer takes them.
+priv fn terrain_vertices(vertices: [ig.terrain.Vertex]) -> Vec<ig.render.MeshVertex> {
+    [ig.render.MeshVertex {
+        position: v.position, normal: v.normal, color: v.color, occlusion: v.occlusion, sway: v.sway, params: v.params
+    } for v in vertices]
+}
+
+/// Levels of detail of a prop.
+priv const LEVELS: u64 = 4
+
+/// Meshes of ground uploaded together, at most: their vertices are held twice meanwhile.
+priv const PATCHES: u64 = 32
+
+/// Put `t` on the GPU, its `ground` meshes given, and lay it out for a camera at `eye`. A layer's model is a prop recipe
+/// (each instance a variant by a hash of its index, at the level of detail its distance from the eye calls for), a
+/// scan, a model recipe, or, missing or broken, a stand-in with a warning.
+fn lay_terrain(
+    mut r: ig.render.Renderer, t: ig.terrain.Terrain, ground: [ig.terrain.Mesh], eye: ig.math.Vec3, by: Furnished
+    mut laid: Laid, mut warnings: Vec<str>
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let place = ig.render.MeshInstance { at: by.offset }
+    let full = [i for i in 0..ground.len() if !ground[i].indices.is_empty()]
+    let from: u64 = 0
+    while from < full.len() {
+        let to = std.num.min(from + PATCHES, full.len())
+        let cells = [terrain_vertices(ground[i].vertices) for i in full[from..to]]
+        let chunks: Vec<ig.render.MeshChunk> = []
+        for k in from..to { chunks.push(ig.render.MeshChunk { vertices: cells[k - from], indices: ground[full[k]].indices }) }
+        for id in r.meshes.statics.upload_chunks(mut r.core, chunks, .Ground) { laid.put(id, place) }
+        from = to
+    }
+    for m in t.land.water_meshes() {
+        if m.indices.is_empty() { continue }
+        laid.put(
+            r.meshes.statics.upload(mut r.core, terrain_vertices(m.vertices), m.indices, .Water),
+            ig.render.MeshInstance { gloss: 0.5, ..place }
+        )
+    }
+    let models: Map<str, Result<LayerModel, Failed>> = Map.new()
+    let colors: Vec<ig.terrain.Grid<ig.math.Vec3>> = []
+    for l in 0..t.props.layers.len() {
+        let layer = t.props.layers[l]
+        let items = [
+            i for i in 0..t.props.items.len()
+            if t.props.items[i].layer.to_u64() == l && stands_at(t.props.items[i], by.offset).distance(eye) <= by.prop_range
+        ]
+        if items.is_empty() { continue }
+        let why = "has no model"
+        if layer.model is .Some(name) {
+            if !models.contains(name) { models.insert(name.clone(), try load_layer_model(mut r, by, name, mut warnings)) }
+            match models.get_view(name) {
+                .Some(.Ok(model)) => {
+                    lay_props(model, layer, t.props, items, eye, by, mut laid, mut warnings)
+                    continue
+                },
+                .Some(.Err(bad)) => { why = "$name: ${bad.why}" },
+                .None => {},
+            }
+            why = ": $why"
+        } else { why = " $why" }
+        warnings.push("prop layer `${layer.name}`$why; drawn as a placeholder")
+        if colors.is_empty() { colors.push(t.land.colors()) }
+        lay_stand_ins(mut r, t, layer, items, colors[0], by, mut laid)
+    }
+}
+
+@inline
+priv fn stands_at(p: ig.terrain.Prop, offset: ig.math.Vec3) -> ig.math.Vec3 { ig.math.vec3(p.x, p.y, p.z).add(offset) }
+
+/// Where a prop's mesh stands, a little brighter or darker than others by its yaw (drawn at random per prop).
+priv fn prop_instance(p: ig.terrain.Prop, offset: ig.math.Vec3) -> ig.render.MeshInstance {
+    let t = p.transform()
+    let shade = 0.9 + 0.2 * (ig.math.sin_cos(p.yaw * 7.31).0 * 0.5 + 0.5)
+    ig.render.MeshInstance {
+        x: t.x.xyz(), y: t.y.xyz(), z: t.z.xyz(), at: t.at.xyz().add(offset), tint: ig.math.Vec3.splat(shade)
+    }
+}
+
+/// A layer's props with their model: a batch for every part of each variant at each level of detail.
+priv fn lay_props(
+    model: LayerModel, layer: ig.terrain.PropLayer, props: ig.terrain.Props, items: [u64], eye: ig.math.Vec3
+    by: Furnished, mut laid: Laid, mut warnings: Vec<str>
+) {
+    let count = model.variants.len()
+    let (low, high, shortest): (f32, f32, f32) = (std.f32.MAX, -std.f32.MAX, std.f32.MAX)
+    for v in model.variants {
+        low = low.min(v.low)
+        high = high.max(v.high)
+    }
+    // Every variant must be the layer's size, the shortest and the tallest.
+    for v in model.variants { shortest = shortest.min(v.high - low) }
+    check_size(layer, low, shortest, high - low, mut warnings)
+    let groups: Vec<Vec<ig.render.MeshInstance>> = [[] for _ in 0..count * LEVELS]
+    for i in items {
+        let p = props.items[i]
+        let level: u64 = 0
+        if model.by_distance {
+            // By the layer's height, as a browser picks, so both switch at the same distances.
+            let away = stands_at(p, by.offset).distance(eye)
+            level = std.num.max(ig.props.Detail.at(away, layer.height * p.scale).index(), by.finest.index())
+        }
+        let which = if model.by_distance { ig.props.variant(i, count) } else { 0 }
+        groups[which * LEVELS + level].push(prop_instance(p, by.offset))
+    }
+    for k in 0..groups.len() {
+        if groups[k].is_empty() { continue }
+        for id in model.variants[k / LEVELS].levels[k % LEVELS] { laid.put_all(id, groups[k]) }
+    }
+}
+
+/// A layer's props as stand-ins in the colour of the ground under them, as the picture from above has them: coloured for
+/// the layer's average ground, each tinted towards its own.
+priv fn lay_stand_ins(
+    mut r: ig.render.Renderer, t: ig.terrain.Terrain, layer: ig.terrain.PropLayer, items: [u64]
+    colors: ig.terrain.Grid<ig.math.Vec3>, by: Furnished, mut laid: Laid
+) {
+    let under: Vec<ig.math.Vec3> = []
+    let mean = ig.math.Vec3.ZERO
+    for i in items {
+        let (x, z) = t.land.ground.frame.nearest(t.props.items[i].x, t.props.items[i].z)
+        let c = colors.get(x, z)
+        under.push(c)
+        mean = mean.add(c.over(items.len().to_f32()))
+    }
+    let mean = mean.max(ig.math.Vec3.splat(1e-3))
+    let made = StandIn.of(layer, mean)
+    let id = r.meshes.statics.upload(mut r.core, made.vertices, made.indices, .Plain)
+    let instances: Vec<ig.render.MeshInstance> = []
+    for k in 0..items.len() {
+        let at = prop_instance(t.props.items[items[k]], by.offset)
+        let own = under[k].div(mean).max(ig.math.Vec3.splat(0.6)).min(ig.math.Vec3.splat(1.6))
+        instances.push(ig.render.MeshInstance { tint: own.mul(at.tint), ..at })
+    }
+    laid.put_all(id, instances)
+}
+
+/// Read a prop layer's model: a prop recipe (it has a `plant` or a `rock`) is built and put on the GPU in variants, at
+/// the levels of detail from the finest drawn on; a scan's descriptor (`{"scan": "<file>.glb"}`) as its own levels with
+/// its maps; anything else is baked as a model recipe.
+priv fn load_layer_model(
+    mut r: ig.render.Renderer, by: Furnished, name: str, mut warnings: Vec<str>
+) -> LayerModel needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let path = by.models.path(name)
+    let bytes = by.models.read(path)?
+    let text = std.text.from_utf8(bytes) catch { _ => fail Failed { why: "not text" } }
+    let value = std.json.Value.parse(text) catch { why => fail Failed { why: why.format() } }
+    if value.get_view("scan") is .Some(.Str { value: named }) {
+        let glb = named.clone()
+        let scan = by.models.read(beside(path, glb))?
+        let baked = ig.model.bake_scan(glb, scan) catch { why => fail Failed { why: why.why } }
+        let .Some(maps) = r.meshes.statics.add_maps(mut r.core, ig.render.Prepared.of(baked)) else { fail Failed { why: "$name: no maps" } }
+        let levels: Vec<Vec<ig.render.MeshId>> = []
+        for l in ig.render.scan_levels(baked) {
+            let id = r.meshes.statics.upload_textured(mut r.core, l.vertices, l.indices, maps)
+            levels.push(match id { .Some(id) => [id], .None => [] })
+        }
+        while levels.len() < ig.props.Detail.ALL.len() { levels.push([]) }
+        r.meshes.statics.remove_maps(mut r.core, maps)
+        return LayerModel {
+            variants: [PropVariant { levels, low: baked.bounds.min.y, high: baked.bounds.max.y }], by_distance: true
+        }
+    }
+    if ig.props.Recipe.is_prop(text) {
+        let recipe = ig.props.Recipe.from_json(text) catch { why => fail Failed { why: why.why } }
+        let variants: Vec<PropVariant> = []
+        for seed in 1..PROP_VARIANTS + 1 {
+            // The full detail's bounds even when it is not drawn: what the layer's size is checked against.
+            let full = ig.props.build(recipe, seed, .Full)
+            let levels: Vec<Vec<ig.render.MeshId>> = []
+            for d in ig.props.Detail.ALL {
+                levels.push(if d.index() < by.finest.index() { [] } else if d is .Full {
+                    upload_prop(mut r, full)
+                } else { upload_prop(mut r, ig.props.build(recipe, seed, d)) })
+            }
+            variants.push(PropVariant { levels, low: full.bounds.min.y, high: full.bounds.max.y })
+        }
+        return LayerModel { variants, by_distance: true }
+    }
+    let baked = ig.model.bake_file(path, { file => try by.models.read(file) }) catch { why => fail Failed { why: "$why" } }
+    for w in baked.report.warnings { warnings.push("prop model $name: $w") }
+    let mesh = r.meshes.statics.upload(mut r.core, ig.render.baked_mesh(baked), baked.indices, .Plain)
+    let levels: Vec<Vec<ig.render.MeshId>> = [[mesh], [], [], []]
+    LayerModel { variants: [PropVariant { levels, low: baked.bounds.min.y, high: baked.bounds.max.y }], by_distance: false }
+}
+
+/// Props are drawn at their layer's size times their scale, standing on their base: warn when a layer's model (its base
+/// at `low` in Y, its variants `shortest` to `tallest` metres tall) is not that size or does not stand at 0.
+priv fn check_size(layer: ig.terrain.PropLayer, low: f32, shortest: f32, tallest: f32, mut warnings: Vec<str>) {
+    let (least, most) = (shortest / layer.height, tallest / layer.height)
+    if layer.height > 0.0 && !(least >= 0.75 && least <= 1.33 && most >= 0.75 && most <= 1.33) {
+        let size = if (tallest - shortest).abs() < 0.005 {
+            "${hundredths(tallest)} m"
+        } else { "${hundredths(shortest)}–${hundredths(tallest)} m" }
+        warnings.push("prop layer `${layer.name}`: its model is $size tall but the layer says ${layer.height} m at scale 1")
+    }
+    if low.abs() > 0.1 * tallest.max(0.1) {
+        let how = if low < 0.0 { "lower" } else { "higher" }
+        warnings.push(
+            "prop layer `${layer.name}`: its model's base is at y = ${hundredths(low)} m, not 0, so it is drawn ${hundredths(low.abs())} m $how than placed"
+        )
+    }
+}
+
+/// How far a camera at `eye` must see to reach every corner of `land` placed at `offset`, metres.
+fn reach_of(land: ig.terrain.Land, offset: ig.math.Vec3, eye: ig.math.Vec3) -> f32 {
+    let frame = land.ground.frame
+    let high = land.ground.range().high
+    let most: f32 = 0.0
+    for x in [frame.origin.x, frame.far().x] {
+        for z in [frame.origin.y, frame.far().y] { most = most.max(ig.math.vec3(x, high, z).add(offset).distance(eye)) }
+    }
+    most * 1.05
+}

@@ -121,7 +121,7 @@
 //! Direct3D 12, so its times are not a native driver's). Elsewhere `INTEGRA_ADAPTER=<name>`
 //! picks the adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use integra_render::{
@@ -331,6 +331,7 @@ struct Timer {
 
 /// What one scene costs over another: the median over the pairs of batches of (its batch's
 /// median − the other's), in total and per pass, with its spread.
+#[derive(Default)]
 struct Marginal {
     deltas: Vec<f64>,
     base: Vec<f64>,
@@ -340,6 +341,20 @@ struct Marginal {
 }
 
 impl Marginal {
+    /// A pair more: a batch of the scene taken as given and one of the scene with more in it. A pass counts once a
+    /// pair, in every pair either drew it in.
+    fn pair(&mut self, a: &Batch, b: &Batch) {
+        self.timed[0] += a.total.len();
+        self.timed[1] += b.total.len();
+        let (Some(before), Some(after)) = (median(&a.total), median(&b.total)) else { return };
+        self.base.push(before);
+        self.with.push(after);
+        self.deltas.push(after - before);
+        for &pass in a.passes.keys().chain(b.passes.keys()).collect::<BTreeSet<_>>() {
+            self.passes.entry(pass).or_default().push(b.pass(pass) - a.pass(pass));
+        }
+    }
+
     fn ms(&self) -> Option<f64> {
         median(&self.deltas)
     }
@@ -414,7 +429,7 @@ impl Timer {
     /// `base` is taken as warm; `with` is warmed first.
     fn marginal(&mut self, set: &Set, base: &Scene, with: &Scene) -> Result<Marginal, String> {
         self.warm(set, with)?;
-        let mut m = Marginal { deltas: Vec::new(), base: Vec::new(), with: Vec::new(), passes: BTreeMap::new(), timed: [0, 0] };
+        let mut m = Marginal::default();
         for r in 0..self.repeats.max(1) {
             let (a, b) = if r % 2 == 0 {
                 let a = self.batch(set, base)?;
@@ -423,18 +438,7 @@ impl Timer {
                 let b = self.batch(set, with)?;
                 (self.batch(set, base)?, b)
             };
-            m.timed[0] += a.total.len();
-            m.timed[1] += b.total.len();
-            let (Some(ma), Some(mb)) = (median(&a.total), median(&b.total)) else { continue };
-            m.base.push(ma);
-            m.with.push(mb);
-            m.deltas.push(mb - ma);
-            for pass in a.passes.keys().chain(b.passes.keys()) {
-                if m.passes.get(pass).is_some_and(|d| d.len() == m.deltas.len()) {
-                    continue;
-                }
-                m.passes.entry(pass).or_default().push(b.pass(pass) - a.pass(pass));
-            }
+            m.pair(&a, &b);
         }
         Ok(m)
     }
@@ -569,26 +573,26 @@ pub fn bench(args: BenchArgs, game: &Game) -> Result<Value, String> {
     if let (Some(baseline), Some(report)) = (&args.baseline, &args.report) {
         return compare_files(baseline, report, &args);
     }
+    if args.baseline.is_some() && !args.each {
+        return Err("--baseline compares `--each` reports".into());
+    }
     let files = Files::read(args.library.as_deref().unwrap_or(&game.library))?;
     if let Some(path) = &args.fit {
         return fit_model(&read_report(path)?, args.gpu.as_deref(), game, &files);
     }
-    let (mode, mut report) = if args.each {
-        ("each", each(&args, game, &files)?)
+    let mut report = if args.each {
+        each(&args, game, &files)?
     } else if args.features {
-        ("features", features(&args, game, &files)?)
+        features(&args, game, &files)?
     } else if args.calibrate {
-        ("calibrate", calibrate(&args, game, &files)?)
+        calibrate(&args, game, &files)?
     } else {
-        ("default", default(&args, game, &files)?)
+        default(&args, game, &files)?
     };
     if let Some(path) = &args.out {
         std::fs::write(path, serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if let Some(baseline) = &args.baseline {
-        if mode != "each" {
-            return Err("--baseline compares `--each` reports".into());
-        }
         let earlier = read_report(baseline)?;
         let compared = compare(&earlier, &report, args.regress_percent, args.regress_ms);
         report["ok"] = compared["ok"].clone();
@@ -1726,6 +1730,20 @@ mod tests {
         let march = Cost { march: 0.3, ..Cost::default() };
         // A third of a screen marched outweighs a screen of fill.
         assert_eq!(densest_of(&[weight(&fill), weight(&march)]), Some(1));
+    }
+
+    #[test]
+    fn a_pass_first_drawn_in_a_later_pair_counts_once_a_pair() {
+        let batch = |total: f64, passes: &[(&'static str, f64)]| Batch {
+            total: vec![total],
+            passes: passes.iter().map(|&(pass, ms)| (pass, vec![ms])).collect(),
+        };
+        let mut m = Marginal::default();
+        m.pair(&batch(1.0, &[("main", 1.0)]), &batch(2.0, &[("main", 2.0)]));
+        m.pair(&batch(1.0, &[("main", 1.0), ("bloom", 0.2)]), &batch(3.0, &[("main", 2.5), ("bloom", 0.5)]));
+        assert_eq!(m.passes["main"], [1.0, 1.5]);
+        assert_eq!(m.passes["bloom"], [0.3]);
+        assert_eq!((m.ms(), m.timed), (Some(1.5), [2, 2]));
     }
 
     #[test]

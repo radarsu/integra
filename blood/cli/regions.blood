@@ -1,0 +1,395 @@
+/// Where things are in a rendered sheet: each view's cell, and inside it the body's regions (head, face, torso, hands,
+/// feet, arms, legs, each side on its own) projected from the posed model through that view's camera. A render writes
+/// them next to its PNG as `<name>.regions.json`, so `image crop --region side/3/feet` cuts out what an author wants to
+/// look at without guessing pixels, and `model turnaround --focus feet` frames a camera on them.
+///
+/// Regions come from the rig, not from one game's names: every skinned vertex belongs to the body part of its heaviest
+/// bone, and a bone's part is that of the canonical humanoid bone it binds to, else a guess from its name (`LeftHand`,
+/// `foot_r`, `Head`), else its parent's (a jaw or a hair bone follows the head). The rects are the bounds of the
+/// projected vertices, so they hug the posed surface, hair and cloth included; they know nothing of what hides what (a
+/// hand behind the body still has its rect, where the hand would be).
+///
+/// Framing is here too: [[fit]] places a camera so that a set of points fills the view, which is how airborne and
+/// extended poses stay in frame.
+namespace ig.cli
+
+/// The regions every sheet names, in this order: bit `i` of a vertex's mask is region `i`.
+pub const REGIONS: [str; 14] = [
+    "body", "head", "face", "torso", "hands", "hand.l", "hand.r", "feet", "foot.l", "foot.r", "arm.l", "arm.r",
+    "leg.l", "leg.r"
+]
+
+// The parts of a body, as the regions a vertex of each is in; those with sides as the left one's, the right one's bits
+// being the next up.
+priv const BODY: u16 = 1 << 0
+priv const HEAD: u16 = BODY | 1 << 1
+priv const FACE: u16 = 1 << 2
+priv const TORSO: u16 = BODY | 1 << 3
+priv const HAND_L: u16 = BODY | 1 << 4 | 1 << 5 | 1 << 10
+priv const HAND_R: u16 = BODY | 1 << 4 | 1 << 6 | 1 << 11
+priv const FOOT_L: u16 = BODY | 1 << 7 | 1 << 8 | 1 << 12
+priv const FOOT_R: u16 = BODY | 1 << 7 | 1 << 9 | 1 << 13
+priv const ARM_L: u16 = BODY | 1 << 10
+priv const ARM_R: u16 = BODY | 1 << 11
+priv const LEG_L: u16 = BODY | 1 << 12
+priv const LEG_R: u16 = BODY | 1 << 13
+
+/// The part of each canonical humanoid bone, as `ig.model.anim.BONES` has them.
+priv const CANONICAL: [u16; 25] = [
+    TORSO, TORSO, TORSO, TORSO, HEAD, TORSO, ARM_L, ARM_L, HAND_L, HAND_L, HAND_L, TORSO, ARM_R, ARM_R, HAND_R, HAND_R,
+    HAND_R, LEG_L, LEG_L, FOOT_L, FOOT_L, LEG_R, LEG_R, FOOT_R, FOOT_R
+]
+
+priv fn has_any(name: str, words: [str]) -> bool {
+    for word in words { if name.contains(word) { return true } }
+    false
+}
+
+priv fn ends_in_any(name: str, ends: [str]) -> bool {
+    for end in ends { if name.ends_with(end) { return true } }
+    false
+}
+
+/// A guess at a bone's part from common naming (`LeftHand`, `hand_r`, `mixamorig:LeftFoot`, `Head`); none for names
+/// that say nothing (a jaw, hair, a prop).
+priv fn named_part(name: str) -> Option<u16> {
+    let n = std.text.ascii_lower_str(name)
+    if has_any(n, ["head", "skull"]) { return .Some(HEAD) }
+    if has_any(n, ["spine", "chest", "hip", "pelvis", "neck", "torso", "clavicle", "shoulder"]) { return .Some(TORSO) }
+    let left = n.contains("left") || ends_in_any(n, [".l", "_l", "-l", " l"]) || n.starts_with("l_")
+    let right = n.contains("right") || ends_in_any(n, [".r", "_r", "-r", " r"]) || n.starts_with("r_")
+    if !left && !right { return .None }
+    if has_any(n, ["hand", "wrist", "finger", "thumb", "palm"]) { return .Some(if left { HAND_L } else { HAND_R }) }
+    if has_any(n, ["foot", "toe", "ankle"]) { return .Some(if left { FOOT_L } else { FOOT_R }) }
+    if has_any(n, ["arm", "elbow"]) { return .Some(if left { ARM_L } else { ARM_R }) }
+    if has_any(n, ["thigh", "leg", "knee", "shin", "calf"]) { return .Some(if left { LEG_L } else { LEG_R }) }
+    .None
+}
+
+/// Which regions each of a model's vertices belongs to: a bit mask each (bits as [[REGIONS]]).
+pub fn masks(baked: ig.model.Baked) -> Vec<u16> {
+    let bones = baked.skeleton.bones
+    let rig = ig.model.anim.Humanoid.bind(baked.skeleton)
+    // Of a bone of no part, what every vertex is: the body's.
+    let parts: Vec<u16> = Vec.with_capacity(bones.len())
+    let head: Option<f32> = .None
+    for i in 0..bones.len() {
+        let part = match rig.canonical[i] {
+            .Some(c) => CANONICAL[c],
+            .None => named_part(bones[i].name) ?? match bones[i].parent { .Some(p) => parts[p], .None => BODY },
+        }
+        if part == HEAD && head is .None { head = .Some(bones[i].at.z) }
+        parts.push(part)
+    }
+    let out: Vec<u16> = Vec.with_capacity(baked.vertices.len())
+    for v in baked.vertices {
+        // The heaviest bone, the last of equals.
+        let heaviest: u64 = 0
+        for k in 1u64..4 { if v.weights[k] >= v.weights[heaviest] { heaviest = k } }
+        let bone = v.joints[heaviest].to_u64()
+        let part = if v.weights[heaviest] > 0 && bone < parts.len() { parts[bone] } else { BODY }
+        // The face: the head's skin in front of the head's joint (the model faces +Z), without hair.
+        let is_face = part == HEAD && v.material & ig.model.HAIR == 0 && v.position.z > (head ?? std.f32.MAX)
+        out.push(if is_face { part | FACE } else { part })
+    }
+    out
+}
+
+/// Every vertex of `baked` posed in model space: its bones' transforms blended by its weights, the cloth's from its
+/// simulated vertices where they are given, as the renderer draws it.
+pub fn posed(baked: ig.model.Baked, pose: ig.model.Pose, cloth: Option<[ig.model.Vertex]>) -> Vec<ig.math.Vec3> {
+    let bones = baked.skeleton.bones
+    let world = pose.bone_transforms(baked.skeleton)
+    let skin = [world[i].then(ig.model.Rigid {
+        rotation: ig.model.Quat.IDENTITY, translation: ig.math.Vec3.ZERO.sub(bones[i].at)
+    }) for i in 0..bones.len()]
+    let first = match baked.cloth { .Some(c) => c.first_vertex.to_u64(), .None => std.u64.MAX }
+    let out: Vec<ig.math.Vec3> = Vec.with_capacity(baked.vertices.len())
+    for i in 0..baked.vertices.len() {
+        if i >= first && cloth is .Some(simulated) && i - first < simulated.len {
+            out.push(simulated[i - first].position)
+            continue
+        }
+        let v = baked.vertices[i]
+        let (sum, total) = (ig.math.Vec3.ZERO, 0.0f32)
+        for k in 0u64..4 {
+            let bone = v.joints[k].to_u64()
+            if v.weights[k] == 0 || bone >= skin.len() { continue }
+            let share = v.weights[k].to_f32() / 255.0
+            sum = sum.add(skin[bone].apply(v.position).scale(share))
+            total += share
+        }
+        out.push(
+            if total > 0.0 { ig.math.Vec3 { x: sum.x / total, y: sum.y / total, z: sum.z / total } } else { v.position }
+        )
+    }
+    out
+}
+
+/// A camera as the renderer sees it (the same look-at and perspective), to project points to the pixels of a picture.
+@derive(Copy)
+pub struct Lens {
+    eye: ig.math.Vec3
+    right: ig.math.Vec3
+    up: ig.math.Vec3
+    forward: ig.math.Vec3
+    /// 1 / tan(fov_y / 2).
+    focal: f32
+    aspect: f32
+    near: f32
+    width: f32
+    height: f32
+}
+
+pub fn Lens.new(camera: ig.render.Camera, width: u32, height: u32) -> Lens {
+    let forward = camera.target.sub(camera.eye).normalize_or_zero()
+    let is_steep = forward.cross(ig.math.Vec3.UP).length() < 1e-3
+    let right = forward.cross(if is_steep { ig.math.Vec3.Z.neg() } else { ig.math.Vec3.UP }).normalize_or_zero()
+    Lens {
+        eye: camera.eye, right, up: right.cross(forward), forward, focal: 1.0 / ig.math.tan(camera.fov_y * 0.5),
+        aspect: width.to_f32() / height.to_f32(), near: camera.near, width: width.to_f32(), height: height.to_f32(),
+    }
+}
+
+/// Where `p` is in the view: -1 to 1 across it, y up. None behind the near plane.
+@inline
+pub fn Lens.ndc(l: Lens, p: ig.math.Vec3) -> Option<ig.math.Vec2> {
+    let d = p.sub(l.eye)
+    let depth = d.dot(l.forward)
+    if !(depth > l.near) { return .None }
+    .Some(ig.math.vec2(d.dot(l.right) / depth * l.focal / l.aspect, d.dot(l.up) / depth * l.focal))
+}
+
+/// The pixel `p` is at, from the top-left corner.
+@inline
+pub fn Lens.pixel(l: Lens, p: ig.math.Vec3) -> Option<ig.math.Vec2> {
+    let .Some(at) = l.ndc(p) else { return .None }
+    .Some(ig.math.vec2((at.x + 1.0) * 0.5 * l.width, (1.0 - at.y) * 0.5 * l.height))
+}
+
+/// A region's name and its rect: left, top, width and height in pixels.
+@derive(Eq, Show)
+pub struct Region { pub name: str, pub rect: [u32; 4] }
+
+/// How far beyond its vertices a region's rect goes, pixels: they are the surface's corners, not its outline.
+priv const RECT_MARGIN: f32 = 2.0
+
+/// The rect of each region in a cell at `cell` of the sheet, from the model's posed vertices `points`, set down by
+/// `place` and seen through `lens` (of the cell's own size). By name; those with nothing in view are left out.
+pub fn project(
+    points: [ig.math.Vec3], masks: [u16], place: ig.model.Rigid, lens: Lens, cell: [u32; 4]
+) -> Vec<Region> {
+    let low: [ig.math.Vec2; 14] = [ig.math.vec2(std.f32.MAX, std.f32.MAX); 14]
+    let high: [ig.math.Vec2; 14] = [ig.math.vec2(-std.f32.MAX, -std.f32.MAX); 14]
+    for i in 0..std.num.min(points.len, masks.len) {
+        let .Some(at) = lens.pixel(place.apply(points[i])) else { continue }
+        let left = masks[i]
+        while left != 0 {
+            let r = left.trailing_zeros().to_u64()
+            left &= left - 1
+            low[r] = ig.math.vec2(low[r].x.min(at.x), low[r].y.min(at.y))
+            high[r] = ig.math.vec2(high[r].x.max(at.x), high[r].y.max(at.y))
+        }
+    }
+    let out: Vec<Region> = []
+    for r in 0u64..14 {
+        let (l, t) = (pixels(low[r].x - RECT_MARGIN, cell[2]), pixels(low[r].y - RECT_MARGIN, cell[3]))
+        let (right, bottom) = (pixels(high[r].x + RECT_MARGIN, cell[2]), pixels(high[r].y + RECT_MARGIN, cell[3]))
+        if low[r].x <= high[r].x && right > l && bottom > t {
+            out.push(Region { name: REGIONS[r].clone(), rect: [cell[0] + l, cell[1] + t, right - l, bottom - t] })
+        }
+    }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+@inline priv fn pixels(v: f32, size: u32) -> u32 { v.round().clamp(0.0, size.to_f32()).to_u32() }
+
+// ---- framing ----
+
+/// Where a turnaround camera stands: it looks at `focus` from `distance` along +Z, a touch above.
+@derive(Copy, Eq, Show)
+pub struct Framing { pub focus: ig.math.Vec3, pub distance: f32 }
+
+pub fn Framing.camera(f: Framing, fov_y: f32) -> ig.render.Camera {
+    let eye = ig.math.Vec3 { x: f.focus.x, y: f.focus.y + f.distance * 0.04, z: f.focus.z + f.distance }
+    ig.render.Camera { eye, target: f.focus, fov_y, near: 0.05, far: 50.0 }
+}
+
+/// A framing that shows every one of `points` (world space) with `margin` (a fraction of the frame) to spare on each
+/// side, at `fov_y` and `aspect` (width / height): centred on their bounds, and as close as the most demanding point
+/// allows. A point nearer the camera needs more room. Half extents below `min_half` are widened to it, so that a tiny
+/// region does not fill the frame with a few texels.
+pub fn fit(points: [ig.math.Vec3], fov_y: f32, aspect: f32, margin: f32, min_half: f32) -> Framing {
+    if points.len == 0 { return Framing { focus: ig.math.Vec3.ZERO, distance: 1.0 } }
+    let (low, high) = (points[0], points[0])
+    for p in points {
+        low = low.min(p)
+        high = high.max(p)
+    }
+    let focus = low.add(high).scale(0.5)
+    let tan_v = ig.math.tan(fov_y * 0.5) / (1.0 + 2.0 * margin)
+    let tan_h = tan_v * aspect
+    let distance = (min_half / tan_v).max(min_half / tan_h)
+    for p in points {
+        let o = p.sub(focus)
+        distance = distance.max(o.y.abs() / tan_v + o.z).max(o.x.abs() / tan_h + o.z)
+    }
+    Framing { focus, distance }
+}
+
+/// Whether every one of `points` lands inside the view, `margin` (of half of it) clear of the edge.
+pub fn Lens.sees_all(l: Lens, points: [ig.math.Vec3], margin: f32) -> bool {
+    let limit = 1.0 - margin
+    for p in points {
+        let .Some(at) = l.ndc(p) else { return false }
+        if !(at.x.abs() <= limit && at.y.abs() <= limit) { return false }
+    }
+    true
+}
+
+// ---- the file ----
+
+/// The regions file of a sheet (`<name>.regions.json`).
+@derive(Eq, Show)
+pub struct Sheet {
+    /// The PNG it describes.
+    pub image: str
+    pub size: [u32; 2]
+    pub cells: Vec<Cell>
+}
+
+/// One view of one frame: where it is in the sheet, and its regions.
+@derive(Eq, Show)
+pub struct Cell {
+    /// `front`, `three-quarter`…; in a contact sheet `side/3` (frame 3, from 0).
+    pub name: str
+    pub view: str
+    pub frame: Option<u32> = .None
+    pub phase: Option<f32> = .None
+    /// The action shown, in an overview of them (`side/<action>` finds it too).
+    pub action: Option<str> = .None
+    pub rect: [u32; 4]
+    pub camera: CameraInfo
+    /// By name.
+    pub regions: Vec<Region>
+}
+
+/// A cell's camera.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CameraInfo {
+    pub eye: ig.math.Vec3
+    pub target: ig.math.Vec3
+    /// Radians.
+    pub fov_y: f32
+}
+
+pub fn CameraInfo.of(c: ig.render.Camera) -> CameraInfo {
+    CameraInfo { eye: rounded(c.eye), target: rounded(c.target), fov_y: (c.fov_y * 1e4).round() / 1e4 }
+}
+
+@inline priv fn thousandths(x: f32) -> f32 { (x * 1000.0).round() / 1000.0 }
+
+priv fn rounded(v: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.Vec3 { x: thousandths(v.x), y: thousandths(v.y), z: thousandths(v.z) }
+}
+
+/// The version of the file's format.
+priv const SHEET_FORMAT: u32 = 1
+
+/// A sheet and a cell as the file has them.
+@derive(std.Json)
+priv struct StoredSheet { regions: u32, image: str, size: Vec<u32>, cells: Vec<StoredCell> }
+
+@derive(std.Json)
+priv struct StoredCell {
+    name: str
+    view: str
+    @std.Json(omit_empty: true)
+    frame: Option<u32> = .None
+    @std.Json(omit_empty: true)
+    phase: Option<f32> = .None
+    @std.Json(omit_empty: true)
+    action: Option<str> = .None
+    rect: Vec<u32>
+    camera: CameraInfo
+    regions: ig.model.anim.Named<Vec<u32>>
+}
+
+/// Where the regions file of the picture `png` is.
+pub fn sidecar(png: str) -> str { std.path.with_extension(png, "regions.json") ?? "$png.regions.json" }
+
+priv fn Sheet.stored_cells(s: Sheet) -> Vec<StoredCell> {
+    [
+        StoredCell {
+            name: c.name.clone(), view: c.view.clone(), frame: c.frame, phase: c.phase, action: c.action.clone(),
+            rect: c.rect.to_vec(), camera: c.camera,
+            regions: ig.model.anim.Named {
+                names: [r.name.clone() for r in c.regions], items: [r.rect.to_vec() for r in c.regions]
+            },
+        } for c in s.cells
+    ]
+}
+
+/// The cells as the file has them.
+fn Sheet.cells_told(s: Sheet) -> std.json.Value { json_of(s.stored_cells()) }
+
+/// Written beside `png`. The file's path.
+pub fn Sheet.write(s: Sheet, png: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let stored = StoredSheet {
+        regions: SHEET_FORMAT, image: s.image.clone(), size: s.size.to_vec(), cells: s.stored_cells()
+    }
+    let text = std.json.encode(stored)
+    let path = sidecar(png)
+    write_text(path, std.json.format_pretty(text) ?? text)?
+    path
+}
+
+/// The sheet of the regions file `path`.
+pub fn Sheet.read(path: str) -> Sheet needs { std.sys.Fs } fails { Failed } {
+    let text = read_text(path)?
+    let stored: StoredSheet = std.json.decode(text) catch { why => fail Failed { why: "$path: ${why.format()}" } }
+    let unread = Failed { why: "$path: a size has two numbers and a rect four" }
+    if stored.size.len() != 2 { fail unread }
+    let cells: Vec<Cell> = []
+    for c in stored.cells {
+        let regions: Vec<Region> = []
+        for i in 0..c.regions.names.len() {
+            let rect = rect_of(c.regions.items[i]) ?? { fail unread }
+            regions.push(Region { name: c.regions.names[i].clone(), rect })
+        }
+        cells.push(Cell {
+            name: c.name.clone(), view: c.view.clone(), frame: c.frame, phase: c.phase, action: c.action.clone(),
+            rect: rect_of(c.rect) ?? { fail unread }, camera: c.camera, regions,
+        })
+    }
+    Sheet { image: stored.image, size: [stored.size[0], stored.size[1]], cells }
+}
+
+priv fn rect_of(v: [u32]) -> Option<[u32; 4]> { if v.len == 4 { .Some([v[0], v[1], v[2], v[3]]) } else { .None } }
+
+priv fn Sheet.cell(s: Sheet, name: str) -> Option<u64> {
+    if s.cells.find_index({ c => c.name == name }) is .Some(i) { return .Some(i) }
+    let .Some((view, action)) = split_last(name, "/") else { return .None }
+    s.cells.find_index({ c => c.view == view && c.action == .Some(action.clone()) })
+}
+
+/// The rect named `name`: a cell (`front`, `side/3`), a region in a cell (`front/face`, `side/3/feet`,
+/// `side/kick/hands`), or on a sheet of one cell a region alone (`feet`).
+pub fn Sheet.find(s: Sheet, name: str) -> [u32; 4] fails { Failed } {
+    if s.cell(name) is .Some(i) { return s.cells[i].rect }
+    let (at, part): (Option<u64>, str) = match split_last(name, "/") {
+        .Some((cell, part)) => (s.cell(cell), part),
+        .None => (if s.cells.len() == 1 { .Some(0) } else { .None }, name.clone()),
+    }
+    let .Some(i) = at else {
+        let cells = [c.name.clone() for c in s.cells]
+        fail Failed { why: "no cell `$name` in ${s.image} (cells: ${std.text.join(cells, ", ")}; regions: CELL/REGION, REGION one of ${std.text.join(REGIONS.to_vec(), ", ")})" }
+    }
+    let c = s.cells[i]
+    for r in c.regions { if r.name == part { return r.rect } }
+    let names = [r.name.clone() for r in c.regions]
+    fail Failed {
+        why: "no region `$part` in `${c.name}` (it has ${std.text.join(names, ", ")}; a region is left out when it is out of view)"
+    }
+}

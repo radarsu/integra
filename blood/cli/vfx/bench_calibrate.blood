@@ -1,0 +1,395 @@
+/// `vfx bench --calibrate`: synthetic scenes that sweep one counted unit at a time (exactly what [[ig.vfx.Cost]] counts,
+/// measured by `ig.vfx.measure` where it counts it), each at several amounts, and a least-squares line
+/// `ms = fixed + slope * x` through the marginal milliseconds ([[bench_line]]), with r² and residuals: what turns an
+/// effect's cost into an estimate of milliseconds on that adapter at that size and preset. For what scales with pixels,
+/// also per megapixel of the scene's drawn size.
+///
+/// The units (`unit` in the report says each): `fill`, screens of lit flipbook smoke puffs; `surfaces` and `surfaces_lit`,
+/// screens of discs of a mesh material facing the camera, glowing and shaded by the scene; `decals`, scorch marks 3 m
+/// across; `points`, narrow ribbons' points; `march`, screens of volume box covered, and again per million pixel-steps;
+/// `distortion`, screens of distorting sprites, with `on_ms`, one tiny distortion's marginal (the frame's copy and its
+/// apply); `simulated`, particles simulated on the GPU, their draw in the slope; `lights`, effect lights. One the preset
+/// does not draw is `skipped`, saying why.
+namespace ig.cli
+
+/// A least-squares line through points (x, y): `y = fixed + slope * x`.
+struct BenchLine {
+    fixed: f64
+    slope: f64
+    /// The share of the points' variance the line explains (1 where they have none and it fits).
+    r2: f64
+    /// Each point's y less the line's there.
+    residuals: Vec<f64>
+}
+
+/// The line through `points` (none with fewer than two different x).
+fn bench_line(points: [(f64, f64)]) -> Option<BenchLine> {
+    if points.len() < 2 { return .None }
+    let n = points.len().to_f64()
+    let (mx, my): (f64, f64) = (0.0, 0.0)
+    for p in points {
+        mx += p.0
+        my += p.1
+    }
+    mx = mx / n
+    my = my / n
+    let (sxx, sxy, total): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for p in points {
+        sxx += (p.0 - mx) * (p.0 - mx)
+        sxy += (p.0 - mx) * (p.1 - my)
+        total += (p.1 - my) * (p.1 - my)
+    }
+    if sxx <= 2.220446049250313e-16 * mx.abs().max(1.0) { return .None }
+    let slope = sxy / sxx
+    let fixed = my - slope * mx
+    let residuals = [p.1 - (fixed + slope * p.0) for p in points]
+    let left: f64 = 0.0
+    for r in residuals { left += r * r }
+    let r2 = if total > 0.0 { 1.0 - left / total } else if left <= 1e-12 { 1.0 } else { 0.0 }
+    .Some(BenchLine { fixed, slope, r2, residuals })
+}
+
+/// A unit's sweep: per amount, the amount and its marginal (and, for the march, its pixel-steps).
+priv struct Sweep {
+    unit: str
+    /// The effect its sample is of.
+    from: Option<str> = .None
+    points: Vec<(f64, Marginal, Option<f64>)> = []
+    /// Whether its cost is per pixel (then also per megapixel).
+    per_pixel: bool = false
+}
+
+priv fn told_pairs(points: [(f64, f64)]) -> ig.vfx.Json {
+    .List([ig.vfx.Json.List([told_round(p.0, 5), told_round(p.1, 5)]) for p in points])
+}
+
+/// What a report says of a line, set in `out`.
+priv fn tell_line(line: Option<BenchLine>, mut out: ig.vfx.Fields) {
+    let .Some(f) = line else {
+        for name in ["fixed_ms", "ms_per_unit", "r2", "residuals"] { out.set(name, .Null) }
+        return
+    }
+    out.set("fixed_ms", told_round(f.fixed, 5))
+    out.set("ms_per_unit", told_round(f.slope, 5))
+    out.set("r2", told_round(f.r2, 4))
+    out.set("residuals", .List([told_round(r, 5) for r in f.residuals]))
+}
+
+priv fn Sweep.json(s: Sweep, megapixels: f64) -> ig.vfx.Fields {
+    let (points, steps): (Vec<(f64, f64)>, Vec<(f64, f64)>) = ([], [])
+    let spread: Vec<ig.vfx.Json> = []
+    for (x, m, taken) in s.points {
+        let .Some(ms) = m.ms() else { continue }
+        points.push((x, ms))
+        if m.spread() is .Some((low, high)) { spread.push(.List([told_round(low, 5), told_round(high, 5)])) }
+        if taken is .Some(n) { steps.push((n / 1e6, ms)) }
+    }
+    let line = bench_line(points)
+    let out = ig.vfx.Fields {}
+    out.set("unit", told_text(s.unit))
+    out.set("from", told_maybe(s.from))
+    out.set("ms_per_unit_per_megapixel", match line {
+        .Some(f) if s.per_pixel && megapixels > 0.0 => told_round(f.slope / megapixels, 5), _ => .Null
+    })
+    tell_line(line, mut out)
+    out.set("points", told_pairs(points))
+    out.set("spread", .List(spread))
+    // The march again, per million pixel-steps.
+    if !steps.is_empty() {
+        let again = ig.vfx.Fields {}
+        again.set("unit", told_text(as_said("""
+            million pixel-steps (covered pixels of the half-resolution target × steps, held to the budget)
+            """)))
+        tell_line(bench_line(steps), mut again)
+        again.set("points", told_pairs(steps))
+        out.set("pixel_steps", .Object(again))
+    }
+    out
+}
+
+/// What the synthetic scenes are made of, taken from the library's own effects (the first of each kind, effects in name
+/// order, at evenly spaced ages at `Max`): representative of what ships.
+struct CalibrateSamples {
+    puff: Option<(str, ig.render.VfxSprite)> = .None
+    distortion: Option<(str, ig.render.VfxSprite)> = .None
+    mesh: Option<(str, ig.render.VfxMaterial)> = .None
+    ribbon: Option<(str, ig.render.VfxMaterial)> = .None
+    /// An effect simulated on the GPU, and the age of the most alive in it.
+    sim: Option<(str, ig.vfx.EffectId, f32)> = .None
+}
+
+/// Ages an effect is looked through at.
+priv const SAMPLED: u32 = 8
+
+fn CalibrateSamples.of(library: ig.vfx.Library) -> CalibrateSamples {
+    let t = CalibrateSamples {}
+    let out = ig.vfx.Output {}
+    for id in library.ids() {
+        let .Some(effect) = library.get(id) else { continue }
+        let span = effect.span()
+        for k in 0..SAMPLED {
+            let age = span * (k.to_f32() + 0.5) / SAMPLED.to_f32()
+            out.clear()
+            ig.vfx.play(library, ig.vfx.Instance { effect: id, seed: 1, age }, ig.vfx.Nowhere {}, .Max, mut out)
+            for s in out.sprites {
+                if s.flat { continue }
+                if t.puff is .None && !s.distorts && s.lit > 0.5 && s.alpha > 0.1 { t.puff = .Some((effect.name.clone(), s)) }
+                if t.distortion is .None && s.distorts { t.distortion = .Some((effect.name.clone(), s)) }
+            }
+            let (meshes, ribbons) = ([m.material for m in out.meshes], [r.material for r in out.ribbons])
+            if t.mesh is .None && plain_material(out.materials, meshes) is .Some(m) {
+                t.mesh = .Some((effect.name.clone(), m))
+            }
+            if t.ribbon is .None && plain_material(out.materials, ribbons) is .Some(m) {
+                t.ribbon = .Some((effect.name.clone(), m))
+            }
+        }
+        if t.sim is .None && effect.simulates() && most_alive(library, id, span) is .Some(age) {
+            t.sim = .Some((effect.name.clone(), id, age))
+        }
+    }
+    t
+}
+
+/// The first of the materials `named` that does not distort.
+priv fn plain_material(materials: [ig.render.VfxMaterial], named: [u32]) -> Option<ig.render.VfxMaterial> {
+    for m in named { if m.to_u64() < materials.len() && !distorting(materials, m) { return .Some(materials[m.to_u64()]) } }
+    .None
+}
+
+/// The age `id` has the most alive of its simulations at (none: never any).
+priv fn most_alive(library: ig.vfx.Library, id: ig.vfx.EffectId, span: f32) -> Option<f32> {
+    let out = ig.vfx.Output { renderer: ig.vfx.Renderer { volumes: true, fog: true, simulation: .OnGpu } }
+    let place = StagePlace { body: [], carried: ig.math.Vec3.ZERO }
+    let (most, at): (f32, Option<f32>) = (0.0, .None)
+    for k in 0..SAMPLED {
+        let age = span * (k.to_f32() + 0.5) / SAMPLED.to_f32()
+        out.clear()
+        ig.vfx.play(library, .{ effect: id, seed: 1, age, origin: ig.math.Vec3.UP }, place, .Max, mut out)
+        let alive = alive_in(out.vfx().sim)
+        if alive > most {
+            most = alive
+            at = .Some(age)
+        }
+    }
+    at
+}
+
+/// The `i`th of `n` places spread over the stage in front of the bench camera, all in view: a grid across it, a little
+/// deeper each row.
+priv fn spot(i: u32, n: u32, aspect: f32) -> ig.math.Vec3 {
+    let columns = std.num.max((n.to_f32() * 2.0).sqrt().ceil().to_u32(), 1)
+    let rows = std.num.max((n + columns - 1) / columns, 1)
+    let wide = 7.0 * aspect.min(1.8)
+    let x = if columns > 1 { -wide + 2.0 * wide * (i % columns).to_f32() / (columns - 1).to_f32() } else { 0.0 }
+    let y = if rows > 1 { 0.8 + 4.4 * (i / columns).to_f32() / (rows - 1).to_f32() } else { 2.5 }
+    // A little jitter in depth, so none lies exactly over another.
+    ig.math.vec3(x, y, -((i * 7919) % 13).to_f32() * 0.08)
+}
+
+/// `n` copies of `sample` `size` metres across their half, spread over the stage, never thinned by the fill budget.
+priv fn copies_of(sample: ig.render.VfxSprite, n: u32, size: f32, aspect: f32) -> Vec<ig.render.VfxSprite> {
+    [ig.render.VfxSprite { position: spot(i, n, aspect), size, seed: 0.0, ..sample } for i in 0..n]
+}
+
+/// `n` discs 1.5 m in radius facing the bench camera, spread over the stage.
+priv fn discs(n: u32, aspect: f32) -> Vec<ig.render.VfxMesh> {
+    let out: Vec<ig.render.VfxMesh> = []
+    for i in 0..n {
+        let at = spot(i, n, aspect)
+        // The disc lies in its xz: its y turned to face +z.
+        out.push(ig.render.VfxMesh {
+            shape: .Disc, material: 0, transform: ig.math.Mat4 {
+                x: .{ x: 1.5, y: 0.0, z: 0.0, w: 0.0 }, y: .{ x: 0.0, y: 0.0, z: 1.5, w: 0.0 }
+                z: .{ x: 0.0, y: -1.5, z: 0.0, w: 0.0 }, w: .{ x: at.x, y: at.y, z: at.z, w: 1.0 }
+            }
+        })
+    }
+    out
+}
+
+/// What `ig.vfx.measure` counts of `out` from the bench camera.
+priv fn bench_counted(out: ig.vfx.Output, aspect: f32) -> ig.vfx.Cost { ig.vfx.measure(out, BENCH_CAMERA, aspect) }
+
+/// How many copies of something that covers `one` screens cover `target` of them.
+priv fn copies_for(target: f32, one: f32) -> u32 { (target / one).ceil().to_u32() }
+
+/// How many points a narrow ribbon has.
+priv const RIBBON_POINTS: u32 = 32
+
+/// `count` narrow ribbons across the stage.
+priv fn ribbons_of(count: u32, material: ig.render.VfxMaterial, aspect: f32) -> ig.vfx.Output {
+    let out = ig.vfx.Output {}
+    out.materials.push(material)
+    for i in 0..count {
+        let at = spot(i, count, aspect)
+        out.ribbons.push(ig.render.VfxRibbon { first: out.points.len().to_u32(), count: RIBBON_POINTS, material: 0 })
+        for k in 0..RIBBON_POINTS {
+            let t = k.to_f32() / (RIBBON_POINTS - 1).to_f32()
+            out.points.push(ig.render.RibbonPoint {
+                position: ig.math.vec3(at.x - 1.5 + 3.0 * t, at.y + 0.3 * ig.math.sin(t * 6.0), at.z), width: 0.05
+                color: ig.math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, u: t * 3.0
+            })
+        }
+    }
+    out
+}
+
+/// One more amount of a sweep: `x` of its unit, `out` over the empty stage.
+priv fn BenchRig.sweep(
+    mut r: BenchRig, mut s: Sweep, x: f64, out: ig.vfx.Output, steps: Option<f64>,
+) needs { ig.gpu.Driver } fails { Failed } {
+    let none = ig.vfx.Output {}
+    s.points.push((x, r.marginal(BenchScene.of(none, []), BenchScene.of(out, []))?, steps))
+}
+
+priv fn skipped(why: str) -> ig.vfx.Json { told([("skipped", told_text(why))]) }
+
+fn calibrate_run(
+    library: ig.vfx.Library, t: CalibrateSamples, mut rig: BenchRig,
+) -> Vec<ig.vfx.Json> needs { ig.gpu.Driver } fails { Failed } {
+    let settings = rig.settings()
+    let (megapixels, aspect) = (rig.megapixels(), rig.aspect())
+    let none = ig.vfx.Output {}
+    rig.warm(BenchScene.of(none, []))?
+    let units = ig.vfx.Fields {}
+
+    // Lit puffs, as many as make each amount of screens.
+    units.set("fill", if t.puff is .Some((from, puff)) {
+        let s = Sweep { unit: "screens of weighted soft-sprite quads (Cost::fill)", from: .Some(from.clone()), per_pixel: true }
+        let one = bench_counted(ig.vfx.Output { sprites: copies_of(puff, 1, 1.5, aspect) }, aspect).fill.max(1e-4)
+        for target in [0.5f32, 1.0, 2.0, 4.0, 8.0] {
+            let out = ig.vfx.Output { sprites: copies_of(puff, copies_for(target, one), 1.5, aspect) }
+            rig.sweep(mut s, bench_counted(out, aspect).fill.to_f64(), out, .None)?
+        }
+        .Object(s.json(megapixels))
+    } else { skipped("no lit flipbook sprite in the library") })
+
+    // Discs of a mesh material facing the camera, glowing, then lit by the scene with a little relief: what a lit
+    // material adds.
+    if t.mesh is .Some((from, sampled)) {
+        let glowing = ig.render.VfxMaterial { one_sided: false, ..sampled }
+        let made = ig.vfx.Output { meshes: discs(1, aspect), materials: [glowing] }
+        let one = bench_counted(made, aspect).surfaces.max(1e-4)
+        let kinds = [
+            ("surfaces", "screens of ribbons and meshes (Cost::surfaces)", glowing)
+            ("surfaces_lit", "screens of lit ribbons and meshes (Cost::surfaces, a `lit` material)"
+                ig.render.VfxMaterial { lit: 1.0, relief: 0.1, ..glowing })
+        ]
+        for (name, unit, material) in kinds {
+            let s = Sweep { unit: unit.clone(), from: .Some(from.clone()), per_pixel: true }
+            for target in [0.25f32, 0.5, 1.0, 2.0, 4.0] {
+                let out = ig.vfx.Output { meshes: discs(copies_for(target, one), aspect), materials: [material] }
+                rig.sweep(mut s, bench_counted(out, aspect).surfaces.to_f64(), out, .None)?
+            }
+            units.set(name, .Object(s.json(megapixels)))
+        }
+    } else { units.set("surfaces", skipped("no mesh in the library")) }
+
+    // Glowing scorch marks 3 m across on the stage's ground, where the renderer draws decals.
+    units.set("decals", if rig.draws.decals {
+        let s = Sweep { unit: "decals 3 m across on the ground (Cost::decals)" }
+        for count in [1u32, 2, 4, 8, 16] {
+            let out = ig.vfx.Output {}
+            for i in 0..count {
+                let at = spot(i, count, aspect)
+                let mark = ig.render.Decal.on(
+                    .Scorch, ig.math.vec3(at.x, 0.0, at.y - 4.0), ig.math.Vec3.UP, 3.0, 3.0,
+                )
+                mark.glow = ig.math.vec3(2.0, 0.6, 0.1)
+                mark.seed = i
+                out.decals.push(mark)
+            }
+            rig.sweep(mut s, count.to_f64(), out, .None)?
+        }
+        .Object(s.json(megapixels))
+    } else { skipped("the renderer draws no decals below the High tier") })
+
+    // Narrow ribbons.
+    let striped: Option<(str, ig.render.VfxMaterial)> = match t.ribbon { .Some(r) => .Some(r.clone()), .None => t.mesh.clone() }
+    units.set("points", if striped is .Some((from, material)) {
+        let s = Sweep { unit: "ribbon points (Cost::points), ribbons 5 cm wide", from: .Some(from.clone()) }
+        for count in [8u32, 16, 32, 64, 128] {
+            let out = ribbons_of(count, material, aspect)
+            rig.sweep(mut s, out.points.len().to_f64(), out, .None)?
+        }
+        .Object(s.json(megapixels))
+    } else { skipped("no ribbon or mesh material in the library") })
+
+    // The bursts. Its work per pixel depends on the preset's steps and on the frame's budget of pixel-steps past which
+    // every volume takes fewer, so each point also carries the pixel-steps marched, held to the budget as the renderer
+    // holds it.
+    units.set("march", if rig.draws.volumes {
+        let s = Sweep { unit: "screens of volume box covered (Cost::march)", per_pixel: true }
+        for count in [1u32, 2, 4, 8, 16] {
+            let out = ig.vfx.Output { volumes: bursts(count) }
+            let covered: f32 = 0.0
+            for v in out.volumes { covered += v.screens(BENCH_CAMERA, aspect) }
+            let steps = ig.vfx.pixel_steps(covered, settings.vfx_volumes, rig.drawn())
+            rig.sweep(mut s, covered.to_f64(), out, .Some(steps.to_f64()))?
+        }
+        .Object(s.json(megapixels))
+    } else { skipped("the preset draws no volumes") })
+
+    // A distortion copied about, and one tiny one (distortion on at all).
+    units.set("distortion", if !settings.distortion { skipped("the preset draws no distortion") } else if t.distortion is .Some(
+        (from, sample)
+    ) {
+        let s = Sweep { unit: "screens of distorting sprites (Cost::distortion)", from: .Some(from.clone()), per_pixel: true }
+        let one = bench_counted(ig.vfx.Output { sprites: copies_of(sample, 1, 1.5, aspect) }, aspect).distortion.max(1e-4)
+        for target in [0.0f32, 0.25, 0.5, 1.0, 2.0, 4.0] {
+            let sprites = if target == 0.0 { copies_of(sample, 1, 0.05, aspect) } else {
+                copies_of(sample, copies_for(target, one), 1.5, aspect)
+            }
+            let out = ig.vfx.Output { sprites }
+            rig.sweep(mut s, bench_counted(out, aspect).distortion.to_f64(), out, .None)?
+        }
+        let told = s.json(megapixels)
+        told.set("on_ms", told_ms(s.points[0].1.ms(), 5))
+        .Object(told)
+    } else { skipped("no distorting sprite in the library") })
+
+    // Instances of the library's simulated effect, its simulation alone.
+    let simulates = rig.draws.simulation != .Closed && rig.quality >= .High
+    units.set("simulated", if !simulates { skipped("the preset does not simulate on the GPU") } else if t.sim is .Some(
+        (from, id, age)
+    ) {
+        let s = Sweep { unit: "particles simulated on the GPU (as measure counts them)", from: .Some(from.clone()) }
+        for count in [1u32, 2, 4, 8] {
+            let out = ig.vfx.Output { renderer: rig.draws }
+            let place = StagePlace { body: [], carried: ig.math.Vec3.ZERO }
+            for i in 0..count {
+                let at = spot(i, count, aspect)
+                ig.vfx.play(library, .{
+                    effect: id, seed: i.to_u64() + 1, age, origin: ig.math.vec3(at.x, 0.5, at.z)
+                }, place, rig.quality, mut out)
+            }
+            let empty = BenchScene.of(none, [])
+            let scene = BenchScene { vfx: ig.render.Vfx { sim: out.vfx().sim, ..empty.vfx }, ..empty }
+            s.points.push((alive_in(scene.vfx.sim).to_f64(), rig.marginal(empty, scene)?, .None))
+        }
+        .Object(s.json(megapixels))
+    } else { skipped("no effect of the library simulates on the GPU") })
+
+    // Point lights over the stage.
+    let s = Sweep { unit: "effect lights (Cost::lights), 6 m reach" }
+    for count in [1u32, 2, 4, 8, 16, 32] {
+        let out = ig.vfx.Output {}
+        for i in 0..count {
+            let at = spot(i, count, aspect)
+            out.lights.push(ig.render.PointLight {
+                position: ig.math.vec3(at.x, 1.2, at.z + 1.0), radius: 6.0, color: ig.math.vec3(1.0, 0.55, 0.25)
+                intensity: 4.0
+            })
+        }
+        rig.sweep(mut s, count.to_f64(), out, .None)?
+    }
+    units.set("lights", .Object(s.json(megapixels)))
+
+    check_drawn(mut rig.renderer)?
+    let run = rig.told()
+    run.set("volume_steps", told_count(settings.vfx_volumes.steps().0.to_u64()))
+    run.set("volume_budget", told_real(settings.vfx_volumes.budget()))
+    run.set("units", .Object(units))
+    [.Object(run)]
+}

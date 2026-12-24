@@ -1,0 +1,616 @@
+/// Baking: a [[Model]] becomes a skinned triangle mesh, its decal atlas and a report.
+///
+/// 1. **Sample** the field on a grid `resolution` metres apart, region by region, each region evaluating only the
+///    parts that can reach it.
+/// 2. **Surface nets**: one vertex per grid cell the surface crosses, then pulled onto the true surface along the
+///    gradient; one quad per grid edge the surface crosses.
+/// 3. **Split along material boundaries**: a triangle whose corners have different materials is cut where the
+///    material changes (found by bisection on the field), so colour edges are crisp lines on the surface rather
+///    than smears or stair-steps.
+/// 4. **Attributes** from the field at each final vertex: normal (gradient), bone weights (which parts' surfaces
+///    are near), and decal coordinates (projection into each decal's box).
+/// 5. **Imported meshes** join ([[bake_meshes]]), then **textures**: every image region and, with detail on, every
+///    UV chart of the untextured surface ([[unwrap]]) is placed in one atlas ([[AtlasPlan]]) and the charts'
+///    detail is baked ([[bake_detail]]).
+/// 6. **Drawing order** ([[ig.mesh.order]]): the triangles ordered for the GPU's vertex cache, the vertices numbered
+///    by first use, each within its run (the parts' surface first, cloth last), so nothing that counts on those
+///    runs moves out of them.
+///
+/// Every vertex has a **centre of rotation** ([[centres_of_rotation]]), the point it turns about when its bones
+/// blend, for parts' surfaces, imported meshes and hair cards alike (worn surfaces take the skin's).
+///
+/// The [[Report]] is the feedback loop for authors: counts, and warnings about parts nobody can see and decals that
+/// land on nothing.
+namespace ig.model
+
+/// Largest atlas side detail baking aims for (texels are coarsened to fit).
+pub const MAX_ATLAS: u32 = 4096
+/// The most grid samples one bake may take (about a 2 m model at 5 mm).
+pub const MAX_SAMPLES: u64 = 24_000_000
+
+/// Load the recipe at `path` and bake it; `read` as in [[load_model]].
+pub fn bake_file(path: str, read: str -> Option<Vec<u8>>) -> Baked needs { std.tasks.Tasks } fails { RecipeError } {
+    let model = load_model(path, read)?
+    try { bake_model(model)? } catch { Unreadable { why } => fail wrong(path, why) }
+}
+
+/// A model being baked: its vertices and, beside each, what the textures are made from.
+priv struct Baking {
+    vertices: Vec<Vertex> = []
+    indices: Vec<u32> = []
+    /// Per vertex of parts' surface (the first of them), the part that decided it.
+    owners: Vec<u64> = []
+    /// Per vertex, the image it samples ([[NO_REGION]]: none), of `images`.
+    regions: Vec<u32> = []
+    images: Vec<Region> = []
+    /// Per vertex, what the meshes cast on their own untextured surface (1: open).
+    occlusion: Vec<f32> = []
+}
+
+/// Adds triangles and their vertices, `regions` numbered within `images` (none for a surface without any).
+priv fn Baking.join(mut b: Baking, move vertices: Vec<Vertex>, indices: [u32], regions: [u32], move images: Vec<Region>) {
+    let base = b.vertices.len().to_u32()
+    let first = b.images.len().to_u32()
+    for i in indices { b.indices.push(i + base) }
+    for r in regions { b.regions.push(if r == NO_REGION { r } else { r + first }) }
+    b.vertices.append_move(vertices)
+    b.images.append_move(images)
+    while b.regions.len() < b.vertices.len() { b.regions.push(NO_REGION) }
+    while b.occlusion.len() < b.vertices.len() { b.occlusion.push(1.0) }
+}
+
+/// What the field of `model`'s parts is built of.
+priv fn Model.solid(m: Model) -> Solid {
+    Solid {
+        parts: m.parts.clone(),
+        materials: m.materials.clone(),
+        skeleton: m.skeleton.clone(),
+        resolution: m.resolution,
+        detailed: m.detail.is_some(),
+    }
+}
+
+/// The field of `model`'s parts, its `skin` parts worn on its meshes.
+pub fn Model.field(m: Model) -> Field {
+    let worn = m.parts.any({ p => p.skin.is_some() })
+    Field.new(m.solid(), if worn { body_surface(m.meshes) } else { Surface {} })
+}
+
+pub fn bake_model(model: Model) -> Baked needs { std.tasks.Tasks } fails { Unreadable } {
+    let field = model.field()
+    // Slung gear moves on its own: it is meshed apart from the rest, so it never merges with the body it rests on,
+    // and the rest is meshed (and the skin culled under it) as if the gear were not there.
+    let slung = !model.slung.is_empty()
+    let layers: Vec<Field> = []
+    if slung {
+        layers.push(field.only({ p => !model.slung.contains(p.part.bone) }))
+        layers.push(field.only({ p => model.slung.contains(p.part.bone) }))
+    }
+    let (atlas, decal_rects) = draw_decals(model.decals)?
+    let report = Report {}
+    let b = Baking {}
+    for i in 0..std.num.max(layers.len(), 1) {
+        let layer = if slung { layers[i] } else { field }
+        let .Some(surface) = layer_surface(model, layer)? else { continue }
+        if report.grid[0] == 0 { report.grid = surface.grid }
+        b.join(surface.vertices, surface.indices, [], [])
+        b.owners.append_move(surface.owners)
+    }
+    if report.grid[0] == 0 && model.meshes.is_empty() {
+        fail Unreadable { why: "the model has no `add` parts and no meshes: nothing to bake" }
+    }
+    let coverage: Vec<u64> = Vec.filled(field.prims.len(), 0)
+    for owner in b.owners { coverage[owner] += 1 }
+    let of_parts = b.owners.len()
+    let own = triangles_of(b.indices)
+
+    // Imported meshes join the parts' surface (after it, so its indices stay as they are).
+    let imported = bake_meshes(model, if slung { layers[0] } else { field })?
+    b.occlusion = Vec.filled(of_parts, 1.0)
+    b.occlusion.append_move(imported.occlusion)
+    let corners: Vec<u32> = Vec.with_capacity(imported.triangles.len() * 3)
+    for t in imported.triangles {
+        corners.push(t.a)
+        corners.push(t.b)
+        corners.push(t.c)
+    }
+    b.join(imported.vertices, corners, imported.vertex_regions, imported.regions)
+    report.culled = imported.culled
+    report.part_vertices = of_parts
+    for i in 0..coverage.len() { coverage[i] += imported.painted[i] }
+    // Skinning: clothes follow the skin they are worn on; centres of rotation.
+    finish_parts(model.skeleton, mut b.vertices.slice_mut(0, of_parts), own, b.owners, imported.skin)
+    // Slung gear is rigid on its bone, which nothing else follows (not the garment it touches, nor the skin under
+    // it).
+    if slung {
+        for i in 0..of_parts { separate(mut b.vertices[i], .Some(field.prims[b.owners[i]].part.bone), model.slung) }
+    }
+
+    let keep_hair = if model.keep is .Some(k) { k.hair } else { true }
+    let groom: Option<Groom> = .None
+    if model.hair is .Some(hair) && keep_hair { groom = grow_hair(field, hair, mut b, mut report) }
+    // A beast's coat, carried by its imported mesh.
+    for mesh in model.meshes {
+        if !keep_hair || mesh.worn.is_some() { continue }
+        let .Some(coat) = mesh.asset.groom else { continue }
+        if groom.is_some() {
+            fail Unreadable { why: "mesh `${mesh.name}` carries a coat, and the model has hair already: one groom a model" }
+        }
+        let palette: Vec<u8> = [m.material ?? 0 for m in mesh.materials]
+        let grown = try { coat.resolve(mesh.bones, palette)? } catch { Unreadable { why } =>
+            fail Unreadable { why: "mesh `${mesh.name}`: $why" }
+        }
+        report.hair_strands = grown.strand_count()
+        groom = .Some(grown)
+    }
+
+    // The visible surface (not the skin culled under parts, nor hair): what cloth is pinned to and collides with, and
+    // what slung gear rests on. An attachment has neither.
+    let slings: Vec<Sling> = []
+    let cloth: Option<Cloth> = .None
+    if model.keep.is_none() && (slung || !model.cloth.is_empty()) {
+        let used = b.used()
+        let body: Vec<Vertex> = [b.vertices[i] for i in 0..used.len() if used[i] && b.vertices[i].material & HAIR == 0]
+        if slung {
+            let built = build_slings(model.skeleton, model.slung, model.parts, body)?
+            report.warnings.append_move(built.warnings)
+            slings = built.slings
+        }
+        // Cloth joins after the hair: panels pinned to the surface baked so far.
+        if !model.cloth.is_empty() {
+            let built = build_cloth(model.cloth, model.parts, model.decals, model.skeleton, body)
+            report.warnings.append_move(built.warnings)
+            b.join(built.vertices, built.indices, [], [])
+            cloth = .Some(built.cloth)
+        }
+    }
+
+    let materials = model.materials.clone()
+    for (m, color) in imported.colors {
+        materials[m.to_u64()].color = color
+        materials[m.to_u64()].outline = color.scale(0.22)
+    }
+    let decals = model.decals.clone()
+    let from_parts = of_parts
+    if model.keep is .Some(keep) {
+        b.keep_only(field, keep, mut report)
+        from_parts = report.part_vertices
+        // Decals that land on nothing kept are left out of its atlas.
+        if b.drop_unseen(mut decals) { 
+            let (left, rects) = draw_decals(decals)?
+            atlas = left
+            decal_rects = rects
+        }
+    }
+
+    let textures = surface_textures(model, field, mut b, from_parts, mut report)
+    if std.mem.take(mut cloth) is .Some(c) {
+        finish_cloth(mut c, mut b.vertices, mut b.indices)
+        report.cloth_particles = c.particles.len()
+        report.cloth_pins = c.pins()
+        cloth = .Some(c)
+    }
+    draw_order(mut b.vertices, mut b.indices, report.part_vertices, mut cloth)
+    let far: Option<Far> = .None
+    if model.far is .Some(spec) {
+        let end = if cloth is .Some(c) { c.first_index.to_u64() } else { b.indices.len() }
+        let surface: Vec<u32> = []
+        for t in 0..end / 3 {
+            if b.vertices[b.indices[t * 3].to_u64()].material & HAIR != 0 { continue }
+            for k in 0u64..3 { surface.push(b.indices[t * 3 + k]) }
+        }
+        far = .Some(build_far(b.vertices, surface, spec))
+    }
+    // Made bigger as a whole: everything here measured in metres is the scale's.
+    let skeleton = model.skeleton.clone()
+    if model.scale != 1.0 {
+        if groom.is_some() {
+            fail Unreadable { why: "`scale` cannot make strand hair bigger: its strands keep lengths of their own" }
+        }
+        for v in mut b.vertices {
+            v.position = v.position.scale(model.scale)
+            v.centre = v.centre.scale(model.scale)
+        }
+        for bone in mut skeleton.bones { bone.at = bone.at.scale(model.scale) }
+        if far is .Some(f) { far = .Some(Far { indices: f.indices.clone(), error: f.error * model.scale, strands: f.strands }) }
+    }
+
+    report.vertices = b.vertices.len()
+    report.triangles = b.indices.len() / 3
+    report.count_parts(model, field, coverage)
+    report.count_decals(decals, b.vertices)
+    Baked {
+        name: model.name.clone(),
+        bounds: bounds_of(b.vertices),
+        vertices: b.vertices,
+        indices: b.indices,
+        skeleton,
+        materials,
+        atlas,
+        textures,
+        decal_rects,
+        cloth,
+        groom,
+        slings,
+        far,
+        report,
+    }
+}
+
+/// `indices` three by three.
+priv fn triangles_of(indices: [u32]) -> Vec<ig.math.Triangle> {
+    Vec.from_fn(indices.len() / 3, { t => ig.math.Triangle { a: indices[t * 3], b: indices[t * 3 + 1], c: indices[t * 3 + 2] } })
+}
+
+/// `box` grown to hold `p`. Of 0 and -0 the first stays, so the bytes of an asset are the same on every machine
+/// (`min` may answer with either).
+@inline
+priv fn reach(mut box: ig.math.Aabb, p: ig.math.Vec3) {
+    if p.x < box.min.x { box.min.x = p.x }
+    if p.y < box.min.y { box.min.y = p.y }
+    if p.z < box.min.z { box.min.z = p.z }
+    if p.x > box.max.x { box.max.x = p.x }
+    if p.y > box.max.y { box.max.y = p.y }
+    if p.z > box.max.z { box.max.z = p.z }
+}
+
+/// The box around `vertices` (a point at the origin when there are none).
+priv fn bounds_of(vertices: [Vertex]) -> ig.math.Aabb {
+    if vertices.len() == 0 { return ig.math.Aabb {} }
+    let out = ig.math.Aabb { min: ig.math.Vec3.splat(FAR), max: ig.math.Vec3.splat(-FAR) }
+    for v in vertices { reach(mut out, v.position) }
+    out
+}
+
+/// Which vertices a triangle uses.
+priv fn Baking.used(b: Baking) -> Vec<bool> {
+    let used: Vec<bool> = Vec.filled(b.vertices.len(), false)
+    for i in b.indices { used[i.to_u64()] = true }
+    used
+}
+
+/// Bakes `hair` onto the head: its cards join last; their strand textures are images like the meshes', so they
+/// share the atlas and never get detail charts.
+priv fn grow_hair(
+    field: Field,
+    hair: Hair,
+    mut b: Baking,
+    mut report: Report,
+) -> Option<Groom> {
+    // What the model wears on the hair's bone (a headband, a mask, a hood) presses the hair under it; what it wears
+    // elsewhere (a collar, a scarf) the hair rests on. A part holding the scalp's crown is the head itself (a skull
+    // of parts), not something worn, unless it is worn on the body (`skin`: a hood over the whole head).
+    let crown = hair.scalp.c.add(ig.math.Vec3.UP.scale(hair.scalp.r.y * 0.8))
+    let on_head: Vec<u64> = []
+    let elsewhere: Vec<u64> = []
+    // A hood (worn on the body over the crown) covers the whole head: nothing passes over it.
+    let hooded = false
+    for i in 0..field.prims.len() {
+        if field.prims[i].part.bone != hair.bone {
+            elsewhere.push(i)
+        } else if field.prims[i].part.skin.is_some() {
+            on_head.push(i)
+            hooded = hooded || field.eval(i, crown) < 0.0
+        } else if field.eval(i, crown) > 0.0 {
+            on_head.push(i)
+        }
+    }
+    let baked = bake_hair(
+        hair,
+        b.vertices.view_of()[b.owners.len()..],
+        { p => if on_head.is_empty() { std.f32.INFINITY } else { field.with_candidates(p, on_head).distance } },
+        { p => if elsewhere.is_empty() { std.f32.INFINITY } else { field.with_candidates(p, elsewhere).distance } },
+        hooded,
+    )
+    report.hair_cards = baked.stats.cards
+    report.hair_strands = baked.stats.strands
+    report.warnings.append_move(baked.stats.warnings)
+    b.join(baked.vertices, baked.indices, baked.vertex_regions, baked.regions)
+    baked.groom
+}
+
+// ---- attachments ---------------------------------------------------------------------------------
+
+/// An attachment: only what `keep` keeps (hair cards, the parts it names) is left, with the images those use; the
+/// rest shaped it and goes.
+priv fn Baking.keep_only(mut b: Baking, field: Field, keep: Keep, mut report: Report) {
+    let kept: Vec<bool> = Vec.from_fn(b.vertices.len(), { i =>
+        if i < b.owners.len() { keep.part(field.prims[b.owners[i]].part.name) } else { keep.hair && b.vertices[i].material & HAIR != 0 }
+    })
+    let indices: Vec<u32> = []
+    for t in triangles_of(b.indices) {
+        if !kept[t.a.to_u64()] || !kept[t.b.to_u64()] || !kept[t.c.to_u64()] { continue }
+        indices.push(t.a)
+        indices.push(t.b)
+        indices.push(t.c)
+    }
+    b.indices = indices
+    // The vertices no triangle uses go, the others in their order; and the images none of those use.
+    let used = b.used()
+    let remap: Vec<u32> = Vec.filled(used.len(), 0)
+    let vertices: Vec<Vertex> = []
+    let regions: Vec<u32> = []
+    report.part_vertices = 0
+    let images: Vec<Region> = []
+    let moved: Vec<Option<u32>> = Vec.filled(b.images.len(), Option<u32>.None)
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        remap[i] = vertices.len().to_u32()
+        vertices.push(b.vertices[i])
+        regions.push(b.regions[i])
+        if i < b.owners.len() { report.part_vertices = vertices.len() }
+        if b.regions[i] != NO_REGION { moved[b.regions[i].to_u64()] = .Some(0) }
+    }
+    for i in mut b.indices { i = remap[i.to_u64()] }
+    let r = 0u64
+    for image in b.images {
+        if moved[r].is_some() {
+            moved[r] = .Some(images.len().to_u32())
+            images.push(image.clone())
+        }
+        r += 1
+    }
+    for r in mut regions { if r != NO_REGION { r = moved[r.to_u64()] ?? NO_REGION } }
+    // What is kept (parts, hair) is no mesh's surface: open.
+    b.occlusion = Vec.filled(vertices.len(), 1.0)
+    b.vertices = vertices
+    b.regions = regions
+    b.images = images
+}
+
+/// Drops the decals no vertex shows, the others renumbered; whether any went.
+priv fn Baking.drop_unseen(mut b: Baking, mut decals: Vec<Decal>) -> bool {
+    let seen: Vec<bool> = Vec.filled(256, false)
+    for v in b.vertices { seen[v.decal_index().to_u64()] = true }
+    let left: Vec<Decal> = []
+    let moved: Vec<u8> = Vec.filled(256, NO_DECAL)
+    for i in 0..decals.len() {
+        if !seen[i] { continue }
+        moved[i] = left.len().to_u8()
+        left.push(decals[i].clone())
+    }
+    if left.len() == decals.len() { return false }
+    for v in mut b.vertices { v.material = v.material & ~0xff00u32 | moved[v.decal_index().to_u64()].to_u32() << 8 }
+    decals = left
+    true
+}
+
+// ---- the report ----------------------------------------------------------------------------------
+
+/// How many surface vertices each part decided, a part and its mirrored copy counted together. Only the recipe's own
+/// parts warn: an outfit covering parts of an included body is the point of including it.
+priv fn Report.count_parts(mut r: Report, model: Model, field: Field, coverage: [u64]) {
+    let own: Vec<bool> = []
+    for i in 0..field.prims.len() {
+        let name = unmirrored(field.prims[i].part.name)
+        if r.coverage.find_index({ c => c.0 == name }) is .Some(at) {
+            r.coverage[at].1 += coverage[i]
+        } else if field.prims[i].part.material.is_some() && field.prims[i].part.op != .Intersect {
+            r.coverage.push((name, coverage[i]))
+            own.push(field.prims[i].part.file == model.file)
+        }
+    }
+    for i in 0..own.len() {
+        if own[i] && r.coverage[i].1 == 0 {
+            r.warnings.push("part `${r.coverage[i].0}` decides no visible surface: hidden inside other parts, painted over, or (paint) not touching the surface")
+        }
+    }
+}
+
+/// How many vertices each decal shows on.
+priv fn Report.count_decals(mut r: Report, decals: [Decal], vertices: [Vertex]) {
+    let shows: Vec<u64> = Vec.filled(decals.len(), 0)
+    for v in vertices {
+        let d = v.decal_index()
+        let at = v.decal_uv
+        if d != NO_DECAL && at.x >= 0.0 && at.x <= 1.0 && at.y >= 0.0 && at.y <= 1.0 && v.decal_fade > 0.5 { shows[d.to_u64()] += 1 }
+    }
+    for i in 0..decals.len() {
+        r.decal_coverage.push((decals[i].name.clone(), shows[i]))
+        if shows[i] == 0 {
+            r.warnings.push("decal `${decals[i].name}` shows on no surface: check `at`, `facing`, `depth` and `materials`")
+        }
+    }
+}
+
+// ---- the parts' surface --------------------------------------------------------------------------
+
+/// The surface one field makes (a model's parts, or a layer of them: [[Field.only]]).
+priv struct LayerSurface {
+    vertices: Vec<Vertex>
+    indices: Vec<u32>
+    /// Per vertex, the part that decided it.
+    owners: Vec<u64>
+    /// The sampling grid's size.
+    grid: [u64; 3]
+}
+
+/// Steps 1 to 4 of baking for `field`: sample it, mesh its surface, split along materials, give each vertex its
+/// attributes. `None` if nothing in it adds material.
+priv fn layer_surface(model: Model, field: Field) -> Option<LayerSurface> needs { std.tasks.Tasks } fails { Unreadable } {
+    let res = model.resolution
+    let .Some(bounds) = field.bounds() else { return .None }
+    let rim = ig.math.Vec3.splat(res * 2.0)
+    let origin = bounds.min.sub(rim)
+    let size = bounds.max.add(rim).sub(origin)
+    let n: [u64; 3] = [grid_points(size.x, res), grid_points(size.y, res), grid_points(size.z, res)]
+    // (More than an integer holds, for a big part at a fine resolution.)
+    if n[0].to_f64() * n[1].to_f64() * n[2].to_f64() > MAX_SAMPLES.to_f64() {
+        fail Unreadable {
+            why: "${n[0]}×${n[1]}×${n[2]} grid samples at resolution ${said_number(res)} m is too many; use a coarser resolution"
+        }
+    }
+    let grid = SampleGrid { origin, res, n }
+    let values = sample_grid(field, grid)
+    let (rough, triangles) = grid.surface_nets(values)
+    let mesh = cut_materials(field, [pulled(field, p, res) for p in rough], triangles)
+    let vertices: Vec<Vertex> = Vec.with_capacity(mesh.positions.len())
+    let owners: Vec<u64> = Vec.with_capacity(mesh.positions.len())
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i]
+        owners.push(need(field.sample(p).dominant, "a vertex of no part")?)
+        let (joints, weights) = quantise_weights(field.weights(p))
+        let v = Vertex {
+            position: p,
+            normal: field.gradient(p, res * 0.25).normalize_or(ig.math.Vec3.UP),
+            joints,
+            weights,
+            material: mesh.materials[i].to_u32() | NO_DECAL.to_u32() << 8,
+            centre: p,
+        }
+        take_decal(mut v, model.decals, mesh.materials[i])
+        vertices.push(v)
+    }
+    .Some(LayerSurface { vertices, indices: mesh.indices, owners, grid: n })
+}
+
+/// How many samples `res` apart cover `size`.
+priv fn grid_points(size: f32, res: f32) -> u64 { (size / res).ceil().min(1.0e12).to_u64() + 1 }
+
+/// Pull a vertex onto the surface (Newton steps along the gradient), at most one cell away.
+priv fn pulled(field: Field, start: ig.math.Vec3, res: f32) -> ig.math.Vec3 {
+    let p = start
+    for _ in 0..3 {
+        let d = field.distance(p)
+        if d.abs() < res * 1e-3 { break }
+        let g = field.gradient(p, res * 0.25)
+        let g2 = g.dot(g)
+        if g2 < 1e-8 { break }
+        p = p.sub(g.scale(d / g2))
+    }
+    let moved = p.sub(start)
+    if moved.length() > res { start.add(moved.normalize_or_zero().scale(res)) } else { p }
+}
+
+// ---- drawing order -------------------------------------------------------------------------------
+
+/// The mesh in drawing order: the triangles before the cloth's and the cloth's each ordered for the vertex cache,
+/// every vertex renumbered by first use within its run (the first `parts`, as [[Report.part_vertices]] promises; the
+/// rest; the cloth's, its render entries moved with them).
+priv fn draw_order(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, parts: u64, mut cloth: Option<Cloth>) {
+    let n = vertices.len()
+    let (first_vertex, first_index) = if cloth is .Some(c) {
+        (c.first_vertex.to_u64(), c.first_index.to_u64())
+    } else {
+        (n, indices.len())
+    }
+    let groups = [first_index, indices.len()]
+    let .Some(remap) = ig.mesh.order(mut indices, groups, n, [std.num.min(parts, first_vertex), first_vertex, n]) else { return }
+    ig.mesh.permute(mut vertices, remap)
+    if std.mem.take(mut cloth) is .Some(c) {
+        let render = c.render.clone()
+        for k in 0..c.render.len() { render[remap[first_vertex + k].to_u64() - first_vertex] = c.render[k] }
+        c.render = render
+        cloth = .Some(c)
+    }
+}
+
+// ---- textures ------------------------------------------------------------------------------------
+
+/// Place image regions and detail charts in one atlas, bake the charts, and point vertices at them (detail vertices
+/// split along chart borders; unused vertices dropped). `of_parts`: how many vertices are the parts' surface.
+priv fn surface_textures(
+    model: Model,
+    field: Field,
+    mut b: Baking,
+    of_parts: u64,
+    mut report: Report,
+) -> Option<Textures> needs { std.tasks.Tasks } {
+    let sizes: Vec<Size> = [Size { w: r.base_color.width, h: r.base_color.height } for r in b.images]
+    // The untextured surface, if detail is on.
+    let chosen: Vec<u64> = []
+    let detail: Option<Detail> = if field.has_surface() || !model.meshes.is_empty() { model.detail } else { .None }
+    if detail.is_some() {
+        for t in 0..b.indices.len() / 3 {
+            if b.regions[b.indices[t * 3].to_u64()] == NO_REGION && b.regions[b.indices[t * 3 + 1].to_u64()] == NO_REGION
+                && b.regions[b.indices[t * 3 + 2].to_u64()] == NO_REGION {
+                chosen.push(t)
+            }
+        }
+    }
+    let positions = [v.position for v in b.vertices]
+    let triangles: Vec<ig.math.Triangle> = [
+        ig.math.Triangle { a: b.indices[t * 3], b: b.indices[t * 3 + 1], c: b.indices[t * 3 + 2] } for t in chosen
+    ]
+    let texel: f32 = if detail is .Some(d) { d.texel } else { 0.0 }
+    let flat = unwrap(positions, triangles, texel.max(1e-4))
+    if sizes.is_empty() && flat.charts.is_empty() { return .None }
+    let layout = plan_atlas(sizes, flat).pack(MAX_ATLAS)
+    loop {
+        let side = std.num.max(layout.width, layout.height)
+        if side <= MAX_ATLAS || flat.charts.is_empty() || texel >= 0.02 { break }
+        texel *= side.to_f32() / MAX_ATLAS.to_f32() * 1.03
+        flat = unwrap(positions, triangles, texel.max(1e-4))
+        layout = plan_atlas(sizes, flat).pack(MAX_ATLAS)
+    }
+    let textures = layout.blank()
+    for i in 0..b.images.len() { layout.blit(mut textures, i, b.images[i]) }
+    for i in 0..b.vertices.len() {
+        if b.regions[i] != NO_REGION { b.vertices[i].uv = layout.uv(b.regions[i].to_u64(), b.vertices[i].uv) }
+    }
+    if detail is .Some(d) && !flat.charts.is_empty() {
+        // The charts' regions come after the images'.
+        let places: Vec<u64> = Vec.from_fn(flat.charts.len(), { c => sizes.len() + c })
+        let normals = [v.normal for v in b.vertices]
+        let materials: Vec<u8> = [(v.material & 0xff).to_u8() for v in b.vertices]
+        let surface = DetailSurface { positions, normals, materials, of_parts, occlusion: b.occlusion, triangles }
+        let (texels, seams) = bake_detail(model, field, surface, flat, texel, d.ao, layout, places, mut textures)
+        report.charts = flat.charts.len()
+        report.texels = texels
+        report.texel = texel
+        report.seams = seams
+        b.take_charts(flat, layout, places, chosen, of_parts, mut report)
+    }
+    .Some(textures)
+}
+
+/// The atlas of images of `sizes` and then the charts of `flat`.
+priv fn plan_atlas(sizes: [Size], flat: Unwrap) -> AtlasPlan {
+    let plan = AtlasPlan {}
+    for s in sizes { plan.request(s.w, s.h) }
+    for c in flat.charts { plan.request(c.size.w, c.size.h) }
+    plan
+}
+
+/// Points the triangles `chosen` at chart vertices: copies of their source with atlas UVs and the chart's tangent.
+/// Then drops the vertices nothing uses any more, keeping order, but the parts' surface (its chart copies included)
+/// first, as [[Report.part_vertices]] promises.
+priv fn Baking.take_charts(
+    mut b: Baking,
+    flat: Unwrap,
+    layout: AtlasLayout,
+    places: [u64],
+    chosen: [u64],
+    of_parts: u64,
+    mut report: Report,
+) {
+    let first = b.vertices.len()
+    for cv in flat.vertices {
+        let c = cv.chart.to_u64()
+        let v = b.vertices[cv.source.to_u64()]
+        let size = flat.charts[c].size
+        v.uv = layout.uv(places[c], ig.math.vec2(cv.uv.x / size.w.to_f32(), cv.uv.y / size.h.to_f32()))
+        v.tangent = ig.math.Vec4 { x: flat.charts[c].u.x, y: flat.charts[c].u.y, z: flat.charts[c].u.z, w: 1.0 }
+        v.material |= TEXTURED | DETAIL
+        b.vertices.push(v)
+    }
+    for k in 0..chosen.len() {
+        b.indices[chosen[k] * 3] = first.to_u32() + flat.triangles[k].a
+        b.indices[chosen[k] * 3 + 1] = first.to_u32() + flat.triangles[k].b
+        b.indices[chosen[k] * 3 + 2] = first.to_u32() + flat.triangles[k].c
+    }
+    let used = b.used()
+    let remap: Vec<u32> = Vec.filled(used.len(), 0)
+    let kept: Vec<Vertex> = Vec.with_capacity(used.len())
+    for part in [true, false] {
+        for i in 0..used.len() {
+            let source = if i < first { i } else { flat.vertices[i - first].source.to_u64() }
+            if !used[i] || (source < of_parts) != part { continue }
+            remap[i] = kept.len().to_u32()
+            kept.push(b.vertices[i])
+        }
+        if part { report.part_vertices = kept.len() }
+    }
+    b.vertices = kept
+    for i in mut b.indices { i = remap[i.to_u64()] }
+}

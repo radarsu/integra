@@ -1,0 +1,215 @@
+/// Ribbons: a particle's trail, a layer's ribbon along where the origin was, a beam, an arc of lightning.
+namespace ig.vfx
+
+/// `points` laid from `first` on are a ribbon (one point alone is none, and taken back).
+priv fn end_strip(mut out: Output, first: u64, material: u32, normal: ig.math.Vec3) {
+    let count = out.points.len() - first
+    if count >= 2 {
+        out.ribbons.push(ig.render.VfxRibbon { first: first.to_u32(), count: count.to_u32(), material, normal })
+    } else {
+        out.points.truncate(first)
+    }
+}
+
+/// `rgb` with an alpha held to 0..1.
+@inline priv fn with_alpha(rgb: ig.math.Vec3, alpha: f32) -> ig.math.Vec4 { ig.render.extended(rgb, unit_of(alpha)) }
+
+/// A particle's trail: a ribbon from where it is seen (`size` its radius) back along where it has been over the trail's
+/// length, never before its birth (`path`: where it was at an age, and how far it had travelled; none where that is not
+/// known). Its width and alpha run from its head to the end of what there is of it; u is how far the particle had
+/// travelled at each point, so its material stays where it was laid (drawn out with the layer's size `s`).
+priv fn lay_trail(
+    trail: Trail, s: f32, seen: Seen, size: f32, alpha: f32, tint: ig.math.Vec3, mut out: Output
+    path: |f32| -> Option<(ig.math.Vec3, f32)>,
+) {
+    let span = trail.length.min(seen.a)
+    if span <= 1e-4 { return }
+    let material = material_slot(mut out.materials, trail.material) ?? return
+    let first = out.points.len()
+    for k in 0..trail.segments + 1 {
+        let along = k.to_f32() / trail.segments.to_f32()
+        let (position, travelled) = path(seen.a - span * along) ?? break
+        out.points.push(ig.render.RibbonPoint {
+            position: if k == 0 { seen.p } else { position }, width: trail.width.at(along) * size * 2.0
+            color: with_alpha(tint, trail.alpha.at(along) * alpha), u: travelled * trail.u_scale / s
+        })
+    }
+    end_strip(mut out, first, material, ig.math.Vec3.ZERO)
+}
+
+/// `material` as a layer `s` times its authored size shows it: a distortion's strength (metres bent for every whole
+/// its height rises over a metre) is sized with it, twice (its rise is as much less steep as it is bigger, and what
+/// it bends must go as much further), so it bends the light alike across its width at any size. Anything else is as
+/// it is.
+priv fn sized(material: ig.render.VfxMaterial, s: f32) -> ig.render.VfxMaterial {
+    if material.distorts {
+        ig.render.VfxMaterial { emissive: material.emissive * (s * s), ..material }
+    } else {
+        material
+    }
+}
+
+/// How a strip is drawn: its layer's size, how much of its material a metre is, its share left as it fades, its
+/// material, the normal it lies on (none: facing the eye) and its colour.
+@derive(Copy)
+priv struct StripLook { s: f32, u_scale: f32, fade: f32, material: u32, normal: ig.math.Vec3, color: ig.math.Vec3 }
+
+priv fn draw_ribbon<S: Surroundings>(
+    instance: Instance, around: S, r: Ribbon, basis: Basis, placed: Placed, shown: Shown, mut out: Output,
+) {
+    let s = placed.scale
+    let material = material_slot(mut out.materials, sized(r.material, s)) ?? return
+    // Let go: still since then, and fading out.
+    let still = (instance.age - instance.until).max(0.0)
+    let fade = r.fade.at(shown.share) * placed.intensity * unit_of(1.0 - still / fading(r))
+    if fade <= 0.0 { return }
+    let look = StripLook {
+        // Its material drawn out with its size, as its width is: its pattern keeps its shape.
+        s, u_scale: r.u_scale / s, fade, material, color: r.color.of(placed.values.colors)
+        normal: if r.flat { ig.math.Vec3.UP } else { ig.math.Vec3.ZERO }
+    }
+    if r.source.spans() {
+        // From the origin to somewhere: its `to`, the instance's target, or its length along forward.
+        let from = instance.origin.add(placed.offset)
+        let to = if r.to is .Some(to) { instance.origin.add(in_world(basis, to.scale(instance.scale))) } else {
+            instance.target ?? instance.origin.add(basis.forward.scale(r.length * s))
+        }
+        if r.source == .Arc {
+            draw_arc(instance, r, from, to, look, mut out)
+        } else {
+            draw_beam(r, from, to, look, mut out)
+        }
+        return
+    }
+    let speed = instance.velocity.length()
+    let wavelength = r.wavelength * s
+    let first = out.points.len()
+    for k in 0..r.segments + 1 {
+        let along = k.to_f32() / r.segments.to_f32()
+        let ago = along * r.length
+        let p = (origin_then(instance, around, ago) ?? break).add(placed.offset)
+        // u fixed to the world: how far the origin had gone when it was there.
+        let travelled = (instance.age - ago).min(instance.until) * speed
+        let behind = (ago - still).max(0.0) * speed
+        if r.source == .Wave {
+            let phase = (behind / wavelength - instance.age * r.speed + r.phase) * std.f32.TAU
+            // Held straight at the head, swaying fully a quarter of the way back.
+            p = p.add(basis.right.scale(r.amplitude * s * ig.math.sin(phase) * (along * 4.0).min(1.0)))
+            p = p.add(basis.up.scale(r.rise * s * ig.math.cos(phase * 0.5) * along.sqrt()))
+        } else if r.source == .Helix {
+            let (sin, cos) = ig.math.sin_cos((behind / wavelength + instance.age * r.speed + r.phase) * std.f32.TAU)
+            p = p.add(basis.right.scale(cos).add(basis.up.scale(sin)).scale(r.amplitude * s))
+        }
+        out.points.push(ig.render.RibbonPoint {
+            position: p, width: r.width.at(along) * s, color: with_alpha(look.color, r.alpha.at(along) * fade)
+            u: travelled * look.u_scale
+        })
+    }
+    end_strip(mut out, first, material, look.normal)
+}
+
+priv fn draw_beam(r: Ribbon, from: ig.math.Vec3, to: ig.math.Vec3, look: StripLook, mut out: Output) {
+    let span = from.distance(to)
+    let first = out.points.len()
+    for k in 0..r.segments + 1 {
+        let along = k.to_f32() / r.segments.to_f32()
+        out.points.push(ig.render.RibbonPoint {
+            position: from.lerp(to, along), width: r.width.at(along) * look.s
+            color: with_alpha(look.color, r.alpha.at(along) * look.fade), u: along * span * look.u_scale
+        })
+    }
+    end_strip(mut out, first, look.material, look.normal)
+}
+
+/// Jagged noise along a line: -1..1 at `x`, straight between its kinks one apart, finer kinks half as far and half as
+/// big on top, and a slow wander under them. The same for the same `seed` and `salt`.
+priv fn jagged(x: f32, seed: u64, salt: u64) -> f32 {
+    (kink(x * 0.31 + 7.3, seed, salt) * 1.1 + kink(x, seed, salt + 1) + kink(x * 2.03 + 3.1, seed, salt + 2) * 0.5
+        + kink(x * 4.1 + 5.7, seed, salt + 3) * 0.25) / 2.0
+}
+priv fn kink(x: f32, seed: u64, salt: u64) -> f32 {
+    let i = x.floor()
+    let a = kink_at(i, seed, salt)
+    a + (kink_at(i + 1.0, seed, salt) - a) * (x - i)
+}
+@inline priv fn kink_at(i: f32, seed: u64, salt: u64) -> f32 { hash_of(seed, salt, i.to_i64().to_u64()) * 2.0 - 1.0 }
+
+/// An arc's line: from where to where, two ways off it, and how it strays.
+@derive(Copy)
+priv struct Bolt {
+    from: ig.math.Vec3
+    to: ig.math.Vec3
+    span: f32
+    side: ig.math.Vec3
+    other: ig.math.Vec3
+    wavelength: f32
+    amplitude: f32
+    seed: u64
+}
+/// Where the bolt is `t` (0..1) of the way: its line, strayed, pinned at both ends.
+priv fn Bolt.at(b: Bolt, t: f32) -> ig.math.Vec3 {
+    let pinned = unit_of((t * 6.0).min((1.0 - t) * 6.0))
+    let x = t * b.span / b.wavelength
+    let stray = b.side.scale(jagged(x, b.seed, 1)).add(b.other.scale(jagged(x, b.seed, 2)))
+    b.from.lerp(b.to, t).add(stray.scale(b.amplitude * pinned))
+}
+
+/// An arc (lightning): from `from` to `to`, strayed sideways by jagged noise in two axes (the ribbon's `amplitude`
+/// metres, its kinks `wavelength` metres apart, pinned at both ends), forks leaving it at an angle. Its shape is rolled
+/// from the instance's seed, the ribbon's `phase` and which roll this is (`speed` a second: the same roll, the same
+/// bolt), and from nothing else: two arcs of an effect with one phase are one shape (a white core and the glow round
+/// it), and arcs that should differ are given phases apart.
+priv fn draw_arc(
+    instance: Instance, r: Ribbon, from: ig.math.Vec3, to: ig.math.Vec3, look: StripLook, mut out: Output,
+) {
+    let span = from.distance(to)
+    if span <= 1e-4 { return }
+    let roll: u64 = if r.speed > 0.0 { (instance.age * r.speed).floor().to_u64() } else { 0 }
+    let seed = instance.seed ^ roll.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ r.phase.to_bits().to_u64() << 20
+    let line = to.sub(from).scale(1.0 / span)
+    let side = line.perpendicular()
+    let bolt = Bolt {
+        from, to, span, side, other: line.cross(side), wavelength: r.wavelength * look.s,
+        amplitude: r.amplitude * look.s, seed
+    }
+    let first = out.points.len()
+    for k in 0..r.segments + 1 {
+        let t = k.to_f32() / r.segments.to_f32()
+        out.points.push(ig.render.RibbonPoint {
+            position: bolt.at(t), width: r.width.at(t) * look.s,
+            color: with_alpha(look.color, r.alpha.at(t) * look.fade)
+            u: t * span * look.u_scale
+        })
+    }
+    end_strip(mut out, first, look.material, look.normal)
+    for b: u64 in 0..r.branches.to_u64() { draw_fork(r, bolt, line, b, look, mut out) }
+}
+
+/// The `b`th fork: it leaves the bolt somewhere along it, at an angle, for a share of its length, thinner and dimmer,
+/// tapering to its tip.
+priv fn draw_fork(r: Ribbon, bolt: Bolt, line: ig.math.Vec3, b: u64, look: StripLook, mut out: Output) {
+    let seed = bolt.seed
+    let leaves = 0.12 + 0.63 * hash_of(seed, 80, b)
+    let root = bolt.at(leaves)
+    let (tilt_sin, tilt_cos) = ig.math.sin_cos(radians(20.0 + 35.0 * hash_of(seed, 81, b)))
+    let (sin, cos) = ig.math.sin_cos(hash_of(seed, 82, b) * std.f32.TAU)
+    let heading = line.scale(tilt_cos).add(bolt.side.scale(cos).add(bolt.other.scale(sin)).scale(tilt_sin))
+    let reach = bolt.span * (0.14 + 0.3 * hash_of(seed, 83, b)) * (1.0 - leaves * 0.5)
+    let side = heading.perpendicular()
+    let other = heading.cross(side)
+    let width = r.width.at(leaves) * look.s * 0.55
+    let alpha = r.alpha.at(leaves) * look.fade * 0.6
+    let pieces = if r.segments / 3 > 4 { r.segments / 3 } else { 4 }
+    let first = out.points.len()
+    for k in 0..pieces + 1 {
+        let t = k.to_f32() / pieces.to_f32()
+        let x = t * reach / bolt.wavelength
+        let stray = side.scale(jagged(x, seed, 90 + b * 2)).add(other.scale(jagged(x, seed, 91 + b * 2)))
+        out.points.push(ig.render.RibbonPoint {
+            position: root.add(heading.scale(reach * t)).add(stray.scale(bolt.amplitude * 0.6 * (t * 4.0).min(1.0)))
+            width: width * (1.0 - 0.8 * t), color: with_alpha(look.color, alpha * (1.0 - t).sqrt())
+            u: (leaves * bolt.span + t * reach) * look.u_scale
+        })
+    }
+    end_strip(mut out, first, look.material, look.normal)
+}

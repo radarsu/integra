@@ -1,0 +1,436 @@
+/// Which entities a column holds, row by row.
+///
+/// Rows are appended and marked gone in place, and put in order (by id, nothing gone) when
+/// someone is about to write them all ([[Rows.settle]]) or a step ends. Until then a reader of
+/// rows out of order sorts them for itself, so what is read is always in id order.
+namespace ig.kernel
+
+pub struct Rows {
+    priv ids: Vec<EntityId>
+    /// One bit a row: removed, not yet dropped. Empty while nothing is gone.
+    priv gone: Vec<u64>
+    priv dead: u64
+    priv sorted: bool
+    /// Which ids there are while the rows are in order, 64 to a word, in spans of ids near each other: at most
+    /// two words more than there are rows ([[Rows.rank_word]]).
+    priv words: Vec<RowWord>
+    priv spans: Vec<RowSpan>
+    /// The number of the first word (its ids over 64), and how many words the first span has: where most ids are
+    /// found.
+    priv base: u64
+    priv near: u64
+    /// How many words there were when [[Rows.rank]] last found them all.
+    priv ranked: u64
+    /// Where each id is, only while the rows are out of order.
+    priv index: RowIndex
+    /// Marks the ids, the rows gone and their order, so equal layouts are the same rows.
+    priv layout: Mark
+}
+
+/// Which of 64 ids in a row there are, a bit each (gone or not), and how many rows are before them all: so an
+/// id's row is found without a search, and what two columns both hold is an `and`.
+@derive(Copy)
+pub struct RowWord { held: u64, before: u64 }
+
+/// `len` words from place `from` on: those of the ids from `base * 64` on.
+@derive(Copy)
+priv struct RowSpan { base: u64, from: u64, len: u64 }
+
+/// How many rows are before that of `bit`.
+@inline(always)
+pub fn RowWord.row(w: RowWord, bit: u64) -> u64 { w.before.wrapping_add((w.held & bit.wrapping_sub(1)).popcount()) }
+
+pub fn Rows.new() -> Rows { Rows.from_sorted([]) }
+
+pub fn Rows.from_sorted(move ids: Vec<EntityId>) -> Rows {
+    let rows = Rows {
+        ids, gone: [], dead: 0, sorted: true, words: [], spans: [], base: 0, near: 0, ranked: 0, index: RowIndex.new(),
+        layout: Mark.new(),
+    }
+    rows.rank()
+    rows
+}
+
+/// How many rows are not gone.
+@inline(always)
+pub fn Rows.len(r: Rows) -> u64 { r.ids.len() - r.dead }
+
+/// How many rows are stored, those gone included.
+@inline(always)
+pub fn Rows.stored(r: Rows) -> u64 { r.ids.len() }
+
+/// Whether the rows are in id order with none gone, so that a whole slice is what there is.
+@inline(always)
+pub fn Rows.settled(r: Rows) -> bool { r.sorted && r.dead == 0 }
+
+pub fn Rows.layout(r: Rows) -> u64 { r.layout.get() }
+
+/// The ids as stored: in order and all alive only while [[Rows.settled]].
+@inline(always)
+pub fn Rows.ids(r: Rows) -> [EntityId] from { r } { r.ids.view_of() }
+
+@inline(always)
+pub fn Rows.is_gone(r: Rows, row: u64) -> bool {
+    r.dead > 0 && row / 64 < r.gone.len() && r.gone[row / 64] & (1 << (row % 64)) != 0
+}
+
+/// The same rows, with the same layout.
+pub fn Rows.replica(r: Rows) -> Rows {
+    Rows {
+        ids: r.ids.clone(), gone: r.gone.clone(), dead: r.dead, sorted: r.sorted, words: r.words.clone(), spans: r.spans.clone(),
+        base: r.base, near: r.near, ranked: r.ranked, index: r.index.clone(), layout: r.layout.replica(),
+    }
+}
+
+/// Finds the words of rows just put in order.
+priv fn Rows.rank(mut r: Rows) {
+    r.unrank()
+    let (number, held, before): (u64, u64, u64) = (0, 0, 0)
+    for row in 0..r.ids.len() {
+        let id = r.ids[row].raw
+        if id / 64 != number || held == 0 {
+            if held != 0 { r.rank_word(number, held, before) }
+            number = id / 64
+            held = 0
+            before = row
+        }
+        held |= 1 << (id % 64)
+    }
+    if held != 0 { r.rank_word(number, held, before) }
+    r.ranked = r.words.len()
+}
+
+priv fn Rows.unrank(mut r: Rows) {
+    r.words.clear()
+    r.spans.clear()
+    r.near = 0
+}
+
+/// Has word `number`, at or after the last, also hold `held`: `before` rows are before it. Words with none
+/// between it and the last are kept while there are few for the rows there are, so that a word is found by
+/// counting; else it begins a span.
+@inline
+priv fn Rows.rank_word(mut r: Rows, number: u64, held: u64, before: u64) {
+    let last = r.spans.len()
+    if last > 0 {
+        let span = r.spans[last - 1]
+        let len = number - span.base + 1
+        if len <= span.len {
+            r.words[span.from + len - 1].held |= held
+            return
+        }
+        if len == span.len + 1 || span.from + len <= 2 * before + 8 {
+            for _ in span.len + 1..len { r.words.push(RowWord { held: 0, before }) }
+            r.words.push(RowWord { held, before })
+            r.spans[last - 1].len = len
+            if last == 1 { r.near = len }
+            return
+        }
+    } else {
+        r.base = number
+        r.near = 1
+    }
+    r.spans.push(RowSpan { base: number, from: r.words.len(), len: 1 })
+    r.words.push(RowWord { held, before })
+}
+
+/// Drops the last words while they hold nothing.
+priv fn Rows.trim_words(mut r: Rows) {
+    while r.words.len() > 0 && r.words[r.words.len() - 1].held == 0 {
+        let _ = r.words.try_pop()
+        let last = r.spans.len() - 1
+        if r.spans[last].len == 1 { let _ = r.spans.try_pop() } else { r.spans[last].len -= 1 }
+        if last == 0 { r.near -= 1 }
+    }
+}
+
+/// Takes the rows marked gone out of the words. Their ids are still there.
+priv fn Rows.rank_out_gone(mut r: Rows) {
+    // The word of the first row gone: none before it changes.
+    let first: Option<u64> = .None
+    for w in 0..r.gone.len() {
+        let bits = r.gone[w]
+        while bits != 0 {
+            let id = r.ids[w * 64 + bits.trailing_zeros()].raw
+            if r.word_of(id) is .Some(at) {
+                r.words[at].held &= ~(1 << (id % 64))
+                if first is .None { first = .Some(at) }
+            }
+            bits &= bits - 1
+        }
+    }
+    if first is .Some(from) {
+        let before = r.words[from].before
+        for at in from..r.words.len() {
+            r.words[at].before = before
+            before += r.words[at].held.popcount()
+        }
+    }
+    r.trim_words()
+}
+
+/// The place of the word of `id`.
+@inline
+priv fn Rows.word_of(r: Rows, id: u64) -> Option<u64> {
+    let at = (id / 64).wrapping_sub(r.base)
+    if at < r.near { .Some(at) } else { r.word_beyond(id / 64) }
+}
+
+/// [[Rows.word_of]] beyond the first span.
+@inline(never)
+priv fn Rows.word_beyond(r: Rows, number: u64) -> Option<u64> {
+    let (lo, hi): (u64, u64) = (0, r.spans.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.spans[mid].base <= number { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let span = r.spans[lo - 1]
+    if number - span.base < span.len { .Some(span.from + number - span.base) } else { .None }
+}
+
+/// Where `id` is stored, gone or not.
+@inline
+pub fn Rows.locate(r: Rows, id: EntityId) -> Option<u64> {
+    let at = (id.raw / 64).wrapping_sub(r.base)
+    if at >= r.near { return r.locate_beyond(id) }
+    let (word, bit): (RowWord, u64) = (r.words[at], 1 << (id.raw % 64))
+    if word.held & bit != 0 { .Some(word.row(bit)) } else { .None }
+}
+
+/// [[Rows.locate]] beyond the first span, or where rows are out of order.
+@inline(never)
+pub fn Rows.locate_beyond(r: Rows, id: EntityId) -> Option<u64> {
+    if !r.sorted { return r.index.get(id) }
+    let .Some(at) = r.word_beyond(id.raw / 64) else { return .None }
+    let (word, bit): (RowWord, u64) = (r.words[at], 1 << (id.raw % 64))
+    if word.held & bit != 0 { .Some(word.row(bit)) } else { .None }
+}
+
+/// The row of `id`, if it is there and not gone.
+@inline
+pub fn Rows.position(r: Rows, id: EntityId) -> Option<u64> {
+    let .Some(row) = r.locate(id) else { return .None }
+    if r.is_gone(row) { .None } else { .Some(row) }
+}
+
+/// Every row that is not gone, in id order.
+@inline
+pub fn Rows.each(r: Rows, visit: u64 -> ()) {
+    let settled = r.settled()
+    let order: Vec<u32> = if settled { [] } else { r.ordered() }
+    for k in 0..r.len() { visit(if settled { k } else { order[k].to_u64() }) }
+}
+
+/// The rows that are not gone, in id order.
+pub fn Rows.ordered(r: Rows) -> Vec<u32> {
+    let order = Vec.with_capacity<u32>(r.len())
+    if r.sorted {
+        for row in 0..r.ids.len() { if !r.is_gone(row) { order.push(row.to_u32()) } }
+        return order
+    }
+    if r.index.far.len() == 0 && r.index.slots.len() <= 16 * r.ids.len() {
+        // The index has them by id already.
+        for held in r.index.slots { if held != 0 && !r.is_gone(held.to_u64() - 1) { order.push(held - 1) } }
+        return order
+    }
+    let ids: Vec<u64> = Vec.with_capacity(r.len())
+    for row in 0..r.ids.len() { if !r.is_gone(row) { ids.push(r.ids[row].raw) } }
+    ids.sort_u64()
+    for id in ids { if r.index.get(EntityId { raw: id }) is .Some(row) { order.push(row.to_u32()) } }
+    order
+}
+
+/// The ids that are not gone, in order.
+pub fn Rows.alive(r: Rows) -> Vec<EntityId> {
+    if r.settled() { return r.ids.clone() }
+    let out = Vec.with_capacity<EntityId>(r.len())
+    r.each { row => out.push(r.ids[row]) }
+    out
+}
+
+/// Mark `row` gone. Whether so many are that they are worth dropping.
+pub fn Rows.kill(mut r: Rows, row: u64) -> bool {
+    r.layout.changed()
+    if r.gone.len() == 0 { r.gone = Vec.filled((r.ids.len() + 63) / 64, 0) }
+    r.gone[row / 64] |= 1 << (row % 64)
+    r.dead += 1
+    r.dead * 2 > r.ids.len()
+}
+
+/// Mark every id of `ids` (ascending) gone in one pass. Whether so many are that they are worth
+/// dropping.
+pub fn Rows.kill_sorted(mut r: Rows, ids: [EntityId]) -> bool {
+    let (drop, next): (bool, u64) = (false, 0)
+    for row in 0..r.ids.len() {
+        let id = r.ids[row]
+        while next < ids.len() && ids[next] < id { next += 1 }
+        if next == ids.len() { break }
+        if ids[next] == id && !r.is_gone(row) { drop = r.kill(row) }
+    }
+    drop
+}
+
+pub fn Rows.revive(mut r: Rows, row: u64) {
+    r.layout.changed()
+    r.gone[row / 64] &= ~(1 << (row % 64))
+    r.dead -= 1
+    if r.dead == 0 { r.gone.clear() }
+}
+
+/// Append a row: out of order if `id` is not after the last.
+@inline
+pub fn Rows.push(mut r: Rows, id: EntityId) {
+    r.layout.changed()
+    let n = r.ids.len()
+    let after = n == 0 || r.ids[n - 1] < id
+    if r.sorted && !after {
+        r.index = RowIndex.of(r.ids)
+        r.sorted = false
+        r.unrank()
+    } else if n == 0 {
+        r.index.clear()
+        r.sorted = true
+    }
+    if r.sorted { r.rank_word(id.raw / 64, 1 << (id.raw % 64), n) } else { r.index.set(id, .Some(n)) }
+    r.ids.push(id)
+    if r.dead > 0 && r.gone.len() * 64 < n + 1 { r.gone.push(0) }
+}
+
+/// Take the last row off (it is not gone).
+pub fn Rows.pop(mut r: Rows) {
+    r.layout.changed()
+    if r.ids.try_pop() is .Some(id) {
+        if r.sorted {
+            if r.word_of(id.raw) is .Some(at) { r.words[at].held &= ~(1 << (id.raw % 64)) }
+            r.trim_words()
+        } else {
+            r.index.set(id, .None)
+        }
+    }
+    if r.dead > 0 { r.gone.truncate((r.ids.len() + 63) / 64) }
+}
+
+/// Drop the rows gone, which are in order, and the values of `data` that are theirs.
+pub fn Rows.close_up<T: Pod + Copy>(mut r: Rows, mut data: Vec<T>) {
+    drop_gone(mut data, r.gone)
+    r.close_up_ids()
+}
+
+/// Drop the rows gone, which are in order.
+priv fn Rows.close_up_ids(mut r: Rows) {
+    r.layout.changed()
+    r.rank_out_gone()
+    drop_gone(mut r.ids, r.gone)
+    r.gone.clear()
+    r.dead = 0
+    // Words left empty between the others are worth a pass over the rows once they are most: of what there are for
+    // so few rows, or of those that came since the last pass, as where the first of a column go while others come.
+    if r.words.len() > 3 * r.ids.len() + 16 || r.words.len() > 2 * r.ranked + 64 { r.rank() }
+}
+
+/// Moves the values of rows not `gone` (a bit each) over those that are: all those between two gone at once.
+priv fn drop_gone<T: Pod + Copy>(mut data: Vec<T>, gone: [u64]) {
+    let (to, from): (u64, u64) = (0, 0)
+    for w in 0..gone.len() {
+        let bits = gone[w]
+        while bits != 0 {
+            let row = w * 64 + bits.trailing_zeros()
+            move_rows(mut data, to, from, row - from)
+            to += row - from
+            from = row + 1
+            bits &= bits - 1
+        }
+    }
+    let left = data.len() - from
+    move_rows(mut data, to, from, left)
+    data.truncate(to + left)
+}
+
+/// Moves `count` values from row `from` on down to row `to` on.
+@inline(always)
+priv fn move_rows<T: Pod + Copy>(mut data: Vec<T>, to: u64, from: u64, count: u64) {
+    if to == from { return }
+    if count > 8 { data.copy_within(to, from, count) } else { for k in 0..count { data[to + k] = Pod.own(data[from + k]) } }
+}
+
+/// Put the rows in id order and drop those gone. `None` if they were already so; else the row
+/// each row now held came from.
+pub fn Rows.settle(mut r: Rows) -> Option<Vec<u32>> {
+    if r.settled() { return .None }
+    r.layout.changed()
+    let order = r.ordered()
+    let ids = Vec.with_capacity<EntityId>(order.len())
+    for row in order { ids.push(r.ids[row.to_u64()]) }
+    r.ids = ids
+    r.gone.clear()
+    r.dead = 0
+    r.sorted = true
+    r.index.clear()
+    r.rank()
+    .Some(order)
+}
+
+/// [[Rows.settle]] where nothing lies beside the ids.
+pub fn Rows.settle_alone(mut r: Rows) {
+    if r.settled() { return }
+    if r.sorted { r.close_up_ids() } else { let _ = r.settle() }
+}
+
+/// Hold `ids` (ascending, each once) instead.
+pub fn Rows.reset(mut r: Rows, ids: [EntityId]) {
+    r.layout.changed()
+    r.ids.clear()
+    r.ids.reserve(ids.len())
+    for id in ids { r.ids.push(id) }
+    r.gone.clear()
+    r.dead = 0
+    r.sorted = true
+    r.index.clear()
+    r.rank()
+}
+
+/// Where each id is, for rows out of order: a table over the ids near the first, and a map of
+/// those far from it (allocated by another partition).
+priv struct RowIndex { first: u64, slots: Vec<u32>, far: Map<u64, u32> }
+
+const NEAR_ROWS: u64 = 1_048_576
+
+priv fn RowIndex.new() -> RowIndex { RowIndex { first: 0, slots: [], far: [] } }
+
+priv fn RowIndex.of(ids: Vec<EntityId>) -> RowIndex {
+    let index = RowIndex.new()
+    if ids.len() > 0 { index.first = ids[0].raw }
+    for row in 0..ids.len() { index.set(ids[row], .Some(row)) }
+    index
+}
+
+priv fn RowIndex.clear(mut index: RowIndex) {
+    if index.slots.len() > 0 { index.slots = [] }
+    if index.far.len() > 0 { index.far = [] }
+}
+
+priv fn RowIndex.get(index: RowIndex, id: EntityId) -> Option<u64> {
+    let offset = id.raw.wrapping_sub(index.first)
+    let held = if offset < index.slots.len() {
+        index.slots[offset]
+    } else if offset >= NEAR_ROWS {
+        index.far.get(id.raw) ?? 0
+    } else {
+        0
+    }
+    if held == 0 { .None } else { .Some(held.to_u64() - 1) }
+}
+
+priv fn RowIndex.set(mut index: RowIndex, id: EntityId, row: Option<u64>) {
+    let held = match row { .Some(row) => (row + 1).to_u32(), .None => 0 }
+    let offset = id.raw.wrapping_sub(index.first)
+    if offset < NEAR_ROWS {
+        while index.slots.len() <= offset { index.slots.push(0) }
+        index.slots[offset] = held
+    } else if held != 0 {
+        index.far.insert(id.raw, held)
+    } else {
+        let _ = index.far.remove(id.raw) ?? 0
+    }
+}

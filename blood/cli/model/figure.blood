@@ -1,0 +1,447 @@
+/// A model posed as a sheet draws it: at rest, through its range of motion, at a moment of its gait, or in one of its
+/// actions, its cloth simulated over the motion leading there.
+namespace ig.cli
+
+// ---- what is read from disk ----
+
+/// The recipe at `path`, baked.
+fn bake(path: str) -> ig.model.Baked needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    ig.model.bake_file(absolute(path), { file => file_bytes(file) }) catch { why =>
+        fail Failed { why: "${why.file}: ${why.message}" }
+    }
+}
+
+/// The style file at `path` and its clips; the default moveset without one.
+fn moveset(path: Option<str>) -> ig.model.anim.Moveset needs { std.sys.Fs } fails { Failed } {
+    let .Some(path) = path else { return ig.model.anim.Moveset {} }
+    ig.model.anim.Moveset.load(absolute(path), { file => file_text(file) }) catch { why => fail Failed { why: why.why } }
+}
+
+/// The actions at `path` and their clips.
+fn action_set(path: str) -> ig.model.anim.ActionSet needs { std.sys.Fs } fails { Failed } {
+    ig.model.anim.ActionSet.load(absolute(path), { file => file_text(file) }) catch { why => fail Failed { why: why.why } }
+}
+
+// ---- the choice ----
+
+/// A pose to draw: the rest pose, or the gait in a state at a phase, or an action.
+@derive(Eq)
+pub struct PoseChoice {
+    pub action: Option<str> = .None
+    pub actions: Option<str> = .None
+    pub name: str = "rest"
+    pub phase: f32 = 0.25
+    pub style: Option<str> = .None
+    /// Ground speed instead of the state's own, m/s.
+    pub speed: Option<f32> = .None
+    /// Phases across the sheet (1: the views of a turnaround at `phase`).
+    pub frames: u32 = 1
+    /// Views of a sheet of several phases.
+    pub views: Vec<str> = []
+    /// The face close up (front, three-quarter, side) instead of the turnaround's views.
+    pub is_portrait: bool = false
+    /// Seconds of the motion leading into the pose to simulate cloth over (0: cloth follows its bones).
+    pub settle: f32 = 0.0
+}
+
+priv const POSES: str = "rest, range (or one of its poses: arms-down, arms-up, guard, arms-back, squat, kick, twist, stance), idle, walk, jog, run (any cycle by its clip's name), sprint, jump, fall, land, sequence, cut"
+
+/// A frame of the motions played here, seconds.
+const GAIT_FRAME: f32 = 1.0 / 60.0
+
+/// The range-of-motion pose `name` names (`arms-down`), as `ig.model.RANGE` has them.
+priv fn range_pose(name: str) -> Option<u64> {
+    for i in 0..ig.model.RANGE.len() { if ig.model.RANGE[i].replace(" ", "-") == name { return .Some(i) } }
+    .None
+}
+
+/// The set the choice's actions are in.
+fn PoseChoice.action_set(c: PoseChoice, asked: str) -> ig.model.anim.ActionSet needs { std.sys.Fs } fails { Failed } {
+    let .Some(path) = c.actions else { fail Failed { why: "$asked needs --actions" } }
+    ig.cli.action_set(path)?
+}
+
+// ---- the gait ----
+
+/// Seconds the `cut` pose covers (after a second of running ahead).
+priv const CUT_SECONDS: f32 = 2.4
+
+/// Which way the `cut` pose is steered `t` seconds in: ahead (+Z), back (-Z), to the left (+X), then stop.
+priv fn cut_wish(t: f32) -> ig.math.Vec3 {
+    if t < 0.5 {
+        ig.math.Vec3.Z
+    } else if t < 1.3 {
+        ig.math.Vec3.Z.neg()
+    } else if t < 1.9 {
+        ig.math.Vec3.X
+    } else {
+        ig.math.Vec3.ZERO
+    }
+}
+
+/// The gait and its facing (yaw) `phase` (0..1) through the `cut` pose: a runner steered as a game steers players
+/// (its velocity changing towards the way to go at `run` m/s, by at most 70 m/s²) and faced by a heading.
+priv fn cut_for(
+    rig: ig.model.anim.Humanoid, moveset: ig.model.anim.Moveset, phase: f32, run: f32
+) -> (ig.model.anim.Gait, f32) {
+    let gait = ig.model.anim.Gait {}
+    let heading = ig.model.anim.Heading.new(0.0)
+    let velocity = ig.math.Vec3 { x: 0.0, y: 0.0, z: run }
+    let until = 1.0 + phase.rem_euclid(1.0) * CUT_SECONDS
+    let step = 70.0 * GAIT_FRAME
+    let scratch = PoseScratch {}
+    let t: f32 = 0.0
+    while t < until {
+        let wish = if t < 1.0 { ig.math.Vec3.Z } else { cut_wish(t - 1.0) }
+        let delta = wish.scale(run).sub(velocity)
+        velocity = velocity.add(if delta.length() > step { delta.normalize_or_zero().scale(step) } else { delta })
+        let before = heading.yaw
+        let target: Option<f32> = if wish.length() > 0.0 { .Some(ig.math.atan2(wish.x, wish.z)) } else { .None }
+        heading.update(GAIT_FRAME, target, moveset.style, 1.0)
+        let turned = (heading.yaw - before + std.f32.PI).rem_euclid(std.f32.TAU) - std.f32.PI
+        let (sin, cos) = ig.math.sin_cos(heading.yaw)
+        let local = ig.math.vec2(velocity.x * cos - velocity.z * sin, velocity.x * sin + velocity.z * cos)
+        gait.update(GAIT_FRAME, ig.model.anim.Motion {
+            speed: velocity.length(), velocity: local, grounded: true, turn_rate: turned / GAIT_FRAME
+        }, rig, moveset)
+        scratch.pose(mut gait, rig, moveset)
+        t += GAIT_FRAME
+    }
+    (gait, heading.yaw)
+}
+
+/// What posing a gait writes into.
+struct PoseScratch { pose: ig.model.Pose = ig.model.Pose { rotations: [] }, bones: Vec<ig.model.Rigid> = [] }
+
+fn PoseScratch.pose(
+    mut s: PoseScratch, mut gait: ig.model.anim.Gait, rig: ig.model.anim.Humanoid, moveset: ig.model.anim.Moveset
+) { gait.pose_into(rig, moveset, mut s.pose, mut s.bones) }
+
+priv fn gait_pose(
+    mut gait: ig.model.anim.Gait, rig: ig.model.anim.Humanoid, moveset: ig.model.anim.Moveset
+) -> ig.model.Pose {
+    let s = PoseScratch {}
+    s.pose(mut gait, rig, moveset)
+    s.pose
+}
+
+/// `pose` with the whole figure turned `yaw` about +Y through the model's origin (its feet).
+priv fn turned(move pose: ig.model.Pose, skeleton: ig.model.Skeleton, yaw: f32) -> ig.model.Pose {
+    let q = ig.model.Quat.from_axis_angle(ig.math.Vec3.UP, yaw)
+    for i in 0..skeleton.bones.len() {
+        if skeleton.bones[i].parent is .Some(_) { continue }
+        let at = skeleton.bones[i].at
+        pose.rotations[i] = q.mul(pose.rotations[i])
+        pose.root_offset = q.rotate(at.add(pose.root_offset)).sub(at)
+        break
+    }
+    pose
+}
+
+/// Seconds the `jump` pose covers: push-off, flight, landing and settling back.
+priv const JUMP_SECONDS: f32 = 1.6
+
+/// Gravity on a jump rising (or falling) at `vertical` m/s, in a stylised arcade jump (22 m/s², × 1.7 rising, × 0.3
+/// within 4 m/s of the apex, × 2.3 falling).
+priv fn jump_gravity(vertical: f32) -> f32 {
+    let far: f32 = if vertical > 0.0 { 1.7 } else { 2.3 }
+    let x = (vertical.abs() / 4.0).min(1.0)
+    22.0 * (0.3 + (far - 0.3) * x * x * (3.0 - 2.0 * x))
+}
+
+/// Seconds the `sequence` pose covers.
+priv const SEQUENCE_SECONDS: f32 = 6.0
+
+priv fn ramp(from: f32, to: f32, start: f32, t: f32) -> f32 {
+    from + (to - from) * ((t - start) / 0.15).clamp(0.0, 1.0)
+}
+
+/// The `sequence` pose's script at `t` seconds: stand, run off, jump (and fall back), land running, dash, stop.
+priv fn sequence(jump: f32, run: f32, dash: f32, t: f32) -> ig.model.anim.Motion {
+    let gravity = 2.0 * jump / 0.8
+    let (speed, vertical_speed) = if t < 0.6 {
+        (0.0f32, 0.0f32)
+    } else if t < 1.8 {
+        (ramp(0.0, run, 0.6, t), 0.0f32)
+    } else if t < 2.6 {
+        (run, jump - gravity * (t - 1.8))
+    } else if t < 3.6 {
+        (run, 0.0f32)
+    } else if t < 4.8 {
+        (ramp(run, dash, 3.6, t), 0.0f32)
+    } else {
+        (ramp(dash, 0.0, 4.8, t), 0.0f32)
+    }
+    ig.model.anim.Motion { speed, vertical_speed, grounded: t < 1.8 || t >= 2.6 }
+}
+
+/// The speed of the cycle whose clip is called `name`.
+priv fn cycle_speed(style: ig.model.anim.GaitStyle, name: str) -> Option<f32> {
+    for c in style.cycles { if file_stem(c.clip) == name { return .Some(c.speed) } }
+    .None
+}
+
+priv fn settle_gait(
+    mut gait: ig.model.anim.Gait, motion: ig.model.anim.Motion, seconds: f32, rig: ig.model.anim.Humanoid,
+    moveset: ig.model.anim.Moveset
+) { for _ in 0..(seconds / GAIT_FRAME).to_u64() { gait.update(GAIT_FRAME, motion, rig, moveset) } }
+
+/// The gait in the state `name`, at `phase` (0..1 through the cycle, the jump, the fall or the landing), settled for
+/// a couple of seconds first.
+fn gait_for(
+    rig: ig.model.anim.Humanoid, moveset: ig.model.anim.Moveset, name: str, phase: f32, speed: Option<f32>
+) -> ig.model.anim.Gait fails { Failed } {
+    let style = moveset.style.clone()
+    let jump = style.jump_speed
+    let own: f32 = match name {
+        "idle" | "jump" | "fall" | "land" | "sequence" => 0.0,
+        "sprint" => style.sprint_speed,
+        _ => cycle_speed(style, name) ?? { fail Failed { why: "unknown pose `$name` ($POSES)" } },
+    }
+    let gait = ig.model.anim.Gait {}
+    let scratch = PoseScratch {}
+    let phase = phase.rem_euclid(1.0)
+    if name == "sequence" {
+        // The script up to the phase's moment, every frame posed (foot locks need it).
+        let fastest: f32 = if style.cycles.is_empty() { 6.0 } else { style.cycles[style.cycles.len() - 1].speed }
+        let t: f32 = 0.0
+        while t < phase * SEQUENCE_SECONDS {
+            gait.update(GAIT_FRAME, sequence(jump, speed ?? fastest, style.sprint_speed, t), rig, moveset)
+            scratch.pose(mut gait, rig, moveset)
+            t += GAIT_FRAME
+        }
+        return gait
+    }
+    let on_ground = ig.model.anim.Motion { speed: speed ?? own, grounded: true }
+    settle_gait(mut gait, on_ground, 2.0, rig, moveset)
+    match name {
+        "jump" => {
+            // Take off at the jump speed, fly the arc down to the ground and land, every frame posed (the push-off
+            // holds the feet down; landed feet lock).
+            let until = phase * JUMP_SECONDS
+            let (height, vertical, airborne, t) = (0.0f32, jump, true, 0.0f32)
+            while t < until {
+                let step = GAIT_FRAME.min(until - t)
+                if airborne {
+                    vertical -= jump_gravity(vertical) * step
+                    height += vertical * step
+                    airborne = height > 0.0
+                }
+                let motion = if airborne {
+                    ig.model.anim.Motion { vertical_speed: vertical, grounded: false, height, ..on_ground }
+                } else {
+                    on_ground
+                }
+                gait.update(step, motion, rig, moveset)
+                scratch.pose(mut gait, rig, moveset)
+                t += step
+            }
+        },
+        "fall" => {
+            // Off an edge, then ever faster.
+            let off = ig.model.anim.Motion { vertical_speed: -0.1, grounded: false, ..on_ground }
+            settle_gait(mut gait, off, 0.3, rig, moveset)
+            gait.vertical_speed = -jump * 2.0 * phase
+            gait.air_time = 0.3 + phase
+        },
+        "land" => {
+            let up = ig.model.anim.Motion { vertical_speed: jump, grounded: false, ..on_ground }
+            settle_gait(mut gait, up, 0.3, rig, moveset)
+            gait.vertical_speed = -jump
+            settle_gait(mut gait, on_ground, GAIT_FRAME, rig, moveset)
+            gait.landing = phase * style.land_seconds
+            gait.air = 0.0
+        },
+        _ => {
+            gait.phase = phase
+            gait.time = phase * match moveset.idle { .Some(c) => c.duration(), .None => 4.0 }
+        },
+    }
+    gait
+}
+
+/// The ground speed of a gait's state, as [[gait_for]] sets it.
+fn ground_speed(moveset: ig.model.anim.Moveset, name: str, speed: Option<f32>) -> f32 {
+    speed ?? if name == "sprint" { moveset.style.sprint_speed } else { cycle_speed(moveset.style, name) ?? 0.0 }
+}
+
+// ---- the pose ----
+
+/// A posed figure: its cloth's vertices where they were simulated (model space, for the pose's own place), and how
+/// high the body flies (a jump's; the camera follows it, as a game's does).
+pub struct Settled { pub pose: ig.model.Pose, pub cloth: Option<Vec<ig.model.Vertex>> = .None, pub height: f32 = 0.0 }
+
+/// The skinning of `pose`, slung gear pushed out of the body.
+fn skinned(pose: ig.model.Pose, baked: ig.model.Baked) -> Vec<ig.model.Rigid> {
+    let joints: Vec<ig.model.Rigid> = []
+    let bones: Vec<ig.model.Rigid> = []
+    pose.skinning_into(baked.skeleton, mut joints, mut bones)
+    ig.model.settle_slings(baked.slings, baked.skeleton, mut joints, mut bones)
+    bones
+}
+
+/// The cloth of `baked` being simulated as the figure travels.
+priv struct Worn { state: ig.model.ClothState, at: ig.math.Vec3 = ig.math.Vec3.ZERO }
+
+/// One, or none where nothing of the figure is cloth or it is not to settle.
+priv fn Worn.of(baked: ig.model.Baked, seconds: f32) -> Vec<Worn> {
+    let .Some(cloth) = baked.cloth else { return [] }
+    if cloth.particles.is_empty() || !(seconds > 0.0) { return [] }
+    [Worn { state: ig.model.ClothState.new(cloth) }]
+}
+
+/// The figure `pose`d, moved by `velocity` over `dt` seconds.
+priv fn Worn.step(
+    mut w: Worn, baked: ig.model.Baked, pose: ig.model.Pose, velocity: ig.math.Vec3, dt: f32
+) {
+    let .Some(cloth) = baked.cloth else { return }
+    w.at = w.at.add(velocity.scale(dt))
+    let place = ig.model.Rigid { rotation: ig.model.Quat.IDENTITY, translation: w.at }
+    w.state.step(cloth, skinned(pose, baked), place, dt, ig.math.Vec3.ZERO)
+}
+
+priv fn Worn.vertices(mut w: Worn, baked: ig.model.Baked) -> Option<Vec<ig.model.Vertex>> {
+    let .Some(cloth) = baked.cloth else { return .None }
+    let out: Vec<ig.model.Vertex> = []
+    w.state.write(cloth, baked.vertices, mut out)
+    .Some(out)
+}
+
+/// The pose at `phase` of what is not an action.
+priv fn PoseChoice.stand(
+    c: PoseChoice, baked: ig.model.Baked, phase: f32
+) -> Settled needs { std.sys.Fs } fails { Failed } {
+    let around = phase.rem_euclid(1.0)
+    // `range` steps through its poses by phase.
+    let ranged: Option<u64> = if c.name == "range" {
+        .Some((around * ig.model.RANGE.len().to_f32() + 1e-3).to_u64())
+    } else {
+        range_pose(c.name)
+    }
+    if ranged is .Some(i) { return Settled { pose: ig.model.range_of_motion(baked.skeleton, i) } }
+    if c.name == "rest" { return Settled { pose: ig.model.Pose.rest(baked.skeleton) } }
+    let moves = moveset(c.style)?
+    let rig = ig.model.anim.Humanoid.bind(baked.skeleton)
+    if c.name == "cut" {
+        let (gait, yaw) = cut_for(rig, moves, phase, c.speed ?? 7.0)
+        return Settled { pose: turned(gait_pose(mut gait, rig, moves), baked.skeleton, yaw) }
+    }
+    let gait = gait_for(rig, moves, c.name, phase, c.speed)?
+    let height = if c.name == "jump" && gait.air_time > 0.0 { gait.rise } else { 0.0 }
+    Settled { pose: gait_pose(mut gait, rig, moves), height }
+}
+
+/// The figure at `phase`, its cloth settled over the motion leading there, travelling as it would: cycles (idle, walk,
+/// run, sprint…) are played into the phase; other states are held while the figure moves at their velocity (a jump
+/// rising, a fall falling); range-of-motion poses are eased into from rest.
+pub fn PoseChoice.settled(
+    c: PoseChoice, baked: ig.model.Baked, phase: f32
+) -> Settled needs { std.sys.Fs } fails { Failed } {
+    if c.action is .Some(name) { return c.acted(baked, name, phase)? }
+    let whole = c.stand(baked, phase)?
+    let worn = Worn.of(baked, c.settle)
+    if worn.is_empty() { return whole }
+    let frames = (c.settle / GAIT_FRAME).round().max(1.0).to_u64()
+    let is_held = match c.name {
+        "rest" | "jump" | "fall" | "land" | "sequence" | "cut" | "range" => true,
+        _ => range_pose(c.name) is .Some(_),
+    }
+    let moves = moveset(c.style)?
+    let rig = ig.model.anim.Humanoid.bind(baked.skeleton)
+    if is_held {
+        let velocity = match c.name {
+            "jump" | "fall" | "land" => ig.math.Vec3 {
+                x: 0.0, y: gait_for(rig, moves, c.name, phase, c.speed)?.vertical_speed,
+                z: ground_speed(moves, "run", c.speed)
+            },
+            _ => ig.math.Vec3.ZERO,
+        }
+        let rest = ig.model.Pose.rest(baked.skeleton)
+        for f in 0..frames {
+            let ease = ig.math.smoothstep(0.0, 0.4, f.to_f32() / frames.to_f32())
+            if c.name == "rest" { worn[0].step(baked, rest, velocity, GAIT_FRAME) } else {
+                worn[0].step(baked, rest.blend(whole.pose, ease), velocity, GAIT_FRAME)
+            }
+        }
+        return Settled { cloth: worn[0].vertices(baked), ..whole }
+    }
+    let speed = ground_speed(moves, c.name, c.speed)
+    let motion = ig.model.anim.Motion { speed, grounded: true }
+    // Played once to see how far the cycle moves, then into the phase.
+    let probe = gait_for(rig, moves, c.name, phase, c.speed)?
+    for _ in 0..frames { probe.update(GAIT_FRAME, motion, rig, moves) }
+    let advance = probe.phase - phase.rem_euclid(1.0)
+    let gait = gait_for(rig, moves, c.name, phase - advance, c.speed)?
+    let scratch = PoseScratch {}
+    scratch.pose(mut gait, rig, moves)
+    for _ in 0..frames {
+        gait.update(GAIT_FRAME, motion, rig, moves)
+        scratch.pose(mut gait, rig, moves)
+        worn[0].step(baked, scratch.pose, ig.math.Vec3 { x: 0.0, y: 0.0, z: speed }, GAIT_FRAME)
+    }
+    Settled { pose: scratch.pose, cloth: worn[0].vertices(baked), height: whole.height }
+}
+
+/// The figure `phase` through the action `name` over its gait. A loop plays on past its first round (phase 2: two
+/// loops in); one that ends does at 1.
+priv fn PoseChoice.acted(
+    c: PoseChoice, baked: ig.model.Baked, name: str, phase: f32
+) -> Settled needs { std.sys.Fs } fails { Failed } {
+    let set = c.action_set("--action")?
+    let .Some(id) = set.index(name) else { fail Failed { why: "unknown action $name" } }
+    let until = if set.actions[id].clip.looping { phase.max(0.0) } else { phase.clamp(0.0, 1.0) }
+        * action_seconds(set.actions[id])
+    let moves = moveset(c.style)?
+    let rig = ig.model.anim.Humanoid.bind(baked.skeleton)
+    let base = if c.name == "rest" { "idle" } else { c.name.clone() }
+    let speed = ground_speed(moves, base, c.speed)
+    let figure = Acting {
+        gait: gait_for(rig, moves, base, 0.0, c.speed)?, worn: Worn.of(baked, c.settle),
+        motion: ig.model.anim.Motion { speed, grounded: c.name != "fall" && c.name != "jump" }
+    }
+    let layer = ig.model.anim.ActionLayer {}
+    let _ = layer.play(id, set)
+    for _ in 0..(c.settle * 60.0).ceil().to_u64() { figure.step(mut layer, baked, rig, moves, set, GAIT_FRAME, false) }
+    let elapsed: f32 = 0.0
+    while elapsed < until {
+        let dt = (until - elapsed).min(1.0 / 120.0)
+        figure.step(mut layer, baked, rig, moves, set, dt, true)
+        elapsed += dt
+    }
+    if until == 0.0 { figure.step(mut layer, baked, rig, moves, set, 0.0, true) }
+    let cloth: Option<Vec<ig.model.Vertex>> = if figure.worn.is_empty() { .None } else { figure.worn[0].vertices(baked) }
+    Settled { pose: figure.scratch.pose, cloth }
+}
+
+/// How long an action lasts, its blending out included.
+fn action_seconds(a: ig.model.anim.Action) -> f32 {
+    a.clip.duration() / a.spec.rate + if a.clip.looping { 0.0 } else { a.spec.blend_out }
+}
+
+/// A figure playing an action.
+priv struct Acting {
+    gait: ig.model.anim.Gait
+    worn: Vec<Worn>
+    motion: ig.model.anim.Motion
+    scratch: PoseScratch = PoseScratch {}
+}
+
+/// `dt` on, the action playing or (`is_acting` off) the gait alone.
+priv fn Acting.step(
+    mut a: Acting, mut layer: ig.model.anim.ActionLayer, baked: ig.model.Baked, rig: ig.model.anim.Humanoid, moves: ig.model.anim.Moveset,
+    set: ig.model.anim.ActionSet, dt: f32, is_acting: bool
+) {
+    a.gait.update(dt, a.motion, rig, moves)
+    if is_acting {
+        layer.update(dt, a.motion.speed, a.gait.air, set) { _ => }
+        a.gait.pose_over(
+            rig, moves, layer.taken(set), { sample => layer.apply(set, mut sample) }, { _, _ => 0.0 },
+            mut a.scratch.pose, mut a.scratch.bones
+        )
+    } else {
+        a.scratch.pose(mut a.gait, rig, moves)
+    }
+    for w in mut a.worn {
+        w.step(baked, a.scratch.pose, ig.math.Vec3 { x: 0.0, y: 0.0, z: a.motion.speed }, dt)
+    }
+}

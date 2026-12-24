@@ -1,0 +1,310 @@
+/// States of the server's, played back slightly in the past.
+///
+/// A client shows two timelines at once, the standard split for server-authoritative games: **the present**, for
+/// what the player controls ([[Predictor]]'s world, between local ticks, corrections eased out by a [[Smoother]]),
+/// and **the recent past**, for everyone else: a [[Timeline]] of authoritative states, a little behind the newest
+/// so there are always two real states to interpolate between. Others are never guessed, so they never jump back
+/// when a guess turns out wrong.
+///
+/// **The playback delay is measured, not assumed.** Each state's *offset* (when it arrived less its tick's time) says
+/// how late the network delivered it. The clock plays tick `k` at local time `k · period + D`, where `D` is the
+/// largest offset seen over the last [[LATENESS_WINDOW]], plus the interval between states (drawing between states
+/// `k` and `k + n` needs `k + n`), plus a small margin ([[jitter_buffer]]): every state of that window would have
+/// been there in time. On a steady link that is barely more than the latency itself; jitter adds exactly as much
+/// delay as it needs, and the delay shrinks again (gently) when the link calms down.
+///
+/// **A stall is not jitter.** A state held up longer than [[MAX_BUFFER]], and those that came with it, do not stretch
+/// the delay. The clock waits for them, then catches up within a fraction of a second, playing what the link held
+/// back at up to [[CATCH_UP_RATE]] times real time (it jumps only past [[MAX_CATCH_UP]]). Everyone is drawn about as
+/// far in the past as before the stall, instead of a stall's length further back.
+///
+/// **The interval** is what the server says ([[Timeline.declare_interval]]) or the smallest gap between two states of
+/// the window: one a slow link dropped for a newer one is lateness, not the rate.
+///
+/// **What a state costs.** Each is restored in place (only what differs is loaded) into the storage of a state the
+/// clock has passed, or with none spare (the delay stretches, a stall's states come in together) into a copy of the
+/// newest. One the caller holds as a world already, the predictor's confirmed one, is copied instead
+/// ([[Timeline.push_copy]]): only the columns whose stamps are not the storage's.
+///
+/// Arrival times should be when a message came off the network, not when a frame got round to it, so that a slow frame
+/// does not make the network look late. Times are in seconds.
+namespace ig.client
+
+/// How many states to keep at most (two seconds of them at 60 a second), with the storage of those let go.
+priv const MAX_STATES: u64 = 128
+/// How long the timeline remembers how late states arrived.
+priv const LATENESS_WINDOW: f64 = 1.5
+/// The most lateness, beyond the earliest arrival in the window, the delay is stretched to cover. Covering a stall
+/// would draw everyone a stall's length in the past for the whole window, further back than lag compensation rewinds.
+priv const MAX_BUFFER: f64 = 0.15
+/// States that arrive within this of one another came in one burst.
+priv const BURST: f64 = 0.005
+/// The margin kept for arrivals a little later than any in the window: this much, and this share of their spread.
+priv const MARGIN: f64 = 0.001
+priv const MARGIN_SHARE: f64 = 0.1
+/// Behind its target by more than this, the clock catches up as after a stall, until it is there. Less is jitter, and
+/// is steered out gently.
+priv const CATCH_UP_BEYOND: f64 = 0.05
+/// How fast: the lag shrinks with this time constant, the clock running at least this much faster than real time and at
+/// most this many times it. Others fast-forward along the path they took rather than jump to its end.
+priv const CATCH_UP_TIME: f64 = 0.2
+priv const CATCH_UP_LEAST: f64 = 0.25
+priv const CATCH_UP_RATE: f64 = 3.0
+/// Behind by more than this (a long stall, a hidden tab), the clock jumps to its target.
+priv const MAX_CATCH_UP: f64 = 2.0
+/// How much faster or slower than real time the clock steers jitter out at most.
+priv const STEER: f64 = 0.08
+
+/// How far behind the earliest a state could arrive a timeline plays it, when states arrive up to `spread` later than
+/// that (before the interval between states): the spread as far as it is jitter, and a margin on top. On a link one
+/// way `latency` plus up to `jitter` more, others are drawn `latency + jitter_buffer(jitter)` and a state interval
+/// behind the present.
+pub fn jitter_buffer(spread: f64) -> f64 {
+    let jitter = spread.clamp(0.0, MAX_BUFFER)
+    jitter + MARGIN + MARGIN_SHARE * jitter
+}
+
+pub struct Timeline<S> {
+    priv hz: u32
+    /// The oldest first.
+    priv states: std.VecDeque<ig.kernel.World<S>>
+    /// The storage of states let go, the most recently let go last.
+    priv spare: Vec<ig.kernel.World<S>>
+    /// The tick being drawn, fractional: it advances with local time, steered gently toward its target.
+    priv clock: Option<f64>
+    priv arrivals: Vec<Arrived>
+    /// The playback offset for these arrivals and the interval, until either changes.
+    priv offset: Option<f64>
+    /// When it was last advanced.
+    priv now: f64
+    priv waits: u32
+    /// How fast the clock ran in the last advance, as a share of real time.
+    priv rate: f64
+    /// Catching up after a stall, until the clock is at its target.
+    priv catching: bool
+    /// The ticks between states the server says it sends.
+    priv declared: Option<u64>
+}
+
+/// When a state arrived, how late that was, and how many ticks after the state before it is (0: it is the first).
+@derive(Copy)
+priv struct Arrived { at: f64, offset: f64, gap: u64 }
+
+/// Two states and how far between them the clock is.
+pub struct Sample<S> { from: view ig.kernel.World<S>, to: view ig.kernel.World<S>, alpha: f32 }
+
+/// A timeline of a game of `hz` ticks a second.
+pub fn Timeline.new<S>(hz: u32) -> Timeline<S> {
+    Timeline<S> {
+        hz, states: std.VecDeque.new(), spare: [], clock: .None, arrivals: [], offset: .None, now: 0.0, waits: 0,
+        rate: 1.0,
+        catching: false, declared: .None,
+    }
+}
+
+priv fn Timeline.period<S>(t: Timeline<S>) -> f64 { 1.0 / t.hz.to_f64() }
+
+/// Take in the state of `snapshot`, which arrived at `now`, the content it names taken from `nodes`. If it cannot be
+/// read, the timeline is as it was.
+pub fn Timeline.push_snapshot<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut t: Timeline<S>, game: ig.kernel.Game<S, C>, snapshot: [u8], nodes: ig.kernel.Nodes, now: f64,
+) fails { ig.kernel.SnapshotError } {
+    let state = match move t.spare.try_pop() {
+        .Some(spare) => spare,
+        .None => match t.states.back() { .Some(newest) => newest.replica(), .None => game.empty() },
+    }
+    let read: Result<(), ig.kernel.SnapshotError> = try state.restore(snapshot, nodes)
+    if read is .Err(e) {
+        t.recycle(state)
+        fail e.clone()
+    }
+    t.push(state, now)
+}
+
+/// Take in a copy of `state`, a world the caller keeps, which arrived at `now`. One no newer than the newest is not
+/// copied at all.
+pub fn Timeline.push_copy<S: ig.kernel.Columns + std.Storable>(
+    mut t: Timeline<S>, state: ig.kernel.World<S>, now: f64
+) {
+    if !t.is_newer(state.tick) { return }
+    let copy = match move t.spare.try_pop() {
+        .Some(spare) => {
+            spare.become(state)
+            spare
+        },
+        .None => state.replica(),
+    }
+    t.push(copy, now)
+}
+
+/// Whether a state of `tick` is newer than any here.
+priv fn Timeline.is_newer<S>(t: Timeline<S>, tick: u64) -> bool {
+    match t.states.back() { .Some(newest) => tick > newest.tick, .None => true }
+}
+
+/// Keep the storage of a state let go, if there is room.
+priv fn Timeline.recycle<S>(mut t: Timeline<S>, move state: ig.kernel.World<S>) {
+    if t.states.len() + t.spare.len() < MAX_STATES { t.spare.push(state) }
+}
+
+/// Take in `state`, which arrived at `now`. One no newer than the newest is ignored.
+pub fn Timeline.push<S>(mut t: Timeline<S>, move state: ig.kernel.World<S>, now: f64) {
+    if !t.is_newer(state.tick) {
+        t.recycle(state)
+        return
+    }
+    let gap = match t.states.back() { .Some(newest) => state.tick - newest.tick, .None => 0 }
+    t.arrivals.push(Arrived { at: now, offset: now - state.tick.to_f64() * t.period(), gap })
+    t.arrivals.retain { a => a.at >= now - LATENESS_WINDOW }
+    t.offset = .None
+    t.states.push_back(state)
+    while t.states.len() > MAX_STATES { t.let_go() }
+}
+
+/// Let the oldest state go.
+priv fn Timeline.let_go<S>(mut t: Timeline<S>) { if move t.states.pop_front() is .Some(oldest) { t.recycle(oldest) } }
+
+/// The roots of the content every state here names.
+pub fn Timeline.content<S: ig.kernel.Columns + std.Storable>(t: Timeline<S>) -> Vec<ig.kernel.ContentHash> {
+    let out: Vec<ig.kernel.ContentHash> = []
+    for i in 0..t.states.len() { if t.states.get(i) is .Some(state) { out.append_copy(state.roots()) } }
+    out
+}
+
+/// The earliest offset of the window.
+priv fn Timeline.earliest<S>(t: Timeline<S>) -> Option<f64> {
+    if t.arrivals.len() == 0 { return .None }
+    let earliest = std.f64.INFINITY
+    for a in t.arrivals { earliest = earliest.min(a.offset) }
+    .Some(earliest)
+}
+
+/// `D`: tick `k` is drawn at local time `k · period + D`.
+priv fn Timeline.playback_offset<S>(t: Timeline<S>) -> Option<f64> {
+    let earliest = t.earliest()?
+    // States held up by a stall, and those that came in the same burst, are not jitter.
+    let stalls = [a.at for a in t.arrivals if a.offset > earliest + MAX_BUFFER]
+    let latest = earliest
+    for a in t.arrivals { if !stalls.any({ stall => (a.at - stall).abs() <= BURST }) { latest = latest.max(a.offset) } }
+    .Some(earliest + jitter_buffer(latest - earliest) + t.interval().to_f64() * t.period())
+}
+
+/// How many ticks apart the server sends states: what it said last, else the smallest gap between two over the window
+/// (1 until there are two).
+pub fn Timeline.interval<S>(t: Timeline<S>) -> u64 {
+    if t.declared is .Some(declared) { return declared }
+    let least = std.u64.MAX
+    for a in t.arrivals { if a.gap > 0 { least = std.num.min(least, a.gap) } }
+    if least == std.u64.MAX { 1 } else { least }
+}
+
+/// The server says it sends a state every `ticks` from now on: the delay follows at once, instead of waiting for the
+/// window to measure it (a slower rate measured late is a wait for every state until then).
+pub fn Timeline.declare_interval<S>(mut t: Timeline<S>, ticks: u64) {
+    t.declared = .Some(std.num.max(ticks, 1))
+    t.offset = .None
+}
+
+/// How far behind the earliest possible arrival the timeline is drawn, in ticks: the buffer that jitter costs (others
+/// are drawn this much plus the one-way latency in the past).
+pub fn Timeline.delay_ticks<S>(t: Timeline<S>) -> f64 {
+    match (t.clock, t.earliest()) {
+        (.Some(clock), .Some(earliest)) => ((t.now - earliest) / t.period() - clock).max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Advance the clock by `dt` of local time, to `now`. It never runs past the newest state: when states are late it
+/// waits (others pause briefly) and then catches up, instead of jumping: gently after jitter, within a fraction of a
+/// second after a stall.
+pub fn Timeline.advance<S>(mut t: Timeline<S>, dt: f64, now: f64) {
+    t.now = now
+    let (.Some(oldest), .Some(newest)) = (t.states.front(), t.states.back()) else { return }
+    // Before there are enough states the oldest is held, and that is the time told to lag compensation, rather than one
+    // older than anything received.
+    let (from, to) = (oldest.tick.to_f64(), newest.tick.to_f64())
+    if t.offset is .None { t.offset = t.playback_offset() }
+    let .Some(offset) = t.offset else { return }
+    let hz = t.hz.to_f64()
+    let target = (now - offset) * hz
+    let clock = match t.clock { .Some(clock) => t.steered(clock + dt * hz, target, dt), .None => target.min(to) }
+    if clock > to { t.waits += 1 }
+    let clock = clock.clamp(from, to)
+    if t.clock is .Some(before) && dt > 0.0 { t.rate = (clock - before) / (dt * hz) }
+    t.clock = .Some(clock)
+    while t.states.len() > 2 && t.states.get(1) is .Some(second) && second.tick.to_f64() <= clock { t.let_go() }
+}
+
+/// `clock`, `dt` on, brought toward `target`.
+priv fn Timeline.steered<S>(mut t: Timeline<S>, clock: f64, target: f64, dt: f64) -> f64 {
+    let hz = t.hz.to_f64()
+    let error = target - clock
+    t.catching = t.catching && error > 0.0 || error > CATCH_UP_BEYOND * hz
+    if error > MAX_CATCH_UP * hz || error < -hz { return target }
+    if t.catching {
+        let ahead = (error * dt / CATCH_UP_TIME).clamp(CATCH_UP_LEAST * dt * hz, (CATCH_UP_RATE - 1.0) * dt * hz)
+        return clock + ahead.min(error)
+    }
+    let limit = STEER * dt * hz
+    clock + (error * 2.0 * dt).clamp(-limit, limit)
+}
+
+/// How many times the clock had to wait for a late state.
+pub fn Timeline.waits<S>(t: Timeline<S>) -> u32 { t.waits }
+
+/// How fast the clock ran in the last advance, as a share of real time: 1 on a steady link, 0 while it waits for a late
+/// state, up to [[CATCH_UP_RATE]] while it catches up (everyone drawn moves that much faster).
+pub fn Timeline.rate<S>(t: Timeline<S>) -> f64 { t.rate }
+
+/// The clock, in fractional ticks.
+pub fn Timeline.clock<S>(t: Timeline<S>) -> Option<f64> { t.clock }
+
+/// The newest state, and the one before it.
+pub fn Timeline.newest<S>(t: Timeline<S>) -> Option<view ig.kernel.World<S>> from { t } { t.states.back() }
+
+pub fn Timeline.before_newest<S>(t: Timeline<S>) -> Option<view ig.kernel.World<S>> from { t } {
+    if t.states.len() < 2 { .None } else { t.states.get(t.states.len() - 2) }
+}
+
+/// Which two states are around the clock: the last it has passed and the one after, or the only one there is on its
+/// side.
+priv fn Timeline.around<S>(t: Timeline<S>, clock: f64) -> (u64, u64) {
+    let i: u64 = 0
+    while t.states.get(i + 1) is .Some(next) && next.tick.to_f64() <= clock { i += 1 }
+    let is_between = i + 1 < t.states.len() && t.states.get(i) is .Some(from) && from.tick.to_f64() <= clock
+    (i, if is_between { i + 1 } else { i })
+}
+
+/// The newer of the two states around the clock: what is drawn from the timeline is read from it.
+pub fn Timeline.drawn<S>(t: Timeline<S>) -> Option<view ig.kernel.World<S>> from { t } {
+    let .Some(clock) = t.clock else { return .None }
+    let (_, to) = t.around(clock)
+    t.states.get(to)
+}
+
+/// The two states around the clock. Past the newest it holds the newest: a guess would have to be taken back.
+pub fn Timeline.sample<S>(t: Timeline<S>) -> Option<Sample<S>> from { t } {
+    let .Some(clock) = t.clock else { return .None }
+    let (i, k) = t.around(clock)
+    let (.Some(from), .Some(to)) = (t.states.get(i), t.states.get(k)) else { return .None }
+    let alpha = if i == k { 0.0 } else { (clock - from.tick.to_f64()) / (to.tick - from.tick).to_f64() }
+    .Some(Sample<S> { from, to, alpha: alpha.clamp(0.0, 1.0).to_f32() })
+}
+
+/// Where between its two states the clock is, in fractional ticks.
+pub fn Sample.clock<S>(s: Sample<S>) -> f64 {
+    let (from, to) = (s.from.tick.to_f64(), s.to.tick.to_f64())
+    from + (to - from) * s.alpha.to_f64()
+}
+
+/// The position between those `read` finds in the two states. Teleports are not smeared.
+pub fn Sample.position<S>(s: Sample<S>, read: ig.kernel.World<S> -> Option<ig.math.Vec3>) -> Option<ig.math.Vec3> {
+    match (read(s.from), read(s.to)) {
+        (.Some(a), .Some(b)) => {
+            let far = ig.math.TELEPORT_DISTANCE * ig.math.TELEPORT_DISTANCE
+            .Some(if s.alpha > 0.0 && b.sub(a).length_squared() > far { b } else { a.lerp(b, s.alpha) })
+        },
+        (a, .None) => a,
+        (.None, b) => b,
+    }
+}

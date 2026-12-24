@@ -1,0 +1,301 @@
+/// What a value on the wire is made of, as data: enough to write one as JSON, and to read one from it,
+/// for tools that know its kind only by name. The JSON is the one its type has ([[std.Json]]), as serde
+/// writes it: a variant with nothing in it is its name, one with fields an object of that name.
+namespace ig.kernel
+
+@derive(Eq)
+pub enum WireShape {
+    Bool
+    Whole { bits: u32, signed: bool }
+    Float { bits: u32 }
+    Text
+    /// Bytes, as many as said or behind their count, as hex digits in JSON.
+    Hex { bytes: Option<u64> }
+    Option { of: WireShape }
+    /// An [[EntityId]]: a number, none for nobody.
+    Entity
+    List { of: WireShape }
+    Tuple { items: Vec<WireShape> }
+    Array { of: WireShape, count: u64 }
+    Struct { name: str, fields: Vec<WireField> }
+    Enum { name: str, variants: Vec<WireVariant> }
+}
+
+@derive(Eq)
+pub struct WireField { name: str, shape: WireShape }
+
+@derive(Eq)
+pub struct WireVariant {
+    name: str
+    fields: Vec<WireField>
+    /// Whether its fields go by their place, not a name.
+    positional: bool
+}
+
+/// The names of its variants or fields, in order.
+pub fn WireShape.names(shape: WireShape) -> Vec<str> {
+    match shape {
+        .Struct { fields, .. } => [f.name.clone() for f in fields],
+        .Enum { variants, .. } => [v.name.clone() for v in variants],
+        _ => [],
+    }
+}
+
+/// What `bytes` say, whole, if they are a value of this shape.
+pub fn WireShape.json(shape: WireShape, bytes: [u8]) -> Option<std.json.Value> {
+    let at: u64 = 0
+    let v = shape.read(bytes, mut at) catch { NotWire { .. } => return .None }
+    if at == bytes.len() { .Some(v) } else { .None }
+}
+
+priv fn WireShape.read(shape: WireShape, bytes: [u8], mut at: u64) -> std.json.Value fails { NotWire } {
+    match shape {
+        .Bool => .Bool { value: Wire.get_wire(bytes, mut at)? },
+        .Whole { bits, signed } => {
+            if bits == 8 {
+                let one: u8 = Wire.get_wire(bytes, mut at)?
+                return std.json.Value.from_i64(if signed { one.to_i8().to_i64() } else { one.to_i64() })
+            }
+            let n = get_varint(bytes, mut at, bits.to_u64())?
+            if signed { std.json.Value.from_i64(unzigzag(n)) } else { std.json.Value.from_u64(n) }
+        },
+        .Float { bits } => {
+            let x = if bits == 32 { Wire.get_wire<f32>(bytes, mut at)?.to_f64() } else { Wire.get_wire<f64>(bytes, mut at)? }
+            if std.f64.is_finite(x) { std.json.Value.from_f64(x) } else { .Null }
+        },
+        .Text => json_str(Wire.get_wire(bytes, mut at)?),
+        .Hex { bytes: count } => {
+            let n = match count { .Some(n) => n, .None => get_count(bytes, mut at)? }
+            let from = take_wire(bytes, mut at, n)?
+            json_str(hex_bytes(bytes[from..at]))
+        },
+        .Option { of } => if Wire.get_wire<bool>(bytes, mut at)? { of.read(bytes, mut at)? } else { .Null },
+        .Entity => {
+            let id: EntityId = Wire.get_wire(bytes, mut at)?
+            if id.is_nobody() { .Null } else { std.json.Value.from_u64(id.raw) }
+        },
+        .List { of } => {
+            let n = get_count(bytes, mut at)?
+            let items: Vec<std.json.Value> = []
+            for _ in 0..n { items.push(of.read(bytes, mut at)?) }
+            json_list(items)
+        },
+        .Tuple { items } => {
+            let out: Vec<std.json.Value> = []
+            for item in items { out.push(item.read(bytes, mut at)?) }
+            json_list(out)
+        },
+        .Array { of, count } => {
+            let out: Vec<std.json.Value> = []
+            for _ in 0..count { out.push(of.read(bytes, mut at)?) }
+            json_list(out)
+        },
+        .Struct { fields, .. } => read_fields(fields, false, bytes, mut at)?,
+        .Enum { variants, .. } => {
+            let from = at
+            let tag = get_varint(bytes, mut at, 32)?
+            if tag >= variants.len() { fail NotWire { at: from } }
+            let v = variants[tag]
+            if v.fields.len() == 0 { return json_str(v.name) }
+            json_object([(v.name.clone(), read_fields(v.fields, v.positional, bytes, mut at)?)])
+        },
+    }
+}
+
+/// One positional field is itself, more are a list.
+priv fn read_fields(fields: Vec<WireField>, positional: bool, bytes: [u8], mut at: u64) -> std.json.Value fails { NotWire } {
+    if positional && fields.len() == 1 { return fields[0].shape.read(bytes, mut at)? }
+    let (names, items): (Vec<(str, std.json.Value)>, Vec<std.json.Value>) = ([], [])
+    for f in fields {
+        let value = f.shape.read(bytes, mut at)?
+        if positional { items.push(value) } else { names.push((f.name.clone(), value)) }
+    }
+    if positional { json_list(items) } else { json_object(names) }
+}
+
+/// Append the bytes of what `v` says, or why it says no value of this shape, in serde's words.
+pub fn WireShape.write(shape: WireShape, v: std.json.Value, mut out: Vec<u8>) fails { BadUse } {
+    match shape {
+        .Bool => {
+            let .Some(x) = v.as_bool() else { fail not_wanted(v, "a boolean") }
+            Wire.put_wire(x, mut out)
+        },
+        .Whole { bits, signed } => write_whole(v, bits.to_u64(), signed, mut out)?,
+        .Float { bits } => {
+            let .Some(x) = v.as_f64() else { fail not_wanted(v, "f$bits") }
+            if bits == 64 { Wire.put_wire(x, mut out) }
+                // A whole number is rounded once.
+                else if v.as_i64() is .Some(n) { Wire.put_wire(n.to_f32(), mut out) }
+                else if v.as_u64() is .Some(n) { Wire.put_wire(n.to_f32(), mut out) }
+                else { Wire.put_wire(x.to_f32(), mut out) }
+        },
+        .Text => {
+            let .Some(x) = v.as_str() else { fail not_wanted(v, "a string") }
+            Wire.put_wire(x, mut out)
+        },
+        .Hex { bytes: count } => {
+            let .Some(x) = v.as_str() else { fail not_wanted(v, "a string") }
+            let .Some(held) = parse_hex_bytes(x) else { fail not_wanted(v, "hex digits") }
+            match count {
+                .Some(n) => if held.len() != n { fail not_wanted(v, "${n * 2} hex digits") },
+                .None => put_varint(mut out, held.len()),
+            }
+            out.push_bytes(held)
+        },
+        .Option { of } => {
+            out.push(if v.is_null() { 0 } else { 1 })
+            if !v.is_null() { of.write(v, mut out)? }
+        },
+        .Entity => {
+            let nobody = v.is_null() || v.as_u64() is .Some(std.u64.MAX)
+            out.push(if nobody { 0 } else { 1 })
+            if !nobody { write_whole(v, 64, false, mut out)? }
+        },
+        .List { of } => {
+            let .List { items } = v else { fail not_wanted(v, "a sequence") }
+            put_varint(mut out, items.len())
+            for i in 0..items.len() { of.write(items.get(i), mut out)? }
+        },
+        .Tuple { items } => {
+            let what = "a tuple of size ${items.len()}"
+            write_items(items, what, what, v, mut out)?
+        },
+        .Array { of, count } => {
+            let what = "an array of length $count"
+            write_items([of.clone() for _ in 0..count], what, what, v, mut out)?
+        },
+        .Struct { name, fields } => {
+            if v is .List { .. } { return write_items(shapes_of(fields), "struct $name", holding("struct $name", fields), v, mut out)? }
+            write_named(fields, "struct $name", v, mut out)?
+        },
+        .Enum { name, variants } => write_variant(name, variants, v, mut out)?,
+    }
+}
+
+priv fn shapes_of(fields: Vec<WireField>) -> Vec<WireShape> { [f.shape.clone() for f in fields] }
+
+/// What a list too short for these fields should have been.
+priv fn holding(what: str, fields: Vec<WireField>) -> str {
+    let s = if fields.len() == 1 { "" } else { "s" }
+    "$what with ${fields.len()} element$s"
+}
+
+priv fn write_whole(v: std.json.Value, bits: u64, signed: bool, mut out: Vec<u8>) fails { BadUse } {
+    let kind = if signed { "i$bits" } else { "u$bits" }
+    if signed {
+        let .Some(x) = v.as_i64() else { fail not_wanted(v, kind) }
+        let most: i64 = std.i64.MAX >> (64 - bits).to_i64()
+        if x > most || x < -most - 1 { fail not_wanted(v, kind) }
+        if bits == 8 { out.push(x.to_i8().to_u8()) } else { put_varint(mut out, zigzag(x)) }
+    } else {
+        let .Some(x) = v.as_u64() else { fail not_wanted(v, kind) }
+        if x > std.u64.MAX >> (64 - bits) { fail not_wanted(v, kind) }
+        if bits == 8 { out.push(x.to_u8()) } else { put_varint(mut out, x) }
+    }
+}
+
+/// Values by their place: `what` they make, and `whole` how many of them.
+priv fn write_items(shapes: Vec<WireShape>, what: str, whole: str, v: std.json.Value, mut out: Vec<u8>) fails { BadUse } {
+    let .List { items } = v else { fail not_wanted(v, what) }
+    for i in 0..shapes.len() {
+        if i == items.len() { fail BadUse { why: "invalid length $i, expected $whole" } }
+        shapes[i].write(items.get(i), mut out)?
+    }
+    if items.len() > shapes.len() { fail BadUse { why: "invalid length ${items.len()}, expected fewer elements in array" } }
+}
+
+/// Values by name. What the object says of no field is passed over; an option it leaves out is none. What is wrong is
+/// said of the first name in the object's order.
+priv fn write_named(fields: Vec<WireField>, what: str, v: std.json.Value, mut out: Vec<u8>) fails { BadUse } {
+    let .Object { keys, values } = v else { fail not_wanted(v, what) }
+    let held: Vec<Option<Vec<u8>>> = [.None for _ in fields]
+    for k in 0..keys.len() {
+        for i in 0..fields.len() {
+            if fields[i].name != keys.get(k) { continue }
+            let bytes: Vec<u8> = []
+            fields[i].shape.write(values.get(k), mut bytes)?
+            held[i] = .Some(bytes)
+        }
+    }
+    for i in 0..fields.len() {
+        if held[i] is .Some(bytes) { out.push_bytes(bytes) }
+            else if fields[i].shape is .Option { .. } || fields[i].shape is .Entity { out.push(0) }
+            else { fail BadUse { why: "missing field `${fields[i].name}`" } }
+    }
+}
+
+priv fn write_variant(name: str, variants: Vec<WireVariant>, v: std.json.Value, mut out: Vec<u8>) fails { BadUse } {
+    let (tag, held): (str, Option<std.json.Value>) = match v {
+        .Str { value } => (value.clone(), .None),
+        .Object { keys, values } => {
+            if keys.len() != 1 { fail BadUse { why: "invalid value: map, expected map with a single key" } }
+            (keys.get(0).clone(), .Some(values.get(0).clone()))
+        },
+        _ => fail not_wanted(v, "string or map"),
+    }
+    for i in 0..variants.len() {
+        let one = variants[i]
+        if one.name != tag { continue }
+        put_varint(mut out, i)
+        if one.fields.len() == 0 {
+            if held is .Some(value) && !value.is_null() { fail not_wanted(value, "unit") }
+            return
+        }
+        let kind = if !one.positional { "struct variant" } else if one.fields.len() == 1 { "newtype variant" } else { "tuple variant" }
+        let .Some(value) = held else { fail BadUse { why: "invalid type: unit variant, expected $kind" } }
+        if !one.positional { return write_named(one.fields, kind, value, mut out)? }
+        if one.fields.len() == 1 { return one.fields[0].shape.write(value, mut out)? }
+        let called = "$kind $name::$tag"
+        if value is .List { items } && items.len() == 0 { fail not_wanted(.Null, called) }
+        return write_items(shapes_of(one.fields), kind, holding(called, one.fields), value, mut out)?
+    }
+    let names: Vec<str> = ["`${one.name}`" for one in variants]
+    let all = match names.len() {
+        1 => names[0].clone(),
+        2 => "${names[0]} or ${names[1]}",
+        _ => "one of ${std.text.join(names, ", ")}",
+    }
+    fail BadUse { why: "unknown variant `$tag`, expected $all" }
+}
+
+/// `v` is not what was wanted, in serde's words.
+priv fn not_wanted(v: std.json.Value, want: str) -> BadUse {
+    let got = match v {
+        .Null => "null",
+        .Bool { value } => "boolean `$value`",
+        .Number { .. } => {
+            let text = json_text(v)
+            if v.as_i64() is .Some(_) || v.as_u64() is .Some(_) {
+                // A number of the right kind that does not fit.
+                return BadUse { why: "invalid ${if want.len() <= 3 { "value" } else { "type" }}: integer `$text`, expected $want" }
+            }
+            "floating point `$text`"
+        },
+        .Str { value } => "string ${rust_quoted(value)}",
+        .List { .. } => "sequence",
+        .Object { .. } => "map",
+    }
+    BadUse { why: "invalid type: $got, expected $want" }
+}
+
+/// `text` in quotes with what would not show escaped, as Rust shows one.
+priv fn rust_quoted(text: str) -> str {
+    let out: Vec<u8> = [0x22]
+    for b in std.bytes.of_str(text) {
+        match b {
+            0x00 => out.push_str("\\0"),
+            0x09 => out.push_str("\\t"),
+            0x0A => out.push_str("\\n"),
+            0x0D => out.push_str("\\r"),
+            0x22 => out.push_str("\\\""),
+            0x5C => out.push_str("\\\\"),
+            _ => if b < 0x20 || b == 0x7F {
+                out.push_str("\\u{")
+                out.push_hex(b.to_u64(), if b < 0x10 { 1 } else { 2 }, .Lower)
+                out.push_str("}")
+            } else { out.push(b) },
+        }
+    }
+    out.push(0x22)
+    std.bytes.to_str(out) ?? ""
+}

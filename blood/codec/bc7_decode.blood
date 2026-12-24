@@ -1,0 +1,112 @@
+/// Reading BC7 blocks back to texels.
+namespace ig.codec
+
+/// The RGBA8 texels of an image's BC7 blocks. A block that names no mode comes out as nothing at all,
+/// as on a GPU.
+pub fn bc7_decode(blocks: [u8], width: u32, height: u32) -> Vec<u8> needs { std.tasks.Tasks }
+    requires width % 4 == 0 && height % 4 == 0 && blocks.len() == width.to_u64() * height.to_u64()
+{
+    decoded_rows(blocks, width, .Bc7)
+}
+
+/// How a block is read.
+@derive(Copy)
+priv enum BlockReader { Bc7, AstcLinear, AstcColor }
+
+/// Reads each row of blocks into its four rows of texels, many at once.
+priv fn decoded_rows(blocks: [u8], width: u32, reader: BlockReader) -> Vec<u8> needs { std.tasks.Tasks } {
+    let across = width.to_u64() / 4
+    let out: Vec<u8> = Vec.filled(blocks.len() * 4, 0u8)
+    if out.is_empty() { return out }
+    let texels = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut texels, across * 64) { y, mut rows =>
+        for x in 0..across {
+            let at = (y * across + x) * BLOCK_BYTES
+            let block = blocks[at..at + BLOCK_BYTES]
+            let colors = match reader {
+                .Bc7 => bc7_block(block)
+                .AstcLinear => astc_block(block, false)
+                .AstcColor => astc_block(block, true)
+            }
+            for i in 0u64..16 {
+                std.bytes.store_u32_le_slice(mut rows, ((i / 4) * across * 4 + x * 4 + i % 4) * 4, colors[i])
+            }
+        }
+    }
+    out
+}
+
+@inline
+priv fn block_bits(block: [u8]) -> BlockBits {
+    BlockBits { low: std.bytes.load_u64_le(block, 0), high: std.bytes.load_u64_le(block, 8) }
+}
+
+/// One block's texels, red in the lowest byte.
+priv fn bc7_block(block: [u8]) -> [u32; 16] {
+    let bits = block_bits(block)
+    let kind = block[0].trailing_zeros().to_u64()
+    if kind >= 8 { return [0; 16] }
+    bits.at = kind + 1
+    let mode = BC7_MODES[kind]
+    let partition = read_bits(mut bits, mode.partition).to_u64()
+    let rotation = read_bits(mut bits, mode.rotation)
+    let swapped = read_bits(mut bits, mode.selection) == 1
+    let many = mode.subsets.to_u64()
+    let ends: [[u32; 4]; 6] = [[255; 4]; 6]
+    for k in 0u64..4 {
+        let size = if k < 3 { mode.color } else { mode.alpha }
+        if size == 0 { continue }
+        for i in 0..many * 2 { ends[i][k] = read_bits(mut bits, size) }
+    }
+    let low = mode.own_low + mode.shared_low
+    let shared: u32 = 0
+    for i in 0..many * 2 {
+        if low > 0 && (mode.shared_low == 0 || i % 2 == 0) { shared = read_bits(mut bits, 1) }
+        for k in 0u64..4 {
+            let size = (if k < 3 { mode.color } else { mode.alpha }) + low
+            if k == 3 && mode.alpha == 0 { continue }
+            let code = if low > 0 { ends[i][k] << 1 | shared } else { ends[i][k] }
+            ends[i][k] = code << (8 - size) | code >> (2 * size - 8)
+        }
+    }
+    let subset: [u8; 16] = [0; 16]
+    let anchors: [u64; 3] = [0; 3]
+    if many == 2 {
+        for i in 0u64..16 { subset[i] = (HALVES[partition] >> i.to_u32() & 1).to_u8() }
+        anchors[1] = HALF_ANCHOR[partition].to_u64()
+    } else if many == 3 {
+        for i in 0u64..16 { subset[i] = (THIRDS[partition] >> (2 * i.to_u32()) & 3).to_u8() }
+        anchors[1] = THIRD_ANCHORS[0][partition].to_u64()
+        anchors[2] = THIRD_ANCHORS[1][partition].to_u64()
+    }
+    let first: [u32; 16] = [0; 16]
+    for i in 0u64..16 {
+        let short: u32 = if i == anchors[subset[i].to_u64()] { 1 } else { 0 }
+        first[i] = index_weight(read_bits(mut bits, mode.index - short), mode.index)
+    }
+    let second = first
+    if mode.second > 0 {
+        for i in 0u64..16 {
+            second[i] = index_weight(read_bits(mut bits, mode.second - (if i == 0 { 1 } else { 0 })), mode.second)
+        }
+    }
+    let out: [u32; 16] = [0; 16]
+    for i in 0u64..16 {
+        let color = if swapped { second[i] } else { first[i] }
+        let alpha = if swapped { first[i] } else { second[i] }
+        let from = ends[subset[i].to_u64() * 2]
+        let to = ends[subset[i].to_u64() * 2 + 1]
+        let c: [u32; 4] = [0; 4]
+        for k in 0u64..4 {
+            let weight = if k < 3 { color } else { alpha }
+            c[k] = (from[k] * (64 - weight) + to[k] * weight + 32) >> 6
+        }
+        if rotation > 0 {
+            let held = c[3]
+            c[3] = c[rotation.to_u64() - 1]
+            c[rotation.to_u64() - 1] = held
+        }
+        out[i] = c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24
+    }
+    out
+}

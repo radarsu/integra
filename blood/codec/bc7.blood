@@ -1,0 +1,446 @@
+/// A BC7 encoder ([[bc7_encode]]) for the engine's colour, normal and surface maps and its effects'
+/// sheets. A block is tried in each of the format's modes: lines are laid through its texels'
+/// colours, their ends rounded to what the mode can say, and laid again by where the texels then
+/// lie on them, as in Intel's ISPC texture compressor. Of the ways to divide a block, those whose
+/// parts lie closest to a line each are tried.
+namespace ig.codec
+
+/// How much of what BC7 can say is tried.
+@derive(Copy, Eq)
+pub enum Bc7Effort {
+    /// The likeliest ways to divide a block: for a model's maps.
+    Basic
+    /// All of them, and more rounds for each: for what is built once and looked at closely.
+    Slow
+}
+
+/// The BC7 blocks of an RGBA8 image, 16 bytes for each 4 by 4 texels, row by row.
+pub fn bc7_encode(rgba: [u8], width: u32, height: u32, effort: Bc7Effort) -> Vec<u8> needs { std.tasks.Tasks }
+    requires width % 4 == 0 && height % 4 == 0 && rgba.len() == width.to_u64() * height.to_u64() * 4
+{
+    let across = width.to_u64() / 4
+    let out: Vec<u8> = Vec.filled(rgba.len() / 4, 0u8)
+    if out.is_empty() { return out }
+    let search = if effort is .Slow { SLOW_SEARCH } else { BASIC_SEARCH }
+    let blocks = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut blocks, across * BLOCK_BYTES) { y, mut row =>
+        for x in 0..across {
+            let bits = encoded_bc7(load_texels(rgba, across * 4, x, y), search)
+            std.bytes.store_u64_le_slice(mut row, x * BLOCK_BYTES, bits.low)
+            std.bytes.store_u64_le_slice(mut row, x * BLOCK_BYTES + 8, bits.high)
+        }
+    }
+    out
+}
+
+/// How many divisions are tried in the modes with them, and how often each line is laid.
+@derive(Copy)
+priv struct Bc7Search {
+    /// Two opaque parts with fine indices, with fine ends, and two parts with alpha.
+    fine_index: u64
+    fine_ends: u64
+    with_alpha: u64
+    /// Three parts, of the sixteen with fine indices and of all 64.
+    three_index: u64
+    three_ends: u64
+    rounds: u64
+}
+
+priv const BASIC_SEARCH: Bc7Search =
+    Bc7Search { fine_index: 8, fine_ends: 3, with_alpha: 6, three_index: 3, three_ends: 0, rounds: 2 }
+priv const SLOW_SEARCH: Bc7Search =
+    Bc7Search { fine_index: 64, fine_ends: 64, with_alpha: 64, three_index: 16, three_ends: 64, rounds: 5 }
+
+/// A way to write a block: the codes of its lines' ends, lowest bits and all, and each texel's index
+/// on its line.
+@derive(Copy)
+priv struct Bc7Choice {
+    error: f32
+    mode: u64 = 0
+    partition: u64 = 0
+    rotation: u32 = 0
+    swapped: bool = false
+    subsets: Subsets
+    codes: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    index: [simd<f32, 8>; 2]
+    /// The indices of the channel that has its own.
+    second: [simd<f32, 8>; 2]
+}
+
+/// Ends as a mode can say them.
+@derive(Copy)
+priv struct Rounded { codes: [simd<f32, 4>; 6], values: [simd<f32, 4>; 6] }
+
+@inline(always)
+priv fn whole_4(x: simd<f32, 4>) -> simd<f32, 4> { x.to_i32().to_f32() }
+
+/// The points on a line that indices of `bits` name.
+@inline
+priv fn bc7_steps(bits: u32) -> Steps {
+    let last = power(bits) - 1.0
+    Steps { last, step: 64.0 / last, more: 0.5, gain: 1.0, lift: 0.5 }
+}
+
+/// `2^n`.
+@inline
+priv fn power(n: u32) -> f32 { (1u32 << n).to_f32() }
+
+/// The codes of `x` nearest to it: `bits` for each channel, then `low` where `bound` is 1. Returns
+/// the codes and what they stand for.
+@inline(always)
+priv fn rounded(x: simd<f32, 4>, bits: u32, bound: u32, low: f32) -> (simd<f32, 4>, simd<f32, 4>) {
+    let size = bits + bound
+    let scale = std.simd.f32x4.splat((power(size) - 1.0) / 255.0)
+    let half = std.simd.f32x4.splat(0.5)
+    let zero = std.simd.f32x4.splat(0.0)
+    let most = std.simd.f32x4.splat(power(bits) - 1.0)
+    let code = x * scale
+    if bound == 1 {
+        let shared = std.simd.f32x4.splat(low)
+        code = whole_4(std.simd.f32x4.max((code - shared) * half + half, zero))
+        code = std.simd.f32x4.min(code, most)
+        code = code + code + shared
+    } else {
+        code = whole_4(std.simd.f32x4.min(code + half, most))
+    }
+    let value = code * std.simd.f32x4.splat(power(8 - size))
+        + whole_4(code * std.simd.f32x4.splat(1.0 / power(2 * size - 8)))
+    (code, value)
+}
+
+/// Rounds the ends of the lines to `mode`, whose lowest bits are chosen to miss them least.
+@inline
+priv fn rounded_ends(ends: [simd<f32, 4>; 6], many: u64, mode: Bc7Mode, counted: simd<f32, 4>) -> Rounded {
+    let r = Rounded { codes: ends, values: ends }
+    let low = mode.own_low + mode.shared_low
+    if low == 0 {
+        for i in 0..many * 2 {
+            let (code, value) = rounded(ends[i], mode.color, 0, 0.0)
+            r.codes[i] = code
+            r.values[i] = value
+        }
+        return r
+    }
+    for i in 0..many {
+        let missed: [[f32; 2]; 2] = [[0.0; 2]; 2]
+        let codes: [[simd<f32, 4>; 2]; 2] = [[ends[0]; 2]; 2]
+        let values = codes
+        for bit in 0u64..2 {
+            for e in 0u64..2 {
+                let (code, value) = rounded(ends[i * 2 + e], mode.color, 1, bit.to_f32())
+                let off = (value - ends[i * 2 + e]) * counted
+                missed[bit][e] = (off * off).reduce_add()
+                codes[bit][e] = code
+                values[bit][e] = value
+            }
+        }
+        let first: u64 = if missed[1][0] < missed[0][0] { 1 } else { 0 }
+        let second: u64 = if missed[1][1] < missed[0][1] { 1 } else { 0 }
+        if mode.shared_low == 1 {
+            first = if missed[1][0] + missed[1][1] < missed[0][0] + missed[0][1] { 1 } else { 0 }
+            second = first
+        }
+        r.codes[i * 2] = codes[first][0]
+        r.codes[i * 2 + 1] = codes[second][1]
+        r.values[i * 2] = values[first][0]
+        r.values[i * 2 + 1] = values[second][1]
+    }
+    r
+}
+
+/// Lays the lines of `s` in a mode without a channel of its own, from `start` on, and keeps what is
+/// better than `best`. `extra` is what the mode misses in channels it does not say.
+priv fn try_lines(
+    t: Texels, s: Subsets, start: [simd<f32, 4>; 6], kind: u64, partition: u64, extra: f32, rounds: u64,
+    mut best: Bc7Choice,
+) {
+    let mode = BC7_MODES[kind]
+    let channels: u64 = if mode.alpha > 0 { 4 } else { 3 }
+    let counted = std.simd.f32x4.from_array([1.0, 1.0, 1.0, if channels == 4 { 1.0 } else { 0.0 }])
+    let ends = unsolved(start)
+    let least: f32 = 1.0e30
+    for round in 0..rounds {
+        let r = rounded_ends(ends.ends, s.many, mode, counted)
+        let n = nearest_indices(t, s, r.values, 0, channels, bc7_steps(mode.index))
+        if n.error + extra < best.error {
+            best = Bc7Choice {
+                error: n.error + extra, mode: kind, partition, subsets: s, codes: r.codes
+                index: n.index, second: n.index
+            }
+        }
+        // Lines that got no closer will not.
+        if n.error >= least || round + 1 == rounds { return }
+        least = n.error
+        ends = solved_ends(t, s, shares(n.index, bc7_steps(mode.index)), ends)
+    }
+}
+
+/// The best line for the channels `from` to `to` of all texels, with ends of `size` bits.
+@derive(Copy)
+priv struct Single { codes: [simd<f32, 4>; 2], near: Nearest }
+
+priv fn single_line(
+    t: Texels, s: Subsets, start: [simd<f32, 4>; 6], from: u64, to: u64, size: u32, bits: u32, rounds: u64,
+) -> Single {
+    let ends = unsolved(start)
+    let best = Single { codes: [start[0], start[1]], near: Nearest { index: lanes(0.0), error: 1.0e30 } }
+    for round in 0..rounds {
+        let values = ends.ends
+        let (first, first_value) = rounded(values[0], size, 0, 0.0)
+        let (second, second_value) = rounded(values[1], size, 0, 0.0)
+        values[0] = first_value
+        values[1] = second_value
+        let n = nearest_indices(t, s, values, from, to, bc7_steps(bits))
+        if n.error >= best.near.error { break }
+        best = Single { codes: [first, second], near: n }
+        if round + 1 < rounds { ends = solved_ends(t, s, shares(n.index, bc7_steps(bits)), ends) }
+    }
+    best
+}
+
+/// Tries the modes in which one channel has a line and indices of its own.
+priv fn try_apart(t: Texels, rounds: u64, mut best: Bc7Choice) {
+    let s = one_subset()
+    for rotation in 0u64..4 {
+        let turned = t
+        if rotation > 0 {
+            turned.channel[3] = t.channel[rotation - 1]
+            turned.channel[rotation - 1] = t.channel[3]
+        }
+        let table = moment_table(turned, 3)
+        // No ends come closer than the best line does.
+        if fitted_line(moments_of(table, EVERY), 3).rest >= best.error { continue }
+        let ends = fitted_ends(turned, s, table)
+        let least = std.simd.f32x8.min(turned.channel[3][0], turned.channel[3][1]).reduce_min()
+        let most = std.simd.f32x8.max(turned.channel[3][0], turned.channel[3][1]).reduce_max()
+        ends[0] = with_alpha(ends[0], least)
+        ends[1] = with_alpha(ends[1], most)
+        for way in 0u64..3 {
+            // Mode 5, and mode 4 with the finer indices for the one channel or for the others.
+            let kind: u64 = if way == 0 { 5 } else { 4 }
+            let mode = BC7_MODES[kind]
+            let color_bits = if way == 2 { mode.second } else { mode.index }
+            let alpha_bits = if way == 1 { mode.second } else { mode.index }
+            let color = single_line(turned, s, ends, 0, 3, mode.color, color_bits, rounds)
+            if color.near.error >= best.error { continue }
+            let alpha = single_line(turned, s, ends, 3, 4, mode.alpha, alpha_bits, rounds)
+            let error = color.near.error + alpha.near.error
+            if error >= best.error { continue }
+            best = Bc7Choice {
+                error, mode: kind, rotation: rotation.to_u32(), swapped: way == 2, subsets: s
+                index: color.near.index, second: alpha.near.index
+            }
+            best.codes[0] = with_alpha(color.codes[0], alpha.codes[0].lane(3))
+            best.codes[1] = with_alpha(color.codes[1], alpha.codes[1].lane(3))
+        }
+    }
+}
+
+@inline
+priv fn with_alpha(x: simd<f32, 4>, alpha: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([x.lane(0), x.lane(1), x.lane(2), alpha])
+}
+
+/// What the texels off the lines of each division add up to, for each of them.
+priv struct Divisions { rest: [f32; 64], many: u64 }
+
+priv fn halves_rest(table: MomentTable) -> Divisions {
+    let d = Divisions { rest: [0.0; 64], many: 64 }
+    let all = moments_of(table, EVERY)
+    for i in 0u64..64 {
+        let second = moments_of(table, HALVES[i])
+        let first = Moments { low: all.low - second.low, high: all.high - second.high }
+        d.rest[i] = fitted_line(first, 1).rest + fitted_line(second, 1).rest
+    }
+    d
+}
+
+/// The masks of each division in three.
+priv const THIRD_MASKS: [[u32; 2]; 64] = third_masks()
+
+priv fn third_masks() -> [[u32; 2]; 64] {
+    let masks: [[u32; 2]; 64] = [[0; 2]; 64]
+    for i in 0u64..64 {
+        for x in 0u64..16 {
+            let subset = (THIRDS[i] >> (2 * x.to_u32()) & 3).to_u64()
+            if subset > 0 { masks[i][subset - 1] = masks[i][subset - 1] | 1 << x.to_u32() }
+        }
+    }
+    masks
+}
+
+priv fn thirds_rest(table: MomentTable, many: u64) -> Divisions {
+    let d = Divisions { rest: [0.0; 64], many }
+    let all = moments_of(table, EVERY)
+    for i in 0..many {
+        let second = moments_of(table, THIRD_MASKS[i][0])
+        let third = moments_of(table, THIRD_MASKS[i][1])
+        let first = Moments { low: all.low - second.low - third.low, high: all.high - second.high - third.high }
+        d.rest[i] = fitted_line(first, 3).rest + fitted_line(second, 3).rest + fitted_line(third, 3).rest
+    }
+    d
+}
+
+priv const TAKEN: f32 = 1.0e30
+
+/// Takes the division whose parts are closest to lines, or `.None` where none could miss less than
+/// `error`.
+priv fn next_division(mut d: Divisions, error: f32) -> Option<u64> {
+    let best: u64 = 0
+    for i in 1..d.many { if d.rest[i] < d.rest[best] { best = i } }
+    if d.rest[best] >= error { return .None }
+    d.rest[best] = TAKEN
+    .Some(best)
+}
+
+/// A block's bits.
+priv fn encoded_bc7(t: Texels, search: Bc7Search) -> BlockBits {
+    let least: [f32; 4] = [0.0; 4]
+    let most: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        least[k] = std.simd.f32x8.min(t.channel[k][0], t.channel[k][1]).reduce_min()
+        most[k] = std.simd.f32x8.max(t.channel[k][0], t.channel[k][1]).reduce_max()
+    }
+    if least == most { return solid_bc7(least) }
+    written_bc7(best_bc7(t, search, least[3] < 255.0))
+}
+
+/// The best way to write a block that is not all one color; `clear` where some of it is not opaque.
+priv fn best_bc7(t: Texels, search: Bc7Search, clear: bool) -> Bc7Choice {
+    let one = one_subset()
+    let best = Bc7Choice { error: TAKEN, subsets: one, index: lanes(0.0), second: lanes(0.0) }
+    let table = moment_table(t, 4)
+    try_lines(t, one, fitted_ends(t, one, table), 6, 0, 0.0, search.rounds, mut best)
+    if clear {
+        let halves = halves_rest(table)
+        for _ in 0..search.with_alpha {
+            let .Some(i) = next_division(mut halves, best.error) else { break }
+            let s = two_subsets(HALVES[i])
+            try_lines(t, s, fitted_ends(t, s, table), 7, i, 0.0, search.rounds, mut best)
+        }
+    }
+    // The other modes leave out alpha.
+    let missed = std.simd.f32x8.splat(0.0)
+    for v in 0u64..2 {
+        let off = std.simd.f32x8.splat(255.0) - t.channel[3][v]
+        missed = missed + off * off
+    }
+    let extra = missed.reduce_add()
+    if extra >= best.error {
+        try_apart(t, search.rounds, mut best)
+        return best
+    }
+    let colors = if extra > 0.0 { moment_table(t, 3) } else { table }
+    let halves = halves_rest(colors)
+    for tried in 0..std.num.max(search.fine_index, search.fine_ends) {
+        let .Some(i) = next_division(mut halves, best.error - extra) else { break }
+        let s = two_subsets(HALVES[i])
+        let ends = fitted_ends(t, s, colors)
+        if tried < search.fine_index { try_lines(t, s, ends, 1, i, extra, search.rounds, mut best) }
+        if tried < search.fine_ends { try_lines(t, s, ends, 3, i, extra, search.rounds, mut best) }
+    }
+    for kind in [0u64, 2] {
+        let tries = if kind == 0 { search.three_index } else { search.three_ends }
+        if tries == 0 { continue }
+        let thirds = thirds_rest(colors, if kind == 0 { 16 } else { 64 })
+        for _ in 0..tries {
+            let .Some(i) = next_division(mut thirds, best.error - extra) else { break }
+            let s = three_subsets(THIRD_MASKS[i][0], THIRD_MASKS[i][1])
+            try_lines(t, s, fitted_ends(t, s, colors), kind, i, extra, search.rounds, mut best)
+        }
+    }
+    try_apart(t, search.rounds, mut best)
+    best
+}
+
+/// Two ends of seven bits for each byte, of which index 1 of two bits is that byte.
+priv const SOLID_ENDS: [[u8; 2]; 256] = solid_ends()
+
+priv fn solid_ends() -> [[u8; 2]; 256] {
+    let ends: [[u8; 2]; 256] = [[0; 2]; 256]
+    for a in 0u32..128 {
+        for b in 0u32..128 {
+            let value = ((a << 1 | a >> 6) * 43 + (b << 1 | b >> 6) * 21 + 32) >> 6
+            // The closest pair there is says the byte best where a decoder rounds otherwise.
+            let old = ends[value.to_u64()]
+            let apart = if a > b { a - b } else { b - a }
+            let before = if old[0] > old[1] { old[0] - old[1] } else { old[1] - old[0] }
+            if old == [0, 0] || apart < before { ends[value.to_u64()] = [a.to_u8(), b.to_u8()] }
+        }
+    }
+    ends[0] = [0, 0]
+    ends
+}
+
+/// A block of one color, exactly.
+priv fn solid_bc7(color: [f32; 4]) -> BlockBits {
+    let bits = BlockBits {}
+    fill_bits(mut bits, 6, 1 << 5)
+    fill_bits(mut bits, 2, 0)
+    for k in 0u64..3 {
+        for end in SOLID_ENDS[color[k].to_u64()] { fill_bits(mut bits, 7, end.to_u32()) }
+    }
+    for _ in 0..2 { fill_bits(mut bits, 8, color[3].to_u32()) }
+    fill_bits(mut bits, 31, 0x2aaa_aaab)
+    bits
+}
+
+/// The bits of a block. The index of each line's anchor lacks its highest bit, so a line on which
+/// that is set is written from its other end.
+priv fn written_bc7(c: Bc7Choice) -> BlockBits {
+    let mode = BC7_MODES[c.mode]
+    let many = mode.subsets.to_u64()
+    let color_bits = if c.swapped { mode.second } else { mode.index }
+    let alpha_bits = if c.swapped { mode.index } else { mode.second }
+    let color = whole_indices(c.index)
+    let alpha = whole_indices(c.second)
+    let codes: [[f32; 4]; 6] = [[0.0; 4]; 6]
+    for i in 0..many * 2 { codes[i] = c.codes[i].to_array() }
+    let anchors: [u64; 3] = [0; 3]
+    if many == 2 { anchors[1] = HALF_ANCHOR[c.partition].to_u64() }
+    if many == 3 { anchors = [0, THIRD_ANCHORS[0][c.partition].to_u64(), THIRD_ANCHORS[1][c.partition].to_u64()] }
+    for i in 0..many {
+        if color[anchors[i]] >> (color_bits - 1) != 0 {
+            let held = codes[i * 2]
+            codes[i * 2] = codes[i * 2 + 1]
+            codes[i * 2 + 1] = held
+            for x in 0u64..16 {
+                if c.subsets.masks[i] >> x.to_u32() & 1 != 0 { color[x] = (1 << color_bits) - 1 - color[x] }
+            }
+        }
+    }
+    if mode.second > 0 {
+        // The one channel's ends turn by themselves.
+        let turned = alpha[0] >> (alpha_bits - 1) != 0
+        let first: u64 = if turned { 1 } else { 0 }
+        codes[0][3] = c.codes[first].lane(3)
+        codes[1][3] = c.codes[1 - first].lane(3)
+        if turned { for x in 0u64..16 { alpha[x] = (1 << alpha_bits) - 1 - alpha[x] } }
+    }
+    let bits = BlockBits {}
+    fill_bits(mut bits, c.mode.to_u32() + 1, 1 << c.mode.to_u32())
+    fill_bits(mut bits, mode.partition, c.partition.to_u32())
+    fill_bits(mut bits, mode.rotation, c.rotation)
+    fill_bits(mut bits, mode.selection, if c.swapped { 1 } else { 0 })
+    let low = mode.own_low + mode.shared_low
+    for k in 0u64..4 {
+        let size = if k < 3 { mode.color } else { mode.alpha }
+        if size == 0 { continue }
+        for i in 0..many * 2 { fill_bits(mut bits, size, codes[i][k].to_u32() >> low) }
+    }
+    if low > 0 {
+        for i in 0..many * 2 {
+            if mode.shared_low == 0 || i % 2 == 0 { fill_bits(mut bits, 1, codes[i][0].to_u32() & 1) }
+        }
+    }
+    let first = if c.swapped { alpha } else { color }
+    let second = if c.swapped { color } else { alpha }
+    for x in 0u64..16 {
+        let short: u32 = if x == 0 || many > 1 && x == anchors[1] || many > 2 && x == anchors[2] { 1 } else { 0 }
+        fill_bits(mut bits, mode.index - short, first[x])
+    }
+    if mode.second > 0 {
+        for x in 0u64..16 { fill_bits(mut bits, mode.second - (if x == 0 { 1 } else { 0 }), second[x]) }
+    }
+    bits
+}

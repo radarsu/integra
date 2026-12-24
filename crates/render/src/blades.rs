@@ -17,7 +17,7 @@ use bytemuck::{Pod, Zeroable};
 use integra_math::vec::dot;
 
 use crate::math::Mat4;
-use crate::uploads;
+use crate::{gpu, uploads};
 
 /// One blade of ground cover, standing on `position`. Plain old data: what generates blades off
 /// the page's thread hands them over as their bytes.
@@ -84,11 +84,8 @@ const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
 
 /// The one vertex buffer `vs_blade` reads: a blade per instance (the strip's vertices come from
 /// the vertex index).
-pub(crate) const BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] = [Some(wgpu::VertexBufferLayout {
-    array_stride: size_of::<GpuBlade>() as u64,
-    step_mode: wgpu::VertexStepMode::Instance,
-    attributes: &ATTRIBUTES,
-})];
+pub(crate) const BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(gpu::rows(size_of::<GpuBlade>(), wgpu::VertexStepMode::Instance, &ATTRIBUTES))];
 
 /// Segments per blade near the camera, and further away (blades.wgsl reads which from the first
 /// vertex: [`FAR_FIRST`] and up are far blades).

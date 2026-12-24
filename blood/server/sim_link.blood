@@ -1,0 +1,88 @@
+/// Simulated network conditions on every client's connection (testing: `--sim-latency-ms`, `--sim-jitter-ms`,
+/// `--sim-loss-percent`, `--sim-kbps`), so any client, a browser or a headless one, can be put on a poor link
+/// without leaving the machine.
+///
+/// A WebSocket's link is TCP's: order is kept, a lost packet is sent again a retransmission timeout later and holds
+/// back everything after it, and a capped link carries its bytes one after the other, so a large frame delays what
+/// follows it. WebTransport's messages and content are on one QUIC stream, which is the same; but each of its
+/// states, and every datagram, travels on its own ([[SimWay.datagram]], [[SimWay.alone]]): a datagram that loses a
+/// packet is lost, a state on a stream of its own that does is sent again a probe timeout later without holding back
+/// any other. Every delay and loss is drawn as `ig.protocol.Schedule` says, as every simulated link is.
+///
+/// Every time here is in nanoseconds, on the clock of whoever asks.
+namespace ig.server
+
+
+/// How a client's link is made worse, both ways: a latency and jitter, a share of packets lost, and a bandwidth cap.
+@derive(Copy, Default, Eq, Show)
+pub struct SimLink {
+    pub link: ig.host.Link = ig.host.Link {}
+    /// Packets lost, in percent: each costs a retransmission.
+    pub loss_percent: f32 = 0.0
+    /// The most the link carries each way, in kilobits a second; 0 is no cap.
+    pub kbps: u32 = 0
+}
+
+pub fn SimLink.is_none(l: SimLink) -> bool { l.link.is_none() && l.loss_percent <= 0.0 && l.kbps == 0 }
+
+/// How long `bytes` take to cross the capped link (none without a cap).
+pub fn SimLink.transfer(l: SimLink, bytes: u64) -> u64 { if l.kbps == 0 { 0 } else { bytes * 8 * MS / l.kbps.to_u64() } }
+
+/// What the link holds a message there and one back, about: no part of the server's time.
+pub fn SimLink.round_trip(l: SimLink) -> u64 { (2 * l.link.latency_ms + l.link.jitter_ms) * MS }
+
+/// The shortest QUIC waits for a lost packet: its granularity, and how long an acknowledgement may take.
+priv const MIN_PROBE_TIMEOUT: u64 = 25 * MS
+
+/// How long QUIC waits before it sends a lost packet again: about a round trip and a half, with the jitter's spread
+/// on top.
+pub fn SimLink.probe_timeout(l: SimLink) -> u64 {
+    std.num.max(MIN_PROBE_TIMEOUT, (3 * l.link.latency_ms + 4 * l.link.jitter_ms) * MS)
+}
+
+/// One way of a client's simulated link.
+pub struct SimWay {
+    /// Its stream: messages in order, a lost packet holding up those after it.
+    priv stream: ig.protocol.Schedule
+    priv resend: u64
+    /// When the last datagram is due: datagrams keep their order (each is lost or not on its own), whatever the
+    /// stream holds.
+    priv last: u64
+}
+
+/// What becomes of something sent on its own: there at a moment, or lost.
+@derive(Copy, Eq, Show)
+pub enum Fate { At(u64), Lost }
+
+/// One way of `link`, drawn from `seed`: a WebSocket's, or (`quic`) WebTransport's, which sends a lost packet again
+/// sooner.
+pub fn SimWay.new(link: SimLink, quic: bool, seed: u64) -> SimWay {
+    let (latency, jitter) = (link.link.latency_ms * MS, link.link.jitter_ms * MS)
+    let resend = if quic { link.probe_timeout() } else { ig.protocol.retransmission(latency, jitter) }
+    SimWay { stream: ig.protocol.Schedule.new(latency, jitter, seed, link.loss_percent, resend), resend, last: 0 }
+}
+
+/// When a message of `bytes` sent at `now` arrives: then, over a link with neither delay nor loss.
+pub fn SimWay.due(mut w: SimWay, now: u64, bytes: u64) -> u64 {
+    if w.stream.is_none() { now } else { w.stream.arrival(now, bytes) }
+}
+
+/// The fate of a datagram of `bytes` sent at `now`: lost with its packet, else there after the latency and the
+/// jitter, never before the datagram before it.
+pub fn SimWay.datagram(mut w: SimWay, now: u64, bytes: u64) -> Fate {
+    if w.stream.is_none() { return .At(now) }
+    let trip = w.stream.trip()
+    if w.stream.lost(bytes) > 0 { return .Lost }
+    w.last = std.num.max(w.last, now + trip)
+    .At(w.last)
+}
+
+/// The fate of a WebTransport state of `bytes` sent at `now` on its own: as a datagram lost with any packet of it,
+/// on a stream of its own sent again for every packet lost; never waiting for another.
+pub fn SimWay.alone(mut w: SimWay, now: u64, bytes: u64, as_datagram: bool) -> Fate {
+    if w.stream.is_none() { return .At(now) }
+    let trip = w.stream.trip()
+    let lost = w.stream.lost(bytes)
+    if lost > 0 && as_datagram { return .Lost }
+    .At(now + trip + w.resend * lost)
+}

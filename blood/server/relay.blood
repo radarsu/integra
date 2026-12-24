@@ -1,0 +1,257 @@
+/// Screenings watched from another node (`ig.cluster`'s [[ig.cluster.PeerRequest]]): the **hosting** node runs the
+/// screening and relays what it has for the watcher ([[Relay]]); the **watching** node gives what arrives to the
+/// watcher's connection ([[Sink]]), as a screening of its own would.
+///
+/// A [[Relay]] sends one call at a time, of at most [[MAX_RELAY_BYTES]], and waits for each answer: the link is never
+/// flooded, and a slow watcher slows only its own relay. What waits meanwhile goes in order, the newest state in place
+/// of any before it, the signals of every one kept. Nothing to send for [[KEEPALIVE]] sends an empty call, so the
+/// watching node knows the hosting node is still there. A call that fails ends the watch on the hosting node's side
+/// ([[FromPlane.RelayLost]]).
+///
+/// A [[Sink]] hands nothing on before its client was told that the screening started ([[ToPlane.Started]]): what comes
+/// earlier (the screening may publish first) waits for that, at most [[EARLY_ITEMS]] of it, one state at most. One that
+/// hears nothing for [[SILENCE]] is lost with its node, and the watch ends ([[FromPlane.ScreenOver]]).
+///
+/// Both are values: what goes over the links is the [[Plane]]'s.
+namespace ig.server
+
+/// The most one relayed call carries (the link's frames are bounded); a content node larger than that goes alone.
+pub const MAX_RELAY_BYTES: u64 = 1024 * 1024
+/// How long a relay with nothing to send waits before saying it is still there.
+pub const KEEPALIVE: u64 = 2 * SECOND
+/// How long a watch may hear nothing from the hosting node before it is taken to be lost.
+pub const SILENCE: u64 = 10 * SECOND
+/// How much a sink keeps of what arrives before the screening is known to have started.
+pub const EARLY_ITEMS: u64 = 64
+/// How much may wait in a relay: past that its watcher cannot keep up.
+pub const MAX_RELAY_WAITING: u64 = 64 * 1024 * 1024
+
+// ---- on the hosting node ----
+
+/// What a screening here has for a watcher of another node, on its way there.
+pub struct Relay {
+    /// The watcher's number here.
+    pub watcher: u64
+    pub peer: ig.cluster.Endpoint
+    /// The watching node's number for the watch.
+    pub watch: u64
+    priv waiting: std.VecDeque<ig.cluster.Screened>
+    priv bytes: u64 = 0
+    /// The newest state not sent yet.
+    priv state: Option<Outgoing> = .None
+    /// Against the state of the last call answered: calls go one at a time, and one that fails is the last.
+    priv encoder: ig.protocol.StateEncoder
+    /// Whether a call is not answered yet, when the last was made, and whether there will be no more.
+    is_busy: bool = false
+    priv said: u64
+    is_ending: bool = false
+}
+
+pub fn Relay.new(watcher: u64, peer: ig.cluster.Endpoint, watch: u64, now: u64) -> Relay {
+    Relay {
+        watcher, peer, watch, waiting: std.VecDeque.new(), encoder: ig.protocol.StateEncoder.new(.Sent), said: now,
+    }
+}
+
+priv fn node_weight(n: ig.protocol.ContentNode) -> u64 { n.bytes.raw.len() + n.children.list.len() * 16 + NODE_COST }
+
+/// `nodes` in order, in batches of at most `most` bytes each (one larger goes alone).
+priv fn batches(move nodes: Vec<ig.protocol.ContentNode>, most: u64) -> Vec<Vec<ig.protocol.ContentNode>> {
+    let out: Vec<Vec<ig.protocol.ContentNode>> = []
+    let (batch, size): (Vec<ig.protocol.ContentNode>, u64) = ([], 0)
+    for node in move nodes {
+        let one = node_weight(node)
+        if batch.len() > 0 && size + one > most {
+            out.push(std.mem.take(mut batch))
+            size = 0
+        }
+        size += one
+        batch.push(node)
+    }
+    if batch.len() > 0 { out.push(batch) }
+    out
+}
+
+priv fn weight(item: ig.cluster.Screened) -> u64 {
+    match item {
+        .Content(nodes) => {
+            let sum: u64 = 0
+            for n in nodes { sum += node_weight(n) }
+            sum
+        },
+        .Signals(signals) => signals.raw.len(),
+        .State(state) => state.raw.len(),
+        .Message(_) | .Over(_) => 0,
+    }
+}
+
+priv fn Relay.push(mut r: Relay, move item: ig.cluster.Screened) {
+    r.bytes += weight(item)
+    r.waiting.push_back(item)
+}
+
+/// Something from the screening. The storage of a state it replaces, to be used again.
+pub fn Relay.take(mut r: Relay, move what: Airing) -> Option<Outgoing> {
+    match move what {
+        .Say(message) => r.push(.Message(message)),
+        .Nodes(nodes) => for batch in move batches(nodes, MAX_RELAY_BYTES) { r.push(.Content(batch)) },
+        .State(state) => {
+            if state.signals.len() > 0 { r.push(.Signals(ig.protocol.Bytes { raw: std.mem.take(mut state.signals) })) }
+            return std.mem.replace(mut r.state, .Some(state))
+        },
+        // For a client's connection.
+        .Messages(_) => {},
+    }
+    .None
+}
+
+/// Whether more waits than may.
+pub fn Relay.is_full(r: Relay) -> bool { r.bytes > MAX_RELAY_WAITING }
+
+/// Its screening let the watcher go: the last its node hears is `why`.
+pub fn Relay.end(mut r: Relay, why: str) {
+    r.push(.Over(why.clone()))
+    r.is_ending = true
+}
+
+/// Whether everything was said that will be.
+pub fn Relay.is_done(r: Relay) -> bool { r.is_ending && r.waiting.is_empty() && !r.is_busy }
+
+/// When it has something to say at the latest, unless something comes: nothing while a call is not answered.
+pub fn Relay.next_due(r: Relay) -> Option<u64> { if r.is_busy { .None } else { .Some(r.said + KEEPALIVE) } }
+
+/// The next call, if it is time for one; the storage of the state in it is left in `spare`.
+pub fn Relay.next(mut r: Relay, now: u64, mut spare: Option<Outgoing>) -> Option<ig.cluster.PeerRequest> {
+    if r.is_busy || r.waiting.is_empty() && r.state is .None && now < r.said + KEEPALIVE { return .None }
+    let (items, size): (Vec<ig.cluster.Screened>, u64) = ([], 0)
+    while r.waiting.front() is .Some(first) {
+        let one = weight(first)
+        // The word that ends it comes after the last state.
+        if first is .Over(_) && r.state is .Some(_) || items.len() > 0 && size + one > MAX_RELAY_BYTES { break }
+        size += one
+        if r.waiting.pop_front() is .Some(item) { items.push(item) }
+    }
+    r.bytes -= size
+    let is_last = match r.waiting.front() { .Some(first) => first is .Over(_), .None => true }
+    if is_last && std.mem.take(mut r.state) is .Some(state) {
+        let frame: Vec<u8> = []
+        r.encoder.encode_cut(mut state.cut, state.head, [], mut frame)
+        items.push(.State(ig.protocol.Bytes { raw: frame }))
+        spare = .Some(state)
+    }
+    r.is_busy = true
+    r.said = now
+    .Some(.Screened { watch: r.watch, items })
+}
+
+/// Its last call was answered.
+pub fn Relay.answered(mut r: Relay) { r.is_busy = false }
+
+// ---- on the watching node ----
+
+/// A watch of one of this node's sessions on another node.
+pub struct Sink {
+    /// The watch's number here.
+    pub watch: u64
+    pub session: u64
+    pub peer: ig.cluster.Endpoint
+    priv is_started: bool = false
+    /// What came before its client was told it started, in order, but for the newest state.
+    priv early: Vec<Airing> = []
+    priv newest: Option<Outgoing> = .None
+    /// The signals since the state before.
+    priv signals: Vec<u8> = []
+    priv decoder: ig.protocol.StateDecoder
+    /// When its node was last heard; none before it said that the screening runs.
+    priv heard: Option<u64> = .None
+}
+
+pub fn Sink.new(watch: u64, session: u64, peer: ig.cluster.Endpoint) -> Sink {
+    Sink { watch, session, peer, decoder: std.Default.default() }
+}
+
+/// Its node says the screening runs.
+pub fn Sink.runs(mut s: Sink, now: u64) { s.heard = .Some(now) }
+
+/// Whether its node said nothing for too long.
+pub fn Sink.is_silent(s: Sink, now: u64) -> bool { s.heard is .Some(at) && now >= at + SILENCE }
+
+/// Its client was told the screening started: what came before goes to it.
+pub fn Sink.start(mut s: Sink) -> Vec<Airing> {
+    s.is_started = true
+    let out = std.mem.take(mut s.early)
+    if std.mem.take(mut s.newest) is .Some(state) { out.push(.State(state)) }
+    out
+}
+
+/// What the hosting node relayed, for the client; or why the watch is over.
+pub fn Sink.take(mut s: Sink, move items: Vec<ig.cluster.Screened>, now: u64, mut out: Vec<Airing>) -> Option<str> {
+    if s.heard is .Some(_) { s.heard = .Some(now) }
+    for item in move items { if s.put(item, now, mut out) is .Some(why) { return .Some(why) } }
+    .None
+}
+
+priv fn Sink.put(mut s: Sink, move item: ig.cluster.Screened, now: u64, mut out: Vec<Airing>) -> Option<str> {
+    let what: Airing = match move item {
+        .Content(nodes) => match (try repack(nodes)) {
+            .Ok(messages) => .Messages(messages),
+            .Err(bad) => return .Some("The screening sent content that does not read (${bad.why})"),
+        },
+        .Signals(signals) => {
+            s.signals.push_bytes(signals.raw)
+            return if s.signals.len() > ig.protocol.MAX_SNAPSHOT_BYTES { .Some("The screening sent too many signals") } else { .None }
+        },
+        // Every one is taken apart, one another replaces before it is shown too: the next is told against it.
+        .State(frame) => match (try s.expand(frame, now)) {
+            .Ok(state) => .State(state),
+            .Err(bad) => return .Some("The screening sent an invalid state (${bad.why})"),
+        },
+        .Message(message) => .Say(message),
+        .Over(why) => return .Some(why),
+    }
+    if s.is_started {
+        out.push(what)
+        return .None
+    }
+    match move what {
+        .State(state) => {
+            let before = std.mem.replace(mut s.newest, .None)
+            if before is .Some(older) { older_first(older, mut state) }
+            s.newest = .Some(state)
+        },
+        other => s.early.push(other),
+    }
+    if s.early.len() > EARLY_ITEMS { .Some("The screening could not start in time") } else { .None }
+}
+
+/// The signals of `older`, which goes unsent, before those of `state`.
+priv fn older_first(older: Outgoing, mut state: Outgoing) {
+    if older.signals.len() == 0 { return }
+    let all = older.signals.clone()
+    all.push_bytes(state.signals)
+    state.signals = all
+}
+
+priv fn Sink.expand(mut s: Sink, frame: ig.protocol.Bytes, now: u64) -> Outgoing fails { ig.protocol.DecodeError } {
+    let message = ig.protocol.decode<ig.protocol.ServerMsg>(frame.raw)?
+    if !(message is .Update(_)) { fail ig.protocol.DecodeError { why: "expected a screening state update" } }
+    let nodes = ig.kernel.Nodes.new()
+    let .State(state) = s.decoder.decode(message, mut nodes)? else {
+        fail ig.protocol.DecodeError { why: "expected a screening state" }
+    }
+    let ig.protocol.StateMsg { ack, asked, queued, buffered_ms, snapshot, .. } = move state
+    Outgoing {
+        cut: ig.protocol.Cut.new(snapshot), head: ig.protocol.Head { ack, asked, queued, buffered_ms },
+        signals: std.mem.take(mut s.signals), started: now, handed: now,
+    }
+}
+
+/// Another node's content as messages for a client, each node what its name says.
+priv fn repack(move nodes: Vec<ig.protocol.ContentNode>) -> Vec<Vec<u8>> fails { ig.protocol.DecodeError } {
+    for node in nodes { let _ = node.node()? }
+    let messages: Vec<Vec<u8>> = []
+    for batch in move batches(nodes, ig.protocol.MAX_CONTENT_MESSAGE) {
+        messages.push(ig.protocol.encode(ig.protocol.ServerMsg.Content(batch)))
+    }
+    messages
+}

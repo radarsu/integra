@@ -1,0 +1,161 @@
+/// Insets: small pictures of their own a renderer draws besides its own, on its device and with the models uploaded to
+/// it: a figure standing on a sheet of a page, a face in a list. The page shows through where nothing is drawn.
+///
+/// What a picture keeps from one of its frames to the next is its own: an inset has its targets, its light with one
+/// small shadow map, its effects' targets, and empty sets of what only a world has (static meshes, box sets, decals).
+/// They change places with the renderer's while the inset is drawn or read ([[Renderer.exchange]]), so nothing of the
+/// one shows in the other. It is drawn at [[inset_settings]], before the renderer's own frame or after it.
+namespace ig.render
+
+pub struct Inset {
+    priv output: Output
+    size: Size
+    priv targets: Targets
+    priv light: Light
+    priv overlays: InsetOverlays
+    priv statics: StaticMeshes
+    priv box_sets: BoxSets
+    priv profiler: Profiler
+    priv looks: Looks = Looks {}
+    priv settings: Settings
+    priv switches: Switches
+    priv group: Option<ig.gpu.BindGroup> = .None
+    priv entries: Vec<ig.gpu.BindEntry> = []
+    priv kept: KeptScene = KeptScene {}
+    priv submitted: u64 = 0
+    priv transparent: bool = true
+    priv hold: bool = true
+    /// The settings and pipelines its targets were made for; none once its size changed.
+    priv made_for: Option<(Settings, Want)> = .None
+    /// The renderer it belongs to.
+    priv made: u64
+}
+
+/// An inset on a surface of its own (a page's canvas), `size` physical pixels large, blended over what is behind it.
+pub fn Renderer.inset(mut r: Renderer, source: ig.gpu.SurfaceSource, size: Size) -> Inset
+    needs { ig.gpu.Driver } fails { ig.gpu.Refused } {
+    let surface = r.core.gpu.create_surface(source)
+    let format = r.core.format
+    let unfit = unfit_for_inset(r.core.gpu.surface_formats(surface), r.core.gpu.surface_transparent(surface), format)
+    if unfit is .Some(message) {
+        r.core.gpu.release_surface(surface)
+        fail ig.gpu.Refused { message }
+    }
+    let fit = size.within(r.core.max_dimension)
+    let desc = ig.gpu.SurfaceDesc { width: fit.width, height: fit.height, format, usage: DRAWN, alpha: .Premultiplied }
+    r.make_inset(.Surface { surface, desc }, fit)
+}
+
+/// Why an inset cannot be on a surface that has `formats` and can be `transparent` or not, in a renderer of `format`.
+priv fn unfit_for_inset(
+    formats: [ig.gpu.TextureFormat], transparent: bool, format: ig.gpu.TextureFormat,
+) -> Option<str> {
+    if !formats.any(|shown| shown == format) { return .Some("an inset cannot be drawn in the renderer's own format on this surface") }
+    if !transparent { return .Some("the surface cannot be composited with transparency") }
+    .None
+}
+
+/// An inset in an image, which [[Renderer.read_inset]] reads: RGBA, sRGB, premultiplied.
+pub fn Renderer.inset_image(mut r: Renderer, size: Size) -> Inset {
+    let fit = size.within(r.core.max_dimension)
+    let image = output_image(mut r.core, fit)
+    r.make_inset(.Image(image), fit)
+}
+
+priv fn Renderer.make_inset(mut r: Renderer, output: Output, size: Size) -> Inset {
+    let settings = inset_settings(r.core.settings)
+    let switches = inset_switches(r.core.switches)
+    let (theirs, turned) = (r.core.settings, r.core.switches)
+    r.core.settings = settings
+    r.core.switches = switches
+    let targets = Targets.new(mut r.core, r.uniforms, size)
+    let inset = Inset {
+        output, size, light: Light.new(mut r.core), overlays: InsetOverlays.new(mut r.core, r.uniforms, targets)
+        statics: StaticMeshes.new(mut r.core), box_sets: BoxSets {}, profiler: Profiler.new(mut r.core, false)
+        targets, settings, switches, made: r.made
+    }
+    r.core.settings = theirs
+    r.core.switches = turned
+    // (Its light and its surface are laid out as its first frame finds nothing made for it.)
+    inset
+}
+
+/// The renderer's own and the inset's change places: before the inset is drawn or read, and after.
+fn Renderer.exchange(mut r: Renderer, mut own: Inset) {
+    std.mem.swap(mut r.output, mut own.output)
+    std.mem.swap(mut r.size, mut own.size)
+    std.mem.swap(mut r.targets, mut own.targets)
+    std.mem.swap(mut r.light, mut own.light)
+    // The airs worked out are the same for both.
+    std.mem.swap(mut r.light.models, mut own.light.models)
+    r.overlays.exchange(mut own.overlays)
+    std.mem.swap(mut r.meshes.statics, mut own.statics)
+    std.mem.swap(mut r.meshes.shapes.sets, mut own.box_sets)
+    std.mem.swap(mut r.profiler, mut own.profiler)
+    std.mem.swap(mut r.looks, mut own.looks)
+    std.mem.swap(mut r.core.settings, mut own.settings)
+    std.mem.swap(mut r.core.switches, mut own.switches)
+    std.mem.swap(mut r.group, mut own.group)
+    std.mem.swap(mut r.entries, mut own.entries)
+    std.mem.swap(mut r.kept, mut own.kept)
+    std.mem.swap(mut r.submitted, mut own.submitted)
+    std.mem.swap(mut r.transparent, mut own.transparent)
+    std.mem.swap(mut r.hold, mut own.hold)
+}
+
+/// `inset` is `size` physical pixels large from now on.
+pub fn Renderer.resize_inset(mut r: Renderer, mut inset: Inset, size: Size) {
+    let fit = size.within(r.core.max_dimension)
+    if fit == inset.size || inset.made != r.made { return }
+    inset.size = fit
+    if inset.output is .Image(old) {
+        r.core.gpu.destroy_texture(old.texture)
+        inset.output = .Image(output_image(mut r.core, fit))
+    }
+    inset.made_for = .None
+}
+
+/// Draws `frame` as `inset`'s picture.
+pub fn Renderer.render_inset(mut r: Renderer, mut inset: Inset, frame: Frame)
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    if inset.made != r.made { fail RenderFault.WrongTarget }
+    let settings = inset_settings(r.core.settings)
+    let switches = inset_switches(r.core.switches)
+    let want = r.core.pipelines.want()
+    r.exchange(mut inset)
+    defer r.exchange(mut inset)
+    if inset.made_for != .Some((settings, want)) {
+        inset.made_for = .Some((settings, want))
+        r.core.settings = settings
+        r.core.switches = switches
+        r.configure()
+        r.remake()
+    }
+    r.render(frame)?
+}
+
+/// What `inset`'s image holds: RGBA, sRGB, premultiplied, row by row from the top.
+pub fn Renderer.read_inset(mut r: Renderer, mut inset: Inset) -> Vec<u8>
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    if inset.made != r.made { fail RenderFault.WrongTarget }
+    r.exchange(mut inset)
+    defer r.exchange(mut inset)
+    r.read_image()?
+}
+
+/// Lets go of `inset` and all it holds on the GPU.
+pub fn Renderer.release_inset(mut r: Renderer, move inset: Inset) {
+    if inset.made != r.made { return }
+    let Inset { output, targets, light, overlays, statics, group, .. } = move inset
+    let walk = MemoryWalk.new()
+    targets.held.walk(mut walk, r.core.gpu, .Targets)
+    light.walk(mut walk, r.core.gpu)
+    statics.culling.walk(mut walk, r.core.gpu)
+    walk.let_go(mut r.core)
+    overlays.release(mut r.core)
+    for made in [group, statics.culling.shared] { if made is .Some(group) { r.core.gpu.release(group) } }
+    match output {
+        .Image(image) => r.core.gpu.destroy_texture(image.texture)
+        .Surface { surface, .. } => r.core.gpu.release_surface(surface)
+    }
+}

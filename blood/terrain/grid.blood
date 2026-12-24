@@ -1,0 +1,299 @@
+/// Regular grids over the map, and the heightfield: how a height is read between samples.
+///
+/// The map is centred on the world origin, X and Z horizontal, Y up, metres. Sample `(i, j)` sits at
+/// `origin + (i, j) · cell`. Between samples a heightfield is **two triangles per cell**, split along
+/// the `(i, j)`–`(i+1, j+1)` diagonal, exactly as its mesh draws it, so what a body stands on is what a
+/// player sees.
+namespace ig.terrain
+
+/// Values on the sample points of a map, row by row (`index = j · nx + i`).
+@derive(Eq, Show, std.Json)
+pub struct Grid<T> {
+    pub nx: u64
+    pub nz: u64
+    pub data: Vec<T>
+}
+
+pub fn Grid.filled<T: std.Copy>(nx: u64, nz: u64, value: T) -> Grid<T> {
+    Grid { nx, nz, data: Vec.filled(nx * nz, value.clone()) }
+}
+
+@inline pub fn Grid.index<T>(g: Grid<T>, i: u64, j: u64) -> u64 { ig.math.cell_of(i, j, g.nx) }
+@inline pub fn Grid.get<T: std.Copy>(g: Grid<T>, i: u64, j: u64) -> T { g.data[ig.math.cell_of(i, j, g.nx)] }
+@inline pub fn Grid.set<T: std.Copy>(mut g: Grid<T>, i: u64, j: u64, value: T) { g.data[ig.math.cell_of(i, j, g.nx)] = value }
+/// `(i, j)` of a flat index.
+@inline pub fn Grid.coords<T>(g: Grid<T>, index: u64) -> (u64, u64) { (index % g.nx, index / g.nx) }
+@inline pub fn Grid.len<T>(g: Grid<T>) -> u64 { g.data.len() }
+
+/// Every `step`-th sample each way: enough of them to cover the grid, the last row and column past its edge
+/// where `step` does not divide it (their values carried on from the edge).
+pub fn Grid.every<T: std.Copy>(g: Grid<T>, step: u64) -> Grid<T> {
+    let nx = (g.nx + step - 2) / step + 1
+    let nz = (g.nz + step - 2) / step + 1
+    let data: Vec<T> = Vec.with_capacity(nx * nz)
+    for j in 0..nz {
+        let row = std.num.min(j * step, g.nz - 1) * g.nx
+        for i in 0..nx { data.push(g.data[row + std.num.min(i * step, g.nx - 1)].clone()) }
+    }
+    Grid { nx, nz, data }
+}
+
+/// A step to a neighbouring sample, and its length in cells.
+@derive(Copy)
+priv struct Step { di: i32, dj: i32, length: f32 }
+
+/// The steps to the four samples sharing an edge with one, then to the four at its corners.
+priv const STEPS: [Step; 8] = [
+    Step { di: -1, dj: 0, length: 1.0 }, Step { di: 1, dj: 0, length: 1.0 },
+    Step { di: 0, dj: -1, length: 1.0 }, Step { di: 0, dj: 1, length: 1.0 },
+    Step { di: -1, dj: -1, length: SQRT_2 }, Step { di: 1, dj: -1, length: SQRT_2 },
+    Step { di: -1, dj: 1, length: SQRT_2 }, Step { di: 1, dj: 1, length: SQRT_2 },
+]
+
+/// Visit the samples of the first `count` [[STEPS]] from one that lie on an `nx` by `nz` grid, with
+/// their distance in cells.
+@inline
+priv fn visit_steps(nx: u64, nz: u64, index: u64, count: u64, visit: (u64, f32) -> ()) {
+    let wide = nx.to_i32()
+    let deep = nz.to_i32()
+    let i = index.to_i32() % wide
+    let j = index.to_i32() / wide
+    for k in 0..count {
+        let s = STEPS[k]
+        let a = i + s.di
+        let b = j + s.dj
+        if a >= 0 && b >= 0 && a < wide && b < deep { visit((b * wide + a).to_u64(), s.length) }
+    }
+}
+
+/// The up to four samples sharing an edge with one: -X, +X, -Z, +Z.
+@inline
+pub fn Grid.around4<T>(g: Grid<T>, index: u64, visit: u64 -> ()) {
+    visit_steps(g.nx, g.nz, index, 4, { near, _length => visit(near) })
+}
+
+/// The up to eight samples round one, with their distance in cells (1 or √2): its sides', as
+/// [[Grid.around4]], then its corners'.
+@inline
+pub fn Grid.around8<T>(g: Grid<T>, index: u64, visit: (u64, f32) -> ()) {
+    visit_steps(g.nx, g.nz, index, 8, { near, length => visit(near, length) })
+}
+
+/// Where a grid lies in the world.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Frame {
+    /// World `(x, z)` of sample `(0, 0)`.
+    pub origin: ig.math.Vec2
+    /// Metres between samples.
+    pub cell: f32
+    pub nx: u64
+    pub nz: u64
+}
+
+/// A cell of a frame, by its sample of least `x` and `z`, and a point's place in it, each 0..1.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub i: u64, pub j: u64, pub fx: f32, pub fz: f32 }
+
+/// A grid of `size` metres centred on the origin, `cell` metres between samples.
+pub fn Frame.centred(size: ig.math.Vec2, cell: f32) -> Frame {
+    let nx = (size.x / cell).round().to_u64() + 1
+    let nz = (size.y / cell).round().to_u64() + 1
+    let origin = ig.math.vec2(-((nx - 1).to_f32() * cell) * 0.5, -((nz - 1).to_f32() * cell) * 0.5)
+    Frame { origin, cell, nx, nz }
+}
+
+/// World `(x, z)` of a sample.
+@inline
+pub fn Frame.position(f: Frame, i: u64, j: u64) -> ig.math.Vec2 {
+    ig.math.vec2(f.origin.x + i.to_i32().to_f32() * f.cell, f.origin.y + j.to_i32().to_f32() * f.cell)
+}
+
+/// Continuous grid coordinates of a world point (not clamped).
+///
+/// The barrier keeps the two divisions apart: joined into one of a vector, marches and what is grown over a land took up
+/// to twice as long.
+@inline(always)
+pub fn Frame.to_grid(f: Frame, x: f32, z: f32) -> (f32, f32) {
+    ((x - f.origin.x) / f.cell, std.f32.black_box(z - f.origin.y) / f.cell)
+}
+
+/// `v` rounded down as a sample index no higher than `last` (under 1, or not a number, is sample 0).
+@inline priv fn sample_index(v: f32, last: u64) -> u64 { if v >= 1.0 { std.num.min(v.to_i32().to_u64(), last) } else { 0 } }
+
+/// The nearest sample to a world point, clamped to the grid.
+@inline
+pub fn Frame.nearest(f: Frame, x: f32, z: f32) -> (u64, u64) {
+    let (gx, gz) = f.to_grid(x, z)
+    (sample_index(gx + 0.5, f.nx - 1), sample_index(gz + 0.5, f.nz - 1))
+}
+
+/// World `(x, z)` of the last sample: with `origin`, the rectangle the grid covers.
+pub fn Frame.far(f: Frame) -> ig.math.Vec2 { f.position(f.nx - 1, f.nz - 1) }
+
+pub fn Frame.contains(f: Frame, x: f32, z: f32) -> bool {
+    let far = f.far()
+    x >= f.origin.x && x <= far.x && z >= f.origin.y && z <= far.y
+}
+
+/// A grid of `value` at every sample of the frame.
+pub fn Frame.grid<T: std.Copy>(f: Frame, value: T) -> Grid<T> { Grid.filled(f.nx, f.nz, value) }
+
+/// Visit the samples nearest the square `reach` metres round a point, and all between, row by row, each
+/// with its place in the world.
+@inline
+pub fn Frame.each_near(f: Frame, centre: ig.math.Vec2, reach: f32, visit: (u64, u64, ig.math.Vec2) -> ()) {
+    let (i0, j0) = f.nearest(centre.x - reach, centre.y - reach)
+    let (i1, j1) = f.nearest(centre.x + reach, centre.y + reach)
+    for j in j0..=j1 {
+        for i in i0..=i1 { visit(i, j, f.position(i, j)) }
+    }
+}
+
+/// The cell containing a world point (clamped), and the position inside it. Indices pass through `i32`, which a
+/// processor makes a float of, and one of a float, at once: 64 bits without a sign take it a dozen instructions.
+@inline(always)
+pub fn Frame.cell_at(f: Frame, x: f32, z: f32) -> Spot {
+    let (ux, uz) = f.to_grid(x, z)
+    let gx = clamp(ux, 0.0, (f.nx - 1).to_i32().to_f32())
+    let gz = clamp(uz, 0.0, (f.nz - 1).to_i32().to_f32())
+    let i = std.num.min(gx.to_i32(), (f.nx - 2).to_i32())
+    let j = std.num.min(gz.to_i32(), (f.nz - 2).to_i32())
+    Spot { i: i.to_u64(), j: j.to_u64(), fx: gx - i.to_f32(), fz: gz - j.to_f32() }
+}
+
+/// Heights in metres on a [[Frame]].
+@derive(Eq, Show, std.Json)
+pub struct Heightfield {
+    pub frame: Frame
+    pub heights: Grid<f32>
+}
+
+pub fn Heightfield.flat(frame: Frame, height: f32) -> Heightfield {
+    Heightfield { frame, heights: Grid.filled(frame.nx, frame.nz, height) }
+}
+
+/// The height at a world point, on the mesh's triangles (clamped to the map's edge).
+@inline pub fn Heightfield.height_at(g: Heightfield, x: f32, z: f32) -> f32 { g.height_in(g.frame.cell_at(x, z)) }
+
+/// [[Heightfield.height_at]] of a point whose cell is known ([[Frame.cell_at]]).
+@inline(always)
+pub fn Heightfield.height_in(g: Heightfield, at: Spot) -> f32 {
+    let row = ig.math.cell_of(at.i, at.j, g.heights.nx)
+    let next = row + g.heights.nx
+    let h00 = g.heights.data[row]
+    let h11 = g.heights.data[next + 1]
+    if at.fx >= at.fz || ig.math.fault("terrain.height_ignores_upper_triangle") {
+        let h10 = g.heights.data[row + 1]
+        h00 + at.fx * (h10 - h00) + at.fz * (h11 - h10)
+    } else {
+        let h01 = g.heights.data[next]
+        h00 + at.fz * (h01 - h00) + at.fx * (h11 - h01)
+    }
+}
+
+/// `(∂h/∂x, ∂h/∂z)` at a sample (central differences, one-sided at the border).
+@inline pub fn Heightfield.gradient(g: Heightfield, i: u64, j: u64) -> ig.math.Vec2 { g.gradient_over(i, j, 1) }
+
+/// [[Heightfield.gradient]] over `reach` samples each way: the slope at that scale, not of every bump.
+@inline
+pub fn Heightfield.gradient_over(g: Heightfield, i: u64, j: u64, reach: u64) -> ig.math.Vec2 {
+    let h = g.heights
+    let i0 = if i > reach { i - reach } else { 0 }
+    let i1 = std.num.min(i + reach, h.nx - 1)
+    let j0 = if j > reach { j - reach } else { 0 }
+    let j1 = std.num.min(j + reach, h.nz - 1)
+    ig.math.vec2(
+        (h.get(i1, j) - h.get(i0, j)) / ((i1 - i0).to_f32() * g.frame.cell),
+        (h.get(i, j1) - h.get(i, j0)) / ((j1 - j0).to_f32() * g.frame.cell),
+    )
+}
+
+/// The slope at a sample as rise over run: 0 flat, 1 at 45°.
+@inline pub fn Heightfield.slope(g: Heightfield, i: u64, j: u64) -> f32 { g.gradient(i, j).length() }
+
+/// [[Heightfield.slope]] at every sample.
+pub fn Heightfield.slopes(g: Heightfield) -> Grid<f32> {
+    let slopes: Vec<f32> = Vec.with_capacity(g.heights.len())
+    for j in 0..g.frame.nz {
+        for i in 0..g.frame.nx { slopes.push(g.slope(i, j)) }
+    }
+    Grid { nx: g.frame.nx, nz: g.frame.nz, data: slopes }
+}
+
+/// The unit surface normal at a sample.
+pub fn Heightfield.normal(g: Heightfield, i: u64, j: u64) -> ig.math.Vec3 {
+    let d = g.gradient(i, j)
+    ig.math.vec3(-d.x, 1.0, -d.y).normalize_or_zero()
+}
+
+/// The lowest and highest sample.
+pub fn Heightfield.range(g: Heightfield) -> Range { span_of(g.heights.data) }
+
+/// What a ray that starts under a surface meets ([[march]]): every ray along the ground says which it
+/// wants.
+@derive(Copy, Eq, Show)
+pub enum Start {
+    /// The surface it starts under, at once (`Some(0)`): whether a way from there is open (a body
+    /// buried in the ground sees out of it nowhere; a camera in it is in the ground).
+    Meets
+    /// Nothing (`None`): it passes out of what it starts in (a blade drawn out of the ground).
+    Passes
+}
+
+/// Where the ray `origin + t·dir` first goes into a surface, as `t`, within `max_t`; `None` if it does
+/// not, and what `start` says if it starts under it. `above(p)` is how far the point `p` of the ray is
+/// above the surface, negative under it: for a heightfield, `p.y` less the height under `p` (or, where
+/// ground overhangs, the floor under `p` itself); for a solid that is there or not, any positive value
+/// outside it and any negative one in it. Marches along the ray in steps of `step(p)` metres (positive)
+/// from each point `p` it reaches (finer where the surface changes faster), then bisects the crossing.
+/// The one march along the ground: what a heightfield, the ground through its matter and a camera ask.
+@inline
+pub fn march(
+    origin: ig.math.Vec3, dir: ig.math.Vec3, max_t: f32, step: ig.math.Vec3 -> f32, start: Start,
+    above: ig.math.Vec3 -> f32,
+) -> Option<f32> {
+    let length = dir.length()
+    // `above` is asked in one place (so that it is compiled into the loop): at the start, at the end of each step from
+    // `over` on, and, once one ends under the surface, halfway between its ends as often as [[crossing]] does.
+    let (t, over, under): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let (begun, halvings): (bool, u32) = (false, 0)
+    loop {
+        let height = above(origin.add_scaled(dir, t))
+        if halvings > 0 {
+            if height > 0.0 { over = t } else { under = t }
+            halvings -= 1
+            if halvings == 0 { return .Some(under) }
+        } else if begun && height <= 0.0 {
+            under = t
+            halvings = HALVINGS
+        } else {
+            if !begun {
+                if height < 0.0 { return if start == .Meets { .Some(0.0) } else { .None } }
+                if length == 0.0 || max_t <= 0.0 { return .None }
+                begun = true
+            } else if t >= max_t {
+                return .None
+            }
+            over = t
+            t = min(t + step(origin.add_scaled(dir, t)) / length, max_t)
+            continue
+        }
+        t = (over + under) * 0.5
+    }
+}
+
+priv const HALVINGS: u32 = 20
+
+/// Where between `lo`, over a surface, and `hi`, on or under it, a ray crosses it: bisected to a
+/// millionth of the step between them, from the side under it. `above(t)` is how far over the surface
+/// the ray is at `t`.
+@inline
+pub fn crossing(lo: f32, hi: f32, above: f32 -> f32) -> f32 {
+    let over = lo
+    let under = hi
+    for _ in 0..HALVINGS {
+        let mid = (over + under) * 0.5
+        if above(mid) > 0.0 { over = mid } else { under = mid }
+    }
+    under
+}

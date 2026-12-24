@@ -1,0 +1,986 @@
+/// Locomotion from motion-captured clips: idle, walk, run, sprint, jump, fall and land, driven by
+/// nothing but how the character moves ([[Motion]]), tuned by a game's [[GaitStyle]].
+///
+/// - **Cycles** (walk, jog, run, ...) are blended by ground speed and kept in step: they share one
+///   normalised gait phase (0: left foot strikes, 0.5: right foot strikes), each clip warped so
+///   its own strikes land there. The phase advances with distance covered, so planted feet do
+///   not slide: cadence = speed / stride. Beyond the fastest cycle's natural speed, strides
+///   lengthen (feet reach further, by IK) up to the style's `max_stride`, cadence takes the rest.
+///   The idle and the cycles cross-fade over a quarter of a second ([[IDLE_BLEND_RATE]]), and a
+///   cycle starts from the idle's own footing ([[START_PHASE]]: the left foot ahead, the right
+///   lifting first), so starting and stopping never pop. Coming to a stand, a foot planted well off
+///   the stance's mark ([[SETTLE_STEP]]) steps there, one foot at a time, instead of standing
+///   mid-stride where the stop left it; so does turning on the spot.
+/// - **Air**: leaving the ground with upward speed plays a jump (standing or running, by ground
+///   speed), the airborne part indexed by vertical speed (rising → apex → falling); walking off a
+///   ledge falls with the descending half. A jump pushes off first: the body already flies, so the
+///   figure is drawn below it, feet held on the ground they left, legs bending in a blink and then
+///   driving out, arms swept back, and it catches up with the body in an explosive leap along a
+///   body line tilted the way it faces; from there the jump clip carries it (authored key poses
+///   timed in jump progress give a stylised leap). Landing plays the clip's touchdown, as hard as
+///   the fall was, fading back into locomotion.
+/// - **Procedural layers**: the body tilts into its acceleration (forwards on a start, back into a
+///   skid on a stop, into the curve of a turn), on a spring so it follows through, pivoting about
+///   the feet. A cut (a hard change of velocity, or a fast spin) drops the hips into a crouch and
+///   bends the spine; driving out of it sweeps the arms back and quickens the steps; the chest and
+///   head lead a turn. The sprint sweeps the arms back and leans hard (all tuned in the
+///   style), breathing, a head/chest look-at, relaxed hands (the fingers curled, the thumb drawn
+///   in, under every clip) and two-bone foot IK onto the ground under each foot (soft near full
+///   stretch, so a straight knee never pops out), the hips lowered for a foot that must reach down
+///   (a slope, a kerb).
+/// - **Heading**: [[Heading]] turns the facing towards where the character heads with momentum (a
+///   damped spring on the yaw), so a reversal is one committed spin, not a dither at 180°.
+namespace ig.model.anim
+
+/// What the gait reads each frame.
+@derive(Copy, Eq, Show, Default)
+pub struct Motion {
+    /// Speed along the ground.
+    pub speed: f32 = 0.0
+    /// Ground velocity in the model's frame, m/s: x towards its left, y ahead (`speed` is its
+    /// length). Zero: straight ahead at `speed`. Sliding sideways or backwards (a skid, a
+    /// reversal) is read from it.
+    pub velocity: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// Upwards speed (negative: falling).
+    pub vertical_speed: f32 = 0.0
+    pub grounded: bool = false
+    /// How fast the facing turns, radians per second (positive: towards the left, +X).
+    pub turn_rate: f32 = 0.0
+    /// Height of the model's origin (its feet) where it is drawn, m (any datum: only changes
+    /// count): a jump's push-off holds the feet on the ground they left, however the figure has
+    /// been drawn since.
+    pub height: f32 = 0.0
+    /// Where to look relative to the facing: yaw (positive: left) and pitch (positive: up).
+    pub look: ig.math.Vec2 = ig.math.Vec2.ZERO
+}
+
+/// How much of each part of the body an action has taken over from the gait (0..1): what the
+/// procedural layers leave alone.
+@derive(Copy, Eq, Show, Default)
+pub struct Taken {
+    pub chest: f32 = 0.0
+    pub hips: f32 = 0.0
+    /// Left, then right.
+    pub arms: [f32; 2] = [0.0, 0.0]
+    pub legs: [f32; 2] = [0.0, 0.0]
+}
+
+/// The samples a gait blends in, kept from frame to frame so posing allocates nothing.
+@derive(Default)
+priv struct Buffers {
+    /// A clip sampled before it is blended in, a jump's two, and the pose being made.
+    scratch: Sample = Sample.new(0)
+    jump: Sample = Sample.new(0)
+    second: Sample = Sample.new(0)
+    posed: Sample = Sample.new(0)
+}
+
+/// A settling step under way: where the foot lifted from (model space, carried along like a lock) and
+/// how far through it is (0..1).
+@derive(Copy, Eq, Show)
+pub struct SettleStep { pub from: ig.math.Vec3, pub t: f32 }
+
+/// A character's locomotion state, advanced every frame.
+@derive(Default)
+pub struct Gait {
+    buffers: Buffers = Buffers {}
+    /// Gait cycle, 0..1 (0: left foot strikes, 0.5: right).
+    pub phase: f32 = START_PHASE
+    /// Smoothed ground speed.
+    pub speed: f32 = 0.0
+    /// The idle's share of the locomotion blend (1: standing), following the speed's over a
+    /// fraction of a second ([[IDLE_BLEND_RATE]]) so starting and stopping cross-fade rather than
+    /// snap; while it is all idle the cycle waits at [[START_PHASE]].
+    pub idle: f32 = 1.0
+    /// Ground velocity in the model's frame (as [[Motion]]'s, never zero for "ahead"),
+    /// and the turn rate, as last given.
+    pub velocity: ig.math.Vec2 = ig.math.Vec2.ZERO
+    pub spin: f32 = 0.0
+    /// Smoothed horizontal acceleration in the model's frame (x: left, y: ahead), m/s².
+    pub accel: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// The facing as integrated from the turn rate (any origin), and the velocity in that frame
+    /// and its smoothed rate of change: acceleration measured in a frame that does not turn.
+    pub heading: f32 = 0.0
+    pub world_velocity: ig.math.Vec2 = ig.math.Vec2.ZERO
+    pub world_accel: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// How hard the feet work the ground (|acceleration|, slowly smoothed), and the cut it puts
+    /// the body in (0..1: quick to drop, slow to rise).
+    pub strain: f32 = 0.0
+    pub brace: f32 = 0.0
+    /// Body tilt (bank, pitch) in radians, and how fast it changes: a spring towards the lean
+    /// the acceleration asks for.
+    pub bank: Damped = Damped {}
+    pub pitch: Damped = Damped {}
+    /// Seconds since creation: the idle's clock.
+    pub time: f32 = 0.0
+    /// 0 grounded … 1 airborne, smoothed.
+    pub air: f32 = 0.0
+    /// Seconds in the air so far (0 on the ground).
+    pub air_time: f32 = 0.0
+    /// Upward speed at take-off (0: walked off an edge), and ground speed then.
+    pub launch: f32 = 0.0
+    pub launch_ground_speed: f32 = 0.0
+    pub vertical_speed: f32 = 0.0
+    /// This time in the air is a jump with a push-off (the style's `jump_crouch`);
+    /// the height when last on the ground, how high above that the figure is (m), and how
+    /// high it was when the feet let go.
+    pub leap: bool = false
+    pub takeoff: f32 = 0.0
+    pub rise: f32 = 0.0
+    pub lift_rise: f32 = 0.0
+    /// Seconds since landing, and how hard it was (0..1.2).
+    pub landing: f32 = std.f32.MAX
+    pub land_strength: f32 = 0.0
+    /// Breathing clock, and how winded (0..1).
+    pub breath_phase: f32 = 0.0
+    pub exertion: f32 = 0.0
+    pub look: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// Per foot, the height of the ground under it relative to the model's origin, as the ground
+    /// given to the pose said (eased: a kerb is stepped onto, not jumped to).
+    pub floor: [f32; 2] = [0.0, 0.0]
+    /// How far the hips are lowered so a foot reaches ground lower than the origin (m, eased).
+    pub drop: f32 = 0.0
+    /// Per foot, where it is held while planted (model space), if it is.
+    pub locks: [Option<ig.math.Vec3>; 2] = [.None, .None]
+    /// Per foot, the gap between where a released lock held it and where the clip has it,
+    /// fading out so the foot does not pop.
+    pub release: [ig.math.Vec3; 2] = [ig.math.Vec3.ZERO; 2]
+    /// `time` when the locks were last carried along.
+    pub lock_clock: f32 = 0.0
+    /// Per foot, a settling step under way (see [[SETTLE_STEP]]).
+    pub steps: [Option<SettleStep>; 2] = [.None, .None]
+}
+
+/// Standing, a planted foot further than this (m) from where the stance puts it (where a stop
+/// left it mid-stride, or a turn on the spot) steps there rather than staying put or sliding.
+pub const SETTLE_STEP: f32 = 0.05
+/// Seconds a settling step takes.
+pub const SETTLE_SECONDS: f32 = 0.26
+/// The furthest the ground under a foot is taken to lie above or below the model's origin, in leg
+/// lengths: past it (the edge of a drop, a wall) the foot stays at that.
+pub const FLOOR_REACH: f32 = 0.3
+/// The furthest the hips are lowered for a foot to reach ground below the origin, in leg lengths.
+pub const DROP_MOST: f32 = 0.2
+/// How quickly the ground under a foot, and the hips lowered for it, follow (per second): a foot
+/// swung over a kerb rises onto it within a few hundredths of a second.
+const FLOOR_RATE: f32 = 25.0
+const DROP_RATE: f32 = 14.0
+
+/// How fast (1/s) the idle and the cycles cross-fade as the speed changes: about a quarter of a
+/// second, the time of a first step.
+pub const IDLE_BLEND_RATE: f32 = 9.0
+
+/// Where a cycle starts from the idle: just past the left foot's strike, the left foot ahead and
+/// the right behind about to lift, as the idle stands; the first step is the right foot's.
+pub const START_PHASE: f32 = 0.15
+
+/// Of the angle an arm is raised above where it rests, the clavicle's share: of every three
+/// degrees an arm rises one is the shoulder blade's, and about half of that shows at the clavicle.
+const RHYTHM_RAISE: f32 = 1.0 / 6.0
+/// Of the angle an arm reaches forward of where it rests (or is drawn back), the clavicle's share.
+const RHYTHM_REACH: f32 = 0.2
+/// The furthest a clavicle goes up, down, forward and back, radians (20, 1, 20 and 12 degrees):
+/// approached ever more slowly, never met with a jolt. Hardly any way down: a rig's rest pose
+/// has its shoulders as low as they are drawn, and arms hanging below it must not sink them.
+const RHYTHM_UP: f32 = 0.35
+const RHYTHM_DOWN: f32 = 0.02
+const RHYTHM_FORWARD: f32 = 0.35
+const RHYTHM_BACK: f32 = 0.21
+/// Two wrists nearer than this hold one thing, and the shoulders are left alone; further
+/// apart than the second they are free (metres on the character's own skeleton).
+const RHYTHM_GRIP: f32 = 0.14
+const RHYTHM_FREE: f32 = 0.22
+
+/// `x` held within `-low..high`, untouched near nothing.
+@inline
+priv fn held_within(x: f32, low: f32, high: f32) -> f32 {
+    if x >= 0.0 { high * (x / high).tanh() } else { low * (x / low).tanh() }
+}
+
+/// How far from level a direction with part `v` along an axis is, about the axis across it.
+@inline priv fn rise_of(v: f32) -> f32 { ig.math.asin(v.clamp(-1.0, 1.0)) }
+
+/// The shoulders going with the arms: each clavicle of `globals` (the canonical bones'
+/// model-space rotations) turned in the chest by a share of how far its upper arm is from where
+/// it rests on `rig`, whose own rest pose is where its shoulders are neutral. The upper arms and
+/// all below keep their model-space rotations. `amount` scales it (1: as a body's).
+priv fn shoulder_rhythm(rig: Humanoid, mut globals: [ig.model.Quat; 25], amount: f32) {
+    let apart = match (rig.span(globals, CHEST, HAND_L), rig.span(globals, CHEST, HAND_R)) {
+        (.Some(left), .Some(right)) => left.sub(right).length(),
+        _ => std.f32.MAX,
+    }
+    let free = ig.math.smoothstep(RHYTHM_GRIP, RHYTHM_FREE, apart) * amount
+    if free <= 0.0 { return }
+    let chest = globals[CHEST]
+    for (side, shoulder, upper, fore) in [(1.0f32, SHOULDER_L, UPPER_ARM_L, FOREARM_L), (-1.0f32, SHOULDER_R, UPPER_ARM_R, FOREARM_R)] {
+        let .Some(a) = rig.bones[upper] else { continue }
+        let .Some(b) = rig.bones[fore] else { continue }
+        let out = v3(side, 0.0, 0.0)
+        let rest = rig.rest[b].sub(rig.rest[a]).normalize_or(out)
+        let arm = chest.conjugate().rotate(globals[upper].rotate(out))
+        let raise = held_within((rise_of(arm.y) - rise_of(rest.y)) * RHYTHM_RAISE, RHYTHM_DOWN, RHYTHM_UP) * free
+        let reach = held_within((rise_of(arm.z) - rise_of(rest.z)) * RHYTHM_REACH, RHYTHM_BACK, RHYTHM_FORWARD) * free
+        // The left clavicle lies along +X: up is a turn about +Z, forward one about −Y.
+        let turn = turn_y(-side * reach).mul(turn_z(side * raise))
+        globals[shoulder] = chest.mul(turn).mul(chest.conjugate()).mul(globals[shoulder])
+    }
+}
+
+/// `q`, then what canonical bone `bone` did: turned in its parent's frame.
+@inline priv fn Sample.before(mut s: Sample, bone: u64, q: ig.model.Quat) { s.rotations[bone] = q.mul(s.rotations[bone]) }
+/// Canonical bone `bone` turned by `q` in its own frame.
+@inline priv fn Sample.within(mut s: Sample, bone: u64, q: ig.model.Quat) { s.rotations[bone] = s.rotations[bone].mul(q) }
+
+/// The share of the way a value following its target at `rate` per second closes in `dt`.
+@inline priv fn follow(dt: f32, rate: f32) -> f32 { ig.math.approach(dt, 1.0 / rate) }
+
+/// `v` (left, ahead) turned `yaw` radians about +Y (ahead towards the left).
+priv fn turned_by(v: ig.math.Vec2, yaw: f32) -> ig.math.Vec2 {
+    let (s, c) = ig.math.sin_cos(yaw)
+    ig.math.vec2(c * v.x + s * v.y, -s * v.x + c * v.y)
+}
+
+/// A value on a damped spring, and how fast it changes.
+@derive(Copy, Eq, Show, Default)
+pub struct Damped { pub value: f32 = 0.0, pub velocity: f32 = 0.0 }
+
+/// On by `dt` (natural frequency `rate` 1/s, damping ratio `damping`), in steps short enough to stay
+/// stable. `error` gives the distance still to go from a value and its velocity (for angles: the way
+/// round to turn).
+@inline
+priv fn Damped.advance(mut s: Damped, rate: f32, damping: f32, dt: f32, error: (f32, f32) -> f32) {
+    let steps = (dt * 240.0).ceil().max(1.0)
+    let h = dt / steps
+    for _ in 0..steps.to_u64() {
+        let pull = rate * rate * error(s.value, s.velocity) - 2.0 * damping * rate * s.velocity
+        s.velocity += pull * h
+        s.value += s.velocity * h
+    }
+}
+
+/// Which way a character faces, turned towards where it heads with momentum: a damped spring
+/// on the yaw. Turning from rest it winds up, and a reversal is one committed spin: once
+/// spinning, a target almost behind is reached by spinning on, not by dithering back.
+@derive(Copy, Eq, Show, Default)
+pub struct Heading {
+    /// Radians about +Y (0: facing +Z; positive turns towards +X), -π..π.
+    pub yaw: f32 = 0.0
+    /// How fast it turns, radians per second (what [[Motion]]'s `turn_rate` wants).
+    pub rate: f32 = 0.0
+}
+
+/// The fastest a heading spins, radians per second.
+pub const Heading.MAX_RATE: f32 = 30.0
+
+pub fn Heading.new(yaw: f32) -> Heading { Heading { yaw: ig.math.wrap_angle(yaw) } }
+
+/// Turn for `dt` seconds towards `target` (a yaw; none: come to rest where it is), as
+/// briskly as the style's `heading_rate` times `agility` (e.g. less in the air).
+pub fn Heading.update(mut h: Heading, dt: f32, target: Option<f32>, style: GaitStyle, agility: f32) {
+    let dt = dt.clamp(0.0, 0.1)
+    let rate = (style.heading_rate * agility).max(0.0)
+    if dt == 0.0 || rate == 0.0 { return }
+    let s = Damped { value: h.yaw, velocity: h.rate }
+    s.advance(rate, style.heading_damping.max(0.05), dt, { yaw, spin => match target {
+        .None => 0.0,
+        .Some(to) => {
+            let error = ig.math.wrap_angle(to - yaw)
+            // Nearly behind and already spinning the other way: spin on round.
+            if error.abs() > 0.8 * std.f32.PI && spin * error < 0.0 && spin.abs() > 2.0 {
+                error - std.f32.TAU * error.signum()
+            } else {
+                error
+            }
+        },
+    } })
+    h.rate = s.velocity.clamp(-Heading.MAX_RATE, Heading.MAX_RATE)
+    h.yaw = ig.math.wrap_angle(s.value)
+}
+
+/// Where a jump is: weights 0..1 of its stages.
+@derive(Copy, Eq, Show, Default)
+priv struct Leap {
+    /// How deep the legs are bent loading the push-off (of the style's `jump_crouch`).
+    bend: f32 = 0.0
+    /// The feet still push off the ground they left.
+    planted: bool = false
+    /// Where the figure is drawn relative to the body (m, ≤ 0): held down by the push-off, then
+    /// catching up.
+    lag: f32 = 0.0
+    /// Driving up off the ground, until the rise slows.
+    drive: f32 = 0.0
+    /// The feet have let go and the figure has caught up with the body.
+    flying: f32 = 0.0
+    /// Folded up about the apex, and reaching down for the landing.
+    tuck: f32 = 0.0
+    reach: f32 = 0.0
+}
+
+/// Seconds from leaving the ground until a jump's feet let go of it (the push-off).
+@inline priv fn GaitStyle.jump_lift(s: GaitStyle) -> f32 { s.jump_load.max(1e-3) + s.jump_push.max(1e-3) }
+
+/// Which clips play at a ground speed: up to two cycles by their weights, and the idle's.
+@derive(Copy, Eq, Show)
+priv struct Playing { cycles: [u64; 2] = [0, 0], weights: [f32; 2] = [0.0, 0.0], idle: f32 = 1.0 }
+
+priv fn Moveset.playing(m: Moveset, speed: f32) -> Playing {
+    let n = m.cycles.len()
+    if n == 0 { return Playing {} }
+    let idle = if m.idle is .Some(_) { 1.0 - ig.math.smoothstep(0.05, 0.5 * m.cycles[0].speed.max(0.1), speed) } else { 0.0 }
+    let moving = 1.0 - idle
+    let out = Playing { weights: [moving, 0.0], idle }
+    for i in 0..n - 1 {
+        let lo = m.cycles[i].speed
+        if speed > lo {
+            let t = ig.math.smoothstep(lo, m.cycles[i + 1].speed, speed)
+            out.cycles = [i, i + 1]
+            out.weights = [moving * (1.0 - t), moving * t]
+        }
+    }
+    out
+}
+
+/// Stride length (m) of the current cycle blend for a leg of `leg` metres, and the stride
+/// warp (≥ 1) at the current speed.
+priv fn Gait.stride(g: Gait, moveset: Moveset, playing: Playing, leg: f32) -> (f32, f32) {
+    let total = playing.weights[0] + playing.weights[1]
+    if total <= 0.0 { return (1.0, 1.0) }
+    let stride: f32 = 0.0
+    let natural: f32 = 0.0
+    for k in 0u64..2 {
+        let w = playing.weights[k]
+        stride += w / total * moveset.cycles[playing.cycles[k]].clip.stride() * leg
+        natural += w / total * moveset.cycles[playing.cycles[k]].clip.speed * leg
+    }
+    let over = (g.speed / natural.max(0.01)).max(1.0)
+    let warp = ig.math.powf(over, moveset.style.stride_share.clamp(0.0, 1.0)).clamp(1.0, moveset.style.max_stride.max(1.0))
+    // Driving hard: quicker, shorter steps.
+    let quick = 1.0 + moveset.style.drive_steps.max(0.0) * g.drive(moveset.style)
+    (stride.max(0.05), warp / quick)
+}
+
+/// How hard the body drives forward (0..1): its forward tilt into acceleration, relative to
+/// the most it tilts.
+pub fn Gait.drive(g: Gait, style: GaitStyle) -> f32 {
+    (g.pitch.value / style.lean_max.max(0.01)).clamp(0.0, 1.0) * (1.0 - g.air)
+}
+
+/// The body's tilt `s` followed towards `goal` for `dt`, on the style's spring.
+priv fn Damped.lean(mut s: Damped, goal: f32, style: GaitStyle, dt: f32) {
+    if style.lean_spring > 0.0 {
+        let most = 1.5 * style.lean_max.max(0.0)
+        s.advance(style.lean_spring, style.lean_damping.max(0.05), dt, { value, _ => goal - value })
+        s.value = s.value.clamp(-most, most)
+    } else {
+        s = Damped { value: goal }
+    }
+}
+
+/// Advance by `dt` seconds, for a character bound as `rig` (cadence depends on its legs).
+pub fn Gait.update(mut g: Gait, dt: f32, motion: Motion, rig: Humanoid, moveset: Moveset) {
+    let dt = dt.clamp(0.0, 0.1)
+    g.speed += (motion.speed - g.speed) * follow(dt, 10.0)
+    g.spin = motion.turn_rate
+    // Acceleration, measured where the ground does not turn (a curve accelerates sideways),
+    // then read in the model's frame.
+    g.velocity = if motion.velocity == ig.math.Vec2.ZERO { ig.math.vec2(0.0, motion.speed) } else { motion.velocity }
+    g.heading = ig.math.wrap_angle(g.heading + motion.turn_rate * dt)
+    let world = turned_by(g.velocity, g.heading)
+    if dt > 0.0 && g.time > 0.0 {
+        let raw = ig.math.vec2((world.x - g.world_velocity.x) / dt, (world.y - g.world_velocity.y) / dt)
+        g.world_accel = g.world_accel.add(raw.sub(g.world_accel).scale(follow(dt, 14.0)))
+        let strain = if motion.grounded { ig.math.hypot(raw.x, raw.y) } else { 0.0 }
+        g.strain += (strain - g.strain) * follow(dt, 8.0)
+    }
+    g.world_velocity = world
+    g.accel = turned_by(g.world_accel, -g.heading)
+    g.brace_and_lean(dt, motion.grounded, moveset.style)
+    // Look where asked, unless it is behind: the head gives up rather than flip sides.
+    let ahead = 1.0 - ig.math.smoothstep(1.5, 2.1, motion.look.x.abs())
+    g.look = g.look.add(motion.look.scale(ahead).sub(g.look).scale(follow(dt, 10.0)))
+    g.fly(dt, motion, moveset.style)
+    g.landing = (g.landing + dt).min(1e6)
+    g.time += dt
+    let playing = moveset.playing(g.speed)
+    g.idle += (playing.idle - g.idle) * follow(dt, IDLE_BLEND_RATE)
+    let (stride, warp) = g.stride(moveset, playing, rig.leg_length)
+    g.phase = if g.idle > 0.995 && playing.idle > 0.995 {
+        START_PHASE
+    } else {
+        (g.phase + dt * g.speed / (stride * warp)).rem_euclid(1.0)
+    }
+    let effort = ig.math.smoothstep(2.0, 8.0, g.speed)
+    g.exertion += (effort - g.exertion) * follow(dt, if effort > g.exertion { 0.5 } else { 0.12 })
+    g.breath_phase = (g.breath_phase + dt * (0.28 + 0.4 * g.exertion)).fract()
+}
+
+/// The crouch of a cut, and the tilt its acceleration asks for.
+priv fn Gait.brace_and_lean(mut g: Gait, dt: f32, is_grounded: bool, style: GaitStyle) {
+    let cut: f32 = 0.0
+    let bank: f32 = 0.0
+    let pitch: f32 = 0.0
+    if is_grounded {
+        let accel = ig.math.smoothstep(0.3 * style.cut_accel, style.cut_accel.max(0.01), g.strain)
+        cut = accel.max(ig.math.smoothstep(0.25 * style.cut_spin, style.cut_spin.max(0.01), g.spin.abs()))
+        let most = style.lean_max.max(0.0)
+        bank = (style.lean_turn * g.accel.x).clamp(-most, most)
+        pitch = (style.lean_accel * g.accel.y).clamp(-most, most)
+    }
+    // The body drops at once and rises as the push eases.
+    g.brace += (cut - g.brace) * follow(dt, if cut > g.brace { 30.0 } else { 4.5 })
+    g.bank.lean(bank, style, dt)
+    g.pitch.lean(pitch, style, dt)
+}
+
+/// Leaving the ground, the air, and landing.
+priv fn Gait.fly(mut g: Gait, dt: f32, motion: Motion, style: GaitStyle) {
+    if motion.grounded {
+        if g.air_time > 0.12 {
+            g.landing = 0.0
+            g.land_strength = (-g.vertical_speed / style.jump_speed.max(1.0)).clamp(0.25, 1.2)
+        }
+        g.air_time = 0.0
+        g.takeoff = motion.height
+        g.air += (0.0 - g.air) * follow(dt, 25.0)
+        return
+    }
+    if g.air_time == 0.0 {
+        g.launch = if motion.vertical_speed > 0.5 { motion.vertical_speed } else { 0.0 }
+        g.launch_ground_speed = g.speed
+        g.leap = style.jump_crouch > 0.0 && g.launch >= 0.75 * style.jump_speed
+    }
+    g.air_time += dt
+    g.vertical_speed = motion.vertical_speed
+    // (A figure put somewhere else in the air is not held to a ground far away.)
+    g.rise = (motion.height - g.takeoff).clamp(0.0, 2.0)
+    if g.air_time <= style.jump_lift() { g.lift_rise = g.rise }
+    // A tiny hop off a bump is not a jump: ease in.
+    g.air += (1.0 - g.air) * follow(dt, 14.0)
+}
+
+/// Sample the clip blend (no procedural layers) into `out`. Root offsets are leg lengths.
+pub fn Gait.sample(mut g: Gait, moveset: Moveset, mut out: Sample) {
+    let buffers = std.mem.take(mut g.buffers)
+    g.blend_clips(moveset, moveset.playing(g.speed), mut buffers, mut out)
+    g.buffers = move buffers
+}
+
+priv fn Gait.blend_clips(g: Gait, moveset: Moveset, playing: Playing, mut b: Buffers, mut out: Sample) {
+    // Locomotion: idle and up to two cycles, cross-fading at the pace of `g.idle` (a cycle
+    // fading out after the speed has gone keeps the first one's pose).
+    let playing = playing
+    if moveset.idle is .Some(_) && moveset.cycles.len() > 0 {
+        let moving = playing.weights[0] + playing.weights[1]
+        if moving > 1e-4 {
+            for k in 0u64..2 { playing.weights[k] = playing.weights[k] * (1.0 - g.idle) / moving }
+        } else {
+            playing = Playing { weights: [1.0 - g.idle, 0.0] }
+        }
+        playing.idle = g.idle
+    }
+    // The first contributing clip replaces every channel. Only a second clip needs scratch.
+    let total: f32 = 0.0
+    if moveset.idle is .Some(idle) && playing.idle > 1e-4 {
+        idle.sample(g.time, mut out)
+        total = playing.idle
+    }
+    for k in 0u64..2 {
+        let w = playing.weights[k]
+        if w <= 1e-4 { continue }
+        let i = playing.cycles[k]
+        let time = moveset.cycles[i].clip.time_at_phase(g.phase)
+        if total == 0.0 {
+            moveset.cycles[i].clip.sample(time, mut out)
+        } else {
+            moveset.cycles[i].clip.sample(time, mut b.scratch)
+            out.blend(b.scratch, w / (total + w))
+        }
+        total += w
+    }
+    if total == 0.0 { out.reset(BONE_COUNT) }
+    // Air: the jump clips' airborne stretch, indexed by vertical speed.
+    if g.air > 1e-3 {
+        let u = g.air_progress(moveset.style)
+        if g.sample_jump(moveset, { j => j.takeoff + (j.touchdown - j.takeoff) * u }, mut b.jump, mut b.second) {
+            // The game moves the body through the air: keep the clip's hips over the feet.
+            b.jump.root = v3(0.0, b.jump.root.y.min(0.0) * 0.5, 0.0)
+            b.jump.contact = [0.0, 0.0]
+            out.blend(b.jump, g.air)
+        }
+    }
+    // Landing: from touchdown, fading out.
+    let land_seconds = moveset.style.land_seconds.max(0.05)
+    if g.landing < land_seconds {
+        if g.sample_jump(moveset, { j => j.touchdown + g.landing }, mut b.jump, mut b.second) {
+            b.jump.root = v3(0.0, b.jump.root.y, 0.0)
+            let fade = 1.0 - ig.math.smoothstep(0.0, land_seconds, g.landing)
+            let moving = ig.math.smoothstep(1.0, 6.0, g.speed)
+            let weight = (g.land_strength.min(1.0) * fade * (1.0 - 0.45 * moving)).clamp(0.0, 1.0)
+            out.blend(b.jump, weight * (1.0 - g.air))
+        }
+    }
+}
+
+/// The style's relaxed hands ([[Hands]]) in place of the clips' own, breathing with the body.
+priv fn Gait.relax_hands(g: Gait, style: GaitStyle, mut s: Sample) {
+    let hands = style.hands
+    if hands.curl == 0.0 && hands.thumb == 0.0 { return }
+    let curl = hands.curl * (1.0 - 0.08 * ig.math.sin(g.breath_phase * std.f32.TAU))
+    for (side, fingers, thumb) in [(1.0f32, FINGERS_L, THUMB_L), (-1.0f32, FINGERS_R, THUMB_R)] {
+        s.rotations[fingers] = turn_z(-side * curl)
+        s.rotations[thumb] = turn_z(-side * 0.6 * hands.thumb).mul(turn_x(hands.thumb))
+    }
+}
+
+/// How far through a jump (0: take-off, 0.5: apex, 1: back at take-off height), from vertical
+/// speed; a fall without a jump starts at the apex.
+priv fn Gait.air_progress(g: Gait, style: GaitStyle) -> f32 {
+    let u = if g.launch > 0.0 {
+        (g.launch - g.vertical_speed) / (2.0 * g.launch)
+    } else {
+        0.5 + 0.5 * (-g.vertical_speed / style.jump_speed.max(1.0))
+    }
+    u.clamp(0.0, 0.97)
+}
+
+/// Where in a jump the body is: the push-off by time since leaving the ground, the flight by
+/// vertical speed (all 0 on the ground).
+priv fn Gait.leaping(g: Gait, style: GaitStyle) -> Leap {
+    if g.air_time <= 0.0 || g.launch <= 0.0 { return Leap {} }
+    let reference = style.jump_speed.max(1.0)
+    let vertical = g.vertical_speed / reference
+    // Folded up about the apex, reaching down for the ground on the way down: a jump's, not
+    // a hop's (a dash's lift).
+    let big = ig.math.smoothstep(0.25, 0.6, g.launch / reference)
+    let tuck = (1.0 - ig.math.smoothstep(0.12, 0.55, vertical.abs())) * big
+    let reach = ig.math.smoothstep(0.25, 0.7, -vertical) * big
+    if !g.leap { return Leap { tuck, reach } }
+    let t = g.air_time
+    let load = style.jump_load.max(1e-3)
+    let lift = style.jump_lift()
+    let catch_up = style.jump_catch.max(1e-3)
+    // The legs bend fast (easing into the bottom), then drive out ever faster.
+    let x = if t < load { 1.0 - t / load } else { ((t - load) / (lift - load)).min(1.0) }
+    let u = 1.0 - ((t - lift) / catch_up).min(1.0)
+    let drive = ig.math.smoothstep(load, lift, t) * ig.math.smoothstep(0.3, 0.7, vertical)
+    Leap {
+        bend: 1.0 - x * x,
+        planted: t < lift,
+        lag: if t < lift { -g.rise } else { -g.lift_rise * u * u },
+        drive,
+        flying: ig.math.smoothstep(lift, lift + catch_up, t),
+        tuck: tuck * (1.0 - drive),
+        reach,
+    }
+}
+
+/// The jump clips (standing and running, blended by ground speed at take-off) at the time
+/// `at` picks in each, into `out` (`second`: scratch); whether there was one.
+priv fn Gait.sample_jump(g: Gait, moveset: Moveset, at: Jump -> f32, mut out: Sample, mut second: Sample) -> bool {
+    let from = moveset.style.run_jump_speed
+    let running = ig.math.smoothstep(0.3 * from, from, g.launch_ground_speed)
+    let any = false
+    if moveset.jump is .Some(jump) {
+        jump.clip.sample(at(jump), mut out)
+        any = true
+    }
+    if moveset.run_jump is .Some(jump) {
+        if any {
+            jump.clip.sample(at(jump), mut second)
+            out.blend(second, running)
+        } else {
+            jump.clip.sample(at(jump), mut out)
+            any = true
+        }
+    }
+    any
+}
+
+/// The pose for a skeleton bound as `rig`, on level ground (`scratch` holds bone transforms). Posing
+/// carries planted feet along (foot locks), so pose once per [[Gait.update]].
+pub fn Gait.pose_into(
+    mut g: Gait, rig: Humanoid, moveset: Moveset, mut pose: ig.model.Pose, mut scratch: Vec<ig.model.Rigid>,
+) {
+    g.pose_over(rig, moveset, Taken {}, { _ => {} }, { _, _ => 0.0 }, mut pose, mut scratch)
+}
+
+/// Pose locomotion plus an optional masked action, before procedural layers and foot IK: `act` lays it over
+/// the clips' blend, having taken over as much of each part as `taken` says.
+/// `under` is the height of the ground at a point of the model's floor (x towards its left,
+/// z ahead, metres from its origin) relative to the origin: each foot is set on the ground under it, and
+/// the hips lowered as far as a foot must reach down.
+pub fn Gait.pose_over(
+    mut g: Gait, rig: Humanoid, moveset: Moveset, taken: Taken, act: (mut Sample) -> (), under: (f32, f32) -> f32,
+    mut pose: ig.model.Pose, mut scratch: Vec<ig.model.Rigid>,
+) {
+    let buffers = std.mem.take(mut g.buffers)
+    let s = std.mem.take(mut buffers.posed)
+    let playing = moveset.playing(g.speed)
+    g.blend_clips(moveset, playing, mut buffers, mut s)
+    g.relax_hands(moveset.style, mut s)
+    act(mut s)
+    let leap = g.leaping(moveset.style)
+    let (_, warp) = g.stride(moveset, playing, rig.leg_length)
+    // An action that drives the legs (a lunge) authors its own strides: none of the gait's warp.
+    let warp = 1.0 + (warp - 1.0) * (1.0 - g.air) * (1.0 - taken.legs[0].max(taken.legs[1]))
+    let cycle_lean: f32 = 0.0
+    for k in 0u64..2 {
+        if playing.cycles[k] < moveset.cycles.len() { cycle_lean += moveset.cycles[playing.cycles[k]].lean * playing.weights[k] }
+    }
+    let sprint = g.sprinting(moveset.style)
+    let tilt = g.lay_body(moveset.style, taken, leap, sprint, cycle_lean, mut s)
+    g.lay_limbs(moveset.style, taken, leap, mut s)
+    g.lay_carriage(moveset.style, taken, mut s)
+    let globals = g.lay_arms(rig, moveset.style, taken, leap, sprint, mut s)
+
+    rig.local_rotations(globals, mut pose.rotations)
+    let leg = rig.leg_length
+    let hips_rest = match rig.bones[HIPS] { .Some(h) => rig.rest[h], .None => ig.math.Vec3.ZERO }
+    // A cut crouches (the hips drop below, foot IK bends the knees).
+    let brace = if moveset.style.foot_ik { g.brace * (1.0 - g.air) * (1.0 - taken.hips) } else { 0.0 }
+    let root = s.root.scale(leg)
+    root.z *= warp
+    root.y -= (moveset.style.cut_crouch.max(0.0) * brace + moveset.style.jump_crouch.max(0.0) * leap.bend) * leg
+    // Pivot the tilt about the feet: move the hips as the tilt swings them. A jump's push-off holds the
+    // figure down, its feet on the ground it leaves.
+    pose.root_offset = tilt.rotate(hips_rest.add(root)).sub(hips_rest).add(v3(0.0, leap.lag, 0.0))
+    let contact = s.contact
+    buffers.posed = move s
+    g.buffers = move buffers
+
+    let elapsed = (g.time - g.lock_clock).clamp(0.0, 0.1)
+    g.lock_clock = g.time
+    if moveset.style.foot_ik && leap.planted {
+        // Pushing off, the feet are held on the ground they leave, wherever that now is.
+        g.feet(rig, [1.0, 1.0], taken.legs, warp, elapsed, leap.lag, { _, _ => 0.0 }, mut pose, mut scratch)
+    } else if moveset.style.foot_ik && g.air < 0.5 {
+        g.feet(rig, contact, taken.legs, warp, elapsed, leap.lag, under, mut pose, mut scratch)
+    } else {
+        g.locks = [.None, .None]
+        g.release = [ig.math.Vec3.ZERO; 2]
+        g.steps = [.None, .None]
+        // Off the ground, hips lowered for it come back up.
+        g.drop -= g.drop * follow(elapsed, DROP_RATE)
+        pose.root_offset.y -= g.drop
+    }
+}
+
+/// How much it sprints: on the ground by speed; in the air, a bound holds on to the sprint it took off from.
+priv fn Gait.sprinting(g: Gait, style: GaitStyle) -> f32 {
+    let from = style.sprint_from
+    let full = style.sprint_speed.max(from + 0.01)
+    let bound = style.sprint_air.clamp(0.0, 1.0) * ig.math.smoothstep(from, full, g.launch_ground_speed) * g.air
+    (ig.math.smoothstep(from, full, g.speed) * (1.0 - g.air)).max(bound)
+}
+
+/// The whole body tilted about the feet (into acceleration, into turns, into the sprint: what is returned)
+/// and the trunk bent, on canonical local rotations.
+priv fn Gait.lay_body(
+    g: Gait, style: GaitStyle, taken: Taken, leap: Leap, sprint: f32, cycle_lean: f32, mut s: Sample,
+) -> ig.model.Quat {
+    let ground = 1.0 - g.air
+    let torso = 1.0 - taken.chest
+    let pitch = (g.pitch.value * ground + style.sprint_lean * 0.45 * sprint + cycle_lean * ground) * torso
+    let bank = g.bank.value * ground * torso
+    let tilt = turn_z(-bank).mul(turn_x(pitch))
+    s.before(HIPS, tilt)
+    // A leap drives up along a body line tilted the way it faces (about the hips: the feet
+    // swing back under it, pushing off behind).
+    let leap_pitch = (style.jump_lean + style.jump_lean_speed * g.velocity.y.max(0.0)).max(0.0) * leap.drive * torso
+    s.before(HIPS, turn_x(leap_pitch))
+    // The rest of the sprint lean bends the spine, as do a cut and loading a jump; the head stays up
+    // to look ahead.
+    let bend = (style.sprint_lean * 0.55 * sprint + style.cut_bend * g.brace * ground + style.jump_fold * leap.bend) * torso
+    let level = bend + pitch + 0.8 * leap_pitch
+    s.before(SPINE, turn_x(bend * 0.45))
+    s.before(CHEST, turn_x(bend * 0.55))
+    s.before(NECK, turn_x(-level * 0.45))
+    s.before(HEAD, turn_x(-level * 0.35))
+    // Into a turn the chest and head lead the hips round.
+    if style.turn_lead > 0.0 {
+        let lead = (g.spin * style.turn_lead).clamp(-0.8, 0.8) * torso
+        for (b, share) in [(SPINE, 0.2f32), (CHEST, 0.3f32), (NECK, 0.2f32), (HEAD, 0.3f32)] { s.within(b, turn_y(lead * share)) }
+    }
+    tilt
+}
+
+/// A jump's legs and a long fall's arms.
+priv fn Gait.lay_limbs(g: Gait, style: GaitStyle, taken: Taken, leap: Leap, mut s: Sample) {
+    // A jump's legs fold up about the apex and reach down for the landing.
+    let legs = (1.0 - taken.legs[0]) * g.air
+    if legs > 0.0 && style.air_tuck > 0.0 {
+        let tuck = style.air_tuck * leap.tuck
+        let reach = 0.3 * style.air_tuck * leap.reach
+        for (thigh, shin) in [(THIGH_L, SHIN_L), (THIGH_R, SHIN_R)] {
+            s.within(thigh, turn_x(-(tuck + reach) * legs))
+            s.within(shin, turn_x((1.7 * tuck + 1.2 * reach) * legs))
+        }
+    }
+    // Falling for a while: arms come up and out.
+    if g.air_time <= 0.0 { return }
+    let falling = -g.vertical_speed / style.jump_speed.max(1.0)
+    let flail = (1.0 - taken.arms[0]) * ig.math.smoothstep(1.0, 1.8, falling) * g.air
+    if flail <= 0.0 { return }
+    let wave = ig.math.sin(g.time * 5.0) * 0.15
+    for (side, upper, fore) in [(1.0f32, UPPER_ARM_L, FOREARM_L), (-1.0f32, UPPER_ARM_R, FOREARM_R)] {
+        s.rotations[upper] = s.rotations[upper].nlerp(turn_z(side * (0.35 + wave)).mul(turn_x(-0.3)), flail)
+        s.rotations[fore] = s.rotations[fore].nlerp(turn_y(side * 0.5), flail)
+    }
+}
+
+/// How it holds itself (chest up, head back over the shoulders, shoulders back and down, and when
+/// standing, the weight on one leg), breathes and looks.
+priv fn Gait.lay_carriage(g: Gait, style: GaitStyle, taken: Taken, mut s: Sample) {
+    let carriage = (1.0 - taken.chest) * (1.0 - g.air)
+    let posture = style.posture
+    if carriage > 0.0 {
+        let lift = posture.chest * carriage
+        let neck = posture.neck * carriage
+        s.before(SPINE, turn_x(-lift * 0.4))
+        s.before(CHEST, turn_x(-lift * 0.6))
+        s.before(NECK, turn_x(lift * 0.5 - neck))
+        s.before(HEAD, turn_x(lift * 0.5 + neck))
+        let arms = 1.0 - taken.arms[0].max(taken.arms[1])
+        let back = posture.shoulders_back * carriage * arms
+        let down = posture.shoulders_down * carriage * arms
+        s.before(SHOULDER_L, turn_y(back).mul(turn_z(-down)))
+        s.before(SHOULDER_R, turn_y(-back).mul(turn_z(down)))
+        let standing = 1.0 - ig.math.smoothstep(0.15, 1.2, g.speed)
+        let shift = posture.contrapposto * carriage * standing * (1.0 - taken.legs[0])
+        if shift > 0.0 {
+            s.before(HIPS, turn_z(-shift))
+            s.before(SPINE, turn_z(shift * 0.5))
+            s.before(CHEST, turn_z(shift * 0.8))
+            s.before(NECK, turn_z(-shift * 0.3))
+        }
+    }
+    // Breathing: the chest rises, the shoulders with it.
+    let breath = ig.math.sin(g.breath_phase * std.f32.TAU) * style.breath * (1.0 + 1.5 * g.exertion)
+    s.within(CHEST, turn_x(-breath))
+    s.within(NECK, turn_x(breath * 0.7))
+    s.within(SHOULDER_L, turn_z(breath * 0.6))
+    s.within(SHOULDER_R, turn_z(-breath * 0.6))
+    // Look: chest, neck and head share the turn. A cut looks where it goes.
+    if style.look > 0.0 {
+        let look = style.look * (1.0 - 0.6 * g.brace)
+        let yaw = g.look.x.clamp(-1.2, 1.2) * look
+        let pitch = g.look.y.clamp(-0.7, 0.7) * look
+        for (b, share) in [(CHEST, 0.2f32), (NECK, 0.3f32), (HEAD, 0.5f32)] {
+            s.within(b, turn_y(yaw * share).mul(turn_x(-pitch * share)))
+        }
+    }
+}
+
+/// The arms swept back (trailing straight back in model space whatever the lean, a little out, palms up,
+/// swaying a touch with the stride) and the shoulders: every canonical bone's model-space rotation.
+priv fn Gait.lay_arms(
+    g: Gait, rig: Humanoid, style: GaitStyle, taken: Taken, leap: Leap, sprint: f32, mut s: Sample,
+) -> [ig.model.Quat; 25] {
+    let swept = (sprint * style.sprint_arms_back)
+        .max(g.drive(style) * style.drive_arms)
+        .max(leap.bend.max(leap.drive * (1.0 - leap.flying)) * style.jump_arms)
+    let arms = ((1.0 - taken.arms[0].max(taken.arms[1])) * swept).clamp(0.0, 1.0)
+    let globals = s.globals()
+    if arms > 0.0 {
+        let sway = ig.math.sin(g.phase * std.f32.TAU) * 0.05
+        for (side, upper) in [(1.0f32, UPPER_ARM_L), (-1.0f32, UPPER_ARM_R)] {
+            let along = v3(side, 0.0, 0.0)
+            let palms = turn_about(along, side * (std.f32.PI / 2.0))
+            let trail = v3(0.24 * side, -0.12 + sway * side, -0.96).normalize_or_zero()
+            let wrist = v3(0.18 * side, -0.02 + sway * side, -0.98).normalize_or_zero()
+            let trailing = ig.model.Quat.from_rotation_arc(along, trail).mul(palms)
+            let folded = ig.model.Quat.from_rotation_arc(along, wrist).mul(palms)
+            // The upper arm, the forearm and the hand follow one another, then the hand's thumb and fingers.
+            let above = globals[upper - 1]
+            for k in 0u64..3 {
+                let b = upper + k
+                let turned = above.conjugate().mul(above.mul(s.rotations[b]).nlerp(if k == 0 { trailing } else { folded }, arms))
+                s.rotations[b] = turned
+                above = above.mul(turned)
+                globals[b] = above
+            }
+            for i in upper + 3..upper + 5 { globals[i] = above.mul(s.rotations[i]) }
+        }
+    }
+    if style.clavicle < 1.0 {
+        // Damp the clavicles; the upper arms (set above) keep their model-space rotation.
+        let weight = style.clavicle.clamp(0.0, 1.0)
+        for shoulder in [SHOULDER_L, SHOULDER_R] {
+            globals[shoulder] = globals[CHEST].mul(ig.model.Quat.IDENTITY.nlerp(s.rotations[shoulder], weight))
+        }
+    }
+    if style.shoulder_rhythm > 0.0 { shoulder_rhythm(rig, mut globals, style.shoulder_rhythm) }
+    globals
+}
+
+/// A leg's bones in a skeleton.
+@derive(Copy, Eq, Show)
+priv struct LegBones { thigh: u64, shin: u64, ankle: u64 }
+
+/// Leg `foot` (0: left, 1: right) of the skeleton, where it has all of it.
+@inline
+priv fn Humanoid.leg_bones(h: Humanoid, foot: u64) -> Option<LegBones> {
+    let at = if foot == 0 { THIGH_L } else { THIGH_R }
+    let .Some(thigh) = h.bones[at] else { return .None }
+    let .Some(shin) = h.bones[at + 1] else { return .None }
+    let .Some(ankle) = h.bones[at + 2] else { return .None }
+    .Some(LegBones { thigh, shin, ankle })
+}
+
+/// `v` on the ground.
+@inline priv fn level(v: ig.math.Vec3) -> ig.math.Vec3 { v3(v.x, 0.0, v.z) }
+
+/// Foot IK: stretch strides by `warp` (along Z, about the model's origin), never through the
+/// ground (`base` above the origin, plus the ground under each foot: `under`, as for
+/// [[Gait.pose_over]]), and planted feet held where they landed while the body moves
+/// on (`elapsed` seconds since the last pose). A foot an action drives (`driven`: how much it
+/// owns each leg) stays held for as long as its leg reaches it, however far the body is carried
+/// meanwhile: the action plants it, the rules carry the body, and it never slides.
+///
+/// Each foot is placed as on level ground and then lifted (or lowered) by the ground under
+/// where it ends up; the hips come down as far as the lowest foot needs to reach it with the
+/// knee as bent as on level ground, never further than [[DROP_MOST]].
+fn Gait.feet(
+    mut g: Gait, rig: Humanoid, contact: [f32; 2], driven: [f32; 2], warp: f32, elapsed: f32, base: f32,
+    under: (f32, f32) -> f32, mut pose: ig.model.Pose, mut transforms: Vec<ig.model.Rigid>,
+) {
+    let most = FLOOR_REACH * rig.leg_length
+    rig.transforms(pose.rotations, pose.root_offset, mut transforms)
+    // How the ground moves under the body since the last pose: back by the distance covered
+    // (sideways or forwards in a skid), round by the turn.
+    let carry = ig.model.Rigid {
+        rotation: turn_y(-g.spin * elapsed), translation: v3(-g.velocity.x * elapsed, 0.0, -g.velocity.y * elapsed),
+    }
+    let fade = ig.math.exp(-elapsed * 12.0)
+    let targets: [Option<ig.math.Vec3>; 2] = [.None, .None]
+    let drop: f32 = 0.0
+    for foot in 0u64..2 {
+        let .Some(leg) = rig.leg_bones(foot) else { continue }
+        let hip = transforms[leg.thigh].translation
+        let knee = transforms[leg.shin].translation
+        let at = transforms[leg.ankle].translation
+        let length = knee.sub(hip).length() + at.sub(knee).length()
+        // Never through the ground; a planted foot hovering just above it settles onto it
+        // (a heel well up is a toe-off, and stays).
+        let floor = base + rig.ankle_height[foot]
+        let above = at.y - floor
+        let settled = if above <= 0.0 {
+            floor
+        } else {
+            floor + above * (1.0 - contact[foot] * (1.0 - ig.math.smoothstep(0.015, 0.05, above)))
+        }
+        let target = g.hold_foot(foot, v3(at.x, settled, at.z * warp), hip, length, floor, contact[foot], driven[foot], carry, elapsed, fade)
+        // Onto the ground under where it ends up.
+        let ground = under(target.x, target.z).clamp(-most, most)
+        g.floor[foot] += (ground - g.floor[foot]) * follow(elapsed, FLOOR_RATE)
+        target.y += g.floor[foot]
+        targets[foot] = .Some(target)
+        // How far the hips must come down for this foot to be reached as on level ground:
+        // what the leg lacks reaching the target, less what it lacked on the level.
+        let reach = SOFT_REACH * length
+        let across = level(target.sub(hip)).length()
+        if across < reach {
+            let rise = (reach * reach - across * across).sqrt()
+            let lacks = hip.y - (target.y + rise)
+            let lacked = hip.y - (target.y - g.floor[foot] + rise)
+            drop = drop.max(lacks - lacked.max(0.0))
+        }
+    }
+    g.drop += (drop.clamp(0.0, DROP_MOST * rig.leg_length) - g.drop) * follow(elapsed, DROP_RATE)
+    pose.root_offset.y -= g.drop
+    rig.transforms(pose.rotations, pose.root_offset, mut transforms)
+    for foot in 0u64..2 {
+        let .Some(leg) = rig.leg_bones(foot) else { continue }
+        if targets[foot] is .Some(target) { rig.reach_foot(leg, target, transforms, mut pose) }
+    }
+}
+
+/// Where foot `foot` goes for the clip's `target` on level ground (`floor` high): held where it landed while
+/// it is planted, stepping onto its mark, or easing back to the clip's from where it was held. Its leg hangs
+/// from `hip`, `length` long; `carry` is how the ground moved under the body since the last pose.
+priv fn Gait.hold_foot(
+    mut g: Gait, foot: u64, target: ig.math.Vec3, hip: ig.math.Vec3, length: f32, floor: f32, contact: f32, driven: f32,
+    carry: ig.model.Rigid, elapsed: f32, fade: f32,
+) -> ig.math.Vec3 {
+    let target = target
+    // Coming to a stand (or standing), a foot planted well off its mark steps onto it, one
+    // foot at a time: it lifts, swings over and is set down, rather than staying where a
+    // stop left it or sliding there. The other waits, held where it is.
+    let is_settling = g.idle > 0.5 && g.speed < 0.6 && g.air_time == 0.0 && g.air < 0.05 && contact > 0.5
+    if is_settling && g.steps[0] is .None && g.steps[1] is .None && g.locks[foot] is .Some(lock) {
+        let from = carry.apply(lock)
+        if level(from.sub(target)).length() > SETTLE_STEP {
+            g.steps[foot] = .Some(SettleStep { from: lock, t: 0.0 })
+            g.locks[foot] = .None
+        }
+    }
+    if g.steps[foot] is .Some(step) {
+        let from = carry.apply(step.from)
+        let t = (step.t + elapsed / SETTLE_SECONDS).min(1.0)
+        let drawn = from.lerp(target, ig.math.smoothstep(0.0, 1.0, t))
+        drawn.y += (0.3 * level(target.sub(from)).length()).min(0.07) * ig.math.sin(std.f32.PI * t)
+        g.release[foot] = ig.math.Vec3.ZERO
+        g.steps[foot] = .None
+        if t >= 1.0 {
+            // Down: held from here on.
+            g.locks[foot] = if contact > 0.5 && target.y - floor < 0.03 { .Some(target) } else { .None }
+            return target
+        }
+        if is_settling {
+            g.steps[foot] = .Some(SettleStep { from, t })
+            target = drawn
+        } else {
+            // Off again before it is down: the step eases out like a released lock.
+            g.release[foot] = drawn.sub(target)
+        }
+    }
+    // Lock a flat, planted foot where it landed; let go when the heel lifts (or the clip
+    // has wandered off: a sudden change of speed), easing the gap out.
+    let is_flat = contact > 0.5 && target.y - floor < 0.03 && g.steps[foot] is .None
+    let lock: Option<ig.math.Vec3> = .None
+    if is_flat {
+        if g.locks[foot] is .Some(old) {
+            let carried = carry.apply(old)
+            let held = v3(carried.x, target.y, carried.z)
+            let is_reached = driven > 0.5 && held.sub(hip).length() < 0.98 * length
+            if held.sub(target).length() < 0.3 || is_settling || is_reached { lock = .Some(held) }
+        } else {
+            // Where the foot is drawn: one still easing back from a released lock is set down
+            // there, not snapped onto the clip's mark.
+            let drawn = target.add(g.release[foot].scale(fade))
+            lock = .Some(v3(drawn.x, target.y, drawn.z))
+        }
+    }
+    g.locks[foot] = lock
+    if lock is .Some(held) {
+        g.release[foot] = held.sub(target)
+        return held
+    }
+    g.release[foot] = g.release[foot].scale(fade)
+    let out = target.add(g.release[foot])
+    v3(out.x, out.y.max(floor), out.z)
+}
+
+/// Leg `leg` of `pose` (whose bones are at `transforms`) bent so its ankle is at `target`, its foot turned
+/// as it was (flat stays flat).
+priv fn Humanoid.reach_foot(
+    h: Humanoid, leg: LegBones, target: ig.math.Vec3, transforms: [ig.model.Rigid], mut pose: ig.model.Pose,
+) {
+    let thigh = transforms[leg.thigh]
+    let shin = transforms[leg.shin]
+    let ankle = transforms[leg.ankle]
+    if target.sub(ankle.translation).length() < 1e-4 { return }
+    let pole = thigh.rotation.rotate(ig.math.Vec3.Z)
+    let (upper, lower) = two_bone(thigh.translation, shin.translation, ankle.translation, target, pole)
+    let parent = match h.parents[leg.thigh] { .Some(p) => transforms[p].rotation, .None => ig.model.Quat.IDENTITY }
+    let thigh_world = upper.mul(thigh.rotation)
+    let shin_world = lower.mul(shin.rotation)
+    // The shin's parent is the thigh, or a bone between that turns with it.
+    let above = match h.parents[leg.shin] {
+        .Some(p) if p != leg.thigh => upper.mul(transforms[p].rotation),
+        _ => thigh_world,
+    }
+    pose.rotations[leg.thigh] = parent.conjugate().mul(thigh_world)
+    pose.rotations[leg.shin] = above.conjugate().mul(shin_world)
+    pose.rotations[leg.ankle] = shin_world.conjugate().mul(ankle.rotation)
+}

@@ -1,0 +1,258 @@
+/// What every effect of the game hands the renderer over its whole life at 60 Hz, played every way there is, against
+/// what the Rust engine hands over.
+namespace ig.vfx
+
+/// A way to play an effect. `oracle/vfx/src/play.rs` plays the same.
+@derive(Copy)
+priv struct Way {
+    /// Moving along a path over uneven ground, on a body, aimed, in a wind, its inputs set.
+    moves: bool = false
+    renderer: Renderer = Renderer {}
+    volumes: f32 = 1.0
+    keep: f32 = 1.0
+    scale: f32 = 1.0
+    /// Let go at this share of its life (1: never).
+    until: f32 = 1.0
+    flashing: Option<f32> = .None
+}
+priv const ALL_IT_DOES: Renderer = Renderer { expands: true, volumes: true, fog: true, decals: true, simulation: .Here }
+/// The most seconds of an effect played.
+priv const LONGEST: f32 = 4.0
+
+/// The words of what is handed over, hashed (FNV-1a over 32-bit words, both zeros alike).
+priv struct Digest { hash: u64 = 0xcbf2_9ce4_8422_2325, bytes: Vec<u8> = [] }
+@inline priv fn Digest.word(mut d: Digest, w: u32) {
+    d.hash = (d.hash ^ (if w == 0x8000_0000 { 0 } else { w }).to_u64()).wrapping_mul(0x0000_0100_0000_01b3)
+}
+priv fn Digest.item<T: ig.gpu.Packed>(mut d: Digest, x: T) {
+    let size = ig.gpu.Packed.size<T>()
+    while d.bytes.len() < size { d.bytes.push(0) }
+    ig.gpu.Packed.put(x, mut d.bytes, 0)
+    for i in 0..size / 4 { d.word(std.bytes.load_u32_le(d.bytes, i * 4)) }
+}
+priv fn Digest.list<T: ig.gpu.Packed + Copy>(mut d: Digest, xs: [T]) {
+    d.word(xs.len().to_u32())
+    for x in xs { d.item(x) }
+}
+priv fn Digest.frame(mut d: Digest, out: Output) {
+    d.list(out.particles)
+    d.list(out.effects)
+    d.list(out.sprites)
+    d.list(out.emitters)
+    d.list(out.rows)
+    d.word(out.ribbons.len().to_u32())
+    for r in out.ribbons {
+        d.word(r.count)
+        d.word(r.material)
+        d.item(r.normal)
+        for i in r.first..r.first + r.count {
+            let p = out.points[i.to_u64()]
+            d.item(p.position)
+            d.item(p.width)
+            d.item(p.color)
+            d.item(p.u)
+        }
+    }
+    d.list(out.meshes)
+    d.word(out.lights.len().to_u32())
+    for l in out.lights {
+        d.item(l.position)
+        d.item(l.radius)
+        d.item(l.color)
+        d.item(l.intensity)
+    }
+    d.list(out.materials)
+    d.list(out.fog)
+    d.word(out.volumes.len().to_u32())
+    for v in out.volumes {
+        d.item(v.transform)
+        d.item(v.albedo)
+        d.item(v.density)
+        for x in [
+            v.ramp.to_f32(), v.emissive, v.heat, v.time, v.billows, v.rounded, v.erosion, v.warp, v.drift.x,
+            v.drift.y, v.drift.z
+            v.swirl, v.shape.index().to_f32(), v.edge, v.hollow, v.param, v.cooling, v.thinning, v.ragged, v.core
+        ] { d.item(x) }
+        d.word(v.rank)
+        d.item(v.opacity)
+    }
+    d.word(out.debris.len().to_u32())
+    for x in out.debris {
+        d.word(x.piece)
+        d.word(x.level)
+        d.item(x.instance)
+    }
+    d.word(out.decals.len().to_u32())
+    for x in out.decals {
+        d.word(x.kind.index().to_u32())
+        d.item(x.center)
+        d.item(x.right)
+        d.item(x.up)
+        d.item(x.depth)
+        d.item(x.color)
+        d.item(x.opacity)
+        d.word(x.seed)
+        d.item(x.glow)
+    }
+    let sim = out.sims.frame()
+    d.list(sim.layers)
+    d.list(sim.looks)
+    d.list(sim.rows)
+    d.list(sim.heights)
+    d.word(sim.births.len().to_u32())
+    for b in sim.births {
+        d.word(b.slot)
+        d.item(b.particle)
+    }
+    d.word(sim.clears.len().to_u32())
+    for c in sim.clears {
+        d.word(c.first)
+        d.word(c.count)
+    }
+    d.word(sim.steps)
+}
+
+/// Where the moving effect's origin is at `t`, and how fast it goes there.
+priv fn place_at(t: f32) -> ig.math.Vec3 {
+    ig.math.Vec3 { x: 1.0 + 3.0 * t, y: 0.9 + 0.8 * t - 0.4 * t * t, z: -2.0 + 0.7 * t * t }
+}
+/// The way the moving effect goes, over uneven ground with an end, on a body: skin all round a post, its bones' a
+/// little further out.
+@derive(Copy)
+priv struct Moving { age: f32 }
+impl Surroundings for Moving {
+    fn follows(_place: Self) -> bool { true }
+    fn was(place: Self, ago: f32) -> Option<ig.math.Vec3> { .Some(place_at(place.age - ago)) }
+    fn grounded(_place: Self) -> bool { true }
+    fn height(_place: Self, x: f32, z: f32) -> f32 {
+        if z > 7.0 { -std.f32.INFINITY } else { 0.2 * ig.math.sin(x * 0.7) * ig.math.cos(z * 0.5) }
+    }
+    fn bone(_place: Self, name: str) -> Option<u32> { if name == "head" { .None } else { .Some(name.len().to_u32()) } }
+    fn surface(place: Self, pick: ig.math.Vec3, bones: [u32]) -> Option<(ig.math.Vec3, ig.math.Vec3)> {
+        let turn = pick.x * std.f32.TAU
+        let normal = ig.math.Vec3 { x: ig.math.cos(turn), y: 0.0, z: ig.math.sin(turn) }
+        let all: u32 = 0
+        for bone in bones { all += bone }
+        let r = 0.3 + 0.01 * all.to_f32() + 0.1 * pick.z
+        let at = place_at(place.age)
+        .Some((ig.math.Vec3 { x: at.x + normal.x * r, y: at.y + 1.7 * pick.y, z: at.z + normal.z * r }, normal))
+    }
+}
+
+/// Every input of an effect given: a number, a colour of its own.
+priv fn all_given(effect: Effect) -> Inputs {
+    let given = Inputs {}
+    for i in 0..effect.inputs.len() {
+        let name = effect.inputs[i].name
+        given = match effect.inputs[i].default {
+            .Number(x) => given.number(name, x * 0.5 + 0.4),
+            .Color(_) => given.color(name, ig.math.Vec3 { x: 0.2 + 0.1 * i.to_f32(), y: 0.9, z: 0.5 }),
+        }
+    }
+    given
+}
+
+/// The effect `id` played `way` at `quality` over its life, hashed.
+priv fn played(library: Library, id: EffectId, way: Way, quality: Quality) -> u64 {
+    let effect = library.get(id) ?? return 0
+    let life = effect.lasts().min(LONGEST)
+    let out = Output { renderer: way.renderer, reduce_flashing: way.flashing }
+    let still = Instance {
+        effect: id, seed: 77 + id.index.to_u64(), age: 0.0, origin: ig.math.Vec3 { x: 0.5, y: 1.2, z: -0.5 }
+        forward: ig.math.Vec3 { x: 0.6, y: 0.0, z: 0.8 }, volumes: way.volumes, keep: way.keep, scale: way.scale
+    }
+    if way.until < 1.0 {
+        still.velocity = ig.math.Vec3 { x: 0.5, y: 0.1, z: 0.25 }
+        still.until = life * way.until
+    }
+    let moving = Instance {
+        forward: ig.math.Vec3 { x: 0.48, y: 0.36, z: 0.8 }, target: .Some(ig.math.Vec3 { x: 6.0, y: 2.0, z: 1.0 })
+        wind: ig.math.Vec3 { x: 1.5, y: 0.0, z: -0.5 }, inputs: all_given(effect), rank: 2, intensity: 1.2, ..still
+    }
+    let d = Digest {}
+    for k in 0..(life * 60.0).to_u32() + 2 {
+        out.clear()
+        let t = k.to_f32() / 60.0
+        if way.moves {
+            moving.age = t
+            moving.origin = place_at(t)
+            moving.velocity = ig.math.Vec3 { x: 3.0, y: 0.8 - 0.8 * t, z: 1.4 * t }
+            play(library, moving, Moving { age: t }, quality, mut out)
+        } else {
+            still.age = t
+            play(library, still, Nowhere {}, quality, mut out)
+        }
+        d.frame(out)
+    }
+    d.hash
+}
+/// Every effect played `way` at each of `qualities`, against the golden lines `kind`.
+priv fn plays_the_same(kind: str, way: Way, qualities: Vec<Quality>) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed, Wrong
+} {
+    let library = Library.parse(game_sources()?)?
+    let got: Vec<str> = []
+    for id in library.ids() {
+        let effect = library.get(id) ?? break
+        let hashes: Vec<str> = [hex(played(library, id, way, quality)) for quality in qualities]
+        got.push("${effect.name} ${std.text.join(hashes, " ")}")
+    }
+    agree(kind, got)?
+}
+
+test "effects standing still are played as they were" {
+    provide { std.sys.SystemFs } { plays_the_same("play_still", Way {}, [.Low, .Medium, .High, .Max])? }
+}
+test "effects on the move, over ground, on a body, are played as they were" {
+    provide { std.sys.SystemFs } {
+        let way = Way { moves: true, renderer: ALL_IT_DOES, keep: 0.8, scale: 1.3 }
+        plays_the_same("play_moving", way, [.Low, .Medium, .High, .Max])?
+    }
+}
+test "effects simulated on the GPU are handed over as they were" {
+    provide { std.sys.SystemFs } {
+        let renderer = Renderer { simulation: .OnGpu, ..ALL_IT_DOES }
+        plays_the_same("play_handed", Way { moves: true, renderer, volumes: 0.4, scale: 0.8 }, [.High, .Max])?
+    }
+}
+test "effects let go are played out as they were" {
+    provide { std.sys.SystemFs } {
+        let way = Way { renderer: ALL_IT_DOES, volumes: 0.5, keep: 0.5, until: 0.45, flashing: .Some(0.3) }
+        plays_the_same("play_let_go", way, [.Low, .High])?
+    }
+}
+
+/// Those with the most sprites, particles and ribbon points at once.
+priv const HEAVIEST: [str; 10] = [
+    "firework-kiku", "firework-yae-shin", "fire-dragon-flight", "nue-reprisal-front", "water-release-flight"
+    "lightning-strike", "nue-drum-shock", "nue-charge-run", "thunder-spear-impact", "nue-landing-wet",
+]
+
+test "a frame of effects allocates nothing once warm" {
+    provide { std.sys.SystemFs } {
+        let library = Library.parse(game_sources()?)?
+        let ways: [(Quality, Renderer); 2] = [
+            (.High, Renderer { simulation: .OnGpu, ..ALL_IT_DOES }), (.Max, Renderer { expands: false, ..ALL_IT_DOES }),
+        ]
+        for (quality, renderer) in ways {
+            let out = Output { renderer }
+            let (before, drawn) = (0u64, 0u64)
+            // The ten at once, each again and again over its life, for four seconds after twice that.
+            for k in 0u32..720 {
+                if k == 480 { before = std.perf.heap_allocs() }
+                out.clear()
+                for i in 0..HEAVIEST.len() {
+                    let id = library.id(HEAVIEST[i]) ?? continue
+                    let effect = library.get(id) ?? continue
+                    let age = (k.to_f32() / 60.0 + i.to_f32() * 0.37) % effect.lasts().min(LONGEST)
+                    let at = Instance {
+                        effect: id, seed: i, age, velocity: vec(3.0, 0.0, 0.0), origin: vec(3.0 * age, 1.0, 0.0)
+                    }
+                    play(library, at, LevelGround {}, quality, mut out)
+                }
+                drawn += out.points.len() + out.meshes.len()
+            }
+            assert std.perf.heap_allocs() == before && drawn > 100_000
+        }
+    }
+}

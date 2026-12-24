@@ -1,0 +1,259 @@
+/// The renderer's per-frame CPU work (`integra/bench/src/cases/render.rs`): what a camera and the sun's cascades
+/// see of a scattered map, transparent sprites in order, a town's lamps in the view's clusters.
+namespace ig.bench
+
+/// Mesh to world.
+priv fn seen_from() -> ig.render.Camera {
+    ig.render.Camera {
+        eye: ig.math.vec3(112.0, 9.0, 140.0), target: ig.math.vec3(200.0, 3.0, 60.0), fov_y: 1.0, near: 0.1, far: 1000.0,
+    }
+}
+
+priv const ASPECT: f32 = 16.0 / 9.0
+
+/// The view-projection as the arena works it out, for every engine alike.
+priv fn view_proj(c: ig.render.Camera) -> ig.math.Mat4 {
+    let f = 1.0 / (c.fov_y * 0.5).tan()
+    let range = 1.0 / (c.near - c.far)
+    let proj = [
+        ig.math.Vec4 { x: f / ASPECT, y: 0.0, z: 0.0, w: 0.0 }, ig.math.Vec4 { x: 0.0, y: f, z: 0.0, w: 0.0 },
+        ig.math.Vec4 { x: 0.0, y: 0.0, z: c.far * range, w: -1.0 }, ig.math.Vec4 { x: 0.0, y: 0.0, z: c.near * c.far * range, w: 0.0 },
+    ]
+    let forward = unit_of(c.target.sub(c.eye))
+    let right = unit_of(forward.cross(ig.math.Vec3.UP))
+    let up = right.cross(forward)
+    let view = [
+        ig.math.Vec4 { x: right.x, y: up.x, z: -forward.x, w: 0.0 }, ig.math.Vec4 { x: right.y, y: up.y, z: -forward.y, w: 0.0 },
+        ig.math.Vec4 { x: right.z, y: up.z, z: -forward.z, w: 0.0 },
+        ig.math.Vec4 { x: -right.dot(c.eye), y: -up.dot(c.eye), z: forward.dot(c.eye), w: 1.0 },
+    ]
+    ig.math.Mat4 { x: times(proj, view[0]), y: times(proj, view[1]), z: times(proj, view[2]), w: times(proj, view[3]) }
+}
+
+@inline
+priv fn times(proj: [ig.math.Vec4; 4], v: ig.math.Vec4) -> ig.math.Vec4 {
+    ig.math.Vec4 {
+        x: 0.0 + proj[0].x * v.x + proj[1].x * v.y + proj[2].x * v.z + proj[3].x * v.w,
+        y: 0.0 + proj[0].y * v.x + proj[1].y * v.y + proj[2].y * v.z + proj[3].y * v.w,
+        z: 0.0 + proj[0].z * v.x + proj[1].z * v.y + proj[2].z * v.z + proj[3].z * v.w,
+        w: 0.0 + proj[0].w * v.x + proj[1].w * v.y + proj[2].w * v.z + proj[3].w * v.w,
+    }
+}
+
+priv fn unit_of(v: ig.math.Vec3) -> ig.math.Vec3 {
+    let l = v.dot(v).sqrt()
+    ig.math.vec3(v.x / l, v.y / l, v.z / l)
+}
+
+/// A pine, a broadleaf tree, a rock and a bush: the sphere round each one's box.
+priv const MESHES: [ig.math.Vec4; 4] = [ball(5.0, 2.5, 5.0, 2.5), ball(4.0, 3.5, 4.0, 3.5), ball(0.5, 1.2, 0.5, 1.0), ball(0.6, 0.9, 0.6, 0.9)]
+
+priv fn ball(centre: f32, x: f32, y: f32, z: f32) -> ig.math.Vec4 {
+    ig.math.Vec4 { x: 0.0, y: centre, z: 0.0, w: (x * x + y * y + z * z).sqrt() }
+}
+
+/// `n` instances over a 257 m map, by mesh.
+priv fn scattered(n: u64) -> Vec<Vec<ig.render.MeshInstance>> {
+    let rng = Rng.new(7)
+    let out: Vec<Vec<ig.render.MeshInstance>> = [[], [], [], []]
+    for _ in 0..n {
+        let pick = rng.next()
+        let mesh: u64 = if pick < 0.4 { 0 } else if pick < 0.65 { 1 } else if pick < 0.85 { 2 } else { 3 }
+        let x = rng.range(0.0, 257.0).to_f32()
+        let z = rng.range(0.0, 257.0).to_f32()
+        let y = rng.range(0.0, 12.0).to_f32()
+        let yaw = rng.range(0.0, std.f32.TAU.to_f64()).to_f32()
+        let s = rng.range(0.7, 1.4).to_f32()
+        let (sin, cos) = (yaw.sin(), yaw.cos())
+        out[mesh].push(ig.render.MeshInstance {
+            x: ig.math.vec3(s * cos, 0.0, -s * sin), y: ig.math.vec3(0.0, s, 0.0), z: ig.math.vec3(s * sin, 0.0, s * cos),
+            at: ig.math.vec3(x, y, z), gloss: 1.0,
+        })
+    }
+    out
+}
+
+/// What the camera alone sees, batch by batch, kept in a list.
+pub struct Cull {
+    view_proj: ig.math.Mat4
+    batches: Vec<Vec<ig.render.MeshInstance>>
+    cull: ig.render.ViewCull
+    out: Vec<ig.render.MeshInstance> = []
+    buckets: Vec<ig.render.Bucket> = []
+}
+
+impl Work for Cull {
+    fn open(p: Params, _files: Files) -> Cull fails { Unopened } {
+        Cull { cull: ig.render.ViewCull.new(), view_proj: view_proj(seen_from()), batches: scattered(p.count("instances")?) }
+    }
+    fn run(mut w: Cull) -> f64 {
+        let views = [ig.render.MeshView.new(ig.render.frustum_planes(w.view_proj))]
+        w.out.clear()
+        w.buckets.clear()
+        for m in 0..4 {
+            let bounds = MESHES[m]
+            let _ = w.cull.cull(w.batches[m], views, 0xffff, mut w.out, mut w.buckets) { i => ig.render.instance_sphere(i, bounds) }
+        }
+        w.out.len().to_f64()
+    }
+}
+
+/// The views a frame with sun shadows culls for: the camera's, then each cascade's casters'.
+priv fn shadowed_views() -> Vec<ig.render.MeshView> {
+    let camera = seen_from()
+    let sun = ig.math.vec3(0.45, 0.8, 0.3).normalize_or_zero()
+    let views: Vec<ig.render.MeshView> = [ig.render.MeshView.new(ig.render.frustum_planes(camera.view_proj(ASPECT)))]
+    let cascades = ig.render.Cascades.fresh(camera.shape(ASPECT), ig.render.Sunlight { sun, distance: 150.0, count: 4, tile: 2048 })
+    let axes = ig.render.LightAxes.of(sun)
+    for i in 0..4 { views.push(ig.render.MeshView.new(cascades.of[i].planes(axes))) }
+    views
+}
+
+/// The scatter tested against all of them at once, each instance seen stored once.
+pub struct CullShadowed {
+    views: Vec<ig.render.MeshView>
+    batches: Vec<Vec<ig.render.MeshInstance>>
+    cull: ig.render.ViewCull
+    packed: Vec<ig.render.MeshInstance> = []
+    buckets: Vec<ig.render.Bucket> = []
+    spans: Vec<(u64, u64)> = []
+    ranges: Vec<ig.render.Span> = []
+}
+
+impl Work for CullShadowed {
+    fn open(p: Params, _files: Files) -> CullShadowed fails { Unopened } {
+        CullShadowed { cull: ig.render.ViewCull.new(), views: shadowed_views(), batches: scattered(p.count("instances")?) }
+    }
+    fn run(mut w: CullShadowed) -> f64 {
+        w.packed.clear()
+        w.buckets.clear()
+        w.spans.clear()
+        for m in 0..4 {
+            let start = w.buckets.len()
+            let bounds = MESHES[m]
+            let _ = w.cull.cull(w.batches[m], w.views, 0xffff, mut w.packed, mut w.buckets) { i => ig.render.instance_sphere(i, bounds) }
+            w.spans.push((start, w.buckets.len()))
+        }
+        let drawn: u64 = 0
+        for v: u16 in 0..w.views.len().to_u16() {
+            for (start, end) in w.spans {
+                w.ranges.clear()
+                ig.render.view_ranges(w.buckets[start..end], v, mut w.packed, mut w.ranges)
+                for r in w.ranges { drawn += r.len().to_u64() }
+            }
+        }
+        drawn.to_f64()
+    }
+}
+
+/// The scatter as sets kept in clusters, each planned against every view.
+pub struct CullRetained {
+    views: Vec<ig.render.MeshView>
+    sets: Vec<ig.render.InstanceSet>
+    plans: Vec<ig.render.ViewPlan> = []
+    scratch: Vec<ig.render.MeshInstance> = []
+}
+
+impl Work for CullRetained {
+    fn open(p: Params, _files: Files) -> CullRetained fails { Unopened } {
+        let sets: Vec<ig.render.InstanceSet> = []
+        let batches = scattered(p.count("instances")?)
+        for m in 0..4 { sets.push(ig.render.InstanceSet.new(MESHES[m], batches[m])) }
+        CullRetained { views: shadowed_views(), sets }
+    }
+    fn run(mut w: CullRetained) -> f64 {
+        let drawn: u64 = 0
+        for m in 0..4 {
+            w.sets[m].plan(w.views, false, false, mut w.plans, mut w.scratch)
+            for plan in w.plans { for r in plan.ranges { drawn += r.len().to_u64() } }
+        }
+        drawn.to_f64()
+    }
+}
+
+/// Particles of a few bursts: those the camera sees, farthest first.
+pub struct Particles {
+    view_proj: ig.math.Mat4
+    view: ig.math.View
+    particles: Vec<ig.render.Particle>
+    list: ig.render.SoftList<ig.render.Particle>
+}
+
+impl Work for Particles {
+    fn open(p: Params, _files: Files) -> Particles fails { Unopened } {
+        let camera = seen_from()
+        Particles { list: ig.render.SoftList.new<ig.render.Particle>(), view_proj: view_proj(camera), view: camera.view(ASPECT), particles: bursts(p.count("particles")?) }
+    }
+    fn run(mut w: Particles) -> f64 {
+        let frustum = ig.render.Frustum.new(ig.render.frustum_planes(w.view_proj))
+        w.list.gather(w.particles, w.view, 0xffff_ffff) { _, centre, reach => frustum.sees(centre, reach) }
+        w.list.sprites.len().to_f64()
+    }
+}
+
+priv fn about(mut rng: Rng, spread: f64) -> f32 { rng.range(-spread, spread).to_f32() }
+
+/// Fire, smoke and sparks in eight places the camera looks at, near and far.
+priv fn bursts(n: u64) -> Vec<ig.render.Particle> {
+    let rng = Rng.new(11)
+    let camera = seen_from()
+    let (dx, dz) = (camera.target.x - camera.eye.x, camera.target.z - camera.eye.z)
+    let length = (dx * dx + dz * dz).sqrt()
+    let (fx, fz) = (dx / length, dz / length)
+    let centres: Vec<ig.math.Vec3> = []
+    for _ in 0..8 {
+        let ahead = rng.range(-5.0, 110.0).to_f32()
+        let side = rng.range(-0.8, 0.8).to_f32() * ahead.abs().max(10.0)
+        let y = rng.range(0.0, 6.0).to_f32()
+        centres.push(ig.math.vec3(camera.eye.x + fx * ahead - fz * side, y, camera.eye.z + fz * ahead + fx * side))
+    }
+    let out: Vec<ig.render.Particle> = []
+    for i in 0..n {
+        let c = centres[i % 8]
+        let kind = i % 20
+        if kind < 8 {
+            let x = c.x + about(mut rng, 2.0)
+            let y = c.y + about(mut rng, 1.0).abs() * 2.0
+            let at = ig.math.vec3(x, y, c.z + about(mut rng, 2.0))
+            out.push(ig.render.Particle.new(at, rng.range(0.3, 1.2).to_f32(), ig.math.vec3(4.0, 1.6, 0.4), 0.0, .Glow))
+        } else if kind < 15 {
+            let x = c.x + about(mut rng, 5.0)
+            let y = c.y + 2.0 + about(mut rng, 4.0).abs()
+            let at = ig.math.vec3(x, y, c.z + about(mut rng, 5.0))
+            out.push(ig.render.Particle.new(at, rng.range(1.0, 4.0).to_f32(), ig.math.vec3(0.3, 0.3, 0.3), 0.7, .Puff))
+        } else {
+            let x = c.x + about(mut rng, 4.0)
+            let y = c.y + about(mut rng, 3.0).abs()
+            let at = ig.math.vec3(x, y, c.z + about(mut rng, 4.0))
+            let size = rng.range(0.03, 0.08).to_f32()
+            let sx = about(mut rng, 0.6)
+            let sy = about(mut rng, 0.6)
+            let stretch = ig.math.vec3(sx, sy, about(mut rng, 0.6))
+            let spark = ig.render.Particle.new(at, size, ig.math.vec3(6.0, 3.0, 1.0), 0.0, .Spark)
+            out.push(ig.render.Particle { stretch, ..spark })
+        }
+    }
+    out
+}
+
+/// A lantern-lit town's lamps: those in view and reach found and assigned to the clusters.
+pub struct Lights { grid: ig.render.LightGrid, lamps: Vec<ig.render.PointLight> }
+
+impl Work for Lights {
+    fn open(p: Params, _files: Files) -> Lights fails { Unopened } {
+        let camera = ig.render.Camera {
+            eye: ig.math.vec3(0.0, 2.0, 0.0), target: ig.math.vec3(0.0, 2.0, -1.0), fov_y: 55.0 * std.f32.PI / 180.0,
+            near: 0.1, far: 400.0,
+        }
+        let lamps: Vec<ig.render.PointLight> = []
+        for i in 0..p.count("lights")? {
+            let (row, col) = (i / 24, i % 24)
+            let x = -100.0 + col.to_f32() * 8.5 + (row % 2).to_f32() * 4.0
+            let position = ig.math.vec3(x, 1.0 + (i % 3).to_f32() * 1.5, -4.0 - row.to_f32() * 9.0)
+            let radius = 5.0 + (i % 5).to_f32() * 2.0
+            lamps.push(ig.render.PointLight { position, radius, color: ig.math.vec3(1.0, 0.7, 0.4), intensity: 1.0 })
+        }
+        Lights { grid: ig.render.LightGrid.new(camera, ASPECT, p.count("reach")?.to_f32()), lamps }
+    }
+    fn run(mut w: Lights) -> f64 { w.grid.assign(w.lamps, [], 0.0).to_f64() }
+}

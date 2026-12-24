@@ -117,8 +117,8 @@ use integra_kernel::{Command, Hosting, Profile, Record, Sent};
 use integra_protocol::{
     Audience, Auth, Character, ClientMsg, Head, INPUT_REDUNDANCY, MAX_CLIENT_MESSAGE, MAX_FOUND_BYTES,
     MAX_HELLO_MESSAGE, MAX_KNOWN_CONTENT, MAX_SAY_BYTES, MAX_STATE_INTERVAL, PARTITION_NAME_LENGTH, PROTOCOL_VERSION,
-    Play, Refusal, SAY_BURST, SAY_EVERY_MS, ServerMsg, StateCompression, StateEncoder, Travel, Unsaid, Weights, decode,
-    encode, hello_protocol,
+    Play, Refusal, SAY_BURST, SAY_EVERY_MS, Secret, ServerMsg, StateCompression, StateEncoder, Travel, Unsaid, Weights,
+    decode, encode, hello_protocol,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout};
@@ -203,7 +203,7 @@ async fn ask(control: &ControlLink, request: ControlRequest) -> Result<ControlRe
 
 /// The account's characters as they stand now, each with the partition it belongs to, for the
 /// player to choose from; `why` their last choice would not do (empty: nothing went wrong).
-async fn characters<C>(state: &AppState<C>, account: &str, token: String, why: String, provisional: bool) -> ServerMsg {
+async fn characters<C>(state: &AppState<C>, account: &str, token: Secret, why: String, provisional: bool) -> ServerMsg {
     let kept = match ask(&state.fleet.control, ControlRequest::Characters { account: account.into() }).await {
         Ok(ControlReply::Characters(kept)) => kept,
         _ => Vec::new(),
@@ -263,7 +263,7 @@ async fn delete<C>(state: &AppState<C>, account: &str, character: &Kept) -> Resu
 struct Entry {
     account: String,
     account_id: u64,
-    token: String,
+    token: Secret,
     admin: bool,
     identity: u64,
     name: String,
@@ -311,7 +311,7 @@ struct Arrivals<C> {
     /// back).
     account: String,
     account_id: u64,
-    token: String,
+    token: Secret,
     analytics: analytics::Sink,
     /// Its words to its home, on their way to the control plane in order ([`home_lane`]).
     home: mpsc::Sender<String>,

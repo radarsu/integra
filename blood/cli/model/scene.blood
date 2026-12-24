@@ -1,0 +1,257 @@
+/// `model scene`: a game's level with a crowd of characters in it, seen as its players see it, and how long its frames
+/// take: the renderer's benchmark.
+namespace ig.cli
+
+/// Render the game's level with a crowd of characters from a third-person camera into a PNG.
+///
+/// And optionally time more frames (`--frames`): the renderer's in-game benchmark.
+@derive(cli.Command)
+priv struct SceneArgs {
+    /// Character recipes, used in turn.
+    @cli.Command(positional: true, value_name: "RECIPES")
+    recipes: Vec<str>
+    /// Seed of the world whose level is drawn (its static geometry as the game begins).
+    seed: u64 = 0
+    @cli.Command(value_name: "PNG")
+    out: str = "scene.png"
+    /// How many characters.
+    count: u64 = 8
+    width: u32 = 1920
+    height: u32 = 1080
+    /// Coarsest voxel size to bake at.
+    resolution: f32 = 0.011
+    /// Frames to time after the first.
+    frames: u32 = 0
+    /// A gait style JSON file (and the clips it names).
+    @cli.Command(value_name: "FILE")
+    style: Option<str>
+    /// Draw ink outlines.
+    outlines: bool
+    /// Renderer features to turn off, comma-separated: shadows, ao, bloom, msaa.
+    @cli.Command(delimiter: ",")
+    disable: Vec<str>
+    /// Seconds of each character's motion to simulate its cloth over (0: cloth skinned).
+    settle: f32 = 1.5
+    /// Camera position X,Y,Z (default: behind the crowd at eye height).
+    eye: Option<str>
+    /// Point the camera looks at, X,Y,Z.
+    target: Option<str>
+}
+
+/// `shown` is what the game draws of its worlds.
+pub fn scene<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>, shown: ig.kernel.Presenter<S>
+) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+} {
+    p.offer<SceneArgs>("model scene") { a =>
+        try {
+            let level = d.start(.None, a.seed)?
+            a.draw(shown.scenery_of(level), backdrop_of(shown, level))?
+        }
+    }
+}
+
+/// A world's backdrop and the ground of its play map, sampled: what is drawn of it needs no world.
+priv struct Behind { backdrop: ig.kernel.Backdrop, generated: ig.terrain.Generated, ms: f64 }
+
+priv fn backdrop_of<S: ig.kernel.Columns + std.Storable>(
+    shown: ig.kernel.Presenter<S>, level: ig.kernel.World<S>
+) -> Option<Behind> needs { std.sys.Clock } fails { Failed } {
+    let .Some(find) = shown.backdrop else { return .None }
+    let .Some(backdrop) = find(level).clone() else { return .None }
+    let began = std.sys.Clock.now()
+    let generated = ig.terrain.Generated.of(backdrop, { x, z =>
+        match shown.ground { .Some(ground) => ground(level, x, z), .None => (0.0, ig.math.Vec3.ZERO) }
+    }) catch {
+        ig.terrain.BadRecipe { message } => fail Failed { why: "backdrop: $message" },
+        ig.terrain.BadBackdrop { message } => fail Failed { why: "backdrop: $message" },
+        why => fail Failed { why: "backdrop: ${why.format()}" },
+    }
+    .Some(Behind { backdrop, generated, ms: milliseconds(began) })
+}
+
+/// A character of the crowd: which recipe, how it stands, and where.
+priv struct Extra {
+    which: u64
+    bones: Vec<ig.model.Rigid>
+    cloth: Vec<ig.model.Vertex>
+    points: Vec<ig.math.Vec3>
+    place: ig.model.Rigid
+}
+
+/// The crowd's `i`th, on a loose grid before the camera, idle, walking or running; its cloth settled over the last
+/// `settle` seconds of its motion, travelling up to where it stands.
+priv fn extra(
+    i: u64, which: u64, baked: ig.model.Baked, moves: ig.model.anim.Moveset, settle: f32
+) -> Extra fails { Failed } {
+    let (row, column) = (i / 4, (i % 4).to_f32())
+    let rows: [f32; 4] = [5.2, 3.4, -2.4, -4.4]
+    let x = (column - 1.5) * 1.7 + if row % 2 == 1 { 0.6 } else { 0.0 }
+    let z = rows[row % 4] - (row / 4).to_f32() * 4.0
+    let cycles = moves.style.cycles
+    let speed: f32 = match i % 4 {
+        1 => if cycles.is_empty() { 1.4 } else { cycles[0].speed },
+        2 => if cycles.is_empty() { 4.0 } else { cycles[cycles.len() - 1].speed },
+        _ => 0.0,
+    }
+    let rig = ig.model.anim.Humanoid.bind(baked.skeleton)
+    let gait = gait_for(rig, moves, "idle", (i.to_f32() * 0.37).rem_euclid(1.0), .Some(speed))?
+    let turn = ig.model.Quat.from_axis_angle(ig.math.Vec3.UP, ig.math.sin_cos(i.to_f32() * 1.3).0 * 0.9)
+    let place = ig.model.Rigid { rotation: turn, translation: ig.math.vec3(x, 0.0, z) }
+    let scratch = PoseScratch {}
+    scratch.pose(mut gait, rig, moves)
+    let cloth: Vec<ig.model.Vertex> = []
+    if baked.cloth is .Some(c) {
+        if !c.particles.is_empty() && settle > 0.0 {
+            let frames = (settle / GAIT_FRAME).round().to_u64()
+            let state = ig.model.ClothState.new(c)
+            let motion = ig.model.anim.Motion { speed, grounded: true }
+            for f in 0..frames {
+                gait.update(GAIT_FRAME, motion, rig, moves)
+                scratch.pose(mut gait, rig, moves)
+                let behind = (frames - 1 - f).to_f32() * GAIT_FRAME * speed
+                let at = ig.model.Rigid {
+                    rotation: turn, translation: place.translation.sub(turn.rotate(ig.math.Vec3.Z).scale(behind))
+                }
+                state.step(c, skinned(scratch.pose, baked), at, GAIT_FRAME, ig.math.Vec3.ZERO)
+            }
+            state.write(c, baked.vertices, mut cloth)
+        }
+    }
+    let points = posed(baked, scratch.pose, if cloth.is_empty() { .None } else { .Some(cloth[..]) })
+    Extra { which, bones: skinned(scratch.pose, baked), cloth, points, place }
+}
+
+/// The renderer's settings without what is named.
+priv fn settings_without(features: [str]) -> ig.render.Settings fails { Failed } {
+    let out = ig.render.Settings {}
+    for f in features {
+        match f {
+            "shadows" => { out.shadows = false },
+            "ao" => { out.ambient_occlusion = false },
+            "bloom" => { out.bloom = false },
+            "msaa" => { out.msaa = false },
+            _ => fail Failed { why: "unknown feature `$f` (shadows, ao, bloom, msaa)" },
+        }
+    }
+    out
+}
+
+/// `path`'s recipe baked no finer than `resolution`.
+priv fn bake_coarse(
+    path: str, resolution: f32
+) -> ig.model.Baked needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let model = ig.model.load_model(absolute(path), { file => file_bytes(file) }) catch { why =>
+        fail Failed { why: "${why.file}: ${why.message}" }
+    }
+    model.resolution = model.resolution.max(resolution)
+    ig.model.bake_model(model) catch { why => fail Failed { why: "$path: ${why.why}" } }
+}
+
+/// Put the backdrop on the GPU as the game's clients draw it (props from the far detail on, up to its range; no ground
+/// cover), widening the camera's reach to all of it and lighting the air as it asks; and what is told of it.
+priv fn Behind.lay(
+    b: Behind, mut r: ig.render.Renderer, mut camera: ig.render.Camera, mut lighting: ig.render.Lighting
+    mut laid: Laid, mut warnings: Vec<str>
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let terrain = b.generated.terrain
+    let before = laid.at.len()
+    lay_terrain(mut r, terrain, terrain.land.ground_meshes(terrain.props, 64), camera.eye, Furnished {
+        models: ModelFiles { files: b.backdrop.files }, offset: b.backdrop.offset, finest: .Far
+        prop_range: b.backdrop.prop_range
+    }, mut laid, mut warnings)
+    let ms = milliseconds(began)
+    camera.far = camera.far.max(reach_of(terrain.land, b.backdrop.offset, camera.eye))
+    if b.backdrop.haze is .Some(haze) { lighting.fog.haze = haze }
+    if b.backdrop.mist_height is .Some(height) { lighting.fog.height = height }
+    let frame = terrain.land.ground.frame
+    ig.kernel.json_object([
+        ("name", ig.kernel.json_str(b.generated.name)), ("seed", json_u64(b.backdrop.seed))
+        ("samples", ig.kernel.json_list([json_u64(frame.nx), json_u64(frame.nz)]))
+        ("props", json_u64(terrain.props.items.len())), ("instances_drawn", json_u64(laid.at.len() - before))
+        ("generate_ms", json_tenths(b.ms)), ("upload_ms", json_tenths(ms)), ("far", json_f32(camera.far))
+    ])
+}
+
+priv fn SceneArgs.draw(
+    a: SceneArgs, scenery: [ig.kernel.SceneryBox], behind: Option<Behind>
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    if a.recipes.is_empty() { fail Failed { why: "no recipes" } }
+    let baked: Vec<ig.model.Baked> = []
+    for path in a.recipes { baked.push(bake_coarse(path, a.resolution)?) }
+    let moves = moveset(a.style)?
+    let r = open_renderer(a.width, a.height, settings_without(a.disable)?)?
+    let ids: Vec<ig.render.ModelId> = []
+    for b in baked { ids.push(r.meshes.models.upload(mut r.core, b)) }
+    let boxes: Vec<ig.render.Instance> = [ig.render.Instance {
+        roughness: b.roughness, pattern: b.pattern, scale: b.scale, wear: b.wear
+        ..ig.render.Instance.new(b.bounds.center(), b.bounds.half_extents(), b.color)
+    } for b in scenery]
+    let crowd: Vec<Extra> = []
+    let parts: Vec<Vec<u16>> = [masks(b) for b in baked]
+    for i in 0..a.count { crowd.push(extra(i, i % baked.len(), baked[i % baked.len()], moves, a.settle.clamp(0.0, 30.0))?) }
+
+    let camera = ig.render.Camera {
+        eye: ig.math.vec3(0.6, 2.1, 9.8), target: ig.math.vec3(0.0, 1.05, 0.0), fov_y: radians(60.0), near: 0.1, far: 400.0
+    }
+    if a.eye is .Some(at) { camera.eye = parse_xyz(at)? }
+    if a.target is .Some(at) { camera.target = parse_xyz(at)? }
+    let lighting = r.light.models.daylight(SUN)
+    let warnings: Vec<str> = []
+    let laid = Laid {}
+    let backdrop = match behind {
+        .Some(b) => b.lay(mut r, mut camera, mut lighting, mut laid, mut warnings),
+        .None => std.json.Value.Null,
+    }
+    let models: Vec<ig.render.ModelInstance> = []
+    let tints: Vec<ig.render.MaterialTint> = []
+    let triangles: u64 = 0
+    for c in crowd {
+        models.push(ig.render.ModelInstance {
+            model: ids[c.which], transform: c.place.to_mat4(), bones: c.bones[..], tints: tints[..], cloth: c.cloth[..]
+        })
+        triangles += baked[c.which].report.triangles
+    }
+    let frame = ig.render.Frame {
+        boxes, models, outlines: a.outlines, time: 0.0, wind: ig.math.Vec2.ZERO, ..laid.frame(camera, lighting)
+    }
+    let began = std.sys.Clock.now()
+    let picture = picture_of(mut r, frame)?
+    let first_ms = milliseconds(began)
+    picture.save(a.out)?
+
+    // A cell a character: the whole picture, its regions where that character is.
+    let whole: [u32; 4] = [0, 0, picture.width, picture.height]
+    let lens = Lens.new(camera, picture.width, picture.height)
+    let cells: Vec<Cell> = []
+    for i in 0..crowd.len() {
+        let c = crowd[i]
+        cells.push(Cell {
+            name: "character/$i", view: file_stem(a.recipes[c.which]), rect: whole, camera: CameraInfo.of(camera)
+            regions: project(c.points, parts[c.which], c.place, lens, whole)
+        })
+    }
+    let regions = Sheet { image: file_name(a.out), size: [picture.width, picture.height], cells }.write(a.out)?
+    let timed: std.json.Value = if a.frames > 0 { time_frames(mut r, frame, a.frames)? } else { std.json.Value.Null }
+    let told: Vec<(str, std.json.Value)> = [
+        ("out", ig.kernel.json_str(a.out)), ("regions", ig.kernel.json_str(regions))
+    ]
+    told.append_move(drawn_by(r))
+    told.push(("size", json_u32s([picture.width, picture.height])))
+    told.push(("characters", json_u64(a.count)))
+    told.push(("settings", ig.kernel.json_str(variant_name("${r.settings()}"))))
+    told.push(("character_triangles", json_u64(triangles)))
+    told.push(("backdrop", backdrop))
+    told.push(("warnings", json_strs(warnings)))
+    told.push(("first_frame_ms", json_rounded(first_ms, 100.0)))
+    told.push(("frames", json_u32(a.frames)))
+    let pipelined: Option<std.json.Value> = try timed.get("pipelined")
+    told.push(("pipelined_frame_ms", pipelined ?? std.json.Value.Null))
+    told.push(("frame_ms", timed))
+    r.close()
+    ig.kernel.json_object(told)
+}

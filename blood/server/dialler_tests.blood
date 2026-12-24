@@ -1,0 +1,462 @@
+/// What the tests of whole servers are made of: [[Running]], a server of the toy on threads of its own, and [[Dialler]],
+/// one player's connection to it.
+///
+/// ```blood
+/// let server = Running.new(["--addr=127.0.0.1:0", "--www=toy/data", "--ephemeral", "--no-record"])?
+/// defer server.release()
+/// let went = scope {
+///     let serving = fork { server.run() }
+///     let went = try { played_on(server)?; "" } catch { Stuck { what } => what, why => "$why" }        // server.port()?, server.get(..)?, Dialler.dial(server.port()?)?
+///     server.stop()
+///     std.tasks.Task.join_ok(move serving)
+///     went
+/// }
+/// assert went == ""
+/// ```
+///
+/// Nothing here asserts: what never comes fails the test as [[Stuck]], saying what it waited for.
+namespace ig.server
+
+/// How long anything may take.
+const ENOUGH: u64 = 30 * SECOND
+/// How long a player holds a button.
+const HOLD: u64 = 200 * MS
+
+/// What a whole server stands on, printing nothing.
+layer Living = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Null,
+    std.sys.Env.Empty, std.sys.SystemProcess, std.sys.TlsRoots.Live, http.LiteralLookup, std.os.Libc, std.tasks.PoolTasks,
+}
+
+/// What saying hello stands on.
+bundle DiallerHost = { ig.net.NetHost, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+
+/// Waits for `ns`.
+fn rest(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+
+/// Something never came, or was not what it had to be.
+@derive(Show)
+struct Stuck { what: str }
+
+// ---- servers ----
+
+/// A server of the toy with the options given it, run by the thread that calls [[Running.run]]: ours, or a program of
+/// another make that takes the same options.
+struct Running {
+    args: Vec<str>
+    options: Options
+    program: Option<str>
+    reins: Reins
+    begun: std.sync.Channel<bool>
+    /// How a program is to stop, 0 as long as it is not; and whether it, or our server, has.
+    ending: std.sync.Atomic<u32>
+    gone: std.sync.Atomic<u32>
+    /// The process of a program, once it runs.
+    pid: std.sync.Atomic<u64>
+    /// The port it is known to listen on, and why it could not serve.
+    at: std.sync.Atomic<u32>
+    trouble: std.sync.Mutex<str>
+}
+
+/// Not running yet. `args` is its command line; with `waits`, [[Running.run]] waits for [[Running.start]]. With a
+/// `program`, that is what is run.
+fn Running.new(args: Vec<str>, waits: bool = false, program: Option<str> = .None) -> Running fails { cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let args = args.clone()
+    if options.data is .None {
+        options.data = .Some("toy/data")
+        args.push("--data=toy/data")
+    }
+    let begun: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    if !waits { let _ = begun.send(true) }
+    Running {
+        args, options, program: program.clone(), reins: Reins.new(), begun,
+        ending: std.sync.Atomic.new(0u32), gone: std.sync.Atomic.new(0u32), pid: std.sync.Atomic.new(0u64), at: std.sync.Atomic.new(0u32),
+        trouble: std.sync.Mutex.new(""),
+    }
+}
+
+fn Running.release(move r: Running) {
+    let Running { reins, begun, trouble, .. } = move r
+    let _ = trouble.into_inner()
+    reins.release()
+    begun.release()
+}
+
+fn Running.start(r: Running) { let _ = r.begun.send(true) }
+
+/// The server, from its start to its end.
+fn Running.run(r: Running) needs { ServerHost } {
+    if (try r.begun.recv()).ok() != .Some(true) { return }
+    if r.program is .Some(program) {
+        if (try r.run_program(program)) is .Err(why) { r.trouble.with { mut said => said = "$program: ${why.kind}" } }
+        r.gone.store(1u32, .Release)
+        return
+    }
+    let served: Result<(), CannotServe> = try serve_until<ig.toy.Toy, ig.toy.Press, ToyTitle>(ToyTitle {}, r.options, r.reins)
+    if served is .Err(why) { r.trouble.with { mut said => said = why.why.clone() } }
+    r.gone.store(1u32, .Release)
+}
+
+/// A process of `program`, asked to stop (or killed) when this server is to.
+priv fn Running.run_program(r: Running, program: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = r.args.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    r.pid.store(child.pid().to_u64(), .Release)
+    while r.ending.load(.Acquire) == 0 { rest(20 * MS) }
+    if r.ending.load(.Acquire) == 2 {
+        child.abort()
+        return
+    }
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), 15i32)
+    let _ = try child.close()
+}
+
+/// The port it listens on, waiting until it does.
+fn Running.port(r: Running) -> u16 needs { std.sys.Net, std.sys.Clock } fails { Stuck } {
+    let at = r.at.load(.Acquire)
+    if at != 0 { return at.to_u16() }
+    let port: u16 = 0
+    if r.program is .None {
+        port = r.reins.port() ?? 0
+    } else if (try r.options.address()).ok() is .Some(address) {
+        let until = std.sys.Clock.now() + ENOUGH
+        while port == 0 && std.sys.Clock.now() < until {
+            match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(address.port()), .None)) {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    port = address.port()
+                },
+                .Err(_) => rest(20 * MS),
+            }
+        }
+    }
+    if port == 0 { fail Stuck { what: "a server that starts (${r.trouble.with({ said => said.clone() })})" } }
+    r.at.store(port.to_u32(), .Release)
+    port
+}
+
+/// Has it stop (if it ever started) as `how` says; [[Running.run]] returns once it has.
+fn Running.stop(r: Running, how: Stop = .Cleanly) {
+    let _ = r.begun.send(false)
+    r.ending.store(if how == .Crash { 2u32 } else { 1u32 }, .Release)
+    r.reins.stop(how)
+}
+
+fn Running.is_gone(r: Running) -> bool { r.gone.load(.Acquire) != 0 }
+
+/// Ports for servers that are told of each other before they start. Each is held at another address of this machine
+/// meanwhile: the system would give it to the next test that asks, as long as its server is not up.
+linear struct Ports { held: Vec<std.os.Fd> }
+
+fn Ports.new() -> Ports { Ports { held: Vec.new_linear() } }
+
+fn Ports.next(mut p: Ports) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let beside = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0002u32), port: 0 }
+        p.held.push_linear(std.sys.Net.listen(beside, std.sys.ListenOptions {})?)
+        let port = std.sys.Net.local_port(p.held[p.held.len() - 1])?
+        if move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return port
+        }
+    }
+}
+
+fn Ports.release(move p: Ports) needs { std.sys.Net } {
+    let Ports { held } = move p
+    for fd in move held { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Where the test called `name` keeps its files: this process's own, since the tests of another checkout may run
+/// beside it.
+fn own_dir(name: str) -> str needs { std.sys.Fs } { "/tmp/ig-server-$name-${std.sys.Fs.temp_seed(name).0}" }
+
+/// That directory, empty; whoever asks for it clears it away ([[cleared]]).
+fn emptied(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = own_dir(name)
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn cleared(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+/// This machine's own address over either protocol.
+const OVER_IPV4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+const OVER_IPV6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.LOCALHOST)
+
+/// All that the server on `port` answers such a request.
+fn answered(port: u16, head: str, body: str, at: std.sys.IpAddr = OVER_IPV4) -> str
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(at, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$head\r\nHost: localhost:$port\r\n\r\n$body")?
+    let answer = std.bytes.Bytes.new()
+    // One that upgrades says no more by itself.
+    while std.sys.Net.recv_upto(fd, mut answer, 65_536)? > 0 { if std.bytes.starts_with(answer, "HTTP/1.1 101") { break } }
+    std.text.from_utf8_lossy(answer)
+}
+
+/// What the server on `port` answers a request of `head` (its first line and headers but `Host`) and `body`: the status
+/// and the text, whatever they are.
+fn asked_raw(port: u16, head: str, body: str = "", at: std.sys.IpAddr = OVER_IPV4) -> (u16, str)
+    needs { std.sys.Net } fails { std.sys.IoError, Stuck } {
+    let text = answered(port, head, body, at)?
+    let said = text.split_once("\r\n\r\n") catch { _ => fail Stuck { what: "an HTTP answer to `$head`" } }
+    let words = [word.clone() for word in said.before.split(" ")]
+    let .Some(code) = (try std.text.parse_u64(if words.len() > 1 { words[1] } else { "" })).ok() else { fail Stuck { what: "a status in `${said.before}`" } }
+    (code.to_u16(), said.after.clone())
+}
+
+fn Running.get(r: Running, path: str) -> (u16, str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let head = "GET $path HTTP/1.1\r\nConnection: close"
+    if r.options.admin_token is .Some(token) { head.push("\r\nAuthorization: Bearer $token") }
+    asked_raw(r.port()?, head)?
+}
+
+fn Running.post(r: Running, path: str, body: str) -> (u16, str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    asked_raw(r.port()?, "POST $path HTTP/1.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}", body)?
+}
+
+/// `GET path`, which answers JSON.
+fn Running.json(r: Running, path: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let (status, text) = r.get(path)?
+    if status != 200 { fail Stuck { what: "`$path` answered ($status: $text)" } }
+    std.json.Value.parse(text) catch { _ => fail Stuck { what: "JSON from `$path` ($text)" } }
+}
+
+/// What the world of partition `name` sums up as on `r` (`ig.kernel.Toolkit.summary`), and its tick, if it is hosted
+/// there.
+fn Running.summary(r: Running, name: str) -> Option<(std.json.Value, u64)> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let status = r.json("/api/status")?
+    for p in list_in(status, "partitions") {
+        if text_in(p, "name") == name {
+            let .Some(summary) = p.get_view("summary") else { return .None }
+            return .Some((summary.to_owned(), number_at(p, "tick")))
+        }
+    }
+    .None
+}
+
+/// The whole number at `key` of an object; 0 if there is none.
+fn number_at(of: std.json.Value, key: str) -> u64 {
+    if of.get_view(key) is .Some(value) { value.as_u64() ?? 0 } else { 0 }
+}
+
+/// The text at `key` of an object; empty if there is none.
+fn text_in(of: std.json.Value, key: str) -> str {
+    if of.get_view(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+/// What the list at `key` of an object holds; nothing if there is none.
+fn list_in(of: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if of.get_view(key) is .Some(list) { listed_values(list) } else { [] }
+}
+
+fn listed_values(list: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i = 0u64
+    while list.at_view(i) is .Some(one) {
+        out.push(one.to_owned())
+        i += 1
+    }
+    out
+}
+
+// ---- players ----
+
+/// What a [[Dialler]] says first.
+struct Greeting {
+    auth: ig.protocol.Auth
+    play: ig.protocol.Play = .Auto
+    partition: Option<str> = .None
+    found: Option<str> = .None
+    /// The fingerprint of the data it plays by; none: of the toy's.
+    data: Option<u64> = .None
+}
+
+/// Enters account `name`, made if it is new.
+fn enter(name: str) -> ig.protocol.Auth { .Enter { name: name.clone(), password: "a good password" } }
+
+/// Plays a new character called `name`.
+fn new_one(name: str) -> ig.protocol.Play { .New { name: name.clone(), profile: std.Default.default() } }
+
+/// One player's connection, heard only while the test waits for something from it.
+linear struct Dialler {
+    net: ig.net.Connections
+    events: ig.net.NetEvents
+    id: ig.net.ConnectionId
+    /// What it heard and has not looked at.
+    heard: std.VecDeque<ig.protocol.ServerMsg>
+    /// How many datagrams it heard (WebTransport), which are not looked at.
+    datagrams: u64 = 0
+    is_open: bool = false
+    /// Why it is over, once it is.
+    over: Option<ig.net.NetEnd> = .None
+    seq: u32 = 0
+    epoch: u8 = 0
+}
+
+/// Someone who dials the server on `port` of this machine: over WebTransport if told whom to trust there, else the
+/// WebSocket.
+fn Dialler.dial(port: u16, trust: Option<ig.net.NetTrust> = .None, at: std.sys.IpAddr = OVER_IPV4) -> Dialler
+    needs { ig.net.NetHost, std.sys.Random } fails { std.sys.IoError } {
+    let net = ig.net.Connections.open(ig.net.NetLimits { message: 16_777_216 })?
+    errdefer net.shut()
+    let to = std.sys.SocketAddr.from_ip(at, port)
+    let id = match trust {
+        .Some(who) => {
+            net.trust(who.clone())
+            net.dial_webtransport(to, "localhost", "/wt")?
+        },
+        .None => net.dial(to, "localhost", "/ws")?,
+    }
+    Dialler { net, events: ig.net.NetEvents.new(), id, heard: std.VecDeque.new() }
+}
+
+fn Dialler.close(move c: Dialler) needs { ig.net.NetHost } {
+    let Dialler { net, id, .. } = move c
+    net.close(id, 1000, "")
+    net.shut()
+}
+
+/// Hears what comes within `patience`, or until something does.
+fn Dialler.hear(mut c: Dialler, patience: u64) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    c.net.wait(mut c.events, patience)?
+    for event in c.events.list {
+        match event {
+            .Opened { .. } => c.is_open = true,
+            .Message { bytes, .. } => c.heard.push_back(
+                ig.protocol.decode<ig.protocol.ServerMsg>(c.events.view(bytes)) catch {
+                    why => fail Stuck { what: "a message this build reads ($why)" },
+                }
+            ),
+            .Datagram { .. } => c.datagrams += 1,
+            .Over { why, .. } => c.over = .Some(why.clone()),
+            _ => {},
+        }
+    }
+}
+
+/// Goes on hearing for `time`.
+fn Dialler.linger(mut c: Dialler, time: u64) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + time
+    while c.over is .None && std.sys.Clock.now() < until { c.hear(until.saturating_sub(std.sys.Clock.now()))? }
+}
+
+/// Says `what`, once it is let in.
+fn Dialler.tell(mut c: Dialler, what: ig.protocol.ClientMsg<ig.toy.Press>) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    while !c.is_open {
+        if c.over is .Some(why) { fail Stuck { what: "a server that lets one in ($why)" } }
+        if std.sys.Clock.now() > until { fail Stuck { what: "a server that lets one in" } }
+        c.hear(20 * MS)?
+    }
+    if c.net.send(c.id, ig.protocol.encode(what)) == .Taken {
+        c.net.flush()
+        return
+    }
+    fail unexpected("a link that takes what is said (over: ${c.over})", c.next()?)
+}
+
+/// The first message on every connection.
+fn Dialler.hello(mut c: Dialler, g: Greeting) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let game = ig.toy.toy() catch { why => fail Stuck { what: "the toy ($why)" } }
+    let pack = ig.data.Pack.read("toy/data") catch {
+        std.sys.IoError { kind, path } => fail Stuck { what: "the toy's data ($path: $kind)" },
+        why => fail Stuck { what: "the toy's data ($why)" },
+    }
+    let data = g.data ?? pack.fingerprint(ig.data.MAIN) ?? 0
+    c.tell(.Hello {
+        protocol: ig.protocol.PROTOCOL_VERSION, game: game.name.clone(), schema: game.layout.fingerprint, data,
+        auth: g.auth.clone(), partition: g.partition.clone(), play: g.play.clone(), found: g.found.clone(), state_interval: 1,
+        known: std.Default.default(),
+    })?
+}
+
+/// The next message, states and what goes with them left out; none once the connection is over.
+fn Dialler.next(mut c: Dialler) -> Option<ig.protocol.ServerMsg> needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    loop {
+        while c.heard.pop_front() is .Some(message) {
+            match message {
+                .State(_) | .Update(_) | .Content(_) | .Rate { .. } | .Pong { .. } => {},
+                .Moved { .. } => {
+                    c.epoch += 1
+                    c.seq = 0
+                    return .Some(message)
+                },
+                _ => return .Some(message),
+            }
+        }
+        if c.over is .Some(_) { return .None }
+        if std.sys.Clock.now() > until { fail Stuck { what: "a server that says more than states" } }
+        c.hear(50 * MS)?
+    }
+}
+
+/// Waits for a state, whatever comes before it.
+fn Dialler.state(mut c: Dialler) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    while std.sys.Clock.now() < until {
+        while c.heard.pop_front() is .Some(message) { if message is .State(_) | .Update(_) { return } }
+        if c.over is .Some(_) { break }
+        c.hear(50 * MS)?
+    }
+    fail Stuck { what: "a state" }
+}
+
+priv fn unexpected(what: str, got: Option<ig.protocol.ServerMsg>) -> Stuck {
+    let said = match got {
+        .Some(.Refused { kind, reason }) => "a refusal: $kind, $reason",
+        .Some(.Welcome { partition, .. }) => "a welcome in `$partition`",
+        .Some(.Redirect { url, partition, .. }) => "a redirect to `$partition` at $url",
+        .Some(.Characters { why, .. } | .PlaceNeeded { why, .. }) => "a choice to make: $why",
+        .Some(.Screening(what)) => "$what",
+        .Some(_) => "another message",
+        .None => "the connection over",
+    }
+    Stuck { what: "$what (got $said)" }
+}
+
+/// Let in: the partition it plays in, its character, and the token that signs its account in.
+fn Dialler.welcome(mut c: Dialler) -> (str, u64, str) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let got = c.next()?
+    if got is .Some(.Welcome { partition, character, token, .. }) { return (partition.clone(), character, token.clone()) }
+    fail unexpected("a welcome", got)
+}
+
+/// Told to go on elsewhere: at which URL, with which ticket, in which partition.
+fn Dialler.redirect(mut c: Dialler) -> (str, str, str) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let got = c.next()?
+    if got is .Some(.Redirect { url, ticket, partition, .. }) { return (url.clone(), ticket.clone(), partition.clone()) }
+    fail unexpected("a redirect", got)
+}
+
+fn Dialler.refused(mut c: Dialler) -> ig.protocol.Refusal needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let got = c.next()?
+    if got is .Some(.Refused { kind, .. }) { return kind }
+    fail unexpected("a refusal", got)
+}
+
+/// Holds `buttons` with `arg` for a moment, then nothing, so that the next ones act too: unless that sent it on.
+fn Dialler.press(mut c: Dialler, buttons: u32, arg: u32 = 0) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    for command in [ig.toy.Press { buttons, arg }, ig.toy.Press {}] {
+        c.seq += 1
+        c.tell(.Input { epoch: c.epoch, seq: c.seq, command: ig.kernel.Sent<ig.toy.Press> { command } })?
+        c.linger(HOLD)?
+        if c.over is .Some(_) { return }
+    }
+}
+
+fn Dialler.say(mut c: Dialler, to: ig.protocol.Audience, text: str) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    c.tell(.Say { to, text: text.clone() })?
+}
+
+fn Dialler.screen(mut c: Dialler, move ask: ig.protocol.ScreenAsk) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    c.tell(.Screen(ask))?
+}

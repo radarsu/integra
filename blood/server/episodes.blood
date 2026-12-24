@@ -1,0 +1,231 @@
+/// The episodes there are to watch: those going on in the hosted partitions (`ig.kernel.Observed.listed`, asked every
+/// [[EPISODES_EVERY]] ticks), and those over that the game kept and the recordings hold, newest first.
+///
+/// A kept episode is written to its partition's run, a line of [[EPISODES_FILE]] beside the inputs it replays from. A
+/// server starting reads every run of the recordings' directory this build can replay (`ig.host.replayable`): replays
+/// expire with the build.
+namespace ig.server
+
+/// How often the episodes of a partition are asked for, in ticks.
+pub const EPISODES_EVERY: u64 = 15
+/// How many episodes over are listed (the newest), and how many of them a listing sends.
+pub const MAX_PAST: u64 = 200
+pub const LISTED_PAST: u64 = 60
+
+/// An episode going on in a hosted partition.
+pub struct LiveEpisode {
+    pub key: u64
+    pub partition: Key
+    pub episode: ig.kernel.Episode
+    /// Everyone who has taken part so far (the game lists only those still in the world).
+    pub participants: Vec<ig.kernel.Participant>
+    /// When it began, in Unix seconds.
+    pub began: u64
+}
+
+/// An episode over, kept to replay: a line of [[EPISODES_FILE]].
+@derive(Eq, Show, std.Json)
+pub struct KeptEpisode {
+    pub partition: str
+    pub id: u64
+    pub started: u64
+    pub ended: u64
+    pub began: u64
+    pub participants: Vec<ig.kernel.Participant>
+    pub notable: bool
+    pub about: str
+}
+
+/// One of those kept, by its key, and the run it replays from ([[unplaced]] until its directory is known).
+pub struct PastEpisode { pub key: u64, pub run: str, pub kept: KeptEpisode }
+
+/// What changed when a partition's episodes were asked for.
+pub struct EpisodeChanges {
+    /// Episodes (their keys) someone new took part in, or that began.
+    pub joined: Vec<u64> = []
+    /// Episodes over, and the tick each ended at.
+    pub ended: Vec<(u64, u64)> = []
+    /// Those of them that are kept.
+    pub kept: Vec<KeptEpisode> = []
+}
+
+pub struct Catalogue {
+    priv next_key: u64 = 0
+    /// By key.
+    pub live: Vec<LiveEpisode> = []
+    /// Oldest first.
+    pub past: std.VecDeque<PastEpisode> = std.VecDeque.new()
+}
+
+/// The episodes kept by the runs in `runs` (a recordings directory: one directory per session, one per partition in
+/// it) that this build can replay, and what is wrong with those that do not read.
+pub fn Catalogue.load<S, C>(game: ig.kernel.Game<S, C>, build: ig.host.Build, runs: str) -> (Catalogue, Vec<str>)
+    needs { std.sys.Fs } {
+    let kept: Vec<PastEpisode> = []
+    let troubles: Vec<str> = []
+    for run in runs_in(runs) {
+        let fits: Option<ig.host.Manifest> = try ig.host.replayable(game, build, run)
+        if fits is .None { continue }
+        let path = std.path.join(run, EPISODES_FILE)
+        let read: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(text) = read else { continue }
+        for line in std.text.lines(text) {
+            let line_read: Result<KeptEpisode, std.json.Bad> = try std.json.decode(line)
+            match move line_read {
+                .Ok(episode) => kept.push(PastEpisode { key: 0, run: run.clone(), kept: episode }),
+                .Err(why) => troubles.push("$path: ${std.text.show(why)}"),
+            }
+        }
+    }
+    kept.sort_by { a, b =>
+        if a.kept.began != b.kept.began { a.kept.began.cmp(b.kept.began) } else { a.kept.started.cmp(b.kept.started) }
+    }
+    let c = Catalogue {}
+    let skipped = kept.len().saturating_sub(MAX_PAST)
+    let i: u64 = 0
+    for episode in move kept {
+        if i >= skipped {
+            episode.key = c.new_key()
+            c.past.push_back(episode)
+        }
+        i += 1
+    }
+    (c, troubles)
+}
+
+/// Every partition's run of every session in `runs`, in order.
+priv fn runs_in(runs: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for session in directories_in(runs) { found.append_move(directories_in(session)) }
+    found.sort()
+    found
+}
+
+priv fn directories_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    [std.path.join(dir, entry.name) for entry in entries if entry.kind == .Dir]
+}
+
+priv fn Catalogue.new_key(mut c: Catalogue) -> u64 {
+    c.next_key += 1
+    c.next_key
+}
+
+/// The live episode of `key`, by its place.
+pub fn Catalogue.live_at(c: Catalogue, key: u64) -> Option<u64> { c.live.find_index { l => l.key == key } }
+
+/// The run that was `run` is in `dir`; none: it came to nothing, and what it kept is not kept.
+pub fn Catalogue.placed(mut c: Catalogue, run: str, dir: Option<str>) {
+    for _ in 0..c.past.len() {
+        let .Some(one) = c.past.pop_front() else { return }
+        if one.run == run {
+            let .Some(dir) = dir else { continue }
+            one.run = dir.clone()
+        }
+        c.past.push_back(one)
+    }
+}
+
+/// The kept one of `key`, by its place.
+pub fn Catalogue.past_at(c: Catalogue, key: u64) -> Option<u64> {
+    for i in 0..c.past.len() { if c.past.get(i) is .Some(one) && one.key == key { return .Some(i) } }
+    .None
+}
+
+/// The episodes of hosted partition `partition` (named `name`) as the game lists them at `tick` (`now` in Unix seconds,
+/// ticking at `hz`); those no longer listed are over. One over that the game keeps, and `run` holds (the run being
+/// recorded), is kept.
+pub fn Catalogue.update(
+    mut c: Catalogue, partition: Key, name: str, move episodes: Vec<ig.kernel.Episode>, tick: u64, now: u64, hz: u32,
+    run: Option<str>
+) -> EpisodeChanges {
+    let changes = EpisodeChanges {}
+    let listed: Vec<u64> = []
+    for episode in move episodes {
+        if c.live.find_index({ l => l.partition == partition && l.episode.id == episode.id }) is .Some(i) {
+            if c.live[i].take_in(episode.participants) { changes.joined.push(c.live[i].key) }
+            c.live[i].episode = episode
+            listed.push(c.live[i].key)
+        } else {
+            let key = c.new_key()
+            let ago = tick.saturating_sub(episode.started) / std.num.max(hz, 1).to_u64()
+            let participants = episode.participants.clone()
+            c.live.push(LiveEpisode { key, partition, episode, participants, began: now.saturating_sub(ago) })
+            changes.joined.push(key)
+            listed.push(key)
+        }
+    }
+    for l in move std.mem.take(mut c.live) {
+        if l.partition != partition || listed.contains(l.key) {
+            c.live.push(l)
+            continue
+        }
+        let LiveEpisode { key, episode, participants, began, .. } = move l
+        changes.ended.push((key, episode.last))
+        let .Some(dir) = run else { continue }
+        if !episode.keep { continue }
+        let kept = KeptEpisode {
+            partition: name.clone(), id: episode.id, started: episode.started, ended: episode.last, began, participants,
+            notable: episode.notable, about: episode.about,
+        }
+        changes.kept.push(kept.clone())
+        c.past.push_back(PastEpisode { key, run: dir.clone(), kept })
+        if c.past.len() > MAX_PAST { let _ = c.past.pop_front() }
+    }
+    changes
+}
+
+/// Those taking part now join those who did: whether someone is new.
+priv fn LiveEpisode.take_in(mut l: LiveEpisode, now: Vec<ig.kernel.Participant>) -> bool {
+    let is_joined = false
+    for p in now {
+        match l.participants.find_index({ known => known.actor == p.actor }) {
+            .Some(i) => l.participants[i] = p.clone(),
+            .None => {
+                l.participants.push(p.clone())
+                is_joined = true
+            },
+        }
+    }
+    is_joined
+}
+
+/// Where an episode going on is played: its partition's name, and the tick that is at.
+pub struct Standing { pub name: str, pub tick: u64 }
+
+/// Every episode, for the control plane (`ig.cluster.ControlRequest.Showing`): those going on, then the newest kept,
+/// with this node's own keys. `place` says where a hosted partition stands, `watchers` how many watch an episode.
+pub fn Catalogue.shown(c: Catalogue, place: Key -> Option<Standing>, hz: u32, watchers: u64 -> u32) -> Vec<ig.cluster.Shown> {
+    let out = c.listing(place, hz, watchers)
+    for i in 0..out.len() { if out[i].live { out[i].seconds = 0 } }
+    [
+        ig.cluster.Shown {
+            key: l.key, partition: l.partition.clone(), live: l.live, began: l.began, seconds: l.seconds,
+            participants: l.participants.clone(), notable: l.notable, about: l.about.clone(), watchers: l.watchers,
+        } for l in out
+    ]
+}
+
+/// The same as clients are told them: one going on with how long it has.
+pub fn Catalogue.listing(c: Catalogue, place: Key -> Option<Standing>, hz: u32, watchers: u64 -> u32) -> Vec<ig.protocol.Listed> {
+    let hz = std.num.max(hz, 1).to_u64()
+    let out: Vec<ig.protocol.Listed> = []
+    for l in c.live {
+        let .Some(stage) = place(l.partition) else { continue }
+        out.push(ig.protocol.Listed {
+            key: l.key, partition: stage.name.clone(), live: true, began: l.began,
+            seconds: (stage.tick.saturating_sub(l.episode.started) / hz).to_u32(), participants: l.participants.clone(),
+            notable: l.episode.notable, about: l.episode.about.clone(), watchers: watchers(l.key),
+        })
+    }
+    for i in 0..std.num.min(c.past.len(), LISTED_PAST) {
+        let .Some(past) = c.past.get(c.past.len() - 1 - i) else { break }
+        let k = past.kept
+        out.push(ig.protocol.Listed {
+            key: past.key, partition: k.partition.clone(), live: false, began: k.began,
+            seconds: (k.ended.saturating_sub(k.started) / hz).to_u32(), participants: k.participants.clone(),
+            notable: k.notable, about: k.about.clone(), watchers: watchers(past.key),
+        })
+    }
+    out
+}

@@ -34,12 +34,17 @@ pub struct RenderArgs {
 }
 
 const ACTOR: ActorId = ActorId(1);
+/// The most seconds `--settle` runs.
+const MOST_SETTLED: f32 = 600.0;
 
 pub fn render<P: Presenter>(args: RenderArgs) -> Result<Value, String> {
     let doc = args.doc.to_string_lossy().replace('\\', "/");
     let mut ui = Ui::load(&doc, &|path| std::fs::read(path).ok()).map_err(|e| e.to_string())?;
     if let Some(src) = ui.missing_icons().next() {
         return Err(format!("{doc}: icon {src} not found"));
+    }
+    if args.settle.is_nan() || args.settle > MOST_SETTLED {
+        return Err(format!("--settle: at most {MOST_SETTLED} seconds"));
     }
     // Linear, as `raster::draw` takes it.
     let background = hex_linear(&args.background).map_err(|e| format!("background {:?}: {e}", args.background))?;

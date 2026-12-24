@@ -1,0 +1,434 @@
+/// Settlements as data. A **recipe** (JSON, `recipe.blood`) describes a town: its core, kinds of road, how
+/// its streets grow, its districts, the archetypes of its buildings, what it gathers where, its landmarks
+/// and what all of it is made of. Planning it on a generated land with a seed ([[Settlement.plan]]) gives a
+/// town that makes sense of the ground it stands on; or the recipe places its town by hand, every building,
+/// road and small thing where it says, and the planner only builds them.
+///
+/// ```text
+/// land ─► core (square plaza) ─► spots held ─► routes ─► edge ─► exits ─► gates ─► resources ─► landmark sites
+///      ─► rings ─► grid ─► streets grow ─► loops ─► views ─► centrality ─► landmarks, the plaza's frame
+///      ─► wall ─► lots ─► pruned ways ─► bridges ─► enclosure ─► furnishings ─► life ─► after the town ─► later
+/// ```
+///
+/// **Rules first, looks apart.** Planning makes only what the rules read: pieces, storeys, doors, stairs,
+/// windows, anchors. What is only drawn is decor a building is dressed with from the [[Hook]]s its [[Style]]
+/// left while it built it: never more than [[PROUD]] out of its pieces, soft things excepted, and never part
+/// of the town's [[Settlement.fingerprint]].
+///
+/// **Deterministic.** Players collide with the town, so planning follows the simulation's maths: basic
+/// operations and square roots of 32-bit floats, `min` and `max` as comparisons, every stage and building
+/// drawing from its own seeded stream, searches ordered totally (cost, then node). The server and every
+/// client plan the same town bit for bit.
+///
+/// This file is what a planned town is. `docs/architecture/settlements.md` says why it is planned so.
+namespace ig.settlement
+
+/// No road, lot, building or piece: what an index is where there is none.
+pub const NONE: u32 = std.u32.MAX
+
+/// A stretch of one of the town's lists: a building's pieces, its rooms.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Span { pub start: u32, pub end: u32 }
+
+@inline pub fn Span.len(s: Span) -> u64 { (s.end - s.start).to_u64() }
+
+/// What of `list` a building's `span` of it is.
+@inline
+pub fn Span.of<T>(s: Span, list: [T]) -> [T] { list[s.start.to_u64()..s.end.to_u64()] }
+
+/// The town's plaza ([[Core]]): a square of levelled, paved ground round its core, its sides along the axes,
+/// the core's landmark at its `head` facing it, and the ways out of it through the middle of its other sides.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Plaza {
+    /// Its middle (the town's core).
+    pub centre: ig.math.Vec2
+    /// Half its side, metres.
+    pub half: f32
+    /// The side the core's landmark stands at, facing the plaza (quarter turns as [[forward]]), if one does.
+    pub head: Option<u8>
+    /// How wide each mouth is (none: roads leave it anywhere).
+    pub mouth: Option<f32>
+}
+
+@inline pub fn Plaza.rect(p: Plaza) -> Rect { Rect.round(p.centre, ig.math.vec2(p.half, p.half)) }
+
+pub fn Plaza.contains(p: Plaza, x: f32, z: f32) -> bool { p.rect().holds(ig.math.vec2(x, z)) }
+
+/// The point `t` of the way round its edge (0..1, wrapping: from the middle of its +X side, towards +Z),
+/// `inset` metres in from it: what things set evenly round it stand on.
+pub fn Plaza.edge_at(p: Plaza, t: f32, inset: f32) -> ig.math.Vec2 {
+    p.centre.add(on_square(t).scale(p.half - inset))
+}
+
+/// Whether a road leaves it by `side` (quarter turns): by every side but its head's.
+@inline pub fn Plaza.is_mouth(p: Plaza, side: u8) -> bool { !(p.head is .Some(head) && head == side) }
+
+/// The town's edge ([[TownEdge]]): a closed line round its core the town is planned within and around, closed
+/// by its wall or by the land itself (water, steep ground), and the gates where its roads cross it.
+@derive(Eq, Show, std.Json)
+pub struct Boundary {
+    /// Its line, closed (the last point runs on to the first), a couple of metres between points.
+    pub points: Vec<ig.math.Vec2>
+    /// Per point: whether the land closes the town along the stretch from it to the next.
+    pub natural: Vec<bool>
+    /// Per point: whether the wall stands along the stretch from it to the next. Where neither, the edge is
+    /// open: still kept (no lot, no road but through a gate), unwalled.
+    pub walled: Vec<bool>
+    /// Where roads cross it, in the order the roads were laid.
+    pub gates: Vec<Gate>
+}
+
+/// Where a road crosses the town's edge.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Gate {
+    /// An index into the town's roads.
+    pub road: u32
+    /// Where its centre line crosses the edge.
+    pub at: ig.math.Vec3
+    /// The way out of the town along it there (level, unit).
+    pub out: ig.math.Vec2
+}
+
+/// Whether a world point lies inside the line (crossings counted along +x).
+pub fn Boundary.contains(b: Boundary, x: f32, z: f32) -> bool {
+    let n = b.points.len()
+    let inside = false
+    for k in 0..n {
+        let a = b.points[k]
+        let c = b.points[if k + 1 == n { 0 } else { k + 1 }]
+        if (a.y > z) != (c.y > z) && x < a.x + (z - a.y) / (c.y - a.y) * (c.x - a.x) { inside = !inside }
+    }
+    inside
+}
+
+/// The length of the stretch from point `k` to the next.
+priv fn stretch_length(points: Vec<ig.math.Vec2>, k: u64) -> f32 {
+    points[k].distance(points[(k + 1) % points.len()])
+}
+
+/// Its length, metres.
+pub fn Boundary.length(b: Boundary) -> f32 {
+    let sum = 0.0f32
+    for k in 0..b.points.len() { sum += stretch_length(b.points, k) }
+    sum
+}
+
+/// How much of its length the land closes (rather than a wall), 0..1.
+pub fn Boundary.natural_share(b: Boundary) -> f32 {
+    let total = b.length()
+    if total <= 0.0 { return 0.0 }
+    let natural = 0.0f32
+    for k in 0..b.points.len() { if b.natural[k] { natural += stretch_length(b.points, k) } }
+    natural / total
+}
+
+/// A resource site: where something is gathered.
+@derive(Copy, Eq, Show)
+pub struct Site {
+    /// An index into the recipe's resources.
+    pub resource: u16
+    pub at: ig.math.Vec3
+    pub radius: f32
+}
+
+/// One road: a centre line of points about a metre apart, `y` its surface.
+@derive(Eq, Show, std.Json)
+pub struct Road {
+    /// An index into the recipe's kinds of road.
+    pub kind: u16
+    pub points: Vec<ig.math.Vec3>
+    /// What each stretch between two points is (one fewer than points).
+    pub ways: Vec<Way>
+    pub width: f32
+}
+
+/// What a stretch of road is.
+@derive(Copy, Eq, Show, std.Json, std.arena.Ordinal)
+pub enum Way { Ground, Stairs, Bridge }
+
+/// A plot of land a building stands on.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Lot {
+    /// On the ground, of the building's walls.
+    pub footprint: Rect
+    /// Quarter turns about +Y of the building's front (0 +Z, 1 +X, 2 -Z, 3 -X).
+    pub facing: u8
+    /// An index into the recipe's districts (`std.u8.MAX`: none: a landmark's or a resource's).
+    pub district: u8
+    pub foundation: Foundation
+    /// Floor level, and the lowest ground under the footprint.
+    pub floor: f32
+    pub base: f32
+    /// The road it fronts ([[NONE]]: none).
+    pub road: u32
+    pub building: u32
+    /// How well-off it is, from the core outward: 0 the richest, up to the number of
+    /// [[Composition]] `wealth` bounds.
+    pub wealth: u8
+    /// The ground kept behind it for its garden, if its archetype keeps one ([[Garden]]).
+    pub garden: Option<Rect>
+    /// The ground kept before its front door, if its archetype keeps one ([[Front]]).
+    pub front: Option<Rect>
+}
+
+/// Its frontage: the two ends of the edge it shows its street (its front yard's outer edge, else its
+/// footprint's front).
+pub fn Lot.frontage(lot: Lot) -> (ig.math.Vec2, ig.math.Vec2) {
+    let r = lot.front ?? lot.footprint
+    match lot.facing & 3 {
+        0 => (ig.math.vec2(r.x0, r.z1), ig.math.vec2(r.x1, r.z1)),
+        1 => (ig.math.vec2(r.x1, r.z0), ig.math.vec2(r.x1, r.z1)),
+        2 => (ig.math.vec2(r.x0, r.z0), ig.math.vec2(r.x1, r.z0)),
+        _ => (ig.math.vec2(r.x0, r.z0), ig.math.vec2(r.x0, r.z1)),
+    }
+}
+
+/// Its garden's ground at `share` of its depth (one of [[Garden]]'s `sizes`): the part nearest the building.
+pub fn Lot.garden_at(lot: Lot, share: f32) -> Option<Rect> {
+    let .Some(g) = lot.garden else { return .None }
+    let w = (g.x1 - g.x0) * share
+    let d = (g.z1 - g.z0) * share
+    // The building's back faces the way opposite its front.
+    .Some(match lot.facing & 3 {
+        0 => Rect { z0: g.z1 - d, ..g },
+        1 => Rect { x0: g.x1 - w, ..g },
+        2 => Rect { z1: g.z0 + d, ..g },
+        _ => Rect { x1: g.x0 + w, ..g },
+    })
+}
+
+/// A held form: a building the town plans for a game to stand later, in place of the building it is a form of
+/// or beside it. Planned with the rest, it stands only where the game says it does: until then it is as if it
+/// were not there, and what asks the plan without asking the game leaves it out.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Held {
+    /// The building it is a form of.
+    pub of: u32
+    pub form: Form
+}
+
+/// What a held form is to the building it is a form of.
+@derive(Copy, Eq, Show, Ord)
+pub enum Form {
+    /// The building raised by its archetype's [[Raise]]: it stands instead of the building.
+    Raised
+    /// Its garden at size `n` (an index into its archetype's [[Garden]] `sizes`): stands behind it.
+    Garden(u8)
+}
+
+/// A number of its own (for a held form's stable key).
+pub fn Form.code(f: Form) -> u8 { match f { .Raised => 1, .Garden(n) => 2 + n } }
+
+/// What a building is.
+@derive(Copy, Eq, Show)
+pub enum What {
+    /// An archetype's (an index into the recipe's archetypes).
+    Archetype(u16)
+    /// A road's bridge (an index into the roads).
+    Bridge(u32)
+    /// A furnishing (an index into the recipe's furnishings).
+    Item(u16)
+    /// A run of wall, fence or hedge closing open frontage along a road (an index into the roads).
+    Enclosure(u32)
+    /// A garden behind a building of an archetype: always a held form.
+    Garden(u16)
+    /// The town's wall along its edge (the `n`th run of it, between the land's own edges and its gates).
+    Wall(u32)
+}
+
+/// Its kind and which it is, for its stable key.
+priv fn what_key(w: What) -> (u8, u32) {
+    match w {
+        .Archetype(a) => (0, a.to_u32()),
+        .Bridge(road) => (1, road),
+        .Item(i) => (2, i.to_u32()),
+        .Enclosure(road) => (3, road),
+        .Garden(a) => (4, a.to_u32()),
+        .Wall(n) => (5, n),
+    }
+}
+
+/// One building (or bridge, or furnishing): what of the town's lists are its own.
+@derive(Copy, Eq, Show)
+pub struct Building {
+    pub what: What
+    /// The lot it stands on ([[NONE]]: none).
+    pub lot: u32
+    /// Floor-level centre of its footprint, and which way it faces.
+    pub origin: ig.math.Vec3
+    pub facing: u8
+    pub floors: u8
+    pub purpose: Purpose
+    /// Its pieces' box (a point at its origin when it has none: a field of crops).
+    pub bounds: ig.math.Aabb
+    pub pieces: Span
+    pub hooks: Span
+    pub storeys: Span
+    pub doors: Span
+    pub stairs: Span
+    pub windows: Span
+    /// What an archetype's building was built on (none for a bridge or a furnishing).
+    pub plot: Option<Plot>
+    /// A key that survives replanning as long as the building stands where it did, as what it was: its kind
+    /// and position, hashed; a held form's, the key of the building it is a form of and its form, hashed.
+    pub stable: u64
+    /// What it is, if it is a held form: one a game stands, or not.
+    pub held: Option<Held>
+}
+
+/// A solid of one material: what is collided with, what is drawn, and what breaks. Its hull is all three.
+@derive(Eq, Show)
+pub struct Piece {
+    pub hull: ig.spatial.Hull
+    /// An index into the recipe's materials (in name order).
+    pub material: u16
+    /// The material its upright faces are drawn in where they are not its own (a gable's end walls under its
+    /// roof's tiles); its own otherwise.
+    pub trim: u16
+    /// Drawn as part of something round about this point: its upright faces' normals turn about it, so many
+    /// sectors shade as one round surface. Drawing only.
+    pub round: Option<ig.math.Vec2>
+    pub building: u32
+    /// Pieces of the same building (indices within it) it rests on: it falls when all are gone. Empty: it
+    /// stands on the ground.
+    pub rests_on: Vec<u16>
+    pub role: Role
+    /// Whether its faces are drawn. Lattices' are not (a railing, a fence, bracing): their decor stays within
+    /// them and shows they are there.
+    pub drawn: Drawn
+    /// The next bay of a run: the same solid as the piece before it, cut across where they meet, so a blow
+    /// breaks the bays it reaches and the rest of the run stands. Drawn as one with the bays beside it.
+    pub joined: bool
+}
+
+/// What a piece is drawn from.
+@derive(Copy, Eq, Show)
+pub enum Drawn { Faces, Decor }
+
+/// A window: an opening in a wall a body can pass through when it opens it. The wall is solid to all else.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    /// The wall it is in (an index into the town's pieces).
+    pub piece: u32
+    /// The opening through the wall: its width and height in the wall's face, the wall's thickness through.
+    pub opening: ig.math.Aabb
+    /// The way the wall's outside faces (level, unit).
+    pub out: ig.math.Vec3
+}
+
+/// A room of a building: a storey's floor and the space over it, inside its walls.
+@derive(Copy, Eq, Show)
+pub struct Storey {
+    pub building: u32
+    /// The height of what is walked on.
+    pub floor: f32
+    /// Inside its walls (a round room's square round its circle), from its floor to its ceiling.
+    pub room: ig.math.Aabb
+    /// The floor its style kept clear of furnishings for what whoever lives there brings, if any.
+    pub open: Option<ig.math.Aabb>
+}
+
+/// A doorway: an open hole through a building's walls into a storey, at least [[DOORWAY_WIDTH]] wide and
+/// [[DOORWAY_HEIGHT]] tall, nothing solid and nothing drawn in it.
+@derive(Copy, Eq, Show)
+pub struct Door {
+    pub building: u32
+    /// The storey it opens into (an index into the town's storeys).
+    pub storey: u32
+    /// Its width and height in the wall's face, the wall's thickness through; its bottom is the floor.
+    pub opening: ig.math.Aabb
+    /// The way out (level, unit).
+    pub out: ig.math.Vec3
+}
+
+/// The least a [[Door]]'s opening is across and from its floor up, metres.
+pub const DOORWAY_WIDTH: f32 = 2.0
+pub const DOORWAY_HEIGHT: f32 = 3.0
+
+/// Its opening's width along its wall and its height.
+pub fn Door.size(d: Door) -> ig.math.Vec2 {
+    let s = d.opening.max.sub(d.opening.min)
+    ig.math.vec2(s.x * d.out.z.abs() + s.z * d.out.x.abs(), s.y)
+}
+
+/// A stair from one storey up to the next: a straight flight along a wall, collided with as a ramp through its
+/// steps' nosings no steeper than a walker stands on, under a stairwell long enough for a body's head.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stair {
+    pub building: u32
+    /// The ramp (an index into the town's pieces).
+    pub piece: u32
+    /// The storeys it joins: from below, to above.
+    pub from: u32
+    pub to: u32
+    /// The middle of its foot on the lower floor and of its head on the upper one.
+    pub foot: ig.math.Vec3
+    pub head: ig.math.Vec3
+    /// Across the flight, metres.
+    pub width: f32
+}
+
+/// What a piece is to its building.
+@derive(Copy, Eq, Show, std.Json, std.arena.Ordinal)
+pub enum Role {
+    /// A plinth from the ground to the floor.
+    Plinth
+    /// A retaining wall holding a terrace.
+    Retaining
+    /// A post or a pile under a deck, a pillar.
+    Post
+    /// A deck on posts, a bridge's deck.
+    Deck
+    Wall
+    /// A floor between storeys, a ceiling.
+    Floor
+    Roof
+    /// A parapet, a railing, a balcony.
+    Rail
+    Beam
+    /// A water tank, a lamp, a crate: something small.
+    Fixture
+    /// A plot's wall, fence or hedge, a party wall closing the gap between two buildings of a row.
+    Enclosure
+}
+
+/// What it is called, in lower case (`retaining wall`).
+pub fn Role.name(r: Role) -> str {
+    match r {
+        .Plinth => "plinth",
+        .Retaining => "retaining wall",
+        .Post => "post",
+        .Deck => "deck",
+        .Wall => "wall",
+        .Floor => "floor",
+        .Roof => "roof",
+        .Rail => "rail",
+        .Beam => "beam",
+        .Fixture => "fixture",
+        .Enclosure => "enclosure",
+    }
+}
+
+/// A place life happens: what a game's people and animals go about between.
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    pub kind: AnchorKind
+    pub at: ig.math.Vec3
+    /// How many: residents of a home, workers at a workplace, animals in a pasture.
+    pub capacity: u16
+    /// The building ([[NONE]]: none), or the resource site for work outside.
+    pub building: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnchorKind {
+    Home
+    /// Work, at a resource (an index into the recipe's resources) or none (a shop, an office).
+    Work(Option<u16>)
+    /// Where people meet: the plaza, a market street.
+    Gathering
+    /// Grazing for animals: fields.
+    Pasture
+    /// Where wild animals keep away from people: deep forest, the far shore.
+    Wild
+}

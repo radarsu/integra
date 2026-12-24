@@ -1,0 +1,239 @@
+/// `prop`: build a prop recipe for a few seeds and draw them side by side on a patch of ground in daylight, with what
+/// was built. How its author works: edit the recipe, draw, look, repeat.
+namespace ig.cli
+
+@derive(Copy, Eq, cli.Value)
+pub enum DetailChoice {
+    Full
+    Far
+    Distant
+    Horizon
+    /// Every level, one row each (same camera), top to bottom: full, far, distant, horizon.
+    All
+}
+
+/// Build a prop recipe for a few seeds and render them side by side, with a report of what was built.
+@derive(cli.Command)
+priv struct PropArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+    /// Where to write the PNG.
+    @cli.Command(value_name: "PNG")
+    out: str
+    /// Seed of the first variant; the others take the next seeds.
+    seed: u64 = 1
+    /// How many variants, side by side.
+    variants: u32 = 4
+    /// The level of detail to draw (default: full), or `all`, a row each.
+    detail: DetailChoice = .Full
+    /// Size of each picture, WIDTHxHEIGHT (with `--detail all`, one per row).
+    size: str = "1280x720"
+    /// Distance from the camera to where it looks, metres (default: the variants fill the frame).
+    distance: Option<f32>
+    /// Height of the camera's eye above the ground, metres (default: a little above where it looks).
+    eye_height: Option<f32>
+    /// Height the camera looks at, metres (default: halfway up the tallest variant).
+    look_height: Option<f32>
+    /// Which variant the camera centres on (0 is the first; default: the middle of them all).
+    focus: Option<u32>
+    /// Where the camera stands round the props, degrees (0: in front, on +Z; 90: on +X).
+    yaw: f32 = 25.0
+    /// Direction towards the sun, X,Y,Z (default: the game's, from behind the camera's right).
+    ///
+    /// Try `-0.5,0.4,-0.6` to see light through the leaves.
+    sun: Option<str>
+    /// Mist density per metre instead of daylight's (0: no mist and no haze either, to judge colours up close).
+    fog: Option<f32>
+}
+
+/// Triangles each level of detail can afford in a prop scattered in thousands (a forest's trees), finest first.
+priv const BUDGETS: [u64; 4] = [15000, 5000, 1000, 250]
+
+pub fn prop(mut p: Program)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ig.gpu.Driver, ig.render.Shaders } {
+    p.offer<PropArgs>("prop") { a => try a.run() }
+}
+
+/// The renderer's shading for a prop part's.
+fn shading_of(shading: ig.props.Shading) -> ig.render.Shading {
+    match shading { .Plain => .Plain, .Ground => .Ground, .Stone => .Stone, .Bark => .Bark, .Foliage => .Foliage }
+}
+
+/// A prop's vertices as the renderer takes them.
+fn prop_vertices(vertices: [ig.props.Vertex]) -> Vec<ig.render.MeshVertex> {
+    [ig.render.MeshVertex {
+        position: v.position, normal: v.normal, color: v.color, occlusion: v.occlusion, sway: v.sway, params: v.params
+    } for v in vertices]
+}
+
+/// Every part of `prop` on the GPU, each a mesh with its own shading.
+fn upload_prop(mut r: ig.render.Renderer, prop: ig.props.Prop) -> Vec<ig.render.MeshId> {
+    [
+        r.meshes.statics.upload(mut r.core, prop_vertices(part.vertices), part.indices, shading_of(part.shading))
+        for part in prop.parts
+    ]
+}
+
+/// What a prop built: counts per part, bounds, how long it took.
+priv fn prop_told(prop: ig.props.Prop, seed: u64, ms: f64) -> std.json.Value {
+    ig.kernel.json_object([
+        ("seed", json_u64(seed)), ("triangles", json_u64(prop.triangles())),
+        ("vertices", json_u64(prop.parts.fold(0u64, { sum, p => sum + p.vertices.len() }))),
+        ("parts", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("shading", ig.kernel.json_str(std.text.ascii_lower_str(variant_name("${p.shading}")))), ("triangles", json_u64(p.triangles())),
+                ("vertices", json_u64(p.vertices.len()))
+            ]) for p in prop.parts
+        ])),
+        ("bounds", ig.kernel.json_list([json_point_to(prop.bounds.min, 100.0), json_point_to(prop.bounds.max, 100.0)])),
+        ("build_ms", json_rounded(ms, 100.0))
+    ])
+}
+
+/// A square of forest floor (soil and grass) `side` metres across, `cells` to a side, round the origin.
+fn ground_patch(side: f32, cells: u32) -> (Vec<ig.render.MeshVertex>, Vec<u32>) {
+    let color = ig.math.hex_linear("#5a6440") ?? ig.math.MISSING
+    let vertices: Vec<ig.render.MeshVertex> = []
+    for j in 0..cells + 1 {
+        for i in 0..cells + 1 {
+            vertices.push(ig.render.MeshVertex {
+                position: ig.math.vec3(
+                    (i.to_f32() / cells.to_f32() - 0.5) * side, 0.0, (j.to_f32() / cells.to_f32() - 0.5) * side
+                )
+                normal: ig.math.Vec3.UP, color, params: ig.math.vec3(0.0, 0.45, 0.55)
+            })
+        }
+    }
+    let row = cells + 1
+    let indices: Vec<u32> = []
+    for j in 0..cells {
+        for i in 0..cells {
+            let a = j * row + i
+            for k in [a, a + row, a + 1, a + 1, a + row, a + row + 1] { indices.push(k) }
+        }
+    }
+    (vertices, indices)
+}
+
+/// What is odd about full-detail props.
+priv fn prop_warnings(props: [ig.props.Prop], mut warnings: Vec<str>) {
+    for p in props {
+        let low = p.bounds.min.y
+        let tall = (p.bounds.max.y - low).max(0.1)
+        if low < -0.35 * tall || low > 0.05 * tall {
+            warnings.push("variant ${p.name}: its base is at y = ${hundredths(low)} m, not at the ground")
+        }
+        if p.parts.is_empty() { warnings.push("`${p.name}` built nothing") }
+    }
+}
+
+priv fn PropArgs.run(
+    a: PropArgs
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ig.gpu.Driver, ig.render.Shaders } fails { Failed } {
+    let (width, height) = parse_size(a.size)?
+    let sun = if a.sun is .Some(text) { parse_xyz(text)? } else { SUN }
+    let text = read_text(a.recipe)?
+    let recipe = ig.props.Recipe.from_json(text) catch { why =>
+        fail Failed { why: "${a.recipe}: ${why.why}" }
+    }
+    let count = std.num.clamp(a.variants, 1, 16).to_u64()
+    let seeds = [a.seed.wrapping_add(i) for i in 0..count]
+    let warnings: Vec<str> = []
+
+    // Everything is built first, and told of, even the levels not drawn.
+    let built: Vec<Vec<ig.props.Prop>> = []
+    let levels: Vec<(str, std.json.Value)> = []
+    for d in ig.props.Detail.ALL {
+        let name = std.text.ascii_lower_str(variant_name("$d"))
+        let props: Vec<ig.props.Prop> = []
+        let variants: Vec<std.json.Value> = []
+        for seed in seeds {
+            let began = std.sys.Clock.now()
+            let made = ig.props.build(recipe, seed, d)
+            variants.push(prop_told(made, seed, milliseconds(began)))
+            props.push(move made)
+        }
+        let most = props.fold(0u64, { most, p => std.num.max(most, p.triangles()) })
+        let sum = props.fold(0u64, { sum, p => sum + p.triangles() })
+        let budget = BUDGETS[d.index()]
+        if most > budget {
+            warnings.push("$name: up to $most triangles, over the $budget a prop drawn in thousands can afford")
+        }
+        levels.push((name, ig.kernel.json_object([
+            ("max_triangles", json_u64(most)), ("mean_triangles", json_u64(sum / count)),
+            ("variants", ig.kernel.json_list(variants))
+        ])))
+        built.push(move props)
+    }
+    prop_warnings(built[0], mut warnings)
+
+    // The variants stand along X, each in a slot as wide as the widest, centred on the origin.
+    let (widest, tallest): (f32, f32) = (0.5, 0.3)
+    for p in built[0] {
+        let size = p.bounds.max.sub(p.bounds.min)
+        widest = widest.max(size.x.max(size.z))
+        tallest = tallest.max(p.bounds.max.y)
+    }
+    let slot = widest * 1.1
+    let offsets = [(i.to_f32() - (count - 1).to_f32() * 0.5) * slot for i in 0..count]
+    let span = slot * count.to_f32()
+
+    // The camera stands at `yaw` round them, slightly above, framing them all (or the one in focus).
+    let aspect = width.to_f32() / height.to_f32()
+    let fov_y = radians(40.0)
+    let tan = ig.math.tan(fov_y * 0.5)
+    let focus_x = match a.focus { .Some(f) => offsets[std.num.min(f.to_u64(), count - 1)], .None => 0.0 }
+    let look_y = a.look_height ?? tallest * 0.5
+    let by_width = (if a.focus.is_some() { slot } else { span }) * 0.5 / (tan * aspect)
+    let by_height = tallest * 0.55 / tan
+    let distance = (a.distance ?? by_width.max(by_height) * 1.08 + widest * 0.5).max(0.2)
+    let (sin, cos) = ig.math.sin_cos(radians(a.yaw))
+    let eye_y = a.eye_height ?? look_y + distance * 0.12
+    let flat = (distance * distance - (eye_y - look_y) * (eye_y - look_y)).max(0.01).sqrt()
+    let target = ig.math.vec3(focus_x, look_y, 0.0)
+    let eye = ig.math.vec3(focus_x + sin * flat, eye_y, cos * flat)
+    let reach = distance + span
+
+    let began = std.sys.Clock.now()
+    let r = open_renderer(width, height, ig.render.Settings {})?
+    let lighting = r.light.models.daylight(sun)
+    lighting.shadow_distance = (reach * 1.5).max(20.0)
+    if a.fog is .Some(density) {
+        lighting.fog.density = density.max(0.0)
+        if density <= 0.0 { lighting.fog.haze = 0.0 }
+    }
+    let (vertices, indices) = ground_patch((reach * 4.0).max(60.0), 160)
+    let ground = r.meshes.statics.upload(mut r.core, vertices, indices, .Ground)
+    let pictures: Vec<Image> = []
+    for d in ig.props.Detail.ALL {
+        let is_drawn = match a.detail {
+            .All => true, .Full => d is .Full, .Far => d is .Far, .Distant => d is .Distant, .Horizon => d is .Horizon,
+        }
+        if !is_drawn { continue }
+        let laid = Laid {}
+        laid.put(ground, ig.render.MeshInstance {})
+        let props = built[d.index()]
+        for i in 0..props.len() {
+            for mesh in upload_prop(mut r, props[i]) {
+                laid.put(mesh, ig.render.MeshInstance { at: ig.math.vec3(offsets[i], 0.0, 0.0) })
+            }
+        }
+        pictures.push(picture_of(mut r, laid.frame(
+                ig.render.Camera { eye, target, fov_y, near: 0.05, far: 4000.0 }, lighting
+        ))?)
+        for m in laid.meshes[1..] { if m is .Transient { mesh, .. } { r.meshes.statics.remove(mut r.core, mesh) } }
+    }
+    tiled(pictures, 1).save(a.out)?
+    let told = ig.kernel.json_object([
+        ("recipe", ig.kernel.json_str(a.recipe)), ("name", ig.kernel.json_str(recipe.name)),
+        ("kind", ig.kernel.json_str(match recipe.shape { .Plant(_) => "plant", .Rock(_) => "rock" })),
+        ("seeds", ig.kernel.json_list([json_u64(s) for s in seeds])), ("details", ig.kernel.json_object(levels)),
+        ("out", ig.kernel.json_str(a.out)),
+        ("camera", ig.kernel.json_object([("eye", json_point_to(eye, 100.0)), ("target", json_point_to(target, 100.0))])),
+        ("adapter", ig.kernel.json_str(adapter_told(r.core.gpu))), ("render_ms", json_tenths(milliseconds(began))),
+        ("warnings", json_strs(warnings))
+    ])
+    r.close()
+    told
+}

@@ -1,0 +1,258 @@
+/// An index of moving boxes: bodies whose boxes change every tick, asked which of them a region, a
+/// radius or a swept box reaches.
+namespace ig.spatial
+
+/// Boxes that move, each in the slot it was [[BodyIndex.push]]ed into, bucketed on a planar grid of
+/// square cells (`x` and `z`): which of them a region reaches, asked of the cells it covers instead of
+/// every box.
+///
+/// **Exact, in a fixed order.** A query answers every slot whose box, as last [[BodyIndex.set]], meets
+/// the region it is asked of (boxes that only touch meet), and no other, ascending: whatever the
+/// cells, the grid's history or the target. A caller that pushes its bodies in its own order (entity
+/// order) and tests each answer exactly in the order given gets what testing every body in turn would.
+///
+/// **Bodies move.** A box set anew moves to the cells it covers now, so an index kept through a pass
+/// that moves its bodies one after another answers for each as it is then. An index made before bodies
+/// moved answers for where they were: grow the region by the most any moved since (a superset), then
+/// test exactly.
+///
+/// A box too big for [[BodyIndex.SPAN]] cells either way is asked of every query; a query that would
+/// read more cells than there are boxes tests every box instead, and so does every query of an index of
+/// no more than [[BodyIndex.FEW]] boxes, which buckets none (testing a few boxes in turn costs less
+/// than looking up their cells).
+pub struct BodyIndex {
+    cell: f32
+    boxes: Vec<ig.math.Aabb> = []
+    /// The cells each slot is in, once the boxes are bucketed (more than [[BodyIndex.FEW]] of them were
+    /// pushed); empty before.
+    spans: Vec<Span> = []
+    /// Each cell anything was ever in: the first of its links, 0 when nothing is now.
+    cells: ig.math.Grid = ig.math.Grid {}
+    /// What every cell holds, each a list through `links` (one allocation for all of them; the first
+    /// is no link), and the first of the links let go of, to be used again.
+    links: Vec<Link> = [Link { slot: 0, next: 0 }]
+    free: u32 = 0
+    /// The slots in no cell: every query tests them.
+    loose: Vec<u32> = []
+}
+
+/// The most cells a box is put in along either axis: a bigger one is tested by every query.
+pub const BodyIndex.SPAN: i64 = 16
+/// The most boxes asked of in turn rather than bucketed: about where a pass asking each of them about
+/// the boxes round it costs the same either way, the cells costing less for every box past it.
+pub const BodyIndex.FEW: u64 = 128
+
+/// One slot in one cell, and the next link of that cell (0 the last). Whether the cell is in the first
+/// column and in the first row of the slot's cells are the top two bits of `next`: a slot in several
+/// cells is answered from the first of them a region covers.
+@derive(Copy)
+priv struct Link { slot: u32, next: u32 }
+priv const COLUMN: u32 = 0x8000_0000
+priv const ROW: u32 = 0x4000_0000
+priv const PLACE: u32 = 0x3fff_ffff
+
+/// Cells, both ends included; none when it ends before it starts.
+@derive(Copy, Eq)
+priv struct Span { from: ig.math.Coord, to: ig.math.Coord }
+priv const NOWHERE: Span = Span { from: ig.math.Coord { i: 1, j: 1 }, to: ig.math.Coord {} }
+
+/// An empty index of square cells `cell` wide (about the size of what queries ask round: a few metres
+/// for bodies a radius of a few metres is asked about).
+pub fn BodyIndex.new(cell: f32) -> BodyIndex {
+    assert cell.is_finite() && cell > 0.0
+    BodyIndex { cell }
+}
+
+/// Hold no box, keeping the storage.
+pub fn BodyIndex.clear(mut ix: BodyIndex) {
+    ix.boxes.clear()
+    ix.spans.clear()
+    ix.cells.clear()
+    ix.links.truncate(1)
+    ix.free = 0
+    ix.loose.clear()
+}
+
+/// How many slots it holds.
+@inline pub fn BodyIndex.len(ix: BodyIndex) -> u64 { ix.boxes.len() }
+@inline pub fn BodyIndex.is_empty(ix: BodyIndex) -> bool { ix.boxes.is_empty() }
+
+/// Slot `slot`'s box, as last set.
+@inline pub fn BodyIndex.get(ix: BodyIndex, slot: u32) -> ig.math.Aabb { ix.boxes[slot.to_u64()] }
+
+/// A new slot holding `bounds`: the next after the last.
+pub fn BodyIndex.push(mut ix: BodyIndex, bounds: ig.math.Aabb) -> u32 {
+    let slot = ix.boxes.len()
+    ix.boxes.push(bounds)
+    if slot == BodyIndex.FEW {
+        for s in 0..slot { ix.enter(s.to_u32(), ix.span(ix.boxes[s])) }
+    }
+    if slot >= BodyIndex.FEW { ix.enter(slot.to_u32(), ix.span(bounds)) }
+    slot.to_u32()
+}
+
+/// Slot `slot` holds `bounds` now (its body moved).
+pub fn BodyIndex.set(mut ix: BodyIndex, slot: u32, bounds: ig.math.Aabb) {
+    let i = slot.to_u64()
+    ix.boxes[i] = bounds
+    if ix.spans.is_empty() { return }
+    let span = ix.span(bounds)
+    if ix.spans[i] == span || (span == NOWHERE && ig.math.fault("spatial.grown_box_keeps_cells")) { return }
+    ix.leave(slot)
+    ix.enter(slot, span)
+}
+
+/// Every slot whose box meets `within` (touching counts), ascending, appended to `out`.
+pub fn BodyIndex.overlapping(ix: BodyIndex, within: ig.math.Aabb, mut out: Vec<u32>) {
+    let s = ix.covered(within)
+    let all = ix.spans.is_empty() || s == NOWHERE
+    if !all {
+        let wide = (s.to.i.to_i64() - s.from.i.to_i64() + 1).to_u64()
+        let deep = (s.to.j.to_i64() - s.from.j.to_i64() + 1).to_u64()
+        // Either alone rules it out, and their product cannot overflow once neither does.
+        let most = ix.boxes.len()
+        all = wide > most || deep > most || wide * deep > most
+    }
+    if all {
+        for i in 0..ix.boxes.len() {
+            if meets(ix.boxes[i], within) { out.push(i.to_u32()) }
+        }
+        return
+    }
+    let from = out.len()
+    for x in s.from.i..=s.to.i {
+        let column = if x == s.from.i { COLUMN } else { 0 }
+        for z in s.from.j..=s.to.j {
+            let first = ix.cells.slot(ig.math.coord(x, z))
+            if first == ig.math.Grid.NONE { continue }
+            let seen = column | (if z == s.from.j { ROW } else { 0 })
+            let at = first
+            while at != 0 {
+                let link = ix.links[at.to_u64()]
+                at = link.next & PLACE
+                if (link.next | seen) & (COLUMN | ROW) == (COLUMN | ROW) && meets(ix.boxes[link.slot.to_u64()], within) {
+                    out.push(link.slot)
+                }
+            }
+        }
+    }
+    for l in ix.loose {
+        if meets(ix.boxes[l.to_u64()], within) { out.push(l) }
+    }
+    sort_from(mut out, from)
+}
+
+/// Every slot whose box meets `within` handed to `each` in turn, ascending, and in an index of
+/// [[BodyIndex.FEW]] boxes or fewer every slot: candidates for a caller that tests each exactly itself,
+/// gathered nowhere where there are few (`scratch` holds what the cells answer).
+@inline
+pub fn BodyIndex.candidates(ix: BodyIndex, within: ig.math.Aabb, mut scratch: Vec<u32>, each: u32 -> ()) {
+    let _ = ix.any(within, mut scratch, { slot =>
+        each(slot)
+        false
+    })
+}
+
+/// Whether `pred` holds of a slot whose box meets `within` (or, in an index of [[BodyIndex.FEW]] boxes
+/// or fewer, of any slot): asked in turn until one does, for a caller whose `pred` holds of no slot
+/// whose box does not meet `within`.
+@inline
+pub fn BodyIndex.any(ix: BodyIndex, within: ig.math.Aabb, mut scratch: Vec<u32>, pred: u32 -> bool) -> bool {
+    let few = ix.spans.is_empty()
+    if !few {
+        scratch.clear()
+        ix.overlapping(within, mut scratch)
+    }
+    for i in 0..if few { ix.boxes.len() } else { scratch.len() } {
+        if pred(if few { i.to_u32() } else { scratch[i] }) { return true }
+    }
+    false
+}
+
+/// Every slot whose box may be within `radius` of `at` (those whose boxes meet the cube `radius` round
+/// it: every box within `radius`, and some at a corner further), ascending, appended to `out`. Callers
+/// measure each themselves.
+pub fn BodyIndex.near(ix: BodyIndex, at: ig.math.Vec3, radius: f32, mut out: Vec<u32>) {
+    ix.overlapping(ig.math.Aabb.from_center(at, ig.math.Vec3.splat(radius.max(0.0))), mut out)
+}
+
+/// Every slot whose box a box `half` either way may touch moving straight from `from` to `to` (those
+/// whose boxes meet the box it sweeps), ascending, appended to `out`. Callers test each themselves (and
+/// grow `half` by what their own rounding needs).
+pub fn BodyIndex.swept(ix: BodyIndex, from: ig.math.Vec3, to: ig.math.Vec3, half: ig.math.Vec3, mut out: Vec<u32>) {
+    ix.overlapping(ig.math.Aabb { min: from.min(to).sub(half), max: from.max(to).add(half) }, mut out)
+}
+
+/// The cells `b` covers, if it is finite.
+@inline
+priv fn BodyIndex.covered(ix: BodyIndex, b: ig.math.Aabb) -> Span {
+    let finite = b.min.x.is_finite() && b.min.z.is_finite() && b.max.x.is_finite() && b.max.z.is_finite()
+    if !finite || b.min.x > b.max.x || b.min.z > b.max.z { return NOWHERE }
+    Span { from: cell_at(ix.cell, b.min.x, b.min.z), to: cell_at(ix.cell, b.max.x, b.max.z) }
+}
+
+/// The cells a box is put in: none if too big ([[BodyIndex.SPAN]]) or not finite.
+@inline
+priv fn BodyIndex.span(ix: BodyIndex, b: ig.math.Aabb) -> Span {
+    let s = ix.covered(b)
+    let fits = s.to.i.to_i64() - s.from.i.to_i64() < BodyIndex.SPAN && s.to.j.to_i64() - s.from.j.to_i64() < BodyIndex.SPAN
+    if fits { s } else { NOWHERE }
+}
+
+/// Put `slot`, which is in no cell, in those of `span`.
+priv fn BodyIndex.enter(mut ix: BodyIndex, slot: u32, span: Span) {
+    if ix.spans.len() == slot.to_u64() { ix.spans.push(span) } else { ix.spans[slot.to_u64()] = span }
+    if span == NOWHERE {
+        ix.loose.push(slot)
+        return
+    }
+    for x in span.from.i..=span.to.i {
+        for z in span.from.j..=span.to.j {
+            let cell = ig.math.coord(x, z)
+            let first = ix.cells.slot(cell)
+            let flags = (if x == span.from.i { COLUMN } else { 0 }) | (if z == span.from.j { ROW } else { 0 })
+            let link = Link { slot, next: (if first == ig.math.Grid.NONE { 0 } else { first }) | flags }
+            let at = ix.free
+            if at != 0 {
+                ix.free = ix.links[at.to_u64()].next
+                ix.links[at.to_u64()] = link
+            } else {
+                at = ix.links.len().to_u32()
+                ix.links.push(link)
+            }
+            ix.cells.insert(cell, at)
+        }
+    }
+}
+
+/// Take `slot` out of every cell it is in.
+priv fn BodyIndex.leave(mut ix: BodyIndex, slot: u32) {
+    let span = ix.spans[slot.to_u64()]
+    if span == NOWHERE {
+        let at: u64 = 0
+        while ix.loose[at] != slot { at += 1 }
+        ix.loose[at] = ix.loose[ix.loose.len() - 1]
+        ix.loose.truncate(ix.loose.len() - 1)
+        return
+    }
+    for x in span.from.i..=span.to.i {
+        for z in span.from.j..=span.to.j {
+            let cell = ig.math.coord(x, z)
+            let at = ix.cells.slot(cell)
+            let before: u32 = 0
+            while ix.links[at.to_u64()].slot != slot {
+                before = at
+                at = ix.links[at.to_u64()].next & PLACE
+                assert at != 0
+            }
+            let next = ix.links[at.to_u64()].next & PLACE
+            if before == 0 {
+                ix.cells.insert(cell, next)
+            } else {
+                ix.links[before.to_u64()].next = ix.links[before.to_u64()].next & (COLUMN | ROW) | next
+            }
+            ix.links[at.to_u64()].next = ix.free
+            ix.free = at
+        }
+    }
+}

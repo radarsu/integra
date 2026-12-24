@@ -1,0 +1,512 @@
+/// What a session's client is still to be sent: messages, content and states in order, coalesced, delta-encoded and
+/// judged on progress. It holds no connection: whoever has one asks it for the next frame ([[Outbox.next]]) while the
+/// connection takes them, and tells it how the bytes went ([[Outbox.wrote]], [[Outbox.flushed]]).
+///
+/// - **One frame's worth at a time.** Nothing is made while what was made before still waits in the connection, so a
+///   state is encoded only once it goes, and on a link slower than its states each newer one replaces the one that
+///   waits: states are dropped, never queued. Content is never dropped, and goes before every state queued after it.
+///   The signals of a dropped state go with the next, older first.
+/// - **Progress.** A frame must be taken by the system within [[write_deadline]], a grace and its size at the slowest
+///   link that still plays (content goes in small frames, so one joining over a slow link shows progress frame by
+///   frame), or the link counts as stopped. States dropped and state writes that took longer than [[SLOW_WRITE]] are
+///   the link's [[LinkHealth]], which the simulation adapts the session's rate to.
+/// - **Over a WebSocket** every frame arrives, in order, so each state's delta references the last state written.
+///   Over WebTransport states may be lost or overtaken, so a delta references the newest state the client
+///   acknowledged, and the states written after a message (content, a move, a rate) go in order behind it on its
+///   stream until the client acknowledges one of them: none can come before what it depends on.
+/// - **A simulated link** ([[SimLink]]) holds everything here until it is due.
+///
+/// Every time here is in nanoseconds, on the clock of whoever asks.
+namespace ig.server
+
+/// How long any frame may take before the link counts as stopped, on top of its size at [[MIN_LINK_BYTES_PER_SEC]].
+pub const SLOW_LINK_GRACE: u64 = 5 * SECOND
+/// The slowest a link that still plays is expected to take the game's bytes, in bytes a second.
+pub const MIN_LINK_BYTES_PER_SEC: u64 = 4096
+/// A state write that takes longer than this strains the link.
+pub const SLOW_WRITE: u64 = 50 * MS
+/// How much content may wait for one client before it is let go: it cannot take the world as fast as it changes.
+pub const MAX_QUEUED_CONTENT: u64 = 256 * 1024 * 1024
+/// How many states, and bytes of them and content, a simulated link holds at most.
+priv const MAX_DELAYED_STATES: u64 = 120
+priv const MAX_QUEUED_BYTES: u64 = 1024 * 1024
+/// How much content is made into messages at a time, however much waits.
+priv const CONTENT_AT_ONCE: u64 = 256 * 1024
+/// What a message is taken to weigh on a simulated link.
+priv const MESSAGE: u64 = 64
+/// The longest state that goes as a datagram.
+priv const DATAGRAM: u64 = 1200
+
+pub const STOPPED_TAKING: str = "your connection stopped taking the game's updates (nothing got through for over"
+pub const TOO_MUCH_CONTENT: str =
+    "your connection could not take the world as fast as it changed (too much of it waits to be sent)"
+
+/// How long a frame of `bytes` may take to be written before the link counts as stopped.
+pub fn write_deadline(bytes: u64) -> u64 { SLOW_LINK_GRACE + bytes * SECOND / MIN_LINK_BYTES_PER_SEC }
+
+/// A state for one session, as the simulation made it.
+pub struct Outgoing {
+    pub session: u64 = 0
+    pub cut: ig.protocol.Cut = ig.protocol.Cut.new([])
+    pub head: ig.protocol.Head = ig.protocol.Head {}
+    /// The signals of every tick since the state before it (`ig.kernel.Signals.encode`).
+    pub signals: Vec<u8> = []
+    /// When the tick it was built on began, and when the simulation handed it over.
+    pub started: u64 = 0
+    pub handed: u64 = 0
+}
+
+/// Content for the states after it: nodes of the [[Shelf]], children before those naming them, and how much memory
+/// they take.
+pub struct QueuedContent { pub hashes: Vec<ig.kernel.ContentHash>, pub size: u64 }
+
+
+/// How a session's link fared since the simulation last heard.
+@derive(Copy, Default, Eq, Show)
+pub struct LinkHealth {
+    /// States the simulation handed over.
+    pub published: u32 = 0
+    /// States dropped for a newer one before they could be written.
+    pub dropped: u32 = 0
+    /// State writes that took longer than [[SLOW_WRITE]].
+    pub slow: u32 = 0
+}
+
+
+/// What [[Outbox.next]] made.
+@derive(Copy, Eq, Show)
+pub enum Wrote {
+    /// Nothing is due, or the connection has not taken what was made before.
+    Nothing
+    /// Goes in order with every other, and before the states after it.
+    Message
+    /// The state numbered `id`. `ordered`: in order with the messages; else it may go on its own.
+    State { id: u64, ordered: bool }
+}
+
+pub struct Outbox {
+    priv encoder: ig.protocol.StateEncoder
+    /// States may be lost or overtaken (WebTransport).
+    priv unordered: bool
+    /// The first state written after the last message: until the client acknowledges it (or a later one), states go
+    /// in order with the messages.
+    priv fence: u64
+    priv link: SimLink
+    /// The simulated link in order, and (WebTransport) for states on their own.
+    priv way: SimWay
+    priv apart: SimWay
+    priv replies: std.VecDeque<(u64, Reply)>
+    priv waiting: Vec<Waiting>
+    priv bytes: u64
+    priv content_bytes: u64
+    priv states: u64
+    /// Signals of states dropped, for the next that is queued.
+    priv carry: Vec<u8>
+    /// Storage the next states queued take.
+    priv spare: Vec<Outgoing>
+    /// Content made into messages, in order.
+    priv made: std.VecDeque<Vec<u8>>
+    /// Frames made, held until they are due, in order; and states on their own.
+    priv behind: std.VecDeque<Held>
+    priv late: Vec<Held>
+    /// When the capped link is free again.
+    priv free: u64
+    /// Frames written the connection still holds, the oldest first; all bytes written so far; when the first of them
+    /// became the one under way.
+    priv flights: std.VecDeque<Flight>
+    priv put: u64
+    priv under_way: u64
+    /// When the frame made last was begun, and whether it was a state.
+    priv began: u64
+    priv link_ns: Option<u64>
+    pub health: LinkHealth
+    pub measures: Measures
+    priv earlier: Vec<Measures>
+    /// What the last state weighed, and the layout its columns are of.
+    priv weights: ig.protocol.Weights
+    priv schema: u64
+}
+
+priv enum Reply {
+    Message(Vec<u8>)
+    /// A ping's answer, its wait on the server measured as it goes: since `arrived`, less what the simulated link
+    /// held it, both ways.
+    Pong { client_time: f64, arrived: u64, held: u64 }
+}
+
+/// A state, or content: messages, or nodes of which those before `from` are made into messages already.
+priv struct Waiting {
+    due: u64
+    picked: u64
+    is_state: bool
+    state: Outgoing
+    hashes: Vec<ig.kernel.ContentHash>
+    size: u64
+    from: u64 = 0
+    made: Vec<Vec<u8>> = []
+}
+priv struct Held { at: u64, how: Wrote, frame: Vec<u8>, began: u64 }
+priv struct Flight { end: u64, bytes: u64, began: u64, is_state: bool }
+
+/// One for a client over a WebSocket, or (`unordered`) WebTransport, on `link`.
+pub fn Outbox.new(unordered: bool, link: SimLink, seed: u64) -> Outbox {
+    let encoder = ig.protocol.StateEncoder.new(if unordered { .Acknowledged } else { .Sent })
+    Outbox {
+        encoder, unordered, fence: 0, link, way: SimWay.new(link, unordered, seed),
+        apart: SimWay.new(link, true, seed.wrapping_mul(2) + 1), replies: std.VecDeque.new(), waiting: [], bytes: 0,
+        content_bytes: 0, states: 0, carry: [], spare: [], made: std.VecDeque.new(), behind: std.VecDeque.new(),
+        late: [], free: 0, flights: std.VecDeque.new(), put: 0, under_way: 0, began: 0, link_ns: .None,
+        health: LinkHealth {}, measures: Measures {}, earlier: [], weights: std.Default.default(), schema: 0,
+    }
+}
+
+// ---- what is to be sent ----
+
+/// `message`, encoded.
+pub fn Outbox.say(mut o: Outbox, move message: Vec<u8>, now: u64) {
+    let due = o.way.due(now, MESSAGE)
+    o.replies.push_back((due, .Message(message)))
+}
+
+/// The answer to a ping that came at `arrived`, `held` of the time since on the simulated link.
+pub fn Outbox.pong(mut o: Outbox, client_time: f64, arrived: u64, held: u64, now: u64) {
+    let due = o.way.due(now, MESSAGE)
+    o.replies.push_back((due, .Pong { client_time, arrived, held: held + (due - now) }))
+}
+
+/// How many messages wait.
+pub fn Outbox.unsaid(o: Outbox) -> u64 { o.replies.len() }
+
+/// `message` after which the states are of another world (a move, a screening starting or ending): the states that
+/// wait go with the world the client leaves, and the next goes whole. Content stays, as the client keeps it.
+pub fn Outbox.leave_world(mut o: Outbox, move message: Vec<u8>, now: u64) {
+    let i: u64 = 0
+    while i < o.waiting.len() { if o.waiting[i].is_state { o.drop_state(i) } else { i += 1 } }
+    o.carry.clear()
+    o.encoder.reset()
+    o.say(message, now)
+}
+
+/// The client lost its baseline: the next state goes whole.
+pub fn Outbox.resync(mut o: Outbox) { o.encoder.reset() }
+
+/// The client decoded state `id`.
+pub fn Outbox.acknowledge(mut o: Outbox, id: u64) { if o.unordered { o.encoder.acknowledge(id) } }
+
+/// How long the way there and back took last, without what a simulated link adds.
+pub fn Outbox.measured(mut o: Outbox, round_trip: u64) {
+    let whole = round_trip + o.link.round_trip()
+    o.link_ns = .Some(whole)
+    o.measures.rtt.push(micros(whole))
+}
+
+/// The way there and back, in ns; 0 before it is known.
+pub fn Outbox.round_trip(o: Outbox) -> u64 { o.link_ns ?? 0 }
+
+/// The same in ms; negative before it is known.
+pub fn Outbox.link_ms(o: Outbox) -> f32 { match o.link_ns { .Some(ns) => ms(ns), .None => -1.0 } }
+
+/// Content for the states after it. False: more waits than may.
+pub fn Outbox.content(mut o: Outbox, move content: QueuedContent, now: u64) -> bool {
+    o.bytes += content.size
+    o.content_bytes += content.size
+    let due = o.way.due(now, content.size)
+    let QueuedContent { hashes, size } = move content
+    o.waiting.push(Waiting { due, picked: now, is_state: false, state: Outgoing {}, hashes, size })
+    o.content_bytes <= MAX_QUEUED_CONTENT
+}
+
+/// The same of content made into messages elsewhere.
+pub fn Outbox.content_made(mut o: Outbox, move messages: Vec<Vec<u8>>, now: u64) -> bool {
+    let size: u64 = 0
+    for message in messages { size += message.len() }
+    o.bytes += size
+    o.content_bytes += size
+    let due = o.way.due(now, size)
+    o.waiting.push(Waiting { due, picked: now, is_state: false, state: Outgoing {}, hashes: [], size, made: messages })
+    o.content_bytes <= MAX_QUEUED_CONTENT
+}
+
+/// A state, which replaces those due that wait. The storage of one let go before is left in `state`, for the
+/// simulation to use again.
+pub fn Outbox.state(mut o: Outbox, mut state: Outgoing, now: u64) {
+    o.health.published += 1
+    // One that travels on its own takes its chances as it goes. A state's delta is about one packet: what its chance
+    // of a loss is taken on.
+    let due = if o.unordered { now } else { o.way.due(now, 1) }
+    if due <= now {
+        let i: u64 = 0
+        while i < o.waiting.len() {
+            if o.waiting[i].is_state && o.waiting[i].due <= now {
+                o.drop_state(i)
+                o.measures.skipped += 1
+                o.health.dropped += 1
+            } else {
+                i += 1
+            }
+        }
+    }
+    // The oldest scheduled is kept even when the simulated link holds more than the budget: otherwise each could be
+    // dropped before it is due. Content counts, but is never dropped.
+    let size = state.cut.snapshot().len()
+    while o.states > 1 && (o.states >= MAX_DELAYED_STATES || o.bytes + size > MAX_QUEUED_BYTES) {
+        let newest = o.waiting.len() - 1
+        while !o.waiting[newest].is_state { newest -= 1 }
+        o.drop_state(newest)
+        o.coalesced()
+    }
+    if o.states > 0 && o.bytes + size > MAX_QUEUED_BYTES {
+        o.carry.push_bytes(state.signals)
+        o.coalesced()
+        return
+    }
+    before(mut o.carry, mut state.signals)
+    o.carry.clear()
+    let kept = o.spare.try_pop() ?? Outgoing {}
+    std.mem.swap(mut kept, mut state)
+    o.bytes += state_size(kept)
+    o.states += 1
+    o.waiting.push(Waiting { due, picked: now, is_state: true, state: kept, hashes: [], size: 0 })
+}
+
+/// `signals` with those of `older` before them; what is left in `older` is of no use.
+priv fn before(mut older: Vec<u8>, mut signals: Vec<u8>) {
+    if older.len() == 0 { return }
+    older.push_bytes(signals)
+    std.mem.swap(mut older, mut signals)
+}
+
+priv fn state_size(s: Outgoing) -> u64 { s.cut.snapshot().len() + s.signals.len() }
+
+priv fn Outbox.coalesced(mut o: Outbox) {
+    o.measures.coalesced += 1
+    o.health.dropped += 1
+}
+
+/// The state waiting at `i` is dropped, its signals before those of the next: one that waits, else the next queued.
+priv fn Outbox.drop_state(mut o: Outbox, i: u64) {
+    let .Some(Waiting { state, .. }) = o.waiting.try_remove(i) else { return }
+    o.bytes -= state_size(state)
+    o.states -= 1
+    if ig.math.fault("server.dropped_state_signals") { state.signals.clear() }
+    let next = i
+    while next < o.waiting.len() && !o.waiting[next].is_state { next += 1 }
+    if next < o.waiting.len() {
+        o.bytes += state.signals.len()
+        before(mut state.signals, mut o.waiting[next].state.signals)
+    } else {
+        before(mut state.signals, mut o.carry)
+    }
+    o.let_go(state)
+}
+
+priv fn Outbox.let_go(mut o: Outbox, move state: Outgoing) {
+    state.signals.clear()
+    if o.spare.len() < 2 { o.spare.push(state) }
+}
+
+// ---- what goes ----
+
+/// Whether the connection still holds something written: nothing more is made until it does not.
+pub fn Outbox.is_stuck(o: Outbox) -> bool { o.flights.len() > 0 }
+
+/// Whether anything waits to be made, due or not.
+pub fn Outbox.is_empty(o: Outbox) -> bool {
+    o.replies.len() == 0 && o.waiting.len() == 0 && o.made.len() == 0 && o.behind.len() == 0 && o.late.len() == 0
+}
+
+/// When the next thing is due, if anything waits.
+pub fn Outbox.next_due(o: Outbox) -> Option<u64> {
+    if o.is_empty() { return .None }
+    if o.made.len() > 0 && o.behind.len() == 0 { return .Some(0) }
+    let at = std.u64.MAX
+    if o.behind.front() is .Some(first) { at = first.at }
+    // On a capped link one frame goes after the other.
+    if o.link.kbps > 0 && o.behind.len() > 0 { return .Some(at) }
+    for one in o.late { at = std.num.min(at, one.at) }
+    if o.replies.front() is .Some(first) { at = std.num.min(at, first.0) }
+    if o.waiting.len() > 0 { at = std.num.min(at, o.waiting[0].due) }
+    .Some(at)
+}
+
+/// The next frame that is due at `now`, put into `frame`. It fails with content the shelf does not have, which
+/// whoever queued it should have put there.
+pub fn Outbox.next(mut o: Outbox, mut shelf: Shelf, mut frame: Vec<u8>, now: u64) -> Wrote fails { ig.kernel.Lacking } {
+    loop {
+        if o.behind.front() is .Some(first) {
+            if first.at <= now { if o.behind.pop_front() is .Some(held) { return o.release(held, mut frame) } }
+            if o.link.kbps > 0 { return .Nothing }
+        }
+        for i in 0..o.late.len() {
+            if o.late[i].at <= now { if o.late.try_remove(i) is .Some(held) { return o.release(held, mut frame) } }
+        }
+        frame.clear()
+        o.began = now
+        let how = o.make(mut shelf, mut frame, now)?
+        if how == .Nothing { return .Nothing }
+        if o.link.is_none() { return how }
+        let at = match how {
+            .State { ordered, .. } if o.unordered => match o.apart.alone(now, frame.len(), !ordered && frame.len() <= DATAGRAM) {
+                .Lost => continue,
+                .At(at) => at,
+            },
+            _ => now,
+        }
+        o.free = std.num.max(o.free, now) + o.link.transfer(frame.len())
+        at = std.num.max(at, if o.link.kbps > 0 { o.free } else { now })
+        if how is .State { ordered: false, .. } && o.unordered {
+            if at <= now { return how }
+            o.late.push(Held { at, how, frame: std.mem.take(mut frame), began: now })
+            continue
+        }
+        if o.behind.back() is .Some(last) { at = std.num.max(at, last.at) } else if at <= now { return how }
+        o.behind.push_back(Held { at, how, frame: std.mem.take(mut frame), began: now })
+    }
+}
+
+priv fn Outbox.release(mut o: Outbox, move held: Held, mut frame: Vec<u8>) -> Wrote {
+    o.began = held.began
+    std.mem.swap(mut frame, mut held.frame)
+    held.how
+}
+
+priv fn Outbox.make(mut o: Outbox, mut shelf: Shelf, mut frame: Vec<u8>, now: u64) -> Wrote fails { ig.kernel.Lacking } {
+    if o.replies.front() is .Some(first) && first.0 <= now {
+        match o.replies.pop_front() {
+            .Some((_, .Message(message))) => {
+                std.mem.swap(mut frame, mut message)
+                o.fence = o.encoder.next_id()
+            },
+            .Some((_, .Pong { client_time, arrived, held })) => {
+                let held_ms = ms(now.saturating_sub(arrived).saturating_sub(held))
+                ig.kernel.Wire.put_wire(ig.protocol.ServerMsg.Pong { client_time, held_ms }, mut frame)
+            },
+            .None => {},
+        }
+        return .Message
+    }
+    loop {
+        if o.made.pop_front() is .Some(message) {
+            std.mem.swap(mut frame, mut message)
+            o.fence = o.encoder.next_id()
+            o.measures.content += frame.len()
+            return .Message
+        }
+        if o.waiting.len() == 0 || o.waiting[0].due > now { return .Nothing }
+        if o.waiting[0].is_state {
+            if o.newer_due(now) {
+                o.drop_state(0)
+                o.coalesced()
+                continue
+            }
+            let .Some(Waiting { due, picked, state, .. }) = o.waiting.try_remove(0) else { continue }
+            o.bytes -= state_size(state)
+            o.states -= 1
+            return o.encode(state, due - picked, mut frame, now)
+        }
+        o.make_content(mut shelf)?
+    }
+}
+
+/// Whether a state after the first that waits is due too.
+priv fn Outbox.newer_due(o: Outbox, now: u64) -> bool {
+    if o.states < 2 { return false }
+    for i in 1..o.waiting.len() {
+        if o.waiting[i].due > now { return false }
+        if o.waiting[i].is_state { return true }
+    }
+    false
+}
+
+/// Some of the content that waits first, made into messages.
+priv fn Outbox.make_content(mut o: Outbox, mut shelf: Shelf) fails { ig.kernel.Lacking } {
+    for message in move std.mem.take(mut o.waiting[0].made) { o.made.push_back(message) }
+    let (at_once, taken): (Vec<ig.kernel.ContentHash>, u64) = ([], 0)
+    while taken < CONTENT_AT_ONCE && o.waiting[0].from < o.waiting[0].hashes.len() {
+        let hash = o.waiting[0].hashes[o.waiting[0].from]
+        o.waiting[0].from += 1
+        taken += match shelf.nodes.get(hash) { .Some(node) => node.size() + NODE_COST, .None => 0 }
+        at_once.push(hash)
+    }
+    let left = o.waiting[0].size
+    let is_done = o.waiting[0].from == o.waiting[0].hashes.len()
+    taken = if is_done { left } else { std.num.min(taken, left) }
+    o.waiting[0].size = left - taken
+    o.bytes -= taken
+    o.content_bytes -= taken
+    if is_done { let _ = o.waiting.try_remove(0) }
+    for message in move shelf.frames.messages(shelf.nodes, at_once, .Lz4)? { o.made.push_back(message) }
+}
+
+/// The nodes it still has to make messages of, into `out`.
+pub fn Outbox.queued_nodes(o: Outbox, mut out: std.Set<ig.kernel.ContentHash>) {
+    for one in o.waiting { for i in one.from..one.hashes.len() { let _ = out.insert(one.hashes[i]) } }
+}
+
+/// What a node takes beside its bytes and its children's names.
+pub const NODE_COST: u64 = 16
+
+/// `state`, which the simulated link held for `linked`: no part of its wait here.
+priv fn Outbox.encode(mut o: Outbox, move state: Outgoing, linked: u64, mut frame: Vec<u8>, now: u64) -> Wrote {
+    let held = now.saturating_sub(state.started).saturating_sub(linked)
+    let travel = ig.protocol.Travel { held_ms: ms(held), link_ms: o.link_ms() }
+    let id = o.encoder.next_id()
+    let h = state.head
+    h.travel = travel
+    o.encoder.encode_weighed(mut state.cut, h, state.signals, mut frame, mut o.weights)
+    if state.cut.schema() != o.schema || o.measures.columns.len() != o.weights.columns.len() {
+        o.new_layout(state.cut)
+    }
+    o.measures.state(o.weights, held, now.saturating_sub(state.handed).saturating_sub(linked))
+    o.let_go(state)
+    let ordered = !o.unordered || o.encoder.acknowledged_id() < o.fence
+    .State { id, ordered }
+}
+
+/// The states from this one on have another layout than those before: those are told apart by a report of their own.
+priv fn Outbox.new_layout(mut o: Outbox, cut: ig.protocol.Cut) {
+    if cut.schema() == o.schema { return o.measures.widen(o.weights.columns.len()) }
+    if o.measures.states > 0 { o.earlier.push(std.mem.take(mut o.measures)) }
+    o.schema = cut.schema()
+    o.measures.names = .Some(cut.column_names())
+    o.measures.widen(o.weights.columns.len())
+}
+
+/// What was measured since the last time, in order: more than one if the states' layout changed meanwhile.
+pub fn Outbox.take_measures(mut o: Outbox) -> Vec<Measures> {
+    let out = std.mem.take(mut o.earlier)
+    out.push(std.mem.take(mut o.measures))
+    out
+}
+
+/// The frame made last went into the connection, where it takes `bytes`.
+pub fn Outbox.wrote(mut o: Outbox, how: Wrote, bytes: u64) {
+    if o.flights.len() == 0 { o.under_way = o.began }
+    o.put += bytes
+    o.flights.push_back(Flight { end: o.put, bytes, began: o.began, is_state: how is .State { .. } })
+}
+
+/// The connection handed the system what it could, and holds `queued` bytes at `now`. False: it has taken nothing for
+/// longer than any link that works would.
+pub fn Outbox.flushed(mut o: Outbox, queued: u64, now: u64) -> bool {
+    let gone = o.put.saturating_sub(queued)
+    while o.flights.front() is .Some(first) && first.end <= gone {
+        let took = now.saturating_sub(first.began)
+        if first.is_state {
+            o.measures.write.push(micros(took))
+            if took > SLOW_WRITE { o.health.slow += 1 }
+        }
+        o.under_way = now
+        let _ = o.flights.pop_front()
+    }
+    match o.flights.front() { .Some(first) => now < o.under_way + write_deadline(first.bytes), .None => true }
+}
+
+/// Why a link that stopped is ended.
+pub fn Outbox.stopped(o: Outbox) -> str {
+    let bytes = match o.flights.front() { .Some(first) => first.bytes, .None => 0 }
+    "$STOPPED_TAKING ${write_deadline(bytes) / SECOND} s)"
+}
+
+/// Nanoseconds in ms.
+fn ms(ns: u64) -> f32 { (ns.to_f64() / 1e6).to_f32() }

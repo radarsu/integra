@@ -1,0 +1,384 @@
+/// What a body's mass does to authored motion: passes over a motion's frames, after its key poses
+/// are joined ([[KeyCurve]]) and before it is packed as a clip.
+///
+/// - [[inertia]]: nothing with mass starts or stops at once. Each bone of the upper body follows
+///   its authored turning through a damped spring, in model space: it drags behind as the motion
+///   takes off, carries on past where the motion stops and settles back, the loose ends (forearm,
+///   hand) more and for longer than the trunk. At an anchor (a blow's contact) every bone is
+///   exactly where it was authored: the lag closes into the blow, which is how a whip works.
+/// - [[balance]]: a body holding still keeps its weight over what it stands on, or it falls. Where
+///   a motion is nearly at rest with its centre of mass outside its planted feet, the hips are
+///   carried back over them, a little inside the edge; the feet stay where they are. A body in
+///   quick motion is left alone: a lunge is a fall that is meant, and the rules carry it.
+/// - [[plant]]: a foot set down stays where it was set. Whatever the passes above did to the
+///   hips, each planted leg is solved again (two-bone IK) to keep its ankle where its keys put it,
+///   on a straight path where they move it, the foot turned as authored.
+/// - [[fly]]: nothing can push a body in the air. Its centre of mass keeps to the path between
+///   where it left the ground and where it comes back (a parabola when the hop is the motion's
+///   own, a straight line when the rules fly the figure), so limbs tucked or thrown move the
+///   body round its weight, not its weight round the hips. And its angular momentum is kept: the
+///   whole body is turned about its centre of mass by whatever makes up the difference, so a tuck
+///   speeds a turn, opening out slows it, and a limb thrown one way turns the rest the other.
+namespace ig.model.anim
+
+/// A sprung bone: its natural frequency (oscillations a second), damping ratio and the most it may
+/// be off its authored direction (radians).
+@derive(Copy)
+priv struct Sprung { bone: u64, hz: f32, zeta: f32, most: f32 }
+
+/// The trunk is stiff and well damped, the arm looser link by link; the hand is the loosest and rings
+/// the longest. The head is held (a gaze is kept), the hips and legs are not sprung at all (they carry
+/// the body).
+priv const SPRUNG: [Sprung; 12] = [
+    Sprung { bone: SPINE, hz: 10.0, zeta: 0.8, most: 0.05 },
+    Sprung { bone: CHEST, hz: 9.0, zeta: 0.75, most: 0.08 },
+    Sprung { bone: NECK, hz: 10.0, zeta: 0.85, most: 0.05 },
+    Sprung { bone: HEAD, hz: 9.0, zeta: 0.85, most: 0.06 },
+    Sprung { bone: SHOULDER_L, hz: 10.0, zeta: 0.8, most: 0.06 },
+    Sprung { bone: UPPER_ARM_L, hz: 8.0, zeta: 0.65, most: 0.14 },
+    Sprung { bone: FOREARM_L, hz: 7.0, zeta: 0.6, most: 0.18 },
+    Sprung { bone: HAND_L, hz: 6.5, zeta: 0.55, most: 0.24 },
+    Sprung { bone: SHOULDER_R, hz: 10.0, zeta: 0.8, most: 0.06 },
+    Sprung { bone: UPPER_ARM_R, hz: 8.0, zeta: 0.65, most: 0.14 },
+    Sprung { bone: FOREARM_R, hz: 7.0, zeta: 0.6, most: 0.18 },
+    Sprung { bone: HAND_R, hz: 6.5, zeta: 0.55, most: 0.24 },
+]
+/// Each frame's spring is stepped this many times.
+priv const SUBSTEPS: u64 = 8
+/// Seconds either side of an anchor over which the lag closes and opens again.
+priv const CLOSING: f32 = 0.05
+/// Seconds before a one-shot's end over which what is left of the lag is let go.
+priv const LETTING_GO: f32 = 0.05
+
+/// Give `frames` (a motion at `fps`) the lag, overshoot and settling of bones that have mass.
+/// `anchors` are the seconds at which every bone must be exactly as authored; `grip` is, per
+/// frame, how much the two hands hold one thing (0..1: the arms then move as one with the chest;
+/// empty: never); `strength` scales it all (1: as tuned, 0: nothing).
+pub fn inertia(mut frames: Vec<Sample>, fps: f32, looping: bool, anchors: [f32], grip: [f32], strength: f32) {
+    let n = frames.len()
+    if n < 3 || strength <= 0.0 { return }
+    let dt = 1.0 / fps
+    let globals: Vec<[ig.model.Quat; 25]> = [s.globals() for s in frames]
+    // Per frame and bone, how far off its authored model-space rotation it is (a rotation vector).
+    let none: [ig.math.Vec3; 25] = [ig.math.Vec3.ZERO; 25]
+    let off: Vec<[ig.math.Vec3; 25]> = Vec.filled(n, none)
+    // How a bone turns in model space over the step into each frame, and past the last (a one-shot is
+    // at rest before its first frame and after its last).
+    let spin: Vec<ig.math.Vec3> = Vec.filled(n + 1, ig.math.Vec3.ZERO)
+    for s in SPRUNG {
+        for f in 1..n { spin[f] = globals[f][s.bone].mul(globals[f - 1][s.bone].conjugate()).to_scaled_axis().scale(fps) }
+        if looping {
+            spin[0] = globals[0][s.bone].mul(globals[n - 1][s.bone].conjugate()).to_scaled_axis().scale(fps)
+            spin[n] = spin[0]
+        }
+        let w = std.f32.TAU * s.hz
+        let h = dt / SUBSTEPS.to_f32()
+        let pull = w * w
+        let drag = 2.0 * s.zeta * w
+        let x = ig.math.Vec3.ZERO
+        let v = ig.math.Vec3.ZERO
+        // A loop is run round twice, so it starts as it ends; only the second lap is kept.
+        let laps: u64 = if looping { 2 } else { 1 }
+        for lap in 0..laps {
+            for f in 0..n {
+                // The authored turning changes at this frame: the bone, left to itself, keeps the
+                // old one. Relative to where it is meant to be, that is a kick the other way.
+                v = v.sub(spin[f + 1].sub(spin[f]))
+                if lap + 1 == laps {
+                    let bent = x.scale(strength)
+                    let size = bent.length()
+                    if size > 1e-6 { off[f][s.bone] = bent.scale(s.most * std.f32.tanh(size / s.most) / size) }
+                }
+                for _ in 0..SUBSTEPS {
+                    v = v.sub(x.scale(pull).add(v.scale(drag)).scale(h))
+                    x = x.add(v.scale(h))
+                }
+            }
+        }
+    }
+    let duration = (if looping { n } else { n - 1 }).to_f32() * dt
+    for f in 0..n {
+        let t = f.to_f32() * dt
+        // Closed at each anchor, and let go into a one-shot's end.
+        let open: f32 = 1.0
+        for a in anchors { open *= ig.math.smoothstep(0.0, CLOSING, (t - a).abs()) }
+        if !looping { open *= ig.math.smoothstep(0.0, LETTING_GO, duration - t) }
+        let hold: f32 = if f < grip.len() { grip[f].clamp(0.0, 1.0) } else { 0.0 }
+        for arm in ARMS { off[f][arm] = off[f][arm].add(off[f][CHEST].sub(off[f][arm]).scale(hold)) }
+        if open <= 0.0 || std.slice.all(off[f], { b => is_zero(b) }) { continue }
+        // A sprung bone is turned off its own authored model-space rotation, whatever its parent
+        // did; fingers and thumbs ride their hands, and everything else unsprung its parent.
+        let turned = globals[f]
+        for b in 1..BONE_COUNT {
+            let parent = turned[PARENTS[b]]
+            if std.slice.any(SPRUNG, { s => s.bone == b }) {
+                turned[b] = ig.model.Quat.from_scaled_axis(off[f][b].scale(open)).mul(globals[f][b])
+                frames[f].rotations[b] = parent.conjugate().mul(turned[b]).normalize()
+            } else {
+                turned[b] = parent.mul(frames[f].rotations[b])
+            }
+        }
+    }
+}
+
+/// Where a planted foot is held in a frame: its ankle (leg lengths, model space), its model-space
+/// rotation, and how firmly (0..1; none: that foot is free there).
+@derive(Copy, Eq, Show)
+pub struct Plant { pub ankle: ig.math.Vec3, pub rotation: ig.model.Quat, pub weight: f32 }
+
+pub const Plant.FREE: Plant = Plant { ankle: ig.math.Vec3.ZERO, rotation: ig.model.Quat.IDENTITY, weight: 0.0 }
+
+priv const FEET: [u64; 2] = [FOOT_L, FOOT_R]
+
+/// Solve each planted leg of `frames` again so its foot is where `plants` holds it (per frame,
+/// left and right).
+pub fn plant(mut frames: Vec<Sample>, body: Body, plants: [[Plant; 2]]) {
+    for f in 0..std.num.min(frames.len(), plants.len()) { frames[f].plant(body, plants[f]) }
+}
+
+/// Solve each leg of a pose whose foot `held` (left and right) holds.
+pub fn Sample.plant(mut s: Sample, body: Body, held: [Plant; 2]) {
+    if held[0].weight <= 0.0 && held[1].weight <= 0.0 { return }
+    let posed = body.pose(s)
+    for i in 0u64..2 {
+        let hold = held[i]
+        if hold.weight <= 0.0 { continue }
+        let foot = FEET[i]
+        let shin = foot - 1
+        let thigh = foot - 2
+        let ankle = posed.joints[foot]
+        let target = ankle.lerp(hold.ankle, hold.weight)
+        // Already there, turned as held: left exactly as it is.
+        if target.sub(ankle).length() < 1e-5 && posed.globals[foot].dot(hold.rotation).abs() > 1.0 - 1e-6 { continue }
+        let pole = posed.globals[thigh].rotate(ig.math.Vec3.Z)
+        let (upper, lower) = two_bone(posed.joints[thigh], posed.joints[shin], ankle, target, pole)
+        let turned = posed.globals[foot].nlerp(hold.rotation, hold.weight)
+        s.lay_limb(posed.globals, thigh, upper.mul(posed.globals[thigh]), lower.mul(posed.globals[shin]), turned)
+    }
+}
+
+/// Turn a limb (its upper bone, the next two in line below it) to these model-space rotations, the
+/// rest of the pose being turned as `globals`.
+@inline
+priv fn Sample.lay_limb(
+    mut s: Sample,
+    globals: [ig.model.Quat],
+    upper: u64,
+    first: ig.model.Quat,
+    second: ig.model.Quat,
+    end: ig.model.Quat,
+) {
+    s.rotations[upper] = globals[PARENTS[upper]].conjugate().mul(first).normalize()
+    s.rotations[upper + 1] = first.conjugate().mul(second).normalize()
+    s.rotations[upper + 2] = second.conjugate().mul(end).normalize()
+}
+
+/// The centre of mass slower than this is at rest: a pose held, balanced in full (metres a second).
+priv const AT_REST: f32 = 0.15
+/// And faster than this it is going somewhere: not balanced at all (metres a second).
+priv const UNDER_WAY: f32 = 0.5
+/// How far outside its support a held body's weight may stay, metres: the reference body is
+/// not the character's own, and a weight within this of its feet's edge is within that
+/// difference. Only what is out past it is brought back.
+priv const SLACK: f32 = 0.05
+/// The furthest the hips are carried to balance a pose, leg lengths: a pose further out than that
+/// is taken to be meant (a body hanging off something, a fall), and gets this much and no more.
+priv const MOST_LEAN: f32 = 0.12
+/// Seconds either side over which the carrying is spread (twice over), so it never jerks.
+priv const LEAN_EASED: f32 = 0.1
+
+/// Carry the hips of `frames` over the ground so that wherever the motion holds nearly still, its
+/// weight is over what it stands on. `on_time` is the motion as authored, frame for frame: what
+/// is measured (how still it is, where its weight and its planted feet are); `air` says, per
+/// frame, that it is off the ground (nothing is done there). Feet on the ground stay where they
+/// are while the hips move over them. `strength`: 1 all of it, 0 nothing.
+pub fn balance(mut frames: Vec<Sample>, body: Body, on_time: Track, air: [bool], strength: f32) {
+    let n = on_time.frames.len()
+    if n < 2 || strength <= 0.0 { return }
+    let coms: Vec<ig.math.Vec3> = [body.pose(s).com for s in on_time.frames]
+    let lean: Vec<ig.math.Vec3> = Vec.filled(n, ig.math.Vec3.ZERO)
+    let is_leaning = false
+    for f in 0..n {
+        let before = on_time.index(f.to_i64() - 1)
+        let after = on_time.index(f.to_i64() + 1)
+        let steps = if on_time.looping { 2 } else { std.num.max(after - before, 1) }
+        let speed = coms[after].sub(coms[before]).length() * on_time.fps / steps.to_f32() * body.leg
+        let still = 1.0 - ig.math.smoothstep(AT_REST, UNDER_WAY, speed)
+        if air[f] || still <= 0.0 { continue }
+        lean[f] = upright(body, on_time.frames[f]).scale(still * strength.min(1.0))
+        is_leaning = is_leaning || !is_zero(lean[f])
+    }
+    if !is_leaning { return }
+    let reach = std.num.max((LEAN_EASED * on_time.fps).round().to_i64(), 1)
+    for _ in 0u64..2 {
+        let rough = lean.clone()
+        for f in 0..n {
+            let sum = ig.math.Vec3.ZERO
+            for k in -reach..=reach { sum = sum.add(rough[on_time.index(f.to_i64() + k)]) }
+            lean[f] = sum.scale(1.0 / (2 * reach + 1).to_f32())
+        }
+    }
+    for f in 0..n {
+        if lean[f].length() <= 1e-6 { continue }
+        // The hips go; a foot on the ground stays where it is, one in the air goes with them.
+        let stood = body.pose(frames[f])
+        let held: [Plant; 2] = [Plant.FREE; 2]
+        for foot in 0u64..2 {
+            // Held in full from the moment it counts as down, taken hold of as it comes down.
+            let weight = ig.math.smoothstep(0.0, 0.5, on_time.frames[f].contact[foot])
+            held[foot] = Plant { ankle: stood.joints[FEET[foot]], rotation: stood.globals[FEET[foot]], weight }
+        }
+        frames[f].root = frames[f].root.add(lean[f])
+        frames[f].plant(body, held)
+    }
+}
+
+/// How far the hips of `pose` must be carried over the ground, its feet in contact staying where
+/// they are, for its weight to be within [[SLACK]] of what it stands on: nothing when it is there
+/// already or stands on nothing, and never more than [[MOST_LEAN]].
+priv fn upright(body: Body, pose: Sample) -> ig.math.Vec3 {
+    let planted = [pose.contact[0] >= 0.5, pose.contact[1] >= 0.5]
+    let now = body.pose(pose)
+    let held: [Plant; 2] = [Plant.FREE; 2]
+    for foot in 0u64..2 {
+        if planted[foot] { held[foot] = Plant { ankle: now.joints[FEET[foot]], rotation: now.globals[FEET[foot]], weight: 1.0 } }
+    }
+    let carried = ig.math.Vec3.ZERO
+    let out_at_first = body.support_gap(now, planted) ?? 0.0
+    let slack = SLACK / body.leg
+    let moved = pose.clone()
+    // The legs take some of the weight with them and some stays over the feet, so the weight
+    // moves less than the hips do: step until it is in.
+    for _ in 0u64..5 {
+        let .Some(step) = body.support_step(now, planted, now.com) else { break }
+        let out = step.length()
+        // Only what is out past the slack: a weight just over the edge is left alone.
+        if out < 1e-5 || out <= slack { break }
+        carried = carried.add(step.scale((out - slack) / out))
+        let far = carried.length()
+        if far > MOST_LEAN { carried = carried.scale(MOST_LEAN / far) }
+        moved.become(pose)
+        moved.root = pose.root.add(carried)
+        moved.plant(body, held)
+        now = body.pose(moved)
+        if far > MOST_LEAN { break }
+    }
+    // A body down on the ground rests on knees and hands that go where the hips go: carrying
+    // them gains nothing, and nothing is done.
+    let gained = out_at_first - (body.support_gap(now, planted) ?? 0.0)
+    if gained > 0.25 * carried.length() { carried } else { ig.math.Vec3.ZERO }
+}
+
+/// A flight shorter than this many frames is a flicker of the contact marks, not a flight.
+priv const SHORTEST_FLIGHT: u64 = 3
+/// The most the whole body is turned to keep its angular momentum, radians: past it the authored
+/// spin is taken to be meant (a body pitched into a slam, a thrown body's tumble) and the
+/// correction is scaled down to fit: the pass leans a flight, it does not pose it again.
+priv const MOST_TURN: f32 = 0.35
+
+/// How a stretch in the air begins and ends.
+@derive(Copy, Eq)
+priv enum Ends {
+    /// Off the ground and back within the motion, under gravity.
+    Hop
+    /// Flown by the rules or cut off by the motion's ends: the path between its ends is straight.
+    Carried
+    /// A loop in the air throughout.
+    Round
+}
+
+/// Make each stretch of `frames` (a motion at `fps`) in the air (`air`, per frame) fly as a body
+/// must: its centre of mass on one path, its angular momentum kept. `hops` says the motion's own
+/// hops fall under gravity (false when the rules fly the figure: its path there is theirs).
+/// `strength`: 1 all of it, 0 nothing.
+pub fn fly(mut frames: Vec<Sample>, body: Body, air: [bool], fps: f32, looping: bool, hops: bool, strength: f32) {
+    let n = frames.len()
+    if strength <= 0.0 || n < SHORTEST_FLIGHT + 1 { return }
+    if looping && std.slice.all(air, { a => a }) {
+        // In the air all the way round: one stretch with no ends.
+        flight(mut frames, body, 0, n - 1, fps, .Round, strength)
+        return
+    }
+    let f: u64 = 0
+    while f < n {
+        if !air[f] { f += 1; continue }
+        let from = f
+        while f < n && air[f] { f += 1 }
+        if f - from < SHORTEST_FLIGHT { continue }
+        flight(mut frames, body, from, f - 1, fps, if from > 0 && f < n && !looping && hops { .Hop } else { .Carried }, strength)
+    }
+}
+
+/// One stretch in the air, frames `from..=to`.
+priv fn flight(mut frames: Vec<Sample>, body: Body, from: u64, to: u64, fps: f32, ends: Ends, strength: f32) {
+    let dt = 1.0 / fps
+    // The frames either side that the path joins (the last on the ground and the first back on
+    // it), or the stretch's own ends.
+    let is_round = ends == .Round
+    let first = if is_round || from == 0 { from } else { from - 1 }
+    let last = if is_round || to + 1 == frames.len() { to } else { to + 1 }
+    let count = last - first + 1
+    let posed: Vec<Posed> = Vec.from_fn(count, { k => body.pose(frames[first + k]) })
+
+    // ---- angular momentum: turn the whole body about its centre of mass to keep it ----------
+    // Steps between the frames (round a loop: back to the first).
+    let steps = if is_round { count } else { count - 1 }
+    let momenta: Vec<ig.math.Vec3> = Vec.with_capacity(steps)
+    let inertias: Vec<Tensor> = Vec.with_capacity(steps)
+    // The momentum to keep: the one for which the turns added come back to nothing by the end
+    // (the sum over the steps of I⁻¹ (L − Lₖ) is zero), so the body lands as authored.
+    let resistance = Tensor {}
+    let carried = ig.math.Vec3.ZERO
+    for k in 0..steps {
+        let momentum = body.angular_momentum(posed[k], posed[(k + 1) % count], dt)
+        let inertia = body.inertia(posed[k])
+        let x = inertia.solve(ig.math.Vec3.X).to_array()
+        let y = inertia.solve(ig.math.Vec3.UP).to_array()
+        let z = inertia.solve(ig.math.Vec3.Z).to_array()
+        for row in 0u64..3 {
+            resistance.rows[row][0] += x[row]
+            resistance.rows[row][1] += y[row]
+            resistance.rows[row][2] += z[row]
+        }
+        carried = carried.add(inertia.solve(momentum))
+        momenta.push(momentum)
+        inertias.push(inertia)
+    }
+    let kept = resistance.solve(carried)
+    let turns: Vec<ig.math.Vec3> = Vec.filled(count, ig.math.Vec3.ZERO)
+    let most: f32 = 0.0
+    for k in 0..count - 1 {
+        turns[k + 1] = turns[k].add(inertias[k].solve(kept.sub(momenta[k])).scale(dt))
+        most = most.max(turns[k + 1].length())
+    }
+    let scale = strength * (if most > MOST_TURN { MOST_TURN / most } else { 1.0 })
+    // Whatever rounding leaves at the far end is spread back over the stretch: it ends as authored.
+    let left = if is_round { ig.math.Vec3.ZERO } else { turns[count - 1] }
+    for k in 0..count {
+        let turn = turns[k].sub(left.scale(k.to_f32() / (count - 1).to_f32())).scale(scale)
+        if turn.length() < 1e-7 { continue }
+        let q = ig.model.Quat.from_scaled_axis(turn)
+        let com = posed[k].com
+        let was = posed[k].joints[HIPS]
+        let f = first + k
+        frames[f].root = frames[f].root.add(com.add(q.rotate(was.sub(com))).sub(was))
+        frames[f].rotations[HIPS] = q.mul(frames[f].rotations[HIPS]).normalize()
+        posed[k] = body.pose(frames[f])
+    }
+
+    // ---- the centre of mass: on the path between where it leaves and where it lands ---------
+    let mean = ig.math.Vec3.ZERO
+    for p in posed { mean = mean.add(p.com) }
+    mean = mean.scale(1.0 / count.to_f32())
+    let gravity: f32 = if ends == .Hop { body.gravity() } else { 0.0 }
+    let span = (count - 1).to_f32() * dt
+    for k in 0..count {
+        if !is_round && (k == 0 || k == count - 1) { continue }
+        let t = k.to_f32() * dt
+        let path = if is_round { mean } else {
+            posed[0].com.lerp(posed[count - 1].com, t / span).add(ig.math.Vec3.UP.scale(0.5 * gravity * t * (span - t)))
+        }
+        let f = first + k
+        frames[f].root = frames[f].root.add(path.sub(posed[k].com).scale(strength))
+    }
+}

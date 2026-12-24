@@ -1,0 +1,601 @@
+/// `vfx bench`: what effects cost a GPU, in milliseconds, pass by pass, from the renderer's timestamp queries, at each
+/// size and preset asked for. Every scene is drawn on the stage (its ground and a figure, at midday) from one camera
+/// ([[BENCH_CAMERA]]). Four modes, and a fifth that draws nothing:
+///
+/// - **Default**: the stage with 0, 1, 4 and 16 volumes (bursts of smoke and fire a few metres across, as the shipped
+///   effects make them, all in view) and with a heavy load of effects (several of the library's biggest played at once,
+///   as the client plays them): each scene's median frame and median pass times.
+/// - **`--each`** (`--only a,b`: those alone): every effect of the library but its parts (a part named is played), each
+///   alone on the stage at its **densest age**, at its authored size and at the biggest any of the game's skills plays it
+///   for ([[Studio]]). Its densest age is where, of 32 ages over its life, `ig.vfx.measure` from the bench camera weighs
+///   most ([[bench_weight]]). What is reported is its **marginal** milliseconds: the frame with it less the empty
+///   stage's, in total and per pass.
+/// - **`--features`**: the heavy load whole, then with one kind of thing taken out of what the frame is handed at a time
+///   ([[BenchFeature]]: not by the renderer's settings, which would change what else is drawn): each kind's marginal
+///   milliseconds (whole less without it). The soft sprites of every kind are drawn in one back-to-front order, so no pass
+///   is any one kind's: subtraction is the only way to split them. Then `saved`: the load with every volume alike less the
+///   load with its volumes ranked as the client ranks them, and less it with only the first claim marched
+///   ([[BenchClaims]]).
+/// - **`--calibrate`** (`bench_calibrate.blood`): synthetic scenes that sweep one counted unit at a time, and the line
+///   through each: what turns an effect's cost into an estimate of milliseconds.
+/// - **`--fit <each report>`** (`bench_report.blood`): no drawing; how well the cost model's estimates hold beside a
+///   report's measurements.
+///
+/// Effects are played as the client plays them (flipbook emitters expanded by the renderer, simulations stepped on the GPU
+/// where it can, volumes, fog and decals as the renderer draws them). Every report carries the adapter, its backend, the
+/// program's build (`commit`), the frames, warm-up and repeats, and per run its size and preset. `--out <file>` writes it;
+/// `--baseline <file>` compares a per-effect report with an earlier one.
+///
+/// It needs a real GPU with timestamp queries: on a CPU rasteriser the times measure its emulation and say nothing of a
+/// budget (the report says which adapter it ran on).
+namespace ig.cli
+
+/// Milliseconds of GPU time effects cost, pass by pass: volumes, a heavy load, every effect, each kind of thing.
+///
+/// It needs a real GPU with timestamp queries.
+@derive(cli.Command)
+priv struct BenchArgs {
+    /// The pictures' sizes, WIDTHxHEIGHT, comma-separated (default: 1920x1080,2560x1440).
+    @cli.Command(delimiter: ",")
+    size: Vec<str> = ["1920x1080", "2560x1440"]
+    /// The game's presets, comma-separated (default: high,max).
+    @cli.Command(delimiter: ",")
+    quality: Vec<str> = ["high", "max"]
+    /// How many volumes each volume scene holds, comma-separated (default: 0,1,4,16).
+    @cli.Command(delimiter: ",")
+    volumes: Vec<u32> = [0, 1, 4, 16]
+    /// The effects of the heavy scene, comma-separated, beside one another (default: two fireballs' impacts, a pillar's and
+    /// a dragon's: the default mode's and `--features`').
+    @cli.Command(delimiter: ",")
+    effects: Vec<str> = ["great-fireball-impact", "inferno-pillar", "fire-dragon-impact", "great-fireball-impact"]
+    /// The age the heavy scene's effects are played at, seconds.
+    age: f32 = 0.6
+    /// How the heavy scene's volumes claim the renderer's march (default: ranked).
+    claims: BenchClaims = .Ranked
+    /// Frames drawn before a scene is first measured (pipelines compiled, timestamps flowing).
+    warmup: u32 = 20
+    /// Frames timed in each batch, their median taken.
+    frames: u32 = 60
+    /// Batches of each scene compared, interleaved with those of what it is compared with.
+    repeats: u32 = 3
+    /// Every effect alone at its densest age, at its authored size and at the biggest a skill plays it for.
+    @cli.Command(conflicts: "features calibrate")
+    each: bool = false
+    /// The effects `--each` plays, comma-separated (default: every one but the parts).
+    @cli.Command(delimiter: ",")
+    only: Vec<str> = []
+    /// The heavy scene whole, then without each kind of thing it hands the frame: what each kind costs.
+    @cli.Command(conflicts: "calibrate")
+    features: bool = false
+    /// Sweep each unit an effect's cost counts and fit milliseconds per unit.
+    calibrate: bool = false
+    /// Write the report here (JSON).
+    @cli.Command(value_name: "FILE")
+    out: Option<str> = .None
+    /// An earlier `--each` report: every effect's cost estimated by the model beside its measured one. Draws nothing.
+    @cli.Command(value_name: "FILE", conflicts: "each features calibrate baseline")
+    fit: Option<str> = .None
+    /// The GPU whose model `--fit` estimates with: `rtx-3080-laptop`, `intel-uhd` (default: the report's).
+    @cli.Command(require: "fit")
+    gpu: Option<str> = .None
+    /// An earlier `--each` report: fail if an effect got dearer than it past the thresholds.
+    @cli.Command(value_name: "FILE")
+    baseline: Option<str> = .None
+    /// Compare this `--each` report with `--baseline` instead of drawing anything.
+    @cli.Command(value_name: "FILE", require: "baseline")
+    report: Option<str> = .None
+    /// A regression is dearer by more than this percentage of the baseline...
+    regress_percent: f64 = 15.0
+    /// ...and by more than this many milliseconds.
+    regress_ms: f64 = 0.05
+    /// The library (default: the game's).
+    @cli.Command(value_name: "DIR")
+    library: Option<str> = .None
+}
+
+/// How the heavy scene's volumes claim the renderer's march (`--claims`).
+@derive(Copy, Eq, Show, cli.Value)
+enum BenchClaims {
+    /// As the client plays them: each effect's volumes ranked by how big it looks from the bench camera (its cost curve's
+    /// reach over its distance), and those the march would starve beside the claims before them handed over to their
+    /// stand-ins ([[ig.render.VolumeDetail.marched]]).
+    Ranked
+    /// Every volume of one rank and none handed over: the march shared alike.
+    Alike
+    /// Ranked, and every claim but the first handed over to its stand-ins: what a frame saves by marching only the volume
+    /// that matters most.
+    First
+}
+fn BenchClaims.name(c: BenchClaims) -> str { match c { .Ranked => "ranked", .Alike => "alike", .First => "first" } }
+
+pub fn vfx_bench(mut p: Program, studio: Studio) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+} {
+    p.offer<BenchArgs>("vfx bench") { a => try { printable(a.bench(studio)?)? } }
+}
+
+/// What a bench draws with: its files, the library whole, its textures decoded, and the effects asked for.
+struct BenchStock {
+    files: EffectFiles
+    library: ig.vfx.Library
+    layers: ig.vfx.Layers
+    named: Vec<ig.vfx.EffectId>
+}
+
+priv fn BenchArgs.bench(a: BenchArgs, studio: Studio) -> ig.vfx.Json
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    if a.baseline is .Some(baseline) && a.report is .Some(report) {
+        let now = read_bench(report)?
+        let compared = bench_compared(read_bench(baseline)?, now, a.regress_percent, a.regress_ms)
+        compared.set("file", told_text(baseline))
+        compared.set("report", told_text(report))
+        return .Object(compared)
+    }
+    // What cannot be done is said before anything is read or drawn.
+    if a.baseline is .Some(_) && !a.each { fail Failed { why: "--baseline compares `--each` reports" } }
+    let sizes: Vec<(u32, u32)> = []
+    for s in a.size { sizes.push(parse_size(s)?) }
+    let files = EffectFiles.read(a.library.clone() ?? studio.library.clone())?
+    if a.fit is .Some(path) { return bench_fit(read_bench(path)?, a.gpu, studio, files)? }
+    let mode = if a.each { "each" } else if a.features { "features" } else if a.calibrate { "calibrate" } else { "default" }
+    let specs = match mode { "each" => a.only.clone(), "calibrate" => [], _ => a.effects.clone() }
+    let EffectsNamed { library, ids, .. } = files.chosen(specs)?
+    let layers = files.layers(library)?
+    let stock = BenchStock { files, library, layers, named: ids }
+    let runs: Vec<ig.vfx.Json> = []
+    let (adapter, backend) = ("", "")
+    let sampled = if a.calibrate { CalibrateSamples.of(stock.library) } else { CalibrateSamples {} }
+    for size in sizes {
+        for name in a.quality {
+            let (settings, quality) = studio.preset(name)?
+            let preset = StudioPreset { name: name.clone(), settings, quality }
+            let rig = BenchRig.open(a, stock.files, stock.library, stock.layers, size, preset)?
+            adapter = rig.adapter()
+            backend = rig.backend()
+            let made = match mode {
+                "each" => try a.each_run(stock, studio, mut rig), "features" => try a.features_run(stock, mut rig)
+                "calibrate" => try calibrate_run(stock.library, sampled, mut rig), _ => try a.default_run(stock, mut rig)
+            }
+            rig.close()
+            runs.append_move(made?)
+        }
+    }
+    let .Object(report) = told([
+        ("mode", told_text(mode)), ("adapter", told_text(adapter)), ("backend", told_text(backend))
+        ("commit", told_maybe(commit())), ("frames", told_count(a.frames.to_u64())), ("warmup", told_count(a.warmup.to_u64()))
+        ("repeats", told_count(a.repeats.to_u64())), ("runs", .List(runs))
+    ]) else { return .Null }
+    if a.out is .Some(path) {
+        let text = ig.kernel.json_text(printable(.Object(report.clone()))?)
+        write_text(path, std.json.format_pretty(text) ?? text)?
+    }
+    if a.baseline is .Some(path) {
+        let earlier = read_bench(path)?
+        let compared = bench_compared(earlier, .Object(report.clone()), a.regress_percent, a.regress_ms)
+        compared.set("file", told_text(path))
+        if compared.get("ok") is .Some(ok) { report.set("ok", ok.to_owned()) }
+        report.set("baseline", .Object(compared))
+    }
+    .Object(report)
+}
+
+/// What every run says of where it ran.
+fn BenchRig.told(r: BenchRig) -> ig.vfx.Fields {
+    let (w, h) = r.drawn()
+    let out = ig.vfx.Fields {}
+    out.set("size", told_text("${r.size.0}x${r.size.1}"))
+    out.set("drawn", told_text("${w}x$h"))
+    out.set("megapixels", told_round(r.megapixels(), 4))
+    out.set("preset", told_text(r.preset))
+    out.set("quality", told_text(r.quality.name()))
+    out.set("volumes", .Bool(r.draws.volumes))
+    out.set("fog", .Bool(r.draws.fog))
+    out.set("simulated", .Bool(r.draws.simulation != .Closed))
+    out.set("decals", .Bool(r.draws.decals))
+    out
+}
+
+// ---- The default mode ----
+
+/// A burst a few metres across, half way through its life: billowing smoke round a fire cooling.
+priv fn burst(at: ig.math.Vec3, radius: f32, time: f32) -> ig.render.VfxVolume {
+    ig.render.VfxVolume {
+        shape: .Ball, transform: placed_box(radius, at), density: 9.0, albedo: ig.math.vec3(0.13, 0.12, 0.11)
+        ramp: 0, emissive: 1.8, heat: 0.45, billows: 2.1, rounded: 1.0, erosion: 0.05, warp: 0.5
+        drift: ig.math.vec3(0.0, 0.12, 0.0), swirl: 0.0, edge: 0.12, hollow: 0.0, param: 1.0, time
+    }
+}
+/// The box -1..1 each way, `half` its side, at `at`.
+priv fn placed_box(half: f32, at: ig.math.Vec3) -> ig.math.Mat4 {
+    ig.math.Mat4 {
+        x: .{ x: half, y: 0.0, z: 0.0, w: 0.0 }, y: .{ x: 0.0, y: half, z: 0.0, w: 0.0 }
+        z: .{ x: 0.0, y: 0.0, z: half, w: 0.0 }, w: .{ x: at.x, y: at.y, z: at.z, w: 1.0 }
+    }
+}
+
+/// `count` bursts round the stage's middle, all in view of the bench camera (a ring, then a second).
+fn bursts(count: u32) -> Vec<ig.render.VfxVolume> {
+    let out: Vec<ig.render.VfxVolume> = []
+    for i in 0..count {
+        let ring = (i / 8).to_f32()
+        let (sin, cos) = ig.math.sin_cos(i.to_f32() / 8.0 * (2.0 * std.f32.PI) + ring * 0.4)
+        let reach = 3.0 + ring * 3.5
+        out.push(burst(ig.math.vec3(reach * cos, 2.0 + ring * 0.8, reach * sin - 1.0), 1.6, i.to_f32() * 1.7))
+    }
+    out
+}
+
+/// Where the `i`th of `n` heavy effects stands: side by side across the stage.
+priv fn heavy_place(i: u64, n: u64) -> ig.math.Vec3 {
+    ig.math.vec3((i.to_f32() - (n.to_f32() - 1.0) * 0.5) * 5.0, 0.0, -1.0)
+}
+
+/// `named` beside one another at `age`, played as `rig` draws, their volumes claiming the march as `claims` says.
+fn BenchRig.heavy(
+    r: BenchRig, library: ig.vfx.Library, named: [ig.vfx.EffectId], age: f32, claims: BenchClaims,
+) -> ig.vfx.Output {
+    let plain = ig.vfx.Renderer { expands: false, ..r.draws }
+    let stage = StagePlace { body: [], carried: ig.math.Vec3.ZERO }
+    let instances: Vec<ig.vfx.Instance> = []
+    // The client's order: the biggest on the picture first.
+    let order: Vec<(f32, u64)> = []
+    for i in 0..named.len() {
+        let origin = heavy_place(i, named.len())
+        instances.push(ig.vfx.Instance { effect: named[i], seed: i + 1, age, origin, forward: ig.math.Vec3.X })
+        let reach = match ig.vfx.bake(library, named[i], r.quality, plain) { .Some(c) => c.reach, .None => 0.0 }
+        order.push((reach / BENCH_CAMERA.eye.sub(origin).length(), i))
+    }
+    order.sort_by { a, b => in_order(b.0.to_f64(), a.0.to_f64()) }
+    // Each that has volumes claims the pixels they cover of the target they are marched into.
+    let (w, h) = r.drawn()
+    let half = std.num.max(w / 2, 1).to_f32() * std.num.max(h / 2, 1).to_f32()
+    let (claiming, claimed): (Vec<u64>, Vec<f32>) = ([], [])
+    for (_, i) in order {
+        let alone = ig.vfx.Output { renderer: r.draws }
+        ig.vfx.play(library, instances[i], stage, r.quality, mut alone)
+        let covered: f32 = 0.0
+        for v in alone.volumes { covered += v.screens(BENCH_CAMERA, r.aspect()) }
+        if covered * half > 0.0 {
+            claiming.push(i)
+            claimed.push(covered * half)
+        }
+    }
+    let marched: Vec<bool> = Vec.filled(claimed.len(), true)
+    match claims {
+        .Ranked => r.settings().vfx_volumes.marched(claimed, mut marched), .Alike => {}
+        .First => { for k in 1..std.num.max(marched.len(), 1) { marched[k] = false } }
+    }
+    let out = ig.vfx.Output { renderer: r.draws }
+    for rank in 0..order.len() {
+        let i = order[rank].1
+        instances[i].rank = if claims == .Alike { 0 } else { rank.to_u32() }
+        for k in 0..claiming.len() { if claiming[k] == i && !marched[k] { instances[i].volumes = 0.0 } }
+        ig.vfx.play(library, instances[i], stage, r.quality, mut out)
+    }
+    out
+}
+
+priv fn BenchArgs.default_run(
+    a: BenchArgs, stock: BenchStock, mut rig: BenchRig,
+) -> Vec<ig.vfx.Json> needs { ig.gpu.Driver } fails { Failed } {
+    let scenes: Vec<(str, BenchBatch)> = []
+    for count in a.volumes {
+        let out = ig.vfx.Output {}
+        if rig.draws.volumes { out.volumes = bursts(count) }
+        scenes.push(("$count volumes", rig.alone(BenchScene.of(out, []))?))
+    }
+    let out = rig.heavy(stock.library, stock.named, a.age, a.claims)
+    scenes.push(("effects (${out.volumes.len()} volumes)", rig.alone(BenchScene.of(out, []))?))
+    check_drawn(mut rig.renderer)?
+    let runs: Vec<ig.vfx.Json> = []
+    for (scene, batch) in scenes {
+        let run = rig.told()
+        run.set("scene", told_text(scene))
+        run.set("claims", told_text(a.claims.name()))
+        run.set("frames", told_count(batch.total.len()))
+        run.set("total_ms", told_ms(median(batch.total), 3))
+        run.set("passes", batch.passes.json(3))
+        runs.push(.Object(run))
+    }
+    runs
+}
+
+// ---- --each ----
+
+/// The ages over an effect's life the densest is picked from.
+priv const BENCH_AGES: u32 = 32
+
+/// What the densest age weighs a moment of an effect by: screens of fill, of surfaces, of distortion, and four times those
+/// of march (a screen marched costs several of blended quads).
+fn bench_weight(cost: ig.vfx.Cost) -> f32 { cost.fill + cost.surfaces + cost.distortion + 4.0 * cost.march }
+
+/// The first of the heaviest of `scores` (none: nothing).
+fn heaviest_of(scores: [f32]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..scores.len() {
+        let beats = match best { .Some(b) => scores[i] > scores[b], .None => true }
+        if beats { best = .Some(i) }
+    }
+    best
+}
+
+/// Where and how an effect is played alone: at the stage's middle (a body's effect at its feet), facing the camera; one
+/// that trails flies along +x at 30 m/s, let go where its life as authored ends, its origin held in view and its wake
+/// behind it.
+struct BenchStaged {
+    effect: ig.vfx.EffectId
+    origin: ig.math.Vec3
+    forward: ig.math.Vec3 = ig.math.Vec3.Z
+    velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    until: f32 = std.f32.INFINITY
+    scale: f32
+    /// How long it is looked at: until the last of it is gone (a few seconds of one kept).
+    span: f32 = 4.0
+}
+
+fn BenchStaged.new(library: ig.vfx.Library, id: ig.vfx.EffectId, scale: f32, body: bool) -> BenchStaged {
+    let s = BenchStaged { effect: id, origin: if body { ig.math.Vec3.ZERO } else { ig.math.Vec3.UP }, scale }
+    let .Some(effect) = library.get(id) else { return s }
+    if effect.trails() {
+        s.forward = ig.math.Vec3.X
+        s.velocity = ig.math.vec3(30.0, 0.0, 0.0)
+        s.until = effect.duration
+    }
+    let lasts = effect.lasts_until(s.until)
+    if lasts.is_finite() { s.span = lasts.min(6.0) }
+    s
+}
+
+fn BenchStaged.instance(s: BenchStaged, age: f32) -> ig.vfx.Instance {
+    ig.vfx.Instance {
+        effect: s.effect, seed: 1, age, origin: s.origin, forward: s.forward, velocity: s.velocity, scale: s.scale
+        until: s.until
+    }
+}
+/// The middle of the `k`th of [[BENCH_AGES]] slices of its span.
+priv fn BenchStaged.age(s: BenchStaged, k: u32) -> f32 { s.span * (k.to_f32() + 0.5) / BENCH_AGES.to_f32() }
+
+/// What it costs at each of [[BENCH_AGES]] ages no later than `last`, seen from the bench camera on a picture `aspect`
+/// wide for its height: one output over increasing ages, so a simulation steps on from one to the next.
+fn BenchStaged.costs(
+    s: BenchStaged, library: ig.vfx.Library, body: [StageBody], draws: ig.vfx.Renderer, quality: ig.vfx.Quality
+    aspect: f32, last: f32,
+) -> Vec<(f32, ig.vfx.Cost)> {
+    let out = ig.vfx.Output { renderer: ig.vfx.Renderer { expands: false, ..draws } }
+    let place = StagePlace { body, carried: ig.math.Vec3.ZERO }
+    let costs: Vec<(f32, ig.vfx.Cost)> = []
+    for k in 0..BENCH_AGES {
+        let age = s.age(k)
+        if age > last { break }
+        out.clear()
+        ig.vfx.play(library, s.instance(age), place, quality, mut out)
+        costs.push((age, ig.vfx.measure(out, BENCH_CAMERA, aspect)))
+    }
+    costs
+}
+
+/// The game's character standing at the stage's middle for effect `id` where it spawns on a body (nobody without the
+/// game's figure), taken from `cast` or baked.
+fn bench_body(
+    library: ig.vfx.Library, id: ig.vfx.EffectId, studio: Studio, mut cast: Vec<StageBody>,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let .Some(effect) = library.get(id) else { return false }
+    let .Some(figure) = studio.figure else { return false }
+    if !effect.on_body() { return false }
+    if cast.is_empty() {
+        cast.push(StageBody.stood(figure)?)
+        cast[0].face(false)
+    }
+    true
+}
+
+priv fn BenchArgs.each_run(
+    a: BenchArgs, stock: BenchStock, studio: Studio, mut rig: BenchRig,
+) -> Vec<ig.vfx.Json> needs { ig.gpu.Driver, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let none = ig.vfx.Output {}
+    let stage = rig.alone(BenchScene.of(none, []))?
+    let cast: Vec<StageBody> = []
+    let effects: Vec<ig.vfx.Json> = []
+    for id in stock.named {
+        let .Some(effect) = stock.library.get(id) else { continue }
+        if a.only.is_empty() && effect.part { continue }
+        let stands = bench_body(stock.library, id, studio, mut cast)?
+        if stands { rig.stand(cast[0]) }
+        let body: [StageBody] = if stands { cast[..] } else { [] }
+        let scales: Vec<(str, f32)> = [("authored", 1.0)]
+        if studio.sizes.get_view(effect.name) is .Some(size) {
+            let biggest = effect.scale_for(size)
+            if biggest > 1.0 { scales.push(("biggest", biggest)) }
+        }
+        for (label, scale) in scales {
+            let staged = BenchStaged.new(stock.library, id, scale, stands)
+            let costs = staged.costs(stock.library, body, rig.draws, rig.quality, rig.aspect(), std.f32.INFINITY)
+            let weights = [bench_weight(c.1) for c in costs]
+            let (age, cost) = match heaviest_of(weights) {
+                .Some(i) => costs[i], .None => (0.0f32, ig.vfx.Cost {}),
+            }
+            let out = ig.vfx.Output { renderer: rig.draws }
+            let place = StagePlace { body, carried: ig.math.Vec3.ZERO }
+            ig.vfx.play(stock.library, staged.instance(age), place, rig.quality, mut out)
+            let m = rig.marginal(BenchScene.of(none, body), BenchScene.of(out, body))?
+            let entry = ig.vfx.Fields {}
+            entry.set("effect", told_text(effect.name))
+            entry.set("scale", told_text(label))
+            entry.set("factor", told_finite(scale))
+            entry.set("age", told_finite(age))
+            entry.set("span", told_finite(staged.span))
+            entry.set("moving", .Bool(staged.velocity != ig.math.Vec3.ZERO))
+            entry.set("body", .Bool(stands))
+            entry.set("weight", told_round(bench_weight(cost).to_f64(), 4))
+            entry.set("cost", cost.json())
+            m.tell(mut entry)
+            effects.push(.Object(entry))
+        }
+    }
+    check_drawn(mut rig.renderer)?
+    let run = rig.told()
+    run.set("stage_ms", told_ms(median(stage.total), 3))
+    run.set("stage_passes", stage.passes.json(3))
+    run.set("densest", told_text(as_said("""
+        of $BENCH_AGES ages over its life, the first where fill × 1 + surfaces × 1 + distortion × 1 + march × 4
+        (integra_vfx::measure from the bench camera) is most
+        """)))
+    run.set("effects", .List(effects))
+    [.Object(run)]
+}
+
+// ---- --features ----
+
+/// A kind of thing a frame's effects hand the renderer, taken out of the frame alone.
+@derive(Copy, Eq)
+priv enum BenchFeature {
+    /// Flipbook sprites handed over one by one (distortions aside).
+    Sprites
+    /// Flipbook emitters the renderer expands (on the GPU at `High`).
+    Emitters
+    /// Procedural soft particles and effect particles (fire, smoke, sparks).
+    Particles
+    /// Ribbons and meshes (distorting ones among them).
+    Surfaces
+    Volumes
+    /// Distorting sprites, ribbons and meshes.
+    Distortions
+    /// Particles simulated on the GPU.
+    Simulated
+    /// Effects' point lights.
+    Lights
+    /// Fog in the air.
+    Fog
+    /// Pieces of debris (drawn with the scene's meshes).
+    Debris
+}
+
+priv const BENCH_FEATURES: [(BenchFeature, str); 10] = [
+    (.Sprites, "sprites"), (.Emitters, "emitters"), (.Particles, "particles"), (.Surfaces, "surfaces")
+    (.Volumes, "volumes"), (.Distortions, "distortions"), (.Simulated, "simulated"), (.Lights, "lights"), (.Fog, "fog")
+    (.Debris, "debris")
+]
+
+/// What a frame hands over sorted by whether it distorts.
+priv struct BenchSplit {
+    /// Nothing: what is left of a kind taken out.
+    none: ig.vfx.Output = ig.vfx.Output {}
+    plain_sprites: Vec<ig.render.VfxSprite> = []
+    distorting: Vec<ig.render.VfxSprite> = []
+    ribbons: Vec<ig.render.VfxRibbon> = []
+    meshes: Vec<ig.render.VfxMesh> = []
+}
+
+priv fn BenchSplit.of(out: ig.vfx.Output) -> BenchSplit {
+    let s = BenchSplit {}
+    for p in out.sprites { if p.distorts { s.distorting.push(p) } else { s.plain_sprites.push(p) } }
+    for r in out.ribbons { if !distorting(out.materials, r.material) { s.ribbons.push(r) } }
+    for m in out.meshes { if !distorting(out.materials, m.material) { s.meshes.push(m) } }
+    s
+}
+priv fn distorting(materials: [ig.render.VfxMaterial], material: u32) -> bool {
+    material.to_u64() < materials.len() && materials[material.to_u64()].distorts
+}
+
+/// The frame `w` without `feature`, and how many things that took out.
+priv fn BenchSplit.without(
+    s: BenchSplit, w: BenchScene, feature: BenchFeature,
+) -> (BenchScene, u64) from { s, w } {
+    let v = w.vfx
+    match feature {
+        .Sprites => {
+            v.sprites = s.distorting
+            (BenchScene { vfx: v, ..w }, s.plain_sprites.len())
+        },
+        .Emitters => {
+            v.emitters = s.none.emitters
+            (BenchScene { vfx: v, ..w }, w.vfx.emitters.len())
+        },
+        .Particles => (BenchScene { particles: s.none.particles, effects: s.none.effects, ..w }, w.particles.len() + w.effects.len()),
+        .Surfaces => {
+            v.ribbons = s.none.ribbons
+            v.meshes = s.none.meshes
+            (BenchScene { vfx: v, ..w }, w.vfx.ribbons.len() + w.vfx.meshes.len())
+        },
+        .Volumes => {
+            v.volumes = s.none.volumes
+            (BenchScene { vfx: v, ..w }, w.vfx.volumes.len())
+        },
+        .Distortions => {
+            v.sprites = s.plain_sprites
+            v.ribbons = s.ribbons
+            v.meshes = s.meshes
+            let gone = s.distorting.len() + w.vfx.ribbons.len() - s.ribbons.len() + w.vfx.meshes.len() - s.meshes.len()
+            (BenchScene { vfx: v, ..w }, gone)
+        },
+        .Simulated => {
+            v.sim = .None
+            (BenchScene { vfx: v, ..w }, alive_in(w.vfx.sim).to_u64())
+        },
+        .Lights => (BenchScene { lights: s.none.lights, ..w }, w.lights.len()),
+        .Fog => {
+            v.fog = s.none.fog
+            (BenchScene { vfx: v, ..w }, w.vfx.fog.len())
+        },
+        .Debris => (BenchScene { debris: s.none.debris, ..w }, w.debris.len()),
+    }
+}
+
+/// How many particles a GPU simulation has alive, by its own estimate (as `ig.vfx.measure` counts them).
+fn alive_in(sim: Option<ig.render.VfxSimFrame>) -> f32 {
+    let .Some(sim) = sim else { return 0.0 }
+    let n: f32 = 0.0
+    for l in sim.looks { n += (l.count * l.keep).round() }
+    n
+}
+
+priv fn BenchArgs.features_run(
+    a: BenchArgs, stock: BenchStock, mut rig: BenchRig,
+) -> Vec<ig.vfx.Json> needs { ig.gpu.Driver } fails { Failed } {
+    let out = rig.heavy(stock.library, stock.named, a.age, a.claims)
+    let split = BenchSplit.of(out)
+    let none = ig.vfx.Output {}
+    let (whole, empty) = (BenchScene.of(out, []), BenchScene.of(none, []))
+    rig.warm(empty)?
+    let total = ig.vfx.Fields {}
+    rig.marginal(empty, whole)?.tell(mut total)
+    let list: Vec<ig.vfx.Json> = []
+    for (feature, name) in BENCH_FEATURES {
+        let (without, gone) = split.without(whole, feature)
+        let entry = ig.vfx.Fields {}
+        entry.set("feature", told_text(name))
+        entry.set("taken", told_count(gone))
+        if gone == 0 {
+            entry.set("ms", .Real(0.0))
+            entry.set("note", told_text("the heavy scene hands none over"))
+        } else {
+            rig.warm(without)?
+            // Whole less without it.
+            rig.marginal(without, whole)?.tell(mut entry)
+        }
+        list.push(.Object(entry))
+    }
+    // What ranking the volumes' claims saves, and what marching only the first would: the scene with every volume alike
+    // less the scene played each way.
+    let alike = rig.heavy(stock.library, stock.named, a.age, .Alike)
+    let saved = ig.vfx.Fields {}
+    for claims in [BenchClaims.Ranked, .First] {
+        let played = rig.heavy(stock.library, stock.named, a.age, claims)
+        rig.warm(BenchScene.of(played, []))?
+        let entry = ig.vfx.Fields {}
+        rig.marginal(BenchScene.of(played, []), BenchScene.of(alike, []))?.tell(mut entry)
+        entry.set("volumes", told_count(played.volumes.len()))
+        entry.set("alike_volumes", told_count(alike.volumes.len()))
+        saved.set(claims.name(), .Object(entry))
+    }
+    check_drawn(mut rig.renderer)?
+    let run = rig.told()
+    run.set("scene", told_texts(a.effects))
+    run.set("age", told_real(a.age))
+    run.set("claims", told_text(a.claims.name()))
+    run.set("effects", .Object(total))
+    run.set("features", .List(list))
+    run.set("saved", .Object(saved))
+    [.Object(run)]
+}

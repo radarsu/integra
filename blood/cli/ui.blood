@@ -1,0 +1,121 @@
+/// `ui render`: lay out a UI document with values, draw it into a PNG on the CPU (no GPU is touched), and say where
+/// every node landed and what is wrong with it.
+///
+/// Values come from `--values`, or from the game itself for a player who just joined a fresh world, live or in the
+/// game's scripted preview, with `--patch` laid over them (one state of one part of the HUD, the rest as the game has
+/// it); pictures the game draws itself (a minimap) come from that world too.
+namespace ig.cli
+
+/// Draw a UI document into a PNG on the CPU, and report every node with an `id` and every warning.
+///
+/// Where each node landed; missing values, overflowing text, keep-clear zones covered. Values are the game's for a
+/// player who just joined, unless given; so are the pictures the game draws itself (a minimap).
+@derive(cli.Command)
+priv struct RenderArgs {
+    @cli.Command(positional: true, value_name: "FILE")
+    doc: str
+    /// Where to write the PNG (default: next to the document, `<name>.png`).
+    @cli.Command(value_name: "PNG")
+    out: Option<str>
+    /// Screen size, WIDTHxHEIGHT in pixels.
+    size: str = "1920x1080"
+    /// Values to bind: a JSON file, or an inline JSON object.
+    @cli.Command(value_name: "JSON")
+    values: Option<str>
+    /// The game's scripted UI preview (if it has one) at this many seconds, instead of live.
+    preview: Option<f32>
+    /// Values laid over the game's own, object by object: a JSON file, or an inline JSON object.
+    ///
+    /// One state of one part, the rest as the game has it. Not with `--values`.
+    @cli.Command(value_name: "JSON", conflicts: "values")
+    patch: Option<str>
+    /// Background colour behind the UI, `#rrggbb`.
+    background: str = "#5f6b7d"
+    /// Seconds of frames run first, so eased bars, trails and fades settle.
+    settle: f32 = 1.5
+}
+
+/// `shown` is what the game draws of its worlds.
+pub fn ui<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>, shown: ig.kernel.Presenter<S>
+) needs { std.sys.Stdio, std.sys.Fs } {
+    p.offer<RenderArgs>("ui render") { a => try d.render_ui(shown, a) }
+}
+
+/// Who plays the world whose values are shown.
+priv const WATCHER: ig.kernel.ActorId = ig.kernel.ActorId { raw: 1 }
+/// The longest `--settle`, seconds: every frame of it is laid out.
+priv const MOST_SETTLED: f32 = 600.0
+
+priv fn json_given(source: str, what: str) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let text = if is_file(source) { read_text(source)? } else { source.clone() }
+    std.json.Value.parse(text) catch { why => fail Failed { why: "$what: ${why.format()}" } }
+}
+
+/// `over` on top of `under`: objects key by key, anything else replaced.
+priv fn laid_over(under: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = over else { return over.clone() }
+    let .Object { .. } = under else { return over.clone() }
+    let out = under.clone()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let laid = if out.get_view(key) is .Some(below) { laid_over(below, values.get(i)) } else { values.get(i).clone() }
+        out = json_with(out, key, laid)
+    }
+    out
+}
+
+/// A world a second after its one player joined it.
+priv fn Driven.just_joined<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>
+) -> ig.kernel.World<S> fails { Failed } {
+    let w = d.start(.None, 1)?
+    for k in 0..d.game.tick_hz.to_u64() + 1 {
+        let input = ig.kernel.TickInput.new<C>(w.tick)
+        if k == 0 { input.events.push(.Join(ig.kernel.Join { actor: WATCHER })) }
+        let _ = d.game.step(mut w, input)
+    }
+    w
+}
+
+priv fn Driven.render_ui<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, shown: ig.kernel.Presenter<S>, a: RenderArgs
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let (width, height) = parse_size(a.size)?
+    if !(a.settle <= MOST_SETTLED) { fail Failed { why: "--settle: at most ${MOST_SETTLED.round().to_u64()} seconds" } }
+    let doc = a.doc.replace("\\", "/")
+    let laid = ig.ui.Ui.load(doc, { path => file_bytes(path) }) catch { why => fail Failed { why: why.because } }
+    for src in laid.missing_icons() { fail Failed { why: "$doc: icon $src not found" } }
+    let background = ig.math.hex_linear(a.background) catch { why => fail Failed { why: "background \"${a.background}\": $why" } }
+    let w = d.just_joined()?
+    let patch: Option<std.json.Value> = .None
+    if a.patch is .Some(source) { patch = .Some(json_given(source, "patch")?) }
+    for image in shown.images_of(w, WATCHER) { laid.set_image(image.name, image.width, image.height, image.rgba) }
+
+    let given = if a.values is .Some(source) { json_given(source, "values")? } else { ig.kernel.json_object([]) }
+    let values = ig.ui.Values.from_json(given) catch { why => fail Failed { why: "values: ${why.because}" } }
+    let dt: f32 = 1.0 / 60.0
+    let before = (a.settle / dt).round().max(0.0).to_u32()
+    // The frames before the one drawn, then that one.
+    for i in 0..before + 1 {
+        if a.values.is_none() {
+            let at: Option<f32> = match a.preview { .Some(p) => .Some(p - (before - i).to_f32() * dt), .None => .None }
+            let json = std.json.Value.parse(shown.values_of(w, WATCHER, at)) catch { why =>
+                fail Failed { why: "the game's values: ${why.format()}" }
+            }
+            // A game that has nothing to say of this player binds nothing.
+            json = if json.is_null() { ig.kernel.json_object([]) } else if patch is .Some(over) {
+                laid_over(json, over)
+            } else { json }
+            values.refill(json) catch { why => fail Failed { why: "values: ${why.because}" } }
+        }
+        let _ = laid.frame(width.to_f32(), height.to_f32(), values, dt)
+    }
+    let pixels = ig.ui.raster(laid.paint(), laid.atlas(), width, height, background)
+    let out = a.out ?? std.path.with_extension(a.doc, "png") ?? "${a.doc}.png"
+    write_png(out, width, height, pixels)?
+    let report = laid.report()
+    ig.kernel.json_object([
+        ("ok", json_bool(report.warnings.is_empty())), ("out", ig.kernel.json_str(out)), ("report", json_of(report))
+    ])
+}

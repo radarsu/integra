@@ -1,0 +1,264 @@
+/// Particles that collide, settle and spawn others: stepped by a compute pass at `High`, by the same
+/// rules on the CPU elsewhere. What a frame hands over is the layers playing and what was born.
+namespace ig.render
+
+/// The most flows a layer holds.
+pub const MAX_FLOWS: u64 = 4
+/// The ground grid's cells a side (a layer's heights round its instance).
+pub const GROUND_CELLS: u64 = 16
+
+/// What a simulated particle is doing.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum SimState { Flying, Sliding, Resting, Stuck }
+
+/// A particle's state, how many times it has hit (to 255), and whether it lives, one word on the GPU.
+@derive(Copy, Eq, Show)
+pub struct SimFlags { state: SimState = .Flying, hits: u8 = 0, alive: bool = true }
+
+impl ig.gpu.Packed for SimFlags {
+    @inline fn size() -> u64 { 4 }
+    @inline fn put(f: Self, mut to: [u8], at: u64) -> u64 {
+        put_word(f.state.index() | f.hits.to_u64() << 4 | (if f.alive { 0x8000_0000 } else { 0 }), mut to, at)
+    }
+}
+
+/// One simulated particle (vfx_sim.wgsl `Particle`).
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+pub struct VfxSimParticle {
+    position: ig.math.Vec3
+    /// When it was born (its effect's age).
+    born: f32
+    velocity: ig.math.Vec3
+    /// How long it lives (until it settles with a rest).
+    life: f32
+    /// When it settled on a surface (its age; negative: it has not), where its curves were then (0..1),
+    /// and the seconds it lies.
+    settled: ig.math.Vec3 = ig.math.Vec3 { x: -1.0, y: 0.0, z: 0.0 }
+    flags: SimFlags = SimFlags {}
+    /// Its own randomness for drawing, rolled at its birth, each 0..1: its rank (thinning), its size's
+    /// multiple, its spin, its spin a second, its seed, its first frame.
+    rolls: [f32; 6]
+    /// Which particle it is (a spawn's index, or a child's id: [[SIM_CHILD]] set).
+    id: u32
+    /// How far it has travelled, metres.
+    travelled: f32 = 0.0
+}
+
+/// A child's id has this bit.
+pub const SIM_CHILD: u32 = 0x4000_0000
+
+/// What a hit does.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum SimHit { NoHit, Bounce, Stick, Die }
+
+/// Where a child is born round its event: at it, through a ball of the layer's `radius`, on its skin.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum SimShape { Point, Sphere, Surface }
+
+/// Which way a child sets off: out from its spot, any way, along the layer's `direction`, off the
+/// surface hit.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum SimAim { Outward, Random, Frame, Normal }
+
+impl ig.gpu.Packed for SimHit {
+    fn size() -> u64 { 4 }
+    fn put(v: Self, mut to: [u8], at: u64) -> u64 { put_word(v.index(), mut to, at) }
+}
+impl ig.gpu.Packed for SimShape {
+    fn size() -> u64 { 4 }
+    fn put(v: Self, mut to: [u8], at: u64) -> u64 { put_word(v.index(), mut to, at) }
+}
+impl ig.gpu.Packed for SimAim {
+    fn size() -> u64 { 4 }
+    fn put(v: Self, mut to: [u8], at: u64) -> u64 { put_word(v.index(), mut to, at) }
+}
+
+/// What carries a layer's particles about: its air.
+@derive(Copy, Eq, Show)
+pub enum SimFlow {
+    Still
+    /// Eddies `size` metres across at about `strength` m/s, changing `evolve` times a second.
+    Curl { strength: f32, size: f32, evolve: f32 }
+    /// A vortex about the unit `axis` through `at`.
+    Vortex { strength: f32, at: ig.math.Vec3, axis: ig.math.Vec3, radius: f32, pull: f32 }
+    /// Wind (m/s), gusting `pulse` times a second.
+    Gust { wind: ig.math.Vec3, pulse: f32 }
+    /// A pull of `strength` m/s² towards the line from `at` to `to` (a point where they are one).
+    Attract { strength: f32, at: ig.math.Vec3, to: ig.math.Vec3, radius: f32 }
+}
+
+impl ig.gpu.Packed for SimFlow {
+    fn size() -> u64 { 48 }
+    fn put(f: Self, mut to: [u8], at: u64) -> u64 {
+        let none = ig.math.Vec4 {}
+        let rows: [ig.math.Vec4; 3] = match f {
+            .Still => [none, none, none]
+            .Curl { strength, size, evolve } => [vec4(0.0, strength, size, evolve), none, none]
+            .Vortex { strength, at, axis, radius, pull } =>
+                [vec4(1.0, strength, radius, pull), extended(at, 0.0), extended(axis, 0.0)]
+            .Gust { wind, pulse } => [vec4(2.0, 0.0, pulse, 0.0), extended(wind, 0.0), none]
+            .Attract { strength, at, to, radius } =>
+                [vec4(3.0, strength, radius, 0.0), extended(at, 0.0), extended(to, 0.0)]
+        }
+        ig.gpu.put_all(rows, mut to, at)
+    }
+}
+
+/// What a particle's hit or death spawns.
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+pub struct SimEvents {
+    /// The layer spawned (its place among the frame's layers; [[NO_LAYER]]: none).
+    layer: u32 = 0xffff_ffff
+    /// How many each event spawns, and the most a step.
+    count: u32 = 0
+    most: u32 = 0
+    /// The most of one particle's hits that fire.
+    hits: u32 = 0
+}
+
+pub const NO_LAYER: u32 = 0xffff_ffff
+
+/// A layer as one instance plays it (vfx_sim.wgsl `Layer`): every length already sized, every place and
+/// direction in the world. As declared: nothing but gravity and drag.
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+pub struct VfxSimLayer {
+    gravity: ig.math.Vec3
+    /// How fast its speed relaxes towards the air's, per second.
+    drag: f32
+    /// Steps a step is cut into.
+    substeps: u32 = 1
+    hit: SimHit = .NoHit
+    /// The share of its speed into a surface it bounces back with; how much a hit and sliding slow it
+    /// along it.
+    bounce: f32 = 0.0
+    friction: f32 = 0.0
+    /// Seconds it lies once settled (negative: it lives out its life).
+    rest: f32 = -1.0
+    /// 1 where it meets what the depth buffer holds (GPU).
+    depth: u32 = 0
+    /// The layer's size (speeds it settles below scale by it).
+    scale: f32
+    /// How many of `flow` it has.
+    flows: u32 = 0
+    flow: [SimFlow; 4] = [.Still, .Still, .Still, .Still]
+    on_hit: SimEvents = SimEvents {}
+    on_death: SimEvents = SimEvents {}
+    /// A hit's and a death's chance, 0..1.
+    chance: ig.math.Vec2 = ig.math.Vec2 { x: 1.0, y: 1.0 }
+    /// Its own randomness (a child's rolls).
+    seed: u32 = 0
+    shape: SimShape = .Point
+    /// A child's speed and life (least, most).
+    speed: ig.math.Vec2 = ig.math.Vec2.ZERO
+    life: ig.math.Vec2 = ig.math.Vec2 { x: 1.0, y: 1.0 }
+    direction: ig.math.Vec3 = ig.math.Vec3.UP
+    aim: SimAim = .Frame
+    /// The effect's up (what an event with no surface sends a `Normal` child along), and how far (radians)
+    /// a child's direction strays.
+    up: ig.math.Vec3 = ig.math.Vec3.UP
+    spread: f32 = 0.0
+    /// The share of its parent's velocity a child carries; the radius it is born within.
+    inherit: f32 = 0.0
+    radius: f32 = 0.0
+    /// Its range of the pool (GPU): its first slot and how many.
+    first: u32 = 0
+    capacity: u32 = 0
+    /// Its ground grid (GPU): its corner's x and z, a cell's side, and the cells a side (0: no ground).
+    ground: ig.math.Vec4 = ig.math.Vec4 {}
+    /// Where its grid's heights start among the frame's.
+    ground_at: u32 = 0
+    /// Its steps this frame (GPU): the age the first starts at, and how many.
+    start: f32 = 0.0
+    steps: u32 = 0
+    pad: u32 = 0
+}
+
+/// Adds a flow; past [[MAX_FLOWS]] it is left out (false).
+pub fn VfxSimLayer.add_flow(mut l: VfxSimLayer, flow: SimFlow) -> bool {
+    let k = l.flows.to_u64()
+    if k >= MAX_FLOWS { return false }
+    l.flow[k] = flow
+    l.flows += 1
+    true
+}
+
+/// How a layer's simulated particles are drawn.
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+pub struct VfxSimLook {
+    /// The instance's age now, and the age its last step left its particles at.
+    age: f32
+    at: f32
+    /// The share drawn (by each particle's rank; 0: none), and its brightness.
+    keep: f32 = 1.0
+    intensity: f32 = 1.0
+    sprite: Sprite = .Glow
+    /// 1 to lie flat.
+    flat: u32 = 0
+    /// Drawn longer along its flight by so many seconds of it.
+    stretch: f32 = 0.0
+    /// Its sprite's own number (negative: the sprite's default).
+    param: f32 = -1.0
+    size_random: ig.math.Vec2 = ig.math.Vec2 { x: 1.0, y: 1.0 }
+    spin: ig.math.Vec2 = ig.math.Vec2.ZERO
+    spin_rate: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// The layer's size.
+    scale: f32 = 1.0
+    /// Its curves' row (size, alpha, glow, erosion over a life) and its colours' (rgb), among the frame's
+    /// rows.
+    curves: u32
+    colors: u32
+    /// Where its slots are drawn (the renderer's, by the frame's order).
+    out: u32 = 0
+    kind: SimDrawn = .Particles
+    /// A flipbook sprite's book.
+    book: u32 = 0
+    /// Its frames a second (negative: over its life), the frames that spans, its ramp, how lit, how soft
+    /// (negative: by its size).
+    fps: f32 = -1.0
+    frame_span: f32 = 0.0
+    ramp: f32 = 0.0
+    lit: f32 = 1.0
+    soft: f32 = -1.0
+    /// About how many are alive (the fill budget's and the cost's estimate).
+    count: f32
+    pad: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// Where they are, about, and their mean size over a life: what the order and the budget weigh.
+    centre: ig.math.Vec3
+    size_mean: f32
+}
+
+/// What a simulated particle is drawn as: a soft particle, or a flipbook sprite.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum SimDrawn { Particles, Sprites }
+
+impl ig.gpu.Packed for SimDrawn {
+    fn size() -> u64 { 4 }
+    fn put(v: Self, mut to: [u8], at: u64) -> u64 { put_word(v.index(), mut to, at) }
+}
+
+/// A particle born since the last frame, into its slot of the pool.
+@derive(Copy, Eq, Show)
+pub struct SimBirth { slot: u32, particle: VfxSimParticle }
+
+/// A range of the pool started again.
+@derive(Copy, Eq, Show)
+pub struct SimClear { first: u32, count: u32 }
+
+/// A frame's simulation on the GPU: the layers playing, how each is drawn, the rows those name, their
+/// ground grids, what was born and what is cleared first, and how many steps the longest runs. Made by
+/// whoever keeps the pools' ranges.
+@derive(Copy)
+pub struct VfxSimFrame {
+    layers: [VfxSimLayer] = []
+    looks: [VfxSimLook] = []
+    rows: [VfxRow] = []
+    heights: [f32] = []
+    births: [SimBirth] = []
+    clears: [SimClear] = []
+    steps: u32 = 0
+    /// Seconds a step.
+    dt: f32 = 0.016666668
+    /// Which frame of its maker's this is: a frame drawn again (an image renderer's several passes over
+    /// one frame) is drawn, not stepped again.
+    serial: u64 = 0
+}

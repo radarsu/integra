@@ -1,0 +1,736 @@
+/// Baking a model's imported meshes into its vertex list, next to its parts' surface.
+///
+/// Per mesh: morph targets are applied, normals recomputed (welded across UV seams), joints bound to the
+/// model's bones, and its images (one region per image, tinted where the recipe gave the material a colour)
+/// handed to baking, which places them in the model's atlas with everything else and remaps the UVs. Then the
+/// recipe's parts act on it as they act on parts' surfaces:
+///
+/// - **Culling** (clothes over skin): a triangle whose corners are all inside the parts' field is dropped, and
+///   what remains near or under the parts' surface is pulled inwards along its normal by the cull margin, so a
+///   tight garment never shows skin through it when both move.
+/// - **Paint**: `paint` parts recolour the mesh where they cover it, cut along their boundary as material edges
+///   are (crisp lines, attributes interpolated); painted vertices take the paint's flat material instead of the
+///   texture.
+/// - **Decals** project onto mesh vertices of the materials they name.
+namespace ig.model
+
+/// What the meshes add to a bake.
+priv struct Imported {
+    /// Textured vertices' `uv` is local to their image region (0..1 across it).
+    vertices: Vec<Vertex> = []
+    triangles: Vec<ig.math.Triangle> = []
+    /// Images to place in the model's atlas, and per vertex the one it samples ([[NO_REGION]]: none).
+    regions: Vec<Region> = []
+    vertex_regions: Vec<u32> = []
+    /// Per vertex, the occlusion its mesh casts on it (1 open): for detail baked on untextured surfaces (a
+    /// mesh's `occlusion`; textured ones carry it in their textures).
+    occlusion: Vec<f32> = []
+    /// Triangles dropped under parts and gear.
+    culled: u64 = 0
+    /// Colours of materials made from a mesh material: their textures' average (linear RGB).
+    colors: Vec<(u8, ig.math.Vec3)> = []
+    /// Per part, the mesh vertices it painted.
+    painted: Vec<u64> = []
+    /// The meshes' surfaces before culling: what clothes over them take their weights from.
+    skin: Vec<SkinPoint> = []
+}
+
+/// The region of a vertex that samples none.
+priv const NO_REGION: u32 = std.u32.MAX
+
+/// A vertex while it is being worked on.
+@derive(Copy, Eq, Show)
+priv struct Worked {
+    p: ig.math.Vec3
+    n: ig.math.Vec3
+    uv: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// Strongest first; unused slots have weight 0.
+    bones: [Influence; 4]
+    material: u8 = 0
+    textured: bool = false
+    /// Texture region (when textured).
+    tile: u32 = 0
+    /// Centre of rotation.
+    c: ig.math.Vec3
+}
+
+/// What paint changes of a vertex: its material, and whether it samples its texture.
+@derive(Copy, Eq, Hash)
+priv struct Coat { material: u8, textured: bool }
+
+@inline priv fn Worked.coat(w: Worked) -> Coat { Coat { material: w.material, textured: w.textured } }
+
+priv fn Worked.lerp(w: Worked, o: Worked, t: f32) -> Worked {
+    let bones: Vec<Influence> = Vec.with_capacity(8)
+    for b in w.bones { if b.weight > 0.0 { gather(mut bones, b.bone, b.weight * (1.0 - t)) } }
+    for b in o.bones { if b.weight > 0.0 { gather(mut bones, b.bone, b.weight * t) } }
+    Worked {
+        p: w.p.lerp(o.p, t),
+        n: w.n.lerp(o.n, t).normalize_or_zero(),
+        c: w.c.lerp(o.c, t),
+        uv: w.uv.lerp(o.uv, t),
+        bones: four_slots(mut bones),
+        material: w.material,
+        textured: w.textured,
+        tile: w.tile,
+    }
+}
+
+/// The strongest four of `bones`, summing to 1, unused slots empty.
+priv fn four_slots(mut bones: Vec<Influence>) -> [Influence; 4] {
+    strongest_four(mut bones)
+    let out: [Influence; 4] = [Influence { bone: 0, weight: 0.0 }; 4]
+    for i in 0..bones.len() { out[i] = bones[i] }
+    out
+}
+
+/// A mesh being worked on.
+priv struct Working { vertices: Vec<Worked> = [], triangles: Vec<ig.math.Triangle> = [] }
+
+/// Appends `triangles` over vertices that start at `base`.
+priv fn append_triangles(mut out: Vec<ig.math.Triangle>, triangles: [ig.math.Triangle], base: u32) {
+    for t in triangles { out.push(ig.math.Triangle { a: t.a + base, b: t.b + base, c: t.c + base }) }
+}
+
+/// Bakes the meshes of `model`; `field`: the parts that act on them.
+priv fn bake_meshes(model: Model, field: Field) -> Imported needs { std.tasks.Tasks } fails { Unreadable } {
+    let out = Imported { painted: Vec.filled(field.prims.len(), 0) }
+    // Per mesh, its vertices and triangles: morphed, textured, bound to the model's bones.
+    let built: Vec<Working> = Vec.with_capacity(model.meshes.len())
+    for mesh in model.meshes {
+        let skins = mesh.skins(model.materials, out.regions.len().to_u32())?
+        built.push(mesh.geometry(skins.of, false))
+        out.regions.append_move(skins.regions)
+        out.colors.append_move(skins.colors)
+    }
+    // Bodies first (their weights refined), then the gear worn on them, fitted to them as baked.
+    for i in 0..built.len() {
+        if model.meshes[i].worn.is_none() { refine_weights(model.skeleton, mut built[i]) }
+    }
+    for i in 0..built.len() {
+        if model.meshes[i].worn is .Some(body) {
+            let rest = model.meshes[body].geometry([], true)
+            let gear = std.mem.take(mut built[i].vertices)
+            fit_gear(mut gear, rest.vertices, built[body].vertices)
+            built[i].vertices = gear
+        }
+    }
+    // What the gear worn on each body covers of it.
+    let covers: Vec<Option<GearCover>> = Vec.with_capacity(built.len())
+    for b in 0..built.len() {
+        let surface = Surface {}
+        for i in 0..built.len() {
+            if model.meshes[i].worn == .Some(b) { join_surface(built[i], mut surface) }
+        }
+        covers.push(gear_cover(surface))
+    }
+    // Occlusion from the meshes themselves, for the untextured surface of a mesh that asks for it (its
+    // textured surface takes it in its textures): every mesh occludes.
+    let occluders: Vec<SurfacePoint> = []
+    let casting: Vec<ig.math.Triangle> = []
+    if model.meshes.any({ m => m.surface.occlusion > 0.0 }) {
+        for mesh in built {
+            append_triangles(mut casting, mesh.triangles, occluders.len().to_u32())
+            for w in mesh.vertices { occluders.push(SurfacePoint { p: w.p, n: w.n, uv: w.uv, texture: .None }) }
+        }
+    }
+
+    let vertices: Vec<Worked> = []
+    let first_occluder = 0u64
+    let parts_reach = field.bounds()
+    for i in 0..built.len() {
+        let mesh = std.mem.replace(mut built[i], Working {})
+        let count = mesh.vertices.len()
+        let points = [SurfacePoint { p: w.p, n: w.n, uv: w.uv, texture: if w.textured { .Some(w.tile) } else { .None } } for w in mesh.vertices]
+        let detail = model.meshes[i].surface
+        detail.bake(points, mesh.triangles, mut out.regions)
+        let ao: Vec<f32> = Vec.filled(count, 1.0)
+        if detail.occlusion > 0.0 {
+            let untextured: Vec<u64> = [k for k in 0..count if !mesh.vertices[k].textured]
+            if !untextured.is_empty() {
+                let which: Vec<u64> = Vec.from_fn(untextured.len(), { k => first_occluder + untextured[k] })
+                let shut = surface_occlusion(occluders, casting, which)
+                for k in 0..untextured.len() { ao[untextured[k]] = 1.0 - detail.occlusion * shut[k] }
+            }
+        }
+        first_occluder += count
+        // Centres of rotation over the whole mesh, before parts cull it.
+        let at: Vec<ig.math.Vec3> = [w.p for w in mesh.vertices]
+        let weights: Vec<Vec<Influence>> = [used_slots(w.bones) for w in mesh.vertices]
+        let centres = centres_of_rotation(at, weights, mesh.triangles)
+        for k in 0..count {
+            mesh.vertices[k].c = centres[k]
+            out.skin.push(SkinPoint { position: mesh.vertices[k].p, bones: mesh.vertices[k].bones, centre: centres[k] })
+        }
+        if model.meshes[i].cull is .Some(margin) {
+            if covers[i] is .Some(cover) { out.culled += cull_covered(mut mesh, { p => cover.field.distance(p) }, cover.bounds, margin) }
+            if parts_reach is .Some(bounds) { out.culled += cull_covered(mut mesh, { p => field.distance(p) }, bounds, margin) }
+        }
+        // Gear keeps its own materials: paint is for the body.
+        if model.meshes[i].worn.is_none() { mesh = paint_mesh(field, move mesh) }
+        // Painting splits triangles: the new vertices are open (they are the body's, never gear's).
+        while ao.len() < mesh.vertices.len() { ao.push(1.0) }
+        append_triangles(mut out.triangles, mesh.triangles, vertices.len().to_u32())
+        vertices.append_move(mesh.vertices)
+        out.occlusion.append_move(ao)
+    }
+
+    let tangents = tangents_of(vertices, out.triangles)
+    out.vertices = Vec.with_capacity(vertices.len())
+    for i in 0..vertices.len() {
+        let w = vertices[i]
+        if !w.textured && field.paint(w.p) is .Some((m, part)) && m == w.material { out.painted[part] += 1 }
+        let (joints, weights) = quantise_weights(used_slots(w.bones))
+        let sampled = w.textured && w.tile.to_u64() < out.regions.len()
+        out.vertex_regions.push(if sampled { w.tile } else { NO_REGION })
+        let v = Vertex {
+            position: w.p,
+            normal: w.n,
+            tangent: if w.textured { tangents[i] } else { ig.math.Vec4 {} },
+            uv: if sampled { ig.math.vec2(w.uv.x.clamp(0.0, 1.0), w.uv.y.clamp(0.0, 1.0)) } else { ig.math.Vec2.ZERO },
+            joints,
+            weights,
+            material: w.material.to_u32() | NO_DECAL.to_u32() << 8 | (if w.textured { TEXTURED } else { 0 }),
+            centre: w.c,
+        }
+        take_decal(mut v, model.decals, w.material)
+        out.vertices.push(v)
+    }
+    out
+}
+
+/// The influences of `bones` that are any.
+priv fn used_slots(bones: [Influence; 4]) -> Vec<Influence> { [b for b in bones if b.weight > 0.0] }
+
+/// Gives the vertex the decal that covers it, if one does.
+priv fn take_decal(mut v: Vertex, decals: [Decal], material: u8) {
+    if decal_at(decals, v.position, v.normal, material) is .Some((d, uv, fade)) {
+        v.decal_uv = uv
+        v.decal_fade = fade
+        v.material = v.material & ~0xff00u32 | d.to_u32() << 8
+    }
+}
+
+// ---- gear on a body ------------------------------------------------------------------------------
+
+/// How far around a gear vertex the body's surface is averaged when fitting it (metres beyond the nearest body
+/// vertex): wide enough to smooth over the body's polygons, narrow enough to keep a toe's morph on the toe.
+priv const FIT_SPREAD: f32 = 0.012
+/// Cell of the body's grid when fitting gear to it.
+priv const FIT_CELL: f32 = 0.02
+
+/// Fit gear made for a body at rest (`rest`: the body unmorphed) to the body as baked (`body`, vertex for
+/// vertex): each vertex moves as the body's surface nearest it moved under its morphs, and takes the body's
+/// weights there, both averaged over the body's vertices within [[FIT_SPREAD]] of the nearest.
+priv fn fit_gear(mut gear: Vec<Worked>, rest: [Worked], body: [Worked]) {
+    if rest.len() == 0 { return }
+    let at: Vec<ig.math.Vec3> = [w.p for w in rest]
+    let grid = cells_of(at, FIT_CELL)
+    let found: Vec<(u64, f32)> = []
+    for g in mut gear {
+        let c = cell_of(g.p, FIT_CELL)
+        let reach = 1i32
+        let nearest = std.f32.INFINITY
+        loop {
+            found.clear()
+            nearest = std.f32.INFINITY
+            for z in c.z - reach..=c.z + reach {
+                for y in c.y - reach..=c.y + reach {
+                    let (from, to) = cells_row(grid, c.x - reach, c.x + reach, y, z)
+                    for i in grid.items.view_of()[from..to] {
+                        let d = rest[i.to_u64()].p.distance(g.p)
+                        found.push((i.to_u64(), d))
+                        nearest = nearest.min(d)
+                    }
+                }
+            }
+            // Everything within the spread of the nearest is inside the cells searched.
+            if nearest + FIT_SPREAD <= reach.to_f32() * FIT_CELL || reach >= 32 { break }
+            reach += 1
+        }
+        if !nearest.is_finite() { continue }
+        let delta = ig.math.Vec3.ZERO
+        let total: f32 = 0.0
+        let bones: Vec<Influence> = Vec.with_capacity(8)
+        for (i, d) in found {
+            let t = (d - nearest) / FIT_SPREAD
+            if t >= 1.0 { continue }
+            let falloff = 1.0 - t * t
+            let w = falloff * falloff * falloff
+            delta = delta.add(body[i].p.sub(rest[i].p).scale(w))
+            total += w
+            for b in body[i].bones { if b.weight > 0.0 { gather(mut bones, b.bone, b.weight * w) } }
+        }
+        g.p = g.p.add(delta.over(total))
+        g.bones = four_slots(mut bones)
+    }
+}
+
+/// The volume gear worn on a body encloses, as a signed distance (negative inside): what of the body it covers.
+priv struct GearCover { field: SkinField, bounds: ig.math.Aabb }
+
+/// Cell and exact band of a [[GearCover]]'s field (its sign is carried beyond the band).
+priv const COVER_CELL: f32 = 0.004
+priv const COVER_BAND: f32 = 0.008
+
+/// What the gear whose surface is `surface` covers, if there is any.
+priv fn gear_cover(surface: Surface) -> Option<GearCover> {
+    if surface.triangles.is_empty() { return .None }
+    let lo = ig.math.Vec3.splat(std.f32.INFINITY)
+    let hi = lo.neg()
+    for p in surface.positions {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    .Some(GearCover { field: SkinField.new(surface, lo, hi, COVER_CELL, COVER_BAND), bounds: ig.math.Aabb { min: lo, max: hi } })
+}
+
+/// Adds the mesh to `surface`.
+priv fn join_surface(m: Working, mut surface: Surface) {
+    append_triangles(mut surface.triangles, m.triangles, surface.positions.len().to_u32())
+    for w in m.vertices {
+        surface.positions.push(w.p)
+        surface.normals.push(w.n)
+    }
+}
+
+/// Smooth bands around the big joints ([[refine]]).
+priv fn refine_weights(skeleton: Skeleton, mut mesh: Working) {
+    let positions = [w.p for w in mesh.vertices]
+    let weights = [used_slots(w.bones) for w in mesh.vertices]
+    refine(skeleton, positions, mesh.triangles, mut weights)
+    for i in 0..weights.len() { mesh.vertices[i].bones = four_slots(mut weights[i]) }
+}
+
+// ---- geometry ------------------------------------------------------------------------------------
+
+/// The meshes' visible, one-sided surface with morphs applied (what `skin` parts are worn on): double-sided
+/// cards (lashes, brows) are no body to wear anything on, and neither is gear worn over the body.
+priv fn body_surface(meshes: [MeshInstance]) -> Surface {
+    let out = Surface {}
+    for mesh in meshes {
+        if mesh.worn.is_some() { continue }
+        // The model materials that any one-sided material of the mesh draws with.
+        let sound: Vec<bool> = Vec.filled(256, false)
+        for m in 0..mesh.materials.len() {
+            if mesh.materials[m].material is .Some(i) && !mesh.asset.materials[m].double_sided { sound[i.to_u64()] = true }
+        }
+        let made = mesh.geometry([], false)
+        made.triangles.retain({ t =>
+            sound[made.vertices[t.a.to_u64()].material.to_u64()] && sound[made.vertices[t.b.to_u64()].material.to_u64()]
+                && sound[made.vertices[t.c.to_u64()].material.to_u64()]
+        })
+        join_surface(made, mut out)
+    }
+    out
+}
+
+/// The mesh's vertices and triangles with morphs applied (none: `rest`), welded normals and bones bound (gear's
+/// are its body's, bound when it is fitted: [[fit_gear]]); double-sided materials get back faces of their own.
+/// `regions`: per material, the texture region it samples (none of them any when empty).
+priv fn MeshInstance.geometry(mesh: MeshInstance, regions: [Option<u32>], rest: bool) -> Working {
+    let morphing = !rest && mesh.morphs.any({ w => w != 0.0 })
+    let out = Working {}
+    for prim in mesh.asset.primitives {
+        let drawn = mesh.materials[prim.material].material
+        if mesh.materials[prim.material].hidden || drawn.is_none() { continue }
+        let positions = prim.positions.clone()
+        if morphing {
+            for m in 0..std.num.min(prim.morphs.len(), mesh.morphs.len()) {
+                let w = mesh.morphs[m]
+                if w == 0.0 { continue }
+                for d in prim.morphs[m] { positions[d.vertex.to_u64()] = positions[d.vertex.to_u64()].add(d.by.scale(w)) }
+            }
+        }
+        let normals: Vec<ig.math.Vec3> = if prim.normals is .Some(own) && !morphing {
+            own.clone()
+        } else {
+            ig.math.welded_vertex_normals(positions, prim.triangles)
+        }
+        let tile: Option<u32> = if regions.len() == 0 { .None } else { regions[prim.material] }
+        let base = out.vertices.len()
+        for i in 0..positions.len() {
+            let bones: Vec<Influence> = Vec.with_capacity(4)
+            for k in 0u64..4 {
+                let joint = prim.joints[i][k].to_u64()
+                if prim.weights[i][k] > 0.0 && joint < mesh.bones.len() { gather(mut bones, mesh.bones[joint], prim.weights[i][k]) }
+            }
+            if bones.is_empty() { bones.push(Influence { bone: if mesh.bones.is_empty() { 0 } else { mesh.bones[0] }, weight: 1.0 }) }
+            out.vertices.push(Worked {
+                p: positions[i],
+                n: normals[i],
+                uv: prim.uvs[i],
+                bones: four_slots(mut bones),
+                material: drawn ?? 0,
+                textured: tile.is_some(),
+                tile: tile ?? 0,
+                c: positions[i],
+            })
+        }
+        append_triangles(mut out.triangles, prim.triangles, base.to_u32())
+        if mesh.asset.materials[prim.material].double_sided {
+            let back = out.vertices.len()
+            for i in base..back {
+                let w = out.vertices[i]
+                w.n = w.n.neg()
+                out.vertices.push(w)
+            }
+            let turned = [ig.math.Triangle { a: t.a, b: t.c, c: t.b } for t in prim.triangles]
+            append_triangles(mut out.triangles, turned, back.to_u32())
+        }
+    }
+    out
+}
+
+/// MikkTSpace-style per-vertex tangents from the UVs (xyz tangent, w bitangent sign).
+priv fn tangents_of(vertices: [Worked], triangles: [ig.math.Triangle]) -> Vec<ig.math.Vec4> {
+    let along: Vec<ig.math.Vec3> = Vec.filled(vertices.len(), ig.math.Vec3.ZERO)
+    let across: Vec<ig.math.Vec3> = Vec.filled(vertices.len(), ig.math.Vec3.ZERO)
+    for t in triangles {
+        let a = vertices[t.a.to_u64()]
+        if !a.textured { continue }
+        let b = vertices[t.b.to_u64()]
+        let c = vertices[t.c.to_u64()]
+        let e1 = b.p.sub(a.p)
+        let e2 = c.p.sub(a.p)
+        let d1 = b.uv.sub(a.uv)
+        let d2 = c.uv.sub(a.uv)
+        let det = d1.x * d2.y - d2.x * d1.y
+        if det.abs() < 1e-12 { continue }
+        let r = 1.0 / det
+        let u = e1.scale(d2.y).sub(e2.scale(d1.y)).scale(r)
+        let v = e2.scale(d1.x).sub(e1.scale(d2.x)).scale(r)
+        for i in [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()] {
+            along[i] = along[i].add(u)
+            across[i] = across[i].add(v)
+        }
+    }
+    let out: Vec<ig.math.Vec4> = Vec.with_capacity(vertices.len())
+    for i in 0..vertices.len() {
+        let n = vertices[i].n
+        let t = along[i].sub(n.scale(n.dot(along[i]))).normalize_or_zero()
+        let sign: f32 = if t != ig.math.Vec3.ZERO && n.cross(t).dot(across[i]) < 0.0 { -1.0 } else { 1.0 }
+        if t == ig.math.Vec3.ZERO {
+            // Any tangent perpendicular to the normal.
+            let other = if n.x.abs() < 0.9 { ig.math.Vec3.X } else { ig.math.Vec3.UP }
+            t = other.sub(n.scale(n.dot(other))).normalize_or_zero()
+        }
+        out.push(ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: sign })
+    }
+    out
+}
+
+// ---- parts acting on the mesh --------------------------------------------------------------------
+
+/// How far outside what covers it a surface is still pulled inwards.
+priv const CULL_BAND: f32 = 0.004
+
+/// Drop triangles inside what covers them (`distance`, negative inside, all of it within `bounds`: the parts'
+/// field, or the gear worn over them), and say how many; pull what is left under (or just outside) its surface
+/// inwards by `margin`, so it stays hidden when they bend differently.
+priv fn cull_covered(mut m: Working, distance: ig.math.Vec3 -> f32, bounds: ig.math.Aabb, margin: f32) -> u64 {
+    let lo = bounds.min.sub(ig.math.Vec3.splat(margin * 2.0))
+    let hi = bounds.max.add(ig.math.Vec3.splat(margin * 2.0))
+    let away: Vec<f32> = Vec.with_capacity(m.vertices.len())
+    for w in m.vertices {
+        let outside = w.p.min(lo) != lo || w.p.max(hi) != hi
+        away.push(if outside { std.f32.INFINITY } else { distance(w.p) })
+    }
+    let before = m.triangles.len()
+    m.triangles.retain({ t => !(away[t.a.to_u64()] < 0.0 && away[t.b.to_u64()] < 0.0 && away[t.c.to_u64()] < 0.0) })
+    let used: Vec<bool> = Vec.filled(m.vertices.len(), false)
+    for t in m.triangles {
+        used[t.a.to_u64()] = true
+        used[t.b.to_u64()] = true
+        used[t.c.to_u64()] = true
+    }
+    // Under the surface: the full margin. Just outside it: fading out, so skin next to a cuff dips under it
+    // without a visible crater.
+    for i in 0..away.len() {
+        let d = away[i]
+        if used[i] && d < CULL_BAND {
+            let push = if d <= 0.0 { margin } else { margin * (1.0 - d / CULL_BAND) }
+            m.vertices[i].p = m.vertices[i].p.sub(m.vertices[i].n.scale(push))
+        }
+    }
+    before - m.triangles.len()
+}
+
+/// How `field`'s paint coats `p` on a surface that is `own` without it.
+priv fn painted_coat(field: Field, own: Coat, p: ig.math.Vec3) -> Coat {
+    if field.paint(p) is .Some((material, _)) { Coat { material, textured: false } } else { own }
+}
+
+/// Recolour the mesh where `paint` parts cover it, cutting triangles along the paint's edge.
+priv fn paint_mesh(field: Field, move mesh: Working) -> Working {
+    if !field.prims.any({ p => p.part.op == .Paint }) { return mesh }
+    // The unpainted state of each vertex is the reference along edges: painting is a function of position over
+    // the mesh's own material.
+    let original = [w.coat() for w in mesh.vertices]
+    for w in mut mesh.vertices {
+        let coat = painted_coat(field, w.coat(), w.p)
+        w.material = coat.material
+        w.textured = coat.textured
+    }
+    let cut = PaintCut { vertices: mesh.vertices, original }
+    for t in mesh.triangles { cut.triangle(field, [t.a, t.b, t.c]) }
+    Working { vertices: cut.vertices, triangles: cut.out }
+}
+
+/// An edge between two vertices, the lower first.
+@derive(Copy, Eq, Hash)
+priv struct CutEdge { from: u32, to: u32 }
+/// The side of an edge's crossing that has this coat.
+@derive(Copy, Eq, Hash)
+priv struct CutSide { edge: CutEdge, coat: Coat }
+
+priv struct PaintCut {
+    vertices: Vec<Worked>
+    /// The mesh's vertices as they were before painting.
+    original: Vec<Coat>
+    /// Where the coat changes along an edge: its parameter from the lower index.
+    crossings: Map<CutEdge, f32> = Map.new()
+    /// The crossing's vertex on each side.
+    sides: Map<CutSide, u32> = Map.new()
+    out: Vec<ig.math.Triangle> = []
+}
+
+priv fn PaintCut.crossing(mut c: PaintCut, field: Field, u: u32, v: u32, side: Coat) -> u32 {
+    let edge = CutEdge { from: std.num.min(u, v), to: std.num.max(u, v) }
+    let key = CutSide { edge, coat: side }
+    if c.sides.lookup(key) is .Some(i) { return i }
+    let from = c.vertices[edge.from.to_u64()]
+    let to = c.vertices[edge.to.to_u64()]
+    let t = 0.0f32
+    if c.crossings.lookup(edge) is .Some(known) {
+        t = known
+    } else {
+        let own = c.original[edge.from.to_u64()]
+        t = halved({ mid => painted_coat(field, own, from.p.lerp(to.p, mid)) == from.coat() })
+        c.crossings.insert(edge, t)
+    }
+    let w = from.lerp(to, t)
+    w.material = side.material
+    w.textured = side.textured
+    c.vertices.push(w)
+    let i = (c.vertices.len() - 1).to_u32()
+    c.sides.insert(key, i)
+    i
+}
+
+/// Where along 0..1 `same` stops holding, by halving.
+@inline
+priv fn halved(same: f32 -> bool) -> f32 {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..14 {
+        let mid = (lo + hi) * 0.5
+        if same(mid) { lo = mid } else { hi = mid }
+    }
+    (lo + hi) * 0.5
+}
+
+/// Whether a triangle's corners are three places (a cut may land on a corner).
+priv fn is_open(a: ig.math.Vec3, b: ig.math.Vec3, c: ig.math.Vec3) -> bool {
+    a.distance(b) > 1e-7 && b.distance(c) > 1e-7 && c.distance(a) > 1e-7
+}
+
+priv fn PaintCut.emit(mut c: PaintCut, x: u32, y: u32, z: u32) {
+    if is_open(c.vertices[x.to_u64()].p, c.vertices[y.to_u64()].p, c.vertices[z.to_u64()].p) {
+        c.out.push(ig.math.Triangle { a: x, b: y, c: z })
+    }
+}
+
+/// Adds triangle `t`, cut where its coat changes.
+priv fn PaintCut.triangle(mut c: PaintCut, field: Field, t: [u32; 3]) {
+    let coats: [Coat; 3] = [c.vertices[t[0].to_u64()].coat(), c.vertices[t[1].to_u64()].coat(), c.vertices[t[2].to_u64()].coat()]
+    let same = [coats[0] == coats[1], coats[1] == coats[2], coats[2] == coats[0]]
+    if same[0] && same[1] {
+        c.out.push(ig.math.Triangle { a: t[0], b: t[1], c: t[2] })
+        return
+    }
+    if !same[0] && !same[1] && !same[2] {
+        let middle = c.vertices[t[0].to_u64()].lerp(c.vertices[t[1].to_u64()], 0.5).lerp(c.vertices[t[2].to_u64()], 1.0 / 3.0)
+        for k in 0u64..3 {
+            let v = t[k]
+            let to_next = c.crossing(field, v, t[(k + 1) % 3], coats[k])
+            let to_prev = c.crossing(field, t[(k + 2) % 3], v, coats[k])
+            middle.material = coats[k].material
+            middle.textured = coats[k].textured
+            c.vertices.push(middle)
+            let m = (c.vertices.len() - 1).to_u32()
+            c.emit(v, to_next, m)
+            c.emit(v, m, to_prev)
+        }
+        return
+    }
+    // Two corners share a coat: rotated so they are `a` and `b`, the odd one `o`.
+    let k: u64 = if same[0] { 0 } else if same[1] { 1 } else { 2 }
+    let (a, b, o) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3])
+    let ours = coats[k]
+    let odd = coats[(k + 2) % 3]
+    let near_a = c.crossing(field, o, a, ours)
+    let near_b = c.crossing(field, b, o, ours)
+    let far_a = c.crossing(field, o, a, odd)
+    let far_b = c.crossing(field, b, o, odd)
+    c.emit(a, b, near_b)
+    c.emit(a, near_b, near_a)
+    c.emit(far_a, far_b, o)
+}
+
+// ---- textures ------------------------------------------------------------------------------------
+
+/// A mesh's texture regions (one per distinct base colour image), which region each asset material samples, and
+/// the colours of materials made from the mesh.
+priv struct Skins {
+    regions: Vec<Region> = []
+    of: Vec<Option<u32>> = []
+    colors: Vec<(u8, ig.math.Vec3)> = []
+}
+
+/// Surface factors baked into a region's ORM map.
+@derive(Copy)
+priv struct Factors { roughness: f32, metalness: f32, subsurface: f32 }
+
+/// The ORM texel the factors make: occlusion 1.
+priv fn Factors.texel(f: Factors) -> [u8; 4] { [255, unorm8(f.roughness), unorm8(f.metalness), unorm8(f.subsurface)] }
+
+/// The mesh's textures as the model draws them, their regions numbered from `first`.
+priv fn MeshInstance.skins(mesh: MeshInstance, palette: [Material], first: u32) -> Skins fails { Unreadable } {
+    let out = Skins {}
+    // Each tile's image: a material's own override, or one of the asset's.
+    let images: Vec<Option<u64>> = []
+    let users: Vec<Vec<u64>> = []
+    for m in 0..mesh.materials.len() {
+        let image = mesh.asset.materials[m].base_color_texture
+        let own = mesh.materials[m].texture.is_some()
+        let at: Option<u64> = if own || image.is_none() { .None } else { images.find_index({ i => i == image }) }
+        if at.is_none() && (own || image.is_some()) {
+            at = .Some(images.len())
+            images.push(if own { .None } else { image })
+            users.push([])
+        }
+        if at is .Some(r) {
+            users[r].push(m)
+            out.of.push(.Some(first + r.to_u32()))
+        } else {
+            out.of.push(.None)
+        }
+    }
+    let decoded: Vec<Option<Image>> = Vec.from_fn(mesh.asset.images.len(), { _ => .None })
+    for r in 0..images.len() {
+        let base = if images[r] is .Some(i) {
+            mesh.asset.image(mut decoded, i)?
+        } else {
+            need(mesh.materials[users[r][0]].texture.clone(), "no image")?.decode()?
+        }
+        base = base.limited(mesh.texture_size)
+        let (w, h) = (base.width, base.height)
+        let tile = Region {
+            base_color: base,
+            normal: Image.filled(w, h, [128, 128, 255, 255]),
+            orm: Image.filled(w, h, mesh.factors(users[r][0], palette).texel()),
+        }
+        for m in users[r] {
+            let average = mesh.skin(m, palette, mut decoded, mut tile)?
+            if mesh.materials[m].tint.is_none() && mesh.materials[m].material is .Some(i) { out.colors.push((i, average)) }
+        }
+        out.regions.push(tile)
+    }
+    out
+}
+
+/// Image `i`, decoded the first time it is asked for.
+priv fn MeshAsset.image(a: MeshAsset, mut decoded: Vec<Option<Image>>, i: u64) -> Image fails { Unreadable } {
+    if decoded[i] is .Some(image) { return image.clone() }
+    let image = a.images[i].decode()?
+    decoded[i] = .Some(image.clone())
+    image
+}
+
+/// Material `m`'s surface factors: one the recipe defines (it tints the texture) brings its own; one made from
+/// the mesh keeps the mesh's.
+priv fn MeshInstance.factors(mesh: MeshInstance, m: u64, palette: [Material]) -> Factors {
+    if mesh.materials[m].tint.is_some() && mesh.materials[m].material is .Some(i) {
+        let r = palette[i.to_u64()]
+        return Factors { roughness: r.roughness, metalness: r.metalness, subsurface: r.subsurface }
+    }
+    let own = mesh.asset.materials[m]
+    Factors { roughness: own.roughness, metalness: own.metallic, subsurface: own.subsurface }
+}
+
+/// Finishes the texels of `region` that material `m` covers: its alpha, tint and other maps. Returns its average
+/// colour (linear, its factor in it).
+priv fn MeshInstance.skin(
+    mesh: MeshInstance,
+    m: u64,
+    palette: [Material],
+    mut decoded: Vec<Option<Image>>,
+    mut tile: Region,
+) -> ig.math.Vec3 fails { Unreadable } {
+    let (w, h) = (tile.base_color.width, tile.base_color.height)
+    let own = mesh.asset.materials[m].clone()
+    let mask = mesh.coverage(m, w, h)
+    let normal: Option<Image> = if own.normal_texture is .Some(i) { .Some(mesh.asset.image(mut decoded, i)?.resized(w, h)) } else { .None }
+    let rough: Option<Image> = if own.metallic_roughness_texture is .Some(i) { .Some(mesh.asset.image(mut decoded, i)?.resized(w, h)) } else { .None }
+    let occlusion: Option<Image> = if own.occlusion_texture is .Some(i) { .Some(mesh.asset.image(mut decoded, i)?.resized(w, h)) } else { .None }
+    let factors = mesh.factors(m, palette)
+    let plain = factors.texel()
+    let factor = [own.base_color.x, own.base_color.y, own.base_color.z]
+    let linear: [f32; 256] = [0.0; 256]
+    for v in 0u64..256 { linear[v] = ig.math.srgb8_to_linear(v.to_u8()) }
+    // Alpha (opaque, or cut out at the cutoff) and the average colour in linear light.
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    let count = 0u64
+    for t in 0..mask.len() {
+        if !mask[t] { continue }
+        let i = t * 4
+        let open = if own.alpha_cutoff is .Some(cut) { tile.base_color.rgba[i + 3].to_f32() / 255.0 * own.base_color.w >= cut } else { true }
+        tile.base_color.rgba[i + 3] = if open { 255 } else { 0 }
+        if open {
+            for c in 0u64..3 { sum[c] += linear[tile.base_color.rgba[i + c].to_u64()].to_f64() }
+            count += 1
+        }
+        if normal is .Some(n) { for c in 0u64..4 { tile.normal.rgba[i + c] = n.rgba[i + c] } }
+        let texel = plain
+        if rough is .Some(src) {
+            texel[1] = (src.rgba[i + 1].to_f32() * factors.roughness).to_u8()
+            texel[2] = (src.rgba[i + 2].to_f32() * factors.metalness).to_u8()
+        }
+        if occlusion is .Some(src) { texel[0] = src.rgba[i] }
+        for c in 0u64..4 { tile.orm.rgba[i + c] = texel[c] }
+    }
+    let average = factor
+    if count > 0 {
+        for c in 0u64..3 { average[c] = sum[c].to_f32() / count.to_f32() * factor[c] }
+    }
+    // Colour: the factor, and the recipe's tint (scaled so the average becomes its colour).
+    let scale = factor
+    if mesh.materials[m].tint is .Some(tint) {
+        let target = tint.to_array()
+        for c in 0u64..3 { scale[c] = factor[c] * (target[c] / average[c].max(1e-4)).clamp(0.0, 8.0) }
+    }
+    if scale == [1.0f32, 1.0, 1.0] { return ig.math.Vec3.from_array(average) }
+    for c in 0u64..3 {
+        let table: [u8; 256] = [0; 256]
+        for v in 0u64..256 { table[v] = ig.math.linear_to_srgb8(linear[v] * scale[c]) }
+        for t in 0..mask.len() {
+            if mask[t] { tile.base_color.rgba[t * 4 + c] = table[tile.base_color.rgba[t * 4 + c].to_u64()] }
+        }
+    }
+    ig.math.Vec3.from_array(average)
+}
+
+/// Which texels of a `w`×`h` texture asset material `m`'s triangles cover.
+priv fn MeshInstance.coverage(mesh: MeshInstance, m: u64, w: u32, h: u32) -> Vec<bool> {
+    let mask: Vec<bool> = Vec.filled((w * h).to_u64(), false)
+    for prim in mesh.asset.primitives {
+        if prim.material != m { continue }
+        for t in prim.triangles {
+            let uv = [prim.uvs[t.a.to_u64()], prim.uvs[t.b.to_u64()], prim.uvs[t.c.to_u64()]]
+            for c in mut uv { c = ig.math.vec2(c.x.clamp(0.0, 1.0), c.y.clamp(0.0, 1.0)) }
+            rasterise(uv, w, h, 1.5, { x, y => mask[(y * w + x).to_u64()] = true })
+        }
+    }
+    mask
+}

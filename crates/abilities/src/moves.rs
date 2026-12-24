@@ -97,8 +97,9 @@ pub fn rate(written: u32, now: u32, base: u32) -> u32 {
     if written == 0 || base == 0 {
         return written;
     }
-    let scaled = (2 * written as u64 * now as u64 + base as u64) / (2 * base as u64);
-    (scaled.min(u32::MAX as u64) as u32).max(1)
+    let (scaled, base) = (written as u64 * now as u64, base as u64);
+    let ticks = scaled / base + (scaled % base * 2 >= base) as u64;
+    (ticks.min(u32::MAX as u64) as u32).max(1)
 }
 
 /// A moment of a move, in one of its phases: some ticks after the phase begins, some before its
@@ -424,10 +425,15 @@ impl<E> Moveset<E> {
         file.compile(words)
     }
 
-    /// What is wrong with it, if anything: a move with no phase, a charge on a phase that is not
-    /// held (or a held phase with no charge), a branch to no move, an anchor past its phases.
+    /// What is wrong with it, if anything: more moves than a [`Timeline`](crate::Timeline) tells
+    /// apart (it keeps its move plus one), a move with no phase, or more hits or cues than a
+    /// [`Step`](crate::Step) tells apart, a charge on a phase that is not held (or a held phase with
+    /// no charge), a branch to no move, an anchor past its phases, a pace that goes back in time.
     pub fn check(&self) -> Result<(), String> {
         let count = self.moves.len();
+        if count > MoveId::MAX as usize {
+            return Err(format!("{count} moves, more than the {} there can be", MoveId::MAX));
+        }
         let to = |b: &Branch, from: &str| {
             if (b.to as usize) < count { Ok(()) } else { Err(format!("{from}: a branch to move {} of {count}", b.to)) }
         };
@@ -438,6 +444,9 @@ impl<E> Moveset<E> {
             let n = &m.name;
             if m.phases.is_empty() {
                 return Err(format!("move `{n}` has no phase"));
+            }
+            if m.phases.len() > 255 || m.hits.len() > 32 || m.cues.len() > 32 {
+                return Err(format!("move `{n}` has more than 255 phases, 32 hits or 32 cues"));
             }
             let phases = m.phases.len() as u8;
             let anchor = |a: &Anchor, what: &str| {
@@ -463,6 +472,9 @@ impl<E> Moveset<E> {
                 if p.held != charged {
                     return Err(format!("move `{n}`: phase `{}` is held without a charge, or charged unheld", p.name));
                 }
+            }
+            if m.carry.as_ref().is_some_and(|c| !c.pace.is_sorted_by(|a, b| a.at <= b.at)) {
+                return Err(format!("move `{n}`: its pace goes back in time"));
             }
             for b in &m.then {
                 to(b, n)?;
@@ -635,12 +647,16 @@ fn within<T>(name: &str, r: Result<T, String>) -> Result<T, String> {
 }
 
 /// Index of `word` in `list`, or why not (`what` it should have been).
-fn word(list: &[&str], word: &str, what: &str) -> Result<u8, String> {
-    list.iter().position(|w| *w == word).map(|i| i as u8).ok_or_else(|| format!("no {what} `{word}`"))
+fn word<T: TryFrom<usize>>(list: &[&str], word: &str, what: &str) -> Result<T, String> {
+    let index = list.iter().position(|w| *w == word).ok_or_else(|| format!("no {what} `{word}`"))?;
+    index.try_into().map_err(|_| format!("{what} `{word}` is the {index}th, more than are told apart"))
 }
 
 fn tags(words: &Vocabulary<'_>, names: &[String]) -> Result<u32, String> {
-    names.iter().try_fold(0u32, |bits, n| Ok(bits | 1 << word(words.tags, n, "tag")?))
+    names.iter().try_fold(0u32, |bits, n| {
+        let bit = 1u32.checked_shl(word(words.tags, n, "tag")?);
+        Ok(bits | bit.ok_or_else(|| format!("tag `{n}` is past the 32 there can be"))?)
+    })
 }
 
 impl DurationFile {
@@ -658,7 +674,7 @@ impl DurationFile {
 impl MovesetFile {
     fn compile<E: DeserializeOwned>(self, words: &Vocabulary<'_>) -> Result<Moveset<E>, String> {
         let names: Vec<&str> = self.moves.iter().map(|m| m.name.as_str()).collect();
-        let id = |name: &str| word(&names, name, "move").map(|i| i as MoveId);
+        let id = |name: &str| word::<MoveId>(&names, name, "move");
         let branches = |map: &BTreeMap<String, String>| -> Result<Vec<Branch>, String> {
             map.iter().map(|(input, to)| Ok(Branch { input: word(words.inputs, input, "input")?, to: id(to)? })).collect()
         };

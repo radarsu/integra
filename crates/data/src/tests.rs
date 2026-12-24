@@ -354,3 +354,39 @@ fn a_catalog_lists_its_definitions_without_reading_them_and_reads_each_once_aske
     assert!(matches!(SKILLS.want(integra_kernel::DefId::of("fan"), Need::Now), Wanted::Unknown));
     assert_eq!(SKILLS.every().len(), 2);
 }
+
+/// A number of the game's data (and one of a replay, a report or a tool's answer) is what was written,
+/// not up to a bit off it.
+#[test]
+fn a_number_is_read_as_it_was_written() {
+    let mut bits = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..20_000 {
+        // xorshift, its exponent held between 2^-64 and 2^63.
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        let number = f64::from_bits(bits & 0x800f_ffff_ffff_ffff | (959 + (bits >> 52 & 127)) << 52);
+        let text = serde_json::to_string(&number).unwrap();
+        assert_eq!(serde_json::from_str::<f64>(&text).unwrap().to_bits(), number.to_bits(), "{text}");
+    }
+}
+
+/// The first of four waits for the other three: no thread holds one back that another could do.
+#[test]
+fn work_is_taken_one_at_a_time() {
+    let (done, others) = std::sync::mpsc::channel();
+    let others = std::sync::Mutex::new(others);
+    let given = one_at_a_time(4, 2, |i| {
+        if i == 0 {
+            let others = others.lock().unwrap();
+            for _ in 1..4 {
+                others.recv_timeout(std::time::Duration::from_secs(20)).expect("the others are done meanwhile");
+            }
+        } else {
+            done.send(()).unwrap();
+        }
+        i * 10
+    });
+    assert_eq!(given, [0, 10, 20, 30]);
+    assert!(one_at_a_time(0, 8, |i| i).is_empty());
+}

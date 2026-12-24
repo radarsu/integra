@@ -1,0 +1,658 @@
+/// One end of a WebTransport session over HTTP/3 (RFC 9220 and the drafts browsers speak), one to a
+/// QUIC connection, without its socket.
+///
+/// The client opens one stream both ways, on which messages go either way with their length, four
+/// bytes with the lowest first, before each. A state of which only the newest counts goes as a
+/// datagram; one that is too large for that goes alone on a stream one way, which is cut off when a
+/// newer one follows.
+namespace ig.net
+
+/// What a stream is for.
+@derive(Copy, Eq, Show)
+priv enum StreamRole {
+    /// Not known: it has not said yet.
+    Fresh
+    /// HTTP/3's settings.
+    Control
+    /// Of HTTP/3, or of nothing known, and of no use here.
+    Idle
+    /// The request, which is the session.
+    Session
+    /// Our messages both ways.
+    Messages
+    /// One state, for which a datagram was too small.
+    State
+}
+
+/// Where a session's life is.
+@derive(Copy, Eq, Show)
+priv enum WebStage {
+    /// The client has not asked yet, or was not answered.
+    Meeting
+    /// The client asked; whoever runs the server is to say yes or no.
+    Asked
+    Open
+    /// We said no, or goodbye: over once that, or what was said before it, has arrived.
+    Refusing
+    Leaving
+    /// The session is over, and the connection is the browser's to end.
+    Ended
+    Left
+}
+
+priv struct WebLink {
+    quic: QuicLink
+    turn: u32
+    /// By what a datagram is found to say that they forgot us, as `Connections.names` has it.
+    token: Option<u64> = .None
+    stage: WebStage = .Meeting
+    is_known: bool
+    /// A browser reads the session's goodbye, and forgets it for QUIC's if that comes soon after.
+    /// Programs, those of `wtransport` for one, read QUIC's, and no code in the session's.
+    is_browser: bool = false
+    /// What a client asks for.
+    host: str
+    path: str
+    is_begun: bool = false
+    has_control: bool = false
+    has_settings: bool = false
+    /// The stream of the request, and how far its frames are read: whether the bytes that are left
+    /// of one are the session's, and those of the session's that are no whole capsule yet.
+    session: Option<u64> = .None
+    is_capsule: bool = false
+    capsules: std.bytes.Bytes = std.bytes.Bytes.new()
+    messages: Option<u64> = .None
+    /// Messages said before their stream was there.
+    before: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The stream of the last state that did not fit a datagram.
+    state: Option<u64> = .None
+    longest: u64
+    /// When meeting or leaving has taken too long.
+    deadline: u64
+    end_code: u16 = 0
+    end_reason: str = ""
+    told_at: u64
+    probe: u64
+    /// As a [[SocketLink]]'s.
+    armed: u64 = FOREVER
+    is_dirty: bool = false
+    is_waiting_inside: bool = false
+    /// Nobody has this place.
+    is_vacant: bool = false
+}
+
+priv const H3_DATA: u64 = 0x00
+priv const H3_HEADERS: u64 = 0x01
+priv const H3_SETTINGS: u64 = 0x04
+priv const WEB_BOTH_WAYS: u64 = 0x41
+priv const WEB_ONE_WAY: u64 = 0x54
+priv const CLOSE_SESSION: u64 = 0x2843
+/// A stream nobody waits for (WEBTRANSPORT_BUFFERED_STREAM_REJECTED), and code 0 of a session as
+/// HTTP/3 says it.
+priv const WEB_REJECTED: u64 = 0x3994_BD84
+priv const WEB_CODE_0: u64 = 0x52E4_A40F_A8DB
+/// The most a frame that has to be whole may hold.
+priv const MOST_FRAME: u64 = 16_384
+
+priv fn web_new(
+    move quic: QuicLink, turn: u32, move host: str, move path: str, limits: NetLimits, now: u64,
+) -> WebLink {
+    let is_known = quic.is_client
+    WebLink {
+        quic: move quic, turn, is_known, host: move host, path: move path, longest: limits.message,
+        deadline: now + limits.greeting, told_at: now, probe: limits.probe,
+    }
+}
+
+/// How much is there of the messages to go that was never sent.
+priv fn web_queued(w: WebLink) -> u64 {
+    let on_stream = match web_messages(w) {
+        .Some(i) => outflow_end(w.quic.streams[i].out) - w.quic.streams[i].out.next,
+        .None => 0,
+    }
+    w.before.len() + on_stream
+}
+
+/// The place of the messages' stream.
+priv fn web_messages(w: WebLink) -> Option<u64> { quic_find(w.quic, w.messages?) }
+
+/// Works off all that has come since the last time.
+priv fn web_work(mut w: WebLink, id: ConnectionId, now: u64, mut events: NetEvents) {
+    if w.quic.phase is .Open {
+        try {
+            if !w.is_begun { w.is_begun = true; web_say_settings(mut w)? }
+            while w.quic.touched.len() > 0 {
+                let touched = std.mem.replace(mut w.quic.touched, [])
+                for stream in touched { web_hear_stream(mut w, stream, id, now, mut events)? }
+            }
+        } catch {
+            QuicFault { code } => web_end(mut w, id, .Garbled, code, now, mut events),
+        }
+        if w.stage is .Open { web_hear_datagrams(mut w, id, mut events) }
+        quic_sweep(mut w.quic)
+    }
+    if w.quic.has_round_trip && w.is_known && w.stage is .Open && now >= w.told_at + w.probe {
+        w.told_at = now
+        w.quic.has_round_trip = false
+        events.list.push(.RoundTrip { id, ns: w.quic.way.pace.smooth })
+    }
+    if w.quic.end is .Some(end) && w.is_known {
+        w.is_known = false
+        let why: NetEnd = if end.is_app && end.is_theirs && !is_h3_fault(end.code) {
+            .Closed {
+                code: if end.code == H3_NO_ERROR { 0 } else { std.num.min(end.code, 0xFFFF_FFFF).to_u32() },
+                reason: end.reason.clone(),
+            }
+        } else if end.is_theirs { .Lost } else if end.code == 0 { .Silent } else { .Garbled }
+        events_over(mut events, id, move why)
+    }
+    if w.quic.end is .Some(_) { w.stage = .Left }
+}
+
+/// Whether HTTP/3 or its headers fell over, and not who is above it.
+priv fn is_h3_fault(code: u64) -> bool { (code > H3_NO_ERROR && code <= 0x110) || (code >= 0x200 && code <= 0x202) }
+
+/// The session is over for `why`, and with it the connection, for which `code` is HTTP/3's word.
+priv fn web_end(mut w: WebLink, id: ConnectionId, move why: NetEnd, code: u64, now: u64, mut events: NetEvents) {
+    // Its answer to our goodbye: what comes this soon a browser takes in that one's place.
+    if w.stage is .Ended && code == H3_NO_ERROR { return }
+    if w.is_known { events_over(mut events, id, move why) }
+    w.is_known = false
+    w.stage = .Left
+    quic_close(mut w.quic, code, true, "", now)
+}
+
+/// Opens a stream one way of `kind`, and tells its place.
+priv fn web_open(mut w: WebLink, is_one_way: bool, role: StreamRole) -> u64 fails { QuicFault } {
+    let .Some(i) = quic_open_stream(mut w.quic, is_one_way) else { fail QuicFault { code: H3_CLOSED_CRITICAL_STREAM } }
+    w.quic.streams[i].role = role
+    i
+}
+
+/// HTTP/3's first words: that sessions may be asked for here, one at a time, and have datagrams;
+/// under the names that browsers and others have for that.
+priv fn web_say_settings(mut w: WebLink) fails { QuicFault } {
+    let settings = std.bytes.Bytes.new()
+    for (name, value) in [(0x01u64, 0u64), (0x07, 0), (0x08, 1), (0x33, 1), (0x2B60_3742, 1), (0xC671_706A, 1)] {
+        put_varint(mut settings, name)
+        put_varint(mut settings, value)
+    }
+    let i = web_open(mut w, true, .Control)?
+    put_varint(mut w.quic.streams[i].out.bytes, 0)
+    put_frame(mut w.quic.streams[i].out.bytes, H3_SETTINGS, settings)
+}
+
+priv fn put_frame(mut out: std.bytes.Bytes, kind: u64, content: [u8]) {
+    put_varint(mut out, kind)
+    put_varint(mut out, content.len())
+    out.push_bytes(content)
+}
+
+/// Has streams looked at again that could not be before the session was open.
+priv fn web_look_again(mut w: WebLink) {
+    for i in 0..w.quic.streams.len() {
+        if w.quic.streams[i].role is .Fresh && !w.quic.streams[i].is_heard { quic_touch(mut w.quic, i) }
+    }
+}
+
+/// Reads what is there of a stream, as far as it goes.
+priv fn web_hear_stream(
+    mut w: WebLink, stream: u64, id: ConnectionId, now: u64, mut events: NetEvents,
+) fails { QuicFault } {
+    // Each turn reads something, or tells that there is nothing whole to read.
+    loop {
+        let .Some(i) = quic_find(w.quic, stream) else { return }
+        w.quic.streams[i].is_touched = false
+        if w.quic.streams[i].is_unwanted {
+            web_hear_stop(mut w, i, id, now, mut events)?
+            if w.stage is .Left { return }
+        }
+        if stream & 2 != 0 && (stream & 1 == 0) == w.quic.is_client { return }
+        let is_cut = w.quic.streams[i].come_cut is .Some(_)
+        if w.quic.streams[i].is_heard && !is_cut { return }
+        let ready = inflow_view(w.quic.streams[i].come).len()
+        let is_whole = w.quic.streams[i].come_end == .Some(w.quic.streams[i].come.ready)
+        if is_cut || (ready == 0 && is_whole) { web_hear_end(mut w, i, id, now, mut events)?; return }
+        // The rest of a frame that is of no use, or of the session's data.
+        let wanted = std.num.min(w.quic.streams[i].wanted, ready)
+        if wanted > 0 {
+            if w.is_capsule && w.quic.streams[i].role is .Session {
+                w.capsules.push_bytes(inflow_view(w.quic.streams[i].come)[0..wanted])
+                web_hear_capsules(mut w, id, now, mut events)?
+                if w.stage is .Left { return }
+            }
+            w.quic.streams[i].wanted -= wanted
+            quic_read(mut w.quic, i, wanted)
+            continue
+        }
+        let used = match w.quic.streams[i].role {
+            .Fresh => web_hear_fresh(mut w, i, id, mut events)?,
+            .Control => web_hear_control(mut w, i)?,
+            .Idle => ready,
+            .Session => web_hear_session(mut w, i, id, now, mut events)?,
+            .Messages => web_hear_messages(mut w, i, id, mut events)?,
+            .State => if ready > w.longest { quic_stop(mut w.quic, i, WEB_CODE_0); return } else if is_whole {
+                if w.is_known { events_bytes(mut events, id, inflow_view(w.quic.streams[i].come), true) }
+                ready
+            } else { 0 },
+        }
+        // Whatever ended it all let go of the streams.
+        if !(w.quic.phase is .Open) { return }
+        if used == 0 {
+            // What is there is no whole word, and never will be one.
+            if is_whole && !(w.quic.streams[i].role is .Fresh) { fail QuicFault { code: H3_FRAME_ERROR } }
+            return
+        }
+        quic_read(mut w.quic, i, used)
+    }
+}
+
+/// A stream that is over: whether anything is over with it.
+priv fn web_hear_end(mut w: WebLink, i: u64, id: ConnectionId, now: u64, mut events: NetEvents) fails { QuicFault } {
+    let role = w.quic.streams[i].role
+    if !w.quic.streams[i].is_heard { quic_read(mut w.quic, i, 0) }
+    match role {
+        .Control => fail QuicFault { code: H3_CLOSED_CRITICAL_STREAM },
+        .Session | .Messages => web_end(mut w, id, .Closed { code: 0, reason: "" }, H3_NO_ERROR, now, mut events),
+        .Fresh | .Idle | .State => {
+            // One both ways of no use is answered with as little.
+            if !w.quic.streams[i].is_said { quic_cut(mut w.quic, i, WEB_REJECTED) }
+        },
+    }
+}
+
+/// They do not want what we say on a stream.
+priv fn web_hear_stop(mut w: WebLink, i: u64, id: ConnectionId, now: u64, mut events: NetEvents) fails { QuicFault } {
+    w.quic.streams[i].is_unwanted = false
+    match w.quic.streams[i].role {
+        .Control => fail QuicFault { code: H3_CLOSED_CRITICAL_STREAM },
+        // A server that has said its last wants no more of ours, which may be known before that has come: its own end
+        // of the stream is what ends the session.
+        .Messages if w.quic.is_client => {},
+        .Session | .Messages => web_end(mut w, id, .Closed { code: 0, reason: "" }, H3_NO_ERROR, now, mut events),
+        .Fresh | .Idle | .State => {},
+    }
+}
+
+/// Sends a stream away, unread.
+priv fn web_send_away(mut w: WebLink, i: u64, code: u64) {
+    w.quic.streams[i].role = .Idle
+    quic_stop(mut w.quic, i, code)
+    quic_cut(mut w.quic, i, code)
+}
+
+/// The number at `at` of `ready`, or none when it is cut.
+priv fn web_number(ready: [u8], mut at: u64) -> Option<u64> {
+    try { .Some(take_varint(ready, mut at)?) } catch { QuicFault { .. } => .None }
+}
+
+/// The number at `at` of what is there of the stream at `i`. Nothing is copied for it: frames may be
+/// so short that thousands are there at once.
+priv fn web_next(w: WebLink, i: u64, mut at: u64) -> Option<u64> {
+    web_number(inflow_view(w.quic.streams[i].come), mut at)
+}
+
+/// The `length` bytes at `at` of what is there of the stream at `i`, or none when they are cut.
+priv fn web_whole(w: WebLink, i: u64, at: u64, length: u64) -> Option<std.bytes.Bytes> {
+    let ready = inflow_view(w.quic.streams[i].come)
+    if ready.len() - at < length { return .None }
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(ready[at..at + length])
+    .Some(whole)
+}
+
+/// The first words of a stream of theirs, which tell what it is for. Returns how much was read, 0
+/// for what is not all there.
+priv fn web_hear_fresh(mut w: WebLink, i: u64, id: ConnectionId, mut events: NetEvents) -> u64 fails { QuicFault } {
+    let stream = w.quic.streams[i].id
+    let is_one_way = stream & 2 != 0
+    let at: u64 = 0
+    let .Some(kind) = web_next(w, i, mut at) else { return 0 }
+    if kind == (if is_one_way { WEB_ONE_WAY } else { WEB_BOTH_WAYS }) {
+        let .Some(session) = web_next(w, i, mut at) else { return 0 }
+        // Of a session that is not agreed on yet: looked at again when it is.
+        let is_early = w.stage is .Meeting | .Asked && (w.session is .None || w.session == .Some(session))
+        if is_early { return 0 }
+        let is_welcome = w.session == .Some(session) && (is_one_way || (!w.quic.is_client && w.messages is .None))
+        if !is_welcome { web_send_away(mut w, i, WEB_REJECTED); return 0 }
+        w.quic.streams[i].role = if is_one_way { .State } else { .Messages }
+        if !is_one_way {
+            w.messages = .Some(stream)
+            w.quic.streams[i].out.bytes = std.mem.replace(mut w.before, std.bytes.Bytes.new())
+        }
+        return at
+    }
+    if is_one_way {
+        if kind == 0x00 {
+            if w.has_control { fail QuicFault { code: H3_STREAM_CREATION_ERROR } }
+            w.has_control = true
+            w.quic.streams[i].role = .Control
+        } else if kind == 0x02 || kind == 0x03 { w.quic.streams[i].role = .Idle }
+        else { web_send_away(mut w, i, H3_STREAM_CREATION_ERROR); return 0 }
+        return at
+    }
+    if w.quic.is_client { fail QuicFault { code: H3_STREAM_CREATION_ERROR } }
+    let .Some(length) = web_next(w, i, mut at) else { return 0 }
+    match kind {
+        H3_HEADERS => {
+            if length > MOST_FRAME { fail QuicFault { code: H3_EXCESSIVE_LOAD } }
+            let .Some(whole) = web_whole(w, i, at, length) else { return 0 }
+            web_hear_request(mut w, i, id, take_fields(whole)?, mut events)
+            at + length
+        },
+        H3_DATA | H3_SETTINGS => fail QuicFault { code: H3_FRAME_UNEXPECTED },
+        _ => { w.quic.streams[i].wanted = length; at },
+    }
+}
+
+/// The value of a header, "" without one.
+priv fn web_header(fields: Vec<NetHeader>, name: str) -> str {
+    for field in fields { if field.name == name { return field.value.clone() } }
+    ""
+}
+
+/// Someone asks for something: a session, if it is one of ours to give.
+priv fn web_hear_request(mut w: WebLink, i: u64, id: ConnectionId, move fields: Vec<NetHeader>, mut events: NetEvents) {
+    w.quic.streams[i].role = .Idle
+    let path = web_header(fields, ":path")
+    let is_session = web_header(fields, ":method") == "CONNECT" && web_header(fields, ":protocol") == "webtransport"
+        && web_header(fields, ":scheme") == "https" && path.starts_with("/")
+    if !is_session || w.session is .Some(_) {
+        put_status(mut w.quic.streams[i].out.bytes, if is_session { 429 } else { 400 })
+        quic_finish(mut w.quic, i)
+        return
+    }
+    w.quic.streams[i].role = .Session
+    w.session = .Some(w.quic.streams[i].id)
+    w.stage = .Asked
+    w.is_known = true
+    w.is_browser = web_header(fields, "origin") != ""
+    let headers: Vec<NetHeader> = [NetHeader { name: "host", value: web_header(fields, ":authority") }]
+    for field in fields { if !field.name.starts_with(":") { headers.push(field.clone()) } }
+    events.list.push(.Asked { id, path, headers })
+}
+
+priv fn put_status(mut out: std.bytes.Bytes, status: u16) {
+    let fields = std.bytes.Bytes.new()
+    put_fields(mut fields, [NetHeader { name: ":status", value: "${status}" }])
+    put_frame(mut out, H3_HEADERS, fields)
+}
+
+/// Lets the session begin.
+priv fn web_accept(mut w: WebLink) {
+    if w.session is .Some(session) && quic_find(w.quic, session) is .Some(i) {
+        put_status(mut w.quic.streams[i].out.bytes, 200)
+    }
+    w.stage = .Open
+    w.deadline = FOREVER
+    // What was said without waiting for this.
+    web_look_again(mut w)
+}
+
+priv fn web_refuse(mut w: WebLink, status: u16, now: u64) {
+    if w.session is .Some(session) && quic_find(w.quic, session) is .Some(i) {
+        put_status(mut w.quic.streams[i].out.bytes, status)
+        quic_finish(mut w.quic, i)
+    }
+    w.is_known = false
+    w.stage = .Refusing
+    w.deadline = now + LINGER
+}
+
+/// HTTP/3's own stream of theirs: settings, and what does not matter here.
+priv fn web_hear_control(mut w: WebLink, i: u64) -> u64 fails { QuicFault } {
+    let at: u64 = 0
+    let .Some(kind) = web_next(w, i, mut at) else { return 0 }
+    let .Some(length) = web_next(w, i, mut at) else { return 0 }
+    if !w.has_settings {
+        if kind != H3_SETTINGS { fail QuicFault { code: H3_MISSING_SETTINGS } }
+        if length > MOST_FRAME { fail QuicFault { code: H3_EXCESSIVE_LOAD } }
+        let .Some(settings) = web_whole(w, i, at, length) else { return 0 }
+        let next: u64 = 0
+        let may_ask = false
+        while next < length {
+            let .Some(name) = web_number(settings, mut next) else { fail QuicFault { code: H3_FRAME_ERROR } }
+            let .Some(value) = web_number(settings, mut next) else { fail QuicFault { code: H3_FRAME_ERROR } }
+            if name == 0x08 && value == 1 { may_ask = true }
+        }
+        w.has_settings = true
+        if w.quic.is_client {
+            if !may_ask { fail QuicFault { code: H3_SETTINGS_ERROR } }
+            web_ask(mut w)?
+        }
+        return at + length
+    }
+    if kind == H3_SETTINGS || kind == H3_DATA || kind == H3_HEADERS { fail QuicFault { code: H3_FRAME_UNEXPECTED } }
+    w.quic.streams[i].wanted = length
+    at
+}
+
+/// A client's request.
+priv fn web_ask(mut w: WebLink) fails { QuicFault } {
+    let i = web_open(mut w, false, .Session)?
+    w.session = .Some(w.quic.streams[i].id)
+    let fields = std.bytes.Bytes.new()
+    put_fields(mut fields, [
+        NetHeader { name: ":method", value: "CONNECT" }, NetHeader { name: ":scheme", value: "https" },
+        NetHeader { name: ":authority", value: w.host.clone() }, NetHeader { name: ":path", value: w.path.clone() },
+        NetHeader { name: ":protocol", value: "webtransport" },
+    ])
+    put_frame(mut w.quic.streams[i].out.bytes, H3_HEADERS, fields)
+}
+
+/// Frames of the request's stream after the client's first: its answer, then the session's data.
+priv fn web_hear_session(
+    mut w: WebLink, i: u64, id: ConnectionId, now: u64, mut events: NetEvents,
+) -> u64 fails { QuicFault } {
+    let at: u64 = 0
+    let .Some(kind) = web_next(w, i, mut at) else { return 0 }
+    let .Some(length) = web_next(w, i, mut at) else { return 0 }
+    if !(w.stage is .Meeting) || kind != H3_HEADERS {
+        if kind == H3_SETTINGS || (w.stage is .Meeting && kind == H3_DATA) {
+            fail QuicFault { code: H3_FRAME_UNEXPECTED }
+        }
+        w.is_capsule = kind == H3_DATA
+        w.quic.streams[i].wanted = length
+        return at
+    }
+    if length > MOST_FRAME { fail QuicFault { code: H3_EXCESSIVE_LOAD } }
+    let .Some(whole) = web_whole(w, i, at, length) else { return 0 }
+    let said = web_header(take_fields(whole)?, ":status")
+    let status = try {
+        std.num.parse_u16(said)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail QuicFault { code: H3_FRAME_ERROR },
+    }
+    // Something else is said before the answer.
+    if status < 200 { return at + length }
+    if status >= 300 { web_end(mut w, id, .Refused { status }, H3_NO_ERROR, now, mut events); return 0 }
+    w.stage = .Open
+    w.deadline = FOREVER
+    events.list.push(.Opened { id })
+    let k = web_open(mut w, false, .Messages)?
+    w.messages = .Some(w.quic.streams[k].id)
+    put_varint(mut w.quic.streams[k].out.bytes, WEB_BOTH_WAYS)
+    put_varint(mut w.quic.streams[k].out.bytes, w.quic.streams[i].id)
+    w.quic.streams[k].out.bytes.push_bytes(w.before)
+    w.before = std.bytes.Bytes.new()
+    web_look_again(mut w)
+    at + length
+}
+
+/// The session's own words (RFC 9297), of which only the goodbye matters.
+priv fn web_hear_capsules(mut w: WebLink, id: ConnectionId, now: u64, mut events: NetEvents) fails { QuicFault } {
+    let used: u64 = 0
+    loop {
+        let at = used
+        let .Some(kind) = web_number(w.capsules, mut at) else { break }
+        let .Some(length) = web_number(w.capsules, mut at) else { break }
+        // Its reason is at most 1024 bytes, and the others are of a few numbers.
+        if length > 4096 { fail QuicFault { code: H3_EXCESSIVE_LOAD } }
+        if w.capsules.len() - at < length { break }
+        if kind == CLOSE_SESSION {
+            if length < 4 { fail QuicFault { code: H3_FRAME_ERROR } }
+            let code = std.bytes.load_u32_be(w.capsules, at)
+            let reason = std.text.from_utf8_lossy(w.capsules.view_range(at + 4, at + length))
+            web_end(mut w, id, .Closed { code, reason: move reason }, H3_NO_ERROR, now, mut events)
+            if w.stage is .Left { return }
+        }
+        used = at + length
+    }
+    // All at once: each by itself would move all that follow it, and they may be of two bytes each.
+    w.capsules.consume(used)
+}
+
+/// The messages that are whole.
+priv fn web_hear_messages(mut w: WebLink, i: u64, id: ConnectionId, mut events: NetEvents) -> u64 fails { QuicFault } {
+    let at: u64 = 0
+    loop {
+        let ready = inflow_view(w.quic.streams[i].come)
+        if ready.len() - at < 4 { return at }
+        let length = std.bytes.load_u32_le(ready, at).to_u64()
+        if length > w.longest { fail QuicFault { code: H3_EXCESSIVE_LOAD } }
+        if ready.len() - at - 4 < length { return at }
+        if w.is_known { events_bytes(mut events, id, ready[at + 4..at + 4 + length], false) }
+        at += 4 + length
+    }
+}
+
+/// The datagrams of the session, each behind a quarter of the number of its stream.
+priv fn web_hear_datagrams(mut w: WebLink, id: ConnectionId, mut events: NetEvents) {
+    let from: u64 = 0
+    for length in w.quic.heard_lengths {
+        let one = w.quic.heard.view_range(from, from + length.to_u64())
+        from += length.to_u64()
+        let at: u64 = 0
+        let .Some(quarter) = web_number(one, mut at) else { continue }
+        if quarter <= VARINT_MAX / 4 && w.session == .Some(quarter * 4) {
+            events_bytes(mut events, id, one[at..], true)
+        }
+    }
+    w.quic.heard.clear()
+    w.quic.heard_lengths.clear()
+}
+
+/// Says `message` on the messages' stream, behind its length.
+priv fn web_send(mut w: WebLink, message: [u8], most: u64) -> Sent {
+    let .Some(i) = web_messages(w) else {
+        if w.before.len() + message.len() > most { return .Full }
+        w.before.push_u32_le(message.len().to_u32())
+        w.before.push_bytes(message)
+        return .Taken
+    }
+    let waiting = w.quic.streams[i].out.bytes.len() - w.quic.streams[i].out.gone
+    if waiting + message.len() > most { return .Full }
+    if w.quic.streams[i].cut is .Some(_) { return .Full }
+    w.quic.streams[i].out.bytes.push_u32_le(message.len().to_u32())
+    w.quic.streams[i].out.bytes.push_bytes(message)
+    .Taken
+}
+
+/// Says `bytes`, of which only the newest counts.
+priv fn web_send_newest(mut w: WebLink, bytes: [u8]) -> Sent {
+    let .Some(session) = w.session else { return .Full }
+    let head = std.bytes.Bytes.new()
+    put_varint(mut head, session / 4)
+    if quic_datagram(mut w.quic, head, bytes) { return .Taken }
+    if w.state is .Some(last) && quic_find(w.quic, last) is .Some(i) { quic_cut(mut w.quic, i, WEB_CODE_0) }
+    let .Some(i) = quic_open_stream(mut w.quic, true) else { return .Full }
+    w.state = .Some(w.quic.streams[i].id)
+    w.quic.streams[i].role = .State
+    put_varint(mut w.quic.streams[i].out.bytes, WEB_ONE_WAY)
+    put_varint(mut w.quic.streams[i].out.bytes, session)
+    w.quic.streams[i].out.bytes.push_bytes(bytes)
+    quic_finish(mut w.quic, i)
+    .Taken
+}
+
+/// Says goodbye once all that was said before it arrived.
+priv fn web_leave(mut w: WebLink, code: u16, reason: str, now: u64) {
+    w.is_known = false
+    w.end_code = code
+    let end = std.num.min(reason.len(), 123)
+    while !std.text.is_char_boundary(reason, end) { end -= 1 }
+    w.end_reason = std.text.from_utf8_lossy(reason[0..end])
+    if w.stage is .Asked { web_refuse(mut w, 403, now) }
+    if w.stage is .Left | .Refusing | .Ended { return }
+    w.deadline = now + LINGER
+    w.stage = .Leaving
+}
+
+/// Goes, if it is leaving and there is nothing left to wait for.
+priv fn web_go(mut w: WebLink, now: u64) {
+    if w.quic.phase is .Closing || w.quic.phase is .Over { return }
+    match w.stage {
+        .Refusing => if now >= w.deadline || web_is_answered(w) { quic_close(mut w.quic, H3_NO_ERROR, true, "", now) },
+        .Ended => if now >= w.deadline { quic_close(mut w.quic, H3_NO_ERROR, true, "", now) },
+        .Leaving => if now >= w.deadline || web_is_heard(w) {
+            if w.is_browser {
+                web_say_end(mut w)
+                w.stage = .Ended
+                w.deadline = now + LINGER
+            } else {
+                quic_close(mut w.quic, w.end_code.to_u64(), true, w.end_reason, now)
+            }
+        },
+        .Meeting | .Asked | .Open | .Left => {},
+    }
+}
+
+/// Whether all that was said on the stream of the request arrived.
+priv fn web_is_answered(w: WebLink) -> bool {
+    let .Some(session) = w.session else { return true }
+    match quic_find(w.quic, session) { .Some(i) => w.quic.streams[i].is_said, .None => true }
+}
+
+/// Whether every message arrived.
+priv fn web_is_heard(w: WebLink) -> bool {
+    match web_messages(w) {
+        .Some(i) => w.quic.streams[i].out.from == outflow_end(w.quic.streams[i].out),
+        .None => w.before.len() == 0,
+    }
+}
+
+/// Says the session's goodbye on its stream, as the last there.
+priv fn web_say_end(mut w: WebLink) {
+    let .Some(session) = w.session else { return }
+    let .Some(i) = quic_find(w.quic, session) else { return }
+    if w.quic.streams[i].is_ending || w.quic.streams[i].cut is .Some(_) { return }
+    let capsule = std.bytes.Bytes.new()
+    put_varint(mut capsule, CLOSE_SESSION)
+    put_varint(mut capsule, 4 + w.end_reason.len())
+    capsule.push_u32_be(w.end_code.to_u32())
+    capsule.push_str(w.end_reason)
+    put_frame(mut w.quic.streams[i].out.bytes, H3_DATA, capsule)
+    quic_finish(mut w.quic, i)
+}
+
+/// Forgets all of a connection that is over.
+priv fn web_let_go(mut w: WebLink) {
+    w.quic.spaces = []
+    w.quic.tls = []
+    w.quic.key_next = []
+    w.quic.key_last = []
+    w.quic.heard = std.bytes.Bytes.new()
+    w.quic.heard_lengths = []
+    w.quic.touched = []
+    w.capsules = std.bytes.Bytes.new()
+    w.before = std.bytes.Bytes.new()
+    w.host = ""
+    w.path = ""
+    w.end_reason = ""
+}
+
+/// When it is to be looked at again.
+priv fn web_clock(w: WebLink) -> u64 {
+    if w.quic.phase is .Closing || w.quic.phase is .Over { return quic_clock(w.quic) }
+    std.num.min(quic_clock(w.quic), w.deadline)
+}
+
+/// It is `now`.
+priv fn web_tick(mut w: WebLink, id: ConnectionId, now: u64, mut events: NetEvents) {
+    quic_tick(mut w.quic, now)
+    if now >= w.deadline && (w.stage is .Meeting || w.stage is .Asked) {
+        web_end(mut w, id, .Silent, H3_REQUEST_REJECTED, now, mut events)
+    }
+    web_go(mut w, now)
+    web_work(mut w, id, now, mut events)
+}

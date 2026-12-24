@@ -152,8 +152,8 @@ use integra_kernel::{
     Observed, Op, Origin, Param, Partition, Profile, Record, TickInput, Tool, Toolkit, ViewCache, World, tool,
 };
 use integra_protocol::{
-    ContentFrames, Cut, Head, MAX_SNAPSHOT_BYTES, MAX_STATE_INTERVAL, Refusal, ScreenAsk, Screening, ServerMsg, StateMsg,
-    Travel, unix_now,
+    ContentFrames, Cut, Head, MAX_SNAPSHOT_BYTES, MAX_STATE_INTERVAL, Refusal, ScreenAsk, Screening, Secret, ServerMsg,
+    StateMsg, Travel, unix_now,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
@@ -216,7 +216,7 @@ pub(crate) struct Playing {
     pub account: String,
     /// The account's number (`SignedIn::id`): what analytics knows the player by.
     pub account_id: u64,
-    pub token: String,
+    pub token: Secret,
     pub admin: bool,
     pub claim: Epoch,
     pub name: String,
@@ -249,7 +249,7 @@ pub(crate) struct Session {
     identity: u64,
     /// The account's session token and whether it is an admin (what another node it moves to is
     /// told), and its claim to play, with how many records were written under it so far.
-    token: String,
+    token: Secret,
     admin: bool,
     claim: Epoch,
     seq: u64,

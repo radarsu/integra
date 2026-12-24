@@ -1,0 +1,337 @@
+/// Procedural touches laid over any rig's posture, after its [[Graph]] and before it is solved: its
+/// feet set on the ground under them and its body tilted and raised to stand on them ([[plant_feet]]),
+/// chains swinging on springs as the body moves and turns ([[Springs]]: a tail), and a chain turned to
+/// look at a point ([[look]]: a neck and head toward what it watches).
+///
+/// Each is data ([[ProceduralSpec]], in a body's file) bound to a rig ([[Procedural.bind]]), each
+/// fades in and out over its own time as the states it is kept out of come and go (`except`, state
+/// names or globs), and nothing here allocates per frame.
+///
+/// **Ground.** Each foot (its limb's reach) is set on the ground under it, measured from where the
+/// body stands and held within `step` of it; the body's tilt (pitch and roll) and height are the plane
+/// through the feet's ground, followed over `follow`. [[Procedural.apply]] returns the tilt as a rigid
+/// transform of the model about the middle of its feet, which goes between where the body stands and
+/// how it lies (`placement = stand.then(tilt).then(lying)`); each foot's reach is moved by its inverse,
+/// so the tilted body's feet still land on the ground under them. A lying body tilts with the ground;
+/// its feet are left where its posture has them.
+///
+/// **Springs.** A chain's springs are driven by the body's acceleration in its own frame (how it
+/// moves in the world, and how its root bobs in its posture: a gallop's heave) and its yaw
+/// acceleration, both low-passed; each bone lags about `acceleration × along`, the chain's rest
+/// direction. A chain bending from a bone takes each lag relative to the bone before.
+///
+/// **Look.** The chain's end turns toward the point (from the bone it ends at, as the body stands),
+/// its gaze following the point over `follow`, shared down the chain by its weights and held within
+/// `limit`: a point behind is looked at as far round as the neck goes.
+namespace ig.model.anim
+
+/// The body's acceleration and yaw acceleration as the springs feel them: low-passed over this
+/// many seconds, and held within these (m/s², rad/s²).
+priv const ACCEL_SMOOTHING: f32 = 0.06
+priv const MOST_ACCEL: f32 = 40.0
+priv const MOST_TURN_ACCEL: f32 = 120.0
+
+/// A body's procedural touches; each is optional.
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProceduralSpec {
+    pub ground: Option<GroundSpec> = .None
+    pub springs: Vec<SpringChainSpec> = []
+    pub look: Option<LookSpec> = .None
+}
+
+/// Feet set on the ground and the body fitted to them.
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GroundSpec {
+    /// The limbs it stands on (none named: every limb).
+    pub feet: Vec<str> = []
+    /// The highest and the lowest ground a foot is set on, from where the body stands (m): a step.
+    pub step: f32 = 0.5
+    /// Seconds its tilt and height take to follow the ground most of the way.
+    pub follow: f32 = 0.15
+    /// The shares of the ground's slope it pitches and rolls by.
+    pub pitch: f32 = 1.0
+    pub roll: f32 = 0.8
+    /// States (names or globs) it is not stood on the ground in.
+    pub except: Vec<str> = []
+}
+
+/// A chain swinging on springs.
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SpringChainSpec {
+    pub chain: str = ""
+    /// Oscillations a second, the damping ratio, and how much more each bone down it lags.
+    pub frequency: f32 = 1.8
+    pub damping: f32 = 0.4
+    pub falloff: f32 = 1.3
+    /// The most any bone lags, degrees.
+    pub limit: f32 = 35.0
+    /// Which way it runs at rest (model space): a tail's back.
+    pub along: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    /// How much of its swing is drawn (1: all of it).
+    pub gain: f32 = 1.0
+    /// States (names or globs) it is held still in.
+    pub except: Vec<str> = []
+}
+
+/// A chain looking at a point.
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LookSpec {
+    pub chain: str = ""
+    /// Each bone's share of the turn, root first (none: the end turns alone).
+    pub weights: Vec<f32> = []
+    /// Which way its end faces at rest, in its own frame.
+    pub forward: ig.math.Vec3 = ig.math.Vec3.Z
+    /// The most it turns, degrees.
+    pub limit: f32 = 60.0
+    /// Seconds its gaze takes to follow the point most of the way.
+    pub follow: f32 = 0.2
+    /// States (names or globs) it does not look in.
+    pub except: Vec<str> = []
+}
+
+/// Which of the rig's limbs it stands on.
+priv struct Standing { spec: GroundSpec, feet: Vec<u64> }
+
+/// A spring chain bound to a rig: its place among a posture's turns, and whether it bends from a bone.
+priv struct SpringChain { spec: SpringChainSpec, springs: SpringSpec, first: u64, len: u64, is_relative: bool }
+
+/// A look bound: its chain's place among a posture's turns, the bone it ends at, each bone's share.
+priv struct Looking { spec: LookSpec, first: u64, end: u64, weights: Vec<f32> }
+
+/// A body's touches bound to its rig.
+pub struct Procedural {
+    ground: Option<Standing> = .None
+    springs: Vec<SpringChain> = []
+    look: Option<Looking> = .None
+}
+
+/// One body's touches as they stand, kept from frame to frame.
+@derive(Default)
+pub struct Touches {
+    /// The body's tilt and height as drawn, and how much it stands on the ground (0..1).
+    lean: Lean = Lean {}
+    grounded: f32 = 0.0
+    springs: Vec<SwungChain> = []
+    /// Where it looks (model space, unit) and how much.
+    gaze: ig.math.Vec3 = ig.math.Vec3.ZERO
+    looking: f32 = 0.0
+    /// How it moved last frame, once there was one.
+    moved: Option<Moved> = .None
+    /// The accelerations its springs feel.
+    accel: ig.math.Vec3 = ig.math.Vec3.ZERO
+    turn_accel: f32 = 0.0
+}
+
+/// A chain's springs, and how much of their swing is drawn.
+priv struct SwungChain { springs: Springs, weight: f32 }
+
+/// A body's velocity (world) and yaw rate, and its root and the root's velocity in its posture (model
+/// space, m).
+@derive(Copy)
+priv struct Moved { velocity: ig.math.Vec3, turn: f32, root: ig.math.Vec3, root_velocity: ig.math.Vec3 }
+
+/// What the touches are told of the world this frame.
+@derive(Copy, Eq, Show, Default)
+pub struct Surround {
+    pub dt: f32 = 0.0
+    /// It was moved without moving (a teleport): everything snaps.
+    pub snap: bool = false
+    /// Where it stands (world: its own ground under its middle) and which way it faces (radians
+    /// about +Y, 0: +Z).
+    pub at: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    /// It stands on the ground (not in the air, not on a wall).
+    pub is_grounded: bool = true
+    /// How it moves (world, m/s) and turns (radians a second about +Y).
+    pub velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub turn: f32 = 0.0
+    /// What it looks at (world), if anything.
+    pub target: Option<ig.math.Vec3> = .None
+}
+
+/// Whether a touch kept out of the states `except` is on in `state`.
+priv fn is_on(except: [str], state: str) -> bool { !std.slice.any(except, { g => glob(g, state) }) }
+
+/// `value` eased toward `to` over `seconds` (most of the way), or snapped.
+@inline
+priv fn ease_to(value: f32, to: f32, around: Surround, seconds: f32) -> f32 {
+    if around.snap || seconds <= 0.0 { to } else { value + (to - value) * ig.math.approach(around.dt, seconds) }
+}
+
+priv fn known_chain(rig: Rig, name: str) -> u64 fails { Error } {
+    rig.chain(name) ?? { fail Error { why: "no chain `$name` in the rig" } }
+}
+
+/// `spec` bound to `rig`: an error naming a chain or limb it lacks, or a look down a chain that
+/// bends from a bone.
+pub fn Procedural.bind(spec: ProceduralSpec, rig: Rig) -> Procedural fails { Error } {
+    let out = Procedural {}
+    if spec.ground is .Some(g) {
+        let feet: Vec<u64> = []
+        for name in g.feet { feet.push(rig.limb(name) ?? { fail Error { why: "no limb `$name` in the rig" } }) }
+        if feet.is_empty() { for i in 0..rig.limbs.len() { feet.push(i) } }
+        out.ground = .Some(Standing { spec: g.clone(), feet: move feet })
+    }
+    for s in spec.springs { out.springs.push(SpringChain.bind(s, rig)?) }
+    if spec.look is .Some(l) { out.look = .Some(Looking.bind(l, rig)?) }
+    out
+}
+
+priv fn SpringChain.bind(s: SpringChainSpec, rig: Rig) -> SpringChain fails { Error } {
+    let chain = rig.chains[known_chain(rig, s.chain)?]
+    // Its length: from its first joint through each to the end of its last bone (where a
+    // bone after it joins), at rest.
+    let length: f32 = 0.0
+    let last: Option<u64> = .None
+    for bone in chain.bones {
+        let .Some(b) = bone else { continue }
+        if last is .Some(l) { length += rig.rest[b].sub(rig.rest[l]).length() }
+        last = .Some(b)
+    }
+    if last is .Some(l) && rig.parents.find_index({ p => p == last }) is .Some(after) {
+        length += rig.rest[after].sub(rig.rest[l]).length()
+    }
+    SpringChain {
+        spec: s.clone(), first: chain.first, len: chain.bones.len(), is_relative: chain.from is .Some(_),
+        springs: SpringSpec {
+            frequency: s.frequency, damping: s.damping, falloff: s.falloff, limit: radians(s.limit),
+            along: s.along.normalize_or(ig.math.Vec3.Z.neg()), length: length.max(0.05),
+        },
+    }
+}
+
+priv fn Looking.bind(l: LookSpec, rig: Rig) -> Looking fails { Error } {
+    let chain = rig.chains[known_chain(rig, l.chain)?]
+    if chain.from is .Some(_) { fail Error { why: "a look turns a chain in model space: `${l.chain}` bends from a bone" } }
+    let end: Option<u64> = .None
+    for bone in chain.bones { if bone is .Some(_) { end = bone } }
+    let .Some(end) = end else { fail Error { why: "chain `${l.chain}` has no bones" } }
+    let n = chain.bones.len()
+    let weights = if l.weights.is_empty() { Vec.from_fn(n, { i => if i + 1 == n { 1.0f32 } else { 0.0f32 } }) } else { l.weights.clone() }
+    if weights.len() != n { fail Error { why: "a look down `${l.chain}` weighs ${weights.len()} bones of $n" } }
+    Looking { spec: l.clone(), first: chain.first, end, weights: move weights }
+}
+
+/// A body's touches at rest.
+pub fn Procedural.touches(p: Procedural) -> Touches {
+    Touches { springs: Vec.from_fn(p.springs.len(), { i => SwungChain { springs: Springs.new(p.springs[i].len), weight: 0.0 } }) }
+}
+
+/// The touches laid over `posture` (of `rig`) for a frame, its base layer in `state` (what `except`
+/// names); the tilt the body is drawn with (model space: `placement = stand.then(tilt).then(lying)`).
+/// `ground` is the height of the highest surface at `(x, z)` no higher than `top` (its third; world), if
+/// any: a foot over none stays where its posture has it.
+pub fn Procedural.apply(
+    p: Procedural, rig: Rig, mut touches: Touches, surround: Surround, state: str, ground: (f32, f32, f32) -> Option<f32>,
+    mut posture: Posture,
+) -> ig.model.Rigid {
+    let around = Surround { dt: surround.dt.clamp(0.0, 0.1), ..surround }
+    let facing = turn_y(around.yaw)
+    if !p.springs.is_empty() { p.swing(rig, mut touches, around, state, facing, mut posture) }
+    if p.look is .Some(l) { l.turn(rig, mut touches, around, state, facing, mut posture) }
+    match p.ground {
+        .Some(g) => g.stand(rig, mut touches, around, state, facing, ground, mut posture),
+        .None => ig.model.Rigid.IDENTITY,
+    }
+}
+
+/// Its chains swung by how the body accelerates in its own frame: through the world, and its root in
+/// its posture.
+priv fn Procedural.swing(
+    p: Procedural, rig: Rig, mut touches: Touches, around: Surround, state: str, facing: ig.model.Quat, mut posture: Posture,
+) {
+    let now = Moved {
+        velocity: around.velocity, turn: around.turn, root: posture.root.scale(rig.scale), root_velocity: ig.math.Vec3.ZERO,
+    }
+    let accel = ig.math.Vec3.ZERO
+    let turn_accel: f32 = 0.0
+    if touches.moved is .Some(was) && !around.snap && around.dt > 0.0 {
+        let per = 1.0 / around.dt
+        now.root_velocity = now.root.sub(was.root).scale(per)
+        accel = facing.conjugate().rotate(now.velocity.sub(was.velocity).scale(per))
+            .add(now.root_velocity.sub(was.root_velocity).scale(per))
+        turn_accel = (now.turn - was.turn) / around.dt
+    }
+    touches.moved = .Some(now)
+    let hard = accel.length()
+    if hard > MOST_ACCEL { accel = accel.scale(MOST_ACCEL / hard) }
+    let k = if around.snap { 1.0 } else { ig.math.approach(around.dt, ACCEL_SMOOTHING) }
+    touches.accel = touches.accel.add(accel.sub(touches.accel).scale(k))
+    touches.turn_accel += (turn_accel.clamp(-MOST_TURN_ACCEL, MOST_TURN_ACCEL) - touches.turn_accel) * k
+    for i in 0..p.springs.len() {
+        let chain = p.springs[i]
+        if around.snap { touches.springs[i].springs.rest() }
+        touches.springs[i].springs.update(around.dt, touches.accel, ig.math.Vec3.UP.scale(touches.turn_accel), chain.springs)
+        let weight = ease_to(touches.springs[i].weight, if is_on(chain.spec.except, state) { 1.0 } else { 0.0 }, around, 0.2)
+        touches.springs[i].weight = weight
+        let drawn = weight * chain.spec.gain
+        if chain.is_relative {
+            touches.springs[i].springs.apply_relative(mut posture.turns[chain.first..chain.first + chain.len], drawn)
+        } else {
+            touches.springs[i].springs.apply(mut posture.turns[chain.first..chain.first + chain.len], drawn)
+        }
+    }
+}
+
+/// Its chain turned toward the point, from its end as it stands.
+priv fn Looking.turn(
+    l: Looking, rig: Rig, mut touches: Touches, around: Surround, state: str, facing: ig.model.Quat, mut posture: Posture,
+) {
+    let is_looking = around.target is .Some(_) && is_on(l.spec.except, state)
+    touches.looking = ease_to(touches.looking, if is_looking { 1.0 } else { 0.0 }, around, l.spec.follow)
+    if around.target is .Some(target) {
+        let head = around.at.add(facing.rotate(rig.rest_at(l.end).scale(rig.scale)))
+        let toward = facing.conjugate().rotate(target.sub(head)).normalize_or(ig.math.Vec3.Z)
+        let is_fresh = around.snap || touches.gaze.length() < 0.5
+        let k = if is_fresh { 1.0 } else { ig.math.approach(around.dt, l.spec.follow.max(1e-3)) }
+        touches.gaze = touches.gaze.add(toward.sub(touches.gaze).scale(k)).normalize_or(toward)
+    }
+    if touches.looking > 1e-3 {
+        look(
+            mut posture.turns[l.first..l.first + l.weights.len()], l.weights, l.spec.forward, touches.gaze, radians(l.spec.limit),
+            touches.looking,
+        )
+    }
+}
+
+/// The ground under its feet, and the body tilted and raised to stand on them.
+priv fn Standing.stand(
+    g: Standing, rig: Rig, mut touches: Touches, around: Surround, state: str, facing: ig.model.Quat,
+    ground: (f32, f32, f32) -> Option<f32>, mut posture: Posture,
+) -> ig.model.Rigid {
+    let is_standing = around.is_grounded && is_on(g.spec.except, state)
+    let follow = g.spec.follow
+    touches.grounded = ease_to(touches.grounded, if is_standing { 1.0 } else { 0.0 }, around, follow)
+    let n = std.num.min(g.feet.len(), MAX_LEGS)
+    let placed: [ig.math.Vec3; 8] = [ig.math.Vec3.ZERO; 8]
+    for k in 0..n { placed[k] = posture.reaches[g.feet[k]].at.scale(rig.scale) }
+    let raised = placed
+    let planted: [f32; 8] = [1.0; 8]
+    let step = g.spec.step
+    let fitted = plant_feet(mut raised[0..n], planted[0..n], { x, z =>
+        let at = around.at.add(facing.rotate(v3(x, 0.0, z)))
+        match ground(at.x, at.z, around.at.y + step) { .Some(h) => (h - around.at.y).clamp(-step, step), .None => 0.0 }
+    })
+    let target = if is_standing { Lean { up: fitted.up, pitch: fitted.pitch * g.spec.pitch, roll: fitted.roll * g.spec.roll } } else { Lean {} }
+    let lean = Lean {
+        up: ease_to(touches.lean.up, target.up, around, follow),
+        pitch: ease_to(touches.lean.pitch, target.pitch, around, follow),
+        roll: ease_to(touches.lean.roll, target.roll, around, follow),
+    }
+    touches.lean = lean
+    let sum = ig.math.Vec3.ZERO
+    for k in 0..n { sum = sum.add(placed[k].horizontal()) }
+    let middle = sum.scale(1.0 / std.num.max(n, 1).to_f32())
+    let turn = turn_z(lean.roll).mul(turn_x(lean.pitch))
+    let tilt = ig.model.Rigid { rotation: turn, translation: middle.add(ig.math.Vec3.UP.scale(lean.up)).sub(turn.rotate(middle)) }
+    let share = touches.grounded * (1.0 - posture.lie.clamp(0.0, 1.0))
+    if share > 0.0 {
+        let back = tilt.inverse()
+        for k in 0..n { posture.reaches[g.feet[k]].at = placed[k].lerp(back.apply(raised[k]), share).scale(1.0 / rig.scale) }
+    }
+    tilt
+}

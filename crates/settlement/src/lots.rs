@@ -189,7 +189,6 @@ fn settle(
         }
         Some((foundation, floor, front.map(|(_, r, w)| (r, w))))
     })?;
-    let posts = matches!(foundation, Foundation::Stilts | Foundation::Piles);
     let on_land = !matches!(stand, Stand::Floor(_));
     let blend = p.recipe.grading.blend;
     let mut low = p.ground_under(footprint).low;

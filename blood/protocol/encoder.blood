@@ -1,0 +1,221 @@
+/// States as they go to one client: each a delta against one it holds, when that is shorter.
+///
+/// Over a transport that delivers every state in order, a delta references the last state sent. Over one that
+/// may lose or reorder them it references the newest the client acknowledged: the encoder keeps the last
+/// [[BASELINES]] it sent and the [[StateDecoder]] the last it decoded, so the one referenced is held on both
+/// sides, and a state whose baseline has gone goes whole.
+///
+/// What a state costs follows what changed in it. The encoder keeps each [[Cut]] it is given rather than a
+/// copy, reads only the sections not known to be the same ([[Cut]]), and writes the message from its parts as
+/// they lie, all in storage it keeps: once warm, encoding a state allocates nothing.
+///
+/// Encode a state only once nothing newer will replace it, and decode before any is dropped: a state left out
+/// on either side after that breaks the baseline of those after it.
+namespace ig.protocol
+
+/// What a delta references.
+@derive(Copy, Eq, Show)
+pub enum Baseline {
+    /// The last state encoded.
+    Sent
+    /// The newest state the client acknowledged ([[StateEncoder.acknowledge]]). It stays until a newer one, still
+    /// kept, is: a link whose acknowledgements come late goes on with deltas against an older baseline.
+    /// Each state carries again the signals of those sent after it, which may have been lost.
+    Acknowledged
+}
+
+/// The most states kept to be referenced besides the one that is. An acknowledgement of an older one comes too
+/// late to be used.
+pub const BASELINES: u64 = 32
+
+/// A state as it goes on the wire.
+@derive(Eq, ig.kernel.Wire)
+pub struct StateUpdate {
+    /// One more than the encoder's last, across resets.
+    pub id: u64
+    /// The state the payload is a delta against. None: the payload is the snapshot.
+    pub base: Option<u64>
+    pub ack: u32
+    pub asked: u32
+    pub queued: u16
+    pub buffered_ms: f32
+    pub travel: Travel
+    pub compression: StateCompression
+    pub payload: Bytes
+    /// [[StateMsg]]'s signals, each part with the state it was first sent with: the decoder hands on only what
+    /// the states it decoded did not carry.
+    pub signals: Vec<Said>
+}
+
+/// The place of [[ServerMsg.Update]] among [[ServerMsg]]'s variants.
+const UPDATE: u8 = 6
+
+/// The signals first sent with the state numbered `state`.
+@derive(Eq, ig.kernel.Wire)
+pub struct Said { pub state: u64, pub bytes: Bytes }
+
+/// What a state says besides its snapshot and signals: [[StateMsg]]'s fields of the same names.
+@derive(Copy, Default, Eq, Show)
+pub struct Head {
+    pub ack: u32 = 0
+    pub asked: u32 = 0
+    pub queued: u16 = 0
+    pub buffered_ms: f32 = 0.0
+    pub travel: Travel = Travel {}
+}
+
+/// A state encoded, and the signals first sent with it.
+priv struct SentState { id: u64, cut: Cut, signals: Vec<u8> }
+
+pub struct StateEncoder {
+    priv baseline: Baseline
+    priv compression: StateCompression
+    /// The states that may be referenced, the oldest first.
+    priv kept: Vec<SentState>
+    /// One let go, whose storage the next takes.
+    priv spare: Vec<SentState>
+    /// The last state's number, and the newest the client acknowledged.
+    priv id: u64
+    priv acknowledged: u64
+    priv instructions: Instructions
+    priv packer: Packer
+}
+
+pub fn StateEncoder.new(baseline: Baseline, compression: StateCompression = .Lz4) -> StateEncoder {
+    let (instructions, packer) = (Instructions {}, Packer {})
+    StateEncoder { baseline, compression, kept: [], spare: [], id: 0, acknowledged: 0, instructions, packer }
+}
+
+/// Start again from a whole state: the client lost its baseline, or the states that follow are of another
+/// world. The signals of states not acknowledged yet are not sent again.
+pub fn StateEncoder.reset(mut e: StateEncoder) { e.kept.clear() }
+
+/// The client holds state `id`. The states before it are never referenced again. One older than the one
+/// acknowledged, or not kept, is ignored.
+pub fn StateEncoder.acknowledge(mut e: StateEncoder, id: u64) {
+    if id <= e.acknowledged || e.place_of(id) is .None { return }
+    e.acknowledged = id
+    while e.kept[0].id < id { if e.kept.try_remove(0) is .Some(old) { e.let_go(old) } }
+}
+
+priv fn StateEncoder.place_of(e: StateEncoder, id: u64) -> Option<u64> {
+    for i in 0..e.kept.len() { if e.kept[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn StateEncoder.let_go(mut e: StateEncoder, move old: SentState) { if e.spare.len() == 0 { e.spare.push(old) } }
+
+/// The newest state acknowledged (0: none).
+pub fn StateEncoder.acknowledged_id(e: StateEncoder) -> u64 { e.acknowledged }
+
+/// The number the next state will have.
+pub fn StateEncoder.next_id(e: StateEncoder) -> u64 { e.id + 1 }
+
+/// `state` as the message that carries it. Its snapshot is copied to be kept, and read once to find its
+/// sections: a server hands over what it cut ([[StateEncoder.encode_cut]]).
+pub fn StateEncoder.encode(mut e: StateEncoder, state: StateMsg) -> Vec<u8> {
+    let head = Head {
+        ack: state.ack, asked: state.asked, queued: state.queued, buffered_ms: state.buffered_ms, travel: state.travel,
+    }
+    let (cut, out) = (Cut.new(state.snapshot.clone()), Vec.new<u8>())
+    e.encode_cut(mut cut, head, state.signals, mut out)
+    out
+}
+
+/// Append to `out` the message of the state whose snapshot is `cut`, saying `head` and carrying `signals`
+/// (those of every tick since the last state encoded, whatever states were dropped in between). The encoder
+/// keeps the cut, and leaves in `cut` the storage of one it let go, empty.
+pub fn StateEncoder.encode_cut(mut e: StateEncoder, mut cut: Cut, head: Head, signals: [u8], mut out: Vec<u8>) {
+    let _ = write_state(mut e, cut, head, signals, mut out)
+    e.keep(mut cut, signals)
+}
+
+/// [[StateEncoder.encode_cut]], and where the bytes went.
+pub fn StateEncoder.encode_weighed(
+    mut e: StateEncoder, mut cut: Cut, head: Head, signals: [u8], mut out: Vec<u8>, mut weights: Weights,
+) {
+    let start = out.len()
+    std.mem.swap(mut weights, mut e.instructions.weights)
+    e.instructions.weighs = true
+    let (full, payload) = write_state(mut e, cut, head, signals, mut out)
+    e.instructions.weighs = false
+    std.mem.swap(mut weights, mut e.instructions.weights)
+    if full { weigh_whole(mut weights, cut) }
+    weigh_end(mut weights)
+    weights.full = full
+    weights.payload = payload
+    weights.wire = out.len() - start
+    e.keep(mut cut, signals)
+}
+
+/// The place of the state the next may reference.
+priv fn StateEncoder.reference(e: StateEncoder) -> Option<u64> {
+    if e.kept.len() == 0 { return .None }
+    match e.baseline {
+        .Sent => .Some(e.kept.len() - 1),
+        .Acknowledged => if e.kept[0].id == e.acknowledged { .Some(0) } else { .None },
+    }
+}
+
+/// Write the message: whether the state goes whole, and its payload's bytes before compression.
+priv fn write_state(mut e: StateEncoder, cut: Cut, head: Head, signals: [u8], mut out: Vec<u8>) -> (bool, u64) {
+    let base: Option<u64> = .None
+    if e.reference() is .Some(at) {
+        write_delta(mut e.instructions, e.kept[at].cut, cut)
+        // A delta that saves nothing would only cost the client's work.
+        if e.instructions.out.len() + 10 < cut.snapshot.len() { base = .Some(e.kept[at].id) }
+    }
+    let payload: [u8] = if base is .None { cut.snapshot } else { e.instructions.out }
+    e.id += 1
+    let packed = pack(mut e.packer, payload, e.compression)
+
+    out.push(UPDATE)
+    ig.kernel.put_varint(mut out, e.id)
+    ig.kernel.Wire.put_wire(base, mut out)
+    ig.kernel.Wire.put_wire(head.ack, mut out)
+    ig.kernel.Wire.put_wire(head.asked, mut out)
+    ig.kernel.Wire.put_wire(head.queued, mut out)
+    ig.kernel.Wire.put_wire(head.buffered_ms, mut out)
+    ig.kernel.Wire.put_wire(head.travel, mut out)
+    ig.kernel.Wire.put_wire(if packed is .None { StateCompression.None } else { StateCompression.Lz4 }, mut out)
+    match packed {
+        .Some(took) => put_bytes(mut out, e.packer.packed[..took]),
+        .None => put_bytes(mut out, payload),
+    }
+    // What the client may not have yet: the signals of every state kept after the one it acknowledged, then
+    // this one's. Parts with nothing in them are left out.
+    let resent = e.baseline == .Acknowledged && !ig.math.fault("protocol.unacked_signals_not_resent")
+    let parts: u64 = if signals.len() > 0 { 1 } else { 0 }
+    for old in e.kept { if resent && old.id > e.acknowledged && old.signals.len() > 0 { parts += 1 } }
+    ig.kernel.put_varint(mut out, parts)
+    for old in e.kept {
+        if !resent || old.id <= e.acknowledged || old.signals.len() == 0 { continue }
+        ig.kernel.put_varint(mut out, old.id)
+        put_bytes(mut out, old.signals)
+    }
+    if signals.len() > 0 {
+        ig.kernel.put_varint(mut out, e.id)
+        put_bytes(mut out, signals)
+    }
+    (base is .None, payload.len())
+}
+
+/// Keep `cut`, the state just encoded, letting go of the oldest there is no more room for, but never of the
+/// one acknowledged.
+priv fn StateEncoder.keep(mut e: StateEncoder, mut cut: Cut, signals: [u8]) {
+    let most = match e.baseline { .Sent => 1, .Acknowledged => BASELINES + 1 }
+    if e.kept.len() >= most {
+        let oldest: u64 = if e.baseline == .Acknowledged && e.kept[0].id == e.acknowledged { 1 } else { 0 }
+        if e.kept.try_remove(oldest) is .Some(old) { e.let_go(old) }
+    }
+    let state = e.spare.try_pop() ?? SentState { id: 0, cut: Cut {}, signals: [] }
+    std.mem.swap(mut state.cut, mut cut)
+    cut.snapshot.clear()
+    cut.marks.clear()
+    state.id = e.id
+    state.signals.clear()
+    if e.baseline == .Acknowledged { state.signals.push_bytes(signals) }
+    e.kept.push(state)
+    if e.instructions.out.len() > SCRATCH { e.instructions.out = [] }
+    if e.packer.packed.len() > SCRATCH { e.packer.packed = [] }
+}

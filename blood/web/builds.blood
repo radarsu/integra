@@ -1,0 +1,302 @@
+namespace ig.web
+
+/// How a [[Builds]] is set up.
+pub struct Config {
+    /// What it builds, in what it says, and the name of its store.
+    name: str
+    /// The journal's tap its answers are taken through ([[Builds.take]]).
+    tap: str
+    /// The kind of work its workers are asked for ([[Kinds]]).
+    work: str
+    /// How many workers it builds on.
+    bounds: Bounds
+    /// How long a worker is kept with nothing to do, ms.
+    idle_ms: f64
+}
+
+/// What was asked of the server.
+priv enum Fetching { List { group: str }, Answer { content: str } }
+
+/// Builds had from wherever they are nearest (`cache.blood` says how).
+///
+/// A frame asks what it needs ([[Builds.ask]]), takes what it had ([[Builds.take]]) and then has the browser get on
+/// with the rest ([[Builds.settle]], last in the frame, and whenever the browser wakes the page between two).
+pub struct Builds {
+    priv config: Config
+    priv cache: Cache
+    priv store: Store
+    priv workers: Workers
+    /// This client's identity, once its data is installed, if its page says what its code is.
+    priv identity: Option<str>
+    priv fetches: Vec<(Ticket, Fetching)>
+    /// A headless client's: built when taken.
+    priv is_here: bool
+    /// What a headless client asked and has not taken: each's kind and order.
+    priv orders: Sorted<str, (str, Vec<u8>)>
+    /// Answers handed over as the server's, by their content key of no build.
+    priv served: Sorted<str, Vec<u8>>
+}
+
+/// Builds in a browser. Nothing is kept between visits nor asked of the server until [[Builds.know]].
+pub fn Builds.new(move config: Config) -> Builds {
+    let (store, workers) = (Store.new(config.name), Workers.new(config.name, config.bounds, config.idle_ms, false))
+    Builds {
+        config, cache: Cache.new(false, MEMORY_CAP), store, workers, identity: .None, fetches: [], is_here: false
+        orders: Sorted.new(), served: Sorted.new()
+    }
+}
+
+/// Builds on a headless client: built when taken, the server stood in for by what it was served ([[Builds.serve]]).
+pub fn Builds.here(move config: Config) -> Builds {
+    let builds = Builds.new(config)
+    builds.is_here = true
+    builds
+}
+
+/// The game's data is installed, of these parts, each with its fingerprint (`ig.data.Pack.parts`): with the page's
+/// name for its module ([[Browser.code]]) that is what every answer is named by from now on. A page that names no
+/// module keeps nothing, and fetches nothing.
+pub fn Builds.know(mut b: Builds, parts: [(str, u64)]) needs { Browser } {
+    if b.is_here { return }
+    let .Some(code) = Browser.code() else { return }
+    b.identity = .Some(identity(code, parts))
+    if !b.store.is_off() { b.cache.have_store() }
+}
+
+/// Has `recipe` built under `key` at `priority` (less sooner), unless it is asked already (then only its priority
+/// changes).
+pub fn Builds.ask(mut b: Builds, key: str, move recipe: Recipe, priority: f64, mut loads: Loads) needs { Browser } {
+    if b.is_here {
+        if !b.orders.has(key) { let _ = b.orders.put(key.clone(), (recipe.kind, recipe.order)) }
+        return
+    }
+    if b.cache.is_asked(key) {
+        b.cache.prioritise(key, priority)
+        return
+    }
+    // Whatever the server answers is kept too, so not only once something is looked for.
+    b.open_store()
+    let (id, group): (str, Option<str>) = ("", .None)
+    if b.identity is .Some(known) {
+        id = known.clone()
+        if recipe.group is .Some(of) { group = .Some(listing_key(id, of)) }
+    }
+    let after: Option<(u64, str)> = .None
+    if recipe.after is .Some(on) { after = .Some((on.affinity, content_key(id, on.order))) }
+    let content = content_key(id, recipe.order)
+    let is_kept = recipe.is_kept && b.identity is .Some(_)
+    let wanted = Wanted {
+        kind: recipe.kind, content, input: recipe.order, patience: recipe.patience, is_kept, group, after, priority
+    }
+    let _ = b.cache.ask(key, wanted, Browser.now(), mut loads)
+}
+
+/// Moves what `key` asked to `priority`.
+pub fn Builds.prioritise(mut b: Builds, key: str, priority: f64) { b.cache.prioritise(key, priority) }
+
+/// The answer to what was asked under `key`, once had (handed over once); until then nothing. Where no worker can be
+/// had, and on a headless client, it is built now, by `build` (handed the order, and what it starts from, if
+/// anything).
+pub fn Builds.take(
+    mut b: Builds, key: str, mut records: Records, build: ([u8], [u8]) -> Result<Vec<u8>, str>,
+) -> Option<Result<Vec<u8>, str>> needs { Browser } {
+    if !b.is_asked(key) && b.is_here { return .None }
+    // Replaying, the journal says whether it was had.
+    let live = b.is_here || records.journal.is_replaying() || b.is_ready(key, mut records.loads, build)
+    let is_had = records.journal.tap(b.config.tap) { live }
+    if !is_had { return .None }
+    if !b.is_here { return b.cache.take(key) }
+    let (kind, order) = b.orders.remove(key)?
+    if b.served.find(content_key("", order)) is .Some(at) {
+        records.loads.job(kind, .Server, 0.0)
+        return .Some(.Ok(b.served.rows[at].clone()))
+    }
+    let started = Browser.now()
+    let built = build(order, [])
+    let ms = Browser.now() - started
+    records.loads.job(kind, .Page, ms)
+    records.loads.page("builds", ms)
+    .Some(built)
+}
+
+priv fn Builds.is_ready(
+    mut b: Builds, key: str, mut loads: Loads, build: ([u8], [u8]) -> Result<Vec<u8>, str>,
+) -> bool needs { Browser } {
+    if b.cache.is_ready(key) { return true }
+    let started = Browser.now()
+    let .Some(due) = b.cache.due(key, started) else { return false }
+    let built = build(due.input, due.start)
+    let ms = Browser.now() - started
+    loads.page("builds", ms)
+    if built is .Ok(bytes) && b.cache.is_kept(due.content) { b.store.keep(due.content, bytes, false) }
+    b.cache.built(due.content, built, .Page, ms, mut loads)
+    b.cache.is_ready(key)
+}
+
+pub fn Builds.is_asked(b: Builds, key: str) -> bool {
+    if b.is_here { b.orders.has(key) } else { b.cache.is_asked(key) }
+}
+
+/// Forgets everything asked under keys starting with `prefix`.
+pub fn Builds.forget(mut b: Builds, prefix: str) {
+    b.cache.forget(prefix)
+    let at = b.orders.seek(prefix)
+    while at < b.orders.len() && b.orders.keys()[at].starts_with(prefix) { let _ = b.orders.remove_at(at) }
+}
+
+/// Keeps a worker however long it idles (`is_warm`: while a world is played, so the next journey builds at once), and
+/// opens the store, or lets it go once idle.
+pub fn Builds.keep_warm(mut b: Builds, is_warm: bool) needs { Browser } {
+    if is_warm { b.open_store() }
+    b.workers.keep_warm(if is_warm { 1 } else { 0 })
+}
+
+/// How many builds to have out at once ([[Workers.in_flight]]): one on a headless client, each being built when
+/// taken.
+pub fn Builds.in_flight(mut b: Builds) -> u64 needs { Browser } { if b.is_here { 1 } else { b.workers.in_flight() } }
+
+/// Whether the server's builder built `recipe`'s answer: none while its group's list is not known (it is fetched with
+/// the group's first build).
+pub fn Builds.on_server(b: Builds, recipe: Recipe) -> Option<bool> {
+    if b.is_here { return .Some(b.served.has(content_key("", recipe.order))) }
+    let .Some(id) = b.identity else { return .Some(false) }
+    let .Some(group) = recipe.group else { return .Some(false) }
+    b.cache.on_server(listing_key(id, group), content_key(id, recipe.order))
+}
+
+/// For a benchmark or a test, on a headless client: stands in for a page whose server built `answers` ahead (each an
+/// order and its answer), taken as the server's rather than built. Replaces what it was served before.
+pub fn Builds.serve(mut b: Builds, move answers: Vec<(Vec<u8>, Vec<u8>)>) {
+    b.served.clear()
+    while answers.try_remove(0) is .Some(answer) {
+        let _ = b.served.put(content_key("", answer.0), answer.1)
+    }
+}
+
+/// Gets on with everything asked: patience runs out, the browser is asked and heard, the workers are kept going.
+pub fn Builds.settle(mut b: Builds, mut loads: Loads) needs { Browser } {
+    if b.is_here { return }
+    b.cache.tick(Browser.now())
+    let is_moving = true
+    while is_moving {
+        is_moving = false
+        let effects = b.cache.effects()
+        while effects.try_remove(0) is .Some(effect) {
+            is_moving = true
+            b.act(effect)
+        }
+        let said = b.store.settle()
+        while said.try_remove(0) is .Some(said) {
+            is_moving = true
+            b.stored(said, mut loads)
+        }
+        if b.fetched(mut loads) { is_moving = true }
+        while b.workers.next() is .Some(done) {
+            is_moving = true
+            b.computed(done.0, done.1, mut loads)
+        }
+    }
+    for one in b.workers.pump() {
+        let job = Job { kind: b.config.work.clone() }
+        if b.cache.input(one.key) is .Some(input) { job.input = input.to_owned() }
+        if one.is_fresh && b.cache.start(one.key) is .Some(start) { job.start = start.to_owned() }
+        b.workers.post(one, job)
+    }
+}
+
+/// Does what the cache asks.
+priv fn Builds.act(mut b: Builds, move effect: Effect) needs { Browser } {
+    match move effect {
+        .Look { content } | .Peek { content, .. } => {
+            b.open_store()
+            b.store.look(content)
+        },
+        .List { group } => {
+            let url = b.built_url("$group.keys")
+            b.fetches.push((Browser.fetch(Fetch { url }), .List { group }))
+        },
+        .Fetch { content } => {
+            let url = b.built_url(content)
+            b.fetches.push((Browser.fetch(Fetch { url }), .Answer { content }))
+        },
+        .Compute { content, priority, affinity } => b.workers.ask(content, priority, affinity),
+        .Cancel { content } => b.workers.cancel(content),
+        .Prioritise { content, priority } => b.workers.prioritise(content, priority),
+    }
+}
+
+/// Where on the server what its builder built for this client is.
+priv fn Builds.built_url(b: Builds, name: str) -> str needs { Browser } {
+    let id = if b.identity is .Some(known) { known.clone() } else { "" }
+    Browser.absolute("built/${build_name(id)}/$name")
+}
+
+/// Opens the store, unless it is open (or opening, or off).
+priv fn Builds.open_store(mut b: Builds) needs { Browser } {
+    if b.identity is .Some(known) { b.store.open(known) }
+}
+
+priv fn Builds.stored(mut b: Builds, move said: StoreSaid, mut loads: Loads) needs { Browser } {
+    match move said {
+        .Found { key, bytes } => b.cache.found(key, bytes, .Kept, mut loads),
+        .Missed { key } => b.cache.missed(key, Browser.now()),
+        .Failed { why } => {
+            Browser.say("integra: ${b.config.name} are not kept between visits ($why)", true)
+            b.cache.lose_store()
+        },
+    }
+}
+
+/// Takes what the server answered: whether it did.
+priv fn Builds.fetched(mut b: Builds, mut loads: Loads) -> bool needs { Browser } {
+    let (is_any, at): (bool, u64) = (false, 0)
+    while at < b.fetches.len() {
+        let .Some(came) = Browser.take(b.fetches[at].0) else {
+            at += 1
+            continue
+        }
+        is_any = true
+        let .Some(fetch) = b.fetches.try_remove(at) else { break }
+        match fetch.1 {
+            .List { group } => {
+                let keys = if came.is_ok() { names_in(came.bytes) } else { Option<std.Set<str>>.None }
+                b.cache.listed(group, keys, Browser.now())
+            },
+            .Answer { content } => match came.body() {
+                .Ok(bytes) => {
+                    if b.cache.is_kept(content) { b.store.keep(content, bytes, true) }
+                    b.cache.found(content, bytes, .Server, mut loads)
+                },
+                .Err(why) => {
+                    let from = "${b.built_url(content)}: $why"
+                    Browser.say("integra: a build listed on the server could not be had ($from)", true)
+                    b.cache.unserved(content, Browser.now())
+                },
+            },
+        }
+    }
+    is_any
+}
+
+/// The names a list says, one a line; none if it is no text (it is asked for again after a while).
+priv fn names_in(list: [u8]) -> Option<std.Set<str>> {
+    let read: Result<str, std.Malformed> = try std.bytes.to_str(list)
+    let .Ok(text) = move read else { return .None }
+    let names = std.Set.new<str>()
+    for line in text.lines() { if line.len() > 0 { let _ = names.insert(line.clone()) } }
+    .Some(names)
+}
+
+/// What became of building `content` on a worker.
+priv fn Builds.computed(mut b: Builds, content: str, move outcome: Outcome, mut loads: Loads) needs { Browser } {
+    match move outcome {
+        .Done { parts, ms } => {
+            let is_whole = parts.len() == 1
+            let bytes = parts.try_remove(0) ?? []
+            if b.cache.is_kept(content) { b.store.keep(content, bytes, is_whole) }
+            b.cache.built(content, .Ok(bytes), .Worker, ms, mut loads)
+        },
+        .Failed { why } | .Unfetched { why, .. } => b.cache.built(content, .Err(why), .Worker, 0.0, mut loads),
+        .Lost => b.cache.lost(content),
+    }
+}

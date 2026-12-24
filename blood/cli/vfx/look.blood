@@ -1,0 +1,470 @@
+/// What an effect looks like in one picture, in numbers: an agent cannot watch motion and judges stills poorly, so every
+/// picture `preview` and `compare` render is measured against the *empty stage* from the same camera under the same
+/// light, and the effect is what differs.
+///
+/// [[look_measure]] takes one picture and its empty stage to a [[Look]]: how much of it differs at all (`coverage`), how
+/// much strongly (the `body`, not its glow on the ground), where and how big, how bright, how clipped, what colour, how
+/// well it stands out, how hard its outline, how grainy. `look_motion.blood` takes a run of them over time, and
+/// `look_report.blood` says what an author acts on.
+///
+/// Nothing here knows the renderer: pictures in, numbers out. Every threshold is a constant, with what it was calibrated
+/// on (software renders at 640x360 of eight shipped effects, and deliberately broken copies of them).
+namespace ig.cli
+
+/// A pixel differs *at all* when a channel is this far (of the display's 0..1) from the empty stage, over the
+/// renderer's own noise. 5 of 255: under it, banding.
+const LOOK_FAINT: f32 = 0.02
+/// A pixel is of the *body* when a channel is this far from the stage lit by the effect's lights alone. Thin smoke by
+/// day stands 0.1 to 0.2 from the ground: at 0.16 a column of it came out in patches, at 0.12 whole.
+const LOOK_BODY: f32 = 0.12
+/// A channel at the top of the display: the tone map flattens into it from here.
+const LOOK_TOP: u8 = 250
+/// Every channel this high is white to the eye: the tone map never takes all three to the very top (the heart of a warm
+/// flash comes out 253, 244, 229).
+const LOOK_WHITE: u8 = 224
+/// The share of the body left out at each side of its box: sparks and embers thrown far.
+priv const LOOK_TRIM: f32 = 0.01
+
+/// What sets the masks apart, over the renderer's noise.
+@derive(Copy, Eq, Show)
+struct LookThresholds { faint: f32, body: f32 }
+
+/// Over `noise`: the most two renders of the same empty stage differ.
+fn LookThresholds.over(noise: f32) -> LookThresholds {
+    let faint = LOOK_FAINT + 2.0 * noise
+    LookThresholds { faint, body: LOOK_BODY.max(2.0 * faint) }
+}
+
+/// How hard the body's outline is.
+@derive(Copy, Eq, Show, Default)
+struct LookEdge {
+    /// The share of the outline where the difference falls from the body's to nothing within three pixels (an opaque
+    /// thing's edge, a cut), not a fade.
+    hard: f32 = 0.0
+    /// The longest straight level run of such a cut along the body's underside, as a share of the body's width (a sprite
+    /// cut by the ground), and in pixels.
+    line: f32 = 0.0
+    line_pixels: f32 = 0.0
+    /// The share of the outline on the picture's border (it is cut by the frame).
+    border: f32 = 0.0
+}
+
+/// One picture's look: what differs from the empty stage.
+@derive(Copy, Eq, Default)
+struct Look {
+    /// The share of the picture that differs at all, and the share that differs strongly: its body.
+    coverage: f32 = 0.0
+    body: f32 = 0.0
+    /// The body's box in the picture (left, top, width, height; the outermost [[LOOK_TRIM]] of it at each side left
+    /// out), and that box in metres where the effect is.
+    bounds: Option<[u32; 4]> = .None
+    extent: Option<[f32; 2]> = .None
+    /// How thick the body is from top to bottom where most of it is, metres (the height of the column the middle pixel
+    /// of the body stands in): a flying thing's width across its flight, whatever its trail does to its box.
+    thick: f32 = 0.0
+    /// The body's luminance (linear light, 1 the display's white): its mean and 99th percentile.
+    luma: f32 = 0.0
+    luma_p99: f32 = 0.0
+    /// The share of the body that is white-out (every channel near the top: white to the eye), and the share with any
+    /// channel at the very top.
+    clipped: f32 = 0.0
+    hot: f32 = 0.0
+    /// The colour of the body's bright part (over half its 99th percentile), weighted by luminance: hue in degrees
+    /// (none: no body), saturation 0..1.
+    hue: Option<f32> = .None
+    saturation: f32 = 0.0
+    /// The share of the body that is saturated red, orange or yellow: fire's own colours.
+    fire: f32 = 0.0
+    /// How far the footprint looks from what was behind it (the mean distance in Oklab: black to white is 1, orange fire
+    /// from tan earth of the same lightness about 0.15), and the footprint's share of the picture (the body, joined with
+    /// the body over the other backdrop at the same age where both are shot).
+    contrast: f32 = 0.0
+    footprint: f32 = 0.0
+    edge: LookEdge = LookEdge {}
+    /// Speckle inside the body, as a share of its lightness: how far the median pixel is from its neighbours' mean, less
+    /// what detail a few pixels across accounts for.
+    grain: f32 = 0.0
+    /// The mean luminance it adds to the whole picture (linear; under 0: it darkens it).
+    brightness: f32 = 0.0
+}
+
+fn Look.fields(l: Look) -> ig.vfx.Fields {
+    let out = ig.vfx.Fields {}
+    out.set("coverage", told_round(l.coverage.to_f64(), 4))
+    out.set("body", told([
+        ("share", told_round(l.body.to_f64(), 4))
+        ("box", match l.bounds { .Some(b) => .List([told_count(x.to_u64()) for x in b]), .None => .Null })
+        ("extent", match l.extent { .Some(e) => told_numbers([e[0], e[1]], 2), .None => .Null })
+        ("thick", told_round(l.thick.to_f64(), 2))
+    ]))
+    out.set("luma", told([("mean", told_finite(l.luma)), ("p99", told_finite(l.luma_p99))]))
+    out.set("clipped", told_finite(l.clipped))
+    out.set("hot", told_finite(l.hot))
+    out.set("hue", told_number(l.hue, 0))
+    out.set("saturation", told_finite(l.saturation))
+    out.set("fire", told_finite(l.fire))
+    out.set("contrast", told_finite(l.contrast))
+    out.set("edge", told([
+        ("hard", told_finite(l.edge.hard)), ("line", told_finite(l.edge.line)), ("border", told_finite(l.edge.border))
+    ]))
+    out.set("grain", told_finite(l.grain))
+    out.set("brightness", told_round(l.brightness.to_f64(), 4))
+    out
+}
+
+// ---- Colour ----
+
+/// Every display value in linear light.
+priv fn linear_table() -> [f32; 256] {
+    let table: [f32; 256] = [0.0; 256]
+    for i in 0..table.len() {
+        let c = i.to_f32() / 255.0
+        table[i] = if c <= 0.04045 { c / 12.92 } else { ig.math.powf((c + 0.055) / 1.055, 2.4) }
+    }
+    table
+}
+/// The pixel at `at` in linear light.
+@inline priv fn linear_at(table: [f32; 256], pixels: [u8], at: u64) -> [f32; 3] {
+    [table[pixels[at].to_u64()], table[pixels[at + 1].to_u64()], table[pixels[at + 2].to_u64()]]
+}
+
+/// A linear value as the display encodes it (sRGB): near how light it looks.
+priv fn encoded(linear: f32) -> f32 {
+    if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * ig.math.powf(linear, 1.0 / 2.4) - 0.055 }
+}
+
+/// A linear colour in Oklab: lightness 0..1 and two axes of colour, distances in it near how far apart two colours look.
+priv fn look_oklab(c: [f32; 3]) -> [f32; 3] {
+    let l = cube_root(0.41222147 * c[0] + 0.53633255 * c[1] + 0.051445995 * c[2])
+    let m = cube_root(0.2119035 * c[0] + 0.6806995 * c[1] + 0.10739696 * c[2])
+    let s = cube_root(0.08830246 * c[0] + 0.28171885 * c[1] + 0.6299787 * c[2])
+    [
+        0.21045426 * l + 0.7936178 * m - 0.004072047 * s, 1.9779985 * l - 2.4285922 * m + 0.4505937 * s
+        0.025904037 * l + 0.78277177 * m - 0.80867577 * s
+    ]
+}
+@inline priv fn cube_root(x: f32) -> f32 { ig.math.powf(x, 1.0 / 3.0) }
+
+@inline priv fn look_luminance(c: [f32; 3]) -> f32 { 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] }
+
+/// Hue (degrees), saturation and value of a display colour (each channel 0..1).
+priv fn look_hsv(c: [f32; 3]) -> (f32, f32, f32) {
+    let most = c[0].max(c[1]).max(c[2])
+    let chroma = most - c[0].min(c[1]).min(c[2])
+    if chroma <= 1e-6 { return (0.0, 0.0, most) }
+    let hue = if most == c[0] { ((c[1] - c[2]) / chroma).rem_euclid(6.0) }
+    else if most == c[1] { (c[2] - c[0]) / chroma + 2.0 }
+    else { (c[0] - c[1]) / chroma + 4.0 }
+    (hue * 60.0, chroma / most, most)
+}
+
+/// Red through orange to yellow: fire's hues.
+fn warm_hue(hue: f32) -> bool { hue < 60.0 || hue >= 335.0 }
+
+/// How far the pixel at `at` is from the other picture's: the most of its channels, of the display's 0..1.
+@inline priv fn pixel_delta(a: [u8], b: [u8], at: u64) -> f32 {
+    let most: u8 = 0
+    for c in 0u64..3 {
+        let (x, y) = (a[at + c], b[at + c])
+        most = std.num.max(most, if x > y { x - y } else { y - x })
+    }
+    most.to_f32() / 255.0
+}
+
+/// The most any pixel of two pictures differs (two renders of the same stage: its noise).
+fn look_differs(a: Image, b: Image) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..a.pixels.len() / 4 { most = most.max(pixel_delta(a.pixels, b.pixels, i * 4)) }
+    most
+}
+
+/// The pixels of `effect`'s body: what differs strongly from the stage `lit` by its lights alone (against the empty
+/// stage its light on the ground would be body too, strongly as that differs at night).
+fn look_body(effect: Image, lit: Image, thresholds: LookThresholds) -> Vec<bool> {
+    let n = effect.pixels.len() / 4
+    let mask: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n { mask.push(pixel_delta(effect.pixels, lit.pixels, i * 4) > thresholds.body) }
+    mask
+}
+
+/// The value `share` of the way up `values` in order (they are reordered).
+fn way_up(mut values: Vec<f32>, share: f32) -> f32 {
+    if values.is_empty() { return 0.0 }
+    let k = ((values.len() - 1).to_f32() * share).round().to_u64()
+    let (low, high) = (0u64, values.len() - 1)
+    // Halved about a middle value until only the one asked for is left.
+    while low < high {
+        let pivot = values[low + (high - low) / 2]
+        let (i, j) = (low, high)
+        loop {
+            while values[i] < pivot { i += 1 }
+            while values[j] > pivot { j -= 1 }
+            if i >= j { break }
+            let held = values[i]
+            values[i] = values[j]
+            values[j] = held
+            i += 1
+            j -= 1
+        }
+        if k <= j { high = j } else { low = j + 1 }
+    }
+    values[k]
+}
+
+// ---- Measuring ----
+
+/// One picture being measured: what each pixel of it is, gathered in one pass over them ([[LookPass.gather]]).
+priv struct LookPass {
+    width: u64
+    height: u64
+    mask: [bool]
+    /// How far each pixel is from the lit stage, its lightness, and how much lighter it is than what is behind it.
+    far: Vec<f32>
+    lightness: Vec<f32>
+    change: Vec<f32>
+    /// The body's pixels in each column and each row, and their luminances.
+    columns: Vec<u32>
+    rows: Vec<u32>
+    lumas: Vec<f32> = []
+}
+
+/// `effect` measured against the `empty` stage of the same camera and light, and the stage `lit` by its lights alone
+/// (what is behind its body). `mask`: its body ([[look_body]]); `footprint`: where its contrast is taken (its body,
+/// joined with its body over another backdrop); `metres`: what a pixel is across, where the effect is.
+fn look_measure(
+    effect: Image, empty: Image, lit: Image, mask: [bool], footprint: [bool], thresholds: LookThresholds, metres: f32,
+) -> Look {
+    let look = Look {}
+    let (width, height) = (effect.width.to_u64(), effect.height.to_u64())
+    let n = width * height
+    if n == 0 { return look }
+    let pass = LookPass {
+        width, height, mask, far: Vec.with_capacity(n), lightness: Vec.with_capacity(n), change: Vec.with_capacity(n)
+        columns: Vec.filled(width, 0), rows: Vec.filled(height, 0)
+    }
+    let table = linear_table()
+    pass.gather(table, effect.pixels, empty.pixels, lit.pixels, footprint, thresholds, mut look)
+    let count = pass.lumas.len().to_u32()
+    if count == 0 { return look }
+    let (left, right) = held_span(pass.columns, count)
+    let (top, bottom) = held_span(pass.rows, count)
+    let bounds = [left, top, right - left + 1, bottom - top + 1]
+    look.bounds = .Some(bounds)
+    look.extent = .Some([bounds[2].to_f32() * metres, bounds[3].to_f32() * metres])
+    pass.columns.sort_unstable()
+    let below: u32 = 0
+    for c in pass.columns {
+        below += c
+        if below * 2 >= count { look.thick = c.to_f32() * metres; break }
+    }
+    let sum: f32 = 0.0
+    for l in pass.lumas { sum += l }
+    look.luma = sum / count.to_f32()
+    look.luma_p99 = way_up(mut pass.lumas, 0.99)
+    pass.colour(table, effect.pixels, mut look)
+    look.edge = pass.edge(thresholds, bounds[2])
+    look.grain = pass.grain(count)
+    look
+}
+
+/// Every pixel: how far it is from the lit stage, its lightness there and here; and of `look` what is summed over them.
+priv fn LookPass.gather(
+    mut s: LookPass, table: [f32; 256], effect: [u8], empty: [u8], lit: [u8], footprint: [bool]
+    thresholds: LookThresholds, mut look: Look,
+) {
+    let n = s.width * s.height
+    let (covered, clipped, hot, fire, under) = (0u32, 0u32, 0u32, 0u32, 0u32)
+    let (added, contrast) = (0.0f64, 0.0f64)
+    // What is behind most pixels is what is behind the one beside it.
+    let known: [u8; 3] = [0, 0, 0]
+    let known_light: f32 = encoded(0.0)
+    for i in 0..n {
+        let at = i * 4
+        s.far.push(pixel_delta(effect, lit, at))
+        let colour = linear_at(table, effect, at)
+        let here = look_luminance(colour)
+        added += (here - look_luminance(linear_at(table, empty, at))).to_f64()
+        let behind = [lit[at], lit[at + 1], lit[at + 2]]
+        if behind != known {
+            known = behind
+            known_light = encoded(look_luminance(linear_at(table, lit, at)))
+        }
+        let same = effect[at] == behind[0] && effect[at + 1] == behind[1] && effect[at + 2] == behind[2]
+        let light = if same { known_light } else { encoded(here) }
+        s.lightness.push(light)
+        s.change.push(light - known_light)
+        if footprint[i] {
+            let (a, b) = (look_oklab(colour), look_oklab(linear_at(table, lit, at)))
+            let (l, x, y) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+            contrast += (l * l + x * x + y * y).sqrt().to_f64()
+            under += 1
+        }
+        if pixel_delta(effect, empty, at) > thresholds.faint { covered += 1 }
+        if s.mask[i] {
+            let (r, g, b) = (effect[at], effect[at + 1], effect[at + 2])
+            s.columns[i % s.width] += 1
+            s.rows[i / s.width] += 1
+            s.lumas.push(here)
+            if r >= LOOK_WHITE && g >= LOOK_WHITE && b >= LOOK_WHITE { clipped += 1 }
+            if r >= LOOK_TOP || g >= LOOK_TOP || b >= LOOK_TOP { hot += 1 }
+            let (hue, saturation, value) = look_hsv([r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0])
+            if saturation >= 0.5 && value >= 0.3 && warm_hue(hue) { fire += 1 }
+        }
+    }
+    let (all, count) = (n.to_f32(), s.lumas.len().to_f32())
+    look.coverage = covered.to_f32() / all
+    look.body = count / all
+    look.brightness = (added / n.to_f64()).to_f32()
+    look.footprint = under.to_f32() / all
+    if under > 0 { look.contrast = (contrast / under.to_f64()).to_f32() }
+    if count > 0.0 {
+        look.clipped = clipped.to_f32() / count
+        look.hot = hot.to_f32() / count
+        look.fire = fire.to_f32() / count
+    }
+}
+
+/// Where the body lies along one axis from its counts in each column (or row): the first and last holding it but for
+/// [[LOOK_TRIM]] of it at each end.
+priv fn held_span(counts: Vec<u32>, total: u32) -> (u32, u32) {
+    let trim = (total.to_f32() * LOOK_TRIM).to_u32()
+    let (seen, first) = (0u32, 0u64)
+    for i in 0..counts.len() {
+        seen += counts[i]
+        if seen > trim { first = i; break }
+    }
+    seen = 0
+    let last = counts.len() - 1
+    for k in 0..counts.len() {
+        let i = counts.len() - 1 - k
+        seen += counts[i]
+        if seen > trim { last = i; break }
+    }
+    (first.to_u32(), std.num.max(last, first).to_u32())
+}
+
+/// The colour of its bright part, in linear light, weighted by luminance.
+priv fn LookPass.colour(s: LookPass, table: [f32; 256], effect: [u8], mut look: Look) {
+    let bright = look.luma_p99 * 0.5
+    let sum: [f64; 3] = [0.0; 3]
+    for i in 0..s.mask.len() {
+        if !s.mask[i] { continue }
+        let rgb = linear_at(table, effect, i * 4)
+        let weight = look_luminance(rgb)
+        if weight >= bright { for c in 0u64..3 { sum[c] += (rgb[c] * weight).to_f64() } }
+    }
+    let most = sum[0].max(sum[1]).max(sum[2])
+    if most > 0.0 {
+        let (hue, saturation, _) = look_hsv([
+            encoded((sum[0] / most).to_f32()), encoded((sum[1] / most).to_f32()), encoded((sum[2] / most).to_f32())
+        ])
+        look.hue = .Some(hue)
+        look.saturation = saturation
+    }
+}
+
+@inline priv fn LookPass.inside(s: LookPass, x: i64, y: i64) -> Option<u64> {
+    if x < 0 || y < 0 || x >= s.width.to_i64() || y >= s.height.to_i64() { return .None }
+    .Some(y.to_u64() * s.width + x.to_u64())
+}
+
+/// Its outline: every step from a body pixel to one that is not, where the body is thick enough to have an edge. Hard
+/// where three pixels out nothing differs any more.
+priv fn LookPass.edge(s: LookPass, thresholds: LookThresholds, body_width: u32) -> LookEdge {
+    let (steps, hard, border) = (0u32, 0u32, 0u32)
+    let cut: Vec<bool> = Vec.filled(s.mask.len(), false)
+    for y in 0..s.height {
+        for x in 0..s.width {
+            let i = y * s.width + x
+            if !s.mask[i] { continue }
+            if x == 0 || y == 0 || x == s.width - 1 || y == s.height - 1 { border += 1; continue }
+            let (px, py) = (x.to_i64(), y.to_i64())
+            for (dx, dy) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                let .Some(out) = s.inside(px + dx, py + dy) else { continue }
+                if s.mask[out] { continue }
+                let .Some(inner) = s.inside(px - 2 * dx, py - 2 * dy) else { continue }
+                if !s.mask[inner] { continue }
+                steps += 1
+                if s.inside(px + 3 * dx, py + 3 * dy) is .Some(beyond) && s.far[beyond] <= thresholds.body * 0.25 {
+                    hard += 1
+                    if dy == 1 { cut[i] = true }
+                }
+            }
+        }
+    }
+    let outline = (steps + border).to_f32()
+    let longest = s.longest_cut(cut)
+    let edge = LookEdge { line: longest.to_f32() / body_width.to_f32(), line_pixels: longest.to_f32() }
+    if outline > 0.0 {
+        edge.hard = hard.to_f32() / outline
+        edge.border = border.to_f32() / outline
+    }
+    edge
+}
+
+/// The longest level run of cuts along its underside: within a row either side, over gaps of two pixels.
+priv fn LookPass.longest_cut(s: LookPass, cut: Vec<bool>) -> u32 {
+    let longest: u32 = 0
+    for y in 0..s.height {
+        let (run, gap) = (0u32, 0u32)
+        let (above, below) = (y.saturating_sub(1), std.num.min(y + 1, s.height - 1))
+        for x in 0..s.width {
+            if cut[above * s.width + x] || cut[y * s.width + x] || cut[below * s.width + x] {
+                run += gap + 1
+                gap = 0
+                longest = std.num.max(longest, run)
+            } else if run > 0 && gap < 2 { gap += 1 } else {
+                run = 0
+                gap = 0
+            }
+        }
+    }
+    longest
+}
+
+/// Grain: well inside the body (two pixels from its edge: thin cracks and sparks are detail, not grain), how far each
+/// pixel's change is from the mean of its four neighbours, beside how far it is from the mean of the four two pixels
+/// away. Speckle is as far from both; detail a few pixels across (a crease, a crack) is nearer its neighbours, and is
+/// taken off.
+priv fn LookPass.grain(s: LookPass, count: u32) -> f32 {
+    let w = s.width
+    let (rough, wide): (Vec<f32>, Vec<f32>) = ([], [])
+    let light: f64 = 0.0
+    for y in 2..s.height.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let i = y * w + x
+            let around = [i, i - 1, i + 1, i - w, i + w, i - 2, i + 2, i - 2 * w, i + 2 * w]
+            if around.any({ k => !s.mask[k] }) { continue }
+            let c = s.change
+            rough.push((c[i] - (c[i - 1] + c[i + 1] + c[i - w] + c[i + w]) * 0.25).abs())
+            wide.push((c[i] - (c[i - 2] + c[i + 2] + c[i - 2 * w] + c[i + 2 * w]) * 0.25).abs())
+            light += s.lightness[i].to_f64()
+        }
+    }
+    // Enough of an inside to speak of: a few dozen pixels, a tenth of the body.
+    if rough.len() < 48 || rough.len().to_u32() * 10 < count { return 0.0 }
+    let mean = (light / rough.len().to_f64()).to_f32()
+    let speckle = (way_up(mut rough, 0.5) - 0.5 * way_up(mut wide, 0.5)).max(0.0) * 2.0
+    speckle / mean.max(0.05)
+}
+
+/// What was measured, to look at: the body as it is, inside its box; what differs faintly at half brightness; the rest
+/// dark.
+fn look_masked(effect: Image, empty: Image, mask: [bool], thresholds: LookThresholds, look: Look) -> Image {
+    let out = effect.clone()
+    for i in 0..mask.len() {
+        let at = i * 4
+        let keep: f32 = if mask[i] { 1.0 }
+        else if pixel_delta(effect.pixels, empty.pixels, at) > thresholds.faint { 0.45 }
+        else { 0.15 }
+        for c in at..at + 3 { out.pixels[c] = (out.pixels[c].to_f32() * keep).to_u8() }
+    }
+    if look.bounds is .Some(b) {
+        let green: [u8; 4] = [80, 255, 120, 255]
+        out.fill([b[0], b[1], b[2], 1], green)
+        out.fill([b[0], b[1] + b[3] - 1, b[2], 1], green)
+        out.fill([b[0], b[1], 1, b[3]], green)
+        out.fill([b[0] + b[2] - 1, b[1], 1, b[3]], green)
+    }
+    out
+}

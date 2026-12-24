@@ -28,6 +28,7 @@
 use super::*;
 
 use std::collections::HashMap as JournalMap;
+use std::io::Write as _;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::AtomicU64 as Taken;
 
@@ -221,11 +222,7 @@ pub(crate) fn start_writer() -> (Writes, JoinHandle<Result<(), String>>) {
                     }
                     // Telemetry is no save: a line that cannot be written is lost, and said so.
                     Save::Telemetry(path, line) => {
-                        let appended =
-                            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| {
-                                std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes())
-                            });
-                        if let Err(e) = appended {
+                        if let Err(e) = append(&path, &line) {
                             eprintln!("integra-server: could not write {}: {e}", path.display());
                         }
                     }
@@ -241,6 +238,16 @@ pub(crate) fn start_writer() -> (Writes, JoinHandle<Result<(), String>>) {
         })
         .expect("a thread can be spawned");
     (writes, thread)
+}
+
+/// Append `line` to the file at `path`, in a folder made if it is not there: a node that hosts nothing yet has not
+/// begun its recording.
+pub(super) fn append(path: &Path, line: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")
 }
 
 impl<G: Observed + Hosting + Toolkit> Server<G> {

@@ -1,0 +1,455 @@
+/// Drawing static meshes: what each draw binds, the bundles of the camera's view, and which of a view's draws belong
+/// to the static layer a shadow map keeps from frame to frame.
+namespace ig.render
+
+/// Which of a view's static meshes a pass takes: every one, the static layer (retained sets that do not sway in this
+/// frame's wind), or the rest.
+@derive(Copy, Eq, Show, std.Enum)
+pub enum MeshLayer { All, Static, Moving }
+
+/// What a pass draws static meshes with: its own pipelines, or (`only`) one shading alone with a pipeline of the
+/// caller's.
+@derive(Copy)
+pub struct MeshPipes { pass: MeshPass, only: Option<(Shading, Pipe)> = .None }
+
+@inline
+priv fn MeshPipes.of(
+    p: MeshPipes, mut core: Core, shading: Shading, merged: bool, solid: bool,
+) -> Option<ig.gpu.RenderPipeline> {
+    if p.only is .Some((wanted, pipe)) { return if shading == wanted { core.pipe(pipe) } else { .None } }
+    if solid {
+        // (While only the essential pipelines are there, the ordinary one draws it.)
+        if mesh_pipe(p.pass, shading, merged, true) is .Some(pipe) {
+            if core.pipe(pipe) is .Some(made) { return .Some(made) }
+        }
+    }
+    core.pipe(mesh_pipe(p.pass, shading, merged, false)?)
+}
+
+/// What draws rigid chunks from their positions alone in this pass.
+priv fn MeshPipes.rigid(p: MeshPipes) -> Option<Pipe> {
+    if p.only is .Some(_) { return .None }
+    match p.pass {
+        .Shadow => .Some(.RigidShadow)
+        .DepthFirst => .Some(.RigidDepth)
+        _ => .None
+    }
+}
+
+/// What draws `d` from its chunk's positions alone in this pass, and those; none where it takes its whole vertices.
+@inline
+pub fn StaticMeshes.rigid_of(s: StaticMeshes, pipes: MeshPipes, d: Draw) -> Option<(Pipe, ig.gpu.Buffer)> {
+    let page = s.meshes[d.mesh.to_u64()].page ?? return .None
+    let positions = s.pages[page.to_u64()].positions ?? return .None
+    let depth = pipes.rigid() ?? return .None
+    // (A merged set has vertices of its own. A scan's depth is drawn first only where it leaves nothing out.)
+    if s.is_merged(d) { return .None }
+    if mesh_pipe(pipes.pass, s.meshes[d.mesh.to_u64()].shading, false, d.solid) is .None { return .None }
+    .Some((depth, positions))
+}
+
+@inline
+priv fn MeshPipes.shades(p: MeshPipes) -> bool { p.only is .None && p.pass is .Opaque | .OpaqueClear }
+
+/// What a draw binds and issues.
+@derive(Copy)
+priv struct MeshBinding {
+    geometry: Geometry
+    /// The indices drawn, from `index_offset` bytes on.
+    index_offset: u64
+    indices: Span
+    /// A plain merged set's streams; else its vertices are whole, in slot 0.
+    streams: Option<[u64; 4]> = .None
+    /// The instances' buffer, and `size` bytes of it from `start` (0: all).
+    instances: Option<ig.gpu.Buffer>
+    start: u64 = 0
+    size: u64 = 0
+    range: Span
+    /// Its indirect command.
+    command: Option<u64> = .None
+}
+
+priv fn StaticMeshes.binding(s: StaticMeshes, d: Draw) -> MeshBinding {
+    let i = d.mesh.to_u64()
+    let geometry = s.meshes[i].geometry
+    let width: u64 = if geometry.format is .Uint16 { 2 } else { 4 }
+    let b = MeshBinding {
+        geometry, index_offset: s.meshes[i].first_index.to_u64() * width, indices: .{ start: 0, end: geometry.count }
+        instances: .None, range: d.range
+    }
+    match d.source {
+        .Single(_) => { b.instances = .Some(s.singles.buffer.buffer) }
+        .Transient => { b.instances = .Some(s.instances.buffer) }
+        .Retained { set, packed } => {
+            let r = set.to_u64()
+            if s.retained[r].merged is .Some(m) {
+                b.geometry = m.geometry
+                b.index_offset = 0
+                b.streams = m.streams
+                b.indices = .{
+                    start: d.range.start * m.indices_per_instance, end: d.range.end * m.indices_per_instance
+                }
+                b.range = .{ start: 0, end: 1 }
+            } else if packed {
+                if s.retained[r].packed is .Some(p) { b.instances = .Some(p.buffer) }
+            } else if s.retained[r].buffer is .Some(p) {
+                b.instances = .Some(p.buffer)
+            }
+        }
+        .Culled { at, slot, draw, .. } => {
+            let part = s.culling.draw_parts(at, slot, draw)
+            b.instances = .Some(s.culling.out)
+            b.start = part.start
+            b.size = part.size
+            b.command = .Some(part.command)
+        }
+        .Level { set, level, packed } => {
+            let r = set.to_u64()
+            let l = level.to_u64()
+            b.instances = .Some(if packed {
+                s.retained[r].lods[0].subs[l].packed.buffer
+            } else {
+                s.retained[r].lods[0].subs[l].buffer.buffer
+            })
+        }
+    }
+    b
+}
+
+@inline
+pub fn StaticMeshes.is_merged(s: StaticMeshes, d: Draw) -> bool {
+    if d.source is .Retained { set, .. } { s.retained[set.to_u64()].merged.is_some() } else { false }
+}
+
+/// What a draw binds as group 1: an impostor's atlas always, a scan's maps and decode only where read, for the ground
+/// what was baked of the map's where it is shaded.
+pub fn StaticMeshes.group_of(s: StaticMeshes, core: Core, pipes: MeshPipes, i: u64) -> Option<ig.gpu.BindGroup> {
+    match s.meshes[i].shading {
+        .Impostor => {}
+        .Textured | .Layered => if !pipes.shades() && !core.switches.packed_vertices { return .None }
+        .Ground => return if pipes.shades() { s.land_group } else { .None }
+        _ => return .None
+    }
+    let group = s.meshes[i].group ?? return .None
+    .Some(s.groups[group.to_u64()].group)
+}
+
+// Bundles --------------------------------------------------------------------------------------------
+
+/// The camera's draws recorded once: they outlive changes of the camera and the uniforms, but not of a buffer, a range
+/// of instances, a pipeline or what is drawn into.
+@derive(Copy)
+pub struct MeshBundle {
+    /// What it records, as a fingerprint.
+    key: Option<u64> = .None
+    /// The sky is in it.
+    sky: bool = false
+    /// Recorded only once the same draws appear two frames in a row, so a moving camera, whose ranges change every
+    /// frame, never makes one to throw away.
+    made: Option<ig.gpu.Bundle> = .None
+}
+
+pub fn MeshBundle.forget(mut b: MeshBundle, mut core: Core) {
+    if b.made is .Some(made) { core.gpu.release(made) }
+    b = MeshBundle {}
+}
+
+/// A word at a time (FxHash's step): a frame hashes a few a draw.
+@inline
+priv fn bundle_word(h: u64, x: u64) -> u64 { (h.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95) }
+
+@inline
+priv fn bundle_pair(h: u64, a: u32, b: u32) -> u64 { bundle_word(h, a.to_u64() << 32 | b.to_u64()) }
+
+/// Records the camera's static meshes, and with `first` those its depth-first pass draws, where they are what they
+/// were last frame: a frame of a still scene then replays a bundle where it would encode every draw. `clear`: nothing
+/// dims the air. `group` is the scene's; `sky` is drawn after the meshes where nothing else would come between.
+pub fn StaticMeshes.prepare_bundles(
+    mut s: StaticMeshes, mut core: Core, clear: bool, first: bool, group: ig.gpu.BindGroup,
+    sky: Option<ig.gpu.RenderPipeline>,
+) {
+    let pipes = MeshPipes { pass: if clear { .OpaqueClear } else { .Opaque } }
+    s.main_bundle = s.renewed(mut core, s.main_bundle, pipes, group, sky)
+    if first {
+        s.first_bundle = s.renewed(mut core, s.first_bundle, .{ pass: .DepthFirst }, group, .None)
+    } else {
+        s.first_bundle.forget(mut core)
+    }
+}
+
+/// `before`, if it records what the camera draws with `pipes`; else a new one. None is kept where the camera draws
+/// none, or transient batches (which change every frame), or chunks (whose commands no bundle can hold).
+priv fn StaticMeshes.renewed(
+    s: StaticMeshes, mut core: Core, before: MeshBundle, pipes: MeshPipes, group: ig.gpu.BindGroup,
+    sky: Option<ig.gpu.RenderPipeline>,
+) -> MeshBundle {
+    let kept = before
+    let key: u64 = 0
+    let recorded: u64 = 0
+    let keeps = s.listed > 0
+    if keeps {
+        for d in s.draws[0] {
+            if d.source == .Transient || s.meshes[d.mesh.to_u64()].page.is_some() {
+                keeps = false
+                break
+            }
+            let i = d.mesh.to_u64()
+            let .Some(pipeline) = pipes.of(mut core, s.meshes[i].shading, s.is_merged(d), d.solid) else { continue }
+            let own: u32 = if s.group_of(core, pipes, i) is .Some(g) { g.id } else { 0xffff_ffff }
+            let b = s.binding(d)
+            let instances: u32 = if b.instances is .Some(of) { of.id } else { 0xffff_ffff }
+            key = bundle_pair(key, pipeline.id, own)
+            key = bundle_pair(key, b.geometry.vertices.id, b.geometry.indices.id)
+            key = bundle_pair(key, instances, b.indices.start)
+            key = bundle_pair(key, b.indices.end, b.range.start)
+            key = bundle_pair(key, b.range.end, if b.streams.is_some() { 1 } else { 0 })
+            if b.streams is .Some(offsets) { for offset in offsets { key = bundle_word(key, offset) } }
+            // (A run may grow where it starts: what binds less of the buffer would leave out what is past it.)
+            key = bundle_word(bundle_word(key, b.start), b.size)
+            key = bundle_word(key, b.command ?? 0xffff_ffff_ffff_ffff)
+            recorded += 1
+        }
+    }
+    if !keeps || recorded == 0 {
+        kept.forget(mut core)
+        return kept
+    }
+    let format = core.pipelines.scene_format()
+    let samples = core.pipelines.samples()
+    key = bundle_pair(key, group.id, if sky is .Some(p) { p.id } else { 0xffff_ffff })
+    key = bundle_pair(key, format.code(), samples)
+    if kept.key != .Some(key) {
+        kept.forget(mut core)
+        return MeshBundle { key: .Some(key), sky: sky.is_some() }
+    }
+    if kept.made.is_some() { return kept }
+    let pass = core.gpu.begin_bundle(.{
+        label: "retained static meshes", color: [format], depth: .Some(DEPTH_FORMAT), samples
+    })
+    let bound = Bound {}
+    pass.set_bind_group_at(0, group, [0])
+    for d in s.draws[0] {
+        let i = d.mesh.to_u64()
+        let .Some(pipeline) = pipes.of(mut core, s.meshes[i].shading, s.is_merged(d), d.solid) else { continue }
+        bound.pipeline(mut pass, pipeline)
+        s.issue(mut pass, mut bound, s.binding(d), s.group_of(core, pipes, i), 4)
+    }
+    if sky is .Some(pipeline) {
+        pass.set_pipeline(pipeline)
+        pass.draw(3)
+    }
+    MeshBundle { made: .Some(core.gpu.end_bundle(move pass)), ..kept }
+}
+
+/// Binds and issues one draw whose pipeline is set; `streams`: how many of a merged plain set's are read.
+@inline
+priv fn StaticMeshes.issue(
+    s: StaticMeshes, mut pass: ig.gpu.RenderPass, mut bound: Bound, b: MeshBinding, group: Option<ig.gpu.BindGroup>,
+    streams: u32,
+) {
+    if b.streams is .Some(offsets) {
+        for slot: u32 in 0..streams {
+            bound.vertices(mut pass, slot, b.geometry.vertices, offsets[slot.to_u64()])
+        }
+    } else {
+        bound.vertices(mut pass, 0, b.geometry.vertices)
+    }
+    if group is .Some(g) { bound.group(mut pass, 1, g) }
+    if b.instances is .Some(buffer) { bound.vertices(mut pass, 1, buffer, b.start, b.size) }
+    bound.indices(mut pass, b.geometry.indices, b.geometry.format, b.index_offset)
+    if b.command is .Some(offset) {
+        pass.draw_indexed_indirect(s.culling.commands, offset)
+    } else {
+        pass.draw_indexed(b.indices.len(), b.range.len(), b.indices.start, 0, b.range.start)
+    }
+}
+
+/// Whether the camera's bundle draws the sky too.
+pub fn StaticMeshes.bundled_sky(s: StaticMeshes) -> bool { s.main_bundle.sky && s.main_bundle.made.is_some() }
+
+/// The camera's meshes in the scene pass. The group it is drawn with is `group` again afterwards: a bundle leaves
+/// nothing bound.
+pub fn StaticMeshes.draw_main(
+    s: StaticMeshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, clear: bool,
+    group: ig.gpu.BindGroup,
+) {
+    let pipes = MeshPipes { pass: if clear { .OpaqueClear } else { .Opaque } }
+    s.replay(mut core, mut pass, mut bound, mut profiler, s.main_bundle, pipes, group)
+}
+
+/// Those whose depth is drawn first (`Switches.depth_first`).
+pub fn StaticMeshes.draw_first(
+    s: StaticMeshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    group: ig.gpu.BindGroup,
+) { s.replay(mut core, mut pass, mut bound, mut profiler, s.first_bundle, .{ pass: .DepthFirst }, group) }
+
+priv fn StaticMeshes.replay(
+    s: StaticMeshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    bundle: MeshBundle, pipes: MeshPipes, group: ig.gpu.BindGroup,
+) {
+    let .Some(made) = bundle.made else {
+        s.draw(mut core, mut pass, mut bound, mut profiler, pipes, 0, .All)
+        return
+    }
+    s.count_draws(mut core, mut profiler, pipes, 0, .All)
+    pass.execute_bundles([made])
+    pass.set_bind_group_at(0, group, [0])
+    bound.forget()
+}
+
+// Lists ----------------------------------------------------------------------------------------------
+
+/// Whether draw `d` of view `view` is in `layer`.
+priv fn StaticMeshes.in_layer(s: StaticMeshes, d: Draw, view: u64, layer: MeshLayer) -> bool {
+    if layer == .All { return true }
+    let swaying = s.windy && s.meshes[d.mesh.to_u64()].sways && s.rigid >> view.to_u32() & 1 == 0
+    let fixed = d.source != .Transient && !swaying
+    fixed == (layer == .Static)
+}
+
+/// Triangles and instances of view `view`'s draws, for the frame's stats. One culled on the GPU counts what it drew
+/// when last read back (everything it could until then); but the prepass's retry nothing until then, for its bound is
+/// all of its set and it draws only what the last frame's depth hid.
+priv fn StaticMeshes.count_draws(
+    s: StaticMeshes, mut core: Core, mut profiler: Profiler, pipes: MeshPipes, view: u64, layer: MeshLayer,
+) {
+    if view >= s.listed { return }
+    for d in s.draws[view] {
+        if !s.in_layer(d, view, layer) { continue }
+        let i = d.mesh.to_u64()
+        if pipes.of(mut core, s.meshes[i].shading, s.is_merged(d), d.solid) is .None { continue }
+        let instances: u32 = if d.source is .Culled { set, at, slot, draw } {
+            s.culling.drawn(set, at, draw, slot) ?? if view == s.retry_view() { 0 } else { s.culling.bound(at, draw) }
+        } else {
+            d.range.len()
+        }
+        let per = if d.source is .Retained { set, .. } {
+            if s.retained[set.to_u64()].merged is .Some(m) {
+                m.indices_per_instance
+            } else {
+                s.meshes[i].geometry.count
+            }
+        } else {
+            s.meshes[i].geometry.count
+        }
+        profiler.draw((per / 3).to_u64() * instances.to_u64(), instances.to_u64())
+    }
+}
+
+/// The draws of view `view` in `layer`, each setting only what the one before it did not.
+pub fn StaticMeshes.draw(
+    s: StaticMeshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    pipes: MeshPipes, view: u64, layer: MeshLayer,
+) {
+    if view >= s.listed { return }
+    s.count_draws(mut core, mut profiler, pipes, view, layer)
+    let streams: u32 = if pipes.pass == .Shadow { 1 } else { 4 }
+    let runs: [ChunkRun] = if view < s.chunks.runs.len() && s.chunks.any { s.chunks.runs[view] } else { [] }
+    let next_run: u64 = 0
+    let i: u64 = 0
+    while i < s.draws[view].len() {
+        let d = s.draws[view][i]
+        // A run has one page, pipeline, group and layer.
+        let call: Option<ChunkCall> = .None
+        if next_run < runs.len() && runs[next_run].first.to_u64() == i {
+            call = .Some(runs[next_run].call)
+            i += runs[next_run].count.to_u64()
+            next_run += 1
+        } else {
+            i += 1
+        }
+        if !s.in_layer(d, view, layer) { continue }
+        let m = d.mesh.to_u64()
+        let b = s.binding(d)
+        if s.rigid_of(pipes, d) is .Some((depth, positions)) {
+            bound.pipeline(mut pass, core.pipe(depth) ?? continue)
+            b.geometry.vertices = positions
+        } else {
+            bound.pipeline(mut pass, pipes.of(mut core, s.meshes[m].shading, s.is_merged(d), d.solid) ?? continue)
+        }
+        let group = s.group_of(core, pipes, m)
+        if call is .Some(call) {
+            bound.vertices(mut pass, 0, b.geometry.vertices)
+            if group is .Some(g) { bound.group(mut pass, 1, g) }
+            if b.instances is .Some(buffer) { bound.vertices(mut pass, 1, buffer) }
+            bound.indices(mut pass, b.geometry.indices, b.geometry.format)
+            match call {
+                .Direct { indices } => {
+                    pass.draw_indexed(indices, d.range.len(), s.meshes[m].first_index, 0, d.range.start)
+                }
+                .Together { offset, draws } => {
+                    pass.draw_indexed_indirect(s.chunks.commands.buffer, offset, draws)
+                }
+            }
+            continue
+        }
+        s.issue(mut pass, mut bound, b, group, streams)
+    }
+}
+
+/// How far from the eye the nearest impostor `batches` may draw stands (its near side, metres, at most); infinitely
+/// where there is none. An impostor is lit at the surface it stands for, anywhere in its sphere.
+pub fn StaticMeshes.nearest_impostor(s: StaticMeshes, batches: [MeshBatch]) -> f32 {
+    let nearest = std.f32.INFINITY
+    for batch in batches {
+        let from: Option<f32> = match batch {
+            .Transient { mesh, .. } => if s.is_impostor(mesh) { .Some(0.0) } else { .None }
+            .Retained(id) => if s.set_at(id) is .Some(i) { s.set_impostor(i) } else { .None }
+        }
+        if from is .Some(d) { nearest = nearest.min(d) }
+    }
+    nearest
+}
+
+priv fn StaticMeshes.is_impostor(s: StaticMeshes, id: MeshId) -> bool {
+    if s.mesh(id) is .Some(mesh) { mesh.shading == .Impostor } else { false }
+}
+
+priv fn StaticMeshes.set_impostor(s: StaticMeshes, i: u64) -> Option<f32> {
+    if s.retained[i].lods.is_empty() { return if s.is_impostor(s.retained[i].mesh) { .Some(0.0) } else { .None } }
+    for draw in s.retained[i].lods[0].draws {
+        if !s.is_impostor(draw.mesh) { continue }
+        let starts = s.retained[i].lods[0].lods.starts(draw.level.to_u64())
+        return .Some((starts - s.retained[i].set.largest).max(0.0))
+    }
+    .None
+}
+
+/// Fingerprints view `view`'s static casters into `key`, in the order they are drawn; whether it draws moving ones too.
+pub fn StaticMeshes.shadow_layers(s: StaticMeshes, mut core: Core, view: u64, mut key: ig.math.Fnv64) -> bool {
+    key.write_u64(s.revision)
+    let moves = false
+    if view >= s.listed { return false }
+    let pipes = MeshPipes { pass: .Shadow }
+    for d in s.draws[view] {
+        let fixed = s.in_layer(d, view, .Static)
+        if !fixed && moves { continue }
+        if pipes.of(mut core, s.meshes[d.mesh.to_u64()].shading, s.is_merged(d), d.solid) is .None { continue }
+        if !fixed {
+            moves = true
+            continue
+        }
+        // (Where a single placement is in the shared buffer changes with batches that have nothing to do with it.)
+        let range = d.range
+        let words: [u32; 3] = match d.source {
+            .Transient => [0, 0, 0]
+            .Single(set) => {
+                range = .{ start: 0, end: 1 }
+                [1, set, 0]
+            }
+            .Retained { set, packed } => [1, set, if packed { 1 } else { 0 }]
+            .Culled { set, slot, draw, .. } => {
+                // Its levels are picked for the depth views from the anchor: what they draw changes as that does.
+                if !s.retained[set.to_u64()].lods.is_empty() {
+                    key.write_f32(s.depth_eye.x)
+                    key.write_f32(s.depth_eye.y)
+                    key.write_f32(s.depth_eye.z)
+                }
+                [2, set, slot | draw << 16]
+            }
+            .Level { set, level, packed } => [3, set, level << 1 | (if packed { 1 } else { 0 })]
+        }
+        for word in [d.mesh, words[0], words[1], words[2], range.start, range.end] { key.write_u32(word) }
+    }
+    moves
+}

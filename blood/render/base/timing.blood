@@ -1,0 +1,342 @@
+/// What a frame cost, pass by pass, and what each pass drew.
+///
+/// - **GPU time** comes from timestamp queries, where the adapter has them: every pass of a frame writes one at
+///   its start and one at its end into one of a small ring of query sets, which is read back without waiting
+///   (`ReadSlot`). A frame that finds every set still on its way is not timed. Times are what the GPU reports: a
+///   browser rounds them to a tenth of a millisecond unless its WebGPU developer features are on, and a software
+///   renderer measures its own emulation.
+/// - **What was drawn** is counted as the frame is recorded, on every adapter.
+/// - **CPU time** is the clock between marks the frame leaves as it goes: waiting for the surface, each step of
+///   the preparation, the recording of each pass, submitting, presenting. Never in a browser, whose clock is
+///   coarse.
+///
+/// Passes are named as the frame records them; one recorded several times (each level of bloom) is one entry
+/// with the sum. A name is kept as a number after its first frame, so a frame's bookkeeping allocates nothing.
+namespace ig.render
+
+/// The most passes a frame times; past it they are counted but not timed.
+priv const TIMED_PASSES: u32 = 48
+/// Frames whose timestamps can be on their way back at once.
+priv const TIMING_RING: u64 = 4
+/// Bytes of a timestamp.
+priv const TICK: u64 = 8
+
+/// What one pass drew.
+@derive(Eq, Show)
+pub struct PassStats {
+    pass: str
+    /// Each draw of a command that makes several counts.
+    draws: u32
+    triangles: u64
+    instances: u64
+}
+
+/// What one pass or step took.
+@derive(Eq, Show)
+pub struct PassTime { pass: str, ms: f32 }
+
+/// A frame's times: the passes in the order they first came, and from the first one's start to the last one's
+/// end, gaps included.
+@derive(Eq, Show)
+pub struct FrameTimes {
+    /// `FrameStats.frame`.
+    frame: u64
+    passes: Vec<PassTime>
+    total_ms: f32
+}
+
+/// What the binning of a frame's lights into clusters did.
+@derive(Copy, Eq, Show)
+pub struct ClusterStats {
+    /// Lights listed, and listings: a light in a cluster.
+    lights: u32 = 0
+    listings: u32 = 0
+    /// The most lights one cluster lists, and the listings left out: a full cluster, or all of them full.
+    most: u32 = 0
+    dropped: u32 = 0
+    /// Clusters a light's bounds were tested against: the binning's work.
+    visits: u32 = 0
+}
+
+/// What a frame drew.
+@derive(Show)
+pub struct FrameStats {
+    frame: u64 = 0
+    /// The size the scene was drawn at, and the output's.
+    size: Size = Size { width: 0, height: 0 }
+    output: Size = Size { width: 0, height: 0 }
+    /// Lights that shade the frame.
+    lights: u32 = 0
+    /// How they were binned into clusters (`High`), and what the fill budget did to the soft sprites.
+    clusters: ClusterStats = ClusterStats {}
+    fill: FillStats = FillStats {}
+    /// Bytes sent to the GPU since the frame before.
+    uploaded: u64 = 0
+    passes: Vec<PassStats> = []
+}
+
+pub fn FrameStats.draws(s: FrameStats) -> u32 { s.passes.fold(0u32, |sum, p| sum + p.draws) }
+pub fn FrameStats.triangles(s: FrameStats) -> u64 { s.passes.fold(0u64, |sum, p| sum + p.triangles) }
+pub fn FrameStats.instances(s: FrameStats) -> u64 { s.passes.fold(0u64, |sum, p| sum + p.instances) }
+
+/// One pass's drawing, or time, by its name's number.
+@derive(Copy)
+priv struct Tally { name: u32, draws: u32 = 0, triangles: u64 = 0, instances: u64 = 0 }
+
+@derive(Copy)
+priv struct Mark { name: u32, at: u64 }
+
+@derive(Copy)
+priv struct Spent { name: u32, ms: f32 }
+
+priv struct TimingSlot {
+    set: ig.gpu.QuerySet
+    resolved: ig.gpu.Buffer
+    read: ReadSlot
+    /// The pass of each pair of timestamps.
+    names: Vec<u32> = []
+    frame: u64 = 0
+}
+
+pub struct Profiler {
+    /// Where the adapter has no timestamps, none.
+    priv slots: Vec<TimingSlot> = []
+    /// Nanoseconds a tick.
+    priv period: f32 = 0.0
+    /// The CPU's steps are timed.
+    priv clock: bool = false
+    priv names: Vec<str> = []
+    /// The frame being recorded: between `begin` and `finish`, the slot it is timed in, what each pass drew.
+    priv recording: bool = false
+    priv slot: Option<u64> = .None
+    priv tallies: Vec<Tally> = []
+    priv current: u64 = 0
+    /// The last frame's.
+    priv stats: FrameStats = FrameStats {}
+    priv drawn: Vec<Tally> = []
+    /// The newest frame's times on the GPU; those of frames before `first_valid` are of other settings.
+    priv gpu_spent: Vec<Spent> = []
+    priv gpu_frame: Option<u64> = .None
+    priv gpu_total: f32 = 0.0
+    priv first_valid: u64 = 0
+    priv marks: Vec<Mark> = []
+    priv cpu_spent: Vec<Spent> = []
+    priv cpu_frame: u64 = 0
+    priv cpu_total: f32 = 0.0
+}
+
+/// `timed`: the settings ask for GPU times (`Settings.gpu_timing`).
+pub fn Profiler.new(mut core: Core, timed: bool) -> Profiler {
+    let backend = core.gpu.info.backend
+    let p = Profiler { clock: !(backend is .WebGpu | .WebGl) }
+    if !timed || !core.is_high() || !core.gpu.has(.TimestampQuery) { return p }
+    p.period = core.gpu.timestamp_period
+    let size = TIMED_PASSES.to_u64() * 2 * TICK
+    for _ in 0..TIMING_RING {
+        p.slots.push(.{
+            set: core.gpu.create_query_set("pass timestamps", TIMED_PASSES * 2)
+            resolved: core.gpu.create_buffer(.{
+                label: "pass timestamps", size, usage: ig.gpu.BufferUsage.QUERY_RESOLVE | ig.gpu.BufferUsage.COPY_SRC
+            })
+            read: ReadSlot.new(mut core, "pass timestamps read back", size)
+        })
+    }
+    p
+}
+
+/// Whether the CPU's steps are timed: natively.
+pub fn Profiler.clocked(p: Profiler) -> bool { p.clock }
+
+/// Whether passes are timed on the GPU.
+pub fn Profiler.timed(p: Profiler) -> bool { !p.slots.is_empty() }
+
+priv fn Profiler.number(mut p: Profiler, name: str) -> u32 {
+    for i in 0..p.names.len() { if p.names[i] == name { return i.to_u32() } }
+    p.names.push(name.clone())
+    p.names.len().to_u32() - 1
+}
+
+/// A frame starts being recorded: its passes are counted, and timed if a set of the ring is free.
+pub fn Profiler.begin(mut p: Profiler) {
+    p.recording = true
+    p.tallies.clear()
+    p.slot = .None
+    for i in 0..p.slots.len() {
+        if !p.slots[i].read.is_free() { continue }
+        p.slot = .Some(i)
+        p.slots[i].names.clear()
+        break
+    }
+}
+
+/// A pass named `name` starts: where it writes its timestamps, if it is timed.
+pub fn Profiler.pass(mut p: Profiler, name: str) -> Option<ig.gpu.TimestampWrites> {
+    let number = p.number(name)
+    p.mark_number(number)
+    if !p.recording { return .None }
+    let known = p.tallies.len()
+    for i in 0..p.tallies.len() { if p.tallies[i].name == number { known = i } }
+    if known == p.tallies.len() { p.tallies.push(.{ name: number }) }
+    p.current = known
+    let slot = p.slot?
+    let pair = p.slots[slot].names.len().to_u32()
+    if pair >= TIMED_PASSES { return .None }
+    p.slots[slot].names.push(number)
+    .Some(.{ set: p.slots[slot].set, begin: .Some(pair * 2), end: .Some(pair * 2 + 1) })
+}
+
+/// The pass begun last drew once: `triangles` and `instances` in all.
+@inline
+pub fn Profiler.draw(mut p: Profiler, triangles: u64, instances: u64) {
+    if p.current >= p.tallies.len() { return }
+    p.tallies[p.current].draws += 1
+    p.tallies[p.current].triangles += triangles
+    p.tallies[p.current].instances += instances
+}
+
+/// The frame is recorded: resolves its timestamps into `encoder` and keeps its stats (`stats.passes` is filled
+/// in when asked for).
+pub fn Profiler.finish(mut p: Profiler, mut encoder: ig.gpu.Encoder, move stats: FrameStats) {
+    p.recording = false
+    p.stats = move stats
+    p.drawn.clear()
+    p.drawn.append_copy(p.tallies)
+    let slot = p.slot ?? return
+    let count = p.slots[slot].names.len().to_u32() * 2
+    if count == 0 { return }
+    encoder.resolve_queries(p.slots[slot].set, 0, count, p.slots[slot].resolved)
+    let size = count.to_u64() * TICK
+    encoder.copy_buffer(p.slots[slot].resolved, 0, p.slots[slot].read.buffer, 0, size)
+    p.slots[slot].frame = p.stats.frame
+    p.slots[slot].read.recorded(size)
+}
+
+/// The frame was submitted: asks for its timestamps.
+pub fn Profiler.submitted(mut p: Profiler, mut core: Core) {
+    for i in 0..p.slots.len() { p.slots[i].read.ask(mut core) }
+}
+
+/// Takes in whatever timestamps have come back.
+pub fn Profiler.collect(mut p: Profiler, mut core: Core) {
+    for i in 0..p.slots.len() {
+        let readback = p.slots[i].read.arrived(mut core) ?? continue
+        let frame = p.slots[i].frame
+        if frame >= p.first_valid && (p.gpu_frame is .None || (p.gpu_frame ?? 0) < frame) {
+            p.gpu_total = spend(mut p.gpu_spent, p.slots[i].names, core.gpu.read_bytes(readback), p.period)
+            p.gpu_frame = .Some(frame)
+        }
+        p.slots[i].read.done(mut core)
+    }
+}
+
+/// Per pass the time between its timestamps, and the whole span, of `ticks`. Ticks out of order (a GPU that does
+/// not keep them in step) count as nothing and not as an eternity wrapped around.
+priv fn spend(mut spent: Vec<Spent>, names: [u32], ticks: [u8], period: f32) -> f32 {
+    spent.clear()
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for i in 0..names.len() {
+        let from = std.bytes.load_u64_le(ticks, i * 2 * TICK)
+        let to = std.bytes.load_u64_le(ticks, (i * 2 + 1) * TICK)
+        first = std.num.min(first, from)
+        last = std.num.max(last, to)
+        add_time(mut spent, names[i], ticks_ms(to.saturating_sub(from), period))
+    }
+    ticks_ms(last.saturating_sub(first), period)
+}
+
+priv fn ticks_ms(ticks: u64, period: f32) -> f32 { (ticks.to_f64() * period.to_f64() / 1.0e6).to_f32() }
+
+priv fn add_time(mut spent: Vec<Spent>, name: u32, ms: f32) {
+    for i in 0..spent.len() { if spent[i].name == name { spent[i].ms += ms; return } }
+    spent.push(.{ name, ms })
+}
+
+/// The settings changed: what is on its way back is of the old ones.
+pub fn Profiler.invalidate(mut p: Profiler, first_valid: u64) {
+    p.gpu_frame = .None
+    p.first_valid = first_valid
+}
+
+// The CPU's steps ------------------------------------------------------------------------------------
+
+/// A frame starts on the CPU, its first step called `step`.
+pub fn Profiler.cpu_begin(mut p: Profiler, step: str) {
+    p.marks.clear()
+    if !p.clock { return }
+    let name = p.number(step)
+    p.marks.push(.{ name, at: std.perf.now_ns() })
+}
+
+/// The frame moves on to `step`, until the next mark.
+pub fn Profiler.mark(mut p: Profiler, step: str) {
+    if p.marks.is_empty() { return }
+    let name = p.number(step)
+    p.mark_number(name)
+}
+
+priv fn Profiler.mark_number(mut p: Profiler, name: u32) {
+    if !p.marks.is_empty() { p.marks.push(.{ name, at: std.perf.now_ns() }) }
+}
+
+/// Frame `frame` is done on the CPU.
+pub fn Profiler.cpu_end(mut p: Profiler, frame: u64) {
+    if p.marks.is_empty() { return }
+    let end = std.perf.now_ns()
+    p.cpu_spent.clear()
+    for i in 0..p.marks.len() {
+        let next = if i + 1 < p.marks.len() { p.marks[i + 1].at } else { end }
+        add_time(mut p.cpu_spent, p.marks[i].name, ticks_ms(next - p.marks[i].at, 1.0))
+    }
+    p.cpu_frame = frame
+    p.cpu_total = ticks_ms(end - p.marks[0].at, 1.0)
+    p.marks.clear()
+}
+
+// What came of it ------------------------------------------------------------------------------------
+
+/// What the last frame drew.
+pub fn Profiler.frame_stats(p: Profiler) -> FrameStats {
+    FrameStats {
+        passes: [
+            PassStats {
+                pass: p.names[t.name.to_u64()].clone(), draws: t.draws, triangles: t.triangles, instances: t.instances
+            }
+            for t in p.drawn
+        ]
+        frame: p.stats.frame, size: p.stats.size, output: p.stats.output, lights: p.stats.lights
+        clusters: p.stats.clusters, fill: p.stats.fill, uploaded: p.stats.uploaded
+    }
+}
+
+/// The GPU's times of the newest frame whose timestamps have come back.
+pub fn Profiler.gpu_times(p: Profiler) -> Option<FrameTimes> {
+    let frame = p.gpu_frame?
+    .Some(FrameTimes { frame, passes: p.named(p.gpu_spent), total_ms: p.gpu_total })
+}
+
+/// The last frame's times on the CPU.
+pub fn Profiler.cpu_times(p: Profiler) -> FrameTimes {
+    FrameTimes { frame: p.cpu_frame, passes: p.named(p.cpu_spent), total_ms: p.cpu_total }
+}
+
+priv fn Profiler.named(p: Profiler, spent: [Spent]) -> Vec<PassTime> {
+    [PassTime { pass: p.names[s.name.to_u64()].clone(), ms: s.ms } for s in spent]
+}
+
+pub fn Profiler.walk(p: Profiler, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for slot in p.slots {
+        walk.buffer(gpu, .Frame, slot.resolved)
+        walk.buffer(gpu, .Frame, slot.read.buffer)
+    }
+}
+
+/// Frees what it times the GPU with.
+pub fn Profiler.release(mut p: Profiler, mut core: Core) {
+    for i in 0..p.slots.len() {
+        core.gpu.release(p.slots[i].set)
+        core.gpu.destroy_buffer(p.slots[i].resolved)
+        p.slots[i].read.destroy(mut core)
+    }
+    p.slots.clear()
+}

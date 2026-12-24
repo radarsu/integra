@@ -418,7 +418,7 @@ pub(crate) fn render_view(
     if !aerial && cover.density > 0.0 && cover.reach > 0.0 {
         let ground = Cover::new(land, Some(props));
         if !ground.is_empty() {
-            for corner in cover_squares(eye, cover.reach) {
+            for corner in cover_squares(eye, cover.reach, land.frame().bounds()) {
                 let mut blades = ground.blades(land, corner, COVER_CHUNK, cover.density);
                 if let Some(matter) = matter {
                     blades.retain(|b| !crate::matter::covered(matter, b.position[0], b.position[2]));
@@ -688,14 +688,14 @@ pub(crate) fn reach(land: &Land, offset: [f32; 3], eye: [f32; 3]) -> f32 {
 }
 
 /// Corners of the ground-cover squares (of [`COVER_CHUNK`] metres, on a grid of them) that come
-/// within `reach` of `eye` on the ground, nearest first.
-pub(crate) fn cover_squares(eye: [f32; 3], reach: f32) -> Vec<[i32; 2]> {
+/// within `reach` of `eye` on the ground and on the land (`bounds`: its lowest x and z, its highest), nearest first.
+pub(crate) fn cover_squares(eye: [f32; 3], reach: f32, bounds: [f32; 4]) -> Vec<[i32; 2]> {
     let size = COVER_CHUNK as f32;
-    let (cx, cz) = ((eye[0] / size).floor() as i32, (eye[2] / size).floor() as i32);
-    let span = (reach / size).ceil() as i32 + 1;
+    let [x0, z0, x1, z1] = bounds;
+    let squares = |low: f32, high: f32| (low / size).floor() as i32..=(high / size).floor() as i32;
     let mut out: Vec<(f32, [i32; 2])> = Vec::new();
-    for j in cz - span..=cz + span {
-        for i in cx - span..=cx + span {
+    for j in squares((eye[2] - reach).max(z0), (eye[2] + reach).min(z1)) {
+        for i in squares((eye[0] - reach).max(x0), (eye[0] + reach).min(x1)) {
             let (x0, z0) = (i as f32 * size, j as f32 * size);
             // Distance from the eye to the nearest point of the square.
             let dx = (x0 - eye[0]).max(0.0).max(eye[0] - x0 - size);
@@ -1229,4 +1229,21 @@ pub fn run(args: TerrainArgs) -> Result<Value, String> {
         fields.extend(extra);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cover_squares;
+
+    /// However far cover is said to reach, only the land's own squares are asked for, the eye's first.
+    #[test]
+    fn cover_beyond_the_land_is_looked_for_on_the_land_alone() {
+        let land = [-64.0, -64.0, 64.0, 64.0];
+        let all = cover_squares([10.0, 2.0, 10.0], 1e30, land);
+        assert_eq!(all, cover_squares([10.0, 2.0, 10.0], 1e4, land));
+        assert!(all.iter().all(|c| c.iter().all(|x| (-64..=64).contains(x))), "{all:?}");
+        let near = cover_squares([10.0, 2.0, 10.0], 5.0, land);
+        assert!(!near.is_empty() && near.len() < all.len());
+        assert_eq!(near[0], all[0]);
+    }
 }

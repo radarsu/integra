@@ -1,0 +1,224 @@
+/// One picture holding every glyph and icon the interface has drawn, packed in shelves.
+///
+/// Full, it makes room by what was drawn least lately. Every shelf remembers the last frame anything on
+/// it was drawn ([[Atlas.touch]]); when something finds no room, the shelves drawn least lately (never
+/// one drawn this frame) are let go, as few as make room ([[Atlas.evict_for]]), and the caller forgets
+/// what was on them. So a full atlas never starts over: what is on screen stays, and only what was let
+/// go is drawn again if it comes back.
+namespace ig.ui
+
+/// The picture a [[Paint]] samples: premultiplied RGBA8, sRGB-encoded, rows top to bottom. Glyphs are
+/// white, their coverage in alpha. Upload it again whenever `revision` changes;
+/// [[Atlas.changed_since]] says which part did, so a picture redrawn every few frames (a map) costs only
+/// its own texels.
+pub struct Atlas {
+    /// Its own: two atlases may be at one revision, and whoever uploaded the one has not the other.
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+    /// Changes whenever the pixels do.
+    pub revision: u64 = 1
+    /// What changed, oldest first, as far back as after `forgotten`; at most [[MAX_CHANGES]].
+    priv changes: Vec<Change> = []
+    priv forgotten: u64 = 1
+    /// Top to bottom, each starting where the last ends; below the last, free rows.
+    priv shelves: Vec<Shelf> = []
+    /// The frame now, from 1 and only growing: what is drawn is marked with it.
+    pub frame: u64 = 0
+}
+
+/// Where a picture is in the atlas, in texels.
+@derive(Copy, Eq, Show)
+pub struct Slot { pub x: u32 = 0, pub y: u32 = 0, pub w: u32, pub h: u32 }
+
+@derive(Copy)
+priv struct Change { revision: u64, slot: Slot }
+
+@derive(Copy)
+priv struct Shelf {
+    y: u32
+    height: u32
+    /// Where the next picture goes; 0: the shelf holds nothing.
+    x: u32 = 0
+    /// The last frame something on it was drawn.
+    used: u64 = 0
+}
+
+priv const PADDING: u32 = 1
+/// Changes remembered for uploads of a part; whoever is further behind uploads everything.
+priv const MAX_CHANGES: u64 = 128
+
+/// An empty atlas, `size` wide and high.
+pub fn Atlas.new(size: u32) -> Atlas {
+    .{ id: std.sync.next_unique_id(), width: size, height: size, pixels: Vec.filled((size * size * 4).to_u64(), 0) }
+}
+
+/// The texels that changed after `revision`, for whoever uploaded the atlas as it was then; none when
+/// that is not known any more: upload all of it.
+pub fn Atlas.changed_since(atlas: Atlas, revision: u64) -> Option<Slot> {
+    if revision < atlas.forgotten || revision > atlas.revision { return .None }
+    let union: Option<Slot> = .None
+    for c in atlas.changes {
+        if c.revision <= revision { continue }
+        let s = c.slot
+        let u = union ?? s
+        let (x, y) = (std.num.min(u.x, s.x), std.num.min(u.y, s.y))
+        let (right, bottom) = (std.num.max(u.x + u.w, s.x + s.w), std.num.max(u.y + u.h, s.y + s.h))
+        union = .Some(.{ x, y, w: right - x, h: bottom - y })
+    }
+    .Some(union ?? .{ w: 0, h: 0 })
+}
+
+priv fn Atlas.changed(mut atlas: Atlas, slot: Slot) {
+    atlas.revision += 1
+    if atlas.changes.len() == MAX_CHANGES {
+        atlas.forgotten = atlas.changes[0].revision
+        let _ = atlas.changes.remove(0) ?? return
+    }
+    atlas.changes.push(.{ revision: atlas.revision, slot })
+}
+
+/// `slot` is drawn this frame: its shelf is kept over those drawn less lately.
+@inline
+pub fn Atlas.touch(mut atlas: Atlas, slot: Slot) {
+    let (from, to) = (0u64, atlas.shelves.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if atlas.shelves[middle].y <= slot.y { from = middle + 1 } else { to = middle }
+    }
+    if from > 0 { atlas.shelves[from - 1].used = atlas.frame }
+}
+
+/// Copies a premultiplied RGBA picture in, drawn this frame; none when there is no room.
+pub fn Atlas.insert(mut atlas: Atlas, w: u32, h: u32, rgba: [u8]) -> Option<Slot> {
+    let slot = atlas.allocate(w, h)?
+    atlas.write_rows(slot, 0, h, rgba)
+    atlas.touch(slot)
+    .Some(slot)
+}
+
+/// Writes rows `from..to` of a slot (from its top) with those of `rgba`, a picture of the slot's size:
+/// only they change.
+pub fn Atlas.write_rows(mut atlas: Atlas, slot: Slot, from: u32, to: u32, rgba: [u8]) {
+    if from >= to { return }
+    let row = (slot.w * 4).to_u64()
+    for y in from..to {
+        let source = y.to_u64() * row
+        let start = (((slot.y + y) * atlas.width + slot.x) * 4).to_u64()
+        std.slice.copy_from(mut atlas.pixels[start..start + row], rgba[source..source + row])
+    }
+    atlas.changed(.{ y: slot.y + from, h: to - from, ..slot })
+}
+
+priv fn Atlas.allocate(mut atlas: Atlas, w: u32, h: u32) -> Option<Slot> {
+    if !atlas.holds(w, h) { return .None }
+    let (wide, tall) = (w + PADDING, h + PADDING)
+    // The shortest shelf it fits on, wasting at most a third of the shelf's height.
+    let best: Option<u64> = .None
+    for i in 0..atlas.shelves.len() {
+        let s = atlas.shelves[i]
+        if s.height < tall || s.height > tall + tall / 3 + 2 || s.x + wide > atlas.width { continue }
+        if best is .Some(b) && atlas.shelves[b].height <= s.height { continue }
+        best = .Some(i)
+    }
+    if best is .Some(b) {
+        let s = atlas.shelves[b]
+        atlas.shelves[b].x += wide
+        return .Some(.{ x: s.x, y: s.y, w, h })
+    }
+    // A new shelf below the last.
+    let y = atlas.end()
+    if y + tall <= atlas.height {
+        atlas.shelves.push(.{ y, height: tall, x: wide, used: atlas.frame })
+        return .Some(.{ y, w, h })
+    }
+    // The shortest empty shelf it fits on, cut to its height: the rest is an empty shelf of its own, or
+    // free rows under the last.
+    for i in 0..atlas.shelves.len() {
+        let s = atlas.shelves[i]
+        if s.x > 0 || s.height < tall || (best is .Some(b) && atlas.shelves[b].height <= s.height) { continue }
+        best = .Some(i)
+    }
+    let at = best?
+    let s = atlas.shelves[at]
+    atlas.shelves[at] = .{ y: s.y, height: tall, x: wide, used: atlas.frame }
+    if s.height > tall && at + 1 < atlas.shelves.len() {
+        atlas.shelves.insert(at + 1, .{ y: s.y + tall, height: s.height - tall }) ?? ()
+    }
+    .Some(.{ y: s.y, w, h })
+}
+
+/// The first row below every shelf.
+priv fn Atlas.end(atlas: Atlas) -> u32 {
+    if atlas.shelves.is_empty() { return 0 }
+    let s = atlas.shelves[atlas.shelves.len() - 1]
+    s.y + s.height
+}
+
+/// Whether a picture `w` by `h` fits in the atlas at all, were it empty.
+pub fn Atlas.holds(atlas: Atlas, w: u32, h: u32) -> bool { w + PADDING <= atlas.width && h + PADDING <= atlas.height }
+
+/// Rows of an atlas let go of, `top..bottom`.
+@derive(Copy, Eq, Show)
+pub struct Rows { pub top: u32, pub bottom: u32 }
+
+/// Makes room for a picture `w` by `h` that found none: lets go of the shelves drawn least lately, never
+/// one drawn this frame, as few rows of them together (with the free rows below the last) as hold it.
+/// Returns the rows let go, whose pictures are gone; none when nothing can be let go that would hold it.
+pub fn Atlas.evict_for(mut atlas: Atlas, w: u32, h: u32) -> Option<Vec<Rows>> {
+    if !atlas.holds(w, h) { return .None }
+    let tall = h + PADDING
+    // Of the neighbouring shelves none of which was drawn this frame, tall enough together (the free
+    // rows below the last being one more, never drawn): those drawn least lately (by their latest), the
+    // shortest of those.
+    let shelves = atlas.shelves.clone()
+    let end = atlas.end()
+    if end < atlas.height { shelves.push(.{ y: end, height: atlas.height - end }) }
+    let best: Option<(u64, u32, u64, u64)> = .None
+    for first in 0..shelves.len() {
+        let height: u32 = 0
+        let latest: u64 = 0
+        for last in first..shelves.len() {
+            let s = shelves[last]
+            if s.used >= atlas.frame { break }
+            height += s.height
+            latest = std.num.max(latest, s.used)
+            if height < tall { continue }
+            if best is .Some(b) && (b.0 < latest || (b.0 == latest && b.1 <= height)) { break }
+            best = .Some((latest, height, first, last))
+            break
+        }
+    }
+    let (_, _, first, to) = best?
+    let last = std.num.min(to, atlas.shelves.len() - 1)
+    let gone: Vec<Rows> = []
+    let used: u32 = 0
+    for s in atlas.shelves[first..last + 1] {
+        if s.x > 0 { gone.push(.{ top: s.y, bottom: s.y + s.height }) }
+        used = std.num.max(used, s.x)
+    }
+    used = std.num.min(used, atlas.width)
+    // Their texels are cleared, as what was drawn there must not bleed into what comes next, and they
+    // become one empty shelf; at the bottom, free rows again.
+    let (top, bottom) = (atlas.shelves[first].y, atlas.shelves[last].y + atlas.shelves[last].height)
+    if used > 0 {
+        for y in top..bottom {
+            let start = (y * atlas.width * 4).to_u64()
+            std.slice.fill(mut atlas.pixels[start..start + (used * 4).to_u64()], 0)
+        }
+        atlas.changed(.{ y: top, w: used, h: bottom - top })
+    }
+    let kept: Vec<Shelf> = atlas.shelves[0..first].to_vec()
+    kept.push(.{ y: top, height: bottom - top })
+    for s in atlas.shelves[last + 1..] { kept.push(s) }
+    while !kept.is_empty() && kept[kept.len() - 1].x == 0 { let _ = kept.try_pop() }
+    atlas.shelves = kept
+    .Some(gone)
+}
+
+/// A slot's corners as shares of the atlas: left, top, right and bottom.
+pub fn Atlas.uv(atlas: Atlas, s: Slot) -> ig.math.Vec4 {
+    let (w, h) = (atlas.width.to_f32(), atlas.height.to_f32())
+    vec4(s.x.to_f32() / w, s.y.to_f32() / h, (s.x + s.w).to_f32() / w, (s.y + s.h).to_f32() / h)
+}

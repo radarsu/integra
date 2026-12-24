@@ -1,0 +1,253 @@
+/// A game as the engine sees it: a value every driver is handed, and what steps its worlds.
+namespace ig.kernel
+
+/// A game: what its features registered, put in order, and the functions a driver calls to run,
+/// replay and fork its worlds. `S` is its state ([[Columns]]), `C` what an actor asks for in a tick.
+///
+/// It is made once, by one function of the game ([[Rules.game]]), and handed to every driver. A live
+/// server, a replay, a fork and an agent editing a world between ticks all hold a [[World]] and call
+/// the same [[Game.step]]: there is nothing else to a running world than its state.
+///
+/// Every function must depend on nothing but its arguments and the game's data, which a server, its
+/// clients and a replay all have.
+pub struct Game<S, C> {
+    pub name: str
+    pub tick_hz: u32
+    pub play: Play<S, C>
+    pub rules: Rules<S, C>
+    /// What a tick does, in order.
+    pub steps: Vec<Step>
+    pub layout: Layout
+}
+
+/// What a game answers its drivers. What only some drivers ask (the places a server hosts, episodes to
+/// watch, summaries for agents) is in structs of their own beside it, so a driver takes just what it
+/// uses, and what drivers that draw a world ask is its presentation's: the rules carry none of it.
+pub struct Play<S, C> {
+    /// Build tick 0 from the game's definitions ([[Rules]]: read there, or [[World.fill]] what is to be read
+    /// from the world) and a seed. What the world then needs of them is put in for it.
+    pub init: fn(mut World<S>, World<S>, u64) -> ()
+    /// The command each actor last had applied: how a client extrapolates actors whose newer inputs it
+    /// has not received.
+    pub last_commands: fn(World<S>) -> Vec<ActorCommand<C>>
+    /// The command a stand-in for an actor gives on this world.
+    pub think: fn(World<S>, ActorId, mut Mind) -> C
+
+    /// How a client guesses an actor's command it has not received yet, from the last one it knows.
+    /// Continuing a movement is a good guess; repeating a one-off action (firing) is not: it would show
+    /// effects that then vanish. None: the last one again.
+    pub extrapolate: Option<fn(move C) -> C> = .None
+    /// What the server applies for an actor whose commands have stopped arriving for a while (a stalled
+    /// link, not a late command: those repeat the last one). A player cut off should come to rest, not
+    /// run on into whatever is ahead. None: the last one again.
+    pub stalled: Option<fn(move C) -> C> = .None
+    /// One command standing for two: the first, which a driver lets go of unapplied (a link that stalled
+    /// and recovered delivers a backlog, and the server keeps only the newest few), and the second, the
+    /// next one it applies. A press in the first must not be lost. None: the second as it is.
+    pub coalesce: Option<fn(move C, move C) -> C> = .None
+
+    /// Named starting worlds (levels, maps, scenarios) a driver may start from instead of `init`...
+    pub levels: Vec<str> = []
+    /// ...and what builds tick 0 of one from the game's definitions, its name and a seed.
+    pub init_level: Option<fn(mut World<S>, World<S>, move str, u64) -> ()> = .None
+
+    /// The entities a client playing an actor does not predict for itself, ascending, given the state it
+    /// was sent and the world it predicted: other actors' own bodies, which it only guesses at and draws
+    /// from the authoritative states. A state whose differences from the prediction all lie in their
+    /// rows is taken in without a replay, so a game names only what its own player's prediction does not
+    /// read back within the commands in flight. None: every difference replays.
+    pub extrapolated: Option<fn(World<S>, World<S>, ActorId) -> Vec<EntityId>> = .None
+    /// The entities whose state follows from an actor's commands (its body, what it threw, what it
+    /// holds), ascending, which a client in lite prediction compares to decide whether its prediction
+    /// stands; the rest of a predicted world is refreshed less often. None: every byte is compared.
+    pub scope: Option<fn(World<S>, ActorId) -> Vec<EntityId>> = .None
+    /// The entity an actor controls, for tools that follow it.
+    pub avatar: Option<fn(World<S>, ActorId) -> Option<EntityId>> = .None
+    /// Where that entity is, for measuring prediction corrections.
+    pub position: Option<fn(World<S>, ActorId) -> Option<ig.math.Vec3>> = .None
+    /// A number that changes whenever something the actor could not predict acts on it (being hit):
+    /// corrections that coincide with a change are not counted as mispredictions.
+    pub disturbance: Option<fn(World<S>, ActorId) -> u64> = .None
+    /// Whether a signal, the one at a place among those a world emitted (one the actor's client stepped, or
+    /// a state it was sent), is the actor's own: shown as soon as its client predicts it rather than when a
+    /// state carries it. The entities are the actor's `scope`. None: [[SignalKey.is_own]] of it.
+    pub owns_signal: Option<fn(World<S>, ActorId, Option<Vec<EntityId>>, Signals, u64) -> bool> = .None
+}
+
+/// Why a world cannot be started.
+@derive(Eq)
+pub enum BadStart {
+    /// The game has no such level.
+    NoLevel { game: str, level: str }
+    Snapshot { why: SnapshotError }
+}
+
+impl std.Show for BadStart {
+    fn show(b: BadStart, mut out: str) {
+        match b {
+            .NoLevel { game, level } => out.push("`$game` has no level `$level`"),
+            .Snapshot(why) => out.push(std.text.show(why)),
+        }
+    }
+}
+
+/// What a deterministic stand-in for an actor keeps between ticks. Bots drive load tests, fill empty
+/// seats and, most importantly, continue forks: after a world diverges from its recording, recorded
+/// human inputs no longer make sense, so forks switch actors over to them.
+@derive(Default, Eq, Show)
+pub struct Mind {
+    pub seed: u64 = 0
+    /// How many ticks behind the present of the world it thinks on it sees everyone else, as a player
+    /// behind a network link does, and says so in its commands where the game compensates for it. A
+    /// game that ignores it keeps seeing the present.
+    pub behind: u32 = 0
+    /// Whatever else the game wants remembered.
+    pub memory: Vec<u64> = []
+}
+
+/// The game its features' `rules` make: the systems in order, and what they hold a world to.
+///
+/// `name` is stable: written into run manifests and checked in the network handshake. The kernel never
+/// reads a clock; drivers use `tick_hz` to pace real time.
+pub fn Rules.game<S: Columns + std.Storable, C: std.Storable>(
+    move rules: Rules<S, C>, move name: str, tick_hz: u32, move play: Play<S, C>
+) -> Game<S, C> fails { Unordered } {
+    let layout = rules.layout()
+    rules.check_names(layout)?
+    rules_close_atlas(mut rules, layout)?
+    find_mirrored(mut rules.letters, layout)?
+    let steps = rules.steps()?
+    Game<S, C> { name, tick_hz, play, rules, steps, layout }
+}
+
+/// A game but for its functions: what is left to keep where no function may stay (`std.Storable`: between the events
+/// of a page), its data and all that was worked out as it was made. [[Rules.game_again]] makes the game of it again.
+pub struct Shelved<S> {
+    priv name: str
+    priv tick_hz: u32
+    priv atlas: World<S>
+    priv steps: Vec<Step>
+    priv layout: Layout
+    /// The columns looked up for what names definitions, and for each letter.
+    priv naming: Vec<u64>
+    priv mirrored: Vec<Vec<u64>>
+}
+
+/// Lays the game by.
+pub fn Game.shelve<S, C>(move game: Game<S, C>) -> Shelved<S> {
+    let naming = [n.column for n in game.rules.naming]
+    let mirrored = [l.columns.clone() for l in game.rules.letters]
+    Shelved<S> {
+        name: game.name, tick_hz: game.tick_hz, atlas: game.rules.atlas, steps: game.steps, layout: game.layout
+        naming, mirrored
+    }
+}
+
+/// The game `shelved` was, of the same functions: `rules` with all that was registered (but no data: the game has it)
+/// and `play`, as [[Rules.game]] had them. It works nothing out, so it may be made for each frame.
+pub fn Rules.game_again<S: Columns + std.Storable, C: std.Storable>(
+    move rules: Rules<S, C>, move shelved: Shelved<S>, move play: Play<S, C>
+) -> Game<S, C> {
+    assert rules.naming.len() == shelved.naming.len() && rules.letters.len() == shelved.mirrored.len()
+    for i in 0..shelved.naming.len() { rules.naming[i].column = shelved.naming[i] }
+    for i in 0..shelved.mirrored.len() { rules.letters[i].columns = shelved.mirrored[i].clone() }
+    rules.atlas = shelved.atlas
+    Game<S, C> { name: shelved.name, tick_hz: shelved.tick_hz, play, rules, steps: shelved.steps, layout: shelved.layout }
+}
+
+/// How an actor's commands are guessed on from `command`.
+pub fn Game.extrapolated_command<S, C: Copy>(game: Game<S, C>, move command: C) -> C {
+    match game.play.extrapolate { .Some(guess) => guess(command), .None => command }
+}
+
+/// What is applied for an actor cut off after `command`.
+pub fn Game.stalled_command<S, C: Copy>(game: Game<S, C>, move command: C) -> C {
+    match game.play.stalled { .Some(rest) => rest(command), .None => command }
+}
+
+/// `dropped` and `kept` as one command.
+pub fn Game.coalesced_command<S, C: Copy>(game: Game<S, C>, move dropped: C, move kept: C) -> C {
+    match game.play.coalesce { .Some(fold) => fold(dropped, kept), .None => kept }
+}
+
+/// Whether signal `i` of `signals`, emitted in `w`, is `actor`'s own, whose scope is `scope` ([[Play.scope]]).
+pub fn Game.owns_signal<S, C: Copy>(
+    game: Game<S, C>, w: World<S>, actor: ActorId, scope: Option<Vec<EntityId>>, signals: Signals, i: u64
+) -> bool requires i < signals.len() {
+    match game.play.owns_signal {
+        .Some(owns) => owns(w, actor, scope, signals, i),
+        .None => signals.key(i).is_own(scope),
+    }
+}
+
+/// An empty world of the game's, playing by the settings of its data, its `init` not run: to restore a
+/// snapshot into, or to build a world in by hand.
+pub fn Game.empty<S: Columns + std.Storable, C: std.Storable>(game: Game<S, C>) -> World<S> {
+    let w: World<S> = World.new(game.layout)
+    world_settle_by(mut w, game.rules.atlas)
+    w
+}
+
+/// Tick 0 of a new world: of the level called `level`, or of the game's `init` where none is named.
+pub fn Game.start<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, level: Option<str>, seed: u64
+) -> World<S> fails { BadStart } {
+    let w = game.empty()
+    match level {
+        .None => {
+            let init = game.play.init
+            init(mut w, game.rules.atlas, seed)
+        },
+        .Some(level) => {
+            let known = game.play.levels.contains(level)
+            let .Some(build) = game.play.init_level.filter({ _ => known }) else {
+                fail BadStart.NoLevel { game: game.name.clone(), level: level.clone() }
+            }
+            build(mut w, game.rules.atlas, level.clone(), seed)
+        },
+    }
+    assert w.tick == 0
+    w.settle()
+    let _ = game.fill_definitions(mut w) { _ => }
+    w
+}
+
+/// The world a snapshot was taken of, from there on, the content it names taken from `from`.
+pub fn Game.resume<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, snapshot: [u8], from: Nodes = Nodes.new()
+) -> World<S> fails { BadStart } {
+    let w = game.empty()
+    let read: Result<(), SnapshotError> = try w.restore(snapshot, from)
+    if read is .Err(why) { fail BadStart.Snapshot { why: why.clone() } }
+    w
+}
+
+/// Advance `w` by one tick: the input's ops, then every system. It starts with no signals and ends holding
+/// what the tick emitted, with every column in order. What became of each op ([[Game.apply]]).
+pub fn Game.step<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, mut w: World<S>, input: TickInput<C>
+) -> Vec<Result<str, BadUse>> {
+    game.step_watched(mut w, input) { _, _ => }
+}
+
+/// [[Game.step]], `after` shown the world as the ops left it (`None`), then as each system that ran did,
+/// with its place in `game.steps`. It computes exactly what the unwatched step does.
+pub fn Game.step_watched<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, mut w: World<S>, input: TickInput<C>, after: (Option<u64>, World<S>) -> ()
+) -> Vec<Result<str, BadUse>> {
+    assert input.tick == w.tick
+    w.signals.begin(w.tick)
+    let answers = game.apply(mut w, input.ops)
+    after(.None, w)
+    game.rules.run(game.steps, mut w, input, after)
+    answers
+}
+
+/// [[Game.step]], saying what each part cost by `clock` ([[StepCosts]]).
+pub fn Game.step_metered<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, mut w: World<S>, input: TickInput<C>, mut costs: StepCosts, clock: () -> u64
+) -> Vec<Result<str, BadUse>> {
+    costs.begin(clock())
+    let asked = input.ops.len() > 0
+    game.step_watched(mut w, input) { ran, _ => if ran is .Some(_) || asked { costs.ran(ran, clock()) } }
+}

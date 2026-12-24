@@ -1,0 +1,946 @@
+/// Animation graphs: data-driven state machines over typed parameters, in layers, whose states
+/// play key poses, sequences of them, blends, or a game's own procedural nodes, and whose
+/// transitions are inertialized ([[Inertia]]) rather than crossfaded.
+///
+/// A game turns what its rules replicate into a graph's [[Params]] each frame (one small function
+/// per body family) and steps the graph ([[Graph.step]]); which state each layer is in, and when
+/// it changed, is the graph's to say, from data:
+///
+/// ```json
+/// { "params": { "defeated": "bool", "struck": "trigger", "speed": "float",
+///               "action": { "enum": ["none", "smash", "stagger"] }, "phase": { "enum": ["windup", "active", "recover"] } },
+///   "layers": [ {
+///     "states": [
+///       { "name": "down", "when": { "defeated": true }, "node": { "pose": "collapse" } },
+///       { "name": "reel", "when": { "action": "stagger" }, "restart": "struck", "node": { "node": "reel" } },
+///       { "name": "smash.windup", "when": { "action": "smash", "phase": "windup" },
+///         "node": { "sequence": [ { "at": 0, "pose": "stance" }, { "at": 0.5, "pose": "raised", "ease": "smooth" } ], "by": "progress" } },
+///       { "name": "move", "when": {}, "node": { "blend": { "by": "speed", "points": [ [0, { "pose": "stance" }], [4, { "node": "gallop" }] ] } } } ],
+///     "transitions": [ { "from": "rush.active", "to": "crash", "when": { "action": "toppled" } } ],
+///     "blends": [ { "to": "down", "seconds": 0.85 }, { "from": "rest", "seconds": 0.45 }, { "to": "*.active", "seconds": 0.04 } ],
+///     "blend": 0.22 } ] }
+/// ```
+///
+/// - **Params** are `bool`, `float`, `int`, `trigger` (true for the one step it is set in) or an
+///   `enum` of names (an `int` data may compare by name).
+/// - **Entering a state.** Each step, a layer first takes the first of its `transitions` whose
+///   `from` names the state it is in and whose `when` holds; else stays while its state's `hold`
+///   holds; else enters the first state, in order, whose `when` holds (`{}` always holds: the
+///   default, last). A state without `when` is entered only by a transition. Entering the state it
+///   is in already does nothing, unless its `restart` trigger fired: then it starts over.
+/// - **Conditions** map params to a value (equal), or to `{"gt": x}`, `{"lt": x}`, `{"ge": x}`,
+///   `{"le": x}`, `{"in": [...]}` or `{"not": v}`, or several of these at once; all must hold.
+/// - **Blends.** A change of state is inertialized over the first of the layer's `blends` whose
+///   `from` and `to` (names, with `*` matching any run of characters, or lists of them; either
+///   left out matches anything) match, else over its `blend`; a transition may say its own.
+/// - **Nodes**: `{"pose": name}` (one of the graph's key poses, [[KeyPose]]), `{"sequence": keys, "by":
+///   "progress" | "time" | param}` (poses at moments, eased between: `linear` or `smooth`), `{"blend":
+///   {"by": param, "points": [[value, node], ...]}}` (a blend space over one param), `{"node":
+///   name}` (the game's own, [[Nodes.node]]), `{"pass": true}` (an upper layer leaving what is
+///   under it).
+/// - **Layers** after the first lay their nodes over what is under them, but only on what their
+///   `mask` names: chains and limbs by name, the root, lying.
+/// - **Curves** are named scalars the states drive besides the posture (how bright a glow burns,
+///   how far a light is pushed towards another colour), read with [[Graph.sample]]: the graph's
+///   `curves` names each with the value it rests at, and a layer's `curves` rules say what its
+///   states make of them. A rule holds in the `states` it names (patterns; left out: any) while
+///   its `when` holds, and gives each curve it names a value: a number, or
+///   `{"keys": [[x, value], ...], "by": "progress" | "time" | param, "ease": ...}` (clamped past
+///   its ends), either times `1 + Σ waves` on the caller's clock (`{"amp", "hz", "phase"}`, the
+///   phase in turns; `"half": true` keeps only its upper half): a flicker, a pulse. A curve takes
+///   the value of the first rule that holds and names it, upper layers before lower; else it rests.
+///
+/// ```json
+/// { "curves": { "eye": 1.0 },
+///   "layers": [ { "curves": [
+///     { "when": { "defeated": true }, "values": { "eye": 0.1 } },
+///     { "states": "*.windup", "values": { "eye": { "keys": [[0, 1], [1, 3]], "ease": "smooth", "waves": [{ "amp": 0.1, "hz": 4 }] } } } ],
+///     "states": [ ... ] } ] }
+/// ```
+///
+/// Stepping, evaluating and sampling allocate nothing.
+namespace ig.model.anim
+
+/// Which of a posture's channels a layer lays over the layers under it: the root, chain bones (by
+/// their turns' places), limbs, and lying.
+@derive(Copy, Eq, Show)
+pub struct Channels { pub root: bool, pub turns: u64, pub limbs: u64, pub lie: bool }
+
+pub const Channels.ALL: Channels = Channels { root: true, turns: 0xffff_ffff_ffff_ffff, limbs: 0xffff_ffff_ffff_ffff, lie: true }
+
+/// A graph as data (see the top of this file).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GraphSpec {
+    pub params: Named<ParamSpec> = Named { names: [], items: [] }
+    pub layers: Vec<LayerSpec>
+    /// The key poses its nodes play.
+    pub poses: Named<KeyPose> = Named { names: [], items: [] }
+    /// The curves its layers drive, each with the value it rests at where no rule gives one.
+    pub curves: Named<f32> = Named { names: [], items: [] }
+}
+
+/// What a param is: a kind by name, or `{"enum": [...]}`.
+@derive(Eq, Show)
+pub struct ParamSpec { pub kind: ParamKind, pub values: Vec<str> = [] }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ParamKind { Bool, Float, Int, Trigger }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LayerSpec {
+    pub name: str = ""
+    pub mask: Option<MaskSpec> = .None
+    pub states: Vec<StateSpec>
+    pub transitions: Vec<TransitionSpec> = []
+    pub blends: Vec<BlendSpec> = []
+    /// Seconds a change of state blends over when no `blends` entry matches.
+    pub blend: f32 = 0.2
+    /// What its states make of the graph's curves.
+    pub curves: Vec<CurveRuleSpec> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MaskSpec {
+    pub chains: Vec<str> = []
+    pub limbs: Vec<str> = []
+    pub root: bool = false
+    pub lie: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StateSpec {
+    pub name: str
+    pub when: Option<Named<CondSpec>> = .None
+    pub hold: Option<Named<CondSpec>> = .None
+    /// A trigger that starts it over when it is entered again.
+    pub restart: Option<str> = .None
+    /// Seconds it blends over when started over.
+    pub restart_blend: Option<f32> = .None
+    pub node: NodeSpec
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TransitionSpec {
+    pub from: Names
+    pub to: str
+    pub when: Named<CondSpec> = Named { names: [], items: [] }
+    pub blend: Option<f32> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BlendSpec {
+    pub from: Option<Names> = .None
+    pub to: Option<Names> = .None
+    pub seconds: f32
+}
+
+/// Name patterns (`*` matches any run of characters), any of which may match: one, or a list.
+@derive(Eq, Show)
+pub struct Names { pub patterns: Vec<str> }
+
+/// What a param is compared to: a value it equals, or tests.
+@derive(Eq, Show)
+pub enum CondSpec { Is(ValueSpec), Op(OpSpec) }
+
+@derive(Eq, Show)
+pub enum ValueSpec { Bool(bool), Number(f32), Name(str) }
+
+/// Tests of a param, all of which must hold.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OpSpec {
+    pub gt: Option<f32> = .None
+    pub lt: Option<f32> = .None
+    pub ge: Option<f32> = .None
+    pub le: Option<f32> = .None
+    @std.Json(rename: "in")
+    pub among: Option<Vec<ValueSpec>> = .None
+    pub not: Option<ValueSpec> = .None
+}
+
+@derive(Eq, Show)
+pub enum NodeSpec {
+    Pose(str)
+    Sequence { keys: Vec<KeySpec>, by: str }
+    Blend(BlendNodeSpec)
+    Node(str)
+    Pass
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct KeySpec { pub at: f32, pub pose: str, pub ease: Ease = .Linear }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Ease { Linear, Smooth }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BlendNodeSpec { pub by: str, pub points: Vec<BlendPointSpec> }
+
+/// `[value, node]`.
+@derive(Eq, Show)
+pub struct BlendPointSpec { pub at: f32, pub node: NodeSpec }
+
+/// A layer's rule for the graph's curves: the states it holds in (none named: any) and while
+/// what holds, and the value it gives each curve it names.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CurveRuleSpec {
+    pub states: Option<Names> = .None
+    pub when: Named<CondSpec> = Named { names: [], items: [] }
+    pub values: Named<ShapeSpec>
+}
+
+/// A curve's value under a rule: a number (`value`, or on its own) or keys eased between by the state's
+/// progress, its seconds or a param, either times `1 + Σ waves`.
+@derive(Eq, Show)
+pub struct ShapeSpec {
+    pub value: Option<f32> = .None
+    /// `[x, value]`, x rising.
+    pub keys: Vec<ig.math.Vec2> = []
+    pub by: str = "progress"
+    pub ease: Ease = .Linear
+    pub waves: Vec<WaveSpec> = []
+}
+
+/// A sine on the caller's clock: `amp · sin(2π (hz · t + phase))`, only its upper half if `half`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WaveSpec { pub amp: f32, pub hz: f32, pub phase: f32 = 0.0, pub half: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ParamFile {
+    @std.Json(rename: "enum")
+    values: Vec<str>
+}
+
+impl std.Json for ParamSpec {
+    fn to_json(p: ParamSpec, mut out: [u8], mut at: u64) {
+        if p.values.len() == 0 {
+            std.Json.to_json(p.kind, mut out, mut at)
+        } else {
+            std.Json.to_json(ParamFile { values: p.values.clone() }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ParamSpec fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ParamSpec fails { std.json.Bad } {
+        if first_byte(bytes, at) == '{' {
+            let file: ParamFile = std.Json.from_json_at(bytes, mut at, depth)?
+            return ParamSpec { kind: .Int, values: move file.values }
+        }
+        ParamSpec { kind: std.Json.from_json_at(bytes, mut at, depth)?, values: [] }
+    }
+    fn absent() -> ParamSpec fails { std.json.Bad } { fail missing("a param's kind") }
+}
+
+impl std.Json for Names {
+    fn to_json(n: Names, mut out: [u8], mut at: u64) {
+        if n.patterns.len() == 1 {
+            std.json.put_str(mut out, mut at, n.patterns[0])
+        } else {
+            std.Json.to_json(n.patterns, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Names fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Names fails { std.json.Bad } {
+        if first_byte(bytes, at) == '[' { return Names { patterns: std.Json.from_json_at(bytes, mut at, depth)? } }
+        let one: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Names { patterns: [one] }
+    }
+    fn absent() -> Names fails { std.json.Bad } { fail missing("a name or a list of names") }
+}
+
+impl std.Json for ValueSpec {
+    fn to_json(v: ValueSpec, mut out: [u8], mut at: u64) {
+        match v {
+            .Bool(b) => std.Json.to_json(b, mut out, mut at),
+            .Number(x) => std.Json.to_json(x, mut out, mut at),
+            .Name(n) => std.json.put_str(mut out, mut at, n),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ValueSpec fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ValueSpec fails { std.json.Bad } {
+        match first_byte(bytes, at) {
+            '"' => .Name(std.Json.from_json_at(bytes, mut at, depth)?),
+            't' | 'f' => .Bool(std.Json.from_json_at(bytes, mut at, depth)?),
+            _ => .Number(std.Json.from_json_at(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> ValueSpec fails { std.json.Bad } { fail missing("true, false, a number or a name") }
+}
+
+impl std.Json for CondSpec {
+    fn to_json(c: CondSpec, mut out: [u8], mut at: u64) {
+        match c { .Is(v) => std.Json.to_json(v, mut out, mut at), .Op(op) => std.Json.to_json(op, mut out, mut at) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CondSpec fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CondSpec fails { std.json.Bad } {
+        if first_byte(bytes, at) == '{' { return .Op(std.Json.from_json_at(bytes, mut at, depth)?) }
+        .Is(std.Json.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> CondSpec fails { std.json.Bad } { fail missing("a value or a test") }
+}
+
+/// A node as written: one of these, `by` only with a sequence.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NodeFile {
+    pose: Option<str> = .None
+    sequence: Option<Vec<KeySpec>> = .None
+    by: Option<str> = .None
+    blend: Option<BlendNodeSpec> = .None
+    node: Option<str> = .None
+    pass: Option<bool> = .None
+}
+
+impl std.Json for NodeSpec {
+    fn to_json(n: NodeSpec, mut out: [u8], mut at: u64) {
+        match n {
+            .Pose(pose) => { std.json.put(mut out, mut at, "{\"pose\":"); std.json.put_str(mut out, mut at, pose) },
+            .Sequence { keys, by } => {
+                std.json.put(mut out, mut at, "{\"sequence\":")
+                std.Json.to_json(keys, mut out, mut at)
+                std.json.put(mut out, mut at, ",\"by\":")
+                std.json.put_str(mut out, mut at, by)
+            },
+            .Blend(blend) => { std.json.put(mut out, mut at, "{\"blend\":"); std.Json.to_json(blend, mut out, mut at) },
+            .Node(node) => { std.json.put(mut out, mut at, "{\"node\":"); std.json.put_str(mut out, mut at, node) },
+            .Pass => std.json.put(mut out, mut at, "{\"pass\":true"),
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NodeSpec fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> NodeSpec fails { std.json.Bad } {
+        let file: NodeFile = std.Json.from_json_at(bytes, mut at, depth)?
+        if file.pose is .Some(pose) { return .Pose(pose.clone()) }
+        if file.sequence is .Some(keys) { return .Sequence { keys: keys.clone(), by: file.by.clone() ?? "progress" } }
+        if file.blend is .Some(blend) { return .Blend(blend.clone()) }
+        if file.node is .Some(node) { return .Node(node.clone()) }
+        if file.pass is .Some(_) { return .Pass }
+        fail missing("a `pose`, `sequence`, `blend`, `node` or `pass`")
+    }
+    fn absent() -> NodeSpec fails { std.json.Bad } { fail missing("a node") }
+}
+
+/// Passes `c` at `at`, where a value's own punctuation is due.
+priv fn pass_byte(bytes: [u8], mut at: u64, c: u8, expected: str) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if first_byte(bytes, at) != c {
+        fail std.json.Bad { at, field: .None, expected: expected.clone(), found: .Missing }
+    }
+    at += 1
+}
+
+impl std.Json for BlendPointSpec {
+    fn to_json(p: BlendPointSpec, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(p.at, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(p.node, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BlendPointSpec fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BlendPointSpec fails { std.json.Bad } {
+        pass_byte(bytes, mut at, '[', "`[value, node]`")?
+        let value: f32 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+        pass_byte(bytes, mut at, ',', "`,` and the node")?
+        let node: NodeSpec = std.Json.from_json_at(bytes, mut at, depth + 1)?
+        pass_byte(bytes, mut at, ']', "`]` after the node")?
+        BlendPointSpec { at: value, node: move node }
+    }
+    fn absent() -> BlendPointSpec fails { std.json.Bad } { fail missing("`[value, node]`") }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShapeFile {
+    value: Option<f32> = .None
+    keys: Vec<ig.math.Vec2> = []
+    by: str = "progress"
+    ease: Ease = .Linear
+    waves: Vec<WaveSpec> = []
+}
+
+impl std.Json for ShapeSpec {
+    fn to_json(s: ShapeSpec, mut out: [u8], mut at: u64) {
+        if s.value is .Some(v) && s.waves.len() == 0 && s.keys.len() == 0 {
+            std.Json.to_json(v, mut out, mut at)
+        } else {
+            let file = ShapeFile { value: s.value, keys: s.keys.clone(), by: s.by.clone(), ease: s.ease, waves: s.waves.clone() }
+            std.Json.to_json(file, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ShapeSpec fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ShapeSpec fails { std.json.Bad } {
+        if first_byte(bytes, at) != '{' { return ShapeSpec { value: .Some(std.Json.from_json_at(bytes, mut at, depth)?) } }
+        let f: ShapeFile = std.Json.from_json_at(bytes, mut at, depth)?
+        ShapeSpec { value: f.value, keys: move f.keys, by: move f.by, ease: f.ease, waves: move f.waves }
+    }
+    fn absent() -> ShapeSpec fails { std.json.Bad } { fail missing("a number, or a curve's `keys`") }
+}
+
+priv fn Names.matches(n: Names, name: str) -> bool { n.patterns.any({ p => glob(p, name) }) }
+
+/// Whether `name` matches `pattern`, `*` matching any run of characters.
+pub fn glob(pattern: str, name: str) -> bool { glob_from(pattern, 0, name, 0) }
+
+/// Whether `name` from `n` on matches `pattern` from `p` on.
+priv fn glob_from(pattern: [u8], p: u64, name: [u8], n: u64) -> bool {
+    let p = p
+    let n = n
+    while p < pattern.len() {
+        if pattern[p] == '*' {
+            while n <= name.len() {
+                if glob_from(pattern, p + 1, name, n) { return true }
+                n += 1
+            }
+            return false
+        }
+        if n >= name.len() || name[n] != pattern[p] { return false }
+        p += 1
+        n += 1
+    }
+    n == name.len()
+}
+
+/// A graph's params as a figure has them this step, by their places ([[Graph.param]]).
+@derive(Eq, Show, Default)
+pub struct Params { values: Vec<f32> = [], triggers: Vec<bool> = [] }
+
+@inline pub fn Params.set(mut p: Params, id: u64, value: f32) { p.values[id] = value }
+@inline pub fn Params.set_bool(mut p: Params, id: u64, value: bool) { p.values[id] = if value { 1.0 } else { 0.0 } }
+
+/// Fires trigger `id`: it holds for the next step only.
+@inline pub fn Params.trigger(mut p: Params, id: u64) { p.triggers[id] = true }
+@inline pub fn Params.get(p: Params, id: u64) -> f32 { p.values[id] }
+
+@derive(Eq, Show)
+priv struct Cond { param: u64, check: Check }
+
+@derive(Eq, Show)
+priv enum Check { Eq(f32), Ne(f32), Gt(f32), Lt(f32), Ge(f32), Le(f32), In(Vec<f32>), Fired(bool) }
+
+priv fn Params.all_hold(p: Params, conds: [Cond]) -> bool {
+    for c in conds {
+        let v = p.values[c.param]
+        let holds = match c.check {
+            .Eq(x) => v == x,
+            .Ne(x) => v != x,
+            .Gt(x) => v > x,
+            .Lt(x) => v < x,
+            .Ge(x) => v >= x,
+            .Le(x) => v <= x,
+            .In(xs) => xs.any({ x => x == v }),
+            .Fired(want) => p.triggers[c.param] == want,
+        }
+        if !holds { return false }
+    }
+    true
+}
+
+/// What a node plays, compiled.
+@derive(Eq, Show)
+pub enum Node {
+    /// Its place in [[Graph.poses]].
+    Pose(u64)
+    Sequence { keys: Vec<PoseKey>, by: By }
+    Blend { by: u64, points: Vec<BlendPoint> }
+    /// The game's own, by its place in [[Graph.nodes]].
+    Custom(u64)
+    Pass
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoseKey { pub at: f32, pub pose: u64, pub ease: Ease }
+
+@derive(Eq, Show)
+pub struct BlendPoint { pub at: f32, pub node: Node }
+
+/// What a sequence runs by: seconds in the state, or a param (`progress`, 0 to 1, unless it says another).
+@derive(Copy, Eq, Show)
+pub enum By { Time, Param(u64) }
+
+@inline
+priv fn By.of(b: By, since: f32, params: Params) -> f32 {
+    match b { .Time => since, .Param(p) => params.values[p] }
+}
+
+/// A curve's value under a rule, compiled (see [[ShapeSpec]]).
+@derive(Eq, Show)
+pub struct Curve { keys: Vec<ig.math.Vec2>, by: By, ease: Ease, waves: Vec<Wave> }
+
+@derive(Copy, Eq, Show)
+priv struct Wave {
+    amp: f32
+    /// Radians a second, and radians.
+    rate: f32
+    phase: f32
+    half: bool
+}
+
+/// Its value `since` seconds into its state under `params`, at `clock` seconds.
+pub fn Curve.at(c: Curve, since: f32, params: Params, clock: f32) -> f32 {
+    let x = c.by.of(since, params)
+    let last = c.keys.len() - 1
+    let i: u64 = 0
+    while i <= last && c.keys[i].x <= x { i += 1 }
+    let base = if i == 0 {
+        c.keys[0].y
+    } else if i > last {
+        c.keys[last].y
+    } else {
+        let a = c.keys[i - 1]
+        let b = c.keys[i]
+        a.y + (b.y - a.y) * c.ease.at(((x - a.x) / (b.x - a.x).max(1e-6)).clamp(0.0, 1.0))
+    }
+    if c.waves.len() == 0 { return base }
+    let wobble: f32 = 0.0
+    for w in c.waves {
+        let s = ig.math.sin(clock * w.rate + w.phase)
+        wobble += w.amp * (if w.half { s.max(0.0) } else { s })
+    }
+    base * (1.0 + wobble)
+}
+
+@inline
+priv fn Ease.at(e: Ease, t: f32) -> f32 { match e { .Linear => t, .Smooth => t * t * (3.0 - 2.0 * t) } }
+
+/// A layer's curve rule, compiled: per state of its layer whether it holds there, what else must
+/// hold, and its curves' values.
+@derive(Eq, Show)
+priv struct CurveRule { states: Vec<bool>, when: Vec<Cond>, curves: Vec<u64>, values: Vec<Curve> }
+
+@derive(Eq, Show)
+pub struct State {
+    pub name: str
+    when: Option<Vec<Cond>>
+    hold: Option<Vec<Cond>>
+    restart: Option<u64>
+    restart_blend: Option<f32>
+    pub node: Node
+}
+
+/// Per state of its layer whether it leaves there, where it goes, when, and over how long.
+@derive(Eq, Show)
+priv struct Transition { from: Vec<bool>, to: u64, when: Vec<Cond>, blend: Option<f32> }
+
+@derive(Eq, Show)
+pub struct Layer {
+    pub name: str
+    pub states: Vec<State>
+    transitions: Vec<Transition>
+    /// Per (from, to), the seconds a change blends over.
+    blends: Vec<f32>
+    /// What it lays over the layers under it, and the skeleton's bones that moves (a chain's, a
+    /// limb's, and every bone hanging from them): what a change of its state blends.
+    pub channels: Channels
+    pub bones: Vec<bool>
+    curves: Vec<CurveRule>
+}
+
+/// A graph compiled against a rig (see the top of this file). Params, curves and poses are numbered by
+/// their places in name order.
+@derive(Eq)
+pub struct Graph {
+    params: Named<ParamSpec>
+    pub layers: Vec<Layer>
+    pub poses: Named<Posture>
+    /// The game's nodes it names: [[Nodes.node]] is asked for them by place.
+    pub nodes: Vec<str>
+    /// Its curves, each with the value it rests at.
+    pub curves: Named<f32>
+}
+
+/// A figure's place in a graph: each layer's state, since when, and what changed this step.
+@derive(Eq, Show, Default)
+pub struct Machine { pub layers: Vec<LayerState> = [] }
+
+@derive(Copy, Eq, Show, Default)
+pub struct LayerState {
+    pub state: u64 = 0
+    /// Seconds in it.
+    pub since: f32 = 0.0
+    /// Changed into it this step (or started over).
+    pub changed: Option<Change> = .None
+    started: bool = false
+}
+
+/// A change of state: from which (none: it has just begun), and over how many seconds it blends.
+@derive(Copy, Eq, Show)
+pub struct Change { pub from: Option<u64>, pub seconds: f32 }
+
+/// What evaluating a graph asks of the game: its own nodes.
+pub trait Nodes {
+    /// Node `index` of [[Graph.nodes]] for a figure `since` seconds in its state, into `out`
+    /// (which holds the layers' posture under it so far).
+    fn node(mut n: Self, index: u64, since: f32, params: Params, poses: Named<Posture>, mut out: Posture)
+}
+
+pub fn Graph.parse(json: str, rig: Rig) -> Graph fails { std.json.Bad, Error } {
+    let spec: GraphSpec = std.json.decode(json)?
+    Graph.compile(spec, rig)?
+}
+
+/// `spec` compiled for `rig`: an unknown param, state, pose, chain or limb is an error.
+pub fn Graph.compile(spec: GraphSpec, rig: Rig) -> Graph fails { Error } {
+    if spec.layers.len() == 0 { fail Error { why: "a graph has at least one layer" } }
+    let g = Graph {
+        params: spec.params.clone(), layers: [], poses: resolve_poses(spec.poses, rig)?, nodes: [], curves: spec.curves.clone(),
+    }
+    for l in 0..spec.layers.len() {
+        let layer = try { g.compile_layer(spec.layers[l], rig)? } catch { e => {
+            fail Error { why: "layer $l (${spec.layers[l].name}): ${e.why}" }
+        } }
+        g.layers.push(move layer)
+    }
+    g
+}
+
+priv fn Graph.compile_layer(mut g: Graph, layer: LayerSpec, rig: Rig) -> Layer fails { Error } {
+    let states: Vec<State> = []
+    for s in layer.states {
+        let node = try { g.compile_node(s.node)? } catch { e => { fail Error { why: "state `${s.name}`: ${e.why}" } } }
+        states.push(State {
+            name: s.name.clone(),
+            when: match s.when { .Some(c) => .Some(g.conditions(c)?), .None => .None },
+            hold: match s.hold { .Some(c) => .Some(g.conditions(c)?), .None => .None },
+            restart: match s.restart { .Some(t) => .Some(g.known_param(t)?), .None => .None },
+            restart_blend: s.restart_blend,
+            node: move node,
+        })
+    }
+    let transitions: Vec<Transition> = []
+    for t in layer.transitions {
+        let .Some(to) = states.find_index({ s => s.name == t.to }) else { fail Error { why: "no state `${t.to}`" } }
+        let from: Vec<bool> = [t.from.matches(s.name) for s in states]
+        transitions.push(Transition { from: move from, to, when: g.conditions(t.when)?, blend: t.blend })
+    }
+    let blends: Vec<f32> = []
+    for a in states {
+        for b in states {
+            let found = layer.blends.find_index({ bl => is_matched(bl.from, a.name) && is_matched(bl.to, b.name) })
+            blends.push(match found { .Some(i) => layer.blends[i].seconds, .None => layer.blend })
+        }
+    }
+    let channels = match layer.mask { .None => Channels.ALL, .Some(mask) => mask.channels(rig)? }
+    let curves: Vec<CurveRule> = []
+    for rule in layer.curves { curves.push(g.curve_rule(rule, states)?) }
+    Layer {
+        name: layer.name.clone(), states: move states, transitions: move transitions, blends: move blends,
+        channels, bones: moved(rig, channels), curves: move curves,
+    }
+}
+
+/// Whether `names`, if any are given, match `name`.
+priv fn is_matched(names: Option<Names>, name: str) -> bool { match names { .Some(n) => n.matches(name), .None => true } }
+
+priv fn MaskSpec.channels(m: MaskSpec, rig: Rig) -> Channels fails { Error } {
+    let c = Channels { root: m.root, turns: 0, limbs: 0, lie: m.lie }
+    for name in m.chains {
+        let .Some(chain) = rig.chain(name) else { fail Error { why: "no chain `$name`" } }
+        for k in 0..rig.chains[chain].bones.len() { c.turns |= 1 << (rig.chains[chain].first + k) }
+    }
+    for name in m.limbs {
+        let .Some(limb) = rig.limb(name) else { fail Error { why: "no limb `$name`" } }
+        c.limbs |= 1 << limb
+    }
+    c
+}
+
+priv fn Graph.known_param(g: Graph, name: str) -> u64 fails { Error } {
+    g.param(name) ?? { fail Error { why: "no param `$name`" } }
+}
+
+priv fn Graph.known_pose(g: Graph, name: str) -> u64 fails { Error } {
+    g.poses.find(name) ?? { fail Error { why: "no pose `$name`" } }
+}
+
+/// What a sequence or a curve runs by, by name.
+priv fn Graph.runs_by(g: Graph, name: str) -> By fails { Error } {
+    if name == "time" { .Time } else { .Param(g.known_param(name)?) }
+}
+
+priv fn Graph.number(g: Graph, param: u64, v: ValueSpec) -> f32 fails { Error } {
+    match v {
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Number(x) => x,
+        .Name(n) => g.value(param, n) ?? { fail Error { why: "param `${g.params.names[param]}` has no value `$n`" } },
+    }
+}
+
+priv fn Graph.conditions(g: Graph, conds: Named<CondSpec>) -> Vec<Cond> fails { Error } {
+    let out: Vec<Cond> = []
+    for i in 0..conds.len() {
+        let name = conds.names[i]
+        let param = g.known_param(name)?
+        if g.params.items[param].kind == .Trigger {
+            let .Is(.Bool(want)) = conds.items[i] else { fail Error { why: "trigger `$name`: true or false" } }
+            out.push(Cond { param, check: .Fired(want) })
+            continue
+        }
+        match conds.items[i] {
+            .Is(v) => out.push(Cond { param, check: .Eq(g.number(param, v)?) }),
+            .Op(op) => {
+                let first = out.len()
+                if op.gt is .Some(x) { out.push(Cond { param, check: .Gt(x) }) }
+                if op.lt is .Some(x) { out.push(Cond { param, check: .Lt(x) }) }
+                if op.ge is .Some(x) { out.push(Cond { param, check: .Ge(x) }) }
+                if op.le is .Some(x) { out.push(Cond { param, check: .Le(x) }) }
+                if op.among is .Some(values) {
+                    let xs: Vec<f32> = []
+                    for v in values { xs.push(g.number(param, v)?) }
+                    out.push(Cond { param, check: .In(move xs) })
+                }
+                if op.not is .Some(v) { out.push(Cond { param, check: .Ne(g.number(param, v)?) }) }
+                if out.len() == first { fail Error { why: "param `$name`: an empty test" } }
+            },
+        }
+    }
+    out
+}
+
+priv fn Graph.compile_node(mut g: Graph, spec: NodeSpec) -> Node fails { Error } {
+    match spec {
+        .Pose(pose) => .Pose(g.known_pose(pose)?),
+        .Sequence { keys, by } => {
+            if keys.len() == 0 { fail Error { why: "an empty sequence" } }
+            let out: Vec<PoseKey> = []
+            for k in keys {
+                if out.len() > 0 && k.at < out[out.len() - 1].at { fail Error { why: "a sequence's keys go back in time" } }
+                out.push(PoseKey { at: k.at, pose: g.known_pose(k.pose)?, ease: k.ease })
+            }
+            .Sequence { keys: move out, by: g.runs_by(by)? }
+        },
+        .Blend(blend) => {
+            let by = g.known_param(blend.by)?
+            let points: Vec<BlendPoint> = []
+            for p in blend.points {
+                if points.len() > 0 && p.at <= points[points.len() - 1].at { fail Error { why: "a blend's points rise" } }
+                points.push(BlendPoint { at: p.at, node: g.compile_node(p.node)? })
+            }
+            if points.len() == 0 { fail Error { why: "a blend has points" } }
+            .Blend { by, points: move points }
+        },
+        .Node(node) => {
+            if g.nodes.find_index({ n => n == node }) is .Some(i) { return .Custom(i) }
+            g.nodes.push(node.clone())
+            .Custom(g.nodes.len() - 1)
+        },
+        .Pass => .Pass,
+    }
+}
+
+priv fn Graph.curve_rule(g: Graph, rule: CurveRuleSpec, states: [State]) -> CurveRule fails { Error } {
+    let held: Vec<bool> = [is_matched(rule.states, s.name) for s in states]
+    if !held.any({ h => h }) { fail Error { why: "a curve rule for ${std.json.encode(rule.states)} holds in no state" } }
+    let curves: Vec<u64> = []
+    let values: Vec<Curve> = []
+    for i in 0..rule.values.len() {
+        let name = rule.values.names[i]
+        let .Some(id) = g.curve(name) else { fail Error { why: "no curve `$name`" } }
+        curves.push(id)
+        values.push(try { g.shape(rule.values.items[i])? } catch { e => { fail Error { why: "curve `$name`: ${e.why}" } } })
+    }
+    CurveRule { states: move held, when: g.conditions(rule.when)?, curves: move curves, values: move values }
+}
+
+priv fn Graph.shape(g: Graph, s: ShapeSpec) -> Curve fails { Error } {
+    let keys = s.keys.clone()
+    let by: By = .Time
+    if s.value is .Some(value) {
+        if keys.len() > 0 { fail Error { why: "one of a `value` and `keys`" } }
+        keys.push(ig.math.vec2(0.0, value))
+    } else {
+        if keys.len() == 0 { fail Error { why: "one of a `value` and `keys`" } }
+        for i in 1..keys.len() { if keys[i].x < keys[i - 1].x { fail Error { why: "its keys go back" } } }
+        by = g.runs_by(s.by)?
+    }
+    let waves: Vec<Wave> = [
+        Wave { amp: w.amp, rate: std.f32.TAU * w.hz, phase: std.f32.TAU * w.phase, half: w.half } for w in s.waves
+    ]
+    Curve { keys: move keys, by, ease: s.ease, waves: move waves }
+}
+
+/// Curve `name`'s place, if the graph has it.
+pub fn Graph.curve(g: Graph, name: str) -> Option<u64> { g.curves.find(name) }
+
+/// Curve `curve`'s value for `machine` under `params`, at `clock` seconds (what its waves
+/// run on): the first rule that holds and names it, upper layers before lower; else its
+/// resting value.
+pub fn Graph.sample(g: Graph, machine: Machine, params: Params, curve: u64, clock: f32) -> f32 {
+    let l = g.layers.len()
+    while l > 0 {
+        l -= 1
+        let state = machine.layers[l]
+        for rule in g.layers[l].curves {
+            let .Some(v) = rule.curves.find_index({ id => id == curve }) else { continue }
+            if rule.states[state.state] && params.all_hold(rule.when) { return rule.values[v].at(state.since, params, clock) }
+        }
+    }
+    g.curves.items[curve]
+}
+
+/// Param `name`'s place in the graph's [[Params]], if it has it.
+pub fn Graph.param(g: Graph, name: str) -> Option<u64> { g.params.find(name) }
+
+/// Enum param `param`'s value named `name`.
+pub fn Graph.value(g: Graph, param: u64, name: str) -> Option<f32> {
+    if param >= g.params.len() { return .None }
+    match g.params.items[param].values.find_index({ v => v == name }) { .Some(i) => .Some(i.to_f32()), .None => .None }
+}
+
+/// Fresh params for this graph (all 0).
+pub fn Graph.params(g: Graph) -> Params {
+    Params { values: Vec.filled(g.params.len(), 0.0), triggers: Vec.filled(g.params.len(), false) }
+}
+
+pub fn Graph.machine(g: Graph) -> Machine { Machine { layers: Vec.filled(g.layers.len(), LayerState {}) } }
+
+/// The name of the state layer `layer` is in, for a person to read.
+pub fn Graph.state_name(g: Graph, machine: Machine, layer: u64) -> str {
+    g.layers[layer].states[machine.layers[layer].state].name.clone()
+}
+
+/// State `name`'s place in its layer ([[LayerState.state]]), if it has it.
+pub fn Layer.find(layer: Layer, name: str) -> Option<u64> { layer.states.find_index({ s => s.name == name }) }
+
+/// Moves `machine` on by `dt` seconds under `params` (see the top of this file): each layer's
+/// `changed` says whether it changed state this step. Triggers are spent.
+pub fn Graph.step(g: Graph, mut machine: Machine, mut params: Params, dt: f32) {
+    for l in 0..g.layers.len() { machine.layers[l] = g.layers[l].next(machine.layers[l], params, dt) }
+    for i in 0..params.triggers.len() { params.triggers[i] = false }
+}
+
+/// What `now` becomes `dt` on.
+priv fn Layer.next(layer: Layer, now: LayerState, params: Params, dt: f32) -> LayerState {
+    let current = now.state
+    if !now.started {
+        let first = layer.enterable(params) ?? 0
+        return LayerState { state: first, changed: .Some(Change { from: .None, seconds: 0.0 }), started: true }
+    }
+    let next = current
+    let blend: Option<f32> = .None
+    if layer.transitions.find_index({ t => t.from[current] && params.all_hold(t.when) }) is .Some(t) {
+        next = layer.transitions[t].to
+        blend = layer.transitions[t].blend
+    } else {
+        let is_held = match layer.states[current].hold { .Some(h) => params.all_hold(h), .None => false }
+        if !is_held { next = layer.enterable(params) ?? current }
+    }
+    let is_restarted = match layer.states[current].restart { .Some(t) => params.triggers[t], .None => false }
+    if next == current {
+        if !is_restarted { return LayerState { since: now.since + dt, changed: .None, ..now } }
+        blend = layer.states[current].restart_blend
+    }
+    let seconds = blend ?? layer.blends[current * layer.states.len() + next]
+    LayerState { state: next, changed: .Some(Change { from: .Some(current), seconds }), started: true }
+}
+
+/// The first state whose `when` holds.
+priv fn Layer.enterable(layer: Layer, params: Params) -> Option<u64> {
+    layer.states.find_index({ s => match s.when { .Some(w) => params.all_hold(w), .None => false } })
+}
+
+/// Every layer's node for `machine` into `out`, the game's own from `nodes`.
+pub fn Graph.evaluate<N: Nodes>(g: Graph, machine: Machine, params: Params, mut nodes: N, mut out: Posture) {
+    for l in 0..g.layers.len() { g.lay_over(g.layers[l], l == 0, machine.layers[l], params, mut nodes, mut out) }
+}
+
+/// `layer`'s node into `out`: as it is from the `lowest`, over what is under it from the rest.
+priv fn Graph.lay_over<N: Nodes>(
+    g: Graph, layer: Layer, is_lowest: bool, now: LayerState, params: Params, mut nodes: N, mut out: Posture,
+) {
+    if layer.states[now.state].node is .Pass { return }
+    if is_lowest || layer.channels == Channels.ALL {
+        g.play(layer.states[now.state].node, now.since, params, mut nodes, mut out)
+    } else {
+        let over = out
+        g.play(layer.states[now.state].node, now.since, params, mut nodes, mut over)
+        layer.channels.lay(over, mut out)
+    }
+}
+
+priv fn Graph.play<N: Nodes>(g: Graph, node: Node, since: f32, params: Params, mut nodes: N, mut out: Posture) {
+    match node {
+        .Pose(i) => out = g.poses.items[i],
+        .Sequence { keys, by } => {
+            let x = by.of(since, params)
+            let i: u64 = 0
+            while i < keys.len() && keys[i].at <= x { i += 1 }
+            if i == 0 || i == keys.len() {
+                out = g.poses.items[keys[if i == 0 { 0u64 } else { i - 1 }].pose]
+            } else {
+                let a = keys[i - 1]
+                let b = keys[i]
+                let t = ((x - a.at) / (b.at - a.at).max(1e-6)).clamp(0.0, 1.0)
+                out = g.poses.items[a.pose].blend(g.poses.items[b.pose], b.ease.at(t))
+            }
+        },
+        .Blend { by, points } => {
+            let x = params.values[by]
+            let i: u64 = 0
+            while i < points.len() && points[i].at <= x { i += 1 }
+            if i == 0 || i == points.len() {
+                g.play(points[if i == 0 { 0u64 } else { i - 1 }].node, since, params, mut nodes, mut out)
+            } else {
+                let t = (x - points[i - 1].at) / (points[i].at - points[i - 1].at)
+                let b = out
+                g.play(points[i - 1].node, since, params, mut nodes, mut out)
+                g.play(points[i].node, since, params, mut nodes, mut b)
+                out = out.blend(b, t)
+            }
+        },
+        .Custom(i) => nodes.node(i, since, params, g.poses, mut out),
+        .Pass => {},
+    }
+}
+
+/// The bones of `rig` that `channels` move: every chain bone and limb bone (girdle, bones, end,
+/// digits) it names, every bone hanging from them, and everything for the root or lying.
+pub fn moved(rig: Rig, channels: Channels) -> Vec<bool> {
+    let n = rig.rest.len()
+    if channels.root || channels.lie { return Vec.filled(n, true) }
+    let out: Vec<bool> = Vec.filled(n, false)
+    for chain in rig.chains {
+        for k in 0..chain.bones.len() {
+            if (channels.turns >> (chain.first + k)) & 1 == 1 && chain.bones[k] is .Some(b) { out[b] = true }
+        }
+    }
+    let l: u64 = 0
+    for limb in rig.limbs {
+        let is_moved = (channels.limbs >> l) & 1 == 1
+        l += 1
+        if !is_moved { continue }
+        if limb.girdle is .Some(b) { out[b] = true }
+        for b in limb.bones { out[b] = true }
+        out[limb.end] = true
+        if limb.digits is .Some(b) { out[b] = true }
+    }
+    // Parents come before their children.
+    for i in 0..n {
+        if rig.parents[i] is .Some(p) && out[p] { out[i] = true }
+    }
+    out
+}
+
+/// `over`'s channels laid onto `out`.
+pub fn Channels.lay(c: Channels, over: Posture, mut out: Posture) {
+    if c.root { out.root = over.root }
+    for i in 0..out.used_turns { if (c.turns >> i) & 1 == 1 { out.turns[i] = over.turns[i] } }
+    for i in 0..out.used_reaches { if (c.limbs >> i) & 1 == 1 { out.reaches[i] = over.reaches[i] } }
+    if c.lie {
+        out.over = over.over
+        out.settle = over.settle
+        out.lie = over.lie
+    }
+}

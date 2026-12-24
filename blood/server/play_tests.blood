@@ -1,0 +1,475 @@
+/// A server by itself and those who play on it, over sockets: what it serves over HTTP and to whom, signing in without
+/// playing, places kept from one start to the next, and WebTransport on a link that loses packets.
+namespace ig.server
+
+priv const ALONE: str = "--addr=127.0.0.1:0"
+
+/// Runs a server with `args` and has `play` with it: what went wrong, or nothing.
+priv fn beside(args: Vec<str>, play: Visit) -> str needs { ServerHost, std.os.Libc, http.HostLookup } fails { cli.Usage } {
+    let server = Running.new(args)?
+    defer server.release()
+    scope {
+        let serving = fork { server.run() }
+        let went = try {
+            play_as(server, play)?
+            ""
+        } catch { Stuck { what } => what, why => "$why" }
+        server.stop()
+        std.tasks.Task.join_ok(move serving)
+        went
+    }
+}
+
+@derive(Copy)
+priv enum Visit { Pages, SigningIn, Crowding, Rough, Founding, Returning, Lossy, NoneOffered, BothWays }
+
+/// Kim, let in to the place she founded.
+priv struct Kim { character: u64, token: str }
+
+priv fn play_as(server: Running, play: Visit) needs { DiallerHost, std.os.Libc, http.HostLookup } fails { std.sys.IoError, Stuck } {
+    // It is up before its first world is.
+    let _ = server.world(ig.toy.SQUARE, { _ => true })?
+    match play {
+        .Pages => read_pages(server)?,
+        .SigningIn => sign_in_first(server)?,
+        .Crowding => turned_away(server)?,
+        .Rough => play_rough(server)?,
+        .Founding | .Returning => {},
+        .Lossy => play_lossy(server)?,
+        .NoneOffered => play_without(server)?,
+        .BothWays => come_both_ways(server)?,
+    }
+}
+
+// ---- what it answers over HTTP ----
+
+priv fn read_pages(server: Running) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let port = server.port()?
+    must(server.get("/data/main.idata")?.0 == 200, "the data it plays by")?
+    must(server.get("/data/nothing.idata")?.0 == 404, "no data nobody has")?
+    let (status, page) = server.get("/")?
+    must(status == 200 && page.contains("the toy's page"), "the page ($status: $page)")?
+    must(server.get("/../control.db")?.0 != 200, "nothing outside the page's folder")?
+    must(server.get("/nothing.js")?.0 == 404, "no file that is not there")?
+    // A long file comes in pieces, whole or the part asked for.
+    let song = long_song()
+    let (status, sung) = asked_raw(port, "GET /song.txt HTTP/1.0")?
+    must(status == 200 && sung == song, "all ${song.len()} bytes of a long file, not ${sung.len()} ($status)")?
+    let (status, sung) = server.get("/song.txt")?
+    must(status == 200 && (unchunked(sung) ?? "") == song, "a long file in chunks ($status)")?
+    let (status, sung) = asked_raw(port, "GET /song.txt HTTP/1.0\r\nRange: bytes=1000-900999")?
+    must(status == 206 && sung == song[1000..901_000], "the part of it that was asked for ($status)")?
+    let (status, sung) = asked_raw(port, "HEAD /song.txt HTTP/1.1\r\nConnection: close")?
+    must(status == 200 && sung == "", "only to be told about it ($status)")?
+    must(asked_raw(port, "DELETE / HTTP/1.1\r\nConnection: close")?.0 == 405, "no other method")?
+    // One that could be a WebSocket, but asks for none.
+    must(server.get("/ws")?.0 >= 400, "no page at the socket's address")?
+    // More than anybody has to say to sign in.
+    let long = std.text.repeat("x", MAX_SESSION_BYTES + 1)
+    must(server.post("/session", long)?.0 == 413, "no body as long as that")?
+    // A client that plays by other data is told to reload.
+    let stale = Dialler.dial(port)?
+    defer stale.close()
+    stale.hello(Greeting { auth: enter("kim"), play: new_one("Kim"), data: .Some(1) })?
+    must(stale.next()? is .Some(.Refused { kind: .Incompatible, reason }) && reason.contains("reload"), "to be told to reload")?
+}
+
+/// A megabyte in which every line is another.
+priv fn long_song() -> str {
+    let out = ""
+    for i in 0u64..80_000 { out.push("line $i of it\n") }
+    out
+}
+
+/// What was said in the chunks of `text`, which ends with an empty one.
+priv fn unchunked(text: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let .Ok(line) = (try std.text.split_once(text[at..], "\r\n")) else { return .None }
+        let size: Option<u64> = try std.num.parse_u64_radix(line.before, 16)
+        let .Some(size) = size else { return .None }
+        if size == 0 { return .Some(out) }
+        let from = at + line.before.len() + 2
+        out.push(text[from..from + size])
+        at = from + size + 2
+    }
+}
+
+test "a server serves its page and data, and nothing else, and refuses who plays by other data" {
+    provide { Living } {
+        let dir = emptied("pages")?
+        defer cleared(dir)
+        std.sys.Fs.make_dir_all("$dir/www")?
+        std.sys.Fs.write("$dir/www/index.html", std.bytes.of_str("the toy's page"))?
+        std.sys.Fs.write("$dir/www/song.txt", std.bytes.of_str(long_song()))?
+        std.sys.Fs.write("$dir/control.db", std.bytes.of_str("nobody's business"))?
+        assert beside([ALONE, "--ephemeral", "--no-record", "--state-hz=10", "--www=$dir/www", "--no-webtransport"], .Pages)? == ""
+    }
+}
+
+// ---- IPv6 ----
+
+/// Both ways to one door: whoever comes over IPv4 is the IPv4 address it is, so an operator on this machine is one
+/// either way, and each address has its own connections.
+priv fn come_both_ways(server: Running) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let port = server.port()?
+    for at in [OVER_IPV4, OVER_IPV6] {
+        must(asked_raw(port, "GET /api/status HTTP/1.1\r\nConnection: close", "", at)?.0 == 200, "an operator over $at let in")?
+    }
+    let kim = Dialler.dial(port, .None, OVER_IPV6)?
+    defer kim.close()
+    kim.hello(Greeting { auth: enter("kim"), play: new_one("Kim"), partition: .Some(ig.toy.SQUARE) })?
+    let _ = kim.welcome()?
+    kim.state()?
+    // WebTransport is at the same address.
+    let wes = dial_offered(server, OVER_IPV6)?
+    defer wes.close()
+    wes.hello(Greeting { auth: enter("wes"), play: new_one("Wes"), partition: .Some(ig.toy.SQUARE) })?
+    let _ = wes.welcome()?
+    // The address has as many as it may: another over IPv6 is refused, one over IPv4 is not.
+    let another = Dialler.dial(port, .None, OVER_IPV6)?
+    defer another.close()
+    while another.over is .None { another.hear(100 * MS)? }
+    must(another.over is .Some(.Refused { status: 429 }), "a third connection over IPv6 refused")?
+    let ann = Dialler.dial(port)?
+    defer ann.close()
+    ann.hello(Greeting { auth: enter("ann"), play: new_one("Ann"), partition: .Some(ig.toy.SQUARE) })?
+    let _ = ann.welcome()?
+    ann.state()?
+}
+
+test "a server at an IPv6 address is reached over IPv6, and over IPv4 where the system lets it" {
+    provide { Living } {
+        assert beside([
+            "--addr=[::]:0", "--ephemeral", "--no-record", "--state-hz=10", "--www=toy/data", "--max-connections-per-ip=2",
+        ], .BothWays)? == ""
+    }
+}
+
+// ---- signing in without playing ----
+
+/// Signs in over HTTP by `auth` (JSON): the status, the account, its token and how many characters it has.
+priv fn signed_in(server: Running, auth: str) -> (u16, str, str, u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let (status, said) = server.post("/session", auth)?
+    let answer = std.json.Value.parse(said) catch { _ => fail Stuck { what: "JSON from /session ($status: $said)" } }
+    (status, text_in(answer, "account"), text_in(answer, "token"), number_at(answer, "characters"))
+}
+
+priv fn sign_in_first(server: Running) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let entering = "{\"Enter\":{\"name\":\"newcomer\",\"password\":\"a good password\"}}"
+    let (status, account, token, characters) = signed_in(server, entering)?
+    must(status == 200 && characters == 0 && token != "", "a new account ($status)")?
+    // The token is good for the same account, over HTTP and for playing.
+    let again = signed_in(server, "{\"Token\":\"$token\"}")?
+    must(again.0 == 200 && again.1 == account, "the same account by its token")?
+    let player = Dialler.dial(server.port()?)?
+    defer player.close()
+    player.hello(Greeting { auth: .Token(token), play: new_one("Newcomer"), partition: .Some(ig.toy.SQUARE) })?
+    must(player.welcome()?.0 == ig.toy.SQUARE, "a player by that token")?
+    must(signed_in(server, "{\"Enter\":{\"name\":\"newcomer\",\"password\":\"wrong password\"}}")?.0 == 401, "a wrong password refused")?
+    must(signed_in(server, "{\"Token\":\"expired\"}")?.0 == 401, "a token nobody has refused")?
+    must(signed_in(server, "{\"Enter\":{\"name\":\"!\",\"password\":\"a good password\"}}")?.0 == 400, "a bad name refused")?
+    let head = answered(server.port()?, "POST /session HTTP/1.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 19", "{\"Token\":\"expired\"}")?
+    must(head.contains("Cache-Control: no-store"), "an answer nobody keeps ($head)")?
+}
+
+test "a page signs in before it plays, and what it gets lets it in" {
+    provide { Living } {
+        assert beside([ALONE, "--ephemeral", "--no-record", "--state-hz=10", "--www=toy/data", "--no-webtransport"], .SigningIn)? == ""
+    }
+}
+
+// ---- too many ----
+
+priv fn turned_away(server: Running) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let port = server.port()?
+    let first = Dialler.dial(port)?
+    defer first.close()
+    first.hello(Greeting { auth: enter("ann"), play: new_one("Ann"), partition: .Some(ig.toy.SQUARE) })?
+    let _ = first.welcome()?
+    first.state()?
+    // As many connections as its address may have: another is refused before it is anything, and so is signing in.
+    let second = Dialler.dial(port)?
+    defer second.close()
+    while second.over is .None { second.hear(100 * MS)? }
+    must(second.over is .Some(.Refused { status: 429 }), "a second connection refused")?
+    must(server.post("/session", "{\"Token\":\"expired\"}")?.0 == 429, "signing in refused too")?
+    // The page, and who plays already, go on.
+    must(server.get("/data/main.idata")?.0 == 200, "the data all the same")?
+    first.state()?
+}
+
+test "an address has so many connections, and who plays does not notice who may not" {
+    provide { Living } {
+        assert beside([
+            ALONE, "--ephemeral", "--no-record", "--state-hz=10", "--www=toy/data", "--no-webtransport", "--max-connections-per-ip=1",
+        ], .Crowding)? == ""
+    }
+}
+
+// ---- those who break the rules ----
+
+/// Says `bytes`, whatever they are, `times` over, as long as it is heard.
+priv fn Dialler.blurt(mut c: Dialler, bytes: [u8], times: u64 = 1) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    while !c.is_open && c.over is .None { c.hear(100 * MS)? }
+    for _ in 0..times {
+        if c.over is .Some(_) || !(c.net.send(c.id, bytes) is .Taken) { return }
+        c.net.flush()
+        c.hear(0)?
+    }
+}
+
+/// Hears on until the server lets it go: after how long, and what it was told last, if anything.
+priv fn Dialler.end(mut c: Dialler, patience: u64) -> (u64, str) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let from = std.sys.Clock.now()
+    let last = ""
+    loop {
+        while c.heard.pop_front() is .Some(message) {
+            if message is .Refused { kind, reason } { last = "${named(kind)}: $reason" }
+        }
+        let took = std.sys.Clock.now() - from
+        if c.over is .Some(_) { return (took, last) }
+        if took > patience { fail Stuck { what: "to be let go" } }
+        c.hear(100 * MS)?
+    }
+}
+
+priv fn play_rough(server: Running) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let port = server.port()?
+    let decent = Dialler.dial(port)?
+    defer decent.close()
+    decent.hello(Greeting { auth: enter("ann"), play: new_one("Ann"), partition: .Some(ig.toy.SQUARE) })?
+    let _ = decent.welcome()?
+    let silent = Dialler.dial(port)?
+    defer silent.close()
+    silent.blurt([], 0)?
+    // Not a hello, one longer than any, and then what makes no sense from who is let in already.
+    let rude = Dialler.dial(port)?
+    defer rude.close()
+    rude.blurt([255, 1, 2, 3])?
+    let (_, why) = rude.end(HANDSHAKE)?
+    must(why == "Misbehaved: expected Hello", "a hello asked for ($why)")?
+    let long = Dialler.dial(port)?
+    defer long.close()
+    long.blurt(Vec.filled(ig.protocol.MAX_HELLO_MESSAGE + 1, 7u8))?
+    let _ = long.end(HANDSHAKE)?
+    let odd = Dialler.dial(port)?
+    defer odd.close()
+    odd.hello(Greeting { auth: enter("bob"), play: new_one("Bob"), partition: .Some(ig.toy.SQUARE) })?
+    let _ = odd.welcome()?
+    odd.blurt([255, 1, 2, 3], 1000)?
+    let (_, why) = odd.end(HANDSHAKE)?
+    must(why.contains("Misbehaved"), "nonsense not listened to for ever ($why)")?
+    // Who says nothing at all has as long as a hello takes, and no longer.
+    let (took, _) = silent.end(HANDSHAKE * 3)?
+    must(took <= HANDSHAKE * 2, "a silent one let go in time ($took ns)")?
+    decent.state()?
+    must(decent.over is .None, "who plays by the rules to go on")?
+}
+
+test "who breaks the rules is told so and let go, and who keeps them does not notice" {
+    provide { Living } {
+        assert beside([ALONE, "--ephemeral", "--no-record", "--state-hz=10", "--www=toy/data", "--no-webtransport"], .Rough)? == ""
+    }
+}
+
+// ---- from one start to the next ----
+
+priv fn found_dojo(server: Running) -> Kim needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let _ = server.world(ig.toy.SQUARE, { _ => true })?
+    let kim = Dialler.dial(server.port()?)?
+    defer kim.close()
+    kim.hello(Greeting { auth: enter("kim"), play: new_one("Kim"), found: .Some("dojo") })?
+    let (place, character, token) = kim.welcome()?
+    must(place == "dojo", "the place she founded, not `$place`")?
+    kim.state()?
+    Kim { character, token }
+}
+
+priv fn come_back(server: Running, was: Kim) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let _ = server.world("dojo", { _ => true })?
+    let kim = Dialler.dial(server.port()?)?
+    defer kim.close()
+    kim.hello(Greeting { auth: .Token(was.token.clone()), play: .Character(was.character) })?
+    let (place, character, _) = kim.welcome()?
+    must(place == "dojo" && character == was.character, "her place again, not `$place`")?
+}
+
+/// Every save under `dir` says another schema wrote it: how many there are.
+priv fn with_another_schema(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for epoch in std.sys.Fs.list(dir)? {
+        let path = "$dir/${epoch.name}/meta.json"
+        if !std.sys.Fs.exists(path)? { continue }
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        let .Ok(at) = (try std.text.split_once(text, "\"schema\"")) else { continue }
+        let .Ok(value) = (try std.text.split_once(at.after, "\"")) else { continue }
+        std.sys.Fs.write(path, std.bytes.of_str("${at.before}\"schema\"${value.before}\"ffffffffffffffff${value.after[16..]}"))?
+        n += 1
+    }
+    n
+}
+
+/// Nobody and nothing is left of the game Kim played in: her token is no more and her name is free. What she signs in
+/// with from then on, which is good (`since`) from one start to the next.
+priv fn start_anew(server: Running, was: Kim, since: Option<str>) -> str
+    needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let _ = server.world(ig.toy.SQUARE, { _ => true })?
+    must(signed_in(server, "{\"Token\":\"${was.token}\"}")?.0 == 401, "a token of the game before refused")?
+    if since is .Some(token) {
+        must(signed_in(server, "{\"Token\":\"$token\"}")?.0 == 200, "the new game to go on")?
+        return token.clone()
+    }
+    let (status, _, token, characters) = signed_in(server, "{\"Enter\":{\"name\":\"kim\",\"password\":\"another password\"}}")?
+    must(status == 200 && characters == 0, "a new account of that name ($status)")?
+    token
+}
+
+test "a server alone keeps the places it was told to found, and who lives there, from one start to the next" {
+    provide { Living } {
+        let dir = emptied("standalone")?
+        defer cleared(dir)
+        let args: Vec<str> = [
+            ALONE, "--worlds=$dir/worlds", "--control-db=$dir/control.db", "--www=$dir/www", "--no-record", "--state-hz=10",
+            "--no-webtransport",
+        ]
+        let first = Running.new(args)?
+        defer first.release()
+        let kim: Option<Kim> = .None
+        let went = scope {
+            let serving = fork { first.run() }
+            let went = try {
+                kim = .Some(found_dojo(first)?)
+                ""
+            } catch { Stuck { what } => what, why => "$why" }
+            first.stop()
+            std.tasks.Task.join_ok(move serving)
+            went
+        }
+        assert went == ""
+        let second = Running.new(args)?
+        defer second.release()
+        let went = scope {
+            let serving = fork { second.run() }
+            let went = try {
+                if kim is .Some(kim) { come_back(second, kim)? }
+                ""
+            } catch { Stuck { what } => what, why => "$why" }
+            second.stop()
+            std.tasks.Task.join_ok(move serving)
+            went
+        }
+        assert went == ""
+        // A build with another schema finds the worlds before it loads one: the whole game starts over, once.
+        let changed = with_another_schema("$dir/worlds/dojo")?
+        assert changed > 0
+        let since: Option<str> = .None
+        for _ in 0..2 {
+            let third = Running.new(args)?
+            defer third.release()
+            let went = scope {
+                let serving = fork { third.run() }
+                let went = try {
+                    if kim is .Some(kim) { since = .Some(start_anew(third, kim, since)?) }
+                    ""
+                } catch { Stuck { what } => what, why => "$why" }
+                third.stop()
+                std.tasks.Task.join_ok(move serving)
+                went
+            }
+            assert went == ""
+            assert !std.sys.Fs.exists("$dir/worlds/dojo")?
+        }
+    }
+}
+
+// ---- WebTransport ----
+
+priv const PRESSES: u32 = 30
+
+/// Someone who dials the server over WebTransport where and as it says.
+priv fn dial_offered(server: Running, at: std.sys.IpAddr = OVER_IPV4) -> Dialler
+    needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let offer = server.json("/webtransport")?
+    let hashes: Vec<str> = []
+    for one in list_in(offer, "hashes") { if one.as_str() is .Some(hash) { hashes.push("$hash") } }
+    must(hashes.len() > 0, "the certificates to trust")?
+    Dialler.dial(number_at(offer, "port").to_u16(), .Some(.Hashes { sha256: hashes }), at)?
+}
+
+/// Someone plays over WebTransport on a link that loses packets: every state decodes (it is against one acknowledged),
+/// states come on their own, and every command counts though datagrams were lost.
+priv fn play_lossy(server: Running) needs { DiallerHost, std.os.Libc } fails { std.sys.IoError, Stuck } {
+    let wes = dial_offered(server)?
+    defer wes.close()
+    wes.hello(Greeting { auth: enter("wes"), play: new_one("Wes"), found: .Some("dojo") })?
+    must(wes.welcome()?.0 == "dojo", "a welcome")?
+
+    let inbound: ig.protocol.Inbound = std.Default.default()
+    let nodes = ig.kernel.Nodes.new()
+    let commands: Vec<ig.kernel.Sent<ig.toy.Press>> = []
+    let (states, on_their_own, acked) = (0u64, 0u64, 0u32)
+    let start = std.sys.Clock.now()
+    let next = start
+    let is_any = false
+    // A command a tick for three seconds, and as many more as carry the last of those again.
+    while std.sys.Clock.now() < start + 6 * SECOND && !(acked >= PRESSES && states > 30) {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            next += 100 * MS
+            if commands.len() < (PRESSES + ig.protocol.INPUT_REDUNDANCY.to_u32()).to_u64() {
+                let buttons = if commands.len() % 5 == 0 { ig.toy.PRESS } else { 0 }
+                commands.push(ig.kernel.Sent<ig.toy.Press> { command: ig.toy.Press { buttons } })
+                let ack: Option<u64> = if is_any { inbound.newest() } else { .None }
+                let _ = wes.net.send_newest(wes.id, ig.protocol.inputs_datagram(0, commands.len().to_u32(), commands, ack))
+            }
+        }
+        wes.net.wait(mut wes.events, 5 * MS)?
+        for event in wes.events.list {
+            let (bytes, alone) = match event {
+                .Message { bytes, .. } => (bytes, false),
+                .Datagram { bytes, .. } => (bytes, true),
+                .Over { why, .. } => fail Stuck { what: "a connection that lasts ($why)" },
+                _ => continue,
+            }
+            match inbound.take(wes.events.view(bytes), mut nodes) {
+                .Message(.State(state)) => {
+                    is_any = true
+                    states += 1
+                    if alone { on_their_own += 1 }
+                    acked = std.num.max(acked, state.ack)
+                    let taken: ig.protocol.ClientMsg<ig.toy.Press> = .Ack { state: inbound.newest() ?? 0 }
+                    let _ = wes.net.send_newest(wes.id, ig.protocol.encode(taken))
+                },
+                .Failed { error, .. } => fail Stuck { what: "states against what it has ($error)" },
+                _ => {},
+            }
+        }
+    }
+    must(states > 20, "more than $states states")?
+    must(on_their_own > states / 2, "states that travel on their own, more than $on_their_own of $states")?
+    must(acked >= PRESSES, "every command to count, not $acked")?
+}
+
+priv fn play_without(server: Running) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    must(server.get("/webtransport")?.0 == 404, "no WebTransport to be offered")?
+    let kim = Dialler.dial(server.port()?)?
+    defer kim.close()
+    kim.hello(Greeting { auth: enter("kim"), play: new_one("Kim"), found: .Some("dojo") })?
+    must(kim.welcome()?.0 == "dojo", "a welcome")?
+    kim.state()?
+}
+
+test "WebTransport plays through lost packets, and is not offered when it is off" {
+    provide { Living } {
+        let lossy: Vec<str> = [
+            ALONE, "--ephemeral", "--no-record", "--state-hz=10", "--www=toy/data", "--sim-latency-ms=10", "--sim-jitter-ms=10",
+            "--sim-loss-percent=10",
+        ]
+        assert beside(lossy, .Lossy)? == ""
+        let without: Vec<str> = [arg.clone() for arg in lossy]
+        without.push("--no-webtransport")
+        assert beside(without, .NoneOffered)? == ""
+    }
+}

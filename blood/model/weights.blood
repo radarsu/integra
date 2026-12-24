@@ -1,0 +1,236 @@
+/// Refining an imported body's skin weights around its big joints, at bake, so it bends like a body
+/// rather than like a hinge of boxes.
+///
+/// Sculpted bodies come with weights painted for some rig (MakeHuman's for ours): good on the whole,
+/// but their bands between bones are narrow and uneven, and they give the top of the shoulder (the
+/// acromion, part of the shoulder blade) to the upper arm, so it swings out with the arm and the
+/// shoulder turns boxy when the arm comes down. Per joint of the humanoid rig (bones by their humanoid
+/// names; others are left alone) [[refine]]:
+///
+/// 1. **Re-bands** the share between the joint's bone and the bones above it near the joint: towards a
+///    smooth ramp along the bone's axis, centred a little past the joint, so skin above the joint stays
+///    with the parent and what bends is spread over a band about as wide as the limb is thick.
+/// 2. **Smooths** the weights over the surface (welded across UV seams), most near the joint and not at
+///    all far from it, so the band has no ridges or kinks.
+///
+/// It is deterministic and runs on the morphed mesh, so every body shape gets bands that fit it.
+namespace ig.model
+
+/// What refining does to one joint.
+priv struct JointRule {
+    /// The joint's bone, and the bone that continues the chain (the limb's axis runs towards it),
+    /// without their sides.
+    bone: str
+    next: str
+    /// The band's half width and where its centre sits along the axis, as shares of the limb's length.
+    half_width: f32
+    centre: f32
+    /// How strongly the ramp replaces the painted weights (0..1).
+    rebind: f32
+    /// How far (metres) and how many rounds smoothing reaches.
+    reach: f32
+    rounds: u32
+    /// Re-band only the side of the joint facing up, not all round it.
+    top_only: bool
+}
+
+priv fn joint_rules() -> [JointRule; 6] {
+    [
+        JointRule {
+            bone: "upper_arm", next: "forearm", half_width: 0.3, centre: 0.15, rebind: 1.0,
+            reach: 0.15, rounds: 30, top_only: true,
+        },
+        JointRule {
+            bone: "forearm", next: "hand", half_width: 0.2, centre: 0.0, rebind: 0.5,
+            reach: 0.07, rounds: 12, top_only: false,
+        },
+        JointRule {
+            bone: "hand", next: "fingers", half_width: 0.35, centre: 0.0, rebind: 0.0,
+            reach: 0.04, rounds: 6, top_only: false,
+        },
+        JointRule {
+            bone: "thigh", next: "shin", half_width: 0.17, centre: 0.03, rebind: 0.0,
+            reach: 0.14, rounds: 30, top_only: false,
+        },
+        JointRule {
+            bone: "shin", next: "foot", half_width: 0.14, centre: 0.0, rebind: 0.5,
+            reach: 0.08, rounds: 12, top_only: false,
+        },
+        JointRule {
+            bone: "foot", next: "toe", half_width: 0.3, centre: 0.0, rebind: 0.0,
+            reach: 0.05, rounds: 6, top_only: false,
+        },
+    ]
+}
+
+/// The bones whose weights refinement never changes (the face's), by name.
+priv fn fixed_bone(name: str) -> bool { name == "jaw" || name.starts_with("eye") || name == "head" }
+
+/// A surface with its seams welded: vertices at the same place are one point of it.
+priv struct Weld {
+    /// Each vertex's point; points are numbered as they first appear.
+    point: Vec<u64>
+    /// Each point's first vertex, and its neighbours along the triangles.
+    first: Vec<u64>
+    neighbours: Vec<Vec<u64>>
+}
+
+/// `positions` welded, neighbours joined along the edges of `triangles` whose ends both `keep`.
+priv fn weld(positions: [ig.math.Vec3], triangles: [ig.math.Triangle], keep: u64 -> bool) -> Weld {
+    let point: Vec<u64> = Vec.with_capacity(positions.len())
+    let first: Vec<u64> = []
+    let owner = ig.math.welded(positions)
+    for i in 0..owner.len() {
+        let from = owner[i].to_u64()
+        if from == i {
+            point.push(first.len())
+            first.push(i)
+        } else {
+            point.push(point[from])
+        }
+    }
+    let neighbours: Vec<Vec<u64>> = Vec.from_fn(first.len(), { _ => [] })
+    for t in triangles {
+        for (from, to) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            if !keep(from.to_u64()) || !keep(to.to_u64()) { continue }
+            let a = point[from.to_u64()]
+            let b = point[to.to_u64()]
+            if a == b || neighbours[a].contains(b) { continue }
+            neighbours[a].push(b)
+            neighbours[b].push(a)
+        }
+    }
+    Weld { point, first, neighbours }
+}
+
+/// Whether `bone` is `from` or hangs from it.
+pub fn Skeleton.descends(s: Skeleton, bone: u64, from: u64) -> bool {
+    let at = bone
+    loop {
+        if at == from { return true }
+        if at >= s.bones.len() { return false }
+        match s.bones[at].parent {
+            .Some(parent) => at = parent
+            .None => return false
+        }
+    }
+}
+
+/// Whether `a` and `b` are the same bone or one descends from the other.
+pub fn Skeleton.lineal(s: Skeleton, a: u64, b: u64) -> bool { s.descends(a, b) || s.descends(b, a) }
+
+/// The strongest four of `influences` first (ties by bone), summing to 1.
+priv fn strongest_four(mut influences: Vec<Influence>) {
+    influences.sort_by { a, b => b.weight.cmp(a.weight).then(a.bone.cmp(b.bone)) }
+    influences.truncate(4)
+    let total = 0.0f32
+    for i in influences { total += i.weight }
+    for i in mut influences { i.weight /= total.max(1e-12) }
+}
+
+/// Refine `weights` (per vertex, influences summing to 1) of a mesh with `positions` and `triangles`,
+/// bound to `skeleton`.
+pub fn refine(
+    skeleton: Skeleton,
+    positions: [ig.math.Vec3],
+    triangles: [ig.math.Triangle],
+    mut weights: [Vec<Influence>],
+) {
+    if positions.len() == 0 { return }
+    let surface = weld(positions, triangles, { _ => true })
+    let bones = skeleton.bones.len()
+    let points = surface.first.len()
+    // Every point's weight per bone, a row of `bones` each.
+    let dense: Vec<f32> = Vec.filled(points * bones, 0.0)
+    let fixed: Vec<bool> = Vec.with_capacity(points)
+    for w in 0..points {
+        for i in weights[surface.first[w]] {
+            if i.bone < bones { dense[w * bones + i.bone] += i.weight }
+        }
+        let held = false
+        for b in 0..bones {
+            if dense[w * bones + b] > 0.01 && fixed_bone(skeleton.bones[b].name) { held = true }
+        }
+        fixed.push(held)
+    }
+    let at: Vec<ig.math.Vec3> = [positions[i] for i in surface.first]
+    for rule in joint_rules() {
+        for side in ["l", "r"] {
+            let .Some(bone) = skeleton.find("${rule.bone}.$side") else { continue }
+            let .Some(next) = skeleton.find("${rule.next}.$side") else { continue }
+            let joint = skeleton.bones[bone].at
+            let span = skeleton.bones[next].at.sub(joint)
+            let length = span.length()
+            if length < 1e-4 { continue }
+            let axis = span.over(length)
+            let below: Vec<bool> = Vec.from_fn(bones, { b => skeleton.descends(b, bone) })
+            // How much each point takes part: 1 at the joint, 0 at `reach`.
+            let part: Vec<f32> = Vec.from_fn(points, { w =>
+                let gone = ig.math.smoothstep(rule.reach * 0.5, rule.reach, at[w].sub(joint).length())
+                if fixed[w] { 0.0 } else { 1.0 - gone }
+            })
+            if rule.rebind > 0.0 {
+                // The side of the joint facing up, square to the axis.
+                let up = ig.math.Vec3.UP.sub(axis.scale(ig.math.Vec3.UP.dot(axis))).normalize_or_zero()
+                for w in 0..points {
+                    if part[w] <= 0.0 { continue }
+                    let row = dense.slice_mut(w * bones, (w + 1) * bones)
+                    let limb = 0.0f32
+                    for b in 0..bones {
+                        if below[b] { limb += row[b] }
+                    }
+                    // Only skin shared between the limb and what it hangs from.
+                    if limb <= 0.0 || limb >= 1.0 { continue }
+                    let from = at[w].sub(joint)
+                    let ramp = ig.math.smoothstep(-1.0, 1.0, (from.dot(axis) / length - rule.centre) / rule.half_width)
+                    let facing = if rule.top_only {
+                        ig.math.smoothstep(-0.1, 0.5, from.normalize_or_zero().dot(up))
+                    } else {
+                        1.0
+                    }
+                    let target = limb + (ramp - limb) * rule.rebind * part[w] * facing
+                    let inside = target / limb
+                    let outside = (1.0 - target) / (1.0 - limb)
+                    for b in 0..bones { row[b] *= if below[b] { inside } else { outside } }
+                }
+            }
+            smooth_rows(mut dense, bones, part, surface.neighbours, rule.rounds)
+        }
+    }
+    for i in 0..weights.len() {
+        let row = surface.point[i] * bones
+        let out: Vec<Influence> = []
+        for b in 0..bones {
+            if dense[row + b] > 1e-4 { out.push(Influence { bone: b, weight: dense[row + b] }) }
+        }
+        strongest_four(mut out)
+        if !out.is_empty() { weights[i] = out }
+    }
+}
+
+/// Each row of `values` (`width` numbers) moved towards the mean of its neighbours' rows, by half
+/// where `part` is 1 and not at all where it is 0, `rounds` times over.
+priv fn smooth_rows(mut values: Vec<f32>, width: u64, part: [f32], neighbours: [Vec<u64>], rounds: u32) {
+    let active: Vec<u64> = [w for w in 0..part.len() if part[w] > 0.0]
+    let next: Vec<f32> = Vec.filled(active.len() * width, 0.0)
+    for _ in 0..rounds {
+        for a in 0..active.len() {
+            let w = active[a]
+            let sum = next.slice_mut(a * width, (a + 1) * width)
+            for x in mut sum { x = 0.0 }
+            for o in neighbours[w] {
+                let other = values.view_of()[o * width..(o + 1) * width]
+                for b in 0..width { sum[b] += other[b] }
+            }
+            let count = neighbours[w].len()
+            let share = 0.5 * part[w] / std.num.max(count, 1).to_f32()
+            let keep = 1.0 - (if count == 0 { 0.0 } else { 0.5 * part[w] })
+            let own = values.view_of()[w * width..(w + 1) * width]
+            for b in 0..width { sum[b] = own[b] * keep + sum[b] * share }
+        }
+        for a in 0..active.len() {
+            let row = next.view_of()[a * width..(a + 1) * width]
+            std.slice.copy_from(mut values.slice_mut(active[a] * width, (active[a] + 1) * width), row)
+        }
+    }
+}

@@ -1,0 +1,301 @@
+/// What an [[Outbox]] promises: content goes before the states queued after it however states are coalesced, every
+/// signal goes with the next state written whatever states were dropped (and none of a place left after a move), a
+/// slow link has states dropped, and says so, rather than queued, and a link that takes nothing is found out.
+namespace ig.server
+
+/// An outbox and a connection that takes everything at once, or nothing.
+priv struct Rig {
+    out: Outbox
+    shelf: Shelf
+    now: u64
+    is_stuck: bool
+    /// What the connection holds, and whether it was too long.
+    held: u64
+    has_stopped: bool
+    frames: Vec<(Wrote, Vec<u8>)>
+}
+
+priv fn rig(link: SimLink, unordered: bool = false) -> Rig {
+    Rig {
+        out: Outbox.new(unordered, link, 1), shelf: Shelf.new(), now: 100 * SECOND, is_stuck: false, held: 0,
+        has_stopped: false, frames: [],
+    }
+}
+
+/// Everything due at once goes, if the connection takes it.
+priv fn Rig.pump(mut r: Rig) fails { ig.kernel.Lacking } {
+    while !r.out.is_stuck() {
+        let frame: Vec<u8> = []
+        let how = r.out.next(mut r.shelf, mut frame, r.now)?
+        if how == .Nothing { break }
+        r.out.wrote(how, frame.len())
+        r.held = if r.is_stuck { r.held + frame.len() } else { 0 }
+        r.frames.push((how, frame))
+        if !r.out.flushed(r.held, r.now) { r.has_stopped = true }
+    }
+    if !r.out.flushed(r.held, r.now) { r.has_stopped = true }
+}
+
+/// The clock goes on for `ns`, a tenth of a millisecond at a time while anything is under way.
+priv fn Rig.pass(mut r: Rig, ns: u64) fails { ig.kernel.Lacking } {
+    let end = r.now + ns
+    r.pump()?
+    while r.now < end {
+        r.now += if r.out.is_empty() { end - r.now } else { std.num.min(end - r.now, MS / 10) }
+        r.pump()?
+    }
+}
+
+priv fn snapshot_of(ack: u32) -> Vec<u8> { Vec.filled(300, (ack % 256).to_u8()) }
+
+/// State `ack` as the simulation hands it over, its signals one byte: `ack`.
+priv fn Rig.publish(mut r: Rig, ack: u32, move snapshot: Vec<u8>) {
+    let head = ig.protocol.Head { ack, buffered_ms: 1.0 }
+    let state = Outgoing {
+        cut: ig.protocol.Cut.new(snapshot), head, signals: [(ack % 256).to_u8()], started: r.now, handed: r.now,
+    }
+    r.out.state(mut state, r.now)
+}
+
+/// `count` nodes, on the shelf and queued.
+priv fn Rig.put_content(mut r: Rig, count: u64, seed: u8) -> bool {
+    let (hashes, size): (Vec<ig.kernel.ContentHash>, u64) = ([], 0)
+    for i in 0..count {
+        hashes.push(r.shelf.nodes.put([], [seed, (i % 256).to_u8(), 7, 7, 7]))
+        size += 5 + NODE_COST
+    }
+    r.out.content(QueuedContent { hashes, size }, r.now)
+}
+
+priv fn moved() -> Vec<u8> {
+    ig.protocol.encode(ig.protocol.ServerMsg.Moved { actor: ig.kernel.ActorId { raw: 5 }, partition: "elsewhere", epoch: 1 })
+}
+
+/// What the client made of what was written.
+@derive(Eq, Show)
+priv enum Got { Content(u64), State(u32), Moved }
+
+priv struct Read { got: Vec<Got>, signals: Vec<u8> }
+
+priv fn Rig.read(r: Rig, but: Option<u64> = .None) -> Read fails { ig.protocol.DecodeError } {
+    let (decoder, nodes): (ig.protocol.StateDecoder, ig.kernel.Nodes) = (std.Default.default(), ig.kernel.Nodes.new())
+    let read = Read { got: [], signals: [] }
+    for (how, bytes) in r.frames {
+        if but is .Some(lost) && how is .State { id, .. } && id == lost { continue }
+        let message = ig.protocol.decode<ig.protocol.ServerMsg>(bytes)?
+        match decoder.accept(message, mut nodes)? {
+            .Some(.Content(sent)) => read.got.push(.Content(sent.len())),
+            .Some(.State(state)) => {
+                read.got.push(.State(state.ack))
+                read.signals.push_bytes(state.signals)
+            },
+            .Some(.Moved { .. }) => read.got.push(.Moved),
+            _ => {},
+        }
+    }
+    read
+}
+
+priv fn acks(got: Vec<Got>) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for one in got { if one is .State(ack) { all.push(ack) } }
+    all
+}
+
+priv fn far(ms: u64) -> SimLink { SimLink { link: ig.host.Link { latency_ms: ms } } }
+
+test "no signal is lost with the states coalesced, and none outlives a move" {
+    // About 1 KB a second: most states are dropped for newer ones.
+    let r = rig(SimLink { kbps: 8 })
+    for ack in 1u32..31 {
+        r.publish(ack, snapshot_of(ack))
+        r.pass(2 * MS)?
+    }
+    r.pass(10 * SECOND)?
+    let read = r.read()?
+    assert read.got.len() < 30
+    assert read.signals == [i for i in 1u8..31]
+
+    // A long way to go: what waits of the place left is dropped with it.
+    let r = rig(far(500))
+    for ack in 1u32..3 {
+        r.publish(ack, snapshot_of(ack))
+        r.pass(MS)?
+    }
+    r.out.leave_world(moved(), r.now)
+    r.pass(MS)?
+    r.publish(7, snapshot_of(7))
+    r.pass(2 * SECOND)?
+    assert r.read()?.signals == [7]
+}
+
+test "content goes before the states after it, and states coalesce on a slow link" {
+    let r = rig(SimLink { kbps: 8 })
+    for ack in 1u32..21 {
+        if ack % 5 == 0 { assert r.put_content(3, ack.to_u8()) }
+        r.publish(ack, snapshot_of(ack))
+        r.pass(2 * MS)?
+    }
+    r.pass(10 * SECOND)?
+    let got = r.read()?.got
+    let states = acks(got)
+    // The newest is always written, those behind a slow write are coalesced, in order.
+    assert states.len() < 20 && states[states.len() - 1] == 20
+    for i in 1..states.len() { assert states[i - 1] < states[i] }
+    // Content is never dropped, and a state follows each.
+    let contents: u64 = 0
+    for one in got { if one is .Content(n) { contents += n } }
+    assert contents == 12 && got[got.len() - 1] == .State(20)
+    assert r.out.health.published == 20 && r.out.health.dropped == 20 - states.len().to_u32()
+    // Some took longer over this link than a write that does not strain it.
+    assert r.out.health.slow > 0
+}
+
+test "a link that takes nothing is found out, whatever it was sent" {
+    let r = rig(SimLink {})
+    r.publish(1, snapshot_of(1))
+    r.pass(10 * MS)?
+    assert r.read()?.got == [.State(1)]
+    r.is_stuck = true
+    r.publish(2, snapshot_of(2))
+    r.publish(3, snapshot_of(3))
+    // Under the deadline it is waited for, past it it is not.
+    r.pass(SLOW_LINK_GRACE - 100 * MS)?
+    assert !r.has_stopped && r.out.is_stuck()
+    r.pass(SECOND)?
+    assert r.has_stopped && r.out.stopped() == "$STOPPED_TAKING 5 s)"
+    // States that came meanwhile replaced each other.
+    let r = rig(SimLink {})
+    r.is_stuck = true
+    for ack in 1u32..100 {
+        r.publish(ack, snapshot_of(ack))
+        r.pass(MS)?
+    }
+    r.is_stuck = false
+    r.held = 0
+    r.pass(MS)?
+    let read = r.read()?
+    assert read.got == [.State(1), .State(99)] && read.signals == [i for i in 1u8..100]
+}
+
+test "what is due now goes at once, content first" {
+    for unordered in [false, true] {
+        let r = rig(SimLink {}, unordered)
+        r.publish(1, snapshot_of(1))
+        r.pump()?
+        assert r.frames.len() == 1
+        assert r.put_content(1, 5)
+        r.publish(2, snapshot_of(2))
+        r.pump()?
+        assert r.read()?.got == [.State(1), .Content(1), .State(2)]
+    }
+}
+
+test "a move drops the states queued but keeps the content" {
+    let r = rig(far(500))
+    r.publish(1, snapshot_of(1))
+    r.pass(MS)?
+    assert r.put_content(2, 99)
+    r.publish(2, snapshot_of(2))
+    r.pass(MS)?
+    r.out.leave_world(moved(), r.now)
+    r.publish(7, snapshot_of(7))
+    r.pass(2 * SECOND)?
+    assert r.read()?.got == [.Content(2), .Moved, .State(7)]
+}
+
+test "the write deadline grows with the frame" {
+    assert write_deadline(0) == SLOW_LINK_GRACE
+    let content = ig.protocol.MAX_CONTENT_MESSAGE
+    assert write_deadline(content) == SLOW_LINK_GRACE + content * SECOND / MIN_LINK_BYTES_PER_SEC
+}
+
+test "how much content waits is bounded, and much of it is made into messages a part at a time" {
+    let r = rig(SimLink {})
+    let bytes: Vec<u8> = Vec.filled(60_000, 0u8)
+    let (hashes, size): (Vec<ig.kernel.ContentHash>, u64) = ([], 0)
+    for i in 0u64..20 {
+        bytes[0] = i.to_u8()
+        for at in 1..bytes.len() { bytes[at] = (at * (i + 7) / 13 % 251).to_u8() }
+        hashes.push(r.shelf.nodes.put([], bytes))
+        size += 60_000 + NODE_COST
+    }
+    assert r.out.content(QueuedContent { hashes: hashes.clone(), size }, r.now)
+    let frame: Vec<u8> = []
+    assert r.out.next(mut r.shelf, mut frame, r.now)? == .Message
+    assert r.shelf.frames.len() == 5
+    r.frames.push((.Message, frame))
+    r.pump()?
+    let sum: u64 = 0
+    for one in r.read()?.got { if one is .Content(n) { sum += n } }
+    assert sum == 20 && r.out.is_empty()
+    // More than any client could be waiting for.
+    assert !r.out.content(QueuedContent { hashes, size: MAX_QUEUED_CONTENT + 1 }, r.now)
+}
+
+/// How each state was written: its number, its baseline, and whether it went in order with the messages.
+priv fn Rig.written(r: Rig) -> Vec<(u64, Option<u64>, bool)> fails { ig.protocol.DecodeError } {
+    let all: Vec<(u64, Option<u64>, bool)> = []
+    for (how, bytes) in r.frames {
+        if how is .State { id, ordered } && ig.protocol.decode<ig.protocol.ServerMsg>(bytes)? is .Update(update) {
+            assert update.id == id
+            all.push((id, update.base, ordered))
+        }
+    }
+    all
+}
+
+/// Alike but for a byte, so each delta is smaller than its state.
+priv fn alike(ack: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(300, 7u8)
+    bytes[0] = ack
+    bytes
+}
+
+test "over WebTransport states follow a message until one is acknowledged, and reference what was" {
+    let r = rig(SimLink {}, true)
+    for ack in 1u8..3 {
+        r.publish(ack.to_u32(), alike(ack))
+        r.pass(5 * MS)?
+    }
+    // Nothing acknowledged: each goes whole, on its own.
+    assert r.written()? == [(1, .None, false), (2, .None, false)]
+    // Content: the states after it go behind it, in order, until one of them is acknowledged.
+    assert r.put_content(2, 1)
+    r.pass(5 * MS)?
+    r.out.acknowledge(2)
+    for ack in 3u8..5 {
+        r.publish(ack.to_u32(), alike(ack))
+        r.pass(5 * MS)?
+    }
+    r.out.acknowledge(3)
+    r.publish(5, alike(5))
+    r.pass(5 * MS)?
+    let written = r.written()?
+    assert written[2..].to_vec() == [(3, .Some(2), true), (4, .Some(2), true), (5, .Some(3), false)]
+    assert r.read()?.got[2] == .Content(2)
+    // State 4 lost: its signals come with the state after it.
+    assert r.read(.Some(4))?.signals == [1, 2, 3, 4, 5]
+}
+
+test "over a simulated WebTransport states are lost or late on their own, messages never" {
+    let r = rig(SimLink { link: ig.host.Link { latency_ms: 40, jitter_ms: 30 }, loss_percent: 20.0 }, true)
+    for ack in 1u32..201 {
+        r.publish(ack, snapshot_of(ack))
+        if ack % 20 == 0 { r.out.say(moved(), r.now) }
+        r.pass(10 * MS)?
+    }
+    r.pass(5 * SECOND)?
+    let (states, messages, is_overtaken, newest): (u64, u64, bool, u64) = (0, 0, false, 0)
+    for (how, _) in r.frames {
+        match how {
+            .State { id, .. } => {
+                states += 1
+                if id < newest { is_overtaken = true }
+                newest = std.num.max(newest, id)
+            },
+            _ => messages += 1,
+        }
+    }
+    assert messages == 10 && states > 120 && states < 200 && is_overtaken
+}

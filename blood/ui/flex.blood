@@ -1,0 +1,1106 @@
+/// Lays a tree of boxes out: CSS's flexbox on one line, and boxes placed absolutely in their parent.
+///
+/// The steps are those of the CSS flexible box specification as `taffy` 0.15 (MIT) takes them, which
+/// the Rust engine lays out with, for the same rectangles: percentages against the same sizes, the
+/// same measurements remembered between the same steps, the same rounding to whole pixels at the end.
+/// What no document can say (wrapping, borders apart from padding, scrolling, right to left) is not
+/// here, so every box holds the absolute boxes among its own children.
+///
+/// Everything is by axis: 0 is across (x), 1 is down (y); a pair of sides is start and end (left and
+/// right, top and bottom).
+namespace ig.ui
+
+/// A box's style as it is laid out on one screen: lengths in real pixels, shares of 1.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub shown: bool = true
+    pub absolute: bool = false
+    pub inset: [[Len; 2]; 2] = [[.Auto, .Auto], [.Auto, .Auto]]
+    pub size: [Len; 2] = [.Auto, .Auto]
+    pub least: [Len; 2] = [.Auto, .Auto]
+    pub most: [Len; 2] = [.Auto, .Auto]
+    /// Its width over its height.
+    pub ratio: Option<f32> = .None
+    /// The axis its children follow one another along, and whether from its end.
+    pub main: u64 = 0
+    pub reversed: bool = false
+    pub justify: Justify = .Start
+    pub align: Align = .Stretch
+    pub align_self: Option<Align> = .None
+    pub gap: Len = .Auto
+    pub padding: [[Len; 2]; 2] = [[.Auto, .Auto], [.Auto, .Auto]]
+    pub margin: [[Len; 2]; 2] = [[.Px(0.0), .Px(0.0)], [.Px(0.0), .Px(0.0)]]
+    pub grow: f32 = 0.0
+    pub shrink: f32 = 1.0
+}
+
+/// `style` on a screen of `scale` real pixels to the reference one.
+pub fn Style.shape(style: Style, scale: f32) -> Shape {
+    Shape {
+        shown: style.display == .Flex,
+        absolute: style.position == .Absolute,
+        inset: sides(Edges { top: style.top, right: style.right, bottom: style.bottom, left: style.left }, scale),
+        size: [style.width.scaled(scale), style.height.scaled(scale)],
+        least: [style.min_width.scaled(scale), style.min_height.scaled(scale)],
+        most: [style.max_width.scaled(scale), style.max_height.scaled(scale)],
+        ratio: style.aspect_ratio,
+        main: match style.flex_direction { .Row | .RowReverse => 0, _ => 1 },
+        reversed: match style.flex_direction { .RowReverse | .ColumnReverse => true, _ => false },
+        justify: style.justify_content,
+        align: style.align_items,
+        align_self: style.align_self,
+        gap: style.gap.scaled(scale),
+        padding: sides(style.padding, scale),
+        margin: sides(style.margin, scale),
+        grow: style.flex_grow,
+        shrink: style.flex_shrink,
+    }
+}
+
+priv fn sides(e: Edges, scale: f32) -> [[Len; 2]; 2] {
+    [[e.left.scaled(scale), e.right.scaled(scale)], [e.top.scaled(scale), e.bottom.scaled(scale)]]
+}
+
+priv fn Len.scaled(l: Len, scale: f32) -> Len {
+    match l { .Auto => .Auto, .Px(px) => .Px(px * scale), .Percent(of) => .Percent(of / 100.0) }
+}
+
+/// In pixels where that is known, a share being of `whole`.
+@inline
+priv fn Len.of(l: Len, whole: Option<f32>) -> Option<f32> {
+    match l { .Auto => .None, .Px(px) => .Some(px), .Percent(of) => .Some(whole? * of) }
+}
+@inline priv fn Len.or_zero(l: Len, whole: Option<f32>) -> f32 { l.of(whole) ?? 0.0 }
+
+@inline priv fn sides_of(sides: [[Len; 2]; 2], width: Option<f32>) -> [[f32; 2]; 2] {
+    [[sides[0][0].or_zero(width), sides[0][1].or_zero(width)], [sides[1][0].or_zero(width), sides[1][1].or_zero(width)]]
+}
+@inline priv fn sums_of(sides: [[f32; 2]; 2]) -> [f32; 2] { [sides[0][0] + sides[0][1], sides[1][0] + sides[1][1]] }
+@inline priv fn lengths_of(lens: [Len; 2], whole: [Option<f32>; 2]) -> [Option<f32>; 2] {
+    [lens[0].of(whole[0]), lens[1].of(whole[1])]
+}
+
+/// `size` with the side that is missing made from the other by `ratio`.
+@inline
+priv fn proportioned(size: [Option<f32>; 2], ratio: Option<f32>) -> [Option<f32>; 2] {
+    let .Some(r) = ratio else { return size }
+    match (size[0], size[1]) {
+        (.Some(w), .None) => [.Some(w), .Some(w / r)],
+        (.None, .Some(h)) => [.Some(h * r), .Some(h)],
+        _ => size,
+    }
+}
+
+@inline priv fn at_least(x: f32, least: Option<f32>) -> f32 { if least is .Some(l) { x.max(l) } else { x } }
+@inline priv fn at_most(x: f32, most: Option<f32>) -> f32 { if most is .Some(m) { x.min(m) } else { x } }
+/// The least wins over the most.
+@inline priv fn between(x: f32, least: Option<f32>, most: Option<f32>) -> f32 { at_least(at_most(x, most), least) }
+@inline priv fn known_between(x: Option<f32>, least: Option<f32>, most: Option<f32>) -> Option<f32> {
+    .Some(between(x?, least, most))
+}
+
+/// The room there is for a box along an axis.
+@derive(Copy, Eq, Show)
+priv enum Room {
+    Pixels { px: f32 }
+    /// As little as what is in it can do with, or as much as it would take.
+    Least
+    Most
+}
+@inline priv fn Room.pixels(r: Room) -> Option<f32> { if r is .Pixels(px) { .Some(px) } else { .None } }
+@inline priv fn Room.between(r: Room, least: Option<f32>, most: Option<f32>) -> Room {
+    if r is .Pixels(px) { .Pixels(between(px, least, most)) } else { r }
+}
+
+/// What is asked of a box.
+@derive(Copy)
+priv struct Ask {
+    /// Its size where that is settled, and whether what is in it may take shares of it.
+    known: [Option<f32>; 2] = [.None, .None]
+    definite: [bool; 2] = [true, true]
+    /// Its parent's inner size: what its own shares are of.
+    parent: [Option<f32>; 2] = [.None, .None]
+    room: [Room; 2] = [.Most, .Most]
+    /// Its own style's sizes count (only the root's do: a parent settles its children's).
+    inherent: bool = false
+    /// The axis its size is asked along, 2: both.
+    axis: u64 = 2
+    /// Lay out what is in it, too.
+    place: bool = false
+}
+
+@derive(Copy)
+priv struct Answer { size: [f32; 2] = [0.0; 2], baseline: Option<f32> = .None }
+
+/// How many measurements of a box are remembered.
+priv const KEPT: u64 = 9
+
+/// What a remembered answer was for.
+@derive(Copy)
+priv struct Key {
+    extent: [u32; 2] = [0; 2], parent: [u32; 2] = [0; 2], definite: [bool; 2] = [false; 2], axis: u64 = 0,
+}
+
+priv const INFINITE: u32 = 0x7f80_0000
+
+priv fn Ask.key(ask: Ask) -> Key {
+    let key = Key { axis: ask.axis }
+    for a in 0..2 {
+        key.extent[a] = match ask.known[a] {
+            .Some(px) => px.to_bits(),
+            .None => match ask.room[a] {
+                .Pixels(px) => (-px).to_bits(),
+                .Least => INFINITE | 0x8000_0000,
+                .Most => INFINITE,
+            },
+        }
+        key.parent[a] = if ask.parent[a] is .Some(px) { px.to_bits() & 0x7fff_ffff } else { INFINITE }
+        key.definite[a] = ask.definite[a] || ask.known[a] is .None
+    }
+    key
+}
+@inline priv fn Key.same(a: Key, b: Key) -> bool {
+    a.extent == b.extent && a.parent == b.parent && a.definite == b.definite && a.axis == b.axis
+}
+/// Whether a size measured for `a` answers `b`. A share of the parent's height is taken to be what it
+/// was: taffy remembers it so, and what it lays out shows it.
+@inline priv fn Key.answers(a: Key, b: Key) -> bool {
+    a.extent == b.extent && a.definite == b.definite && a.parent[0] == b.parent[0] && (a.axis == 2 || a.axis == b.axis)
+}
+
+@derive(Copy)
+priv struct Memory {
+    empty: bool = true
+    inherent: bool = false
+    placed: Option<(Key, Answer)> = .None
+    /// Which slots of `sizes` are filled, and used since they were last passed over.
+    filled: u32 = 0
+    used: u32 = 0
+    next: u32 = 0
+    keys: [Key; 9] = [.{}; 9]
+    sizes: [[f32; 2]; 9] = [[0.0; 2]; 9]
+}
+
+priv fn Memory.recall(mut m: Memory, ask: Ask, key: Key) -> Option<Answer> {
+    if m.empty || m.inherent != ask.inherent { return .None }
+    if ask.place {
+        let (held, answer) = m.placed?
+        return if held.same(key) { .Some(answer) } else { .None }
+    }
+    for i in 0..KEPT {
+        if m.filled >> i.to_u32() & 1 == 0 || !m.keys[i].answers(key) { continue }
+        m.used |= 1u32 << i.to_u32()
+        return .Some(.{ size: m.sizes[i] })
+    }
+    .None
+}
+
+priv fn Memory.keep(mut m: Memory, ask: Ask, key: Key, answer: Answer) {
+    if m.inherent != ask.inherent {
+        m.forget()
+        m.inherent = ask.inherent
+    }
+    m.empty = false
+    if ask.place {
+        m.placed = .Some((key, answer))
+        return
+    }
+    for i in 0..KEPT {
+        if m.filled >> i.to_u32() & 1 == 0 || !m.keys[i].same(key) { continue }
+        m.sizes[i] = answer.size
+        m.used |= 1u32 << i.to_u32()
+        return
+    }
+    // The next slot not used since it was last passed over.
+    while m.used >> m.next & 1 != 0 {
+        m.used &= ~(1u32 << m.next)
+        m.next = (m.next + 1) % KEPT.to_u32()
+    }
+    let i = m.next
+    m.keys[i.to_u64()] = key
+    m.sizes[i.to_u64()] = answer.size
+    m.filled |= 1u32 << i
+    m.used |= 1u32 << i
+    m.next = (i + 1) % KEPT.to_u32()
+}
+
+priv fn Memory.forget(mut m: Memory) {
+    m.empty = true
+    m.placed = .None
+    m.filled = 0
+    m.used = 0
+    m.next = 0
+}
+
+/// Where a box was laid out: its top left from its parent's, its size, and its padding by side.
+@derive(Copy, Eq, Show, Default)
+pub struct Placed {
+    pub at: ig.math.Vec2 = .{}
+    pub size: ig.math.Vec2 = .{}
+    pub padding: [[f32; 2]; 2] = [[0.0; 2]; 2]
+}
+
+/// A box of a [[Tree]].
+priv struct Box {
+    shape: Shape
+    parent: u64
+    /// Where in the tree what is under it ends: its first child is the next box, and each child's
+    /// `end` is the next child.
+    end: u64
+    /// Its content's size, for a text: what is under it is not laid out.
+    content: Option<[f32; 2]> = .None
+    memory: Memory = .{}
+    /// As laid out, before rounding.
+    at: [f32; 2] = [0.0; 2]
+    size: [f32; 2] = [0.0; 2]
+    padding: [[f32; 2]; 2] = [[0.0; 2]; 2]
+    placed: Placed = .{}
+}
+
+/// Boxes, each before what is in it.
+pub struct Tree { priv boxes: Vec<Box> = [] }
+
+/// A box in the box `parent` (the root is its own), after those already in it: its number.
+pub fn Tree.add(mut tree: Tree, parent: u64, shape: Shape) -> u64 {
+    let i = tree.boxes.len()
+    tree.boxes.push(Box { shape, parent, end: i + 1 })
+    let above = parent
+    while above < i {
+        tree.boxes[above].end = i + 1
+        if above == tree.boxes[above].parent { break }
+        above = tree.boxes[above].parent
+    }
+    i
+}
+
+/// Where box `i` was last laid out, in whole pixels.
+@inline pub fn Tree.placed(tree: Tree, i: u64) -> Placed { tree.boxes[i].placed }
+@inline pub fn Tree.shape(tree: Tree, i: u64) -> Shape { tree.boxes[i].shape }
+
+/// Box `i` has another shape from now on.
+pub fn Tree.reshape(mut tree: Tree, i: u64, shape: Shape) {
+    tree.boxes[i].shape = shape
+    tree.changed(i)
+}
+
+/// Box `i` is a text of this size from now on.
+pub fn Tree.fill(mut tree: Tree, i: u64, width: f32, height: f32) {
+    tree.boxes[i].content = .Some([width, height])
+    tree.changed(i)
+}
+
+/// What is remembered of box `i` and of all it is in is forgotten.
+priv fn Tree.changed(mut tree: Tree, i: u64) {
+    let i = i
+    while !tree.boxes[i].memory.empty {
+        tree.boxes[i].memory.forget()
+        if i == tree.boxes[i].parent { return }
+        i = tree.boxes[i].parent
+    }
+}
+
+/// Lays the tree out in `width` by `height` pixels: only what changed since it last was, and what
+/// depends on that.
+pub fn Tree.lay_out(mut tree: Tree, width: f32, height: f32) {
+    if tree.boxes.is_empty() { return }
+    let whole: [Option<f32>; 2] = [.Some(width), .Some(height)]
+    let s = tree.boxes[0].shape
+    if s.absolute {
+        tree.place_absolute(0, [width, height], [[0.0, 0.0], [0.0, 0.0]], .Start, .Start)
+    } else {
+        let margin = sides_of(s.margin, whole[0])
+        let spare = sums_of(margin)
+        let room: [Room; 2] = [.Pixels((width - spare[0]).max(0.0)), .Pixels((height - spare[1]).max(0.0))]
+        let answer = tree.ask(0, .{ parent: whole, room, inherent: true, place: true })
+        let at = [margin[0][0], margin[1][0]]
+        for a in 0..2 {
+            at[a] = at[a] + shift_of([s.inset[a][0].of(whole[a]), s.inset[a][1].of(whole[a])])
+        }
+        tree.put(0, at, answer.size, sides_of(s.padding, whole[0]))
+    }
+    tree.round()
+}
+
+/// How far a box moves from where it is laid out, by its insets from either side.
+@inline priv fn shift_of(inset: [Option<f32>; 2]) -> f32 { inset[0] ?? -(inset[1] ?? 0.0) }
+
+priv fn Tree.put(mut tree: Tree, i: u64, at: [f32; 2], size: [f32; 2], padding: [[f32; 2]; 2]) {
+    tree.boxes[i].at = at
+    tree.boxes[i].size = size
+    tree.boxes[i].padding = padding
+}
+
+/// The whole pixel nearest, halves up on either side of 0, so where a box is moves no edge about another.
+@inline priv fn whole(x: f32) -> f32 { (x + 0.5).floor() }
+
+/// Every box to whole pixels: each edge where it is on the screen, so boxes that touched still do.
+priv fn Tree.round(mut tree: Tree) {
+    // How far each box's top left is from the screen's: held in `placed` until those under it are done
+    // with it, which is when the next box not under it comes, or never.
+    let far: Vec<[f32; 2]> = Vec.with_capacity(tree.boxes.len())
+    for i in 0..tree.boxes.len() {
+        let b = tree.boxes[i]
+        let from: [f32; 2] = if i == 0 { [0.0, 0.0] } else { far[b.parent] }
+        let start = [from[0] + b.at[0], from[1] + b.at[1]]
+        let end = [start[0] + b.size[0], start[1] + b.size[1]]
+        far.push(start)
+        let padding = b.padding
+        for a in 0..2 {
+            padding[a] = [
+                whole(start[a] + b.padding[a][0]) - whole(start[a]), whole(end[a]) - whole(end[a] - b.padding[a][1]),
+            ]
+        }
+        tree.boxes[i].placed = Placed {
+            at: ig.math.vec2(whole(start[0]) - whole(from[0]), whole(start[1]) - whole(from[1])),
+            size: ig.math.vec2(whole(end[0]) - whole(start[0]), whole(end[1]) - whole(start[1])),
+            padding,
+        }
+    }
+}
+
+/// What box `i` answers, as remembered or worked out.
+priv fn Tree.ask(mut tree: Tree, i: u64, ask: Ask) -> Answer {
+    let key = ask.key()
+    if tree.boxes[i].memory.recall(ask, key) is .Some(answer) { return answer }
+    let answer = if !tree.boxes[i].shape.shown {
+        tree.hide(i)
+        Answer {}
+    } else if tree.boxes[i].end == i + 1 || tree.boxes[i].content is .Some(_) {
+        tree.leaf(i, ask)
+    } else {
+        tree.flex(i, ask)
+    }
+    tree.boxes[i].memory.keep(ask, key, answer)
+    answer
+}
+
+priv fn Tree.length(mut tree: Tree, i: u64, axis: u64, ask: Ask) -> f32 { tree.ask(i, .{ axis, ..ask }).size[axis] }
+
+/// Box `i` and all in it take no room and are nowhere.
+priv fn Tree.hide(mut tree: Tree, i: u64) {
+    for k in i..tree.boxes[i].end {
+        tree.boxes[k].memory.forget()
+        tree.put(k, [0.0; 2], [0.0; 2], [[0.0; 2]; 2])
+    }
+}
+
+/// A box's own size by its style, where `ask` counts it.
+priv struct Own { size: [Option<f32>; 2], least: [Option<f32>; 2], most: [Option<f32>; 2] }
+priv fn Shape.own(s: Shape, whole: [Option<f32>; 2]) -> Own {
+    .{
+        size: proportioned(lengths_of(s.size, whole), s.ratio),
+        least: proportioned(lengths_of(s.least, whole), s.ratio),
+        most: proportioned(lengths_of(s.most, whole), s.ratio),
+    }
+}
+
+/// A box with nothing in it but its content.
+priv fn Tree.leaf(tree: Tree, i: u64, ask: Ask) -> Answer {
+    let s = tree.boxes[i].shape
+    let content = tree.boxes[i].content ?? [0.0, 0.0]
+    let pad = sums_of(sides_of(s.padding, ask.parent[0]))
+    let known = ask.known
+    let least: [Option<f32>; 2] = [.None, .None]
+    let most: [Option<f32>; 2] = [.None, .None]
+    if ask.inherent {
+        let own = s.own(ask.parent)
+        for a in 0..2 { if known[a] is .None { known[a] = own.size[a] } }
+        least = own.least
+        // Its most are not proportioned.
+        most = lengths_of(s.most, ask.parent)
+    }
+    let size: [f32; 2] = [0.0; 2]
+    for a in 0..2 { size[a] = between(known[a] ?? content[a] + pad[a], least[a], most[a]) }
+    if ask.place || known[0] is .None || known[1] is .None {
+        size[1] = size[1].max(if ask.inherent && s.ratio is .Some(r) { size[0] / r } else { 0.0 })
+    }
+    .{ size: [size[0].max(pad[0]), size[1].max(pad[1])] }
+}
+
+/// A child in the flow, as it is measured and placed. Sizes are by axis.
+@derive(Copy)
+priv struct Item {
+    of: u64
+    size: [Option<f32>; 2]
+    least: [Option<f32>; 2]
+    most: [Option<f32>; 2]
+    /// `least` and `most` with what the box's proportions make of them.
+    least_too: [Option<f32>; 2]
+    most_too: [Option<f32>; 2]
+    ratio: Option<f32>
+    margin: [[f32; 2]; 2]
+    springs: [[bool; 2]; 2]
+    padding: [[f32; 2]; 2]
+    pad: [f32; 2]
+    shift: [f32; 2]
+    align: Align
+    /// It has no size across of its own.
+    loose: bool
+    grow: f32
+    shrink: f32
+    /// Its length before what is left over is shared out, whether that is settled, and the shortest it
+    /// may be.
+    basis: f32 = 0.0
+    basis_known: bool = false
+    shortest: f32 = 0.0
+    fraction: f32 = 0.0
+    violation: f32 = 0.0
+    frozen: bool = false
+    /// Its size as it would like it, and with its margins; then as it gets it.
+    wanted: [f32; 2] = [0.0; 2]
+    wanted_out: [f32; 2] = [0.0; 2]
+    given: [f32; 2] = [0.0; 2]
+    given_out: [f32; 2] = [0.0; 2]
+    baseline: f32 = 0.0
+    offset: [f32; 2] = [0.0; 2]
+}
+
+@inline priv fn Item.margins(it: Item, axis: u64) -> f32 { it.margin[axis][0] + it.margin[axis][1] }
+@inline priv fn Item.springs_on(it: Item, axis: u64) -> bool { it.springs[axis][0] || it.springs[axis][1] }
+@inline priv fn Item.stretches(it: Item, cross: u64) -> bool {
+    it.align == .Stretch && it.loose && !it.springs_on(cross)
+}
+@inline priv fn Item.on_baseline(it: Item, cross: u64) -> bool { it.align == .Baseline && !it.springs_on(cross) }
+
+/// A box being laid out with what is in it.
+@derive(Copy)
+priv struct Flow {
+    main: u64
+    cross: u64
+    pad: [f32; 2]
+    padding: [[f32; 2]; 2]
+    least: [Option<f32>; 2]
+    most: [Option<f32>; 2]
+    /// Its size where that is settled, and what is left of it within its padding.
+    known: [Option<f32>; 2]
+    inner: [Option<f32>; 2]
+    main_definite: bool
+    has_main: bool
+    has_cross: bool
+    cross_settled: bool
+    gap: f32
+    outer_size: [f32; 2] = [0.0; 2]
+    inner_size: [f32; 2] = [0.0; 2]
+}
+
+/// Whether what is in an item may take shares of the size it is given.
+priv fn Flow.definite(f: Flow, it: Item) -> [bool; 2] {
+    let definite: [bool; 2] = [true, true]
+    definite[f.main] = f.has_main || it.basis_known
+    definite[f.cross] = it.stretches(f.cross) || it.size[f.cross] is .Some(_) || (f.main == 1 && f.cross_settled)
+    definite
+}
+
+/// A pair by axis from what it is along and across.
+@inline priv fn Flow.pair<T: Copy>(f: Flow, main: T, cross: T) -> [T; 2] {
+    if f.main == 0 { [main, cross] } else { [cross, main] }
+}
+
+priv fn Tree.flex(mut tree: Tree, i: u64, ask: Ask) -> Answer {
+    let s = tree.boxes[i].shape
+    let padding = sides_of(s.padding, ask.parent[0])
+    let pad = sums_of(padding)
+    let own = s.own(ask.parent)
+    let known = ask.known
+    for a in 0..2 {
+        if known[a] is .Some(_) { continue }
+        let settled: Option<f32> = match (own.least[a], own.most[a]) {
+            (.Some(least), .Some(most)) if most <= least => .Some(least),
+            _ => if ask.inherent { known_between(own.size[a], own.least[a], own.most[a]) } else { .None },
+        }
+        if settled is .Some(px) { known[a] = .Some(px.max(pad[a])) }
+    }
+    if !ask.place && known[0] is .Some(w) {
+        if known[1] is .Some(h) { return .{ size: [w, h] } }
+        if ask.axis == 0 { return .{ size: [w, 0.0] } }
+    }
+
+    let main = s.main
+    let cross = 1 - main
+    let inner: [Option<f32>; 2] = [.None, .None]
+    for a in 0..2 { if known[a] is .Some(px) { inner[a] = .Some(px - pad[a]) } }
+    let definite = [ask.definite[0] || ask.known[0] is .None, ask.definite[1] || ask.known[1] is .None]
+    let has_cross = definite[cross] && known[cross] is .Some(_)
+    let f = Flow {
+        main, cross, pad, padding, least: own.least, most: own.most, known, inner,
+        main_definite: definite[main], has_main: definite[main] && known[main] is .Some(_), has_cross,
+        cross_settled: has_cross || ask.room[cross] is .Pixels(_),
+        gap: s.gap.or_zero(.Some(inner[main] ?? 0.0)),
+    }
+    let items = tree.items_of(i, s, f)
+    let room = ask.room
+    for a in 0..2 {
+        if known[a] is .Some(px) { room[a] = .Pixels((px - pad[a]).max(0.0)) }
+        else if room[a] is .Pixels(px) { room[a] = .Pixels((px - pad[a]).max(0.0)) }
+    }
+    tree.settle_bases(f, room, mut items)
+
+    if f.inner[main] is .Some(px) {
+        f.inner_size[main] = px
+        f.outer_size[main] = px + pad[main]
+    } else {
+        tree.settle_length(mut f, room, mut items)
+        f.gap = s.gap.or_zero(.Some(f.inner_size[main]))
+    }
+    if !ask.place && ask.axis == main { return .{ size: f.pair(f.outer_size[main], 0.0) } }
+
+    share_out(f, mut items)
+    tree.settle_breadths(f, room, mut items)
+    if main == 0 { tree.find_baselines(f, room, mut items) }
+    let breadth = line_breadth(f, items)
+    for it in mut items {
+        it.given[cross] = if it.stretches(cross) {
+            between((breadth - it.margins(cross)).max(0.0), it.least[cross], it.most[cross])
+        } else { it.wanted[cross] }
+        it.given_out[cross] = it.given[cross] + it.margins(cross)
+    }
+    justify(f, s.justify, s.reversed, mut items)
+    align(f, breadth, mut items)
+    let outer = between(f.known[cross] ?? breadth + pad[cross], f.least[cross], f.most[cross]).max(pad[cross])
+    f.outer_size[cross] = outer
+    f.inner_size[cross] = (outer - pad[cross]).max(0.0)
+    if !ask.place { return .{ size: f.outer_size } }
+
+    tree.place_items(f, s.reversed, mut items)
+    tree.place_rest(i, s, f)
+    .{ size: f.outer_size, baseline: baseline_of(f, s.reversed, items) }
+}
+
+/// Where the first line of what is in a box stands, from its top.
+priv fn baseline_of(f: Flow, reversed: bool, items: [Item]) -> Option<f32> {
+    if items.len() == 0 { return .None }
+    if f.main == 1 { return .Some(items[if reversed { items.len() - 1 } else { 0 }].baseline) }
+    for it in items { if it.on_baseline(f.cross) { return .Some(it.baseline) } }
+    .Some(items[0].baseline)
+}
+
+priv fn Tree.items_of(tree: Tree, i: u64, s: Shape, f: Flow) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let whole = f.inner
+    if !f.main_definite { whole[f.main] = .None }
+    let k = i + 1
+    while k < tree.boxes[i].end {
+        let c = tree.boxes[k].shape
+        let of = k
+        k = tree.boxes[k].end
+        if c.absolute || !c.shown { continue }
+        let least = lengths_of(c.least, whole)
+        let most = lengths_of(c.most, whole)
+        let padding = sides_of(c.padding, f.inner[0])
+        items.push(Item {
+            of, least, most, padding,
+            size: proportioned(lengths_of(c.size, whole), c.ratio),
+            least_too: proportioned(least, c.ratio),
+            most_too: proportioned(most, c.ratio),
+            ratio: c.ratio,
+            margin: sides_of(c.margin, f.inner[0]),
+            springs: [
+                [c.margin[0][0] == .Auto, c.margin[0][1] == .Auto], [c.margin[1][0] == .Auto, c.margin[1][1] == .Auto],
+            ],
+            pad: sums_of(padding),
+            shift: [
+                shift_of([c.inset[0][0].of(f.inner[0]), c.inset[0][1].of(f.inner[0])]),
+                shift_of([c.inset[1][0].of(f.inner[1]), c.inset[1][1].of(f.inner[1])]),
+            ],
+            align: c.align_self ?? s.align,
+            loose: c.size[f.cross] == .Auto,
+            grow: c.grow,
+            shrink: c.shrink,
+        })
+    }
+    items
+}
+
+/// Each item's length before what is left over is shared out: its own, or what its content takes.
+priv fn Tree.settle_bases(mut tree: Tree, f: Flow, room: [Room; 2], mut items: [Item]) {
+    let (main, cross) = (f.main, f.cross)
+    for n in 0..items.len() {
+        let it = items[n]
+        let across: Room = match room[cross] {
+            .Pixels(px) => .Pixels(
+                between(((f.inner[cross] ?? px) - it.margins(cross)).max(0.0), it.least_too[cross], it.most_too[cross]),
+            ),
+            .Least => if it.least_too[cross] is .Some(px) { .Pixels(px) } else { .Least },
+            .Most => if it.most_too[cross] is .Some(px) { .Pixels(px) } else { .Most },
+        }
+        let breadth_known = it.size[cross] is .Some(_)
+        let breadth = known_between(it.size[cross], it.least_too[cross], it.most_too[cross])
+        if it.align == .Stretch && !it.springs_on(cross) && breadth is .None {
+            breadth = across.pixels()
+            breadth_known = f.has_cross
+        }
+        let parent: [Option<f32>; 2] = f.pair(Option<f32>.None, f.inner[cross])
+        let ask = Ask { known: f.pair(Option<f32>.None, breadth), parent, room: f.pair(Room.Most, across) }
+
+        if it.size[main] is .Some(px) {
+            it.basis = px
+            it.basis_known = true
+        } else if breadth_known && it.ratio is .Some(r) && breadth is .Some(px) {
+            it.basis = if main == 0 { px * r } else { px / r }
+            it.basis_known = true
+        } else {
+            let along: Room = if room[main] == .Least { .Least } else { .Most }
+            it.basis = tree.length(it.of, main, .{ room: f.pair(along, across), ..ask })
+        }
+        it.basis = it.basis.max(it.pad[main])
+
+        it.shortest = match it.least[main] {
+            .Some(px) => px,
+            .None => {
+                let content = tree.length(it.of, main, .{ room: f.pair(Room.Least, across), ..ask })
+                at_most(at_most(content, it.size[main]), it.most_too[main]).max(it.pad[main])
+            }
+        }
+        let shortest = at_least(it.shortest, it.least_too[main]).max(it.pad[main])
+        it.wanted[main] = between(it.basis, .Some(shortest), it.most_too[main])
+        it.wanted_out[main] = it.wanted[main] + it.margins(main)
+        items[n] = it
+    }
+}
+
+@inline priv fn gaps(f: Flow, items: u64) -> f32 { if items <= 1 { 0.0 } else { f.gap * (items - 1).to_f32() } }
+
+/// How long the box is, by what is in it.
+priv fn Tree.settle_length(mut tree: Tree, mut f: Flow, room: [Room; 2], mut items: [Item]) {
+    let main = f.main
+    let length: f32 = 0.0
+    if room[main] is .Pixels(_) {
+        for it in items { length += (at_least(it.basis, it.least[main]) + it.margins(main)).max(it.pad[main]) }
+        length = length + gaps(f, items.len()) + f.pad[main]
+    } else {
+        for n in 0..items.len() { items[n].fraction = tree.wish(f, room, items[n]) }
+        for it in items {
+            let more = if it.fraction > 0.0 { it.grow.max(1.0) * it.fraction } else if it.fraction < 0.0 {
+                let factor = it.shrink.max(1.0) * (it.basis - it.pad[main])
+                if factor == 0.0 { 0.0 } else { factor * it.fraction }
+            } else { 0.0 }
+            length += it.basis + more + it.margins(main)
+        }
+        length = (length + gaps(f, items.len())).max(0.0) + f.pad[main]
+    }
+    let outer = between(length, f.least[main], f.most[main]).max(f.pad[main])
+    f.outer_size[main] = outer
+    f.inner_size[main] = (outer - f.pad[main]).max(0.0)
+    f.inner[main] = .Some(f.inner_size[main])
+}
+
+/// By how much of its flexing an item's content would have it other than its basis, the box being as
+/// long as what is in it takes.
+priv fn Tree.wish(mut tree: Tree, f: Flow, room: [Room; 2], it: Item) -> f32 {
+    let (main, cross) = (f.main, f.cross)
+    let row = main == 0
+    let margins = it.margins(main)
+    let bound = if row { at_least(it.basis, it.size[main]) } else { it.basis }
+    let least = it.least[main] ?? it.shortest
+    if it.shrink == 0.0 { least = if it.least[main] is .Some(px) { px.max(bound) } else { bound } }
+    least = least.max(it.shortest)
+    let most = it.most[main] ?? std.f32.INFINITY
+    if it.grow == 0.0 { most = if it.most[main] is .Some(px) { px.min(bound) } else { bound } }
+
+    let wish: f32 = 0.0
+    if it.size[main] is .Some(px) && (most <= least || most <= px) {
+        wish = px.min(most).max(least) + margins
+    } else if most <= least {
+        wish = least + margins
+    } else {
+        let content: f32 = 0.0
+        if it.size[main] is .Some(px) { content = px.max(it.pad[main]) } else {
+            let across: Room = if room[cross] is .Pixels(px) {
+                .Pixels(((f.inner[cross] ?? px) - it.margins(cross)).max(0.0))
+            } else { room[cross] }
+            across = across.between(it.least[cross], it.most[cross])
+            let breadth = known_between(it.size[cross], it.least_too[cross], it.most_too[cross])
+            if it.align == .Stretch && breadth is .None { breadth = across.pixels() }
+            content = tree.length(it.of, main, .{
+                known: f.pair(Option<f32>.None, breadth), parent: f.inner, room: f.pair(room[main], across),
+            })
+            if it.ratio is .Some(r) && breadth is .Some(px) { content = content.max(if row { px * r } else { px / r }) }
+        }
+        if !row { content = content.max(it.basis) }
+        wish = between(content + margins, it.least[main], it.most[main])
+    }
+    let more = wish - margins - it.basis
+    if more > 0.0 { more / it.grow.max(1.0) } else if more < 0.0 {
+        more / (it.shrink.max(1.0) * (it.basis - it.pad[main]))
+    } else { 0.0 }
+}
+
+/// Lengthens or shortens the items to fill the box, each by its share and within its bounds.
+priv fn share_out(f: Flow, mut items: [Item]) {
+    let main = f.main
+    let between_items = gaps(f, items.len())
+    let wanted: f32 = 0.0
+    for it in items { wanted += it.wanted_out[main] }
+    let used = between_items + wanted
+    let length = f.inner[main] ?? 0.0
+    let growing = used < length
+    let shrinking = used > length
+    for it in mut items {
+        it.given[main] = it.wanted[main]
+        it.frozen = (!growing && !shrinking) || (it.grow == 0.0 && it.shrink == 0.0)
+            || (growing && it.basis > it.wanted[main]) || (shrinking && it.basis < it.wanted[main])
+        if it.frozen { it.given_out[main] = it.wanted[main] + it.margins(main) }
+    }
+    if !growing && !shrinking { return }
+    let taken: f32 = 0.0
+    for it in items { taken += if it.frozen { it.given_out[main] } else { it.basis + it.margins(main) } }
+    let first_free = length - (between_items + taken)
+    loop {
+        let left = false
+        let taken: f32 = 0.0
+        let grow: f32 = 0.0
+        let shrink: f32 = 0.0
+        let weight: f32 = 0.0
+        for it in items {
+            if it.frozen {
+                taken += it.given_out[main]
+                continue
+            }
+            left = true
+            taken += it.basis + it.margins(main)
+            grow += it.grow
+            shrink += it.shrink
+            weight += (it.basis - it.pad[main]) * it.shrink
+        }
+        if !left { return }
+        let free = length - (between_items + taken)
+        if growing && grow < 1.0 { free = (first_free * grow - between_items).min(free) }
+        else if shrinking && shrink < 1.0 { free = (first_free * shrink - between_items).max(free) }
+        if is_normal(free) {
+            for it in mut items {
+                if it.frozen { continue }
+                if growing && grow > 0.0 { it.given[main] = it.basis + free * (it.grow / grow) }
+                else if shrinking && shrink > 0.0 && weight > 0.0 {
+                    it.given[main] = it.basis + free * ((it.basis - it.pad[main]) * it.shrink / weight)
+                }
+            }
+        }
+        let violation: f32 = 0.0
+        for it in mut items {
+            if it.frozen { continue }
+            let held = between(it.given[main], .Some(it.shortest), it.most[main]).max(0.0)
+            it.violation = held - it.given[main]
+            it.given[main] = held
+            it.given_out[main] = held + it.margins(main)
+            violation += it.violation
+        }
+        for it in mut items {
+            if it.frozen { continue }
+            it.frozen = if violation > 0.0 {
+                it.violation > 0.0
+            } else if violation < 0.0 {
+                it.violation < 0.0
+            } else {
+                true
+            }
+        }
+    }
+}
+
+@inline priv fn is_normal(x: f32) -> bool { x.is_finite() && x.abs() >= 1.175_494_4e-38 }
+
+/// How broad each item would be at the length it was given.
+priv fn Tree.settle_breadths(mut tree: Tree, f: Flow, room: [Room; 2], mut items: [Item]) {
+    let (main, cross) = (f.main, f.cross)
+    for n in 0..items.len() {
+        let it = items[n]
+        if f.known[cross] is .Some(_) && it.stretches(cross) { continue }
+        let (least, most) = (it.least_too[cross], it.most_too[cross])
+        let across: Room = if room[cross] is .Pixels(px) {
+            .Pixels(between((px - it.margins(cross)).max(0.0), least, most).max(it.pad[cross]))
+        } else { room[cross] }
+        let breadth = if it.size[cross] is .Some(px) { between(px, least, most).max(it.pad[cross]) } else {
+            let along: Room = .Pixels((f.outer_size[main] - it.margins(main)).max(0.0))
+            let measured = tree.length(it.of, cross, .{
+                known: f.pair(.Some(it.given[main]), Option<f32>.None), definite: f.definite(it), parent: f.inner,
+                room: f.pair(along, across),
+            })
+            between(measured, least, most).max(it.pad[cross])
+        }
+        items[n].wanted[cross] = breadth
+        items[n].wanted_out[cross] = breadth + it.margins(cross)
+    }
+}
+
+/// Where the first lines of items that stand on one line are, where there is more than one.
+priv fn Tree.find_baselines(mut tree: Tree, f: Flow, room: [Room; 2], mut items: [Item]) {
+    let count: u64 = 0
+    for it in items { if it.on_baseline(1) { count += 1 } }
+    if count <= 1 { return }
+    for n in 0..items.len() {
+        let it = items[n]
+        if !it.on_baseline(1) { continue }
+        let down: Room = if f.known[1] is .Some(px) { .Pixels(px) } else { room[1] }
+        if down is .Pixels(px) { down = .Pixels((px - it.margins(1)).max(0.0)) }
+        let answer = tree.ask(it.of, .{
+            known: [.Some(it.given[0]), .Some(it.wanted[1])], definite: f.definite(it), parent: f.inner,
+            room: [.Pixels((f.outer_size[0] - it.margins(0)).max(0.0)), down], place: true,
+        })
+        items[n].baseline = (answer.baseline ?? answer.size[1]) + it.margin[1][0]
+    }
+}
+
+/// How broad the line of items is.
+priv fn line_breadth(f: Flow, items: [Item]) -> f32 {
+    let cross = f.cross
+    let (least, most) = (f.least[cross], f.most[cross])
+    let pad = f.pad[cross]
+    if f.known[cross] is .Some(px) { return (between(px, least, most) - pad).max(0.0) }
+    let lowest: f32 = 0.0
+    for it in items { lowest = lowest.max(it.baseline) }
+    let breadth: f32 = 0.0
+    for it in items {
+        breadth = breadth.max(
+            if it.on_baseline(cross) { lowest - it.baseline + it.wanted_out[cross] } else { it.wanted_out[cross] },
+        )
+    }
+    if most is .Some(px) { breadth = breadth.min(px - pad) }
+    let held: f32 = 0.0
+    if least is .Some(px) {
+        breadth = breadth.max(px - pad)
+        held = (at_least(at_most(px, most), least) - pad).max(0.0)
+    }
+    // The line fills a box that is held larger than it.
+    if breadth < held { breadth += held - breadth }
+    breadth
+}
+
+/// Sets the items along the box: what is left goes to the margins that spring, else between them.
+priv fn justify(f: Flow, how: Justify, reversed: bool, mut items: [Item]) {
+    let main = f.main
+    let taken: f32 = 0.0
+    let springs: u64 = 0
+    for it in items {
+        taken += it.given_out[main]
+        for side in it.springs[main] { if side { springs += 1 } }
+    }
+    let free = f.inner_size[main] - (gaps(f, items.len()) + taken)
+    if free > 0.0 && springs > 0 {
+        let each = free / springs.to_f32()
+        for it in mut items { for side in 0..2 { if it.springs[main][side] { it.margin[main][side] = each } } }
+        free = 0.0
+    }
+    let count = items.len().to_f32()
+    // Where there is nothing to spread, spreading is starting: at the start whichever way the items run.
+    let how = how
+    let start: f32 = match how {
+        .Start => if reversed { free } else { 0.0 },
+        .End => if reversed { 0.0 } else { free },
+        .Center => free / 2.0,
+        .SpaceBetween => if free > 0.0 && items.len() <= 1 && reversed { free } else { 0.0 },
+        .SpaceAround => if free <= 0.0 { 0.0 } else if items.len() <= 1 { free / 2.0 } else { free / count / 2.0 },
+        .SpaceEvenly => if free <= 0.0 { 0.0 } else if items.len() <= 1 { free / 2.0 } else { free / (count + 1.0) },
+    }
+    let spread = if free <= 0.0 || items.len() <= 1 { 0.0 } else {
+        match how {
+            .SpaceBetween => free / (count - 1.0),
+            .SpaceAround => free / count,
+            .SpaceEvenly => free / (count + 1.0),
+            _ => 0.0,
+        }
+    }
+    for n in 0..items.len() {
+        let first = n == (if reversed { items.len() - 1 } else { 0 })
+        items[n].offset[main] = if first { start } else { f.gap + spread }
+    }
+}
+
+/// Sets each item across the box.
+priv fn align(f: Flow, breadth: f32, mut items: [Item]) {
+    let cross = f.cross
+    let lowest: f32 = 0.0
+    for it in items { lowest = lowest.max(it.baseline) }
+    for it in mut items {
+        let free = breadth - it.given_out[cross]
+        match (it.springs[cross][0], it.springs[cross][1]) {
+            (true, true) => it.margin[cross] = [free / 2.0, free / 2.0],
+            (true, false) => it.margin[cross][0] = free,
+            (false, true) => it.margin[cross][1] = free,
+            (false, false) => it.offset[cross] = match it.align {
+                .Start | .Stretch => 0.0,
+                .End => free,
+                .Center => free / 2.0,
+                .Baseline => if f.main == 0 { lowest - it.baseline } else { 0.0 },
+            },
+        }
+    }
+}
+
+/// Lays each item out where it goes.
+priv fn Tree.place_items(mut tree: Tree, f: Flow, reversed: bool, mut items: [Item]) {
+    let (main, cross) = (f.main, f.cross)
+    let along = f.padding[main][0]
+    let across = f.padding[cross][0]
+    for k in 0..items.len() {
+        let n = if reversed { items.len() - 1 - k } else { k }
+        let it = items[n]
+        let answer = tree.ask(it.of, .{
+            known: [.Some(it.given[0]), .Some(it.given[1])], definite: f.definite(it), parent: f.inner,
+            room: [
+                .Pixels((f.outer_size[0] - it.margins(0)).max(0.0)),
+                .Pixels((f.outer_size[1] - it.margins(1)).max(0.0)),
+            ],
+            place: true,
+        })
+        let on_main = along + it.offset[main] + it.margin[main][0]
+        let on_cross = across + it.offset[cross] + 0.0 + it.margin[cross][0]
+        items[n].baseline = (if main == 0 { on_cross } else { on_main }) + (answer.baseline ?? answer.size[1])
+        tree.put(it.of, f.pair(on_main + it.shift[main], on_cross + it.shift[cross]), answer.size, it.padding)
+        along += it.offset[main] + it.margins(main) + answer.size[main]
+    }
+}
+
+/// Where an absolute box with no insets on an axis goes: at an edge of its parent's inside, or in its
+/// middle.
+@derive(Copy, Eq)
+priv enum Edge { Start, Middle, End }
+
+/// Lays out the children that are not in the flow, and takes out those not shown.
+priv fn Tree.place_rest(mut tree: Tree, i: u64, s: Shape, f: Flow) {
+    let inside: [[f32; 2]; 2] = [
+        [f.padding[0][0], f.outer_size[0] - f.padding[0][1]], [f.padding[1][0], f.outer_size[1] - f.padding[1][1]],
+    ]
+    let k = i + 1
+    while k < tree.boxes[i].end {
+        let c = tree.boxes[k].shape
+        if !c.shown {
+            tree.ask(k, .{ place: true })
+            tree.put(k, [0.0; 2], [0.0; 2], [[0.0; 2]; 2])
+        } else if c.absolute {
+            let along: Edge = match s.justify {
+                .Start | .SpaceBetween => if s.reversed { .End } else { .Start },
+                .End => if s.reversed { .Start } else { .End },
+                _ => .Middle,
+            }
+            let across: Edge = match c.align_self ?? s.align { .End => .End, .Center => .Middle, _ => .Start }
+            tree.place_absolute(
+                k, f.outer_size, inside, if f.main == 0 { along } else { across },
+                if f.main == 0 { across } else { along },
+            )
+        }
+        k = tree.boxes[k].end
+    }
+}
+
+/// One axis of an absolute box.
+@derive(Copy)
+priv struct Anchor {
+    whole: f32
+    inset: [Option<f32>; 2]
+    margin: [Option<f32>; 2]
+    /// Its parent's inside, and where in it the box goes with no insets.
+    inside: [f32; 2]
+    edge: Edge
+}
+
+priv fn Anchor.of(s: Shape, axis: u64, whole: [f32; 2], inside: [[f32; 2]; 2], edge: Edge) -> Anchor {
+    let width: Option<f32> = .Some(whole[0])
+    let long: Option<f32> = .Some(whole[axis])
+    .{
+        whole: whole[axis], inside: inside[axis], edge,
+        inset: [s.inset[axis][0].of(long), s.inset[axis][1].of(long)],
+        margin: [s.margin[axis][0].of(width), s.margin[axis][1].of(width)],
+    }
+}
+
+/// What the box is placed within: the parent less its insets.
+priv fn Anchor.bounds(a: Anchor) -> [f32; 2] {
+    let bounds: [f32; 2] = match (a.inset[0], a.inset[1]) {
+        (.Some(start), .Some(end)) => [start, a.whole - end],
+        (.Some(start), .None) => [start, a.whole],
+        (.None, .Some(end)) => [0.0, a.whole - end],
+        (.None, .None) => match a.edge {
+            .Start => [a.inside[0], a.whole],
+            .End => [0.0, a.inside[1]],
+            .Middle => {
+                let middle = (a.inside[0] + a.inside[1]) / 2.0
+                let after = a.whole - middle
+                if middle.abs() <= after.abs() { [0.0, 2.0 * middle] } else { [a.whole - 2.0 * after, a.whole] }
+            }
+        },
+    }
+    if bounds[1] < bounds[0] {
+        if a.inset[0] is .None && a.inset[1] is .Some(_) { bounds[0] = bounds[1] } else { bounds[1] = bounds[0] }
+    }
+    bounds
+}
+@inline priv fn Anchor.pinned(a: Anchor) -> bool { a.inset[0] is .Some(_) && a.inset[1] is .Some(_) }
+priv fn Anchor.stretched(a: Anchor) -> f32 {
+    let b = a.bounds()
+    (b[1] - b[0] - ((a.margin[0] ?? 0.0) + (a.margin[1] ?? 0.0))).max(0.0)
+}
+
+/// Where the box starts, `size` long and aligned `how` (down only) between its insets.
+priv fn Anchor.place(a: Anchor, size: f32, how: Option<Align>, down: bool) -> f32 {
+    let b = a.bounds()
+    let margin: [f32; 2] = [a.margin[0] ?? 0.0, a.margin[1] ?? 0.0]
+    if !a.pinned() {
+        let outer = size + margin[0] + margin[1]
+        return match (a.inset[0], a.inset[1]) {
+            (.Some(_), _) => b[0] + margin[0],
+            (_, .Some(_)) => b[1] - size - margin[1],
+            _ => margin[0] + (match a.edge {
+                .Start => a.inside[0],
+                .End => a.inside[1] - outer,
+                .Middle => (a.inside[0] + a.inside[1] - outer) / 2.0,
+            }),
+        }
+    }
+    let free = b[1] - b[0] - size
+    match (a.margin[0], a.margin[1]) {
+        (.None, .None) => return b[0] + (if free < 0.0 && !down { 0.0 } else { free / 2.0 }),
+        (.None, .Some(end)) => return b[0] + (free - end),
+        (.Some(start), .None) => return b[0] + start,
+        _ => {}
+    }
+    let outer = size + margin[0] + margin[1]
+    let start = match how {
+        .Some(.Center) => (b[0] + b[1] - outer) / 2.0,
+        .Some(.End) => b[1] - outer,
+        _ => b[0],
+    }
+    if outer > b[1] - b[0] && how is .Some(_) {
+        // Too long for between its insets: kept in the parent where it fits there.
+        let limit: [f32; 2] = [b[0].min(0.0), b[1].max(a.whole)]
+        start = if outer <= limit[1] - limit[0] { start.min(limit[1] - outer).max(limit[0]) } else { limit[0] }
+    }
+    start + margin[0]
+}
+
+priv fn held(size: [Option<f32>; 2], least: [Option<f32>; 2], most: [Option<f32>; 2]) -> [Option<f32>; 2] {
+    [known_between(size[0], least[0], most[0]), known_between(size[1], least[1], most[1])]
+}
+
+priv fn Tree.place_absolute(mut tree: Tree, i: u64, whole: [f32; 2], inside: [[f32; 2]; 2], x: Edge, y: Edge) {
+    let s = tree.boxes[i].shape
+    let of: [Option<f32>; 2] = [.Some(whole[0]), .Some(whole[1])]
+    let padding = sides_of(s.padding, of[0])
+    let pad = sums_of(padding)
+    let own = s.own(of)
+    let anchors = [Anchor.of(s, 0, whole, inside, x), Anchor.of(s, 1, whole, inside, y)]
+    let least: [Option<f32>; 2] = [
+        .Some((own.least[0] ?? pad[0]).max(pad[0])), .Some((own.least[1] ?? pad[1]).max(pad[1])),
+    ]
+    let most = own.most
+    let known = held(own.size, least, most)
+    let stretched = [anchors[0].stretched(), anchors[1].stretched()]
+    if known[0] is .None && anchors[0].pinned() {
+        known[0] = .Some(stretched[0])
+        known = held(proportioned(known, s.ratio), least, most)
+    }
+    let fills = match s.align_self { .None | .Some(.Stretch) => true, _ => false }
+    if known[1] is .None && anchors[1].pinned() && fills {
+        known[1] = .Some(stretched[1])
+        known = held(proportioned(known, s.ratio), least, most)
+    }
+    let room: [Room; 2] = [
+        .Pixels(between(stretched[0], least[0], own.most[0])), .Pixels(between(stretched[1], least[1], own.most[1])),
+    ]
+    if known[0] is .None || known[1] is .None {
+        let measured = tree.ask(i, .{ known, parent: of, room }).size
+        known = [.Some(known[0] ?? measured[0]), .Some(known[1] ?? measured[1])]
+    }
+    let size = [between(known[0] ?? 0.0, least[0], own.most[0]), between(known[1] ?? 0.0, least[1], own.most[1])]
+    tree.ask(i, .{ known: [.Some(size[0]), .Some(size[1])], parent: of, room, place: true })
+    tree.put(i, [anchors[0].place(size[0], .None, false), anchors[1].place(size[1], s.align_self, true)], size, padding)
+}

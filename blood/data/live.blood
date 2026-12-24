@@ -1,0 +1,240 @@
+/// The data files a game's tables and settings are read from: put in its atlas when it starts, and in a running
+/// world as they change, so a server started to follow its data needs no restart for an edited file.
+///
+/// A driver looks at the directories the game names (`Hosting.live_data`) every [[POLL_MS]] ([[LiveFiles.look]]),
+/// by each file's size and time. Once a change has stood still for one look (an editor writes a file in steps), it
+/// has every `.json` file of each directory that changed, and uses the game's `ig.kernel.LIVE_DATA_TOOL` with them in
+/// every partition it hosts. The op is recorded like any, so a replay applies the same files at the same tick; what
+/// the tool does with them is [[follow_files]].
+namespace ig.data
+
+/// How often a driver looks at the files, milliseconds.
+pub const POLL_MS: u64 = 400
+
+// ---- Tables and settings ----
+
+/// Put what `pack` holds of the files `atlas`'s tables and settings are read from ([[Pack.hold_tables]] has them
+/// all) in it: every definition of a keyed table that names a directory, every setting. For a feature's
+/// `rules.atlas`. Fails naming the first file that does not read, or that the data has but nobody held.
+pub fn fill_atlas<S: ig.kernel.Columns + std.Storable>(
+    mut atlas: ig.kernel.World<S>, pack: Pack
+) fails { ig.kernel.BadDefs } {
+    let tables = ig.kernel.tables_of<S>()
+    for i in 0..tables.len() {
+        let t = tables[i]
+        if t.path.len() == 0 { continue }
+        if t.form == .Setting {
+            if held_text(pack, t.path)? is .Some(text) { let _ = atlas.apply_setting(i, text)? }
+            continue
+        }
+        let drafts: Vec<ig.kernel.RawDraft> = []
+        for file in definition_files(pack, t.path)? {
+            let key: str = file.name[..file.name.len() - 5].clone()
+            let read: Result<Vec<u8>, ig.kernel.BadDefs> =
+                try ig.kernel.Columns.table_file<S>(i, key, file.text)
+            match move read {
+                .Ok(row) => drafts.push(ig.kernel.RawDraft { key, row, source: file.text.clone() }),
+                .Err(why) => fail ig.kernel.BadDefs { why: "${t.path}/${file.name}: ${why.why}" },
+            }
+        }
+        if drafts.len() > 0 { let _ = atlas.put_raw(i, drafts)? }
+    }
+}
+
+/// Have every file the tables and settings of `S` are read from here, from the data directory.
+pub fn Pack.hold_tables<S: ig.kernel.Columns>(mut p: Pack)
+    needs { std.sys.Fs } fails { std.sys.IoError, BadData }
+{
+    for t in ig.kernel.tables_of<S>() {
+        if t.path.len() == 0 { continue }
+        if t.form == .Setting { let _ = p.file(t.path)? } else { p.hold(t.path)? }
+    }
+}
+
+/// The `.json` files directly in `dir` that are here.
+priv fn definition_files(pack: Pack, dir: str) -> Vec<ig.kernel.DataFile> fails { ig.kernel.BadDefs } {
+    let out: Vec<ig.kernel.DataFile> = []
+    for name in pack.paths(dir) {
+        if name.contains("/") || !name.ends_with(".json") { continue }
+        if held_text(pack, "$dir/$name")? is .Some(text) {
+            out.push(ig.kernel.DataFile { name: name.clone(), text })
+        }
+    }
+    out
+}
+
+/// The text of `path`, if the data has it.
+priv fn held_text(pack: Pack, path: str) -> Option<str> fails { ig.kernel.BadDefs } {
+    let text = pack.text(path)
+    if text is .None && !(pack.entry(path) is .None) {
+        fail ig.kernel.BadDefs { why: "$path: is not held as text (`Pack.hold_tables` holds what the tables are read from)" }
+    }
+    text
+}
+
+/// The texts of files that changed, by path relative to the data directory: every `.json` file directly in each
+/// directory something changed in. As JSON, an object: the `files` of `ig.kernel.LIVE_DATA_TOOL`.
+@derive(std.Json)
+@std.Json(transparent)
+pub struct Changed { texts: std.Map<str, str> }
+
+/// Have world `w` play by the files that changed: the definitions it holds of a keyed table as its files say now,
+/// and each setting whose file is among them. The keys of the definitions and the files of the settings that
+/// changed. Refused, changing nothing, if a file does not parse, or if one was added, taken away or renamed against
+/// the atlas's (whose presentation clients read from the data they loaded).
+pub fn follow_files<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    game: ig.kernel.Game<S, C>, mut w: ig.kernel.World<S>, changed: Changed
+) -> Vec<str> fails { ig.kernel.BadDefs } {
+    let tables = ig.kernel.tables_of<S>()
+    let follows: Vec<ig.kernel.Follow> = []
+    for i in 0..tables.len() {
+        let t = tables[i]
+        if t.path.len() == 0 { continue }
+        if t.form == .Setting {
+            if changed.texts.get_view(t.path) is .Some(text) { ig.kernel.check_setting<S>(i, text)? }
+            continue
+        }
+        let files: Vec<ig.kernel.DataFile> = []
+        for path in changed.paths() {
+            if under(t.path, path) is .Some(at) && !path[at..].contains("/") {
+                files.push(ig.kernel.DataFile { name: path[at..].clone(), text: changed.texts.get_cloned(path) ?? "" })
+            }
+        }
+        if files.len() > 0 { follows.push(game.read_files(w, i, files)?) }
+    }
+    let out: Vec<str> = []
+    while follows.try_remove(0) is .Some(follow) {
+        let keys = game.follow(mut w, follow)?
+        for key in keys { out.push(key.clone()) }
+    }
+    for i in 0..tables.len() {
+        if tables[i].form != .Setting { continue }
+        if changed.texts.get_view(tables[i].path) is .Some(text) {
+            if w.apply_setting(i, text)? { out.push(tables[i].path.clone()) }
+        }
+    }
+    out
+}
+
+priv fn Changed.paths(c: Changed) -> Vec<str> {
+    let paths = c.texts.keys()
+    paths.sort()
+    paths
+}
+
+// ---- Watching ----
+
+/// The files directly in some directories of a data directory, as they were last looked at.
+pub struct LiveFiles {
+    priv root: str
+    priv dirs: Vec<str>
+    priv last: Vec<Seen>
+    /// As they were when the last change was taken ([[LiveFiles.taken]]).
+    priv taken: Vec<Seen>
+}
+
+/// What a look saw of one file.
+@derive(Eq)
+priv struct Seen { dir: u64, name: str, size: u64, modified: std.time.Timestamp }
+
+/// Watch directories `dirs` (relative to the data directory `root`, `/` between names; `""`: itself), from how they are
+/// now.
+pub fn LiveFiles.watch(root: str, dirs: [str]) -> LiveFiles needs { std.sys.Fs } {
+    let live = LiveFiles { root: root.clone(), dirs: dirs.to_vec(), last: [], taken: [] }
+    live.last = live.seen()
+    live.taken = live.last.clone()
+    live
+}
+
+/// Look at the files: what changed since the last change was taken, once it has stood still from one look to the
+/// next. It is had again at every look until [[LiveFiles.taken]] says it reached the worlds. Fails if a file cannot
+/// be read now: the next look tries again.
+pub fn LiveFiles.look(mut live: LiveFiles) -> Option<Changed>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let now = live.seen()
+    let settled = now == live.last
+    live.last = now
+    if !settled || live.last == live.taken { return .None }
+    let texts = std.Map.new<str, str>()
+    for dir in 0..live.dirs.len() {
+        if !live.changed(dir) { continue }
+        for file in live.last {
+            if file.dir != dir { continue }
+            let path = in_dir(live.dirs[dir], file.name)
+            let _ = texts.insert(path.clone(), std.sys.Fs.read_text(std.path.join(live.root, path))?)
+        }
+    }
+    .Some(Changed { texts })
+}
+
+/// The change the last [[LiveFiles.look]] had reached the worlds. The directories it was in.
+pub fn LiveFiles.taken(mut live: LiveFiles) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for dir in 0..live.dirs.len() { if live.changed(dir) { dirs.push(live.dirs[dir].clone()) } }
+    live.taken = live.last.clone()
+    dirs
+}
+
+/// The path of file `name` of `dir` (`""`: the data directory itself).
+priv fn in_dir(dir: str, name: str) -> str { if dir == "" { name.clone() } else { "$dir/$name" } }
+
+/// Whether directory `dir` is not as it was taken.
+priv fn LiveFiles.changed(live: LiveFiles, dir: u64) -> bool { files_of(live.last, dir) != files_of(live.taken, dir) }
+
+priv fn files_of(seen: [Seen], dir: u64) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for file in seen { if file.dir == dir { out.push(file.clone()) } }
+    out
+}
+
+/// Every `.json` file directly in each directory, by name. One that goes while it is looked at is not there.
+priv fn LiveFiles.seen(live: LiveFiles) -> Vec<Seen> needs { std.sys.Fs } {
+    let out: Vec<Seen> = []
+    for dir in 0..live.dirs.len() {
+        let folder = std.path.join(live.root, live.dirs[dir])
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(folder)
+        let .Ok(entries) = listed else { continue }
+        for entry in entries {
+            if entry.kind != .File || !entry.name.ends_with(".json") { continue }
+            let stat: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(std.path.join(folder, entry.name))
+            let .Ok(stat) = stat else { continue }
+            out.push(Seen { dir, name: entry.name.clone(), size: stat.len, modified: stat.modified })
+        }
+    }
+    out
+}
+
+// ---- In a game ----
+
+/// Have a game follow its data while it runs: the tool a server started with `--live-data` uses
+/// (`ig.kernel.LIVE_DATA_TOOL`), doing what [[follow_files]] does. It answers with the definitions and settings that
+/// changed. A game that keeps something worked out from its settings keys it by theirs (`ig.kernel.Setting.node`).
+pub fn follow_live<S: ig.kernel.Columns + std.Storable, C: std.Storable>(mut rules: ig.kernel.Rules<S, C>) {
+    rules.tool(
+        ig.kernel.Tool {
+            name: ig.kernel.LIVE_DATA_TOOL, group: "data", summary: "Play by the data files as they are now",
+            params: [
+                ig.kernel.Param.text("files", "the changed files' texts by path, a JSON object", MAX_CHANGED),
+                ig.kernel.Param.text("level", "the level the world was built from", 256).optional(),
+            ],
+        },
+        live_tool<S, C>,
+    )
+}
+
+/// The most text of changed files taken at once, bytes.
+priv const MAX_CHANGED: u64 = 64 << 20
+
+priv fn live_tool<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut w: ig.kernel.World<S>, _actor: Option<ig.kernel.ActorId>, args: ig.kernel.Args, game: ig.kernel.Game<S, C>
+) -> Result<str, ig.kernel.BadUse> {
+    try {
+        let files = args.text("files")?
+        let changed: Changed = std.json.decode(files) catch {
+            bad => fail ig.kernel.BadUse { why: "files: ${bad.format()}" }
+        }
+        let keys = follow_files(game, mut w, changed) catch { bad => fail ig.kernel.BadUse { why: bad.why.clone() } }
+        std.json.encode(keys)
+    }
+}

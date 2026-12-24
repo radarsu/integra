@@ -1,0 +1,277 @@
+/// Lays text out in lines: each glyph where it is drawn, for a label or a wrapped paragraph.
+///
+/// The rules are those of `parley` (Apache-2.0 or MIT), which the Rust engine lays out with, so that a
+/// text is as wide here as there and wraps at the same words. Widths are added up in 32 bits in its
+/// order, for the same bits.
+namespace ig.font
+
+/// How a text is set.
+@derive(Copy)
+pub struct Style {
+    /// The font's em square, in pixels.
+    pub px: f32
+    /// Added between letters.
+    pub spacing: f32 = 0.0
+    /// The width lines wrap at, by words where they can and within one that is too long for a line.
+    pub wrap: Option<f32> = .None
+    pub align: Align = .Left
+}
+
+/// Which edge of the box lines stand against: the width they wrap at, or else that of the longest.
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+/// A glyph and where its pen position is: from its line's left edge, and from its baseline, y down.
+@derive(Copy, Show)
+pub struct Glyph { pub id: u16, pub at: ig.math.Vec2 }
+
+/// A line: its glyphs, `from..to` of the layout's, and its width without the space it was broken at.
+@derive(Copy, Show)
+pub struct Line { pub from: u64, pub to: u64, pub width: f32 }
+
+/// A text laid out. Its box is `width` by `height`; the first baseline is `ascent` from the top and
+/// each other one `line_height` below the one before it. All in pixels.
+@derive(Show)
+pub struct Layout {
+    pub glyphs: Vec<Glyph>
+    pub lines: Vec<Line>
+    pub width: f32
+    pub height: f32
+    pub ascent: f32
+    pub line_height: f32
+}
+
+/// Between baselines, in ems.
+priv const LINE_HEIGHT: f32 = 1.2
+
+/// What stays together on a line: what a reader sees as one character, or several the font has one
+/// glyph for. `from..to` are its glyphs, in the order they are drawn.
+@derive(Copy)
+priv struct Atom {
+    from: u64
+    to: u64
+    run: u64
+    /// With the space after it, `gap`.
+    advance: f32
+    gap: f32
+    /// A line may be broken before it.
+    wraps: bool
+    /// Space: past the end of a line it counts for nothing.
+    hangs: bool
+    newline: bool
+}
+
+/// A line as it is broken: its atoms, how wide they are, and whether it ran out of room.
+@derive(Copy)
+priv struct Broken { from: u64, to: u64, advance: f32, wrapped: bool }
+
+/// Lays `text` out in this font. Newlines end lines; a text ending in one has an empty line after it,
+/// and an empty text is one empty line.
+pub fn Font.layout(font: Font, text: str, style: Style) -> Layout {
+    let chars: Vec<u32> = Vec.with_capacity(text.len())
+    for char in text.chars() {
+        let c: u32 = char
+        chars.push(c)
+    }
+    let kinds = [kind_of(c) for c in chars]
+    let starts = grapheme_starts(text)
+    let levels = bidi_levels(chars, kinds)
+    let runs = cut_runs(kinds, levels.of, mut starts)
+    let scale = style.px / font.em
+
+    let slots: Vec<Slot> = Vec.with_capacity(chars.len())
+    let atoms: Vec<Atom> = Vec.with_capacity(chars.len())
+    let wraps = if style.wrap is .Some(_) { soft_wraps(kinds) } else { Vec.filled(chars.len(), false) }
+    for r in 0..runs.len() {
+        let shaped = shape_run(font, chars, kinds, starts, runs[r], style.spacing.abs() >= std.f32.EPSILON)
+        gather(shaped, slots.len(), chars, starts, wraps, runs[r], r, scale, style, mut atoms)
+        slots.append_copy(shaped)
+    }
+
+    let broken = break_lines(atoms, style.wrap ?? std.f32.INFINITY)
+    let glyphs: Vec<Glyph> = Vec.with_capacity(slots.len())
+    let lines: Vec<Line> = Vec.with_capacity(broken.len())
+    let hanging = [hanging_width(atoms, runs, line, levels.base, style.wrap) for line in broken]
+    let widest: f32 = 0.0
+    for l in 0..broken.len() { widest = widest.max(broken[l].advance - hanging[l]) }
+    for l in 0..broken.len() {
+        let from = glyphs.len()
+        let free = (style.wrap ?? widest) - broken[l].advance + hanging[l]
+        // Text that runs right to left ends, and hangs, on the left.
+        let left = if levels.base == 0 { 0.0 } else { -hanging[l] + (if free <= 0.0 { free } else { 0.0 }) }
+        if free > 0.0 { left += match style.align { .Left => 0.0, .Center => free * 0.5, .Right => free } }
+        place_line(slots, atoms, runs, broken[l], left, scale, mut glyphs)
+        let trailing = if glyphs.len() == from { 0.0 } else { style.spacing }
+        let width = broken[l].advance - hanging[l] - trailing
+        lines.push(.{ from, to: glyphs.len(), width: if width > 0.0 { width } else { 0.0 } })
+    }
+    let width: f32 = 0.0
+    for l in lines { width = width.max(l.width) }
+
+    // Baselines are on whole pixels, the font's own height in the middle of the line's.
+    let over = (font.ascent * scale).round()
+    let under = (font.descent * scale).round()
+    let ascent = over + ((LINE_HEIGHT * style.px - (over + under)) / 2.0).floor()
+    let line_height = ascent + (LINE_HEIGHT * style.px - ascent)
+    let height = (lines.len().to_f64() * line_height.to_f64()).to_f32()
+    .{ glyphs, lines, width: width.ceil(), height, ascent, line_height }
+}
+
+/// Cuts a text where its level or script changes. What every script shares (spaces, digits) goes with
+/// what comes before it, or at the start with what comes after. Every run starts a character.
+priv fn cut_runs(kinds: [u32], levels: [u8], mut starts: Vec<bool>) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let script: u32 = 0
+    for i in 0..kinds.len() {
+        let own = script_of(kinds[i])
+        if own != 0 && script == 0 { for r in mut runs { r.rightward_script = is_rightward(kinds[i]) } }
+        let cut = i == 0 || levels[i] != levels[i - 1] || (own != 0 && script != 0 && own != script)
+        if cut {
+            let rightward_script = if own != 0 { is_rightward(kinds[i]) }
+                else { i > 0 && runs[runs.len() - 1].rightward_script }
+            runs.push(.{ from: i, to: i, level: levels[i], rightward_script })
+            starts[i] = true
+        }
+        runs[runs.len() - 1].to = i + 1
+        if own != 0 { script = own }
+    }
+    runs
+}
+
+/// Gathers a run's glyphs into atoms, in the order the text is read. `first` is how many glyphs the
+/// runs before it have.
+priv fn gather(
+    shaped: [Slot], first: u64, chars: [u32], starts: [bool], wraps: [bool], run: Run, number: u64, scale: f32,
+    style: Style, mut atoms: Vec<Atom>,
+) {
+    let own = atoms.len()
+    let done: u64 = 0
+    while done < shaped.len() {
+        // The next glyphs of one cluster: from the right where that is the way to read them.
+        let from = if is_reversed(run) { shaped.len() - done - 1 } else { done }
+        let to = from + 1
+        let cluster = shaped[from].cluster
+        if is_reversed(run) {
+            while from > 0 && shaped[from - 1].cluster == cluster { from -= 1 }
+        } else {
+            while to < shaped.len() && shaped[to].cluster == cluster { to += 1 }
+        }
+        done += to - from
+        let c = cluster.to_u64()
+        let newline = is_newline(chars[c])
+        let advance: f32 = 0.0
+        if !newline { for i in from..to { advance += shaped[i].advance.to_f32() * scale } }
+        let to = if newline { from } else { to }
+        if starts[c] || atoms.len() == own {
+            let end = c + 1
+            while end < run.to && !starts[end] { end += 1 }
+            let hangs = style.wrap is .Some(_) && !chars[c..end].any({ x => !is_hanging(x) })
+            let atom = Atom {
+                from: first + from, to: first + to, run: number, advance, gap: 0.0, wraps: wraps[c], hangs, newline,
+            }
+            atoms.push(atom)
+            continue
+        }
+        let atom = atoms.len() - 1
+        if from == to { continue }
+        atoms[atom].advance += advance
+        atoms[atom].from = std.num.min(atoms[atom].from, first + from)
+        atoms[atom].to = std.num.max(atoms[atom].to, first + to)
+    }
+    for a in own..atoms.len() {
+        if atoms[a].newline { continue }
+        atoms[a].advance += style.spacing
+        atoms[a].gap = style.spacing
+    }
+}
+
+priv fn is_newline(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 }
+priv fn is_hanging(c: u32) -> bool { c == ' ' || c == '\t' || c == 0x3000 || is_newline(c) }
+
+/// Fills lines of `room` with atoms: broken at newlines, else at the last place a line may be, else
+/// within a word.
+priv fn break_lines(atoms: [Atom], room: f32) -> Vec<Broken> {
+    let lines: Vec<Broken> = []
+    let from: u64 = 0
+    let x: f32 = 0.0
+    // The last places this line may end, and its width up to there.
+    let between_words: Option<(u64, f32)> = .None
+    let anywhere: Option<(u64, f32)> = .None
+    let i: u64 = 0
+    while i < atoms.len() {
+        if atoms[i].newline {
+            lines.push(.{ from, to: i + 1, advance: x, wrapped: false })
+        } else {
+            if x != 0.0 { if atoms[i].wraps { between_words = .Some((i, x)) } else { anywhere = .Some((i, x)) } }
+            let next = x + atoms[i].advance
+            if next <= room || atoms[i].hangs || (between_words is .None && anywhere is .None) {
+                x = next
+                i += 1
+                continue
+            }
+            let (to, advance) = between_words ?? (anywhere ?? (i, x))
+            lines.push(.{ from, to, advance, wrapped: true })
+        }
+        from = lines[lines.len() - 1].to
+        i = from
+        x = 0.0
+        between_words = .None
+        anywhere = .None
+    }
+    lines.push(.{ from, to: atoms.len(), advance: x, wrapped: false })
+    lines
+}
+
+/// How much of a line's width is space at its end that does not count: all of it where the line was
+/// wrapped, else what does not fit.
+priv fn hanging_width(atoms: [Atom], runs: [Run], line: Broken, base: u8, wrap: Option<f32>) -> f32 {
+    let .Some(room) = wrap else { return 0.0 }
+    let hanging: f32 = 0.0
+    let i = line.to
+    while i > line.from && atoms[i - 1].hangs && runs[atoms[i - 1].run].level == base {
+        i -= 1
+        hanging += atoms[i].advance
+    }
+    if line.wrapped { hanging } else { hanging.min(line.advance - room).max(0.0) }
+}
+
+/// Places a line's glyphs from `left` on, its runs in the order they are drawn: the longest stretch at
+/// the highest level is turned round first, then that at the next, down to the lowest odd one (L2).
+priv fn place_line(
+    slots: [Slot], atoms: [Atom], runs: [Run], line: Broken, left: f32, scale: f32, mut glyphs: Vec<Glyph>,
+) {
+    let pieces: Vec<(u64, u64)> = []
+    for i in line.from..line.to {
+        if i == line.from || atoms[i].run != atoms[i - 1].run { pieces.push((i, i)) }
+        pieces[pieces.len() - 1].1 = i + 1
+    }
+    let highest: u8 = 0
+    for p in pieces { highest = std.num.max(highest, runs[atoms[p.0].run].level) }
+    for down in 0..highest {
+        let level = highest - down
+        let i: u64 = 0
+        while i < pieces.len() {
+            let end = i
+            while end < pieces.len() && runs[atoms[pieces[end].0].run].level >= level { end += 1 }
+            for k in 0..(end - i) / 2 { pieces.swap(i + k, end - 1 - k) }
+            i = end + 1
+        }
+    }
+    let before: f32 = 0.0
+    for (from, to) in pieces {
+        let pen = before + left
+        let across: f32 = 0.0
+        for k in 0..to - from {
+            let atom = if is_reversed(runs[atoms[from].run]) { atoms[to - 1 - k] } else { atoms[from + k] }
+            if atom.from == atom.to { continue }
+            across += atom.advance
+            for i in atom.from..atom.to {
+                let s = slots[i]
+                glyphs.push(.{ id: s.glyph, at: ig.math.vec2(s.x.to_f32() * scale + pen, -(s.y.to_f32() * scale)) })
+                let last = i + 1 == atom.to
+                pen += s.advance.to_f32() * scale + (if last { atom.gap } else { 0.0 })
+            }
+        }
+        before += across
+    }
+}

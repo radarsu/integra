@@ -1,0 +1,114 @@
+/// Signals as bytes, and what of a tick's leaves the driver.
+///
+/// ```text
+/// batch*   tick:u64 count:u32 signal*
+/// signal   kind:u16 ordinal:u16 value
+/// ```
+///
+/// A kind is its place among those the rules registered, which a server and its clients agree on
+/// ([[Layout]]'s fingerprint), and its parties are read back from the value.
+namespace ig.kernel
+
+/// The kinds of signals a game's rules emit, in the order they were registered: what the wire counts
+/// them by. Plain data, so any thread may hold them.
+pub struct SignalKinds { priv list: Vec<SignalKind> }
+
+@derive(Copy)
+priv struct SignalKind { kind: u32, size: u64, private: bool, own: bool, parties: PartyPlaces }
+
+pub fn Rules.signal_kinds<S, C>(r: Rules<S, C>) -> SignalKinds from {} {
+    let list: Vec<SignalKind> = []
+    for s in r.signals { list.push(SignalKind { kind: s.kind, size: s.size, private: s.private, own: s.own, parties: s.parties }) }
+    SignalKinds { list }
+}
+
+/// The place of `kind`. It must be registered: a rule may emit no other.
+priv fn SignalKinds.place(kinds: SignalKinds, kind: u32) -> u64 {
+    let at: u64 = 0
+    while at < kinds.list.len() && kinds.list[at].kind != kind { at += 1 }
+    assert at < kinds.list.len()
+    at
+}
+
+/// The parties of a signal of this kind held as `bytes`: [[Signal.parties]].
+priv fn SignalKind.parties_of(k: SignalKind, bytes: [u8]) -> Parties {
+    Parties { first: party_at(bytes, k.parties.first), second: party_at(bytes, k.parties.second) }
+}
+
+priv fn party_at(bytes: [u8], at: u64) -> EntityId {
+    if at == NO_PARTY { NOBODY } else { EntityId { raw: std.bytes.load_u64_le(bytes, at) } }
+}
+
+/// Keep only the signals `keep` says, by their place, each with the key it had: [[Signals.filtered]] in
+/// the storage already here.
+pub fn Signals.retain(mut s: Signals, keep: (Signals, u64) -> bool) {
+    let (rows, end): (u64, u64) = (0, 0)
+    for i in 0..s.rows.len() {
+        if !keep(s, i) { continue }
+        let r = s.rows[i]
+        let (from, size) = (r.start.to_u64(), (r.end - r.start).to_u64())
+        if from != end { for k in 0..size { s.bytes[end + k] = s.bytes[from + k] } }
+        s.rows[rows] = SignalRow { start: end.to_u32(), end: (end + size).to_u32(), ..r }
+        rows += 1
+        end += size
+    }
+    s.rows.truncate(rows)
+    s.bytes.truncate(end)
+}
+
+/// Drop the private ones: what is left may leave the driver, for a client or a screening.
+pub fn Signals.without_private(mut s: Signals, kinds: SignalKinds) {
+    s.retain { s, i => !kinds.list[kinds.place(s.rows[i].kind)].private }
+}
+
+/// Of the signals that are one client's alone, keep only those of the client playing `avatar`
+/// ([[NOBODY]]: none), and of the others every one: what a driver sends a client, after the game's view.
+pub fn Signals.own_to(mut s: Signals, kinds: SignalKinds, avatar: EntityId) {
+    s.retain { s, i => !kinds.list[kinds.place(s.rows[i].kind)].own || (avatar != NOBODY && s.rows[i].parties.first == avatar) }
+}
+
+/// Append these to `out` as a batch. Batches appended one after another are read back by
+/// [[Signals.decode]].
+pub fn Signals.encode(s: Signals, kinds: SignalKinds, mut out: Vec<u8>) {
+    out.push_u64_le(s.tick)
+    out.push_u32_le(s.rows.len().to_u32())
+    for i in 0..s.rows.len() {
+        out.push_u16_le(kinds.place(s.rows[i].kind).to_u16())
+        out.push_u16_le(s.rows[i].ordinal.to_u16())
+        out.push_bytes(s.bytes(i))
+    }
+}
+
+/// Why bytes are not signals.
+@derive(Eq)
+pub struct BadSignals { why: str }
+
+impl std.Show for BadSignals {
+    fn show(b: BadSignals, mut out: str) { out.push("bad signals: ${b.why}") }
+}
+
+/// Every batch [[Signals.encode]] appended to `bytes`, in order.
+pub fn Signals.decode(kinds: SignalKinds, bytes: [u8]) -> Vec<Signals> fails { BadSignals } {
+    let r = std.bytes.Reader.new(bytes)
+    let batches: Vec<Signals> = []
+    let cut = BadSignals { why: "truncated" }
+    while r.remaining() > 0 {
+        let .Some(tick) = r.u64_le() else { fail cut }
+        let .Some(count) = r.u32_le() else { fail cut }
+        let batch = Signals.new(tick)
+        for _ in 0..count {
+            let .Some(kind) = r.u16_le() else { fail cut }
+            let .Some(ordinal) = r.u16_le() else { fail cut }
+            if kind.to_u64() >= kinds.list.len() { fail BadSignals { why: "no signal kind $kind" } }
+            let info = kinds.list[kind.to_u64()]
+            let .Some(value) = r.take(info.size) else { fail cut }
+            let start = batch.bytes.len().to_u32()
+            batch.bytes.push_bytes(value)
+            batch.rows.push(SignalRow {
+                kind: info.kind, ordinal: ordinal.to_u32(), parties: info.parties_of(value), start, end: batch.bytes.len().to_u32(),
+            })
+        }
+        batches.push(batch)
+    }
+    batches
+}

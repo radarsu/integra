@@ -1,0 +1,481 @@
+/// What the font does to a run of glyphs beyond placing one after another: its substitutions (`GSUB`:
+/// `f` and `i` made one, a colon raised between digits) and its kerning (`GPOS` pairs, or the older
+/// `kern` table when it has none).
+///
+/// The features a text gets are those every browser turns on unasked: ccmp, locl, rlig, calt, clig,
+/// liga, rclt, and kern and dist. Whichever of them asks for a kind of lookup this does not do refuses
+/// the font when it is loaded. `frac`, which HarfBuzz turns on around U+2044, is left out: it needs a
+/// font that names that character in it, and the engine's do not. How glyphs that are never seen are
+/// passed over when a rule looks for its next one is HarfBuzz's way ([[Passing]]).
+namespace ig.font
+
+priv struct Features {
+    /// In the order they run, which is that of the font's list.
+    substitutions: Vec<Lookup>
+    kerning: Vec<Lookup>
+    /// For each glyph, a bit for each of `substitutions` and then each of `kerning` that may start at
+    /// it: most glyphs have none, and most text needs no lookup at all.
+    starts: Vec<u32>
+    /// The pairs of a `kern` table: where they start, and how many.
+    pairs: Option<Table>
+    /// Where the list of substitutions is, for those that run others.
+    rules: u64
+}
+
+priv struct Lookup {
+    kind: LookupKind
+    /// Where each of its subtables is; the first that applies is the one that does.
+    subtables: Vec<u64>
+    /// Left out of letter-spaced text, whose letters should not touch.
+    joins_letters: bool
+}
+
+@derive(Copy, Eq)
+priv enum LookupKind {
+    /// A glyph for a glyph.
+    Single
+    /// Several for one.
+    Multiple
+    /// One for several.
+    Ligature
+    /// A single one, by what stands before and after.
+    Context
+    /// Two glyphs moved apart or together.
+    Pair
+}
+
+/// What a rule looking for the next glyph walks past.
+@derive(Copy, Eq)
+priv enum Passing {
+    /// For the parts of a ligature: joiners, but not the one that asks for no ligature.
+    Parts
+    /// For what stands around: joiners of both kinds.
+    Around
+}
+
+/// The lookups that fit in [[Features.starts]].
+priv const MAX_LOOKUPS: u64 = 32
+
+priv fn feature_tag(name: str) -> u64 { u32_at(name, 0) }
+
+priv fn read_features(data: [u8], glyphs: u64, marks_mapped: bool) -> Features fails { Error } {
+    if has_marks(data, glyphs, marks_mapped) { fail .Unsupported("marks placed on letters") }
+    let substitutions = read_lookups(data, "GSUB", ["ccmp", "locl", "rlig", "calt", "rclt"], ["clig", "liga"],
+        ["rvrn", "ltra", "ltrm", "rtla", "rtlm", "rand"])?
+    let kerning = read_lookups(data, "GPOS", ["kern", "dist"], [], ["mark", "mkmk", "curs", "abvm", "blwm"])?
+    if substitutions.len() + kerning.len() > MAX_LOOKUPS { fail .Unsupported("more than 32 lookups") }
+    let starts: Vec<u32> = Vec.filled(glyphs, 0)
+    let bit: u32 = 1
+    for lookup in substitutions {
+        note_starts(data, lookup, bit, mut starts)
+        bit = bit << 1
+    }
+    for lookup in kerning {
+        note_starts(data, lookup, bit, mut starts)
+        bit = bit << 1
+    }
+    let pairs: Option<Table> = if kerning.is_empty() { old_pairs(data) } else { .None }
+    let rules = if find_table(data, "GSUB") is .Some(gsub) { gsub.at + u16_at(data, gsub.at + 8) } else { 0 }
+    .{ substitutions, kerning, starts, pairs, rules }
+}
+
+priv fn note_starts(data: [u8], lookup: Lookup, bit: u32, mut starts: Vec<u32>) {
+    for at in lookup.subtables {
+        // The first input glyph's coverage, for a rule that has several.
+        let named = if lookup.kind == .Context { context_parts(data, at).input + 2 } else { at + 2 }
+        let coverage = at + u16_at(data, named)
+        for g in 0..starts.len() {
+            if covered(data, coverage, g) is .Some(_) { starts[g] = starts[g] | bit }
+        }
+    }
+}
+
+/// Whether the font has marks to put over and under letters, by its glyph classes or, when it has no
+/// classes, by there being glyphs for them.
+priv fn has_marks(data: [u8], glyphs: u64, mapped: bool) -> bool {
+    let .Some(gdef) = find_table(data, "GDEF") else { return mapped }
+    let classes = u16_at(data, gdef.at + 4)
+    if classes == 0 { return mapped }
+    for g in 0..glyphs { if class_of(data, gdef.at + classes, g) == 3 { return true } }
+    false
+}
+
+/// The lookups of a table that Latin text gets (or any, in a font that names no scripts), in the order of
+/// the font's list: those of the features in `always`, and where letters may touch those in `joining`. A
+/// feature in `refused` is one that would have to be done.
+priv fn read_lookups(
+    data: [u8], table: str, always: [str], joining: [str], refused: [str],
+) -> Vec<Lookup> fails { Error } {
+    let found: Vec<Lookup> = []
+    let .Some(place) = find_table(data, table) else { return found }
+    let at = place.at
+    let features = at + u16_at(data, at + 6)
+    let lookups = at + u16_at(data, at + 8)
+    // 0 for off, 1 for on where letters may join, 2 for on.
+    let on: Vec<u8> = Vec.filled(u16_at(data, lookups), 0)
+    let language = default_language(data, at + u16_at(data, at + 4))
+    if language == 0 { return found }
+    let required = u16_at(data, language + 2)
+    for i in 0..u16_at(data, language + 4) + 1 {
+        let feature = if i == 0 { required } else { u16_at(data, language + 4 + i * 2) }
+        if feature >= u16_at(data, features) { continue }
+        let tag = u32_at(data, features + 2 + feature * 6)
+        if refused.any({ name => feature_tag(name) == tag }) { fail .Unsupported("a feature it needs in $table") }
+        let level: u8 = if i == 0 || always.any({ name => feature_tag(name) == tag }) { 2 }
+            else if joining.any({ name => feature_tag(name) == tag }) { 1 } else { 0 }
+        let list = features + u16_at(data, features + 6 + feature * 6)
+        for j in 0..u16_at(data, list + 2) {
+            let lookup = u16_at(data, list + 4 + j * 2)
+            if lookup < on.len() { on[lookup] = std.num.max(on[lookup], level) }
+        }
+    }
+    for i in 0..on.len() {
+        if on[i] == 0 { continue }
+        let lookup = read_lookup(data, lookup_at(data, lookups, i), table == "GPOS")?
+        lookup.joins_letters = on[i] == 1
+        if lookup.kind == .Context { check_nested(data, lookups, lookup)? }
+        found.push(lookup)
+    }
+    found
+}
+
+/// Where the default language of the Latin script is, or of the default script, or 0.
+priv fn default_language(data: [u8], scripts: u64) -> u64 {
+    for wanted in ["latn", "DFLT", "dflt"] {
+        for i in 0..u16_at(data, scripts) {
+            if u32_at(data, scripts + 2 + i * 6) != feature_tag(wanted) { continue }
+            let script = scripts + u16_at(data, scripts + 6 + i * 6)
+            let language = u16_at(data, script)
+            return if language == 0 { 0 } else { script + language }
+        }
+    }
+    0
+}
+
+/// The kinds that only point at another's subtable, to reach further than 16 bits.
+priv const EXTENDS_SUBSTITUTION: u64 = 7
+priv const EXTENDS_POSITION: u64 = 9
+
+priv fn read_lookup(data: [u8], at: u64, positions: bool) -> Lookup fails { Error } {
+    // Bits 1 and 2: rules that pass over letters. The others pass over marks, of which there are none.
+    if u16_at(data, at + 2) & 6 != 0 { fail .Unsupported("lookups that skip letters") }
+    let extends = if positions { EXTENDS_POSITION } else { EXTENDS_SUBSTITUTION }
+    let subtables = subtables_of(data, at, extends)
+    let own = u16_at(data, at)
+    let number = if own == extends { u16_at(data, u16_at(data, at + 6) + at + 2) } else { own }
+    let kind: LookupKind = match (positions, number) {
+        (true, 2) => .Pair,
+        (false, 1) => .Single,
+        (false, 2) => .Multiple,
+        (false, 4) => .Ligature,
+        (false, 6) => .Context,
+        (_, _) => fail .Unsupported("a kind of lookup it needs"),
+    }
+    if kind == .Context && subtables.any({ s => u16_at(data, s) != 3 }) {
+        fail .Unsupported("contexts by glyph or class")
+    }
+    .{ kind, subtables, joins_letters: false }
+}
+
+/// A lookup, by its number in the list.
+priv fn lookup_at(data: [u8], list: u64, number: u64) -> u64 { list + u16_at(data, list + 2 + number * 2) }
+
+priv fn subtables_of(data: [u8], at: u64, extends: u64) -> Vec<u64> {
+    let subtables = [at + u16_at(data, at + 6 + i * 2) for i in 0..u16_at(data, at + 4)]
+    if u16_at(data, at) == extends { for s in mut subtables { s += u32_at(data, s + 4) } }
+    subtables
+}
+
+/// A context may run any lookup on what it matched: here, only single substitutions.
+priv fn check_nested(data: [u8], lookups: u64, lookup: Lookup) fails { Error } {
+    for at in lookup.subtables {
+        let actions = context_parts(data, at).actions
+        for i in 0..u16_at(data, actions) {
+            let nested = lookup_at(data, lookups, u16_at(data, actions + 4 + i * 4))
+            if read_lookup(data, nested, false)?.kind == .Single { continue }
+            fail .Unsupported("contexts that do more than swap a glyph")
+        }
+    }
+}
+
+/// Where the parts of a context rule are: each a count and then that many coverages, and what to do.
+@derive(Copy)
+priv struct ContextParts { before: u64, input: u64, after: u64, actions: u64 }
+
+priv fn context_parts(data: [u8], at: u64) -> ContextParts {
+    let before = at + 2
+    let input = before + 2 + u16_at(data, before) * 2
+    let after = input + 2 + u16_at(data, input) * 2
+    .{ before, input, after, actions: after + 2 + u16_at(data, after) * 2 }
+}
+
+/// A glyph's place in a coverage table, or none when it is not in it.
+priv fn covered(data: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let count = u16_at(data, at + 2)
+    if u16_at(data, at) == 1 {
+        let i = first_from(count, { i => u16_at(data, at + 4 + i * 2) >= glyph })
+        return if i < count && u16_at(data, at + 4 + i * 2) == glyph { .Some(i) } else { .None }
+    }
+    let range = at + 4 + first_from(count, { i => u16_at(data, at + 6 + i * 6) >= glyph }) * 6
+    if range == at + 4 + count * 6 || glyph < u16_at(data, range) { return .None }
+    .Some(u16_at(data, range + 4) + glyph - u16_at(data, range))
+}
+
+priv fn is_covered(data: [u8], at: u64, glyph: u16) -> bool { covered(data, at, glyph.to_u64()) is .Some(_) }
+
+/// A glyph's class in a class table; 0 when it has none.
+priv fn class_of(data: [u8], at: u64, glyph: u64) -> u64 {
+    if u16_at(data, at) == 1 {
+        let first = u16_at(data, at + 2)
+        if glyph < first || glyph >= first + u16_at(data, at + 4) { return 0 }
+        return u16_at(data, at + 6 + (glyph - first) * 2)
+    }
+    let count = u16_at(data, at + 2)
+    let range = at + 4 + first_from(count, { i => u16_at(data, at + 6 + i * 6) >= glyph }) * 6
+    if range == at + 4 + count * 6 || glyph < u16_at(data, range) { 0 } else { u16_at(data, range + 4) }
+}
+
+/// The pairs of the first horizontal, ordered subtable of `kern`.
+priv fn old_pairs(data: [u8]) -> Option<Table> {
+    let .Some(kern) = find_table(data, "kern") else { return .None }
+    let at = kern.at + 4
+    for _ in 0..u16_at(data, kern.at + 2) {
+        // The high byte is the format, the lowest bit of the low one "horizontal", the next two and
+        // the next "minimum", "across" and "replace what was added".
+        if u16_at(data, at + 4) & 0xff0f == 1 { return .Some(.{ at: at + 14, len: u16_at(data, at + 6) }) }
+        at += u16_at(data, at + 2)
+    }
+    .None
+}
+
+/// Runs a run's substitutions over it. `spaced` text keeps its letters apart.
+priv fn substitute(font: Font, mut slots: Vec<Slot>, spaced: bool) {
+    let features = font.features
+    let seen: u32 = 0
+    for s in slots { seen = seen | starts(font, s.glyph) }
+    for l in 0..features.substitutions.len() {
+        let bit: u32 = 1 << l.to_u32()
+        if seen & bit == 0 || (spaced && features.substitutions[l].joins_letters) { continue }
+        let changed = false
+        let i: u64 = 0
+        while i < slots.len() {
+            if starts(font, slots[i].glyph) & bit == 0 {
+                i += 1
+                continue
+            }
+            let next = i
+            for at in features.substitutions[l].subtables {
+                next = match features.substitutions[l].kind {
+                    .Single => swap(font.data, mut slots, i, at),
+                    .Multiple => part(font.data, mut slots, i, at),
+                    .Ligature => join_parts(font.data, mut slots, i, at),
+                    .Context => swap_between(font.data, features.rules, mut slots, i, at),
+                    .Pair => i,
+                }
+                if next != i { break }
+            }
+            changed = changed || next != i
+            i = std.num.max(next, i + 1)
+        }
+        // What this made may start those after it.
+        if changed { for s in slots { seen = seen | starts(font, s.glyph) } }
+    }
+}
+
+/// A bit for each lookup that may start at a glyph.
+@inline
+priv fn starts(font: Font, glyph: u16) -> u32 {
+    if glyph < font.features.starts.len() { font.features.starts[glyph.to_u64()] } else { 0 }
+}
+
+// Each of these answers where to go on from, `i` itself when it did nothing.
+
+priv fn swap(data: [u8], mut slots: Vec<Slot>, i: u64, at: u64) -> u64 {
+    let glyph = slots[i].glyph.to_u64()
+    let .Some(k) = covered(data, at + u16_at(data, at + 2), glyph) else { return i }
+    let instead = if u16_at(data, at) == 1 { glyph + u16_at(data, at + 4) } else { u16_at(data, at + 6 + k * 2) }
+    turn_into(mut slots[i], instead)
+    i + 1
+}
+
+/// A glyph is not made of more than this, nor of nothing: a longer list is a damaged one.
+priv const MAX_PARTS: u64 = 64
+
+priv fn part(data: [u8], mut slots: Vec<Slot>, i: u64, at: u64) -> u64 {
+    let .Some(k) = covered(data, at + u16_at(data, at + 2), slots[i].glyph.to_u64()) else { return i }
+    let sequence = at + u16_at(data, at + 6 + k * 2)
+    let count = u16_at(data, sequence)
+    if count == 0 || count > MAX_PARTS { return i }
+    let whole = slots[i]
+    for j in 0..count {
+        turn_into(mut whole, u16_at(data, sequence + 2 + j * 2))
+        if j == 0 { slots[i] = whole } else { slots.insert(i + j, whole) ?? {} }
+    }
+    i + count
+}
+
+priv fn join_parts(data: [u8], mut slots: Vec<Slot>, i: u64, at: u64) -> u64 {
+    let .Some(k) = covered(data, at + u16_at(data, at + 2), slots[i].glyph.to_u64()) else { return i }
+    let set = at + u16_at(data, at + 6 + k * 2)
+    for l in 0..u16_at(data, set) {
+        let ligature = set + u16_at(data, set + 2 + l * 2)
+        let count = u16_at(data, ligature + 2)
+        let parts: Vec<u64> = []
+        let last = i
+        while parts.len() + 1 < count {
+            let part = u16_at(data, ligature + 4 + parts.len() * 2)
+            let .Some(j) = next_match(slots, last, .Parts, { glyph => glyph.to_u64() == part }) else { break }
+            parts.push(j)
+            last = j
+        }
+        if parts.len() + 1 != count { continue }
+        merge_clusters(mut slots, i, last + 1)
+        turn_into(mut slots[i], u16_at(data, ligature))
+        let next = last + 1 - parts.len()
+        while parts.try_pop() is .Some(p) { let _ = slots.try_remove(p) }
+        return next
+    }
+    i
+}
+
+priv fn swap_between(data: [u8], rules: u64, mut slots: Vec<Slot>, i: u64, at: u64) -> u64 {
+    let parts = context_parts(data, at)
+    let inputs: Vec<u64> = [i]
+    let last = i
+    for j in 1..u16_at(data, parts.input) {
+        let coverage = at + u16_at(data, parts.input + 2 + j * 2)
+        let .Some(k) = next_match(slots, last, .Parts, { g => is_covered(data, coverage, g) }) else { return i }
+        inputs.push(k)
+        last = k
+    }
+    let before = i
+    for j in 0..u16_at(data, parts.before) {
+        let coverage = at + u16_at(data, parts.before + 2 + j * 2)
+        let .Some(k) = previous_match(slots, before, { g => is_covered(data, coverage, g) }) else { return i }
+        before = k
+    }
+    let after = last
+    for j in 0..u16_at(data, parts.after) {
+        let coverage = at + u16_at(data, parts.after + 2 + j * 2)
+        let .Some(k) = next_match(slots, after, .Around, { g => is_covered(data, coverage, g) }) else { return i }
+        after = k
+    }
+    for a in 0..u16_at(data, parts.actions) {
+        let j = u16_at(data, parts.actions + 2 + a * 4)
+        if j >= inputs.len() { continue }
+        let rule = lookup_at(data, rules, u16_at(data, parts.actions + 4 + a * 4))
+        for nested in subtables_of(data, rule, EXTENDS_SUBSTITUTION) {
+            if swap(data, mut slots, inputs[j], nested) != inputs[j] { break }
+        }
+    }
+    last + 1
+}
+
+/// The next slot after `i` that is what a rule looks for, past what `passing` lets it pass.
+@inline
+priv fn next_match(slots: [Slot], i: u64, passing: Passing, wanted: u16 -> bool) -> Option<u64> {
+    for j in i + 1..slots.len() {
+        if wanted(slots[j].glyph) { return .Some(j) }
+        if !passes(slots[j], passing) { return .None }
+    }
+    .None
+}
+
+@inline
+priv fn previous_match(slots: [Slot], i: u64, wanted: u16 -> bool) -> Option<u64> {
+    let j = i
+    while j > 0 {
+        j -= 1
+        if wanted(slots[j].glyph) { return .Some(j) }
+        if !passes(slots[j], .Around) { return .None }
+    }
+    .None
+}
+
+@inline
+priv fn passes(slot: Slot, passing: Passing) -> bool {
+    never_seen(slot) && match passing {
+        .Around => !slot.holds,
+        .Parts => !slot.holds && slot.c != ZERO_WIDTH_NON_JOINER,
+    }
+}
+
+/// Moves the pairs of a run the font moves, in its units.
+priv fn kern(font: Font, mut slots: Vec<Slot>) {
+    let features = font.features
+    if features.pairs is .Some(pairs) { return kern_by_table(font.data, pairs, mut slots) }
+    for l in 0..features.kerning.len() {
+        let bit: u32 = 1 << (features.substitutions.len() + l).to_u32()
+        let i: u64 = 0
+        while i < slots.len() {
+            let next = i + 1
+            if starts(font, slots[i].glyph) & bit != 0 && next_seen(slots, i) is .Some(j) {
+                for at in features.kerning[l].subtables {
+                    let .Some(pair) = find_pair(font.data, at, slots[i].glyph, slots[j].glyph) else { continue }
+                    let first = u16_at(font.data, at + 4)
+                    let second = u16_at(font.data, at + 6)
+                    adjust(mut slots[i], font.data, pair, first)
+                    adjust(mut slots[j], font.data, pair + value_size(first), second)
+                    // A second glyph that was moved is not moved again as the first of a pair.
+                    next = if second != 0 { j + 1 } else { j }
+                    break
+                }
+            }
+            i = next
+        }
+    }
+}
+
+priv fn next_seen(slots: [Slot], i: u64) -> Option<u64> {
+    for j in i + 1..slots.len() { if !never_seen(slots[j]) { return .Some(j) } }
+    .None
+}
+
+/// Where what a pair is moved by stands, in a subtable that has the pair.
+priv fn find_pair(data: [u8], at: u64, first_glyph: u16, second_glyph: u16) -> Option<u64> {
+    let first = first_glyph.to_u64()
+    let second = second_glyph.to_u64()
+    let .Some(k) = covered(data, at + u16_at(data, at + 2), first) else { return .None }
+    let size = value_size(u16_at(data, at + 4)) + value_size(u16_at(data, at + 6))
+    if u16_at(data, at) == 1 {
+        // Each first glyph's pairs, by the second.
+        let set = at + u16_at(data, at + 10 + k * 2)
+        let count = u16_at(data, set)
+        let i = first_from(count, { i => u16_at(data, set + 2 + i * (2 + size)) >= second })
+        let pair = set + 2 + i * (2 + size)
+        return if i < count && u16_at(data, pair) == second { .Some(pair + 2) } else { .None }
+    }
+    // Every pair of a class of glyphs and another.
+    let row = class_of(data, at + u16_at(data, at + 8), first)
+    let column = class_of(data, at + u16_at(data, at + 10), second)
+    let columns = u16_at(data, at + 14)
+    if row >= u16_at(data, at + 12) || column >= columns { return .None }
+    .Some(at + 16 + (row * columns + column) * size)
+}
+
+/// A value is a word for each bit of its format: x, y, advance, then what a horizontal line has no use for.
+@inline priv fn value_size(format: u64) -> u64 { format.popcount() * 2 }
+
+priv fn adjust(mut slot: Slot, data: [u8], at: u64, format: u64) {
+    slot.x += if format & 1 != 0 { i16_at(data, at) } else { 0 }
+    slot.y += if format & 2 != 0 { i16_at(data, at + value_size(format & 1)) } else { 0 }
+    slot.advance += if format & 4 != 0 { i16_at(data, at + value_size(format & 3)) } else { 0 }
+}
+
+/// The `kern` table's pairs, sorted by both glyphs. Half of what it adds goes to each of the two, so
+/// that a cursor between them stands in the middle, as HarfBuzz has it.
+priv fn kern_by_table(data: [u8], pairs: Table, mut slots: Vec<Slot>) {
+    let i: u64 = 0
+    while next_seen(slots, i) is .Some(j) {
+        let pair = slots[i].glyph.to_u64() << 16 | slots[j].glyph.to_u64()
+        let k = first_from(pairs.len, { k => u32_at(data, pairs.at + k * 6) >= pair })
+        if k < pairs.len && u32_at(data, pairs.at + k * 6) == pair {
+            let by = i16_at(data, pairs.at + k * 6 + 4)
+            let half = by >> 1
+            slots[i].advance += half
+            slots[j].advance += by - half
+            slots[j].x += by - half
+        }
+        i = j
+    }
+}

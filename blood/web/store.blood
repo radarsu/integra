@@ -1,0 +1,266 @@
+/// Answers kept between visits, in the browser's own database (IndexedDB): each the bytes some build of this client
+/// answered a question with, under a key of both ([[store_key]]), so a new build never reads an old one's answers.
+///
+/// **What it keeps** is bounded ([[CAP]], less where the browser grants little: [[cap_of]]) and decided by its
+/// [[Index]]: to make room, answers of other builds go first, then the least recently used.
+///
+/// **The database** is `integra-<name>`, of two object stores: `answers`, the bytes by key, and `kept`, a record of
+/// each (`{ key, build, bytes, used }`, by `key`). What an older schema held is dropped whole: an answer is made
+/// again at need. A store that fails (none to be had, full, blocked by another tab) is done without from then on.
+///
+/// The browser answers later: what is asked of a [[Store]] is had from [[Store.settle]].
+namespace ig.web
+
+/// The most a store keeps, bytes: room for the answers of every place a player goes in a while, far under what a
+/// browser grants an origin.
+pub const CAP: u64 = 256 << 20
+
+/// The share of the origin's quota a store keeps at most: what the browser grants an origin is shared by everything
+/// it stores, and a browser that grants little should not have it all taken by answers that can be made again.
+pub const QUOTA_SHARE: f64 = 0.25
+
+/// What a store keeps at most, bytes, for an origin granted `quota` bytes (if the browser says): [[CAP]], or
+/// [[QUOTA_SHARE]] of the quota if that is less.
+pub fn cap_of(quota: Option<f64>) -> u64 {
+    let .Some(quota) = quota else { return CAP }
+    if !std.f64.is_finite(quota) || quota < 0.0 { return CAP }
+    let share = quota * QUOTA_SHARE
+    if share >= CAP.to_f64() { CAP } else { share.to_u64() }
+}
+
+/// The key the answer to `question` is kept under by the build `build`: 128 bits of XXH3 over both, as hex. The
+/// build is length-prefixed, so no two (build, question) pairs hash the same bytes.
+pub fn store_key(build: str, question: [u8]) -> str {
+    let both = std.Vec.with_capacity<u8>(8 + build.len() + question.len)
+    both.push_u64_le(build.len())
+    both.push_str(build)
+    both.push_bytes(question)
+    let hash = ig.codec.xxh3_128(both)
+    "${hex16(hash.high)}${hex16(hash.low)}"
+}
+
+priv fn hex16(x: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(x, 16, .Lower)
+    out.to_str() ?? ""
+}
+
+/// What a store records of an entry beside its answer.
+@derive(Eq, Show)
+pub struct Kept {
+    /// The identity of the build that made it.
+    build: str
+    /// The answer's size.
+    bytes: u64
+    /// When it was last made or handed back (ms since the epoch).
+    used: f64
+}
+
+/// What a store holds, by key: what it decides what to keep by.
+pub struct Index { priv kept: Sorted<str, Kept>, priv total: u64 }
+
+pub fn Index.new() -> Index { Index { kept: Sorted.new(), total: 0 } }
+
+/// Whether an answer is kept under `key`.
+pub fn Index.holds(i: Index, key: str) -> bool { i.kept.has(key) }
+
+/// The bytes of every answer kept.
+pub fn Index.total(i: Index) -> u64 { i.total }
+
+/// The entry under `key`, if one is kept.
+pub fn Index.get(i: Index, key: str) -> Option<view Kept> from { i } {
+    match i.kept.find(key) { .Some(at) => .Some(i.kept.rows[at]), .None => .None }
+}
+
+/// Keeps `entry` under `key`, in place of any kept there.
+pub fn Index.insert(mut i: Index, move key: str, move entry: Kept) {
+    i.total += entry.bytes
+    if i.kept.put(key, entry) is .Some(was) { i.total -= was.bytes }
+}
+
+/// The entry under `key` was used `now`.
+pub fn Index.touch(mut i: Index, key: str, now: f64) {
+    if i.kept.find(key) is .Some(at) { i.kept.rows[at].used = i.kept.rows[at].used.max(now) }
+}
+
+pub fn Index.remove(mut i: Index, key: str) { if i.kept.remove(key) is .Some(was) { i.total -= was.bytes } }
+
+/// The entries to drop, in order, so that `incoming` bytes more fit in `cap` beside what stays: the other builds'
+/// first (no lookup of `build` hits them), then `build`'s least recently used. None when `incoming` alone is more
+/// than `cap`: it is not kept at all.
+pub fn Index.room(i: Index, build: str, cap: u64, incoming: u64) -> Option<Vec<str>> {
+    if incoming > cap { return .None }
+    let dropped: Vec<str> = []
+    if i.total + incoming <= cap { return .Some(dropped) }
+    let order: Vec<u64> = [at for at in 0..i.kept.len()]
+    // Stable: of those used at once, in the order of their keys.
+    order.sort_by { a, b =>
+        let (own, other) = (i.kept.rows[a].build == build, i.kept.rows[b].build == build)
+        if own != other { return if other { .Less } else { .Greater } }
+        by_number(i.kept.rows[a].used, i.kept.rows[b].used)
+    }
+    let total = i.total
+    for at in order {
+        if total + incoming <= cap { break }
+        total -= i.kept.rows[at].bytes
+        dropped.push(i.kept.keys()[at].clone())
+    }
+    .Some(dropped)
+}
+
+// ---- The database ----
+
+/// What became of what was asked of a store.
+@derive(Eq)
+pub enum StoreSaid {
+    /// The answer kept under `key`.
+    Found { key: str, bytes: Vec<u8> }
+    /// None is kept under it.
+    Missed { key: str }
+    /// The store failed: said once, and done without from now on. What was looked for in it is not answered.
+    Failed { why: str }
+}
+
+@derive(Copy, Eq)
+priv enum StoreState { Closed, Opening, Open, Off }
+
+/// A store of answers, for one build.
+pub struct Store {
+    priv name: str
+    priv build: str
+    priv state: StoreState
+    priv cap: u64
+    priv index: Index
+    priv opening: Option<Ticket>
+    /// Looked for before the store was open.
+    priv early: Vec<str>
+    /// To keep, had before the store was open.
+    priv unkept: Vec<(str, Vec<u8>)>
+    priv looks: Vec<(Ticket, str)>
+    priv writes: Vec<Ticket>
+    priv said: Vec<StoreSaid>
+}
+
+/// The store `integra-<name>` of this origin, not yet opened.
+pub fn Store.new(name: str) -> Store {
+    Store {
+        name: "integra-$name", build: "", state: .Closed, cap: CAP, index: Index.new(), opening: .None, early: []
+        unkept: [], looks: [], writes: [], said: []
+    }
+}
+
+pub fn Store.is_closed(s: Store) -> bool { s.state == .Closed }
+
+/// Whether it failed, and is done without.
+pub fn Store.is_off(s: Store) -> bool { s.state == .Off }
+
+/// Opens it for the build `build`, unless it is open, opening or off.
+pub fn Store.open(mut s: Store, build: str) needs { Browser } {
+    if s.state != .Closed { return }
+    s.build = build.clone()
+    s.state = .Opening
+    s.opening = .Some(Browser.open_store(s.name))
+}
+
+/// Does without it from now on.
+pub fn Store.close(mut s: Store) {
+    s.state = .Off
+    s.opening = .None
+    s.early.clear()
+    s.unkept.clear()
+    s.looks.clear()
+    s.writes.clear()
+}
+
+/// Looks for the answer under `key`: [[Store.settle]] says what became of it, once it is known.
+pub fn Store.look(mut s: Store, key: str) needs { Browser } {
+    match s.state {
+        .Closed | .Off => s.said.push(.Missed { key: key.clone() }),
+        .Opening => s.early.push(key.clone()),
+        .Open => if s.index.holds(key) {
+            s.looks.push((Browser.look(s.name, key), key.clone()))
+        } else {
+            s.said.push(.Missed { key: key.clone() })
+        },
+    }
+}
+
+/// Keeps `bytes` as the answer under `key` (unless one is kept there already), dropping what has to go to make room
+/// for it ([[Index.room]]). Too big to keep at all, it is not. Those `taken` are the ones the browser handed over
+/// last ([[Browser.take]], [[Browser.heard]]): it keeps its own, rather than a copy made back.
+pub fn Store.keep(mut s: Store, key: str, bytes: [u8], taken: bool) needs { Browser } {
+    if s.state == .Opening { s.unkept.push((key.clone(), bytes.to_vec())) }
+    if s.state != .Open || s.index.holds(key) { return }
+    let entry = Kept { build: s.build.clone(), bytes: bytes.len, used: Browser.date() }
+    let .Some(dropped) = s.index.room(s.build, s.cap, bytes.len) else { return }
+    // The index changes before the database does, so a second answer kept while this one is written makes room beside
+    // it, not in its place.
+    for gone in dropped { s.index.remove(gone) }
+    let record = kept_record(key, entry)
+    s.index.insert(key.clone(), entry)
+    let answer: PutAnswer = if taken { .Taken } else { .Given }
+    s.writes.push(Browser.keep(s.name, Put { record, dropped, answer }, bytes[..if taken { 0 } else { bytes.len }]))
+}
+
+/// What became of what was asked since. Call it whenever the browser may have answered.
+pub fn Store.settle(mut s: Store) -> Vec<StoreSaid> needs { Browser } {
+    if s.opening is .Some(ticket) && Browser.take(ticket) is .Some(came) {
+        s.opening = .None
+        s.opened(came)
+    }
+    let looks = std.mem.take(mut s.looks)
+    while looks.try_remove(0) is .Some(look) {
+        match Browser.take(look.0) {
+            .Some(came) => s.looked(look.1, came),
+            .None => s.looks.push(look),
+        }
+    }
+    let writes = std.mem.take(mut s.writes)
+    for ticket in writes {
+        match Browser.take(ticket) {
+            .Some(came) => if !came.is_ok() { s.fail(came.why) },
+            .None => if s.state != .Off { s.writes.push(ticket) },
+        }
+    }
+    std.mem.take(mut s.said)
+}
+
+priv fn Store.fail(mut s: Store, why: str) {
+    if s.state == .Off { return }
+    s.close()
+    s.said.push(.Failed { why: why.clone() })
+}
+
+priv fn Store.opened(mut s: Store, move came: Came) needs { Browser } {
+    if s.state != .Opening { return }
+    if !came.is_ok() { s.fail(came.why); return }
+    let read: Result<Opened, std.json.Bad> = try std.json.decode_bytes<Opened>(came.bytes)
+    match move read {
+        .Ok(opened) => {
+            s.state = .Open
+            s.cap = cap_of(opened.quota)
+            for one in opened.kept {
+                s.index.insert(one.key.clone(), Kept { build: one.build.clone(), bytes: one.bytes, used: one.used })
+            }
+        },
+        .Err(bad) => { s.fail(bad.format()); return },
+    }
+    for key in std.mem.take(mut s.early) { s.look(key) }
+    for one in std.mem.take(mut s.unkept) { s.keep(one.0, one.1, false) }
+}
+
+priv fn Store.looked(mut s: Store, move key: str, move came: Came) needs { Browser } {
+    if came.status == NOT_THERE {
+        // Evicted by another tab of this page.
+        s.index.remove(key)
+        s.said.push(.Missed { key })
+        return
+    }
+    if !came.is_ok() { s.fail(came.why); return }
+    s.index.touch(key, Browser.date())
+    if s.index.get(key) is .Some(kept) {
+        let put = Put { record: kept_record(key, kept), dropped: [], answer: .Nothing }
+        s.writes.push(Browser.keep(s.name, put, []))
+    }
+    s.said.push(.Found { key, bytes: came.bytes })
+}

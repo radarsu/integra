@@ -1,0 +1,546 @@
+/// Guides being built for a frame: lanes, tracks, discs, shells, wards, globes, orbs, curtains, panels, slashes,
+/// sectors and glyphs as triangles, seen from one eye (lanes face it, shells fade towards it).
+namespace ig.render
+
+/// The most a slash's blade turns between two edges drawn (radians, about 4.6°): edges further apart are filled in
+/// along a curve through them; and the most pieces it fills in between two edges given.
+priv const SLASH_TURN: f32 = 0.08
+priv const SLASH_SPLIT: u64 = 12
+/// The corners of a square, -1..1.
+priv const SQUARE: [ig.math.Vec2; 4] = [
+    ig.math.Vec2 { x: -1.0, y: -1.0 }, ig.math.Vec2 { x: 1.0, y: -1.0 }, ig.math.Vec2 { x: 1.0, y: 1.0 }
+    ig.math.Vec2 { x: -1.0, y: 1.0 }
+]
+
+/// Kept from frame to frame (`clear`), so a frame's guides allocate nothing once it is as big as they get.
+pub struct GuideMesh {
+    vertices: Vec<GuideVertex> = []
+    indices: Vec<u32> = []
+    eye: ig.math.Vec3
+    /// The widest any disc's or sector's rim is drawn, metres, whatever share of its radius it asks: one line weight
+    /// for rings small and large, rather than a rim that fattens as its ring grows.
+    rim_most: f32 = std.f32.INFINITY
+    // Scratch: a path without its repeats, a disc's drape, (sine, cosine) by step, and the vertex a corner became.
+    priv path: Vec<ig.math.Vec3> = []
+    priv drape: Vec<Drape> = []
+    priv round: Vec<ig.math.Vec2> = []
+    priv rise: Vec<ig.math.Vec2> = []
+    priv made: Vec<u32> = []
+    priv heights: Vec<Option<f32>> = []
+}
+
+/// Where a blade was: its inner end (at the blade), its outer end (as far as the blow reaches), and how long ago, 0
+/// now to 1 the longest.
+@derive(Copy, Eq, Show)
+pub struct SlashEdge { inner: ig.math.Vec3, outer: ig.math.Vec3, age: f32 }
+
+/// Nothing drawn yet, seen from `eye`.
+pub fn GuideMesh.clear(mut m: GuideMesh, eye: ig.math.Vec3) {
+    m.vertices.clear()
+    m.indices.clear()
+    m.eye = eye
+}
+
+/// What to hand the frame.
+pub fn GuideMesh.guides(m: GuideMesh) -> Guides { Guides { vertices: m.vertices, indices: m.indices } }
+
+/// A tint's colour as vertices carry it: its light, and its opacity.
+priv fn Tint.light(t: Tint) -> ig.math.Vec4 { extended(t.color.scale(t.glow), t.opacity.clamp(0.0, 1.0)) }
+
+/// A vertex of `look` in this tint, to be placed. (By a literal over it: a field written and the whole then copied
+/// stalls on the write.)
+@inline(always)
+priv fn Tint.vertex(t: Tint, look: Look, params: ig.math.Vec4) -> GuideVertex {
+    GuideVertex {
+        position: ig.math.Vec3.ZERO, look, coord: ig.math.Vec2.ZERO, params, color: t.light()
+        through: if t.through { 1.0 } else { 0.0 }, draped: 0.0, stark: t.stark.clamp(0.0, 1.0)
+    }
+}
+
+@inline
+priv fn GuideMesh.put(
+    mut m: GuideMesh, position: ig.math.Vec3, look: Look, coord: ig.math.Vec2, params: ig.math.Vec4, tint: Tint
+    draped: f32 = 0.0,
+) -> u32 {
+    m.vertices.push(GuideVertex { position, coord, draped, ..tint.vertex(look, params) })
+    m.vertices.len().to_u32() - 1
+}
+
+@inline
+priv fn GuideMesh.quad(mut m: GuideMesh, a: u32, b: u32, c: u32, d: u32) {
+    for i in [a, b, c, a, c, d] { m.indices.push(i) }
+}
+
+/// Rows of quads over a grid of vertices from `first`, `row` in each.
+priv fn GuideMesh.lattice(mut m: GuideMesh, first: u32, rows: u32, row: u32) {
+    m.indices.reserve((rows * (row - 1) * 6).to_u64())
+    for r in 0..rows {
+        for s in 0..row - 1 {
+            let a = first + r * row + s
+            m.quad(a, a + 1, a + row + 1, a + row)
+        }
+    }
+}
+
+/// `rim` (a share of `radius`), no wider than `rim_most` allows.
+priv fn GuideMesh.rim(m: GuideMesh, rim: f32, radius: f32) -> f32 { rim.min(m.rim_most / radius) }
+
+/// How square on the eye sees a surface at `at` facing `normal`, 0..1.
+@inline
+priv fn GuideMesh.facing(m: GuideMesh, at: ig.math.Vec3, normal: ig.math.Vec3) -> f32 {
+    normal.dot(m.eye.sub(at).normalize_or_zero()).abs()
+}
+
+/// Takes `path` in, but for points as good as where the last was; its length, or none if it goes nowhere.
+priv fn GuideMesh.follow(mut m: GuideMesh, path: [ig.math.Vec3]) -> Option<f32> {
+    m.path.clear()
+    for p in path {
+        if m.path.is_empty() || p.distance(m.path[m.path.len() - 1]) > 1e-4 { m.path.push(p) }
+    }
+    if m.path.len() < 2 { return .None }
+    let length: f32 = 0.0
+    for i in 1..m.path.len() { length += m.path[i - 1].distance(m.path[i]) }
+    .Some(length)
+}
+
+/// The way the path taken in runs at its `i`th point, from the one before to the one after.
+priv fn GuideMesh.runs(m: GuideMesh, i: u64) -> ig.math.Vec3 {
+    m.path[std.num.min(i + 1, m.path.len() - 1)].sub(m.path[i.saturating_sub(1)])
+}
+
+/// (Sine, cosine) of `from` + `k` × `step` for every `k` to `steps`, by `angle`.
+priv fn turns(mut to: Vec<ig.math.Vec2>, steps: u32, angle: |f32| -> f32) {
+    to.clear()
+    for k in 0..steps + 1 {
+        let (sin, cos) = ig.math.sin_cos(angle(k.to_f32()))
+        to.push(.{ x: sin, y: cos })
+    }
+}
+
+/// A lane through the air along `path` (at least two points), `width` metres wide, turned about its line to face the
+/// camera, its chevrons moving as `flow` says.
+pub fn GuideMesh.lane(mut m: GuideMesh, path: [ig.math.Vec3], width: f32, flow: Flow, tint: Tint) {
+    if m.follow(path) is .Some(length) {
+        let params = vec4(length, flow.speed, flow.spacing, flow.fade_in)
+        let along: f32 = 0.0
+        for i in 0..m.path.len() {
+            let at = m.path[i]
+            if i > 0 { along += at.distance(m.path[i - 1]) }
+            let tangent = m.runs(i).normalize_or_zero()
+            let side = tangent.cross(m.eye.sub(at).normalize_or_zero())
+            if side.length_squared() < 1e-8 { side = tangent.cross(ig.math.Vec3.UP) }
+            side = side.normalize_or_zero().scale(width * 0.5)
+            let l = m.put(at.add(side), .Lane, .{ x: along, y: -1.0 }, params, tint)
+            let r = m.put(at.sub(side), .Lane, .{ x: along, y: 1.0 }, params, tint)
+            if i > 0 { m.quad(l - 2, l - 1, r, l) }
+        }
+    }
+}
+
+/// A lane lying on the ground under `path` (only `x` and `z` of each point count), `width` metres wide; like
+/// [[GuideMesh.lane]] otherwise. Where there is no ground, or a step, it breaks.
+pub fn GuideMesh.track(
+    mut m: GuideMesh, path: [ig.math.Vec3], width: f32, ground: |f32, f32| -> Option<f32>, flow: Flow, tint: Tint,
+) {
+    if m.follow(path) is .Some(length) {
+        let params = vec4(length, flow.speed, flow.spacing, flow.fade_in)
+        let along: f32 = 0.0
+        // The pair before: its vertices and their heights, where both stood on ground.
+        let before: Option<(u32, f32, f32)> = .None
+        for i in 0..m.path.len() {
+            let at = m.path[i]
+            let step = if i > 0 { at.distance(m.path[i - 1]) } else { 0.0 }
+            along += step
+            let runs = m.runs(i)
+            let flat = ig.math.vec3(runs.x, 0.0, runs.z).normalize_or_zero()
+            let x = -flat.z * width * 0.5
+            let z = flat.x * width * 0.5
+            let left = ground(at.x + x * -1.0, at.z + z * -1.0)
+            let right = ground(at.x + x, at.z + z)
+            let first = m.vertices.len().to_u32()
+            if left is .Some(h) {
+                let p = ig.math.vec3(at.x + x * -1.0, h + DRAPE_LIFT, at.z + z * -1.0)
+                let _ = m.put(p, .Lane, .{ x: along, y: -1.0 }, params, tint, 1.0)
+            }
+            if right is .Some(h) {
+                let p = ig.math.vec3(at.x + x, h + DRAPE_LIFT, at.z + z)
+                let _ = m.put(p, .Lane, .{ x: along, y: 1.0 }, params, tint, 1.0)
+            }
+            if left is .Some(l) && right is .Some(r) {
+                if before is .Some((from, pl, pr)) && !stepped(pl, pr, l, r, ig.math.hypot(step, width)) {
+                    m.quad(from, from + 1, first + 1, first)
+                }
+                before = .Some((first, l, r))
+            } else {
+                before = .None
+            }
+        }
+    }
+}
+
+/// A disc of `radius` round `centre` (its `x` and `z`), draped over `ground`, drawn as `ring` says.
+pub fn GuideMesh.disc(
+    mut m: GuideMesh, centre: ig.math.Vec3, radius: f32, ground: |f32, f32| -> Option<f32>, ring: Ring, tint: Tint,
+) {
+    if radius <= 0.0 { return }
+    let hollow = Ring { rim: m.rim(ring.rim, radius), ..ring }.hollow()
+    if m.drape.is_empty() { m.drape.push(Drape {}) }
+    let drape = std.mem.take(mut m.drape)
+    drape[0].lay(centre, radius, hollow, ground)
+    m.draped_disc(drape[0], ring, tint)
+    m.drape = move drape
+}
+
+/// A disc over ground sampled before: [[GuideMesh.disc]] without asking the ground again or building it again.
+pub fn GuideMesh.draped_disc(mut m: GuideMesh, drape: Drape, ring: Ring, tint: Tint) {
+    let first = m.vertices.len().to_u32()
+    let v = tint.vertex(.Disc, vec4(m.rim(ring.rim, drape.radius), ring.fill, ring.progress, ring.dashes))
+    for corner in drape.corners {
+        m.vertices.push(.{ position: corner.at, coord: corner.coord, draped: 1.0, ..v })
+    }
+    let from = m.indices.len()
+    m.indices.append_copy(drape.indices)
+    let drawn = m.indices.slice_mut(from, from + drape.indices.len())
+    for i in mut drawn { i += first }
+}
+
+/// A flat disc on the plane through `centre` facing `normal` (an impact on a wall), lifted a little off it; otherwise
+/// as [[GuideMesh.disc]].
+pub fn GuideMesh.disc_on(
+    mut m: GuideMesh, centre: ig.math.Vec3, normal: ig.math.Vec3, radius: f32, ring: Ring, tint: Tint,
+) {
+    let n = normal.normalize_or_zero()
+    let (u, v) = guide_basis(n)
+    let params = vec4(m.rim(ring.rim, radius), ring.fill, ring.progress, ring.dashes)
+    m.square(centre.add(n.scale(DRAPE_LIFT)), u, v, radius, .Disc, params, tint)
+}
+
+/// A square of `half` its side round `centre`, along `u` and `v`.
+priv fn GuideMesh.square(
+    mut m: GuideMesh, centre: ig.math.Vec3, u: ig.math.Vec3, v: ig.math.Vec3, half: f32, look: Look
+    params: ig.math.Vec4, tint: Tint,
+) {
+    let first = m.vertices.len().to_u32()
+    for c in SQUARE {
+        let at = centre.add(u.scale(c.x * half).add(v.scale(c.y * half)))
+        let _ = m.put(at, look, c, params, tint)
+    }
+    m.quad(first, first + 1, first + 2, first + 3)
+}
+
+/// A sphere's shell of `radius` round `centre`: barely there face on, glowing at its rim.
+pub fn GuideMesh.shell(mut m: GuideMesh, centre: ig.math.Vec3, radius: f32, rim: f32, tint: Tint) {
+    if radius <= 0.0 { return }
+    let rings: u32 = 14
+    let segments: u32 = 28
+    turns(mut m.round, segments, |s| std.f32.TAU * s / segments.to_f32())
+    let first = m.vertices.len().to_u32()
+    for r in 0..rings + 1 {
+        let (sin, cos) = ig.math.sin_cos(std.f32.PI * r.to_f32() / rings.to_f32())
+        for s in 0..m.round.len() {
+            let n = ig.math.vec3(sin * m.round[s].y, cos, sin * m.round[s].x)
+            let p = centre.add(n.scale(radius))
+            let _ = m.put(p, .Shell, .{ x: m.facing(p, n), y: 0.0 }, vec4(rim, 0.0, 0.0, 0.0), tint)
+        }
+    }
+    m.lattice(first, rings, segments + 1)
+}
+
+/// A ward over its dome: threads of light rising from `threads` points round its foot to its crown, the first
+/// `heading` radians round from +z towards +x, a lattice of cells about two metres wide between them; barely there
+/// face on, glowing where it turns away, its foot brightest.
+pub fn GuideMesh.ward(mut m: GuideMesh, dome: Dome, threads: u32, heading: f32, tint: Tint) {
+    if dome.points.is_empty() { return }
+    let around = cells_round(dome.radius, threads)
+    let up = (dome.height * (std.f32.PI * 0.5) / 2.0).round().max(2.0)
+    // Its pattern turned round it, its points where they stand.
+    let turned = (heading / std.f32.TAU).rem_euclid(1.0)
+    let first = m.vertices.len().to_u32()
+    let v = tint.vertex(.Ward, ig.math.Vec4 {})
+    for p in dome.points {
+        let params = vec4(m.facing(p.at, p.normal), threads.to_f32(), around, up)
+        m.vertices.push(.{ position: p.at, coord: .{ x: p.coord.x - turned, y: p.coord.y }, params, ..v })
+    }
+    let column = DOME_RINGS + 1
+    for s in 0..DOME_SEGMENTS {
+        for r in 0..DOME_RINGS {
+            let a = first + s * column + r
+            m.quad(a, a + column, a + column + 1, a + 1)
+        }
+    }
+}
+
+/// Cells round a ward `radius` metres across, about two metres each, as many between any two threads.
+priv fn cells_round(radius: f32, threads: u32) -> f32 {
+    (std.f32.TAU * radius / 2.0 / std.num.max(threads, 1).to_f32()).round().max(1.0) * threads.to_f32()
+}
+
+/// A ball of `radius` round `centre` drawn as a ward is (its foot the lowest point, its crown the highest). Only the
+/// half of it facing the eye (`near`) or the half turned away, so what is inside it (an [[GuideMesh.orb]]) can be
+/// drawn between them.
+pub fn GuideMesh.globe(
+    mut m: GuideMesh, centre: ig.math.Vec3, radius: f32, threads: u32, heading: f32, near: bool, tint: Tint,
+) {
+    if radius <= 0.0 { return }
+    let rings: u32 = 28
+    let segments: u32 = 72
+    let around = cells_round(radius, threads)
+    let up = (radius * std.f32.PI / 2.0).round().max(2.0)
+    // Every half step round and up: the corners' and the cells' middles.
+    turns(mut m.round, 2 * segments, |k| heading + k * 0.5 / segments.to_f32() * std.f32.TAU)
+    turns(mut m.rise, 2 * rings, |k| (k * 0.5 / rings.to_f32() - 0.5) * std.f32.PI)
+    let side = rings + 1
+    let v = tint.vertex(.Ward, ig.math.Vec4 {})
+    m.made.clear()
+    for _ in 0..(segments + 1) * side { m.made.push(std.u32.MAX) }
+    for s in 0..segments {
+        for r in 0..rings {
+            // Which half a cell is in, by its middle.
+            let mid = m.globe_normal(2 * s + 1, 2 * r + 1)
+            if (mid.dot(m.eye.sub(centre.add(mid.scale(radius)))) > 0.0) != near { continue }
+            let corners: [u32; 4] = [0; 4]
+            let round: [(u32, u32); 4] = [(s, r), (s + 1, r), (s + 1, r + 1), (s, r + 1)]
+            for k in 0..4 {
+                let (a, b) = round[k]
+                let i = (a * side + b).to_u64()
+                if m.made[i] == std.u32.MAX {
+                    let n = m.globe_normal(2 * a, 2 * b)
+                    let position = centre.add(n.scale(radius))
+                    let coord = ig.math.vec2(a.to_f32() / segments.to_f32(), b.to_f32() / rings.to_f32())
+                    let params = vec4(m.facing(position, n), threads.to_f32(), around, up)
+                    m.made[i] = m.vertices.len().to_u32()
+                    m.vertices.push(.{ position, coord, params, ..v })
+                }
+                corners[k] = m.made[i]
+            }
+            m.quad(corners[0], corners[1], corners[2], corners[3])
+        }
+    }
+}
+
+/// The way a globe faces `s` half segments round and `r` half rings up.
+@inline
+priv fn GuideMesh.globe_normal(m: GuideMesh, s: u32, r: u32) -> ig.math.Vec3 {
+    let round = m.round[s.to_u64()]
+    let rise = m.rise[r.to_u64()]
+    ig.math.vec3(rise.y * round.x, rise.x, rise.y * round.y)
+}
+
+/// A surge swirling inside a ball of `radius` round `centre`: `fierce` how fierce it is (0 failing .. 1 whole),
+/// `gathered` how gathered (0 .. 1 about to burst out), in `tint`'s colour (its glow how bright, its opacity how
+/// dense). Drawn on the ball's near side only; draw a [[GuideMesh.globe]]'s far half before it and its near half after.
+pub fn GuideMesh.orb(
+    mut m: GuideMesh, centre: ig.math.Vec3, radius: f32, fierce: f32, gathered: f32, tint: Tint,
+) {
+    if radius <= 0.0 { return }
+    let rings: u32 = 18
+    let segments: u32 = 36
+    // A little outside the ball, so its polygons hold the whole of its silhouette.
+    let out = radius * 1.05
+    let coord = ig.math.vec2(fierce.clamp(0.0, 1.0), gathered.clamp(0.0, 1.0))
+    turns(mut m.round, segments, |s| s / segments.to_f32() * std.f32.TAU)
+    let first = m.vertices.len().to_u32()
+    for r in 0..rings + 1 {
+        let (rise, across) = ig.math.sin_cos((r.to_f32() / rings.to_f32() - 0.5) * std.f32.PI)
+        for s in 0..m.round.len() {
+            let n = ig.math.vec3(across * m.round[s].x, rise, across * m.round[s].y)
+            let _ = m.put(centre.add(n.scale(out)), .Orb, coord, extended(centre, radius), tint)
+        }
+    }
+    m.lattice(first, rings, segments + 1)
+}
+
+/// A ward standing as a wall: along `path` (its foot, at least two points) and `height` metres up from each point,
+/// threads of light rising about every `spacing` metres along it and a lattice of cells between them.
+pub fn GuideMesh.curtain(mut m: GuideMesh, path: [ig.math.Vec3], height: f32, spacing: f32, tint: Tint) {
+    if height <= 0.0 || spacing <= 0.0 { return }
+    if m.follow(path) is .Some(length) {
+        let threads = (length / spacing).round().max(1.0)
+        let around = threads * (spacing / 2.0).round().max(1.0)
+        let up = (height / 2.0).round().max(2.0)
+        let along: f32 = 0.0
+        for i in 0..m.path.len() {
+            let foot = m.path[i]
+            if i > 0 { along += foot.distance(m.path[i - 1]) }
+            let runs = m.runs(i)
+            let normal = ig.math.vec3(-runs.z, 0.0, runs.x).normalize_or_zero()
+            let crown = foot.add(.{ x: 0.0, y: height, z: 0.0 })
+            let u = along / length
+            let a = m.put(foot, .Ward, .{ x: u, y: 0.0 }, vec4(m.facing(foot, normal), threads, around, up), tint)
+            let b = m.put(crown, .Ward, .{ x: u, y: 1.0 }, vec4(m.facing(crown, normal), threads, around, up), tint)
+            if i > 0 { m.quad(a - 2, a, b, a - 1) }
+        }
+    }
+}
+
+/// A box from `min` to `max` as a hologram: faint faces, bright edges `edge` metres wide, scan lines rising over it
+/// (`scan`: 0..1).
+pub fn GuideMesh.panel_box(
+    mut m: GuideMesh, min: ig.math.Vec3, max: ig.math.Vec3, edge: f32, scan: f32, tint: Tint,
+) {
+    let size = max.sub(min)
+    let x = ig.math.vec3(size.x, 0.0, 0.0)
+    let y = ig.math.vec3(0.0, size.y, 0.0)
+    let z = ig.math.vec3(0.0, 0.0, size.z)
+    // Each face: a corner, and the two edges from it.
+    let faces: [(ig.math.Vec3, ig.math.Vec3, ig.math.Vec3); 6] = [
+        (.{ x: min.x, y: min.y, z: max.z }, x, y), (.{ x: max.x, y: min.y, z: min.z }, x.neg(), y)
+        (min, z, y), (.{ x: max.x, y: min.y, z: max.z }, z.neg(), y)
+        (.{ x: min.x, y: max.y, z: min.z }, x, z), (min, x, z)
+    ]
+    for (corner, u, v) in faces {
+        let params = vec4(u.length(), v.length(), edge, scan)
+        let first = m.vertices.len().to_u32()
+        for c in SQUARE {
+            let coord = ig.math.vec2(c.x.max(0.0), c.y.max(0.0))
+            let _ = m.put(corner.add(u.scale(coord.x).add(v.scale(coord.y))), .Panel, coord, params, tint)
+        }
+        m.quad(first, first + 1, first + 2, first + 3)
+    }
+}
+
+/// The cut a blade sweeps: `edges` from where the blade is now to where it was longest ago; `heat` how bright the
+/// leading edge burns, `fill` how much of what it swept is filled in (1: a sheet of light; 0: only its rim and its
+/// leading edge).
+///
+/// Drawn through the edges as a curve: between two the blade turned more than [[SLASH_TURN]] between, it is filled in
+/// along a centripetal Catmull-Rom spline through them and their neighbours (each end apart). Edges sampled once a
+/// frame are then drawn as the arc it swept at any frame rate, and edges already close together as they are given.
+pub fn GuideMesh.slash(mut m: GuideMesh, edges: [SlashEdge], heat: f32, fill: f32, tint: Tint) {
+    if edges.len() < 2 { return }
+    let params = vec4(heat, fill.clamp(0.0, 1.0), 0.0, 0.0)
+    let first = m.vertices.len().to_u32()
+    m.put_edge(edges[0], params, tint, first)
+    for i in 1..edges.len() {
+        let from = edges[i - 1]
+        let to = edges[i]
+        let turned = ig.math.acos(
+            from.outer.sub(from.inner).normalize_or_zero().dot(to.outer.sub(to.inner).normalize_or_zero())
+                .clamp(-1.0, 1.0)
+        )
+        let steps = std.num.clamp((turned / SLASH_TURN).ceil().to_u32_sat().to_u64(), 1, SLASH_SPLIT)
+        if steps > 1 {
+            // The neighbours each side, or, at an end, where the edges would go on past it.
+            let before = if i >= 2 { edges[i - 2] } else {
+                past_edge(from, to, if i + 1 < edges.len() { .Some(edges[i + 1]) } else { .None })
+            }
+            let after = if i + 1 < edges.len() { edges[i + 1] } else {
+                past_edge(to, from, if i >= 2 { .Some(edges[i - 2]) } else { .None })
+            }
+            for s in 1..steps {
+                let t = s.to_f32() / steps.to_f32()
+                m.put_edge(SlashEdge {
+                    inner: catmull_rom(before.inner, from.inner, to.inner, after.inner, t)
+                    outer: catmull_rom(before.outer, from.outer, to.outer, after.outer, t)
+                    age: from.age + (to.age - from.age) * t
+                }, params, tint, first)
+            }
+        }
+        m.put_edge(to, params, tint, first)
+    }
+}
+
+/// An edge of a slash whose vertices start at `first`, joined to the one before.
+priv fn GuideMesh.put_edge(mut m: GuideMesh, edge: SlashEdge, params: ig.math.Vec4, tint: Tint, first: u32) {
+    let a = m.put(edge.inner, .Slash, .{ x: 0.0, y: edge.age }, params, tint)
+    let b = m.put(edge.outer, .Slash, .{ x: 1.0, y: edge.age }, params, tint)
+    if a > first { m.quad(a - 2, a - 1, b, a) }
+}
+
+/// Where a slash's edges would go on past its end `at`, `next` and `after` being the edges after it inwards: one step
+/// on along the parabola through the three (along the line through two where there are only two), so the curve leaves
+/// the end the way the edges were turning, not along the chord to the next.
+priv fn past_edge(at: SlashEdge, next: SlashEdge, after: Option<SlashEdge>) -> SlashEdge {
+    if after is .Some(c) {
+        SlashEdge {
+            inner: at.inner.scale(3.0).sub(next.inner.scale(3.0)).add(c.inner)
+            outer: at.outer.scale(3.0).sub(next.outer.scale(3.0)).add(c.outer), age: at.age
+        }
+    } else {
+        SlashEdge {
+            inner: at.inner.scale(2.0).sub(next.inner), outer: at.outer.scale(2.0).sub(next.outer), age: at.age
+        }
+    }
+}
+
+/// The point `t` (0..1) of the way from `b` to `c` along the centripetal Catmull-Rom spline through the four (Barry
+/// and Goldman's pyramid, knots spaced by the square root of each chord: it never loops or overshoots between unevenly
+/// spaced points).
+priv fn catmull_rom(a: ig.math.Vec3, b: ig.math.Vec3, c: ig.math.Vec3, d: ig.math.Vec3, t: f32) -> ig.math.Vec3 {
+    let t1 = a.distance(b).sqrt().max(1e-4)
+    let t2 = t1 + b.distance(c).sqrt().max(1e-4)
+    let t3 = t2 + c.distance(d).sqrt().max(1e-4)
+    let u = t1 + (t2 - t1) * t
+    let a1 = knot_lerp(a, b, 0.0, t1, u)
+    let a2 = knot_lerp(b, c, t1, t2, u)
+    let a3 = knot_lerp(c, d, t2, t3, u)
+    knot_lerp(knot_lerp(a1, a2, 0.0, t2, u), knot_lerp(a2, a3, t1, t3, u), t1, t2, u)
+}
+
+priv fn knot_lerp(a: ig.math.Vec3, b: ig.math.Vec3, from: f32, to: f32, u: f32) -> ig.math.Vec3 {
+    a.scale((to - u) / (to - from)).add(b.scale((u - from) / (to - from)))
+}
+
+/// A sector of `radius` round `centre` (its `x` and `z`) facing `forward` (flat), `degrees` either side of it, draped
+/// over `ground`: filled `fill` (0..1), its rim `rim` of the radius wide.
+pub fn GuideMesh.sector(
+    mut m: GuideMesh, centre: ig.math.Vec3, forward: ig.math.Vec3, radius: f32, degrees: f32
+    ground: |f32, f32| -> Option<f32>, fill: f32, rim: f32, tint: Tint,
+) {
+    let f = forward.horizontal().normalize_or_zero()
+    if radius <= 0.0 || !f.is_finite() { return }
+    let half = degrees * (std.f32.PI / 180.0)
+    // Rings about a sixth of a metre apart, spokes about as far apart at the rim.
+    let rings = std.num.clamp((radius / 0.17).ceil().to_u32_sat(), 3, 16)
+    let spokes = std.num.clamp((2.0 * half * radius / 0.17).ceil().to_u32_sat(), 4, 32)
+    let params = vec4(fill, m.rim(rim, radius), 0.0, 0.0)
+    let yaw = ig.math.atan2(f.x, f.z)
+    m.made.clear()
+    m.heights.clear()
+    for j in 0..rings + 1 {
+        let r = radius * j.to_f32() / rings.to_f32()
+        for i in 0..spokes + 1 {
+            let a = -1.0 + 2.0 * i.to_f32() / spokes.to_f32()
+            let (sin, cos) = ig.math.sin_cos(yaw + a * half)
+            let x = centre.x + r * sin
+            let z = centre.z + r * cos
+            let height = ground(x, z)
+            m.made.push(m.vertices.len().to_u32())
+            m.heights.push(height)
+            if height is .Some(h) {
+                let _ = m.put(.{ x, y: h + DRAPE_LIFT, z }, .Sector, .{ x: r / radius, y: a }, params, tint, 1.0)
+            }
+        }
+    }
+    // The widest cell's diagonal: the outermost ring's.
+    let span = ig.math.hypot(radius / rings.to_f32(), 2.0 * half * radius / spokes.to_f32())
+    let row = spokes.to_u64() + 1
+    for j in 0..rings.to_u64() {
+        for i in 0..spokes.to_u64() {
+            let k = j * row + i
+            if m.heights[k] is .Some(a) && m.heights[k + 1] is .Some(b) && m.heights[k + row + 1] is .Some(c)
+                && m.heights[k + row] is .Some(d) {
+                if !stepped(a, b, c, d, span) { m.quad(m.made[k], m.made[k + 1], m.made[k + row + 1], m.made[k + row]) }
+            }
+        }
+    }
+}
+
+/// A glyph `size` metres across, centred on `centre`, lying on the plane facing `normal`, its top towards `forward`.
+pub fn GuideMesh.glyph(
+    mut m: GuideMesh, centre: ig.math.Vec3, forward: ig.math.Vec3, normal: ig.math.Vec3, size: f32, glyph: Glyph
+    tint: Tint,
+) {
+    let n = normal.normalize_or_zero()
+    let f = forward.sub(n.scale(forward.dot(n)))
+    if f.length_squared() < 1e-8 { f = guide_basis(n).0 }
+    f = f.normalize_or_zero()
+    let params = vec4(glyph.index().to_f32(), 0.0, 0.0, 0.0)
+    m.square(centre.add(n.scale(DRAPE_LIFT * 2.0)), f.cross(n), f, size * 0.5, .Glyph, params, tint)
+}
+
+/// Two unit vectors spanning the plane facing `n` (unit).
+priv fn guide_basis(n: ig.math.Vec3) -> (ig.math.Vec3, ig.math.Vec3) {
+    let u = n.perpendicular().neg()
+    (u, n.cross(u))
+}

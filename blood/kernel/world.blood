@@ -1,0 +1,356 @@
+/// All the state of one simulation: entities and what they are.
+///
+/// A world is deliberately dumb storage: it has no clock, runs no code on its own and holds nothing
+/// a snapshot would miss. A [[Game]] steps it; everything else (servers, replays, agents'
+/// tools) reads it, snapshots it or forks it.
+///
+/// `S` is the game's: a struct of [[Column]]s and [[One]]s ([[Columns]]), read and written as plain
+/// fields (`world.state.bodies`). What the engine keeps beside them is [[Own]].
+namespace ig.kernel
+
+pub struct World<S> {
+    /// The tick the next [[TickInput]] must be for.
+    tick: u64
+    /// Names the partition in the ids it hands out.
+    partition: u16
+    priv next_sequence: u64
+    priv entities: Entities
+    own: Own
+    state: S
+    /// The content nodes the world means ([[Nodes]]), and lately meant.
+    nodes: Nodes
+    /// The nodes its tables have while no root names them: the build's settings, and none for the rest.
+    priv build: Vec<ContentHash>
+    /// What the last tick emitted: not state, in no snapshot or hash.
+    signals: Signals
+    /// Where the rules' notes go, if a driver hears them: no state, and none in a replica.
+    notes: Notes
+    priv layout: Layout
+}
+
+/// The engine's own state in every world. The columns of a mechanism a game does not use are not in
+/// its snapshots ([[Layout]]).
+@derive(Columns)
+pub struct Own {
+    random: One<Random>
+    /// The definition tables the world plays by.
+    tables: One<Tables>
+    /// The outbox: letters waiting to go to other partitions.
+    prompt: Column<Prompt>
+    patient: Column<Patient>
+    /// What is owed of mirrored tables.
+    laps: Column<Lap>
+    /// What is worked out of the outbox and kept.
+    @Columns(derived: true)
+    kept: MailKept
+}
+
+/// The world's definition tables: the content node whose children they are, in the order the rules
+/// register them.
+@derive(Copy, Eq, std.Json, Pod, Component)
+@Component(name: "kernel.Tables", view: "always")
+pub struct Tables { root: ContentHash }
+
+/// What the rules a world is made for hold it to: two worlds of the same layout can read each
+/// other's snapshots.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    /// Hashes the name, version and size of everything registered. In every snapshot.
+    fingerprint: u64 = 0
+    /// Which of the engine's own columns are in use.
+    tables: bool = false
+    mail: bool = false
+    laps: bool = false
+}
+
+/// The live entities.
+priv struct Entities { rows: Rows, stamp: Stamp }
+
+/// An empty world at tick 0: just the world entity, with a zero-seeded [[Random]].
+pub fn World.new<S: Columns + std.Storable>(layout: Layout) -> World<S> {
+    let own: Own = Columns.fresh()
+    own.random.set(Random.seeded(0))
+    World<S> {
+        tick: 0,
+        partition: 0,
+        next_sequence: 1,
+        entities: Entities { rows: Rows.from_sorted([WORLD]), stamp: Stamp.new() },
+        own,
+        state: Columns.fresh(),
+        nodes: Nodes.new(),
+        build: [],
+        signals: Signals.new(0),
+        notes: Notes.deaf(),
+        layout,
+    }
+}
+
+pub fn World.layout<S>(w: World<S>) -> Layout { w.layout }
+
+/// An independent copy that continues from this exact state. It hears no notes.
+pub fn World.replica<S: Columns + std.Storable>(w: World<S>) -> World<S> from {} {
+    let signals = Signals.new(w.tick)
+    signals.become(w.signals)
+    World<S> {
+        tick: w.tick,
+        partition: w.partition,
+        next_sequence: w.next_sequence,
+        entities: Entities { rows: w.entities.rows.replica(), stamp: w.entities.stamp.replica() },
+        own: Columns.replica(w.own),
+        state: Columns.replica(w.state),
+        nodes: w.nodes.replica(),
+        build: w.build[..].to_vec(),
+        signals,
+        notes: Notes.deaf(),
+        layout: w.layout,
+    }
+}
+
+/// Be a copy of `from` in the storage already here: costs what differs between them, not what there
+/// is. For a world brought back to another again and again: a client's prediction rebuilt from the
+/// confirmed world, a timeline's spare storage filled with a state. Notes go on to the same sink,
+/// which forgets what it heard from `from`'s tick on.
+pub fn World.become<S: Columns + std.Storable>(mut w: World<S>, from: World<S>) {
+    let late = ig.math.fault("kernel.clone_from_keeps_later_tick")
+    w.tick = if late { std.num.max(w.tick, from.tick) } else { from.tick }
+    w.partition = from.partition
+    w.next_sequence = from.next_sequence
+    if w.entities.stamp.get() != from.entities.stamp.get() {
+        w.entities.rows = from.entities.rows.replica()
+        w.entities.stamp = from.entities.stamp.replica()
+    }
+    Columns.become(mut w.own, from.own)
+    Columns.become(mut w.state, from.state)
+    w.nodes.become(from.nodes)
+    if !same_hashes(w.build, from.build) { w.build = from.build[..].to_vec() }
+    w.signals.become(from.signals)
+    w.layout = from.layout
+    w.notes.cut(w.tick)
+}
+
+// ---- Entities ----
+
+/// How many entities are alive, [[WORLD]] included.
+pub fn World.population<S>(w: World<S>) -> u64 { w.entities.rows.len() }
+
+/// The live entities in id order, starting with [[WORLD]].
+pub fn World.living<S>(w: World<S>) -> Vec<EntityId> { w.entities.rows.alive() }
+
+@inline
+pub fn World.lives<S>(w: World<S>, id: EntityId) -> bool { w.entities.rows.position(id) is .Some(_) }
+
+/// The stamp of the list of live entities, as a column has one.
+pub fn World.living_stamp<S>(w: World<S>) -> u64 { w.entities.stamp.get() }
+
+/// The sequence number the next entity gets.
+pub fn World.next_sequence<S>(w: World<S>) -> u64 { w.next_sequence }
+
+pub fn World.spawn<S>(mut w: World<S>) -> EntityId {
+    let id = EntityId.new(w.partition, w.next_sequence)
+    w.next_sequence += 1
+    w.entities.stamp.changed()
+    w.entities.rows.push(id)
+    id
+}
+
+/// Remove an entity and all its components. Whether it was alive.
+pub fn World.despawn<S: Columns + std.Storable>(mut w: World<S>, id: EntityId) -> bool requires id != WORLD {
+    if !w.entities.remove(id) { return false }
+    Columns.forget(mut w.own, id)
+    Columns.forget(mut w.state, id)
+    true
+}
+
+/// Remove these entities and their components, in one pass over each column. How many were alive:
+/// ids can repeat and come in any order.
+pub fn World.despawn_many<S: Columns + std.Storable>(mut w: World<S>, ids: [EntityId]) -> u64 {
+    for id in ids { assert id != WORLD }
+    // Removing from the live list weeds out duplicates and stale ids.
+    let removed: Vec<EntityId> = []
+    for id in ids { if w.entities.remove(id) { removed.push(id) } }
+    if removed.len() > 0 {
+        removed.sort()
+        Columns.forget_many(mut w.own, removed)
+        Columns.forget_many(mut w.state, removed)
+    }
+    removed.len()
+}
+
+priv fn Entities.remove(mut e: Entities, id: EntityId) -> bool {
+    let .Some(row) = e.rows.position(id) else { return false }
+    e.stamp.changed()
+    if row + 1 == e.rows.stored() { e.rows.pop() } else if e.rows.kill(row) { e.rows.settle_alone() }
+    true
+}
+
+/// Put every column in id order with nothing gone: how a step ends, so that whoever reads the world
+/// next reads whole slices.
+pub fn World.settle<S: Columns + std.Storable>(mut w: World<S>) {
+    w.entities.rows.settle_alone()
+    Columns.settle(mut w.own)
+    Columns.settle(mut w.state)
+}
+
+/// Take `from`'s rows of `ids`, every component of them: each becomes the value `from` holds, or is
+/// removed where it has none, and a column whose rows of them are already `from`'s is not touched.
+/// Nothing else changes: not the tick, the id counter or the list of entities, so `ids` should be
+/// alive in both. A client takes into its prediction what a state says of what it does not predict. The
+/// content they name comes with them.
+pub fn World.adopt<S: Columns + std.Storable>(
+    mut w: World<S>, from: World<S>, ids: [EntityId]
+) requires w.layout == from.layout {
+    let stamps = world_content_stamps(w)
+    Columns.adopt(mut w.own, from.own, ids)
+    Columns.adopt(mut w.state, from.state, ids)
+    world_take_content(mut w, from, stamps)
+}
+
+// ---- Columns by number ----
+
+/// Where column `i` of a world is: its place among [[Own]]'s, or among the game's.
+priv enum Place { Own { i: u64 }, State { i: u64 } }
+
+/// The [[Random]] first, then the game's columns, then the engine's others in use.
+priv fn place<S: Columns + std.Storable>(layout: Layout, i: u64) -> Place {
+    if i == 0 { return .Own(0) }
+    let states = Columns.count<S>()
+    if i <= states { return .State(i - 1) }
+    let k = i - 1 - states
+    if layout.tables { if k == 0 { return .Own(1) } else { k -= 1 } }
+    if layout.mail { if k < 2 { return .Own(2 + k) } else { k -= 2 } }
+    .Own(4 + k)
+}
+
+/// How many columns a world's snapshot has.
+pub fn column_count<S: Columns + std.Storable>(layout: Layout) -> u64 {
+    let ours: u64 = if layout.tables { 2 } else { 1 }
+    if layout.mail { ours += 2 }
+    if layout.laps { ours += 1 }
+    ours + Columns.count<S>()
+}
+
+/// What column `i` of a world of `S` holds.
+pub fn column_info<S: Columns + std.Storable>(layout: Layout, i: u64) -> ComponentInfo {
+    match place<S>(layout, i) { .Own(k) => Columns.info<Own>(k), .State(k) => Columns.info<S>(k) }
+}
+
+/// The number of the column called `name`.
+pub fn column_named<S: Columns + std.Storable>(layout: Layout, name: str) -> Option<u64> {
+    for i in 0..column_count<S>(layout) { if column_info<S>(layout, i).name == name { return .Some(i) } }
+    .None
+}
+
+pub fn World.columns<S: Columns + std.Storable>(w: World<S>) -> u64 { column_count<S>(w.layout) }
+
+pub fn World.info<S: Columns + std.Storable>(w: World<S>, i: u64) -> ComponentInfo { column_info<S>(w.layout, i) }
+
+/// The stamp of column `i`'s contents: equal stamps, in any two worlds of this process, mean equal
+/// contents, and every change to a column gives it a new one.
+pub fn World.stamp<S: Columns + std.Storable>(w: World<S>, i: u64) -> u64 {
+    match place<S>(w.layout, i) { .Own(k) => Columns.stamp(w.own, k), .State(k) => Columns.stamp(w.state, k) }
+}
+
+/// Append the stamp of the list of entities, then every column's, in order.
+pub fn World.put_stamps<S: Columns + std.Storable>(w: World<S>, mut out: Vec<u64>) {
+    out.push(w.entities.stamp.get())
+    out.push(w.own.random.stamp())
+    Columns.stamps(w.state, mut out)
+    for i in 1 + Columns.count<S>()..w.columns() { out.push(w.stamp(i)) }
+}
+
+pub fn World.rows<S: Columns + std.Storable>(w: World<S>, i: u64) -> view Rows from { w } {
+    match place<S>(w.layout, i) { .Own(k) => Columns.rows(w.own, k), .State(k) => Columns.rows(w.state, k) }
+}
+
+/// What column `i`'s contents digest to: two digests are equal when the columns' bytes in a snapshot
+/// are. Kept with the stamp. How a tool tells a column that was written from one that was changed.
+pub fn World.digest<S: Columns + std.Storable>(w: World<S>, i: u64, mut scratch: Vec<u8>) -> Digest {
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.digest(w.own, k, mut scratch),
+        .State(k) => Columns.digest(w.state, k, mut scratch),
+    }
+}
+
+/// Append column `i` as a snapshot holds it.
+pub fn World.put<S: Columns + std.Storable>(w: World<S>, i: u64, mut out: Vec<u8>) {
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.put(w.own, k, mut out),
+        .State(k) => Columns.put(w.state, k, mut out),
+    }
+}
+
+/// Append the bytes of the value in `row` of column `i`.
+pub fn World.put_row<S: Columns + std.Storable>(w: World<S>, i: u64, row: u64, mut out: Vec<u8>) {
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.put_row(w.own, k, row, mut out),
+        .State(k) => Columns.put_row(w.state, k, row, mut out),
+    }
+}
+
+/// [[Columns.differing]] of column `i`.
+priv fn world_differing<S: Columns + std.Storable>(
+    w: World<S>, i: u64, section: [u8], enough: u64, mut out: Vec<EntityId>
+) {
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.differing(w.own, k, section, enough, mut out),
+        .State(k) => Columns.differing(w.state, k, section, enough, mut out),
+    }
+}
+
+/// Have column `i` hold what a snapshot's section does, changing only what differs.
+priv fn world_update<S: Columns + std.Storable>(mut w: World<S>, i: u64, ids: [u8], values: [u8]) {
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.update(mut w.own, k, ids, values),
+        .State(k) => Columns.update(mut w.state, k, ids, values),
+    }
+}
+
+/// Every value of column `i` as a JSON array of `[id, value]`.
+pub fn World.write_json<S: Columns + std.Storable>(w: World<S>, i: u64, mut out: str) {
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.write_json(w.own, k, mut out),
+        .State(k) => Columns.write_json(w.state, k, mut out),
+    }
+}
+
+/// Hold what such an array says in column `i`. The column is as it was if this fails.
+/// Content its values name must be the world's already.
+pub fn World.read_json<S: Columns + std.Storable>(mut w: World<S>, i: u64, text: str) fails { std.json.Bad } {
+    let was = world_content_before(w, i)
+    world_read_column(mut w, i, text)?
+    world_whole_or(mut w, i, was)?
+}
+
+priv fn world_read_column<S: Columns + std.Storable>(mut w: World<S>, i: u64, text: str) fails { std.json.Bad } {
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.read_json(mut w.own, k, text, w.entities.rows)?,
+        .State(k) => Columns.read_json(mut w.state, k, text, w.entities.rows)?,
+    }
+}
+
+/// Set column `i` of `id` from JSON ([[World.set_value]] by the component's name). Content it names must be
+/// the world's already.
+pub fn World.set_json<S: Columns + std.Storable>(
+    mut w: World<S>, i: u64, id: EntityId, text: str
+) fails { std.json.Bad } {
+    if !w.lives(id) { fail bad_json("an entity that is alive") }
+    let was = world_content_before(w, i)
+    match place<S>(w.layout, i) {
+        .Own(k) => Columns.set_json(mut w.own, k, id, text)?,
+        .State(k) => Columns.set_json(mut w.state, k, id, text)?,
+    }
+    world_whole_or(mut w, i, was)?
+}
+
+/// The columns holding a value of an entity that is not alive, by name: always none, unless a rule
+/// gave a component to an entity it, or another, had despawned. No restore takes such a snapshot, so
+/// tests ask this after their steps.
+pub fn World.strays<S: Columns + std.Storable>(w: World<S>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..w.columns() {
+        let stray = false
+        for id in w.rows(i).alive() { if !w.lives(id) { stray = true } }
+        if stray { out.push(w.info(i).name.clone()) }
+    }
+    out
+}

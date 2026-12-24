@@ -1,0 +1,317 @@
+/// Every way laid for a reason ([[Prune]]). The streets grow over the whole valley floor before a building is placed,
+/// and the buildings then stand only where they fit, so once the lots stand the roads that serve nothing are taken up
+/// again, as a town's unused tracks grass over:
+///
+/// - **What a road serves**: the buildings fronting it (as far along it as their frontage, and [[Prune]] `past` on), a
+///   resource's yard or a landmark it comes to, an exit, a gate, the plaza, and the roads it meets that are kept.
+/// - **Dead ends** are cut back to the last thing they serve, again and again, so a branch of empty piers is taken up
+///   branch by branch.
+/// - **Links** with nothing along them (a stretch between two junctions) stay only where the way round without them is
+///   more than [[Prune]] `detour` times as long.
+/// - **The land** a taken-up road graded, claimed and painted goes back to what it was, except where a kept road
+///   reaches.
+///
+/// What refers to a road (a lot, a gate) is pointed at what is left of it; a road cut in the middle becomes two. It
+/// runs between the frontage and the bridges, so nothing is built on a road taken up.
+namespace ig.settlement
+
+/// How near a road's end comes to another road's centre line to meet it, past that road's half width, metres.
+priv const MEET: f32 = 2.5
+/// How near a road comes to a resource's yard, a landmark, an exit or the plaza to serve it, metres past its edge.
+priv const PLACE_REACH: f32 = 4.0
+/// How far from a building's plot (past its road's width and `past`) the road beside it is still what its frontage
+/// serves, metres.
+priv const FRONTAGE_BESIDE: f32 = 4.0
+
+/// A road before pruning: how far along it each point is, the point ranges it serves, the points it must keep, and
+/// where it breaks (in order, once found).
+priv struct Laid { road: Road, arc: Vec<f32>, served: Vec<(u64, u64)>, kept: Vec<u64>, breaks: Vec<u64> }
+
+/// What is left of a road: points `from`..=`to` of it, as road `road` of the town's.
+@derive(Copy)
+priv struct Rest { from: u64, to: u64, road: u32 }
+
+/// A point of a road.
+@derive(Copy)
+priv struct RoadPoint { road: u64, k: u64 }
+
+/// Take up the roads that serve nothing, if the recipe asks.
+priv fn prune_roads(mut p: Planner) {
+    let .Some(spec) = p.recipe.prune else { return }
+    let past = spec.past
+    let detour = spec.detour
+    if p.roads.len() == 0 { return }
+    let laid: Vec<Laid> = p.roads.map({ r =>
+        Laid { road: r.clone(), arc: r.arc(), served: [], kept: [], breaks: [0, r.points.len() - 1] }
+    })
+    serve_frontages(p, mut laid, past)
+    let hub = serve_places(p, mut laid)
+    let meets = meetings(mut laid)
+    for own in mut laid {
+        for s in own.served { own.breaks.append_copy([s.0, s.1]) }
+        own.breaks.append_copy(own.kept)
+        own.breaks.sort_unstable()
+        own.breaks.dedup()
+    }
+    let net = network_of(p, laid, hub, meets)
+    cut_back(mut net, detour)
+    let roads: Vec<Road> = []
+    let rests = Vec.from_fn(laid.len(), { r => rests_of(net, laid[r].road, r, mut roads) })
+    let is_whole = roads.len() == laid.len()
+    for r in 0..laid.len() {
+        is_whole = is_whole && rests[r].len() == 1 && rests[r][0].from == 0
+            && rests[r][0].to == laid[r].road.points.len() - 1
+    }
+    if is_whole { return }
+    give_back(mut p, laid, rests, roads)
+    rename_roads(mut p, laid, rests)
+    p.roads = move roads
+    // The nodes on the roads, how far every node is from them, and from the core along them.
+    p.on_road = Vec.filled(p.nodes.len(), 0)
+    p.road_distance = Vec.filled(p.nodes.len(), std.f32.MAX)
+    for r in 0..p.roads.len() {
+        let nodes = p.roads[r].points.map({ q => p.node_at(q.x, q.z) })
+        nodes.sort_unstable()
+        nodes.dedup()
+        mark_road(mut p, r.to_u32(), nodes)
+    }
+    measure_centrality(mut p)
+}
+
+/// What the roads carry: the roads out through the passes what the town lives by, kept whole; every other the buildings
+/// fronting it, as far as their frontage and `past` on.
+priv fn serve_frontages(p: Planner, mut laid: Vec<Laid>, past: f32) {
+    if p.recipe.exits is .Some(e) && p.recipe.road(e.road) is .Some(out) {
+        for r in 0..laid.len() {
+            if laid[r].road.kind.to_u64() == out { laid[r].served.push((0, laid[r].road.points.len() - 1)) }
+        }
+    }
+    for lot in p.lots {
+        if lot.road == NONE { continue }
+        let r = lot.road.to_u64()
+        let along = frontage_along(laid[r].road, laid[r].arc, lot, past)
+        laid[r].served.push(along)
+    }
+}
+
+/// A place a road may come to (a point's rectangle a point), and how near it comes to serve it.
+@derive(Copy)
+priv struct PlaceNear { ground: Rect, reach: f32 }
+
+/// What the roads come to: the nearest point of each within reach of a place is kept. A road coming to a place runs on
+/// into it as far as it reaches (onto the plaza, into a yard, out to the map's edge): all of it within reach is served.
+/// Returns where the roads reach the plaza.
+priv fn serve_places(p: Planner, mut laid: Vec<Laid>) -> Vec<RoadPoint> {
+    let near: Vec<PlaceNear> = []
+    for lot in p.lots { if lot.road == NONE { near.push(PlaceNear { ground: plot_of(lot), reach: PLACE_REACH }) } }
+    for s in p.sites { near.push(PlaceNear { ground: point_rect(on_ground(s.at)), reach: s.radius + PLACE_REACH }) }
+    for e in p.exits { near.push(PlaceNear { ground: point_rect(on_ground(e)), reach: PLACE_REACH }) }
+    // The plaza last: what every way is measured from.
+    near.push(PlaceNear { ground: p.plaza().rect(), reach: MEET })
+    let hub: Vec<RoadPoint> = []
+    for r in 0..laid.len() {
+        for i in 0..near.len() {
+            let place = near[i]
+            let (k, d) = nearest_on(laid[r].road, place.ground)
+            if d > place.reach { continue }
+            laid[r].kept.push(k)
+            if i + 1 == near.len() { hub.push(RoadPoint { road: r, k }) }
+            let from = k
+            while from > 0 && outside(place.ground, on_ground(laid[r].road.points[from - 1])) <= place.reach {
+                from -= 1
+            }
+            let to = k
+            let last = laid[r].road.points.len() - 1
+            while to < last && outside(place.ground, on_ground(laid[r].road.points[to + 1])) <= place.reach { to += 1 }
+            if to > from { laid[r].served.push((from, to)) }
+        }
+    }
+    if p.boundary is .Some(b) {
+        for g in b.gates {
+            let r = g.road.to_u64()
+            let k = nearest_on(laid[r].road, point_rect(on_ground(g.at))).0
+            laid[r].kept.push(k)
+        }
+    }
+    hub
+}
+
+/// Where roads meet: each road's ends, and the points of the roads they come to (broken there).
+priv fn meetings(mut laid: Vec<Laid>) -> Vec<(RoadPoint, RoadPoint)> {
+    let meets: Vec<(RoadPoint, RoadPoint)> = []
+    for a in 0..laid.len() {
+        for end in [0u64, laid[a].road.points.len() - 1] {
+            let q = point_rect(on_ground(laid[a].road.points[end]))
+            for b in 0..laid.len() {
+                if a == b { continue }
+                let (k, d) = nearest_on(laid[b].road, q)
+                if d > laid[b].road.width * 0.5 + MEET { continue }
+                meets.push((RoadPoint { road: a, k: end }, RoadPoint { road: b, k }))
+                laid[b].breaks.push(k)
+            }
+        }
+    }
+    meets
+}
+
+/// What is left of road `r`: its kept stretches, joined, each added to `roads`.
+priv fn rests_of(net: RoadNet, road: Road, r: u64, mut roads: Vec<Road>) -> Vec<Rest> {
+    let spans: Vec<(u64, u64)> = []
+    for e in net.edges {
+        if e.road != r || !e.is_kept { continue }
+        let n = spans.len()
+        if n > 0 && spans[n - 1].1 == e.from { spans[n - 1].1 = e.to } else { spans.push((e.from, e.to)) }
+    }
+    let rests: Vec<Rest> = []
+    for s in spans {
+        rests.push(Rest { from: s.0, to: s.1, road: roads.len().to_u32() })
+        roads.push(Road {
+            kind: road.kind, points: road.points[s.0..=s.1].to_vec(), ways: road.ways[s.0..s.1].to_vec(),
+            width: road.width,
+        })
+    }
+    rests
+}
+
+/// Point everything that names a road at what is left of it.
+priv fn rename_roads(mut p: Planner, laid: Vec<Laid>, rests: Vec<Vec<Rest>>) {
+    for i in 0..p.lots.len() {
+        let lot = p.lots[i]
+        if lot.road == NONE { continue }
+        let r = lot.road.to_u64()
+        let (from, to) = frontage_along(laid[r].road, laid[r].arc, lot, 0.0)
+        p.lots[i].road = rest_at(rests[r], (from + to) / 2)
+    }
+    let .Some(edge) = p.boundary.take() else { return }
+    for gate in mut edge.gates {
+        let r = gate.road.to_u64()
+        gate.road = rest_at(rests[r], nearest_on(laid[r].road, point_rect(on_ground(gate.at))).0)
+    }
+    p.boundary = .Some(move edge)
+}
+
+/// The road that is left of one nearest its point `k` ([[NONE]]: nothing is).
+priv fn rest_at(rests: Vec<Rest>, k: u64) -> u32 {
+    let least = std.u64.MAX
+    let road = NONE
+    for rest in rests {
+        let off = if k < rest.from { rest.from - k } else if k > rest.to { k - rest.to } else { 0 }
+        if off < least {
+            least = off
+            road = rest.road
+        }
+    }
+    road
+}
+
+/// How far a point lies outside a rectangle.
+@inline priv fn outside(r: Rect, q: ig.math.Vec2) -> f32 { outside_squared(r, q).sqrt() }
+
+/// The point of a road nearest a rectangle, and how far it is.
+priv fn nearest_on(road: Road, r: Rect) -> (u64, f32) {
+    let best: u64 = 0
+    let least = std.f32.MAX
+    for k in 0..road.points.len() {
+        let d = outside(r, on_ground(road.points[k]))
+        if d < least {
+            least = d
+            best = k
+        }
+    }
+    (best, least)
+}
+
+/// A lot's footprint with its front yard.
+priv fn plot_of(lot: Lot) -> Rect { if lot.front is .Some(f) { lot.footprint.union(f) } else { lot.footprint } }
+
+/// The points of a road a lot fronting it stands along: from where its frontage begins to where it ends along the road,
+/// and `past` on either way.
+priv fn frontage_along(road: Road, arc: Vec<f32>, lot: Lot, past: f32) -> (u64, u64) {
+    let (a, b) = lot.frontage()
+    let (ka, kb) = road.along(a, b)
+    let low = arc[ka] - past
+    let high = arc[kb] + past
+    let last = road.points.len() - 1
+    let before_low = first_not(arc.view_of(), { s => s <= low })
+    let from = if before_low > 0 { before_low - 1 } else { 0 }
+    let to = std.num.min(first_not(arc.view_of(), { s => s < high }), last)
+    // Only as far as the road runs beside it: where it bends away from a building squared to the axes, not on past it.
+    let plot = plot_of(lot)
+    let beside = road.width + past + FRONTAGE_BESIDE
+    while to > from + 1 && outside(plot, on_ground(road.points[to])) > beside { to -= 1 }
+    while from + 1 < to && outside(plot, on_ground(road.points[from])) > beside { from += 1 }
+    (from, std.num.max(to, std.num.min(from + 1, last)))
+}
+
+/// Give the land the stretches of road not left graded, claimed and painted back what it was, except where a road that
+/// is reaches.
+priv fn give_back(mut p: Planner, laid: Vec<Laid>, rests: Vec<Vec<Rest>>, roads: Vec<Road>) {
+    let blend = p.recipe.grading.blend
+    // Every sample a road that is left reaches (its way, shoulders and blend).
+    let is_reached: Vec<bool> = Vec.filled(p.claim.data.len(), false)
+    let nx = p.claim.nx
+    for road in roads {
+        for k in 1..road.points.len() {
+            let way = Reached.of(p, road.points[k - 1], road.points[k], road.width * 0.5 + blend)
+            way.each({ i, j => is_reached[j * nx + i] = true })
+        }
+    }
+    let zone = p.zone_named(p.recipe.paint.road)
+    for r in 0..laid.len() {
+        let reach = laid[r].road.width * 0.5 + blend
+        for gone in gone_from(rests[r], laid[r].road.points.len() - 1) {
+            for k in gone.0 + 1..=gone.1 {
+                let way = Reached.of(p, laid[r].road.points[k - 1], laid[r].road.points[k], reach)
+                way.each({ i, j =>
+                    if !is_reached[j * nx + i] { give_back_sample(mut p, i, j, r.to_u32() + 1, zone) }
+                })
+            }
+        }
+    }
+}
+
+/// The stretches of a road of points 0..=`last` that are not left: between the rests, and before and after them.
+priv fn gone_from(rests: Vec<Rest>, last: u64) -> Vec<(u64, u64)> {
+    let gone: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for rest in rests {
+        if rest.from > from { gone.push((from, rest.from)) }
+        from = rest.to
+    }
+    if from < last || rests.len() == 0 { gone.push((from, last)) }
+    gone
+}
+
+/// Give a sample back what it was before road `own` less one was laid. Open ground kept round the core is given back
+/// its ground and paint, and stays kept.
+priv fn give_back_sample(mut p: Planner, i: u64, j: u64, own: u32, zone: Option<u8>) {
+    let claim = p.claim.get(i, j)
+    if !(claim is .Free | .Road | .Keep) { return }
+    if p.graded_by.get(i, j) == own {
+        p.land.ground.heights.set(i, j, p.original.get(i, j))
+        p.graded.set(i, j, 0.0)
+        p.graded_by.set(i, j, 0)
+    }
+    if !(claim is .Keep) { p.claim.set(i, j, .Free) }
+    if zone is .Some(z) && p.paint.get(i, j) == z { p.paint.set(i, j, UNPAINTED) }
+}
+
+/// The land samples within `reach` of the segment from `a` to `b`, on the ground.
+struct Reached { near: Samples, frame: ig.terrain.Frame, a: ig.math.Vec2, b: ig.math.Vec2, reach: f32 }
+
+fn Reached.of(p: Planner, a: ig.math.Vec3, b: ig.math.Vec3, reach: f32) -> Reached {
+    let near = p.samples_in(round_segment(on_ground(a), on_ground(b), reach))
+    Reached { near, frame: p.land.ground.frame, a: on_ground(a), b: on_ground(b), reach }
+}
+
+@inline
+fn Reached.each(way: Reached, visit: (u64, u64) -> ()) {
+    let d = way.b.sub(way.a)
+    let square = ig.terrain.max(d.length_squared(), 1e-6)
+    way.near.each({ i, j =>
+        let at = way.frame.position(i, j)
+        let t = (((at.x - way.a.x) * d.x + (at.y - way.a.y) * d.y) / square).clamp(0.0, 1.0)
+        let off = ig.math.vec2(way.a.x + d.x * t - at.x, way.a.y + d.y * t - at.y)
+        if off.length_squared() <= way.reach * way.reach { visit(i, j) }
+    })
+}

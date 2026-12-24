@@ -1,0 +1,191 @@
+/// Surfaces: the page's canvases.
+///
+/// A context draws on one canvas, the first the page names. A frame is drawn into a texture and shown at
+/// `Present`, turned the right way up, for targets are stored upside down here. Any other canvas is an
+/// inset: its picture is shown on the first canvas, copied from there, and the first canvas gets its own
+/// back, all before the browser puts either on the screen. An inset larger than the first canvas is cut to
+/// it.
+namespace ig.webgl
+
+@derive(Copy)
+priv struct Surface {
+    /// As `Gl.canvas` numbers it, 0 being the context's own.
+    canvas: u32
+    width: u32
+    height: u32
+    /// The texture that is drawn into, `NONE` before it is configured or while it has no size.
+    texture: u32
+    /// The handles it goes by.
+    texture_id: u32
+    view_id: u32
+    is_opaque: bool
+}
+
+/// What a surface can do: be copied from and to, be read by shaders, be drawn into.
+priv const SURFACE_USAGES: u32 = 0x17
+
+priv fn make_surface(mut s: Session, w: [u32]) needs { Gl } {
+    let name = text(s, w, 7)
+    let canvas = if w[2] == 0 { Gl.canvas(name) } else { NONE }
+    if canvas == NONE {
+        return fault(mut s, .Surface, "the page named no canvas \"$name\" that WebGL2 can draw on")
+    }
+    let index = put_in(mut s.surfaces, Surface {
+        canvas, width: 0, height: 0, texture: NONE, texture_id: 0, view_id: 0, is_opaque: true
+    })
+    keep(mut s, w[1], .Surface, index)
+    let formats = std.bytes.Bytes.new()
+    formats.push_u32_le(ig.gpu.TextureFormat.Rgba8Unorm.code())
+    if s.caps.draws_half_floats { formats.push_u32_le(ig.gpu.TextureFormat.Rgba16Float.code()) }
+    answer(mut s, .Surface, w[1], SURFACE_USAGES, formats.view_of())
+}
+
+/// Sizes a canvas and makes the texture its frames are drawn into, in the format they are viewed as.
+priv fn configure(mut s: Session, w: [u32]) needs { Gl } {
+    let index = find(mut s, .Configure, w[1], .Surface)
+    if index == NONE { return }
+    let at = index.to_u64()
+    let (width, height) = (w[2], w[3])
+    let .Some(format) = ig.gpu.TextureFormat.from_code(w[8]) else {
+        return fault(mut s, .Configure, "no such format")
+    }
+    let most = s.caps.limits.get(.MaxTextureDimension2d).to_u32()
+    if std.num.max(width, height) > most || !can_draw_into(s.caps, format) {
+        let why = "at most $most a side, in a format drawn into"
+        return fault(mut s, .Configure, "${width}x$height of ${format.name()}: $why")
+    }
+    drop_frame(mut s, at)
+    Gl.resize_canvas(s.surfaces.items[at].canvas, width, height)
+    s.surfaces.items[at].width = width
+    s.surfaces.items[at].height = height
+    s.surfaces.items[at].is_opaque = w[7] == 1
+    if width == 0 || height == 0 { return }
+    let texture = new_texture(mut s, format, TEXTURE_2D, [0, 0, 0, 0, width, height, 1, 0, 1, 1])
+    // It is shown texel for texel.
+    Gl.texture_parameter(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST)
+    Gl.texture_parameter(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST)
+    keep(mut s, w[9], .Texture, texture)
+    // One use for the handle, one for its view and one for the surface.
+    use_again(mut s.textures, texture)
+    use_again(mut s.textures, texture)
+    let view = put_in(mut s.views, View { texture, dimension: 2, mip: 0, mips: 1, layer: 0, layers: 1 })
+    keep(mut s, w[10], .View, view)
+    s.surfaces.items[at].texture = texture
+    s.surfaces.items[at].texture_id = w[9]
+    s.surfaces.items[at].view_id = w[10]
+}
+
+/// Lets go of the texture a surface's frames were drawn into, and of its handles.
+priv fn drop_frame(mut s: Session, at: u64) needs { Gl } {
+    let surface = s.surfaces.items[at]
+    if surface.texture == NONE { return }
+    s.surfaces.items[at].texture = NONE
+    release(mut s, surface.view_id)
+    release(mut s, surface.texture_id)
+    let_go(mut s, .Texture, surface.texture)
+}
+
+priv fn drop_surface(mut s: Session, at: u64) needs { Gl } { drop_frame(mut s, at) }
+
+/// There is always a next frame: its texture is the same one.
+priv fn acquire(mut s: Session, w: [u32]) {
+    let index = find(mut s, .Acquire, w[1], .Surface)
+    let acquired: ig.gpu.Acquired = if index == NONE {
+        .Failed
+    } else if s.surfaces.items[index.to_u64()].texture == NONE {
+        .Timeout
+    } else {
+        .Ready
+    }
+    answer(mut s, .Acquired, w[1], acquired.index().to_u32(), "")
+}
+
+priv fn present(mut s: Session, w: [u32]) needs { Gl } {
+    let index = find(mut s, .Present, w[1], .Surface)
+    if index == NONE || s.surfaces.items[index.to_u64()].texture == NONE { return }
+    let surface = s.surfaces.items[index.to_u64()]
+    if surface.canvas == 0 { return show(mut s, surface) }
+    let home = NONE
+    for i in 0..s.surfaces.items.len() {
+        if s.surfaces.uses[i] > 0 && s.surfaces.items[i].canvas == 0 { home = i.to_u32() }
+    }
+    if home == NONE {
+        // Nobody else draws on the context's canvas: it takes the size this one needs.
+        Gl.resize_canvas(0, surface.width, surface.height)
+    }
+    show(mut s, surface)
+    Gl.show_canvas(surface.canvas, surface.width, surface.height)
+    if home != NONE && s.surfaces.items[home.to_u64()].texture != NONE {
+        show(mut s, s.surfaces.items[home.to_u64()])
+    }
+}
+
+/// Draws a surface's texture onto the lower left corner of the context's canvas, the right way up.
+priv fn show(mut s: Session, surface: Surface) needs { Gl } {
+    let texture = s.textures.items[surface.texture.to_u64()]
+    if texture.raw == 0 { return fault(mut s, .Present, "the surface's texture was destroyed") }
+    set_flag(mut s.state, .Scissor, false)
+    if texture.format.is_srgb() {
+        show_encoded(mut s, surface.texture, texture)
+    } else {
+        let source = framebuffer_of(mut s, single(image_of(texture, 0, 0)))
+        read_from(mut s.state, source)
+        Gl.read_buffer(COLOR_ATTACHMENT0)
+        draw_into(mut s.state, 0)
+        Gl.blit(texture.width, texture.height, true)
+    }
+    if surface.is_opaque {
+        // What is behind the canvas must not show through where the picture's alpha is less than 1.
+        set_color_mask(mut s.state, ig.gpu.ColorWrite.ALPHA)
+        Gl.clear_color(0, .Float, 0, 0, 0, 1.0f32.to_bits())
+    }
+}
+
+/// Shows an sRGB texture: reading it decodes it, and a canvas does not encode, so a shader does.
+priv fn show_encoded(mut s: Session, index: u32, texture: Texture) needs { Gl } {
+    if s.show_program == 0 {
+        let vertex = Gl.shader(VERTEX_SHADER, SHOW_VERTEX)
+        let fragment = Gl.shader(FRAGMENT_SHADER, SHOW_FRAGMENT)
+        s.show_program = Gl.program(vertex, fragment)
+        Gl.delete(.Shader, vertex)
+        Gl.delete(.Shader, fragment)
+    }
+    draw_into(mut s.state, 0)
+    set_viewport(mut s.state, [0, 0, texture.width.to_i32(), texture.height.to_i32()], 0.0, 1.0)
+    if bind_sampled(mut s.state, 0, texture, 0, 0) {
+        s.textures.items[index.to_u64()].base = 0
+        s.textures.items[index.to_u64()].last = 0
+    }
+    set_sampler(mut s.state, 0, 0)
+    set_program(mut s.state, s.show_program)
+    for flag in [Flag.DepthTest, .Blend, .CullFace, .AlphaToCoverage] { set_flag(mut s.state, flag, false) }
+    set_color_mask(mut s.state, ig.gpu.ColorWrite.ALL)
+    let empty = s.state.empty_array
+    set_vertex_array(mut s.state, empty)
+    Gl.draw(TRIANGLES, 0, 3, 1)
+}
+
+/// One triangle over everything, with the texture the other way up.
+priv const SHOW_VERTEX: str = "#version 300 es
+out vec2 uv;
+void main() {
+    vec2 at = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)) * 2.0;
+    uv = vec2(at.x, 1.0 - at.y);
+    gl_Position = vec4(at * 2.0 - 1.0, 0.0, 1.0);
+}
+"
+
+/// sRGB's curve, as `ig.math` has it. `highp` throughout, the texture's reads included: with less, encoding
+/// a decoded byte may miss it by one.
+priv const SHOW_FRAGMENT: str = "#version 300 es
+precision highp float;
+in vec2 uv;
+uniform highp sampler2D picture;
+out vec4 color;
+void main() {
+    vec4 texel = texture(picture, uv);
+    vec3 light = clamp(texel.rgb, 0.0, 1.0);
+    vec3 curve = 1.055 * pow(light, vec3(1.0 / 2.4)) - 0.055;
+    color = vec4(mix(curve, light * 12.92, lessThanEqual(light, vec3(0.0031308))), texel.a);
+}
+"

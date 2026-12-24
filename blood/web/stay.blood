@@ -1,0 +1,288 @@
+/// A page's stay with its server: who plays signs in once, and from then on the page is with them, whatever the link
+/// does. [[Stay]] joins what each game's page needs of `net.blood` and `ig.client` in the one order that works, so a
+/// game says who enters and what they command, and draws what [[Stay.session]] shows:
+///
+///     let stay = Stay.new(game, how, pack.fingerprint(ig.data.MAIN) ?? 0, newcomer)
+///     stay.enter(name, password)
+///     ... for each event the page tells: stay.hear(mut journal, event, bytes)
+///     ... each frame:
+///     let turn = stay.frame(mut journal, game, now_ms, { seen => my_command(seen) })
+///
+/// - **Signing in.** An account with no character makes one, by the account's name and as `newcomer`; one with several
+///   plays the one it played last. The password is let go of once the server gave a token for it.
+/// - **A link that ends** (a tunnel, a server restarted) is dialled again, sooner at first ([[REDIAL_MS]]), with the
+///   token, and the world last shown stays until the server's own comes ([[StayState.Away]]). A token the server knows
+///   no more leaves the page signed out, saying why; so does whatever trying again would not mend.
+/// - **States** are given to the session as they arrived, the newest of a frame last; the round trip is measured each
+///   second and told to the prediction; content nothing names any longer is let go of.
+///
+/// A game that offers a choice (characters, places) or watches others goes through [[Connection]] itself.
+namespace ig.web
+
+/// How long until the page dials again, ms: after a link that worked, and longer after each that did not.
+pub const REDIAL_MS: [f64; 5] = [250.0, 500.0, 1000.0, 2000.0, 4000.0]
+/// How often the round trip is measured, ms.
+priv const PING_MS: f64 = 1000.0
+
+@derive(Eq, Show)
+pub enum StayState {
+    /// Nobody is signed in: `why`, if the server said something against it.
+    Out { why: str }
+    /// Signing in for the first time.
+    Joining
+    Playing
+    /// The link ended, for `why`; the page dials again by itself.
+    Away { why: str }
+}
+
+/// What a frame came to ([[Stay.frame]]).
+pub struct StayTurn {
+    /// Local ticks run.
+    pub ticks: u32 = 0
+    /// The server welcomed the player or moved them: what is kept by entity is of another world.
+    pub began: bool = false
+    /// The newest state's, if one came.
+    pub reconciled: Option<ig.client.Reconciliation> = .None
+    /// The server's worlds that came, oldest first, if [[Stay.hashes]] asks for them.
+    pub came: Vec<FaredTick> = []
+    /// States that say a tick of the server's found none of the player's commands waiting: they came late.
+    pub late: u32 = 0
+    /// Whatever else the server said, in order.
+    pub said: Vec<ig.protocol.ServerMsg> = []
+}
+
+/// A page with its server, playing a game of worlds `S` and commands `C`.
+pub struct Stay<S, C, P> {
+    /// The world as this player sees it. Of nobody, and empty, until the server welcomed them.
+    pub session: ig.client.ClientSession<S, C, P>
+    pub state: StayState = .Out { why: "" }
+    /// Whether each world that comes is hashed ([[StayTurn.came]]): what a page under test tells ([[Fares]]).
+    pub hashes: bool = false
+    /// The content its worlds name.
+    pub nodes: ig.kernel.Nodes
+    /// What it is called where it plays, and where that is, once welcomed.
+    pub name: str = ""
+    pub partition: str = ""
+    priv how: P
+    priv data: u64
+    priv newcomer: ig.kernel.Profile
+    priv links: Links
+    priv link: Option<Connection<C>> = .None
+    priv auth: Option<ig.protocol.Auth> = .None
+    priv play: ig.protocol.Play = .Auto
+    priv dial_at: Option<f64> = .None
+    priv failures: u64 = 0
+    priv last: Option<f64> = .None
+    priv ping_at: f64 = 0.0
+}
+
+/// Not signed in yet. `data`: the fingerprint of the data the page plays by, the server's own; `newcomer`: what a new
+/// character starts as.
+pub fn Stay.new<S: ig.kernel.Columns + std.Storable, C: std.Storable, P: ig.client.Presents<S> + std.Copy>(
+    game: ig.kernel.Game<S, C>, how: P, data: u64, newcomer: ig.kernel.Profile
+) -> Stay<S, C, P> {
+    Stay<S, C, P> {
+        session: ig.client.ClientSession.new(game, how, ig.kernel.ActorId { raw: 0 }), nodes: ig.kernel.Nodes.new(), how
+        data, newcomer, links: Links.new()
+    }
+}
+
+/// Signs in as `name`, whose account is made with `password` if there is none.
+pub fn Stay.enter<S, C, P: ig.client.Presents<S>>(mut s: Stay<S, C, P>, name: str, password: str) {
+    s.auth = .Some(.Enter { name: name.clone(), password: password.clone() })
+    s.name = name.clone()
+    s.play = .Auto
+    s.state = .Joining
+    s.failures = 0
+    s.dial_at = .Some(0.0)
+}
+
+/// Whether the player is in the world, the link carrying it.
+pub fn Stay.is_playing<S, C, P: ig.client.Presents<S>>(s: Stay<S, C, P>) -> bool { s.state == .Playing }
+
+/// The last round trip measured, ms.
+pub fn Stay.rtt_ms<S, C, P: ig.client.Presents<S>>(s: Stay<S, C, P>) -> Option<f64> {
+    if s.link is .Some(link) { link.received.rtt_ms() } else { .None }
+}
+
+/// Hears what is the link's of the page's events. `bytes` are a message's.
+pub fn Stay.hear<S, C: ig.kernel.Wire + std.Storable, P: ig.client.Presents<S>>(
+    mut s: Stay<S, C, P>, mut journal: Journal, event: Event, bytes: [u8]
+) needs { Page } {
+    if event.ear.who != .Link { return }
+    let .Some(link) = std.mem.take(mut s.link) else { return }
+    link.hear(mut s.links, mut journal, mut s.nodes, event, bytes)
+    s.link = .Some(move link)
+}
+
+/// Says `text` to whoever is near. False if it could not be sent.
+pub fn Stay.say<S, C: ig.kernel.Wire + std.Storable, P: ig.client.Presents<S>>(
+    mut s: Stay<S, C, P>, mut journal: Journal, text: str
+) -> bool needs { Page } {
+    if !s.is_playing() { return false }
+    let .Some(link) = std.mem.take(mut s.link) else { return false }
+    let said = link.say(mut journal, .Near, text)
+    s.link = .Some(move link)
+    said
+}
+
+/// One frame at `now_ms`, the page's clock: dials if it is time to, takes what the server sent, then runs the ticks
+/// the frame owes with `command`, as [[ig.client.ClientSession.advance]] asks for it.
+pub fn Stay.frame<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Copy + std.Storable, P: ig.client.Presents<S> + std.Copy>(
+    mut s: Stay<S, C, P>, mut journal: Journal, game: ig.kernel.Game<S, C>, now_ms: f64, command: |Option<f64>| -> C from {}
+) -> StayTurn needs { Page } {
+    let turn = StayTurn {}
+    let dt = (now_ms - (s.last ?? now_ms)).max(0.0) / 1000.0
+    s.last = .Some(now_ms)
+    if s.dial_at is .Some(at) && now_ms >= at { s.dial(mut journal, game) }
+    let .Some(link) = std.mem.take(mut s.link) else {
+        s.session.idle()
+        return turn
+    }
+    s.take(mut link, game, now_ms, mut turn)
+    if s.state == .Playing && link.received.is_open() {
+        let sent: Vec<ig.protocol.ClientMsg<C>> = []
+        turn.ticks = s.session.advance(game, dt, now_ms / 1000.0, { => seconds_now() }, mut sent, { seen => command(seen) })
+        for message in move sent { link.send(mut journal, message) }
+        if now_ms >= s.ping_at {
+            link.ping(mut journal)
+            s.ping_at = now_ms + PING_MS
+            let shown = s.session.timeline.content()
+            let _ = s.session.predictor.collect_content(now_ms / 1000.0, mut s.nodes, { => shown.clone() })
+        }
+    } else {
+        s.session.idle()
+    }
+    let ended: Option<str> = if link.received.status() is .Closed(why) { .Some(why) } else { .None }
+    s.link = .Some(move link)
+    if ended is .Some(why) { s.ended(now_ms, why) }
+    turn
+}
+
+priv fn seconds_now() -> f64 needs { Page } { (Page.get(WINDOW, "performance.now()").number() ?? 0.0) / 1000.0 }
+
+/// Connects, saying who plays.
+priv fn Stay.dial<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable, P: ig.client.Presents<S> + std.Copy>(
+    mut s: Stay<S, C, P>, mut journal: Journal, game: ig.kernel.Game<S, C>
+) needs { Page } {
+    s.dial_at = .None
+    let .Some(auth) = s.auth else { return }
+    if std.mem.take(mut s.link) is .Some(old) { s.hang_up(move old) }
+    let hello: ig.protocol.ClientMsg<C> = .Hello {
+        protocol: ig.protocol.PROTOCOL_VERSION, game: game.name.clone(), schema: game.layout.fingerprint, data: s.data
+        auth: auth.clone(), partition: .None, play: s.play.clone(), found: .None, state_interval: 1
+        known: ig.protocol.Hashes { list: s.known() },
+    }
+    match (try Connection.open(mut s.links, mut journal, server_url(), hello)) {
+        .Ok(link) => s.link = .Some(move link),
+        .Err(why) => s.ended((s.last ?? 0.0), why.why),
+    }
+}
+
+priv fn Stay.hang_up<S, C, P: ig.client.Presents<S>>(mut s: Stay<S, C, P>, move link: Connection<C>) needs { Page } {
+    link.close()
+}
+
+/// The content it need not be sent again.
+priv fn Stay.known<S: ig.kernel.Columns + std.Storable, C, P: ig.client.Presents<S>>(s: Stay<S, C, P>) -> Vec<ig.kernel.ContentHash> {
+    let known = s.session.predictor.content()
+    known.sort_unstable()
+    known.dedup()
+    known.truncate(ig.protocol.MAX_KNOWN_CONTENT)
+    known
+}
+
+/// The link ended: another is dialled in a while, unless there is nobody to dial for.
+priv fn Stay.ended<S, C, P: ig.client.Presents<S>>(mut s: Stay<S, C, P>, now_ms: f64, why: str) {
+    s.link = .None
+    if s.auth is .None || s.dial_at is .Some(_) { return }
+    s.dial_at = .Some(now_ms + REDIAL_MS[std.num.min(s.failures, REDIAL_MS.len() - 1)])
+    s.failures += 1
+    if s.state is .Playing | .Away { .. } { s.state = .Away { why: why.clone() } }
+}
+
+/// Signed out for good, for `why`.
+priv fn Stay.out<S, C, P: ig.client.Presents<S>>(mut s: Stay<S, C, P>, move why: str) {
+    s.auth = .None
+    s.dial_at = .None
+    s.state = .Out { why }
+}
+
+/// Everything the server sent since the last frame.
+priv fn Stay.take<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Copy + std.Storable, P: ig.client.Presents<S> + std.Copy>(
+    mut s: Stay<S, C, P>, mut link: Connection<C>, game: ig.kernel.Game<S, C>, now_ms: f64, mut turn: StayTurn
+) needs { Page } {
+    let came = link.received.drain()
+    let states = 0u64
+    for (message, _) in came { if message is .State(_) { states += 1 } }
+    if link.received.rtt_ms() is .Some(rtt) { s.session.predictor.observe_rtt(rtt) }
+    for (message, arrival) in move came {
+        match move message {
+            .State(state) => {
+                states -= 1
+                if state.buffered_ms == ig.protocol.LATE_MARGIN_MS { turn.late += 1 }
+                let done = try s.session.receive(game, state, s.nodes, arrival.at / 1000.0, states == 0, { => seconds_now() })
+                match done {
+                    .Ok(.Some(reconciled)) => turn.reconciled = .Some(move reconciled),
+                    .Ok(.None) => {},
+                    .Err(why) => {
+                        warn("integra: a state that fits nothing: $why")
+                        link.close()
+                        return
+                    },
+                }
+                if s.hashes && s.session.timeline.newest() is .Some(w) {
+                    turn.came.push(.{ tick: w.tick, hash: "${w.hash()}" })
+                }
+                link.acknowledged(s.session.predictor.epoch(), s.session.predictor.acked())
+            },
+            .Welcome { actor, name, token, partition, character, .. } => {
+                s.auth = .Some(.Token(token))
+                s.play = .Character(character)
+                s.name = name
+                s.partition = partition
+                s.state = .Playing
+                s.failures = 0
+                s.ping_at = 0.0
+                s.begin(game, actor, 0)
+                turn.began = true
+            },
+            .Moved { actor, partition, epoch } => {
+                s.partition = partition
+                s.begin(game, actor, epoch)
+                turn.began = true
+            },
+            .Rate { interval } => s.session.declare_interval(interval.to_u32()),
+            // It is nobody's yet, or the choice was not to be had: the token goes on with another.
+            .Characters { token, characters, why, .. } => {
+                if why != "" {
+                    s.out(why)
+                    link.close()
+                    return
+                }
+                s.auth = .Some(.Token(token))
+                s.play = if characters.len() > 0 { .Character(characters[0].id) } else {
+                    .New { name: s.name.clone(), profile: s.newcomer }
+                }
+                link.close()
+                s.dial_at = .Some(now_ms)
+                return
+            },
+            .Refused { kind, reason } => {
+                // A server that is full or a link too slow may take them yet.
+                if !(kind is .Full | .SlowLink) { s.out(reason) }
+                link.close()
+                return
+            },
+            other => turn.said.push(other),
+        }
+    }
+}
+
+/// Another world begins: the prediction and the timeline start over.
+priv fn Stay.begin<S: ig.kernel.Columns + std.Storable, C: std.Storable, P: ig.client.Presents<S> + std.Copy>(
+    mut s: Stay<S, C, P>, game: ig.kernel.Game<S, C>, actor: ig.kernel.ActorId, epoch: u8
+) {
+    let settings = s.session.predictor.settings
+    s.session = ig.client.ClientSession.new(game, s.how, actor, epoch, settings)
+}

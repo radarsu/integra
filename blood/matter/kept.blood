@@ -1,0 +1,212 @@
+/// A world's edited bricks as they are read: what its pages decode to, kept beside them and in no snapshot.
+///
+/// A page that changed is not read anew: a brick it lists under the name it had stays as it is, and so does
+/// what is known of a column whose bricks all do. So a dig costs the bricks it made, and a world brought back
+/// to another ([[ig.kernel.World.become]]) those that differ.
+namespace ig.matter
+
+/// The edited bricks of a world, by page and brick column.
+pub struct Kept {
+    /// The pages' rows it was read from ([[ig.kernel.Column.stamp]]; 0: none) and the base they are over.
+    priv rows: u64
+    priv base: u64
+    /// No edits, then the pages: by `x`, then `z`.
+    priv pages: Vec<KeptPage>
+    /// Where each page of the base's extent is in `pages` (0: nothing of it is edited).
+    priv page_at: Vec<u32>
+    /// Whether any of `pages` is off that extent: nothing here writes one, a world may still name it.
+    priv strays: bool
+    priv missing: Vec<ig.kernel.ContentHash>
+    priv memo: Memo
+}
+
+/// A page node, read.
+priv struct KeptPage {
+    x: i32
+    z: i32
+    name: ig.kernel.ContentHash
+    /// How many bricks it lists.
+    bricks: u64
+    /// Those of each of its brick columns, by [[slot]].
+    columns: Vec<KeptColumn>
+}
+
+/// The edited bricks of a brick column, and what tops its voxel columns (none kept where none is edited).
+priv struct KeptColumn { bricks: Vec<Brick>, tops: Vec<Atomic<u32>> }
+
+/// Brick columns in a page.
+priv const PAGE_COLUMNS: u64 = 64
+
+/// A brick column's place in its page.
+@inline(always) priv fn slot(bx: i32, bz: i32) -> u64 { (((bz & 7) << 3) | (bx & 7)).to_u64() }
+
+priv fn blank_page(x: i32, z: i32) -> KeptPage {
+    KeptPage {
+        x, z, name: ig.kernel.NO_CONTENT, bricks: 0,
+        columns: Vec.from_fn(PAGE_COLUMNS, { _ => KeptColumn { bricks: [], tops: [] } }),
+    }
+}
+
+impl std.Default for Kept {
+    fn default() -> Kept {
+        Kept {
+            rows: 0, base: 0, pages: [blank_page(0, 0)], page_at: [], strays: false, missing: [], memo: memo_new(),
+        }
+    }
+}
+
+/// The pages of `rows` read from `nodes`, for whoever can only read a world ([[State.over]] keeps them in it).
+pub fn Kept.of(rows: ig.kernel.Column<Page>, nodes: ig.kernel.Nodes, base: Base) -> Kept from {} {
+    let kept: Kept = std.Default.default()
+    kept_follow(mut kept, rows, nodes, base)
+    kept
+}
+
+/// No edits.
+pub fn Kept.none() -> Kept { std.Default.default() }
+
+/// What these make of `base`: the one they were read over.
+pub fn Kept.over(k: Kept, base: Base) -> Matter from { k, base } { Matter { base, kept: k } }
+
+/// The edits of brick column `(bx, bz)`.
+@inline
+priv fn kept_column(k: Kept, base: Base, bx: i32, bz: i32) -> view KeptColumn from { k } {
+    let cell = cell_of(base.pages, page_of(bx), page_of(bz)) ?? 0xffff_ffff
+    let at = if cell < k.page_at.len() {
+        k.page_at[cell].to_u64()
+    } else if k.strays {
+        page_in(k.pages, page_of(bx), page_of(bz))
+    } else { 0 }
+    let page: view KeptPage = k.pages[at]
+    page.columns[slot(bx, bz)]
+}
+
+/// Which of `pages` is page `(x, z)` (0: none is).
+priv fn page_in(pages: [KeptPage], x: i32, z: i32) -> u64 {
+    for i in 1..pages.len() { if pages[i].x == x && pages[i].z == z { return i } }
+    0
+}
+
+/// Have `k` hold what `rows` name.
+priv fn kept_follow(mut k: Kept, rows: ig.kernel.Column<Page>, nodes: ig.kernel.Nodes, base: Base) {
+    // What was missing may have arrived since.
+    if k.rows == rows.stamp() && k.base == base.fingerprint && k.missing.len() == 0 { return }
+    if k.base != base.fingerprint {
+        // What tops a column is of the land under it, and the pages' places are of the base's extent.
+        k.pages.truncate(1)
+        k.page_at = Vec.filled((base.pages.width * base.pages.depth).to_u64(), 0)
+        k.base = base.fingerprint
+    }
+    k.rows = rows.stamp()
+    k.missing.clear()
+    let wanted: Vec<Page> = Vec.with_capacity(rows.len())
+    rows.each { _, page => wanted.push(page) }
+    wanted.sort_by { a, b => a.x.cmp(b.x).then(a.z.cmp(b.z)) }
+    let was: Vec<KeptPage> = std.mem.replace(mut k.pages, Vec.with_capacity(wanted.len() + 1))
+    k.pages.push(std.mem.replace(mut was[0], KeptPage { x: 0, z: 0, name: ig.kernel.NO_CONTENT, bricks: 0, columns: [] }))
+    for page in wanted {
+        let had = match cell_of(base.pages, page.x, page.z) {
+            .Some(at) => k.page_at[at].to_u64(),
+            .None => if k.strays { page_in(was, page.x, page.z) } else { 0 },
+        }
+        let kept = if had == 0 || was[had].columns.len() == 0 { blank_page(page.x, page.z) } else {
+            std.mem.replace(mut was[had], KeptPage { x: 0, z: 0, name: ig.kernel.NO_CONTENT, bricks: 0, columns: [] })
+        }
+        if kept.name != page.hash && !page_follow(mut kept, page, nodes) {
+            k.missing.push(page.hash)
+            continue
+        }
+        // Of two rows for one page, the last is it.
+        let last = k.pages.len() - 1
+        if last > 0 && k.pages[last].x == page.x && k.pages[last].z == page.z { k.pages.truncate(last) }
+        k.pages.push(kept)
+    }
+    std.slice.fill(mut k.page_at[..], 0)
+    k.strays = false
+    for i in 1..k.pages.len() {
+        match cell_of(base.pages, k.pages[i].x, k.pages[i].z) {
+            .Some(cell) => k.page_at[cell] = i.to_u32(),
+            .None => k.strays = true,
+        }
+    }
+}
+
+/// Bytes a page node has for each of its bricks.
+priv const ENTRY: u64 = 20
+
+/// A brick as a page lists it.
+@derive(Copy)
+priv struct Entry { at: Coord, name: ig.kernel.ContentHash, edited: u64 }
+
+@inline
+priv fn page_entry(page: ig.kernel.Node, i: u64) -> Entry {
+    let bytes = page.bytes()
+    let from = i * ENTRY
+    let int = [0i32, 0, 0]
+    for a in 0..3 { int[a] = std.bytes.load_u32_le(bytes, from + a * 4).to_i32() }
+    Entry { at: Coord { x: int[0], y: int[1], z: int[2] }, name: page.child(i), edited: std.bytes.load_u64_le(bytes, from + 12) }
+}
+
+/// The node of a page that lists `entries`, in the order of their coordinates.
+priv fn page_put(mut nodes: ig.kernel.Nodes, entries: [Entry]) -> ig.kernel.ContentHash {
+    let bytes: Vec<u8> = Vec.with_capacity(entries.len() * ENTRY)
+    let bricks: Vec<ig.kernel.ContentHash> = Vec.with_capacity(entries.len())
+    for e in entries {
+        for v in [e.at.x, e.at.y, e.at.z] { bytes.push_u32_le(v.to_u32()) }
+        bytes.push_u64_le(e.edited)
+        bricks.push(e.name)
+    }
+    nodes.put(bricks, bytes)
+}
+
+/// Have `p` hold what the node `page` names lists. Whether it could: false if the node or a brick of it is not
+/// here, or it is not a page of these columns.
+priv fn page_follow(mut p: KeptPage, page: Page, nodes: ig.kernel.Nodes) -> bool {
+    let .Some(node) = nodes.get(page.hash) else { return false }
+    let count = node.fanout()
+    if node.bytes().len() != count * ENTRY { return false }
+    // How many of each column's bricks are as the page lists them, and which columns were not.
+    let done: [u64; 64] = [0; 64]
+    let is_new: [bool; 64] = [false; 64]
+    for i in 0..count {
+        let e = page_entry(node, i)
+        if page_of(e.at.x) != page.x || page_of(e.at.z) != page.z { return false }
+        let s = slot(e.at.x, e.at.z)
+        let n = done[s]
+        let have = p.columns[s].bricks.len()
+        while n < have && p.columns[s].bricks[n].y < e.at.y {
+            let _ = p.columns[s].bricks.remove(n) ?? return false
+            have -= 1
+            is_new[s] = true
+        }
+        let is_here = n < have && p.columns[s].bricks[n].y == e.at.y
+        if !is_here || p.columns[s].bricks[n].name != e.name {
+            let .Some(brick) = nodes.get(e.name) else { return false }
+            let voxels = brick.bytes()
+            if voxels.len() != BRICK_VOXELS || (n > 0 && p.columns[s].bricks[n - 1].y >= e.at.y) { return false }
+            is_new[s] = true
+            let occupied = occupancy(voxels)
+            if is_here {
+                let _ = std.slice.copy_from(mut p.columns[s].bricks[n].voxels, voxels)
+                p.columns[s].bricks[n].name = e.name
+                p.columns[s].bricks[n].occupied = occupied
+            } else {
+                let made = Brick { y: e.at.y, name: e.name, edited: 0, occupied, voxels: voxels.to_vec() }
+                p.columns[s].bricks.insert(n, made) ?? return false
+            }
+        }
+        p.columns[s].bricks[n].edited = e.edited
+        done[s] = n + 1
+    }
+    for s in 0..PAGE_COLUMNS {
+        if p.columns[s].bricks.len() > done[s] {
+            p.columns[s].bricks.truncate(done[s])
+            is_new[s] = true
+        }
+        // What was known of its tops is not so any more.
+        if is_new[s] { p.columns[s].tops = if done[s] > 0 { Vec.zeroed_atomic_u32(TOPS) } else { [] } }
+    }
+    p.name = page.hash
+    p.bricks = count
+    true
+}

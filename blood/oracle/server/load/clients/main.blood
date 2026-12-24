@@ -1,0 +1,453 @@
+/// `clients 127.0.0.1:7878`: many clients of `ig.client` playing the toy over the network at once, as the Rust's
+/// `netcheck` does (`../src/bin/clients.rs`), and what they saw as one line of JSON.
+///
+/// Every client signs in by a name of its own (made the first time), and they play in places of `--seats` each,
+/// founded by whoever of a place is the first to ask.
+namespace clients
+
+priv const MS: u64 = 1_000_000
+priv const SECOND: u64 = 1_000_000_000
+priv const TICK: u64 = 100_000_000
+
+@derive(cli.Command)
+@cli.Command(name: "clients")
+pub struct Party {
+    /// The server's address.
+    @cli.Command(value_name: "ADDRESS:PORT", positional: true)
+    pub at: str
+    /// The game's data.
+    @cli.Command(value_name: "DIR")
+    pub data: str = "toy/data"
+    pub clients: u32 = 32
+    /// The number the first one goes by.
+    pub first: u32 = 0
+    /// How long each plays.
+    pub seconds: u64 = 30
+    /// How many play in one place.
+    pub seats: u32 = 4
+    pub webtransport: bool
+    /// One way, in milliseconds.
+    pub latency: u64 = 0
+    pub jitter: u64 = 0
+    /// Goes before the number in each one's name.
+    pub prefix: str = "caller"
+}
+
+/// What came of it.
+@derive(std.Json)
+pub struct Seen {
+    pub ok: bool = true
+    pub welcomed: u64 = 0
+    pub states: u64 = 0
+    /// Those over which the prediction stood, and those it was made again for.
+    pub confirmed_states: u64 = 0
+    pub replays: u64 = 0
+    /// Of the latter, those after which the world predicted was not the one before, at the same tick.
+    pub mispredictions: u64 = 0
+    pub full_states: u64 = 0
+    pub stale_states: u64 = 0
+    pub late_ticks: u64 = 0
+    pub held_ticks: u64 = 0
+    pub inputs: u64 = 0
+    pub wire_bytes: u64 = 0
+    pub round_trip_ms: f64 = 0.0
+    pub troubles: Vec<str> = []
+}
+
+priv struct Caller {
+    n: u32
+    link: Option<ig.net.ConnectionId> = .None
+    auth: ig.protocol.Auth
+    play: ig.protocol.Play = .Auto
+    partition: Option<str> = .None
+    found: Option<str> = .None
+    /// When to dial again, if it is to.
+    again: Option<u64> = .None
+    tries: u32 = 0
+    is_playing: bool = false
+    is_over: bool = false
+    /// How the connection ended: what it said last is heard first.
+    ended: Option<ig.net.NetEnd> = .None
+    epoch: u8 = 0
+    predictor: ig.client.Predictor<ig.toy.Toy, ig.toy.Press>
+    decoder: ig.protocol.Inbound
+    nodes: ig.kernel.Nodes
+    mind: ig.kernel.Mind
+    down: ig.protocol.Delayed<ig.protocol.ServerMsg>
+    up: ig.protocol.Delayed<ig.protocol.ClientMsg<ig.toy.Press>>
+    /// The commands not known to have come, over WebTransport.
+    unheard: Vec<(u32, ig.kernel.Sent<ig.toy.Press>)> = []
+    started: u64 = 0
+    next_tick: u64 = 0
+    next_ping: u64 = 0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.os.Libc, std.tasks.PoolTasks, http.DnsLookup } {
+        cli.run<Party> { party => told(party.clone()) }
+    }
+}
+
+priv fn told(party: Party) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.HostLookup } {
+    match (try play_all(party)) {
+        .Ok(seen) => {
+            let _ = try std.sys.Stdio.write_out("${std.json.encode(seen)}\n")
+            if seen.ok { 0u8 } else { 1u8 }
+        },
+        .Err(why) => {
+            std.sys.Stdio.eprintln("clients: ${why.why}")
+            1u8
+        },
+    }
+}
+
+priv struct NoParty { why: str }
+
+/// Where the callers are and what each tells the server it is.
+priv struct Table {
+    at: std.sys.SocketAddr
+    host: str
+    game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>
+    data: u64
+}
+
+priv fn play_all(party: Party) -> Seen
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.HostLookup } fails { NoParty } {
+    let at = std.sys.SocketAddr.parse(party.at) catch { why => fail NoParty { why: "`${party.at}`: $why" } }
+    let game = ig.toy.toy() catch { why => fail NoParty { why: "$why" } }
+    let pack = ig.data.Pack.read(party.data) catch {
+        std.sys.IoError { kind, path } => fail NoParty { why: "$path: $kind" },
+        why => fail NoParty { why: "$why" },
+    }
+    let table = Table { at, host: party.at.clone(), game, data: pack.fingerprint(ig.data.MAIN) ?? 0 }
+    let trust: ig.net.NetTrust = if party.webtransport { offered(party.at)? } else { .Hashes { sha256: [] } }
+    let net = ig.net.Connections.open(ig.net.NetLimits { message: 4_194_304 }) catch {
+        std.sys.IoError { kind, .. } => fail NoParty { why: "no connections: $kind" },
+    }
+    net.trust(move trust)
+    let seen = play_on(mut net, table, party)
+    net.shut()
+    seen
+}
+
+/// Whom to believe to be the server: its certificates, as it offers them.
+priv fn offered(at: str) -> ig.net.NetTrust
+    needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { NoParty } {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let said = http.Client.get("http://$at/webtransport") catch { why => fail NoParty { why: "/webtransport: $why" } }
+        let body = said.text() catch { why => fail NoParty { why: "/webtransport: $why" } }
+        let offer = std.json.decode<Offer>(body) catch { why => fail NoParty { why: "/webtransport: $why" } }
+        .Hashes { sha256: offer.hashes }
+    }
+}
+
+@derive(std.Json)
+priv struct Offer { hashes: Vec<str> }
+
+priv fn play_on(mut net: ig.net.Connections, table: Table, party: Party) -> Seen needs { ig.net.NetHost } {
+    let seen = Seen {}
+    let callers: Vec<Caller> = []
+    let events = ig.net.NetEvents.new()
+    let start = std.sys.Clock.now()
+    let (trips, trip_count) = (0.0f64, 0u64)
+    loop {
+        let now = std.sys.Clock.now()
+        // One more every 50 ms, as people come.
+        if callers.len() < party.clients.to_u64() && now >= start + callers.len() * 50 * MS {
+            callers.push(called(party, table, party.first + callers.len().to_u32()))
+        }
+        let next = now + 20 * MS
+        for one in mut callers {
+            if one.is_over { continue }
+            if one.again is .Some(at) && now >= at { one.dial(mut net, table, party, mut seen) }
+            one.hear(table, party, now, mut net, mut seen)
+            one.left(mut seen)
+            one.frame(table, party, now, mut net, mut seen)
+            next = std.num.min(next, one.wake())
+        }
+        if callers.len() == party.clients.to_u64() && !is_any_here(callers) { break }
+        let now = std.sys.Clock.now()
+        if (try net.wait(mut events, if next > now { next - now } else { 0 })) is .Err(why) {
+            seen.trouble("no longer listening: ${why.kind}")
+            break
+        }
+        let now = std.sys.Clock.now()
+        for event in events.list {
+            match event {
+                .Opened { id } => if caller_of(callers, id) is .Some(i) { callers[i].hello(mut net, table) },
+                .Message { id, bytes } | .Datagram { id, bytes } => if caller_of(callers, id) is .Some(i) {
+                    callers[i].take(events.view(bytes), now, mut seen)
+                },
+                .RoundTrip { ns, .. } => {
+                    trips += ns.to_f64() / 1e6
+                    trip_count += 1
+                },
+                .Over { id, why } => if caller_of(callers, id) is .Some(i) { callers[i].ended = .Some(why.clone()) },
+                .Asked { .. } => {},
+            }
+        }
+    }
+    if trip_count > 0 { seen.round_trip_ms = trips / trip_count.to_f64() }
+    seen
+}
+
+priv fn Seen.trouble(mut s: Seen, move why: str) {
+    s.ok = false
+    if !s.troubles.contains(why) { s.troubles.push(why) }
+}
+
+priv fn is_any_here(callers: Vec<Caller>) -> bool {
+    for i in 0..callers.len() { if !callers[i].is_over { return true } }
+    false
+}
+
+priv fn caller_of(callers: Vec<Caller>, id: ig.net.ConnectionId) -> Option<u64> {
+    for i in 0..callers.len() { if callers[i].link == .Some(id) && !callers[i].is_over { return .Some(i) } }
+    .None
+}
+
+priv fn Party.way(p: Party, seed: u64) -> ig.protocol.Schedule {
+    ig.protocol.Schedule.new(p.latency * MS, p.jitter * MS, seed)
+}
+
+priv fn called(party: Party, table: Table, n: u32) -> Caller {
+    Caller {
+        n, auth: .Enter { name: "${party.prefix}-$n", password: "a long password" },
+        again: .Some(0), predictor: ig.client.Predictor.new(table.game, ig.kernel.ActorId { raw: 0 }),
+        decoder: std.Default.default(), nodes: ig.kernel.Nodes.new(), mind: ig.kernel.Mind { seed: 1000 + n.to_u64() },
+        down: ig.protocol.Delayed.new(party.way(2 * n.to_u64() + 1)), up: ig.protocol.Delayed.new(party.way(2 * n.to_u64() + 2)),
+    }
+}
+
+// ---- signing in ----
+
+priv fn Caller.dial(mut c: Caller, mut net: ig.net.Connections, table: Table, party: Party, mut seen: Seen)
+    needs { ig.net.NetHost } {
+    c.again = .None
+    c.tries += 1
+    let dialled = if party.webtransport {
+        try net.dial_webtransport(table.at, table.host, "/wt")
+    } else {
+        try net.dial(table.at, table.host, "/ws")
+    }
+    match dialled {
+        .Ok(link) => c.link = .Some(link),
+        .Err(why) => c.give_up("cannot dial: ${why.kind}", mut seen),
+    }
+}
+
+priv fn Caller.give_up(mut c: Caller, move why: str, mut seen: Seen) {
+    c.is_over = true
+    seen.trouble(why)
+}
+
+priv fn Caller.hello(c: Caller, mut net: ig.net.Connections, table: Table) {
+    let hello: ig.protocol.ClientMsg<ig.toy.Press> = .Hello {
+        protocol: ig.protocol.PROTOCOL_VERSION, game: table.game.name.clone(), schema: table.game.layout.fingerprint,
+        data: table.data, auth: c.auth.clone(), partition: c.partition.clone(), play: c.play.clone(),
+        found: c.found.clone(), state_interval: 1, known: ig.protocol.Hashes {},
+    }
+    c.send(mut net, ig.protocol.encode(hello))
+}
+
+/// Dials again with what it was answered.
+priv fn Caller.retry(mut c: Caller, mut net: ig.net.Connections, wait: u64) needs { std.sys.Clock } {
+    c.hang_up(mut net)
+    c.link = .None
+    c.ended = .None
+    c.again = .Some(std.sys.Clock.now() + wait)
+}
+
+priv fn Caller.left(mut c: Caller, mut seen: Seen) {
+    if c.ended is .Some(why) && c.down.len() == 0 { c.give_up("the connection ended: $why", mut seen) }
+}
+
+// ---- playing ----
+
+/// A message or datagram of the server: decoded at once, and heard when the link it is to have has brought it.
+priv fn Caller.take(mut c: Caller, bytes: [u8], now: u64, mut seen: Seen) {
+    seen.wire_bytes += bytes.len()
+    match c.decoder.take(bytes, mut c.nodes) {
+        .Message(message) => {
+            if message is .State(_) { c.up.push(.Ack { state: c.decoder.newest() ?? 0 }, 1, now) }
+            c.down.push(message, bytes.len(), now)
+        },
+        .Stale => seen.stale_states += 1,
+        .Failed { resync, .. } => if resync {
+            seen.full_states += 1
+            c.up.push(.Resync, 1, now)
+        },
+    }
+}
+
+priv fn Caller.hear(
+    mut c: Caller, table: Table, party: Party, now: u64, mut net: ig.net.Connections, mut seen: Seen
+) needs { std.sys.Clock } {
+    while c.down.pop_due(now) is .Some(due) {
+        match due.1 {
+            .State(state) => {
+                seen.states += 1
+                let me = c.predictor.actor()
+                let done = c.predictor.on_state(table.game, state, c.nodes, { => clock() }) catch {
+                    why => {
+                        c.give_up("a state that fits nothing: $why", mut seen)
+                        return
+                    },
+                }
+                match done {
+                    .Started => {},
+                    .Confirmed | .Adopted { .. } => seen.confirmed_states += 1,
+                    .Replaced { .. } => {
+                        seen.replays += 1
+                        if c.predictor.replaced() is .Some(before) && c.predictor.predicted() is .Some(after) {
+                            if before.tick == after.tick && own(before, me) is .Some(foreseen) && own(after, me) is .Some(played) {
+                                if foreseen != played { seen.mispredictions += 1 }
+                            }
+                        }
+                    },
+                }
+            },
+            .Pong { client_time, .. } => c.predictor.observe_rtt((now.to_f64() / 1e9 - client_time) * 1000.0),
+            .Rate { interval } => c.predictor.settings.interval = interval.to_u32(),
+            .Welcome { actor, .. } => {
+                seen.welcomed += 1
+                c.is_playing = true
+                c.predictor = ig.client.Predictor.new(table.game, actor)
+                c.started = now
+                c.next_tick = now
+                c.next_ping = now
+            },
+            .Moved { actor, epoch, .. } => {
+                c.predictor = ig.client.Predictor.new(table.game, actor, epoch, c.predictor.settings)
+                c.unheard.clear()
+            },
+            .Characters { token, characters, why, .. } => {
+                if why != "" {
+                    c.give_up(why.clone(), mut seen)
+                    return
+                }
+                c.auth = .Token(token.clone())
+                c.play = if characters.len() > 0 {
+                    .Character(characters[0].id)
+                } else {
+                    .New { name: "${party.prefix}-${c.n}", profile: ig.toy.hosting().example_profile }
+                }
+                c.retry(mut net, 0)
+            },
+            .PlaceNeeded { token, character, why, .. } => {
+                if c.tries > 60 {
+                    c.give_up("no place to play in: $why", mut seen)
+                    return
+                }
+                let place = "hall-${c.n / party.seats}"
+                c.auth = .Token(token.clone())
+                c.play = .Character(character)
+                // The first of a place asks for it once before founding it: it may be there from the last time.
+                let founds = c.n % party.seats == 0 && c.partition is .Some(_)
+                c.partition = if founds { .None } else { .Some(place.clone()) }
+                c.found = if founds { .Some(place) } else { .None }
+                c.retry(mut net, if c.tries < 3 { 0 } else { 200 * MS })
+            },
+            // Where a place has not said yet who lives there, all are asked to come back in a moment.
+            .Refused { kind: .Full, .. } if c.tries <= 60 => {
+                c.retry(mut net, 200 * MS)
+                return
+            },
+            .Refused { kind, reason } => c.give_up("refused ($kind): $reason", mut seen),
+            _ => {},
+        }
+        if c.is_over { return }
+    }
+}
+
+/// What the world has of `me`'s own doing: its presses, and its last command. Nothing in a state from before it was
+/// there, such as the first of a place it founds.
+priv fn own(w: ig.kernel.World<ig.toy.Toy>, me: ig.kernel.ActorId) -> Option<(u64, u64)> {
+    let s = w.state.state.get()
+    match s.actors.place(me.raw.to_u64() + 1) {
+        .Some(at) => .Some((s.presses.of[at], s.last.of[at])),
+        .None => .None,
+    }
+}
+
+priv fn clock() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1e9 }
+
+/// The player's own ticks and pings that are due, and what the link has brought to the other end.
+priv fn Caller.frame(
+    mut c: Caller, table: Table, party: Party, now: u64, mut net: ig.net.Connections, mut seen: Seen
+) needs { std.sys.Clock } {
+    if c.is_playing {
+        if now >= c.started + party.seconds * SECOND {
+            seen.late_ticks += c.predictor.late_ticks().to_u64()
+            c.hang_up(mut net)
+            c.is_over = true
+            return
+        }
+        if now >= c.next_tick {
+            let me = c.predictor.actor()
+            let thought: Option<ig.toy.Press> = match c.predictor.predicted() {
+                .Some(world) => {
+                    let think = table.game.play.think
+                    let press = think(world, me, mut c.mind)
+                    if world.tick % 7 == c.n.to_u64() % 7 { press.buttons |= ig.toy.PRESS }
+                    .Some(press)
+                },
+                .None => .None,
+            }
+            if thought is .Some(press) {
+                match c.predictor.local_tick(table.game, press, { => clock() }) {
+                    .Some(message) => {
+                        seen.inputs += 1
+                        c.up.push(message, 1, now)
+                    },
+                    .None => if c.predictor.stalled() { seen.held_ticks += 1 },
+                }
+            }
+            c.next_tick += (TICK.to_f64() / c.predictor.tick_rate_scale(0.0)).to_u64()
+        }
+        if now >= c.next_ping {
+            c.up.push(.Ping { client_time: now.to_f64() / 1e9 }, 1, now)
+            c.next_ping += SECOND
+        }
+    }
+    while c.up.pop_due(now) is .Some(due) { c.say(due.1, party.webtransport, mut net) }
+}
+
+/// Over WebTransport the commands go as datagrams, each with those before it that are not known to have come, and so do
+/// acknowledgements; over a WebSocket nothing is acknowledged.
+priv fn Caller.say(mut c: Caller, message: ig.protocol.ClientMsg<ig.toy.Press>, apart: bool, mut net: ig.net.Connections) {
+    if !apart {
+        if !(message is .Ack { .. }) { c.send(mut net, ig.protocol.encode(message)) }
+        return
+    }
+    match message {
+        .Input { epoch, seq, command } => {
+            let acked = c.predictor.acked()
+            c.unheard.retain({ one => one.0 > acked })
+            c.unheard.push((seq, command.clone()))
+            let commands = [one.1.clone() for one in c.unheard]
+            c.send_newest(mut net, ig.protocol.inputs_datagram(epoch, seq, commands, .None))
+        },
+        .Ack { .. } => { c.send_newest(mut net, ig.protocol.encode(message)) },
+        _ => { c.send(mut net, ig.protocol.encode(message)) },
+    }
+}
+
+/// When it has something to do next.
+priv fn Caller.wake(c: Caller) -> u64 {
+    if c.is_over { return std.u64.MAX }
+    let at = std.num.min(c.down.next_due() ?? std.u64.MAX, c.up.next_due() ?? std.u64.MAX)
+    if c.again is .Some(again) { at = std.num.min(at, again) }
+    if c.is_playing { at = std.num.min(at, std.num.min(c.next_tick, c.next_ping)) }
+    at
+}
+
+priv fn Caller.hang_up(c: Caller, mut net: ig.net.Connections) { if c.link is .Some(link) { net.close(link, 1000, "") } }
+
+priv fn Caller.send(c: Caller, mut net: ig.net.Connections, move bytes: Vec<u8>) {
+    if c.link is .Some(link) { let _ = net.send(link, bytes) }
+}
+
+priv fn Caller.send_newest(c: Caller, mut net: ig.net.Connections, move bytes: Vec<u8>) {
+    if c.link is .Some(link) { let _ = net.send_newest(link, bytes) }
+}

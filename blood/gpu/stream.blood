@@ -1,0 +1,140 @@
+/// The command stream: everything asked of the GPU, in order, as numbers a backend reads.
+///
+/// A stream is a list of `u32` words and a run of payload bytes (labels, WGSL, uploads) that the
+/// words point into. A command is one word `op | length << 8` (length in words, itself included)
+/// and its operands. Two backends read the same stream: `native.blood` turns it into calls of
+/// wgpu-native, `web.js` into calls of the browser's WebGPU. A third, over WebGL2, reads the same.
+///
+/// Operands, in the order they are written:
+///
+/// - `id`: a handle's number (`Handle.number_of`), 0 for none. Creation commands name the id they make.
+/// - `text`: two words, where the bytes start and how many. Inside `Encode`..`Submit` and
+///   `Bundle`..`EndBundle` starts count from the command's own `base`.
+/// - `u64`: two words, low first. `f32`: its bits. `f64`: a `u64` of its bits.
+/// - enums and flags: the numbers of `webgpu.h`; `opt` is 0 for none.
+/// - `count [..]`: a word and that many groups of operands.
+///
+/// | Op | Operands |
+/// |---|---|
+/// | `Open` | which adapter: answered by `Opened` or `Refused`, and first in its stream |
+/// | `Buffer` | id, usage, size u64, label text |
+/// | `Texture` | id, usage, dimension, width, height, layers, format, mips, samples, label text, count [format] |
+/// | `View` | id, texture, format opt, dimension, base mip, mips, base layer, layers, aspect, label text |
+/// | `Sampler` | id, address u, v, w, mag, min, mip, lod min f32, max f32, compare opt, anisotropy, label text |
+/// | `BindGroupLayout` | id, label text, count [binding, stages, kind, a, b, c, min size u64] |
+/// | `BindGroup` | id, layout, label text, count [binding, kind, id, offset u64, size u64 (0: the rest)] |
+/// | `PipelineLayout` | id, label text, count [layout] |
+/// | `Shader` | id, label text, wgsl text |
+/// | `RenderPipeline` | id, ahead, label text, layout, entry (vertex), entry (fragment; shader 0: none), topology, front, cull, samples, alpha to coverage, depth format opt, write, compare, bias i32, slope f32, clamp f32, count [stride, step, count [format, offset, location]], count [format, write mask, blends, 6 of operation, src, dst for color then alpha] |
+/// | `ComputePipeline` | id, ahead, label text, layout, entry |
+/// | `QuerySet` | id, count, label text (timestamps) |
+/// | `Bundle` | base, id, label text, depth format opt, samples, depth read only, count [format]; pass commands follow |
+/// | `EndBundle` | |
+/// | `Surface` | id, kind, a u64, b u64, name text |
+/// | `Configure` | surface, width, height, format, usage, present mode, alpha mode, view format, texture id, view id |
+/// | `Acquire` | surface: its texture and view (`Configure`) now name the next frame's |
+/// | `Present` | surface |
+/// | `Release` | id |
+/// | `Destroy` | id of a buffer or texture whose memory is wanted back now |
+/// | `WriteBuffer` | buffer, offset u64, data text |
+/// | `WriteTexture` | texture, mip, x, y, layer, aspect, data text, bytes per row, rows per image, width, height, layers |
+/// | `Read` | readback id, buffer, offset u64, size u64 |
+/// | `PushScope` | |
+/// | `PopScope` | scope id |
+/// | `WorkMark` | mark: answered once all that was submitted before it is done |
+/// | `Encode` | base, 0, label text; encoder commands follow |
+/// | `Submit` | |
+/// | `RenderPass` | label text, depth view, load opt, store, clear f32, read only, query set, begin, end (`NO_QUERY`: none), count [view, resolve, slice (`NO_SLICE`: none), load, store, r, g, b, a f64] |
+/// | `ComputePass` | label text, query set, begin, end |
+/// | `EndPass` | |
+/// | `CopyBuffer` | source, offset u64, target, offset u64, size u64 |
+/// | `CopyTextureToBuffer` | texture, mip, x, y, layer, aspect, buffer, offset u64, bytes per row, rows per image, width, height, layers |
+/// | `CopyTexture` | texture, mip, x, y, layer, aspect, twice; width, height, layers |
+/// | `ClearBuffer` | buffer, offset u64, size u64 (0: the rest) |
+/// | `ResolveQueries` | query set, first, count, buffer, offset u64 |
+/// | `SetPipeline` | pipeline |
+/// | `SetBindGroup` | group index, bind group, then the dynamic offsets |
+/// | `SetVertexBuffer` | slot, buffer, offset u64, size u64 (0: the rest) |
+/// | `SetIndexBuffer` | format, buffer, offset u64, size u64 (0: the rest) |
+/// | `Draw` | vertices, instances, first vertex, first instance |
+/// | `DrawIndexed` | indices, instances, first index, base vertex i32, first instance |
+/// | `DrawIndexedIndirect` | count of draws, buffer, offset u64 |
+/// | `ExecuteBundles` | bundles |
+/// | `Viewport` | x, y, width, height, near, far f32 |
+/// | `Scissor` | x, y, width, height |
+/// | `Dispatch` | x, y, z |
+///
+/// An `entry` is: shader, name text, count [name text, value f64]. The kind of a layout entry says
+/// what `a`, `b`, `c` are: 0 uniform (dynamic), 1 storage (read only, dynamic), 2 texture (sample
+/// type, view dimension, multisampled), 3 sampler (kind), 4 storage texture (access, format, view
+/// dimension). A bind group entry's kind is 0 buffer, 1 view, 2 sampler.
+///
+/// **Answers.** A backend answers a stream with events, each four `u32`s (`Event`, a, b, length) and
+/// `length` bytes padded to four:
+///
+/// | Event | a | b | bytes |
+/// |---|---|---|---|
+/// | `Adapter` | `Backend` | `AdapterKind` | name, a newline, driver |
+/// | `Opened` | `Features` bits | timestamp period f32 | 31 limits u64 |
+/// | `Refused` | | | why no device opened |
+/// | `Fault` | `FaultKind` | | message |
+/// | `Lost` | | | why |
+/// | `Read` | readback id | 1 if it worked | the bytes |
+/// | `Scope` | scope id | | message, empty if clean |
+/// | `WorkDone` | mark | | |
+/// | `Compiled` | pipeline id | microseconds it took | |
+/// | `Surface` | surface id | `TextureUsage` bits, and `SURFACE_TRANSPARENT` | formats u32 |
+/// | `Acquired` | surface id | `Acquired` | |
+namespace ig.gpu
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Op {
+    Open
+    Buffer, Texture, View, Sampler, BindGroupLayout, BindGroup, PipelineLayout, Shader
+    RenderPipeline, ComputePipeline, QuerySet, Bundle, EndBundle
+    Surface, Configure, Acquire, Present
+    Release, Destroy
+    WriteBuffer, WriteTexture, Read, PushScope, PopScope, WorkMark
+    Encode, Submit, RenderPass, ComputePass, EndPass
+    CopyBuffer, CopyTextureToBuffer, CopyTexture, ClearBuffer, ResolveQueries
+    SetPipeline, SetBindGroup, SetVertexBuffer, SetIndexBuffer
+    Draw, DrawIndexed, DrawIndexedIndirect, ExecuteBundles, Viewport, Scissor, Dispatch
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Event { Adapter, Opened, Refused, Fault, Lost, Read, Scope, WorkDone, Compiled, Surface, Acquired }
+
+/// Whether a surface can be transparent, beside its usages. (Of a canvas it goes without saying.)
+pub const SURFACE_TRANSPARENT: u32 = 1 << 31
+
+pub const NO_QUERY: u32 = 0xFFFF_FFFF
+pub const NO_SLICE: u32 = 0xFFFF_FFFF
+
+/// The first word of a command of `length` words.
+@inline(always)
+pub fn Op.word(op: Op, length: u32) -> u32 { op.index().to_u32() | length << 8 }
+
+@inline
+priv fn put_op(mut words: Vec<u32>, op: Op, length: u32) { words.push(op.word(length)) }
+
+@inline
+priv fn put_u64(mut words: Vec<u32>, value: u64) {
+    words.push(value.to_u32())
+    words.push((value >> 32).to_u32())
+}
+
+@inline
+priv fn put_flag(mut words: Vec<u32>, flag: bool) { words.push(if flag { 1 } else { 0 }) }
+
+/// A `text` operand, its bytes appended to `payload`.
+priv fn put_text(mut words: Vec<u32>, mut payload: std.bytes.Bytes, text: str) {
+    words.push(payload.len().to_u32())
+    words.push(text.len().to_u32())
+    payload.push_str(text)
+}
+
+/// Writes the length of the command that started at `at`, once it is known.
+@inline
+priv fn close_op(mut words: Vec<u32>, at: u64) {
+    words[at] = words[at] & 0xFF | (words.len() - at).to_u32() << 8
+}

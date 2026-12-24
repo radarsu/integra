@@ -1,0 +1,522 @@
+/// Masked action playback over locomotion. Shared clips and tuning live in an [[ActionSet]]; an
+/// [[ActionLayer]] is one figure's state. Interruptions fade the currently blended sample into the
+/// replacement, avoiding a return-to-idle pop.
+///
+/// **A switch keeps its momentum** ("dead blending"). A pose frozen at the switch has no velocity, so a
+/// chain of blows would stop dead and start again at every join. Instead the pose being replaced is
+/// recorded with the velocity it had (per bone an angular velocity, and the root's; read from the clip
+/// being replaced at the moment it is replaced, no history kept), and during the fade it coasts on along
+/// that velocity, which dies away exponentially ([[COAST_TIME]]), so it travels a bounded way
+/// ([[COAST_ANGLE]], [[COAST_ROOT]] at the very most). The fade's weight is eased at both ends, so
+/// nothing steps in velocity where it starts or where it ends; once it is over the pose is the new
+/// action's alone.
+///
+/// **Priority guards a one-shot until its follow-through.** A one-shot is interrupted by one of the same
+/// priority or higher at any time; one of lower priority takes over only once the playing one is past its
+/// clip's [[FOLLOW]] event (it only recovers from there), so pressing on never skips the next action's
+/// animation behind a long recovery. A clip without the event is guarded to its end.
+///
+/// **A one-shot may be cut** ([[ActionLayer.cut]]: what it showed was called off, a cast broken before it
+/// let go): it stops where it is, nothing of it left to play, and what it had reached fades out over its
+/// action's blend-out, coasting as any replaced pose does.
+///
+/// **Below the spine it may yield to the gait**: moving ([[ActionSpec]]'s `moving_lower`) and in the air
+/// (`aloft_lower`: a blow swung in a jump cuts with the arms while the legs keep the jump's pose, never
+/// the footwork it was authored to stand on).
+///
+/// **Joining the gait**: [[ActionLayer.taken]] is what [[Figure.pose_into]] is told of it, and
+/// [[ActionLayer.apply]] what it lays over the gait's sample. Nothing allocates once warm.
+namespace ig.model.anim
+
+/// How fast a replaced pose's velocity dies away, seconds (its time constant): coasting at `v` it
+/// travels `v × COAST_TIME` in all.
+pub const COAST_TIME: f32 = 0.07
+/// The furthest a replaced pose's bone may coast, radians, however fast it was turning.
+pub const COAST_ANGLE: f32 = 0.5
+/// The furthest a replaced pose's root may coast, leg lengths.
+pub const COAST_ROOT: f32 = 0.15
+/// A replaced playback's velocity is measured over this long before the switch, real seconds (less for
+/// one younger than that).
+priv const VELOCITY_STEP: f32 = 1.0 / 60.0
+
+/// The clip event a one-shot's follow-through begins at: past it, an action of any priority may take
+/// over ([[ActionLayer.play]]).
+pub const FOLLOW: str = "follow"
+
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ActionSpec {
+    pub clip: str = ""
+    pub blend_in: f32 = 0.045
+    pub blend_out: f32 = 0.14
+    pub rate: f32 = 1.0
+    pub priority: u8 = 10
+    /// Default weight for unspecified bones; 1 for full-body, 0 for an explicit mask.
+    pub weight: f32 = 1.0
+    pub mask: Named<f32> = Named { names: [], items: [] }
+    /// While moving: multiply weights below the spine (hips, legs, root) by this. Hip rotation released
+    /// to gait is compensated at the spine, preserving the action's torso.
+    pub moving_lower: f32 = 0.0
+    /// In the air: multiply weights below the spine by this (1: the action's own legs, as an action
+    /// authored for the air has; 0: the gait's air pose, as a blow swung in a jump wants).
+    pub aloft_lower: f32 = 1.0
+}
+
+pub struct Action {
+    pub name: str
+    pub clip: Clip
+    pub spec: ActionSpec
+    pub mask: [f32; 25]
+}
+
+@derive(Default)
+pub struct ActionSet { pub actions: Vec<Action> = [] }
+
+/// The set of `path` (a JSON object mapping names to specs), every clip read ([[action_specs]]).
+pub fn ActionSet.load(path: str, read: str -> Option<str>) -> ActionSet fails { Error } {
+    let specs = action_specs(path, read)?
+    let set = ActionSet {}
+    for i in 0..specs.len() {
+        let spec = specs.items[i]
+        let _ = set.add(specs.names[i], read_clip(spec.clip, read)?, spec.clone())?
+    }
+    set
+}
+
+/// The specs of the set's file `path` (a JSON object mapping names to specs), each `clip` written
+/// relative to that file (just as gait styles) and given here as a path `read` reads: what
+/// [[ActionSet.load]] reads every clip by, and what a set whose clips come later (fetched when first
+/// needed) joins each by ([[ActionSet.add]]).
+pub fn action_specs(path: str, read: str -> Option<str>) -> Named<ActionSpec> fails { Error } {
+    let .Some(text) = read(path) else { fail Error { why: "missing actions $path" } }
+    let specs: Named<ActionSpec> = try { std.json.decode(text)? } catch { bad => fail Error { why: "$path: ${bad.format_in(text)}" } }
+    for i in 0..specs.len() { specs.items[i].clip = beside(path, specs.items[i].clip) }
+    specs
+}
+
+priv fn is_share(x: f32) -> bool { x >= 0.0 && x <= 1.0 }
+priv fn is_span(x: f32) -> bool { x.is_finite() && x >= 0.0 }
+
+/// Add action `name`, playing `clip` as `spec` tunes it (its `clip` path is not read): how a clip had
+/// later than the set (fetched when first needed) joins it. Returns its index, which stays its own:
+/// actions are only ever added.
+pub fn ActionSet.add(mut s: ActionSet, name: str, move clip: Clip, move spec: ActionSpec) -> u64 fails { Error } {
+    let is_sound = is_span(spec.rate) && spec.rate > 0.0 && is_span(spec.blend_in) && is_span(spec.blend_out) && is_share(spec.weight)
+        && is_share(spec.moving_lower) && is_share(spec.aloft_lower)
+    if !is_sound { fail Error { why: "$name: invalid action tuning" } }
+    let mask = [spec.weight; 25]
+    for i in 0..spec.mask.len() {
+        let weight = spec.mask.items[i]
+        let .Some(b) = bone(spec.mask.names[i]) else { fail Error { why: "$name: unknown mask bone ${spec.mask.names[i]}" } }
+        if !is_share(weight) { fail Error { why: "$name: invalid mask weight" } }
+        mask[b] = weight
+    }
+    s.actions.push(Action { name: name.clone(), clip: move clip, spec: move spec, mask })
+    s.actions.len() - 1
+}
+
+/// Which action `name` is.
+pub fn ActionSet.index(s: ActionSet, name: str) -> Option<u64> { s.actions.find_index({ a => a.name == name }) }
+
+/// A one-shot fitted to a span of time it must fill exactly: its clip goes from `from` (clip seconds: 0
+/// for one just begun, else where a playing one is re-timed from: [[ActionLayer.refit]]) to `mark` (its
+/// contact frame) `at` seconds after it starts, and to its end `end` seconds after, running evenly before
+/// the mark and evenly after it (each part at whatever pace gets it there). `mark` 0 and `at` 0: the
+/// whole clip evenly over `end`. Its blend-out comes after `end`, at the action's own rate.
+///
+/// **One with a `hold` lingers** (clip seconds, at or before `mark`: its wind-up's coiled pose) where the
+/// mark is further off than its own pace takes to get there (an approach: a plunge's fall, a reel's pull,
+/// a dive): it plays at its own pace to `hold` (from where it is, if that is past it), creeps on from
+/// there at [[CREEP]] of its pace (never further than [[CREEP_REACH]] of the way on to the mark, however
+/// long it waits), and goes on at its own pace into the mark, so the strike always looks as fast as it was
+/// authored. Given no longer than its own pace needs, it runs evenly, as one without.
+@derive(Copy, Eq, Show)
+pub struct Fit {
+    pub from: f32 = 0.0
+    pub hold: Option<f32> = .None
+    pub mark: f32
+    pub at: f32
+    pub end: f32
+}
+
+/// How fast a fitted clip lingering at its `hold` creeps on from it (a share of its own pace).
+pub const CREEP: f32 = 0.12
+/// How far a fitted clip lingering at its `hold` creeps on at the most: this share of the way from its
+/// `hold` to its mark.
+pub const CREEP_REACH: f32 = 0.25
+
+@inline priv fn held_in(x: f32, most: f32, otherwise: f32) -> f32 { if x.is_finite() { x.clamp(0.0, most) } else { otherwise } }
+
+/// The clip time `age` seconds after it starts, for a clip `duration` seconds long played at `rate` (its
+/// own pace: where it lingers, and past its end).
+pub fn Fit.clip_time(f: Fit, age: f32, duration: f32, rate: f32) -> f32 {
+    let end = if f.end.is_finite() { f.end.max(1e-4) } else { duration }
+    let at = held_in(f.at, end, 0.0)
+    let mark = held_in(f.mark, duration, 0.0)
+    if age >= end { return duration + (age - end) * rate }
+    if age >= at { return if end > at { mark + (age - at) / (end - at) * (duration - mark) } else { duration } }
+    let from = held_in(f.from, mark, 0.0)
+    match f.linger(from, mark, at, rate) {
+        .Some(l) => l.clip_time(age, from, rate),
+        .None => from + age / at * (mark - from),
+    }
+}
+
+/// How it lingers on its way from `from` to `mark` in `at` seconds at its own pace `rate`: not without a
+/// `hold`, or with no more time than its own pace needs.
+priv fn Fit.linger(f: Fit, from: f32, mark: f32, at: f32, rate: f32) -> Option<Linger> {
+    let .Some(hold) = f.hold else { return .None }
+    if !hold.is_finite() || !(rate.is_finite() && rate > 0.0) || at * rate <= mark - from + 1e-5 { return .None }
+    let hold = hold.clamp(0.0, mark)
+    // Where it lingers (where it is, past its hold), and when it gets there.
+    let start = hold.max(from)
+    let reached = (start - from) / rate
+    let reach = (hold + CREEP_REACH * (mark - hold)).max(start)
+    // From there to the mark: seconds, and clip seconds.
+    let span = at - reached
+    let left = mark - start
+    // Creeping at its creep's pace for as long as that leaves its own pace into the mark...
+    let pace = CREEP * rate
+    let lingers = (rate * span - left) / (rate - pace)
+    let crept = pace * lingers
+    // ...unless that creeps past its reach: then as far as that, the slower.
+    if start + crept > reach {
+        crept = reach - start
+        lingers = span - (left - crept) / rate
+    }
+    .Some(Linger { start, reached, lingers, crept })
+}
+
+/// A fitted clip's linger at its hold: where (clip seconds), reached how long after it starts (seconds),
+/// for how long, and how far it creeps on meanwhile (clip seconds).
+@derive(Copy)
+priv struct Linger { start: f32, reached: f32, lingers: f32, crept: f32 }
+
+/// The clip time `age` seconds after a clip fitted from `from` at its own pace `rate` starts, before its
+/// mark.
+priv fn Linger.clip_time(l: Linger, age: f32, from: f32, rate: f32) -> f32 {
+    if age < l.reached { return from + age * rate }
+    if age < l.reached + l.lingers { return l.start + l.crept * (age - l.reached) / l.lingers }
+    l.start + l.crept + (age - l.reached - l.lingers) * rate
+}
+
+/// The clip time a playback just begun was last reported to: before its start.
+priv const UNREPORTED: f32 = -1.1920929e-7
+
+/// An action playing: its clip's time, its age (real seconds) and the clip time its events were last
+/// reported to; fitted to a span, or at the action's own rate.
+@derive(Copy)
+priv struct Playback { id: u64, time: f32 = 0.0, age: f32 = 0.0, previous: f32 = UNREPORTED, fit: Option<Fit> = .None }
+
+/// The clip time `seconds` of real time from now (negative: before).
+priv fn Playback.time_in(p: Playback, action: Action, seconds: f32) -> f32 {
+    match p.fit {
+        .Some(fit) => fit.clip_time(p.age + seconds, action.clip.duration(), action.spec.rate),
+        .None => p.time + seconds * action.spec.rate,
+    }
+}
+
+/// On by `dt`, `event` told every event of its clip crossed: once a cycle, time zero's on the first step.
+priv fn Playback.step(mut p: Playback, action: Action, dt: f32, event: str -> ()) {
+    p.time = p.time_in(action, dt)
+    p.age += dt
+    let clip = action.clip
+    for i in 0..clip.events.len() {
+        let t = clip.events.items[i]
+        if clip.looping {
+            let first = std.num.max(((p.previous - t) / clip.duration()).floor().to_i64() + 1, 0)
+            let last = ((p.time - t) / clip.duration()).floor().to_i64()
+            for _ in first..last + 1 { event(clip.events.names[i]) }
+        } else if t > p.previous && t <= p.time {
+            event(clip.events.names[i])
+        }
+    }
+    p.previous = p.time
+}
+
+/// A pose, and how much of each bone it owns.
+@derive(Default)
+priv struct Weighted { sample: Sample = Sample.humanoid(), weights: [f32; 25] = [0.0; 25] }
+
+/// A pose being faded out, and the velocity it left with.
+@derive(Default)
+priv struct Outgoing {
+    pose: Weighted = Weighted {}
+    /// Per bone, its angular velocity when it was replaced: a rotation vector in the bone's own space,
+    /// radians per real second, no faster than coasts [[COAST_ANGLE]].
+    spin: [ig.math.Vec3; 25] = [ig.math.Vec3.ZERO; 25]
+    /// The root offset's velocity then, leg lengths per real second, no faster than coasts [[COAST_ROOT]].
+    drift: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+priv fn Weighted.clear(mut w: Weighted) {
+    w.sample.reset(BONE_COUNT)
+    w.weights = [0.0; 25]
+}
+
+priv fn Outgoing.clear(mut o: Outgoing) {
+    o.pose.clear()
+    o.spin = [ig.math.Vec3.ZERO; 25]
+    o.drift = ig.math.Vec3.ZERO
+}
+
+/// One of a figure's two channels of actions: what plays in it, and what it replaced fading out under it.
+@derive(Default)
+priv struct Slot {
+    playing: Option<Playback> = .None
+    outgoing: Outgoing = Outgoing {}
+    /// Seconds since the last switch, and over how many what was replaced fades out.
+    fade: f32 = 0.0
+    seconds: f32 = 0.0
+    /// What played out fades out over its blend-out (a one-shot's channel; a held action stays at its end).
+    is_ending: bool = false
+}
+
+/// How much of the legs an action that yields them keeps: how fast its figure moves (0..1), and how far
+/// it is in the air (0..1, the gait's).
+@derive(Copy, Default)
+priv struct Yielding { moving: f32 = 0.0, aloft: f32 = 0.0 }
+
+@derive(Default)
+priv struct Workspace { pose: Weighted = Weighted {}, before: Sample = Sample.humanoid(), now: Sample = Sample.humanoid() }
+
+/// A figure's actions: a held one in the background, and one-shots over it.
+@derive(Default)
+pub struct ActionLayer {
+    shot: Slot = Slot { is_ending: true }
+    held: Slot = Slot {}
+    yielding: Yielding = Yielding {}
+    work: Workspace = Workspace {}
+}
+
+/// A fade's weight over `0..=1`, level at both ends: what it shapes joins without a step in velocity.
+@inline priv fn faded(x: f32) -> f32 { ig.math.smoothstep(0.0, 1.0, x) }
+
+/// Whether bone `b` is below the spine: the hips and the legs.
+@inline priv fn is_lower(b: u64) -> bool { b == HIPS || b >= THIGH_L }
+
+/// How much of each bone what plays in it owns by itself.
+priv fn Slot.owned(c: Slot, set: ActionSet, y: Yielding) -> [f32; 25] {
+    let .Some(p) = c.playing else { return [0.0; 25] }
+    let a = set.actions[p.id]
+    // Eased like the fade it meets in `share_left`: together they are the share of the new pose.
+    let inside = if a.spec.blend_in == 0.0 { 1.0 } else { faded(p.age / a.spec.blend_in) }
+    let duration = a.clip.duration()
+    let end = if c.is_ending && !a.clip.looping && p.time > duration {
+        1.0 - faded((p.time - duration) / (a.spec.blend_out * a.spec.rate).max(1e-6))
+    } else {
+        1.0
+    }
+    let yielded = (1.0 - y.moving * (1.0 - a.spec.moving_lower)) * (1.0 - y.aloft * (1.0 - a.spec.aloft_lower))
+    let out = a.mask
+    for i in 0..BONE_COUNT { out[i] = out[i] * inside * end * (if is_lower(i) { yielded } else { 1.0 }) }
+    out
+}
+
+/// How much of what it replaced is left.
+@inline priv fn Slot.share_left(c: Slot) -> f32 { 1.0 - (if c.seconds == 0.0 { 1.0 } else { faded(c.fade / c.seconds) }) }
+
+/// How much of each bone it owns, what it replaced with it.
+priv fn Slot.weights(c: Slot, set: ActionSet, y: Yielding) -> [f32; 25] {
+    let out = c.owned(set, y)
+    let left = c.share_left()
+    for i in 0..BONE_COUNT { out[i] = (c.outgoing.pose.weights[i] * left + out[i]).min(1.0) }
+    out
+}
+
+/// Its pose now, and how much of each bone it owns: what plays in it, under what it replaced coasting out.
+priv fn Slot.blend(c: Slot, set: ActionSet, y: Yielding, mut out: Weighted) {
+    match c.playing {
+        .Some(p) => set.actions[p.id].clip.sample(p.time, mut out.sample),
+        .None => out.sample.reset(BONE_COUNT),
+    }
+    out.weights = c.owned(set, y)
+    let left = c.share_left()
+    let old = c.outgoing.pose
+    // How long the old pose has coasted at the velocity it left with, were that not dying away: it nears
+    // `COAST_TIME` and stops.
+    let coasted = COAST_TIME * (1.0 - ig.math.exp(-c.fade.max(0.0) / COAST_TIME))
+    for i in 0..BONE_COUNT {
+        let old_weight = old.weights[i] * left
+        let new_weight = out.weights[i]
+        let total = old_weight + new_weight
+        if old_weight > 0.0 {
+            let from = old.sample.rotations[i]
+            let spin = c.outgoing.spin[i]
+            if spin != ig.math.Vec3.ZERO { from = from.mul(ig.model.Quat.from_scaled_axis(spin.scale(coasted))) }
+            out.sample.rotations[i] = from.nlerp(out.sample.rotations[i], new_weight / total)
+        }
+        if i == HIPS && total > 0.0 {
+            let share = new_weight / total
+            out.sample.root = old.sample.root.add(c.outgoing.drift.scale(coasted)).lerp(out.sample.root, share)
+            for f in 0u64..2 {
+                let was = old.sample.contact[f]
+                out.sample.contact[f] = was + (out.sample.contact[f] - was) * new_weight / total
+            }
+        }
+        out.weights[i] = total.min(1.0)
+    }
+}
+
+/// Switched to `next`, what it replaces fading out over `seconds` as it was moving: the clip that was
+/// playing sampled where it is and where it was a moment of real time before, so a fitted or rated
+/// playback's velocity is the one that showed. A pose still fading out underneath it has spent most of its
+/// own velocity, which is let go.
+priv fn Slot.switch(mut c: Slot, next: Option<Playback>, seconds: f32, set: ActionSet, y: Yielding, mut work: Workspace) {
+    c.blend(set, y, mut work.pose)
+    std.mem.swap(mut c.outgoing.pose, mut work.pose)
+    c.outgoing.spin = [ig.math.Vec3.ZERO; 25]
+    c.outgoing.drift = ig.math.Vec3.ZERO
+    if c.playing is .Some(p) {
+        let step = VELOCITY_STEP.min(p.age)
+        if step > 0.0 {
+            let action = set.actions[p.id]
+            action.clip.sample(p.time_in(action, -step), mut work.before)
+            action.clip.sample(p.time, mut work.now)
+            for i in 0..BONE_COUNT {
+                let turned = work.before.rotations[i].conjugate().mul(work.now.rotations[i]).to_scaled_axis()
+                c.outgoing.spin[i] = capped(turned.over(step), COAST_ANGLE / COAST_TIME)
+            }
+            c.outgoing.drift = capped(work.now.root.sub(work.before.root).over(step), COAST_ROOT / COAST_TIME)
+        }
+    }
+    c.playing = next
+    c.fade = 0.0
+    c.seconds = seconds
+}
+
+/// Start a one-shot (or an explicit loop) at its action's rate, or `fit` to a span it fills exactly. Equal
+/// priority can retrigger; lower priority cannot interrupt until the one playing is past its
+/// follow-through ([[FOLLOW]]). The held action goes on underneath. Whether it started.
+pub fn ActionLayer.play(mut l: ActionLayer, id: u64, set: ActionSet, fit: Option<Fit> = .None) -> bool {
+    if id >= set.actions.len() { return false }
+    let next = set.actions[id].spec
+    if l.shot.playing is .Some(p) {
+        let playing = set.actions[p.id]
+        let is_recovering = !playing.clip.looping && match playing.clip.event(FOLLOW) { .Some(f) => p.time >= f, .None => false }
+        if playing.spec.priority > next.priority && !is_recovering { return false }
+    }
+    l.shot.switch(.Some(Playback { id, fit }), next.blend_in, set, l.yielding, mut l.work)
+    true
+}
+
+/// Re-time the one-shot playing, if it is action `id`, from where its clip is now: `fit` read from this
+/// moment (its `from` set to the clip's present time), nothing restarted or blended. Whether it was
+/// playing.
+pub fn ActionLayer.refit(mut l: ActionLayer, id: u64, fit: Fit) -> bool {
+    let .Some(p) = l.shot.playing else { return false }
+    if p.id != id { return false }
+    l.shot.playing = .Some(Playback { fit: .Some(Fit { from: p.time, ..fit }), age: 0.0, ..p })
+    true
+}
+
+/// Cut the one-shot playing short, if it is action `id`: it stops where it is (none of its later events is
+/// reported, nothing of it plays on) and the pose it had reached fades out over its action's blend-out,
+/// coasting on the way it was moving. The held action goes on underneath, and any action may start over it
+/// at once. Whether it was playing.
+pub fn ActionLayer.cut(mut l: ActionLayer, id: u64, set: ActionSet) -> bool {
+    if l.active() != .Some(id) { return false }
+    l.shot.switch(.None, set.actions[id].spec.blend_out, set, l.yielding, mut l.work)
+    true
+}
+
+/// Change the sustained background action without restarting it every frame. None releases it with its own
+/// blend-out; one-shots still play over it.
+pub fn ActionLayer.hold(mut l: ActionLayer, id: Option<u64>, set: ActionSet) {
+    let next: Option<Playback> = .None
+    let seconds: f32 = 0.0
+    if l.held.playing is .Some(p) { seconds = set.actions[p.id].spec.blend_out }
+    if id is .Some(i) && i < set.actions.len() {
+        next = .Some(Playback { id: i })
+        seconds = set.actions[i].spec.blend_in
+    }
+    let is_same = match next { .Some(n) => l.held() == .Some(n.id), .None => l.held() is .None }
+    if is_same { return }
+    l.held.switch(next, seconds, set, l.yielding, mut l.work)
+}
+
+/// Advance wall time, its figure moving at `speed` (m/s over the ground) and `aloft` in the air (0..1).
+/// `event` is told each event once per crossed cycle, including time zero on the first update.
+pub fn ActionLayer.update(mut l: ActionLayer, dt: f32, speed: f32, aloft: f32, set: ActionSet, event: str -> ()) {
+    let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 }
+    l.yielding = Yielding { moving: ig.math.smoothstep(0.15, 0.9, speed), aloft: if aloft.is_finite() { aloft.clamp(0.0, 1.0) } else { 0.0 } }
+    l.shot.fade += dt
+    l.held.fade += dt
+    if l.held.playing is .Some(p) {
+        p.step(set.actions[p.id], dt, event)
+        l.held.playing = .Some(p)
+    }
+    let .Some(p) = l.shot.playing else {
+        // What a cut one-shot left has faded out.
+        if l.shot.fade >= l.shot.seconds { l.shot.spend() }
+        return
+    }
+    let a = set.actions[p.id]
+    p.step(a, dt, event)
+    l.shot.playing = .Some(p)
+    if !a.clip.looping && p.time >= a.clip.duration() + a.spec.blend_out * a.spec.rate {
+        l.shot.playing = .None
+        l.shot.spend()
+    }
+}
+
+/// Nothing of what it replaced is left.
+priv fn Slot.spend(mut c: Slot) {
+    if c.seconds == SPENT { return }
+    c.outgoing.clear()
+    c.seconds = SPENT
+}
+
+/// The `seconds` of a channel with nothing left to fade.
+priv const SPENT: f32 = -1.0
+
+/// Lay it over `sample` (the gait's): the held action, then the one-shot.
+pub fn ActionLayer.apply(mut l: ActionLayer, set: ActionSet, mut sample: Sample) {
+    l.held.blend(set, l.yielding, mut l.work.pose)
+    l.work.pose.lay_over(mut sample)
+    l.shot.blend(set, l.yielding, mut l.work.pose)
+    l.work.pose.lay_over(mut sample)
+}
+
+priv fn Weighted.lay_over(w: Weighted, mut sample: Sample) {
+    // Releasing hips to the running gait must not add its forward lean to an already-leaning punch.
+    // Transfer the missing action hip rotation into the spine, in proportion to the difference in
+    // ownership. Equal weights keep ordinary local-space blending, including full-body fades.
+    let ownership = w.weights[SPINE]
+    let transfer = if ownership > 0.0 { (ownership - w.weights[HIPS]).max(0.0) / ownership } else { 0.0 }
+    let upright = sample.rotations[HIPS].conjugate().mul(w.sample.rotations[HIPS]).mul(w.sample.rotations[SPINE])
+    let spine = w.sample.rotations[SPINE].nlerp(upright, transfer)
+    for i in 0..BONE_COUNT {
+        let target = if i == SPINE { spine } else { w.sample.rotations[i] }
+        sample.rotations[i] = sample.rotations[i].nlerp(target, w.weights[i])
+    }
+    sample.root = sample.root.lerp(w.sample.root, w.weights[HIPS])
+    for f in 0u64..2 { sample.contact[f] += (w.sample.contact[f] - sample.contact[f]) * w.weights[THIGH_L + f * 4] }
+}
+
+/// How much its actions own each bone (procedural overrides can yield to them).
+priv fn ActionLayer.weights(l: ActionLayer, set: ActionSet) -> [f32; 25] {
+    let out = l.held.weights(set, l.yielding)
+    let over = l.shot.weights(set, l.yielding)
+    for i in 0..BONE_COUNT { out[i] = out[i] + (1.0 - out[i]) * over[i] }
+    out
+}
+
+/// How much its actions own canonical bone `b`.
+pub fn ActionLayer.weight(l: ActionLayer, b: u64, set: ActionSet) -> f32 { l.weights(set)[b] }
+
+/// What its actions have taken over from the gait ([[Figure.pose_into]]).
+pub fn ActionLayer.taken(l: ActionLayer, set: ActionSet) -> Taken {
+    let w = l.weights(set)
+    Taken { chest: w[CHEST], hips: w[HIPS], arms: [w[UPPER_ARM_L], w[UPPER_ARM_R]], legs: [w[THIGH_L], w[THIGH_R]] }
+}
+
+/// The one-shot playing.
+pub fn ActionLayer.active(l: ActionLayer) -> Option<u64> { match l.shot.playing { .Some(p) => .Some(p.id), .None => .None } }
+
+/// The one-shot playing, and how far into its clip it is (clip seconds: its rate applied, so it compares
+/// with the clip's events).
+pub fn ActionLayer.playing(l: ActionLayer) -> Option<(u64, f32)> { match l.shot.playing { .Some(p) => .Some((p.id, p.time)), .None => .None } }
+
+/// The background action held, if any.
+pub fn ActionLayer.held(l: ActionLayer) -> Option<u64> { match l.held.playing { .Some(p) => .Some(p.id), .None => .None } }

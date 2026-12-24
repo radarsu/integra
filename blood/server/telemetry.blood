@@ -1,0 +1,504 @@
+/// What the server measures of itself and of every client it plays with, so that each millisecond a round trip or a
+/// state's age is made of, and each byte a client is sent, has a named cause (`docs/architecture/network-telemetry.md`).
+///
+/// **The tick** ([[Ticks]]): every tick's whole time, split into the simulation (inputs, every partition's step, what
+/// the rules sent and moved, episodes, saves) and the replication (on a state tick: the content clients are owed, each
+/// world prepared, what a side's clients share worked out, and every client's view cut from its world, over the pool's
+/// threads: how long the tick took for each, what they cost the threads together, how long a view waited for a thread
+/// and how long each thread was busy). Each is a [[Track]]: a histogram since the server started and one of the current
+/// window.
+///
+/// **Each client** ([[Peer]]):
+/// - the link's round trip alone (`rtt`), without what the server or the page adds;
+/// - its commands: how long each waited here between coming off the socket and the tick that applied it (`queue`), the
+///   worst of those per state (`margin`, and the states whose ticks found none: `late_states`), and what the authority
+///   made of them;
+/// - its states: how long each was held from the start of the tick it was built on to its encoding (`held`), the part of
+///   that it waited for its network thread once handed over (`writer`), the encoding (`encode`) and until the system took
+///   it (`write`); bytes on the wire and as whole snapshots (and of those the bytes the encoder did not have to read: of
+///   the sections known unchanged), full states, states never sent for a newer one (`skipped`: replaced as that came;
+///   `coalesced`: found behind it when its turn came, or over what may wait), and the literal bytes the deltas carried
+///   for each component type (`columns`: which mechanism the bytes are for).
+///
+/// The network thread keeps what it measures of a client in the client's [[Outbox]] ([[Measures]]), plain sums and
+/// lists used again, and hands it to the simulation once a second ([[LinkReport]]) and when the client goes: so what is
+/// shown is up to a second old. A column's name is read from a snapshot once for each layout a client's states have. A
+/// simulated link's delay (`--sim-latency-ms`) is the link's, never the server's.
+///
+/// `GET /api/status` shows every total ([[Realm.status]]); the session's recording gets one line of every window
+/// ([[TELEMETRY_EVERY]]) in [[TELEMETRY_FILE]], beside what each rule cost ([[RULES_FILE]]).
+namespace ig.server
+
+/// How often a line of every window goes into the session's recording, in seconds.
+pub const TELEMETRY_EVERY: u64 = 10
+/// Where the network telemetry goes in a session's recording.
+pub const TELEMETRY_FILE: str = "network.jsonl"
+/// How many component types a client's `columns` lists, the heaviest first.
+const TOP_COLUMNS: u64 = 12
+
+/// A histogram since the start and one of the current window, of microseconds.
+pub struct Track { pub total: ig.host.Histogram, pub window: ig.host.Histogram }
+
+pub fn Track.new() -> Track { Track { total: ig.host.Histogram.new(), window: ig.host.Histogram.new() } }
+
+pub fn Track.record(mut t: Track, us: u64) {
+    t.total.record(us)
+    t.window.record(us)
+}
+
+fn Track.record_ns(mut t: Track, ns: u64) { t.record(ns / 1000) }
+
+priv fn Track.record_all(mut t: Track, us: [u32]) { for one in us { t.record(one.to_u64()) } }
+
+/// Since the start, in ms.
+fn Track.value(t: Track) -> std.json.Value { t.total.summary(1000.0).value() }
+
+/// The window in ms, and a new window.
+fn Track.take_window(mut t: Track) -> std.json.Value {
+    let value = t.window.summary(1000.0).value()
+    t.window.clear()
+    value
+}
+
+// ---- the ticks ----
+
+/// What a tick costs the simulation's thread.
+pub struct Ticks {
+    pub tick: Track
+    pub simulation: Track
+    /// State ticks only: the content owed and every client's view...
+    pub replication: Track
+    /// ...what of it the worlds took to be prepared, what a side's clients share, every client's view, and the content...
+    pub prepare: Track
+    pub shared: Track
+    pub views: Track
+    pub content: Track
+    /// ...and beside it what the views and what is shared cost every thread together, the longest a view waited for a
+    /// thread, and how long each thread (by its number, the simulation's first) was busy.
+    pub view_work: Track
+    pub shared_work: Track
+    pub view_wait: Track
+    pub threads: Vec<(u64, Track)>
+}
+
+pub fn Ticks.new() -> Ticks {
+    Ticks {
+        tick: Track.new(), simulation: Track.new(), replication: Track.new(), prepare: Track.new(), shared: Track.new(),
+        views: Track.new(), content: Track.new(), view_work: Track.new(), shared_work: Track.new(),
+        view_wait: Track.new(), threads: [],
+    }
+}
+
+/// A tick from `began` to `over`, `simulated` ns of it what it simulates; and what sending states took, from
+/// `replicating` on, if it was a state tick.
+pub fn Ticks.note(mut t: Ticks, began: u64, simulated: u64, replicating: u64, over: u64, sent: Replicated) {
+    t.simulation.record_ns(simulated)
+    if sent.states > 0 {
+        t.replication.record_ns(over - replicating)
+        t.prepare.record_ns(sent.prepare)
+        t.shared.record_ns(sent.shared)
+        t.views.record_ns(sent.views)
+        t.content.record_ns(sent.content)
+        t.view_work.record_ns(sent.work)
+        t.shared_work.record_ns(sent.shared_work)
+        t.view_wait.record_ns(sent.wait)
+        for busy in sent.threads { t.busy(busy) }
+    }
+    t.tick.record_ns(over - began)
+}
+
+priv fn Ticks.busy(mut t: Ticks, busy: ig.host.Busy) {
+    let at = match t.threads.find_index({ one => one.0 == busy.thread }) {
+        .Some(at) => at,
+        .None => {
+            t.threads.push((busy.thread, Track.new()))
+            t.threads.len() - 1
+        },
+    }
+    t.threads[at].1.record_ns(busy.took)
+}
+
+pub fn Ticks.status(t: Ticks) -> std.json.Value {
+    let threads: Vec<std.json.Value> = []
+    for i in 0..t.threads.len() { threads.push(t.threads[i].1.value()) }
+    ig.kernel.json_object([
+        ("tick_ms", t.tick.value()), ("simulation_ms", t.simulation.value()), ("replication_ms", t.replication.value()),
+        ("prepare_ms", t.prepare.value()), ("shared_ms", t.shared.value()), ("views_ms", t.views.value()),
+        ("content_ms", t.content.value()), ("view_work_ms", t.view_work.value()),
+        ("shared_work_ms", t.shared_work.value()), ("view_wait_ms", t.view_wait.value()),
+        ("view_workers_ms", ig.kernel.json_list(threads)),
+    ])
+}
+
+fn Ticks.take_window(mut t: Ticks) -> std.json.Value {
+    let threads: Vec<std.json.Value> = []
+    for i in 0..t.threads.len() { threads.push(t.threads[i].1.take_window()) }
+    ig.kernel.json_object([
+        ("tick_ms", t.tick.take_window()), ("simulation_ms", t.simulation.take_window()),
+        ("replication_ms", t.replication.take_window()), ("prepare_ms", t.prepare.take_window()),
+        ("shared_ms", t.shared.take_window()), ("views_ms", t.views.take_window()),
+        ("content_ms", t.content.take_window()), ("view_work_ms", t.view_work.take_window()),
+        ("shared_work_ms", t.shared_work.take_window()), ("view_wait_ms", t.view_wait.take_window()),
+        ("view_workers_ms", ig.kernel.json_list(threads)),
+    ])
+}
+
+// ---- a client, on its network thread ----
+
+/// What a network thread measured of one client since it last said.
+@derive(Default)
+pub struct Measures {
+    pub states: u64 = 0
+    pub full_states: u64 = 0
+    pub coalesced: u64 = 0
+    pub skipped: u64 = 0
+    /// The states' bytes on the wire, as whole snapshots, and of those the ones the encoder did not read; content's on
+    /// the wire.
+    pub wire: u64 = 0
+    pub snapshot: u64 = 0
+    pub unread: u64 = 0
+    pub content: u64 = 0
+    /// Each state's times, in microseconds; and each measure of the round trip.
+    pub held: Vec<u32> = []
+    pub writer: Vec<u32> = []
+    pub encode: Vec<u32> = []
+    pub write: Vec<u32> = []
+    pub rtt: Vec<u32> = []
+    /// Each column's literal bytes in the deltas and its bytes in the snapshots, by its place in the layout.
+    pub columns: Vec<(u64, u64)> = []
+    /// The columns' names, if the states since have another layout than those before.
+    pub names: Option<Vec<str>> = .None
+}
+
+/// `ns` as whole microseconds, as many as fit.
+fn micros(ns: u64) -> u32 { std.num.min(ns / 1000, std.u32.MAX.to_u64()).to_u32() }
+
+/// Room for the bytes of `n` columns.
+fn Measures.widen(mut m: Measures, n: u64) {
+    m.columns.clear()
+    for _ in 0..n { m.columns.push((0, 0)) }
+}
+
+/// A state weighed `weights`, held for `held` and of that `waited` for its thread.
+fn Measures.state(mut m: Measures, weights: ig.protocol.Weights, held: u64, waited: u64) {
+    m.states += 1
+    if weights.full { m.full_states += 1 }
+    m.wire += weights.wire
+    m.snapshot += weights.snapshot
+    m.unread += weights.unread
+    m.held.push(micros(held))
+    m.writer.push(micros(waited))
+    for i in 0..weights.columns.len() {
+        m.columns[i].0 += weights.columns[i].literal
+        m.columns[i].1 += weights.columns[i].snapshot
+    }
+}
+
+/// Whether states were encoded since the last time their encoding was timed.
+pub fn Measures.is_untimed(m: Measures) -> bool { m.encode.len() < m.held.len() }
+
+/// The states encoded since the last time took `ns` together.
+pub fn Measures.encoded(mut m: Measures, ns: u64) {
+    let n = m.held.len() - m.encode.len()
+    for _ in 0..n { m.encode.push(micros(ns / n)) }
+}
+
+// ---- a client, in the simulation ----
+
+/// Everything measured of one client since it was seated.
+pub struct Peer {
+    priv sums: Measures
+    priv rtt: Track
+    priv held: Track
+    priv writer: Track
+    priv encode: Track
+    priv write: Track
+    /// Its commands: how long each waited, the worst per state (us), and the states whose worst was negative: some tick
+    /// since the state before found none.
+    priv queue: Track
+    priv margin: Track
+    priv late_states: u64 = 0
+    /// Each component type's bytes: of the layout its states have now by the column's place, and of all before by name.
+    priv names: Vec<str> = []
+    priv columns: Vec<(u64, u64)> = []
+    priv earlier: std.BTreeMap<str, (u64, u64)>
+    /// What the counters stood at when the last window ended: wire, snapshot, states, coalesced.
+    priv window: [u64; 4] = [0; 4]
+}
+
+pub fn Peer.new() -> Peer {
+    Peer {
+        sums: Measures {}, rtt: Track.new(), held: Track.new(), writer: Track.new(), encode: Track.new(), write: Track.new(),
+        queue: Track.new(), margin: Track.new(), earlier: std.BTreeMap.new(),
+    }
+}
+
+/// Takes in what its network thread measured.
+pub fn Peer.take(mut p: Peer, move m: Measures) {
+    p.sums.add(m)
+    p.rtt.record_all(m.rtt)
+    p.held.record_all(m.held)
+    p.writer.record_all(m.writer)
+    p.encode.record_all(m.encode)
+    p.write.record_all(m.write)
+    if std.mem.take(mut m.names) is .Some(names) {
+        for i in 0..p.names.len() {
+            let kept = p.earlier.get_cloned(p.names[i]) ?? (0, 0)
+            p.earlier.insert(p.names[i].clone(), (kept.0 + p.columns[i].0, kept.1 + p.columns[i].1))
+        }
+        p.names = names
+        p.columns = [(0, 0) for _ in 0..p.names.len()]
+    }
+    for i in 0..std.num.min(p.columns.len(), m.columns.len()) {
+        p.columns[i].0 += m.columns[i].0
+        p.columns[i].1 += m.columns[i].1
+    }
+}
+
+/// The counters of `other` too.
+fn Measures.add(mut m: Measures, other: Measures) {
+    m.states += other.states
+    m.full_states += other.full_states
+    m.coalesced += other.coalesced
+    m.skipped += other.skipped
+    m.wire += other.wire
+    m.snapshot += other.snapshot
+    m.unread += other.unread
+    m.content += other.content
+}
+
+/// A command that waited `ns` was applied this tick.
+fn Peer.waited(mut p: Peer, ns: u64) { p.queue.record_ns(ns) }
+
+/// A state says that the worst margin since the one before was `ms`.
+fn Peer.margin(mut p: Peer, ms: f32) {
+    p.margin.record((std.num.max(ms, 0.0).to_f64() * 1000.0).to_u64())
+    if ms < 0.0 { p.late_states += 1 }
+}
+
+/// Bytes of content it was sent.
+pub fn Peer.content(p: Peer) -> u64 { p.sums.content }
+
+priv fn seat_counts(seat: Option<ig.host.SeatState>) -> std.json.Value {
+    match seat {
+        .Some(one) => ig.kernel.json_object([
+            ("applied", count(one.counts.applied)), ("late", count(one.counts.late)),
+            ("stalled", count(one.counts.stalled)), ("dropped", count(one.counts.dropped)),
+        ]),
+        .None => .Null,
+    }
+}
+
+/// Everything since the client was seated `ns` ago, and what the authority made of its commands.
+pub fn Peer.status(p: Peer, ns: u64, seat: Option<ig.host.SeatState>) -> std.json.Value {
+    let seconds = ns.to_f64() / 1e9
+    let sums: view Measures = p.sums
+    ig.kernel.json_object([
+        ("seconds", real((seconds * 10.0).round() / 10.0)), ("wire_bytes", count(sums.wire)),
+        ("wire_bytes_per_s", per_second(sums.wire, seconds)), ("snapshot_bytes_per_s", per_second(sums.snapshot, seconds)),
+        ("snapshot_bytes_unread_per_s", per_second(sums.unread, seconds)), ("states", count(sums.states)),
+        ("full_states", count(sums.full_states)), ("coalesced", count(sums.coalesced)), ("skipped", count(sums.skipped)),
+        ("rtt_ms", p.rtt.value()), ("queue_ms", p.queue.value()), ("margin_ms", p.margin.value()),
+        ("late_states", count(p.late_states)), ("held_ms", p.held.value()), ("writer_ms", p.writer.value()),
+        ("encode_ms", p.encode.value()), ("write_ms", p.write.value()), ("commands", seat_counts(seat)),
+        ("columns", p.top_columns()),
+    ])
+}
+
+priv fn per_second(n: u64, seconds: f64) -> std.json.Value {
+    real(if seconds > 0.0 { (n.to_f64() / seconds).round() } else { 0.0 })
+}
+
+/// The window since the last one, for the recording.
+fn Peer.take_window(mut p: Peer, seat: Option<ig.host.SeatState>) -> std.json.Value {
+    let now = [p.sums.wire, p.sums.snapshot, p.sums.states, p.sums.coalesced]
+    let before = p.window
+    p.window = now
+    ig.kernel.json_object([
+        ("wire_bytes", count(now[0] - before[0])), ("snapshot_bytes", count(now[1] - before[1])),
+        ("states", count(now[2] - before[2])), ("coalesced", count(now[3] - before[3])),
+        ("rtt_ms", p.rtt.take_window()), ("queue_ms", p.queue.take_window()), ("margin_ms", p.margin.take_window()),
+        ("held_ms", p.held.take_window()), ("writer_ms", p.writer.take_window()), ("encode_ms", p.encode.take_window()),
+        ("write_ms", p.write.take_window()), ("commands", seat_counts(seat)),
+    ])
+}
+
+/// The heaviest component types by literal bytes, each with its share of them and its estimated share of the wire
+/// (compression works on the whole payload: shared alike).
+priv fn Peer.top_columns(p: Peer) -> std.json.Value {
+    let named = p.earlier.clone()
+    for i in 0..p.names.len() {
+        let kept = named.get_cloned(p.names[i]) ?? (0, 0)
+        named.insert(p.names[i].clone(), (kept.0 + p.columns[i].0, kept.1 + p.columns[i].1))
+    }
+    let heaviest = named.entries_cloned()
+    let literal: u64 = 0
+    for one in heaviest { literal += one.1.0 }
+    heaviest.sort_by { a, b => b.1.0.cmp(a.1.0).then(a.0.cmp(b.0)) }
+    heaviest.truncate(TOP_COLUMNS)
+    ig.kernel.json_list([column_value(one.0, one.1.0, one.1.1, literal, p.sums.wire) for one in heaviest])
+}
+
+priv fn column_value(name: str, bytes: u64, snapshot: u64, literal: u64, wire: u64) -> std.json.Value {
+    let share = if literal == 0 { 0.0 } else { (bytes.to_f64() / literal.to_f64() * 1000.0).round() / 1000.0 }
+    ig.kernel.json_object([
+        ("component", ig.kernel.json_str(name)), ("literal_bytes", count(bytes)), ("snapshot_bytes", count(snapshot)),
+        ("share", real(share)), ("wire_bytes_estimated", real((share * wire.to_f64()).round())),
+    ])
+}
+
+fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+/// A number with a decimal point, even a whole one (`3.0`).
+fn real(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+fn flag(value: bool) -> std.json.Value { .Bool { value } }
+priv fn maybe(n: Option<u64>) -> std.json.Value { match n { .Some(n) => count(n), .None => .Null } }
+
+// ---- what the operator API says ----
+
+/// How many sessions ended how.
+pub struct Past { pub ends: Vec<(Ended, u64)> = [] }
+
+fn Past.add(mut p: Past, why: Ended) {
+    for i in 0..p.ends.len() {
+        if p.ends[i].0 == why {
+            p.ends[i].1 += 1
+            return
+        }
+    }
+    p.ends.push((why, 1))
+}
+
+/// What a network thread says of its links.
+fn Realm.heard_links<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, move reports: Vec<LinkReport>) {
+    for report in move reports {
+        r.totals.add(report.measures)
+        // The last of one that left is of the server's totals only.
+        let .Some(i) = r.session(report.session) else { continue }
+        r.sessions[i].rate.note(report.health)
+        r.sessions[i].peer.take(report.measures)
+    }
+}
+
+/// This node and everything on it, for operators.
+pub fn Realm.status<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) -> std.json.Value {
+    r.settle_rules()
+    let (nodes, bytes): (u64, u64) = (0, 0)
+    let partitions: Vec<std.json.Value> = []
+    for i in 0..r.hosts.list.len() {
+        let used = r.hosts.list[i].authority.world.nodes.usage()
+        nodes += used.0
+        bytes += used.1
+        partitions.push(r.partition_status(i))
+    }
+    let me: std.json.Value = match r.me {
+        .Some(me) => ig.kernel.json_object([("node", count(me.node.raw)), ("region", ig.kernel.json_str(me.r#region.name))]),
+        .None => .Null,
+    }
+    let totals: view Measures = r.totals
+    let shown = r.screens.counts()
+    ig.kernel.json_object([
+        ("game", ig.kernel.json_str(r.game.name)), ("me", me), ("tick_hz", count(r.game.tick_hz.to_u64())),
+        ("state_hz", count((r.game.tick_hz / r.config.state_every).to_u64())), ("connected", count(r.sessions.len())),
+        ("network", ig.kernel.json_object([
+            ("wire_bytes", count(totals.wire)), ("full_snapshot_bytes", count(totals.snapshot)),
+            ("frames", count(totals.states)), ("coalesced_states", count(totals.coalesced + totals.skipped)),
+            ("input_overflows", count(r.overflows)), ("content_bytes", count(totals.content)),
+        ])),
+        ("ticks", r.times.status()), ("rules", r.rules.status({ level => r.stepping(level) })),
+        ("content", ig.kernel.json_object([("nodes", count(nodes)), ("bytes", count(bytes))])),
+        ("screenings", ig.kernel.json_object([
+            ("episodes", count(shown.episodes)), ("replays_kept", count(shown.kept)), ("live", count(shown.live)),
+            ("replaying", count(shown.replaying)), ("watching", count(shown.watching)),
+        ])),
+        ("partitions", ig.kernel.json_list(partitions)), ("let_go", count(r.released)),
+        ("building", ig.kernel.json_list([ig.kernel.json_str(b.name) for b in r.building])),
+        ("tickets", count(r.tickets.len())), ("moving_away", count(r.away.len())),
+    ])
+}
+
+/// What partitions keep of their costs since they were last put in their level's table.
+priv fn Realm.settle_rules<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    for i in 0..r.hosts.list.len() { r.rules.settle(r.hosts.list[i].table, mut r.hosts.list[i].costs) }
+}
+
+/// How many partitions of `level` stepped in the last tick.
+priv fn Realm.stepping<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, level: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.hosts.list.len() {
+        let h: view Hosted<S, C> = r.hosts.list[i]
+        if h.stepped && level_name(h.level) == level { n += 1 }
+    }
+    n
+}
+
+priv fn Realm.partition_status<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, i: u64) -> std.json.Value {
+    let h: view Hosted<S, C> = r.hosts.list[i]
+    let connected: Vec<std.json.Value> = []
+    let seated = h.seated.clone()
+    seated.sort()
+    for id in seated {
+        let .Some(s) = r.session(id) else { continue }
+        let who: view Session = r.sessions[s]
+        connected.push(ig.kernel.json_object([
+            ("session", count(id)), ("actor", count(who.actor.raw.to_u64())), ("account", ig.kernel.json_str(who.who.account)),
+            ("character", ig.kernel.json_str(who.who.name)), ("content_bytes", count(who.peer.content())),
+            ("content_known", count(who.known.len())),
+            ("network", who.peer.status(r.now - who.since, h.authority.state(who.actor))),
+        ]))
+    }
+    let recording: std.json.Value = .Null
+    if h.reel is .Some(reel) { recording = reel.said_dir() }
+    ig.kernel.json_object([
+        ("name", ig.kernel.json_str(h.name)), ("key", count(h.key.raw)), ("tick", count(h.now())),
+        ("hash", ig.kernel.json_str("${h.authority.world.hash()}")), ("connected", ig.kernel.json_list(connected)),
+        ("actors", ig.kernel.json_list([count(a.raw.to_u64()) for a in h.authority.actors()])),
+        ("summary", r.toolkit.of(h.authority.world)), ("recording", recording),
+        ("store_epoch", maybe(h.store.clone().map({ move s => s.epoch.raw }))), ("on_demand", flag(h.on_demand)),
+        ("founded", flag(h.founded)), ("epoch", maybe(h.epoch.map({ move e => e.raw }))),
+        ("unhosting", flag(h.unhosting is .Some(_))), ("last_save_tick", maybe(h.last_saved)),
+    ])
+}
+
+// ---- what a recorded session keeps ----
+
+/// A line of every window into the session's recording ([[TELEMETRY_FILE]]): the ticks' parts and every client's link,
+/// commands and states since the line before; and beside it one of what every level's rules cost ([[RULES_FILE]]).
+pub fn Realm.note_telemetry<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    let ticks = r.times.take_window()
+    r.settle_rules()
+    let rules = r.rules.take_window()
+    let .Some(dir) = r.config.record.clone() else { return }
+    let tick: std.json.Value = if r.hosts.list.len() > 0 { count(r.hosts.list[0].now()) } else { .Null }
+    let line = with_fields(rules, [
+        ("unix", count(r.unix)), ("tick", tick.clone()), ("window_seconds", count(TELEMETRY_EVERY)),
+    ])
+    r.append_line(dir, RULES_FILE, line, "rule costs")
+    let sessions: Vec<std.json.Value> = []
+    for i in 0..r.sessions.len() {
+        let .Some(at) = r.hosts.place(r.sessions[i].partition) else { continue }
+        let actor = r.sessions[i].actor
+        let window = r.sessions[i].peer.take_window(r.hosts.list[at].authority.state(actor))
+        sessions.push(ig.kernel.json_object([
+            ("session", count(r.sessions[i].id)), ("account", ig.kernel.json_str(r.sessions[i].who.account)),
+            ("character", ig.kernel.json_str(r.sessions[i].who.name)),
+            ("partition", ig.kernel.json_str(r.hosts.list[at].name)), ("actor", count(actor.raw.to_u64())),
+            ("window", window),
+        ]))
+    }
+    let line = ig.kernel.json_object([
+        ("unix", count(r.unix)), ("tick", tick), ("window_seconds", count(TELEMETRY_EVERY)),
+        ("partitions", count(r.hosts.list.len())), ("let_go", count(r.released)), ("ticks", ticks),
+        ("sessions", ig.kernel.json_list(sessions)),
+    ])
+    r.append_line(dir, TELEMETRY_FILE, line, "network telemetry")
+}
+
+priv fn Realm.append_line<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, dir: str, file: str, line: std.json.Value, what: str
+) {
+    if r.saves.has_room() {
+        let _ = r.saves.send(.Append { path: std.path.join(dir, file), line: ig.kernel.json_text(line) })
+    } else {
+        r.post.warn("a line of $what was dropped: the writer is behind")
+    }
+}

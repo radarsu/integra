@@ -1,0 +1,304 @@
+/// The page's interface: what is open over the game, who hears a key and who Back goes to ([[Ui]]), how a
+/// panel draws into the page ([[View]], [[patch_children]]) with what it says escaped ([[Html]]), and what is
+/// pressed on it, read as the panel's own type ([[Presses]], [[Act]]).
+///
+/// **One router for the whole page.** [[Ui]] holds the stack of what is open ([[ig.ui.Layers]]): the game's own
+/// panels and its page's scripts' dialogs alike open a layer when they open and close it when they close (as
+/// often as they like: both are idempotent). From that stack alone it decides, for every one of them at once:
+///
+/// - **Back.** One listener hears Escape, before anything else on the page, and sends it as Back to the top
+///   layer that takes it, or, with none open, to the game's own ([[Ui.on_root_back]]: its menu). Who takes it
+///   finds it in [[Ui.take_backs]], as soon as the program heard the event or in its next frame, as it likes.
+///   A held Escape is Back once; Escape typed into an input method's composition is the input method's. The
+///   browser letting go of a captured mouse by itself took an Escape the page never heard: once the page knows
+///   it kept the focus ([[FOCUS_SETTLE_MS]]) that is Back too, unless the program let go itself or a layer
+///   wanted the mouse free anyway ([[ig.ui.BackGate]]). So every layer closes at one press, captured mouse or
+///   not, and no press both closes one and opens another.
+/// - **The mouse.** A layer that frees it releases a captured mouse as it opens (the release known to be the
+///   program's own); none open, a click may capture it again. Every capture is asked for here
+///   ([[Ui.capture]]): raw, as the mouse itself moves, without the system's acceleration (the player may turn
+///   that off: [[Ui.set_raw_mouse]]), and a refusal (the browser's pause after Escape let go of it) is
+///   answered, never left to the page as an error.
+/// - **Keys.** A panel's own listener asks whether its layer hears keys now ([[Ui.hears]]: open, and no modal
+///   layer over it); a shortcut that opens a layer, whether keys pass every layer ([[Ui.keys_pass]]); the game,
+///   whether it is paused ([[Ui.policy]]).
+/// - **Fullscreen.** While the page is fullscreen it keeps Escape from the browser (the Keyboard Lock), which
+///   then takes it neither to leave fullscreen nor to let go of the captured mouse (held, it still leaves):
+///   every Escape is heard, as Back.
+/// - **A gamepad** (`pad.blood`), read each frame while one is connected: B or Start is Back, as Escape is.
+///   While the mouse is free, its cross or stick steps the focus among the controls of the top layer that marks
+///   its element (`data-layer="id"`), and A presses the one focused.
+///
+/// A panel never asks which other panels are showing, and nothing keeps a flag of its own that another could
+/// leave set.
+namespace ig.web
+
+/// How long after the browser let go of the captured mouse the page waits to learn whether it lost the focus
+/// too (another window, a screen capture's overlay), ms: the browser reports the two in either order, and only
+/// a release that kept the focus is an Escape.
+pub const FOCUS_SETTLE_MS: f64 = 150.0
+
+/// Back with no layer to take it, as [[Ui.take_backs]] names it.
+pub const ROOT: str = ""
+
+/// Who answers Back for a layer, or with none open.
+@derive(Copy, Eq, Show)
+pub enum BackTo {
+    /// The program, from [[Ui.take_backs]].
+    Program
+    /// The page's scripts: `given.back(id)`, called as Back comes. For the root (`id` empty) it returns whether
+    /// it did anything ([[Js.is_truthy]]): if not, the key goes on as it would have.
+    Script
+}
+
+/// The router's own ears, by number: the first hears the page's events.
+priv const PAGE_EAR: u32 = 0
+/// What the release of the mouse settled to be.
+priv const SETTLED: u32 = 1
+/// A frame to read the pads in.
+priv const PADS: u32 = 2
+/// A capture's answer, asked raw and not.
+priv const CAPTURE_RAW: u32 = 3
+priv const CAPTURE_PLAIN: u32 = 4
+/// An answer that is nobody's: a lock of Escape refused (fullscreen left meanwhile).
+priv const NOBODY: u32 = 5
+
+/// The page's router: what is open over the game and what follows from it.
+pub struct Ui {
+    pub layers: ig.ui.Layers = .{ open: [] }
+    priv gate: ig.ui.BackGate
+    /// Who answers Back for each layer (said once, whenever the layer opens).
+    priv answers: Map<str, BackTo> = Map.new()
+    /// Who answers it with no layer to take it (none: the key goes on).
+    priv root: Option<BackTo> = .None
+    priv backs: Vec<str> = []
+    /// The policy as last followed, and how many times it changed to one that pauses.
+    priv policy: ig.ui.Policy = .{}
+    priv changes: u64 = 0
+    priv pauses: u64 = 0
+    /// What the mouse is captured on (none: a page nobody plays on).
+    pub canvas: Option<Thing> = .None
+    /// Whether it held the captured mouse, as last heard.
+    priv was_locked: bool = false
+    /// A capture keeps the system's acceleration of the mouse (the player turned raw movement off).
+    priv is_accelerated: bool = false
+    priv capture: Option<bool> = .None
+    priv panels: Vec<PanelPresses> = []
+    /// How many times each watched layout moved.
+    priv layouts: Vec<u64> = []
+    /// The pads read, by index, while any is.
+    priv pads: Map<u32, ig.ui.Pad> = Map.new()
+    priv reads_pads: bool = false
+}
+
+/// Nothing open, nothing heard yet.
+pub fn Ui.new() -> Ui { .{ gate: ig.ui.BackGate.default() } }
+
+/// Hears the page's keys and the mouse captured on `canvas` from now on: before anything else listens to keys,
+/// so Escape reaches the router first.
+pub fn Ui.attach(mut ui: Ui, canvas: Thing) needs { Page } {
+    ui.canvas = .Some(Page.keep(canvas))
+    listen(WINDOW, .{ who: .Ui, kind: .Keydown }, .Down)
+    listen(DOCUMENT, .{ who: .Ui, kind: .Pointerlockchange })
+    listen(DOCUMENT, .{ who: .Ui, kind: .Fullscreenchange })
+    // Which a browser sends as a pad is first touched.
+    listen(WINDOW, .{ who: .Ui, kind: .Gamepadconnected })
+}
+
+// What is open ------------------------------------------------------------------------------------------
+
+/// Opens layer `id` doing what `layer` says (already open: it does that from now on).
+pub fn Ui.open(mut ui: Ui, id: str, layer: ig.ui.Layer) needs { Page } { if ui.layers.put(id, layer) { ui.apply() } }
+/// Closes layer `id` (closed: nothing).
+pub fn Ui.close(mut ui: Ui, id: str) needs { Page } { if ui.layers.close(id) { ui.apply() } }
+/// Opens layer `id` doing `layer`, or closes it (none): what a frame says of a layer that follows the game's
+/// state.
+pub fn Ui.set(mut ui: Ui, id: str, layer: Option<ig.ui.Layer>) needs { Page } { if ui.layers.set(id, layer) { ui.apply() } }
+/// Makes the open layers `layers` (a journal's, replayed), each as it says.
+pub fn Ui.replace(mut ui: Ui, move layers: ig.ui.Layers) needs { Page } {
+    if ui.layers != layers {
+        ui.layers = move layers
+        ui.apply()
+    }
+}
+
+pub fn Ui.is_open(ui: Ui, id: str) -> bool { ui.layers.is_open(id) }
+/// Whether layer `id` hears keys: open, and no layer over it stops them.
+pub fn Ui.hears(ui: Ui, id: str) -> bool { ui.layers.hears(id) }
+/// What the open layers together do to the game.
+pub fn Ui.policy(ui: Ui) -> ig.ui.Policy { ui.policy }
+/// Whether keys go past every layer, to the game and to the shortcuts that open a layer.
+pub fn Ui.keys_pass(ui: Ui) -> bool { !ui.policy.keys_blocked }
+/// How many times [[Ui.policy]] changed, and changed to one that pauses the game: what follows it compares.
+pub fn Ui.policy_changes(ui: Ui) -> u64 { ui.changes }
+pub fn Ui.pauses(ui: Ui) -> u64 { ui.pauses }
+
+/// Follows what the open layers now say: a layer that frees the mouse lets go of it.
+priv fn Ui.apply(mut ui: Ui) needs { Page } {
+    let policy = ui.layers.policy()
+    if policy.cursor_free && ui.is_locked() {
+        ui.gate.releases()
+        let _ = Page.call(DOCUMENT, "exitPointerLock", [])
+    }
+    if policy == ui.policy { return }
+    ui.policy = policy
+    ui.changes += 1
+    if policy.paused { ui.pauses += 1 }
+}
+
+// Back --------------------------------------------------------------------------------------------------
+
+/// Back for layer `id` is answered by `who`.
+pub fn Ui.on_back(mut ui: Ui, id: str, who: BackTo = .Program) { ui.answers.insert(id.clone(), who) }
+
+/// Back with no layer to take it is answered by `who` (none: by nobody, the key goes on as it would have; the
+/// game's menu cannot open now).
+pub fn Ui.on_root_back(mut ui: Ui, who: Option<BackTo>) { ui.root = who }
+
+/// The layers Back went to since the last call that the program answers, in order ([[ROOT]]: none was open).
+pub fn Ui.take_backs(mut ui: Ui) -> Vec<str> { std.mem.take(mut ui.backs) }
+
+/// Goes Back now, as Escape would: returns whether anything took it.
+pub fn Ui.back(mut ui: Ui) -> bool needs { Page } {
+    let (id, who) = match ui.layers.back() {
+        .Layer { back: .Holds, .. } => return true,
+        .Layer { id, .. } => (id, ui.answers.lookup(id)),
+        .Root => {
+            if ui.root is .None { return false }
+            (ROOT, ui.root)
+        },
+    }
+    match who {
+        .Some(.Program) => ui.backs.push(id),
+        // A dialog's script answers nothing; the root's, whether it did anything.
+        .Some(.Script) => return Page.call(GIVEN, "back", [.Words(id.clone())]).is_truthy() || id != ROOT,
+        .None => warn("integra: Back for layer `$id`, which gave no handler"),
+    }
+    true
+}
+
+// The mouse ---------------------------------------------------------------------------------------------
+
+/// Whether the canvas holds the captured mouse.
+pub fn Ui.is_locked(ui: Ui) -> bool needs { Page } {
+    let .Some(canvas) = ui.canvas else { return false }
+    if Page.get(canvas, "ownerDocument.pointerLockElement") is .Thing(holder) { holder.is(canvas) } else { false }
+}
+
+/// Whether a capture from now on asks for the mouse raw ([[Ui.capture]]): the player's option, on unless they
+/// turn it off.
+pub fn Ui.set_raw_mouse(mut ui: Ui, raw: bool) { ui.is_accelerated = !raw }
+
+/// Captures the mouse on the canvas (from a key or a click, which lets the page ask): a click on the view, a
+/// panel closed by a key that moves you, straight back into the game.
+///
+/// Raw unless the player turned it off: its movements as the mouse itself counts them, without the system's
+/// acceleration (`unadjustedMovement`), so the same sweep turns the camera as far however fast it goes, as a
+/// game's camera does; on a system that cannot (`NotSupportedError`), as it moves the system's cursor. What it
+/// came to is in [[Ui.take_capture]]: a refusal (the browser's pause after Escape let go of the mouse, a page
+/// without the focus) is nobody's error, and the next click asks again.
+pub fn Ui.capture(mut ui: Ui) needs { Page } { ui.ask_capture(!ui.is_accelerated) }
+
+priv fn Ui.ask_capture(mut ui: Ui, raw: bool) needs { Page } {
+    let .Some(canvas) = ui.canvas else { return }
+    let options: Vec<(str, Js)> = if raw { [("unadjustedMovement", .Truth(true))] } else { [] }
+    let asked = Page.call(canvas, "requestPointerLock", [.Table(options)])
+    if asked is .Thing(promise) { follow_up(promise, .Ui, if raw { CAPTURE_RAW } else { CAPTURE_PLAIN }) }
+    // A browser whose request answers nothing says by the lock's change.
+    else { ui.capture = .Some(ui.is_locked()) }
+}
+
+/// Whether the last capture asked for was given, once it is known, once.
+pub fn Ui.take_capture(mut ui: Ui) -> Option<bool> { std.mem.replace(mut ui.capture, .None) }
+
+// What is heard -----------------------------------------------------------------------------------------
+
+/// Hears what is the router's: keys that are Back, the mouse let go of, the pads, every panel's presses.
+pub fn Ui.hear(mut ui: Ui, event: Event) -> Answer needs { Page } {
+    match event.ear.who {
+        .Panel => return ui.hear_press(event),
+        .Layout => ui.layouts[event.ear.number.to_u64()] += 1,
+        .Ui => match event.ear.kind {
+            .Keydown => return ui.hear_escape(event),
+            .Pointerlockchange => ui.hear_lock(event.at),
+            .Fullscreenchange => keep_escape(Page.get(DOCUMENT, "fullscreenElement") is .Thing(_)),
+            .Gamepadconnected => if !ui.reads_pads {
+                ui.reads_pads = true
+                next_frame(.{ who: .Ui, number: PADS, kind: .Due })
+            },
+            .Due => if event.ear.number == PADS { ui.read_pads(event.at) } else { ui.settle() },
+            // A system that moves no mouse raw (Linux, so far): as it moves its cursor.
+            .Failed => if event.ear.number == CAPTURE_RAW && event.words.starts_with("NotSupportedError") {
+                ui.ask_capture(false)
+            } else if event.ear.number != NOBODY { ui.capture = .Some(false) },
+            .Done => if event.ear.number != NOBODY { ui.capture = .Some(true) },
+            _ => (),
+        },
+        _ => (),
+    }
+    GOES_ON
+}
+
+/// Escape, before anything else on the page hears it.
+priv fn Ui.hear_escape(mut ui: Ui, event: Event) -> Answer needs { Page } {
+    if event.words != ESCAPE || event.composes { return GOES_ON }
+    let taken = if event.repeats {
+        // Held: Back went at the press. A layer keeps the repeats from the page; with none, they go on as they
+        // would.
+        !ui.layers.open.is_empty()
+    } else {
+        ui.back()
+    }
+    if taken && !event.repeats { ui.gate.escaped(event.at) }
+    if taken { TAKEN } else { GOES_ON }
+}
+
+/// The captured mouse let go of: by the program, for a layer, or by the browser for an Escape the page never
+/// heard.
+priv fn Ui.hear_lock(mut ui: Ui, at: f64) needs { Page } {
+    let locked = ui.is_locked()
+    let was = std.mem.replace(mut ui.was_locked, locked)
+    if locked { return ui.gate.captured() }
+    if was && ui.gate.released(at, ui.layers) { after(.{ who: .Ui, number: SETTLED, kind: .Due }, FOCUS_SETTLE_MS) }
+}
+
+/// Goes Back for that Escape, unless the mouse was captured again, another window took the focus, or a layer
+/// that frees the mouse opened meanwhile: no Escape after all.
+priv fn Ui.settle(mut ui: Ui) needs { Page } {
+    let here = Page.call(DOCUMENT, "hasFocus", []).is_true() && !is_hidden()
+    if here && !ui.policy.cursor_free && !ui.is_locked() { let _ = ui.back() }
+}
+
+/// Asks the browser to keep Escape for the page, or to let it go again: the Keyboard Lock, which holds only
+/// while the page is fullscreen. A browser without it: nothing.
+priv fn keep_escape(keep: bool) needs { Page } {
+    let asked = if keep {
+        Page.call(WINDOW, "navigator.keyboard.lock", [.List([.Words(ESCAPE)])])
+    } else {
+        Page.call(WINDOW, "navigator.keyboard.unlock", [])
+    }
+    if asked is .Thing(promise) { follow_up(promise, .Ui, NOBODY) }
+}
+
+/// Tells `ear` of the next animation frame, at its time.
+pub fn next_frame(ear: Ear) needs { Page } { let _ = Page.call(WINDOW, "requestAnimationFrame", [.Ear(ear)]) }
+
+// Layouts -----------------------------------------------------------------------------------------------
+
+/// What moves the layout in an element: what it scrolls, loads and plays, heard on its way down.
+priv const LAYOUT_MOVES: [EventKind; 4] = [.Scroll, .Load, .Animationend, .Transitionend]
+
+/// Counts what moves the layout in `root` besides its drawings: its number ([[Ui.layout_moves]]).
+pub fn Ui.watch_layout(mut ui: Ui, root: Thing) -> u64 needs { Page } {
+    let number = ui.layouts.len()
+    ui.layouts.push(0)
+    listen(WINDOW, .{ who: .Layout, number: number.to_u32(), kind: .Resize })
+    for kind in LAYOUT_MOVES { listen(root, .{ who: .Layout, number: number.to_u32(), kind }, .Down) }
+    number
+}
+/// Counts what moves `root`'s layout no more, `number` what it was counted as.
+priv fn unwatch_layout(root: Thing, number: u64) needs { Page } {
+    unlisten(WINDOW, .{ who: .Layout, number: number.to_u32(), kind: .Resize })
+    for kind in LAYOUT_MOVES { unlisten(root, .{ who: .Layout, number: number.to_u32(), kind }, .Down) }
+}
+pub fn Ui.layout_moves(ui: Ui, number: u64) -> u64 { ui.layouts[number] }

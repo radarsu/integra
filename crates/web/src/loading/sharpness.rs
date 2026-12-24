@@ -128,6 +128,8 @@ pub struct Sharpness<K> {
 #[derive(Clone, Debug)]
 struct Held {
     levels: Vec<Level>,
+    /// The levels' sizes, log2 texels on a side: asked many times a plan.
+    logs: Vec<f32>,
     /// The level held, and the one it is changing to.
     at: usize,
     to: Option<usize>,
@@ -150,7 +152,7 @@ impl Held {
     }
 
     fn log_size(&self, level: usize) -> f32 {
-        (self.levels[level].size.max(1) as f32).log2()
+        self.logs[level]
     }
 
     /// The level it holds or is changing to, whichever is finer: what counts against the budget.
@@ -178,8 +180,17 @@ impl<K: Ord + Clone> Sharpness<K> {
         if levels.is_empty() {
             levels.push(Level { size: 1, bytes: 0 });
         }
-        let held =
-            Held { levels, at: 0, to: None, changed_ms: now_ms, need: None, trend: 0.0, foreseen: None, want: 0 };
+        let held = Held {
+            logs: levels.iter().map(|l| (l.size.max(1) as f32).log2()).collect(),
+            levels,
+            at: 0,
+            to: None,
+            changed_ms: now_ms,
+            need: None,
+            trend: 0.0,
+            foreseen: None,
+            want: 0,
+        };
         self.looks.insert(key, held);
     }
 

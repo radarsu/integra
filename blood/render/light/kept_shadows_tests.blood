@@ -1,0 +1,268 @@
+/// Kept shadows of whole frames, against a renderer that draws every caster into every map: the Rust's regressions,
+/// with everything a frame can hold. `gpu-run --cpu -- blood test render/light/kept_shadows_tests.blood
+/// --timeout 240`.
+namespace ig.render
+
+/// A renderer of `width` × `height` pictures at `High`.
+priv fn shaded(width: u32, height: u32, settings: Settings, switches: Switches) -> Renderer
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    Renderer.headless(.{ width, height }, .{ settings, switches, tier: .Some(.High) })?
+}
+
+/// Flat ground, its top at 0.
+priv fn floor_of(center: ig.math.Vec3, half: ig.math.Vec3) -> Instance {
+    Instance.new(center, half, ig.math.vec3(0.5, 0.5, 0.45))
+}
+
+priv fn cube_mesh(mut r: Renderer, shading: Shading) -> MeshId {
+    let block = cube_of(ig.math.vec3(0.6, 0.55, 0.5))
+    r.meshes.statics.upload(mut r.core, block.vertices, block.indices, shading)
+}
+
+priv fn golden_figure(mut r: Renderer) -> ModelId
+    needs { std.sys.Fs } fails { std.sys.IoError, ig.model.Unreadable } {
+    r.meshes.models.upload(mut r.core, ig.model.read_asset(std.sys.Fs.read("render/golden/figure.model")?)?)
+}
+
+/// How many draws the last frame's pass of that name took.
+priv fn draws_of(r: Renderer, name: str) -> u32 {
+    if pass_named(r.profiler.frame_stats(), name) is .Some(pass) { pass.draws } else { 0 }
+}
+
+/// The triangles the last frame's pass of that name drew.
+priv fn triangles_of(r: Renderer, name: str) -> u64 {
+    if pass_named(r.profiler.frame_stats(), name) is .Some(pass) { pass.triangles } else { 0 }
+}
+
+/// An LOD set that casts nothing is drawn in the camera's view and in no shadow map; one that casts is drawn in both.
+test "a set that casts nothing is in the camera's view alone" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let settings = Settings { shadows: true, ..all_off(small_settings()) }
+        let r = shaded(64, 64, settings, .{ shadow_cache: false })?
+        let mesh = cube_mesh(mut r, .Bark)
+        let shown = facing([])
+        // Picked on the CPU, and on the GPU.
+        for count in [8u64, LOD_GPU_MIN + 40] {
+            let grid = Vec.from_fn(count, { i =>
+                standing(ig.math.vec3((i % 8).to_f32() * 0.7 - 2.5, 0.5, (i / 8).to_f32() * -0.1), 1.0)
+            })
+            for casts in [true, false] {
+                let lods = Lods { levels: [Level { meshes: [mesh], until: 50.0 }], casts }
+                let set = r.meshes.statics.retain_lods(mut r.core, lods, grid)
+                shown.meshes = [.Retained(set)]
+                r.draw(shown.frame([]))
+                assert draws_of(r, "scene") > 0 && (draws_of(r, "shadows") > 0) == casts
+                r.meshes.statics.release(mut r.core, set)
+            }
+        }
+        close_small(move r)
+    }
+}
+
+/// Kept shadows draw, frame by frame, exactly what drawing every caster into every shadow map does, with static
+/// casters (boxes, a merged set, a set culled on the GPU) and moving ones (a model, a transient mesh), a lamp's shadow
+/// and a camera that stands, turns a little and walks off; held cascades about the same. What stands still is drawn
+/// into the cache once and not again.
+test "kept shadows draw what drawing everything draws" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let runs: Vec<Vec<Vec<u8>>> = []
+        let (refilled, lamps_drawn) = (0u64, 0u64)
+        for (shadow_cache, shadow_stagger) in [(false, false), (true, false), (true, true)] {
+            let r = shaded(64, 64, Settings { hero_shadows: 1, ..small_settings() }, .{ shadow_cache, shadow_stagger })?
+            let bark = cube_mesh(mut r, .Bark)
+            let stone = cube_mesh(mut r, .Plain)
+            let grid = Vec.from_fn(64, { i =>
+                standing(ig.math.vec3((i % 8).to_f32() * 0.7 - 2.5, 0.5, (i / 8).to_f32() * -0.7), 1.0)
+            })
+            let culled = r.meshes.statics.retain(mut r.core, bark, grid)
+            let rocks = [
+                standing(ig.math.vec3(-1.5, 0.5, 1.0), 1.0), standing(ig.math.vec3(1.6, 0.5, 0.5), 1.0)
+                standing(ig.math.vec3(0.3, 0.5, -3.0), 1.0)
+            ]
+            let merged = r.meshes.statics.retain(mut r.core, stone, rocks)
+            let shown = facing([floor_of(ig.math.vec3(0.0, -0.05, 0.0), ig.math.vec3(12.0, 0.05, 12.0))])
+            shown.models = [SceneModel { model: golden_figure(mut r)? }]
+            let light = PointLight {
+                position: ig.math.vec3(0.0, 2.5, -2.5), radius: 8.0, color: ig.math.vec3(1.0, 0.8, 0.5), intensity: 6.0
+            }
+            shown.lamps = [.{ light, shadow: true }]
+            let pictures: Vec<Vec<u8>> = []
+            for k in 0..14 {
+                let turn = if k >= 6 { (k - 6).to_f32() * 0.01 } else { 0.0 }
+                let walk = if k >= 10 { (k - 10).to_f32() * 0.8 } else { 0.0 }
+                shown.camera = Camera {
+                    eye: ig.math.vec3(walk, 2.0, 6.0), target: ig.math.vec3(walk + turn * 5.0, 0.5, 0.0), fov_y: 1.0
+                    near: 0.1, far: 60.0
+                }
+                // The figure and a cube of the frame's own move every other frame.
+                let x = (k / 2).to_f32() * 0.3 - 1.0
+                shown.models[0].transform = turned_at(x, 1.5)
+                shown.meshes = [.Retained(culled), .Retained(merged)]
+                shown.instances = [standing(ig.math.vec3(-x, 1.2, 0.0), 1.0)]
+                // (The cube leaves after a few frames, so what the lamp lights comes to stand still.)
+                if k < 4 { shown.meshes.push(.Transient { mesh: stone, first: 0, count: 1 }) }
+                pictures.push(r.pictured(shown)?)
+                if shadow_cache && !shadow_stagger {
+                    let stats = r.profiler.frame_stats()
+                    if pass_named(stats, "shadow cache").is_some() { refilled += 1 }
+                    if pass_named(stats, "hero shadows").is_some() { lamps_drawn += 1 }
+                }
+            }
+            close_small(move r)
+            runs.push(pictures)
+        }
+        for k in 0..14 {
+            if !same_picture(runs[0][k], runs[1][k]) { std.r#test.fail_msg("frame ${k} with the shadows kept") }
+            let off = mean_apart(runs[0][k], runs[2][k])
+            if off >= 0.05 { std.r#test.fail_msg("frame ${k} with the cascades held is ${off} off") }
+        }
+        // Once when the camera has stood for two frames, and again whenever it moved and stood again.
+        assert refilled >= 1 && refilled <= 8
+        // The lamp's tile once, and again only where the cube passed through it.
+        assert lamps_drawn >= 1 && lamps_drawn < 14
+    }
+}
+
+/// A lamp's tile is drawn anew while the pieces of what broke fly through its light, and once more when they are gone.
+test "what flies through a lamp's light casts its shadow where it is" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let runs: Vec<Vec<Vec<u8>>> = []
+        for shadow_cache in [false, true] {
+            let r = shaded(64, 64, Settings { hero_shadows: 1, ..small_settings() }, .{ shadow_cache })?
+            let mesh = r.overlays.shatter.upload(mut r.core, made_crate(), .Stone)
+            let shown = facing(two_boxes())
+            let light = PointLight {
+                position: ig.math.vec3(0.0, 2.6, 1.2), radius: 8.0, color: ig.math.vec3(1.0, 0.8, 0.5), intensity: 20.0
+            }
+            shown.lamps = [.{ light, shadow: true }]
+            let launch = Launch {
+                at: ig.math.vec3(-1.2, 0.1, 1.2), impact: ig.math.vec3(-1.6, 0.4, 1.2), speed: 3.0, reach: 1.0
+                floor: 0.1
+            }
+            let drawn: Vec<bool> = []
+            let pictures: Vec<Vec<u8>> = []
+            for k in 0..8 {
+                shown.vfx.shattered = []
+                if k >= 2 && k < 6 { shown.vfx.shattered = [.{ mesh, launch, age: k.to_f32() * 0.1 }] }
+                pictures.push(r.pictured(shown)?)
+                drawn.push(pass_named(r.profiler.frame_stats(), "hero shadows").is_some())
+            }
+            // Kept while nothing moves in it: once drawn, and once what flew there is gone.
+            for k in 0..8 { assert drawn[k] == (!shadow_cache || (k != 1 && k != 7)) }
+            close_small(move r)
+            runs.push(pictures)
+        }
+        for k in 0..8 {
+            if !same_picture(runs[0][k], runs[1][k]) { std.r#test.fail_msg("frame ${k} with the lamp's shadow kept") }
+        }
+    }
+}
+
+/// Four rows of five things standing `apart` metres from each other, the first at `from`.
+priv fn five_abreast(apart: f32, from: f32) -> Vec<MeshInstance> {
+    Vec.from_fn(20, { i =>
+        standing(ig.math.vec3((i % 5).to_f32() * apart - 2.0 * apart, 0.5, from - (i / 5).to_f32() * apart), 1.0)
+    })
+}
+
+/// In the wind, what sways moves only in the cascades near the camera: one whose slice begins past `SWAY_SHADOWS` draws
+/// it as it stands, so a camera standing in a windy wood draws its far trees' shadows once.
+test "far trees' shadows are drawn once in the wind, near ones every frame" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = shaded(64, 64, small_settings(), .{ shadow_stagger: false })?
+        let block = cube_of(ig.math.vec3(0.4, 0.5, 0.3))
+        let vertices = [MeshVertex { sway: 1.0, ..v } for v in block.vertices]
+        let plant = r.meshes.statics.upload(mut r.core, vertices, block.indices, .Bark)
+        let far = r.meshes.statics.retain(mut r.core, plant, five_abreast(3.0, -70.0))
+        let near = r.meshes.statics.retain(mut r.core, plant, five_abreast(0.8, -3.0))
+        let shown = facing([floor_of(ig.math.vec3(0.0, -0.05, -40.0), ig.math.vec3(40.0, 0.05, 60.0))])
+        shown.camera = Camera {
+            eye: ig.math.vec3(0.0, 2.0, 4.0), target: ig.math.vec3(0.0, 1.0, -10.0), fov_y: 1.0, near: 0.1, far: 300.0
+        }
+        shown.look.wind = ig.math.vec2(3.0, 1.0)
+        for sets in [[MeshBatch.Retained(far)][..], [MeshBatch.Retained(far), .Retained(near)][..]] {
+            shown.meshes = sets.to_vec()
+            for k in 0..5 {
+                shown.look.time = k.to_f32() * 0.1
+                r.draw(shown.frame([]))
+                let drawn = triangles_of(r, "shadows")
+                // The far ones once more, into the cache. (A tile restored from it counts one triangle; a plant is
+                // twelve.)
+                assert (triangles_of(r, "shadow cache") > 0) == (k == 1)
+                if sets.len() == 1 && k >= 1 { assert drawn < 12 } else { assert drawn > 12 }
+            }
+            let rigid = r.light.shadows.rigid
+            assert rigid != 0 && rigid & 0b10 == 0
+        }
+        close_small(move r)
+    }
+}
+
+/// A cascade drawn for one frame is cut down to what that frame looks up of it: the picture is what drawing the whole
+/// of every cascade gives, byte for byte, with a camera that turns and walks, casters beside, before and behind the
+/// picture, and what is lit at a point off the picture along its edges (puffs of either kind, an impostor).
+test "cascades cut down to what is looked up draw the same picture" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let runs: Vec<Vec<Vec<u8>>> = []
+        let triangles = [0u64, 0]
+        for whole in [true, false] {
+            let r = shaded(160, 96, Settings { shadow_resolution: 256, ..small_settings() }, .{})?
+            r.light.shadows.whole = whole
+            let stone = cube_mesh(mut r, .Stone)
+            // Each a set of its own, so what each cascade leaves out shows in what it draws.
+            let pillars: Vec<MeshBatch> = []
+            for i in 0..100 {
+                let at = ig.math.vec3((i % 10).to_f32() * 5.0 - 22.0, 1.0, (i / 10).to_f32() * 5.0 - 24.0)
+                let pillar = MeshInstance { y: ig.math.vec3(0.0, 2.5, 0.0), ..standing(at, 1.0) }
+                pillars.push(.Retained(r.meshes.statics.retain(mut r.core, stone, [pillar])))
+            }
+            let impostor = r.bake_impostor([stone]) ?? stone
+            assert impostor != stone
+            let shown = facing([floor_of(ig.math.vec3(0.0, -0.05, 0.0), ig.math.vec3(60.0, 0.05, 60.0))])
+            shown.lighting.shadow_distance = 60.0
+            shown.lighting.sun.direction = ig.math.vec3(0.5, 0.35, 0.3)
+            shown.models = [SceneModel { model: golden_figure(mut r)? }]
+            let pictures: Vec<Vec<u8>> = []
+            for k in 0..8 {
+                walk_among(mut shown, k)
+                shown.meshes = pillars.clone()
+                // (An impostor of no known distance asks for whole cascades: only on some frames.)
+                if k % 4 == 3 { shown.meshes.push(.Transient { mesh: impostor, first: 0, count: 1 }) }
+                pictures.push(r.pictured(shown)?)
+                triangles[if whole { 1 } else { 0 }] += triangles_of(r, "shadows")
+            }
+            close_small(move r)
+            runs.push(pictures)
+        }
+        for k in 0..8 {
+            if !same_picture(runs[0][k], runs[1][k]) { std.r#test.fail_msg("frame ${k} with its cascades cut down") }
+        }
+        // (The far cascades are held, and drawn whole.)
+        if triangles[0] * 20 >= triangles[1] * 19 {
+            std.r#test.fail_msg("${triangles[0]} triangles cast cut down, ${triangles[1]} whole")
+        }
+    }
+}
+
+/// Frame `k` of a walk that turns: a figure ahead, and at the picture's edges, near and far, puffs whose middles lie
+/// off it, and where an impostor would stand.
+priv fn walk_among(mut shown: SceneFrame, k: u64) {
+    let walk = k.to_f32() * 0.9
+    let (across, back) = (k.to_f32() * 0.35).sin_cos()
+    let eye = ig.math.vec3(walk - 3.0, 1.7, 4.0 - walk)
+    let forward = ig.math.vec3(across, -0.12, -back)
+    let right = ig.math.vec3(back, 0.0, across)
+    shown.camera = Camera { eye, target: eye.add(forward), fov_y: 0.9, near: 0.1, far: 90.0 }
+    // Half the picture's width a metre ahead.
+    let edge = ig.math.sin(0.45) / ig.math.cos(0.45) * 160.0 / 96.0
+    let grey = ig.math.Vec3.splat(0.6)
+    let near = eye.add_scaled(forward, 3.0).add_scaled(right, edge * 3.0 + 0.3)
+    let far = eye.add_scaled(forward, 14.0).add_scaled(right, -edge * 14.0 - 0.8)
+    shown.particles = [Particle.new(near, 0.8, grey, 0.8, .Puff), Particle.new(far, 1.6, grey, 0.8, .Puff)]
+    let between = eye.add_scaled(forward, 8.0).add_scaled(right, edge * 8.0 + 0.5)
+    shown.sprites = [.{ position: between, size: 1.2, color: grey, sprite: .Smoke }]
+    let card = eye.add_scaled(forward, 20.0).add_scaled(right, edge * 20.0)
+    shown.instances = [standing(ig.math.vec3(card.x, 1.0, card.z), 1.0)]
+    let stands = eye.add_scaled(forward, 6.0).add_scaled(right, -3.0)
+    shown.models[0].transform = turned_at(stands.x, stands.z)
+}

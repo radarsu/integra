@@ -1,0 +1,499 @@
+/// A figure bent off its pose by what strikes it, its feet staying where they stand.
+///
+/// Whatever moves a struck body (springs, [[Whip]]; authored poses, [[Accents]]) comes to the same
+/// thing: how far each part of it is turned from where its animation has it, and how far the whole is
+/// carried off its place ([[Bend]]). This lays that over any finished pose, of any skeleton: [[Parts]]
+/// names the bones that turn (a turned bone carries those below it), and the legs, which are solved
+/// again so each planted foot stays where it stands while the body is thrown about over it, the knees
+/// taking up what they must. Carried further than a stride, a foot **steps** ([[Feet]]): it is picked
+/// up and put down under the body again, one foot at a time (half of them, on four legs), so a body
+/// knocked back catches itself and walks back to its place instead of sliding there.
+///
+/// **Model space** is the skeleton's: +Y up, the figure facing +Z. Every turn is a rotation vector
+/// in it (axis × angle, radians), about the bone's own joint; a turn of a part is its whole turn
+/// from its animated one, not from its parent's. Lengths in a [[PartsSpec]] and a [[StepSpec]] are
+/// metres of a body whose `scale` joint stands at its `height`.
+///
+/// Per figure and frame: [[Feet.update]] with where the body is carried, then [[Parts.lay]].
+/// Nothing allocates once a figure's buffers ([[Bent]]) are as long as its skeleton.
+namespace ig.model.anim
+
+/// The most legs a figure stands on.
+pub const MOST_LEGS: u64 = 6
+/// Of a leg's length, how far it may reach before the body comes down to it.
+priv const LEG_REACH: f32 = 0.985
+/// Seconds a foot takes to become planted, or free, as the pose puts it down or lifts it.
+priv const PLANT_SECONDS: f32 = 0.05
+
+/// Which bones of a skeleton turn when it is struck, and which it stands on, as data.
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PartsSpec {
+    /// Its lengths are for a body whose `joint` is `height` high at rest (none: as written).
+    pub scale: Option<ScaleSpec> = .None
+    /// Its parts by bone name (one ending in `?`: only if the skeleton has it; a `.l` one stands
+    /// for its `.r` too unless that is named).
+    pub bones: Named<PartSpec> = Named { names: [], items: [] }
+    /// Its legs, each from the hip's bone to the foot's (three bones, or four with a hock), a `.l`
+    /// one standing for its `.r` too.
+    pub legs: Vec<Vec<str>> = []
+}
+
+/// One part.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PartSpec {
+    /// How fast its muscles bring it back: swings a second.
+    pub frequency: f32 = 3.0
+    /// How much of its swing is damped (1: none past where it rests).
+    pub damping: f32 = 0.45
+    /// How far it turns from what it hangs from, degrees.
+    pub reach: f32 = 40.0
+    /// How much of a blow it takes (1: all of its share).
+    pub weight: f32 = 1.0
+    /// How heavy it is against its neighbours: a heavy part swings a light one, not the other way.
+    pub mass: f32 = 1.0
+    /// How much of its weight it leaves behind as its joint is jerked, against the whip's own
+    /// `lash`: less for each of a long chain (a tail, a serpent), where every link adds to the next.
+    pub lash: f32 = 1.0
+    /// A hinge (an elbow). It hardly turns any other way.
+    pub hinge: Option<HingeSpec> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HingeSpec {
+    /// The way it folds, at rest (model space).
+    pub toward: ig.math.Vec3
+    /// How far, degrees least and most.
+    pub range: ig.math.Vec2
+}
+
+/// A part bound to a skeleton.
+pub struct Part {
+    pub name: str
+    pub bone: u64
+    /// The part it hangs from (none: the root's).
+    pub parent: Option<u64>
+    /// Its middle from its joint at rest, and its end.
+    pub middle: ig.math.Vec3
+    pub end: ig.math.Vec3
+    pub spec: PartSpec
+    pub hinge: Option<PartHinge>
+    /// The leg it is one of the bones of.
+    pub leg: Option<u64>
+}
+
+/// The axis a hinge folds about and a direction across it (at rest), its range in radians.
+@derive(Copy, Eq, Show)
+pub struct PartHinge { pub axis: ig.math.Vec3, pub across: ig.math.Vec3, pub least: f32, pub most: f32 }
+
+/// A leg bound: its bones from the hip to the foot, and its lengths.
+@derive(Copy, Eq, Show)
+pub struct Leg {
+    pub bones: [u64; 4]
+    /// Three bones, or four.
+    pub count: u64
+    pub length: f32
+    /// What hangs from its end (toes, a hand's knuckles): how near the ground it is is theirs to say.
+    pub digits: u64
+}
+
+@inline priv fn Leg.foot(l: Leg) -> u64 { l.bones[l.count - 1] }
+
+/// A [[PartsSpec]] bound to a skeleton.
+pub struct Parts {
+    pub parts: Vec<Part>
+    pub legs: Vec<Leg>
+    /// Its lengths as written, times this, are this body's.
+    pub scale: f32
+    parents: Vec<Option<u64>>
+    rest: Vec<ig.math.Vec3>
+    /// Per bone, its part.
+    part_of: Vec<Option<u64>>
+}
+
+/// How far a figure is off its pose: each part's turn (in the order of its [[Parts]]) and how far its
+/// root is carried (model space).
+@derive(Eq, Show, Default)
+pub struct Bend {
+    pub turns: Vec<ig.math.Vec3> = []
+    pub shift: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+pub fn Bend.straight(parts: u64) -> Bend { Bend { turns: Vec.filled(parts, ig.math.Vec3.ZERO) } }
+
+/// Nothing off its pose.
+pub fn Bend.clear(mut b: Bend) {
+    for i in 0..b.turns.len() { b.turns[i] = ig.math.Vec3.ZERO }
+    b.shift = ig.math.Vec3.ZERO
+}
+
+/// A figure's buffers for [[Parts.lay]]: every joint as its animation has it, and as bent (model space).
+@derive(Default)
+pub struct Bent {
+    pub animated: Vec<ig.model.Rigid> = []
+    pub joints: Vec<ig.model.Rigid> = []
+}
+
+/// How its feet follow a body thrown off its place.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StepSpec {
+    /// How far the body goes from over a foot before that foot steps, and how far once the body is
+    /// still again (metres).
+    pub stride: f32 = 0.17
+    pub settle: f32 = 0.035
+    /// Seconds a step takes, how high it is lifted (metres), and how far ahead of the body it is put
+    /// (seconds of its speed).
+    pub seconds: f32 = 0.15
+    pub lift: f32 = 0.09
+    pub lead: f32 = 0.06
+    /// Higher than this over its lowest foot (metres), a foot is in the air: it stands on nothing.
+    pub raised: f32 = 0.14
+}
+
+@derive(Copy, Eq, Show, Default)
+priv struct Foot {
+    /// Where it stands from where its animation puts it (across the ground), and how high a step has
+    /// it.
+    off: ig.math.Vec3 = ig.math.Vec3.ZERO
+    lift: f32 = 0.0
+    /// The step it is taking (none: standing).
+    step: Option<FootStep> = .None
+    /// How planted it is (0: in the air).
+    planted: f32 = 0.0
+}
+
+/// From where, to where, how far through (0..1).
+@derive(Copy, Eq, Show)
+priv struct FootStep { from: ig.math.Vec3, to: ig.math.Vec3, through: f32 }
+
+/// A figure's feet.
+@derive(Copy, Eq, Show, Default)
+pub struct Feet {
+    feet: [Foot; 6] = [Foot {}; 6]
+    /// The foot that stepped last: the next is another.
+    last: Option<u64> = .None
+    /// The leg whose step came down last: whoever hears it takes it.
+    pub landed: Option<u64> = .None
+}
+
+/// Every foot back where its animation has it.
+pub fn Feet.is_settled(f: Feet) -> bool { std.slice.all(f.feet, { foot => foot.step is .None && foot.off.length() < 1e-3 }) }
+
+/// Where leg `leg`'s foot stands from where its animation has it, its step's lift in it (model
+/// space).
+pub fn Feet.off(f: Feet, leg: u64) -> ig.math.Vec3 { f.feet[leg].off.add(v3(0.0, f.feet[leg].lift, 0.0)) }
+
+/// How planted leg `leg` is (0..1).
+pub fn Feet.planted(f: Feet, leg: u64) -> f32 { f.feet[leg].planted }
+
+/// Where a figure's body is this frame.
+@derive(Copy, Eq, Show, Default)
+pub struct Carried {
+    /// Off its place (model space), and how fast it moves.
+    pub shift: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// It stands on the ground (not: its feet go with it).
+    pub is_standing: bool = true
+}
+
+/// `dt` seconds on, the body carried off its place over `parts`' legs as `animated` has them.
+pub fn Feet.update(mut f: Feet, dt: f32, body: Carried, parts: Parts, animated: [ig.model.Rigid], spec: StepSpec) {
+    let s = parts.scale
+    let shift = body.shift.horizontal()
+    let velocity = body.velocity.horizontal()
+    let lowest = std.f32.MAX
+    for l in parts.legs { lowest = lowest.min(l.height(animated)) }
+    let stepping: u64 = 0
+    for i in 0..parts.legs.len() {
+        let is_down = body.is_standing && parts.legs[i].height(animated) - lowest < spec.raised * s
+        let foot = f.feet[i]
+        foot.planted = (foot.planted + (if is_down { dt } else { -dt }) / PLANT_SECONDS).clamp(0.0, 1.0)
+        if foot.step is .Some(step) {
+            let t = step.through + dt / spec.seconds.max(1e-3)
+            foot.off = step.from.lerp(step.to, ig.math.smoothstep(0.0, 1.0, t))
+            if t >= 1.0 {
+                foot.step = .None
+                foot.lift = 0.0
+                f.landed = .Some(i)
+            } else {
+                foot.step = .Some(FootStep { through: t, ..step })
+                foot.lift = ig.math.sin(std.f32.PI * t.clamp(0.0, 1.0)) * spec.lift * s
+                stepping += 1
+            }
+        } else if foot.planted < 0.5 {
+            // In the air: carried with the body.
+            foot.off = foot.off.lerp(shift, ig.math.approach(dt, 0.04))
+        } else if shift.length() < 0.01 * s && foot.off.length() <= spec.settle * s {
+            // Too near its place to step to it: it eases the last of the way.
+            foot.off = foot.off.scale(ig.math.exp(-dt / 0.08))
+        }
+        f.feet[i] = foot
+    }
+    // The foot the body has gone furthest from steps, another than the last if one is as due.
+    let due = (if velocity.length() < 0.25 * s { spec.settle } else { spec.stride }) * s
+    let most = std.num.max(parts.legs.len() / 2, 1)
+    while stepping < most {
+        let furthest: f32 = 0.0
+        let next: Option<u64> = .None
+        for i in 0..parts.legs.len() {
+            let foot = f.feet[i]
+            let gone = shift.sub(foot.off).length()
+            if foot.step is .Some(_) || foot.planted < 0.5 || gone < due { continue }
+            let far = gone * (if f.last == .Some(i) { 0.5 } else { 1.0 })
+            if far > 0.0 && far >= furthest {
+                furthest = far
+                next = .Some(i)
+            }
+        }
+        let .Some(i) = next else { break }
+        f.feet[i].step = .Some(FootStep { from: f.feet[i].off, to: shift.add(velocity.scale(spec.lead)), through: 0.0 })
+        f.last = next
+        stepping += 1
+    }
+}
+
+/// How high its foot is, or what hangs from it.
+priv fn Leg.height(l: Leg, animated: [ig.model.Rigid]) -> f32 {
+    animated[l.foot()].translation.y.min(animated[l.digits].translation.y)
+}
+
+/// The bone called `name` (one ending in `?`: only if there is one); one that must be there and is not
+/// is put among the `missing`.
+priv fn find_or_miss(skeleton: ig.model.Skeleton, name: str, mut missing: Vec<str>) -> Option<u64> {
+    let bare = name.strip_suffix("?") ?? name.clone()
+    let found = skeleton.find(bare)
+    if found is .None && bare.len() == name.len() { missing.push(move bare) }
+    found
+}
+
+/// How many times as large as its spec's lengths a body is.
+priv fn scale_of(spec: Option<ScaleSpec>, skeleton: ig.model.Skeleton) -> f32 fails { Error } {
+    let .Some(s) = spec else { return 1.0 }
+    let .Some(joint) = skeleton.find(s.joint) else { fail Error { why: "the skeleton has no ${s.joint}" } }
+    (skeleton.bones[joint].at.y / s.height).max(0.05)
+}
+
+/// What each bone's part is as `spec` has it: a `.l` one mirrored to its `.r`.
+priv fn PartsSpec.by_bone(spec: PartsSpec, skeleton: ig.model.Skeleton, mut missing: Vec<str>) -> Vec<Option<PartSpec>> {
+    let out: Vec<Option<PartSpec>> = Vec.filled(skeleton.bones.len(), .None)
+    for i in 0..spec.bones.len() {
+        let part = spec.bones.items[i]
+        let name = spec.bones.names[i]
+        if find_or_miss(skeleton, name, mut missing) is .Some(b) { out[b] = .Some(part) }
+        let bare = name.strip_suffix("?") ?? name.clone()
+        if !bare.ends_with(".l") { continue }
+        let .Some(right) = other_side(bare) else { continue }
+        if spec.bones.find(right) is .Some(_) || spec.bones.find("$right?") is .Some(_) { continue }
+        let .Some(r) = skeleton.find(right) else { continue }
+        if part.hinge is .Some(h) { part.hinge = .Some(HingeSpec { toward: h.toward.mirror_x(), ..h }) }
+        out[r] = .Some(part)
+    }
+    out
+}
+
+/// The leg of the bones `names`.
+priv fn Leg.of(names: [str], skeleton: ig.model.Skeleton, mut missing: Vec<str>) -> Leg fails { Error } {
+    let count = names.len()
+    if count < 3 || count > 4 {
+        fail Error { why: "a leg of $count bones: ${std.text.join(names.to_vec(), ", ")} (three, or four with a hock)" }
+    }
+    let bones: [u64; 4] = [0; 4]
+    let length: f32 = 0.0
+    for k in 0..count {
+        match skeleton.find(names[k]) { .Some(b) => bones[k] = b, .None => missing.push(names[k].clone()) }
+        if k > 0 { length += skeleton.bones[bones[k]].at.sub(skeleton.bones[bones[k - 1]].at).length() }
+    }
+    let end = bones[count - 1]
+    Leg { bones, count, length, digits: skeleton.bones.find_index({ b => b.parent == .Some(end) }) ?? end }
+}
+
+/// `spec` bound to `skeleton`: an error names every bone it declares and the skeleton lacks.
+pub fn Parts.bind(spec: PartsSpec, skeleton: ig.model.Skeleton) -> Parts fails { Error } {
+    for b in 0..skeleton.bones.len() {
+        if skeleton.bones[b].parent is .Some(p) && p >= b { fail Error { why: "the skeleton lists a bone before its parent" } }
+    }
+    let scale = scale_of(spec.scale, skeleton)?
+    let missing: Vec<str> = []
+    let specs = spec.by_bone(skeleton, mut missing)
+    let legs: Vec<Leg> = []
+    for leg in spec.legs {
+        legs.push(Leg.of(leg, skeleton, mut missing)?)
+        if leg.any({ b => b.ends_with(".l") }) {
+            let right = Vec.from_fn(leg.len(), { k => leg[k].replace(".l", ".r") })
+            legs.push(Leg.of(right, skeleton, mut missing)?)
+        }
+    }
+    if missing.len() > 0 { fail Error { why: "the skeleton has no ${std.text.join(missing, ", ")}" } }
+    if legs.len() > MOST_LEGS { fail Error { why: "${legs.len()} legs, more than $MOST_LEGS" } }
+    let out = Parts {
+        parts: [], legs: move legs, scale, parents: [b.parent for b in skeleton.bones], rest: [b.at for b in skeleton.bones],
+        part_of: Vec.filled(skeleton.bones.len(), .None),
+    }
+    for b in 0..specs.len() { if specs[b] is .Some(part) { out.add_part(b, part, specs, skeleton.bones[b].name)? } }
+    out
+}
+
+/// Bone `b`'s end from its joint, at rest: the first joint below it that is a part's, else its first
+/// child's, else along from its parent's.
+priv fn Parts.end_of(p: Parts, b: u64, specs: [Option<PartSpec>]) -> ig.math.Vec3 {
+    let child: Option<u64> = .None
+    for c in b + 1..p.parents.len() {
+        if p.parents[c] != .Some(b) { continue }
+        let is_part = specs[c] is .Some(_)
+        if is_part || child is .None { child = .Some(c) }
+        if is_part { break }
+    }
+    if child is .Some(c) {
+        let end = p.rest[c].sub(p.rest[b])
+        if end.length() > 0.02 { return end }
+    }
+    let along = match p.parents[b] {
+        .Some(up) => p.rest[b].sub(p.rest[up]).normalize_or(ig.math.Vec3.UP),
+        .None => ig.math.Vec3.UP,
+    }
+    along.scale(0.18 * p.scale)
+}
+
+priv fn Parts.add_part(mut p: Parts, b: u64, spec: PartSpec, specs: [Option<PartSpec>], name: str) fails { Error } {
+    let up = p.parents[b]
+    while up is .Some(u) && p.part_of[u] is .None { up = p.parents[u] }
+    let parent: Option<u64> = match up { .Some(u) => p.part_of[u], .None => .None }
+    let end = p.end_of(b, specs)
+    let hinge: Option<PartHinge> = .None
+    if spec.hinge is .Some(h) {
+        let along = end.normalize_or(ig.math.Vec3.UP)
+        let axis = along.cross(h.toward)
+        if axis.length() < 1e-3 { fail Error { why: "$name: it cannot fold towards ${h.toward}, along itself" } }
+        axis = axis.normalize_or(axis)
+        let across = along.sub(axis.scale(along.dot(axis))).normalize_or(along)
+        hinge = .Some(PartHinge { axis, across, least: radians(h.range.x), most: radians(h.range.y) })
+    }
+    p.part_of[b] = .Some(p.parts.len())
+    let leg = p.legs.find_index({ l => std.slice.any(l.bones[0..l.count], { k => k == b }) })
+    p.parts.push(Part { name: name.clone(), bone: b, parent, middle: end.scale(0.5), end, spec, hinge, leg })
+}
+
+pub fn Parts.find(p: Parts, name: str) -> Option<u64> { p.parts.find_index({ part => part.name == name }) }
+
+/// Every joint of `pose` (model space) into `joints`.
+pub fn Parts.joints(p: Parts, pose: ig.model.Pose, mut joints: Vec<ig.model.Rigid>) {
+    joints.clear()
+    for i in 0..p.parents.len() {
+        let rotation = if i < pose.rotations.len() { pose.rotations[i] } else { ig.model.Quat.IDENTITY }
+        joints.push(match p.parents[i] {
+            .Some(up) => joints[up].then(ig.model.Rigid { rotation, translation: p.rest[i].sub(p.rest[up]) }),
+            .None => ig.model.Rigid { rotation, translation: p.rest[i].add(pose.root_offset) },
+        })
+    }
+}
+
+/// Lay `bend` over `pose`: each part turned, the whole carried, and each planted leg solved
+/// again so its foot stands where `feet` have it. `bent.animated` must hold the pose's joints
+/// ([[Parts.joints]]); its `joints` are left holding what was posed.
+pub fn Parts.lay(p: Parts, bend: Bend, feet: Feet, mut pose: ig.model.Pose, mut bent: Bent) {
+    bent.joints.clear()
+    for i in 0..p.parents.len() {
+        let turned: Option<ig.model.Quat> = .None
+        if p.part_of[i] is .Some(k) {
+            // A planted leg's bones keep the way their animation has them until solved.
+            let own = match p.parts[k].leg { .Some(l) => 1.0 - feet.feet[l].planted, .None => 1.0 }
+            turned = .Some(ig.model.Quat.from_scaled_axis(bend.turns[k].scale(own)).mul(bent.animated[i].rotation).normalize())
+        }
+        let local = pose.rotations[i]
+        bent.joints.push(match p.parents[i] {
+            .Some(up) => {
+                let above = bent.joints[up]
+                let rotation = match turned { .Some(q) => q, .None => above.rotation.mul(local).normalize() }
+                ig.model.Rigid { rotation, translation: above.apply(p.rest[i].sub(p.rest[up])) }
+            }
+            .None => ig.model.Rigid { rotation: turned ?? local, translation: p.rest[i].add(pose.root_offset).add(bend.shift) },
+        })
+    }
+    let drop = p.drop_to(feet, bent)
+    if drop > 0.0 { for i in 0..bent.joints.len() { bent.joints[i].translation.y -= drop } }
+    for i in 0..p.legs.len() { if feet.feet[i].planted > 0.0 { p.legs[i].stand(feet.feet[i], mut bent) } }
+    // The pose they come to.
+    for i in 0..p.parents.len() {
+        let joint = bent.joints[i]
+        match p.parents[i] {
+            .Some(up) => pose.rotations[i] = bent.joints[up].rotation.conjugate().mul(joint.rotation).normalize(),
+            .None => {
+                pose.rotations[i] = joint.rotation
+                pose.root_offset = joint.translation.sub(p.rest[i])
+            }
+        }
+    }
+    // Whole again from the pose (a leg's solving moved what hangs from it).
+    p.joints(pose, mut bent.joints)
+}
+
+/// How far the body comes down to the feet it has gone too far from for their legs to reach.
+priv fn Parts.drop_to(p: Parts, feet: Feet, bent: Bent) -> f32 {
+    let drop: f32 = 0.0
+    for i in 0..p.legs.len() {
+        let l = p.legs[i]
+        let foot = feet.feet[i]
+        if foot.planted <= 0.0 { continue }
+        let end = bent.animated[l.foot()].translation
+        let to = end.add(foot.off).sub(bent.joints[l.bones[0]].translation)
+        // Never shorter than its animation stretched it.
+        let most = (l.length * LEG_REACH).max(end.sub(bent.animated[l.bones[0]].translation).length())
+        let across = (to.x * to.x + to.z * to.z).min(most * most * 0.98)
+        drop = drop.max((-to.y - (most * most - across).sqrt()).max(0.0) * foot.planted)
+    }
+    drop.min(0.16 * p.scale)
+}
+
+/// The leg solved so its foot stands where `foot` has it.
+priv fn Leg.stand(l: Leg, foot: Foot, mut bent: Bent) {
+    // As the animation bends it, from where its hip is now.
+    let root = bent.joints[l.bones[0]].translation
+    let from = bent.animated[l.bones[0]].translation
+    for k in 0..l.count {
+        let was = bent.animated[l.bones[k]]
+        bent.joints[l.bones[k]] = ig.model.Rigid { rotation: was.rotation, translation: was.translation.sub(from).add(root) }
+    }
+    let end = l.foot()
+    let place = bent.animated[end].translation.add(foot.off).add(v3(0.0, foot.lift, 0.0))
+    l.reach(bent.joints[end].translation.lerp(place, foot.planted), mut bent.joints)
+}
+
+/// Keep the feet of `pose` from going under where its animation (`bent.animated`) stands them: a
+/// leg whose foot does is bent again (a ragdoll's, its hips come down on it).
+pub fn Parts.over_ground(p: Parts, mut pose: ig.model.Pose, mut bent: Bent) {
+    p.joints(pose, mut bent.joints)
+    let is_bent = false
+    for l in p.legs {
+        let at = bent.joints[l.foot()].translation
+        let least = bent.animated[l.foot()].translation.y - 0.005 * p.scale
+        if at.y >= least { continue }
+        l.reach(v3(at.x, least, at.z), mut bent.joints)
+        for k in 0..l.count {
+            let b = l.bones[k]
+            let above = match p.parents[b] { .Some(up) => bent.joints[up].rotation, .None => ig.model.Quat.IDENTITY }
+            pose.rotations[b] = above.conjugate().mul(bent.joints[b].rotation).normalize()
+        }
+        is_bent = true
+    }
+    if is_bent { p.joints(pose, mut bent.joints) }
+}
+
+/// The leg among `joints` (model space) bent so its foot is at `target`, its foot (and a hock above it)
+/// turned as they are.
+priv fn Leg.reach(l: Leg, target: ig.math.Vec3, mut joints: [ig.model.Rigid]) {
+    let a = joints[l.bones[0]]
+    let b = joints[l.bones[1]]
+    let c = joints[l.bones[2]]
+    let below = joints[l.foot()].translation.sub(c.translation)
+    let pole = b.translation.sub(a.translation.add(c.translation).scale(0.5))
+    let (upper, lower) = two_bone(a.translation, b.translation, c.translation, target.sub(below), pole)
+    let knee = a.translation.add(upper.rotate(b.translation.sub(a.translation)))
+    let ankle = knee.add(lower.rotate(c.translation.sub(b.translation)))
+    joints[l.bones[0]].rotation = upper.mul(a.rotation).normalize()
+    joints[l.bones[1]] = ig.model.Rigid { rotation: lower.mul(b.rotation).normalize(), translation: knee }
+    joints[l.bones[2]].translation = ankle
+    if l.count == 4 { joints[l.bones[3]].translation = ankle.add(below) }
+}

@@ -1,0 +1,320 @@
+/// Props scattered over the land: trees, rocks, bushes, whatever a recipe's layers name.
+///
+/// Each layer lays a grid of candidate cells `spacing` wide over the map; each cell offers one jittered spot, kept with
+/// probability `density · cell area · clumping` if its zone, slope and distance to water allow, and if it keeps its
+/// distance from what was already placed (this layer by `spacing`, earlier layers by both radii plus `clearance`). Every
+/// cell draws from its own seeded stream, so reserving a clearing or retuning one layer leaves everything else where it
+/// was.
+///
+/// A layer may also ask to be grown where nature would put it rather than wherever its zones allow, each option
+/// multiplying the cell's chance (read from the habitat, built once per land for what the layers ask, `habitat.blood`):
+///
+/// - **`fall`**: rocks come from somewhere: where blocks shed off steep ground above came to rest (talus under cliffs,
+///   the most at the foot, fewer out to the runout) and along stream beds, `stray` of the density anywhere else; `sort`
+///   grows the blocks that ran farthest the largest.
+/// - **`niche`**: bands of moisture, slope, height in the land's range, height above the floor, distance to the shore and
+///   water drained (pines up the dry ridges, maples in the moist hollows, reeds only in the wet, palms only near water,
+///   acacias along the washes).
+/// - **`groves`**: stands round parents on a jittered grid, glades between them and `open` of the density for lone trees;
+///   layers of one `group` share their stands.
+/// - **`edge`**: thicker along the edges of earlier tall layers, kept from under their crowns.
+/// - **`settled`**: metres kept off whatever a settlement built (the grid [[Land.scatter_avoiding]] is given): no wild
+///   rocks in the yards.
+namespace ig.terrain
+
+/// A whole map: the land and its props.
+@derive(Eq, Show)
+pub struct Terrain { pub land: Land, pub props: Props }
+
+/// Every stage, with nothing kept clear.
+pub fn Terrain.generate(recipe: Recipe, seed: u64) -> Terrain {
+    let land = Land.shape(recipe, seed)
+    let props = land.scatter([])
+    Terrain { land, props }
+}
+
+/// [[Land.fingerprint]] with the props: as slow, and taken once in the same way.
+pub fn Terrain.fingerprint(t: Terrain) -> u64 {
+    let h = ig.math.Fnv64 {}
+    h.write_u64(t.land.fingerprint())
+    for p in t.props.items {
+        h.write_u16(p.layer)
+        for v in [p.x, p.y, p.z, p.scale, p.yaw] { h.write_f32(v) }
+    }
+    h.hash
+}
+
+/// Scatter the recipe's props, keeping `keep_clear` free.
+pub fn Land.scatter(land: Land, keep_clear: [Clearing]) -> Props { land.scatter_over(keep_clear, .None) }
+
+/// [[Land.scatter]], also keeping every sample `blocked` marks (a grid on the land's frame, such as what a settlement
+/// built over) out of every prop's footprint (and a layer's `settled` metres beyond it). Props elsewhere stand exactly
+/// where [[Land.scatter]] puts them.
+pub fn Land.scatter_avoiding(land: Land, keep_clear: [Clearing], blocked: Grid<bool>) -> Props {
+    land.scatter_over(keep_clear, .Some(blocked.clone()))
+}
+
+/// What every layer is scattered over.
+priv struct Field {
+    seed: u64
+    habitat: Habitat
+    zones: ZoneBlocks
+    blocked: Option<Grid<bool>>
+}
+
+priv fn Land.scatter_over(land: Land, keep_clear: [Clearing], move blocked: Option<Grid<bool>>) -> Props {
+    let layers = land.recipe.scatter.map({ l => PropLayer {
+        name: l.name.clone(), model: l.model.clone(), radius: l.radius, height: l.height, solid: l.solid,
+        canopy: l.canopy, variants: l.variants, detail: l.detail, shadows: l.shadows,
+    } })
+    let props = Props.over(land.ground.frame, layers)
+    let field = Field {
+        seed: derive(land.seed, salt("scatter")), habitat: Habitat.of(land, blocked), zones: ZoneBlocks.of(land.zones),
+        blocked,
+    }
+    for l in 0..land.recipe.scatter.len() { land.scatter_layer(l, field, keep_clear, mut props) }
+    props
+}
+
+/// Scatter layer `layer_index` over what the earlier ones put down.
+priv fn Land.scatter_layer(land: Land, layer_index: u64, field: Field, keep_clear: [Clearing], mut props: Props) {
+    let layer = land.recipe.scatter[layer_index]
+    let habitat = field.habitat
+    let seed = derive(field.seed, salt(layer.name))
+    let density = land.recipe.zones.rules.map({ z => layer.density.lookup(z.name) ?? 0.0 })
+    if !density.any({ d => d > 0.0 }) { return }
+    let frame = land.ground.frame
+    let from = frame.origin
+    let far = frame.far()
+    let clump = Fractal.fbm(derive(seed, salt("clumping")).to_u32(), 3)
+    let stands: Option<Stands> = if layer.groves is .Some(g) {
+        .Some(Stands.of(g, field.seed, layer.name, from, far))
+    } else {
+        .None
+    }
+    let trunks: Option<Trunks> = if layer.edge is .Some(e) { .Some(Trunks.of(props, land, e.tall)) } else { .None }
+    // The most the multipliers after the zone's density may raise it by (the others only lower it): a cell whose roll
+    // misses this bound is passed over without asking them.
+    let most = (if layer.clumping is .Some(c) { 1.0 + c.amount } else { 1.0 })
+        * (if layer.edge is .Some(e) { 1.0 + (e.boost - 1.0) } else { 1.0 })
+    let cell = layer.spacing
+    let cols = ((far.x - from.x) / cell).ceil().to_u64()
+    let rows = ((far.y - from.y) / cell).ceil().to_u64()
+    // The blocks each column of cells may find its nearest samples in, and which blocks hold any zone the layer grows in:
+    // a cell with none is passed over unasked.
+    let grown: u64 = 0
+    for z in 0..density.len() { if density[z] > 0.0 { grown |= zone_bit(z) } }
+    let open = field.zones.masks.map({ m => m & grown != 0 })
+    let col_blocks = Vec.from_fn(cols, { c =>
+        (frame.nearest(from.x + c.to_f32() * cell, from.y).0 / ZONE_BLOCK,
+            frame.nearest(from.x + (c.to_f32() + 1.0) * cell, from.y).0 / ZONE_BLOCK)
+    })
+
+    for row in 0..rows {
+        let b0 = frame.nearest(from.x, from.y + row.to_f32() * cell).1 / ZONE_BLOCK
+        let b1 = frame.nearest(from.x, from.y + (row.to_f32() + 1.0) * cell).1 / ZONE_BLOCK
+        for col in 0..cols {
+            let (a0, a1) = col_blocks[col]
+            let any = false
+            for b in b0..=b1 { for a in a0..=a1 { any = any || open[b * field.zones.cols + a] } }
+            if !any { continue }
+            let rng = ig.math.Rng.seeded(derive(seed, row * cols + col))
+            let x = from.x + (col.to_f32() + rng.unit()) * cell
+            let z = from.y + (row.to_f32() + rng.unit()) * cell
+            let roll = rng.unit()
+            if x > far.x || z > far.y { continue }
+            let (i, j) = frame.nearest(x, z)
+            let k = land.zones.index(i, j)
+            let p = density[land.zones.data[k].to_u64()] * cell * cell * land.ramp_weight(layer.ramp, k)
+            if p <= 0.0 || land.slope.data[k] > layer.max_slope || roll >= p * most { continue }
+            if layer.shore is .Some(r) && !r.holds(land.hydrology.shore.data[k]) { continue }
+            if layer.settled > habitat.settled_at(k) { continue }
+            // Each multiplier below is at most 1 but clumping's and the edge's (bounded by `most`): asked from the
+            // cheapest, each may end the cell's chance.
+            if layer.niche is .Some(niche) {
+                p *= habitat.suit(niche, land, k, x, z)
+                if roll >= p * most { continue }
+            }
+            let size = rng.unit()
+            if layer.fall is .Some(f) {
+                let (face, travel) = habitat.fallen_at(f, x, z)
+                let fell = ig.math.smoothstep(0.0, f.full, face)
+                let bed = if f.beds is .Some(b) { ig.math.smoothstep(b.low, b.high, habitat.drained(x, z)) } else { 0.0 }
+                p *= max(max(fell, bed), f.stray)
+                if roll >= p * most { continue }
+                // How far the rock resting here ran past the foot, as a share (sorting by size).
+                if fell >= bed && fell > f.stray {
+                    size = lerp(size, ig.math.smoothstep(0.0, 1.5 * f.runout, travel), f.sort)
+                }
+            }
+            if layer.groves is .Some(g) && stands is .Some(s) {
+                p *= min(g.open + (1.0 - g.open) * s.at(x, z), 1.0)
+                if roll >= p * most { continue }
+            }
+            if layer.clumping is .Some(c) {
+                let n = clamp01(0.5 + 0.7 * clump.sample(x / c.scale, z / c.scale))
+                p *= lerp(1.0, 2.0 * ig.math.smoothstep(0.3, 0.7, n), c.amount)
+            }
+            if layer.edge is .Some(e) && trunks is .Some(t) {
+                let near = t.frame.sample(t.distance, x, z)
+                p *= if near < e.trees.from { 0.0 } else { 1.0 + (e.boost - 1.0) * e.trees.weight(near) }
+            }
+            if roll >= p { continue }
+            let scale = layer.scale.at(size)
+            let radius = layer.radius * scale
+            if keep_clear.any({ c =>
+                let dx = c.x - x
+                let dz = c.z - z
+                let r = c.radius + radius
+                dx * dx + dz * dz < r * r
+            }) { continue }
+            if field.blocked is .Some(b) && frame.touches(b, x, z, radius) { continue }
+            if layer.settled > 0.0 && habitat.settled_at(k) < layer.settled + radius { continue }
+            // Every prop it must keep its distance from lies within this of it (each test below is exact; which comes
+            // first does not matter).
+            let reach = radius + max(layer.clearance, layer.spacing) + props.largest
+            if props.any_within(x, z, reach, { _i, q =>
+                let dx = q.x - x
+                let dz = q.z - z
+                let r = if q.layer.to_u64() == layer_index {
+                    layer.spacing
+                } else {
+                    radius + props.radius(q) + layer.clearance
+                }
+                dx * dx + dz * dz < r * r
+            }) { continue }
+            let y = land.ground.height_at(x, z) - layer.sink * scale
+            props.push(Prop { layer: layer_index.to_u16(), x, y, z, scale, yaw: rng.unit() * TAU })
+        }
+    }
+}
+
+/// Whether any sample within `radius` (and half a cell) of a point is marked in `marks`.
+priv fn Frame.touches(f: Frame, marks: Grid<bool>, x: f32, z: f32, radius: f32) -> bool {
+    let reach = radius + f.cell * 0.5
+    let (i0, j0) = f.nearest(x - reach, z - reach)
+    let (i1, j1) = f.nearest(x + reach, z + reach)
+    for j in j0..=j1 { for i in i0..=i1 { if marks.get(i, j) { return true } } }
+    false
+}
+
+/// Lobes a stand is made of, round its parent.
+priv const LOBES: u64 = 3
+
+/// A round of a stand.
+@derive(Copy)
+priv struct Lobe { x: f32, z: f32, radius: f32 }
+
+/// The stands of a [[Groves]] layer: parents on a jittered grid anchored on the world's origin (so a stand stays where it
+/// is whatever size the map), each cell's drawn from its own stream.
+priv struct Stands {
+    spacing: f32
+    /// How many cells round a point's own may hold a stand reaching it.
+    reach: i32
+    /// The first cell held, and how many across and down.
+    first_x: i32
+    first_z: i32
+    cols: i32
+    rows: i32
+    /// [[LOBES]] for each held cell, of no size where it has no stand.
+    lobes: Vec<Lobe>
+}
+
+/// The stands of `g` (for the layer named `layer`) reaching anywhere between `from` and `far`.
+priv fn Stands.of(g: Groves, seed: u64, layer: str, from: ig.math.Vec2, far: ig.math.Vec2) -> Stands {
+    let group = if g.group is .Some(name) { name.clone() } else { layer.clone() }
+    let seed = derive(seed, salt("groves $group"))
+    let reach = (1.4 * g.radius.high / g.spacing).ceil().to_i32()
+    let first_x = (from.x / g.spacing).floor().to_i32() - reach
+    let first_z = (from.y / g.spacing).floor().to_i32() - reach
+    let cols = (far.x / g.spacing).floor().to_i32() + reach + 1 - first_x
+    let rows = (far.y / g.spacing).floor().to_i32() + reach + 1 - first_z
+    let lobes: Vec<Lobe> = Vec.filled((cols * rows).to_u64() * LOBES, Lobe { x: 0.0, z: 0.0, radius: 0.0 })
+    for c in 0..(cols * rows) {
+        let cx = first_x + c % cols
+        let cz = first_z + c / cols
+        let rng = ig.math.Rng.seeded(derive(seed, hash2(seed.to_u32(), cx, cz).to_u64()))
+        if rng.unit() >= g.chance { continue }
+        let x = (cx.to_f32() + rng.unit()) * g.spacing
+        let z = (cz.to_f32() + rng.unit()) * g.spacing
+        let r = g.radius.at(rng.unit())
+        let at = c.to_u64() * LOBES
+        lobes[at] = Lobe { x, z, radius: r }
+        for n in 1..LOBES {
+            let u = rng.unit()
+            let v = rng.unit()
+            lobes[at + n] = Lobe {
+                x: x + (u - 0.5) * 1.2 * r, z: z + (v - 0.5) * 1.2 * r, radius: r * lerp(0.45, 0.8, rng.unit()),
+            }
+        }
+    }
+    Stands { spacing: g.spacing, reach, first_x, first_z, cols, rows, lobes }
+}
+
+/// How deep in a stand a point is, 0 (outside every one) to 1 (near a parent): offspring thin out from half a lobe's
+/// radius to none at its edge.
+priv fn Stands.at(s: Stands, x: f32, z: f32) -> f32 {
+    let cx = (x / s.spacing).floor().to_i32() - s.first_x
+    let cz = (z / s.spacing).floor().to_i32() - s.first_z
+    let deepest: f32 = 0.0
+    for b in std.num.max(cz - s.reach, 0)..=std.num.min(cz + s.reach, s.rows - 1) {
+        for a in std.num.max(cx - s.reach, 0)..=std.num.min(cx + s.reach, s.cols - 1) {
+            let at = (b * s.cols + a).to_u64() * LOBES
+            for n in at..at + LOBES {
+                let l = s.lobes[n]
+                let d2 = (x - l.x) * (x - l.x) + (z - l.z) * (z - l.z)
+                if d2 < l.radius * l.radius {
+                    deepest = max(deepest, 1.0 - ig.math.smoothstep(0.5 * l.radius, l.radius, d2.sqrt()))
+                }
+            }
+        }
+    }
+    deepest
+}
+
+/// Side of [[ZoneBlocks]]' blocks, samples.
+priv const ZONE_BLOCK: u64 = 8
+
+/// Zone `z`'s bit in a mask of zones (bit 63 for zone 63 and every one after it).
+@inline priv fn zone_bit(z: u64) -> u64 { 1 << std.num.min(z, REST.to_u64()) }
+
+/// Which zones lie in each block of [[ZONE_BLOCK]] × [[ZONE_BLOCK]] samples of the land, a mask each ([[zone_bit]]): so a
+/// layer passes over the cells where none of its zones can be without drawing their numbers (every cell's stream is its
+/// own, so the rest stand as they would).
+priv struct ZoneBlocks { cols: u64, masks: Vec<u64> }
+
+priv fn ZoneBlocks.of(zones: Grid<u8>) -> ZoneBlocks {
+    let cols = (zones.nx + ZONE_BLOCK - 1) / ZONE_BLOCK
+    let masks: Vec<u64> = Vec.filled(cols * ((zones.nz + ZONE_BLOCK - 1) / ZONE_BLOCK), 0)
+    for j in 0..zones.nz {
+        for i in 0..zones.nx {
+            masks[j / ZONE_BLOCK * cols + i / ZONE_BLOCK] |= zone_bit(zones.data[j * zones.nx + i].to_u64())
+        }
+    }
+    ZoneBlocks { cols, masks }
+}
+
+/// Side of [[Trunks]]' cells, metres.
+priv const TRUNK_CELL: f32 = 4.0
+
+/// The distance to the nearest trunk of the props placed so far at least `tall` high, on a grid of [[TRUNK_CELL]] metres:
+/// exact at the samples round each trunk, carried on from there ([[spread_distance]]).
+priv struct Trunks { frame: Frame, distance: Grid<f32> }
+
+priv fn Trunks.of(props: Props, land: Land, tall: f32) -> Trunks {
+    let frame = Frame.centred(land.recipe.size, TRUNK_CELL)
+    let distance = frame.grid(std.f32.MAX)
+    for p in props.items {
+        if props.height(p) < tall { continue }
+        let (i, j) = frame.nearest(p.x, p.z)
+        for b in (if j > 0 { j - 1 } else { 0 })..std.num.min(j + 2, frame.nz) {
+            for a in (if i > 0 { i - 1 } else { 0 })..std.num.min(i + 2, frame.nx) {
+                let e = frame.position(a, b).distance(ig.math.vec2(p.x, p.z))
+                let k = distance.index(a, b)
+                distance.data[k] = min(distance.data[k], e)
+            }
+        }
+    }
+    spread_distance(mut distance.data, frame.nx, TRUNK_CELL, TRUNK_CELL * SQRT_2)
+    Trunks { frame, distance }
+}

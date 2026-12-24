@@ -1,0 +1,161 @@
+/// Filters done to a layer, step by step, as resvg does them.
+namespace ig.model.vector
+
+/// What a step made, as large as the filter's area; where in it there is anything.
+priv struct Made { image: Canvas, area: Cells, is_linear: bool }
+
+/// The whole pixels `r` starts in and spans, at least one each way.
+fn Rect.spanned(r: Rect) -> Cells {
+    let left = r.left.floor().to_i32()
+    let top = r.top.floor().to_i32()
+    Cells {
+        left,
+        top,
+        right: left.wrapping_add(r.width().ceil().max(1.0).to_i32()),
+        bottom: top.wrapping_add(r.height().ceil().max(1.0).to_i32()),
+    }
+}
+
+fn Cells.width(c: Cells) -> u32 { (c.right - c.left).to_u32() }
+fn Cells.height(c: Cells) -> u32 { (c.bottom - c.top).to_u32() }
+
+/// Do `f` to `layer`; `transform` from the picture's units to its pixels.
+fn Canvas.filter(mut layer: Canvas, f: Filter, transform: Affine) {
+    let source = std.mem.replace(mut layer, Canvas.new(layer.width, layer.height))
+    let area = (f.area.transformed(transform) ?? return).spanned().within(source.cells()) ?? return
+    if area != source.cells() { source = source.part(area) }
+    let moved = Affine.translation(-area.left.to_f32(), -area.top.to_f32()).then_after(transform)
+    let work = Work { source, transform: moved, made: [] }
+    for step in f.steps {
+        let own = (step.area.transformed(moved) ?? return).spanned()
+        work.made.push(work.done(step, own))
+    }
+    layer.draw(work.taken(.Step(work.made.len() - 1), false), area.left, area.top, 1.0, .Over)
+}
+
+priv struct Work {
+    source: Canvas
+    transform: Affine
+    made: Vec<Made>
+}
+
+/// What a step makes, kept to its `own` area.
+priv fn Work.done(w: Work, step: Step, own: Cells) -> Made {
+    let out = w.effect(step)
+    let whole = w.source.cells()
+    if step.effect is .Offset { of: .Step(k), .. } {
+        // What is moved is all of what was made, wherever it goes.
+        if w.made[k].area != whole { out.area = w.made[k].area }
+        return out
+    }
+    if own == whole { return out }
+    for y in whole.top..whole.bottom {
+        let line = y.to_u64() * out.image.width.to_u64() * 4
+        let is_out = y < own.top || y >= own.bottom
+        let from = if is_out { whole.right } else { std.num.clamp(own.left, 0, whole.right) }
+        let to = if is_out { whole.right } else { std.num.clamp(own.right, 0, whole.right) }
+        for i in line..line + from.to_u64() * 4 { out.image.pixels[i] = 0 }
+        for i in line + to.to_u64() * 4..line + whole.right.to_u64() * 4 { out.image.pixels[i] = 0 }
+    }
+    out.area = own
+    out
+}
+
+/// An input for a step to change, in the space it works in.
+priv fn Work.taken(w: Work, of: Input, is_linear: bool) -> Canvas {
+    let out = match of {
+        .Layer => w.source.clone()
+        .Alpha => {
+            let c = w.source.clone()
+            for i in 0..c.pixels.len() { if i % 4 != 3 { c.pixels[i] = 0 } }
+            c
+        }
+        .Step(k) => w.made[k].image.clone()
+    }
+    let was_linear = if of is .Step(k) { w.made[k].is_linear } else { false }
+    if was_linear != is_linear { out.recode(if is_linear { TO_LIGHT } else { FROM_LIGHT }) }
+    out
+}
+
+priv fn Work.effect(w: Work, step: Step) -> Made {
+    let whole = w.source.cells()
+    let is_linear = step.is_linear
+    let (sx, sy) = w.transform.scale()
+    let image = match step.effect {
+        .Flood(color) => {
+            let out = Canvas.new(w.source.width, w.source.height)
+            for i in 0..out.pixels.len() { out.pixels[i] = color[i % 4] }
+            return Made { image: out, area: whole, is_linear: false }
+        }
+        .Offset { of, x, y } => {
+            let given = match of { .Step(k) => w.made[k].is_linear, _ => false }
+            let input = w.taken(of, given)
+            let (dx, dy) = (x * sx, y * sy)
+            let is_still = is_nearly(dx, 0.0) && is_nearly(dy, 0.0)
+            if !is_still {
+                let out = Canvas.new(input.width, input.height)
+                out.draw(input, dx.to_i32(), dy.to_i32(), 1.0, .Over)
+                input = out
+            }
+            return Made { image: input, area: whole, is_linear: given }
+        }
+        .Blur { of, x, y } => {
+            let (dx, dy) = (x * sx, y * sy)
+            if is_nearly(dx, 0.0) && is_nearly(dy, 0.0) {
+                let given = match of { .Step(k) => w.made[k].is_linear, _ => false }
+                return Made { image: w.taken(of, given), area: whole, is_linear: given }
+            }
+            let out = w.taken(of, is_linear)
+            out.blur(dx, dy)
+            out
+        }
+        .Composite { over, under, how } => {
+            let out = w.taken(under, is_linear)
+            out.draw(w.taken(over, is_linear), 0, 0, 1.0, how)
+            out
+        }
+        .Arithmetic { over, under, k } => {
+            let out = w.taken(under, is_linear)
+            out.combine(w.taken(over, is_linear), k)
+            out
+        }
+        .Merge(inputs) => {
+            let out = Canvas.new(w.source.width, w.source.height)
+            for of in inputs { out.draw(w.taken(of, is_linear), 0, 0, 1.0, .Over) }
+            out
+        }
+        .Morphology { of, x, y, grows } => {
+            let out = w.taken(of, is_linear)
+            let (rx, ry) = (x * sx, y * sy)
+            if rx > 0.0 && ry > 0.0 { out.spread(rx, ry, grows) } else { out = Canvas.new(out.width, out.height) }
+            out
+        }
+        .Matrix { of, by } => {
+            let out = w.taken(of, is_linear)
+            out.mix_channels(by)
+            out
+        }
+        .Noise(noise) => {
+            let out = Canvas.new(w.source.width, w.source.height)
+            if !is_nearly(sx, 0.0) && !is_nearly(sy, 0.0) { out.fill_noise(noise, w.transform) }
+            out
+        }
+        .Displacement { of, map, scale, x, y } => {
+            let input = w.taken(of, is_linear)
+            // resvg scales by it twice.
+            input.displaced(w.taken(map, is_linear), (scale * sx, scale * sy), scale, (x, y))
+        }
+    }
+    Made { image, area: whole, is_linear }
+}
+
+/// What lies in `area`.
+fn Canvas.part(c: Canvas, area: Cells) -> Canvas {
+    let out = Canvas { width: area.width(), height: area.height(), pixels: [] }
+    out.pixels.reserve(out.width.to_u64() * out.height.to_u64() * 4)
+    for y in area.top..area.bottom {
+        let line = y.to_u64() * c.width.to_u64()
+        out.pixels.push_bytes(c.pixels[(line + area.left.to_u64()) * 4..(line + area.right.to_u64()) * 4])
+    }
+    out
+}

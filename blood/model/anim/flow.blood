@@ -1,0 +1,391 @@
+/// Motion through key poses: the curve a body takes from one authored pose to the next.
+///
+/// Blending whole poses on one eased parameter is what makes authored motion read as a robot's:
+/// every joint starts, peaks and stops in the same frame, and the body halts at every key. Two
+/// things replace it here.
+///
+/// **Each joint flows on its own** ([[KeyCurve]]). A joint's path is a cubic through its key
+/// rotations whose speed at a key is its own: where it carries on the way it was going it passes
+/// through at speed (no stop); where it turns back it slows to rest there, as anything that
+/// reverses must; where it is not moving it stays still. So a key no longer halts the body, only
+/// the joints that really turn round at it, and those are rarely all of them. A pose is held
+/// only by saying so: the same pose at two keys, or `hold`. A key's [[Easing]] shapes its
+/// segment where the flow leaves a choice: `smooth` (the default) starts a motion from rest and
+/// ends it at rest; `in` gathers speed, so it ends the motion at speed and, where a joint turns
+/// back at its end (a blow landing), lands at speed and breaks there: an impact; `out` sheds
+/// speed, so it starts the motion at speed and, where a joint turns back at its start (a recoil),
+/// snaps away; `linear` keeps an even pace, which its neighbours join; `hold` jumps.
+///
+/// **The body moves in order** ([[KeyCurve.overlapped]]). Force comes from the ground up: the hips
+/// turn first, then the spine and chest, then the upper arm, forearm and hand, each a little after
+/// the last (their turning: where the hips are stays on time, since the legs put them there). Between
+/// the moments that must be met exactly (the motion's ends and its [[anchors]]: contact, release),
+/// each bone's time is shifted by its [[LEADS]]: the hips run ahead, the hands behind. Bones are
+/// shifted in model space, so a limb aimed at something stays aimed at it and the head, which leads
+/// nothing and follows nothing, keeps its gaze as authored. Two hands on one hilt move as one with
+/// the chest (`grip`), so the hold never tears.
+namespace ig.model.anim
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Easing { Linear, Smooth, In, Out, Hold }
+
+/// The eased share of a segment `t` (0..1) of the way through it, taken by itself.
+pub fn Easing.at(e: Easing, t: f32) -> f32 {
+    match e {
+        .Linear => t,
+        .Smooth => t * t * (3.0 - 2.0 * t),
+        .In => t * t,
+        .Out => 1.0 - (1.0 - t) * (1.0 - t),
+        .Hold => if t >= 1.0 { 1.0 } else { 0.0 },
+    }
+}
+
+/// A key pose on a [[KeyCurve]]: its time (seconds), how the segment arriving at it joins, the pose.
+@derive(Eq, Show)
+pub struct CurveKey { pub time: f32, pub easing: Easing, pub pose: Sample }
+
+/// The curve through a motion's key poses: every bone's own cubic, and the root's.
+@derive(Eq)
+pub struct KeyCurve {
+    /// At least two, times increasing from zero. A loop's last is its first again.
+    pub keys: Vec<CurveKey>
+    pub looping: bool
+    /// Between each key and the next.
+    spans: Vec<Span>
+}
+
+/// Per canonical bone what it turns from one key to the next (a rotation vector in its own frame at
+/// the first), and the cubic's tangents leaving the one and arriving at the other; and the root's.
+@derive(Copy, Eq)
+priv struct Span {
+    whole: [ig.math.Vec3; 25]
+    leave: [ig.math.Vec3; 25]
+    arrive: [ig.math.Vec3; 25]
+    root: ig.math.Vec3
+    root_leave: ig.math.Vec3
+    root_arrive: ig.math.Vec3
+}
+
+/// A segment's tangent may be this many times its own length before the curve would overshoot.
+priv const STEEPEST: f32 = 3.0
+
+@inline priv fn is_zero(v: ig.math.Vec3) -> bool { v.x == 0.0 && v.y == 0.0 && v.z == 0.0 }
+
+/// The curve through `keys` (at least two, times increasing from zero). A loop's last key is
+/// its first again.
+pub fn KeyCurve.through(move keys: Vec<CurveKey>, looping: bool) -> KeyCurve {
+    let none: [ig.math.Vec3; 25] = [ig.math.Vec3.ZERO; 25]
+    let zero = ig.math.Vec3.ZERO
+    let segments = keys.len() - 1
+    let spans: Vec<Span> = Vec.with_capacity(segments)
+    for k in 0..segments {
+        let span = Span { whole: none, leave: none, arrive: none, root: zero, root_leave: zero, root_arrive: zero }
+        let a = keys[k].pose
+        let b = keys[k + 1].pose
+        for i in 0..BONE_COUNT { span.whole[i] = a.rotations[i].conjugate().mul(b.rotations[i]).to_scaled_axis() }
+        span.root = b.root.sub(a.root)
+        spans.push(span)
+    }
+    for k in 0..=segments {
+        // The segments arriving at this key and leaving it (round a loop's seam).
+        let into: Option<u64> = if k > 0 { .Some(k - 1) } else if looping { .Some(segments - 1) } else { .None }
+        let out: Option<u64> = if k < segments { .Some(k) } else if looping { .Some(0) } else { .None }
+        for i in 0..=BONE_COUNT {
+            let (arrive, leave) = sides(leg_at(keys, spans, into, i), leg_at(keys, spans, out, i))
+            if k > 0 {
+                let h = keys[k].time - keys[k - 1].time
+                if i < BONE_COUNT {
+                    // The arriving spin is in this key's frame; the curve is drawn in the last one's.
+                    let whole = spans[k - 1].whole[i]
+                    spans[k - 1].arrive[i] = capped(unrolled(whole, arrive.scale(h)), STEEPEST * whole.length())
+                } else {
+                    spans[k - 1].root_arrive = capped(arrive.scale(h), STEEPEST * spans[k - 1].root.length())
+                }
+            }
+            if k < segments {
+                let h = keys[k + 1].time - keys[k].time
+                if i < BONE_COUNT {
+                    spans[k].leave[i] = capped(leave.scale(h), STEEPEST * spans[k].whole[i].length())
+                } else {
+                    spans[k].root_leave = capped(leave.scale(h), STEEPEST * spans[k].root.length())
+                }
+            }
+        }
+    }
+    KeyCurve { keys: move keys, looping, spans: move spans }
+}
+
+/// One side of a key, for one quantity: its average velocity over the segment there, the segment's
+/// length in seconds and its easing.
+@derive(Copy)
+priv struct Side { rate: ig.math.Vec3, seconds: f32, easing: Easing }
+
+/// Segment `at` for bone `i` (past the last: the root).
+@inline
+priv fn leg_at(keys: Vec<CurveKey>, spans: Vec<Span>, at: Option<u64>, i: u64) -> Option<Side> {
+    let .Some(s) = at else { return .None }
+    let seconds = keys[s + 1].time - keys[s].time
+    let whole = if i < BONE_COUNT { spans[s].whole[i] } else { spans[s].root }
+    .Some(Side { rate: whole.scale(1.0 / seconds), seconds, easing: keys[s + 1].easing })
+}
+
+/// Seconds from the first key to the last.
+@inline pub fn KeyCurve.duration(c: KeyCurve) -> f32 { c.keys[c.keys.len() - 1].time }
+
+/// The segment `time` falls in (wrapped round a loop, held at a one-shot's ends) and how far
+/// through it (0..1).
+pub fn KeyCurve.segment(c: KeyCurve, time: f32) -> (u64, f32) {
+    let duration = c.duration()
+    let t = if c.looping { time.rem_euclid(duration) } else { time.clamp(0.0, duration) }
+    let k: u64 = 0
+    while k + 2 < c.keys.len() && c.keys[k + 1].time <= t { k += 1 }
+    (k, ((t - c.keys[k].time) / (c.keys[k + 1].time - c.keys[k].time)).clamp(0.0, 1.0))
+}
+
+/// The pose at `time` seconds.
+pub fn KeyCurve.at(c: KeyCurve, time: f32) -> Sample {
+    let (k, s) = c.segment(time)
+    let a = c.keys[k]
+    let b = c.keys[k + 1]
+    if b.easing == .Hold { return if s >= 1.0 { b.pose.clone() } else { a.pose.clone() } }
+    let turns = c.turns_at(k, s)
+    let w = hermite(s)
+    let span = c.spans[k]
+    // Feet change over where the segment's easing is half way, as they always have.
+    let u = b.easing.at(s)
+    let from = a.pose.contact
+    let to = b.pose.contact
+    Sample {
+        rotations: std.slice.to_vec(turns),
+        root: a.pose.root.add(span.root_leave.scale(w.leave)).add(span.root.scale(w.far)).add(span.root_arrive.scale(w.arrive)),
+        contact: [from[0] + (to[0] - from[0]) * u, from[1] + (to[1] - from[1]) * u],
+    }
+}
+
+/// Cubic Hermite weights: the leaving tangent, the far point, the arriving tangent.
+@derive(Copy)
+priv struct Hermite { leave: f32, far: f32, arrive: f32 }
+
+@inline
+priv fn hermite(s: f32) -> Hermite {
+    let s2 = s * s
+    let s3 = s * s * s
+    Hermite { leave: s3 - 2.0 * s2 + s, far: 3.0 * s2 - 2.0 * s3, arrive: s3 - s2 }
+}
+
+/// The bones' rotations `s` of the way through segment `k`.
+priv fn KeyCurve.turns_at(c: KeyCurve, k: u64, s: f32) -> [ig.model.Quat; 25] {
+    let out: [ig.model.Quat; 25] = [ig.model.Quat.IDENTITY; 25]
+    let is_held = c.keys[k + 1].easing == .Hold
+    let from = c.keys[if is_held && s >= 1.0 { k + 1 } else { k }].pose.rotations.view_of()
+    if is_held {
+        let _ = std.slice.copy_from(mut out, from)
+        return out
+    }
+    let w = hermite(s)
+    let span = c.spans[k]
+    for i in 0..BONE_COUNT {
+        let turned = span.leave[i].scale(w.leave).add(span.whole[i].scale(w.far)).add(span.arrive[i].scale(w.arrive))
+        out[i] = from[i].mul(ig.model.Quat.from_scaled_axis(turned)).normalize()
+    }
+    out
+}
+
+/// `v` no longer than `most`.
+@inline
+priv fn capped(v: ig.math.Vec3, most: f32) -> ig.math.Vec3 {
+    let length = v.length()
+    if length > most { v.scale(most / length.max(1e-12)) } else { v }
+}
+
+/// A turning rate `spin` given in the frame a rotation `whole` (a rotation vector) leads to, as
+/// the rate of change of that rotation vector there (the inverse of the rotation group's right
+/// Jacobian): what makes a cubic drawn in rotation vectors arrive turning at `spin`.
+priv fn unrolled(whole: ig.math.Vec3, spin: ig.math.Vec3) -> ig.math.Vec3 {
+    let angle = whole.length()
+    let share: f32 = if angle < 1e-3 {
+        1.0 / 12.0
+    } else {
+        1.0 / (angle * angle) - (1.0 + ig.math.cos(angle)) / (2.0 * angle * ig.math.sin(angle))
+    }
+    spin.add(whole.cross(spin).scale(0.5)).add(whole.cross(whole.cross(spin)).scale(share))
+}
+
+/// The velocity a quantity has arriving at a key and leaving it, from the segment either side
+/// (`None`: the motion starts or ends here).
+priv fn sides(into: Option<Side>, out: Option<Side>) -> (ig.math.Vec3, ig.math.Vec3) {
+    let still = ig.math.Vec3.ZERO
+    let .Some(a) = into else {
+        let .Some(b) = out else { return (still, still) }
+        // Starting: from rest, unless the first segment is already under way.
+        return (still, match b.easing { .Linear => b.rate, .Out => b.rate.scale(2.0), .Smooth | .In | .Hold => still })
+    }
+    let .Some(b) = out else {
+        // Ending: to rest, unless the last segment runs out at speed.
+        return (match a.easing { .Linear => a.rate, .In => a.rate.scale(2.0), .Smooth | .Out | .Hold => still }, still)
+    }
+    let flow = flowing(a, b)
+    let turns = is_zero(flow)
+    // What each side asks for by itself (`None`: whatever flows), and whether that is a
+    // break the other side does not share (a blow landing, a recoil starting).
+    let is_landing = a.easing == .In && turns
+    let is_snapping = b.easing == .Out && turns
+    let arrive: Option<ig.math.Vec3> = if a.easing == .Hold { .Some(still) } else if a.easing == .Linear && b.easing != .Linear {
+        .Some(a.rate)
+    } else if is_landing { .Some(a.rate.scale(2.0)) } else { .None }
+    let leave: Option<ig.math.Vec3> = if b.easing == .Hold { .Some(still) } else if b.easing == .Linear && a.easing != .Linear {
+        .Some(b.rate)
+    } else if is_snapping { .Some(b.rate.scale(2.0)) } else { .None }
+    if arrive is .Some(x) {
+        if leave is .Some(y) { return (x, y) }
+        return (x, if is_landing { still } else { x })
+    }
+    if leave is .Some(y) { return (if is_snapping { still } else { y }, y) }
+    (flow, flow)
+}
+
+/// The velocity through a key between the segment arriving there and the one leaving: none where
+/// the motion turns back or either side is still, else along both at the weighted harmonic mean of
+/// their speeds (the monotone cubic's rule, which never overshoots), slower the sharper the corner.
+priv fn flowing(into: Side, out: Side) -> ig.math.Vec3 {
+    let a = into.rate.length()
+    let b = out.rate.length()
+    if a < 1e-5 || b < 1e-5 { return ig.math.Vec3.ZERO }
+    let along = into.rate.dot(out.rate) / (a * b)
+    if along <= 0.0 { return ig.math.Vec3.ZERO }
+    let w_in = 2.0 * out.seconds + into.seconds
+    let w_out = out.seconds + 2.0 * into.seconds
+    let speed = (w_in + w_out) / (w_in / a + w_out / b)
+    into.rate.scale(1.0 / a).add(out.rate.scale(1.0 / b)).normalize_or_zero().scale(speed * along)
+}
+
+/// How far each canonical bone runs ahead of the authored time (seconds; negative: behind) at full
+/// strength ([[KeyCurve.overlapped]]): the hips first, the hands last. The head and the legs keep the
+/// authored time (a gaze does not lag, and the legs are what puts the hips where they are).
+pub const LEADS: [f32; 25] = [
+    0.024, 0.018, 0.012, 0.0, 0.0,
+    0.006, -0.004, -0.016, -0.028, -0.034, -0.034,
+    0.006, -0.004, -0.016, -0.028, -0.034, -0.034,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+]
+/// The furthest a bone is turned off its on-time rotation by its lead, radians: a body spinning
+/// as a whole (a whirl) turns too fast for its parts to be a moment apart.
+priv const FURTHEST: f32 = 0.14
+/// The longest lead or lag in [[LEADS]].
+priv const LONGEST_LEAD: f32 = 0.034
+/// Seconds over which the shift eases in after an anchor and out before the next.
+priv const EDGE: f32 = 0.08
+
+/// The arms' bones, clavicle to fingers, both sides: what moves as one with the chest in a
+/// two-handed grip.
+pub const ARMS: [u64; 12] = [
+    SHOULDER_L, UPPER_ARM_L, FOREARM_L, HAND_L, THUMB_L, FINGERS_L, SHOULDER_R, UPPER_ARM_R, FOREARM_R, HAND_R, THUMB_R, FINGERS_R,
+]
+
+/// A moment of a one-shot motion that its bones meet as authored: when (seconds), and which do.
+@derive(Copy, Eq, Show)
+pub struct Anchor { pub time: f32, pub met_by: MetBy }
+
+@derive(Copy, Eq, Show)
+pub enum MetBy {
+    /// Every bone: the motion's ends, a pose held or handed on.
+    Body
+    /// Only the limbs, the trunk already carrying on: a blow's contact, where the hips have turned
+    /// through by the time the hand lands.
+    Limbs
+}
+
+/// Events whose whole pose is met exactly: a wind-up held while a blow charges, or coiled while
+/// an approach lingers there (a plunge's fall), a projectile leaving the hand.
+pub const HELD: [str; 3] = ["charged", "coiled", "release"]
+/// The event at which a blow lands.
+pub const CONTACT: str = "key"
+/// Of its lead, how much the trunk keeps through a contact.
+priv const THROUGH: f32 = 0.6
+
+/// The anchors of a one-shot motion `duration` seconds long: its ends, the `events` that mark a
+/// pose something depends on whole ([[HELD]]) and its contact (`key`). Sorted.
+pub fn anchors(duration: f32, events: Named<f32>) -> Vec<Anchor> {
+    let all: Vec<Anchor> = [Anchor { time: 0.0, met_by: .Body }, Anchor { time: duration, met_by: .Body }]
+    for i in 0..events.len() {
+        let time = events.items[i]
+        let name = events.names[i]
+        if time <= 0.0 || time >= duration { continue }
+        if name == CONTACT { all.push(Anchor { time, met_by: .Limbs }) }
+        if std.slice.any(HELD, { held => held == name }) { all.push(Anchor { time, met_by: .Body }) }
+    }
+    // Where two fall together, the stricter one stands.
+    all.sort_by({ a, b =>
+        if a.time < b.time { .Less } else if a.time > b.time { .Greater } else if a.met_by == b.met_by { .Equal } else if a.met_by == .Body {
+            .Less
+        } else { .Greater }
+    })
+    let out: Vec<Anchor> = []
+    for a in all { if out.len() == 0 || (a.time - out[out.len() - 1].time).abs() >= 1e-4 { out.push(a) } }
+    out
+}
+
+/// How much of the shift applies at `time` to a bone that keeps `through` (0..1) of it at a
+/// contact: none at an anchor it must meet, all of it well between two, and less of it in a
+/// gap too short to ease into and out of.
+priv fn shift_share(anchors: [Anchor], time: f32, through: f32) -> f32 {
+    if anchors.len() == 0 { return 1.0 }
+    let next: u64 = 1
+    while next + 1 < anchors.len() && anchors[next].time <= time { next += 1 }
+    let from = anchors[next - 1]
+    let to = anchors[next]
+    let edge = EDGE.min((to.time - from.time) * 0.5).max(1e-6)
+    // Time must still run forwards for the bone shifted furthest: the shift's steepest
+    // slope, 1.5 / edge, times that lead stays under a half.
+    from.eased(time - from.time, edge, through) * to.eased(to.time - time, edge, through) * (edge / (3.0 * LONGEST_LEAD)).min(1.0)
+}
+
+@inline
+priv fn Anchor.eased(a: Anchor, away: f32, edge: f32, through: f32) -> f32 {
+    let kept: f32 = if a.met_by == .Body { 0.0 } else { through }
+    kept + (1.0 - kept) * ig.math.smoothstep(0.0, edge, away)
+}
+
+/// The pose at `time`, each bone taken from its own moment of the curve: proximal bones ahead,
+/// distal bones behind, between `anchors` (see [[anchors]]; empty: no moment is fixed, and a loop
+/// shifts all the way round). `grip` (0..1) is how much the two hands hold one thing there;
+/// `strength` is 1 for [[LEADS]] as they are, 0 for none.
+pub fn KeyCurve.overlapped(c: KeyCurve, time: f32, grip: f32, anchors: [Anchor], strength: f32) -> Sample {
+    let out = c.at(time)
+    // Limbs meet every anchor; the trunk carries on through a contact, unless the hands
+    // hold one thing (they would be left behind on it).
+    let limbs = shift_share(anchors, time, 0.0) * strength
+    let trunk = shift_share(anchors, time, THROUGH * (1.0 - grip)) * strength
+    if trunk <= 0.0 { return out }
+    let leads = LEADS
+    for arm in ARMS { leads[arm] += (LEADS[CHEST] - LEADS[arm]) * grip }
+    // The curve's model-space rotations at each distinct moment asked for.
+    let seen: [f32; 25] = [0.0; 25]
+    let moments: Vec<[ig.model.Quat; 25]> = Vec.with_capacity(10)
+    let on_time = out.globals()
+    let globals = on_time
+    for i in 0..BONE_COUNT {
+        if leads[i] != 0.0 {
+            let slot: u64 = 0
+            while slot < moments.len() && seen[slot] != leads[i] { slot += 1 }
+            if slot == moments.len() {
+                // Only turning is shifted: where the hips are is the legs' doing, on time.
+                let share = if leads[i] > 0.0 { trunk } else { limbs }
+                let (k, s) = c.segment(time + leads[i] * share)
+                let turns = c.turns_at(k, s)
+                moments.push(globals_of(turns))
+                seen[slot] = leads[i]
+            }
+            // Off its on-time rotation by no more than [[FURTHEST]], easing into that limit.
+            let turn = moments[slot][i].mul(on_time[i].conjugate()).to_scaled_axis()
+            let angle = turn.length()
+            if angle > 1e-6 {
+                let eased = FURTHEST * std.f32.tanh(angle / FURTHEST)
+                globals[i] = ig.model.Quat.from_scaled_axis(turn.scale(eased / angle)).mul(on_time[i])
+            }
+        }
+        out.rotations[i] = if i == 0 { globals[0].normalize() } else { globals[PARENTS[i]].conjugate().mul(globals[i]).normalize() }
+    }
+    out
+}

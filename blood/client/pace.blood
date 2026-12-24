@@ -1,0 +1,187 @@
+/// How fast a client runs its local ticks, so that its commands reach the server just before the ticks that
+/// apply them, and how far its prediction may run ahead of what the server has confirmed before it holds.
+///
+/// The server says, with each state, how long the commands it applied since the state before waited for
+/// their tick at worst and how many wait still: a [[Pace]] steers by them, and [[max_ahead]] follows the
+/// measured round trip ([[observe_rtt]]). A bot behind a simulated link steers by the very same, so it keeps
+/// the queue a real client keeps.
+namespace ig.client
+
+/// The fewest local ticks a prediction may run ahead of what the server has confirmed ([[max_ahead]]): what
+/// it holds at before it has measured the link, and on any link whose round trip needs less.
+pub const AHEAD_FLOOR: u64 = 30
+/// The most, however far the server is: past it a link has stalled, not jittered, and predicting on would
+/// show what the server never saw.
+pub const AHEAD_CEILING: u64 = 120
+/// How much the round trip's deviation counts in what a lost packet costs, as in TCP's retransmission
+/// timeout, and how quickly the estimate follows new samples (TCP's smoothing gains).
+priv const RTT_DEVIATIONS: f64 = 4.0
+priv const RTT_GAIN: f64 = 0.125
+priv const DEVIATION_GAIN: f64 = 0.25
+/// Commands waiting on the server beyond the state interval that count as a deep queue: the client then slows
+/// down until it has drained, within so many seconds, at most so much slower than nominal.
+priv const DEEP_QUEUE: u64 = 3
+priv const DRAIN_SECONDS: f64 = 0.25
+priv const MAX_BACKOFF: f64 = 0.5
+/// The margin, in ms, by which a client's commands are to beat the server's deadline at worst (over
+/// [[BUFFER_SECONDS]]). Every ms above it is input latency for nothing; below it, a late command makes the
+/// server repeat one and the prediction miss.
+priv const TARGET_BUFFER_MS: f64 = 4.0
+/// How many of the worst margins in the window giving slack back looks past ([[Pace.scale]]).
+priv const OUTLIERS: u64 = 2
+/// Late states in a row past which the rest of the run is a stall, not lateness: not counted in the window
+/// (no margin a client could keep would have covered it, and counting it would keep that much more latency
+/// for the whole window after it).
+priv const STALL_STATES: u32 = 2
+/// How long the worst margin is taken over, in seconds (each state's is already the worst of the ticks since
+/// the one before), and the share of it that counts as "right now" when deciding to speed up.
+priv const BUFFER_SECONDS: f64 = 1.0
+priv const RECENT_SHARE: f64 = 0.1
+/// How much faster than nominal a client runs before the server has applied any of its commands, and at most
+/// when they come late, speeding up by so much for every second they are short of the target, counting at most
+/// so many ms of lateness.
+priv const MAX_SPEEDUP: f64 = 0.06
+priv const SPEEDUP_PER_SECOND: f64 = 4.0
+priv const MAX_LATENESS_MS: f64 = 20.0
+/// Slack beyond the target is given back within about this many seconds, running at least and at most so much
+/// slower than nominal.
+priv const GIVE_BACK_SECONDS: f64 = 0.5
+priv const MIN_SLOWDOWN: f64 = 0.005
+priv const MAX_SLOWDOWN: f64 = 0.05
+
+/// A link's round trip as measured, in ms: TCP's smoothed estimate.
+@derive(Copy, Eq, Show)
+pub struct Rtt { mean: f64, deviation: f64 }
+
+/// The estimate after one more round trip was measured, `sample_ms` long (the first: itself, with half of it
+/// as its deviation).
+pub fn observe_rtt(estimate: Option<Rtt>, sample_ms: f64) -> Rtt {
+    let sample = sample_ms.max(0.0)
+    let .Some(e) = estimate else { return Rtt { mean: sample, deviation: sample / 2.0 } }
+    Rtt {
+        mean: e.mean + RTT_GAIN * (sample - e.mean),
+        deviation: e.deviation + DEVIATION_GAIN * ((e.mean - sample).abs() - e.deviation),
+    }
+}
+
+/// The furthest a prediction runs ahead of what the server has confirmed, in local ticks at `hz`, with the
+/// server's states `interval` ticks apart: the round trip with its jitter, a TCP retransmission (at least the
+/// round trip) and two state intervals, between [[AHEAD_FLOOR]] and [[AHEAD_CEILING]] (the floor before the
+/// round trip is measured). In flight peaks at the round trip plus about two state intervals (the commands
+/// applied after a state was built, then those predicted while the next one is on its way), so on a working
+/// link the prediction holds only when a link has really stalled.
+pub fn max_ahead(rtt: Option<Rtt>, hz: u32, interval: u32) -> u64 {
+    let .Some(rtt) = rtt else { return AHEAD_FLOOR }
+    let trip = rtt.mean + RTT_DEVIATIONS * rtt.deviation
+    let resend = (ig.protocol.MIN_RETRANSMISSION.to_f64() / 1_000_000.0).max(rtt.mean)
+    let ticks = (trip + resend) * hz.to_f64() / 1000.0 + 2.0 * std.num.max(interval, 1).to_f64()
+    std.num.clamp(ticks.ceil().to_u64(), AHEAD_FLOOR, AHEAD_CEILING)
+}
+
+/// What the rate control knows of how a client's commands fare on the server.
+@derive(Default)
+pub struct Pace {
+    /// How long the recent applied commands waited on the server, in ms (negative: one was late), a state
+    /// each, the worst of the ticks since the state before; the newest last.
+    priv buffered: Vec<f32> = []
+    priv late: u32 = 0
+    /// Late states in a row, up to the last state.
+    priv late_run: u32 = 0
+    /// Commands waiting on the server as of the last state.
+    priv queued: u16 = 0
+}
+
+/// A state came, saying `queued` commands wait on the server and, if it acknowledges any, the worst margin of
+/// the commands applied since the state before; the server sends one every `interval` ticks at `hz`.
+pub fn Pace.report(mut p: Pace, buffered_ms: Option<f32>, queued: u16, hz: u32, interval: u32) {
+    p.queued = queued
+    let .Some(margin) = buffered_ms else { return }
+    if margin < 0.0 {
+        p.late += 1
+        p.late_run += 1
+    } else if !ig.math.fault("client.late_run_not_reset") {
+        p.late_run = 0
+    }
+    // Past the first few of a run, a stall: no margin would have covered it.
+    if p.late_run <= STALL_STATES { p.buffered.push(margin) }
+    p.buffered.drop_front(p.buffered.len().saturating_sub(window_of(hz, interval)))
+}
+
+/// The least of the last `n` margins.
+priv fn Pace.least(p: Pace, n: u64) -> f32 {
+    let least = std.f32.INFINITY
+    for i in p.buffered.len().saturating_sub(n)..p.buffered.len() { least = least.min(p.buffered[i]) }
+    least
+}
+
+/// The worst margin by which recent commands beat the server's deadline, in ms; negative if one was late.
+/// None before the server has applied any.
+pub fn Pace.worst_ms(p: Pace) -> Option<f64> {
+    if p.buffered.len() == 0 { .None } else { .Some(p.least(p.buffered.len()).to_f64()) }
+}
+
+/// The margin slack is given back by: the worst but for the [[OUTLIERS]] worst of the window, once it holds
+/// more than those (a lost datagram now and then makes one command late, which the server folds into the
+/// next: no reason to keep a whole window more latency for it).
+priv fn Pace.slack_ms(p: Pace) -> Option<f64> {
+    if p.buffered.len() <= 2 * OUTLIERS { return p.worst_ms() }
+    let (a, b, c) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    for margin in p.buffered {
+        if margin < a {
+            c = b
+            b = a
+            a = margin
+        } else if margin < b {
+            c = b
+            b = margin
+        } else if margin < c {
+            c = margin
+        }
+    }
+    .Some(c.to_f64())
+}
+
+/// How many states reported a tick that found none of the client's commands waiting.
+pub fn Pace.late(p: Pace) -> u32 { p.late }
+
+/// How much faster (> 1) or slower (< 1) than nominal the local tick should run, so that the client's commands
+/// reach the server just before they are needed: [[TARGET_BUFFER_MS]] early at worst. `frame` is how often
+/// (seconds) the caller runs its local ticks: commands go out at those moments only.
+///
+/// Running faster sends commands earlier (more buffered on the server), slower later. Danger is acted on at
+/// once (the recent few states), slack only once it has held for the whole window. Slack can only be given
+/// back a step at a time (slowing down means a frame that runs one local tick fewer): a frame where frames are
+/// shorter than a tick, a tick where they are longer, however long the frame (the commands a frame sends
+/// together each wait a tick longer than the one before, and the one it holds back goes first in the next
+/// frame, a tick short of the worst margin before). So the margin is kept within one step above the target:
+/// slowing down any further would make the next command late. A deep queue on the server (a link that stalled
+/// and delivered its backlog at once) is input latency for nothing: the client backs off at once, hard, until
+/// it has drained.
+pub fn Pace.scale(p: Pace, frame: f64, hz: u32, interval: u32) -> f64 {
+    // Nothing applied yet: get commands there.
+    let .Some(worst) = p.slack_ms() else { return 1.0 + MAX_SPEEDUP }
+    let rate = std.num.max(hz, 1).to_f64()
+    let step_ms = 1000.0 * frame.min(1.0 / rate)
+    let recent_states = std.num.max((window_of(hz, interval).to_f64() * RECENT_SHARE).ceil().to_u64(), 1)
+    let recent = p.least(recent_states).to_f64()
+    let deep = p.queued.to_u64().saturating_sub(std.num.max(interval, 1).to_u64() + DEEP_QUEUE)
+    if deep > 0 && recent >= TARGET_BUFFER_MS {
+        return 1.0 - (deep.to_f64() / (DRAIN_SECONDS * hz.to_f64())).min(MAX_BACKOFF)
+    }
+    if recent < TARGET_BUFFER_MS {
+        // A late command costs a tick of error in the prediction.
+        let short = (TARGET_BUFFER_MS - recent.max(-MAX_LATENESS_MS)) / 1000.0
+        return 1.0 + (SPEEDUP_PER_SECOND * short).min(MAX_SPEEDUP)
+    }
+    let over = worst - TARGET_BUFFER_MS - step_ms
+    if worst > TARGET_BUFFER_MS + step_ms {
+        1.0 - (over / (1000.0 * GIVE_BACK_SECONDS)).clamp(MIN_SLOWDOWN, MAX_SLOWDOWN)
+    } else {
+        1.0
+    }
+}
+
+/// How many states the window holds: [[BUFFER_SECONDS]] of them at `hz`, `interval` ticks apart.
+priv fn window_of(hz: u32, interval: u32) -> u64 {
+    std.num.max((BUFFER_SECONDS * hz.to_f64() / std.num.max(interval, 1).to_f64()).ceil().to_u64(), 1)
+}

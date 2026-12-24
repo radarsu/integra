@@ -232,10 +232,18 @@ impl Query<'_> {
             }
         }
         // Into each floor just across a side, from the entrances of the tiles beside it: the
-        // tiles beside every one an entrance settled in, read once.
+        // goal's tile (from behind a wall in it, the way is out of it and back in) and those beside
+        // every one an entrance settled in, read once.
         let mut across: Map<u64, Vec<(u64, u32, Link)>> = Map::default();
         let mut read: Map<[i32; 2], u64> = Map::default();
+        let ways_out = |side: &Layer, across: &mut Map<u64, Vec<(u64, u32, Link)>>| {
+            for &(y, fo, link, c) in &side.inter {
+                let from = Self::spot_in(side, side.nodes[y as usize]).key();
+                across.entry(Self::spot_in(side, fo).key()).or_default().push((from, c, link));
+            }
+        };
         read.insert(home.tile.coord, home.tile.id);
+        ways_out(&home, &mut across);
         let mut settled = 0;
         while let Some(Reverse((left, key))) = open.pop() {
             let Some(l) = lead.get_mut(&key) else { continue };
@@ -262,10 +270,7 @@ impl Query<'_> {
                 if let std::collections::hash_map::Entry::Vacant(slot) = read.entry(coord) {
                     let side = self.layer_of(coord);
                     slot.insert(side.tile.id);
-                    for &(y, fo, link, c) in &side.inter {
-                        let from = Self::spot_in(&side, side.nodes[y as usize]).key();
-                        across.entry(Self::spot_in(&side, fo).key()).or_default().push((from, c, link));
-                    }
+                    ways_out(&side, &mut across);
                 }
             }
             for &(from, c, link) in across.get(&key).map_or(&[][..], Vec::as_slice) {

@@ -1,0 +1,245 @@
+/// One traced value over time, and what is said about it: a summary, thinned points, the changes, the jumps.
+namespace ig.cli
+
+/// Where a sample was taken: a tick of a recording, or a frame of a flight log (with its time and predicted tick).
+@derive(Copy)
+struct Sample { at: u64, t_ms: Option<f64> = .None, tick: Option<u64> = .None }
+
+/// What every series of one trace shares.
+struct Axis {
+    /// `tick` or `frame`.
+    unit: str
+    samples: Vec<Sample>
+}
+
+/// Sample `i` as `{"tick":t}`, or `{"frame":f,"t_ms":ms,"tick":t}`.
+priv fn Axis.stamp(axis: Axis, i: u64) -> Vec<(str, std.json.Value)> {
+    let s = axis.samples[i]
+    let out: Vec<(str, std.json.Value)> = [(axis.unit.clone(), std.json.Value.from_u64(s.at))]
+    if s.t_ms is .Some(t) { out.push(("t_ms", std.json.Value.from_f64((t * 10.0).round() / 10.0))) }
+    if s.tick is .Some(t) { out.push(("tick", std.json.Value.from_u64(t))) }
+    out
+}
+
+/// A value's story as runs: what it was, and the sample from which. A value that holds still for a thousand ticks is
+/// one run; two in a row differ. It lasts as long as its axis.
+@derive(Default)
+struct Series { runs: Vec<Run> = [] }
+
+struct Run { from: u64, value: Option<std.json.Value> }
+
+/// Run `run` of a series, which has a value, with where it ends.
+@derive(Copy)
+struct Span { from: u64, to: u64, run: u64 }
+
+/// Where run `run` begins right after another, both present: how far apart their values are.
+@derive(Copy)
+priv struct Step { run: u64, by: Option<f64> }
+
+/// The value at sample `i`, the samples before it said.
+fn Series.say(mut s: Series, i: u64, move value: Option<std.json.Value>) {
+    if s.runs.is_empty() && i > 0 { s.runs.push(Run { from: 0, value: .None }) }
+    if s.runs.is_empty() || s.runs[s.runs.len() - 1].value != value { s.runs.push(Run { from: i, value }) }
+}
+
+/// What it is at sample `i`, as shown.
+fn Series.shown_at(s: Series, i: u64, shown: Shown) -> std.json.Value {
+    let n = std.slice.partition_point(s.runs, { run => run.from <= i })
+    if n == 0 { .Null } else { s.shown(n - 1, shown) }
+}
+
+/// The runs that have a value; `len` samples in all.
+fn Series.spans(s: Series, len: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for i in 0..s.runs.len() {
+        if s.runs[i].value is .Some(_) { out.push(Span { from: s.runs[i].from, to: s.end_of(i, len), run: i }) }
+    }
+    out
+}
+
+/// What run `i` was, null where nothing.
+fn Series.shown(s: Series, i: u64, shown: Shown) -> std.json.Value {
+    match s.runs[i].value { .Some(value) => shown.of(value), .None => .Null }
+}
+
+/// The last sample of run `i`.
+priv fn Series.end_of(s: Series, i: u64, len: u64) -> u64 {
+    (if i + 1 < s.runs.len() { s.runs[i + 1].from } else { len }) - 1
+}
+
+priv fn Series.steps(s: Series) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 1..s.runs.len() {
+        if s.runs[i - 1].value is .Some(before) && s.runs[i].value is .Some(after) {
+            out.push(Step { run: i, by: distance(before, after) })
+        }
+    }
+    out
+}
+
+/// How far apart two values are, both numbers or vectors of as many.
+fn distance(a: std.json.Value, b: std.json.Value) -> Option<f64> {
+    let (x, y) = (numbers(a)?, numbers(b)?)
+    if x.count != y.count { return .None }
+    let sum = 0.0
+    for i in 0..x.count { sum += (x.of[i] - y.of[i]) * (x.of[i] - y.of[i]) }
+    .Some(sum.sqrt())
+}
+
+/// The first `count` of `of`: a number, or a vector.
+@derive(Copy)
+struct Numbers { count: u64 = 0, of: [f64; 3] = [0.0; 3] }
+
+priv fn Numbers.push(mut n: Numbers, x: f64) {
+    n.of[n.count] = x
+    n.count += 1
+}
+
+/// A value as one number, or a vector of 2 or 3 (`[x, y, z]` or `{"x":..,"y":..,"z":..}`).
+fn numbers(v: std.json.Value) -> Option<Numbers> {
+    let out = Numbers {}
+    match v {
+        .Number { .. } => out.push(v.as_f64()?),
+        .List { items } => {
+            if items.len() < 2 || items.len() > 3 { return .None }
+            for i in 0..items.len() { out.push(items.get(i).as_f64()?) }
+        },
+        .Object { keys, .. } => {
+            if keys.len() < 2 || keys.len() > 3 || !has(v, "x") || !has(v, "y") { return .None }
+            for key in ["x", "y", "z"] { if v.get_view(key) is .Some(of) { out.push(of.as_f64()?) } }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// How values are shown: numbers with a point in them rounded to `1 / scale`.
+@derive(Copy)
+struct Shown { scale: f64 }
+
+fn Shown.of(shown: Shown, v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { .. } => {
+            if v.as_i64() is .Some(_) || v.as_u64() is .Some(_) { return v.clone() }
+            shown.number(v.as_f64() ?? 0.0)
+        },
+        .List { items } => ig.kernel.json_list([shown.of(items.get(i)) for i in 0..items.len()]),
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys.get(i), shown.of(values.get(i))) }
+            out.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn Shown.number(shown: Shown, x: f64) -> std.json.Value {
+    std.json.Value.from_f64((x * shown.scale).round() / shown.scale)
+}
+
+/// Its first and last values, how often it changed, and of numbers and vectors their ranges (per axis) and the
+/// biggest step.
+fn Series.summary(s: Series, axis: Axis, shown: Shown) -> std.json.Value {
+    let len = axis.samples.len()
+    let present = s.spans(len)
+    if present.is_empty() { return ig.kernel.json_object([("present", std.json.Value.from_u64(0))]) }
+    let last = present.len() - 1
+    let out: Vec<(str, std.json.Value)> = [
+        ("first", stamped(axis, present[0].from, [("value", s.shown(present[0].run, shown))])),
+        ("last", stamped(axis, present[last].to, [("value", s.shown(present[last].run, shown))])),
+        ("changes", std.json.Value.from_u64(s.runs.len() - 1))
+    ]
+    let absent = len
+    for span in present { absent -= span.to + 1 - span.from }
+    if absent > 0 { out.push(("absent_samples", std.json.Value.from_u64(absent))) }
+    if s.range_of(present) is .Some((low, high)) {
+        let whole = s.runs.all({ run =>
+            if run.value is .Some(v) { v.as_i64() is .Some(_) || v.as_u64() is .Some(_) } else { true }
+        })
+        for (name, end) in [("min", low), ("max", high)] {
+            out.push((name.clone(), if whole {
+                std.json.Value.from_i64(end.of[0].to_i64())
+            } else if end.count == 1 {
+                shown.number(end.of[0])
+            } else {
+                ig.kernel.json_list([shown.number(x) for x in end.of[..end.count]])
+            }))
+        }
+        let steps = s.steps()
+        let most: Option<u64> = .None
+        for i in 0..steps.len() {
+            if steps[i].by is .Some(by) && by >= (if most is .Some(m) { steps[m].by ?? 0.0 } else { 0.0 }) {
+                most = .Some(i)
+            }
+        }
+        if most is .Some(m) {
+            out.push(("max_step", stamped(axis, s.runs[steps[m].run].from, [("by", shown.number(steps[m].by ?? 0.0))])))
+        }
+    }
+    ig.kernel.json_object(out)
+}
+
+/// `fields` beside where sample `i` was taken.
+priv fn stamped(axis: Axis, i: u64, fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = axis.stamp(i)
+    for f in fields { out.push(f.clone()) }
+    ig.kernel.json_object(out)
+}
+
+/// The least and the greatest of every axis, where every value is as many numbers.
+priv fn Series.range_of(s: Series, present: [Span]) -> Option<(Numbers, Numbers)> {
+    let range: Option<(Numbers, Numbers)> = .None
+    for span in present {
+        let .Some(value) = s.runs[span.run].value else { continue }
+        let v = numbers(value)?
+        let (low, high) = range ?? (v, v)
+        if v.count != low.count { return .None }
+        for i in 0..v.count {
+            low.of[i] = std.num.min(low.of[i], v.of[i])
+            high.of[i] = std.num.max(high.of[i], v.of[i])
+        }
+        range = .Some((low, high))
+    }
+    range
+}
+
+/// At most `limit` points, evenly spread, the first and last among them: `[at, value]` each.
+fn Series.points(s: Series, axis: Axis, limit: u64, shown: Shown) -> Vec<std.json.Value> {
+    let n = axis.samples.len()
+    let every = n <= limit || limit < 2
+    let out: Vec<std.json.Value> = []
+    for k in 0..(if every { std.num.min(n, std.num.max(limit, 1)) } else { limit }) {
+        let i = if every { k } else { k * (n - 1) / (limit - 1) }
+        out.push(ig.kernel.json_list([
+            std.json.Value.from_u64(axis.samples[i].at), s.shown_at(i, shown)
+        ]))
+    }
+    out
+}
+
+/// Every run: `{"from":..,"to":..,"value":..}`, the ends on the axis.
+fn Series.changes(s: Series, axis: Axis, shown: Shown) -> Vec<std.json.Value> {
+    let len = axis.samples.len()
+    let out: Vec<std.json.Value> = []
+    for i in 0..s.runs.len() {
+        out.push(ig.kernel.json_object([
+            ("from", std.json.Value.from_u64(axis.samples[s.runs[i].from].at)),
+            ("to", std.json.Value.from_u64(axis.samples[s.end_of(i, len)].at)),
+            ("value", s.shown(i, shown))
+        ]))
+    }
+    out
+}
+
+/// The steps farther than `threshold`.
+fn Series.jumps(s: Series, axis: Axis, threshold: f64, shown: Shown) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for step in s.steps() {
+        let .Some(by) = step.by else { continue }
+        if by <= threshold { continue }
+        out.push(stamped(axis, s.runs[step.run].from, [
+            ("by", shown.number(by)), ("from", s.shown(step.run - 1, shown)), ("to", s.shown(step.run, shown))
+        ]))
+    }
+    out
+}

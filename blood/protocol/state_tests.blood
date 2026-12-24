@@ -1,0 +1,109 @@
+/// A server's world, shown to its clients: what the kernel cuts for each, as states over a link and back.
+namespace ig.protocol
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "shown.Placed", view: "in_sight")
+priv struct ShownPlaced { x: f32, y: f32, heading: f32 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "shown.Kind", view: "always")
+priv struct ShownKind { kind: u64 }
+
+@derive(Copy, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "shown.Bang", parties: "by")
+priv struct ShownBang { by: ig.kernel.EntityId, force: u64 }
+
+priv fn shown_bang_json(bytes: [u8]) -> str { std.json.encode(ig.kernel.Pod.load<ShownBang>(bytes, 0)) }
+
+@derive(ig.kernel.Columns)
+priv struct Shown { placed: ig.kernel.Column<ShownPlaced>, kinds: ig.kernel.Column<ShownKind> }
+
+priv fn shown_init(mut w: ig.kernel.World<Shown>, _atlas: ig.kernel.World<Shown>, _seed: u64) {}
+priv fn shown_last(w: ig.kernel.World<Shown>) -> Vec<ig.kernel.ActorCommand<ShownKind>> { [] }
+priv fn shown_think(w: ig.kernel.World<Shown>, _actor: ig.kernel.ActorId, mut _mind: ig.kernel.Mind) -> ShownKind {
+    ShownKind { kind: 0 }
+}
+
+priv fn shown_game() -> ig.kernel.Game<Shown, ShownKind> fails { ig.kernel.Unordered } {
+    let rules: ig.kernel.Rules<Shown, ShownKind> = ig.kernel.Rules.new()
+    rules.signal(ig.kernel.signal_info<ShownBang>(shown_bang_json))
+    let play = ig.kernel.Play<Shown, ShownKind> { init: shown_init, last_commands: shown_last, think: shown_think }
+    rules.game("shown", 60, play)?
+}
+
+/// Each viewer is not shown the entities of one kind.
+@derive(Copy)
+priv struct ShownSights {}
+
+impl ig.kernel.Viewing<Shown> for ShownSights {
+    fn own(
+        v: ShownSights, w: ig.kernel.World<Shown>, actor: ig.kernel.ActorId, shared: ig.kernel.Sight,
+        mut sight: ig.kernel.Sight,
+    ) {
+        w.state.kinds.each { id, k => if k.kind % 7 == actor.raw.to_u64() { sight.hidden.push(id) } }
+    }
+}
+
+priv fn shown_tick(mut w: ig.kernel.World<Shown>, mut r: ig.math.Rng) {
+    w.settle()
+    w.tick += 1
+    w.signals.begin(w.tick)
+    for _ in 0..r.below(3) {
+        let id = w.spawn()
+        let _ = w.state.placed.insert(id, ShownPlaced { x: r.unit(), y: 0.0, heading: 1.0 })
+        let _ = w.state.kinds.insert(id, ShownKind { kind: r.below(100).to_u64() })
+    }
+    let ids = w.living()
+    let one = ids[r.below(ids.len().to_u32()).to_u64()]
+    let what = r.below(5)
+    if what == 0 && one != ig.kernel.WORLD { let _ = w.despawn(one) }
+    if what < 3 { w.state.placed.each_mut { _, mut p => if r.below(4) == 0 { p.x += 0.25 } } }
+    if what == 3 { let _ = w.state.kinds.amend(one, { mut k => k.kind += 1 }) }
+    if what == 4 { w.signals.emit(ShownBang { by: one, force: w.tick }) }
+}
+
+test "what a client is shown comes to it whole, and what its view knows to be the same is not read" {
+    provide { std.tasks.PoolTasks } {
+        let (unread, snapshots) = shown_states()?
+        assert unread * 12 > snapshots
+    }
+}
+
+/// How much of the snapshots shown was not read, of how much.
+priv fn shown_states() -> (u64, u64) needs { std.tasks.Tasks } fails { DecodeError, ig.kernel.Unordered } {
+    let (game, r, nodes) = (shown_game()?, ig.math.Rng.seeded(21), ig.kernel.Nodes.new())
+    let (w, kept) = (game.empty(), ig.kernel.Replication.new(game))
+    let viewers = [ig.kernel.Viewer.new(ig.kernel.ActorId { raw: a.to_u32() }) for a in 0..4]
+    // By their marks, and by reading every byte.
+    let marked = [StateEncoder.new(.Acknowledged) for _ in 0..4]
+    let read = [StateEncoder.new(.Acknowledged) for _ in 0..4]
+    let decoders = [StateDecoder {} for _ in 0..4]
+    let (cut, weights, plain) = (Cut {}, Weights { by_entity: true }, Weights { by_entity: true })
+    let (snapshots, unread): (u64, u64) = (0, 0)
+    for _ in 0..300 { shown_tick(mut w, mut r) }
+    for _ in 0..200 {
+        shown_tick(mut w, mut r)
+        kept.build(game, ShownSights {}, mut w, mut viewers, [w.signals.clone()])
+        for i in 0..4 {
+            let shown = viewers[i].snapshot.clone()
+            cut.take(mut viewers[i])
+            let (head, bytes, again) = (Head { ack: w.tick.to_u32() }, Vec.new<u8>(), Vec.new<u8>())
+            marked[i].encode_weighed(mut cut, head, viewers[i].signals, mut bytes, mut weights)
+            let copy_cut = Cut.new(shown.clone())
+            read[i].encode_weighed(mut copy_cut, head, viewers[i].signals, mut again, mut plain)
+            assert bytes == again && plain.unread == 0
+            snapshots += weights.snapshot
+            unread += weights.unread
+            weights.unread = 0
+            assert weights == plain
+            // A third of the states are lost, and so then is what acknowledges them.
+            if r.below(3) == 0 { continue }
+            let came = decoders[i].accept(decode<ServerMsg>(bytes)?, mut nodes)?
+            assert came is .Some(.State(state)) && state.snapshot == shown && state.ack == head.ack
+            let id = decoders[i].newest() ?? 0
+            marked[i].acknowledge(id)
+            read[i].acknowledge(id)
+        }
+    }
+    (unread, snapshots)
+}

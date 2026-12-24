@@ -1,0 +1,164 @@
+/// A [[Paint]] drawn on the CPU, for tools that must not touch a GPU.
+///
+/// This is the CPU twin of the renderer's shader for the interface, and the two change together. Each quad covers
+/// the pixels whose centres fall in its rectangle (shapes padded for their feathered edge, glyphs and images mapped
+/// texel to pixel), and each pixel is shaded with the shader's maths: distance-field coverage, borders, vertical
+/// gradients mixed in sRGB, rings, clock sweeps, images turned and clipped, the atlas sampled bilinearly and clamped
+/// at its edges. Quads blend back to front as premultiplied alpha in linear light into an sRGB image, as the
+/// renderer does.
+///
+/// Between quads the image stays in floating point, where a GPU's sRGB target is rounded after each one, so where
+/// many translucent quads stack the two can differ by a shade.
+namespace ig.ui
+
+/// `paint`, its quads sampling `atlas`, drawn over a flat `background` (linear RGB) on the `width` by `height` screen
+/// it was laid out for: opaque RGBA8, sRGB-encoded, rows top to bottom.
+pub fn raster(paint: Paint, atlas: Atlas, width: u32, height: u32, background: ig.math.Vec3) -> Vec<u8> {
+    let (columns, rows) = (width.to_u64(), height.to_u64())
+    let ground = ig.math.vec3(share(background.x), share(background.y), share(background.z))
+    let image: Vec<ig.math.Vec3> = Vec.filled(columns * rows, ground)
+    for quad in paint.quads { raster_quad(mut image, columns, rows, quad, atlas) }
+    let out: Vec<u8> = Vec.with_capacity(image.len() * 4)
+    // Most of an interface is its background: each run of one colour is encoded once.
+    let last = ground
+    let bytes = encoded(last)
+    for pixel in image {
+        if pixel != last {
+            last = pixel
+            bytes = encoded(last)
+        }
+        for i in 0..4 { out.push(bytes[i]) }
+    }
+    out
+}
+priv fn encoded(c: ig.math.Vec3) -> [u8; 4] {
+    [ig.math.linear_to_srgb8(c.x), ig.math.linear_to_srgb8(c.y), ig.math.linear_to_srgb8(c.z), 255]
+}
+
+/// Clamped to 0..1, no number to 0 (as a GPU's fixed-point targets treat it).
+@inline priv fn share(x: f32) -> f32 { if x > 0.0 { x.min(1.0) } else { 0.0 } }
+@inline priv fn mix(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+@inline priv fn mix_colors(a: ig.math.Vec4, b: ig.math.Vec4, t: f32) -> ig.math.Vec4 {
+    vec4(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t), mix(a.w, b.w, t))
+}
+@inline priv fn length(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+/// One quad, placed as the shader places it and each pixel it covers shaded, blended over the image.
+priv fn raster_quad(mut image: Vec<ig.math.Vec3>, width: u64, height: u64, q: Quad, atlas: Atlas) {
+    // Shapes get room for their feathered edge; glyphs and images map texel to pixel exactly.
+    let over = q.rect.outset(if q.mode.x < 1.5 { q.shape.w + 1.0 } else { 0.0 })
+    let (left, right) = covered(over.x, over.x + over.w, width)
+    let (top, bottom) = covered(over.y, over.y + over.h, height)
+    let half = ig.math.vec2(q.rect.w * 0.5, q.rect.h * 0.5)
+    let (sin, cos) = ig.math.sin_cos(q.mode.w)
+    for row in top..bottom {
+        let y = row.to_f32() + 0.5
+        let down = y - (q.rect.y + half.y)
+        let v = mix(q.uv.y, q.uv.w, (y - over.y) / over.h)
+        let color = mix_colors(q.color, q.color_bottom, share(down / (2.0 * half.y).max(1.0) + 0.5))
+        for column in left..right {
+            let x = column.to_f32() + 0.5
+            let uv = ig.math.vec2(mix(q.uv.x, q.uv.z, (x - over.x) / over.w), v)
+            let shaded = fragment(
+                q, atlas, ig.math.vec2(x - (q.rect.x + half.x), down), half, uv, color, ig.math.vec2(cos, sin),
+            )
+            if shaded.w <= 0.0 { continue }
+            // The target is fixed point, so what it blends is clamped first.
+            let alpha = shaded.w
+            let keep = 1.0 - share(alpha)
+            let at = row * width + column
+            let under = image[at]
+            image[at] = ig.math.vec3(
+                (share(ig.math.srgb_to_linear(shaded.x) * alpha) + under.x * keep).min(1.0),
+                (share(ig.math.srgb_to_linear(shaded.y) * alpha) + under.y * keep).min(1.0),
+                (share(ig.math.srgb_to_linear(shaded.z) * alpha) + under.z * keep).min(1.0),
+            )
+        }
+    }
+}
+
+/// The colour (sRGB, straight alpha) of one pixel, `local` to the quad's centre, `turn` the cosine and sine of how far
+/// a picture is turned.
+priv fn fragment(
+    q: Quad, atlas: Atlas, local: ig.math.Vec2, half: ig.math.Vec2, uv: ig.math.Vec2, base: ig.math.Vec4,
+    turn: ig.math.Vec2,
+) -> ig.math.Vec4 {
+    let kind = q.mode.x
+    let color = base
+    let alpha: f32 = 0.0
+    let soft = q.shape.w.max(1.0)
+    if kind == RECT {
+        let d = rounded_distance(local, half, q.shape.x.min(half.x.min(half.y)))
+        if q.shape.y > 0.0 { color = mix_colors(q.border_color, color, share(0.5 - (d + q.shape.y))) }
+        alpha = color.w * share(0.5 - d / soft)
+    } else if kind == RING {
+        let thickness = q.shape.z
+        let d = length(local.x, local.y) - half.x.min(half.y)
+        if thickness > 0.0 { d = (d + thickness * 0.5).abs() - thickness * 0.5 }
+        alpha = color.w * share(0.5 - d / soft)
+    } else if kind == GLYPH {
+        alpha = color.w * sample(atlas, uv).w
+    } else {
+        // Turned: sampled where this pixel was before the turn, nothing where that is outside.
+        let from = ig.math.vec2(local.x * turn.x + local.y * turn.y, local.y * turn.x - local.x * turn.y)
+        let across = from.x / (2.0 * half.x).max(1.0) + 0.5
+        let down = from.y / (2.0 * half.y).max(1.0) + 0.5
+        let texel = sample(atlas, ig.math.vec2(mix(q.uv.x, q.uv.z, across), mix(q.uv.y, q.uv.w, down)))
+        let a = texel.w.max(0.0001)
+        color = vec4(texel.x / a * color.x, texel.y / a * color.y, texel.z / a * color.z, color.w)
+        alpha = texel.w * color.w
+        if q.mode.w.abs() > 0.00001 { alpha *= share(0.5 - (from.x.abs() - half.x).max(from.y.abs() - half.y)) }
+        if q.shape.x > 0.0 {
+            alpha *= share(0.5 - rounded_distance(local, half, q.shape.x.min(half.x.min(half.y))) / soft)
+        }
+    }
+    if q.mode.z.abs() < 0.9999 { alpha *= sweep_mask(local, q.mode.y, q.mode.z) }
+    .{ w: alpha, ..color }
+}
+
+/// The pixels whose centres lie from `a` to `b` (either way round), within `0..limit`: what a GPU rasterises between
+/// two edges, by its top-left rule. None for an edge that is not finite.
+priv fn covered(a: f32, b: f32, limit: u64) -> (u64, u64) {
+    let (low, high) = (a.min(b), a.max(b))
+    if !(low.is_finite() && high.is_finite()) { return (0, 0) }
+    ((low - 0.5).ceil().max(0.0).to_u64(), (high - 0.5).ceil().clamp(0.0, limit.to_f32()).to_u64())
+}
+
+/// The atlas at `uv` as the renderer's sampler reads it: bilinear between the four nearest texels, clamped to the edge,
+/// the bytes taken as they are (sRGB-encoded, premultiplied).
+priv fn sample(atlas: Atlas, uv: ig.math.Vec2) -> ig.math.Vec4 {
+    let (x, y) = (uv.x * atlas.width.to_f32() - 0.5, uv.y * atlas.height.to_f32() - 0.5)
+    let (x0, y0) = (x.floor(), y.floor())
+    let top = mix_colors(texel(atlas, x0, y0), texel(atlas, x0 + 1.0, y0), x - x0)
+    let bottom = mix_colors(texel(atlas, x0, y0 + 1.0), texel(atlas, x0 + 1.0, y0 + 1.0), x - x0)
+    mix_colors(top, bottom, y - y0)
+}
+priv fn texel(atlas: Atlas, x: f32, y: f32) -> ig.math.Vec4 {
+    let column = std.num.min(x.max(0.0).to_u64(), atlas.width.to_u64() - 1)
+    let row = std.num.min(y.max(0.0).to_u64(), atlas.height.to_u64() - 1)
+    let at = (row * atlas.width.to_u64() + column) * 4
+    let p = atlas.pixels[at..at + 4]
+    vec4(p[0].to_f32() / 255.0, p[1].to_f32() / 255.0, p[2].to_f32() / 255.0, p[3].to_f32() / 255.0)
+}
+
+/// From the edge of a box `half` its size each way from its centre, its corners round, inside negative.
+priv fn rounded_distance(p: ig.math.Vec2, half: ig.math.Vec2, radius: f32) -> f32 {
+    let (x, y) = (p.x.abs() - half.x + radius, p.y.abs() - half.y + radius)
+    length(x.max(0.0), y.max(0.0)) + x.max(y).min(0.0) - radius
+}
+
+/// 1 inside the wedge that starts at `start` (radians clockwise from up) and covers `turn` of a turn (counter-clockwise
+/// when negative), 0 outside, antialiased along both edges.
+priv fn sweep_mask(p: ig.math.Vec2, start: f32, turn: f32) -> f32 {
+    let f = turn.abs()
+    if f < 0.0001 { return 0.0 }
+    let angle = ig.math.atan2(p.x, -p.y)
+    let along = (if turn < 0.0 { start - angle } else { angle - start }) / std.f32.TAU
+    along -= along.floor()
+    let reach = std.f32.TAU * length(p.x, p.y).max(1.0)
+    if along <= f {
+        share((f - along).min(along) * reach + 0.5)
+    } else {
+        share(0.5 - (along - f).min(1.0 - along) * reach)
+    }
+}

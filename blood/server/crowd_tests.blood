@@ -1,0 +1,131 @@
+/// What a crowd costs that watches a fight on another node, of ours and of the Rust servers: the processor time of the
+/// node the fight is on, which shows it to every one of them, and of the node they are on. `oracle/server/run.sh costs`
+/// builds both for speed and names them in `OUR_SERVER` and `ORACLE_SERVER`; without them there is nothing to measure.
+namespace ig.server
+
+priv const CROWD: u64 = 32
+priv const WATCHED: u64 = 20 * SECOND
+
+/// The processor time the process of `r` took, in hundredths of a second.
+priv fn Running.cpu(r: Running) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/${r.pid.load(.Acquire)}/stat")?)
+    // `pid (name) state ..`: what follows the name is parted by spaces, the times its 12th and 13th.
+    let parts: Option<std.text.Pair> = (try stat.rsplit_once(") ")).ok()
+    let .Some(after) = parts else { return 0 }
+    let (n, sum): (u64, u64) = (0, 0)
+    for one in after.after.split(" ") {
+        if n == 11 || n == 12 { sum += hundredths(one) }
+        n += 1
+    }
+    sum
+}
+
+priv fn hundredths(text: str) -> u64 { (try std.num.parse_u64(text)).ok() ?? 0 }
+
+/// The crowd on node a of `t`, each in a place of its own, and a fight on b: seated, the processor time of a and b as
+/// all play for [[WATCHED]], and as all but the fighter watch.
+priv fn crowd(t: Trio) -> [(u64, u64); 2] needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let d = Desk.open(t)?
+    defer d.shut()
+    let _ = t.both(mut d)?
+    let fay = t.caller("b", Greeting { auth: enter("fay"), play: new_one("Fay"), found: .Some("arena") })?
+    defer fay.close()
+    let _ = fay.welcome()?
+    let all: Vec<Dialler> = Vec.new_linear()
+    defer { for one in move all { one.close() } }
+    for i in 0..CROWD {
+        // Accounts made from one address are few: each is made from its own.
+        let from = ig.cluster.Address { of: .V4(std.sys.Ipv4Addr.from_bits(0x0a00_0001u32 + i.to_u32())) }
+        let made = d.ask(.Authenticate { auth: enter("wes$i"), address: from })?
+        let .SignedIn(account) = made else { fail Stuck { what: "an account for wes$i" } }
+        let one = t.caller("a", Greeting { auth: .Token(account.token), play: new_one("Wes$i"), found: .Some("home$i") })?
+        all.push_linear(move one)
+        let _ = all[i].welcome()?
+    }
+    fay.press(ig.toy.FIGHT)?
+    let playing = spent(t, mut fay, mut all)?
+    let fight = all[0].fight(true, { _ => true })?
+    for i in 0..CROWD {
+        let (live, _, _) = all[i].watch(fight.key)?
+        must(live, "it live")?
+    }
+    let watching = spent(t, mut fay, mut all)?
+    [playing, watching]
+}
+
+/// The processor time of a and b while everyone hears what comes for [[WATCHED]].
+priv fn spent(t: Trio, mut fay: Dialler, mut all: Vec<Dialler>) -> (u64, u64) needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let (a, b) = (t.a.cpu()?, t.b.cpu()?)
+    let until = std.sys.Clock.now() + WATCHED
+    let heard: u64 = 0
+    while std.sys.Clock.now() < until {
+        fay.hear(MS)?
+        for i in 0..all.len() {
+            all[i].hear(MS)?
+            heard += all[i].heard.len()
+            all[i].heard.clear()
+        }
+    }
+    let rate = heard / CROWD / (WATCHED / SECOND)
+    must(rate >= 7, "states at their rate ($rate a second to each)")?
+    (t.a.cpu()? - a, t.b.cpu()? - b)
+}
+
+/// [[crowd]] on a fleet of `program`'s servers, or what it came to want for.
+priv fn costs_of(name: str, program: str) -> Result<[(u64, u64); 2], str> needs { ServerHost } {
+    let paid = [(0u64, 0u64), (0u64, 0u64)]
+    let why = try {
+        paid = paid_by(name, program)?
+        ""
+    } catch { Stuck { what } => what, std.sys.IoError { kind, path } => "$path: $kind", std.os.Errno { .. } => "a refusal of the system's" }
+    if why == "" { .Ok(paid) } else { .Err("$name: $why") }
+}
+
+priv fn paid_by(name: str, program: str) -> [(u64, u64); 2] needs { ServerHost } fails { std.sys.IoError, std.os.Errno, Stuck } {
+    let room: Vec<str> = ["--max-connections-per-ip=200", "--max-players=100", "--max-founded=100"]
+    let more = More { program: .Some(program.clone()), foreign: ["desk", "a", "b"], desk: room.clone(), a: room.clone(), b: room.clone() }
+    let paid = [(0u64, 0u64), (0u64, 0u64)]
+    let ports = Ports.new()
+    defer ports.release()
+    let t = Trio.new(mut ports, "crowd-$name", 60, more) catch {
+        cli.Usage { .. } => fail Stuck { what: "options a server takes" },
+        _ => ?,
+    }
+    defer t.release()
+    let why = scope {
+        let serving = fork { t.run() }
+        let why = try {
+            paid = crowd(t)?
+            ""
+        } catch { Stuck { what } => what, why => "$why" }
+        t.stop()
+        std.tasks.Task.join_ok(move serving)
+        why
+    }
+    if why != "" { fail Stuck { what: why } }
+    paid
+}
+
+/// Says what each pays; or why that is not known.
+priv fn compare() -> str needs { ServerHost } {
+    let (.Some(ours), .Some(theirs)) = (std.sys.Env.var("OUR_SERVER"), std.sys.Env.var("ORACLE_SERVER")) else { return "" }
+    // Both at once, so that whatever else the machine does slows both.
+    let (mine, other) = scope {
+        let first = fork { costs_of("ours", ours) }
+        let other = costs_of("theirs", theirs)
+        (std.tasks.Task.join_ok(move first), other)
+    }
+    if mine is .Err(why) { return why.clone() }
+    if other is .Err(why) { return why.clone() }
+    let (.Ok(mine), .Ok(other)) = (mine, other) else { return "" }
+    for (what, i) in [("playing", 0u64), ("watching", 1u64)] {
+        for (node, a, b) in [("the crowd's node", mine[i].0, other[i].0), ("the fight's node", mine[i].1, other[i].1)] {
+            std.sys.Stdio.eprintln("$what, $node: ours $a, theirs $b hundredths of a second in ${WATCHED / SECOND} s")
+        }
+    }
+    ""
+}
+
+test "what a crowd watching a fight on another node costs both nodes, beside the Rust ones" {
+    provide { Together } { assert compare() == "" }
+}

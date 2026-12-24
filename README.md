@@ -322,6 +322,13 @@ under [docs/architecture/](docs/architecture/):
 [Performance guards](docs/architecture/performance-guards.md) and
 [what the engine leaves out for now](docs/architecture/not-yet.md) hold the line.
 
+## In Blood
+
+[`blood/`](blood) holds the whole engine again, written in [Blood](https://blood-lang.org): every mechanism of the crates
+above, proven against them hash by hash, from the kernel to the renderer, the server and the page, with a small game
+(`blood/demo/play.sh`) that runs on nothing else. Shinobi Society runs on the Rust crates. What differs, what is not
+there yet and how the two are kept alike: [blood/README.md](blood/README.md).
+
 ## Status
 
 integra is in active development and this repository is a private preview of the engine alone.

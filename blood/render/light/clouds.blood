@@ -1,0 +1,193 @@
+/// The sky's clouds at half resolution, most of them carried over from the frame before (`High`, clouds.wgsl), for
+/// the sky to draw over. Marching a ray through the layer is most of what a sky costs.
+///
+/// Each frame marches one pixel of every 2×2 of the half picture and takes the rest from the last, reprojected; over
+/// `CLOUD_CYCLE` frames every pixel is marched once. Where the last picture says nothing of this one (a cut, a jump,
+/// other clouds, lightning) all of it is marched. A still never uses it.
+namespace ig.render
+
+/// The order the pixels of a 2×2 are marched in.
+priv const CLOUD_ORDER: [u32; 4] = [0, 3, 1, 2]
+priv const CLOUD_CYCLE: u32 = 4
+/// What makes a frame another picture: a turn of the camera (radians), a step (metres), cover, a turn of the sun
+/// (radians).
+priv const CUT_TURN: f32 = 0.35
+priv const CUT_STEP: f32 = 4.0
+priv const CUT_COVER: f32 = 0.02
+priv const CUT_SUN: f32 = 0.02
+
+/// What a picture of the clouds was drawn for.
+@derive(Copy, Eq)
+pub struct CloudsSeen {
+    view_proj: ig.math.Mat4
+    eye: ig.math.Vec3
+    forward: ig.math.Vec3
+    /// `SceneUniform.clouds`.
+    clouds: ig.math.Vec4
+    sun: ig.math.Vec3
+    flash: f32
+}
+
+/// Whether `next` can take nothing over from `s`.
+pub fn CloudsSeen.cut(s: CloudsSeen, next: CloudsSeen) -> bool {
+    s.forward.dot(next.forward) < ig.math.cos(CUT_TURN)
+        || next.eye.sub(s.eye).length_squared() > CUT_STEP * CUT_STEP
+        || s.clouds.y != next.clouds.y || s.clouds.z != next.clouds.z
+        || (s.clouds.x - next.clouds.x).abs() > CUT_COVER || s.sun.dot(next.sun) < ig.math.cos(CUT_SUN)
+        || s.flash != next.flash
+}
+
+/// `Reuse` in clouds_reuse.wgsl.
+@derive(Copy, ig.gpu.Packed)
+priv struct CloudSchedule {
+    previous: ig.math.Mat4 = ig.math.Mat4 {}
+    /// Which pixel of each 2×2 is marched; 1: all of them; 1: the camera has not moved.
+    schedule: ig.math.Vec4 = ig.math.Vec4 {}
+    /// The half picture's size, then 1 / it.
+    size: ig.math.Vec4 = ig.math.Vec4 {}
+}
+
+pub struct CloudPicture {
+    /// Drawn into this frame: its index, and whether every pixel is marched. None where the sky marches its own.
+    work: Option<CloudWork> = .None
+    priv targets: Option<CloudTargets> = .None
+    priv schedule: UniformBuffer
+    priv written: u64 = 1
+    priv last: Option<CloudsSeen> = .None
+    priv frame: u32 = 0
+    /// How many frames of the same view it takes until every pixel was marched for it.
+    priv stale: u32 = 0
+    priv held: Held = Held {}
+}
+
+@derive(Copy)
+pub struct CloudWork { into: u64, all: bool, priv seen: CloudsSeen }
+
+@derive(Copy)
+priv struct CloudTargets {
+    size: Size
+    /// Written from one to the other, a quarter of the pixels marched first.
+    pictures: [Tex; 2]
+    marched: Tex
+    /// What reads picture `i`; what the march reads.
+    reads: [ig.gpu.BindGroup; 2]
+    marching: ig.gpu.BindGroup
+}
+
+pub fn CloudPicture.new(mut core: Core) -> CloudPicture {
+    CloudPicture { schedule: UniformBuffer.new(mut core, "cloud schedule", ig.gpu.Packed.size<CloudSchedule>()) }
+}
+
+/// Makes the pictures for a scene of `size`, where the settings carry clouds over.
+pub fn CloudPicture.resize(mut c: CloudPicture, mut core: Core, size: Size) {
+    c.held.release(mut core)
+    c.targets = .None
+    c.last = .None
+    c.work = .None
+    c.written = 1
+    if !core.is_high() || !core.switches.cloud_reuse { return }
+    let half = size.half()
+    let one = c.held.target(mut core, "clouds", half, FLOAT_FORMAT)
+    let two = c.held.target(mut core, "clouds", half, FLOAT_FORMAT)
+    let marched = c.held.target(mut core, "cloud march", half.half(), FLOAT_FORMAT)
+    let schedule = buffer_at(2, c.schedule.buffer)
+    let sampler = sampler_of(1, core.samplers.linear)
+    c.targets = .Some(CloudTargets {
+        size: half, pictures: [one, two], marched
+        reads: [
+            c.held.group(mut core, "clouds", .Clouds, [one.at(0), sampler, schedule, marched.at(3)])
+            c.held.group(mut core, "clouds", .Clouds, [two.at(0), sampler, schedule, marched.at(3)])
+        ]
+        marching: c.held.group(mut core, "cloud march", .CloudMarch, [schedule])
+    })
+}
+
+/// Nothing of the last picture is taken over: other things are in the sky.
+pub fn CloudPicture.forget(mut c: CloudPicture) { c.last = .None }
+
+/// Decides what is drawn of the clouds for `seen`. A `still` marches its own, and leaves what is kept as it was.
+pub fn CloudPicture.prepare(mut c: CloudPicture, mut core: Core, seen: CloudsSeen, still: bool) {
+    c.work = .None
+    let targets = c.targets ?? return
+    if still { return }
+    let compiled = core.has(.CloudMarch) && core.has(.Clouds) && core.has(.SkyReused)
+    if !compiled || seen.clouds.x <= 0.0 {
+        c.last = .None
+        return
+    }
+    let block = CloudSchedule {}
+    let all = true
+    let held = false
+    if c.last is .Some(last) {
+        block.previous = last.view_proj
+        all = last.cut(seen)
+        // A camera that has not moved takes each texel as it is: projected back, a texel's centre lands on itself
+        // only to within rounding, and sampled again frame after frame it would drift.
+        held = last.view_proj == seen.view_proj
+    }
+    let phase = CLOUD_ORDER[(c.frame % CLOUD_CYCLE).to_u64()]
+    block.schedule = vec4(phase.to_f32(), if all { 1.0 } else { 0.0 }, if held { 1.0 } else { 0.0 }, 0.0)
+    let width = targets.size.width.to_f32()
+    let height = targets.size.height.to_f32()
+    block.size = vec4(width, height, 1.0 / width, 1.0 / height)
+    c.schedule.write(mut core, 0, block)
+    c.work = .Some(CloudWork { into: 1 - c.written, all, seen })
+}
+
+/// Whether the clouds drawn last are what drawing them again would show, if nothing changed.
+pub fn CloudPicture.settled(c: CloudPicture) -> bool { c.work.is_none() || c.stale == 0 }
+
+/// Draws them, `scene` in group 0.
+pub fn CloudPicture.encode(
+    mut c: CloudPicture, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, scene: ig.gpu.BindGroup,
+) {
+    let work = c.work ?? return
+    let targets = c.targets ?? return
+    if !work.all {
+        cloud_pass(mut core, mut encoder, mut profiler, "cloud march", targets.marched, .CloudMarch, [
+            scene, targets.marching
+        ])
+    }
+    let onto = targets.pictures[work.into]
+    cloud_pass(mut core, mut encoder, mut profiler, "clouds", onto, .Clouds, [scene, targets.reads[1 - work.into]])
+    c.stale = if work.all { 0 } else if c.last != .Some(work.seen) { CLOUD_CYCLE - 1 } else { c.stale.saturating_sub(1) }
+    c.written = work.into
+    c.last = .Some(work.seen)
+    c.frame = c.frame.wrapping_add(1)
+}
+
+priv fn cloud_pass(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, label: str, onto: Tex, pipe: Pipe,
+    groups: [ig.gpu.BindGroup; 2],
+) {
+    let pipeline = core.pipe(pipe) ?? return
+    let pass = encoder.render_pass(.{
+        label: label.clone(), color: [.{ view: onto.view }], timestamps: profiler.pass(label)
+    })
+    pass.set_pipeline(pipeline)
+    pass.set_bind_group_at(0, groups[0], [0])
+    pass.set_bind_group(1, groups[1])
+    pass.draw(3)
+    profiler.draw(1, 1)
+    pass.end(mut encoder)
+}
+
+/// Draws the sky behind the scene: over this frame's clouds, or marching its own where there are any (`cover` above
+/// 0).
+pub fn CloudPicture.draw_sky(
+    c: CloudPicture, mut core: Core, mut profiler: Profiler, mut pass: ig.gpu.RenderPass, mut bound: Bound, cover: f32,
+) {
+    let sky: Pipe = if cover > 0.0 && core.has(.Sky) { .Sky } else { .SkyClear }
+    if c.work is .Some(work) && c.targets is .Some(targets) && core.has(.SkyReused) {
+        sky = .SkyReused
+        bound.group(mut pass, 1, targets.reads[work.into])
+    }
+    bound.pipeline(mut pass, core.pipe(sky) ?? return)
+    pass.draw(3)
+    profiler.draw(1, 1)
+}
+
+pub fn CloudPicture.walk(c: CloudPicture, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    c.held.walk(mut walk, gpu, .Targets)
+    walk.buffer(gpu, .Frame, c.schedule.buffer)
+}

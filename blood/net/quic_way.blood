@@ -1,0 +1,165 @@
+/// The way between the two ends of a QUIC connection, and what is known of it. A client may come to
+/// speak from another address (RFC 9000, section 9): a router in between forgets which port it gave
+/// it, a telephone leaves the house. The server goes on with it there, once it has made sure that it
+/// is there, and goes back to where it was if it is not.
+namespace ig.net
+
+/// Where a datagram comes from or goes to: their address, and which of our sockets.
+@derive(Copy, Eq)
+priv struct QuicPlace { at: std.sys.SocketAddr, wire: u64 }
+
+/// The way to one place.
+priv struct QuicWay {
+    place: QuicPlace
+    /// Tells the packets that went this way from those that went another.
+    turn: u32 = 0
+    pace: QuicPace = QuicPace {}
+    size: QuicSize = QuicSize {}
+    /// Whether they are known to be there, and until then how much came from there and went.
+    is_valid: bool
+    came: u64 = 0
+    went: u64 = 0
+    /// What they are asked to know that, in how large a datagram, and whether it is to be said yet.
+    question: Option<u64> = .None
+    asked: u64 = 0
+    is_asking: bool = false
+}
+
+/// The answer to a question of theirs about a way, which goes back the same one.
+@derive(Copy)
+priv struct QuicEcho {
+    data: u64
+    to: QuicPlace
+    /// How much may go there for what came.
+    room: u64
+}
+
+/// The most answers that wait to be said, each to another place.
+priv const MOST_ECHOES: u64 = 16
+
+/// How much more may go this way than went already: without end where they are known to be, three
+/// times what came from there until then.
+priv fn way_room(way: QuicWay) -> u64 {
+    if way.is_valid { FOREVER } else { way.came * 3 - std.num.min(way.came * 3, way.went) }
+}
+
+/// They spoke from `place` just now. It is asked whether they are there, and so is where they were:
+/// someone between may have sent their packet on in his own name.
+priv fn quic_follow(mut q: QuicLink, place: QuicPlace, now: u64, mut chance: Chance) {
+    q.turns += 1
+    let patience = quic_patience(q)
+    // Another port of the same address is the same way, as far as anyone can tell.
+    let is_near = place.wire == q.way.place.wire && place.at.is_v4() && place.at.ip() == q.way.place.at.ip()
+    let question: Option<u64> = .Some(chance_u64(mut chance))
+    let next = QuicWay { place, turn: q.turns, is_valid: false, question, is_asking: true }
+    if is_near {
+        next.pace = q.way.pace
+        next.size = QuicSize {
+            bytes: q.way.size.bytes, again_at: q.way.size.again_at, arrived: q.way.size.arrived,
+            arrived_last: q.way.size.arrived_last,
+        }
+    }
+    let last = std.mem.replace(mut q.way, move next)
+    let name = q.theirs
+    quic_take_spare(mut q)
+    // One that was never answered from is none to go back to.
+    if last.question is .None {
+        last.question = .Some(chance_u64(mut chance))
+        last.is_asking = true
+        q.before = [QuicBefore { way: move last, name }]
+    }
+    log_turn(mut q.spaces[DATA_SPACE].log, q.turns)
+    q.way_until = now + 3 * std.num.max(patience, quic_patience(q))
+}
+
+/// The way they went before, and what they were called there.
+priv struct QuicBefore { way: QuicWay, name: QuicId }
+
+/// Nobody answered from where they spoke last: it goes on where it went before.
+priv fn quic_turn_back(mut q: QuicLink) {
+    q.way_until = FOREVER
+    let before = std.mem.replace(mut q.before, [])
+    for one in before {
+        let QuicBefore { way, .. } = move one
+        q.way = move way
+        log_turn(mut q.spaces[DATA_SPACE].log, q.way.turn)
+    }
+    q.way.question = .None
+    q.way.is_asking = false
+}
+
+/// They answered `data`, which was asked of who is where this came from.
+priv fn quic_hear_answer(mut q: QuicLink, data: u64, mut chance: Chance) {
+    if q.way.question != .Some(data) || q.from != q.way.place { return }
+    q.way.is_valid = true
+    if q.way.asked < QUIC_LEAST {
+        // That they are there is known, and not yet that a datagram of the least size gets there.
+        q.way.question = .Some(chance_u64(mut chance))
+        q.way.is_asking = true
+        return
+    }
+    q.way.question = .None
+    q.way_until = FOREVER
+    q.before = []
+}
+
+/// They ask whether we are here, by a packet that says as much as `length`.
+priv fn quic_hear_question(mut q: QuicLink, data: u64, length: u64) {
+    let echo = QuicEcho { data, to: q.from, room: length * 3 }
+    let at = q.echoes.len()
+    for i in 0..q.echoes.len() { if q.echoes[i].to == q.from { at = i } }
+    if at < q.echoes.len() { q.echoes[at] = echo } else if at < MOST_ECHOES { q.echoes.push(echo) }
+    // Whoever asks this where we thought them to be may have been sent there by someone between.
+    if q.from == q.way.place { q.wants_ping = true }
+}
+
+/// Says what is owed to one place alone, in a datagram of its own: an answer, or a question where
+/// they were or are. Tells where it goes.
+priv fn quic_say_aside(mut q: QuicLink, now: u64, mut desk: QuicDesk, mut out: std.bytes.Bytes) -> Option<QuicPlace> {
+    if !(q.phase is .Open) { return .None }
+    let start = out.len()
+    if q.echoes.len() > 0 {
+        let echo = q.echoes[0]
+        let _ = q.echoes.swap_remove(0) ?? echo
+        let is_here = echo.to == q.way.place
+        let room = if is_here && q.way.is_valid { FOREVER } else { echo.room }
+        quic_say_alone(mut q, 0x1B, echo.data, room, false, now, mut desk, mut out)
+        if is_here { q.way.went += out.len() - start }
+        return .Some(echo.to)
+    }
+    for i in 0..q.before.len() {
+        if !q.before[i].way.is_asking { continue }
+        q.before[i].way.is_asking = false
+        let (place, data) = (q.before[i].way.place, q.before[i].way.question ?? 0)
+        // By the name they had there, so that nobody sees that these two are one.
+        let name = q.theirs
+        q.theirs = q.before[i].name
+        quic_say_alone(mut q, 0x1A, data, FOREVER, false, now, mut desk, mut out)
+        q.theirs = name
+        return .Some(place)
+    }
+    // No less than a question and its packet: until that much may go it waits.
+    if !q.way.is_asking || way_room(q.way) < quic_overhead(q, DATA_SPACE) + 9 { return .None }
+    q.way.is_asking = false
+    let data = q.way.question ?? 0
+    q.spaces[DATA_SPACE].log.said.push(.Question { data })
+    quic_say_alone(mut q, 0x1A, data, way_room(q.way), true, now, mut desk, mut out)
+    q.way.asked = out.len() - start
+    q.way.went += out.len() - start
+    .Some(q.way.place)
+}
+
+/// One frame of `kind` that carries `data`, in a datagram of the least size or of `room`: that a
+/// datagram arrives is half of what it is to find out. Those not `is_counted` are never said again.
+priv fn quic_say_alone(
+    mut q: QuicLink, kind: u8, data: u64, room: u64, is_counted: bool, now: u64, mut desk: QuicDesk,
+    mut out: std.bytes.Bytes,
+) {
+    desk.plain.clear()
+    desk.plain.push_byte(kind)
+    desk.plain.push_u64_be(data)
+    let width = quic_number_width(q.spaces[DATA_SPACE].log.next, q.spaces[DATA_SPACE].log.settled)
+    let head = 1 + q.theirs.length.to_u64() + width + QUIC_TAG
+    while head + desk.plain.len() < std.num.min(room, QUIC_LEAST) { desk.plain.push_byte(0) }
+    quic_seal_packet(mut q, DATA_SPACE, now, if is_counted { 1 } else { 0 }, is_counted, mut desk, mut out)
+}

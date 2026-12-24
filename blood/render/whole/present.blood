@@ -1,0 +1,239 @@
+/// A frame drawn and shown: prepared, encoded, the interface laid over it, submitted; and what a tool or a test reads
+/// back of it.
+namespace ig.render
+
+/// What a frame goes out on: the picture's view and format, and the interface's over it.
+@derive(Copy)
+priv struct GoesTo {
+    texture: ig.gpu.Texture
+    picture: ig.gpu.TextureView
+    format: ig.gpu.TextureFormat
+    interface: ig.gpu.TextureView
+    own: ig.gpu.TextureFormat
+}
+
+fn GoesTo.image(image: Tex) -> GoesTo {
+    GoesTo {
+        texture: image.texture, picture: image.view, format: IMAGE_FORMAT, interface: image.view, own: IMAGE_FORMAT
+    }
+}
+
+/// Draws `frame` into the renderer's image. What it takes waits to be sent ([[ig.gpu.Gpu.flush]] sends it, and so does
+/// [[Renderer.read_image]]). A renderer of a surface draws nothing.
+pub fn Renderer.draw(mut r: Renderer, frame: Frame) {
+    r.draw_image(frame)
+    r.profiler.cpu_end(r.submitted)
+}
+
+priv fn Renderer.draw_image(mut r: Renderer, frame: Frame) {
+    let .Image(image) = r.output else { return }
+    r.advance()
+    r.profiler.cpu_begin("prepare")
+    r.draw_onto(frame, .{}, GoesTo.image(image))
+}
+
+/// Draws `frame` and shows it. A frame the surface has no picture for (its window is hidden, or being resized) is left
+/// out.
+pub fn Renderer.render(mut r: Renderer, frame: Frame) needs { ig.gpu.Driver } fails { RenderFault } {
+    r.alive()?
+    let .Surface { surface, .. } = r.output else {
+        r.draw_image(frame)
+        r.core.gpu.flush()
+        r.profiler.cpu_end(r.submitted)
+        return
+    }
+    r.advance()
+    r.profiler.cpu_begin("acquire")
+    let got = r.core.gpu.acquire(surface)
+    r.alive()?
+    match got {
+        .Ready | .Suboptimal => {}
+        .Outdated => { r.configure(); return }
+        .Timeout => { return }
+        .Lost => { fail RenderFault.SurfaceLost }
+        .Failed => { fail RenderFault.Refused { message: "the surface gave no picture to draw on" } }
+    }
+    r.profiler.mark("surface view")
+    let formats = SurfaceShown.of(r.core)
+    let texture = r.core.gpu.surface_texture(surface)
+    let picture = r.core.gpu.surface_view(surface)
+    // The interface blends in the values of the format itself, as it does over every other picture.
+    let interface = picture
+    if formats.view != formats.own {
+        interface = r.core.gpu.create_view_of(texture, .{ format: .Some(formats.own) })
+    }
+    r.profiler.mark("prepare")
+    let encoded = formats.view.is_srgb()
+    r.draw_onto(frame, .{ encodes: !encoded, ends_srgb: encoded, keeps: true }, .{
+        texture, picture, format: formats.view, interface, own: formats.own
+    })
+    // (Sent before it is shown where there is a clock to tell the two apart; in a browser once, for both.)
+    if r.profiler.clocked() { r.core.gpu.flush() }
+    r.profiler.mark("present")
+    r.core.gpu.present(surface)
+    r.core.gpu.flush()
+    r.profiler.cpu_end(r.submitted)
+    if interface != picture { r.core.gpu.release(interface) }
+    if got == .Suboptimal { r.configure() }
+}
+
+/// Fails where the device is gone.
+fn Renderer.alive(r: Renderer) fails { RenderFault } {
+    if r.core.gpu.lost is .Some(why) { fail RenderFault.DeviceLost { why: why.clone() } }
+}
+
+fn Renderer.draw_onto(mut r: Renderer, frame: Frame, how: Drawing, out: GoesTo) {
+    let fill = r.prepare(frame, how, ig.math.Vec2.ZERO)
+    r.profiler.begin()
+    let encoder = r.core.gpu.encoder("frame")
+    r.encode(mut encoder, out.picture, out.format, true)
+    r.finish(move encoder, frame, out, fill, true)
+}
+
+/// The interface over the picture, looks at it where they are asked for and it is `shown`, and off it goes. The CPU's
+/// step is the submission from here on.
+priv fn Renderer.finish(
+    mut r: Renderer, move encoder: ig.gpu.Encoder, frame: Frame, out: GoesTo, fill: FillStats, shown: bool,
+) {
+    r.overlays.interface.encode_layers(
+        mut r.core, mut encoder, mut r.profiler, r.targets, out.texture, frame.ui
+    )
+    r.overlays.interface.encode(
+        mut r.core, mut encoder, mut r.profiler, out.interface, out.own, r.size, frame.ui
+    )
+    r.profiler.mark("finish")
+    let number = r.submitted + 1
+    let stats = FrameStats {
+        frame: number, size: r.targets.size, output: r.size, lights: r.light.locals.shaded().len().to_u32()
+        clusters: r.light.locals.stats, fill, uploaded: r.core.take_uploaded()
+    }
+    r.profiler.finish(mut encoder, move stats)
+    if shown {
+        if r.looks.glancing { r.looks.glancer.look(mut r.core, mut encoder, out.texture, number) }
+        r.looks.snapper.look(mut r.core, mut encoder, out.texture)
+    }
+    r.profiler.mark("submit")
+    r.core.gpu.submit(move encoder)
+    r.profiler.submitted(mut r.core)
+    r.looks.glancer.submitted(mut r.core)
+    r.looks.snapper.submitted(mut r.core)
+    r.meshes.submitted(mut r.core)
+    r.submitted = number
+}
+
+// Stills ---------------------------------------------------------------------------------------------
+
+/// `frame` as a picture on its own, its texels RGBA, sRGB, row by row from the top. It waits for the GPU: for tools and
+/// tests.
+pub fn Renderer.render_image(mut r: Renderer, frame: Frame) -> Vec<u8>
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    r.render_still(frame)?
+    r.read_image()?
+}
+
+/// Draws `frame` into the image as good as it gets: many samples a pixel ([[Settings]]`.image_samples`), nothing
+/// carried over from the frames before it nor into those after. `start_reading` then reads it without waiting. It counts
+/// as a frame, but is none that was shown: no [[Renderer.glances]] nor [[Renderer.snaps]] of it.
+pub fn Renderer.render_still(mut r: Renderer, frame: Frame) fails { RenderFault } {
+    r.alive()?
+    let .Image(image) = r.output else { fail RenderFault.WrongTarget }
+    r.install()
+    r.profiler.cpu_begin("prepare")
+    let sum = r.targets.accumulation
+    let samples = if sum is .Some(_) { std.num.max(r.core.settings.image_samples, 1) } else { 1 }
+    let how = Drawing { still: true, weight: 1.0 / samples.to_f32() }
+    let fill = r.prepare(frame, how, still_jitter(0, samples))
+    r.profiler.begin()
+    let encoder = r.core.gpu.encoder("image")
+    if sum is .Some(sum) {
+        clear_view(mut encoder, "image sum", sum.sums[0].view)
+        for i in 0..samples {
+            // (What is written is there for the commands submitted after it, and only those.)
+            if i > 0 {
+                r.core.gpu.submit(move encoder)
+                r.meshes.submitted(mut r.core)
+                encoder = r.core.gpu.encoder("image sample")
+                r.sample_again(still_jitter(i, samples))
+            }
+            r.encode(mut encoder, sum.frame.view, FLOAT_FORMAT, false)
+            let from = (i % 2).to_u64()
+            let add = r.core.pipe(.Accumulate)
+            let lens = r.light.lens.group
+            post_pass(
+                mut encoder, mut r.profiler, "accumulate", sum.sums[1 - from].view, add, sum.adding[from], lens
+            )
+        }
+        r.copy_sum(mut encoder, image, sum.copying[(samples % 2).to_u64()])
+    } else {
+        r.encode(mut encoder, image.view, IMAGE_FORMAT, true)
+    }
+    r.finish(move encoder, frame, GoesTo.image(image), fill, false)
+    r.profiler.cpu_end(r.submitted)
+}
+
+/// The same frame from elsewhere in its pixels: what is the same for all of a still's samples is not made again.
+priv fn Renderer.sample_again(mut r: Renderer, jitter: ig.math.Vec2) {
+    r.plan.maps = false
+    r.plan.skins = false
+    r.light.air.plan.tables = false
+    r.light.air.plan.sky = false
+    r.seen = r.seen.sampled(jitter)
+    r.uniforms.views.write(mut r.core, 0, r.seen.view)
+    r.overlays.write_view(mut r.core, mut r.uniforms, r.targets, r.seen.view)
+}
+
+/// A still's samples, added up, brought to the image: through the upscale under a render scale.
+priv fn Renderer.copy_sum(mut r: Renderer, mut encoder: ig.gpu.Encoder, image: Tex, reads: ig.gpu.BindGroup) {
+    let lens = r.light.lens.group
+    if r.targets.scaled is .Some(scaled) {
+        let copy = r.core.pipe(.CopyScaled)
+        post_pass(mut encoder, mut r.profiler, "copy", scaled.low.view, copy, reads, lens)
+        r.encode_upscale(mut encoder, image.view, IMAGE_FORMAT)
+    } else {
+        let copy = r.core.pipe(.Copy)
+        post_pass(mut encoder, mut r.profiler, "copy", image.view, copy, reads, lens)
+    }
+}
+
+// Reading back ---------------------------------------------------------------------------------------
+
+/// The image as the last frame left it: RGBA, sRGB, row by row from the top.
+pub fn Renderer.read_image(mut r: Renderer) -> Vec<u8> needs { ig.gpu.Driver } fails { RenderFault } {
+    let read = r.start_reading()?
+    r.finish_reading(move read)?
+}
+
+/// Starts to read the image as it is now; frames can be drawn before it is finished.
+pub fn Renderer.start_reading(mut r: Renderer) -> PictureRead fails { RenderFault } {
+    let .Image(image) = r.output else { fail RenderFault.WrongTarget }
+    r.core.start_picture(image.texture)
+}
+
+pub fn Renderer.finish_reading(mut r: Renderer, move read: PictureRead) -> Vec<u8>
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    r.core.finish_picture(move read)?
+}
+
+/// The layers of the last picture: an image's only.
+priv fn Renderer.layers_kept(r: Renderer) -> Layers fails { RenderFault } {
+    if !(r.output is .Image(_)) { fail RenderFault.WrongTarget }
+    r.targets.layers ?? fail RenderFault.Off { setting: "layers" }
+}
+
+/// The world as the last frame drew it, before the interface went on.
+pub fn Renderer.read_world(mut r: Renderer) -> Vec<u8> needs { ig.gpu.Driver } fails { RenderFault } {
+    let layers = r.layers_kept()?
+    r.core.read_picture(layers.world.texture)?
+}
+
+/// The interface alone, over nothing: premultiplied.
+pub fn Renderer.read_interface(mut r: Renderer) -> Vec<u8> needs { ig.gpu.Driver } fails { RenderFault } {
+    let layers = r.layers_kept()?
+    r.core.read_picture(layers.interface.texture)?
+}
+
+/// Which tagged model or guide each of the scene's pixels shows.
+pub fn Renderer.read_tags(mut r: Renderer) -> TagImage needs { ig.gpu.Driver } fails { RenderFault } {
+    let tags = r.overlays.targets.tags ?? fail RenderFault.Off { setting: "tags" }
+    tags.read(mut r.core, r.targets.size)?
+}

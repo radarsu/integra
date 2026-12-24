@@ -80,27 +80,19 @@ impl Index {
         (r0..=r1).any(|r| (c0..=c1).any(|c| self.cells[r * self.cols + c].iter().any(|&i| hit(i))))
     }
 
-    /// Every box listed in the buckets a horizontal rectangle touches (one in several buckets
-    /// as often).
-    fn gather(&self, x0: f32, z0: f32, x1: f32, z1: f32, out: &mut Vec<u32>) {
-        let (c0, r0) = self.cell(x0, z0);
-        let (c1, r1) = self.cell(x1, z1);
-        for r in r0..=r1 {
-            for c in c0..=c1 {
-                out.extend_from_slice(&self.cells[r * self.cols + c]);
-            }
-        }
-    }
-
     /// The pieces whose boxes overlap `bounds` grown by `margin`, by index, in order.
     pub fn overlapping(&self, pieces: &[Piece], bounds: &Aabb, margin: f32) -> Vec<u32> {
         let m = Vec3::new(margin, margin, margin);
         let grown = Aabb { min: bounds.min - m, max: bounds.max + m };
         let mut found = Vec::new();
-        self.gather(grown.min.x, grown.min.z, grown.max.x, grown.max.z, &mut found);
+        self.any_near(&grown, |i| {
+            if pieces[i as usize].hull.bounds.overlaps(&grown) {
+                found.push(i);
+            }
+            false
+        });
         found.sort_unstable();
         found.dedup();
-        found.retain(|&i| pieces[i as usize].hull.bounds.overlaps(&grown));
         found
     }
 

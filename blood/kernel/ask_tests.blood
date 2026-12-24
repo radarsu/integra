@@ -1,0 +1,136 @@
+/// Asks: as they travel, as a tick holds them, and carried out in a step.
+namespace ig.kernel
+
+@derive(Eq, Show, std.Json, Wire, Ask)
+@Ask(name: "test.Trade", size: 12)
+priv enum Trade { Buy { what: u32, for_price: u32 }, Leave }
+
+@derive(Copy, Eq, Show, std.Json, Wire)
+priv enum Short { Coins { needs: u32 }, Shut }
+
+test "an ask is read back as its kind whole or not at all" {
+    let buy = Trade.Buy { what: 7, for_price: 300 }
+    let asked = Asked.new(4, buy)
+    assert asked.serial == 4 && asked.body == [0, 7, 172, 2] && asked.read<Trade>() == .Some(buy)
+    let cut = Asked { body: asked.body[..3].to_vec(), ..asked.clone() }
+    assert cut.read<Trade>() is .None
+    let long = asked.clone()
+    long.body.push(0)
+    assert long.read<Trade>() is .None
+    assert Asked { kind: asked.kind ^ 1, ..asked.clone() }.read<Trade>() is .None
+}
+
+test "an answer says done or the reason itself" {
+    let who = EntityId { raw: 3 }
+    let kind = Ask.kind<Trade>()
+    let done = Answered.new<Short>(who, kind, 1, .Ok(()))
+    assert done.done() && done.of<Trade, Short>() is .Some(.Ok(_))
+    for why in [Short.Coins { needs: std.u32.MAX }, Short.Shut] {
+        let refused = Answered.new<Short>(who, kind, 2, .Err(why))
+        assert !refused.done() && refused.of<Trade, Short>() is .Some(.Err(said)) && said == why
+    }
+}
+
+@derive(Copy, Eq, std.Json, Pod, Component)
+@Component(name: "asktown.Stall", view: "always")
+priv struct AskStall { of: ActorId, coins: u32 }
+
+@derive(Columns)
+priv struct AskTown { stalls: Column<AskStall> }
+
+@derive(Copy, Eq, Wire)
+priv struct AskIdle { bits: u32 }
+
+priv fn ask_town_starts(mut w: World<AskTown>, atlas: World<AskTown>, seed: u64) {
+    for actor in 1u32..3 {
+        let id = w.spawn()
+        let _ = w.state.stalls.insert(id, AskStall { of: ActorId { raw: actor }, coins: 400 })
+    }
+}
+
+priv fn ask_town_knows(w: World<AskTown>) -> Vec<ActorCommand<AskIdle>> { [] }
+
+priv fn ask_town_thinks(w: World<AskTown>, actor: ActorId, mut mind: Mind) -> AskIdle { AskIdle { bits: 0 } }
+
+priv fn ask_town_fold(move a: AskIdle, move b: AskIdle) -> AskIdle { AskIdle { bits: a.bits | b.bits } }
+
+priv fn ask_stall_of(w: World<AskTown>, actor: ActorId) -> Option<EntityId> { w.state.stalls.find { s => s.of == actor } }
+
+priv fn ask_buys(mut w: World<AskTown>, who: EntityId, trade: Trade) -> Result<(), Short> {
+    let .Some(stall) = w.state.stalls.get(who) else { return .Err(.Shut) }
+    match trade {
+        .Leave => { let _ = w.despawn(who) },
+        .Buy { for_price, .. } => {
+            if for_price > stall.coins { return .Err(.Coins { needs: for_price - stall.coins }) }
+            let _ = w.state.stalls.edit(who) { mut s => s.coins -= for_price }
+        },
+    }
+    .Ok(())
+}
+
+priv fn ask_trades(mut w: World<AskTown>, input: TickInput<AskIdle>) {
+    carry_out(mut w, input, ask_stall_of) { mut w, who, move trade: Trade => ask_buys(mut w, who, trade) }
+}
+
+priv fn ask_town() -> Game<AskTown, AskIdle> fails { Unordered } {
+    let rules: Rules<AskTown, AskIdle> = Rules.new()
+    rules.ask(ask_info<Trade, Short>(), ask_trades)
+    rules.game("asktown", 60, Play { init: ask_town_starts, last_commands: ask_town_knows, think: ask_town_thinks, coalesce: .Some(ask_town_fold) })?
+}
+
+test "a tick carries its asks out by actor, each in its order, and answers whoever asked" {
+    let game = ask_town()?
+    let w = game.start(.None, 0)?
+    let input: TickInput<AskIdle> = TickInput.new(0)
+    let (one, two) = (ActorId { raw: 1 }, ActorId { raw: 2 })
+    input.ask(two, Trade.Leave)
+    input.ask(one, Trade.Buy { what: 1, for_price: 300 })
+    input.ask(two, Trade.Buy { what: 1, for_price: 2 })
+    input.ask(one, Trade.Buy { what: 1, for_price: 300 })
+    // Nobody to carry it out for, and bytes that are no trade: neither is answered.
+    input.ask(ActorId { raw: 9 }, Trade.Leave)
+    input.add_ask(one, Asked { serial: 3, kind: Ask.kind<Trade>(), body: [7] })
+    assert [(a.actor.raw, a.ask.serial) for a in input.asks] == [(1u32, 1u32), (1, 2), (1, 3), (2, 1), (2, 2), (9, 1)]
+    game.step(mut w, input)
+    let answers = w.signals.answers<Trade, Short>()
+    assert [a.0.raw for a in answers] == [1u64, 1, 2]
+    assert answers[0].1 is .Ok(_) && answers[1].1 is .Err(why) && why == Short.Coins { needs: 200 } && answers[2].1 is .Ok(_)
+    // The stall that left has no more to say: what it asked after found nobody.
+    assert [a.serial for a in w.signals.all<Answered>()] == [1u32, 2, 1]
+}
+
+test "folding two commands loses no ask" {
+    let game = ask_town()?
+    let dropped = Sent { command: AskIdle { bits: 1 }, asks: [Asked.new(1, Trade.Leave), Asked.new(2, Trade.Leave)] }
+    let folded = game.coalesced_sent(dropped, Sent { command: AskIdle { bits: 4 }, asks: [Asked.new(3, Trade.Leave)] })
+    assert folded.command.bits == 5 && [a.serial for a in folded.asks] == [1u32, 2, 3]
+    assert !folded.fits() && Sent { command: AskIdle { bits: 0 } }.fits()
+}
+
+test "tools write and read an ask as JSON" {
+    let info = ask_info<Trade, Short>()
+    assert info.says.names() == ["Buy", "Leave"]
+    let text = "{\"Buy\":{\"for_price\":300,\"what\":7}}"
+    let asked = info.parse(1, text)?
+    assert asked.read<Trade>() == .Some(Trade.Buy { what: 7, for_price: 300 })
+    assert info.json(asked.body) == text && info.json([9]) == "null"
+    assert why_of(try info.parse(1, "{\"Steal\": 1}")) == "`test.Trade`: unknown variant `Steal`, expected `Buy` or `Leave`"
+    assert why_of(try info.parse(1, "{\"Buy\": {\"what\": 1}}")) == "`test.Trade`: missing field `for_price`"
+    let refused = Answered.new<Short>(EntityId { raw: 3 }, info.kind, 1, .Err(.Coins { needs: 5 }))
+    assert info.answer(refused) == "{\"done\":false,\"refused\":{\"Coins\":{\"needs\":5}}}"
+    assert info.answer(Answered.new<Short>(EntityId { raw: 3 }, info.kind, 1, .Ok(()))) == "{\"done\":true}"
+    assert ask_town()?.describe_asks() == "[{\"name\":\"test.Trade\",\"says\":[\"Buy\",\"Leave\"],\"version\":1}]"
+}
+
+@derive(Eq, Wire, Ask)
+@Ask(name: "test.Trade", size: 12)
+priv enum Trade2 { Leave, Buy { what: u32, for_price: u32 } }
+
+test "a change of shape changes the fingerprint" {
+    let turned = ask_info<Trade2, Short>()
+    assert turned.says.names() == ["Leave", "Buy"]
+    // Its variants in another order are other bytes.
+    let rules: Rules<AskTown, AskIdle> = Rules.new()
+    rules.ask(turned, ask_trades)
+    assert rules.layout().fingerprint != ask_town()?.layout.fingerprint
+}

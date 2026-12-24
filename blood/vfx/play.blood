@@ -1,0 +1,446 @@
+/// Playing an effect: an [[Instance]] at an age turned into what a renderer draws ([[Output]]). Every particle is a
+/// function of the instance's seed, its index and the age, never of a frame before: an effect drawn at a moment is
+/// the same on every client, in a replay, at any frame rate, and costs nothing while nobody looks at it.
+namespace ig.vfx
+
+/// What whoever plays an effect knows of the place it plays in. As declared: nothing (its origin came straight along
+/// its velocity, there is no ground, it plays on no body).
+pub trait Surroundings {
+    /// Whether it knows where the origin was ([[was]]).
+    fn follows(_place: Self) -> bool { false }
+    /// Where the instance's origin was `ago` seconds before now (none: it was not yet).
+    fn was(_place: Self, _ago: f32) -> Option<ig.math.Vec3> { .None }
+    /// Whether there is ground to know the height of ([[height]]).
+    fn grounded(_place: Self) -> bool { false }
+    /// The ground's height at (x, z) in the world, not finite where there is none: what debris and simulated
+    /// particles meet, and marks lie on.
+    fn height(_place: Self, _x: f32, _z: f32) -> f32 { -std.f32.INFINITY }
+    /// The bone named `name` of the body it plays on, if it has one.
+    fn bone(_place: Self, _name: str) -> Option<u32> { .None }
+    /// A point on that body's skin as it stands this frame, picked by three numbers 0..1, evenly by area over the
+    /// whole skin (no `bones`) or over the skin the bones named move: where it is in the world, and its outward
+    /// normal. None where there is no such skin.
+    fn surface(_place: Self, _pick: ig.math.Vec3, _bones: [u32]) -> Option<(ig.math.Vec3, ig.math.Vec3)> { .None }
+}
+
+/// Nothing round an effect.
+@derive(Copy)
+pub struct Nowhere {}
+impl Surroundings for Nowhere {}
+
+/// One effect being played.
+@derive(Copy)
+pub struct Instance {
+    pub effect: EffectId
+    /// Which of its kind it is: picks every particle's own randomness.
+    pub seed: u64 = 0
+    /// Seconds since it started.
+    pub age: f32
+    /// Where its origin is now, and the way it faces (forward; its frame's up is the world's).
+    pub origin: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub forward: ig.math.Vec3 = ig.math.Vec3.Z
+    /// Its origin's velocity, metres a second (what particles inherit, how far it travelled).
+    pub velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Where it is aimed at (a ribbon's `line` runs to it).
+    pub target: Option<ig.math.Vec3> = .None
+    /// Its size, a multiple of the authored one.
+    pub scale: f32 = 1.0
+    /// Its brightness and how much of it there is, a multiple.
+    pub intensity: f32 = 1.0
+    /// The share of it drawn beyond what the quality keeps (the significance budget's): its identity and cosmetic
+    /// layers are thinned by it, its gameplay ones never.
+    pub keep: f32 = 1.0
+    /// Where the renderer draws volumes ([[Renderer]]), how much of its `volume` layers is drawn against their
+    /// stand-ins (the layers marked `"without": "volumes"`): 1, the volumes alone; 0, the stand-ins alone, as where
+    /// volumes are not drawn; between, both, crossfaded (the volumes at that opacity, the stand-ins' intensity the
+    /// rest), so a volume handed over gives way to its flipbook over a few frames rather than at once.
+    pub volumes: f32 = 1.0
+    /// Its volumes' claim on the frame's march, 0 first ([[ig.render.VfxVolume]]'s `rank`): whoever plays sets it
+    /// from what matters most to the player.
+    pub rank: u32 = 0
+    /// The age it was let go at (a shot that struck, a cast that ended): every window closes there (its emitters
+    /// stop, its meshes and lights go, its ribbons draw in to where it stopped), what its emitters spawned lives out
+    /// its life, and its origin stays where it was then (`origin` and `velocity` are as they were then). Infinite
+    /// while it plays.
+    pub until: f32 = std.f32.INFINITY
+    /// The wind blowing where it plays, metres a second in the world: the air of an emitter with a `wind` moves with
+    /// as much of it, its drag carrying its particles along.
+    pub wind: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// What its player hands over for its file's `inputs`, by name: the rest play at their defaults.
+    pub inputs: Inputs = Inputs {}
+}
+
+/// Where its origin was `ago` seconds before now (none: it was not yet).
+priv fn origin_then<S: Surroundings>(instance: Instance, around: S, ago: f32) -> Option<ig.math.Vec3> {
+    if ago > instance.age + 1e-6 { return .None }
+    if Surroundings.follows(around) { return Surroundings.was(around, ago) }
+    // Let go: still since then, moving before.
+    let still = (instance.age - instance.until).max(0.0)
+    .Some(instance.origin.sub(instance.velocity.scale((ago - still).max(0.0))))
+}
+
+/// How a renderer has simulated layers played.
+@derive(Copy, Eq, Show, Default)
+pub enum Simulation {
+    /// Not at all: in closed form, as if they had no `simulate` (one only events spawn plays nothing), and the layers
+    /// marked `"without": "simulation"` stand in.
+    @std.Default(default)
+    Closed
+    /// Kept from frame to frame and stepped here ([[Sims]]), at `high` and `max`.
+    Here
+    /// Stepped and drawn on the GPU where it can draw them (handed over as records and births,
+    /// [[ig.render.VfxSimFrame]]), the rest stepped here.
+    OnGpu
+}
+
+/// What the renderer an output is for draws and does itself: whoever plays sets it from the renderer's own settings.
+/// Of a layer it does not draw, the layers marked `without` it stand in.
+@derive(Copy, Eq, Show, Default)
+pub struct Renderer {
+    /// It expands flipbook emitters itself (on the GPU at `high`): they are handed over as records
+    /// ([[ig.render.VfxEmitter]]) rather than expanded here into sprites (the same sprites).
+    pub expands: bool = false
+    /// It draws volumes ([[ig.render.VfxVolume]]), fog ([[ig.render.FogBlob]]: it has volumetric light) and marks on
+    /// the ground ([[ig.render.Decal]]).
+    pub volumes: bool = false
+    pub fog: bool = false
+    pub decals: bool = false
+    pub simulation: Simulation = .Closed
+}
+
+/// What effects make in a frame: hand its parts to the renderer's frame.
+pub struct Output {
+    pub renderer: Renderer = Renderer {}
+    /// What a player's "Reduce flashing" leaves of a flash (a share; whoever plays sets it), none as authored: each
+    /// `light` layer is held that share as far from its light over a [[STEADY]] window round it, its flicker and its
+    /// bursts with it.
+    pub reduce_flashing: Option<f32> = .None
+    /// Play this layer alone (its place among the effect's layers), exactly as it is played among the others: how a
+    /// tool measures what one layer hands over.
+    pub only: Option<u64> = .None
+    /// Every playing instance's simulation, kept from frame to frame (a run not played in a frame is dropped by
+    /// [[Output.clear]]).
+    pub sims: Sims = Sims {}
+    pub particles: Vec<ig.render.Particle> = []
+    pub effects: Vec<ig.render.EffectParticle> = []
+    pub sprites: Vec<ig.render.VfxSprite> = []
+    pub emitters: Vec<ig.render.VfxEmitter> = []
+    pub rows: Vec<ig.render.VfxRow> = []
+    pub ribbons: Vec<ig.render.VfxRibbon> = []
+    /// Every ribbon's points, one ribbon after another.
+    pub points: Vec<ig.render.RibbonPoint> = []
+    pub meshes: Vec<ig.render.VfxMesh> = []
+    pub lights: Vec<ig.render.PointLight> = []
+    pub materials: Vec<ig.render.VfxMaterial> = []
+    pub fog: Vec<ig.render.FogBlob> = []
+    pub volumes: Vec<ig.render.VfxVolume> = []
+    /// The debris thrown: pieces of the library to draw as the scene's meshes.
+    pub debris: Vec<ig.render.VfxDebris> = []
+    /// The marks projected on the ground.
+    pub decals: Vec<ig.render.Decal> = []
+    /// Objects broken into pieces of themselves: no effect does it, whoever plays adds what the game broke.
+    pub shattered: Vec<ig.render.Shattered> = []
+    /// The debris' triangles, at the levels drawn.
+    debris_triangles: u32 = 0
+    /// Each emitter's curves' row this frame.
+    curve_rows: Vec<CurveRow> = []
+    /// The bones an emitter names, as numbers.
+    bones: Vec<u32> = []
+}
+/// The row of the frame's rows holding the curves of the emitter at `layer` of an effect.
+@derive(Copy)
+priv struct CurveRow { effect: EffectId, layer: u32, row: u32 }
+
+/// A new frame: what the last made is cleared, and a simulation not played in it dropped.
+pub fn Output.clear(mut o: Output) {
+    o.sims.end_frame()
+    o.particles.clear()
+    o.effects.clear()
+    o.sprites.clear()
+    o.emitters.clear()
+    o.rows.clear()
+    o.ribbons.clear()
+    o.points.clear()
+    o.meshes.clear()
+    o.lights.clear()
+    o.materials.clear()
+    o.fog.clear()
+    o.volumes.clear()
+    o.debris.clear()
+    o.decals.clear()
+    o.shattered.clear()
+    o.debris_triangles = 0
+    o.curve_rows.clear()
+}
+
+/// The frame's effects as the renderer takes them. The particles, the effect particles, the lights and the debris
+/// go into the frame's own lists.
+pub fn Output.vfx(o: Output) -> ig.render.Vfx {
+    ig.render.Vfx {
+        sprites: o.sprites, ribbons: o.ribbons, points: o.points, meshes: o.meshes, materials: o.materials, fog: o.fog
+        emitters: o.emitters, rows: o.rows, volumes: o.volumes, sim: .Some(o.sims.frame()), decals: o.decals
+        shattered: o.shattered
+    }
+}
+
+/// `m`'s index among the frame's materials, added if new (none past the most a frame holds).
+priv fn material_slot(mut materials: Vec<ig.render.VfxMaterial>, m: ig.render.VfxMaterial) -> Option<u32> {
+    for i in 0..materials.len() { if materials[i] == m { return .Some(i.to_u32()) } }
+    if materials.len() >= ig.render.MAX_VFX_MATERIALS { return .None }
+    materials.push(m)
+    .Some(materials.len().to_u32() - 1)
+}
+
+// ---- Randomness and frames ----
+
+/// A number 0..1 from a seed and salts: the same everywhere.
+priv fn hash_of(seed: u64, a: u64, b: u64) -> f32 {
+    let x = seed ^ a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+    (stirred(x) >> 40).to_f32() * 5.9604645e-8
+}
+priv fn stirred(seed: u64) -> u64 {
+    let x = (seed ^ seed >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB)
+    x ^ x >> 31
+}
+/// A number from a seed and a salt, 32 bits of it: an emitter record's own randomness.
+priv fn seed_of(seed: u64, salt: u64) -> u32 {
+    (stirred(seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F) >> 32).to_u32()
+}
+/// The salt of the layer at `index`.
+priv fn salt_of(index: u64) -> u64 { index * 0x1_0000 }
+
+/// One particle's own numbers, 0..1: which of its emitter's it is, by what names each number.
+@derive(Copy)
+struct Rolls {
+    seed: u64
+    salt: u64
+    id: u64
+    /// How many a sphere's burst laid evenly is (0: not laid so): the two numbers that pick where on it (3 and 4) are
+    /// then its place in the burst, a golden spiral down the sphere, turned about its up by the seed.
+    laid: u32 = 0
+}
+fn Rolls.at(r: Rolls, k: u64) -> f32 {
+    if r.laid > 0 && r.id < r.laid.to_u64() {
+        if k == 3 { return (r.id.to_f32() + 0.5) / r.laid.to_f32() }
+        if k == 4 { return fraction(r.id.to_f32() * 0.618_034 + hash_of(r.seed, r.salt + 4, std.u64.MAX)) }
+    }
+    hash_of(r.seed, r.salt + k, r.id)
+}
+priv fn fraction(x: f32) -> f32 { x - x.trunc() }
+
+/// The effect's frame: right, up, forward (up the world's, unless it faces straight up or down).
+@derive(Copy)
+priv struct Basis {
+    right: ig.math.Vec3 = ig.math.Vec3.X
+    up: ig.math.Vec3 = ig.math.Vec3.UP
+    forward: ig.math.Vec3 = ig.math.Vec3.Z
+}
+priv fn basis_of(forward: ig.math.Vec3) -> Basis {
+    let f = forward.normalize_or(ig.math.Vec3.Z)
+    let world_up = if f.y.abs() > 0.98 { ig.math.Vec3 { x: 0.0, y: 0.0, z: -1.0 } } else { ig.math.Vec3.UP }
+    let right = world_up.cross(f).normalize_or_zero()
+    Basis { right, up: f.cross(right), forward: f }
+}
+/// `v` of the frame, in the world.
+@inline priv fn in_world(b: Basis, v: ig.math.Vec3) -> ig.math.Vec3 {
+    b.right.scale(v.x).add(b.up.scale(v.y)).add(b.forward.scale(v.z))
+}
+/// The frame a layer that may stand `upright` in the world is placed in.
+priv fn standing(b: Basis, upright: bool) -> Basis {
+    if !upright { return b }
+    let f = b.forward.horizontal().normalize_or(ig.math.Vec3.Z)
+    Basis { right: ig.math.Vec3.UP.cross(f), forward: f }
+}
+
+/// `p` turned `angle` radians about `axis` through the origin.
+priv fn turned_about(p: ig.math.Vec3, axis: ig.math.Vec3, angle: f32) -> ig.math.Vec3 {
+    let (s, c) = ig.math.sin_cos(angle)
+    let k = axis.normalize_or(ig.math.Vec3.UP)
+    p.scale(c).add(k.cross(p).scale(s)).add(k.scale(k.dot(p) * (1.0 - c)))
+}
+
+// ---- Playing ----
+
+/// A layer as an instance plays it: its size and brightness (the instance's times the layer's own, times what its
+/// formulas make of the instance's inputs), where it is from the instance's origin, in the world, its emitter's
+/// rate's multiple, and its effect's inputs.
+@derive(Copy)
+priv struct Placed {
+    scale: f32
+    intensity: f32
+    offset: ig.math.Vec3
+    /// What its emitter's spawns a second are times (its `rate`'s formula; 1 where it has none).
+    rate: f32
+    values: Values
+}
+priv fn driven_by(f: Option<Formula>, values: Values) -> f32 {
+    match f { .Some(f) => f.at(values).max(0.0), .None => 1.0 }
+}
+priv fn placed_layer(instance: Instance, layer: Layer, basis: Basis, values: Values) -> Placed {
+    Placed {
+        scale: instance.scale * layer.scale * driven_by(layer.scale_by, values)
+        intensity: instance.intensity * layer.intensity * driven_by(layer.intensity_by, values)
+        offset: in_world(basis, layer.offset.scale(instance.scale))
+        rate: match layer.what { .Sprites(e) => driven_by(e.rate_by, values), _ => 1.0 }
+        values
+    }
+}
+/// Driven to nothing by its inputs: nothing of it is there.
+priv fn driven_out(layer: Layer, placed: Placed) -> bool {
+    layer.driven() && !(placed.scale > 0.0 && placed.intensity > 0.0)
+}
+
+/// Whether `layer` is drawn where `renderer` draws, at `quality`, as `volumes` of the instance's volumes are: what
+/// the renderer does not draw is left to its stand-in (both a volume and its stand-in are drawn while one hands over
+/// to the other).
+priv fn shows_on(layer: Layer, renderer: Renderer, quality: Quality, volumes: f32) -> bool {
+    let decals = renderer.decals && quality.draws_decals()
+    let drawn = match layer.what {
+        .Volume(_) => volumes > 0.0, .Fog(_) => renderer.fog, .Decal(_) => decals, _ => true
+    }
+    if !drawn { return false }
+    match layer.without {
+        .None => true,
+        .Some(.Volumes) => volumes < 1.0,
+        .Some(.Fog) => !renderer.fog,
+        .Some(.Decals) => !decals,
+        .Some(.Simulation) => !(renderer.simulation != .Closed && quality >= .High),
+    }
+}
+
+/// Plays `instance` of `library` into `out`, as `quality` draws it, in what `around` knows of the place.
+pub fn play<S: Surroundings>(library: Library, instance: Instance, around: S, quality: Quality, mut out: Output) {
+    let effect = library.get(instance.effect) ?? return
+    if instance.age < 0.0 || instance.age > effect.last_shown(instance.until) { return }
+    let basis = basis_of(instance.forward)
+    let values = Values.of(effect.inputs, instance.inputs)
+    // Its simulated layers stepped to this age, where the renderer simulates.
+    let simulating = out.renderer.simulation != .Closed && quality >= .High && effect.simulates()
+    let run = SimRun {}
+    if simulating {
+        out.sims.choose(effect, out.renderer.simulation == .OnGpu)
+        hand_over(effect, instance, around, quality, basis, values, mut out.sims)
+        run = advance(effect, instance, around, quality, basis, values, mut out.sims)
+    }
+    // How much of its volumes is drawn against their stand-ins: none where volumes are not drawn.
+    let volumes: f32 = if out.renderer.volumes { unit_of(instance.volumes) } else { 0.0 }
+    for index in 0..effect.layers.len() {
+        let layer = effect.layers[index]
+        if !layer.drawn_at(quality) || !shows_on(layer, out.renderer, quality, volumes) { continue }
+        if out.only is .Some(only) && only != index { continue }
+        let salt = salt_of(index)
+        let placed = placed_layer(instance, layer, basis, values)
+        // A stand-in fading in as its volume fades out.
+        if layer.without == .Some(.Volumes) { placed.intensity *= 1.0 - volumes }
+        if driven_out(layer, placed) { continue }
+        // Emitters and debris are thinned piece by piece, by their roles' shares: what of them is there at this
+        // quality, thinned to what is drawn. The rest is drawn whole or not at all, by its highest role.
+        if layer.what is .Sprites(_) | .Debris(_) {
+            let shares = layer.role.shares(quality, instance.keep)
+            if shares.drawn <= 0.0 { continue }
+            let keep = shares.drawn / shares.present
+            match layer.what {
+                .Sprites(e) => {
+                    let on_gpu = simulating && out.sims.is_on_gpu(index)
+                    if on_gpu { continue }
+                    if simulating && e.sim is .Some(_) {
+                        draw_run(instance, around, index, e, placed, keep, run, mut out); continue
+                    }
+                    let at = Emission {
+                        effect: instance.effect, layer: index, start: layer.start,
+                        end: layer.end.min(effect.duration), present: shares.present, keep, salt
+                    }
+                    emit(instance, around, e, basis, placed, at, mut out)
+                },
+                .Debris(d) => {
+                    let at = Emission {
+                        effect: instance.effect, layer: index, start: layer.start,
+                        end: layer.end.min(effect.duration), present: shares.present, keep, salt
+                    }
+                    throw_debris(library, instance, around, d, basis, placed, at, quality, mut out)
+                },
+                _ => {},
+            }
+            continue
+        }
+        let role = layer.role.highest()
+        let significance: f32 = if role == .Gameplay { 1.0 } else { unit_of(instance.keep) }
+        if quality.keeps(role) * significance <= 0.0 { continue }
+        let after: f32 = if layer.what is .Ribbon(r) { fading(r) } else { 0.0 }
+        let shown = window_of(instance, effect, layer, after) ?? continue
+        match layer.what {
+            .Ribbon(r) => draw_ribbon(instance, around, r, basis, placed, shown, mut out),
+            .Mesh(m) => draw_mesh(instance, m, basis, placed, shown, mut out),
+            .Light(l) => draw_light(instance, l, placed, shown, mut out),
+            .Fog(f) => draw_fog(instance, f, placed, shown, mut out),
+            .Volume(v) => draw_volume(instance, v, basis, placed, shown, salt, mut out),
+            .Decal(d) => draw_decal(instance, around, d, basis, placed, shown, salt, mut out),
+            _ => {},
+        }
+    }
+    if simulating { out.sims.keep(run) }
+}
+
+/// Where an emitter's or a debris layer's spawning is: its layer's place and window, the share of it that is there
+/// at the quality drawn, the share of that drawn, and its layer's salt.
+@derive(Copy)
+struct Emission {
+    effect: EffectId
+    layer: u64
+    start: f32
+    end: f32
+    present: f32
+    keep: f32
+    salt: u64
+}
+/// The first of `n` bursting that are there where only a share of them is.
+fn Emission.burst(at: Emission, n: u32) -> u32 {
+    if at.present < 1.0 { (n.to_f32() * at.present - 1e-3).ceil().max(0.0).to_u32() } else { n }
+}
+
+/// A layer's window as an instance is in it: the seconds since it opened, where its curves are read (0..1: its share
+/// of the window, or of the `period` it runs them over again and again; 0 for a window that never ends and has no
+/// period), and the share of it a second is.
+@derive(Copy)
+priv struct Shown { t: f32, share: f32, rate: f32, repeats: bool }
+priv fn window_of(instance: Instance, effect: Effect, layer: Layer, after: f32) -> Option<Shown> {
+    let end = layer.end.min(effect.duration)
+    let t = instance.age - layer.start
+    if !(t >= 0.0 && instance.age <= end.min(instance.until + after)) { return .None }
+    .Some(match layer.period {
+        .Some(period) => Shown { t, share: fraction(t / period), rate: 1.0 / period, repeats: true },
+        .None => if end.is_finite() {
+            Shown { t, share: t / (end - layer.start), rate: 1.0 / (end - layer.start), repeats: false }
+        } else { Shown { t, share: 0.0, rate: 0.0, repeats: false } },
+    })
+}
+
+/// The age by which an instance let go at `until` (infinite: never) shows nothing: each layer's window closed (at its
+/// end, the effect's, or `until`), and what it drew then gone (its longest-lived particle; a ribbon drawn in; a held
+/// emitter's at once).
+fn Effect.last_shown(effect: Effect, until: f32) -> f32 {
+    let last: f32 = 0.0
+    for l in effect.layers {
+        let end = l.end.min(effect.duration).min(until).max(l.start)
+        let after: f32 = match l.what {
+            // A simulated particle may lie its `rest` past its life.
+            .Sprites(e) => if e.held && until.is_finite() { 0.0 } else { e.life.most + e.rest() },
+            .Debris(d) => d.life.most,
+            .Ribbon(r) => if until.is_finite() { fading(r) } else if r.source.spans() { 0.0 } else { r.length },
+            _ => 0.0,
+        }
+        last = last.max(end + after)
+    }
+    last
+}
+/// Seconds a simulated particle of it may lie once it settles.
+fn Emitter.rest(e: Emitter) -> f32 {
+    if e.sim is .Some(sim) && sim.collide is .Some(c) { c.rest ?? 0.0 } else { 0.0 }
+}
+
+/// How long the effect shows, its last particle's death included (an instance older than this draws nothing and may
+/// be let go): infinite for one played as long as it is kept.
+pub fn Effect.lasts(effect: Effect) -> f32 { effect.last_shown(std.f32.INFINITY) }
+/// How long an instance of it let go at the age `until` shows.
+pub fn Effect.lasts_until(effect: Effect, until: f32) -> f32 { effect.last_shown(until) }

@@ -1,0 +1,316 @@
+/// The ways between the server's threads: every channel there is, lent to each of them for as long as they run.
+///
+/// A thread takes from what is its own and puts into what is others'. Those that wait on sockets (the network threads,
+/// the [[Plane]]) are woken by whoever put something there: each leaves its waker in a [[Bell]] before it first looks,
+/// so nothing put after that look goes unheard. Those that wait on nothing else block on their channel, and end when it
+/// is closed.
+///
+/// **Bounded** is what clients and strangers fill: commands ([[INPUTS]]), words ([[SAYS]]) and asks ([[ASKS]]); past
+/// that they are dropped or refused where they came from. The rest is bounded by what there is (seats, partitions) or by
+/// its own accounting ([[Saves]], [[Reel]]).
+///
+/// **Rooms** are where a caller that may block (an HTTP request, on a worker's thread) waits for its answer
+/// ([[Desks.call]], [[Desks.ask]]): as many as may wait at once, each for [[PATIENCE]] at most. An answer that comes
+/// too late is known by its number and dropped by whoever has the room next.
+namespace ig.server
+
+pub const INPUTS: u64 = 4096
+pub const SAYS: u64 = 256
+pub const ASKS: u64 = 128
+pub const ROOMS: u64 = 32
+/// How long a blocking caller waits for the simulation or the control plane.
+pub const PATIENCE: u64 = 10 * SECOND
+const TOO_LONG: str = "the control plane took too long to answer: try again"
+const BUSY: str = "the server is busy"
+/// How often whoever waits looks whether the server stops.
+const LOOK: u64 = 100 * MS
+
+/// The waker of a thread that waits on sockets, once it has one.
+pub struct Bell { priv waker: std.sync.Mutex<Option<std.sys.Waker>> }
+
+pub fn Bell.new() -> Bell { Bell { waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None) } }
+
+/// `waker` wakes the thread that waits here.
+pub fn Bell.hang(b: Bell, move waker: std.sys.Waker) {
+    let before = b.waker.with { mut w => std.mem.replace(mut w, .Some(waker.share())) }
+    waker.release()
+    if move before is .Some(old) { old.release() }
+}
+
+pub fn Bell.ring(b: Bell) { b.waker.with { mut w => if w is .Some(one) { one.wake() } } }
+
+/// The thread waits no more.
+pub fn Bell.take_down(b: Bell) {
+    let before = b.waker.with { mut w => std.mem.replace(mut w, .None) }
+    if move before is .Some(old) { old.release() }
+}
+
+pub fn Bell.release(move b: Bell) {
+    let Bell { waker } = move b
+    if move waker.into_inner() is .Some(old) { old.release() }
+}
+
+/// A WebSocket whose upgrade the HTTP server answered, from `address` (which [[Guard.connect]] has counted), with what
+/// came after its request.
+pub linear struct Arrival {
+    pub fd: std.os.Fd
+    pub already: Vec<u8>
+    pub address: std.sys.IpAddr
+    /// Where it is from, as the proxy before the server says ([[country_of]]).
+    pub country: Option<str>
+}
+
+/// What a network thread takes from.
+pub struct Door {
+    pub mail: std.sync.Channel<Vec<ToNet>>
+    pub arrivals: std.sync.Channel<Arrival>
+    /// Storage of states that went, for the simulation to use again.
+    pub spares: std.sync.Channel<Vec<Outgoing>>
+    pub bell: Bell
+}
+
+priv struct Room { answers: std.sync.Channel<(u64, Answer)> }
+
+/// The queues that carry what only this game has: clients' commands for the simulation, what the builders made, and what
+/// each [[Projector]] is told.
+pub struct Works<S, C> {
+    pub inputs: std.sync.Channel<Input<C>>
+    pub made: std.sync.Channel<Made<S>>
+    pub shows: Vec<std.sync.Channel<(u64, ToShow<S, C>)>>
+}
+
+pub fn Works.new<S: std.Storable, C: std.Storable>() -> Works<S, C> {
+    let shows: Vec<std.sync.Channel<(u64, ToShow<S, C>)>> = []
+    for _ in 0..PROJECTORS { shows.push(std.sync.Channel.unbounded()) }
+    Works<S, C> { inputs: std.sync.Channel.new(INPUTS), made: std.sync.Channel.unbounded(), shows }
+}
+
+pub fn Works.release<S: std.Storable, C: std.Storable>(move w: Works<S, C>) {
+    let Works { inputs, made, shows } = move w
+    inputs.release()
+    made.release()
+    for show in move shows { show.release() }
+}
+
+/// The queues every server has, and what all its threads share.
+pub struct Desks {
+    /// The game's data, for whoever makes its rules or sends its files.
+    pub data: ig.data.Pack
+    /// Where analytics goes: offered, never waited for.
+    pub analytics: ig.analytics.Sink
+    /// For the simulation: who is seated and who left, and how links fare; operators' and clients' asks; words; what
+    /// the fleet said; how the keeper and the archivist get on.
+    pub seats: std.sync.Channel<ToRealm>
+    pub asks: std.sync.Channel<ToRealm>
+    pub says: std.sync.Channel<Said>
+    pub fleet: std.sync.Channel<FromPlane>
+    pub kept: std.sync.Channel<Kept>
+    pub reeled: std.sync.Channel<Reeled>
+    /// For the builders, the keeper and the archivist.
+    pub plans: std.sync.Channel<Plan>
+    pub saves: std.sync.Channel<Save>
+    pub reels: std.sync.Channel<Reeling>
+    /// Storage of states screenings sent, for them to use again.
+    pub shown: std.sync.Channel<Outgoing>
+    /// For the plane.
+    pub plane: std.sync.Channel<ToPlane>
+    pub plane_bell: Bell
+    /// For each network thread, and how many there are.
+    pub doors: Vec<Door>
+    /// What every network thread keeps to.
+    pub guard: Guard
+    /// What a page is told of WebTransport here, if it is served.
+    priv quic: std.sync.Mutex<Option<Offer>>
+    /// Commands dropped for want of room.
+    pub overflows: std.sync.Atomic<u64>
+    priv rooms: Vec<Room>
+    priv free: std.sync.Mutex<Vec<u64>>
+    priv next: std.sync.Atomic<u64>
+    /// How the server is to stop: 0 not yet, 1 cleanly, 2 (tests) as if the process died.
+    priv stopping: std.sync.Atomic<u32>
+    /// Why it stops, if it did not mean to.
+    priv trouble: std.sync.Mutex<Option<str>>
+}
+
+/// For a game played by `data`, `nets` network threads, `seats` clients at once and `per_address` connections from one
+/// address.
+pub fn Desks.new(
+    move data: ig.data.Pack, nets: u64, seats: u64, per_address: u64, move analytics: ig.analytics.Sink = ig.analytics.Sink.off()
+) -> Desks needs { std.sys.Random } fails { std.sys.IoError } {
+    errdefer analytics.release()
+    let guard = Guard.new(seats, per_address)?
+    let doors: Vec<Door> = []
+    for _ in 0..nets {
+        doors.push(Door {
+            mail: std.sync.Channel.unbounded(), arrivals: std.sync.Channel.unbounded(),
+            spares: std.sync.Channel.unbounded(), bell: Bell.new(),
+        })
+    }
+    let rooms: Vec<Room> = []
+    for _ in 0..ROOMS { rooms.push(Room { answers: std.sync.Channel.unbounded() }) }
+    Desks {
+        data, analytics, seats: std.sync.Channel.unbounded(), asks: std.sync.Channel.new(ASKS),
+        says: std.sync.Channel.new(SAYS), fleet: std.sync.Channel.unbounded(),
+        kept: std.sync.Channel.unbounded(), reeled: std.sync.Channel.unbounded(), plans: std.sync.Channel.unbounded(),
+        saves: std.sync.Channel.unbounded(), reels: std.sync.Channel.unbounded(),
+        shown: std.sync.Channel.new(PROJECTORS * SPARE_STATES), plane: std.sync.Channel.unbounded(),
+        plane_bell: Bell.new(), doors, guard, quic: std.sync.Mutex.new<Option<Offer>>(.None), overflows: std.sync.Atomic.new(0u64), rooms,
+        free: std.sync.Mutex.new([i for i in 0..ROOMS]), next: std.sync.Atomic.new(1u64),
+        stopping: std.sync.Atomic.new(0u32), trouble: std.sync.Mutex.new<Option<str>>(.None),
+    }
+}
+
+pub fn Desks.release(move d: Desks) needs { std.os.Libc } {
+    let Desks {
+        seats, asks, says, fleet, kept, reeled, plans, saves, reels, shown, plane, plane_bell, doors, guard,
+        quic, rooms, free, trouble, analytics, ..
+    } = move d
+    analytics.release()
+    seats.release()
+    asks.release()
+    says.release()
+    fleet.release()
+    kept.release()
+    reeled.release()
+    plans.release()
+    saves.release()
+    reels.release()
+    shown.release()
+    plane.release()
+    plane_bell.release()
+    guard.release_all()
+    let _ = quic.into_inner()
+    let _ = trouble.into_inner()
+    for door in move doors {
+        let Door { mail, arrivals, spares, bell } = move door
+        mail.release()
+        for arrival in move arrivals.into_vec() {
+            let Arrival { fd, .. } = move arrival
+            std.os.close_quiet(move fd)
+        }
+        spares.release()
+        bell.release()
+    }
+    for room in move rooms {
+        let Room { answers } = move room
+        answers.release()
+    }
+    let _ = free.into_inner()
+}
+
+// ---- telling ----
+
+/// `mail` for network thread `n`, which it hears now.
+pub fn Desks.tell(d: Desks, n: u64, move mail: Vec<ToNet>) {
+    // A thread that ended has nobody to tell.
+    let _ = d.doors[n].mail.send(mail)
+    d.doors[n].bell.ring()
+}
+
+/// `arrival` for network thread `n`; closed at once if that ended.
+pub fn Desks.arrive(d: Desks, n: u64, move arrival: Arrival) needs { std.sys.Net } {
+    match move d.doors[n].arrivals.send(move arrival) {
+        .Ok(_) => d.doors[n].bell.ring(),
+        .Err(.Closed { item } | .Full { item }) => {
+            let Arrival { fd, address, .. } = move item
+            std.sys.Net.close_quiet(move fd)
+            d.guard.disconnect(address)
+        },
+    }
+}
+
+/// `what` for whoever speaks with the fleet, which hears it now.
+pub fn Desks.tell_plane(d: Desks, move what: ToPlane) {
+    let _ = d.plane.send(what)
+    d.plane_bell.ring()
+}
+
+/// `answer`, for whoever asked: a network thread, or a room.
+pub fn Desks.answer(d: Desks, ask: Ask, move answer: Answer) {
+    let desk = ask.desk.to_u64()
+    if desk < d.doors.len() {
+        d.tell(desk, [.Answer { id: ask.id, answer }])
+    } else if desk - d.doors.len() < d.rooms.len() {
+        let _ = d.rooms[desk - d.doors.len()].answers.send((ask.id, answer))
+    }
+}
+
+/// WebTransport is served as `offer` says from now on.
+fn Desks.offer(d: Desks, move offer: Offer) {
+    let _ = d.quic.with { mut o => std.mem.replace(mut o, .Some(offer.clone())) }
+}
+
+/// The JSON a page asks for before it opens a session, if there is WebTransport here.
+pub fn Desks.offered(d: Desks) -> Option<str> {
+    d.quic.with { mut o => match o { .Some(offer) => .Some(offer.json()), .None => .None } }
+}
+
+// ---- asking, and waiting for the answer ----
+
+/// Asks as `put` says, with where the answer goes, and waits for it: none if every room is taken, `put` found no room
+/// for the question, nobody answered in time, or the server stops.
+pub fn Desks.ask(d: Desks, put: Ask -> bool, patience: u64 = PATIENCE) -> Option<Answer> needs { std.sys.Clock } {
+    let .Some(room) = d.free.with({ mut free => free.try_pop() }) else { return .None }
+    let id = d.next.fetch_add(1, .Relaxed)
+    let answer: Option<Answer> = .None
+    if put(Ask { desk: (d.doors.len() + room).to_u32(), id }) {
+        let until = std.sys.Clock.now() + patience
+        loop {
+            let left = until.saturating_sub(std.sys.Clock.now())
+            if left == 0 || d.is_stopping() { break }
+            match d.rooms[room].answers.recv_timeout(std.num.min(left, LOOK)) {
+                .Ok((of, said)) => if of == id {
+                    answer = .Some(said)
+                    break
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    d.free.with({ mut free => free.push(room) })
+    answer
+}
+
+/// What the control plane answers `request`, or why there is no answer (for people).
+pub fn Desks.call(d: Desks, request: ig.cluster.ControlRequest, patience: u64 = PATIENCE) -> Result<ig.cluster.ControlReply, str>
+    needs { std.sys.Clock } {
+    let answer = d.ask({ ask =>
+        d.tell_plane(.Call { ask, request: request.clone() })
+        true
+    }, patience)
+    match move answer {
+        .Some(.Control(said)) => said,
+        _ => .Err(TOO_LONG),
+    }
+}
+
+// ---- stopping ----
+
+/// The server is to save, end every session and stop.
+pub fn Desks.stop(d: Desks) {
+    let _ = d.stopping.compare_exchange(0u32, 1u32, .Relaxed, .Relaxed)
+}
+
+/// The same because a part of it cannot go on: `why`, which is what the server ends with (the first there is).
+pub fn Desks.fail_with(d: Desks, move why: str) {
+    d.trouble.with { mut t => if t is .None { t = .Some(why.clone()) } }
+    d.stop()
+}
+
+/// Why it stops, if it did not mean to.
+pub fn Desks.trouble(d: Desks) -> Option<str> { d.trouble.with({ mut t => t.clone() }) }
+
+/// Tests: stop as if the process died: nothing more saved or said.
+pub fn Desks.crash(d: Desks) { d.stopping.store(2u32, .Relaxed) }
+
+pub fn Desks.is_stopping(d: Desks) -> bool { d.stopping.load(.Relaxed) != 0 }
+fn Desks.is_crashing(d: Desks) -> bool { d.stopping.load(.Relaxed) == 2 }
+
+/// A line of the server's log.
+pub fn note(text: str) needs { std.sys.Stdio } {
+    let line = "integra-server: $text\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+}
+
+/// The same of what is wrong.
+pub fn note_trouble(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("integra-server: $text") }

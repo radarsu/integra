@@ -1,0 +1,271 @@
+/// The order things are drawn in by a depth or a rank: greatest first, equal ones as they were pushed.
+///
+/// A key is held as one word, its order above its index: ascending words are then descending `f32.total_cmp`
+/// keys, signed zeros and NaNs ordered (Herf's float flip, inverted: https://stereopsis.com/radix.html), and no
+/// two are the same while the indices rise as they are pushed. What a frame sorts is mostly last frame's order,
+/// keyed again, so lists in order end at the first look; keys that repeat are counted; nearly ordered lists are
+/// finished by insertion while that stays cheap; the rest are packed words up to a couple of hundred, and above it
+/// a radix sort of the keys' digits, the ones all keys share skipped.
+namespace ig.render
+
+pub struct DepthOrder { priv words: Vec<u64> = [], priv scratch: Vec<u64> = [], priv counts: Vec<u32> = [] }
+
+/// Above this many, a list of a few distinct keys (layers, emitters at one depth each) is counted.
+priv const FEW: u64 = 128
+/// Up to this many a comparison sort beats the radix passes' fixed costs.
+priv const COMPARED: u64 = 160
+/// From this many up to [[SPREAD]] a list is first dealt into places by how far each key lies between the ends.
+priv const DEALT: u64 = 64
+priv const SPREAD: u64 = 512
+/// From this many a digit is 11 bits wide (three passes cover any key), below it 8 (the prefix sums cost less
+/// than the pass they save).
+priv const WIDE: u64 = 2048
+/// Neighbours at the end of the list among which descents are counted first.
+priv const PROBE: u64 = 256
+
+/// Bits whose ascending order is `f32.total_cmp`'s descending one: every bit but the sign flipped where the sign
+/// is clear. Its own inverse.
+@inline
+priv fn descending(bits: u32) -> u32 { bits ^ (if bits >> 31 == 0 { 0x7fff_ffff } else { 0 }) }
+
+@inline
+pub fn DepthOrder.clear(mut o: DepthOrder) { o.words.clear() }
+
+@inline
+pub fn DepthOrder.len(o: DepthOrder) -> u64 { o.words.len() }
+
+/// `index` is above every one pushed before it.
+@inline
+pub fn DepthOrder.push(mut o: DepthOrder, key: f32, index: u32) {
+    o.words.push(descending(key.to_bits()).to_u64() << 32 | index.to_u64())
+}
+
+/// The `i`th's index, and its key.
+@inline
+pub fn DepthOrder.index(o: DepthOrder, i: u64) -> u32 { (o.words[i] & 0xffff_ffff).to_u32() }
+@inline
+pub fn DepthOrder.key(o: DepthOrder, i: u64) -> f32 {
+    std.f32.from_bits(descending((o.words[i] >> 32).to_u32()))
+}
+
+/// Keeps the first `n`.
+pub fn DepthOrder.truncate(mut o: DepthOrder, n: u64) { if n < o.words.len() { o.words.truncate(n) } }
+
+/// Greatest key first. Allocates nothing once warm.
+pub fn DepthOrder.sort(mut o: DepthOrder) {
+    let n = o.words.len()
+    let ordered = ordered_words(o.words)
+    if ordered == n { return }
+    if ordered == 1 && falling_words(o.words) { o.words.reverse(); return }
+    if n > FEW && repeats(o.words) && o.count_keys() { return }
+    let dealt = n >= DEALT && n <= SPREAD
+    // (Dealing a list out takes as long as insertion does where every tenth is out of its place.)
+    if (n <= 20 || nearly_ordered(o.words, if dealt { 16 } else { 4 })) && inserted(mut o.words, std.num.max(n * 2, 400)) {
+        return
+    }
+    if dealt && o.deal() { return }
+    if n > COMPARED { o.radix() } else { o.words.sort_unstable() }
+}
+
+/// Deals the words into 256 places even over the span of their keys, then sorts them by insertion: linear where the
+/// keys are spread, given up where they crowd (or are infinite).
+priv fn DepthOrder.deal(mut o: DepthOrder) -> bool {
+    let n = o.words.len()
+    let low = std.f32.INFINITY
+    let high = -std.f32.INFINITY
+    for i in 0..n {
+        let key = o.key(i)
+        low = lesser(low, key)
+        high = greater(high, key)
+    }
+    let scale = 255.0 / (high - low)
+    if !(high - low).is_finite() || !scale.is_finite() { return false }
+    while o.scratch.len() < n { o.scratch.push(0) }
+    let next: [u32; 256] = [0; 256]
+    for i in 0..n { next[dealt_to(o.key(i), high, scale)] += 1 }
+    let sum: u32 = 0
+    for place in 0..256 {
+        let count = next[place]
+        next[place] = sum
+        sum += count
+    }
+    for i in 0..n {
+        let place = dealt_to(o.key(i), high, scale)
+        o.scratch[next[place].to_u64()] = o.words[i]
+        next[place] += 1
+    }
+    std.mem.swap(mut o.words, mut o.scratch)
+    o.words.truncate(n)
+    inserted(mut o.words, n * 8)
+}
+
+@inline
+priv fn dealt_to(key: f32, high: f32, scale: f32) -> u64 {
+    std.num.min(((high - key) * scale).to_i32_sat().to_u32().to_u64(), 255)
+}
+
+/// Sixteen keys sampled across the list are at most eight different ones.
+priv fn repeats(words: [u64]) -> bool {
+    let sample: [u32; 16] = [0; 16]
+    for i in 0..16 { sample[i] = (words[i * words.len() / 16] >> 32).to_u32() }
+    let again: u32 = 0
+    for i in 1..16 {
+        let seen: u32 = 0
+        for j in 0..i { seen |= if sample[i] == sample[j] { 1 } else { 0 } }
+        again += seen
+    }
+    again >= 8
+}
+
+/// A key's count, in the slot of a small hash table it was given.
+@derive(Copy)
+priv struct KeyCount { key: u32 = 0, count: u32 = 0 }
+priv const KEY_SLOTS: u64 = 64
+
+/// The slot of `key` in `slots`, or the free one it would take.
+@inline
+priv fn count_slot(slots: [KeyCount], key: u32) -> u64 requires slots.len() == KEY_SLOTS {
+    let at = (key.wrapping_mul(0x9e37_79b1) >> 26).to_u64()
+    while slots[at].count != 0 && slots[at].key != key { at = (at + 1) % KEY_SLOTS }
+    at
+}
+
+/// Sorts a list of at most sixteen distinct keys: one pass counts each, one places them, in the order they are in.
+/// False, with nothing moved, when there are more.
+priv fn DepthOrder.count_keys(mut o: DepthOrder) -> bool {
+    let slots: [KeyCount; 64] = [KeyCount {}; 64]
+    let ranked: [u64; 16] = [std.u64.MAX; 16]
+    let found: u64 = 0
+    for word in o.words {
+        let key = (word >> 32).to_u32()
+        let at = count_slot(slots, key)
+        if slots[at].count == 0 {
+            if found == 16 { return false }
+            slots[at].key = key
+            ranked[found] = word >> 32 << 32 | at
+            found += 1
+        }
+        slots[at].count += 1
+    }
+    ranked.sort_unstable()
+    let next: [u32; 64] = [0; 64]
+    let sum: u32 = 0
+    for rank in ranked[..found] {
+        let at = rank % KEY_SLOTS
+        next[at] = sum
+        sum += slots[at].count
+    }
+    let n = o.words.len()
+    while o.scratch.len() < n { o.scratch.push(0) }
+    for word in o.words {
+        let at = count_slot(slots, (word >> 32).to_u32())
+        o.scratch[next[at].to_u64()] = word
+        next[at] += 1
+    }
+    std.mem.swap(mut o.words, mut o.scratch)
+    o.words.truncate(n)
+    true
+}
+
+/// How many from the start are in order (at least one, of any).
+priv fn ordered_words(words: [u64]) -> u64 {
+    let n = words.len()
+    if n < 2 { return n }
+    if words[1] < words[0] { return 1 }
+    let i: u64 = 1
+    while i + 8 <= n {
+        let falls: u32 = 0
+        for k in 0..8 { falls |= if words[i + k] < words[i + k - 1] { 1 } else { 0 } }
+        if falls != 0 { break }
+        i += 8
+    }
+    while i < n && words[i] >= words[i - 1] { i += 1 }
+    i
+}
+
+/// Every word is below the one before it.
+priv fn falling_words(words: [u64]) -> bool {
+    for i in 1..words.len() { if words[i] >= words[i - 1] { return false } }
+    true
+}
+
+/// At most one in `most` of the last neighbours falls.
+priv fn nearly_ordered(words: [u64], most: u64) -> bool {
+    let n = words.len()
+    let from = n.saturating_sub(PROBE)
+    let falls: u64 = 0
+    for i in from + 1..n { falls += if words[i] < words[i - 1] { 1 } else { 0 } }
+    falls * most <= n - from
+}
+
+/// Insertion sort that gives up once it has moved more than `budget` words.
+priv fn inserted(mut words: [u64], budget: u64) -> bool {
+    let moved: u64 = 0
+    for i in 1..words.len() {
+        let word = words[i]
+        let j = i
+        while j > 0 && words[j - 1] > word {
+            words[j] = words[j - 1]
+            j -= 1
+        }
+        words[j] = word
+        moved += i - j
+        if moved > budget { return false }
+    }
+    true
+}
+
+/// Least significant digit first, over the keys alone: words that share a key stay in the order they are in,
+/// which is their indices'.
+priv fn DepthOrder.radix(mut o: DepthOrder) {
+    let n = o.words.len()
+    let bits: u32 = if n < WIDE { 8 } else { 11 }
+    let digits: u32 = if n < WIDE { 4 } else { 3 }
+    let buckets = 1u64 << bits.to_u64()
+    while o.scratch.len() < n { o.scratch.push(0) }
+    if o.counts.len() < 3 * 2048 { o.counts = Vec.filled(3 * 2048, 0u32) }
+    count_digits(o.words, mut o.counts[..digits.to_u64() * buckets], digits)
+    for digit in 0..digits {
+        let shift = (32 + digit * bits).to_u64()
+        let base = digit.to_u64() * buckets
+        let first = o.counts[base + ((o.words[0] >> shift) & (buckets - 1))]
+        if first.to_u64() == n { continue }
+        let sum: u32 = 0
+        for bucket in base..base + buckets {
+            let count = o.counts[bucket]
+            o.counts[bucket] = sum
+            sum += count
+        }
+        scatter(o.words, mut o.scratch, mut o.counts[base..base + buckets], shift, buckets - 1)
+        std.mem.swap(mut o.words, mut o.scratch)
+        o.words.truncate(n)
+    }
+}
+
+priv fn count_digits(words: [u64], mut counts: [u32], digits: u32) {
+    for i in 0..counts.len() { counts[i] = 0 }
+    if digits == 3 {
+        for word in words {
+            counts[(word >> 32) & 0x7ff] += 1
+            counts[2048 + ((word >> 43) & 0x7ff)] += 1
+            counts[4096 + (word >> 54)] += 1
+        }
+    } else {
+        for word in words {
+            counts[(word >> 32) & 0xff] += 1
+            counts[256 + ((word >> 40) & 0xff)] += 1
+            counts[512 + ((word >> 48) & 0xff)] += 1
+            counts[768 + (word >> 56)] += 1
+        }
+    }
+}
+
+/// Each word to the next place of its digit's bucket.
+priv fn scatter(from: [u64], mut to: [u64], mut next: [u32], shift: u64, mask: u64) {
+    for word in from {
+        let bucket = (word >> shift) & mask
+        let at = next[bucket]
+        next[bucket] = at + 1
+        to[at.to_u64()] = word
+    }
+}

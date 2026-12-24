@@ -1,0 +1,580 @@
+/// Dividing Brotli's three streams of symbols (literals, commands, distances) into blocks that share
+/// their statistics, and joining the statistics that hardly differ (RFC 7932, sections 6 and 7). Both
+/// ways are Google's (MIT): [[BlockSplitter]] decides as the symbols go by, and [[split_blocks]]
+/// finds the best path through a set of codes it refines, which is slower and better.
+namespace ig.codec
+
+/// The most types of block, and the most codes, a stream may have.
+priv const MOST_TYPES: u64 = 256
+
+/// Consecutive blocks of a stream: the type and how many symbols each has.
+priv struct BlockSplit {
+    kinds: Vec<u8> = []
+    lengths: Vec<u32> = []
+    /// How many different `kinds` there are.
+    many: u64 = 0
+}
+
+/// Counts of an alphabet's symbols, `symbols` for each histogram and one histogram after another.
+priv struct Histograms { symbols: u64, counts: Vec<u32> }
+
+priv fn histograms(symbols: u64, n: u64) -> Histograms { Histograms { symbols, counts: Vec.filled(symbols * n, 0u32) } }
+
+@inline
+priv fn histogram(h: Histograms, i: u64) -> [u32] { h.counts.view_of()[i * h.symbols..(i + 1) * h.symbols] }
+
+@inline
+priv fn count_in(mut h: Histograms, i: u64, symbol: u64) { h.counts[i * h.symbols + symbol] += 1 }
+
+priv fn histogram_count(h: Histograms) -> u64 { h.counts.len() / h.symbols }
+
+@inline(never)
+priv fn add_counts(mut to: [u32], more: [u32]) {
+    let n = to.len()
+    let from = more[0..n]
+    for i in 0..n { to[i] = to[i] + from[i] }
+}
+
+/// `sum` becomes what `a` and `b` count together.
+@inline(never)
+priv fn sum_counts(mut sum: [u32], a: [u32], b: [u32]) {
+    let n = sum.len()
+    let left = a[0..n]
+    let right = b[0..n]
+    for i in 0..n { sum[i] = left[i] + right[i] }
+}
+
+/// Decides, whenever enough symbols came, whether they are more of the current type of block, a
+/// return to the one before, or a new type. Every type has a histogram for each of `contexts`.
+priv struct BlockSplitter {
+    contexts: u64
+    symbols: u64
+    least: u64
+    threshold: f32
+    most: u64
+    split: BlockSplit
+    kept: Histograms
+    /// What came since the last decision.
+    fresh: Vec<u32>
+    filled: u64 = 0
+    target: u64
+    /// The current type and the one before it, and the entropy of each one's contexts.
+    recent: [u64; 2] = [0, 0]
+    recent_bits: [[f32; 13]; 2] = [[0.0; 13]; 2]
+    merges: u64 = 0
+}
+
+priv fn block_splitter(contexts: u64, symbols: u64, least: u64, threshold: f32) -> BlockSplitter {
+    BlockSplitter {
+        contexts
+        symbols
+        least
+        threshold
+        most: MOST_TYPES / contexts
+        split: BlockSplit {}
+        kept: histograms(symbols, 0)
+        fresh: Vec.filled(symbols * contexts, 0u32)
+        target: least
+    }
+}
+
+@inline
+priv fn take_symbol(mut s: BlockSplitter, context: u64, symbol: u64) {
+    s.fresh[context * s.symbols + symbol] += 1
+    s.filled += 1
+    if s.filled == s.target { decide(mut s) }
+}
+
+/// Ends the block that is being gathered.
+@inline(never)
+priv fn decide(mut s: BlockSplitter) {
+    let n = s.symbols
+    let length = std.num.max(s.filled, s.least).to_u32()
+    s.filled = 0
+    let bits: [f32; 13] = [0.0; 13]
+    for i in 0..s.contexts { bits[i] = coded_bits(s.fresh.view_of()[i * n..(i + 1) * n]) }
+    if s.split.kinds.is_empty() {
+        keep_new(mut s, length, bits)
+        s.recent_bits[1] = bits
+        return
+    }
+    let joined: [[f32; 13]; 2] = [[0.0; 13]; 2]
+    let worse: [f32; 2] = [0.0, 0.0]
+    let both: [u32; 704] = [0; 704]
+    for j in 0u64..2 {
+        for i in 0..s.contexts {
+            let old = histogram(s.kept, s.recent[j] * s.contexts + i)
+            sum_counts(mut both[0..n], s.fresh.view_of()[i * n..(i + 1) * n], old)
+            joined[j][i] = coded_bits(both[0..n])
+            worse[j] += joined[j][i] - bits[i] - s.recent_bits[j][i]
+        }
+    }
+    if s.split.many < s.most && worse[0] > s.threshold && worse[1] > s.threshold {
+        keep_new(mut s, length, bits)
+        return
+    }
+    if worse[1] < worse[0] - 20.0 {
+        s.recent = [s.recent[1], s.recent[0]]
+        s.recent_bits = [joined[1], s.recent_bits[0]]
+        s.split.kinds.push(s.recent[0].to_u8())
+        s.split.lengths.push(length)
+        s.merges = 0
+        s.target = s.least
+    } else {
+        s.split.lengths[s.split.lengths.len() - 1] += length
+        s.recent_bits[0] = joined[0]
+        if s.split.many == 1 { s.recent_bits[1] = joined[0] }
+        s.merges += 1
+        if s.merges > 1 { s.target += s.least }
+    }
+    let at = s.recent[0] * s.contexts * n
+    let end = at + s.contexts * n
+    let kept = s.kept.counts.slice_mut(at, end)
+    add_counts(mut kept, s.fresh)
+    std.slice.fill(mut s.fresh, 0)
+}
+
+/// Makes what is gathered the first block of a new type.
+priv fn keep_new(mut s: BlockSplitter, length: u32, bits: [f32; 13]) {
+    let kind = s.split.many
+    s.split.kinds.push(kind.to_u8())
+    s.split.lengths.push(length)
+    s.split.many += 1
+    s.kept.counts.append_copy(s.fresh)
+    std.slice.fill(mut s.fresh, 0)
+    s.recent = [kind, s.recent[0]]
+    s.recent_bits = [bits, s.recent_bits[0]]
+    s.merges = 0
+    s.target = s.least
+}
+
+/// How [[split_blocks]] goes about a stream: the codes it starts from, how many symbols each is
+/// sampled from, and the bits another block costs.
+@derive(Copy)
+priv struct SplitPlan { symbols: u64, most: u64, per_code: u64, stride: u64, switch_bits: f32 }
+
+priv const LITERAL_PLAN: SplitPlan = SplitPlan { symbols: 256, most: 100, per_code: 544, stride: 70, switch_bits: 28.1 }
+priv const COMMAND_PLAN: SplitPlan = SplitPlan { symbols: 704, most: 50, per_code: 530, stride: 40, switch_bits: 13.5 }
+priv const DISTANCE_PLAN: SplitPlan = SplitPlan { symbols: 544, most: 50, per_code: 544, stride: 40, switch_bits: 14.6 }
+
+/// Streams shorter than this stay in one block.
+priv const SHORTEST_SPLIT: u64 = 128
+priv const REFINEMENTS: u64 = 3
+
+/// Divides `data`, symbols below `plan.symbols`, into blocks.
+priv fn split_blocks(data: [u16], plan: SplitPlan) -> BlockSplit {
+    let n = data.len()
+    if n == 0 { return BlockSplit { kinds: [], lengths: [], many: 1 } }
+    if n < SHORTEST_SPLIT { return BlockSplit { kinds: [0], lengths: [n.to_u32()], many: 1 } }
+    let many = std.num.min(n / plan.per_code + 1, plan.most)
+    let codes = sampled_codes(data, plan, many)
+    let kinds: Vec<u8> = Vec.filled(n, 0u8)
+    let blocks: u64 = 1
+    for _ in 0..REFINEMENTS {
+        blocks = best_path(data, plan.switch_bits, codes, mut kinds)
+        many = renumber(mut kinds)
+        codes = histograms(plan.symbols, many)
+        for i in 0..n { count_in(mut codes, kinds[i].to_u64(), data[i].to_u64()) }
+    }
+    joined_blocks(data, plan.symbols, kinds, blocks)
+}
+
+@inline
+priv fn next_random(mut seed: u32) -> u64 {
+    seed = seed.wrapping_mul(16807)
+    seed.to_u64()
+}
+
+priv fn count_run(mut h: Histograms, i: u64, data: [u16]) {
+    for x in data { count_in(mut h, i, x.to_u64()) }
+}
+
+/// `many` histograms of short runs of `data`, first one from each part of it and then at random.
+priv fn sampled_codes(data: [u16], plan: SplitPlan, many: u64) -> Histograms {
+    let codes = histograms(plan.symbols, many)
+    let n = data.len()
+    let seed: u32 = 7
+    let part = n / many
+    for i in 0..many {
+        let at = n * i / many
+        if i > 0 { at += next_random(mut seed) % part }
+        if at + plan.stride >= n { at = n - plan.stride - 1 }
+        count_run(mut codes, i, data[at..at + plan.stride])
+    }
+    seed = 7
+    let rounds = (2 * n / plan.stride + 100 + many - 1) / many * many
+    for i in 0..rounds {
+        let at = next_random(mut seed) % (n - plan.stride + 1)
+        count_run(mut codes, i % many, data[at..at + plan.stride])
+    }
+    codes
+}
+
+/// Gives each symbol of `data` the code of `codes` that makes the whole cheapest, where going over to
+/// another code costs `switch_bits`. Returns the number of blocks.
+///
+/// Every code carries what it would have cost to end in it so far, less the cheapest; one that falls
+/// behind by a switch is as good as a switch from the cheapest there, which its bit in `switched`
+/// notes for the way back.
+priv fn best_path(data: [u16], switch_bits: f32, codes: Histograms, mut kinds: [u8]) -> u64 {
+    let many = histogram_count(codes)
+    let n = data.len()
+    if many <= 1 {
+        std.slice.fill(mut kinds, 0)
+        return 1
+    }
+    let lanes = (many + 7) / 8
+    let costs = symbol_costs(codes, lanes * 8)
+    let behind: [f32; 104] = [0.0; 104]
+    let switched: Vec<u8> = Vec.filled(n * lanes, 0u8)
+    let ways = switched.view_of_mut()
+    for i in 0..n {
+        let row = costs.view_of()[data[i].to_u64() * lanes * 8..(data[i].to_u64() + 1) * lanes * 8]
+        let switch = if i < 2000 { switch_bits * (0.77 + 0.07 * i.to_f32() / 2000.0) } else { switch_bits }
+        kinds[i] = step_codes(mut behind[0..lanes * 8], row, switch, mut ways[i * lanes..(i + 1) * lanes])
+    }
+    let blocks: u64 = 1
+    let kind = kinds[n - 1]
+    for back in 1..n {
+        let i = n - 1 - back
+        if switched[i * lanes + kind.to_u64() / 8] >> (kind & 7) & 1 != 0 && kinds[i] != kind {
+            kind = kinds[i]
+            blocks += 1
+        }
+        kinds[i] = kind
+    }
+    blocks
+}
+
+/// Adds one symbol's cost under every code and returns the code that is cheapest then.
+@inline
+priv fn step_codes(mut behind: [f32], row: [f32], switch: f32, mut ways: [u8]) -> u8 {
+    let lanes = ways.len()
+    let costs = row[0..lanes * 8]
+
+    let least = std.simd.f32x8.splat(1.0e38)
+    for v in 0..lanes {
+        let sum = std.simd.f32x8.load_slice(behind, v * 8) + std.simd.f32x8.load_slice(costs, v * 8)
+        std.simd.f32x8.store_slice(sum, mut behind, v * 8)
+        least = std.simd.f32x8.min(sum, least)
+    }
+    let best = std.simd.f32x8.splat(std.simd.f32x8.reduce_min(least))
+    let limit = std.simd.f32x8.splat(switch)
+    let kind: u64 = 0
+    let found = false
+    for v in 0..lanes {
+        let sum = std.simd.f32x8.load_slice(behind, v * 8)
+        if !found {
+            let same = (sum == best).bitmask()
+            if same != 0 {
+                kind = v * 8 + same.trailing_zeros().to_u64()
+                found = true
+            }
+        }
+        let lag = sum - best
+        ways[v] = (lag >= limit).bitmask().to_u8()
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(lag, limit), mut behind, v * 8)
+    }
+    kind.to_u8()
+}
+
+/// What each symbol costs under each code, a row of `stride` for a symbol. A code there is not costs
+/// more than any other.
+priv fn symbol_costs(codes: Histograms, stride: u64) -> Vec<f32> {
+    let costs: Vec<f32> = Vec.filled(codes.symbols * stride, 1.0e6f32)
+    for i in 0..histogram_count(codes) {
+        let counts = histogram(codes, i)
+        let total = log2_count(sum_of(counts))
+        for x in 0..codes.symbols {
+            costs[x * stride + i] = if counts[x] == 0 { total + 2.0 } else { total - log2_count(counts[x].to_u64()) }
+        }
+    }
+    costs
+}
+
+/// Numbers `kinds` in the order they come, and returns how many there are.
+priv fn renumber(mut kinds: [u8]) -> u64 {
+    let name: [u16; 256] = [256; 256]
+    let next: u16 = 0
+    for x in mut kinds {
+        let kind = x.to_u64()
+        if name[kind] == 256 {
+            name[kind] = next
+            next += 1
+        }
+        x = name[kind].to_u8()
+    }
+    next.to_u64()
+}
+
+/// The blocks of `kinds`, with those that lose least by it given the same type.
+priv fn joined_blocks(data: [u16], symbols: u64, kinds: [u8], blocks: u64) -> BlockSplit {
+    let lengths: Vec<u32> = Vec.with_capacity(blocks)
+    let own = histograms(symbols, blocks)
+    let start: u64 = 0
+    for i in 0..data.len() {
+        count_in(mut own, lengths.len(), data[i].to_u64())
+        if i + 1 == data.len() || kinds[i] != kinds[i + 1] {
+            lengths.push((i + 1 - start).to_u32())
+            start = i + 1
+        }
+    }
+    let grouped = clustered(own, MOST_TYPES)
+    let split = BlockSplit { kinds: [], lengths: [], many: histogram_count(grouped.histograms) }
+    for i in 0..blocks {
+        let kind = grouped.of[i].to_u8()
+        let last = split.kinds.len()
+        if last > 0 && split.kinds[last - 1] == kind {
+            split.lengths[last - 1] += lengths[i]
+        } else {
+            split.kinds.push(kind)
+            split.lengths.push(lengths[i])
+        }
+    }
+    split
+}
+
+/// Histograms joined to fewer, and which of them each one went into.
+priv struct Clusters { histograms: Histograms, of: Vec<u32> }
+
+/// Two clusters and what joining them would add to the bits, less than nothing where it pays.
+@derive(Copy)
+priv struct Pair { a: u32, b: u32, joined_bits: f32, gain: f32 }
+
+/// Clusters as they are joined.
+priv struct Joining {
+    sums: Histograms
+    totals: Vec<u64>
+    bits: Vec<f32>
+    /// How many histograms went into each.
+    sizes: Vec<u32>
+    of: Vec<u32>
+    /// The clusters there still are.
+    left: Vec<u32> = []
+    /// Candidates, the best of them first and the others in no order.
+    pairs: Vec<Pair> = []
+}
+
+/// How many histograms are joined among themselves before their clusters meet all the others'.
+priv const JOINED_AT_ONCE: u64 = 64
+
+/// Joins the histograms `from` as long as that saves bits, and down to `most` of them whatever it
+/// costs.
+priv fn clustered(from: Histograms, most: u64) -> Clusters {
+    let n = histogram_count(from)
+    let j = Joining {
+        sums: Histograms { symbols: from.symbols, counts: from.counts.clone() }
+        totals: Vec.from_fn(n, { i => sum_of(histogram(from, i)) })
+        bits: Vec.from_fn(n, { i => population_cost(histogram(from, i), sum_of(histogram(from, i))) })
+        sizes: Vec.filled(n, 1u32)
+        of: Vec.from_fn(n, { i => i.to_u32() })
+    }
+    let left: Vec<u32> = []
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + JOINED_AT_ONCE, n)
+        j.left = Vec.from_fn(end - at, { i => (at + i).to_u32() })
+        join_pairs(mut j, at, end, most, JOINED_AT_ONCE * JOINED_AT_ONCE / 2)
+        left.append_copy(j.left)
+        at = end
+    }
+    if n > JOINED_AT_ONCE {
+        let many = left.len()
+        j.left = left
+        join_pairs(mut j, 0, n, most, std.num.min(64 * many, many / 2 * many))
+    } else {
+        j.left = left
+    }
+    settle(from, mut j)
+}
+
+priv fn better_pair(p: Pair, q: Pair) -> bool {
+    if p.gain != q.gain { p.gain < q.gain } else { p.b - p.a < q.b - q.a }
+}
+
+/// Joins pairs of `j.left`, best first; `at` to `end` are the histograms these came of.
+priv fn join_pairs(mut j: Joining, at: u64, end: u64, most: u64, room: u64) {
+    j.pairs.clear()
+    let n = j.left.len()
+    for a in 0..n {
+        for b in a + 1..n { weigh_pair(mut j, a, b, room) }
+    }
+    let limit: f32 = 0.0
+    let least: u64 = 1
+    while j.left.len() > least {
+        if j.pairs.is_empty() || j.pairs[0].gain >= limit {
+            if least == most || j.pairs.is_empty() { return }
+            limit = 1.0e38
+            least = most
+            continue
+        }
+        let best = j.pairs[0]
+        let kept = best.a.to_u64()
+        let gone = best.b.to_u64()
+        let sum: [u32; 704] = [0; 704]
+        let symbols = j.sums.symbols
+        sum_counts(mut sum[0..symbols], histogram(j.sums, kept), histogram(j.sums, gone))
+        let joined = j.sums.counts.slice_mut(kept * symbols, (kept + 1) * symbols)
+        std.slice.copy_from(mut joined, sum[0..symbols])
+        j.totals[kept] += j.totals[gone]
+        j.bits[kept] = best.joined_bits
+        j.sizes[kept] += j.sizes[gone]
+        for i in at..end { if j.of[i] == best.b { j.of[i] = best.a } }
+        j.left.retain { x => x != best.b }
+        let held: u64 = 0
+        for i in 0..j.pairs.len() {
+            let p = j.pairs[i]
+            if p.a == best.a || p.b == best.a || p.a == best.b || p.b == best.b { continue }
+            if held > 0 && better_pair(p, j.pairs[0]) {
+                j.pairs[held] = j.pairs[0]
+                j.pairs[0] = p
+            } else {
+                j.pairs[held] = p
+            }
+            held += 1
+        }
+        j.pairs.truncate(held)
+        let where_kept: u64 = 0
+        for i in 0..j.left.len() { if j.left[i] == best.a { where_kept = i } }
+        for i in 0..j.left.len() { if i != where_kept { weigh_pair(mut j, where_kept, i, room) } }
+    }
+}
+
+/// Puts the `a`th and `b`th of `j.left` among the pairs, if joining them could be worth it.
+priv fn weigh_pair(mut j: Joining, a: u64, b: u64, room: u64) {
+    let first = std.num.min(j.left[a], j.left[b])
+    let second = std.num.max(j.left[a], j.left[b])
+    let x = first.to_u64()
+    let y = second.to_u64()
+    let gain = 0.5 * naming_gain(j.sizes[x].to_u64(), j.sizes[y].to_u64()) - j.bits[x] - j.bits[y]
+    let joined: f32 = 0.0
+    if j.totals[x] == 0 {
+        joined = j.bits[y]
+    } else if j.totals[y] == 0 {
+        joined = j.bits[x]
+    } else {
+        let limit = if j.pairs.is_empty() { 1.0e38f32 } else { std.num.max(j.pairs[0].gain, 0.0) }
+        let sum: [u32; 704] = [0; 704]
+        let symbols = j.sums.symbols
+        sum_counts(mut sum[0..symbols], histogram(j.sums, x), histogram(j.sums, y))
+        joined = population_cost(sum[0..symbols], j.totals[x] + j.totals[y])
+        if joined >= limit - gain { return }
+    }
+    let pair = Pair { a: first, b: second, joined_bits: joined, gain: gain + joined }
+    if !j.pairs.is_empty() && better_pair(pair, j.pairs[0]) {
+        if j.pairs.len() < room { j.pairs.push(j.pairs[0]) }
+        j.pairs[0] = pair
+    } else if j.pairs.len() < room {
+        j.pairs.push(pair)
+    }
+}
+
+/// What naming one cluster of `a + b` takes less than naming two of `a` and of `b`, twice over.
+priv fn naming_gain(a: u64, b: u64) -> f32 {
+    let c = a + b
+    a.to_f32() * log2_count(a) + b.to_f32() * log2_count(b) - c.to_f32() * log2_count(c)
+}
+
+/// Gives every histogram of `from` the cluster that suits it best and numbers the clusters in the
+/// order they come.
+priv fn settle(from: Histograms, mut j: Joining) -> Clusters {
+    let n = histogram_count(from)
+    let symbols = from.symbols
+    let sum: [u32; 704] = [0; 704]
+    for i in 0..n {
+        let own = histogram(from, i)
+        let total = sum_of(own)
+        let best = j.of[if i == 0 { 0 } else { i - 1 }]
+        if total > 0 {
+            sum_counts(mut sum[0..symbols], own, histogram(j.sums, best.to_u64()))
+            let best_bits = population_cost(sum[0..symbols], total + j.totals[best.to_u64()]) - j.bits[best.to_u64()]
+            for c in j.left {
+                if c == best { continue }
+                sum_counts(mut sum[0..symbols], own, histogram(j.sums, c.to_u64()))
+                let bits = population_cost(sum[0..symbols], total + j.totals[c.to_u64()]) - j.bits[c.to_u64()]
+                if bits < best_bits {
+                    best_bits = bits
+                    best = c
+                }
+            }
+        }
+        j.of[i] = best
+    }
+    let name: Vec<u32> = Vec.filled(n, LEAF)
+    let out = Clusters { histograms: histograms(symbols, 0), of: Vec.with_capacity(n) }
+    for i in 0..n {
+        let cluster = j.of[i].to_u64()
+        if name[cluster] == LEAF {
+            name[cluster] = histogram_count(out.histograms).to_u32()
+            for _ in 0..symbols { out.histograms.counts.push(0) }
+        }
+        let at = name[cluster].to_u64() * symbols
+        let cluster_counts = out.histograms.counts.slice_mut(at, at + symbols)
+        add_counts(mut cluster_counts, histogram(from, i))
+        out.of.push(name[cluster])
+    }
+    out
+}
+
+/// Evens out counts that are nearly the same, or nearly none, where the code lengths they lead to
+/// then take fewer bits to say than the worse code costs.
+priv fn smooth_counts(mut counts: [u32]) {
+    let n = counts.len()
+    while n > 0 && counts[n - 1] == 0 { n -= 1 }
+    let used: u64 = 0
+    let rarest: u32 = 1 << 30
+    for i in 0..n {
+        if counts[i] > 0 {
+            used += 1
+            rarest = std.num.min(rarest, counts[i])
+        }
+    }
+    if used < 16 { return }
+    if rarest < 4 && n - used < 6 {
+        for i in 1..n - 1 { if counts[i - 1] > 0 && counts[i] == 0 && counts[i + 1] > 0 { counts[i] = 1 } }
+    }
+    if used < 28 { return }
+    // Runs that are good as they are stay so.
+    let fixed: [bool; 705] = [false; 705]
+    let start: u64 = 0
+    for i in 1..n + 1 {
+        if i < n && counts[i] == counts[start] { continue }
+        let run = i - start
+        if run >= 7 || run >= 5 && counts[start] == 0 { for k in start..i { fixed[k] = true } }
+        start = i
+    }
+    let stride: u64 = 0
+    let sum: u64 = 0
+    let near = third_of(counts, 0) + 420
+    for i in 0..n + 1 {
+        let far = i == n || fixed[i] || i > 0 && fixed[i - 1]
+        if !far {
+            let count = 256 * counts[i].to_u64()
+            far = count + STREAK < near || count >= near + STREAK
+        }
+        if far {
+            if stride >= 4 || stride >= 3 && sum == 0 {
+                let even = if sum == 0 { 0 } else { std.num.max((sum + stride / 2) / stride, 1) }
+                for k in i - stride..i { counts[k] = even.to_u32() }
+            }
+            stride = 0
+            sum = 0
+            near = 0
+            if i + 2 < n { near = third_of(counts, i) + 420 } else if i < n { near = 256 * counts[i].to_u64() }
+        }
+        stride += 1
+        if i < n {
+            sum += counts[i].to_u64()
+            if stride >= 4 { near = (256 * sum + stride / 2) / stride }
+            if stride == 4 { near += 120 }
+        }
+    }
+}
+
+/// How far a count may lie from its run's mean, in 256ths.
+priv const STREAK: u64 = 1240
+
+/// The mean of three counts, in 256ths.
+priv fn third_of(counts: [u32], at: u64) -> u64 {
+    256 * (counts[at].to_u64() + counts[at + 1].to_u64() + counts[at + 2].to_u64()) / 3
+}

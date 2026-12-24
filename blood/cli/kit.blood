@@ -1,0 +1,182 @@
+/// `kit`: build a kit recipe at its three levels of detail and draw them on a patch of ground in daylight: a picture a
+/// level, near, mid and far, top to bottom, framed alike (so what each level keeps can be compared), each slot in its
+/// preview's look; with what each level counts against the kit's budget. Its `model` parts are baked here, from the
+/// kits' folder.
+namespace ig.cli
+
+/// Build a kit recipe at its three levels of detail and render them, with triangles against its budget.
+@derive(cli.Command)
+priv struct KitArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+    /// Where to write the PNG.
+    @cli.Command(value_name: "PNG")
+    out: str
+    /// The kits' folder its `model` parts are named from.
+    ///
+    /// By default the nearest folder above the recipe called `kits`, else the recipe's own.
+    @cli.Command(value_name: "DIR")
+    root: Option<str>
+    /// Size of each picture, WIDTHxHEIGHT.
+    size: str = "960x640"
+    /// Where the camera stands round the kit, degrees (0: in front, on +Z; 90: on +X).
+    yaw: f32 = 30.0
+    /// Distance from the camera to the kit's middle, metres (default: it fills the frame).
+    distance: Option<f32>
+    /// Height of the camera over the kit's middle, as a share of the distance.
+    pitch: f32 = 0.25
+    /// Direction towards the sun, X,Y,Z.
+    sun: Option<str>
+    /// A settlement recipe whose materials draw the slots named after them, as that town draws them.
+    ///
+    /// The other slots keep their preview's look.
+    @cli.Command(value_name: "FILE")
+    town: Option<str>
+}
+
+pub fn kit(mut p: Program)
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+    } {
+    p.offer<KitArgs>("kit") { a => try a.run() }
+}
+
+/// The nearest folder above `recipe` called `kits`, else its own.
+priv fn kits_root(recipe: str) -> str {
+    let at = std.path.parent(recipe) ?? ""
+    while !at.is_empty() {
+        if file_name(at) == "kits" { return at }
+        at = std.path.parent(at) ?? ""
+    }
+    std.path.parent(recipe) ?? ""
+}
+
+priv const LEVEL_NAMES: [str; 3] = ["near", "mid", "far"]
+
+/// The model recipe `path` under `root`, baked into a detail mesh.
+priv fn bake_part(root: str, path: str) -> ig.detail.Mesh needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let baked = bake(std.path.join(root, path))?
+    let at: Vec<ig.math.Vec3> = [v.position for v in baked.vertices]
+    let normals: Vec<ig.math.Vec3> = [v.normal for v in baked.vertices]
+    ig.detail.from_triangles(at, normals, baked.indices, 0)
+}
+
+/// Each of the kit's slots as `town` draws the material of its name, else as its preview.
+priv fn slot_dressings(
+    k: ig.detail.Kit, town: Option<ig.settlement.Recipe>
+) -> Vec<Dressing> {
+    let grey = ig.math.Vec3.splat(0.5)
+    let out: Vec<Dressing> = []
+    for s in k.slots {
+        if town is .Some(t) {
+            if t.materials.get_view(s) is .Some(m) {
+                out.push(town_dressing(t, m, grey))
+                continue
+            }
+        }
+        let .Some(slot) = k.recipe.slots.get_view(s) else { continue }
+        let p = slot.preview
+        out.push(Dressing {
+            pattern: p.pattern, unit: p.scale, color: ig.math.hex_linear(p.color) ?? grey, roughness: p.roughness,
+            emissive: p.emissive
+        })
+    }
+    out
+}
+
+/// A detail mesh as the renderer draws it, each material dressed so; `worn` its weatherings by the renderer's names.
+fn dressed_vertices(
+    mesh: ig.detail.Mesh, looks: [Dressing], worn: [ig.render.WeatheringId], own_color: bool
+) -> Vec<ig.render.BuiltVertex> {
+    let out: Vec<ig.render.BuiltVertex> = Vec.with_capacity(mesh.vertices.len())
+    for v in mesh.vertices {
+        let look = looks[v.material.to_u64()]
+        let dressed = ig.render.Built {
+            pattern: look.pattern, unit: look.unit, roughness: look.roughness, emissive: look.emissive
+            weathering: worn[v.material.to_u64()], along_level: v.along_level, seed: v.seed, ground: v.ground
+        }
+        out.push(dressed.vertex(
+            v.position, v.normal, if own_color { v.color } else { look.color },
+            ig.render.OnFace { u: v.u, rise: v.rise, height: v.height, ends: v.ends }
+        ))
+    }
+    out
+}
+
+priv fn KitArgs.run(
+    a: KitArgs
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    let (width, height) = parse_size(a.size)?
+    let sun = if a.sun is .Some(text) { parse_xyz(text)? } else { SUN }
+    let text = read_text(a.recipe)?
+    let k = ig.detail.Kit.from_json(text) catch { why => fail Failed { why: "${a.recipe}: ${why.why}" } }
+    let root = a.root ?? kits_root(a.recipe)
+    let began = std.sys.Clock.now()
+    let models: Map<str, ig.detail.Mesh> = Map.new()
+    for path in k.models() { models.insert(path.clone(), bake_part(root, path)?) }
+    let bake_ms = milliseconds(began)
+    // Every level: what a client pays once for each kit and binding of its slots.
+    let began = std.sys.Clock.now()
+    let built = k.build({ path => models.lookup(path) }, .All) catch { why => fail Failed { why: why.why } }
+    let generate_ms = milliseconds(began)
+    let solid = k.build({ path => models.lookup(path) }, .Solid) catch { why => fail Failed { why: why.why } }
+    let levels: Vec<std.json.Value> = []
+    let budget = k.recipe.budget
+    for l in ig.detail.Lod.ALL {
+        let mesh = built.level(l)
+        levels.push(ig.kernel.json_object([
+            ("level", ig.kernel.json_str(LEVEL_NAMES[l.pick(0u64, 1u64, 2u64)])), ("triangles", json_u64(mesh.triangles())),
+            ("solid_triangles", json_u64(solid.level(l).triangles())), ("vertices", json_u64(mesh.vertices.len())),
+            ("budget", json_u64(budget.at(l))),
+            ("gpu_bytes", json_u64(mesh.vertices.len() * ig.gpu.Packed.size<ig.render.BuiltVertex>() + mesh.indices.len() * 4))
+        ]))
+    }
+    let over: Option<str> = match (try k.check_budget(built)) { .Ok(_) => .None, .Err(why) => .Some(why.why) }
+    let bounds = built.near.bounds()
+    let centre = bounds.center()
+    let size = bounds.max.sub(bounds.min).max_element().max(0.2)
+
+    let fov_y = radians(35.0)
+    let distance = (a.distance ?? size * 0.62 / ig.math.tan(fov_y * 0.5) + size * 0.5).max(0.3)
+    let (sin, cos) = ig.math.sin_cos(radians(a.yaw))
+    let up = distance * a.pitch
+    let flat = (distance * distance - up * up).max(0.01).sqrt()
+    let eye = centre.add(ig.math.vec3(sin * flat, up, cos * flat))
+
+    let began = std.sys.Clock.now()
+    let r = open_renderer(width, height, ig.render.Settings {})?
+    let lighting = r.light.models.daylight(sun)
+    lighting.shadow_distance = (distance * 3.0).max(10.0)
+    let (vertices, indices) = ground_patch((distance * 6.0).max(30.0), 120)
+    let ground = r.meshes.statics.upload(mut r.core, vertices, indices, .Ground)
+    let town: Option<ig.settlement.Recipe> = .None
+    if a.town is .Some(path) { town = .Some(town_recipe(path)?) }
+    let looks = slot_dressings(k, town)
+    let worn = [r.weatherings.intern(l.weathering) for l in looks]
+    let pictures: Vec<Image> = []
+    for l in ig.detail.Lod.ALL {
+        let mesh = built.level(l)
+        let id = r.meshes.statics.upload_built(mut r.core, dressed_vertices(mesh, looks, worn, false), mesh.indices)
+        let laid = Laid {}
+        laid.put(ground, ig.render.MeshInstance {})
+        laid.put(id, ig.render.MeshInstance {})
+        pictures.push(picture_of(mut r, laid.frame(
+                ig.render.Camera { eye, target: centre, fov_y, near: 0.02, far: 2000.0 }, lighting
+        ))?)
+        r.meshes.statics.remove(mut r.core, id)
+    }
+    tiled(pictures, 1).save(a.out)?
+    let told = ig.kernel.json_object([
+        ("recipe", ig.kernel.json_str(a.recipe)), ("name", ig.kernel.json_str(k.recipe.name)), ("slots", json_strs(k.slots)),
+        ("lods", json_f32s([k.until().x, k.until().y])), ("levels", ig.kernel.json_list(levels)),
+        ("within_budget", json_bool(over.is_none())), ("budget", json_text_or_null(over)),
+        ("bounds", ig.kernel.json_list([json_point_to(bounds.min, 1000.0), json_point_to(bounds.max, 1000.0)])),
+        ("bake_models_ms", json_tenths(bake_ms)), ("generate_ms", json_rounded(generate_ms, 100.0)),
+        ("out", ig.kernel.json_str(a.out)), ("rows", json_strs(["near", "mid", "far"])),
+        ("adapter", ig.kernel.json_str(adapter_told(r.core.gpu))), ("render_ms", json_tenths(milliseconds(began)))
+    ])
+    r.close()
+    told
+}

@@ -1,0 +1,158 @@
+/// Pictures onto canvases: shapes and images in order, and each group that is faded, filtered, cut or masked on a
+/// layer of its own that is then laid on what lies below (resvg's renderer).
+namespace ig.model.vector
+
+/// On a transparent canvas, `transform` from the picture's units to pixels.
+pub fn Picture.draw(p: Picture, width: u32, height: u32, transform: Affine) -> Canvas {
+    let canvas = Canvas.new(width, height)
+    let w = width.to_i32()
+    let h = height.to_i32()
+    let limits = Cells { left: -2 * w, top: -2 * h, right: 3 * w, bottom: 3 * h }
+    paint_group(p.root, transform, limits, mut canvas)
+    canvas
+}
+
+/// Layers reach no further than `limits`.
+priv fn paint_group(g: Group, outer: Affine, limits: Cells, mut canvas: Canvas) {
+    let transform = outer.then_after(g.transform)
+    if g.opacity == 1.0 && g.clip.is_empty() && g.mask.is_empty() && g.filters.is_empty() {
+        return paint_nodes(g.nodes, transform, limits, mut canvas)
+    }
+    // Filters work upright: what is turned is laid down turned, once they are done.
+    let turn = if g.filters.is_empty() { Affine {} } else { transform.turn() }
+    let back = turn.inverse() ?? return
+    let reach = (limits.to_rect().transformed(back) ?? return).cells()
+    let upright = back.then_after(transform)
+    let area = reach_of_group(g).transformed(upright) ?? return
+    let cells = if g.filters.is_empty() {
+        let left = area.left.floor().to_i32().wrapping_sub(2)
+        let top = area.top.floor().to_i32().wrapping_sub(2)
+        Cells {
+            left,
+            top,
+            right: left.wrapping_add(area.width().ceil().to_i32()).wrapping_add(4),
+            bottom: top.wrapping_add(area.height().ceil().to_i32()).wrapping_add(4),
+        }
+    } else { area.spanned() }.within(reach) ?? return
+    let dx = area.left - (area.left - cells.left.to_f32())
+    let dy = area.top - (area.top - cells.top.to_f32())
+    let moved = Affine.translation(-dx, -dy).then_after(upright)
+    let layer = Canvas.new(cells.width(), cells.height())
+    paint_nodes(g.nodes, moved, reach, mut layer)
+    for f in g.filters { layer.filter(f, moved) }
+    for clip in g.clip { cut(mut layer, clip, moved) }
+    for mask in g.mask { show_through(mut layer, mask, moved, reach) }
+    if turn.is_identity() { return canvas.draw(layer, cells.left, cells.top, g.opacity, .Over) }
+    let texture = Texture {
+        quality: .Bilinear,
+        opacity: g.opacity,
+        transform: Affine.translation(cells.left.to_f32(), cells.top.to_f32()),
+    }
+    canvas.fill_with(Outline.of_rect(cells.to_rect()), texture, layer, false, turn)
+}
+
+/// How it turns and skews, but for how it scales and moves.
+priv fn Affine.turn(t: Affine) -> Affine {
+    let sx = t.sx.hypot(t.ky)
+    let sy = t.kx.hypot(t.sy)
+    Affine { sx: t.sx / sx, ky: t.ky / sx, kx: t.kx / sy, sy: t.sy / sy }
+}
+
+priv fn paint_nodes(nodes: [Node], transform: Affine, limits: Cells, mut canvas: Canvas) {
+    for n in nodes {
+        match n {
+            .Group(g) => paint_group(g, transform, limits, mut canvas)
+            .Shape(s) => if !s.is_hidden { paint_shape(s, transform, limits, mut canvas) }
+            .Image(i) => if !i.is_hidden {
+                let path = Outline.of_rect(i.area())
+                canvas.fill_with(path, Texture { quality: i.quality }, i.pixels, false, transform)
+            }
+        }
+    }
+}
+
+/// What it takes up, a unit to a pixel.
+fn Image.area(i: Image) -> Rect {
+    Rect { left: 0.0, top: 0.0, right: i.pixels.width.to_f32(), bottom: i.pixels.height.to_f32() }
+}
+
+priv fn paint_shape(s: Shape, transform: Affine, limits: Cells, mut canvas: Canvas) {
+    match s.fill {
+        .Some(.Paint(paint)) => fill_shape(s, paint, transform, .Over, mut canvas)
+        .Some(.Pattern(p)) => if has_inside(s) && tile_of(p, transform, limits) is .Some(tile) {
+            canvas.fill_with(s.path, tile.texture, tile.image, s.even_odd, transform)
+        }
+        .None => {}
+    }
+    let stroke = s.stroke ?? return
+    match s.stroke_ink {
+        .Some(.Paint(paint)) => canvas.stroke(s.path, paint, stroke, transform)
+        .Some(.Pattern(p)) => if tile_of(p, transform, limits) is .Some(tile) {
+            canvas.stroke_with(s.path, tile.texture, tile.image, stroke, transform)
+        }
+        .None => {}
+    }
+}
+
+priv struct Tile { image: Canvas, texture: Texture }
+
+/// One tile of a pattern, as large as it will be seen; none where that is not a pixel.
+priv fn tile_of(p: Pattern, transform: Affine, limits: Cells) -> Option<Tile> {
+    let (sx, sy) = transform.then_after(p.transform).scale()
+    let width = (p.area.width() * sx).round().to_u32()
+    let height = (p.area.height() * sy).round().to_u32()
+    if width == 0 || height == 0 { return .None }
+    let image = Canvas.new(width, height)
+    paint_nodes(p.root.nodes, Affine.scaling(sx, sy), limits, mut image)
+    let place = p.transform
+        .then_after(Affine.translation(p.area.left, p.area.top))
+        .then_after(Affine.scaling(1.0 / sx, 1.0 / sy))
+    .Some(Tile { image, texture: Texture { repeats: true, opacity: p.opacity, transform: place } })
+}
+
+priv fn has_inside(s: Shape) -> bool { s.path.bounds() is .Some(r) && r.width() != 0.0 && r.height() != 0.0 }
+
+priv fn fill_shape(s: Shape, paint: Paint, transform: Affine, blend: Blend, mut canvas: Canvas) {
+    if has_inside(s) { canvas.fill(s.path, paint, s.even_odd, transform, blend) }
+}
+
+/// Clear all of `layer` that is outside `clip`.
+priv fn cut(mut layer: Canvas, clip: Clip, transform: Affine) {
+    // Drawn as holes in black.
+    let around = Canvas.new(layer.width, layer.height)
+    for i in 0..around.pixels.len() / 4 { around.pixels[i * 4 + 3] = 255 }
+    paint_clip(clip.root, transform.then_after(clip.transform), .Clear, mut around)
+    for inner in clip.within { cut(mut layer, inner, transform) }
+    layer.keep(Vec.from_fn(around.pixels.len() / 4, { i => 255 - around.pixels[i * 4 + 3] }))
+}
+
+priv fn paint_clip(g: Group, transform: Affine, blend: Blend, mut canvas: Canvas) {
+    for n in g.nodes {
+        match n {
+            .Shape(s) => if !s.is_hidden && s.fill is .Some(.Paint(paint)) {
+                fill_shape(s, paint, transform, blend, mut canvas)
+            }
+            .Image(_) => {}
+            .Group(inner) => {
+                let at = transform.then_after(inner.transform)
+                if inner.clip.is_empty() { paint_clip(inner, at, blend, mut canvas) } else {
+                    let layer = Canvas.new(canvas.width, canvas.height)
+                    paint_clip(inner, at, .Over, mut layer)
+                    for clip in inner.clip { cut(mut layer, clip, at) }
+                    canvas.draw(layer, 0, 0, 1.0, .Xor)
+                }
+            }
+        }
+    }
+}
+
+/// Keep of `layer` what `mask` lets through.
+priv fn show_through(mut layer: Canvas, mask: Mask, transform: Affine, limits: Cells) {
+    let light = Canvas.new(layer.width, layer.height)
+    let area = coverage(Outline.of_rect(mask.area), transform, layer.width, layer.height)
+    paint_group(mask.root, transform, limits, mut light)
+    light.keep(area)
+    for inner in mask.within { show_through(mut layer, inner, transform, limits) }
+    layer.keep(if mask.by_alpha { Vec.from_fn(light.pixels.len() / 4, { i => light.pixels[i * 4 + 3] }) }
+        else { light.luminance() })
+}

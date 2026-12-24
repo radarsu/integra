@@ -41,9 +41,10 @@
 //! commands with; only what is drawn moves.
 //!
 //! The same seed shakes the same way at the same times, so a replay or a screenshot is
-//! repeatable, but none of this is simulation: plain `f32` math with the standard library's
-//! functions. Nothing allocates per frame: [`Dilations`] has a fixed capacity, the rest is fixed
-//! size. Nothing here names a game; strikes, figures and sounds are whatever the game's data says.
+//! repeatable, but none of this is simulation: but for the springs (`integra_math::spring`), plain
+//! `f32` math with the standard library's functions. Nothing allocates per frame: [`Dilations`] has
+//! a fixed capacity, the rest is fixed size. Nothing here names a game; strikes, figures and sounds
+//! are whatever the game's data says.
 
 pub mod attenuation;
 pub mod camera;

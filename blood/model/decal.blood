@@ -1,0 +1,152 @@
+/// Decals: SVG drawn on the CPU ([[ig.model.vector]]) into one atlas per model, with mipmaps, ready to upload.
+///
+/// SVG is the texture format models already write well: faces, emblems, markings, patterns are a few
+/// hundred bytes of paths. Text is not supported: draw glyphs as paths.
+///
+/// The atlas is packed as a model's surface atlas is ([[AtlasPlan]]), with a gutter of its own, and its
+/// mipmaps are made by the CPU's one mip filter ([[map_chain]], colour in linear light), which keeps a
+/// colour premultiplied in linear light premultiplied.
+namespace ig.model
+
+/// Round every decal in the atlas: transparent texels, wide enough that the first few mip levels do not
+/// bleed one decal into the next; each decal's rect inset half a texel, so bilinear filtering at its
+/// edge never reads them.
+priv const DECAL_GUTTER: Gutter = Gutter { texels: 8, fill: .Clear, inset: true }
+
+/// A picture projected onto the model's surface.
+@derive(Eq, Show)
+pub struct Decal {
+    pub name: str
+    /// The SVG's text, and the file it came from.
+    pub svg: str
+    pub source: str
+    pub bone: u64
+    /// Where its image's middle is, and the way it faces, its up and its right (unit), model space.
+    pub origin: ig.math.Vec3
+    pub facing: ig.math.Vec3
+    pub up: ig.math.Vec3
+    pub right: ig.math.Vec3
+    /// Width and height, metres.
+    pub size: ig.math.Vec2
+    /// How far from its plane it still shows, metres.
+    pub depth: f32
+    /// The materials it shows on, a bit each.
+    pub materials: u32
+    /// The image's longer side, in texels.
+    pub pixels: u32
+    /// Mirrored left to right.
+    pub flip: bool
+}
+
+/// An RGBA8 texture, premultiplied alpha (in linear light), sRGB-encoded, with its mip chain (level 0
+/// first).
+@derive(Eq, Show)
+pub struct Atlas { pub width: u32, pub height: u32, pub levels: Vec<Vec<u8>> }
+
+/// A 1×1 transparent atlas, for models without decals.
+pub fn Atlas.empty() -> Atlas { Atlas { width: 1, height: 1, levels: [[0u8, 0, 0, 0]] } }
+
+/// The atlas whose level 0 is `base`, its other levels made.
+pub fn Atlas.of(width: u32, height: u32, move base: Vec<u8>) -> Atlas {
+    Atlas { width, height, levels: map_chain(base, width, height, .Color) }
+}
+
+/// An atlas of one image painted at run time (a name on a signboard): `rgba` its texels, sRGB colour not
+/// premultiplied, `width × height`; kept premultiplied in linear light, with its mip chain, as a baked
+/// atlas is.
+pub fn Atlas.painted(width: u32, height: u32, rgba: [u8]) -> Atlas {
+    assert rgba.len() == (width * height).to_u64() * 4
+    let base: Vec<u8> = Vec.with_capacity(rgba.len())
+    for i in 0..rgba.len() / 4 {
+        let alpha = rgba[i * 4 + 3].to_f32() / 255.0
+        for c in 0u64..3 { base.push(ig.math.linear_to_srgb8(ig.math.srgb8_to_linear(rgba[i * 4 + c]) * alpha)) }
+        base.push(rgba[i * 4 + 3])
+    }
+    Atlas.of(width, height, base)
+}
+
+/// Every decal's SVG drawn at its pixel size and packed into one atlas, and where each decal's image is
+/// in it: `(u0, v0, u1, v1)` in 0..1.
+pub fn draw_decals(decals: [Decal]) -> (Atlas, Vec<ig.math.Vec4>) fails { Unreadable } {
+    if decals.len() == 0 { return (Atlas.empty(), []) }
+    let images: Vec<Image> = []
+    let plan = AtlasPlan { gutter: DECAL_GUTTER }
+    for d in decals {
+        let image = try { d.draw()? } catch { e =>
+            fail Unreadable { why: "decal `${d.name}` (${d.source}): ${e.why}" }
+        }
+        plan.request(image.width, image.height)
+        images.push(image)
+    }
+    let layout = plan.pack(std.u32.MAX)
+    let base: Vec<u8> = Vec.filled((layout.width * layout.height).to_u64() * 4, 0)
+    for i in 0..images.len() { layout.blit_map(mut base.view_of_mut(), i, images[i]) }
+    (Atlas.of(layout.width, layout.height, base), Vec.from_fn(images.len(), { i => layout.rect(i) }))
+}
+
+/// Its image, as the atlas keeps it.
+priv fn Decal.draw(d: Decal) -> Image fails { Unreadable } {
+    if d.pixels == 0 { fail Unreadable { why: "empty image" } }
+    let aspect = d.size.x / d.size.y
+    let longer = d.pixels.to_f32()
+    let short = if aspect >= 1.0 { longer / aspect } else { longer * aspect }
+    let (width, height) = {
+        let side = std.num.max(short.round().to_u32(), 1)
+        if aspect >= 1.0 { (d.pixels, side) } else { (side, d.pixels) }
+    }
+    let picture = try { ig.model.vector.read_svg(d.svg)? } catch {
+        ig.model.vector.BadSvg { why } => fail Unreadable { why }
+    }
+    let sx = width.to_f32() / picture.width
+    let sy = height.to_f32() / picture.height
+    let transform = if d.flip { ig.model.vector.Affine { sx: -sx, sy, tx: width.to_f32() } }
+        else { ig.model.vector.Affine.scaling(sx, sy) }
+    let canvas = picture.draw(width, height, transform)
+    let image = Image { width, height, rgba: canvas.pixels }
+    for i in 0..image.rgba.len() / 4 { linear_premultiplied(mut image.rgba.slice_mut(i * 4, i * 4 + 4)) }
+    image
+}
+
+/// A drawn texel (premultiplied in sRGB, as SVG composites) made as the atlas keeps it: colour
+/// premultiplied in linear light, then sRGB-encoded, so that the GPU's sRGB decode gives the linear
+/// premultiplied colour the shader composites (`src + dst * (1 - a)`). Premultiplying the encoded values
+/// instead would decode too dark wherever a decal is partly transparent (its edges, a faint tint),
+/// darkening what it sits on rather than tinting it.
+priv fn linear_premultiplied(mut texel: [u8]) {
+    if texel[3] == 0 || texel[3] == 255 { return }
+    let alpha = texel[3].to_f32() / 255.0
+    for c in 0u64..3 {
+        texel[c] = ig.math.linear_to_srgb8(ig.math.srgb_to_linear(texel[c].to_f32() / 255.0 / alpha) * alpha)
+    }
+}
+
+/// The decal covering `p` (on a surface of `material` facing `normal`): index, image coordinates and
+/// fade. Where several could, the one `p` is most inside of wins.
+pub fn decal_at(
+    decals: [Decal],
+    p: ig.math.Vec3,
+    normal: ig.math.Vec3,
+    material: u8,
+) -> Option<(u8, ig.math.Vec2, f32)> {
+    let best: Option<(u8, ig.math.Vec2, f32)> = .None
+    let most = -std.f32.INFINITY
+    for i in 0..decals.len() {
+        if decals[i].materials >> material.to_u32() & 1 == 0 { continue }
+        let local = p.sub(decals[i].origin)
+        if local.dot(decals[i].facing).abs() > decals[i].depth { continue }
+        let u = local.dot(decals[i].right) / decals[i].size.x + 0.5
+        let v = 0.5 - local.dot(decals[i].up) / decals[i].size.y
+        if !(u >= -0.25 && u <= 1.25 && v >= -0.25 && v <= 1.25) { continue }
+        let fade = ig.math.smoothstep(0.05, 0.4, normal.dot(decals[i].facing))
+        // An edge-on or back-facing projector must not displace a visible one merely because this point
+        // lies closer to its image's centre (e.g. adjacent crate faces).
+        if fade <= 0.0 { continue }
+        // How far inside the image (negative: outside it).
+        let inside = u.min(1.0 - u).min(v).min(1.0 - v)
+        if best.is_none() || inside > most {
+            best = .Some((i.to_u8(), ig.math.vec2(u, v), fade))
+            most = inside
+        }
+    }
+    best
+}

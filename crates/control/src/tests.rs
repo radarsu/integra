@@ -285,6 +285,39 @@ async fn pushes_wait_for_the_link_to_attach() {
 }
 
 #[tokio::test]
+async fn pushes_a_full_link_has_no_room_for_follow_in_their_order_ahead_of_later_ones() {
+    let control = open(config(None));
+    let register = ControlRequest::Register { node: info("us", 1), hosting: Vec::new() };
+    let ControlReply::Registered { node, .. } = ask(&control, None, register).await else { panic!() };
+    let forget = |identities: std::ops::RangeInclusive<u64>| -> Vec<ControlPush> {
+        identities.map(|identity| ControlPush::Forget { identity }).collect()
+    };
+    let push = |identity| control.shared.lock().dir.push(node, ControlPush::Forget { identity });
+    let (sender, mut receiver) = mpsc::channel(2);
+    control.attach(node, sender);
+    (1..=4).for_each(push);
+    assert_eq!(pushed(&mut receiver), forget(1..=2), "the link has room for two");
+
+    // It has room again before those that wait went down it: the next one waits behind them.
+    push(5);
+    let mut told = Vec::new();
+    while told.len() < 3 {
+        told.push(tokio::time::timeout(Duration::from_secs(5), receiver.recv()).await.expect("pushed").expect("open"));
+    }
+    assert_eq!(told, forget(3..=5));
+
+    // Those still waiting when the link goes wait for the next one.
+    (6..=9).for_each(push);
+    control.detach(node);
+    drop(receiver);
+    push(10);
+    let (sender, mut receiver) = mpsc::channel(64);
+    control.attach(node, sender);
+    push(11);
+    assert_eq!(pushed(&mut receiver), forget(8..=11));
+}
+
+#[tokio::test]
 async fn a_lost_nodes_partitions_go_to_another_under_a_higher_epoch() {
     let control = open(config(None));
     let (a, mut a_pushes) = join(&control, info("eu", 1), Vec::new()).await;
@@ -433,6 +466,33 @@ async fn a_place_follows_its_people_once_nobody_is_in_it_and_loses_no_holder_s_w
 }
 
 #[tokio::test]
+async fn a_node_back_with_a_place_it_was_letting_go_is_told_again_and_not_taken_for_one_that_stops() {
+    let control = open(config(None));
+    let (_, mut a_pushes) = join(&control, info("eu", 1), Vec::new()).await;
+    let square = hosts(&pushed(&mut a_pushes)).remove(0);
+    let to_us = ControlRequest::Move { partition: SQUARE.into(), region: "us".into() };
+    assert_eq!(ask(&control, None, to_us.clone()).await, ControlReply::Ok);
+    assert_eq!(unhosts(&pushed(&mut a_pushes)), [SQUARE]);
+
+    // Its link breaks and comes back before it let the square go: told again, as it may not have
+    // heard.
+    let (a, mut a_pushes) = join(&control, info("eu", 1), vec![square.clone()]).await;
+    assert_eq!(pushed(&mut a_pushes), [ControlPush::Unhost { partition: SQUARE.into(), to: None }]);
+    assert_eq!(locate(&control, SQUARE).await, None, "nowhere while it moves");
+    assert!(matches!(ask(&control, None, to_us).await, ControlReply::Error(why) if why.contains("moving already")));
+    let (b, mut b_pushes) = join(&control, info("us", 2), Vec::new()).await;
+    assert!(pushed(&mut b_pushes).is_empty(), "not before a let it go");
+
+    tell(&control, a, ControlRequest::Unhosted { partition: SQUARE.into(), epoch: square.1 }).await;
+    assert_eq!(hosts(&pushed(&mut b_pushes)).len(), 1);
+    assert_eq!(locate(&control, SQUARE).await.map(|l| l.node), Some(b));
+    let fleet = listing(ask(&control, None, ControlRequest::Fleet).await);
+    assert_eq!(fleet["nodes"][0]["leaving"], json!(false), "a goes on: {fleet}");
+    let square = fleet["partitions"].as_array().unwrap().iter().find(|p| p["name"] == SQUARE).unwrap();
+    assert_eq!((&square["region"], &square["moving"]), (&json!(US), &json!(null)), "there for good");
+}
+
+#[tokio::test]
 async fn an_operator_moves_a_place_and_only_a_place() {
     let control = open(config(None));
     let (a, mut a_pushes) = join(&control, info("eu", 1), Vec::new()).await;
@@ -508,6 +568,33 @@ async fn a_node_registering_again_keeps_its_current_leases_and_lets_stale_ones_g
 }
 
 // ---- placement ----
+
+#[tokio::test]
+async fn places_waiting_at_once_are_spread_over_the_nodes_there_are() {
+    let control = open(config(None));
+    let (a, mut a_pushes) = join(&control, info("eu", 1), Vec::new()).await;
+    wake(&control, a, &mut a_pushes).await;
+    for (identity, name) in [(1, "Leaf"), (2, "Mist"), (3, "Pine")] {
+        found(&control, a, name.into(), founder(name, identity, name)).await.unwrap();
+    }
+    let (b, mut b_pushes) = join(&control, info("eu", 2), Vec::new()).await;
+    let (c, mut c_pushes) = join(&control, info("eu", 3), Vec::new()).await;
+
+    // A falls silent past its lease, and the square and the three places wait for a node. While
+    // that cannot be saved, no node is given any.
+    let later = Instant::now() + Duration::from_secs(61);
+    for node in [b, c] {
+        control.shared.lock().dir.nodes.get_mut(&node).unwrap().beat = later;
+    }
+    let read_only = |on: bool| control.shared.lock().db.pragma_update(None, "query_only", on).unwrap();
+    read_only(true);
+    control.shared.sweep(later);
+    assert_eq!((pushed(&mut b_pushes), pushed(&mut c_pushes)), (vec![], vec![]));
+    assert_eq!(locate(&control, SQUARE).await, None);
+    read_only(false);
+    control.shared.sweep(later);
+    assert_eq!((hosts(&pushed(&mut b_pushes)).len(), hosts(&pushed(&mut c_pushes)).len()), (2, 2));
+}
 
 #[tokio::test]
 async fn an_instance_goes_to_the_asker_in_its_region_else_to_a_node_there() {
@@ -791,7 +878,7 @@ async fn signing_in_by_password_and_token_and_guessing_is_throttled() {
     let control = open(config(None));
     let signed = enter(&control, "rowan").await;
     let token =
-        ask(&control, None, ControlRequest::Authenticate { auth: Auth::Token(signed.token.clone()), address: ADDRESS })
+        ask(&control, None, ControlRequest::Authenticate { auth: Auth::Token(signed.token.0), address: ADDRESS })
             .await;
     assert!(matches!(&token, ControlReply::SignedIn(s) if s.name == "rowan" && s.id == signed.id), "{token:?}");
     let bad =
@@ -831,6 +918,166 @@ async fn signing_in_by_password_and_token_and_guessing_is_throttled() {
         matches!(&throttled, ControlReply::Refused { reason, .. } if reason.contains("too many wrong passwords")),
         "{throttled:?}"
     );
+}
+
+fn sign_in(name: &str, password: &str, address: IpAddr) -> ControlRequest {
+    ControlRequest::Authenticate { auth: Auth::SignIn { name: name.into(), password: password.into() }, address }
+}
+
+/// Why `reply` lets nobody in.
+fn refused(reply: &ControlReply) -> &str {
+    match reply {
+        ControlReply::Refused { reason, .. } => reason,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// What each of `requests` is answered, asked all at once: every password waits to be hashed until
+/// `meanwhile` is done.
+async fn at_once(
+    control: &Control<Game>,
+    requests: Vec<ControlRequest>,
+    meanwhile: impl AsyncFnOnce(),
+) -> Vec<ControlReply> {
+    let turns = &control.shared.turns;
+    let held = turns.acquire_many(turns.available_permits() as u32).await.unwrap();
+    let places = MOST_HASHING - requests.len();
+    let mut asked = Vec::new();
+    for request in requests {
+        let control = control.clone();
+        asked.push(tokio::spawn(async move { ask(&control, None, request).await }));
+    }
+    while control.shared.hashing.available_permits() > places {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    meanwhile().await;
+    drop(held);
+    let mut answers = Vec::new();
+    for reply in asked {
+        answers.push(reply.await.unwrap());
+    }
+    answers
+}
+
+#[tokio::test]
+async fn passwords_guessed_at_once_are_told_of_no_more_than_one_after_another() {
+    let control = open(config(None));
+    enter(&control, "rowan").await;
+    // Each from an address of its own.
+    let from = |n: u8| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n));
+    let guesses = (0..30).map(|n| sign_in("rowan", "not the password", from(n))).collect();
+    let answers = at_once(&control, guesses, async || {}).await;
+    let told = answers.iter().filter(|a| refused(a) == "wrong name or password").count();
+    assert_eq!(told, accounts::NAME_FAILURES);
+    assert_eq!(answers.iter().filter(|a| refused(a).contains("too many wrong passwords")).count(), 30 - told);
+}
+
+#[tokio::test]
+async fn accounts_made_at_once_from_one_address_are_no_more_than_one_after_another() {
+    let control = open(config(None));
+    let auth = |n| Auth::Register { name: format!("player{n}"), password: PASSWORD.into() };
+    let requests = (0..accounts::REGISTRATIONS + 5)
+        .map(|n| ControlRequest::Authenticate { auth: auth(n), address: ADDRESS })
+        .collect();
+    let answers = at_once(&control, requests, async || {}).await;
+    let made = answers.iter().filter(|a| matches!(a, ControlReply::SignedIn(_))).count();
+    assert_eq!((made, control.count()), (accounts::REGISTRATIONS, accounts::REGISTRATIONS));
+}
+
+#[tokio::test]
+async fn a_password_right_for_an_account_a_reset_erased_opens_none_that_has_its_number_now() {
+    let control = open(ControlConfig { seed_admin: Some("boss".into()), ..config(None) });
+    assert_eq!(enter(&control, "rowan").await.id, 1);
+    control.seed_admin("boss", "another good password").unwrap();
+    let args = json!({ "confirm": "RESET" }).to_string();
+    let answers = at_once(&control, vec![sign_in("rowan", PASSWORD, ADDRESS)], async || {
+        listing(ask(&control, None, ControlRequest::Reset { operator: "boss".into(), args }).await);
+        assert_eq!(control.shared.lock().accounts.by_id(1).unwrap().name, "boss");
+    })
+    .await;
+    assert_eq!(refused(&answers[0]), "wrong name or password", "the admin's account is not rowan's to open");
+}
+
+#[tokio::test]
+async fn so_many_passwords_wait_to_be_hashed_and_hold_up_nobody() {
+    let control = open(config(None));
+    let newcomer = provisional(&control).await;
+    // As many as may, each under a name and from an address of its own.
+    let from = |n: usize| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n as u8));
+    let crowd = (0..MOST_HASHING).map(|n| sign_in(&format!("guest-{n}"), PASSWORD, from(n))).collect();
+    let answers = at_once(&control, crowd, async || {
+        let one_more = ask(&control, None, sign_in("rowan", PASSWORD, ADDRESS));
+        let one_more = tokio::time::timeout(Duration::from_secs(5), one_more).await.expect("answered at once");
+        assert!(matches!(&one_more, ControlReply::Refused { kind: Refusal::Full, .. }), "{one_more:?}");
+        assert!(matches!(secure(&control, &newcomer.name, "Kestrel").await, ControlReply::Error(why) if why.contains("busy")));
+        listing(ask(&control, None, ControlRequest::Listing).await);
+    })
+    .await;
+    assert!(answers.iter().all(|a| refused(a) == "wrong name or password"), "those that waited are answered");
+    assert_eq!(control.shared.hashing.available_permits(), MOST_HASHING);
+}
+
+#[tokio::test]
+async fn a_household_is_throttled_as_one_whichever_of_its_addresses_it_uses() {
+    let address = |text: &str| -> IpAddr { text.parse().unwrap() };
+    assert_eq!(accounts::household(address("2001:db8:1:2:3:4:5:6")), address("2001:db8:1:2::"));
+    assert_eq!(accounts::household(address("::ffff:192.0.2.1")), address("192.0.2.1"));
+    assert_eq!(accounts::household(address("192.0.2.1")), address("192.0.2.1"));
+
+    let control = open(config(None));
+    for n in 0..accounts::ADDRESS_FAILURES {
+        let guess = sign_in(&format!("name-{n}"), PASSWORD, address(&format!("2001:db8:1:2::{n:x}")));
+        assert_eq!(refused(&ask(&control, None, guess).await), "wrong name or password");
+    }
+    let same = ask(&control, None, sign_in("another", PASSWORD, address("2001:db8:1:2:ffff::1"))).await;
+    assert!(refused(&same).contains("too many wrong passwords"), "{same:?}");
+    let next_door = ask(&control, None, sign_in("another", PASSWORD, address("2001:db8:1:3::1"))).await;
+    assert_eq!(refused(&next_door), "wrong name or password");
+}
+
+#[tokio::test]
+async fn no_more_names_and_addresses_are_counted_than_may_be() {
+    let control = open(config(None));
+    // A name nobody can have may be of any length: only the address is counted.
+    let guess = ask(&control, None, sign_in(&"x".repeat(5000), PASSWORD, ADDRESS)).await;
+    assert_eq!(refused(&guess), "wrong name or password");
+    let counted = |control: &Control<Game>| control.shared.lock().accounts.attempts.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(counted(&control), ["address:127.0.0.1"]);
+
+    // A flood of made-up names, all of them lately: nobody new is let through until they are old.
+    let now = Instant::now();
+    let flood = (0..accounts::MOST_COUNTED).map(|n| (format!("name:{n}"), [now].into()));
+    control.shared.lock().accounts.attempts.extend(flood);
+    let guess = ask(&control, None, sign_in("rowan", PASSWORD, ADDRESS)).await;
+    assert!(refused(&guess).contains("too many wrong passwords"), "{guess:?}");
+    assert_eq!(control.shared.lock().accounts.attempts.len(), accounts::MOST_COUNTED + 1);
+    control.shared.sweep(Instant::now() + accounts::FAILURE_WINDOW + Duration::from_secs(1));
+    assert!(counted(&control).is_empty());
+    let guess = ask(&control, None, sign_in("rowan", PASSWORD, ADDRESS)).await;
+    assert_eq!(refused(&guess), "wrong name or password");
+}
+
+#[tokio::test]
+async fn sessions_unused_too_long_are_let_go_by_the_sweep_and_not_looked_for_at_each_sign_in() {
+    let control = open(config(None));
+    enter(&control, "rowan").await;
+    let old = {
+        let mut core = control.shared.lock();
+        let Core { db, accounts, .. } = &mut *core;
+        let (hash, session) = accounts.sessions.iter_mut().next().unwrap();
+        session.1 = 1;
+        write(db, |tx| store::insert_session(tx, hash, session.0, session.1)).unwrap();
+        *hash
+    };
+    enter(&control, "rowan").await;
+    assert_eq!(control.shared.lock().accounts.sessions.len(), 2);
+
+    control.shared.sweep(Instant::now() + EXPIRY_EVERY);
+    let core = control.shared.lock();
+    let kept: Vec<[u8; 32]> = core.accounts.sessions.keys().copied().collect();
+    assert_eq!(kept.len(), 1);
+    assert_ne!(kept[0], old);
+    assert_eq!(store::sessions(&core.db).unwrap().iter().map(|(hash, ..)| *hash).collect::<Vec<_>>(), kept);
 }
 
 #[tokio::test]
@@ -955,7 +1202,7 @@ async fn accounts_tokens_founded_places_and_epochs_survive_a_restart() {
     let control = open(ControlConfig { adopt: Duration::from_secs(60), ..config(Some(db.clone())) });
     assert_eq!(control.count(), 1);
     let resumed =
-        ask(&control, None, ControlRequest::Authenticate { auth: Auth::Token(token), address: ADDRESS }).await;
+        ask(&control, None, ControlRequest::Authenticate { auth: Auth::Token(token.0), address: ADDRESS }).await;
     let ControlReply::SignedIn(signed) = resumed else { panic!("the token survives: {resumed:?}") };
     assert_eq!(signed.characters.iter().map(|c| c.id).collect::<Vec<_>>(), [rowan.id]);
     let listed = listing(ask(&control, None, ControlRequest::Listing).await);
@@ -1061,7 +1308,7 @@ async fn a_reset_erases_everything_but_the_seed_admins_login() {
     assert!(given[0].1 > square.1, "the square starts over under a new lease");
     assert_eq!((control.count(), control.admins()), (1, vec!["boss".to_string()]));
     let token =
-        ask(&control, None, ControlRequest::Authenticate { auth: Auth::Token(old.token), address: ADDRESS }).await;
+        ask(&control, None, ControlRequest::Authenticate { auth: Auth::Token(old.token.0), address: ADDRESS }).await;
     assert!(matches!(token, ControlReply::Refused { .. }));
     let auth = Auth::SignIn { name: "boss".into(), password: PASSWORD.into() };
     let ControlReply::SignedIn(boss) =
@@ -1089,7 +1336,8 @@ async fn provisional(control: &Control<Game>) -> SignedIn {
 }
 
 async fn secure(control: &Control<Game>, account: &str, name: &str) -> ControlReply {
-    let request = ControlRequest::Secure { account: account.into(), name: name.into(), password: PASSWORD.into() };
+    let password = Secret(PASSWORD.into());
+    let request = ControlRequest::Secure { account: account.into(), name: name.into(), password };
     ask(control, None, request).await
 }
 
@@ -1105,7 +1353,7 @@ async fn a_provisional_account_plays_at_once_by_its_token_until_it_is_secured() 
     assert_ne!(other.name, newcomer.name);
 
     // Its token signs it in; no password does, and it makes no other character meanwhile.
-    let auth = Auth::Token(newcomer.token.clone());
+    let auth = Auth::Token(newcomer.token.0.clone());
     let ControlReply::SignedIn(again) = ask(&control, None, ControlRequest::Authenticate { auth, address: ADDRESS }).await
     else {
         panic!()
@@ -1197,7 +1445,7 @@ async fn a_provisional_account_left_unplayed_is_deleted_and_its_character_forgot
     assert_eq!(control.count(), 2, "the one in play and the secured one stay");
     assert_eq!(pushed(&mut pushes), [ControlPush::Forget { identity: idle.characters[0].id }]);
     assert_eq!(control.shared.lock().accounts.owners.get(&idle.characters[0].id), None, "nobody's any more");
-    let auth = Auth::Token(idle.token);
+    let auth = Auth::Token(idle.token.0);
     assert!(matches!(
         ask(&control, None, ControlRequest::Authenticate { auth, address: ADDRESS }).await,
         ControlReply::Refused { .. }

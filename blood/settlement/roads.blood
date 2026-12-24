@@ -1,0 +1,160 @@
+/// Building a road: from the nodes a search passed (or the points laid by hand) to a smoothed centre line with a
+/// profile within its grade, graded into the land, claimed and painted, so the roads after it meet it at its height.
+namespace ig.settlement
+
+/// Metres between the points of a finished road.
+priv const ROAD_STEP: f32 = 1.0
+
+/// How far a sample is from the centre line of the road being graded, the height there and whether it is a bridge.
+@derive(Copy)
+priv struct Nearby { distance: f32, height: f32, is_bridge: bool }
+priv const UNTOUCHED: Nearby = Nearby { distance: std.f32.MAX, height: 0.0, is_bridge: false }
+
+/// Where nodes are in the world.
+priv fn positions(p: Planner, nodes: Vec<u32>) -> Vec<ig.math.Vec2> { nodes.map({ n => p.pos(n) }) }
+
+/// Turn a path of nodes into a road of kind `kind_index`: smoothed, profiled, graded into the land, claimed and
+/// painted. Returns its index, or none for a path too short to be one.
+priv fn add_road(mut p: Planner, kind_index: u64, path: Vec<u32>) -> Option<u32> {
+    if path.len() < 2 { return .None }
+    // A path searched on the nodes zig-zags between them: straightened first, then bent at the composition's cadence.
+    let straight = ig.math.simplify(positions(p, path), p.nodes.cell * 0.45)
+    let line = without_straights(p, kind_index, bent(p, kind_index, straight))
+    // A road running square keeps its corners inside the edge: sampled a node apart there, so its smoothing eases them
+    // over about a node, not over a quarter of each run.
+    if squared(p, p.recipe.roads[kind_index]) is .Some(_) { line = square_corners(p, line) }
+    lay(mut p, kind_index, line, path)
+}
+
+/// `line` with points about a node apart along every stretch of it inside the town's edge.
+priv fn square_corners(p: Planner, line: Vec<ig.math.Vec2>) -> Vec<ig.math.Vec2> {
+    let dense: Vec<ig.math.Vec2> = [line[0]]
+    for k in 1..line.len() {
+        let a = line[k - 1]
+        let c = line[k]
+        if p.side_at(a.x, a.y) is .Inside && p.side_at(c.x, c.y) is .Inside {
+            let n = ig.terrain.max((c.distance(a) / p.nodes.cell).floor(), 1.0).to_u64()
+            for i in 1..n { dense.push(between(a, c, i.to_f32() / n.to_f32())) }
+        }
+        dense.push(c)
+    }
+    dense
+}
+
+/// The roads laid by hand ([[Route]]), in the recipe's order, as any road is: each through its own points, sampled
+/// about a node apart so its corners are eased only over about a node, on the nodes nearest them.
+priv fn lay_routes(mut p: Planner) {
+    for r in 0..p.recipe.routes.len() {
+        let through = p.recipe.routes[r].through.clone()
+        let line: Vec<ig.math.Vec2> = [through[0]]
+        for k in 1..through.len() {
+            let a = through[k - 1]
+            let c = through[k]
+            let n = ig.terrain.max((c.distance(a) / p.nodes.cell).ceil(), 1.0).to_u64()
+            for i in 1..=n {
+                let q = between(a, c, i.to_f32() / n.to_f32())
+                if line[line.len() - 1] != q { line.push(q) }
+            }
+        }
+        let nodes = line.map({ q => p.node_at(q.x, q.y) })
+        nodes.dedup()
+        let _ = lay(mut p, must(p.recipe.road(p.recipe.routes[r].road)), line, nodes)
+    }
+}
+
+/// Lay a road of kind `kind_index` along `points` (its centre line before smoothing) over `nodes` (marked as on it,
+/// with every node its line passes). Returns its index, or none for a line too short to be one.
+priv fn lay(mut p: Planner, kind_index: u64, points: Vec<ig.math.Vec2>, nodes: Vec<u32>) -> Option<u32> {
+    let line = ig.math.resample(ig.math.chaikin(points, false, 2), ROAD_STEP)
+    if line.len() < 2 { return .None }
+    let kind = p.recipe.roads[kind_index]
+    let width = kind.width
+    let profile = profiled(p, line, kind)
+    let marked = nodes.clone()
+    for q in line { marked.push(p.node_at(q.x, q.y)) }
+    marked.sort_unstable()
+    marked.dedup()
+    let Profile { height, ways, .. } = move profile
+    let index = p.roads.len().to_u32()
+    p.roads.push(Road {
+        kind: kind_index.to_u16(),
+        points: Vec.from_fn(line.len(), { k => ig.math.vec3(line[k].x, height[k], line[k].y) }),
+        ways: move ways, width,
+    })
+    grade_road(mut p, index)
+    hold_under_decks(mut p, index)
+    mark_road(mut p, index, marked)
+    .Some(index)
+}
+
+/// Hold the dry ground under road `index`'s decks as it is: graded firmly where it lies, so nothing graded after it
+/// (another road's shoulders, a yard) heaps it up round a deck.
+priv fn hold_under_decks(mut p: Planner, index: u32) {
+    let frame = p.land.ground.frame
+    let half = p.roads[index.to_u64()].width * 0.5
+    for s in 0..p.roads[index.to_u64()].ways.len() {
+        if !(p.roads[index.to_u64()].ways[s] is .Bridge) { continue }
+        let a = on_ground(p.roads[index.to_u64()].points[s])
+        let c = on_ground(p.roads[index.to_u64()].points[s + 1])
+        p.samples_in(round_segment(a, c, half)).each({ i, j =>
+            let is_dry = p.land.hydrology.lake.get(i, j) == 0
+            if is_dry && ig.math.segment_distance2(frame.position(i, j), a, c) <= half {
+                p.graded.set(i, j, 1.0)
+                p.graded_by.set(i, j, index + 1)
+            }
+        })
+    }
+}
+
+/// The rectangle `reach` round a segment.
+@inline
+priv fn round_segment(a: ig.math.Vec2, c: ig.math.Vec2, reach: f32) -> Rect {
+    let low = a.min(c)
+    let high = a.max(c)
+    rect(low.x - reach, low.y - reach, high.x + reach, high.y + reach)
+}
+
+/// Grade road `index` into the land (its way level with its profile, blended over the shoulders), claim it and paint
+/// it.
+priv fn grade_road(mut p: Planner, index: u32) {
+    let half = p.roads[index.to_u64()].width * 0.5
+    let reach = half + p.recipe.grading.blend
+    let frame = p.land.ground.frame
+    let touched: Vec<u64> = []
+    for s in 0..p.roads[index.to_u64()].ways.len() {
+        let a = p.roads[index.to_u64()].points[s]
+        let b = p.roads[index.to_u64()].points[s + 1]
+        let is_bridge = p.roads[index.to_u64()].ways[s] is .Bridge
+        let d = on_ground(b).sub(on_ground(a))
+        let square = ig.terrain.max(d.length_squared(), 1e-6)
+        p.samples_in(round_segment(on_ground(a), on_ground(b), reach)).each({ i, j =>
+            let at = frame.position(i, j)
+            let t = ig.terrain.clamp(((at.x - a.x) * d.x + (at.y - a.z) * d.y) / square, 0.0, 1.0)
+            let distance = at.distance(ig.math.vec2(a.x + d.x * t, a.z + d.y * t))
+            if distance <= reach {
+                let k = j * frame.nx + i
+                let known = p.scratch[k].distance
+                if known == std.f32.MAX { touched.push(k) }
+                if distance < known {
+                    p.scratch[k] = Nearby { distance, height: ig.terrain.lerp(a.y, b.y, t), is_bridge }
+                }
+            }
+        })
+    }
+    let zone = p.zone_named(p.recipe.paint.road)
+    p.grading = index + 1
+    for k in touched {
+        let near = p.scratch[k]
+        p.scratch[k] = UNTOUCHED
+        let i = k % frame.nx
+        let j = k / frame.nx
+        if near.distance <= half + 0.75 && p.claim.data[k] is .Free { p.claim.data[k] = .Road }
+        // The plaza keeps its own level.
+        if near.is_bridge || p.claim.data[k] is .Plaza { continue }
+        let firm = half + 0.3
+        let weight = if near.distance <= firm { 1.0 } else { 1.0 - ig.math.smoothstep(firm, reach, near.distance) }
+        grade_sample(mut p, i, j, near.height, weight)
+        if near.distance <= half + 0.2 { p.paint_sample(i, j, zone) }
+    }
+    p.grading = 0
+}

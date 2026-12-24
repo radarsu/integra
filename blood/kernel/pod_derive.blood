@@ -1,0 +1,163 @@
+/// `@derive(ig.kernel.Pod)`: a struct's bytes are its fields' in order, with nothing between them.
+namespace ig.kernel
+
+/// Read `out.len()` values one after another from `at`: what a derived `load` does for an array.
+@inline(always)
+pub fn pod_load_all<T: Pod>(bytes: [u8], at: u64, mut out: [T]) {
+    let size = Pod.size<T>()
+    for i in 0..out.len() {
+        out[i] = Pod.load<T>(bytes, at + i * size)
+    }
+}
+
+/// Write `xs` one after another from `at`: what a derived `store` does for an array.
+@inline(always)
+pub fn pod_store_all<T: Pod>(xs: [T], mut out: [u8], at: u64) {
+    let size = Pod.size<T>()
+    for i in 0..xs.len() {
+        Pod.store(xs[i], mut out, at + i * size)
+    }
+}
+
+/// Whether two arrays are the same to the bit: what a derived `same` does for one.
+@inline(always)
+pub fn pod_same_all<T: Pod>(a: [T], b: [T]) -> bool {
+    let same = true
+    for i in 0..a.len() { same = same && Pod.same(a[i], b[i]) }
+    same
+}
+
+/// How a field lies in its struct's bytes: `count` values of `item` (an array), or one.
+priv struct PodField { name: str, ty: std.meta.Ty, item: std.meta.Ty, count: Option<u32> }
+
+priv fn pod_fields(s: std.meta.Schema) -> Vec<PodField> fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    if !(std.meta.def_info(s, s.target).shape is std.meta.DefShape.Struct) {
+        fail std.meta.Refused { field: "", reason: "plain data is a struct; keep an enum as a number" }
+    }
+    let fields: Vec<PodField> = []
+    for f in s.fields() {
+        if f.refined is .Some(_) {
+            fail std.meta.Refused { field: f.name.clone(), reason: "a refined field cannot be all zeros or any bits: make it its base type" }
+        }
+        let field: PodField = match std.meta.ty_node(s, f.ty) {
+            std.meta.TyNode.Array { elem, len } => PodField { name: f.name.clone(), ty: f.ty, item: elem, count: .Some(len) },
+            _ => PodField { name: f.name.clone(), ty: f.ty, item: f.ty, count: .None },
+        }
+        fields.push(field)
+    }
+    if fields.len() == 0 {
+        fail std.meta.Refused { field: "", reason: "plain data has at least one field" }
+    }
+    fields
+}
+
+/// The bytes the first `n` fields take, as an expression.
+priv fn pod_span(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<PodField>, n: u64) -> std.meta.Expr {
+    let sum = std.meta.u64_lit(mut b, 0)
+    for i in 0..n {
+        let f = fields[i]
+        let one = quote { $(s.trait_def).size::<$(f.item)>() }
+        let all = match f.count {
+            .Some(count) => {
+                let times = std.meta.u64_lit(mut b, count.to_u64())
+                quote { $one * $times }
+            },
+            .None => one,
+        }
+        sum = if i == 0 { all } else { quote { $sum + $all } }
+    }
+    sum
+}
+
+priv fn pod_zero(mut b: std.meta.Builder, s: std.meta.Schema, f: PodField) -> std.meta.Expr {
+    let one = quote { $(s.trait_def).zeroed::<$(f.item)>() }
+    match f.count {
+        .Some(count) => {
+            let items: Vec<std.meta.Expr> = Vec.filled(count.to_u64(), one)
+            quote { [..$items] }
+        },
+        .None => one,
+    }
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_pod(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let fields = pod_fields(s)?
+        let b = std.meta.builder(s)
+        let load_all = std.meta.declared_use(s, "ig.kernel.pod_load_all")?
+        let store_all = std.meta.declared_use(s, "ig.kernel.pod_store_all")?
+
+        let size_body = pod_span(mut b, s, fields, fields.len())
+
+        let zeros: Vec<std.meta.FieldInit> = []
+        for f in fields {
+            zeros.push(std.meta.FieldInit { name: f.name.clone(), value: pod_zero(mut b, s, f) })
+        }
+        let zeroed_body = quote { $(s.target) { ..$zeros } }
+
+        let bytes = std.meta.param(mut b, 0)
+        let from = std.meta.param(mut b, 1)
+        let loads: Vec<std.meta.FieldInit> = []
+        for i in 0..fields.len() {
+            let f = fields[i]
+            let before = pod_span(mut b, s, fields, i)
+            let at = quote { $from + $before }
+            let value = match f.count {
+                .Some(_) => {
+                    let zero = pod_zero(mut b, s, f)
+                    quote {
+                        let into: $(f.ty) = $zero;
+                        $load_all::<$(f.item)>($bytes, $at, mut into);
+                        into
+                    }
+                },
+                .None => quote { $(s.trait_def).load::<$(f.item)>($bytes, $at) },
+            }
+            loads.push(std.meta.FieldInit { name: f.name.clone(), value })
+        }
+        let load_body = quote { $(s.target) { ..$loads } }
+
+        let x = std.meta.param(mut b, 0)
+        let out = std.meta.param(mut b, 1)
+        let to = std.meta.param(mut b, 2)
+        let stores: Vec<std.meta.Expr> = []
+        for i in 0..fields.len() {
+            let f = fields[i]
+            let before = pod_span(mut b, s, fields, i)
+            let at = quote { $to + $before }
+            let value = quote { $x.$(f.name) }
+            stores.push(match f.count {
+                .Some(_) => quote { $store_all::<$(f.item)>($value, mut $out, $at) },
+                .None => quote { $(s.trait_def).store::<$(f.item)>($value, mut $out, $at) },
+            })
+        }
+        let store_body = std.meta.block_stmts(mut b, stores)
+
+        let same_all = std.meta.declared_use(s, "ig.kernel.pod_same_all")?
+        let (one, other) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+        let same_body = std.meta.bool_lit(mut b, true)
+        for i in 0..fields.len() {
+            let f = fields[i]
+            let mine = quote { $one.$(f.name) }
+            let theirs = quote { $other.$(f.name) }
+            let both = match f.count {
+                .Some(_) => quote { $same_all::<$(f.item)>($mine, $theirs) },
+                .None => quote { $(s.trait_def).same::<$(f.item)>($mine, $theirs) },
+            }
+            same_body = if i == 0 { both } else { quote { $same_body && $both } }
+        }
+
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "size", overflow: .Wrap, body: size_body, always_inline: true },
+            std.meta.ImplFn { name: "zeroed", overflow: .Default, body: zeroed_body },
+            std.meta.ImplFn { name: "load", overflow: .Wrap, body: load_body, always_inline: true },
+            std.meta.ImplFn { name: "store", overflow: .Wrap, body: store_body, always_inline: true },
+            std.meta.ImplFn { name: "same", overflow: .Default, body: same_body, always_inline: true },
+            std.meta.ImplFn { name: "own", overflow: .Default, body: one, always_inline: true },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

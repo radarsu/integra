@@ -1,0 +1,569 @@
+/// The simulation's side of screenings: what there is to watch, and who watches what, from this node and from others.
+///
+/// **Listing.** What there is to watch is the whole fleet's: every node tells the control plane what it shows
+/// (`ig.cluster.ControlRequest.Showing`: its live episodes and the ones it keeps, as that changes), and a listing asks
+/// the control plane for all of it ([[ToPlane.Episodes]]; this node's own [[Catalogue]] when it cannot be asked). Each
+/// episode is named by a key of the fleet's ([[fleet_key]]: the node showing it and the node's own key for it), which
+/// is what a client watches by.
+///
+/// **Watching.** An episode of this node is a [[Showing]] on one of the [[Projector]]s. One another node shows is watched
+/// through that node: it is asked to screen the episode for the watcher, with the side the watcher has where it stands,
+/// here; what the screening publishes comes back over the peer link, straight to the watcher's connection, its actor
+/// standing still here meanwhile. Whether the watcher may still watch from where it stands is checked here.
+///
+/// **Each watch has a number.** A client's states are of the world the last message of the simulation said: its own, or
+/// the screening of the watch numbered so ([[ToNet.World]]). What a screening has for a watcher carries the number of
+/// its watch, and is dropped by whoever delivers it once the watch is over, so nothing of a screening comes after the
+/// message that ends it, and nothing before the one that starts it.
+///
+/// **Screening for other nodes.** A watcher of another node (its number has [[REMOTE]] set) is one more watcher here: it
+/// counts among an episode's ([[ig.protocol.ServerMsg]]'s `Watched`, to the participants, who are here), hears whom it
+/// may see through as fighters join, and is let go when its episode (and the tail) is over, when it stops watching, or
+/// when its node cannot be reached. The [[Plane]] relays what is for it.
+namespace ig.server
+
+/// A watch, by the session that watches or the number of another node's watcher.
+priv struct Watch {
+    /// The episode: this node's key for one screened here, else the fleet's.
+    key: u64
+    show: u64
+    side: u64
+    /// The partition screened live, unless it is a replay.
+    live: Option<Key> = .None
+    /// The screening, and the projector it is on; none if it is on another node.
+    screen: Option<(u64, u64)> = .None
+    /// The node it is on, or the watcher's; and that node's (the watcher's) number for it.
+    there: Option<(ig.cluster.Endpoint, u64)> = .None
+}
+
+/// A hosted partition being screened live.
+priv struct LiveScreen { of: Key, id: u64, projector: u64, watchers: Vec<u64> }
+
+pub struct Screens<S, C> {
+    pub catalogue: Catalogue
+    priv watches: Map<u64, Watch>
+    priv live: Vec<LiveScreen>
+    /// For the projectors, by their numbers, of a screening by its own; and how many screenings each has.
+    pub out: Vec<(u64, u64, ToShow<S, C>)>
+    priv loads: Vec<u64>
+    /// The fleet's episodes as the control plane last listed them.
+    priv fleet: Vec<ig.cluster.FleetEpisode>
+    /// Whether what this node shows changed since the control plane heard.
+    is_changed: bool
+    /// The number of the next watch, screening or watcher of another node.
+    priv next: u64
+}
+
+pub fn Screens.new<S: std.Storable, C: std.Storable>() -> Screens<S, C> {
+    Screens<S, C> {
+        catalogue: Catalogue {}, watches: Map.new(), live: [], out: [], loads: [0u64 for _ in 0..PROJECTORS], fleet: [],
+        is_changed: true, next: 1,
+    }
+}
+
+const NOT_THERE: str = "That battle is no longer there to watch"
+const NOT_YET: str = "This battle cannot be watched yet: try again in a moment"
+
+/// The fleet's key for the episode node `node` shows as `key` (a node's own keys count up from one; node numbers do too).
+pub fn fleet_key(node: u64, key: u64) -> u64 { node << 32 | key }
+
+/// Who a watcher of `side` may see through, live: the participants of its side if any takes part, else every one
+/// (watching from afar tells a fighter nothing of their own).
+pub fn followable(participants: [ig.kernel.Participant], side: u64) -> Vec<ig.kernel.ActorId> {
+    let own: Vec<ig.kernel.ActorId> = []
+    for p in participants { if p.side == side { own.push(p.actor) } }
+    if own.len() == 0 { for p in participants { own.push(p.actor) } }
+    own
+}
+
+priv fn Screens.new_number<S, C>(mut x: Screens<S, C>) -> u64 {
+    x.next += 1
+    x.next - 1
+}
+
+/// Whether `watcher` watches something.
+pub fn Screens.has<S: std.Storable, C: std.Storable>(x: Screens<S, C>, watcher: u64) -> bool { x.watches.contains(watcher) }
+
+/// Whether `partition` is screened live, or could be: an episode is going on there.
+pub fn Screens.is_watched<S: std.Storable, C: std.Storable>(x: Screens<S, C>, partition: Key) -> bool {
+    x.live.any({ s => s.of == partition }) || x.catalogue.live.any({ l => l.partition == partition })
+}
+
+/// How many watch the episode this node shows as `key`: sessions here and other nodes' watchers.
+pub fn Screens.watching<S: std.Storable, C: std.Storable>(x: Screens<S, C>, key: u64) -> u32 {
+    let n: u32 = 0
+    for w in x.watches.values_view() { if w.screen is .Some(_) && w.key == key { n += 1 } }
+    n
+}
+
+/// What is going on: episodes under way and kept, live screenings, replays, and sessions of this node watching.
+@derive(Copy, Eq, Show)
+pub struct ShowCounts { pub episodes: u64, pub kept: u64, pub live: u64, pub replaying: u64 = 0, pub watching: u64 = 0 }
+
+pub fn Screens.counts<S: std.Storable, C: std.Storable>(x: Screens<S, C>) -> ShowCounts {
+    let n = ShowCounts { episodes: x.catalogue.live.len(), kept: x.catalogue.past.len(), live: x.live.len() }
+    for (by, w) in x.watches.entries() {
+        if w.screen is .Some(_) && w.live is .None { n.replaying += 1 }
+        if by & REMOTE == 0 { n.watching += 1 }
+    }
+    n
+}
+
+/// The input of the tick `partition` just stepped goes to its live screening, if it has one.
+fn Screens.input<S: std.Storable, C: std.Storable>(mut x: Screens<S, C>, partition: Key, move input: ig.kernel.TickInput<C>) {
+    let .Some(i) = x.live.find_index({ s => s.of == partition }) else { return }
+    x.out.push((x.live[i].projector, x.live[i].id, .Input(input)))
+}
+
+/// The projector with the fewest screenings, which gets one more.
+priv fn Screens.take_projector<S, C>(mut x: Screens<S, C>) -> u64 {
+    let least: u64 = 0
+    for n in 1..x.loads.len() { if x.loads[n] < x.loads[least] { least = n } }
+    x.loads[least] += 1
+    least
+}
+
+/// Screening `id` on projector `n` is over: nobody watches it.
+priv fn Screens.close<S: std.Storable, C: std.Storable>(mut x: Screens<S, C>, id: u64, n: u64) {
+    x.loads[n] -= 1
+    x.out.push((n, id, .Close))
+}
+
+/// What the screening of watch `w` is told.
+priv fn Screens.tell<S: std.Storable, C: std.Storable>(mut x: Screens<S, C>, w: Watch, move what: Told) {
+    if w.screen is .Some((id, n)) { x.out.push((n, id, .Told(what))) }
+}
+
+/// Watcher `by` watches no more; its watch, if it had one.
+priv fn Screens.leave<S: std.Storable, C: std.Storable>(mut x: Screens<S, C>, by: u64) -> Option<Watch> {
+    let w = x.watches.remove(by)?
+    if w.screen is .Some((id, n)) {
+        x.is_changed = true
+        match x.live.find_index({ s => s.id == id }) {
+            .Some(i) => {
+                let left = std.mem.take(mut x.live[i].watchers)
+                left.retain { one => one != by }
+                x.live[i].watchers = left
+                if x.live[i].watchers.len() == 0 {
+                    let _ = x.live.try_remove(i)
+                    x.close(id, n)
+                } else {
+                    x.out.push((n, id, .Told(.Unwatch { session: by })))
+                }
+            },
+            .None => if w.live is .None { x.close(id, n) },
+        }
+    }
+    .Some(w)
+}
+
+/// What a client or another node's watcher asks of the screening it watches.
+priv fn Screens.ask<S: std.Storable, C: std.Storable>(mut x: Screens<S, C>, by: u64, ask: ig.protocol.ScreenAsk) {
+    let .Some(w) = x.watches.get_cloned(by) else { return }
+    match ask {
+        .Follow { actor } => {
+            if w.live is .Some(_) {
+                let .Some(i) = x.catalogue.live_at(w.key) else { return }
+                if !followable(x.catalogue.live[i].participants, w.side).contains(actor) { return }
+            }
+            x.tell(w, .Follow { session: by, actor })
+        },
+        .Play { speed } => if w.live is .None { x.tell(w, .Play { speed }) },
+        .Seek { tick } => if w.live is .None { x.tell(w, .Seek { tick }) },
+        .List | .Watch { .. } | .Stop => {},
+    }
+}
+
+// ---- what goes on ----
+
+/// This node's number in the fleet (0 before it is registered).
+priv fn Realm.my_node<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>) -> u64 {
+    match r.me { .Some(me) => me.node.raw, .None => 0 }
+}
+
+/// Where a hosted partition stands, for the catalogue.
+priv fn standing_of<S: std.Storable, C: std.Storable>(hosts: Hosts<S, C>, key: Key) -> Option<Standing> {
+    let i = hosts.place(key)?
+    .Some(Standing { name: hosts.list[i].name.clone(), tick: hosts.list[i].now() })
+}
+
+/// Every [[EPISODES_EVERY]] ticks (each partition at its own), the episodes going on: kept ones that ended written with
+/// their run, live watchers told whom they may see through as fighters join and that their episode ended, participants
+/// how many watch them.
+pub fn Realm.episodes<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    if r.observed.episodes is .None { return }
+    for i in 0..r.hosts.list.len() {
+        let key = r.hosts.list[i].key
+        if (r.ticks + key.raw) % EPISODES_EVERY != 0 { continue }
+        let going_on = r.observed.listed(r.hosts.list[i].authority.world)
+        r.relist(i, going_on)
+    }
+}
+
+/// The episodes of the partition at `i` are `going_on` now, and no others.
+priv fn Realm.relist<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, i: u64, move going_on: Vec<ig.kernel.Episode>
+) {
+    let (key, tick, name) = (r.hosts.list[i].key, r.hosts.list[i].now(), r.hosts.list[i].name.clone())
+    let took_part: Vec<(u64, Vec<ig.kernel.ActorId>)> = []
+    for l in r.screens.catalogue.live {
+        if l.partition == key { took_part.push((l.key, [p.actor for p in l.participants])) }
+    }
+    if took_part.len() == 0 && going_on.len() == 0 { return }
+    let ids = [e.id for e in going_on]
+    let run: Option<str> = if r.hosts.list[i].reel is .Some(reel) { reel.run() } else { .None }
+    let changes = r.screens.catalogue.update(key, name, going_on, tick, r.unix, r.game.tick_hz, run)
+    for kept in changes.kept {
+        let lines = r.hosts.list[i].chronicle.take(kept.id)
+        let .Some(reel) = std.mem.take(mut r.hosts.list[i].reel) else { continue }
+        let _ = reel.episode(kept.id, std.json.encode(kept), lines)
+        r.hosts.list[i].reel = .Some(reel)
+    }
+    r.hosts.list[i].chronicle.retain { id => ids.contains(id) }
+    if changes.joined.len() > 0 || changes.ended.len() > 0 { r.screens.is_changed = true }
+    for joined in changes.joined {
+        r.followable_changed(joined)
+        r.tell_watched(joined)
+    }
+    for (over, at) in changes.ended {
+        if r.screens.live.find({ s => s.of == key }) is .Some(s) {
+            r.screens.out.push((s.projector, s.id, .Told(.Ended { key: over, at })))
+        }
+        for (k, actors) in took_part {
+            if k == over { for actor in actors { r.tell_actor(key, actor, .Watched { watchers: 0 }) } }
+        }
+    }
+}
+
+/// Partition `i` is about to be hosted no more: its episodes are over (those the game keeps go into its run), and its
+/// live screening stops.
+fn Realm.end_episodes<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, i: u64) {
+    let key = r.hosts.list[i].key
+    r.relist(i, [])
+    r.lose_screen(key, "That place is no longer there to watch")
+}
+
+/// What this node shows, for the control plane, once it changed.
+fn Realm.tell_shown<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    if !std.mem.take(mut r.screens.is_changed) { return }
+    let episodes = r.screens.catalogue.shown({ key => standing_of(r.hosts, key) }, r.game.tick_hz, { key => r.screens.watching(key) })
+    r.post.notice(.Showing { episodes })
+}
+
+/// Someone joined live episode `key`: its watchers, here and on other nodes, are told whom they may see through now.
+priv fn Realm.followable_changed<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, key: u64) {
+    let .Some(i) = r.screens.catalogue.live_at(key) else { return }
+    let watching: Vec<(u64, Watch)> = []
+    for (by, w) in r.screens.watches.entries() { if w.key == key && w.screen is .Some(_) { watching.push((by, w.clone())) } }
+    for (by, w) in watching {
+        let actors = followable(r.screens.catalogue.live[i].participants, w.side)
+        r.screens.tell(w, .Followable { session: by, actors: actors.clone() })
+        let what = ig.protocol.Screening.Followable(actors)
+        if by & REMOTE == 0 {
+            r.post.tell(by, .Screening(what))
+        } else {
+            r.post.plane.push(.Relayed(Aired { session: by, show: w.show, what: .Say(what) }))
+        }
+    }
+}
+
+/// The participants of live episode `key` hear how many watch it.
+priv fn Realm.tell_watched<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, key: u64) {
+    let .Some(i) = r.screens.catalogue.live_at(key) else { return }
+    let watchers = r.screens.watching(key)
+    let partition = r.screens.catalogue.live[i].partition
+    for actor in [p.actor for p in r.screens.catalogue.live[i].participants] {
+        r.tell_actor(partition, actor, .Watched { watchers })
+    }
+}
+
+/// A message for the session playing `actor` in `partition`, if one does.
+priv fn Realm.tell_actor<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, partition: Key, actor: ig.kernel.ActorId, message: ig.protocol.ServerMsg
+) { if r.player(partition, actor) is .Some(i) { r.post.tell(r.sessions[i].id, message) } }
+
+// ---- what clients ask ----
+
+/// What a client asks about watching episodes.
+fn Realm.screen<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable, T>(
+    mut r: Realm<S, C, T>, session: u64, move ask: ig.protocol.ScreenAsk
+) {
+    if r.session(session) is .None { return }
+    match ask {
+        // The fleet's episodes, from the control plane; this node's own until it is in a fleet.
+        .List => if r.me is .Some(_) { r.post.plane.push(.Episodes { session }) } else { r.list_for(session, false) },
+        .Watch { key } => r.watch(session, key),
+        .Stop => r.stop_watching(session, .Some("You stopped watching")),
+        _ => {
+            if r.screens.watches.get_cloned(session) is .Some(w) && w.screen is .None && w.there is .Some((peer, watch)) {
+                r.post.plane.push(.Screen { peer, watch, ask })
+            } else {
+                r.screens.ask(session, ask)
+            }
+        },
+    }
+}
+
+/// The control plane listed the fleet's episodes for `session`, or could not: its listing.
+fn Realm.fleet_listed<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, session: u64, move episodes: Result<Vec<ig.cluster.FleetEpisode>, str>
+) {
+    if r.session(session) is .None { return }
+    let is_whole = episodes is .Ok(_)
+    match move episodes {
+        .Ok(all) => r.screens.fleet = all,
+        .Err(why) => r.post.warn("the fleet's episodes could not be listed: $why"),
+    }
+    r.list_for(session, is_whole)
+}
+
+/// The side of `session` where its actor stands, or why it may not watch from there.
+priv fn Realm.side_of<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, session: u64) -> Result<u64, str> {
+    let .Some(s) = r.session(session) else { return .Err("") }
+    r.observed.watches(r.hosts.list[r.home_of(s)].authority.world, r.sessions[s].actor)
+}
+
+/// The episodes `session` may watch (the fleet's, or this node's own), and whether it may from where its actor stands.
+priv fn Realm.list_for<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, session: u64, of_fleet: bool
+) {
+    let (side, why): (Option<u64>, str) = match r.side_of(session) { .Ok(side) => (.Some(side), ""), .Err(why) => (.None, why.clone()) }
+    let episodes: Vec<ig.protocol.Listed> = []
+    if of_fleet {
+        for one in r.screens.fleet {
+            let e: view ig.cluster.Shown = one.episode
+            episodes.push(ig.protocol.Listed {
+                key: fleet_key(one.node.raw, e.key), partition: e.partition.clone(), live: e.live, began: e.began,
+                seconds: if e.live { r.unix.saturating_sub(e.began).to_u32() } else { e.seconds },
+                participants: e.participants.clone(), notable: e.notable, about: e.about.clone(), watchers: e.watchers,
+            })
+        }
+    } else {
+        let node = r.my_node()
+        episodes = r.screens.catalogue.listing(
+            { key => standing_of(r.hosts, key) }, r.game.tick_hz, { key => r.screens.watching(key) }
+        )
+        for i in 0..episodes.len() { episodes[i].key = fleet_key(node, episodes[i].key) }
+    }
+    r.post.tell(session, .Episodes { episodes, side, why })
+}
+
+priv fn Realm.refuse_watch<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, session: u64, why: str) {
+    r.post.tell(session, .Screening(.Refused { why: why.clone() }))
+}
+
+/// `session` watches the episode of fleet key `key`, here or through the node showing it, instead of what it watched.
+priv fn Realm.watch<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable, T>(mut r: Realm<S, C, T>, session: u64, key: u64) {
+    let side: u64 = match r.side_of(session) {
+        .Ok(side) => side,
+        .Err(why) => return r.refuse_watch(session, why),
+    }
+    r.stop_watching(session, .None)
+    let (node, own) = (key >> 32, key & 0xffff_ffff)
+    if node == r.my_node() {
+        let .Some(s) = r.session(session) else { return }
+        let known = r.sessions[s].known.fork()
+        match r.show_to(session, own, side, known, .None) {
+            .Ok((show, started)) => {
+                let message = ig.protocol.encode(ig.protocol.ServerMsg.Screening(started))
+                r.post.to(session, .World { session, message, show })
+            },
+            .Err(why) => r.refuse_watch(session, why),
+        }
+        return
+    }
+    let found = r.screens.fleet.find_index { e => e.node.raw == node && e.episode.key == own }
+    let .Some(at) = found else { return r.refuse_watch(session, NOT_THERE) }
+    let (peer, watch) = (r.screens.fleet[at].peer, r.screens.new_number())
+    r.screens.watches.insert(session, Watch { key, show: watch, side, there: .Some((peer, watch)) })
+    r.post.plane.push(.Watch { session, watch, peer, key: own, side })
+}
+
+/// Has the episode this node shows as `key` shown to `by`, of `side`, whose connection holds `known`: live from its
+/// partition's screening (started for it if need be), or a replay of its own. The number of the watch and what the
+/// watcher is told first, or why it cannot be.
+priv fn Realm.show_to<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable, T>(
+    mut r: Realm<S, C, T>, by: u64, key: u64, side: u64, move known: Known, there: Option<(ig.cluster.Endpoint, u64)>
+) -> Result<(u64, ig.protocol.Screening), str> {
+    let watching = r.observed.watching
+    let listed = fleet_key(r.my_node(), key)
+    let show = r.screens.new_number()
+    let watch = Watch { key, show, side, there }
+    let started: ig.protocol.Screening = .Ended { why: "" }
+    if r.screens.catalogue.live_at(key) is .Some(i) {
+        let of = r.screens.catalogue.live[i].partition
+        let .Some(at) = r.hosts.place(of) else { return .Err(NOT_THERE) }
+        let .Some(k) = r.screen_live(of, at) else { return .Err(NOT_YET) }
+        let l: view LiveEpisode = r.screens.catalogue.live[i]
+        let actors = followable(l.participants, side)
+        started = .Started {
+            key: listed, partition: r.hosts.list[at].name.clone(), live: true,
+            delay_ms: (watching.delay * 1000 / std.num.max(r.game.tick_hz, 1).to_u64()).to_u32(),
+            from: l.episode.started, to: .None, participants: l.participants.clone(), followable: actors.clone(),
+        }
+        let (id, n) = (r.screens.live[k].id, r.screens.live[k].projector)
+        r.screens.live[k].watchers.push(by)
+        watch.live = .Some(of)
+        watch.screen = .Some((id, n))
+        let watcher = Watcher { session: by, show, key, known, through: first_of(actors), followable: actors }
+        r.screens.out.push((n, id, .Told(.Watch(watcher))))
+    } else if r.screens.catalogue.past_at(key) is .Some(i) && r.screens.catalogue.past.get(i) is .Some(past) {
+        let kept = past.kept
+        if is_unplaced(past.run) { return .Err(NOT_YET) }
+        let (from, to) = (kept.started.saturating_sub(watching.lead), kept.ended + watching.tail)
+        let actors = [p.actor for p in kept.participants]
+        started = .Started {
+            key: listed, partition: kept.partition.clone(), live: false, delay_ms: 0, from, to: .Some(to),
+            participants: kept.participants.clone(), followable: actors.clone(),
+        }
+        let run = past.run.clone()
+        let (id, n) = (r.screens.new_number(), r.screens.take_projector())
+        watch.screen = .Some((id, n))
+        let watcher = Watcher { session: by, show, key, known, through: first_of(actors), followable: actors }
+        r.screens.out.push((n, id, .Replay(Rerun { run, from, to, watcher })))
+    } else {
+        return .Err(NOT_THERE)
+    }
+    r.screens.watches.insert(by, watch)
+    r.screens.is_changed = true
+    r.tell_watched(key)
+    .Ok((show, started))
+}
+
+/// The live screening of the partition `of`, at `at`, started if it is not running: its place, or none if it cannot be
+/// yet.
+priv fn Realm.screen_live<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable, T>(mut r: Realm<S, C, T>, of: Key, at: u64) -> Option<u64> {
+    if r.screens.live.find_index({ s => s.of == of }) is .Some(i) { return .Some(i) }
+    let (world, inputs) = r.hosts.list[at].history.start()?
+    let (id, projector, watching) = (r.screens.new_number(), r.screens.take_projector(), r.observed.watching)
+    let name = r.hosts.list[at].name.clone()
+    let opening = Opening<S, C> { name, world, inputs, delay: watching.delay, tail: watching.tail }
+    r.screens.out.push((projector, id, .Live(opening)))
+    r.screens.live.push(LiveScreen { of, id, projector, watchers: [] })
+    .Some(r.screens.live.len() - 1)
+}
+
+// ---- it is over ----
+
+/// `session` watches no more, if it did. Told `why` (and given its own world's states again) unless it is going
+/// elsewhere anyway.
+fn Realm.stop_watching<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, session: u64, why: Option<str>) {
+    let .Some(w) = r.screens.leave(session) else { return }
+    if w.screen is .Some(_) {
+        if w.live is .Some(_) { r.tell_watched(w.key) }
+    } else if w.there is .Some((peer, watch)) {
+        r.post.plane.push(.Unwatch { peer, watch })
+    }
+    let .Some(said) = why else { return }
+    let .Some(s) = r.session(session) else { return }
+    r.sessions[s].known.recheck()
+    // What happened at home while it watched was not for it.
+    let home = r.home_of(s)
+    r.hosts.list[home].skip(session)
+    let message = ig.protocol.encode(ig.protocol.ServerMsg.Screening(.Ended { why: said.clone() }))
+    r.post.to(session, .World { session, message, show: 0 })
+}
+
+/// Another node's watcher `by` is let go; its node is told `why`, unless it stopped watching itself.
+priv fn Realm.stop_remote<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, by: u64, why: Option<str>) {
+    let .Some(w) = r.screens.leave(by) else { return }
+    if w.live is .Some(_) { r.tell_watched(w.key) }
+    r.post.plane.push(.RelayOver { watcher: by, why: why.clone() })
+}
+
+priv fn Realm.stop_any<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, by: u64, why: str) {
+    if by & REMOTE == 0 { r.stop_watching(by, .Some(why.clone())) } else { r.stop_remote(by, .Some(why.clone())) }
+}
+
+/// Every watcher of another node is let go, told `why`.
+fn Realm.stop_remotes<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, why: str) {
+    for by in r.screens.watches.keys() { if by & REMOTE != 0 { r.stop_remote(by, .Some(why.clone())) } }
+}
+
+/// The live screening of `partition` cannot go on: everyone watching it, here or from another node, is told `why`.
+priv fn Realm.lose_screen<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, partition: Key, why: str) {
+    let .Some(i) = r.screens.live.find_index({ s => s.of == partition }) else { return }
+    for by in r.screens.live[i].watchers.clone() { r.stop_any(by, why) }
+}
+
+/// Projector `n` takes nothing any more: what is live on it is over.
+fn Realm.lose_projector<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, n: u64) {
+    for of in [s.of for s in r.screens.live if s.projector == n] { r.lose_screen(of, FELL_BEHIND) }
+}
+
+/// How many messages may wait for projector `n`: what its live screenings may fall behind by.
+fn Screens.patience<S, C>(x: Screens<S, C>, n: u64) -> u64 { (x.loads[n] + 1) * INBOX }
+
+/// A screening is over for one of its watchers.
+fn Realm.screen_ended<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, over: Over) {
+    let is_so = r.screens.watches.get_cloned(over.session) is .Some(w) && w.show == over.show
+    if is_so { r.stop_any(over.session, over.why) }
+}
+
+/// Once a second: those watching who may no longer from where they stand stop.
+fn Realm.check_spectators<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    for by in r.screens.watches.keys() {
+        if by & REMOTE != 0 { continue }
+        if r.side_of(by) is .Err(why) { r.stop_watching(by, .Some(why)) }
+    }
+}
+
+// ---- between nodes ----
+
+/// Whether watch `watch` of `session`, asked of another node, started: its client is told so, or why not. One it
+/// stopped meanwhile is nobody's.
+fn Realm.watching<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, session: u64, watch: u64, move result: Result<ig.protocol.Screening, str>
+) {
+    let is_so = r.screens.watches.get_cloned(session) is .Some(w) && w.show == watch
+    if !is_so { return }
+    match move result {
+        .Ok(started) => {
+            let message = ig.protocol.encode(ig.protocol.ServerMsg.Screening(started))
+            r.post.to(session, .World { session, message, show: watch })
+            r.post.plane.push(.Started { watch })
+        },
+        .Err(why) => {
+            let _ = r.screens.leave(session)
+            r.refuse_watch(session, why)
+        },
+    }
+}
+
+/// Another node (at `from`) asks for the episode this one shows as `key`, for a watcher of `side` it knows as `watch`.
+fn Realm.watch_for<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable, T>(
+    mut r: Realm<S, C, T>, id: u64, from: ig.cluster.Endpoint, watch: u64, key: u64, side: u64
+) {
+    // The same watch asked twice (its node asking again): the first is over.
+    r.unwatch_for(from, watch)
+    let by = REMOTE | r.screens.new_number()
+    let result: Result<(u64, ig.protocol.Screening), str> = match r.show_to(by, key, side, std.Default.default(), .Some((from, watch))) {
+        .Ok((_, started)) => .Ok((by, started)),
+        .Err(why) => .Err(why),
+    }
+    r.post.plane.push(.Watching { id, result })
+}
+
+/// The number the watcher of `watch` on node `from` is known by here.
+priv fn Screens.remote<S: std.Storable, C: std.Storable>(x: Screens<S, C>, from: ig.cluster.Endpoint, watch: u64) -> Option<u64> {
+    for (by, w) in x.watches.entries() { if by & REMOTE != 0 && w.there == .Some((from, watch)) { return .Some(by) } }
+    .None
+}
+
+fn Realm.unwatch_for<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, from: ig.cluster.Endpoint, watch: u64) {
+    if r.screens.remote(from, watch) is .Some(by) { r.stop_remote(by, .None) }
+}
+
+/// What the fleet says of screenings.
+fn Realm.heard_of_screens<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable, T>(mut r: Realm<S, C, T>, move what: FromPlane) {
+    match move what {
+        .Episodes { session, episodes } => r.fleet_listed(session, episodes),
+        .Watching { session, watch, result } => r.watching(session, watch, result),
+        .ScreenOver { session, watch, why } => r.screen_ended(Over { session, show: watch, why }),
+        .Watch { id, from, watch, key, side } => r.watch_for(id, from, watch, key, side),
+        .Screen { from, watch, ask } => if r.screens.remote(from, watch) is .Some(by) { r.screens.ask(by, ask) },
+        .Unwatch { from, watch } => r.unwatch_for(from, watch),
+        .RelayLost { watcher } => r.stop_remote(watcher, .None),
+        _ => {},
+    }
+}

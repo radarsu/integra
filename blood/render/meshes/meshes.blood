@@ -1,0 +1,237 @@
+/// Everything solid a frame draws but what is shattered: static meshes, boxes and spheres, posed models, ground cover.
+///
+/// `prepare` decides on the CPU what each view of the frame draws; the renderer then opens the passes and calls the
+/// `encode_*` and `draw_*` below in their order (STRUCTURE.md, *The passes*). A view here is an index into the
+/// `views` given to `prepare`: the camera's first, the sun's cascades after it, then the others.
+namespace ig.render
+
+pub struct Meshes {
+    statics: StaticMeshes
+    shapes: ShapeDraws
+    models: Models
+    blades: BladeFields
+    impostors: Impostors = Impostors {}
+    /// Impostors a lost device took, to be baked again.
+    priv rebake: Vec<MeshId> = []
+}
+
+/// Impostors baked again a frame at most.
+priv const REBAKES_A_FRAME: u64 = 4
+/// The least wind that sways anything, metres a second (static_mesh.wgsl: `wind_offset`).
+priv const LEAST_WIND: f32 = 1e-3
+
+/// What the frame's views are, and what they are looked through.
+@derive(Copy)
+pub struct MeshSight {
+    views: [MeshView]
+    /// The camera's: world to view, and its projection's x and y scale.
+    view: ig.math.Mat4
+    scale: ig.math.Vec2
+    models: ModelSight
+    /// The prepass is drawn whatever is culled by it.
+    needs_depth: bool
+    /// The prepass's pipelines and targets are there: what is hidden can be told from its depth.
+    depth_ready: bool
+    /// The next frame continues this one (false for a still, whose samples do not).
+    temporal: bool
+    /// The views, one bit each, that draw what sways as it stands.
+    rigid: u32
+    /// The map's ground as it was baked, as group 1 of what draws it (`High`).
+    ground: Option<ig.gpu.BindGroup>
+}
+
+pub fn Meshes.new(mut core: Core) -> Meshes {
+    Meshes {
+        statics: StaticMeshes.new(mut core), shapes: ShapeDraws.new(mut core), models: Models.new(mut core)
+        blades: BladeFields.new(mut core)
+    }
+}
+
+/// After the targets were made anew: the depth pyramid follows the prepass.
+pub fn Meshes.resize(mut m: Meshes, mut core: Core, targets: Targets) {
+    let source: Option<ig.gpu.TextureView> = .None
+    let size = Size { width: 1, height: 1 }
+    if targets.prepass is .Some(pre) {
+        if core.settings.occlusion_culling { source = .Some(pre.color.view) }
+        size = targets.size.half()
+    }
+    m.statics.culling.resize(mut core, source, size)
+}
+
+/// Works out what every view draws of the frame, and sends what that takes. True if the prepass is to be drawn.
+pub fn Meshes.prepare(mut m: Meshes, mut core: Core, mut profiler: Profiler, frame: Frame, sight: MeshSight) -> bool
+    requires sight.views.len() > 0 {
+    profiler.mark("prepare boxes")
+    let eye = frame.camera.eye
+    let leaving = Leaving {
+        eye, clearing: frame.clearing.uniform(), handover: frame.handover
+    }
+    m.shapes.prepare(mut core, frame.boxes, frame.spheres, frame.box_sets, sight.views, leaving)
+    m.blades.prepare(mut core, frame.blades, eye, sight.views[0].frustum.planes)
+
+    profiler.mark("prepare meshes")
+    m.statics.leaving = leaving
+    m.statics.windy = ig.math.hypot(frame.wind.x, frame.wind.y) >= LEAST_WIND
+    m.statics.rigid = sight.rigid
+    m.statics.land_group = sight.ground
+    let camera = CullCamera {
+        view: sight.view, scale: sight.scale, occlusion: sight.depth_ready && core.settings.occlusion_culling
+        temporal: sight.temporal, eye, depth_eye: m.statics.lod_anchor(eye)
+    }
+    let prepass = m.statics.prepare(mut core, frame.meshes, frame.instances, sight.views, sight.needs_depth, camera)
+
+    profiler.mark("prepare models")
+    m.models.prepare(mut core, frame.models, frame.model_tags, sight.views, sight.models)
+    prepass
+}
+
+/// Before any pass draws: instances culled on the GPU for every view but the camera's, and models skinned (once a
+/// frame: a still's later samples reuse the first's).
+pub fn Meshes.encode_ahead(
+    m: Meshes, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, skins: bool = true,
+) {
+    m.statics.culling.encode_frustum(mut core, mut encoder, mut profiler)
+    if skins { m.models.encode_skinning(mut core, mut encoder, mut profiler) }
+}
+
+/// The boxes, spheres and static meshes of a depth-only view, or of its meshes only one layer: then the boxes are
+/// drawn with the static one (they do not sway, and a cached tile's key has them).
+pub fn Meshes.draw_casters(
+    m: Meshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, shapes: Shapes,
+    view: u64, layer: MeshLayer,
+) {
+    if layer != .Moving {
+        m.shapes.draw(mut core, mut pass, mut bound, mut profiler, shapes, .Shadow, view)
+    }
+    m.statics.draw(mut core, mut pass, mut bound, mut profiler, .{ pass: .Shadow }, view, layer)
+}
+
+/// Fingerprints what the static layer of depth view `view` is drawn from; whether the view draws moving meshes too.
+pub fn Meshes.caster_key(m: Meshes, mut core: Core, view: u64, mut key: ig.math.Fnv64) -> bool {
+    m.shapes.view_key(view, mut key)
+    m.statics.shadow_layers(mut core, view, mut key)
+}
+
+/// What the prepass draws of it all.
+pub fn Meshes.draw_prepass(
+    mut m: Meshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    shapes: Shapes,
+) {
+    m.shapes.draw(mut core, mut pass, mut bound, mut profiler, shapes, .Prepass, 0)
+    let view = m.statics.prepass_view()
+    m.statics.draw(mut core, mut pass, mut bound, mut profiler, .{ pass: .Prepass }, view, .All)
+    m.models.draw_prepass(mut core, mut pass, mut bound, mut profiler)
+}
+
+/// After the prepass (or, `prepass` false, in its place): the camera's instances culled, against its depth where
+/// that was drawn. True if the prepass is then to be opened again over what it drew, for `draw_retry`, and
+/// `encode_complete` called after it.
+pub fn Meshes.encode_culling(
+    mut m: Meshes, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, prepass: bool,
+) -> bool {
+    // (Without a prepass the pyramid is an earlier frame's: nothing is hidden by it.)
+    let chunks: Option<(ig.gpu.BindGroup, u32)> = if prepass { m.statics.chunks.tested() } else { .None }
+    m.statics.culling.encode_main(mut core, mut encoder, mut profiler, prepass, chunks)
+    prepass && m.statics.culling.is_two_phase()
+}
+
+/// What the last frame's depth hid and this one's does not, into the prepass.
+pub fn Meshes.draw_retry(
+    m: Meshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+) {
+    m.statics.draw(mut core, mut pass, mut bound, mut profiler, .{ pass: .Prepass }, m.statics.retry_view(), .All)
+}
+
+pub fn Meshes.encode_complete(
+    mut m: Meshes, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler,
+) { m.statics.culling.encode_complete(mut core, mut encoder, mut profiler) }
+
+/// The scene pass's first: the depth of what is dear to shade (`Switches.depth_first`), then boxes, spheres and static
+/// meshes. `clear`: nothing dims the air ([[SceneUniform.clear_surface]]); `scene` is the pass's group 0.
+pub fn Meshes.draw_solid(
+    m: Meshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, shapes: Shapes,
+    clear: bool, scene: ig.gpu.BindGroup,
+) {
+    if core.switches.depth_first {
+        m.statics.draw_first(mut core, mut pass, mut bound, mut profiler, scene)
+    }
+    m.shapes.draw(mut core, mut pass, mut bound, mut profiler, shapes, .Scene, 0)
+    m.statics.draw_main(mut core, mut pass, mut bound, mut profiler, clear, scene)
+}
+
+/// The scene pass's models, and the ground cover after them, so what hides it is already in the depth.
+pub fn Meshes.draw_living(
+    mut m: Meshes, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    outlines: bool,
+) {
+    m.models.draw_scene(mut core, mut pass, mut bound, mut profiler, outlines)
+    m.blades.encode(mut core, mut pass, mut bound, mut profiler)
+}
+
+/// Whether the camera draws any static mesh shaded as `shading`.
+pub fn StaticMeshes.draws_shading(s: StaticMeshes, shading: Shading) -> bool {
+    s.listed > 0 && s.draws[0].any({ d => s.meshes[d.mesh.to_u64()].shading == shading })
+}
+
+/// After the frame was submitted: its counts are asked for.
+pub fn Meshes.submitted(mut m: Meshes, mut core: Core) { m.statics.culling.submitted(mut core) }
+
+/// Bakes an impostor of the prop made of `parts`; see [[Impostors.bake]].
+pub fn Meshes.bake_impostor(
+    mut m: Meshes, mut core: Core, scene: [ig.gpu.BindEntry], parts: [MeshId],
+) -> Option<MeshId> { m.impostors.bake(mut core, mut m.statics, scene, parts) }
+
+/// Takes over everything `lost` held whose device is gone: every id names the same thing again, but what the renderer
+/// was given decoded (`Models.upload_prepared`, surface maps and the scans that sample them) draws nothing.
+pub fn Meshes.take_over(mut m: Meshes, mut core: Core, move lost: Meshes) needs { ig.gpu.Driver } {
+    let Meshes { statics, shapes, models, blades, rebake, .. } = move lost
+    m.rebake = rebake
+    let ShapeDraws { sets, .. } = shapes
+    m.shapes.sets.take_over(mut core, move sets)
+    m.models.take_over(mut core, move models)
+    m.blades.take_over(mut core, move blades)
+    for id in m.statics.take_over(mut core, move statics) { m.rebake.push(id) }
+}
+
+/// Bakes a few of the impostors a lost device took again, each from the meshes it was baked from; one some of whose
+/// parts are gone is let go. Once a frame, while the world's passes are there.
+pub fn Meshes.rebake_some(mut m: Meshes, mut core: Core, scene: [ig.gpu.BindEntry]) {
+    if m.rebake.is_empty() || !core.world_ready() { return }
+    for _ in 0..REBAKES_A_FRAME {
+        let id = m.rebake.try_pop() ?? return
+        let i = id.index.to_u64()
+        let parts: Vec<MeshId> = []
+        if m.statics.meshes[i].source is .Impostor(of) { for part in of { parts.push(part) } }
+        if parts.is_empty() { continue }
+        let whole = true
+        for part in parts { if !m.statics.drawn_in_bakes(part) { whole = false } }
+        if !whole || m.impostors.bake(mut core, mut m.statics, scene, parts, .Some(id)) is .None {
+            m.statics.remove(mut core, id)
+        }
+    }
+}
+
+/// What is kept on the CPU only to put what it holds on a new device, bytes.
+@derive(Copy, Eq, Show)
+pub struct KeptBytes {
+    models: u64
+    /// Static meshes, and of those the buildings.
+    meshes: u64
+    buildings: u64
+    blades: u64
+}
+
+pub fn KeptBytes.total(k: KeptBytes) -> u64 { k.models + k.meshes + k.blades }
+
+pub fn Meshes.kept_bytes(m: Meshes) -> KeptBytes {
+    let (meshes, buildings) = m.statics.kept_bytes()
+    KeptBytes { models: m.models.kept_bytes(), meshes, buildings, blades: m.blades.kept_bytes() }
+}
+
+pub fn Meshes.walk(m: Meshes, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    m.models.walk(mut walk, gpu)
+    m.statics.walk(mut walk, gpu)
+    m.shapes.walk(mut walk, gpu)
+    m.blades.walk(mut walk, gpu)
+    m.impostors.walk(mut walk, gpu)
+}

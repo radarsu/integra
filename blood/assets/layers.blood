@@ -1,0 +1,149 @@
+/// The layers of an effects library (square pictures of plain numbers: light from six sides, opacity, emission,
+/// motion) as BC7 with their smaller levels, beside each `<name>.png` as `<name>.bc7`: what a client whose GPU samples
+/// BC7 fetches and uploads as it is, a quarter of the memory; the PNG stays for the others.
+///
+/// The levels are the renderer's own (each texel the rounded mean of the four under it, [[LAYER_LEVELS]] of them), so
+/// a compressed library is seen from afar as an uploaded picture is. A frame of a flipbook is a multiple of 4 texels
+/// down to the last level, so no block straddles two frames.
+///
+/// A `.bc7` file is `IBC7`, then little-endian `u32`s, the side of the first level and the number of levels, then each
+/// level's blocks (16 bytes for 4 by 4 texels, row by row), the largest first.
+namespace ig.assets
+
+/// The full size and four halvings.
+pub const LAYER_LEVELS: u32 = 5
+priv const LAYER_MAGIC: [u8; 4] = b"IBC7"
+priv const LAYER_HEADER: u64 = 12
+
+/// Compress the effects library's layers for the GPU: BC7 beside each PNG.
+@derive(cli.Command)
+pub struct CompressLayers {
+    /// Layer PNGs; each gets `<name>.bc7` beside it.
+    @cli.Command(positional: true, value_name: "PNG")
+    pub files: Vec<str>
+    /// Decode each again and report what compression lost, per channel.
+    pub check: bool
+    /// Write each decoded level 0 as a PNG into this directory (with `--check`).
+    @cli.Command(value_name: "DIR")
+    pub decoded: Option<str>
+}
+
+pub fn CompressLayers.run(
+    c: CompressLayers
+) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Unmade } {
+    if c.files.is_empty() { fail Unmade { why: "give the layers to compress", misused: true } }
+    let layers: Vec<std.json.Value> = []
+    for file in c.files {
+        let picture = read_layer(file)?
+        let bytes = layer_file(picture)
+        let target = std.path.with_extension(file, "bc7") ?? "$file.bc7"
+        let told: Vec<(str, std.json.Value)> = [
+            ("file", ig.kernel.json_str(target)), ("side", number(picture.width.to_u64())),
+            ("levels", number(level_count(picture.width).to_u64())), ("bytes", number(bytes.len()))
+        ]
+        if c.check {
+            let decoded = Layer.parse(bytes)?.decode()
+            told.push(("lost", lost(picture.rgba, decoded.rgba)))
+            if c.decoded is .Some(folder) {
+                make_folder(folder)?
+                let png = ig.model.encode_png(decoded.width, decoded.height, 4, decoded.rgba)
+                write_bytes(std.path.join(folder, std.path.file_name(file) ?? file.clone()), png)?
+            }
+        }
+        write_bytes(target, bytes)?
+        layers.push(ig.kernel.json_object(told))
+    }
+    ig.kernel.json_object([("ok", flag(true)), ("layers", ig.kernel.json_list(layers))])
+}
+
+priv fn read_layer(path: str) -> ig.model.Image needs { std.sys.Fs } fails { Unmade } {
+    let bytes = read_bytes(path)?
+    let picture = try { ig.model.decode_png(bytes)? } catch { why => fail Unmade { why: "$path: ${why.why}" } }
+    let (w, h) = (picture.width, picture.height)
+    if w != h || w & (w - 1) != 0 || w < 4 {
+        fail Unmade { why: "$path: $w×$h: a layer is square, a power of two a side" }
+    }
+    // The header's kind of colour: grey, or grey and alpha.
+    if bytes[25] == 0 || bytes[25] == 4 { fail Unmade { why: "$path: a layer has colour, not greys" } }
+    picture
+}
+
+priv fn level_count(side: u32) -> u32 { std.num.min(LAYER_LEVELS, side.trailing_zeros() + 1) }
+
+/// The `.bc7` file of a square picture, a power of two of at least 4 a side.
+pub fn layer_file(picture: ig.model.Image) -> Vec<u8> needs { std.tasks.Tasks } {
+    let side = picture.width
+    let out = LAYER_MAGIC.to_vec()
+    out.push_u32_le(side)
+    out.push_u32_le(level_count(side))
+    let level = picture.rgba.clone()
+    for k in 0..level_count(side) {
+        if k > 0 { level = halved(level, (side >> (k - 1)).to_u64()) }
+        let (texels, size) = ig.model.padded(level, side >> k, side >> k)
+        out.push_bytes(ig.codec.bc7_encode(texels, size.w, size.h, .Slow))
+    }
+    out
+}
+
+/// A level `side` texels a side as the next: each texel the rounded mean of four.
+priv fn halved(level: [u8], side: u64) -> Vec<u8> {
+    let half = side / 2
+    let row = side * 4
+    let out: Vec<u8> = Vec.with_capacity(half * half * 4)
+    for y in 0..half {
+        let (above, below) = (level[2 * y * row..(2 * y + 1) * row], level[(2 * y + 1) * row..(2 * y + 2) * row])
+        for x in 0..half {
+            for c in 8 * x..8 * x + 4 {
+                let sum = above[c].to_u32() + above[c + 4].to_u32() + below[c].to_u32() + below[c + 4].to_u32()
+                out.push(((sum + 2) / 4).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// A `.bc7` file read: its side and each level's blocks.
+pub struct Layer { pub side: u32, pub levels: Vec<Vec<u8>> }
+
+pub fn Layer.parse(bytes: [u8]) -> Layer fails { Unmade } {
+    if bytes.len < LAYER_HEADER || bytes[..4] != LAYER_MAGIC { fail Unmade { why: "not a .bc7 layer (no IBC7 header)" } }
+    let side = std.bytes.load_u32_le(bytes, 4)
+    let levels: Vec<Vec<u8>> = []
+    let at = LAYER_HEADER
+    for k in 0..std.bytes.load_u32_le(bytes, 8) {
+        let across = std.num.max(if k < 32 { side >> k } else { 0 }, 4).to_u64() / 4
+        let size = across * across * 16
+        if bytes.len - at < size { fail Unmade { why: "a .bc7 layer cut short" } }
+        levels.push(bytes[at..at + size].to_vec())
+        at += size
+    }
+    Layer { side, levels }
+}
+
+/// The largest level as a GPU samples it.
+pub fn Layer.decode(l: Layer) -> ig.model.Image needs { std.tasks.Tasks } {
+    ig.model.Image { width: l.side, height: l.side, rgba: ig.codec.bc7_decode(l.levels[0], l.side, l.side) }
+}
+
+/// Per channel: the largest error, the root mean square, and the share of texels off by more than 8 of 255.
+priv fn lost(source: [u8], decoded: [u8]) -> std.json.Value {
+    let texels = (source.len / 4).to_f64()
+    let channels: Vec<std.json.Value> = []
+    for c in 0u64..4 {
+        let (most, sum, far) = (0u64, 0u64, 0u64)
+        for texel in 0..source.len / 4 {
+            let at = texel * 4 + c
+            let off = apart(source[at], decoded[at]).to_u64()
+            most = std.num.max(most, off)
+            sum += off * off
+            if off > 8 { far += 1 }
+        }
+        channels.push(ig.kernel.json_object([
+            ("max", number(most)), ("rms", std.json.Value.from_f64((sum.to_f64() / texels).sqrt())),
+            ("over_8", std.json.Value.from_f64(far.to_f64() / texels))
+        ]))
+    }
+    ig.kernel.json_list(channels)
+}
+
+@inline priv fn apart(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }

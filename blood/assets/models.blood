@@ -1,0 +1,251 @@
+/// Recipes and scans baked into model assets (`ig.model`'s `.imodel`) for a client that should not bake when it starts
+/// (a browser), with a manifest naming them.
+///
+/// A model with surface maps is written once for each of the sizes devices pick from ([[TIERS]]: its maps no larger
+/// than that, a size it has already left out) and each format (RGBA8, whose smaller levels the renderer makes; BC7 and
+/// ASTC 4×4 with theirs), so a client fetches and holds only the one its device can afford.
+///
+/// ```text
+/// <out>/manifest.json   {"models": {"<recipe>": {"source": "...", "variants": [
+///                         {"bytes": n, "file": "...", "format": "rgba8" | "bc7" | "astc" | "none",
+///                          "gpu": bytes its maps take on the GPU, "size": longest side (at most the tier),
+///                          "tier": n}]}}, "version": n}
+/// <out>/<name>.<hash of its content>.imodel
+/// ```
+///
+/// Models are named by their path under `--root`, as a game names them. One whose source hash (its files, the budget
+/// and the asset format) is the manifest's is not baked again.
+namespace ig.assets
+
+/// The longest sides surface maps are packed at, texels. A character's smallest is what a client holds for as long as
+/// it holds the character, its finer ones fetched as the screen needs them; another model is fetched at one, by the
+/// graphics settings and the device's memory. Part of a source hash: other tiers pack every model again.
+pub const TIERS: [u32; 4] = [512, 1024, 2048, 4096]
+
+/// Bake recipes and scans into model assets, for clients that load rather than bake.
+///
+/// Mesh, skeleton, materials and compressed textures, in files named by their content, and a manifest.json. What is
+/// packed already from the same files and budget is skipped. A `.glb` is a scan: packed as it is, its levels of detail
+/// kept apart.
+@derive(cli.Command)
+pub struct PackModels {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    pub recipes: Vec<str>
+    /// Recipes are named by their path relative to this directory.
+    @cli.Command(value_name: "DIR")
+    pub root: str
+    /// Where the assets and manifest.json go.
+    @cli.Command(value_name: "DIR")
+    pub out: str
+    /// Coarsest voxel size to bake at (metres).
+    pub resolution: f32 = 0.011
+    /// Longest side of imported meshes' textures.
+    pub texture_size: u32 = 1024
+    /// Smallest detail texel (metres).
+    pub texel: f32 = 0.002
+    /// Bake every recipe as its files say, without the budget, and write it once, its maps as baked, in RGBA8.
+    pub as_written: bool
+    /// Bake even what is up to date.
+    pub force: bool
+}
+
+/// A model's file, for a tier and in a format.
+@derive(Eq, std.Json)
+pub struct Variant {
+    pub bytes: u64
+    pub file: str
+    pub format: str
+    pub gpu: u64
+    pub size: u32
+    @std.Json(omit_empty: true)
+    pub tier: Option<u32> = .None
+}
+
+/// A model in the manifest.
+@derive(Eq, std.Json)
+pub struct PackedModel { pub source: str, pub variants: Vec<Variant> }
+
+/// The manifest of packed models.
+@derive(Eq, std.Json)
+pub struct ModelPack { pub models: Map<str, PackedModel>, pub version: u32 }
+
+/// What a source is, read: a scan's bytes, or a recipe's model.
+priv enum Source { Scan { bytes: Vec<u8> }, Recipe { model: ig.model.Model } }
+
+priv fn PackModels.budget(p: PackModels) -> ig.model.Budget {
+    ig.model.Budget { resolution: p.resolution, texture_size: p.texture_size, texel: p.texel }
+}
+
+/// What it was given, read, and the hash of that and of how it is to be baked.
+priv fn PackModels.source(p: PackModels, path: str, key: str) -> (Source, u64) needs { std.sys.Fs } fails { Unmade } {
+    let hash = ig.model.SourceHash.new()
+    if key.ends_with(".glb") {
+        let bytes = read_bytes(path)?
+        let whole = ig.math.Fnv64 {}
+        whole.write("scan")
+        whole.write(bytes)
+        return (.Scan { bytes }, p.settings(whole.hash))
+    }
+    let model = ig.model.load_model(path, { file =>
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read(file)
+        hash.file(file, match bytes { .Some(b) => .Some(b.view_of()), .None => .None })
+        bytes
+    }) catch { why => fail Unmade { why: "${why.file}: ${why.message}" } }
+    (.Recipe { model }, p.settings(hash.value()))
+}
+
+/// The hash of files, with that of the budget and the tiers, or that neither counts.
+priv fn PackModels.settings(p: PackModels, files: u64) -> u64 {
+    let h = ig.math.Fnv64 { hash: files }
+    if p.as_written {
+        h.write("as written")
+    } else {
+        let budget = p.budget()
+        for word in [budget.resolution.to_bits(), budget.texture_size, budget.texel.to_bits()] { h.write_u32(word) }
+        for tier in TIERS { h.write_u32(tier) }
+    }
+    h.hash
+}
+
+priv fn PackModels.bake(
+    p: PackModels, move source: Source, key: str
+) -> ig.model.Baked needs { std.tasks.Tasks } fails { Unmade } {
+    try {
+        match move source {
+            .Recipe { model } => {
+                if !p.as_written { model.within(p.budget()) }
+                ig.model.bake_model(model)?
+            },
+            // As it is, its maps no larger than the budget's.
+            .Scan { bytes } => {
+                let baked = ig.model.bake_scan(key, bytes)?
+                if !p.as_written && baked.textures is .Some(maps) {
+                    baked.textures = .Some(maps.at_most(p.texture_size))
+                }
+                baked
+            },
+        }
+    } catch { why => fail Unmade { why: "$key: ${why.why}" } }
+}
+
+/// `baked` as an asset in the directory, with `blocks` for its maps if given: the file's name and size.
+priv fn PackModels.write(
+    p: PackModels, baked: ig.model.Baked, source: u64, stem: str, blocks: Option<ig.model.Blocks>
+) -> (str, u64) needs { std.sys.Fs } fails { Unmade } {
+    let bytes = try { ig.model.write_asset(baked, source, blocks)? } catch { why => fail Unmade { why: why.why } }
+    let content = try { ig.model.asset_header(bytes)?.content } catch { why => fail Unmade { why: why.why } }
+    let file = "$stem.${hash_name(content)}.${ig.model.ASSET_EXTENSION}"
+    let size = bytes.len()
+    write_bytes(std.path.join(p.out, file), bytes)?
+    (file, size)
+}
+
+/// Every file of `baked`, written. Its maps are left at the largest tier.
+priv fn PackModels.variants(
+    p: PackModels, mut baked: ig.model.Baked, source: u64, key: str
+) -> Vec<Variant> needs { std.sys.Fs, std.tasks.Tasks } fails { Unmade } {
+    let name = std.path.file_name(key) ?? "model"
+    let stem = match (try std.text.rsplit_once(name, ".")) {
+        .Ok(at) if at.before.len() > 0 => at.before.clone(),
+        _ => name.clone(),
+    }
+    let .Some(full) = baked.textures.take() else {
+        let (file, bytes) = p.write(baked, source, stem, .None)?
+        return [Variant { size: 0, format: "none", file, bytes, gpu: 0 }]
+    }
+    if p.as_written {
+        baked.textures = .Some(full.clone())
+        let (file, bytes) = p.write(baked, source, stem, .None)?
+        let gpu = ig.model.rgba8_bytes(full.width, full.height)
+        return [Variant { size: std.num.max(full.width, full.height), format: "rgba8", file, bytes, gpu }]
+    }
+    let out: Vec<Variant> = []
+    let last: u32 = 0
+    for tier in TIERS {
+        let maps = full.at_most(tier)
+        let size = std.num.max(maps.width, maps.height)
+        // The model's own are no larger than a tier before.
+        if size == last { break }
+        last = size
+        baked.textures = .Some(maps.clone())
+        let (file, bytes) = p.write(baked, source, stem, .None)?
+        let gpu = ig.model.rgba8_bytes(maps.width, maps.height)
+        out.push(Variant { tier: .Some(tier), size, format: "rgba8", file, bytes, gpu })
+        for format in [ig.model.BlockFormat.Bc7, ig.model.BlockFormat.Astc4x4] {
+            let blocks = compress(maps, format) catch { why => fail Unmade { why: "$key: ${why.why}" } }
+            let gpu = blocks.bytes()
+            let (file, bytes) = p.write(baked, source, stem, .Some(blocks))?
+            out.push(Variant { tier: .Some(tier), size, format: format.name(), file, bytes, gpu })
+        }
+    }
+    out
+}
+
+/// Whether every file of `packed` is still there.
+priv fn PackModels.has(p: PackModels, packed: PackedModel) -> bool needs { std.sys.Fs } {
+    for v in packed.variants { if !is_file(std.path.join(p.out, v.file)) { return false } }
+    !packed.variants.is_empty()
+}
+
+pub fn PackModels.run(
+    p: PackModels
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Unmade } {
+    if p.recipes.is_empty() { fail Unmade { why: "give the recipes to pack", misused: true } }
+    let manifest = std.path.join(p.out, MANIFEST)
+    let pack = read_json<ModelPack>(manifest) ?? ModelPack { models: Map.new(), version: 0 }
+    if pack.version != ig.model.ASSET_VERSION { pack = ModelPack { models: Map.new(), version: ig.model.ASSET_VERSION } }
+    make_folder(p.out)?
+    let root = absolute(p.root)
+    // `/` itself ends in one.
+    if !root.ends_with("/") { root.push("/") }
+    let told: Vec<std.json.Value> = []
+    for recipe in p.recipes {
+        let path = absolute(recipe)
+        if !path.starts_with(root) { fail Unmade { why: "$recipe is not under --root ${p.root}" } }
+        let key = path[root.len()..].clone()
+        let began = std.sys.Clock.now()
+        let (source, hash) = p.source(path, key)?
+        let before = pack.models.lookup(key)
+        if !p.force && before is .Some(known) && known.source == hash_name(hash) && p.has(known) {
+            told.push(ig.kernel.json_object([
+                ("recipe", ig.kernel.json_str(key)), ("variants", variants_json(known.variants)), ("baked", flag(false))
+            ]))
+            continue
+        }
+        let baked = p.bake(source, key)?
+        let bake_ms = milliseconds(began)
+        let size = match baked.textures {
+            .Some(t) => ig.kernel.json_list([number(t.width.to_u64()), number(t.height.to_u64())]),
+            .None => std.json.Value.Null,
+        }
+        let encoding = std.sys.Clock.now()
+        let variants = p.variants(mut baked, hash, key)?
+        if before is .Some(known) {
+            for old in known.variants {
+                if !variants.any({ v => v.file == old.file }) { let _ = try std.sys.Fs.remove(std.path.join(p.out, old.file)) }
+            }
+        }
+        told.push(ig.kernel.json_object([
+            ("recipe", ig.kernel.json_str(key)), ("variants", variants_json(variants)), ("baked", flag(true)),
+            ("bake_ms", bake_ms), ("encode_ms", milliseconds(encoding)), ("triangles", number(baked.report.triangles)),
+            ("textures", size), ("texel", std.json.Value.from_f64(baked.report.texel.to_f64())),
+            ("warnings", ig.kernel.json_list([ig.kernel.json_str(w) for w in baked.report.warnings]))
+        ]))
+        pack.models.insert(key, PackedModel { source: hash_name(hash), variants })
+    }
+    write_json(manifest, ModelPack { models: in_order(pack.models), version: pack.version })?
+    ig.kernel.json_object([("manifest", ig.kernel.json_str(manifest)), ("models", ig.kernel.json_list(told))])
+}
+
+priv fn variants_json(variants: [Variant]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for v in variants {
+        let told: Vec<(str, std.json.Value)> = [
+            ("bytes", number(v.bytes)), ("file", ig.kernel.json_str(v.file)), ("format", ig.kernel.json_str(v.format)),
+            ("gpu", number(v.gpu)), ("size", number(v.size.to_u64()))
+        ]
+        if v.tier is .Some(tier) { told.push(("tier", number(tier.to_u64()))) }
+        out.push(ig.kernel.json_object(told))
+    }
+    ig.kernel.json_list(out)
+}

@@ -1,0 +1,454 @@
+/// A game's data: every file its spec names, listed by path with its stamp, read as it is needed or installed
+/// from what a server packed. A packed part, little-endian, every run of bytes after its length (four bytes):
+///
+/// ```text
+/// magic "INTGDATA" | version 4 | fingerprint 8 | the part's name
+/// files 4 | per file, by path: its path, its bytes
+/// main only: lazy files 4 | per file, by path: its path, size 8, hash 8
+/// ```
+///
+/// The fingerprint is XXH3-64 of the part's index: how many files, and each one's path, size and hash, by path;
+/// for main, the same of the lazy part after it.
+namespace ig.data
+
+const MAGIC: str = "INTGDATA"
+const VERSION: u32 = 2
+/// Magic, version and fingerprint.
+const PACK_HEAD: u64 = 20
+
+/// A file's size (bytes) and the hash of its content: what tells one version from another.
+@derive(Copy, Eq, Show)
+pub struct Stamp { size: u64, hash: u64 }
+
+pub fn Stamp.of(bytes: [u8]) -> Stamp { Stamp { size: bytes.len(), hash: ig.codec.xxh3_64(bytes) } }
+
+/// A file of a pack, as [[Pack.entries]] lists it.
+@derive(Eq, Show)
+pub struct Entry { path: str, part: str, stamp: Stamp }
+
+/// A game's data files by path relative to the data directory (`/` between names), in path order.
+pub struct Pack {
+    priv files: Vec<File>
+    priv parts: Vec<PackPart>
+    /// The packed parts installed: their files are slices of them.
+    priv blobs: Vec<Vec<u8>>
+    /// The data directory files not held yet are read from: none in a browser.
+    priv root: Option<str>
+}
+
+/// Its part by number, and its bytes once they are held.
+priv struct File { path: str, part: u64, stamp: Stamp, held: Held }
+
+priv enum Held {
+    No
+    Own(Vec<u8>)
+    /// A slice of a packed part.
+    Packed { blob: u64, from: u64, to: u64 }
+}
+
+/// The lazy part has no fingerprint of its own.
+priv struct PackPart { name: str, fingerprint: Option<u64> }
+
+/// No files.
+pub fn Pack.new() -> Pack { Pack { files: [], parts: [], blobs: [], root: .None } }
+
+// ---- From a data directory ----
+
+/// The index of every file `root`'s spec names (all its parts): each file read once to stamp it (on every core),
+/// none kept.
+pub fn Pack.read(root: str) -> Pack needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadData } {
+    let text = std.sys.Fs.read_text(std.path.join(root, SPEC)) catch {
+        std.Malformed { .. } => fail BadData { why: "$SPEC is not text" },
+        why => fail why,
+    }
+    let spec = Spec.parse(text)?
+    let pack = Pack.new()
+    pack.root = .Some(root.clone())
+    for name in spec.parts() { let _ = pack.part_number(name) }
+    let found: Vec<str> = []
+    walk(root, "", mut found)?
+    found.sort()
+    for path in found {
+        let .Some(part) = spec.part_of(path) else { continue }
+        let part = pack.part_number(part)
+        pack.files.push(File { path: path.clone(), part, stamp: Stamp { size: 0, hash: 0 }, held: .No })
+    }
+    let stamps = std.tasks.par_map_dynamic(pack.files, 1, { file => try stamp_file(root, file.path) })
+    for i in 0..stamps.len() {
+        match stamps[i] { .Ok(stamp) => pack.files[i].stamp = stamp, .Err(why) => fail why.clone() }
+    }
+    for i in 0..pack.parts.len() {
+        if pack.parts[i].name != LAZY { pack.parts[i].fingerprint = .Some(ig.codec.xxh3_64(pack.index(i))) }
+    }
+    pack
+}
+
+priv fn stamp_file(root: str, path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    Stamp.of(std.sys.Fs.read(std.path.join(root, path))?)
+}
+
+/// Every file under `dir`, by path relative to `root`, following links.
+priv fn walk(root: str, dir: str, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(std.path.join(root, dir))? {
+        let path: str = if dir.len() == 0 { entry.name.clone() } else { "$dir/${entry.name}" }
+        let is_dir = match entry.kind {
+            .Dir => true,
+            .Symlink => leads_to_dir(std.path.join(root, path)),
+            _ => false,
+        }
+        if is_dir { walk(root, path, mut found)? } else { found.push(path) }
+    }
+}
+
+priv fn leads_to_dir(link: str) -> bool needs { std.sys.Fs } {
+    let there: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(link))
+    there is .Ok(stat) && stat.kind == .Dir
+}
+
+/// The data directory it reads files from: none in a browser.
+pub fn Pack.root(p: Pack) -> Option<view str> from { p } {
+    match p.root { .Some(root) => .Some(root), .None => .None }
+}
+
+/// File `path`, if the data has it: read from the data directory now if it was not before, and kept. With no
+/// directory, a file only once it is here ([[Pack.here]]).
+pub fn Pack.file(mut p: Pack, path: str) -> Option<[u8]> from { p }
+    needs { std.sys.Fs } fails { std.sys.IoError, BadData }
+{
+    let .Some(at) = pack_place(p, path) else { return .None }
+    if (p.files[at].held is .No) && (p.root is .Some(_)) { p.files[at].held = .Own(p.load(path)?) }
+    pack_here_at(p, at)
+}
+
+/// Have every file under `dir` (`""` for all) here.
+pub fn Pack.hold(mut p: Pack, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    for path in p.paths(dir) {
+        let _ = p.file(if dir.len() == 0 { path } else { "$dir/$path" })?
+    }
+}
+
+/// File `path` read from the data directory now and checked against its stamp, not kept: what a server sends of a
+/// file nothing in it reads.
+pub fn Pack.load(p: Pack, path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    let .Some(at) = pack_place(p, path) else { fail BadData { why: "$path: not in the data" } }
+    let .Some(root) = p.root else { fail BadData { why: "$path: no data directory to read it from" } }
+    let bytes = std.sys.Fs.read(std.path.join(root, path))?
+    if Stamp.of(bytes) != p.files[at].stamp && !ig.math.fault("data.load_accepts_changed_file") {
+        fail BadData { why: "$root/$path: changed since the data was read (restart on the new data)" }
+    }
+    bytes
+}
+
+/// File `path`'s bytes, handed over and not kept: a copy of one held already, else read from the data directory
+/// now. None: the data has no such file, or it is not here and there is no directory.
+pub fn Pack.take(p: Pack, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    let .Some(at) = pack_place(p, path) else { return .None }
+    if pack_here_at(p, at) is .Some(bytes) { return .Some(bytes.to_vec()) }
+    if p.root is .None { return .None }
+    .Some(p.load(path)?)
+}
+
+// ---- What is here ----
+
+/// File `path`'s bytes if they are held: read before, installed with their part, or arrived.
+pub fn Pack.here(p: Pack, path: str) -> Option<[u8]> from { p } {
+    let .Some(at) = pack_place(p, path) else { return .None }
+    pack_here_at(p, at)
+}
+
+/// The text of file `path` if it is held and is text (UTF-8).
+pub fn Pack.text(p: Pack, path: str) -> Option<str> {
+    let .Some(bytes) = p.here(path) else { return .None }
+    let text: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    match text { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+priv fn pack_here_at(p: Pack, at: u64) -> Option<[u8]> from { p } {
+    match p.files[at].held {
+        .No => .None,
+        .Own(bytes) => .Some(bytes),
+        .Packed { blob, from, to } => .Some(p.blobs[blob][from..to]),
+    }
+}
+
+/// Where file `path` is in the list, if the data has it.
+priv fn pack_place(p: Pack, path: str) -> Option<u64> {
+    let (at, end): (u64, u64) = (0, p.files.len())
+    while at < end {
+        let mid = (at + end) / 2
+        match std.text.cmp(p.files[mid].path, path) {
+            .Less => at = mid + 1,
+            .Greater => end = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+/// Every file under `dir` (`""` for all), held or not, by path relative to it, in path order: what there is, none
+/// of it read.
+pub fn Pack.paths(p: Pack, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in p.files { if under(dir, file.path) is .Some(at) { out.push(file.path[at..].clone()) } }
+    out
+}
+
+/// Every file, in path order.
+pub fn Pack.entries(p: Pack) -> Vec<Entry> {
+    [Entry { path: file.path.clone(), part: p.parts[file.part].name.clone(), stamp: file.stamp } for file in p.files]
+}
+
+/// File `path`'s part and stamp, if the data has it.
+pub fn Pack.entry(p: Pack, path: str) -> Option<Entry> {
+    let .Some(at) = pack_place(p, path) else { return .None }
+    let file = p.files[at]
+    .Some(Entry { path: file.path.clone(), part: p.parts[file.part].name.clone(), stamp: file.stamp })
+}
+
+/// Every file held now, by path, in path order: what a test of what a process reads looks at.
+pub fn Pack.held_paths(p: Pack) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in p.files { if !(file.held is .No) { out.push(file.path.clone()) } }
+    out
+}
+
+/// A number of files, and the bytes they are.
+@derive(Copy, Eq, Show, Default)
+pub struct Weight { files: u64 = 0, bytes: u64 = 0 }
+
+/// How much part `part` is.
+pub fn Pack.weight(p: Pack, part: str) -> Weight { p.weigh({ file => p.parts[file.part].name == part }) }
+
+/// How much is held in memory now.
+pub fn Pack.held_now(p: Pack) -> Weight { p.weigh({ file => !(file.held is .No) }) }
+
+priv fn Pack.weigh(p: Pack, counts: |File| -> bool) -> Weight {
+    let all = Weight {}
+    for file in p.files {
+        if counts(file) {
+            all.files += 1
+            all.bytes += file.stamp.size
+        }
+    }
+    all
+}
+
+/// The parts this holds as blobs (every part but [[LAZY]]), by name, each with its fingerprint.
+pub fn Pack.parts(p: Pack) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for part in p.parts { if part.fingerprint is .Some(fingerprint) { out.push((part.name.clone(), fingerprint)) } }
+    out.sort()
+    out
+}
+
+/// Part `part`'s fingerprint, if this holds it.
+pub fn Pack.fingerprint(p: Pack, part: str) -> Option<u64> {
+    for held in p.parts { if held.name == part { return held.fingerprint } }
+    .None
+}
+
+/// The number of the part named `name`, which it has from now on.
+priv fn Pack.part_number(mut p: Pack, name: str) -> u64 {
+    for i in 0..p.parts.len() { if p.parts[i].name == name { return i } }
+    p.parts.push(PackPart { name: name.clone(), fingerprint: .None })
+    p.parts.len() - 1
+}
+
+// ---- Packed ----
+
+/// Part `part` as one blob, to hand a browser ([[Pack.decode]], [[Data.install]]): its files, and for [[MAIN]]
+/// the stamp of every file of [[LAZY]]. Files not held are read for it, not kept.
+pub fn Pack.encode(p: Pack, part: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    let .Some(fingerprint) = p.fingerprint(part) else { fail BadData { why: "data pack: no part `$part` to encode" } }
+    let weight = p.weight(part)
+    let out = Vec.with_capacity<u8>(PACK_HEAD + weight.bytes + weight.files * 64)
+    out.push_str(MAGIC)
+    out.push_u32_le(VERSION)
+    out.push_u64_le(fingerprint)
+    put_run(mut out, std.bytes.of_str(part))
+    out.push_u32_le(weight.files.to_u32())
+    for at in 0..p.files.len() {
+        let file = p.files[at]
+        if p.parts[file.part].name != part { continue }
+        put_run(mut out, std.bytes.of_str(file.path))
+        match pack_here_at(p, at) {
+            .Some(bytes) => put_run(mut out, bytes),
+            .None => put_run(mut out, p.load(file.path)?),
+        }
+    }
+    if part == MAIN { p.put_stamps(LAZY, mut out) }
+    out
+}
+
+/// Part `i`'s index, whose hash is its fingerprint.
+priv fn Pack.index(p: Pack, i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    p.put_stamps(p.parts[i].name, mut out)
+    if p.parts[i].name == MAIN && !ig.math.fault("data.main_fingerprint_skips_lazy") { p.put_stamps(LAZY, mut out) }
+    out
+}
+
+/// The paths and stamps of part `part`'s files, counted.
+priv fn Pack.put_stamps(p: Pack, part: str, mut out: Vec<u8>) {
+    out.push_u32_le(p.weight(part).files.to_u32())
+    for file in p.files {
+        if p.parts[file.part].name != part { continue }
+        put_run(mut out, std.bytes.of_str(file.path))
+        out.push_u64_le(file.stamp.size)
+        out.push_u64_le(file.stamp.hash)
+    }
+}
+
+priv fn put_run(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+/// A part [[Pack.encode]] wrote, read back: refused if it is not one or is damaged.
+pub fn Pack.decode(move blob: Vec<u8>) -> Pack fails { BadData } {
+    if blob.len() < PACK_HEAD || blob[..8] != std.bytes.of_str(MAGIC)[..] {
+        fail BadData { why: "data pack: not a data pack" }
+    }
+    if std.bytes.load_u32_le(blob, 8) != VERSION {
+        fail BadData { why: "data pack: another version (reload the page)" }
+    }
+    let fingerprint = std.bytes.load_u64_le(blob, 12)
+    let (pack, at) = (Pack.new(), PACK_HEAD)
+    let name = take_text(blob, mut at)?
+    let part = pack.part_number(name)
+    for _ in 0..take_u32(blob, mut at)? {
+        let path = take_text(blob, mut at)?
+        let bytes = take_run(blob, mut at)?
+        let held: Held = .Packed { blob: 0, from: at - bytes.len(), to: at }
+        pack.files.push(File { path, part, stamp: Stamp.of(bytes), held })
+    }
+    if name == MAIN {
+        let lazy = pack.part_number(LAZY)
+        for _ in 0..take_u32(blob, mut at)? {
+            let path = take_text(blob, mut at)?
+            let stamp = Stamp { size: take_u64(blob, mut at)?, hash: take_u64(blob, mut at)? }
+            pack.files.push(File { path, part: lazy, stamp, held: .No })
+        }
+    }
+    pack.sort_files()
+    let whole = at == blob.len() && pack.repeated() is .None
+    if !whole || ig.codec.xxh3_64(pack.index(part)) != fingerprint { fail BadData { why: "data pack: damaged" } }
+    pack.parts[part].fingerprint = .Some(fingerprint)
+    pack.blobs.push(blob)
+    pack
+}
+
+priv fn Pack.sort_files(mut p: Pack) { p.files.sort_by({ a, b => std.text.cmp(a.path, b.path) }) }
+
+/// A path two files have.
+priv fn Pack.repeated(p: Pack) -> Option<view str> from { p } {
+    for i in 1..p.files.len() { if p.files[i - 1].path == p.files[i].path { return .Some(p.files[i].path) } }
+    .None
+}
+
+priv fn take_bytes(blob: [u8], mut at: u64, n: u64) -> [u8] from { blob } fails { BadData } {
+    if n > blob.len() - at { fail BadData { why: "data pack: truncated" } }
+    at += n
+    blob[at - n..at]
+}
+
+priv fn take_u32(blob: [u8], mut at: u64) -> u32 fails { BadData } {
+    std.bytes.load_u32_le(take_bytes(blob, mut at, 4)?, 0)
+}
+
+priv fn take_u64(blob: [u8], mut at: u64) -> u64 fails { BadData } {
+    std.bytes.load_u64_le(take_bytes(blob, mut at, 8)?, 0)
+}
+
+priv fn take_run(blob: [u8], mut at: u64) -> [u8] from { blob } fails { BadData } {
+    let n = take_u32(blob, mut at)?
+    take_bytes(blob, mut at, n.to_u64())?
+}
+
+priv fn take_text(blob: [u8], mut at: u64) -> str fails { BadData } {
+    std.bytes.to_str(take_run(blob, mut at)?) catch {
+        std.Malformed { .. } => fail BadData { why: "data pack: a name that is not UTF-8" },
+        why => fail why,
+    }
+}
+
+/// `other`'s files and parts added to these (another part of the same data). Refused, changing nothing, if they
+/// share a part or a file.
+pub fn Pack.merge(mut p: Pack, move other: Pack) fails { BadData } {
+    for part in other.parts {
+        if part.fingerprint is .Some(_) && p.fingerprint(part.name) is .Some(_) {
+            fail BadData { why: "data pack: part `${part.name}` twice" }
+        }
+    }
+    for file in other.files {
+        if pack_place(p, file.path) is .Some(_) { fail BadData { why: "data pack: `${file.path}` in two parts" } }
+    }
+    let numbers: Vec<u64> = []
+    for part in other.parts {
+        let i = p.part_number(part.name)
+        if part.fingerprint is .Some(_) { p.parts[i].fingerprint = part.fingerprint }
+        numbers.push(i)
+    }
+    let first = p.blobs.len()
+    while other.files.try_pop() is .Some(file) {
+        let (part, held): (u64, Held) = (numbers[file.part], match move file.held {
+            .Packed { blob, from, to } => .Packed { blob: first + blob, from, to },
+            held => held,
+        })
+        p.files.push(File { path: file.path, part, stamp: file.stamp, held })
+    }
+    while other.blobs.try_remove(0) is .Some(blob) { p.blobs.push(blob) }
+    p.sort_files()
+}
+
+// ---- One lazy file at a time ----
+
+/// Where lazy file `path` is served, relative to the page ([[URL_DIR]]), if it is one.
+pub fn Pack.url(p: Pack, path: str) -> Option<str> {
+    let .Some(at) = pack_place(p, path) else { return .None }
+    pack_url_at(p, at)
+}
+
+priv fn pack_url_at(p: Pack, at: u64) -> Option<str> {
+    let file = p.files[at]
+    if p.parts[file.part].name != LAZY { return .None }
+    let .Some(dot) = last_dot(file.path) else { return .None }
+    .Some("$URL_DIR/${file.path[..dot]}.${ig.kernel.hex16(file.stamp.hash)}${file.path[dot..]}")
+}
+
+/// Lazy file `served` (named as [[Pack.url]] names it, after [[URL_DIR]]`/`): its path, if it is that version of
+/// one.
+pub fn Pack.served(p: Pack, served: str) -> Option<view str> from { p } {
+    let .Some(end) = last_dot(served) else { return .None }
+    let .Some(dot) = last_dot(served[..end]) else { return .None }
+    let .Some(at) = pack_place(p, "${served[..dot]}${served[end..]}") else { return .None }
+    let file = p.files[at]
+    if p.parts[file.part].name != LAZY || served[dot + 1..end] != ig.kernel.hex16(file.stamp.hash) { return .None }
+    .Some(file.path)
+}
+
+/// Lazy file `path`, fetched: held from now on. Refused if it is no file of the lazy part, or not the version the
+/// data names (the server's data changed since this was installed).
+pub fn Pack.arrive(mut p: Pack, path: str, move bytes: Vec<u8>) fails { BadData } {
+    let at = pack_fetched(p, path, bytes)?
+    pack_keep(mut p, at, bytes)
+}
+
+/// Where file `path` is, `bytes` fetched for it: refused as [[Pack.arrive]] says.
+priv fn pack_fetched(p: Pack, path: str, bytes: [u8]) -> u64 fails { BadData } {
+    let .Some(at) = pack_place(p, path) else { fail BadData { why: "$path: no lazy file" } }
+    if p.root is .None && p.parts[p.files[at].part].name != LAZY { fail BadData { why: "$path: no lazy file" } }
+    if Stamp.of(bytes) != p.files[at].stamp && !ig.math.fault("data.arrival_accepts_other_version") {
+        fail BadData { why: "$path: another version than the data names (reload the page)" }
+    }
+    at
+}
+
+/// The first bytes to come are the ones held.
+priv fn pack_keep(mut p: Pack, at: u64, move bytes: Vec<u8>) {
+    if p.files[at].held is .No { p.files[at].held = .Own(bytes) }
+}
+
+priv fn pack_files(p: Pack) -> u64 { p.files.len() }
+
+priv fn pack_path(p: Pack, at: u64) -> str { p.files[at].path.clone() }

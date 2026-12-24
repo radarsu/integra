@@ -1,0 +1,582 @@
+/// The field: a grid of square cells over the ground ([[Settings.cell]] metres a side), each with a
+/// **ground** layer (a surface: a puddle, a fire, ice) and an **air** layer (a cloud: steam, smoke), kept in
+/// chunks of 8×8 cells, one entity per chunk with anything in it.
+///
+/// A cell remembers the height of the surface its contents lie on, so a puddle spilled on a platform stays on
+/// the platform and does not wet the floor under it; one cell holds one level: spilling onto another level
+/// replaces what was there. It also remembers who caused what is in it last (its culprit), which statuses
+/// and signals it causes are credited to.
+///
+/// A whole body of ground (a lake, a pond: what a host calls one *basin*) can hold a material too, all of it
+/// at once: a [[Flood]] (an electrified lake), one small entity however large the lake, so a current through it
+/// costs nothing to keep or to send.
+///
+/// Timed contents (a fire, a cloud of smoke) say when they end, as a reading of the field's own [[Clock]], not
+/// how long they have left: a cell's bytes change when something happens to it, never just because a tick
+/// passed, so a lasting cloud costs nothing to keep or to send. The clock advances once per [[State.step]]
+/// while anything on the field is timed, so the time a layer has left ([[Field.left]]) is exactly the count of
+/// steps before it decays, however the game orders its applications around the step, and a world rewound to a
+/// moment of itself (field and clock together) goes on as it did.
+///
+/// Rules work on a [[Field]], the world's chunks laid out by where they are, kept beside them from tick to tick
+/// ([[State.field]]). It is read out of the columns again only when their stamps say they are not what it holds
+/// ([[State.load]]), and only the chunks that were set are written back ([[State.save]]): a field nothing
+/// happens to costs nothing, and its columns are not written (nothing made from them is made again: a hash, a
+/// view, the clouds sight is judged by).
+namespace ig.reactions
+
+/// Cells per chunk side.
+pub const CHUNK: i32 = 8
+/// Cells per chunk.
+priv const CELLS: u64 = 64
+
+/// When the field's clock reaches this, it and every timer on the field go back by [[REBASE]] (nothing any
+/// rule sees changes), so it never wraps however long a world runs.
+priv const REBASE_AT: u32 = 0x8000_0000
+priv const REBASE: u32 = 0x4000_0000
+
+/// The field's clock: the steps it has taken while anything on it was timed. Every timer on the field
+/// ([[Cell.ground_until]], [[Flood.until]]) is a reading of it.
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "reactions.Clock", view: "always")
+pub struct Clock { pub tick: u32 = 0 }
+
+/// One cell of the field.
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Cell {
+    /// The ground and air materials, as index + 1 (0: empty).
+    pub ground: u8 = 0
+    pub air: u8 = 0
+    /// The height of the surface the contents lie on, in centimetres.
+    pub height: i16 = 0
+    /// The [[Clock]] reading at which each ends (0: lasts until changed).
+    pub ground_until: u32 = 0
+    pub air_until: u32 = 0
+    /// Who caused the contents (the low 32 bits of their entity id; 0: nobody).
+    pub source: u32 = 0
+}
+
+/// The material on its ground, and in its air.
+@inline pub fn Cell.surface(c: Cell) -> Ref { Ref { raw: c.ground.to_u32() } }
+@inline pub fn Cell.cloud(c: Cell) -> Ref { Ref { raw: c.air.to_u32() } }
+@inline pub fn Cell.is_empty(c: Cell) -> bool { c.ground == 0 && c.air == 0 }
+/// The surface height, in metres.
+@inline pub fn Cell.level(c: Cell) -> f32 { c.height.to_f32() * 0.01 }
+
+/// Metres to the centimetres a cell stores (clamped to what it holds).
+@inline pub fn centimetres(metres: f32) -> i16 { (metres * 100.0 + 0.5).floor().to_i16() }
+
+/// The culprit a cell stores for `entity`.
+@inline pub fn culprit(entity: ig.kernel.EntityId) -> u32 { if entity.is_nobody() { 0 } else { entity.raw.to_u32() } }
+
+/// The entity of `living` (ascending) a cell's culprit names, if any.
+pub fn resolve(living: [ig.kernel.EntityId], culprit: u32) -> ig.kernel.EntityId {
+    if culprit == 0 { return ig.kernel.NOBODY }
+    for id in living { if id.raw.to_u32() == culprit && id != ig.kernel.WORLD { return id } }
+    ig.kernel.NOBODY
+}
+
+/// A chunk of cells, row by row (rows along +Z, columns along +X), the chunk at chunk coordinates (`x`, `z`)
+/// starting at cell (`x`·[[CHUNK]], `z`·[[CHUNK]]). In JSON its cells are an array of rows.
+@derive(Copy, Eq, Default, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "reactions.Chunk", version: 2, view: "always")
+pub struct Chunk { pub x: i32 = 0, pub z: i32 = 0, pub cells: [Cell; 64] = [Cell {}; 64] }
+
+@derive(std.Json)
+priv struct ChunkText { x: i32, z: i32, cells: Vec<Vec<Cell>> }
+
+impl std.Json for Chunk {
+    fn to_json(c: Chunk, mut out: [u8], mut at: u64) {
+        let cells: Vec<Vec<Cell>> = []
+        for row in 0..8 { cells.push(c.cells[row * 8..row * 8 + 8].to_vec()) }
+        std.Json.to_json(ChunkText { x: c.x, z: c.z, cells }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Chunk fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Chunk fails { std.json.Bad } {
+        let start = at
+        let text: ChunkText = std.Json.from_json_at(bytes, mut at, depth)?
+        let c = Chunk { x: text.x, z: text.z }
+        if text.cells.len() != 8 || text.cells.any({ row => row.len() != 8 }) {
+            fail short_of(start, "8 rows of 8 cells")
+        }
+        for k in 0..CELLS { c.cells[k] = text.cells[k / 8][k % 8] }
+        c
+    }
+    fn absent() -> Chunk fails { std.json.Bad } { fail short_of(0, "a chunk") }
+}
+
+/// A whole basin of ground (a lake, a pond: [[Ground.basin]]) holding a material at once, where no cell covers
+/// it: an electrified lake. What the ground is made of there is this material instead of its base, until its
+/// time is up.
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "reactions.Flood", version: 2, view: "always")
+pub struct Flood {
+    /// The host's basin.
+    @std.Json(rename: "region")
+    pub basin: u32 = 0
+    /// The material, and the base material it covers, as index + 1.
+    pub material: u8 = 0
+    pub native: u8 = 0
+    /// The height of the basin's surface, in centimetres.
+    pub height: i16 = 0
+    /// The [[Clock]] reading at which it ends (0: lasts until changed).
+    pub until: u32 = 0
+    /// Who caused it (as a cell's culprit).
+    pub source: u32 = 0
+}
+
+/// The surface height, in metres.
+@inline pub fn Flood.level(f: Flood) -> f32 { f.height.to_f32() * 0.01 }
+
+/// What a look through a chunk's cells finds, kept until one is set: a step asks it instead of looking again,
+/// so a tick costs what the cells holding something are, and what happens to them.
+@derive(Copy, Default)
+priv struct Survey {
+    /// The soonest timer of any cell's layer (the most a `u32` holds: none is timed).
+    soonest: u32 = 0xffff_ffff
+    /// The materials the cells hold, on either layer.
+    materials: Materials = Materials {}
+}
+
+priv fn survey_of(cells: [Cell]) -> Survey {
+    let s = Survey {}
+    for c in cells {
+        // One less, wrapping, puts no timer (0) last.
+        s.soonest = std.num.min(s.soonest, std.num.min(c.ground_until.wrapping_sub(1), c.air_until.wrapping_sub(1)))
+        s.materials.add(c.ground)
+        s.materials.add(c.air)
+    }
+    if s.soonest != 0xffff_ffff { s.soonest += 1 }
+    s
+}
+
+/// Where a chunk is held in a [[Field]].
+priv struct Place {
+    at: ig.math.Coord
+    /// Its entity: nobody for one made since the field was last saved.
+    entity: ig.kernel.EntityId
+    /// Which of its cells hold something: bit `row * 8 + column`.
+    held: u64 = 0
+    survey: Survey = Survey {}
+    /// The survey is not of the cells as they are.
+    stale: bool = true
+    /// The cells may not be the world's any more.
+    written: bool = false
+}
+
+priv struct Flooded { flood: Flood, entity: ig.kernel.EntityId }
+
+/// The cells and floods of a world by where they are.
+@derive(Default)
+pub struct Field {
+    pub settings: Settings = Settings {}
+    priv clock: u32 = 0
+    /// The stamps of the columns it holds what is in (0: read them again).
+    priv chunks_at: u64 = 0
+    priv floods_at: u64 = 0
+    priv places: Vec<Place> = []
+    /// [[CELLS]] a place.
+    priv cells: Vec<Cell> = []
+    /// Which place a chunk is in, and the places in coordinate order (by `x`, then `z`).
+    priv grid: ig.math.Grid = ig.math.Grid {}
+    priv order: Vec<u32> = []
+    /// Of all the places, and whether one of theirs is stale.
+    priv whole: Survey = Survey {}
+    priv stale: bool = false
+    /// By basin.
+    priv floods: Vec<Flooded> = []
+    /// Whether any flood was set or drained since it was saved, and the entities of those gone.
+    priv flooded: bool = false
+    priv drained: Vec<ig.kernel.EntityId> = []
+    /// Whether anything was changed since it was saved.
+    priv changed: bool = false
+    /// Whether a chunk with nothing in it was read: it goes when the field is next saved.
+    priv hollow: bool = false
+    /// Whether two entities are a chunk of the same place, or a flood of the same basin (a rewind that kept some of a
+    /// field): the one not held is what is there once the other is gone, so each save is read again.
+    priv doubled_chunks: bool = false
+    priv doubled_floods: bool = false
+}
+
+/// The chunk a cell is in, and its place there.
+@inline
+priv fn chunk_at(at: ig.math.Coord) -> (ig.math.Coord, u64) {
+    (ig.math.Coord { i: at.i >> 3, j: at.j >> 3 }, ((at.j & 7) * 8 + (at.i & 7)).to_u64())
+}
+
+/// The reading of the field's clock (0 before it ever stepped).
+priv fn clock_of(clock: ig.kernel.One<Clock>) -> u32 { if clock.is_set() { clock.get().tick } else { 0 } }
+
+/// Hold what these columns do. What it was set to must have been saved.
+priv fn field_load(
+    mut f: Field, settings: Settings, clock: u32, chunks: ig.kernel.Column<Chunk>, floods: ig.kernel.Column<Flood>
+) {
+    assert !f.changed
+    f.settings = settings
+    f.clock = clock
+    if f.chunks_at != chunks.stamp() { field_read_chunks(mut f, chunks) }
+    if f.floods_at != floods.stamp() { field_read_floods(mut f, floods) }
+}
+
+priv fn field_read_chunks(mut f: Field, chunks: ig.kernel.Column<Chunk>) {
+    f.doubled_chunks = false
+    f.places.clear()
+    f.cells.clear()
+    f.grid.clear()
+    f.order.clear()
+    chunks.each { entity, chunk =>
+        let at = ig.math.Coord { i: chunk.x, j: chunk.z }
+        let slot = f.grid.slot(at)
+        let p = if slot == ig.math.Grid.NONE { f.open(at) } else { slot.to_u64() }
+        if slot != ig.math.Grid.NONE { f.doubled_chunks = true }
+        let held: u64 = 0
+        for k in 0..CELLS {
+            f.cells[p * CELLS + k] = chunk.cells[k]
+            if !chunk.cells[k].is_empty() { held |= 1 << k }
+        }
+        if held == 0 { f.hollow = true }
+        f.places[p] = Place { at, entity, held, written: held == 0 }
+    }
+    f.stale = true
+    f.chunks_at = chunks.stamp()
+}
+
+priv fn field_read_floods(mut f: Field, floods: ig.kernel.Column<Flood>) {
+    f.doubled_floods = false
+    f.floods.clear()
+    floods.each { entity, flood =>
+        let (i, there) = f.flood_place(flood.basin)
+        if there { f.doubled_floods = true } else { f.floods.insert(i, Flooded { flood, entity }) ?? () }
+    }
+    f.floods_at = floods.stamp()
+}
+
+/// A place for the chunk at `at`, which has none.
+priv fn Field.open(mut f: Field, at: ig.math.Coord) -> u64 {
+    let p = f.places.len()
+    let (lo, hi): (u64, u64) = (0, f.order.len())
+    // Most come in order.
+    if hi > 0 && f.places[f.order[hi - 1].to_u64()].at < at { lo = hi }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.places[f.order[mid].to_u64()].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    f.order.insert(lo, p.to_u32()) ?? ()
+    f.grid.insert(at, p.to_u32())
+    f.places.push(Place { at, entity: ig.kernel.NOBODY })
+    for _ in 0..CELLS { f.cells.push(Cell {}) }
+    p
+}
+
+/// Look again through the chunks set since it was last done.
+priv fn field_survey(mut f: Field) {
+    if !f.stale { return }
+    let whole = Survey {}
+    for p in 0..f.places.len() {
+        if f.places[p].stale {
+            f.places[p].survey = survey_of(f.cells[p * CELLS..p * CELLS + CELLS])
+            f.places[p].stale = false
+        }
+        whole.soonest = std.num.min(whole.soonest, f.places[p].survey.soonest)
+        whole.materials.join(f.places[p].survey.materials)
+    }
+    f.whole = whole
+    f.stale = false
+}
+
+/// Whether anything on the field is timed.
+priv fn field_timed(mut f: Field) -> bool {
+    field_survey(mut f)
+    f.whole.soonest != 0xffff_ffff || f.floods.any({ held => held.flood.until != 0 })
+}
+
+/// One step of the clock (taken only while something is timed). Far from wrapping, the clock and every timer
+/// go back together.
+priv fn field_advance(mut f: Field) {
+    f.clock += 1
+    f.changed = true
+    if f.clock < REBASE_AT { return }
+    f.clock -= REBASE
+    for c in mut f.cells {
+        c.ground_until = rebased(c.ground_until)
+        c.air_until = rebased(c.air_until)
+    }
+    for p in mut f.places {
+        p.written = true
+        p.stale = true
+    }
+    f.stale = true
+    f.flooded = true
+    for held in mut f.floods { held.flood.until = rebased(held.flood.until) }
+}
+
+priv fn rebased(until: u32) -> u32 { if until == 0 { 0 } else { std.num.max(until.saturating_sub(REBASE), 1) } }
+
+/// The clock's reading now.
+@inline pub fn Field.now(f: Field) -> u32 { f.clock }
+
+/// The timer of something lasting `ticks` from now (0: until changed).
+@inline pub fn Field.until(f: Field, ticks: u32) -> u32 { if ticks == 0 { 0 } else { f.clock + ticks } }
+
+/// Steps left before a timer ([[Cell.ground_until]], [[Cell.air_until]], [[Flood.until]]) runs out (0: it lasts
+/// until changed).
+@inline pub fn Field.left(f: Field, until: u32) -> u32 { until.saturating_sub(f.clock) }
+
+/// The cell a point is over.
+@inline
+pub fn Field.coord(f: Field, x: f32, z: f32) -> ig.math.Coord {
+    ig.math.Coord { i: (x / f.settings.cell).floor().to_i32(), j: (z / f.settings.cell).floor().to_i32() }
+}
+
+/// The centre of a cell, along x and z.
+@inline
+pub fn Field.centre(f: Field, at: ig.math.Coord) -> (f32, f32) {
+    ((at.i.to_f32() + 0.5) * f.settings.cell, (at.j.to_f32() + 0.5) * f.settings.cell)
+}
+
+/// A cell (empty where nothing is).
+@inline
+pub fn Field.get(f: Field, at: ig.math.Coord) -> Cell {
+    let (chunk, k) = chunk_at(at)
+    let slot = f.grid.slot(chunk)
+    if slot == ig.math.Grid.NONE { Cell {} } else { f.cells[slot.to_u64() * CELLS + k] }
+}
+
+/// Whether any cell from `lo` to `hi` (both inclusive, `lo` no higher than `hi`) holds anything.
+pub fn Field.holds(f: Field, lo: ig.math.Coord, hi: ig.math.Coord) -> bool {
+    if f.places.len() == 0 { return false }
+    let (first, last) = (chunk_at(lo).0, chunk_at(hi).0)
+    for i in first.i..=last.i {
+        for j in first.j..=last.j {
+            let slot = f.grid.slot(ig.math.Coord { i, j })
+            if slot != ig.math.Grid.NONE && f.places[slot.to_u64()].held != 0 { return true }
+        }
+    }
+    false
+}
+
+/// Set a cell. An emptied layer forgets its timer, and an empty cell everything, so the same contents are
+/// always the same bytes.
+pub fn Field.set(mut f: Field, at: ig.math.Coord, cell: Cell) {
+    let kept = cell
+    if kept.ground == 0 { kept.ground_until = 0 }
+    if kept.air == 0 { kept.air_until = 0 }
+    if kept.is_empty() { kept = Cell {} }
+    let (chunk, k) = chunk_at(at)
+    let slot = f.grid.slot(chunk)
+    if slot == ig.math.Grid.NONE {
+        if kept.is_empty() { return }
+        slot = f.open(chunk).to_u32()
+    }
+    let p = slot.to_u64()
+    if f.cells[p * CELLS + k] == kept { return }
+    f.cells[p * CELLS + k] = kept
+    let held = f.places[p].held
+    f.places[p].held = if kept.is_empty() { held & ~(1 << k) } else { held | 1 << k }
+    f.places[p].written = true
+    f.places[p].stale = true
+    f.stale = true
+    f.changed = true
+}
+
+/// The cell at bit `k` of the place `p`: where it is.
+@inline
+priv fn cell_at(f: Field, p: u64, k: u64) -> ig.math.Coord {
+    let chunk = f.places[p].at
+    ig.math.Coord { i: chunk.i * CHUNK + (k & 7).to_i32(), j: chunk.j * CHUNK + (k >> 3).to_i32() }
+}
+
+/// See every cell with something in it, in coordinate order (chunk by chunk, row by row).
+@inline
+pub fn Field.each(f: Field, see: (ig.math.Coord, Cell) -> ()) {
+    for slot in f.order {
+        let p = slot.to_u64()
+        let held = f.places[p].held
+        while held != 0 {
+            let k = held.trailing_zeros()
+            held &= held - 1
+            see(cell_at(f, p, k), f.cells[p * CELLS + k])
+        }
+    }
+}
+
+/// Whether a cell holds, on either layer, a material that `is` says yes to (given its index). It asks what each chunk
+/// was last found to hold, and looks through only those changed since.
+pub fn Field.may_hold(f: Field, is: u64 -> bool) -> bool {
+    let held = f.whole.materials
+    if f.stale {
+        held = Materials {}
+        for p in 0..f.places.len() {
+            held.join(if f.places[p].stale {
+                survey_of(f.cells[p * CELLS..p * CELLS + CELLS]).materials
+            } else {
+                f.places[p].survey.materials
+            })
+        }
+    }
+    for m in 0..256 { if held.has(m + 1) && is(m) { return true } }
+    false
+}
+
+/// Whether it holds nothing at all.
+pub fn Field.is_empty(f: Field) -> bool { f.floods.len() == 0 && !f.places.any({ p => p.held != 0 }) }
+
+/// How many basins are flooded, and the flood of each, by basin.
+pub fn Field.flood_count(f: Field) -> u64 { f.floods.len() }
+pub fn Field.flood_at(f: Field, i: u64) -> Flood { f.floods[i].flood }
+
+/// Where the flood over `basin` is or would go, and whether there is one.
+priv fn Field.flood_place(f: Field, basin: u32) -> (u64, bool) {
+    let i: u64 = 0
+    while i < f.floods.len() && f.floods[i].flood.basin < basin { i += 1 }
+    (i, i < f.floods.len() && f.floods[i].flood.basin == basin)
+}
+
+/// The flood over `basin`, if any.
+pub fn Field.flood(f: Field, basin: u32) -> Option<Flood> {
+    let (i, there) = f.flood_place(basin)
+    if there { .Some(f.floods[i].flood) } else { .None }
+}
+
+/// Flood a basin (replacing what flooded it before).
+pub fn Field.set_flood(mut f: Field, flood: Flood) {
+    f.flooded = true
+    f.changed = true
+    let (i, there) = f.flood_place(flood.basin)
+    if there {
+        f.floods[i].flood = flood
+    } else {
+        f.floods.insert(i, Flooded { flood, entity: ig.kernel.NOBODY }) ?? ()
+    }
+}
+
+/// The flood over `basin` is gone.
+pub fn Field.drain(mut f: Field, basin: u32) {
+    let (i, there) = f.flood_place(basin)
+    if !there { return }
+    f.flooded = true
+    f.changed = true
+    let entity = f.floods[i].entity
+    if !entity.is_nobody() { f.drained.push(entity) }
+    f.floods.retain { held => held.flood.basin != basin }
+}
+
+/// What a surface or a cloud something is in or over is made of, and who caused that, as cells store it.
+@derive(Copy, Eq, Default, Show)
+pub struct Touch { pub material: Ref = NO_REF, pub culprit: u32 = 0 }
+
+/// What `ground` is made of now where no cell covers it: the material flooding its basin (at its level), else
+/// its base, caused by nobody.
+pub fn Field.under(f: Field, ground: Ground) -> Touch {
+    if ground.basin != 0 && f.flood(ground.basin) is .Some(over) {
+        if (over.level() - ground.height).abs() <= f.settings.level_tolerance && over.material != 0 {
+            return Touch { material: Ref { raw: over.material.to_u32() }, culprit: over.source }
+        }
+    }
+    Touch { material: ground.base, culprit: 0 }
+}
+
+/// The cell at a point, if a surface lies there at about height `y` (within the level tolerance).
+pub fn Field.ground_at(f: Field, x: f32, z: f32, y: f32) -> Option<Cell> {
+    let cell = f.get(f.coord(x, z))
+    if cell.ground != 0 && (cell.level() - y).abs() <= f.settings.level_tolerance { .Some(cell) } else { .None }
+}
+
+/// The cell at a point, if a cloud hangs there (between its cell's surface and `cloud_height` above it).
+@inline
+pub fn Field.air_at(f: Field, p: ig.math.Vec3) -> Option<Cell> {
+    let cell = f.get(f.coord(p.x, p.z))
+    let base = cell.level()
+    if cell.air != 0 && p.y >= base && p.y <= base + f.settings.cloud_height { .Some(cell) } else { .None }
+}
+
+/// Write back what was set: the chunks set updated, those with nothing left in them gone, and new ones made
+/// (in coordinate order), then the floods if any was set or drained (by basin). What was not set is the
+/// columns' still and is not written.
+priv fn field_save(
+    mut f: Field, mut clock: ig.kernel.One<Clock>, mut chunks: ig.kernel.Column<Chunk>,
+    mut floods: ig.kernel.Column<Flood>,
+    mut births: Births,
+) {
+    if !f.changed && !f.hollow { return }
+    if f.clock != clock_of(clock) { clock.set(Clock { tick: f.clock }) }
+    for slot in f.order {
+        let p = slot.to_u64()
+        if !f.places[p].written { continue }
+        let entity = f.places[p].entity
+        if f.places[p].held == 0 {
+            if !entity.is_nobody() {
+                births.gone.push(entity)
+                let _ = chunks.remove(entity)
+            }
+            f.places[p].entity = ig.kernel.NOBODY
+        } else {
+            if entity.is_nobody() { entity = births.take() }
+            if entity.is_nobody() { continue }
+            let chunk = Chunk { x: f.places[p].at.i, z: f.places[p].at.j }
+            for k in 0..CELLS { chunk.cells[k] = f.cells[p * CELLS + k] }
+            let _ = chunks.insert(entity, chunk)
+            f.places[p].entity = entity
+        }
+        f.places[p].written = false
+    }
+    if f.flooded {
+        for entity in f.drained {
+            births.gone.push(entity)
+            let _ = floods.remove(entity)
+        }
+        f.drained.clear()
+        for held in mut f.floods {
+            if held.entity.is_nobody() { held.entity = births.take() }
+            if !held.entity.is_nobody() { let _ = floods.insert(held.entity, held.flood) }
+        }
+    }
+    if births.wanted > 0 { return }
+    f.flooded = false
+    f.changed = false
+    f.hollow = false
+    f.floods_at = floods.stamp()
+    // Places of chunks long gone are let go of when they are most of them.
+    f.chunks_at = if f.places.len() > 2 * chunks.len() + 32 { 0 } else { chunks.stamp() }
+    if f.doubled_chunks { field_read_chunks(mut f, chunks) }
+    if f.doubled_floods { field_read_floods(mut f, floods) }
+}
+
+/// The entities a field's new chunks and floods are to have, and those of the ones gone: what passes between
+/// [[State.save]] and [[store]].
+@derive(Default)
+pub struct Births {
+    /// Handed out from the end.
+    priv born: Vec<ig.kernel.EntityId> = []
+    priv wanted: u64 = 0
+    priv gone: Vec<ig.kernel.EntityId> = []
+}
+
+/// The next, or nobody and one more is wanted.
+priv fn Births.take(mut b: Births) -> ig.kernel.EntityId {
+    match b.born.try_pop() {
+        .Some(id) => id,
+        .None => {
+            b.wanted += 1
+            ig.kernel.NOBODY
+        },
+    }
+}
+
+/// Write the field of a world back into it, making and removing the entities its chunks and floods are kept in:
+/// what a game does after each [[State.apply]] and [[State.step]] and after setting cells itself.
+///
+/// ```blood
+/// ig.reactions.store(mut w) { mut s, mut births => s.elements.save(mut births) }
+/// ```
+pub fn store<S: ig.kernel.Columns + std.Storable>(mut w: ig.kernel.World<S>, save: (mut S, mut Births) -> ()) {
+    let births = Births {}
+    save(mut w.state, mut births)
+    if births.wanted > 0 {
+        for _ in 0..births.wanted { births.born.push(w.spawn()) }
+        births.born.reverse()
+        births.wanted = 0
+        save(mut w.state, mut births)
+    }
+    if births.gone.len() > 0 { let _ = w.despawn_many(births.gone) }
+}

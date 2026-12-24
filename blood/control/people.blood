@@ -1,0 +1,510 @@
+/// The control plane's side of the people who play: who signs in, the characters they keep, the claims they play
+/// under and the records those earn.
+namespace ig.control
+
+// ---- signing in ----
+
+priv fn refusal(reason: str, kind: ig.protocol.Refusal = .Unauthorized) -> ig.cluster.ControlReply {
+    .Refused { kind, reason: reason.clone() }
+}
+
+priv fn refused(reason: str, kind: ig.protocol.Refusal = .Unauthorized) -> Asked { .Reply(refusal(reason, kind)) }
+
+priv const TOO_MANY_WRONG: str = "too many wrong passwords: wait a few minutes"
+priv const TOO_MANY_NEW: str = "too many new accounts from your address: try again later"
+priv const NO_ACCOUNT: str = "that account no longer exists"
+
+pub fn Control.authenticate(
+    mut control: Control, auth: ig.protocol.Auth, address: ig.cluster.Address, now: Moment,
+) -> Asked needs { ControlHost } fails { std.os.Errno } {
+    let address = household(address)
+    match auth {
+        .Token(token) => .Reply(control.resume_session(token, now)),
+        // A ticket is checked by the node it is for, before the control plane is asked.
+        .Ticket(_) => refused("that ticket is not for this server"),
+        .SignIn { name, password } => control.sign_in(name, password, address, "wrong name or password", now),
+        .Register { name, password } => control.sign_up(name, password, address, now)?,
+        .Provisional => .Reply(control.make_provisional(address, now)?),
+        .Enter { name, password } => if control.accounts.find(name) is .Some(_) {
+            let wrong = "wrong password for $name. New here? That name is taken: pick another"
+            control.sign_in(name, password, address, wrong, now)
+        } else {
+            control.sign_up(name, password, address, now)?
+        },
+    }
+}
+
+/// Signs in whom `token` was handed to.
+pub fn Control.resume_session(mut control: Control, token: str, now: Moment) -> ig.cluster.ControlReply
+    needs { ControlHost } {
+    let hash = token_hash(token)
+    let expired = refusal("your session has expired: sign in again")
+    let .Some(session) = control.accounts.sessions.get_cloned(hash) else { return expired }
+    if now.unix - std.num.min(session.used, now.unix) >= SESSION_IDLE {
+        let _ = control.accounts.sessions.remove(hash)
+        let done = try { control.db.transaction { mut tx => delete_session(mut tx, hash)? }? }
+        let _ = control.unsaved(done)
+        return expired
+    }
+    session.used = now.unix
+    let done = try { control.db.transaction { mut tx => store_session(mut tx, hash, session)? }? }
+    if control.unsaved(done, "cannot save a session") is .None {
+        control.accounts.sessions.insert(hash, session)
+    }
+    control.signed_in(session.account, token)
+}
+
+/// What account `id` is told once `token` signs it in.
+pub fn Control.signed_in(control: Control, id: u64, token: str) -> ig.cluster.ControlReply {
+    let .Some(account) = control.accounts.accounts.get_view(id) else {
+        return refusal(NO_ACCOUNT)
+    }
+    .SignedIn(ig.cluster.SignedIn {
+        id, name: account.name.clone(), token: token.clone(), admin: account.is_admin,
+        provisional: account.is_provisional(), characters: control.kept(account),
+    })
+}
+
+/// Has `password` checked against the account `name`, to be answered `wrong` if it does not match.
+pub fn Control.sign_in(
+    mut control: Control, name: str, password: str, address: str, wrong: str, now: Moment,
+) -> Asked {
+    let key = name_key(name)
+    if control.is_throttled(.Some(key.clone()), address, now) { return refused(TOO_MANY_WRONG) }
+    // A provisional account has no password: nothing signs it in but its token.
+    let (account, phc): (u64, str) = match control.accounts.find(name) {
+        .Some(account) => if account.is_provisional() { (0, NOBODY) } else { (account.id, account.password.clone()) },
+        .None => (0, NOBODY),
+    }
+    // A name nobody can have is not kept to count by: it may be of any length.
+    let is_name = account != 0 || (try ig.protocol.check_name(name)).is_ok()
+    let then: Then = .SignIn {
+        account, name: if is_name { .Some(key) } else { .None }, address: address.clone(), wrong: wrong.clone(),
+    }
+    .Password(PasswordWork { password: password.clone(), against: .Some(phc), salt: [], then })
+}
+
+/// Whether this name (none: one nobody can have) or address has failed too often lately.
+pub fn Control.is_throttled(control: Control, name: Option<str>, address: str, now: Moment) -> bool {
+    if ig.math.fault("control.sign_in_not_throttled") { return false }
+    name is .Some(name) && control.wrong_by_name.is_over(name, NAME_FAILURES, now.at) ||
+        control.wrong_by_address.is_over(address, ADDRESS_FAILURES, now.at)
+}
+
+/// Has the account `name` made, if it may be, once its password is hashed.
+pub fn Control.sign_up(mut control: Control, name: str, password: str, address: str, now: Moment) -> Asked
+    needs { ControlHost } fails { std.os.Errno } {
+    try {
+        ig.protocol.check_name(name)?
+        ig.protocol.check_password(password)?
+    } catch { ig.protocol.NotAllowed { why } => return refused(why, .BadName) }
+    if control.registered.is_over(address, REGISTRATIONS, now.at) { return refused(TOO_MANY_NEW) }
+    let then: Then = .Register { name: name.clone(), address: address.clone() }
+    .Password(PasswordWork {
+        password: password.clone(), against: .None, salt: std.sys.Random.bytes(SALT_LENGTH)?, then,
+    })
+}
+
+/// Goes on with what a password was looked at for: much may have changed since, so everything that depends on it is
+/// asked again.
+pub fn Control.resume(mut control: Control, move done: PasswordDone, now: Moment) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    match done.then {
+        .SignIn { account, name, address, wrong } => {
+            // However many were asked about at once, no more are told of than may be wrong.
+            if control.is_throttled(name, address, now) { return refusal(TOO_MANY_WRONG) }
+            // The account it was right for, if that still has it.
+            let is_right = account != 0 && done.is_right && match control.accounts.accounts.get_view(account) {
+                .Some(account) => account.password == done.phc,
+                .None => false,
+            }
+            if is_right { return control.start_session(account, now)? }
+            if name is .Some(name) { control.wrong_by_name.note(name, now.at) }
+            control.wrong_by_address.note(address, now.at)
+            refusal(wrong)
+        },
+        .Register { name, address } => control.register_account(name, address, done.phc, now)?,
+        .Secure { account, name } => control.make_secure(account, name, done.phc),
+    }
+}
+
+/// Makes the account `name`, then signs it in.
+pub fn Control.register_account(mut control: Control, name: str, address: str, phc: str, now: Moment)
+    -> ig.cluster.ControlReply needs { ControlHost } fails { std.os.Errno } {
+    if control.registered.is_over(address, REGISTRATIONS, now.at) {
+        return refusal(TOO_MANY_NEW)
+    }
+    if control.accounts.find(name) is .Some(_) {
+        return refusal("the name `$name` is taken", .BadName)
+    }
+    let id = control.accounts.next_account
+    let account = Account { id, name: name.clone(), password: phc.clone(), created: now.unix }
+    let done = try { control.db.transaction { mut tx =>
+        insert_account(mut tx, account)?
+        set_counter(mut tx, .NextAccount, id + 1)?
+    }? }
+    if control.unsaved(done, "cannot save accounts") is .Some(_) {
+        return refusal("the server could not save your account")
+    }
+    control.accounts.next_account = id + 1
+    control.accounts.insert(move account)
+    control.registered.note(address, now.at)
+    control.say("account `$name` registered as #$id")
+    control.start_session(id, now)?
+}
+
+/// Makes a provisional account and its one character, both named as the game makes up a newcomer (a seed tried after
+/// another while the name is taken), then signs it in. Throttled per address as registering is.
+pub fn Control.make_provisional(mut control: Control, address: str, now: Moment) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    if control.registered.is_over(address, REGISTRATIONS, now.at) { return refusal(TOO_MANY_NEW) }
+    let .Some(newcomer) = control.game.newcomer else {
+        return refusal("`${control.game.name}` takes no provisional accounts")
+    }
+    let start = name_hash(ig.cluster.token()?)
+    let made: Option<(str, ig.kernel.Profile)> = .None
+    for k in 0..NEWCOMER_TRIES {
+        let .Some(one) = newcomer(start.wrapping_add(k)) else {
+            return refusal("`${control.game.name}` takes no provisional accounts")
+        }
+        if (try ig.protocol.check_name(one.0)).is_ok() && control.accounts.is_free(one.0, .None, .None) {
+            made = .Some(one.clone())
+            break
+        }
+    }
+    let .Some((name, profile)) = made else { return refusal("no name is free for a newcomer now: try again") }
+    if control.game.refuses_profile(profile) is .Some(why) {
+        control.say("the game made up a newcomer's profile it refuses: $why")
+        return refusal("the server could not make you a character")
+    }
+    let (id, character_id) = (control.accounts.next_account, control.accounts.next_character)
+    let account = Account { id, name: name.clone(), password: "", created: now.unix }
+    let character = Character {
+        id: character_id, owner: id, name: name.clone(), created: now.unix, profile, record: ig.kernel.Record {},
+    }
+    let done = try { control.db.transaction { mut tx =>
+        insert_account(mut tx, account)?
+        insert_character(mut tx, character)?
+        set_counter(mut tx, .NextAccount, id + 1)?
+        set_counter(mut tx, .NextCharacter, character_id + 1)?
+    }? }
+    if control.unsaved(done, "cannot save accounts") is .Some(_) {
+        return refusal("the server could not save your account")
+    }
+    control.accounts.next_account = id + 1
+    control.accounts.next_character = character_id + 1
+    control.accounts.insert(move account)
+    let _ = control.accounts.add_character(move character)
+    control.registered.note(address, now.at)
+    control.say("provisional account `$name` made as #$id, its character #$character_id")
+    control.start_session(id, now)?
+}
+
+/// Hands out a session token for account `id`.
+pub fn Control.start_session(mut control: Control, id: u64, now: Moment) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    let token = ig.cluster.token()?
+    let (hash, session) = (token_hash(token), Session { account: id, used: now.unix })
+    let done = try { control.db.transaction { mut tx => store_session(mut tx, hash, session)? }? }
+    if control.unsaved(done, "cannot save a session") is .Some(_) {
+        return refusal("the server could not sign you in")
+    }
+    control.accounts.sessions.insert(hash, session)
+    control.signed_in(id, token)
+}
+
+// ---- securing, and letting go ----
+
+/// Has the provisional `account` secured, once the password is hashed: it signs in as `name` with `password` from
+/// then on, and its character goes by `name` ([[ControlRequest.Secure]]).
+pub fn Control.secure(mut control: Control, account: str, name: str, password: str) -> Asked
+    needs { ControlHost } fails { std.os.Errno } {
+    try {
+        ig.protocol.check_name(name)?
+        ig.protocol.check_password(password)?
+    } catch { ig.protocol.NotAllowed { why } => return .Reply(.Error(why)) }
+    if control.insecure(account) is .Err(why) { return .Reply(.Error(why)) }
+    let then: Then = .Secure { account: account.clone(), name: name.clone() }
+    .Password(PasswordWork {
+        password: password.clone(), against: .None, salt: std.sys.Random.bytes(SALT_LENGTH)?, then,
+    })
+}
+
+/// The provisional account called `name` and its character, or why there is none.
+pub fn Control.insecure(control: Control, name: str) -> Result<(u64, Option<u64>), str> {
+    let .Some(account) = control.accounts.find(name) else { return .Err(NO_ACCOUNT) }
+    if !account.is_provisional() { return .Err("this account has a password already") }
+    .Ok((account.id, if account.characters.len() > 0 { .Some(account.characters[0]) } else { .None }))
+}
+
+pub fn Control.make_secure(mut control: Control, account: str, name: str, phc: str) -> ig.cluster.ControlReply
+    needs { ControlHost } {
+    let (id, character) = match control.insecure(account) { .Ok(one) => one, .Err(why) => return .Error(why) }
+    if !control.accounts.is_free(name, .Some(id), character) {
+        return .Error("the name `$name` is taken: pick another")
+    }
+    let done = try { control.db.transaction { mut tx =>
+        store_secured(mut tx, id, name, phc)?
+        if character is .Some(character) { store_character_name(mut tx, character, name)? }
+    }? }
+    let why = control.unsaved(done)
+    if why is .Some(why) { return not_saved(why) }
+    control.accounts.secure(id, name, phc, character)
+    control.say("provisional account `$account` (#$id) is secured as `$name`")
+    .Secured { account: name.clone(), name: name.clone() }
+}
+
+/// Lets go of the sessions unused for [[SESSION_IDLE]], and of every provisional account nobody has signed in with
+/// or played for [[PROVISIONAL_IDLE]] (one in play, held by a match or founding a place waits): its character is
+/// forgotten in every place, so its home and seat are free again.
+pub fn Control.expire(mut control: Control, now: Moment) needs { ControlHost } {
+    control.wrong_by_name.sweep(now.at)
+    control.wrong_by_address.sweep(now.at)
+    control.registered.sweep(now.at)
+    let unused = now.unix - std.num.min(SESSION_IDLE, now.unix)
+    let idle: Vec<u64> = []
+    for id in control.accounts.idle(now.unix - std.num.min(PROVISIONAL_IDLE, now.unix)) {
+        if !control.is_busy(id) { idle.push(id) }
+    }
+    let done = try { control.db.transaction { mut tx =>
+        delete_sessions_before(mut tx, unused)?
+        for id in idle { delete_account(mut tx, id)? }
+    }? }
+    if control.unsaved(done, "cannot delete unused sessions and accounts left unplayed") is .Some(_) { return }
+    control.accounts.forget_sessions { session => session.used >= unused && !idle.contains(session.account) }
+    for id in idle {
+        let .Some(account) = control.accounts.accounts.get_cloned(id) else { continue }
+        control.accounts.remove(id)
+        for character in account.characters { control.dir.push_all(.Forget { identity: character }) }
+        control.say("provisional account `${account.name}` (#$id) left unplayed: deleted, its character forgotten")
+    }
+}
+
+/// Whether a match holds one of account `id`'s characters, or one of them founds a place.
+pub fn Control.is_busy(control: Control, id: u64) -> bool {
+    let .Some(account) = control.accounts.accounts.get_view(id) else { return false }
+    for character in account.characters {
+        if control.dir.is_held(character) || control.dir.is_founder(character) { return true }
+    }
+    false
+}
+
+// ---- characters ----
+
+pub fn Control.create_character(
+    mut control: Control, account: str, name: str, profile: ig.kernel.Profile, record: ig.kernel.Record, now: Moment,
+) -> ig.cluster.ControlReply needs { ControlHost } {
+    ig.protocol.check_name(name) catch { ig.protocol.NotAllowed { why } => return .Error(why) }
+    let most = control.config.max_characters
+    let .Some(owner) = control.accounts.find(account) else { return .Error(NO_ACCOUNT) }
+    if owner.is_provisional() {
+        return .Error("keep this character first (a name and a password): then make another")
+    }
+    if owner.characters.len() >= most + (if ig.math.fault("control.one_character_past_max") { 1 } else { 0 }) {
+        return .Error("an account keeps at most $most characters: delete one to make another")
+    }
+    if control.accounts.character_names.contains_str(name_key(name)) {
+        return .Error("a character called `$name` exists already: pick another name")
+    }
+    let (owner_id, owner_name) = (owner.id, owner.name.clone())
+    let id = control.accounts.next_character
+    let character = Character {
+        id, owner: owner_id, name: name.clone(), created: now.unix, profile, record: record.clone(),
+    }
+    let done = try { control.db.transaction { mut tx =>
+        insert_character(mut tx, character)?
+        set_counter(mut tx, .NextCharacter, id + 1)?
+    }? }
+    if control.unsaved(done, "cannot save accounts") is .Some(_) {
+        return .Error("the server could not save your character")
+    }
+    control.accounts.next_character = id + 1
+    let _ = control.accounts.add_character(move character)
+    control.say("`$owner_name` made character `$name` (#$id)")
+    .Character(ig.cluster.Kept {
+        id, name: name.clone(), profile, record: record.clone(), created: now.unix, played: 0, home: .None,
+    })
+}
+
+/// Deletes `account`'s character `id` for good: refused while it is in play, a match holds a place for it, or it is
+/// founding a place; else every node forgets it.
+pub fn Control.delete_character(mut control: Control, account: str, id: u64) -> ig.cluster.ControlReply
+    needs { ControlHost } {
+    let .Some(owner) = control.accounts.find(account) else { return .Error(NO_ACCOUNT) }
+    let .Some(character) = control.accounts.characters.get_view(id) else {
+        return .Error("that character no longer exists")
+    }
+    if character.owner != owner.id { return .Error("that character no longer exists") }
+    let (owner_name, name) = (owner.name.clone(), character.name.clone())
+    if owner.playing == .Some(id) { return .Error("$name is in play now: switch to another character first") }
+    if control.dir.is_held(id) { return .Error("$name is still in a battle: wait for it to end") }
+    if control.dir.is_founder(id) { return .Error("$name is founding a place now") }
+    let done = try { control.db.transaction { mut tx => erase_character(mut tx, id)? }? }
+    if control.unsaved(done, "cannot save accounts") is .Some(_) {
+        return .Error("the server could not delete your character")
+    }
+    control.accounts.remove_character(id)
+    control.dir.push_all(.Forget { identity: id })
+    control.say("`$owner_name` deleted character `$name` (#$id), forgotten in every place")
+    .Ok
+}
+
+/// Keeps each record that is newer than the kept one, with the profile the rules changed with it (one the game
+/// accepts), all in one transaction.
+pub fn Control.keep_records(mut control: Control, writes: Vec<ig.cluster.RecordWrite>) needs { ControlHost } {
+    // The newest of each character, in the order they are first written.
+    let newest: std.OrderedMap<u64, Character> = std.OrderedMap.new()
+    for write in writes {
+        let .Some(kept) = control.accounts.characters.get_view(write.identity) else { continue }
+        let length = write.record.bytes.len()
+        if length > ig.kernel.MAX_RECORD {
+            if control.accounts.refused.contains(write.identity) { continue }
+            let _ = control.accounts.refused.insert(write.identity)
+            let most = ig.kernel.MAX_RECORD
+            let whose = "for character #${write.identity}"
+            control.say("a record of $length bytes $whose (at most $most are kept): the previous one stays")
+            continue
+        }
+        let character = newest.get_cloned(write.identity) ?? kept.to_owned()
+        let written = Written { claim: write.claim, seq: write.seq }
+        let is_newer = written > character.written ||
+            ig.math.fault("control.older_claim_record_kept") && written.seq > character.written.seq
+        if !is_newer { continue }
+        if write.profile is .Some(profile) {
+            match control.game.refuses_profile(profile) {
+                .None => character.profile = profile,
+                .Some(why) => control.say("character #${write.identity}: a profile refused: $why"),
+            }
+        }
+        character.record = write.record.clone()
+        character.written = written
+        newest.insert(write.identity, move character)
+    }
+    if newest.is_empty() { return }
+    let changed = newest.values()
+    let done = try { control.db.transaction { mut tx =>
+        for c in changed { store_record(mut tx, c)? }
+    }? }
+    if control.unsaved(done, "cannot keep ${changed.len()} records") is .Some(_) { return }
+    for c in changed { control.accounts.characters.insert(c.id, c.clone()) }
+}
+
+// ---- play ----
+
+pub fn Control.claim(
+    mut control: Control, from: ig.cluster.NodeId, account: str, character: u64, origin: ig.kernel.Origin, now: Moment,
+) -> ig.cluster.ControlReply needs { ControlHost } {
+    let its_region = control.region_for(origin, .Some(from))
+    let .Some(owner) = control.accounts.find(account) else { return .Error(NO_ACCOUNT) }
+    if !owner.characters.contains(character) { return .Error("that character is not this account's") }
+    let (id, name) = (owner.id, owner.name.clone())
+    let (was_playing, older, older_node) = (owner.playing is .Some(_), owner.claim, owner.claim_node)
+    let claim = control.epoch()
+    let next = control.next_epoch
+    let done = try { control.db.transaction { mut tx =>
+        store_claim(mut tx, id, claim, .Some(character))?
+        store_played(mut tx, character, now.unix, its_region)?
+        set_counter(mut tx, .NextEpoch, next)?
+    }? }
+    let why = control.unsaved(done)
+    if why is .Some(why) { return not_saved(why) }
+    let _ = control.accounts.accounts.modify(id) { mut account =>
+        account.claim = claim
+        account.playing = .Some(character)
+        account.claim_node = .Some(from)
+    }
+    let record = ig.kernel.Record {}
+    let _ = control.accounts.characters.modify(character) { mut c =>
+        c.played = now.unix
+        c.r#region = its_region
+        record = c.record.clone()
+    }
+    // Where it lives may be in the wrong region now.
+    for on_demand in [false, true] {
+        for home in control.dir.homes_of(character, on_demand) { control.note_drift(home, now) }
+    }
+    if was_playing {
+        let kick: ig.cluster.ControlPush = .Kick { account: name, claim: older }
+        // Played on a node not known since a restart: whichever has it ends it.
+        if older_node is .Some(node) && control.dir.node(node) is .Some(_) {
+            control.dir.push(node, kick)
+        } else {
+            control.dir.push_all(kick)
+        }
+    }
+    .Claimed(ig.cluster.Claimed { claim, record })
+}
+
+pub fn Control.release(mut control: Control, account: str, claim: ig.kernel.Epoch) needs { ControlHost } {
+    let .Some(owner) = control.accounts.find(account) else { return }
+    if owner.claim != claim && !ig.math.fault("control.release_any_claim") || owner.playing is .None { return }
+    let id = owner.id
+    let done = try { control.db.transaction { mut tx => store_claim(mut tx, id, claim, .None)? }? }
+    if control.unsaved(done, "cannot release a claim") is .Some(_) { return }
+    let _ = control.accounts.accounts.modify(id) { mut account =>
+        account.playing = .None
+        account.claim_node = .None
+    }
+}
+
+pub fn Control.route(mut control: Control, who: Traveller) -> ig.cluster.ControlReply {
+    let homes = control.dir.homes_of(who.identity, false)
+    if homes.len() > 1 {
+        let names = std.text.join(["`${control.dir.parts[i].name}`" for i in homes], ", ")
+        control.say("identity ${who.identity} is at home in $names: the first that is hosted it is")
+    }
+    .Routed(control.dir.route(who, control.can_found()))
+}
+
+// ---- the operator ----
+
+/// Makes the existing accounts `names` admins: the names no account has.
+pub fn Control.grant_admin(mut control: Control, names: Vec<str>) -> Vec<str>
+    needs { ControlHost } fails { OpenError } {
+    let (granted, missing): (Vec<u64>, Vec<str>) = ([], [])
+    for name in names {
+        match control.accounts.find(name) {
+            .Some(account) => if !account.is_admin { granted.push(account.id) },
+            .None => missing.push(name.clone()),
+        }
+    }
+    let done = try { control.db.transaction { mut tx => for id in granted { store_admin(mut tx, id)? } }? }
+    if control.unsaved(done) is .Some(why) { fail .Failed(why) }
+    for id in granted { let _ = control.accounts.accounts.modify(id) { mut account => account.is_admin = true } }
+    missing
+}
+
+/// Ensures `name` is an admin and can sign in with `password`: hashes it there and then.
+pub fn Control.seed_admin(mut control: Control, name: str, password: str, now: Moment)
+    needs { ControlHost } fails { OpenError, ig.protocol.NotAllowed, std.os.Errno } {
+    ig.protocol.check_name(name)?
+    ig.protocol.check_password(password)?
+    let found: Option<(u64, str, bool)> = match control.accounts.find(name) {
+        .Some(account) => .Some((account.id, account.password.clone(), account.is_admin)),
+        .None => .None,
+    }
+    let salt = std.sys.Random.bytes(SALT_LENGTH)?
+    if found is .Some((id, phc, is_admin)) {
+        let is_right = is_password(password, phc)
+        if is_right && is_admin { return }
+        let phc = if is_right { phc } else { hash_password(password, salt) }
+        let done = try { control.db.transaction { mut tx => store_seed_admin(mut tx, id, phc)? }? }
+        if control.unsaved(done) is .Some(why) { fail OpenError.Failed(why) }
+        let _ = control.accounts.accounts.modify(id) { mut account =>
+            account.is_admin = true
+            account.password = phc.clone()
+        }
+        return
+    }
+    let id = control.accounts.next_account
+    let account = admin_account(name, hash_password(password, salt), now.unix)
+    account.id = id
+    let done = try { control.db.transaction { mut tx =>
+        insert_account(mut tx, account)?
+        set_counter(mut tx, .NextAccount, id + 1)?
+    }? }
+    let why = control.unsaved(done)
+    if why is .Some(why) { fail OpenError.Failed(why) }
+    control.accounts.next_account = id + 1
+    control.accounts.insert(move account)
+}

@@ -1,0 +1,190 @@
+/// Building instances ahead of the travellers who are about to go there, and letting go of those nobody needs.
+///
+/// **Ahead.** An instance is built the first time the rules send an actor there, and the actor waits where it is
+/// meanwhile, which a player sees as a loading screen. So about once a second every partition that stepped is asked which
+/// instances its actors go to soon (a player walking up to a gate), and each that is neither hosted, being made nor
+/// asked for is *prewarmed*: its place in the fleet is asked for as a departure's would be, and when it is this node's it
+/// is built here with nobody waiting. The departure that follows finds it hosted and moves its actor in the same tick,
+/// or finds it being made and waits for it as always. It is a hint, and must cost little: at most [[MAX_PREWARMS]] are
+/// asked for or being made at once, an answer the fleet never gives is forgotten after [[ANSWER_WAIT]], and one placed
+/// elsewhere, or let go for being vacant, is not asked about again for [[COOL_DOWN]]: a player lingering at a gate
+/// rebuilds it at most once per [[LET_GO_AFTER]] and [[COOL_DOWN]].
+///
+/// **Let go.** A partition hosted on demand is *vacant* while nobody is in it (no player, no bot), it calls nobody home
+/// (a battle holding a place for a player whose connection dropped is not vacant), nothing is queued for its next tick,
+/// nobody waits to leave it, and no ticket names it. Once it has been vacant for [[LET_GO_AFTER]] it is let go: saved
+/// first if it is stored, its recording finished, and dropped; the control plane hears so when it was hosted under a
+/// lease. The next departure there builds or loads it again. Its save goes to the keeper like every other; should the
+/// keeper be behind, letting go waits for the next check.
+namespace ig.server
+
+pub const MAX_PREWARMS: u64 = 2
+/// How long an instance let go for being vacant, or placed elsewhere, is not prewarmed again, in seconds.
+pub const COOL_DOWN: u64 = 60
+/// How long the fleet's answer to a prewarm is waited for before it no longer counts, in seconds.
+pub const ANSWER_WAIT: u64 = 10
+/// How long a partition hosted on demand stays hosted once it is vacant, in seconds.
+pub const LET_GO_AFTER: u64 = 30
+
+/// Once a second: let go what nobody needs, ask for what is soon needed, and tell the fleet what changed.
+pub fn Realm.chores<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    r.release()
+    r.prewarm()
+    r.report_directory()
+    r.fleet_chores()
+}
+
+priv fn Realm.prewarm<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    let (now, hz) = (r.ticks, r.game.tick_hz.to_u64())
+    r.cooling.retain { _, at => now < at + COOL_DOWN * hz }
+    let making = [b.name.clone() for b in r.building]
+    r.prewarming.retain { name, at => now < at + ANSWER_WAIT * hz || making.contains(name) }
+    if r.prewarming.len() >= MAX_PREWARMS { return }
+    let soon: Vec<str> = []
+    for i in 0..r.hosts.list.len() {
+        let h: view Hosted<S, C> = r.hosts.list[i]
+        if h.stepped { soon.append_move(r.hosting.expects(h.authority.world)) }
+    }
+    soon.sort()
+    for name in soon {
+        if r.prewarming.len() >= MAX_PREWARMS { return }
+        if r.prewarming.contains(name) || r.cooling.contains(name) || making.contains(name) { continue }
+        if r.hosts.named(name) is .Some(_) { continue }
+        let .Some(instance) = r.hosting.builds(r.game, name) else { continue }
+        r.post.plane.push(.Prewarm { to: name.clone(), instance, origin: r.origin() })
+        r.prewarming.insert(name.clone(), now)
+    }
+}
+
+/// The fleet's answer to the prewarm of `to`: hosted here under `epoch` (build it, unless it is hosted already), or not
+/// this node's.
+fn Realm.prewarmed<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, to: str, epoch: Option<ig.kernel.Epoch>) {
+    let found = r.hosting.builds(r.game, to)
+    if epoch is .Some(lease) {
+        if found is .Some(ig.kernel.Instance { level, seed, keep }) {
+            if r.hosts.named(to) is .Some(_) {
+                let _ = r.prewarming.remove(to)
+                return
+            }
+            // One being made already (a departure got there first) only takes the lease.
+            let make = r.make(to, keep, lease)
+            let how = Tenure { epoch, on_demand: true }
+            r.build(to, .Some(level), seed, make, how, [], "a prewarm (players near the way there)")
+            return
+        }
+    }
+    if r.prewarming.remove(to) is .Some(asked) { r.cooling.insert(to.clone(), asked) }
+}
+
+/// Whether nobody needs the partition at `i`.
+fn Realm.is_vacant<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, i: u64) -> bool {
+    let h: view Hosted<S, C> = r.hosts.list[i]
+    let key = h.key
+    h.on_demand && h.authority.is_idle() && h.asked.len() == 0 && h.seated.len() == 0
+        && !r.building.any({ b => b.waiting.any({ w => w.leaves() == .Some(key) }) })
+        && !r.parked.any({ p => p.bound.leaves() == .Some(key) }) && !r.has_ticket_to(h.name)
+        && r.hosting.at_home(h.authority.world).len() == 0
+}
+
+priv fn Realm.has_ticket_to<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, name: str) -> bool {
+    for ticket in r.tickets.values_view() { if ticket.partition == name { return true } }
+    false
+}
+
+priv fn Realm.release<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    let written = r.saves.written
+    r.written.retain { _, save => save > written }
+    let grace = LET_GO_AFTER * r.game.tick_hz.to_u64()
+    for key in r.hosts.keys() {
+        let .Some(i) = r.hosts.place(key) else { continue }
+        if !r.is_vacant(i) {
+            r.hosts.list[i].vacant_since = .None
+            continue
+        }
+        let since = r.hosts.list[i].vacant_since ?? r.ticks
+        r.hosts.list[i].vacant_since = .Some(since)
+        if r.ticks - since < grace { continue }
+        let name = r.hosts.list[i].name.clone()
+        if r.let_go(i) { r.cooling.insert(name, r.ticks) }
+    }
+}
+
+/// Let partition `i` go now, unless it must be saved and the keeper is behind.
+priv fn Realm.let_go<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, i: u64) -> bool {
+    let (key, tick) = (r.hosts.list[i].key, r.hosts.list[i].now())
+    let name = r.hosts.list[i].name.clone()
+    let saved = ""
+    if r.hosts.list[i].store.clone() is .Some(store) {
+        if !r.saves.has_room() {
+            r.post.warn("letting `$name` go waits: the disk is behind")
+            return false
+        }
+        let stored = r.hosts.list[i].stored(r.game, r.config.build, store.epoch, r.unix)
+        r.written.insert(name.clone(), r.saves.send(.Close { name: name.clone(), stored }))
+        saved = ", saved under epoch ${store.epoch.raw}"
+    }
+    if r.hosts.list[i].epoch is .Some(epoch) { r.post.notice(.Unhosted { partition: name.clone(), epoch }) }
+    r.drop_hosted(key)
+    r.post.say("let `$name` go at tick $tick (nobody needed it$saved; ${r.hosts.list.len()} hosted)")
+    true
+}
+
+/// Stop hosting partition `key`, without saving it: its episodes are over, its recording is finished, and what was
+/// queued of it to report goes with it.
+fn Realm.drop_hosted<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, key: Key) {
+    if r.hosts.place(key) is .Some(i) { r.end_episodes(i) }
+    let .Some(h) = r.hosts.remove(key) else { return }
+    h.finish_reel()
+    r.take_reel(mut h)
+    r.directory.retain { report => report.name != h.name }
+    r.released += 1
+    r.hosting_changed()
+}
+
+/// Its recording is over, at its last state.
+fn Hosted.finish_reel<S: ig.kernel.Columns + std.Storable, C: std.Storable>(mut h: Hosted<S, C>) {
+    let .Some(reel) = std.mem.take(mut h.reel) else { return }
+    reel.finish(h.authority.world)
+    h.reel = .Some(reel)
+}
+
+/// What `h`'s recording has for the archivist and the log.
+priv fn Realm.take_reel<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, mut h: Hosted<S, C>) {
+    let .Some(reel) = std.mem.take(mut h.reel) else { return }
+    r.post.reels.append_move(std.mem.take(mut reel.out))
+    for line in move std.mem.take(mut reel.log) { r.post.say(line) }
+    h.reel = .Some(reel)
+}
+
+/// What every recording has for the archivist and the log.
+pub fn Realm.take_reels<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    if r.config.record is .None { return }
+    for i in 0..r.hosts.list.len() {
+        let .Some(reel) = std.mem.take(mut r.hosts.list[i].reel) else { continue }
+        r.post.reels.append_move(std.mem.take(mut reel.out))
+        for line in move std.mem.take(mut reel.log) { r.post.say(line) }
+        r.hosts.list[i].reel = .Some(reel)
+    }
+}
+
+/// How the archivist gets on with a recording.
+pub fn Realm.reeled<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, said: Reeled) {
+    let id = match said {
+        .Began { reel, .. } | .Wrote { reel, .. } | .Ended { reel } | .Failed { reel, .. } => reel,
+    }
+    // Episodes may have ended before the disk had their run.
+    match said {
+        .Began { dir, .. } => r.screens.catalogue.placed(unplaced(id), .Some(dir.clone())),
+        .Failed { .. } => r.screens.catalogue.placed(unplaced(id), .None),
+        _ => {},
+    }
+    for i in 0..r.hosts.list.len() {
+        let .Some(reel) = std.mem.take(mut r.hosts.list[i].reel) else { continue }
+        let is_it = reel.id == id
+        if is_it { reel.heard(said) }
+        r.hosts.list[i].reel = .Some(reel)
+        if !is_it { continue }
+        if said is .Failed { why, .. } { r.post.warn("the recording of `${r.hosts.list[i].name}` stopped: $why") }
+        return
+    }
+}

@@ -1,0 +1,285 @@
+/// The motion of an object broken into pieces of itself, a pure function of the time since it broke: nothing is
+/// simulated and nothing per piece is touched on the CPU from frame to frame. `shatter_pose` in
+/// `shatter_motion.wgsl` is this, term for term (a test holds the two together).
+///
+/// Until [[Launch]]`.hold` the pieces stay where they are in the whole. From the break each is thrown from its rest
+/// centroid: out from the impact (or along `push`, by its length), falling off with distance, turned and sped by a
+/// hash of the seed and its index, lifted a little, plus what the whole carried. It flies a ballistic arc until its
+/// centroid comes down to the floor (or the height it started at, if lower), bounces once, lands again and slides to
+/// rest, tumbling about a hashed axis. Over `fade` it sinks and dissolves.
+namespace ig.render
+
+/// Share of a piece's throw added straight up: a blow lifts what it breaks.
+priv const SHATTER_LIFT: f32 = 0.35
+/// How far a piece's way is turned at random from the blow's, as a share of it.
+priv const SHATTER_JITTER: f32 = 0.5
+/// How much faster or slower than the blow's speed a piece is thrown: half of this either way.
+priv const SPEED_SPREAD: f32 = 0.5
+/// Share of its speed into the floor a piece bounces back up with.
+priv const RESTITUTION: f32 = 0.3
+/// Coulomb friction at a touch, and sliding friction: the share of gravity a sliding piece slows by.
+priv const FRICTION: f32 = 0.45
+priv const SLIDE: f32 = 0.55
+/// A piece's centroid comes to rest this share of its size over the floor.
+pub const REST_HEIGHT: f32 = 0.7
+/// Radians a second a piece tumbles for each m/s it is thrown, at a size of a metre (smaller ones faster), the
+/// fastest, and the share of it kept through the bounce.
+priv const TUMBLE: f32 = 0.8
+priv const MAX_SPIN: f32 = 25.0
+priv const SPIN_KEPT: f32 = 0.5
+/// How far a piece sinks over its fade, in its sizes.
+priv const SINK: f32 = 1.6
+/// The least size a piece is taken to have, metres, and the least gravity, m/s² (it must come down).
+pub const LEAST_SIZE: f32 = 0.02
+priv const LEAST_GRAVITY: f32 = 0.1
+/// Bits of [[Launch]]`.seed` the motion reads: they go to the GPU as an exact float.
+priv const SEED_MASK: u32 = 0xff_ffff
+
+/// One shattered object as its instance data carries it to the vertex shader (`LaunchIn` in
+/// `static_mesh/shatter.wgsl`).
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+priv struct LaunchRow {
+    turn: ig.math.Vec4
+    /// Where it stands, and its scale.
+    place: ig.math.Vec4
+    /// The impact, and the blow's speed.
+    impact: ig.math.Vec4
+    /// The push, and its reach.
+    push: ig.math.Vec4
+    /// The velocity carried, and gravity.
+    carried: ig.math.Vec4
+    /// Its age, how long it holds whole, when its pieces start to fade, and how long they take.
+    timing: ig.math.Vec4
+    /// The floor, the seed, gloss, glow.
+    ground: ig.math.Vec4
+}
+
+/// Where a piece is: its centroid, how it has turned since it broke (a unit quaternion, world space, applied after
+/// the whole's own turn), and the share of it dissolved.
+@derive(Copy, Eq, Show)
+pub struct PiecePose {
+    at: ig.math.Vec3
+    turn: ig.math.Vec4 = ig.math.Vec4 { w: 1.0 }
+    dissolve: f32 = 0.0
+}
+
+/// What culling needs of a fragment mesh, mesh space: a sphere round it, the farthest any fragment's vertex lies from
+/// its centroid, and the largest fragment's size (the radius of a ball of its volume). As declared, of no mesh at all.
+@derive(Copy, Eq, Show)
+pub struct ShatterExtent {
+    centre: ig.math.Vec3 = ig.math.Vec3.ZERO
+    radius: f32 = 0.0
+    fragment_radius: f32 = 0.0
+    fragment_size: f32 = 0.0
+}
+
+/// The extent of a fractured mesh.
+pub fn ShatterExtent.of<V: ig.fracture.Attributes>(fractured: ig.fracture.Fractured<V>) -> ShatterExtent {
+    if fractured.vertices.is_empty() { return ShatterExtent {} }
+    let low = ig.math.Vec3.splat(std.f32.MAX)
+    let high = ig.math.Vec3.splat(-std.f32.MAX)
+    for v in fractured.vertices {
+        low = low.min(ig.fracture.Attributes.position(v))
+        high = high.max(ig.fracture.Attributes.position(v))
+    }
+    let out = ShatterExtent { centre: low.add(high).scale(0.5) }
+    for v in fractured.vertices { out.radius = out.radius.max(ig.fracture.Attributes.position(v).distance(out.centre)) }
+    for f in fractured.fragments {
+        out.fragment_radius = out.fragment_radius.max(f.radius)
+        out.fragment_size = out.fragment_size.max(size_of_volume(f.volume))
+    }
+    out
+}
+
+/// The radius of a ball of `volume`: what the motion takes a piece's size to be.
+pub fn size_of_volume(volume: f32) -> f32 { (volume.max(0.0) * (3.0 / (4.0 * std.f32.PI))).cbrt() }
+
+priv fn Launch.unit_turn(l: Launch) -> ig.math.Vec4 {
+    let n = l.turn.dot(l.turn).sqrt()
+    if n > 1e-12 { vec4(l.turn.x / n, l.turn.y / n, l.turn.z / n, l.turn.w / n) } else { ig.math.Vec4 { w: 1.0 } }
+}
+
+/// Seconds from the start it is gone: its pieces wholly dissolved.
+pub fn Launch.end(l: Launch) -> f32 { l.hold.max(0.0) + l.fade.x + l.fade.y.max(1e-3) }
+
+/// As the instance data carries it, `age` seconds after the start.
+pub fn Launch.row(l: Launch, age: f32) -> LaunchRow {
+    LaunchRow {
+        turn: l.unit_turn(), place: extended(l.at, l.scale), impact: extended(l.impact, l.speed.max(0.0))
+        push: extended(l.push, l.reach.max(1e-3)), carried: extended(l.carried, l.gravity.max(LEAST_GRAVITY))
+        timing: vec4(age, l.hold.max(0.0), l.fade.x, l.fade.y.max(1e-3))
+        ground: vec4(l.floor, (l.seed & SEED_MASK).to_f32(), l.gloss.clamp(0.0, 1.0), l.glow.max(0.0))
+    }
+}
+
+/// Where the piece `index` (its `centroid` and `size` in mesh space) is `age` seconds after the start: exactly what
+/// the vertex shader draws.
+pub fn Launch.pose(l: Launch, age: f32, centroid: ig.math.Vec3, size: f32, index: u32) -> PiecePose {
+    l.row(age).pose(centroid, size, index)
+}
+
+/// Where a point of the mesh (`position`) of the piece `index` is drawn `age` seconds after the start.
+pub fn Launch.point(
+    l: Launch, age: f32, position: ig.math.Vec3, centroid: ig.math.Vec3, size: f32, index: u32,
+) -> ig.math.Vec3 {
+    let turn = l.unit_turn()
+    // Held whole: where the whole puts it, so pieces meet without a crack.
+    if age <= l.hold.max(0.0) { return l.at.add(shatter_turned(turn, position.scale(l.scale))) }
+    let pose = l.pose(age, centroid, size, index)
+    pose.at.add(shatter_turned(pose.turn, shatter_turned(turn, position.sub(centroid).scale(l.scale))))
+}
+
+/// `v` turned by the unit quaternion `q`.
+@inline
+priv fn shatter_turned(q: ig.math.Vec4, v: ig.math.Vec3) -> ig.math.Vec3 {
+    let t = xyz(q).cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(xyz(q).cross(t))
+}
+
+/// `v` made unit, or `fallback` where it is next to nothing.
+priv fn shatter_unit_or(v: ig.math.Vec3, fallback: ig.math.Vec3) -> ig.math.Vec3 {
+    let n = v.length()
+    if n > 1e-6 { v.scale(1.0 / n) } else { fallback }
+}
+
+/// 0..1 from a hash's top 24 bits.
+@inline
+priv fn shatter_unit(h: u32) -> f32 { (h >> 8).to_f32() * (1.0 / 16_777_216.0) }
+
+/// Three numbers -1..1 from three hashes.
+priv fn signed3(a: u32, b: u32, c: u32) -> ig.math.Vec3 {
+    ig.math.vec3(shatter_unit(a) * 2.0 - 1.0, shatter_unit(b) * 2.0 - 1.0, shatter_unit(c) * 2.0 - 1.0)
+}
+
+priv fn LaunchRow.pose(l: LaunchRow, centroid: ig.math.Vec3, size: f32, index: u32) -> PiecePose {
+    let rest = xyz(l.place).add(shatter_turned(l.turn, centroid.scale(l.place.w)))
+    let t = l.timing.x - l.timing.y
+    if t <= 0.0 { return PiecePose { at: rest } }
+    let s = (size * l.place.w).max(LEAST_SIZE)
+    // The piece's own variation.
+    let h: [u32; 8] = [0; 8]
+    h[0] = pcg(l.ground.y.to_u32_sat() ^ pcg(index))
+    for i in 1..8 { h[i] = pcg(h[i - 1]) }
+    let axis = shatter_unit_or(signed3(h[4], h[5], h[6]), ig.math.Vec3.UP)
+    // Its throw.
+    let away = rest.sub(xyz(l.impact))
+    let d = away.length()
+    let out = if d > 1e-4 { away.scale(1.0 / d) } else { ig.math.Vec3.UP }
+    let share = xyz(l.push).length().min(1.0)
+    let along = shatter_unit_or(xyz(l.push), ig.math.Vec3.ZERO)
+    let way = shatter_unit_or(
+        out.scale(1.0 - share).add(along.scale(share)).add(signed3(h[0], h[1], h[2]).scale(SHATTER_JITTER))
+        ig.math.Vec3.UP
+    )
+    let q = d / l.push.w
+    let speed = l.impact.w / (1.0 + q * q) * (1.0 - SPEED_SPREAD * 0.5 + SPEED_SPREAD * shatter_unit(h[3]))
+    let v = xyz(l.carried).add(way.scale(speed)).add(.{ x: 0.0, y: SHATTER_LIFT * speed, z: 0.0 })
+    let spin = (TUMBLE * speed / s).min(MAX_SPIN) * (0.5 + shatter_unit(h[7]))
+    let (at, angle) = l.flown(rest, v, (l.ground.x + REST_HEIGHT * s).min(rest.y), spin, t)
+    let fade = ((t - l.timing.z) / l.timing.w).clamp(0.0, 1.0)
+    at.y -= fade * fade * SINK * s
+    let (sin, cos) = ig.math.sin_cos(angle * 0.5)
+    PiecePose { at, turn: vec4(axis.x * sin, axis.y * sin, axis.z * sin, cos), dissolve: fade }
+}
+
+/// Where a centroid thrown from `rest` at `v` is after `t` seconds, coming down at height `contact`, and how far it
+/// has turned at `spin` radians a second.
+priv fn LaunchRow.flown(
+    l: LaunchRow, rest: ig.math.Vec3, v: ig.math.Vec3, contact: f32, spin: f32, t: f32,
+) -> (ig.math.Vec3, f32) {
+    let g = l.carried.w
+    let t1 = (v.y + (v.y * v.y + 2.0 * g * (rest.y - contact)).max(0.0).sqrt()) / g
+    if t <= t1 {
+        return (.{ x: rest.x + v.x * t, y: rest.y + v.y * t - 0.5 * g * t * t, z: rest.z + v.z * t }, spin * t)
+    }
+    // The bounce: back up with a share of its speed into the floor, its speed along it cut by friction.
+    let x = rest.x + v.x * t1
+    let z = rest.z + v.z * t1
+    let into = (g * t1 - v.y).max(0.0)
+    let across = (v.x * v.x + v.z * v.z).sqrt()
+    let kept = if across > 1e-4 { (1.0 - FRICTION * (1.0 + RESTITUTION) * into / across).max(0.0) } else { 0.0 }
+    let vx = v.x * kept
+    let vz = v.z * kept
+    let up = RESTITUTION * into
+    let hop = 2.0 * up / g
+    let slower = spin * SPIN_KEPT
+    if t <= t1 + hop {
+        let u = t - t1
+        let at = ig.math.vec3(x + vx * u, contact + up * u - 0.5 * g * u * u, z + vz * u)
+        return (at, spin * t1 + slower * u)
+    }
+    // Down again, friction once more, then sliding to rest.
+    let across1 = across * kept
+    let kept1 = if across1 > 1e-4 { (1.0 - FRICTION * up / across1).max(0.0) } else { 0.0 }
+    let slide_speed = across1 * kept1
+    let slowing = SLIDE * g
+    let sliding = slide_speed / slowing
+    let u = (t - t1 - hop).min(sliding)
+    let gone = if across1 > 1e-4 { kept1 * (u - 0.5 * slowing * u * u / slide_speed.max(1e-6)) } else { 0.0 }
+    let turning = if sliding > 1e-6 { slower * (u - 0.5 * u * u / sliding) } else { 0.0 }
+    let at = ig.math.vec3(x + vx * hop + vx * gone, contact, z + vz * hop + vz * gone)
+    (at, spin * t1 + slower * hop + turning)
+}
+
+/// A sphere (centre, radius) round everywhere a vertex of its mesh can be drawn at its age: the whole's own before it
+/// breaks, then grown by the furthest any piece can have been thrown by then and no further than its slide can take
+/// it, from the highest a piece can climb down to the floor (less how far it sinks).
+pub fn Shattered.sphere(s: Shattered, extent: ShatterExtent) -> ig.math.Vec4 {
+    let l = s.launch
+    let centre = l.at.add(shatter_turned(l.unit_turn(), extent.centre.scale(l.scale)))
+    let radius = extent.radius * l.scale
+    let t = s.age - l.hold.max(0.0)
+    if t <= 0.0 { return extended(centre, radius) }
+    let piece = extent.fragment_radius * l.scale
+    let size = (extent.fragment_size * l.scale).max(LEAST_SIZE)
+    let g = l.gravity.max(LEAST_GRAVITY)
+    let throw = l.speed.max(0.0) * (1.0 + SPEED_SPREAD * 0.5) * (1.0 + SHATTER_LIFT)
+    let across = ig.math.hypot(l.carried.x, l.carried.z) + throw
+    let up = l.carried.y.max(0.0) + throw
+    // The furthest a centroid climbs, and comes down from to the floor (or to below where it started).
+    let climb = (up * t).min(up * up / (2.0 * g))
+    let lowest = (centre.y - radius).min(l.floor)
+    let drop = (centre.y + radius - lowest).max(0.0)
+    let landing = (up * up + 2.0 * g * drop).sqrt()
+    let flight = (up + landing) / g
+    let hop = 2.0 * RESTITUTION * landing / g
+    let furthest = across * (flight + hop) + across * across / (2.0 * SLIDE * g)
+    let side = radius + (across * t).min(furthest) + piece
+    let top = centre.y + radius + climb + piece
+    let bottom = lowest - piece - SINK * size
+    let half = (top - bottom) * 0.5
+    vec4(centre.x, (top + bottom) * 0.5, centre.z, (2.0 * side * side + half * half).sqrt())
+}
+
+// What the fracture clips ---------------------------------------------------------------------------
+
+impl ig.fracture.Attributes for MeshVertex {
+    @inline fn position(v: MeshVertex) -> ig.math.Vec3 { v.position }
+    fn lerp(a: MeshVertex, b: MeshVertex, t: f32) -> MeshVertex {
+        MeshVertex {
+            position: a.position.lerp(b.position, t), normal: a.normal.lerp(b.normal, t)
+            color: a.color.lerp(b.color, t), occlusion: a.occlusion + (b.occlusion - a.occlusion) * t
+            sway: a.sway + (b.sway - a.sway) * t
+            params: a.params.lerp(b.params, t)
+        }
+    }
+}
+
+/// Its frame on its face, its distances to the face's ends, its module, glow and ground interpolated; the face's
+/// height, its dressing, seed and baked light its own.
+impl ig.fracture.Attributes for BuiltVertex {
+    @inline fn position(v: BuiltVertex) -> ig.math.Vec3 { v.position }
+    fn lerp(a: BuiltVertex, b: BuiltVertex, t: f32) -> BuiltVertex {
+        let mixed = a
+        mixed.position = a.position.lerp(b.position, t)
+        mixed.normal = a.normal.lerp(b.normal, t)
+        mixed.color = a.color.lerp(b.color, t)
+        mixed.u = a.u + (b.u - a.u) * t
+        mixed.rise = a.rise + (b.rise - a.rise) * t
+        mixed.ends = a.ends.lerp(b.ends, t)
+        mixed.unit = a.unit + (b.unit - a.unit) * t
+        mixed.emissive = a.emissive + (b.emissive - a.emissive) * t
+        mixed.ground = a.ground + (b.ground - a.ground) * t
+        mixed
+    }
+}

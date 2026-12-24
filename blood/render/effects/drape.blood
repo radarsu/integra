@@ -1,0 +1,185 @@
+/// Shapes over the ground: the ground under them asked once and the shape built over it once, so a guide that stays
+/// where it is is drawn from it frame after frame, only its look written anew.
+///
+/// **A disc's grid is the world's.** Its corners lie on multiples of its cell in world space, not round its centre, so
+/// a disc that moves, grows or shrinks asks the ground at the points it asked the frame before, but for those it has
+/// just reached: a ground that remembers what it answered answers those from memory.
+namespace ig.render
+
+/// How far over the ground draped guides are built, metres (the vertex shader lifts them further, towards the camera).
+priv const DRAPE_LIFT: f32 = 0.02
+/// A draped cell whose corners differ in height by more than this spans a step (a platform's edge, a wall's foot): it
+/// is left out rather than hung down the step like a curtain. A wider cell may differ by as much as ground
+/// `DRAPE_SLOPE` steep (rise over run, about 50°) rises across it, or a big disc's coarser cells would break into
+/// pieces on a slope a small one lies on whole.
+priv const DRAPE_STEP: f32 = 0.35
+priv const DRAPE_SLOPE: f32 = 1.2
+/// How far inside a hollow disc's band its drape still reaches, in cells: its rim fades in over a pixel or so inside.
+priv const HOLLOW_MARGIN: f32 = 1.0
+/// The finest a disc is draped at, metres between its grid's corners; bigger discs at this doubled as often as keeps
+/// them within `DRAPE_CELLS` a side, smaller ones at it halved until they have at least `DRAPE_CELLS_LEAST`.
+priv const DRAPE_CELL: f32 = 0.17
+priv const DRAPE_CELLS: f32 = 48.0
+priv const DRAPE_CELLS_LEAST: f32 = 8.0
+/// A dome's columns round it, and rings up it, each one fewer than its points.
+priv const DOME_SEGMENTS: u32 = 72
+priv const DOME_RINGS: u32 = 14
+/// The narrowest a disc's rim is drawn, as a share of its radius (`disc` in `guides.wgsl` holds the same).
+priv const RIM_LEAST: f32 = 0.005
+
+/// The share of the radius round the centre that this ring leaves undrawn (0..1): none of a filled ring, all inside
+/// the rim of one without fill. What its [[Drape]] need not sample.
+pub fn Ring.hollow(r: Ring) -> f32 { if r.fill > 0.0 { 0.0 } else { (1.0 - r.rim.max(RIM_LEAST)).max(0.0) } }
+
+/// The size of the cells a disc of `radius` is draped on, metres: one of [[DRAPE_CELL]]'s powers of two, so discs of
+/// nearly the same size share a grid.
+priv fn drape_cell(radius: f32) -> f32 {
+    let width = 2.0 * radius.max(0.01)
+    let cell = DRAPE_CELL
+    while width / cell > DRAPE_CELLS { cell *= 2.0 }
+    while width / cell < DRAPE_CELLS_LEAST { cell *= 0.5 }
+    cell
+}
+
+/// Whether a draped cell whose corners lie at these heights, `span` metres across at its widest, spans a step.
+@inline
+priv fn stepped(a: f32, b: f32, c: f32, d: f32, span: f32) -> bool {
+    a.max(b).max(c).max(d) - a.min(b).min(c).min(d) > DRAPE_STEP.max(span * DRAPE_SLOPE)
+}
+
+/// A corner drawn: where it lies over the ground, and where in the disc (in radii from its centre).
+@derive(Copy)
+priv struct DrapeCorner { at: ig.math.Vec3, coord: ig.math.Vec2 }
+
+/// A disc lying on the ground, for [[GuideMesh.draped_disc]].
+pub struct Drape {
+    radius: f32 = 0.0
+    priv corners: Vec<DrapeCorner> = []
+    /// The cells drawn: triangles over `corners`.
+    priv indices: Vec<u32> = []
+    // What it is laid out in: which grid corners are wanted, the ground there, and the corner each became.
+    priv wanted: Vec<bool> = []
+    priv heights: Vec<Option<f32>> = []
+    priv made: Vec<u32> = []
+}
+
+/// The ground under a disc of `radius` round `centre` (its `x` and `z`): [[Drape.lay]].
+pub fn Drape.disc(centre: ig.math.Vec3, radius: f32, hollow: f32, ground: |f32, f32| -> Option<f32>) -> Drape {
+    let drape = Drape {}
+    drape.lay(centre, radius, hollow, ground)
+    drape
+}
+
+/// Lays it anew: all of the disc, or only the band outside `hollow` of its radius ([[Ring.hollow]]), so a thin ring
+/// asks the ground, and is built, along its rim alone. `ground` is the height at `(x, z)`, none where there is nothing
+/// to lie on.
+pub fn Drape.lay(
+    mut d: Drape, centre: ig.math.Vec3, radius: f32, hollow: f32, ground: |f32, f32| -> Option<f32>,
+) {
+    d.radius = radius
+    d.corners.clear()
+    d.indices.clear()
+    if radius <= 0.0 { return }
+    let cell = drape_cell(radius)
+    let left = ((centre.x - radius) / cell).floor().to_i32_sat()
+    let top = ((centre.z - radius) / cell).floor().to_i32_sat()
+    let across = std.num.max(((centre.x + radius) / cell).ceil().to_i32_sat() - left, 1).to_u64()
+    let down = std.num.max(((centre.z + radius) / cell).ceil().to_i32_sat() - top, 1).to_u64()
+    let side = across + 1
+    d.want(centre, radius, cell, hollow.clamp(0.0, 1.0) * radius - cell * HOLLOW_MARGIN, [left, top], across, down)
+    d.heights.clear()
+    d.made.clear()
+    for k in 0..d.wanted.len() {
+        // The corner's own place on the world's grid: the same point whatever disc asks.
+        let x = (left + (k % side).to_i32()).to_f32() * cell
+        let z = (top + (k / side).to_i32()).to_f32() * cell
+        d.heights.push(if d.wanted[k] { ground(x, z) } else { .None })
+        d.made.push(std.u32.MAX)
+    }
+    // The cells with ground under every corner and no step across them.
+    for j in 0..down {
+        for i in 0..across {
+            let round: [u64; 4] = [j * side + i, j * side + i + 1, (j + 1) * side + i + 1, (j + 1) * side + i]
+            if d.heights[round[0]] is .Some(h0) && d.heights[round[1]] is .Some(h1)
+                && d.heights[round[2]] is .Some(h2) && d.heights[round[3]] is .Some(h3) {
+                if stepped(h0, h1, h2, h3, cell * SQRT_2) { continue }
+                let heights: [f32; 4] = [h0, h1, h2, h3]
+                for k in 0..4 {
+                    if d.made[round[k]] != std.u32.MAX { continue }
+                    let x = (left + (round[k] % side).to_i32()).to_f32() * cell
+                    let z = (top + (round[k] / side).to_i32()).to_f32() * cell
+                    d.made[round[k]] = d.corners.len().to_u32()
+                    d.corners.push(.{
+                        at: .{ x, y: heights[k] + DRAPE_LIFT, z }
+                        coord: .{ x: (x - centre.x) / radius, y: (z - centre.z) / radius }
+                    })
+                }
+                for k in [0u64, 1, 2, 0, 2, 3] { d.indices.push(d.made[round[k]]) }
+            }
+        }
+    }
+}
+
+/// Marks every corner of the cells that reach into the band between `inner` and `radius` metres of the centre.
+priv fn Drape.want(
+    mut d: Drape, centre: ig.math.Vec3, radius: f32, cell: f32, inner: f32, origin: [i32; 2], across: u64, down: u64,
+) {
+    let side = across + 1
+    d.wanted.clear()
+    for _ in 0..side * (down + 1) { d.wanted.push(false) }
+    for j in 0..down {
+        let z0 = (origin[1] + j.to_i32()).to_f32() * cell - centre.z
+        let z1 = (origin[1] + j.to_i32() + 1).to_f32() * cell - centre.z
+        for i in 0..across {
+            let x0 = (origin[0] + i.to_i32()).to_f32() * cell - centre.x
+            let x1 = (origin[0] + i.to_i32() + 1).to_f32() * cell - centre.x
+            let near = ig.math.hypot(0.0f32.clamp(x0, x1), 0.0f32.clamp(z0, z1))
+            let far = ig.math.hypot(x0.abs().max(x1.abs()), z0.abs().max(z1.abs()))
+            if near > radius || far < inner { continue }
+            let at = j * side + i
+            d.wanted[at] = true
+            d.wanted[at + 1] = true
+            d.wanted[at + side] = true
+            d.wanted[at + side + 1] = true
+        }
+    }
+}
+
+/// A point of a dome: where it lies, its normal, and where in the ward (how far round, how far up).
+@derive(Copy)
+priv struct DomePoint { at: ig.math.Vec3, normal: ig.math.Vec3, coord: ig.math.Vec2 }
+
+/// A ward's dome standing on the ground, for [[GuideMesh.ward]]. Its points stand still as its threads turn, so the
+/// ground round its foot is asked once.
+pub struct Dome {
+    radius: f32
+    height: f32
+    /// Column by column from +z round towards +x, each from its foot to its crown.
+    priv points: Vec<DomePoint> = []
+}
+
+/// A dome `radius` round `centre` and `height` high over it: where `ground` round its foot lies lower than `centre`,
+/// its foot reaches down to it; where higher, the ground hides it.
+pub fn Dome.new(centre: ig.math.Vec3, radius: f32, height: f32, ground: |f32, f32| -> Option<f32>) -> Dome {
+    let dome = Dome { radius, height }
+    if radius <= 0.0 || height <= 0.0 { return dome }
+    for s in 0..DOME_SEGMENTS + 1 {
+        let u = s.to_f32() / DOME_SEGMENTS.to_f32()
+        let (sin, cos) = ig.math.sin_cos(u * std.f32.TAU)
+        let foot = ((ground(centre.x + radius * sin, centre.z + radius * cos) ?? centre.y) - centre.y).min(0.0)
+        for r in 0..DOME_RINGS + 1 {
+            let v = r.to_f32() / DOME_RINGS.to_f32()
+            let (rise, out) = ig.math.sin_cos(v * (std.f32.PI * 0.5))
+            let below = (1.0 - v) * (1.0 - v)
+            dome.points.push(.{
+                at: .{
+                    x: centre.x + radius * out * sin, y: centre.y + height * rise + foot * (below * (below * below))
+                    z: centre.z + radius * out * cos
+                }
+                normal: ig.math.vec3(out * sin / radius, rise / height, out * cos / radius).normalize_or_zero()
+                coord: .{ x: u, y: v }
+            })
+        }
+    }
+    dome
+}

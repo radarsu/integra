@@ -1,0 +1,152 @@
+/// Showing frames: a surface on a window or a canvas, and the texture it hands out each frame.
+namespace ig.gpu
+
+/// How asking for a frame's texture went.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Acquired {
+    /// Draw into it and present.
+    Ready
+    /// As `Ready`, but the window has changed: configure again when convenient.
+    Suboptimal
+    /// The window has changed: configure again, and skip this frame.
+    Outdated
+    /// None came in time, or the window is covered or hidden: skip this frame.
+    Timeout
+    /// The surface is gone: make it again.
+    Lost
+    /// The driver refused, and `Gpu.faults` says why.
+    Failed
+}
+
+/// What a surface has said and been told.
+priv struct Shown {
+    surface: Surface
+    usages: u32
+    transparent: bool
+    formats: Vec<TextureFormat>
+    texture: Option<Texture>
+    view: Option<TextureView>
+    acquired: Acquired
+}
+
+/// A source as five words: its kind, and two numbers of 64 bits. (A canvas is found by its name.)
+priv fn put_source(mut words: Vec<u32>, source: SurfaceSource) {
+    let (kind, a, b): (u32, u64, u64) = match source {
+        .Canvas { .. } => (0, 0, 0)
+        .Wayland { display, surface } => (1, display, surface)
+        .Xlib { display, window } => (2, display, window)
+        .Xcb { connection, window } => (3, connection, window.to_u64())
+        .Windows { instance, window } => (4, instance, window)
+        .Metal { layer } => (5, layer, 0)
+    }
+    words.push(kind)
+    put_u64(mut words, a)
+    put_u64(mut words, b)
+}
+
+pub fn Gpu.create_surface(mut gpu: Gpu, source: SurfaceSource) -> Surface needs { Driver } {
+    let id = take_slot(mut gpu, .Nothing)
+    put_op(mut gpu.words, .Surface, 9)
+    gpu.words.push(id)
+    put_source(mut gpu.words, source)
+    put_text(mut gpu.words, mut gpu.payload, if source is .Canvas { name } { name.clone() } else { "" })
+    let surface = Surface { id }
+    gpu.shown.push(Shown {
+        surface, usages: 0, transparent: false, formats: [], texture: .None, view: .None, acquired: .Failed
+    })
+    exchange(mut gpu, false)
+    surface
+}
+
+/// The formats a surface can have, its favourite first; empty if this device cannot show on it.
+pub fn Gpu.surface_formats(gpu: Gpu, surface: Surface) -> [TextureFormat] { gpu.shown[gpu.shown_at(surface)].formats }
+
+/// `TextureUsage` bits a surface's textures can have: whether it can be copied from, above all.
+pub fn Gpu.surface_usages(gpu: Gpu, surface: Surface) -> u32 { gpu.shown[gpu.shown_at(surface)].usages }
+
+/// Whether what is behind a surface can show through it (`AlphaMode.Premultiplied`). A canvas always can.
+pub fn Gpu.surface_transparent(gpu: Gpu, surface: Surface) -> bool {
+    gpu.info.backend is .WebGpu || gpu.info.backend is .WebGl || gpu.shown[gpu.shown_at(surface)].transparent
+}
+
+priv fn Gpu.shown_at(gpu: Gpu, surface: Surface) -> u64 {
+    for i in 0..gpu.shown.len() {
+        if gpu.shown[i].surface == surface { return i }
+    }
+    unknown_surface()
+}
+
+@cold
+priv fn unknown_surface() -> u64 requires false { 0 }
+
+/// Sets a surface's size and format: before the first frame, and whenever the window changes. What the surface cannot
+/// be (`surface_formats`, `surface_usages`, `surface_transparent`, `MaxTextureDimension2d`) is a fault, and it then
+/// gives no frame until it is configured again.
+pub fn Gpu.configure(mut gpu: Gpu, surface: Surface, desc: SurfaceDesc) {
+    let at = gpu.shown_at(surface)
+    let format = desc.view_format ?? desc.format
+    let info = TextureInfo {
+        width: desc.width, height: desc.height, layers: 1, mips: 1, samples: 1, dimension: .D2, format: desc.format
+        usage: desc.usage
+    }
+    let texture = gpu.shown[at].texture ?? Texture { id: take_slot(mut gpu, .Texture(info)) }
+    gpu.slots[(texture.id & PLACE_MASK).to_u64()].detail = .Texture(info)
+    let view = gpu.shown[at].view ?? TextureView { id: take_slot(mut gpu, .View(texture)) }
+    gpu.shown[at].texture = .Some(texture)
+    gpu.shown[at].view = .Some(view)
+    put_op(mut gpu.words, .Configure, 11)
+    for value in [
+        surface.id, desc.width, desc.height, desc.format.code(), desc.usage, code(desc.present), code(desc.alpha)
+        format.code(), texture.id, view.id
+    ] { gpu.words.push(value) }
+}
+
+/// Flushes, then asks a configured surface for the next frame's texture. When it is `.Ready` or
+/// `.Suboptimal`, `surface_view` names it until it is presented.
+pub fn Gpu.acquire(mut gpu: Gpu, surface: Surface) -> Acquired needs { Driver } {
+    let at = gpu.shown_at(surface)
+    gpu.shown[at].acquired = .Failed
+    put_op(mut gpu.words, .Acquire, 2)
+    gpu.words.push(surface.id)
+    exchange(mut gpu, false)
+    gpu.shown[at].acquired
+}
+
+/// The view of a surface's current texture. The handle stays the same from frame to frame.
+pub fn Gpu.surface_view(gpu: Gpu, surface: Surface) -> TextureView {
+    gpu.shown[gpu.shown_at(surface)].view ?? TextureView { id: 0 }
+}
+
+/// A surface's current texture, to copy from.
+pub fn Gpu.surface_texture(gpu: Gpu, surface: Surface) -> Texture {
+    gpu.shown[gpu.shown_at(surface)].texture ?? Texture { id: 0 }
+}
+
+/// Shows what was drawn, once everything submitted so far is done.
+pub fn Gpu.present(mut gpu: Gpu, surface: Surface) {
+    put_op(mut gpu.words, .Present, 2)
+    gpu.words.push(surface.id)
+}
+
+/// Lets go of a surface with its texture and view.
+pub fn Gpu.release_surface(mut gpu: Gpu, surface: Surface) {
+    let at = gpu.shown_at(surface)
+    if gpu.shown[at].view is .Some(view) { let _ = free_slot(mut gpu, view.id) }
+    if gpu.shown[at].texture is .Some(texture) { let _ = free_slot(mut gpu, texture.id) }
+    let _ = gpu.shown.try_remove(at)
+    gpu.release(surface)
+}
+
+priv fn accept_surface(mut gpu: Gpu, id: u32, usages: u32, body: [u8]) {
+    let at = gpu.shown_at(Surface { id })
+    gpu.shown[at].usages = usages & ~SURFACE_TRANSPARENT
+    gpu.shown[at].transparent = usages & SURFACE_TRANSPARENT != 0
+    for i in 0..body.len() / 4 {
+        if TextureFormat.from_code(word(body, i * 4).to_u32()) is .Some(format) { gpu.shown[at].formats.push(format) }
+    }
+}
+
+priv fn accept_acquired(mut gpu: Gpu, id: u32, acquired: Acquired) {
+    let at = gpu.shown_at(Surface { id })
+    gpu.shown[at].acquired = acquired
+}

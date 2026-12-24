@@ -1,0 +1,207 @@
+/// How finely volumes are marched, held to a budget: a fight with a dozen fireballs on screen costs what the
+/// budget does, not a dozen times one. Past the budget the light along the rays goes first, then the steps, the
+/// volume that matters least first. `ig.vfx` asks it before it plays an effect, the renderer when it draws.
+namespace ig.render
+
+/// Volumes drawn at once.
+pub const MAX_VOLUMES: u64 = 16
+/// The least share of its steps a volume is marched with.
+pub const LEAST_STEPS: f32 = 0.15
+/// Under this share a volume is better handed over to its effect's flipbooks (`VolumeDetail.marched`).
+pub const HAND_OVER: f32 = 0.35
+/// What a pixel's light along its ray costs a segment, in steps.
+pub const SEGMENT_STEPS: f32 = 4.0
+
+/// The steps a ray takes across a volume's whole width, and the steps each of them takes towards the sun.
+pub fn VolumeDetail.steps(d: VolumeDetail) -> (u32, u32) {
+    match d { .Off => (0, 0), .Lean => (32, 4), .Full => (56, 5) }
+}
+
+/// The segments of a ray through a volume the scene's light on it (the sun past the shadow maps and clouds, the
+/// local lights) is looked up along, at each one's ends and blended between: none at `Lean`, which takes it once
+/// at the volume's centre.
+pub fn VolumeDetail.segments(d: VolumeDetail) -> u32 { if d == .Full { 4 } else { 0 } }
+
+/// The most marching a frame does, in steps: the pixels its volumes' boxes cover in the target they are marched
+/// into (half the scene's resolution a side) times what each of them takes, its steps and (`Full`) its light
+/// looked up along the ray. Measured on an RTX 3080 Laptop GPU: `Lean` holds to about 2.2 ms at 1080p and 1440p.
+pub fn VolumeDetail.budget(d: VolumeDetail) -> f32 { match d { .Off => 0.0, .Lean => 8.0e6, .Full => 11.0e6 } }
+
+/// How one claim's volumes are marched: the segments their light is looked up along (0: once, at their centres)
+/// and the share of the steps each takes.
+@derive(Copy, Eq, Show)
+pub struct Marching { segments: u32 = 0, share: f32 = 0.0 }
+
+/// A plan being made, claim after claim.
+@derive(Copy)
+priv struct MarchPlan { steps: f32, segments: u32, left: f32, after: f32, shared: Option<f32> = .None }
+
+/// `whole`: the pixels of every claim that will be handed in.
+priv fn VolumeDetail.plan_of(d: VolumeDetail, whole: f32) -> MarchPlan {
+    MarchPlan { steps: std.num.max(d.steps().0, 1).to_f32(), segments: d.segments(), left: d.budget(), after: whole }
+}
+
+priv fn MarchPlan.next(mut plan: MarchPlan, pixels: f32) -> Marching {
+    if plan.shared is .Some(share) { return Marching { share } }
+    plan.after = (plan.after - pixels).max(0.0)
+    // What every claim after it must be left: the least of its steps.
+    let least = plan.after * plan.steps * LEAST_STEPS
+    let lit = plan.steps + plan.segments.to_f32() * SEGMENT_STEPS
+    if pixels * lit + least <= plan.left {
+        plan.left -= pixels * lit
+        return Marching { segments: plan.segments, share: 1.0 }
+    }
+    // (No claim is lit along the ray once one before it is not.)
+    plan.segments = 0
+    if pixels * plan.steps + least <= plan.left {
+        plan.left -= pixels * plan.steps
+        return Marching { share: 1.0 }
+    }
+    let share = (plan.left / ((pixels + plan.after).max(1.0) * plan.steps)).clamp(LEAST_STEPS, 1.0)
+    plan.shared = .Some(share)
+    Marching { share }
+}
+
+/// How volumes covering `pixels`, all of one claim, are marched.
+pub fn VolumeDetail.plan(d: VolumeDetail, pixels: f32) -> Marching {
+    let plan = d.plan_of(pixels)
+    plan.next(pixels)
+}
+
+/// How a frame's volumes are marched, held to the budget: `claims` the pixels each rank's volumes cover
+/// (`VfxVolume.rank`), first claim first. Within the budget, everything. Past it each claim in turn keeps its
+/// light along the ray, else its steps, while what it leaves lets every claim after it keep `LEAST_STEPS` of
+/// theirs; the first that cannot shares what is left with every claim after it in proportion.
+pub fn VolumeDetail.plan_ranks(d: VolumeDetail, claims: [f32], mut out: [Marching]) requires out.len() >= claims.len() {
+    let whole: f32 = 0.0
+    for pixels in claims { whole += pixels }
+    let plan = d.plan_of(whole)
+    for k in 0..claims.len() { out[k] = plan.next(claims[k]) }
+}
+
+/// Which of `claims` are marched, and which hand over to what stands in for them where volumes are not drawn: the
+/// first is always marched; each after it in turn is if, planned beside those marched before it, it would keep at
+/// least `HAND_OVER` of its steps; else those after it try what it leaves. Sixteen claims cost a few hundred
+/// multiplications: whoever plays effects asks every frame.
+pub fn VolumeDetail.marched(d: VolumeDetail, claims: [f32], mut marched: [bool])
+    requires marched.len() >= claims.len() {
+    let before: f32 = 0.0
+    for k in 0..claims.len() {
+        marched[k] = k == 0
+        if k > 0 {
+            let plan = d.plan_of(before + claims[k])
+            for i in 0..k { if marched[i] { let _ = plan.next(claims[i]) } }
+            marched[k] = plan.next(claims[k]).share >= HAND_OVER
+        }
+        if marched[k] { before += claims[k] }
+    }
+}
+
+// What a volume covers -------------------------------------------------------------------------------
+
+/// Its middle in the world, and how far anything of it reaches from there (w).
+pub fn VfxVolume.bounds(v: VfxVolume) -> ig.math.Vec4 {
+    let t = v.transform
+    extended(xyz(t.w), xyz(t.x).length() + xyz(t.y).length() + xyz(t.z).length())
+}
+
+
+/// Whether there is anything of it: every number in it finite, some smoke or fire, not eaten away, not flat.
+pub fn VfxVolume.drawable(v: VfxVolume) -> bool {
+    v.transform.is_finite() && v.albedo.is_finite() && v.drift.is_finite()
+        && (v.density + v.emissive + v.heat + v.time + v.billows + v.rounded + v.erosion + v.warp).is_finite()
+        && (v.swirl + v.edge + v.hollow + v.param + v.cooling + v.thinning + v.ragged + v.core).is_finite()
+        && (v.density > 0.0 || v.emissive > 0.0) && v.opacity > 0.0 && v.erosion < 1.0
+        // (Flat, it holds nothing; and its own space could not be found from the world.)
+        && v.transform.determinant3().abs() > 1e-12
+}
+
+/// What of a picture a volume covers.
+@derive(Copy, Eq, Show)
+pub struct Covered {
+    /// The share of the picture (1: all of it).
+    area: f32 = 0.0
+    /// Its bounds, -1..1 each way, y up.
+    low: ig.math.Vec2
+    high: ig.math.Vec2
+}
+
+/// A face of a volume's box as the picture has it, cut by the picture's planes: at most four corners and one more
+/// a plane.
+@derive(Copy)
+priv struct FacePolygon { points: [ig.math.Vec3; 12], len: u64 = 0 }
+
+/// What `v`'s box covers as `view` sees it: its far faces' projections, clipped to the picture, which is what is
+/// shaded.
+pub fn VfxVolume.covers(v: VfxVolume, view: ig.math.View) -> Covered {
+    let t = v.transform
+    // The eye in its own space: a face is a far one while the eye is on its inner side.
+    let eye = t.affine_inverse().point(view.eye)
+    let eyes: [f32; 3] = [eye.x, eye.y, eye.z]
+    let covered = Covered {
+        low: .{ x: std.f32.INFINITY, y: std.f32.INFINITY }, high: .{ x: -std.f32.INFINITY, y: -std.f32.INFINITY }
+    }
+    for axis in 0..3 {
+        for side in [-1.0f32, 1.0] {
+            if eyes[axis] * side >= 1.0 { continue }
+            let face = FacePolygon { points: [ig.math.Vec3.ZERO; 12] }
+            for k in 0..4 {
+                let a: f32 = if k == 1 || k == 2 { 1.0 } else { -1.0 }
+                let b: f32 = if k >= 2 { 1.0 } else { -1.0 }
+                let p: [f32; 3] = [0.0; 3]
+                p[axis] = side
+                p[(axis + 1) % 3] = a
+                p[(axis + 2) % 3] = b
+                // (x, y, w), in view while |x|, |y| <= w and w > 0.
+                let d = t.point(.{ x: p[0], y: p[1], z: p[2] }).sub(view.eye)
+                face.push(.{
+                    x: d.dot(view.right) / (view.half_tan * aspect_of(view)), y: d.dot(view.up) / view.half_tan
+                    z: d.dot(view.forward)
+                })
+            }
+            // Before the eye (a little, so nothing divides by nothing), and inside the picture's four edges.
+            face = face.cut(.{ x: 0.0, y: 0.0, z: 1.0 }, 1e-4)
+            face = face.cut(.{ x: 1.0, y: 0.0, z: 1.0 }, 0.0)
+            face = face.cut(.{ x: -1.0, y: 0.0, z: 1.0 }, 0.0)
+            face = face.cut(.{ x: 0.0, y: 1.0, z: 1.0 }, 0.0)
+            face = face.cut(.{ x: 0.0, y: -1.0, z: 1.0 }, 0.0)
+            let twice: f32 = 0.0
+            for i in 0..face.len {
+                let p = face.points[i]
+                let q = face.points[(i + 1) % face.len]
+                let x = p.x / p.z
+                let y = p.y / p.z
+                twice += x * (q.y / q.z) - q.x / q.z * y
+                covered.low = .{ x: covered.low.x.min(x), y: covered.low.y.min(y) }
+                covered.high = .{ x: covered.high.x.max(x), y: covered.high.y.max(y) }
+            }
+            // The picture is two by two in these coordinates.
+            covered.area += twice.abs() * 0.5 / 4.0
+        }
+    }
+    covered
+}
+
+priv fn FacePolygon.push(mut f: FacePolygon, p: ig.math.Vec3) { f.points[f.len] = p; f.len += 1 }
+
+/// What of it lies more than `by` inside `plane`.
+priv fn FacePolygon.cut(f: FacePolygon, plane: ig.math.Vec3, by: f32) -> FacePolygon {
+    let out = FacePolygon { points: f.points }
+    for i in 0..f.len {
+        let p = f.points[i]
+        let q = f.points[(i + 1) % f.len]
+        let dp = p.dot(plane) - by
+        let dq = q.dot(plane) - by
+        if dp >= 0.0 { out.push(p) }
+        if (dp >= 0.0) != (dq >= 0.0) { out.push(p.add(q.sub(p).scale(dp / (dp - dq)))) }
+    }
+    out
+}
+
+/// The screens' worth of pixels marched for it as `camera` sees it on a picture `aspect` wide for its height (0:
+/// out of view; 1: all of it, as when the eye is inside). What it costs is this times the steps it is marched with
+/// ([[VolumeDetail.steps]]); for callers holding their volumes to a budget without a GPU. Nothing for one that
+/// cannot be drawn.
+pub fn VfxVolume.screens(v: VfxVolume, camera: Camera, aspect: f32) -> f32 {
+    if v.drawable() { v.covers(camera.view(aspect)).area } else { 0.0 }
+}

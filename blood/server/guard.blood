@@ -1,0 +1,92 @@
+/// Limits every network thread shares: connections a household, seats, and one session an account.
+///
+/// A household is an IPv4 address, or all of what one subscriber is given of IPv6 (`ig.control.household`, as the
+/// control plane's throttle counts it): else whoever has a /64 would have as many connections as it has addresses.
+///
+/// What names an entry comes from strangers (an address, an account), so the tables are keyed by a secret of this
+/// process. Nothing is held across a wait, and nothing is done under the lock but a look and a count.
+namespace ig.server
+
+pub struct Guard { priv per_address: u64, priv seats: u64, priv counts: std.sync.Mutex<Counts> }
+
+priv struct Counts {
+    open: std.SecureMap<str, u64>
+    seated: u64 = 0
+    /// Who plays here, by their account's lowercase name.
+    playing: std.SecureMap<str, Tenant>
+    next: u64 = 1
+}
+
+/// The claim an account's session holds here, and the session.
+@derive(Copy)
+priv struct Tenant { claim: u64, session: u64 }
+
+pub fn Guard.new(seats: u64, per_address: u64) -> Guard needs { std.sys.Random } fails { std.sys.IoError } {
+    let counts = Counts { open: std.SecureMap.new()?, playing: std.SecureMap.new()? }
+    Guard { per_address, seats, counts: std.sync.Mutex.new(counts) }
+}
+
+pub fn Guard.release_all(move g: Guard) {
+    let Guard { counts, .. } = move g
+    let _ = counts.into_inner()
+}
+
+priv fn home_of(address: std.sys.IpAddr) -> str { ig.control.household(ig.cluster.Address { of: address }) }
+
+/// Counts a connection from `address`, unless its household has too many already.
+pub fn Guard.connect(g: Guard, address: std.sys.IpAddr) -> bool {
+    let (most, home) = (g.per_address, home_of(address))
+    g.counts.with { mut c =>
+        let open = c.open.get_cloned(home) ?? 0
+        if open < most { c.open.insert(home.clone(), open + 1) }
+        open < most
+    }
+}
+
+/// Whether the household of `address` may open one more connection now.
+pub fn Guard.has_room(g: Guard, address: std.sys.IpAddr) -> bool {
+    let (most, home) = (g.per_address, home_of(address))
+    g.counts.with({ mut c => (c.open.get_cloned(home) ?? 0) < most })
+}
+
+/// One of its connections is over.
+pub fn Guard.disconnect(g: Guard, address: std.sys.IpAddr) {
+    let home = home_of(address)
+    g.counts.with { mut c =>
+        let open = c.open.get_cloned(home) ?? 0
+        if open <= 1 { let _ = c.open.remove(home) } else { c.open.insert(home.clone(), open - 1) }
+    }
+}
+
+/// `account` plays as `session` now: the claim to release when that ends, and the older session of it, which is to be
+/// ended.
+pub fn Guard.claim(g: Guard, account: str, session: u64) -> (u64, Option<u64>) {
+    let key = std.text.ascii_lower_str(account)
+    g.counts.with { mut c =>
+        let claim = c.next
+        c.next += 1
+        let older = c.playing.get_cloned(key)
+        c.playing.insert(key.clone(), Tenant { claim, session })
+        (claim, match older { .Some(one) => .Some(one.session), .None => .None })
+    }
+}
+
+/// The session that held `claim` ended. A newer claim is never released by an older.
+pub fn Guard.release(g: Guard, account: str, claim: u64) {
+    let key = std.text.ascii_lower_str(account)
+    g.counts.with { mut c =>
+        if c.playing.get_cloned(key) is .Some(one) && one.claim == claim { let _ = c.playing.remove(key) }
+    }
+}
+
+/// Takes a seat, if one is free.
+pub fn Guard.sit(g: Guard) -> bool {
+    let seats = g.seats
+    g.counts.with { mut c =>
+        let is_free = c.seated < seats
+        if is_free { c.seated += 1 }
+        is_free
+    }
+}
+
+pub fn Guard.stand(g: Guard) { g.counts.with { mut c => c.seated -= 1 } }

@@ -196,9 +196,7 @@ impl Renderer {
             air.walk(&mut walk);
         }
         if let Some(gpu) = &self.indirect.gpu {
-            for texture in gpu.textures() {
-                walk.texture(GpuUse::Tables, texture);
-            }
+            gpu.walk(&mut walk);
         }
         if let Some(lens) = &self.lens {
             lens.walk(&mut walk);
@@ -304,5 +302,24 @@ mod tests {
         assert_eq!(uploaded, before.part(GpuUse::Meshes).buffer_bytes + added);
         renderer.remove_mesh(mesh);
         assert_eq!(renderer.gpu_memory(), before, "removed, the mesh holds nothing");
+    }
+
+    /// The probes' volume and the uniform that places it are both counted.
+    #[test]
+    fn the_probes_are_counted_whole() {
+        let Some(mut renderer) = renderer() else { return };
+        let before = renderer.gpu_memory();
+        let Some(probes) = renderer.indirect.gpu.take() else { return };
+        let after = renderer.gpu_memory();
+        let less = |use_| {
+            let (before, after) = (before.part(use_), after.part(use_));
+            (before.texture_bytes - after.texture_bytes, before.buffer_bytes - after.buffer_bytes)
+        };
+        let mut walk = Walk::new();
+        probes.walk(&mut walk);
+        let volume = walk.finish().part(GpuUse::Tables).texture_bytes;
+        assert!(volume > 0);
+        assert_eq!(less(GpuUse::Tables), (volume, 0));
+        assert_eq!(less(GpuUse::Frame), (0, 32), "the uniform that places it");
     }
 }

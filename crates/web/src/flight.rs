@@ -373,6 +373,16 @@ pub fn dump_stopped(why: &str) -> String {
     kept.unwrap_or_else(|| format!("{}\n", serde_json::json!({ "flight": 1 }))) + &last + "\n"
 }
 
+/// The longest request a browser finishes once its page is gone, in bytes: one longer that asks to
+/// (`keepalive`, in the Fetch standard) is refused at once.
+const MAX_OUTLIVING: usize = 64 << 10;
+
+/// Whether a browser takes `log` as a request that outlives its page: a longer one is sent as any
+/// other request.
+pub fn outlives_page(log: &str) -> bool {
+    log.len() <= MAX_OUTLIVING
+}
+
 /// The frames kept from frame number `from` on, as JSONL, header first: what a tool that reads
 /// the log as it grows takes each time (frames let go before it read them are not there).
 pub fn since(from: u64) -> String {
@@ -458,6 +468,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A stopped client's log asks to outlive its page only where the browser would take it: over
+    /// 64 KiB, asking is what keeps it from ever being sent.
+    #[test]
+    fn a_log_outlives_its_page_up_to_what_a_browser_takes() {
+        assert!(outlives_page("{}\n") && outlives_page(&" ".repeat(64 * 1024)));
+        assert!(!outlives_page(&" ".repeat(64 * 1024 + 1)));
     }
 
     #[test]

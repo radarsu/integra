@@ -1,0 +1,225 @@
+/// A model's cloth, baked: the particles a garment is simulated as, what they are held by and cannot
+/// pass, and how its render vertices follow.
+namespace ig.model
+
+/// The most particles one model's cloth may have.
+pub const MAX_PARTICLES: u64 = 4000
+/// The most colliders a model's cloth has: body capsules and gear.
+pub const MAX_COLLIDERS: u64 = 64
+/// The most body capsules derived for a model (the rest of [[MAX_COLLIDERS]] is for gear).
+pub const MAX_BODY_COLLIDERS: u64 = 32
+/// Colliders one particle can meet ([[Particle.colliders]]).
+pub const SLOTS: u64 = 8
+/// Of a particle's [[SLOTS]], the most body capsules (the rest are gear).
+pub const BODY_SLOTS: u64 = 4
+/// No collider in [[Particle.colliders]].
+pub const NO_COLLIDER: u8 = 255
+
+/// How a piece behaves.
+@derive(Copy, Eq, Show, Default)
+pub struct Params {
+    pub stiffness: f32 = 1.0
+    pub shear: f32 = 0.5
+    pub bend: f32 = 0.15
+    pub drag: f32 = 0.5
+    /// kg/m².
+    pub mass: f32 = 0.25
+    pub thickness: f32 = 0.004
+    pub reach: f32 = 0.6
+    pub damping: f32 = 1.5
+    pub gravity: f32 = 1.0
+}
+
+/// A model's cloth.
+@derive(Eq, Show, Default)
+pub struct Cloth {
+    /// The model's vertices from here on are cloth (one per [[Cloth.render]] entry).
+    pub first_vertex: u32 = 0
+    /// The model's indices from here on are cloth triangles.
+    pub first_index: u32 = 0
+    pub particles: Vec<Particle> = []
+    /// Solved in order (from the pins outwards).
+    pub constraints: Vec<Constraint> = []
+    /// The simulated surface (outer side, outward winding).
+    pub triangles: Vec<ig.math.Triangle> = []
+    /// Derived from the triangles and piece ranges when baked or decoded: [[Cloth.prepare_normals]].
+    panels: Vec<GridPanel> = []
+    pub pieces: Vec<PieceInfo> = []
+    pub colliders: Vec<Collider> = []
+    /// Per cloth vertex (from [[Cloth.first_vertex]]), the particle it shows.
+    pub render: Vec<RenderVertex> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct Particle {
+    /// Rest position, model space.
+    pub rest: ig.math.Vec3
+    /// Skinning (like the body under it): bones, weights (/255) and centre of rotation.
+    pub joints: [u8; 4]
+    pub weights: [u8; 4]
+    pub centre: ig.math.Vec3
+    /// 0 for pins.
+    pub inv_mass: f32
+    /// How far it may stray from its skinned position, metres.
+    pub reach: f32
+    /// Long-range attachment: the pin it hangs from (down its column) and how far along the cloth that
+    /// is at rest; it never gets further from that pin than this (itself for a pin).
+    pub anchor: u32
+    pub anchor_length: f32
+    /// A neighbour that, with the normal, frames its tangents: the direction to it is the particle's
+    /// local x (times `frame_sign`).
+    pub frame: u32
+    pub frame_sign: f32
+    pub piece: u16
+    /// The colliders it can meet (indices into [[Cloth.colliders]]): body capsules nearest first, then
+    /// gear nearest first; [[NO_COLLIDER]] past the last.
+    pub colliders: [u8; 8]
+    /// Bit `k`: at rest it is on the negative side (local −z) of the thin box in slot `k`.
+    pub sides: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct Constraint {
+    pub a: u32
+    pub b: u32
+    pub rest: f32
+    /// 0..1: share of the error corrected per substep.
+    pub stiffness: f32
+}
+
+@derive(Eq, Show)
+pub struct PieceInfo {
+    pub name: str
+    /// Its particles: `start..end`.
+    pub start: u32
+    pub end: u32
+    pub params: Params
+}
+
+/// A shape on a bone that cloth cannot pass, rigid with it (rest pose, model space).
+@derive(Copy, Eq, Show)
+pub struct Collider {
+    pub bone: u8
+    /// Gear: a recipe part flagged `collider` (else a capsule derived from the body).
+    pub gear: bool
+    pub shape: ColliderShape
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColliderShape {
+    /// A capsule from `a` to `b`, its radius going from `ra` to `rb` along it (a sphere when `a == b`).
+    Capsule { a: ig.math.Vec3, b: ig.math.Vec3, ra: f32, rb: f32 }
+    /// A box with rounded edges: its centre, its axes (`rotation` takes the box's own axes to model
+    /// space; its z is its thinnest side), the half extents of its core and the radius rounding it (its
+    /// outer half extents are `core + round`).
+    Box { c: ig.math.Vec3, rotation: Quat, core: ig.math.Vec3, round: f32 }
+    /// An ellipsoid: centre, axes (as for a box), radii.
+    Ellipsoid { c: ig.math.Vec3, rotation: Quat, r: ig.math.Vec3 }
+}
+
+/// A box at most a quarter as thick (z) as it is wide: cloth keeps to its side of it.
+pub fn ColliderShape.thin(s: ColliderShape) -> bool {
+    match s {
+        .Box { core, round, .. } => (core.z + round) * 4.0 <= core.x.min(core.y) + round
+        _ => false
+    }
+}
+
+/// Signed distance from its surface (negative inside), metres.
+pub fn ColliderShape.distance(s: ColliderShape, p: ig.math.Vec3) -> f32 {
+    match s {
+        .Capsule { a, b, ra, rb } => {
+            let (q, t) = ig.math.closest_on_segment(a, b, p)
+            p.sub(q).length() - (ra + (rb - ra) * t)
+        }
+        .Box { c, rotation, core, round } => {
+            let q = rotation.conjugate().rotate(p.sub(c)).abs().sub(core)
+            q.max(ig.math.Vec3.ZERO).length() + q.max_element().min(0.0) - round
+        }
+        .Ellipsoid { c, rotation, r } => {
+            let q = rotation.conjugate().rotate(p.sub(c))
+            let k0 = q.div(r).length()
+            let k1 = q.div(r.mul(r)).length()
+            if k1 < 1e-9 { -r.x.min(r.y).min(r.z) } else { k0 * (k0 - 1.0) / k1 }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderVertex {
+    pub particle: u32
+    /// The inner side (behind the particle by the piece's thickness, normal reversed).
+    pub inner: bool
+    /// The vertex's tangent in its particle's frame (x along the frame neighbour, z the normal).
+    pub tangent: ig.math.Vec3
+}
+
+@inline pub fn Cloth.is_empty(c: Cloth) -> bool { c.particles.is_empty() }
+
+/// Pinned particles.
+pub fn Cloth.pins(c: Cloth) -> u64 { [p.rest for p in c.particles if p.inv_mass == 0.0].len() }
+
+/// A piece whose triangles are the baker's regular grid: particles up to `end`, rows of `columns`,
+/// closed round or open, wound one way or the other.
+@derive(Copy, Eq, Show)
+priv struct GridPanel { end: u64, columns: u64, closed: bool, reversed: bool }
+
+/// Recognise the baker's regular panels once ([[ig.math.grid_vertex_normals]] sums their normals in the
+/// same order as the general pass, faster). None where any piece is another surface, or the cloth so
+/// small that a short triangle loop is cheaper: then [[Cloth.normals]] takes the general pass.
+pub fn Cloth.prepare_normals(mut c: Cloth) { c.panels = panels_of(c.particles.len(), c.pieces, c.triangles) ?? [] }
+
+priv fn panels_of(particles: u64, pieces: [PieceInfo], triangles: [ig.math.Triangle]) -> Option<Vec<GridPanel>> {
+    if particles < 48 { return .None }
+    let panels: Vec<GridPanel> = Vec.with_capacity(pieces.len())
+    let start = 0u64
+    let from = 0u64
+    for piece in pieces {
+        let end = piece.end.to_u64()
+        if start != piece.start.to_u64() || end <= start || end > particles || from >= triangles.len() { return .None }
+        let first = triangles[from]
+        let reversed = first.c.to_u64() == start + 1
+        let lower_right = (if reversed { first.b } else { first.c }).to_u64()
+        if lower_right < start + 1 { return .None }
+        let columns = lower_right - (start + 1)
+        let count = end - start
+        if first.a.to_u64() != start || columns < 2 || count / columns < 2 || count % columns != 0 { return .None }
+        let turn = from + 2 * (columns - 1)
+        let closed = turn < triangles.len()
+            && (if reversed { triangles[turn].c } else { triangles[turn].b }).to_u64() == start
+        let width = if closed { columns } else { columns - 1 }
+        let quads = width * (count / columns - 1)
+        if from + 2 * quads > triangles.len() { return .None }
+        for i in 0..quads {
+            let row = start + i / width * columns
+            let a = (row + i % width).to_u32()
+            let b = (row + (i % width + 1) % columns).to_u32()
+            let d = a + columns.to_u32()
+            let c = b + columns.to_u32()
+            let (one, two) = if reversed {
+                (ig.math.Triangle { a, b: c, c: b }, ig.math.Triangle { a, b: d, c })
+            } else {
+                (ig.math.Triangle { a, b, c }, ig.math.Triangle { a, b: c, c: d })
+            }
+            if triangles[from + 2 * i] != one || triangles[from + 2 * i + 1] != two { return .None }
+        }
+        panels.push(GridPanel { end, columns, closed, reversed })
+        start = end
+        from += 2 * quads
+    }
+    if start == particles && from == triangles.len() { .Some(panels) } else { .None }
+}
+
+/// The simulated surface's vertex normals with its particles at `positions`: the same bits as
+/// [[ig.math.vertex_normals]] over [[Cloth.triangles]].
+pub fn Cloth.normals(c: Cloth, positions: [ig.math.Vec3], mut out: [ig.math.Vec3]) {
+    if c.panels.is_empty() || c.panels[c.panels.len() - 1].end != positions.len() {
+        ig.math.vertex_normals(positions, c.triangles, mut out)
+        return
+    }
+    let start = 0u64
+    for p in c.panels {
+        ig.math.grid_vertex_normals(positions[start..p.end], mut out[start..p.end], p.columns, p.closed, p.reversed)
+        start = p.end
+    }
+}

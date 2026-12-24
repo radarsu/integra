@@ -1,0 +1,190 @@
+/// What keeps QUIC's packets from being read or forged (RFC 9001, section 5): the seal of a packet,
+/// the mask over its head, and where the keys of both come from.
+namespace ig.net
+
+/// The two suites spoken here, both of which hash with SHA-256. The first is preferred: its mask
+/// needs no AES, which there is only in software here.
+@derive(Copy, Eq, Show)
+priv enum QuicSuite { ChaCha, Aes }
+
+priv const QUIC_SUITES: [QuicSuite; 2] = [.ChaCha, .Aes]
+
+priv fn suite_code(suite: QuicSuite) -> u16 { match suite { .ChaCha => 0x1303, .Aes => 0x1301 } }
+
+/// The seal's length.
+priv const QUIC_TAG: u64 = 16
+/// How many packets one key may seal: AES-GCM's limit (RFC 9001, section 6.6), well short of it.
+priv const QUIC_KEY_PACKETS: u64 = 1u64 << 22
+
+/// How many packets may be tried on a suite's keys before one that was forged is likely to open
+/// (section 6.6).
+priv fn suite_wrong_most(suite: QuicSuite) -> u64 { match suite { .ChaCha => 1u64 << 36, .Aes => 1u64 << 52 } }
+
+/// What AES needs beside the key itself.
+priv struct QuicAes { seal: std.crypto.AesGcmKey, mask: AesBlockKey }
+
+/// The keys of one direction.
+priv struct QuicKey {
+    suite: QuicSuite
+    /// What these came from, and the next ones will.
+    secret: [u8; 32]
+    key: [u8; 32]
+    iv: [u8; 12]
+    mask: [u8; 32]
+    /// One, where the suite is AES's.
+    aes: Vec<QuicAes>
+}
+
+priv fn quic_expand(secret: [u8], label: str, mut out: [u8]) {
+    tls.hkdf_expand_label(.Sha256, secret, label, "", mut out)
+}
+
+/// What cannot be otherwise: sixteen bytes are a key, a packet is not too long to seal.
+priv fn quic_sure(is_so: bool) requires is_so {}
+
+priv fn quic_aes_of(key: [u8; 16], mask: AesBlockKey) -> Vec<QuicAes> {
+    let aes: Vec<QuicAes> = []
+    match (try std.crypto.AesGcmKey.new(key)) {
+        .Ok(seal) => aes.push(QuicAes { seal, mask }),
+        .Err(_) => quic_sure(false),
+    }
+    aes
+}
+
+priv fn quic_key(suite: QuicSuite, secret: [u8; 32]) -> QuicKey {
+    let k = QuicKey { suite, secret, key: [0; 32], iv: [0; 12], mask: [0; 32], aes: [] }
+    quic_expand(secret, "quic iv", mut k.iv)
+    match suite {
+        .ChaCha => { quic_expand(secret, "quic key", mut k.key); quic_expand(secret, "quic hp", mut k.mask) },
+        .Aes => {
+            let key: [u8; 16] = [0; 16]
+            let mask: [u8; 16] = [0; 16]
+            quic_expand(secret, "quic key", mut key)
+            quic_expand(secret, "quic hp", mut mask)
+            k.aes = quic_aes_of(key, aes_block_key(mask))
+        },
+    }
+    k
+}
+
+/// The keys after `k` (section 6.1). The mask stays.
+priv fn quic_next_key(k: QuicKey) -> QuicKey {
+    let next = QuicKey { suite: k.suite, secret: [0; 32], key: [0; 32], iv: [0; 12], mask: k.mask, aes: [] }
+    quic_expand(k.secret, "quic ku", mut next.secret)
+    quic_expand(next.secret, "quic iv", mut next.iv)
+    match k.suite {
+        .ChaCha => quic_expand(next.secret, "quic key", mut next.key),
+        .Aes => {
+            let key: [u8; 16] = [0; 16]
+            quic_expand(next.secret, "quic key", mut key)
+            next.aes = quic_aes_of(key, k.aes[0].mask)
+        },
+    }
+    next
+}
+
+/// Version 1's salt (section 5.2).
+priv const QUIC_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2C, 0xF7, 0xF5, 0x59, 0x34, 0xB3, 0x4D, 0x17, 0x9A, 0xE6, 0xA4, 0xC8, 0x0C, 0xAD, 0xCC, 0xBB, 0x7F,
+    0x0A,
+]
+
+/// The keys of the first packets, which anyone can make who saw `first`, the name a client gave the
+/// server before it knew the server's own: the client's, then the server's.
+priv fn quic_first_keys(first: QuicId) -> (QuicKey, QuicKey) {
+    let root: [u8; 32] = [0; 32]
+    tls.hkdf_extract(.Sha256, QUIC_SALT, first.bytes[0..first.length.to_u64()], mut root)
+    let client: [u8; 32] = [0; 32]
+    let server: [u8; 32] = [0; 32]
+    quic_expand(root, "client in", mut client)
+    quic_expand(root, "server in", mut server)
+    (quic_key(.Aes, client), quic_key(.Aes, server))
+}
+
+/// The mask that `sample`, sixteen sealed bytes, makes.
+priv fn quic_mask(k: QuicKey, sample: [u8]) -> [u8; 16] {
+    match k.suite {
+        .Aes => aes_block(k.aes[0].mask, sample),
+        .ChaCha => {
+            let nonce: [u8; 12] = [0; 12]
+            for i in 0..12u64 { nonce[i] = sample[4 + i] }
+            let block: [u8; 64] = [0; 64]
+            std.crypto.chacha20_block(k.mask, std.bytes.load_u32_le(sample, 0), nonce, mut block)
+            let mask: [u8; 16] = [0; 16]
+            for i in 0..16u64 { mask[i] = block[i] }
+            mask
+        },
+    }
+}
+
+/// The nonce of packet `number`.
+priv fn quic_nonce(k: QuicKey, number: u64) -> [u8; 12] {
+    let nonce = k.iv
+    for i in 0..8u64 { nonce[4 + i] = nonce[4 + i] ^ (number >> (56 - i * 8)).to_u8() }
+    nonce
+}
+
+/// Adds the packet `number` to `out`: `head`, whose last `width` bytes are the number, and `plain`,
+/// which is at least four bytes long with the number, sealed.
+priv fn quic_seal(k: QuicKey, mut out: std.bytes.Bytes, head: [u8], width: u64, number: u64, plain: [u8]) {
+    let start = out.len()
+    let number_at = start + head.len() - width
+    out.push_bytes(head)
+    let nonce = quic_nonce(k, number)
+    let is_sealed = match k.suite {
+        .Aes => (try k.aes[0].seal.seal(nonce, head, plain, mut out)) is .Ok(_),
+        .ChaCha => (try std.crypto.chacha20_poly1305_seal(k.key, nonce, head, plain, mut out)) is .Ok(_),
+    }
+    quic_sure(is_sealed)
+    let mask = quic_mask(k, out.view_range(number_at + 4, number_at + 20))
+    let first = out.view_of()[start]
+    out.set(start, first ^ (mask[0] & (if first & 0x80 != 0 { 0x0F } else { 0x1F })))
+    for i in 0..width { out.set(number_at + i, out.view_of()[number_at + i] ^ mask[1 + i]) }
+}
+
+/// Takes the mask off the head of a packet, into `plain_head` with the number it ends on, and tells
+/// the number as far as it is said, and in how many bytes. Fails when the packet is too short to be
+/// one.
+priv fn quic_unmask(k: QuicKey, data: [u8], start: u64, head: PacketHead, mut plain_head: std.bytes.Bytes) -> (u64, u64)
+    fails { QuicFault } {
+    if head.end - head.number_at < 4 + QUIC_TAG { fail QuicFault { code: PROTOCOL_VIOLATION } }
+    let mask = quic_mask(k, data[head.number_at + 4..head.number_at + 20])
+    let first = data[start] ^ (mask[0] & (if data[start] & 0x80 != 0 { 0x0F } else { 0x1F }))
+    let width = (first & 3).to_u64() + 1
+    plain_head.clear()
+    plain_head.push_byte(first)
+    plain_head.push_bytes(data[start + 1..head.number_at])
+    let number: u64 = 0
+    for i in 0..width {
+        let byte = data[head.number_at + i] ^ mask[1 + i]
+        plain_head.push_byte(byte)
+        number = (number << 8) | byte.to_u64()
+    }
+    (number, width)
+}
+
+/// Opens what `sealed` holds onto the end of `plain`. False when it was not sealed so.
+priv fn quic_open(k: QuicKey, number: u64, head: [u8], sealed: [u8], mut plain: std.bytes.Bytes) -> bool {
+    let nonce = quic_nonce(k, number)
+    match k.suite {
+        .Aes => (try k.aes[0].seal.open(nonce, head, sealed, mut plain)) is .Ok(_),
+        .ChaCha => (try std.crypto.chacha20_poly1305_open(k.key, nonce, head, sealed, mut plain)) is .Ok(_),
+    }
+}
+
+/// The whole number of which `said` are the lowest `width` bytes, where `next` is awaited (RFC
+/// 9000, appendix A.3).
+priv fn quic_whole_number(next: u64, said: u64, width: u64) -> u64 {
+    let window = 1u64 << (width * 8)
+    let half = window / 2
+    let near = (next - next % window) + said
+    if near + half <= next && near + window <= VARINT_MAX { near + window }
+    else if near > next + half && near >= window { near - window }
+    else { near }
+}
+
+/// In how many bytes `number` is said to someone who acknowledged those below `settled`.
+priv fn quic_number_width(number: u64, settled: u64) -> u64 {
+    let apart = (number - settled + 1) * 2
+    if apart <= 0x100 { 1 } else if apart <= 0x1_0000 { 2 } else if apart <= 0x100_0000 { 3 } else { 4 }
+}

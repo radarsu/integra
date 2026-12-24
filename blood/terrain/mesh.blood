@@ -1,0 +1,299 @@
+/// Triangle meshes of the land and its water, for drawing. Plain CPU data (positions, normals, linear RGB colours,
+/// occlusion, surface parameters, `u32` indices); whatever renders them uploads them as they are.
+///
+/// This is presentation: colours may use any math, and nothing here feeds the simulation. The geometry, though, is the
+/// heightfield's own: two triangles per cell along the same diagonal [[Heightfield.height_at]] uses.
+namespace ig.terrain
+
+@repr(C)
+@derive(Copy, Eq, Show, Default, std.Json)
+pub struct Vertex {
+    pub position: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub normal: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Linear RGB.
+    pub color: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Light from the sky reaching this point, 0..1: the land's own horizon, crowns above.
+    pub occlusion: f32 = 0.0
+    /// How far it sways in the wind (0: the land never does).
+    pub sway: f32 = 0.0
+    /// Ground: material weights as [[ground_params]] packs them. Water: the depth below the surface, 1 over its shore (a
+    /// point not the lake's own) else 0, and 0.
+    pub params: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mesh {
+    pub vertices: Vec<Vertex> = []
+    pub indices: Vec<u32> = []
+    /// Of the vertices ([[Mesh.bound]]): turned inside out (nothing) where there are none.
+    pub low: ig.math.Vec3 = NOTHING_LOW
+    pub high: ig.math.Vec3 = NOTHING_HIGH
+}
+
+priv const NOTHING_LOW: ig.math.Vec3 = ig.math.Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX }
+priv const NOTHING_HIGH: ig.math.Vec3 = ig.math.Vec3 { x: -std.f32.MAX, y: -std.f32.MAX, z: -std.f32.MAX }
+
+/// Measure the bounds of the vertices.
+pub fn Mesh.bound(mut m: Mesh) {
+    let low = NOTHING_LOW
+    let high = NOTHING_HIGH
+    for v in m.vertices {
+        low = low.min(v.position)
+        high = high.max(v.position)
+    }
+    m.low = low
+    m.high = high
+}
+
+/// Two triangles between four vertices, `(i, j)`, `(i+1, j)`, `(i, j+1)` and `(i+1, j+1)` of a grid: split along the first
+/// to the last, counter-clockwise seen from above.
+@inline
+priv fn push_square(mut indices: Vec<u32>, v00: u32, v10: u32, v01: u32, v11: u32) {
+    for v in [v00, v11, v10, v00, v01, v11] { indices.push(v) }
+}
+
+/// A square of cells of a frame: its first cell, and how many it is across and deep.
+@derive(Copy)
+priv struct Patch { i: u64, j: u64, across: u64, deep: u64 }
+
+/// How many square chunks of `chunk` cells a frame's cells come to, across and down.
+@inline
+priv fn chunks_across(frame: Frame, chunk: u64) -> (u64, u64) {
+    ((frame.nx - 1 + chunk - 1) / chunk, (frame.nz - 1 + chunk - 1) / chunk)
+}
+
+/// Chunk `index` of a frame's cells, row by row (the last ones may be smaller).
+priv fn chunk_patch(frame: Frame, chunk: u64, index: u64) -> Patch {
+    let (across, _) = chunks_across(frame, chunk)
+    let i = index % across * chunk
+    let j = index / across * chunk
+    Patch { i, j, across: std.num.min(chunk, frame.nx - 1 - i), deep: std.num.min(chunk, frame.nz - 1 - j) }
+}
+
+/// Two triangles for each cell of a patch of `across` by `deep`, its vertices lying row by row.
+priv fn squares(across: u64, deep: u64) -> Vec<u32> {
+    let row: Vec<u32> = Vec.with_capacity(across * 6)
+    let next = across.to_u32() + 1
+    for v in 0..across.to_u32() { push_square(mut row, v, v + 1, v + next, v + next + 1) }
+    let indices: Vec<u32> = Vec.with_capacity(row.len() * deep)
+    for _ in 0..deep {
+        indices.append_copy(row)
+        for i in 0..row.len() { row[i] = row[i].wrapping_add(next) }
+    }
+    indices
+}
+
+/// The mesh of a patch of cells: a vertex a sample (`vertex(i, j)`), two triangles a cell but for those whose middle
+/// `hole(x, z)` holds of (their vertices stay, unused).
+@inline
+priv fn patch_mesh(frame: Frame, p: Patch, vertex: (u64, u64) -> Vertex, hole: (f32, f32) -> bool) -> Mesh {
+    let mesh = Mesh {
+        vertices: Vec.with_capacity((p.across + 1) * (p.deep + 1)), indices: Vec.with_capacity(p.across * p.deep * 6),
+    }
+    for j in p.j..=p.j + p.deep { for i in p.i..=p.i + p.across { mesh.vertices.push(vertex(i, j)) } }
+    let row = p.across.to_u32() + 1
+    for j in 0..p.deep {
+        for i in 0..p.across {
+            let at = frame.position(p.i + i, p.j + j)
+            if hole(at.x + frame.cell * 0.5, at.y + frame.cell * 0.5) { continue }
+            let v = j.to_u32() * row + i.to_u32()
+            push_square(mut mesh.indices, v, v + 1, v + row, v + row + 1)
+        }
+    }
+    mesh.bound()
+    mesh
+}
+
+/// The ground's geometry alone, in square chunks of `chunk` cells (the last ones may be smaller): positions, normals
+/// (central differences, as [[Heightfield.normal]]), two triangles per cell along the diagonal [[Heightfield.height_at]]
+/// uses, and bounds. Colour, occlusion, sway and parameters are left zero; [[Land.ground_meshes]] fills them in.
+pub fn Heightfield.meshes(ground: Heightfield, chunk: u64) -> Vec<Mesh> {
+    let frame = ground.frame
+    let chunk = std.num.max(chunk, 1)
+    let normals = ground.normals()
+    let (across, deep) = chunks_across(frame, chunk)
+    // All but the last each way have the triangles of the first.
+    let first = chunk_patch(frame, chunk, 0)
+    let whole = squares(first.across, first.deep)
+    let xs: Vec<f32> = [frame.position(i, 0).x for i in 0..frame.nx]
+    Vec.from_fn(across * deep, { index =>
+        let p = chunk_patch(frame, chunk, index)
+        let vertices: Vec<Vertex> = Vec.with_capacity((p.across + 1) * (p.deep + 1))
+        for j in p.j..=p.j + p.deep {
+            let (from, to) = (ground.heights.index(p.i, j), ground.heights.index(p.i + p.across, j) + 1)
+            let (xs, heights, normals) = (xs[p.i..=p.i + p.across], ground.heights.data[from..to], normals.data[from..to])
+            let z = frame.position(0, j).y
+            for i in 0..xs.len() { vertices.push(Vertex { position: ig.math.vec3(xs[i], heights[i], z), normal: normals[i] }) }
+        }
+        let mesh = Mesh {
+            vertices, indices: if p.across == first.across && p.deep == first.deep { whole.clone() } else { squares(p.across, p.deep) },
+        }
+        mesh.bound()
+        mesh
+    })
+}
+
+/// [[Heightfield.normal]] at every sample.
+pub fn Heightfield.normals(ground: Heightfield) -> Grid<ig.math.Vec3> {
+    let (nx, nz) = (ground.frame.nx, ground.frame.nz)
+    let normals: Vec<ig.math.Vec3> = Vec.with_capacity(ground.heights.len())
+    for j in 0..nz {
+        let inner = j > 0 && j + 1 < nz && nx > 2
+        normals.push(ground.normal(0, j))
+        if inner {
+            let row = j * nx
+            let (here, above, below) = (ground.heights.data[row..row + nx], ground.heights.data[row - nx..row], ground.heights.data[row + nx..row + 2 * nx])
+            let span = 2.0 * ground.frame.cell
+            for i in 1..nx - 1 {
+                let (x, z) = ((here[i + 1] - here[i - 1]) / span, (below[i] - above[i]) / span)
+                normals.push(ig.math.vec3(-x, 1.0, -z).normalize_or_zero())
+            }
+        } else {
+            for i in 1..nx - 1 { normals.push(ground.normal(i, j)) }
+        }
+        if nx > 1 { normals.push(ground.normal(nx - 1, j)) }
+    }
+    Grid { nx, nz, data: normals }
+}
+
+/// What a biome's water is coloured, linear RGB.
+@derive(Copy, Eq, Show)
+pub struct WaterColors { pub shallow: ig.math.Vec3, pub deep: ig.math.Vec3 }
+
+/// The recipe's.
+pub fn Recipe.water_colors(r: Recipe) -> WaterColors {
+    WaterColors { shallow: color_or_missing(r.water.colors[0]), deep: color_or_missing(r.water.colors[1]) }
+}
+
+/// A `#rrggbb` as linear light, or magenta where it is none: a mistake shows.
+priv fn color_or_missing(text: str) -> ig.math.Vec3 { ig.math.hex_linear(text) ?? ig.math.MISSING }
+
+/// Water `depth` metres deep: the shallow colour turning to the deep one as the bed falls away; and how far it has turned.
+@inline
+pub fn WaterColors.at(c: WaterColors, depth: f32) -> (ig.math.Vec3, f32) {
+    let t = clamp01(depth / 7.0)
+    let turned = t * (2.0 - t)
+    (c.shallow.lerp(c.deep, turned), turned)
+}
+
+/// A vertex of a lake's surface at `position` (its level), over water `depth` metres deep. `wet`: whether the point is the
+/// lake's own (else one of the ring round it, over its shore). Every lake is drawn from these: the map's own
+/// ([[Land.water_meshes]]) and any poured into a hole later.
+pub fn water_vertex(position: ig.math.Vec3, depth: f32, wet: bool, colors: WaterColors) -> Vertex {
+    Vertex {
+        position, normal: ig.math.Vec3.UP, color: colors.at(depth).0, occlusion: 1.0,
+        params: ig.math.vec3(depth, if wet { 0.0 } else { 1.0 }, 0.0),
+    }
+}
+
+/// A cell of an endless grid as one word, ordered by `i`, then `k`.
+@inline priv fn cell_key(i: i32, k: i32) -> u64 { ((i.to_i64() + 0x8000_0000).to_u64() << 32) | (k.to_i64() + 0x8000_0000).to_u64() }
+@inline
+priv fn key_cell(key: u64) -> (i32, i32) {
+    (((key >> 32).to_i64() - 0x8000_0000).to_i32(), ((key & 0xffff_ffff).to_i64() - 0x8000_0000).to_i32())
+}
+
+/// A lake's surface over the cells of a square grid (`cell` metres, cell `(i, k)`'s middle at `((i + 0.5)·cell,
+/// (k + 0.5)·cell)`) at `level`: a square over every four cell middles one of which is `wet`, its corners `depth` deep (as
+/// [[Land.water_meshes]] draws the map's lakes over its samples, so the shore's ground rises through its edge; negative
+/// above the waterline).
+pub fn lake_surface(
+    wet: [(i32, i32)], is_wet: (i32, i32) -> bool, cell: f32, level: f32, depth: (i32, i32) -> f32, colors: WaterColors,
+) -> Mesh {
+    let mesh = Mesh {}
+    let squares: Vec<u64> = Vec.with_capacity(wet.len() * 4)
+    for (i, k) in wet { for (di, dk) in [(0i32, 0i32), (-1, 0), (0, -1), (-1, -1)] { squares.push(cell_key(i + di, k + dk)) } }
+    squares.sort_u64()
+    let vertex_of: std.Map<u64, u32> = std.Map.new()
+    for s in 0..squares.len() {
+        if s > 0 && squares[s] == squares[s - 1] { continue }
+        let (i, k) = key_cell(squares[s])
+        let corners = [(i, k), (i + 1, k), (i, k + 1), (i + 1, k + 1)]
+        if !(is_wet(i, k) || is_wet(i + 1, k) || is_wet(i, k + 1) || is_wet(i + 1, k + 1)) { continue }
+        let v: [u32; 4] = [0; 4]
+        for c in 0..4 {
+            let (a, b) = corners[c]
+            let key = cell_key(a, b)
+            if vertex_of.lookup(key) is .Some(known) {
+                v[c] = known
+                continue
+            }
+            v[c] = mesh.vertices.len().to_u32()
+            vertex_of.insert(key, v[c])
+            let at = ig.math.vec3((a.to_f32() + 0.5) * cell, level, (b.to_f32() + 0.5) * cell)
+            mesh.vertices.push(water_vertex(at, depth(a, b), is_wet(a, b), colors))
+        }
+        push_square(mut mesh.indices, v[0], v[1], v[2], v[3])
+    }
+    mesh.bound()
+    mesh
+}
+
+/// One flat mesh per lake at its level, covering every cell that touches its water (the ground hides the parts above the
+/// waterline), coloured by depth. Each vertex's `params.x` is the depth of water over the ground there (negative above the
+/// waterline), its `params.y` 1 where the sample is not the lake's own (the ring over its shore), else 0.
+pub fn Land.water_meshes(land: Land) -> Vec<Mesh> {
+    let frame = land.ground.frame
+    let colors = land.recipe.water_colors()
+    let lake = land.hydrology.lake
+    let meshes = Vec.from_fn(land.hydrology.lakes.len(), { _i => Mesh {} })
+    // Each lake's vertex over each sample it touches, by both.
+    let vertex_of: std.Map<u64, u32> = std.Map.new()
+    for j in 0..frame.nz - 1 {
+        for i in 0..frame.nx - 1 {
+            let k = lake.index(i, j)
+            let corners = [k, k + 1, k + frame.nx, k + frame.nx + 1]
+            // Every lake touching the cell, from the first.
+            let done: u16 = 0
+            loop {
+                let id = std.u16.MAX
+                for c in corners { if lake.data[c] > done { id = std.num.min(id, lake.data[c]) } }
+                if id == std.u16.MAX { break }
+                done = id
+                let index = id.to_u64() - 1
+                let level = land.hydrology.lakes[index].level
+                let v: [u32; 4] = [0; 4]
+                for c in 0..4 {
+                    let sample = corners[c]
+                    let key = (index << 32) | sample
+                    if vertex_of.lookup(key) is .Some(known) {
+                        v[c] = known
+                        continue
+                    }
+                    v[c] = meshes[index].vertices.len().to_u32()
+                    vertex_of.insert(key, v[c])
+                    let p = frame.position(i + c % 2, j + c / 2)
+                    let depth = level - land.ground.heights.data[sample]
+                    meshes[index].vertices.push(
+                        water_vertex(ig.math.vec3(p.x, level, p.y), depth, lake.data[sample] == id, colors),
+                    )
+                }
+                push_square(mut meshes[index].indices, v[0], v[1], v[2], v[3])
+            }
+        }
+    }
+    for m in mut meshes { m.bound() }
+    meshes
+}
+
+/// Mesh space (base at the origin, Y up) → world: the columns of a 4×4 matrix.
+@repr(C)
+@derive(Copy, Eq, Show, std.Json)
+pub struct Transform { pub x: ig.math.Vec4, pub y: ig.math.Vec4, pub z: ig.math.Vec4, pub at: ig.math.Vec4 }
+
+/// The mesh's axes along `x`, `y` and `z`, `scale` long, its base at `at`.
+@inline
+pub fn Transform.of(x: ig.math.Vec3, y: ig.math.Vec3, z: ig.math.Vec3, scale: f32, at: ig.math.Vec3) -> Transform {
+    Transform {
+        x: ig.math.Vec4 { x: x.x * scale, y: x.y * scale, z: x.z * scale, w: 0.0 },
+        y: ig.math.Vec4 { x: y.x * scale, y: y.y * scale, z: y.z * scale, w: 0.0 },
+        z: ig.math.Vec4 { x: z.x * scale, y: z.y * scale, z: z.z * scale, w: 0.0 },
+        at: ig.math.Vec4 { x: at.x, y: at.y, z: at.z, w: 1.0 },
+    }
+}
+
+/// Where a prop's mesh goes: turned by `yaw` about +Y, scaled by `scale`, then moved to the prop's base.
+pub fn Prop.transform(p: Prop) -> Transform {
+    let (sin, cos) = ig.math.sin_cos(p.yaw)
+    Transform.of(ig.math.vec3(cos, 0.0, -sin), ig.math.Vec3.UP, ig.math.vec3(sin, 0.0, cos), p.scale, ig.math.vec3(p.x, p.y, p.z))
+}

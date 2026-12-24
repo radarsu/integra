@@ -1,0 +1,216 @@
+/// What must hold still while the camera moves by less than a pixel, and what flicker is measured by
+/// (`steadiness.blood`). `gpu-run --cpu -- blood test render/whole/steady_tests.blood --timeout 240`.
+namespace ig.render
+
+/// The flicker of one pixel whose light goes through `lights`.
+priv fn flicker_of(lights: [u8]) -> u8 {
+    let s = Steadiness.new(1, [lights[0]; 4])
+    for light in lights[1..] { s.add([light; 4]) }
+    s.measure(1).map[0]
+}
+
+test "an edge and a line passing are steady, and what turns again is not" {
+    let edge: [u8; 6] = [40, 40, 90, 140, 200, 200]
+    let line: [u8; 6] = [200, 150, 60, 60, 120, 200]
+    let rounding: [u8; 6] = [100, 102, 99, 103, 100, 102]
+    let turns: [u8; 6] = [200, 60, 200, 60, 200, 60]
+    let once_more: [u8; 4] = [100, 130, 100, 130]
+    assert flicker_of(edge) == 0 && flicker_of(line) == 0 && flicker_of(rounding) == 0
+    // Two faces taking turns; one turn too many.
+    assert flicker_of(turns) == 255 && flicker_of(once_more) == 30
+}
+
+test "a sweep turns by a pixel" {
+    let camera = Camera {
+        eye: ig.math.Vec3.ZERO, target: ig.math.vec3(0.0, 0.0, -10.0), fov_y: 1.0, near: 0.1, far: 100.0
+    }
+    let views = sweep(camera, 500, 8)
+    assert views.len() == 9 && views[0] == camera
+    let pixel = 2.0 * (0.5f32).tan() * 10.0 / 500.0
+    assert (views[8].target.x - pixel).abs() < 1e-5 && (views[8].target.y + 0.5 * pixel).abs() < 1e-5
+    assert views[8].eye == camera.eye
+}
+
+test "the worst tiles are named worst first, with the share of them that flickers" {
+    // Two tiles across and two down, the right ones 8 pixels wide and the lower ones 4 tall.
+    let (width, height) = (40u64, 36u64)
+    let dark: Vec<u8> = Vec.filled(width * height * 4, 40u8)
+    let lit = dark.clone()
+    for (x, y) in [(35u64, 3u64), (36, 3), (3, 33), (4, 33), (5, 33), (39, 35)] {
+        for c in 0..4 { lit[(y * width + x) * 4 + c] = 200 }
+    }
+    let s = Steadiness.new(40, dark)
+    for _ in 0..2 {
+        s.add(lit)
+        s.add(dark)
+    }
+    let m = s.measure(3)
+    assert m.map.len() == width * height && m.map[3 * width + 35] == 255 && m.map[0] == 0
+    assert (m.share - 6.0 / 1440.0).abs() < 1e-9
+    // One of 32, three of 128, two of 256.
+    assert m.worst == [([32u32, 32u32], 1.0f64 / 32.0), ([0, 32], 3.0 / 128.0), ([32, 0], 2.0 / 256.0)]
+    assert s.measure(1).worst.len() == 1 && s.measure(0).worst.is_empty()
+}
+
+/// The pictures' side.
+priv const STEADY_SIDE: u32 = 320
+
+/// Pieces a module long: 0.3 m, a dozen pixels and more in these pictures.
+priv const PIECE_UNIT: f32 = 0.3
+
+/// How long a piece is, in modules, wherever a pattern fits whole pieces to its face: boards, flags, lifts and culms
+/// (1), coursed stone (0.55), mud brick (0.42), a lattice's cells (1.35), kerbs (1.6).
+priv const FITTED_PIECES: [f32; 5] = [1.0, 0.55, 0.42, 1.35, 1.6]
+
+/// Boxes, and a building's mesh.
+priv struct Faces { boxes: Vec<Instance> = [], vertices: Vec<BuiltVertex> = [], indices: Vec<u32> = [] }
+
+/// A face of a building: its corner at the foot, the way along it and the way up it.
+priv fn Faces.face(
+    mut f: Faces, built: Built, foot: ig.math.Vec3, along: ig.math.Vec3, up: ig.math.Vec3, wide: f32, tall: f32
+    worn: bool,
+) {
+    let base = f.vertices.len().to_u32()
+    let normal = along.cross(up).normalize_or(ig.math.Vec3.UP)
+    let height = if worn { tall } else { SMOOTH_EDGE }
+    for (across, rise) in [(0.0f32, 0.0f32), (wide, 0.0), (wide, tall), (0.0, tall)] {
+        let ends = if worn { ig.math.Vec2 { x: across, y: wide - across } } else {
+            ig.math.Vec2 { x: SMOOTH_EDGE, y: SMOOTH_EDGE }
+        }
+        let at = foot.add(along.scale(across)).add(up.scale(rise))
+        let place = OnFace { u: foot.x + across, rise, height, ends }
+        f.vertices.push(built.vertex(at, normal, ig.math.vec3(0.5, 0.45, 0.4), place))
+    }
+    for i in QUAD_INDICES { f.indices.push(base + i) }
+}
+
+/// About `size` metres: a whole number of pieces and `over` of one more. At a half, one piece more or one fewer fit it
+/// alike.
+priv fn fitting(size: f32, piece: f32, over: f32, frame: f32) -> f32 { ((size / piece).round() + over) * piece + frame }
+
+/// A row of faces dressed in `pattern`, each about 2 m by 0.6 m, `over` of a piece more than a whole number of them (of
+/// each length in [[FITTED_PIECES]]) both ways: standing on the line z = 0 and lying before it, as boxes and as a
+/// building's mesh.
+priv fn faces_of(pattern: ig.surface.Pattern, over: f32) -> Faces {
+    let built = Built { pattern, unit: PIECE_UNIT, roughness: 0.8, along_level: true, seed: 0, ground: -10.0 }
+    // A lattice's cells are fitted inside its frame.
+    let frame: f32 = if pattern == .Lattice { 0.6 * PIECE_UNIT } else { 0.0 }
+    let f = Faces {}
+    for k in 0..FITTED_PIECES.len() {
+        let piece = FITTED_PIECES[k] * PIECE_UNIT
+        let tall = fitting(2.0, piece, over, frame)
+        let wide = fitting(0.6, piece, over, frame).min(0.75)
+        let x = (k.to_f32() - 2.0) * 1.6
+        for (center, half) in [
+            (ig.math.vec3(x - 0.4, tall * 0.5, -0.1), ig.math.vec3(wide * 0.5, tall * 0.5, 0.1))
+            (ig.math.vec3(x - 0.4, -0.1, 2.6 - tall * 0.5), ig.math.vec3(wide * 0.5, 0.1, tall * 0.5))
+        ] {
+            let plain = Instance.new(center, half, ig.math.vec3(0.5, 0.45, 0.4))
+            f.boxes.push(Instance { pattern, scale: PIECE_UNIT, ..plain })
+        }
+        let left = x + 0.4 - wide * 0.5
+        f.face(built, ig.math.vec3(left, 0.0, 0.0), ig.math.Vec3.X, ig.math.Vec3.UP, wide, tall, true)
+        f.face(built, ig.math.vec3(left, 0.0, 2.6), ig.math.Vec3.X, ig.math.Vec3.Z.neg(), wide, tall, true)
+    }
+    f
+}
+
+priv fn steady_renderer() -> Renderer
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    small_with(STEADY_SIDE, Settings { msaa: true, ..all_off(small_settings()) })?
+}
+
+/// How much of the picture turns back and forth while `camera` sweeps one pixel over `faces`.
+priv fn Renderer.flickering(mut r: Renderer, camera: Camera, faces: Faces) -> f64
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    let mesh = r.meshes.statics.upload_built(mut r.core, faces.vertices, faces.indices)
+    let shown = facing(faces.boxes.clone())
+    shown.instances = [MeshInstance { gloss: 0.3 }]
+    shown.meshes = [.Transient { mesh, first: 0, count: 1 }]
+    let views = sweep(camera, STEADY_SIDE, 6)
+    shown.camera = views[0]
+    let seen = Steadiness.new(STEADY_SIDE, r.pictured(shown)?)
+    for view in views[1..] {
+        shown.camera = view
+        seen.add(r.pictured(shown)?)
+    }
+    r.meshes.statics.remove(mut r.core, mesh)
+    seen.measure(1).share
+}
+
+/// Of every fourth dressed pattern, no more of the picture flickers where one piece more or fewer fits its faces alike
+/// than where the count is plain.
+///
+/// A layout is one layout all over its face, whatever the face's size: where a whole number of boards or courses and
+/// one more fit it alike (6 m of 0.16 m boards: 37.5), every pixel counts them alike. A size a rounding error off from
+/// pixel to pixel (rebuilt from interpolated values) draws both layouts through each other, a speckle that boils as
+/// the camera moves.
+priv fn ties_hold(share: u64)
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs, std.r#test.Asserts }
+    fails { ig.gpu.Refused, RenderFault } {
+    let r = steady_renderer()?
+    let camera = Camera {
+        eye: ig.math.vec3(0.7, 2.6, 8.0), target: ig.math.vec3(0.0, 0.6, 0.6), fov_y: 0.95, near: 0.1, far: 50.0
+    }
+    let boiling: Vec<str> = []
+    let looked: u64 = 0
+    for n in 0..=std.arena.Ordinal.index(ig.surface.Pattern.Glass) {
+        let pattern: ig.surface.Pattern = std.arena.Ordinal.of(n)
+        if n % 4 != share || !pattern.dressed() { continue }
+        let tie = r.flickering(camera, faces_of(pattern, 0.5))?
+        let plain = r.flickering(camera, faces_of(pattern, 0.25))?
+        if tie > plain * 2.0 + 0.0003 { boiling.push("${pattern.name()} $tie against $plain") }
+        looked += 1
+    }
+    assert looked >= 5
+    std.r#test.assert_eq_str("drawn with two layouts at once", std.text.join(boiling, "; "), "")
+    close_small(move r)
+}
+
+test "a face two counts fit alike holds still, share 1" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { ties_hold(0)? }
+}
+
+test "a face two counts fit alike holds still, share 2" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { ties_hold(1)? }
+}
+
+test "a face two counts fit alike holds still, share 3" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { ties_hold(2)? }
+}
+
+test "a face two counts fit alike holds still, share 4" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { ties_hold(3)? }
+}
+
+/// A wall of laths 34 mm across (under two pixels) laid edge to edge in one plane, a little askew, so along each the
+/// pixels' middles fall now on one half of it and now on the other. `worn`: each knows where it ends, so its arrises
+/// are worn; else the wall is one even face.
+priv fn laths(worn: bool) -> Faces {
+    let (wide, tall, askew) = (0.034f32, 2.0f32, 0.12f32)
+    let built = Built { pattern: .Plain, unit: PIECE_UNIT, roughness: 0.8, seed: 0, ground: -10.0 }
+    let f = Faces {}
+    for k: i32 in -60..60 {
+        let foot = ig.math.vec3(k.to_f32() * wide, 0.0, 0.0)
+        f.face(built, foot, ig.math.Vec3.X, ig.math.vec3(askew / tall, 1.0, 0.0), wide, tall, worn)
+    }
+    f
+}
+
+/// A face narrower than the pixels it is seen in is one shade, whichever half of it their middles fall on: its arrises
+/// lean both ways within a pixel, and by the nearer one alone it would come out lit or dark at random and boil as the
+/// camera moves.
+test "a face narrower than a pixel holds still" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = steady_renderer()?
+        let camera = Camera {
+            eye: ig.math.vec3(0.7, 1.4, 8.0), target: ig.math.vec3(0.0, 1.0, 0.0), fov_y: 0.95, near: 0.1, far: 50.0
+        }
+        let plain = r.flickering(camera, laths(false))?
+        let worn = r.flickering(camera, laths(true))?
+        if worn > plain * 1.5 + 0.0003 {
+            std.r#test.assert_eq_str("laths flicker, worn and even", "$worn $plain", "alike")
+        }
+        close_small(move r)
+    }
+}

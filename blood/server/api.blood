@@ -1,0 +1,292 @@
+/// A small JSON API over the live worlds, for agents, tools and operators.
+///
+/// - `GET /api/status`: this node (its number and region in the fleet, once registered) and every partition it hosts
+///   (tick, hash, connected sessions, the game's summary, recording, last save, whether it was hosted on demand or
+///   founded by a player, its lease's epoch).
+/// - `GET /api/fleet`: the whole fleet as the control plane sees it (every node, its load, every partition and where it
+///   is hosted under which epoch, how many are in it, the region its people play from when that is not its own, and where
+///   it is moving).
+/// - `POST /api/fleet/move` with `{"partition", "region"}`: move a place to that region (the control plane's `Move`: its
+///   holder saves it and lets it go, then a node there loads it; anyone in it is signed out to sign in again).
+///   `{"ok":true}`, or `{"error","ok":false}` with 400.
+/// - `GET /api/world?partition=<name>&components=game.Player,game.Body&entities=12,13`: one partition's world as the
+///   kernel's JSON shows it (the first hosted, if none is named).
+/// - `GET /api/tools`: the operator tools (`{"tools":[...]}`: the server's own, then the game's), each with its parameters
+///   as JSON Schema and an example.
+/// - `POST /api/op` with `{"tool","args"?,"as"?: <account>,"actor"?,"partition"?}`: use one, for the player `as` signs in
+///   as (wherever they play), or an `actor` of `partition` (the first hosted if none), or nobody. Answered once the tick
+///   it went into has run: `{"ok":true,"partition","result","tick"}`, or `{"error","ok":false}` with 400 (not a use the
+///   catalog allows), 404 (no such partition or player) or 422 (the game refused it). The server's [[RESET_TOOL]] starts
+///   the whole fleet over: the control plane does it, as the `--seed-admin` account, else `operator`.
+///
+/// These show (and change) the whole world, hidden information included, so they are for operators only: with
+/// `--admin-token` set, a request must carry `Authorization: Bearer <token>`; without one, only requests from this
+/// machine are answered ([[Api.refuses]]).
+///
+/// `GET /partitions` is public: what anyone may know before signing in, for a place picker, as the control plane lists it.
+/// What players' pages send is `uploads.blood` and `page_events.blood`, signing in ahead of the game `session.blood`.
+///
+/// Each answer is made on the thread its request came to, which waits for the simulation or the control plane. What is
+/// wrong with a request itself (no JSON, a field missing, too long) is said before who may ask is looked at, as the
+/// tools that read these have always been answered.
+namespace ig.server
+
+/// What the API needs of the system.
+pub bundle ApiHost = { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+
+/// What a server's API knows.
+pub struct Api {
+    pub proxies: Proxies
+    /// What an operator's request must carry; none: only this machine's requests are an operator's.
+    pub admin_token: Option<str>
+    /// Whose name a reset asked for here goes by.
+    pub seed_admin: Option<str>
+    /// Whether this server hosts partitions: a control server answers only for the fleet.
+    pub hosts: bool
+    /// The operator tools, as JSON ([[catalog]]).
+    pub tools: str
+    /// Where what players' pages send is kept, one directory a kind: with this session's recordings. None: nothing is.
+    pub kept: Option<str>
+    pub pages: PageEvents
+    /// When a flight log last came, in Unix milliseconds: what the screen showed then is worth keeping.
+    pub pinned: std.sync.Atomic<u64>
+}
+
+/// `key` is a secret of this run's.
+pub fn Api.new(move proxies: Proxies, hosts: bool, key: std.crypto.SipKey) -> Api {
+    Api {
+        proxies, admin_token: .None, seed_admin: .None, hosts, tools: "{}", kept: .None, pages: PageEvents.new(key),
+        pinned: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn Api.release(move a: Api) {
+    let Api { pages, .. } = move a
+    pages.release()
+}
+
+/// The answer to `request`, for `path`, which is one of this API's; it came over a connection from `peer`.
+fn Api.answer(a: Api, desks: Desks, path: Path, request: http.Request, peer: std.sys.IpAddr) -> http.Response
+    needs { ApiHost } {
+    if !a.hosts && path.is_of_worlds() { return http.Response.empty(404) }
+    if path == .Listing { return of_control(desks, .Listing) }
+    let client = match a.proxies.client(peer, request.header(a.proxies.header)) {
+        .Ok(ip) => ip,
+        .Err(why) => return plain_text(400, why),
+    }
+    match path {
+        .Session => authenticate(desks, request, client),
+        .Move => a.move_place(desks, request, client),
+        .World => a.world(desks, request, client),
+        .Op => a.op(desks, request, client),
+        .Flight => a.flight(desks, request, client),
+        .Shots => a.shots(desks, request, client),
+        .Journal => a.journal(desks, request, client),
+        .Events => a.page_events(desks, request, client),
+        _ => {
+            if a.refuses(request, client) is .Some(refusal) { return refusal }
+            match path { .Fleet => of_control(desks, .Fleet), .Status => status(desks), _ => json(200, a.tools) }
+        },
+    }
+}
+
+/// Whether this request is no operator's, and how it is refused: an operator's carries the admin token, or (with none)
+/// comes from this machine: its client, not a trusted proxy on this machine that carries someone else's request.
+priv fn Api.refuses(a: Api, request: http.Request, client: std.sys.IpAddr) -> Option<http.Response> {
+    match a.admin_token {
+        .Some(token) => {
+            let given = bearer(request) ?? ""
+            if std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(token)) { return .None }
+            .Some(http.Response.empty(401))
+        },
+        .None => if is_loopback(client) { .None } else { .Some(http.Response.empty(403)) },
+    }
+}
+
+/// What the request's `Authorization: Bearer` says, if it carries one.
+fn bearer(request: http.Request) -> Option<str> {
+    let value = request.header("authorization")?
+    if value.starts_with("Bearer ") { .Some(value[7..].clone()) } else { .None }
+}
+
+// ---- answers ----
+
+/// `body`, JSON.
+fn json(status: u16, body: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(body.clone()) }
+}
+
+/// Text for people.
+fn plain_text(status: u16, why: str) -> http.Response {
+    http.Response { status, content_type: "text/plain; charset=utf-8", headers: "", body: .Text(why.clone()) }
+}
+
+/// Not done, and why.
+fn failed(status: u16, why: str) -> http.Response {
+    json(status, "{\"error\":${quoted(why)},\"ok\":false}")
+}
+
+/// What the control plane answers `request` with, as JSON.
+priv fn of_control(desks: Desks, request: ig.cluster.ControlRequest) -> http.Response needs { std.sys.Clock } {
+    match desks.call(request) {
+        .Ok(.Json(text)) if is_whole_json(text) => json(200, text),
+        .Ok(_) => http.Response.empty(502),
+        .Err(_) => http.Response.empty(503),
+    }
+}
+
+/// Whether `text` is JSON, all of it: what another program sends is not passed on as if it were unless it is.
+priv fn is_whole_json(text: str) -> bool { (try std.json.Value.parse(text)).is_ok() }
+
+const ANSWERED_OTHERWISE: str = "the control plane answered something else"
+
+// ---- what a request says ----
+
+/// The JSON a request carries, or how the request is refused: where it stops being JSON, by line and column.
+fn body_json(request: http.Request) -> Result<std.json.Value, http.Response> {
+    if !is_json(request.header("content-type") ?? "") {
+        return .Err(plain_text(415, "Expected request with `Content-Type: application/json`"))
+    }
+
+    match (try std.json.Value.parse_bytes(request.body_bytes())) {
+        .Ok(value) => .Ok(value),
+        .Err(bad) => .Err(unparsed(bad.format_in(request.body_bytes()))),
+    }
+}
+
+/// The body is no JSON.
+fn unparsed(why: str) -> http.Response { plain_text(400, "Failed to parse the request body as JSON: $why") }
+
+/// Whether a content type is JSON's: `application/json` or `application/<anything>+json`, whatever its parameters.
+priv fn is_json(kind: str) -> bool {
+    let kind = match (try std.text.split_once(kind, ";")) { .Ok(at) => at.before.clone(), .Err(_) => kind.clone() }
+    let kind = std.text.ascii_lower_str(std.text.trim(kind))
+    kind == "application/json" || kind.starts_with("application/") && kind.ends_with("+json")
+}
+
+/// The body is JSON, but not what was asked for.
+fn misfit(why: str) -> http.Response { plain_text(422, "Failed to deserialize the JSON body into the target type: $why") }
+
+/// The `T` a request carries as JSON, or how the request is refused: what of it is not one, by line and column.
+priv fn asked_as<T: std.Json>(request: http.Request) -> Result<T, http.Response> {
+    if body_json(request) is .Err(refusal) { return .Err(refusal) }
+    match (try std.json.decode_bytes<T>(request.body_bytes())) {
+        .Ok(asked) => .Ok(asked),
+        .Err(bad) => .Err(misfit(bad.format_in(request.body_bytes()))),
+    }
+}
+
+/// The parameters of a request's query, in order.
+fn query(request: http.Request) -> Result<Vec<(str, str)>, http.Response> {
+    let raw = std.text.from_utf8(request.query().to_vec()) ?? ""
+    match (try http.parse_query_pairs(raw)) {
+        .Ok(pairs) => .Ok(pairs),
+        .Err(_) => .Err(plain_text(400, "Failed to deserialize query string: it does not read")),
+    }
+}
+
+/// The parameter called `name`.
+fn param(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in pairs { if pair.0 == name { return .Some(pair.1.clone()) } }
+    .None
+}
+
+fn no_param(name: str) -> http.Response { plain_text(400, "Failed to deserialize query string: missing field `$name`") }
+
+// ---- the live worlds ----
+
+priv fn status(desks: Desks) -> http.Response needs { std.sys.Clock } {
+    match desks.ask({ ask => desks.asks.try_send(.Status { ask }).is_ok() }) {
+        .Some(.Json { status: 200, body }) if body.len() > 2 => {
+            // The keys are in order, and this one is before every other.
+            let stats = ig.kernel.json_text(std.json.Value.parse(std.json.encode(desks.analytics.stats())) ?? .Null)
+            json(200, "{\"analytics\":$stats,${body[1..]}")
+        },
+        _ => http.Response.empty(503),
+    }
+}
+
+priv fn Api.world(a: Api, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> http.Response
+    needs { std.sys.Clock } {
+    let pairs = match query(request) { .Ok(pairs) => pairs, .Err(refusal) => return refusal }
+    if a.refuses(request, client) is .Some(refusal) { return refusal }
+    let filter = ig.kernel.Filter { components: comma_list(param(pairs, "components") ?? "") }
+    for text in comma_list(param(pairs, "entities") ?? "") {
+        let .Some(raw) = (try std.num.parse_u64(text)).ok() else { return http.Response.empty(400) }
+        filter.entities.push(ig.kernel.EntityId { raw })
+    }
+    let partition = param(pairs, "partition")
+    match desks.ask({ ask => desks.asks.try_send(.Inspect { partition: partition.clone(), filter: filter.clone(), ask }).is_ok() }) {
+        .Some(.Json { status: 200, body }) => json(200, body),
+        .Some(.Json { .. }) => http.Response.empty(404),
+        _ => http.Response.empty(503),
+    }
+}
+
+/// The names in `text`, which commas part.
+priv fn comma_list(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in std.text.split(text, ",") { if std.text.trim(part) != "" { names.push(std.text.trim(part).clone()) } }
+    names
+}
+
+priv fn Api.op(a: Api, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> http.Response
+    needs { std.sys.Clock } {
+    let asked = match asked_as<AskedOp>(request) { .Ok(asked) => asked, .Err(refusal) => return refusal }
+    if a.refuses(request, client) is .Some(refusal) { return refusal }
+    let AskedOp { tool, args, partition, account, actor } = move asked
+    let args = match args { .Some(args) if !args.is_null() => ig.kernel.json_text(args), _ => "{}" }
+    let op = OpRequest { tool, args, partition, target: .Nobody }
+    if op.tool == RESET_TOOL {
+        let operator: str = a.seed_admin.clone() ?? "operator"
+        return match desks.call(.Reset { operator, args: op.args.clone() }) {
+            .Ok(.Json(result)) => {
+                let result = if is_whole_json(result) { result.clone() } else { quoted(result) }
+                json(200, "{\"ok\":true,\"result\":$result}")
+            },
+            .Ok(.Error(why)) => failed(400, why),
+            .Ok(_) => failed(502, ANSWERED_OTHERWISE),
+            .Err(why) => failed(503, why),
+        }
+    }
+    if account is .Some(_) && actor is .Some(_) { return failed(400, "say `as` (an account) or `actor`, not both") }
+    if account is .Some(name) { op.target = .Account(name.clone()) }
+    if actor is .Some(raw) { op.target = .Actor(ig.kernel.ActorId { raw }) }
+    match desks.ask({ ask => desks.asks.try_send(.Op { request: op.clone(), ask }).is_ok() }) {
+        .Some(.Json { status: 200, body }) => json(200, body),
+        .Some(.Json { status, body }) => failed(status, body),
+        _ => http.Response.empty(503),
+    }
+}
+
+/// What `/api/op` is asked.
+@derive(std.Json)
+priv struct AskedOp {
+    tool: str
+    args: Option<std.json.Value>
+    partition: Option<str>
+    @std.Json(rename: "as")
+    account: Option<str>
+    actor: Option<u32>
+}
+
+/// What `/api/fleet/move` is.
+@derive(std.Json)
+priv struct AskedMove {
+    partition: str
+    @std.Json(rename: "region")
+    to: str
+}
+
+priv fn Api.move_place(a: Api, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> http.Response
+    needs { std.sys.Clock } {
+    let asked = match asked_as<AskedMove>(request) { .Ok(asked) => asked, .Err(refusal) => return refusal }
+    if a.refuses(request, client) is .Some(refusal) { return refusal }
+    let AskedMove { partition, to } = move asked
+    match desks.call(.Move { partition, r#region: to }) {
+        .Ok(.Ok) => json(200, "{\"ok\":true}"),
+        .Ok(.Error(why)) => failed(400, why),
+        .Ok(_) => http.Response.empty(502),
+        .Err(why) => failed(503, why),
+    }
+}

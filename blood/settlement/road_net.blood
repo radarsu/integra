@@ -1,0 +1,205 @@
+/// The road network as stretches between breaks, and what of it a town can do without ([[prune_roads]]).
+namespace ig.settlement
+
+/// No road: a join where two roads meet, or a road and the plaza.
+priv const NO_ROAD: u64 = std.u64.MAX
+
+/// One stretch of a road between two breaks, points `from` and `to` of it, or a join.
+@derive(Copy)
+priv struct RoadEdge {
+    road: u64
+    from: u64
+    to: u64
+    /// The vertices at its ends.
+    ends: [u64; 2]
+    length: f32
+    /// Whether something stands along it.
+    is_served: bool
+    is_kept: bool
+}
+
+/// The vertex at an edge's other end than `v`.
+@inline priv fn RoadEdge.other(e: RoadEdge, v: u64) -> u64 { if e.ends[0] == v { e.ends[1] } else { e.ends[0] } }
+
+priv struct RoadNet {
+    edges: Vec<RoadEdge>
+    /// Per vertex: the edges at it.
+    at: Vec<Vec<u64>>
+    /// Per vertex: whether something there must be reached (a site, an exit, a gate, the plaza).
+    is_anchor: Vec<bool>
+}
+
+/// The network: a vertex at every break of every road, an edge along each stretch between two breaks, and where a
+/// road's end meets another road a short edge joining them (taken up with the road whose end it is, so a junction goes
+/// when the road that made it does). The plaza's middle is the last vertex: every road reaching the plaza is joined to
+/// it, as far as the walk across the plaza to it (what the town is entered and crossed by is measured from there).
+priv fn network_of(
+    p: Planner, laid: Vec<Laid>, hub: Vec<RoadPoint>, meets: Vec<(RoadPoint, RoadPoint)>,
+) -> RoadNet {
+    let first: Vec<u64> = []
+    let count: u64 = 0
+    for own in laid {
+        first.push(count)
+        count += own.breaks.len()
+    }
+    let is_anchor: Vec<bool> = Vec.filled(count + 1, false)
+    is_anchor[count] = true
+    for r in 0..laid.len() { for k in laid[r].kept { is_anchor[vertex(laid, first, RoadPoint { road: r, k })] = true } }
+    let edges: Vec<RoadEdge> = []
+    for h in hub {
+        let length = across(laid[h.road].road.points[h.k], p.core)
+        edges.push(join(h.k, vertex(laid, first, h), count, length, true))
+    }
+    // One join between two places, whichever road's end found the other.
+    let joined: Vec<(u64, u64)> = []
+    for m in meets {
+        let a = vertex(laid, first, m.0)
+        let b = vertex(laid, first, m.1)
+        let pair = (std.num.min(a, b), std.num.max(a, b))
+        if a == b || joined.contains(pair) { continue }
+        joined.push(pair)
+        let length = across(laid[m.0.road].road.points[m.0.k], laid[m.1.road].road.points[m.1.k])
+        edges.push(join(m.0.k, a, b, length, false))
+    }
+    for r in 0..laid.len() {
+        let own = laid[r]
+        for i in 1..own.breaks.len() {
+            let from = own.breaks[i - 1]
+            let to = own.breaks[i]
+            edges.push(RoadEdge {
+                road: r, from, to, ends: [first[r] + i - 1, first[r] + i], length: own.arc[to] - own.arc[from],
+                is_served: own.served.any({ s => s.0 <= from && to <= s.1 }), is_kept: true,
+            })
+        }
+    }
+    let at: Vec<Vec<u64>> = Vec.from_fn(count + 1, { _i => [] })
+    for e in 0..edges.len() {
+        let ends = edges[e].ends
+        at[ends[0]].push(e)
+        if ends[1] != ends[0] { at[ends[1]].push(e) }
+    }
+    RoadNet { edges: move edges, at: move at, is_anchor: move is_anchor }
+}
+
+@inline
+priv fn join(k: u64, a: u64, b: u64, length: f32, is_served: bool) -> RoadEdge {
+    RoadEdge { road: NO_ROAD, from: k, to: k, ends: [a, b], length, is_served, is_kept: true }
+}
+
+/// The vertex at a break of a road.
+priv fn vertex(laid: Vec<Laid>, first: Vec<u64>, at: RoadPoint) -> u64 {
+    first[at.road] + first_not(laid[at.road].breaks.view_of(), { k => k < at.k })
+}
+
+/// Dead ends cut back; then the links nothing needs, the longest first, each followed by the dead ends it leaves: a
+/// link stays only where the way round without it is more than `detour` times as long. The way from the plaza to
+/// everything served (its shortest, the trunk) is never one of them.
+priv fn cut_back(mut net: RoadNet, detour: f32) {
+    let core = net.at.len() - 1
+    net.trim(Vec.from_fn(core, { v => v }))
+    let is_trunk = net.trunk(core)
+    let links: Vec<u64> = []
+    for e in 0..net.edges.len() {
+        let own = net.edges[e]
+        if own.is_kept && !own.is_served && !is_trunk[e] && own.road != NO_ROAD { links.push(e) }
+    }
+    // A stable sort: of two as long, the first first.
+    links.sort_by({ a, b =>
+        std.Ord.cmp(ig.spatial.total_order(net.edges[b].length), ig.spatial.total_order(net.edges[a].length))
+    })
+    for e in links {
+        if !net.edges[e].is_kept { continue }
+        net.edges[e].is_kept = false
+        let own = net.edges[e]
+        if net.is_joined(own.ends[0], own.ends[1], own.length * detour) {
+            net.trim([own.ends[0], own.ends[1]])
+        } else {
+            net.edges[e].is_kept = true
+        }
+    }
+}
+
+/// Cut back every dead end among `from` (and those cutting leaves) that serves nothing. A place no road reaches any
+/// more joins nothing either: its joins go with it.
+priv fn RoadNet.trim(mut net: RoadNet, move from: Vec<u64>) {
+    while from.len() > 0 {
+        let v = from[from.len() - 1]
+        from.truncate(from.len() - 1)
+        let is_on_road = false
+        let kept: u64 = 0
+        let only: u64 = 0
+        for e in net.at[v] {
+            if !net.edges[e].is_kept { continue }
+            is_on_road = is_on_road || net.edges[e].road != NO_ROAD
+            if kept == 0 { only = e }
+            kept += 1
+        }
+        if !is_on_road {
+            for i in 0..net.at[v].len() {
+                let e = net.at[v][i]
+                if net.edges[e].is_kept && !net.edges[e].is_served {
+                    net.edges[e].is_kept = false
+                    from.push(net.edges[e].other(v))
+                }
+            }
+            continue
+        }
+        if net.is_anchor[v] || kept != 1 || net.edges[only].is_served { continue }
+        net.edges[only].is_kept = false
+        from.append_copy(net.edges[only].ends.to_vec())
+    }
+}
+
+/// How far every vertex is from `hub` along the kept edges, none sought past `limit` or once `goal` is reached, and the
+/// edge each was reached by.
+priv struct Reach { cost: Vec<f32>, via: Vec<u64> }
+
+priv fn RoadNet.reach(net: RoadNet, hub: u64, goal: u64, limit: f32) -> Reach {
+    let found = Reach { cost: Vec.filled(net.at.len(), std.f32.MAX), via: Vec.filled(net.at.len(), NO_ROAD) }
+    found.cost[hub] = 0.0
+    let front = frontier()
+    look_later(mut front, 0.0, hub.to_u32())
+    while look_next(mut front) is .Some(top) {
+        let v = top.1.to_u64()
+        let c = found.cost[v]
+        if ig.terrain.order_key(c) != top.0 { continue }
+        if v == goal { break }
+        for e in net.at[v] {
+            if !net.edges[e].is_kept { continue }
+            let next = net.edges[e].other(v)
+            let total = c + net.edges[e].length
+            if total <= limit && total < found.cost[next] {
+                found.cost[next] = total
+                found.via[next] = e
+                look_later(mut front, total, next.to_u32())
+            }
+        }
+    }
+    found
+}
+
+/// The kept edges on the shortest way from the plaza to every vertex that must be reached and every edge something
+/// stands along: what the town is entered and crossed by.
+priv fn RoadNet.trunk(net: RoadNet, core: u64) -> Vec<bool> {
+    let via = net.reach(core, NO_ROAD, std.f32.MAX).via
+    let is_trunk: Vec<bool> = Vec.filled(net.edges.len(), false)
+    for v in 0..net.at.len() { if net.is_anchor[v] { net.mark_way(via, v, mut is_trunk) } }
+    for e in net.edges {
+        if e.is_kept && e.is_served { for v in e.ends { net.mark_way(via, v, mut is_trunk) } }
+    }
+    is_trunk
+}
+
+/// Mark the edges on the way to `v`, back as far as one marked already.
+priv fn RoadNet.mark_way(net: RoadNet, via: Vec<u64>, v: u64, mut is_trunk: Vec<bool>) {
+    let at = v
+    while via[at] != NO_ROAD && !is_trunk[via[at]] {
+        is_trunk[via[at]] = true
+        at = net.edges[via[at]].other(at)
+    }
+}
+
+/// Whether a way from `a` to `b` along the kept edges is no longer than `limit`.
+priv fn RoadNet.is_joined(net: RoadNet, a: u64, b: u64, limit: f32) -> bool {
+    a == b || net.reach(a, b, limit).cost[b] < std.f32.MAX
+}

@@ -1,0 +1,212 @@
+/// The mixer, its limiter and its reverb: levels held, samples kept and let go, nothing allocated.
+namespace ig.audio
+
+test "the mixer drops a sample let go once its last voice has faded" {
+    let m = Mixer.new(HZ)
+    m.load(3, steady(0.5, 4_800))
+    let start = Commands {}
+    start.play(0, 3, 0, Commands.LOOP, 0.0, 0.0, Params { rate: 1.0, gain: [1.0, 1.0], cutoff: [OPEN, OPEN] })
+    m.apply(start.words)
+    assert heard(mut m, 1024)[1023] > 0.1
+    let at_once = Commands {}
+    at_once.unload(3, 0.0)
+    m.apply(at_once.words)
+    assert !m.has(3)
+    assert heard(mut m, 1024)[1023].abs() < 1e-6
+    // Nothing plays a sample let go.
+    m.apply(start.words)
+    assert heard(mut m, 1024).all({ s => s.abs() < 1e-6 })
+    // Loaded again (even while its voices fade out), it is the new one's.
+    m.load(3, steady(0.5, 4_800))
+    m.apply(start.words)
+    let slowly = Commands {}
+    slowly.unload(3, 0.5)
+    m.apply(slowly.words)
+    m.load(3, steady(0.5, 4_800))
+    m.apply(start.words)
+    assert heard(mut m, 48_000)[47_999] > 0.1
+}
+
+/// Three full-scale transients (each a click into a ringing decay), a few milliseconds apart.
+priv fn transients() -> Vec<Vec<f32>> {
+    Vec.from_fn(3) { k =>
+        let start = 200 + k * 96
+        let data = Vec.filled(24_000, 0.0f32)
+        let peak: f32 = 0.0
+        for i in start..data.len() {
+            let t = (i - start).to_f32() / HZ
+            let ring = ig.math.sin(std.f32.TAU * (90.0 + 40.0 * k.to_f32()) * t)
+            data[i] = (ring * 0.7 + (if i == start { 0.3 } else { 0.0 })) * ig.math.exp(-t / 0.08)
+            peak = peak.max(data[i].abs())
+        }
+        for s in mut data { s = s / peak }
+        data
+    }
+}
+
+test "the limiter holds its ceiling with a smooth gain" {
+    // Through the mixer: three full-scale transients summed never pass the ceiling.
+    let m = Mixer.new(HZ)
+    let c = Commands {}
+    let sum = Vec.filled(24_000, 0.0f32)
+    let id: u32 = 0
+    for data in move transients() {
+        for i in 0..data.len() { sum[i] = sum[i] + data[i] }
+        m.load(id, Pcm { channels: 1, rate: HZ, data: move data })
+        c.play(id, id, 0, 0, 0.0, 0.0, Params { rate: 1.0, gain: [1.0, 1.0], cutoff: [OPEN, OPEN] })
+        id += 1
+    }
+    m.apply(c.words)
+    let loudest: f32 = 0.0
+    for s in heard(mut m, 24_000) { loudest = loudest.max(s.abs()) }
+    // It limits, it does not crush.
+    assert loudest <= CEILING + 1e-5 && loudest > CEILING * 0.9
+    let stats = m.take_stats()
+    assert stats.peak > 2.0 && stats.limited < 0.5
+
+    // The gain it applies is never a step.
+    let limiter = Limiter.new(HZ, CEILING)
+    let last: f32 = 1.0
+    for s in sum {
+        let out = limiter.run(s, s)
+        assert (out.gain - last).abs() <= 0.006 && out.left.abs() <= CEILING + 1e-5
+        last = out.gain
+    }
+    // What is quiet passes untouched, only late.
+    let quiet = Limiter.new(HZ, CEILING)
+    let late = quiet.delay()
+    for i in 0..sum.len() {
+        let out = quiet.run(sum[i] * 0.2, sum[i] * 0.2)
+        if i >= late { assert out.left == sum[i - late] * 0.2 }
+    }
+}
+
+test "the limiter holds a level falling steadily above its ceiling" {
+    // Every frame of it stays in the sliding minimum (each needs more gain than the one before).
+    let limiter = Limiter.new(HZ, CEILING)
+    for (hz, loud) in [(20.0f32, 1.5f32), (20.0, 2.0), (30.0, 1.5), (30.0, 2.0)] {
+        for i in 0..48_000 {
+            let s = loud * ig.math.sin(std.f32.TAU * hz * i.to_f32() / HZ)
+            let out = limiter.run(s, -s)
+            assert out.left.abs() <= CEILING + 1e-5 && out.right.abs() <= CEILING + 1e-5
+            assert out.gain > 0.0 && out.gain <= 1.0
+        }
+    }
+    let ramp = Limiter.new(HZ, CEILING)
+    for i in 0..12_000 {
+        let s = 3.0 - 2.0 * i.to_f32() / 12_000.0
+        assert ramp.run(s, s).left.abs() <= CEILING + 1e-5
+    }
+}
+
+/// Everything the audio thread does while it plays, `n` blocks of it, without touching the heap.
+@budget(max_heap_allocs: 0)
+priv fn on_the_audio_thread(mut m: Mixer, words: [u32], mut left: [f32], mut right: [f32], n: u64) {
+    for _ in 0..n {
+        m.apply(words)
+        m.render(mut left, mut right)
+    }
+    let _ = m.take_stats()
+}
+
+test "the audio thread neither allocates nor frees" {
+    let m = Mixer.new(HZ)
+    m.load(0, steady(0.01, 4800))
+    m.load(1, Pcm { channels: 2, rate: 44_100.0, data: Vec.filled(9600, 0.01) })
+    let c = Commands {}
+    c.reverb(Space { decay: 1.6, damping: 0.4, wet: 0.3 })
+    c.world(6000.0, 1.0)
+    c.bus(1, 0.5, false)
+    let p = Params { rate: 1.1, gain: [0.2, 0.3], delay: [0.0003, 0.0], cutoff: [3000.0, 5000.0], send: 0.3 }
+    for slot in 0..64 {
+        c.play(slot.to_u32(), if slot % 4 == 0 { 1 } else { 0 }, (slot % 2).to_u32(), Commands.LOOP | Commands.SPATIAL, 0.0, 0.0, p)
+        c.set(slot.to_u32(), p)
+    }
+    let left: [f32; 128] = [0.0; 128]
+    let right: [f32; 128] = [0.0; 128]
+    on_the_audio_thread(mut m, c.words, mut left[..], mut right[..], 100)
+    assert left[127] != 0.0 && right[127] != 0.0
+    // Letting samples go, their voices fading out: their data is dropped only as the next is loaded.
+    let bye = Commands {}
+    bye.unload(0, 0.01)
+    bye.unload(1, 0.0)
+    bye.hush(0.02)
+    bye.stop(3, 0.1)
+    on_the_audio_thread(mut m, bye.words, mut left[..], mut right[..], 1)
+    on_the_audio_thread(mut m, [], mut left[..], mut right[..], 40)
+    assert !m.has(0) && !m.has(1) && !m.samples[0].pcm.data.is_empty() && !m.samples[1].pcm.data.is_empty()
+    m.load(2, steady(0.01, 480))
+    assert m.samples[0].pcm.data.is_empty() && m.samples[1].pcm.data.is_empty() && m.leaving == 0
+}
+
+test "what rang when the space closed is not heard when it opens again" {
+    let r = Reverb.new(HZ)
+    let k: f32 = 1.0
+    let (left, right) = (Vec.filled(128, 0.0f32), Vec.filled(128, 0.0f32))
+    let quiet = Vec.filled(128, 0.0f32)
+    r.set(2.0, 0.3, 0.5)
+    for _ in 0..40 { r.run(Vec.filled(128, 0.5f32), mut left, mut right, k) }
+    assert left[127] != 0.0
+    r.set(2.0, 0.3, 0.0)
+    for _ in 0..4 { r.run(quiet, mut left, mut right, k) }
+    r.set(2.0, 0.3, 0.5)
+    for _ in 0..40 {
+        std.slice.fill(mut left[..], 0.0)
+        r.run(quiet, mut left, mut right, k)
+        assert left.all({ s => s == 0.0 })
+    }
+}
+
+test "commands cut short or not understood are not followed" {
+    let m = Mixer.new(HZ)
+    m.load(0, steady(0.5, 4_800))
+    let c = Commands {}
+    c.play(0, 0, 0, Commands.LOOP, 0.0, 0.0, Params { rate: 1.0, gain: [1.0, 1.0], cutoff: [OPEN, OPEN] })
+    m.apply(c.words[..c.words.len() - 1])
+    m.apply([77, 1, 2])
+    m.apply([Commands.STOP, 900, 0])
+    m.apply([Commands.BUS, 900, 0, 0])
+    assert heard(mut m, 1024)[1023] == 0.0
+    m.apply(c.words)
+    assert heard(mut m, 1024)[1023] > 0.1
+}
+
+test "the worklet's mixer renders as any other" {
+    let ramp = Vec.from_fn(9600) { i => ((i * 7919 % 2001).to_f32() - 1000.0) / 4000.0 }
+    let c = Commands {}
+    c.reverb(Space { decay: 1.6, damping: 0.4, wet: 0.3 })
+    c.world(6000.0, 1.0)
+    for slot in 0..8 {
+        let k = slot.to_f32()
+        c.play(slot.to_u32(), 5, 0, Commands.LOOP | Commands.SPATIAL, k * 100.0, 0.01, Params {
+            rate: 0.5 + k * 0.125,
+            gain: [0.25, 0.5],
+            delay: [0.0, 0.00025],
+            cutoff: [3000.0, 8000.0],
+            send: 0.25,
+        })
+    }
+    let raw = mixer_init(HZ)
+    mixer_sample(raw, 5, 2, 44_100.0, ramp)
+    mixer_apply(raw, c.words)
+    let plain = Mixer.new(HZ)
+    plain.load(5, Pcm { channels: 2, rate: 44_100.0, data: move ramp })
+    plain.apply(c.words)
+    let h = ig.math.Fnv64 {}
+    for _ in 0..200 {
+        let left: [f32; 128] = [0.0; 128]
+        let right: [f32; 128] = [0.0; 128]
+        mixer_render(raw, mut left[..], mut right[..])
+        for x in left { h.write_u64(x.to_bits().to_u64()) }
+        for x in right { h.write_u64(x.to_bits().to_u64()) }
+        let (a, b): ([f32; 128], [f32; 128]) = ([0.0; 128], [0.0; 128])
+        plain.render(mut a[..], mut b[..])
+        assert a == left && b == right
+    }
+    let stats: [f32; 3] = [0.0; 3]
+    mixer_stats(raw, mut stats[..])
+    assert stats[0] == 8.0 && stats[1] > 0.0 && stats[2] <= 1.0
+    mixer_free(raw)
+    // What the module built for the browser's audio thread renders of the same.
+    assert h.hash == 0x3d14c025554ecd55
+}

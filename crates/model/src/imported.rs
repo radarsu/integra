@@ -383,7 +383,7 @@ pub(crate) fn surface(meshes: &[MeshInstance]) -> crate::skin::Surface {
                 mesh.materials
                     .iter()
                     .enumerate()
-                    .any(|(m, &mat)| mat == w.material && one_sided.get(m).copied().unwrap_or(true))
+                    .any(|(m, &mat)| mat == Some(w.material) && one_sided.get(m).copied().unwrap_or(true))
             })
             .collect();
         let base = out.positions.len() as u32;
@@ -422,7 +422,7 @@ fn geometry(mesh: &MeshInstance, region_of: impl Fn(usize) -> Option<u32>, rest:
         if mesh.hidden.get(prim.material).copied().unwrap_or(false) {
             continue;
         }
-        let material = mesh.materials[prim.material];
+        let Some(material) = mesh.materials[prim.material] else { continue };
         let region = region_of(prim.material);
         let base = verts.len() as u32;
         for (i, (&p, &n)) in positions.iter().zip(&normals).enumerate() {
@@ -688,12 +688,12 @@ fn textures(
     // brings its own roughness, metalness and subsurface; one made from the mesh keeps the mesh's.
     let factors = |m: usize| -> (f32, f32, f32) {
         let own = &asset.materials[m];
-        match mesh.tints[m] {
-            Some(_) => {
-                let r = &model_materials[mesh.materials[m] as usize];
+        match (mesh.tints[m], mesh.materials[m]) {
+            (Some(_), Some(i)) => {
+                let r = &model_materials[i as usize];
                 (r.roughness, r.metalness, r.subsurface)
             }
-            None => (own.roughness, own.metallic, own.subsurface),
+            _ => (own.roughness, own.metallic, own.subsurface),
         }
     };
     // Source of each material's base colour: an override (by material) or an asset image.
@@ -806,8 +806,8 @@ fn textures(
                     }
                 }
             }
-            if mesh.tints[m].is_none() && mesh.derived[m] {
-                colors.push((mesh.materials[m], average));
+            if let (None, true, Some(i)) = (mesh.tints[m], mesh.derived[m], mesh.materials[m]) {
+                colors.push((i, average));
             }
         }
         regions.push(Region { base_color: base, normal, orm });
@@ -837,8 +837,75 @@ fn coverage(mesh: &MeshInstance, m: usize, w: u32, h: u32) -> Vec<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::gltf::{MeshAsset, MeshMaterial, Primitive};
+
+    /// A mesh of a triangle for each of `materials` (whether it is double-sided, and what of the
+    /// model's it draws with: none, hidden), with one morph target, `wide`, of the group `face`.
+    pub(crate) fn triangles(materials: &[(bool, Option<u8>)]) -> MeshInstance {
+        let material = |i: usize| MeshMaterial {
+            name: format!("material {i}"),
+            base_color: [1.0; 4],
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            metallic: 0.0,
+            roughness: 1.0,
+            subsurface: 0.0,
+            coat: 0.0,
+            coat_roughness: 0.0,
+            alpha_cutoff: None,
+            double_sided: materials[i].0,
+        };
+        let primitive = |material: usize| Primitive {
+            material,
+            positions: vec![V3::ZERO, V3::X, V3::Y],
+            normals: None,
+            uvs: vec![[0.0; 2]; 3],
+            joints: vec![[0; 4]; 3],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            morphs: vec![Vec::new()],
+        };
+        let n = materials.len();
+        MeshInstance {
+            name: "triangles".into(),
+            file: "triangles.glb".into(),
+            asset: std::sync::Arc::new(MeshAsset {
+                primitives: (0..n).map(primitive).collect(),
+                joints: vec![crate::gltf::Joint { name: "root".into(), parent: None, at: V3::ZERO }],
+                materials: (0..n).map(material).collect(),
+                images: Vec::new(),
+                morphs: vec!["wide".into()],
+                joint_morphs: vec![vec![V3::ZERO]],
+                groups: vec![("face".into(), vec!["wide".into()])],
+                groom: None,
+            }),
+            morphs: vec![0.0],
+            bones: vec![0],
+            materials: materials.iter().map(|m| m.1).collect(),
+            tints: vec![None; n],
+            textures: vec![None; n],
+            derived: vec![false; n],
+            hidden: materials.iter().map(|m| m.1.is_none()).collect(),
+            cull: None,
+            worn: None,
+            texture_size: None,
+            surface: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_material_never_drawn_makes_no_other_a_body_to_wear_anything_on() {
+        // Double-sided cards that draw with the model's first material, and a one-sided proxy left
+        // out: neither is skin.
+        let cards = surface(&[triangles(&[(true, Some(0)), (false, None)])]);
+        assert_eq!((cards.positions.len(), cards.triangles.len()), (6, 0));
+        // A one-sided material that is drawn is.
+        assert_eq!(surface(&[triangles(&[(true, Some(0)), (false, Some(1))])]).triangles.len(), 1);
+    }
 
     fn at(p: V3, n: V3, bone: u8) -> W {
         W {

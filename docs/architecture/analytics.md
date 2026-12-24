@@ -15,8 +15,9 @@ what its page says (`src: "client"`) and what it mines from its recordings, in i
   (`Props::Named`) and becomes JSON on the writer.
 - **One writer thread of its own** (`analytics`) appends the events to files, flushing at least
   every `FLUSH_EVERY`. A write that fails (a full disk, a permission) is said once on stderr and
-  ends the thread: the sink is `failed` from then on, every later event is dropped, and the game
-  goes on. `--no-analytics` (or `--ephemeral`) turns it off altogether (`Sink::off`).
+  ends the thread: the sink is `failed` from then on, every event not in its file yet or offered
+  later is dropped and counted, and the game goes on. `--no-analytics` (or `--ephemeral`) turns it
+  off altogether (`Sink::off`).
 - **The rules only emit signals.** A fact (`integra_kernel::Fact`) is a *private* signal: tick
   output, never state (outside snapshots, hashes and the prediction's comparison), so emitting
   one changes nothing a player sees, and the server takes every private signal out before

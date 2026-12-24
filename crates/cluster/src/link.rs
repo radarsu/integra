@@ -46,7 +46,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::key::FleetKey;
 use crate::noise::{self, HANDSHAKE_TIMEOUT, Opener, Sealer, TAG_LEN};
@@ -56,6 +56,10 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long connecting a TCP link may take (the handshake after it has its own time).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a listener rests when it could not accept before it tries again: while the system has
+/// no descriptor left for who comes, they stay at the door, and trying at once would spin.
+pub const ACCEPT_REST: Duration = Duration::from_secs(1);
 
 /// The most pushes a client may leave untaken before its link waits for it.
 pub const MAX_PUSHES: usize = 1024;
@@ -819,9 +823,10 @@ async fn serve_connection<R, W, Req, Rep, Push, H>(
     run_reader(reader, link, opener, dispatch).await;
 }
 
-/// Accept connections for as long as the listener accepts them, and serve each: a handshake
-/// with the fleet key first (a connection that fails it is dropped without a word), then a
-/// link, in a task of its own. Returns only when accepting fails.
+/// Accept connections and serve each: a handshake with the fleet key first (a connection that
+/// fails it is dropped without a word), then a link, in a task of its own. Never returns: when it
+/// cannot accept (the system is out of descriptors), it says so and tries again after
+/// [`ACCEPT_REST`].
 pub async fn serve<Req, Rep, Push, H>(listener: TcpListener, key: FleetKey, handler: Arc<H>, bounds: Bounds) -> io::Result<()>
 where
     H: Handler<Req, Rep, Push>,
@@ -830,8 +835,17 @@ where
     Push: Serialize + Send + Sync + 'static,
 {
     loop {
-        let (mut stream, peer) = listener.accept().await?;
-        stream.set_nodelay(true)?;
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                eprintln!("integra-cluster: cannot accept a connection now: {e}");
+                sleep(ACCEPT_REST).await;
+                continue;
+            }
+        };
+        if stream.set_nodelay(true).is_err() {
+            continue; // It is gone already.
+        }
         let key = key.clone();
         let handler = handler.clone();
         tokio::spawn(async move {

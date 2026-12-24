@@ -1,0 +1,188 @@
+/// The game's data (`--data`) as browsers fetch it, so a page plays by the very files its server does: every part but
+/// the lazy one at `/data/<part>.idata` (`ig.data.Pack.encode`), and each file of the lazy part on its own, when a page
+/// asks for it, at the name `ig.data.Pack.url` gives it (`/data/files/<path with its content's hash>`).
+///
+/// Each part is encoded and compressed (brotli and gzip) once, at start, and sent from memory in the best encoding the
+/// browser accepts. Only the compressed forms are kept: every browser takes one of them, and the rare client that takes
+/// neither (a tool) is sent it inflated. Many browsers fetching a part share the one copy of it ([[Body]]). A part's ETag is its fingerprint and a browser checks it before every use
+/// (`no-cache`): a page loaded after the data changed fetches the new part, otherwise a `304 Not Modified`.
+///
+/// A lazy file is read from disk the first time a page asks for it, compressed, and kept the same way in a cache of at
+/// most [[CACHE_BYTES]] (the one sent longest ago leaves first). Its name carries its content's hash, so a browser keeps
+/// it for good; a name whose hash is not the data's (a page installed from other data) is not found.
+namespace ig.server
+
+/// The most bytes of lazy files kept ready to send (each counted as its compressed forms).
+pub const CACHE_BYTES: u64 = 64 << 20
+
+/// One part, or one lazy file, ready to send: its compressed forms, and how long it is itself.
+struct Ready { whole: u64, brotli: Vec<u8>, gzip: Vec<u8> }
+
+/// How brotli goes about it: its quality, and the bytes a copy may reach back, as a power of two.
+@derive(Copy)
+priv struct Effort { quality: u32, window: u32 }
+
+/// The parts are compressed at every start, so quickly rather than as far as it goes; a lazy file while a page waits.
+priv const PART_EFFORT: Effort = Effort { quality: 9, window: 24 }
+priv const FILE_EFFORT: Effort = Effort { quality: 5, window: 22 }
+
+priv linear struct ReadyPart { name: str, etag: str, ready: std.sync.Shared<Ready> }
+
+/// A lazy file sent lately, and when it last was (a count of sends).
+priv linear struct ReadyFile { path: str, sent: u64, ready: std.sync.Shared<Ready> }
+
+priv linear struct Cache { files: Vec<ReadyFile>, bytes: u64 = 0, sends: u64 = 0 }
+
+/// What a server sends of its game's data.
+pub struct Bundle { priv parts: std.sync.Mutex<Vec<ReadyPart>>, priv cache: std.sync.Mutex<Cache> }
+
+/// How many bytes a part is sent as.
+@derive(Copy, Eq, Show)
+pub struct PartSize { pub whole: u64, pub brotli: u64 }
+
+/// Every part of `data` but the lazy one, encoded and compressed: every form of every part side by side.
+pub fn Bundle.of(data: ig.data.Pack) -> Bundle
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ig.data.BadData } {
+    let named = data.parts()
+    let wholes: Vec<Vec<u8>> = [data.encode(name)? for (name, _) in named]
+    let forms = std.tasks.par_map_dynamic([i for i in 0..2 * wholes.len()], 1, { i =>
+        if i % 2 == 0 { brotli_of(wholes[i / 2], PART_EFFORT) } else { std.compress.gzip.compress(wholes[i / 2]) }
+    })
+    let parts: Vec<ReadyPart> = Vec.new_linear()
+    for i in 0..named.len() {
+        let (name, fingerprint) = named[i]
+        let ready = Ready { whole: wholes[i].len(), brotli: std.mem.take(mut forms[2 * i]), gzip: std.mem.take(mut forms[2 * i + 1]) }
+        parts.push_linear(ReadyPart { name: name.clone(), etag: "\"${ig.kernel.hex16(fingerprint)}\"", ready: std.sync.Shared.new(ready) })
+    }
+    Bundle { parts: std.sync.Mutex.new(move parts), cache: std.sync.Mutex.new(Cache { files: Vec.new_linear() }) }
+}
+
+pub fn Bundle.release(move b: Bundle) {
+    let Bundle { parts, cache } = move b
+    parts.into_inner().drain_with({ move part =>
+        let ReadyPart { ready, .. } = move part
+        ready.release()
+    })
+    let Cache { files, .. } = cache.into_inner()
+    files.drain_with({ move file => file.release() })
+}
+
+priv fn ReadyFile.release(move f: ReadyFile) {
+    let ReadyFile { ready, .. } = move f
+    ready.release()
+}
+
+pub fn Bundle.sizes(b: Bundle) -> Vec<(str, PartSize)> {
+    b.parts.with { mut parts =>
+        [(part.name.clone(), part.ready.with({ r => PartSize { whole: r.whole, brotli: r.brotli.len() } })) for part in parts]
+    }
+}
+
+/// How many lazy files are kept ready to send, and the bytes kept of them.
+fn Bundle.cached(b: Bundle) -> (u64, u64) { b.cache.with({ mut c => (c.files.len(), c.bytes) }) }
+
+/// The answer to a `GET` of `/data/<file>`.
+pub fn Bundle.part(b: Bundle, file: str, req: http.Request) -> Handed from {} {
+    let found: Option<(str, std.sync.Shared<Ready>)> = b.parts.with { mut parts =>
+        for part in parts { if file == "${part.name}.idata" { return .Some((part.etag.clone(), part.ready.share())) } }
+        .None
+    }
+    let .Some((etag, ready)) = move found else { return Handed.of(http.Response.empty(404)) }
+    let answer = if holds(req, etag) {
+        ready.release()
+        Handed.of(http.Response.empty(304))
+    } else { sent(move ready, req).with_content_type("application/octet-stream") }
+    answer.with_header("ETag", etag).with_header("Cache-Control", REVALIDATE).with_header("Vary", "accept-encoding")
+}
+
+/// The answer to a `GET` of `/data/files/<name>`, a file of the lazy part of `data`.
+pub fn Bundle.file(b: Bundle, data: ig.data.Pack, name: str, req: http.Request) -> Handed from {}
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(found) = data.served(name) else { return Handed.of(http.Response.empty(404)) }
+    let path = "$found"
+    let held = b.kept(path)
+    let ready = if move held is .Some(ready) { move ready } else {
+        let bytes = data.load(path) catch {
+            std.sys.IoError { kind, .. } => return unsent(path, "$kind"),
+            why => return unsent(path, "$why"),
+        }
+        let ready = std.sync.Shared.new(compressed(bytes))
+        b.keep(path, ready.share())
+        move ready
+    }
+    sent(move ready, req).with_content_type(media_type(path)).with_header("Cache-Control", IMMUTABLE).with_header("Vary", "accept-encoding")
+}
+
+priv fn unsent(path: str, why: str) -> Handed needs { std.sys.Stdio } {
+    note_trouble("data file $path not sent: $why")
+    Handed.of(http.Response.empty(404))
+}
+
+/// Lazy file `path` as it was last sent, if it is still kept.
+fn Bundle.kept(b: Bundle, path: str) -> Option<std.sync.Shared<Ready>> from {} {
+    b.cache.with { mut c =>
+        c.sends += 1
+        for i in 0..c.files.len() {
+            if c.files[i].path != path { continue }
+            c.files[i].sent = c.sends
+            return .Some(c.files[i].ready.share())
+        }
+        .None
+    }
+}
+
+/// Keeps lazy file `path` ready to send, letting go of those sent longest ago past [[CACHE_BYTES]] (one larger than
+/// that alone is not kept).
+fn Bundle.keep(b: Bundle, path: str, move ready: std.sync.Shared<Ready>) {
+    let bytes = ready.with({ r => r.kept_bytes() })
+    if bytes > CACHE_BYTES {
+        ready.release()
+        return
+    }
+    b.cache.with { mut c =>
+        c.let_go({ file => file.path == path })
+        c.files.push_linear(ReadyFile { path: path.clone(), sent: c.sends, ready: move ready })
+        c.bytes += bytes
+        while c.bytes > CACHE_BYTES {
+            let oldest = std.u64.MAX
+            for file in c.files { oldest = std.num.min(oldest, file.sent) }
+            c.let_go({ file => file.sent == oldest })
+        }
+    }
+}
+
+/// The first file that `is_it` is kept no more; who is being sent it still is.
+priv fn Cache.let_go(mut c: Cache, is_it: |ReadyFile| -> bool) {
+    for i in 0..c.files.len() {
+        if !is_it(c.files[i]) { continue }
+        c.bytes -= c.files[i].ready.with({ r => r.kept_bytes() })
+        if move (try c.files.remove(i)) is .Ok(file) { file.release() }
+        return
+    }
+}
+
+priv fn Ready.kept_bytes(r: Ready) -> u64 { r.brotli.len() + r.gzip.len() }
+
+fn Ready.form(r: Ready, form: Form) -> [u8] { match form { .Brotli => r.brotli, .Gzip => r.gzip } }
+
+/// `ready` for who asks with `req`, in the best form it takes.
+priv fn sent(move ready: std.sync.Shared<Ready>, req: http.Request) -> Handed {
+    for (form, encoding) in [(Form.Brotli, "br"), (Form.Gzip, "gzip")] {
+        if takes(req, encoding) {
+            return Handed { head: http.Response.empty(200).with_header("Content-Encoding", encoding), body: .Some(Body.kept(move ready, .Some(form))) }
+        }
+    }
+    Handed { head: http.Response.empty(200), body: .Some(Body.kept(move ready, .None)) }
+}
+
+priv fn brotli_of(whole: [u8], effort: Effort) -> Vec<u8> { ig.codec.brotli(whole, effort.quality, effort.window) }
+
+/// `whole`, a lazy file, in both forms, made at once.
+priv fn compressed(whole: [u8]) -> Ready needs { std.tasks.Tasks } {
+    scope {
+        let gzip = fork { std.compress.gzip.compress(whole) }
+        let brotli = brotli_of(whole, FILE_EFFORT)
+        Ready { whole: whole.len(), brotli, gzip: std.tasks.Task.join_ok(move gzip) }
+    }
+}
+

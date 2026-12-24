@@ -205,7 +205,7 @@ pub(super) fn model(path: &str, merged: Merged, files: &dyn Files) -> Result<Mod
             let existing = materials.iter().position(|x| x.name == target);
             if hide.contains(&m.name) && existing.is_none() {
                 // Never drawn: it takes no slot in the palette (whose size is limited).
-                indices.push(0);
+                indices.push(None);
                 tints.push(None);
                 derived.push(false);
                 textures.push(None);
@@ -245,7 +245,7 @@ pub(super) fn model(path: &str, merged: Merged, files: &dyn Files) -> Result<Mod
             let defined = merged.materials.contains_key(&target);
             tints.push(defined.then(|| materials[index].color));
             derived.push(!defined);
-            indices.push(index as u8);
+            indices.push(Some(index as u8));
             textures.push(match spec.textures.get(&m.name) {
                 Some(image) => {
                     let image = image.clone();

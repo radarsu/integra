@@ -1,0 +1,219 @@
+/// Libraries, banks, recipes prepared in steps, recordings, chains and packs.
+namespace ig.audio
+
+priv const FOUR: str = r#"{
+    "length": 0.04, "loop": 0.01, "stereo": true,
+    "layers": [
+        {"source": {"noise": "pink"}, "drive": 0.5, "pan": -0.3, "filter": {"lowpass": [4000, 300], "highpass": 50}},
+        {"source": {"tone": {"wave": "saw", "freq": [200, 100], "fm": {"ratio": 2.7, "index": [0.4, 0.1]}}},
+         "wobble": {"rate": 20, "depth": 0.3, "to": "pitch"}},
+        {"source": {"crackle": {"rate": 400}}, "start": 0.002,
+         "repeat": {"every": 0.01, "jitter": 0.2, "vary": 0.2, "fade": 0.8}},
+        {"source": {"bubbles": {"rate": 800, "freq": [200, 800]}}, "pan": 0.4}
+    ]}"#
+
+test "a recipe rendered in steps comes out as it does at once" {
+    let recipe: Recipe = std.json.decode(FOUR)?
+    let expected = recipe.render(123, HZ)
+    for budget in [1u64, 7, 128, 4096, std.u64.MAX] {
+        let render = Render.new(recipe, 123, HZ)
+        assert !render.step(0)
+        let steps: u64 = 0
+        while !render.step(budget) { steps += 1 }
+        assert steps < 100_000 && render.finish() == expected
+    }
+    // What is left when it is asked for is made then.
+    let half = Render.new(recipe, 123, HZ)
+    assert !half.step(1) && half.finish() == expected
+}
+
+test "sounds sharing a recipe have their own variants" {
+    let bank = bank_of(STAGE)?
+    let (a, b) = (bank.get(bank.sound("loop") ?? SoundId { index: 0 }).samples[0], bank.get(bank.sound("shot") ?? SoundId { index: 0 }).samples[0])
+    assert a != b
+    let (.Some(x), .Some(y)) = (bank.prepare(a, HZ), bank.prepare(b, HZ)) else { assert false; return }
+    assert x.finish()?.data != y.finish()?.data
+}
+
+priv const TAKES: str = r#"{
+    "buses": {"effects": {}},
+    "sounds": {"a": {"recordings": ["take"], "bus": "effects"}, "b": {"recordings": ["take"], "bus": "effects"}}
+}"#
+
+/// Two channels of 48 000 frames.
+priv fn take() -> Samples {
+    Samples { channels: 2, rate: 48_000, data: Vec.from_fn(96_000) { i => ((i * 37 % 20_000).to_i64() - 10_000).to_i16() } }
+}
+
+test "a recording is known by its length and decoded from FLAC in steps" {
+    let file = take().to_flac()?
+    assert file.len() < 150_000 && Samples.from_flac(file)? == take()
+    let recorded = Recorded { channels: 2, rate: 48_000.0, frames: 48_000 }
+    let recordings: Map<str, Recorded> = Map.new()
+    recordings.insert("take", recorded)
+    let bank = Bank.new(Library.parse(TAKES)?, move recordings)?
+    // Shared recordings have one mixer sample, and are the game's to fetch.
+    assert bank.samples.len() == 1 && bank.prepare(0, HZ) is .None
+    assert bank.recording(0) == Option.Some(("take", recorded))
+    let job = Preparation.recording(file.clone(), recorded)?
+    let steps: u64 = 0
+    while !job.step(1)? { steps += 1 }
+    assert steps > 0
+    assert job.finish()?.data == take().pcm().data
+    // Not what the bank knows.
+    let wrong = Preparation.recording(file.clone(), Recorded { channels: 2, rate: 48_000.0, frames: 47_999 })?
+    assert (try wrong.finish()) is .Err(_)
+    // Cut short, or not a FLAC file.
+    let cut = Preparation.recording(file[..file.len() / 2].to_vec(), recorded)?
+    assert (try cut.finish()) is .Err(_)
+    assert (try Preparation.recording(b"RIFF....".to_vec(), recorded)) is .Err(_)
+}
+
+/// A FLAC file of 256 silent frames of `channels`, whose header says its samples are of `bits` and of `said`
+/// channels.
+priv fn silence(channels: u8, bits: u8, said: u8) -> Vec<u8> fails { Error } {
+    let file = Samples { channels, rate: 48_000, data: Vec.filled(256 * channels.to_u64(), 0i16) }.to_flac()?
+    // Four bits of its rate, three of its channels, five of its samples' size.
+    file[20] = (file[20] & 0xf0) | ((said - 1) << 1) | ((bits - 1) >> 4)
+    file[21] = (file[21] & 0x0f) | ((bits - 1) << 4)
+    file
+}
+
+test "a FLAC file of samples no mixer plays is refused as it is opened" {
+    for (bits, channels) in [(16u8, 3u8), (16, 6), (24, 2), (8, 1)] {
+        let file = silence(2, bits, channels)?
+        let why = "FLAC: $bits-bit, $channels channels: only 16-bit, mono or stereo"
+        let whole = try Samples.from_flac(file)
+        assert (if whole is .Err(e) { e.why.clone() } else { "" }) == why
+        let stepped = try Decoding.new(move file)
+        assert (if stepped is .Err(e) { e.why.clone() } else { "" }) == why
+    }
+    for channels in [1u8, 2] {
+        let decoding = Decoding.new(silence(channels, 16, channels)?)?
+        assert decoding.finish()?.data.len() == 256 * channels.to_u64()
+    }
+}
+
+test "a WAV file keeps its samples" {
+    let (left, right) = (Vec.from_fn(400) { i => (i.to_f32() - 200.0) / 200.0 }, Vec.filled(400, 0.25f32))
+    let file = wav_encode(left, right, 44_100)
+    let back = Samples.from_wav(file)?
+    assert back.channels == 2 && back.rate == 44_100 && back.data.len() == 800
+    let pcm = back.pcm()
+    for i in 0..400 { assert (pcm.data[2 * i] - left[i]).abs() < 1e-4 && (pcm.data[2 * i + 1] - 0.25).abs() < 1e-4 }
+    assert (try Samples.from_wav(file[..20])) is .Err(_)
+}
+
+test "a peak must fall within every recording, not only the longest" {
+    let library = "{\"buses\": {\"effects\": {}}, \"sounds\": {\"a\": {\"recordings\": [\"short\", \"long\"], \"bus\": \"effects\", \"peak\": PEAK}}}"
+    for (peak, fits) in [("0.05", true), ("0.5", false)] {
+        let recordings: Map<str, Recorded> = Map.new()
+        recordings.insert("short", Recorded { channels: 1, rate: 48_000.0, frames: 4_800 })
+        recordings.insert("long", Recorded { channels: 1, rate: 48_000.0, frames: 48_000 })
+        let bank = try Bank.new(Library.parse(library.replace("PEAK", peak))?, move recordings)
+        if bank is .Err(e) { assert !fits && e.why.contains("peak") } else { assert fits }
+    }
+}
+
+test "libraries merge, but not onto each other" {
+    let a = Library.parse(STAGE)?
+    a.merge(Library.parse(r#"{"events": {"x": "shot"}, "hearing": {"wall": 0.5}}"#)?)?
+    assert a.events.len() == 1 && a.hearing is .Some(_)
+    for again in [r#"{"events": {"x": "loop"}}"#, r#"{"hearing": {}}"#, r#"{"buses": {"effects": {}}}"#] {
+        let other = Library.parse(again)?
+        assert (try a.merge(move other)) is .Err(_)
+    }
+    assert (try Library.parse(r#"{"sound": {}}"#)) is .Err(_)
+}
+
+test "a chain is its names joined and kept by them" {
+    let skill = "great-fireball"
+    let chain = Chain.of(["shot", skill, "fly"]).or([]).or(["shot", "fire", "fly"])
+    assert chain.len == 2 && chain.name(0) == "shot.great-fireball.fly" && chain.name(1) == "shot.fire.fly"
+    let text = chain_text(chain)
+    assert chain_is(chain, text)
+    // The same names however cut are the same chain; other names are another.
+    assert chain_is(Chain.of(["shot.great-fireball", "fly"]).or(["shot", "fire", "fly"]), text)
+    assert !chain_is(Chain.of(["shot", "great-fireball", "fly"]), text)
+    assert chain_hash(Chain.of(["a", "b"])) != chain_hash(Chain.of(["a"]).or(["b"]))
+}
+
+test "a chain holds so many names" {
+    let names = Chain.of(["a"]).or(["b"]).or(["c"]).or(["d"]).or(["e"]).or(["f"]).or(["g"])
+    assert chain_takes(names, ["h"]) && !chain_takes(names.or(["h"]), ["i"])
+    let parts = Chain.of(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+        .or(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+    assert chain_takes(parts, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"])
+    assert !chain_takes(parts, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"])
+}
+
+test "what a chain named, or waits for, stands before anything plainer" {
+    let plain = Resolved.Named { event: EventId { index: 2 }, name: 0 }
+    let first = Resolved.Named { event: EventId { index: 1 }, name: 0 }
+    let asked: u64 = 0
+    let came: Vec<Resolved> = []
+    for r in [first, Resolved.Pending, Resolved.Unnamed] {
+        came.push(r.or_else(|| {
+            asked += 1
+            plain
+        }))
+    }
+    assert came == [first, Resolved.Pending, plain] && asked == 1
+}
+
+test "an event is had by its number, if there is one and the bank has it" {
+    let bank = bank_of(STAGE)?
+    bank.add(Library.parse(r#"{"events": {"bang": "shot"}}"#)?)?
+    let key = bank.key("bang")
+    assert key is .Some(_) && bank.names(key) && bank.event(key).len() == 1
+    assert !bank.names(bank.key("nothing")) && bank.layers(bank.key("nothing")).is_empty()
+    bank.remove(Library.parse(r#"{"events": {"bang": "shot"}}"#)?)
+    assert !bank.names(key)
+}
+
+test "what a chain came to is worked out once" {
+    let bank = bank_of(STAGE)?
+    let chain = Chain.of(["step", "grass"]).or(["step", "soil"])
+    let asked: u64 = 0
+    for _ in 0..3 {
+        let _ = bank.resolve(chain) { _ =>
+            asked += 1
+            false
+        }
+    }
+    assert asked == 2
+    bank.add(Library.parse(r#"{"events": {"step.soil": "shot"}}"#)?)?
+    assert bank.resolve(chain, is_awaited).name() == Option.Some(1u64)
+}
+
+/// The names of masters in folders under `dir`, and whether a folder that is not there is an error.
+priv fn found_in(dir: str) -> (Vec<str>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["steps", "air", "air/wind"] { std.sys.Fs.create_dir(std.path.join(dir, folder))? }
+    for file in ["steps/grass.wav", "steps/stone.WAV", "air/wind/gust.wav", "notes.txt"] {
+        std.sys.Fs.write(std.path.join(dir, file), [])?
+    }
+    let names: Vec<str> = []
+    for m in masters(dir)? { names.push(m.name.clone()) }
+    (names, (try masters(std.path.join(dir, "none"))) is .Err(_))
+}
+
+test "masters are named by their folder and file in name order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("masters-")?
+        let found = try found_in(dir.path())
+        dir.close_quiet()
+        let (names, gone) = found?
+        assert names == ["air/wind/gust", "steps/grass", "steps/stone"] && gone
+    }
+}
+
+test "a pack's manifest says what each recording is" {
+    let pack: Pack = std.json.decode(r#"{"version": 1, "recordings": {"steps/grass": {"file": "steps-grass.0a.flac",
+        "bytes": 1200, "source": "ff", "channels": 1, "rate": 48000, "frames": 9600}}}"#)?
+    pack.check()?
+    let known = pack.recorded()
+    assert known.get_cloned("steps/grass") == Option.Some(Recorded { channels: 1, rate: 48_000.0, frames: 9600 })
+    let again: Pack = std.json.decode(std.json.encode(pack))?
+    assert again == pack
+    assert (try Pack { version: 2, recordings: Map.new() }.check()) is .Err(_)
+}

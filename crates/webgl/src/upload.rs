@@ -1,18 +1,21 @@
-//! Uploads into block-compressed textures (BC, ETC2, ASTC).
+//! Where an upload's texels are in its source, and uploads into block-compressed textures (BC,
+//! ETC2, ASTC).
 //!
 //! WebGL2 takes compressed texels only as whole, tightly packed images
 //! (`compressedTexSubImage*`): the unpack row length and image height do not apply to them. wgpu's
 //! copies describe the source with a row pitch and image height of their own (a buffer copy's
 //! rows are padded to 256 bytes), so [`BlockLayout`] says where each row of blocks is, and an
 //! upload goes as one call when the source is tight, else one call per image or per row of
-//! blocks (from a buffer), or one call after packing the rows tight (from memory).
+//! blocks (from a buffer), or one call after packing the rows tight (from memory). An uncompressed
+//! format's texels are its blocks: they are packed only where their rows are not a whole number of
+//! texels apart, which GL has no way to be told.
 
 use crate::command::TextureRegion;
 use glow::HasContext;
 use std::borrow::Cow;
 use std::ops::Range;
 
-/// Where the blocks of a copy into a compressed texture are in its source.
+/// Where the blocks (an uncompressed format's texels) of a copy into a texture are in its source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockLayout {
     /// Bytes per block.
@@ -34,15 +37,13 @@ pub(crate) struct BlockLayout {
 impl BlockLayout {
     /// The layout of a copy of `size` texels (clipped to the mip level, so a last block may
     /// overhang it) of a compressed `format` from a source laid out as `layout` says (its
-    /// `rows_per_image` counts rows of blocks, as wgpu's does). `None` for an uncompressed format.
+    /// `rows_per_image` counts rows of blocks, as wgpu's does). An uncompressed format's blocks are
+    /// its texels. `None` for one whose aspects are copied apart.
     pub(crate) fn new(
         format: wgpu::TextureFormat,
         size: wgpu::Extent3d,
         layout: wgpu::TexelCopyBufferLayout,
     ) -> Option<BlockLayout> {
-        if !format.is_compressed() {
-            return None;
-        }
         let block = format.block_dimensions();
         let block_bytes = format.block_copy_size(None)?;
         let blocks = (size.width.div_ceil(block.0), size.height.div_ceil(block.1));
@@ -56,6 +57,12 @@ impl BlockLayout {
             bytes_per_row: layout.bytes_per_row.map_or(row_bytes, u64::from),
             rows_per_image: layout.rows_per_image.map_or(u64::from(blocks.1), u64::from),
         })
+    }
+
+    /// Whether rows start a whole number of blocks apart, the only way an uncompressed upload can
+    /// tell GL of them (`execute::unpack_layout`).
+    pub(crate) fn whole_rows(&self) -> bool {
+        self.bytes_per_row.is_multiple_of(u64::from(self.block_bytes))
     }
 
     /// Bytes of one row of blocks, packed.
@@ -164,9 +171,9 @@ pub(crate) struct BlockUpload {
     pub(crate) bytes: Range<u64>,
 }
 
-/// Upload compressed blocks of `images` images (layers, slices or cube faces), `width × height` texels, at `region` offset by
-/// `image` images and `y` texel rows, from `data` (packed tight), into the texture bound on the
-/// active unit.
+/// Upload compressed blocks of `images` images (layers or slices), `width × height` texels, at
+/// `region` offset by `image` images and `y` texel rows, from `data` (packed tight), into the
+/// texture bound on the active unit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compressed_sub_image(
     gl: &glow::Context,
@@ -196,36 +203,16 @@ pub(crate) fn compressed_sub_image(
                 data,
             );
         } else {
-            // A cube map's faces are separate 2D images: one call per face, each taking its
-            // share of the (tight) data.
-            for face in 0..images {
-                let target = if region.target == glow::TEXTURE_CUBE_MAP {
-                    glow::TEXTURE_CUBE_MAP_POSITIVE_X + z + face
-                } else {
-                    region.target
-                };
-                let data = match &data {
-                    glow::CompressedPixelUnpackData::Slice(bytes) => {
-                        let len = bytes.len() / images as usize;
-                        glow::CompressedPixelUnpackData::Slice(&bytes[face as usize * len..(face as usize + 1) * len])
-                    }
-                    glow::CompressedPixelUnpackData::BufferRange(range) => {
-                        let len = (range.end - range.start) / images;
-                        let start = range.start + face * len;
-                        glow::CompressedPixelUnpackData::BufferRange(start..start + len)
-                    }
-                };
-                gl.compressed_tex_sub_image_2d(
-                    target,
-                    region.level as i32,
-                    x,
-                    y,
-                    width as i32,
-                    height as i32,
-                    internal,
-                    data,
-                );
-            }
+            gl.compressed_tex_sub_image_2d(
+                region.target,
+                region.level as i32,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                internal,
+                data,
+            );
         }
     }
 }
@@ -249,8 +236,16 @@ mod tests {
         wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B6x5, channel: wgpu::AstcChannel::Unorm };
 
     #[test]
-    fn uncompressed_formats_have_no_block_layout() {
-        assert_eq!(BlockLayout::new(wgpu::TextureFormat::Rgba8Unorm, extent(4, 4, 1), layout(0, None, None)), None);
+    fn an_uncompressed_format_s_blocks_are_its_texels() {
+        let of = |format, bytes_per_row| BlockLayout::new(format, extent(3, 2, 2), layout(1, bytes_per_row, Some(4)));
+        let layout = of(wgpu::TextureFormat::Rgba8Unorm, Some(14)).unwrap();
+        assert_eq!((layout.row_bytes(), layout.whole_rows()), (12, false));
+        assert_eq!(layout.source_len(), 14 * 4 + 14 + 12, "two images of two rows, four rows apart");
+        let data: Vec<u8> = (0..1 + layout.source_len() as u8).collect();
+        let packed = layout.pack(&data);
+        assert_eq!(packed.chunks(12).map(|row| row[0]).collect::<Vec<_>>(), [1, 15, 57, 71]);
+        assert!(of(wgpu::TextureFormat::Rgba8Unorm, Some(16)).unwrap().whole_rows());
+        assert_eq!(of(wgpu::TextureFormat::Depth24PlusStencil8, None), None, "two aspects, copied apart");
     }
 
     #[test]

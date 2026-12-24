@@ -1,0 +1,151 @@
+/// Scans' maps: held no larger than the preset's, for as long as anything is drawn with them; compressed ones with
+/// their own levels.
+namespace ig.render
+
+pub fn StaticMeshes.held(s: StaticMeshes, core: Core) -> GpuPart {
+    let walk = MemoryWalk.new()
+    s.walk(mut walk, core.gpu)
+    walk.memory.parts[GpuUse.Meshes.index()]
+}
+
+priv fn scan_corner(x: f32, y: f32) -> MeshVertex {
+    MeshVertex {
+        position: .{ x, y, z: 0.0 }, normal: .{ x: 0.0, y: 0.0, z: 1.0 }, color: ig.math.Vec3.splat(1.0)
+        params: .{ x: x * 0.5 + 0.5, y: 0.5 - y * 0.5, z: 0.0 }
+    }
+}
+
+/// A quad two metres tall about its middle facing +z, `v` 0 along its top.
+priv fn scan_quad() -> [MeshVertex; 4] {
+    [scan_corner(-1.0, -1.0), scan_corner(1.0, -1.0), scan_corner(1.0, 1.0), scan_corner(-1.0, 1.0)]
+}
+
+priv const QUAD_INDICES: [u32; 6] = [0, 1, 2, 0, 2, 3]
+
+test "maps are held to the preset's size and let go of with their last mesh" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let sizes: Vec<u64> = []
+        for texture_size: u32 in [256u32, 64] {
+            let core = test_core(.{ settings: Settings { texture_size, ..plain_settings() } })?
+            let meshes = StaticMeshes.new(mut core)
+            let before = meshes.held(core)
+            let maps = meshes.add_maps(mut core, plain_maps(256, 120, 110, 100)) ?? fail std.NotFound {}
+            let held = meshes.held(core).texture_bytes - before.texture_bytes
+            assert held == map_bytes(texture_size.to_u64())
+            let quad = scan_quad()
+            let mesh = meshes.upload_textured(mut core, quad, QUAD_INDICES, maps) ?? fail std.NotFound {}
+            // Four packed vertices, six short indices, and what the packed are told by.
+            assert meshes.held(core).buffer_bytes - before.buffer_bytes == 4 * PACKED_TEXTURED + 12 + 48
+            // The mesh holds its maps after they are let go.
+            meshes.remove_maps(mut core, maps)
+            assert !meshes.has_maps(maps)
+            assert meshes.upload_textured(mut core, quad, QUAD_INDICES, maps).is_none()
+            assert meshes.held(core).texture_bytes == before.texture_bytes + held
+            meshes.remove(mut core, mesh)
+            assert meshes.held(core) == before
+            sizes.push(held)
+            close_core(move core)
+        }
+        assert sizes[1] * 8 < sizes[0]
+    }
+}
+
+test "a scan with an overlay is refused where it cannot be drawn" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let meshes = StaticMeshes.new(mut core)
+        let base = meshes.add_maps(mut core, plain_maps(8, 220, 30, 30)) ?? fail std.NotFound {}
+        let overlay = meshes.add_maps(mut core, plain_maps(8, 30, 220, 30)) ?? fail std.NotFound {}
+        let quad = scan_quad()
+        let layer: Vec<ig.math.Vec2> = [.{ x: v.params.x, y: 1.0 - v.params.y } for v in quad]
+        // Coordinates missing, none, past a half float's range; a vertex that sways; maps that are gone.
+        assert meshes.upload_layered(mut core, quad, QUAD_INDICES, base, overlay, layer[0..3]).is_none()
+        for bad in [std.f32.NAN, std.f32.INFINITY, 65520.0] {
+            let wrong = layer.clone()
+            wrong[2].y = bad
+            assert meshes.upload_layered(mut core, quad, QUAD_INDICES, base, overlay, wrong).is_none()
+        }
+        let swaying = scan_quad()
+        swaying[1].sway = 0.5
+        assert meshes.upload_layered(mut core, swaying, QUAD_INDICES, base, overlay, layer).is_none()
+        assert !core.layered
+        assert meshes.upload_layered(mut core, quad, QUAD_INDICES, base, overlay, layer).is_some()
+        assert core.layered
+        meshes.remove_maps(mut core, overlay)
+        assert meshes.upload_layered(mut core, quad, QUAD_INDICES, base, overlay, layer).is_none()
+        close_core(move core)
+    }
+}
+
+test "scans take the textures a fragment stage may sample, and no more with an overlay" {
+    for tier in [Tier.High, .Fallback] {
+        let want = everything(tier, .{})
+        let hdr: ig.gpu.TextureFormat = if tier.is_high() { FLOAT_FORMAT } else { .Rgba8Unorm }
+        let caps = Capabilities { tier, hdr, float: tier.is_high(), msaa4: true }
+        let kitchen = Kitchen { want, caps, scene: hdr, samples: 1, ahead: false, chunks: false }
+        for (pipe, most) in [
+            (Pipe.TexturedMain, 13u64), (.TexturedSolid, 13), (.LayeredMain, 16), (.LayeredSolid, 16)
+        ] {
+            let recipe = recipe_of(kitchen, pipe, .Rgba8UnormSrgb) ?? continue
+            let sampled: u64 = 0
+            for group in recipe.groups {
+                for entry in group.entries(tier, want.variant(tier)) {
+                    if entry.kind is .Texture { .. } && entry.stages & IN_FRAGMENT != 0 { sampled += 1 }
+                }
+            }
+            // WebGPU's and WebGL2's 16, all of them at High.
+            if tier.is_high() { assert sampled == most } else { assert sampled <= most }
+        }
+        assert recipe_of(kitchen, .LayeredMain, .Rgba8UnormSrgb).is_some()
+    }
+}
+
+test "the leaf cards' shapes are baked as the shaders that read them have it" {
+    provide { std.sys.SystemFs } {
+        let bake = std.sys.Fs.read_text("../crates/render/src/shaders/leaf_bake.wgsl")?
+        assert bake.contains("const LEAF_SIZE: u32 = ${BAKED_SIZE}u;")
+        assert bake.contains("const LEAF_LEVELS: u32 = ${LEAF_LEVELS}u;")
+        let cards = std.sys.Fs.read_text("../crates/render/src/shaders/leaf_cards.wgsl")?
+        assert cards.contains("const LEAF_VARIANTS: i32 = $LEAF_VARIANTS;")
+        // As many of broad leaves as of needles, and the one blade.
+        assert LEAF_LAYERS == 2 * LEAF_VARIANTS + 1
+    }
+}
+
+/// Four levels of 8 texels, every block alike.
+priv fn compressed(format: ig.model.BlockFormat) -> ig.model.Blocks {
+    let base_color: Vec<Vec<u8>> = []
+    let normal: Vec<Vec<u8>> = []
+    let orm: Vec<Vec<u8>> = []
+    for size in [64u64, 16, 16, 16] {
+        base_color.push(Vec.filled(size, 0x42u8))
+        normal.push(Vec.filled(size, 0x42u8))
+        orm.push(Vec.filled(size, 0x42u8))
+    }
+    ig.model.Blocks { format, width: 8, height: 8, base_color, normal, orm }
+}
+
+test "compressed maps go up with their own levels, the largest left out over the preset's size" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let blocks = compressed(.Bc7)
+        assert are_whole_blocks(blocks)
+        let narrow = compressed(.Bc7)
+        narrow.width = 6
+        let short = compressed(.Bc7)
+        short.orm.truncate(3)
+        assert !are_whole_blocks(narrow) && !are_whole_blocks(short)
+        // (The software renderer decodes both.)
+        for format in core.compressed_formats() {
+            for (most, width, levels) in [(4096u32, 8u32, 4u32), (4, 4, 3)] {
+                for texture in upload_blocks(mut core, compressed(format), most) {
+                    let info = core.gpu.texture_info(texture) ?? fail std.NotFound {}
+                    assert info.width == width && info.mips == levels
+                    core.gpu.destroy_texture(texture)
+                }
+            }
+        }
+        assert !core.compressed_formats().is_empty()
+        close_core(move core)
+    }
+}

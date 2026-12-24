@@ -1,0 +1,467 @@
+/// XXH3 in 64 and 128 bits (Yann Collet, BSD 2-Clause), at once ([[xxh3_64]], [[xxh3_128]]) and
+/// streamed ([[Xxh3]]): the hash for kilobytes and more, such as a world's state every tick, its
+/// columns, a content address or a cache key. The digests are XXH3's own, the same on every target.
+///
+/// The secret is held as 24 little-endian words, because the hot loop reads it at multiples of
+/// eight. The loops over eight lanes are written plainly: `std.simd` has no 64-bit lanes to multiply,
+/// and unrolled over a block they compile to the 32 by 32 bit vector multiply XXH3 is built on.
+namespace ig.codec
+
+priv const PRIME32_1: u64 = 0x9e37_79b1
+priv const PRIME32_2: u64 = 0x85eb_ca77
+priv const PRIME32_3: u64 = 0xc2b2_ae3d
+priv const PRIME64_1: u64 = 0x9e37_79b1_85eb_ca87
+priv const PRIME64_2: u64 = 0xc2b2_ae3d_27d4_eb4f
+priv const PRIME64_3: u64 = 0x1656_67b1_9e37_79f9
+priv const PRIME64_4: u64 = 0x85eb_ca77_c2b2_ae63
+priv const PRIME64_5: u64 = 0x27d4_eb2f_1656_67c5
+priv const PRIME_MX1: u64 = 0x1656_6791_9e37_79f9
+priv const PRIME_MX2: u64 = 0x9fb2_1c65_1e98_df25
+
+/// XXH3's default secret, 192 bytes.
+priv const SECRET: [u64; 24] = [
+    0xbe4b_a423_396c_feb8, 0x1cad_21f7_2c81_017c, 0xdb97_9083_e96d_d4de, 0x1f67_b3b7_a4a4_4072,
+    0x78e5_c0cc_4ee6_79cb, 0x2172_ffcc_7dd0_5a82, 0x8e24_43f7_7446_08b8, 0x4c26_3a81_e690_35e0,
+    0xcb00_c391_bb52_283c, 0xa32e_531b_8b65_d088, 0x4ef9_0da2_9748_6471, 0xd8ac_dea9_46ef_1938,
+    0x3f34_9ce3_3f76_faa8, 0x1d4f_0bc7_c7bb_dcf9, 0x3159_b4cd_4be0_518a, 0x6473_78d9_c97e_9fc8,
+    0xc3eb_d334_83ac_c5ea, 0xeb63_13fa_ffa0_81c5, 0x49da_f0b7_51dd_0d17, 0x9e68_d429_2655_16d3,
+    0xfca1_477d_58be_162b, 0xce31_d07a_d1b8_f88f, 0x2804_1695_8f3a_cb45, 0x7e40_4bbb_cafb_d7af,
+]
+/// What the second half of a 129 to 240 byte input is mixed with: the secret from its byte 3 on.
+priv const SECRET_FROM_3: [u64; 16] = secret_from_3()
+
+priv fn secret_from_3() -> [u64; 16] {
+    let words: [u64; 16] = [0; 16]
+    for i in 0u64..16 { words[i] = word_at(SECRET, i * 8 + 3) }
+    words
+}
+
+priv const START: [u64; 8] =
+    [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1]
+
+/// What the accumulators take at once.
+priv const STRIPE: u64 = 64
+/// The bytes between two scrambles of the accumulators.
+priv const BLOCK: u64 = 1024
+/// What a stream gathers before it accumulates: four stripes.
+priv const GATHER: u64 = 256
+/// The longest input hashed without the accumulators.
+priv const SHORT: u64 = 240
+/// Where in the secret the last stripe, the low half and the high half of a long digest read.
+priv const LAST_STRIPE_AT: u64 = 121
+priv const MERGE_LOW_AT: u64 = 11
+priv const MERGE_HIGH_AT: u64 = 117
+
+/// A 128-bit digest. Its canonical number is `high << 64 | low`.
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct Hash128 {
+    pub low: u64
+    pub high: u64
+}
+
+/// XXH3 of `bytes` in 64 bits.
+pub fn xxh3_64(bytes: [u8]) -> u64 {
+    if bytes.len() <= SHORT { return short_64(bytes, 0) }
+    long_64(bytes, SECRET)
+}
+
+/// [[xxh3_64]] under `seed`: unrelated digests for different seeds, seed 0 being [[xxh3_64]].
+pub fn xxh3_64_seeded(bytes: [u8], seed: u64) -> u64 {
+    if bytes.len() <= SHORT { return short_64(bytes, seed) }
+    long_64(bytes, seeded_secret(seed))
+}
+
+/// XXH3 of `bytes` in 128 bits.
+pub fn xxh3_128(bytes: [u8]) -> Hash128 {
+    if bytes.len() <= SHORT { return short_128(bytes) }
+    merge_128(accumulated(bytes, SECRET), bytes.len())
+}
+
+/// [[xxh3_64]] and [[xxh3_128]] taken in pieces: what is written hashes as the pieces' bytes laid
+/// end to end. A digest may be read at any point and leaves the stream as it was.
+pub struct Xxh3 {
+    priv lanes: [u64; 8] = START
+    /// The last bytes written, one to [[GATHER]] of them, not accumulated yet. What lies past them
+    /// is still what came before: the last stripe of a digest may reach back into it.
+    priv pending: [u8; 256] = [0; 256]
+    priv filled: u64 = 0
+    /// Stripes accumulated since the last scramble: 0, 4, 8 or 12.
+    priv stripes: u64 = 0
+    priv total: u64 = 0
+}
+
+pub fn Xxh3.new() -> Xxh3 { Xxh3 {} }
+
+pub fn Xxh3.write(mut h: Xxh3, bytes: [u8]) {
+    let n = bytes.len()
+    let filled = h.filled
+    h.total += n
+    if n > GATHER - filled {
+        h.write_through(bytes)
+        return
+    }
+    if n > 0 { std.slice.copy_from(mut h.pending[filled..filled + n], bytes) }
+    h.filled = filled + n
+}
+
+/// Its little-endian bytes.
+pub fn Xxh3.write_u64(mut h: Xxh3, x: u64) {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0, x)
+    h.write(bytes)
+}
+
+pub fn Xxh3.digest_64(h: Xxh3) -> u64 {
+    if h.total <= SHORT { return short_64(h.pending[0..h.filled], 0) }
+    merge_64(h.accumulated(), h.total, SECRET)
+}
+
+pub fn Xxh3.digest_128(h: Xxh3) -> Hash128 {
+    if h.total <= SHORT { return short_128(h.pending[0..h.filled]) }
+    merge_128(h.accumulated(), h.total)
+}
+
+/// Accumulates all but the last one to [[GATHER]] bytes of what is pending and `bytes`, which
+/// together are more than [[GATHER]].
+@inline(never)
+priv fn Xxh3.write_through(mut h: Xxh3, bytes: [u8]) {
+    let lanes = h.lanes
+    let stripes = h.stripes
+    let at: u64 = 0
+    if h.filled > 0 {
+        at = GATHER - h.filled
+        std.slice.copy_from(mut h.pending[h.filled..GATHER], bytes[0..at])
+        stripes = take_four(mut lanes, h.pending, stripes)
+    }
+    let n = bytes.len()
+    while n - at > GATHER {
+        if stripes == 0 && n - at > BLOCK {
+            take_block(mut lanes, bytes[at..at + BLOCK], SECRET)
+            at += BLOCK
+        } else {
+            stripes = take_four(mut lanes, bytes[at..at + GATHER], stripes)
+            at += GATHER
+        }
+    }
+    let rest = n - at
+    if rest < STRIPE && at >= STRIPE {
+        std.slice.copy_from(mut h.pending[GATHER - STRIPE..GATHER], bytes[at - STRIPE..at])
+    }
+    std.slice.copy_from(mut h.pending[0..rest], bytes[at..n])
+    h.filled = rest
+    h.stripes = stripes
+    h.lanes = lanes
+}
+
+/// The accumulators once what is pending is taken too.
+priv fn Xxh3.accumulated(h: Xxh3) -> [u64; 8] {
+    let lanes = h.lanes
+    let n = h.filled
+    if n >= STRIPE {
+        let stripes = h.stripes
+        for i in 0..(n - 1) / STRIPE {
+            take_stripe(mut lanes, h.pending[i * STRIPE..i * STRIPE + STRIPE], SECRET, stripes)
+            stripes += 1
+        }
+        take_last(mut lanes, h.pending[n - STRIPE..n], SECRET)
+        return lanes
+    }
+    let last: [u8; 64] = [0; 64]
+    std.slice.copy_from(mut last[0..STRIPE - n], h.pending[GATHER + n - STRIPE..GATHER])
+    std.slice.copy_from(mut last[STRIPE - n..STRIPE], h.pending[0..n])
+    take_last(mut lanes, last, SECRET)
+    lanes
+}
+
+/// Takes the four stripes of `bytes` as the block's `stripes`th on, and scrambles where that ends
+/// the block. Returns how many stripes the block holds then. Inlined, so that a loop of it keeps the
+/// accumulators in registers.
+@inline(always)
+priv fn take_four(mut lanes: [u64; 8], bytes: [u8], stripes: u64) -> u64 {
+    let secret = SECRET[stripes..stripes + 11]
+    let kept = lanes
+    let four = bytes[0..GATHER]
+    lane_step(mut kept, four, secret, 0)
+    lane_step(mut kept, four, secret, 1)
+    lane_step(mut kept, four, secret, 2)
+    lane_step(mut kept, four, secret, 3)
+    lanes = kept
+    if stripes < 12 { return stripes + 4 }
+    scramble(mut lanes, SECRET)
+    0
+}
+
+priv fn long_64(bytes: [u8], secret: [u64; 24]) -> u64 {
+    merge_64(accumulated(bytes, secret), bytes.len(), secret)
+}
+
+/// The accumulators over all of `bytes`, more than [[SHORT]] of them.
+priv fn accumulated(bytes: [u8], secret: [u64; 24]) -> [u64; 8] {
+    let lanes = START
+    let n = bytes.len()
+    let at: u64 = 0
+    while n - at > BLOCK {
+        take_block(mut lanes, bytes[at..at + BLOCK], secret)
+        at += BLOCK
+    }
+    for i in 0..(n - at - 1) / STRIPE {
+        take_stripe(mut lanes, bytes[at..at + STRIPE], secret, i)
+        at += STRIPE
+    }
+    take_last(mut lanes, bytes[n - STRIPE..n], secret)
+    lanes
+}
+
+/// Takes sixteen stripes, then scrambles.
+@inline(never)
+priv fn take_block(mut lanes: [u64; 8], bytes: [u8], secret: [u64; 24]) {
+    let kept = lanes
+    let block = bytes[0..BLOCK]
+    lane_step(mut kept, block, secret, 0)
+    lane_step(mut kept, block, secret, 1)
+    lane_step(mut kept, block, secret, 2)
+    lane_step(mut kept, block, secret, 3)
+    lane_step(mut kept, block, secret, 4)
+    lane_step(mut kept, block, secret, 5)
+    lane_step(mut kept, block, secret, 6)
+    lane_step(mut kept, block, secret, 7)
+    lane_step(mut kept, block, secret, 8)
+    lane_step(mut kept, block, secret, 9)
+    lane_step(mut kept, block, secret, 10)
+    lane_step(mut kept, block, secret, 11)
+    lane_step(mut kept, block, secret, 12)
+    lane_step(mut kept, block, secret, 13)
+    lane_step(mut kept, block, secret, 14)
+    lane_step(mut kept, block, secret, 15)
+    lanes = kept
+    scramble(mut lanes, secret)
+}
+
+/// Takes one stripe, `bytes`, as its block's `i`th.
+@inline(never)
+priv fn take_stripe(mut lanes: [u64; 8], bytes: [u8], secret: [u64; 24], i: u64) {
+    let kept = lanes
+    lane_step(mut kept, bytes[0..STRIPE], secret[i..i + 8], 0)
+    lanes = kept
+}
+
+/// Takes the input's last stripe, which may overlap the one before.
+priv fn take_last(mut lanes: [u64; 8], bytes: [u8], secret: [u64; 24]) {
+    let words: [u64; 8] = [0; 8]
+    for i in 0u64..8 { words[i] = word_at(secret, LAST_STRIPE_AT + i * 8) }
+    let kept = lanes
+    lane_step(mut kept, bytes[0..STRIPE], words, 0)
+    lanes = kept
+}
+
+/// The accumulators take stripe `n` of `bytes` against the secret from its word `n` on. Always
+/// inlined with `n` a literal, so that its bounds are checked once and its lanes become vectors.
+@overflow(wrap)
+@inline(always)
+priv fn lane_step(mut lanes: [u64; 8], bytes: [u8], secret: [u64], n: u64) {
+    let stripe = bytes[n * STRIPE..n * STRIPE + STRIPE]
+    let words: [u64; 8] = [0; 8]
+    for i in 0u64..8 { words[i] = std.bytes.load_u64_le(stripe, i * 8) }
+    for i in 0u64..8 {
+        let keyed = words[i] ^ secret[n + i]
+        lanes[i] = lanes[i] + words[i ^ 1] + (keyed & 0xffff_ffff) * (keyed >> 32)
+    }
+}
+
+@overflow(wrap)
+priv fn scramble(mut lanes: [u64; 8], secret: [u64; 24]) {
+    for i in 0u64..8 { lanes[i] = (lanes[i] ^ (lanes[i] >> 47) ^ secret[16 + i]) * PRIME32_1 }
+}
+
+@overflow(wrap)
+priv fn merge_64(lanes: [u64; 8], len: u64, secret: [u64; 24]) -> u64 {
+    merge(lanes, secret, MERGE_LOW_AT, len * PRIME64_1)
+}
+
+@overflow(wrap)
+priv fn merge_128(lanes: [u64; 8], len: u64) -> Hash128 {
+    Hash128 {
+        low: merge(lanes, SECRET, MERGE_LOW_AT, len * PRIME64_1)
+        high: merge(lanes, SECRET, MERGE_HIGH_AT, ~(len * PRIME64_2))
+    }
+}
+
+@overflow(wrap)
+priv fn merge(lanes: [u64; 8], secret: [u64; 24], at: u64, start: u64) -> u64 {
+    let sum = start
+    for i in 0u64..4 {
+        let a = lanes[i * 2] ^ word_at(secret, at + i * 16)
+        let b = lanes[i * 2 + 1] ^ word_at(secret, at + i * 16 + 8)
+        sum = sum + folded(a, b)
+    }
+    avalanche(sum)
+}
+
+/// The secret of a long digest under `seed`.
+@overflow(wrap)
+priv fn seeded_secret(seed: u64) -> [u64; 24] {
+    let words = SECRET
+    for i in 0u64..12 {
+        words[i * 2] = words[i * 2] + seed
+        words[i * 2 + 1] = words[i * 2 + 1] - seed
+    }
+    words
+}
+
+/// The eight bytes of the secret at its byte `at`, no multiple of eight.
+@overflow(wrap)
+@inline
+priv fn word_at(secret: [u64; 24], at: u64) -> u64 {
+    let shift = at % 8 * 8
+    secret[at / 8] >> shift | secret[at / 8 + 1] << (64 - shift)
+}
+
+@inline
+priv fn folded(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
+
+@overflow(wrap)
+@inline
+priv fn avalanche(x: u64) -> u64 {
+    let y = (x ^ (x >> 37)) * PRIME_MX1
+    y ^ (y >> 32)
+}
+
+/// XXH64's own.
+@overflow(wrap)
+@inline
+priv fn avalanche_64(x: u64) -> u64 {
+    let y = (x ^ (x >> 33)) * PRIME64_2
+    let z = (y ^ (y >> 29)) * PRIME64_3
+    z ^ (z >> 32)
+}
+
+/// Sixteen bytes of input at `at` folded into 64 bits against two words of the secret.
+@overflow(wrap)
+@inline
+priv fn mixed(bytes: [u8], at: u64, a: u64, b: u64, seed: u64) -> u64 {
+    folded(std.bytes.load_u64_le(bytes, at) ^ (a + seed), std.bytes.load_u64_le(bytes, at + 8) ^ (b - seed))
+}
+
+/// The one to three bytes of `bytes` and how many they are, as one word.
+@inline
+priv fn tiny_word(bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    bytes[0].to_u32() << 16 | bytes[n >> 1].to_u32() << 24 | bytes[n - 1].to_u32() | n.to_u32() << 8
+}
+
+@inline
+priv fn halves_apart(x: u64) -> u64 { (x & 0xffff_ffff) ^ (x >> 32) }
+
+/// [[xxh3_64]] of at most [[SHORT]] bytes.
+@overflow(wrap)
+priv fn short_64(bytes: [u8], seed: u64) -> u64 {
+    let n = bytes.len()
+    if n > 128 { return medium_64(bytes, seed) }
+    if n > 16 {
+        let sum = n * PRIME64_1
+        for i in 0..(n - 1) / 32 + 1 {
+            sum = sum + mixed(bytes, i * 16, SECRET[i * 4], SECRET[i * 4 + 1], seed)
+            sum = sum + mixed(bytes, n - i * 16 - 16, SECRET[i * 4 + 2], SECRET[i * 4 + 3], seed)
+        }
+        return avalanche(sum)
+    }
+    if n > 8 {
+        let low = std.bytes.load_u64_le(bytes, 0) ^ ((SECRET[3] ^ SECRET[4]) + seed)
+        let high = std.bytes.load_u64_le(bytes, n - 8) ^ ((SECRET[5] ^ SECRET[6]) - seed)
+        return avalanche(n + low.swap_bytes() + high + folded(low, high))
+    }
+    if n >= 4 {
+        let words = std.bytes.load_u32_le(bytes, 0).to_u64() << 32 | std.bytes.load_u32_le(bytes, n - 4).to_u64()
+        let x = words ^ ((SECRET[1] ^ SECRET[2]) - spread(seed))
+        let y = (x ^ x.rotate_left(49) ^ x.rotate_left(24)) * PRIME_MX2
+        let z = (y ^ ((y >> 35) + n)) * PRIME_MX2
+        return z ^ (z >> 28)
+    }
+    if n > 0 { return avalanche_64(tiny_word(bytes).to_u64() ^ (halves_apart(SECRET[0]) + seed)) }
+    avalanche_64(seed ^ SECRET[7] ^ SECRET[8])
+}
+
+@inline
+priv fn spread(seed: u64) -> u64 { seed ^ seed.to_u32().swap_bytes().to_u64() << 32 }
+
+@overflow(wrap)
+@inline(never)
+priv fn medium_64(bytes: [u8], seed: u64) -> u64 {
+    let n = bytes.len()
+    let sum = n * PRIME64_1
+    for i in 0u64..8 { sum = sum + mixed(bytes, i * 16, SECRET[i * 2], SECRET[i * 2 + 1], seed) }
+    sum = avalanche(sum)
+    for i in 8..n / 16 {
+        sum = sum + mixed(bytes, i * 16, SECRET_FROM_3[i * 2 - 16], SECRET_FROM_3[i * 2 - 15], seed)
+    }
+    avalanche(sum + mixed(bytes, n - 16, word_at(SECRET, 119), word_at(SECRET, 127), seed))
+}
+
+/// [[xxh3_128]] of at most [[SHORT]] bytes.
+@overflow(wrap)
+priv fn short_128(bytes: [u8]) -> Hash128 {
+    let n = bytes.len()
+    if n > 16 { return medium_128(bytes) }
+    if n > 8 {
+        let low = std.bytes.load_u64_le(bytes, 0)
+        let high = std.bytes.load_u64_le(bytes, n - 8)
+        let first = (low ^ high ^ SECRET[4] ^ SECRET[5]).mul_wide(PRIME64_1)
+        let keyed = high ^ SECRET[6] ^ SECRET[7]
+        let upper = first.hi + keyed + (keyed & 0xffff_ffff) * (PRIME32_2 - 1)
+        let lower = (first.lo + ((n - 1) << 54)) ^ upper.swap_bytes()
+        let second = lower.mul_wide(PRIME64_2)
+        return Hash128 { low: avalanche(second.lo), high: avalanche(second.hi + upper * PRIME64_2) }
+    }
+    if n >= 4 {
+        let words = std.bytes.load_u32_le(bytes, 0).to_u64() | std.bytes.load_u32_le(bytes, n - 4).to_u64() << 32
+        let wide = (words ^ SECRET[2] ^ SECRET[3]).mul_wide(PRIME64_1 + (n << 2))
+        let high = wide.hi + (wide.lo << 1)
+        let low = wide.lo ^ (high >> 3)
+        low = (low ^ (low >> 35)) * PRIME_MX2
+        return Hash128 { low: low ^ (low >> 28), high: avalanche(high) }
+    }
+    if n > 0 {
+        let low = tiny_word(bytes)
+        let high = low.swap_bytes().rotate_left(13)
+        return Hash128 {
+            low: avalanche_64(low.to_u64() ^ halves_apart(SECRET[0]))
+            high: avalanche_64(high.to_u64() ^ halves_apart(SECRET[1]))
+        }
+    }
+    Hash128 { low: avalanche_64(SECRET[8] ^ SECRET[9]), high: avalanche_64(SECRET[10] ^ SECRET[11]) }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn medium_128(bytes: [u8]) -> Hash128 {
+    let n = bytes.len()
+    let pair = Hash128 { low: n * PRIME64_1, high: 0 }
+    if n <= 128 {
+        let rounds = (n - 1) / 32 + 1
+        for back in 1..rounds + 1 {
+            let i = rounds - back
+            pair.mix(bytes, i * 16, n - i * 16 - 16, SECRET[i * 4..i * 4 + 4])
+        }
+    } else {
+        for i in 0u64..4 { pair.mix(bytes, i * 32, i * 32 + 16, SECRET[i * 4..i * 4 + 4]) }
+        pair = Hash128 { low: avalanche(pair.low), high: avalanche(pair.high) }
+        for i in 4..n / 32 {
+            pair.mix(bytes, i * 32, i * 32 + 16, SECRET_FROM_3[i * 4 - 16..i * 4 - 12])
+        }
+        let words: [u64; 4] =
+            [word_at(SECRET, 103), word_at(SECRET, 111), word_at(SECRET, 119), word_at(SECRET, 127)]
+        pair.mix(bytes, n - 16, n - 32, words)
+    }
+    let mixed = pair.low * PRIME64_1 + pair.high * PRIME64_4 + n * PRIME64_2
+    Hash128 { low: avalanche(pair.low + pair.high), high: 0 - avalanche(mixed) }
+}
+
+/// Mixes in the sixteen bytes at `first` and those at `second`.
+@overflow(wrap)
+@inline
+priv fn Hash128.mix(mut h: Hash128, bytes: [u8], first: u64, second: u64, secret: [u64]) {
+    let low = h.low + mixed(bytes, first, secret[0], secret[1], 0)
+    let high = h.high + mixed(bytes, second, secret[2], secret[3], 0)
+    h.low = low ^ (std.bytes.load_u64_le(bytes, second) + std.bytes.load_u64_le(bytes, second + 8))
+    h.high = high ^ (std.bytes.load_u64_le(bytes, first) + std.bytes.load_u64_le(bytes, first + 8))
+}

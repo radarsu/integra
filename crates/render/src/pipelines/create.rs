@@ -4,6 +4,7 @@
 
 use super::spec::{COVER_OVER, depth_first, over_depth, solid};
 use super::*;
+use crate::vfx::{MESH_BUFFERS, RIBBON_BUFFERS, SPRITE_BUFFERS};
 
 /// The half-resolution soft sprites' module for a scene multisampled or not (soft_half.rs).
 fn soft_half_module(multisampled: bool) -> &'static str {
@@ -161,9 +162,6 @@ pub(crate) async fn create_pipelines(
     let effects_module = shaders.get("effects");
     let vfx_module = shaders.get("vfx");
     let vfx_layout = pipeline_layout("vfx", &[Some(&view_b), Some(&layouts.vfx)]);
-    let vfx_sprite_buffers = crate::vfx::sprite_buffers();
-    let vfx_ribbon_buffers = crate::vfx::ribbon_buffers();
-    let vfx_mesh_buffers = crate::vfx::mesh_buffers();
     let half_module = shaders.get(soft_half_module(msaa && caps.msaa4));
     let half_layouts = half_module.map(|_| {
         let m = usize::from(msaa && caps.msaa4);
@@ -204,48 +202,23 @@ pub(crate) async fn create_pipelines(
         0 => Float32x3, 1 => Float32x3, 7 => Float32x4, 8 => Float32x2,
         2 => Uint8x4, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32, 6 => Uint32, 9 => Float32x3
     ];
-    let shape_buffers = [
-        Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &SHAPE_VERTEX,
-        }),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<Instance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &SHAPE_INSTANCE,
-        }),
+    const SHAPE_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
+        Some(gpu::rows(size_of::<Vertex>(), wgpu::VertexStepMode::Vertex, &SHAPE_VERTEX)),
+        Some(gpu::rows(size_of::<Instance>(), wgpu::VertexStepMode::Instance, &SHAPE_INSTANCE)),
     ];
-    let guide_buffers = [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<GuideVertex>() as u64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &guides::ATTRIBUTES,
-    })];
+    const GUIDES: wgpu::VertexBufferLayout<'static> =
+        gpu::rows(size_of::<GuideVertex>(), wgpu::VertexStepMode::Vertex, &guides::ATTRIBUTES);
+    const GUIDE_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] = [Some(GUIDES)];
     // The guides' tags, one per vertex, beside them (the tags pass's only: tags.rs).
     const TAG: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![8 => Uint32];
-    let tag_guide_buffers = [
-        guide_buffers[0].clone(),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<u32>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &TAG,
-        }),
-    ];
-    let effect_particle_buffers = [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<EffectParticle>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &effects::PARTICLE_ATTRIBUTES,
-    })];
-    let patch_buffers = [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<Patch>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &effects::PATCH_ATTRIBUTES,
-    })];
-    let model_buffers = [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<ModelVertex>() as u64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &MODEL,
-    })];
+    const TAG_GUIDE_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] =
+        [Some(GUIDES), Some(gpu::rows(size_of::<u32>(), wgpu::VertexStepMode::Vertex, &TAG))];
+    const EFFECT_PARTICLE_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+        [Some(gpu::rows(size_of::<EffectParticle>(), wgpu::VertexStepMode::Instance, &effects::PARTICLE_ATTRIBUTES))];
+    const PATCH_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+        [Some(gpu::rows(size_of::<Patch>(), wgpu::VertexStepMode::Instance, &effects::PATCH_ATTRIBUTES))];
+    const MODEL_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+        [Some(gpu::rows(size_of::<ModelVertex>(), wgpu::VertexStepMode::Vertex, &MODEL))];
 
     let samples = if msaa && caps.msaa4 { 4 } else { 1 };
     let main =
@@ -270,7 +243,7 @@ pub(crate) async fn create_pipelines(
         strip: false,
         solid: false,
     };
-    let shapes = &shape_buffers[..];
+    let shapes = &SHAPE_BUFFERS[..];
     // Static meshes in the format they are uploaded in.
     let static_mesh::VertexLayouts { meshes, built, textured, merged, merged_plain, merged_plain_positions } =
         static_mesh::vertex_layouts(want.packed);
@@ -279,9 +252,8 @@ pub(crate) async fn create_pipelines(
     // Shattered meshes': a static mesh's vertices, then their fragments' and their launches.
     let shatter_mesh = [meshes[0].clone(), Some(crate::shatter::gpu::FRAGMENT_BUFFER), Some(crate::shatter::gpu::LAUNCH_BUFFER)];
     let shatter_built = [built[0].clone(), Some(crate::shatter::gpu::FRAGMENT_BUFFER), Some(crate::shatter::gpu::LAUNCH_BUFFER)];
-    let models = &model_buffers[..];
-    let strand_buffers = strands::buffers();
-    let strand_points = &strand_buffers[..];
+    let models = &MODEL_BUFFERS[..];
+    let strand_points = &strands::BUFFERS[..];
 
     let post_target = if caps.float { FLOAT_FORMAT } else { caps.hdr };
     let full = async |fragment, format| {
@@ -444,7 +416,7 @@ pub(crate) async fn create_pipelines(
                                 module,
                                 "vs_tag_guide",
                                 Some("fs_tag_guide"),
-                                &tag_guide_buffers,
+                                &TAG_GUIDE_BUFFERS,
                                 None,
                                 into,
                             )
@@ -877,7 +849,7 @@ pub(crate) async fn create_pipelines(
         },
         textured_main: if world {
             Some(
-                b.pipeline(spec(
+                b.pipeline(over_depth(spec(
                     "textured",
                     &textured_layout,
                     &mesh_module,
@@ -886,7 +858,7 @@ pub(crate) async fn create_pipelines(
                     textured,
                     back,
                     main,
-                ))
+                )))
                 .await,
             )
         } else {
@@ -1107,7 +1079,7 @@ pub(crate) async fn create_pipelines(
                         guide_module.expect("world shader requested"),
                         "vs_guide",
                         Some("fs_guide"),
-                        &guide_buffers,
+                        &GUIDE_BUFFERS,
                         None,
                         main,
                     )
@@ -1129,7 +1101,7 @@ pub(crate) async fn create_pipelines(
                         guide_module.expect("world shader requested"),
                         "vs_guide_hidden",
                         Some("fs_guide_hidden"),
-                        &guide_buffers,
+                        &GUIDE_BUFFERS,
                         None,
                         main,
                     )
@@ -1151,7 +1123,7 @@ pub(crate) async fn create_pipelines(
                         effects_module.expect("world shader requested"),
                         "vs_patch",
                         Some("fs_patch"),
-                        &patch_buffers,
+                        &PATCH_BUFFERS,
                         None,
                         main,
                     )
@@ -1174,7 +1146,7 @@ pub(crate) async fn create_pipelines(
                         vfx_module.expect("world shader requested"),
                         "vs_sprite",
                         Some("fs_sprite"),
-                        &vfx_sprite_buffers,
+                        &SPRITE_BUFFERS,
                         None,
                         main,
                     )
@@ -1196,7 +1168,7 @@ pub(crate) async fn create_pipelines(
                         vfx_module.expect("world shader requested"),
                         "vs_ribbon",
                         Some("fs_ribbon"),
-                        &vfx_ribbon_buffers,
+                        &RIBBON_BUFFERS,
                         None,
                         main,
                     )
@@ -1218,7 +1190,7 @@ pub(crate) async fn create_pipelines(
                         vfx_module.expect("world shader requested"),
                         "vs_mesh",
                         Some("fs_mesh"),
-                        &vfx_mesh_buffers,
+                        &MESH_BUFFERS,
                         None,
                         main,
                     )
@@ -1246,11 +1218,11 @@ pub(crate) async fn create_pipelines(
                     ..spec(label, layout, module, vertex, Some(fragment), buffers, None, pushes)
                 };
                 Some([
-                    b.pipeline(distort("vfx distort sprites", "vs_sprite", "fs_distort_sprite", &vfx_sprite_buffers, true))
+                    b.pipeline(distort("vfx distort sprites", "vs_sprite", "fs_distort_sprite", &SPRITE_BUFFERS, true))
                         .await,
-                    b.pipeline(distort("vfx distort ribbons", "vs_ribbon", "fs_distort_ribbon", &vfx_ribbon_buffers, false))
+                    b.pipeline(distort("vfx distort ribbons", "vs_ribbon", "fs_distort_ribbon", &RIBBON_BUFFERS, false))
                         .await,
-                    b.pipeline(distort("vfx distort meshes", "vs_mesh", "fs_distort_mesh", &vfx_mesh_buffers, false))
+                    b.pipeline(distort("vfx distort meshes", "vs_mesh", "fs_distort_mesh", &MESH_BUFFERS, false))
                         .await,
                     b.pipeline(PipelineSpec {
                         depth_write: false,
@@ -1287,7 +1259,7 @@ pub(crate) async fn create_pipelines(
                         depth_test: DepthTest::NearerOrEqual,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         strip: true,
-                        ..spec("vfx sprites half", &vfx_layout, vfx, "vs_sprite", Some("fs_sprite"), &vfx_sprite_buffers, None, half)
+                        ..spec("vfx sprites half", &vfx_layout, vfx, "vs_sprite", Some("fs_sprite"), &SPRITE_BUFFERS, None, half)
                     })
                     .await,
                     b.pipeline(PipelineSpec {
@@ -1339,7 +1311,7 @@ pub(crate) async fn create_pipelines(
                         effects_module.expect("world shader requested"),
                         "vs_particle",
                         Some("fs_particle"),
-                        &effect_particle_buffers,
+                        &EFFECT_PARTICLE_BUFFERS,
                         None,
                         main,
                     )

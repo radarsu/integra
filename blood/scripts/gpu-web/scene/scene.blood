@@ -1,0 +1,136 @@
+/// A recorded scene (`scripts/record-scenes.sh`) drawn in a browser by the whole renderer, a call of it at a time, and
+/// the last picture it comes to read back for the page to compare with the Rust's.
+namespace scene
+
+/// What a step comes to.
+const WORKING: u32 = 0
+const DRAWN: u32 = 1
+const FAILED: u32 = 2
+
+/// Milliseconds of the scene's calls a step goes through before the browser has its turn.
+const STEP_MS: u64 = 40
+
+struct Stage {
+    tape: ig.render.SceneTape
+    renderer: ig.render.Renderer
+    ask: ig.render.SceneAsk
+    flat: bool
+    samples: u32
+    reading: Option<ig.render.PictureRead> = .None
+    picture: Vec<u8> = []
+    state: u32 = 0
+    said: str = ""
+}
+
+/// Opens a renderer for the scene in `bytes`, at tier `High` or `Fallback`, `flat` or not, a still's pixels sampled
+/// `samples` times (0: as recorded). 0 where there is no device or no frame.
+@export("open_scene")
+pub fn open_scene(bytes: [u8], high: u32, flat: u32, samples: u32) -> u64 {
+    let tape = ig.render.SceneTape.new(bytes.to_vec())
+    let ask = tape.ask() ?? return 0
+    provide { ig.gpu.Driver, ig.render.Shaders } {
+        let gpu = ig.render.open_gpu() ?? { return 0 }
+        let tier: Option<ig.render.Tier> = if high == 1 { .None } else { .Some(.Fallback) }
+        let stage = Stage {
+            tape, ask, flat: flat == 1, samples
+            renderer: ig.render.Renderer.on_image(move gpu, ask.size, .{ settings: asked(ask, flat == 1, samples), tier })
+        }
+        std.hot.box_new<Stage>(move stage)
+    }
+}
+
+/// Goes on with the scene: `WORKING`, `DRAWN` once the last picture is back, or `FAILED`.
+@export("step_scene")
+pub fn step_scene(handle: u64) -> u32 {
+    let .Some(stage) = std.hot.try_box_take<Stage>(handle) else { return FAILED }
+    defer { std.hot.box_put<Stage>(handle, move stage) }
+    provide { ig.gpu.Driver } {
+        let failed: Option<str> = try { stage.step()?; .None } catch {
+            ig.model.Unreadable { why } => .Some(why)
+            std.json.Bad { expected, .. } => .Some("expected $expected")
+            fault => .Some("$fault")
+        }
+        if failed is .Some(why) {
+            stage.state = FAILED
+            stage.said = why
+        }
+    }
+    stage.state
+}
+
+/// The picture's width, and its height above that.
+@export("size_of_scene")
+pub fn size_of_scene(handle: u64) -> u32 {
+    let .Some(stage) = std.hot.try_box_take<Stage>(handle) else { return 0 }
+    defer { std.hot.box_put<Stage>(handle, move stage) }
+    stage.ask.size.width | stage.ask.size.height << 16
+}
+
+/// The picture into `out`: RGBA, row by row from the top.
+@export("read_scene")
+pub fn read_scene(handle: u64, mut out: [u8]) {
+    let .Some(stage) = std.hot.try_box_take<Stage>(handle) else { return }
+    defer { std.hot.box_put<Stage>(handle, move stage) }
+    let _ = std.slice.copy_bytes(mut out, stage.picture)
+}
+
+/// What draws, and what went wrong: UTF-8 into `out`, whose length it returns.
+@export("say_scene")
+pub fn say_scene(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(stage) = std.hot.try_box_take<Stage>(handle) else { return 0 }
+    defer { std.hot.box_put<Stage>(handle, move stage) }
+    let gpu: ig.gpu.Gpu = stage.renderer.core.gpu
+    let tier = if stage.renderer.core.is_high() { "High" } else { "Fallback" }
+    let said = "${gpu.info.name} (${gpu.info.driver}), $tier, ${stage.renderer.frames()} frames ${stage.said}"
+    for fault in gpu.faults { said = "$said\n${fault.count}x ${fault.message}" }
+    if gpu.lost is .Some(why) { said = "$said\nlost: $why" }
+    std.slice.copy_bytes(mut out, said).to_u32()
+}
+
+/// The settings a frame is drawn with here instead of those it was recorded with.
+fn asked(ask: ig.render.SceneAsk, flat: bool, samples: u32) -> ig.render.Settings {
+    let recorded = ask.settings
+    ig.render.Settings {
+        gpu_timing: false, flat: flat || recorded.flat
+        image_samples: if samples == 0 { recorded.image_samples } else { samples }, ..recorded
+    }
+}
+
+fn Stage.step(mut s: Stage) needs { ig.gpu.Driver } fails {
+    ig.model.Unreadable, std.json.Bad, ig.render.RenderFault
+} {
+    if s.state != WORKING { return }
+    let since = std.perf.now_ns()
+    if std.mem.take(mut s.reading) is .Some(read) {
+        s.renderer.core.gpu.flush()
+        if read.is_back(s.renderer.core) {
+            s.picture = s.renderer.finish_reading(move read)?
+            s.state = DRAWN
+        } else {
+            s.reading = .Some(move read)
+        }
+        return
+    }
+    while std.perf.now_ns() - since < STEP_MS * 1_000_000 {
+        match s.tape.play(mut s.renderer)? {
+            .Given => {}
+            .End => {
+                s.reading = .Some(s.renderer.start_reading()?)
+                break
+            }
+            .Frame { ask, frame } => {
+                s.ask = ask.clone()
+                s.renderer.resize(ask.size)
+                s.renderer.set_settings(asked(ask, s.flat, s.samples))
+                let figures = frame.figures()
+                if ask.still {
+                    s.renderer.render_still(frame.frame(figures))?
+                } else {
+                    s.renderer.draw(frame.frame(figures))
+                }
+                break
+            }
+        }
+    }
+    s.renderer.core.gpu.flush()
+}

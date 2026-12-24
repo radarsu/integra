@@ -1,0 +1,109 @@
+/// Mipmaps on the GPU, one pass a level, on WebGPU and WebGL2 alike: a model's three surface maps (weighted by
+/// area, odd sizes too), and an impostor's atlas (weighted by coverage, so the empty texels round a silhouette
+/// do not darken it).
+///
+/// Each pass over surface maps samples the levels above the one it writes, the shader picking the level, so on
+/// WebGL2 a level costs three attachments, each map's `TEXTURE_MAX_LEVEL` and one draw.
+namespace ig.render
+
+/// A model's three maps (`SURFACE_FORMATS`: colour, normals, occlusion with roughness and metalness) on the GPU
+/// with their mip chains; levels whose longer side is over `most` texels are left out.
+pub fn upload_surface_maps(mut core: Core, size: Size, maps: [[u8]], most: u32) -> [ig.gpu.Texture; 3]
+    requires maps.len == 3 {
+    surface_maps(mut core, size, maps, most, ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST)
+}
+
+/// `upload_surface_maps`, what is kept made for `usage`: a test reads it back too.
+priv fn surface_maps(
+    mut core: Core,
+    size: Size,
+    maps: [[u8]],
+    most: u32,
+    usage: u32,
+) -> [ig.gpu.Texture; 3]
+    requires maps.len == 3 {
+    let levels = level_count(size)
+    let full: Vec<ig.gpu.Texture> = []
+    for i in 0..3 {
+        let texture = core.gpu.create_texture(.{
+            label: "surface mip chain", width: size.width, height: size.height, mips: levels, format: SURFACE_FORMATS[i]
+            usage: usage | ig.gpu.TextureUsage.RENDER_ATTACHMENT | ig.gpu.TextureUsage.COPY_SRC
+        })
+        core.write_texture(.{ texture }, maps[i], .{}, level_extent(size, 0))
+        full.push(texture)
+    }
+    if levels > 1 { filter_surface_maps(mut core, full, levels) }
+    let dropped: u32 = 0
+    while dropped + 1 < levels && std.num.max(size.width, size.height) >> dropped > most { dropped += 1 }
+    if dropped == 0 { return [full[0], full[1], full[2]] }
+    // The levels kept go into textures of their own, and the full chains are let go of.
+    let kept: Vec<ig.gpu.Texture> = []
+    let encoder = core.gpu.encoder("surface mip drop")
+    let first = level_extent(size, dropped)
+    for i in 0..3 {
+        let texture = core.gpu.create_texture(.{
+            label: "surface mip chain", width: first.width, height: first.height, mips: levels - dropped
+            format: SURFACE_FORMATS[i], usage
+        })
+        for mip: u32 in 0..levels - dropped {
+            let extent = level_extent(size, mip + dropped)
+            encoder.copy_texture(.{ texture: full[i], mip: mip + dropped }, .{ texture, mip }, extent)
+        }
+        kept.push(texture)
+    }
+    core.gpu.submit(move encoder)
+    for texture in full { core.gpu.destroy_texture(texture) }
+    [kept[0], kept[1], kept[2]]
+}
+
+priv fn filter_surface_maps(mut core: Core, maps: [ig.gpu.Texture], levels: u32) {
+    let pipeline = core.pipe(.SurfaceMipmaps) ?? return
+    let scratch = Held {}
+    let encoder = core.gpu.encoder("surface mipmaps")
+    for mip: u32 in 1..levels {
+        let entries: Vec<ig.gpu.BindEntry> = [sampler_of(3, core.samplers.linear)]
+        let targets: Vec<ig.gpu.ColorAttachment> = []
+        for i in 0..3 {
+            entries.push(view_at(i.to_u32(), scratch.view(mut core, maps[i], .{ mips: .Some(mip) })))
+            let view = scratch.view(mut core, maps[i], .{ base_mip: mip, mips: .Some(1) })
+            targets.push(.{ view, load: .Clear(.{}) })
+        }
+        let group = scratch.group(mut core, "mipmap sources", .Mipmaps, entries)
+        let pass = encoder.render_pass(.{ label: "surface mip level", color: targets })
+        pass.set_pipeline(pipeline)
+        pass.set_bind_group(0, group)
+        // The vertices drawn name the source level (mipmaps.wgsl).
+        pass.draw(3, 1, 3 * (mip - 1))
+        pass.end(mut encoder)
+    }
+    core.gpu.submit(move encoder)
+    scratch.release(mut core)
+}
+
+/// Fills levels 1.. of an impostor's atlas (`IMPOSTOR_ALBEDO` and `IMPOSTOR_DETAIL`, square, a power of two)
+/// from level 0. `scratch` holds what the passes bind, to be let go of once `encoder` is submitted.
+pub fn covered_levels(
+    mut core: Core,
+    mut encoder: ig.gpu.Encoder,
+    mut scratch: Held,
+    albedo: ig.gpu.Texture,
+    detail: ig.gpu.Texture,
+) {
+    let pipeline = core.pipe(.ImpostorLevels) ?? return
+    let info = core.gpu.texture_info(albedo) ?? return
+    for mip: u32 in 1..info.mips {
+        let entries: Vec<ig.gpu.BindEntry> = []
+        let targets: Vec<ig.gpu.ColorAttachment> = []
+        for (binding, texture) in [(0u32, albedo), (1, detail)] {
+            entries.push(view_at(binding, scratch.view(mut core, texture, .{ base_mip: mip - 1, mips: .Some(1) })))
+            let view = scratch.view(mut core, texture, .{ base_mip: mip, mips: .Some(1) })
+            targets.push(.{ view, load: .Clear(.{}) })
+        }
+        let group = scratch.group(mut core, "impostor level", .ImpostorLevel, entries)
+        let pass = encoder.render_pass(.{ label: "impostor level", color: targets })
+        pass.set_pipeline(pipeline)
+        pass.set_bind_group(0, group)
+        pass.draw(3)
+        pass.end(mut encoder)
+    }
+}

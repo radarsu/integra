@@ -1,0 +1,230 @@
+/// Meshing a field: sampled on a grid, its surface found cell by cell (surface nets), cut where its material changes.
+namespace ig.model
+
+/// A grid of points `origin + (i, j, k) * res`, x fastest.
+@derive(Copy, Eq, Show)
+pub struct SampleGrid { pub origin: ig.math.Vec3, pub res: f32, pub n: [u64; 3] }
+
+@inline
+priv fn SampleGrid.point(g: SampleGrid, i: u64, j: u64, k: u64) -> ig.math.Vec3 {
+    g.origin.add(ig.math.vec3(i.to_f32(), j.to_f32(), k.to_f32()).scale(g.res))
+}
+
+/// Grid points along a side of the blocks the field is sampled in, each asking only the parts that reach it.
+priv const SAMPLE_BLOCK: u64 = 8
+
+/// `field` at every point of `grid` ([[FAR]] where no part that adds material reaches), the layers of blocks in
+/// parallel.
+priv fn sample_grid(field: Field, grid: SampleGrid) -> Vec<f32> needs { std.tasks.Tasks } {
+    let slabs: Vec<u64> = Vec.from_fn((grid.n[2] + SAMPLE_BLOCK - 1) / SAMPLE_BLOCK, { k => k * SAMPLE_BLOCK })
+    let out: Vec<f32> = Vec.with_capacity(grid.n[0] * grid.n[1] * grid.n[2])
+    for slab in std.tasks.par_map_dynamic(slabs, 1, { from => sample_slab(field, grid, from) }) {
+        for v in slab { out.push(v) }
+    }
+    out
+}
+
+/// The points of `grid` from layer `from` (along z) for a block's depth.
+priv fn sample_slab(field: Field, grid: SampleGrid, from: u64) -> Vec<f32> {
+    let (nx, ny) = (grid.n[0], grid.n[1])
+    let to = std.num.min(from + SAMPLE_BLOCK, grid.n[2])
+    let values: Vec<f32> = Vec.filled(nx * ny * (to - from), FAR)
+    let nudge = grid.res * 1e-3
+    for bj in 0..(ny + SAMPLE_BLOCK - 1) / SAMPLE_BLOCK {
+        let j0 = bj * SAMPLE_BLOCK
+        let j1 = std.num.min(j0 + SAMPLE_BLOCK, ny)
+        for bi in 0..(nx + SAMPLE_BLOCK - 1) / SAMPLE_BLOCK {
+            let i0 = bi * SAMPLE_BLOCK
+            let i1 = std.num.min(i0 + SAMPLE_BLOCK, nx)
+            let lo = grid.point(i0, j0, from)
+            let hi = grid.point(i1 - 1, j1 - 1, to - 1)
+            let near = field.candidates(lo.add(hi).scale(0.5), hi.sub(lo).length() * 0.5)
+            if !near.any({ c => field.prims[c].part.op == .Add }) { continue }
+            for k in from..to {
+                for j in j0..j1 {
+                    for i in i0..i1 {
+                        let d = field.with_candidates(grid.point(i, j, k), near).distance
+                        // A sample exactly on the surface makes the cells on both sides project to one point (a
+                        // zero-area fold): nudge it outside.
+                        values[((k - from) * ny + j) * nx + i] = if d.abs() < nudge { nudge } else { d }
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+/// No vertex in a cell.
+priv const NO_CELL: u32 = std.u32.MAX
+
+/// The surface of the field sampled as `values` (negative inside): its vertices (one per cell the surface crosses, at
+/// the mean of where it crosses the cell's edges) and the outward-facing triangles (two per grid edge the surface
+/// crosses).
+pub fn SampleGrid.surface_nets(g: SampleGrid, values: [f32]) -> (Vec<ig.math.Vec3>, Vec<ig.math.Triangle>) {
+    let (nx, ny, nz) = (g.n[0], g.n[1], g.n[2])
+    let row = nx
+    let layer = nx * ny
+    // The vertex of the cell whose lowest corner is each grid point.
+    let cell: Vec<u32> = Vec.filled(values.len(), NO_CELL)
+    let positions: Vec<ig.math.Vec3> = []
+    for k in 0..nz - 1 {
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let at = (k * ny + j) * nx + i
+                let v: [f32; 8] = [
+                    values[at], values[at + 1], values[at + row], values[at + row + 1],
+                    values[at + layer], values[at + layer + 1], values[at + layer + row], values[at + layer + row + 1],
+                ]
+                let inside = 0u64
+                for x in v { if x < 0.0 { inside += 1 } }
+                if inside == 0 || inside == 8 { continue }
+                cell[at] = positions.len().to_u32()
+                positions.push(g.cell_vertex(i, j, k, v))
+            }
+        }
+    }
+    let triangles: Vec<ig.math.Triangle> = []
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let at = (k * ny + j) * nx + i
+                let inside = values[at] < 0.0
+                // Each edge from this point, the four cells around it counter-clockwise seen from its end.
+                if i + 1 < nx && j >= 1 && k >= 1 && j + 1 < ny && k + 1 < nz && inside != (values[at + 1] < 0.0) {
+                    push_quad(mut triangles, positions, [cell[at - row - layer], cell[at - layer], cell[at], cell[at - row]], inside)
+                }
+                if j + 1 < ny && i >= 1 && k >= 1 && i + 1 < nx && k + 1 < nz && inside != (values[at + row] < 0.0) {
+                    push_quad(mut triangles, positions, [cell[at - 1 - layer], cell[at - 1], cell[at], cell[at - layer]], inside)
+                }
+                if k + 1 < nz && i >= 1 && j >= 1 && i + 1 < nx && j + 1 < ny && inside != (values[at + layer] < 0.0) {
+                    push_quad(mut triangles, positions, [cell[at - 1 - row], cell[at - row], cell[at], cell[at - 1]], inside)
+                }
+            }
+        }
+    }
+    (positions, triangles)
+}
+
+/// The mean of where the surface crosses the edges of the cell at `i`, `j`, `k`, whose corners (x lowest bit) are `v`.
+priv fn SampleGrid.cell_vertex(g: SampleGrid, i: u64, j: u64, k: u64, v: [f32; 8]) -> ig.math.Vec3 {
+    let sum = ig.math.Vec3.ZERO
+    let count: f32 = 0.0
+    for from in 0u64..8 {
+        for bit in [1u64, 2, 4] {
+            let to = from | bit
+            if from & bit != 0 || (v[from] < 0.0) == (v[to] < 0.0) { continue }
+            let t = v[from] / (v[from] - v[to])
+            let a = g.point(i + (from & 1), j + (from >> 1 & 1), k + (from >> 2))
+            let b = g.point(i + (to & 1), j + (to >> 1 & 1), k + (to >> 2))
+            sum = sum.add(a.lerp(b, t))
+            count += 1.0
+        }
+    }
+    sum.over(count)
+}
+
+/// Two triangles for a quad, split along its shorter diagonal. `forward`: the quad's listed order faces outwards (the
+/// edge starts inside).
+priv fn push_quad(mut out: Vec<ig.math.Triangle>, positions: [ig.math.Vec3], quad: [u32; 4], forward: bool) {
+    for q in quad { if q == NO_CELL { return } }
+    let (a, b, c, d) = if forward { (quad[0], quad[1], quad[2], quad[3]) } else { (quad[3], quad[2], quad[1], quad[0]) }
+    let across = positions[a.to_u64()].distance(positions[c.to_u64()])
+    if across <= positions[b.to_u64()].distance(positions[d.to_u64()]) {
+        out.push(ig.math.Triangle { a, b, c })
+        out.push(ig.math.Triangle { a, b: c, c: d })
+    } else {
+        out.push(ig.math.Triangle { a, b, c: d })
+        out.push(ig.math.Triangle { a: b, b: c, c: d })
+    }
+}
+
+// ---- material boundaries -------------------------------------------------------------------------
+
+/// A surface cut along the lines where its material changes.
+priv struct MaterialMesh {
+    positions: Vec<ig.math.Vec3>
+    materials: Vec<u8>
+    indices: Vec<u32> = []
+    /// Where the material changes along an edge.
+    crossings: Map<CutEdge, ig.math.Vec3> = Map.new()
+    /// The vertex for a crossing on the side of a material.
+    sides: Map<MaterialSide, u32> = Map.new()
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MaterialSide { edge: CutEdge, material: u8 }
+
+priv fn field_material(field: Field, p: ig.math.Vec3) -> u8 { field.sample(p).material ?? 0 }
+
+/// `triangles` over `positions`, each corner with the material of `field` there, cut where it changes.
+priv fn cut_materials(field: Field, move positions: Vec<ig.math.Vec3>, triangles: [ig.math.Triangle]) -> MaterialMesh {
+    let materials: Vec<u8> = [field_material(field, p) for p in positions]
+    let mesh = MaterialMesh { positions, materials }
+    for t in triangles { mesh.triangle(field, [t.a, t.b, t.c]) }
+    mesh
+}
+
+priv fn MaterialMesh.push(mut m: MaterialMesh, p: ig.math.Vec3, material: u8) -> u32 {
+    m.positions.push(p)
+    m.materials.push(material)
+    (m.positions.len() - 1).to_u32()
+}
+
+/// The vertex where the material changes on edge `u`–`v`, on the side of `material`.
+priv fn MaterialMesh.crossing(mut m: MaterialMesh, field: Field, u: u32, v: u32, material: u8) -> u32 {
+    let edge = CutEdge { from: std.num.min(u, v), to: std.num.max(u, v) }
+    let key = MaterialSide { edge, material }
+    if m.sides.lookup(key) is .Some(i) { return i }
+    let at = ig.math.Vec3.ZERO
+    if m.crossings.lookup(edge) is .Some(known) {
+        at = known
+    } else {
+        let from = m.positions[edge.from.to_u64()]
+        let to = m.positions[edge.to.to_u64()]
+        let start = m.materials[edge.from.to_u64()]
+        at = from.lerp(to, halved({ mid => field_material(field, from.lerp(to, mid)) == start }))
+        m.crossings.insert(edge, at)
+    }
+    let i = m.push(at, material)
+    m.sides.insert(key, i)
+    i
+}
+
+/// Append a triangle unless two of its corners coincide (a crossing that landed on a corner).
+priv fn MaterialMesh.emit(mut m: MaterialMesh, a: u32, b: u32, c: u32) {
+    if !is_open(m.positions[a.to_u64()], m.positions[b.to_u64()], m.positions[c.to_u64()]) { return }
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+}
+
+priv fn MaterialMesh.triangle(mut m: MaterialMesh, field: Field, t: [u32; 3]) {
+    let own: [u8; 3] = [m.materials[t[0].to_u64()], m.materials[t[1].to_u64()], m.materials[t[2].to_u64()]]
+    if own[0] == own[1] && own[1] == own[2] {
+        m.emit(t[0], t[1], t[2])
+        return
+    }
+    if own[0] != own[1] && own[1] != own[2] && own[2] != own[0] {
+        let middle = m.positions[t[0].to_u64()].add(m.positions[t[1].to_u64()]).add(m.positions[t[2].to_u64()]).over(3.0)
+        for k in 0u64..3 {
+            let to_next = m.crossing(field, t[k], t[(k + 1) % 3], own[k])
+            let to_prev = m.crossing(field, t[(k + 2) % 3], t[k], own[k])
+            let centre = m.push(middle, own[k])
+            m.emit(t[k], to_next, centre)
+            m.emit(t[k], centre, to_prev)
+        }
+        return
+    }
+    // Two corners share a material: rotated so they are `a` and `b`, the odd one `c`.
+    let k: u64 = if own[0] == own[1] { 0 } else if own[1] == own[2] { 1 } else { 2 }
+    let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3])
+    let odd = own[(k + 2) % 3]
+    let near_a = m.crossing(field, c, a, own[k])
+    let near_b = m.crossing(field, b, c, own[k])
+    let far_a = m.crossing(field, c, a, odd)
+    let far_b = m.crossing(field, b, c, odd)
+    m.emit(a, b, near_b)
+    m.emit(a, near_b, near_a)
+    m.emit(far_a, far_b, c)
+}

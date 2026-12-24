@@ -1,0 +1,164 @@
+/// Skeletal animation on a sculpted body's skeleton (`integra/bench/src/cases/anim.rs`): clips sampled, blended
+/// and bound, and a figure's whole frame.
+namespace ig.bench
+
+/// The body's joints, as a look on it is posed with.
+priv fn body_skeleton(files: Files) -> ig.model.Skeleton fails { Unopened } {
+    let body = ig.model.parse_glb(files.bytes("characters/body.glb")?) catch { _ => fail Unopened { why: "the body" } }
+    let at = body.joint_positions(Vec.filled(body.morphs.len(), 0.0f32))
+    let skeleton = body.skeleton.clone()
+    for i in 0..at.len() { skeleton.bones[i].at = at[i] }
+    skeleton
+}
+
+priv fn a_clip(files: Files, name: str) -> ig.model.anim.Clip fails { Unopened } {
+    ig.model.anim.Clip.parse_any(files.text("characters/$name")?) catch { _ => fail Unopened { why: "clip `$name`" } }
+}
+
+/// A figure of `anim.palette`: its clocks in the walk and the run, and how much of the run it blends in.
+@derive(Copy)
+priv struct Striding { walk: f32, run: f32, weight: f32 }
+
+/// Per figure, walk and run sampled at its own clocks, blended, bound to the skeleton and made the skinning
+/// palette a renderer uploads.
+pub struct Palette {
+    rig: ig.model.anim.Humanoid
+    walk: ig.model.anim.Clip
+    run: ig.model.anim.Clip
+    figures: Vec<Striding>
+    a: ig.model.anim.Sample
+    b: ig.model.anim.Sample
+    locals: Vec<ig.model.Quat> = []
+    transforms: Vec<ig.model.Rigid> = []
+    palette: Vec<ig.model.Rigid>
+}
+
+/// A clip's clock a frame on.
+priv fn ticked(time: f32, duration: f32) -> f32 {
+    let next = time + DT
+    if next >= duration { next % duration } else { next }
+}
+
+impl Work for Palette {
+    fn open(p: Params, files: Files) -> Palette fails { Unopened } {
+        let n = p.count("figures")?
+        let rig = ig.model.anim.Humanoid.bind(body_skeleton(files)?)
+        let walk = a_clip(files, "motion/walk.json")?
+        let run = a_clip(files, "motion/run.json")?
+        let rng = Rng.new(1)
+        let figures: Vec<Striding> = []
+        for _ in 0..n {
+            let phase = rng.next().to_f32()
+            let weight = rng.next().to_f32()
+            figures.push(Striding { walk: phase * walk.duration(), run: phase * run.duration(), weight })
+        }
+        let palette = Vec.filled(n * rig.rest.len(), ig.model.Rigid.IDENTITY)
+        Palette {
+            rig, walk, run, figures, a: ig.model.anim.Sample.humanoid(), b: ig.model.anim.Sample.humanoid(), palette,
+        }
+    }
+    fn run(mut w: Palette) -> f64 {
+        let bones = w.rig.rest.len()
+        let (walk, run) = (w.walk.duration(), w.run.duration())
+        for f in 0..w.figures.len() {
+            w.figures[f].walk = ticked(w.figures[f].walk, walk)
+            w.figures[f].run = ticked(w.figures[f].run, run)
+            let at = w.figures[f]
+            w.walk.sample(at.walk, mut w.a)
+            w.run.sample(at.run, mut w.b)
+            w.a.blend(w.b, at.weight)
+            w.rig.local_rotations(w.a.globals(), mut w.locals)
+            w.rig.transforms(w.locals, w.a.root.scale(w.rig.leg_length), mut w.transforms)
+            for b in 0..bones { w.palette[f * bones + b] = ig.model.skinning(w.transforms[b], w.rig.rest[b]) }
+        }
+        let sum: f64 = 0.0
+        for m in w.palette { sum += (m.translation.x.abs() + m.translation.y.abs() + m.translation.z.abs()).to_f64() }
+        sum
+    }
+}
+
+/// One figure of `anim.figure`: how it moves, and what is kept of it from frame to frame.
+pub struct Mover {
+    speed: f32
+    /// How fast where it heads turns, radians a second.
+    turn: f32
+    heading: ig.model.anim.Heading
+    target: f32
+    gait: ig.model.anim.Gait
+    actions: ig.model.anim.ActionLayer
+    pose: ig.model.Pose
+    scratch: Vec<ig.model.Rigid> = []
+    joints: Vec<ig.model.Rigid> = []
+    palette: Vec<ig.model.Rigid> = []
+}
+
+/// What a client does per figure per frame: turn the heading, advance the gait and the held action, pose both
+/// with lean, look and feet on the ground, and make the palette.
+pub struct Figures {
+    skeleton: ig.model.Skeleton
+    rig: ig.model.anim.Humanoid
+    moveset: ig.model.anim.Moveset
+    set: ig.model.anim.ActionSet
+    movers: Vec<Mover>
+}
+
+impl Work for Figures {
+    fn open(p: Params, files: Files) -> Figures fails { Unopened } {
+        let skeleton = body_skeleton(files)?
+        let rig = ig.model.anim.Humanoid.bind(skeleton)
+        let moveset = ig.model.anim.Moveset.load("characters/gait.json", { path => files.find_text(path) }) catch {
+            _ => fail Unopened { why: "the gait" }
+        }
+        let set = ig.model.anim.ActionSet.load("characters/actions.json", { path => files.find_text(path) }) catch {
+            _ => fail Unopened { why: "the actions" }
+        }
+        let .Some(action) = set.index("carry") else { fail Unopened { why: "no action `carry`" } }
+        let rng = Rng.new(2)
+        let movers: Vec<Mover> = []
+        for i in 0..p.count("figures")? {
+            let speed = if i % 10 == 0 { 0.0 } else { rng.range(0.6, 7.0).to_f32() }
+            let turn = if i % 4 == 1 { rng.range(-2.0, 2.0).to_f32() } else { 0.0 }
+            let actions = ig.model.anim.ActionLayer {}
+            if i % 3 == 2 { actions.hold(.Some(action), set) }
+            // Up to speed already: mid-stride, not starting off.
+            let gait = ig.model.anim.Gait { phase: rng.next().to_f32(), speed }
+            let mover = Mover {
+                speed, turn, heading: ig.model.anim.Heading.new(0.0), target: 0.0, gait, actions,
+                pose: ig.model.Pose.rest(skeleton),
+            }
+            // Springs, blends and foot locks in their running state.
+            for _ in 0..30 { let _ = mover.frame(skeleton, rig, moveset, set) }
+            movers.push(mover)
+        }
+        Figures { skeleton, rig, moveset, set, movers }
+    }
+    fn run(mut w: Figures) -> f64 {
+        let bones: u64 = 0
+        for i in 0..w.movers.len() { bones += w.movers[i].frame(w.skeleton, w.rig, w.moveset, w.set) }
+        bones.to_f64()
+    }
+}
+
+priv fn Mover.frame(
+    mut m: Mover, skeleton: ig.model.Skeleton, rig: ig.model.anim.Humanoid, moveset: ig.model.anim.Moveset,
+    set: ig.model.anim.ActionSet,
+) -> u64 {
+    m.target += m.turn * DT
+    let before = m.heading.yaw
+    m.heading.update(DT, .Some(m.target), moveset.style, 1.0)
+    let turned = (m.heading.yaw - before + std.f32.PI).rem_euclid(std.f32.TAU) - std.f32.PI
+    let motion = ig.model.anim.Motion {
+        speed: m.speed, velocity: ig.math.Vec2 { x: 0.0, y: m.speed }, grounded: true, turn_rate: turned / DT,
+    }
+    m.gait.update(DT, motion, rig, moveset)
+    m.actions.update(DT, m.speed, 0.0, set) { _ => }
+    let taken = m.actions.taken(set)
+    // One call cannot lend the figure's actions while it poses: they are taken out for it.
+    let actions = std.mem.replace(mut m.actions, ig.model.anim.ActionLayer {})
+    m.gait.pose_over(
+        rig, moveset, taken, { mut s => actions.apply(set, mut s) }, { _, _ => 0.0 }, mut m.pose, mut m.scratch,
+    )
+    m.actions = actions
+    m.pose.skinning_into(skeleton, mut m.joints, mut m.palette)
+    m.palette.len()
+}

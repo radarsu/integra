@@ -1,0 +1,350 @@
+/// The effects and overlays of the renderer: every soft sprite in one back-to-front order across its kinds, some of
+/// them at half resolution, the distortions after all of it, and the guides, the decals, the shattered objects, the
+/// tags and the interface.
+///
+/// ```text
+/// scene ... soft sprites behind the half-resolution ones    the pass ends there when any are drawn apart
+///   -> soft half depth      the farthest of each 2x2 pixels' depths (and their samples)
+///   -> soft half            the volumes (and flipbooks) into a target of their own, against that depth
+///   -> soft half composite  laid over the scene, each pixel from the texels whose depth is near its own
+///   -> soft after           the soft sprites in front of them, the falling weather, the guides
+///   -> distortion           a copy of the scene bent by the pushes summed, then the guides instead of before
+/// ```
+///
+/// The half-resolution sprites keep their order among themselves (premultiplied "over" is associative) and are laid
+/// over the scene at one place in the shared order, [[soft_cut]]'s: the one that draws the fewest pairs of sprites the
+/// wrong way round. That is the trade for one target and one composite a frame rather than a switch at every crossing.
+namespace ig.render
+
+/// What of this part a frame draws, as its passes ask.
+@derive(Copy, Eq, Show)
+pub struct OverlayPlan {
+    /// Soft sprites are drawn at half resolution: where in the shared order they are laid over the scene, whose pass
+    /// ends there ([[Overlays.encode_half]]).
+    half: Option<u64> = .None
+    /// Something bends the picture ([[Overlays.encode_distortion]]): the guides are drawn after it.
+    distort: bool = false
+    /// The tags pass is drawn ([[TagTarget.open]]).
+    tags: bool = false
+    /// The simulated particles meet the scene: the prepass's depth is wanted, whatever else reads it.
+    collide: bool = false
+    /// Where one of the simulation's particles may be is not known here: what lights them must be whole.
+    simulated: bool = false
+}
+
+pub struct Overlays {
+    priv particles: SoftBuffer<Particle>
+    priv sprites: SoftBuffer<EffectParticle>
+    priv patches: InstanceBuffer
+    priv patch_count: u32 = 0
+    vfx: VfxDrawn
+    volumes: VolumesDrawn = VolumesDrawn {}
+    decals: Decals
+    shatter: Shatters
+    guides: GuidesDrawn
+    interface: Interface
+    priv order: SoftOrder = SoftOrder {}
+    priv casters: DepthOrder = DepthOrder {}
+    targets: SoftTargets
+    plan: OverlayPlan = OverlayPlan {}
+}
+
+pub fn Overlays.new(mut core: Core, uniforms: Uniforms, targets: Targets) -> Overlays {
+    Overlays {
+        particles: SoftBuffer<Particle> { instances: InstanceBuffer.new<Particle>(mut core, "particles") }
+        sprites: SoftBuffer<EffectParticle> {
+            instances: InstanceBuffer.new<EffectParticle>(mut core, "effect particles")
+        }
+        patches: InstanceBuffer.new<Patch>(mut core, "patches"), vfx: VfxDrawn.new(mut core)
+        decals: Decals.new(mut core), shatter: Shatters.new(mut core), guides: GuidesDrawn.new(mut core)
+        interface: Interface.new(mut core), targets: SoftTargets.new(mut core, uniforms, targets)
+    }
+}
+
+/// Its targets made anew, after the scene's.
+pub fn Overlays.resize(mut o: Overlays, mut core: Core, uniforms: Uniforms, targets: Targets) {
+    o.targets.held.release(mut core)
+    o.targets = SoftTargets.new(mut core, uniforms, targets)
+}
+
+/// The decals' block, of the scene group.
+pub fn Overlays.bind(o: Overlays, mut entries: Vec<ig.gpu.BindEntry>) {
+    entries.push(buffer_at(8, o.decals.block.buffer))
+}
+
+/// `main`, the camera's view, as what is drawn at half resolution sees it; nothing where nothing is.
+pub fn Overlays.half_view(o: Overlays, targets: Targets, main: ViewUniform) -> ViewUniform {
+    if o.targets.half.is_some() { main.halved(targets.size) } else { ViewUniform {} }
+}
+
+/// The same in its slot, for a still's later samples.
+pub fn Overlays.write_view(o: Overlays, mut core: Core, mut uniforms: Uniforms, targets: Targets, main: ViewUniform) {
+    if o.targets.half.is_some() { uniforms.views.write(mut core, HALF_SLOT * VIEW_STRIDE, o.half_view(targets, main)) }
+}
+
+/// Makes ready what `view` sees of `frame`'s effects (`sees` a sphere, `view_proj` the camera's), and fills in
+/// `scene`'s veil and, with shadows drawn from `sun`, the volumes' shade. What the fill budget did.
+///
+/// The soft sprites are held to the frame's fill: the particles first, the effects' with what they left (at least a
+/// share of it), then the VFX'.
+pub fn Overlays.prepare(
+    mut o: Overlays, mut core: Core, targets: Targets, frame: Frame, tags: [u32], view: ig.math.View, view_proj: ig.math.Mat4
+    sees: |ig.math.Vec3, f32| -> bool, sun: Option<ig.math.Vec3>, mut scene: SceneUniform,
+) -> FillStats {
+    let none = Vfx {
+        sprites: [], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: [], rows: [], volumes: []
+        sim: .None, decals: [], shattered: []
+    }
+    let vfx = frame.vfx ?? none
+    let marched = core.has(.VfxVolume) && core.settings.vfx_volumes != .Off && o.targets.half.is_some()
+    let bends = o.targets.bent.is_some() && core.has(.DistortSprites) && core.has(.DistortRibbons)
+        && core.has(.DistortMeshes) && core.has(.DistortApply)
+    if marched && sun is .Some(sun) {
+        let count = volume_casters(vfx.volumes, view.eye, sun, mut o.casters, mut scene.casters)
+        scene.caster_info = vec4(count.to_f32(), 0.0, 0.0, 0.0)
+    }
+    o.plan = OverlayPlan {}
+    let budget = core.settings.fill
+    let most = core.settings.particles.to_u64()
+    let fill = o.particles.upload(mut core, frame.particles, view, sees, most, budget)
+    o.patch_count = 0
+    if frame.effects is .Some(effects) {
+        let left = (budget - fill.drawn).max(budget * EFFECTS_FILL)
+        fill = fill.and(o.sprites.upload(mut core, effects.particles, view, sees, std.u32.MAX.to_u64(), left))
+        o.patch_count = effects.patches.len().to_u32()
+        let _ = o.patches.upload(mut core, effects.patches)
+        if effects.veil is .Some(veil) && veil.density > 0.0 && veil.density.is_finite() {
+            scene.veil = extended(veil.color.max(ig.math.Vec3.ZERO), veil.density)
+        }
+    } else {
+        fill = fill.and(o.sprites.upload(mut core, [], view, sees, 0, budget))
+    }
+    if vfx.sim is .Some(sim) {
+        o.plan.collide = core.switches.vfx_compute && sim.layers.any(|layer| layer.depth != 0)
+    }
+    let depth: Option<(ig.gpu.TextureView, Size)> = .None
+    if o.plan.collide && targets.prepass is .Some(prepass) { depth = .Some((prepass.depth.view, targets.size.half())) }
+    let left = (budget - fill.drawn).max(budget * EFFECTS_FILL)
+    fill = fill.and(o.vfx.prepare(mut core, vfx, view, view_proj, sees, left, bends, depth))
+    let pixels = std.num.max(targets.size.width / 2, 1).to_f32() * std.num.max(targets.size.height / 2, 1).to_f32()
+    o.volumes.prepare(mut core, vfx.volumes[0..if marched { vfx.volumes.len() } else { 0 }], view, sees, pixels)
+    o.sort(mut core)
+    o.plan.distort = bends && o.vfx.bends()
+    o.plan.simulated = o.vfx.simulates()
+    o.plan.tags = o.targets.tags.is_some() && core.has(.TagModels)
+    o.guides.upload(mut core, frame.guides)
+    o.guides.upload_tags(mut core, frame.guides.vertices.len(), tags, o.plan.tags)
+    if core.is_high() { o.decals.prepare(mut core, view.eye, vfx.decals) }
+    fill
+}
+
+/// Every kind in one back-to-front order, and where what is drawn at half resolution is laid over it.
+priv fn Overlays.sort(mut o: Overlays, mut core: Core) {
+    o.order.clear()
+    for d in o.particles.list.depths { o.order.push(.Particles, d) }
+    for d in o.sprites.list.depths { o.order.push(.Effects, d) }
+    o.vfx.order(mut o.order)
+    for d in o.volumes.depths { o.order.push(.VfxVolumes, d) }
+    o.order.order()
+    let resolution = core.settings.vfx_resolution
+    if o.targets.half.is_none() || !o.order.runs.any(|run| resolution.halves(run.kind)) { return }
+    if !core.has(.SoftHalfDepth) || !core.has(.SoftHalfSprites) { return }
+    if !core.has(.SoftHalfComposite) { return }
+    o.plan.half = .Some(soft_cut(o.order.runs, |kind| resolution.halves(kind)))
+}
+
+/// Before anything draws them: the emitters expanded and the particles stepped, compute passes of their own.
+pub fn Overlays.encode_emitters(mut o: Overlays, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler) {
+    o.vfx.encode(mut core, mut encoder, mut profiler)
+}
+
+/// The puddles and scorches on the ground, in the scene's pass after the sky.
+pub fn Overlays.draw_patches(
+    o: Overlays, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+) {
+    if o.patch_count == 0 { return }
+    if core.pipe(.PatchMain) is .Some(pipeline) {
+        bound.pipeline(mut pass, pipeline)
+        bound.vertices(mut pass, 0, o.patches.buffer)
+        pass.draw(6, o.patch_count)
+        profiler.draw(o.patch_count.to_u64() * 2, o.patch_count.to_u64())
+    }
+}
+
+/// The soft sprites of the scene's own pass: all of them, or with some drawn at half resolution those behind them.
+pub fn Overlays.draw_soft(
+    o: Overlays, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+) {
+    let runs = o.order.runs[0..o.plan.half ?? o.order.runs.len()]
+    o.draw_runs(mut core, mut pass, mut bound, mut profiler, runs, o.plan.half != .None)
+}
+
+/// Those in front of what was drawn at half resolution, in the pass opened after [[Overlays.encode_half]].
+pub fn Overlays.draw_soft_after(
+    o: Overlays, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+) {
+    if o.plan.half is .Some(cut) {
+        o.draw_runs(mut core, mut pass, mut bound, mut profiler, o.order.runs[cut..o.order.runs.len()], true)
+    }
+}
+
+/// The guides, over everything: after the distortions where there are any, which draw them.
+pub fn Overlays.draw_guides(
+    o: Overlays, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+) {
+    if !o.plan.distort { o.guides.draw(mut core, mut pass, mut bound, mut profiler) }
+}
+
+/// Draws `runs`, but for the kinds drawn `apart` at half resolution.
+priv fn Overlays.draw_runs(
+    o: Overlays, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler
+    runs: [SoftRun], apart: bool,
+) {
+    for run in runs {
+        if apart && core.settings.vfx_resolution.halves(run.kind) { continue }
+        let pipe: Pipe = match run.kind {
+            .Particles | .VfxSimParticles => .ParticleMain
+            .Effects => .EffectParticleMain
+            .VfxSprites | .VfxEmitted | .VfxSimSprites => .VfxSpriteMain
+            .VfxRibbons => .VfxRibbonMain
+            .VfxMeshes => .VfxMeshMain
+            .VfxVolumes => .VfxVolume
+        }
+        if core.pipe(pipe) is .Some(pipeline) { o.draw_run(mut pass, mut bound, mut profiler, pipeline, run) }
+    }
+}
+
+priv fn Overlays.draw_run(
+    o: Overlays, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler
+    pipeline: ig.gpu.RenderPipeline, run: SoftRun,
+) {
+    let n = run.count.to_u64()
+    match run.kind {
+        .Particles => {
+            o.particles.draw(mut pass, mut bound, pipeline, 4, run)
+            profiler.draw(n * 2, n)
+        }
+        .Effects => {
+            o.sprites.draw(mut pass, mut bound, pipeline, 6, run)
+            profiler.draw(n * 2, n)
+        }
+        .VfxVolumes => {
+            if o.targets.half is .Some(half) && half.stops is .Some(stops) {
+                o.volumes.draw(mut pass, mut bound, pipeline, o.vfx.store.group, stops, run)
+                profiler.draw(n * 12, n)
+            }
+        }
+        .VfxRibbons | .VfxMeshes => profiler.draw(o.vfx.draw(mut pass, mut bound, pipeline, run), 1)
+        _ => profiler.draw(o.vfx.draw(mut pass, mut bound, pipeline, run), n)
+    }
+}
+
+/// What is drawn at half resolution: the scene's depth brought down, the sprites and volumes into their target against
+/// it, and that laid over the scene in `into` (the scene's light, or what stands for it; its samples where it has
+/// several). Group 0 of the middle pass is `scene`.
+///
+/// Where only volumes are drawn so, the first and last are cut to the pixels the volumes cover: a burst a few hundred
+/// pixels across costs those, not the whole picture twice over.
+pub fn Overlays.encode_half(
+    o: Overlays, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets
+    scene: ig.gpu.BindGroup, into: ig.gpu.TextureView,
+) {
+    if o.plan.half == .None { return }
+    let half = o.targets.half ?? return
+    let bring = core.pipe(.SoftHalfDepth) ?? return
+    let sprites = core.pipe(.SoftHalfSprites) ?? return
+    let lay = core.pipe(.SoftHalfComposite) ?? return
+    let volumes = core.pipe(.VfxVolume)
+    let only = core.settings.vfx_resolution == .Full
+
+    let pass = encoder.render_pass(.{
+        label: "soft half depth", color: [], depth: .Some(.{ view: half.depth.view })
+        timestamps: profiler.pass("soft half depth")
+    })
+    if only && o.volumes.covered(half.size) is .Some(c) { pass.set_scissor(c[0], c[1], c[2], c[3]) }
+    pass.set_pipeline(bring)
+    pass.set_bind_group(0, half.bring)
+    pass.draw(3)
+    pass.end(mut encoder)
+    profiler.draw(1, 1)
+
+    // Only tested against: a volume reads it as a texture too, to stop at.
+    let drawn = encoder.render_pass(.{
+        label: "soft half", color: [.{ view: half.color.view, load: .Clear(.{}) }]
+        depth: .Some(.{ view: half.depth.view, read_only: true }), timestamps: profiler.pass("soft half")
+    })
+    drawn.set_bind_group_at(0, scene, [view_offset(HALF_SLOT)])
+    let bound = Bound {}
+    for run in o.order.runs {
+        if !core.settings.vfx_resolution.halves(run.kind) { continue }
+        if run.kind != .VfxVolumes {
+            o.draw_run(mut drawn, mut bound, mut profiler, sprites, run)
+        } else if volumes is .Some(volumes) {
+            o.draw_run(mut drawn, mut bound, mut profiler, volumes, run)
+        }
+    }
+    drawn.end(mut encoder)
+
+    let over = encoder.render_pass(.{
+        label: "soft half composite"
+        color: [.{ view: if targets.msaa is .Some(msaa) { msaa.view } else { into }, load: .Load }]
+        timestamps: profiler.pass("soft half composite")
+    })
+    if only && o.volumes.covered(targets.size) is .Some(c) { over.set_scissor(c[0], c[1], c[2], c[3]) }
+    over.set_pipeline(lay)
+    over.set_bind_group(0, half.lay)
+    over.draw(3)
+    over.end(mut encoder)
+    profiler.draw(1, 1)
+}
+
+/// The distortions: the scene's light, resolved, copied; their pushes summed; the pushes laid over the scene, and the
+/// guides, in a pass continuing the scene's (its depth kept when `keep_depth`: the tags or the history read it).
+pub fn Overlays.encode_distortion(
+    o: Overlays, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets
+    scene: ig.gpu.BindGroup, keep_depth: bool,
+) {
+    if !o.plan.distort { return }
+    let bent = o.targets.bent ?? return
+    let apply = core.pipe(.DistortApply) ?? return
+    encoder.copy_texture(
+        .{ texture: targets.hdr.texture }, .{ texture: bent.copy.texture }
+        .{ width: targets.size.width, height: targets.size.height }
+    )
+    let pushes = encoder.render_pass(.{
+        label: "distortion pushes", color: [.{ view: bent.pushes.view, load: .Clear(.{}) }]
+        timestamps: profiler.pass("distortion pushes")
+    })
+    pushes.set_bind_group_at(0, scene, [view_offset(0)])
+    let first = Bound {}
+    let triangles = o.vfx.draw_bending(mut core, mut pushes, mut first, bent.depth)
+    pushes.end(mut encoder)
+    profiler.draw(triangles, 1)
+
+    let pass = encoder.render_pass(.{
+        label: "distortion", color: [targets.scene_color(.Load)]
+        depth: .Some(.{ view: targets.depth.view, load: .Load, store: keep_depth })
+        timestamps: profiler.pass("distortion")
+    })
+    pass.set_bind_group_at(0, scene, [view_offset(0)])
+    let bound = Bound {}
+    bound.pipeline(mut pass, apply)
+    bound.group(mut pass, 2, bent.apply)
+    pass.draw(3)
+    profiler.draw(1, 1)
+    o.guides.draw(mut core, mut pass, mut bound, mut profiler)
+    pass.end(mut encoder)
+}
+
+pub fn Overlays.walk(o: Overlays, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for buffer in [o.particles.instances.buffer, o.sprites.instances.buffer, o.patches.buffer] {
+        walk.buffer(gpu, .Frame, buffer)
+    }
+    o.vfx.walk(mut walk, gpu)
+    o.volumes.walk(mut walk, gpu)
+    o.decals.walk(mut walk, gpu)
+    o.shatter.walk(mut walk, gpu)
+    o.guides.walk(mut walk, gpu)
+    o.interface.walk(mut walk, gpu)
+    o.targets.held.walk(mut walk, gpu, .Targets)
+}

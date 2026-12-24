@@ -1,0 +1,258 @@
+/// Cascaded shadow maps for the sun: the camera's view out to the shadow distance is cut into slices, each covered by
+/// its own orthographic view from the sun, drawn into one tile of a 2×2 depth atlas. A cascade is the bounding sphere
+/// of its slice (so its size does not change as the camera turns), and its centre snaps to whole shadow texels (so
+/// edges do not crawl as the camera moves).
+///
+/// **Holding** (`Switches.shadow_stagger`): a far cascade (the farther half of them, where a texel is far off) is made
+/// a share larger than its slice needs and keeps the projection it was last drawn with for as long as the camera's
+/// slice, and the shadow lookups' margin round it, stays inside it. The near ones are the tightest spheres round their
+/// slices, with no room to hold anything in. A held projection puts every texel where a fresh one would, so what is
+/// sampled is the same; only a cascade that stays put can keep what it drew (`shadow_cache.blood`). One that is nearly
+/// out of room is re-centred early, at most one a frame and only on a frame no other cascade had to move, so their
+/// redraws are spread over frames.
+namespace ig.render
+
+/// How far behind a cascade (towards the sun) casters are still drawn, metres.
+priv const CASTER_REACH: f32 = 60.0
+/// Blend between logarithmic (1) and even (0) slice distances: mostly logarithmic, so the nearest cascade stays tight
+/// however far the shadows reach, yet each cascade's texels only a few times the size of the one before it.
+priv const LOG_SPLIT: f32 = 0.7
+/// Where the slices' logarithmic progression starts, metres from the camera: there is next to nothing to shadow
+/// between the lens and the figure it follows. Counted from the near plane, the nearest cascade went on the first few
+/// metres and the last one's texels were six times the size of the one before it, so a fence or a lamp post lost its
+/// shadow a stone's throw away.
+priv const SPLIT_NEAR: f32 = 2.0
+/// Texels of a held cascade's edge the camera's slice keeps clear of: what shadow lookups reach past a receiver (its
+/// normal and sun offsets, the filter's taps, the clamp at the tile's edge).
+priv const HOLD_MARGIN: f32 = 8.0
+/// How much larger than its slice's sphere a far cascade is made, a share of its radius: what the camera may move or
+/// turn before it must be re-centred.
+priv const STAGGER_ROOM: f32 = 0.125
+/// A held cascade whose room left (the slice's least distance to its edge, a share of its radius) falls below this is
+/// re-centred early.
+priv const STAGGER_SLACK: f32 = 0.1
+
+/// A camera and the picture it draws: its place, its axes, its lens.
+@derive(Copy)
+pub struct CameraShape {
+    eye: ig.math.Vec3
+    right: ig.math.Vec3
+    up: ig.math.Vec3
+    forward: ig.math.Vec3
+    tan_half_fov: f32
+    aspect: f32
+    near: f32
+}
+
+pub fn Camera.shape(camera: Camera, aspect: f32) -> CameraShape {
+    let view = camera.view(aspect)
+    CameraShape {
+        eye: camera.eye, right: view.right, up: view.up, forward: view.forward
+        tan_half_fov: ig.math.tan(camera.fov_y * 0.5), aspect, near: camera.near
+    }
+}
+
+/// The light's axes; forward points away from the sun.
+@derive(Copy, Eq)
+pub struct LightAxes { right: ig.math.Vec3, up: ig.math.Vec3, forward: ig.math.Vec3 }
+
+pub fn LightAxes.of(sun: ig.math.Vec3) -> LightAxes {
+    let forward = sun.scale(-1.0).normalize_or_zero()
+    let reference = if forward.y.abs() > 0.99 { ig.math.Vec3.Z } else { ig.math.Vec3.UP }
+    let right = forward.cross(reference).normalize_or_zero()
+    LightAxes { right, up: right.cross(forward), forward }
+}
+
+@derive(Copy, Eq)
+pub struct Cascade {
+    view_proj: ig.math.Mat4 = ig.math.Mat4 {}
+    /// The view distance where its slice ends.
+    split: f32 = 0.0
+    /// World size of one shadow texel.
+    texel: f32 = 0.0
+    center: ig.math.Vec3 = ig.math.Vec3.ZERO
+    radius: f32 = 0.0
+}
+
+/// The first `count` are a frame's.
+@derive(Copy)
+pub struct Cascades { count: u64 = 0, of: [Cascade; 4] = [Cascade {}; 4] }
+
+/// What the cascades of a frame are made for.
+@derive(Copy)
+pub struct Sunlight {
+    sun: ig.math.Vec3
+    /// How far the shadows reach, metres.
+    distance: f32
+    /// Cascades, and texels a side of each.
+    count: u64
+    tile: u32
+}
+
+/// Every cascade made fresh.
+pub fn Cascades.fresh(camera: CameraShape, light: Sunlight) -> Cascades {
+    Cascades.over(camera, light, slice_splits(camera, light))
+}
+
+/// Over slices of the view that begin and end at `splits`.
+pub fn Cascades.over(camera: CameraShape, light: Sunlight, splits: [f32; 5]) -> Cascades {
+    let axes = LightAxes.of(light.sun)
+    let c = Cascades { count: light.count }
+    for i in 0..light.count {
+        c.of[i] = cascade_round(slice_corners(camera, splits[i], splits[i + 1]), axes, splits[i + 1], light.tile, 0.0)
+    }
+    c
+}
+
+/// Where the slices of the view begin and end.
+priv fn slice_splits(camera: CameraShape, light: Sunlight) -> [f32; 5] {
+    let splits: [f32; 5] = [0.0; 5]
+    let near = camera.near.max(0.01)
+    let far = light.distance.max(near * 2.0)
+    let from = SPLIT_NEAR.clamp(near, far * 0.5)
+    splits[0] = near
+    for i in 1..light.count + 1 {
+        let t = i.to_f32() / light.count.to_f32()
+        let log = from * ig.math.powf(far / from, t)
+        let even = from + (far - from) * t
+        splits[i] = LOG_SPLIT * log + (1.0 - LOG_SPLIT) * even
+    }
+    splits
+}
+
+/// The corners of the camera's view between two view distances.
+priv fn slice_corners(camera: CameraShape, start: f32, end: f32) -> [ig.math.Vec3; 8] {
+    let corners: [ig.math.Vec3; 8] = [ig.math.Vec3.ZERO; 8]
+    for i in 0..8 {
+        let d = if i < 4 { start } else { end }
+        let h = d * camera.tan_half_fov
+        let w = h * camera.aspect
+        let x = if i % 4 == 1 || i % 4 == 2 { w } else { -w }
+        let y = if i % 4 >= 2 { h } else { -h }
+        corners[i] = camera.eye.add(camera.forward.scale(d)).add(camera.right.scale(x).add(camera.up.scale(y)))
+    }
+    corners
+}
+
+/// The cascade round `corners`, its slice ending `end` from the camera, `room` (a share of its radius) larger than
+/// they need.
+priv fn cascade_round(corners: [ig.math.Vec3; 8], axes: LightAxes, end: f32, tile: u32, room: f32) -> Cascade {
+    let sum = ig.math.Vec3.ZERO
+    for c in corners { sum = sum.add(c) }
+    let middle = sum.scale(1.0 / 8.0)
+    let radius: f32 = 0.0
+    for c in corners { radius = radius.max(c.sub(middle).length()) }
+    // Quantised, so float noise in the corners cannot change it frame to frame.
+    radius = (radius * (1.0 + room) * 16.0).ceil() / 16.0
+    let texel = 2.0 * radius / tile.to_f32()
+    let x = (middle.dot(axes.right) / texel).floor() * texel
+    let y = (middle.dot(axes.up) / texel).floor() * texel
+    let z = middle.dot(axes.forward)
+    let center = axes.right.scale(x).add(axes.up.scale(y)).add(axes.forward.scale(z))
+    let eye = center.sub(axes.forward.scale(radius + CASTER_REACH))
+    let projection = ig.math.Mat4.orthographic(-radius, radius, -radius, radius, 0.0, 2.0 * radius + CASTER_REACH)
+    Cascade { view_proj: projection.mul(ig.math.Mat4.look_at(eye, center, axes.up)), split: end, texel, center, radius }
+}
+
+/// The cascades last drawn with, and the light they were made for.
+pub struct HeldCascades {
+    cascades: Cascades = Cascades {}
+    priv axes: Option<LightAxes> = .None
+    priv tile: u32 = 0
+}
+
+/// Forgets what was held: the next frame's cascades are made fresh.
+pub fn HeldCascades.clear(mut held: HeldCascades) { held.cascades.count = 0 }
+
+/// The cascades as `Cascades.fresh` makes them, the far ones with room to spare and each held where it was while the
+/// slice it covers stays inside it.
+pub fn HeldCascades.follow(mut held: HeldCascades, camera: CameraShape, light: Sunlight) -> Cascades {
+    let axes = LightAxes.of(light.sun)
+    if held.axes != .Some(axes) || held.tile != light.tile || held.cascades.count != light.count { held.clear() }
+    held.axes = .Some(axes)
+    held.tile = light.tile
+    let splits = slice_splits(camera, light)
+    let out = Cascades { count: light.count }
+    let moved = false
+    // The fresh one of the held cascade with the least room left, when that is little.
+    let early: Option<(u64, Cascade)> = .None
+    let least = STAGGER_SLACK
+    for i in 0..light.count {
+        let corners = slice_corners(camera, splits[i], splits[i + 1])
+        let spare = if i >= std.num.max(light.count / 2, 1) { STAGGER_ROOM } else { 0.0 }
+        let fresh = cascade_round(corners, axes, splits[i + 1], light.tile, spare)
+        out.of[i] = fresh
+        if i >= held.cascades.count { moved = true; continue }
+        let old = held.cascades.of[i]
+        let room: Option<f32> = if old.radius == fresh.radius { old.room(corners, axes) } else { .None }
+        if room is .Some(room) {
+            if room < least {
+                least = room
+                early = .Some((i, fresh))
+            }
+            out.of[i] = Cascade { split: fresh.split, ..old }
+        } else if old != fresh {
+            moved = true
+        }
+    }
+    if !moved { if early is .Some((i, fresh)) { out.of[i] = fresh } }
+    held.cascades = out
+    out
+}
+
+/// How much room `corners` leave inside this cascade, less `HOLD_MARGIN` texels: their least distance to its edge
+/// (sideways, and along the light on either side) as a share of its radius; none where one is outside.
+priv fn Cascade.room(c: Cascade, corners: [ig.math.Vec3; 8], axes: LightAxes) -> Option<f32> {
+    let inner = c.radius - HOLD_MARGIN * c.texel
+    let least = std.f32.MAX
+    for corner in corners {
+        let d = corner.sub(c.center)
+        least = least.min(inner - d.dot(axes.right).abs()).min(inner - d.dot(axes.up).abs())
+            .min(inner - d.dot(axes.forward).abs())
+    }
+    if least >= 0.0 { .Some(least / c.radius) } else { .None }
+}
+
+/// Texels of a tile: from `x0`, `y0` up to `x1`, `y1`, x right and y down from its corner.
+@derive(Copy, Eq, Show)
+pub struct TexelRect { x0: u32, y0: u32, x1: u32, y1: u32 }
+
+pub fn TexelRect.whole(tile: u32) -> TexelRect { TexelRect { x0: 0, y0: 0, x1: tile, y1: tile } }
+
+/// Round both, either of which may be nothing.
+pub fn joined_rects(a: Option<TexelRect>, b: Option<TexelRect>) -> Option<TexelRect> {
+    let a = a ?? return b
+    let b = b ?? return .Some(a)
+    .Some(.{
+        x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1)
+        y1: std.num.max(a.y1, b.y1)
+    })
+}
+
+/// Where a moving caster's sphere falls in this cascade's tile: its bounding square, `MOVING_MARGIN` texels wider
+/// every way; none outside it.
+pub fn Cascade.texels(c: Cascade, center: ig.math.Vec3, radius: f32, tile: u32) -> Option<TexelRect> {
+    let p = c.view_proj.point(center)
+    let side = tile.to_f32()
+    let x = (p.x * 0.5 + 0.5) * side
+    let y = (0.5 - p.y * 0.5) * side
+    let r = radius / c.texel + MOVING_MARGIN
+    let rect = TexelRect {
+        x0: (x - r).floor().clamp(0.0, side).to_u32(), y0: (y - r).floor().clamp(0.0, side).to_u32()
+        x1: (x + r).ceil().clamp(0.0, side).to_u32(), y1: (y + r).ceil().clamp(0.0, side).to_u32()
+    }
+    if rect.x1 > rect.x0 && rect.y1 > rect.y0 { .Some(rect) } else { .None }
+}
+
+/// The planes round what can cast a shadow into it, as far behind it as `CASTER_REACH`.
+pub fn Cascade.planes(c: Cascade, axes: LightAxes) -> [ig.math.Vec4; 6] {
+    [
+        c.edge(axes.right, 1.0, c.radius), c.edge(axes.right, -1.0, c.radius)
+        c.edge(axes.up, 1.0, c.radius), c.edge(axes.up, -1.0, c.radius)
+        c.edge(axes.forward, -1.0, c.radius), c.edge(axes.forward, 1.0, c.radius + CASTER_REACH)
+    ]
+}
+
+priv fn Cascade.edge(c: Cascade, axis: ig.math.Vec3, sign: f32, extent: f32) -> ig.math.Vec4 {
+    extended(axis.scale(sign), extent - sign * c.center.dot(axis))
+}

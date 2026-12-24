@@ -1,0 +1,430 @@
+/// The people: who signs in and who only tries to, the characters they keep, the claims they play under, and the
+/// records those earn.
+namespace ig.control
+
+/// The first half of signing in: what is left to do, the password not looked at yet. None if it was answered.
+pub fn Realm.begin(mut r: Realm, auth: ig.protocol.Auth, address: str = HERE) -> Option<PasswordWork>
+    needs { ControlHost } fails { std.os.Errno } {
+    r.work(.Authenticate { auth: auth.clone(), address: from_ip(address) })?
+}
+
+/// What a request has a password looked at for; none if it was answered at once.
+pub fn Realm.work(mut r: Realm, request: ig.cluster.ControlRequest) -> Option<PasswordWork>
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.control.ask(.None, request, r.now)? { .Password(work) => .Some(work), _ => .None }
+}
+
+/// The second half.
+pub fn Realm.finish(mut r: Realm, move work: PasswordWork) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } { r.control.resume((move work).run(), r.now)? }
+
+priv fn sign_in_as(name: str, password: str = PASSWORD) -> ig.protocol.Auth {
+    .SignIn { name: name.clone(), password: password.clone() }
+}
+
+priv fn register_as(name: str) -> ig.protocol.Auth { .Register { name: name.clone(), password: PASSWORD } }
+
+pub fn Realm.provisional(mut r: Realm) -> ig.cluster.SignedIn needs { ControlHost } fails { std.os.Errno } {
+    signed(r.sign(.Provisional)?)
+}
+
+pub fn Realm.secure(mut r: Realm, account: str, name: str) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    r.ask(.None, .Secure { account: account.clone(), name: name.clone(), password: PASSWORD })?
+}
+
+priv const WRONG: str = "wrong name or password"
+
+// ---- signing in ----
+
+test "signing in by password and token, and guessing is throttled" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let rowan = r.enter("rowan")?
+        assert rowan.name == "rowan" && rowan.id == 1 && !rowan.admin && rowan.characters.len() == 0
+        let again = signed(r.sign(.Token(rowan.token.clone()))?)
+        assert again.name == "rowan" && again.id == rowan.id && again.token == rowan.token
+        assert r.sign(.Token("nope"))? == refusal("your session has expired: sign in again")
+        assert r.sign(register_as("ROWAN"))? == refusal("the name `ROWAN` is taken", .BadName)
+        assert r.sign(.Ticket("abc"))? == refusal("that ticket is not for this server")
+        // The name as it was registered, however it is typed.
+        assert signed(r.sign(sign_in_as("RoWaN"))?).name == "rowan"
+        assert why_not(r.sign(.Enter { name: "Rowan", password: "not the password" })?).contains("That name is taken")
+
+        for _ in 1..NAME_FAILURES { assert why_not(r.sign(sign_in_as("rowan", "not the password"))?) == WRONG }
+        // Not even the right one any more, from anywhere.
+        assert why_not(r.sign(sign_in_as("rowan"), "192.0.2.9")?) == TOO_MANY_WRONG
+        // Another name is not held up; nor is this one once the window is over.
+        assert signed(r.sign(register_as("kaede"))?).name == "kaede"
+        r.pass(FAILURE_WINDOW / SECOND + 1)
+        assert signed(r.sign(sign_in_as("rowan"))?).name == "rowan"
+    }
+}
+
+test "wrong passwords asked about all at once get no more answers than one after another" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        // Twelve guesses in flight before any is answered, the last one right.
+        let works: Vec<PasswordWork> = []
+        for i in 0..12 {
+            let guess = if i == 11 { PASSWORD } else { "guess number $i" }
+            let work = r.begin(sign_in_as("rowan", guess), "192.0.2.$i")?
+            assert work is .Some(_)
+            if work is .Some(work) { works.push(work) }
+        }
+        let told: Vec<str> = []
+        while (try works.remove(0)).ok() is .Some(work) { told.push(why_not(r.finish(work)?)) }
+        assert told.len() == 12
+        for i in 0..12 { assert told[i] == (if i < NAME_FAILURES { WRONG } else { TOO_MANY_WRONG }) }
+    }
+}
+
+test "an address that fails too often is held up under any name, however its address is written" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        // Nobody by these names, some of which nobody could have: as slow to be told as a wrong password. The
+        // addresses of one /64 are one household's.
+        for i in 0..ADDRESS_FAILURES {
+            let name = if i % 2 == 0 { "nobody$i" } else { "no name at all, $i" }
+            assert r.begin(sign_in_as(name), "2001:db8:1:2::1")? is .Some(_)
+            r.control.wrong_by_address.note(household(from_ip("2001:db8:1:2:$i::9")), r.now.at)
+        }
+        assert why_not(r.sign(sign_in_as("rowan"), "2001:db8:1:2:ffff::1")?) == TOO_MANY_WRONG
+        assert signed(r.sign(sign_in_as("rowan"), "2001:db8:1:3::1")?).id == 1
+        for _ in 0..ADDRESS_FAILURES { r.control.wrong_by_address.note(household(from_ip("198.51.100.7")), r.now.at) }
+        assert why_not(r.sign(sign_in_as("rowan"), "::ffff:198.51.100.7")?) == TOO_MANY_WRONG
+        assert signed(r.sign(sign_in_as("rowan"), "198.51.100.8")?).id == 1
+    }
+}
+
+test "a name nobody can have is not kept to count by" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let long = "x".repeat(100_000)
+        assert why_not(r.sign(sign_in_as(long))?) == WRONG && why_not(r.sign(sign_in_as("nobody"))?) == WRONG
+        assert r.control.wrong_by_name.times.len() == 1 && r.control.wrong_by_address.times.len() == 1
+        r.pass(FAILURE_WINDOW / SECOND + 1)
+        r.control.expire(r.now)
+        assert r.control.wrong_by_name.times.len() == 0 && r.control.wrong_by_address.times.len() == 0
+    }
+}
+
+test "once as many are counted as may be, nobody new is let through until they are old" {
+    provide { LiveControl } {
+        let tally = Tally.new(100, std.crypto.SipKey.random()?, 3)
+        for who in ["ada", "ben", "cy"] { tally.note(who, 10) }
+        assert !tally.is_over("ada", 2, 10) && tally.is_over("dee", 2, 10)
+        // Nobody is forgotten before what they did is a window ago.
+        tally.sweep(110)
+        assert tally.times.len() == 3 && tally.is_over("dee", 2, 110)
+        tally.sweep(111)
+        assert tally.times.len() == 0 && !tally.is_over("dee", 2, 111)
+    }
+}
+
+test "new accounts are throttled by address, asked for all at once too" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        for _ in 1..REGISTRATIONS { r.control.registered.note(HERE, r.now.at) }
+        let one = r.begin(register_as("one"))?
+        let two = r.begin(register_as("two"))?
+        assert one is .Some(_) && two is .Some(_)
+        if one is .Some(work) { assert signed(r.finish(work)?).name == "one" }
+        if two is .Some(work) { assert why_not(r.finish(work)?) == TOO_MANY_NEW }
+        assert why_not(r.sign(register_as("three"))?) == TOO_MANY_NEW && why_not(r.sign(.Provisional)?) == TOO_MANY_NEW
+        assert r.control.count() == 1 && signed(r.sign(register_as("three"), "192.0.2.1")?).name == "three"
+    }
+}
+
+test "of two who register one name at once, one has it" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let one = r.begin(register_as("rowan"))?
+        let two = r.begin(.Enter { name: "Rowan", password: "another good password" })?
+        if one is .Some(work) { assert signed(r.finish(work)?).id == 1 }
+        if two is .Some(work) { assert r.finish(work)? == refusal("the name `Rowan` is taken", .BadName) }
+        assert r.control.count() == 1 && signed(r.sign(sign_in_as("rowan"))?).id == 1
+    }
+}
+
+test "a password right for an account that was is not right for the one with its number now" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        let work = r.begin(sign_in_as("rowan"))?
+        // While it is looked at, the operator resets: account 1 is someone else's now.
+        let node = r.join(node_info("eu", 1))?
+        assert r.ask(.Some(node), .Reset { operator: "x", args: "{\"confirm\":\"RESET\"}" })? is .Json(_)
+        assert signed(r.sign(.Register { name: "kaede", password: "another password" })?).id == 1
+        if work is .Some(work) { assert why_not(r.finish(work)?) == WRONG }
+        assert r.control.accounts.sessions.len() == 1
+    }
+}
+
+test "names and passwords follow the rules, and nothing typed is ever a statement" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        for name in ["", "x", "a name", "rowan'; DROP TABLE account; --", "ro\0wan", "../rowan"] {
+            let reply = r.sign(register_as(name))?
+            assert reply is .Refused { kind: .BadName, .. }
+        }
+        assert r.sign(.Register { name: "rowan", password: "short" })? is .Refused { kind: .BadName, .. }
+        // What a password holds is nobody's business.
+        let odd = "' OR '1'='1' \0 \u{1f98a}"
+        assert signed(r.sign(.Register { name: "rowan", password: odd.clone() })?).id == 1
+        assert why_not(r.sign(sign_in_as("rowan", "' OR '1'='1' "))?) == WRONG
+        assert signed(r.sign(sign_in_as("rowan", odd))?).id == 1
+        for token in ["", "' OR 1=1 --", "\0"] { assert r.sign(.Token(token.clone()))? is .Refused { .. } }
+    }
+}
+
+test "a session unused for too long is over, and one used goes on" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let (one, two) = (r.enter("rowan")?, r.enter("rowan")?)
+        assert one.token != two.token
+        r.pass(SESSION_IDLE - 1)
+        assert signed(r.sign(.Token(one.token.clone()))?).id == 1
+        r.pass(1)
+        assert r.sign(.Token(two.token.clone()))? is .Refused { .. }
+        assert signed(r.sign(.Token(one.token.clone()))?).id == 1 && r.control.accounts.sessions.len() == 1
+        // Those nobody asks about go too, from the database as well, when next they are looked for.
+        r.pass(SESSION_IDLE - 1)
+        let new = r.enter("rowan")?
+        assert r.control.accounts.sessions.len() == 2
+        r.pass(2)
+        r.control.sweep(r.now)
+        assert r.control.accounts.sessions.len() == 1
+        let kept = stored_sessions(mut r.control.db)?
+        assert kept.len() == 1 && kept[0].0 == token_hash(new.token)
+        assert r.sign(.Token(one.token.clone()))? is .Refused { .. }
+    }
+}
+
+// ---- characters ----
+
+test "an account keeps several characters, each its own identity and name" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        assert r.enter("rowan")?.characters.len() == 0
+        let first = made(r.make("rowan", "Rowan")?)
+        let second = made(r.make("rowan", "Kaede")?)
+        assert first == 1 && second == 2
+        assert why_not(r.make("rowan", "Third")?) == "an account keeps at most 2 characters: delete one to make another"
+        let _ = r.enter("other")?
+        assert why_not(r.make("other", "kaede")?) == "a character called `kaede` exists already: pick another name"
+        assert why_not(r.make("other", "x")?) != "" && why_not(r.make("nobody", "Fourth")?) == NO_ACCOUNT
+        assert made(r.make("other", "Other")?) == 3
+        // The newest comes first, but for the one played last.
+        assert [kept.id for kept in r.characters("rowan")?] == [second, first]
+        let node = r.join(node_info("eu", 1))?
+        assert r.claim(node, "rowan", first)?.claim > no_epoch(0)
+        let listed = r.characters("rowan")?
+        assert [kept.id for kept in listed] == [first, second]
+        assert listed[0].played == r.now.unix && listed[1].played == 0
+        // Another account's character is not this one's to play.
+        assert r.claim(node, "other", first)?.claim == no_epoch(0)
+        assert r.claim(node, "nobody", first)?.claim == no_epoch(0)
+    }
+}
+
+test "a character is deleted only out of play, and every node forgets it" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        let rowan = made(r.make("rowan", "Rowan")?)
+        let a = r.join(node_info("eu", 1))?
+        let b = r.join(node_info("eu", 2))?
+        let delete = ig.cluster.ControlRequest.DeleteCharacter { account: "rowan", character: rowan }
+        let claim = r.claim(a, "rowan", rowan)?.claim
+        assert why_not(r.ask(.None, delete)?) == "Rowan is in play now: switch to another character first"
+        r.tell(a, .Release { account: "rowan", claim })?
+        let .Located(.Some(battle)) = r.ask(.Some(a), battle_for("battle-1", EU))? else { assert false; return }
+        r.report(a, [reported("battle-1", battle.epoch, [rowan], .None)])?
+        assert why_not(r.ask(.None, delete)?) == "Rowan is still in a battle: wait for it to end"
+        r.tell(a, .Unhosted { partition: "battle-1", epoch: battle.epoch })?
+        // Only its own account deletes it.
+        let _ = r.enter("other")?
+        for other in ["someone", "other"] {
+            assert r.ask(.None, .DeleteCharacter { account: other.clone(), character: rowan })? is .Error(_)
+        }
+        let (_, _) = (r.pushed(a), r.pushed(b))
+        assert r.ask(.None, delete)? == .Ok
+        assert r.pushed(a) == [.Forget { identity: rowan }] && r.pushed(b) == [.Forget { identity: rowan }]
+        assert r.characters("rowan")?.len() == 0 && why_not(r.ask(.None, delete)?) == "that character no longer exists"
+        // A new character of the same name has an identity of its own.
+        assert made(r.make("rowan", "Rowan")?) == rowan + 1
+    }
+}
+
+// ---- play ----
+
+priv fn write(identity: u64, claim: ig.kernel.Epoch, seq: u64, bytes: Vec<u8>) -> ig.cluster.RecordWrite {
+    ig.cluster.RecordWrite { identity, claim, seq, record: ig.kernel.Record { bytes: bytes.clone() }, profile: .None }
+}
+
+pub fn Realm.record(mut r: Realm, account: str) -> Vec<u8> needs { ControlHost } fails { std.os.Errno } {
+    r.characters(account)?[0].record.bytes.clone()
+}
+
+test "a newer claim kicks the older, and only newer records are kept" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        let rowan = made(r.make("rowan", "Rowan")?)
+        let a = r.join(node_info("eu", 1))?
+        let b = r.join(node_info("eu", 2))?
+        let _ = r.pushed(a)
+        let first = r.claim(a, "rowan", rowan)?.claim
+        r.tell(a, .Records { writes: [write(rowan, first, 1, [1]), write(rowan, first, 2, [2])] })?
+
+        // Signed in on B: A's session is ended, and B starts from A's newest record.
+        let second = r.claim(b, "rowan", rowan)?
+        assert second.claim > first && second.record.bytes == [2u8]
+        assert r.pushed(a) == [.Kick { account: "rowan", claim: first }] && r.pushed(b) == []
+
+        // A writes late, under its older claim: never over what B wrote.
+        r.tell(b, .Records { writes: [write(rowan, second.claim, 1, [3])] })?
+        r.tell(a, .Records { writes: [write(rowan, first, 9, [4])] })?
+        assert r.record("rowan")? == [3u8]
+        // In one batch the newest wins; one too long is refused, and said once; one said twice changes nothing.
+        let long = write(rowan, second.claim, 5, [0u8 for _ in 0..ig.kernel.MAX_RECORD + 1])
+        let _ = r.control.take_log()
+        let writes: Vec<ig.cluster.RecordWrite> = [
+            write(rowan, second.claim, 3, [6]), write(rowan, second.claim, 2, [5]), long.clone(),
+        ]
+        r.tell(b, .Records { writes })?
+        r.tell(b, .Records { writes: [long, write(rowan, second.claim, 3, [7]), write(99, second.claim, 9, [8])] })?
+        assert r.record("rowan")? == [6u8]
+        let said = r.control.take_log()
+        assert said.len() == 1 && said[0].contains("at most ${ig.kernel.MAX_RECORD} are kept")
+
+        // An older claim's release leaves the newer in play.
+        r.tell(a, .Release { account: "rowan", claim: first })?
+        assert why_not(r.ask(.None, .DeleteCharacter { account: "rowan", character: rowan })?).contains("in play")
+        r.tell(b, .Release { account: "rowan", claim: second.claim })?
+        assert r.ask(.None, .DeleteCharacter { account: "rowan", character: rowan })? == .Ok
+    }
+}
+
+test "a profile the rules change is kept with the record" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let newcomer = r.provisional()?
+        let id = newcomer.characters[0].id
+        let node = r.join(node_info("eu", 1))?
+        let claim = r.claim(node, newcomer.name, id)?.claim
+        let other = colour(1 + newcomer.characters[0].profile.low % COLOURS)
+        let restyled = write(id, claim, 1, [])
+        restyled.profile = .Some(other)
+        r.tell(node, .Records { writes: [restyled, write(id, claim, 2, [])] })?
+        assert r.characters(newcomer.name)?[0].profile == other
+        // One the game refuses is not kept, its record is.
+        let refused = write(id, claim, 3, [7, 7, 7, 7, 7, 7, 7, 7])
+        refused.profile = .Some(ig.kernel.Profile { low: ~0u64, high: ~0u64 })
+        r.tell(node, .Records { writes: [refused] })?
+        let kept = r.characters(newcomer.name)?
+        assert kept[0].profile == other && kept[0].record.bytes.len() == 8
+    }
+}
+
+// ---- provisional accounts ----
+
+test "a provisional account plays at once by its token until it is secured" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let newcomer = r.provisional()?
+        assert newcomer.provisional && newcomer.characters.len() == 1
+        let character = newcomer.characters[0].clone()
+        assert character.name == newcomer.name && is_colour(character.profile).is_ok()
+        let other = r.provisional()?
+        assert other.name != newcomer.name
+
+        // Its token signs it in; no password does, and it makes no other character meanwhile.
+        assert signed(r.sign(.Token(newcomer.token.clone()))?).provisional
+        for password in ["", PASSWORD, "!"] {
+            assert why_not(r.sign(sign_in_as(newcomer.name, password))?) == WRONG
+        }
+        assert why_not(r.make(newcomer.name, "Second")?).starts_with("keep this character first")
+
+        // Secured: a name taken (another account's, or another character's) is refused; a free one renames the
+        // account and its character, and the password signs it in.
+        let _ = r.enter("rowan")?
+        assert made(r.make("rowan", "Hazel")?) > 0
+        for taken in ["ROWAN", "hazel", other.name.clone()] {
+            assert why_not(r.secure(newcomer.name, taken)?) == "the name `$taken` is taken: pick another"
+        }
+        assert why_not(r.secure(newcomer.name, "x")?) != "" && why_not(r.secure("nobody", "Pine")?) == NO_ACCOUNT
+        assert r.secure(newcomer.name, "Kestrel")? == .Secured { account: "Kestrel", name: "Kestrel" }
+        assert why_not(r.secure("Kestrel", "Other")?) == "this account has a password already"
+        assert why_not(r.secure(newcomer.name, "Other")?) == NO_ACCOUNT
+        let secured = signed(r.sign(sign_in_as("kestrel"))?)
+        assert !secured.provisional && secured.characters.len() == 1
+        assert secured.characters[0].id == character.id && secured.characters[0].name == "Kestrel"
+        // Its old token still does too, and its own made-up name will do for the other.
+        assert signed(r.sign(.Token(newcomer.token.clone()))?).name == "Kestrel"
+        assert r.secure(other.name, other.name)? is .Secured { .. }
+    }
+}
+
+test "two who secure at once, to one name or one account, do it once" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let (a, b) = (r.provisional()?, r.provisional()?)
+        let works: Vec<PasswordWork> = []
+        for one in [(a.name.clone(), "Pine"), (b.name.clone(), "pine"), (a.name.clone(), "Elm")] {
+            let request = ig.cluster.ControlRequest.Secure {
+                account: one.0.clone(), name: one.1.clone(), password: PASSWORD,
+            }
+            if r.work(request)? is .Some(work) { works.push(work) }
+        }
+        let told: Vec<ig.cluster.ControlReply> = []
+        while (try works.remove(0)).ok() is .Some(work) { told.push(r.finish(work)?) }
+        assert told.len() == 3 && told[0] == .Secured { account: "Pine", name: "Pine" }
+        assert why_not(told[1]) == "the name `pine` is taken: pick another" && why_not(told[2]) == NO_ACCOUNT
+    }
+}
+
+test "a provisional account left unplayed is deleted, and its character forgotten" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        let _ = r.pushed(node)
+        let (idle, playing, kept) = (r.provisional()?, r.provisional()?, r.provisional()?)
+        let (held, late) = (r.provisional()?, r.provisional()?)
+        assert r.secure(kept.name, "Kept")? is .Secured { .. }
+        assert r.claim(node, playing.name, playing.characters[0].id)?.claim > no_epoch(0)
+        let .Located(.Some(battle)) = r.ask(.Some(node), battle_for("battle-1", EU))? else { assert false; return }
+        r.report(node, [reported("battle-1", battle.epoch, [held.characters[0].id], .None)])?
+        let _ = r.pushed(node)
+        r.pass(PROVISIONAL_IDLE - 1)
+        r.beat(node)?
+        assert signed(r.sign(.Token(late.token.clone()))?).id == late.id
+        r.pass(2)
+        r.beat(node)?
+        r.control.expire(r.now)
+        // The one in play, the one a match holds, the one signed in with lately and the secured one stay.
+        assert r.control.count() == 4 && r.pushed(node) == [.Forget { identity: idle.characters[0].id }]
+        assert r.sign(.Token(idle.token.clone()))? is .Refused { .. } && r.characters(idle.name)?.len() == 0
+        // Its name is free again.
+        assert r.control.accounts.is_free(idle.name, .None, .None)
+    }
+}

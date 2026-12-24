@@ -1,0 +1,586 @@
+/// Screenings: episodes (`ig.kernel.Observed.episodes`: a fight, a match) watched by clients whose actors stay where
+/// they are, live or replayed.
+///
+/// A screening is a copy of a partition, stepped by the same inputs on a [[Projector]]'s thread, and sent to its
+/// watchers as views of it. The simulation only hands it inputs, so watching costs a tick almost nothing.
+///
+/// - **Live**, one per watched partition: it starts from the newest world the partition's [[History]] kept from at
+///   least `ig.kernel.Watching.delay` ago, catches up on the inputs since, and then steps each tick's input once it is
+///   that far behind the live one. Each watcher sees it through a participant's eyes: one of the watcher's side when
+///   any takes part, else anyone in it. Its watchers' episode over (and the tail shown), each is told it is.
+/// - **Replay**, one per watcher: an `ig.host.Tape` of the partition's recording, from `lead` before the episode began
+///   to `tail` after it ended, read as the disk has it, played at the speed the watcher asks, held still, gone back to.
+///   Seen whole (`ig.kernel.Observed.shows`).
+///
+/// A [[Showing]] is a value: it is told what the simulation has for it and what time it is, and what it has for its
+/// watchers is left in a [[Reelout]]. What a watcher is sent carries the number of its watch, by which whoever delivers
+/// it drops what comes after the watch is over ([[ToNet.Shown]]), so no screening state can follow the message that
+/// ends the screening. A watcher on another node ([[REMOTE]]) is one more, whose states the [[Plane]] relays there.
+///
+/// Watchers forget content unnamed for a while ([[Known]]), before clients may collect it, aged about once a real
+/// second, even while a replay is paused: seeking and playback speed do not change how long that is.
+namespace ig.server
+
+/// How many ticks of input a live screening may fall behind by before it is given up.
+pub const INBOX: u64 = 1200
+/// The most ticks a replay steps between two states, and how long it steps before others have their turn.
+const MAX_STEPS: u64 = 120
+const SLICE: u64 = 10 * MS
+/// How long a replay waits for the disk to hold the inputs it needs before giving up, and how often it looks.
+const DISK_PATIENCE: u64 = 20 * SECOND
+const DISK_WAIT: u64 = 100 * MS
+/// Real time, in a replay's speed (quarters of it), and the fastest it plays.
+pub const REAL_TIME: u8 = 4
+pub const MAX_SPEED: u8 = 32
+/// Set in the number a screening knows a watcher of another node by; a session's never has it.
+pub const REMOTE: u64 = 1 << 63
+
+const TOO_SLOW: str = "Your connection could not keep up with the screening"
+const BATTLE_OVER: str = "The battle is over"
+const LOST: str = "The screening was lost"
+const FELL_BEHIND: str = "The screening fell behind"
+const NO_REPLAY: str = "This replay cannot be shown"
+
+/// One who watches: what a screening keeps of it.
+pub struct Watcher {
+    /// Its session, or a watcher of another node's number ([[REMOTE]] set); and the number of this watch.
+    pub session: u64
+    pub show: u64
+    /// The episode it watches (this node's key).
+    pub key: u64
+    /// The content its connection holds (its session's, so it keeps its age), aged by the screening's own collections.
+    pub known: Known
+    /// Live: whose eyes it asked to see through, and who may be seen through.
+    pub through: Option<ig.kernel.ActorId>
+    pub followable: Vec<ig.kernel.ActorId>
+    /// Live: the tick it is over at, once its episode has ended.
+    priv until: Option<u64> = .None
+    /// Whom it was last told it sees through, or follows.
+    priv following: Option<ig.kernel.ActorId> = .None
+}
+
+/// What the simulation tells a [[Projector]] of one of its screenings.
+pub enum ToShow<S, C> {
+    Live(Opening<S, C>)
+    Replay(Rerun)
+    /// Live: the input of the live partition's latest tick.
+    Input(ig.kernel.TickInput<C>)
+    Told(Told)
+    /// Nobody watches it any more.
+    Close
+}
+
+/// A live screening of partition `name` from `world` on, `delay` ticks behind it, episodes shown on for `tail` ticks
+/// after they end. `inputs` are those since `world`.
+pub struct Opening<S, C> {
+    pub name: str
+    pub world: ig.kernel.World<S>
+    pub inputs: std.VecDeque<ig.kernel.TickInput<C>>
+    pub delay: u64
+    pub tail: u64
+}
+
+/// A replay of the ticks `from..=to` of the run in `run`, for one watcher.
+pub struct Rerun { pub run: str, pub from: u64, pub to: u64, pub watcher: Watcher }
+
+/// What becomes of a screening's watchers, and what they ask of it.
+pub enum Told {
+    Watch(Watcher)
+    Unwatch { session: u64 }
+    /// A watcher asks to see through, or follow, `actor`.
+    Follow { session: u64, actor: ig.kernel.ActorId }
+    /// Live: who may be seen through now by a watcher.
+    Followable { session: u64, actors: Vec<ig.kernel.ActorId> }
+    /// Live: episode `key` ended at tick `at`.
+    Ended { key: u64, at: u64 }
+    /// A replay's speed, and where to go.
+    Play { speed: u8 }
+    Seek { tick: u64 }
+}
+
+/// Something for one watcher.
+pub struct Aired { pub session: u64, pub show: u64, pub what: Airing }
+
+pub enum Airing {
+    /// What the screening tells it: whom it sees through, where a replay stands.
+    Say(ig.protocol.Screening)
+    /// Content the states after it name, for a client: messages.
+    Messages(Vec<Vec<u8>>)
+    /// The same for another node to pass on.
+    Nodes(Vec<ig.protocol.ContentNode>)
+    /// Replaces any that waits.
+    State(Outgoing)
+}
+
+/// A watch is over, and why (for people).
+@derive(Eq, Show)
+pub struct Over { pub session: u64, pub show: u64, pub why: str }
+
+/// What screenings have for others.
+pub struct Reelout {
+    pub aired: Vec<Aired> = []
+    pub over: Vec<Over> = []
+    pub log: Vec<str> = []
+    /// Storage of states that went.
+    pub spares: Vec<Outgoing> = []
+}
+
+fn Reelout.say(mut out: Reelout, w: Watcher, move what: ig.protocol.Screening) {
+    out.aired.push(Aired { session: w.session, show: w.show, what: .Say(what) })
+}
+
+fn Reelout.end(mut out: Reelout, w: Watcher, why: str) {
+    out.over.push(Over { session: w.session, show: w.show, why: why.clone() })
+}
+
+/// Why a screening cannot go on.
+@derive(Eq, Show)
+pub struct Lost { pub why: str }
+
+pub struct Showing<S, C> {
+    pub id: u64
+    /// What it shows, for the log: a partition's name, or a run's directory.
+    pub name: str
+    pub watchers: Vec<Watcher> = []
+    /// What each is shown it by, in the same order.
+    priv viewers: Vec<ig.kernel.Viewer> = []
+    world: ig.kernel.World<S>
+    /// Which of the two it is, and what each keeps.
+    is_live: bool
+    priv live: Live<C>
+    priv replay: Replay<C>
+    priv replication: ig.kernel.Replication
+    priv frames: ig.protocol.ContentFrames = ig.protocol.ContentFrames.new()
+    priv kinds: ig.kernel.SignalKinds
+    /// The signals of the ticks stepped since the last state.
+    priv said: Vec<ig.kernel.Signals> = []
+    priv reach: Reach = Reach {}
+    priv stamps: u64 = 0
+    /// Whether someone waits for a state whether it stepped or not; the tick of the last, and when the next may go.
+    priv is_fresh: bool = false
+    priv shown: u64 = 0
+    priv next_state: u64 = 0
+    /// When its content was last looked over.
+    priv swept: u64
+}
+
+priv struct Live<C> {
+    queue: std.VecDeque<ig.kernel.TickInput<C>>
+    delay: u64 = 0
+    tail: u64 = 0
+    /// The live partition's tick: one past the newest input.
+    newest: u64 = 0
+}
+
+priv struct Replay<C> {
+    /// Always there in a replay.
+    tape: Option<ig.host.Tape<C>> = .None
+    from: u64 = 0
+    to: u64 = 0
+    speed: u8 = REAL_TIME
+    /// Ticks due and not stepped yet, and when they were last counted.
+    owed: f64 = 0.0
+    counted: u64 = 0
+    /// When its watcher was last told where it stands.
+    told: u64 = 0
+    /// The tick it is on its way to, and when it last got nearer.
+    goal: Option<u64> = .None
+    moved: u64 = 0
+    /// Whether its watcher was told whom it follows at first.
+    is_begun: bool = false
+}
+
+/// The next input of the recording, if the disk has it.
+priv fn Replay.next_input<C: ig.kernel.Wire + std.Storable>(mut r: Replay<C>) -> Option<ig.kernel.TickInput<C>>
+    needs { std.sys.Fs } fails { Lost } {
+    let .Some(tape) = std.mem.take(mut r.tape) else { return .None }
+    let input = tape.next_input() catch {
+        ig.host.RunError.Malformed { why } => fail Lost { why: "malformed run: $why" },
+        ig.host.RunError.WrongBuild { why } | ig.host.RunError.OutOfRange { why } => fail Lost { why },
+        why => fail Lost { why: "$why" },
+    }
+    r.tape = .Some(tape)
+    input
+}
+
+/// What every screening is made with.
+pub struct Booth<S, C, V> {
+    pub game: ig.kernel.Game<S, C>
+    pub observed: ig.kernel.Observed<S>
+    pub viewing: V
+    pub build: ig.host.Build = ig.host.Build {}
+    /// The ticks between two states at most.
+    pub state_every: u32 = 1
+}
+
+fn Booth.tick_hz<S, C, V>(b: Booth<S, C, V>) -> u64 { std.num.max(b.game.tick_hz, 1).to_u64() }
+
+/// The live screening `id`.
+pub fn Showing.live<S: ig.kernel.Columns + std.Storable, C: std.Storable, V>(
+    b: Booth<S, C, V>, id: u64, move opening: Opening<S, C>, now: u64
+) -> Showing<S, C> {
+    let Opening { name, world, inputs, delay, tail } = move opening
+    let newest = match inputs.back() { .Some(last) => last.tick + 1, .None => world.tick }
+    Showing<S, C> {
+        id, name, replication: ig.kernel.Replication.new(b.game), kinds: b.game.rules.signal_kinds(),
+        swept: now, world, is_live: true, live: Live<C> { queue: inputs, delay, tail, newest }, replay: Replay<C> {},
+    }
+}
+
+/// The replay `id`: from the run's start if the episode was under way when that began.
+pub fn Showing.replay<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable, V>(
+    b: Booth<S, C, V>, id: u64, move rerun: Rerun, now: u64
+) -> Showing<S, C> needs { std.sys.Fs } fails { Lost } {
+    let Rerun { run, from, to, watcher } = move rerun
+    let (world, tape) = sought(b, run, .None, from)?
+    let first = std.num.max(from, tape.manifest.start_tick)
+    let last = std.num.max(to, first)
+    let replay = Replay<C> { tape: .Some(tape), from: first, to: last, counted: now, told: now, goal: .Some(first), moved: now }
+    let s = Showing<S, C> {
+        id, name: run.clone(), replication: ig.kernel.Replication.new(b.game), kinds: b.game.rules.signal_kinds(), swept: now,
+        world, is_live: false, live: Live<C> { queue: std.VecDeque.new() }, replay,
+    }
+    s.seat(watcher)
+    s
+}
+
+/// The world at the last snapshot at or before `tick` of the run in `run` (the first it has, if it began later), and its
+/// tape there: the one already open, or opened for it.
+priv fn sought<S: ig.kernel.Columns + std.Storable, C: std.Storable, V>(
+    b: Booth<S, C, V>, run: str, move open: Option<ig.host.Tape<C>>, tick: u64
+) -> (ig.kernel.World<S>, ig.host.Tape<C>) needs { std.sys.Fs } fails { Lost } {
+    try {
+        let tape: ig.host.Tape<C> = match move open { .Some(tape) => tape, .None => ig.host.Tape.open(b.game, b.build, run)? }
+        let world = tape.seek(b.game, std.num.max(tick, tape.manifest.start_tick))?
+        (world, tape)
+    } catch {
+        ig.host.RunError.Malformed { why } => fail Lost { why: "malformed run: $why" },
+        ig.host.RunError.WrongBuild { why } => fail Lost { why: "recorded by a different build: $why" },
+        ig.host.RunError.OutOfRange { why } => fail Lost { why },
+        ig.host.BadContent { file, why } => fail Lost { why: "content: $file: $why" },
+        ig.kernel.BadStart.NoLevel { level, .. } => fail Lost { why: "no level `$level`" },
+        ig.kernel.BadStart.Snapshot { why } => fail Lost { why: "$why" },
+        why => fail Lost { why: "$why" },
+    }
+}
+
+priv fn Showing.seat<S, C>(mut s: Showing<S, C>, move watcher: Watcher) {
+    s.watchers.push(watcher)
+    s.viewers.push(ig.kernel.Viewer.new(NOBODY_HERE))
+    s.is_fresh = true
+}
+
+/// The actor a view is of when there is nobody to see through: it sees what nobody sees.
+priv const NOBODY_HERE: ig.kernel.ActorId = ig.kernel.ActorId { raw: std.u32.MAX }
+
+/// Live: the input of the live partition's latest tick.
+pub fn Showing.input<S, C: std.Storable>(mut s: Showing<S, C>, move input: ig.kernel.TickInput<C>) {
+    if !s.is_live { return }
+    s.live.newest = std.num.max(s.live.newest, input.tick + 1)
+    s.live.queue.push_back(input)
+}
+
+priv fn Showing.place<S, C>(s: Showing<S, C>, session: u64) -> Option<u64> { s.watchers.find_index { w => w.session == session } }
+
+/// What the simulation tells it of those who watch.
+pub fn Showing.heard<S: ig.kernel.Columns + std.Storable, C: std.Storable, V>(
+    mut s: Showing<S, C>, b: Booth<S, C, V>, move what: Told, now: u64, mut out: Reelout
+) needs { std.sys.Fs } fails { Lost } {
+    match move what {
+        .Watch(watcher) => s.seat(watcher),
+        .Unwatch { session } => if s.place(session) is .Some(i) { s.leave(i) },
+        .Follow { session, actor } => if s.place(session) is .Some(i) {
+            if s.is_live {
+                s.watchers[i].through = .Some(actor)
+                s.is_fresh = true
+            } else if s.watchers[i].followable.contains(actor) {
+                s.watchers[i].following = .Some(actor)
+                out.say(s.watchers[i], .Following { actor })
+            }
+        },
+        .Followable { session, actors } => if s.place(session) is .Some(i) { s.watchers[i].followable = actors },
+        .Ended { key, at } => {
+            let until = at + s.live.tail
+            for i in 0..s.watchers.len() { if s.watchers[i].key == key { s.watchers[i].until = .Some(until) } }
+        },
+        .Play { speed } => {
+            s.replay.speed = std.num.min(speed, MAX_SPEED)
+            s.replay.counted = now
+            if s.world.tick >= s.replay.to && s.replay.speed > 0 && s.replay.goal is .None {
+                s.seek(b, s.replay.from, now)?
+            } else {
+                s.tell_playing(mut out)
+            }
+        },
+        .Seek { tick } => s.seek(b, tick, now)?,
+    }
+}
+
+priv fn Showing.leave<S, C>(mut s: Showing<S, C>, i: u64) {
+    let _ = s.watchers.try_remove(i)
+    let _ = s.viewers.try_remove(i)
+}
+
+/// The replay goes on from `tick`, or as near as its episode is, once it got there ([[Showing.turn]]).
+priv fn Showing.seek<S: ig.kernel.Columns + std.Storable, C: std.Storable, V>(
+    mut s: Showing<S, C>, b: Booth<S, C, V>, tick: u64, now: u64
+) needs { std.sys.Fs } fails { Lost } {
+    if s.is_live { return }
+    let goal = std.num.min(std.num.max(tick, s.replay.from), s.replay.to)
+    let (world, tape) = sought(b, s.name, std.mem.take(mut s.replay.tape), goal)?
+    s.world = world
+    s.replay.tape = .Some(tape)
+    s.replay.goal = .Some(goal)
+    s.replay.moved = now
+    s.said.clear()
+}
+
+/// Where a replay stands, for its watcher.
+priv fn Showing.tell_playing<S, C>(s: Showing<S, C>, mut out: Reelout) {
+    if s.is_live { return }
+    let tick = s.replay.goal ?? s.world.tick
+    for w in s.watchers { out.say(w, .Playing { tick, speed: s.replay.speed }) }
+}
+
+/// Goes on as far as there is something to do at `now`: when it is to be looked at again at the latest, if nothing is
+/// heard before.
+pub fn Showing.turn<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: ig.kernel.Wire + std.Storable,
+    V: ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut s: Showing<S, C>, b: Booth<S, C, V>, now: u64, mut out: Reelout) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Lost } {
+    let next = if s.is_live { s.turn_live(b, now, mut out)? } else { s.turn_replay(b, now, mut out)? }
+    if now >= s.swept + SECOND {
+        s.swept = now
+        s.sweep()
+    }
+    std.num.min(next, s.swept + SECOND)
+}
+
+priv fn Showing.turn_live<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: std.Storable,
+    V: ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut s: Showing<S, C>, b: Booth<S, C, V>, now: u64, mut out: Reelout) -> u64
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Lost } {
+    let next = std.u64.MAX
+    let (is_stepped, delay, newest) = (false, s.live.delay, s.live.newest)
+    if s.live.queue.len() > delay + INBOX { fail Lost { why: FELL_BEHIND } }
+    loop {
+        let is_ready = s.live.queue.front() is .Some(first) && first.tick + delay < newest
+        if !is_ready { break }
+        let .Some(due) = s.live.queue.pop_front() else { break }
+        if due.tick < s.world.tick { continue }
+        if due.tick > s.world.tick { fail Lost { why: "input of tick ${due.tick} for a world at tick ${s.world.tick}" } }
+        s.step(b, due)
+        is_stepped = true
+        if std.sys.Clock.now() > now + SLICE {
+            // The others' turn; it goes on right after.
+            next = now
+            break
+        }
+    }
+    // Never anything newer than `delay` behind: a new watcher of an episode younger than that waits for it.
+    let is_due = s.is_fresh || is_stepped && s.world.tick >= s.shown + b.state_every.to_u64()
+    if !is_due || s.world.tick + delay > newest { return next }
+    let failed = s.air(b, now, mut out)
+    let i: u64 = 0
+    while i < s.watchers.len() {
+        let is_over = match s.watchers[i].until { .Some(until) => s.world.tick >= until, .None => false }
+        if failed.contains(s.watchers[i].session) {
+            out.end(s.watchers[i], TOO_SLOW)
+        } else if is_over {
+            out.end(s.watchers[i], BATTLE_OVER)
+        } else {
+            i += 1
+            continue
+        }
+        s.leave(i)
+    }
+    next
+}
+
+priv fn Showing.turn_replay<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: ig.kernel.Wire + std.Storable,
+    V: ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut s: Showing<S, C>, b: Booth<S, C, V>, called: u64, mut out: Reelout) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Lost } {
+    let now = called
+    if s.replay.goal is .Some(goal) {
+        if s.approach(b, goal, now)? is .Some(next) { return next }
+        // It plays on from when it got there: the way was no play, and is not made up for.
+        now = std.num.max(now, std.sys.Clock.now())
+        s.replay.owed = 0.0
+        s.replay.counted = now
+        s.replay.told = now
+        s.is_fresh = true
+        s.tell_playing(mut out)
+        s.follow_first(mut out)
+    }
+    // The ticks it plays a nanosecond.
+    let pace = b.tick_hz().to_f64() * s.replay.speed.to_f64() / REAL_TIME.to_f64() / 1e9
+    s.replay.owed += now.saturating_sub(s.replay.counted).to_f64() * pace
+    s.replay.counted = now
+    let (steps, is_starved) = (0u64, false)
+    while s.replay.owed >= 1.0 && s.world.tick < s.replay.to && steps < MAX_STEPS {
+        let .Some(due) = s.replay.next_input()? else {
+            is_starved = true
+            break
+        }
+        s.replay.owed -= 1.0
+        s.step(b, due)
+        steps += 1
+        if std.sys.Clock.now() > now + SLICE { break }
+    }
+    let (is_over, next) = (s.world.tick >= s.replay.to, std.u64.MAX)
+    if is_over || s.replay.speed == 0 { s.replay.owed = 0.0 }
+    let is_told = s.replay.speed > 0 && (is_over || now >= s.replay.told + SECOND)
+    if is_over { s.replay.speed = 0 }
+    if s.replay.speed > 0 {
+        next = now + if is_starved { DISK_WAIT } else { (std.num.max(1.0 - s.replay.owed, 0.0) / pace).to_u64() }
+    }
+    if steps > 0 && is_over { s.is_fresh = true }
+    if is_told {
+        s.replay.told = now
+        s.tell_playing(mut out)
+    }
+    let is_fresh = s.is_fresh
+    if is_fresh || steps > 0 && now >= s.next_state {
+        if s.air(b, now, mut out).len() > 0 { fail Lost { why: "the watcher's connection could not keep up" } }
+        let every = b.state_every.to_u64() * SECOND / b.tick_hz()
+        // One that went late puts off none after it: the next is due from when this one was, not from when it went.
+        s.next_state = if is_fresh { now + every } else { std.num.max(s.next_state + every, now) }
+    }
+    next
+}
+
+/// Steps on to the tick it was sent to, waiting for the disk to hold the inputs between if it does not yet: when to go
+/// on, or none once it is there.
+priv fn Showing.approach<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable, V>(
+    mut s: Showing<S, C>, b: Booth<S, C, V>, goal: u64, now: u64
+) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { Lost } {
+    while s.world.tick < goal {
+        let .Some(due) = s.replay.next_input()? else {
+            if now >= s.replay.moved + DISK_PATIENCE { fail Lost { why: "the recording ends at tick ${s.world.tick}" } }
+            return .Some(now + DISK_WAIT)
+        }
+        s.replay.moved = now
+        b.game.step(mut s.world, due)
+        if std.sys.Clock.now() > now + SLICE { return .Some(now) }
+    }
+    s.replay.goal = .None
+    .None
+}
+
+fn first_of(actors: [ig.kernel.ActorId]) -> Option<ig.kernel.ActorId> { if actors.len() > 0 { .Some(actors[0]) } else { .None } }
+
+/// A replay's watcher hears once whom it follows.
+priv fn Showing.follow_first<S, C>(mut s: Showing<S, C>, mut out: Reelout) {
+    if std.mem.replace(mut s.replay.is_begun, true) { return }
+    for i in 0..s.watchers.len() {
+        let .Some(actor) = first_of(s.watchers[i].followable) else { continue }
+        s.watchers[i].following = .Some(actor)
+        out.say(s.watchers[i], .Following { actor })
+    }
+}
+
+/// One tick, what it said kept for the next state: at most [[MAX_STEPS]] ticks of it (a replay played fast shows what
+/// it can, not a flood), and nothing that is the driver's alone.
+priv fn Showing.step<S: ig.kernel.Columns + std.Storable, C: std.Storable, V>(
+    mut s: Showing<S, C>, b: Booth<S, C, V>, input: ig.kernel.TickInput<C>
+) {
+    b.game.step(mut s.world, input)
+    if s.world.signals.is_empty() { return }
+    let kept = if s.said.len() >= MAX_STEPS { s.said.try_remove(0) ?? ig.kernel.Signals.new(0) } else { ig.kernel.Signals.new(0) }
+    kept.become(s.world.signals)
+    kept.without_private(s.kinds)
+    // Nor what one player's client alone is told: a watcher is none of theirs.
+    kept.own_to(s.kinds, ig.kernel.NOBODY)
+    s.said.push(kept)
+}
+
+/// The world as each watcher is to see it now: the content it names that the watcher lacks, then the state, with the
+/// signals of the ticks since the last. Live, through the eyes of whom it asked to see through if they are there, else
+/// of the first who may be seen through and is; a replay, whole. The watchers a state is too large for.
+priv fn Showing.air<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: std.Storable,
+    V: ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut s: Showing<S, C>, b: Booth<S, C, V>, now: u64, mut out: Reelout) -> Vec<u64> needs { std.tasks.Tasks } {
+    s.is_fresh = false
+    s.shown = s.world.tick
+    let roots = s.world.roots()
+    for i in 0..s.watchers.len() { s.air_content(i, roots, mut out) }
+    if s.is_live {
+        let of = b.game.play.last_commands
+        let present = [c.actor for c in of(s.world)]
+        for i in 0..s.watchers.len() {
+            let w: view Watcher = s.watchers[i]
+            let seen: Option<ig.kernel.ActorId> = match w.through {
+                .Some(actor) if present.contains(actor) => .Some(actor),
+                _ => w.followable.find({ actor => present.contains(actor) }),
+            }
+            s.viewers[i].actor = seen ?? NOBODY_HERE
+            if seen is .Some(actor) && s.watchers[i].following != seen {
+                s.watchers[i].following = seen
+                out.say(s.watchers[i], .Following { actor })
+            }
+        }
+        s.replication.build(b.game, b.viewing, mut s.world, mut s.viewers, s.said)
+    } else {
+        // Only the one watcher.
+        for i in 0..s.viewers.len() {
+            s.viewers[i].snapshot = b.observed.shows(s.world)
+            s.viewers[i].signals.clear()
+            for batch in s.said { batch.encode(s.kinds, mut s.viewers[i].signals) }
+        }
+    }
+    s.said.clear()
+    let failed: Vec<u64> = []
+    for i in 0..s.watchers.len() {
+        if s.viewers[i].snapshot.len() > ig.protocol.MAX_SNAPSHOT_BYTES {
+            failed.push(s.watchers[i].session)
+            continue
+        }
+        let state = out.spares.try_pop() ?? Outgoing {}
+        state.session = s.watchers[i].session
+        state.cut.take(mut s.viewers[i])
+        std.mem.swap(mut state.signals, mut s.viewers[i].signals)
+        s.viewers[i].signals.clear()
+        state.head = ig.protocol.Head {}
+        state.started = now
+        state.handed = now
+        out.aired.push(Aired { session: state.session, show: s.watchers[i].show, what: .State(state) })
+    }
+    failed
+}
+
+/// The content `roots` name that watcher `i` lacks, on its way.
+priv fn Showing.air_content<S: ig.kernel.Columns + std.Storable, C>(
+    mut s: Showing<S, C>, i: u64, roots: [ig.kernel.ContentHash], mut out: Reelout
+) {
+    let missing = s.watchers[i].known.missing(s.world.nodes, roots)
+    if missing.is_empty() { return }
+    let session = s.watchers[i].session
+    let what: Airing = if session & REMOTE != 0 {
+        let nodes: Vec<ig.protocol.ContentNode> = []
+        for hash in missing {
+            if s.world.nodes.get(hash) is .Some(node) { nodes.push(ig.protocol.ContentNode.of(node, .Lz4)) }
+        }
+        .Nodes(nodes)
+    } else {
+        // The world holds everything its roots name.
+        match (try s.frames.messages(s.world.nodes, missing, .Lz4)) { .Ok(made) => .Messages(made), .Err(_) => return }
+    }
+    out.aired.push(Aired { session, show: s.watchers[i].show, what })
+}
+
+/// Once a second: the content its world names no more goes, and what the watchers were sent ages.
+priv fn Showing.sweep<S: ig.kernel.Columns + std.Storable, C>(mut s: Showing<S, C>) {
+    let _ = s.world.collect()
+    let roots = s.world.roots()
+    let reach = std.mem.take(mut s.reach)
+    reach.follow(s.world.nodes, roots, mut s.stamps)
+    s.frames.retain { hash => reach.contains(hash) }
+    for i in 0..s.watchers.len() { s.watchers[i].known.collect(reach) }
+    s.reach = reach
+}
+

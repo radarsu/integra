@@ -27,7 +27,9 @@
 //! session's control queue ([`Fleet::inboxes`], `net::Inboxes`).
 //!
 //! **Where partitions are** ([`Fleet::locate`]): asked of the control plane and kept for
-//! [`LOCATED_FOR`]; a call to a node that fails forgets where it said the partition was.
+//! [`LOCATED_FOR`]; a call to a node that fails forgets where it said the partition was. Mail for a
+//! partition being located waits for the answer ([`Fleet::letters`]) and goes in the order it was
+//! sent.
 //!
 //! **Moves across nodes** ([`depart`]): the destination is located, or placed when it is an
 //! instance nobody hosts (in the region the actor plays from); hosted here, the simulation builds
@@ -44,6 +46,8 @@
 pub(crate) mod peer;
 pub(crate) mod plane;
 pub(crate) mod relay;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -55,7 +59,7 @@ use integra_cluster::{
     PeerReply, PeerRequest, Peers, Region, Traveller,
 };
 use integra_kernel::Origin;
-use integra_protocol::ScreenAsk;
+use integra_protocol::{ScreenAsk, Secret};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub(crate) use relay::{Relayed, Sink};
@@ -73,6 +77,8 @@ pub const RECONNECT_MAX: Duration = Duration::from_secs(5);
 pub const ADMIT_MARGIN: Duration = Duration::from_secs(5);
 /// What the simulation may have queued for the fleet before more is dropped.
 pub const TO_FLEET: usize = 4096;
+/// The most mail that waits for one partition to be located: what comes after is dropped.
+const MOST_LETTERS: usize = 1024;
 
 /// This node, as the control plane registered it.
 #[derive(Clone, Debug)]
@@ -177,7 +183,7 @@ pub(crate) struct Departing {
 /// How a move to a partition this node does not host turned out ([`FromFleet::Departed`]).
 pub(crate) enum Outcome {
     /// The traveller is admitted there: its client connects to `url` with `ticket`.
-    Admitted { url: String, ticket: String },
+    Admitted { url: String, ticket: Secret },
     /// The bot went.
     Sent,
     /// `to` is placed on this node, under `epoch`: build it here and move the actor in.
@@ -280,6 +286,8 @@ pub struct Fleet {
     pub peers: Peers,
     me: watch::Receiver<Option<Me>>,
     located: Mutex<HashMap<String, (Location, Instant)>>,
+    /// Mail for partitions being located, each one's in order ([`dispatch`]).
+    letters: Mutex<HashMap<String, Vec<PeerRequest>>>,
     to_sim: std::sync::mpsc::Sender<FromFleet>,
     /// Where remote screenings watched from here go ([`relay`]).
     pub(crate) sinks: relay::Sinks,
@@ -329,7 +337,7 @@ impl Fleet {
 
     /// Ask the node hosting `location` to admit `traveller`: the ticket its client brings there.
     /// Waited for as long as that node waits for the place to be ready, and [`ADMIT_MARGIN`].
-    pub async fn admit(&self, location: &Location, traveller: Traveller) -> Result<String, String> {
+    pub async fn admit(&self, location: &Location, traveller: Traveller) -> Result<Secret, String> {
         let request = PeerRequest::Admit { to: location.partition.clone(), traveller };
         match self.peers.call_within(location.peer, &request, peer::ADMIT_WAIT + ADMIT_MARGIN).await {
             Ok(PeerReply::Admitted { ticket }) => Ok(ticket),
@@ -372,6 +380,7 @@ pub(crate) fn start(peers: Peers, peer: std::net::SocketAddr) -> Started {
         peers,
         me: me_rx,
         located: Mutex::new(HashMap::new()),
+        letters: Mutex::new(HashMap::new()),
         to_sim,
         sinks: relay::Sinks::default(),
         inboxes: crate::net::Inboxes::default(),
@@ -555,9 +564,16 @@ pub(crate) async fn dispatch(fleet: Arc<Fleet>, mut requests: mpsc::Receiver<ToF
                 });
             }
             ToFleet::Mail { from, to, body } => {
+                let mail = PeerRequest::Mail { from, to: to.clone(), body };
+                // Behind the mail waiting for the same partition, whether it is located by now or not.
+                if let Some(waiting) = fleet.letters.lock().unwrap().get_mut(&to) {
+                    if waiting.len() < MOST_LETTERS {
+                        waiting.push(mail);
+                    }
+                    continue;
+                }
                 let location =
                     fleet.located.lock().unwrap().get(&to).filter(|(_, at)| at.elapsed() < LOCATED_FOR).cloned();
-                let mail = PeerRequest::Mail { from, to: to.clone(), body };
                 match location {
                     Some((location, _)) => {
                         if fleet.peers.notify(location.peer, &mail).is_err() {
@@ -565,13 +581,20 @@ pub(crate) async fn dispatch(fleet: Arc<Fleet>, mut requests: mpsc::Receiver<ToF
                         }
                     }
                     None => {
+                        fleet.letters.lock().unwrap().insert(to.clone(), vec![mail]);
                         let fleet = fleet.clone();
                         let first = unknown.insert(to.clone());
                         tokio::spawn(async move {
-                            match fleet.locate(&to).await {
+                            let located = fleet.locate(&to).await;
+                            // Held until all of it went: none sent meanwhile gets ahead.
+                            let mut letters = fleet.letters.lock().unwrap();
+                            let waiting = letters.remove(&to).expect("put there above");
+                            match located {
                                 Ok(Some(location)) if !fleet.is_here(&location) => {
-                                    if fleet.peers.notify(location.peer, &mail).is_err() {
-                                        fleet.forget(&to);
+                                    for mail in waiting {
+                                        if fleet.peers.notify(location.peer, &mail).is_err() {
+                                            fleet.forget(&to);
+                                        }
                                     }
                                 }
                                 Ok(_) if first => {

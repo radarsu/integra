@@ -1,0 +1,342 @@
+/// Which levels of each look's surface maps the GPU holds, by what the screen needs of it.
+///
+/// A look's maps come in a few sizes ([[Level]]: a texture tier, each its own file), the smallest of them its **tail**,
+/// held for as long as the look is: a crowd of looks costs a crowd of tails, small. Finer levels are held by need,
+/// within a budget in bytes (above the tails): a look needs the size at which a texel of its maps covers a pixel where
+/// it is seen largest (the caller's measure: the pixels a metre of it covers on screen over the maps' texels a metre of
+/// its surface), foreseen a moment ahead from how fast that has been growing (`ahead_s`: walking up to someone, the
+/// next level is there when it is wanted). What the budget cannot hold goes to those that need it most: a look gives up
+/// a level only to one that needs clearly more than it does (`rather`), and keeps its level until it needs clearly less
+/// (`keep`) and has held it a while (`dwell_ms`), so a crowd milling about does not make levels come and go. Changes
+/// begin a few a second at most (`changes_per_s`); a look waits for one to end before the next begins.
+///
+/// The caller carries each change out (fetches the maps of the level, puts them on the GPU, fading new levels in and
+/// old out so none is seen to come or go) and says when it is done ([[Sharpness.done]]) or could not be
+/// ([[Sharpness.abandon]]). A level's bytes count against the budget from when its change begins to when the one
+/// leaving it is done, so what is held never passes the budget, even while maps are swapped.
+///
+/// Nothing here fetches, uploads or reads a clock; the keys are the caller's.
+namespace ig.web
+
+/// How [[Sharpness]] is tuned: a game's data (Shinobi Society's `data/characters/sharpness.json`), which names only
+/// what it tunes.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SharpnessTuning {
+    @std.Json(omit_empty: true)
+    note: Option<ig.math.Note> = .None
+    /// How finely a look wears its maps is measured over all but the coarsest share of its textured surface: what is
+    /// left out may look a little softer than the rest close up.
+    coarse: f32 = 0.25
+    /// How far ahead a look's need is foreseen from how it has been growing (s).
+    ahead_s: f32 = 0.5
+    /// Over how long that growth is averaged (s).
+    trend_s: f32 = 0.25
+    /// How much coarser than the screen needs a level may be and still be enough (levels): a texel spread over at most
+    /// 2^this pixels.
+    slack: f32 = 0.25
+    /// How far below the next smaller level a look's need must be before it gives a level up (levels).
+    keep: f32 = 0.5
+    /// How much more a look must need than the one whose level it would take (levels).
+    rather: f32 = 0.5
+    /// How long a look keeps a level it changed to before it may give it up (ms).
+    dwell_ms: f64 = 2000.0
+    /// Changes begun a second at most, and at once after a quiet while.
+    changes_per_s: f32 = 4.0
+    burst: f32 = 4.0
+    /// How fast new levels fade in and old ones out on screen (levels a second).
+    fade: f32 = 4.0
+    /// The bytes finer levels than the tails may take ([[Means.sharpness_budget]]): MB per GB of the device's memory,
+    /// within a floor and a cap (MB).
+    budget_mb_per_gb: f64 = 32.0
+    budget_mb: Within = Within { floor: 64.0, cap: 256.0 }
+}
+
+/// A floor and a cap, written `[floor, cap]`.
+@derive(Copy, Eq)
+pub struct Within { floor: f64, cap: f64 }
+
+impl std.Json for Within {
+    fn to_json(w: Within, mut out: [u8], mut at: u64) { 
+        let pair: Vec<f64> = [w.floor, w.cap]
+        std.Json.to_json(pair, mut out, mut at)
+     }
+    fn from_json(bytes: [u8], mut at: u64) -> Within fails { std.json.Bad } {
+        let start = at
+        let read: Vec<f64> = std.Json.from_json(bytes, mut at)?
+        if read.len() != 2 {
+            fail std.json.Bad { at: start, field: .None, expected: "[floor, cap]", found: .Other }
+        }
+        Within { floor: read[0], cap: read[1] }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Within fails {
+        std.json.Bad } { std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Within fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "[floor, cap]", found: .Missing }
+    }
+}
+
+/// One size a look's maps come in: their longest side (texels) and what they take on the GPU (bytes, the whole mip
+/// chain).
+@derive(Copy, Eq)
+pub struct Level { size: u32, bytes: u64 }
+
+/// A change [[Sharpness.plan]] begins: look `key`'s maps from its level `from` to `to` (places in the levels it was
+/// given), whose size is `size`.
+@derive(Eq)
+pub struct Change<K> { key: K, from: u64, to: u64, size: u32 }
+
+/// What [[Sharpness]] has done and holds.
+@derive(Copy, Eq)
+pub struct SharpnessStats {
+    /// Changes begun to a finer level, and to a coarser one.
+    grown: u64 = 0
+    shrunk: u64 = 0
+    /// Bytes of levels finer than the tails held now, and counted against the budget (held, or changed to and not
+    /// done).
+    held: u64 = 0
+    committed: u64 = 0
+    /// The most ever committed.
+    peak: u64 = 0
+    /// Looks held, and of those, how many need a level clearly finer than they hold (by `rather`).
+    looks: u64 = 0
+    soft: u64 = 0
+}
+
+/// Which level of its maps each look holds, by key `K`.
+pub struct Sharpness<K> {
+    priv looks: Sorted<K, Worn>
+    /// Changes that may begin now.
+    priv tokens: f32 = 0.0
+    priv last_ms: Option<f64> = .None
+    priv told: SharpnessStats = SharpnessStats {}
+}
+
+priv struct Worn {
+    levels: Vec<Level>
+    /// The log2 of each level's size.
+    sizes: Vec<f32>
+    /// The level held, and the one it is changing to.
+    at: u64
+    to: Option<u64>
+    /// When it last changed (or came).
+    changed_ms: f64
+    /// The size it needs (log2 texels on a side) as last seen (none: not seen), and how fast that grows (levels a
+    /// second).
+    need: Option<f32>
+    trend: f32
+    /// What it needs foreseen a moment ahead, as the last plan saw it, and the level that would hold.
+    foreseen: Option<f32>
+    want: u64
+}
+
+/// The fastest a look's need is taken to grow or shrink (levels a second): a look coming into view from afar is not
+/// taken to rush on.
+priv const MOST_TREND: f32 = 8.0
+
+/// What level `level` costs above the tail.
+@inline
+priv fn Worn.cost(l: Worn, level: u64) -> u64 { l.levels[level].bytes.saturating_sub(l.levels[0].bytes) }
+
+/// The level it holds or is changing to, whichever is finer: what counts against the budget.
+priv fn Worn.finest(l: Worn) -> u64 { std.num.max(l.at, l.to ?? l.at) }
+
+/// The smallest level enough for a need of `foreseen`.
+priv fn Worn.enough(l: Worn, foreseen: f32, slack: f32) -> u64 {
+    for level in 0..l.sizes.len() { if l.sizes[level] >= foreseen - slack { return level } }
+    l.sizes.len() - 1
+}
+
+priv fn Worn.is_changing(l: Worn) -> bool { l.to is .None && l.want != l.at }
+
+pub fn Sharpness.new<K>() -> Sharpness<K> { Sharpness<K> { looks: Sorted.new() } }
+
+/// Look `key` is on the GPU at its tail (`levels[0]`), its maps coming in `levels` (smallest first; none given is a
+/// tail alone). Again for a look held: it starts over at its tail.
+pub fn Sharpness.insert<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut s: Sharpness<K>, move key: K, move levels: Vec<Level>, now_ms: f64
+) {
+    levels.sort_by_key { l => l.size }
+    levels.dedup_by { a, b => a.size == b.size }
+    if levels.is_empty() { levels.push(Level { size: 1, bytes: 0 }) }
+    let sizes: Vec<f32> = []
+    for l in levels { sizes.push(std.f32.log2(std.num.max(l.size, 1).to_f32())) }
+    let _ = s.looks.put(key, Worn {
+        levels, sizes, at: 0, to: .None, changed_ms: now_ms, need: .None, trend: 0.0, foreseen: .None, want: 0,
+    })
+}
+
+/// Look `key` is gone from the GPU.
+pub fn Sharpness.remove<K: std.Ord + std.Eq + std.Clone + std.Storable>(mut s: Sharpness<K>, key: K) {
+    let _ = s.looks.remove(key)
+}
+
+/// Every look is gone (a lost GPU).
+pub fn Sharpness.clear<K>(mut s: Sharpness<K>) { s.looks.clear() }
+
+/// The level look `key` holds, and the one it is changing to.
+pub fn Sharpness.level<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    s: Sharpness<K>, key: K
+) -> Option<(u64, Option<u64>)> {
+    let at = s.looks.find(key)?
+    .Some((s.looks.rows[at].at, s.looks.rows[at].to))
+}
+
+/// The sizes look `key`'s maps come in.
+pub fn Sharpness.levels<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    s: Sharpness<K>, key: K
+) -> Option<view Vec<Level>> from { s } {
+    let at = s.looks.find(key)?
+    .Some(s.looks.rows[at].levels)
+}
+
+/// The change of look `key` begun is done: it holds level `level` now.
+pub fn Sharpness.done<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut s: Sharpness<K>, key: K, level: u64, now_ms: f64
+) {
+    let .Some(at) = s.looks.find(key) else { return }
+    let last = s.looks.rows[at].levels.len() - 1
+    s.looks.rows[at].at = std.num.min(level, last)
+    s.looks.rows[at].to = .None
+    s.looks.rows[at].changed_ms = now_ms
+}
+
+/// The change of look `key` begun cannot be carried out (its maps could not be had): it holds what it held, and may be
+/// changed again.
+pub fn Sharpness.abandon<K: std.Ord + std.Eq + std.Clone + std.Storable>(mut s: Sharpness<K>, key: K) {
+    if s.looks.find(key) is .Some(at) { s.looks.rows[at].to = .None }
+}
+
+/// What it has done and holds.
+pub fn Sharpness.stats<K>(s: Sharpness<K>) -> SharpnessStats { SharpnessStats { looks: s.looks.len(), ..s.told } }
+
+/// Say at `now_ms` what each look needs (`need`: the size, texels on its maps' longest side, at which a texel of them
+/// covers a pixel where it was seen largest since the last plan; 0: not seen), and begin the changes that bring what is
+/// held towards it within `budget` bytes above the tails. Each look's need is followed every time, so plan every frame
+/// or so.
+pub fn Sharpness.plan<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut s: Sharpness<K>, tuning: SharpnessTuning, budget: u64, now_ms: f64, need: K -> f32
+) -> Vec<Change<K>> {
+    let dt: f32 = match s.last_ms { .Some(last) => (std.f64.max(now_ms - last, 0.0) / 1000.0).to_f32(), .None => 0.0 }
+    // The first plan may begin a burst at once.
+    let tokens = if s.last_ms is .None { tuning.burst } else { s.tokens + dt * tuning.changes_per_s }
+    s.tokens = std.f32.min(tokens, tuning.burst)
+    s.last_ms = .Some(now_ms)
+    let sum: u64 = 0
+    let follow: f32 = if tuning.trend_s > 0.0 { std.f32.min(dt / tuning.trend_s, 1.0) } else { 1.0 }
+    for i in 0..s.looks.len() {
+        let texels = need(s.looks.keys()[i])
+        s.looks.rows[i].foresee(tuning, texels, dt, follow)
+        s.looks.rows[i].choose(tuning, now_ms)
+        sum += s.looks.rows[i].cost(s.looks.rows[i].want)
+    }
+    s.fit(tuning, budget, sum)
+    s.begin(budget, tuning)
+}
+
+/// What it needs, foreseen a moment ahead.
+priv fn Worn.foresee(mut l: Worn, tuning: SharpnessTuning, texels: f32, dt: f32, follow: f32) {
+    let now: Option<f32> = if texels > 0.0 { .Some(std.f32.log2(std.f32.max(texels, 1.0))) } else { .None }
+    let rate: f32 = 0.0
+    if dt > 0.0 && l.need is .Some(before) && now is .Some(now) {
+        rate = std.f32.max(std.f32.min((now - before) / dt, MOST_TREND), -MOST_TREND)
+    }
+    l.trend += (rate - l.trend) * follow
+    l.need = now
+    l.foreseen = match now { .Some(n) => .Some(n + std.f32.max(l.trend, 0.0) * tuning.ahead_s), .None => .None }
+}
+
+/// What it would hold: the smallest level enough for what it foresees, but that it keeps a finer one until it needs
+/// clearly less and has held it a while.
+priv fn Worn.choose(mut l: Worn, tuning: SharpnessTuning, now_ms: f64) {
+    let current = l.to ?? l.at
+    let want: u64 = match l.foreseen { .Some(f) => l.enough(f, tuning.slack), .None => 0 }
+    let is_settled = now_ms - l.changed_ms >= tuning.dwell_ms
+    let is_less = current > 0 && match l.foreseen {
+        .Some(f) => f < l.sizes[current - 1] + tuning.slack - tuning.keep,
+        .None => true,
+    }
+    l.want = if want < current && !(is_settled && is_less) { current } else { want }
+}
+
+/// Bring what the looks would hold (`sum` bytes) within the budget: the level that would be missed least goes first,
+/// again and again; a level held (or on its way) is missed by `rather` more than one only wanted.
+priv fn Sharpness.fit<K>(mut s: Sharpness<K>, tuning: SharpnessTuning, budget: u64, sum: u64) {
+    if sum <= budget { return }
+    // By how much each would miss the level it wants: worked out again only for the one that gives it up.
+    let missed: Vec<f64> = []
+    for look in s.looks.rows { missed.push(look.missed(tuning)) }
+    let left = sum
+    while left > budget {
+        let least: Option<u64> = .None
+        for i in 0..missed.len() {
+            if s.looks.rows[i].want == 0 { continue }
+            if least is .Some(l) && number_order(missed[l]) <= number_order(missed[i]) { continue }
+            least = .Some(i)
+        }
+        let .Some(at) = least else { return }
+        let want = s.looks.rows[at].want
+        left -= s.looks.rows[at].cost(want) - s.looks.rows[at].cost(want - 1)
+        s.looks.rows[at].want = want - 1
+        missed[at] = s.looks.rows[at].missed(tuning)
+    }
+}
+
+/// How much a look falls short without the level it wants.
+priv fn Worn.missed(l: Worn, tuning: SharpnessTuning) -> f64 {
+    if l.want == 0 { return 0.0 }
+    let .Some(foreseen) = l.foreseen else { return -std.f64.INFINITY }
+    let incumbent: f32 = if l.finest() >= l.want { tuning.rather } else { 0.0 }
+    (foreseen - l.sizes[l.want - 1] + incumbent).to_f64()
+}
+
+/// Begin what changes: what gives up a level first, then what gains one, the most short of its need first, each only
+/// once its bytes fit beside what is held and on its way.
+priv fn Sharpness.begin<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut s: Sharpness<K>, budget: u64, tuning: SharpnessTuning
+) -> Vec<Change<K>> {
+    let committed: u64 = 0
+    let order: Vec<u64> = []
+    let up: Vec<(f64, u64)> = []
+    for i in 0..s.looks.len() {
+        let look = s.looks.rows[i]
+        committed += look.cost(look.finest())
+        if !look.is_changing() { continue }
+        if look.want < look.at { order.push(i) } else {
+            up.push((((look.foreseen ?? 0.0) - look.sizes[look.at]).to_f64(), i))
+        }
+    }
+    up.sort_by { a, b =>
+        let by_short = by_number(b.0, a.0)
+        if by_short == .Equal { std.Ord.cmp(a.1, b.1) } else { by_short }
+    }
+    for one in up { order.push(one.1) }
+    let changes: Vec<Change<K>> = []
+    for i in order {
+        if s.tokens < 1.0 { break }
+        let (from, to) = (s.looks.rows[i].at, s.looks.rows[i].want)
+        if to > from {
+            let more = s.looks.rows[i].cost(to) - s.looks.rows[i].cost(from)
+            if committed + more > budget { continue }
+            committed += more
+            s.told.grown += 1
+        } else {
+            s.told.shrunk += 1
+        }
+        s.tokens -= 1.0
+        s.looks.rows[i].to = .Some(to)
+        changes.push(Change<K> { key: s.looks.key(i), from, to, size: s.looks.rows[i].levels[to].size })
+    }
+    s.told.held = 0
+    s.told.soft = 0
+    for look in s.looks.rows {
+        s.told.held += look.cost(look.at)
+        let .Some(foreseen) = look.foreseen else { continue }
+        let is_short = foreseen - tuning.slack > look.sizes[look.at] + tuning.rather
+        if look.at + 1 < look.levels.len() && is_short { s.told.soft += 1 }
+    }
+    s.told.committed = committed
+    s.told.peak = std.num.max(s.told.peak, committed)
+    changes
+}

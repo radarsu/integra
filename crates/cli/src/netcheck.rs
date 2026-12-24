@@ -10,7 +10,7 @@
 //! known about, say) are counted apart; corrections are measured on `Game::actor_position`; `late_ticks` counts the server's states that report a tick this client's command missed (one state may cover several, the server sending a state every few ticks; each is a
 //! misprediction of its own movement). A client the server moves to another partition
 //! (`Moved`) starts its prediction over as its new actor, and sends the new epoch from then on.
-//! A client sent to another server (`Redirect`) connects there at once with its ticket, listing
+//! A client sent to another server (`Redirect`, while it signs in or later) connects there at once with its ticket, listing
 //! the content it holds, and carries on as a new actor (counted in `moves` and in `redirects`); a
 //! ticket that fails signs in again with its token at the address it was given.
 //! Each client plays its account's character: the one the server picks, else (a fresh account,
@@ -354,8 +354,22 @@ async fn transport<C>(url: &str) -> Result<Transport<C>, String> {
     Ok(Transport { connection, send, messages, inputs: VecDeque::new(), _readers: readers })
 }
 
+/// How often one sign-in may be sent on to another node.
+const REDIRECTS: u32 = 4;
+
+/// Open a connection to `url`, a server's WebSocket.
+async fn open<C>(webtransport: bool, url: &str) -> Result<Wire<C>, String> {
+    if webtransport {
+        return Ok(Wire::Transport(transport(url).await?));
+    }
+    // Game traffic is many small frames: no Nagle (the server disables it on its side too).
+    let (socket, _) =
+        connect_async_with_config(url, None, true).await.map_err(|e| format!("connect {url}: {e}"))?;
+    Ok(Wire::Socket(Box::new(socket)))
+}
+
 /// Open a connection and say hello (playing `play`, asking for `partition`, or to found `found`):
-/// who we were welcomed as, or why not.
+/// who we were welcomed as, or why not. Sent on to the node that hosts its place, it goes there.
 #[allow(clippy::too_many_arguments)]
 async fn connect<G: Hosting>(
     webtransport: bool,
@@ -367,40 +381,46 @@ async fn connect<G: Hosting>(
     state_interval: u8,
     known: Vec<content::ContentHash>,
 ) -> Result<Result<Welcomed<G::Command>, NotWelcome>, String> {
-    let mut wire = if webtransport {
-        Wire::Transport(transport(url).await?)
-    } else {
-        // Game traffic is many small frames: no Nagle (the server disables it on its side too).
-        let (socket, _) =
-            connect_async_with_config(url, None, true).await.map_err(|e| format!("connect {url}: {e}"))?;
-        Wire::Socket(Box::new(socket))
-    };
-    let hello = ClientMsg::<G::Command>::Hello {
+    let mut wire = open(webtransport, url).await?;
+    let data = integra_data::fingerprint().ok_or("the game's data is not loaded (`integra_data`): a client names it")?;
+    let hello = |auth, partition, found| ClientMsg::<G::Command>::Hello {
         protocol: PROTOCOL_VERSION,
         game: G::NAME.into(),
         schema: G::schema().fingerprint(),
-        data: integra_data::fingerprint().ok_or("the game's data is not loaded (`integra_data`): a client names it")?,
+        data,
         auth,
         partition,
-        play,
+        play: play.clone(),
         found,
         state_interval,
-        known,
+        known: known.clone(),
     };
-    wire.send(&hello).await?;
+    wire.send(&hello(auth, partition, found)).await?;
+    let mut sent_on = 0;
     loop {
         match wire.next().await {
             Some(Ok(bytes)) => match decode::<ServerMsg>(&bytes) {
                 Ok(ServerMsg::Welcome { actor, partition, token, character, .. }) => {
-                    return Ok(Ok((wire, actor, partition, token, character)));
+                    return Ok(Ok((wire, actor, partition, token.0, character)));
                 }
                 Ok(ServerMsg::Refused { kind, reason }) => return Ok(Err(NotWelcome::Refused(kind, reason))),
                 Ok(ServerMsg::Characters { token, characters, why, .. }) => {
                     let first = characters.first().map(|c| c.id);
-                    return Ok(Err(NotWelcome::Characters { token, first, why }));
+                    return Ok(Err(NotWelcome::Characters { token: token.0, first, why }));
                 }
                 Ok(ServerMsg::PlaceNeeded { token, character, why, .. }) => {
-                    return Ok(Err(NotWelcome::PlaceNeeded { token, character, why }));
+                    return Ok(Err(NotWelcome::PlaceNeeded { token: token.0, character, why }));
+                }
+                // Another node hosts its place: the ticket signs the character in there.
+                Ok(ServerMsg::Redirect { url: node, ticket, partition: place, .. }) => {
+                    wire.close().await;
+                    sent_on += 1;
+                    if sent_on > REDIRECTS {
+                        return Err(format!("sent on {REDIRECTS} times while signing in, last to `{place}` on {node}"));
+                    }
+                    eprintln!("netcheck: signing in, sent to `{place}` on {node}");
+                    wire = open(webtransport, &node).await?;
+                    wire.send(&hello(Auth::Ticket(ticket.0), None, None)).await?;
                 }
                 _ => continue,
             },
@@ -594,7 +614,6 @@ async fn client<G: Hosting>(
             let answer = tokio::time::timeout(Duration::from_secs(30), reconnect)
                 .await
                 .map_err(|_| format!("`{name}` could not sign in again within 30 s"))??;
-            eprintln!("netcheck: `{name}` is back");
             let (new_wire, new_actor, place, new_token, _) = match answer {
                 Ok(welcomed) => welcomed,
                 Err(NotWelcome::Refused(kind, reason)) => {
@@ -605,6 +624,7 @@ async fn client<G: Hosting>(
                 }
                 Err(NotWelcome::PlaceNeeded { .. }) => return Err("reconnect asked for a place".into()),
             };
+            eprintln!("netcheck: `{name}` is back");
             wire = new_wire;
             timeline = Timeline::new();
             (actor, partition, token) = (new_actor, place, new_token);
@@ -684,12 +704,12 @@ async fn client<G: Hosting>(
                     eprintln!("netcheck: `{name}` is sent to `{place}` on {node}");
                     let play = Play::Character(character);
                     let ticketed =
-                        connect::<G>(webtransport, &node, Auth::Ticket(ticket), play.clone(), None, None, setup.state_interval, known.clone());
+                        connect::<G>(webtransport, &node, Auth::Ticket(ticket.0), play.clone(), None, None, setup.state_interval, known.clone());
                     let answer = match tokio::time::timeout(Duration::from_secs(30), ticketed).await {
                         Ok(Ok(Ok(welcomed))) => welcomed,
                         failed => {
                             eprintln!("netcheck: `{name}` could not follow the redirect ({}); signing in at the front door", describe(&failed));
-                            let auth = Auth::Token(new_token);
+                            let auth = Auth::Token(new_token.0);
                             let again = connect::<G>(webtransport, &url, auth, play, None, None, setup.state_interval, known);
                             match tokio::time::timeout(Duration::from_secs(30), again)
                                 .await

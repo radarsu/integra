@@ -11,6 +11,44 @@ use integra_kernel::{Asked, Component, ComponentInfo, EntityId, Random, Schema, 
 
 use crate::*;
 
+/// Printed (a log's `{:?}`), a message that carries a password, a token or a ticket says so and no
+/// more; on the wire each is the text it is.
+#[test]
+fn no_message_prints_its_secrets() {
+    let secret = || Secret("hunter22".into());
+    let text = String::new;
+    let asked: ClientMsg<u8> = ClientMsg::Secure { name: "ann".into(), password: secret() };
+    let told = [
+        ServerMsg::Welcome {
+            actor: ActorId(1),
+            tick_hz: 30,
+            account: text(),
+            character: 1,
+            name: text(),
+            token: secret(),
+            partition: text(),
+            provisional: false,
+        },
+        ServerMsg::Characters {
+            account: text(),
+            token: secret(),
+            characters: Vec::new(),
+            max: 1,
+            why: text(),
+            provisional: false,
+        },
+        ServerMsg::Redirect { url: text(), ticket: secret(), partition: text(), token: secret() },
+        ServerMsg::PlaceNeeded { account: text(), character: 1, token: secret(), why: text() },
+        ServerMsg::Secured { account: text(), name: text(), token: secret() },
+    ];
+    assert_eq!(format!("{asked:?}"), "Secure { name: \"ann\", password: … }");
+    for message in told {
+        let printed = format!("{message:?}");
+        assert!(printed.contains('…') && !printed.contains("hunter22"), "{printed}");
+    }
+    assert_eq!(encode(&secret()), encode(&"hunter22"));
+}
+
 #[test]
 fn input_packets_are_independent_bounded_and_lossless() {
     let asked = Asked { serial: 9, kind: 1, body: vec![7; 5] };

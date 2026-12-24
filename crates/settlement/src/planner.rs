@@ -1089,9 +1089,9 @@ impl Planner<'_> {
         };
         // While held forms are built, only the one being built has doors not yet listed that
         // count (the forms built before it may never stand).
-        let building = self.buildings.len() as u32 - 1;
+        let built = self.buildings.len() as u32;
         let unlisted =
-            (self.doors_listed..self.doors.len()).filter(|&k| !self.holding || self.doors[k].building == building);
+            (self.doors_listed..self.doors.len()).filter(|&k| !self.holding || self.doors[k].building + 1 == built);
         self.doorways.any_near(region, |k| hit(k as usize)) || unlisted.into_iter().any(hit)
     }
 

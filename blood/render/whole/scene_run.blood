@@ -1,0 +1,135 @@
+/// Scene files drawn and timed by this renderer, as `oracle/render/src/probe/whole.rs` does by the Rust:
+/// `gpu-run --cpu -- blood run render -- whole <scene> high|vertex|unpacked|fallback|flat <out>`, then
+/// `scripts/oracle.sh render whole-compare <the Rust's> <these> <sheet.png>`; and `whole-cost <scene> <mode>`.
+namespace ig.render
+
+/// The tier and settings a scene is drawn at instead of the ones it was recorded with.
+fn SceneAsk.at(mut ask: SceneAsk, mode: str) needs { std.sys.Env } {
+    ask.settings.gpu_timing = false
+    if mode == "flat" { ask.settings.flat = true }
+    if std.sys.Env.var("SAMPLES") is .Some(text) {
+        ask.settings.image_samples = std.num.parse_u32(text) ?? ask.settings.image_samples
+    }
+}
+
+fn SceneAsk.open(ask: SceneAsk, mode: str) -> Renderer
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let tier: Option<Tier> = if mode == "fallback" || mode == "flat" { .Some(.Fallback) } else { .None }
+    let switches = Switches { compute_skinning: mode != "vertex", packed_vertices: mode != "unpacked" }
+    Renderer.headless(ask.size, .{ settings: ask.settings, switches, tier })?
+}
+
+/// The picture `frame` comes to, drawn as it was asked for but as `mode`.
+fn Renderer.asked_for(mut r: Renderer, mut ask: SceneAsk, mode: str, frame: SceneFrame) -> Vec<u8>
+    needs { ig.gpu.Driver, std.sys.Env } fails { RenderFault } {
+    ask.at(mode)
+    r.resize(ask.size)
+    if ask.settings != r.settings() { r.set_settings(ask.settings) }
+    let figures = frame.figures()
+    if ask.still { return r.render_image(frame.frame(figures))? }
+    r.draw(frame.frame(figures))
+    r.read_image()?
+}
+
+/// Draws a scene file's frames into `out`: each picture its width, its height and its texels. Of frames drawn on after
+/// each other the last and each eighth are looked at.
+fn run_scene(file: str, mode: str, out: str)
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { ig.gpu.Refused, std.sys.IoError, ig.model.Unreadable, std.json.Bad, RenderFault } {
+    let tape = SceneTape.new(std.sys.Fs.read(file)?)
+    let first = tape.ask() ?? return
+    first.at(mode)
+    let r = first.open(mode)?
+    let pictures: Vec<u8> = []
+    let live: u64 = 0
+    loop {
+        match tape.play(mut r)? {
+            .End => { break }
+            .Given => {}
+            .Frame { ask, frame } => {
+                let picture = r.asked_for(mut ask, mode, frame)?
+                if !ask.still {
+                    live += 1
+                    if live % 8 != 0 && tape.goes_on() { continue }
+                }
+                for side in [ask.size.width, ask.size.height] {
+                    for k: u32 in 0..4 { pictures.push((side >> (8 * k) & 0xff).to_u8()) }
+                }
+                pictures.append_copy(picture)
+            }
+        }
+    }
+    r.core.gpu.wait()
+    r.core.print_errors()
+    std.sys.Fs.write(out, pictures)?
+    r.close()
+}
+
+/// What a scene's last frame costs the CPU, drawn over and over: the medians of `prepare` (all of its steps), of
+/// writing down the passes, of handing them to the driver, and of the time this thread had a CPU for all of it,
+/// milliseconds; and what a frame allocates once warm.
+fn cost_scene(file: str, mode: str)
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { ig.gpu.Refused, std.sys.IoError, ig.model.Unreadable, std.json.Bad } {
+    let tape = SceneTape.new(std.sys.Fs.read(file)?)
+    let first = tape.ask() ?? return
+    first.at(mode)
+    let r = first.open(mode)?
+    let last: Option<SceneFrame> = .None
+    loop {
+        match tape.play(mut r)? {
+            .End => { break }
+            .Given => {}
+            .Frame { frame, .. } => { last = .Some(frame) }
+        }
+    }
+    let .Some(shown) = last else { return }
+    let figures = shown.figures()
+    let frame = shown.frame(figures)
+    let prepares: Vec<f32> = []
+    let encodes: Vec<f32> = []
+    let submits: Vec<f32> = []
+    let thread: Vec<f32> = []
+    let allocated: u64 = 0
+    for k in 0..70 {
+        let since = time_on_cpu()?
+        let before = std.perf.heap_allocs()
+        r.draw(frame)
+        if k == 69 { allocated = std.perf.heap_allocs() - before }
+        let handed = std.perf.now_ns()
+        r.core.gpu.flush()
+        let submit = (std.perf.now_ns() - handed).to_f32() / 1e6
+        let on_cpu = (time_on_cpu()? - since).to_f32() / 1e6
+        r.core.gpu.wait()
+        if k < 20 { continue }
+        let prepare: f32 = 0.0
+        let encode: f32 = 0.0
+        for step in r.profiler.cpu_times().passes {
+            match step.pass {
+                "submit" => {}
+                _ => if step.pass.starts_with("prepare") { prepare += step.ms } else { encode += step.ms }
+            }
+        }
+        prepares.push(prepare)
+        encodes.push(encode)
+        submits.push(submit)
+        thread.push(on_cpu)
+    }
+    std.slice.sort_f32(mut prepares)
+    std.slice.sort_f32(mut encodes)
+    std.slice.sort_f32(mut submits)
+    std.slice.sort_f32(mut thread)
+    let name = std.path.file_name(file) ?? file
+    let (prepare, encode, submit) = (prepares[25], encodes[25], submits[25])
+    std.sys.Stdio.write_out(
+        "$name $mode: prepare $prepare ms, encode $encode ms, submit $submit ms, on the CPU ${thread[25]} ms in all, $allocated allocations\n",
+    )?
+    r.close()
+}
+
+/// Nanoseconds this thread has had a CPU so far (Linux): what other programs take of the machine is not in it.
+priv fn time_on_cpu() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/thread-self/schedstat")?)
+    let words = text.split(" ")
+    std.num.parse_u64(words[0]) ?? 0
+}

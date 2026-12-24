@@ -112,7 +112,12 @@ fn fallback(w: &Wanted, gap: f32) -> [f32; 4] {
 /// Where, along one axis, something `length` long centred on `middle` starts, kept within the
 /// `room` from `from` (or centred on it, if it is longer).
 fn centred(middle: f32, length: f32, from: f32, room: f32) -> f32 {
-    if room < length { from + (room - length) / 2.0 } else { (middle - length / 2.0).clamp(from, from + room - length) }
+    // (As long as its room to the last bit, `from + room - length` may round to under `from`.)
+    if room < length {
+        from + (room - length) / 2.0
+    } else {
+        (middle - length / 2.0).clamp(from, (from + room - length).max(from))
+    }
 }
 
 /// How much of `b` `a` covers, square pixels.

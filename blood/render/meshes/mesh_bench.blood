@@ -1,0 +1,150 @@
+/// `gpu-run --cpu -- blood run render --release -- mesh-bench`: what the CPU's part in drawing meshes costs, the same
+/// work as `oracle-render mesh-bench` does with the Rust's.
+namespace ig.render
+
+priv const BENCH_SPHERE: ig.math.Vec4 = ig.math.Vec4 { x: 0.1, y: 0.6, z: -0.2, w: 0.9 }
+
+/// Sends what was written, and now and then waits, so that what is let go of comes back.
+priv fn Core.bench_turn(mut core: Core, turn: u64) needs { ig.gpu.Driver } {
+    core.gpu.submit(core.gpu.encoder("bench"))
+    if turn % 16 == 0 { core.gpu.wait() }
+}
+
+priv fn run_mesh_bench()
+    needs { std.sys.Stdio, ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ig.gpu.Refused } {
+    let r = Lcg { state: 31 }
+    let ahead = ig.math.Vec3 { x: 0.0, y: 0.0, z: -60.0 }
+    let data = r.placements(10_000, ahead, 200.0, .{ gloss: true })
+    let eye = ig.math.Vec3 { x: 2.0, y: 3.0, z: 40.0 }
+    let set = InstanceSet.new(BENCH_SPHERE, data)
+    for count: u64 in [1u64, 6] {
+        let views = sample_views(eye, count)
+        let cull = ViewCull {}
+        let out: Vec<MeshInstance> = []
+        let buckets: Vec<Bucket> = []
+        bench_best("a list for $count views", 10_000, 500, || {
+            let start = std.perf.now_ns()
+            out.clear()
+            buckets.clear()
+            let _ = cull.cull(data, views, 0xffff, mut out, mut buckets, { i => instance_sphere(i, BENCH_SPHERE) })
+            std.perf.now_ns() - start
+        })?
+        let plans: Vec<ViewPlan> = []
+        let scratch: Vec<MeshInstance> = []
+        bench_best("a set for $count views", 10_000, 500, || {
+            let start = std.perf.now_ns()
+            set.plan(views, false, false, mut plans, mut scratch)
+            std.perf.now_ns() - start
+        })?
+    }
+    bench_best("a set made", 10_000, 100, || {
+        let start = std.perf.now_ns()
+        let made = InstanceSet.new(BENCH_SPHERE, data)
+        let took = std.perf.now_ns() - start
+        if made.len() == 0 { 0 } else { took }
+    })?
+    let runs: Vec<Span> = []
+    bench_best("a set written", 10_000, 500, || {
+        let start = std.perf.now_ns()
+        set.write(0, data, mut runs)
+        std.perf.now_ns() - start
+    })?
+    // A strip: each vertex a corner of three triangles.
+    let strip = r.solid(3000, false, 1.0)
+    for k: u32 in 0..9000 { strip.indices[k.to_u64()] = (k / 3 + k % 3) % 3000 }
+    let mesh = strip.unshared()
+    bench_best("a mesh welded", 9000, 300, || {
+        let start = std.perf.now_ns()
+        let welded = weld(mesh.vertices, mesh.indices)
+        let took = std.perf.now_ns() - start
+        if welded.is_none() { 0 } else { took }
+    })?
+    let source = MergeSource { vertices: [v for v in mesh.vertices[0..600]], indices: [], plain: true, packed: true }
+    let bytes: Vec<u8> = Vec.filled(600 * 100 * source.vertex_bytes(), 0u8)
+    bench_best("vertices merged", 600 * 100, 100, || {
+        let start = std.perf.now_ns()
+        let at: u64 = 0
+        for stream in 0..4 {
+            let size = source.strides()[stream] * 600 * 100
+            source.put_stream(stream, data[0..100], mut bytes[at..at + size])
+            at += size
+        }
+        std.perf.now_ns() - start
+    })?
+
+    let core = Core.new(
+        open_headless()?, ShaderLibrary.load(), .{ settings: Settings { shadow_resolution: 64, image_samples: 1 } },
+    )
+    let lods = sample_levels([MeshId { index: 0 }, MeshId { index: 1 }, MeshId { index: 2 }])
+    let state: Vec<u32> = Vec.filled(data.len(), 0u32)
+    bench_best("levels picked", 10_000, 500, || {
+        let start = std.perf.now_ns()
+        for i in 0..data.len() {
+            let d = data[i]
+            state[i] = lods.pick(d.at.sub(eye).length(), d.scale(), d.share, state[i]).state
+        }
+        std.perf.now_ns() - start
+    })?
+    let levelled = LodSet.new(mut core, lods, set, false)
+    let odd: f32 = 0.0
+    bench_best("levels bounded", 10_000, 500, || {
+        odd = 5.0 - odd
+        let start = std.perf.now_ns()
+        let _ = levelled.bounds(set, [.{ x: 2.0 + odd, y: 3.0, z: 40.0 }])
+        std.perf.now_ns() - start
+    })?
+    let views = FrameViews {}
+    views.set(sample_views(eye, 6))
+    let scratch = LodScratch {}
+    let moved: u64 = 0
+    bench_best("an LOD set prepared", 10_000, 100, || {
+        moved += 1
+        let from = ig.math.Vec3 { x: 2.0 + (moved % 2).to_f32() * 3.0, y: 3.0, z: 40.0 }
+        let start = std.perf.now_ns()
+        let _ = levelled.prepare(mut core, set, from, moved, views, [12, 12, 12, 12], mut scratch)
+        let took = std.perf.now_ns() - start
+        core.bench_turn(moved)
+        took
+    })?
+    levelled.destroy(mut core)
+    bench_town(mut core, mut r, data)?
+    core.gpu.wait()
+    let Core { gpu, .. } = move core
+    gpu.close()
+}
+
+/// A town: 2,000 meshes placed once, 300 sets, 10,000 instances of this frame alone.
+priv fn bench_town(mut core: Core, mut r: Lcg, data: [MeshInstance])
+    needs { std.sys.Stdio, ig.gpu.Driver } fails { std.sys.IoError } {
+    let ahead = ig.math.Vec3 { x: 0.0, y: 0.0, z: -60.0 }
+    let statics = StaticMeshes.new(mut core)
+    let meshes: Vec<MeshId> = []
+    let shadings = [Shading.Ground, .Stone, .Bark, .Foliage]
+    for k in 0..100 {
+        let t = r.solid(24, k % 4 == 2, 1.0)
+        meshes.push(statics.upload(mut core, t.vertices, t.indices, shadings[k % 4]))
+    }
+    let batches: Vec<MeshBatch> = []
+    for k in 0..2300 {
+        let at = r.placements(if k < 2000 { 1 } else { 12 }, ahead, 200.0, .{})
+        batches.push(.Retained(statics.retain(mut core, meshes[k % 100], at)))
+    }
+    for k: u32 in 0..100 { batches.push(.Transient { mesh: meshes[k.to_u64()], first: k * 100, count: 100 }) }
+    let frame: u64 = 0
+    for (name, step) in [("a frame prepared, still", 0.0f32), ("a frame prepared, moving", 0.02)] {
+        bench_best(name, 1, 300, || {
+            frame += 1
+            let eye = ig.math.Vec3 { x: 2.0 + frame.to_f32() * step, y: 3.0, z: 40.0 }
+            let views = sample_views(eye, 6)
+            let camera = CullCamera {
+                view: ig.math.Mat4.IDENTITY, scale: ig.math.Vec2 { x: 1.0, y: 1.0 }, occlusion: true, temporal: true, eye
+                depth_eye: eye
+            }
+            let start = std.perf.now_ns()
+            let _ = statics.prepare(mut core, batches, data, views, true, camera)
+            let took = std.perf.now_ns() - start
+            core.bench_turn(frame)
+            took
+        })?
+    }
+}

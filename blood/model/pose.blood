@@ -1,0 +1,268 @@
+/// Poses: a rotation per bone, turned into the skinning (a rigid transform per bone) the renderer
+/// needs.
+///
+/// In the rest pose every bone's orientation is the identity and its joint is where the recipe put
+/// it, so a pose is just "how much each joint turns", relative to its parent, plus where the root
+/// is. Rotating `thigh.l` about +X by a positive angle swings that leg backwards (the model faces
+/// +Z).
+namespace ig.model
+
+@derive(Eq, Show)
+pub struct Pose {
+    /// Per bone, its rotation relative to its parent, about its own joint.
+    pub rotations: Vec<Quat>
+    /// Added to the root bone's joint (e.g. a bob while running), model space.
+    pub root_offset: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+pub fn Pose.rest(skeleton: Skeleton) -> Pose { Pose { rotations: Vec.filled(skeleton.bones.len(), Quat.IDENTITY) } }
+
+/// Rotate bone `name` by `q` on top of what it already has (nothing if the skeleton lacks it).
+pub fn Pose.turn(mut p: Pose, skeleton: Skeleton, name: str, q: Quat) {
+    if skeleton.find(name) is .Some(i) { p.rotations[i] = p.rotations[i].mul(q) }
+}
+
+/// Each bone's transform in model space, into `world` (emptied first; kept from frame to frame, it
+/// allocates nothing).
+pub fn Pose.bone_transforms_into(p: Pose, skeleton: Skeleton, mut world: Vec<Rigid>) {
+    world.clear()
+    for i in 0..skeleton.bones.len() {
+        let rotation = if i < p.rotations.len() { p.rotations[i] } else { Quat.IDENTITY }
+        let at = skeleton.bones[i].at
+        let transform = match skeleton.bones[i].parent {
+            .Some(parent) => world[parent].then(Rigid { rotation, translation: at.sub(skeleton.bones[parent].at) }),
+            .None => Rigid { rotation, translation: at.add(p.root_offset) },
+        }
+        world.push(transform)
+    }
+}
+
+/// Each bone's transform in model space.
+pub fn Pose.bone_transforms(p: Pose, skeleton: Skeleton) -> Vec<Rigid> {
+    let world: Vec<Rigid> = Vec.with_capacity(skeleton.bones.len())
+    p.bone_transforms_into(skeleton, mut world)
+    world
+}
+
+/// Skinning transforms (rest-pose model space → posed model space, per bone; see [[skinning]])
+/// into `out`, by way of each bone's transform in `joints` (both emptied first, then left holding
+/// what was posed).
+pub fn Pose.skinning_into(p: Pose, skeleton: Skeleton, mut joints: Vec<Rigid>, mut out: Vec<Rigid>) {
+    p.bone_transforms_into(skeleton, mut joints)
+    ig.model.skinning_into(joints, skeleton, mut out)
+}
+
+/// Blend towards `other` by `t` (0: self, 1: other).
+pub fn Pose.blend(p: Pose, other: Pose, t: f32) -> Pose {
+    let n = p.rotations.len()
+    Pose {
+        rotations: Vec.from_fn(n, { i => p.rotations[i].slerp(other.rotations[i], t) }),
+        root_offset: p.root_offset.lerp(other.root_offset, t),
+    }
+}
+
+/// The skinning transform of a bone posed at `joint` (model space) whose joint is at `rest` in the
+/// rest pose: `joint` after moving `rest` to the origin. What the renderer uploads per bone and
+/// what cloth, slung gear and [[skin_point]] take. The joint's rotation is normalized first (a
+/// joint composed down a chain, or blended, may be off unit length), and the translation follows
+/// from it, so the transform is rigid and takes the bone's own joint exactly where the pose puts it.
+@inline
+pub fn skinning(joint: Rigid, rest: ig.math.Vec3) -> Rigid {
+    let q = joint.rotation
+    let square = q.dot(q)
+    if !normalizable(square) { return Rigid { rotation: Quat.IDENTITY, translation: joint.translation.sub(rest) } }
+    // What rotating `rest` by the unit q/|q| adds to it is quadratic in q ([[Quat.rotate]]), so it
+    // is worked out from q itself while the square root runs, then divided by |q|².
+    let length = square.sqrt()
+    let axis = ig.math.vec3(q.x, q.y, q.z)
+    let t = axis.cross(rest).scale(2.0)
+    let turned = t.scale(q.w).add(axis.cross(t))
+    Rigid {
+        rotation: Quat { x: q.x / length, y: q.y / length, z: q.z / length, w: q.w / length },
+        translation: joint.translation.sub(rest.add(turned.over(square))),
+    }
+}
+
+/// The skinning transforms of `skeleton`'s bones posed at `joints` (model space, one per bone) into
+/// `out` (emptied first).
+pub fn skinning_into(joints: [Rigid], skeleton: Skeleton, mut out: Vec<Rigid>) {
+    out.clear()
+    for i in 0..joints.len() { out.push(skinning(joints[i], skeleton.bones[i].at)) }
+}
+
+/// A model-space rotation for the bone called `name`.
+@derive(Eq, Show)
+pub struct Turn { pub name: str, pub rotation: Quat }
+
+/// A pose from model-space bone rotations by name; a bone not named keeps its parent's (the last of
+/// a name wins).
+pub fn Pose.from_model_space(skeleton: Skeleton, world: [Turn], root_offset: ig.math.Vec3) -> Pose {
+    let model: Vec<Option<Quat>> = Vec.filled(skeleton.bones.len(), .None)
+    for turn in world {
+        for i in 0..model.len() {
+            if skeleton.bones[i].name == turn.name { model[i] = .Some(turn.rotation) }
+        }
+    }
+    let pose = Pose { root_offset, ..Pose.rest(skeleton) }
+    let parents: Vec<Option<u64>> = [b.parent for b in skeleton.bones]
+    let scratch: Vec<Quat> = []
+    pose.set_model_space(parents, model, mut scratch)
+    pose
+}
+
+/// Set each bone's rotation (relative to its parent, normalized) from model-space rotations by bone
+/// index: `model[i]`, or where that is `None` its parent's (the identity for a root), `parents[i]`
+/// being bone `i`'s parent (parents before their children). A root's rotation is its model-space one
+/// as given. `world` is scratch, left holding each bone's model-space rotation.
+pub fn Pose.set_model_space(mut p: Pose, parents: [Option<u64>], model: [Option<Quat>], mut world: Vec<Quat>) {
+    world.clear()
+    for i in 0..parents.len() {
+        let own = match parents[i] {
+            .Some(at) => {
+                let parent = world[at]
+                let own = model[i] ?? parent
+                p.rotations[i] = parent.conjugate().mul(own).normalize()
+                own
+            }
+            .None => {
+                let own = model[i] ?? Quat.IDENTITY
+                p.rotations[i] = own
+                own
+            }
+        }
+        world.push(own)
+    }
+}
+
+/// The poses of a range-of-motion sheet, by name: what deformation is checked against (shoulders,
+/// elbows, wrists, hips, knees and twists near the ends of their mocap range).
+pub const RANGE: [str; 9] = ["rest", "arms down", "arms up", "guard", "arms back", "squat", "kick", "twist", "stance"]
+
+@inline priv fn deg(d: f32) -> f32 { d * std.f32.PI / 180.0 }
+priv fn across(q: Quat) -> Quat { Quat { x: q.x, y: -q.y, z: -q.z, w: q.w } }
+priv fn about(axis: ig.math.Vec3, degrees: f32) -> Quat { Quat.from_axis_angle(axis, deg(degrees)) }
+priv fn hip(forward: f32, out: f32) -> Quat { about(ig.math.Vec3.Z, out).mul(Quat.from_axis_angle(ig.math.Vec3.X, -deg(forward))) }
+
+priv fn put(mut world: Vec<Turn>, name: str, rotation: Quat) { world.push(Turn { name: name.clone(), rotation }) }
+
+/// Both sides from the left one's world rotation (its `.l` name), mirrored for `.r`.
+priv fn both(mut world: Vec<Turn>, name: str, rotation: Quat) {
+    world.push(Turn { name: "$name.l", rotation })
+    world.push(Turn { name: "$name.r", rotation: across(rotation) })
+}
+
+/// The rest pose's direction from joint `a` to joint `b`; straight down if it lacks either.
+priv fn toward(skeleton: Skeleton, a: str, b: str) -> ig.math.Vec3 {
+    if skeleton.find(a) is .Some(i) && skeleton.find(b) is .Some(j) {
+        let way = skeleton.bones[j].at.sub(skeleton.bones[i].at)
+        if way.length() > 1e-5 { return way.normalize_or_zero() }
+    }
+    ig.math.vec3(0.0, -1.0, 0.0)
+}
+
+/// Range-of-motion pose `i` of [[RANGE]] (wrapping) for any humanoid skeleton named like rig v2.
+/// Directions are taken from the skeleton's own joints, so any rest pose (A or T) works; bones it
+/// lacks are skipped.
+pub fn range_of_motion(skeleton: Skeleton, i: u64) -> Pose {
+    let x = ig.math.Vec3.X
+    let y = ig.math.Vec3.UP
+    let z = ig.math.Vec3.Z
+    let world: Vec<Turn> = []
+    let root = ig.math.Vec3.ZERO
+    let upper = toward(skeleton, "upper_arm.l", "forearm.l")
+    let fore = toward(skeleton, "forearm.l", "hand.l")
+    // Elbow and knee hinges in the rest pose: the forearm folds towards the front, the shin back.
+    let hinge = fore.cross(z).normalize_or_zero()
+    match i % RANGE.len() {
+        0 => {}
+        1 => {
+            let a = Quat.from_rotation_arc(upper, ig.math.vec3(0.2, -1.0, 0.03))
+            both(mut world, "shoulder", a.scale(0.2))
+            both(mut world, "upper_arm", a)
+            both(mut world, "forearm", a.mul(about(hinge, 15.0)))
+            both(mut world, "hand", a.mul(about(hinge, 15.0)))
+        }
+        2 => {
+            let a = Quat.from_rotation_arc(upper, ig.math.vec3(0.3, 1.0, 0.15))
+            both(mut world, "shoulder", about(z, 25.0))
+            both(mut world, "upper_arm", a)
+            both(mut world, "forearm", a.mul(about(hinge, 20.0)))
+            both(mut world, "hand", a.mul(about(hinge, 20.0)))
+        }
+        3 => {
+            let a = Quat.from_rotation_arc(upper, ig.math.vec3(0.3, -0.25, 1.0))
+            let f = a.mul(about(hinge, 125.0)).mul(about(fore, -60.0))
+            both(mut world, "shoulder", a.scale(0.15))
+            both(mut world, "upper_arm", a)
+            both(mut world, "forearm", f)
+            both(mut world, "hand", f)
+            both(mut world, "fingers", f.mul(about(hinge, 80.0)))
+        }
+        4 => {
+            let a = Quat.from_rotation_arc(upper, ig.math.vec3(0.25, -0.75, -0.65))
+            let f = a.mul(about(fore, 80.0))
+            both(mut world, "shoulder", a.scale(0.2))
+            both(mut world, "upper_arm", a)
+            both(mut world, "forearm", f)
+            both(mut world, "hand", f)
+        }
+        5 => {
+            let lean = about(x, 35.0)
+            put(mut world, "hips", lean)
+            put(mut world, "spine", lean)
+            put(mut world, "chest", lean.scale(0.8))
+            put(mut world, "neck", Quat.IDENTITY)
+            let t = hip(110.0, 18.0)
+            both(mut world, "thigh", t)
+            both(mut world, "shin", t.mul(about(x, 125.0)))
+            both(mut world, "foot", about(z, 8.0))
+            both(mut world, "upper_arm", Quat.from_rotation_arc(upper, ig.math.vec3(0.15, -0.3, 1.0)))
+            root = ig.math.vec3(0.0, -0.42, 0.0)
+        }
+        6 => {
+            // A high front kick: the left leg straight up to the front, the right planted.
+            put(mut world, "hips", about(x, -15.0))
+            put(mut world, "spine", Quat.IDENTITY)
+            let t = hip(95.0, 5.0)
+            put(mut world, "thigh.l", t)
+            put(mut world, "shin.l", t.mul(about(x, 10.0)))
+            put(mut world, "foot.l", t.mul(about(x, 30.0)))
+            let planted = across(hip(-15.0, 3.0))
+            put(mut world, "thigh.r", planted)
+            put(mut world, "shin.r", planted.mul(about(x, 25.0)))
+            put(mut world, "foot.r", Quat.IDENTITY)
+            let a = Quat.from_rotation_arc(upper, ig.math.vec3(0.6, -0.5, 0.4))
+            both(mut world, "upper_arm", a)
+            both(mut world, "forearm", a.mul(about(hinge, 90.0)))
+        }
+        7 => {
+            // Twists: the chest turned on the hips, the arms twisted along themselves, wrists bent.
+            put(mut world, "spine", about(y, 20.0))
+            put(mut world, "chest", about(y, 45.0))
+            put(mut world, "neck", about(y, 20.0))
+            let a = Quat.from_rotation_arc(upper, ig.math.vec3(0.5, -0.6, 0.6)).mul(about(upper, 50.0))
+            let f = a.mul(about(hinge, 45.0)).mul(about(fore, -85.0))
+            put(mut world, "upper_arm.l", a)
+            put(mut world, "forearm.l", f)
+            put(mut world, "hand.l", f.mul(about(z, -60.0)))
+            let b = across(Quat.from_rotation_arc(upper, ig.math.vec3(0.5, -0.6, -0.4)).mul(about(upper, -50.0)))
+            let g = b.mul(across(about(fore, 85.0)))
+            put(mut world, "upper_arm.r", b)
+            put(mut world, "forearm.r", g)
+            put(mut world, "hand.r", g.mul(across(about(z, 50.0))))
+        }
+        _ => {
+            // A wide horse stance: hips abducted, knees bent out over the feet.
+            let t = hip(30.0, 40.0)
+            both(mut world, "thigh", t)
+            both(mut world, "shin", t.mul(about(x, 70.0)))
+            both(mut world, "foot", Quat.IDENTITY)
+            let a = Quat.from_rotation_arc(upper, ig.math.vec3(1.0, 0.05, 0.1))
+            both(mut world, "shoulder", about(z, 8.0))
+            both(mut world, "upper_arm", a)
+            both(mut world, "forearm", a.mul(about(hinge, 10.0)))
+            root = ig.math.vec3(0.0, -0.22, 0.0)
+        }
+    }
+    Pose.from_model_space(skeleton, world, root)
+}

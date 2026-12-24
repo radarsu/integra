@@ -1,0 +1,174 @@
+/// Where stored worlds are kept, as an operator names it.
+///
+/// ```text
+/// worlds                a directory
+/// file:///path          the same, as a URL
+/// s3://bucket/prefix    S3 and what speaks its protocol; which one and with what key, the `AWS_*` variables
+///                       say (`ig.net.S3.from_env`)
+/// memory:///prefix      as long as the layer lives (tests)
+/// ```
+///
+/// ```text
+/// let place = Place.open(options.worlds, std.sys.Env.snapshot())?
+/// provide { http.Client.Reactor(place.client_config()) } {
+///     provide { Backend.Kept(move place) } { ... Store.load(...) ... }
+/// }
+/// ```
+///
+/// Every call waits for its answer, on whatever thread asks; `ig.net.S3` says how often one is tried again.
+namespace ig.objects
+
+/// Where the bytes are.
+priv enum Holder {
+    Files { root: str }
+    Bucket { bucket: ig.net.S3 }
+    Memory
+}
+
+/// A place stored worlds are kept in.
+pub struct Place {
+    /// As it was named.
+    said: str
+    holder: Holder
+    /// What every key is under there, without slashes around it (files have it in their root).
+    prefix: str = ""
+}
+
+/// Why nothing is kept where an operator said.
+@derive(Eq, Show)
+pub struct BadPlace { pub said: str, pub why: str }
+
+/// The place `spec` names: a URL if it has a scheme, else a directory. `env` holds the `AWS_*` variables.
+pub fn Place.open(spec: str, env: std.sys.EnvMap) -> Place fails { BadPlace } {
+    let (scheme, rest) = parts_of(spec)
+    let said = spec.clone()
+    match scheme {
+        "" => Place { said, holder: .Files { root: spec.clone() } },
+        "file" => Place { said, holder: .Files { root: rest } },
+        "memory" => Place { said, holder: .Memory, prefix: std.text.trim_matches(rest, "/").clone() },
+        "s3" => {
+            let .Some((name, prefix)) = ig.net.s3_url(spec) else { fail BadPlace { said, why: "names no bucket" } }
+            let bucket = ig.net.S3.from_env(name, env) catch { why => fail BadPlace { said, why: why.describe() } }
+            Place { said, holder: .Bucket { bucket }, prefix }
+        },
+        _ => fail BadPlace { said, why: "no store is reached by `$scheme`" },
+    }
+}
+
+/// The scheme of a URL and what follows it; a path has none.
+priv fn parts_of(spec: str) -> (str, str) {
+    match (try std.text.split_once(spec, "://")) {
+        .Ok(at) => (at.before.clone(), at.after.clone()),
+        .Err(_) => ("", spec.clone()),
+    }
+}
+
+/// `spec` as a place and the name of a world kept there, its last segment: what a tool that looks at one world takes
+/// (`worlds/realm`, `s3://bucket/prefix/realm`, `memory:///realm`).
+pub fn Place.open_world(spec: str, env: std.sys.EnvMap) -> (Place, str) fails { BadPlace } {
+    let (scheme, path) = parts_of(spec)
+    let head = if scheme.is_empty() { "" } else { "$scheme://" }
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    let (parent, name) = match (try std.text.rsplit_once(path, "/")) {
+        .Ok(at) => (at.before.clone(), at.after.clone()),
+        .Err(_) if head.is_empty() => (".", path.clone()),
+        .Err(_) => fail BadPlace { said: spec.clone(), why: "names no world" },
+    }
+    if name.is_empty() { fail BadPlace { said: spec.clone(), why: "names no world" } }
+    (Place.open("$head$parent", env)?, name)
+}
+
+/// What the HTTP client below [[Backend.Kept]] is opened with to reach this place.
+pub fn Place.client_config(p: Place) -> http.ClientReactorConfig {
+    match p.holder {
+        .Bucket { bucket } => bucket.client_config(),
+        _ => http.ClientReactorConfig.default(),
+    }
+}
+
+/// `key` as this place has it.
+fn Place.under(p: Place, key: str) -> str { if p.prefix.is_empty() { key.clone() } else { "${p.prefix}/$key" } }
+
+/// The key `path` is for.
+fn Place.key(p: Place, path: str) -> str {
+    if p.prefix.is_empty() { path.clone() } else { path[p.prefix.len() + 1..].clone() }
+}
+
+/// What a bucket failed with, as the host is told it.
+priv fn failed(why: ig.net.S3Error) -> std.sys.IoError {
+    let kind: std.sys.IoKind = match why {
+        .Refused { status: 403, .. } => .Denied,
+        .Unreachable { .. } => .TimedOut,
+        _ => .Invalid,
+    }
+    std.sys.IoError { kind, path: why.describe() }
+}
+
+/// What a place in memory holds.
+priv struct Held { of: Map<str, Vec<u8>> }
+
+/// Keys in `place`. The HTTP client is asked for nothing unless it is a bucket.
+pub layer ig.host.Backend.Kept(
+    move place: Place
+): ig.host.Backend needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    let held: Mutex<Held> = Mutex.new(Held { of: Map.new() })
+    fn location() -> str { place.said.clone() }
+    fn get(key: str) -> Option<Vec<u8>> fails { std.sys.IoError } {
+        match place.holder {
+            .Files { root } => provide { ig.host.Backend.Local(root.clone()) } { ig.host.Backend.get(key)? },
+            .Bucket { bucket } => bucket.get(place.under(key)) catch { why => fail failed(why) },
+            .Memory => held.with { h => h.of.get_cloned(place.under(key)) },
+        }
+    }
+    fn put(key: str, bytes: [u8]) fails { std.sys.IoError } {
+        match place.holder {
+            .Files { root } => provide { ig.host.Backend.Local(root.clone()) } { ig.host.Backend.put(key, bytes)? },
+            .Bucket { bucket } => bucket.put(place.under(key), bytes.to_vec()) catch { why => fail failed(why) },
+            .Memory => held.with { mut h => h.of.insert(place.under(key), bytes.to_vec()) },
+        }
+    }
+    fn put_all(items: Vec<(str, Vec<u8>)>) fails { std.sys.IoError } {
+        match place.holder {
+            .Files { root } => provide { ig.host.Backend.Local(root.clone()) } { ig.host.Backend.put_all(items)? },
+            .Bucket { bucket } => put_side_by_side(place, bucket, items)?,
+            .Memory => {
+                held.with { mut h => for (key, bytes) in items { h.of.insert(place.under(key), bytes.clone()) } }
+            },
+        }
+    }
+    fn list(prefix: str) -> Vec<str> fails { std.sys.IoError } {
+        match place.holder {
+            .Files { root } => provide { ig.host.Backend.Local(root.clone()) } { ig.host.Backend.list(prefix)? },
+            .Bucket { bucket } => {
+                let paths = bucket.list(place.under(prefix)) catch { why => fail failed(why) }
+                [place.key(path) for path in paths]
+            },
+            .Memory => {
+                let asked = place.under(prefix)
+                let paths = held.with { h => h.of.keys() }
+                paths.retain { path => path.starts_with(asked) }
+                [place.key(path) for path in paths]
+            },
+        }
+    }
+    fn delete(key: str) fails { std.sys.IoError } {
+        match place.holder {
+            .Files { root } => provide { ig.host.Backend.Local(root.clone()) } { ig.host.Backend.delete(key)? },
+            .Bucket { bucket } => bucket.delete(place.under(key)) catch { why => fail failed(why) },
+            .Memory => { let _ = held.with { mut h => h.of.remove(place.under(key)) } },
+        }
+    }
+}
+
+/// `items` put into `bucket`, as many at once as it takes; what waits its turn is not copied yet.
+priv fn put_side_by_side(
+    place: Place, bucket: ig.net.S3, items: [(str, Vec<u8>)]
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < items.len() {
+        let end = std.num.min(at + ig.net.S3_PUTS_AT_ONCE, items.len())
+        let some = [(place.under(items[i].0), items[i].1.clone()) for i in at..end]
+        bucket.put_all(some) catch { why => fail failed(why) }
+        at = end
+    }
+}

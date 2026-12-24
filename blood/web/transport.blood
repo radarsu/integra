@@ -1,0 +1,307 @@
+/// WebTransport on a page, where the browser has it and the server offers it (`GET /webtransport`): a connection
+/// tries it first and falls back to its WebSocket when it cannot ([[Connection.open]]).
+///
+/// The hello and everything that must arrive in order go on one stream both ways, each message framed by its length
+/// ([[ig.protocol.Frames]]); the server's states come as datagrams and on one-way streams of their own, each read
+/// whole; the client's commands go as datagrams, each with the ones before it the server has not acknowledged
+/// ([[ig.protocol.inputs_datagram]]), and so does its acknowledgement of the newest state it decoded, with the
+/// commands or alone: one datagram at a time, each with whatever is newest when it goes, which the browser keeps
+/// queued while the link is busy rather than dropping it ([[DATAGRAM_MAX_AGE_MS]]). The browser takes a datagram
+/// only once the one before it is done, and finishes each on the page's main thread, so a busy page that wrote one
+/// per command and per state would queue them for seconds; written one at a time, none waits behind stale ones.
+///
+/// Everything a session does is a promise: each is a step of [[Transport]], numbered as its [[Ear]] says.
+namespace ig.web
+
+/// How long the page waits for a session before it falls back to the WebSocket, ms.
+pub const READY_MS: f64 = 3000.0
+/// How long a datagram the page writes may wait in the browser's queue before it is dropped, ms. Left unset, Chrome
+/// drops one after a little over the link's shortest round trip: on a near link, while the server's states stream in,
+/// that drops nearly every command and acknowledgement (the server then hears none, the prediction holds, and deltas
+/// grow against an old baseline). A command is still worth delivering late (the server takes it on the next tick),
+/// and none queue behind it: only a link that has gone needs one dropped.
+pub const DATAGRAM_MAX_AGE_MS: f64 = 1000.0
+/// The longest message the server's stream may frame (a state that goes in order with the messages, or a large
+/// content node), in bytes.
+priv const MAX_FRAMED: u64 = 3 * ig.protocol.MAX_SNAPSHOT_BYTES
+
+/// The ears of one connection: its steps, then its state streams.
+priv const EARS_PER_LINK: u32 = 1 << 14
+priv const MAX_LINKS: u32 = 64
+priv const FETCHED: u32 = 0
+priv const OFFERED: u32 = 1
+priv const READY: u32 = 2
+priv const LATE_DUE: u32 = 3
+priv const STREAM_MADE: u32 = 4
+priv const STREAM: u32 = 5
+priv const DATAGRAM: u32 = 6
+priv const INCOMING: u32 = 7
+priv const WRITTEN: u32 = 8
+/// What nobody follows: a write on the stream (that it fails is heard where it is read).
+priv const UNHEARD: u32 = 9
+priv const STATES: u32 = 16
+
+/// A session to the server: its stream's writer, what goes as datagrams (the game's commands `C` among them), and
+/// the readers of what comes.
+pub struct Transport<C> {
+    /// Its connection's ears, from this one on.
+    number: u32
+    /// Where the server is (`host:port`).
+    host: str = ""
+    session: Option<Thing> = .None
+    stream: Option<Thing> = .None
+    /// The stream's reader, the datagrams' and the incoming streams'.
+    readers: Vec<Thing> = []
+    datagrams: Option<Thing> = .None
+    /// The commands of `epoch` the server has not acknowledged, oldest first, numbered up to `newest`, at most
+    /// [[ig.protocol.INPUT_REDUNDANCY]] of them: each datagram carries them again.
+    epoch: u8 = 0
+    newest: u32 = 0
+    inputs: Vec<ig.kernel.Sent<C>>
+    /// A command came since the last datagram that carried commands.
+    unsent: bool = false
+    /// The newest state decoded and not yet acknowledged.
+    ack: Option<u64> = .None
+    /// A write the browser has not finished yet.
+    writing: bool = false
+    frames: ig.protocol.Frames
+    /// The state streams being read, by ear; none where one ended.
+    states: Vec<Option<StateStream>> = []
+}
+
+priv struct StateStream { reader: Thing, bytes: Vec<u8> }
+
+/// How a session's opening goes on.
+pub enum Opening { Goes, Ready, Fails(str) }
+
+/// What came of a reader's step.
+pub struct Carried { messages: Vec<Vec<u8>> = [], ended: Option<str> = .None }
+
+pub fn Transport.new<C>(number: u32) -> Transport<C> {
+    .{ number, inputs: [], frames: ig.protocol.Frames.new(MAX_FRAMED) }
+}
+
+/// `(scheme, host)` of a WebSocket's address (`ws://host:port/ws`).
+priv fn origin(url: str) -> Option<(str, str)> {
+    let at = url.find("://") ?? return .None
+    let rest = url[at + 3..].clone()
+    .Some((if url[..at] == "wss" { "https" } else { "http" }, rest[..rest.find("/") ?? rest.len()].clone()))
+}
+
+/// The host of `host:port` (or `[v6]:port`), without its port.
+priv fn hostname(host: str) -> str {
+    let colon = host.rfind(":") ?? return host.clone()
+    if host[colon..].contains("]") { host.clone() } else { host[..colon].clone() }
+}
+
+/// Follows `asked`'s promise to `step`, or says why there is none.
+priv fn Transport.follow<C>(t: Transport<C>, asked: Js, step: u32) -> Option<str> needs { Page } {
+    match asked {
+        .Thing(promise) => {
+            follow_up(promise, .Link, t.number + step)
+            .None
+        },
+        .Threw(why) => .Some(why.clone()),
+        _ => .Some("the browser's WebTransport answers nothing"),
+    }
+}
+
+/// Asks the server `url` names whether it offers a session. Returns why it cannot be asked.
+pub fn Transport.ask_offer<C>(mut t: Transport<C>, url: str) -> Option<str> needs { Page } {
+    let .Some((scheme, host)) = origin(url) else { return .Some("$url is no URL") }
+    let asked = Page.call(WINDOW, "fetch", [.Words("$scheme://$host/webtransport")])
+    t.host = host
+    t.follow(asked, FETCHED)
+}
+
+/// What the opening's `step` came to: the next one is asked, up to a session with its stream and every reader.
+pub fn Transport.proceed<C>(mut t: Transport<C>, step: u32, event: Event) -> Opening needs { Page } {
+    let failed = event.ear.kind == .Failed
+    let (at, why): (Thing, Option<str>) = (event.about, .None)
+    match step {
+        FETCHED => {
+            if failed { return .Fails(event.words.clone()) }
+            if !Page.get(at, "ok").is_true() { return .Fails("the server offers no WebTransport") }
+            why = t.follow(Page.call(at, "json", []), OFFERED)
+        },
+        OFFERED => why = if failed { .Some(event.words.clone()) } else { t.open_session(at) },
+        READY => {
+            let .Some(session) = t.session else { return .Goes }
+            if failed { return .Fails("no WebTransport session: ${event.words}") }
+            why = t.follow(Page.call(session, "createBidirectionalStream", []), STREAM_MADE)
+        },
+        // Given up on, unless it became ready: a server whose UDP does not get through never answers.
+        LATE_DUE => if t.stream is .None { why = .Some("no WebTransport session in ${plain_f64(READY_MS / 1000.0)} s") },
+        STREAM_MADE => {
+            if failed { return .Fails(event.words.clone()) }
+            why = t.take_streams(at)
+            if why is .None { return .Ready }
+        },
+        _ => (),
+    }
+    if why is .Some(w) { .Fails(w) } else { .Goes }
+}
+
+/// Opens the session `offer` names. Returns why it cannot be.
+priv fn Transport.open_session<C>(mut t: Transport<C>, offer: Thing) -> Option<str> needs { Page } {
+    let .Some(port) = Page.get(offer, "port").number() else { return .Some("no port offered") }
+    let .Some(path) = Page.get(offer, "path").words() else { return .Some("no path offered") }
+    let hashes: Vec<Js> = []
+    for hex in Page.each(offer, "hashes", [], [""]).words {
+        let hash = (try std.enc.hex_decode_vec(hex ?? continue)).ok() ?? continue
+        hashes.push(.Table([("algorithm", .Words("sha-256")), ("value", .Bytes(hash))]))
+    }
+    let options: Vec<(str, Js)> = [("requireUnreliable", .Truth(true)), ("congestionControl", .Words("low-latency"))]
+    if !hashes.is_empty() { options.push(("serverCertificateHashes", .List(hashes))) }
+    let address = "https://${hostname(t.host)}:${plain_f64(port)}$path"
+    match Page.make("WebTransport", [.Words(address), .Table(options)]) {
+        .Thing(session) => {
+            t.session = .Some(Page.keep(session))
+            after(.{ who: .Link, number: t.number + LATE_DUE, kind: .Due }, READY_MS)
+            let _ = t.follow(Page.get(session, "closed"), UNHEARD)
+            t.follow(Page.get(session, "ready"), READY)
+        },
+        .Threw(why) => .Some(why.clone()),
+        _ => .Some("the browser makes no WebTransport"),
+    }
+}
+
+/// Keeps the session's writers and readers, `pair` being its stream. Returns why there is one it has not.
+priv fn Transport.take_streams<C>(mut t: Transport<C>, pair: Thing) -> Option<str> needs { Page } {
+    let session = t.session?
+    let datagrams = Page.get(session, "datagrams").thing() ?? return .Some("no datagrams")
+    Page.set(datagrams, "outgoingMaxAge", .Number(DATAGRAM_MAX_AGE_MS))
+    // The standard's newer way, else a writer Chrome has had from the first.
+    let written = Page.call(datagrams, "createWritable", []).thing() ?? Page.get(datagrams, "writable").thing() ?? datagrams
+    let taken: Vec<Thing> = []
+    for (at, path) in [
+        (pair, "writable.getWriter"), (written, "getWriter"), (pair, "readable.getReader"), (datagrams, "readable.getReader")
+        (session, "incomingUnidirectionalStreams.getReader")
+    ] {
+        match Page.call(at, path, []) {
+            .Thing(one) => taken.push(Page.keep(one)),
+            .Threw(why) => return .Some(why),
+            _ => return .Some("a WebTransport session without $path"),
+        }
+    }
+    t.stream = .Some(taken[0])
+    t.datagrams = .Some(taken[1])
+    t.readers = taken[2..].to_vec()
+    .None
+}
+
+/// Says `hello` and reads everything the server sends from now on.
+pub fn Transport.start<C>(mut t: Transport<C>, move hello: Vec<u8>) needs { Page } {
+    t.send(hello)
+    for i in 0..t.readers.len() { t.read_on(t.readers[i], STREAM + i.to_u32()) }
+}
+
+/// Asks `reader` for the next it has, to be heard as `step`.
+priv fn Transport.read_on<C>(t: Transport<C>, reader: Thing, step: u32) needs { Page } {
+    let _ = t.follow(Page.call(reader, "read", []), step)
+}
+
+/// What a reader's or a write's `step` brought.
+pub fn Transport.read<C: ig.kernel.Wire>(mut t: Transport<C>, step: u32, event: Event) -> Carried needs { Page } {
+    let heard = Carried {}
+    let came: Js = if event.ear.kind == .Done && step != WRITTEN { Page.get(event.about, "value") } else { .Nothing }
+    match step {
+        STREAM => {
+            if event.ear.kind == .Failed { heard.ended = .Some("the stream failed") }
+            else if came is .Bytes(chunk) {
+                t.frames.push(chunk)
+                try { while t.frames.message()? is .Some(message) { heard.messages.push(message) } } catch {
+                    bad => heard.ended = .Some("$bad"),
+                }
+                if heard.ended is .None { t.read_on(t.readers[0], STREAM) }
+            } else { heard.ended = .Some("the server ended its stream") }
+        },
+        DATAGRAM => if came is .Bytes(message) {
+            heard.messages.push(message)
+            t.read_on(t.readers[1], DATAGRAM)
+        },
+        INCOMING => if came is .Thing(stream) {
+            if Page.call(stream, "getReader", []) is .Thing(reader) {
+                let state = StateStream { reader: Page.keep(reader), bytes: [] }
+                let slot = t.states.find_index({ s => s is .None }) ?? t.states.len()
+                t.read_on(state.reader, STATES + slot.to_u32())
+                if slot < t.states.len() { t.states[slot] = .Some(state) } else { t.states.push(.Some(state)) }
+            }
+            t.read_on(t.readers[2], INCOMING)
+        },
+        // Written: the next one, with whatever is newest now. A write that fails means the session is over: nothing
+        // more is written.
+        WRITTEN => if event.ear.kind == .Done {
+            t.writing = false
+            t.flush()
+        },
+        // Each state whole, or not at all (reset: a newer one went).
+        _ => if step >= STATES && std.mem.replace(mut t.states[(step - STATES).to_u64()], .None) is .Some(state) {
+            if came is .Bytes(chunk) {
+                state.bytes.push_bytes(chunk)
+                t.read_on(state.reader, step)
+                t.states[(step - STATES).to_u64()] = .Some(state)
+            } else {
+                Page.drop(state.reader)
+                if event.ear.kind == .Done { heard.messages.push(state.bytes) }
+            }
+        },
+    }
+    heard
+}
+
+/// Writes the next datagram, unless one is being written (then this runs again once it is done): the newest
+/// commands, the newest acknowledgement with them, or that alone.
+priv fn Transport.flush<C: ig.kernel.Wire>(mut t: Transport<C>) needs { Page } {
+    if t.writing { return }
+    let bytes = if std.mem.replace(mut t.unsent, false) && !t.inputs.is_empty() {
+        ig.protocol.inputs_datagram(t.epoch, t.newest, t.inputs, std.mem.replace(mut t.ack, .None))
+    } else if std.mem.replace(mut t.ack, .None) is .Some(state) {
+        ig.protocol.encode(ig.protocol.ClientMsg<C>.Ack { state })
+    } else { return }
+    let asked = Page.call(t.datagrams ?? return, "write", [.Bytes(bytes)])
+    t.writing = t.follow(asked, WRITTEN) is .None
+}
+
+/// Sends the command numbered `seq`, with those before it in its epoch the server has not acknowledged: an unbroken
+/// run ending with the newest, since the server numbers them from the last.
+pub fn Transport.input<C: ig.kernel.Wire>(mut t: Transport<C>, epoch: u8, seq: u32, move command: ig.kernel.Sent<C>) needs { Page } {
+    let kept = if epoch == t.epoch { seq.wrapping_sub(t.newest.wrapping_sub(t.inputs.len().to_u32())).wrapping_sub(1).to_u64() } else { std.u64.MAX }
+    if kept <= t.inputs.len() { t.inputs.truncate(kept) } else { t.inputs.clear() }
+    if t.inputs.len() == ig.protocol.INPUT_REDUNDANCY { t.inputs.drop_front(1) }
+    t.inputs.push(command)
+    t.epoch = epoch
+    t.newest = seq
+    t.unsent = true
+    t.flush()
+}
+
+/// The server applied the commands of `epoch` up to `seq`: they go in no more datagrams.
+pub fn Transport.acknowledged<C>(mut t: Transport<C>, epoch: u8, seq: u32) {
+    if epoch != t.epoch { return }
+    let after = std.num.min(t.newest.saturating_sub(seq).to_u64(), t.inputs.len())
+    t.inputs.drop_front(t.inputs.len() - after)
+}
+
+/// Says that the state numbered `state` was decoded.
+pub fn Transport.acknowledge<C: ig.kernel.Wire>(mut t: Transport<C>, state: u64) needs { Page } {
+    t.ack = .Some(std.num.max(t.ack ?? 0, state))
+    t.flush()
+}
+
+/// Sends `message` on the stream, in order with the others.
+pub fn Transport.send<C>(mut t: Transport<C>, message: [u8]) needs { Page } {
+    let framed: Vec<u8> = Vec.with_capacity(message.len() + 4)
+    ig.protocol.put_frame(message, mut framed)
+    let _ = t.follow(Page.call(t.stream ?? return, "write", [.Bytes(framed)]), UNHEARD)
+}
+
+pub fn Transport.close<C>(mut t: Transport<C>) needs { Page } {
+    if t.session is .Some(session) { let _ = Page.call(session, "close", []) }
+    for one in [t.session, t.stream, t.datagrams] { if one is .Some(thing) { Page.drop(thing) } }
+    for reader in std.mem.take(mut t.readers) { Page.drop(reader) }
+    for state in std.mem.take(mut t.states) { if state is .Some(s) { Page.drop(s.reader) } }
+    t.session = .None
+    t.stream = .None
+    t.datagrams = .None
+}

@@ -1,0 +1,177 @@
+/// Models skinned once a frame (`Switches.compute_skinning`, `High`): every instance drawn is posed in a compute pass
+/// before the shadow maps, into a run of its own of a shared buffer, and every pass that draws it (up to four
+/// cascades, the prepass, the scene, the outline) reads the vertex back by its index instead of skinning it again.
+/// The skinning is the vertex shader's own functions, so the picture is the same.
+///
+/// A crowd of more vertices than one binding may hold (128 MiB is all WebGPU promises: 2.8 million vertices) is spread
+/// over several buffers ([[Skinning.place]]), and each draw binds the one its model is in.
+///
+/// A draw's run starts at `DrawUniform.params.w`. Cloth drawn from the model's own vertices is drawn with their first
+/// as its base vertex, so its indices land in the run; cloth a simulation posed is placed in the vertex shader, and
+/// strands keep their own skinning. Under temporal anti-aliasing the skinned vertices are kept a frame longer: two
+/// frames' buffers in turn, for the pass that draws the models' motion.
+namespace ig.render
+
+/// Invocations a workgroup runs (skin_pass.wgsl), and bytes a skinned vertex takes: position, normal, tangent and up.
+priv const SKIN_WORKGROUP: u32 = 64
+pub const SKINNED_VERTEX: u64 = 48
+priv const LEAST_SKINNED: u64 = 1024
+/// The most vertices a buffer is given, whatever a binding may hold: what a float counts exactly.
+priv const MOST_SKINNED: u64 = 1 << 24
+
+/// Where an instance's skinned vertices are: which of its frame's buffers, and the first of them there.
+@derive(Copy, Eq, Show)
+pub struct SkinPlace { buffer: u32 = 0, first: u32 = 0 }
+
+/// An instance to skin: its slot of the draw uniforms, its model, and which buffer it goes to.
+@derive(Copy)
+priv struct SkinJob { slot: u32, model: u32, buffer: u32 }
+
+@derive(Copy)
+priv struct SkinBuffer {
+    buffer: ig.gpu.Buffer
+    /// Room for so many vertices.
+    room: u64
+    /// The draw uniforms' buffer its groups were made for, the compute pass's group 0, and the model pipelines'
+    /// group 1.
+    draws: ig.gpu.Buffer = NO_BUFFER
+    fill: Option<ig.gpu.BindGroup> = .None
+    read: Option<ig.gpu.BindGroup> = .None
+}
+
+pub struct Skinning {
+    /// The buffers of this frame, and while they are kept those of the frame before, in turn.
+    priv frames: Vec<Vec<SkinBuffer>> = []
+    priv current: u64 = 0
+    /// How many vertices this frame places in each of its buffers.
+    priv placed: Vec<u64> = []
+    priv jobs: Vec<SkinJob> = []
+}
+
+priv fn SkinBuffer.new(mut core: Core, room: u64) -> SkinBuffer {
+    SkinBuffer {
+        buffer: core.gpu.create_buffer(.{
+            label: "skinned vertices", size: room * SKINNED_VERTEX
+            usage: ig.gpu.BufferUsage.STORAGE | ig.gpu.BufferUsage.COPY_SRC
+        })
+        room
+    }
+}
+
+priv fn SkinBuffer.drop_groups(mut b: SkinBuffer, mut core: Core) {
+    if b.fill is .Some(group) { core.gpu.release(group) }
+    if b.read is .Some(group) { core.gpu.release(group) }
+    b.fill = .None
+    b.read = .None
+}
+
+priv fn SkinBuffer.destroy(mut b: SkinBuffer, mut core: Core) {
+    b.drop_groups(mut core)
+    core.gpu.destroy_buffer(b.buffer)
+}
+
+/// The most vertices one buffer holds here: what a binding may.
+priv fn most_skinned(core: Core) -> u64 {
+    let bytes = std.num.min(core.gpu.limit(.MaxStorageBufferBindingSize), core.gpu.limit(.MaxBufferSize))
+    std.num.min(bytes / SKINNED_VERTEX, MOST_SKINNED)
+}
+
+/// A new frame: nothing to skin yet.
+pub fn Skinning.begin(mut s: Skinning) {
+    s.jobs.clear()
+    s.placed.clear()
+}
+
+/// Skins the instance in draw slot `slot`, of `model` (`count` vertices), this frame: where they go. A buffer takes
+/// instances until the next is more than a binding may hold. (One always fits: a model's own vertices are larger, and
+/// bound whole.)
+pub fn Skinning.place(mut s: Skinning, core: Core, slot: u32, model: u32, count: u32) -> SkinPlace {
+    let n = s.placed.len()
+    if n == 0 || s.placed[n - 1] + count.to_u64() > most_skinned(core) { s.placed.push(0) }
+    let at = s.placed.len() - 1
+    let place = SkinPlace { buffer: at.to_u32(), first: s.placed[at].to_u32() }
+    s.placed[at] += count.to_u64()
+    s.jobs.push(.{ slot, model, buffer: place.buffer })
+    place
+}
+
+/// Room for what was placed, and the groups for `draws`, the draw uniforms. `keep`: the frame before's skinned
+/// vertices are kept, this frame's written into the other frame's buffers.
+pub fn Skinning.prepare(mut s: Skinning, mut core: Core, draws: ig.gpu.Buffer, keep: bool) {
+    let count: u64 = if keep { 2 } else { 1 }
+    while s.frames.len() < count { s.frames.push([]) }
+    while s.frames.len() > count {
+        let gone = s.frames.try_pop() ?? break
+        for b in mut gone { b.destroy(mut core) }
+    }
+    s.current = if keep { 1 - s.current } else { 0 }
+    let now = s.current
+    for i in 0..s.placed.len() {
+        if i >= s.frames[now].len() || s.frames[now][i].room < s.placed[i] {
+            let room = LEAST_SKINNED
+            while room < s.placed[i] { room *= 2 }
+            let made = SkinBuffer.new(mut core, std.num.min(room, most_skinned(core)))
+            if i < s.frames[now].len() {
+                s.frames[now][i].destroy(mut core)
+                s.frames[now][i] = made
+            } else {
+                s.frames[now].push(made)
+            }
+        }
+        if s.frames[now][i].draws == draws && s.frames[now][i].fill.is_some() { continue }
+        s.frames[now][i].drop_groups(mut core)
+        let entries = [
+            ig.gpu.BindEntry { binding: 0, resource: draws.range(0, ig.gpu.Packed.size<DrawUniform>()) }
+            buffer_at(1, s.frames[now][i].buffer)
+        ]
+        s.frames[now][i].draws = draws
+        s.frames[now][i].fill = .Some(core.group("skinning", .Skinning, entries))
+        s.frames[now][i].read = .Some(core.group("model draws, skinned", .DrawSkinned, entries))
+    }
+}
+
+/// The model pipelines' group 1 for what is skinned at `place`.
+@inline
+pub fn Skinning.reads(s: Skinning, place: SkinPlace) -> Option<ig.gpu.BindGroup> {
+    s.frames[s.current][place.buffer.to_u64()].read
+}
+
+/// The buffer with what was skinned at `now` this frame, and the one with what was at `before` a frame before, while
+/// those are kept.
+pub fn Skinning.vertices(s: Skinning, now: SkinPlace, before: SkinPlace) -> [ig.gpu.Buffer; 2] {
+    [s.frames[s.current][now.buffer.to_u64()].buffer, s.frames[1 - s.current][before.buffer.to_u64()].buffer]
+}
+
+/// How many buffers hold skinned vertices, and the most vertices one has room for.
+pub fn Skinning.held(s: Skinning) -> (u64, u64) {
+    let (count, most) = (0u64, 0u64)
+    for frame in s.frames {
+        for b in frame {
+            count += 1
+            most = std.num.max(most, b.room)
+        }
+    }
+    (count, most)
+}
+
+/// Skins the frame's models, before anything draws one.
+pub fn Models.encode_skinning(
+    m: Models, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler,
+) {
+    if m.skinning.jobs.is_empty() { return }
+    let pass = encoder.compute_pass(.{ label: "skinning", timestamps: profiler.pass("skinning") })
+    pass.set_pipeline(core.kernel(.Skin))
+    for job in m.skinning.jobs {
+        let model = job.model.to_u64()
+        let .Some(own) = m.models[model].skin else { continue }
+        let .Some(fill) = m.skinning.frames[m.skinning.current][job.buffer.to_u64()].fill else { continue }
+        pass.set_bind_group_at(0, fill, [job.slot * DRAW_STRIDE.to_u32()])
+        pass.set_bind_group(1, own)
+        pass.dispatch(div_up(m.models[model].vertex_count, SKIN_WORKGROUP))
+    }
+    pass.end(mut encoder)
+}
+
+pub fn Skinning.walk(s: Skinning, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for frame in s.frames { for b in frame { walk.buffer(gpu, .Frame, b.buffer) } }
+}

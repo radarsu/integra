@@ -1,0 +1,225 @@
+/// Impostors, at every tier: a prop (a tree, a rock: any static meshes drawn together) baked once into an atlas of
+/// frames, then drawn far off as one card an instance instead of its meshes.
+///
+/// **The bake** draws the prop's own meshes with their own shading from [[IMPOSTOR_FRAMES]]² directions on a
+/// hemi-octahedral grid above the horizon, orthographically, on the GPU. Its fragments write what the atlas keeps
+/// instead of light (`baking()`, static_mesh.wgsl): one texture of albedo and coverage, one of the normal
+/// (octahedral), the depth across the prop's bounding sphere and the baked occlusion, [[IMPOSTOR_LEVELS]] levels
+/// each, weighted by coverage. It draws with the world's pipelines, so it waits for those.
+///
+/// **The draw** (impostor.wgsl) is a static mesh like any other, its instances the prop's own (the same
+/// transforms), culled as any are. Each card faces the view, blends the four frames nearest the direction it is seen
+/// from, writes the depth they give, and is lit as any surface is.
+///
+/// **The hand-over.** An instance's `MeshInstance.dissolved` share dissolves its meshes through an ordered dither,
+/// and an impostor through the complement of the same: fading a prop out of its meshes by `s` and into its impostor
+/// by `1 - s` draws every pixel once.
+namespace ig.render
+
+/// Frames across (and down) an atlas (impostor.wgsl has the same), and texels across one.
+pub const IMPOSTOR_FRAMES: u32 = 8
+pub const IMPOSTOR_FRAME_TEXELS: u32 = 64
+/// Texels across an atlas, and the levels of each of its textures.
+pub const IMPOSTOR_ATLAS: u32 = IMPOSTOR_FRAMES * IMPOSTOR_FRAME_TEXELS
+pub const IMPOSTOR_LEVELS: u32 = 4
+/// Bytes an atlas takes on the GPU: two four-byte textures, each level a quarter of the one before.
+pub const IMPOSTOR_BYTES: u64 = IMPOSTOR_ATLAS.to_u64() * IMPOSTOR_ATLAS.to_u64() * 8 * (64 + 16 + 4 + 1) / 64
+
+/// What the impostors hold on the GPU.
+@derive(Copy, Eq, Show)
+pub struct ImpostorStats { impostors: u32 = 0, bytes: u64 = 0 }
+
+/// What baking takes; made with the first.
+pub struct Impostors { priv views: Option<ig.gpu.Buffer> = .None }
+
+/// The direction at `u`, `v` (0..1 each) on the hemi-octahedron (impostor.wgsl's `hemi_direction`).
+pub fn hemi_direction(u: f32, v: f32) -> ig.math.Vec3 {
+    let ex = u * 2.0 - 1.0
+    let ey = v * 2.0 - 1.0
+    let x = (ex + ey) * 0.5
+    let z = (ex - ey) * 0.5
+    ig.math.Vec3 { x, y: 1.0 - x.abs() - z.abs(), z }.normalize_or_zero()
+}
+
+/// The view a frame is baked from: its sphere (of `radius`) at the origin, the eye twice its radius off along `f`,
+/// the frame's right and up as impostor.wgsl's `frame_basis` has them. Its projection's depth is reversed: the
+/// sphere's near side at 1, its far side at 0.
+priv fn impostor_frame_view(f: ig.math.Vec3, radius: f32) -> (ig.math.Mat4, ig.math.Mat4) {
+    let up = if f.y.abs() > 0.999 { ig.math.Vec3 { x: 0.0, y: 0.0, z: -1.0 } } else {
+        ig.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+    let view = ig.math.Mat4.look_at(f.scale(radius).scale(2.0), ig.math.Vec3.ZERO, up)
+    (view, ig.math.Mat4.orthographic(-radius, radius, -radius, radius, radius * 3.0, radius))
+}
+
+/// The card an impostor is drawn as: four corners carrying its sphere (impostor.wgsl).
+priv fn impostor_card(sphere: ig.math.Vec4) -> Triangles {
+    Triangles {
+        vertices: [
+            card_corner(sphere, -1.0, -1.0), card_corner(sphere, 1.0, -1.0), card_corner(sphere, 1.0, 1.0)
+            card_corner(sphere, -1.0, 1.0)
+        ]
+        indices: [0, 1, 2, 0, 2, 3]
+    }
+}
+
+priv fn card_corner(sphere: ig.math.Vec4, x: f32, y: f32) -> MeshVertex {
+    MeshVertex {
+        params: .{ x, y, z: sphere.w }
+        position: xyz(sphere), normal: .{ x: 0.0, y: 0.0, z: 1.0 }, color: ig.math.Vec3.splat(1.0)
+    }
+}
+
+/// What draws a shading into an atlas: its look, then its normals and coverage.
+priv fn bake_pipes(shading: Shading) -> Option<(Pipe, Pipe)> {
+    match shading {
+        .Plain => .Some((.BakePlain, .BakePlainDetail))
+        .Ground => .Some((.BakeGround, .BakeGroundDetail))
+        .Bark => .Some((.BakeBark, .BakeBarkDetail))
+        .Stone => .Some((.BakeStone, .BakeStoneDetail))
+        .Foliage => .Some((.BakeFoliage, .BakeFoliageDetail))
+        .Textured => .Some((.BakeTextured, .BakeTexturedDetail))
+        .Layered => .Some((.BakeLayered, .BakeLayeredDetail))
+        .Built | .Water | .Fall | .Impostor => .None
+    }
+}
+
+/// Whether a bake draws mesh `id`.
+pub fn StaticMeshes.drawn_in_bakes(s: StaticMeshes, id: MeshId) -> bool {
+    s.draws_any(id.index.to_u64()) && bake_pipes(s.meshes[id.index.to_u64()].shading).is_some()
+}
+
+priv struct BakePart {
+    geometry: Geometry
+    first: u32
+    pipes: [ig.gpu.RenderPipeline; 2]
+    maps: Option<ig.gpu.BindGroup>
+}
+
+/// Bakes an impostor of a prop made of `parts` (meshes drawn together with the same instances), now: a mesh drawn
+/// with the prop's own instances. `scene` is what the scene's group binds (its view is the bake's own). None when a
+/// bake draws none of the parts, or their pipelines are not there yet. `at`: an impostor made again on a new device.
+pub fn Impostors.bake(
+    mut i: Impostors, mut core: Core, mut meshes: StaticMeshes, scene: [ig.gpu.BindEntry], parts: [MeshId],
+    at: Option<MeshId> = .None,
+) -> Option<MeshId> {
+    if !core.world_ready() { return .None }
+    let baked: Vec<MeshId> = []
+    let drawn: Vec<BakePart> = []
+    let spheres: Vec<ig.math.Vec4> = []
+    for id in parts {
+        if !meshes.drawn_in_bakes(id) { continue }
+        let m = id.index.to_u64()
+        let shading = meshes.meshes[m].shading
+        let (albedo, detail) = bake_pipes(shading)?
+        let pipes = [core.pipe(albedo)?, core.pipe(detail)?]
+        let maps: Option<ig.gpu.BindGroup> = if shading is .Textured | .Layered {
+            meshes.group_of(core, .{ pass: .Opaque }, m)
+        } else {
+            .None
+        }
+        drawn.push(.{ geometry: meshes.meshes[m].geometry, first: meshes.meshes[m].first_index, pipes, maps })
+        spheres.push(meshes.meshes[m].bounds)
+        baked.push(id)
+    }
+    if drawn.is_empty() { return .None }
+    let sphere = enclosing(spheres)
+    let views = i.write_views(mut core, sphere.w.max(1e-3))
+
+    // The prop moved so that its sphere is at the origin.
+    let instance = MeshInstance { x: .{ x: 1.0, y: 0.0, z: 0.0 }, at: xyz(sphere).neg() }
+    let scratch = Held {}
+    let placed = scratch.buffer(core.buffer_of("impostor bake instance", ig.gpu.BufferUsage.VERTEX, [instance]))
+    let entries: Vec<ig.gpu.BindEntry> = [e for e in scene]
+    entries.push(.{ binding: 0, resource: views.range(0, ig.gpu.Packed.size<ViewUniform>()) })
+    let group = core.scene_group("impostor bake view", entries)
+
+    let atlas = Held {}
+    let maps: Vec<Tex> = []
+    for (label, format) in [("impostor albedo", IMPOSTOR_ALBEDO), ("impostor detail", IMPOSTOR_DETAIL)] {
+        maps.push(atlas.texture(mut core, .{
+            label: label.clone(), width: IMPOSTOR_ATLAS, height: IMPOSTOR_ATLAS, mips: IMPOSTOR_LEVELS, format
+            usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | ig.gpu.TextureUsage.TEXTURE_BINDING
+        }))
+    }
+    let square = Size { width: IMPOSTOR_ATLAS, height: IMPOSTOR_ATLAS }
+    let depth = scratch.target(mut core, "impostor bake depth", square, DEPTH_FORMAT)
+    let encoder = core.gpu.encoder("impostor bake")
+    for mode in 0..2 {
+        let view = scratch.view(mut core, maps[mode].texture, .{ base_mip: 0, mips: .Some(1) })
+        let pass = encoder.render_pass(.{
+            label: "impostor bake", color: [.{ view, load: .Clear(.{}) }]
+            depth: .Some(.{ view: depth.view, load: .Clear(0.0), store: false })
+        })
+        pass.set_vertex_buffer(1, placed)
+        for k: u32 in 0..IMPOSTOR_FRAMES * IMPOSTOR_FRAMES {
+            let x = k % IMPOSTOR_FRAMES * IMPOSTOR_FRAME_TEXELS
+            let y = k / IMPOSTOR_FRAMES * IMPOSTOR_FRAME_TEXELS
+            let side = IMPOSTOR_FRAME_TEXELS
+            pass.set_viewport(x.to_f32(), y.to_f32(), side.to_f32(), side.to_f32())
+            pass.set_scissor(x, y, side, side)
+            pass.set_bind_group_at(0, group, [view_offset(mode * 64 + k.to_u64())])
+            for part in drawn {
+                pass.set_pipeline(part.pipes[mode])
+                if part.maps is .Some(maps) { pass.set_bind_group(1, maps) }
+                part.geometry.bind(mut pass)
+                pass.draw_indexed(part.geometry.count, 1, part.first)
+            }
+        }
+        pass.end(mut encoder)
+    }
+    covered_levels(mut core, mut encoder, mut scratch, maps[0].texture, maps[1].texture)
+    core.gpu.submit(move encoder)
+    scratch.release(mut core)
+    core.gpu.release(group)
+    let own = atlas.group(mut core, "impostor", .Impostor, [
+        maps[0].at(0), maps[1].at(1), sampler_of(2, core.samplers.atlas)
+    ])
+    .Some(meshes.add_impostor(mut core, sphere, own, move atlas, baked, at))
+}
+
+/// The views every frame is baked from, of what lies within `radius` of the origin: each frame's albedo, then each
+/// one's detail.
+priv fn Impostors.write_views(mut i: Impostors, mut core: Core, radius: f32) -> ig.gpu.Buffer {
+    let frames = IMPOSTOR_FRAMES * IMPOSTOR_FRAMES
+    let size = VIEW_STRIDE * frames.to_u64() * 2
+    let usage = ig.gpu.BufferUsage.UNIFORM | ig.gpu.BufferUsage.COPY_DST
+    let buffer = i.views ?? core.gpu.create_buffer(.{ label: "impostor bake views", size, usage })
+    i.views = .Some(buffer)
+    let to = core.write_in_place(buffer, 0, size)
+    let last = (IMPOSTOR_FRAMES - 1).to_f32()
+    let side = IMPOSTOR_FRAME_TEXELS.to_f32()
+    for k: u32 in 0..frames {
+        let f = hemi_direction((k % IMPOSTOR_FRAMES).to_f32() / last, (k / IMPOSTOR_FRAMES).to_f32() / last)
+        let (view, projection) = impostor_frame_view(f, radius)
+        let view_proj = projection.mul(view)
+        for mode: u32 in 0..2 {
+            let uniform = ViewUniform {
+                view_proj, inv_view_proj: view_proj.inverse(), view, eye: extended(f.scale(radius).scale(2.0), 1.0)
+                viewport: vec4(side, side, -(1.0 + mode.to_f32()), 1.0)
+            }
+            let _ = ig.gpu.Packed.put(uniform, mut to, (mode * frames + k).to_u64() * VIEW_STRIDE)
+        }
+    }
+    buffer
+}
+
+pub fn Impostors.walk(i: Impostors, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    if i.views is .Some(views) { walk.buffer(gpu, .Frame, views) }
+}
+
+/// The radius (metres, at scale 1) of the sphere round a mesh: what each frame of an impostor spans, over
+/// [[IMPOSTOR_FRAME_TEXELS]] texels, which says how fine a picture it is.
+pub fn StaticMeshes.radius(s: StaticMeshes, id: MeshId) -> f32 { s.meshes[id.index.to_u64()].bounds.w }
+
+/// How many impostors there are, and what their atlases take on the GPU.
+pub fn StaticMeshes.impostor_stats(s: StaticMeshes) -> ImpostorStats {
+    let stats = ImpostorStats {}
+    for mesh in s.meshes {
+        if mesh.live && mesh.shading == .Impostor {
+            stats.impostors += 1
+            stats.bytes += IMPOSTOR_BYTES
+        }
+    }
+    stats
+}

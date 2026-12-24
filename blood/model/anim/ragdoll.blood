@@ -1,0 +1,961 @@
+/// Ragdolls: a body gone limp over any skeleton, falling, tumbling and settling on the ground.
+///
+/// A body felled for good (no getting up, nothing after it but its going) is the one place a full
+/// simulation is worth it: thrown by the blow that felled it, it flies limp, its limbs trailing, lands,
+/// tumbles and comes to rest over the ground the way a heavy thing does, and none of that can be authored
+/// for every way it might go down. Any rig the engine poses can be one: a [[RagdollSpec]] (data) names the
+/// bones that are bodies, how big each is and how its joint bends, and [[Ragdoll.bind]] binds it to a
+/// skeleton once.
+///
+/// **Solved** as rigid bodies by extended position-based dynamics (Müller, Macklin et al., *Detailed Rigid
+/// Body Simulation with Extended Position Based Dynamics*, 2020): each fixed substep moves every body by
+/// its velocity under gravity, then, a few times over, keeps each body's ends out of the ground (both ends
+/// of its capsule, with friction: Coulomb's, from how deep it went), holds each joint within its limits
+/// (with, as it begins, the pull towards the pose it was in: `power`, dying away over its `seconds`,
+/// muscles giving out, not a puppet's strings cut) and brings each joint's two ends together, down the tree
+/// and back up it; the limits go last, since the pose is built from the bodies' turns alone (a joint a
+/// centimetre open never shows, one bent past its limit does). It takes each body's velocity from how far
+/// it moved, then holds what would carry a joint through its limit next substep: a hinge turns about its
+/// axis only, and a joint at the edge of its cone stops turning further out. Joints are damped
+/// (`joint.damping`) and bodies on the ground roll to a stop (`ground.rolling`). The substeps are fixed and
+/// owed time is carried from frame to frame; a frame owing more than `max_substeps` drops the rest (a long
+/// frame plays slow, never explodes), and speeds are held within limits.
+///
+/// **Ground.** The height of the highest surface at a point no higher than a height, asked once a frame
+/// under each end of each body.
+///
+/// **Walls.** What stands beside it (a house's side, a post, a boulder) is given as convex solids
+/// ([[Wall]]), gathered once a frame by the caller: each body's ends are kept out of them the shortest way,
+/// sliding down them as far as friction lets them. So a body thrown against a wall slumps down it. A limb
+/// that was already in one as it went limp (it was drawn so) eases out, and is not thrown.
+///
+/// **Begun** ([[Ragdoll.begin]]) from the pose a figure was last drawn in and the one before it
+/// ([[Moving]]): every body where its bone was, moving as it moved, the whole moving as the caller says its
+/// body moves (`velocity`: the rules' own, a knock's launch in it) instead of as the poses did; then
+/// [[Ragdoll.push]] adds the blow that felled it at the point it landed, spread over the bodies near there.
+/// So nothing jumps as it goes limp.
+///
+/// **Held near** ([[Tie]]): its centre of mass may be kept within some slack of a point (the rules' own
+/// body, horizontally): past it, the whole is carried towards it, as it is (no velocity changed), so it
+/// ends where the rules have it.
+///
+/// **Asleep.** Lying still for a while ([[SleepSpec]]) it stops: stepping it costs nothing until it is woken
+/// (its tie pulling it on). Nothing allocates after [[Ragdoll.bind]].
+///
+/// Its pose ([[Ragdoll.pose_into]]) is every bone's rotation rebuilt from the bodies (the bones that are
+/// none as they were), placed in any frame the caller draws it from.
+///
+/// **Alive** ([[Ragdoll.follow]]): a body struck and still on its feet is one too, following its animation
+/// with its muscles for as long as the blow has it.
+///
+/// Per body: bind once; [[Ragdoll.begin]] (and [[Ragdoll.push]]) as it is felled; [[Ragdoll.step]] every
+/// frame; [[Ragdoll.pose_into]] to draw it.
+namespace ig.model.anim
+
+/// How far above an end the ground is looked for (metres): a body a little under a floor finds it.
+priv const LOOK_ABOVE: f32 = 0.3
+/// How fast what was in a wall as it went limp eases out of it, m/s.
+priv const EASING_OUT: f32 = 3.0
+/// How near the edge of its cone (a share of it) a joint stops turning further out.
+priv const CONE_EDGE: f32 = 0.9
+/// The most walls a ragdoll is kept out of, and the most planes each has.
+pub const MOST_WALLS: u64 = 32
+pub const MOST_PLANES: u64 = 12
+
+/// A body bound: what it is, then where it is.
+@derive(Copy)
+struct Lump {
+    bone: u64
+    /// Its centre of mass from its joint, and its capsule's ends from its centre (its bone's axes).
+    com: ig.math.Vec3
+    ends: [ig.math.Vec3; 2]
+    radius: f32
+    mass: f32
+    inv_mass: f32
+    /// Its inverse inertia about its centre, across its length and along it, and its length's direction
+    /// (unit, its bone's axes).
+    inv_across: f32
+    inv_along: f32
+    axis: ig.math.Vec3
+    /// Its length's direction in the world as its substep began: what its inertia is reckoned by within the
+    /// substep (a capsule's is the same about every axis across it, so this is all its turn says of it).
+    way: ig.math.Vec3
+    /// Its centre and turn (its bone's model rotation), velocity and angular velocity (world), and where it
+    /// was as the substep began.
+    at: ig.math.Vec3
+    turn: ig.model.Quat = ig.model.Quat.IDENTITY
+    velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    spin: ig.math.Vec3 = ig.math.Vec3.ZERO
+    was_at: ig.math.Vec3
+    was_turn: ig.model.Quat = ig.model.Quat.IDENTITY
+    /// The ground under each end this frame.
+    floor: [Option<f32>; 2] = [.None, .None]
+    /// Which of the walls it is given it could come to this frame, a bit each.
+    walls: u32 = 0
+    is_touching: bool = false
+    /// Following its animation: how hard its muscles carry it after its pose, how much its place is held
+    /// besides its turn, how much of the simulation is drawn, and where its pose has it.
+    tone: f32 = 1.0
+    anchor: f32 = 0.0
+    shown: f32 = 0.0
+    aim: Aim = Aim {}
+    /// How far off that it is told to stand (an anchor's step).
+    off: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+/// Where a body's pose has it (its centre and turn) as the frame begins, and how that moves (world).
+@derive(Copy, Default)
+struct Aim {
+    at: ig.math.Vec3 = ig.math.Vec3.ZERO
+    turn: ig.model.Quat = ig.model.Quat.IDENTITY
+    velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    spin: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+/// A joint bound: between body `parent` and body `child`.
+@derive(Copy)
+struct RagJoint {
+    parent: u64
+    child: u64
+    /// The child's joint from the parent's centre, in the parent's axes (set as it begins: the bones
+    /// carried between them as posed).
+    anchor: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The turn of the child bone's parent in the parent body's axes, as posed (identity where the child
+    /// hangs straight from the parent).
+    between: ig.model.Quat = ig.model.Quat.IDENTITY
+    limit: Limit
+    /// Its bone's own direction (unit, its axes): what it twists about.
+    along: ig.math.Vec3
+    /// How far a pass pulls it back towards its rest (a share).
+    stiff: f32
+    /// The child bone's local turn as it began: what the start's power pulls back to.
+    posed: ig.model.Quat = ig.model.Quat.IDENTITY
+    /// Following: how far past its limits its pose bends it (a ball's cone; its twist or a hinge's range,
+    /// radians), and a hinge's axis and the direction across it as the child's own axes have them (a pose
+    /// that turns it off its axis is no less a pose).
+    past_cone: f32 = 0.0
+    past: [f32; 2] = [0.0, 0.0]
+    own: Option<HingeAxes> = .None
+    /// Its limits as they stand, for telling cheaply that it is within them: the cosines of its cone and of its
+    /// cone's edge, and its twist's (halved) or its hinge's range.
+    opened: f32 = NEVER
+    edged: f32 = NEVER
+    turned: Within = Within {}
+}
+
+/// A cosine no two directions have between them.
+priv const NEVER: f32 = 2.0
+/// How far inside a limit a joint must be for the cheap tests to say so, radians: far more than they err.
+priv const SURELY: f32 = 1e-3
+
+/// A range of angles as its middle's direction and the squared cosine of half its width.
+@derive(Copy)
+priv struct Within { x: f32 = 0.0, y: f32 = 0.0, least: f32 = 0.0, is_known: bool = false }
+
+/// The range `low..high` (radians); one too wide or too narrow to tell by holds nothing.
+priv fn Within.of(low: f32, high: f32) -> Within {
+    let half = 0.5 * (high - low) - SURELY
+    if !(half > 0.02 && half < 1.5 && low > -3.1 && high < 3.1) { return Within {} }
+    let (y, x) = ig.math.sin_cos(0.5 * (low + high))
+    let c = ig.math.cos(half)
+    Within { x, y, least: c * c, is_known: true }
+}
+
+/// Whether the angle of `(x, y)` (of any length) is surely within it.
+@inline
+priv fn Within.holds(w: Within, x: f32, y: f32) -> bool {
+    let along = w.x * x + w.y * y
+    w.is_known && along > 0.0 && along * along > w.least * (x * x + y * y)
+}
+
+/// The cosine two directions surely less than `angle` apart are above.
+priv fn within_angle(angle: f32) -> f32 { if angle > 0.02 { ig.math.cos(angle.min(std.f32.PI) - SURELY) } else { NEVER } }
+
+/// Its cheap tests, for its limits as they stand.
+fn RagJoint.reckon(mut j: RagJoint) {
+    match j.limit {
+        .Ball { cone, twist, .. } => {
+            let most = cone + j.past_cone
+            j.opened = within_angle(most)
+            j.edged = within_angle(most * CONE_EDGE)
+            j.turned = Within.of(0.5 * (twist[0] + j.past[0]), 0.5 * (twist[1] + j.past[1]))
+        },
+        .Hinge { range, .. } => j.turned = Within.of(range[0] + j.past[0], range[1] + j.past[1]),
+    }
+}
+
+@derive(Copy)
+priv struct HingeAxes { axis: ig.math.Vec3, perp: ig.math.Vec3 }
+
+/// The pose before the one a ragdoll begins in: every bone's transform (model space), where the model stood,
+/// and the seconds since (none: it stands still).
+@derive(Default)
+pub struct Moving { pub joints: Vec<ig.model.Rigid> = [], pub placement: ig.model.Rigid = ig.model.Rigid.IDENTITY, pub seconds: f32 = 0.0 }
+
+/// Its centre of mass held near a point.
+@derive(Copy, Eq, Show)
+pub struct Tie {
+    /// Where (world; only across the ground: x and z).
+    pub at: ig.math.Vec3
+    /// How far it may be from it freely, metres.
+    pub slack: f32
+    /// Seconds to carry it most of the way back within the slack.
+    pub time: f32
+}
+
+/// What a step is told of the world around it, besides its ground and its walls.
+@derive(Copy, Eq, Show)
+pub struct Around {
+    /// Gravity's pull, m/s² (positive).
+    pub gravity: f32
+    pub tie: Option<Tie> = .None
+}
+
+/// A convex solid a ragdoll is kept out of: what lies behind all of its planes.
+@derive(Copy)
+pub struct Wall { planes: [WallPlane; 12] = [WallPlane {}; 12], count: u64 = 0 }
+
+/// A unit normal (out of the solid) and how far along it the plane is.
+@derive(Copy)
+priv struct WallPlane { out: ig.math.Vec3 = ig.math.Vec3.ZERO, offset: f32 = 0.0 }
+
+/// The solid behind `planes` (world: each a unit normal out of it, and how far along that it lies; at most
+/// [[MOST_PLANES]]).
+pub fn Wall.new(planes: [(ig.math.Vec3, f32)]) -> Wall {
+    let wall = Wall { count: std.num.min(planes.len(), MOST_PLANES) }
+    for i in 0..wall.count { wall.planes[i] = WallPlane { out: planes[i].0, offset: planes[i].1 } }
+    wall
+}
+
+/// The shortest way out for a ball of `radius` at `p`: along which normal and how far, if it is in it at
+/// all (outside every solid if it has no planes).
+fn Wall.out(w: Wall, p: ig.math.Vec3, radius: f32) -> Option<(ig.math.Vec3, f32)> {
+    let nearest: Option<(ig.math.Vec3, f32)> = .None
+    let least = std.f32.INFINITY
+    for i in 0..w.count {
+        let depth = w.planes[i].offset + radius - w.planes[i].out.dot(p)
+        if depth <= 0.0 { return .None }
+        if nearest is .None || depth < least {
+            nearest = .Some((w.planes[i].out, depth))
+            least = depth
+        }
+    }
+    nearest
+}
+
+/// What a substep multiplies by, reckoned once: they depend on its fixed length only.
+@derive(Copy)
+priv struct Rates {
+    step: f32
+    drag: f32
+    spin_drag: f32
+    damping: f32
+    rolling: f32
+}
+
+/// A ragdoll bound to a skeleton, and its bodies as they are.
+pub struct Ragdoll {
+    bodies: Vec<Lump> = []
+    joints: Vec<RagJoint> = []
+    /// Per joint, the bones between its two bodies, the parent's side first.
+    chains: Vec<Vec<u64>> = []
+    parents: Vec<Option<u64>>
+    rest: Vec<ig.math.Vec3>
+    /// Per skeleton bone, its body (if it is one), and the body its joint's chain carries (if it is in one).
+    body_of: Vec<Option<u64>>
+    carrier: Vec<Option<u64>>
+    /// Per skeleton bone, its local turn as it began (what a bone that is no body keeps), and, for a root that
+    /// is no body, its transform from the first body's as it began.
+    locals: Vec<ig.model.Quat>
+    carried: Vec<ig.model.Rigid>
+    /// Scratch: every bone's transform (world) as posed now and before.
+    world: Vec<ig.model.Rigid>
+    before: Vec<ig.model.Rigid>
+    mass: f32 = 0.0
+    solver: SolverSpec
+    ground: ContactSpec
+    power: PowerSpec
+    sleep: SleepSpec
+    rates: Rates
+    /// Seconds since it began, seconds it has lain still, seconds owed to the substeps.
+    age: f32 = 0.0
+    still: f32 = 0.0
+    owed: f32 = 0.0
+    is_asleep: bool = true
+    /// Following its animation, how; whether that is in the air; and where it has its root (world).
+    follow: Option<FollowSpec> = .None
+    is_flying: bool = false
+    rooted: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Seconds of this frame stepped, and seconds its tone has been whole.
+    into: f32 = 0.0
+    whole: f32 = 0.0
+}
+
+/// Inlined by command, as all the solver's innermost parts are: called, they take their vectors through memory,
+/// written in three parts and read in two, which stalls each call.
+///
+/// `q` turned by the small rotation `r` (axis × angle, world), applied after it.
+@inline(always)
+priv fn nudged(q: ig.model.Quat, r: ig.math.Vec3) -> ig.model.Quat {
+    let d = ig.model.Quat { x: r.x, y: r.y, z: r.z, w: 0.0 }.mul(q)
+    ig.model.Quat { x: q.x + 0.5 * d.x, y: q.y + 0.5 * d.y, z: q.z + 0.5 * d.z, w: q.w + 0.5 * d.w }.normalize()
+}
+
+/// The small rotation (axis × angle, world) from `from` to `to` over a time, `twice` over it.
+@inline
+priv fn turned_since(from: ig.model.Quat, to: ig.model.Quat, twice: f32) -> ig.math.Vec3 {
+    let d = shortest(to.mul(from.conjugate()))
+    v3(d.x, d.y, d.z).scale(twice)
+}
+
+/// The signed angle from `a` to `b` about `n` (all unit; `a` and `b` across `n`).
+@inline
+priv fn angle_about(a: ig.math.Vec3, b: ig.math.Vec3, n: ig.math.Vec3) -> f32 { ig.math.atan2(a.cross(b).dot(n), a.dot(b)) }
+
+/// How far `q` turns about `along` (unit) itself, radians (−π..π).
+@inline
+priv fn twist_of(q: ig.model.Quat, along: ig.math.Vec3) -> f32 {
+    let t = q.twist(along)
+    ig.math.wrap_angle(2.0 * ig.math.atan2(v3(t.x, t.y, t.z).dot(along), t.w))
+}
+
+/// The angle between two unit directions.
+@inline priv fn opening(a: ig.math.Vec3, b: ig.math.Vec3) -> f32 { ig.math.acos(a.dot(b).clamp(-1.0, 1.0)) }
+
+/// `b` squared to `axis` (unit), or `otherwise` where it has no part across it.
+@inline
+priv fn squared_to(b: ig.math.Vec3, axis: ig.math.Vec3, otherwise: ig.math.Vec3) -> ig.math.Vec3 {
+    b.sub(axis.scale(b.dot(axis))).normalize_or(otherwise)
+}
+
+/// `v` no longer than `most`.
+@inline
+priv fn no_faster(v: ig.math.Vec3, most: f32) -> ig.math.Vec3 {
+    let speed = v.length()
+    if speed > most { v.scale(most / speed) } else { v }
+}
+
+/// Its inverse inertia (world) applied to `v`: across its length and along it, its length as its substep
+/// began.
+@inline(always)
+priv fn Lump.inv_inertia(b: Lump, v: ig.math.Vec3) -> ig.math.Vec3 {
+    v.scale(b.inv_across).add(b.way.scale(b.way.dot(v) * (b.inv_along - b.inv_across)))
+}
+
+/// How much it gives to a push along `n` at `r` from its centre (its generalized inverse mass).
+@inline(always)
+priv fn Lump.give(b: Lump, r: ig.math.Vec3, n: ig.math.Vec3) -> f32 {
+    let rn = r.cross(n)
+    b.inv_mass + rn.dot(b.inv_inertia(rn))
+}
+
+/// Pushed by `p` at `r` from its centre (a positional impulse).
+@inline(always)
+priv fn Lump.shove(mut b: Lump, r: ig.math.Vec3, p: ig.math.Vec3) {
+    b.at = b.at.add(p.scale(b.inv_mass))
+    b.turn = nudged(b.turn, b.inv_inertia(r.cross(p)))
+}
+
+/// Its capsule's end `k` from its centre, now and as its substep began.
+@inline priv fn Lump.end(b: Lump, k: u64) -> ig.math.Vec3 { b.turn.rotate(b.ends[k]) }
+@inline priv fn Lump.end_moved(b: Lump, k: u64, r: ig.math.Vec3) -> ig.math.Vec3 {
+    b.at.add(r).sub(b.was_at.add(b.was_turn.rotate(b.ends[k])))
+}
+
+/// Its bone's joint and turn (world).
+@inline
+fn Lump.transform(b: Lump) -> ig.model.Rigid {
+    ig.model.Rigid { rotation: b.turn, translation: b.at.sub(b.turn.rotate(b.com)) }
+}
+
+/// The point of its capsule nearest `p` (world), from its centre.
+priv fn Lump.nearest(b: Lump, p: ig.math.Vec3) -> ig.math.Vec3 {
+    let from = b.end(0)
+    let ab = b.end(1).sub(from)
+    let l = ab.dot(ab)
+    from.add(ab.scale(if l > 1e-9 { (p.sub(b.at).sub(from).dot(ab) / l).clamp(0.0, 1.0) } else { 0.5 }))
+}
+
+/// Turn body `c` by `r` (axis × angle, world) against body `p`, each as far as its inertia gives.
+@inline(always)
+priv fn rotate_pair(mut bodies: [Lump], p: u64, c: u64, r: ig.math.Vec3) {
+    let angle = r.length()
+    if angle < 1e-7 || !angle.is_finite() { return }
+    let n = r.scale(1.0 / angle)
+    let give = n.dot(bodies[p].inv_inertia(n)) + n.dot(bodies[c].inv_inertia(n))
+    let push = n.scale(angle / give.max(1e-9))
+    bodies[c].turn = nudged(bodies[c].turn, bodies[c].inv_inertia(push))
+    bodies[p].turn = nudged(bodies[p].turn, bodies[p].inv_inertia(push).neg())
+}
+
+/// Bodies `p` and `c` made to stop turning against each other by `rel` (angular velocity of `c` against `p`,
+/// world), each as far as its inertia gives.
+@inline(always)
+priv fn spin_apart(mut bodies: [Lump], p: u64, c: u64, rel: ig.math.Vec3) {
+    let speed = rel.length()
+    if speed < 1e-6 { return }
+    let n = rel.scale(1.0 / speed)
+    let give = n.dot(bodies[p].inv_inertia(n)) + n.dot(bodies[c].inv_inertia(n))
+    let push = n.scale(speed / give.max(1e-9))
+    bodies[c].spin = bodies[c].spin.sub(bodies[c].inv_inertia(push))
+    bodies[p].spin = bodies[p].spin.add(bodies[p].inv_inertia(push))
+}
+
+/// Every bone's transform (world) of `joints` (model space) stood at `placement`, one that is missing at
+/// the model's origin.
+priv fn stand_bones(joints: [ig.model.Rigid], placement: ig.model.Rigid, mut world: Vec<ig.model.Rigid>) {
+    for i in 0..world.len() { world[i] = placement.then(if i < joints.len() { joints[i] } else { ig.model.Rigid.IDENTITY }) }
+}
+
+/// Every bone's turn from its parent as it stands in `world`.
+fn Ragdoll.keep_locals(mut r: Ragdoll) {
+    for i in 0..r.rest.len() {
+        r.locals[i] = match r.parents[i] {
+            .Some(p) => r.world[p].rotation.conjugate().mul(r.world[i].rotation).normalize(),
+            .None => r.world[i].rotation.normalize(),
+        }
+    }
+}
+
+/// Go limp from `joints` (every bone's transform as last posed, model space), the model standing at
+/// `placement`: every body where its bone was posed, moving as it moved since `before`, the
+/// whole moving by `velocity` (world, m/s; none: as the poses did).
+pub fn Ragdoll.begin(
+    mut r: Ragdoll, joints: [ig.model.Rigid], placement: ig.model.Rigid, before: Moving, velocity: Option<ig.math.Vec3>,
+) {
+    stand_bones(joints, placement, mut r.world)
+    r.keep_locals()
+    let is_moving = before.seconds > 1e-4
+    if is_moving { stand_bones(before.joints, before.placement, mut r.before) }
+    let mean = ig.math.Vec3.ZERO
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        let now = r.world[b.bone]
+        b.turn = now.rotation.normalize()
+        b.at = now.translation.add(b.turn.rotate(b.com))
+        b.velocity = ig.math.Vec3.ZERO
+        b.spin = ig.math.Vec3.ZERO
+        if is_moving {
+            let then = r.before[b.bone]
+            let q = then.rotation.normalize()
+            b.velocity = b.at.sub(then.translation.add(q.rotate(b.com))).scale(1.0 / before.seconds)
+            b.spin = turned_since(q, b.turn, 2.0 / before.seconds)
+        }
+        b.was_at = b.at
+        b.was_turn = b.turn
+        b.way = b.turn.rotate(b.axis)
+        b.is_touching = false
+        mean = mean.add(b.velocity.scale(b.mass))
+        r.bodies[i] = b
+    }
+    // The whole moving as the caller says, each body carrying on with its own motion within it.
+    mean = mean.scale(1.0 / r.mass)
+    let whole = velocity ?? mean
+    for i in 0..r.bodies.len() {
+        r.bodies[i].velocity = whole.add(no_faster(r.bodies[i].velocity.sub(mean), r.solver.carried))
+        r.bodies[i].spin = no_faster(r.bodies[i].spin, r.solver.max_spin)
+    }
+    for i in 0..r.joints.len() {
+        let j = r.joints[i]
+        r.hang(mut j, r.bodies[j.parent].turn, r.bodies[j.parent].at)
+        j.past_cone = 0.0
+        j.past = [0.0, 0.0]
+        j.own = .None
+        j.reckon()
+        r.joints[i] = j
+    }
+    let first = r.bodies[0].transform().inverse()
+    for i in 0..r.rest.len() {
+        if r.parents[i] is .None && r.body_of[i] is .None { r.carried[i] = first.then(r.world[i]) }
+    }
+    r.age = 0.0
+    r.still = 0.0
+    r.owed = 0.0
+    r.is_asleep = false
+    r.follow = .None
+    r.is_flying = false
+}
+
+/// Joint `j` as the bones now stand in `world`, its parent body turned `turn` and centred at `at`.
+@inline
+fn Ragdoll.hang(r: Ragdoll, mut j: RagJoint, turn: ig.model.Quat, at: ig.math.Vec3) {
+    let child = r.bodies[j.child].bone
+    let back = turn.conjugate()
+    j.anchor = back.rotate(r.world[child].translation.sub(at))
+    j.between = back.mul(r.world[r.parents[child] ?? child].rotation).normalize()
+    j.posed = r.locals[child]
+}
+
+/// A blow at `at` (world) that would move the whole body by `impulse` (m/s), spread over the bodies within
+/// about `spread` metres of it (the one struck most), none moved faster than `most` m/s by it;
+/// `keep_centre`: the whole is not moved by it (the caller's velocity already holds it: a knock the rules
+/// gave), only turned and bent.
+pub fn Ragdoll.push(mut r: Ragdoll, at: ig.math.Vec3, impulse: ig.math.Vec3, spread: f32, most: f32, keep_centre: bool) {
+    if impulse.length() < 1e-5 { return }
+    let wide = spread.max(0.05)
+    let share: f32 = 0.0
+    for b in r.bodies { share += b.mass * b.nearness(at, wide) }
+    if share < 1e-9 { return }
+    let whole = impulse.scale(r.mass)
+    let added = ig.math.Vec3.ZERO
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        let shove = no_faster(whole.scale(b.mass * b.nearness(at, wide) / share).scale(b.inv_mass), most)
+        let turned = b.inv_inertia(b.nearest(at).cross(shove.scale(b.mass)))
+        r.bodies[i].velocity = b.velocity.add(shove)
+        r.bodies[i].spin = b.spin.add(no_faster(turned, r.solver.max_spin))
+        added = added.add(shove.scale(b.mass))
+    }
+    if keep_centre {
+        let back = added.scale(1.0 / r.mass)
+        for i in 0..r.bodies.len() { r.bodies[i].velocity = r.bodies[i].velocity.sub(back) }
+    }
+    r.wake()
+}
+
+/// How far its capsule is from `p` (world).
+@inline fn Lump.gap(b: Lump, p: ig.math.Vec3) -> f32 { b.at.add(b.nearest(p)).sub(p).length() }
+
+/// How much of a blow at `p`, spread over `spread` metres, is its.
+priv fn Lump.nearness(b: Lump, p: ig.math.Vec3, spread: f32) -> f32 {
+    let d = b.gap(p)
+    ig.math.exp(-d * d / (2.0 * spread * spread))
+}
+
+/// `dt` seconds on, among `walls` (at most [[MOST_WALLS]], the rest passed through) and over `ground` (the
+/// height of the highest surface at `(x, z)` no higher than a height, if any; world). Asleep, nothing
+/// (unless its tie wakes it).
+pub fn Ragdoll.step(mut r: Ragdoll, dt: f32, around: Around, walls: [Wall], ground: (f32, f32, f32) -> Option<f32>) {
+    let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 }
+    // Carried on by its tie this step it does not lie still.
+    let is_carried = match around.tie { .Some(tie) => r.pull_in(tie, dt), .None => false }
+    if r.is_asleep || dt <= 0.0 { return }
+    let walls = walls[0..std.num.min(walls.len(), MOST_WALLS)]
+    r.look_around(dt, walls, ground)
+    let h = r.rates.step
+    r.owed += dt
+    for _ in 0..r.solver.max_substeps {
+        if r.owed < h { break }
+        let gravity = around.gravity
+        if r.follow is .Some(spec) {
+            r.into += h
+            r.muscles(h, spec)
+            gravity *= 1.0 - r.held_up()
+        }
+        r.substep(h, gravity, walls)
+        r.owed -= h
+    }
+    r.owed = r.owed.min(h)
+    r.age += dt
+    // Something went wrong (it never should): it stops where it last was whole.
+    if r.bodies.any({ b => !(b.at.x.is_finite() && b.at.y.is_finite() && b.at.z.is_finite()) }) {
+        for i in 0..r.bodies.len() {
+            r.bodies[i].at = r.bodies[i].was_at
+            r.bodies[i].turn = r.bodies[i].was_turn
+        }
+        r.lie_still()
+        return
+    }
+    // Still: its bodies' speeds and spins, weighted by what each weighs, low.
+    let moving: f32 = 0.0
+    let turning: f32 = 0.0
+    for b in r.bodies {
+        moving += b.mass * b.velocity.dot(b.velocity)
+        turning += b.mass * b.spin.dot(b.spin)
+    }
+    let is_still = (moving / r.mass).sqrt() < r.sleep.speed && (turning / r.mass).sqrt() < r.sleep.spin && !is_carried
+    r.still = if is_still && r.follow is .None { r.still + dt } else { 0.0 }
+    if r.still >= r.sleep.seconds && r.age >= r.sleep.after { r.lie_still() }
+}
+
+/// Stopped where it is, asleep.
+priv fn Ragdoll.lie_still(mut r: Ragdoll) {
+    r.is_asleep = true
+    for i in 0..r.bodies.len() {
+        r.bodies[i].velocity = ig.math.Vec3.ZERO
+        r.bodies[i].spin = ig.math.Vec3.ZERO
+    }
+}
+
+/// Carried back towards its tie where it is past its slack; whether it moved far enough not to lie still.
+priv fn Ragdoll.pull_in(mut r: Ragdoll, tie: Tie, dt: f32) -> bool {
+    let off = r.centre().sub(tie.at).horizontal()
+    let excess = off.length() - tie.slack
+    // Asleep and near enough: let it lie.
+    if !(excess > 0.0) || r.is_asleep && excess < 0.05 { return false }
+    r.is_asleep = false
+    let k = 1.0 - ig.math.exp(-dt / tie.time.max(1e-3))
+    let shift = off.scale(-excess * k / off.length())
+    for i in 0..r.bodies.len() {
+        r.bodies[i].at = r.bodies[i].at.add(shift)
+        r.bodies[i].was_at = r.bodies[i].was_at.add(shift)
+    }
+    shift.length() > 2e-4
+}
+
+/// The ground under each end, and the walls each body could come to, once a frame.
+priv fn Ragdoll.look_around(mut r: Ragdoll, dt: f32, walls: [Wall], ground: (f32, f32, f32) -> Option<f32>) {
+    let is_following = r.follow is .Some(_)
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        let reach = b.radius + 0.1 + 2.0 * dt * b.velocity.length()
+        b.walls = 0
+        for k in 0..walls.len() {
+            let is_near = walls[k].out(b.at.add(b.end(0)), reach) is .Some(_) || walls[k].out(b.at.add(b.end(1)), reach) is .Some(_)
+            if is_near { b.walls |= 1u32 << k.to_u32() }
+        }
+        for k in 0u64..2 {
+            let p = b.at.add(b.end(k))
+            let floor = ground(p.x, p.z, p.y + b.radius + LOOK_ABOVE)
+            if is_following && floor is .Some(f) {
+                // Its pose may stand it lower than its capsules are thick.
+                floor = .Some(f.min(b.aim.at.y + b.aim.turn.rotate(b.ends[k]).y - b.radius))
+            }
+            b.floor[k] = floor
+        }
+        r.bodies[i] = b
+    }
+}
+
+/// Its length's direction as it is turned now.
+@inline priv fn Lump.point(mut b: Lump) { b.way = b.turn.rotate(b.axis) }
+
+/// Moved on by its own speeds for a substep, `fall` added to them by gravity.
+@inline
+priv fn Lump.coast(mut b: Lump, rates: Rates, fall: ig.math.Vec3) {
+    b.was_at = b.at
+    b.was_turn = b.turn
+    b.velocity = b.velocity.add(fall).scale(rates.drag)
+    b.spin = b.spin.scale(rates.spin_drag)
+    b.at = b.at.add(b.velocity.scale(rates.step))
+    b.turn = nudged(b.turn, b.spin.scale(rates.step))
+    b.point()
+    b.is_touching = false
+}
+
+/// Its speeds, of how it moved in the substep (`per` a second).
+@inline
+priv fn Lump.reckon_speeds(mut b: Lump, per: f32) {
+    b.velocity = b.at.sub(b.was_at).scale(per)
+    b.spin = turned_since(b.was_turn, b.turn, 2.0 * per)
+}
+
+/// Its spin slowed by `rolling` where it touches, and neither of its speeds more than it may be.
+@inline
+priv fn Lump.slow(mut b: Lump, rolling: f32, most: SolverSpec) {
+    if b.is_touching { b.spin = b.spin.scale(rolling) }
+    b.velocity = no_faster(b.velocity, most.max_speed)
+    b.spin = no_faster(b.spin, most.max_spin)
+}
+
+/// One substep of `h` seconds under `gravity`.
+priv fn Ragdoll.substep(mut r: Ragdoll, h: f32, gravity: f32, walls: [Wall]) {
+    let fall = v3(0.0, -gravity * h, 0.0)
+    for i in 0..r.bodies.len() { r.bodies[i].coast(r.rates, fall) }
+    let power: f32 = 0.0
+    if r.age < r.power.seconds && r.follow is .None {
+        let left = 1.0 - r.age / r.power.seconds.max(1e-4)
+        power = 1.0 - ig.math.exp(-r.power.rate * h * left * left)
+    }
+    let passes = std.num.max(r.solver.iterations, 1)
+    let friction = r.ground.friction
+    let ease = EASING_OUT * h / passes.to_f32()
+    let count = r.joints.len()
+    for _ in 0..passes {
+        // The ground first, limits and pulls next, the joints closed last (down the tree and back up it), so
+        // each pass ends with the body whole.
+        for i in 0..r.bodies.len() {
+            r.bodies[i].touch(friction)
+            if r.bodies[i].walls != 0 { r.bodies[i].lean(walls, friction, ease) }
+        }
+        for j in 0..count {
+            r.joints[j].hold(mut r.bodies)
+            if power > 0.0 { r.joints[j].pull(mut r.bodies, r.joints[j].posed, power) }
+            if r.joints[j].stiff > 0.0 { r.joints[j].pull(mut r.bodies, ig.model.Quat.IDENTITY, r.joints[j].stiff) }
+        }
+        for j in 0..count { r.joints[j].meet(mut r.bodies) }
+        for j in 0..count { r.joints[count - 1 - j].meet(mut r.bodies) }
+    }
+    // The pose is built from the bodies' turns alone, so a joint left a little open does not show and one past
+    // its limit does: the limits have the last word (each body's inertia reckoned as it is now).
+    for i in 0..r.bodies.len() { r.bodies[i].point() }
+    for j in 0..count { r.joints[j].hold(mut r.bodies) }
+    let per = 1.0 / h
+    for i in 0..r.bodies.len() { r.bodies[i].reckon_speeds(per) }
+    let is_following = r.follow is .Some(_)
+    for j in 0..count { r.joints[j].damp(mut r.bodies, r.rates.damping, is_following) }
+    for i in 0..r.bodies.len() { r.bodies[i].slow(r.rates.rolling, r.solver) }
+}
+
+/// Its ends kept out of the ground, each sliding over it only as far as how hard it pressed (`friction`)
+/// allows.
+@inline
+priv fn Lump.touch(mut b: Lump, friction: f32) {
+    for k in 0u64..2 {
+        let .Some(floor) = b.floor[k] else { continue }
+        let r = b.end(k)
+        let depth = floor + b.radius - b.at.add(r).y
+        if depth <= 0.0 { continue }
+        b.is_touching = true
+        b.shove(r, v3(0.0, depth / b.give(r, ig.math.Vec3.UP), 0.0))
+        b.rub(k, .None, friction * depth)
+    }
+}
+
+/// The slide of its end `k` this substep over what it touches (a wall's normal `out`; none: the ground),
+/// undone as far as `most`.
+@inline
+priv fn Lump.rub(mut b: Lump, k: u64, out: Option<ig.math.Vec3>, most: f32) {
+    let r = b.end(k)
+    let moved = b.end_moved(k, r)
+    let slide = match out { .Some(n) => moved.sub(n.scale(moved.dot(n))), .None => moved.horizontal() }
+    let length = slide.length()
+    if length <= 1e-7 { return }
+    let t = slide.scale(1.0 / length)
+    b.shove(r, t.scale(-(length.min(most) / b.give(r, t))))
+}
+
+/// Its ends kept out of the walls near it, each sliding along them only as far as `friction` allows; what
+/// was in one as the substep began eases out by `ease` metres, adding no speed.
+priv fn Lump.lean(mut b: Lump, walls: [Wall], friction: f32, ease: f32) {
+    for w in 0..walls.len() {
+        if b.walls >> w.to_u32() & 1 == 0 { continue }
+        for k in 0u64..2 {
+            let r = b.end(k)
+            let .Some((n, depth)) = walls[w].out(b.at.add(r), b.radius) else { continue }
+            let was = b.was_at.add(b.was_turn.rotate(b.ends[k]))
+            let deep = depth - n.dot(was.sub(b.at.add(r)))
+            let push = depth - (if deep > ease { deep - ease } else { 0.0 })
+            if push <= 0.0 { continue }
+            b.is_touching = true
+            let before = b.at
+            b.shove(r, n.scale(push / b.give(r, n)))
+            // Easing out is no motion of its own.
+            if deep > 0.0 { b.was_at = b.was_at.add(b.at.sub(before).scale((deep.min(ease) / push).min(1.0))) }
+            b.rub(k, .Some(n), friction * push)
+        }
+    }
+}
+
+/// How far its child's joint is from where its parent holds it: from where on each (from their centres), and
+/// the way across.
+@inline
+fn RagJoint.gap(j: RagJoint, bodies: [Lump]) -> (ig.math.Vec3, ig.math.Vec3, ig.math.Vec3) {
+    let on = bodies[j.parent].turn.rotate(j.anchor)
+    let from = bodies[j.child].turn.rotate(bodies[j.child].com.neg())
+    (on, from, bodies[j.child].at.add(from).sub(bodies[j.parent].at.add(on)))
+}
+
+/// Its two ends brought together.
+@inline
+priv fn RagJoint.meet(j: RagJoint, mut bodies: [Lump]) {
+    let (on, from, gap) = j.gap(bodies)
+    let length = gap.length()
+    if length < 1e-7 { return }
+    let n = gap.scale(1.0 / length)
+    let push = n.scale(length / (bodies[j.parent].give(on, n) + bodies[j.child].give(from, n)).max(1e-9))
+    bodies[j.parent].shove(on, push)
+    bodies[j.child].shove(from, push.neg())
+}
+
+/// The frame its child bone turns in (world).
+@inline priv fn RagJoint.frame(j: RagJoint, bodies: [Lump]) -> ig.model.Quat { bodies[j.parent].turn.mul(j.between).normalize() }
+
+/// Its child held within its limits.
+@inline
+priv fn RagJoint.hold(j: RagJoint, mut bodies: [Lump]) {
+    let frame = j.frame(bodies)
+    let (p, c) = (j.parent, j.child)
+    match j.limit {
+        .Ball { cone, centre, twist } => {
+            let to = frame.rotate(centre)
+            let way = bodies[c].turn.rotate(j.along)
+            let most = cone + j.past_cone
+            if to.dot(way) <= j.opened && opening(to, way) > most {
+                let angle = opening(to, way)
+                let n = to.cross(way)
+                let axis = if n.length() > 1e-6 { n.normalize_or_zero() } else { square_across(to) }
+                rotate_pair(mut bodies, p, c, axis.scale(-(angle - most)))
+            }
+            // Its twist about its own length, of its turn from its parent's frame.
+            let child = bodies[c].turn
+            let q = frame.conjugate().mul(child)
+            let turn = v3(q.x, q.y, q.z).dot(j.along)
+            if j.turned.holds(q.w.abs(), if q.w < 0.0 { -turn } else { turn }) { return }
+            let a = twist_of(q.normalize(), j.along)
+            let held = a.clamp(twist[0] + j.past[0], twist[1] + j.past[1])
+            if a != held { rotate_pair(mut bodies, p, c, child.rotate(j.along).scale(-(a - held))) }
+        },
+        .Hinge { axis, perp, range } => {
+            let own = j.own ?? HingeAxes { axis, perp }
+            // Turning about its axis only...
+            let to = frame.rotate(axis)
+            let is = bodies[c].turn.rotate(own.axis)
+            let n = is.cross(to)
+            let s = n.length()
+            if s > 1e-6 { rotate_pair(mut bodies, p, c, n.scale(opening(to, is) / s)) }
+            // ...within its range.
+            let frame = j.frame(bodies)
+            let to = frame.rotate(axis)
+            let from = frame.rotate(perp)
+            let bent = squared_to(bodies[c].turn.rotate(own.perp), to, from)
+            if j.turned.holds(from.dot(bent), from.cross(bent).dot(to)) { return }
+            let phi = angle_about(from, bent, to)
+            let held = phi.clamp(range[0] + j.past[0], range[1] + j.past[1])
+            if phi != held { rotate_pair(mut bodies, p, c, to.scale(-(phi - held))) }
+        },
+    }
+}
+
+/// Pulled `share` of the way to turning its child bone by `local` from its parent.
+@inline
+priv fn RagJoint.pull(j: RagJoint, mut bodies: [Lump], local: ig.model.Quat, share: f32) {
+    let want = bodies[j.parent].turn.mul(j.between).mul(local).normalize()
+    let off = want.mul(bodies[j.child].turn.conjugate()).normalize()
+    rotate_pair(mut bodies, j.parent, j.child, off.to_scaled_axis().scale(share))
+}
+
+/// Damped by `k`: its two bodies turning against each other slow to turning together; and, against the
+/// momentum that would carry it through its limit next substep, a hinge turns about its axis only and a ball
+/// at the edge of its cone stops opening it. Following its animation, its pose turns it any way it likes: the
+/// limits hold only what is limp.
+@inline
+priv fn RagJoint.damp(j: RagJoint, mut bodies: [Lump], k: f32, is_following: bool) {
+    let rel = bodies[j.child].spin.sub(bodies[j.parent].spin)
+    let frame = j.frame(bodies)
+    let held = ig.math.Vec3.ZERO
+    match j.limit {
+        .Hinge { axis, .. } => {
+            let a = frame.rotate(axis)
+            held = rel.sub(a.scale(rel.dot(a)))
+        },
+        .Ball { cone, centre, .. } => {
+            let to = frame.rotate(centre)
+            let way = bodies[j.child].turn.rotate(j.along)
+            let n = to.cross(way)
+            let s = n.length()
+            if s > 1e-6 && to.dot(way) <= j.edged && opening(to, way) > (cone + j.past_cone) * CONE_EDGE {
+                let axis = n.scale(1.0 / s)
+                held = axis.scale(rel.dot(axis).max(0.0))
+            }
+        },
+    }
+    let limp = if is_following { 1.0 - bodies[j.child].tone } else { 1.0 }
+    let stopped = held.scale(limp)
+    spin_apart(mut bodies, j.parent, j.child, stopped.add(rel.sub(stopped).scale(k)))
+}
+
+/// Every bone's transform (world): the bodies' own, the rest as they hung as it began.
+fn Ragdoll.place_bones(mut r: Ragdoll) {
+    for b in r.bodies { r.world[b.bone] = b.transform() }
+    let first = r.bodies[0].transform()
+    for i in 0..r.rest.len() {
+        if r.body_of[i] is .Some(_) { continue }
+        r.world[i] = match r.parents[i] {
+            .Some(p) => r.world[p].then(ig.model.Rigid { rotation: r.locals[i], translation: r.rest[i].sub(r.rest[p]) }),
+            .None => first.then(r.carried[i]),
+        }
+    }
+}
+
+@inline
+priv fn fit_pose(mut pose: ig.model.Pose, bones: u64) {
+    pose.rotations.truncate(bones)
+    while pose.rotations.len() < bones { pose.rotations.push(ig.model.Quat.IDENTITY) }
+}
+
+/// Its pose, placed in `frame` (model → world): every bone's rotation and the root's offset.
+pub fn Ragdoll.pose_into(mut r: Ragdoll, frame: ig.model.Rigid, mut pose: ig.model.Pose) {
+    r.place_bones()
+    fit_pose(mut pose, r.rest.len())
+    let inverse = frame.inverse()
+    let is_rooted = false
+    for i in 0..r.rest.len() {
+        pose.rotations[i] = match r.parents[i] {
+            .Some(p) => r.world[p].rotation.conjugate().mul(r.world[i].rotation).normalize(),
+            .None => inverse.rotation.mul(r.world[i].rotation).normalize(),
+        }
+        if r.parents[i] is .None && !is_rooted {
+            is_rooted = true
+            pose.root_offset = inverse.apply(r.world[i].translation).sub(r.rest[i])
+        }
+    }
+}
+
+/// Its centre of mass (world).
+pub fn Ragdoll.centre(r: Ragdoll) -> ig.math.Vec3 {
+    let sum = ig.math.Vec3.ZERO
+    for b in r.bodies { sum = sum.add(b.at.scale(b.mass)) }
+    sum.scale(1.0 / r.mass)
+}
+
+/// Its velocity: its centre of mass's (world, m/s).
+pub fn Ragdoll.velocity(r: Ragdoll) -> ig.math.Vec3 {
+    let sum = ig.math.Vec3.ZERO
+    for b in r.bodies { sum = sum.add(b.velocity.scale(b.mass)) }
+    sum.scale(1.0 / r.mass)
+}
+
+/// Its first body's joint and turn (world): the root of its tree (a beast's hips).
+pub fn Ragdoll.root(r: Ragdoll) -> ig.model.Rigid { r.bodies[0].transform() }
+
+/// Lying still, stopped (or never begun).
+pub fn Ragdoll.is_asleep(r: Ragdoll) -> bool { r.is_asleep }
+
+/// Seconds since it began.
+pub fn Ragdoll.age(r: Ragdoll) -> f32 { r.age }
+
+/// How many bodies it has.
+pub fn Ragdoll.body_count(r: Ragdoll) -> u64 { r.bodies.len() }
+
+/// Wake it (a push or its tie moving it on wakes it by itself).
+pub fn Ragdoll.wake(mut r: Ragdoll) {
+    r.is_asleep = false
+    r.still = 0.0
+}
+
+/// The widest any joint stands open: how far its child's joint is from where its parent holds it (metres).
+/// What the solver keeps near zero.
+pub fn Ragdoll.widest_gap(r: Ragdoll) -> f32 {
+    let widest: f32 = 0.0
+    for j in r.joints { widest = widest.max(j.gap(r.bodies).2.length()) }
+    widest
+}
+
+/// The lowest any body reaches below the ground under it (metres; negative: all above it).
+pub fn Ragdoll.deepest(r: Ragdoll) -> f32 {
+    let deepest = -std.f32.INFINITY
+    for b in r.bodies {
+        for k in 0u64..2 {
+            if b.floor[k] is .Some(floor) { deepest = deepest.max(floor - (b.at.add(b.end(k)).y - b.radius)) }
+        }
+    }
+    deepest
+}
+
+/// How far each joint is past its limits, radians: the worst.
+pub fn Ragdoll.worst_limit(r: Ragdoll) -> f32 {
+    let worst: f32 = 0.0
+    for j in r.joints {
+        let frame = j.frame(r.bodies)
+        let child = r.bodies[j.child].turn
+        let past = match j.limit {
+            .Ball { cone, centre, .. } => opening(frame.rotate(centre), child.rotate(j.along)) - cone,
+            .Hinge { axis, perp, range } => {
+                let to = frame.rotate(axis)
+                let from = frame.rotate(perp)
+                let phi = angle_about(from, squared_to(child.rotate(perp), to, from), to)
+                opening(to, child.rotate(axis)).max(range[0] - phi).max(phi - range[1])
+            },
+        }
+        worst = worst.max(past)
+    }
+    worst
+}
+
+/// The fastest any body moves, m/s.
+pub fn Ragdoll.fastest(r: Ragdoll) -> f32 {
+    let fastest: f32 = 0.0
+    for b in r.bodies { fastest = fastest.max(b.velocity.length()) }
+    fastest
+}

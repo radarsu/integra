@@ -319,6 +319,21 @@ fn length(from: Vec3, corners: &[Corner]) -> f32 {
 }
 
 #[test]
+fn a_beacon_leads_out_of_its_own_goals_tile_and_back_in() {
+    let mesh = Mesh::new(DEFAULT);
+    // A wall right across the goal's tile and a little past it: from behind it, the way is through
+    // the next.
+    let hulls = vec![wall(-1.0, 4.0, 9.0, 4.3, 3.0)];
+    let src = flat(hulls.clone(), 1);
+    let q = mesh.query(&src, WALKER);
+    let (from, goal) = (Vec3::new(4.0, 0.0, 2.0), Vec3::new(4.0, 0.0, 6.0));
+    let led = q.lead(&q.beacon(goal, 30.0, usize::MAX), from, Limits::default());
+    assert!(led.whole && !crosses(from, &led.corners, &hulls), "{led:?}");
+    let searched = q.path(from, goal, Limits::default());
+    assert!(length(from, &led.corners) <= length(from, &searched.corners) * 1.05 + 0.5, "{led:?} {searched:?}");
+}
+
+#[test]
 fn a_beacon_leads_from_anywhere_round_its_walls_as_far_as_a_search_finds() {
     let mesh = Mesh::new(DEFAULT);
     // A comb of walls across several tiles, each open at alternate ends.

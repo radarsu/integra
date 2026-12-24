@@ -1,0 +1,316 @@
+/// A frame's preparation: every part decides what it draws of the frame and sends what that takes, in the order each
+/// needs of the others: the light first (where it falls decides what is looked up), then what is lit off the ground,
+/// what every view sees of the solid things, and last what of the shadow maps that leaves to be drawn.
+namespace ig.render
+
+/// What the passes are told of a frame besides what each part decided of its own.
+@derive(Copy)
+priv struct FramePlan {
+    /// This encoding draws the shadow maps and skins the models: not a still's later samples, which reuse the first's.
+    maps: bool = true
+    skins: bool = true
+    /// The half-resolution normals and depth have a reader; their depth has one more, in the next frame.
+    prepass: bool = false
+    collides: bool = false
+    /// Ambient occlusion or contact shadows.
+    occludes: bool = false
+    focus: bool = false
+    bloom: bool = false
+    outlines: bool = false
+    /// Nothing dims the air ([[SceneUniform.clear_surface]]).
+    clear_surface: bool = false
+    /// The scene is cleared to this and has no sky.
+    background: Option<ig.gpu.Color> = .None
+    /// The composite has something to lay over the picture.
+    laid_over: bool = false
+    /// The scene's pass draws into the output itself: no composite.
+    direct: bool = false
+    /// The scene is resolved into the history ([[Temporal]]).
+    resolves: bool = false
+    /// The picture is the one drawn last ([[KeptScene]]): only its composite is drawn.
+    kept: bool = false
+    views: ViewList = ViewList {}
+    /// Per cascade, how many metres one texel of its map is.
+    texels: [f32; 4] = [0.0; 4]
+}
+
+/// The views a frame culls for, in order: the camera's, the sun's cascades, the shelter map's, the hero shadows'.
+@derive(Copy)
+struct ViewList { cascades: u64 = 0, sheltered: bool = false }
+
+/// Where in the list the view of uniform slot `slot` is.
+fn ViewList.place(l: ViewList, slot: u64) -> u64 {
+    if slot < SHELTER_SLOT { return slot }
+    1 + l.cascades + if slot < HERO_SLOT || !l.sheltered { 0 } else { 1 } + if slot < HERO_SLOT { 0 } else { slot - HERO_SLOT }
+}
+
+/// Decides everything of `frame` drawn as `how`, at a still's sample `jitter`, and sends what that takes. What the fill
+/// budget did.
+fn Renderer.prepare(mut r: Renderer, frame: Frame, how: Drawing, jitter: ig.math.Vec2) -> FillStats {
+    let _ = r.bind()
+    r.meshes.rebake_some(mut r.core, r.entries)
+
+    let size = r.targets.size
+    let output = r.targets.output
+    let camera = frame.camera
+    let lighting = frame.lighting
+    let set = r.core.settings
+    let resolves = r.targets.temporal && !how.still
+    let lit = LightSeen.of(camera, size, how.still)
+    let shape = camera.shape(size.width.to_f32() / size.height.to_f32())
+    r.seen = Seen.of(
+        camera, size, if resolves { r.light.temporal.jitter(r.targets) } else { jitter }
+        if resolves { std.f32.log2(size.width.to_f32() / output.width.to_f32()) } else { 0.0 }
+    )
+    r.scene = SceneUniform {}
+    r.post = PostUniform {}
+    if r.light.prepare(mut r.core, mut r.profiler, frame, lit, mut r.views, mut r.scene) { r.unbind() }
+    let group = r.bind()
+    r.views[0] = r.seen.view
+
+    r.profiler.mark("prepare post")
+    let plan = FramePlan { resolves, outlines: frame.outlines }
+    let depth_ready = r.targets.prepass.is_some() && r.core.has(.BoxPre)
+    let ao_ready = r.targets.ao.is_some() && r.core.has(.Ssao)
+    let shadows = r.light.shadows.drawn()
+    let sun = xyz(r.scene.sun_dir)
+    let occlusion = ao_ready && set.ambient_occlusion && lighting.ambient_occlusion > 0.0
+    let contact = ao_ready && set.contact_shadows && shadows && r.core.caps.float
+    let scaled = r.targets.scaled.is_some() && !resolves
+    let accumulating = how.still && r.targets.accumulation.is_some()
+    let cut: f32 = if set.msaa && r.core.caps.msaa4 { 0.02 } else { 0.5 }
+    r.scene.wind = vec4(frame.wind.x, frame.wind.y, frame.time, cut)
+    r.scene.clearing = frame.clearing.uniform()
+    r.scene.params.x = on_or_off(occlusion)
+    r.scene.look.y = on_or_off(contact)
+    r.scene.look.z = frame.handover.from
+    r.scene.look.w = frame.handover.to
+    write_grade(r.core, r.targets, frame, mut r.scene, mut r.post)
+    write_picture(mut r.post, frame, how, r.seen, scaled, accumulating, set.sharpen, r.transparent)
+    write_contact(mut r.post, shape, sun, contact, occlusion)
+    plan.occludes = occlusion || contact
+    plan.focus = focus_of(r.core, r.targets, frame.lens).is_some()
+    plan.bloom = blooms(r.core, lighting)
+    plan.laid_over = r.post.has_effects()
+
+    r.profiler.mark("prepare effects")
+    let falls: Option<ig.math.Vec3> = if shadows { .Some(sun) } else { .None }
+    let fill = prepare_effects(
+        mut r.core, mut r.overlays, mut r.light.shadows.receivers, r.targets, frame, lit, falls, mut r.scene
+    )
+    plan.collides = depth_ready && r.overlays.plan.collide
+    plan.clear_surface = r.scene.clear_surface()
+    if !set.flat && !r.transparent { plan.background = plain_sky(lighting.sky, r.scene) }
+    plan.direct = set.flat && !r.transparent && !plan.laid_over && !scaled && !accumulating && size == output
+    // (Sent once, whole: written twice it would never be the last frame's, and no scene kept.)
+    r.views[HALF_SLOT] = r.overlays.half_view(r.targets, r.seen.view)
+    r.uniforms.views.write_all(mut r.core, 0, r.views)
+    r.uniforms.scene.write(mut r.core, 0, r.scene)
+    r.uniforms.post.write(mut r.core, 0, r.post)
+    r.weatherings.send(mut r.core)
+
+    r.light.shadows.receivers.everywhere_from(
+        r.meshes.statics.nearest_impostor(frame.meshes) / (1.0 + corner_reach(shape)).sqrt()
+    )
+    r.light.shadows.settle(
+        how.still || r.overlays.plan.simulated
+            || (r.light.air.plan.volume && r.light.shadows.receivers.reach_edge(2.0))
+    )
+    plan.views = list_views(mut r.culled_for, lit, r.light)
+    for c in 0..plan.views.cascades { plan.texels[c] = r.light.shadows.cascades.of[c].texel }
+    let ground = r.light.ground.group
+    plan.prepass = prepare_solid(mut r.core, mut r.meshes, mut r.profiler, frame, .{
+        views: r.culled_for, view: r.seen.view.view
+        scale: ig.math.vec2(r.seen.projection.x.x, r.seen.projection.y.y)
+        models: .{
+            eye: camera.eye, near: camera.near, tan_half_fov: shape.tan_half_fov, height: size.height.to_f32()
+            resolved: size.height.to_f32() * ig.math.powf(2.0, -r.seen.view.wind.w), time: frame.time
+            cascades: plan.views.cascades, tagging: r.overlays.plan.tags, motion: resolves
+        }
+        needs_depth: depth_ready && (plan.occludes || plan.focus || plan.collides), depth_ready
+        temporal: !how.still, rigid: r.light.shadows.rigid, ground
+    })
+    let shattered: [Shattered] = if frame.vfx is .Some(vfx) { vfx.shattered } else { [] }
+    prepare_shattered(mut r.core, mut r.overlays.shatter, shattered, r.culled_for)
+
+    r.profiler.mark("prepare main bundle")
+    let sky = r.sky_after_meshes(frame, plan, shattered)
+    let first = r.core.switches.depth_first
+    r.meshes.statics.prepare_bundles(mut r.core, plan.clear_surface, first, group, sky)
+    plan.kept = r.keeps(frame, how, resolves)
+    if !plan.kept {
+        r.profiler.mark("prepare shadow plan")
+        let tile = set.shadow_resolution
+        let moving = moving_rects(r.meshes.models, r.overlays.shatter, r.light.shadows.cascades, tile)
+        plan_shadows(
+            mut r.core, mut r.light.shadows, r.light.locals.heroes, r.meshes, r.overlays.shatter, plan.views, moving
+            how.still
+        )
+    }
+    r.profiler.mark("prepare motion")
+    if resolves && r.meshes.models.skins(r.core) && !r.meshes.models.drawn.is_empty() {
+        note_moved(mut r.light.temporal.moved, r.meshes.models, frame.models)
+    } else {
+        r.light.temporal.moved.forget()
+    }
+    r.light.temporal.prepare(mut r.core, r.targets, .{
+        view_proj: lit.view_proj, eye: camera.eye, forward: shape.forward, settings: set, switches: r.core.switches
+    }, .{
+        jitter: r.seen.jitter, jittered: r.seen.view.view_proj, depth: ig.math.vec2(r.seen.view.wind.y, r.seen.view.wind.z)
+    }, how.still)
+    let seas = r.meshes.statics.draws_shading(.Water) || r.meshes.statics.draws_shading(.Fall)
+    r.light.water.prepare(mut r.core, lighting.water, seas)
+    r.light.lens.prepare(mut r.core, .{
+        auto: set.auto_exposure && frame.lens.exposure.auto, exposure: frame.lens.exposure, grade: r.post.a.x
+        saturation: r.post.grade.y, time: if how.still { .None } else { .Some(frame.time) }
+    })
+    r.plan = plan
+    fill
+}
+
+/// Tangents squared: how far off the middle of the picture its corners are.
+@inline
+priv fn corner_reach(shape: CameraShape) -> f32 {
+    shape.tan_half_fov * shape.tan_half_fov * (1.0 + shape.aspect * shape.aspect)
+}
+
+/// The effects' part ([[Overlays.prepare]]). Each soft sprite the picture shows is lit at its centre, or halfway to it
+/// from its corners: there the sun's shadows are looked up.
+priv fn prepare_effects(
+    mut core: Core, mut overlays: Overlays, mut receivers: Receivers, targets: Targets, frame: Frame, lit: LightSeen
+    sun: Option<ig.math.Vec3>, mut scene: SceneUniform,
+) -> FillStats {
+    let frustum = lit.frustum
+    let view = lit.camera.view(lit.size.width.to_f32() / lit.size.height.to_f32())
+    overlays.prepare(mut core, targets, frame, frame.guide_tags, view, lit.view_proj, { center, radius =>
+        let seen = frustum.sees(center, radius)
+        if seen && !frustum.sees(center, -radius) { receivers.light(center, radius) }
+        seen
+    }, sun, mut scene)
+}
+
+/// Every view of the frame, into `views`.
+priv fn list_views(mut views: Vec<MeshView>, lit: LightSeen, light: Light) -> ViewList {
+    views.clear()
+    views.push(MeshView.new(lit.frustum.planes))
+    let cascades = light.shadows.cascades.count
+    // (Each a caster prism: so far scenery is not drawn into near shadow maps.)
+    for c in 0..cascades { views.push(MeshView.new(light.shadows.receivers.planes(c))) }
+    if light.shelter.view is .Some(shelter) { views.push(MeshView.new(shelter.planes())) }
+    for hero in light.locals.heroes {
+        views.push(MeshView.local(frustum_planes(hero.view_proj), extended(hero.position, hero.reach)))
+    }
+    ViewList { cascades, sheltered: light.shelter.view.is_some() }
+}
+
+priv fn prepare_solid(
+    mut core: Core, mut meshes: Meshes, mut profiler: Profiler, frame: Frame, sight: MeshSight,
+) -> bool requires sight.views.len() > 0 { meshes.prepare(mut core, mut profiler, frame, sight) }
+
+/// Shattered objects, culled for the same views by where their pieces can be.
+priv fn prepare_shattered(mut core: Core, mut shatter: Shatters, items: [Shattered], views: [MeshView]) {
+    shatter.prepare(mut core, items, views.len(), { v, center, radius =>
+        views[v].sees_carrying(extended(center, radius), 0.0)
+    })
+}
+
+/// The sky, where the bundle of the camera's meshes can draw it after them: nothing else would come between, and it is
+/// the same from frame to frame.
+priv fn Renderer.sky_after_meshes(
+    mut r: Renderer, frame: Frame, plan: FramePlan, shattered: [Shattered],
+) -> Option<ig.gpu.RenderPipeline> {
+    let alone = frame.boxes.is_empty() && frame.box_sets.is_empty() && frame.spheres.is_empty()
+        && frame.models.is_empty() && frame.blades.fields.is_empty() && shattered.is_empty()
+    if !alone || r.transparent || plan.background.is_some() || r.light.clouds.work.is_some() { return .None }
+    r.core.pipe(if r.scene.clouds.x <= 0.0 { .SkyClear } else { .Sky })
+}
+
+/// Per cascade, what of its map is reached by what moves in it: the models and the shattered objects it draws.
+priv fn moving_rects(
+    models: Models, shatter: Shatters, cascades: Cascades, tile: u32,
+) -> [Option<TexelRect>; 4] {
+    let moving: [Option<TexelRect>; 4] = [.None, .None, .None, .None]
+    for c in 0..cascades.count {
+        let cascade = cascades.of[c]
+        let reached: Option<TexelRect> = .None
+        for slot in models.casting[c] {
+            let sphere = models.drawn[slot.to_u64()].sphere
+            reached = joined_rects(reached, cascade.texels(xyz(sphere), sphere.w, tile))
+        }
+        shatter.spheres_in(CASCADE_SLOT + c, { sphere =>
+            reached = joined_rects(reached, cascade.texels(xyz(sphere), sphere.w, tile))
+        })
+        moving[c] = reached
+    }
+    moving
+}
+
+/// What of the shadow maps is drawn anew. A lamp's tile is while a shattered object flies through it: the cascades are
+/// told where ([[moving_rects]]).
+priv fn plan_shadows(
+    mut core: Core, mut shadows: SunShadows, heroes: [HeroShadow], meshes: Meshes, shatter: Shatters, views: ViewList
+    moving: [Option<TexelRect>; 4], still: bool,
+) {
+    shadows.plan(mut core, moving, heroes, still, { core, slot, key =>
+        let view = views.place(slot)
+        meshes.caster_key(mut core, view, mut key) || (slot >= HERO_SLOT && shatter.draw_count(view) > 0)
+    })
+}
+
+/// Names the frame's skinned models, for the motion of those that were there a frame ago. What dissolves is not drawn
+/// where all its vertices are, so its motion is not either.
+priv fn note_moved(mut moved: MovedModels, models: Models, instances: [ModelInstance]) {
+    moved.begin()
+    for slot in 0..models.drawn.len() {
+        let d = models.drawn[slot]
+        let i = instances[d.index.to_u64()]
+        moved.skinned(.{ model: d.model.to_u64(), nth: d.nth }, slot.to_u32(), .{
+            place: d.place, count: models.models[d.model.to_u64()].vertex_count, at: xyz(i.transform.w)
+        }, d.seen && i.dissolve <= 0.0)
+    }
+}
+
+/// The scene's picture as it was drawn last, and what it was drawn from: exactly what a scene of retained things
+/// depends on, the time included (it is in the blocks). Whatever a frame hands over anew is not known to be the same.
+@derive(std.Default)
+priv struct KeptScene {
+    there: bool = false
+    revisions: [u64; 7] = [0; 7]
+    meshes: Vec<MeshInstancesId> = []
+    box_sets: Vec<BoxSetId> = []
+    /// What the composite read.
+    composite: Option<ig.gpu.BindGroup> = .None
+}
+
+/// Whether the picture of the last frame is this one's too (then only the composite and the interface are drawn);
+/// remembers this one. Not on the Flat path (what went straight to the output is gone) nor under temporal
+/// anti-aliasing (every frame's samples are its own), nor while there is more to draw of the same scene: clouds carried
+/// over from other views until every pixel of them was marched for this one, the map's ground until all of it in reach is
+/// baked.
+fn Renderer.keeps(mut r: Renderer, frame: Frame, how: Drawing, resolves: bool) -> bool {
+    let k = std.mem.take(mut r.kept)
+    let was = k.there
+    let revisions = [
+        r.uniforms.views.revision, r.uniforms.scene.revision, r.uniforms.post.revision, r.meshes.statics.revision
+        r.weatherings.buffer.revision, r.overlays.decals.block.revision, r.meshes.shapes.sets.revision
+    ]
+    let effects = frame.effects is .Some(e) && (!e.particles.is_empty() || !e.patches.is_empty() || e.burns.is_some())
+    let vfx = frame.vfx is .Some(v) && !v.is_empty()
+    let retained = !effects && !vfx && frame.boxes.is_empty() && frame.spheres.is_empty() && frame.models.is_empty()
+        && frame.blades.fields.is_empty() && frame.particles.is_empty() && frame.guides.indices.is_empty()
+        && !frame.meshes.any({ batch => batch is .Transient { .. } })
+    k.there = how.keeps && retained && !resolves && !r.core.settings.flat
+    let same = was && k.there && r.light.clouds.settled() && r.light.ground.settled() && k.revisions == revisions
+        && k.box_sets[..] == frame.box_sets && k.meshes.len() == frame.meshes.len()
+    if same {
+        for i in 0..k.meshes.len() { if frame.meshes[i] != .Retained(k.meshes[i]) { same = false } }
+    }
+    if k.there && !same {
+        k.revisions = revisions
+        refill(mut k.box_sets, frame.box_sets)
+        k.meshes.clear()
+        for batch in frame.meshes { if batch is .Retained(id) { k.meshes.push(id) } }
+    }
+    r.kept = k
+    same
+}

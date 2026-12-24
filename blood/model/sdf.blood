@@ -1,0 +1,296 @@
+/// The signed distance field a recipe's parts describe: negative inside, positive outside, in
+/// metres. Besides the distance, the field answers the two questions baking asks of every surface
+/// point: which material is it, and which bones move it.
+///
+/// Parts apply in recipe order (`Add` unions, `Subtract` carves, `Intersect` trims, `Paint`
+/// recolours). A surface point's material is that of the `Add` part whose own surface is nearest
+/// (later parts win ties), unless a later cut or paint claims it. Each part has a bounding sphere; a
+/// point outside it (plus the part's blend) cannot be affected by it, which is what keeps evaluation
+/// cheap: [[Field.with_candidates]] evaluates only the parts that can matter in a region.
+namespace ig.model
+
+/// "Very far": larger than any model, small enough to stay finite through arithmetic.
+pub const FAR: f32 = 1.0e6
+
+/// A part ready to evaluate: shape, bounds and how far its influence reaches.
+@derive(Eq)
+pub struct Prim {
+    pub part: Part
+    /// Bounding-sphere centre (and rotation pivot) and radius, shell included.
+    pub centre: ig.math.Vec3
+    pub radius: f32
+    /// Distance beyond the shape within which this part can still change the field.
+    pub reach: f32
+    /// How much a `clip` rounds the edge it cuts (a hard crease aliases on the grid).
+    clip_round: f32
+    /// Fold layers (of the part and its material) displacing an `Add` part's surface, along `frame`.
+    folds: Vec<Folds>
+    frame: Frame
+    /// Left out of this field (another layer's: [[Field.only]]).
+    pub off: bool = false
+}
+
+/// What the field says about one point.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub distance: f32
+    /// `None` far from any part.
+    pub material: Option<u8> = .None
+    /// The part that decided the material.
+    pub dominant: Option<u64> = .None
+}
+
+pub struct Field {
+    pub prims: Vec<Prim>
+    /// Margin added to every part's reach so values near the surface stay exact.
+    pub margin: f32
+    /// The body that `skin` parts are worn on.
+    body: Option<SkinField>
+}
+
+/// What a field is built of: a resolved recipe's parts, and what they refer to.
+pub struct Solid {
+    pub parts: Vec<Part>
+    pub materials: Vec<Material>
+    pub skeleton: Skeleton
+    /// Metres between the grid points the field is meshed on.
+    pub resolution: f32
+    /// Detail layers are baked, so folds displace the surface.
+    pub detailed: bool
+}
+
+/// The field of `solid`'s parts. `body` is the imported meshes' surface, which `skin` parts are worn
+/// on; empty where no part is.
+pub fn Field.new(solid: Solid, body: Surface) -> Field {
+    let margin = solid.resolution * 2.5
+    let prims: Vec<Prim> = []
+    for part in solid.parts {
+        let (centre, bound) = part.shape.bounding_sphere()
+        let folds: Vec<Folds> = []
+        if part.op == .Add && solid.detailed {
+            if part.material is .Some(m) { push_folds(solid.materials[m.to_u64()].detail, mut folds) }
+            push_folds(part.detail, mut folds)
+        }
+        let bulge: f32 = 0.0
+        for f in folds { bulge += f.depth.abs() }
+        prims.push(Prim {
+            part: part.clone(),
+            centre,
+            radius: bound + (part.shell ?? 0.0) + bulge,
+            reach: part.blend + margin,
+            clip_round: solid.resolution * 1.5,
+            frame: Frame.of(part, solid.skeleton),
+            folds,
+        })
+    }
+    let worn = worn_region(prims, body, solid.resolution)
+    Field { prims, margin, body: worn }
+}
+
+priv fn push_folds(layers: [Layer], mut out: Vec<Folds>) {
+    for layer in layers {
+        if layer is .Folds(f) { out.push(f) }
+    }
+}
+
+/// The box of nothing: the start of a union.
+priv const NOWHERE: ig.math.Aabb = ig.math.Aabb {
+    min: ig.math.Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY },
+    max: ig.math.Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY },
+}
+
+/// Where a part can add material.
+priv fn Prim.bounds(p: Prim) -> ig.math.Aabb {
+    ig.math.Aabb.from_center(p.centre, ig.math.Vec3.splat(p.radius + p.part.blend))
+}
+
+/// One field of the body for every part worn on it, over the region they cover.
+priv fn worn_region(prims: [Prim], body: Surface, resolution: f32) -> Option<SkinField> {
+    let covered = NOWHERE
+    for prim in prims {
+        if prim.part.skin is .Some(_) { covered = covered.union(prim.bounds()) }
+    }
+    if covered.min.x > covered.max.x { return .None }
+    // Only where there is body to wear things on.
+    let cell = resolution.min(0.01)
+    let band = MAX_OFFSET + cell * 2.0
+    let on = NOWHERE
+    for p in body.positions { on = on.union(ig.math.Aabb { min: p, max: p }) }
+    let rim = ig.math.Vec3.splat(band)
+    .Some(SkinField.new(body, covered.min.max(on.min.sub(rim)), covered.max.min(on.max.add(rim)), cell, band))
+}
+
+/// The field of the parts `keep` keeps: the others stay in `prims` (a part is the same index in
+/// every layer of a field), left out of everything it answers.
+pub fn Field.only(f: Field, keep: (Prim) -> bool) -> Field {
+    let prims = f.prims.clone()
+    for prim in mut prims { prim.off = prim.off || !keep(prim) }
+    Field { prims, margin: f.margin, body: f.body.clone() }
+}
+
+/// The bounds of everything that adds material.
+pub fn Field.bounds(f: Field) -> Option<ig.math.Aabb> {
+    let box = NOWHERE
+    for prim in f.prims {
+        if prim.part.op == .Add && !prim.off { box = box.union(prim.bounds()) }
+    }
+    if box.min.x > box.max.x { .None } else { .Some(box) }
+}
+
+/// Whether any part adds material (there is an SDF surface at all).
+pub fn Field.has_surface(f: Field) -> bool { f.bounds() is .Some(_) }
+
+/// Indices of the parts that can affect any point within `radius` of `centre`.
+pub fn Field.candidates(f: Field, centre: ig.math.Vec3, radius: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..f.prims.len() {
+        if !f.prims[i].off && centre.distance(f.prims[i].centre) <= f.prims[i].radius + f.prims[i].reach + radius { out.push(i) }
+    }
+    out
+}
+
+/// What is at `p`, of all the parts.
+pub fn Field.sample(f: Field, p: ig.math.Vec3) -> Sample {
+    let walk = Walk {}
+    for i in 0..f.prims.len() { walk.visit(f, p, i) }
+    walk.sample
+}
+
+/// [[Field.sample]] restricted to `candidates` ([[Field.candidates]] of a region holding `p`).
+pub fn Field.with_candidates(f: Field, p: ig.math.Vec3, candidates: [u64]) -> Sample {
+    let walk = Walk {}
+    for i in candidates { walk.visit(f, p, i) }
+    walk.sample
+}
+
+@inline pub fn Field.distance(f: Field, p: ig.math.Vec3) -> f32 { f.sample(p).distance }
+
+/// The parts met so far on the way to a [[Sample]].
+priv struct Walk {
+    sample: Sample = Sample { distance: FAR }
+    /// How near the nearest `Add` part's own surface is. The material belongs to that part, not to
+    /// whichever beats the blended field: blends bulge the surface outwards, and a thin layer laid
+    /// over a blended region (a mask over a jaw) must still own the colour where it is outermost.
+    nearest: f32 = FAR
+}
+
+@inline
+priv fn Walk.visit(mut w: Walk, f: Field, p: ig.math.Vec3, i: u64) {
+    if f.prims[i].off || p.distance(f.prims[i].centre) > f.prims[i].radius + f.prims[i].reach { return }
+    let d = f.eval(i, p)
+    let blend = f.prims[i].part.blend
+    let material = f.prims[i].part.material
+    match f.prims[i].part.op {
+        .Add => {
+            if d <= w.nearest {
+                w.claim(material, i)
+                w.nearest = d
+            }
+            w.sample.distance = smin(w.sample.distance, d, blend)
+        }
+        .Subtract => {
+            if -d > w.sample.distance && material is .Some(_) { w.claim(material, i) }
+            w.sample.distance = smax(w.sample.distance, -d, blend)
+        }
+        .Intersect => w.sample.distance = smax(w.sample.distance, d, blend),
+        .Paint => if d < 0.0 { w.claim(material, i) },
+    }
+}
+
+@inline
+priv fn Walk.claim(mut w: Walk, material: Option<u8>, i: u64) {
+    if material is .Some(_) { w.sample.material = material }
+    w.sample.dominant = .Some(i)
+}
+
+/// The material the `Paint` parts give `p`, and the part, if any covers it (the last one).
+pub fn Field.paint(f: Field, p: ig.math.Vec3) -> Option<(u8, u64)> {
+    let out: Option<(u8, u64)> = .None
+    for i in 0..f.prims.len() {
+        let material = f.prims[i].part.material
+        if f.prims[i].part.op == .Paint && !f.prims[i].off && material is .Some(m)
+            && p.distance(f.prims[i].centre) <= f.prims[i].radius && f.eval(i, p) < 0.0 {
+            out = .Some((m, i))
+        }
+    }
+    out
+}
+
+/// The (unnormalised) gradient, by central differences `h` apart.
+pub fn Field.gradient(f: Field, p: ig.math.Vec3, h: f32) -> ig.math.Vec3 {
+    let out = ig.math.Vec3.ZERO
+    for axis in 0u64..3 {
+        let step = ig.math.Vec3.ZERO.with_axis(axis, h)
+        out = out.with_axis(axis, f.distance(p.add(step)) - f.distance(p.sub(step)))
+    }
+    out.over(2.0 * h)
+}
+
+/// Up to four bones moving the surface at `p`, heaviest first, weights summing to 1.
+///
+/// Every `Add` part near `p` pulls `p` towards its bone, the more the closer its own surface is to
+/// the nearest one: within its blend distance it shares, beyond it nothing. So two capsules smoothly
+/// blended at an elbow share the vertices of the blend, which is exactly where the skin should bend,
+/// and a hard-unioned buckle follows only its own bone.
+pub fn Field.weights(f: Field, p: ig.math.Vec3) -> Vec<Influence> {
+    let near: Vec<(u64, f32)> = []
+    let nearest = std.f32.INFINITY
+    for i in 0..f.prims.len() {
+        if f.prims[i].part.op != .Add || f.prims[i].off
+            || p.distance(f.prims[i].centre) > f.prims[i].radius + f.prims[i].reach {
+            continue
+        }
+        let d = f.eval(i, p)
+        near.push((i, d))
+        nearest = nearest.min(d)
+    }
+    if near.is_empty() { return [Influence { bone: 0, weight: 1.0 }] }
+    let out: Vec<Influence> = []
+    for (i, d) in near {
+        let bone = f.prims[i].part.bone
+        let width = f.prims[i].part.blend.max(f.margin * 0.2)
+        let t = (1.0 - (d - nearest) / width).clamp(0.0, 1.0)
+        let weight = t * t * (3.0 - 2.0 * t)
+        if !(weight <= 0.0) { strengthen(mut out, bone, weight) }
+    }
+    out.sort_by { a, b => b.weight.cmp(a.weight).then(a.bone.cmp(b.bone)) }
+    out.truncate(4)
+    let total: f32 = 0.0
+    for o in out { total += o.weight }
+    for o in mut out { o.weight = o.weight / total }
+    out
+}
+
+/// `bone` moves the point at least by `weight`.
+priv fn strengthen(mut out: Vec<Influence>, bone: u64, weight: f32) {
+    for o in mut out {
+        if o.bone == bone {
+            o.weight = o.weight.max(weight)
+            return
+        }
+    }
+    out.push(Influence { bone, weight })
+}
+
+/// How far `p` is outside part `i` alone.
+pub fn Field.eval(f: Field, i: u64, p: ig.math.Vec3) -> f32 {
+    let centre = f.prims[i].centre
+    let rotation = f.prims[i].part.rotation
+    let q = if rotation == Quat.IDENTITY { p } else { rotation.conjugate().rotate(p.sub(centre)).add(centre) }
+    let d = f.prims[i].part.shape.distance(q)
+    // Worn on the body: its surface pushed out, inside the shape; the cut edges are hems rounded
+    // over about the layer's thickness.
+    if f.prims[i].part.skin is .Some(offset) && f.body is .Some(body) {
+        d = smax(body.distance(p) - offset, d, (offset * 0.8).max(f.prims[i].clip_round * 0.5))
+    }
+    if f.prims[i].part.shell is .Some(t) { d = d.abs() - t }
+    if !f.prims[i].folds.is_empty() {
+        let raised: f32 = 0.0
+        for folds in f.prims[i].folds { raised += folds.height(f.prims[i].frame, p) }
+        d -= raised
+    }
+    if f.prims[i].part.clip is .Some(clip) {
+        d = smax(d, Shape.Box { c: clip.c, half: clip.half, round: 0.0 }.distance(p), f.prims[i].clip_round)
+    }
+    d
+}

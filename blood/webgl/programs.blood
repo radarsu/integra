@@ -1,0 +1,491 @@
+/// Shaders, the GLSL written of them, the programs linked of that, and pipelines.
+///
+/// Everything that comes out the same is made once: a WGSL text is read once however many modules have it,
+/// an entry point is translated once for a set of constants, a GLSL text is compiled once, and two
+/// pipelines that differ only in what a program does not see share one. Each lives while something uses it.
+///
+/// Where the browser compiles beside the frame (`KHR_parallel_shader_compile`) nothing here waits for it:
+/// a program is asked how it went once the browser says it is done, or when it is first drawn with.
+namespace ig.webgl
+
+/// A WGSL text, and what has been translated of it so far.
+priv struct Source {
+    hash: u64
+    check: u64
+    /// None if the text was refused.
+    tree: Option<ig.webgl.shader.Module>
+    stages: Vec<Translation>
+}
+
+/// An entry point of a module with one set of constants, in GLSL.
+priv struct Translation {
+    stage: ig.webgl.shader.Stage
+    name: str
+    settings: Vec<ig.webgl.shader.Setting>
+    code: u32
+}
+
+/// A GLSL text as a shader of the context.
+priv struct Code {
+    hash: u64
+    check: u64
+    raw: u32
+    blocks: Vec<ig.webgl.shader.Block>
+    textures: Vec<ig.webgl.shader.SampledTexture>
+    has_first_instance: bool
+    reads_vertex_index: bool
+}
+
+/// Where a program finds what it reads: the slot of each uniform block and the unit of each texture, in
+/// the order its stages name them, and for each unit the layout's sampler it is read with.
+@derive(Eq)
+priv struct Links { slots: Vec<u32>, samplers: [u8; 32], units: u32 }
+
+/// In `Links.samplers`: the unit is read texel by texel.
+priv const NO_SAMPLER: u8 = 0xFF
+
+@derive(Copy, Eq)
+priv enum LinkState { Waiting, Linked, Failed }
+
+priv struct Program {
+    vertex: u32
+    fragment: u32
+    links: Links
+    raw: u32
+    state: LinkState
+    /// A uniform block its shaders have and the browser does not know, which fails it.
+    missing: str
+    /// Where `gl_InstanceID` is told the first instance, 0 if it does not ask, and what it was last told.
+    first_location: u32
+    first_instance: u32
+}
+
+priv struct Pipeline {
+    id: u32
+    label: str
+    /// `NONE` if what it is made of was refused: draws with it draw nothing.
+    program: u32
+    layout: u32
+    vertex: u32
+    topology: u32
+    raster: Raster
+    /// Each colour target's own state, if they are not all alike.
+    targets: Vec<TargetState>
+    /// When it was asked for, and whether it was answered.
+    asked: f64
+    is_answered: bool
+}
+
+/// Why a pipeline cannot be made; empty if that was already said.
+priv struct Unfit { what: str }
+
+// Shaders -------------------------------------------------------------------------------------------
+
+priv fn make_shader(mut s: Session, w: [u32]) needs { Gl } {
+    let wgsl = text(s, w, 4)
+    let hash = std.hash.xxh64(wgsl, 0)
+    let check = std.hash.wyhash(wgsl, 0)
+    for i in 0..s.sources.items.len() {
+        if s.sources.uses[i] > 0 && s.sources.items[i].hash == hash && s.sources.items[i].check == check {
+            use_again(mut s.sources, i.to_u32())
+            return keep(mut s, w[1], .Source, i.to_u32())
+        }
+    }
+    let made = Source { hash, check, tree: .None, stages: [] }
+    let read = try ig.webgl.shader.parse(wgsl)
+    match move read {
+        .Ok(tree) => { made.tree = .Some(move tree) }
+        .Err(error) => {
+            let label = text(s, w, 2)
+            fault(mut s, .Shader, "$label: ${error.text()}")
+        }
+    }
+    let index = put_in(mut s.sources, move made)
+    keep(mut s, w[1], .Source, index)
+}
+
+priv fn drop_source(mut s: Session, at: u64) needs { Gl } {
+    s.sources.items[at].tree = .None
+    let stages = std.mem.take(mut s.sources.items[at].stages)
+    for stage in stages { drop_code(mut s, stage.code) }
+}
+
+/// The code of an entry point, translated if it has not been. An empty name is the only one there is.
+priv fn code_of(
+    mut s: Session, stage: ig.webgl.shader.Stage, source: u32, name: str, settings: [ig.webgl.shader.Setting],
+) -> u32 needs { Gl } fails { Unfit } {
+    let at = source.to_u64()
+    for made in s.sources.items[at].stages {
+        if made.stage == stage && made.name == name && are_same(made.settings, settings) { return made.code }
+    }
+    let .Some(tree) = s.sources.items[at].tree else { fail Unfit { what: "its shader was refused" } }
+    let wanted = name.clone()
+    if name.len() == 0 {
+        let count: u64 = 0
+        for entry in tree.entry_points() {
+            if entry.stage != stage { continue }
+            wanted = entry.name.clone()
+            count += 1
+        }
+        let kind = if stage == .Vertex { "vertex" } else { "fragment" }
+        if count != 1 { fail Unfit { what: "name the $kind entry point: the module has $count of them" } }
+    }
+    let glsl = tree.translate(stage, wanted, settings) catch { error => fail Unfit { what: error.text() } }
+    let code = keep_code(mut s, if stage == .Vertex { VERTEX_SHADER } else { FRAGMENT_SHADER }, move glsl)
+    let kept: Vec<ig.webgl.shader.Setting> = []
+    for setting in settings {
+        kept.push(ig.webgl.shader.Setting { name: setting.name.clone(), value: setting.value })
+    }
+    s.sources.items[at].stages.push(Translation { stage, name: name.clone(), settings: kept, code })
+    code
+}
+
+priv fn are_same(a: [ig.webgl.shader.Setting], b: [ig.webgl.shader.Setting]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].name != b[i].name || a[i].value.to_bits() != b[i].value.to_bits() { return false } }
+    true
+}
+
+/// The shader of a GLSL text, with a use for the caller: one there is, or a new one, which starts to
+/// compile.
+priv fn keep_code(mut s: Session, kind: u32, move glsl: ig.webgl.shader.Glsl) -> u32 needs { Gl } {
+    let hash = std.hash.xxh64(glsl.code, kind.to_u64())
+    let check = std.hash.wyhash(glsl.code, kind.to_u64())
+    for i in 0..s.codes.items.len() {
+        if s.codes.uses[i] > 0 && s.codes.items[i].hash == hash && s.codes.items[i].check == check {
+            use_again(mut s.codes, i.to_u32())
+            return i.to_u32()
+        }
+    }
+    put_in(mut s.codes, Code {
+        hash
+        check
+        raw: Gl.shader(kind, glsl.code)
+        has_first_instance: glsl.first_instance
+        reads_vertex_index: std.text.contains(glsl.code, "gl_VertexID")
+        blocks: glsl.blocks
+        textures: glsl.textures
+    })
+}
+
+priv fn drop_code(mut s: Session, index: u32) needs { Gl } {
+    if is_last_use(mut s.codes, index) { Gl.delete(.Shader, s.codes.items[index.to_u64()].raw) }
+}
+
+// Programs ------------------------------------------------------------------------------------------
+
+/// Finds everything two stages read in the pipeline's layout.
+priv fn links_of(s: Session, layout: u32, vertex: u32, fragment: u32) -> Links fails { Unfit } {
+    let links = Links { slots: [], samplers: [NO_SAMPLER; 32], units: 0 }
+    for code in [vertex, fragment] {
+        for block in s.codes.items[code.to_u64()].blocks {
+            links.slots.push(slot_of(s, layout, block.group, block.binding, .Uniform)?)
+        }
+        for texture in s.codes.items[code.to_u64()].textures {
+            let unit = slot_of(s, layout, texture.group, texture.binding, .Texture)?
+            links.slots.push(unit)
+            links.units |= 1 << unit
+            let .Some((group, binding)) = texture.sampler else { continue }
+            let sampler = slot_of(s, layout, group, binding, .Sampler)?.to_u8()
+            let before = links.samplers[unit.to_u64()]
+            if before != NO_SAMPLER && before != sampler {
+                let of = "the texture at ${texture.group}.${texture.binding}"
+                fail Unfit { what: "$of is read with two samplers, which WebGL2 binds one for" }
+            }
+            links.samplers[unit.to_u64()] = sampler
+        }
+    }
+    links
+}
+
+/// The number a binding has among those of its kind in all groups.
+priv fn slot_of(s: Session, layout: u32, group: u32, binding: u32, kind: Bound) -> u32 fails { Unfit } {
+    let groups = s.layouts.items[layout.to_u64()].groups.view_of()
+    if group.to_u64() < groups.len() {
+        let place = groups[group.to_u64()]
+        let slot = match kind { .Uniform => place.uniform, .Texture => place.texture, .Sampler => place.sampler }
+        for entry in s.group_layouts.items[place.layout.to_u64()].entries {
+            if entry.kind != kind { continue }
+            if entry.binding == binding { return slot }
+            slot += 1
+        }
+    }
+    fail Unfit { what: "the layout has nothing the shader reads at binding $binding of group $group" }
+}
+
+/// The program of two shaders and these links, with a use for the caller: one there is, or a new one,
+/// which starts to link.
+priv fn keep_program(mut s: Session, vertex: u32, fragment: u32, move links: Links) -> u32 needs { Gl } {
+    for i in 0..s.programs.items.len() {
+        if s.programs.uses[i] == 0 { continue }
+        let program = s.programs.items[i]
+        if program.vertex == vertex && program.fragment == fragment && program.links == links {
+            use_again(mut s.programs, i.to_u32())
+            return i.to_u32()
+        }
+    }
+    use_again(mut s.codes, vertex)
+    use_again(mut s.codes, fragment)
+    s.linked += 1
+    let raw = Gl.program(s.codes.items[vertex.to_u64()].raw, s.codes.items[fragment.to_u64()].raw)
+    put_in(mut s.programs, Program {
+        vertex, fragment, links, raw, state: .Waiting, missing: "", first_location: 0, first_instance: 0
+    })
+}
+
+priv fn drop_program(mut s: Session, index: u32) needs { Gl } {
+    if !is_last_use(mut s.programs, index) { return }
+    let at = index.to_u64()
+    let raw = s.programs.items[at].raw
+    if s.programs.items[at].first_location != 0 { Gl.delete(.Location, s.programs.items[at].first_location) }
+    forget_program(mut s.state, raw)
+    Gl.delete(.Program, raw)
+    let (vertex, fragment) = (s.programs.items[at].vertex, s.programs.items[at].fragment)
+    drop_code(mut s, vertex)
+    drop_code(mut s, fragment)
+}
+
+/// Asks how a link went, waiting for it if it is not done, and points what the program reads at its slots.
+/// False if it did not link, or lacks something it was to read.
+priv fn finish_program(mut s: Session, index: u32) -> bool needs { Gl } {
+    let at = index.to_u64()
+    if s.programs.items[at].state != .Waiting { return s.programs.items[at].state == .Linked }
+    let raw = s.programs.items[at].raw
+    if !Gl.is_linked(raw) {
+        s.programs.items[at].state = .Failed
+        return false
+    }
+    s.programs.items[at].state = .Linked
+    set_program(mut s.state, raw)
+    let next: u64 = 0
+    for code in [s.programs.items[at].vertex, s.programs.items[at].fragment] {
+        for block in s.codes.items[code.to_u64()].blocks {
+            if !Gl.uniform_block(raw, block.name, s.programs.items[at].links.slots[next]) {
+                s.programs.items[at].missing = block.name.clone()
+                s.programs.items[at].state = .Failed
+                return false
+            }
+            next += 1
+        }
+        for texture in s.codes.items[code.to_u64()].textures {
+            let location = Gl.uniform_location(raw, texture.name)
+            if location != 0 {
+                Gl.uniform_int(location, s.programs.items[at].links.slots[next])
+                Gl.delete(.Location, location)
+            }
+            next += 1
+        }
+    }
+    if s.codes.items[s.programs.items[at].vertex.to_u64()].has_first_instance {
+        s.programs.items[at].first_location = Gl.uniform_location(raw, ig.webgl.shader.FIRST_INSTANCE)
+    }
+    true
+}
+
+/// What a program that failed says: the block it lacks, the shader that did not compile, else the link
+/// itself.
+priv fn why_not_linked(s: Session, index: u32) -> str needs { Gl } {
+    let program = s.programs.items[index.to_u64()]
+    if program.missing.len() > 0 { return "the program has no uniform block ${program.missing}" }
+    for code in [program.vertex, program.fragment] {
+        let raw = s.codes.items[code.to_u64()].raw
+        if !Gl.is_compiled(raw) { return "a shader does not compile: ${log_of(.Shader, raw)}" }
+    }
+    "the program does not link: ${log_of(.Program, program.raw)}"
+}
+
+priv fn log_of(object: Object, number: u32) -> str needs { Gl } {
+    let room: Vec<u8> = Vec.filled(2048, 0)
+    let length = Gl.log(object, number, mut room.slice_mut(0, 2048))
+    std.text.from_utf8_lossy(room.view_of()[..length.to_u64()])
+}
+
+// Pipelines -----------------------------------------------------------------------------------------
+
+/// Makes a pipeline, or if something it needs was refused, says so and keeps one that draws nothing.
+priv fn make_pipeline(mut s: Session, w: [u32]) needs { Gl } {
+    let made = pipeline_of(mut s, w) catch {
+        Unfit { what } => {
+            let label = text(s, w, 3)
+            if what.len() > 0 { fault(mut s, .RenderPipeline, "$label: $what") }
+            Pipeline {
+                id: w[1], label, program: NONE, layout: NONE, vertex: 0, topology: 0, raster: plain_raster()
+                targets: [], asked: Gl.now(), is_answered: false
+            }
+        }
+    }
+    let is_waiting = made.program != NONE && s.caps.links_aside
+    let index = put_in(mut s.pipelines, move made)
+    keep(mut s, w[1], .Pipeline, index)
+    if is_waiting { s.linking.push(index) } else { let _ = settle_pipeline(mut s, index) }
+}
+
+priv fn plain_raster() -> Raster {
+    Raster {
+        front_face: CW, cull_face: 0, depth_function: 0, depth_write: false, bias: [0.0, 0.0]
+        alpha_to_coverage: false
+        target: TargetState { mask: ig.gpu.ColorWrite.ALL, blends: false, blend: [0; 6] }
+    }
+}
+
+priv fn pipeline_of(mut s: Session, w: [u32]) -> Pipeline needs { Gl } fails { Unfit } {
+    let asked = Gl.now()
+    let layout = find(mut s, .RenderPipeline, w[5], .PipelineLayout)
+    if layout == NONE { fail Unfit { what: "" } }
+    let at: u64 = 6
+    let vertex = entry_of(mut s, .Vertex, w, mut at)?
+    // Without a fragment shader only depth is drawn; GL wants one all the same.
+    let (fragment, is_ours) = if w[at] == 0 {
+        at += 4
+        let nothing = ig.webgl.shader.Glsl {
+            code: "#version 300 es\nvoid main() {}\n", blocks: [], textures: [], first_instance: false
+        }
+        (keep_code(mut s, FRAGMENT_SHADER, move nothing), true)
+    } else {
+        (entry_of(mut s, .Fragment, w, mut at)?, false)
+    }
+    let state = w[at..]
+    let raster = raster_of(state)
+    let after: u64 = 12
+    let input = vertex_layout_of(mut s, state, mut after)?
+    let targets = targets_of(s.caps, state[after..])?
+    if targets.len() > 0 { raster.target = targets[0] }
+    if targets.len() == 1 { targets.clear() }
+    let links = links_of(s, layout, vertex, fragment)?
+    let program = keep_program(mut s, vertex, fragment, move links)
+    if is_ours { drop_code(mut s, fragment) }
+    use_again(mut s.layouts, layout)
+    Pipeline {
+        id: w[1], label: text(s, w, 3), program, layout, vertex: input, topology: gl_topology(state[0]), raster
+        targets, asked, is_answered: false
+    }
+}
+
+/// The code of the entry point at `at`, which moves past it.
+priv fn entry_of(
+    mut s: Session, stage: ig.webgl.shader.Stage, w: [u32], mut at: u64,
+) -> u32 needs { Gl } fails { Unfit } {
+    let source = find(mut s, .RenderPipeline, w[at], .Source)
+    if source == NONE { fail Unfit { what: "" } }
+    let name = text(s, w, at + 1)
+    let settings: Vec<ig.webgl.shader.Setting> = []
+    let count = w[at + 3].to_u64()
+    at += 4
+    for _ in 0..count {
+        settings.push(ig.webgl.shader.Setting { name: text(s, w, at), value: double(w, at + 2) })
+        at += 4
+    }
+    code_of(mut s, stage, source, name, settings)?
+}
+
+/// The fixed state in `w`, which starts at the topology.
+priv fn raster_of(w: [u32]) -> Raster {
+    let raster = plain_raster()
+    raster.front_face = gl_front_face(w[1])
+    raster.cull_face = gl_cull_face(w[2])
+    raster.alpha_to_coverage = w[4] == 1
+    if w[5] != 0 {
+        // No comparison is one that all pass.
+        raster.depth_function = gl_compare(if w[7] == 0 { 8 } else { w[7] })
+        raster.depth_write = w[6] == 1
+        raster.bias = [f32.from_bits(w[9]), w[8].to_i32().to_f32()]
+    }
+    raster
+}
+
+/// The index of the vertex layout at `at` of `w`, which moves past it.
+priv fn vertex_layout_of(mut s: Session, w: [u32], mut at: u64) -> u32 fails { Unfit } {
+    let count = w[11]
+    if count > MOST_VERTEX_BUFFERS { fail Unfit { what: "$count vertex buffers of at most $MOST_VERTEX_BUFFERS" } }
+    let made = VertexLayout { count, strides: [0; 8], by_vertex: 0, by_instance: 0, attributes: [] }
+    for slot in 0..count {
+        let stride = w[at]
+        let attributes = w[at + 2]
+        if attributes > 0 && (stride == 0 || stride > MOST_STRIDE) {
+            fail Unfit { what: "vertex buffer $slot has $stride bytes a step: WebGL2 takes from 4 to $MOST_STRIDE" }
+        }
+        made.strides[slot.to_u64()] = stride
+        if attributes > 0 {
+            if w[at + 1] == 2 { made.by_instance |= 1 << slot } else { made.by_vertex |= 1 << slot }
+        }
+        at += 3
+        for _ in 0..attributes {
+            let format = gl_attribute(w[at])
+            if format.count == 0 { fail Unfit { what: "WebGL2 has no vertex attributes in BGRA order" } }
+            made.attributes.push(Attribute { location: w[at + 2], buffer: slot, offset: w[at + 1], format })
+            at += 3
+        }
+    }
+    for i in 0..s.vertex_layouts.len() { if s.vertex_layouts[i] == made { return i.to_u32() } }
+    s.vertex_layouts.push(move made)
+    (s.vertex_layouts.len() - 1).to_u32()
+}
+
+/// What each colour target in `w` takes: none, one if all are alike, or as many as there are.
+priv fn targets_of(caps: Caps, w: [u32]) -> Vec<TargetState> fails { Unfit } {
+    let targets: Vec<TargetState> = []
+    for i in 0..w[0].to_u64() {
+        let at = 1 + i * 9
+        let target = TargetState { mask: w[at + 1], blends: w[at + 2] == 1, blend: [0; 6] }
+        if target.blends {
+            for part in 0..2 {
+                let from = at + 3 + part * 3
+                target.blend[part * 3] = gl_blend_equation(w[from])
+                target.blend[part * 3 + 1] = gl_blend_factor(w[from + 1])
+                target.blend[part * 3 + 2] = gl_blend_factor(w[from + 2])
+            }
+        }
+        targets.push(target)
+    }
+    if targets.len() == 0 { return targets }
+    let first = targets[0]
+    if targets.count({ target => target != first }) == 0 {
+        targets.truncate(1)
+    } else if !caps.has_target_states {
+        fail Unfit { what: "this browser has one mask and blending for all colour targets" }
+    }
+    targets
+}
+
+/// Finishes a pipeline's program and answers that the pipeline is compiled; whether it draws anything.
+priv fn settle_pipeline(mut s: Session, index: u32) -> bool needs { Gl } {
+    let at = index.to_u64()
+    let program = s.pipelines.items[at].program
+    if s.pipelines.items[at].is_answered { return program != NONE }
+    s.pipelines.items[at].is_answered = true
+    let is_linked = program != NONE && finish_program(mut s, program)
+    // Nothing links where the context went meanwhile, which is said by itself.
+    if program != NONE && !is_linked && Gl.holds(s.claim) {
+        let why = "${s.pipelines.items[at].label}: ${why_not_linked(s, program)}"
+        fault(mut s, .RenderPipeline, why)
+        s.pipelines.items[at].program = NONE
+        drop_program(mut s, program)
+    }
+    let micros = ((Gl.now() - s.pipelines.items[at].asked) * 1000.0).to_u32_sat()
+    let id = s.pipelines.items[at].id
+    answer(mut s, .Compiled, id, micros, "")
+    is_linked
+}
+
+/// Settles the pipelines whose programs the browser has finished meanwhile.
+priv fn settle_linked(mut s: Session) needs { Gl } {
+    if s.linking.len() == 0 { return }
+    let waiting = std.mem.take(mut s.linking)
+    for index in waiting {
+        let pipeline = s.pipelines.items[index.to_u64()]
+        if pipeline.is_answered { continue }
+        let program = s.programs.items[pipeline.program.to_u64()]
+        if program.state == .Waiting && !Gl.is_done(program.raw) {
+            s.linking.push(index)
+        } else {
+            let _ = settle_pipeline(mut s, index)
+        }
+    }
+}
+
+priv fn drop_pipeline(mut s: Session, at: u64) needs { Gl } {
+    s.linking.retain({ index => index.to_u64() != at })
+    let (program, layout) = (s.pipelines.items[at].program, s.pipelines.items[at].layout)
+    if program != NONE { drop_program(mut s, program) }
+    if layout != NONE { let_go(mut s, .PipelineLayout, layout) }
+}

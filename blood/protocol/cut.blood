@@ -1,0 +1,142 @@
+/// A snapshot with where its sections are: what a [[StateEncoder]] encodes, and keeps for the states after it
+/// to reference.
+///
+/// What a snapshot's maker knows is not found out again. A client's view keeps every column the tick did not
+/// touch, so its maker knows where each section ends and has a token for the bytes it holds
+/// (`ig.kernel.SectionMark`): two sections with the same token hold the same bytes, whichever snapshots they
+/// are in, and a delta of one against the other is one copy, written without reading either. A snapshot that
+/// comes without marks is read once to find them, their tokens unknown (0): every section is then compared by
+/// its bytes. The delta is the same either way, to the byte.
+namespace ig.protocol
+
+@derive(Default)
+pub struct Cut {
+    priv snapshot: Vec<u8> = []
+    /// Its list of entities, then each of its columns. None: it is no canonical snapshot, and compared as bytes.
+    priv marks: Vec<ig.kernel.SectionMark> = []
+}
+
+/// How a canonical snapshot starts (`INTG` and the kernel's format 1), and the bytes of its header.
+const SNAPSHOT_START: u64 = 0x1_4754_4E49
+const HEADER: u64 = ig.kernel.HEADER
+
+/// `snapshot`, its sections found by reading it.
+pub fn Cut.new(move snapshot: Vec<u8>) -> Cut {
+    let c = Cut { snapshot }
+    c.read()
+    c
+}
+
+/// `snapshot` with the marks its maker has of it (`ig.kernel.ViewCache.take_marks`). Marks that do not fit its
+/// bytes are let go, and its sections found by reading it.
+pub fn Cut.marked(move snapshot: Vec<u8>, move marks: Vec<ig.kernel.SectionMark>) -> Cut {
+    let c = Cut { snapshot, marks }
+    c.settle()
+    c
+}
+
+/// Become what `viewer` is sent next, and leave it the storage held here for the one after: a server's writer
+/// makes every state of a client in the same few buffers.
+pub fn Cut.take(mut c: Cut, mut viewer: ig.kernel.Viewer) {
+    std.mem.swap(mut c.snapshot, mut viewer.snapshot)
+    std.mem.swap(mut c.marks, mut viewer.marks)
+    viewer.snapshot.clear()
+    viewer.marks.clear()
+    c.settle()
+}
+
+pub fn Cut.snapshot(c: Cut) -> [u8] from { c } { c.snapshot }
+
+pub fn Cut.into_snapshot(move c: Cut) -> Vec<u8> { c.snapshot }
+
+/// The fingerprint of the schema its snapshot is of (0 if it is no canonical one): cuts of one schema have the
+/// same columns in the same order.
+pub fn Cut.schema(c: Cut) -> u64 { if c.marks.len() == 0 { 0 } else { std.bytes.load_u64_le(c.snapshot, 8) } }
+
+/// How many columns it has: as many as a [[Weights]] of it counts.
+pub fn Cut.columns(c: Cut) -> u64 { if c.marks.len() == 0 { 0 } else { c.marks.len() - 1 } }
+
+/// The name of each of its columns, for whoever shows what [[Weights.columns]] counts.
+pub fn Cut.column_names(c: Cut) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..c.columns() {
+        let name = match column_at(c.snapshot, span_of(c.marks, i).0) {
+            .Some(column) => std.text.from_utf8_lossy(c.snapshot[column.start + 2..column.ids - 12]),
+            .None => "",
+        }
+        names.push(name)
+    }
+    names
+}
+
+/// Keep marks that fit, find the others.
+priv fn Cut.settle(mut c: Cut) { if !marks_fit(c.snapshot, c.marks) { c.read() } }
+
+/// Find the sections of a canonical snapshot. What is none, or damaged, has no marks: this is a hint to
+/// whoever compares it, not a reader of what came from elsewhere.
+priv fn Cut.read(mut c: Cut) { if !read_marks(c.snapshot, mut c.marks) { c.marks.clear() } }
+
+/// Whether two sections are known to hold the same bytes.
+priv fn same_section(a: ig.kernel.SectionMark, b: ig.kernel.SectionMark) -> bool { a.token != 0 && a.token == b.token }
+
+/// Where column `i` is in the snapshot `marks` are of.
+priv fn span_of(marks: [ig.kernel.SectionMark], i: u64) -> (u64, u64) {
+    (if i == 0 { marks[0].end + 4 } else { marks[i].end }, marks[i + 1].end)
+}
+
+/// The fewest bytes of a column: its name's length, version, size and count.
+const COLUMN_HEAD: u64 = 14
+
+priv fn starts_canonical(bytes: [u8]) -> bool {
+    bytes.len() >= HEADER + 4 && std.bytes.load_u64_le(bytes, 0) == SNAPSHOT_START
+}
+
+/// Whether `marks` are of a canonical snapshot laid out as `bytes` are: as many columns as it says, one after
+/// another to its end.
+priv fn marks_fit(bytes: [u8], marks: [ig.kernel.SectionMark]) -> bool {
+    if marks.len() == 0 || !starts_canonical(bytes) { return false }
+    let entities = marks[0].end
+    if entities < HEADER + 4 || entities > bytes.len() - 4 { return false }
+    if std.bytes.load_u32_le(bytes, entities).to_u64() != marks.len() - 1 { return false }
+    let at = entities + 4
+    for i in 1..marks.len() {
+        if marks[i].end < at || marks[i].end - at < COLUMN_HEAD { return false }
+        at = marks[i].end
+    }
+    at == bytes.len()
+}
+
+priv fn read_marks(bytes: [u8], mut marks: Vec<ig.kernel.SectionMark>) -> bool {
+    marks.clear()
+    if !starts_canonical(bytes) { return false }
+    let entities = HEADER + 4 + std.bytes.load_u32_le(bytes, HEADER).to_u64() * 8
+    if entities > bytes.len() - 4 { return false }
+    let columns = std.bytes.load_u32_le(bytes, entities).to_u64()
+    let at = entities + 4
+    if columns > (bytes.len() - at) / COLUMN_HEAD { return false }
+    marks.reserve(columns + 1)
+    marks.push(ig.kernel.SectionMark { end: entities, token: 0 })
+    for _ in 0..columns {
+        let .Some(column) = column_at(bytes, at) else { return false }
+        at = column.end
+        marks.push(ig.kernel.SectionMark { end: at, token: 0 })
+    }
+    at == bytes.len()
+}
+
+/// One column as its own header lays it out: its name, version, values' size and count from `start`, the ids of
+/// its rows from `ids`, their values from `values` up to `end`.
+@derive(Copy)
+priv struct ColumnSpan { start: u64, ids: u64, values: u64, end: u64, size: u64, count: u64 }
+
+/// The column that starts at `start`, if all of it is there.
+priv fn column_at(bytes: [u8], start: u64) -> Option<ColumnSpan> {
+    if start > bytes.len() || bytes.len() - start < COLUMN_HEAD { return .None }
+    let ids = start + COLUMN_HEAD + std.bytes.load_u16_le(bytes, start).to_u64()
+    if ids > bytes.len() { return .None }
+    let size = std.bytes.load_u32_le(bytes, ids - 8).to_u64()
+    let count = std.bytes.load_u32_le(bytes, ids - 4).to_u64()
+    let values = ids + count * 8
+    if values > bytes.len() || size > 0 && count > (bytes.len() - values) / size { return .None }
+    .Some(ColumnSpan { start, ids, values, end: values + count * size, size, count })
+}

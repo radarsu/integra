@@ -1,0 +1,498 @@
+/// Building a model's [[Textures]]: images resized, packed side by side into one atlas (each in its
+/// own region, so meshes, and later baked detail, share one set of textures), and the texture-space
+/// rasterising that per-material work (tints, material factors, coverage) needs.
+namespace ig.model
+
+/// An RGBA8 image, rows from the top.
+@derive(Eq, Show)
+pub struct Image { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
+
+/// A model's surface maps, one atlas of three RGBA8 images of the same size, rows from the top.
+@derive(Eq, Show)
+pub struct Textures {
+    pub width: u32
+    pub height: u32
+    /// sRGB colour, and coverage.
+    pub base_color: Vec<u8>
+    /// Tangent-space normals, `n * 0.5 + 0.5`.
+    pub normal: Vec<u8>
+    /// Occlusion, roughness, metalness, subsurface.
+    pub orm: Vec<u8>
+}
+
+/// Texels of padding around each region of a model's surface atlas ([[Gutter.SURFACE]]: edge texels
+/// repeated), so filtering and mipmaps do not bleed one region into the next.
+pub const PADDING: u32 = 4
+
+/// How an atlas keeps its regions apart: `texels` of gutter round each region, what fills it, and
+/// whether a region's rect stops half a texel short of its edge.
+@derive(Copy, Eq, Show)
+pub struct Gutter {
+    pub texels: u32
+    pub fill: Fill
+    /// Each region's [[AtlasLayout.rect]] (and so [[AtlasLayout.uv]]) runs between its edge texels'
+    /// centres, so bilinear filtering at full size never reads the gutter.
+    pub inset: bool
+}
+
+/// What fills a [[Gutter]].
+@derive(Copy, Eq, Show)
+pub enum Fill {
+    /// The region's edge texels, repeated: filtering and mips past its edge see more of it (a model's
+    /// surface maps, whose UVs run to their regions' edges).
+    Edge
+    /// Nothing: the atlas as it was before (transparent black for a blank one), so the region fades
+    /// out past its edge (a decal).
+    Clear
+}
+
+/// A model's surface maps: [[PADDING]] texels of each region's edge, rects to the edge.
+pub const Gutter.SURFACE: Gutter = Gutter { texels: PADDING, fill: .Edge, inset: false }
+
+/// One region's three maps, all the same size.
+@derive(Eq, Show)
+pub struct Region { pub base_color: Image, pub normal: Image, pub orm: Image }
+
+pub fn Image.filled(width: u32, height: u32, rgba: [u8; 4]) -> Image {
+    Image { width, height, rgba: repeated(rgba, (width * height).to_u64()) }
+}
+
+priv fn repeated(rgba: [u8; 4], count: u64) -> Vec<u8> {
+    // A block of them at a time.
+    let block: [u8; 4096] = [0; 4096]
+    for i in 0u64..4096 { block[i] = rgba[i % 4] }
+    let out = Vec.with_capacity<u8>(count * 4)
+    while out.len() < count * 4 { out.push_bytes(block[0..std.num.min(count * 4 - out.len(), 4096)]) }
+    out
+}
+
+@inline
+pub fn Image.texel(i: Image, x: u32, y: u32) -> [u8; 4] {
+    let at = (y * i.width + x).to_u64() * 4
+    [i.rgba[at], i.rgba[at + 1], i.rgba[at + 2], i.rgba[at + 3]]
+}
+
+/// Which texels of a side a smaller side's texel `at` averages.
+priv fn covered(at: u32, scale: f32, side: u32) -> (u32, u32) {
+    let from = (at.to_f32() * scale).to_u32()
+    let to = std.num.clamp(((at + 1).to_f32() * scale).to_u32(), 1, side)
+    (from, std.num.max(to, from + 1))
+}
+
+/// The two texels of a side a larger side's texel `at` lies between, and how far along.
+priv fn between(at: u32, scale: f32, side: u32) -> (u32, u32, f32) {
+    let f = ((at.to_f32() + 0.5) * scale - 0.5).clamp(0.0, (side - 1).to_f32())
+    let from = f.to_u32()
+    (from, std.num.min(from + 1, side - 1), f - from.to_f32())
+}
+
+/// Resampled to `width`×`height`: area average when shrinking, bilinear when growing.
+pub fn Image.resized(i: Image, width: u32, height: u32) -> Image {
+    if width == i.width && height == i.height { return i.clone() }
+    let out = Vec.with_capacity<u8>((width * height).to_u64() * 4)
+    let sx = i.width.to_f32() / width.to_f32()
+    let sy = i.height.to_f32() / height.to_f32()
+    for y in 0..height {
+        for x in 0..width {
+            if sx >= 1.0 && sy >= 1.0 {
+                let (x0, x1) = covered(x, sx, i.width)
+                let (y0, y1) = covered(y, sy, i.height)
+                // Bytes add up exactly in f32 far beyond any image's size.
+                let sum: [u64; 4] = [0, 0, 0, 0]
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        let t = i.texel(std.num.min(xx, i.width - 1), std.num.min(yy, i.height - 1))
+                        for c in 0u64..4 { sum[c] += t[c].to_u64() }
+                    }
+                }
+                let n = ((x1 - x0) * (y1 - y0)).to_f32()
+                for s in sum { out.push((s.to_f32() / n).round().clamp(0.0, 255.0).to_u8()) }
+            } else {
+                let (x0, x1, tx) = between(x, sx, i.width)
+                let (y0, y1, ty) = between(y, sy, i.height)
+                let a = i.texel(x0, y0)
+                let b = i.texel(x1, y0)
+                let c = i.texel(x0, y1)
+                let d = i.texel(x1, y1)
+                for k in 0u64..4 {
+                    let top = a[k].to_f32() * (1.0 - tx) + b[k].to_f32() * tx
+                    let bottom = c[k].to_f32() * (1.0 - tx) + d[k].to_f32() * tx
+                    out.push((top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0).to_u8())
+                }
+            }
+        }
+    }
+    Image { width, height, rgba: out }
+}
+
+/// Shrunk (never grown) so its longer side is at most `limit`.
+pub fn Image.limited(move i: Image, limit: Option<u32>) -> Image {
+    let longer = std.num.max(i.width, i.height)
+    if limit is .Some(asked) && longer > std.num.max(asked, 1) {
+        let scale = std.num.max(asked, 1).to_f32() / longer.to_f32()
+        return i.resized(
+            std.num.max((i.width.to_f32() * scale).round().to_u32(), 1),
+            std.num.max((i.height.to_f32() * scale).round().to_u32(), 1),
+        )
+    }
+    i
+}
+
+/// Pack `regions` into one set of textures. Returns the textures and, per region, where it landed as
+/// `(u0, v0, u1, v1)` (0..1; `v` down, as images are stored).
+pub fn pack_regions(regions: [Region]) -> (Textures, Vec<ig.math.Vec4>) {
+    let plan = AtlasPlan {}
+    for r in regions { let _ = plan.request(r.base_color.width, r.base_color.height) }
+    let layout = plan.pack(std.u32.MAX)
+    let textures = layout.blank()
+    for i in 0..regions.len() { layout.blit(mut textures, i, regions[i]) }
+    let rects: Vec<ig.math.Vec4> = Vec.from_fn(regions.len(), { i => layout.rect(i) })
+    (textures, rects)
+}
+
+/// A width and height in texels.
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: u32, pub h: u32 }
+
+/// Planning a texture atlas: a model's one [[Textures]] (the default plan, [[Gutter.SURFACE]]) or its
+/// decals'. Everything that needs texels (an imported mesh's images, baked detail charts, hair cards,
+/// decals) asks for a rectangle with [[AtlasPlan.request]], whose answer is its number from then on;
+/// [[AtlasPlan.pack]] places them all at once (in rows, tallest first, the plan's [[Gutter]] around
+/// each) and the [[AtlasLayout]] says where each landed. Fill a region with [[AtlasLayout.blit]] (a
+/// region's three maps) or [[AtlasLayout.blit_map]] (one image), or write its texels directly (from
+/// [[AtlasLayout.origin]]); map a region-local UV into the atlas with [[AtlasLayout.uv]].
+pub struct AtlasPlan { sizes: Vec<Size> = [], pub gutter: Gutter = Gutter.SURFACE }
+
+/// Ask for `width`×`height` texels (the gutter is added around it): the region's number.
+pub fn AtlasPlan.request(mut p: AtlasPlan, width: u32, height: u32) -> u64 {
+    p.sizes.push(Size { w: std.num.max(width, 1), h: std.num.max(height, 1) })
+    p.sizes.len() - 1
+}
+
+pub fn AtlasPlan.len(p: AtlasPlan) -> u64 { p.sizes.len() }
+
+/// Total texels asked for, gutters included.
+pub fn AtlasPlan.area(p: AtlasPlan) -> u64 {
+    let pad = 2 * p.gutter.texels
+    let sum = 0u64
+    for s in p.sizes { sum += (s.w + pad).to_u64() * (s.h + pad).to_u64() }
+    sum
+}
+
+/// Plans with at most this many regions are also packed with [[skyline]].
+priv const SKYLINE_TOO: u64 = 128
+
+/// A packing: the atlas's size and where each padded region's top-left corner landed.
+priv struct Packed { width: u32, height: u32, corners: Vec<(u32, u32)> }
+
+/// The regions to pack, their gutters around them, and the order they are placed in.
+priv struct Packing { padded: Vec<Size>, order: Vec<u64>, max_side: u32 }
+
+/// The next multiple of 4, block-compression friendly.
+@inline priv fn blocks_of(side: u32) -> u32 { (side + 3) / 4 * 4 }
+
+/// Place every region. The atlas is as narrow as a power of two lets it be while staying roughly
+/// square; `max_side` only steers that choice (the result may exceed it when the regions cannot fit:
+/// check the layout's `width` and `height`).
+///
+/// Three widths are tried (half, one and two powers of two around the square that holds the regions)
+/// and the best layout kept: one that fits `max_side`, then the smallest, then the squarest; on a
+/// tie, the narrower. Each width is packed with [[Packing.shelves]], and a plan of a few regions (up
+/// to [[SKYLINE_TOO]]) also with [[Packing.skyline]], which does better on some of those. A packing is
+/// skipped, or given up part-way, as soon as it provably cannot beat the best so far, so widths within
+/// `max_side` go first, the square one first among them.
+pub fn AtlasPlan.pack(p: AtlasPlan, max_side: u32) -> AtlasLayout {
+    let pad = p.gutter.texels
+    let padded: Vec<Size> = [Size { w: s.w + 2 * pad, h: s.h + 2 * pad } for s in p.sizes]
+    let widest = 1u32
+    let tallest = 1u32
+    for s in padded {
+        widest = std.num.max(widest, s.w)
+        tallest = std.num.max(tallest, s.h)
+    }
+    let area = p.area()
+    let square = std.num.max((area.to_f64() * 1.08).sqrt().ceil().to_u32(), 1)
+    // The next power of two.
+    let side = 1u32
+    while side < square { side *= 2 }
+    // Tallest first (then widest, then first asked), the same order for every width.
+    let order: Vec<u64> = Vec.from_fn(padded.len(), { i => i })
+    order.sort_by_key { i => ~(padded[i].h.to_u64() << 32 | padded[i].w.to_u64()) }
+    let packing = Packing { padded, order, max_side }
+    let best: Option<Packed> = .None
+    // The least score so far, the narrowness of the width that made it (a narrower one wins a tie).
+    let least = 0u64
+    let best_rank = 0u32
+    for within in [true, false] {
+        for (rank, width) in [(1u32, side), (0u32, side / 2), (2u32, side * 2)] {
+            if width < widest || (width <= max_side) != within { continue }
+            for few in [false, true] {
+                if few && packing.padded.len() > SKYLINE_TOO { continue }
+                // The score to beat, and the least this width can score: no lower than its tallest
+                // region, nor than its area spread over it.
+                let beat = if best is .None { std.u64.MAX } else if rank < best_rank { least + 1 } else { least }
+                let floor = blocks_of(std.num.max(tallest, ceil_div(area, width.to_u64()).to_u32()))
+                if score(width, floor, max_side) >= beat { continue }
+                let packed = if few { packing.skyline(width, beat) } else { packing.shelves(width, beat) }
+                if packed is .Some(made) {
+                    least = score(made.width, made.height, max_side)
+                    best_rank = rank
+                    best = packed
+                }
+            }
+        }
+    }
+    // With nothing to beat, a packing never gives up.
+    if best is .None { best = packing.shelves(widest, std.u64.MAX) }
+    let packed = best ?? Packed { width: widest, height: 4, corners: [] }
+    AtlasLayout {
+        width: packed.width,
+        height: packed.height,
+        origins: [(c.0 + pad, c.1 + pad) for c in packed.corners],
+        sizes: p.sizes.clone(),
+        gutter: p.gutter,
+    }
+}
+
+/// How good an atlas of `width`×`height` is, lower being better: fitting `max_side` first, then the
+/// area, then how square it is. For one width it only grows with the height.
+priv fn score(width: u32, height: u32, max_side: u32) -> u64 {
+    let longer = std.num.max(width, height)
+    let over = if longer > max_side { 1u64 << 62 } else { 0 }
+    let skew = (longer - std.num.min(width, height)).to_u64() * 255 / longer.to_u64()
+    over | (width.to_u64() * height.to_u64()) << 8 | skew
+}
+
+priv fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// A free rectangle of [[Packing.shelves]].
+@derive(Copy)
+priv struct Free { x: u32, y: u32, w: u32, h: u32 }
+
+/// Packing at one `width`, into free rectangles: the atlas starts as one free rectangle, open at the
+/// bottom; each region in order (tallest first) takes the top-left corner of the first free rectangle
+/// it fits, newest first (so the small leftovers of the row being filled are tried before the open
+/// space below), and what is left of that rectangle is split in two: the rest of the row beside it and
+/// the space under it (the free-space splitting of `potpack` and blackpawn's lightmap packer).
+///
+/// It gives up (`None`) once the finished atlas could not score lower than `beat`: its height can only
+/// be at least the tallest placed so far.
+priv fn Packing.shelves(p: Packing, width: u32, beat: u64) -> Option<Packed> {
+    let free: Vec<Free> = [Free { x: 0, y: 0, w: width, h: std.u32.MAX }]
+    let corners: Vec<(u32, u32)> = Vec.filled(p.padded.len(), (0, 0))
+    let height = 0u32
+    for i in p.order {
+        let size = p.padded[i]
+        // The open space at the bottom always fits, so the walk ends in the list.
+        let k = free.len() - 1
+        while size.w > free[k].w || size.h > free[k].h { k -= 1 }
+        let f = free[k]
+        corners[i] = (f.x, f.y)
+        if f.y + size.h > height {
+            height = f.y + size.h
+            if score(width, blocks_of(height), p.max_side) >= beat { return .None }
+        }
+        let beside = Free { x: f.x + size.w, y: f.y, w: f.w - size.w, h: size.h }
+        let below = Free { x: f.x, y: f.y + size.h, w: f.w, h: f.h - size.h }
+        if below.h > 0 {
+            free[k] = below
+            if beside.w > 0 { free.push(beside) }
+        } else if beside.w > 0 {
+            free[k] = beside
+        } else {
+            free[k] = free[free.len() - 1]
+            free.truncate(free.len() - 1)
+        }
+    }
+    .Some(Packed { width, height: blocks_of(std.num.max(height, 1)), corners })
+}
+
+/// A step of a skyline: from `x` (to the next step) at height `y`.
+@derive(Copy)
+priv struct Step { x: u32, y: u32 }
+
+/// One more step at the right end, unless it is level with the last: then they are one.
+priv fn push_step(mut steps: Vec<Step>, step: Step) {
+    if steps.is_empty() || steps[steps.len() - 1].y != step.y { steps.push(step) }
+}
+
+/// Skyline packing at one `width`: each region in order (tallest first) goes where its top ends
+/// lowest, then leftmost, resting on the skyline at one of its steps.
+///
+/// It gives up (`None`) once the finished atlas could not score lower than `beat`: its height can only
+/// be at least the tallest placed so far, and at least the area under the skyline plus the area still
+/// to place, spread over the width.
+priv fn Packing.skyline(p: Packing, width: u32, beat: u64) -> Option<Packed> {
+    // The skyline as steps, left to right: each starts at `x` at height `y` and runs to the next
+    // one's start (the last to `width`). Neighbouring steps differ in height.
+    let steps: Vec<Step> = [Step { x: 0, y: 0 }]
+    let corners: Vec<(u32, u32)> = Vec.filled(p.padded.len(), (0, 0))
+    let height = 0u32
+    // Area under the skyline, and still to place.
+    let under = 0u64
+    let remaining = 0u64
+    for s in p.padded { remaining += s.w.to_u64() * s.h.to_u64() }
+    for i in p.order {
+        let size = p.padded[i]
+        // The step to start at: lowest top, then leftmost (the first found wins ties). A step at or
+        // above the best top so far cannot do better, so its span is not even looked at.
+        let top = std.u32.MAX
+        let s = 0u64
+        for k in 0..steps.len() {
+            if steps[k].x + size.w > width { break }
+            if steps[k].y + size.h >= top { continue }
+            let y = steps[k].y
+            let n = k + 1
+            while n < steps.len() && steps[n].x < steps[k].x + size.w {
+                y = std.num.max(y, steps[n].y)
+                n += 1
+            }
+            if y + size.h < top {
+                top = y + size.h
+                s = k
+            }
+        }
+        let x = steps[s].x
+        let end = x + size.w
+        corners[i] = (x, top - size.h)
+        height = std.num.max(height, top)
+        // Raise the skyline over [x, end): steps s..e lie under the region, and the last of them
+        // carries on past it, unless a step starts right there.
+        let raised: Vec<Step> = steps.view_of()[0..s].to_vec()
+        push_step(mut raised, Step { x, y: top })
+        let e = s
+        while e < steps.len() && steps[e].x < end {
+            let next = if e + 1 < steps.len() { std.num.min(steps[e + 1].x, end) } else { end }
+            under -= steps[e].y.to_u64() * (next - steps[e].x).to_u64()
+            e += 1
+        }
+        if end < width && (e == steps.len() || steps[e].x != end) { push_step(mut raised, Step { x: end, y: steps[e - 1].y }) }
+        for k in e..steps.len() { push_step(mut raised, steps[k]) }
+        steps = raised
+        under += top.to_u64() * size.w.to_u64()
+        remaining -= size.w.to_u64() * size.h.to_u64()
+        let floor = std.num.max(height, ceil_div(under + remaining, width.to_u64()).to_u32())
+        if score(width, blocks_of(std.num.max(floor, 1)), p.max_side) >= beat { return .None }
+    }
+    .Some(Packed { width, height: blocks_of(std.num.max(height, 1)), corners })
+}
+
+/// Where an [[AtlasPlan]]'s regions landed.
+@derive(Eq, Show)
+pub struct AtlasLayout {
+    pub width: u32
+    pub height: u32
+    origins: Vec<(u32, u32)>
+    sizes: Vec<Size>
+    gutter: Gutter
+}
+
+/// The region's top-left texel (inside its gutter).
+pub fn AtlasLayout.origin(l: AtlasLayout, id: u64) -> (u32, u32) { l.origins[id] }
+
+pub fn AtlasLayout.size(l: AtlasLayout, id: u64) -> Size { l.sizes[id] }
+
+/// The region as `(u0, v0, u1, v1)` in the atlas (0..1, `v` down): to its edges, or between its edge
+/// texels' centres where the gutter insets it.
+pub fn AtlasLayout.rect(l: AtlasLayout, id: u64) -> ig.math.Vec4 {
+    let (x, y) = l.origins[id]
+    let size = l.sizes[id]
+    let inset: f32 = if l.gutter.inset { 0.5 } else { 0.0 }
+    let w = l.width.to_f32()
+    let h = l.height.to_f32()
+    ig.math.Vec4 {
+        x: (x.to_f32() + inset) / w,
+        y: (y.to_f32() + inset) / h,
+        z: ((x + size.w).to_f32() - inset) / w,
+        w: ((y + size.h).to_f32() - inset) / h,
+    }
+}
+
+/// A region-local UV (0..1 across the region) in the atlas.
+pub fn AtlasLayout.uv(l: AtlasLayout, id: u64, local: ig.math.Vec2) -> ig.math.Vec2 {
+    let r = l.rect(id)
+    ig.math.vec2(r.x + local.x * (r.z - r.x), r.y + local.y * (r.w - r.y))
+}
+
+/// Textures of this size holding nothing yet: transparent black, flat normals, occlusion 1.
+pub fn AtlasLayout.blank(l: AtlasLayout) -> Textures {
+    let texels = (l.width * l.height).to_u64()
+    Textures {
+        width: l.width,
+        height: l.height,
+        base_color: Vec.filled(texels * 4, 0),
+        normal: repeated([128, 128, 255, 255], texels),
+        orm: repeated([255, 200, 0, 0], texels),
+    }
+}
+
+/// Copy a region's three maps into their places ([[AtlasLayout.blit_map]]).
+pub fn AtlasLayout.blit(l: AtlasLayout, mut textures: Textures, id: u64, maps: Region) {
+    l.blit_map(mut textures.base_color, id, maps.base_color)
+    l.blit_map(mut textures.normal, id, maps.normal)
+    l.blit_map(mut textures.orm, id, maps.orm)
+}
+
+/// Copy `image` into the region's place in `atlas` (this layout's RGBA8 texels), resized to the region
+/// if it differs, and fill its gutter as the plan's [[Fill]] says.
+pub fn AtlasLayout.blit_map(l: AtlasLayout, mut atlas: [u8], id: u64, image: Image) {
+    let size = l.sizes[id]
+    if image.width != size.w || image.height != size.h {
+        l.blit_map(mut atlas, id, image.resized(size.w, size.h))
+        return
+    }
+    let pad = if l.gutter.fill == .Edge { l.gutter.texels.to_u64() } else { 0 }
+    let row = size.w.to_u64() * 4
+    let left = l.origins[id].0.to_u64() * 4
+    let stride = l.width.to_u64() * 4
+    for y in 0..size.h.to_u64() + 2 * pad {
+        // The row it repeats: the first above the region, the last below it.
+        let from = std.num.min(std.num.max(y, pad) - pad, size.h.to_u64() - 1) * row
+        let to = (l.origins[id].1.to_u64() + y - pad) * stride + left
+        let texels = image.rgba.view_of()[from..from + row]
+        let _ = std.slice.copy_from(mut atlas[to..to + row], texels)
+        let (first, last) = (std.bytes.load_u32_le(texels, 0), std.bytes.load_u32_le(texels, row - 4))
+        for k in 0..pad {
+            std.bytes.store_u32_le_slice(mut atlas, to - pad * 4 + k * 4, first)
+            std.bytes.store_u32_le_slice(mut atlas, to + row + k * 4, last)
+        }
+    }
+}
+
+/// Every texel of a `width`×`height` image that triangle `uv` (0..1 coordinates) covers, grown by
+/// `grow` texels so bilinear filtering at the triangle's edges stays inside what it marks.
+pub fn rasterise(uv: [ig.math.Vec2; 3], width: u32, height: u32, grow: f32, texel: (u32, u32) -> ()) {
+    let size = ig.math.vec2(width.to_f32(), height.to_f32())
+    let a = uv[0].mul(size)
+    let b = uv[1].mul(size)
+    let c = uv[2].mul(size)
+    let margin = ig.math.vec2(grow, grow)
+    let lo = a.min(b).min(c).sub(margin)
+    let hi = a.max(b).max(c).add(margin)
+    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    let flip: f32 = if area >= 0.0 { 1.0 } else { -1.0 }
+    let ab = Edge.new(a, b, flip, grow)
+    let bc = Edge.new(b, c, flip, grow)
+    let ca = Edge.new(c, a, flip, grow)
+    for y in lo.y.floor().max(0.0).to_u32()..std.num.min(hi.y.ceil().max(0.0).to_u32(), height) {
+        let cy = y.to_f32() + 0.5
+        for x in lo.x.floor().max(0.0).to_u32()..std.num.min(hi.x.ceil().max(0.0).to_u32(), width) {
+            let cx = x.to_f32() + 0.5
+            if ab.inside(cx, cy) && bc.inside(cx, cy) && ca.inside(cx, cy) { texel(x, y) }
+        }
+    }
+}
+
+/// A triangle's edge as a line `nx·x + ny·y + c`, positive inside, in texels.
+@derive(Copy)
+priv struct Edge { nx: f32, ny: f32, c: f32 }
+
+priv fn Edge.new(a: ig.math.Vec2, b: ig.math.Vec2, flip: f32, grow: f32) -> Edge {
+    let e = b.sub(a)
+    let len = e.length().max(1e-9)
+    let nx = -e.y / len * flip
+    let ny = e.x / len * flip
+    Edge { nx, ny, c: -(nx * a.x + ny * a.y) + grow + 0.5 }
+}
+
+@inline(always) priv fn Edge.inside(e: Edge, x: f32, y: f32) -> bool { e.nx * x + e.ny * y + e.c >= 0.0 }

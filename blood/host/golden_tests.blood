@@ -1,0 +1,180 @@
+/// The toy hosted as `oracle/host` hosts it, recorded and stored: every file the Rust's byte for byte, and what
+/// reading them says the same. So either reads what the other wrote (`oracle-host read <dir>` reads a directory of
+/// ours).
+namespace ig.host
+
+priv const GOLDEN_TICKS: u64 = 240
+priv const GOLDEN_SEED: u64 = 3
+
+priv struct Player { actor: ig.kernel.ActorId, seq: u32, serial: u32 }
+
+priv fn hashed(bytes: [u8]) -> str {
+    let h = ig.math.Fnv64 {}
+    h.write(bytes)
+    ig.kernel.hex16(h.hash)
+}
+
+/// Every file under `at` of `dir`, as `<path> <length> <hash>`.
+priv fn told_files(dir: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("$dir/$at")? {
+        let path = if at.is_empty() { entry.name.clone() } else { "$at/${entry.name}" }
+        if entry.kind == .Dir {
+            told_files(dir, path, mut out)?
+        } else {
+            let bytes = std.sys.Fs.read("$dir/$path")?
+            out.push("$path ${bytes.len()} ${hashed(bytes)}")
+        }
+    }
+}
+
+/// Three players on bad links and two bots, a run of it recorded, its world stored under epoch 1 and then 2: a line
+/// for the world and each seat.
+priv fn hosted(dir: str) -> Vec<str> needs { std.sys.Fs, Backend } fails {
+    std.sys.IoError, BadStore, ig.kernel.BadStart, ig.kernel.Unordered
+} {
+    let game = ig.toy.toy()?
+    let a = Authority.new(game, game.start(.Some(ig.toy.LEVEL), GOLDEN_SEED)?)
+    let rng = ig.math.Rng.seeded(9)
+    let players: Vec<Player> = []
+    for i in 1u64..4 {
+        let actor = a.join(ig.kernel.Join {
+            identity: i, name: "player $i", record: eight_bytes(i * 10), provisional: i == 2
+        })
+        players.push(Player { actor, seq: 0, serial: 0 })
+    }
+    let near = a.join_bot(game, ig.kernel.Join {}, 5, Link {})
+    let far = a.join_bot(game, ig.kernel.Join {}, 6, Link { latency_ms: 120, jitter_ms: 90 })
+    let (capture, start) = Capture.start(game, a.world, Build {}, .Some(GOLDEN_SEED), 50, "golden")
+    let recorder = Recorder.create("$dir/run", start)?
+    let (journal, kept): (Journal, Kept) = (Journal.new(held(1), 0), Kept.new())
+    held(1).begin(Stored.of(game, a.world, Build {}, .Some(ig.toy.LEVEL), ig.kernel.Epoch { raw: 1 }, mut kept, 77))?
+    for tick in 0..GOLDEN_TICKS {
+        for i in 0..players.len() {
+            let to = players[(i + 1) % players.len()].actor
+            let (fate, what) = (rng.below(10), rng.below(64)) // Two numbers a tick, whatever becomes of them.
+            players[i].seq += 1
+            let asks: Vec<ig.kernel.Asked> = []
+            if what % 9 == 0 {
+                players[i].serial += 1
+                asks.push(gift(players[i].serial, to, (what % 4).to_u64()))
+            }
+            if fate > 1 {
+                let command = ig.toy.Press { buttons: what % 2 | what / 16 % 2 << 3, arg: what }
+                a.submit(
+                    game, players[i].actor, players[i].seq, ig.kernel.Sent<ig.toy.Press> { command, asks },
+                    tick.to_f64()
+                )
+            }
+        }
+        match tick {
+            30 => a.say(players[0].actor, "player 1", "hello"),
+            40 => a.tell(.Time { unix: 1_700_000_000 }),
+            60 => a.tell(.Message { from: "elsewhere", body: std.bytes.of_str("mark 7") }),
+            90 => {
+                a.leave(players[1].actor)
+                let _ = players.try_remove(1)
+            },
+            120 => {
+                let actor = a.join(ig.kernel.Join { identity: 7, name: "late", arrival: 2, record: eight_bytes(1) })
+                players.push(Player { actor, seq: 0, serial: 0 })
+            },
+            _ => {},
+        }
+        let input = a.step(game)
+        let one = capture.tick(input, a.world, a.world.hash())
+        journal.append(one.journaled(), 0)?
+        recorder.write(one)?
+        if tick % 25 == 24 { journal.flush(0)? }
+        if tick == 160 {
+            // Handed to another node: a new epoch, begun with the world as it stands.
+            journal.flush(0)?
+            kept = Kept.new()
+            held(2).begin(
+                Stored.of(game, a.world, Build {}, .Some(ig.toy.LEVEL), ig.kernel.Epoch { raw: 2 }, mut kept, 77)
+            )?
+            journal = Journal.new(held(2), 0)
+        }
+        if tick == 210 {
+            journal.save(
+                Stored.of(game, a.world, Build {}, .Some(ig.toy.LEVEL), ig.kernel.Epoch { raw: 2 }, mut kept, 77)
+            )?
+        }
+    }
+    recorder.finish(capture.end(a.world))?
+    journal.flush(0)?
+    let out: Vec<str> = ["world ${a.world.hash()}"]
+    let seats = [p.actor for p in players]
+    seats.append_move([near, far])
+    for actor in seats {
+        let .Some(s) = a.state(actor) else { continue }
+        let c = s.counts
+        out.push("seat ${actor.raw} ${c.applied} ${c.late} ${c.stalled} ${c.dropped} ${s.acked} ${s.asked}")
+    }
+    out
+}
+
+/// What the files of `dir` say: the run verified, a moment explained, the tape's last tick, the world stored.
+priv fn read_back(dir: str) -> Vec<str> needs { std.sys.Fs, Backend } fails {
+    std.sys.IoError, BadStore, RunError, BadContent, ig.kernel.BadStart, ig.kernel.Unordered
+} {
+    let (game, build) = (ig.toy.toy()?, Build {})
+    let r = Run.open(game, build, "$dir/run")?
+    let v = r.verify(game, .None)?
+    let why = r.why(game, WhyAsk { entity: ig.kernel.WORLD, tick: .Some(200) })?
+    let out: Vec<str> = [
+        "run ${v.ok} ${v.ticks_checked} ${v.final_hash} ${r.snapshots.len()}",
+        "why ${why.now.len()} ${why.history.len()}"
+    ]
+    let tape = Tape.open(game, build, "$dir/run")?
+    out.push("tape ${tape.seek(game, 130)?.tick}")
+    while tape.next_input()? is .Some(_) {}
+    out.push("tape ${tape.tick()}")
+    let .Some(l) = held(9).load(game, .Some(ig.toy.LEVEL), { _, _ => })? else { return out }
+    out.push("store ${l.epoch.raw} ${l.meta.tick} ${l.replayed} ${l.world.hash()} ${l.diverged is .None}")
+    out
+}
+
+test "a hosted world, its recording and its stored files are the rust's" {
+    provide { std.sys.MemFs(), Backend.Local("out/store") } {
+        assert hosted("out")? == [
+            "world 8cc9b0af9badf152", "seat 1 193 47 0 0 240 2", "seat 3 185 55 1 0 240 4", "seat 6 95 25 0 0 118 3",
+            "seat 4 240 0 0 0 0 0",
+            "seat 5 233 7 0 0 0 0",
+        ]
+        let files: Vec<str> = []
+        told_files("out", "", mut files)?
+        files.sort()
+        assert files == [
+            "run/hashes.log 3840 c2cfcae8b108be73", "run/index.log 96 d8865df08b80051a",
+            "run/inputs.log 8041 78c84f8ecec4d5f6",
+            "run/manifest.json 194 2aed19e47c72a8f3", "run/snapshots/0000000000.snap 452 bee3c92bc332c6ea",
+            "run/snapshots/0000000050.snap 452 a4ce3ffed5e068f3", "run/snapshots/0000000100.snap 452 00657bf7a2c139f5",
+            "run/snapshots/0000000150.snap 452 5d445b38328e4b09", "run/snapshots/0000000200.snap 452 adeea3e30b6b9807",
+            "run/snapshots/0000000240.snap 452 7f27c148cb54a7e0",
+            "store/meadow/00000000000000000002/journal/00000000000000000211-00000000000000000224.seg 694 74cda8b0e715b35f",
+            "store/meadow/00000000000000000002/journal/00000000000000000225-00000000000000000239.seg 743 a1bb7f6f32bff345",
+            "store/meadow/00000000000000000002/meta.json 148 4e71a1ec5b1af8bb",
+            "store/meadow/00000000000000000002/snapshots/00000000000000000211.snap 452 e164359fc97f4160",
+        ]
+        assert read_back("out")? == [
+            "run true 240 8cc9b0af9badf152 6", "why 2 579", "tape 100", "tape 240",
+            "store 2 211 29 8cc9b0af9badf152 true",
+        ]
+    }
+}
+
+test "a node's file and a histogram's summary are the rust's" {
+    let leaf = ig.kernel.Node.new([], [1, 2, 3])
+    let children = [ig.kernel.ContentHash { low: 1, high: 2 }, ig.kernel.ContentHash { low: std.u64.MAX, high: 7 }]
+    let bytes: Vec<u8> = [i.to_u8() for i in 0u64..100]
+    let branch = ig.kernel.Node.new(children, bytes)
+    assert hashed(encode_node(leaf)) == "eb5ccfc59e2e85f2" && hashed(encode_node(branch)) == "71c5a76ea3ebd978"
+    let (h, rng) = (Histogram.new(), ig.math.Rng.seeded(12))
+    for _ in 0u32..5000 {
+        let size = rng.below(30)
+        h.record(rng.below(1u32 << size | 1).to_u64() * 3)
+    }
+    assert h.summary(1000.0) == Summary {
+        n: 5000, mean: 53566.267, p50: 20.48, p95: 335544.32, p99: 1073741.824, max: 1605256.23
+    }
+}

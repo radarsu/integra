@@ -1,0 +1,128 @@
+/// Content nodes on disk (`ig.kernel.Node`), beside the snapshots that name them: a recording's and a stored world's
+/// `content/` directory, one file a node.
+///
+/// ```text
+/// content/<32 hex>.bin   magic "INTC", format (u32 LE), children count (u32 LE), each child (two u64 LE), then the
+///                        node's bytes to the end
+/// ```
+///
+/// A node is named by its hash, so a file is written once and never changes; reading one back checks that its bytes
+/// are what its name says, and bounds it as the wire does (a node a client could not be sent is no node).
+namespace ig.host
+
+priv const CONTENT_DIR: str = "content"
+priv const NODE_SUFFIX: str = ".bin"
+priv const NODE_MAGIC: str = "INTC"
+priv const NODE_FORMAT: u32 = 1
+priv const NODE_FILE_HEAD: u64 = 12
+/// The most bytes a node's file may hold: its head, the most children and the largest node.
+priv const MAX_NODE_FILE: u64 = NODE_FILE_HEAD + ig.protocol.MAX_CONTENT_CHILDREN * 16 + ig.protocol.MAX_CONTENT_NODE
+
+/// Why a file is not the content its name says.
+@derive(Eq)
+pub struct BadContent { file: str, why: str }
+
+impl std.Show for BadContent {
+    fn show(e: BadContent, mut out: str) { out.push("content: ${e.file}: ${e.why}") }
+}
+
+/// The node as its file holds it.
+pub fn encode_node(node: ig.kernel.Node) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(NODE_FILE_HEAD + node.size())
+    out.push_bytes(std.bytes.of_str(NODE_MAGIC))
+    out.push_u32_le(NODE_FORMAT)
+    out.push_u32_le(node.fanout().to_u32())
+    for child in node.children() {
+        out.push_u64_le(child.low)
+        out.push_u64_le(child.high)
+    }
+    out.push_bytes(node.bytes())
+    out
+}
+
+/// The node `bytes`, those of the file called `file`, hold.
+pub fn decode_node(file: str, bytes: [u8]) -> ig.kernel.Node fails { BadContent } {
+    if bytes.len() < NODE_FILE_HEAD || !std.bytes.starts_with(bytes, std.bytes.of_str(NODE_MAGIC)) {
+        bad_content(file, "not a content node")?
+    }
+    let format = std.bytes.load_u32_le(bytes, 4)
+    if format != NODE_FORMAT { bad_content(file, "content node format $format, this build reads $NODE_FORMAT")? }
+    let count = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let most = ig.protocol.MAX_CONTENT_CHILDREN
+    if count > most { bad_content(file, "$count children, more than a node may name ($most)")? }
+    let start = NODE_FILE_HEAD + count * 16
+    if bytes.len() < start { bad_content(file, "truncated")? }
+    if bytes.len() - start > ig.protocol.MAX_CONTENT_NODE {
+        bad_content(file, "${bytes.len() - start} bytes, more than a node may hold (${ig.protocol.MAX_CONTENT_NODE})")?
+    }
+    let children = [hash_at(bytes, NODE_FILE_HEAD + i * 16) for i in 0..count]
+    ig.kernel.Node.new(children, bytes[start..])
+}
+
+priv fn bad_content(file: str, why: str) fails { BadContent } {
+    fail BadContent { file: file.clone(), why: why.clone() }
+}
+
+priv fn hash_at(bytes: [u8], at: u64) -> ig.kernel.ContentHash {
+    ig.kernel.ContentHash { low: std.bytes.load_u64_le(bytes, at), high: std.bytes.load_u64_le(bytes, at + 8) }
+}
+
+/// The node a file called `name` holds, as its name says; `None` where it is no node's (a temporary a crash left, or
+/// something else).
+priv fn node_named(name: str) -> Option<ig.kernel.ContentHash> {
+    let stem = (try std.text.strip_suffix(name, NODE_SUFFIX)).ok()
+    match stem { .Some(stem) => ig.kernel.ContentHash.parse(stem), .None => .None }
+}
+
+/// Have `into` hold the node in `bytes`, those of the file called `file`, which its name says is `hash`.
+priv fn take_node(mut into: ig.kernel.Nodes, hash: ig.kernel.ContentHash, file: str, bytes: [u8]) fails { BadContent } {
+    let node = decode_node(file, bytes)?
+    let taken = try into.receive(hash, node)
+    if taken is .Err(why) { bad_content(file, std.text.show(why))? }
+}
+
+/// Write each of `nodes` that is not there yet into the directory `dir`, whole.
+priv fn write_nodes(dir: str, nodes: Vec<ig.kernel.Node>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if nodes.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+    for node in nodes {
+        let path = std.path.join(dir, "${node.hash().hex()}$NODE_SUFFIX")
+        if !std.sys.Fs.exists(path)? { write_whole(path, encode_node(node))? }
+    }
+}
+
+/// Have `into` hold every node in the directory `dir` (none if there is no such directory). A file that does not
+/// read, or whose bytes are not what its name says, is a failure.
+priv fn load_nodes(dir: str, mut into: ig.kernel.Nodes) needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    for entry in list_if_there(dir)? {
+        let .Some(hash) = node_named(entry.name) else { continue }
+        if into.contains(hash) { continue }
+        let path = std.path.join(dir, entry.name)
+        let size = std.sys.Fs.stat(path)?.len
+        if size > MAX_NODE_FILE { bad_content(path, "$size bytes, more than a node's file may hold ($MAX_NODE_FILE)")? }
+        take_node(mut into, hash, path, std.sys.Fs.read(path)?)?
+    }
+}
+
+/// The content of one world its keeper on another thread holds already, as the thread that steps the world knows it:
+/// each node is copied out once and never again ([[Capture]], [[Stored.of]]).
+@derive(Default)
+pub struct Kept { priv hashes: std.Set<ig.kernel.ContentHash> = std.Set.new() }
+
+pub fn Kept.new() -> Kept { Kept {} }
+
+/// Copies of every node `w` names that is not kept, children first, which are from now on.
+fn Kept.copy_new<S: ig.kernel.Columns + std.Storable>(mut k: Kept, w: ig.kernel.World<S>) -> Vec<ig.kernel.Node> {
+    let out: Vec<ig.kernel.Node> = []
+    let names = w.nodes.missing(w.roots(), { hash => k.hashes.contains(hash) })
+    for hash in names {
+        if w.nodes.get(hash) is .Some(node) { out.push(node.replica()) }
+        k.hashes.insert(hash)
+    }
+    out
+}
+
+/// Forget what is not among `names`: its keeper lets it go too.
+fn Kept.keep_only(mut k: Kept, names: Vec<ig.kernel.ContentHash>) {
+    k.hashes.clear()
+    for hash in names { k.hashes.insert(hash) }
+}

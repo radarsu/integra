@@ -1,0 +1,284 @@
+/// What the tests of meshes on the GPU share.
+namespace ig.render
+
+/// What `buffer` holds, once everything submitted is done.
+priv fn buffer_bytes(mut core: Core, buffer: ig.gpu.Buffer) -> Vec<u8> needs { ig.gpu.Driver } {
+    let size = core.gpu.buffer_size(buffer)
+    let slot = ReadSlot.new(mut core, "held", size)
+    let encoder = core.gpu.encoder("read buffer")
+    encoder.copy_buffer(buffer, 0, slot.buffer, 0, size)
+    core.gpu.submit(move encoder)
+    slot.recorded(size)
+    slot.ask(mut core)
+    core.gpu.wait()
+    let bytes: Vec<u8> = Vec.filled(size, 0u8)
+    if slot.arrived(mut core) is .Some(readback) { bytes.copy_from_slice(0, core.gpu.read_bytes(readback), 0, size) }
+    slot.destroy(mut core)
+    bytes
+}
+
+/// Settings that draw the scene and nothing else.
+priv fn scene_alone() -> Settings { Settings { strands: 1.0, ..plain_settings() } }
+
+/// The passes meshes are drawn in, from the shadow maps to the composite, under uniform blocks given as bytes.
+pub struct MeshStage {
+    r: Lcg
+    core: Core
+    uniforms: Uniforms
+    baked: Baked
+    targets: Targets
+    shapes: Shapes
+    meshes: Meshes
+    profiler: Profiler
+    held: Held
+    picture: Tex
+    /// The sun's two shadow maps, side by side as the scene looks them up.
+    sun: Tex
+    /// The retained sets every frame draws.
+    sets: Vec<MeshInstancesId> = []
+    size: u32
+    /// Group 0 of the scene, and of what draws depth alone.
+    scene: ig.gpu.BindGroup
+    depth: ig.gpu.BindGroup
+    /// Ground baked nowhere.
+    ground: Option<ig.gpu.BindGroup>
+    /// Whether the last frame drew the prepass.
+    prepassed: bool = false
+    /// Its pipelines are not made yet: what a frame would draw in it is not drawn.
+    skips_prepass: bool = false
+    /// Its frames follow one another.
+    temporal: bool = true
+}
+
+/// The camera's view and the sun's cascades.
+priv const STAGE_VIEWS: u64 = 3
+
+pub fn MeshStage.new(
+    seed: u32, size: u32, settings: Settings, switches: Switches = Switches { ground_cache: false },
+) -> MeshStage
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let core = test_core(.{ settings, switches })?
+    let uniforms = Uniforms.new(mut core)
+    let baked = Baked.new(mut core)
+    let _ = baked.need_leaves(mut core)
+    let square = Size { width: size, height: size }
+    let targets = Targets.new(mut core, uniforms, square)
+    let held = Held {}
+    let shadows = core.settings.shadow_resolution * 2
+    let meshes = Meshes.new(mut core)
+    meshes.resize(mut core, targets)
+    let sun = held.target(mut core, "shadows", Size { width: shadows, height: shadows }, SHADOW_FORMAT)
+    let wanted = Group.Land.entries(core.caps.tier, core.pipelines.variant())
+    let land: Vec<ig.gpu.BindEntry> = [.{ binding: e.binding, resource: core.stand_in(e.kind) } for e in wanted]
+    let ground: Option<ig.gpu.BindGroup> = if core.is_high() {
+        .Some(core.group("no land", .Land, land))
+    } else {
+        .None
+    }
+    let entries: Vec<ig.gpu.BindEntry> = [view_at(2, sun.view), view_at(4, targets.ao_view)]
+    uniforms.bind(mut entries)
+    baked.bind(mut entries)
+    MeshStage {
+        r: .{ state: seed }, uniforms, baked, targets, shapes: Shapes.new(mut core), meshes
+        profiler: Profiler.new(mut core, false)
+        picture: held.target(mut core, "picture", square, IMAGE_FORMAT, ig.gpu.TextureUsage.COPY_SRC)
+        scene: core.scene_group("scene", entries), depth: baked.depth_group(mut core, uniforms), ground
+        sun, held, core, size
+    }
+}
+
+pub fn MeshStage.close(move s: MeshStage) needs { ig.gpu.Driver, std.r#test.Asserts } {
+    let MeshStage { core, .. } = move s
+    close_core(move core)
+}
+
+pub fn MeshStage.mesh(mut s: MeshStage, t: Triangles, shading: Shading) -> MeshId {
+    s.meshes.statics.upload(mut s.core, t.vertices, t.indices, shading)
+}
+
+/// Retains `instances` of `mesh`, drawn by every frame from now on.
+pub fn MeshStage.place(mut s: MeshStage, mesh: MeshId, instances: [MeshInstance]) needs { ig.gpu.Driver } {
+    s.sets.push(s.meshes.statics.retain(mut s.core, mesh, instances))
+}
+
+pub fn MeshStage.placed(
+    mut s: MeshStage, mesh: MeshId, count: u64, at: ig.math.Vec3, spread: f32, varied: Varied,
+) needs { ig.gpu.Driver } {
+    let instances = s.r.placements(count, at, spread, varied)
+    s.place(mesh, instances)
+}
+
+/// Nothing dims the air: the lean surfaces are drawn.
+pub fn MeshStage.clear(s: MeshStage) -> bool { !s.core.settings.shadows && !s.core.settings.ambient_occlusion }
+
+priv fn mat_at(bytes: [u8], at: u64) -> ig.math.Mat4 {
+    let v = [0.0f32; 16]
+    for i in 0..16 { v[i] = f32.from_bits(std.bytes.load_u32_le(bytes, at + i * 4)) }
+    ig.math.Mat4 {
+        x: vec4(v[0], v[1], v[2], v[3]), y: vec4(v[4], v[5], v[6], v[7]), z: vec4(v[8], v[9], v[10], v[11])
+        w: vec4(v[12], v[13], v[14], v[15])
+    }
+}
+
+/// `block` as it was, whole.
+priv fn hold_block(mut block: UniformBuffer, mut core: Core, bytes: [u8]) {
+    let to = block.stage(bytes.len())
+    let _ = std.slice.copy_bytes(mut to, bytes)
+    block.send(mut core, 0, bytes.len())
+}
+
+/// Holds what a frame of the Rust's had in its blocks: three views, the scene's, the composite's. Where they end.
+pub fn MeshStage.hold(mut s: MeshStage, blocks: [u8]) -> u64 {
+    let one = ig.gpu.Packed.size<ViewUniform>()
+    let views: Vec<u8> = Vec.filled(STAGE_VIEWS * VIEW_STRIDE, 0u8)
+    for v in 0..STAGE_VIEWS { views.copy_from_slice(v * VIEW_STRIDE, blocks, v * one, one) }
+    let scene = STAGE_VIEWS * one
+    let post = scene + ig.gpu.Packed.size<SceneUniform>()
+    let end = post + ig.gpu.Packed.size<PostUniform>()
+    hold_block(mut s.uniforms.views, mut s.core, views)
+    hold_block(mut s.uniforms.scene, mut s.core, blocks[scene..post])
+    hold_block(mut s.uniforms.post, mut s.core, blocks[post..end])
+    end
+}
+
+/// What a frame of the stage's draws besides its sets and models.
+pub struct Shown {
+    eye: ig.math.Vec3
+    meshes: Vec<MeshBatch> = []
+    instances: Vec<MeshInstance> = []
+    boxes: Vec<Instance> = []
+    box_sets: Vec<BoxSetId> = []
+    spheres: Vec<Instance> = []
+    fields: Vec<BladesId> = []
+    outlines: bool = false
+    handover: Handover = Handover {}
+    clearing: Clearing = Clearing {}
+}
+
+/// Draws what is `shown`, the stage's sets and `models`, under the blocks held, and reads the picture back.
+pub fn MeshStage.draw(mut s: MeshStage, shown: Shown, models: [ModelInstance]) -> Vec<u8> needs { ig.gpu.Driver } {
+    let batches: Vec<MeshBatch> = [.Retained(set) for set in s.sets]
+    for b in shown.meshes { batches.push(b) }
+    let held = s.uniforms.views.bytes.clone()
+    let cascades: u64 = if s.core.settings.shadows { 2 } else { 0 }
+    s.profiler.begin()
+    let views: Vec<MeshView> = [
+        MeshView { frustum: Frustum.of(mat_at(held, v * VIEW_STRIDE)) } for v in 0..1 + cascades
+    ]
+    let tan_half_fov = f32.from_bits(std.bytes.load_u32_le(held, 220))
+    let scale = 1.0 / tan_half_fov
+    let pixels = s.size.to_f32()
+    let frame = Frame {
+        camera: .{ eye: shown.eye, target: .{ x: 0.0, y: 0.7, z: -2.0 }, fov_y: 0.9, near: 0.1, far: 90.0 }
+        lighting: Lighting.studio(), time: 2.5, wind: .{ x: 3.0, y: 1.0 }, meshes: batches, instances: shown.instances
+        blades: .{ fields: shown.fields, fade: .{ x: 4.0, y: 14.0 } }, boxes: shown.boxes, box_sets: shown.box_sets
+        spheres: shown.spheres, models, particles: [], guides: .{ vertices: [], indices: [] }, outlines: shown.outlines
+        ui: [], model_tags: [], guide_tags: [], handover: shown.handover, clearing: shown.clearing
+    }
+    let prepass = s.meshes.prepare(mut s.core, mut s.profiler, frame, .{
+        views, view: mat_at(held, 128), scale: .{ x: scale, y: scale }
+        models: .{
+            eye: shown.eye, near: 0.1, tan_half_fov, height: pixels, resolved: pixels, time: 2.5, cascades
+        }
+        needs_depth: s.core.settings.ambient_occlusion, depth_ready: s.targets.prepass.is_some(), temporal: s.temporal
+        rigid: 0, ground: s.ground
+    })
+    s.prepassed = prepass
+    let scene = s.scene
+    let depth = s.depth
+    s.meshes.statics.prepare_bundles(mut s.core, s.clear(), s.core.switches.depth_first, scene, .None)
+    let encoder = s.core.gpu.encoder("frame")
+    s.meshes.encode_ahead(mut s.core, mut encoder, mut s.profiler)
+    if cascades > 0 { s.encode_shadows(mut encoder, depth, cascades) }
+    if prepass && !s.skips_prepass { s.encode_prepass(mut encoder, depth) } else {
+        let _ = s.meshes.encode_culling(mut s.core, mut encoder, mut s.profiler, false)
+    }
+    s.encode_scene(mut encoder, scene, shown.outlines)
+    full_screen(
+        mut encoder, "composite", s.picture.view
+        s.core.pipelines.output(mut s.core.gpu, .CompositeStill, IMAGE_FORMAT), s.targets.composite, .None, .None
+    )
+    s.core.gpu.submit(move encoder)
+    s.meshes.submitted(mut s.core)
+    s.core.texels_of(s.picture.texture)
+}
+
+/// How often the last frame drew in `pass`, and its triangles.
+pub fn MeshStage.drew(s: MeshStage, pass: str) -> (u32, u64) {
+    for t in s.profiler.tallies {
+        if s.profiler.names[t.name.to_u64()] == pass { return (t.draws, t.triangles) }
+    }
+    (0, 0)
+}
+
+pub fn MeshStage.encode_shadows(
+    mut s: MeshStage, mut encoder: ig.gpu.Encoder, depth: ig.gpu.BindGroup, cascades: u64,
+) {
+    let pass = encoder.render_pass(.{
+        label: "shadows", color: [], depth: .Some(.{ view: s.sun.view, load: .Clear(1.0) })
+    })
+    let _ = s.profiler.pass("shadows")
+    let tile = s.core.settings.shadow_resolution
+    for c in 0..cascades {
+        pass.set_viewport((tile * c.to_u32()).to_f32(), 0.0, tile.to_f32(), tile.to_f32())
+        pass.set_bind_group_at(0, depth, [view_offset(1 + c)])
+        let bound = Bound {}
+        s.meshes.draw_casters(
+            mut s.core, mut pass, mut bound, mut s.profiler, s.shapes, 1 + c, .All,
+        )
+        s.meshes.models.draw_shadow(mut s.core, mut pass, mut bound, mut s.profiler, c, 0.0)
+    }
+    pass.end(mut encoder)
+}
+
+pub fn MeshStage.encode_prepass(mut s: MeshStage, mut encoder: ig.gpu.Encoder, depth: ig.gpu.BindGroup) {
+    let Some(pre) = s.targets.prepass else { return }
+    let nothing = ig.gpu.Color { b: 1.0, a: FAR_DEPTH }
+    let pass = encoder.render_pass(.{
+        label: "prepass", color: [.{ view: pre.color.view, load: .Clear(nothing) }]
+        depth: .Some(.{ view: pre.depth.view, load: .Clear(DEPTH_CLEAR) })
+    })
+    let _ = s.profiler.pass("prepass")
+    pass.set_bind_group_at(0, depth, [view_offset(0)])
+    let bound = Bound {}
+    s.meshes.draw_prepass(mut s.core, mut pass, mut bound, mut s.profiler, s.shapes)
+    pass.end(mut encoder)
+    if s.meshes.encode_culling(mut s.core, mut encoder, mut s.profiler, true) {
+        let again = encoder.render_pass(.{
+            label: "prepass retry", color: [.{ view: pre.color.view, load: .Load }]
+            depth: .Some(.{ view: pre.depth.view, load: .Load })
+        })
+        let _ = s.profiler.pass("prepass retry")
+        again.set_bind_group_at(0, depth, [view_offset(0)])
+        let fresh = Bound {}
+        s.meshes.draw_retry(mut s.core, mut again, mut fresh, mut s.profiler)
+        again.end(mut encoder)
+        s.meshes.encode_complete(mut s.core, mut encoder, mut s.profiler)
+    }
+    if s.targets.ao is .Some(ao) {
+        full_screen(mut encoder, "ssao", ao.raw.view, s.core.pipe(.Ssao), ao.sampling, .None, .None)
+        full_screen(mut encoder, "ao blur", ao.blurred.view, s.core.pipe(.AoBlur), ao.blurring, .None, .None)
+    }
+}
+
+pub fn MeshStage.encode_scene(
+    mut s: MeshStage, mut encoder: ig.gpu.Encoder, scene: ig.gpu.BindGroup, outlines: bool,
+) {
+    let clear = s.clear()
+    let pass = encoder.render_pass(.{
+        label: "scene", color: [s.targets.scene_color(.Clear(.{ a: 1.0 }))]
+        depth: .Some(.{ view: s.targets.depth.view, load: .Clear(DEPTH_CLEAR) })
+    })
+    let _ = s.profiler.pass("scene")
+    pass.set_bind_group_at(0, scene, [view_offset(0)])
+    let bound = Bound {}
+    s.meshes.draw_solid(mut s.core, mut pass, mut bound, mut s.profiler, s.shapes, clear, scene)
+    s.meshes.draw_living(mut s.core, mut pass, mut bound, mut s.profiler, outlines)
+    if s.core.pipe(.SkyClear) is .Some(sky) {
+        bound.pipeline(mut pass, sky)
+        pass.draw(3)
+    }
+    s.meshes.statics.draw(mut s.core, mut pass, mut bound, mut s.profiler, .{ pass: .Blended }, 0, .All)
+    s.meshes.shapes.draw_glass(mut s.core, mut pass, mut bound, mut s.profiler, s.shapes)
+    pass.end(mut encoder)
+}

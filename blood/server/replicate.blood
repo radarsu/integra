@@ -1,0 +1,220 @@
+/// Each client's states: its view of its partition, after the content it names, at a rate of its own.
+///
+/// On a state tick each session that is due is sent the content it is owed first; then every due session's view of its
+/// partition (its snapshot, and the signals it may know of) is cut over the pool's threads (`ig.host.Views`), and handed
+/// to its network thread, all of a tick's states for a thread at once. Between state ticks no view is built. What a state
+/// carries for the client's rate control still covers every tick: `buffered_ms` is the *worst* margin by which its
+/// commands beat their ticks since its last state, taken on every tick, so a late command between two states is never
+/// missed.
+namespace ig.server
+
+/// What a state tick took, by part, in nanoseconds: finding and lending content, and the steps of every partition's
+/// views (`ig.host.Built`); how many states there were.
+@derive(Default, Eq, Show)
+pub struct Replicated {
+    pub content: u64 = 0
+    pub prepare: u64 = 0
+    pub shared: u64 = 0
+    pub views: u64 = 0
+    /// What the views, and what the sides' share of them, cost all threads together.
+    pub work: u64 = 0
+    pub shared_work: u64 = 0
+    /// The longest a view waited for a thread.
+    pub wait: u64 = 0
+    /// How long each thread was on them, the simulation's first.
+    pub threads: Vec<ig.host.Busy> = []
+    pub states: u64 = 0
+}
+
+/// What the views of one more partition took.
+priv fn Replicated.add(mut took: Replicated, built: ig.host.Built) {
+    took.prepare += built.prepare
+    took.shared += built.shared
+    took.views += built.views
+    took.work += built.work
+    took.shared_work += built.shared_work
+    took.wait = std.num.max(took.wait, built.wait)
+    for busy in built.threads {
+        match took.threads.find_index({ one => one.thread == busy.thread }) {
+            .Some(at) => took.threads[at].took += busy.took,
+            .None => took.threads.push(busy),
+        }
+    }
+}
+
+/// How early each client's command came for the tick that just stepped (`stepped_at`, on the server's clock), or that
+/// none had.
+pub fn Realm.margins<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, stepped_at: u64) {
+    let now = stepped_at.to_f64() / 1e9
+    for i in 0..r.hosts.list.len() {
+        for k in 0..r.hosts.list[i].seated.len() {
+            let .Some(s) = r.session(r.hosts.list[i].seated[k]) else { continue }
+            let .Some(seat) = r.hosts.list[i].authority.state(r.sessions[s].actor) else { continue }
+            if seat.acked == 0 { continue }
+            let margin = match seat.arrived {
+                .Some(at) => {
+                    r.sessions[s].peer.waited((std.num.max(now - at, 0.0) * 1e9).to_u64())
+                    ((now - at) * 1000.0).to_f32()
+                },
+                .None => ig.protocol.LATE_MARGIN_MS,
+            }
+            r.sessions[s].margin = .Some(match r.sessions[s].margin {
+                .Some(worst) if worst < margin => worst,
+                _ => margin,
+            })
+        }
+    }
+}
+
+/// Once a second: each session's rate follows how its link fared, which its client is told; and the content no world
+/// names any more goes, from the worlds, from what sessions are known to hold, and from the network threads.
+pub fn Realm.settle_rates<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    for i in 0..r.sessions.len() {
+        if r.sessions[i].rate.adapt(r.config.state_every) is .Some(interval) {
+            r.post.tell(r.sessions[i].id, .Rate { interval: interval.to_u8() })
+        }
+    }
+    for i in 0..r.hosts.list.len() {
+        let _ = r.hosts.list[i].authority.world.collect()
+        r.reach(i)
+        for k in 0..r.hosts.list[i].seated.len() {
+            let .Some(s) = r.session(r.hosts.list[i].seated[k]) else { continue }
+            let known = std.mem.take(mut r.sessions[s].known)
+            // One that watches is shown another world: what this one names is not kept for it.
+            if r.screens.has(r.sessions[s].id) { known.collect(Reach {}) } else { known.collect(r.hosts.list[i].reach) }
+            r.sessions[s].known = known
+        }
+    }
+    for n in 0..r.given.len() {
+        let given = std.mem.take(mut r.given[n])
+        let gone = given.collect({ hash => is_named(r.hosts, hash) })
+        r.given[n] = given
+        if gone.len() > 0 { r.post.nets[n].push(.Forget(gone)) }
+    }
+}
+
+priv fn is_named<S: std.Storable, C: std.Storable>(hosts: Hosts<S, C>, hash: ig.kernel.ContentHash) -> bool {
+    for i in 0..hosts.list.len() {
+        let h: view Hosted<S, C> = hosts.list[i]
+        if h.reach.contains(hash) { return true }
+    }
+    false
+}
+
+/// What the world at `i` names now.
+priv fn Realm.reach<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, i: u64) -> Vec<ig.kernel.ContentHash> {
+    let roots = r.hosts.list[i].authority.world.roots()
+    let (reach, stamps) = (std.mem.take(mut r.hosts.list[i].reach), r.stamps)
+    reach.follow(r.hosts.list[i].authority.world.nodes, roots, mut stamps)
+    r.hosts.list[i].reach = reach
+    r.stamps = stamps
+    roots
+}
+
+/// The state of every client due one: its view of its partition, with the signals of every tick since its last, its ack,
+/// its queue and its worst margin. `started` is when the tick began. A client whose view is larger than a state may be is
+/// let go.
+pub fn Realm.send_states<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: std.Storable,
+    T: ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut r: Realm<S, C, T>, started: u64) -> Replicated needs { std.tasks.Tasks, std.sys.Clock } {
+    let took = Replicated {}
+    let oversize: Vec<(u64, str)> = []
+    for i in 0..r.hosts.list.len() {
+        let due: u64 = 0
+        for k in 0..r.hosts.list[i].seated.len() {
+            let is_due = match r.session(r.hosts.list[i].seated[k]) {
+                // While it watches, its states are the screening's.
+                .Some(s) => r.sessions[s].rate.is_due(r.ticks) && !r.screens.has(r.sessions[s].id),
+                .None => false,
+            }
+            r.hosts.list[i].viewers[k].due = is_due
+            if is_due { due += 1 }
+        }
+        if due == 0 { continue }
+        let began = std.sys.Clock.now()
+        r.send_content(i)
+        took.content += std.sys.Clock.now() - began
+        took.add(r.build_views(i))
+        took.states += due
+        for k in 0..r.hosts.list[i].seated.len() {
+            if r.hosts.list[i].viewers[k].due { r.send_state(i, k, started, mut oversize) }
+        }
+    }
+    for (id, why) in oversize {
+        if r.end_session(id, .TooSlow) is .Some(s) {
+            r.post.say("${s.actor} (`${s.who.account}`) dropped: $why (${r.sessions.len()} connected)")
+            r.post.kick(id, .Oversize, why)
+        }
+    }
+    took
+}
+
+priv fn Realm.build_views<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: std.Storable,
+    T: ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut r: Realm<S, C, T>, i: u64) -> ig.host.Built needs { std.tasks.Tasks, std.sys.Clock } {
+    let h = std.mem.take(mut r.hosts.list[i].viewers)
+    let views = r.hosts.list[i].views
+    let built = views.build(
+        r.game, mut r.hosts.list[i].replication, r.title, mut r.hosts.list[i].authority.world, mut h,
+        r.hosts.list[i].signals
+    )
+    r.hosts.list[i].views = views
+    r.hosts.list[i].viewers = h
+    built
+}
+
+/// Every due session of partition `i` is sent the content the world names that it lacks.
+priv fn Realm.send_content<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, i: u64) {
+    let roots = r.reach(i)
+    for k in 0..r.hosts.list[i].seated.len() {
+        if !r.hosts.list[i].viewers[k].due { continue }
+        let .Some(s) = r.session(r.hosts.list[i].seated[k]) else { continue }
+        let known = std.mem.take(mut r.sessions[s].known)
+        let hashes = known.missing(r.hosts.list[i].authority.world.nodes, roots)
+        r.sessions[s].known = known
+        if hashes.len() == 0 { continue }
+        let id = r.sessions[s].id
+        let net = id % r.given.len()
+        let given = std.mem.take(mut r.given[net])
+        let nodes: Vec<ig.kernel.Node> = []
+        let size = given.lend(r.hosts.list[i].authority.world.nodes, hashes, mut nodes)
+        r.given[net] = given
+
+        if nodes.len() > 0 { r.post.to(id, .Nodes(nodes)) }
+        r.post.to(id, .Content { session: id, content: QueuedContent { hashes, size } })
+    }
+}
+
+/// The state just built for the session at `k` of partition `i`, on its way.
+priv fn Realm.send_state<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, i: u64, k: u64, started: u64, mut oversize: Vec<(u64, str)>
+) needs { std.sys.Clock } {
+    let id = r.hosts.list[i].seated[k]
+    let tick = r.hosts.list[i].now()
+    let .Some(s) = r.session(id) else { return }
+    let .Some(seat) = r.hosts.list[i].authority.state(r.sessions[s].actor) else { return }
+    r.hosts.list[i].viewers[k].since = tick
+    let size = r.hosts.list[i].viewers[k].snapshot.len()
+    if size > ig.protocol.MAX_SNAPSHOT_BYTES {
+        let name = r.hosts.list[i].name.clone()
+        let most = ig.protocol.MAX_SNAPSHOT_BYTES
+        oversize.push((id, "your view of `$name` is $size bytes, more than a state may carry ($most)"))
+        return
+    }
+    let margin = std.mem.take(mut r.sessions[s].margin)
+    if margin is .Some(worst) { r.sessions[s].peer.margin(worst) }
+    let out = r.post.spares.try_pop() ?? Outgoing {}
+    out.session = id
+    out.cut.take(mut r.hosts.list[i].viewers[k])
+    std.mem.swap(mut out.signals, mut r.hosts.list[i].viewers[k].signals)
+    r.hosts.list[i].viewers[k].signals.clear()
+    out.head = ig.protocol.Head {
+        ack: seat.acked, asked: seat.asked, queued: seat.queued,
+        buffered_ms: margin ?? ig.protocol.LATE_MARGIN_MS,
+    }
+    out.started = started
+    out.handed = std.sys.Clock.now()
+    r.post.states[id % r.post.states.len()].push(out)
+}

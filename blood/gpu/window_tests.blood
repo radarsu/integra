@@ -1,0 +1,125 @@
+/// A real window, on the software renderer: on an X display, and nothing where there is none
+/// (`gpu-run --cpu -- xvfb-run -a blood test gpu/window_tests.blood`).
+namespace ig.gpu
+
+priv extern service Xlib {
+    @indirect fn window(
+        call: u64, display: u64, parent: u64, x: i32, y: i32, width: u32, height: u32, border: u32, ink: u64
+        paper: u64
+    ) -> u64;
+    @indirect fn resize(call: u64, display: u64, window: u64, width: u32, height: u32) -> i32;
+}
+
+/// A window of 64 by 48, on the display the environment names.
+@derive(Copy)
+priv struct XWindow { library: u64, display: u64, window: u64 }
+
+priv fn open_window() -> Option<XWindow> needs { C, Xlib } {
+    let library = C.dlopen(c"libX11.so.6", RTLD_NOW)
+    if library == 0 { return .None }
+    let display = C.make(C.dlsym(library, c"XOpenDisplay"), 0, 0)
+    if display == 0 { return .None }
+    let root = C.make(C.dlsym(library, c"XDefaultRootWindow"), display, 0)
+    let window = Xlib.window(C.dlsym(library, c"XCreateSimpleWindow"), display, root, 0, 0, 64, 48, 0, 0, 0)
+    C.give(C.dlsym(library, c"XMapWindow"), display, window)
+    C.give(C.dlsym(library, c"XSync"), display, 0)
+    .Some(XWindow { library, display, window })
+}
+
+priv fn XWindow.resize(w: XWindow, width: u32, height: u32) needs { C, Xlib } {
+    let _ = Xlib.resize(C.dlsym(w.library, c"XResizeWindow"), w.display, w.window, width, height)
+    C.give(C.dlsym(w.library, c"XSync"), w.display, 0)
+}
+
+/// A green frame, looked at before it is shown.
+priv fn show_green(mut gpu: Gpu, surface: Surface) needs { Driver } {
+    let staging = gpu.create_buffer(.{ size: 256, usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST })
+    let encoder = gpu.encoder("frame")
+    let green = Color { g: 1.0, a: 1.0 }
+    let pass = encoder.render_pass(.{ color: [.{ view: gpu.surface_view(surface), load: .Clear(green) }] })
+    pass.end(mut encoder)
+    encoder.copy_texture_to_buffer(
+        .{ texture: gpu.surface_texture(surface) }, staging, .{ bytes_per_row: 256 }, .{ width: 1, height: 1 },
+    )
+    gpu.submit(move encoder)
+    let readback = gpu.read_buffer(staging, 0, 256)
+    gpu.present(surface)
+    gpu.wait()
+    let texel = gpu.read_bytes(readback)
+    assert texel[0] == 0 && texel[1] == 255 && texel[2] == 0
+}
+
+test "a window is drawn on, resized and let go of" {
+    provide { std.sys.Host, std.Unsafe } { provide { Driver, C, Xlib } {
+        let .Some(w) = open_window() else {
+            assert std.sys.Env.var("DISPLAY") is .None
+            return
+        }
+        let source: SurfaceSource = .Xlib { display: w.display, window: w.window }
+        let instance = start(.{ backend: .Some(.Vulkan), software: true, shows_on: .Some(source.clone()) })?
+        let .Some(best) = instance.best() else { fail Refused { message: "no software renderer (lavapipe)" } }
+        assert instance.adapters[best].kind is .Cpu
+        let gpu = instance.open(best)?
+        let surface = gpu.create_surface(source)
+        let format = gpu.surface_formats(surface)[0]
+        let usage = TextureUsage.RENDER_ATTACHMENT | TextureUsage.COPY_SRC
+        assert gpu.surface_usages(surface) & usage == usage
+        let desc = SurfaceDesc { width: 64, height: 48, format, usage }
+        gpu.configure(surface, desc)
+        for _ in 0..3 {
+            assert gpu.acquire(surface) is .Ready
+            show_green(mut gpu, surface)
+        }
+        // Another size: the surface says so of one of the next frames, and is then laid out anew.
+        w.resize(100, 80)
+        let said = gpu.acquire(surface)
+        for _ in 0..5 {
+            if !(said is .Ready) { break }
+            show_green(mut gpu, surface)
+            said = gpu.acquire(surface)
+        }
+        assert said is .Suboptimal || said is .Outdated
+        gpu.configure(surface, .{ width: 100, height: 80, ..desc })
+        assert gpu.acquire(surface) is .Ready
+        show_green(mut gpu, surface)
+        assert_clean(gpu)
+        // What it cannot be is refused, and so is glass where there is none.
+        gpu.configure(surface, .{ width: 0, ..desc })
+        assert gpu.acquire(surface) is .Failed && gpu.faults.len() == 2
+        gpu.faults.clear()
+        gpu.configure(surface, .{ width: 100, height: 80, alpha: .Premultiplied, ..desc })
+        assert (gpu.acquire(surface) is .Ready) == gpu.surface_transparent(surface)
+        gpu.faults.clear()
+        // The same window for another surface, once the first is let go of; the last with a frame under way.
+        gpu.release_surface(surface)
+        let next = gpu.create_surface(source)
+        gpu.configure(next, .{ width: 100, height: 80, ..desc })
+        assert gpu.acquire(next) is .Ready
+        show_green(mut gpu, next)
+        assert gpu.acquire(next) is .Ready
+        assert_clean(gpu)
+        gpu.close()
+    } }
+}
+
+test "a window whose device goes loses its surface, not the program" {
+    provide { std.sys.Host, std.Unsafe } { provide { Driver, C, Xlib } {
+        let .Some(w) = open_window() else {
+            assert std.sys.Env.var("DISPLAY") is .None
+            return
+        }
+        let source: SurfaceSource = .Xlib { display: w.display, window: w.window }
+        let gpu = software_gpu()?
+        let surface = gpu.create_surface(source)
+        let format = gpu.surface_formats(surface)[0]
+        gpu.configure(surface, .{ width: 64, height: 48, format })
+        assert gpu.acquire(surface) is .Ready
+        lose(gpu)
+        let _ = gpu.create_buffer(.{ size: 16, usage: BufferUsage.COPY_DST })
+        gpu.present(surface)
+        assert gpu.acquire(surface) is .Lost && gpu.lost is .Some
+        gpu.configure(surface, .{ width: 64, height: 48, format })
+        assert gpu.acquire(surface) is .Lost
+        gpu.close()
+    } }
+}

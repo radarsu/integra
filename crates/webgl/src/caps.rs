@@ -2,8 +2,9 @@
 //! wgpu's own GL backend reports it (`wgpu-hal/src/gles/adapter.rs`, then wgpu-core's
 //! `adjust_raw_limits` and `get_texture_format_features`): the same limits, features, downlevel
 //! flags and per-format features. integra-render decides its tier, float targets, MSAA and HDR
-//! format from these, so they decide exactly as they did on wgpu's backend; natively a test
-//! compares every field with wgpu's GL adapter on the same context.
+//! format from these, so they decide exactly as they did on wgpu's backend. Vertex buffers alone
+//! are fewer and narrower than wgpu says: as many as a vertex array is made of here, and as wide
+//! as WebGL lets one be.
 //!
 //! WebGL2 reports itself as OpenGL ES 3.0. Natively the borrowed context may be ES 3.0+ or
 //! desktop GL 3.3+ (wgpu's GL backend takes desktop GL where EGL offers it), and both are probed
@@ -21,8 +22,11 @@ pub(crate) const MAX_TEXTURE_SLOTS: usize = 16;
 pub(crate) const MAX_UNIFORM_SLOTS: usize = 32;
 /// Vertex attribute locations, as wgpu's GL backend caps them.
 pub(crate) const MAX_VERTEX_ATTRIBUTES: usize = 16;
-/// Vertex buffer slots one pipeline may use (wgpu's own maximum).
-pub(crate) const MAX_VERTEX_BUFFERS: usize = 16;
+/// Vertex buffer slots one pipeline may use: what a vertex array's key holds (`vertex`).
+pub(crate) const MAX_VERTEX_BUFFERS: usize = 8;
+/// The most bytes from one vertex to the next: WebGL refuses a stride past 255, and WebGPU's are
+/// multiples of 4.
+pub(crate) const MAX_VERTEX_STRIDE: u32 = 252;
 /// Colour attachments of a render pass (wgpu's own maximum).
 pub(crate) const MAX_COLOR_ATTACHMENTS: usize = 8;
 /// Bind groups of a pipeline layout (wgpu's own maximum).
@@ -296,8 +300,6 @@ impl Caps {
             parallel_shader_compile: extensions.contains("KHR_parallel_shader_compile")
                 || extensions.contains("GL_KHR_parallel_shader_compile"),
         };
-        let vertex_buffer_layout = supported((3, 1), (4, 3)) || extensions.contains("GL_ARB_vertex_attrib_binding");
-
         let max_texture_size = query(glow::MAX_TEXTURE_SIZE);
         let max_uniform_buffers_per_shader_stage =
             query(glow::MAX_VERTEX_UNIFORM_BLOCKS).min(query(glow::MAX_FRAGMENT_UNIFORM_BLOCKS));
@@ -335,17 +337,9 @@ impl Caps {
             } else {
                 0
             },
-            max_vertex_buffers: if vertex_buffer_layout { query(glow::MAX_VERTEX_ATTRIB_BINDINGS) } else { 16 },
+            max_vertex_buffers: MAX_VERTEX_BUFFERS as u32,
             max_vertex_attributes: query(glow::MAX_VERTEX_ATTRIBS).min(MAX_VERTEX_ATTRIBUTES as u32),
-            max_vertex_buffer_array_stride: match (vertex_buffer_layout, full_ver) {
-                (false, _) => !0,
-                (true, None) => query(glow::MAX_VERTEX_ATTRIB_STRIDE),
-                (true, Some(v)) if v >= (4, 4) => match query(glow::MAX_VERTEX_ATTRIB_STRIDE) {
-                    0 => 2048,
-                    stride => stride,
-                },
-                (true, Some(_)) => 2048,
-            },
+            max_vertex_buffer_array_stride: MAX_VERTEX_STRIDE,
             max_immediate_size: 64 * 4,
             min_uniform_buffer_offset_alignment: query(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT),
             min_storage_buffer_offset_alignment: if supports_storage {
@@ -580,7 +574,6 @@ impl std::ops::BitOr for FormatCaps {
 /// wgpu-hal's `adjust_raw_limits`: wgpu's own maximums and WebGPU's adapter guarantees.
 fn adjust_raw_limits(mut limits: wgpu::Limits) -> wgpu::Limits {
     limits.max_bind_groups = limits.max_bind_groups.min(MAX_BIND_GROUPS as u32);
-    limits.max_vertex_buffers = limits.max_vertex_buffers.min(MAX_VERTEX_BUFFERS as u32);
     limits.max_bind_groups_plus_vertex_buffers = limits.max_bind_groups_plus_vertex_buffers.min(24);
     limits.max_color_attachments = limits.max_color_attachments.min(MAX_COLOR_ATTACHMENTS as u32);
     let max_per_stage_resources = limits.max_bindings_per_bind_group / 2;
@@ -604,7 +597,6 @@ fn adjust_raw_limits(mut limits: wgpu::Limits) -> wgpu::Limits {
     limits.max_uniform_buffer_binding_size = limits.max_uniform_buffer_binding_size.min(limits.max_buffer_size);
     limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
     limits.max_storage_buffer_binding_size &= !(u64::from(wgpu::wgt::STORAGE_BINDING_SIZE_ALIGNMENT) - 1);
-    limits.max_vertex_buffer_array_stride &= !(wgpu::VERTEX_ALIGNMENT as u32 - 1);
     let (x, y, z) =
         (limits.max_compute_workgroup_size_x, limits.max_compute_workgroup_size_y, limits.max_compute_workgroup_size_z);
     let m = limits.max_compute_invocations_per_workgroup;

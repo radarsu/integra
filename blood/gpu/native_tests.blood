@@ -1,0 +1,625 @@
+/// The native backend on a software renderer: `gpu-run --cpu -- blood test gpu`.
+namespace ig.gpu
+
+/// The software renderer, opened. These tests never touch a real GPU.
+priv fn software_gpu() -> Gpu needs { Driver } fails { Refused } {
+    let instance = start(.{ backend: .Some(.Vulkan), software: true })?
+    for i in 0..instance.adapters.len() {
+        if instance.adapters[i].kind is .Cpu { return instance.open(i)? }
+    }
+    instance.close()
+    fail Refused { message: "no software renderer (lavapipe)" }
+}
+
+/// Nothing has gone wrong; says what did otherwise.
+priv fn assert_clean(gpu: Gpu) {
+    for fault in gpu.faults { assert fault.message == "" }
+    assert gpu.lost is .None
+}
+
+priv fn read_u32(bytes: [u8], i: u64) -> u32 { std.bytes.load_u32_le(bytes, i * 4) }
+
+priv const DOUBLE_WGSL: str = """
+@group(0) @binding(0) var<storage, read> source: array<u32>;
+@group(0) @binding(1) var<storage, read_write> result: array<u32>;
+struct Step { add: u32 }
+@group(0) @binding(2) var<uniform> step: Step;
+override FACTOR: u32 = 1u;
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    result[id.x] = source[id.x] * FACTOR + step.add;
+}
+"""
+
+test "a compute shader's results come back" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        assert gpu.has(.Baseline)
+        assert gpu.limits.covers(Limits.WEBGPU)
+        assert gpu.format_caps(.Rgba16Float).multisampled && gpu.format_caps(.Rgba32Float).renderable
+        assert !gpu.has(.MultiDrawIndirect) || gpu.has(.IndirectFirstInstance)
+        let numbers: Vec<u32> = [n for n: u32 in 0..64]
+        let source = gpu.create_buffer_of("source", BufferUsage.STORAGE, numbers)
+        let result = gpu.create_buffer(.{ size: 256, usage: BufferUsage.STORAGE | BufferUsage.COPY_SRC })
+        let steps = gpu.create_buffer(.{ size: 512, usage: BufferUsage.UNIFORM | BufferUsage.COPY_DST })
+        gpu.write_buffer(steps, 256, [5u32])
+        let staging = gpu.create_buffer(.{ size: 256, usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST })
+        let layout = gpu.create_bind_group_layout(.{ entries: [
+            .{ binding: 0, stages: ShaderStage.COMPUTE, kind: BindingKind.STORAGE_READ }
+            .{ binding: 1, stages: ShaderStage.COMPUTE, kind: BindingKind.STORAGE }
+            .{ binding: 2, stages: ShaderStage.COMPUTE, kind: .Uniform { dynamic: true, min_size: 4 } }
+        ] })
+        let group = gpu.create_bind_group(.{ layout, entries: [
+            .{ binding: 0, resource: source.whole() }
+            .{ binding: 1, resource: result.whole() }
+            .{ binding: 2, resource: steps.range(0, 4) }
+        ] })
+        let pipeline = gpu.create_compute_pipeline(.{
+            layout: gpu.create_pipeline_layout(.{ groups: [layout] })
+            entry: .{
+                shader: gpu.create_shader(.{ label: "double", wgsl: DOUBLE_WGSL })
+                name: "main"
+                constants: [.{ name: "FACTOR", value: 2.0 }]
+            }
+        })
+        let encoder = gpu.encoder("compute")
+        let pass = encoder.compute_pass(.{ label: "double" })
+        pass.set_pipeline(pipeline)
+        pass.set_bind_group_at(0, group, [256])
+        pass.dispatch(16)
+        pass.end(mut encoder)
+        encoder.copy_buffer(result, 0, staging, 0, 256)
+        gpu.submit(move encoder)
+        let mark = gpu.mark_work()
+        let readback = gpu.read_buffer(staging, 0, 256)
+        assert gpu.read_state(readback) is .Waiting && !gpu.work_done(mark)
+        gpu.wait()
+        assert_clean(gpu)
+        assert gpu.work_done(mark)
+        assert gpu.pipeline_ready(pipeline) is .Some
+        assert gpu.read_state(readback) is .Ready
+        let bytes = gpu.read_bytes(readback)
+        assert bytes.len() == 256
+        for i in 0..64 { assert read_u32(bytes, i) == i.to_u32() * 2 + 5 }
+        gpu.close()
+    }
+}
+
+// Drawing -------------------------------------------------------------------------------------------
+
+/// A target of 16 by 16 texels and the way its texels come back.
+@derive(Copy)
+priv struct Canvas { texture: Texture, view: TextureView, staging: Buffer }
+
+priv fn new_canvas(mut gpu: Gpu, format: TextureFormat) -> Canvas {
+    let texture = gpu.create_texture(.{
+        label: "canvas", width: 16, height: 16, format
+        usage: TextureUsage.RENDER_ATTACHMENT | TextureUsage.COPY_SRC | TextureUsage.TEXTURE_BINDING
+    })
+    let staging = gpu.create_buffer(.{ size: 256 * 16, usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST })
+    Canvas { texture, view: gpu.create_view(texture), staging }
+}
+
+/// Its texels once everything submitted is done, 256 bytes a row.
+priv fn Canvas.pixels(canvas: Canvas, mut gpu: Gpu) -> Vec<u8> needs { Driver } {
+    let encoder = gpu.encoder("read")
+    let rows = Rows { bytes_per_row: 256 }
+    encoder.copy_texture_to_buffer(.{ texture: canvas.texture }, canvas.staging, rows, .{ width: 16, height: 16 })
+    gpu.submit(move encoder)
+    let readback = gpu.read_buffer(canvas.staging, 0, 256 * 16)
+    gpu.wait()
+    assert gpu.read_state(readback) is .Ready
+    let pixels = gpu.read_bytes(readback).to_vec()
+    gpu.release(readback)
+    pixels
+}
+
+priv fn pixel(pixels: [u8], x: u64, y: u64) -> [u8; 4] {
+    let at = y * 256 + x * 4
+    [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+}
+
+priv const RED: [u8; 4] = [255, 0, 0, 255]
+priv const GREEN: [u8; 4] = [0, 255, 0, 255]
+priv const BLUE: [u8; 4] = [0, 0, 255, 255]
+priv const BLACK: [u8; 4] = [0, 0, 0, 255]
+
+priv const FLAT_WGSL: str = """
+struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f }
+@vertex
+fn vertex(
+    @location(0) corner: vec2f, @location(1) offset: vec2f, @location(2) depth: f32, @location(3) color: vec4f,
+) -> Out {
+    return Out(vec4f(corner + offset, depth, 1.0), color);
+}
+@fragment
+fn fragment(in: Out) -> @location(0) vec4f { return in.color; }
+"""
+
+/// What one drawn quarter of the canvas is.
+@derive(Copy, Packed)
+priv struct Tile { offset: ig.math.Vec2, depth: f32, color: [u8; 4] }
+
+@derive(Copy)
+priv struct Flat {
+    pipeline: RenderPipeline
+    corners: Buffer
+    indices: Buffer
+    tiles: Buffer
+}
+
+/// Squares of a quarter of the canvas from its lower left corner up, one an instance.
+priv fn new_flat(mut gpu: Gpu, samples: u32, blend: Option<Blend>) -> Flat {
+    let shader = gpu.create_shader(.{ label: "flat", wgsl: FLAT_WGSL })
+    let tiles = VertexLayout.packed(.Instance, 1, [.Float32x2, .Float32, .Unorm8x4])
+    assert tiles.stride.to_u64() == Packed.size<Tile>()
+    let pipeline = gpu.create_render_pipeline(.{
+        label: "flat"
+        layout: gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader, name: "vertex" }
+        fragment: .Some(.{ shader, name: "fragment" })
+        buffers: [VertexLayout.packed(.Vertex, 0, [.Float32x2]), move tiles]
+        targets: [.{ format: .Rgba8Unorm, blend }]
+        depth: .Some(.{ format: .Depth32Float, compare: .Less })
+        samples
+        cull: .Back
+    })
+    Flat {
+        pipeline
+        corners: gpu.create_buffer_of("corners", BufferUsage.VERTEX, [-1.0f32, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0])
+        indices: gpu.create_buffer_of("indices", BufferUsage.INDEX, [0u16, 1, 2, 0, 2, 3])
+        tiles: gpu.create_buffer_of("tiles", BufferUsage.VERTEX, [
+            Tile { offset: .{}, depth: 0.5, color: RED }
+            Tile { offset: .{ x: 1.0 }, depth: 0.5, color: GREEN }
+            // Behind the red one, so never seen.
+            Tile { offset: .{}, depth: 0.75, color: BLUE }
+            Tile { offset: .{ x: 1.0, y: 1.0 }, depth: 0.25, color: BLUE }
+        ])
+    }
+}
+
+priv fn Flat.bind(flat: Flat, mut pass: RenderPass) {
+    pass.set_pipeline(flat.pipeline)
+    pass.set_vertex_buffer(0, flat.corners)
+    pass.set_vertex_buffer(1, flat.tiles)
+    pass.set_index_buffer(flat.indices, .Uint16)
+}
+
+priv fn new_depth(mut gpu: Gpu, samples: u32) -> TextureView {
+    let texture = gpu.create_texture(.{
+        width: 16, height: 16, samples, format: .Depth32Float, usage: TextureUsage.RENDER_ATTACHMENT
+    })
+    gpu.create_view(texture)
+}
+
+/// The corners of the picture `new_flat`'s four tiles make.
+priv fn assert_tiles(pixels: [u8]) {
+    assert pixel(pixels, 4, 12) == RED
+    assert pixel(pixels, 12, 12) == GREEN
+    assert pixel(pixels, 12, 4) == BLUE
+    assert pixel(pixels, 4, 4) == BLACK
+}
+
+test "a triangle covers the texels inside it" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        let canvas = new_canvas(mut gpu, .Rgba8Unorm)
+        let shader = gpu.create_shader(.{ wgsl: """
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i32(i) - 1), f32(i32(i & 1u) * 2 - 1), 0.0, 1.0);
+}
+@fragment fn fragment() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+""" })
+        let pipeline = gpu.create_render_pipeline(.{
+            layout: gpu.create_pipeline_layout(.{ groups: [] })
+            vertex: .{ shader, name: "vertex" }
+            fragment: .Some(.{ shader, name: "fragment" })
+            targets: [.{ format: .Rgba8Unorm }]
+        })
+        let encoder = gpu.encoder("triangle")
+        let pass = encoder.render_pass(.{ color: [.{ view: canvas.view, load: .Clear(.{ r: 1.0, a: 1.0 }) }] })
+        pass.set_pipeline(pipeline)
+        pass.draw(3)
+        pass.end(mut encoder)
+        gpu.submit(move encoder)
+        let pixels = canvas.pixels(mut gpu)
+        assert_clean(gpu)
+        // Corners at the lower left and right and the middle of the top.
+        assert pixel(pixels, 8, 8) == GREEN && pixel(pixels, 8, 1) == GREEN && pixel(pixels, 1, 15) == GREEN
+        assert pixel(pixels, 0, 0) == RED && pixel(pixels, 15, 0) == RED && pixel(pixels, 1, 8) == RED
+        gpu.close()
+    }
+}
+
+test "buffers, instances and depth, drawn directly, indirectly and from a bundle" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        let flat = new_flat(mut gpu, 1, .None)
+        let depth = new_depth(mut gpu, 1)
+        // Two draws of indices, instances, first index, base vertex and first instance.
+        let arguments = gpu.create_buffer_of("arguments", BufferUsage.INDIRECT, [6u32, 1, 0, 0, 0, 6, 3, 0, 0, 1])
+        let recorded = gpu.begin_bundle(.{ color: [.Rgba8Unorm], depth: .Some(.Depth32Float) })
+        flat.bind(mut recorded)
+        recorded.draw_indexed(6, 4)
+        let bundle = gpu.end_bundle(move recorded)
+        for way: u32 in 0..4 {
+            let canvas = new_canvas(mut gpu, .Rgba8Unorm)
+            let encoder = gpu.encoder("tiles")
+            let pass = encoder.render_pass(.{
+                label: "tiles"
+                color: [.{ view: canvas.view, load: .Clear(.{ a: 1.0 }) }]
+                depth: .Some(.{ view: depth })
+            })
+            if way == 0 {
+                pass.execute_bundles([bundle])
+            } else {
+                flat.bind(mut pass)
+                if way == 1 { for i: u32 in 0..4 { pass.draw_indexed(6, 1, 0, 0, i) } }
+                if way == 2 { pass.draw_indexed_indirect(arguments, 0, 2) }
+                if way == 3 {
+                    pass.draw_indexed_indirect(arguments, 0)
+                    pass.draw_indexed_indirect(arguments, 20)
+                }
+            }
+            pass.end(mut encoder)
+            gpu.submit(move encoder)
+            let pixels = canvas.pixels(mut gpu)
+            assert_clean(gpu)
+            assert_tiles(pixels)
+        }
+        gpu.close()
+    }
+}
+
+test "multisampled drawing is blended, clipped and resolved" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        let flat = new_flat(mut gpu, 4, .Some(Blend.PREMULTIPLIED))
+        let canvas = new_canvas(mut gpu, .Rgba8Unorm)
+        let samples = gpu.create_texture(.{
+            width: 16, height: 16, samples: 4, format: .Rgba8Unorm, usage: TextureUsage.RENDER_ATTACHMENT
+        })
+        let depth = new_depth(mut gpu, 4)
+        let encoder = gpu.encoder("samples")
+        let pass = encoder.render_pass(.{
+            color: [
+                .{
+                    view: gpu.create_view(samples), resolve: .Some(canvas.view)
+                    load: .Clear(.{ a: 1.0 }), store: false
+                }
+            ]
+            depth: .Some(.{ view: depth, store: false })
+        })
+        flat.bind(mut pass)
+        pass.set_viewport(0.0, 0.0, 16.0, 16.0)
+        pass.set_scissor(0, 0, 14, 16)
+        pass.draw_indexed(6, 4)
+        pass.end(mut encoder)
+        gpu.submit(move encoder)
+        let pixels = canvas.pixels(mut gpu)
+        assert_clean(gpu)
+        assert_tiles(pixels)
+        assert pixel(pixels, 15, 12) == BLACK
+        gpu.close()
+    }
+}
+
+test "textures are written, sampled, stored to and copied" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        let canvas = new_canvas(mut gpu, .Rgba8Unorm)
+        // Two layers of two by two texels, the second green, with one row of slack between rows.
+        let picture = gpu.create_texture(.{
+            width: 2, height: 2, layers: 2, format: .Rgba8UnormSrgb, view_formats: [.Rgba8Unorm]
+            usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST
+        })
+        let texels: Vec<u8> = []
+        for i: u32 in 0..8 { texels.push_bytes(if i < 4 { RED } else { GREEN }) }
+        gpu.write_texture(.{ texture: picture }, texels, .{ bytes_per_row: 8 }, .{ width: 2, height: 2, layers: 2 })
+        let volume = gpu.create_texture(.{
+            width: 4, height: 4, layers: 4, dimension: .D3, format: .Rgba16Float
+            usage: TextureUsage.TEXTURE_BINDING | TextureUsage.STORAGE_BINDING
+        })
+        assert gpu.texture_info(volume) is .Some(info) && info.layers == 4 && info.format is .Rgba16Float
+        let linear = gpu.create_sampler(.{ mag: .Linear, min: .Linear, address_u: .Repeat })
+        let all = ShaderStage.COMPUTE | ShaderStage.FRAGMENT
+        let fill = gpu.create_bind_group_layout(.{ entries: [.{
+            binding: 0, stages: ShaderStage.COMPUTE
+            kind: .StorageTexture { format: .Rgba16Float, access: .WriteOnly, dimension: .D3 }
+        }] })
+        let show = gpu.create_bind_group_layout(.{ entries: [
+            .{ binding: 0, stages: all, kind: BindingKind.texture(.Float, .D2Array) }
+            .{ binding: 1, stages: all, kind: BindingKind.texture(.Float, .D3) }
+            .{ binding: 2, stages: all, kind: .Sampler(.Filtering) }
+        ] })
+        let shader = gpu.create_shader(.{ wgsl: """
+@group(0) @binding(0) var filled: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4)
+fn fill(@builtin(global_invocation_id) at: vec3u) { textureStore(filled, at, vec4f(0.0, 0.0, 1.0, 1.0)); }
+
+@group(0) @binding(0) var picture: texture_2d_array<f32>;
+@group(0) @binding(1) var volume: texture_3d<f32>;
+@group(0) @binding(2) var smooth_sampler: sampler;
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let uv = at.xy / 16.0;
+    if at.y > 8.0 { return textureSampleLevel(volume, smooth_sampler, vec3f(uv, 0.5), 0.0); }
+    return textureSampleLevel(picture, smooth_sampler, uv, u32(at.x > 8.0), 0.0);
+}
+""" })
+        let filling = gpu.create_compute_pipeline(.{
+            layout: gpu.create_pipeline_layout(.{ groups: [fill] }), entry: .{ shader, name: "fill" }
+        })
+        let showing = gpu.create_render_pipeline(.{
+            layout: gpu.create_pipeline_layout(.{ groups: [show] })
+            vertex: .{ shader, name: "vertex" }, fragment: .Some(.{ shader, name: "fragment" })
+            targets: [.{ format: .Rgba8Unorm }]
+        })
+        let volume_view = gpu.create_view(volume)
+        assert gpu.texture_of(volume_view) == .Some(volume)
+        let filled = gpu.create_bind_group(.{ layout: fill, entries: [.{ binding: 0, resource: .View(volume_view) }] })
+        let picture_view = gpu.create_view_of(picture, .{ format: .Some(.Rgba8Unorm) })
+        let shown = gpu.create_bind_group(.{ layout: show, entries: [
+            .{ binding: 0, resource: .View(picture_view) }
+            .{ binding: 1, resource: .View(volume_view) }
+            .{ binding: 2, resource: .Sampler(linear) }
+        ] })
+        // A bind group keeps what it names: letting go of the rest is harmless.
+        gpu.release(volume_view)
+        gpu.release(volume)
+        gpu.release(picture_view)
+        gpu.release(picture)
+        gpu.release(shader)
+        let drawn = new_canvas(mut gpu, .Rgba8Unorm)
+        let encoder = gpu.encoder("textures")
+        let compute = encoder.compute_pass(.{})
+        compute.set_pipeline(filling)
+        compute.set_bind_group(0, filled)
+        compute.dispatch(1)
+        compute.end(mut encoder)
+        let pass = encoder.render_pass(.{ color: [.{ view: drawn.view }] })
+        pass.set_pipeline(showing)
+        pass.set_bind_group(0, shown)
+        pass.draw(3)
+        pass.end(mut encoder)
+        encoder.copy_texture(.{ texture: drawn.texture }, .{ texture: canvas.texture }, .{ width: 16, height: 16 })
+        gpu.submit(move encoder)
+        let pixels = canvas.pixels(mut gpu)
+        assert gpu.faults.len() == 1 && gpu.faults[0].message.contains("COPY_DST")
+        gpu.faults.clear()
+        let copied = drawn.pixels(mut gpu)
+        assert_clean(gpu)
+        assert pixels.len() == copied.len()
+        gpu.close()
+    }
+}
+
+// Data, time and mistakes ---------------------------------------------------------------------------
+
+priv const SCALE_WGSL: str = """
+override factor: u32 = 2u;
+@group(0) @binding(0) var<storage, read_write> values: array<u32>;
+@group(0) @binding(1) var<uniform> plus: vec4u;
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) id: vec3u) { values[id.x] = values[id.x] * factor + plus.x; }
+"""
+
+test "copies, clears, dynamic offsets, overrides and writes between encoders keep their order" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        let layout = gpu.create_bind_group_layout(.{ entries: [
+            .{ binding: 0, stages: ShaderStage.COMPUTE, kind: BindingKind.STORAGE }
+            .{ binding: 1, stages: ShaderStage.COMPUTE, kind: BindingKind.UNIFORM_DYNAMIC }
+        ] })
+        let pipeline = gpu.create_compute_pipeline(.{
+            layout: gpu.create_pipeline_layout(.{ groups: [layout] })
+            entry: .{
+                shader: gpu.create_shader(.{ wgsl: SCALE_WGSL }), name: "main"
+                constants: [.{ name: "factor", value: 3.0 }]
+            }
+        })
+        let values = gpu.create_buffer(.{
+            size: 16, usage: BufferUsage.STORAGE | BufferUsage.COPY_SRC | BufferUsage.COPY_DST
+        })
+        let plus = gpu.create_buffer(.{ size: 512, usage: BufferUsage.UNIFORM | BufferUsage.COPY_DST })
+        gpu.write_buffer(plus, 0, [1u32, 0, 0, 0])
+        gpu.write_buffer(plus, 256, [5u32, 0, 0, 0])
+        let group = gpu.create_bind_group(.{ layout, entries: [
+            .{ binding: 0, resource: values.whole() }
+            .{ binding: 1, resource: plus.range(0, 16) }
+        ] })
+        let staging = gpu.create_buffer(.{ size: 32, usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST })
+        for round: u32 in 0..2 {
+            let place = gpu.write_in_place(values, 0, 16)
+            for i: u32 in 0..4 { Packed.put(round * 10 + i, mut place, i.to_u64() * 4) }
+            let encoder = gpu.encoder("round")
+            let pass = encoder.compute_pass(.{})
+            pass.set_pipeline(pipeline)
+            pass.set_bind_group_at(0, group, [round * 256])
+            pass.dispatch(1)
+            pass.end(mut encoder)
+            encoder.copy_buffer(values, 0, staging, round.to_u64() * 16, 16)
+            encoder.clear_buffer(staging, round.to_u64() * 16 + 12, 4)
+            gpu.submit(move encoder)
+        }
+        let readback = gpu.read_buffer(staging, 0, 32)
+        let mark = gpu.mark_work()
+        assert !gpu.work_done(mark)
+        gpu.wait()
+        assert_clean(gpu)
+        assert gpu.work_done(mark)
+        let bytes = gpu.read_bytes(readback)
+        // Three times 0, 1, 2 and one more; then three times 10, 11, 12 and five more.
+        let expected = [1u32, 4, 7, 0, 35, 38, 41, 0]
+        for i in 0..expected.len() {
+            assert read_u32(bytes, i) == expected[i]
+        }
+        gpu.close()
+    }
+}
+
+test "a pass is timed" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        assert gpu.has(.TimestampQuery) && gpu.timestamp_period > 0.0
+        let times = gpu.create_query_set("times", 2)
+        let resolved = gpu.create_buffer(.{ size: 16, usage: BufferUsage.QUERY_RESOLVE | BufferUsage.COPY_SRC })
+        let staging = gpu.create_buffer(.{ size: 16, usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST })
+        let canvas = new_canvas(mut gpu, .Rgba8Unorm)
+        let encoder = gpu.encoder("timed")
+        let pass = encoder.render_pass(.{
+            color: [.{ view: canvas.view }], timestamps: .Some(.{ set: times, begin: .Some(0), end: .Some(1) })
+        })
+        pass.end(mut encoder)
+        encoder.resolve_queries(times, 0, 2, resolved)
+        encoder.copy_buffer(resolved, 0, staging, 0, 16)
+        gpu.submit(move encoder)
+        let readback = gpu.read_buffer(staging, 0, 16)
+        gpu.wait()
+        assert_clean(gpu)
+        let bytes = gpu.read_bytes(readback)
+        assert read_u32(bytes, 0) != 0 && read_u32(bytes, 2) != 0
+        gpu.close()
+    }
+}
+
+test "what the driver refuses is told, and nothing else is lost" {
+    provide { Driver } {
+        let gpu = software_gpu()?
+        // In a scope, a shader that does not compile stays out of the faults.
+        gpu.push_error_scope()
+        let _ = gpu.create_shader(.{ label: "broken", wgsl: "fn main() { let a: u32 = 1.5; }" })
+        let broken = gpu.pop_error_scope()
+        gpu.push_error_scope()
+        let fine = gpu.pop_error_scope()
+        assert gpu.scope_state(broken) is .Waiting
+        gpu.flush()
+        assert gpu.scope_state(broken) is .Failed && gpu.scope_message(broken).contains("broken")
+        assert gpu.scope_state(fine) is .Ready && gpu.scope_message(fine) == ""
+        assert_clean(gpu)
+
+        // The same fault again and again is one, and commands that did not record well are not run.
+        let canvas = new_canvas(mut gpu, .Rgba8Unorm)
+        let other = new_canvas(mut gpu, .Rgba8Unorm)
+        for _ in 0..3 {
+            let encoder = gpu.encoder("wrong")
+            let whole = Extent { width: 16, height: 16 }
+            encoder.copy_texture(.{ texture: canvas.texture }, .{ texture: other.texture }, whole)
+            gpu.submit(move encoder)
+        }
+        gpu.flush()
+        assert gpu.faults.len() == 1 && gpu.faults[0].count == 3 && gpu.faults[0].message.contains("COPY_DST")
+        gpu.faults.clear()
+
+        // A handle that was let go of names nothing, even when its place is used again.
+        gpu.release(canvas.view)
+        assert !gpu.is_live(canvas.view)
+        let next = gpu.create_view(other.texture)
+        assert next != canvas.view && gpu.is_live(next)
+        let encoder = gpu.encoder("stale")
+        let pass = encoder.render_pass(.{ color: [.{ view: canvas.view }] })
+        pass.draw(3)
+        pass.end(mut encoder)
+        gpu.submit(move encoder)
+        // Neither does one that was destroyed.
+        let buffer = gpu.create_buffer(.{ size: 16, usage: BufferUsage.COPY_DST | BufferUsage.MAP_READ })
+        gpu.destroy_buffer(buffer)
+        gpu.write_buffer(buffer, 0, [1u32])
+        let readback = gpu.read_buffer(buffer, 0, 16)
+        gpu.wait()
+        assert gpu.read_state(readback) is .Failed && gpu.read_bytes(readback).len() == 0
+        assert gpu.faults.len() == 3
+        assert gpu.faults[0].message.starts_with("render_pass: handle")
+        assert gpu.faults[1].message.starts_with("write_buffer: handle")
+        gpu.faults.clear()
+        assert canvas_works(mut gpu, other)
+
+        // Who waits for a pipeline hears of it even if its shader was let go of.
+        let shader = gpu.create_shader(.{ label: "gone", wgsl: DOUBLE_WGSL })
+        gpu.release(shader)
+        let layout = gpu.create_pipeline_layout(.{ groups: [] })
+        let compute = gpu.create_compute_pipeline(.{ layout, entry: .{ shader, name: "main" } })
+        let render = gpu.create_render_pipeline(.{
+            layout, vertex: .{ shader, name: "main" }, targets: [.{ format: .Rgba8Unorm }]
+        })
+        gpu.flush()
+        assert gpu.pipeline_ready(compute) is .Some && gpu.pipeline_ready(render) is .Some
+        assert gpu.faults.len() == 2 && gpu.faults[0].message.starts_with("compute_pipeline: handle")
+        gpu.close()
+    }
+}
+
+/// Clears it and looks.
+priv fn canvas_works(mut gpu: Gpu, canvas: Canvas) -> bool needs { Driver } {
+    let encoder = gpu.encoder("clear")
+    let pass = encoder.render_pass(.{ color: [.{ view: canvas.view, load: .Clear(.{ g: 1.0, a: 1.0 }) }] })
+    pass.end(mut encoder)
+    gpu.submit(move encoder)
+    pixel(canvas.pixels(mut gpu), 3, 3) == GREEN && gpu.faults.is_empty()
+}
+
+/// Ends the device under `gpu`, as a driver's reset does.
+priv fn lose(gpu: Gpu) needs { C, std.Unsafe } {
+    C.end(C.dlsym(open_library(), c"wgpuDeviceDestroy"), at_address<Memory>(gpu.state).read().device)
+}
+
+test "a device that is gone is told once, and what is asked of it after is not the end of the program" {
+    provide { std.Unsafe } { provide { Driver, C } {
+        let gpu = software_gpu()?
+        let canvas = new_canvas(mut gpu, .Rgba8Unorm)
+        let staging = gpu.create_buffer(.{ size: 16, usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST })
+        assert canvas_works(mut gpu, canvas)
+        lose(gpu)
+        // It is noticed by the first thing that is made: before anything is submitted.
+        let buffer = gpu.create_buffer(.{ size: 16, usage: BufferUsage.COPY_DST })
+        for frame in 0..3 {
+            gpu.write_buffer(buffer, 0, [1u32])
+            let encoder = gpu.encoder("after")
+            let pass = encoder.render_pass(.{ color: [.{ view: canvas.view, load: .Clear(.{ g: 1.0, a: 1.0 }) }] })
+            pass.end(mut encoder)
+            gpu.submit(move encoder)
+            let readback = gpu.read_buffer(staging, 0, 16)
+            gpu.push_error_scope()
+            let scope = gpu.pop_error_scope()
+            if frame == 1 { gpu.wait() } else { gpu.flush() }
+            // Whoever awaits something is told that it does not come.
+            assert gpu.read_state(readback) is .Failed && !(gpu.scope_state(scope) is .Waiting)
+            assert gpu.lost is .Some
+            assert gpu.faults.is_empty()
+            gpu.release(readback)
+        }
+        gpu.release(staging)
+        gpu.destroy_buffer(buffer)
+        gpu.close()
+    } }
+}
+
+test "what the driver says of a device or of memory it lacks is not taken for a mistake" {
+    // (`WGPUErrorType_Validation`, `_OutOfMemory` and `_Internal`.)
+    let caused = "Validation Error\n\nCaused by:\n  In wgpuDeviceCreateTexture\n   "
+    assert fault_kind(2, "$caused Parent device is lost\n") is .None
+    assert fault_kind(2, "$caused Not enough memory left.\n") == .Some(.OutOfMemory)
+    assert fault_kind(2, "$caused Dimension X is zero\n") == .Some(.Validation)
+    assert fault_kind(3, "Out of Memory") == .Some(.OutOfMemory) && fault_kind(4, "") == .Some(.Internal)
+}
+
+test "a readback under way when the device goes is told to have failed" {
+    provide { std.Unsafe } { provide { Driver, C } {
+        let gpu = software_gpu()?
+        let staging = gpu.create_buffer(.{ size: 16, usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST })
+        let readback = gpu.read_buffer(staging, 0, 16)
+        let _ = gpu.create_buffer(.{ size: 16, usage: BufferUsage.COPY_DST })
+        lose(gpu)
+        gpu.flush()
+        assert gpu.lost is .Some && gpu.read_state(readback) is .Failed
+        gpu.close()
+        // Closing one that was not lost says nothing of the kind.
+        let gpu = software_gpu()?
+        let _ = gpu.create_buffer(.{ size: 16, usage: BufferUsage.COPY_DST })
+        gpu.flush()
+        assert_clean(gpu)
+        gpu.close()
+    } }
+}

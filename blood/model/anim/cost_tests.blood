@@ -1,0 +1,149 @@
+/// What animation costs: nothing of what runs for every figure every frame allocates once warm, and
+/// each part's time, to set against the Rust's (the oracle's `bench`).
+namespace ig.model.anim
+
+/// One of everything a figure needs, and a thousand frames of a walk about.
+priv struct Troupe {
+    moveset: Moveset
+    rig: Humanoid
+    steps: Vec<(f32, Going)>
+    figure: Figure = Figure.new(0.0)
+    sample: Sample = Sample.new(0)
+    pose: ig.model.Pose = ig.model.Pose { rotations: [] }
+    joints: Vec<ig.model.Rigid> = []
+    beast: Rig
+    poses: Named<Posture>
+    solver: Solver = Solver {}
+    graph: Graph
+    machine: Machine
+    params: Params
+    posture: Posture
+    inertia: Inertia = Inertia {}
+    lying: ig.model.Rigid = ig.model.Rigid.IDENTITY
+    still: ig.model.Pose = ig.model.Pose { rotations: [] }
+    leap: KeyframeFile
+}
+
+priv fn troupe() -> Troupe needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Error } {
+    let files = motion_files()?
+    let walk = Walk { r: ig.math.Rng.seeded(30) }
+    let steps: Vec<(f32, Going)> = []
+    for i in 0u64..1_000 { steps.push(walk_on(mut walk, i)) }
+    let (beast, poses) = quadruped()?
+    let graph = Graph.parse(GRAPH, beast)?
+    let machine = graph.machine()
+    let params = graph.params()
+    let posture = poses.items[0]
+    Troupe {
+        moveset: Moveset.load("characters/gait.json", { path => files.get_cloned(path) })?,
+        rig: Humanoid.bind(person(0.2)), steps: move steps, beast: move beast, poses: move poses, graph: move graph,
+        machine: move machine, params: move params, posture,
+        leap: KeyframeFile.parse(read_data("characters/motion/leap.json")?)?,
+    }
+}
+
+/// The game's own node, laying nothing.
+priv struct Quiet {}
+
+impl Nodes for Quiet { fn node(mut n: Quiet, _: u64, _: f32, _: Params, _: Named<Posture>, mut out: Posture) {} }
+
+priv fn advance_all(mut t: Troupe) {
+    for i in 0u64..1_000 {
+        let (dt, going) = t.steps[i]
+        t.figure.advance(dt, going, 0.1, t.rig, t.moveset)
+    }
+}
+
+priv fn figure_all(mut t: Troupe) {
+    for i in 0u64..1_000 {
+        let (dt, going) = t.steps[i]
+        t.figure.advance(dt, going, 0.1, t.rig, t.moveset)
+        t.figure.pose_into(t.rig, t.moveset, Taken {}, { _ => {} }, { x, _ => 0.1 * x }, 0.0, mut t.pose, mut t.joints)
+    }
+}
+
+priv fn sample_all(mut t: Troupe) {
+    if t.moveset.idle is .Some(clip) { for i in 0u64..1_000 { clip.sample(i.to_f32() * 0.003, mut t.sample) } }
+}
+
+priv fn solve_all(mut t: Troupe) {
+    let n = t.poses.len()
+    for i in 0u64..1_000 {
+        let p = t.poses.items[i % n].blend(t.poses.items[(i * 7 + 1) % n], 0.3)
+        t.solver.solve(t.beast, p, mut t.pose)
+    }
+}
+
+priv fn graph_all(mut t: Troupe) {
+    let action = t.graph.param("action") ?? 99
+    let speed = t.graph.param("speed") ?? 99
+    let quiet = Quiet {}
+    for i in 0u64..1_000 {
+        t.params.set(action, (i / 20 % 3).to_f32())
+        t.params.set(speed, (i % 7).to_f32())
+        t.graph.step(mut t.machine, mut t.params, 0.016)
+        t.graph.evaluate(t.machine, t.params, mut quiet, mut t.posture)
+    }
+}
+
+priv fn inertia_all(mut t: Troupe) {
+    if t.still.rotations.is_empty() { t.still = t.pose.clone() }
+    for i in 0u64..1_000 {
+        if i % 30 == 0 { t.inertia.start(t.still, t.lying, 0.4, .None, 0.016) }
+        let _ = std.slice.copy_from(mut t.pose.rotations.view_of_mut(), t.still.rotations.view_of())
+        t.inertia.apply(mut t.pose, mut t.lying, 0.016)
+    }
+}
+
+priv fn compile_leap(t: Troupe) {
+    let _ = try { t.leap.track()?.frames.len() } catch { Error { why } => why.len() }
+}
+
+priv fn every_part(mut t: Troupe) {
+    figure_all(mut t)
+    sample_all(mut t)
+    solve_all(mut t)
+    graph_all(mut t)
+    inertia_all(mut t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn once_warm(mut t: Troupe) { every_part(mut t) }
+
+test "a figure is moved, posed and blended without touching the heap once warm" {
+    provide { std.sys.SystemFs } {
+        let t = troupe()?
+        every_part(mut t)
+        let before = std.perf.heap_allocs()
+        once_warm(mut t)
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+/// The best of 200 goes at `run` over a warm troupe, ns for each of the `per` things it does.
+priv fn cost(mut t: Troupe, per: u64, run: (mut Troupe) -> ()) -> u64 {
+    run(mut t)
+    let best = std.u64.MAX
+    for _ in 0u64..200 {
+        let from = std.perf.now_ns()
+        run(mut t)
+        best = std.num.min(best, std.perf.now_ns() - from)
+    }
+    best / per
+}
+
+/// The times themselves (`blood bench` leaves out what reads files). Run it with `--release`.
+test "a figure's frame costs microseconds" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let t = troupe()?
+        let figure = cost(mut t, 1_000, { t => figure_all(mut t) })
+        let said = "ns: advance ${cost(mut t, 1_000, { t => advance_all(mut t) })}, figure $figure"
+        said.push(", sample ${cost(mut t, 1_000, { t => sample_all(mut t) })}")
+        said.push(", blend and solve ${cost(mut t, 1_000, { t => solve_all(mut t) })}")
+        said.push(", graph ${cost(mut t, 1_000, { t => graph_all(mut t) })}")
+        said.push(", inertia ${cost(mut t, 1_000, { t => inertia_all(mut t) })}")
+        said.push(", compile a leap ${cost(mut t, 1, { t => compile_leap(t) })}")
+        std.sys.Stdio.eprintln(said)
+        assert figure < 50_000
+    }
+}

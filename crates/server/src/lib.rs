@@ -288,7 +288,7 @@ pub struct Args {
     /// Players this node seats at most (bots not counted).
     #[arg(long, default_value_t = 32)]
     pub max_players: usize,
-    /// Open connections allowed from one address (players behind one router share one).
+    /// Open connections allowed from one address (players behind one router share one), or one IPv6 /64.
     #[arg(long, default_value_t = 8)]
     pub max_connections_per_ip: usize,
     /// Reverse proxies in front of this server (an address, or a network as `address/prefix`;

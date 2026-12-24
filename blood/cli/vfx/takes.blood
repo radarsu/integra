@@ -1,0 +1,197 @@
+/// A whole take of a plan at one quality ([[record]]): every subject's sheet pictures and its film's frames, each measured
+/// against its empty stage as it is made, and the sheets they are laid out on.
+namespace ig.cli
+
+/// A film being written to `path`: raw frames piped to `ffmpeg`.
+priv fn open_film(path: str, width: u32, height: u32, fps: u32) -> std.sys.PipeChild
+    needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in [
+        "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${width}x$height", "-r", "$fps", "-i", "-"
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", path.clone()
+    ] { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_stdin(cmd) catch { why => fail film_failed(why) }
+}
+priv fn film_failed(why: std.sys.IoError) -> Failed { Failed { why: "ffmpeg: ${why.kind}" } }
+
+/// One subject's take at one quality.
+struct Take {
+    /// The sheet's pictures: the ages across, a row of them over each backdrop.
+    cells: Vec<Image> = []
+    /// The same pictures as they were measured (`--masks`).
+    masks: Vec<Image> = []
+    pictures: Vec<LookPicture> = []
+    /// Its cost at each age, and the dearest of each count.
+    costs: Vec<(f32, ig.vfx.Cost)> = []
+    most: ig.vfx.Cost = ig.vfx.Cost {}
+    /// Its look over time over each backdrop: the film's frames over the first where a film is made, else the sheet's
+    /// ages.
+    series: Vec<LookSeries> = []
+}
+
+/// The plan shot at the quality `s` is set to: every subject's sheet, and, with `film` (its file and pictures a second),
+/// a film of the whole span over the first backdrop, the subjects side by side under their names where there are several.
+/// Over a backdrop with no film, a few more pictures are taken wherever a pop may hide between two ages. `masks`: keep
+/// what was measured.
+fn record(mut s: Shoot, film: Option<(str, u32)>, masks: bool) -> Vec<Take>
+    needs { ig.gpu.Driver, std.sys.Process } fails { Failed } {
+    let takes: Vec<Take> = []
+    for i in 0..s.plan.subjects.len() {
+        let subject = s.plan.subjects[i].clone()
+        let take = s.sheet_take(subject, masks)?
+        // Where no film will time it.
+        for k in (if film is .Some(_) { 1u64 } else { 0 })..take.series.len() { s.find_pops(subject, mut take.series[k])? }
+        takes.push(take)
+    }
+    if film is .Some((path, fps)) {
+        let filmed = s.film(path, fps)?
+        for i in 0..takes.len() {
+            takes[i].series[0] = LookSeries {
+                backdrop: s.plan.backdrops[0], film: .Some(fps), samples: std.mem.take(mut filmed[i])
+            }
+        }
+    }
+    takes
+}
+
+/// `subject` at every age over every backdrop, each picture measured.
+priv fn Shoot.sheet_take(
+    mut s: Shoot, subject: Subject, masks: bool,
+) -> Take needs { ig.gpu.Driver } fails { Failed } {
+    let (ages, backdrops) = (s.plan.ages.clone(), s.plan.backdrops.clone())
+    let metres = s.plan.metres_per_pixel()
+    let take = Take {}
+    for backdrop in backdrops { take.series.push(LookSeries { backdrop, film: .None, samples: [] }) }
+    // Each age over every backdrop at once: where its body is over either is its footprint.
+    let rows: Vec<Vec<(Image, Option<Image>, Look)>> = [[] for _ in backdrops]
+    for age in ages {
+        let shots: Vec<Shot> = []
+        let bodies: Vec<Vec<bool>> = []
+        let footprint: Vec<bool> = Vec.filled(s.plan.size.0.to_u64() * s.plan.size.1.to_u64(), false)
+        for backdrop in backdrops {
+            let shot = s.shot(subject, age, backdrop)?
+            let body = look_body(shot.image, shot.lit, s.thresholds)
+            for i in 0..body.len() { if body[i] { footprint[i] = true } }
+            shots.push(shot)
+            bodies.push(body)
+        }
+        take.most = take.most.most(shots[0].cost)
+        take.costs.push((age, shots[0].cost))
+        for k in 0..backdrops.len() {
+            let shot = shots[k]
+            let look = look_measure(shot.image, shot.empty, shot.lit, bodies[k], footprint, s.thresholds, metres)
+            s.fire_alone(subject, age, backdrops[k], shot, mut look)?
+            s.soft(subject, age, backdrops[k], shot, mut look)?
+            let mask: Option<Image> = if masks {
+                .Some(look_masked(shot.image, shot.empty, bodies[k], s.thresholds, look))
+            } else { .None }
+            rows[k].push((shot.image.clone(), mask, look))
+        }
+    }
+    for k in 0..backdrops.len() {
+        for i in 0..ages.len() {
+            let (image, mask, look) = rows[k][i]
+            take.cells.push(image.clone())
+            if mask is .Some(m) { take.masks.push(m.clone()) }
+            take.pictures.push(LookPicture { age: ages[i], backdrop: backdrops[k], look })
+            take.series[k].samples.push((ages[i], look))
+        }
+        take.series[k].samples.sort_by { a, b => in_order(a.0.to_f64(), b.0.to_f64()) }
+    }
+    take
+}
+
+/// Finds the pops between a sheet's ages: every gap the body falls far over is halved, keeping the half it falls more in,
+/// down to one frame. A pop is still all there.
+priv fn Shoot.find_pops(
+    mut s: Shoot, subject: Subject, mut series: LookSeries,
+) needs { ig.gpu.Driver } fails { Failed } {
+    let ends: Option<f32> = if subject.lasts.is_finite() { .Some(subject.lasts) } else { .None }
+    let peak = look_peak(series.samples)
+    for gap in look_suspects(series.samples, ends) {
+        let g = gap
+        while g.to - g.from > LOOK_FRAME * 1.01 {
+            let middle = (g.from + g.to) * 0.5
+            let shot = s.shot(subject, middle, series.backdrop)?
+            let there = share_masked(look_body(shot.image, shot.lit, s.thresholds))
+            if g.body - there >= there - g.left {
+                g.to = middle
+                g.left = there
+            } else {
+                g.from = middle
+                g.body = there
+            }
+        }
+        // Of its largest body: between two ages it may have been larger than at either.
+        series.pops.push(LookDrop {
+            share: (g.body - g.left) / peak.max(g.body), age: g.to, from: g.body, to: g.left
+        })
+    }
+}
+
+/// The whole span at a steady rate over the first backdrop, written to `path`; each subject's look at every frame.
+priv fn Shoot.film(mut s: Shoot, path: str, fps: u32) -> Vec<Vec<(f32, Look)>>
+    needs { ig.gpu.Driver, std.sys.Process } fails { Failed } {
+    let (width, height) = s.plan.size
+    let subjects = s.plan.subjects.clone()
+    let film = open_film(path, width * subjects.len().to_u32(), height, fps)?
+    let looks = try s.film_frames(subjects, fps, mut film)
+    if looks is .Err(why) {
+        film.abort()
+        fail why.clone()
+    }
+    let made = film.close() catch { why => fail film_failed(why) }
+    if !(made.status is .Code { code: 0 }) { fail Failed { why: "ffmpeg: ${made.stderr.trim()}" } }
+    looks?
+}
+
+priv fn Shoot.film_frames(
+    mut s: Shoot, subjects: Vec<Subject>, fps: u32, mut film: std.sys.PipeChild,
+) -> Vec<Vec<(f32, Look)>> needs { ig.gpu.Driver, std.sys.Process } fails { Failed } {
+    let (width, height) = s.plan.size
+    let backdrop = s.plan.backdrops[0]
+    let metres = s.plan.metres_per_pixel()
+    let looks: Vec<Vec<(f32, Look)>> = [[] for _ in subjects]
+    let wide = Image.filled(width * subjects.len().to_u32(), height, [0, 0, 0, 255])
+    let frames = (s.plan.span * fps.to_f32()).ceil().max(1.0).to_u32()
+    for k in 0..frames {
+        let age = k.to_f32() / fps.to_f32()
+        for i in 0..subjects.len() {
+            let shot = s.shot(subjects[i], age, backdrop)?
+            let body = look_body(shot.image, shot.lit, s.thresholds)
+            let look = look_measure(shot.image, shot.empty, shot.lit, body, body, s.thresholds, metres)
+            s.fire_alone(subjects[i], age, backdrop, shot, mut look)?
+            looks[i].push((age, look))
+            let left = i.to_u32() * width
+            wide.blit(shot.image, left, 0)
+            if subjects.len() > 1 { wide.text(left + 8, 8, subjects[i].name, 2, [235, 235, 235, 255]) }
+        }
+        film.write_all(wide.pixels) catch { why => fail film_failed(why) }
+    }
+    looks
+}
+
+// ---- Sheets ----
+
+/// A picture an effect must stand beside (`--reference`), by its file's name.
+struct Reference { name: str, image: Image }
+
+fn Reference.load(path: str) -> Reference needs { std.sys.Fs } fails { Failed } {
+    Reference { name: file_stem(path).clone(), image: Image.load(path)? }
+}
+
+/// A sheet of `cells` under their `labels`, `columns` across, then each of `references` scaled to a cell and labelled
+/// `reference`.
+fn sheet(move cells: Vec<Image>, labels: [str], columns: u32, references: [Reference]) -> Image {
+    let (width, height) = (1u32, 1u32)
+    for c in cells {
+        width = std.num.max(width, c.width)
+        height = std.num.max(height, c.height)
+    }
+    let said = labels.to_vec()
+    for r in references {
+        cells.push(r.image.fitted(width, height))
+        said.push("reference ${r.name}")
+    }
+    grid(cells, said, columns)
+}

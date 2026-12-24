@@ -4,7 +4,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 struct Allocator;
-thread_local! { static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) }; }
+thread_local! {
+    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    static FREES: Cell<usize> = const { Cell::new(0) };
+}
 fn allocated() {
     let _ = ALLOCATIONS.try_with(|count| {
         if let Some(n) = count.get() {
@@ -18,6 +21,7 @@ unsafe impl GlobalAlloc for Allocator {
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = FREES.try_with(|count| count.set(count.get() + 1));
         unsafe {
             System.dealloc(ptr, layout);
         }
@@ -33,6 +37,11 @@ fn allocations(f: impl FnOnce()) -> usize {
     ALLOCATIONS.with(|count| count.set(Some(0)));
     f();
     ALLOCATIONS.with(|count| count.replace(None).unwrap())
+}
+fn frees(f: impl FnOnce()) -> usize {
+    let before = FREES.get();
+    f();
+    FREES.get() - before
 }
 
 #[test]
@@ -91,6 +100,34 @@ fn mixing_spatial_voices_and_effects_never_allocates() {
         0
     );
     assert!(left.iter().any(|sample| sample.abs() > 0.0));
+}
+
+#[test]
+fn letting_samples_go_neither_allocates_nor_frees_on_the_audio_thread() {
+    let mut mixer = Mixer::new(48_000.0);
+    let mut commands = Commands::default();
+    let params = Params { rate: 1.0, gain: [0.2, 0.3], ..Params::default() };
+    for sample in 0..8 {
+        mixer.load(sample, Pcm { channels: 1, rate: 48_000.0, data: vec![0.01; 4800] });
+        commands.play(sample, sample, 0, LOOP, 0.0, 0.0, &params);
+    }
+    mixer.apply(&commands.words);
+    // Some at once, some once their voices have faded out.
+    let mut gone = Commands::default();
+    (0..8).for_each(|sample| gone.unload(sample, if sample < 4 { 0.0 } else { 0.01 }));
+    let (mut left, mut right) = ([0.0; 128], [0.0; 128]);
+    let mut run = || {
+        mixer.apply(&gone.words);
+        for _ in 0..10 {
+            mixer.render(&mut left, &mut right);
+        }
+    };
+    let mut allocated = 0;
+    assert_eq!(frees(|| allocated = allocations(&mut run)), 0, "frees");
+    assert_eq!(allocated, 0, "allocations");
+    assert_eq!(mixer.take_stats().voices, 0, "they have faded out");
+    let next = Pcm { channels: 1, rate: 48_000.0, data: vec![0.01; 4800] };
+    assert_eq!(frees(|| mixer.load(8, next)), 8, "freed as the next is loaded");
 }
 
 /// Walls with a doorway in each, as boxes: lines, rays and the doorways a plan would know.

@@ -1,0 +1,605 @@
+/// Two ends of QUIC over a way that is not good.
+namespace ig.net
+
+/// The client's end, then the server's once there is one.
+priv struct Pair {
+    ends: Vec<QuicLink>
+    faiths: Vec<QuicFaith>
+    /// Where each of them is.
+    places: [QuicPlace; 2] = [at_port(1), at_port(2)]
+    air: Air
+    desk: QuicDesk = QuicDesk {}
+    limits: NetLimits
+}
+
+priv const CLIENT: u64 = 0
+priv const SERVER: u64 = 1
+priv const WINDOW: u64 = 60_000
+/// What the server's names' tokens are made with.
+priv const TOKEN_KEY: [u8; 32] = [77; 32]
+
+priv fn at_port(port: u16) -> QuicPlace { QuicPlace { at: std.sys.SocketAddr.localhost(port), wire: 0 } }
+
+priv fn pair_new(seed: u64, move way: Way) -> Pair fails { NetIdentityError } {
+    let identity = local_identity()?
+    let air = air_new(seed, move way)
+    let limits = NetLimits { probe: SECOND, silence: 30 * SECOND, greeting: 20 * SECOND }
+    let client = quic_dial(at_port(2), "localhost", limits, WINDOW, SECOND, mut air.chance)
+    let hashes = identity.hashes()
+    Pair {
+        ends: [move client], air: move air, limits,
+        faiths: [
+            QuicFaith { identities: [], trust: .Hashes { sha256: move hashes } },
+            QuicFaith { identities: [move identity], trust: .Hashes { sha256: [] } },
+        ],
+    }
+}
+
+/// Hands what both ends have to send to the way. What goes where nobody is does not arrive.
+priv fn pair_post(mut p: Pair) {
+    for from in 0..p.ends.len() {
+        for _ in 0..200u64 {
+            let out = std.bytes.Bytes.new()
+            let .Some(to) = quic_say(mut p.ends[from], p.air.now, mut p.desk, mut out) else { break }
+            if to == p.places[1 - from] { air_send(mut p.air, 1 - from, p.places[from], out) }
+            else { p.air.astray += out.len() }
+        }
+    }
+}
+
+/// Lets time go by to the next thing that happens. False when nothing will.
+priv fn pair_step(mut p: Pair) -> bool needs { std.test.Asserts } {
+    pair_post(mut p)
+    let next = FOREVER
+    for end in p.ends { next = std.num.min(next, quic_clock(end)) }
+    if next == FOREVER && p.air.flights.len() == 0 { return false }
+    let .Some(flight) = air_next(mut p.air, next) else {
+        for k in 0..p.ends.len() { quic_tick(mut p.ends[k], p.air.now) }
+        return true
+    }
+    let Flight { to, from, bytes, .. } = move flight
+    if to == SERVER && p.ends.len() == 1 {
+        assert bytes.len() == QUIC_LEAST
+        let head = packet_head(bytes, 0) catch { QuicFault { .. } => return true }
+        let name = quic_new_name(TOKEN_KEY, mut p.air.chance)
+        let server = quic_answer(from, head, name, p.limits, WINDOW, p.air.now, mut p.air.chance)
+        p.ends.push(move server)
+    }
+    quic_hear(mut p.ends[to], bytes, from, p.faiths[to], p.air.now, day(1), mut p.air.chance, mut p.desk)
+    // As whoever keeps the names would.
+    if quic_lacks_name(p.ends[to]) { quic_give_name(mut p.ends[to], quic_new_name(TOKEN_KEY, mut p.air.chance)) }
+    true
+}
+
+/// Steps until both ends are open. False when they do not come to that.
+priv fn pair_meet(mut p: Pair) -> bool needs { std.test.Asserts } {
+    for _ in 0..5000u64 {
+        if p.ends.len() == 2 && p.ends[CLIENT].phase is .Open && p.ends[SERVER].phase is .Open { return true }
+        if !pair_step(mut p) { return false }
+    }
+    false
+}
+
+priv fn ended(q: QuicLink) -> str {
+    match q.end {
+        .Some(end) => "${if end.is_theirs { "theirs" } else { "ours" }} ${end.code} ${end.reason}",
+        .None => "open",
+    }
+}
+
+/// Both ways of a stream and one one-way stream each way, `size` bytes on each, and says how it went.
+priv fn pair_talk(mut p: Pair, size: u64) -> str needs { std.test.Asserts } {
+    if !pair_meet(mut p) { return "no handshake: ${ended(p.ends[CLIENT])}" }
+    let payload = Vec.filled<u8>(size, 0)
+    for i in 0..size { payload[i] = (i * 31 + (i >> 8)).to_u8() }
+    for end in 0..2u64 {
+        for is_one_way in [false, true] {
+            if !is_one_way && end == SERVER { continue }
+            let i = quic_open_stream(mut p.ends[end], is_one_way) ?? { return "no stream" }
+            p.ends[end].streams[i].out.bytes.push_bytes(payload)
+            quic_finish(mut p.ends[end], i)
+        }
+    }
+    // The client's answered stream, each end's one-way one.
+    let done: u64 = 0
+    let heard: Vec<(u64, u64, std.bytes.Bytes)> = []
+    for _ in 0..200_000u64 {
+        if !pair_step(mut p) { break }
+        for end in 0..2u64 {
+            let touched = std.mem.replace(mut p.ends[end].touched, [])
+            for id in touched {
+                let .Some(i) = quic_find(p.ends[end], id) else { continue }
+                p.ends[end].streams[i].is_touched = false
+                let at = heard.len()
+                for k in 0..heard.len() { if heard[k].0 == end && heard[k].1 == id { at = k } }
+                if at == heard.len() { heard.push((end, id, std.bytes.Bytes.new())) }
+                let ready = inflow_view(p.ends[end].streams[i].come).len()
+                heard[at].2.push_bytes(inflow_view(p.ends[end].streams[i].come))
+                quic_read(mut p.ends[end], i, ready)
+                if p.ends[end].streams[i].is_heard {
+                    done += 1
+                    if !std.bytes.eq(heard[at].2, payload) { return "stream ${id} came wrong" }
+                    if id & 3 == 0 && end == SERVER {
+                        p.ends[end].streams[i].out.bytes.push_bytes(payload)
+                        quic_finish(mut p.ends[end], i)
+                    }
+                }
+            }
+            quic_sweep(mut p.ends[end])
+        }
+        for end in 0..2u64 { if p.ends[end].end is .Some(_) { return "over: ${ended(p.ends[end])}" } }
+        if done == 4 && p.ends[CLIENT].streams.len() == 0 && p.ends[SERVER].streams.len() == 0 { return "ok" }
+    }
+    "stuck with ${done} of 4"
+}
+
+test "streams both ways over a good way" {
+    let p = pair_new(1, Way {})?
+    assert pair_talk(mut p, 300_000) == "ok"
+    let until = p.air.now + 3 * SECOND
+    while p.air.now < until { assert pair_step(mut p) }
+    assert p.ends[CLIENT].way.size.bytes == 1452 && p.ends[SERVER].way.size.bytes == 1452
+    // The way takes 10 ms there and back.
+    assert p.ends[SERVER].way.pace.smooth > 9_000_000 && p.ends[SERVER].way.pace.smooth < 40_000_000
+}
+
+test "streams both ways over a way that loses, swaps and doubles" (seed: u64) {
+    let p = pair_new(seed + 10, Way { lost: 50, late: 200, twice: 30 })?
+    assert pair_talk(mut p, 60_000) == "ok"
+}
+
+test "a handshake through a way that loses a third" (seed: u64) {
+    for round in 0..100u64 {
+        let p = pair_new(seed * 100 + round, Way { lost: 330, late: 100 })?
+        // Once in a while it takes half a minute, but it comes to that.
+        p.limits.greeting = 120 * SECOND
+        p.ends[CLIENT].until = 120 * SECOND
+        assert pair_meet(mut p)
+        // The client learns that the server is done, or asks until it does.
+        for _ in 0..3000u64 { if p.ends[CLIENT].is_confirmed || !pair_step(mut p) { break } }
+        assert p.ends[CLIENT].is_confirmed
+    }
+}
+
+test "a way that takes no more than the least is found out, and used" {
+    let p = pair_new(3, Way { takes: 1300 })?
+    assert pair_talk(mut p, 200_000) == "ok"
+    let until = p.air.now + 20 * SECOND
+    while p.air.now < until { assert pair_step(mut p) }
+    assert p.ends[CLIENT].way.size.bytes > 1280 && p.ends[CLIENT].way.size.bytes <= 1300
+    let narrow = pair_new(3, Way { takes: 1200 })?
+    assert pair_talk(mut narrow, 200_000) == "ok"
+    assert narrow.ends[CLIENT].way.size.bytes == 1200
+}
+
+test "a way that comes to take less is found out too" {
+    let p = pair_new(4, Way {})?
+    assert pair_talk(mut p, 100_000) == "ok" && p.ends[CLIENT].way.size.bytes == 1452
+    p.air.way.takes = 1200
+    let i = quic_open_stream(mut p.ends[CLIENT], false) ?? { assert false; return }
+    p.ends[CLIENT].streams[i].out.bytes.push_bytes(Vec.filled<u8>(100_000, 7))
+    for _ in 0..20_000u64 {
+        if !pair_step(mut p) || p.ends[SERVER].streams.len() > 0 && p.ends[SERVER].streams[0].come.ready == WINDOW {
+            break
+        }
+    }
+    assert p.ends[SERVER].streams[0].come.ready == WINDOW && p.ends[CLIENT].way.size.bytes == 1200
+}
+
+test "that a way takes less is found out while what is small still arrives" {
+    let p = pair_new(18, Way {})?
+    assert pair_talk(mut p, 500_000) == "ok" && p.ends[CLIENT].way.size.bytes == 1452
+    p.air.way.takes = 1300
+    let i = quic_open_stream(mut p.ends[CLIENT], true) ?? { assert false; return }
+    let id = p.ends[CLIENT].streams[i].id
+    p.ends[CLIENT].streams[i].out.bytes.push_bytes(Vec.filled<u8>(WINDOW, 7))
+    let from = p.air.now
+    let came: u64 = 0
+    for _ in 0..20_000u64 {
+        // Never silent for as long as it takes to ask whether anyone is there.
+        for end in 0..2u64 { let _ = quic_datagram(mut p.ends[end], "", [1u8; 20]) }
+        assert pair_step(mut p)
+        if quic_find(p.ends[SERVER], id) is .Some(k) { came = p.ends[SERVER].streams[k].come.ready }
+        if came == WINDOW { break }
+    }
+    assert came == WINDOW && p.ends[CLIENT].way.size.bytes <= 1300 && p.air.now - from < 5 * SECOND
+}
+
+test "datagrams arrive once and whole, or not at all, and the oldest make way" {
+    let p = pair_new(5, Way { lost: 100, late: 100 })?
+    assert pair_meet(mut p)
+    let room = quic_datagram_room(p.ends[CLIENT])
+    assert room > 1100 && !quic_datagram(mut p.ends[CLIENT], "", Vec.filled<u8>(room + 1, 0))
+    let came: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..500u64 {
+        assert quic_datagram(mut p.ends[CLIENT], [i.to_u8()], Vec.filled<u8>((i * 7) % (room - 1), i.to_u8()))
+        for _ in 0..3u64 { let _ = pair_step(mut p) }
+        let at: u64 = 0
+        for length in p.ends[SERVER].heard_lengths {
+            let one = p.ends[SERVER].heard.view_range(at, at + length.to_u64())
+            assert one[0] == one[one.len() - 1]
+            came += 1
+            at += length.to_u64()
+        }
+        bytes += at
+        p.ends[SERVER].heard.clear()
+        p.ends[SERVER].heard_lengths.clear()
+    }
+    assert came > 400 && came < 500
+    // Nothing goes while nobody turns it: the newest are kept.
+    for i in 0..500u64 { assert quic_datagram(mut p.ends[CLIENT], [i.to_u8()], Vec.filled<u8>(999, 0)) }
+    let left = p.ends[CLIENT].datagram_lengths.len() - p.ends[CLIENT].lengths_gone
+    assert left == DATAGRAMS_KEPT / 1000
+    let oldest = p.ends[CLIENT].datagrams_gone
+    assert p.ends[CLIENT].datagrams.view_of()[oldest] == (500 - left).to_u8()
+}
+
+test "a goodbye is heard, with its code and reason" (seed: u64) {
+    let p = pair_new(seed, Way { lost: if seed < 4 { 0 } else { 300 } })?
+    assert pair_meet(mut p)
+    quic_close(mut p.ends[SERVER], 4001, true, "as asked", p.air.now)
+    for i in 0..2000u64 {
+        // Who has not heard it goes on, and is told again.
+        if i % 50 == 0 { p.ends[CLIENT].wants_ping = true }
+        if !pair_step(mut p) { break }
+    }
+    assert ended(p.ends[CLIENT]) == "theirs 4001 as asked" && ended(p.ends[SERVER]) == "ours 4001 as asked"
+    assert p.ends[CLIENT].phase is .Over && p.ends[SERVER].phase is .Over
+}
+
+test "what a stranger makes of what goes is passed over" (seed: u64) {
+    for round in 0..4u64 {
+        let p = pair_new(seed * 10 + round, Way { late: 100 })?
+        while p.ends.len() < 2 { assert pair_step(mut p) }
+        p.air.way.mangled = 500
+        same(pair_talk(mut p, 40_000), "ok")
+        assert p.ends[CLIENT].wrong + p.ends[SERVER].wrong > 10
+        assert p.ends[CLIENT].phase is .Open && p.ends[SERVER].phase is .Open
+    }
+}
+
+test "whatever they say of themselves, it goes on" {
+    let most = QuicTerms {
+        idle: VARINT_MAX, payload: VARINT_MAX, data: VARINT_MAX, data_ours: VARINT_MAX, data_theirs: VARINT_MAX,
+        data_one_way: VARINT_MAX, streams: MOST_STREAMS, streams_one_way: MOST_STREAMS, ack_exponent: 20,
+        ack_delay: 16_383, datagram: VARINT_MAX,
+    }
+    let least = QuicTerms {
+        idle: 3000, payload: QUIC_LEAST, data: WINDOW * 2, data_ours: WINDOW, data_theirs: WINDOW,
+        data_one_way: WINDOW, streams: 1, streams_one_way: 1, ack_exponent: 0, ack_delay: 0, datagram: 0,
+    }
+    for terms in [most, least] {
+        let p = pair_new(9, Way { lost: 20 })?
+        let q = p.ends[CLIENT]
+        let theirs = QuicTerms { source: q.terms.source, ..terms }
+        p.ends[CLIENT].spaces[FIRST_SPACE].out = Outflow {}
+        p.ends[CLIENT].tls[0] = tls_new(true, [3; 32], "localhost")
+        tls_say_hello(mut p.ends[CLIENT].tls[0], mut p.ends[CLIENT].spaces[FIRST_SPACE].out.bytes, [4; 32], theirs)
+        // And the server's, once there is one.
+        while p.ends.len() < 2 { assert pair_step(mut p) }
+        assert pair_meet(mut p) && p.ends[SERVER].their.idle == terms.idle
+        p.ends[CLIENT].their = QuicTerms { original: .None, source: .None, ..terms }
+        same(pair_talk(mut p, 30_000), "ok")
+        let is_said = quic_datagram(mut p.ends[SERVER], "", Vec.filled<u8>(100, 0))
+        assert is_said == (terms.datagram > 0)
+    }
+}
+
+/// The server's end, and its first datagram in, from a client that did not mean to go on.
+priv fn half_open(seed: u64) -> Pair needs { std.test.Asserts } fails { NetIdentityError } {
+    let p = pair_new(seed, Way {})?
+    while p.ends.len() < 2 { assert pair_step(mut p) }
+    p
+}
+
+test "little said by who may be anyone is not answered by much" {
+    for is_over in [false, true] {
+        let p = half_open(13)?
+        if is_over { quic_close(mut p.ends[SERVER], 4001, true, "no".repeat(250), p.air.now) }
+        // First packets like the client's own, which hold no more than a ping.
+        p.ends[SERVER].way.size.search = .None
+        let key = quic_first_keys(p.ends[SERVER].original).0
+        for number in 5..400u64 {
+            let head = std.bytes.Bytes.new()
+            head.push_byte(0xC1)
+            head.push_u32_be(QUIC_VERSION)
+            head.push_byte(8)
+            put_quic_id(mut head, p.ends[SERVER].original)
+            head.push_byte(8)
+            put_quic_id(mut head, p.ends[SERVER].theirs)
+            head.push_byte(0)
+            head.push_u16_be(0x4000 | 24)
+            head.push_u16_be(number.to_u16())
+            let sealed = std.bytes.Bytes.new()
+            quic_seal(key, mut sealed, head, 2, number, [1u8, 0, 0, 0, 0, 0])
+            quic_hear(
+                mut p.ends[SERVER], sealed, at_port(1), p.faiths[SERVER], p.air.now, day(1), mut p.air.chance,
+                mut p.desk,
+            )
+            let out = std.bytes.Bytes.new()
+            while quic_say(mut p.ends[SERVER], p.air.now, mut p.desk, mut out) is .Some(_) {}
+            assert p.ends[SERVER].way.went <= p.ends[SERVER].way.came * 3
+            p.air.now += 1_000_000
+            // What cannot be said is not waited for.
+            if quic_clock(p.ends[SERVER]) <= p.air.now { quic_tick(mut p.ends[SERVER], p.air.now) }
+            assert quic_clock(p.ends[SERVER]) > p.air.now || way_room(p.ends[SERVER].way) >= QUIC_LEAST
+        }
+        assert p.ends[SERVER].way.came > 20_000 && p.ends[SERVER].way.went > 10_000
+    }
+}
+
+test "silence ends it, and pings keep it" {
+    let p = pair_new(6, Way {})?
+    assert pair_meet(mut p)
+    let until = p.air.now + 100 * SECOND
+    while p.air.now < until { assert pair_step(mut p) }
+    assert p.ends[CLIENT].phase is .Open && p.ends[SERVER].phase is .Open
+    p.air.way.lost = 1000
+    while pair_step(mut p) {}
+    assert p.ends[CLIENT].phase is .Over && p.ends[SERVER].phase is .Over
+    assert p.air.now - until > 28 * SECOND && p.air.now - until < 33 * SECOND
+    // Few words are said to nobody.
+    assert p.air.count < 1000
+}
+
+test "new keys are taken up, whoever turns them" {
+    let p = pair_new(7, Way { late: 100 })?
+    assert pair_talk(mut p, 50_000) == "ok"
+    for k in 0..4u64 {
+        let end = k % 2
+        // Not before the last ones are gone.
+        while p.ends[end].key_last.len() > 0 { assert pair_step(mut p) }
+        quic_turn_keys(mut p.ends[end])
+        let bit = p.ends[end].key_bit
+        assert p.ends[1 - end].key_bit != bit
+        p.ends[end].wants_ping = true
+        for _ in 0..200u64 { let _ = pair_step(mut p) }
+        assert p.ends[1 - end].key_bit == bit && p.ends[end].phase is .Open
+    }
+    assert pair_talk(mut p, 50_000) == "ok"
+}
+
+test "keys that turn while much is on the way open all of it" {
+    let p = pair_new(14, Way { late: 300 })?
+    assert pair_meet(mut p)
+    for end in 0..2u64 {
+        let i = quic_open_stream(mut p.ends[end], true) ?? { assert false; return }
+        p.ends[end].streams[i].out.bytes.push_bytes(Vec.filled<u8>(WINDOW * 2, 7))
+    }
+    let turned: u64 = 0
+    for step in 0..6000u64 {
+        let end = turned % 2
+        if step % 50 == 49 && p.ends[end].key_last.len() == 0 && p.ends[1 - end].key_last.len() == 0 {
+            quic_turn_keys(mut p.ends[end])
+            turned += 1
+        }
+        if !pair_step(mut p) { break }
+        for k in 0..2u64 {
+            for i in 0..p.ends[k].streams.len() {
+                let ready = inflow_view(p.ends[k].streams[i].come).len()
+                if ready == 0 { continue }
+                quic_read(mut p.ends[k], i, ready)
+                if !p.ends[1 - k].streams[0].is_ending {
+                    p.ends[1 - k].streams[0].out.bytes.push_bytes(Vec.filled<u8>(ready, 7))
+                }
+            }
+        }
+    }
+    assert turned > 10
+    // Not one that came late, or before the other side knew, was thrown away for its keys.
+    assert p.ends[CLIENT].wrong == 0 && p.ends[SERVER].wrong == 0
+    assert p.ends[CLIENT].phase is .Open && p.ends[SERVER].phase is .Open
+}
+
+/// Has the server hear something that the client says now.
+priv fn overhear(mut p: Pair, move bytes: std.bytes.Bytes) {
+    quic_hear(
+        mut p.ends[SERVER], bytes, at_port(1), p.faiths[SERVER], p.air.now, day(1), mut p.air.chance, mut p.desk,
+    )
+}
+
+/// A packet of the client's that says no more than a ping.
+priv fn pinged(mut p: Pair) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    quic_say_alone(mut p.ends[CLIENT], 0x01, 0, 50, false, p.air.now, mut p.desk, mut out)
+    out
+}
+
+test "keys turned again before anyone could have known of the last are a fault" {
+    let p = open_pair(15)?
+    for _ in 0..200u64 { let _ = pair_step(mut p) }
+    quic_turn_keys(mut p.ends[CLIENT])
+    let first = pinged(mut p)
+    overhear(mut p, move first)
+    assert p.ends[SERVER].key_bit && p.ends[SERVER].phase is .Open
+    quic_turn_keys(mut p.ends[CLIENT])
+    let second = pinged(mut p)
+    overhear(mut p, move second)
+    assert ended(p.ends[SERVER]) == "ours ${KEY_UPDATE_ERROR} "
+}
+
+test "keys under which too much did not open are given up" {
+    let p = open_pair(16)?
+    p.ends[SERVER].wrong = suite_wrong_most(p.ends[SERVER].spaces[DATA_SPACE].theirs[0].suite) - 1
+    for k in 0..2u64 {
+        assert p.ends[SERVER].phase is .Open
+        let forged = pinged(mut p)
+        let last = forged.len() - 1
+        forged.set(last, forged.view_of()[last] ^ 1)
+        overhear(mut p, move forged)
+    }
+    assert ended(p.ends[SERVER]) == "ours ${AEAD_LIMIT_REACHED} " && p.ends[SERVER].phase is .Over
+}
+
+test "some numbers are left out, and who says that they arrived is not believed" {
+    let p = open_pair(17)?
+    assert pair_talk(mut p, 300_000) == "ok"
+    for end in 0..2u64 {
+        let q = p.ends[end]
+        assert q.skips >= 2 && q.skips < 8
+        let skipped = q.skipped ?? 0
+        assert skipped > 0 && skipped < q.spaces[DATA_SPACE].log.next
+    }
+    let skipped = p.ends[SERVER].skipped ?? 0
+    for (number, is_fine) in [(skipped - 1, true), (skipped + 1, true), (skipped, false)] {
+        let ack = std.bytes.Bytes.new()
+        ack.push_byte(2)
+        put_varint(mut ack, number)
+        for _ in 0..3u64 { ack.push_byte(0) }
+        let heard = try quic_hear_frames(
+            mut p.ends[SERVER], DATA_SPACE, ack, p.faiths[SERVER], p.air.now, day(1), mut p.air.chance,
+        )
+        assert is_fine == (try { let _ = heard?; true } catch { QuicFault { code } => code != PROTOCOL_VIOLATION })
+    }
+}
+
+test "a stream cut off is told, and a stop is obeyed" {
+    let p = pair_new(8, Way { lost: 100 })?
+    assert pair_meet(mut p)
+    let i = quic_open_stream(mut p.ends[CLIENT], true) ?? { assert false; return }
+    let id = p.ends[CLIENT].streams[i].id
+    p.ends[CLIENT].streams[i].out.bytes.push_bytes(Vec.filled<u8>(200_000, 7))
+    for _ in 0..20u64 { let _ = pair_step(mut p) }
+    quic_cut(mut p.ends[CLIENT], i, 77)
+    for _ in 0..300u64 { let _ = pair_step(mut p) }
+    let k = quic_find(p.ends[SERVER], id) ?? { assert false; return }
+    assert p.ends[SERVER].streams[k].come_cut == .Some(77) && p.ends[SERVER].streams[k].is_heard
+    quic_sweep(mut p.ends[CLIENT])
+    assert quic_find(p.ends[CLIENT], id) is .None
+
+    let i = quic_open_stream(mut p.ends[CLIENT], true) ?? { assert false; return }
+    let id = p.ends[CLIENT].streams[i].id
+    p.ends[CLIENT].streams[i].out.bytes.push_bytes(Vec.filled<u8>(200_000, 7))
+    for _ in 0..20u64 { let _ = pair_step(mut p) }
+    let k = quic_find(p.ends[SERVER], id) ?? { assert false; return }
+    quic_stop(mut p.ends[SERVER], k, 78)
+    for _ in 0..300u64 { let _ = pair_step(mut p) }
+    assert quic_find(p.ends[CLIENT], id) is .Some(i) && p.ends[CLIENT].streams[i].cut == .Some(78)
+    quic_sweep(mut p.ends[SERVER])
+    assert quic_find(p.ends[SERVER], id) is .None
+    assert p.ends[CLIENT].phase is .Open && p.ends[SERVER].phase is .Open
+}
+
+/// An end that is open, and whose keys the test does not need: frames are handed to it as if they
+/// had been sealed.
+priv fn open_pair(seed: u64) -> Pair needs { std.test.Asserts } fails { NetIdentityError } {
+    let p = pair_new(seed, Way {})?
+    quic_sure(pair_meet(mut p))
+    p
+}
+
+test "no frames trap an open end, a fault is told, and what is kept is bounded" (seed: u64) {
+    let p = open_pair(seed)?
+    let chance = chance_of([seed.to_u8() ^ 0x5A; 32])
+    let faith = QuicFaith { identities: [], trust: .Hashes { sha256: [] } }
+    for round in 0..3000u64 {
+        let end = round % 2
+        let frames = std.bytes.Bytes.new()
+        for _ in 0..1 + chance_u32(mut chance) % 6 { put_some_frame(mut frames, mut chance) }
+        let _ = try quic_hear_frames(mut p.ends[end], DATA_SPACE, frames, faith, p.air.now, day(1), mut chance)
+        let q = quic_kept(p.ends[end])
+        assert q <= 1_000_000
+        let out = std.bytes.Bytes.new()
+        while quic_say(mut p.ends[end], p.air.now, mut p.desk, mut out) is .Some(_) { out.clear() }
+        p.air.now += 1_000_000
+        quic_tick(mut p.ends[end], p.air.now)
+        for i in 0..p.ends[end].streams.len() {
+            let ready = inflow_view(p.ends[end].streams[i].come).len()
+            if chance_u32(mut chance) % 4 == 0 { quic_read(mut p.ends[end], i, ready) }
+        }
+        p.ends[end].touched.clear()
+        p.ends[end].heard.clear()
+        p.ends[end].heard_lengths.clear()
+        quic_sweep(mut p.ends[end])
+        if !(p.ends[end].phase is .Open) { p = open_pair(round)? }
+    }
+}
+
+/// How many bytes an end keeps of what came and of what is to go.
+priv fn quic_kept(q: QuicLink) -> u64 {
+    let sum = q.heard.len() + q.datagrams.len() + q.owed.len() * 24
+    for i in 0..q.streams.len() {
+        sum += q.streams[i].come.bytes.len()
+        for later in q.streams[i].come.later { sum += later.bytes.len() }
+    }
+    sum
+}
+
+/// A frame of any kind with small numbers in it, so that most of them mean something.
+priv fn put_some_frame(mut out: std.bytes.Bytes, mut chance: Chance) {
+    let kinds = [
+        0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30,
+        48, 49, 31,
+    ]
+    let kind = kinds[(chance_u32(mut chance) % 32).to_u64()]
+    put_varint(mut out, kind)
+    // Streams, places, lengths; now and then one that is much too large.
+    for _ in 0..chance_u32(mut chance) % 5 {
+        let small = (chance_u32(mut chance) % 24).to_u64()
+        put_varint(mut out, if chance_u32(mut chance) % 40 == 0 { VARINT_MAX - small } else { small })
+    }
+    let some = Vec.filled<u8>((chance_u32(mut chance) % 24).to_u64(), 0)
+    chance_fill(mut chance, mut some)
+    out.push_bytes(some)
+}
+
+/// Hands an open client a new name of the server's.
+priv fn rename(mut p: Pair, number: u64, before: u64) -> bool {
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    frame.push_byte(0x18)
+    put_varint(mut frame, number)
+    put_varint(mut frame, before)
+    frame.push_byte(8)
+    for _ in 0..8 + 16u64 { frame.push_byte(number.to_u8()) }
+    let heard = try quic_hear_frames(
+        mut p.ends[CLIENT], DATA_SPACE, frame, p.faiths[CLIENT], p.air.now, day(1), mut p.air.chance,
+    )
+    try { let _ = heard?; true } catch {
+        QuicFault { code } => { quic_sure(code == CONNECTION_ID_LIMIT_ERROR); false },
+    }
+}
+
+test "a second name is kept, and used once the first is wanted back" {
+    let p = open_pair(9)?
+    let first = p.ends[CLIENT].theirs
+    assert rename(mut p, 1, 0) && rename(mut p, 1, 0)
+    // Those kept are not given back: whoever gets one back gives another, without end.
+    assert p.ends[CLIENT].owed.len() == 0 && p.ends[CLIENT].theirs == first
+    // More than two at once were never agreed on.
+    assert !rename(mut p, 2, 0)
+    assert rename(mut p, 2, 1)
+    assert p.ends[CLIENT].theirs == quic_id([2u8; 8]) && p.ends[CLIENT].owed == [QuicOwed.Retire { number: 0 }]
+    assert rename(mut p, 3, 3)
+    assert p.ends[CLIENT].theirs == quic_id([3u8; 8]) && p.ends[CLIENT].owed.len() == 3
+}
+
+priv fn log_next(q: QuicLink, space: u64) -> u64 { q.spaces[space].log.next }
+
+test "an acknowledgement behind the client's last word of the handshake is no fault" {
+    let p = pair_new(12, Way {})?
+    // Both have the handshake's keys, and the server waits for the client's last word.
+    for _ in 0..2000u64 {
+        if p.ends.len() == 2 && p.ends[CLIENT].spaces[HANDSHAKE_SPACE].out.bytes.len() > 0 { break }
+        let _ = pair_step(mut p)
+    }
+    let sent = log_next(p.ends[SERVER], HANDSHAKE_SPACE)
+    assert p.ends[SERVER].phase is .Greeting && sent > 0
+    let said = std.bytes.Bytes.new()
+    said.push_bytes(p.ends[CLIENT].spaces[HANDSHAKE_SPACE].out.bytes)
+    let frames = std.bytes.Bytes.new()
+    frames.push_byte(0x06)
+    put_varint(mut frames, 0)
+    put_varint(mut frames, said.len())
+    frames.push_bytes(said)
+    frames.push_bytes("\x02\0\0\0\0")
+    let is_fine = try {
+        let _ = quic_hear_frames(
+            mut p.ends[SERVER], HANDSHAKE_SPACE, frames, p.faiths[SERVER], p.air.now, day(1), mut p.air.chance,
+        )?
+        true
+    } catch {
+        QuicFault { .. } => false,
+    }
+    assert is_fine && p.ends[SERVER].phase is .Open
+}

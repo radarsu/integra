@@ -1,0 +1,304 @@
+/// How `vfx bench` times what a frame's effects cost the GPU: the renderer at one size and preset with the stage on it
+/// ([[BenchRig]]), what a frame is handed besides the stage ([[BenchScene]]), and what one scene costs over another
+/// ([[BenchRig.marginal]]).
+///
+/// A comparison draws batches of the two scenes interleaved (stage, effect; then effect, stage; ...), `--repeats` pairs
+/// of them, each of `--frames` timed frames after two to settle, so drift and clock changes fall on both alike. A batch's
+/// time is the median of its frames (a frame whose timestamps never come back is not timed); a marginal is the median over
+/// the pairs of (effect batch - stage batch), with the least and the most of them and their median absolute deviation as
+/// its spread. The frame is handed over again and again; a GPU simulation is born in each batch's first frame and stepped
+/// once (1/60 s) every frame after, so its stepping is timed and its particles drift that far from the age it is played
+/// at.
+namespace ig.cli
+
+/// Frames drawn at the start of a batch before its frames are timed.
+priv const SETTLE: u32 = 2
+/// Frames drawn past a batch's last at most, waiting for its timestamps to come back.
+priv const BENCH_TAIL: u32 = 8
+
+/// The camera every scene is seen from: 15 m off, a little above, looking at the stage's middle.
+const BENCH_CAMERA: ig.render.Camera = ig.render.Camera {
+    eye: ig.math.Vec3 { x: 0.0, y: 4.5, z: 15.0 }, target: ig.math.Vec3 { x: 0.0, y: 2.0, z: 0.0 }, fov_y: 0.9, near: 0.1
+    far: 1000.0
+}
+
+/// The median of `values` (none: nothing).
+fn median(values: [f64]) -> Option<f64> {
+    if values.is_empty() { return .None }
+    let sorted = values.to_vec()
+    sorted.sort_by { a, b => in_order(a, b) }
+    let n = sorted.len()
+    .Some(if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5 })
+}
+
+/// The median absolute deviation of `values` from their median.
+fn deviation(values: [f64]) -> Option<f64> {
+    let middle = median(values) ?? return .None
+    let off = [(v - middle).abs() for v in values]
+    median(off)
+}
+
+/// Each pass's times, by its name, in the names' order.
+@derive(Default)
+struct PassTimes { names: Vec<str> = [], times: Vec<Vec<f64>> = [] }
+
+fn PassTimes.add(mut p: PassTimes, pass: str, ms: f64) {
+    let at: u64 = 0
+    while at < p.names.len() && p.names[at].cmp(pass) == .Less { at += 1 }
+    if at == p.names.len() || p.names[at] != pass {
+        let _ = try p.names.insert(at, pass.clone())
+        let _ = try p.times.insert(at, [])
+    }
+    p.times[at].push(ms)
+}
+priv fn PassTimes.has(p: PassTimes, pass: str) -> bool { p.names.any({ n => n == pass }) }
+/// The median of `pass`, nothing where it never ran.
+priv fn PassTimes.median(p: PassTimes, pass: str) -> f64 {
+    for i in 0..p.names.len() { if p.names[i] == pass { return median(p.times[i]) ?? 0.0 } }
+    0.0
+}
+/// Each pass's median, to `digits`.
+fn PassTimes.json(p: PassTimes, digits: u32) -> ig.vfx.Json {
+    let out = ig.vfx.Fields {}
+    for i in 0..p.names.len() { if median(p.times[i]) is .Some(ms) { out.set(p.names[i], told_round(ms, digits)) } }
+    .Object(out)
+}
+
+/// One batch's timed frames: each one's total, and each pass's time.
+@derive(Default)
+struct BenchBatch { total: Vec<f64> = [], passes: PassTimes = PassTimes {} }
+
+/// What a frame holds besides the stage's ground and figure: what the effects made, their debris beside the ground, and
+/// the body they play on (none, or one; drawn in both scenes of a comparison).
+@derive(Copy)
+struct BenchScene {
+    vfx: ig.render.Vfx
+    particles: [ig.render.Particle]
+    effects: [ig.render.EffectParticle]
+    lights: [ig.render.PointLight]
+    debris: [ig.render.VfxDebris]
+    body: [StageBody]
+}
+
+/// Everything `out` made (an output of nothing: the empty stage), as the frame is handed it, `body` standing there.
+fn BenchScene.of(out: ig.vfx.Output, body: [StageBody]) -> BenchScene from { out, body } {
+    BenchScene {
+        vfx: out.vfx(), particles: out.particles, effects: out.effects, lights: out.lights, debris: out.debris, body
+    }
+}
+
+/// A renderer for one size and preset, with the stage on it and the library's textures and debris pieces, and how it times
+/// scenes.
+struct BenchRig {
+    priv renderer: ig.render.Renderer
+    size: (u32, u32)
+    preset: str
+    quality: ig.vfx.Quality
+    /// What it draws of what an effect hands over, flipbook emitters expanded by it.
+    draws: ig.vfx.Renderer
+    priv ground: ig.render.MeshId
+    priv figure: [ig.render.Instance; 1]
+    priv pieces: Vec<Vec<ig.render.MeshId>>
+    /// The body effects play on, uploaded at the first that does.
+    priv model: Option<ig.render.ModelId> = .None
+    priv batches: Vec<ig.render.MeshBatch> = []
+    priv instances: Vec<ig.render.MeshInstance> = []
+    priv warmup: u32
+    priv frames: u32
+    priv repeats: u32
+    priv serial: u64 = 0
+    priv time: f32
+}
+
+fn BenchRig.open(
+    a: BenchArgs, files: EffectFiles, library: ig.vfx.Library, layers: ig.vfx.Layers, size: (u32, u32)
+    preset: StudioPreset,
+) -> BenchRig needs { ig.gpu.Driver, ig.render.Shaders, std.sys.Env, std.sys.Fs } fails { Failed } {
+    let settings = preset.settings
+    settings.gpu_timing = true
+    settings.auto_exposure = false
+    let r = ig.render.Renderer.headless(ig.render.Size { width: size.0, height: size.1 }, .{ settings }) catch {
+        why => fail Failed { why: why.message.clone() }
+    }
+    if !r.core.is_high() || !r.core.gpu.has(.TimestampQuery) {
+        let why = "${adapter_told(r.core.gpu)}: no timestamp queries (tier ${tier_of(r)}), nothing can be timed"
+        r.close()
+        fail Failed { why }
+    }
+    upload_textures(mut r, library, layers)
+    let pieces = upload_pieces(mut r, library, files.dir)?
+    let (vertices, indices) = level_ground(120.0, 200)
+    let ground = r.meshes.statics.upload(mut r.core, vertices, indices, .Ground)
+    let figure = ig.render.Instance.new(
+        ig.math.vec3(1.2, 0.875, 1.5), ig.math.vec3(0.2, 0.875, 0.14), ig.math.vec3(0.32, 0.3, 0.28)
+    )
+    figure.roughness = 0.8
+    let draws = effects_drawn_by(r)
+    draws.expands = true
+    BenchRig {
+        renderer: r, size, preset: preset.name.clone(), quality: preset.quality, draws, ground, figure: [figure], pieces
+        warmup: a.warmup, frames: std.num.max(a.frames, 1), repeats: std.num.max(a.repeats, 1), time: 12.0 + a.age
+    }
+}
+
+fn BenchRig.close(move r: BenchRig) needs { ig.gpu.Driver } {
+    let BenchRig { renderer, .. } = move r
+    renderer.close()
+}
+
+/// The picture's width for its height.
+fn BenchRig.aspect(r: BenchRig) -> f32 { r.size.0.to_f32() / r.size.1.to_f32() }
+fn BenchRig.adapter(r: BenchRig) -> str { adapter_told(r.renderer.core.gpu) }
+fn BenchRig.backend(r: BenchRig) -> str { graphics_api(r.renderer.core.gpu) }
+fn BenchRig.settings(r: BenchRig) -> ig.render.Settings { r.renderer.settings() }
+/// The size the scene is drawn at, and its megapixels.
+fn BenchRig.drawn(r: BenchRig) -> (u32, u32) {
+    let size = r.renderer.render_size()
+    (size.width, size.height)
+}
+fn BenchRig.megapixels(r: BenchRig) -> f64 {
+    let (w, h) = r.drawn()
+    w.to_f64() * h.to_f64() / 1e6
+}
+
+/// `body`'s model, uploaded once.
+fn BenchRig.stand(mut r: BenchRig, body: StageBody) {
+    if r.model is .None { r.model = .Some(r.renderer.meshes.models.upload(mut r.renderer.core, body.baked)) }
+}
+
+/// `scene` drawn once, frame `k` of its batch, the GPU waited for.
+priv fn BenchRig.draw(mut r: BenchRig, scene: BenchScene, k: u32) needs { ig.gpu.Driver } fails { Failed } {
+    r.serial += 1
+    let vfx = scene.vfx
+    // A simulation is born in a batch's first frame, stepped once in each after (a new serial every frame, so it is
+    // stepped rather than drawn again).
+    if vfx.sim is .Some(sim) && !sim.layers.is_empty() {
+        vfx.sim = .Some(if k == 0 { ig.render.VfxSimFrame { serial: r.serial, ..sim } } else {
+            ig.render.VfxSimFrame { births: [], clears: [], steps: 1, serial: r.serial, ..sim }
+        })
+    }
+    r.instances.clear()
+    r.batches.clear()
+    r.instances.push(ig.render.MeshInstance { at: ig.math.Vec3.ZERO })
+    r.batches.push(ig.render.MeshBatch.Transient { mesh: r.ground, first: 0, count: 1 })
+    throw_debris(r.pieces, scene.debris, mut r.batches, mut r.instances)
+    let models: Vec<ig.render.ModelInstance> = []
+    if r.model is .Some(model) && !scene.body.is_empty() {
+        let body = scene.body[0]
+        models.push(ig.render.ModelInstance { model, transform: body.transform, bones: body.bones, tints: [], cloth: [] })
+    }
+    let effects = ig.render.Effects { particles: scene.effects, lights: scene.lights, patches: [], lamps: [] }
+    let frame = ig.render.Frame {
+        camera: BENCH_CAMERA, lighting: stage_light(mut r.renderer, .Bright), meshes: r.batches, instances: r.instances
+        boxes: r.figure, models, particles: scene.particles, effects: .Some(effects), vfx: .Some(vfx), time: r.time
+        blades: ig.render.Blades { fields: [] }, box_sets: [], spheres: []
+        guides: ig.render.Guides { vertices: [], indices: [] }, ui: [], model_tags: [], guide_tags: []
+    }
+    r.renderer.render(frame) catch { why => fail Failed { why: "$why" } }
+    r.renderer.core.gpu.wait()
+}
+
+/// `scene` drawn `--warmup` frames, untimed (pipelines compiled, timestamps flowing).
+fn BenchRig.warm(mut r: BenchRig, scene: BenchScene) needs { ig.gpu.Driver } fails { Failed } {
+    for k in 0..r.warmup {
+        r.draw(scene, k)?
+        let _ = r.renderer.gpu_times()
+    }
+}
+
+/// A batch of `scene`: two frames to settle, then `--frames` timed (the frames are told by their numbers: a timing that
+/// comes back late belongs to the frame it names), then as many more as its last frame's timing takes to come back, up to
+/// [[BENCH_TAIL]].
+priv fn BenchRig.batch(mut r: BenchRig, scene: BenchScene) -> BenchBatch needs { ig.gpu.Driver } fails { Failed } {
+    let batch = BenchBatch {}
+    // Frames are numbered as submitted: those after `from` up to `to` are timed.
+    let from = r.renderer.frames() + SETTLE.to_u64()
+    let to = from + r.frames.to_u64()
+    let newest: u64 = 0
+    for k in 0..SETTLE + r.frames + BENCH_TAIL {
+        r.draw(scene, k)?
+        if r.renderer.gpu_times() is .Some(t) && t.frame > newest {
+            newest = t.frame
+            if t.frame > from && t.frame <= to {
+                batch.total.push(t.total_ms.to_f64())
+                for p in t.passes { batch.passes.add(p.pass, p.ms.to_f64()) }
+            }
+        }
+        if k + 1 >= SETTLE + r.frames && newest >= to { break }
+    }
+    batch
+}
+
+/// A scene alone: `--warmup` frames, then one batch.
+fn BenchRig.alone(mut r: BenchRig, scene: BenchScene) -> BenchBatch needs { ig.gpu.Driver } fails { Failed } {
+    r.warm(scene)?
+    r.batch(scene)?
+}
+
+/// What one scene costs over another: the median over the pairs of batches of (its batch's median - the other's), in total
+/// and per pass, with its spread.
+@derive(Default)
+struct Marginal {
+    deltas: Vec<f64> = []
+    base: Vec<f64> = []
+    with: Vec<f64> = []
+    passes: PassTimes = PassTimes {}
+    /// How many frames of each were timed.
+    timed: [u64; 2] = [0, 0]
+}
+
+/// What `with` costs over `base`: `--repeats` pairs of batches, the order turned each pair. `base` is taken as warm; `with`
+/// is warmed first.
+fn BenchRig.marginal(
+    mut r: BenchRig, base: BenchScene, with: BenchScene,
+) -> Marginal needs { ig.gpu.Driver } fails { Failed } {
+    r.warm(with)?
+    let m = Marginal {}
+    for k in 0..r.repeats {
+        let (first, second) = if k % 2 == 0 { (base, with) } else { (with, base) }
+        let (one, other) = (r.batch(first)?, r.batch(second)?)
+        if k % 2 == 0 { m.pair(one, other) } else { m.pair(other, one) }
+    }
+    m
+}
+
+/// One more pair of batches, of the base (`a`) and of the other (`b`).
+fn Marginal.pair(mut m: Marginal, a: BenchBatch, b: BenchBatch) {
+    m.timed = [m.timed[0] + a.total.len(), m.timed[1] + b.total.len()]
+    let .Some(before) = median(a.total) else { return }
+    let .Some(after) = median(b.total) else { return }
+    m.base.push(before)
+    m.with.push(after)
+    m.deltas.push(after - before)
+    for pass in a.passes.names { m.passes.add(pass, b.passes.median(pass) - a.passes.median(pass)) }
+    for pass in b.passes.names { if !a.passes.has(pass) { m.passes.add(pass, b.passes.median(pass)) } }
+}
+
+fn Marginal.ms(m: Marginal) -> Option<f64> { median(m.deltas) }
+
+/// The least and the most of the pairs (none: nothing was timed).
+fn Marginal.spread(m: Marginal) -> Option<(f64, f64)> {
+    if m.deltas.is_empty() { return .None }
+    let (low, high) = (m.deltas[0], m.deltas[0])
+    for d in m.deltas {
+        low = low.min(d)
+        high = high.max(d)
+    }
+    .Some((low, high))
+}
+
+/// What it says of itself, set in `out`.
+fn Marginal.tell(m: Marginal, mut out: ig.vfx.Fields) {
+    let spread = m.spread()
+    out.set("ms", told_ms(m.ms(), 4))
+    out.set("min_ms", told_ms(match spread { .Some(s) => .Some(s.0), .None => .None }, 4))
+    out.set("max_ms", told_ms(match spread { .Some(s) => .Some(s.1), .None => .None }, 4))
+    out.set("mad_ms", told_ms(deviation(m.deltas), 4))
+    out.set("base_ms", told_ms(median(m.base), 4))
+    out.set("with_ms", told_ms(median(m.with), 4))
+    out.set("passes", m.passes.json(4))
+    out.set("timed", .List([told_count(m.timed[0]), told_count(m.timed[1])]))
+}
+
+/// Milliseconds where they were timed.
+fn told_ms(x: Option<f64>, digits: u32) -> ig.vfx.Json { match x { .Some(x) => told_round(x, digits), .None => .Null } }

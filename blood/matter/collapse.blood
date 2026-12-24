@@ -1,0 +1,304 @@
+/// Collapse: matter that no longer holds to anything falls.
+///
+/// **What holds.** Solid voxels touching across a face are one body of matter. A body holds if it reaches an
+/// **anchor**: bedrock, the bottom of the kept range, the map's edge, or any voxel of a brick column nothing was
+/// ever dug, filled or stamped in (untouched ground stands on bedrock by construction). Stamps hold through the
+/// ground they stand in: a tower's foot is in the same columns as the ground under it, which reaches bedrock a few
+/// metres down. A body that reaches no anchor is an **island**, and falls.
+///
+/// **Where to look.** Only a dig can cut a body loose, and only next to what it took out: after a dig the game
+/// queues the bricks it changed ([[unsettle]]: one small [[Unsettled]] row each). [[settle]] takes queued bricks in
+/// order and flood-fills from every solid voxel of each (and of the one-voxel shell around it) that has an empty
+/// face, depth first and downward first, so ground finds bedrock in a dozen steps. Every voxel is visited at most
+/// once per pass, and what a search found (anchored, or an island) is remembered for the searches after it.
+///
+/// **Bounded.** A search that grows past [[Budget]]'s `island` voxels without an anchor is assumed anchored (a
+/// floating platform that large is a level's design, not a collapse). A pass stops taking bricks once it has
+/// visited its `per_tick` voxels (it always finishes the first), leaving the rest queued for the next tick: a big
+/// collapse spreads over ticks, the same on every machine. Islands are removed from the matter at once
+/// ([[remove]]) and returned for the game to turn into whatever falls; [[Island.lump]] packs one as a dense box,
+/// what a falling mass is drawn from.
+namespace ig.matter
+
+/// How much one [[settle]] pass may do.
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    /// Voxels visited before the pass stops taking bricks.
+    per_tick: u64 = 60_000
+    /// The largest island looked for: a search past this many voxels is assumed anchored.
+    island: u64 = 24_000
+}
+
+/// A body of matter that held to nothing, as it was before it was removed.
+@derive(Eq, Show)
+pub struct Island {
+    /// Its voxels, in the order they were found, and what each was (material and fill).
+    voxels: Vec<Coord>
+    values: Vec<u8>
+    /// The voxel box it fills, both ends in it, and the same in the world.
+    low: Coord
+    high: Coord
+    bounds: ig.math.Aabb
+    /// Cubic metres of it, by material.
+    volume: [f32; 16]
+    /// Where its matter's middle is (each voxel weighed by how full it is).
+    center: ig.math.Vec3
+}
+
+/// All of it, cubic metres.
+pub fn Island.total(i: Island) -> f32 {
+    let sum: f32 = 0.0
+    for v in i.volume { sum += v }
+    sum
+}
+
+/// The material most of it is (the lowest index among equals).
+pub fn Island.material(i: Island) -> u8 {
+    let best: u64 = 0
+    for m in 1..MATERIALS { if i.volume[m] > i.volume[best] { best = m } }
+    best.to_u8()
+}
+
+/// What one [[settle]] pass did.
+@derive(Eq, Show)
+pub struct Settled {
+    /// Islands found (and removed), in the order found.
+    islands: Vec<Island> = []
+    /// Voxels visited.
+    visited: u64 = 0
+    /// Bricks looked at, and still queued after it.
+    bricks: u64 = 0
+    left: u64 = 0
+}
+
+/// Queue `bricks` for [[settle]], each once.
+pub fn unsettle<S: ig.kernel.Columns + std.Storable + HasMatter>(mut w: ig.kernel.World<S>, bricks: [Coord]) {
+    if bricks.len() == 0 { return }
+    on_matter(mut w) { mut s, mut _nodes, mut rows => queue_bricks(s, bricks, mut rows) }
+}
+
+priv fn queue_bricks(s: State, bricks: [Coord], mut rows: Rows) {
+    let queued: Set<Coord> = Set.new()
+    s.unsettled.each { _, u =>
+        let _ = queued.insert(u.brick)
+    }
+    for c in bricks { if queued.insert(c) { rows.unsettled.push(c) } }
+}
+
+/// One collapse pass over the queued bricks (see the module docs): islands are removed from `w`'s matter (as of
+/// `tick`) and returned.
+pub fn settle<S: ig.kernel.Columns + std.Storable + HasMatter>(
+    mut w: ig.kernel.World<S>, base: Base, budget: Budget, tick: u64,
+) -> Settled {
+    let out = on_matter(mut w) { mut s, mut nodes, mut rows => settle_queue(mut s, nodes, base, budget, mut rows) }
+    let voxels: Vec<Coord> = []
+    for i in out.islands { voxels.append_copy(i.voxels) }
+    if voxels.len() > 0 { let _ = remove(mut w, base, voxels, tick) }
+    out
+}
+
+/// Look for islands round the queued bricks, those looked at among the rows that are gone.
+priv fn settle_queue(mut s: State, nodes: ig.kernel.Nodes, base: Base, budget: Budget, mut rows: Rows) -> Settled {
+    let out = Settled {}
+    let queue: Vec<(ig.kernel.EntityId, Coord)> = Vec.with_capacity(s.unsettled.len())
+    s.unsettled.each { id, u => queue.push((id, u.brick)) }
+    if queue.len() == 0 { return out }
+    kept_follow(mut s.kept, s.pages, nodes, base)
+    let search = Search {
+        matter: s.kept.over(base), slots: [], by_brick: Map.new(), limit: std.num.max(budget.island, 1), visited: 0,
+        stack: [], found: [],
+    }
+    for (id, brick) in queue {
+        if out.bricks > 0 && search.visited >= budget.per_tick { break }
+        search.brick(brick, mut out.islands)
+        out.bricks += 1
+        rows.gone.push(id)
+    }
+    out.visited = search.visited
+    out.left = queue.len() - out.bricks
+    out
+}
+
+/// What a pass knows of a voxel: empty (or beyond the top); holding what touches it (an anchor, or found to reach
+/// one); solid and not looked at; in the search under way; in an island.
+priv const EMPTY: u8 = 0
+priv const HOLDS: u8 = 1
+priv const UNSEEN: u8 = 2
+priv const OPEN: u8 = 3
+priv const FALLING: u8 = 4
+
+/// A brick as one pass reads it.
+priv struct Slot {
+    at: Coord
+    /// Whether its column is untouched ground, anchored throughout.
+    is_ground: bool
+    /// What is known of each voxel.
+    states: Vec<u8>
+    /// Its voxels (none for ground, which never falls).
+    voxels: Vec<u8>
+    /// The slots of the bricks over its faces, in the order of [[FACES]], plus one (0: not looked up).
+    near: [u32; 6]
+}
+
+/// A voxel, by its slot and its place there ([[index]]).
+@derive(Copy)
+priv struct Place { slot: u32, at: u32 }
+
+/// A step over a face: to the next brick from the places that are `edge` under `mask`, and how far it is to the next
+/// voxel's place inside one.
+@derive(Copy)
+priv struct Face { to: Coord, mask: u32, edge: u32, step: u32 }
+
+/// Pushed in this order: the last (down) is searched first, so ground finds bedrock fast. Steps down are taken
+/// round the end of 32 bits.
+priv const FACES: [Face; 6] = [
+    Face { to: Coord { x: 0, y: 1, z: 0 }, mask: 0x00f, edge: 0x00f, step: 1 },
+    Face { to: Coord { x: 1, y: 0, z: 0 }, mask: 0x0f0, edge: 0x0f0, step: 16 },
+    Face { to: Coord { x: -1, y: 0, z: 0 }, mask: 0x0f0, edge: 0, step: 0xffff_fff0 },
+    Face { to: Coord { x: 0, y: 0, z: 1 }, mask: 0xf00, edge: 0xf00, step: 256 },
+    Face { to: Coord { x: 0, y: 0, z: -1 }, mask: 0xf00, edge: 0, step: 0xffff_ff00 },
+    Face { to: Coord { x: 0, y: -1, z: 0 }, mask: 0x00f, edge: 0, step: 0xffff_ffff },
+]
+
+priv struct Search {
+    matter: Matter
+    slots: Vec<Slot>
+    by_brick: Map<Coord, u32>
+    limit: u64
+    visited: u64
+    stack: Vec<Place>
+    found: Vec<Place>
+}
+
+/// The slot of the brick at `c`, read if it was not.
+priv fn Search.slot(mut s: Search, c: Coord) -> u32 {
+    if s.by_brick.get_cloned(c) is .Some(slot) { return slot }
+    let base = s.matter.base
+    let is_ground = !s.matter.is_slow(c.x, c.z)
+    let voxels: Vec<u8> = Vec.filled(BRICK_VOXELS, 0)
+    let (first, last) = (c.corner(), c.corner().add(Coord { x: 15, y: 15, z: 15 }))
+    let (low, high) = (base.extent.low, base.extent.high)
+    let is_beside = last.x < low.x || first.x >= high.x || last.z < low.z || first.z >= high.z
+    if !is_beside { s.matter.brick(c, mut voxels) }
+    let states: Vec<u8> = Vec.filled(BRICK_VOXELS, 0)
+    for i in 0..BRICK_VOXELS {
+        let v = voxels[i]
+        states[i] = if fill(v) == 0 { EMPTY } else if is_ground || material(v) == BEDROCK { HOLDS } else { UNSEEN }
+    }
+    if !base.extent.contains(first) || !base.extent.contains(last) {
+        // Over the extent all is air; beside and under it, what holds.
+        for i in 0..BRICK_VOXELS {
+            let v = first.add(Coord { x: ((i >> 4) & 15).to_i32(), y: (i & 15).to_i32(), z: (i >> 8).to_i32() })
+            if v.y >= high.y { states[i] = EMPTY } else if !base.extent.contains(v) { states[i] = HOLDS }
+        }
+    }
+    let slot = s.slots.len().to_u32()
+    s.slots.push(Slot { at: c, is_ground, states, voxels: if is_ground { [] } else { voxels }, near: [0; 6] })
+    s.by_brick.insert(c, slot)
+    slot
+}
+
+@inline(always) priv fn Search.state(s: Search, p: Place) -> u8 { s.slots[p.slot.to_u64()].states[p.at.to_u64()] }
+@inline(always) priv fn Search.mark(mut s: Search, p: Place, state: u8) { s.slots[p.slot.to_u64()].states[p.at.to_u64()] = state }
+
+/// The voxel over face `f` of `p`.
+@inline
+priv fn Search.over(mut s: Search, p: Place, f: u64) -> Place {
+    let face = FACES[f]
+    if p.at & face.mask != face.edge { return Place { slot: p.slot, at: p.at.wrapping_add(face.step) } }
+    let near = s.slots[p.slot.to_u64()].near[f]
+    if near == 0 {
+        near = s.slot(s.slots[p.slot.to_u64()].at.add(face.to)) + 1
+        s.slots[p.slot.to_u64()].near[f] = near
+    }
+    // The other end of the row.
+    Place { slot: near - 1, at: p.at.wrapping_sub(face.step.wrapping_mul(15)) }
+}
+
+/// Search from every solid voxel with an empty face in brick `c` and the shell around it.
+priv fn Search.brick(mut s: Search, c: Coord, mut islands: Vec<Island>) {
+    let here = s.slot(c)
+    if s.slots[here.to_u64()].is_ground { return }
+    let around: [u32; 27] = [0; 27]
+    for i in 0..27 {
+        let to = Coord { x: (i / 3 % 3).to_i32() - 1, y: (i % 3).to_i32() - 1, z: (i / 9).to_i32() - 1 }
+        around[i] = s.slot(c.add(to))
+    }
+    for z in 15..33 {
+        for x in 15..33 {
+            for y in 15..33 {
+                let slot = around[(z >> 4) * 9 + (x >> 4) * 3 + (y >> 4)]
+                let v = Place { slot, at: index(x & 15, y & 15, z & 15).to_u32() }
+                if s.state(v) != UNSEEN { continue }
+                let is_open = false
+                for f in 0..6 {
+                    let n = s.over(v, f)
+                    if s.state(n) == EMPTY {
+                        is_open = true
+                        break
+                    }
+                }
+                if is_open && !s.is_held(v) { islands.push(s.island()) }
+            }
+        }
+    }
+}
+
+/// Whether the body of matter `seed` is in holds; if not, it is what is `found`, marked as falling.
+priv fn Search.is_held(mut s: Search, seed: Place) -> bool {
+    s.stack.clear()
+    s.found.clear()
+    s.stack.push(seed)
+    s.found.push(seed)
+    s.mark(seed, OPEN)
+    let is_held = false
+    while !is_held && s.stack.try_pop() is .Some(v) {
+        for f in 0..6 {
+            let n = s.over(v, f)
+            let state = s.state(n)
+            if state == UNSEEN {
+                s.mark(n, OPEN)
+                s.stack.push(n)
+                s.found.push(n)
+            }
+            if state == HOLDS || s.found.len() > s.limit {
+                is_held = true
+                break
+            }
+        }
+    }
+    s.visited += s.found.len()
+    for i in 0..s.found.len() { s.mark(s.found[i], if is_held { HOLDS } else { FALLING }) }
+    is_held
+}
+
+/// What was found, as an island.
+priv fn Search.island(s: Search) -> Island {
+    let size = s.matter.base.config.voxel
+    let unit = size * size * size / (if ig.math.fault("matter.island_volume_over_16") { 16.0 } else { 15.0 })
+    let voxels: Vec<Coord> = Vec.with_capacity(s.found.len())
+    let values: Vec<u8> = Vec.with_capacity(s.found.len())
+    let volume: [f32; 16] = [0.0; 16]
+    let (sum, weight) = (ig.math.Vec3.ZERO, 0.0f32)
+    let (low, high) = (Coord { x: std.i32.MAX, y: std.i32.MAX, z: std.i32.MAX }, Coord { x: std.i32.MIN, y: std.i32.MIN, z: std.i32.MIN })
+    for p in s.found {
+        let slot = s.slots[p.slot.to_u64()]
+        let at = p.at.to_i32()
+        let v = slot.at.corner().add(Coord { x: (at >> 4) & 15, y: at & 15, z: at >> 8 })
+        let value = slot.voxels[p.at.to_u64()]
+        voxels.push(v)
+        values.push(value)
+        low = Coord { x: std.num.min(low.x, v.x), y: std.num.min(low.y, v.y), z: std.num.min(low.z, v.z) }
+        high = Coord { x: std.num.max(high.x, v.x), y: std.num.max(high.y, v.y), z: std.num.max(high.z, v.z) }
+        let f = fill(value).to_f32()
+        volume[material(value).to_u64()] += f * unit
+        let middle = ig.math.vec3((v.x.to_f32() + 0.5) * size, (v.y.to_f32() + 0.5 * f / 15.0) * size, (v.z.to_f32() + 0.5) * size)
+        sum = sum.add(middle.scale(f))
+        weight += f
+    }
+    let bounds = ig.math.Aabb {
+        min: s.matter.base.corner(low), max: s.matter.base.corner(high.add(Coord { x: 1, y: 1, z: 1 })),
+    }
+    // Every voxel of it has some fill, so it weighs something.
+    Island { voxels, values, low, high, bounds, volume, center: sum.scale(1.0 / weight) }
+}

@@ -357,6 +357,75 @@ fn course_stages_refuse_what_they_cannot_follow() {
     assert!(Recipe::from_value(v).is_err());
 }
 
+/// Every noise of the ground has 1..=12 octaves, a mask's and a warp's as a layer's: an octave costs
+/// a noise a sample, so a slipped digit is refused, not generated for an hour.
+#[test]
+fn every_noise_of_the_ground_has_a_bounded_number_of_octaves() {
+    let late = |mask: Value| json!([{ "name": "rim", "scale": 20, "amplitude": 1, "mask": mask }]);
+    let steps = |mask: Value| json!([{ "name": "steps", "step": 4, "mask": mask }]);
+    let warp = |octaves: u32| json!({ "scale": 20, "amount": 5, "octaves": octaves });
+    for octaves in [0, 1, 12, 13] {
+        for (list, stage, at) in [
+            ("layers", json!([{ "name": "a", "scale": 9, "amplitude": 1, "octaves": octaves }]), "(`a`).octaves"),
+            ("layers", json!([{ "name": "a", "scale": 9, "amplitude": 1, "warp": warp(octaves) }]), "(`a`).warp.octaves"),
+            ("late", late(json!({ "scale": 20, "octaves": octaves })), "(`rim`).mask.octaves"),
+            ("terraces", steps(json!({ "scale": 20, "octaves": octaves })), "(`steps`).mask.octaves"),
+            ("terraces", steps(json!({ "scale": 20, "warp": warp(octaves) })), "(`steps`).mask.warp.octaves"),
+        ] {
+            let mut v = valley_json();
+            v["shape"][list] = stage;
+            match Recipe::from_value(v) {
+                Ok(_) => assert!((1..=12).contains(&octaves), "{at}: {octaves} octaves pass"),
+                Err(e) => assert!(!(1..=12).contains(&octaves) && e.contains(&format!("{at} must be 1..=12")), "{e}"),
+            }
+        }
+    }
+}
+
+/// A mask's `edge` weight is of closeness to the border over `shape.edges`' width, so wherever the
+/// mask is, a recipe without `shape.edges` is refused rather than drawn with a weight of nothing.
+#[test]
+fn a_mask_gathers_toward_the_border_only_where_the_recipe_has_edges() {
+    let mask = json!({ "scale": 20, "edge": 1 });
+    for (list, stage, at) in [
+        ("layers", json!([{ "name": "a", "scale": 9, "amplitude": 1, "mask": mask }]), "(`a`).mask.edge"),
+        ("late", json!([{ "name": "rim", "scale": 9, "amplitude": 1, "mask": mask }]), "(`rim`).mask.edge"),
+        ("terraces", json!([{ "name": "steps", "step": 4, "mask": mask }]), "(`steps`).mask.edge"),
+    ] {
+        let mut v = valley_json();
+        v["shape"][list] = stage;
+        assert!(Recipe::from_value(v.clone()).is_ok(), "{list}");
+        v["shape"]["layers"].as_array_mut().unwrap().retain(|l| list == "layers" || l["mask"]["edge"].is_null());
+        v["shape"].as_object_mut().unwrap().remove("edges");
+        let e = Recipe::from_value(v).expect_err(list);
+        assert!(e.contains(&format!("{at} needs `shape.edges`")), "{e}");
+    }
+}
+
+/// A footing on water is measured at the higher of the ground and the water: a lake's sample whose
+/// ground stands over its surface (a bank) is that ground's, as for who walks ([`site::reachable`]).
+#[test]
+fn a_footing_on_water_is_measured_at_the_higher_of_the_ground_and_the_water() {
+    // The valley made level ground, its one lake a single sample at (10, 10), its surface at `level`.
+    let puddle = |level: f32| {
+        let mut land = Land::shape(&valley(), 1);
+        land.ground.heights.data.fill(0.0);
+        land.slope.data.fill(0.0);
+        land.hydrology.lake.data.fill(0);
+        let (i, j) = land.frame().nearest(10.0, 10.0);
+        land.hydrology.lake.set(i, j, 1);
+        land.hydrology.lakes[0].level = level;
+        land
+    };
+    // Under its bank the lake leaves the floor even; over it, it stands out.
+    let under = site::footing(&puddle(-5.0), 10.0, 10.0, 3.0, 0.4, true);
+    assert_eq!((under.level, under.rough, under.plane), (1.0, 0.0, [0.0; 3]));
+    let over = site::footing(&puddle(5.0), 10.0, 10.0, 3.0, 0.4, true);
+    assert!(over.level == 1.0 && over.rough > 4.0 && over.plane[0] > 0.0, "{over:?}");
+    // Who does not run on water has no footing on that sample.
+    assert!(site::footing(&puddle(-5.0), 10.0, 10.0, 3.0, 0.4, false).level < 1.0);
+}
+
 #[test]
 fn a_ray_under_the_ground_meets_it_at_once_or_passes_as_it_asks() {
     use grid::{Start, march};

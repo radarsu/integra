@@ -186,8 +186,9 @@ pub struct Footing {
     /// (water counting as level where it is asked to: a walker that runs on it). Samples beyond
     /// the map's edge count, as ground nobody stands on.
     pub level: f32,
-    /// The plane through the level samples (least squares; a lake's at its surface): its height
-    /// at the point measured, and how much it rises a metre along x and along z ([`height`]).
+    /// The plane through the level samples (least squares; a lake's at its surface, or at its
+    /// ground where that is higher): its height at the point measured, and how much it rises a
+    /// metre along x and along z ([`height`]).
     ///
     /// [`height`]: Footing::height
     pub plane: [f32; 3],
@@ -234,14 +235,13 @@ pub fn footing(land: &Land, x: f32, z: f32, radius: f32, max_slope: f32, wet: bo
                 continue;
             }
             let index = land.zones.index(i as usize, j as usize);
-            let lake = land.hydrology.lake.data[index];
-            let surface = match lake {
-                0 if land.slope.data[index] <= max_slope => land.ground.heights.data[index],
-                0 => continue,
-                _ if wet => land.hydrology.lakes[lake as usize - 1].level,
-                _ => continue,
+            let stands = match land.hydrology.lake.data[index] {
+                0 => land.slope.data[index] <= max_slope,
+                _ => wet,
             };
-            level.push((dx, dz, surface));
+            if stands {
+                level.push((dx, dz, top(land, index)));
+            }
         }
     }
     let plane = fit_plane(&level);
@@ -249,6 +249,16 @@ pub fn footing(land: &Land, x: f32, z: f32, radius: f32, max_slope: f32, wet: bo
     let rough = level.iter().map(off).fold(0.0, max);
     let share = if total == 0 { 0.0 } else { level.len() as f32 / total as f32 };
     Footing { level: share, plane, rough, edge, at: [x, z] }
+}
+
+/// The height of what is at a sample: its ground, or the surface of the lake over it where that is
+/// higher (a bank may stand above it).
+fn top(land: &Land, index: usize) -> f32 {
+    let ground = land.ground.heights.data[index];
+    match land.hydrology.lake.data[index] {
+        0 => ground,
+        lake => max(ground, land.hydrology.lakes[lake as usize - 1].level),
+    }
 }
 
 /// The least-squares plane `h = a + b·dx + c·dz` through `points` (`(dx, dz, h)`): `[a, b, c]`.
@@ -331,15 +341,7 @@ pub fn reachable(land: &Land, props: Option<&Props>, from: [f32; 2], walk: &Walk
             }
         }
     }
-    let surface: Vec<f32> = (0..n)
-        .map(|i| {
-            let ground = land.ground.heights.data[i];
-            match land.hydrology.lake.data[i] {
-                0 => ground,
-                lake => max(ground, land.hydrology.lakes[lake as usize - 1].level),
-            }
-        })
-        .collect();
+    let surface: Vec<f32> = (0..n).map(|i| top(land, i)).collect();
     let mut reached = vec![false; n];
     let (si, sj) = frame.nearest(from[0], from[1]);
     let start = sj * frame.nx + si;

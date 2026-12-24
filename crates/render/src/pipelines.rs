@@ -839,6 +839,8 @@ mod tests {
         assert!(!settings.want(true, false).vfx_compute);
         let Ok(gpu) = pollster::block_on(Gpu::headless(8, 8)) else { return };
         assert!(create_layouts(&gpu.device, Tier::Fallback).vfx_compute.is_none());
-        assert!(create_layouts(&gpu.device, Tier::High).vfx_compute.is_some());
+        // The device's own tier: `High`'s bind storage buffers, which a WebGL2 device refuses.
+        let tier = Tier::of(&gpu.adapter);
+        assert_eq!(create_layouts(&gpu.device, tier).vfx_compute.is_some(), tier == Tier::High);
     }
 }

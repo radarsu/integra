@@ -1,0 +1,549 @@
+/// Rotations, rigid transforms and matrices, on [[ig.math.Vec3]]: what a skeleton is posed with.
+///
+/// Only basic operations and `sqrt` in a fixed order (which each function spells out by its
+/// parentheses), so a client in WebAssembly and a native server pose the same bits. Quaternions
+/// are unit length unless a function says otherwise.
+namespace ig.model
+
+/// A unit quaternion: a rotation.
+@repr(C)
+@derive(Copy, Eq, Default, Show)
+pub struct Quat { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 1.0 }
+
+/// A rigid transform: rotate, then translate.
+@repr(C)
+@derive(Copy, Eq, Default, Show)
+pub struct Rigid { pub rotation: Quat = Quat.IDENTITY, pub translation: ig.math.Vec3 = ig.math.Vec3.ZERO }
+
+/// Four rotations component by component (as ozz keeps a skeleton's tracks): what clip keys are
+/// stored and blended as, four tracks to a group.
+@derive(Copy, Eq, Show)
+pub struct SoaQuat {
+    pub x: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    pub y: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    pub z: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    pub w: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+}
+
+pub const Quat.IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+pub const Rigid.IDENTITY: Rigid = Rigid { rotation: Quat.IDENTITY, translation: ig.math.Vec3.ZERO }
+
+priv const SIGN: u32 = 0x8000_0000
+
+/// First nonnegative f32 square whose rounded square root reaches the twist cutoff of 1e-9.
+priv const MIN_TWIST_SQUARE: f32 = std.f32.from_bits(0x2193_92ed)
+
+/// Whether a squared length passes the normalising rule, `ig.math.MIN_LENGTH < sqrt(square) < ∞`,
+/// as one unsigned comparison of its bits: positive floats order like their bits, and NaN and
+/// negative bits fall outside the range.
+@inline(always)
+pub fn normalizable(square: f32) -> bool {
+    square.to_bits().wrapping_sub(LEAST_SQUARE_BITS) < 0x7f80_0000 - LEAST_SQUARE_BITS
+}
+priv const LEAST_SQUARE_BITS: u32 = 0x2b8c_bcce
+
+// Arm optimized-routines' sincosf coefficients (MIT: see LICENSE-ARM in ig.math).
+priv const S1: f64 = std.f64.from_bits(0xbfc5_5554_5995_a603)
+priv const S2: f64 = std.f64.from_bits(0x3f81_1076_0523_0bc4)
+priv const S3: f64 = std.f64.from_bits(0xbf29_94eb_3774_cf24)
+priv const C1: f64 = std.f64.from_bits(0xbfdf_ffff_fd0c_621c)
+priv const C2: f64 = std.f64.from_bits(0x3fa5_5553_e106_8f19)
+priv const C3: f64 = std.f64.from_bits(0xbf56_c087_e89a_359d)
+priv const C4: f64 = std.f64.from_bits(0x3ef9_9343_027b_f8c3)
+
+@inline(always)
+priv fn first_octant(r: f64) -> (f32, f32) {
+    let t = r * r
+    ((r * (1.0 + t * (S1 + t * (S2 + t * S3)))).to_f32(), (1.0 + t * (C1 + t * (C2 + t * (C3 + t * C4)))).to_f32())
+}
+
+/// The sine and cosine of half of `angle` (radians), each within one ulp: of [[ig.math.sin_cos]]'s
+/// family, reaching 2²⁹ radians by a three-part reduction.
+@inline
+priv fn half_angle_sin_cos(angle: f32) -> (f32, f32) {
+    let magnitude = angle.to_bits() & 0x7fff_ffff
+    // Up to π/2 no reduction; up through a half-angle of 2⁻¹² the sine rounds to it, the cosine to one.
+    if magnitude <= 0x3fc9_0fdb {
+        if magnitude <= 0x3a00_0000 { return (angle * 0.5, 1.0) }
+        return first_octant(angle.to_f64() * 0.5)
+    }
+    // Quadrant k of the half-angle from x/π, rounded by the bias, and the remainder x/2 - k·π/2.
+    // The parts of π/2 are short enough that every product with k and every subtraction but the
+    // last is exact.
+    let x = angle.to_f64()
+    let bias: f64 = 6_755_399_441_055_744.0
+    let biased = x * 0.318_309_886_183_790_67 + bias
+    let k = biased - bias
+    let r = if magnitude < 0x4900_0000 {
+        (x * 0.5 - k * 1.570_796_326_734_125_6) - k * 6.077_100_506_506_192e-11
+    } else if magnitude < 0x4e00_0000 {
+        ((x * 0.5 - k * std.f64.from_bits(0x3ff9_21fb_5000_0000)) - k * std.f64.from_bits(0x3e51_10b4_6000_0000))
+            - k * std.f64.from_bits(0x3c91_a626_3314_5c07)
+    } else {
+        return std.f32.sin_cos(angle * 0.5)
+    }
+    let (s, c) = first_octant(r)
+    let quadrant = (biased.to_bits() & 3).to_u32()
+    let (a, b) = if quadrant & 1 == 0 { (s, c) } else { (c, s) }
+    (flip(a, (quadrant & 2) << 30), flip(b, (quadrant + 1 & 2) << 30))
+}
+
+/// `v` with its sign flipped where `sign` has the sign bit set.
+@inline(always) priv fn flip(v: f32, sign: u32) -> f32 { std.f32.from_bits(v.to_bits() ^ sign) }
+
+/// `2 acos(1-x) / sqrt(x*(2-x))` on `[0, 1]`, evaluated without a singularity at zero.
+@inline
+priv fn rotation_vector_factor(x: f64) -> f64 {
+    // Chebyshev interpolation of (factor(x) - 2) / x, keeping the exact limit at x = 0.
+    let x2 = x * x
+    let x4 = x2 * x2
+    let a = 0.666_666_656_74 + 0.266_668_646_64 * x
+    let b = 0.114_221_175_83 + 0.051_600_756_433 * x
+    let c = 0.018_029_585_107 + 0.028_550_292_757 * x
+    let d = -0.032_597_987_638 + 0.049_183_701_527 * x
+    let e = -0.031_494_153_471 + 0.010_763_960_393 * x
+    2.0 + x * ((a + x2 * b) + x4 * ((c + x2 * d) + x4 * e))
+}
+
+@inline priv fn Quat.vector(q: Quat) -> ig.math.Vec3 { ig.math.vec3(q.x, q.y, q.z) }
+@inline priv fn Quat.over(q: Quat, s: f32) -> Quat { Quat { x: q.x / s, y: q.y / s, z: q.z / s, w: q.w / s } }
+
+/// Rotation by `angle` radians about the unit `axis` (right-handed).
+@inline
+pub fn Quat.from_axis_angle(axis: ig.math.Vec3, angle: f32) -> Quat {
+    let (s, c) = half_angle_sin_cos(angle)
+    Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: c }
+}
+
+/// Rotation by `angle` radians about +X (right-handed: +Y towards +Z).
+@inline pub fn Quat.from_rotation_x(angle: f32) -> Quat { Quat.from_axis_angle(ig.math.Vec3.X, angle) }
+
+/// Rotation by `angle` radians about +Y (right-handed: +Z towards +X).
+@inline pub fn Quat.from_rotation_y(angle: f32) -> Quat { Quat.from_axis_angle(ig.math.Vec3.UP, angle) }
+
+/// Rotation by `angle` radians about +Z (right-handed: +X towards +Y).
+@inline pub fn Quat.from_rotation_z(angle: f32) -> Quat { Quat.from_axis_angle(ig.math.Vec3.Z, angle) }
+
+/// Rotation about the fixed X, then Y, then Z axes (radians): `Rz * Ry * Rx`.
+@inline
+pub fn Quat.from_euler(x: f32, y: f32, z: f32) -> Quat {
+    let (sx, cx) = half_angle_sin_cos(x)
+    let (sy, cy) = half_angle_sin_cos(y)
+    let (sz, cz) = half_angle_sin_cos(z)
+    Quat {
+        x: sx * cy * cz - cx * sy * sz,
+        y: cx * sy * cz + sx * cy * sz,
+        z: cx * cy * sz - sx * sy * cz,
+        w: cx * cy * cz + sx * sy * sz,
+    }
+}
+
+@inline
+pub fn Quat.rotate(q: Quat, v: ig.math.Vec3) -> ig.math.Vec3 {
+    let axis = q.vector()
+    let t = axis.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(axis.cross(t))
+}
+
+@inline pub fn Quat.conjugate(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+@inline pub fn Quat.dot(q: Quat, o: Quat) -> f32 { q.x * o.x + q.y * o.y + q.z * o.z + q.w * o.w }
+
+/// The unit quaternion of this one; the identity for one of no length (or none finite), which has
+/// no rotation to keep.
+@inline
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let square = q.dot(q)
+    if normalizable(square) { q.over(square.sqrt()) } else { Quat.IDENTITY }
+}
+
+/// `q` after `o`: the Hamilton product, in two independent pair sums per component (its error is
+/// below 1.79e-7 for unit inputs).
+@inline
+pub fn Quat.mul(q: Quat, o: Quat) -> Quat {
+    let w = std.simd.f32x4.splat(q.w) * o.lanes()
+    let x = std.simd.f32x4.splat(q.x) * std.simd.f32x4.from_array([o.w, -o.z, o.y, -o.x])
+    let y = std.simd.f32x4.splat(q.y) * std.simd.f32x4.from_array([o.z, o.w, -o.x, -o.y])
+    let z = std.simd.f32x4.splat(q.z) * std.simd.f32x4.from_array([-o.y, o.x, o.w, -o.z])
+    Quat.of_lanes((w + x) + (y + z))
+}
+
+@inline(always) priv fn Quat.lanes(q: Quat) -> simd<f32, 4> { std.simd.f32x4.from_array([q.x, q.y, q.z, q.w]) }
+@inline(always) priv fn Quat.of_lanes(v: simd<f32, 4>) -> Quat {
+    let at = std.simd.f32x4.to_array(v)
+    Quat { x: at[0], y: at[1], z: at[2], w: at[3] }
+}
+
+/// The shortest rotation taking direction `from` onto direction `to` (neither need be unit). The
+/// identity when either has no finite length. For exactly opposite directions, a half turn about
+/// the coordinate perpendicular (0, −z, y) of `from`, or (z, 0, −x) where x² ≥ 0.81·|from|².
+@inline
+pub fn Quat.from_rotation_arc(from: ig.math.Vec3, to: ig.math.Vec3) -> Quat {
+    // A homogeneous shortest-arc quaternion, (from × to, |from||to| + from·to), normalizing only
+    // the result. Eisele, https://raw.org/math/algebra/quaternion-from-two-vectors/ (2022).
+    let least = ig.math.MIN_LENGTH * ig.math.MIN_LENGTH
+    let aa = from.dot(from)
+    let bb = to.dot(to)
+    let product = aa * bb
+    if !(aa > least && bb > least && product < std.f32.MAX / 8.0) { return arc_precise(from, to) }
+    let m = product.sqrt()
+    let d = from.dot(to)
+    let w = m + d
+    if w > 0.02 * m { return arc(from.cross(to), w) }
+    // Near opposition both the cross product and m + d cancel: f64 products keep the small cross
+    // product, and Lagrange's identity rationalizes the scalar, m + d = |from × to|² / (m - d).
+    let a = from.to_f64()
+    let b = to.to_f64()
+    let cross = a.cross(b)
+    if cross.x == 0.0 && cross.y == 0.0 && cross.z == 0.0 { return arc_reversed(from, aa) }
+    let c = cross.to_f32()
+    let cc = c.dot(c)
+    if cc < std.f32.MIN_POSITIVE { return arc_opposed(a, b, cross) }
+    arc(c, cc / (m - d))
+}
+
+@inline(always)
+priv fn arc(c: ig.math.Vec3, w: f32) -> Quat {
+    let r = 1.0 / (c.dot(c) + w * w).sqrt()
+    Quat { x: c.x * r, y: c.y * r, z: c.z * r, w: w * r }
+}
+
+@inline
+priv fn arc64(c: ig.math.DVec3, cc: f64, w: f64) -> Quat {
+    let r = 1.0 / (cc + w * w).sqrt()
+    Quat { x: (c.x * r).to_f32(), y: (c.y * r).to_f32(), z: (c.z * r).to_f32(), w: (w * r).to_f32() }
+}
+
+/// Large magnitudes and the ill-conditioned neighbourhood of opposition, in f64.
+@cold
+priv fn arc_precise(from: ig.math.Vec3, to: ig.math.Vec3) -> Quat {
+    let least = ig.math.MIN_LENGTH * ig.math.MIN_LENGTH
+    for v in [from, to] {
+        let square = v.dot(v)
+        if !(square > least && square.is_finite()) { return Quat.IDENTITY }
+    }
+    let a = from.to_f64()
+    let b = to.to_f64()
+    let d = a.dot(b)
+    let m = (a.dot(a) * b.dot(b)).sqrt()
+    let c = a.cross(b)
+    let cc = c.dot(c)
+    if d < 0.0 && cc == 0.0 {
+        let p = if a.x * a.x < 0.81 * a.dot(a) {
+            ig.math.DVec3 { x: 0.0, y: -a.z, z: a.y }
+        } else {
+            ig.math.DVec3 { x: a.z, y: 0.0, z: -a.x }
+        }
+        return arc64(p, p.dot(p), 0.0)
+    }
+    arc64(c, cc, if d < 0.0 { cc / (m - d) } else { m + d })
+}
+
+/// [[arc_precise]] for inputs known to be valid and opposed, whose cross product is at hand.
+@inline
+priv fn arc_opposed(a: ig.math.DVec3, b: ig.math.DVec3, c: ig.math.DVec3) -> Quat {
+    let cc = c.dot(c)
+    arc64(c, cc, cc / ((a.dot(a) * b.dot(b)).sqrt() - a.dot(b)))
+}
+
+/// Exactly opposite: a half turn about the coordinate perpendicular of `from`, chosen by `aa` =
+/// |from|², divided by its length (so a lone nonzero coordinate gives exactly ±1).
+@inline
+priv fn arc_reversed(from: ig.math.Vec3, aa: f32) -> Quat {
+    let p = if from.x * from.x < 0.81 * aa { ig.math.vec3(0.0, -from.z, from.y) } else { ig.math.vec3(from.z, 0.0, -from.x) }
+    Quat { x: p.x, y: p.y, z: p.z, w: 0.0 }.over(p.length())
+}
+
+/// The rotation's angle, radians (0..π).
+@inline
+pub fn Quat.angle(q: Quat) -> f32 {
+    // acos(w) = sqrt(1-w) P(w) on [0,1], with degree-8 minimax coefficients from Eberly's
+    // ACosEstimate (GeometricTools), doubled here for the full rotation angle.
+    let c = q.w.abs()
+    if !(c < 1.0) { return 0.0 }
+    let w = c.to_f64()
+    let w2 = w * w
+    let w4 = w2 * w2
+    let a = std.f64.PI - 0.429_202_872_973_760_7 * w
+    let b = 0.178_069_400_215_868_26 - 0.101_250_559_924_778_83 * w
+    let e = 0.065_367_525_886_358_64 - 0.041_898_557_532_476_84 * w
+    let d = 0.022_545_801_833_985_024 - 0.008_232_196_211_793_053 * w
+    let high = (e + d * w2) + 0.001_435_929_866_829_610_5 * w4
+    (((a + b * w2) + high * w4) * (1.0 - w).sqrt()).to_f32()
+}
+
+/// Rotation vector (axis × angle), the short way round.
+@inline
+pub fn Quat.to_scaled_axis(q: Quat) -> ig.math.Vec3 {
+    let v = q.vector()
+    let square = v.dot(v)
+    let w = q.w.abs()
+    // Below the first square whose root reaches 1e-7, or at w = 1 and |v| <= 2⁻¹², where
+    // 2 atan(|v|) / |v| rounds to 2 as well.
+    if square < std.f32.from_bits(0x2834_24dc) || (w == 1.0 && square <= 1.0 / 16_777_216.0) {
+        return v.scale(if q.w < 0.0 { -2.0 } else { 2.0 })
+    }
+    let norm = square.to_f64() + w.to_f64() * w.to_f64()
+    let factor = if !norm.is_finite() {
+        let s = square.sqrt()
+        let factor = 2.0 * ig.math.atan2(s, w) / s
+        if q.w < 0.0 { -factor } else { factor }
+    } else {
+        // Near 1 the reciprocal norm is linearized, with error below 6e-9.
+        let inv = if (norm - 1.0).abs() < 1.0 / 8192.0 { 1.5 - 0.5 * norm } else { 1.0 / norm.sqrt() }
+        // With u = |w| / |q|, sqrt(1 - u²) = |v| / |q|: evaluated together, the ratio keeps tiny
+        // rotations even when u rounds to 1.
+        ((if q.w < 0.0 { -inv } else { inv }) * rotation_vector_factor(1.0 - w.to_f64() * inv)).to_f32()
+    }
+    v.scale(factor)
+}
+
+/// Inverse of [[Quat.to_scaled_axis]]. Vectors up to 2⁻¹² long give exactly (v/2, 1), signed zeros
+/// included.
+@inline
+pub fn Quat.from_scaled_axis(v: ig.math.Vec3) -> Quat {
+    let square = v.dot(v)
+    let (scale, w) = if square <= 1.0 / 16_777_216.0 {
+        (0.5f32, 1.0f32)
+    } else if square <= 0.25 {
+        // sin(√t)/(2√t) and cos(√t) are polynomials in the squared half-angle t; the terms left
+        // out are below 4e-10.
+        let t = square * 0.25
+        let t2 = t * t
+        let s = 0.5 + t * (-1.0 / 12.0 + t * (1.0 / 240.0 - t * (1.0 / 10080.0)))
+        (s, (1.0 - t * 0.5) + t2 * (1.0 / 24.0 - t * (1.0 / 720.0)))
+    } else {
+        let angle = square.sqrt()
+        let (s, c) = half_angle_sin_cos(angle)
+        (s / angle, c)
+    }
+    Quat { x: v.x * scale, y: v.y * scale, z: v.z * scale, w }
+}
+
+/// The same rotation scaled by `t` (0: identity, 1: itself), the short way round.
+@inline
+pub fn Quat.scale(q: Quat, t: f32) -> Quat {
+    // Beyond |t| = 2 and for a non-finite t: exact angle scaling, tiny rotations extrapolated
+    // through arbitrarily many turns included.
+    let m = t.abs()
+    if !(m <= 2.0) { return scale_extrapolated(q, t) }
+    let d = q.w.abs()
+    // w rounds to one (the identity, and every rotation below about 4.9e-4 radians): the series
+    // below at y = 0 is exactly (±t·v, 1).
+    if d == 1.0 { return q.weighted(t * q.w, 1.0) }
+    let sign = q.w.to_bits() & SIGN
+    if d > 0.9995 {
+        // y = 1 - |w| <= 5e-4: two terms of each power series, no root or division, for any
+        // |t| <= 2. The dropped terms stay below 7.5e-8 of the weight.
+        let y = 1.0 - d
+        let t2 = t * t
+        let one_minus = 1.0 - t2
+        let b = t + t * one_minus * (y * (1.0 / 3.0))
+        return q.weighted(flip(b, sign), 1.0 - t2 * y * (1.0 + one_minus * (y * (1.0 / 6.0))))
+    }
+    // q^s = slerp(identity, q, s) for s = |t|, or |t| - 1 then q^(1+s) = q·q^s about the same
+    // axis. The identity start makes the dot just |w|.
+    let over = m > 1.0
+    let s = if over { m - 1.0 } else { m }
+    let (short, long) = interpolation_pair(d, s)
+    let (a, b) = if s > 0.5 { (short, long) } else { (long, short) }
+    let (part, w) = if over {
+        let sin2 = (1.0 - d) * (1.0 + d)
+        (a + 2.0 * d * b, d * (a + d * b) - sin2 * b)
+    } else {
+        (b, a + d * b)
+    }
+    // The hemisphere's sign times t's: q^-t is the conjugate of q^t.
+    let hemisphere: u32 = if q.w < 0.0 { SIGN } else { 0 }
+    q.weighted(flip(part, hemisphere ^ (t.to_bits() & SIGN)), w)
+}
+
+@inline(always) priv fn Quat.weighted(q: Quat, b: f32, w: f32) -> Quat { Quat { x: q.x * b, y: q.y * b, z: q.z * b, w } }
+
+@cold
+priv fn scale_extrapolated(q: Quat, t: f32) -> Quat { Quat.from_scaled_axis(q.to_scaled_axis().scale(t)) }
+
+/// Normalised linear interpolation, the short way round: cheaper than [[Quat.slerp]] and as good
+/// for the small steps between animation frames. The identity where the interpolant has no length.
+@inline
+pub fn Quat.nlerp(q: Quat, o: Quat, t: f32) -> Quat {
+    let (a, b) = (q.lanes(), o.lanes())
+    // The sign of how they lie to each other goes with `t`: a product's is its factors'.
+    let far = flip(t, pair_sums(a * b).to_bits() & SIGN)
+    let l = (a - a * std.simd.f32x4.splat(t)) + b * std.simd.f32x4.splat(far)
+    let square = pair_sums(l * l)
+    if normalizable(square) { Quat.of_lanes(l / std.simd.f32x4.splat(square.sqrt())) } else { Quat.IDENTITY }
+}
+
+@inline(always)
+priv fn pair_sums(v: simd<f32, 4>) -> f32 {
+    (std.simd.f32x4.lane(v, 0) + std.simd.f32x4.lane(v, 2)) + (std.simd.f32x4.lane(v, 1) + std.simd.f32x4.lane(v, 3))
+}
+
+/// Swing-twist split about `axis` (unit): `q == swing * twist`, `twist` about `axis`.
+@inline
+pub fn Quat.twist(q: Quat, axis: ig.math.Vec3) -> Quat {
+    let p = axis.scale(q.vector().dot(axis))
+    let t = Quat { x: p.x, y: p.y, z: p.z, w: q.w }
+    let square = t.dot(t)
+    if square < MIN_TWIST_SQUARE { Quat.IDENTITY } else { t.over(square.sqrt()) }
+}
+
+/// [[Quat.twist]] for a signed unit coordinate axis.
+@inline
+pub fn Quat.twist_cardinal(q: Quat, axis: ig.math.Vec3) -> Quat {
+    let dot = q.vector().dot(axis)
+    // Two components of the projection are zero for finite dots. Their NaN is kept when the dot is
+    // infinite, so all four components still agree.
+    let square = dot * dot + dot * 0.0 + q.w * q.w
+    if square < MIN_TWIST_SQUARE { return Quat.IDENTITY }
+    let length = square.sqrt()
+    let p = axis.scale(dot / length)
+    Quat { x: p.x, y: p.y, z: p.z, w: q.w / length }
+}
+
+/// Spherical interpolation between unit quaternions, the short way round. For `t` in 0..=1 an
+/// angle-reduced polynomial approximates the weights; extrapolation uses trigonometry.
+@inline
+pub fn Quat.slerp(q: Quat, o: Quat, t: f32) -> Quat {
+    let dot = q.dot(o)
+    let d = dot.abs()
+    if d > 0.9995 {
+        let e = if dot < 0.0 { Quat { x: -o.x, y: -o.y, z: -o.z, w: -o.w } } else { o }
+        return Quat {
+            x: q.x + (e.x - q.x) * t,
+            y: q.y + (e.y - q.y) * t,
+            z: q.z + (e.z - q.z) * t,
+            w: q.w + (e.w - q.w) * t,
+        }.normalize()
+    }
+    let (a, short_way) = if t >= 0.0 && t <= 1.0 {
+        let (short, long) = interpolation_pair(d, t)
+        if t > 0.5 { (short, long) } else { (long, short) }
+    } else {
+        extrapolation_weights(d, t)
+    }
+    let b = if dot < 0.0 { -short_way } else { short_way }
+    Quat { x: q.x * a + o.x * b, y: q.y * a + o.y * b, z: q.z * a + o.z * b, w: q.w * a + o.w * b }
+}
+
+/// Slerp's two weights for a nonnegative dot: (sin(u·θ)/sin θ, the other weight) for
+/// u = min(t, 1 - t), the nearer end's first.
+@inline(always)
+priv fn interpolation_pair(d: f32, t: f32) -> (f32, f32) {
+    // Eberly, https://www.geometrictools.com/Documentation/FastAndAccurateSlerp.pdf sections 7–8:
+    // reduce to <= π/4, where five terms have a ratio error <= 7.18e-8. The modulator is from
+    // ChebyshevRatioEstimate.h's corrected 2025 coefficients.
+    let one_plus_d = 1.0 + d
+    let inv_length = 1.0 / (2.0 * one_plus_d).sqrt()
+    let y = 1.0 - one_plus_d * inv_length
+    let u = 2.0 * t.min(1.0 - t)
+    let u2 = u * u
+    let mu: f32 = 1.146_802
+    let r5 = 1.0 + (25.0 - u2) * (mu / 55.0) * y
+    let r4 = 1.0 + (16.0 - u2) * (1.0 / 36.0) * y * r5
+    let r3 = 1.0 + (9.0 - u2) * (1.0 / 21.0) * y * r4
+    let r2 = 1.0 + (4.0 - u2) * (1.0 / 10.0) * y * r3
+    let ratio = 1.0 + (1.0 - u2) * (1.0 / 3.0) * y * r2
+    let short = u * ratio * inv_length
+    // The cosine of the same angle from the unit circle (its square is >= 1/2), then the other
+    // spherical weight.
+    (short, (1.0 - (1.0 - d) * one_plus_d * short * short).sqrt() - d * short)
+}
+
+@cold
+priv fn extrapolation_weights(d: f32, t: f32) -> (f32, f32) {
+    let theta = ig.math.acos(d)
+    let sine = ig.math.sin(theta)
+    (ig.math.sin((1.0 - t) * theta) / sine, ig.math.sin(t * theta) / sine)
+}
+
+/// Lane `i` as a rotation.
+@inline pub fn SoaQuat.get(s: SoaQuat, i: u64) -> Quat { Quat { x: s.x[i], y: s.y[i], z: s.z[i], w: s.w[i] } }
+
+@inline
+pub fn SoaQuat.set(mut s: SoaQuat, i: u64, q: Quat) {
+    s.x[i] = q.x
+    s.y[i] = q.y
+    s.z[i] = q.z
+    s.w[i] = q.w
+}
+
+/// [[Quat.nlerp]] lane by lane, bit for bit.
+@inline
+pub fn SoaQuat.nlerp(s: SoaQuat, o: SoaQuat, t: f32) -> SoaQuat {
+    let (ax, ay, az, aw) = s.lanes()
+    let (bx, by, bz, bw) = o.lanes()
+    let dot = (ax * bx + az * bz) + (ay * by + aw * bw)
+    let near = std.simd.f32x4.splat(t)
+    let far = std.simd.f32x4.from_array([
+        flip(t, std.simd.f32x4.lane(dot, 0).to_bits() & SIGN), flip(t, std.simd.f32x4.lane(dot, 1).to_bits() & SIGN),
+        flip(t, std.simd.f32x4.lane(dot, 2).to_bits() & SIGN), flip(t, std.simd.f32x4.lane(dot, 3).to_bits() & SIGN),
+    ])
+    let (x, y) = ((ax - ax * near) + bx * far, (ay - ay * near) + by * far)
+    let (z, w) = ((az - az * near) + bz * far, (aw - aw * near) + bw * far)
+    let square = (x * x + z * z) + (y * y + w * w)
+    // As [[normalizable]].
+    let has_length = (square >= std.simd.f32x4.splat(std.f32.from_bits(LEAST_SQUARE_BITS)))
+        & (square < std.simd.f32x4.splat(std.f32.INFINITY))
+    let length = std.simd.f32x4.sqrt(square)
+    let none = std.simd.f32x4.splat(0.0)
+    SoaQuat {
+        x: std.simd.f32x4.to_array(std.simd.f32x4.select(has_length, x / length, none)),
+        y: std.simd.f32x4.to_array(std.simd.f32x4.select(has_length, y / length, none)),
+        z: std.simd.f32x4.to_array(std.simd.f32x4.select(has_length, z / length, none)),
+        w: std.simd.f32x4.to_array(std.simd.f32x4.select(has_length, w / length, std.simd.f32x4.splat(1.0))),
+    }
+}
+
+@inline(always)
+priv fn SoaQuat.lanes(s: SoaQuat) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    (std.simd.f32x4.from_array(s.x), std.simd.f32x4.from_array(s.y), std.simd.f32x4.from_array(s.z), std.simd.f32x4.from_array(s.w))
+}
+
+@inline pub fn Rigid.apply(r: Rigid, p: ig.math.Vec3) -> ig.math.Vec3 { r.rotation.rotate(p).add(r.translation) }
+
+/// The transform undoing this one: `r.inverse().apply(r.apply(p)) == p`.
+@inline
+pub fn Rigid.inverse(r: Rigid) -> Rigid {
+    let turn = r.rotation.conjugate()
+    Rigid { rotation: turn, translation: turn.rotate(r.translation).neg() }
+}
+
+/// `r` after `inner`: `r.then(inner).apply(p) == r.apply(inner.apply(p))`.
+@inline
+pub fn Rigid.then(r: Rigid, inner: Rigid) -> Rigid {
+    Rigid { rotation: r.rotation.mul(inner.rotation), translation: r.apply(inner.translation) }
+}
+
+/// Its seven numbers: rotation (x, y, z, w), then translation (x, y, z).
+pub fn Rigid.to_array(r: Rigid) -> [f32; 7] {
+    let q = r.rotation
+    let t = r.translation
+    [q.x, q.y, q.z, q.w, t.x, t.y, t.z]
+}
+
+/// The matrix of this transform, its rotation taken as unit.
+@inline
+pub fn Rigid.to_mat4(r: Rigid) -> ig.math.Mat4 {
+    let q = r.rotation
+    let t = r.translation
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    ig.math.Mat4 {
+        x: ig.math.Vec4 { x: 1.0 - (yy + zz), y: xy + wz, z: xz - wy, w: 0.0 },
+        y: ig.math.Vec4 { x: xy - wz, y: 1.0 - (xx + zz), z: yz + wx, w: 0.0 },
+        z: ig.math.Vec4 { x: xz + wy, y: yz - wx, z: 1.0 - (xx + yy), w: 0.0 },
+        w: ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: 1.0 },
+    }
+}
+

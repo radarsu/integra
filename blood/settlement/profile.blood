@@ -1,0 +1,302 @@
+/// A road's profile: how high its way runs over the ground, water and roads under its line, and what each stretch of
+/// it is. On the ground it keeps to its kind's grade, or climbs as stairs; over water, and where it runs onto another
+/// road's deck, it is a deck, coming down off it at its grade until it meets the ground.
+namespace ig.settlement
+
+/// Metres of deck a road runs on over dry ground coming down off the water before what is left of its way down is
+/// ramped into the land.
+priv const OVER_DRY: f32 = 12.0
+/// How near the ground a deck coming down has to be to meet it, metres: its last stretch comes down onto the ground
+/// there.
+priv const MEETS_GROUND: f32 = 0.1
+/// The lowest a deck's top comes over the water, metres, where it has to come down sooner than its grade lets it: its
+/// slab (0.3 m) still clear of the swell.
+priv const LOWEST: f32 = 0.45
+
+/// The road laid before at a point of a road's line: its height there, and whether it is a deck there (one of its
+/// bridge stretches).
+@derive(Copy)
+priv struct Under { height: f32, is_deck: bool }
+
+/// A road's profile while it is worked out: per point of its line, and per stretch between two.
+priv struct Profile {
+    height: Vec<f32>
+    ways: Vec<Way>
+    /// The way on the ground, before any deck.
+    floor: Vec<f32>
+    /// The water's level over a point, where there is water.
+    water: Vec<Option<f32>>
+    under: Vec<Option<Under>>
+    /// Where the way is held to a deck: over the water, or on another road's deck.
+    held: Vec<bool>
+    /// Metres of each stretch.
+    run: Vec<f32>
+}
+
+/// The profile of a road of `kind` along `line`.
+priv fn profiled(p: Planner, line: Vec<ig.math.Vec2>, kind: RoadKind) -> Profile {
+    let n = line.len()
+    // What lies under the line: the ground, the water, and the roads laid before it.
+    let ground: Vec<f32> = Vec.with_capacity(n)
+    let water: Vec<Option<f32>> = Vec.with_capacity(n)
+    for q in line {
+        let s = p.land.surface_at(q.x, q.y)
+        ground.push(s.ground)
+        water.push(if s.on_water() { s.water } else { .None })
+    }
+    let under = roads_under(p, line)
+    let held = Vec.from_fn(n, { i => water[i] is .Some(_) || is_on_deck(under, i) })
+    let run = Vec.from_fn(n - 1, { i => ig.terrain.max(line[i].distance(line[i + 1]), 0.05) })
+    let height = smoothed_ground(ground, held)
+    let ways = ways_over(height, water, held, run, kind)
+    let grade = kind.max_grade
+    // On the ground, held to its grade.
+    for i in 1..n {
+        if ways[i - 1] is .Ground && !held[i - 1] && !held[i] {
+            let r = grade * run[i - 1]
+            height[i] = ig.terrain.clamp(height[i], height[i - 1] - r, height[i - 1] + r)
+        }
+    }
+    for back in 1..n {
+        let i = n - 1 - back
+        if ways[i] is .Ground && !held[i] && !held[i + 1] {
+            let r = grade * run[i]
+            height[i] = ig.terrain.clamp(height[i], height[i + 1] - r, height[i + 1] + r)
+        }
+    }
+    let profile = Profile {
+        floor: height.clone(), height: move height, ways: move ways, water: move water, under: move under,
+        held: move held, run: move run,
+    }
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && profile.held[i] { i += 1 }
+        if i == start {
+            i += 1
+            continue
+        }
+        raise_deck(mut profile, start, i, p.recipe.grading.clearance)
+        come_down(mut profile, grade, start, -1)
+        come_down(mut profile, grade, i - 1, 1)
+    }
+    profile
+}
+
+@inline
+priv fn is_on_deck(under: Vec<Option<Under>>, i: u64) -> bool { under[i] is .Some(u) && u.is_deck }
+
+/// The ground smoothed along the way, each point over as many points on either side (up to three) as it has before a
+/// held one: a bank keeps its own height to the water's edge.
+priv fn smoothed_ground(ground: Vec<f32>, held: Vec<bool>) -> Vec<f32> {
+    let n = ground.len()
+    Vec.from_fn(n, { i =>
+        if held[i] {
+            ground[i]
+        } else {
+            let r: u64 = 0
+            while r < 3 && !(i > r && held[i - r - 1]) && !(i + r + 1 < n && held[i + r + 1]) { r += 1 }
+            let low = if i > r { i - r } else { 0 }
+            let high = std.num.min(i + r, n - 1)
+            let sum: f32 = 0.0
+            for k in low..=high { sum += ground[k] }
+            sum / (high - low + 1).to_f32()
+        }
+    })
+}
+
+/// What each stretch is: a bridge over water or along a deck; stairs where the smoothed ground climbs too steeply for
+/// the kind, where it may; else on the ground.
+priv fn ways_over(
+    height: Vec<f32>, water: Vec<Option<f32>>, held: Vec<bool>, run: Vec<f32>, kind: RoadKind,
+) -> Vec<Way> {
+    let ways = Vec.from_fn(run.len(), { i =>
+        if water[i] is .Some(_) || water[i + 1] is .Some(_) || (held[i] && held[i + 1]) {
+            Way.Bridge
+        } else if (height[i + 1] - height[i]).abs() / run[i] > kind.max_grade * 1.05 && kind.stairs is .Some(_) {
+            Way.Stairs
+        } else {
+            Way.Ground
+        }
+    })
+    // A lone stretch of ground between stairs is stairs too (no landings shorter than 2 m).
+    for i in 2..ways.len() {
+        if ways[i - 1] is .Ground && ways[i - 2] is .Stairs && ways[i] is .Stairs { ways[i - 1] = .Stairs }
+    }
+    ways
+}
+
+/// What a deck is held to at a point along the line: its height there.
+@derive(Copy)
+priv struct Hold { at: f32, height: f32 }
+
+/// The deck over the held points `start`..`end`: from bank to bank clear of the water (or as high as a bank above
+/// that), at another road's deck's height where the way runs onto it.
+priv fn raise_deck(mut f: Profile, start: u64, end: u64, clearance: f32) {
+    let n = f.height.len()
+    let level = -std.f32.MAX
+    for k in start..end { if f.water[k] is .Some(w) { level = ig.terrain.max(level, w) } }
+    let deck = level + clearance
+    // Each bank (at the deck's height, or the bank's if higher), every point on another road's deck, and the deck's own
+    // height at an open end.
+    let holds: Vec<Hold> = []
+    if start > 0 {
+        holds.push(Hold { at: (start - 1).to_f32(), height: ig.terrain.max(f.floor[start - 1], deck) })
+    } else if !is_on_deck(f.under, start) {
+        holds.push(Hold { at: -1.0, height: deck })
+    }
+    for k in start..end {
+        if f.under[k] is .Some(u) && u.is_deck { holds.push(Hold { at: k.to_f32(), height: u.height }) }
+    }
+    if end < n {
+        holds.push(Hold { at: end.to_f32(), height: ig.terrain.max(f.floor[end], deck) })
+    } else if !is_on_deck(f.under, end - 1) {
+        holds.push(Hold { at: end.to_f32(), height: deck })
+    }
+    let a: u64 = 0
+    for k in start..end {
+        if f.under[k] is .Some(u) && u.is_deck {
+            f.height[k] = u.height
+            continue
+        }
+        let x = k.to_f32()
+        while a + 2 < holds.len() && holds[a + 1].at <= x { a += 1 }
+        let from = holds[a]
+        let to = holds[std.num.min(a + 1, holds.len() - 1)]
+        let t = if to.at > from.at { (x - from.at) / (to.at - from.at) } else { 0.0 }
+        f.height[k] = ig.terrain.max(ig.terrain.lerp(from.height, to.height, t), deck)
+    }
+}
+
+/// The point after `k` the way `outward` (-1 or 1), if the line goes on.
+@inline
+priv fn onward(k: u64, outward: i64, n: u64) -> Option<u64> {
+    let next = k.to_i64() + outward
+    if next >= 0 && next < n.to_i64() { .Some(next.to_u64()) } else { .None }
+}
+
+/// Bring a road's way from the deck at point `edge` (the last held point of a run, the way leaving it `outward`, -1 or
+/// 1) down onto the ground: over lower ground the deck runs on (bridge stretches, on posts) coming down at the road's
+/// `grade` until it meets the ground, so no ground is raised to meet it; over a road on the ground, or where the line
+/// ends, it comes down there (as gently as it can: coming down over the last of the water too, never lower than
+/// [[LOWEST]] over it); after [[OVER_DRY]] metres the rest is ramped into the land at the grade. Where the bank stands
+/// higher than another road's deck the way runs off (a deck of its own over the water has risen to its banks already),
+/// the way is cut down to it at the grade.
+priv fn come_down(mut f: Profile, grade: f32, edge: u64, outward: i64) {
+    let n = f.height.len()
+    let k = edge
+    let over: f32 = 0.0
+    while onward(k, outward, n) is .Some(j) {
+        // Another deck: its own way down meets this one's.
+        if f.held[j] { return }
+        let s = std.num.min(k, j)
+        let down = f.height[k] - grade * f.run[s]
+        f.ways[s] = .Bridge
+        if down <= f.floor[j] + MEETS_GROUND {
+            let is_cut = is_on_deck(f.under, edge) && k == edge && f.floor[j] > f.height[edge] + grade * f.run[s]
+            if is_cut { cut_bank(mut f, grade, edge, outward) }
+            return
+        }
+        if f.under[j] is .Some(_) || onward(j, outward, n) is .None {
+            land_at(mut f, grade, edge, j, outward)
+            return
+        }
+        f.height[j] = ig.terrain.max(f.height[j], down)
+        if over >= OVER_DRY {
+            // The low ground runs on too far: what is left is ramped into the land.
+            ramp_down(mut f, grade, j, down, outward)
+            return
+        }
+        over += f.run[s]
+        k = j
+    }
+}
+
+/// A bank higher than the deck at `edge` the way joins: cut down to it.
+priv fn cut_bank(mut f: Profile, grade: f32, edge: u64, outward: i64) {
+    let at = edge
+    let h = f.height[edge]
+    while onward(at, outward, f.height.len()) is .Some(m) {
+        if at != edge && f.held[m] { return }
+        h += grade * f.run[std.num.min(at, m)]
+        if f.height[m] <= h { return }
+        f.height[m] = h
+        at = m
+    }
+}
+
+/// From height `h` at point `from`, the ground raised to a ramp down at the grade until it stands over it.
+priv fn ramp_down(mut f: Profile, grade: f32, from: u64, h: f32, outward: i64) {
+    let at = from
+    let ramp = h
+    while onward(at, outward, f.height.len()) is .Some(m) {
+        ramp -= grade * f.run[std.num.min(at, m)]
+        if f.held[m] || f.height[m] >= ramp { return }
+        f.height[m] = ramp
+        at = m
+    }
+}
+
+/// Down onto the road (or the end) at `j`, sooner than the grade lets it: the deck over the water before it comes down
+/// at the grade towards it, as low as it may, then evenly from the edge.
+priv fn land_at(mut f: Profile, grade: f32, edge: u64, j: u64, outward: i64) {
+    let n = f.height.len()
+    let span: f32 = 0.0
+    for s in std.num.min(edge, j)..std.num.max(edge, j) { span += f.run[s] }
+    let at = edge
+    let along = span
+    while f.water[at] is .Some(w) && !is_on_deck(f.under, at) {
+        let lowest = ig.terrain.max(f.floor[j] + grade * along, w + LOWEST)
+        if lowest >= f.height[at] { break }
+        f.height[at] = lowest
+        let .Some(m) = onward(at, -outward, n) else { break }
+        along += f.run[std.num.min(at, m)]
+        at = m
+    }
+    let top = f.height[edge]
+    at = edge
+    along = 0.0
+    while at != j {
+        let .Some(m) = onward(at, outward, n) else { break }
+        along += f.run[std.num.min(at, m)]
+        f.height[m] = ig.terrain.max(ig.terrain.lerp(top, f.floor[j], along / span), f.floor[m])
+        at = m
+    }
+}
+
+/// For each point of `line`, the road laid before it there (the one whose centre line is nearest, within its half
+/// width), if any.
+priv fn roads_under(p: Planner, line: Vec<ig.math.Vec2>) -> Vec<Option<Under>> {
+    let under: Vec<Option<Under>> = Vec.filled(line.len(), .None)
+    let widest: f32 = 0.0
+    for r in p.roads { widest = ig.terrain.max(widest, r.width * 0.5) }
+    let reach = widest + p.nodes.cell * 1.5
+    let near: Vec<u64> = []
+    let bounds = rect(std.f32.MAX, std.f32.MAX, -std.f32.MAX, -std.f32.MAX)
+    for i in 0..line.len() {
+        if p.road_distance[p.node_at(line[i].x, line[i].y).to_u64()] <= reach {
+            near.push(i)
+            bounds = bounds.union(rect(line[i].x, line[i].y, line[i].x, line[i].y))
+        }
+    }
+    if near.len() == 0 { return under }
+    let best: Vec<f32> = Vec.filled(line.len(), std.f32.MAX)
+    for road in p.roads {
+        let half = road.width * 0.5
+        for s in 0..road.ways.len() {
+            let a = road.points[s]
+            let c = road.points[s + 1]
+            let own = round_segment(on_ground(a), on_ground(c), half)
+            if own.x0 > bounds.x1 || own.x1 < bounds.x0 || own.z0 > bounds.z1 || own.z1 < bounds.z0 { continue }
+            for i in near {
+                let (foot, t) = ig.math.closest_on_segment2(line[i], on_ground(a), on_ground(c))
+                let d = line[i].distance(foot)
+                if d <= half && d < best[i] {
+                    best[i] = d
+                    under[i] = .Some(Under { height: ig.terrain.lerp(a.y, c.y, t), is_deck: road.ways[s] is .Bridge })
+                }
+            }
+        }
+    }
+    under
+}

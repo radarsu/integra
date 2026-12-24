@@ -1,0 +1,145 @@
+/// Reading recipes: from JSON, with patches applied first, checked whole ([[Recipe.check]]); and the
+/// fingerprint that says two recipes generate the same.
+namespace ig.terrain
+
+pub fn Recipe.from_json(text: str) -> Recipe fails { std.json.Bad, BadRecipe } {
+    let recipe: Recipe = std.json.decode(text)?
+    recipe.check()?
+    recipe
+}
+
+pub fn Recipe.from_value(value: std.json.Value) -> Recipe fails { std.json.Bad, BadRecipe } {
+    Recipe.from_json(value.encode())?
+}
+
+/// A recipe from JSON with a patch applied first (see [[patch]]).
+pub fn Recipe.patched(text: str, with: std.json.Value) -> Recipe fails { std.json.Bad, BadRecipe } {
+    Recipe.from_value(patch(std.json.Value.parse(text)?, with))?
+}
+
+/// `target` with a JSON merge patch (RFC 7386) applied, with one extension for recipes: where both sides
+/// are arrays and every element of the patch is an object with a `"name"`, elements are merged **by name**
+/// instead of the array being replaced. A named element the target lacks is appended;
+/// `{"name": "x", "remove": true}` deletes element `x`.
+///
+/// So `{"scatter": [{"name": "pine", "spacing": 6}]}` changes one field of one layer, and
+/// `{"size": [384, 384]}` replaces the array.
+pub fn patch(target: std.json.Value, with: std.json.Value) -> std.json.Value {
+    let .Object { keys: changed, values: changes } = with else { return with.clone() }
+    let merged = std.json.object()
+    if target is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match with.get_view(keys[i]) {
+                .None => merged.push(keys[i], values[i].clone()),
+                .Some(.Null) => {}
+                .Some(change) => merged.push(keys[i], patch_member(values[i], change)),
+            }
+        }
+    }
+    for i in 0..changed.len() {
+        if !changes[i].is_null() && target.get_view(changed[i]) is .None {
+            merged.push(changed[i], patch_member(.Null, changes[i]))
+        }
+    }
+    merged.finish()
+}
+
+priv fn name_of(v: std.json.Value) -> Option<view str> {
+    match v.get_view("name") {
+        .Some(name) => name.as_str_view(),
+        .None => .None,
+    }
+}
+
+priv fn patch_member(target: std.json.Value, with: std.json.Value) -> std.json.Value {
+    let .List { items: changes } = with else { return patch(target, with) }
+    let .List { items } = target else { return with.clone() }
+    let named = changes.len() > 0
+    for i in 0..changes.len() { named = named && name_of(changes[i]) is .Some(_) }
+    if !named { return with.clone() }
+    let merged: Vec<std.json.Value> = []
+    for i in 0..items.len() { merged.push(items[i].clone()) }
+    for i in 0..changes.len() {
+        let change = changes[i]
+        let .Some(name) = name_of(change) else { continue }
+        let found = merged.find_index({ item => name_of(item) is .Some(own) && own == name })
+        let removed = change.get_view("remove") is .Some(.Bool(true))
+        if found is .Some(i) {
+            if removed { let _ = merged.remove(i) ?? .Null } else { merged[i] = patch(merged[i], change) }
+        } else if !removed {
+            merged.push(change.clone())
+        }
+    }
+    let list = std.buf.new<std.json.Value>()
+    for v in merged { std.buf.push(mut list, v.clone()) }
+    std.json.Value.List { items: list }
+}
+
+/// What of a recipe is only drawn, by its path: left out of the canonical text, as every `note` is.
+priv const DRAWN: [str; 14] = [
+    ".cover", ".details", ".pigments", ".water.colors", ".zones.patches", ".zones.rules.colors", ".zones.rules.far",
+    ".zones.rules.material", ".zones.rules.bank", ".scatter.model", ".scatter.canopy",
+    ".scatter.variants", ".scatter.detail", ".scatter.shadows",
+]
+
+/// Values left out of the canonical text where they ask for nothing: options added since maps were first
+/// fingerprinted, which leave the recipes without them as they were.
+priv const UNSAID: [(str, str); 6] = [
+    (".shape.edges.sides", "[1.0,1.0,1.0,1.0]"), (".shape.river.pits", "0.0"), (".shape.basins.drained", "0.0"),
+    (".ramp.smooth", "0.0"), (".zones.rules.painted", "false"), (".scatter.settled", "0.0"),
+]
+
+/// A hash of everything that decides what this recipe generates (notes and what is only drawn left out):
+/// equal fingerprints and seeds give equal terrain. It is of the recipe's canonical text: its fields in
+/// declaration order, its maps' in the order of their names.
+pub fn Recipe.fingerprint(r: Recipe) -> u64 { ig.math.fnv64(r.canonical().view_of()) }
+
+/// The text [[Recipe.fingerprint]] hashes.
+pub fn Recipe.canonical(r: Recipe) -> std.bytes.Bytes {
+    let whole = std.json.Value.parse(std.json.encode(r)) ?? .Null
+    let text = std.bytes.Bytes.new()
+    write_canonical(whole, "", mut text)
+    text
+}
+
+priv fn is_left_out(path: str, value: std.json.Value) -> bool {
+    for drawn in DRAWN { if path == drawn { return true } }
+    let said = value.encode()
+    for unsaid in UNSAID {
+        // No amount is none of it whatever its sign.
+        if path == unsaid.0 && (said == unsaid.1 || (said == "-0.0" && unsaid.1 == "0.0")) { return true }
+    }
+    false
+}
+
+priv fn write_canonical(value: std.json.Value, path: str, mut text: std.bytes.Bytes) {
+    match value {
+        .List { items } => {
+            text.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { text.push_str(",") }
+                write_canonical(items[i], path, mut text)
+            }
+            text.push_str("]")
+        }
+        .Object { keys, values } => {
+            let order = Vec.from_fn(keys.len(), { i => i })
+            // The only maps are densities by zone name.
+            let is_map = path == ".scatter.density"
+            if is_map { order.sort_by({ a, b => std.Ord.cmp(keys[a], keys[b]) }) }
+            text.push_str("{")
+            let written = false
+            for i in order {
+                let member = "$path.${keys[i]}"
+                if !is_map && (keys[i] == "note" || is_left_out(member, values[i])) { continue }
+                if written { text.push_str(",") }
+                written = true
+                text.push_str(std.json.encode(keys[i]))
+                text.push_str(":")
+                write_canonical(values[i], member, mut text)
+            }
+            text.push_str("}")
+        }
+        _ => text.push_str(value.encode()),
+    }
+}

@@ -1,0 +1,162 @@
+/// A server by itself, over sockets: what its rules cost is in its status and in every window of its recording, and
+/// behind a trusted proxy every check reads the client the proxy names.
+namespace ig.server
+
+priv fn number_in(of: std.json.Value, key: str) -> f64 {
+    if of.get_view(key) is .Some(value) { value.as_f64() ?? -1.0 } else { -1.0 }
+}
+
+/// The lines of `file` in the one recording under `runs`, once there are any.
+priv fn lines_of(runs: str, file: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    while std.sys.Clock.now() < until {
+        for run in std.sys.Fs.list(runs)? {
+            let path = "$runs/${run.name}/$file"
+            if !std.sys.Fs.exists(path)? { continue }
+            let out: Vec<std.json.Value> = []
+            for line in std.text.from_utf8_lossy(std.sys.Fs.read(path)?).split("\n") {
+                if (try std.json.Value.parse(line)).ok() is .Some(value) { out.push(value) }
+            }
+            if out.len() > 0 { return out }
+        }
+        rest(200 * MS)
+    }
+    fail Stuck { what: "lines in `$file`" }
+}
+
+/// The square's row of a table of what rules cost.
+priv fn square_of(rules: std.json.Value) -> std.json.Value fails { Stuck } {
+    for level in list_in(rules, "levels") { if text_in(level, "level") == ig.toy.SQUARE { return level.clone() } }
+    fail Stuck { what: "the square in ${rules.encode()}" }
+}
+
+priv fn cost_rules(server: Running, dir: str) needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let port = server.port()?
+    let _ = server.world(ig.toy.SQUARE, { _ => true })?
+    // Somebody in the square, so that it steps.
+    let kim = Dialler.dial(port)?
+    defer kim.close()
+    kim.hello(Greeting { auth: enter("kim"), play: new_one("Kim"), partition: .Some(ig.toy.SQUARE) })?
+    must(kim.welcome()?.0 == ig.toy.SQUARE, "Kim in the square")?
+    let until = std.sys.Clock.now() + ENOUGH
+    let rules: std.json.Value = .Null
+    while number_at(rules, "partition_ticks") < 5 {
+        must(std.sys.Clock.now() < until, "ticks that are costed")?
+        rules = server.json("/api/status")?.get("rules") ?? std.json.Value.Null
+        kim.linger(HOLD)?
+    }
+
+    // Since the server started: every level that stepped, each part of its partitions' tick by name, the costliest
+    // first, adding up to the tick.
+    must(number_in(rules, "spent_ms") > 0.0, "the time of every tick")?
+    let level = square_of(rules)?
+    let said = level.encode()
+    must(number_at(level, "partitions") == 1 && number_at(level, "ticks") >= 5, "its ticks in $said")?
+    must(level.get_view("tick_us") is .Some(tick) && number_in(tick, "mean") > 0.0, "a tick's mean in $said")?
+    let parts = list_in(level, "parts")
+    // The toy's one system, and what is around the step: recorded and stored, so hashed. And this telemetry itself, a
+    // tick behind.
+    for (name, kind) in [
+        ("rules", "rule"), ("input", "part"), ("hash", "part"), ("record", "part"), ("journal", "part"), ("history", "part"),
+        ("metering", "part"),
+    ] {
+        must(parts.any({ p => text_in(p, "name") == name && text_in(p, "kind") == kind }), "a $kind `$name` in $said")?
+    }
+    must(parts.any({ p => text_in(p, "name") == "rules" && number_at(p, "ran") == number_at(level, "ticks") }), "rules that ran every tick")?
+    let (whole, before) = (0.0f64, 2.0f64)
+    for p in parts {
+        for field in ["mean_us", "p95_us", "p99_us", "max_us", "share", "share_of_all"] { must(number_in(p, field) >= 0.0, "`$field` of ${p.encode()}")? }
+        must(number_in(p, "max_us") >= number_in(p, "mean_us"), "a longest above the mean in ${p.encode()}")?
+        let share = number_in(p, "share")
+        must(share <= before, "the costliest first in $said")?
+        before = share
+        whole += share
+    }
+    must(whole > 0.99 && whole < 1.01, "parts that are the whole tick, not $whole")?
+    let of_all = 0.0f64
+    for l in list_in(rules, "levels") { of_all += number_in(l, "share_of_all") }
+    must(of_all > 0.99 && of_all < 1.01, "levels that are all of it, not $of_all")?
+
+    // Every window, a line beside the network's: the same table, a part a row under `columns`.
+    let line = lines_of("$dir/runs", RULES_FILE)?[0].clone()
+    must(number_in(line, "window_seconds") > 0.0 && number_at(line, "partition_ticks") >= 5, "a window of ticks in ${line.encode()}")?
+    let level = square_of(line)?
+    let columns = [column.encode() for column in list_in(level, "columns")]
+    let rows = list_in(level, "parts")
+    must(columns.len() > 2 && columns[0] == "\"name\"" && columns[1] == "\"kind\"", "its columns named (${level.encode()})")?
+    must(rows.all({ row => listed_values(row).len() == columns.len() }), "a row under every column")?
+    must(rows.any({ row => row.encode().starts_with("[\"rules\",\"rule\"") }), "the rule's row")?
+    let _ = lines_of("$dir/runs", "network.jsonl")?
+}
+
+test "what each rule costs is in the status and in every window of the recording" {
+    provide { Living } {
+        let dir = emptied("rules")?
+        defer cleared(dir)
+        let server = Running.new([
+            "--addr=127.0.0.1:0", "--worlds=$dir/worlds", "--control-db=$dir/control.db", "--www=$dir/www",
+            "--runs=$dir/runs", "--state-hz=10", "--no-webtransport",
+        ])?
+        defer server.release()
+        let went = scope {
+            let serving = fork { server.run() }
+            let went = try {
+                cost_rules(server, dir)?
+                ""
+            } catch { Stuck { what } => what, why => "$why" }
+            server.stop()
+            std.tasks.Task.join_ok(move serving)
+            went
+        }
+        assert went == ""
+    }
+}
+
+/// The status `port` answers a request with, `client` named by the proxy unless it is empty.
+priv fn through_proxy(port: u16, request: str, client: str) -> u16 needs { std.sys.Net } fails { std.sys.IoError, Stuck } {
+    let named = if client == "" { "" } else { "\r\nx-client: $client" }
+    asked_raw(port, "$request$named")?.0
+}
+
+priv fn go_through_proxy(server: Running) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let port = server.port()?
+    let status = "GET /api/status HTTP/1.1\r\nConnection: close"
+    // The operator API: a client on this machine through the proxy is answered, one elsewhere not.
+    must(through_proxy(port, status, "127.0.0.1")? == 200, "an operator let in")?
+    must(through_proxy(port, status, "203.0.113.7")? == 403, "someone elsewhere turned away")?
+    // A proxy that names nobody is refused.
+    must(through_proxy(port, status, "")? == 400, "a proxy that names nobody refused")?
+    // One connection per address: per the client's, not the proxy's.
+    let upgrade = "GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    let held = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move held)
+    std.sys.Net.send(held, "$upgrade\r\nx-client: 198.51.100.1\r\nHost: localhost\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(held, mut answer, 65_536)?
+    must(std.bytes.starts_with(answer, "HTTP/1.1 101"), "a first connection let in")?
+    // Refused, it would have the connection kept for another request, unless it says otherwise.
+    let once = upgrade.replace("Connection: Upgrade", "Connection: Upgrade, close")
+    must(through_proxy(port, once, "198.51.100.1")? == 429, "a second from one address refused")?
+    must(through_proxy(port, upgrade, "198.51.100.2")? == 101, "another address behind the same proxy let in")?
+}
+
+test "behind a trusted proxy every rule reads the client it names" {
+    provide { Living } {
+        let server = Running.new([
+            "--addr=127.0.0.1:0", "--www=toy/data", "--ephemeral", "--no-record", "--state-hz=10", "--trusted-proxy=127.0.0.1",
+            "--client-ip-header=x-client", "--max-connections-per-ip=1", "--no-webtransport",
+        ])?
+        defer server.release()
+        let went = scope {
+            let serving = fork { server.run() }
+            let went = try {
+                go_through_proxy(server)?
+                ""
+            } catch { Stuck { what } => what, why => "$why" }
+            server.stop()
+            std.tasks.Task.join_ok(move serving)
+            went
+        }
+        assert went == ""
+    }
+}

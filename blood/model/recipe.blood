@@ -1,0 +1,492 @@
+/// # Recipes
+///
+/// Models as data. A model is a **recipe**: a JSON file of bones, materials, imported meshes (glTF binaries: a
+/// sculpted body or creature, its morph targets, skin weights and textures), shapes and SVG decals, that a
+/// person or a language model can read, diff and fix. Organic forms start from an imported mesh; shapes are for
+/// hard, simple solids and detail. Baking ([[bake_model]]) turns it into one skinned mesh with its textures.
+///
+/// ```text
+/// recipe.json ──load_model──► Model ──bake_model──► Baked { vertices, indices, skeleton, materials, atlas, … }
+///   + includes                                        │
+///   + decals/*.svg                                    ├─► the renderer draws it
+///   + meshes/*.glb (+ images)                         └─► write_asset ─► .imodel (offline) ─► read_asset ─► Baked
+///   + hair (guide groups → strands or cards)
+///   + cloth (pieces → pinned particle panels, simulated per instance)
+///   + slung bones (gear kept out of the body per instance)
+/// ```
+///
+/// # The format
+///
+/// Units are metres. Y is up, the model faces **+Z**, its **left side is +X**, its feet stand at y = 0. Colours
+/// are `"#rrggbb"` (sRGB). Unknown fields are errors. Every object may carry a `"note"` string for the author.
+///
+/// ```json
+/// {
+///   "name": "Desert scout",
+///   "include": ["base/humanoid.json"],
+///   "resolution": 0.01,
+///   "bones": [ { "name": "hips", "at": [0, 0.95, 0] },
+///              { "name": "thigh.l", "parent": "hips", "at": [0.09, 0.9, 0], "mirror": true } ],
+///   "materials": { "skin": { "color": "#f1c9a5", "subsurface": 0.7, "roughness": 0.55 },
+///                  "metal": { "color": "#a7b0b8", "metalness": 1, "roughness": 0.3 } },
+///   "parts": [
+///     { "name": "thigh", "bone": "thigh.l", "mirror": true, "material": "cloth", "blend": 0.03,
+///       "shape": { "capsule": { "a": [0, 0, 0], "b": "shin.l", "r": 0.075, "rb": 0.06 } } },
+///     { "name": "belt", "bone": "hips", "op": "paint", "material": "leather",
+///       "shape": { "cylinder": { "a": [0, -0.03, 0], "b": [0, 0.03, 0], "r": 0.3 } } }
+///   ],
+///   "decals": [ { "name": "emblem", "svg": "decals/emblem.svg", "bone": "chest", "at": [0, 0.02, 0.12],
+///                 "facing": [0, 0, 1], "size": [0.08, 0.06], "materials": ["plate"] } ],
+///   "meshes": [ { "name": "body", "file": "base/body.glb", "morphs": { "female": 1, "muscle": 0.3 },
+///                 "textures": { "skin": "base/skin-female.jpg" } } ],
+///   "hair": { "material": "hair", "scalp": { "c": [0, 0.075, -0.006], "r": [0.095, 0.105, 0.112] },
+///             "groups": [ { "name": "crown", "at": "crown", "flow": "out", "lift": 0.6, "clump": 1 } ] },
+///   "cloth": [ { "name": "sleeve", "bone": "upper_arm.l", "mirror": true, "material": "cloth", "pin": 0.04,
+///                "shape": { "tube": { "a": [-0.02, 0.02, 0], "b": "forearm.l", "r": 0.07, "rb": 0.09 } } } ],
+///   "remove": ["included part, decal, mesh or cloth piece to drop"]
+/// }
+/// ```
+///
+/// - **`include`**: recipes merged first, in order (paths relative to this file). Later files win: a bone or
+///   material with the same name replaces the earlier one, a part, decal or cloth piece with the same `name`
+///   replaces it in place, `remove` drops included ones by name.
+/// - **`bones`** (at most [[MAX_BONES]]): `at` is the joint in the rest pose ([[Point]]); `parent` makes a tree.
+///   `"mirror": true` on a `.l` bone adds its `.r` twin at mirrored x. `"slung": true`: gear hangs from it (its
+///   parts flagged `collider`, at its joint where the sling holds them), meshed apart from the rest, rigid on it,
+///   and kept out of the body when drawn ([[Sling]]).
+/// - **`materials`** (at most [[MAX_MATERIALS]]), physically based: `color` (albedo); `roughness` 0..1 (default
+///   0.8); `metalness` 0..1; `subsurface` 0..1, light scattering under the surface (skin ≈ 0.6–0.8); `sheen` 0..1,
+///   the grazing sheen of fabric; `anisotropy` 0..1, highlights stretched across strands (hair ≈ 0.6–0.9); `coat`
+///   0..1, a thin clear layer with its own sharper lobe, and `coat_roughness`: the tear film over eyes (≈ 1,
+///   0.05–0.1), the satin sheen of healthy skin (≈ 0.1, 0.45: more reads as sweat or plastic), varnish;
+///   `emissive`, glow as a multiple of `color`; `rim` 0..1, a stylised light along the lit silhouette; `outline`,
+///   the ink line's colour (default: `color` darkened) and `outline_width` (a multiple of the frame's).
+///   `preset`: a physically plausible material by name ([[Preset.named]]): defaults for the factors left out, and
+///   detail layers. `detail`: detail layers (replacing the preset's), e.g.
+///   `[{"weave": {"scale": 0.004}}, {"stitches": {"inset": 0.005}}]`.
+/// - **`parts`**, applied in order:
+///   - `bone`: the bone that moves the part. **Points are offsets from that bone's joint**, or other joints
+///     ([[Point]]).
+///   - `shape`, one of: `sphere {c, r}` · `ellipsoid {c, r: [x, y, z]}` · `capsule {a, b, r, rb?}` (with `rb`: a
+///     cone with round ends, good for limbs, fingers, hair spikes) · `box {c, half: [x, y, z], round?}` ·
+///     `cylinder {a, b, r, round?}` · `torus {c, major, minor}` (a ring in the XZ plane). `c` defaults to the
+///     joint.
+///   - `op`: `add` (default; union) · `subtract` (carve; the cut takes `material` if given) · `intersect` ·
+///     `paint` (recolour the surface inside the shape, no geometry: gloves, belts, stripes, soles).
+///   - `blend`: metres over which an `add`/`subtract` melts into what is there (0: a crisp seam). Blends between
+///     parts on different bones are also where the skin bends. Parts worn on an imported body (most of their
+///     surface within 3 cm of it) take the body's weights under them instead, so clothes and skin move as one;
+///     gear standing off it keeps its own ([[finish_parts]]).
+///   - `skin`: metres (0..[[MAX_OFFSET]]). The part is **worn on the imported body**: its surface is the body's
+///     own pushed out this far, kept inside the part's shape, which now only says where it is worn (a box from
+///     the collarbones to the waist is a fitted top; a rotated box or an ellipsoid makes a curved neckline or
+///     hem). It covers the skin under it (culled), and moves with it. Layers nest: a top at 0.003 under a vest at
+///     0.01 under a breastplate at 0.02, each its own part, material and detail; carve necklines and armholes
+///     with `subtract` parts, add trims as `skin` parts a little thicker in narrow shapes.
+///   - `rotate`: degrees about X, then Y, then Z, around the shape's centre. `shell`: hollow it, keeping a skin
+///     this thick. `clip: {c, half}`: keep only what is inside this axis-aligned box: a band of a shell is a
+///     headband, the top of one a cap. `mirror`: also add the part mirrored to the other side (bone `.l` ↔ `.r`,
+///     x negated, rotation mirrored). `detail`: layers added on the surface this part decides; `folds` on an
+///     `add` part are real geometry. `collider: true`: gear that cloth cannot pass (a solid `add` part, not a
+///     torus), as its exact shape riding its bone.
+///   - Detail patterns follow the part: along its axis (a capsule's `a`→`b`, else its bone towards its first
+///     child) and around it ([[Frame]]). Seams (for `stitches`, `seams`) are where a surface meets another
+///     material, or another part of its material.
+/// - **`decals`** (at most [[MAX_DECALS]]): an SVG projected onto the surface along `-facing`, `size` `[width,
+///   height]` metres centred on `at`, within `depth` metres in front of or behind it. `up` (default `[0, 1, 0]`)
+///   is the image's up. `materials` limits it to surfaces of those materials. `pixels` is the image's longer side.
+///   `mirror` adds a flipped twin on the other side. SVG text is not drawn: use paths.
+/// - **`meshes`**: imported meshes ([[parse_glb]] says what is read of them), in the model's units and axes.
+///   `file` is relative to the recipe; a mesh with the same `name` as an included one replaces it. An entry with
+///   an included mesh's `name` and **no `file`** patches it instead ([[MeshSpec.patch]]): a face layer setting
+///   morphs and brows on the body a body layer set up.
+///   - `morphs`: morph target weights by name (applied at bake; joints follow the targets that say how they move
+///     them). Weights may be negative (extrapolation): inspect combined targets in a turnaround.
+///   - `skeleton` (default `true`): the mesh's joints become the recipe's bones (named as in the mesh, or renamed
+///     by `bones: {"mesh joint": "bone"}`), so parts and decals place themselves on the mesh's anatomy; recipe
+///     `bones` may add more under them. `false`: its joints bind by name to bones the recipe declares.
+///   - A mesh may carry a **coat** ([[MeshGroom]]): locks rooted on its skin, made by the tool that made the mesh
+///     (a beast's fur), grown and drawn as `hair` is. A model has one groom: a recipe with `hair` takes no mesh
+///     that carries a coat.
+///   - `worn: "<mesh>"`: gear made for another mesh of the recipe at rest ([[MeshInstance]]'s `worn`): one pair of
+///     boots fits every build and both sexes, moves as the body does, and covers it.
+///   - `materials: {"mesh material": "recipe material"}` (default: the same name). A material the recipe defines
+///     tints the mesh's texture so its average becomes the material's `color` (a character's skin tone) and its
+///     `roughness`, `metalness` and `subsurface` replace the mesh's own; one it does not define is made from the
+///     mesh's. `textures: {"mesh material": "image.jpg"}` swaps a material's base colour image (PNG or JPEG).
+///   - Skin weights near the humanoid rig's shoulders, elbows, wrists, hips, knees and ankles are refined at bake
+///     ([[refine]]), so joints round off instead of squaring.
+///   - Parts act on the mesh as on parts' surfaces: **parts cover it** (`cull`, default on), `paint` parts recolour
+///     it (cut crisply along their edge), and decals land on it. `texture_size` caps its textures' longer side.
+///   - `hide: ["mesh material"]`: leave out that material's triangles (a proxy the recipe draws another way).
+///   - `occlusion` (0..1) and `grain: {"scale", "depth"}` (metres) bake the mesh's own occlusion and fine bumps
+///     into its textures ([[SurfaceDetail]]).
+/// - **`cloth`**: loose garment pieces simulated at run time ([[PieceSpec]]): sleeves, hakama legs, skirts, capes,
+///   tails of sashes, scarves and headbands. Keep pieces a centimetre off the parts under them at rest.
+/// - **`resolution`**: voxel size (default [[DEFAULT_RESOLUTION]], at most 0.5: scenery seen from afar bakes
+///   coarse). Features thinner than about twice this vanish.
+/// - **`detail`**: surface detail baking ([[bake_detail]]), on when any material or part has a `preset` or
+///   `detail` layers: every untextured surface gets UV charts in the model's atlas and baked normal, occlusion,
+///   colour, roughness and metalness. `{"texel": 0.0015, "ao": 1}` sets texel size (metres; coarsened to fit the
+///   atlas) and occlusion strength; `false` turns it off.
+/// - **`hair`**: real hair, as strands or cards ([[HairSpec]]). A later file's `hair` replaces an included one whole.
+/// - **`keep`**: `{"hair": true, "parts": ["name", …]}` makes the recipe an **attachment** ([[Keep]]).
+/// - **`far`**: `{"from": 30, "strands": 0.015}` gives it a far level of detail ([[FarSpec]]): for what has many
+///   triangles and is seen from afar, a boss on its perch, a beast across a field.
+/// - **`scale`**: `2.0` bakes the whole model twice as big, uniformly ([[Model]]'s `scale`). 0.1 to 10, the last
+///   file's wins; not with cloth, strand hair or slung gear.
+///
+/// Baking reports what an author cannot see from the JSON ([[Report]]): parts that decide no visible surface,
+/// decals that land on nothing, and counts of everything.
+namespace ig.model
+
+/// The most decals one model may use.
+pub const MAX_DECALS: u64 = 8
+/// Voxel size used when a recipe names none, in metres.
+pub const DEFAULT_RESOLUTION: f32 = 0.01
+/// How far inwards culling pulls mesh vertices near a covering part, by default.
+pub const DEFAULT_CULL_MARGIN: f32 = 0.012
+
+/// A recipe error: which file, and what is wrong in it.
+@derive(Eq, Show)
+pub struct RecipeError { pub file: str, pub message: str }
+
+/// `x` as a person writes it: no `.0` after a whole number.
+priv fn said_number(x: f32) -> str { (("$x").strip_suffix(".0") ?? "$x").clone() }
+
+/// What `why` says is wrong in `file`.
+priv fn wrong(file: str, why: str) -> RecipeError { RecipeError { file: file.clone(), message: why.clone() } }
+
+// ---- the file format -----------------------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecipeFile {
+    name: Option<str> = .None
+    note: ig.math.Note = ig.math.Note {}
+    include: Vec<str> = []
+    resolution: Option<f32> = .None
+    bones: Vec<BoneSpec> = []
+    materials: Map<str, MaterialSpec> = Map.new()
+    parts: Vec<PartSpec> = []
+    decals: Vec<DecalSpec> = []
+    meshes: Vec<MeshSpec> = []
+    /// Surface detail baking: `true`, `false` or settings.
+    detail: Option<DetailSpec> = .None
+    hair: Option<HairSpec> = .None
+    /// Simulated garment pieces.
+    cloth: Vec<PieceSpec> = []
+    /// Names of included parts, decals, meshes or cloth pieces to drop.
+    remove: Vec<str> = []
+    /// Bake only these (an attachment): see [[Keep]].
+    keep: Option<KeepSpec> = .None
+    /// A far level of detail.
+    far: Option<FarSpec> = .None
+    /// The whole model made this many times bigger at bake (see [[Model.scale]]).
+    scale: Option<f32> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct KeepSpec { hair: bool = false, parts: Vec<str> = [], note: ig.math.Note = ig.math.Note {} }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BoneSpec {
+    name: str
+    parent: Option<str> = .None
+    /// Its joint at rest: a point in model space (`[x, y, z]`), another bone's joint, or an offset from
+    /// one (which follows that joint wherever a mesh's morphs put it).
+    at: Point
+    mirror: bool = false
+    /// Gear hangs from it, kept out of the body it is worn on (see [[Sling]]).
+    slung: bool = false
+    note: ig.math.Note = ig.math.Note {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MaterialSpec {
+    color: str
+    rim: f32 = 0.35
+    outline: Option<str> = .None
+    outline_width: f32 = 1.0
+    roughness: Option<f32> = .None
+    metalness: Option<f32> = .None
+    subsurface: Option<f32> = .None
+    sheen: Option<f32> = .None
+    anisotropy: Option<f32> = .None
+    coat: Option<f32> = .None
+    coat_roughness: f32 = COAT_ROUGHNESS
+    emissive: f32 = 0.0
+    /// A physically plausible material by name (see [[Preset.named]]): defaults for the surface factors
+    /// this spec leaves out, and detail layers.
+    preset: Option<str> = .None
+    /// Detail layers baked into the surface (replacing the preset's).
+    detail: Option<Vec<LayerSpec>> = .None
+    note: ig.math.Note = ig.math.Note {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PartSpec {
+    name: Option<str> = .None
+    bone: str
+    shape: ShapeSpec
+    material: Option<str> = .None
+    op: Op = .Add
+    blend: f32 = 0.0
+    /// Degrees about X, then Y, then Z, around the shape's centre.
+    rotate: Option<ig.math.Vec3> = .None
+    /// Hollow it: keep a skin this thick around the surface.
+    shell: Option<f32> = .None
+    /// Worn on the imported body: its surface pushed out this far, inside the shape.
+    skin: Option<f32> = .None
+    /// Keep only the part of the shape inside this box.
+    clip: Option<ClipSpec> = .None
+    mirror: bool = false
+    /// Detail layers for the surface this part decides (on top of its material's).
+    detail: Vec<LayerSpec> = []
+    /// Cloth cannot pass it (gear: a sword, a scabbard, a gourd, a plate).
+    collider: bool = false
+    note: ig.math.Note = ig.math.Note {}
+}
+
+/// An axis-aligned box (model axes, not rotated with the part).
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ClipSpec { c: Point = Point.Offset(ig.math.Vec3.ZERO), half: ig.math.Vec3 }
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case", deny_unknown_fields)
+priv enum ShapeSpec {
+    Sphere { c: Point = Point.Offset(ig.math.Vec3.ZERO), r: f32 }
+    Ellipsoid { c: Point = Point.Offset(ig.math.Vec3.ZERO), r: ig.math.Vec3 }
+    Capsule { a: Point, b: Point, r: f32, rb: Option<f32> = .None }
+    Box { c: Point = Point.Offset(ig.math.Vec3.ZERO), half: ig.math.Vec3, round: f32 = 0.0 }
+    Cylinder { a: Point, b: Point, r: f32, round: f32 = 0.0 }
+    Torus { c: Point = Point.Offset(ig.math.Vec3.ZERO), major: f32, minor: f32 }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DecalSpec {
+    name: str
+    svg: str
+    bone: str
+    at: Point
+    facing: ig.math.Vec3
+    up: ig.math.Vec3 = ig.math.Vec3.UP
+    size: ig.math.Vec2
+    depth: f32 = 0.08
+    materials: Vec<str> = []
+    pixels: u32 = 256
+    mirror: bool = false
+    note: ig.math.Note = ig.math.Note {}
+}
+
+/// An imported mesh (glTF binary), placed as it is: its units and axes must be the model's.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MeshSpec {
+    name: str
+    /// The `.glb`, relative to this recipe (resolved against it when the file is merged). None: a patch
+    /// to the included mesh of this name (see [[MeshSpec.patch]]).
+    file: Option<str> = .None
+    /// Morph target weights, by target name (usually 0..1; negative goes the other way).
+    morphs: Map<str, f32> = Map.new()
+    /// Take the skeleton from the mesh's joints (default). `false`: bind its joints, by name, to bones
+    /// the recipe declares.
+    skeleton: Option<bool> = .None
+    /// Rename joints: mesh joint name to recipe bone name.
+    bones: Map<str, str> = Map.new()
+    /// Gear made for another mesh of the recipe at rest (`"worn": "body"`: boots shaped round the body's
+    /// own feet): see [[MeshInstance.worn]].
+    worn: Option<str> = .None
+    /// Mesh material name to recipe material name (default: the same name). A recipe material tints the
+    /// texture to its colour; a mesh material the recipe does not define becomes one.
+    materials: Map<str, str> = Map.new()
+    /// Mesh material name to an image (PNG/JPEG, relative to this recipe) replacing its base colour.
+    textures: Map<str, str> = Map.new()
+    /// Mesh materials whose triangles are left out (a proxy the recipe replaces: brows drawn as hair
+    /// cards instead).
+    hide: Option<Vec<str>> = .None
+    /// Drop the mesh's triangles that the recipe's parts cover (clothes over skin), and pull what is left
+    /// under their surface this far inwards (metres). `false` keeps all.
+    cull: Option<CullSpec> = .None
+    /// Longest side of its textures, in texels (default: as stored).
+    texture_size: Option<u32> = .None
+    /// 0..1: ambient occlusion from the mesh itself, baked into its textures (creases: an armpit, the
+    /// navel, between the fingers; default 0, none).
+    occlusion: Option<f32> = .None
+    /// Fine bumps baked into its normal map (skin's grain): their size and height in metres.
+    grain: Option<Grain> = .None
+    note: ig.math.Note = ig.math.Note {}
+}
+
+/// A mesh's `cull`: on or off, or the margin.
+@derive(Copy)
+priv enum CullSpec { On(bool), Margin(f32) }
+
+impl std.Json for CullSpec {
+    fn to_json(c: CullSpec, mut out: [u8], mut at: u64) {
+        match c {
+            .On(on) => std.Json.to_json(on, mut out, mut at),
+            .Margin(m) => std.Json.to_json(m, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CullSpec fails { std.json.Bad } {
+        match json_starts(bytes, at) {
+            't' | 'f' => .On(std.Json.from_json(bytes, mut at)?)
+            _ => .Margin(std.Json.from_json(bytes, mut at)?)
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> CullSpec fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> CullSpec fails { std.json.Bad } { fail json_missing("true, false or metres") }
+}
+
+/// Paths as written are relative to the recipe that wrote them: made relative to the root of the files,
+/// so a patch from another file can add to them.
+priv fn MeshSpec.root(mut m: MeshSpec, recipe: str) {
+    if m.file is .Some(file) { m.file = .Some(join_path(recipe, file)) }
+    m.textures.for_each_mut({ _, image => image = join_path(recipe, image) })
+}
+
+/// Sets every entry of `more` over those of `into`.
+priv fn overlay<V>(mut into: Map<str, V>, move more: Map<str, V>) {
+    for (k, v) in move more.into_entries() { into.insert(k, v) }
+}
+
+/// Apply `patch` (a mesh entry with this name and no `file`): its morphs, material renames and textures
+/// are set over these, its `hide`, `cull`, `texture_size`, `occlusion` and `grain` replace these if given.
+/// The skeleton, joint renames and what it is worn on are the mesh's own: a patch cannot change them.
+priv fn MeshSpec.patch(mut m: MeshSpec, move patch: MeshSpec) -> () fails { Unreadable } {
+    if patch.skeleton.is_some() || !patch.bones.is_empty() || patch.worn.is_some() {
+        fail Unreadable { why: "a patch (no `file`) cannot change `skeleton`, `bones` or `worn`" }
+    }
+    overlay(mut m.morphs, move patch.morphs)
+    overlay(mut m.materials, move patch.materials)
+    overlay(mut m.textures, move patch.textures)
+    if patch.hide.is_some() { m.hide = patch.hide }
+    if patch.cull.is_some() { m.cull = patch.cull }
+    if patch.texture_size.is_some() { m.texture_size = patch.texture_size }
+    if patch.occlusion.is_some() { m.occlusion = patch.occlusion }
+    if patch.grain.is_some() { m.grain = patch.grain }
+}
+
+// ---- merging -------------------------------------------------------------------------------------
+
+/// An entry of a recipe, and the file that wrote it.
+priv struct Written<T> { file: str, spec: T }
+
+/// Everything a recipe and its includes add up to, still by name.
+priv struct Merged {
+    name: Option<str> = .None
+    resolution: Option<f32> = .None
+    bones: Vec<Written<BoneSpec>> = []
+    materials: Map<str, Written<MaterialSpec>> = Map.new()
+    parts: Vec<Written<PartSpec>> = []
+    decals: Vec<Written<DecalSpec>> = []
+    meshes: Vec<Written<MeshSpec>> = []
+    detail: Option<DetailSpec> = .None
+    hair: Option<Written<HairSpec>> = .None
+    cloth: Vec<Written<PieceSpec>> = []
+    keep: Option<KeepSpec> = .None
+    far: Option<FarSpec> = .None
+    scale: Option<f32> = .None
+}
+
+/// Load the recipe at `path` and everything it includes, and resolve it. `read` gives the bytes of a file
+/// (recipes, SVGs, meshes, images) by its `/`-separated path from the root of the set: a directory, files
+/// compiled into a binary, an agent's in-memory edits.
+pub fn load_model(path: str, read: str -> Option<Vec<u8>>) -> Model fails { RecipeError } {
+    let merged = Merged {}
+    let within: Vec<str> = []
+    merge_file(path, read, mut merged, mut within)?
+    resolve_model(path, move merged, read)?
+}
+
+/// `list` with `spec`, in place of the entry at `same` if there is one.
+priv fn put_entry<T>(mut list: Vec<Written<T>>, same: Option<u64>, file: str, move spec: T) {
+    let entry = Written { file: file.clone(), spec }
+    if same is .Some(i) { list[i] = entry } else { list.push(entry) }
+}
+
+priv fn Merged.entries(m: Merged) -> u64 { m.parts.len() + m.decals.len() + m.meshes.len() + m.cloth.len() }
+
+/// Merge the recipe at `path` into `merged`, what it includes first; `within`: the recipes including it.
+priv fn merge_file(path: str, read: str -> Option<Vec<u8>>, mut merged: Merged, mut within: Vec<str>) -> () fails { RecipeError } {
+    if within.contains(path) { fail wrong(path, "includes itself (via ${std.text.join(within, " → ")})") }
+    let .Some(bytes) = read(path) else {
+        let from = if within.is_empty() { "" } else { " (included from ${within[within.len() - 1]})" }
+        fail RecipeError { file: path.clone(), message: "file not found$from" }
+    }
+    let file: RecipeFile = try { std.json.decode_bytes(bytes)? } catch { bad => fail wrong(path, bad.format()) }
+    within.push(path.clone())
+    for include in file.include { merge_file(join_path(path, include), read, mut merged, mut within)? }
+    let _ = within.try_pop()
+
+    for name in file.remove {
+        let before = merged.entries()
+        merged.parts.retain({ p => p.spec.name != .Some(name.clone()) })
+        merged.decals.retain({ d => d.spec.name != name })
+        merged.meshes.retain({ m => m.spec.name != name })
+        merged.cloth.retain({ c => c.spec.name != name })
+        if merged.entries() == before { fail wrong(path, "`remove`: no included part, decal, mesh or cloth is named `$name`") }
+    }
+    if file.name.is_some() { merged.name = file.name }
+    if file.hair is .Some(hair) { merged.hair = .Some(Written { file: path.clone(), spec: hair }) }
+    if file.resolution.is_some() { merged.resolution = file.resolution }
+    if file.keep.is_some() { merged.keep = file.keep }
+    if file.far.is_some() { merged.far = file.far }
+    if file.scale.is_some() { merged.scale = file.scale }
+    if file.detail.is_some() { merged.detail = file.detail }
+    for bone in move file.bones {
+        put_entry(mut merged.bones, merged.bones.find_index({ b => b.spec.name == bone.name }), path, move bone)
+    }
+    for (name, material) in move file.materials.into_entries() {
+        merged.materials.insert(name, Written { file: path.clone(), spec: material })
+    }
+    for part in move file.parts {
+        let same: Option<u64> = if part.name.is_some() { merged.parts.find_index({ p => p.spec.name == part.name }) } else { .None }
+        put_entry(mut merged.parts, same, path, move part)
+    }
+    for decal in move file.decals {
+        put_entry(mut merged.decals, merged.decals.find_index({ d => d.spec.name == decal.name }), path, move decal)
+    }
+    for mesh in move file.meshes {
+        mesh.root(path)
+        let same = merged.meshes.find_index({ m => m.spec.name == mesh.name })
+        if mesh.file.is_some() {
+            put_entry(mut merged.meshes, same, path, move mesh)
+        } else if same is .Some(i) {
+            let name = mesh.name.clone()
+            try { merged.meshes[i].spec.patch(move mesh)? } catch { Unreadable { why } => fail wrong(path, "mesh `$name`: $why") }
+        } else {
+            fail wrong(path, "mesh `${mesh.name}` has no `file`, and no included mesh has that name to patch")
+        }
+    }
+    for piece in move file.cloth {
+        put_entry(mut merged.cloth, merged.cloth.find_index({ c => c.spec.name == piece.name }), path, move piece)
+    }
+}
+
+/// `relative` resolved against the directory of `from` (or on its own, if absolute), with `.` and `..`
+/// folded.
+pub fn join_path(from: str, relative: str) -> str {
+    let parts: Vec<str> = []
+    if relative.starts_with("/") {
+        parts.push("")
+    } else {
+        parts = from.split("/")
+        let _ = parts.try_pop()
+    }
+    for piece in relative.split("/") {
+        match piece {
+            "" | "." => {}
+            ".." => { let _ = parts.try_pop() }
+            _ => parts.push(piece.clone()),
+        }
+    }
+    std.text.join(parts, "/")
+}

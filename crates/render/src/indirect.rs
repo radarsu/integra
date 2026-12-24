@@ -304,6 +304,11 @@ impl Gpu {
         std::slice::from_ref(&self.texture)
     }
 
+    pub(crate) fn walk(&self, walk: &mut crate::memory::Walk) {
+        walk.texture(crate::GpuUse::Tables, &self.texture);
+        walk.buffer(crate::GpuUse::Frame, &self.uniform);
+    }
+
     /// Its bindings in the view-and-lighting group.
     pub(crate) fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
         [

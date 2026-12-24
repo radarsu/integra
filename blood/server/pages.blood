@@ -1,0 +1,301 @@
+/// What the server answers over HTTP: `http` reads and writes it on a thread of its own, and each request is answered
+/// on one of a few worker threads, where it may wait for the disk, the simulation or the control plane.
+///
+/// Every path there is stands in [[PATHS]], with the most a request for it may hold, and what answers it in [[answer]].
+/// Anything else is one of the browser client's files.
+///
+/// `/ws` alone is answered where it is read: the socket is taken from the HTTP server once it said yes and handed to a
+/// network thread ([[Arrival]]).
+///
+/// **Who asks.** `http` does not say from which address a request came, and the limits need it: [[Listening]] notes the
+/// peer of each socket as it is read, and [[Callers]] keeps it for as long as the connection lives. Whoever comes over
+/// IPv4 to a door of IPv6 is their IPv4 address, whichever way they come.
+namespace ig.server
+
+/// What a path is for.
+@derive(Copy, Eq)
+enum Path {
+    Socket, Offer, Part, File, Built, Client
+    // The API's ([[Api.answer]]).
+    Session, Listing, Fleet, Move, Status, World, Tools, Op, Flight, Shots, Journal, Events
+}
+
+/// Whether only a server that hosts partitions has it: to a control server it is a path like any other.
+fn Path.is_of_worlds(p: Path) -> bool {
+    match p { .Socket | .Status | .World | .Tools | .Op | .Flight | .Shots | .Journal | .Events => true, _ => false }
+}
+
+/// One path: `body` is the most bytes a request for it may hold.
+struct Served { method: http.Method, pattern: str, path: Path, body: u64 = 0 }
+
+const PATHS: [Served; 19] = [
+    Served { method: .Get, pattern: "/ws", path: .Socket },
+    Served { method: .Get, pattern: "/webtransport", path: .Offer },
+    Served { method: .Post, pattern: "/session", path: .Session, body: MAX_SESSION_BYTES },
+    Served { method: .Get, pattern: "/partitions", path: .Listing },
+    Served { method: .Get, pattern: "/api/fleet", path: .Fleet },
+    Served { method: .Post, pattern: "/api/fleet/move", path: .Move, body: MOST_JSON },
+    Served { method: .Get, pattern: "/api/status", path: .Status },
+    Served { method: .Get, pattern: "/api/world", path: .World },
+    Served { method: .Get, pattern: "/api/tools", path: .Tools },
+    Served { method: .Post, pattern: "/api/op", path: .Op, body: MOST_JSON },
+    Served { method: .Post, pattern: "/api/flight", path: .Flight, body: MOST_FLIGHT },
+    Served { method: .Post, pattern: "/api/shots", path: .Shots, body: MOST_SHOTS },
+    Served { method: .Post, pattern: "/api/journal", path: .Journal, body: MOST_JOURNAL_PART },
+    Served { method: .Post, pattern: "/api/events", path: .Events, body: MOST_EVENT_BYTES },
+    Served { method: .Get, pattern: "/data/{file}", path: .Part },
+    Served { method: .Get, pattern: "/data/files/*name", path: .File },
+    Served { method: .Get, pattern: "/built/*name", path: .Built },
+    Served { method: .Get, pattern: "/", path: .Client },
+    Served { method: .Get, pattern: "/*name", path: .Client },
+]
+
+/// How much JSON a request may carry, where nothing smaller is said.
+priv const MOST_JSON: u64 = 2 * 1024 * 1024
+
+/// The most any of them may hold.
+fn most_asked() -> u64 {
+    let most = 0
+    for one in PATHS { most = std.num.max(most, one.body) }
+    most
+}
+
+/// What those who answer requests share.
+pub struct Site {
+    bundle: Bundle
+    www: Folder
+    built: Option<Folder>
+    api: Api
+    callers: Callers
+    sendings: Sendings
+    /// Which network thread the next socket goes to.
+    next: std.sync.Atomic<u64>
+}
+
+pub fn Site.new(move bundle: Bundle, www: str, built: Option<str>, move api: Api) -> Site {
+    Site {
+        bundle, api, www: Folder.www(www), built: match built { .Some(at) => .Some(Folder.built(at)), .None => .None },
+        callers: Callers.new(), sendings: Sendings.new(), next: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn Site.release(move s: Site) needs { std.sys.Fs } {
+    let Site { bundle, callers, sendings, api, .. } = move s
+    sendings.release()
+    bundle.release()
+    api.release()
+    callers.release()
+}
+
+/// The answer to `req`, for `path`, over a connection from `peer`.
+priv fn answer(desks: Desks, site: Site, path: Path, req: http.Request, peer: std.sys.IpAddr) -> Handed
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Ok(asked) = (try std.bytes.to_str(req.path())) else { return Handed.of(http.Response.empty(400)) }
+    match path {
+        .Socket => Handed.of(http.Response.empty(404)),
+        .Offer => Handed.of(match desks.offered() {
+            .Some(offer) => http.Response.text(200, offer).with_content_type("application/json")
+                .with_header("Cache-Control", NOT_KEPT),
+            .None => http.Response.empty(404),
+        }),
+
+        .Part => site.bundle.part(after(asked, "/data/"), req),
+        .File => site.bundle.file(desks.data, after(asked, "/data/files/"), req),
+        .Built => match site.built {
+            .Some(folder) => folder.answer(after(asked, "/built/"), req),
+            .None => Handed.of(http.Response.empty(404)),
+        },
+        .Client => site.www.answer(after(asked, "/"), req),
+        _ => Handed.of(site.api.answer(desks, path, req, peer)),
+    }
+}
+
+/// What of `path` is below `prefix`, which it starts with.
+priv fn after(path: str, prefix: str) -> str { path[prefix.len()..].clone() }
+
+// ---- who asks ----
+
+/// The addresses of the open connections, by their place among them.
+struct Callers {
+    /// The peer of the socket read last: every connection's first request is looked at right after the read that
+    /// completed it.
+    reading: std.sync.Mutex<std.sys.IpAddr>
+    known: std.sync.Mutex<Vec<Caller>>
+    /// Who opens a WebSocket on a connection, as its request said ([[Proxies.client]]), and from which country, until
+    /// the socket is taken.
+    named: std.sync.Mutex<Map<u32, (std.sys.IpAddr, Option<str>)>>
+}
+
+@derive(Copy)
+priv struct Caller { gen: u32 = 0, address: std.sys.IpAddr = NOWHERE }
+
+/// The address of nobody.
+priv const NOWHERE: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+
+priv fn Callers.new() -> Callers {
+    Callers {
+        reading: std.sync.Mutex.new<std.sys.IpAddr>(NOWHERE), known: std.sync.Mutex.new<Vec<Caller>>([]),
+        named: std.sync.Mutex.new<Map<u32, (std.sys.IpAddr, Option<str>)>>(Map.new()),
+    }
+}
+
+priv fn Callers.release(move c: Callers) {
+    let Callers { reading, known, named } = move c
+    let _ = reading.into_inner()
+    let _ = known.into_inner()
+    let _ = named.into_inner()
+}
+
+priv fn Callers.name(c: Callers, id: http.ConnId, client: std.sys.IpAddr, country: Option<str>) {
+    c.named.with({ mut named => named.insert(id.slot, (client, country.clone())) })
+}
+
+priv fn Callers.take_name(c: Callers, id: http.ConnId) -> (std.sys.IpAddr, Option<str>) {
+    let named = c.named.with({ mut named => named.remove(id.slot) })
+    named ?? (c.of(id), .None)
+}
+
+/// A socket from `address` was just read.
+priv fn Callers.read(c: Callers, address: std.sys.IpAddr) { c.reading.with { mut last => last = address } }
+
+/// A request of connection `id` is here: its first one was just read.
+fn Callers.meet(c: Callers, id: http.ConnId) {
+    let address = c.reading.with({ mut last => last })
+    c.known.with { mut known =>
+        while known.len() <= id.slot.to_u64() { known.push(Caller {}) }
+        // Generations start at one or later: a slot nobody had is met as any other.
+        if known[id.slot.to_u64()].gen != id.gen || known[id.slot.to_u64()].address == NOWHERE {
+            known[id.slot.to_u64()] = Caller { gen: id.gen, address }
+        }
+    }
+}
+
+/// Who connection `id` is from; no address at all if it is gone.
+fn Callers.of(c: Callers, id: http.ConnId) -> std.sys.IpAddr {
+    c.known.with { mut known =>
+        if id.slot.to_u64() < known.len() && known[id.slot.to_u64()].gen == id.gen {
+            known[id.slot.to_u64()].address
+        } else {
+            NOWHERE
+        }
+    }
+}
+
+/// The network as the HTTP server uses it, each socket's peer noted as it is read.
+pub layer Listening(site: std.sync.Shared<Site>): std.sys.Net needs { std.sys.Net, std.os.Libc } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let read = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        // Whoever hung up meanwhile is nobody, and never whoever was read before.
+        let address = ig.net.peer_of(fd) ?? NOWHERE
+        site.with({ s => s.callers.read(address) })
+        read
+    }
+    ..
+}
+
+// ---- the two ways a request is answered ----
+
+/// On the workers' threads: whatever may wait.
+pub layer Answers(desks: std.sync.Shared<Desks>, site: std.sync.Shared<Site>): http.WorkerHandler
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        site.with({ s => told(desks, s, meta, req) })
+    }
+}
+
+priv fn told(desks: std.sync.Shared<Desks>, site: Site, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let path = PATHS[meta.route_id.to_u64()].path
+    let answer = desks.with({ d => answer(d, site, path, req, site.callers.of(meta.conn_id)) })
+    if !answer.is_long() { return .Reply(answer.whole()) }
+    let Handed { head, body } = move answer
+    if move body is .Some(rest) { if req.method() is .Head { rest.release() } else { site.sendings.start(meta.conn_id, move rest) } }
+    .Pull { head: head_of(head) }
+}
+
+/// On the HTTP server's own thread: what waits for nothing.
+pub layer Pages(desks: view Desks, site: std.sync.Shared<Site>): http.Exchange
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let hosts = site.with({ s => s.api.hosts })
+        for i in 0..PATHS.len() {
+            if !hosts && PATHS[i].path.is_of_worlds() { continue }
+            let plan: http.BodyPlan =
+                if PATHS[i].path == .Socket { .Discard } else { .Worker { max_bytes: .Some(PATHS[i].body) } }
+            b.add_with_plan(PATHS[i].method, PATHS[i].pattern, i.to_u32(), plan)?
+        }
+    }
+
+    fn check_head(meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        site.with({ s => s.callers.meet(meta.conn_id) })
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id.to_u64() >= PATHS.len() || PATHS[meta.route_id.to_u64()].path != .Socket {
+            return .Reply(if meta.match_status == 405 {
+                let hosts = site.with({ s => s.api.hosts })
+                http.Response.empty(405).with_header("Allow", allowed(std.text.from_utf8(req.path().to_vec()) ?? "", hosts))
+            } else {
+                http.Response.empty(if meta.match_status == 0 { 404 } else { meta.match_status })
+            })
+        }
+        let accept = match upgrades(req) { .Ok(accept) => accept, .Err(why) => return .Reply(plain_text(400, why)) }
+
+        let peer = site.with({ s => s.callers.of(meta.conn_id) })
+        let who = site.with({ s => s.api.proxies.client(peer, req.header(s.api.proxies.header)) })
+        let client: std.sys.IpAddr = match who { .Ok(ip) => ip, .Err(why) => return .Reply(plain_text(400, why)) }
+        let country = country_of(req.header("cf-ipcountry"))
+        site.with({ s => s.callers.name(meta.conn_id, client, country) })
+        if !desks.guard.has_room(client) {
+            return .Reply(http.Response.text(429, TOO_MANY_CONNECTIONS.clone()))
+        }
+        let head = try {
+            http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?
+                .with_header("Sec-WebSocket-Accept", accept)?
+        }
+        match move head { .Ok(head) => .Upgrade { head }, .Err(_) => .Reply(http.Response.empty(400)) }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        site.with({ s => s.sendings.next(meta.conn_id, mut out) })
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        site.with({ s => s.sendings.stop(meta.conn_id) })
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (fd, already) = detached.into_fd()
+        let (address, country) = site.with({ s => s.callers.take_name(meta.conn_id) })
+        if desks.is_stopping() || !desks.guard.connect(address) {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        let n = site.with({ s => s.next.fetch_add(1, .Relaxed) }) % desks.doors.len()
+        desks.arrive(n, Arrival { fd, already: already.view_of().to_vec(), address, country })
+        .None
+    }
+}
+
+/// What a path that is not asked for otherwise may be asked for with, on a server that hosts partitions or not.
+priv fn allowed(path: str, hosts: bool) -> str {
+    for one in PATHS {
+        if one.method == .Post && one.pattern == path && (hosts || !one.path.is_of_worlds()) { return "POST" }
+    }
+    "GET,HEAD"
+}
+
+/// The key that answers a request to open a WebSocket; or why it is none.
+priv fn upgrades(req: http.Request) -> Result<str, str> {
+    let connection = std.text.ascii_lower_str(req.header("Connection") ?? "")
+    if !std.text.contains(connection, "upgrade") { return .Err("Connection header did not include 'upgrade'") }
+    if std.text.ascii_lower_str(std.text.trim(req.header("Upgrade") ?? "")) != "websocket" {
+        return .Err("`Upgrade` header did not include 'websocket'")
+    }
+    let .Some(key) = req.header("Sec-WebSocket-Key") else { return .Err("`Sec-WebSocket-Key` header missing") }
+    if std.text.trim(req.header("Sec-WebSocket-Version") ?? "") != "13" {
+        return .Err("`Sec-WebSocket-Version` header did not include '13'")
+    }
+    .Ok(http.websocket_accept_key(std.text.trim(key)))
+}

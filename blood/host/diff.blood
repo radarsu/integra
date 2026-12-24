@@ -1,0 +1,139 @@
+/// What differs between two worlds of one schema, in the JSON every tool reads them as: which entities, which
+/// components, which fields. A replay that diverges says by it what diverged, not only when, comparing the world it
+/// replayed to the snapshot the recording kept at the same tick.
+///
+/// The report is capped, because it is read by agents in a context window: a few entries with their differing fields
+/// (values longer than a line are cut), and counts for the rest.
+namespace ig.host
+
+/// Entries listed in full; the rest are counted.
+priv const DIFF_ENTRIES: u64 = 16
+/// Differing fields listed an entry.
+priv const DIFF_FIELDS: u64 = 8
+/// The longest value shown, in bytes of compact JSON.
+priv const DIFF_VALUE: u64 = 160
+
+/// How two worlds differ.
+@derive(Eq, Default)
+pub struct WorldDiff {
+    /// Entities that differ in any way (alive in one only, or in any component).
+    pub entities: u64 = 0
+    /// How many entities differ in each component that any do in, by name.
+    pub components: Vec<(str, u64)> = []
+    /// The first differences, by entity: `{"entity", "component", "fields": {path: {"recorded", "replayed"}}}`, or
+    /// `{"entity", "only_in"}` for an entity alive in one world only.
+    pub diverged: Vec<std.json.Value> = []
+    /// Differences not listed in `diverged`.
+    pub more: u64 = 0
+}
+
+pub fn WorldDiff.is_empty(d: WorldDiff) -> bool { d.entities == 0 }
+
+priv fn WorldDiff.push(mut d: WorldDiff, entry: std.json.Value) {
+    if d.diverged.len() < DIFF_ENTRIES { d.diverged.push(entry.clone()) } else { d.more += 1 }
+}
+
+priv fn WorldDiff.count(mut d: WorldDiff, name: str) {
+    for i in 0..d.components.len() {
+        if d.components[i].0 == name {
+            d.components[i].1 += 1
+            return
+        }
+    }
+    d.components.push((name.clone(), 1))
+}
+
+/// As the fields of an object.
+fn WorldDiff.fields(d: WorldDiff) -> Vec<(str, std.json.Value)> {
+    let components = [(name.clone(), std.json.Value.from_u64(count)) for (name, count) in d.components]
+    [
+        ("entities", std.json.Value.from_u64(d.entities)), ("components", ig.kernel.json_object(components)),
+        ("diverged", ig.kernel.json_list(d.diverged)), ("more", std.json.Value.from_u64(d.more)),
+    ]
+}
+
+/// Compare `recorded` with `replayed`.
+pub fn diff<S: ig.kernel.Columns + std.Storable>(
+    recorded: ig.kernel.World<S>, replayed: ig.kernel.World<S>
+) -> WorldDiff {
+    let ids = recorded.living()
+    for id in replayed.living() { if !recorded.lives(id) { ids.push(id) } }
+    if !ids.contains(ig.kernel.WORLD) { ids.push(ig.kernel.WORLD) }
+    ids.sort()
+    let out = WorldDiff {}
+    for id in ids {
+        let label = if id == ig.kernel.WORLD { ig.kernel.json_str("world") } else { std.json.Value.from_u64(id.raw) }
+        if id != ig.kernel.WORLD && recorded.lives(id) != replayed.lives(id) {
+            out.entities += 1
+            let only = if recorded.lives(id) { "recorded" } else { "replayed" }
+            out.push(ig.kernel.json_object([("entity", label), ("only_in", ig.kernel.json_str(only))]))
+        } else if differs_at(mut out, recorded, replayed, id, label) { out.entities += 1 }
+    }
+    out.components.sort()
+    out
+}
+
+/// Tell how `id` differs in each component; whether it does in any.
+priv fn differs_at<S: ig.kernel.Columns + std.Storable>(
+    mut out: WorldDiff, recorded: ig.kernel.World<S>, replayed: ig.kernel.World<S>, id: ig.kernel.EntityId,
+    label: std.json.Value
+) -> bool {
+    let differs = false
+    for i in 0..recorded.columns() {
+        let (left, right): (Vec<u8>, Vec<u8>) = ([], [])
+        if recorded.put_value(id, i, mut left) == replayed.put_value(id, i, mut right) && left == right { continue }
+        let learnt: Vec<u64> = []
+        let (a, b) = (parsed(recorded.json_at(id, i, mut learnt)), parsed(replayed.json_at(id, i, mut learnt)))
+        if a == b { continue }
+        differs = true
+        let name = recorded.info(i).name
+        out.count(name)
+        let fields = Differing { fields: [], extra: 0 }
+        fields.find("", a, b)
+        let entry: Vec<(str, std.json.Value)> = [
+            ("entity", label.clone()), ("component", ig.kernel.json_str(name)),
+            ("fields", ig.kernel.json_object(fields.fields))
+        ]
+        if fields.extra > 0 { entry.push(("more_fields", std.json.Value.from_u64(fields.extra))) }
+        out.push(ig.kernel.json_object(entry))
+    }
+    differs
+}
+
+priv fn parsed(text: Option<str>) -> Option<std.json.Value> {
+    match text { .Some(text) => (try ig.kernel.parse_json(text)).ok(), .None => .None }
+}
+
+/// The differing leaves of two values, by dotted path, and how many there were beyond [[DIFF_FIELDS]].
+priv struct Differing { fields: Vec<(str, std.json.Value)>, extra: u64 }
+
+/// Tell where `a` and `b`, at `path`, differ (objects are descended; anything else is compared whole).
+priv fn Differing.find(mut d: Differing, path: str, a: Option<std.json.Value>, b: Option<std.json.Value>) {
+    if a == b { return }
+    if a is .Some(x) && b is .Some(y) && x is .Object { keys: ours, .. } && y is .Object { keys: theirs, .. } {
+        let keys: Vec<str> = []
+        for i in 0..ours.len() { keys.push(ours[i].clone()) }
+        for i in 0..theirs.len() { if !keys.contains(theirs[i]) { keys.push(theirs[i].clone()) } }
+        keys.sort()
+        for key in keys {
+            d.find(
+                if path.is_empty() { key.clone() } else { "$path.$key" }, (try x.get(key)).ok(), (try y.get(key)).ok()
+            )
+        }
+        return
+    }
+    if d.fields.len() >= DIFF_FIELDS {
+        d.extra += 1
+        return
+    }
+    let both = ig.kernel.json_object([("recorded", shown(a)), ("replayed", shown(b))])
+    d.fields.push((if path.is_empty() { "." } else { path.clone() }, both))
+}
+
+/// A value as a report shows it: as it is, or cut to a text when it is long.
+priv fn shown(value: Option<std.json.Value>) -> std.json.Value {
+    let .Some(value) = value else { return .Null }
+    let text = ig.kernel.json_text(value)
+    if text.len() <= DIFF_VALUE { return value.clone() }
+    ig.kernel.json_str("${text[..std.text.floor_char_boundary(text, DIFF_VALUE)]}… (${text.len()} chars)")
+}

@@ -1,0 +1,588 @@
+/// The directory: the nodes of the fleet, every partition hosted (or to be) and where, which identity is at home
+/// where, what each place lists and who is in it, the episodes each node shows; and the decisions made from it
+/// alone (where a signing-in character goes, which node a partition goes to, which region a place should be in).
+namespace ig.control
+
+/// How many players in a place make it as lively as any for a newcomer seated there ([[Directory.busiest]]).
+pub const BUSY: u32 = 8
+/// How many pushes may wait for a node's link before words ([[ControlPush.Heard]]) are dropped rather than wait
+/// behind them.
+priv const ROOM_FOR_WORDS: u64 = 256
+
+/// A node of the fleet, as long as it beats.
+pub struct Node {
+    id: ig.cluster.NodeId
+    info: ig.cluster.NodeInfo
+    r#region: u16
+    load: ig.cluster.Load = ig.cluster.Load {}
+    beat: u64
+    /// Whether its link takes pushes now. What it is told waits in `outbox`, in order, until [[Control.take_pushes]].
+    is_attached: bool = false
+    outbox: Vec<ig.cluster.ControlPush> = []
+    /// It is stopping: it gave a durable partition back ([[ControlRequest.Unhosted]]), and is given nothing more
+    /// ([[Directory.pick]] passes it over) for as long as it is registered.
+    is_leaving: bool = false
+    /// The episodes it shows, as it last said ([[ControlRequest.Showing]]).
+    showing: Vec<ig.cluster.Shown> = []
+}
+
+pub fn Node.has_room(node: Node) -> bool { node.load.players < node.info.capacity }
+
+/// What a partition of the directory is.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// One of the game's own.
+    Game
+    /// A place players founded (or are founding: [[Part.founding]]).
+    Founded
+    /// Hosted on demand: an instance or a visit.
+    Instance { keep: bool }
+}
+
+/// The region most of those a place calls home play from, when that is not its own, and since when it has been so.
+@derive(Copy, Eq, Show)
+pub struct Drift { r#region: u16, since: u64 }
+
+pub struct Part {
+    name: str
+    kind: Kind
+    level: str
+    seed: u64
+    r#region: u16
+    /// Its newest lease, and the node holding it (none while it waits for one).
+    epoch: ig.kernel.Epoch = ig.kernel.Epoch {}
+    node: Option<ig.cluster.NodeId> = .None
+    /// The node said it hosts it under `epoch`.
+    is_hosted: bool = false
+    /// Being founded: not a place yet (not listed, nobody routed there) until it is hosted.
+    founding: Option<ig.cluster.Founding> = .None
+    /// What it listed as when chartered, while it is being founded.
+    charter_listing: std.json.Value = .Null
+    /// Its place in hosting order, as kept (game partitions first, then places in order of founding).
+    order: u64
+    /// The same, but no two are alike: [[Directory.parts]] is in this order.
+    rank: u64 = 0
+    /// Every identity it calls home, ascending, as last reported.
+    homes: Vec<u64> = []
+    listing: std.json.Value = .Null
+    /// How many newcomers it takes, as last reported: none until it reports, then none within for none.
+    vacancies: Option<Option<u32>> = .None
+    /// Newcomers routed here since it last reported.
+    routed: u32 = 0
+    /// How many players are in it, as last reported.
+    present: u32 = 0
+    /// See [[Directory.note_drift]].
+    drift: Option<Drift> = .None
+    /// The region it is moving to: its holder was told to let it go, and it goes to a node there once it has
+    /// ([[ControlRequest.Unhosted]]), or once its holder is lost.
+    moving: Option<u16> = .None
+    /// Since when it has waited for a node, and until when it waits for the node that held its lease before the
+    /// control plane started to register again.
+    waiting: u64
+    adopt_until: u64 = 0
+}
+
+/// A place: one of the game's own or a place founded (hosted or waiting for a node), never one being founded nor an
+/// instance. Places are what is durable: given to another node when theirs is lost.
+pub fn Part.is_place(p: Part) -> bool { !p.is_on_demand() && p.founding is .None }
+
+pub fn Part.is_on_demand(p: Part) -> bool { p.kind is .Instance { .. } }
+
+/// How many more newcomers it takes now, by its own last report less those routed since; none if it takes none (or
+/// never said).
+pub fn Part.room(p: Part) -> Option<u32> {
+    let .Some(.Some(vacancies)) = p.vacancies else { return .None }
+    if vacancies == std.u32.MAX { return .Some(vacancies) }
+    if vacancies > p.routed { .Some(vacancies - p.routed) } else { .None }
+}
+
+pub fn Part.spec(p: Part) -> ig.cluster.PartitionSpec {
+    let kind: ig.cluster.PartitionKind = match p.kind {
+        .Game => .Game,
+        .Founded => .Founded { founding: p.founding.clone() },
+        .Instance { keep } => .Instance { keep },
+    }
+    ig.cluster.PartitionSpec { name: p.name.clone(), level: p.level.clone(), seed: p.seed, kind, epoch: p.epoch }
+}
+
+/// Its node let it go or was lost: it waits for another from `now` on.
+pub fn Part.let_go(mut p: Part, now: u64) {
+    p.node = .None
+    p.is_hosted = false
+    p.waiting = now
+}
+
+pub struct Directory {
+    regions: Vec<ig.cluster.Region>
+    /// By number, ascending.
+    nodes: Vec<Node> = []
+    next_node: u64 = 1
+    /// In hosting order.
+    parts: Vec<Part> = []
+    /// Where in `parts` each is, by name.
+    ranks: std.SecureMap<str, u64>
+    next_rank: u64 = 0
+    next_order: u64 = 0
+    /// The partitions that call each identity home, by rank, ascending (the reverse of [[Part.homes]]).
+    homes: Map<u64, Vec<u64>> = Map.new()
+    /// Every name a place was ever founded under, ascending.
+    used: Vec<str> = []
+}
+
+// ---- who is where ----
+
+/// The place in `nodes` of node `id`, if it is still registered.
+pub fn Directory.node(dir: Directory, id: ig.cluster.NodeId) -> Option<u64> {
+    (try std.slice.binary_search_by(dir.nodes) { node => node.id.cmp(id) }).ok()
+}
+
+pub fn Directory.push(mut dir: Directory, to: ig.cluster.NodeId, move push: ig.cluster.ControlPush) {
+    if dir.node(to) is .Some(i) { dir.nodes[i].outbox.push(move push) }
+}
+
+pub fn Directory.push_all(mut dir: Directory, push: ig.cluster.ControlPush) {
+    for i in 0..dir.nodes.len() { dir.nodes[i].outbox.push(push.clone()) }
+}
+
+/// The place in `parts` of the partition called `name`.
+pub fn Directory.part(dir: Directory, name: str) -> Option<u64> { dir.ranked(dir.ranks.get_cloned_str(name)?) }
+
+pub fn Directory.ranked(dir: Directory, rank: u64) -> Option<u64> {
+    (try std.slice.binary_search_by(dir.parts) { part => part.rank.cmp(rank) }).ok()
+}
+
+/// Keeps `part` as the last in hosting order.
+pub fn Directory.add(mut dir: Directory, move part: Part) {
+    part.rank = dir.next_rank
+    dir.next_rank += 1
+    dir.next_order = std.num.max(dir.next_order, part.order + 1)
+    dir.ranks.insert(part.name.clone(), part.rank)
+    dir.parts.push(move part)
+}
+
+/// Lets the partition at `index` go, and with it whom it called home.
+pub fn Directory.remove(mut dir: Directory, index: u64) {
+    dir.set_homes(index, [])
+    let _ = dir.ranks.remove(dir.parts[index].name)
+    let _ = (try dir.parts.remove(index))
+}
+
+/// Where the partition at `index` is hosted, if anywhere: nowhere while it moves (its holder is letting it go).
+pub fn Directory.location(dir: Directory, index: u64) -> Option<ig.cluster.Location> {
+    if dir.parts[index].moving is .Some(_) { return .None }
+    let node = dir.parts[index].node?
+    let i = dir.node(node)?
+    .Some(ig.cluster.Location {
+        partition: dir.parts[index].name.clone(), node, epoch: dir.parts[index].epoch,
+        url: dir.nodes[i].info.url.clone(),
+        peer: dir.nodes[i].info.peer, r#region: dir.nodes[i].r#region,
+    })
+}
+
+/// Where `name` is hosted, if anywhere.
+pub fn Directory.locate(dir: Directory, name: str) -> Option<ig.cluster.Location> { dir.location(dir.part(name)?) }
+
+/// Whether `name` is one a place was ever founded under.
+pub fn Directory.is_used(dir: Directory, name: str) -> bool { (try dir.used.binary_search(name)).is_ok() }
+
+/// Keeps `name` among those.
+pub fn Directory.use_name(mut dir: Directory, name: str) {
+    let at: u64 = 0
+    while at < dir.used.len() && dir.used[at] < name { at += 1 }
+    if at == dir.used.len() || dir.used[at] != name { let _ = (try dir.used.insert(at, name.clone())) }
+}
+
+// ---- who lives where ----
+
+/// Where every partition is, by name: the order in which epochs are given and nodes told.
+pub fn Directory.by_name(dir: Directory) -> Vec<u64> {
+    let named = [(dir.parts[i].name.clone(), i) for i in 0..dir.parts.len()]
+    named.sort()
+    [one.1 for one in named]
+}
+
+/// Keeps `homes` as everything the partition at `index` calls home now.
+pub fn Directory.set_homes(mut dir: Directory, index: u64, move homes: Vec<u64>) {
+    homes.sort()
+    homes.dedup()
+    let rank = dir.parts[index].rank
+    let old = std.mem.replace(mut dir.parts[index].homes, [])
+    let (i, j): (u64, u64) = (0, 0)
+    // Both ascending: those in only one of them are what changed.
+    while i < old.len() || j < homes.len() {
+        if j == homes.len() || i < old.len() && old[i] < homes[j] {
+            dir.leaves_home(old[i], rank)
+            i += 1
+        } else if i == old.len() || homes[j] < old[i] {
+            dir.comes_home(homes[j], rank)
+            j += 1
+        } else {
+            i += 1
+            j += 1
+        }
+    }
+    dir.parts[index].homes = homes
+}
+
+pub fn Directory.leaves_home(mut dir: Directory, identity: u64, rank: u64) {
+    let ranks = dir.homes.take_or_default(identity)
+    ranks.retain { one => one != rank }
+    if ranks.len() > 0 { dir.homes.insert(identity, move ranks) }
+}
+
+pub fn Directory.comes_home(mut dir: Directory, identity: u64, rank: u64) {
+    let at = dir.homes.ensure_default(identity)
+    dir.homes.with_value_mut(at, |mut ranks: Vec<u64>| {
+        ranks.push(rank)
+        ranks.sort()
+    })
+}
+
+/// The partitions that call `identity` home, in hosting order: held instances, or places.
+pub fn Directory.homes_of(dir: Directory, identity: u64, on_demand: bool) -> Vec<u64> {
+    let .Some(ranks) = dir.homes.get_view(identity) else { return [] }
+    let found: Vec<u64> = []
+    for k in 0..ranks.len() {
+        let .Some(i) = dir.ranked(ranks[k]) else { continue }
+        if if on_demand { dir.parts[i].is_on_demand() } else { dir.parts[i].is_place() } { found.push(i) }
+    }
+    found
+}
+
+/// The place `identity` lives in, if any: the first, if several call it theirs.
+pub fn Directory.home(dir: Directory, identity: u64) -> Option<u64> {
+    let homes = dir.homes_of(identity, false)
+    if homes.len() == 0 { .None } else { .Some(homes[0]) }
+}
+
+/// Whether an instance holds `identity` (a match it still has a place in).
+pub fn Directory.is_held(dir: Directory, identity: u64) -> bool { dir.homes_of(identity, true).len() > 0 }
+
+/// Whether `identity` founds a place now.
+pub fn Directory.is_founder(dir: Directory, identity: u64) -> bool {
+    for part in dir.parts {
+        if part.founding is .Some(founding) && founding.founder.identity == identity { return true }
+    }
+    false
+}
+
+/// The region most of those the partition at `index` calls home play from, if any of them has played: `regions` says
+/// which each does, in their order, 0 for one that never did. The lowest number on a tie.
+pub fn Directory.followed(dir: Directory, index: u64, regions: [u16]) -> Option<u16> {
+    let counts: Vec<(u16, u64)> = []
+    for i in 0..std.num.min(dir.parts[index].homes.len(), regions.len) {
+        let from = regions[i]
+        if from == 0 { continue }
+        let at: u64 = 0
+        while at < counts.len() && counts[at].0 != from { at += 1 }
+        if at == counts.len() { counts.push((from, 0u64)) }
+        counts[at].1 += 1
+    }
+    let best: Option<(u16, u64)> = .None
+    for one in counts {
+        if best is .Some(most) && (one.1 < most.1 || one.1 == most.1 && one.0 > most.0) { continue }
+        best = .Some(one)
+    }
+    match best { .Some(most) => .Some(most.0), .None => .None }
+}
+
+/// Keeps whether the partition at `index` is in the region its people play from: `drift` holds the region most of
+/// them play from and since when it has not been the place's own, none while it is (or nobody's region is known). A
+/// drift to a region other than the one noted starts afresh.
+pub fn Directory.note_drift(mut dir: Directory, index: u64, regions: [u16], now: u64) {
+    let followed = dir.followed(index, regions)
+    dir.parts[index].drift = match followed {
+        .None => .None,
+        .Some(to) => if to == dir.parts[index].r#region {
+            .None
+        } else if dir.parts[index].drift is .Some(noted) && noted.r#region == to {
+            .Some(noted)
+        } else {
+            .Some(Drift { r#region: to, since: now })
+        },
+    }
+}
+
+// ---- where someone goes ----
+
+/// Who signs in, and what it asks for: see [[Directory.route]].
+pub struct Traveller {
+    identity: u64
+    /// Its account's other characters.
+    kin: Vec<u64>
+    wanted: Option<str>
+    /// Whether it asks to found the place it wants.
+    founds: bool
+    /// Whether it is seated where the control plane sees fit.
+    is_settled: bool
+}
+
+/// Where a signing-in character plays: an instance that calls it home (a match it still holds a place in: back into
+/// it, ahead of anywhere else); else the place that calls it home (the first, if several do); else `wanted`, if it
+/// is a place with room left and none of `kin` is at home there. Else, where players found places (`can_found`), the
+/// place it asked to found; one to be seated where the control plane sees fit the busiest place with room
+/// ([[Directory.busiest]]), else a spare place founded for it ([[Routed.Found]], founding with an empty request);
+/// anyone else nowhere until it chooses ([[Routed.PlaceNeeded]], saying why `wanted` would not do). Elsewhere, the
+/// place with the most room where none of `kin` is at home (the first, on a tie), else nowhere.
+///
+/// Only partitions assigned to a node are seated in; a seat counts against the place's vacancies until it next
+/// reports. A character whose home waits for a node, and anyone while some place has never reported (whom it calls
+/// home is not known yet), is asked to come back in a moment, never taken for a newcomer.
+pub fn Directory.route(mut dir: Directory, who: Traveller, can_found: bool) -> ig.cluster.Routed {
+    match dir.choose(who, can_found) {
+        .Elsewhere(routed) => routed.clone(),
+        .Seat(i) => match dir.location(i) {
+            .Some(location) => {
+                dir.parts[i].routed += 1
+                .Seat(location)
+            },
+            .None => full("every place is full"),
+        },
+    }
+}
+
+priv enum Choice { Seat(u64), Elsewhere(ig.cluster.Routed) }
+
+priv fn full(reason: str) -> ig.cluster.Routed { .Refused { kind: .Full, reason: reason.clone() } }
+
+/// Whether anyone can be seated in it now: on its way to another region it is nowhere until it is there.
+pub fn Part.is_assigned(p: Part) -> bool { p.node is .Some(_) && p.moving is .None }
+
+pub fn Directory.choose(dir: Directory, who: Traveller, can_found: bool) -> Choice {
+    for i in dir.homes_of(who.identity, true) { if dir.parts[i].is_assigned() { return .Seat(i) } }
+    let lives = dir.homes_of(who.identity, false)
+    for i in lives { if dir.parts[i].is_assigned() { return .Seat(i) } }
+    // Its home waits for a node (the one hosting it was lost): it is no newcomer to seat elsewhere, which would
+    // give it a second home.
+    if lives.len() > 0 {
+        return .Elsewhere(full("`${dir.parts[lives[0]].name}` is waking up: try again in a moment"))
+    }
+    // Until every place has reported once (the control plane just started), whom each calls home is not known:
+    // nobody is taken for a newcomer meanwhile.
+    for part in dir.parts {
+        if part.is_place() && part.vacancies is .None {
+            return .Elsewhere(full("the world is waking up: try again in a moment"))
+        }
+    }
+    // Where any of the account's other characters lives, this one is not taken in.
+    let kin_homes: Vec<u64> = []
+    for kin in who.kin {
+        let .Some(ranks) = dir.homes.get_view(kin) else { continue }
+        for i in 0..ranks.len() { kin_homes.push(ranks[i]) }
+    }
+    let wanted: Option<u64> = match who.wanted { .Some(name) => dir.part(name), .None => .None }
+    if wanted is .Some(i) && !dir.parts[i].is_place() { wanted = .None }
+    if wanted is .Some(i) && dir.parts[i].is_open(kin_homes) { return .Seat(i) }
+    if can_found {
+        if who.founds { return .Elsewhere(.Found) }
+        if who.is_settled { return match dir.busiest(kin_homes) { .Some(i) => .Seat(i), .None => .Elsewhere(.Found) } }
+        let why = match who.wanted {
+            .None => "",
+            .Some(name) => match wanted {
+                .None => "there is no place called `$name`",
+                .Some(i) => if kin_homes.contains(dir.parts[i].rank) {
+                    "another of your characters lives in `$name`: each lives in a place of its own"
+                } else {
+                    "`$name` has no room now"
+                },
+            },
+        }
+        return .Elsewhere(.PlaceNeeded(why))
+    }
+    let best: Option<u64> = .None
+    let most: u32 = 0
+    for i in 0..dir.parts.len() {
+        if !dir.parts[i].is_open(kin_homes) { continue }
+        let room = dir.parts[i].room() ?? 0
+        if room > most {
+            best = .Some(i)
+            most = room
+        }
+    }
+    match best { .Some(i) => .Seat(i), .None => .Elsewhere(full("every place is full")) }
+}
+
+/// Whether it takes a newcomer whose kin live where `kin_homes` say.
+pub fn Part.is_open(p: Part, kin_homes: [u64]) -> bool {
+    if !p.is_place() || !p.is_assigned() || p.room() is .None { return false }
+    for rank in kin_homes { if rank == p.rank { return false } }
+    true
+}
+
+/// The busiest place that takes a newcomer: the one with the most players in it, up to [[BUSY]] (beyond that, a
+/// place is as lively as any for a newcomer to be greeted in), then the most room, then the first in hosting order.
+/// A newcomer seated by the control plane goes there, so there is someone about to meet them, and the liveliest
+/// places fill in turn rather than one alone.
+pub fn Directory.busiest(dir: Directory, kin_homes: [u64]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: (u32, u32) = (0, 0)
+    for i in 0..dir.parts.len() {
+        if !dir.parts[i].is_open(kin_homes) { continue }
+        let score = (std.num.min(dir.parts[i].present, BUSY), dir.parts[i].room() ?? 0)
+        if best is .None || score > most {
+            best = .Some(i)
+            most = score
+        }
+    }
+    best
+}
+
+/// The node a partition goes to: one in region `within` (any region if none) that is not leaving, `prefer` if it is
+/// one of those with room, else the least busy of them (with room first, then by how full it is, then by how many
+/// partitions it is given).
+pub fn Directory.pick(dir: Directory, within: Option<u16>, prefer: Option<ig.cluster.NodeId>)
+    -> Option<ig.cluster.NodeId> {
+    let preferred: Option<u64> = match prefer { .Some(id) => dir.node(id), .None => .None }
+    if preferred is .Some(i) && dir.nodes[i].has_room() && dir.nodes[i].is_in(within) {
+        if !dir.nodes[i].is_leaving || ig.math.fault("control.leaving_node_preferred") { return prefer }
+    }
+    let given = Vec.filled<u64>(dir.nodes.len(), 0)
+    for part in dir.parts { if part.node is .Some(id) && dir.node(id) is .Some(i) { given[i] += 1 } }
+    let best: Option<ig.cluster.NodeId> = .None
+    let least: (bool, u64, u64) = (true, 0, 0)
+    for i in 0..dir.nodes.len() {
+        let node = dir.nodes[i]
+        if node.is_leaving || !node.is_in(within) { continue }
+        let fullness = node.load.players.to_u64() * 1_000_000 / std.num.max(node.info.capacity, 1).to_u64()
+        let score = (!node.has_room(), fullness, given[i])
+        if best is .None || score < least {
+            best = .Some(node.id)
+            least = score
+        }
+    }
+    best
+}
+
+pub fn Node.is_in(node: Node, within: Option<u16>) -> bool {
+    match within { .Some(one) => node.r#region == one, .None => true }
+}
+
+// ---- what is told of it ----
+
+/// Every episode the nodes show, each node's in the order it gave them (live first).
+pub fn Directory.episodes(dir: Directory) -> Vec<ig.cluster.FleetEpisode> {
+    let all: Vec<ig.cluster.FleetEpisode> = []
+    for node in dir.nodes {
+        for episode in node.showing {
+            all.push(ig.cluster.FleetEpisode { node: node.id, peer: node.info.peer, episode: episode.clone() })
+        }
+    }
+    all
+}
+
+/// What anyone may know: each place's name, whether a newcomer would be taken in and how many more, and the game's
+/// own listing (`places`, in hosting order); and whether a place may be founded now, how many have been and at most
+/// how many may be (`founding`).
+pub fn Directory.listed(dir: Directory, can_found: bool, max_founded: u64) -> str {
+    let places: Vec<std.json.Value> = []
+    for part in dir.parts {
+        if !part.is_place() { continue }
+        let (is_open, vacancies): (bool, std.json.Value) = match part.vacancies {
+            .Some(.Some(n)) => if n == std.u32.MAX { (true, .Null) } else { (n > 0, json_number(n.to_u64())) },
+            _ => (false, json_number(0)),
+        }
+        places.push(ig.kernel.json_object([
+            ("listing", part.listing.clone()), ("name", ig.kernel.json_str(part.name)),
+            ("open", .Bool { value: is_open }),
+            ("vacancies", vacancies),
+        ]))
+    }
+    let is_open = can_found && dir.founded() + dir.founding() < max_founded
+    let founding = ig.kernel.json_object([
+        ("founded", json_number(dir.founded())), ("max", json_number(max_founded)), ("open", .Bool { value: is_open }),
+    ])
+    // Its keys are in order, as every text the control plane answers has them.
+    ig.kernel.json_object([("founding", founding), ("places", ig.kernel.json_list(places))]).encode()
+}
+
+priv fn json_number(n: u64) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+/// A number that may be none.
+priv fn json_number_or(n: Option<u64>) -> std.json.Value { match n { .Some(n) => json_number(n), .None => .Null } }
+
+/// Places founded for good.
+pub fn Directory.founded(dir: Directory) -> u64 {
+    let count: u64 = 0
+    for part in dir.parts { if part.kind == Kind.Founded && part.founding is .None { count += 1 } }
+    count
+}
+
+/// Places being founded.
+pub fn Directory.founding(dir: Directory) -> u64 {
+    let count: u64 = 0
+    for part in dir.parts { if part.founding is .Some(_) { count += 1 } }
+    count
+}
+
+/// Every node and partition, for operators.
+pub fn Directory.fleet(dir: Directory, now: u64) -> str {
+    ig.kernel.json_object([
+        ("nodes", ig.kernel.json_list([node.told(now) for node in dir.nodes])),
+        ("partitions", ig.kernel.json_list([part.told(now) for part in dir.parts])),
+        ("regions", ig.kernel.json_list([region_told(one) for one in dir.regions])),
+    ]).encode()
+}
+
+priv fn region_told(one: ig.cluster.Region) -> std.json.Value {
+    ig.kernel.json_object([
+        ("id", json_number(one.id.to_u64())), ("latitude", json_whole(one.latitude)),
+        ("longitude", json_whole(one.longitude)), ("name", ig.kernel.json_str(one.name)),
+    ])
+}
+
+priv fn json_whole(n: i16) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+/// Milliseconds from `since` to `now`.
+priv fn passed_ms(since: u64, now: u64) -> std.json.Value { json_number((now - std.num.min(since, now)) / 1_000_000) }
+
+pub fn Node.told(node: Node, now: u64) -> std.json.Value {
+    ig.kernel.json_object([
+        ("attached", .Bool { value: node.is_attached }),
+        ("capacity", json_number(node.info.capacity.to_u64())),
+        ("commit", match node.info.build.commit { .Some(commit) => ig.kernel.json_str(commit), .None => .Null }),
+        ("episodes", json_number(node.showing.len())),
+        ("id", json_number(node.id.raw)),
+        ("leaving", .Bool { value: node.is_leaving }),
+        ("partitions", json_number(node.load.partitions.to_u64())),
+        ("peer", ig.kernel.json_str("${node.info.peer}")),
+        ("players", json_number(node.load.players.to_u64())),
+        ("region", json_number(node.r#region.to_u64())),
+        ("silent_ms", passed_ms(node.beat, now)),
+        ("tick_ms", json_real(node.load.tick_ms)),
+        ("url", ig.kernel.json_str(node.info.url)),
+    ])
+}
+
+/// A measurement: nothing where it is no number.
+priv fn json_real(x: f32) -> std.json.Value {
+    if std.f32.is_finite(x) { std.json.Value.from_f64(x.to_f64()) } else { .Null }
+}
+
+pub fn Part.told(p: Part, now: u64) -> std.json.Value {
+    let kind = match p.kind {
+        .Game => "game",
+        .Founded => if p.founding is .Some(_) { "founding" } else { "founded" },
+        .Instance { keep } => if keep { "kept instance" } else { "instance" },
+    }
+    let drift: std.json.Value = match p.drift {
+        .Some(drift) => ig.kernel.json_object([
+            ("for_ms", passed_ms(drift.since, now)), ("region", json_number(drift.r#region.to_u64())),
+        ]),
+        .None => .Null,
+    }
+    ig.kernel.json_object([
+        ("drift", drift),
+        ("epoch", json_number(p.epoch.raw)),
+        ("homes", json_number(p.homes.len())),
+        ("hosted", .Bool { value: p.is_hosted }),
+        ("kind", ig.kernel.json_str(kind)),
+        ("level", ig.kernel.json_str(p.level)),
+        ("moving", json_number_or(match p.moving { .Some(to) => .Some(to.to_u64()), .None => .None })),
+        ("name", ig.kernel.json_str(p.name)),
+        ("node", json_number_or(match p.node { .Some(id) => .Some(id.raw), .None => .None })),
+        ("present", json_number(p.present.to_u64())),
+        ("region", json_number(p.r#region.to_u64())),
+        ("seed", json_number(p.seed)),
+        ("vacancies", json_number_or(match p.vacancies { .Some(.Some(n)) => .Some(n.to_u64()), _ => .None })),
+    ])
+}

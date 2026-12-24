@@ -1,0 +1,579 @@
+/// Posed models: characters and creatures, each drawn with a uniform of its own (its bones, its materials, how much
+/// of it to draw), its skin, hair cards, strands and cloth from the buffers of the model it is an instance of.
+///
+/// A frame's instances are told against the camera and each cascade first: one seen by neither needs no bones, no
+/// materials and no cloth uploaded. What is left gets a slot each, in the frame's order.
+namespace ig.render
+
+/// The least share of a groom's strands drawn where its far level does not say.
+pub const LEAST_STRANDS: f32 = 0.04
+/// `Settings.strands` below this: strands cast no shadow.
+pub const STRAND_SHADOW_SHARE: f32 = 0.5
+/// The most a tint brightens a texture baked darker than it.
+pub const MAX_RECOLOR: f32 = 64.0
+
+/// A model on the GPU.
+pub struct GpuModel {
+    live: bool = false
+    vertices: ig.gpu.Buffer = NO_BUFFER
+    vertex_count: u32 = 0
+    indices: ig.gpu.Buffer = NO_BUFFER
+    hair_start: u32 = 0
+    /// The far level's indices, from where the hair's end.
+    far: Span = Span { start: 0, end: 0 }
+    far_error: f32 = std.f32.INFINITY
+    least_strands: f32 = LEAST_STRANDS
+    cloth: ig.gpu.Buffer = NO_BUFFER
+    cloth_indices: u32 = 0
+    cloth_first: u32 = 0
+    cloth_vertices: u32 = 0
+    strands: ig.gpu.Buffer = NO_BUFFER
+    strand_material: u32 = 0
+    strand_lod: Vec<u32> = []
+    strand_points: u32 = 0
+    strand_detail: f32 = 0.0
+    /// Its own decal atlas.
+    atlas: Option<Tex> = .None
+    /// One or none.
+    priv surface: Vec<ModelSurface> = []
+    /// Its atlas and maps, or their stand-ins, as its pipelines' group 2.
+    maps: Option<ig.gpu.BindGroup> = .None
+    /// Its vertices as the skinning pass reads them, at `High`.
+    skin: Option<ig.gpu.BindGroup> = .None
+    materials: [ig.math.Vec4; 96] = [ig.math.Vec4 {}; 96]
+    decals: [ig.math.Vec4; 8] = [ig.math.Vec4 {}; 8]
+    sphere: ig.math.Vec4 = ig.math.Vec4 {}
+    /// What it is made again from on a new device, one or none.
+    source: Vec<ModelSource> = []
+}
+
+/// An instance drawn this frame.
+@derive(Copy, Eq, Show)
+pub struct DrawnModel {
+    model: u32
+    /// Which of the frame's instances, and which of its model's among them.
+    index: u32
+    nth: u32
+    /// Its sphere in the world.
+    sphere: ig.math.Vec4
+    /// The camera sees it.
+    seen: bool
+    /// Its cloth is drawn as a simulation posed it.
+    posed: bool = false
+    /// Its far level stands in for its surface; how far that strays as drawn, metres (infinitely: it has none).
+    far: bool = false
+    far_error: f32 = std.f32.INFINITY
+    /// The share of its strands drawn in view, and into shadows.
+    strands: f32 = 0.0
+    strand_shadow: f32 = 0.0
+    /// Where its skinned vertices are.
+    place: SkinPlace = SkinPlace {}
+}
+
+/// What models are seen through.
+@derive(Copy)
+pub struct ModelSight {
+    eye: ig.math.Vec3
+    /// The nearest it sees, metres; half its vertical field's tangent.
+    near: f32
+    tan_half_fov: f32
+    /// The picture's height in pixels, and what it is resolved to (finer under a temporal upscale).
+    height: f32
+    resolved: f32
+    /// `Frame.time`.
+    time: f32
+    /// How many of the views after the camera's are the sun's cascades.
+    cascades: u64
+    /// Each instance's tag is wanted.
+    tagging: bool = false
+    /// The skinned vertices are kept for the next frame's motion.
+    motion: bool = false
+}
+
+/// The posed cloth a slot holds, and which it is.
+priv struct ClothSlot { buffer: InstanceBuffer, stamp: u64 = 0 }
+
+pub struct Models {
+    models: Vec<GpuModel> = []
+    skinning: Skinning = Skinning {}
+    /// The draw uniforms, a slot a drawn instance, with their group where models are skinned as they are drawn.
+    priv draws: UniformBuffer
+    priv draws_group: Option<ig.gpu.BindGroup> = .None
+    priv cloth: Vec<ClothSlot> = []
+    /// Per model, how many of its instances the frame has listed so far.
+    priv counts: Vec<u32> = []
+    /// What the frame draws, by slot; the slots the camera sees, and those of them with a tag; per cascade, the slots
+    /// it draws, a model's together.
+    drawn: Vec<DrawnModel> = []
+    main: Vec<u32> = []
+    tagged: Vec<u32> = []
+    casting: Vec<Vec<u32>> = []
+    priv rebind: Vec<u32> = []
+}
+
+pub fn Models.new(mut core: Core) -> Models { Models { draws: draw_uniforms(mut core, 16) } }
+
+priv fn draw_uniforms(mut core: Core, slots: u64) -> UniformBuffer {
+    UniformBuffer.new(mut core, "model draws", slots * DRAW_STRIDE)
+}
+
+/// Where model `id` is, if it is there.
+@inline
+pub fn Models.at(m: Models, id: ModelId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < m.models.len() && m.models[i].live { .Some(i) } else { .None }
+}
+
+// Uploading ------------------------------------------------------------------------------------------
+
+/// Puts a baked model on the GPU. The renderer keeps what it is made of (not its skeleton) and puts it on a new device
+/// itself.
+/// Its maps wait in the command stream like everything asked of the GPU: a program that uploads several large models
+/// before its first frame sends each on its way (`core.gpu.flush()`), or holds all of them at once.
+pub fn Models.upload(mut m: Models, mut core: Core, baked: ig.model.Baked) -> ModelId {
+    let prepared = Prepared.of(baked)
+    let source = ModelSource.of(baked, prepared.strands)
+    prepared.strands = .None
+    source.maps = prepared
+    source.atlas = baked.atlas.clone()
+    let model = make_model(mut core, source, source.atlas, source.maps)
+    model.source.push(move source)
+    m.add(move model)
+}
+
+/// As `upload`, with its surface maps decoded and its strands made already (`baked`'s own textures and groom are not
+/// used for them). Nothing of it is kept: with a lost device it is lost, for its caller to upload again.
+pub fn Models.upload_prepared(mut m: Models, mut core: Core, baked: ig.model.Baked, prepared: Prepared) -> ModelId {
+    let source = ModelSource.of(baked, prepared.strands)
+    m.add(make_model(mut core, source, baked.atlas, prepared))
+}
+
+priv fn Models.add(mut m: Models, move model: GpuModel) -> ModelId {
+    m.models.push(move model)
+    ModelId { index: m.models.len().to_u32() - 1 }
+}
+
+priv fn make_model(mut core: Core, source: ModelSource, atlas: ig.model.Atlas, maps: Prepared) -> GpuModel {
+    let high = core.is_high()
+    let count = (source.vertices.len() / MODEL_VERTEX).to_u32()
+    // (At `High` the skinning pass reads them too.)
+    let also = if high { ig.gpu.BufferUsage.STORAGE } else { 0 }
+    let model = GpuModel {
+        live: true, vertices: core.buffer_of(source.name, ig.gpu.BufferUsage.VERTEX | also, source.vertices)
+        vertex_count: count, indices: core.buffer_of(source.name, ig.gpu.BufferUsage.INDEX, source.indices)
+        hair_start: source.hair_start, far: .{ start: source.far_start, end: source.indices.len().to_u32() }
+        far_error: source.far_error, least_strands: source.least_strands, cloth_indices: source.cloth.len().to_u32()
+        cloth_first: source.cloth_first, cloth_vertices: source.cloth_vertices
+        strand_material: source.strands.material, strand_lod: source.strands.lod.clone()
+        strand_points: source.strands.count, strand_detail: source.strands.detail, materials: source.materials
+        decals: source.decals, sphere: source.sphere
+    }
+    if !source.cloth.is_empty() { model.cloth = core.buffer_of("cloth", ig.gpu.BufferUsage.INDEX, source.cloth) }
+    if source.strands.count > 0 {
+        model.strands = core.buffer_of("strands", ig.gpu.BufferUsage.VERTEX, source.strands.points)
+    }
+    if high { model.skin = .Some(core.group("skinned model", .SkinnedModel, [buffer_at(0, model.vertices)])) }
+    // (Most models have no decals and share one transparent stand-in.)
+    if atlas != ig.model.Atlas.empty() {
+        let size = Size { width: atlas.width, height: atlas.height }
+        model.atlas = .Some(core.upload_texture("decal atlas", size, .Rgba8UnormSrgb, atlas.levels))
+    }
+    if core.upload_maps(maps) is .Some(textures) { model.surface.push(ModelSurface.new(mut core, textures)) }
+    model.bind_maps(mut core)
+    model
+}
+
+/// Makes its group of maps anew.
+pub fn GpuModel.bind_maps(mut m: GpuModel, mut core: Core) {
+    if m.maps is .Some(old) { core.gpu.release(old) }
+    let atlas = if m.atlas is .Some(own) { own.view } else { core.no_decals }
+    let maps = if m.surface.is_empty() { [core.white, core.flat_normal, core.white] } else { m.surface[0].views }
+    m.maps = .Some(core.group("model textures", .ModelMaps, [
+        view_at(0, atlas), sampler_of(1, core.samplers.atlas), view_at(2, maps[0]), view_at(3, maps[1])
+        view_at(4, maps[2]), sampler_of(5, core.samplers.surface)
+    ]))
+}
+
+/// Frees a model: drawing it draws nothing from now on.
+pub fn Models.release(mut m: Models, mut core: Core, id: ModelId) {
+    let i = m.at(id) ?? return
+    for buffer in [m.models[i].vertices, m.models[i].indices, m.models[i].cloth, m.models[i].strands] {
+        core.gpu.destroy_buffer(buffer)
+    }
+    if m.models[i].maps is .Some(group) { core.gpu.release(group) }
+    if m.models[i].skin is .Some(group) { core.gpu.release(group) }
+    if m.models[i].atlas is .Some(atlas) {
+        core.gpu.release(atlas.view)
+        core.gpu.destroy_texture(atlas.texture)
+    }
+    for surface in m.models[i].surface { surface.destroy(mut core) }
+    m.models[i] = GpuModel {}
+}
+
+/// Takes over the models of `lost`, whose device is gone: each it kept the source of is made again under its own id.
+pub fn Models.take_over(mut m: Models, mut core: Core, move lost: Models)
+    needs { ig.gpu.Driver } requires m.models.is_empty() {
+    for old in mut lost.models {
+        let .Some(source) = old.source.try_pop() else {
+            m.models.push(.{})
+            continue
+        }
+        let model = make_model(mut core, source, source.atlas, source.maps)
+        model.source.push(move source)
+        m.models.push(move model)
+        core.gpu.flush_past(MERGE_CHUNK)
+    }
+}
+
+/// The bytes kept to make models again.
+pub fn Models.kept_bytes(m: Models) -> u64 {
+    let bytes: u64 = 0
+    for model in m.models { for source in model.source { bytes += source.bytes() } }
+    bytes
+}
+
+// A frame --------------------------------------------------------------------------------------------
+
+/// The share of a groom's strands worth drawing at `distance` metres: all once its `detail` size (a head for hair)
+/// fills a third of a 1080-line screen, about a tenth for a figure across a field, never under `least`.
+pub fn strand_share(distance: f32, tan_half_fov: f32, height: f32, detail: f32, least: f32) -> f32 {
+    let size = detail / (distance.max(0.05) * 2.0 * tan_half_fov.max(1e-3)) * height
+    (size / 340.0).clamp(least, 1.0)
+}
+
+/// Points to draw for `share` of a model's strands.
+pub fn GpuModel.points_for(m: GpuModel, share: f32) -> u32 {
+    let steps = std.num.max(m.strand_lod.len().saturating_sub(1), 1)
+    let k = (share.clamp(0.0, 1.0) * steps.to_f32()).ceil().to_u64()
+    std.num.min(if k < m.strand_lod.len() { m.strand_lod[k] } else { m.strand_points }, m.strand_points)
+}
+
+/// Whether a far level that strays `error` metres stands in for its surface at `distance`: it is under half a pixel
+/// there.
+pub fn stands_in(error: f32, distance: f32, tan_half_fov: f32, height: f32) -> bool {
+    error * height <= 0.5 * distance * 2.0 * tan_half_fov
+}
+
+/// Works out which of the frame's `instances` are drawn (`views`: the camera's, then the cascades', then others) and
+/// uploads what they are drawn with. `tags`: each instance's (`Frame.tags`).
+pub fn Models.prepare(
+    mut m: Models, mut core: Core, instances: [ModelInstance], tags: [u32], views: [MeshView], sight: ModelSight,
+) requires views.len() > sight.cascades {
+    m.cull(instances, tags, views, sight)
+    for k in 0..m.rebind.len() {
+        let model = m.rebind[k].to_u64()
+        if m.models[model].surface[0].whole() == m.models[model].surface[0].base { continue }
+        m.models[model].surface[0].rebase(mut core)
+        m.models[model].bind_maps(mut core)
+    }
+    m.send_draws(mut core, instances, tags, sight)
+}
+
+/// Fills `drawn` and the lists of slots.
+priv fn Models.cull(mut m: Models, instances: [ModelInstance], tags: [u32], views: [MeshView], sight: ModelSight) {
+    m.drawn.clear()
+    m.main.clear()
+    m.tagged.clear()
+    m.rebind.clear()
+    m.counts.clear()
+    m.counts.reserve(m.models.len())
+    for _ in 0..m.models.len() { m.counts.push(0) }
+    while m.casting.len() < sight.cascades { m.casting.push([]) }
+    for list in mut m.casting { list.clear() }
+    for index in 0..instances.len() {
+        let i = m.at(instances[index].model) ?? continue
+        let nth = m.counts[i]
+        m.counts[i] = nth + 1
+        let own = m.models[i].sphere
+        let sphere = transform_sphere(instances[index].transform, xyz(own), own.w)
+        let seen = views[0].frustum.sees(xyz(sphere), sphere.w)
+        if !m.models[i].surface.is_empty() {
+            // How large a metre of it is on screen, for whoever decides which of its maps' levels the GPU holds: one
+            // out of view at half that, so it is ready when the camera turns but gives way to what is in view.
+            let distance = xyz(sphere).sub(sight.eye).length().max(sight.near)
+            let pixels = sight.resolved / (2.0 * sight.tan_half_fov * distance) * sphere.w / own.w
+            if m.models[i].surface[0].drawn(sight.time, if seen { pixels } else { pixels * 0.5 }) {
+                m.rebind.push(i.to_u32())
+            }
+        }
+        let slot = m.drawn.len().to_u32()
+        let casts = false
+        for c in 0..sight.cascades {
+            if views[1 + c].sees_carrying(sphere, 0.0) {
+                m.casting[c].push(slot)
+                casts = true
+            }
+        }
+        if !seen && !casts { continue }
+        m.drawn.push(.{ model: i.to_u32(), index: index.to_u32(), nth, sphere, seen })
+        if !seen { continue }
+        m.main.push(slot)
+        if sight.tagging && index < tags.len() && tags[index] != 0 { m.tagged.push(slot) }
+    }
+    // A cascade's models one model after another: their draws share its buffers and textures, and a depth-only
+    // picture is the same in any order.
+    let drawn: [DrawnModel] = m.drawn
+    for list in mut m.casting {
+        list.sort_unstable_by { a, b =>
+            let left = drawn[a.to_u64()].model
+            let right = drawn[b.to_u64()].model
+            if left == right { a.cmp(b) } else { left.cmp(right) }
+        }
+    }
+}
+
+/// Whether the pipelines drawn with read vertices skinned beforehand.
+pub fn Models.skins(m: Models, core: Core) -> bool { core.is_high() && core.pipelines.want().skin }
+
+/// The drawn instances' uniforms and posed cloth.
+priv fn Models.send_draws(mut m: Models, mut core: Core, instances: [ModelInstance], tags: [u32], sight: ModelSight) {
+    // (Last frame's skinning is not run again: its models may be released since.)
+    m.skinning.begin()
+    let count = m.drawn.len()
+    if count == 0 { return }
+    if count * DRAW_STRIDE > m.draws.bytes.len() {
+        let slots = m.draws.bytes.len() / DRAW_STRIDE
+        while slots < count { slots *= 2 }
+        core.gpu.destroy_buffer(m.draws.buffer)
+        if m.draws_group is .Some(group) { core.gpu.release(group) }
+        m.draws_group = .None
+        m.draws = draw_uniforms(mut core, slots)
+    }
+    let skins = m.skins(core)
+    let size = count * DRAW_STRIDE
+    for slot in 0..count {
+        let d = m.drawn[slot]
+        let i = d.model.to_u64()
+        let instance = instances[d.index.to_u64()]
+        if skins { d.place = m.skinning.place(core, slot.to_u32(), d.model, m.models[i].vertex_count) }
+        d.posed = m.models[i].cloth_indices > 0 && instance.cloth.len() == m.models[i].cloth_vertices.to_u64()
+        if d.posed { m.hold_cloth(mut core, slot, d.model, instance) }
+        let distance = placed_point(instance.transform, m.models[i].sphere).sub(sight.eye).length()
+        let across = instance.transform.x
+        if m.models[i].far_error.is_finite() {
+            d.far_error = m.models[i].far_error * xyz(across).dot(xyz(across)).sqrt()
+            d.far = d.far_error.is_finite() && stands_in(d.far_error, distance, sight.tan_half_fov, sight.height)
+        }
+        if m.models[i].strand_points > 0 {
+            let least = m.models[i].least_strands
+            let detail = m.models[i].strand_detail
+            // As many as the settings draw; into the shadows only above their share for it.
+            let most = core.settings.strands
+            d.strands = strand_share(distance, sight.tan_half_fov, sight.height, detail, least) * most
+            d.strand_shadow = if most < STRAND_SHADOW_SHARE { 0.0 } else { (d.strands * 0.4).max(least) }
+        }
+        m.drawn[slot] = d
+        let tag: u32 = if sight.tagging && d.index.to_u64() < tags.len() { tags[d.index.to_u64()] } else { 0 }
+        let uniform = m.models[i].draw_uniform(instance, d, tag)
+        let to = m.draws.stage(size)
+        let _ = ig.gpu.Packed.put(uniform, mut to, slot * DRAW_STRIDE)
+    }
+    m.draws.send(mut core, 0, size)
+    if skins { m.skinning.prepare(mut core, m.draws.buffer, sight.motion) }
+}
+
+@inline
+priv fn placed_point(m: ig.math.Mat4, sphere: ig.math.Vec4) -> ig.math.Vec3 {
+    ig.math.Vec3 {
+        x: m.x.x * sphere.x + m.y.x * sphere.y + m.z.x * sphere.z + m.w.x
+        y: m.x.y * sphere.x + m.y.y * sphere.y + m.z.y * sphere.z + m.w.y
+        z: m.x.z * sphere.x + m.y.z * sphere.y + m.z.z * sphere.z + m.w.z
+    }
+}
+
+/// What instance `i`, drawn as `d`, is drawn with.
+priv fn GpuModel.draw_uniform(m: GpuModel, i: ModelInstance, d: DrawnModel, tag: u32) -> DrawUniform {
+    let u = DrawUniform {
+        model: i.transform, materials: m.materials, decals: m.decals
+        params: vec4(
+            if m.surface.is_empty() { 0.0 } else { 1.0 + m.surface[0].finest_bound() }, if d.posed { 1.0 } else { 0.0 }
+            dissolve_uniform(i.dissolve), d.place.first.to_f32(),
+        )
+        recolor: [ig.math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }; 24], flash: flash_uniform(i.flash)
+        tag: [tag, 0, 0, 0]
+    }
+    if m.strand_points > 0 { u.strands = vec4(m.strand_material.to_f32(), d.strands, d.strand_shadow, 0.0) }
+    for b in 0..std.num.min(i.bones.len(), MAX_BONES) { u.bones[b] = Bone.of(i.bones[b]) }
+    for tint in i.tints {
+        let k = tint.material.to_u64()
+        if k >= MAX_MATERIALS { continue }
+        let own = u.materials[k * MATERIAL_ROWS]
+        // A texture or a groom was baked to average the material's colour: scaled to average the tint's.
+        u.recolor[k] = vec4(
+            recolored(tint.color.x, own.x), recolored(tint.color.y, own.y), recolored(tint.color.z, own.z), 1.0,
+        )
+        u.materials[k * MATERIAL_ROWS] = extended(tint.color, own.w)
+        u.materials[k * MATERIAL_ROWS + 1] = extended(tint.color.scale(0.22), u.materials[k * MATERIAL_ROWS + 1].w)
+    }
+    u
+}
+
+@inline
+priv fn recolored(to: f32, from: f32) -> f32 { (to / from.max(1e-4)).min(MAX_RECOLOR) }
+
+/// Slot `slot`'s cloth as `i` has it posed, written unless the slot holds the same already (simulated less often than
+/// it is drawn, or held still).
+priv fn Models.hold_cloth(mut m: Models, mut core: Core, slot: u64, model: u32, i: ModelInstance) {
+    while m.cloth.len() <= slot {
+        m.cloth.push(.{ buffer: InstanceBuffer.new<ig.math.Vec4>(mut core, "cloth vertices") })
+    }
+    let size = i.cloth.len() * MODEL_VERTEX
+    let grown = m.cloth[slot].buffer.reserve(mut core, size)
+    let stamp = if i.cloth_stamp == 0 { 0 } else { cloth_key(model, i) }
+    if !grown && stamp != 0 && m.cloth[slot].stamp == stamp { return }
+    let to = core.write_in_place(m.cloth[slot].buffer.buffer, 0, size)
+    put_model_vertices(i.cloth, mut to)
+    m.cloth[slot].stamp = stamp
+}
+
+/// What tells posed cloth from any other's. (A slot is another instance's when one before it goes out of view, and
+/// two callers may stamp theirs alike: so a few of its vertices too.)
+priv fn cloth_key(model: u32, i: ModelInstance) -> u64 {
+    let key = ig.math.Fnv64 {}
+    key.write_u32(model)
+    key.write_u64(i.cloth_stamp)
+    let n = i.cloth.len()
+    for at in [0u64, n / 3, n * 2 / 3, n - 1] {
+        let p = i.cloth[at].position
+        for x in [p.x, p.y, p.z] { key.write_f32(x) }
+    }
+    key.hash
+}
+
+// Drawing --------------------------------------------------------------------------------------------
+
+/// The model pipelines' group 1 for `d`: the draw uniforms, with the skinned vertices where models are skinned
+/// beforehand.
+priv fn Models.draws_with(mut m: Models, mut core: Core, d: DrawnModel) -> Option<ig.gpu.BindGroup> {
+    if m.skins(core) { return m.skinning.reads(d.place) }
+    if m.draws_group is .None {
+        let block = m.draws.buffer.range(0, ig.gpu.Packed.size<DrawUniform>())
+        m.draws_group = .Some(core.group("model draws", .Draw, [ig.gpu.BindEntry { binding: 0, resource: block }]))
+    }
+    m.draws_group
+}
+
+/// Draws the models in `slots` with `pipe`: their skin and cloth, or their hair cards. In a shadow map, one of whose
+/// texels is `texel` metres there, a figure is drawn as its far level wherever that strays less: what the map
+/// resolves of it is its silhouette at that size.
+pub fn Models.draw(
+    mut m: Models, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, pipe: Pipe,
+    slots: [u32], hair: bool, texel: Option<f32> = .None,
+) {
+    if slots.is_empty() { return }
+    let pipeline = core.pipe(pipe) ?? return
+    let skins = m.skins(core)
+    bound.pipeline(mut pass, pipeline)
+    for slot in slots {
+        let d = m.drawn[slot.to_u64()]
+        let i = d.model.to_u64()
+        let maps = m.models[i].maps ?? continue
+        let group = m.draws_with(mut core, d) ?? continue
+        bound.group(mut pass, 1, group, .Some(slot * DRAW_STRIDE.to_u32()))
+        bound.group(mut pass, 2, maps)
+        let far = d.far || if texel is .Some(t) { d.far_error <= t } else { false }
+        let range = if hair {
+            Span { start: m.models[i].hair_start, end: m.models[i].far.start }
+        } else if far {
+            m.models[i].far
+        } else {
+            Span { start: 0, end: m.models[i].hair_start }
+        }
+        if range.len() > 0 {
+            bound.vertices(mut pass, 0, m.models[i].vertices)
+            bound.indices(mut pass, m.models[i].indices, .Uint32)
+            profiler.draw((range.len() / 3).to_u64(), 1)
+            pass.draw_indexed(range.len(), 1, range.start)
+        }
+        if hair || m.models[i].cloth_indices == 0 { continue }
+        // Cloth: posed by its simulation, or skinned from the model's own vertices; those skinned beforehand are
+        // drawn with the first as the base vertex, so their indices are the model's.
+        let base: i32 = 0
+        let first = m.models[i].cloth_first
+        if d.posed {
+            bound.vertices(mut pass, 0, m.cloth[slot.to_u64()].buffer.buffer)
+        } else if skins {
+            bound.vertices(mut pass, 0, m.models[i].vertices)
+            base = first.to_i32()
+        } else {
+            bound.vertices(mut pass, 0, m.models[i].vertices, first.to_u64() * MODEL_VERTEX)
+        }
+        bound.indices(mut pass, m.models[i].cloth, .Uint32)
+        profiler.draw((m.models[i].cloth_indices / 3).to_u64(), 1)
+        pass.draw_indexed(m.models[i].cloth_indices, 1, 0, base)
+    }
+}
+
+/// Draws the strands of the models in `slots` with `pipe`: the share of them their distance asks for, for a shadow map
+/// or in view.
+pub fn Models.draw_strands(
+    mut m: Models, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, pipe: Pipe,
+    slots: [u32], shadow: bool,
+) {
+    if !slots.any({ slot => m.models[m.drawn[slot.to_u64()].model.to_u64()].strand_points > 0 }) { return }
+    let pipeline = core.pipe(pipe) ?? return
+    for slot in slots {
+        let d = m.drawn[slot.to_u64()]
+        let i = d.model.to_u64()
+        let points = m.models[i].points_for(if shadow { d.strand_shadow } else { d.strands })
+        if m.models[i].strand_points == 0 || points < 2 { continue }
+        let maps = m.models[i].maps ?? continue
+        let group = m.draws_with(mut core, d) ?? continue
+        bound.pipeline(mut pass, pipeline)
+        bound.group(mut pass, 1, group, .Some(slot * DRAW_STRIDE.to_u32()))
+        bound.group(mut pass, 2, maps)
+        // A segment's two ends: the points twice, one apart.
+        bound.vertices(mut pass, 0, m.models[i].strands)
+        bound.vertices(mut pass, 1, m.models[i].strands, STRAND_POINT)
+        profiler.draw((points - 1).to_u64() * 2, (points - 1).to_u64())
+        pass.draw(6, points - 1)
+    }
+}
+
+/// The models in the scene pass: skin and cloth, hair cards, strands, outlines.
+pub fn Models.draw_scene(
+    mut m: Models, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    outlines: bool,
+) {
+    let slots = std.mem.take(mut m.main)
+    m.draw(mut core, mut pass, mut bound, mut profiler, .ModelMain, slots, false)
+    m.draw(mut core, mut pass, mut bound, mut profiler, .HairMain, slots, true)
+    m.draw_strands(mut core, mut pass, mut bound, mut profiler, .StrandMain, slots, false)
+    if outlines { m.draw(mut core, mut pass, mut bound, mut profiler, .Outline, slots, false) }
+    m.main = slots
+}
+
+/// The models in the prepass.
+pub fn Models.draw_prepass(
+    mut m: Models, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+) {
+    let slots = std.mem.take(mut m.main)
+    m.draw(mut core, mut pass, mut bound, mut profiler, .ModelPre, slots, false)
+    m.draw(mut core, mut pass, mut bound, mut profiler, .HairPre, slots, true)
+    m.draw_strands(mut core, mut pass, mut bound, mut profiler, .StrandPre, slots, false)
+    m.main = slots
+}
+
+/// The models cascade `c` draws, a texel of its map `texel` metres across.
+pub fn Models.draw_shadow(
+    mut m: Models, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, c: u64,
+    texel: f32,
+) {
+    if c >= m.casting.len() { return }
+    let slots = std.mem.take(mut m.casting[c])
+    m.draw(mut core, mut pass, mut bound, mut profiler, .ModelShadow, slots, false, .Some(texel))
+    m.draw(mut core, mut pass, mut bound, mut profiler, .HairShadow, slots, true, .Some(texel))
+    m.draw_strands(mut core, mut pass, mut bound, mut profiler, .StrandShadow, slots, true)
+    m.casting[c] = slots
+}
+
+pub fn Models.walk(m: Models, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for model in m.models {
+        for buffer in [model.vertices, model.indices, model.cloth, model.strands] { walk.buffer(gpu, .Models, buffer) }
+        if model.atlas is .Some(atlas) { walk.texture(gpu, .Models, atlas.texture) }
+        for surface in model.surface { for texture in surface.textures { walk.texture(gpu, .Models, texture) } }
+    }
+    walk.buffer(gpu, .Frame, m.draws.buffer)
+    for slot in m.cloth { walk.buffer(gpu, .Frame, slot.buffer.buffer) }
+    m.skinning.walk(mut walk, gpu)
+}

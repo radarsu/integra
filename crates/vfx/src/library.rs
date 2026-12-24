@@ -414,6 +414,14 @@ pub struct Emitter {
     pub sim: Option<Box<crate::sim::Sim>>,
 }
 
+impl Emitter {
+    /// How much of a particle is eaten away at `u` of its life: no more than the whole of it, which
+    /// is gone (past it the renderer's threshold turns round, and shows it again).
+    pub(crate) fn eaten(&self, u: f32) -> f32 {
+        self.erosion.at(u).clamp(0.0, 1.0)
+    }
+}
+
 /// A particle's trail (`TrailFile`).
 #[derive(Clone, Debug)]
 pub struct Trail {

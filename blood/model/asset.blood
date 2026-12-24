@@ -1,0 +1,1084 @@
+/// Baked models as compact binary assets: bake once, offline, and load in milliseconds where baking
+/// would take seconds (the browser). [[write_asset]] and [[read_asset]].
+///
+/// ```text
+/// "INTEGRAM"  magic (8 bytes)
+/// u32         format version (ASSET_VERSION)
+/// u64         content hash: FNV-1a 64 of everything after the header
+/// u64         source hash: of the recipe files and bake settings it was baked from
+/// sections    [tag: 4 bytes, length: u64, bytes] ...
+///   META      name, skeleton, slung gear (each slung bone's gear shapes and the body points that push
+///             it), materials, decal rects, bounds, report counts, the far level's index count, error
+///             and least share of strands
+///   VERT      vertices, quantised (positions 16-bit within their bounds, normals and tangents
+///             octahedral 16-bit, UVs 16-bit, centres of rotation 16-bit within the same bounds), as
+///             byte planes (every vertex's byte 0, then byte 1, ...), deflated
+///   INDX      indices: the mesh's, then its far level's (META says how many), as byte planes, deflated
+///   DCAL      decal atlas level 0 (PNG; mips are rebuilt on load)
+///   CLTH      cloth (if any): render ranges, particles (with their collider slots and thin-box sides),
+///             constraints, triangles, pieces, colliders (body capsules and gear: capsule, box or
+///             ellipsoid), render vertices; deflated
+///   GROM      strand hair (if any): a head's hair or a beast's coat: its scalp (if any), the locks
+///             (points 16-bit about its origin within its reach, frames octahedral, how far out in the
+///             hair each point is, the bones each moves with and how the lock meets what the head wears)
+///             and the cover maps of what the head wears and of the skull (a byte per cell each),
+///             deflated; strands are grown from it on load
+///   TEXS      surface textures: width, height; base colour RGB (JPEG) and alpha (PNG); normal (JPEG);
+///             ORM (PNG: it is smooth, and lossless keeps metalness edges exact)
+///   TBLK      or block-compressed surface textures ([[Blocks]]): format, width, height, levels; then
+///             base colour's, normal's and ORM's chains, each level's blocks; deflated
+/// ```
+///
+/// An asset has at most one of `TEXS` and `TBLK`: packing writes one asset per texture tier and format of
+/// a model, and a client fetches the one it can afford.
+///
+/// Quantisation keeps positions within 0.03 mm on a 2 m model and normals within a hundredth of a degree;
+/// JPEG at high quality keeps colour and normal maps visually lossless at a quarter of PNG's size.
+///
+/// All numbers little-endian. Unknown sections and a different version are refused. The content hash names
+/// the file (`<name>.<hash>.imodel`), so a server can cache it forever; the source hash tells a build
+/// whether to bake again.
+namespace ig.model
+
+pub const ASSET_MAGIC: [u8; 8] = b"INTEGRAM"
+/// Raised whenever the layout of a section, the [[Vertex]] or how baking works changes.
+pub const ASSET_VERSION: u32 = 17
+/// The file extension of model assets.
+pub const ASSET_EXTENSION: str = "imodel"
+
+priv const HEADER: u64 = 28
+/// Bytes per quantised vertex.
+priv const PACKED: u64 = 42
+/// The least reach a groom's 16-bit positions are kept within (metres from its origin): a head's.
+priv const GROOM_REACH: f32 = 0.8
+
+/// What a model is coarsened to before baking it for a target (a browser build: fewer triangles, smaller
+/// textures). Part of an asset's source hash.
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    /// Grid no finer than this (metres).
+    pub resolution: f32
+    /// Imported mesh textures no larger than this (texels, longer side).
+    pub texture_size: u32
+    /// Detail texels no smaller than this (metres).
+    pub texel: f32
+}
+
+/// The model made no finer than `b`: its grid, the textures of its meshes, the texels of its detail.
+pub fn Model.within(mut m: Model, b: Budget) {
+    m.resolution = m.resolution.max(b.resolution)
+    for mesh in mut m.meshes {
+        mesh.texture_size = .Some(std.num.min(mesh.texture_size ?? b.texture_size, b.texture_size))
+    }
+    if m.detail is .Some(d) { m.detail = .Some(Detail { texel: d.texel.max(b.texel), ..d }) }
+}
+
+/// An asset's source hash as it is taken: of every file its recipe read (path and contents, in order), and
+/// of the [[Budget]] it was baked within.
+@derive(Copy, Eq, Show)
+pub struct SourceHash { state: ig.math.Fnv64 }
+
+pub fn SourceHash.new() -> SourceHash {
+    let state = ig.math.Fnv64 {}
+    state.write(ASSET_MAGIC)
+    let version: Vec<u8> = []
+    version.push_u32_le(ASSET_VERSION)
+    state.write(version)
+    SourceHash { state }
+}
+
+/// The file at `path` was read, or was found missing.
+pub fn SourceHash.file(mut h: SourceHash, path: str, contents: Option<[u8]>) {
+    h.state.write(path)
+    match contents {
+        .Some(bytes) => h.state.write(bytes)
+        .None => h.state.write("\0missing")
+    }
+}
+
+pub fn SourceHash.budget(mut h: SourceHash, b: Budget) {
+    let bytes: Vec<u8> = []
+    for word in [b.resolution.to_bits(), b.texture_size, b.texel.to_bits()] { bytes.push_u32_le(word) }
+    h.state.write(bytes)
+}
+
+@inline pub fn SourceHash.value(h: SourceHash) -> u64 { h.state.hash }
+
+/// The header of an asset, readable without decoding the rest.
+@derive(Copy, Eq, Show)
+pub struct AssetHeader { pub version: u32, pub content: u64, pub source: u64 }
+
+pub fn asset_header(bytes: [u8]) -> AssetHeader fails { Unreadable } {
+    if bytes.len() < HEADER || bytes[0..8] != ASSET_MAGIC { fail Unreadable { why: "not an integra model asset" } }
+    AssetHeader {
+        version: std.bytes.load_u32_le(bytes, 8),
+        content: std.bytes.load_u64_le(bytes, 12),
+        source: std.bytes.load_u64_le(bytes, 20),
+    }
+}
+
+/// Encode a baked model. `source` is the hash of what it was baked from ([[SourceHash]]). Its surface maps
+/// go as `blocks` if given (the same maps, compressed), else as baked. Refuses blocks that are not whole chains, and
+/// maps too big for the pictures they are kept as.
+pub fn write_asset(baked: Baked, source: u64, blocks: Option<Blocks>) -> Vec<u8> fails { Unreadable } {
+    let payload: Vec<u8> = []
+    section(mut payload, "META", write_meta(baked))
+
+    let box = vertex_bounds(baked.vertices)
+    let w: Vec<u8> = []
+    w.v3(box.min)
+    w.v3(box.max)
+    let packed: Vec<u8> = Vec.with_capacity(baked.vertices.len() * PACKED)
+    for v in baked.vertices { quantise(mut packed, v, box) }
+    w.push_bytes(deflate(planes(packed, PACKED)))
+    section(mut payload, "VERT", w)
+
+    let indices: Vec<u8> = Vec.with_capacity(baked.indices.len() * 4)
+    for i in baked.indices { indices.push_u32_le(i) }
+    if baked.far is .Some(far) {
+        for i in far.indices { indices.push_u32_le(i) }
+    }
+    section(mut payload, "INDX", deflate(planes(indices, 4)))
+
+    let atlas: Vec<u8> = []
+    atlas.push_u32_le(baked.atlas.width)
+    atlas.push_u32_le(baked.atlas.height)
+    atlas.push_u32_le(baked.atlas.levels.len().to_u32())
+    atlas.blob(encode_png(baked.atlas.width, baked.atlas.height, 4, baked.atlas.levels[0]))
+    section(mut payload, "DCAL", atlas)
+
+    if baked.cloth is .Some(cloth) { section(mut payload, "CLTH", deflate(write_cloth(cloth))) }
+    if baked.groom is .Some(groom) { section(mut payload, "GROM", deflate(write_groom(groom))) }
+    if blocks is .Some(b) {
+        if !b.valid() { fail Unreadable { why: "${baked.name}: its compressed maps are not whole chains" } }
+        section(mut payload, "TBLK", deflate(write_blocks(b)))
+    } else if baked.textures is .Some(maps) {
+        if maps.width > 0xffff || maps.height > 0xffff { fail Unreadable { why: "${baked.name}: textures too large for JPEG" } }
+        section(mut payload, "TEXS", write_maps(maps))
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(HEADER + payload.len())
+    out.push_bytes(ASSET_MAGIC)
+    out.push_u32_le(ASSET_VERSION)
+    out.push_u64_le(ig.math.fnv64(payload))
+    out.push_u64_le(source)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn section(mut payload: Vec<u8>, tag: str, body: [u8]) {
+    payload.push_str(tag)
+    payload.blob(body)
+}
+
+priv fn write_maps(maps: Textures) -> Vec<u8> {
+    let w: Vec<u8> = []
+    w.push_u32_le(maps.width)
+    w.push_u32_le(maps.height)
+    w.blob(encode_jpeg(maps.width, maps.height, maps.base_color, 92))
+    let alpha: Vec<u8> = Vec.from_fn(maps.base_color.len() / 4, { i => maps.base_color[i * 4 + 3] })
+    w.blob(encode_png(maps.width, maps.height, 1, alpha))
+    w.blob(encode_jpeg(maps.width, maps.height, maps.normal, 95))
+    w.blob(encode_png(maps.width, maps.height, 4, maps.orm))
+    w
+}
+
+priv fn write_blocks(b: Blocks) -> Vec<u8> {
+    let w: Vec<u8> = Vec.with_capacity(b.bytes() + 16)
+    let format = match b.format {
+        .Bc7 => 0u32
+        .Astc4x4 => 1u32
+    }
+    for word in [format, b.width, b.height, b.base_color.len().to_u32()] { w.push_u32_le(word) }
+    for level in b.base_color { w.push_bytes(level) }
+    for level in b.normal { w.push_bytes(level) }
+    for level in b.orm { w.push_bytes(level) }
+    w
+}
+
+/// An asset decoded but not yet put together: the costly part of [[read_asset]] done (checking it,
+/// inflating, decoding its images), the rest kept as the bytes it was stored as, cheap to parse
+/// ([[Decoded.assemble]]). Every part is a plain buffer, so the costly part can run on another thread (a
+/// browser's worker) and hand the parts over.
+@derive(Eq, Show)
+pub struct Decoded {
+    /// The `META` section, as stored.
+    pub meta: Vec<u8>
+    pub vertices: Vec<Vertex>
+    pub indices: Vec<u32>
+    pub atlas: Atlas
+    pub textures: Option<Textures>
+    /// Its surface maps block-compressed (an asset has these or `textures`, or neither).
+    pub blocks: Option<Blocks>
+    /// The `CLTH` section, inflated.
+    pub cloth: Option<Vec<u8>>
+    /// The `GROM` section, inflated.
+    pub groom: Option<Vec<u8>>
+}
+
+/// Decode an asset into a model ready to draw ([[decode_asset]], then [[Decoded.assemble]]). Material
+/// detail layers are not stored (they are baked into the textures already); the report keeps counts, not
+/// warnings.
+pub fn read_asset(bytes: [u8]) -> Baked fails { Unreadable } { decode_asset(bytes)?.assemble()? }
+
+/// The costly part of [[read_asset]]: check the asset, inflate its sections and decode its images.
+pub fn decode_asset(bytes: [u8]) -> Decoded fails { Unreadable } {
+    let s = sections(bytes)?
+    let meta: Vec<u8> = []
+    meta.push_bytes(need(s.meta, "model asset has no META section")?)
+
+    let stored = need(s.vertices, "model asset has no VERT section")?
+    let r = AssetReader { bytes: stored }
+    let box = ig.math.Aabb { min: r.v3()?, max: r.v3()? }
+    let packed = unplanes(inflate(stored[r.at..])?, PACKED)?
+    let vertices: Vec<Vertex> = Vec.from_fn(packed.len() / PACKED, { i =>
+        unquantise(packed.view_of()[i * PACKED..(i + 1) * PACKED], box)
+    })
+    let index_bytes = unplanes(inflate(need(s.indices, "model asset has no INDX section")?)?, 4)?
+    let indices: Vec<u32> = Vec.from_fn(index_bytes.len() / 4, { i => std.bytes.load_u32_le(index_bytes, i * 4) })
+    if std.slice.any(indices, { i => i.to_u64() >= vertices.len() }) {
+        fail Unreadable { why: "model asset has indices past its vertices" }
+    }
+
+    let decals = need(s.decals, "model asset has no DCAL section")?
+    let d = AssetReader { bytes: decals }
+    let width = d.u32()?
+    let height = d.u32()?
+    d.u32()?
+    let (from, to) = d.blob()?
+    let atlas = Atlas.of(width, height, unpacked_map(decals[from..to], width, height)?)
+
+    let (textures, blocks) = s.maps()?
+    let cloth: Option<Vec<u8>> = .None
+    if s.cloth is .Some(body) { cloth = .Some(inflate(body)?) }
+    let groom: Option<Vec<u8>> = .None
+    if s.groom is .Some(body) { groom = .Some(inflate(body)?) }
+    Decoded { meta, vertices, indices, atlas, textures, blocks, cloth, groom }
+}
+
+/// An asset's surface maps alone (as [[decode_asset]] has them: decoded, or block-compressed), the rest of
+/// it checked and left as it is: a finer tier of a model already had (packing writes each tier as a whole
+/// asset).
+pub fn decode_asset_maps(bytes: [u8]) -> (Option<Textures>, Option<Blocks>) fails { Unreadable } {
+    sections(bytes)?.maps()?
+}
+
+/// An asset's sections, as stored.
+priv struct Sections {
+    meta: Option<[u8]> = .None
+    vertices: Option<[u8]> = .None
+    indices: Option<[u8]> = .None
+    decals: Option<[u8]> = .None
+    textures: Option<[u8]> = .None
+    blocks: Option<[u8]> = .None
+    cloth: Option<[u8]> = .None
+    groom: Option<[u8]> = .None
+}
+
+/// Check the asset (its version and content hash) and find its sections.
+priv fn sections(bytes: [u8]) -> Sections fails { Unreadable } {
+    let head = asset_header(bytes)?
+    if head.version != ASSET_VERSION {
+        fail Unreadable {
+            why: "model asset version ${head.version} (this build reads $ASSET_VERSION): pack it again"
+        }
+    }
+    let payload = bytes[HEADER..]
+    if ig.math.fnv64(payload) != head.content {
+        fail Unreadable { why: "model asset is damaged (content hash mismatch)" }
+    }
+    let r = AssetReader { bytes: payload }
+    let s = Sections {}
+    while r.at < payload.len() {
+        let tag = r.take(4)?
+        let (from, to) = r.blob()?
+        let body: Option<[u8]> = .Some(payload[from..to])
+        let name = payload[tag..tag + 4]
+        if name == b"META" { s.meta = body }
+        else if name == b"VERT" { s.vertices = body }
+        else if name == b"INDX" { s.indices = body }
+        else if name == b"DCAL" { s.decals = body }
+        else if name == b"TEXS" { s.textures = body }
+        else if name == b"TBLK" { s.blocks = body }
+        else if name == b"CLTH" { s.cloth = body }
+        else if name == b"GROM" { s.groom = body }
+        else { fail Unreadable { why: "unknown model asset section `${std.text.from_utf8_lossy(name)}`" } }
+    }
+    s
+}
+
+/// The surface maps, decoded (`TEXS`) or inflated (`TBLK`).
+priv fn Sections.maps(s: Sections) -> (Option<Textures>, Option<Blocks>) fails { Unreadable } {
+    let textures: Option<Textures> = .None
+    if s.textures is .Some(body) { textures = .Some(read_maps(body)?) }
+    let blocks: Option<Blocks> = .None
+    if s.blocks is .Some(body) { blocks = .Some(read_blocks(inflate(body)?)?) }
+    (textures, blocks)
+}
+
+priv fn read_maps(bytes: [u8]) -> Textures fails { Unreadable } {
+    let r = AssetReader { bytes }
+    let width = r.u32()?
+    let height = r.u32()?
+    let maps: Vec<Vec<u8>> = []
+    for _ in 0u64..4 {
+        let (from, to) = r.blob()?
+        maps.push(unpacked_map(bytes[from..to], width, height)?)
+    }
+    // Base colour, its alpha (gray, so in every channel), normal, ORM.
+    let orm = need(maps.try_pop(), "no ORM map")?
+    let normal = need(maps.try_pop(), "no normal map")?
+    let alpha = need(maps.try_pop(), "no alpha map")?
+    let base_color = need(maps.try_pop(), "no base colour map")?
+    for i in 0..base_color.len() / 4 { base_color[i * 4 + 3] = alpha[i * 4] }
+    Textures { width, height, base_color, normal, orm }
+}
+
+priv fn read_blocks(bytes: [u8]) -> Blocks fails { Unreadable } {
+    let r = AssetReader { bytes }
+    let format: BlockFormat = match r.u32()? {
+        0 => .Bc7
+        1 => .Astc4x4
+        _ => fail Unreadable { why: "model asset has maps in an unknown format" }
+    }
+    let width = r.u32()?
+    let height = r.u32()?
+    let whole = r.u32()?.to_u64()
+    if whole > 32 { fail Unreadable { why: "model asset's compressed maps are not whole chains" } }
+    let blocks = Blocks { format, width, height, base_color: [], normal: [], orm: [] }
+    for map in 0u64..3 {
+        for l in 0..whole {
+            let size = Blocks.level_bytes(width, height, l)
+            let from = r.take(size)?
+            let level: Vec<u8> = []
+            level.push_bytes(bytes[from..from + size])
+            match map {
+                0 => blocks.base_color.push(level)
+                1 => blocks.normal.push(level)
+                _ => blocks.orm.push(level)
+            }
+        }
+    }
+    if !blocks.valid() { fail Unreadable { why: "model asset's compressed maps are not whole chains" } }
+    blocks
+}
+
+/// A PNG or JPEG as RGBA of the expected size.
+priv fn unpacked_map(bytes: [u8], width: u32, height: u32) -> Vec<u8> fails { Unreadable } {
+    let image = decode_image(bytes)?
+    if image.width != width || image.height != height {
+        fail Unreadable { why: "model asset image has the wrong size" }
+    }
+    image.rgba
+}
+
+/// A baked model as the parts [[decode_asset]] makes of its asset, without encoding it: its vertices,
+/// indices, decal atlas and maps go as baked (neither quantised nor compressed), its strand hair and cloth
+/// as an asset keeps them, and what an asset leaves out is left out here too (material detail layers, the
+/// report's warnings). For handing a model baked on another thread over in plain buffers.
+pub fn Decoded.of(move baked: Baked) -> Decoded {
+    let meta = write_meta(baked)
+    let cloth: Option<Vec<u8>> = .None
+    if baked.cloth is .Some(c) { cloth = .Some(write_cloth(c)) }
+    let groom: Option<Vec<u8>> = .None
+    if baked.groom is .Some(g) { groom = .Some(write_groom(g)) }
+    let indices = baked.indices
+    if baked.far is .Some(far) {
+        for i in far.indices { indices.push(i) }
+    }
+    Decoded {
+        meta, vertices: baked.vertices, indices, atlas: baked.atlas, textures: baked.textures, blocks: .None,
+        cloth, groom,
+    }
+}
+
+/// Put the model together (parsing what is left: cheap).
+pub fn Decoded.assemble(move d: Decoded) -> Baked fails { Unreadable } {
+    let (baked, far) = read_meta(d.meta)?
+    let indices = d.indices
+    let strands = far.strands
+    if far.count > 0 {
+        if far.count > indices.len() || far.count % 3 != 0 {
+            fail Unreadable { why: "model asset's far level is not whole triangles of its indices" }
+        }
+        let own = indices.len() - far.count
+        baked.far = .Some(Far {
+            indices: [i for i in indices.view_of()[own..]],
+            error: far.error,
+            strands: if strands > 0.0 { .Some(strands) } else { .None },
+        })
+        indices.truncate(own)
+    }
+    if d.cloth is .Some(bytes) { baked.cloth = .Some(read_cloth(bytes, d.vertices.len(), indices.len())?) }
+    if d.groom is .Some(bytes) {
+        baked.groom = .Some(read_groom(bytes, baked.skeleton.bones.len(), baked.materials.len())?)
+    }
+    baked.vertices = d.vertices
+    baked.indices = indices
+    baked.atlas = d.atlas
+    baked.textures = d.textures
+    baked
+}
+
+/// The model's strand hair, as [[Decoded.assemble]] parses it (if it has any).
+pub fn Decoded.parsed_groom(d: Decoded) -> Option<Groom> fails { Unreadable } {
+    if d.groom is .Some(bytes) {
+        let (baked, _) = read_meta(d.meta)?
+        return .Some(read_groom(bytes, baked.skeleton.bones.len(), baked.materials.len())?)
+    }
+    .None
+}
+
+/// What the `META` section says of the far level: its index count (its indices end the mesh's), error and
+/// least share of strands (0: none given).
+priv struct FarMeta { count: u64, error: f32, strands: f32 }
+
+priv fn write_meta(baked: Baked) -> Vec<u8> {
+    let w: Vec<u8> = []
+    w.blob(baked.name)
+    w.push_u32_le(baked.skeleton.bones.len().to_u32())
+    for b in baked.skeleton.bones {
+        w.blob(b.name)
+        w.push_u32_le(match b.parent {
+            .Some(p) => p.to_u32()
+            .None => std.u32.MAX
+        })
+        w.v3(b.at)
+    }
+    w.push_u32_le(baked.slings.len().to_u32())
+    for s in baked.slings {
+        w.push(s.bone)
+        w.f32(s.turn)
+        w.push_u32_le(s.gear.len().to_u32())
+        for g in s.gear {
+            w.shape(g.shape)
+            w.f32(g.side)
+        }
+        w.push_u32_le(s.sentinels.len().to_u32())
+        for p in s.sentinels {
+            w.v3(p.rest)
+            w.push_bytes(p.joints)
+            w.push_bytes(p.weights)
+            w.v3(p.centre)
+            w.f32(p.clearance)
+        }
+    }
+    w.push_u32_le(baked.materials.len().to_u32())
+    for m in baked.materials {
+        w.blob(m.name)
+        w.v3(m.color)
+        w.f32(m.rim)
+        w.v3(m.outline)
+        for x in [
+            m.outline_width, m.roughness, m.metalness, m.subsurface, m.sheen, m.anisotropy, m.coat,
+            m.coat_roughness, m.emissive,
+        ] { w.f32(x) }
+    }
+    w.push_u32_le(baked.decal_rects.len().to_u32())
+    for r in baked.decal_rects {
+        for x in [r.x, r.y, r.z, r.w] { w.f32(x) }
+    }
+    w.v3(baked.bounds.min)
+    w.v3(baked.bounds.max)
+    let r = baked.report
+    for x in [
+        r.vertices, r.triangles, r.culled, r.charts, r.texels, r.seams, r.part_vertices, r.hair_cards,
+        r.hair_strands, r.cloth_particles, r.cloth_pins,
+    ] { w.push_u32_le(x.to_u32()) }
+    w.f32(r.texel)
+    match baked.far {
+        .Some(far) => {
+            w.push_u32_le(far.indices.len().to_u32())
+            w.f32(far.error)
+            w.f32(far.strands ?? 0.0)
+        }
+        .None => w.push_bytes([0u8; 12])
+    }
+    w
+}
+
+/// The model the `META` section describes, without its buffers.
+priv fn read_meta(bytes: [u8]) -> (Baked, FarMeta) fails { Unreadable } {
+    let r = AssetReader { bytes }
+    let baked = Baked { name: r.str()? }
+    for _ in 0..r.u32()? {
+        let name = r.str()?
+        let parent = r.u32()?
+        baked.skeleton.bones.push(Bone {
+            name,
+            parent: if parent == std.u32.MAX { .None } else { .Some(parent.to_u64()) },
+            at: r.v3()?,
+        })
+    }
+    let bones = baked.skeleton.bones.len()
+    for _ in 0..r.u32()? {
+        let bone = r.u8()?
+        let turn = r.f32()?
+        let gear: Vec<Gear> = []
+        for _ in 0..r.u32()? { gear.push(Gear { shape: r.shape()?, side: r.f32()? }) }
+        let sentinels: Vec<Sentinel> = []
+        for _ in 0..r.count(36, "model asset has bad slung gear")? {
+            sentinels.push(Sentinel {
+                rest: r.v3()?, joints: r.four()?, weights: r.four()?, centre: r.v3()?, clearance: r.f32()?,
+            })
+        }
+        let known = bone.to_u64() < bones
+        for s in sentinels {
+            for j in s.joints { known = known && j.to_u64() < bones }
+        }
+        if !known { fail Unreadable { why: "model asset has bad slung gear" } }
+        baked.slings.push(Sling.new(bone, gear, turn, sentinels))
+    }
+    for _ in 0..r.u32()? {
+        baked.materials.push(Material {
+            name: r.str()?,
+            color: r.v3()?,
+            rim: r.f32()?,
+            outline: r.v3()?,
+            outline_width: r.f32()?,
+            roughness: r.f32()?,
+            metalness: r.f32()?,
+            subsurface: r.f32()?,
+            sheen: r.f32()?,
+            anisotropy: r.f32()?,
+            coat: r.f32()?,
+            coat_roughness: r.f32()?,
+            emissive: r.f32()?,
+        })
+    }
+    for _ in 0..r.u32()? {
+        baked.decal_rects.push(ig.math.Vec4 { x: r.f32()?, y: r.f32()?, z: r.f32()?, w: r.f32()? })
+    }
+    baked.bounds = ig.math.Aabb { min: r.v3()?, max: r.v3()? }
+    baked.report = Report {
+        vertices: r.u32()?.to_u64(),
+        triangles: r.u32()?.to_u64(),
+        culled: r.u32()?.to_u64(),
+        charts: r.u32()?.to_u64(),
+        texels: r.u32()?.to_u64(),
+        seams: r.u32()?.to_u64(),
+        part_vertices: r.u32()?.to_u64(),
+        hair_cards: r.u32()?.to_u64(),
+        hair_strands: r.u32()?.to_u64(),
+        cloth_particles: r.u32()?.to_u64(),
+        cloth_pins: r.u32()?.to_u64(),
+        texel: r.f32()?,
+    }
+    (baked, FarMeta { count: r.u32()?.to_u64(), error: r.f32()?, strands: r.f32()? })
+}
+
+/// A groom's origin (its scalp's centre, or a coat's middle) and the reach its points lie within.
+priv fn groom_frame(g: Groom) -> (ig.math.Vec3, f32) {
+    let low = ig.math.vec3(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let high = low.neg()
+    for l in g.locks {
+        for p in l.points {
+            low = low.min(p)
+            high = high.max(p)
+        }
+    }
+    let origin = match g.scalp {
+        .Some(scalp) => scalp.c
+        .None => if low.x > high.x { ig.math.Vec3.ZERO } else { low.add(high).scale(0.5) }
+    }
+    let reach = GROOM_REACH
+    for l in g.locks {
+        for p in l.points { reach = reach.max(p.sub(origin).abs().max_element()) }
+    }
+    (origin, reach)
+}
+
+priv fn write_groom(g: Groom) -> Vec<u8> {
+    let w: Vec<u8> = []
+    let (origin, reach) = groom_frame(g)
+    w.push_u32_le(g.material.to_u32())
+    match g.scalp {
+        .Some(scalp) => {
+            w.push_u32_le(1)
+            w.v3(scalp.c)
+            w.v3(scalp.r)
+            for x in scalp.hairline { w.f32(x) }
+        }
+        .None => w.push_u32_le(0)
+    }
+    w.v3(origin)
+    for x in [reach, g.width, g.detail, g.segment] { w.f32(x) }
+    w.push_u32_le(g.locks.len().to_u32())
+    for l in g.locks {
+        w.push_u32_le(l.points.len().to_u32())
+        for k in 0..l.points.len() {
+            let p = l.points[k].sub(origin)
+            for c in [p.x, p.y, p.z] {
+                w.push_u16_le(((c / reach).clamp(-1.0, 1.0) * 32767.0).round().to_i16().to_u16())
+            }
+            w.direction(l.across[k])
+            w.direction(l.out[k])
+            w.push(unorm8(if k < l.outer.len() { l.outer[k] } else { 1.0 }))
+        }
+        for x in [l.width, l.taper, l.clump, l.round, l.wave, l.stagger, l.depth, l.random] { w.f32(x) }
+        w.v3(l.root)
+        w.v3(l.tip)
+        w.push_u32_le(l.count.to_u32())
+        w.push_bytes([l.root_bone, l.tip_bone])
+        w.f32(l.blend.0)
+        w.f32(l.blend.1)
+        w.push_u32_le(match l.pass {
+            .Under => 0
+            .Over => 1
+            .Free => 2
+        })
+    }
+    match g.cover {
+        .Some(cover) => {
+            for map in [cover.heights.view_of(), cover.skull.view_of()] {
+                w.push_u32_le(map.len().to_u32())
+                w.push_bytes(map)
+            }
+        }
+        .None => w.push_bytes([0u8; 8])
+    }
+    w
+}
+
+priv const BAD_GROOM: str = "model asset has a bad groom"
+
+priv fn read_groom(bytes: [u8], bones: u64, materials: u64) -> Groom fails { Unreadable } {
+    let r = AssetReader { bytes }
+    let material = r.u32()?
+    if material.to_u64() >= std.num.max(materials, 1) { fail Unreadable { why: BAD_GROOM.clone() } }
+    let scalp: Option<Scalp> = match r.u32()? {
+        0 => .None
+        1 => .Some(Scalp { c: r.v3()?, r: r.v3()?, hairline: [r.f32()?, r.f32()?, r.f32()?] })
+        _ => fail Unreadable { why: BAD_GROOM.clone() }
+    }
+    let origin = r.v3()?
+    let reach = r.f32()?
+    let groom = Groom {
+        material: material.to_u8(), scalp, width: r.f32()?, detail: r.f32()?, segment: r.f32()?, locks: [],
+        cover: .None,
+    }
+    if !(reach.is_finite() && reach > 0.0) { fail Unreadable { why: BAD_GROOM.clone() } }
+    for _ in 0..r.count(16, BAD_GROOM)? { groom.locks.push(r.lock(origin, reach, bones)?) }
+    let heights = r.cover_map()?
+    let skull = r.cover_map()?
+    if !heights.is_empty() || !skull.is_empty() { groom.cover = .Some(Cover { heights, skull }) }
+    groom
+}
+
+priv fn AssetReader.lock(mut r: AssetReader, origin: ig.math.Vec3, reach: f32, bones: u64) -> Lock fails { Unreadable } {
+    let n = r.u32()?.to_u64()
+    if n < 2 || n > 64 { fail Unreadable { why: BAD_GROOM.clone() } }
+    let points: Vec<ig.math.Vec3> = Vec.with_capacity(n)
+    let across: Vec<ig.math.Vec3> = Vec.with_capacity(n)
+    let out: Vec<ig.math.Vec3> = Vec.with_capacity(n)
+    let outer: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let raw = r.take(15)?
+        let p = [0.0f32, 0.0, 0.0]
+        for c in 0u64..3 { p[c] = r.load_u16(raw + c * 2).to_i16().to_f32() / 32767.0 * reach }
+        points.push(origin.add(ig.math.vec3(p[0], p[1], p[2])))
+        across.push(r.load_direction(raw + 6))
+        out.push(r.load_direction(raw + 10))
+        outer.push(r.bytes[raw + 14].to_f32() / 255.0)
+    }
+    let lock = Lock {
+        points,
+        across,
+        out,
+        outer,
+        width: r.f32()?,
+        taper: r.f32()?,
+        clump: r.f32()?,
+        round: r.f32()?,
+        wave: r.f32()?,
+        stagger: r.f32()?,
+        depth: r.f32()?,
+        random: r.f32()?,
+        root: r.v3()?,
+        tip: r.v3()?,
+        count: 0,
+        root_bone: 0,
+        tip_bone: 0,
+        blend: (0.0, 0.0),
+        pass: .Free,
+    }
+    let count = r.u32()?
+    lock.count = count.to_u16()
+    lock.root_bone = r.u8()?
+    lock.tip_bone = r.u8()?
+    lock.blend = (r.f32()?, r.f32()?)
+    lock.pass = match r.u32()? {
+        0 => .Under
+        1 => .Over
+        2 => .Free
+        _ => fail Unreadable { why: BAD_GROOM.clone() }
+    }
+    if lock.root_bone.to_u64() >= bones || lock.tip_bone.to_u64() >= bones || count > 0xffff {
+        fail Unreadable { why: BAD_GROOM.clone() }
+    }
+    lock
+}
+
+priv fn AssetReader.cover_map(mut r: AssetReader) -> Vec<u8> fails { Unreadable } {
+    let n = r.u32()?.to_u64()
+    let map: Vec<u8> = []
+    if n == 0 { return map }
+    if n != COVER_AROUND * COVER_UP { fail Unreadable { why: BAD_GROOM.clone() } }
+    let from = r.take(n)?
+    map.push_bytes(r.bytes[from..from + n])
+    map
+}
+
+priv fn write_cloth(c: Cloth) -> Vec<u8> {
+    let w: Vec<u8> = []
+    w.push_u32_le(c.first_vertex)
+    w.push_u32_le(c.first_index)
+    w.push_u32_le(c.particles.len().to_u32())
+    for p in c.particles {
+        w.v3(p.rest)
+        w.push_bytes(p.joints)
+        w.push_bytes(p.weights)
+        w.v3(p.centre)
+        w.f32(p.inv_mass)
+        w.f32(p.reach)
+        w.push_u32_le(p.anchor)
+        w.f32(p.anchor_length)
+        w.push_u32_le(p.frame)
+        w.f32(p.frame_sign)
+        w.push_u32_le(p.piece.to_u32())
+        w.push_bytes(p.colliders)
+        w.push(p.sides)
+    }
+    w.push_u32_le(c.constraints.len().to_u32())
+    for k in c.constraints {
+        w.push_u32_le(k.a)
+        w.push_u32_le(k.b)
+        w.f32(k.rest)
+        w.f32(k.stiffness)
+    }
+    w.push_u32_le(c.triangles.len().to_u32())
+    for t in c.triangles {
+        for i in [t.a, t.b, t.c] { w.push_u32_le(i) }
+    }
+    w.push_u32_le(c.pieces.len().to_u32())
+    for p in c.pieces {
+        w.blob(p.name)
+        w.push_u32_le(p.start)
+        w.push_u32_le(p.end)
+        let q = p.params
+        for x in [q.stiffness, q.shear, q.bend, q.drag, q.mass, q.thickness, q.reach, q.damping, q.gravity] {
+            w.f32(x)
+        }
+    }
+    w.push_u32_le(c.colliders.len().to_u32())
+    for k in c.colliders {
+        w.push_bytes([k.bone, if k.gear { 1 } else { 0 }])
+        w.shape(k.shape)
+    }
+    w.push_u32_le(c.render.len().to_u32())
+    for r in c.render {
+        w.push_u32_le(r.particle | (if r.inner { 1 << 31 } else { 0 }))
+        w.v3(r.tangent)
+    }
+    w
+}
+
+priv const BAD_CLOTH: str = "model asset has bad cloth"
+
+priv fn read_cloth(bytes: [u8], vertices: u64, indices: u64) -> Cloth fails { Unreadable } {
+    let r = AssetReader { bytes }
+    let c = Cloth { first_vertex: r.u32()?, first_index: r.u32()? }
+    for _ in 0..r.count(61 + SLOTS, BAD_CLOTH)? {
+        c.particles.push(Particle {
+            rest: r.v3()?,
+            joints: r.four()?,
+            weights: r.four()?,
+            centre: r.v3()?,
+            inv_mass: r.f32()?,
+            reach: r.f32()?,
+            anchor: r.u32()?,
+            anchor_length: r.f32()?,
+            frame: r.u32()?,
+            frame_sign: r.f32()?,
+            piece: r.u32()?.to_u16(),
+            colliders: r.eight()?,
+            sides: r.u8()?,
+        })
+    }
+    for _ in 0..r.count(16, BAD_CLOTH)? {
+        c.constraints.push(Constraint { a: r.u32()?, b: r.u32()?, rest: r.f32()?, stiffness: r.f32()? })
+    }
+    for _ in 0..r.count(12, BAD_CLOTH)? {
+        c.triangles.push(ig.math.Triangle { a: r.u32()?, b: r.u32()?, c: r.u32()? })
+    }
+    for _ in 0..r.count(8, BAD_CLOTH)? {
+        c.pieces.push(PieceInfo {
+            name: r.str()?,
+            start: r.u32()?,
+            end: r.u32()?,
+            params: Params {
+                stiffness: r.f32()?,
+                shear: r.f32()?,
+                bend: r.f32()?,
+                drag: r.f32()?,
+                mass: r.f32()?,
+                thickness: r.f32()?,
+                reach: r.f32()?,
+                damping: r.f32()?,
+                gravity: r.f32()?,
+            },
+        })
+    }
+    for _ in 0..r.count(35, BAD_CLOTH)? {
+        c.colliders.push(Collider { bone: r.u8()?, gear: r.u8()? != 0, shape: r.shape()? })
+    }
+    for _ in 0..r.count(16, BAD_CLOTH)? {
+        let p = r.u32()?
+        c.render.push(RenderVertex { particle: p & 0x7fff_ffff, inner: p >> 31 != 0, tangent: r.v3()? })
+    }
+    if !c.within(vertices, indices) { fail Unreadable { why: BAD_CLOTH.clone() } }
+    c.prepare_normals()
+    c
+}
+
+/// Whether everything in it points within itself and a mesh of so many `vertices` and `indices`.
+priv fn Cloth.within(c: Cloth, vertices: u64, indices: u64) -> bool {
+    if c.first_vertex.to_u64() + c.render.len() != vertices || c.first_index.to_u64() > indices { return false }
+    let n = c.particles.len().to_u32()
+    for p in c.particles {
+        if p.frame >= n || p.anchor >= n || p.piece.to_u64() >= c.pieces.len() { return false }
+        for k in p.colliders {
+            if k != NO_COLLIDER && k.to_u64() >= c.colliders.len() { return false }
+        }
+    }
+    for k in c.constraints {
+        if k.a >= n || k.b >= n { return false }
+    }
+    for t in c.triangles {
+        if std.num.max(t.a, std.num.max(t.b, t.c)) >= n { return false }
+    }
+    for v in c.render {
+        if v.particle >= n { return false }
+    }
+    for p in c.pieces {
+        if p.start > p.end || p.end > n { return false }
+    }
+    true
+}
+
+priv fn vertex_bounds(vertices: [Vertex]) -> ig.math.Aabb {
+    if vertices.len() == 0 { return ig.math.Aabb {} }
+    let low = ig.math.vec3(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let high = low.neg()
+    for v in vertices {
+        low = low.min(v.position).min(v.centre)
+        high = high.max(v.position).max(v.centre)
+    }
+    ig.math.Aabb { min: low, max: high }
+}
+
+/// 0..1 in a byte.
+@inline priv fn unorm8(x: f32) -> u8 { (x.clamp(0.0, 1.0) * 255.0).round().to_u8() }
+
+priv fn quantise(mut out: Vec<u8>, v: Vertex, box: ig.math.Aabb) {
+    let size = box.max.sub(box.min).max(ig.math.vec3(1e-6, 1e-6, 1e-6))
+    out.unorm16x3(v.position.sub(box.min).div(size))
+    out.direction(v.normal)
+    let t = ig.math.vec3(v.tangent.x, v.tangent.y, v.tangent.z)
+    out.direction(t)
+    out.unorm16(v.uv.x)
+    out.unorm16(v.uv.y)
+    out.push_bytes(v.joints)
+    out.push_bytes(v.weights)
+    // Decal coordinates may run a little outside 0..1.
+    out.unorm16((v.decal_uv.x + 0.5) * 0.5)
+    out.unorm16((v.decal_uv.y + 0.5) * 0.5)
+    out.push(unorm8(v.decal_fade))
+    out.push_u32_le(v.material)
+    let has_tangent = t.x != 0.0 || t.y != 0.0 || t.z != 0.0
+    out.push((if has_tangent { 1 } else { 0 }) | (if v.tangent.w < 0.0 { 2 } else { 0 }))
+    out.unorm16x3(v.centre.sub(box.min).div(size))
+}
+
+priv fn unquantise(b: [u8], box: ig.math.Aabb) -> Vertex {
+    let r = AssetReader { bytes: b }
+    let size = box.max.sub(box.min)
+    let tangent = ig.math.Vec4 {}
+    if b[35] & 1 != 0 {
+        let t = r.load_direction(10)
+        tangent = ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: if b[35] & 2 != 0 { -1.0 } else { 1.0 } }
+    }
+    Vertex {
+        position: box.min.add(r.load_unorm16x3(0).mul(size)),
+        normal: r.load_direction(6),
+        tangent,
+        uv: ig.math.vec2(r.load_unorm16(14), r.load_unorm16(16)),
+        joints: [b[18], b[19], b[20], b[21]],
+        weights: [b[22], b[23], b[24], b[25]],
+        decal_uv: ig.math.vec2(r.load_unorm16(26) * 2.0 - 0.5, r.load_unorm16(28) * 2.0 - 0.5),
+        decal_fade: b[30].to_f32() / 255.0,
+        material: std.bytes.load_u32_le(b, 31),
+        centre: box.min.add(r.load_unorm16x3(36).mul(size)),
+    }
+}
+
+/// What an asset's sections are written with.
+priv trait AssetBytes {
+    fn f32(mut w: Self, x: f32)
+    fn v3(mut w: Self, v: ig.math.Vec3)
+    /// Bytes behind their count.
+    fn blob(mut w: Self, bytes: [u8])
+    /// 0..1 in 16 bits.
+    fn unorm16(mut w: Self, x: f32)
+    fn unorm16x3(mut w: Self, v: ig.math.Vec3)
+    /// A direction as two 16-bit coordinates on the octahedron.
+    fn direction(mut w: Self, v: ig.math.Vec3)
+    /// A collider's shape: its kind (0 capsule, 1 box, 2 ellipsoid), then its numbers.
+    fn shape(mut w: Self, shape: ColliderShape)
+}
+
+impl AssetBytes for Vec<u8> {
+    @inline fn f32(mut w: Vec<u8>, x: f32) { w.push_u32_le(x.to_bits()) }
+    fn v3(mut w: Vec<u8>, v: ig.math.Vec3) {
+        w.f32(v.x)
+        w.f32(v.y)
+        w.f32(v.z)
+    }
+    fn blob(mut w: Vec<u8>, bytes: [u8]) {
+        w.push_u64_le(bytes.len())
+        w.push_bytes(bytes)
+    }
+    @inline fn unorm16(mut w: Vec<u8>, x: f32) { w.push_u16_le((x.clamp(0.0, 1.0) * 65535.0).round().to_u16()) }
+    fn unorm16x3(mut w: Vec<u8>, v: ig.math.Vec3) {
+        w.unorm16(v.x)
+        w.unorm16(v.y)
+        w.unorm16(v.z)
+    }
+    fn direction(mut w: Vec<u8>, v: ig.math.Vec3) {
+        let e = ig.math.octahedral(v)
+        w.unorm16(e.x * 0.5 + 0.5)
+        w.unorm16(e.y * 0.5 + 0.5)
+    }
+    fn shape(mut w: Vec<u8>, shape: ColliderShape) {
+        match shape {
+            .Capsule { a, b, ra, rb } => {
+                w.push(0)
+                w.v3(a)
+                w.v3(b)
+                w.f32(ra)
+                w.f32(rb)
+            }
+            .Box { c, rotation: q, core, round } => {
+                w.push(1)
+                w.v3(c)
+                for x in [q.x, q.y, q.z, q.w] { w.f32(x) }
+                w.v3(core)
+                w.f32(round)
+            }
+            .Ellipsoid { c, rotation: q, r } => {
+                w.push(2)
+                w.v3(c)
+                for x in [q.x, q.y, q.z, q.w] { w.f32(x) }
+                w.v3(r)
+            }
+        }
+    }
+}
+
+/// What an asset's sections are read with: `at` is how far it has read.
+priv struct AssetReader { bytes: [u8], at: u64 = 0 }
+
+/// Past the next `n` bytes; where they start.
+@inline
+priv fn AssetReader.take(mut r: AssetReader, n: u64) -> u64 fails { Unreadable } {
+    if n > r.bytes.len() - r.at { fail Unreadable { why: "model asset is truncated" } }
+    let from = r.at
+    r.at += n
+    from
+}
+
+priv fn AssetReader.u8(mut r: AssetReader) -> u8 fails { Unreadable } { r.bytes[r.take(1)?] }
+priv fn AssetReader.u32(mut r: AssetReader) -> u32 fails { Unreadable } {
+    let at = r.take(4)?
+    std.bytes.load_u32_le(r.bytes, at)
+}
+priv fn AssetReader.f32(mut r: AssetReader) -> f32 fails { Unreadable } { std.f32.from_bits(r.u32()?) }
+
+priv fn AssetReader.v3(mut r: AssetReader) -> ig.math.Vec3 fails { Unreadable } {
+    ig.math.Vec3 { x: r.f32()?, y: r.f32()?, z: r.f32()? }
+}
+
+priv fn AssetReader.four(mut r: AssetReader) -> [u8; 4] fails { Unreadable } {
+    [r.u8()?, r.u8()?, r.u8()?, r.u8()?]
+}
+
+priv fn AssetReader.eight(mut r: AssetReader) -> [u8; 8] fails { Unreadable } {
+    [r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?]
+}
+
+priv fn AssetReader.quat(mut r: AssetReader) -> Quat fails { Unreadable } {
+    Quat { x: r.f32()?, y: r.f32()?, z: r.f32()?, w: r.f32()? }
+}
+
+/// Where the next blob starts and ends.
+priv fn AssetReader.blob(mut r: AssetReader) -> (u64, u64) fails { Unreadable } {
+    let at = r.take(8)?
+    let n = std.bytes.load_u64_le(r.bytes, at)
+    let from = r.take(n)?
+    (from, from + n)
+}
+
+priv fn AssetReader.str(mut r: AssetReader) -> str fails { Unreadable } {
+    let (from, to) = r.blob()?
+    try { std.bytes.to_str(r.bytes[from..to])? } catch { _ => fail Unreadable { why: "model asset has a bad string" } }
+}
+
+/// How many records of at least `each` bytes follow.
+priv fn AssetReader.count(mut r: AssetReader, each: u64, why: str) -> u64 fails { Unreadable } {
+    let n = r.u32()?.to_u64()
+    if n * each > r.bytes.len() - r.at { fail Unreadable { why: why.clone() } }
+    n
+}
+
+priv fn AssetReader.shape(mut r: AssetReader) -> ColliderShape fails { Unreadable } {
+    match r.u8()? {
+        0 => .Capsule { a: r.v3()?, b: r.v3()?, ra: r.f32()?, rb: r.f32()? }
+        1 => .Box { c: r.v3()?, rotation: r.quat()?, core: r.v3()?, round: r.f32()? }
+        2 => .Ellipsoid { c: r.v3()?, rotation: r.quat()?, r: r.v3()? }
+        _ => fail Unreadable { why: "model asset has a collider of an unknown shape" }
+    }
+}
+
+@inline priv fn AssetReader.load_u16(r: AssetReader, at: u64) -> u16 { std.bytes.load_u16_le(r.bytes, at) }
+@inline priv fn AssetReader.load_unorm16(r: AssetReader, at: u64) -> f32 { r.load_u16(at).to_f32() / 65535.0 }
+
+@inline
+priv fn AssetReader.load_unorm16x3(r: AssetReader, at: u64) -> ig.math.Vec3 {
+    ig.math.vec3(r.load_unorm16(at), r.load_unorm16(at + 2), r.load_unorm16(at + 4))
+}
+
+@inline
+priv fn AssetReader.load_direction(r: AssetReader, at: u64) -> ig.math.Vec3 {
+    ig.math.from_octahedral(ig.math.vec2(r.load_unorm16(at) * 2.0 - 1.0, r.load_unorm16(at + 2) * 2.0 - 1.0))
+}
+
+/// Records of `stride` bytes as byte planes (all first bytes, then all second bytes, ...): similar bytes
+/// end up together, which deflate compresses far better.
+priv fn planes(bytes: [u8], stride: u64) -> Vec<u8> {
+    let n = bytes.len() / stride
+    let out: Vec<u8> = Vec.filled(bytes.len(), 0)
+    for k in 0..stride {
+        for i in 0..n { out[k * n + i] = bytes[i * stride + k] }
+    }
+    out
+}
+
+priv fn unplanes(bytes: [u8], stride: u64) -> Vec<u8> fails { Unreadable } {
+    if bytes.len() % stride != 0 { fail Unreadable { why: "model asset section has a bad length" } }
+    let n = bytes.len() / stride
+    let out: Vec<u8> = Vec.filled(bytes.len(), 0)
+    for k in 0..stride {
+        for i in 0..n { out[i * stride + k] = bytes[k * n + i] }
+    }
+    out
+}

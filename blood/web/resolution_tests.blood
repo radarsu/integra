@@ -1,0 +1,345 @@
+/// Dynamic resolution on simulated machines: a display beating at its refresh, a page's thread doing its own work (and
+/// maybe other work its laps do not see), a GPU whose frame costs a fixed part and a part by area, at most two frames
+/// in flight, and timestamps coming back a frame after the GPU finished (where it has them).
+namespace ig.web
+
+/// What a frame costs the GPU at second `t` on this machine: its fixed part and its part by area at scale 1, ms.
+priv enum GpuCost {
+    Even { fixed: f64, area: f64 }
+    /// Heavy from second 60 to 80.
+    Heavy
+    /// Twenty seconds easy, twenty hard, and easy for good from the third minute.
+    Uneven
+}
+
+priv fn GpuCost.at(g: GpuCost, t: f64) -> (f64, f64) {
+    match g {
+        .Even { fixed, area } => (fixed, area),
+        .Heavy => if t >= 60.0 && t < 80.0 { (2.0, 24.0) } else { (2.0, 7.0) },
+        .Uneven => if t >= 180.0 { (3.0, 5.0) } else if t % 40.0 < 20.0 { (3.0, 9.0) } else { (3.0, 20.0) },
+    }
+}
+
+priv struct Machine {
+    hz: f64
+    has_timer: bool
+    gpu: GpuCost
+    /// The page's own work a frame (its laps), and the page thread's other work its laps do not see (the browser's
+    /// style and layout, a script), ms.
+    cpu: f64 = 3.0
+    other: f64 = 0.0
+    /// Every frame's costs vary by up to this share either way.
+    noise: f64 = 0.05
+    /// Spans (s) the page is hidden, and play covered (a menu).
+    hidden: Vec<(f64, f64)> = []
+    menus: Vec<(f64, f64)> = []
+    /// Moments (s) the page's thread is held for a while (ms): a load, a shader compiled.
+    hitches: Vec<(f64, f64)> = []
+}
+
+priv fn machine(hz: f64, has_timer: bool, fixed: f64, area: f64) -> Machine {
+    Machine { hz, has_timer, gpu: .Even { fixed, area } }
+}
+
+/// What a frame costs the GPU at scale `s` at second `t`, ms, without noise.
+priv fn Machine.cost(m: Machine, t: f64, s: f32) -> f64 {
+    let (fixed, area) = m.gpu.at(t)
+    fixed + area * (s * s).to_f64()
+}
+
+/// A change of scale at second `at`.
+@derive(Copy)
+priv struct Rescaled { at: f64, change: Rescale }
+
+/// What a run showed: each change, and the frames' gaps by second.
+priv struct Played { changes: Vec<Rescaled> = [], gaps: Vec<(f64, f64)> = [], last: f32 = 0.0 }
+
+/// The scale at second `t`.
+priv fn Played.scale_at(p: Played, t: f64, ceiling: f32) -> f32 {
+    let scale = ceiling
+    for c in p.changes { if c.at <= t { scale = c.change.to } }
+    scale
+}
+
+/// The scale held longest between `from` and `to` (s): where it settled, a trial aside.
+priv fn Played.held(p: Played, from: f64, to: f64, ceiling: f32) -> f32 {
+    let spans: Vec<(f32, f64)> = []
+    let (at, scale) = (from, p.scale_at(from, ceiling))
+    for i in 0..=p.changes.len() {
+        let next = if i < p.changes.len() { p.changes[i].at } else { to }
+        if next <= from || (next >= to && i < p.changes.len()) { continue }
+        let found = false
+        for k in 0..spans.len() {
+            if spans[k].0 == scale {
+                spans[k].1 += next - at
+                found = true
+            }
+        }
+        if !found { spans.push((scale, next - at)) }
+        at = next
+        if i < p.changes.len() { scale = p.changes[i].change.to }
+    }
+    let best: (f32, f64) = (ceiling, -1.0)
+    for span in spans { if span.1 >= best.1 { best = span } }
+    best.0
+}
+
+priv fn Played.changes_between(p: Played, from: f64, to: f64) -> u64 {
+    let count: u64 = 0
+    for c in p.changes { if c.at >= from && c.at < to { count += 1 } }
+    count
+}
+
+/// The share of frames between `from` and `to` (s) that came within `budget_ms`.
+priv fn Played.on_time(p: Played, from: f64, to: f64, budget_ms: f64) -> f64 {
+    let (good, all): (u64, u64) = (0, 0)
+    for gap in p.gaps {
+        if gap.0 < from || gap.0 >= to { continue }
+        all += 1
+        if gap.1 <= budget_ms * 1.05 { good += 1 }
+    }
+    good.to_f64() / std.num.max(all, 1).to_f64()
+}
+
+/// Varies by up to `share` either way: a small seeded generator (xorshift).
+priv fn jitter(mut state: u64, share: f64) -> f64 {
+    state = state ^ state << 13
+    state = state ^ state >> 7
+    state = state ^ state << 17
+    1.0 + share * ((state >> 11).to_f64() / 9007199254740992.0 * 2.0 - 1.0)
+}
+
+/// The end of the span `s` is in.
+priv fn inside(spans: Vec<(f64, f64)>, s: f64) -> Option<f64> {
+    for span in spans { if s >= span.0 && s < span.1 { return .Some(span.1) } }
+    .None
+}
+
+/// A frame handed to the GPU: its number, when it is finished and what it took.
+@derive(Copy)
+priv struct InFlight { number: u64, finish: f64, ms: f64 }
+
+/// `m` for `seconds` under `r` (its ceiling as it stands).
+priv fn play_on(m: Machine, seconds: f64, mut r: Resolution) -> Played {
+    let period = 1000.0 / m.hz
+    let random: u64 = 0x9e37_79b9_7f4a_7c15
+    let (t, frame): (f64, u64) = (0.0, 0)
+    let gpu_free: f64 = 0.0
+    let flight: std.VecDeque<InFlight> = std.VecDeque.new()
+    let (before, latest): (Option<f64>, Option<f64>) = (.None, .None)
+    let timed: Option<(u64, f64)> = .None
+    let run = Played {}
+    while t < seconds * 1000.0 {
+        let second = t / 1000.0
+        if inside(m.hidden, second) is .Some(end) {
+            // A hidden page gets no frames.
+            t = (end * 1000.0 / period).ceil() * period
+            continue
+        }
+        while flight.front() is .Some(first) && first.finish + period <= t {
+            timed = .Some((first.number, first.ms))
+            let _ = flight.pop_front()
+        }
+        let scale = r.scale()
+        let gpu = m.cost(second, scale) * jitter(mut random, m.noise)
+        let work = m.cpu * jitter(mut random, m.noise)
+        let is_play = inside(m.menus, second) is .None
+        if r.frame(t, work, if m.has_timer { timed } else { .None }, is_play) is .Some(change) {
+            assert change.from == scale
+            run.changes.push(Rescaled { at: second, change })
+        }
+        frame += 1
+        gpu_free = std.f64.max(t + work, gpu_free) + gpu
+        flight.push_back(InFlight { number: frame, finish: gpu_free, ms: gpu })
+        before = latest
+        latest = .Some(gpu_free)
+        // The next frame waits for the page's thread, and for the frame before this one on the GPU (two in flight at
+        // most), then for the display's next beat.
+        let ready = t + work + m.other
+        if before is .Some(finish) { ready = std.f64.max(ready, finish) }
+        for hitch in m.hitches { if hitch.0 * 1000.0 >= t && hitch.0 * 1000.0 < t + period { ready += hitch.1 } }
+        let next = std.f64.max((ready / period - 1e-9).ceil() * period, t + period)
+        run.gaps.push((second, next - t))
+        t = next
+    }
+    run.last = r.scale()
+    run
+}
+
+priv const LEAST: f32 = 0.5
+priv const BUDGET_60: f64 = 1000.0 / 60.0
+
+priv fn fresh(ceiling: f32) -> Resolution { Resolution.new(LEAST, ceiling) }
+
+priv fn play_fresh(m: Machine, seconds: f64) -> Played {
+    let r = fresh(1.0)
+    play_on(m, seconds, mut r)
+}
+
+/// The rungs from `ceiling` down, as the controller makes them.
+priv fn rungs_of(ceiling: f32) -> Vec<f32> { fresh(ceiling).rungs.clone() }
+
+/// What the rung above `scale` would cost (more than anything at the ceiling).
+priv fn Machine.cost_above(m: Machine, scale: f32) -> f64 {
+    let cost: f64 = 1e300
+    for s in rungs_of(1.0) { if s > scale + 1e-6 { cost = m.cost(0.0, s) } }
+    cost
+}
+
+test "a fast card keeps the preset's own" {
+    for has_timer in [true, false] {
+        for hz in [60.0f64, 120.0, 144.0] { assert play_fresh(machine(hz, has_timer, 1.0, 3.0), 600.0).changes.len() == 0 }
+    }
+}
+
+test "a slow card gets smaller pictures and keeps up" {
+    for full in [9.0f64, 16.0, 25.0, 40.0, 60.0] {
+        for has_timer in [true, false] {
+            let m = machine(60.0, has_timer, 1.5, full)
+            let run = play_fresh(m, 600.0)
+            let scale = run.held(500.0, 600.0, 1.0)
+            if scale > LEAST { assert m.cost(0.0, scale) <= BUDGET_60 }
+            // And no smaller than it has to be.
+            assert m.cost_above(scale) > BUDGET_60 * if has_timer { GOOD.to_f64() * 0.9 } else { 0.6 }
+            // Changes are seen: few, and soon over.
+            assert run.changes.len() <= if has_timer { 3u64 } else { 10 }
+            if has_timer && run.changes.len() > 0 { assert run.changes[run.changes.len() - 1].at <= 15.0 }
+            let is_late = 1.5 + full > BUDGET_60
+            assert (run.scale_at(4.5, 1.0) < 1.0) == is_late
+        }
+    }
+}
+
+test "a fixed cost is learned and the step is not too timid" {
+    // Half the frame is fixed: an area-only guess would land too high and need a second step.
+    let m = machine(60.0, true, 10.0, 10.0)
+    let run = play_fresh(m, 600.0)
+    assert m.cost(0.0, run.last) <= BUDGET_60 && run.changes.len() <= 2
+    // Mostly fixed: only the least would fit, at nearly half the pixels for under a millisecond. It goes only as far as
+    // saves something worth seeing.
+    let m = machine(60.0, true, 15.0, 5.0)
+    let run = play_fresh(m, 600.0)
+    assert run.changes.len() <= 2 && m.cost(0.0, run.last) <= BUDGET_60 * 1.05 && run.last > 0.6
+}
+
+test "a slow CPU never lowers the resolution" {
+    for has_timer in [true, false] {
+        // The page's own work is the frame: the GPU has room; then it is slower than the display allows but keeps pace
+        // with the CPU.
+        for area in [8.0f64, 18.0] {
+            let run = play_fresh(Machine { cpu: 25.0, ..machine(60.0, has_timer, 2.0, area) }, 600.0)
+            assert run.changes.len() == 0
+        }
+    }
+}
+
+test "frames late for other reasons cost a step tried rarely" {
+    // The page's thread is held by work its laps do not see (the browser's own, a script): the frames are late, but
+    // drawing fewer pixels changes nothing.
+    for has_timer in [true, false] {
+        let run = play_fresh(Machine { cpu: 5.0, other: 16.0, ..machine(60.0, has_timer, 2.0, 6.0) }, 600.0)
+        assert run.last == 1.0 && run.changes.len() <= if has_timer { 0u64 } else { 6 }
+        // Only undone.
+        for c in run.changes { assert c.change.why != .Room }
+    }
+}
+
+test "noise does not make it wander" {
+    for has_timer in [true, false] {
+        let run = play_fresh(Machine { noise: 0.3, ..machine(60.0, has_timer, 2.0, 15.0) }, 600.0)
+        assert run.changes.len() <= if has_timer { 3u64 } else { 10 }
+        assert run.on_time(300.0, 600.0, BUDGET_60) > 0.9
+    }
+}
+
+test "a heavy moment passes and the full picture comes back" {
+    for has_timer in [true, false] {
+        let run = play_fresh(Machine { hz: 60.0, has_timer, gpu: .Heavy }, 200.0)
+        for c in run.changes { assert c.at >= 60.0 }
+        assert run.scale_at(63.5, 1.0) < 0.8
+        assert run.scale_at(if has_timer { 95.0 } else { 140.0 }, 1.0) == 1.0
+    }
+}
+
+test "whoever leaves a hard place soon sees sharply again" {
+    // Climbs keep failing, so it learns to wait; then an easy place.
+    let run = play_fresh(Machine { hz: 60.0, has_timer: true, gpu: .Uneven }, 200.0)
+    assert run.changes_between(0.0, 180.0) <= 8
+    assert run.scale_at(179.0, 1.0) < 1.0 && run.scale_at(195.0, 1.0) == 1.0
+}
+
+test "a fast display is chased only where it costs little" {
+    for has_timer in [true, false] {
+        // 100 frames a second on a 144 Hz display would need much less: it keeps its resolution.
+        for hz in [144.0f64, 120.0] { assert play_fresh(machine(hz, has_timer, 1.0, 9.0), 300.0).changes.len() == 0 }
+        // Far over it: 60 Hz is the budget.
+        let m = machine(144.0, has_timer, 2.0, 18.0)
+        let held = play_fresh(m, 600.0).held(500.0, 600.0, 1.0)
+        assert m.cost(0.0, held) <= BUDGET_60 && m.cost_above(held) > BUDGET_60 * 0.6
+    }
+    // A little over 144 Hz's budget: two rungs down buy the display's rate.
+    let m = machine(144.0, true, 1.0, 5.5)
+    let r = fresh(1.0)
+    let run = play_on(m, 300.0, mut r)
+    assert (r.refresh_ms - 1000.0 / 144.0).abs() < 0.1
+    assert run.last < 1.0 && run.last >= rungs_of(1.0)[FAST_RUNGS]
+    assert m.cost(0.0, run.last) <= 1000.0 / 144.0 && run.changes.len() <= 2
+}
+
+test "a slower display is learned" {
+    // A 30 Hz beat (a remote desktop, a browser saving power): frames at it are not late.
+    for has_timer in [true, false] {
+        let r = fresh(1.0)
+        let run = play_on(machine(30.0, has_timer, 2.0, 10.0), 600.0, mut r)
+        assert run.last == 1.0 && run.changes.len() <= 2 && (r.refresh_ms - 1000.0 / 30.0).abs() < 0.5
+    }
+}
+
+test "a hidden page, a menu and hitches change nothing" {
+    // Loads holding the page's thread every few seconds for a minute.
+    let hitches: Vec<(f64, f64)> = []
+    for i in 0u64..20 { hitches.push((200.0 + 3.0 * i.to_f64(), 180.0)) }
+    for has_timer in [true, false] {
+        let run = play_fresh(Machine {
+            hidden: [(100.0, 130.0), (400.0, 400.5)], menus: [(300.0, 330.0)], hitches: hitches.clone(),
+            ..machine(60.0, has_timer, 2.0, 20.0)
+        }, 600.0)
+        let settled = run.scale_at(99.0, 1.0)
+        assert settled < 1.0
+        if has_timer { assert run.changes_between(99.0, 600.0) == 0 }
+        for c in run.changes { if c.at >= 99.0 { assert c.change.why == .Room || c.change.to >= settled } }
+    }
+    // A machine at its ceiling, its frames held by loads: the hitches lower nothing.
+    let hitches: Vec<(f64, f64)> = []
+    for i in 0u64..60 { hitches.push((10.0 + 2.0 * i.to_f64(), 120.0)) }
+    assert play_fresh(Machine { hitches, ..machine(60.0, false, 2.0, 9.0) }, 200.0).changes.len() == 0
+}
+
+test "a changed preset starts afresh and keeps the display" {
+    let r = fresh(1.25)
+    assert play_on(machine(144.0, true, 2.0, 30.0), 60.0, mut r).last < 1.0
+    let refresh = r.refresh_ms
+    r.restart(0.7)
+    assert r.scale() == 0.7 && r.refresh_ms == refresh
+    // Never above the ceiling, never below the least.
+    for ceiling in [0.4f32, 0.5, 0.7, 1.0, 1.25, 2.0] {
+        let all = rungs_of(ceiling)
+        for i in 1..all.len() { assert all[i - 1] > all[i] }
+        assert all[0] == std.f32.max(ceiling, LEAST) && all[all.len() - 1] == LEAST
+    }
+    // A card far too slow (ten frames a second) ends at the least, or a rung that costs nearly as little.
+    let last = play_fresh(machine(60.0, true, 2.0, 100.0), 120.0).last
+    assert last <= rungs_of(1.0)[rungs_of(1.0).len() - 2]
+}
+
+test "strange times choose something sound" {
+    let (r, all, now) = (fresh(1.0), rungs_of(1.0), 0.0f64)
+    let (nan, inf) = (std.f64.NAN, std.f64.INFINITY)
+    let (gaps, odds) = ([16.7f64, 0.0, -5.0, nan, inf, 1e300, 16.7, 1e-9], [nan, -1.0f64, 0.0, inf, 1e30])
+    for i in 0u64..5000 {
+        now += gaps[i % 8]
+        let _ = r.frame(now, odds[i % 5], .Some((i, odds[i % 5])), true)
+        assert all.contains(r.scale())
+        if !now.is_finite() { now = 0.0 }
+    }
+}

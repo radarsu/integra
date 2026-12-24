@@ -1,0 +1,107 @@
+/// What passes draw into, clear, resolve and throw away, and the framebuffers that takes.
+namespace ig.webgl
+
+priv fn put_double(mut words: Vec<u32>, x: f64) {
+    words.push((x.to_bits() & 0xFFFF_FFFF).to_u32())
+    words.push((x.to_bits() >> 32).to_u32())
+}
+
+/// A pass that clears each target (a view, the view it is resolved to or 0, and 1 to keep it, 2 to throw it
+/// away) to `color`, and closes.
+pub fn Tape.cleared(mut t: Tape, targets: [(u32, u32, u32)], color: [f64; 4]) {
+    let words: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0, ig.gpu.NO_QUERY, ig.gpu.NO_QUERY, targets.len().to_u32()]
+    for (view, resolve, store) in targets {
+        for word in [view, resolve, ig.gpu.NO_SLICE, 2, store] { words.push(word) }
+        for x in color { put_double(mut words, x) }
+    }
+    t.add(.Encode, [0, 0, 0, 0])
+    t.add(.RenderPass, words)
+    t.end()
+}
+
+/// A texture of 8 by 8 texels with `mips`, `samples` a texel, and a view of its largest mip after it.
+pub fn Tape.target(mut t: Tape, id: u32, format: ig.gpu.TextureFormat, usage: u32, mips: u32, samples: u32) {
+    t.add(.Texture, [
+        id, usage | ig.gpu.TextureUsage.RENDER_ATTACHMENT, 2, 8, 8, 1, format.code(), mips, samples, 0, 0, 0
+    ])
+    t.add(.View, [id + 1, id, 0, 2, 0, 1, 0, 1, 0, 0, 0])
+}
+
+test "four samples a texel are resolved, then thrown away" {
+    let heard = ear()
+    provide { Gl.Heard(heard.share()) } {
+        let s = opened(heard)
+        let internal = gl_format(.Rgba8Unorm).internal
+        let t = tape()
+        t.target(20, .Rgba8Unorm, 0, 1, 4)
+        t.target(22, .Rgba8Unorm, ig.gpu.TextureUsage.TEXTURE_BINDING, 1, 1)
+        t.cleared([(21, 23, 2)], [0.0, 0.0, 0.0, 1.0])
+        assert play(mut s, heard, move t).is_empty()
+        let calls = said(heard)
+        assert calls.contains("renderbuffer_storage 4 $internal 8 8")
+        calls.retain { call =>
+            ["bind_framebuffer", "read_buffer", "blit", "invalidate"].any { name => call.starts_with(name) }
+        }
+        let (drawn, resolved) = (s.framebuffers[0].raw, s.framebuffers[1].raw)
+        assert calls == [
+            "bind_framebuffer $DRAW_FRAMEBUFFER $drawn", "bind_framebuffer $DRAW_FRAMEBUFFER $resolved"
+            "bind_framebuffer $READ_FRAMEBUFFER $drawn", "read_buffer $COLOR_ATTACHMENT0", "blit 8 8 false"
+            "bind_framebuffer $DRAW_FRAMEBUFFER $drawn", "invalidate 1 false"
+        ]
+        // Shaders read no such texture.
+        let t = tape()
+        t.target(24, .Rgba8Unorm, ig.gpu.TextureUsage.TEXTURE_BINDING, 1, 4)
+        let answers = play(mut s, heard, move t)
+        assert answers[0].contains("several samples a texel, at most 4, are only to be drawn into in WebGL2")
+    }
+    std.sync.Shared.release_mutex(move heard)
+}
+
+test "a target of integers is cleared to integers" {
+    let heard = ear()
+    provide { Gl.Heard(heard.share()) } {
+        let s = opened(heard)
+        let t = tape()
+        t.target(20, .Rgba8Uint, 0, 1, 1)
+        t.target(22, .R32Sint, 0, 1, 1)
+        t.target(24, .Rgba8Snorm, 0, 1, 1)
+        t.cleared([(21, 0, 1), (23, 0, 1), (25, 0, 1)], [-3.0, 7.0, 0.0, 1.0])
+        assert play(mut s, heard, move t).is_empty()
+        let (less, seven, one) = ((-3.0f32).to_bits(), 7.0f32.to_bits(), 1.0f32.to_bits())
+        assert said_of(heard, ["draw_buffers", "clear_color"]) == [
+            "draw_buffers 3", "clear_color 0 uint 0 7 0 1", "clear_color 1 sint ${(-3i32).to_u32()} 7 0 1"
+            "clear_color 2 float $less $seven 0 $one"
+        ]
+    }
+    std.sync.Shared.release_mutex(move heard)
+}
+
+test "a mip chain is drawn with one framebuffer, which the next one takes over" {
+    let heard = ear()
+    provide { Gl.Heard(heard.share()) } {
+        let s = opened(heard)
+        for round in 0..2 {
+            let t = tape()
+            t.target(20, .Rgba8Unorm, ig.gpu.TextureUsage.TEXTURE_BINDING, 4, 1)
+            for mip in 1..4u32 { t.add(.View, [21 + mip, 20, 0, 2, mip, 1, 0, 1, 0, 0, 0]) }
+            for mip in 0..4u32 { t.cleared([(21 + mip, 0, 1)], [0.0; 4]) }
+            for id in 20..25u32 { t.add(.Release, [id]) }
+            assert play(mut s, heard, move t).is_empty()
+            let calls = said_of(heard, ["create framebuffer", "attach_texture", "draw_buffers", "delete framebuffer"])
+            // Four mips and nothing at the end, each attached to the one framebuffer.
+            let attached = calls.count({ call => call.starts_with("attach_texture $COLOR_ATTACHMENT0 $TEXTURE_2D") })
+            assert attached == 5 && calls[calls.len() - 1] == "attach_texture $COLOR_ATTACHMENT0 $TEXTURE_2D 0 0"
+            assert calls.len() == if round == 0 { 7 } else { 5 }
+            assert s.spares.len() == 1 && s.framebuffers.len() == 0
+        }
+        // Of many at once only a few are kept.
+        let t = tape()
+        for i in 0..6u32 { t.target(30 + i * 2, .Rgba8Unorm, 0, 1, 1) }
+        for i in 0..6u32 { t.cleared([(31 + i * 2, 0, 1)], [0.0; 4]) }
+        for i in 0..12u32 { t.add(.Release, [30 + i]) }
+        assert play(mut s, heard, move t).is_empty()
+        assert said_of(heard, ["create framebuffer", "delete framebuffer"]).len() == 5 + 2
+        assert s.spares.len() == MOST_SPARES
+    }
+    std.sync.Shared.release_mutex(move heard)
+}

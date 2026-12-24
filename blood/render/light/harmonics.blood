@@ -1,0 +1,114 @@
+/// The ambient light: the sky's radiance in every direction as order-2 spherical harmonics. And the grade's colour
+/// balance, by day and in dim light.
+namespace ig.render
+
+/// The directions a sky is sampled in: one a cell of an equirectangular grid.
+priv const SKY_ROWS: u64 = 24
+priv const SKY_COLUMNS: u64 = 48
+
+/// The gradient sky's radiance in direction `d` (unit), without the sun disc and clouds. Must match `gradient_sky` in
+/// common.wgsl.
+pub fn gradient_radiance(lighting: Lighting, d: ig.math.Vec3) -> ig.math.Vec3 {
+    let sky = lighting.sky
+    let down = 1.0 - d.y.max(0.0)
+    let t = 1.0 - down * down * down
+    let above = 1.0 - ig.math.smoothstep(0.0, 0.12, -d.y)
+    let sun = lighting.sun.direction.normalize_or_zero()
+    let cosine = d.dot(sun)
+    let rayleigh = 0.82 + 0.32 * cosine * cosine
+    let glow = phase_hg(cosine, 0.72) + 0.25 * phase_hg(cosine, 0.94)
+    let side = 0.5 + 0.5 * level_direction(d).dot(level_direction(sun))
+    let low = (1.0 - t) * (1.0 - t)
+    let band = low * low * side * side
+    let clear = sky.horizon.add(sky.zenith.sub(sky.horizon).scale(t).scale(rayleigh))
+    let c = clear.add(sky.ground.sub(clear).scale(1.0 - above))
+    c.add(lighting.sun.rgb().scale(sky.haze).scale(glow + band * 0.06).scale(above))
+}
+
+priv fn level_direction(v: ig.math.Vec3) -> ig.math.Vec3 { ig.math.vec3(v.x + 1e-5, 0.0, v.z).normalize_or_zero() }
+
+/// A sky's diffuse light, convolved with the cosine lobe and divided by π, with the basis' constants folded in:
+/// evaluating it at a normal (`sh_irradiance` in common.wgsl) gives the light a white diffuse surface reflects.
+/// `sample` is the radiance in a direction, which is its row and column's: from straight up, and from +X towards +Z.
+pub fn project_sky(sample: |ig.math.Vec3, u64, u64| -> ig.math.Vec3) -> [ig.math.Vec4; 9] {
+    let sums: [ig.math.Vec3; 9] = [ig.math.Vec3.ZERO; 9]
+    let pi = std.f32.PI
+    for row in 0..SKY_ROWS {
+        let (s, y) = ig.math.sin_cos((row.to_f32() + 0.5) / SKY_ROWS.to_f32() * pi)
+        let weight = s * (pi / SKY_ROWS.to_f32()) * (2.0 * pi / SKY_COLUMNS.to_f32())
+        for column in 0..SKY_COLUMNS {
+            let (sp, cp) = ig.math.sin_cos((column.to_f32() + 0.5) / SKY_COLUMNS.to_f32() * 2.0 * pi)
+            let x = s * cp
+            let z = s * sp
+            let l = sample(.{ x, y, z }, row, column)
+            let basis: [f32; 9] = [
+                SH_BASIS[0], SH_BASIS[1] * y, SH_BASIS[2] * z, SH_BASIS[3] * x, SH_BASIS[4] * x * y
+                SH_BASIS[5] * y * z, SH_BASIS[6] * (3.0 * z * z - 1.0), SH_BASIS[7] * x * z
+                SH_BASIS[8] * (x * x - y * y)
+            ]
+            for i in 0..9 { sums[i] = sums[i].add(l.scale(basis[i]).scale(weight)) }
+        }
+    }
+    let out: [ig.math.Vec4; 9] = [ig.math.Vec4 {}; 9]
+    for i in 0..9 {
+        // The cosine lobe's band over π.
+        let band = if i == 0 { 1.0 } else if i < 4 { 2.0 / 3.0 } else { 0.25 }
+        out[i] = extended(sums[i].scale(band).scale(SH_BASIS[i]), 0.0)
+    }
+    out
+}
+
+priv const SH_BASIS: [f32; 9] = [
+    0.282095, 0.488603, 0.488603, 0.488603, 1.092548, 1.092548, 0.315392, 1.092548, 0.546274
+]
+
+/// The sky's harmonics, kept until something the ambient light comes from changes: not the clouds' shape, the mist,
+/// the grade or the camera.
+pub struct SkyHarmonics { priv key: Option<SkyKey> = .None, priv made: [ig.math.Vec4; 9] = [ig.math.Vec4 {}; 9] }
+
+@derive(Copy, Eq)
+priv struct SkyKey {
+    sun: DirectionalLight
+    zenith: ig.math.Vec3
+    horizon: ig.math.Vec3
+    ground: ig.math.Vec3
+    haze: f32
+    air: Option<Air>
+    ground_haze: f32
+    coverage: f32
+}
+
+pub fn SkyHarmonics.of(mut h: SkyHarmonics, mut models: AirModels, lighting: Lighting) -> [ig.math.Vec4; 9] {
+    let sky = lighting.sky
+    let key = SkyKey {
+        sun: lighting.sun, zenith: sky.zenith, horizon: sky.horizon, ground: sky.ground, haze: sky.haze, air: sky.air
+        ground_haze: lighting.fog.haze, coverage: sky.clouds.coverage
+    }
+    if h.key != .Some(key) {
+        h.key = .Some(key)
+        h.made = if models.sky(sky, lighting.fog.haze) is .Some((tables, model)) {
+            project_sky(|d, _, _| models.tables_at(tables).ambient(model, sky, d))
+        } else {
+            project_sky(|d, _, _| gradient_radiance(lighting, d))
+        }
+    }
+    h.made
+}
+
+/// White-balance multipliers for a temperature and tint (small shifts, normalised to keep luminance).
+pub fn white_balance(temperature: f32, tint: f32) -> ig.math.Vec3 {
+    let t = temperature.clamp(-1.0, 1.0)
+    let g = tint.clamp(-1.0, 1.0)
+    let m = ig.math.vec3(1.0 + 0.18 * t - 0.05 * g, 1.0 + 0.1 * g, 1.0 - 0.22 * t - 0.05 * g)
+    let luma = light_luminance(m)
+    ig.math.vec3(m.x / luma, m.y / luma, m.z / luma)
+}
+
+/// What a night grade does to dim light, for `night_dim` in tone.wgsl: the white balance's change at full dimness (a
+/// ratio to the grade's own) and the share of saturation lost.
+pub fn night_dim(grade: Grade) -> ig.math.Vec4 {
+    let night = grade.night.clamp(0.0, 1.0)
+    let day = white_balance(grade.temperature, grade.tint)
+    let cool = white_balance(grade.temperature - NIGHT_COOL * night, grade.tint)
+    vec4(cool.x / day.x, cool.y / day.y, cool.z / day.z, NIGHT_DESATURATE * night)
+}

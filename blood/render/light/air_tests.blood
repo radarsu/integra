@@ -1,0 +1,153 @@
+/// The atmosphere as the CPU works it out: coarser than the shaders sample it but within reach of them, blue overhead
+/// and warm low down, and the Rust's own numbers (`golden/light_air.bin`, `oracle-render light`) to within what the
+/// platform's `exp` and `powf` leave.
+namespace ig.render
+
+/// The shaders' (air_luts.wgsl).
+priv const GPU_SAMPLING: AirSampling = AirSampling {
+    transmittance_steps: 40, multiple_rays: 64, multiple_steps: 20, sky_steps: 32
+}
+/// How far the CPU's coarser sampling may leave each channel from the shaders', as a share of it.
+priv const SAMPLINGS_AGREE: f32 = 0.03
+
+priv fn clear_day(elevation: f32) -> Lighting {
+    let models = AirModels {}
+    let day = Daytime.sun_at(.{ elevation, azimuth: 130.0 })
+    models.outdoors(Outdoors { fog: Fog { haze: 0.0011 }, ..Outdoors.fair(day) })
+}
+
+test "the CPU samples the shaders' air more coarsely and within reach of it" {
+    let wgsl = provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        std.sys.Fs.read_text("../crates/render/src/shaders/air_luts.wgsl")?
+    }
+    let theirs = GPU_SAMPLING
+    let ours = CPU_SAMPLING
+    for (name, count, own) in [
+        ("TRANSMITTANCE_STEPS", theirs.transmittance_steps, ours.transmittance_steps)
+        ("MULTIPLE_RAYS", theirs.multiple_rays, ours.multiple_rays)
+        ("MULTIPLE_STEPS", theirs.multiple_steps, ours.multiple_steps), ("SKY_STEPS", theirs.sky_steps, ours.sky_steps)
+    ] {
+        assert wgsl.contains("const ${name}: i32 = ${count};")
+        assert own <= count
+    }
+    for haze in [0.0005f32, 0.003] {
+        let medium = AirMedium.of(Atmosphere {}, haze)
+        let coarse = AirTables.new(medium, ours)
+        let fine = AirTables.new(medium, theirs)
+        for elevation in [-8.0f32, -2.0, 2.0, 10.0, 30.0, 60.0] {
+            let time = Daytime.sun_at(.{ elevation, azimuth: 130.0 })
+            let a = coarse.model(time)
+            let b = fine.model(time)
+            for (what, x, y) in [
+                ("zenith", a.zenith, b.zenith), ("horizon", a.horizon, b.horizon), ("ground", a.ground, b.ground)
+                ("sky irradiance", a.sky_irradiance, b.sky_irradiance), ("sun", a.sunlight.rgb(), b.sunlight.rgb())
+            ] {
+                for (p, q) in [(x.x, y.x), (x.y, y.y), (x.z, y.z)] {
+                    if (p - q).abs() / q.abs().max(1e-6) > SAMPLINGS_AGREE {
+                        std.r#test.fail_msg("${what} at ${elevation}° in haze ${haze}: ${p} against ${q}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "bearings round trip" {
+    let back = Bearing.of(Bearing { elevation: 35.0, azimuth: 120.0 }.direction())
+    assert (back.elevation - 35.0).abs() < 1e-3 && (back.azimuth - 120.0).abs() < 1e-3
+}
+
+test "the sky is blue overhead and the low sun warm" {
+    let noon = clear_day(50.0)
+    let z = noon.sky.zenith
+    assert z.z > z.y && z.y > z.x
+    let low = clear_day(4.0)
+    assert low.sun.color.z / low.sun.color.x < noon.sun.color.z / noon.sun.color.x
+    assert low.sun.intensity < noon.sun.intensity
+}
+
+test "dusk is darker but exposed up and cooler" {
+    let noon = clear_day(50.0)
+    let dusk = clear_day(-5.0)
+    assert dusk.grade.exposure > noon.grade.exposure + 2.0
+    assert dusk.grade.temperature <= noon.grade.temperature
+    // The moon is the key light once the sun is down.
+    assert dusk.sun.direction.y > 0.0
+}
+
+/// What the oracle drew its days from.
+priv fn oracle_day(mut r: Lcg, k: u64) -> Outdoors {
+    let sun = Bearing { elevation: -20.0 + k.to_f32() * 4.0, azimuth: r.unit() * 360.0 }
+    let moon_up = r.signed() * 60.0
+    let moon = Bearing { elevation: moon_up, azimuth: r.unit() * 360.0 }
+    let rayleigh = 0.5 + r.unit()
+    let turbidity = r.unit() * 4.0
+    let warm = 0.8 + r.unit() * 0.3
+    let aerosol = ig.math.vec3(warm, 0.9, 0.5 + 0.5 * r.unit())
+    let anisotropy = r.unit()
+    let ozone = r.unit() * 2.0
+    let ground = ig.math.vec3(r.unit() * 0.4, 0.2, 0.1)
+    let drawn = Atmosphere { rayleigh, turbidity, aerosol, anisotropy, ozone, ground }
+    let o = Outdoors.fair(Daytime { sun, moon, moon_light: r.unit() })
+    o.atmosphere = if k % 3 == 0 { Atmosphere {} } else { drawn }
+    o.fog.haze = r.unit() * 0.004
+    o.clouds.coverage = r.unit()
+    o
+}
+
+priv struct GoldenNumbers { of: Vec<f32>, at: u64 = 0 }
+
+/// The next of them are `values`, each to within `within` of its size, or of the largest's beside it.
+priv fn assert_next(mut g: GoldenNumbers, what: str, values: [f32], within: f32) needs { std.r#test.Asserts } {
+    let size: f32 = 1e-4
+    for i in 0..values.len() { size = size.max(g.of[g.at + i].abs()) }
+    for i in 0..values.len() {
+        let golden = g.of[g.at + i]
+        if (values[i] - golden).abs() > size * within {
+            std.r#test.fail_msg("number ${g.at + i}, ${what}: ${values[i]}, the rust's ${golden}")
+        }
+    }
+    g.at += values.len()
+}
+
+test "the air, its days and its harmonics are the Rust's" {
+    let numbers = provide { std.sys.SystemEnv, std.sys.SystemFs } { golden_numbers("air")? }
+    let g = GoldenNumbers { of: numbers }
+    let models = AirModels {}
+    let r = Lcg { state: 1234 }
+    let close: f32 = 2e-5
+    for k in 0..20 {
+        let o = oracle_day(mut r, k)
+        let l = models.outdoors(o)
+        let (tables, m) = models.sky(l.sky, l.fog.haze) ?? fail std.NotFound {}
+        for (what, v) in [
+            ("sun", l.sun.direction), ("its colour", l.sun.color), ("zenith", l.sky.zenith)
+            ("horizon", l.sky.horizon), ("ground", l.sky.ground)
+        ] { assert_next(mut g, what, [v.x, v.y, v.z], close) }
+        assert_next(mut g, "intensity", [l.sun.intensity], close)
+        assert_next(mut g, "haze", [l.sky.haze], close)
+        assert_next(mut g, "lamps", [l.lamps], close)
+        assert_next(mut g, "exposure", [l.grade.exposure, l.grade.night], close)
+        for _ in 0..12 {
+            let d = r.vec3(1.0).normalize_or_zero()
+            let t = models.tables_at(tables)
+            let radiance = t.radiance(m, d)
+            assert_next(mut g, "radiance", [radiance.x, radiance.y, radiance.z], close)
+            let ambient = t.ambient(m, l.sky, d)
+            assert_next(mut g, "ambient", [ambient.x, ambient.y, ambient.z], close)
+            let plain = gradient_radiance(Lighting { sky: Sky { air: .None, ..l.sky }, ..l }, d)
+            assert_next(mut g, "gradient", [plain.x, plain.y, plain.z], close)
+        }
+        if k % 4 == 0 {
+            let harmonics = SkyHarmonics {}
+            let sh = harmonics.of(mut models, l)
+            for band in sh { assert_next(mut g, "harmonics", [band.x, band.y, band.z, band.w], 1e-4) }
+        }
+        let temperature = r.signed()
+        let balance = white_balance(temperature, r.signed())
+        assert_next(mut g, "balance", [balance.x, balance.y, balance.z], close)
+        let dim = night_dim(l.grade)
+        assert_next(mut g, "dim", [dim.x, dim.y, dim.z, dim.w], close)
+    }
+    assert g.at == g.of.len()
+}

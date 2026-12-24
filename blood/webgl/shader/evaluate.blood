@@ -1,0 +1,386 @@
+/// Arithmetic on constants: what WGSL's operators and functions give for scalars known when a shader is
+/// read, or when a pipeline sets its overrides. Floats are worked out in `f64` and rounded to `f32` after
+/// every step, which for `+ - * /` and the square root is what `f32` arithmetic gives.
+namespace ig.webgl.shader
+
+/// A constant operand: where its scalars start, and its type.
+@derive(Copy)
+priv struct Term { value: u32, of: Type }
+
+@inline priv fn float_of(bits: u64) -> f64 { f64.from_bits(bits) }
+@inline priv fn whole_of(bits: u64) -> i64 { bits.to_i64() }
+@inline priv fn truth(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+/// `x` as a `scalar` holds it; WGSL has no constant that is infinite or not a number.
+@inline
+priv fn rounded(scalar: u32, x: f64, at: u32) -> u64 fails { Fault } {
+    let y = if scalar == F32 { x.to_f32().to_f64() } else { x }
+    if !y.is_finite() || (scalar == F16 && y.abs() > 65504.0) { unbounded(scalar, x, at)? }
+    y.to_bits()
+}
+
+@cold
+priv fn unbounded(scalar: u32, x: f64, at: u32) fails { Fault } {
+    if x.is_nan() { fail Fault { at, message: "this constant is not a number" } }
+    fail Fault { at, message: "this constant is too large for ${scalar_name(scalar)}" }
+}
+
+/// The low 32 bits of `x` as `scalar`, [[I32]] or [[U32]], reads them.
+@inline
+priv fn wrapped(scalar: u32, x: i64) -> u64 {
+    if scalar == I32 { x.to_u32().to_i32().to_i64().to_u64() } else { x.to_u32().to_u64() }
+}
+
+/// `a op b` for one pair of scalars.
+priv fn combine(op: Op, scalar: u32, a: u64, b: u64, at: u32) -> u64 fails { Fault } {
+    if is_float(scalar) {
+        let x = float_of(a)
+        let y = float_of(b)
+        return match op {
+            .Add => rounded(scalar, x + y, at)?,
+            .Subtract => rounded(scalar, x - y, at)?,
+            .Multiply => rounded(scalar, x * y, at)?,
+            .Divide => rounded(scalar, x / y, at)?,
+            .Remainder => rounded(scalar, x % y, at)?,
+            .Less => truth(x < y),
+            .LessEqual => truth(x <= y),
+            .Greater => truth(x > y),
+            .GreaterEqual => truth(x >= y),
+            .Equal => truth(x == y),
+            _ => truth(x != y),
+        }
+    }
+    let x = whole_of(a)
+    let y = whole_of(b)
+    match op {
+        .Add | .Subtract | .Multiply => {
+            if scalar == ABSTRACT_INT { return checked(op, x, y, at)? }
+            let exact = match op {
+                .Add => x.wrapping_add(y),
+                .Subtract => x.wrapping_sub(y),
+                _ => x.wrapping_mul(y),
+            }
+            wrapped(scalar, exact)
+        }
+        .Divide | .Remainder => {
+            let least = if scalar == I32 { -0x8000_0000i64 } else { i64.MIN }
+            if y == 0 { fail Fault { at, message: "division by zero" } }
+            if x == least && y == -1 { fail Fault { at, message: "this division overflows" } }
+            (if op == .Divide { x / y } else { x % y }).to_u64()
+        }
+        .And | .AndAnd => a & b,
+        .Or | .OrOr => a | b,
+        .Xor => a ^ b,
+        .ShiftLeft | .ShiftRight => shifted(op, scalar, x, y, at)?,
+        .Less => truth(x < y),
+        .LessEqual => truth(x <= y),
+        .Greater => truth(x > y),
+        .GreaterEqual => truth(x >= y),
+        .Equal => truth(a == b),
+        _ => truth(a != b),
+    }
+}
+
+/// Integers without a type of their own must fit in 64 bits at every step.
+priv fn checked(op: Op, x: i64, y: i64, at: u32) -> u64 fails { Fault } {
+    let out = match op {
+        .Add => try x.checked_add(y),
+        .Subtract => try x.checked_sub(y),
+        _ => try x.checked_mul(y),
+    }
+    match out {
+        .Ok(z) => z.to_u64(),
+        .Err(_) => fail Fault { at, message: "this constant is too large for an integer" },
+    }
+}
+
+priv fn shifted(op: Op, scalar: u32, x: i64, by: i64, at: u32) -> u64 fails { Fault } {
+    let width: i64 = if scalar == ABSTRACT_INT { 64 } else { 32 }
+    if by < 0 || by >= width { fail Fault { at, message: "shifted by $by: `${scalar_name(scalar)}` has $width bits" } }
+    if op == .ShiftRight { return (x >> by).to_u64() }
+    let out = x << by
+    let kept = if scalar == ABSTRACT_INT { out } else { whole_of(wrapped(scalar, out)) }
+    if kept >> by != x { fail Fault { at, message: "this shift loses bits of the constant" } }
+    kept.to_u64()
+}
+
+/// Appends the value of `left op right`, whose types the checker has matched; where it starts.
+priv fn evaluate_binary(mut numbers: Vec<u64>, op: Op, left: Term, right: Term, at: u32) -> u32 fails { Fault } {
+    let start = numbers.len().to_u32()
+    let scalar = left.of.scalar.to_u32()
+    if op == .Multiply && (left.of.kind == .Matrix || right.of.kind == .Matrix) && left.of.kind != .Scalar
+        && right.of.kind != .Scalar {
+        multiply_matrices(mut numbers, left, right, at)?
+        return start
+    }
+    let a_step: u32 = if left.of.leaves == 1 { 0 } else { 1 }
+    let b_step: u32 = if right.of.leaves == 1 { 0 } else { 1 }
+    for i in 0..std.num.max(left.of.leaves, right.of.leaves) {
+        numbers.push(combine(op, scalar, numbers[left.value + i * a_step], numbers[right.value + i * b_step], at)?)
+    }
+    start
+}
+
+/// A matrix by a matrix or a vector, or a vector by a matrix.
+priv fn multiply_matrices(mut numbers: Vec<u64>, left: Term, right: Term, at: u32) fails { Fault } {
+    let scalar = left.of.scalar.to_u32()
+    // A vector on the left is a matrix of one row, on the right one of one column.
+    let rows: u32 = if left.of.kind == .Matrix { left.of.rows.to_u32() } else { 1 }
+    let inner: u32 = left.of.n.to_u32()
+    let columns: u32 = if right.of.kind == .Matrix { right.of.n.to_u32() } else { 1 }
+    for column in 0..columns {
+        for row in 0..rows {
+            let sum = float_of(0)
+            for k in 0..inner {
+                let product = rounded(scalar, float_of(numbers[left.value + k * rows + row])
+                    * float_of(numbers[right.value + column * inner + k]), at)?
+                sum = if k == 0 { float_of(product) } else { float_of(rounded(scalar, sum + float_of(product), at)?) }
+            }
+            numbers.push(sum.to_bits())
+        }
+    }
+}
+
+/// Appends `-x`, `!x` or `~x`; where it starts.
+priv fn evaluate_unary(mut numbers: Vec<u64>, op: Op, term: Term, at: u32) -> u32 fails { Fault } {
+    let start = numbers.len().to_u32()
+    let scalar = term.of.scalar.to_u32()
+    for i in 0..term.of.leaves {
+        let x = numbers[term.value + i]
+        numbers.push(match op {
+            .Not => 1 - x,
+            .BitNot => if scalar == ABSTRACT_INT { x ^ u64.MAX } else { wrapped(scalar, whole_of(x ^ u64.MAX)) },
+            _ => if is_float(scalar) {
+                (-float_of(x)).to_bits()
+            } else if scalar == ABSTRACT_INT {
+                checked(.Subtract, 0, whole_of(x), at)?
+            } else {
+                wrapped(scalar, 0i64.wrapping_sub(whole_of(x)))
+            },
+        })
+    }
+    start
+}
+
+/// Whether a value of `from` becomes one of `to` without being asked.
+@inline
+priv fn converts(from: u32, to: u32) -> bool {
+    match from {
+        ABSTRACT_INT => to != BOOL && to != VOID,
+        ABSTRACT_FLOAT => to == F32 || to == F16 || to == ABSTRACT_FLOAT,
+        _ => from == to,
+    }
+}
+
+/// A scalar without a type of its own as one of `to`, which must hold it.
+priv fn converted(bits: u64, from: u32, to: u32, at: u32) -> u64 fails { Fault } {
+    if from == ABSTRACT_FLOAT { return rounded(to, float_of(bits), at)? }
+    let x = whole_of(bits)
+    if is_float(to) { return rounded(to, x.to_f64(), at)? }
+    let fits = match to {
+        I32 => x >= -0x8000_0000 && x <= 0x7fff_ffff,
+        U32 => x >= 0 && x <= 0xffff_ffff,
+        _ => true,
+    }
+    if !fits { fail Fault { at, message: "`$x` does not fit in ${scalar_name(to)}" } }
+    bits
+}
+
+/// What `to(x)` makes of a scalar of another type.
+priv fn cast(bits: u64, from: u32, to: u32, at: u32) -> u64 fails { Fault } {
+    if from == to { return bits }
+    if to == BOOL { return truth(if is_float(from) { float_of(bits) != 0.0 } else { bits != 0 }) }
+    if is_float(to) {
+        return rounded(to, if is_float(from) { float_of(bits) } else { whole_of(bits).to_f64() }, at)?
+    }
+    if is_float(from) {
+        let x = float_of(bits)
+        return if to == U32 { x.to_u32_sat().to_u64() } else { x.to_i32_sat().to_i64().to_u64() }
+    }
+    if from == ABSTRACT_INT { return converted(bits, from, to, at)? }
+    wrapped(to, whole_of(bits))
+}
+
+/// Appends `count` scalars from `value` on, converted ([[converted]], or if `asked` for [[cast]]).
+priv fn evaluate_conversion(
+    mut numbers: Vec<u64>, value: u32, count: u32, from: u32, to: u32, asked: bool, at: u32,
+) -> u32 fails { Fault } {
+    let start = numbers.len().to_u32()
+    for i in 0..count {
+        let bits = numbers[value + i]
+        numbers.push(if asked { cast(bits, from, to, at)? } else { converted(bits, from, to, at)? })
+    }
+    start
+}
+
+/// Appends the value of a function whose operands are constant, or nothing if it is not one worked out
+/// here; whether it did. `scalar` is what all its numbers are.
+priv fn evaluate_builtin(
+    mut numbers: Vec<u64>, builtin: Builtin, terms: [Term; 4], count: u64, at: u32,
+) -> bool fails { Fault } {
+    let x = terms[0]
+    let y = terms[1]
+    let scalar = x.of.scalar.to_u32()
+    let n = x.of.leaves
+    match builtin {
+        .All | .Any => {
+            let held: u32 = 0
+            for i in 0..n { held += numbers[x.value + i].to_u32() }
+            numbers.push(truth(if builtin == .All { held == n } else { held > 0 }))
+        }
+        .Select => {
+            let chooser = terms[2]
+            for i in 0..n {
+                let chosen = numbers[chooser.value + if chooser.of.leaves == 1 { 0 } else { i }] == 1
+                numbers.push(numbers[if chosen { y.value + i } else { x.value + i }])
+            }
+        }
+        .Dot => numbers.push(sum_of_products(numbers, scalar, x.value, y.value, n, at)?),
+        .Length => {
+            let squared = sum_of_products(numbers, scalar, x.value, x.value, n, at)?
+            numbers.push(if n == 1 {
+                float_of(numbers[x.value]).abs().to_bits()
+            } else {
+                rounded(scalar, float_of(squared).sqrt(), at)?
+            })
+        }
+        .Distance => {
+            let between = evaluate_binary(mut numbers, .Subtract, x, y, at)?
+            let squared = sum_of_products(numbers, scalar, between, between, n, at)?
+            let length = if n == 1 { float_of(numbers[between]).abs() } else { float_of(squared).sqrt() }
+            numbers.push(rounded(scalar, length, at)?)
+        }
+        .Normalize => {
+            let squared = sum_of_products(numbers, scalar, x.value, x.value, n, at)?
+            let length = float_of(rounded(scalar, float_of(squared).sqrt(), at)?)
+            for i in 0..n { numbers.push(rounded(scalar, float_of(numbers[x.value + i]) / length, at)?) }
+        }
+        .Cross => {
+            for i in 0u32..3 {
+                let j = (i + 1) % 3
+                let k = (i + 2) % 3
+                let p = combine(.Multiply, scalar, numbers[x.value + j], numbers[y.value + k], at)?
+                let q = combine(.Multiply, scalar, numbers[x.value + k], numbers[y.value + j], at)?
+                numbers.push(combine(.Subtract, scalar, p, q, at)?)
+            }
+        }
+        .Transpose => {
+            let rows = x.of.rows.to_u32()
+            for row in 0..rows {
+                for column in 0..x.of.n.to_u32() { numbers.push(numbers[x.value + column * rows + row]) }
+            }
+        }
+        _ => {
+            for i in 0..n {
+                let values: [u64; 3] = [0; 3]
+                for k in 0..std.num.min(count, 3) {
+                    values[k] = numbers[terms[k].value + if terms[k].of.leaves == 1 { 0 } else { i }]
+                }
+                if is_float(scalar) {
+                    let result = float_function(builtin, float_of(values[0]), float_of(values[1]), float_of(values[2]))
+                    let .Some(result) = result else { return false }
+                    numbers.push(rounded(scalar, result, at)?)
+                } else {
+                    let .Some(result) = whole_function(builtin, scalar, values) else { return false }
+                    numbers.push(result)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn sum_of_products(numbers: Vec<u64>, scalar: u32, a: u32, b: u32, n: u32, at: u32) -> u64 fails { Fault } {
+    let sum: u64 = 0
+    for i in 0..n {
+        let product = combine(.Multiply, scalar, numbers[a + i], numbers[b + i], at)?
+        sum = if i == 0 { product } else { combine(.Add, scalar, sum, product, at)? }
+    }
+    sum
+}
+
+/// A function that works on each number by itself.
+priv fn float_function(builtin: Builtin, x: f64, y: f64, z: f64) -> Option<f64> {
+    .Some(match builtin {
+        .Abs => x.abs(),
+        .Acos => x.acos(),
+        .Acosh => (x + (x * x - 1.0).sqrt()).ln(),
+        .Asin => x.asin(),
+        .Asinh => (x.abs() + (x * x + 1.0).sqrt()).ln().copysign(x),
+        .Atan => x.atan(),
+        .Atanh => 0.5 * ((1.0 + x) / (1.0 - x)).ln(),
+        .Atan2 => x.atan2(y),
+        .Ceil => x.ceil(),
+        .Clamp => if x < y { y } else if x > z { z } else { x },
+        .Cos => x.cos(),
+        .Cosh => x.cosh(),
+        .Degrees => x * (180.0 / f64.PI),
+        .Exp => x.exp(),
+        .Exp2 => x.exp2(),
+        .Floor => x.floor(),
+        .Fma => x * y + z,
+        .Fract => x - x.floor(),
+        .InverseSqrt => 1.0 / x.sqrt(),
+        .Log => x.ln(),
+        .Log2 => x.log2(),
+        .Max => if x < y { y } else { x },
+        .Min => if y < x { y } else { x },
+        .Mix => x * (1.0 - z) + y * z,
+        .Pow => x.pow(y),
+        .Radians => x * (f64.PI / 180.0),
+        .Round => x.round_ties_even(),
+        .Saturate => if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x },
+        .Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+        .Sin => x.sin(),
+        .Sinh => x.sinh(),
+        .Smoothstep => {
+            let t = (z - x) / (y - x)
+            let u = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+            u * u * (3.0 - 2.0 * u)
+        }
+        .Sqrt => x.sqrt(),
+        .Step => if y >= x { 1.0 } else { 0.0 },
+        .Tan => x.tan(),
+        .Tanh => x.tanh(),
+        .Trunc => x.trunc(),
+        _ => { return .None }
+    })
+}
+
+/// The same for integers.
+priv fn whole_function(builtin: Builtin, scalar: u32, values: [u64; 3]) -> Option<u64> {
+    let x = whole_of(values[0])
+    let y = whole_of(values[1])
+    let z = whole_of(values[2])
+    let bits = values[0].to_u32()
+    if scalar == ABSTRACT_INT && !(builtin is .Abs | .Sign | .Min | .Max | .Clamp) { return .None }
+    .Some(match builtin {
+        .Abs => if scalar == I32 { wrapped(I32, x.abs()) } else { x.abs().to_u64() },
+        .Sign => (if x > 0 { 1i64 } else if x < 0 { -1i64 } else { 0i64 }).to_u64(),
+        .Min => std.num.min(x, y).to_u64(),
+        .Max => std.num.max(x, y).to_u64(),
+        .Clamp => std.num.min(std.num.max(x, y), z).to_u64(),
+        .CountLeadingZeros => bits.leading_zeros().to_u64(),
+        .CountTrailingZeros => bits.trailing_zeros().to_u64(),
+        .CountOneBits => bits.popcount().to_u64(),
+        // The highest bit that is not as all above it, none if there is no such bit.
+        .FirstLeadingBit => {
+            let differing = if scalar == I32 && x < 0 { ~bits } else { bits }
+            wrapped(scalar, 31 - differing.leading_zeros().to_i64())
+        }
+        .FirstTrailingBit => wrapped(scalar, if bits == 0 { -1 } else { bits.trailing_zeros().to_i64() }),
+        .ReverseBits => wrapped(scalar, bits.reverse_bits().to_i64()),
+        _ => { return .None }
+    })
+}
+
+/// Appends the bits of a constant read as `to`.
+priv fn evaluate_bitcast(mut numbers: Vec<u64>, term: Term, to: u32, at: u32) fails { Fault } {
+    let from = term.of.scalar.to_u32()
+    for i in 0..term.of.leaves {
+        let x = numbers[term.value + i]
+        let bits = if from == F32 { float_of(x).to_f32().to_bits() } else { x.to_u32() }
+        let read = if to == F32 { rounded(F32, f32.from_bits(bits).to_f64(), at)? } else { wrapped(to, bits.to_i64()) }
+        numbers.push(read)
+    }
+}

@@ -1,0 +1,142 @@
+/// A library's layers decoded from their PNG files, or read from their BC7 files (`<name>.bc7` beside each PNG, the
+/// whole mip chain block-compressed: `integra-assets vfx compress`), ready for the renderer
+/// ([[ig.render.VfxLibrary]]). A renderer that decodes BC7 is given the blocks as they are (a quarter of the memory);
+/// one that does not, the PNGs' texels.
+namespace ig.vfx
+
+/// Every layer read so far, in layer order, all `size` texels square: their RGBA8 texels, and (read from the BC7
+/// files) their mip chains, one or both. [[Layers.read]] reads a library's whole; a client decoding one a frame
+/// [[Layers.push]]es each.
+@derive(Default)
+pub struct Layers {
+    pub size: u32 = 0
+    /// Every layer's texels, one after another.
+    pub texels: Vec<u8> = []
+    /// Every layer's mip chain as BC7 blocks, level 0 first, one after another, each `levels` long.
+    pub chains: Vec<u8> = []
+    pub levels: u32 = 0
+}
+
+/// A layer's BC7 file's name: its PNG's, `.bc7` in place of `.png`.
+pub fn bc7_file(png: str) -> str { "${if png.ends_with(".png") { png[0..png.len() - 4] } else { png }}.bc7" }
+
+/// Each of `library`'s layers read from its file in `folder`: its PNG, or its BC7 file (`bc7`). Read both by reading
+/// the one and pushing the other's: every file must be there, as many texels square as the rest.
+pub fn Layers.read(
+    library: Library, folder: str, bc7: bool,
+) -> Layers needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    let layers = Layers {}
+    for png in library.layer_files() {
+        let file = if bc7 { bc7_file(png) } else { png.clone() }
+        layers.push(file, std.sys.Fs.read("$folder/$file")?)?
+    }
+    layers.size = more_of(layers.size, 1)
+    layers
+}
+priv fn more_of(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+/// The layer file `file` (a PNG's `bytes`, or a `.bc7` file's) read after those before it.
+pub fn Layers.push(mut l: Layers, file: str, bytes: [u8]) fails { Wrong } {
+    let layer = Decoded.of(file, bytes)?
+    let side = layer.side()
+    if l.size != 0 && side != l.size {
+        fail Wrong { because: "vfx layer `$file` is $side texels square, the others ${l.size}" }
+    }
+    match layer {
+        .Rgba8 { texels, .. } => l.texels.append_copy(texels),
+        .Bc7 { chain, levels, .. } => {
+            if l.levels != 0 && levels != l.levels {
+                fail Wrong { because: "vfx layer `$file` has $levels levels, the others ${l.levels}" }
+            }
+            l.levels = levels
+            l.chains.append_copy(chain)
+        },
+    }
+    l.size = side
+}
+
+/// These layers, with `library`'s books and `ramps` (its own: [[Library.ramp_rows]]), as the renderer is given them:
+/// the BC7 chains where it decodes BC7 (`bc7`) and they are here, else the texels.
+pub fn Layers.drawn(l: Layers, library: Library, ramps: [ig.render.Ramp], bc7: bool) -> ig.render.VfxLibrary {
+    ig.render.VfxLibrary {
+        size: l.size, books: library.books, ramps
+        layers: if bc7 && l.levels > 0 { .Bc7 { chains: l.chains, levels: l.levels } } else { .Rgba8(l.texels) }
+    }
+}
+/// Its ramps' colours, in order.
+pub fn Library.ramp_rows(l: Library) -> Vec<ig.render.Ramp> { [ramp.drawn for ramp in l.ramps] }
+
+/// One layer file decoded on its own: a PNG's RGBA8 texels, or a `.bc7` file's mip chain, `side` texels square: what
+/// a client that fetches a layer only when something it may play draws from it writes in as it comes
+/// ([[ig.render.VfxLayers.Resident]]).
+pub enum Decoded {
+    Rgba8 { side: u32, texels: Vec<u8> }
+    /// `levels` levels, level 0 first, each its 16-byte blocks row by row.
+    Bc7 { side: u32, levels: u32, chain: Vec<u8> }
+}
+
+/// The layer file `file` (a PNG's `bytes`, or a `.bc7` file's).
+pub fn Decoded.of(file: str, bytes: [u8]) -> Decoded fails { Wrong } {
+    try { if file.ends_with(".bc7") { read_bc7(bytes)? } else { read_png(bytes)? } } catch {
+        wrong => fail within("vfx layer `$file`", wrong),
+    }
+}
+pub fn Decoded.side(d: Decoded) -> u32 { match d { .Rgba8 { side, .. } | .Bc7 { side, .. } => side } }
+
+/// The layers the effect `id` of `library` draws from (indices among its layers, ascending), those of the effects it
+/// uses among them: each texture its file worked out names (a material's, a distortion's, a book's: textures are only
+/// ever named), with all its layers. A string of the file that happens to be a texture's name too adds that texture:
+/// never one too few.
+pub fn layers_of(library: Library, id: EffectId) -> Vec<u32> {
+    let .Some(effect) = library.get(id) else { return [] }
+    let named: Vec<bool> = [false for _ in library.textures]
+    name_textures(library, effect.flat, mut named)
+    let out: Vec<u32> = []
+    // Textures lie one after another, so theirs are in order.
+    for i in 0..named.len() {
+        let texture = library.textures[i]
+        if named[i] { for k in 0..texture.files.len().to_u32() { out.push(texture.layer + k) } }
+    }
+    out
+}
+priv fn name_textures(library: Library, v: Json, mut named: Vec<bool>) {
+    match v {
+        .Text(name) => for i in 0..named.len() { if library.textures[i].name == name { named[i] = true } },
+        .List(items) => for item in items { name_textures(library, item, mut named) },
+        .Object(fields) => for i in 0..fields.len() { name_textures(library, fields.value(i), mut named) },
+        _ => {},
+    }
+}
+
+priv fn is_power_of_two(x: u32) -> bool { x > 0 && x & x - 1 == 0 }
+
+/// A `.bc7` layer (`IBC7`, the side and the number of levels as little-endian u32s, then each level's 16-byte blocks,
+/// level 0 first).
+priv fn read_bc7(bytes: [u8]) -> Decoded fails { Wrong } {
+    if bytes.len() < 12 || !std.slice.eq(bytes[0..4], "IBC7") {
+        fail Wrong { because: "not a BC7 layer (no IBC7 header)" }
+    }
+    let side = std.bytes.load_u32_le(bytes, 4)
+    let levels = std.bytes.load_u32_le(bytes, 8)
+    if !is_power_of_two(side) || side < 4 || levels == 0 || levels > 32 || side >> levels - 1 < 4 {
+        fail Wrong { because: "a $side-texel layer of $levels levels: not one a renderer takes" }
+    }
+    let length: u64 = 0
+    for k in 0..levels {
+        let across = (side >> k).to_u64() / 4
+        length += across * across * 16
+    }
+    if bytes.len() < 12 + length { fail Wrong { because: "cut short" } }
+    .Bc7 { side, levels, chain: bytes[12..12 + length].to_vec() }
+}
+
+/// A square PNG's side and RGBA texels.
+priv fn read_png(bytes: [u8]) -> Decoded fails { Wrong } {
+    let image = try { ig.model.decode_png(bytes)? } catch { unreadable =>
+        fail Wrong { because: unreadable.why.clone() }
+    }
+    if image.width != image.height || !is_power_of_two(image.width) {
+        fail Wrong { because: "${image.width}×${image.height}: layers are square, a power of two a side" }
+    }
+    .Rgba8 { side: image.width, texels: image.rgba }
+}

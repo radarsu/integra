@@ -1,0 +1,385 @@
+/// Three servers of one fleet, over sockets: a control server and two nodes, `a` and `b`, each in the region of its
+/// name. Players, their mail, words and records cross the nodes; a place goes to another node when its own stops or
+/// dies, follows its people, and moves at an operator's word; and what one node plays is watched from the other.
+namespace ig.server
+
+/// The servers and what they share. Node `a` starts with the control server; `b` when the test says ([[Trio.both]]).
+struct Trio {
+    dir: str
+    key: ig.cluster.FleetKey
+    http: u16
+    plane: u16
+    desk: Running
+    a: Running
+    b: Running
+    at_a: u16
+    at_b: u16
+}
+
+/// More options of each server, and a program that runs instead of ours as the servers named in `foreign`.
+struct More { desk: Vec<str> = [], a: Vec<str> = [], b: Vec<str> = [], program: Option<str> = .None, foreign: Vec<str> = [] }
+
+priv fn More.runs(m: More, server: str) -> Option<str> { if m.foreign.contains(server) { m.program.clone() } else { .None } }
+
+/// What is played on a fleet.
+@derive(Copy, Show)
+enum Play { Cross, Watch, Talk, Follow, HandOver, Crash }
+
+/// What `play` came to want for on a fleet of its own called `name`, if anything: of our servers, but for the one named
+/// in `foreign`, which runs `program`.
+fn on_fleet(name: str, play: Play, program: Option<str> = .None, foreign: str = "") -> str
+    needs { ServerHost } fails { std.sys.IoError, std.os.Errno, cli.Usage } {
+    let (lease, more): (u64, More) = match play {
+        .Cross | .Talk => (2, More {}),
+        // B records, so the fights there are kept to replay.
+        .Watch => (2, More { b: ["--runs=${own_dir(name)}/runs-b"] }),
+        // A drift counts soon, but not before all is seen of where an operator put the place: its people still play
+        // from elsewhere. A lease far longer than a move takes.
+        .Follow => (60, More { desk: ["--follow-secs=6"] }),
+        // A lease far longer than the hand-over may take.
+        .HandOver => (60, More { a: ["--bots=1"] }),
+        // A save only as the square is first hosted: what follows is the journal's.
+        .Crash => (2, More { a: ["--bots=1", "--save-every-secs=3600"] }),
+    }
+    more.program = program.clone()
+    more.foreign = [foreign.clone()]
+    let ports = Ports.new()
+    defer ports.release()
+    let t = Trio.new(mut ports, name, lease, more)?
+    defer t.release()
+    scope {
+        let serving = fork { t.run() }
+        let went = try {
+            match play {
+                .Cross => cross(t)?,
+                .Watch => watch_across(t)?,
+                .Talk => talk(t)?,
+                .Follow => follow_people(t)?,
+                .HandOver => hand_over(t)?,
+                .Crash => crash_and_come_back(t)?,
+            }
+            ""
+        } catch { Stuck { what } => what, why => "$why" }
+        t.stop()
+        std.tasks.Task.join_ok(move serving)
+        went
+    }
+}
+
+/// None runs yet. A node silent for `lease` seconds is lost.
+fn Trio.new(mut ports: Ports, name: str, lease: u64, more: More) -> Trio
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, cli.Usage } {
+    let dir = emptied(name)?
+    errdefer cleared(dir)
+    let regions = "[{\"id\":1,\"name\":\"a\",\"latitude\":5000,\"longitude\":1000},{\"id\":2,\"name\":\"b\",\"latitude\":4000,\"longitude\":-7000}]"
+    std.sys.Fs.write("$dir/regions.json", std.bytes.of_str(regions))?
+    let key = ig.cluster.FleetKey.generate()?
+    let (http, plane, at_a, at_b) = (ports.next()?, ports.next()?, ports.next()?, ports.next()?)
+    let control: Vec<str> = [
+        "--role=control", "--addr=127.0.0.1:$http", "--control-addr=127.0.0.1:$plane", "--regions=$dir/regions.json",
+        "--home-region=a", "--fleet-key=${key.to_hex()}", "--ephemeral", "--lease-secs=$lease", "--grace-secs=1",
+        "--state-hz=10", "--www=$dir/www",
+    ]
+    for o in more.desk { control.push(o.clone()) }
+    let first = node_of(dir, key, plane, "a", at_a, ports.next()?, more.a)
+    let second = node_of(dir, key, plane, "b", at_b, ports.next()?, more.b)
+    Trio {
+        dir, key, http, plane, at_a, at_b, desk: Running.new(control, false, more.runs("desk"))?,
+        a: Running.new(first, false, more.runs("a"))?, b: Running.new(second, true, more.runs("b"))?,
+    }
+}
+
+/// The command line of a node in region `home`, recording only if `more` says where.
+priv fn node_of(
+    dir: str, key: ig.cluster.FleetKey, plane: u16, home: str, port: u16, peers: u16, more: Vec<str>
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "--role=node", "--addr=127.0.0.1:$port", "--control=127.0.0.1:$plane", "--region=$home",
+        "--public-url=ws://127.0.0.1:$port/ws", "--peer-addr=127.0.0.1:$peers", "--fleet-key=${key.to_hex()}",
+        "--worlds=$dir/worlds", "--www=$dir/www", "--state-hz=10", "--no-webtransport",
+    ]
+    if !more.any({ o => o.starts_with("--runs=") }) { args.push("--no-record") }
+    for o in more { args.push(o.clone()) }
+    args
+}
+
+fn Trio.release(move t: Trio) needs { std.sys.Fs } {
+    let Trio { dir, desk, a, b, .. } = move t
+    desk.release()
+    a.release()
+    b.release()
+    cleared(dir)
+}
+
+/// The three servers, until [[Trio.stop]].
+fn Trio.run(t: Trio) needs { ServerHost } {
+    scope {
+        let control = fork { t.desk.run() }
+        let first = fork { t.a.run() }
+        let second = fork { t.b.run() }
+        std.tasks.Task.join_ok(move control)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+    }
+}
+
+fn Trio.stop(t: Trio) {
+    t.a.stop()
+    t.b.stop()
+    t.desk.stop()
+}
+
+fn Trio.url(t: Trio, node: str) -> str { "ws://127.0.0.1:${if node == "a" { t.at_a } else { t.at_b }}/ws" }
+
+/// The test's own link to the control plane, which never registers: it only asks.
+linear struct Desk { links: ig.cluster.Links, heard: ig.cluster.LinkEvents, plane: ig.cluster.LinkId, port: u16 }
+
+bundle DeskHost = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+
+
+fn Desk.open(t: Trio) -> Desk needs { DeskHost } fails { std.sys.IoError } {
+    let links = ig.cluster.Links.open(t.key)?
+    let to = ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(t.plane) }
+    let plane = links.dial(to, ig.cluster.CONTROL_LINK)
+    Desk { links, heard: ig.cluster.LinkEvents.new(), plane, port: t.plane }
+}
+
+fn Desk.shut(move d: Desk) needs { DeskHost } {
+    let Desk { links, .. } = move d
+    links.shut()
+}
+
+/// What the control plane answers, asked again as long as it does not listen yet.
+fn Desk.ask(mut d: Desk, request: ig.cluster.ControlRequest) -> ig.cluster.ControlReply
+    needs { DeskHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    let asked = (try d.links.call(d.plane, request, ENOUGH)).ok()
+    while std.sys.Clock.now() < until {
+        d.links.wait(mut d.heard, 20 * MS)?
+        let (answer, is_down): (Option<ig.cluster.ControlReply>, bool) = (.None, false)
+        for event in d.heard.list {
+            match event {
+                .Answer { call, body } => if asked == .Some(call) { answer = d.links.read(d.heard, call.link, body) },
+                .Closed { .. } => is_down = true,
+                _ => {},
+            }
+        }
+        if answer is .Some(reply) { return reply.clone() }
+        if is_down {
+            rest(50 * MS)
+            d.plane = d.links.dial(ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(d.port) }, ig.cluster.CONTROL_LINK)
+            asked = (try d.links.call(d.plane, request, ENOUGH)).ok()
+        }
+    }
+    fail Stuck { what: "an answer of the control plane" }
+}
+
+/// Where `partition` is hosted, if anywhere.
+fn Desk.locate(mut d: Desk, partition: str) -> Option<ig.cluster.Location> needs { DeskHost } fails { std.sys.IoError, Stuck } {
+    match d.ask(.Locate { partition: partition.clone() })? {
+        .Located(location) => location.clone(),
+        _ => fail Stuck { what: "a location" },
+    }
+}
+
+/// Waits until `partition` is hosted on node `node`.
+fn Desk.hosted_on(mut d: Desk, partition: str, node: u64) -> ig.cluster.Location needs { DeskHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    while std.sys.Clock.now() < until {
+        if d.locate(partition)? is .Some(at) && at.node.raw == node { return at.clone() }
+        rest(50 * MS)
+    }
+    fail Stuck { what: "`$partition` on node $node" }
+}
+
+/// Waits until `right` holds of a character of `account`: that one.
+fn Desk.character(mut d: Desk, account: str, right: ig.cluster.Kept -> bool) -> ig.cluster.Kept
+    needs { DeskHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    while std.sys.Clock.now() < until {
+        if d.ask(.Characters { account: account.clone() })? is .Characters(kept) {
+            for one in kept { if right(one) { return one.clone() } }
+        }
+        rest(50 * MS)
+    }
+    fail Stuck { what: "what the control plane keeps of `$account`" }
+}
+
+/// Waits until the world of `partition` on `r` is summed up as `right` says: its summary and tick.
+fn Running.world(r: Running, partition: str, right: std.json.Value -> bool) -> (std.json.Value, u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    while std.sys.Clock.now() < until {
+        if r.summary(partition)? is .Some((summary, tick)) && right(summary) { return (summary.clone(), tick) }
+        rest(50 * MS)
+    }
+    fail Stuck { what: "`$partition` as it should be: ${r.get("/api/status")?.1}" }
+}
+
+/// Its number in the fleet, waiting until it has one.
+fn Running.node(r: Running) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    while std.sys.Clock.now() < until {
+        if r.json("/api/status")?.get_view("me") is .Some(me) && number_at(me, "node") > 0 { return number_at(me, "node") }
+        rest(50 * MS)
+    }
+    fail Stuck { what: "a node that registers" }
+}
+
+/// Has it stop as `how` says, and waits until it has.
+fn Running.end(r: Running, how: Stop = .Cleanly) needs { std.sys.Clock } fails { Stuck } {
+    r.stop(how)
+    let until = std.sys.Clock.now() + ENOUGH
+    while std.sys.Clock.now() < until {
+        if r.is_gone() { return }
+        rest(10 * MS)
+    }
+    fail Stuck { what: "a server that stops" }
+}
+
+/// Both nodes: `a` hosts the game's own place and has said so before `b` starts. Their numbers.
+fn Trio.both(t: Trio, mut d: Desk) -> (u64, u64) needs { DeskHost } fails { std.sys.IoError, Stuck } {
+    let _ = t.a.world(ig.toy.SQUARE, { _ => true })?
+    let a = t.a.node()?
+    let until = std.sys.Clock.now() + ENOUGH
+    loop {
+        if d.ask(.Listing)? is .Json(text) && text.contains("\"name\":\"${ig.toy.SQUARE}\"") { break }
+        if std.sys.Clock.now() > until { fail Stuck { what: "the square in the listing" } }
+        rest(50 * MS)
+    }
+    t.b.start()
+    let _ = t.b.port()?
+    (a, t.b.node()?)
+}
+
+/// `who` says hello to node `node`.
+fn Trio.caller(t: Trio, node: str, g: Greeting) -> Dialler
+    needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let c = Dialler.dial(if node == "a" { t.at_a } else { t.at_b })?
+    errdefer c.close()
+    c.hello(g)?
+    c
+}
+
+/// The one a server told to go on at `url` with `ticket`.
+fn Trio.follow(t: Trio, url: str, ticket: str) -> Dialler
+    needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    t.caller(if url == t.url("a") { "a" } else { "b" }, Greeting { auth: .Ticket(ticket.clone()) })?
+}
+
+/// Goes on only if `is_so`: the test fails for want of `what` otherwise.
+fn must(is_so: bool, what: str) fails { Stuck } { if !is_so { fail Stuck { what: what.clone() } } }
+
+// ---- short visits ----
+
+/// Greets node `node`, is let in and leaves: the partition, the character, and the token of its account.
+fn Trio.visit(t: Trio, node: str, g: Greeting) -> (str, u64, str)
+    needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let c = t.caller(node, g)?
+    defer c.close()
+    c.welcome()?
+}
+
+/// Greets node `node`, which sends it on, and says no more: to which URL, with which ticket, into which partition.
+fn Trio.sent_on(t: Trio, node: str, g: Greeting) -> (str, str, str)
+    needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let c = t.caller(node, g)?
+    defer c.close()
+    let to = c.redirect()?
+    must(c.next()? is .None, "a redirect that is the last word")?
+    to
+}
+
+/// Greets node `node`, which does not take it: why.
+fn Trio.turned_away(t: Trio, node: str, g: Greeting) -> ig.protocol.Refusal
+    needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let c = t.caller(node, g)?
+    defer c.close()
+    c.refused()?
+}
+
+// ---- players, mail and records ----
+
+/// A record of the toy's: how often its player pressed.
+priv fn pressed(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(n)
+    out
+}
+
+fn cross(t: Trio) needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let d = Desk.open(t)?
+    defer d.shut()
+    let (a, b) = t.both(mut d)?
+    let _ = d.hosted_on(ig.toy.SQUARE, a)?
+
+    // Pat founds the sink from b: founded on b, Pat's home.
+    let founding = Greeting { auth: enter("pat"), play: new_one("Pat"), found: .Some(ig.toy.SINK) }
+    let (partition, pat, token) = t.visit("b", founding)?
+    must(partition == ig.toy.SINK, "the place Pat founds")?
+    let _ = d.hosted_on(ig.toy.SINK, b)?
+    let _ = d.character("pat", { one => one.home == .Some(ig.toy.SINK) })?
+
+    // Signing in on a, Pat is sent home to b with a ticket, which signs Pat in there once.
+    let signing_in = Greeting { auth: .Token(token.clone()), play: .Character(pat) }
+    let (url, ticket, home) = t.sent_on("a", signing_in)?
+    must(url == t.url("b") && home == ig.toy.SINK, "Pat sent home to b")?
+    let (partition, who, _) = t.visit("b", Greeting { auth: .Ticket(ticket.clone()) })?
+    must(partition == ig.toy.SINK && who == pat, "Pat at home by the ticket")?
+    must(t.turned_away("b", Greeting { auth: .Ticket(ticket.clone()) })? is .Unauthorized, "a ticket that is good once")?
+
+    let quinn = travel(t, mut d)?
+    let (listed, _) = t.listed_on("b", quinn)?
+    must(listed == pressed(2), "Quinn's record in the list of characters")?
+
+    // An account plays one character at a time: Pat's second, on a, ends when Pat signs in on b.
+    let another = Greeting { auth: .Token(token.clone()), play: new_one("PatTwo"), partition: .Some(ig.toy.SQUARE) }
+    let second = t.caller("a", another)?
+    defer second.close()
+    must(second.welcome()?.0 == ig.toy.SQUARE, "Pat's second in the square")?
+    must(t.visit("b", signing_in)?.0 == ig.toy.SINK, "Pat at home again")?
+    must(second.refused()? is .Replaced, "the second replaced")?
+}
+
+/// Quinn signs in on b for the square, on a, earns a record there, has the square write to the sink on b, and goes to a
+/// battle on b, record and all. The token of Quinn's account.
+priv fn travel(t: Trio, mut d: Desk) -> str needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let (url, ticket, partition) = t.sent_on("b", Greeting { auth: enter("quinn"), play: new_one("Quinn"), partition: .Some(ig.toy.SQUARE) })?
+    must(url == t.url("a") && partition == ig.toy.SQUARE, "Quinn sent to a")?
+    let there = t.follow(url, ticket)?
+    defer there.close()
+    let (_, quinn, token) = there.welcome()?
+    there.press(ig.toy.PRESS)?
+    there.press(ig.toy.RELAY, 3)?
+    let _ = t.b.world(ig.toy.SINK, { s => number_at(s, "heard") == 3 })?
+
+    // A battle is placed in the region Quinn plays from: on b.
+    there.press(ig.toy.GO, 5)?
+    let (url, ticket, partition) = there.redirect()?
+    let battle = ig.toy.instance_name(5)
+    must(url == t.url("b") && partition == battle, "Quinn sent to a battle on b")?
+    let fighting = t.follow(url, ticket)?
+    defer fighting.close()
+    must(fighting.welcome()?.0 == battle, "Quinn in the battle")?
+    let _ = t.b.world(battle, { s => number_at(s, "arrival") == ig.toy.ARRIVAL })?
+
+    // The record came along: one more press makes two.
+    fighting.press(ig.toy.PRESS)?
+    let _ = d.character("quinn", { c => c.id == quinn && c.record.bytes == pressed(2) })?
+    token
+}
+
+/// The record of the first character of the account `token` signs in, and what is said of the list, as `node` lists them.
+fn Trio.listed_on(t: Trio, node: str, token: str) -> (Vec<u8>, str) needs { DiallerHost } fails { std.sys.IoError, Stuck } {
+    let c = t.caller(node, Greeting { auth: .Token(token.clone()), play: .List })?
+    defer c.close()
+    let got = c.next()?
+    if got is .Some(.Characters { characters, why, .. }) && characters.len() > 0 {
+        return (characters[0].record.bytes.clone(), why.clone())
+    }
+    fail unexpected("the characters", got)
+}
+
+test "players, mail and records cross the nodes of a fleet" {
+    provide { Living } { assert on_fleet("crossing", .Cross)? == "" }
+}

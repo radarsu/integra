@@ -1,0 +1,489 @@
+/// Making partitions off the simulation's thread, and moving actors into them.
+///
+/// A partition is made on a builder's thread ([[make_world]]): built from its level and seed, loaded from its store
+/// (the newest save at or before its lease's epoch, and every tick its journal holds after it replayed, with the records
+/// the rules earned in them), or built and made its founder's; after whatever must be written first: its last save, the
+/// worlds erased when the game started over. Once hosted, a stored one begins its store under its lease's epoch before
+/// it first steps, and the records its replay earned are kept as if the rules had just earned them. Whoever waits for it
+/// ([[Bound]]) is taken there once it is hosted, or told why not.
+namespace ig.server
+
+/// How a partition is made.
+pub enum Make {
+    /// Built from the level and seed.
+    Fresh
+    /// Loaded if anything is stored, else built: one of the game's own, an instance the game keeps.
+    Kept(ig.host.Store)
+    /// Loaded: a place founded earlier, which is never built again (nothing stored is an error).
+    Stored(ig.host.Store)
+    /// Built, then made its founder's; stored if worlds are.
+    Found { store: Option<ig.host.Store>, founding: ig.cluster.Founding }
+}
+
+/// A partition for a builder to make.
+pub struct Plan { pub id: u64, pub name: str, pub level: Option<str>, pub seed: u64, pub make: Make }
+
+/// Why one was not made.
+pub enum Unmade {
+    /// Its store holds a world this build cannot take on: another format or schema, or content the game refuses.
+    Unfit(str)
+    /// Anything else: its level does not build, its store is out of reach.
+    Failed(str)
+}
+
+/// One made, and the newest record of each character the rules earned in the ticks its load replayed.
+pub struct Raised<S> { pub world: ig.kernel.World<S>, pub records: Vec<(u64, ig.kernel.Record)>, pub log: Vec<Line> }
+
+/// What came of plan `id`.
+pub struct Made<S> { pub id: u64, pub what: Result<Raised<S>, Unmade> }
+
+/// A partition being made, and who waits for it.
+pub struct Building {
+    /// Its plan's number, and the plan until what it waits for (a write, by number) is done.
+    pub id: u64
+    priv plan: Option<Plan>
+    priv after: u64
+    pub name: str
+    pub level: Option<str>
+    pub store: Option<ig.host.Store>
+    pub epoch: Option<ig.kernel.Epoch>
+    pub on_demand: bool
+    pub founded: bool
+    pub waiting: Vec<Bound>
+}
+
+/// How a partition is hosted once it is made.
+pub struct Tenure {
+    /// The lease; none for one known to this node only.
+    pub epoch: Option<ig.kernel.Epoch>
+    pub on_demand: bool = false
+    pub founded: bool = false
+}
+
+/// Who waits for a partition, and how they go there once it is hosted.
+pub enum Bound {
+    /// An operator's `visit` from partition `from`, answered to whoever asked.
+    Visit { from: Key, actor: ig.kernel.ActorId, asker: Asker }
+    /// Sent there by the rules of partition `from`, with what they hand over.
+    Departure { from: Key, actor: ig.kernel.ActorId, arrival: u64 }
+    /// A client signing in.
+    Join(Joining)
+    /// A player another node asks this one to admit: [[ToPlane.Admitted]].
+    Admit { id: u64, traveller: ig.cluster.Traveller }
+}
+
+/// The hosted partition it leaves, if it is an actor's.
+fn Bound.leaves(b: Bound) -> Option<Key> {
+    match b { .Visit { from, .. } | .Departure { from, .. } => .Some(from), .Join(_) | .Admit { .. } => .None }
+}
+
+/// What a join with `arrival` says of a player.
+fn Playing.joins(who: Playing, arrival: u64) -> ig.kernel.Join {
+    ig.kernel.Join {
+        identity: who.identity, name: who.name.clone(), arrival, profile: who.profile, record: who.record.clone(),
+        origin: who.origin, provisional: who.provisional,
+    }
+}
+
+// ---- on a builder's thread ----
+
+/// Make what `plan` says.
+pub fn make_world<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable>(
+    game: ig.kernel.Game<S, C>, hosting: ig.kernel.Hosting<S>, plan: Plan
+) -> Made<S> needs { ig.host.Backend } { Made<S> { id: plan.id, what: try raise(game, hosting, plan) } }
+
+priv fn raise<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable>(
+    game: ig.kernel.Game<S, C>, hosting: ig.kernel.Hosting<S>, plan: Plan
+) -> Raised<S> needs { ig.host.Backend } fails { Unmade } {
+    match plan.make {
+        .Fresh => built(game, plan)?,
+        .Kept(store) => match (load(game, hosting, plan, store)?) { .Some(raised) => raised, .None => built(game, plan)? },
+        .Stored(store) => match (load(game, hosting, plan, store)?) {
+            .Some(raised) => raised,
+            .None => fail Unmade.Failed("it is not stored in ${place_of(plan.name, store)}"),
+        },
+        .Found { founding, .. } => {
+            let raised = built(game, plan)?
+            if hosting.founding is .Some(how) {
+                if how.found is .Some(found) {
+                    let founder = ig.kernel.Founder {
+                        partition: plan.name.clone(), identity: founding.founder.identity,
+                        name: founding.founder.name.clone(), request: founding.request.clone(),
+                    }
+                    if found(mut raised.world, founder) is .Err(why) { fail Unmade.Failed(why.clone()) }
+                }
+            }
+            raised
+        },
+    }
+}
+
+/// A world built from its level and seed.
+priv fn built<S: ig.kernel.Columns + std.Storable, C: std.Storable>(game: ig.kernel.Game<S, C>, plan: Plan) -> Raised<S> fails {
+    Unmade
+} {
+    let world = game.start(plan.level, plan.seed) catch { why => fail Unmade.Failed("$why") }
+    Raised<S> { world, records: [], log: [] }
+}
+
+priv fn place_of(name: str, store: ig.host.Store) -> str needs { ig.host.Backend } {
+    "${ig.host.Backend.location()}/$name (epoch ${store.epoch.raw})"
+}
+
+/// The world stored in `store`, if one is, with the records its replay earned.
+priv fn load<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable>(
+    game: ig.kernel.Game<S, C>, hosting: ig.kernel.Hosting<S>, plan: Plan, store: ig.host.Store
+) -> Option<Raised<S>> needs { ig.host.Backend } fails { Unmade } {
+    let (name, place) = (plan.name.clone(), place_of(plan.name, store))
+    let records: Vec<(u64, ig.kernel.Record)> = []
+    let found = store.load(game, plan.level, { w, _ => gather(hosting, w, mut records) }) catch {
+        ig.host.BadStore { why } => fail Unmade.Unfit("cannot load it from $place: $why"),
+        why => fail Unmade.Failed("cannot load it from $place: $why"),
+    }
+    let .Some(loaded) = found else { return .None }
+    let ig.host.Loaded { world, restored, meta, epoch, replayed, diverged } = move loaded
+    let saved = "saved under epoch ${epoch.raw} at tick ${meta.tick}, $replayed journaled ticks replayed"
+    let log: Vec<Line> = [Line { text: "`$name` loaded from $place at tick ${world.tick} ($saved)" }]
+    if diverged is .Some(at) { log.push(Line { text: "`$name`: $at", is_trouble: true }) }
+    if !(restored is .Null) { log.push(Line { text: "`$name` restored: ${ig.kernel.json_text(restored)}" }) }
+    records.sort_by { a, b => a.0.cmp(b.0) }
+    .Some(Raised<S> { world, records, log })
+}
+
+/// The records the last tick of `w` changed, each in place of that character's older one.
+priv fn gather<S: ig.kernel.Columns + std.Storable>(
+    hosting: ig.kernel.Hosting<S>, w: ig.kernel.World<S>, mut records: Vec<(u64, ig.kernel.Record)>
+) {
+    for (identity, record) in hosting.earned(w) {
+        records.retain { one => one.0 != identity }
+        records.push((identity, record.clone()))
+    }
+}
+
+// ---- on the simulation's ----
+
+/// The place among those being made of the one called `name`.
+fn Realm.building_as<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, name: str) -> Option<u64> {
+    r.building.find_index { b => b.name == name }
+}
+
+/// Have a partition made as `make` says for `what` (as the log says), once what it depends on is written, and take
+/// `waiting` there once it is hosted. One being made already is only waited for, under the new lease if there is one.
+fn Realm.build<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, name: str, level: Option<str>, seed: u64, move make: Make, how: Tenure,
+    move waiting: Vec<Bound>, what: str
+) {
+    if r.building_as(name) is .Some(b) {
+        if how.epoch is .Some(_) { r.building[b].epoch = how.epoch }
+        r.building[b].waiting.append_move(waiting)
+        return
+    }
+    let after = std.num.max(r.written.remove(name) ?? 0, r.erased)
+    let store: Option<ig.host.Store> = match make {
+        .Fresh => .None,
+        .Kept(store) | .Stored(store) => .Some(store.clone()),
+        .Found { store, .. } => store.clone(),
+    }
+    let doing = if store is .Some(_) { "building or loading" } else { "building" }
+    let from = match level { .Some(named) => "level `$named`", .None => "the game's own world" }
+    r.post.say("$doing `$name` ($from, seed $seed) for $what")
+    let id = r.next_build
+    r.next_build += 1
+    r.building.push(Building {
+        id, plan: .Some(Plan { id, name: name.clone(), level: level.clone(), seed, make }), after, name: name.clone(),
+        level: level.clone(), store, epoch: how.epoch, on_demand: how.on_demand, founded: how.founded, waiting,
+    })
+}
+
+/// The plans whose worlds are written far enough go to the builders.
+pub fn Realm.start_builds<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    for i in 0..r.building.len() {
+        if r.building[i].after > r.saves.written { continue }
+        if std.mem.take(mut r.building[i].plan) is .Some(plan) { r.post.plans.push(plan) }
+    }
+}
+
+/// How the instance `name`, hosted under `epoch`, is made: stored if the game keeps it and this server keeps worlds.
+fn Realm.make<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, name: str, keep: bool, epoch: ig.kernel.Epoch) -> Make {
+    if !keep || !r.config.keeps_worlds { return .Fresh }
+    if ig.control.place_name_flaw(name) is .Some(why) {
+        r.post.warn("instance `$name` cannot be kept: $why; it is built afresh and not saved")
+        return .Fresh
+    }
+    .Kept(ig.host.Store.new(name, epoch))
+}
+
+/// Move `actor` from partition `from` to `to`, handing over `arrival`: it leaves there and joins here, and its client,
+/// if it has one, hears so before any state of the new place; a bot goes on as a bot. False if it is neither: an actor
+/// nobody drives any more, on its way out already.
+fn Realm.relocate<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, from: Key, actor: ig.kernel.ActorId, to: Key, arrival: u64
+) -> bool {
+    let .Some(a) = r.hosts.place(from) else { return false }
+    let .Some(b) = r.hosts.place(to) else { return false }
+    let place = r.hosts.list[b].name.clone()
+    let .Some(i) = r.player(from, actor) else {
+        if !r.hosts.list[a].authority.bots().contains(actor) { return false }
+        r.hosts.list[a].authority.leave(actor)
+        let tick = r.hosts.list[b].now()
+        let seed = r.config.seed ^ ig.control.name_hash(place) ^ (tick << 32) ^ actor.raw.to_u64()
+        let _ = r.hosts.list[b].authority.join_bot(r.game, ig.kernel.Join { arrival }, seed, r.config.bot_link)
+        return true
+    }
+    let id = r.sessions[i].id
+    // Whatever it watched ends with the move, which its client hears.
+    r.stop_watching(id, .None)
+    r.hosts.list[a].authority.leave(actor)
+    r.hosts.list[a].hide_from(id)
+    let arrived = r.hosts.list[b].authority.join(r.sessions[i].who.joins(arrival))
+    r.hosts.list[b].note_account(arrived, r.sessions[i].who.account, r.sessions[i].who.name)
+    r.hosts.list[b].show_to(id, arrived)
+    r.sessions[i].partition = to
+    r.sessions[i].actor = arrived
+    r.sessions[i].epoch = r.sessions[i].epoch.wrapping_add(1)
+    // Its margins so far were the actor's it was.
+    r.sessions[i].margin = .None
+    let epoch = r.sessions[i].epoch
+    let name = r.sessions[i].who.name.clone()
+    let left = r.hosts.list[a].name.clone()
+    r.travelled(r.sessions[i].who.account_id, r.sessions[i].who.identity, left, place)
+    r.post.say("$actor (`$name`) moved from `$left` to `$place` as $arrived")
+    let moved = ig.protocol.ServerMsg.Moved { actor: arrived, partition: place, epoch }
+    r.post.to(id, .World { session: id, message: ig.protocol.encode(moved), show: 0 })
+    true
+}
+
+/// The server's `visit`: take `actor` of partition `i` to the level `args` name, hosted already or built for it
+/// (answered once it is there).
+fn Realm.visit<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, i: u64, actor: Option<ig.kernel.ActorId>, args: ig.kernel.Args, move asker: Asker
+) {
+    let (from, tick) = (r.hosts.list[i].key, r.hosts.list[i].now())
+    let .Some(actor) = actor else {
+        let why = "`visit` takes a player somewhere: use it as one (in game, or `as` an account)"
+        r.answer(asker, i, tick, .Err(NotDone { status: 400, why }))
+        return
+    }
+    let level = args.maybe_text("level") ?? ""
+    let asked: Option<u64> = args.maybe_whole("seed").map({ move n => n.to_u64() })
+    let name = match asked { .Some(seed) => "$level@$seed", .None => level.clone() }
+    if r.hosts.named(name) is .Some(at) {
+        if at == i {
+            r.answer(asker, i, tick, .Err(NotDone { status: 422, why: "you are in `$name` already" }))
+        } else {
+            r.arrive(from, actor, at, asker, false)
+        }
+        return
+    }
+    let how = Tenure { epoch: .None, on_demand: true }
+    r.build(name, .Some(level), asked ?? r.config.seed, .Fresh, how, [.Visit { from, actor, asker }], "a visit")
+}
+
+/// Take `actor` of partition `from` to the one at `to` for a `visit`, as the game says a traveller arrives, and answer
+/// whoever asked.
+priv fn Realm.arrive<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, from: Key, actor: ig.kernel.ActorId, to: u64, move asker: Asker, built: bool
+) {
+    let (left, arrival): (str, u64) = ("", 0)
+    if r.hosts.place(from) is .Some(a) {
+        left = r.hosts.list[a].name.clone()
+        arrival = r.hosting.moved(r.hosts.list[a].authority.world, actor)
+    }
+    let tick = r.hosts.list[to].now()
+    if r.relocate(from, actor, r.hosts.list[to].key, arrival) {
+        let said = ig.kernel.json_object([
+            ("partition", ig.kernel.json_str(r.hosts.list[to].name)), ("built", std.json.Value.Bool { value: built }),
+            ("arrival", std.json.Value.from_u64(arrival)),
+        ])
+        r.answer(asker, to, tick, .Ok(ig.kernel.json_text(said)))
+    } else {
+        r.answer(asker, to, tick, .Err(NotDone { status: 404, why: "$actor is no longer in `$left`" }))
+    }
+}
+
+/// What came of a plan: the partition is hosted, and those waiting taken there. A stored one begins its store under its
+/// lease's epoch (a place just founded is saved at once that way), the records its load earned are kept, the control
+/// plane hears it is hosted and what the directory keeps of it (an unreported place takes no newcomers), and bots
+/// waiting are seated.
+pub fn Realm.made<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, move made: Made<S>
+) needs { std.sys.Random } {
+    let Made { id, what } = move made
+    // One abandoned meanwhile.
+    let .Some(at) = r.building.find_index({ b => b.id == id }) else { return }
+    let .Some(building) = r.building.try_remove(at) else { return }
+    let _ = r.prewarming.remove(building.name)
+    match move what {
+        .Ok(raised) => r.take_on(building, raised),
+        .Err(unmade) => {
+            let (why, is_unfit) = match unmade { .Failed(why) => (why.clone(), false), .Unfit(why) => (why.clone(), true) }
+            r.post.warn("cannot host `${building.name}`: $why")
+            if is_unfit {
+                r.unfit(building.waiting, building.name, why)
+            } else {
+                r.fail(building.waiting, "cannot host `${building.name}`: $why")
+            }
+        },
+    }
+}
+
+/// Host the world `raised` for `building`.
+priv fn Realm.take_on<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, move building: Building, move raised: Raised<S>
+) needs { std.sys.Random } {
+    let Building { name, level, store, epoch, on_demand, founded, waiting, .. } = move building
+    let Raised { world, records, log } = move raised
+    r.post.log.append_move(log)
+    let h = Hosted.new(r.game, name, level, world, r.config.state_every, on_demand)
+    h.founded = founded
+    h.epoch = epoch
+    h.table = r.rules.table(r.game, level)
+    // Told the time on its first tick here, as every partition is.
+    h.authority.tell(.Time { unix: r.unix })
+    // Stored under the lease it is hosted under now, which may be newer than the one it was loaded under.
+    let how = if founded { "founded" } else if on_demand { "on demand" } else { "for good" }
+    let under = match epoch { .Some(e) => ", epoch ${e.raw}", .None => "" }
+    let kept = "not saved$under"
+    if store is .Some(_) {
+        if epoch is .Some(e) {
+            h.store_as(.Some(ig.host.Store.new(name, e)))
+            kept = "saved$under"
+        }
+    }
+    if r.config.record is .Some(dir) {
+        h.reel = .Some(Reel.start(
+            r.next_reel, std.path.join(dir, name), r.game, h.authority.world, r.config.build, r.config.seed
+        ))
+        r.next_reel += 1
+    }
+    r.post.say("hosting `$name` $how ($kept)")
+    let key = r.hosts.push(h)
+    let i = r.hosts.list.len() - 1
+    r.begin_store(i)
+    for (identity, record) in move records { r.keep_record(key, identity, record) }
+    if epoch is .Some(e) { r.post.plane.push(.Hosted { partition: name.clone(), epoch: e }) }
+    r.hosting_changed()
+    r.report_directory()
+    r.send_reports()
+    r.seat_waiting_bots(i)
+    for bound in move waiting { r.serve(key, bound) }
+}
+
+/// Seat a share of the bots no place took in yet in the partition at `i`, just hosted, if it takes bots: those waiting
+/// divided by the partitions that may still take them (this one and those being made that are not on demand), rounded
+/// up. The game's own partitions come in one batch when the node registers, so the bots spread evenly over them; the
+/// last one hosted takes what is left.
+priv fn Realm.seat_waiting_bots<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, i: u64
+) {
+    if r.waiting_bots == 0 || r.hosts.list[i].on_demand || r.hosts.list[i].room(r.hosting) is .None { return }
+    let expected: u32 = 1
+    for b in r.building { if !b.on_demand { expected += 1 } }
+    let seated = (r.waiting_bots + expected - 1) / expected
+    let first = r.config.bots - r.waiting_bots
+    for k in first..first + seated {
+        let seed = r.config.seed.wrapping_add(k.to_u64())
+        let _ = r.hosts.list[i].authority.join_bot(r.game, ig.kernel.Join {}, seed, r.config.bot_link)
+    }
+    r.waiting_bots -= seated
+    r.post.say("$seated bots seated in `${r.hosts.list[i].name}` (${r.waiting_bots} still waiting)")
+}
+
+/// Take `bound` into the hosted partition `key`, now.
+fn Realm.serve<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, key: Key, move bound: Bound
+) needs { std.sys.Random } {
+    let .Some(i) = r.hosts.place(key) else { return }
+    match bound {
+        .Visit { from, actor, asker } => r.arrive(from, actor, i, asker, true),
+        // One that left meanwhile (or moved on) is nobody's to move.
+        .Departure { from, actor, arrival } => {
+            let _ = r.relocate(from, actor, key, arrival)
+        },
+        .Join(joining) => if r.hosts.list[i].unhosting is .Some(_) {
+            r.not_seated(joining.session, .Full, MOVED)
+        } else {
+            r.seat(i, joining)
+        },
+        .Admit { id, traveller } => r.admit(i, id, traveller),
+    }
+}
+
+/// Tell everyone in `waiting` that the partition they waited for will not be hosted, and `why`: an actor the rules sent
+/// there stays where it is.
+fn Realm.fail<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, move waiting: Vec<Bound>, why: str) {
+    for bound in move waiting {
+        match bound {
+            .Visit { from, asker, .. } => if r.hosts.place(from) is .Some(i) {
+                r.answer(asker, i, r.hosts.list[i].now(), .Err(NotDone { status: 422, why: why.clone() }))
+            },
+            .Departure { .. } => {},
+            .Join(joining) => r.not_seated(joining.session, .Full, why),
+            .Admit { id, .. } => r.post.plane.push(.Admitted { id, ticket: .Err(why.clone()) }),
+        }
+    }
+}
+
+priv fn Realm.not_seated<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, session: u64, kind: ig.protocol.Refusal, why: str) {
+    r.post.to(session, .NotSeated { session, kind, why: why.clone() })
+}
+
+// ---- signing in ----
+
+/// Seat a client where its [[Joining]] says: in a partition hosted here, or one being made here (founded for it, say)
+/// once it is.
+fn Realm.join<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, move joining: Joining
+) needs { std.sys.Random } {
+    if r.hosting.takes_record(joining.who.record) is .Err(why) {
+        r.not_seated(joining.session, .Incompatible, why)
+        return
+    }
+    if std.mem.take(mut joining.found) is .Some(spec) {
+        r.host(spec, [.Join(joining)])
+        return
+    }
+    let to = joining.partition.clone()
+    match r.hosts.named(to) {
+        .Some(i) => r.serve(r.hosts.list[i].key, .Join(joining)),
+        .None => r.wait_for(to, .Join(joining)),
+    }
+}
+
+/// Seat a client in partition `i`.
+priv fn Realm.seat<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(mut r: Realm<S, C, T>, i: u64, move joining: Joining) {
+    let Joining { session: id, who, wanted, known, .. } = move joining
+    r.hosts.list[i].routed += 1
+    let actor = r.hosts.list[i].authority.join(who.joins(who.arrival))
+    r.hosts.list[i].note_account(actor, who.account, who.name)
+    r.hosts.list[i].show_to(id, actor)
+    r.accounts.insert(who.identity, who.account_id)
+    let place = r.hosts.list[i].name.clone()
+    r.post.say("$actor joined `$place` as `${who.name}` of `${who.account}` (${r.sessions.len() + 1} connected)")
+    let rate = Rate.new(wanted, r.config.state_every)
+    r.post.to(id, .Seated { session: id, actor, partition: place, interval: rate.interval })
+    r.sessions.push(Session {
+        id, who, partition: r.hosts.list[i].key, actor,
+        known: Known.holding(r.hosts.list[i].authority.world.nodes, known), rate, peer: Peer.new(), since: r.now,
+    })
+    let at = r.sessions.len() - 1
+    while at > 0 && r.sessions[at - 1].id > id {
+        r.sessions.swap(at - 1, at)
+        at -= 1
+    }
+}
+
+/// The client of `session` is gone: its actor leaves, or, if it was not seated yet, it is not any more.
+fn Realm.leave<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, session: u64, why: Ended) {
+    if r.end_session(session, why) is .Some(ended) {
+        let place = match r.hosts.place(ended.partition) { .Some(i) => r.hosts.list[i].name.clone(), .None => "" }
+        r.post.say("${ended.actor} left `$place` (${r.sessions.len()} connected)")
+        return
+    }
+    for i in 0..r.building.len() { drop_join(mut r.building[i].waiting, session) }
+    r.parked.retain { p => !p.bound.joins(session) }
+}
+
+priv fn drop_join(mut waiting: Vec<Bound>, session: u64) { waiting.retain { b => !b.joins(session) } }
+
+priv fn Bound.joins(b: Bound, session: u64) -> bool { match b { .Join(j) => j.session == session, _ => false } }

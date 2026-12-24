@@ -1,0 +1,213 @@
+/// A server that speaks as much of S3 as the client asks of it, for `s3_tests.blood` and for the
+/// oracle's `object_store`. It checks each request's signature the way S3 does, from what is on
+/// the wire, and can be told to misbehave.
+namespace ig.net
+
+/// The one key the server knows.
+priv const FAKE_ID: str = "AKIDEXAMPLE"
+priv const FAKE_SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+priv const FAKE_BUCKET: str = "worlds"
+
+/// A bucket in memory.
+priv struct FakeS3 {
+    objects: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    /// Statuses the next requests get instead of what they ask for, last first.
+    trouble: Vec<u16> = []
+    /// How many requests came, the troubled ones too.
+    asked: u64 = 0
+    page: u64 = 1000
+    is_stopped: bool = false
+}
+
+priv struct FakeAnswer { status: u16, body: Vec<u8>, etag: str = "" }
+
+priv fn FakeAnswer.error(status: u16, code: str) -> FakeAnswer {
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>${code}</Code><Message>no</Message></Error>"
+    FakeAnswer { status, body: std.bytes.of_str(text) }
+}
+
+priv fn fake_etag(body: [u8]) -> str { "\"${aws_payload(body)[0..16]}\"" }
+
+impl http.Handler for FakeS3 {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let answer = h.answer(req, rx)
+        let writer = http.begin_response(mut tx, answer.status, date)
+        if answer.etag.len() > 0 { tx.push_str("ETag: ${answer.etag}\r\n") }
+        tx.push_str("Last-Modified: Fri, 24 May 2013 00:00:00 GMT\r\n")
+        if close { tx.push_str("Connection: close\r\n") }
+        if answer.status != 204 { tx.push_str("Content-Length: ${answer.body.len()}\r\n") }
+        http.finish_headers(mut tx, move writer)
+        tx.push_bytes(answer.body)
+    }
+}
+
+priv fn fake_header(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    try {
+        let span = http.header(rx, head, name)?
+        .Some(std.text.from_utf8_lossy(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+    } catch { std.NotFound { .. } => .None }
+}
+
+/// The parameters of a query string, decoded.
+priv fn fake_parameters(query: str) -> Vec<(str, str)> fails { std.Malformed } {
+    let out: Vec<(str, str)> = []
+    for part in std.text.split(query, "&") {
+        if part.len() == 0 { continue }
+        let end = std.text.find(part, "=") ?? part.len()
+        let (name, value): (str, str) = ("", "")
+        std.enc.push_percent_decode_form(mut name, part[0..end])?
+        std.enc.push_percent_decode_form(mut value, part[std.num.min(end + 1, part.len())..])?
+        out.push((move name, move value))
+    }
+    out
+}
+
+/// Whether the request is signed by the one key, as S3 would find from the bytes that came.
+priv fn fake_is_signed(req: http.WireRequest, rx: [u8]) -> bool fails { std.Malformed } {
+    let head = req.head
+    let .Some(said) = fake_header(rx, head, "authorization") else { return false }
+    let .Some(date) = fake_header(rx, head, "x-amz-date") else { return false }
+    let .Some(payload) = fake_header(rx, head, "x-amz-content-sha256") else { return false }
+    let body = rx[req.body.off.to_u64()..req.body.off.to_u64() + req.body.len.to_u64()]
+    if payload != aws_payload(body) || date.len() != 16 { return false }
+    let at = std.time.parse_rfc3339("${date[0..4]}-${date[4..6]}-${date[6..11]}:${date[11..13]}:${date[13..16]}")?
+    let from = std.text.find(said, "SignedHeaders=") ?? 0
+    let to = std.text.find(said, ", Signature=") ?? 0
+    if from == 0 || to < from { return false }
+    let headers: Vec<AwsHeader> = []
+    let names = said[from + 14..to].clone()
+    for name in std.text.split(names, ";") {
+        let .Some(value) = fake_header(rx, head, name) else { return false }
+        headers.push(AwsHeader { name: name.clone(), value: move value })
+    }
+    let request = AwsRequest {
+        method: http.method_name(head.method),
+        path: http.path(rx, head),
+        query: aws_query(fake_parameters(http.query_text(rx, head))?),
+        headers: move headers,
+        payload: move payload,
+    }
+    let scope = AwsScope { place: "eu-central-1", service: "s3" }
+    said == aws_authorization(AwsKey { id: FAKE_ID, secret: FAKE_SECRET }, scope, at, request)
+}
+
+priv fn FakeS3.answer(mut h: FakeS3, req: http.WireRequest, rx: [u8]) -> FakeAnswer {
+    let path = http.path(rx, req.head)
+    if path == "/stop" {
+        h.is_stopped = true
+        return FakeAnswer { status: 204, body: [] }
+    }
+    h.asked += 1
+    let trouble = h.trouble.pop() ?? 0
+    if trouble != 0 { return FakeAnswer.error(trouble, "SlowDown") }
+    if !(fake_is_signed(req, rx) ?? false) { return FakeAnswer.error(403, "SignatureDoesNotMatch") }
+    let bucket: str = "/${FAKE_BUCKET}"
+    if !path.starts_with(bucket) { return FakeAnswer.error(404, "NoSuchBucket") }
+    let key: str = ""
+    if path.len() > bucket.len() + 1 {
+        try { std.enc.push_percent_decode(mut key, path[bucket.len() + 1..])? } catch {
+            std.Malformed { .. } => return FakeAnswer.error(400, "InvalidURI")
+        }
+    }
+    let body = rx[req.body.off.to_u64()..req.body.off.to_u64() + req.body.len.to_u64()]
+    match req.head.method {
+        .Get => if key.len() == 0 { h.listing(http.query_text(rx, req.head)) } else {
+            try {
+                let found = h.objects.get(key)?
+                FakeAnswer { status: 200, etag: fake_etag(found), body: move found }
+            } catch { std.NotFound { .. } => FakeAnswer.error(404, "NoSuchKey") }
+        },
+        .Put => h.store(
+            move key, body, fake_header(rx, req.head, "if-none-match"), fake_header(rx, req.head, "if-match"),
+        ),
+        .Delete => {
+            let _ = h.objects.remove(key)
+            FakeAnswer { status: 204, body: [] }
+        },
+        _ => FakeAnswer.error(405, "MethodNotAllowed"),
+    }
+}
+
+priv fn FakeS3.store(
+    mut h: FakeS3, move key: str, body: [u8], if_none: Option<str>, if_match: Option<str>,
+) -> FakeAnswer {
+    let there: Option<Vec<u8>> = try { .Some(h.objects.get(key)?) } catch { std.NotFound { .. } => .None }
+    if if_none is .Some(_) && there is .Some(_) { return FakeAnswer.error(412, "PreconditionFailed") }
+    if if_match is .Some(want) {
+        match there {
+            .None => return FakeAnswer.error(404, "NoSuchKey"),
+            .Some(found) => if fake_etag(found) != want { return FakeAnswer.error(412, "PreconditionFailed") },
+        }
+    }
+    let _ = h.objects.insert(move key, body.to_vec())
+    FakeAnswer { status: 200, body: [], etag: fake_etag(body) }
+}
+
+/// `text` as XML has it.
+priv fn fake_escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out, text)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A page of the keys, [[FakeS3.page]] of them, after the one the token names.
+priv fn FakeS3.listing(h: FakeS3, query: str) -> FakeAnswer {
+    let (prefix, after): (str, str) = ("", "")
+    for (name, value) in fake_parameters(query) ?? [] {
+        if name == "prefix" { prefix = value.clone() }
+        if name == "continuation-token" { after = value.clone() }
+    }
+    let keys: Vec<str> = []
+    for key in h.objects.keys() {
+        if key.starts_with(prefix) && std.text.cmp(key, after) is .Greater { keys.push(key.clone()) }
+    }
+    keys.sort()
+    let is_more = keys.len() > h.page
+    keys.truncate(h.page)
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+    out.push("<Name>${FAKE_BUCKET}</Name><Prefix>${fake_escaped(prefix)}</Prefix><IsTruncated>${is_more}</IsTruncated>")
+    for key in keys {
+        out.push("<Contents><Key>${fake_escaped(key)}</Key><LastModified>2013-05-24T00:00:00.000Z</LastModified>")
+        out.push("<ETag>&quot;0&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>")
+    }
+    if is_more { out.push("<NextContinuationToken>${fake_escaped(keys[keys.len() - 1])}</NextContinuationToken>") }
+    out.push("</ListBucketResult>")
+    FakeAnswer { status: 200, body: std.bytes.of_str(out) }
+}
+
+/// Serves `fake` on `listener` until someone asks for `/stop`, and hands it back.
+priv fn fake_serve(listener: std.os.Fd, move fake: FakeS3) -> FakeS3
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(http.Config {}, raw, 64)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let ms = std.sys.Clock.now() / 1_000_000
+    while !fake.is_stopped {
+        reactor.wait(ms)?
+        let now = date.now()
+        reactor.dispatch_with_sockets(sockets, mut fake, now)?
+        ms = now.ms
+    }
+    fake
+}
+
+/// The bucket of the server at `port`.
+priv fn fake_bucket(port: u16) -> S3 fails { S3Error } {
+    let key = AwsKey { id: FAKE_ID, secret: FAKE_SECRET }
+    S3.at(FAKE_BUCKET, "eu-central-1", move key, .Some("http://127.0.0.1:${port}"), true)?
+}
+
+/// Ends the server at `port`.
+priv fn fake_stop(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut answer, 4096)?
+}

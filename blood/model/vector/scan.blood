@@ -1,0 +1,709 @@
+/// Which pixels a path covers, and how much of each: 4 lines and 4 columns to a pixel, the winding
+/// counted along each line between the path's edges (Skia's `SkScan_AAAPath` supersampler, `SkEdge`,
+/// `SkEdgeClipper` and `SkLineClipper`). Edges step in 16.16 fixed point from ends in 26.6.
+namespace ig.model.vector
+
+/// Sub-lines to a pixel, as a power of two.
+priv const SHIFT: i32 = 2
+
+/// An edge the scan walks down: a line, or the line a curve is at.
+@derive(Copy)
+priv struct Edge {
+    prev: u64 = 0
+    next: u64 = 0
+    x: i32 = 0
+    dx: i32 = 0
+    /// Its sub-lines, both counted in.
+    first: i32 = 0
+    last: i32 = 0
+    winding: i32 = 1
+    /// Lines of the curve still to come, and its forward differences.
+    left: i32 = 0
+    is_cubic: bool = false
+    shift: i32 = 0
+    /// What the first differences are shifted by (a cubic's others by `shift`).
+    down: i32 = 0
+    px: i32 = 0
+    py: i32 = 0
+    d1x: i32 = 0
+    d1y: i32 = 0
+    d2x: i32 = 0
+    d2y: i32 = 0
+    d3x: i32 = 0
+    d3y: i32 = 0
+    end_x: i32 = 0
+    end_y: i32 = 0
+}
+
+/// 26.6 fixed point, in sub-lines.
+@inline priv fn fixed6(x: f32) -> i32 { (x * 256.0).to_i32() }
+@inline priv fn round6(x: i32) -> i32 { (x + 32) >> 6 }
+@inline priv fn to16(x: i32) -> i32 { x << 10 }
+
+@inline
+priv fn ratio16(a: i32, b: i32) -> i32 {
+    if a >= -32768 && a <= 32767 { return (a << 16) / b }
+    std.num.clamp((a.to_i64() << 16) / b.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+/// Set to the line between two points in 26.6, the upper first; false where it crosses no sub-line.
+priv fn Edge.set_line(mut e: Edge, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let top = round6(y0)
+    let bottom = round6(y1)
+    if top == bottom { return false }
+    let slope = ratio16(x1 - x0, y1 - y0)
+    let down = (top << 6) + 32 - y0
+    e.x = to16(x0 + ((slope.to_i64() * down.to_i64()) >> 16).to_i32())
+    e.dx = slope
+    e.first = top
+    e.last = bottom - 1
+    true
+}
+
+/// On to the curve's next line that crosses a sub-line.
+priv fn Edge.advance(mut e: Edge) -> bool {
+    while e.left > 0 {
+        e.left -= 1
+        let x = e.end_x
+        let y = e.end_y
+        if e.left > 0 {
+            x = e.px + (e.d1x >> e.down)
+            y = e.py + (e.d1y >> e.down)
+            if e.is_cubic {
+                e.d1x += e.d2x >> e.shift
+                e.d1y += e.d2y >> e.shift
+                e.d2x += e.d3x
+                e.d2y += e.d3y
+            } else {
+                e.d1x += e.d2x
+                e.d1y += e.d2y
+            }
+        }
+        // Rounding can lift a cubic's points: keep them in order.
+        if e.is_cubic && y < e.py { y = e.py }
+        let x0 = e.px
+        let y0 = e.py
+        e.px = x
+        e.py = y
+        if e.set_line(x0 >> 10, y0 >> 10, x >> 10, y >> 10) { return true }
+    }
+    false
+}
+
+/// How often to halve a curve that strays this far from its chord.
+priv fn halvings(dx: i32, dy: i32, shift: i32) -> i32 {
+    let x = dx.abs()
+    let y = dy.abs()
+    let far = if x > y { x + (y >> 1) } else { y + (x >> 1) }
+    (32 - ((far + (1 << (2 + shift))) >> (3 + shift)).to_u32().leading_zeros().to_i32()) >> 1
+}
+
+/// How far a cubic's coordinate strays from its chord at a third and at two.
+priv fn stray(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let near = ((a * 8 - b * 15 + 6 * c + d) * 19) >> 9
+    let far = ((a + 6 * b - c * 15 + d * 8) * 19) >> 9
+    std.num.max(near.abs(), far.abs())
+}
+
+priv fn push_line(mut edges: Vec<Edge>, a: ig.math.Vec2, b: ig.math.Vec2) {
+    let e = Edge {}
+    let ya = fixed6(a.y)
+    let yb = fixed6(b.y)
+    let crosses = if ya > yb {
+        e.winding = -1
+        e.set_line(fixed6(b.x), yb, fixed6(a.x), ya)
+    } else { e.set_line(fixed6(a.x), ya, fixed6(b.x), yb) }
+    if !crosses { return }
+    if e.dx == 0 && !edges.is_empty() {
+        let at = edges.len() - 1
+        let last = edges[at]
+        if last.shift == 0 && last.dx == 0 && last.x == e.x {
+            match combine(mut last, e) {
+                .Neither => ()
+                .Changed => {
+                    edges[at] = last
+                    return
+                }
+                .Cancelled => {
+                    let _ = edges.try_pop()
+                    return
+                }
+            }
+        }
+    }
+    edges.push(e)
+}
+
+priv enum Combined { Neither, Changed, Cancelled }
+
+/// One vertical edge joined onto the one before it on the same line, where their windings add up to one.
+priv fn combine(mut last: Edge, e: Edge) -> Combined {
+    if e.winding == last.winding {
+        if e.last + 1 == last.first { last.first = e.first }
+        else if e.first == last.last + 1 { last.last = e.last }
+        else { return Combined.Neither }
+        return Combined.Changed
+    }
+    if e.first == last.first {
+        if e.last == last.last { return Combined.Cancelled }
+        if e.last < last.last { last.first = e.last + 1 }
+        else {
+            last.first = last.last + 1
+            last.last = e.last
+            last.winding = e.winding
+        }
+        return Combined.Changed
+    }
+    if e.last != last.last { return Combined.Neither }
+    if e.first > last.first { last.last = e.first - 1 }
+    else {
+        last.last = last.first - 1
+        last.first = e.first
+        last.winding = e.winding
+    }
+    Combined.Changed
+}
+
+/// A quadratic that never turns back in y.
+priv fn push_quad(mut edges: Vec<Edge>, a: ig.math.Vec2, b: ig.math.Vec2, c: ig.math.Vec2) {
+    let downward = fixed6(a.y) <= fixed6(c.y)
+    let from = if downward { a } else { c }
+    let to = if downward { c } else { a }
+    let x0 = fixed6(from.x)
+    let y0 = fixed6(from.y)
+    let x1 = fixed6(b.x)
+    let y1 = fixed6(b.y)
+    let x2 = fixed6(to.x)
+    let y2 = fixed6(to.y)
+    if round6(y0) == round6(y2) { return }
+    let shift = halvings(((x1 << 1) - x0 - x2) >> 2, ((y1 << 1) - y0 - y2) >> 2, SHIFT)
+    shift = std.num.clamp(shift, 1, 6)
+    // Second differences at half their value, so they do not overflow.
+    let ax = (x0 - x1 - x1 + x2) << 9
+    let ay = (y0 - y1 - y1 + y2) << 9
+    let e = Edge {
+        winding: if downward { 1 } else { -1 },
+        left: 1 << shift,
+        shift,
+        down: shift - 1,
+        px: to16(x0),
+        py: to16(y0),
+        d1x: to16(x1 - x0) + (ax >> shift),
+        d1y: to16(y1 - y0) + (ay >> shift),
+        d2x: ax >> (shift - 1),
+        d2y: ay >> (shift - 1),
+        end_x: to16(x2),
+        end_y: to16(y2),
+    }
+    if e.advance() { edges.push(e) }
+}
+
+/// A cubic that never turns back in y.
+priv fn push_cubic(mut edges: Vec<Edge>, c: [ig.math.Vec2; 4]) {
+    let downward = fixed6(c[0].y) <= fixed6(c[3].y)
+    let x: [i32; 4] = [0; 4]
+    let y: [i32; 4] = [0; 4]
+    for i in 0u64..4 {
+        let p = c[if downward { i } else { 3 - i }]
+        x[i] = fixed6(p.x)
+        y[i] = fixed6(p.y)
+    }
+    if round6(y[0]) == round6(y[3]) { return }
+    let shift = std.num.min(halvings(stray(x[0], x[1], x[2], x[3]), stray(y[0], y[1], y[2], y[3]), 2) + 1, 6)
+    let up: i32 = 6
+    let down = shift + up - 10
+    if down < 0 {
+        down = 0
+        up = 10 - shift
+    }
+    let (d1x, d2x, d3x) = differences(x, shift, up)
+    let (d1y, d2y, d3y) = differences(y, shift, up)
+    let e = Edge {
+        winding: if downward { 1 } else { -1 },
+        left: 1 << shift,
+        is_cubic: true,
+        shift,
+        down,
+        px: to16(x[0]),
+        py: to16(y[0]),
+        d1x, d1y, d2x, d2y, d3x, d3y,
+        end_x: to16(x[3]),
+        end_y: to16(y[3]),
+    }
+    if e.advance() { edges.push(e) }
+}
+
+priv fn differences(p: [i32; 4], shift: i32, up: i32) -> (i32, i32, i32) {
+    let b = (3 * (p[1] - p[0])) << up
+    let c = (3 * (p[0] - p[1] - p[1] + p[2])) << up
+    let d = (p[3] + 3 * (p[1] - p[2]) - p[0]) << up
+    let third = (3 * d) >> (shift - 1)
+    (b + (c >> shift) + (d >> (2 * shift)), 2 * c + third, third)
+}
+
+/// The path's edges, every contour closed. `clip` cuts them to a rectangle: what is above or below goes,
+/// what is to a side becomes upright along it, so the winding within stays the same.
+priv fn edges_of(path: Outline, clip: Option<Rect>) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    let course = Course {}
+    let open = false
+    loop {
+        let from = course.last
+        let start = course.start
+        let segment = next_segment(mut course, path, false)
+        if open && (segment is .None | .Some(.Move(_)) | .Some(.Close)) {
+            add_line(mut edges, from, start, clip)
+            open = false
+        }
+        match segment {
+            .None => return edges
+            .Some(.Line(b)) => {
+                add_line(mut edges, from, b, clip)
+                open = true
+            }
+            .Some(.Quad { a, b }) => {
+                add_quad(mut edges, [from, a, b], clip)
+                open = true
+            }
+            .Some(.Cubic { a, b, c }) => {
+                add_cubic(mut edges, [from, a, b, c], clip)
+                open = true
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn add_line(mut edges: Vec<Edge>, a: ig.math.Vec2, b: ig.math.Vec2, clip: Option<Rect>) {
+    let r = clip ?? return push_line(mut edges, a, b)
+    let upper = if a.y < b.y { a } else { b }
+    let lower = if a.y < b.y { b } else { a }
+    if lower.y <= r.top || upper.y >= r.bottom { return }
+    let p = a
+    let q = b
+    let x_at_top = x_at(a, b, r.top)
+    let x_at_bottom = x_at(a, b, r.bottom)
+    if a.y < b.y {
+        if a.y < r.top { p = ig.math.vec2(x_at_top, r.top) }
+        if b.y > r.bottom { q = ig.math.vec2(x_at_bottom, r.bottom) }
+    } else {
+        if b.y < r.top { q = ig.math.vec2(x_at_top, r.top) }
+        if a.y > r.bottom { p = ig.math.vec2(x_at_bottom, r.bottom) }
+    }
+    let rightward = a.x < b.x
+    let left = if rightward { p } else { q }
+    let right = if rightward { q } else { p }
+    if right.x <= r.left { return push_line(mut edges, ig.math.vec2(r.left, p.y), ig.math.vec2(r.left, q.y)) }
+    if left.x >= r.right { return push_line(mut edges, ig.math.vec2(r.right, p.y), ig.math.vec2(r.right, q.y)) }
+    let points: Vec<ig.math.Vec2> = []
+    if left.x < r.left {
+        points.push(ig.math.vec2(r.left, left.y))
+        points.push(ig.math.vec2(r.left, y_within(p, q, r.left)))
+    } else { points.push(left) }
+    if right.x > r.right {
+        points.push(ig.math.vec2(r.right, y_within(p, q, r.right)))
+        points.push(ig.math.vec2(r.right, right.y))
+    } else { points.push(right) }
+    let n = points.len()
+    for i in 1..n {
+        if rightward { push_line(mut edges, points[i - 1], points[i]) }
+        else { push_line(mut edges, points[n - i], points[n - i - 1]) }
+    }
+}
+
+/// Where the line is at `y`, between its ends.
+priv fn x_at(a: ig.math.Vec2, b: ig.math.Vec2, y: f32) -> f32 {
+    if (b.y - a.y).abs() <= NEARLY_ZERO { return (a.x + b.x) * 0.5 }
+    let x0 = a.x.to_f64()
+    let x1 = b.x.to_f64()
+    let y0 = a.y.to_f64()
+    let x = x0 + (y.to_f64() - y0) * (x1 - x0) / (b.y.to_f64() - y0)
+    let low = if x1 < x0 { x1 } else { x0 }
+    let high = if x1 < x0 { x0 } else { x1 }
+    (if x < low { low } else if x > high { high } else { x }).to_f32()
+}
+
+priv fn y_at(a: ig.math.Vec2, b: ig.math.Vec2, x: f32) -> f32 {
+    if (b.x - a.x).abs() <= NEARLY_ZERO { return (a.y + b.y) * 0.5 }
+    let x0 = a.x.to_f64()
+    let y0 = a.y.to_f64()
+    (y0 + (x.to_f64() - x0) * (b.y.to_f64() - y0) / (b.x.to_f64() - x0)).to_f32()
+}
+
+priv fn y_within(a: ig.math.Vec2, b: ig.math.Vec2, x: f32) -> f32 {
+    let y = y_at(a, b, x)
+    let low = if b.y < a.y { b.y } else { a.y }
+    let high = if b.y < a.y { a.y } else { b.y }
+    if y < low { low } else if y > high { high } else { y }
+}
+
+/// Up or down along a side of the clip.
+priv fn push_upright(mut edges: Vec<Edge>, x: f32, top: f32, bottom: f32, reversed: bool) {
+    if reversed { push_line(mut edges, ig.math.vec2(x, bottom), ig.math.vec2(x, top)) }
+    else { push_line(mut edges, ig.math.vec2(x, top), ig.math.vec2(x, bottom)) }
+}
+
+priv fn turns(a: f32, b: f32, c: f32) -> bool {
+    let near = a - b
+    let far = b - c
+    near == 0.0 || (if near < 0.0 { -far } else { far }) < 0.0
+}
+
+/// A quadratic in pieces that never turn back in y (or in x), end to end, and how many.
+priv fn quad_pieces(q: [ig.math.Vec2; 3], in_y: bool) -> ([ig.math.Vec2; 5], u64) {
+    let zero = ig.math.vec2(0.0, 0.0)
+    let a = if in_y { q[0].y } else { q[0].x }
+    let b = if in_y { q[1].y } else { q[1].x }
+    let c = if in_y { q[2].y } else { q[2].x }
+    if turns(a, b, c) {
+        if unit_ratio(a - b, a - b - b + c) is .Some(t) {
+            let halves = split_quad(q, t)
+            if in_y {
+                halves[1].y = halves[2].y
+                halves[3].y = halves[2].y
+            } else {
+                halves[1].x = halves[2].x
+                halves[3].x = halves[2].x
+            }
+            return (halves, 2)
+        }
+        b = if (a - b).abs() < (b - c).abs() { a } else { c }
+    }
+    (
+        [q[0], if in_y { ig.math.vec2(q[1].x, b) } else { ig.math.vec2(b, q[1].y) }, q[2], zero, zero],
+        1,
+    )
+}
+
+priv fn add_quad(mut edges: Vec<Edge>, q: [ig.math.Vec2; 3], clip: Option<Rect>) {
+    let (down, count) = quad_pieces(q, true)
+    let r = clip ?? {
+        for i in 0..count { push_quad(mut edges, down[i * 2], down[i * 2 + 1], down[i * 2 + 2]) }
+        return
+    }
+    let around = Rect.around(q) ?? return
+    if around.top >= r.bottom || around.bottom <= r.top { return }
+    for i in 0..count {
+        let (across, parts) = quad_pieces([down[i * 2], down[i * 2 + 1], down[i * 2 + 2]], false)
+        for k in 0..parts { clip_quad(mut edges, [across[k * 2], across[k * 2 + 1], across[k * 2 + 2]], r) }
+    }
+}
+
+/// Where a quadratic that never turns back passes `to`.
+priv fn quad_reaches(a: f32, b: f32, c: f32, to: f32) -> Option<f32> {
+    let at = quadratic_roots(a - b - b + c, 2.0 * (b - a), a - to)
+    if at.count > 0 { .Some(at.t[0]) } else { .None }
+}
+
+/// A quadratic that never turns back, cut to a rectangle.
+priv fn clip_quad(mut edges: Vec<Edge>, q: [ig.math.Vec2; 3], r: Rect) {
+    let reversed = q[0].y > q[2].y
+    let p: [ig.math.Vec2; 3] = if reversed { [q[2], q[1], q[0]] } else { q }
+    if p[2].y <= r.top || p[0].y >= r.bottom { return }
+    if p[0].y < r.top {
+        if quad_reaches(p[0].y, p[1].y, p[2].y, r.top) is .Some(t) {
+            let halves = split_quad(p, t)
+            p[0] = ig.math.vec2(halves[2].x, r.top)
+            p[1] = ig.math.vec2(halves[3].x, halves[3].y.max(r.top))
+        } else { for v in mut p { if v.y < r.top { v.y = r.top } } }
+    }
+    if p[2].y > r.bottom {
+        if quad_reaches(p[0].y, p[1].y, p[2].y, r.bottom) is .Some(t) {
+            let halves = split_quad(p, t)
+            p[1] = ig.math.vec2(halves[1].x, halves[1].y.min(r.bottom))
+            p[2] = ig.math.vec2(halves[2].x, r.bottom)
+        } else { for v in mut p { if v.y > r.bottom { v.y = r.bottom } } }
+    }
+    if p[0].x > p[2].x {
+        p = [p[2], p[1], p[0]]
+        reversed = !reversed
+    }
+    if p[2].x <= r.left { return push_upright(mut edges, r.left, p[0].y, p[2].y, reversed) }
+    if p[0].x >= r.right { return push_upright(mut edges, r.right, p[0].y, p[2].y, reversed) }
+    if p[0].x < r.left {
+        let t = quad_reaches(p[0].x, p[1].x, p[2].x, r.left)
+            ?? return push_upright(mut edges, r.left, p[0].y, p[2].y, reversed)
+        let halves = split_quad(p, t)
+        push_upright(mut edges, r.left, halves[0].y, halves[2].y, reversed)
+        p[0] = ig.math.vec2(r.left, halves[2].y)
+        p[1] = ig.math.vec2(halves[3].x.max(r.left), halves[3].y)
+    }
+    let beyond: Option<(f32, f32)> = .None
+    if p[2].x > r.right {
+        if quad_reaches(p[0].x, p[1].x, p[2].x, r.right) is .Some(t) {
+            let halves = split_quad(p, t)
+            p[1] = ig.math.vec2(halves[1].x.min(r.right), halves[1].y)
+            p[2] = ig.math.vec2(r.right, halves[2].y)
+            beyond = .Some((halves[2].y, halves[4].y))
+        } else {
+            p[1].x = p[1].x.min(r.right)
+            p[2].x = p[2].x.min(r.right)
+        }
+    }
+    if reversed { push_quad(mut edges, p[2], p[1], p[0]) } else { push_quad(mut edges, p[0], p[1], p[2]) }
+    if beyond is .Some((top, bottom)) { push_upright(mut edges, r.right, top, bottom, reversed) }
+}
+
+/// A cubic in pieces that never turn back in y (or in x), end to end, and how many.
+priv fn cubic_pieces(c: [ig.math.Vec2; 4], in_y: bool) -> ([ig.math.Vec2; 13], u64) {
+    let at = if in_y { cubic_extrema(c[0].y, c[1].y, c[2].y, c[3].y) }
+        else { cubic_extrema(c[0].x, c[1].x, c[2].x, c[3].x) }
+    let out = split_cubic_at(c, at)
+    // Level where they turn.
+    for i in 1..=at.count {
+        for k in [i * 3 - 1, i * 3 + 1] { if in_y { out[k].y = out[i * 3].y } else { out[k].x = out[i * 3].x } }
+    }
+    (out, at.count + 1)
+}
+
+priv fn add_cubic(mut edges: Vec<Edge>, c: [ig.math.Vec2; 4], clip: Option<Rect>) {
+    if clip is .None {
+        let (down, count) = cubic_pieces(c, true)
+        for i in 0..count {
+            push_cubic(mut edges, [down[i * 3], down[i * 3 + 1], down[i * 3 + 2], down[i * 3 + 3]])
+        }
+        return
+    }
+    let .Some(r) = clip else { return }
+    let around = Rect.around(c) ?? return
+    if !(around.bottom > r.top && around.top < r.bottom) { return }
+    // Too large for its arithmetic to be relied on: its chord.
+    let most: f32 = 4_194_304.0
+    if around.left < -most || around.top < -most || around.right > most || around.bottom > most {
+        return add_line(mut edges, c[0], c[3], clip)
+    }
+    let (down, count) = cubic_pieces(c, true)
+    for i in 0..count {
+        let (across, parts) = cubic_pieces([down[i * 3], down[i * 3 + 1], down[i * 3 + 2], down[i * 3 + 3]], false)
+        for k in 0..parts {
+            clip_cubic(mut edges, [across[k * 3], across[k * 3 + 1], across[k * 3 + 2], across[k * 3 + 3]], r)
+        }
+    }
+}
+
+/// A cubic that never turns back, cut to a rectangle.
+priv fn clip_cubic(mut edges: Vec<Edge>, c: [ig.math.Vec2; 4], r: Rect) {
+    let reversed = c[0].y > c[3].y
+    let p: [ig.math.Vec2; 4] = if reversed { [c[3], c[2], c[1], c[0]] } else { c }
+    if p[3].y <= r.top || p[0].y >= r.bottom { return }
+    if p[0].y < r.top {
+        let halves = split_cubic_where(p, r.top, true)
+        if halves[3].y < r.top && halves[4].y < r.top && halves[5].y < r.top {
+            halves = split_cubic_where([halves[3], halves[4], halves[5], halves[6]], r.top, true)
+        }
+        p[0] = ig.math.vec2(halves[3].x, r.top)
+        p[1] = ig.math.vec2(halves[4].x, halves[4].y.max(r.top))
+        p[2] = halves[5]
+    }
+    if p[3].y > r.bottom {
+        let halves = split_cubic_where(p, r.bottom, true)
+        p[1] = halves[1]
+        p[2] = ig.math.vec2(halves[2].x, halves[2].y.min(r.bottom))
+        p[3] = ig.math.vec2(halves[3].x, r.bottom)
+    }
+    if p[0].x > p[3].x {
+        p = [p[3], p[2], p[1], p[0]]
+        reversed = !reversed
+    }
+    if p[3].x <= r.left { return push_upright(mut edges, r.left, p[0].y, p[3].y, reversed) }
+    if p[0].x >= r.right { return push_upright(mut edges, r.right, p[0].y, p[3].y, reversed) }
+    if p[0].x < r.left {
+        let halves = split_cubic_where(p, r.left, false)
+        push_upright(mut edges, r.left, halves[0].y, halves[3].y, reversed)
+        p[0] = ig.math.vec2(r.left, halves[3].y)
+        p[1] = ig.math.vec2(halves[4].x.max(r.left), halves[4].y)
+        p[2] = halves[5]
+    }
+    let beyond: Option<(f32, f32)> = .None
+    if p[3].x > r.right {
+        let halves = split_cubic_where(p, r.right, false)
+        p[1] = halves[1]
+        p[2] = ig.math.vec2(halves[2].x.min(r.right), halves[2].y)
+        p[3] = ig.math.vec2(r.right, halves[3].y)
+        beyond = .Some((halves[3].y, halves[6].y))
+    }
+    push_cubic(mut edges, if reversed { [p[3], p[2], p[1], p[0]] } else { p })
+    if beyond is .Some((top, bottom)) { push_upright(mut edges, r.right, top, bottom, reversed) }
+}
+
+/// The halves of a cubic that never turns back, about where its y (or x) is `to`.
+priv fn split_cubic_where(c: [ig.math.Vec2; 4], to: f32, in_y: bool) -> [ig.math.Vec2; 7] {
+    let x: [f64; 4] = [c[0].x.to_f64(), c[1].x.to_f64(), c[2].x.to_f64(), c[3].x.to_f64()]
+    let y: [f64; 4] = [c[0].y.to_f64(), c[1].y.to_f64(), c[2].y.to_f64(), c[3].y.to_f64()]
+    let at = cubic_reaches(x, y, to.to_f64(), in_y)
+    if at.count > 0 {
+        let across = split64(x, at.t[0])
+        let down = split64(y, at.t[0])
+        let out: [ig.math.Vec2; 7] = [ig.math.vec2(0.0, 0.0); 7]
+        for i in 0u64..7 { out[i] = ig.math.vec2(across[i].to_f32(), down[i].to_f32()) }
+        return out
+    }
+    let v: [f32; 4] = if in_y { [c[0].y, c[1].y, c[2].y, c[3].y] } else { [c[0].x, c[1].x, c[2].x, c[3].x] }
+    split_cubic(c, nearest_parameter(v, to))
+}
+
+priv fn nearest_parameter(v: [f32; 4], to: f32) -> f32 {
+    let a = v[3] + 3.0 * (v[1] - v[2]) - v[0]
+    let b = 3.0 * (v[2] - v[1] - v[1] + v[0])
+    let c = 3.0 * (v[1] - v[0])
+    let x = to - v[0]
+    let t: f32 = 0.5
+    let step: f32 = 0.25
+    let best = t
+    let closest = std.f32.MAX
+    loop {
+        let at = ((a * t + b) * t + c) * t
+        let off = (at - x).abs()
+        if closest > off {
+            closest = off
+            best = t
+        }
+        let before = t
+        t += if at < x { step } else { -step }
+        step *= 0.5
+        if !(closest > 0.25 && before != t) { return best }
+    }
+}
+
+/// Call `row` with each line of pixels the path covers any of, `(y, x, how much of each pixel from x on)`,
+/// on a picture of `width × height`.
+priv fn scan(path: Outline, even_odd: bool, width: u32, height: u32, row: |u32, u32, [u8]| -> ()) {
+    let around = (path.bounds() ?? return).cells()
+    let picture = Cells { left: 0, top: 0, right: width.to_i32(), bottom: height.to_i32() }
+    let part = around.within(picture) ?? return
+    let inside = picture.holds(around)
+    let found = edges_of(path, if inside { .None } else { .Some(picture.to_rect()) })
+    if found.len() < 2 { return }
+    // From the first sub-line on, then from the left; equals as they came.
+    let order: Vec<(i32, i32, u64)> = [(found[i].first, found[i].x, i) for i in 0..found.len()]
+    order.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+    let edges: Vec<Edge> = Vec.with_capacity(found.len() + 2)
+    edges.push(Edge { next: 1, x: std.i32.MIN, first: std.i32.MIN })
+    for o in order {
+        let e = found[o.2]
+        e.prev = edges.len() - 1
+        e.next = edges.len() + 1
+        edges.push(e)
+    }
+    edges.push(Edge { prev: edges.len() - 1, first: std.i32.MAX })
+    let mask = if even_odd { 1 } else { -1 }
+    let cover: Vec<u8> = Vec.filled((part.right - part.left).to_u64(), 0)
+    let left_edge = part.left << SHIFT
+    let line = part.top
+    let y = part.top << SHIFT
+    let stop = part.bottom << SHIFT
+    while y < stop {
+        if y >> SHIFT != line {
+            row(line.to_u32(), part.left.to_u32(), cover)
+            for c in mut cover { c = 0 }
+            line = y >> SHIFT
+        }
+        let w = 0i32
+        let left = 0i32
+        let before = std.i32.MIN
+        let at = edges[0].next
+        while edges[at].first <= y {
+            let x = (edges[at].x + 0x8000) >> 16
+            if w & mask == 0 { left = x }
+            w += edges[at].winding
+            if w & mask == 0 && x > left { add_span(mut cover, left - left_edge, x - left_edge, y) }
+            let next = edges[at].next
+            let goes_on = true
+            if edges[at].last == y { goes_on = advance_at(mut edges, at) } else { edges[at].x += edges[at].dx }
+            if !goes_on { unlink(mut edges, at) }
+            else if edges[at].x < before { move_back(mut edges, at) }
+            else { before = edges[at].x }
+            at = next
+        }
+        if w & mask != 0 && picture.right << SHIFT > left {
+            add_span(mut cover, left - left_edge, (picture.right << SHIFT) - left_edge, y)
+        }
+        y += 1
+        if y < stop { take_in(mut edges, at, y) }
+    }
+    row(line.to_u32(), part.left.to_u32(), cover)
+}
+
+priv fn advance_at(mut edges: Vec<Edge>, at: u64) -> bool {
+    let e = edges[at]
+    if !e.advance() { return false }
+    edges[at] = e
+    true
+}
+
+priv fn unlink(mut edges: Vec<Edge>, at: u64) {
+    let e = edges[at]
+    edges[e.prev].next = e.next
+    edges[e.next].prev = e.prev
+}
+
+priv fn link_after(mut edges: Vec<Edge>, at: u64, after: u64) {
+    let next = edges[after].next
+    edges[at].prev = after
+    edges[at].next = next
+    edges[next].prev = at
+    edges[after].next = at
+}
+
+/// An edge that crossed others, back to where its x belongs.
+priv fn move_back(mut edges: Vec<Edge>, at: u64) {
+    let to = edges[at].prev
+    while to != 0 && edges[to].x > edges[at].x { to = edges[to].prev }
+    if edges[to].next != at {
+        unlink(mut edges, at)
+        link_after(mut edges, at, to)
+    }
+}
+
+/// The edges that begin on sub-line `y`, from `from` on, each to where its x belongs.
+priv fn take_in(mut edges: Vec<Edge>, from: u64, y: i32) {
+    if edges[from].first != y || edges[edges[from].prev].x <= edges[from].x { return }
+    let start = edges[from].prev
+    while start != 0 {
+        start = edges[start].prev
+        if edges[start].x <= edges[from].x { break }
+    }
+    let at = from
+    while edges[at].first == y {
+        let next = edges[at].next
+        loop {
+            let after = edges[start].next
+            if after == at { break }
+            if edges[after].x >= edges[at].x {
+                unlink(mut edges, at)
+                link_after(mut edges, at, start)
+                break
+            }
+            start = after
+        }
+        start = at
+        at = next
+    }
+}
+
+/// One sub-line's cover from sub-column `from` to `to`.
+priv fn add_span(mut cover: Vec<u8>, from: i32, to: i32, y: i32) {
+    let first = std.num.max(from, 0)
+    let near = first & 3
+    let far = to & 3
+    let whole = (to >> SHIFT) - (first >> SHIFT) - 1
+    let at = (first >> SHIFT).to_u64()
+    if whole < 0 {
+        near = far - near
+        whole = 0
+        far = 0
+    } else if near == 0 { whole += 1 } else { near = 4 - near }
+    if near != 0 {
+        cover[at] = capped(cover[at].to_u32() + (near << 4).to_u32())
+        at += 1
+    }
+    // The four lines of a pixel come to 255, not 256.
+    let line = 64 - (((y & 3) + 1) >> SHIFT).to_u32()
+    for i in at..at + whole.to_u64() { cover[i] = capped(cover[i].to_u32() + line) }
+    if far != 0 {
+        let end = at + whole.to_u64()
+        cover[end] = (cover[end].to_u32() + (far << 4).to_u32()).to_u8()
+    }
+}
+
+@inline priv fn capped(sum: u32) -> u8 { (sum - (sum >> 8)).to_u8() }

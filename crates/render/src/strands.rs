@@ -14,7 +14,7 @@
 //! stands for, so the hair keeps its coverage.
 
 use integra_model::hair::{StrandPoint, Strands};
-use crate::uploads;
+use crate::{gpu, uploads};
 
 /// A model's strands on the GPU.
 pub(crate) struct GpuStrands {
@@ -34,21 +34,10 @@ pub(crate) const ATTRIBUTES_B: [wgpu::VertexAttribute; 4] =
     wgpu::vertex_attr_array![4 => Float32x3, 5 => Unorm8x4, 6 => Unorm8x4, 7 => Uint8x4];
 
 /// The two views of the point buffer a strand pipeline reads.
-pub(crate) fn buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
-    let stride = size_of::<StrandPoint>() as u64;
-    [
-        Some(wgpu::VertexBufferLayout {
-            array_stride: stride,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &ATTRIBUTES_A,
-        }),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: stride,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &ATTRIBUTES_B,
-        }),
-    ]
-}
+pub(crate) const BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
+    Some(gpu::rows(size_of::<StrandPoint>(), wgpu::VertexStepMode::Instance, &ATTRIBUTES_A)),
+    Some(gpu::rows(size_of::<StrandPoint>(), wgpu::VertexStepMode::Instance, &ATTRIBUTES_B)),
+];
 
 impl GpuStrands {
     pub fn upload(

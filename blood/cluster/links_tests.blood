@@ -1,0 +1,330 @@
+/// The links end to end: over loopback with the cipher, and in one process without it.
+namespace ig.cluster
+
+pub bundle LiveLinks = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+priv const PATIENCE: u64 = 5_000_000
+priv const TOO_LONG: u64 = 10_000_000_000
+
+/// Turns both round until `is_done` of all that was heard on either side, which it keeps.
+priv fn turn_until(
+    mut one: Links, mut heard: LinkEvents, mut other: Links, mut there: LinkEvents,
+    is_done: (LinkEvents, LinkEvents) -> bool,
+) -> bool needs { LinkHost } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + TOO_LONG
+    let events = LinkEvents {}
+    while std.sys.Clock.now() < until {
+        one.wait(mut events, PATIENCE)?
+        heard.take(events)
+        other.wait(mut events, PATIENCE)?
+        there.take(events)
+        if is_done(heard, there) { return true }
+    }
+    false
+}
+
+/// Adds what another turn heard.
+priv fn LinkEvents.take(mut all: LinkEvents, events: LinkEvents) {
+    let shift = all.bytes.len()
+    all.bytes.push_bytes(events.bytes)
+    for event in events.list {
+        all.list.push(match event {
+            .Call { call, body } => .Call { call, body: Body { from: body.from + shift, length: body.length } },
+            .Notice { link, body } => .Notice { link, body: Body { from: body.from + shift, length: body.length } },
+            .Answer { call, body } => .Answer { call, body: Body { from: body.from + shift, length: body.length } },
+            .Push { link, body } => .Push { link, body: Body { from: body.from + shift, length: body.length } },
+            _ => event.clone(),
+        })
+    }
+}
+
+/// The link a side was told was open.
+priv fn LinkEvents.opened_link(events: LinkEvents) -> LinkId {
+    for event in events.list { if event is .Opened { link } { return link } }
+    LinkId { slot: 0, turn: 0 }
+}
+
+test "a round trip over a connection, and its end" {
+    provide { LiveLinks } {
+        let key = FleetKey.generate()?
+        let server = Links.open(key)?
+        defer server.shut()
+        let client = Links.open(key)?
+        defer client.shut()
+        let at = place(server.listen(std.sys.SocketAddr.localhost(0), LOOSE)?)
+        let link = client.dial(at, LOOSE)
+        let (ours, theirs) = (LinkEvents {}, LinkEvents {})
+        // Asked before it is connected: it goes out once it is.
+        let _ = client.call(link, Said.Echo([1, 2, 3]))?
+        client.notify(link, Said.Number(7))?
+        assert turn_until(mut client, mut ours, mut server, mut theirs) { _, there => there.list.len() == 3 }?
+        assert theirs.told() == "opened, asked 3 bytes, told 7" && ours.told() == "opened"
+        let session = theirs.opened_link()
+        server.reply(theirs.calls()[0], Said.Number(3))?
+        for i in 0..100u64 { server.push(session, Said.Number(i))? }
+        assert turn_until(mut client, mut ours, mut server, mut theirs) { here, _ => here.list.len() == 102 }?
+        assert ours.told().starts_with("opened, answered 1: 3, pushed 0, pushed 1, ")
+        assert client.is_up(link) && server.count() == 1
+
+        client.close(link)
+        assert !client.is_up(link) && (try client.notify(link, Said.Nothing)).err() == .Some(.Closed)
+        assert turn_until(mut client, mut ours, mut server, mut theirs) { here, there =>
+            here.told().ends_with(", over") && there.told().ends_with(", over")
+        }?
+        assert (try server.push(session, Said.Nothing)).err() == .Some(.Closed)
+        // Neither keeps a place for it.
+        assert turn_until(mut client, mut ours, mut server, mut theirs) { _, _ => true }?
+        assert client.count() == 0 && server.count() == 0
+    }
+}
+
+test "a node and its control plane in one process" {
+    provide { LiveLinks } {
+        let links = Links.open(FleetKey.generate()?)?
+        defer links.shut()
+        let (node, plane) = links.pair(CONTROL_LINK)
+        let load = Load { players: 3, partitions: 1, tick_ms: 0.5 }
+        let asked = links.call(node, ControlRequest.Heartbeat { load })?
+        let events = LinkEvents {}
+        links.wait(mut events, TOO_LONG)?
+        assert events.list.len() == 1
+        let .Call { call, body } = events.list[0] else { return }
+        assert call.link == plane
+        assert links.read<ControlRequest>(events, plane, body) == .Some(.Heartbeat { load })
+        links.push(plane, ControlPush.Forget { identity: 3 })?
+        links.reply(call, ControlReply.Json("[]"))?
+        links.wait(mut events, TOO_LONG)?
+        assert events.list.len() == 2
+        if events.list[0] is .Push { link, body } {
+            assert links.read<ControlPush>(events, link, body) == .Some(.Forget { identity: 3 })
+        }
+        let .Answer { call, body } = events.list[1] else { return }
+        assert call == asked && links.read<ControlReply>(events, node, body) == .Some(.Json("[]"))
+        // Either half may close: both hear of it, and both places are free again.
+        links.close(plane)
+        let ends: u64 = 0
+        for _ in 0..3u64 {
+            links.wait(mut events, 0)?
+            for event in events.list { if event is .Closed { why: .None, .. } { ends += 1 } }
+        }
+        assert ends == 2 && links.count() == 0
+    }
+}
+
+test "what nobody can read ends the link, and what came after it is not read either" {
+    provide { LiveLinks } {
+        let links = Links.open(FleetKey.generate()?)?
+        defer links.shut()
+        let (node, plane) = links.pair(LOOSE)
+        links.notify(node, ControlRequest.Fleet)?
+        links.notify(node, Said.Nothing)?
+        let events = LinkEvents {}
+        links.wait(mut events, TOO_LONG)?
+        assert events.list.len() == 2
+        for event in events.list {
+            let .Notice { body, .. } = event else { continue }
+            assert links.read<Said>(events, plane, body) == .None
+        }
+        links.wait(mut events, TOO_LONG)?
+        let told = events.told()
+        assert told.starts_with("over, over: a body could not be read: ")
+    }
+}
+
+/// The network of a process with as many files open as it may have.
+priv layer NoneLeft: std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.EMFILE }, "")
+    }
+    ..
+}
+
+test "a door that could take nobody says so, rests, and takes who stood there after" {
+    provide { LiveLinks } {
+        let key = FleetKey.generate()?
+        let server = Links.open(key)?
+        defer server.shut()
+        let client = Links.open(key)?
+        defer client.shut()
+        let at = place(server.listen(std.sys.SocketAddr.localhost(0), LOOSE)?)
+        let _ = client.dial(at, LOOSE)
+        let events = LinkEvents {}
+        let until = std.sys.Clock.now() + TOO_LONG
+        provide { NoneLeft } {
+            while events.shut_out is .None && std.sys.Clock.now() < until { server.wait(mut events, PATIENCE)? }
+        }
+        assert events.shut_out == .Some("Too many open files")
+        let since = server.now()
+        // While it rests nobody is taken, and nothing keeps the thread from waiting.
+        server.wait(mut events, PATIENCE)?
+        assert events.shut_out is .None && server.count() == 0 && server.now() - since >= PATIENCE - 1_000_000
+        let (ours, theirs) = (LinkEvents {}, LinkEvents {})
+        assert turn_until(mut client, mut ours, mut server, mut theirs) { here, _ => here.list.len() == 1 }?
+        assert ours.told() == "opened" && server.now() - since >= DOOR_REST
+    }
+}
+
+/// Everything a stranger who says `words` is answered, until the server hangs up.
+priv fn stranger_hears(mut server: Links, at: Endpoint, words: [u8]) -> Option<u64>
+    needs { LinkHost } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(at.at, .None)?
+    std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close_quiet(move fd); fail move e } }
+    let raw = std.os.into_raw(move fd)
+    defer fd_close(raw)
+    let went: u64 = 0
+    let _ = fd_write(raw, std.bytes.Bytes.from_vec([b for b in words]), 0, mut went)
+    let heard = std.bytes.Bytes.new()
+    let events = LinkEvents {}
+    let until = std.sys.Clock.now() + TOO_LONG
+    while std.sys.Clock.now() < until {
+        server.wait(mut events, PATIENCE)?
+        if events.list.len() > 0 { return .None }
+        match fd_read(raw, mut heard, 4096) { .Ended { .. } => return .Some(heard.len()), _ => {} }
+    }
+    .None
+}
+
+test "a stranger is hung up on without a word, and members come and go meanwhile" {
+    provide { LiveLinks } {
+        let key = FleetKey.generate()?
+        let server = Links.open(key)?
+        defer server.shut()
+        let at = place(server.listen(std.sys.SocketAddr.localhost(0), LOOSE)?)
+        let shaped = Vec.filled<u8>(50, 0)
+        shaped[1] = 48
+        assert stranger_hears(mut server, at, shaped)? == .Some(0)
+        assert stranger_hears(mut server, at, "\0\x12GET / HTTP/1.1\r\n\r\n")? == .Some(0)
+
+        // One with another key hears nothing either, and is told so.
+        let stranger = Links.open(FleetKey.generate()?)?
+        defer stranger.shut()
+        let (ours, theirs) = (LinkEvents {}, LinkEvents {})
+        let _ = stranger.dial(at, LOOSE)
+        assert turn_until(mut stranger, mut ours, mut server, mut theirs) { here, _ => here.list.len() > 0 }?
+        assert ours.told() == "over: the other side is not a member of the fleet" && theirs.told() == ""
+
+        let member = Links.open(key)?
+        defer member.shut()
+        let link = member.dial(at, LOOSE)
+        let ours = LinkEvents {}
+        assert turn_until(mut member, mut ours, mut server, mut theirs) { here, _ => here.list.len() > 0 }?
+        assert ours.told() == "opened" && member.is_up(link) && server.count() == 1
+    }
+}
+
+test "megabytes each way, more than a socket takes at once" {
+    provide { LiveLinks } {
+        let key = FleetKey.generate()?
+        let server = Links.open(key)?
+        defer server.shut()
+        let client = Links.open(key)?
+        defer client.shut()
+        let at = place(server.listen(std.sys.SocketAddr.localhost(0), LOOSE)?)
+        let link = client.dial(at, LOOSE)
+        let big = Vec.filled<u8>(8_000_000, 0)
+        for i in 0..big.len() { big[i] = (i * 2_654_435_761 >> 13).to_u8() }
+        let _ = client.call(link, Said.Echo(big.clone()))?
+        let (ours, theirs) = (LinkEvents {}, LinkEvents {})
+        assert turn_until(mut client, mut ours, mut server, mut theirs) { _, there => there.list.len() == 2 }?
+        let .Call { call, body } = theirs.list[1] else { return }
+        let .Some(said): Option<Said> = server.read(theirs, call.link, body) else { return }
+        server.reply(call, said)?
+        // A full queue is what is over the bound, wherever the rest of it is.
+        assert server.queued(call.link) > 8_000_000
+        assert turn_until(mut client, mut ours, mut server, mut theirs) { here, _ => here.list.len() == 2 }?
+        let .Answer { body, .. } = ours.list[1] else { return }
+        assert client.read<Said>(ours, link, body) == .Some(.Echo(move big))
+        assert server.queued(call.link) == 0
+    }
+}
+
+/// Turns both until `is_done` says so of the pool, which heeds each turn.
+priv fn pool_until(
+    mut peers: Peers, mut client: Links, mut server: Links, mut there: LinkEvents, is_done: (Peers, LinkEvents) -> bool,
+) -> bool needs { LinkHost } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + TOO_LONG
+    let events = LinkEvents {}
+    while std.sys.Clock.now() < until {
+        client.wait(mut events, PATIENCE)?
+        peers.heed(mut client, events)
+        server.wait(mut events, PATIENCE)?
+        there.take(events)
+        if is_done(peers, there) { return true }
+    }
+    false
+}
+
+test "a peer that restarts is found again, and costs nobody a wait while it is down" {
+    provide { LiveLinks } {
+        let key = FleetKey.generate()?
+        let client = Links.open(key)?
+        defer client.shut()
+        let peers = Peers.new(1)
+        let bot = PeerRequest.Bot { to: "a", arrival: 1 }
+        let there = LinkEvents {}
+        let port: u16 = 0
+        {
+            let first = Links.open(key)?
+            defer first.shut()
+            port = first.listen(std.sys.SocketAddr.localhost(0), PEER_LINK)?
+            // Dialled the first time it is used; what it is told meanwhile goes out once it is up.
+            peers.notify(mut client, place(port), bot)?
+            assert peers.is_up(place(port))
+            let is_told = pool_until(mut peers, mut client, mut first, mut there) { _, there => there.list.len() == 2 }?
+            assert is_told && peers.dropped() == 0
+        }
+        {
+            let nobody = Links.open(key)?
+            defer nobody.shut()
+            assert pool_until(mut peers, mut client, mut nobody, mut there) { peers, _ => !peers.is_up(place(port)) }?
+        }
+        assert (try peers.notify(mut client, place(port), bot)).err() == .Some(.Down)
+        assert (try peers.call(mut client, place(port), bot)).err() == .Some(.Down)
+        assert peers.dropped() == 1
+
+        let second = Links.open(key)?
+        defer second.shut()
+        assert second.listen(std.sys.SocketAddr.localhost(port), PEER_LINK)? == port
+        assert pool_until(mut peers, mut client, mut second, mut there) { peers, _ => peers.is_up(place(port)) }?
+        there.clear()
+        peers.notify(mut client, place(port), bot)?
+        assert pool_until(mut peers, mut client, mut second, mut there) { _, there => there.list.len() == 1 }?
+        assert second.read<PeerRequest>(there, there.list[0].link(), there.list[0].body()) == .Some(bot)
+    }
+}
+
+priv fn LinkEvent.link(event: LinkEvent) -> LinkId {
+    match event {
+        .Opened { link } | .Notice { link, .. } | .Push { link, .. } | .Closed { link, .. } => link,
+        .Call { call, .. } | .Answer { call, .. } | .Failed { call, .. } => call.link,
+    }
+}
+
+priv fn LinkEvent.body(event: LinkEvent) -> Body {
+    match event {
+        .Call { body, .. } | .Notice { body, .. } | .Answer { body, .. } | .Push { body, .. } => body,
+        _ => Body { from: 0, length: 0 },
+    }
+}
+
+test "another thread wakes a waiting one, and an alarm does" {
+    provide { LiveLinks, std.tasks.PoolTasks } {
+        let links = Links.open(FleetKey.generate()?)?
+        defer links.shut()
+        let waker = links.waker()?
+        defer waker.release()
+        let events = LinkEvents {}
+        let began = std.sys.Clock.now()
+        links.wake_by(began + 20_000_000)
+        links.wait(mut events, TOO_LONG)?
+        let woken = std.sys.Clock.now()
+        assert woken - began >= 19_000_000 && woken - began < TOO_LONG / 2
+        scope {
+            let task = fork { waker.wake() }
+            let waited = try links.wait(mut events, TOO_LONG)
+            std.tasks.Task.join_ok(move task)
+            waited?
+        }
+        assert std.sys.Clock.now() - woken < TOO_LONG / 2
+    }
+}

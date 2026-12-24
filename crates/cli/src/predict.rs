@@ -126,7 +126,7 @@ pub fn predict<G: Game>(run_dir: &Path, options: &Options) -> Result<Value, Stri
             }
         }
         while let Some(ahead) = client.predicted().map(Partition::tick)
-            && ahead <= t + latency
+            && ahead <= t.saturating_add(latency)
             && !client.stalled()
         {
             if let Some(ClientMsg::Input { seq, .. }) = client.local_tick(command_at(ahead)) {
@@ -150,7 +150,7 @@ pub fn predict<G: Game>(run_dir: &Path, options: &Options) -> Result<Value, Stri
             snapshot: server.view_snapshot(me).into_bytes(),
             signals: Vec::new(),
         };
-        down.push_back((t + latency, state, server.tick()));
+        down.push_back((t.saturating_add(latency), state, server.tick()));
     }
 
     let episodes = episodes(&corrections);

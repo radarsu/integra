@@ -1,0 +1,141 @@
+/// What parts are built on, without a GPU: how blocks are laid out, dirty ranges, small pictures, times.
+namespace ig.render
+
+/// Where in `value`'s bytes the first word is `mark`'s.
+priv fn place_of<T: ig.gpu.Packed>(value: T, mark: f32) -> u64 {
+    let bytes: Vec<u8> = Vec.filled(ig.gpu.Packed.size<T>(), 0u8)
+    let _ = ig.gpu.Packed.put(value, mut bytes, 0)
+    for at in 0..bytes.len() / 4 { if std.bytes.load_u32_le(bytes, at * 4) == mark.to_bits() { return at * 4 } }
+    bytes.len()
+}
+
+test "the blocks are laid out as the shaders declare them" {
+    // (Sizes and places as the Rust's structs have them: `oracle-render uniforms`.)
+    assert ig.gpu.Packed.size<ViewUniform>() == 256 && ig.gpu.Packed.size<SceneUniform>() == 2352
+    assert ig.gpu.Packed.size<DrawUniform>() == 3712 && ig.gpu.Packed.size<PostUniform>() == 368
+    assert DRAW_STRIDE == 3840 && VIEW_STRIDE == 256 && ig.gpu.Packed.size<WeatheringRow>() == 64
+    let mark = vec4(7.0, 0.0, 0.0, 0.0)
+    assert place_of(ViewUniform { eye: mark }, 7.0) == 192 && place_of(ViewUniform { wind: mark }, 7.0) == 240
+    assert place_of(SceneUniform { fog: mark }, 7.0) == 640 && place_of(SceneUniform { veil: mark }, 7.0) == 1248
+    assert place_of(SceneUniform { look: mark }, 7.0) == 1280 && place_of(SceneUniform { weather2: mark }, 7.0) == 1312
+    assert place_of(SceneUniform { shelter: ig.math.Mat4 { x: mark } }, 7.0) == 1328
+    assert place_of(SceneUniform { display: mark }, 7.0) == 1760
+    assert place_of(SceneUniform { caster_info: mark }, 7.0) == 1824
+    assert place_of(DrawUniform { params: mark }, 7.0) == 3264 && place_of(DrawUniform { flash: mark }, 7.0) == 3680
+    assert place_of(PostUniform { impact_chroma: mark }, 7.0) == 272 && place_of(PostUniform { dim: mark }, 7.0) == 352
+}
+
+test "dirty ranges pay for the gap and the number of streams" {
+    let none: Vec<Span> = []
+    coalesce(mut none, 80, 1)
+    assert none.is_empty()
+    // 131,040 bytes save a write; 131,120 do not.
+    let near: Vec<Span> = [.{ start: 0, end: 1 }, .{ start: 1639, end: 1640 }, .{ start: 3279, end: 3280 }]
+    coalesce(mut near, 80, 1)
+    assert near == [Span { start: 0, end: 1640 }, .{ start: 3279, end: 3280 }]
+    let scattered = [Span { start: i * 2048, end: i * 2048 + 1 } for i: u32 in 0..64]
+    let exact = scattered.clone()
+    coalesce(mut scattered, 80, 1)
+    assert scattered == exact
+    let streams: Vec<Span> = [.{ start: 0, end: 1 }, .{ start: 129, end: 130 }, .{ start: 259, end: 260 }]
+    coalesce(mut streams, 4096, 4)
+    assert streams == [Span { start: 0, end: 130 }, .{ start: 259, end: 260 }]
+    let over: Vec<Span> = [.{ start: 0, end: 2 }, .{ start: 0, end: 1 }, .{ start: 1, end: 4 }, .{ start: 4, end: 5 }]
+    coalesce(mut over, 16, 1)
+    assert over == [Span { start: 0, end: 5 }]
+}
+
+test "nothing between the eye and a surface is told from the scene's block" {
+    assert SceneUniform {}.clear_surface()
+    let on = vec4(1.0, 1.0, 1.0, 1.0)
+    assert !SceneUniform { sun_dir: on }.clear_surface() && !SceneUniform { fog: on }.clear_surface()
+    assert !SceneUniform { weather: vec4(0.0, 0.0, 0.1, 0.0) }.clear_surface()
+    assert SceneUniform { clouds: vec4(1.0, 0.0, 0.0, 0.0) }.clear_surface()
+    assert !PostUniform {}.has_effects() && PostUniform { edge: vec4(0.0, 0.0, 0.2, 0.0) }.has_effects()
+    assert flash_uniform(vec4(-1.0, 2.0, 0.5, 3.0)) == vec4(0.0, 2.0, 0.5, 1.0)
+    assert flash_uniform(vec4(std.f32.NAN, 2.0, 0.5, 3.0)) == vec4(0.0, 0.0, 0.0, 0.0)
+    assert dissolve_uniform(1.5) == 1.0 && dissolve_uniform(std.f32.INFINITY) == 0.0
+}
+
+test "the lattice repeats and spreads evenly, and the shaders read the layers it has" {
+    let texels = noise_lattice()
+    let side = BAKED_SIZE.to_u64()
+    assert texels.len() == side * side * 4 * LATTICE_LAYERS.to_u64()
+    for (x, y) in [(0u64, 0u64), (255, 3), (17, 255), (255, 255)] {
+        let at = (y * side + x) * 4
+        let right = (y * side + (x + 1) % side) * 4
+        let down = ((y + 1) % side * side + x) * 4
+        let both = ((y + 1) % side * side + (x + 1) % side) * 4
+        assert texels[at + 1] == texels[right] && texels[at + 2] == texels[down] && texels[at + 3] == texels[both]
+    }
+    let sum: f64 = 0.0
+    for i in 0..side * side { sum += texels[i * 4].to_f64() }
+    assert (sum / (side * side).to_f64() - 127.5).abs() < 1.0
+    provide { std.sys.SystemFs } {
+        let noise = std.sys.Fs.read_text("../crates/render/src/shaders/noise_baked.wgsl")?
+        assert noise.contains("const NOISE_PERIOD: i32 = $BAKED_SIZE;")
+        assert noise.contains("const LATTICE_LAYER: i32 = 0;")
+        assert noise.contains("const SITES_LAYER: i32 = ${LATTICE_LAYERS - 1};")
+        let meshes = std.sys.Fs.read_text("../crates/render/src/shaders/static_mesh.wgsl")?
+        assert meshes.contains("const LEAF_LAYER: i32 = $LATTICE_LAYERS;")
+    }
+}
+
+priv fn grey_rows(pixel: [u8; 4]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..64 * GLANCE_ROWS.to_u64() { for channel in pixel { bytes.push(channel) } }
+    bytes
+}
+
+test "black, white, grey and blue pictures weigh as they look" {
+    assert weigh(grey_rows([0, 0, 0, 255]), 64, [0, 1, 2], 7) == Glance { frame: 7, mean: 0.0, dark: 1.0, bright: 0.0 }
+    let white = weigh(grey_rows([255, 255, 255, 255]), 64, [0, 1, 2], 8)
+    assert white.dark == 0.0 && white.bright == 1.0 && (white.mean - 1.0).abs() < 1e-3
+    let grey = weigh(grey_rows([128, 128, 128, 255]), 64, [0, 1, 2], 9)
+    assert grey.dark == 0.0 && grey.bright == 0.0 && (grey.mean - 128.0 / 255.0).abs() < 1e-3
+    assert (weigh(grey_rows([255, 0, 0, 255]), 64, [2, 1, 0], 1).mean - 0.0722).abs() < 1e-3
+}
+
+test "a small picture keeps the shape and the middle of each span" {
+    let of = Size { width: 1920, height: 1080 }
+    assert snap_size(of, 640) == Size { width: 640, height: 360 }
+    assert snap_size(.{ width: 320, height: 200 }, 640) == Size { width: 320, height: 200 }
+    assert snap_size(.{ width: 4000, height: 1 }, 640) == Size { width: 640, height: 1 }
+    // Four pixels wide, two rows: x as red, the row as green, BGRA.
+    let bytes: Vec<u8> = Vec.filled(512, 0u8)
+    for y in 0..2 {
+        for x in 0..4 {
+            bytes[y * 256 + x * 4 + 1] = y.to_u8()
+            bytes[y * 256 + x * 4 + 2] = x.to_u8() * 10
+        }
+    }
+    assert thin_out(bytes, 4, .{ width: 2, height: 2 }, [2, 1, 0])
+        == [10u8, 0, 0, 255, 30, 0, 0, 255, 10, 1, 0, 255, 30, 1, 0, 255]
+}
+
+priv fn ticks_of(ticks: [u64]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(ticks.len() * TICK, 0u8)
+    for i in 0..ticks.len() { std.bytes.store_u64_le_slice(mut bytes, i * TICK, ticks[i]) }
+    bytes
+}
+
+test "passes named alike add up, and ticks out of order count as nothing" {
+    let spent: Vec<Spent> = []
+    assert spend(mut spent, [4, 9, 9], ticks_of([0, 10, 10, 12, 12, 15]), 1.0e5) == 1.5
+    assert spent.len() == 2 && spent[0].name == 4 && spent[0].ms == 1.0 && spent[1].name == 9 && spent[1].ms == 0.5
+    assert spend(mut spent, [1, 2], ticks_of([100, 90, 90, 110]), 1.0e6) == 20.0
+    assert spent[0].ms == 0.0 && spent[1].ms == 20.0
+}
+
+test "a scale and a feature decide the sizes" {
+    let full = Size { width: 1280, height: 720 }
+    assert render_size(full, 1.0, 100) == full
+    assert render_size(full, 0.67, 8192) == Size { width: 858, height: 482 }
+    assert render_size(full, 2.0, 2000) == Size { width: 2000, height: 1440 }
+    assert Size { width: 5, height: 1 }.half() == Size { width: 3, height: 1 }
+    assert level_count(.{ width: 256, height: 3 }) == 9 && level_count(.{ width: 1, height: 1 }) == 1
+    let s = Settings { shadow_resolution: 1024, weather: 1.0 }
+    assert shadow_atlas_tile(s) == 1024 && shadow_atlas_tile(.{ shadows: false, ..s }) == 1
+    assert shelter_size(s, false, 4096, true) == 1024 && shelter_size(s, true, 4096, true) == 512
+    assert shelter_size(s, false, 4096, false) == 1 && shelter_size(.{ weather: 0.0, ..s }, false, 4096, true) == 1
+}

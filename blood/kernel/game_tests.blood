@@ -1,0 +1,379 @@
+namespace ig.kernel
+
+/// Actors who hop up and down, count what they land, and burn out.
+@derive(Columns)
+priv struct Hopping {
+    hoppers: Column<Hopper>
+    fuses: Column<Fuse>
+    landings: One<Landings>
+    @Columns(derived: true)
+    was: HopEdge
+}
+
+@derive(Copy, Eq, std.Json, Pod, Component)
+@Component(name: "test.Hopper", view: "always")
+priv struct Hopper { actor: ActorId, height: i32, rise: i32 }
+
+@derive(Copy, Eq, std.Json, Pod, Component)
+@Component(name: "test.Fuse", view: "never")
+priv struct Fuse { left: u32 }
+
+@derive(Copy, Eq, std.Json, Pod, Component)
+@Component(name: "test.Landings", view: "always")
+priv struct Landings { count: u32 }
+
+@derive(Copy, Eq, std.Json, Pod, Signal)
+@Signal(name: "test.Landed", parties: "of")
+priv struct Landed { of: EntityId, from: i32 }
+
+@derive(Copy, Eq, std.Json, Pod, Signal)
+@Signal(name: "test.Stamped", parties: "of")
+priv struct Stamped { of: EntityId }
+
+@derive(Copy, Eq, std.Json, Pod)
+priv struct Hop { rise: i32 }
+
+@derive(Default)
+priv struct HopEdge { bodies: Option<Column<Hopper>> = .None }
+
+priv fn stamped_json(bytes: [u8]) -> str {
+    let s: Stamped = Pod.load(bytes, 0)
+    std.json.encode(s)
+}
+
+priv fn keep_hoppers(mut w: World<Hopping>) { w.state.was.bodies = .Some(w.state.hoppers.replica()) }
+
+priv fn say_landed(mut w: World<Hopping>) {
+    let .Some(was) = std.mem.take(mut w.state.was.bodies) else { return }
+    land(was, w.state.hoppers, mut w.signals)
+}
+
+priv fn land(was: Column<Hopper>, now: Column<Hopper>, mut signals: Signals) {
+    changes(was, now) { id, before, after =>
+        if before is .Some(b) && after is .Some(a) && b.height > 0 && a.height == 0 { signals.emit(Landed { of: id, from: b.height }) }
+    }
+}
+
+priv fn enter(mut w: World<Hopping>, input: TickInput<Hop>) {
+    for event in input.events {
+        if event is .Join(join) {
+            let id = w.spawn()
+            let _ = w.state.hoppers.insert(id, Hopper { actor: join.actor, height: 0, rise: 0 })
+        }
+    }
+}
+
+priv fn hop(mut w: World<Hopping>, input: TickInput<Hop>) {
+    w.state.hoppers.each_mut() { _, mut h =>
+        if h.height == 0 && input.command(h.actor) is .Some(c) { h.rise = c.rise }
+    }
+}
+
+priv fn fall(mut w: World<Hopping>, _input: TickInput<Hop>) {
+    for id in w.state.hoppers.ids() {
+        let moved = w.state.hoppers.amend(id) { mut h =>
+            if h.height + h.rise > 0 { h.height += h.rise; h.rise -= 1 } else { h.height = 0; h.rise = 0 }
+        }
+        if moved { w.note(id, "hop") { "moved" } }
+    }
+}
+
+priv fn count_landings(mut w: World<Hopping>, _input: TickInput<Hop>) {
+    let down: u32 = 0
+    w.state.hoppers.each() { _, h => if h.height == 0 { down += 1 } }
+    let _ = w.state.landings.amend() { mut l => l.count = down }
+}
+
+priv fn burn(mut w: World<Hopping>, _input: TickInput<Hop>) {
+    for id in w.state.fuses.ids() {
+        let _ = w.state.fuses.amend(id) { mut f => f.left -= 1 }
+        if w.state.fuses.get(id) is .Some(f) && f.left == 0 { let _ = w.despawn(id) } else { w.signals.emit(Stamped { of: id }); w.signals.emit(Stamped { of: id }) }
+    }
+}
+
+priv fn start_hopping(mut w: World<Hopping>, _atlas: World<Hopping>, seed: u64) {
+    w.state.landings.set(Landings { count: 0 })
+    for i in 0..seed % 3 {
+        let id = w.spawn()
+        let _ = w.state.fuses.insert(id, Fuse { left: i.to_u32() + 2 })
+    }
+}
+
+priv fn start_level(mut w: World<Hopping>, atlas: World<Hopping>, move level: str, seed: u64) {
+    start_hopping(mut w, atlas, seed)
+    if level == "tall" { let id = w.spawn(); let _ = w.state.hoppers.insert(id, Hopper { actor: ActorId { raw: 99 }, height: 5, rise: 0 }) }
+}
+
+priv fn hops_last(w: World<Hopping>) -> Vec<ActorCommand<Hop>> {
+    let out: Vec<ActorCommand<Hop>> = []
+    w.state.hoppers.each() { _, h => out.push(ActorCommand<Hop> { actor: h.actor, command: Hop { rise: h.rise } }) }
+    out
+}
+
+priv fn hop_think(w: World<Hopping>, actor: ActorId, mut mind: Mind) -> Hop {
+    mind.memory.push(w.tick)
+    Hop { rise: ((w.tick + actor.raw.to_u64()) % 4).to_i32() }
+}
+
+priv fn come_to_rest(move _last: Hop) -> Hop { Hop { rise: 0 } }
+
+priv fn higher(move a: Hop, move b: Hop) -> Hop { if a.rise > b.rise { a } else { b } }
+
+priv fn hopping_rules() -> Rules<Hopping, Hop> {
+    let r: Rules<Hopping, Hop> = Rules.new()
+    r.system("count", count_landings, When { after: ["fall"] })
+    r.system("burn", burn, When { any: ["test.Fuse"] })
+    r.system("fall", fall)
+    r.system("hop", hop, When { before: ["fall"], after: ["enter"], any: ["test.Hopper"] })
+    r.system("enter", enter)
+    r.signal(signal_told<Landed>())
+    r.signal(signal_info<Stamped>(stamped_json))
+    r.edge(Edge<Hopping> { name: "landed", keep: keep_hoppers, emit: say_landed })
+    r
+}
+
+priv fn hopping() -> Game<Hopping, Hop> fails { Unordered } {
+    hopping_rules().game("hopping", 60, hopping_play())?
+}
+
+priv fn hopping_play() -> Play<Hopping, Hop> {
+    Play<Hopping, Hop> {
+        init: start_hopping, last_commands: hops_last, think: hop_think, stalled: .Some(come_to_rest),
+        coalesce: .Some(higher), levels: ["tall"], init_level: .Some(start_level),
+    }
+}
+
+/// The input that has actors 1 to `n` join on tick 0 and hop as they think.
+priv fn hop_input(game: Game<Hopping, Hop>, w: World<Hopping>, n: u64) -> TickInput<Hop> {
+    let input: TickInput<Hop> = TickInput.new(w.tick)
+    let mind = Mind {}
+    let think = game.play.think
+    for a in 1..=n.to_u32() {
+        let actor = ActorId { raw: a }
+        if w.tick == 0 { input.events.push(Event.Join(Join { actor })) }
+        input.set_command(actor, think(w, actor, mut mind))
+    }
+    input
+}
+
+test "steps run in the order their constraints make, edges first and last" {
+    let game = hopping()?
+    assert [s.name.clone() for s in game.steps] == ["edges.before", "burn", "enter", "hop", "fall", "count", "edges"]
+    assert game.steps[1].guard == [2] && game.steps[3].guard == [1] && game.steps[4].guard.len() == 0
+    let bad = hopping_rules()
+    bad.system("late", burn, When { after: ["nobody"] })
+    let none: Result<Vec<Step>, Unordered> = try bad.steps()
+    assert none is .Err(why) && why == Unordered.Unknown { by: "late", name: "nobody" }
+    let guarded = hopping_rules()
+    guarded.system("late", burn, When { any: ["test.Nothing"] })
+    let missing: Result<Vec<Step>, Unordered> = try guarded.steps()
+    assert missing is .Err(why) && why == Unordered.Unknown { by: "late", name: "test.Nothing" }
+}
+
+test "a game steps, and a fork, a resumed snapshot and a replay go the same way" {
+    let game = hopping()?
+    let w = game.start(.None, 5)?
+    assert w.tick == 0 && w.state.fuses.len() == 2
+    let inputs: Vec<TickInput<Hop>> = []
+    let hashes: Vec<StateHash> = []
+    let landed: u64 = 0
+    let middle: Vec<u8> = []
+    for tick in 0u64..40 {
+        if tick == 20 { middle = w.snapshot() }
+        inputs.push(hop_input(game, w, 3))
+        game.step(mut w, inputs[tick])
+        assert w.signals.tick() == tick
+        landed += w.signals.all<Landed>().len()
+        hashes.push(w.hash())
+    }
+    assert landed > 10 && w.state.fuses.len() == 0 && w.state.hoppers.len() == 3
+    let replay = game.start(.None, 5)?
+    for tick in 0u64..40 { game.step(mut replay, inputs[tick]); assert replay.hash() == hashes[tick] }
+    let resumed = game.resume(middle)?
+    assert resumed.tick == 20
+    let fork = resumed.replica()
+    for tick in 20u64..40 { game.step(mut resumed, inputs[tick]) }
+    assert resumed.hash() == hashes[39] && fork.tick == 20 && fork.hash() == hashes[19]
+    game.step(mut fork, inputs[20])
+    assert fork.hash() == hashes[20]
+}
+
+test "a game laid by between its ticks goes on as if never laid by" {
+    let (steady, game) = (hopping()?, hopping()?)
+    let (kept, w) = (steady.start(.None, 5)?, game.start(.None, 5)?)
+    for _ in 0u64..30 {
+        let input = hop_input(steady, kept, 3)
+        steady.step(mut kept, input)
+        game = hopping_rules().game_again(game.shelve(), hopping_play())
+        game.step(mut w, input)
+        assert w.hash() == kept.hash()
+    }
+    assert game.name == steady.name && game.tick_hz == 60 && game.steps.len() == steady.steps.len()
+    assert game.start(.Some("tall"), 1)?.hash() == steady.start(.Some("tall"), 1)?.hash()
+}
+
+test "levels start by name, and no other name starts one" {
+    let game = hopping()?
+    let tall = game.start(.Some("tall"), 0)?
+    assert tall.state.hoppers.len() == 1
+    let none: Result<World<Hopping>, BadStart> = try game.start(.Some("low"), 0)
+    assert none is .Err(why) && std.text.show(why) == "`hopping` has no level `low`"
+    let torn: Result<World<Hopping>, BadStart> = try game.resume([1u8, 2, 3])
+    assert torn is .Err(_)
+}
+
+test "a landing is a signal of the edge, and a guarded system runs only while its component is there" {
+    let game = hopping()?
+    let w = game.start(.Some("tall"), 1)?
+    let quiet = TickInput.new<Hop>(0)
+    let ran: Vec<Option<u64>> = []
+    game.step_watched(mut w, quiet) { step, _ => ran.push(step) }
+    // `burn` has the fuse, `hop` the hopper: every step ran, the ops first.
+    assert ran.len() == game.steps.len() + 1 && ran[0] == .None
+    let stamped = w.signals.all<Stamped>()
+    assert stamped.len() == 2 && w.signals.key(0).ordinal == 0 && w.signals.key(1).ordinal == 1
+    assert w.signals.key(0).parties == w.signals.key(1).parties && w.signals.key(0).seed() != w.signals.key(1).seed()
+    let falls: Vec<i32> = []
+    for tick in 1u64..8 {
+        ran.clear()
+        game.step_watched(mut w, TickInput.new<Hop>(tick)) { step, _ => ran.push(step) }
+        for l in w.signals.all<Landed>() { falls.push(l.from) }
+    }
+    // The fuse is gone: `burn` is skipped.
+    assert ran.len() == game.steps.len() && !ran.contains(.Some(1))
+    assert falls.len() == 1
+}
+
+test "a metered step costs what its clock says, and leaves the same world" {
+    let game = hopping()?
+    let (plain, metered) = (game.start(.None, 2)?, game.start(.None, 2)?)
+    let costs = StepCosts {}
+    let time: u64 = 100
+    for _ in 0..5 {
+        let input = hop_input(game, plain, 2)
+        game.step(mut plain, input)
+        game.step_metered(mut metered, input, mut costs) { time += 7; time }
+        assert plain.hash() == metered.hash()
+    }
+    let spent: u64 = costs.ops
+    for s in costs.systems { spent += s.spent; assert s.spent == 7 }
+    assert costs.ops == 0 && spent == costs.total()
+}
+
+test "the audit tells a write that changed nothing from one that did" {
+    let game = hopping()?
+    let w = game.start(.Some("tall"), 0)?
+    let audit = WriteAudit {}
+    for tick in 0u64..12 {
+        let input: TickInput<Hop> = TickInput.new(tick)
+        audit.take(w)
+        game.step_watched(mut w, input) { step, now => if step is .Some(place) { audit.seen(place, now) } }
+    }
+    let hop_step: u64 = 3
+    assert game.steps[hop_step].name == "hop"
+    let found = false
+    for (rule, column, how) in audit.written() {
+        // `hop` takes the column to write every tick and never changes it here.
+        if rule == hop_step && column == 1 { found = true; assert how.changed == 0 && how.idle() == 12 }
+        // `fall` says what it changed: no idle write.
+        if rule == 4 { assert column == 1 && how.idle() == 0 && how.changed > 2 }
+    }
+    assert found
+}
+
+test "notes are heard while a tool listens, and a world gone back forgets what came after" {
+    let game = hopping()?
+    let w = game.start(.Some("tall"), 0)?
+    w.notes = Notes.listen(NOBODY, MOST_NOTES)
+    let start = w.snapshot()
+    for tick in 0u64..4 { game.step(mut w, TickInput.new<Hop>(tick)) }
+    assert w.notes.len() > 0
+    assert w.replica().notes.len() == 0
+    let back = game.resume(start)?
+    w.become(back)
+    assert w.tick == 0 && w.notes.len() == 0 && w.notes.open()
+}
+
+test "commands are guessed on, let go and laid down as the game says" {
+    let game = hopping()?
+    assert game.extrapolated_command(Hop { rise: 4 }) == Hop { rise: 4 }
+    assert game.stalled_command(Hop { rise: 4 }) == Hop { rise: 0 }
+    assert game.coalesced_command(Hop { rise: 4 }, Hop { rise: 2 }) == Hop { rise: 4 }
+    let input: TickInput<Hop> = TickInput.new(0)
+    for a in [5u32, 2, 9, 2] { input.set_command(ActorId { raw: a }, Hop { rise: a.to_i32() * 10 }) }
+    assert [c.actor.raw for c in input.commands] == [2u32, 5, 9]
+    assert input.command(ActorId { raw: 5 }) == .Some(Hop { rise: 50 }) && input.command(ActorId { raw: 3 }) is .None
+    let text = std.json.encode(input)
+    let read: TickInput<Hop> = std.json.decode(text)?
+    assert read == input
+}
+
+/// Whether `actor` caused it: a landing is whoever's that did not land, for the test's sake.
+priv fn others_landing(_w: World<Hopping>, _actor: ActorId, scope: Option<Vec<EntityId>>, signals: Signals, i: u64) -> bool {
+    match (scope, signals.get<Landed>(i)) { (.Some(own), .Some(landed)) => !own.contains(landed.of), _ => false }
+}
+
+test "a signal is whose its parties say, unless the game says whose" {
+    let game = hopping()?
+    let (w, actor) = (game.start(.None, 0)?, ActorId { raw: 1 })
+    let (mine, theirs) = (EntityId { raw: 4 }, EntityId { raw: 9 })
+    let signals = Signals.new(0)
+    signals.emit(Landed { of: mine, from: 3 })
+    signals.emit(Landed { of: theirs, from: 3 })
+    let owned = [game.owns_signal(w, actor, .Some([mine]), signals, i) for i in 0..2u64]
+    assert owned == [true, false]
+    game.play.owns_signal = .Some(others_landing)
+    let owned = [game.owns_signal(w, actor, .Some([mine]), signals, i) for i in 0..2u64]
+    assert owned == [false, true]
+}
+
+test "an origin nobody knows has no region, wherever it says it is" {
+    assert Origin {}.is_unknown() && !Origin { r#region: 1 }.is_unknown() && Origin { latitude: 52 }.is_unknown()
+}
+
+/// Why the game `rules` make does not start.
+priv fn hopping_refused(move rules: Rules<Hopping, Hop>) -> str {
+    let play = Play<Hopping, Hop> { init: start_hopping, last_commands: hops_last, think: hop_think }
+    let made: Result<Game<Hopping, Hop>, Unordered> = try rules.game("hopping", 60, play)
+    match made { .Ok(_) => "it starts", .Err(why) => "$why" }
+}
+
+priv fn nothing_cleaned(mut _w: World<Hopping>, _level: Option<str>) -> Result<std.json.Value, str> { .Ok(.Null) }
+
+priv fn no_tool_use(
+    mut _w: World<Hopping>, _actor: Option<ActorId>, _args: Args, _game: Game<Hopping, Hop>
+) -> Result<str, BadUse> { .Ok("null") }
+
+/// Two components of one name.
+@derive(Columns)
+priv struct Namesakes { fuses: Column<Fuse>, others: Column<Fuse> }
+
+priv fn namesakes_start(mut _w: World<Namesakes>, _atlas: World<Namesakes>, _seed: u64) {}
+priv fn namesakes_last(_w: World<Namesakes>) -> Vec<ActorCommand<Hop>> { [] }
+priv fn namesakes_think(_w: World<Namesakes>, _actor: ActorId, mut _mind: Mind) -> Hop { Hop { rise: 0 } }
+
+test "a name is one system's, one signal's, one tool's and one component's" {
+    let (systems, signals, tools, restores) = (hopping_rules(), hopping_rules(), hopping_rules(), hopping_rules())
+    assert hopping_refused(hopping_rules()) == "it starts"
+    systems.system("hop", hop)
+    assert hopping_refused(systems).starts_with("system `hop` is registered twice")
+    signals.signal(signal_told<Landed>())
+    assert hopping_refused(signals).starts_with("signal `test.Landed` is registered twice")
+    for _ in 0..2 { tools.tool(Tool { name: "lift", group: "you", summary: "lift them" }, no_tool_use) }
+    assert hopping_refused(tools).starts_with("tool `lift` is registered twice")
+    for _ in 0..2 { restores.restored("sparks", nothing_cleaned) }
+    assert hopping_refused(restores).starts_with("restore `sparks` is registered twice")
+    let rules: Rules<Namesakes, Hop> = Rules.new()
+    let play = Play<Namesakes, Hop> { init: namesakes_start, last_commands: namesakes_last, think: namesakes_think }
+    let made: Result<Game<Namesakes, Hop>, Unordered> = try rules.game("namesakes", 60, play)
+    assert made is .Err(why) && why == Unordered.Twice { what: "component or table", name: "test.Fuse" }
+}
+
+test "a game describes what its worlds are made of" {
+    let text = hopping()?.describe_components()
+    let hopper = r#"{"example":{"actor":0,"height":0,"rise":0},"name":"test.Hopper","size":12,"version":1,"#
+    assert text.contains("$hopper\"view\":\"always\"}")
+    assert text.contains(r#"{"example":{"left":0},"name":"test.Fuse","size":4,"version":1,"view":"never"}"#)
+    let list: Vec<std.json.Value> = std.json.decode(text)?
+    assert list.len() == 4
+}

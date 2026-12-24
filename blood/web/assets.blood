@@ -1,0 +1,526 @@
+/// **The presentation closure**: which of the game's heavy assets (models, animation clips, sounds, textures, icons:
+/// whatever the game names by its asset key `K`) a client holds, worked out from the world it draws and ranked by how
+/// soon each is needed.
+///
+/// This is the client's mirror of the kernel's closure. The rules hold what the partition needs: every definition its
+/// state names, followed through what definitions name in turn. The client holds what its view needs, by how soon: the
+/// assets of those same definitions, the nearest first. One graph, declared once, answers both, so a new piece of
+/// content is drawn and heard because it is named, not because some feature remembered to watch for it.
+///
+/// - **Definitions name assets** ([[Graph.new]]): the game says which assets each definition of its keyed tables names,
+///   from its key, its row and the text it was written in. What it says of a definition is kept by the definition's
+///   content node, the same in a world and in the atlas, so its text is read once however often it is asked ([[MEMO]]
+///   definitions at most: past that the memo starts again).
+/// - **What a view wants** ([[Graph.wanted]]): every entity's definitions at how soon that entity is needed (the
+///   caller's `near`: on screen, close by, far away), a [[ig.kernel.One]]'s soon, and the definitions the caller seeds
+///   at theirs ([[Seeds.add]]: the player's own things now, what the next place can put in play soon); followed through
+///   what definitions name, a definition taking the soonest need of whatever names it; every other definition the world
+///   holds later (the partition may put it in play any tick); then each definition's assets, an asset taking the
+///   soonest need of the definitions naming it. A definition reached that the world does not hold (the next place's,
+///   before the client travels there) is read from the game's atlas, and names nothing while the atlas has nothing for
+///   it (in a browser, until its file has come). Roots that are no definition (what is always shown) are added as they
+///   are ([[Wants.add]]).
+/// - **Assets that name assets** (`further`): an asset that is a file of its own (an effect's file, which names the
+///   effects it uses and the texture layers it draws from; a library of sounds, which names its events) names what it
+///   names once it is had, and nothing before: what a view wants is followed through it, each asset it names at the
+///   soonest need of whatever names it, so the second hop is taken as soon as the file has come, at the need of what
+///   named the file.
+/// - **What a tool weighs** ([[Graph.of_definition]]): one definition, everything it pulls into any world that holds
+///   it, and the assets of each, from the game's files with no world, followed through what those assets name in turn.
+/// - **What a client holds** ([[Curator]]): the wanted set, followed one diff at a time. An asset is asked when it is
+///   first wanted and again when it is wanted sooner than it was asked; it is let go once it has not been wanted soon
+///   or sooner for [[IDLE_MS]] (one wanted only later, far away or merely held by the partition, does not keep what was
+///   loaded for it), and one held only for later is let go once nothing wants it at all for as long.
+/// - **What a loader keeps of them** ([[Residency]]): each kind of asset a client has lazily keeps one book: how soon
+///   each is wanted, whether it was asked for at that need, whether it is in, and what to let go; a device lost forgets
+///   what was in, so what is still wanted is asked for again.
+/// - **Work follows change** ([[Curator.due]]): what a view wants follows from the columns that name definitions, the
+///   world's tables, the files that have come and where things are, so it is worked out again only when what one of
+///   those columns names or the tables changed (a column's stamp moving is only a reason to look: a monster's is
+///   written every tick, its kind seldom), a file of the data's lazy part arrived, or [[MOVEMENT_MS]] went by (things
+///   move).
+/// - **Misses** ([[Misses]]): a client under test notes each asset it used that the graph never named, so a test can
+///   say the graph names everything that is drawn.
+///
+/// Nothing here names what the assets are or what the game is: the keys are the game's, the nearness is the game's, and
+/// what to do with an asked or released asset is the game's loader's. It reads no clock (the caller says what time it
+/// is), so the same world and the same times make the same changes.
+namespace ig.web
+
+/// How long an asset may go without being wanted soon or sooner before it is let go (milliseconds): a minute, as the
+/// client lets an idle character's look go, so what walks out of sight and back costs nothing.
+pub const IDLE_MS: f64 = 60000.0
+
+/// How long what a view wants may stand without being worked out again while nothing it follows from was written
+/// (milliseconds): things move, so how near each is changes.
+pub const MOVEMENT_MS: f64 = 250.0
+
+/// The most definitions whose assets a graph keeps at once: past it, the memo starts again (a process meets that many
+/// only by retuning content over and over).
+pub const MEMO: u64 = 16384
+
+/// How many distinct misses are noted before no more are.
+priv const MOST_MISSES: u64 = 256
+
+/// Which assets the game's definitions name, asked of a world or of one definition, each definition read once. The game
+/// says so in one function, handed over at each call (always the same one: a page keeps no function in its state).
+pub struct Graph<K> { priv naming: Naming<K> }
+
+/// What reads definitions for the assets they name: the game's function calls [[Naming.of]] with each keyed table whose
+/// definitions name any.
+pub struct Naming<K> {
+    /// Each table's row type, by its number.
+    priv kinds: Vec<u64>
+    /// The definitions to read, ascending; or every one there is.
+    priv only: Vec<ig.kernel.Named>
+    priv is_all: bool
+    /// What each definition named, sorted, each once: a place in `lists`, by the definition's node.
+    priv memo: std.Map<ig.kernel.ContentHash, u64>
+    priv lists: Vec<Vec<K>>
+    /// The definitions read, each with its list, and the tables the game's function has said the assets of.
+    priv read: Vec<(ig.kernel.Named, u64)>
+    priv tables: Vec<u32>
+}
+
+/// One definition [[Graph.of_definition]] weighs: its table's number, and its assets and what they name in turn,
+/// sorted, each once (none if the game names none for its table).
+@derive(Eq)
+pub struct Pulled<K> { table: u64, id: ig.kernel.DefId, key: str, assets: Vec<K> }
+
+/// What a view wants besides what its world's entities name: assets that are no definition's, and definitions it seeds
+/// itself (the player's own things, what the next place can put in play), each at the soonest it is needed.
+pub struct Wants<K> { priv assets: Vec<(K, ig.data.Need)>, defs: Seeds }
+
+/// Definitions seeded.
+pub struct Seeds { priv kinds: Vec<u64>, priv roots: Vec<(ig.kernel.Named, ig.data.Need)> }
+
+/// `asset` is wanted at `need` (or sooner, if it already is).
+pub fn Wants.add<K>(mut w: Wants<K>, move asset: K, need: ig.data.Need) { w.assets.push((asset, need)) }
+
+/// Each of `assets` is wanted at `need` (or sooner).
+pub fn Wants.all<K: std.Clone>(mut w: Wants<K>, assets: [K], need: ig.data.Need) {
+    for asset in assets { w.assets.push((asset.clone(), need)) }
+}
+
+/// Definition `id` of the keyed table of `T` is wanted at `need` (or sooner): followed through what it names and mapped
+/// to assets as one an entity names at `need` is, whether the world holds it or not. None is nothing.
+pub fn Seeds.add<T: ig.kernel.Component>(mut s: Seeds, id: ig.kernel.DefId, need: ig.data.Need) {
+    if id.is_none() { return }
+    s.roots.push((ig.kernel.Named { table: table_in(s.kinds, ig.kernel.Component.kind<T>()), id }, need))
+}
+
+priv fn table_in(kinds: Vec<u64>, kind: u64) -> u32 {
+    let found = kinds.len()
+    for i in 0..kinds.len() { if kinds[i] == kind { found = i } }
+    assert found < kinds.len()
+    found.to_u32()
+}
+
+priv fn kinds_of<S: ig.kernel.Columns>() -> Vec<u64> { [t.kind for t in ig.kernel.tables_of<S>()] }
+
+/// A graph of the assets the definitions of the tables of `S` name:
+///
+/// ```blood
+/// fn names(w: World<Duel>, mut naming: Naming<str>) {
+///     naming.of(w.state.kinds, w.nodes) { key, kind, source, mut out => out.push("$key.model") }
+/// }
+/// let graph: Graph<str> = Graph.new<Duel, str>()
+/// let wanted = graph.wanted(game, world, names, { e => near(e) }, { mut wants => () }, { asset, mut out => () })
+/// ```
+pub fn Graph.new<S: ig.kernel.Columns, K>() -> Graph<K> {
+    Graph<K> {
+        naming: Naming<K> {
+            kinds: kinds_of<S>(), only: [], is_all: true, memo: std.Map.new(), lists: [], read: [], tables: []
+        }
+    }
+}
+
+/// What the definitions of one table name: given a definition's key, its row and the text it was written in, `edges`
+/// pushes each asset (in any order, as often as it likes). It must depend on nothing else: what it says is kept by the
+/// definition. A table is named once a read: twice is a programming error.
+pub fn Naming.of<T: ig.kernel.Component, K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut n: Naming<K>, defs: ig.kernel.Defs<T>, nodes: ig.kernel.Nodes, edges: (str, T, str, mut Vec<K>) -> ()
+) {
+    let table = table_in(n.kinds, ig.kernel.Component.kind<T>())
+    assert !n.tables.contains(table)
+    n.tables.push(table)
+    if n.is_all {
+        for i in 0..defs.len() { n.read_one(defs, nodes, ig.kernel.Named { table, id: defs.ids()[i] }, edges) }
+        return
+    }
+    for i in 0..n.only.len() { if n.only[i].table == table { n.read_one(defs, nodes, n.only[i], edges) } }
+}
+
+priv fn Naming.read_one<T, K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut n: Naming<K>, defs: ig.kernel.Defs<T>, nodes: ig.kernel.Nodes, name: ig.kernel.Named,
+    edges: (str, T, str, mut Vec<K>) -> (),
+) {
+    let .Some(definition) = defs.definition(name.id) else { return }
+    if n.memo.get_cloned(definition.node) is .Some(at) {
+        n.read.push((name, at))
+        return
+    }
+    let .Some(row) = defs.get_view(name.id) else { return }
+    let list: Vec<K> = []
+    edges(definition.key, row, definition.source(nodes), mut list)
+    list.sort()
+    list.dedup()
+    n.read.push((name, n.lists.len()))
+    n.memo.insert(definition.node, n.lists.len())
+    n.lists.push(list)
+}
+
+/// Starts the memo again once it holds [[MEMO]] definitions: before a read, since what is read is a place in it.
+priv fn Graph.forget_old<K: std.Storable>(mut g: Graph<K>) {
+    if g.naming.lists.len() < MEMO { return }
+    g.naming.memo.clear()
+    g.naming.lists.clear()
+}
+
+/// Read `only` (ascending) of `w`'s definitions, or every one: what [[Naming.read]] holds then.
+priv fn Graph.read<S: std.Storable, K: std.Storable>(
+    mut g: Graph<K>, w: ig.kernel.World<S>, names: fn(ig.kernel.World<S>, mut Naming<K>) -> (),
+    move only: Vec<ig.kernel.Named>,
+    is_all: bool,
+) {
+    g.naming.read.clear()
+    g.naming.tables.clear()
+    g.naming.only = only
+    g.naming.is_all = is_all
+    names(w, mut g.naming)
+}
+
+/// The assets definition `id` of the table numbered `table` names, as `w` (a world, or the game's atlas) holds it:
+/// sorted, each once; none if the game names none for its table.
+pub fn Graph.of<S: std.Storable, K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut g: Graph<K>, w: ig.kernel.World<S>, names: fn(ig.kernel.World<S>, mut Naming<K>) -> (), table: u64,
+    id: ig.kernel.DefId,
+) -> Vec<K> {
+    g.forget_old()
+    g.read(w, names, [ig.kernel.Named { table: table.to_u32(), id }], false)
+    if g.naming.read.len() > 0 { g.naming.lists[g.naming.read[0].1].clone() } else { [] }
+}
+
+/// Every asset `world` wants, each at the soonest it is needed:
+/// - each entity's definitions at `near(entity)` (never asked of [[ig.kernel.WORLD]]: what a `One` names is wanted
+///   soon), and the definitions `extra` seeds ([[Wants]]`.defs`) at theirs;
+/// - what those name in turn, each at the soonest of whatever names it;
+/// - every other definition the world holds, later;
+/// - each definition's assets, an asset at the soonest of the definitions naming it;
+/// - the assets `extra` adds ([[Wants.add]]: roots that are no definition);
+/// - and what every one of those assets names in turn, as `further` says, each at the soonest need of whatever names
+///   it. An asset that is a file of its own names nothing until the file is had. `further` is asked every time, so it
+///   must be cheap: the game keeps what a file says once it has read it.
+///
+/// [[Curator.due]] says how often to work this out.
+pub fn Graph.wanted<
+    S: ig.kernel.Columns + std.Storable, C: std.Storable, K: std.Ord + std.Eq + std.Clone + std.Storable,
+>(
+    mut g: Graph<K>, game: ig.kernel.Game<S, C>, world: ig.kernel.World<S>,
+    names: fn(ig.kernel.World<S>, mut Naming<K>) -> (), near: ig.kernel.EntityId -> ig.data.Need,
+    extra: (mut Wants<K>) -> (),
+    further: (K, mut Vec<K>) -> ()
+) -> Sorted<K, ig.data.Need> {
+    g.forget_old()
+    let wants = Wants<K> { assets: [], defs: Seeds { kinds: g.naming.kinds.clone(), roots: [] } }
+    extra(mut wants)
+    let reached = reach(game, world, soonest_roots(game, world, near, std.mem.take(mut wants.defs.roots)))
+    // How soon each list of assets is wanted, and then each asset of them.
+    let lists: Vec<(u64, ig.data.Need)> = []
+    g.read(world, names, [], true)
+    for one in g.naming.read { lists.push((one.1, need_of(reached, one.0))) }
+    // Those the world does not hold, as the atlas has them.
+    let incoming: Vec<ig.kernel.Named> = []
+    for r in reached { for name in r.1.incoming { incoming.push(name) } }
+    if incoming.len() > 0 {
+        incoming.sort()
+        incoming.dedup()
+        g.read(game.rules.atlas, names, incoming, false)
+        for one in g.naming.read { lists.push((one.1, need_of(reached, one.0))) }
+    }
+    let assets = g.soonest_assets(lists)
+    while wants.assets.try_pop() is .Some(one) { let _ = sooner(mut assets, one.0, one.1) }
+    follow_assets(mut assets, further)
+    assets
+}
+
+/// The definitions named: by what the world's entities hold and by the caller (`seeded`), each once at the soonest.
+priv fn soonest_roots<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    game: ig.kernel.Game<S, C>, world: ig.kernel.World<S>, near: ig.kernel.EntityId -> ig.data.Need,
+    move seeded: Vec<(ig.kernel.Named, ig.data.Need)>,
+) -> Vec<(ig.kernel.Named, ig.data.Need)> {
+    let named: Vec<(ig.kernel.EntityId, ig.kernel.Named)> = []
+    game.named(world) { entity, table, id => named.push((entity, ig.kernel.Named { table: table.to_u32(), id })) }
+    // An entity at a time, so that how soon each is needed is asked once, however much it names.
+    named.sort_unstable_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let roots = seeded
+    let at: u64 = 0
+    while at < named.len() {
+        let entity = named[at].0
+        let need = if entity == ig.kernel.WORLD { ig.data.Need.Soon } else { near(entity) }
+        while at < named.len() && named[at].0 == entity {
+            roots.push((named[at].1, need))
+            at += 1
+        }
+    }
+    roots.sort_unstable()
+    roots.dedup_by { a, b => a.0 == b.0 }
+    roots
+}
+
+/// What the definitions named at each need name in turn, the soonest first: a definition is as soon as the first of
+/// these that reaches it; one held that none reaches is later.
+priv fn reach<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    game: ig.kernel.Game<S, C>, world: ig.kernel.World<S>, roots: Vec<(ig.kernel.Named, ig.data.Need)>
+) -> Vec<(ig.data.Need, ig.kernel.Needed)> {
+    let reached: Vec<(ig.data.Need, ig.kernel.Needed)> = []
+    for need in SOONEST_FIRST {
+        let is_any = false
+        for root in roots { is_any = is_any || root.1 == need }
+        if !is_any { continue }
+        let needed = game.closure_of(world) { mut needs =>
+            for root in roots { if root.1 == need { needs.add_at(root.0.table.to_u64(), root.0.id) } }
+        }
+        reached.push((need, needed))
+    }
+    reached
+}
+
+priv fn need_of(reached: Vec<(ig.data.Need, ig.kernel.Needed)>, name: ig.kernel.Named) -> ig.data.Need {
+    for r in reached {
+        let found: Result<u64, std.NotFound> = try r.1.wanted[name.table.to_u64()].binary_search(name.id)
+        if found is .Ok(_) { return r.0 }
+    }
+    .Later
+}
+
+/// Every asset of these lists, at the soonest need of the lists it is in.
+priv fn Graph.soonest_assets<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    g: Graph<K>, lists: Vec<(u64, ig.data.Need)>
+) -> Sorted<K, ig.data.Need> {
+    let places: Vec<(u64, u64, ig.data.Need)> = []
+    for one in lists { for i in 0..g.naming.lists[one.0].len() { places.push((one.0, i, one.1)) } }
+    places.sort_unstable_by { a, b =>
+        let by_key = std.Ord.cmp(g.naming.lists[a.0][a.1], g.naming.lists[b.0][b.1])
+        if by_key == .Equal { std.Ord.cmp(a.2, b.2) } else { by_key }
+    }
+    let assets: Sorted<K, ig.data.Need> = Sorted.new()
+    for p in places {
+        let asset = g.naming.lists[p.0][p.1]
+        if assets.len() > 0 && assets.keys()[assets.len() - 1] == asset { continue }
+        let _ = assets.put(asset.clone(), p.2)
+    }
+    assets
+}
+
+/// `asset` at `need`, unless it is at that need or a sooner one already. Whether it was not.
+priv fn sooner<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut assets: Sorted<K, ig.data.Need>, asset: K, need: ig.data.Need
+) -> bool {
+    if assets.find(asset) is .Some(at) && assets.rows[at] <= need { return false }
+    let _ = assets.put(asset.clone(), need)
+    true
+}
+
+/// `assets` and every asset they name in turn, each at the soonest need of whatever names it: what is reached from
+/// those needed now first, then soon, then later, so each is followed once a need.
+priv fn follow_assets<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut assets: Sorted<K, ig.data.Need>, further: (K, mut Vec<K>) -> ()
+) {
+    let named: Vec<K> = []
+    for need in SOONEST_FIRST {
+        for i in 0..assets.len() { if assets.rows[i] == need { further(assets.keys()[i], mut named) } }
+        while named.try_pop() is .Some(next) { if sooner(mut assets, next, need) { further(next, mut named) } }
+    }
+}
+
+/// Definition `id` of the keyed table numbered `table` and every definition it pulls into any world that holds it
+/// ([[ig.kernel.Game.needed_by]]), each with its assets and what they name in turn, from the game's atlas with no
+/// world, by table and id: what an authoring tool weighs a piece of content by. One the atlas does not have is left
+/// out.
+pub fn Graph.of_definition<
+    S: ig.kernel.Columns + std.Storable, C: std.Storable, K: std.Ord + std.Eq + std.Clone + std.Storable,
+>(
+    mut g: Graph<K>, game: ig.kernel.Game<S, C>, names: fn(ig.kernel.World<S>, mut Naming<K>) -> (), table: u64,
+    id: ig.kernel.DefId, further: (K, mut Vec<K>) -> ()
+) -> Vec<Pulled<K>> {
+    let pulled: Vec<Pulled<K>> = []
+    for name in game.needed_by(table, id).incoming {
+        let catalog = ig.kernel.Columns.catalog(game.rules.atlas.state, name.table.to_u64())
+        let .Some(at) = catalog.position(name.id) else { continue }
+        let assets: Sorted<K, ig.data.Need> = Sorted.new()
+        let own = g.of(game.rules.atlas, names, name.table.to_u64(), name.id)
+        while own.try_pop() is .Some(asset) { let _ = sooner(mut assets, asset, .Now) }
+        follow_assets(mut assets, further)
+        let (table, key) = (name.table.to_u64(), catalog.at(at).key.clone())
+        pulled.push(Pulled<K> { table, id: name.id, key, assets: assets.into_keys() })
+    }
+    pulled
+}
+
+/// What a client holds of the assets its view wants, changed one diff at a time: a client keeps one, asks
+/// [[Curator.due]] each frame and, when it is, gives [[Curator.follow]] what [[Graph.wanted]] says now, then asks and
+/// lets go what it is told.
+pub struct Curator<K> {
+    priv held: Sorted<K, Held>
+    /// How often it followed.
+    priv round: u64
+    /// What the last [[Curator.due]] that was due saw.
+    priv seen: ViewSeen
+}
+
+/// One asset a curator holds.
+priv struct Held {
+    /// The soonest it was asked at since it was first asked (or since what was loaded for it was let go while it stayed
+    /// wanted later).
+    asked: ig.data.Need
+    /// When it was last wanted soon or sooner (or first asked), and when at all.
+    soon_ms: f64
+    seen_ms: f64
+    /// The round it was last wanted in.
+    round: u64
+}
+
+/// What the world was when a curator last said what its view wants was due.
+priv struct ViewSeen {
+    is_seen: bool = false
+    tables: Option<ig.kernel.ContentHash> = .None
+    /// How many of the data's lazy files had arrived: a file come is what an asset waiting on it names, and what the
+    /// atlas had nothing for.
+    arrivals: u64 = 0
+    at_ms: f64 = 0.0
+    /// What each column that names definitions was.
+    columns: Vec<ColumnSeen> = []
+}
+
+/// A column that names definitions: its number, its stamp, and what it names digested as of that stamp.
+priv struct ColumnSeen { column: u64, stamp: u64, digest: u64 }
+
+/// What a client is to change of what it holds, each list sorted by key.
+@derive(Eq)
+pub struct Changes<K> {
+    /// Assets to load (or load sooner), each at how soon it is needed.
+    ask: Vec<(K, ig.data.Need)>
+    /// Assets to let go of.
+    release: Vec<K>
+}
+
+/// A curator holding nothing.
+pub fn Curator.new<K>() -> Curator<K> { Curator<K> { held: Sorted.new(), round: 0, seen: ViewSeen {} } }
+
+/// What is held, each with the soonest it was asked at, sorted by key.
+pub fn Curator.each<K>(c: Curator<K>, see: (K, ig.data.Need) -> ()) {
+    for i in 0..c.held.len() { see(c.held.keys()[i], c.held.rows[i].asked) }
+}
+
+/// Bring what is held to `wanted` (each asset at the soonest it is needed, at `now_ms`):
+/// - ask each asset not held, at its need;
+/// - ask again each held asset wanted sooner than it was asked; one wanted later than it was asked is not asked again;
+/// - let go of each asset asked at soon or sooner that has not been wanted soon or sooner for [[IDLE_MS]] (if it is
+///   still wanted later, it stays held for later: not asked again at it, asked again if it is wanted sooner);
+/// - let go of each asset held for later that nothing has wanted for [[IDLE_MS]].
+///
+/// An asset let go and wanted again is asked again.
+pub fn Curator.follow<K: std.Ord + std.Eq + std.Clone + std.Storable>(
+    mut c: Curator<K>, wanted: Sorted<K, ig.data.Need>, now_ms: f64
+) -> Changes<K> {
+    let changes = Changes<K> { ask: [], release: [] }
+    c.round += 1
+    for i in 0..wanted.len() {
+        let need = wanted.rows[i]
+        let at = c.held.seek(wanted.keys()[i])
+        if at == c.held.len() || c.held.keys()[at] != wanted.keys()[i] {
+            let _ = c.held.put(wanted.key(i), Held { asked: need, soon_ms: now_ms, seen_ms: now_ms, round: c.round })
+            changes.ask.push((wanted.key(i), need))
+            continue
+        }
+        c.held.rows[at].round = c.round
+        c.held.rows[at].seen_ms = now_ms
+        if need <= .Soon { c.held.rows[at].soon_ms = now_ms }
+        if need < c.held.rows[at].asked {
+            c.held.rows[at].asked = need
+            changes.ask.push((wanted.key(i), need))
+        }
+    }
+    let i: u64 = 0
+    while i < c.held.len() {
+        let since = if c.held.rows[i].asked <= .Soon { c.held.rows[i].soon_ms } else { c.held.rows[i].seen_ms }
+        if now_ms - since < IDLE_MS {
+            i += 1
+            continue
+        }
+        changes.release.push(c.held.key(i))
+        if c.held.rows[i].round == c.round {
+            // Still wanted, so later: held for then, with nothing loaded for it.
+            c.held.rows[i].asked = .Later
+            i += 1
+        } else {
+            let _ = c.held.remove_at(i)
+        }
+    }
+    changes
+}
+
+/// Whether what `world`'s view wants is to be worked out again at `now_ms`: when it never was, when the world's tables
+/// or what a column that names definitions names changed since it last was, when a file of the data's lazy part arrived
+/// (`arrivals`: [[ig.data.Data.arrivals]]), or when [[MOVEMENT_MS]] went by. A yes is taken as done: the next is
+/// measured from it. Costs a stamp for each column that names definitions, and for one whose stamp moved, what it names
+/// worked out again: a column written every tick (a monster's, where it goes) is most often one whose rows name what
+/// they named.
+pub fn Curator.due<K, S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut c: Curator<K>, game: ig.kernel.Game<S, C>, world: ig.kernel.World<S>, arrivals: u64, now_ms: f64
+) -> bool {
+    let tables = world.tables_root()
+    if c.seen.is_seen && c.seen.tables == tables && c.seen.arrivals == arrivals && now_ms - c.seen.at_ms < MOVEMENT_MS {
+        let is_other = false
+        for k in 0..c.seen.columns.len() {
+            let stamp = world.stamp(c.seen.columns[k].column)
+            if stamp == c.seen.columns[k].stamp { continue }
+            let digest = named_digest(game, world, k)
+            is_other = is_other || digest != c.seen.columns[k].digest
+            c.seen.columns[k].stamp = stamp
+            c.seen.columns[k].digest = digest
+        }
+        if !is_other { return false }
+    }
+    let columns: Vec<ColumnSeen> = []
+    for column in game.naming() {
+        let digest = named_digest(game, world, columns.len())
+        columns.push(ColumnSeen { column, stamp: world.stamp(column), digest })
+    }
+    c.seen = ViewSeen { is_seen: true, tables, arrivals, at_ms: now_ms, columns }
+    true
+}
+
+/// What the `k`th column that names definitions names, entity by entity, digested.
+priv fn named_digest<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    game: ig.kernel.Game<S, C>, world: ig.kernel.World<S>, k: u64
+) -> u64 {
+    let hash: u64 = 0
+    game.named_by(world, k) { entity, table, id =>
+        for word in [entity.raw, table << 32 | id.raw.to_u64()] {
+            hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            hash = hash ^ hash >> 29
+        }
+    }
+    hash
+}
+
+/// The assets a client used that the graph never named, noted only where someone asks for them (a test, a tool's page).
+pub struct Misses { is_noting: bool = false, priv noted: Sorted<str, ()> = Sorted<str, ()> { keys: [], rows: [] } }
+
+/// None yet, noted from now on or (`is_noting`) not.
+pub fn Misses.new(is_noting: bool) -> Misses { Misses { is_noting } }
+
+/// Note that the client used `what`, an asset the graph never named (the client's loader, where it loads something not
+/// among what it was asked): each once, at most a few hundred.
+pub fn Misses.note(mut m: Misses, what: str) {
+    if m.is_noting && m.noted.len() < MOST_MISSES { let _ = m.noted.put(what.clone(), ()) }
+}
+
+/// The misses noted since it was last asked, sorted.
+pub fn Misses.take(mut m: Misses) -> Vec<str> {
+    let noted = [what.clone() for what in m.noted.keys()]
+    m.noted.clear()
+    noted
+}

@@ -1,0 +1,272 @@
+/// The air drawn, on `High`: the atmosphere's lookup tables (air_luts.wgsl), which the sky, the clouds, the water and
+/// every surface's haze read, and the volumetric light (air.wgsl): a grid over the view as far as the shadows reach,
+/// each of its cells lit through the shadow maps, with the fog effects put in it.
+///
+/// The model is `atmosphere.blood`'s, which lights both tiers. A table is made again only when what it is made of
+/// changed: the air for the first two, the sun, the moon and the eye's height for the sky's, the view for the rest.
+namespace ig.render
+
+/// Texels of each table.
+priv const TRANSMITTANCE_SIZE: Size = Size { width: 256, height: 64 }
+priv const MULTIPLE_SIZE: Size = Size { width: 32, height: 32 }
+priv const SKY_VIEW_SIZE: Size = Size { width: 256, height: 128 }
+priv const AERIAL_SIDE: u32 = 32
+/// A kernel's cells each way in the picture.
+priv const AIR_GROUP: u32 = 8
+/// The sky view is made again when the eye rose or fell by so much, metres.
+priv const EYE_STEP: f32 = 5.0
+/// How far the volumetric light reaches at most, metres.
+priv const VOLUME_REACH: f32 = 80.0
+/// Bodies of fog drawn at once: the nearest.
+pub const MAX_FOG: u64 = 32
+/// Rows of the scene's block the atmosphere takes, before the storm's.
+priv const AIR_ROWS: u64 = 13
+
+/// What of the air a frame draws.
+@derive(Copy, Eq, Show)
+pub struct AirPlan { tables: bool = false, sky: bool = false, aerial: bool = false, volume: bool = false }
+
+@derive(Copy, Eq)
+priv struct AirSkyKey { medium: AirMedium, sun: AirBody, moon: AirBody, eye: i32 }
+
+pub struct AirPasses {
+    /// Shown instead of the atmosphere.
+    panorama: Option<Panorama> = .None
+    /// This frame's.
+    plan: AirPlan = AirPlan {}
+    /// How far this frame's volumetric light reaches, metres (0: none).
+    reach: f32 = 0.0
+    priv gpu: Option<AirGpu> = .None
+    priv view: Option<AirView> = .None
+    priv medium: Option<AirMedium> = .None
+    priv sky: Option<AirSkyKey> = .None
+    /// How many bodies of fog there are, then they.
+    priv fog: UniformBuffer
+    priv near: DepthOrder = DepthOrder {}
+    priv held: Held = Held {}
+    /// What is as large as the picture.
+    priv sized: Held = Held {}
+}
+
+/// The tables, and what the passes that make them bind.
+@derive(Copy)
+priv struct AirGpu {
+    sampler: ig.gpu.Sampler
+    transmittance: Tex
+    multiple: Tex
+    sky_view: Tex
+    aerial: Tex
+    making_transmittance: ig.gpu.BindGroup
+    making_multiple: ig.gpu.BindGroup
+    making_sky: ig.gpu.BindGroup
+    making_aerial: ig.gpu.BindGroup
+}
+
+/// The scene as the kernels read it, and the volumetric light: a texel nobody reads where there is none.
+@derive(Copy)
+priv struct AirView { scene: ig.gpu.BindGroup, volume: Tex, making: Option<ig.gpu.BindGroup>, size: [u32; 3] }
+
+pub fn AirPasses.new(mut core: Core) -> AirPasses {
+    let fog = UniformBuffer.new(mut core, "fog", 16 + MAX_FOG * ig.gpu.Packed.size<FogBlob>())
+    let a = AirPasses { fog }
+    if !core.is_high() { return a }
+    let transmittance = air_table(mut a.held, mut core, "air transmittance", TRANSMITTANCE_SIZE)
+    let multiple = air_table(mut a.held, mut core, "air multiple scattering", MULTIPLE_SIZE)
+    let sky_view = air_table(mut a.held, mut core, "air sky view", SKY_VIEW_SIZE)
+    let aerial = air_volume(mut a.held, mut core, "air aerial perspective", [AERIAL_SIDE, AERIAL_SIDE, AERIAL_SIDE])
+    // The sky view's azimuth goes round; every other way is held at the edges by its reader.
+    let sampler = core.gpu.create_sampler(.{ label: "air", address_u: .Repeat, mag: .Linear, min: .Linear })
+    let read = [sampler_of(0, sampler), transmittance.at(1)]
+    a.gpu = .Some(AirGpu {
+        sampler, transmittance, multiple, sky_view, aerial
+        making_transmittance: a.held.group(mut core, "air transmittance", .AirFirst, [transmittance.at(3)])
+        // (It has no use for what it makes, so the sky view is named in its place.)
+        making_multiple: a.held.group(mut core, "air multiple scattering", .AirTables, [
+            read[0], read[1], sky_view.at(2), multiple.at(3)
+        ])
+        making_sky: a.held.group(mut core, "air sky view", .AirTables, [
+            read[0], read[1], multiple.at(2), sky_view.at(3)
+        ])
+        making_aerial: a.held.group(mut core, "air aerial perspective", .AirFrustum, [
+            read[0], read[1], multiple.at(2), aerial.at(4), buffer_at(5, a.fog.buffer)
+        ])
+    })
+    a
+}
+
+priv const AIR_USAGE: u32 = ig.gpu.TextureUsage.STORAGE_BINDING | ig.gpu.TextureUsage.TEXTURE_BINDING
+
+priv fn air_table(mut held: Held, mut core: Core, label: str, size: Size) -> Tex {
+    held.texture(mut core, .{
+        label: label.clone(), width: size.width, height: size.height, format: FLOAT_FORMAT, usage: AIR_USAGE
+    })
+}
+
+priv fn air_volume(mut held: Held, mut core: Core, label: str, size: [u32; 3]) -> Tex {
+    held.texture(mut core, .{
+        label: label.clone(), width: size[0], height: size[1], layers: size[2], dimension: .D3, format: FLOAT_FORMAT
+        usage: AIR_USAGE
+    })
+}
+
+/// Makes the volume for a scene of `size` and binds the scene as it is now: its blocks, the sun's shadow map and the
+/// local lights'.
+pub fn AirPasses.resize(
+    mut a: AirPasses, mut core: Core, uniforms: Uniforms, shadows: SunShadows, lights: LocalLights, size: Size,
+) {
+    let gpu = a.gpu ?? return
+    a.sized.release(mut core)
+    let entries: Vec<ig.gpu.BindEntry> = []
+    uniforms.bind(mut entries)
+    shadows.bind(core, mut entries)
+    lights.bind(mut entries)
+    let scene = a.sized.group(mut core, "air scene", .AirScene, entries)
+    let s = core.settings
+    let grid: Option<[u32; 3]> = if s.shadows { s.volumetrics.grid(size.width, size.height) } else { .None }
+    let cells = grid ?? [1, 1, 1]
+    let volume = air_volume(mut a.sized, mut core, "air volume", cells)
+    let making: Option<ig.gpu.BindGroup> = .None
+    if grid is .Some(_) {
+        making = .Some(a.sized.group(mut core, "air volume", .AirFrustum, [
+            sampler_of(0, gpu.sampler), gpu.transmittance.at(1), gpu.multiple.at(2), volume.at(4)
+            buffer_at(5, a.fog.buffer)
+        ]))
+    }
+    a.view = .Some(AirView { scene, volume, making, size: cells })
+}
+
+/// Bindings 9 to 13.
+pub fn AirPasses.bind(a: AirPasses, mut entries: Vec<ig.gpu.BindEntry>) {
+    let gpu = a.gpu ?? return
+    entries.push(sampler_of(9, gpu.sampler))
+    entries.push(gpu.transmittance.at(10))
+    entries.push(if a.panorama is .Some(p) { p.picture.at(11) } else { gpu.sky_view.at(11) })
+    entries.push(gpu.aerial.at(12))
+    if a.view is .Some(view) { entries.push(view.volume.at(13)) }
+}
+
+/// What the scene's block says of the air under `lighting`, seen from `eye_y`: `drawn` by the tables, with
+/// volumetric light as far as `volume` and the haze as far as `reach`.
+pub fn air_rows(
+    mut models: AirModels, lighting: Lighting, eye_y: f32, drawn: bool, volume: f32, reach: f32,
+) -> [ig.math.Vec4; 23] {
+    let u: [ig.math.Vec4; 23] = [ig.math.Vec4 {}; 23]
+    let sky = lighting.sky
+    let storm = storm_rows(sky.clouds.storm)
+    for i in 0..STORM_ROWS { u[AIR_ROWS + i] = storm[i] }
+    let air = sky.air ?? return u
+    let m = models.of(air, lighting.fog.haze)
+    let medium = m.medium
+    let (zenith, horizon) = m.sky_scale(sky)
+    // Stars once the sun is well down, fewer the more cloud.
+    let stars = ig.math.smoothstep(-4.0, -14.0, air.time.sun.elevation) * (1.0 - sky.clouds.coverage.clamp(0.0, 1.0))
+    u[0] = vec4(if drawn { 1.0 } else { 0.0 }, volume, volume, reach)
+    u[1] = extended(medium.rayleigh, medium.g)
+    u[2] = extended(medium.mie_scatter, medium.mie_extinction)
+    u[3] = extended(medium.ozone, medium.haze)
+    u[4] = extended(medium.albedo, stars)
+    u[5] = extended(medium.ground, (eye_y * 0.001).max(0.001))
+    u[6] = extended(m.sun.direction, if sky.sun_disc { 1.0 } else { 0.0 })
+    // The weather that darkens the sky dims what lights the clouds and the discs too.
+    u[7] = extended(m.sun.irradiance, light_luminance(horizon).clamp(0.0, 1.0))
+    u[8] = extended(m.moon.direction, 0.0)
+    u[9] = extended(m.moon.irradiance, 0.0)
+    u[10] = extended(zenith, 0.0)
+    u[11] = extended(horizon, 0.0)
+    u[12] = extended(NIGHT_GLOW, 0.0)
+    u
+}
+
+/// Decides what of the air a frame draws and writes the scene's rows of it. `shadowed` is how far this frame's sun
+/// shadows reach, metres (0: none).
+pub fn AirPasses.prepare(
+    mut a: AirPasses, mut models: AirModels, lighting: Lighting, camera: Camera, shadowed: f32, mut scene: SceneUniform,
+) {
+    let pictured = a.panorama is .Some(_)
+    let volume = !pictured && shadowed > 0.0 && a.has_volume()
+    let drawn = !pictured && a.gpu is .Some(_) && lighting.sky.air is .Some(_)
+    a.reach = if volume { shadowed.min(VOLUME_REACH) } else { 0.0 }
+    scene.air = air_rows(mut models, lighting, camera.eye.y, drawn, a.reach, camera.far)
+    // (The sky view holds a picture.)
+    if pictured { scene.air[0].x = -1.0 }
+    a.plan = AirPlan {}
+    if drawn && lighting.sky.air is .Some(air) {
+        a.decide(models.of(air, lighting.fog.haze), camera.eye.y, volume)
+    }
+}
+
+pub fn AirPasses.decide(mut a: AirPasses, m: AirModel, eye_y: f32, volume: bool) {
+    let tables = a.medium != .Some(m.medium)
+    a.medium = .Some(m.medium)
+    let key = AirSkyKey { medium: m.medium, sun: m.sun, moon: m.moon, eye: (eye_y / EYE_STEP).round().to_i32() }
+    let sky = tables || a.sky != .Some(key)
+    a.sky = .Some(key)
+    a.plan = AirPlan { tables, sky, aerial: true, volume }
+}
+
+priv fn AirPasses.has_volume(a: AirPasses) -> bool {
+    if a.view is .Some(view) { view.making is .Some(_) } else { false }
+}
+
+/// Whether there is anything of it: it scatters or glows.
+pub fn FogBlob.drawable(b: FogBlob) -> bool {
+    let e = b.emission
+    b.radius > 0.0 && (b.density > 0.0 || e.x > 0.0 || e.y > 0.0 || e.z > 0.0)
+        && (b.radius + b.density + b.noise).is_finite() && b.centre.is_finite() && b.albedo.is_finite() && e.is_finite()
+}
+
+/// Sends the nearest of `fog` the volumetric light reaches, seen from `eye`, for a frame that draws it.
+pub fn AirPasses.send_fog(
+    mut a: AirPasses, mut core: Core, fog: [FogBlob], eye: ig.math.Vec3, visible: |ig.math.Vec3, f32| -> bool,
+) {
+    if !a.plan.volume { return }
+    a.near.clear()
+    for i in 0..fog.len() {
+        let b = fog[i]
+        let near = b.centre.sub(eye).length() - b.radius
+        if b.drawable() && near < a.reach && visible(b.centre, b.radius) { a.near.push(-near, i.to_u32()) }
+    }
+    a.near.sort()
+    let count = std.num.min(a.near.len(), MAX_FOG)
+    let each = ig.gpu.Packed.size<FogBlob>()
+    let size = 16 + count * each
+    let to = a.fog.stage(size)
+    let _ = ig.gpu.put_all([count.to_u32(), 0u32, 0, 0], mut to, 0)
+    for i in 0..count { let _ = ig.gpu.Packed.put(fog[a.near.index(i).to_u64()], mut to, 16 + i * each) }
+    a.fog.send(mut core, 0, size)
+}
+
+/// Makes what the frame's plan says, once the shadow maps are drawn.
+pub fn AirPasses.encode(a: AirPasses, mut core: Core, mut encoder: ig.gpu.Encoder) {
+    let plan = a.plan
+    let gpu = a.gpu ?? return
+    let view = a.view ?? return
+    if !(plan.tables || plan.sky || plan.aerial || plan.volume) { return }
+    let pass = encoder.compute_pass(.{ label: "air" })
+    pass.set_bind_group(0, view.scene)
+    if plan.tables {
+        run_air(mut pass, core.kernel(.AirTransmittance), gpu.making_transmittance, TRANSMITTANCE_SIZE)
+        run_air(mut pass, core.kernel(.AirMultiple), gpu.making_multiple, MULTIPLE_SIZE)
+    }
+    if plan.sky { run_air(mut pass, core.kernel(.AirSkyView), gpu.making_sky, SKY_VIEW_SIZE) }
+    if plan.aerial {
+        run_air(mut pass, core.kernel(.AirAerial), gpu.making_aerial, .{ width: AERIAL_SIDE, height: AERIAL_SIDE })
+    }
+    if plan.volume && view.making is .Some(making) {
+        run_air(mut pass, core.kernel(.AirVolume), making, .{ width: view.size[0], height: view.size[1] })
+    }
+    pass.end(mut encoder)
+}
+
+priv fn run_air(mut pass: ig.gpu.ComputePass, kernel: ig.gpu.ComputePipeline, group: ig.gpu.BindGroup, size: Size) {
+    pass.set_pipeline(kernel)
+    pass.set_bind_group(1, group)
+    pass.dispatch(div_up(size.width, AIR_GROUP), div_up(size.height, AIR_GROUP))
+}
+
+pub fn AirPasses.walk(a: AirPasses, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    a.held.walk(mut walk, gpu, .Tables)
+    a.sized.walk(mut walk, gpu, .Targets)
+    if a.panorama is .Some(p) { walk.texture(gpu, .Tables, p.picture.texture) }
+    walk.buffer(gpu, .Frame, a.fog.buffer)
+}

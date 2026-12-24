@@ -1,0 +1,205 @@
+/// **Fracture**: an object broken into pieces of itself, on whatever thread asks (a page's worker in the
+/// browser: no threads of its own, nothing but `Vec`s).
+///
+/// **Breaking something** takes three steps:
+///
+/// 1. **Where it is** ([[Region]]): a convex solid the sites are scattered in (and, for a hull, what is
+///    broken). A box ([[Region.of_box]]), a structure's hull ([[Region.of_hull]]: a box cut by planes), or
+///    the convex solid round a mesh ([[Region.hull_of]]: [[HULL_WAYS]] planes, each touching the mesh's
+///    farthest vertex that way; once a mesh, kept beside it).
+/// 2. **Where it breaks** ([[Sites]]): one site a piece. [[Sites.scatter]] draws them from a seed (the same
+///    seed, the same sites, everywhere), never so close a piece is a sliver, and, given where a blow
+///    landed, gathered round it: small pieces where it struck, big ones away from it, as real breaks and
+///    Chaos's radial patterns look. `Sites { points }` takes them as they are.
+/// 3. **Break it** ([[Fracturer]], kept and reused: its buffers stay grown):
+///    - [[Fracturer.hull]]: the region itself in convex pieces, every face's vertices made by the caller
+///      from a [[Point]] (where, which way it faces, and whether it is the object's own outside or a fresh
+///      break).
+///    - [[Fracturer.mesh]]: a closed triangle mesh in pieces (any shape: dents, hollows, rings,
+///      overlapping parts). Each piece's skin is the mesh's triangles in its cell (whole when all three
+///      corners are, clipped otherwise, every attribute interpolated with [[Attributes]]' `lerp`); its
+///      inside is the cell's faces where they lie inside the mesh, cut exactly to it (the outlines its skin
+///      leaves on them, joined round their edges and cut into triangles: `inside.blood`), made by the
+///      caller from a [[Point]] (the break's look: paler, rougher, no moss). Every piece is closed, and
+///      together they enclose what the mesh does. An open mesh's pieces have their skin but their inside
+///      only where its outlines close.
+///
+/// **What comes out** ([[Fractured]]), for every consumer alike: one mesh ordered by fragment (each
+/// fragment's vertices and indices one run), and per fragment its centroid, volume and radius
+/// ([[Fragment]]): what `ig.render`'s shattered meshes draw, each vertex knowing its fragment. A caller that
+/// cuts its own pieces (voxels split by nearest site, say) adds each with [[Fractured.push]], which measures
+/// it.
+///
+/// **What it costs** (`blood bench fracture`; one busy core, the sites scattered each time): into 8 and 64 pieces a
+/// box takes 29 and 570 µs, a crate of 12 triangles 68 and 800 µs, a round mesh of 5120 triangles 0.7 and 2.2 ms;
+/// [[Region.hull_of]] a mesh takes 160 to 210 µs, once. A cell is
+/// built from its nearest sites only (binned in a grid, visited ring by ring, stopping once no farther site
+/// can reach it: Voro++'s rule), then (a hull's) by the region's faces whose boxes meet it; a cell is cut in
+/// place (faces behind a plane untouched); a triangle whose three corners lie in one cell (convex, so all
+/// of it does) goes to it whole, a vertex's cell found by walking from the last vertex's across the
+/// bisector it lies beyond; only the triangles across cells are clipped, and only against the cells whose
+/// boxes they meet; every buffer is kept in the [[Fracturer]] from one break to the next.
+///
+/// **Determinism.** Basic IEEE operations and `sqrt` only (`ig.math.sin_cos` for the hull's ways): the same
+/// input breaks the same way bit for bit on every target. An edge two triangles share is cut at the very
+/// same point from either side, and two cells meet on exactly one plane, so pieces at rest show no cracks.
+namespace ig.fracture
+
+/// A vertex the fracture can carry: where it is, and what it is between two others (every attribute
+/// interpolated: normal, colour, occlusion, shading parameters; codes kept).
+pub trait Attributes {
+    fn position(v: Self) -> ig.math.Vec3;
+    /// The vertex `t` (0..1) of the way from `a` to `b`.
+    fn lerp(a: Self, b: Self, t: f32) -> Self;
+}
+
+/// A bare position: for breaking what carries nothing else (a region's pieces, measures).
+impl Attributes for ig.math.Vec3 {
+    @inline fn position(v: ig.math.Vec3) -> ig.math.Vec3 { v }
+    @inline fn lerp(a: ig.math.Vec3, b: ig.math.Vec3, t: f32) -> ig.math.Vec3 { a.lerp(b, t) }
+}
+
+/// A point of a face the fracture makes, for the caller to make its vertex.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub position: ig.math.Vec3
+    /// Which way the face looks: out of its piece, unit length.
+    pub normal: ig.math.Vec3
+    /// Whether it is a fresh break through the object, or the object's own outside (only
+    /// [[Fracturer.hull]] makes those).
+    pub broken: bool
+}
+
+/// The items `from..to` of a list.
+@derive(Copy, Eq, Show)
+pub struct Run { pub from: u32, pub to: u32 }
+
+/// One piece of a [[Fractured]] mesh.
+@derive(Copy, Eq, Show)
+pub struct Fragment {
+    /// Its centre of mass (as if solid and even), where it turns about.
+    pub centroid: ig.math.Vec3
+    /// Its volume, cubic metres (of its closed surface; the cell's, where its skin is open).
+    pub volume: f32
+    /// The farthest any of its vertices lies from its centroid.
+    pub radius: f32
+    pub vertices: Run
+    /// Three a triangle, naming vertices of the whole mesh.
+    pub indices: Run
+}
+
+/// A mesh broken into pieces: every piece's vertices and indices one run after another, in fragment order,
+/// and each piece's measures.
+pub struct Fractured<V> {
+    pub vertices: Vec<V> = []
+    pub indices: Vec<u32> = []
+    pub fragments: Vec<Fragment> = []
+}
+
+pub fn Fractured.triangles<V>(broken: Fractured<V>) -> u64 { broken.indices.len() / 3 }
+
+/// Add a piece made elsewhere: its `vertices`, and its `indices` naming them (from 0), counter-clockwise
+/// from outside. Measured here; nothing added if it has no triangles.
+pub fn Fractured.push<V: Attributes + std.Copy + std.Storable>(mut out: Fractured<V>, vertices: [V], indices: [u32]) {
+    if indices.len() < 3 { return }
+    let v0 = out.vertices.len()
+    let i0 = out.indices.len()
+    for v in vertices { out.vertices.push(v.clone()) }
+    for i in indices { out.indices.push(i + v0.to_u32()) }
+    close(mut out, v0, i0, .None)
+}
+
+/// Measure the piece made of the vertices from `v0` on and the indices from `i0` on, and keep it (its
+/// cell's volume and centroid where its own surface encloses none: open, or inside out).
+priv fn close<V: Attributes + std.Copy + std.Storable>(
+    mut out: Fractured<V>, v0: u64, i0: u64, cell: Option<(f32, ig.math.Vec3)>,
+) {
+    let vertices = out.vertices.view_of()
+    let indices = out.indices.view_of()
+    let origin = Attributes.position(vertices[indices[i0].to_u64()])
+    let volume: f32 = 0.0
+    let moment = ig.math.Vec3.ZERO
+    let i = i0
+    while i + 2 < indices.len() {
+        let a = Attributes.position(vertices[indices[i].to_u64()]).sub(origin)
+        let b = Attributes.position(vertices[indices[i + 1].to_u64()]).sub(origin)
+        let c = Attributes.position(vertices[indices[i + 2].to_u64()]).sub(origin)
+        let v = a.dot(b.cross(c)) / 6.0
+        volume += v
+        moment = moment.add_scaled(a.add(b).add(c), v * 0.25)
+        i += 3
+    }
+    let centroid = origin
+    if volume > 0.0 {
+        centroid = origin.add_scaled(moment, 1.0 / volume)
+    } else if cell is .Some((its_volume, its_centroid)) {
+        volume = its_volume
+        centroid = its_centroid
+    } else {
+        // Open, or inside out: the middle of its vertices, a ball's volume round them.
+        volume = 0.0
+        let middle = ig.math.Vec3.ZERO
+        for k in v0..vertices.len() { middle = middle.add(Attributes.position(vertices[k])) }
+        centroid = middle.scale(1.0 / (vertices.len() - v0).to_f32())
+    }
+    let radius: f32 = 0.0
+    for k in v0..vertices.len() {
+        let r = Attributes.position(vertices[k]).distance(centroid)
+        if r > radius { radius = r }
+    }
+    out.fragments.push(Fragment {
+        centroid,
+        volume: if volume > 0.0 { volume } else { radius * radius * radius * 4.18879 },
+        radius,
+        vertices: Run { from: v0.to_u32(), to: vertices.len().to_u32() },
+        indices: Run { from: i0.to_u32(), to: indices.len().to_u32() },
+    })
+}
+
+/// Breaks regions and meshes into pieces ([[Fracturer.hull]], [[Fracturer.mesh]]); keep one and reuse it,
+/// its buffers grown to the largest break it has made.
+pub struct Fracturer {
+    priv cells: Cells = Cells {}
+    priv skins: Skins = Skins {}
+    priv inside: Inside = Inside {}
+}
+
+pub fn Fracturer.new() -> Fracturer { Fracturer {} }
+
+/// `whole` broken round `sites`: one convex piece a site whose cell meets it, every face flat, each
+/// corner's vertex made by `vertex` ([[Point]]: `broken` for the faces between pieces). Pieces in the order
+/// of their sites.
+pub fn Fracturer.hull<V: Attributes + std.Copy + std.Storable>(
+    mut f: Fracturer, whole: Region, sites: Sites, vertex: Point -> V,
+) -> Fractured<V> {
+    build_cells(mut f.cells, whole, sites.points)
+    let out: Fractured<V> = Fractured {}
+    for cell in f.cells.cells {
+        if cell.faces.from == cell.faces.to { continue }
+        let v0 = out.vertices.len()
+        let i0 = out.indices.len()
+        for face in cell.faces.from..cell.faces.to {
+            flat_face(f.cells, face.to_u64(), mut out.vertices, mut out.indices, { p => vertex(p) })
+        }
+        close(mut out, v0, i0, .Some((cell.volume, cell.centroid)))
+    }
+    out
+}
+
+/// The whole of face `face` of `c`, its vertices made by `vertex`, as a fan.
+@inline
+priv fn flat_face<V: std.Storable>(
+    c: Cells, face: u64, mut vertices: Vec<V>, mut indices: Vec<u32>, vertex: Point -> V,
+) {
+    let f = c.solid.faces[face]
+    let base = vertices.len().to_u32()
+    for corner in ring_of(c.solid, f) {
+        let position = c.solid.corners[corner.to_u64()]
+        vertices.push(vertex(Point { position, normal: f.plane.normal, broken: f.tag != OUTSIDE }))
+    }
+    for k in 1..f.len - 1 {
+        indices.push(base)
+        indices.push(base + k)
+        indices.push(base + k + 1)
+    }
+}

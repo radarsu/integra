@@ -1,0 +1,287 @@
+/// Struck poses: authored extremes a body is snapped into on the very frame a blow lands.
+///
+/// What a fighting game does: the first picture of a hit is its furthest one. An [[Accent]] is a
+/// short run of key poses written **over** whatever the figure is doing (every turn is added to its
+/// pose, so it is struck out of any stance and falls back into it): the first is the blow's own,
+/// reached within a frame or two and **held** a beat with the blow still driving into it (`hold`,
+/// `drift`: never quite still), then the body is let go through the rest and comes back. Struck
+/// again, it snaps from wherever it is into the next one's extreme, so no two blows of a string
+/// share a picture.
+///
+/// **Written against the blow, not the body.** Turns and carries are along the blow, up and across
+/// it, so one accent serves a blow from any side: struck from the front a body is tipped over
+/// backwards, from behind it is flung forwards, from the flank it folds sideways. `mirror` plays it
+/// the other way round (its left for its right), for a cut coming back the other way.
+///
+/// ```json
+/// { "hold": 0.07, "drift": 0.15,
+///   "keys": [
+///     { "shift": [0.10, -0.05, 0], "turn": { "chest": [24, 6, -14], "head": [38, 0, -24] }, "fold": { "forearm": 40 } },
+///     { "t": 0.12, "ease": "out", "shift": [0.22, -0.08, 0], "turn": { "chest": [14, 3, -20], "head": [-8, 0, -8] } },
+///     { "t": 0.42 } ] }
+/// ```
+///
+/// A `turn` is a part's whole turn from its pose, in degrees: tipped along the blow (its top going
+/// the way the blow goes; a limb hanging down swings back against it), rolled across it (its top
+/// going to the blow's left hand as it comes: a figure struck from the front, to its own left) and
+/// turned about the vertical (to its left). A part left out goes with what it hangs from. `fold`
+/// folds a hinge (an elbow). A name without its `.l` or `.r` is both, each its own way round; and a
+/// limb's roll is the body's, whichever side the blow comes from (negative: out from its side).
+/// `t` is seconds after the hold.
+///
+/// Per figure: [[Accents.play]] as a blow lands, [[Accents.update]] every frame, then what it adds to a
+/// [[Bend]] ([[Accents.add_to]]) laid over the pose ([[Parts.lay]]).
+namespace ig.model.anim
+
+/// Seconds the first key is reached in from wherever the body was.
+priv const SNAP: f32 = 0.028
+
+/// An accent as data.
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AccentSpec {
+    @std.Json(omit_empty: true) pub note: Option<ig.math.Note> = .None
+    /// Seconds its first key is held, and how much further it is driven meanwhile (a share of it).
+    pub hold: f32 = 0.0
+    pub drift: f32 = 0.0
+    pub keys: Vec<AccentKeySpec> = []
+}
+
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AccentKeySpec {
+    /// Seconds after the hold (the first key's: 0).
+    pub t: f32 = 0.0
+    /// How it is come into from the key before.
+    pub ease: AccentEase = .Both
+    /// How far the whole is carried: along the blow, up, across it (metres at the parts' `scale`).
+    pub shift: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub turn: Named<ig.math.Vec3> = Named { names: [], items: [] }
+    pub fold: Named<f32> = Named { names: [], items: [] }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AccentEase {
+    /// Out of the last and into the next at rest.
+    Both
+    /// Thrown: fast at first, spent as it arrives.
+    Out
+    /// Falling: slow at first, arriving at speed.
+    In
+    /// Thrown past it and back.
+    Back
+}
+
+priv fn AccentEase.at(e: AccentEase, along: f32) -> f32 {
+    let x = along.clamp(0.0, 1.0)
+    match e {
+        .Both => ig.math.smoothstep(0.0, 1.0, x),
+        .Out => ig.math.ease_out(x),
+        .In => ig.math.ease_in_quad(x),
+        .Back => ig.math.ease_out_back(x),
+    }
+}
+
+/// A key bound: every part's turn (radians: tip, roll, yaw), an elbow's fold on top.
+priv struct AccentKey {
+    t: f32
+    ease: AccentEase
+    shift: ig.math.Vec3
+    turns: Vec<ig.math.Vec3>
+    folds: Vec<f32>
+}
+
+/// An [[AccentSpec]] bound to a body's [[Parts]].
+pub struct Accent {
+    hold: f32
+    drift: f32
+    keys: Vec<AccentKey>
+    /// Per part, its mirror; and whether it is one side's (a limb).
+    mirror: Vec<u64>
+    is_sided: Vec<bool>
+}
+
+/// `spec` bound to `parts`: an error names every part it declares and the body lacks.
+pub fn Accent.bind(spec: AccentSpec, parts: Parts) -> Accent fails { Error } {
+    if spec.keys.is_empty() { fail Error { why: "an accent without a key" } }
+    let missing: Vec<str> = []
+    let keys: Vec<AccentKey> = []
+    for i in 0..spec.keys.len() {
+        if i > 0 && spec.keys[i].t <= spec.keys[i - 1].t { fail Error { why: "an accent's keys must follow one another in time" } }
+        keys.push(spec.keys[i].bound(parts, mut missing))
+    }
+    if missing.len() > 0 {
+        missing.sort()
+        missing.dedup()
+        fail Error { why: "the body has no ${std.text.join(missing, ", ")}" }
+    }
+    Accent {
+        hold: spec.hold, drift: spec.drift, keys: move keys,
+        mirror: Vec.from_fn(parts.parts.len(), { i => match other_side(parts.parts[i].name) {
+            .Some(other) => parts.find(other) ?? i,
+            .None => i,
+        } }),
+        is_sided: [other_side(p.name) is .Some(_) for p in parts.parts],
+    }
+}
+
+/// The parts called `name`: one, or one on each side (one ending in `?` may be none).
+priv fn Parts.named(p: Parts, name: str, mut missing: Vec<str>) -> Vec<u64> {
+    let bare = name.strip_suffix("?") ?? name.clone()
+    let found: Vec<u64> = []
+    if p.find(bare) is .Some(i) {
+        found.push(i)
+    } else {
+        for side in [".l", ".r"] { if p.find("$bare$side") is .Some(i) { found.push(i) } }
+    }
+    if found.is_empty() && bare.len() == name.len() { missing.push(move bare) }
+    found
+}
+
+priv fn AccentKeySpec.bound(key: AccentKeySpec, parts: Parts, mut missing: Vec<str>) -> AccentKey {
+    let n = parts.parts.len()
+    let given: Vec<Option<ig.math.Vec3>> = Vec.filled(n, .None)
+    for i in 0..key.turn.len() {
+        let name = key.turn.names[i]
+        let turn = key.turn.items[i]
+        let is_right = (name.strip_suffix("?") ?? name.clone()).ends_with(".r")
+        for p in parts.named(name, mut missing) {
+            // One name for both sides: each rolled and turned its own way.
+            let side: f32 = if parts.parts[p].name.ends_with(".r") && !is_right { -1.0 } else { 1.0 }
+            given[p] = .Some(v3(radians(turn.x), side * radians(turn.y), side * radians(turn.z)))
+        }
+    }
+    let folds: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..key.fold.len() {
+        for p in parts.named(key.fold.names[i], mut missing) { folds[p] = radians(key.fold.items[i]) }
+    }
+    // A part left out goes with what it hangs from.
+    let turns: Vec<ig.math.Vec3> = []
+    for i in 0..n {
+        turns.push(given[i] ?? (match parts.parts[i].parent { .Some(p) => turns[p], .None => ig.math.Vec3.ZERO }))
+    }
+    AccentKey { t: key.t, ease: key.ease, shift: key.shift, turns: move turns, folds: move folds }
+}
+
+/// Seconds it lasts, its hold taken `held` times as long.
+pub fn Accent.seconds(a: Accent, held: f32) -> f32 { a.hold * held + a.keys[a.keys.len() - 1].t }
+
+/// How an accent is played (model space).
+@derive(Copy, Eq, Show)
+pub struct Strike {
+    /// Which way the blow goes (its part across the ground is taken).
+    pub way: ig.math.Vec3
+    /// How far into its keys it goes (1: as written), how far it carries the whole, and how many
+    /// times as long it is held.
+    pub strength: f32 = 1.0
+    pub carry: f32 = 1.0
+    pub hold: f32 = 1.0
+    pub mirror: bool = false
+}
+
+@derive(Copy)
+priv struct PlayedAccent { accent: u64, strike: Strike, t: f32 }
+
+/// One figure's accents.
+@derive(Default)
+pub struct Accents {
+    playing: Option<PlayedAccent> = .None
+    /// Where it was as the last blow landed, and where it is.
+    from: Bend = Bend {}
+    now: Bend = Bend {}
+    /// How fast it carries the whole.
+    pub velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+pub fn Accents.new(parts: Parts) -> Accents {
+    let n = parts.parts.len()
+    Accents { from: Bend.straight(n), now: Bend.straight(n) }
+}
+
+/// Struck: accent `accent` (its place in the caller's list) from wherever it is.
+pub fn Accents.play(mut a: Accents, accent: u64, strike: Strike) {
+    for i in 0..a.now.turns.len() { a.from.turns[i] = a.now.turns[i] }
+    a.from.shift = a.now.shift
+    let way = strike.way.horizontal().normalize_or(ig.math.Vec3.Z.neg())
+    a.playing = .Some(PlayedAccent { accent, strike: Strike { way, ..strike }, t: 0.0 })
+}
+
+pub fn Accents.is_settled(a: Accents) -> bool { a.playing is .None }
+
+/// How long ago the last blow landed, while its accent plays.
+pub fn Accents.since(a: Accents) -> Option<f32> { match a.playing { .Some(p) => .Some(p.t), .None => .None } }
+
+/// How far off its pose it is, added to `out`.
+pub fn Accents.add_to(a: Accents, mut out: Bend) {
+    for i in 0..a.now.turns.len() { out.turns[i] = out.turns[i].add(a.now.turns[i]) }
+    out.shift = out.shift.add(a.now.shift)
+}
+
+pub fn Accents.rest(mut a: Accents) {
+    a.playing = .None
+    a.now.clear()
+    a.velocity = ig.math.Vec3.ZERO
+}
+
+/// The key `since` seconds after the hold is on its way to, if any is left.
+priv fn Accent.next_key(a: Accent, since: f32) -> Option<u64> { a.keys.find_index({ k => k.t > since }) }
+
+/// `dt` seconds on, the figure posed as `animated` (model space); lingering at its key `linger`
+/// (none: played through).
+pub fn Accents.update(mut a: Accents, dt: f32, linger: Option<u64>, accents: [Accent], parts: Parts, animated: [ig.model.Rigid]) {
+    let .Some(playing) = a.playing else { return }
+    if playing.accent >= accents.len() { return a.rest() }
+    let accent = accents[playing.accent]
+    let strike = playing.strike
+    let hold = accent.hold * strike.hold
+    let t = playing.t + dt
+    if linger is .Some(k) && k < accent.keys.len() { t = t.min(hold + accent.keys[k].t) }
+    a.playing = .Some(PlayedAccent { t, ..playing })
+    // Between which keys, and how far.
+    let since = t - hold
+    let to: u64 = 0
+    if since > 0.0 {
+        let .Some(next) = accent.next_key(since) else { return a.rest() }
+        to = std.num.max(next, 1)
+    }
+    let from = std.num.max(to, 1) - 1
+    let one = accent.keys[from]
+    let other = accent.keys[to]
+    let u: f32 = if to == 0 { 0.0 } else { other.ease.at((since - one.t) / (other.t - one.t)) }
+    // Driven on into it while it is held.
+    let driven = 1.0 + accent.drift * (t / hold.max(1e-3)).min(1.0)
+    let mix = Mix {
+        one: (if one.t == 0.0 { driven } else { 1.0 }) * strike.strength, other: (if other.t == 0.0 { driven } else { 1.0 }) * strike.strength,
+        along: u,
+    }
+    let up = ig.math.Vec3.UP
+    let tip = up.cross(strike.way)
+    let side: f32 = if strike.mirror { -1.0 } else { 1.0 }
+    // Into it from wherever it was.
+    let into = ig.math.ease_out((t / SNAP).min(1.0))
+    for i in 0..parts.parts.len() {
+        let k = if strike.mirror { accent.mirror[i] } else { i }
+        let written = mix.point(one.turns[k], other.turns[k])
+        let across_it = if accent.is_sided[i] { ig.math.Vec3.Z.neg() } else { strike.way }
+        let turn = tip.scale(written.x).add(across_it.scale(written.y * side)).add(up.scale(written.z * side))
+        if parts.parts[i].hinge is .Some(hinge) && parts.parts[i].parent is .Some(p) {
+            let axis = animated[parts.parts[p].bone].rotation.rotate(hinge.axis)
+            turn = turn.add(axis.scale(mix.of(one.folds[k], other.folds[k])))
+        }
+        a.now.turns[i] = a.from.turns[i].lerp(turn, into)
+    }
+    let carried = mix.point(one.shift, other.shift)
+    let shift = strike.way.scale(carried.x).add(strike.way.cross(up).scale(carried.z * side)).scale(strike.carry).add(up.scale(carried.y))
+    let was = a.now.shift
+    a.now.shift = a.from.shift.lerp(shift.scale(parts.scale), into)
+    a.velocity = a.now.shift.sub(was).scale(1.0 / dt.max(1e-4))
+}
+
+/// How two keys are mixed: how far into each it goes, and how far along it is from one to the other.
+@derive(Copy)
+priv struct Mix { one: f32, other: f32, along: f32 }
+
+@inline priv fn Mix.of(m: Mix, x: f32, y: f32) -> f32 { x * m.one * (1.0 - m.along) + y * m.other * m.along }
+
+@inline priv fn Mix.point(m: Mix, a: ig.math.Vec3, b: ig.math.Vec3) -> ig.math.Vec3 { v3(m.of(a.x, b.x), m.of(a.y, b.y), m.of(a.z, b.z)) }

@@ -1,0 +1,385 @@
+/// Mail: letters between partitions, kept as world state until they go.
+///
+/// A partition speaks to another through its driver: after every tick a driver hosting several asks
+/// each what that tick sent ([[Game.messages]]), each a [[Message]] to a partition by name, and hands it
+/// to its destination as an [[Event.Message]] in the next tick. What a tick sends is world state like
+/// anything else the rules write, so a replay, a fork and a snapshot send what the original did. The
+/// kernel keeps it: one outbox a world, which every feature posts to, so none keeps letters, a budget or
+/// a sweep of its own.
+///
+/// A letter is a kind of its own ([[Letter]]): plain data, its bytes what the letter needs to say what it
+/// says (they ride in the outbox's lane, so a kind adds no column to a world), registered with
+/// [[Rules.letter]] and posted with [[World.send]] to a partition by name. What it says is written as it
+/// goes, from the world as it is then: a letter that waits says the newest state, not the one it was
+/// posted in, and the outbox holds a few bytes a letter rather than its body. Bodies are JSON, after the
+/// letter's kind and a line break, so whoever reads one reads only its own kind and decodes it once
+/// ([[TickInput.received]]); a body that is not of a kind, or does not decode as it, is no letter of it.
+///
+/// Pacing. A driver delivers at most [[MAX_MESSAGES]] messages a partition sends in one tick. The outbox
+/// never asks for more: after each tick go the letters posted before it ends, in the order posted, up to
+/// that many; the rest wait for the next tick, in order, none dropped. A letter of a patient kind (a page
+/// of a table other places keep a copy of, which they have heard recently) goes only in what room the
+/// others leave, so a sweep of hundreds of pages never holds up a letter that says something new. A
+/// letter that went is gone from the world in the next tick (the `mail` step, first of every tick in a
+/// game with letters); a driver that never asks (a single world, a replay) changes nothing.
+///
+/// A copy merges. A letter posted while one of the same kind, to the same place and with the same bytes
+/// still waits is not posted again: it would say the same when it goes, as the one waiting will. So a
+/// report written twice in a tick goes once, and a sweep begun while the last one is still going out
+/// costs only the pages that one does not hold. A kind whose letters are events, each to be counted, opts
+/// out. The waiting letters are found by an index the world keeps ([[Posted]]): a post costs a hash and a
+/// lookup, however many wait.
+///
+/// A table others keep a copy of is a [[Mirror]].
+namespace ig.kernel
+
+/// Data the rules sent to another partition, which reaches it as an [[Event.Message]] naming the sender.
+@derive(Eq, Show, std.Json, Wire)
+pub struct Message {
+    /// The partition it goes to, by name.
+    to: str
+    /// What it says: opaque to everything but the game, at most [[MAX_MESSAGE]] bytes.
+    body: Vec<u8>
+}
+
+/// The most bytes a message holds: a driver drops a longer one.
+pub const MAX_MESSAGE: u64 = 4096
+
+/// The most messages one partition's tick sends: a driver delivers no more, so no place floods the
+/// others' inputs.
+pub const MAX_MESSAGES: u64 = 64
+
+/// A kind of letter: plain data a feature posts to other partitions.
+///
+/// ```blood
+/// @derive(Copy, ig.kernel.Pod, ig.kernel.Letter)
+/// @ig.kernel.Letter(name: "duel.Report")
+/// pub struct Report { about: EntityId }
+/// ```
+///
+/// At most [[PROMPT_LEN]] bytes, [[PATIENT_LEN]] of a patient one.
+@deriver(ig.kernel.derive_letter, attrs: ig.kernel.LetterAttrs)
+pub trait Letter {
+    /// Its kind on the way: what a body says it is, and what a reader picks its letters by.
+    fn name() -> str
+    /// Its name, hashed: what a lane names it by.
+    fn channel() -> u64
+    fn patient() -> bool
+    fn merges() -> bool
+}
+
+/// What `@ig.kernel.Letter(..)` takes.
+pub struct LetterAttrs {
+    pub name: str = ""
+    /// Whether it goes only in what room the tick's other letters leave: it waits behind every letter of
+    /// a kind that is not, however long before them it was posted.
+    pub patient: bool = false
+    /// Whether a letter posted while a copy of it (the same bytes, to the same place) still waits is not
+    /// posted again. A kind whose letters are events each to be counted says `false`.
+    pub merges: bool = true
+}
+
+@budget(max_steps: 200000)
+pub fn derive_letter(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let attrs = std.meta.def_attrs(s, s.target)
+        let name = std.meta.attr_str(attrs, "name", "")?
+        if name == "" { fail std.meta.Refused { field: "", reason: "name it: `@ig.kernel.Letter(name: \"game.Report\")`" } }
+        let counted = false
+        for a in attrs { if a.key == "merges" && !std.meta.attr_bool(attrs, "merges")? { counted = true } }
+        let b = std.meta.builder(s)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "name", overflow: .Default, body: std.meta.str_lit(mut b, name) },
+            std.meta.ImplFn { name: "channel", overflow: .Default, body: std.meta.u64_lit(mut b, name_hash(name)), always_inline: true },
+            std.meta.ImplFn { name: "patient", overflow: .Default, body: std.meta.bool_lit(mut b, std.meta.attr_bool(attrs, "patient")?) },
+            std.meta.ImplFn { name: "merges", overflow: .Default, body: std.meta.bool_lit(mut b, !counted) },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+// ---- Registering ----
+
+/// A kind of letter as the rules keep it.
+pub struct LetterKind { priv name: str, priv channel: u64, priv size: u64, priv patient: bool }
+
+/// What the rules keep of the kind `L`.
+pub fn letter_kind<L: Letter + Pod>() -> LetterKind {
+    assert Pod.size<L>() <= (if Letter.patient<L>() { PATIENT_LEN } else { PROMPT_LEN })
+    LetterKind { name: Letter.name<L>(), channel: Letter.channel<L>(), size: Pod.size<L>(), patient: Letter.patient<L>() }
+}
+
+/// A kind of letter and what writes one as it goes: its own words, or a page of a mirrored table (made of
+/// `columns`).
+priv struct LetterRule<S> { kind: LetterKind, says: Option<fn(World<S>, [u8]) -> Option<str>>, mirror: Option<Mirror<S>>, columns: Vec<u64> }
+
+/// A kind of letter this feature posts to other partitions, and what one says as it goes: `says` is
+/// handed the world as it is then and the letter's bytes, and answers in JSON, or nothing (it goes no
+/// more). The first one registered adds the outbox to the game's worlds.
+///
+/// ```blood
+/// rules.letter(letter_kind<Report>(), report_says)
+///
+/// fn report_says(w: World<Duel>, letter: [u8]) -> Option<str> {
+///     let report: Report = Pod.load(letter, 0)
+///     .Some(std.json.encode(standing_of(w, report.about)))
+/// }
+/// ```
+pub fn Rules.letter<S, C>(mut r: Rules<S, C>, move kind: LetterKind, says: fn(World<S>, [u8]) -> Option<str>) {
+    r.letters.push(LetterRule<S> { kind, says: .Some(says), mirror: .None, columns: [] })
+}
+
+/// What two builds must agree on about the letters their worlds hold.
+priv fn fold_letters<S>(letters: Vec<LetterRule<S>>, mut hash: ig.math.Fnv64) {
+    for l in letters {
+        hash.write(std.bytes.of_str("letter${l.kind.name}"))
+        hash.write_u64(l.kind.size)
+    }
+}
+
+// ---- Bodies ----
+
+/// A body of the kind `name` saying `what`: the kind's name, a line break, then `what` as JSON. For tools
+/// and tests that write a letter by hand.
+pub fn frame_letter<B: std.Json>(name: str, what: B) -> Vec<u8> { framed(name, std.json.encode(what)) }
+
+priv fn framed(name: str, json: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(name.len() + 1 + json.len())
+    out.push_str(name)
+    out.push(0x0A)
+    out.push_str(json)
+    out
+}
+
+/// What follows the kind in `body`, if its kind is `name`.
+priv fn unframed(name: str, body: [u8]) -> Option<str> {
+    if letter_name(body) != .Some(name.clone()) { return .None }
+    (try std.bytes.to_str(body[name.len() + 1..])).ok()
+}
+
+/// What `body` says if it is a letter of the kind `name`: none for another kind's, or one that does not
+/// decode as this kind's.
+pub fn open_letter<B: std.Json>(name: str, body: [u8]) -> Option<B> {
+    let .Some(json) = unframed(name, body) else { return .None }
+    (try std.json.decode<B>(json)).ok()
+}
+
+/// The kind of letter `body` is, by its name.
+pub fn letter_name(body: [u8]) -> Option<str> {
+    let end: u64 = 0
+    while end < body.len() && body[end] != 0x0A { end += 1 }
+    if end == body.len() { return .None }
+    (try std.bytes.to_str(body[0..end])).ok()
+}
+
+/// The letters of the kind `name` among the input's messages, in the order they came, each with the
+/// partition that sent it (the driver's word, never the body's) and what it says, decoded once. Every
+/// other message is passed over without being read.
+///
+/// ```blood
+/// let reports: Vec<(str, Standing)> = input.received("duel.Report")
+/// ```
+pub fn TickInput.received<C, B: std.Json>(input: TickInput<C>, name: str) -> Vec<(str, B)> {
+    let out: Vec<(str, B)> = []
+    for event in input.events {
+        if event is .Message { from, body } {
+            match open_letter<B>(name, body) { .Some(what) => out.push((from.clone(), what)), .None => {} }
+        }
+    }
+    out
+}
+
+// ---- The outbox ----
+
+/// What a world works out of its outbox and keeps: no state, and what it says follows from the lanes.
+pub struct MailKept { priv posted: Posted, priv laps: LapIndex, priv tables: Vec<KeptTable> }
+
+impl std.Default for MailKept {
+    fn default() -> MailKept { MailKept { posted: Posted.none(), laps: no_laps(), tables: [] } }
+}
+
+/// The waiting letters by digest: what a post looks a copy up in. It is of the lanes whose stamps it was
+/// made at, and kept up by [[World.send]] and the `mail` step as they change them; it is made again from
+/// them whenever anything else did (a restore, a fork's first post). So it says what a scan of the lanes
+/// in id order does.
+priv struct Posted {
+    /// The lanes' stamps it is of (zeros: none; no stamp is 0).
+    stamps: (u64, u64)
+    /// Each digest waiting: the first letter (by id) with it, and how many have it.
+    by_digest: Map<u64, (EntityId, u32)>
+}
+
+priv fn Posted.none() -> Posted { Posted { stamps: (0, 0), by_digest: Map.new() } }
+
+priv fn lane_stamps<S>(w: World<S>) -> (u64, u64) { (w.own.prompt.stamp(), w.own.patient.stamp()) }
+
+/// The index of `w`'s lanes as they are.
+priv fn follow_lanes<S>(mut w: World<S>) {
+    let now = lane_stamps(w)
+    if w.own.kept.posted.stamps == now { return }
+    let index = Posted.none()
+    index.stamps = now
+    w.own.prompt.each { id, l => note_posted(mut index, l.digest, id) }
+    w.own.patient.each { id, l => note_posted(mut index, l.digest, id) }
+    w.own.kept.posted = index
+}
+
+/// Letter `id` waits with `digest`.
+priv fn note_posted(mut p: Posted, digest: u64, id: EntityId) {
+    let (first, count) = p.by_digest.get_cloned(digest) ?? (id, 0)
+    p.by_digest.insert(digest, (std.num.min(first, id), count + 1))
+}
+
+/// Letter `id`, with `digest`, went. Where another with its digest still waits and `id` was the first, the
+/// next is not known here: the index is made again when next asked.
+priv fn forget_posted(mut p: Posted, digest: u64, id: EntityId) {
+    let .Some((first, count)) = p.by_digest.get_cloned(digest) else { return }
+    if count == 1 {
+        let _ = p.by_digest.remove(digest)
+        return
+    }
+    p.by_digest.insert(digest, (first, count - 1))
+    if first == id { p.stamps = (0, 0) }
+}
+
+/// The rows of `c`, in id order, up to `most` and to the first whose value does not `go`.
+priv fn rows_while<T>(c: Column<T>, most: u64, go: T -> bool) -> Vec<u64> {
+    let settled = c.rows.settled()
+    let order: Vec<u32> = if settled { [] } else { c.rows.ordered() }
+    let out: Vec<u64> = []
+    for k in 0..std.num.min(c.rows.len(), most) {
+        let row = if settled { k } else { order[k].to_u64() }
+        if !go(c.data[row]) { break }
+        out.push(row)
+    }
+    out
+}
+
+/// Where the letters lie that go after the tick `w` last stepped, in the order they go: those of the
+/// prompt lane posted before it ended, in the order posted, up to [[MAX_MESSAGES]]; then the patient
+/// lane's in the room left.
+priv fn going<S>(w: World<S>) -> (Vec<u64>, Vec<u64>) {
+    let before = w.tick + (if ig.math.fault("kernel.mail_sends_letters_of_open_tick") { 1 } else { 0 })
+    let prompt = rows_while(w.own.prompt, MAX_MESSAGES) { l => l.posted < before }
+    let room = if ig.math.fault("kernel.patient_letters_ignore_room") { MAX_MESSAGES } else { MAX_MESSAGES - prompt.len() }
+    (prompt, rows_while(w.own.patient, room) { l => l.posted < before })
+}
+
+/// What the last tick sent: the letters that go now, each written as it goes from the world as it is (one
+/// that says nothing is left out), to its partition. A driver hosting several partitions asks it after
+/// every tick; asking changes nothing but what the world keeps of its mirrored tables, encoded once.
+pub fn Game.messages<S: Columns + std.Storable, C>(game: Game<S, C>, mut w: World<S>) -> Vec<Message> {
+    let out: Vec<Message> = []
+    if game.rules.letters.len() == 0 { return out }
+    let (prompt, patient) = going(w)
+    for row in prompt {
+        let l = Pod.own(w.own.prompt.data[row])
+        letter_goes(game.rules.letters, mut w, l.channel, l.to, l.letter.raw, mut out)
+    }
+    for row in patient {
+        let l = Pod.own(w.own.patient.data[row])
+        letter_goes(game.rules.letters, mut w, l.channel, l.to, l.letter.raw, mut out)
+    }
+    out
+}
+
+/// The letter of these bytes written as it goes, if it says anything.
+priv fn letter_goes<S: Columns + std.Storable>(
+    letters: Vec<LetterRule<S>>, mut w: World<S>, channel: u64, to: Address, letter: [u8], mut out: Vec<Message>,
+) {
+    for l in letters {
+        if l.kind.channel != channel { continue }
+        if l.mirror is .Some(m) {
+            out.push(Message { to: to.name(), body: page_goes(l, m, mut w, Pod.load(letter, 0)) })
+        } else if l.says is .Some(says) && says(w, letter[0..l.kind.size]) is .Some(json) {
+            out.push(Message { to: to.name(), body: framed(l.kind.name, json) })
+        }
+        return
+    }
+}
+
+/// How many letters wait in `w`'s outbox (those that go after this tick among them).
+pub fn World.waiting<S>(w: World<S>) -> u64 { w.own.prompt.len() + w.own.patient.len() }
+
+/// Every letter of kind `L` waiting in `w`'s outbox, in the order posted: where it goes, and the letter.
+/// For tools and tests.
+pub fn World.queued<S, L: Letter + Pod>(w: World<S>) -> Vec<(str, L)> {
+    let out: Vec<(str, L)> = []
+    w.own.prompt.each { _, l => if l.channel == Letter.channel<L>() { out.push((l.to.name(), Pod.load<L>(l.letter.raw, 0))) } }
+    w.own.patient.each { _, l => if l.channel == Letter.channel<L>() { out.push((l.to.name(), Pod.load<L>(l.letter.raw, 0))) } }
+    out
+}
+
+/// The `mail` step, first in every tick some letter waits: those that went after the last tick are gone.
+priv fn letters_went<S: Columns + std.Storable>(mut w: World<S>) {
+    let (prompt, patient) = going(w)
+    let gone: Vec<(EntityId, u64)> = [(w.own.prompt.rows.ids[row], w.own.prompt.data[row].digest) for row in prompt]
+    for row in patient { gone.push((w.own.patient.rows.ids[row], w.own.patient.data[row].digest)) }
+    take_back(mut w, gone)
+}
+
+/// Letters `gone` (each with its digest) are gone from the outbox, and from its index.
+priv fn take_back<S: Columns + std.Storable>(mut w: World<S>, gone: Vec<(EntityId, u64)>) {
+    if gone.len() == 0 { return }
+    let current = w.own.kept.posted.stamps == lane_stamps(w)
+    let ids: Vec<EntityId> = [g.0 for g in gone]
+    let _ = w.despawn_many(ids)
+    if !current { return }
+    for (id, digest) in gone { forget_posted(mut w.own.kept.posted, digest, id) }
+    if w.own.kept.posted.stamps != (0, 0) { w.own.kept.posted.stamps = lane_stamps(w) }
+}
+
+/// Post `letter` to the partition named `to` (at most [[ADDRESS_LEN]] bytes): it goes after this tick
+/// ends, or as soon after as there is room, saying what its kind writes as it goes. Whether it was posted:
+/// not when a copy of it still waits, which says what it would. Its kind must be registered.
+pub fn World.send<S, L: Letter + Pod>(mut w: World<S>, to: str, letter: L) -> bool requires w.layout.mail {
+    post_letter(mut w, Address.new(to), Letter.channel<L>(), pod_bytes(letter), Letter.patient<L>(), Letter.merges<L>())
+}
+
+/// Post the letter of kind `channel` with these bytes to `to`.
+priv fn post_letter<S>(mut w: World<S>, to: Address, channel: u64, bytes: [u8], patient: bool, merges: bool) -> bool {
+    let digest = ig.codec.xxh3_64_seeded(bytes, ig.codec.xxh3_64_seeded(to.raw, channel))
+    follow_lanes(mut w)
+    if merges && w.own.kept.posted.by_digest.get_cloned(digest) is .Some((first, _)) {
+        let same = if patient {
+            w.own.patient.get_view(first) is .Some(l) && l.channel == channel && l.to == to && starts_with(l.letter.raw, bytes)
+        } else {
+            w.own.prompt.get_view(first) is .Some(l) && l.channel == channel && l.to == to && starts_with(l.letter.raw, bytes)
+        }
+        if same { return false }
+    }
+    let id = w.spawn()
+    if patient {
+        let raw: [u8; 16] = [0; 16]
+        for i in 0..bytes.len() { raw[i] = bytes[i] }
+        let _ = w.own.patient.insert(id, Patient { to, channel, digest, posted: w.tick, letter: PatientBytes { raw } })
+    } else {
+        let raw: [u8; 192] = [0; 192]
+        for i in 0..bytes.len() { raw[i] = bytes[i] }
+        let _ = w.own.prompt.insert(id, Prompt { to, channel, digest, posted: w.tick, letter: PromptBytes { raw } })
+    }
+    note_posted(mut w.own.kept.posted, digest, id)
+    w.own.kept.posted.stamps = lane_stamps(w)
+    true
+}
+
+priv fn starts_with(held: [u8], bytes: [u8]) -> bool { held[0..bytes.len()] == bytes }
+
+/// Take back every letter still waiting that `which` picks (one about something that is gone now): it goes
+/// no more. How many were taken back.
+///
+/// ```blood
+/// w.withdraw { r: Report => r.about == gone }
+/// ```
+pub fn World.withdraw<S: Columns + std.Storable, L: Letter + Pod>(mut w: World<S>, which: L -> bool) -> u64 {
+    let gone: Vec<(EntityId, u64)> = []
+    w.own.prompt.each { id, l =>
+        if l.channel == Letter.channel<L>() && which(Pod.load<L>(l.letter.raw, 0)) { gone.push((id, l.digest)) }
+    }
+    w.own.patient.each { id, l =>
+        if l.channel == Letter.channel<L>() && which(Pod.load<L>(l.letter.raw, 0)) { gone.push((id, l.digest)) }
+    }
+    take_back(mut w, gone)
+    gone.len()
+}

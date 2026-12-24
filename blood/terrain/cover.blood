@@ -1,0 +1,180 @@
+/// Ground cover: the blades of a recipe's `cover` layers (grass, sedge, dry stalks), generated square by square for
+/// drawing. This is presentation, never part of the simulation, but it is deterministic all the same: every
+/// [[COVER_CELL]] of every layer draws from its own seeded stream, so a square gives the same blades however the map is
+/// cut into squares, and whenever it is generated again (a client streaming squares in and out around its camera).
+///
+/// Where blades grow follows the ground as it is drawn ([[Land.appearance]]): a layer's density by zone (blended across
+/// zone borders), scaled by how much of the ground is turf (so none on rock, soil or sand, fewer under crowns, where leaf
+/// litter covers it, and on steep slopes), never under water, coloured from the ground beneath so the blades melt into the
+/// turf.
+namespace ig.terrain
+
+/// One blade, ready to draw.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Blade {
+    /// Its root, world metres (a little under the ground, so it never floats on a slope).
+    pub position: ig.math.Vec3
+    /// Which way it bends over, radians about +Y from +X towards +Z.
+    pub facing: f32
+    /// Length and width at the base, metres.
+    pub height: f32
+    pub width: f32
+    /// How far it curves over, 0..1.
+    pub bend: f32
+    /// Linear RGB at the base and at the tip.
+    pub base: ig.math.Vec3
+    pub tip: ig.math.Vec3
+    /// Sky light reaching its base, 0..1.
+    pub occlusion: f32
+}
+
+/// Side of the cells each with its own random stream, metres. Squares asked for are made of them.
+pub const COVER_CELL: f32 = 1.0
+
+/// What a layer (of cover or of details) grows by zone: `density` a zone, per m², and the most any zone has.
+priv struct Sown { density: Vec<f32>, most: f32 }
+
+/// The most of a list, 0 if none is more.
+@inline
+priv fn most_of(density: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for d in density { most = most.max(d) }
+    most
+}
+
+/// A layer ready to generate from: `layer` of the recipe's, and what it is sown by.
+priv struct CoverSown {
+    sown: Sown
+    seed: u64
+    patches: Fractal
+    /// The colour its tips are drawn towards, if to any.
+    tint: ig.math.Vec3
+}
+
+/// A map's cover layers with what they need from the ground, from which squares of blades are generated on demand.
+pub struct Cover { layers: Vec<CoverSown> }
+
+/// The cover of `land`: what of it is worked out once.
+pub fn Cover.of(land: Land) -> Cover {
+    let layers = land.recipe.cover.map({ spec =>
+        let density = land.recipe.zones.rules.map({ z => spec.density.lookup(z.name) ?? 0.0 })
+        let seed = derive(land.seed, salt("cover ${spec.name}"))
+        CoverSown {
+            sown: Sown { most: most_of(density), density }, seed, patches: Fractal.fbm(derive(seed, 1).to_u32(), 3),
+            tint: if spec.tint is .Some(t) { color_or_missing(t.color) } else { ig.math.MISSING },
+        }
+    })
+    Cover { layers }
+}
+
+/// Whether any of `zones` grows any of `density`.
+priv fn grown_in(density: std.Map<str, f32>, zones: Vec<Zone>) -> bool {
+    zones.any({ z => (density.lookup(z.name) ?? 0.0) > 0.0 })
+}
+
+/// Whether `land` grows any cover at all.
+pub fn Land.grows_cover(land: Land) -> bool { land.recipe.cover.any({ l => grown_in(l.density, land.recipe.zones.rules) }) }
+
+/// The blades of every layer rooted in the square of `size` cells from the cell `(x, z)` (in whole cells: x to `x + size`,
+/// likewise z), over ground that looks like `look` ([[Land.appearance]]), with each layer's density scaled by `density`
+/// (0..1, for weaker machines: a thinner cover is a subset of the full one).
+pub fn Cover.blades(cover: Cover, land: Land, look: Appearance, x: i32, z: i32, size: u32, density: f32) -> Vec<Blade> {
+    let blades: Vec<Blade> = []
+    let share = clamp01(density)
+    if share <= 0.0 { return blades }
+    for l in 0..cover.layers.len() {
+        if cover.layers[l].sown.most <= 0.0 { continue }
+        land.ground.frame.each_cell(x, z, size.to_i32(), COVER_CELL, { cx, cz =>
+            cover.layers[l].grow_cell(land.recipe.cover[l], land, look, cx, cz, share, mut blades)
+        })
+    }
+    blades
+}
+
+/// One cell of one layer.
+priv fn CoverSown.grow_cell(
+    layer: CoverSown, spec: CoverLayer, land: Land, look: Appearance, cx: i32, cz: i32, density: f32, mut blades: Vec<Blade>,
+) {
+    let tuft = spec.tufts ?? Tufts { blades: Count { least: 1, most: 1 }, radius: 0.0 }
+    let least = tuft.blades.least.to_f32()
+    let most = tuft.blades.most.to_f32()
+    let radius = tuft.radius.max(0.0)
+    // Candidate roots at the densest the layer gets, each kept by how dense it is here.
+    let expected = layer.sown.most * COVER_CELL * COVER_CELL / ((least + most) * 0.5)
+    let (rng, count) = cell_stream(layer.seed, cx, cz, expected)
+    let frame = land.ground.frame
+    for _ in 0..count {
+        let x = (cx.to_f32() + rng.unit()) * COVER_CELL
+        let z = (cz.to_f32() + rng.unit()) * COVER_CELL
+        let keep = rng.unit()
+        let of_tuft = rng.range(least, most + 0.999).floor().to_u32()
+        // Every root draws the same numbers whether kept or not, so neighbours stay put.
+        let t = ig.math.Rng { state: rng.next_u64() }
+        if !frame.contains(x, z) { continue }
+        let here = layer.share_at(spec, land, look, x, z)
+        if keep >= here * density { continue }
+        let lush = here.sqrt()
+        let taller: f32 = 0.0
+        if spec.patches is .Some(p) { taller = layer.patches.sample(x / p.scale + 31.7, z / p.scale - 12.9) * p.height }
+        for k in 0..of_tuft {
+            // Around the tuft's root, leaning outwards.
+            let around = t.unit() * TAU
+            let out = t.unit().sqrt()
+            let bx = x
+            let bz = z
+            let facing: f32 = 0.0
+            if radius > 0.0 && k > 0 {
+                let (sin, cos) = ig.math.sin_cos(around)
+                bx = x + cos * (radius * out)
+                bz = z + sin * (radius * out)
+                out = radius * out / radius
+                facing = around + (t.unit() - 0.5) * 1.2
+            } else {
+                out = 0.0
+                facing = t.unit() * TAU
+            }
+            let height = t.range(spec.height.low, spec.height.high) * (1.0 + taller) * (0.75 + 0.25 * lush)
+            let width = t.range(spec.width.low, spec.width.high)
+            let bend = clamp01(t.range(spec.bend.low, spec.bend.high) + 0.25 * out)
+            let vary = (t.unit() - 0.5) * 2.0 * spec.variation
+            let hue = (t.unit() - 0.5) * 2.0 * spec.variation
+            let tinted: f32 = 0.0
+            if spec.tint is .Some(tint) { tinted = clamp01(t.range(tint.amount.low, tint.amount.high)) }
+            if !frame.contains(bx, bz) { continue }
+            // Never under water.
+            let at = frame.cell_at(bx, bz)
+            let ground = land.ground.height_in(at)
+            if land.water_in(at) is .Some(level) && level > ground - 0.05 { continue }
+            let color = blended_at(look.colors, at)
+            let shift = ig.math.vec3(1.0 + 0.6 * hue, 1.0 + 0.25 * hue, 1.0 - 0.5 * hue)
+            let tip = color.mul(spec.tip).scale(1.0 + vary).mul(shift)
+            if spec.tint is .Some(_) { tip = tip.lerp(layer.tint.scale(1.0 + 0.5 * vary), tinted) }
+            blades.push(Blade {
+                position: ig.math.vec3(bx, ground - 0.03, bz), facing, height: height.max(0.02), width, bend,
+                base: color.mul(spec.base).scale(1.0 + vary).mul(shift), tip, occlusion: look.occlusion.between(at),
+            })
+        }
+    }
+}
+
+/// A colour between its cell's samples.
+@inline
+priv fn blended_at(g: Grid<ig.math.Vec3>, at: Spot) -> ig.math.Vec3 {
+    let k = g.index(at.i, at.j)
+    g.data[k].lerp(g.data[k + 1], at.fx).lerp(g.data[k + g.nx].lerp(g.data[k + g.nx + 1], at.fx), at.fz)
+}
+
+/// The share of a layer's densest that grows at a point, 0..1.
+priv fn CoverSown.share_at(layer: CoverSown, spec: CoverLayer, land: Land, look: Appearance, x: f32, z: f32) -> f32 {
+    let at = land.ground.frame.cell_at(x, z)
+    let by_zone = land.density_at(layer.sown.density, spec.ramp, at)
+    if by_zone <= 0.0 { return 0.0 }
+    let grass = at.blend({ i, j => look.materials.get(i, j).z })
+    let turf = ig.math.smoothstep(spec.grass.low, spec.grass.high, grass)
+    let flat = 1.0 - ig.math.smoothstep(spec.max_slope * 0.7, spec.max_slope, land.slope.between(at))
+    if spec.shore is .Some(r) && !r.holds(land.hydrology.shore.between(at)) { return 0.0 }
+    let patch: f32 = 1.0
+    if spec.patches is .Some(p) { patch = 1.0 + layer.patches.sample(x / p.scale, z / p.scale) * 2.0 * p.density }
+    clamp01(by_zone / layer.sown.most * turf * flat * patch)
+}

@@ -1,0 +1,316 @@
+/// A frame's encoding: every pass in its order, as `prepare` planned it.
+///
+/// ```text
+/// culling and skinning, the ground's bakes, the emitters        compute, and what the camera's move uncovered
+///   -> shadow cache, shadows, shelter, hero shadows             depth only
+///   -> the atmosphere's tables and its volume                   compute
+///   -> prepass, what it hides culled, prepass retry, ssao       at half resolution
+///   -> cloud march, clouds
+///   -> scene                                                    everything solid, then the sky
+///   -> water, over, soft half, soft after, distortion           each continuing it, only where there are any
+///   -> tags
+///   -> velocity, temporal
+///   -> the lens: metering, bloom, depth of field
+///   -> composite, upscale, sharpen
+/// ```
+namespace ig.render
+
+/// Encodes the frame prepared onto `onto`, of `format`: through the upscale when the scene is drawn at another size and
+/// `upscales` holds (a still's samples are added up at the scene's size first).
+fn Renderer.encode(
+    mut r: Renderer, mut encoder: ig.gpu.Encoder, onto: ig.gpu.TextureView, format: ig.gpu.TextureFormat
+    upscales: bool,
+) {
+    let plan = r.plan
+    let scene = r.bind()
+    r.profiler.mark("encode")
+    if !plan.kept {
+        let direct: Option<ig.gpu.TextureView> = .None
+        if plan.direct && format == r.targets.format { direct = .Some(onto) }
+        r.meshes.encode_ahead(mut r.core, mut encoder, mut r.profiler, plan.skins)
+        r.light.ground.encode(mut r.core, mut encoder, mut r.profiler, r.baked)
+        r.overlays.encode_emitters(mut r.core, mut encoder, mut r.profiler)
+        if plan.maps {
+            encode_maps(
+                mut r.core, mut encoder, mut r.profiler, r.depth, mut r.light, mut r.meshes, r.overlays.shatter
+                r.shapes, plan
+            )
+        }
+        r.light.air.encode(mut r.core, mut encoder)
+        encode_prepass(
+            mut r.core, mut encoder, mut r.profiler, r.depth, r.targets, mut r.meshes, r.overlays.shatter, r.shapes
+            r.light.lens.group, plan
+        )
+        r.light.clouds.encode(mut r.core, mut encoder, mut r.profiler, scene)
+        encode_scene(
+            mut r.core, mut encoder, mut r.profiler, scene, r.targets, r.light, mut r.meshes, r.overlays, r.shapes
+            plan, r.scene.clouds.x, r.transparent, direct
+        )
+        encode_after(
+            mut r.core, mut encoder, mut r.profiler, scene, r.targets, r.light, r.meshes, r.overlays, r.shapes, plan
+            direct
+        )
+        encode_tags(mut r.core, mut encoder, mut r.profiler, r.depth, mut r.meshes.models, r.overlays)
+        encode_history(mut r.core, mut encoder, mut r.profiler, mut r.light.temporal, r.targets, r.meshes.models)
+        let group = r.light.encode_lens(
+            mut r.core, mut encoder, mut r.profiler, r.targets, plan.bloom, plan.focus
+        )
+        r.kept.composite = .Some(group)
+        if direct.is_some() { return }
+    }
+    r.encode_composite(mut encoder, onto, format, upscales)
+}
+
+/// The shadow maps: the sun's cascades with every caster, what stands overhead without the models, and the lamps'.
+priv fn encode_maps(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, depth: ig.gpu.BindGroup, mut light: Light
+    mut meshes: Meshes, shatter: Shatters, shapes: Shapes, plan: FramePlan,
+) {
+    light.encode_shadows(mut core, mut encoder, mut profiler, depth, { core, profiler, pass, casters =>
+        let bound = Bound {}
+        let view = plan.views.place(casters.slot)
+        meshes.draw_casters(mut core, mut pass, mut bound, mut profiler, shapes, view, casters.layer)
+        // (The static layer is what the cache keeps: what is always drawn anew is not in it.)
+        if casters.layer != .Static && casters.slot != SHELTER_SLOT {
+            shatter.draw(mut core, mut pass, mut bound, mut profiler, .Shadow, view)
+            if casters.cascade is .Some(c) {
+                meshes.models.draw_shadow(mut core, mut pass, mut bound, mut profiler, c, plan.texels[c])
+            }
+        }
+    })
+}
+
+/// The half-resolution normals and depth, what they hide culled on the GPU, and the ambient occlusion they give.
+priv fn encode_prepass(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, depth: ig.gpu.BindGroup, targets: Targets
+    mut meshes: Meshes, shatter: Shatters, shapes: Shapes, lens: Option<ig.gpu.BindGroup>, plan: FramePlan,
+) {
+    let .Some(pre) = targets.prepass else {
+        let _ = meshes.encode_culling(mut core, mut encoder, mut profiler, false)
+        return
+    }
+    if !plan.prepass {
+        let _ = meshes.encode_culling(mut core, mut encoder, mut profiler, false)
+        return
+    }
+    let retries = meshes.statics.culling.is_two_phase()
+    let pass = encoder.render_pass(.{
+        label: "prepass", color: [.{ view: pre.color.view, load: .Clear(.{ b: 1.0, a: FAR_DEPTH }) }]
+        depth: .Some(.{ view: pre.depth.view, load: .Clear(DEPTH_CLEAR), store: retries || plan.collides })
+        timestamps: profiler.pass("prepass")
+    })
+    pass.set_bind_group_at(0, depth, [view_offset(0)])
+    let bound = Bound {}
+    meshes.draw_prepass(mut core, mut pass, mut bound, mut profiler, shapes)
+    shatter.draw(mut core, mut pass, mut bound, mut profiler, .Prepass, 0)
+    pass.end(mut encoder)
+
+    if meshes.encode_culling(mut core, mut encoder, mut profiler, true) {
+        let again = encoder.render_pass(.{
+            label: "prepass retry", color: [.{ view: pre.color.view, load: .Load }]
+            depth: .Some(.{ view: pre.depth.view, load: .Load, store: plan.collides })
+            timestamps: profiler.pass("prepass retry")
+        })
+        again.set_bind_group_at(0, depth, [view_offset(0)])
+        let anew = Bound {}
+        meshes.draw_retry(mut core, mut again, mut anew, mut profiler)
+        again.end(mut encoder)
+        meshes.encode_complete(mut core, mut encoder, mut profiler)
+    }
+    if plan.occludes && targets.ao is .Some(ao) {
+        let sample = core.pipe(.Ssao)
+        let blur = core.pipe(.AoBlur)
+        post_pass(mut encoder, mut profiler, "ssao", ao.raw.view, sample, ao.sampling, lens)
+        post_pass(mut encoder, mut profiler, "ao blur", ao.blurred.view, blur, ao.blurring, lens)
+    }
+}
+
+/// The scene's own pass, in HDR: everything solid, the sky behind it, what lies on the ground, then (unless the water
+/// is drawn over the scene's copy, in a pass of its own) the water and what is over it.
+priv fn encode_scene(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, scene: ig.gpu.BindGroup, targets: Targets
+    light: Light, mut meshes: Meshes, overlays: Overlays, shapes: Shapes, plan: FramePlan, cover: f32
+    transparent: bool, direct: Option<ig.gpu.TextureView>,
+) {
+    let later = light.water.drawn || overlays.plan.distort || overlays.plan.half.is_some() || plan.resolves
+    let nothing = ig.gpu.Color { a: if transparent { 0.0 } else { 1.0 } }
+    let pass = encoder.render_pass(.{
+        label: "scene", color: [targets.scene_color(.Clear(plan.background ?? nothing), later, direct)]
+        depth: .Some(.{
+            view: targets.depth.view, load: .Clear(DEPTH_CLEAR), store: later || overlays.plan.tags
+        })
+        timestamps: profiler.pass("scene")
+    })
+    pass.set_bind_group_at(0, scene, [view_offset(0)])
+    let bound = Bound {}
+    meshes.draw_solid(mut core, mut pass, mut bound, mut profiler, shapes, plan.clear_surface, scene)
+    overlays.shatter.draw(mut core, mut pass, mut bound, mut profiler, .Scene, 0)
+    meshes.draw_living(mut core, mut pass, mut bound, mut profiler, plan.outlines)
+    if plan.background.is_none() && !transparent {
+        if meshes.statics.bundled_sky() {
+            profiler.draw(1, 1)
+        } else {
+            light.clouds.draw_sky(mut core, mut profiler, mut pass, mut bound, cover)
+        }
+    }
+    overlays.draw_patches(mut core, mut pass, mut bound, mut profiler)
+    if !light.water.drawn {
+        meshes.statics.draw(mut core, mut pass, mut bound, mut profiler, .{ pass: .Blended }, 0, .All)
+        draw_above(mut core, mut pass, mut bound, mut profiler, meshes, overlays, light.shelter, shapes, plan.resolves)
+    }
+    pass.end(mut encoder)
+}
+
+/// What is drawn over the water: panes of glass, then the light that writes no depth. Under temporal anti-aliasing the
+/// latter goes in a pass of its own, after the scene so far is copied ([[Temporal.encode_over]]).
+priv fn draw_above(
+    mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, meshes: Meshes
+    overlays: Overlays, shelter: ShelterMap, shapes: Shapes, resolves: bool,
+) {
+    meshes.shapes.draw_glass(mut core, mut pass, mut bound, mut profiler, shapes)
+    if !resolves { draw_over(mut core, mut pass, mut bound, mut profiler, overlays, shelter) }
+}
+
+/// Every soft sprite back to front, the weather falling through them, the guides over all of it; where some are drawn
+/// at half resolution, only those behind them.
+priv fn draw_over(
+    mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, overlays: Overlays
+    shelter: ShelterMap,
+) {
+    overlays.draw_soft(mut core, mut pass, mut bound, mut profiler)
+    if overlays.plan.half.is_some() { return }
+    shelter.draw_falling(mut core, mut profiler, mut pass, mut bound)
+    overlays.draw_guides(mut core, mut pass, mut bound, mut profiler)
+}
+
+/// The passes that go on with the scene's, each only where there is something for it.
+priv fn encode_after(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, scene: ig.gpu.BindGroup, targets: Targets
+    light: Light, meshes: Meshes, overlays: Overlays, shapes: Shapes, plan: FramePlan
+    direct: Option<ig.gpu.TextureView>,
+) {
+    let does = overlays.plan
+    let read = does.tags || plan.resolves
+    let shelter: ShelterMap = light.shelter
+    light.water.encode(mut core, mut encoder, mut profiler, targets, scene, .{
+        samples: does.distort || does.half.is_some(), depth: does.distort || does.half.is_some() || read
+    }, { core, profiler, pass, step =>
+        let bound = Bound {}
+        let only: Option<(Shading, Pipe)> = match step {
+            .Trace => .Some((.Water, .WaterTrace))
+            .Band => .Some((.Water, .WaterBand))
+            .Surface => .Some((.Water, .WaterScreen))
+            // (Over the water they pour into.)
+            .Falls => .Some((.Fall, .FallMain))
+            .Over => .None
+        }
+        if only.is_some() {
+            meshes.statics.draw(mut core, mut pass, mut bound, mut profiler, .{ pass: .Blended, only }, 0, .All)
+        } else {
+            draw_above(mut core, mut pass, mut bound, mut profiler, meshes, overlays, shelter, shapes, plan.resolves)
+        }
+    })
+    if plan.resolves {
+        light.temporal.encode_over(mut core, mut encoder, mut profiler, targets, scene, { core, profiler, pass =>
+            let bound = Bound {}
+            draw_over(mut core, mut pass, mut bound, mut profiler, overlays, shelter)
+        })
+    }
+    if does.half.is_some() {
+        overlays.encode_half(
+            mut core, mut encoder, mut profiler, targets, scene, direct ?? targets.hdr.view
+        )
+        let pass = encoder.render_pass(.{
+            label: "soft after", color: [targets.scene_color(.Load, does.distort, direct)]
+            depth: .Some(.{ view: targets.depth.view, load: .Load, store: does.distort || read })
+            timestamps: profiler.pass("soft after")
+        })
+        pass.set_bind_group_at(0, scene, [view_offset(0)])
+        let bound = Bound {}
+        overlays.draw_soft_after(mut core, mut pass, mut bound, mut profiler)
+        shelter.draw_falling(mut core, mut profiler, mut pass, mut bound)
+        overlays.draw_guides(mut core, mut pass, mut bound, mut profiler)
+        pass.end(mut encoder)
+    }
+    overlays.encode_distortion(mut core, mut encoder, mut profiler, targets, scene, read)
+}
+
+/// Which tagged model or guide each pixel shows, against the scene's depth as its passes left it.
+priv fn encode_tags(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, depth: ig.gpu.BindGroup, mut models: Models
+    overlays: Overlays,
+) {
+    if !overlays.plan.tags { return }
+    let target = overlays.targets.tags ?? return
+    let pass = target.open(mut encoder, mut profiler, depth)
+    let bound = Bound {}
+    let slots = std.mem.take(mut models.tagged)
+    models.draw(mut core, mut pass, mut bound, mut profiler, .TagModels, slots, false)
+    models.draw(mut core, mut pass, mut bound, mut profiler, .TagHair, slots, true)
+    models.tagged = slots
+    overlays.guides.draw_tags(mut core, mut pass, mut bound, mut profiler)
+    pass.end(mut encoder)
+}
+
+/// The frame resolved with those before it at the output's size: what the eye, bloom and the composite read from here
+/// on. Each model that moved is drawn with its motion over the scene's depth, as the scene drew it: its surface (or its
+/// far level where that stood in), its hair cards, and the cloth skinned with it (the simulation's own is not in the
+/// skinned vertices).
+priv fn encode_history(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, mut temporal: Temporal, targets: Targets
+    models: Models,
+) {
+    temporal.encode(mut core, mut encoder, mut profiler, targets, models.skinning, { _, profiler, pass, run, i =>
+        let d = models.drawn[run.slot.to_u64()]
+        let m = d.model.to_u64()
+        let far = models.models[m].far
+        let hair = models.models[m].hair_start
+        let body = if d.far { far } else { Span { start: 0, end: hair } }
+        pass.set_index_buffer(models.models[m].indices, .Uint32)
+        pass.draw_indexed(body.len(), 1, body.start, 0, i)
+        let triangles = body.len() / 3
+        if hair < far.start {
+            pass.draw_indexed(far.start - hair, 1, hair, 0, i)
+            triangles += (far.start - hair) / 3
+        }
+        let cloth = models.models[m].cloth_indices
+        if cloth > 0 && !d.posed {
+            pass.set_index_buffer(models.models[m].cloth, .Uint32)
+            pass.draw_indexed(cloth, 1, 0, models.models[m].cloth_first.to_i32(), i)
+            triangles += cloth / 3
+        }
+        profiler.draw(triangles.to_u64(), 1)
+    })
+}
+
+/// Grades, tone maps and lays the frame's effects over the scene's light, onto `onto`: under a render scale into the
+/// picture that is upscaled, at the scene's size and display-encoded. (Resolved, it is at the output's already.)
+priv fn Renderer.encode_composite(
+    mut r: Renderer, mut encoder: ig.gpu.Encoder, onto: ig.gpu.TextureView, format: ig.gpu.TextureFormat
+    upscales: bool,
+) {
+    let pipe: Pipe = if r.plan.laid_over { .Composite } else { .CompositeStill }
+    let group = r.kept.composite ?? r.targets.composite
+    let lens = r.light.lens.group
+    if upscales && !r.plan.resolves && r.targets.scaled is .Some(scaled) && r.core.has(.Upscale) {
+        let made = r.core.pipelines.output(mut r.core.gpu, pipe, SCALED_FORMAT)
+        post_pass(mut encoder, mut r.profiler, "composite", scaled.low.view, made, group, lens)
+        r.encode_upscale(mut encoder, onto, format)
+        return
+    }
+    let made = r.core.pipelines.output(mut r.core.gpu, pipe, format)
+    post_pass(mut encoder, mut r.profiler, "composite", onto, made, group, lens)
+}
+
+/// Brings the picture at the scene's size to `onto`: the edge-adaptive upscale (or, drawn larger, the average down),
+/// then the sharpening.
+fn Renderer.encode_upscale(
+    mut r: Renderer, mut encoder: ig.gpu.Encoder, onto: ig.gpu.TextureView, format: ig.gpu.TextureFormat,
+) {
+    let scaled = r.targets.scaled ?? return
+    let lens = r.light.lens.group
+    let upscale = r.core.pipe(.Upscale)
+    let sharpen = r.core.pipelines.output(mut r.core.gpu, .Sharpen, format)
+    post_pass(mut encoder, mut r.profiler, "upscale", scaled.full.view, upscale, scaled.low_reads, lens)
+    post_pass(mut encoder, mut r.profiler, "sharpen", onto, sharpen, scaled.full_reads, lens)
+}

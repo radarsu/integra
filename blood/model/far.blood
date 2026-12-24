@@ -1,0 +1,723 @@
+/// A model's **far level of detail**: its triangles simplified for when it is small on screen, over the
+/// same vertices (fewer of them used), so it is drawn from the same buffers, skinned the same way and
+/// textured with the same maps. Nothing is added but a second list of triangles ([[Far.indices]]); hair
+/// cards and cloth are drawn as they are at any distance.
+///
+/// The recipe says from how far it is worth drawing (`"far": { "from": 30 }`: metres, on a
+/// [[FAR_LINES]]-line screen at the game's [[FAR_FOV_DEGREES]]° view). Baking simplifies it as far as
+/// [[FAR_PIXELS]] of a pixel there allows, then measures how far its surface strays from the full
+/// mesh's, both ways ([[Far.error]], metres). The renderer draws it wherever that is under
+/// [[FAR_PIXELS]] of a pixel on screen ([[stands_in]]), so it takes over where the two differ by less
+/// than half a pixel and never shows the switch: no band, no fade, nothing to keep from frame to frame.
+///
+/// **Simplifying** is quadric edge collapse (Garland and Heckbert): each edge collapses onto one of its
+/// ends (no new vertex), in passes, the collapses that move the surface least first, until the next
+/// would move it more than allowed. What keeps the far mesh the same creature:
+/// - no collapse leaves a point of the surface it folds away farther from the triangles that take its
+///   place than allowed (the quadrics alone average that away);
+/// - where texture charts or materials meet (several vertices at one position), a vertex only slides
+///   along that seam, both sides together, so maps and materials stay where they were; no triangle turns
+///   over in its map, and a chart's edge loses only corners that bulge out of it (cutting one that bends
+///   in would sample what lies past it: [[UV_SLACK]]);
+/// - an open border only slides along itself, held there harder than the surface is; a double-sided
+///   sheet's back is a surface of its own;
+/// - a vertex where more than that meets stays;
+/// - a collapse never turns a triangle over, and never merges vertices skinned unlike each other
+///   ([[SKIN_SLACK]]), so the far mesh bends at its joints as the full one does.
+namespace ig.model
+
+/// The screen the recipe's `from` is measured on: its height in pixels...
+pub const FAR_LINES: f32 = 1080.0
+/// ...and its vertical field of view (the game's).
+pub const FAR_FOV_DEGREES: f32 = 70.0
+/// The most of a pixel a far level may stray from the full mesh wherever it is drawn.
+pub const FAR_PIXELS: f32 = 0.5
+/// How far outside its chart (in texture coordinates, 0..1 across the map) a far level's triangle may
+/// reach where it cuts across a chart's edge that bends in: about a texel and a half of a 1024 map, what
+/// its charts' padding holds.
+pub const UV_SLACK: f64 = 1.5 / 1024.0
+/// How unlike two vertices' skinning may be (the share of their weights on different bones, 0..1) for
+/// one to collapse onto the other.
+pub const SKIN_SLACK: f32 = 0.4
+
+/// A model's far level as its recipe asks for it (the recipe's `far`).
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FarSpec {
+    /// From how far it is drawn simplified, metres (on a [[FAR_LINES]]-line screen at
+    /// [[FAR_FOV_DEGREES]]°).
+    pub from: f32
+    /// The least share of its strands drawn (from 0.01 to 1), however small it is on screen: a coat far
+    /// off drawn as a few strands, each as much wider (the renderer's own least if not given).
+    pub strands: Option<f32> = .None
+    @std.Json(omit_empty: true) note: Option<ig.math.Note> = .None
+}
+
+/// Refuses distances and shares that are none.
+pub fn FarSpec.check(spec: FarSpec) -> () fails { Unreadable } {
+    if !(spec.from > 0.0 && spec.from.is_finite()) {
+        fail Unreadable { why: "`far`: `from` must be a distance past 0 m, not ${said_number(spec.from)}" }
+    }
+    if spec.strands is .Some(s) && !(s >= 0.01 && s <= 1.0) {
+        fail Unreadable { why: "`far`: `strands` is a share from 0.01 to 1, not ${said_number(s)}" }
+    }
+}
+
+/// How far its surface may stray from the full mesh's (metres): [[FAR_PIXELS]] of a pixel at `from` on
+/// the reference screen.
+pub fn FarSpec.tolerance(spec: FarSpec) -> f32 {
+    FAR_PIXELS * spec.from * 2.0 * ig.math.tan(radians(FAR_FOV_DEGREES) * 0.5) / FAR_LINES
+}
+
+/// Whether a far level straying `error` metres (scaled as drawn) stands in for its full mesh at
+/// `distance` metres, seen through a camera with `tan_half_fov` and `height` pixels: its error under
+/// [[FAR_PIXELS]] of a pixel there.
+@inline
+pub fn stands_in(error: f32, distance: f32, tan_half_fov: f32, height: f32) -> bool {
+    error * height <= FAR_PIXELS * distance * 2.0 * tan_half_fov
+}
+
+/// How many times [[build_far]] simplifies, each with a tighter bound.
+priv const FAR_TRIES: u64 = 5
+/// The most a far level built strays, in tolerances, if it strays more than one.
+priv const FARTHEST: f32 = 4.0
+
+/// The far level `spec` asks of `indices` (triangles over `vertices`), straying no more than its
+/// tolerance: simplified with a tighter bound each time the measured error is over it, a few times at
+/// most; if none was within it, the last, its error as measured (at most [[FARTHEST]] times the
+/// tolerance: past that, nothing is simplified).
+pub fn build_far(vertices: [Vertex], indices: [u32], spec: FarSpec) -> Far {
+    let tolerance = spec.tolerance()
+    let at = [v.position.to_f64() for v in vertices]
+    let limit = tolerance
+    let simplified: Vec<u32> = []
+    for _ in 0..FAR_TRIES {
+        simplified = simplify(vertices, at, indices, limit)
+        if stray(at, indices, simplified, tolerance) is .Some(error) { return Far { indices: simplified, error, strands: spec.strands } }
+        limit *= 0.75
+    }
+    match stray(at, indices, simplified, tolerance * FARTHEST) {
+        .Some(error) => Far { indices: simplified, error, strands: spec.strands },
+        .None => Far { indices: indices.to_vec(), error: 0.0, strands: spec.strands },
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FarKind {
+    /// Every edge round it has a triangle on both sides and one vertex has its position.
+    Manifold
+    /// On one open border.
+    Border
+    /// On one seam: two vertices at its position, each on one side of it.
+    Seam
+    /// Anything else: it stays.
+    Locked
+}
+
+@inline priv fn FarKind.edged(k: FarKind) -> bool { k is .Border | .Seam }
+
+/// Whether a vertex of kind `from` may collapse onto one of kind `to` (which keeps its kind).
+@inline
+priv fn FarKind.collapses_onto(from: FarKind, to: FarKind) -> bool {
+    match from {
+        .Manifold => true,
+        .Border => to is .Border | .Locked,
+        .Seam => to is .Seam | .Locked,
+        .Locked => false,
+    }
+}
+
+/// Whether an edge between kinds `a` and `b` surely has a triangle on its other side too (then it is met
+/// twice, once each way).
+@inline
+priv fn has_opposite(a: FarKind, b: FarKind) -> bool { a is .Manifold | .Seam || b is .Manifold | .Seam }
+
+priv const NO_VERTEX: u32 = std.u32.MAX
+
+/// Per vertex, the triangles round it: each as the edge out of it (`next`) and the third corner (`prev`).
+priv struct Ring { offsets: Vec<u32>, next: Vec<u32>, prev: Vec<u32> }
+
+/// The rings of `indices`, each corner taken through `map` (its position's vertex, or itself).
+priv fn Ring.of(indices: [u32], map: [u32]) -> Ring {
+    let offsets: Vec<u32> = Vec.filled(map.len() + 1, 0)
+    for i in indices { offsets[map[i.to_u64()].to_u64() + 1] += 1 }
+    for v in 0..map.len() { offsets[v + 1] += offsets[v] }
+    let fill = offsets.clone()
+    let next: Vec<u32> = Vec.filled(indices.len(), 0)
+    let prev: Vec<u32> = Vec.filled(indices.len(), 0)
+    for t in 0..indices.len() / 3 {
+        let corners = [map[indices[t * 3].to_u64()], map[indices[t * 3 + 1].to_u64()], map[indices[t * 3 + 2].to_u64()]]
+        for e in 0u64..3 {
+            let v = corners[e].to_u64()
+            let at = fill[v].to_u64()
+            next[at] = corners[(e + 1) % 3]
+            prev[at] = corners[(e + 2) % 3]
+            fill[v] += 1
+        }
+    }
+    Ring { offsets, next, prev }
+}
+
+@inline priv fn Ring.start(r: Ring, v: u32) -> u64 { r.offsets[v.to_u64()].to_u64() }
+@inline priv fn Ring.end(r: Ring, v: u32) -> u64 { r.offsets[v.to_u64() + 1].to_u64() }
+
+@inline
+priv fn Ring.has_edge(r: Ring, a: u32, b: u32) -> bool {
+    for k in r.start(a)..r.end(a) {
+        if r.next[k] == b { return true }
+    }
+    false
+}
+
+/// A symmetric 4×4 quadric (planes' squared distances, weighted) with its total weight.
+@derive(Copy)
+priv struct Quadric {
+    xx: f64 = 0.0
+    yy: f64 = 0.0
+    zz: f64 = 0.0
+    xy: f64 = 0.0
+    xz: f64 = 0.0
+    yz: f64 = 0.0
+    b: ig.math.DVec3 = ig.math.DVec3.ZERO
+    c: f64 = 0.0
+    w: f64 = 0.0
+}
+
+/// The plane through `p` with unit normal `n`, weighted `w`.
+priv fn Quadric.plane(n: ig.math.DVec3, p: ig.math.DVec3, w: f64) -> Quadric {
+    let d = -n.dot(p)
+    Quadric {
+        xx: n.x * n.x * w,
+        yy: n.y * n.y * w,
+        zz: n.z * n.z * w,
+        xy: n.x * n.y * w,
+        xz: n.x * n.z * w,
+        yz: n.y * n.z * w,
+        b: ig.math.DVec3 { x: n.x * d * w, y: n.y * d * w, z: n.z * d * w },
+        c: d * d * w,
+        w,
+    }
+}
+
+priv fn Quadric.add(a: Quadric, o: Quadric) -> Quadric {
+    Quadric {
+        xx: a.xx + o.xx,
+        yy: a.yy + o.yy,
+        zz: a.zz + o.zz,
+        xy: a.xy + o.xy,
+        xz: a.xz + o.xz,
+        yz: a.yz + o.yz,
+        b: a.b.add(o.b),
+        c: a.c + o.c,
+        w: a.w + o.w,
+    }
+}
+
+/// The weighted mean squared distance of `p` from its planes.
+priv fn Quadric.error(q: Quadric, p: ig.math.DVec3) -> f64 {
+    let r = q.xx * p.x * p.x + q.yy * p.y * p.y + q.zz * p.z * p.z
+        + 2.0 * (q.xy * p.x * p.y + q.xz * p.x * p.z + q.yz * p.y * p.z)
+        + 2.0 * q.b.dot(p)
+        + q.c
+    if q.w > 0.0 { r.abs() / q.w } else { 0.0 }
+}
+
+/// How unlike two vertices' skinning is: the share of their weight on different bones (0 the same .. 1
+/// none shared).
+@inline
+priv fn skin_distance(a: Vertex, b: Vertex) -> f32 {
+    let apart = 0i32
+    for i in 0u64..4 {
+        // Each bone counts once, where either vertex names it first.
+        let ja = a.joints[i]
+        let (wa, first) = share_of(a, ja, i)
+        if first && a.weights[i] > 0 { apart += (wa - share_of(b, ja, 4).0).abs() }
+        let jb = b.joints[i]
+        let (wb, first_b) = share_of(b, jb, i)
+        if first_b && b.weights[i] > 0 && share_of(a, jb, 4).0 == 0 { apart += wb }
+    }
+    apart.to_f32() / (2.0 * 255.0)
+}
+
+/// The weight of `v` on `joint`, and whether no slot before `slot` gives it any.
+@inline
+priv fn share_of(v: Vertex, joint: u8, slot: u64) -> (i32, bool) {
+    let total = 0i32
+    let first = true
+    for k in 0u64..4 {
+        if v.joints[k] != joint || v.weights[k] == 0 { continue }
+        total += v.weights[k].to_i32()
+        if k < slot { first = false }
+    }
+    (total, first)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ExactPlace { x: u32, y: u32, z: u32 }
+
+/// What simplifying knows of the mesh's vertices.
+priv struct FarMesh {
+    /// Vertices at one position, on one side of the surface: `remap` names the first, `wedge` rings
+    /// through them all.
+    remap: Vec<u32>
+    wedge: Vec<u32>
+    kind: Vec<FarKind>
+    /// Each edged vertex's open edge out of it and into it.
+    ahead: Vec<u32>
+    behind: Vec<u32>
+    /// Per vertex, where this pass moves it.
+    moved: Vec<u32>
+}
+
+@inline priv fn is_one(x: u32, not: u32) -> bool { x != NO_VERTEX && x != not }
+
+priv fn FarMesh.of(vertices: [Vertex], indices: [u32]) -> FarMesh {
+    let n = vertices.len()
+    let own: Vec<u32> = Vec.from_fn(n, { i => i.to_u32() })
+    let m = FarMesh {
+        remap: own.clone(), wedge: own.clone(), kind: Vec.filled(n, .Locked), ahead: Vec.filled(n, NO_VERTEX),
+        behind: Vec.filled(n, NO_VERTEX), moved: own.clone(),
+    }
+    // A double-sided sheet's back (its vertices again, their normals turned over: see
+    // [[bake_meshes]]) is a surface of its own, simplified as its front is.
+    let used: Vec<bool> = Vec.filled(n, false)
+    for i in indices { used[i.to_u64()] = true }
+    let first: Map<ExactPlace, (u32, u32)> = Map.with_capacity(n)
+    for v in 0..n {
+        if !used[v] { continue }
+        let p = vertices[v].position
+        let normal = vertices[v].normal.to_f64()
+        let at = first.ensure(ExactPlace { x: p.x.to_bits(), y: p.y.to_bits(), z: p.z.to_bits() }, (v.to_u32(), NO_VERTEX))
+        let sides = first.values_view()[at]
+        let front = vertices[sides.0.to_u64()].normal.to_f64()
+        let back = normal.dot(front) < -0.9 * normal.length() * front.length()
+        let r = if back { sides.1 } else { sides.0 }
+        if r == NO_VERTEX {
+            first.with_value_mut(at) { s => s.1 = v.to_u32() }
+        } else if r.to_u64() != v {
+            m.remap[v] = r
+            m.wedge[v] = m.wedge[r.to_u64()]
+            m.wedge[r.to_u64()] = v.to_u32()
+        }
+    }
+    // Kinds, by the open edges into and out of each vertex: one, none, or (itself) more than one.
+    let exact = Ring.of(indices, own)
+    let places = Ring.of(indices, m.remap)
+    let into: Vec<u32> = Vec.filled(n, NO_VERTEX)
+    let out: Vec<u32> = Vec.filled(n, NO_VERTEX)
+    for i in 0..n {
+        let v = i.to_u32()
+        for k in exact.start(v)..exact.end(v) {
+            let t = exact.next[k]
+            if exact.has_edge(t, v) { continue }
+            into[t.to_u64()] = if into[t.to_u64()] == NO_VERTEX { v } else { t }
+            out[i] = if out[i] == NO_VERTEX { t } else { v }
+        }
+    }
+    for i in 0..n {
+        let v = i.to_u32()
+        if m.remap[i] != v { continue }
+        let w = m.wedge[i]
+        if w == v {
+            if into[i] == NO_VERTEX && out[i] == NO_VERTEX {
+                m.kind[i] = .Manifold
+            } else if is_one(into[i], v) && is_one(out[i], v)
+                // Open where it has no other side at all (else it ends a seam).
+                && !places.has_edge(m.remap[out[i].to_u64()], v) && !places.has_edge(v, m.remap[into[i].to_u64()]) {
+                m.kind[i] = .Border
+            }
+        } else if m.wedge[w.to_u64()] == v {
+            let (iv, ov, iw, ow) = (into[i], out[i], into[w.to_u64()], out[w.to_u64()])
+            if is_one(iv, v) && is_one(ov, v) && is_one(iw, w) && is_one(ow, w)
+                && m.remap[iv.to_u64()] == m.remap[ow.to_u64()] && m.remap[ov.to_u64()] == m.remap[iw.to_u64()]
+                && m.remap[iv.to_u64()] != m.remap[ov.to_u64()] {
+                m.kind[i] = .Seam
+            }
+        }
+    }
+    for v in 0..n {
+        m.kind[v] = m.kind[m.remap[v].to_u64()]
+        if m.kind[v].edged() {
+            m.ahead[v] = out[v]
+            m.behind[v] = into[v]
+        }
+    }
+    m
+}
+
+@inline priv fn FarMesh.place(m: FarMesh, v: u32) -> u64 { m.remap[v.to_u64()].to_u64() }
+/// Where vertex `v`'s position is after this pass.
+@inline priv fn FarMesh.moved_place(m: FarMesh, v: u32) -> u32 { m.remap[m.moved[v.to_u64()].to_u64()] }
+
+/// Per position, every triangle's plane, and planes holding borders and seams.
+priv fn FarMesh.quadrics(m: FarMesh, at: [ig.math.DVec3], indices: [u32]) -> Vec<Quadric> {
+    let out: Vec<Quadric> = Vec.filled(at.len(), Quadric {})
+    for t in 0..indices.len() / 3 {
+        let p0 = at[indices[t * 3].to_u64()]
+        let normal = at[indices[t * 3 + 1].to_u64()].sub(p0).cross(at[indices[t * 3 + 2].to_u64()].sub(p0))
+        let area = normal.length()
+        if area <= 0.0 { continue }
+        let q = Quadric.plane(normal.scale(1.0 / area), p0, area.sqrt())
+        for k in 0..3 { out[m.place(indices[t * 3 + k])] = out[m.place(indices[t * 3 + k])].add(q) }
+    }
+    for t in 0..indices.len() / 3 {
+        for e in 0u64..3 {
+            let i0 = indices[t * 3 + e]
+            let i1 = indices[t * 3 + (e + 1) % 3]
+            let k0 = m.kind[i0.to_u64()]
+            let k1 = m.kind[i1.to_u64()]
+            if !k0.edged() && !k1.edged() { continue }
+            if k0.edged() && m.ahead[i0.to_u64()] != i1 || k1.edged() && m.behind[i1.to_u64()] != i0 { continue }
+            if has_opposite(k0, k1) && m.place(i1) > m.place(i0) { continue }
+            let p0 = at[i0.to_u64()]
+            let edge = at[i1.to_u64()].sub(p0)
+            let length = edge.length()
+            if length <= 0.0 { continue }
+            let along = edge.scale(1.0 / length)
+            let to = at[indices[t * 3 + (e + 2) % 3].to_u64()].sub(p0)
+            let across = to.sub(along.scale(to.dot(along)))
+            let width = across.length()
+            if width <= 0.0 { continue }
+            let weight = if k0 == .Border || k1 == .Border { 10.0 } else { 1.0 }
+            let q = Quadric.plane(across.scale(1.0 / width), p0, length * weight)
+            out[m.place(i0)] = out[m.place(i0)].add(q)
+            out[m.place(i1)] = out[m.place(i1)].add(q)
+        }
+    }
+    out
+}
+
+/// Whether vertex `a` may collapse onto `b`, for what they are.
+@inline
+priv fn FarMesh.may(m: FarMesh, vertices: [Vertex], a: u32, b: u32) -> bool {
+    let kind = m.kind[a.to_u64()]
+    kind.collapses_onto(m.kind[b.to_u64()])
+        && (!kind.edged() || m.ahead[a.to_u64()] == b || m.behind[a.to_u64()] == b)
+        && skin_distance(vertices[a.to_u64()], vertices[b.to_u64()]) <= SKIN_SLACK
+}
+
+/// `indices` simplified while no collapse moves its surface more than about `limit` metres (by its
+/// quadrics).
+priv fn simplify(vertices: [Vertex], at: [ig.math.DVec3], indices: [u32], limit: f32) -> Vec<u32> {
+    let n = vertices.len()
+    let m = FarMesh.of(vertices, indices)
+    let quadrics = m.quadrics(at, indices)
+    let reach = limit.to_f64()
+    // Per position, the positions folded into it so far: each must stay within `reach` of the surface
+    // round it.
+    let folded: Vec<Vec<u32>> = Vec.from_fn(n, { _ => [] })
+    let result = indices.to_vec()
+    let collapses: Vec<Collapse> = []
+    let own: Vec<u32> = Vec.from_fn(n, { i => i.to_u32() })
+    let fan: Vec<(ig.math.DVec3, ig.math.DVec3)> = []
+    loop {
+        // Which collapses there are, each the cheaper way where it may go either.
+        collapses.clear()
+        for t in 0..result.len() / 3 {
+            for e in 0u64..3 {
+                let i0 = result[t * 3 + e]
+                let i1 = result[t * 3 + (e + 1) % 3]
+                let r0 = m.place(i0)
+                let r1 = m.place(i1)
+                if r0 == r1 || has_opposite(m.kind[i0.to_u64()], m.kind[i1.to_u64()]) && r1 > r0 { continue }
+                let forth = m.may(vertices, i0, i1)
+                let back = m.may(vertices, i1, i0)
+                if !forth && !back { continue }
+                let c = if forth { Collapse { from: i0, to: i1, both: back, error: 0.0 } } else { Collapse { from: i1, to: i0, both: false, error: 0.0 } }
+                c.error = quadrics[m.place(c.from)].error(at[c.to.to_u64()])
+                if c.both {
+                    let other = quadrics[m.place(c.to)].error(at[c.from.to_u64()])
+                    if other < c.error { c = Collapse { from: c.to, to: c.from, both: true, error: other } }
+                }
+                collapses.push(c)
+            }
+        }
+        if collapses.is_empty() { break }
+        sort_collapses(mut collapses)
+        // Cheapest first, a pass taking about the cheapest quarter (each locks its neighbours), and one
+        // more for each refused.
+        let goal = collapses.len() / 4
+        let places = Ring.of(result, m.remap)
+        let exact = Ring.of(result, own)
+        for v in 0..n { m.moved[v] = v.to_u32() }
+        let locked: Vec<bool> = Vec.filled(n, false)
+        let done: u64 = 0
+        for c in collapses {
+            if c.error > reach * reach { break }
+            if done > 0 && c.error > 1.5 * collapses[std.num.min(goal, collapses.len() - 1)].error { break }
+            let r0 = m.remap[c.from.to_u64()]
+            let r1 = m.remap[c.to.to_u64()]
+            if locked[r0.to_u64()] || locked[r1.to_u64()] { continue }
+            // Each side of a seam moves with the other.
+            let twin = (NO_VERTEX, NO_VERTEX)
+            let refused = m.flips(places, at, r0, r1) || m.strays(places, at, folded[r0.to_u64()], r0, r1, reach, mut fan)
+            if !refused && m.kind[c.from.to_u64()] == .Seam {
+                let s0 = m.wedge[c.from.to_u64()]
+                let s1 = if m.ahead[c.from.to_u64()] == c.to { m.behind[s0.to_u64()] } else { m.ahead[s0.to_u64()] }
+                if s0 == c.from || s1 == NO_VERTEX || m.remap[s1.to_u64()] != r1 { refused = true } else { twin = (s0, s1) }
+            }
+            if refused || m.unmapped(exact, vertices, c.from, c.to) || twin.0 != NO_VERTEX && m.unmapped(exact, vertices, twin.0, twin.1) {
+                goal += 1
+                continue
+            }
+            m.moved[c.from.to_u64()] = c.to
+            if twin.0 != NO_VERTEX { m.moved[twin.0.to_u64()] = twin.1 }
+            let moving = std.mem.take(mut folded[r0.to_u64()])
+            moving.push(r0)
+            folded[r1.to_u64()].append_move(move moving)
+            locked[r0.to_u64()] = true
+            locked[r1.to_u64()] = true
+            done += 1
+        }
+        if done == 0 { break }
+        for v in 0..n {
+            let to = m.moved[v]
+            if to.to_u64() != v && m.remap[v].to_u64() == v { quadrics[m.place(to)] = quadrics[m.place(to)].add(quadrics[v]) }
+        }
+        follow(mut m.ahead, m.moved)
+        follow(mut m.behind, m.moved)
+        let kept: u64 = 0
+        for t in 0..result.len() / 3 {
+            let a = m.moved[result[t * 3].to_u64()]
+            let b = m.moved[result[t * 3 + 1].to_u64()]
+            let c = m.moved[result[t * 3 + 2].to_u64()]
+            if m.place(a) == m.place(b) || m.place(a) == m.place(c) || m.place(b) == m.place(c) { continue }
+            result[kept] = a
+            result[kept + 1] = b
+            result[kept + 2] = c
+            kept += 3
+        }
+        result.truncate(kept)
+    }
+    result
+}
+
+/// The open edges `loops` after a pass moved their ends: one whose end moved onto its own vertex takes
+/// that end's.
+priv fn follow(mut loops: Vec<u32>, moved: [u32]) {
+    for v in 0..loops.len() {
+        let l = loops[v]
+        if l == NO_VERTEX { continue }
+        let r = moved[l.to_u64()]
+        loops[v] = if r.to_u64() == v { loops[l.to_u64()] } else { r }
+    }
+}
+
+/// Whether moving position `r0` onto `r1` turns over a triangle round `r0` that stays.
+priv fn FarMesh.flips(m: FarMesh, places: Ring, at: [ig.math.DVec3], r0: u32, r1: u32) -> bool {
+    let p0 = at[r0.to_u64()]
+    let p1 = at[r1.to_u64()]
+    for k in places.start(r0)..places.end(r0) {
+        let a = m.moved_place(places.next[k])
+        let b = m.moved_place(places.prev[k])
+        if a == r1 || b == r1 || a == b { continue }
+        let pa = at[a.to_u64()]
+        let edge = at[b.to_u64()].sub(pa)
+        let before = edge.cross(p0.sub(pa))
+        let after = edge.cross(p1.sub(pa))
+        if before.dot(after) <= 0.25 * before.length() * after.length() { return true }
+    }
+    false
+}
+
+/// Twice the area of a triangle in the map, by its way round.
+@inline
+priv fn map_area(a: ig.math.Vec2, b: ig.math.Vec2, c: ig.math.Vec2) -> f64 {
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    (b.x.to_f64() - ax) * (c.y.to_f64() - ay) - (b.y.to_f64() - ay) * (c.x.to_f64() - ax)
+}
+
+/// Whether moving vertex `from` onto `to` (one side of a collapse) spoils its texture: turns a triangle
+/// round it over in its map, or, `from` on the edge of its chart (a seam or a border), cuts across the
+/// chart's edge where it bends in, taking in what lies past it (another chart, or nothing).
+priv fn FarMesh.unmapped(m: FarMesh, exact: Ring, vertices: [Vertex], from: u32, to: u32) -> bool {
+    if vertices[from.to_u64()].material & TEXTURED == 0 { return false }
+    let u0 = vertices[from.to_u64()].uv
+    let u1 = vertices[to.to_u64()].uv
+    for k in exact.start(from)..exact.end(from) {
+        let a = m.moved[exact.next[k].to_u64()]
+        let b = m.moved[exact.prev[k].to_u64()]
+        if a == to || b == to || a == b { continue }
+        let ua = vertices[a.to_u64()].uv
+        let ub = vertices[b.to_u64()].uv
+        let before = map_area(u0, ua, ub)
+        if before != 0.0 && map_area(u1, ua, ub) * std.f64.copysign(1.0, before) <= 0.0 { return true }
+    }
+    if !m.kind[from.to_u64()].edged() { return false }
+    let p = m.behind[from.to_u64()]
+    let q = m.ahead[from.to_u64()]
+    let up = vertices[p.to_u64()].uv
+    let uq = vertices[q.to_u64()].uv
+    for k in exact.start(from)..exact.end(from) {
+        if exact.next[k] != q { continue }
+        // The chart lies to the left of its edge where its triangles turn counter-clockwise in the map,
+        // to the right where they turn clockwise.
+        let side = std.f64.copysign(1.0, map_area(u0, uq, vertices[exact.prev[k].to_u64()].uv))
+        let turn = (u0.x.to_f64() - up.x.to_f64()) * (uq.y.to_f64() - u0.y.to_f64())
+            - (u0.y.to_f64() - up.y.to_f64()) * (uq.x.to_f64() - u0.x.to_f64())
+        // Bending in, the new edge (from its other neighbour to `to`) passes this far outside it.
+        let other = if to == p { uq } else { up }
+        let base = std.f64.hypot(u1.x.to_f64() - other.x.to_f64(), u1.y.to_f64() - other.y.to_f64())
+        return turn * side < 0.0 && turn.abs() > UV_SLACK * base
+    }
+    true
+}
+
+/// Whether moving position `r0` onto `r1` leaves `r0`, or a position folded into it before (`folded`),
+/// farther than `reach` from the triangles round `r1` then (whose other corners go in `fan`).
+priv fn FarMesh.strays(
+    m: FarMesh, places: Ring, at: [ig.math.DVec3], folded: [u32], r0: u32, r1: u32, reach: f64, mut fan: Vec<(ig.math.DVec3, ig.math.DVec3)>,
+) -> bool {
+    let p1 = at[r1.to_u64()]
+    fan.clear()
+    for pass in 0..2 {
+        let around = if pass == 0 { r0 } else { r1 }
+        for k in places.start(around)..places.end(around) {
+            let a = m.moved_place(places.next[k])
+            let b = m.moved_place(places.prev[k])
+            if a == r0 || b == r0 || a == r1 || b == r1 || a == b { continue }
+            fan.push((at[a.to_u64()], at[b.to_u64()]))
+        }
+    }
+    if !near_fan(at[r0.to_u64()], p1, fan, reach) { return true }
+    for o in folded {
+        if !near_fan(at[o.to_u64()], p1, fan, reach) { return true }
+    }
+    false
+}
+
+@inline
+priv fn near_fan(q: ig.math.DVec3, tip: ig.math.DVec3, fan: [(ig.math.DVec3, ig.math.DVec3)], reach: f64) -> bool {
+    for (a, b) in fan {
+        if q.sub(ig.math.closest_on_triangle(q, tip, a, b).0).length() <= reach { return true }
+    }
+    false
+}
+
+/// The farthest a point of either surface (`full`'s and `far`'s triangles over positions `at`) lies from
+/// the other (metres), if under `most`: every vertex of the full mesh against the far one, and the far
+/// triangles' centres and longest edges' middles against the full one (its corners are the full mesh's
+/// own). None as soon as one lies `most` or farther.
+pub fn stray(at: [ig.math.DVec3], full: [u32], far: [u32], most: f32) -> Option<f32> {
+    let limit = most.to_f64()
+    let worst = 0.0f64
+    let on_far = TriangleGrid.of(at, far)
+    let seen: Vec<bool> = Vec.filled(at.len(), false)
+    for i in full {
+        if seen[i.to_u64()] { continue }
+        seen[i.to_u64()] = true
+        worst = worst.max(on_far.distance(at, far, at[i.to_u64()], limit))
+        if worst >= limit { return .None }
+    }
+    let on_full = TriangleGrid.of(at, full)
+    for t in 0..far.len() / 3 {
+        let corners = [at[far[t * 3].to_u64()], at[far[t * 3 + 1].to_u64()], at[far[t * 3 + 2].to_u64()]]
+        let middle = ig.math.DVec3.ZERO
+        let longest = -1.0f64
+        for k in 0u64..3 {
+            let p = corners[k]
+            let q = corners[(k + 1) % 3]
+            let length = p.sub(q).length()
+            if length < longest { continue }
+            longest = length
+            middle = p.add(q).scale(0.5)
+        }
+        let centre = corners[0].add(corners[1]).add(corners[2]).scale(1.0 / 3.0)
+        worst = worst.max(on_full.distance(at, full, centre, limit))
+        if worst >= limit { return .None }
+        worst = worst.max(on_full.distance(at, full, middle, limit))
+        if worst >= limit { return .None }
+    }
+    .Some(worst.to_f32())
+}
+
+/// Triangles binned in cubes about as wide as they are long, for the nearest of them to a point.
+priv struct TriangleGrid {
+    cell: f64
+    cubes: Map<Cube, ()>
+    /// Per cube, its triangles: `which` from `starts[c]` to `starts[c + 1]`.
+    starts: Vec<u32>
+    which: Vec<u32>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Cube { x: i32, y: i32, z: i32 }
+
+@inline
+priv fn cube_of(p: ig.math.DVec3, cell: f64) -> Cube {
+    Cube { x: (p.x / cell).floor().to_i32(), y: (p.y / cell).floor().to_i32(), z: (p.z / cell).floor().to_i32() }
+}
+
+priv fn TriangleGrid.of(at: [ig.math.DVec3], indices: [u32]) -> TriangleGrid {
+    let count = indices.len() / 3
+    let edges = 0.0f64
+    for t in 0..count { edges += at[indices[t * 3].to_u64()].sub(at[indices[t * 3 + 1].to_u64()]).length() }
+    let g = TriangleGrid {
+        cell: (1.5 * edges / std.num.max(count, 1).to_f64()).max(1e-4), cubes: Map.with_capacity(count), starts: [], which: [],
+    }
+    // Which cube each triangle is in, then the triangles by cube.
+    let filed: Vec<(u32, u32)> = []
+    for t in 0..count {
+        let a = at[indices[t * 3].to_u64()]
+        let b = at[indices[t * 3 + 1].to_u64()]
+        let c = at[indices[t * 3 + 2].to_u64()]
+        let lo = cube_of(ig.math.DVec3 { x: a.x.min(b.x).min(c.x), y: a.y.min(b.y).min(c.y), z: a.z.min(b.z).min(c.z) }, g.cell)
+        let hi = cube_of(ig.math.DVec3 { x: a.x.max(b.x).max(c.x), y: a.y.max(b.y).max(c.y), z: a.z.max(b.z).max(c.z) }, g.cell)
+        for x in lo.x..=hi.x {
+            for y in lo.y..=hi.y {
+                for z in lo.z..=hi.z {
+                    filed.push((g.cubes.ensure(Cube { x, y, z }, ()).to_u32(), t.to_u32()))
+                }
+            }
+        }
+    }
+    g.starts = Vec.filled(g.cubes.len() + 1, 0)
+    for (cube, _) in filed { g.starts[cube.to_u64() + 1] += 1 }
+    for c in 0..g.cubes.len() { g.starts[c + 1] += g.starts[c] }
+    let fill = g.starts.clone()
+    g.which = Vec.filled(filed.len(), 0)
+    for (cube, t) in filed {
+        g.which[fill[cube.to_u64()].to_u64()] = t
+        fill[cube.to_u64()] += 1
+    }
+    g
+}
+
+/// How far `x` is outside cube `k` of an axis.
+@inline
+priv fn cube_gap(x: f64, k: i32, cell: f64) -> f64 { (k.to_f64() * cell - x).max(x - (k + 1).to_f64() * cell).max(0.0) }
+
+/// From `p` to the nearest triangle, or `most` if none is nearer: the cubes round `p`'s, ring after ring,
+/// each only if it could hold one nearer than the nearest yet.
+priv fn TriangleGrid.distance(g: TriangleGrid, at: [ig.math.DVec3], indices: [u32], p: ig.math.DVec3, most: f64) -> f64 {
+    let home = cube_of(p, g.cell)
+    let best = most
+    let ring = 0i32
+    // Past ring `r`, every cube is at least `r` cubes from `p`.
+    while best > (ring - 1).to_f64().max(0.0) * g.cell {
+        for x in -ring..=ring {
+            let gx = cube_gap(p.x, home.x + x, g.cell)
+            for y in -ring..=ring {
+                let gy = cube_gap(p.y, home.y + y, g.cell)
+                // Inside the ring's walls, only its two ends.
+                let step = if x.abs() == ring || y.abs() == ring || ring == 0 { 1 } else { 2 * ring }
+                let z = -ring
+                while z <= ring {
+                    let cube = Cube { x: home.x + x, y: home.y + y, z: home.z + z }
+                    let gz = cube_gap(p.z, cube.z, g.cell)
+                    z += step
+                    if gx * gx + gy * gy + gz * gz >= best * best { continue }
+                    let .Some(c) = g.cubes.index_of_opt(cube) else { continue }
+                    for i in g.starts[c].to_u64()..g.starts[c + 1].to_u64() {
+                        let t = g.which[i].to_u64() * 3
+                        let near = ig.math.closest_on_triangle(p, at[indices[t].to_u64()], at[indices[t + 1].to_u64()], at[indices[t + 2].to_u64()]).0
+                        best = best.min(p.sub(near).length())
+                    }
+                }
+            }
+        }
+        ring += 1
+    }
+    best
+}

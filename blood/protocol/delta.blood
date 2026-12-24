@@ -1,0 +1,302 @@
+/// A snapshot as instructions that make it of another the client holds, and back. Nothing is lost, and nothing
+/// of the other survives unsaid: a removed entity is gone.
+///
+/// Canonical snapshots ([[Cut]]) are compared section by section (the header, the list of entities, each
+/// column's ids and its values), aligned before they are compared: an entity more must not send every later
+/// column again. In a column whose rows are others, each entity's value is compared with its own.
+///
+/// The instructions: the snapshot's length, then each its count of bytes shifted left by one, with the low bit
+/// set for a copy. A copy is followed by where it starts, from the end of the copy before, zigzagged; the
+/// others by their bytes. Numbers are varints of at most 32 bits.
+namespace ig.protocol
+
+/// The largest snapshot a state may hold.
+pub const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024
+/// The largest delta: a literal of one byte costs its instruction too.
+const MAX_DELTA_BYTES: u64 = MAX_SNAPSHOT_BYTES * 2 + 5
+
+/// Equal bytes in a row that are worth a copy. Fewer go with the literals around them, rather than an
+/// instruction for every byte of a number that stayed.
+const WORTH_A_COPY: u64 = 8
+
+/// The instructions of one delta as they are written, in storage kept for the next.
+priv struct Instructions {
+    out: Vec<u8> = []
+    /// The instruction not written yet, as the next may continue it: `pending` bytes from `from` on, of the baseline
+    /// (a copy) or of the new snapshot.
+    pending: u64 = 0
+    from: u64 = 0
+    copying: bool = false
+    /// Where the last copy ended.
+    source: u64 = 0
+    /// Whether to count where literal bytes belong: the column being compared (none: the header or the
+    /// entities), and once its values are, its rows.
+    weighs: bool = false
+    weights: Weights = Weights {}
+    column: Option<u64> = .None
+    rows: Option<ColumnSpan> = .None
+}
+
+/// Write the instructions that make `cut` of `previous`.
+priv fn write_delta(mut to: Instructions, previous: Cut, cut: Cut) {
+    to.out.clear()
+    to.pending = 0
+    to.source = 0
+    to.column = .None
+    to.rows = .None
+    let (old, new): ([u8], [u8]) = (previous.snapshot, cut.snapshot)
+    put_number(mut to.out, new.len())
+    if to.weighs { weigh_start(mut to.weights, cut) }
+    if previous.marks.len() == 0 || cut.marks.len() == 0 {
+        to.diff(old, new, (0, old.len()), (0, new.len()))
+    } else {
+        let (was, now) = (previous.marks[0], cut.marks[0])
+        to.diff(old, new, (0, HEADER), (0, HEADER))
+        if same_section(was, now) && was.end == now.end {
+            to.unread(new, HEADER, now.end - HEADER)
+        } else {
+            to.diff(old, new, (HEADER, was.end), (HEADER, now.end))
+        }
+        to.diff(old, new, (was.end, was.end + 4), (now.end, now.end + 4))
+        for i in 0..cut.marks.len() - 1 {
+            to.column = .Some(i)
+            to.rows = .None
+            to.section(previous, cut, i)
+        }
+    }
+    to.flush(new)
+}
+
+/// Column `i`.
+priv fn Instructions.section(mut to: Instructions, previous: Cut, cut: Cut, i: u64) {
+    let (old, new): ([u8], [u8]) = (previous.snapshot, cut.snapshot)
+    let there = span_of(cut.marks, i)
+    let b = column_at(new, there.0)
+    if i + 1 >= previous.marks.len() {
+        // The baseline has no such column.
+        if b is .Some(b) && b.end == there.1 {
+            to.literal(new, b.start, b.values - b.start)
+            to.rows = .Some(b)
+            to.literal(new, b.values, b.end - b.values)
+        } else {
+            to.literal(new, there.0, there.1 - there.0)
+        }
+        return
+    }
+    let here = span_of(previous.marks, i)
+    if same_section(previous.marks[i + 1], cut.marks[i + 1]) && here.1 - here.0 == there.1 - there.0 {
+        to.unread(new, here.0, here.1 - here.0)
+        return
+    }
+    let a = column_at(old, here.0)
+    if a is .Some(a) && b is .Some(b) && a.end == here.1 && b.end == there.1 {
+        // The ids apart from the values, which a row more or less shifts.
+        to.diff(old, new, (a.start, a.values), (b.start, b.values))
+        to.rows = .Some(b)
+        if a.size == b.size && a.count == b.count && old[a.ids..a.values] == new[b.ids..b.values] {
+            to.diff(old, new, (a.values, a.end), (b.values, b.end))
+        } else {
+            to.diff_rows(old, new, a, b)
+        }
+        return
+    }
+    to.diff(old, new, here, there)
+}
+
+/// Rows merged by entity, each run of rows both have compared as one.
+priv fn Instructions.diff_rows(mut to: Instructions, old: [u8], new: [u8], a: ColumnSpan, b: ColumnSpan) {
+    let (i, j): (u64, u64) = (0, 0)
+    while j < b.count {
+        let id = std.bytes.load_u64_le(new, b.ids + j * 8)
+        while i < a.count && std.bytes.load_u64_le(old, a.ids + i * 8) < id { i += 1 }
+        let both = std.bytes.common_prefix_len(old[a.ids + i * 8..a.values], new[b.ids + j * 8..b.values]) / 8
+        if both == 0 {
+            to.literal(new, b.values + j * b.size, b.size)
+            j += 1
+            continue
+        }
+        let (from, at) = (a.values + i * a.size, b.values + j * b.size)
+        to.diff(old, new, (from, from + both * a.size), (at, at + both * b.size))
+        i += both
+        j += both
+    }
+}
+
+/// The bytes `there` of `new`, from the bytes `here` of `old`.
+priv fn Instructions.diff(mut to: Instructions, old: [u8], new: [u8], here: (u64, u64), there: (u64, u64)) {
+    let (a, b) = (old[here.0..here.1], new[there.0..there.1])
+    let prefix = std.bytes.common_prefix_len(a, b)
+    to.copied(new, here.0, prefix)
+    if prefix == b.len() && prefix == a.len() { return }
+    // What both end with is copied too when an insertion made the section longer.
+    let suffix = common_suffix_len(a[prefix..], b[prefix..])
+    let end = b.len() - suffix
+    // Up to where both have a byte.
+    let both = std.num.min(end, a.len())
+    let at = prefix
+    while at < end {
+        let start = at
+        if at < both && a[at] == b[at] {
+            at = equal_until(a, b, at + 1, both)
+            let worth = WORTH_A_COPY + (if ig.math.fault("protocol.delta_eight_byte_run_literal") { 1 } else { 0 })
+            if at - start >= worth {
+                to.copied(new, here.0 + start, at - start)
+            } else {
+                to.literal(new, there.0 + start, at - start)
+            }
+        } else {
+            at = changed_until(a, b, at + 1, both, end)
+            to.literal(new, there.0 + start, at - start)
+        }
+    }
+    to.copied(new, here.0 + a.len() - suffix, suffix)
+}
+
+/// The first place from `from` on, below `end`, where `a` and `b` differ, or `end`.
+@inline
+priv fn equal_until(a: [u8], b: [u8], from: u64, end: u64) -> u64 {
+    let at = from
+    while at + 8 <= end {
+        let x = std.bytes.load_u64_le(a, at) ^ std.bytes.load_u64_le(b, at)
+        if x != 0 { return at + x.trailing_zeros() / 8 }
+        at += 8
+        // A long run: many bytes at a time.
+        if at - from == 64 { return at + std.bytes.common_prefix_len(a[at..end], b[at..end]) }
+    }
+    while at < end && a[at] == b[at] { at += 1 }
+    at
+}
+
+/// After a byte that changed at `from - 1`: past the last one that did before [[WORTH_A_COPY]] equal ones, or
+/// before `end`. Past `both` there is nothing to be equal to.
+@inline
+priv fn changed_until(a: [u8], b: [u8], from: u64, both: u64, end: u64) -> u64 {
+    let changed = from
+    while changed + 8 <= both {
+        let x = std.bytes.load_u64_le(a, changed) ^ std.bytes.load_u64_le(b, changed)
+        if x == 0 { return changed }
+        changed += 8 - x.leading_zeros() / 8
+    }
+    let at = changed
+    while at < end && at - changed < 8 {
+        if at >= both || a[at] != b[at] { changed = at + 1 }
+        at += 1
+    }
+    changed
+}
+
+/// How many bytes both end with.
+priv fn common_suffix_len(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let same: u64 = 0
+    while n - same >= 32 {
+        let x = std.simd.u8x32.load(a, a.len() - same - 32)
+        let differ = (x != std.simd.u8x32.load(b, b.len() - same - 32)).bitmask()
+        if differ != 0 { return same + differ.leading_zeros().to_u64() }
+        same += 32
+    }
+    while same < n && a[a.len() - same - 1] == b[b.len() - same - 1] { same += 1 }
+    same
+}
+
+/// A copy of a section its marks tell unchanged: none of it was read.
+priv fn Instructions.unread(mut to: Instructions, new: [u8], from: u64, len: u64) {
+    if to.weighs { to.weights.unread += len }
+    to.copied(new, from, len)
+}
+
+@inline
+priv fn Instructions.copied(mut to: Instructions, new: [u8], from: u64, len: u64) { to.add(new, true, from, len) }
+
+@inline
+priv fn Instructions.literal(mut to: Instructions, new: [u8], from: u64, len: u64) {
+    if to.weighs { to.weigh(new, from, len) }
+    to.add(new, false, from, len)
+}
+
+priv fn Instructions.weigh(mut to: Instructions, new: [u8], from: u64, len: u64) {
+    if to.column is .Some(i) { to.weights.columns[i].literal += len } else { to.weights.other += len }
+    if to.weights.by_entity && to.rows is .Some(rows) { weigh_rows(mut to.weights, new, rows, from, len) }
+}
+
+@inline
+priv fn Instructions.add(mut to: Instructions, new: [u8], copying: bool, from: u64, len: u64) {
+    if len == 0 { return }
+    if to.pending > 0 && to.copying == copying && to.from + to.pending == from {
+        to.pending += len
+        return
+    }
+    to.flush(new)
+    to.pending = len
+    to.from = from
+    to.copying = copying
+}
+
+priv fn Instructions.flush(mut to: Instructions, new: [u8]) {
+    let (from, len) = (to.from, to.pending)
+    to.pending = 0
+    if len == 0 { return }
+    if to.copying {
+        put_number(mut to.out, len * 2 + 1)
+        put_number(mut to.out, if from >= to.source { (from - to.source) * 2 } else { (to.source - from) * 2 - 1 })
+        to.source = from + len
+    } else {
+        put_number(mut to.out, len * 2)
+        to.out.push_bytes(new[from..from + len])
+    }
+}
+
+/// Append to `out` the snapshot `delta` makes of `previous`.
+priv fn apply_delta(previous: [u8], delta: [u8], mut out: Vec<u8>) fails { DecodeError } {
+    let at: u64 = 0
+    let len = take_number(delta, mut at)?
+    if len > MAX_SNAPSHOT_BYTES { fail DecodeError { why: "snapshot too large" } }
+    out.reserve(len)
+    let (left, source) = (len, 0u64)
+    while at < delta.len() {
+        let op = take_number(delta, mut at)?
+        let count = op >> 1
+        if count == 0 || count > left { fail DecodeError { why: "invalid delta length" } }
+        left -= count
+        if op & 1 == 0 {
+            if count > delta.len() - at { fail DecodeError { why: "truncated delta literal" } }
+            out.push_bytes(delta[at..at + count])
+            at += count
+            continue
+        }
+        let skip = take_number(delta, mut at)?
+        let back = if skip & 1 == 1 { (skip + 1) / 2 } else { 0 }
+        if back > source { fail DecodeError { why: "negative delta reference" } }
+        let from = source - back + (if back == 0 { skip / 2 } else { 0 })
+        if from > previous.len() || count > previous.len() - from {
+            fail DecodeError { why: "invalid delta reference" }
+        }
+        out.push_bytes(previous[from..from + count])
+        source = from + count
+    }
+    if left != 0 { fail DecodeError { why: "incomplete delta" } }
+}
+
+@inline
+priv fn put_number(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left > 128 || left == 128 && !ig.math.fault("protocol.varint_128_one_byte") {
+        out.push((left & 127 | 128).to_u8())
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+@inline
+priv fn take_number(bytes: [u8], mut at: u64) -> u64 fails { DecodeError } {
+    let (n, shift): (u64, u64) = (0, 0)
+    loop {
+        if at >= bytes.len() { fail DecodeError { why: "truncated delta" } }
+        let byte = bytes[at].to_u64()
+        at += 1
+        if shift == 28 && byte > 15 { fail DecodeError { why: "delta integer overflow" } }
+        n |= (byte & 127) << shift
+        if byte < 128 { return n }
+        shift += 7
+    }
+}

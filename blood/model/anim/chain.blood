@@ -1,0 +1,254 @@
+/// Procedural nodes over chains of joints, for any rig: chain IK ([[fabrik]], [[ccd]]; two-bone
+/// limbs have [[two_bone]]), weighted look-at down a chain ([[look]]), spring-damped
+/// secondary motion ([[Springs]]: tails, ears, a jaw swinging with how the body moves), and a
+/// chain laid along a path at its true lengths ([[lay_along]]), each bone turned along its segment
+/// with its up carried down the chain by parallel transport ([[facings]]). Plain `f32`; nothing
+/// allocates beyond the caller's buffers.
+namespace ig.model.anim
+
+/// The end of `joints`, how far from `target`.
+@inline priv fn end_gap(joints: [ig.math.Vec3], target: ig.math.Vec3) -> f32 { joints[joints.len() - 1].sub(target).length() }
+
+/// FABRIK (Aristidou & Lasenby, 2011): `joints` (root first) moved so the last reaches `target`,
+/// every segment kept its length (`lengths[i]` from joint `i` to `i + 1`), the root kept where it
+/// is; `iterations` back-and-forth passes at most, stopping within `tolerance`. A target out of
+/// reach is reached towards along a straight chain. How far from the target the end is left.
+pub fn fabrik(mut joints: [ig.math.Vec3], lengths: [f32], target: ig.math.Vec3, iterations: u64, tolerance: f32) -> f32 {
+    let n = joints.len()
+    if n < 2 { return 0.0 }
+    let root = joints[0]
+    let total: f32 = 0.0
+    for i in 0..n - 1 { total += lengths[i] }
+    if target.sub(root).length() >= total {
+        let dir = target.sub(root).normalize_or(ig.math.Vec3.UP)
+        for i in 1..n { joints[i] = joints[i - 1].add(dir.scale(lengths[i - 1])) }
+        return end_gap(joints, target)
+    }
+    for _ in 0..iterations {
+        if end_gap(joints, target) <= tolerance { break }
+        joints[n - 1] = target
+        let i = n - 1
+        while i > 0 {
+            i -= 1
+            let dir = joints[i].sub(joints[i + 1]).normalize_or(ig.math.Vec3.UP)
+            joints[i] = joints[i + 1].add(dir.scale(lengths[i]))
+        }
+        joints[0] = root
+        for i in 1..n {
+            let dir = joints[i].sub(joints[i - 1]).normalize_or(ig.math.Vec3.UP)
+            joints[i] = joints[i - 1].add(dir.scale(lengths[i - 1]))
+        }
+    }
+    end_gap(joints, target)
+}
+
+/// Cyclic coordinate descent: `joints` (root first) turned joint by joint, end inwards, each by at
+/// most `limit` radians a pass, so the last reaches `target`; `iterations` passes at most. Each
+/// joint's turn (model space, to pre-multiply onto the bone it moves) is added into `turns`
+/// (`turns[i]`: the bone from joint `i`). How far from the target the end is left.
+pub fn ccd(
+    mut joints: [ig.math.Vec3], mut turns: [ig.model.Quat], target: ig.math.Vec3, iterations: u64, limit: f32, tolerance: f32,
+) -> f32 {
+    let n = joints.len()
+    if n < 2 { return 0.0 }
+    for _ in 0..iterations {
+        if end_gap(joints, target) <= tolerance { break }
+        let i = n - 1
+        while i > 0 {
+            i -= 1
+            let pivot = joints[i]
+            let to_end = joints[n - 1].sub(pivot)
+            let to_target = target.sub(pivot)
+            if to_end.length() < 1e-6 || to_target.length() < 1e-6 { continue }
+            let turn = ig.model.Quat.from_rotation_arc(to_end.normalize_or_zero(), to_target.normalize_or_zero())
+            let angle = turn.angle()
+            if angle > limit { turn = turn.scale(limit / angle) }
+            for j in i + 1..n { joints[j] = pivot.add(turn.rotate(joints[j].sub(pivot))) }
+            for t in i..turns.len() { turns[t] = turn.mul(turns[t]).normalize() }
+        }
+    }
+    end_gap(joints, target)
+}
+
+/// A weighted look-at down a chain: `turns` (model-space rotations, root first) turned so the
+/// chain's end faces `toward` from its `forward` (the end's facing at rest, in its own frame),
+/// each bone taking `weights[i]` of what is left to turn (a neck a little, the head the rest),
+/// turns at most `limit` radians in all and `amount` of the way there (0: not at all). The bones
+/// after each turned bone turn with it.
+pub fn look(
+    mut turns: [ig.model.Quat], weights: [f32], forward: ig.math.Vec3, toward: ig.math.Vec3, limit: f32, amount: f32,
+) {
+    let n = turns.len()
+    if n == 0 || toward.length() < 1e-6 { return }
+    let facing = turns[n - 1].rotate(forward).normalize_or(ig.math.Vec3.Z)
+    let whole = ig.model.Quat.from_rotation_arc(facing, toward.normalize_or_zero())
+    let angle = whole.angle()
+    let most = limit.min(angle * amount.clamp(0.0, 1.0))
+    if angle > most { whole = whole.scale(most / angle.max(1e-6)) }
+    let total: f32 = 0.0
+    for w in weights { total += w }
+    total = total.max(1e-6)
+    let done = ig.model.Quat.IDENTITY
+    let share: f32 = 0.0
+    for i in 0..std.num.min(weights.len(), n) {
+        share += weights[i] / total
+        let want = whole.scale(share.min(1.0))
+        let step = want.mul(done.conjugate())
+        for t in i..n { turns[t] = step.mul(turns[t]).normalize() }
+        done = want
+    }
+}
+
+/// Spring-damped secondary motion over a chain: each bone's own angular lag (a scaled axis,
+/// model space) driven by how its root moves and turns, pulling it back with a damped spring;
+/// each bone further down the chain lagging more. Kicked by impulses too (a blow on a tail).
+@derive(Eq, Show)
+pub struct Springs {
+    /// Each bone's lag (radians about an axis) and how fast it changes.
+    pub angle: Vec<ig.math.Vec3>
+    pub rate: Vec<ig.math.Vec3>
+}
+
+/// A chain of `bones`, hanging still.
+pub fn Springs.new(bones: u64) -> Springs {
+    Springs { angle: Vec.filled(bones, ig.math.Vec3.ZERO), rate: Vec.filled(bones, ig.math.Vec3.ZERO) }
+}
+
+/// How a chain's springs swing.
+@derive(Copy, Eq, Show)
+pub struct SpringSpec {
+    /// Oscillations a second, and the damping ratio (1: back without overshooting).
+    pub frequency: f32
+    pub damping: f32
+    /// How much each bone further down lags more than the one before (1: as much).
+    pub falloff: f32
+    /// The most any bone lags, radians.
+    pub limit: f32
+    /// Which way the chain runs at rest (model space, unit): a hanging one's down, a tail's back.
+    pub along: ig.math.Vec3
+    /// How long it is (m): an acceleration across a longer chain swings it less.
+    pub length: f32
+}
+
+/// On by `dt`, the root accelerating `accel` (model space, m/s²: the springs lag the other way)
+/// and its turning changing by `turn_accel` (rad/s²).
+pub fn Springs.update(mut s: Springs, dt: f32, accel: ig.math.Vec3, turn_accel: ig.math.Vec3, spec: SpringSpec) {
+    let dt = dt.clamp(0.0, 0.1)
+    let steps = (dt / (1.0 / 240.0)).ceil().max(1.0)
+    let h = dt / steps
+    let w = std.f32.TAU * spec.frequency
+    // A rod pivoting at its root, the root accelerating `a`, feels `-a` along it: it turns about
+    // `a × along` by `|a| / length` rad/s² (an acceleration along it leaves it be); the root
+    // turning faster leaves it behind as fast.
+    let drive = accel.cross(spec.along).scale(1.0 / spec.length.max(0.05)).sub(turn_accel)
+    for _ in 0..steps.to_u64() {
+        let gain: f32 = 1.0
+        for i in 0..s.angle.len() {
+            let pull = s.angle[i].scale(w * w)
+            let drag = s.rate[i].scale(2.0 * spec.damping * w)
+            let rate = s.rate[i].add(drive.scale(gain).sub(pull).sub(drag).scale(h))
+            let angle = s.angle[i].add(rate.scale(h))
+            let len = angle.length()
+            s.rate[i] = rate
+            s.angle[i] = if len > spec.limit { angle.scale(spec.limit / len) } else { angle }
+            gain *= spec.falloff
+        }
+    }
+}
+
+/// Kicks bone `i` and those after it into turning at `rate` (scaled axis, rad/s).
+pub fn Springs.kick(mut s: Springs, i: u64, rate: ig.math.Vec3) {
+    for k in i..s.rate.len() { s.rate[k] = s.rate[k].add(rate) }
+}
+
+/// `weight` of each bone's lag added onto `turns` (model space, root first); bones after a
+/// lagging one turn with it.
+pub fn Springs.apply(s: Springs, mut turns: [ig.model.Quat], weight: f32) {
+    let carried = ig.model.Quat.IDENTITY
+    for i in 0..std.num.min(turns.len(), s.angle.len()) {
+        carried = ig.model.Quat.from_scaled_axis(s.angle[i].scale(weight)).mul(carried)
+        turns[i] = carried.mul(turns[i]).normalize()
+    }
+}
+
+/// `weight` of each bone's lag added onto `turns`, each relative to the bone before (a chain
+/// bending from a bone: the bones after a lagging one turn with it of themselves).
+pub fn Springs.apply_relative(s: Springs, mut turns: [ig.model.Quat], weight: f32) {
+    for i in 0..std.num.min(turns.len(), s.angle.len()) {
+        turns[i] = ig.model.Quat.from_scaled_axis(s.angle[i].scale(weight)).mul(turns[i]).normalize()
+    }
+}
+
+/// Back in line at once.
+pub fn Springs.rest(mut s: Springs) {
+    for i in 0..s.angle.len() {
+        s.angle[i] = ig.math.Vec3.ZERO
+        s.rate[i] = ig.math.Vec3.ZERO
+    }
+}
+
+pub fn Springs.is_settled(s: Springs) -> bool {
+    s.angle.all({ v => v.length() < 1e-3 }) && s.rate.all({ v => v.length() < 1e-3 })
+}
+
+/// `points` (a path, first to last) laid as a chain of `lengths` from its first: each joint the
+/// segment's length on along the path's way from the joint before, into `out`.
+pub fn lay_along(points: [ig.math.Vec3], lengths: [f32], mut out: Vec<ig.math.Vec3>) {
+    out.clear()
+    if points.len() == 0 { return }
+    out.push(points[0])
+    for i in 1..std.num.min(points.len(), lengths.len() + 1) {
+        let prev = out[i - 1]
+        let before = if i >= 2 { out[i - 2] } else { prev.add(ig.math.Vec3.Z) }
+        let dir = points[i].sub(prev).normalize_or(prev.sub(before).normalize_or(ig.math.Vec3.Z.neg()))
+        out.push(prev.add(dir.scale(lengths[i - 1])))
+    }
+}
+
+/// How a chain's segment lies: its way (to the next joint) and its up.
+@derive(Copy, Eq, Show)
+pub struct Facing { pub way: ig.math.Vec3, pub up: ig.math.Vec3 }
+
+/// `up`'s part across `way`.
+priv fn across(up: ig.math.Vec3, way: ig.math.Vec3) -> ig.math.Vec3 {
+    up.sub(way.scale(up.dot(way))).normalize_or(ig.math.Vec3.ZERO)
+}
+
+/// For a chain of `joints`, each segment's frame, the up carried down from the first segment (where it
+/// is `up`) by parallel transport, eased by `pull` each segment back towards `up` (so a chain standing
+/// upright never flips), into `out`.
+pub fn facings(joints: [ig.math.Vec3], up: ig.math.Vec3, pull: f32, mut out: Vec<Facing>) {
+    out.clear()
+    let carried = ig.math.Vec3.ZERO
+    for i in 1..joints.len() {
+        let way = joints[i].sub(joints[i - 1]).normalize_or(ig.math.Vec3.Z.neg())
+        let wanted = across(up, way)
+        if !(wanted.length() > 0.5) { wanted = across(ig.math.Vec3.Z, way).normalize_or(ig.math.Vec3.X) }
+        let from = if i == 1 { wanted } else { across(carried, way).normalize_or(wanted) }
+        carried = from.lerp(wanted, pull).normalize_or(wanted)
+        out.push(Facing { way, up: carried })
+    }
+}
+
+/// The rotation whose +Z is `forward` and whose +Y is as near `up` as it can be.
+pub fn facing(forward: ig.math.Vec3, up: ig.math.Vec3) -> ig.model.Quat {
+    let z = forward.normalize_or(ig.math.Vec3.Z)
+    let x = up.cross(z).normalize_or(ig.math.Vec3.X)
+    let y = z.cross(x)
+    // Columns x, y, z.
+    let trace = x.x + y.y + z.z
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        ig.model.Quat { w: 0.25 * s, x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s }
+    } else if x.x > y.y && x.x > z.z {
+        let s = (1.0 + x.x - y.y - z.z).sqrt() * 2.0
+        ig.model.Quat { w: (y.z - z.y) / s, x: 0.25 * s, y: (y.x + x.y) / s, z: (z.x + x.z) / s }
+    } else if y.y > z.z {
+        let s = (1.0 + y.y - x.x - z.z).sqrt() * 2.0
+        ig.model.Quat { w: (z.x - x.z) / s, x: (y.x + x.y) / s, y: 0.25 * s, z: (z.y + y.z) / s }
+    } else {
+        let s = (1.0 + z.z - x.x - y.y).sqrt() * 2.0
+        ig.model.Quat { w: (x.y - y.x) / s, x: (z.x + x.z) / s, y: (z.y + y.z) / s, z: 0.25 * s }
+    }
+    q.normalize()
+}

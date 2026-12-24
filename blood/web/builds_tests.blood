@@ -1,0 +1,210 @@
+namespace ig.web
+
+priv fn dresses() -> Config {
+    Config { name: "chunks", tap: "dress", work: "dress", bounds: Bounds { most: 2, gb_each: 1.0 }, idle_ms: 1000.0 }
+}
+
+priv fn dress(order: [u8]) -> Recipe { Recipe { kind: "dress", order: order.to_vec(), patience: 15.0 } }
+
+/// Builds on the page: the order twice, then what it starts from.
+priv fn doubled(order: [u8], start: [u8]) -> Result<Vec<u8>, str> {
+    let out = order.to_vec()
+    out.push_bytes(order)
+    out.push_bytes(start)
+    .Ok(out)
+}
+
+priv fn taken(mut b: Builds, key: str, mut records: Records) -> Option<Result<Vec<u8>, str>> needs { Browser } {
+    b.take(key, mut records) { order, start => doubled(order, start) }
+}
+
+/// Every worker hired is ready.
+priv fn all_ready(mut page: FakeState) { for id in page.hired { page.saying.push((id, .Ready)) } }
+
+/// Every job posted is done, its answer its input and what it started from.
+priv fn all_done(mut page: FakeState) {
+    for one in std.mem.take(mut page.posted) {
+        let answer = one.1.input.clone()
+        answer.push_bytes(one.1.start)
+        page.saying.push((one.0, .Done { parts: [answer], ms: 4.0 }))
+    }
+}
+
+test "a build is looked for, built on a worker, kept, and had again on the next visit" {
+    let page = fake_browser()
+    page.with_mutex { mut b => b.code = .Some("client.0123.wasm") }
+    provide { Browser.Fake(page.share()) } {
+        let (b, records) = (Builds.new(dresses()), Records {})
+        b.know([("main", 1)])
+        assert b.in_flight() == 2
+        b.ask("a", dress([1, 2]), 1.0, mut records.loads)
+        assert b.is_asked("a")
+        b.settle(mut records.loads)
+        page.with_mutex { mut fake =>
+            assert fake.hired.len() == 1
+            all_ready(mut fake)
+        }
+        b.settle(mut records.loads)
+        assert taken(mut b, "a", mut records) is .None
+        page.with_mutex { mut fake => all_done(mut fake) }
+        b.settle(mut records.loads)
+        assert taken(mut b, "a", mut records) == .Some(.Ok([1, 2]))
+        assert !b.is_asked("a")
+        b.settle(mut records.loads)
+
+        // The same client on another visit: had from the store, no worker asked.
+        let next = Builds.new(dresses())
+        next.know([("main", 1)])
+        next.ask("a", dress([1, 2]), 1.0, mut records.loads)
+        next.settle(mut records.loads)
+        assert taken(mut next, "a", mut records) == .Some(.Ok([1, 2]))
+        page.with_mutex { mut fake => assert fake.hired.len() == 1 }
+
+        // Another build of the client asks anew, and what it starts from goes to a worker that does not hold it.
+        let other = Builds.new(dresses())
+        other.know([("main", 2)])
+        let after = Recipe { after: .Some(After { affinity: 7, order: [9] }), ..dress([1, 2]) }
+        other.ask("map", dress([9]), 0.0, mut records.loads)
+        other.ask("a", after, 1.0, mut records.loads)
+        for _ in 0..2 {
+            other.settle(mut records.loads)
+            page.with_mutex { mut fake =>
+                all_ready(mut fake)
+                all_done(mut fake)
+            }
+        }
+        other.settle(mut records.loads)
+        page.with_mutex { mut fake =>
+            assert fake.posted.len() == 1 && fake.posted[0].1.input == [1, 2] && fake.posted[0].1.start == [9]
+            all_done(mut fake)
+        }
+        other.settle(mut records.loads)
+        assert taken(mut other, "map", mut records) == .Some(.Ok([9]))
+        assert taken(mut other, "a", mut records) == .Some(.Ok([1, 2, 9]))
+        page.with_mutex { mut fake => assert fake.said.len() == 0 }
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+priv fn light(order: [u8]) -> Recipe { Recipe { group: .Some([5]), ..dress(order) } }
+
+test "what the server built is fetched, and what no worker can build is built on the page" {
+    let page = fake_browser()
+    let known = identity("client.wasm", [("main", 1)])
+    let group: Vec<u8> = [5]
+    let folder = "built/${build_name(known)}"
+    page.with_mutex { mut b =>
+        b.code = .Some("client.wasm")
+        b.no_workers = .Some("blocked")
+        b.serve("$folder/${listing_key(known, group)}.keys", std.bytes.of_str("${content_key(known, [1])}\n"))
+        b.serve("$folder/${content_key(known, [1])}", [42])
+    }
+    provide { Browser.Fake(page.share()) } {
+        let (b, records) = (Builds.new(dresses()), Records {})
+        b.know([("main", 1)])
+        records.loads.begin("test", 0.0)
+        b.ask("served", light([1]), 1.0, mut records.loads)
+        b.ask("built", light([2]), 1.0, mut records.loads)
+        assert b.on_server(light([1])) is .None
+        b.settle(mut records.loads)
+        assert b.on_server(light([1])) == .Some(true) && b.on_server(light([2])) == .Some(false)
+        assert taken(mut b, "served", mut records) == .Some(.Ok([42]))
+        // No worker can be had, it turns out.
+        b.settle(mut records.loads)
+        assert taken(mut b, "built", mut records) == .Some(.Ok([2, 2]))
+        assert records.loads.end(1.0) is .Some(load) && part_of(load, ["builds", "dress"]) == "{\"page\":[1,0.0],\"server\":1}"
+        page.with_mutex { mut fake => assert fake.said == ["integra: no chunks workers, the page does their work (blocked)"] }
+        b.settle(mut records.loads)
+        page.with_mutex { mut fake => assert fake.answers.len() == 2 }
+        b.ask("gone", light([3]), 1.0, mut records.loads)
+        b.forget("go")
+        assert !b.is_asked("gone")
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "what the server lists and cannot hand over is said, and a list that is no text is asked for again" {
+    let page = fake_browser()
+    let known = identity("client.wasm", [("main", 1)])
+    let group: Vec<u8> = [5]
+    let folder = "built/${build_name(known)}"
+    let list = "$folder/${listing_key(known, group)}.keys"
+    let (first, second, third) = (content_key(known, [1]), content_key(known, [2]), content_key(known, [3]))
+    page.with_mutex { mut b =>
+        b.code = .Some("client.wasm")
+        b.serve(list, [255])
+    }
+    provide { Browser.Fake(page.share()) } {
+        let (b, records) = (Builds.new(dresses()), Records {})
+        b.know([("main", 1)])
+        b.ask("a", light([1]), 1.0, mut records.loads)
+        b.settle(mut records.loads)
+        assert b.on_server(light([1])) == .Some(false)
+        page.with_mutex { mut fake =>
+            assert fake.said.len() == 0
+            fake.now_ms = UNLISTED_MS
+            fake.serve(list, std.bytes.of_str("$first\r\n$second\r\n\r\n$third"))
+            let _ = fake.served.put("$folder/$third", Came { status: NOT_THERE, bytes: [], why: "" })
+        }
+        b.ask("b", light([2]), 1.0, mut records.loads)
+        b.ask("c", light([3]), 1.0, mut records.loads)
+        b.settle(mut records.loads)
+        assert b.on_server(light([1])) == .Some(true)
+        let gone = "integra: a build listed on the server could not be had"
+        page.with_mutex { mut fake =>
+            fake.said.sort()
+            let whys = ["$gone ($folder/$second: the server is out of reach)", "$gone ($folder/$third: HTTP 404)"]
+            whys.sort()
+            assert fake.said == whys
+        }
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "what the server answers is kept, unless its recipe says it is not" {
+    let page = fake_browser()
+    let known = identity("client.wasm", [("main", 1)])
+    let group: Vec<u8> = [5]
+    let (folder, passing, lasting) = ("built/${build_name(known)}", content_key(known, [1]), content_key(known, [2]))
+    page.with_mutex { mut b =>
+        b.code = .Some("client.wasm")
+        b.serve("$folder/${listing_key(known, group)}.keys", std.bytes.of_str("$passing\n$lasting"))
+        b.serve("$folder/$passing", [42])
+        b.serve("$folder/$lasting", [43])
+    }
+    provide { Browser.Fake(page.share()) } {
+        let (b, records) = (Builds.new(dresses()), Records {})
+        b.know([("main", 1)])
+        b.ask("a", Recipe { is_kept: false, ..light([1]) }, 1.0, mut records.loads)
+        b.ask("b", light([2]), 1.0, mut records.loads)
+        b.settle(mut records.loads)
+        assert taken(mut b, "a", mut records) == .Some(.Ok([42]))
+        assert taken(mut b, "b", mut records) == .Some(.Ok([43]))
+        b.settle(mut records.loads)
+        page.with_mutex { mut fake => assert fake.answers.keys() == [lasting] }
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "a headless client builds what it takes, where the browser had it" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records) = (Builds.here(dresses()), Records {})
+        b.know([("main", 1)])
+        b.ask("a", dress([1]), 1.0, mut records.loads)
+        assert b.in_flight() == 1
+        // Recorded in a browser: not there yet at the first look, then had.
+        records.journal.replay(.None)
+        records.journal.enter(told("{\"tap\":{\"dress\":[[0,false],[1,true]]}}"))
+        assert taken(mut b, "a", mut records) is .None
+        assert taken(mut b, "nothing", mut records) is .None
+        assert taken(mut b, "a", mut records) == .Some(.Ok([1, 1]))
+        let _ = records.journal.leave()
+        assert taken(mut b, "a", mut records) is .None
+        b.serve([([3u8], [4u8])])
+        assert b.on_server(dress([3])) == .Some(true)
+        b.ask("b", dress([3]), 1.0, mut records.loads)
+        assert taken(mut b, "b", mut records) == .Some(.Ok([4]))
+    }
+    std.sync.Shared.release_mutex(move page)
+}

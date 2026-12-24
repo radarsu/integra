@@ -1,0 +1,234 @@
+/// Fields of ground cover: thousands of blades each, culled whole, and only as many of a field's blades drawn as
+/// its nearest roots could keep.
+///
+/// Blades thin out with distance in a fixed random order (the order they are stored in), those left growing a little
+/// wider to keep the cover, and each shrinks smoothly to nothing as its turn comes (blades.wgsl), so nothing pops.
+/// Near fields are drawn with more segments a blade than far ones. Blades cast no shadows.
+namespace ig.render
+
+/// A blade as the GPU reads it: facing, length, width and bend as fractions of their ranges; the colours as square
+/// roots of linear RGB in bytes, with the base's occlusion and the blade's rank in the thinning order.
+@derive(Copy, ig.gpu.Packed)
+priv struct GpuBlade { position: ig.math.Vec3, shape: [u16; 4], base: [u8; 4], tip: [u8; 4] }
+
+/// Segments a blade has near the camera, and farther away (blades.wgsl reads which from the first vertex: from
+/// `FAR_BLADE_FIRST` up are far blades).
+priv const NEAR_BLADE_SEGMENTS: u32 = 5
+priv const FAR_BLADE_SEGMENTS: u32 = 3
+priv const FAR_BLADE_FIRST: u32 = 16
+/// Beyond this distance to the nearest of a field, metres, its blades are far ones.
+priv const NEAR_BLADES: f32 = 14.0
+/// The share of the thinning order over which one blade shrinks away (blades.wgsl has the same).
+priv const BLADE_RANK_WINDOW: f32 = 0.12
+
+/// The share of blades still standing at `distance` (blades.wgsl: `kept`): all within `fade.x`, then fewer as one
+/// over distance to the power 1.6, so about as many cover each part of the screen, the last gone by `fade.y`.
+pub fn blades_kept(distance: f32, fade: ig.math.Vec2) -> f32 {
+    let near = fade.x.max(0.01)
+    let end = fade.y.max(near + 0.01)
+    let mid = (near + end) * 0.5
+    let x = ((distance - mid) / (end - mid)).clamp(0.0, 1.0)
+    let gone = x * x * (3.0 - 2.0 * x)
+    (near / distance.max(near)).pow(1.6) * (1.0 - gone)
+}
+
+@inline
+priv fn unorm8(x: f32) -> u8 { (x.clamp(0.0, 1.0) * 255.0).round().to_u8() }
+
+@inline
+priv fn unorm16(x: f32) -> u16 { (x.clamp(0.0, 1.0) * 65535.0).round().to_u16() }
+
+/// (The square root keeps dark greens from banding.)
+priv fn blade_color(c: ig.math.Vec3, a: f32) -> [u8; 4] {
+    [unorm8(c.x.max(0.0).sqrt()), unorm8(c.y.max(0.0).sqrt()), unorm8(c.z.max(0.0).sqrt()), unorm8(a)]
+}
+
+/// A random-looking order of `n` items, fixed for `n`: the order blades thin out in.
+pub fn thinning_order(n: u64) -> Vec<u32> {
+    let keyed: Vec<u64> = Vec.with_capacity(n)
+    for i: u32 in 0..n.to_u32() {
+        let h = i.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b
+        h ^= h >> 16
+        h = h.wrapping_mul(0x7feb_352d)
+        h ^= h >> 15
+        h = h.wrapping_mul(0x846c_a68b)
+        h ^= h >> 16
+        keyed.push(h.to_u64() << 32 | i.to_u64())
+    }
+    keyed.sort_unstable()
+    [(key & 0xffff_ffff).to_u32() for key in keyed]
+}
+
+/// `blades` in thinning order as the GPU reads them.
+pub fn pack_blades(blades: [Blade]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(blades.len() * ig.gpu.Packed.size<GpuBlade>(), 0u8)
+    let n = std.num.max(blades.len(), 1).to_f32()
+    let at: u64 = 0
+    let rank: u64 = 0
+    for i in thinning_order(blades.len()) {
+        let b = blades[i.to_u64()]
+        let packed = GpuBlade {
+            position: b.position
+            shape: [
+                unorm16((b.facing / std.f32.TAU).rem_euclid(1.0)), unorm16(b.height / MAX_BLADE_HEIGHT)
+                unorm16(b.width / MAX_BLADE_WIDTH), unorm16(b.bend)
+            ]
+            base: blade_color(b.base, b.occlusion)
+            // (Bytes are enough for the rank: neighbours in it shrink together.)
+            tip: blade_color(b.tip, rank.to_f32() / n)
+        }
+        at = ig.gpu.Packed.put(packed, mut bytes, at)
+        rank += 1
+    }
+    bytes
+}
+
+/// One field: its blades in thinning order, a sphere round all of them, and the box of their roots, without the space
+/// they take up above them.
+priv struct BladeField {
+    live: bool = false
+    buffer: ig.gpu.Buffer = NO_BUFFER
+    count: u32 = 0
+    sphere: ig.math.Vec4 = ig.math.Vec4 {}
+    low: ig.math.Vec3 = ig.math.Vec3.ZERO
+    high: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// As they went to the GPU, kept to make it again on a new device.
+    packed: Vec<u8> = []
+}
+
+/// A field drawn this frame: the strip's first vertex (which picks the segments) and its vertices, and how many
+/// blades.
+@derive(Copy, Eq, Show)
+pub struct BladeDraw { field: u32, first: u32, vertices: u32, blades: u32 }
+
+/// The uploaded fields and this frame's draws of them.
+pub struct BladeFields {
+    priv params: UniformBuffer
+    /// Bound with a layout made when it is first drawn with.
+    priv group: Option<ig.gpu.BindGroup> = .None
+    priv fields: Vec<BladeField> = []
+    draws: Vec<BladeDraw> = []
+    /// Blades drawn this frame, at most: the farthest of them may have shrunk to nothing.
+    drawn: u32 = 0
+}
+
+pub fn BladeFields.new(mut core: Core) -> BladeFields {
+    BladeFields { params: UniformBuffer.new(mut core, "blade parameters", 16) }
+}
+
+/// A field on the GPU: the renderer culls and thins whole fields, so they are best kept compact.
+pub fn BladeFields.add(mut f: BladeFields, mut core: Core, blades: [Blade]) -> BladesId {
+    let field = BladeField { live: true, count: blades.len().to_u32(), packed: pack_blades(blades) }
+    if !blades.is_empty() {
+        let low = ig.math.Vec3.splat(std.f32.MAX)
+        let high = ig.math.Vec3.splat(std.f32.MIN)
+        let top = std.f32.MIN
+        let tallest: f32 = 0.0
+        for b in blades {
+            low = low.min(b.position)
+            high = high.max(.{ y: b.position.y + b.height, ..b.position })
+            top = top.max(b.position.y)
+            tallest = tallest.max(b.height)
+        }
+        let half = high.sub(low).scale(0.5)
+        // Wind and bending carry tips sideways by up to about their length.
+        field.sphere = extended(low.add(high).scale(0.5), half.dot(half).sqrt() + tallest)
+        field.low = low
+        field.high = .{ y: top, ..high }
+    }
+    field.upload(mut core)
+    f.fields.push(move field)
+    BladesId { index: f.fields.len().to_u32() - 1 }
+}
+
+priv fn BladeField.upload(mut f: BladeField, mut core: Core) {
+    if f.packed.is_empty() { return }
+    f.buffer = core.buffer_of("blades", ig.gpu.BufferUsage.VERTEX, f.packed)
+}
+
+/// Lets a field go; its id draws nothing afterwards.
+pub fn BladeFields.remove(mut f: BladeFields, mut core: Core, id: BladesId) {
+    let i = id.index.to_u64()
+    if i >= f.fields.len() { return }
+    core.gpu.destroy_buffer(f.fields[i].buffer)
+    f.fields[i] = BladeField {}
+}
+
+/// Takes over the fields of `lost`, whose device is gone, each made again under its own id.
+pub fn BladeFields.take_over(mut f: BladeFields, mut core: Core, move lost: BladeFields)
+    needs { ig.gpu.Driver } requires f.fields.is_empty() {
+    let BladeFields { fields, .. } = move lost
+    f.fields = fields
+    for field in mut f.fields {
+        field.upload(mut core)
+        core.gpu.flush_past(MERGE_CHUNK)
+    }
+}
+
+/// The bytes its fields keep on the CPU for a new device.
+pub fn BladeFields.kept_bytes(f: BladeFields) -> u64 {
+    let bytes: u64 = 0
+    for field in f.fields { bytes += field.packed.len() }
+    bytes
+}
+
+/// This frame's draws: the fields in `frustum` and within reach of `eye`, each with as many of its blades as its
+/// roots' box could keep.
+pub fn BladeFields.prepare(
+    mut f: BladeFields, mut core: Core, blades: Blades, eye: ig.math.Vec3, planes: [ig.math.Vec4; 6],
+) {
+    f.draws.clear()
+    f.drawn = 0
+    if blades.fields.is_empty() || blades.fade.y <= 0.0 { return }
+    f.params.write(mut core, 0, vec4(blades.fade.x.max(0.0), blades.fade.y, 0.0, 0.0))
+    for id in blades.fields {
+        let i = id.index.to_u64()
+        if i >= f.fields.len() || f.fields[i].count == 0 { continue }
+        if f.fields[i].draw(i.to_u32(), blades.fade, eye, planes) is .Some(draw) {
+            f.draws.push(draw)
+            f.drawn += draw.blades
+        }
+    }
+}
+
+priv fn BladeField.draw(
+    f: BladeField, id: u32, fade: ig.math.Vec2, eye: ig.math.Vec3, planes: [ig.math.Vec4; 6],
+) -> Option<BladeDraw> {
+    let s = f.sphere
+    for p in planes { if !(p.x * s.x + p.y * s.y + p.z * s.z + p.w >= -s.w) { return .None } }
+    let d = xyz(s).sub(eye)
+    let nearest = (d.dot(d).sqrt() - s.w).max(0.0)
+    let share = (blades_kept(nearest, fade) / (1.0 - BLADE_RANK_WINDOW)).min(1.0)
+    if share <= 0.0 { return .None }
+    let gap = f.low.sub(eye).max(eye.sub(f.high)).max(ig.math.Vec3.ZERO)
+    // The shader fades by distance to each root: the bound is rounded towards the eye to allow for its arithmetic,
+    // and one more rank is kept for ranks packed in bytes.
+    let root_distance = gap.dot(gap).sqrt() * (1.0 - 8.0 * std.f32.EPSILON)
+    let root_share = blades_kept(root_distance, fade) / (1.0 - BLADE_RANK_WINDOW) + 1.0 / 255.0
+    let blades = std.num.min((share.min(root_share) * f.count.to_f32()).ceil().to_u32().saturating_add(1), f.count)
+    let near = nearest < NEAR_BLADES
+    let segments = if near { NEAR_BLADE_SEGMENTS } else { FAR_BLADE_SEGMENTS }
+    .Some(.{ field: id, first: if near { 0 } else { FAR_BLADE_FIRST }, vertices: 2 * segments + 1, blades })
+}
+
+/// This frame's blades in the scene pass.
+pub fn BladeFields.encode(
+    mut f: BladeFields, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+) {
+    if f.draws.is_empty() { return }
+    let pipeline = core.pipe(.BladeMain) ?? return
+    let group = f.group ?? core.group("blades", .Blades, [buffer_at(0, f.params.buffer)])
+    f.group = .Some(group)
+    bound.pipeline(mut pass, pipeline)
+    bound.group(mut pass, 1, group)
+    for d in f.draws {
+        profiler.draw((d.vertices - 2).to_u64() * d.blades.to_u64(), d.blades.to_u64())
+        bound.vertices(mut pass, 0, f.fields[d.field.to_u64()].buffer)
+        pass.draw(d.vertices, d.blades, d.first)
+    }
+}
+
+pub fn BladeFields.walk(f: BladeFields, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    walk.buffer(gpu, .Frame, f.params.buffer)
+    for field in f.fields { walk.buffer(gpu, .Blades, field.buffer) }
+}

@@ -1,0 +1,253 @@
+/// Deterministic destructible structure mechanisms over plain catalogs and state: what a structure is
+/// made of ([[MaterialData]], [[Blueprint]], read from the host's files), where its pieces stand
+/// ([[piece_hull]]), what a blow does to one ([[damage]]) and what falls when its supports are gone
+/// ([[collapse]]).
+///
+/// The host owns content, placement permission, damage sources, its world's components and side effects.
+namespace ig.structures
+
+/// What a piece is made of.
+@derive(Eq, Show)
+pub struct MaterialData {
+    /// What blueprints call it.
+    pub id: str
+    pub name: str
+    /// What a piece of it takes before it breaks.
+    pub health: f32
+    /// Linear RGB albedo and roughness: how it is drawn.
+    pub color: ig.math.Vec3
+    pub roughness: f32
+    /// What its faces are dressed as, and the dressing's module in metres (a board's width, a course of
+    /// stone).
+    pub pattern: ig.surface.Pattern
+    pub scale: f32
+    /// How fast the burning status wears it down (times the status's harm); 0: it does not burn and
+    /// never catches.
+    pub burn: f32
+    /// The rubble heap a broken piece leaves, metres (0: nothing).
+    pub ruin_height: f32
+}
+
+@inline pub fn MaterialData.flammable(m: MaterialData) -> bool { m.burn > 0.0 }
+
+/// What a broken piece leaves.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Ruin {
+    /// A low heap of rubble (its material's `ruin_height`), still in the way.
+    Heap
+    /// Nothing (a roof that fell in, a lintel).
+    Vanish
+}
+
+/// One piece of a blueprint.
+@derive(Eq, Show)
+pub struct PieceData {
+    pub name: str
+    /// In the blueprint's frame: y up from floor level. The box of its hull.
+    pub bounds: ig.math.Aabb
+    /// The piece's solid in the blueprint's frame: `bounds` cut by the planes of what it is (a roof's
+    /// slopes, a round wall's faces), cut once here so that placing it ([[piece_hull]]) only moves it.
+    /// `bounds` itself for a box (every file blueprint's piece is one).
+    pub hull: ig.spatial.Hull
+    /// Index into the host material catalog.
+    pub material: u32
+    /// Pieces (indices, 0 the foundation) it stands on: it collapses when all are gone.
+    pub rests_on: Vec<u32>
+    pub ruin: Ruin
+}
+
+/// A blueprint as its file describes it, with the foundation added as piece 0.
+@derive(Eq, Show)
+pub struct Blueprint {
+    /// The file's name without `.json`: what levels and skills call it.
+    pub id: str = ""
+    /// What a stored world calls it: FNV-1a of `id`.
+    pub stable: u64 = 0
+    pub name: str = ""
+    pub description: str = ""
+    pub pieces: Vec<PieceData> = []
+    /// The footprint in the blueprint's frame (x and z; y is 0).
+    pub footprint: ig.math.Aabb = ig.math.Aabb {}
+    /// Ticks it stands before crumbling by itself (0: until taken down).
+    pub decay_ticks: u32 = 0
+    /// Its pieces already stand where they are (a generated building, not a file's): the frame does not
+    /// turn them, there is no foundation, and a piece resting on nothing stands on the ground.
+    pub placed: bool = false
+    /// Where a placed blueprint's pieces were put: a structure of it whose origin is elsewhere stands
+    /// moved by the difference (a building the ground fell away under). Zero for a file's.
+    pub anchor: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+/// Where a structure stands: plain data, a field of the host's own component of a structure (with its
+/// blueprint, and whatever else the host keeps of one).
+@repr(C)
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Frame {
+    pub origin: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// How high the lowest ground under it lies, in the world.
+    pub base: f32 = 0.0
+    /// Quarter turns about +y.
+    pub facing: u32 = 0
+}
+
+/// The way a structure with `facing` faces (its local +z), in the world.
+@inline pub fn forward(facing: u32) -> ig.math.Vec3 { ig.spatial.quarter(ig.math.Vec3.Z, facing) }
+
+/// A box of the blueprint's frame placed at `origin`, turned `facing`.
+pub fn to_world(local: ig.math.Aabb, origin: ig.math.Vec3, facing: u32) -> ig.math.Aabb {
+    let a = ig.spatial.quarter(local.min, facing)
+    let b = ig.spatial.quarter(local.max, facing)
+    ig.math.Aabb { min: a.min(b).add(origin), max: a.max(b).add(origin) }
+}
+
+/// Where piece `index` of a structure stands, whole.
+pub fn piece_bounds(blueprint: Blueprint, index: u64, s: Frame) -> ig.math.Aabb {
+    if blueprint.placed {
+        let bounds = blueprint.pieces[index].bounds
+        return if s.origin == blueprint.anchor { bounds } else { bounds.translated(s.origin.sub(blueprint.anchor)) }
+    }
+    to_world(local_bounds(blueprint, index, s), s.origin, s.facing)
+}
+
+/// Piece `index` of a structure as the solid it is, where it stands: [[piece_bounds]]'s box cut by the
+/// piece's cuts, turned and moved exactly as its box is (a quarter turn is swaps and signs, so the hull's
+/// box is [[piece_bounds]] bit for bit). A placed blueprint's piece is its hull as stored (moved with its
+/// structure). A piece without cuts is its box.
+///
+/// Called for every block that is a structure's piece wherever solids are gathered (several times a tick,
+/// and again for every tick a client predicts), so a placed piece's hull is never cut again here: only
+/// moved.
+pub fn piece_hull(blueprint: Blueprint, index: u64, s: Frame) -> ig.spatial.Hull {
+    let hull = blueprint.pieces[index].hull
+    if hull.is_box() { return ig.spatial.Hull.boxed(piece_bounds(blueprint, index, s)) }
+    if blueprint.placed { return if s.origin == blueprint.anchor { hull } else { hull.translated(s.origin.sub(blueprint.anchor)) } }
+    let local = local_bounds(blueprint, index, s)
+    (ig.spatial.Hull.cut(local, hull.cuts()) ?? ig.spatial.Hull.boxed(local)).turned(s.facing).translated(s.origin)
+}
+
+/// Piece `index`'s box in the blueprint's frame, the foundation's filled down to the ground.
+@inline
+priv fn local_bounds(blueprint: Blueprint, index: u64, s: Frame) -> ig.math.Aabb {
+    let local = blueprint.pieces[index].bounds
+    if index == 0 {
+        // The foundation fills from the lowest ground up to the floor: at least a thin slab.
+        local.min.y = (s.base - s.origin.y).min(-0.1)
+        local.max.y = 0.0
+    }
+    local
+}
+
+/// What a broken piece `index` leaves, if anything: a heap of its material's `ruin_height`, a box (a
+/// broken roof's heap is no roof).
+pub fn ruin_bounds(blueprint: Blueprint, index: u64, s: Frame, materials: [MaterialData]) -> Option<ig.math.Aabb> {
+    let height = materials[blueprint.pieces[index].material.to_u64()].ruin_height
+    if blueprint.pieces[index].ruin == .Vanish || height <= 0.0 { return .None }
+    let whole = piece_bounds(blueprint, index, s)
+    whole.max.y = whole.min.y + height.min(whole.max.y - whole.min.y)
+    .Some(whole)
+}
+
+/// The simulation state of one piece: plain data, a field of the host's own component of a piece (with the
+/// structure it is of).
+@repr(C)
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct PieceState {
+    pub index: u32 = 0
+    pub flags: u32 = 0
+    pub health: f32 = 0.0
+    pub max: f32 = 0.0
+}
+pub const PieceState.PRESENT: u32 = 1
+pub const PieceState.BROKEN: u32 = 2
+
+@inline pub fn PieceState.present(p: PieceState) -> bool { p.flags & PieceState.PRESENT != 0 }
+@inline pub fn PieceState.broken(p: PieceState) -> bool { p.flags & PieceState.BROKEN != 0 }
+/// Not whole: worn, or broken.
+@inline pub fn PieceState.damaged(p: PieceState) -> bool { p.health < p.max }
+
+@inline
+priv fn PieceState.break_piece(mut p: PieceState) {
+    p.flags = PieceState.BROKEN
+    p.health = 0.0
+}
+
+/// Piece `index` of `blueprint` standing whole: present, with its material's health.
+pub fn whole(blueprint: Blueprint, index: u64, materials: [MaterialData]) -> PieceState {
+    let max = materials[blueprint.pieces[index].material.to_u64()].health
+    PieceState { index: index.to_u32(), flags: PieceState.PRESENT, health: max, max }
+}
+
+/// Every piece of `blueprint` as its state into `out` (emptied first), in index order, given the pieces
+/// that have states of their own (`own`: what holds each, a host's entity), copy on write: a piece with
+/// none stands [[whole]]. Each with what holds it, if anything does. What needs every piece's state of a
+/// structure whose host keeps only those that changed reads them so ([[collapse]]).
+pub fn states<T: std.Copy>(blueprint: Blueprint, materials: [MaterialData], own: [(T, PieceState)], mut out: Vec<(Option<T>, PieceState)>) {
+    out.clear()
+    for index in 0..blueprint.pieces.len() { out.push((.None, whole(blueprint, index, materials))) }
+    for o in own {
+        let at = o.1.index.to_u64()
+        if at < out.len() { out[at] = (.Some(o.0.clone()), o.1) }
+    }
+}
+
+/// Apply damage: whether this hit broke the piece.
+pub fn damage(mut piece: PieceState, amount: f32) -> bool {
+    if !piece.present() || amount <= 0.0 { return false }
+    piece.health -= amount
+    if piece.health > 0.0 || (piece.health == 0.0 && ig.math.fault("structures.zero_health_survives")) { return false }
+    piece.break_piece()
+    true
+}
+
+/// Break every piece whose supports are all gone, and every piece that leaves without support in turn,
+/// until everything left stands on something. `broke` (emptied first) is given their positions in
+/// `pieces` in break order: the pieces whose supports were all gone already first, then those resting
+/// only on them, and so on, each of those rounds in `pieces`' order.
+///
+/// Multiple supports are alternatives: a piece stands while any support stands; one resting on nothing (a
+/// foundation, a placed building's ground floor) stands on the ground, as does piece 0. `pieces` holds
+/// every piece of `blueprint`, in index order (`pieces[i].index == i`), and a piece rests only on earlier
+/// ones (as [[parse]] and a placed blueprint have it), so one pass in index order settles every piece
+/// after all it rests on.
+pub fn collapse(blueprint: Blueprint, mut pieces: [PieceState], mut broke: Vec<u32>) {
+    broke.clear()
+    let gone: Vec<u32> = Vec.with_capacity(pieces.len())
+    // How many fall in each round; round 0 is those gone already.
+    let rounds: u32 = 0
+    for i in 0..pieces.len() {
+        gone.push(if pieces[i].present() { STANDS } else { 0 })
+        if gone[i] == 0 || i == 0 || blueprint.pieces[i].rests_on.is_empty() { continue }
+        // It falls the round after its last support went; a support that is no piece is gone.
+        let last: u32 = 0
+        for s in blueprint.pieces[i].rests_on {
+            let at = s.to_u64()
+            assert at < i || at >= pieces.len()
+            if at < i && gone[at] > last { last = gone[at] }
+        }
+        if last == STANDS { continue }
+        gone[i] = last + if ig.math.fault("structures.collapse_order_ignores_rounds") { 0 } else { 1 }
+        if gone[i] > rounds { rounds = gone[i] }
+        pieces[i].break_piece()
+        broke.push(i.to_u32())
+    }
+    if rounds > 1 { broke.sort_by({ a, b =>
+            let by_round = gone[a.to_u64()].cmp(gone[b.to_u64()])
+            if by_round == .Equal { a.cmp(b) } else { by_round }
+        }) }
+}
+
+/// The round a piece that never falls is gone by.
+priv const STANDS: u32 = 0xffff_ffff
+
+/// When a lifetime of `ticks` begun at tick `now` ends ([[expired]]), as a deadline to store: 0 (it never
+/// ends) for no lifetime at all (a blueprint's `decay_ticks` of 0).
+@inline pub fn deadline(now: u64, ticks: u32) -> u64 { if ticks == 0 { 0 } else { now + ticks.to_u64() } }
+
+/// Whether a lifetime ending at tick `at` ([[deadline]]; 0: never) is over at tick `now`. The deadline is a
+/// fact stored once: nothing counts it down, so what holds it is written once, not every tick it lasts,
+/// and a client draws what is left of it from the time.
+@inline pub fn expired(now: u64, at: u64) -> bool { at != 0 && now >= at }
+
+/// What a stored world calls the content named `name`: its FNV-1a, so content may change while ids do not.
+@inline pub fn stable_id(name: str) -> u64 { ig.math.fnv64(std.bytes.of_str(name)) }

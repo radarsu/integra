@@ -1,0 +1,1007 @@
+/// The parser: a module's tokens as its tree. It follows the specification's grammar, which leaves out
+/// what is easy to misread (`a & b == c`, `a << b + c`, `a && b || c`): those are refused with what to
+/// write instead.
+namespace ig.webgl.shader
+
+// The numbers of the words the parser knows (`match` takes only literals; a test holds them to the list).
+priv const ALIAS: u32 = 0
+priv const BREAK: u32 = 1
+priv const CASE: u32 = 2
+priv const CONST: u32 = 3
+priv const CONST_ASSERT: u32 = 4
+priv const CONTINUE: u32 = 5
+priv const CONTINUING: u32 = 6
+priv const DEFAULT: u32 = 7
+priv const DIAGNOSTIC: u32 = 8
+priv const DISCARD: u32 = 9
+priv const ELSE: u32 = 10
+priv const ENABLE: u32 = 11
+priv const FALSE: u32 = 12
+priv const FN: u32 = 13
+priv const FOR: u32 = 14
+priv const IF: u32 = 15
+priv const LET: u32 = 16
+priv const LOOP: u32 = 17
+priv const OVERRIDE: u32 = 18
+priv const REQUIRES: u32 = 19
+priv const RETURN: u32 = 20
+priv const STRUCT: u32 = 21
+priv const SWITCH: u32 = 22
+priv const TRUE: u32 = 23
+priv const VAR: u32 = 24
+priv const WHILE: u32 = 25
+priv const FIRST_RESERVED: u32 = word("NULL")
+priv const LAST_RESERVED: u32 = word("yield")
+
+priv const ALIGN: u32 = 26
+priv const BINDING: u32 = 27
+priv const BLEND_SRC: u32 = 28
+priv const BUILTIN: u32 = 29
+priv const GROUP: u32 = 30
+priv const ID: u32 = 31
+priv const INTERPOLATE: u32 = 32
+priv const INVARIANT: u32 = 33
+priv const LOCATION: u32 = 34
+priv const MUST_USE: u32 = 35
+priv const SIZE: u32 = 36
+priv const COMPUTE: u32 = 37
+priv const FRAGMENT: u32 = 38
+priv const VERTEX: u32 = 39
+priv const WORKGROUP_SIZE: u32 = 40
+
+priv struct Parser { tokens: Vec<Token>, at: u64 = 0, m: Module }
+
+/// What `@` says before a declaration.
+@derive(Copy)
+priv struct Attributes {
+    io: Io = Io {}
+    group: u32 = NONE
+    binding: u32 = NONE
+    align: u32 = NONE
+    size: u32 = NONE
+    id: u32 = NONE
+    must_use: bool = false
+    stage: Option<Stage> = .None
+    workgroup: [u32; 3] = [NONE; 3]
+}
+
+/// The tree of `tokens` in `m`, which has the module's names.
+priv fn parse_tokens(move m: Module, move tokens: Vec<Token>) -> Module fails { Fault } {
+    m.exprs.reserve(tokens.len() / 2)
+    m.stmts.reserve(tokens.len() / 16)
+    let p = Parser { tokens, m }
+    p.directives()?
+    while p.mark() != .End { p.declaration()? }
+    p.m
+}
+
+@inline priv fn Parser.mark(p: Parser) -> Mark { p.tokens[p.at].mark }
+@inline priv fn Parser.next_mark(p: Parser) -> Mark { p.tokens[std.num.min(p.at + 1, p.tokens.len() - 1)].mark }
+/// The name at hand, `NONE` if it is something else.
+@inline priv fn Parser.word(p: Parser) -> u32 {
+    let token = p.tokens[p.at]
+    if token.mark == .Word { token.data } else { NONE }
+}
+/// Where the token at hand is.
+@inline priv fn Parser.here(p: Parser) -> u32 { p.tokens[p.at].at }
+
+/// Takes the token at hand if it is `mark`.
+@inline
+priv fn Parser.take(mut p: Parser, mark: Mark) -> bool {
+    if p.tokens[p.at].mark != mark { return false }
+    p.at += 1
+    true
+}
+
+@inline
+priv fn Parser.take_word(mut p: Parser, word: u32) -> bool {
+    if p.word() != word { return false }
+    p.at += 1
+    true
+}
+
+/// Takes the token at hand, which must be `mark`, written `text`.
+@inline
+priv fn Parser.expect(mut p: Parser, mark: Mark, text: str) fails { Fault } {
+    if !p.take(mark) { p.unexpected("`$text`")? }
+}
+
+@cold
+priv fn Parser.unexpected(p: Parser, wanted: str) fails { Fault } {
+    fail Fault { at: p.here(), message: "expected $wanted, found ${p.shown()}" }
+}
+
+/// The token at hand as an error shows it.
+@cold
+priv fn Parser.shown(p: Parser) -> str {
+    let token = p.tokens[p.at]
+    let at = token.at.to_u64()
+    match token.mark {
+        .End => "the end of the file",
+        .Word => "`${name_text(p.m.names, token.data)}`",
+        .Number => "`${std.text.from_utf8_lossy(p.m.names.text[at..token.data.to_u64()])}`",
+        .OpenList | .CloseList => "`${std.text.from_utf8_lossy(p.m.names.text[at..at + 1])}`",
+        _ => "`${std.text.from_utf8_lossy(p.m.names.text[at..at + width_of(token.mark)])}`",
+    }
+}
+
+/// A name of the module's own (not a keyword).
+priv fn Parser.name(mut p: Parser, what: str) -> u32 fails { Fault } {
+    let word = p.word()
+    if word == NONE || word <= WHILE { p.unexpected(what)? }
+    if word >= FIRST_RESERVED && word <= LAST_RESERVED {
+        fail Fault { at: p.here(), message: "`${name_text(p.m.names, word)}` is a word WGSL reserves: another name" }
+    }
+    p.at += 1
+    word
+}
+
+priv fn Parser.add(mut p: Parser, expr: Expr) -> u32 {
+    p.m.exprs.push(expr)
+    (p.m.exprs.len() - 1).to_u32()
+}
+
+priv fn Parser.add_stmt(mut p: Parser, stmt: Stmt) -> u32 {
+    p.m.stmts.push(stmt)
+    (p.m.stmts.len() - 1).to_u32()
+}
+
+// ---- declarations -----------------------------------------------------------------------------
+
+/// `enable`, `requires` and `diagnostic` lines, before anything else.
+priv fn Parser.directives(mut p: Parser) fails { Fault } {
+    loop {
+        if p.take_word(ENABLE) || p.take_word(REQUIRES) {
+            loop {
+                let at = p.here()
+                let name = name_text(p.m.names, p.name("an extension's name")?)
+                let known: Vec<str> = [
+                    "f16", "dual_source_blending", "readonly_and_readwrite_storage_textures"
+                    "packed_4x8_integer_dot_product", "unrestricted_pointer_parameters", "pointer_composite_access"
+                ]
+                if !known.contains(name) { fail Fault { at, message: "the extension `$name` is not supported" } }
+                if !p.take(.Comma) { break }
+            }
+            p.expect(.Semicolon, ";")?
+        } else if p.take_word(DIAGNOSTIC) {
+            p.diagnostic()?
+            p.expect(.Semicolon, ";")?
+        } else if !p.take(.Semicolon) {
+            break
+        }
+    }
+}
+
+/// `(severity, rule)`: what a browser is told to report, nothing here.
+priv fn Parser.diagnostic(mut p: Parser) fails { Fault } {
+    p.expect(.OpenParen, "(")?
+    while p.mark() != .CloseParen {
+        if p.mark() == .End { p.unexpected("`)`")? }
+        p.at += 1
+    }
+    p.at += 1
+}
+
+priv fn Parser.declaration(mut p: Parser) fails { Fault } {
+    if p.take(.Semicolon) { return }
+    let attributes = p.attributes()?
+    let at = p.here()
+    if p.take_word(FN) {
+        return p.function(attributes)?
+    }
+    if p.take_word(VAR) {
+        return p.variable(attributes)?
+    }
+    if p.take_word(CONST) {
+        let name = p.name("the constant's name")?
+        let type_expr = p.optional_type()?
+        p.expect(.Assign, "=")?
+        let init = p.expression()?
+        p.expect(.Semicolon, ";")?
+        p.m.constants.push(Constant { name, type_expr, init })
+        return p.declare(.Const, name, at, p.m.constants.len())
+    }
+    if p.take_word(STRUCT) { return p.structure(at)? }
+    if p.take_word(OVERRIDE) {
+        let name = p.name("the override's name")?
+        let type_expr = p.optional_type()?
+        let init = if p.take(.Assign) { p.expression()? } else { NONE }
+        p.expect(.Semicolon, ";")?
+        p.m.overrides.push(Override { name, id: attributes.id, type_expr, init })
+        return p.declare(.Override, name, at, p.m.overrides.len())
+    }
+    if p.take_word(ALIAS) {
+        let name = p.name("the type's name")?
+        p.expect(.Assign, "=")?
+        let type_expr = p.type_expr()?
+        p.expect(.Semicolon, ";")?
+        p.m.aliases.push(Alias { type_expr })
+        return p.declare(.Alias, name, at, p.m.aliases.len())
+    }
+    if p.take_word(CONST_ASSERT) {
+        let condition = p.expression()?
+        p.expect(.Semicolon, ";")?
+        p.m.asserts.push(condition)
+        return
+    }
+    p.unexpected("a declaration (`fn`, `struct`, `var`, `const`, `override`, `alias`)")?
+}
+
+/// Notes a declaration, the last of the `count` in its kind's list.
+priv fn Parser.declare(mut p: Parser, kind: DeclKind, name: u32, at: u32, count: u64) {
+    p.m.decls.push(Decl { kind, name, at, index: (count - 1).to_u32() })
+}
+
+priv fn Parser.structure(mut p: Parser, at: u32) fails { Fault } {
+    let name = p.name("the struct's name")?
+    p.expect(.OpenBrace, "{")?
+    let first = p.m.members.len().to_u32()
+    while !p.take(.CloseBrace) {
+        let attributes = p.attributes()?
+        let member_at = p.here()
+        let member = p.name("a member's name or `}`")?
+        p.expect(.Colon, ":")?
+        let type_expr = p.type_expr()?
+        p.m.members.push(Member {
+            name: member, at: member_at, type_expr, align: attributes.align, size: attributes.size, io: attributes.io
+        })
+        if !p.take(.Comma) {
+            p.expect(.CloseBrace, "}")?
+            break
+        }
+    }
+    let count = p.m.members.len().to_u32() - first
+    if count == 0 { fail Fault { at, message: "a struct has at least one member" } }
+    p.m.structs.push(Struct { name, first, count })
+    p.declare(.Struct, name, at, p.m.structs.len())
+}
+
+priv fn Parser.variable(mut p: Parser, attributes: Attributes) fails { Fault } {
+    let space = NONE
+    let access = NONE
+    if p.take(.OpenList) || p.take(.Less) {
+        space = p.word()
+        if space == NONE { p.unexpected("an address space")? }
+        p.at += 1
+        if p.take(.Comma) {
+            access = p.word()
+            if access == NONE { p.unexpected("an access")? }
+            p.at += 1
+        }
+        if !p.take(.CloseList) { p.expect(.Greater, ">")? }
+    }
+    let at = p.here()
+    let name = p.name("the variable's name")?
+    let type_expr = p.optional_type()?
+    let init = if p.take(.Assign) { p.expression()? } else { NONE }
+    p.expect(.Semicolon, ";")?
+    p.m.variables.push(Variable {
+        name, at, space, access, type_expr, init, group: attributes.group, binding: attributes.binding
+    })
+    p.declare(.Variable, name, at, p.m.variables.len())
+}
+
+priv fn Parser.function(mut p: Parser, attributes: Attributes) fails { Fault } {
+    let at = p.here()
+    let name = p.name("the function's name")?
+    p.expect(.OpenParen, "(")?
+    let first = p.m.locals.len().to_u32()
+    while !p.take(.CloseParen) {
+        let of = p.attributes()?
+        let param_at = p.here()
+        let param = p.name("a parameter's name or `)`")?
+        p.expect(.Colon, ":")?
+        let type_expr = p.type_expr()?
+        p.m.locals.push(Local { kind: .Parameter, name: param, at: param_at, type_expr, io: of.io })
+        if !p.take(.Comma) {
+            p.expect(.CloseParen, ")")?
+            break
+        }
+    }
+    let count = p.m.locals.len().to_u32() - first
+    let io = Io {}
+    let type_expr = NONE
+    if p.take(.Arrow) {
+        io = p.attributes()?.io
+        type_expr = p.type_expr()?
+    }
+    let first_call = p.m.calls.len().to_u32()
+    let body = p.block()?
+    p.m.functions.push(Function {
+        name, at, first, count, type_expr, io, body, must_use: attributes.must_use, stage: attributes.stage
+        workgroup: attributes.workgroup, first_call, calls: p.m.calls.len().to_u32() - first_call
+    })
+    p.declare(.Function, name, at, p.m.functions.len())
+}
+
+priv fn Parser.attributes(mut p: Parser) -> Attributes fails { Fault } {
+    let out = Attributes {}
+    while p.take(.At) {
+        let at = p.here()
+        let word = p.word()
+        if word == NONE { p.unexpected("an attribute")? }
+        p.at += 1
+        match word {
+            LOCATION => out.io.location = p.argument()?,
+            BUILTIN => out.io.builtin = p.named_argument()?,
+            BINDING => out.binding = p.argument()?,
+            GROUP => out.group = p.argument()?,
+            INTERPOLATE => {
+                p.expect(.OpenParen, "(")?
+                out.io.interpolation = p.word()
+                p.at += 1
+                if p.take(.Comma) && p.mark() != .CloseParen {
+                    out.io.sampling = p.word()
+                    p.at += 1
+                }
+                p.expect(.CloseParen, ")")?
+            }
+            VERTEX => out.stage = .Some(.Vertex),
+            FRAGMENT => out.stage = .Some(.Fragment),
+            COMPUTE => out.stage = .Some(.Compute),
+            WORKGROUP_SIZE => {
+                p.expect(.OpenParen, "(")?
+                let count: u64 = 0
+                while count < 3 && p.mark() != .CloseParen {
+                    out.workgroup[count] = p.expression()?
+                    count += 1
+                    if !p.take(.Comma) { break }
+                }
+                p.expect(.CloseParen, ")")?
+            }
+            INVARIANT => out.io.invariant = true,
+            BLEND_SRC => out.io.blend_src = p.argument()?,
+            ALIGN => out.align = p.argument()?,
+            SIZE => out.size = p.argument()?,
+            ID => out.id = p.argument()?,
+            MUST_USE => out.must_use = true,
+            DIAGNOSTIC => p.diagnostic()?,
+            _ => fail Fault { at, message: "no such attribute: `@${name_text(p.m.names, word)}`" },
+        }
+    }
+    out
+}
+
+/// `(expression)`
+priv fn Parser.argument(mut p: Parser) -> u32 fails { Fault } {
+    p.expect(.OpenParen, "(")?
+    let argument = p.expression()?
+    p.take(.Comma)
+    p.expect(.CloseParen, ")")?
+    argument
+}
+
+/// `(name)`
+priv fn Parser.named_argument(mut p: Parser) -> u32 fails { Fault } {
+    p.expect(.OpenParen, "(")?
+    let word = p.word()
+    if word == NONE { p.unexpected("a name")? }
+    p.at += 1
+    p.take(.Comma)
+    p.expect(.CloseParen, ")")?
+    word
+}
+
+/// `: type`, if it is there.
+priv fn Parser.optional_type(mut p: Parser) -> u32 fails { Fault } {
+    if p.take(.Colon) { p.type_expr()? } else { NONE }
+}
+
+priv fn Parser.type_expr(mut p: Parser) -> u32 fails { Fault } {
+    let at = p.here()
+    let name = p.name("a type")?
+    let b = p.template_list()?
+    p.add(Expr { op: .Name, at, a: name, b })
+}
+
+/// `<a, b>`, if it is there: the first of its arguments.
+priv fn Parser.template_list(mut p: Parser) -> u32 fails { Fault } {
+    if !p.take(.OpenList) { return NONE }
+    let first = NONE
+    let last = NONE
+    while !p.take(.CloseList) {
+        let argument = p.expression()?
+        if last == NONE { first = argument } else { p.m.exprs[last].next = argument }
+        last = argument
+        if !p.take(.Comma) {
+            p.expect(.CloseList, ">")?
+            break
+        }
+    }
+    first
+}
+
+// ---- statements -------------------------------------------------------------------------------
+
+/// What a loop's `continuing` holds: its statements, and the condition of its `break if`.
+@derive(Copy)
+priv struct Continuing { at: u32 = NONE, first: u32 = NONE, leave: u32 = NONE }
+
+/// `{ statements }`: the first of them, or `NONE`.
+priv fn Parser.block(mut p: Parser) -> u32 fails { Fault } {
+    let continuing = Continuing {}
+    let first = p.loop_block(mut continuing)?
+    if continuing.at != NONE { fail Fault { at: continuing.at, message: "`continuing` is the end of a `loop`" } }
+    first
+}
+
+/// A block that may end in `continuing`.
+priv fn Parser.loop_block(mut p: Parser, mut continuing: Continuing) -> u32 fails { Fault } {
+    if p.mark() == .At { p.attributes()? }
+    p.expect(.OpenBrace, "{")?
+    let first = NONE
+    let last = NONE
+    while !p.take(.CloseBrace) {
+        if p.take(.Semicolon) { continue }
+        if p.word() == CONTINUING {
+            continuing.at = p.here()
+            p.at += 1
+            continuing.first = p.continuing_block(mut continuing.leave)?
+            p.expect(.CloseBrace, "}")?
+            break
+        }
+        let stmt = p.statement()?
+        if last == NONE { first = stmt } else { p.m.stmts[last].next = stmt }
+        last = stmt
+    }
+    first
+}
+
+/// The block after `continuing`, which may end in `break if condition;`.
+priv fn Parser.continuing_block(mut p: Parser, mut leave: u32) -> u32 fails { Fault } {
+    p.expect(.OpenBrace, "{")?
+    let first = NONE
+    let last = NONE
+    while !p.take(.CloseBrace) {
+        if p.take(.Semicolon) { continue }
+        if p.word() == BREAK && p.tokens[p.at + 1].data == IF && p.next_mark() == .Word {
+            p.at += 2
+            leave = p.expression()?
+            p.expect(.Semicolon, ";")?
+            p.expect(.CloseBrace, "}")?
+            break
+        }
+        let stmt = p.statement()?
+        if last == NONE { first = stmt } else { p.m.stmts[last].next = stmt }
+        last = stmt
+    }
+    first
+}
+
+priv fn Parser.statement(mut p: Parser) -> u32 fails { Fault } {
+    let at = p.here()
+    if p.mark() == .At {
+        p.attributes()?
+        at = p.here()
+    }
+    if p.mark() == .OpenBrace {
+        let first = p.block()?
+        return p.add_stmt(Stmt { kind: .Block, at, a: first })
+    }
+    let word = p.word()
+    if word > WHILE {
+        let stmt = p.simple_statement()?
+        p.expect(.Semicolon, ";")?
+        return stmt
+    }
+    p.at += 1
+    match word {
+        IF => p.if_statement(at)?,
+        RETURN => {
+            let value = if p.mark() == .Semicolon { NONE } else { p.expression()? }
+            p.expect(.Semicolon, ";")?
+            p.add_stmt(Stmt { kind: .Return, at, a: value })
+        }
+        FOR => p.for_statement(at)?,
+        WHILE => {
+            let condition = p.expression()?
+            let body = p.block()?
+            p.add_stmt(Stmt { kind: .While, at, a: condition, b: body })
+        }
+        LOOP => {
+            let continuing = Continuing {}
+            let body = p.loop_block(mut continuing)?
+            p.add_stmt(Stmt { kind: .Loop, at, a: body, b: continuing.first, c: continuing.leave })
+        }
+        SWITCH => p.switch_statement(at)?,
+        BREAK | CONTINUE | DISCARD => {
+            if word == BREAK && p.word() == IF {
+                fail Fault { at, message: "`break if` is the last statement of a `continuing` block" }
+            }
+            p.expect(.Semicolon, ";")?
+            let kind: StmtKind = if word == BREAK { .Break } else if word == CONTINUE { .Continue } else { .Discard }
+            p.add_stmt(Stmt { kind, at })
+        }
+        CONST_ASSERT => {
+            let condition = p.expression()?
+            p.expect(.Semicolon, ";")?
+            p.add_stmt(Stmt { kind: .Assert, at, a: condition })
+        }
+        VAR | LET | CONST => {
+            let stmt = p.local(word, at)?
+            p.expect(.Semicolon, ";")?
+            stmt
+        }
+        _ => {
+            p.at -= 1
+            p.unexpected("a statement")?
+            NONE
+        }
+    }
+}
+
+/// A local's declaration after its `var`, `let` or `const`.
+priv fn Parser.local(mut p: Parser, word: u32, at: u32) -> u32 fails { Fault } {
+    if word == VAR && (p.take(.OpenList) || p.take(.Less)) {
+        if name_text(p.m.names, p.word()) != "function" {
+            fail Fault { at, message: "a local variable is in `function` space" }
+        }
+        p.at += 1
+        if !p.take(.CloseList) { p.expect(.Greater, ">")? }
+    }
+    let name_at = p.here()
+    let name = p.name("a name")?
+    let type_expr = p.optional_type()?
+    let init = NONE
+    if word == VAR {
+        if p.take(.Assign) { init = p.expression()? }
+    } else {
+        p.expect(.Assign, "=")?
+        init = p.expression()?
+    }
+    let kind: LocalKind = if word == VAR { .Var } else if word == LET { .Let } else { .Const }
+    p.m.locals.push(Local { kind, name, at: name_at, type_expr, init })
+    let local = (p.m.locals.len() - 1).to_u32()
+    let kind: StmtKind = if word == VAR { .Var } else if word == LET { .Let } else { .Const }
+    p.add_stmt(Stmt { kind, at, a: local, b: init, c: type_expr })
+}
+
+/// A call or an assignment, without its `;`.
+priv fn Parser.simple_statement(mut p: Parser) -> u32 fails { Fault } {
+    let at = p.here()
+    if p.take(.Underscore) {
+        p.expect(.Assign, "=")?
+        let value = p.expression()?
+        return p.add_stmt(Stmt { kind: .Assign, at, b: value })
+    }
+    let place = p.unary()?
+    if p.m.exprs[place].op == .Call && p.mark() != .Assign {
+        return p.add_stmt(Stmt { kind: .Call, at, a: place })
+    }
+    if p.take(.PlusPlus) { return p.add_stmt(Stmt { kind: .Increment, at, a: place }) }
+    if p.take(.MinusMinus) { return p.add_stmt(Stmt { kind: .Decrement, at, a: place }) }
+    let op: Op = match p.mark() {
+        .Assign => .Literal,
+        .PlusAssign => .Add,
+        .MinusAssign => .Subtract,
+        .StarAssign => .Multiply,
+        .SlashAssign => .Divide,
+        .PercentAssign => .Remainder,
+        .AndAssign => .And,
+        .OrAssign => .Or,
+        .XorAssign => .Xor,
+        .ShiftLeftAssign => .ShiftLeft,
+        .ShiftRightAssign => .ShiftRight,
+        _ => {
+            p.unexpected("`=` or another assignment")?
+            .Literal
+        }
+    }
+    p.at += 1
+    let value = p.expression()?
+    let kind: StmtKind = if op == .Literal { .Assign } else { .Compound }
+    p.add_stmt(Stmt { kind, op, at, a: place, b: value })
+}
+
+priv fn Parser.if_statement(mut p: Parser, at: u32) -> u32 fails { Fault } {
+    let condition = p.expression()?
+    let accept = p.block()?
+    let reject = NONE
+    let else_at = p.here()
+    if p.take_word(ELSE) {
+        let inner_at = p.here()
+        reject = if p.take_word(IF) {
+            p.if_statement(inner_at)?
+        } else {
+            let first = p.block()?
+            p.add_stmt(Stmt { kind: .Block, at: else_at, a: first })
+        }
+    }
+    p.add_stmt(Stmt { kind: .If, at, a: condition, b: accept, c: reject })
+}
+
+priv fn Parser.for_statement(mut p: Parser, at: u32) -> u32 fails { Fault } {
+    p.expect(.OpenParen, "(")?
+    let init = NONE
+    if p.mark() != .Semicolon {
+        let init_at = p.here()
+        let word = p.word()
+        init = if word == VAR || word == LET || word == CONST {
+            p.at += 1
+            p.local(word, init_at)?
+        } else {
+            p.simple_statement()?
+        }
+    }
+    p.expect(.Semicolon, ";")?
+    let condition = if p.mark() == .Semicolon { NONE } else { p.expression()? }
+    p.expect(.Semicolon, ";")?
+    let update = if p.mark() == .CloseParen { NONE } else { p.simple_statement()? }
+    p.expect(.CloseParen, ")")?
+    let body = p.block()?
+    p.add_stmt(Stmt { kind: .For, at, a: init, b: condition, c: update, d: body })
+}
+
+priv fn Parser.switch_statement(mut p: Parser, at: u32) -> u32 fails { Fault } {
+    let on = p.expression()?
+    if p.mark() == .At { p.attributes()? }
+    p.expect(.OpenBrace, "{")?
+    let first_case = NONE
+    let last_case = NONE
+    while !p.take(.CloseBrace) {
+        let case_at = p.here()
+        let first = NONE
+        let last = NONE
+        let default: u32 = 0
+        if p.take_word(DEFAULT) {
+            default = 1
+        } else if p.take_word(CASE) {
+            while p.mark() != .Colon && p.mark() != .OpenBrace {
+                if p.take_word(DEFAULT) {
+                    default = 1
+                } else {
+                    let selector = p.expression()?
+                    if last == NONE { first = selector } else { p.m.exprs[last].next = selector }
+                    last = selector
+                }
+                if !p.take(.Comma) { break }
+            }
+        } else {
+            p.unexpected("`case`, `default` or `}`")?
+        }
+        p.take(.Colon)
+        let body = p.block()?
+        let case = p.add_stmt(Stmt { kind: .Case, at: case_at, a: first, b: body, c: default })
+        if last_case == NONE { first_case = case } else { p.m.stmts[last_case].next = case }
+        last_case = case
+    }
+    p.add_stmt(Stmt { kind: .Switch, at, a: on, b: first_case })
+}
+
+// ---- expressions ------------------------------------------------------------------------------
+
+priv fn Parser.binary(mut p: Parser, op: Op, at: u32, a: u32, b: u32) -> u32 { p.add(Expr { op, at, a, b }) }
+
+/// Two operators side by side that WGSL wants parentheses between.
+@cold
+priv fn Parser.mixed(p: Parser) fails { Fault } {
+    fail Fault { at: p.here(), message: "${p.shown()} here is easy to misread: put one of the two in parentheses" }
+}
+
+priv fn Parser.expression(mut p: Parser) -> u32 fails { Fault } {
+    let first = p.unary()?
+    let mark = p.mark()
+    if mark == .And || mark == .Or || mark == .Xor {
+        let op: Op = if mark == .And { .And } else if mark == .Or { .Or } else { .Xor }
+        while p.mark() == mark {
+            let at = p.here()
+            p.at += 1
+            let right = p.unary()?
+            first = p.binary(op, at, first, right)
+        }
+        if is_operator(p.mark()) { p.mixed()? }
+        return first
+    }
+    first = p.relation(first)?
+    let mark = p.mark()
+    if mark == .AndAnd || mark == .OrOr {
+        let op: Op = if mark == .AndAnd { .AndAnd } else { .OrOr }
+        while p.mark() == mark {
+            let at = p.here()
+            p.at += 1
+            let left = p.unary()?
+            let right = p.relation(left)?
+            first = p.binary(op, at, first, right)
+        }
+    }
+    if is_operator(p.mark()) { p.mixed()? }
+    first
+}
+
+@inline
+priv fn is_operator(mark: Mark) -> bool {
+    match mark {
+        .Plus | .Minus | .Star | .Slash | .Percent | .And | .Or | .Xor | .ShiftLeft | .ShiftRight | .AndAnd | .OrOr
+        | .Less | .LessEqual | .Greater | .GreaterEqual | .Equal | .NotEqual => true,
+        _ => false,
+    }
+}
+
+/// `first`, and what it is compared with if it is.
+priv fn Parser.relation(mut p: Parser, first: u32) -> u32 fails { Fault } {
+    let left = p.shift(first)?
+    let op: Op = match p.mark() {
+        .Less => .Less,
+        .LessEqual => .LessEqual,
+        .Greater => .Greater,
+        .GreaterEqual => .GreaterEqual,
+        .Equal => .Equal,
+        .NotEqual => .NotEqual,
+        _ => { return left }
+    }
+    let at = p.here()
+    p.at += 1
+    let next = p.unary()?
+    let right = p.shift(next)?
+    p.binary(op, at, left, right)
+}
+
+/// `first`, shifted or with what is added to and multiplied by it.
+priv fn Parser.shift(mut p: Parser, first: u32) -> u32 fails { Fault } {
+    let mark = p.mark()
+    if mark == .ShiftLeft || mark == .ShiftRight {
+        let at = p.here()
+        p.at += 1
+        let by = p.unary()?
+        return p.binary(if mark == .ShiftLeft { Op.ShiftLeft } else { Op.ShiftRight }, at, first, by)
+    }
+    let sum = p.product(first)?
+    loop {
+        let mark = p.mark()
+        if mark != .Plus && mark != .Minus { break sum }
+        let at = p.here()
+        p.at += 1
+        let next = p.unary()?
+        let right = p.product(next)?
+        sum = p.binary(if mark == .Plus { Op.Add } else { Op.Subtract }, at, sum, right)
+    }
+}
+
+priv fn Parser.product(mut p: Parser, first: u32) -> u32 fails { Fault } {
+    let out = first
+    loop {
+        let op: Op = match p.mark() {
+            .Star => .Multiply,
+            .Slash => .Divide,
+            .Percent => .Remainder,
+            _ => { return out }
+        }
+        let at = p.here()
+        p.at += 1
+        let right = p.unary()?
+        out = p.binary(op, at, out, right)
+    }
+}
+
+priv fn Parser.unary(mut p: Parser) -> u32 fails { Fault } {
+    let at = p.here()
+    let op: Op = match p.mark() {
+        .Minus => .Negate,
+        .Not => .Not,
+        .Tilde => .BitNot,
+        .Star => .Deref,
+        .And => .AddressOf,
+        _ => { return p.singular()? }
+    }
+    p.at += 1
+    let a = p.unary()?
+    p.add(Expr { op, at, a })
+}
+
+/// A literal, a name, a call or a parenthesis, and the members and elements taken of it.
+priv fn Parser.singular(mut p: Parser) -> u32 fails { Fault } {
+    let at = p.here()
+    let token = p.tokens[p.at]
+    let out = match token.mark {
+        .Word => {
+            if token.data == TRUE || token.data == FALSE {
+                p.at += 1
+                p.m.numbers.push(if token.data == TRUE { 1 } else { 0 })
+                let value = (p.m.numbers.len() - 1).to_u32()
+                p.add(Expr { op: .Literal, at, ty: BOOL, value })
+            } else {
+                let name = p.name("an expression")?
+                let list = p.template_list()?
+                let callee = p.add(Expr { op: .Name, at, a: name, b: list })
+                if p.take(.OpenParen) {
+                    let first = NONE
+                    let last = NONE
+                    while !p.take(.CloseParen) {
+                        let argument = p.expression()?
+                        if last == NONE { first = argument } else { p.m.exprs[last].next = argument }
+                        last = argument
+                        if !p.take(.Comma) {
+                            p.expect(.CloseParen, ")")?
+                            break
+                        }
+                    }
+                    if name.to_u64() >= WORD_COUNT { p.m.calls.push(name) }
+                    p.add(Expr { op: .Call, at, a: callee, b: first })
+                } else {
+                    callee
+                }
+            }
+        }
+        .Number => {
+            p.at += 1
+            let (ty, bits) = literal(p.m.names.text, token)?
+            p.m.numbers.push(bits)
+            let value = (p.m.numbers.len() - 1).to_u32()
+            p.add(Expr { op: .Literal, at, b: token.data, ty, value })
+        }
+        .OpenParen => {
+            p.at += 1
+            let inside = p.expression()?
+            p.expect(.CloseParen, ")")?
+            inside
+        }
+        _ => {
+            p.unexpected("an expression")?
+            NONE
+        }
+    }
+    loop {
+        let at = p.here()
+        if p.take(.Dot) {
+            let word = p.word()
+            if word == NONE { p.unexpected("a member's name")? }
+            p.at += 1
+            out = p.add(Expr { op: .Member, at, a: out, b: word })
+        } else if p.take(.OpenBracket) {
+            let index = p.expression()?
+            p.expect(.CloseBracket, "]")?
+            out = p.add(Expr { op: .Index, at, a: out, b: index })
+        } else {
+            break out
+        }
+    }
+}
+
+// ---- numbers ----------------------------------------------------------------------------------
+
+/// The powers of ten an `f64` holds exactly.
+priv const TENS: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20
+    1e21, 1e22
+]
+
+/// A literal's type and bits.
+priv fn literal(text: [u8], token: Token) -> (u32, u64) fails { Fault } {
+    let at = token.at.to_u64()
+    let end = token.data.to_u64()
+    let bad = Fault { at: token.at, message: "`${std.text.from_utf8_lossy(text[at..end])}` is not a number" }
+    if text[at] == '0' && at + 1 < end && (text[at + 1] | 32) == 'x' { return hex_literal(text, token)? }
+    let digits: u64 = 0
+    let count: u32 = 0
+    let scale: i64 = 0
+    let floating = false
+    let i = at
+    while i < end {
+        let c = text[i]
+        if c >= '0' && c <= '9' {
+            if count < 19 {
+                digits = digits * 10 + (c - '0').to_u64()
+                if digits > 0 { count += 1 }
+                if floating { scale -= 1 }
+            } else if !floating {
+                scale += 1
+                count += 1
+            }
+        } else if c == '.' && !floating {
+            floating = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if i < end && (text[i] | 32) == 'e' {
+        floating = true
+        i += 1
+        let down = false
+        if i < end && (text[i] == '-' || text[i] == '+') {
+            down = text[i] == '-'
+            i += 1
+        }
+        let power: i64 = 0
+        let from = i
+        while i < end && text[i] >= '0' && text[i] <= '9' {
+            if power < 10_000 { power = power * 10 + (text[i] - '0').to_i64() }
+            i += 1
+        }
+        if i == from { fail bad }
+        scale += if down { -power } else { power }
+    }
+    let suffix: u8 = if i < end { text[i] } else { 0 }
+    if i + 1 < end { fail bad }
+    if suffix == 'f' || suffix == 'h' || (suffix == 0 && floating) {
+        // Exact where the digits and the power of ten both are; the standard library's elsewhere.
+        let value = if count < 16 && scale >= -22 && scale <= 22 {
+            let whole = digits.to_f64()
+            if scale < 0 { whole / TENS[(-scale).to_u64()] } else { whole * TENS[scale.to_u64()] }
+        } else {
+            std.num.parse_f64_bytes(text[at..i]) catch { std.Malformed { .. } => fail bad }
+        }
+        if suffix == 0 { return (ABSTRACT_FLOAT, value.to_bits()) }
+        if suffix == 'h' { return (F16, value.to_bits()) }
+        let narrow = std.num.parse_f32_bytes(text[at..i]) catch { std.Malformed { .. } => fail bad }
+        if !narrow.is_finite() { fail Fault { at: token.at, message: "too large for an f32" } }
+        return (F32, narrow.to_f64().to_bits())
+    }
+    if floating || (count > 1 && text[at] == '0') || (count == 1 && i - at > 1) || (digits == 0 && i - at > 1) {
+        fail bad
+    }
+    whole_literal(token, digits, scale > 0, suffix)?
+}
+
+/// An integer literal of `digits` (`over` if it has more than a `u64` holds) with `suffix`.
+priv fn whole_literal(token: Token, digits: u64, over: bool, suffix: u8) -> (u32, u64) fails { Fault } {
+    let (ty, limit) = match suffix {
+        'u' => (U32, 0xffff_ffffu64),
+        'i' => (I32, 0x7fff_ffffu64),
+        0 => (ABSTRACT_INT, 0x7fff_ffff_ffff_ffffu64),
+        _ => { fail Fault { at: token.at, message: "a number's suffix is `i`, `u`, `f` or `h`" } }
+    }
+    if over || digits > limit { fail Fault { at: token.at, message: "too large for ${scalar_name(ty)}" } }
+    (ty, digits)
+}
+
+/// Two to the power of `by`, exactly.
+priv fn two_to(by: i64) -> f64 {
+    let out: f64 = 1.0
+    for _ in 0..by.abs() { out = if by < 0 { out * 0.5 } else { out * 2.0 } }
+    out
+}
+
+/// `0x1F`, `0x1Fu`, or with a point or a power of two, a float.
+priv fn hex_literal(text: [u8], token: Token) -> (u32, u64) fails { Fault } {
+    let at = token.at.to_u64()
+    let end = token.data.to_u64()
+    let bad = Fault { at: token.at, message: "`${std.text.from_utf8_lossy(text[at..end])}` is not a number" }
+    let digits: u64 = 0
+    let over = false
+    let scale: i64 = 0
+    let floating = false
+    let i = at + 2
+    while i < end {
+        let c = text[i] | 32
+        if text[i] == '.' {
+            if floating { fail bad }
+            floating = true
+        } else if (c >= '0' && c <= '9' && text[i] <= '9') || (c >= 'a' && c <= 'f') {
+            if digits >> 60 != 0 {
+                over = true } else { digits = digits << 4 | (if c <= '9' { c - '0'
+            } else {
+                c - 'a' + 10 }).to_u64()
+            }
+            if floating { scale -= 4 }
+        } else {
+            break
+        }
+        i += 1
+    }
+    if i < end && (text[i] | 32) == 'p' {
+        floating = true
+        i += 1
+        let down = i < end && text[i] == '-'
+        if i < end && (text[i] == '-' || text[i] == '+') { i += 1 }
+        let power: i64 = 0
+        while i < end && text[i] >= '0' && text[i] <= '9' {
+            if power < 10_000 { power = power * 10 + (text[i] - '0').to_i64() }
+            i += 1
+        }
+        scale += if down { -power } else { power }
+    }
+    let suffix: u8 = if i < end { text[i] } else { 0 }
+    if i + 1 < end || i == at + 2 { fail bad }
+    if !floating { return whole_literal(token, digits, over, suffix)? }
+    if over || scale < -1000 || scale > 1000 { fail bad }
+    let value = digits.to_f64() * two_to(scale)
+    let ty = match suffix {
+        0 => ABSTRACT_FLOAT,
+        'f' => F32,
+        'h' => F16,
+        _ => { fail bad }
+    }
+    if ty == F32 && value.to_f32().to_f64() != value { fail Fault { at: token.at, message: "not exactly an f32" } }
+    (ty, value.to_bits())
+}

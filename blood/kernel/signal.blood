@@ -1,0 +1,294 @@
+/// Signals: what happened during a tick, for whoever shows it, never state.
+///
+/// A rule that does something worth seeing or hearing (an explosion, a blow landing, words said)
+/// emits a typed, plain [[Signal]] ([[Signals.emit]]) instead of leaving an entity in the world for
+/// clients to find. Signals are not world state:
+///
+/// - they are outside snapshots, state hashes, documents and the prediction's comparison, so a
+///   client that predicted the world right but a signal differently replays nothing;
+/// - they never allocate an [[EntityId]], so a wrongly predicted one shifts no id after it;
+/// - a world holds only the signals of the tick it last stepped: the next step starts with none,
+///   and a restored world has none.
+///
+/// No rule may read one to decide anything: they are the tick's output, not its input. (A rule may
+/// [[Signals.edit]] what was emitted earlier in the same tick: one blow that both knocked and harmed
+/// is one signal.) They are emitted in a fixed order, so they are a pure function of the ticks: a
+/// replay emits the same ones, and recordings need nothing for them.
+///
+/// Each says which entities it is about, and is numbered among those of its kind about the same
+/// entities in its tick. Its [[SignalKey]] is stable: the same rules emit the same keys wherever the
+/// same tick is stepped, which is how a client tells a signal it predicted from the one a server
+/// confirms.
+namespace ig.kernel
+
+/// Something that happened in a tick, for whoever shows it.
+///
+/// ```blood
+/// @derive(Copy, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+/// @ig.kernel.Signal(name: "duel.Blow", parties: "by of")
+/// pub struct Blow { by: EntityId, of: EntityId, force: f32 }
+/// ```
+@deriver(ig.kernel.derive_signal, attrs: ig.kernel.SignalAttrs, uses: [ig.kernel.EntityId, ig.kernel.Parties, ig.kernel.PartyPlaces, ig.kernel.Pod])
+pub trait Signal {
+    fn name() -> str
+    fn version() -> u32
+    /// Its name, hashed: what a [[SignalKey]] and the wire call it.
+    fn kind() -> u32
+    /// Whether it is for the driver alone (analytics), never sent to a client.
+    fn private() -> bool
+    /// Whether it is for whoever plays its first party and no other client, whatever a game's view
+    /// says.
+    fn own() -> bool
+    /// The entities it is about (who struck and who was struck, who set it off): part of its key,
+    /// and what a client asks to tell whether it is its own to predict.
+    fn parties(x: Self) -> Parties
+    /// Where in its bytes they are.
+    fn places() -> PartyPlaces
+}
+
+/// The one or two entities a signal is about, or [[NOBODY]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, Pod)
+pub struct Parties { first: EntityId, second: EntityId }
+
+pub fn Parties.has(p: Parties, id: EntityId) -> bool { p.first == id || p.second == id }
+
+/// Where in a signal's bytes the ids of its parties start ([[NO_PARTY]]: it has none there).
+@derive(Copy, Eq, Show)
+pub struct PartyPlaces { first: u64, second: u64 }
+
+pub const NO_PARTY: u64 = 0xffff_ffff
+
+/// What `@ig.kernel.Signal(..)` takes.
+pub struct SignalAttrs {
+    pub name: str = ""
+    /// Bump when the layout or the meaning changes.
+    pub version: i64 = 1
+    pub private: bool = false
+    pub own: bool = false
+    /// The fields naming its parties, at most two, with a space between.
+    pub parties: str = ""
+}
+
+/// What the schema knows about a kind of signal.
+pub struct SignalInfo {
+    name: str
+    version: u32
+    kind: u32
+    size: u64
+    private: bool
+    own: bool
+    parties: PartyPlaces
+    /// One held as bytes, as JSON.
+    json: fn([u8]) -> str
+}
+
+/// What tells one signal from every other, wherever its tick is stepped.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SignalKey {
+    /// The tick it was emitted in: the tick of the input that stepped the world.
+    tick: u64
+    kind: u32
+    /// How many signals of its kind about the same parties were emitted before it in that tick.
+    ordinal: u32
+    parties: Parties
+}
+
+/// A number made of the whole key, the same wherever it is made: what presentation seeds the dice of
+/// what it draws for one signal with.
+pub fn SignalKey.seed(key: SignalKey) -> u64 {
+    let hash = ig.math.Fnv64 {}
+    hash.write_u64(key.tick)
+    hash.write_u32(key.kind)
+    hash.write_u64(key.parties.first.raw)
+    hash.write_u64(key.parties.second.raw)
+    hash.write_u32(if ig.math.fault("kernel.signal_seed_ignores_ordinal") { 0 } else { key.ordinal })
+    hash.hash
+}
+
+/// Whether a signal is a player's own: shown as soon as its client predicts it rather than when a state
+/// carries it. `scope` is what the player's prediction answers for ([[Play.scope]], ascending); a signal is
+/// theirs where either of its parties is in it, and every one is where the scope is the whole world.
+pub fn SignalKey.is_own(key: SignalKey, scope: Option<Vec<EntityId>>) -> bool {
+    match scope {
+        .Some(ids) => [key.parties.first, key.parties.second].any({ p => p != NOBODY && is_among(ids, p) }),
+        .None => true,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SignalRow { kind: u32, ordinal: u32, parties: Parties, start: u32, end: u32 }
+
+/// The signals of one tick, in the order they were emitted.
+@derive(Eq)
+pub struct Signals {
+    priv tick: u64
+    priv rows: Vec<SignalRow>
+    priv bytes: Vec<u8>
+}
+
+pub fn Signals.new(tick: u64) -> Signals { Signals { tick, rows: [], bytes: [] } }
+
+pub fn Signals.tick(s: Signals) -> u64 { s.tick }
+
+pub fn Signals.len(s: Signals) -> u64 { s.rows.len() }
+
+pub fn Signals.is_empty(s: Signals) -> bool { s.rows.len() == 0 }
+
+/// Start over, for `tick`.
+pub fn Signals.begin(mut s: Signals, tick: u64) {
+    s.tick = tick
+    s.rows.clear()
+    s.bytes.clear()
+}
+
+/// Emit `signal` in this tick: for whoever shows it, never for a rule to read.
+pub fn Signals.emit<T: Signal + Pod>(mut s: Signals, signal: T) {
+    let start = s.bytes.len()
+    s.bytes.resize_u8(start + Pod.size<T>(), 0)
+    let into = s.bytes.view_of_mut()
+    Pod.store(signal, mut into, start)
+    s.added(Signal.kind<T>(), Signal.parties(signal), start)
+}
+
+/// Emit a signal held as bytes.
+pub fn Signals.push(mut s: Signals, kind: u32, parties: Parties, bytes: [u8]) {
+    let start = s.bytes.len()
+    s.bytes.push_bytes(bytes)
+    s.added(kind, parties, start)
+}
+
+/// Say what the bytes from `start` on are, numbered after those of their kind about the same parties.
+priv fn Signals.added(mut s: Signals, kind: u32, parties: Parties, start: u64) {
+    let ordinal: u32 = 0
+    for r in s.rows { if r.kind == kind && r.parties == parties { ordinal += 1 } }
+    s.rows.push(SignalRow { kind, ordinal, parties, start: start.to_u32(), end: s.bytes.len().to_u32() })
+}
+
+/// The key of signal `i`.
+pub fn Signals.key(s: Signals, i: u64) -> SignalKey {
+    let r = s.rows[i]
+    SignalKey { tick: s.tick, kind: r.kind, ordinal: r.ordinal, parties: r.parties }
+}
+
+/// The bytes of signal `i`.
+pub fn Signals.bytes(s: Signals, i: u64) -> [u8] from { s } { s.bytes[s.rows[i].start.to_u64()..s.rows[i].end.to_u64()] }
+
+/// Signal `i`, if it is a `T`.
+pub fn Signals.get<T: Signal + Pod>(s: Signals, i: u64) -> Option<T> {
+    if s.rows[i].kind != Signal.kind<T>() { return .None }
+    .Some(Pod.load(s.bytes, s.rows[i].start.to_u64()))
+}
+
+/// Every `T`, in the order emitted.
+pub fn Signals.all<T: Signal + Pod>(s: Signals) -> Vec<T> {
+    let out: Vec<T> = []
+    for r in s.rows { if r.kind == Signal.kind<T>() { out.push(Pod.load<T>(s.bytes, r.start.to_u64())) } }
+    out
+}
+
+/// Change, in place, every `T` this tick emitted so far. Its parties, which are its key, must stay
+/// what they were.
+pub fn Signals.edit<T: Signal + Pod + Copy>(mut s: Signals, change: (mut T) -> ()) {
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if r.kind != Signal.kind<T>() { continue }
+        let at = r.start.to_u64()
+        let value = Pod.load<T>(s.bytes, at)
+        change(mut value)
+        assert Signal.parties(value) == r.parties
+        let into = s.bytes.view_of_mut()
+        Pod.store(value, mut into, at)
+    }
+}
+
+/// Only the signals `keep` says, by their place, each with the key it had.
+pub fn Signals.filtered(s: Signals, keep: u64 -> bool) -> Signals {
+    let out = Signals.new(s.tick)
+    for i in 0..s.rows.len() {
+        if !keep(i) { continue }
+        let r = s.rows[i]
+        let start = out.bytes.len().to_u32()
+        out.bytes.push_bytes(s.bytes[r.start.to_u64()..r.end.to_u64()])
+        let ordinal = if ig.math.fault("kernel.filtered_signals_restart_ordinals") { 0 } else { r.ordinal }
+        out.rows.push(SignalRow { kind: r.kind, ordinal, parties: r.parties, start, end: out.bytes.len().to_u32() })
+    }
+    out
+}
+
+/// Hold what `from` does, in the storage already here.
+pub fn Signals.become(mut s: Signals, from: Signals) {
+    s.tick = from.tick
+    s.rows.clear()
+    s.rows.append_copy(from.rows)
+    s.bytes.clear()
+    s.bytes.append_copy(from.bytes)
+}
+
+@budget(max_steps: 200000)
+pub fn derive_signal(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let attrs = std.meta.def_attrs(s, s.target)
+        let name = std.meta.attr_str(attrs, "name", "")?
+        if name == "" {
+            fail std.meta.Refused { field: "", reason: "name it: `@ig.kernel.Signal(name: \"game.Blow\", parties: \"by of\")`" }
+        }
+        let b = std.meta.builder(s)
+        let entity = std.meta.declared_use(s, "ig.kernel.EntityId")?
+        let parties = std.meta.declared_use(s, "ig.kernel.Parties")?
+        let pod = std.meta.declared_use(s, "ig.kernel.Pod")?
+        let places = std.meta.declared_use(s, "ig.kernel.PartyPlaces")?
+        let named: Vec<str> = []
+        let written = std.meta.attr_str(attrs, "parties", "")?
+        for word in written.split(" ") { if word.len() > 0 { named.push(word.clone()) } }
+        if named.len() > 2 { fail std.meta.Refused { field: "", reason: "a signal is about two entities at most" } }
+        for party in named {
+            let known = false
+            for f in s.fields() { if f.name == party { known = true } }
+            if !known { fail std.meta.Refused { field: "", reason: "it has no field `$party` to be a party" } }
+        }
+        let x = std.meta.param(mut b, 0)
+        let raw = std.meta.u64_lit(mut b, NOBODY.raw)
+        let none = quote { $entity { raw: $raw } }
+        let first = if named.len() > 0 { let f: str = named[0].clone(); quote { $x.$f } } else { none }
+        let second = if named.len() > 1 { let f: str = named[1].clone(); quote { $x.$f } } else { none }
+        let at: Vec<std.meta.Expr> = []
+        for k in 0..2 {
+            let place = std.meta.u64_lit(mut b, if k < named.len() { 0 } else { NO_PARTY })
+            if k < named.len() {
+                for f in s.fields() {
+                    if f.name == named[k] { break }
+                    place = quote { $place + $pod.size::<$(f.ty)>() }
+                }
+            }
+            at.push(place)
+        }
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "name", overflow: .Default, body: std.meta.str_lit(mut b, name) },
+            std.meta.ImplFn { name: "version", overflow: .Default, body: std.meta.uint_lit(mut b, std.meta.attr_int(attrs, "version", 1)?.to_u64()) },
+            std.meta.ImplFn { name: "kind", overflow: .Default, body: std.meta.uint_lit(mut b, ig.math.fnv32(std.bytes.of_str(name)).to_u64()), always_inline: true },
+            std.meta.ImplFn { name: "private", overflow: .Default, body: std.meta.bool_lit(mut b, std.meta.attr_bool(attrs, "private")?) },
+            std.meta.ImplFn { name: "own", overflow: .Default, body: std.meta.bool_lit(mut b, std.meta.attr_bool(attrs, "own")?) },
+            std.meta.ImplFn { name: "parties", overflow: .Default, body: quote { $parties { first: $first, second: $second } } },
+            std.meta.ImplFn { name: "places", overflow: .Default, body: quote { $places { first: $(at[0]), second: $(at[1]) } } },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// What a schema holds of `T`; `json` writes one held as bytes: `{ bytes => std.json.encode(..) }` as a
+/// named function of the game's, since only those can be kept.
+pub fn signal_info<T: Signal + Pod>(json: fn([u8]) -> str) -> SignalInfo {
+    SignalInfo {
+        name: Signal.name<T>(), version: Signal.version<T>(), kind: Signal.kind<T>(), size: Pod.size<T>(),
+        private: Signal.private<T>(), own: Signal.own<T>(), parties: Signal.places<T>(), json,
+    }
+}
+
+/// [[signal_info]] of a `T` that is written as its fields.
+pub fn signal_told<T: Signal + Pod + std.Json>() -> SignalInfo { signal_info<T>(signal_json<T>) }
+priv fn signal_json<T: Pod + std.Json>(bytes: [u8]) -> str {
+    let signal: T = Pod.load(bytes, 0)
+    std.json.encode(signal)
+}

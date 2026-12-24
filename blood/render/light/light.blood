@@ -1,0 +1,258 @@
+/// Light and air as one part of the renderer: the sun with its shadows, the local lights, what the weather finds
+/// overhead, the air with its clouds, the light the surroundings throw back, the baked ground, water, and the lens
+/// everything is seen through. A frame goes through it in this order:
+///
+/// 1. `prepare` decides what the frame has of each and fills in the scene's lighting and the views of the shadow maps;
+/// 2. once what casts is known, `shadows.settle` and `shadows.plan` say what of the maps is drawn anew;
+/// 3. `encode_shadows`, then `air.encode` and `clouds.encode`;
+/// 4. in the scene's own pass, `clouds.draw_sky` and `shelter.draw_falling`; `water` between it and what lies over it;
+/// 5. `encode_lens` once the picture is whole.
+namespace ig.render
+
+/// The sun's disc is 0.27° across from its middle; drawn a little larger, so it reads.
+priv const SUN_DISC: f32 = 0.6
+
+pub struct Light {
+    shadows: SunShadows
+    locals: LocalLights
+    shelter: ShelterMap
+    air: AirPasses
+    clouds: CloudPicture
+    ground: GroundCache
+    probes: Probes
+    water: Water
+    temporal: Temporal
+    lens: EyeAndLook
+    /// The airs worked out so far, on the CPU: `models.outdoors(..)` is the light of a place at a time.
+    models: AirModels
+    priv sky: SkyHarmonics = SkyHarmonics {}
+    /// Where the grass is burnt.
+    priv burns: Tex
+    priv held: Held
+}
+
+/// Where a frame is seen from.
+@derive(Copy)
+pub struct LightSeen {
+    camera: Camera
+    /// The scene's picture.
+    size: Size
+    /// The camera's, without a frame's jitter.
+    view_proj: ig.math.Mat4
+    frustum: Frustum
+    /// A picture on its own: nothing of it depends on the frames before, nor changes those to come.
+    still: bool
+}
+
+pub fn LightSeen.of(camera: Camera, size: Size, still: bool) -> LightSeen {
+    let view_proj = camera.view_proj(size.width.to_f32() / size.height.to_f32())
+    LightSeen { camera, size, view_proj, frustum: Frustum.of(view_proj), still }
+}
+
+pub fn Light.new(mut core: Core) -> Light {
+    let held = Held {}
+    let burns = held.texture(mut core, .{
+        label: "burns", width: BURNS_SIZE, height: BURNS_SIZE, format: .Rg8Unorm
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+    })
+    Light {
+        shadows: SunShadows.new(mut core), locals: LocalLights.new(mut core), shelter: ShelterMap.new(mut core)
+        air: AirPasses.new(mut core), clouds: CloudPicture.new(mut core), ground: GroundCache.new(mut core)
+        probes: Probes.new(mut core), water: Water.new(mut core), temporal: Temporal.new(mut core)
+        lens: EyeAndLook.new(mut core), models: AirModels {}, burns, held
+    }
+}
+
+/// After the targets were made anew, or the settings changed: everything that depends on either. What binds the scene
+/// must be made again.
+pub fn Light.resize(mut l: Light, mut core: Core, uniforms: Uniforms, targets: Targets) {
+    let _ = l.shadows.resize(mut core)
+    let _ = l.locals.resize(mut core)
+    let _ = l.shelter.resize(mut core)
+    let _ = l.probes.resize(mut core)
+    l.clouds.resize(mut core, targets.size)
+    l.air.resize(mut core, uniforms, l.shadows, l.locals, targets.size)
+    l.water.resize(mut core, uniforms, targets)
+    l.temporal.resize(mut core, uniforms, targets)
+    l.lens.resize(mut core, targets, l.temporal)
+}
+
+/// Bindings 2, 3, 5, 6, 9 to 16 and 19 to 22 of the scene.
+pub fn Light.bind(l: Light, core: Core, mut entries: Vec<ig.gpu.BindEntry>) {
+    l.shadows.bind(core, mut entries)
+    entries.push(l.burns.at(5))
+    l.shelter.bind(mut entries)
+    l.air.bind(mut entries)
+    l.probes.bind(core, mut entries)
+    l.locals.bind(mut entries)
+}
+
+/// Decides what the frame has of all of it. `scene` comes as it was declared; left to others in it are `wind`,
+/// `clearing`, `caster_info` and `casters`, `params.x`, `look.y` to `.w`, `display` and `balance`. Whether what binds
+/// the scene must be made again.
+pub fn Light.prepare(
+    mut l: Light, mut core: Core, mut profiler: Profiler, frame: Frame, seen: LightSeen, mut views: [ViewUniform],
+    mut scene: SceneUniform,
+) -> bool {
+    let camera = seen.camera
+    let lighting = frame.lighting
+    let aspect = seen.size.width.to_f32() / seen.size.height.to_f32()
+    let shape = camera.shape(aspect)
+    l.shadows.fit(core, lighting, camera, shape, seen.still, mut views, mut scene)
+    write_lighting(mut scene, mut core, lighting)
+    let anew = l.shelter.prepare(mut core, frame.weather, camera.eye, mut views, mut scene)
+    scene.sh = if l.air.panorama is .Some(p) { p.harmonics } else { l.sky.of(mut l.models, lighting) }
+    l.clouds.prepare(mut core, .{
+        view_proj: seen.view_proj, eye: camera.eye, forward: shape.forward, clouds: scene.clouds
+        sun: xyz(scene.sun_dir), flash: scene.weather2.x
+    }, seen.still)
+    let shadowed = if l.shadows.drawn() { l.shadows.distance } else { 0.0 }
+    l.air.prepare(mut l.models, lighting, camera, shadowed, mut scene)
+    let frustum = seen.frustum
+    if frame.vfx is .Some(vfx) { l.air.send_fog(mut core, vfx.fog, camera.eye, |c, r| frustum.sees(c, r)) }
+    profiler.mark("prepare lights")
+    let set = core.settings
+    let points: [PointLight] = if frame.effects is .Some(e) { e.lights } else { [] }
+    let lamps: [Lamp] = if frame.effects is .Some(e) { e.lamps } else { [] }
+    l.locals.prepare(mut core, points, lamps, .{
+        camera: ClusterCamera.of(camera, aspect, set.lamp_distance), time: frame.time, still: seen.still
+        reach: set.lamp_distance, heroes: if set.shadows { set.hero_shadows.to_u64() } else { 0 }
+        most: set.lights.to_u64()
+    }, |c, r| frustum.sees(c, r), mut scene)
+    scene.point_info.y = lighting.lamps.clamp(0.0, 1.0)
+    l.locals.see(mut views)
+    if frame.effects is .Some(effects) {
+        if effects.veil is .Some(veil) && veil.density > 0.0 && veil.density.is_finite() {
+            scene.veil = extended(veil.color.max(ig.math.Vec3.ZERO), veil.density)
+        }
+        if effects.burns is .Some(burns) { l.send_burns(mut core, burns, mut scene) }
+    }
+    profiler.mark("prepare probes")
+    l.probes.prepare(mut core, mut l.models, lighting, scene.sh, camera.eye)
+    profiler.mark("prepare ground")
+    let _ = l.ground.prepare(mut core, camera.eye, seen.still)
+    anew
+}
+
+/// The scene's part of `lighting` that stands in it as it is.
+priv fn write_lighting(mut scene: SceneUniform, mut core: Core, lighting: Lighting) {
+    let set = core.settings
+    let sky = lighting.sky
+    let fog = lighting.fog
+    let deck = fog.deck
+    scene.sun_color = extended(lighting.sun.rgb(), ig.math.cos(SUN_DISC * (std.f32.PI / 180.0)))
+    let n: u64 = 0
+    for i in 0..lighting.lights.len() {
+        let light = lighting.lights[i] ?? continue
+        scene.light_dir[n] = extended(light.direction.normalize_or_zero(), 0.0)
+        scene.light_color[n] = extended(light.rgb(), 0.0)
+        n += 1
+    }
+    scene.zenith = extended(sky.zenith, n.to_f32())
+    scene.horizon = extended(sky.horizon, fog.haze.max(0.0))
+    scene.ground = extended(sky.ground, sky.haze.max(0.0))
+    scene.fog = vec4(fog.density.max(0.0), fog.height, fog.falloff.max(0.0), fog.sun_glow.max(0.0))
+    let decked = deck.relief > 0.0 && deck.size > 0.0
+    scene.deck = vec4(deck.height, deck.relief.max(0.0), 1.0 / deck.size.max(1.0), if decked { 1.0 } else { 0.0 })
+    scene.deck_clear = vec4(deck.clear.x, deck.clear.y, deck.clear.z.max(0.0), 0.0)
+    // As the settings draw them: none, a flat layer that casts no shadow, or marched.
+    let detail = if core.has(.Sky) { set.clouds } else { CloudDetail.Off }
+    let clouds = sky.clouds
+    scene.clouds = vec4(
+        if detail == .Off { 0.0 } else { clouds.coverage.clamp(0.0, 1.0) }, clouds.altitude, 1.0 / clouds.size.max(1.0)
+        if detail == .Marched { clouds.shadows.clamp(0.0, 1.0) } else { 0.0 }
+    )
+    scene.look.x = lighting.eye_light.max(0.0)
+    scene.params.y = lighting.ambient_occlusion.clamp(0.0, 1.0)
+    scene.params.z = lighting.rim.max(0.0)
+    scene.params.w = if sky.sun_disc { 1.0 } else { 0.0 }
+    scene.dim = night_dim(lighting.grade)
+}
+
+priv fn Light.send_burns(l: Light, mut core: Core, burns: Burns, mut scene: SceneUniform) {
+    if burns.cell <= 0.0 || burns.size == 0 { return }
+    let size = std.num.min(burns.size, BURNS_SIZE)
+    if burns.texels.len() < (burns.size * 2).to_u64() * size.to_u64() { return }
+    core.write_texture(
+        .{ texture: l.burns.texture }, burns.texels, .{ bytes_per_row: burns.size * 2 }, .{ width: size, height: size }
+    )
+    scene.burns = vec4(burns.origin.x, burns.origin.y, 1.0 / burns.cell, size.to_f32())
+}
+
+/// Draws the shadow maps: the sun's, what stands overhead, the brightest lamps'. `depth` is the depth-only passes'
+/// group 0; `draw` draws the casters of a view.
+pub fn Light.encode_shadows(
+    mut l: Light, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, depth: ig.gpu.BindGroup,
+    draw: |mut Core, mut Profiler, mut ig.gpu.RenderPass, Casters| -> (),
+) {
+    l.shadows.encode(mut core, mut encoder, mut profiler, depth, draw)
+    l.shelter.encode(mut core, mut encoder, mut profiler, depth, draw)
+    l.locals.encode_shadows(mut core, mut encoder, mut profiler, depth, l.shadows.work, draw)
+}
+
+/// What the finished picture is seen through, once `temporal.encode` resolved it where it is: the eye meters it, then
+/// what is bright glows and what is out of focus blurs. The group the composite reads it all by.
+pub fn Light.encode_lens(
+    mut l: Light, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets, bloom: bool,
+    focus: bool,
+) -> ig.gpu.BindGroup {
+    let into: Option<u64> = if l.temporal.work is .Some(work) { .Some(work.into) } else { .None }
+    l.lens.encode(mut core, mut encoder, mut profiler, targets, into)
+    let composite = targets.composite
+    let first: Option<ig.gpu.BindGroup> = .None
+    if focus && targets.focus is .Some(made) { composite = made.composite }
+    if l.temporal.reads() is .Some((picture, bright)) {
+        composite = picture
+        first = .Some(bright)
+    }
+    if bloom { encode_bloom(mut core, mut encoder, mut profiler, targets, l.lens.group, first) }
+    if focus { encode_focus(mut core, mut encoder, mut profiler, targets, l.lens.group) }
+    composite
+}
+
+/// The composite's block, and the Flat path's rows of the scene's, as far as the frame's grade and its lens say them.
+/// Its first exposure is the grade's; `a.z` and `.w` are the composite's own.
+pub fn write_grade(core: Core, targets: Targets, frame: Frame, mut scene: SceneUniform, mut post: PostUniform) {
+    let grade = frame.lighting.grade
+    let exposure = ig.math.powf(2.0, grade.exposure)
+    let contrast = grade.contrast.max(0.1)
+    let saturation = grade.saturation.max(0.0)
+    let linear = core.settings.tone_mapping == .Linear
+    scene.display = vec4(exposure, contrast, saturation, 0.0)
+    scene.balance = extended(white_balance(grade.temperature, grade.tint), if linear { 1.0 } else { 0.0 })
+    post.balance = scene.balance
+    post.dim = night_dim(grade)
+    post.a.x = exposure
+    post.a.y = if blooms(core, frame.lighting) { grade.bloom.clamp(0.0, 1.0) } else { 0.0 }
+    post.grade = vec4(contrast, saturation, grade.vignette.max(0.0), targets.bloom_down.len().to_f32())
+    post.lens = vec4(BLOOM_THRESHOLD, BLOOM_KNEE, 0.0, 0.0)
+    if focus_of(core, targets, frame.lens) is .Some(focus) {
+        post.lens.z = focus.distance
+        post.lens.w = focus.aperture
+    }
+}
+
+/// Whether what is bright glows in this frame.
+pub fn blooms(core: Core, lighting: Lighting) -> bool { core.settings.bloom && lighting.grade.bloom > 0.0 }
+
+/// What the frame is focused on, when it is drawn with a depth of field.
+pub fn focus_of(core: Core, targets: Targets, lens: Lens) -> Option<Focus> {
+    let f = lens.focus ?? return .None
+    let sharp = f.aperture <= 0.0 || f.distance <= 0.0 || !f.distance.is_finite()
+    if sharp || targets.focus is .None || !core.caps.float { return .None }
+    .Some(f)
+}
+
+pub fn Light.walk(l: Light, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    l.held.walk(mut walk, gpu, .Tables)
+    l.shadows.walk(mut walk, gpu)
+    l.locals.walk(mut walk, gpu)
+    l.shelter.walk(mut walk, gpu)
+    l.air.walk(mut walk, gpu)
+    l.clouds.walk(mut walk, gpu)
+    l.ground.walk(mut walk, gpu)
+    l.probes.walk(mut walk, gpu)
+    l.water.walk(mut walk, gpu)
+    l.temporal.walk(mut walk, gpu)
+    l.lens.walk(mut walk, gpu)
+}

@@ -1,0 +1,271 @@
+/// The flight log: what this client saw and did, frame by frame.
+///
+/// The server records the world, which replays bit for bit, but it cannot know what a player's screen showed: where
+/// the prediction put them, where the timeline drew everyone else, when a state arrived late, a correction snapped
+/// them back, the link stalled or the GPU refused a pipeline. That lives here, on the client: every frame it writes
+/// a line ([[Flight.frame]]) of what it held (what is the client's to say), with what happened during the frame
+/// ([[Flight.event]]).
+///
+/// The log is JSONL: a header line (`"flight": 1`, then what the client [[Flight.describe]]s), then one object a
+/// frame with at least `frame` and `t_ms`, and its `events`. In a browser the last [[BROWSER_FRAMES]] frames are
+/// kept, for the client to send when a moment is worth looking at ([[Flight.dump]]) and for the page to take
+/// ([[Flight.since]]). The driver of a headless client takes every line as it is written ([[Flight.stream]]). What
+/// the client was given, rather than what it saw, is the [[Journal]]'s.
+///
+/// **When it records.** In a browser it is opt-in: off for players by default ([[Flight.set_recording]], the
+/// player's choice), on wherever the page needs it ([[Flight.require]]: it keeps its journal, which a replay
+/// compares itself against, or its address asks for it). A headless client sets it on. While it is off no frame is
+/// written and the client makes nothing of one ([[Flight.is_recording]]): no line, no events, no JSON at all.
+///
+/// **What any client writes in it** is here too; what a line says of the game is the game's: how long the frame's
+/// parts took ([[Laps]], the line's `ms`) and, finer, each layer's share of a part ([[Costs]]); the link and the
+/// netcode ([[Network]]), and why a state was not what the prediction had ([[miss]]); each correction of the
+/// player's own position ([[Flight.correction]]), each cue played and withdrawn ([[Flight.cues]]); what looks wrong
+/// ([[Anomalies]]), when the log goes to the server by itself ([[Reports]]) and with pictures ([[Shots]]); the pace
+/// of the frames, for a stats panel ([[FramePace]]).
+namespace ig.web
+
+/// Frames a browser keeps.
+pub const BROWSER_FRAMES: u64 = 3600
+
+/// The event a correction of the player's own position is ([[Flight.correction]]).
+pub const CORRECTION: str = "correction"
+
+/// A runaway source (an error every frame) must not grow a frame without bound.
+priv const MOST_EVENTS: u64 = 256
+
+/// A glance at a picture the renderer presented: its frame's number, its mean luma (0..1) and the shares of its
+/// pixels nearly black and nearly white ([[Anomalies]] judges them).
+@derive(Copy, Eq, Show)
+pub struct Glance { frame: u64, mean: f32, dark: f32, bright: f32 }
+
+pub struct Flight {
+    /// What the layers of this frame's parts cost.
+    pub costs: Costs = Costs {}
+    priv recording: bool = false
+    /// Whether the page needs frames whatever the player chose ([[Flight.require]]).
+    priv required: bool = false
+    priv header: Vec<(str, std.json.Value)> = []
+    /// The newest frames as JSON lines, oldest first, at most `keep`.
+    priv frames: std.VecDeque<str> = std.VecDeque.new()
+    priv keep: u64 = BROWSER_FRAMES
+    /// Lines for the driver of a headless client, none unless it asked for them.
+    priv written: Option<str> = .None
+    /// Frames written so far (the next frame's number).
+    priv frame: u64 = 0
+    /// Frames no longer kept.
+    priv dropped: u64 = 0
+    /// What happened since the last frame was written.
+    priv events: Vec<std.json.Value> = []
+    /// The page's clock when the first frame was written.
+    priv started_ms: Option<f64> = .None
+}
+
+pub fn Flight.new() -> Flight { Flight {} }
+
+/// Whether frames are written: while not, nothing of one need be made.
+pub fn Flight.is_recording(f: Flight) -> bool { f.recording }
+
+/// Writes frames from now on, or stops (what is kept stays, for a report).
+pub fn Flight.set_recording(mut f: Flight, on: bool) { f.recording = on }
+
+/// The page needs every frame whatever the player chose (its journal is kept, or `?flight=1`): recording starts now
+/// and stays on.
+pub fn Flight.require(mut f: Flight) {
+    f.required = true
+    f.recording = true
+}
+
+pub fn Flight.is_required(f: Flight) -> bool { f.required }
+
+/// Sets fields of the header (who plays where, the build): written with every dump, and for a driver when the first
+/// frame goes out.
+pub fn Flight.describe(mut f: Flight, move fields: std.json.Value) {
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            f.header.retain { one => one.0 != key }
+            f.header.push((key.clone(), values.get(i).clone()))
+        }
+    }
+}
+
+/// Keeps at most `frames` frames in memory, and hands every line (the header first) to [[Flight.take_written]] as it
+/// is written (a headless client's file).
+pub fn Flight.stream(mut f: Flight, frames: u64) {
+    f.keep = frames
+    f.written = .Some("")
+}
+
+/// The lines written since this was last called, for a driver that asked for them ([[Flight.stream]]).
+pub fn Flight.take_written(mut f: Flight) -> str {
+    let written = f.written.take()
+    if written is .Some(_) { f.written = .Some("") }
+    move written ?? ""
+}
+
+/// Something happened during this frame: `kind` and its fields, written with the frame.
+pub fn Flight.event(mut f: Flight, kind: str, move fields: std.json.Value) {
+    if !f.recording || f.events.len() >= MOST_EVENTS { return }
+    let event = fields_of(fields)
+    // Its own `kind`, unless its fields say one.
+    add_unless(mut event, "kind", ig.kernel.json_str(kind))
+    f.events.push(event.finish())
+}
+
+/// What happened since the last frame was written, so far.
+pub fn Flight.pending(f: Flight) -> [std.json.Value] from { f } { f.events }
+
+/// Writes this frame: `fields` (an object), with its number (`frame`), the page time since the first frame (`t_ms`)
+/// and the `events` since the last. `fields`' own `frame` and `t_ms` stay, its own `events` only without any.
+pub fn Flight.frame(mut f: Flight, now_ms: f64, move fields: std.json.Value) {
+    if !f.recording { return }
+    let started = f.started_ms ?? now_ms
+    f.started_ms = .Some(started)
+    if f.frame == 0 && f.written is .Some(_) { f.write(f.header_line()) }
+    let text = frame_line(fields, f.frame, round(now_ms - started, 1), std.mem.take(mut f.events))
+    if f.written is .Some(_) { f.write(text) }
+    f.frame += 1
+    f.frames.push_back(text)
+    while f.frames.len() > f.keep {
+        let _ = f.frames.pop_front()
+        f.dropped += 1
+    }
+}
+
+priv fn Flight.write(mut f: Flight, line: str) {
+    let written = f.written.take() ?? ""
+    written.push(line)
+    written.push("\n")
+    f.written = .Some(written)
+}
+
+priv fn frame_line(move fields: std.json.Value, frame: u64, t_ms: f64, move events: Vec<std.json.Value>) -> str {
+    let line = fields_of(fields)
+    add_unless(mut line, "frame", count(frame))
+    add_unless(mut line, "t_ms", number(t_ms))
+    if events.len() > 0 { add_field(mut line, "events", list_of(events)) }
+    line_of(line.finish())
+}
+
+/// The log as kept: the header line, then the frames, one JSON object a line.
+pub fn Flight.dump(f: Flight) -> str { f.since(0) }
+
+/// The log as kept, ending with why the client stopped (`{"stopped": why}`).
+pub fn Flight.dump_stopped(f: Flight, why: str) -> str { "${f.dump()}{\"stopped\":${std.json.encode(why)}}\n" }
+
+/// The frames kept from frame number `from` on, as JSONL, header first: what a tool that reads the log as it grows
+/// takes each time (frames let go before it read them are not there).
+pub fn Flight.since(f: Flight, from: u64) -> str {
+    let text = f.header_line()
+    for i in from.saturating_sub(f.dropped)..f.frames.len() {
+        text.push("\n")
+        if f.frames.get(i) is .Some(line) { text.push(line) }
+    }
+    text.push("\n")
+    text
+}
+
+/// The header line as it stands now (who played where, as far as known).
+pub fn Flight.header_line(f: Flight) -> str {
+    let line = std.json.object()
+    line.push("flight", count(1))
+    for one in f.header { line.push(one.0, one.1) }
+    line.push("frames_dropped", count(f.dropped))
+    line_of(line.finish())
+}
+
+/// Frames written so far.
+pub fn Flight.frames(f: Flight) -> u64 { f.frame }
+
+// ---- What any client writes ----
+
+/// A correction of the player's own position, into this frame's events: its cause, its tick, how far it moved them
+/// and from where to where.
+pub fn Flight.correction(mut f: Flight, c: ig.client.Correction) {
+    if !f.recording { return }
+    f.event(CORRECTION, ig.kernel.json_object([
+        ("cause", ig.kernel.json_str(cause_name(c.cause))), ("tick", count(c.tick))
+        ("distance", number(round(c.distance().to_f64(), 3))), ("predicted", point(c.predicted)), ("now", point(c.now))
+    ]))
+}
+
+/// A correction's cause as the records name it.
+pub fn cause_name(cause: ig.client.Cause) -> str {
+    match cause { .Misprediction => "misprediction", .Disturbance => "disturbance" }
+}
+
+/// Into this frame's events: every cue whose moment came this frame (`due`: its kind as `signals` has it, its tick
+/// and parties, whether it is the player's own and came from the prediction), and every one withdrawn: what a trace
+/// reads to tell a cue played twice, or one predicted and never taken back, from what happened.
+pub fn Flight.cues(
+    mut f: Flight, signals: [ig.kernel.SignalInfo], due: [ig.client.Shown], withdrawn: [ig.kernel.SignalKey]
+) {
+    if !f.recording { return }
+    for s in due {
+        let cue = cue_fields(signals, s.key)
+        cue.push("own", .Bool { value: s.own })
+        cue.push("predicted", .Bool { value: s.predicted })
+        f.event("cue", cue.finish())
+    }
+    for key in withdrawn { f.event("withdrawn", cue_fields(signals, key).finish()) }
+}
+
+priv fn cue_fields(signals: [ig.kernel.SignalInfo], key: ig.kernel.SignalKey) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    let name = "?"
+    for one in signals { if one.kind == key.kind { name = one.name.clone() } }
+    out.push("signal", ig.kernel.json_str(name))
+    out.push("tick", count(key.tick))
+    out.push("parties", ig.kernel.json_list([count(key.parties.first.raw), count(key.parties.second.raw)]))
+    out.push("ordinal", count(key.ordinal.to_u64()))
+    out
+}
+
+// ---- What a frame took ----
+
+/// How long each part of a frame took, on the page's clock (ms): the line's `ms`, and what the page's thread spent
+/// on the frame ([[Laps.cpu_ms]]).
+pub struct Laps {
+    /// Kept over frames, `used` of them this frame's.
+    priv laps: Vec<Spent> = []
+    priv used: u64 = 0
+    priv at: Option<f64> = .None
+}
+
+priv struct Spent { name: str, ms: f64 }
+
+/// The frame starts at `now` (none, not known): its parts are timed from here, and its `costs` counted afresh.
+pub fn Laps.start(mut l: Laps, mut costs: Costs, now: Option<f64>) {
+    l.used = 0
+    l.at = now
+    costs.begin()
+}
+
+/// A part of the frame (`phase`) ended at `now`.
+pub fn Laps.lap(mut l: Laps, phase: str, now: Option<f64>) {
+    let .Some(now) = now else { return }
+    let before = l.at
+    l.at = .Some(now)
+    let .Some(before) = before else { return }
+    if l.used == l.laps.len() { l.laps.push(Spent { name: phase.clone(), ms: 0.0 }) }
+    if l.laps[l.used].name != phase { l.laps[l.used].name = phase.clone() }
+    l.laps[l.used].ms = now - before
+    l.used += 1
+}
+
+/// The page's thread's time in the frame so far: its parts' laps together (none before one).
+pub fn Laps.cpu_ms(l: Laps) -> Option<f64> {
+    if l.used == 0 { return .None }
+    let ms: f64 = 0.0
+    for i in 0..l.used { ms += l.laps[i].ms }
+    .Some(ms)
+}
+
+/// The laps for the line (`ms`: each part's, to a hundredth), none before one.
+pub fn Laps.line(l: Laps) -> Option<std.json.Value> {
+    if l.used == 0 { return .None }
+    let out = std.json.object()
+    for i in 0..l.used { out.push(l.laps[i].name, number(round(l.laps[i].ms, 2))) }
+    .Some(out.finish())
+}

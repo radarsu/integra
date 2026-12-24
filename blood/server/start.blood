@@ -1,0 +1,241 @@
+/// What a server opens before anything runs: its way to the control plane, which is in a lone server and a control
+/// server itself, with its accounts, and elsewhere for a node; and what it says of itself in its log.
+namespace ig.server
+
+/// The plane of what `o` says this server is, and what the passwords of a control plane it carries are looked at by. One
+/// that carries it starts the game over if what is kept is another build's.
+priv fn open_plane(o: Options, terms: Terms, commit: Option<str>, move rules: ig.control.ControlGame) -> (Plane, Option<ig.control.Hashers>)
+    needs { ServerHost, ig.host.Backend } fails { CannotServe } {
+    let build = ig.cluster.Build {
+        game: terms.game.clone(), schema: terms.schema, protocol: ig.protocol.PROTOCOL_VERSION, commit: commit.clone(),
+    }
+    let config = ig.control.ControlConfig {
+        db: o.control_place(), build: build.clone(),
+        regions: [ig.cluster.Region { id: 1, name: LOCAL_REGION.clone(), latitude: 0, longitude: 0 }],
+        home: LOCAL_REGION.clone(), seed: o.seed, level: o.level.clone(), max_characters: o.max_characters.to_u64(),
+        max_founded: o.max_founded, seed_admin: o.seed_admin.clone(), lease: o.lease_secs.to_u64() * SECOND,
+        grace: o.grace_secs.to_u64() * SECOND, follow: o.follow_secs.to_u64() * SECOND,
+    }
+    let info = ig.cluster.NodeInfo {
+        r#region: LOCAL_REGION.clone(), url: "ws://${o.addr}/ws", build,
+        // Nobody else is in a lone server's fleet: it is never dialed.
+        peer: ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(0) },
+        capacity: o.max_players,
+    }
+    match o.role {
+        .Standalone => {
+            let control = manned(config, move rules, o)?
+            let (plane, hashers) = Plane.alone(move control, move info) catch {
+                std.sys.IoError { kind, .. } => fail CannotServe { why: "the control plane: $kind" },
+                why => fail CannotServe { why: "the control plane: $why" },
+            }
+            (plane, .Some(hashers))
+        },
+        .Control => {
+            let key = shared_key(o)?
+            config.regions = regions_of(o)?
+            config.home = o.home_region.clone() ?? config.regions[0].name.clone()
+            // Those who hold its leases may still be there: they have a lease's time to say so.
+            config.adopt = config.lease
+            let at = said_address("--control-addr", .Some(o.control_addr.clone()))?
+            let control = manned(config, move rules, o)?
+            let (plane, hashers) = Plane.control(key, move control, at) catch { why =>
+                fail CannotServe { why: "--control-addr `${o.control_addr}`: ${why.kind}" }
+            }
+            (plane, .Some(hashers))
+        },
+        .Node => {
+            let key = shared_key(o)?
+            let control = said_address("--control", o.control)?
+            info.peer = ig.cluster.Endpoint { at: said_address("--peer-addr", o.peer_addr)? }
+            info.r#region = o.r#region.clone() ?? ""
+            info.url = o.public_url.clone() ?? ""
+            if info.r#region == "" { fail CannotServe { why: "a node needs --region <name>" } }
+            if info.url == "" { fail CannotServe { why: "a node needs --public-url <ws url>" } }
+            let plane = Plane.node(key, ig.cluster.Endpoint { at: control }, move info) catch { why =>
+                fail CannotServe { why: "--peer-addr `${o.peer_addr ?? ""}`: ${why.kind}" }
+            }
+            (plane, .None)
+        },
+    }
+}
+
+/// The address `option` needs to say.
+priv fn said_address(option: str, given: Option<str>) -> std.sys.SocketAddr fails { CannotServe } {
+    let .Some(text) = given else { fail CannotServe { why: "$option <address:port> is needed" } }
+    address_of(option, text) catch { why => fail CannotServe { why: why.why } }
+}
+
+priv fn shared_key(o: Options) -> ig.cluster.FleetKey needs { std.sys.Fs } fails { CannotServe } {
+    let read = if o.fleet_key_file is .Some(path) {
+        try ig.cluster.FleetKey.from_file(path)
+    } else if o.fleet_key is .Some(text) {
+        try ig.cluster.FleetKey.from_hex(text)
+    } else {
+        fail CannotServe { why: "the fleet key is needed: --fleet-key-file <path>, or INTEGRA_FLEET_KEY (hex)" }
+    }
+    match read { .Ok(key) => key, .Err(why) => fail CannotServe { why: "$why" } }
+}
+
+/// The fleet's regions.
+priv fn regions_of(o: Options) -> Vec<ig.cluster.Region> needs { std.sys.Fs } fails { CannotServe } {
+    let .Some(path) = o.regions else { fail CannotServe { why: "a control server needs --regions <file>" } }
+    let text = std.sys.Fs.read(path) catch { why => fail CannotServe { why: "--regions $path: ${why.kind}" } }
+    let value = std.json.Value.parse_bytes(text) catch { why => fail CannotServe { why: "--regions $path: ${why.format()}" } }
+    let list = match from_json<Vec<ig.cluster.Region>>(value) {
+        .Ok(list) => list,
+        .Err(why) => fail CannotServe { why: "--regions $path: $why" },
+    }
+    if list.len() == 0 { fail CannotServe { why: "--regions names no region" } }
+    list
+}
+
+/// The control plane `config` says, with its admins.
+priv fn manned(config: ig.control.ControlConfig, move rules: ig.control.ControlGame, o: Options) -> ig.control.Control
+    needs { ServerHost, ig.host.Backend } fails { CannotServe } {
+    let control = open_control(config, move rules, o)?
+    let seeded = try seed_admins(mut control, o)
+    if seeded is .Err(why) {
+        control.close()
+        fail CannotServe { why: why.why.clone() }
+    }
+    control
+}
+
+/// Player analytics, and what writes them; none unless they are kept.
+priv fn open_analytics(o: Options, commit: Option<str>, port: u16) -> (ig.analytics.Sink, Option<ig.analytics.Writer>)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if o.no_analytics || o.ephemeral || o.role is .Control { return (ig.analytics.Sink.off(), .None) }
+    let dir = o.analytics_dir.clone() ?? o.beside_worlds("analytics")
+    note("player analytics written under $dir")
+    let node = "${o.r#region ?? LOCAL_REGION}-$port"
+    let (sink, writer) = ig.analytics.Sink.open(ig.analytics.Config { dir, node, build: commit.clone() ?? "unknown" })
+    (sink, .Some(writer))
+}
+
+priv fn open_control(config: ig.control.ControlConfig, move rules: ig.control.ControlGame, o: Options) -> ig.control.Control
+    needs { ServerHost, ig.host.Backend } fails { CannotServe } {
+    // Only a lone server has the worlds beside it: a node finds out when it is to load one.
+    let unfit: Option<str> = if o.role is .Standalone { unfit_world(config.build.game, config.build.schema) } else { .None }
+    let why: str = if unfit is .Some(why) { why.clone() } else {
+        match move (try ig.control.Control.open(config, rules.clone(), ig.control.Moment.now())) {
+            .Ok(control) => return control,
+            .Err(.Incompatible(why)) => why,
+            .Err(.Failed(why)) => fail CannotServe { why },
+        }
+    }
+    note("stored data does not fit this build ($why); starting the game over")
+    note(ig.control.start_over(config, rules, o.seed_admin, ig.control.Moment.now()) catch {
+        why => fail CannotServe { why: "$why" },
+    })
+    // A control server keeps no worlds: its nodes are told to erase theirs.
+    if o.role is .Standalone {
+        erase_worlds() catch { why => fail CannotServe { why: "the stored worlds could not be erased: $why" } }
+    }
+    ig.control.Control.open(config, move rules, ig.control.Moment.now()) catch { why => fail CannotServe { why: "$why" } }
+}
+
+/// Makes the directory a session is recorded in.
+fn make_record_dir(dir: str) needs { std.sys.Fs } fails { CannotServe } {
+    std.sys.Fs.make_dir_all(dir) catch { why => fail CannotServe { why: "cannot record to $dir: ${why.kind}" } }
+}
+
+/// Makes `--admin` admins, and seeds `--seed-admin`.
+priv fn seed_admins(mut control: ig.control.Control, o: Options) needs { ServerHost } fails { CannotServe } {
+    let now = ig.control.Moment.now()
+    let missing = control.grant_admin(o.admins) catch { why => fail CannotServe { why: "--admin: $why" } }
+    if missing.len() > 0 {
+        let names = std.text.join(missing, ", ")
+        fail CannotServe { why: "--admin names accounts that do not exist: $names" }
+    }
+    if o.seed_admin is .Some(name) {
+        let (password, line): (str, str) = if o.seed_admin_password is .Some(password) {
+            (password.clone(), "uses the configured password")
+        } else {
+            let path = "${o.control_file()}.admin-password"
+            let password = saved_password(path) catch { why => fail CannotServe { why: "admin password file $path: $why" } }
+            (password, "password is saved in $path")
+        }
+        control.seed_admin(name, password, now) catch {
+            std.os.Errno { .. } => fail CannotServe { why: "--seed-admin $name: no randomness to be had" },
+            ig.protocol.NotAllowed { why } => fail CannotServe { why: "--seed-admin $name: $why" },
+            why => fail CannotServe { why: "--seed-admin $name: $why" },
+        }
+        note("admin account `$name` $line")
+    }
+    let admins = control.admins()
+    let names = if admins.len() == 0 { "none" } else { std.text.join(admins, ", ") }
+    note("${control.count()} accounts (admins: $names)")
+}
+
+/// The password kept at `path`, made and kept there if there is none. Starts at the same time keep the first one: only
+/// a complete file is ever there.
+fn saved_password(path: str) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return password_in(path)? }
+    if (try std.text.rsplit_once(path, "/")) is .Ok(at) && at.before != "" { std.sys.Fs.make_dir_all(at.before)? }
+    let random = ig.cluster.token() catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, path),
+    }
+    let (password, temporary) = (random[..32].clone(), "$path-${random[32..]}.tmp")
+    let file = std.sys.Fs.open(temporary, .CreateNew)?
+    let published: Result<(), std.sys.IoError> = try {
+        // Nobody but who runs the server reads it.
+        if (try std.os.fchmod(file.borrow().raw_fd(), 0o600)) is .Err(_) { fail std.sys.io(.Denied, temporary) }
+        std.sys.Fs.write_all(file, std.bytes.of_str("$password\n"))?
+        std.sys.Fs.sync(file, .Stable)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))?
+    }
+    std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.remove(temporary)?
+    match published {
+        .Ok(_) => password,
+        // Another start was first.
+        .Err(why) => if why.kind is .Exists { password_in(path)? } else { fail why },
+    }
+}
+
+priv fn password_in(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.trim_end(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
+}
+
+/// What a server says of itself once it listens.
+priv fn announce(o: Options, setup: Setup, terms: Terms, tick_hz: u32, port: u16, sizes: Vec<(str, PartSize)>)
+    needs { std.sys.Stdio, ig.host.Backend } {
+    if o.role is .Control {
+        note("the control plane of ${terms.game} on http://${o.addr} (/session, /partitions, /api/fleet, /api/fleet/move, /data), port $port; nodes connect to ${o.control_addr}")
+        return
+    }
+    let kind = if o.role is .Node { "node" } else { "standalone server" }
+    note("${terms.game} on http://${o.addr} as a $kind (ws /ws, api /api/status /api/fleet /api/world /api/tools /api/op, public /partitions /data, players' /api/flight /api/shots /api/journal /api/events), port $port")
+    note("/api/* ${if o.token() is .Some(_) { "needs the admin token" } else { "answers loopback only" }}")
+    if setup.keeps_worlds {
+        note("worlds kept in ${ig.host.Backend.location()}, saved every ${o.save_every_secs} s and journaled every tick")
+    } else {
+        note("worlds not saved")
+    }
+    if o.no_webtransport { note("no WebTransport: WebSocket only") }
+    note("$tick_hz ticks a second, states to clients ${tick_hz / setup.state_every} a second")
+    if !setup.link.is_none() {
+        let cap = if o.sim_kbps > 0 { "${o.sim_kbps} kbps cap" } else { "no bandwidth cap" }
+        note("simulating ${o.sim_latency_ms} ms + 0..${o.sim_jitter_ms} ms one-way latency, ${o.sim_loss_percent}% loss and $cap to every client")
+    }
+    if setup.record is .Some(dir) { note("recording to $dir") }
+    let parts = [("${size.0} ${size.1.whole >> 10} kB (${size.1.brotli >> 10} kB brotli)") for size in sizes]
+    let list = std.text.join(parts, ", ")
+    note("data from ${setup.data}, served at /data/<part>.idata: $list")
+}
+
+/// Opens the game in the default browser of the machine the server runs on. A failure is said and left at that: the
+/// server runs either way.
+priv fn open_browser(port: u16) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let url = "http://localhost:$port"
+    let script = match std.os.target() {
+        .Windows => "start $url",
+        .MacOs => "open $url",
+        _ => "xdg-open $url >/dev/null 2>&1 &",
+    }
+    if (try std.sys.Process.run_status(std.sys.shell_command(script))) is .Err(why) {
+        note_trouble("cannot open a browser at $url: $why")
+    }
+}

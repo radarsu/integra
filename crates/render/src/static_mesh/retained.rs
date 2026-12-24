@@ -147,6 +147,14 @@ pub(super) fn sized(device: &wgpu::Device, label: &'static str, count: usize, us
     }
 }
 
+/// Whether one mesh can stand for all of `data`. A merged mesh draws without its instances: one of
+/// another gloss, one dissolving into its impostor (`MeshInstance::dissolved`) and one giving way to
+/// the subject (`MeshInstance::giving_way`) have to keep their own.
+pub(super) fn mergeable(data: &[MeshInstance]) -> bool {
+    data.iter()
+        .all(|i| i.color[3] == data[0].color[3] && i.transform[0][3] == 0.0 && i.transform[1][3] == 0.0)
+}
+
 pub(super) fn merge(device: &wgpu::Device, queue: &wgpu::Queue, source: &MergeSource, data: &[MeshInstance]) -> Option<Merged> {
     if data.len() < 2 {
         return None;
@@ -158,14 +166,7 @@ pub(super) fn merge(device: &wgpu::Device, queue: &wgpu::Queue, source: &MergeSo
         .checked_mul(vertex_bytes)?
         .checked_add(source.indices.len() * 4)?
         .checked_mul(data.len())?;
-    // A merged mesh draws without its instances: one dissolving into its impostor
-    // (`MeshInstance::dissolved`) or giving way to the subject (`MeshInstance::giving_way`) has to
-    // keep its own.
-    if bytes > MAX_MERGED_BYTES
-        || data
-            .iter()
-            .any(|i| i.color[3] != data[0].color[3] || i.transform[0][3] != 0.0 || i.transform[1][3] != 0.0)
-    {
+    if bytes > MAX_MERGED_BYTES || !mergeable(data) {
         return None;
     }
     let count = source.vertices.len() * data.len();

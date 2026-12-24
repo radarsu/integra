@@ -502,7 +502,9 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     (crate::soft_half::MODULE, BOTH, &[wgsl!("soft_half.wgsl"), wgsl!("soft_half_depth.wgsl")]),
     (crate::soft_half::MODULE_MSAA, &[Tier::High], &[wgsl!("soft_half.wgsl"), wgsl!("soft_half_depth_msaa.wgsl")]),
     // The atmosphere's tables and the volumetric light (air.rs): compute, so `High` only.
-    ("air", &[Tier::High], scene![wgsl!("air_luts.wgsl")]),
+    // The volume binds the shadow map whatever the settings (its light says whether there is one),
+    // so a variant without shadows has the map's file too.
+    ("air", &[Tier::High], scene![wgsl!("shadows.wgsl").when(When::Shadows(false)), wgsl!("air_luts.wgsl")]),
     // The water's depth pyramid (water.rs): compute, so `High` only; one module per depth buffer
     // kind (single-sampled or multisampled).
     ("water depth", &[Tier::High], &[wgsl!("water_depth.wgsl"), wgsl!("water_hiz.wgsl")]),
@@ -892,6 +894,45 @@ mod tests {
                         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
                     validator
                         .validate(&module)
+                        .unwrap_or_else(|e| panic!("{label} at {tier:?}, {variant:?}: {}", e.emit_to_string(&code)));
+                }
+            }
+        }
+    }
+
+    /// Every module a tool is given ([`shaders`]) compiles, whatever is switched off: those the
+    /// renderer only makes whole as well.
+    #[test]
+    fn every_module_a_tool_is_given_parses_with_any_feature_off() {
+        let full = Variant::FULL;
+        let plain = Variant {
+            flat: false,
+            clouds: CloudDetail::Off,
+            shadows: false,
+            ao: false,
+            shelter: false,
+            lens: false,
+            effects: EffectDetail::Low,
+            skin: false,
+            packed: false,
+        };
+        let variants = [
+            Variant { flat: true, ..full },
+            Variant { clouds: CloudDetail::Off, ..full },
+            Variant { shadows: false, ..full },
+            Variant { ao: false, ..full },
+            Variant { shelter: false, ..full },
+            Variant { lens: false, ..full },
+            Variant { effects: EffectDetail::Low, ..full },
+            Variant { skin: false, ..full },
+            Variant { packed: false, ..full },
+            plain,
+            Variant { flat: true, ..plain },
+        ];
+        for tier in [Tier::Fallback, Tier::High] {
+            for variant in variants {
+                for (label, code) in shaders(tier, variant) {
+                    naga::front::wgsl::parse_str(&code)
                         .unwrap_or_else(|e| panic!("{label} at {tier:?}, {variant:?}: {}", e.emit_to_string(&code)));
                 }
             }

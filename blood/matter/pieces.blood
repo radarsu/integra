@@ -1,0 +1,320 @@
+/// A lump of matter in pieces ([[Lump]]): what a falling mass is drawn as, whole while it falls and breaking where it
+/// lands. The output is [[ig.fracture]]'s ([[ig.fracture.Fractured]]: one mesh ordered by piece, each piece measured),
+/// which the renderer's shattered meshes draw. Presentation only: nothing feeds the simulation.
+///
+/// **Cells** ([[Lump.cells]]). The lump's box is scattered with sites from a seed ([[ig.fracture.Sites.scatter]]),
+/// gathered round the middle of its bottom, where it will strike: small pieces there, big ones above. Each site off the
+/// matter is moved onto its nearest solid voxel, and each solid voxel is in its nearest site's cell.
+///
+/// **One surface net for all the pieces** ([[Lump.pieces]]). The matter's own surface nets (`mesh.blood`), with each
+/// cell a solid of its own: a quad across every voxel edge whose two voxels are in different cells or one is empty, on
+/// each side of it a cell's. The vertex of a cube of the net (between eight voxel centres: a [[Knot]]) is worked out once
+/// for every piece that has one there: on the lump's outside, exactly where the matter's own surface nets put it (the
+/// mean of its crossings with the air, at the matter's fill heights); inside, the middle of its break edges. So the
+/// pieces' outsides are the lump's own skin cut along the cells, their breaks meet face to face, and held whole they
+/// show no crack: every point two pieces share is the same point in both.
+///
+/// **Look.** The skin as the matter is drawn (`paint.blood`), occluded by the lump itself (it is seen as it falls,
+/// alone), and every piece's normal on its skin the whole's. A break is fresh matter: its materials' colour shaded as
+/// freshly dug, no grass on it, a little occluded, lit flat by its own faces.
+///
+/// Run on a worker, never where a frame is drawn: the largest island the collapse finds takes milliseconds.
+namespace ig.matter
+
+/// No piece: a voxel that is not solid.
+pub const NO_PIECE: u16 = 0xffff
+/// The occlusion of a fresh break: a crack's inside, a little shaded.
+priv const BREAK_OCCLUSION: f32 = 0.85
+
+/// Which piece each of the lump's voxels is in (see the module docs): `count` cells (fewer only if it has fewer solid
+/// voxels), from `seed`; [[NO_PIECE]] for a voxel that is not solid. `voxel`: the matter's voxel size, metres.
+pub fn Lump.cells(l: Lump, voxel: f32, count: u64, seed: u64) -> Vec<u16> {
+    let s = voxel * l.step.to_f32()
+    let labels: Vec<u16> = Vec.filled(l.voxels.len(), NO_PIECE)
+    // Its solid voxels and their middles.
+    let solid: Vec<(u64, ig.math.Vec3)> = []
+    for z in 0..l.size.z {
+        for x in 0..l.size.x {
+            for y in 0..l.size.y {
+                let i = ((z * l.size.x + x) * l.size.y + y).to_u64()
+                if is_drawn(l.voxels[i]) { solid.push((i, along(l.low.add(Coord { x, y, z }), 0, 0.0, s))) }
+            }
+        }
+    }
+    let count = std.num.min(std.num.clamp(count, 1, std.num.max(solid.len(), 1)), NO_PIECE.to_u64())
+    if count <= 1 {
+        for (i, _) in solid { labels[i] = 0 }
+        return labels
+    }
+    let bounds = l.bounds(voxel)
+    let whole = ig.fracture.Region.of_box(bounds)
+    let foot = ig.math.vec3((bounds.min.x + bounds.max.x) * 0.5, bounds.min.y, (bounds.min.z + bounds.max.z) * 0.5)
+    let sites = ig.fracture.Sites {}
+    for p in ig.fracture.Sites.scatter(whole, count, seed, .Some(foot)).points {
+        let on = l.onto(p, s, solid)
+        if !sites.points.contains(on) { sites.points.push(on) }
+    }
+    let nearest = sites.nearest(whole)
+    for (i, middle) in solid { labels[i] = nearest.at(middle).to_u16() }
+    labels
+}
+
+/// A site itself if the voxel it is in is solid, else the middle of the nearest that is.
+priv fn Lump.onto(l: Lump, site: ig.math.Vec3, s: f32, solid: [(u64, ig.math.Vec3)]) -> ig.math.Vec3 {
+    let (x, y, z) = (floor(site.x / s) - l.low.x, floor(site.y / s) - l.low.y, floor(site.z / s) - l.low.z)
+    let on = l.at(std.num.clamp(x, 0, l.size.x - 1), std.num.clamp(y, 0, l.size.y - 1), std.num.clamp(z, 0, l.size.z - 1))
+    if is_drawn(on) { return site }
+    let (best, nearest) = (site, std.f32.MAX)
+    for (_, middle) in solid {
+        let d = middle.sub(site).length()
+        if d < nearest {
+            best = middle
+            nearest = d
+        }
+    }
+    best
+}
+
+/// A face of the net: its corners among the knots, wound to face out of the lower of its edge's two voxels, and the
+/// piece each of the two is in.
+@derive(Copy)
+priv struct Facet { corners: [u32; 4], lower: u16, upper: u16 }
+
+/// A vertex of the net, for every piece that has one there. What there are two of is the skin's and then the break's.
+@derive(Copy)
+priv struct Knot {
+    /// The cube it is in, by its lowest voxel in the lump's box.
+    cube: Coord
+    at: ig.math.Vec3
+    /// The skin's normal there (the whole's, whichever piece draws it), as its faces add up.
+    normal: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Its vertices as drawn, once worked out.
+    drawn: [u32; 2] = [UNSET; 2]
+    /// The piece that last had a vertex of it, and which of the piece's it was.
+    piece: [u32; 2] = [UNSET; 2]
+    local: [u32; 2] = [0; 2]
+}
+
+/// The lump read for its net, with an empty voxel all round it.
+priv struct Net {
+    lump: view Lump
+    paint: Paint
+    /// Voxels along each side of what is read.
+    size: Coord
+    /// As drawn, a voxel column's together, bottom up, and the piece each is in.
+    voxels: Vec<u8>
+    labels: Vec<u16>
+    /// The knot of each cube, by its lowest voxel.
+    knot_at: Vec<u32>
+    knots: Vec<Knot> = []
+    facets: Vec<Facet> = []
+}
+
+priv fn net_of(l: Lump, labels: [u16], base: Base, look: Option<view ig.terrain.GroundLook>) -> Net from { l, base, look } {
+    let size = l.size.add(Coord { x: 2, y: 2, z: 2 })
+    let count = size.x.to_u64() * size.y.to_u64() * size.z.to_u64()
+    let n = Net {
+        lump: l, paint: paint_of(base, look, base.config.voxel * l.step.to_f32()), size, voxels: Vec.filled(count, 0),
+        labels: Vec.filled(count, NO_PIECE), knot_at: Vec.filled(count, UNSET),
+    }
+    let from: u64 = 0
+    for z in 0..l.size.z {
+        for x in 0..l.size.x {
+            let to = n.place(Coord { x, y: 0, z })
+            for y in 0..l.size.y.to_u64() {
+                let v = as_drawn(n.paint, l.voxels[from])
+                n.voxels[to + y] = v
+                if is_drawn(v) { n.labels[to + y] = labels[from] }
+                from += 1
+            }
+        }
+    }
+    n
+}
+
+/// Where a voxel of the lump's box (or the one round it) is in the lists.
+@inline(always)
+priv fn Net.place(n: Net, v: Coord) -> u64 { (((v.z + 1) * n.size.x + (v.x + 1)) * n.size.y + (v.y + 1)).to_u64() }
+
+/// A voxel as drawn, by its place in the lump's box: nothing beyond it.
+@inline
+priv fn Net.voxel(n: Net, v: Coord) -> u8 {
+    if v.x < 0 || v.y < 0 || v.z < 0 || v.x >= n.lump.size.x || v.y >= n.lump.size.y || v.z >= n.lump.size.z { return 0 }
+    n.voxels[n.place(v)]
+}
+
+/// The voxels at a cube's corners (see [[EDGES]]).
+priv fn Net.corners(n: Net, cube: Coord) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    for corner in 0..8 { out[corner] = n.voxels[n.place(corner_of(cube, corner))] }
+    out
+}
+
+/// Where the vertex of a cube with an edge between two pieces, or a piece and the air, is.
+priv fn Net.middle(n: Net, cube: Coord) -> ig.math.Vec3 {
+    let (skin, skins) = (ig.math.Vec3.ZERO, 0.0f32)
+    let (inside, insides) = (ig.math.Vec3.ZERO, 0.0f32)
+    for axis in 0..3 {
+        for lower in EDGES[axis] {
+            let p = corner_of(cube, lower)
+            let (i, j) = (n.place(p), n.place(beyond(p, axis)))
+            let (a, b) = (n.labels[i], n.labels[j])
+            if a == b { continue }
+            let world = n.lump.low.add(p)
+            if a == NO_PIECE || b == NO_PIECE {
+                skin = skin.add(along(world, axis, crossing(n.voxels[i], n.voxels[j], axis), n.paint.s))
+                skins += 1.0
+            } else {
+                inside = inside.add(along(world, axis, 0.5, n.paint.s))
+                insides += 1.0
+            }
+        }
+    }
+    if skins > 0.0 { over(skin, skins) } else { over(inside, insides) }
+}
+
+/// The knot in a cube, made when first asked for.
+@inline
+priv fn Net.knot(mut n: Net, cube: Coord) -> u32 {
+    let slot = n.place(cube)
+    if n.knot_at[slot] == UNSET {
+        n.knot_at[slot] = n.knots.len().to_u32()
+        n.knots.push(Knot { cube, at: n.middle(cube) })
+    }
+    n.knot_at[slot]
+}
+
+@inline(always) priv fn Facet.is_skin(f: Facet) -> bool { f.lower == NO_PIECE || f.upper == NO_PIECE }
+
+/// Where a facet's corners are.
+@inline
+priv fn Net.places(n: Net, corners: [u32; 4]) -> [ig.math.Vec3; 4] {
+    [n.knots[corners[0].to_u64()].at, n.knots[corners[1].to_u64()].at, n.knots[corners[2].to_u64()].at, n.knots[corners[3].to_u64()].at]
+}
+
+/// A facet's normal, as long as twice its area.
+@inline(always)
+priv fn facing(p: [ig.math.Vec3; 4]) -> ig.math.Vec3 { p[2].sub(p[0]).cross(p[3].sub(p[1])) }
+
+/// Every facet, its knots placed and their skin's normals added up. Answers how many pieces there are.
+priv fn Net.cut(mut n: Net) -> u64 {
+    let pieces: u64 = 0
+    let size = n.lump.size
+    for axis in 0..3 {
+        let from: [i32; 3] = [0; 3]
+        from[axis] = -1
+        for z in from[2]..size.z {
+            for x in from[0]..size.x {
+                for y in from[1]..size.y {
+                    let p = Coord { x, y, z }
+                    let (lower, upper) = (n.labels[n.place(p)], n.labels[n.place(beyond(p, axis))])
+                    if lower == upper { continue }
+                    let f = Facet { corners: [0; 4], lower, upper }
+                    for r in 0..4 { f.corners[r] = n.knot(p.add(RINGS[axis][r])) }
+                    if f.is_skin() {
+                        let out = facing(n.places(f.corners))
+                        for c in f.corners {
+                            let k = c.to_u64()
+                            n.knots[k].normal = n.knots[k].normal.add_scaled(out, if lower != NO_PIECE { 1.0 } else { -1.0 })
+                        }
+                    }
+                    n.facets.push(f)
+                    for l in [lower, upper] { if l != NO_PIECE { pieces = std.num.max(pieces, l.to_u64() + 1) } }
+                }
+            }
+        }
+    }
+    pieces
+}
+
+/// A knot's vertex on the lump's skin, or (its normal its piece's: added up after) on a break.
+priv fn Net.vertex(n: Net, k: Knot, is_skin: bool) -> ig.terrain.Vertex {
+    let corners = n.corners(k.cube)
+    if !is_skin {
+        // Fresh: dug matter's shade, nothing grows on it.
+        let (color, params) = paint_mixed(n.paint, corners)
+        params.z = 0.0
+        return ig.terrain.Vertex { position: k.at, color: color.scale(DUG_SHADE), occlusion: BREAK_OCCLUSION, params }
+    }
+    let open: f32 = 0.0
+    for d in 0i32..4 { if !is_drawn(n.voxel(k.cube.add(Coord { x: d & 1, y: 2, z: d >> 1 }))) { open += 1.0 } }
+    let low = n.lump.low
+    paint_vertex(n.paint, k.at, k.normal.normalize_or(ig.math.Vec3.UP), corners, open / 4.0, low.y + n.lump.size.y - 1) { x, y, z =>
+        is_drawn(n.voxel(Coord { x: x - low.x, y: y - low.y, z: z - low.z }))
+    }
+}
+
+/// The lump in pieces, one a cell of `labels` (as [[Lump.cells]] made them, an entry a voxel of its box; cells with no
+/// voxels make none), meshed as the matter `base` is drawn, its land's look `look` blended in where the land's surface
+/// was (see the module docs). Each vertex made by `vertex` from the ground's own, placed about `origin` (its world
+/// position is its position plus `origin`): the pieces in order of their cells, as the renderer's shattered meshes take
+/// them.
+pub fn Lump.pieces<V: ig.fracture.Attributes + std.Copy + std.Storable>(
+    l: Lump, labels: [u16], base: Base, look: Option<view ig.terrain.GroundLook>, origin: ig.math.Vec3, vertex: ig.terrain.Vertex -> V,
+) -> ig.fracture.Fractured<V> requires labels.len() == l.voxels.len() {
+    let n = net_of(l, labels, base, look)
+    let pieces = n.cut()
+    // The facets of each piece, in order: which, and whether the piece draws it turned round (it is the upper voxel's).
+    let ends: Vec<u64> = Vec.filled(pieces + 1, 0)
+    for f in n.facets { for p in [f.lower, f.upper] { if p != NO_PIECE { ends[p.to_u64() + 1] += 1 } } }
+    for p in 0..pieces { ends[p + 1] += ends[p] }
+    let starts = ends.clone()
+    let own: Vec<(u32, bool)> = Vec.filled(ends[pieces], (0, false))
+    for i in 0..n.facets.len() {
+        let f = n.facets[i]
+        for (p, is_turned) in [(f.lower, false), (f.upper, true)] {
+            if p == NO_PIECE { continue }
+            let at = starts[p.to_u64()]
+            own[at] = (i.to_u32(), is_turned)
+            starts[p.to_u64()] = at + 1
+        }
+    }
+
+    let out: ig.fracture.Fractured<V> = ig.fracture.Fractured {}
+    // Every vertex worked out, for whichever pieces have it, and a piece's own.
+    let drawn: Vec<ig.terrain.Vertex> = []
+    let vertices: Vec<ig.terrain.Vertex> = []
+    let made: Vec<V> = []
+    let indices: Vec<u32> = []
+    for piece in 0..pieces {
+        vertices.clear()
+        indices.clear()
+        made.clear()
+        for (i, is_turned) in own[ends[piece]..ends[piece + 1]] {
+            let f = n.facets[i.to_u64()]
+            let kind: u64 = if f.is_skin() { 0 } else { 1 }
+            let c = if is_turned { [f.corners[0], f.corners[3], f.corners[2], f.corners[1]] } else { f.corners }
+            let v: [u32; 4] = [0; 4]
+            for r in 0..4 {
+                let k = n.knots[c[r].to_u64()]
+                if k.piece[kind] != piece.to_u32() {
+                    if k.drawn[kind] == UNSET {
+                        k.drawn[kind] = drawn.len().to_u32()
+                        drawn.push(n.vertex(k, kind == 0))
+                    }
+                    k.piece[kind] = piece.to_u32()
+                    k.local[kind] = vertices.len().to_u32()
+                    vertices.push(drawn[k.drawn[kind].to_u64()])
+                    n.knots[c[r].to_u64()] = k
+                }
+                v[r] = k.local[kind]
+            }
+            let at = n.places(c)
+            // A break is lit flat by its own faces: their normals summed at each corner.
+            if kind == 1 { for i in v { vertices[i.to_u64()].normal = vertices[i.to_u64()].normal.add(facing(at)) } }
+            // Split the same way for the two pieces either side of a break.
+            for t in halves(v, is_first_shorter(at)) {
+                let (a, b, d) = (vertices[t[0].to_u64()].position, vertices[t[1].to_u64()].position, vertices[t[2].to_u64()].position)
+                if a != b && b != d && a != d { for i in t { indices.push(i) } }
+            }
+        }
+        for v in vertices {
+            let placed = v
+            placed.normal = v.normal.normalize_or(ig.math.Vec3.UP)
+            placed.position = v.position.sub(origin)
+            made.push(vertex(placed))
+        }
+        out.push(made, indices)
+    }
+    out
+}

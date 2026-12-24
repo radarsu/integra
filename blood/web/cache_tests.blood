@@ -1,0 +1,266 @@
+namespace ig.web
+
+priv fn wanted(content: str, kind: str) -> Wanted {
+    Wanted { kind: kind.clone(), content: content.clone(), input: std.bytes.of_str(content), patience: 15.0, priority: 1.0 }
+}
+
+/// Those handed to the workers now.
+priv fn computes(mut c: Cache) -> str {
+    let out = ""
+    for effect in c.effects() { if effect is .Compute { content, .. } { out.push("$content ") } }
+    out
+}
+
+priv fn asks(effects: [Effect], what: Effect -> bool) -> bool {
+    for one in effects { if what(one) { return true } }
+    false
+}
+
+/// The builds of `kind` an ended load counted.
+priv fn counted(mut loads: Loads, kind: str) -> str {
+    let .Some(load) = loads.end(1.0) else { return "none" }
+    part_of(load, ["builds", kind.clone()])
+}
+
+test "a build is named by its code, every part of its data and its question" {
+    let here = identity("pkg/a.0123.wasm", [("main", 1), ("meshes", 2)])
+    assert here == "pkg/a.0123.wasm main:0000000000000001 meshes:0000000000000002"
+    assert here == identity("pkg/a.0123.wasm", [("meshes", 2), ("main", 1)])
+    assert here != identity("pkg/a.4567.wasm", [("main", 1), ("meshes", 2)])
+    assert here != identity("pkg/a.0123.wasm", [("main", 3), ("meshes", 2)])
+    assert here != identity("pkg/a.0123.wasm", [("main", 1)])
+    assert content_key(here, b"q") == content_key(here, b"q")
+    assert content_key(here, b"q") != content_key("other", b"q")
+    // A list is not an answer.
+    assert listing_key(here, b"q") != content_key(here, b"q")
+    assert build_name(here).len() == 16
+}
+
+test "the same question is built once for everyone waiting" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    assert c.ask("a", wanted("k", "dress"), 0.0, mut loads)
+    assert c.ask("b", wanted("k", "dress"), 0.0, mut loads)
+    assert computes(mut c) == "k "
+    loads.begin("test", 0.0)
+    c.built("k", .Ok([7]), .Worker, 5.0, mut loads)
+    assert c.take("a") == .Some(.Ok([7]))
+    assert c.take("b") == .Some(.Ok([7]))
+    // Handed over once, counted once.
+    assert c.take("a") is .None
+    assert counted(mut loads, "dress") == "{\"worker\":[1,5.0]}"
+}
+
+// Answered once, a question asked again is had from memory at once; the least recently used goes past the cap, and an
+// answer too big is never kept there.
+test "memory answers at once within its cap" {
+    let (c, loads) = (Cache.new(false, 40), Loads.new())
+    for k in ["x", "y", "z", "u"] {
+        let _ = c.ask(k, wanted(k, "cover"), 0.0, mut loads)
+        c.built(k, .Ok(std.Vec.zeroed_u8(10)), .Worker, 1.0, mut loads)
+        let _ = c.take(k)
+    }
+    let _ = c.effects()
+    loads.begin("test", 0.0)
+    assert c.ask("x again", wanted("x", "cover"), 0.0, mut loads)
+    assert c.is_ready("x again")
+    // Nothing looked up nor built.
+    assert c.effects().len() == 0
+    assert counted(mut loads, "cover") == "{\"memory\":1}"
+    let _ = c.ask("w", wanted("w", "cover"), 0.0, mut loads)
+    c.built("w", .Ok(std.Vec.zeroed_u8(10)), .Worker, 1.0, mut loads)
+    let _ = c.ask("y again", wanted("y", "cover"), 0.0, mut loads)
+    // `y` was the least recently used: gone for `w`.
+    assert !c.is_ready("y again")
+    let _ = c.ask("x third", wanted("x", "cover"), 0.0, mut loads)
+    assert c.is_ready("x third")
+    let _ = c.ask("big", wanted("big", "scene"), 0.0, mut loads)
+    c.built("big", .Ok(std.Vec.zeroed_u8(11)), .Worker, 1.0, mut loads)
+    let _ = c.ask("big again", wanted("big", "scene"), 0.0, mut loads)
+    assert !c.is_ready("big again")
+}
+
+// A lookup holds a build back from the workers only for its patience; a miss frees it at once; whichever answer comes
+// first is taken, the other cancelled or dropped.
+test "the store and the workers race with patience" {
+    let (c, loads) = (Cache.new(true, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", wanted("ka", "dress"), 0.0, mut loads)
+    let _ = c.ask("b", wanted("kb", "dress"), 0.0, mut loads)
+    assert c.effects() == [.Look { content: "ka" }, .Look { content: "kb" }]
+    c.tick(14.0)
+    assert computes(mut c) == ""
+    c.missed("kb", 14.0)
+    assert computes(mut c) == "kb "
+    c.tick(15.0)
+    assert computes(mut c) == "ka "
+    c.found("ka", [1], .Kept, mut loads)
+    assert c.effects() == [.Cancel { content: "ka" }]
+    c.built("ka", .Ok([2]), .Worker, 1.0, mut loads)
+    assert c.take("a") == .Some(.Ok([1]))
+}
+
+priv fn in_group(content: str) -> Wanted { Wanted { group: .Some("g"), ..wanted(content, "light") } }
+
+priv fn set_of(keys: [str]) -> std.Set<str> {
+    let out = std.Set.new<str>()
+    for key in keys { let _ = out.insert(key.clone()) }
+    out
+}
+
+priv fn is_list(effect: Effect) -> bool { effect is .List { .. } }
+
+priv fn is_peek(effect: Effect) -> bool { effect is .Peek { .. } }
+
+// What the server built is fetched once the store missed it, never built; what it did not is built; its list holds
+// builds back only a little, and one listing nothing is asked again.
+test "the server is asked by its list" {
+    let (c, loads) = (Cache.new(true, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", in_group("ka"), 0.0, mut loads)
+    let _ = c.ask("b", in_group("kb"), 0.0, mut loads)
+    // The list is asked for once.
+    assert c.effects() == [.Look { content: "ka" }, .List { group: "g" }, .Look { content: "kb" }]
+    assert c.on_server("g", "ka") is .None
+    c.listed("g", .Some(set_of(["ka"])), 10.0)
+    assert c.on_server("g", "ka") == .Some(true) && c.on_server("g", "kb") == .Some(false)
+    // Nothing fetched nor built before the store is looked in.
+    assert c.effects().len() == 0
+    c.missed("ka", 11.0)
+    c.missed("kb", 11.0)
+    assert c.effects() == [.Fetch { content: "ka" }, .Compute { content: "kb", priority: 1.0, affinity: .None }]
+    c.found("ka", [5], .Server, mut loads)
+    assert c.take("a") == .Some(.Ok([5]))
+
+    let c = Cache.new(false, MEMORY_CAP)
+    let _ = c.ask("c", in_group("kc"), 0.0, mut loads)
+    let _ = c.effects()
+    c.tick(LISTING_PATIENCE - 1.0)
+    assert computes(mut c) == ""
+    c.tick(LISTING_PATIENCE)
+    assert computes(mut c) == "kc "
+    c.listed("g", .None, 1.0)
+    let _ = c.ask("d", in_group("kd"), 2.0, mut loads)
+    assert !asks(c.effects(), { one => is_list(one) })
+    let _ = c.ask("e", in_group("ke"), 1.0 + UNLISTED_MS, mut loads)
+    assert asks(c.effects(), { one => is_list(one) })
+}
+
+test "a build the server cannot hand over is built" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    c.listed("g", .Some(set_of(["kc"])), 0.0)
+    let _ = c.ask("c", in_group("kc"), 0.0, mut loads)
+    assert c.effects() == [.Fetch { content: "kc" }]
+    c.unserved("kc", 1.0)
+    assert computes(mut c) == "kc "
+}
+
+priv fn on_map(content: str, kind: str, affinity: u64, map: str) -> Wanted {
+    Wanted { after: .Some((affinity, map.clone())), ..wanted(content, kind) }
+}
+
+test "a build waits for what it starts from, and is handed it" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    let _ = c.ask("map", wanted("km", "map"), 0.0, mut loads)
+    let _ = c.ask("a", on_map("ka", "dress", 7, "km"), 0.0, mut loads)
+    let _ = c.ask("b", on_map("kb", "dress", 8, "other"), 0.0, mut loads)
+    // Another map's build does not wait.
+    assert computes(mut c) == "km kb "
+    assert c.start("kb") is .None
+    c.built("km", .Ok([4, 2]), .Worker, 1.0, mut loads)
+    assert c.effects() == [.Compute { content: "ka", priority: 1.0, affinity: .Some(7) }]
+    assert c.start("ka").get()? == [4, 2]
+    assert c.input("ka").get()? == ['k', 'a']
+    assert c.start_of(7).get()? == [4, 2]
+    let _ = c.ask("c", on_map("kc", "dress", 7, "km"), 0.0, mut loads)
+    // At hand: not looked up.
+    assert !asks(c.effects(), { one => is_peek(one) })
+    // Another map's start takes its place; a build handed out before still starts from its own.
+    let _ = c.take("map")
+    let _ = c.ask("other", wanted("other", "map"), 0.0, mut loads)
+    c.built("other", .Ok([8]), .Worker, 1.0, mut loads)
+    assert c.start_of(7) is .None && c.start_of(8).get()? == [8]
+    assert c.start("ka").get()? == [4, 2]
+}
+
+test "what workers start from is looked up when not at hand" {
+    let (c, loads) = (Cache.new(true, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", Wanted { is_kept: false, ..on_map("ka", "cover", 7, "km") }, 0.0, mut loads)
+    assert asks(c.effects(), { one => one == .Peek { affinity: 7, content: "km" } })
+    c.found("km", [9], .Kept, mut loads)
+    assert c.start_of(7).get()? == [9]
+    let _ = c.ask("b", Wanted { is_kept: false, ..on_map("kb", "cover", 7, "km") }, 0.0, mut loads)
+    assert !asks(c.effects(), { one => is_peek(one) })
+}
+
+// Forgotten, what waits is let go (its build called off if nobody else waits), what was had is dropped; an answer for
+// what is no longer asked changes nothing.
+test "forgetting lets builds go unless another waits" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    let _ = c.ask("s:a", wanted("k1", "cover"), 0.0, mut loads)
+    let _ = c.ask("t:a", wanted("k1", "cover"), 0.0, mut loads)
+    let _ = c.ask("s:b", wanted("k2", "cover"), 0.0, mut loads)
+    let _ = c.effects()
+    c.forget("s:")
+    // `k1` is still waited for.
+    assert c.effects() == [.Cancel { content: "k2" }]
+    assert !c.is_asked("s:a") && c.is_asked("t:a")
+    c.built("k2", .Ok([1]), .Worker, 1.0, mut loads)
+    assert c.take("s:b") is .None
+    c.built("k1", .Ok([2]), .Worker, 1.0, mut loads)
+    assert c.take("t:a") == .Some(.Ok([2]))
+}
+
+test "a key asked anew is answered anew" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", wanted("k1", "dress"), 0.0, mut loads)
+    let _ = c.ask("a", wanted("k2", "dress"), 0.0, mut loads)
+    assert asks(c.effects(), { one => one == .Cancel { content: "k1" } })
+    c.built("k1", .Ok([1]), .Worker, 1.0, mut loads)
+    assert !c.is_ready("a")
+    c.built("k2", .Ok([2]), .Worker, 1.0, mut loads)
+    assert c.take("a") == .Some(.Ok([2]))
+}
+
+test "a build's priority is its most eager waiter's" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", Wanted { priority: 9.0, ..wanted("k", "cover") }, 0.0, mut loads)
+    let _ = c.effects()
+    let _ = c.ask("b", Wanted { priority: 3.0, ..wanted("k", "cover") }, 0.0, mut loads)
+    assert c.effects() == [.Prioritise { content: "k", priority: 3.0 }]
+    c.prioritise("a", 1.0)
+    assert c.effects() == [.Prioritise { content: "k", priority: 1.0 }]
+    c.prioritise("b", 2.0)
+    // `a` still leads.
+    assert c.effects().len() == 0
+}
+
+test "a build no worker can do is built on the page" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", wanted("k", "prop"), 0.0, mut loads)
+    // The workers have it.
+    assert c.due("a", 0.0) is .None
+    c.lost("k")
+    assert c.due("a", 0.0) == .Some(Due { content: "k", input: ['k'], start: [] })
+    c.built("k", .Ok([3]), .Page, 2.0, mut loads)
+    assert c.take("a") == .Some(.Ok([3]))
+}
+
+test "a failed store turns lookups into misses" {
+    let (c, loads) = (Cache.new(true, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", wanted("k", "dress"), 0.0, mut loads)
+    let _ = c.effects()
+    c.lose_store()
+    assert computes(mut c) == "k "
+    // No store: built at once.
+    let _ = c.ask("b", wanted("k2", "dress"), 0.0, mut loads)
+    assert computes(mut c) == "k2 "
+}
+
+test "failures are handed to every waiter and never kept in memory" {
+    let (c, loads) = (Cache.new(false, MEMORY_CAP), Loads.new())
+    let _ = c.ask("a", wanted("k", "dress"), 0.0, mut loads)
+    let _ = c.ask("b", wanted("k", "dress"), 0.0, mut loads)
+    c.built("k", .Err("no"), .Worker, 1.0, mut loads)
+    assert c.take("a") == .Some(.Err("no"))
+    assert c.take("b") == .Some(.Err("no"))
+    let _ = c.ask("c", wanted("k", "dress"), 0.0, mut loads)
+    assert !c.is_ready("c")
+}

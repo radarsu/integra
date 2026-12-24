@@ -6,9 +6,10 @@
 //! little on the way back, which reads as weight; 1 returns without overshoot, as fast as that
 //! can; above 1 is sluggish.
 //!
-//! Unlike the rest of this crate it uses the standard library's `exp`, `sin`, `cos`, `atan2` and
-//! `ln`, which are not the same to the bit on every target: it is for presentation (cameras,
-//! feel), never for the simulation.
+//! It moves the same to the bit on every target ([`elementary`](crate::elementary)), so rules may
+//! place a camera with it.
+
+use crate::elementary::{atan2, exp, ln, sin_cos};
 
 /// Below these the spring is put exactly at rest, so it never lingers in denormals.
 const REST_VALUE: f32 = 1e-6;
@@ -72,14 +73,14 @@ impl Spring {
         if z < 1.0 {
             // x = v/ωd·e^(-ζωt)·sin(ωd·t), largest where tan(ωd·t) = ωd/(ζω).
             let wd = w * (1.0 - z * z).sqrt();
-            let t = wd.atan2(z * w) / wd;
-            return (-z * w * t).exp() / w;
+            let t = atan2(wd, z * w) / wd;
+            return exp(-z * w * t) / w;
         }
         // x = v/(r1 - r2)·(e^(r1·t) - e^(r2·t)), largest where r1·e^(r1·t) = r2·e^(r2·t).
         let root = (z * z - 1.0).sqrt();
         let (r1, r2) = (-w * (z - root), -w * (z + root));
-        let t = (r2 / r1).ln() / (r1 - r2);
-        ((r1 * t).exp() - (r2 * t).exp()) / (r1 - r2)
+        let t = ln(r2 / r1) / (r1 - r2);
+        (exp(r1 * t) - exp(r2 * t)) / (r1 - r2)
     }
 
     /// Advances the spring `dt` seconds along its exact solution.
@@ -91,21 +92,21 @@ impl Spring {
         let (x, v) = if w <= 0.0 {
             (x0 + v0 * dt, v0)
         } else if (z - 1.0).abs() < 1e-3 {
-            let e = (-w * dt).exp();
+            let e = exp(-w * dt);
             let b = v0 + w * x0;
             (e * (x0 + b * dt), e * (v0 - w * b * dt))
         } else if z < 1.0 {
             let a = z * w;
             let wd = w * (1.0 - z * z).sqrt();
-            let e = (-a * dt).exp();
-            let (s, c) = (wd * dt).sin_cos();
+            let e = exp(-a * dt);
+            let (s, c) = sin_cos(wd * dt);
             (e * (x0 * c + (v0 + a * x0) / wd * s), e * (v0 * c - (a * v0 + w * w * x0) / wd * s))
         } else {
             let root = (z * z - 1.0).sqrt();
             let (r1, r2) = (-w * (z - root), -w * (z + root));
             let c2 = (v0 - r1 * x0) / (r2 - r1);
             let c1 = x0 - c2;
-            let (e1, e2) = ((r1 * dt).exp(), (r2 * dt).exp());
+            let (e1, e2) = (exp(r1 * dt), exp(r2 * dt));
             (c1 * e1 + c2 * e2, r1 * c1 * e1 + r2 * c2 * e2)
         };
         if x.abs() < REST_VALUE && v.abs() < REST_VELOCITY {
@@ -181,5 +182,21 @@ mod tests {
         }
         assert!(s.value() < 1e-3);
         assert_eq!(Spring::new(2.0, 1.0).moving(0.0, 0.0), Spring::new(2.0, 1.0));
+    }
+
+    /// The camera's place is what a player aims from, so a server and a browser must find the same one:
+    /// the bits here are every target's.
+    #[test]
+    fn a_spring_has_the_same_bits_on_every_target() {
+        let mut bits = crate::hash::Fnv64::new();
+        for i in 0..400 {
+            let mut s = Spring::new(0.5 + 0.01 * i as f32, 0.1 + 0.005 * i as f32).moving(1.0, i as f32 - 200.0);
+            bits.write_u64(s.peak_gain().to_bits() as u64);
+            for frame in 1..=60 {
+                s.update(0.001 * frame as f32);
+                bits.write_u64((s.value().to_bits() as u64) << 32 | s.velocity().to_bits() as u64);
+            }
+        }
+        assert_eq!(bits.finish(), 0x04b9_ab6b_8cb8_431c, "{:#018x}", bits.finish());
     }
 }

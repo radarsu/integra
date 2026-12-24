@@ -1,0 +1,714 @@
+/// The GPU as a renderer sees it: one value that makes resources, takes recorded work and holds
+/// what came back.
+///
+/// Everything asked of a `Gpu` is appended to its command stream (`stream.blood`) and happens when
+/// it is flushed, in order. So creating, uploading and recording are plain functions on plain data:
+/// they need no capability, call no driver and cannot fail; what goes wrong is found by the driver
+/// and collected in `faults`. Only the frame's outermost code, which `provide`s `Driver`, starts,
+/// acquires, flushes and waits. See README.md for a walk through a frame.
+namespace ig.gpu
+
+/// No GPU could be opened; `message` says what was looked for and what was seen.
+@derive(Show)
+pub struct Refused { message: str }
+
+pub struct StartOptions {
+    /// Only this backend's GPUs (native: Vulkan, Metal, Dx12 or Gl).
+    backend: Option<Backend> = .None
+    /// Take GPUs whose driver does not fully conform to its API (Vulkan over Direct3D 12 on WSL).
+    noncompliant: bool = false
+    /// Keep the libraries of the computer's GPU from being opened: only Mesa's software renderers are looked for
+    /// (native, on Linux), unless the environment says otherwise of Mesa or of the Vulkan loader already.
+    software: bool = false
+    /// Only GPUs that can show on this. (A canvas is asked of the page before `start`, `web.js`.)
+    shows_on: Option<SurfaceSource> = .None
+}
+
+/// The GPUs this computer offers, before one is opened. In a browser there is one: the page has
+/// already opened it.
+pub struct Instance {
+    priv state: u64
+    adapters: Vec<AdapterInfo>
+}
+
+pub fn start(options: StartOptions) -> Instance needs { Driver } fails { Refused } {
+    let backend = if options.backend is .Some(only) { only.index().to_u32() + 1 } else { 0 }
+    let words: Vec<u32> = [backend, flag(options.noncompliant), flag(options.software)]
+    put_source(mut words, options.shows_on ?? SurfaceSource.Canvas { name: "" })
+    let state = start_driver(words)?
+    let gpu = new_gpu(state)
+    exchange(mut gpu, false)
+    if gpu.refusal is .Some(message) {
+        stop_driver(state)
+        fail Refused { message: message.clone() }
+    }
+    Instance { state, adapters: move gpu.adapters }
+}
+
+/// The adapter to take when nothing says otherwise: discrete before integrated before software, and
+/// any API before OpenGL.
+pub fn Instance.best(instance: Instance) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u32 = 0
+    for i in 0..instance.adapters.len() {
+        let kind: u32 = match instance.adapters[i].kind { .Discrete => 4, .Integrated => 3, .Other => 2, .Cpu => 1 }
+        let score = kind * 2 + if instance.adapters[i].backend is .Gl { 0 } else { 1 }
+        if score > most {
+            most = score
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Opens one of `adapters` with every feature and the full limits it offers.
+pub fn Instance.open(move instance: Instance, adapter: u64) -> Gpu needs { Driver } fails { Refused } {
+    let gpu = new_gpu(instance.state)
+    put_op(mut gpu.words, .Open, 2)
+    gpu.words.push(adapter.to_u32())
+    gpu.info = instance.adapters[adapter].clone()
+    exchange(mut gpu, false)
+    if gpu.refusal is .Some(message) {
+        stop_driver(gpu.state)
+        fail Refused { message: message.clone() }
+    }
+    gpu
+}
+
+/// Lets go of an instance that is not opened.
+pub fn Instance.close(move instance: Instance) needs { Driver } { stop_driver(instance.state) }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum FaultKind { Validation, OutOfMemory, Internal }
+
+/// Something the driver refused, and how often.
+@derive(Eq)
+pub struct Fault { kind: FaultKind, message: str, count: u32 }
+
+/// Different faults kept; a frame that goes wrong says the same thing sixty times a second.
+pub const MOST_FAULTS: u64 = 32
+
+/// A texture's shape, known without asking the driver.
+@derive(Copy, Eq)
+pub struct TextureInfo {
+    width: u32
+    height: u32
+    layers: u32
+    mips: u32
+    samples: u32
+    dimension: TextureDimension
+    format: TextureFormat
+    usage: u32
+}
+
+@derive(Copy, Eq)
+priv enum Detail {
+    Nothing
+    Buffer { size: u64, usage: u32 }
+    Texture(TextureInfo)
+    /// A view, and its texture.
+    View(Texture)
+    /// A pipeline: compiled, and the microseconds that took.
+    Pipeline { ready: bool, micros: u32 }
+    /// An answer awaited (`Slot.bytes`).
+    Answer(AnswerState)
+}
+
+@derive(Copy, Eq)
+pub enum AnswerState { Waiting, Ready, Failed }
+
+/// One place in the resource table.
+priv struct Slot { generation: u32, live: bool, detail: Detail, bytes: Vec<u8> }
+
+pub struct Gpu {
+    priv state: u64
+    /// The stream since the last flush, and what its `text` operands point into.
+    priv words: Vec<u32>
+    priv payload: std.bytes.Bytes
+    priv answer: std.bytes.Bytes
+    priv slots: Vec<Slot>
+    priv free: Vec<u32>
+    /// Buffers of encoders that were submitted, to be recorded into again.
+    priv spare: Vec<Encoder>
+    priv spare_bytes: Vec<Vec<u8>>
+    priv shown: Vec<Shown>
+    priv adapters: Vec<AdapterInfo>
+    priv refusal: Option<str>
+    priv marks: u32
+    priv done: u32
+    priv open_scopes: u32
+    info: AdapterInfo
+    features: Features
+    limits: Limits
+    /// Nanoseconds in one tick of a timestamp query.
+    timestamp_period: f32
+    /// What the driver refused, each once. The renderer empties it when it has told someone.
+    faults: Vec<Fault>
+    /// Why the device is gone; nothing drawn with it reaches the screen any more. Start again.
+    lost: Option<str>
+}
+
+priv fn new_gpu(state: u64) -> Gpu {
+    Gpu {
+        state
+        words: []
+        payload: std.bytes.Bytes.new()
+        answer: std.bytes.Bytes.new()
+        // Place 0 is nobody's, so that id 0 can mean none.
+        slots: [Slot { generation: 0, live: false, detail: .Nothing, bytes: [] }]
+        free: []
+        spare: []
+        spare_bytes: []
+        shown: []
+        adapters: []
+        refusal: .None
+        marks: 0
+        done: 0
+        open_scopes: 0
+        info: AdapterInfo { name: "", driver: "", backend: .Other, kind: .Other }
+        features: Features { bits: 0 }
+        limits: Limits { values: [0; 31] }
+        timestamp_period: 1.0
+        faults: []
+        lost: .None
+    }
+}
+
+@inline
+pub fn Gpu.has(gpu: Gpu, feature: Feature) -> bool { gpu.features.has(feature) }
+
+@inline
+pub fn Gpu.limit(gpu: Gpu, limit: Limit) -> u64 { gpu.limits.get(limit) }
+
+/// What textures of `format` can do on this device.
+pub fn Gpu.format_caps(gpu: Gpu, format: TextureFormat) -> FormatCaps { format.caps(gpu.features) }
+
+// The resource table --------------------------------------------------------------------------------
+
+/// A fresh id with `detail` behind it.
+priv fn take_slot(mut gpu: Gpu, detail: Detail) -> u32 {
+    let place = gpu.free.try_pop() ?? {
+        let next = gpu.slots.len().to_u32()
+        if next > PLACE_MASK { table_full() }
+        gpu.slots.push(Slot { generation: 0, live: false, detail: .Nothing, bytes: [] })
+        next
+    }
+    gpu.slots[place.to_u64()].live = true
+    gpu.slots[place.to_u64()].detail = detail
+    place | gpu.slots[place.to_u64()].generation << PLACE_BITS
+}
+
+@cold
+priv fn table_full() requires false {}
+
+/// Whether `handle` still names something.
+pub fn Gpu.is_live<H: Handle>(gpu: Gpu, handle: H) -> bool { has_id(gpu, Handle.number_of(handle)) }
+
+@inline
+priv fn has_id(gpu: Gpu, id: u32) -> bool {
+    let place = (id & PLACE_MASK).to_u64()
+    place < gpu.slots.len() && gpu.slots[place].live && gpu.slots[place].generation == id >> PLACE_BITS
+}
+
+priv fn Gpu.detail(gpu: Gpu, id: u32) -> Detail {
+    if has_id(gpu, id) { gpu.slots[(id & PLACE_MASK).to_u64()].detail } else { .Nothing }
+}
+
+/// Lets go of a resource. What others still use of it lives on: a bind group keeps its textures, a
+/// submitted frame everything in it. Letting go twice does nothing.
+pub fn Gpu.release<H: Handle>(mut gpu: Gpu, handle: H) {
+    let id = Handle.number_of(handle)
+    if free_slot(mut gpu, id) {
+        put_op(mut gpu.words, .Release, 2)
+        gpu.words.push(id)
+    }
+}
+
+/// Lets go of a buffer and gives its memory back as soon as the frames that were submitted with it
+/// are done, whoever else still names it. A browser frees a released buffer only when it collects
+/// its garbage: destroy what is large.
+pub fn Gpu.destroy_buffer(mut gpu: Gpu, buffer: Buffer) { gpu.destroy(buffer.id) }
+
+/// As `destroy_buffer`.
+pub fn Gpu.destroy_texture(mut gpu: Gpu, texture: Texture) { gpu.destroy(texture.id) }
+
+priv fn Gpu.destroy(mut gpu: Gpu, id: u32) {
+    if free_slot(mut gpu, id) {
+        put_op(mut gpu.words, .Destroy, 2)
+        gpu.words.push(id)
+    }
+}
+
+/// Makes the place ready for its next use; false if `id` names nothing.
+priv fn free_slot(mut gpu: Gpu, id: u32) -> bool {
+    if !has_id(gpu, id) { return false }
+    let place = (id & PLACE_MASK).to_u64()
+    let bytes = std.mem.take(mut gpu.slots[place].bytes)
+    if bytes.cap() > 0 { gpu.spare_bytes.push(move bytes) }
+    gpu.slots[place].live = false
+    gpu.slots[place].detail = .Nothing
+    gpu.slots[place].generation = gpu.slots[place].generation + 1 & 0xFFF
+    gpu.free.push(id & PLACE_MASK)
+    true
+}
+
+/// Bytes in a buffer; 0 once it is released.
+pub fn Gpu.buffer_size(gpu: Gpu, buffer: Buffer) -> u64 {
+    if gpu.detail(buffer.id) is .Buffer { size, .. } { size } else { 0 }
+}
+
+/// `BufferUsage` bits of a buffer; 0 once it is released.
+pub fn Gpu.buffer_usage(gpu: Gpu, buffer: Buffer) -> u32 {
+    if gpu.detail(buffer.id) is .Buffer { usage, .. } { usage } else { 0 }
+}
+
+/// A texture's shape, while it is held.
+pub fn Gpu.texture_info(gpu: Gpu, texture: Texture) -> Option<TextureInfo> {
+    if gpu.detail(texture.id) is .Texture(info) { .Some(info) } else { .None }
+}
+
+/// The texture a view was made of, while the view is held.
+pub fn Gpu.texture_of(gpu: Gpu, view: TextureView) -> Option<Texture> {
+    if gpu.detail(view.id) is .View(texture) { .Some(texture) } else { .None }
+}
+
+// Making --------------------------------------------------------------------------------------------
+
+pub fn Gpu.create_buffer(mut gpu: Gpu, desc: BufferDesc) -> Buffer {
+    let id = take_slot(mut gpu, .Buffer { size: desc.size, usage: desc.usage })
+    put_op(mut gpu.words, .Buffer, 7)
+    gpu.words.push(id)
+    gpu.words.push(desc.usage)
+    put_u64(mut gpu.words, desc.size)
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    Buffer { id }
+}
+
+/// A buffer that holds `items` from the start, in as many bytes as they take (rounded up to 4).
+pub fn Gpu.create_buffer_of<T: Packed>(mut gpu: Gpu, label: str, usage: u32, items: [T]) -> Buffer {
+    let size = (items.len() * Packed.size<T>() + 3) / 4 * 4
+    let buffer = gpu.create_buffer(.{ label: label.clone(), size, usage: usage | BufferUsage.COPY_DST })
+    if size > 0 {
+        let to = gpu.write_in_place(buffer, 0, size)
+        let _ = put_all(items, mut to, 0)
+    }
+    buffer
+}
+
+pub fn Gpu.create_texture(mut gpu: Gpu, desc: TextureDesc) -> Texture {
+    let id = take_slot(mut gpu, .Texture(TextureInfo {
+        width: desc.width
+        height: desc.height
+        layers: desc.layers
+        mips: desc.mips
+        samples: desc.samples
+        dimension: desc.dimension
+        format: desc.format
+        usage: desc.usage
+    }))
+    let at = gpu.words.len()
+    put_op(mut gpu.words, .Texture, 0)
+    for value in [
+        id, desc.usage, code(desc.dimension), desc.width, desc.height, desc.layers, desc.format.code(), desc.mips
+        desc.samples
+    ] { gpu.words.push(value) }
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    gpu.words.push(desc.view_formats.len().to_u32())
+    for format in desc.view_formats { gpu.words.push(format.code()) }
+    close_op(mut gpu.words, at)
+    Texture { id }
+}
+
+/// A view of all of `texture`.
+pub fn Gpu.create_view(mut gpu: Gpu, texture: Texture) -> TextureView { gpu.create_view_of(texture, .{}) }
+
+pub fn Gpu.create_view_of(mut gpu: Gpu, texture: Texture, desc: ViewDesc) -> TextureView {
+    let (mips, layers, dimension): (u32, u32, ViewDimension) = if gpu.texture_info(texture) is .Some(info) {
+        let volume = info.dimension is .D3
+        let layers = desc.layers ?? if volume { 1 } else { info.layers.saturating_sub(desc.base_layer) }
+        let shape: ViewDimension = match info.dimension {
+            .D1 => .D1
+            .D2 => if layers == 1 { .D2 } else { .D2Array }
+            .D3 => .D3
+        }
+        (desc.mips ?? info.mips.saturating_sub(desc.base_mip), layers, desc.dimension ?? shape)
+    } else {
+        (1, 1, .D2)
+    }
+    let id = take_slot(mut gpu, .View(texture))
+    put_op(mut gpu.words, .View, 12)
+    let format = if desc.format is .Some(format) { format.code() } else { 0 }
+    for value in [
+        id, texture.id, format, code(dimension), desc.base_mip, mips, desc.base_layer, layers, code(desc.aspect)
+    ] { gpu.words.push(value) }
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    TextureView { id }
+}
+
+pub fn Gpu.create_sampler(mut gpu: Gpu, desc: SamplerDesc) -> Sampler {
+    let id = take_slot(mut gpu, .Nothing)
+    put_op(mut gpu.words, .Sampler, 14)
+    for value in [
+        id, code(desc.address_u), code(desc.address_v), code(desc.address_w), code(desc.mag), code(desc.min)
+        code(desc.mip), desc.lod_min.to_bits(), desc.lod_max.to_bits(), code_or_zero(desc.compare), desc.anisotropy
+    ] { gpu.words.push(value) }
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    Sampler { id }
+}
+
+pub fn Gpu.create_bind_group_layout(mut gpu: Gpu, desc: BindGroupLayoutDesc) -> BindGroupLayout {
+    let id = take_slot(mut gpu, .Nothing)
+    let at = gpu.words.len()
+    put_op(mut gpu.words, .BindGroupLayout, 0)
+    gpu.words.push(id)
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    gpu.words.push(desc.entries.len().to_u32())
+    for entry in desc.entries {
+        gpu.words.push(entry.binding)
+        gpu.words.push(entry.stages)
+        let (kind, a, b, c, min_size): (u32, u32, u32, u32, u64) = match entry.kind {
+            .Uniform { dynamic, min_size } => (0, flag(dynamic), 0, 0, min_size)
+            .Storage { read_only, dynamic, min_size } => (1, flag(read_only), flag(dynamic), 0, min_size)
+            .Texture { sample, dimension, multisampled } =>
+                (2, code(sample) + 1, code(dimension), flag(multisampled), 0)
+            .Sampler(kind) => (3, code(kind) + 1, 0, 0, 0)
+            .StorageTexture { format, access, dimension } => (4, code(access) + 1, format.code(), code(dimension), 0)
+        }
+        for value in [kind, a, b, c] { gpu.words.push(value) }
+        put_u64(mut gpu.words, min_size)
+    }
+    close_op(mut gpu.words, at)
+    BindGroupLayout { id }
+}
+
+priv fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+pub fn Gpu.create_bind_group(mut gpu: Gpu, desc: BindGroupDesc) -> BindGroup {
+    let id = take_slot(mut gpu, .Nothing)
+    let at = gpu.words.len()
+    put_op(mut gpu.words, .BindGroup, 0)
+    gpu.words.push(id)
+    gpu.words.push(desc.layout.id)
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    gpu.words.push(desc.entries.len().to_u32())
+    for entry in desc.entries {
+        gpu.words.push(entry.binding)
+        let (kind, resource, offset, size): (u32, u32, u64, u64) = match entry.resource {
+            .Buffer { buffer, offset, size } => (0, buffer.id, offset, size)
+            .View(view) => (1, view.id, 0, 0)
+            .Sampler(sampler) => (2, sampler.id, 0, 0)
+        }
+        gpu.words.push(kind)
+        gpu.words.push(resource)
+        put_u64(mut gpu.words, offset)
+        put_u64(mut gpu.words, size)
+    }
+    close_op(mut gpu.words, at)
+    BindGroup { id }
+}
+
+pub fn Gpu.create_pipeline_layout(mut gpu: Gpu, desc: PipelineLayoutDesc) -> PipelineLayout {
+    let id = take_slot(mut gpu, .Nothing)
+    put_op(mut gpu.words, .PipelineLayout, 5 + desc.groups.len().to_u32())
+    gpu.words.push(id)
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    gpu.words.push(desc.groups.len().to_u32())
+    for group in desc.groups { gpu.words.push(group.id) }
+    PipelineLayout { id }
+}
+
+/// A module of WGSL. What is wrong with it comes back as a fault, or in the scope round it.
+pub fn Gpu.create_shader(mut gpu: Gpu, desc: ShaderDesc) -> Shader {
+    let id = take_slot(mut gpu, .Nothing)
+    put_op(mut gpu.words, .Shader, 6)
+    gpu.words.push(id)
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    put_text(mut gpu.words, mut gpu.payload, desc.wgsl)
+    Shader { id }
+}
+
+priv fn Gpu.put_entry(mut gpu: Gpu, entry: EntryPoint) {
+    gpu.words.push(entry.shader.id)
+    put_text(mut gpu.words, mut gpu.payload, entry.name)
+    gpu.words.push(entry.constants.len().to_u32())
+    for constant in entry.constants {
+        put_text(mut gpu.words, mut gpu.payload, constant.name)
+        put_u64(mut gpu.words, constant.value.to_bits())
+    }
+}
+
+pub fn Gpu.create_render_pipeline(mut gpu: Gpu, desc: RenderPipelineDesc) -> RenderPipeline {
+    let id = take_slot(mut gpu, .Pipeline { ready: false, micros: 0 })
+    let at = gpu.words.len()
+    put_op(mut gpu.words, .RenderPipeline, 0)
+    gpu.words.push(id)
+    put_flag(mut gpu.words, desc.ahead)
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    gpu.words.push(desc.layout.id)
+    gpu.put_entry(desc.vertex)
+    if desc.fragment is .Some(entry) { gpu.put_entry(entry) } else { for _ in 0..4 { gpu.words.push(0) } }
+    for value in [
+        code(desc.topology), code(desc.front), code(desc.cull), desc.samples, flag(desc.alpha_to_coverage)
+    ] { gpu.words.push(value) }
+    if desc.depth is .Some(depth) {
+        for value in [
+            depth.format.code(), flag(depth.write), code(depth.compare), depth.bias.to_u32()
+            depth.bias_slope.to_bits(), depth.bias_clamp.to_bits()
+        ] { gpu.words.push(value) }
+    } else {
+        for _ in 0..6 { gpu.words.push(0) }
+    }
+    gpu.words.push(desc.buffers.len().to_u32())
+    for buffer in desc.buffers {
+        gpu.words.push(buffer.stride)
+        gpu.words.push(code(buffer.step))
+        gpu.words.push(buffer.attributes.len().to_u32())
+        for attribute in buffer.attributes {
+            gpu.words.push(attribute.format.code())
+            gpu.words.push(attribute.offset)
+            gpu.words.push(attribute.location)
+        }
+    }
+    gpu.words.push(desc.targets.len().to_u32())
+    for target in desc.targets {
+        gpu.words.push(target.format.code())
+        gpu.words.push(target.write)
+        gpu.words.push(flag(target.blend is .Some))
+        let blend = target.blend ?? Blend { color: .{}, alpha: .{} }
+        for part in [blend.color, blend.alpha] {
+            for value in [code(part.operation), code(part.src), code(part.dst)] { gpu.words.push(value) }
+        }
+    }
+    close_op(mut gpu.words, at)
+    RenderPipeline { id }
+}
+
+pub fn Gpu.create_compute_pipeline(mut gpu: Gpu, desc: ComputePipelineDesc) -> ComputePipeline {
+    let id = take_slot(mut gpu, .Pipeline { ready: false, micros: 0 })
+    let at = gpu.words.len()
+    put_op(mut gpu.words, .ComputePipeline, 0)
+    gpu.words.push(id)
+    put_flag(mut gpu.words, desc.ahead)
+    put_text(mut gpu.words, mut gpu.payload, desc.label)
+    gpu.words.push(desc.layout.id)
+    gpu.put_entry(desc.entry)
+    close_op(mut gpu.words, at)
+    ComputePipeline { id }
+}
+
+/// Microseconds the pipeline took to compile, `.None` until it is.
+pub fn Gpu.pipeline_ready<H: Handle>(gpu: Gpu, pipeline: H) -> Option<u32> {
+    if gpu.detail(Handle.number_of(pipeline)) is .Pipeline { ready: true, micros } { .Some(micros) } else { .None }
+}
+
+/// Room for `count` timestamps. Needs `.TimestampQuery`.
+pub fn Gpu.create_query_set(mut gpu: Gpu, label: str, count: u32) -> QuerySet {
+    let id = take_slot(mut gpu, .Nothing)
+    put_op(mut gpu.words, .QuerySet, 5)
+    gpu.words.push(id)
+    gpu.words.push(count)
+    put_text(mut gpu.words, mut gpu.payload, label)
+    QuerySet { id }
+}
+
+// Uploads -------------------------------------------------------------------------------------------
+
+/// Writes `items` into `buffer` before the next submission runs. `offset` and the bytes written are
+/// multiples of 4.
+pub fn Gpu.write_buffer<T: Packed>(mut gpu: Gpu, buffer: Buffer, offset: u64, items: [T]) {
+    let size = items.len() * Packed.size<T>()
+    if size > 0 {
+        let to = gpu.write_in_place(buffer, offset, size)
+        let _ = put_all(items, mut to, 0)
+    }
+}
+
+/// The `size` bytes that will be written to `buffer`, zero until they are filled in: for data that
+/// is made rather than copied.
+pub fn Gpu.write_in_place(mut gpu: Gpu, buffer: Buffer, offset: u64, size: u64) -> [u8] {
+    put_op(mut gpu.words, .WriteBuffer, 6)
+    gpu.words.push(buffer.id)
+    put_u64(mut gpu.words, offset)
+    let from = gpu.payload.len()
+    gpu.words.push(from.to_u32())
+    gpu.words.push(size.to_u32())
+    gpu.payload.resize(from + size, 0)
+    gpu.payload.slice_mut(from, from + size)
+}
+
+/// Writes texels that lie in `data` as `rows` says.
+pub fn Gpu.write_texture(mut gpu: Gpu, at: TextureAt, data: [u8], rows: Rows, extent: Extent) {
+    if extent.is_empty() { return }
+    let format = if gpu.texture_info(at.texture) is .Some(info) { info.format } else { TextureFormat.Rgba8Unorm }
+    put_op(mut gpu.words, .WriteTexture, 14)
+    put_texture_at(mut gpu.words, at)
+    let texels = data[rows.offset..]
+    gpu.words.push(gpu.payload.len().to_u32())
+    gpu.words.push(texels.len().to_u32())
+    gpu.words.push(if rows.bytes_per_row == 0 { format.row_bytes(extent.width) } else { rows.bytes_per_row })
+    gpu.words.push(if rows.rows_per_image == 0 { format.rows(extent.height) } else { rows.rows_per_image })
+    put_extent(mut gpu.words, extent)
+    gpu.payload.push_bytes(texels)
+}
+
+// Recording and submitting --------------------------------------------------------------------------
+
+/// An encoder to record one submission with.
+pub fn Gpu.encoder(mut gpu: Gpu, label: str) -> Encoder {
+    let (words, text) = gpu.spare_lists()
+    new_encoder(move words, move text, label)
+}
+
+priv fn Gpu.spare_lists(mut gpu: Gpu) -> (Vec<u32>, std.bytes.Bytes) {
+    if gpu.spare.try_pop() is .Some(spare) {
+        let Encoder { words, text, .. } = move spare
+        (move words, move text)
+    } else {
+        ([], std.bytes.Bytes.new())
+    }
+}
+
+/// Hands recorded work over, after everything asked of `gpu` so far.
+pub fn Gpu.submit(mut gpu: Gpu, move encoder: Encoder) requires !encoder.in_pass {
+    put_op(mut encoder.words, .Submit, 1)
+    gpu.append(encoder.words, encoder.text)
+    gpu.spare.push(move encoder)
+}
+
+/// Moves recorded words into the stream; their second is where their labels start.
+priv fn Gpu.append(mut gpu: Gpu, words: Vec<u32>, text: std.bytes.Bytes) {
+    let at = gpu.words.len()
+    gpu.words.append_copy(words)
+    gpu.words[at + 1] = gpu.payload.len().to_u32()
+    gpu.payload.push_bytes(text.view_of())
+}
+
+/// Opens a bundle: draws recorded once and replayed in many passes (`RenderPass.execute_bundles`).
+pub fn Gpu.begin_bundle(mut gpu: Gpu, desc: BundleDesc) -> RenderPass {
+    let (words, text) = gpu.spare_lists()
+    words.clear()
+    text.clear()
+    put_op(mut words, .Bundle, 0)
+    words.push(0)
+    words.push(0)
+    put_text(mut words, mut text, desc.label)
+    words.push(if desc.depth is .Some(format) { format.code() } else { 0 })
+    words.push(desc.samples)
+    put_flag(mut words, desc.depth_read_only)
+    words.push(desc.color.len().to_u32())
+    for format in desc.color { words.push(format.code()) }
+    close_op(mut words, 0)
+    RenderPass { words, text }
+}
+
+pub fn Gpu.end_bundle(mut gpu: Gpu, move pass: RenderPass) -> Bundle {
+    let RenderPass { words, text } = move pass
+    let id = take_slot(mut gpu, .Nothing)
+    words[2] = id
+    put_op(mut words, .EndBundle, 1)
+    gpu.append(words, text)
+    gpu.spare.push(Encoder { words, text, in_pass: false })
+    Bundle { id }
+}
+
+// Reading back --------------------------------------------------------------------------------------
+
+/// Asks for `size` bytes of `buffer` (made with `BufferUsage.MAP_READ`) as the work submitted so far
+/// leaves them. They arrive with a later flush, normally two or three frames on; until then the
+/// buffer must not be used. Release the readback when its bytes have been read.
+pub fn Gpu.read_buffer(mut gpu: Gpu, buffer: Buffer, offset: u64, size: u64) -> Readback {
+    let id = take_slot(mut gpu, .Answer(.Waiting))
+    put_op(mut gpu.words, .Read, 7)
+    gpu.words.push(id)
+    gpu.words.push(buffer.id)
+    put_u64(mut gpu.words, offset)
+    put_u64(mut gpu.words, size)
+    Readback { id }
+}
+
+pub fn Gpu.read_state(gpu: Gpu, readback: Readback) -> AnswerState { gpu.answer_state(readback.id) }
+
+/// The bytes, once the readback is `.Ready`; empty before.
+pub fn Gpu.read_bytes(gpu: Gpu, readback: Readback) -> [u8] {
+    let place = if has_id(gpu, readback.id) { (readback.id & PLACE_MASK).to_u64() } else { 0 }
+    gpu.slots[place].bytes
+}
+
+priv fn Gpu.answer_state(gpu: Gpu, id: u32) -> AnswerState {
+    if gpu.detail(id) is .Answer(state) { state } else { .Failed }
+}
+
+/// From here to `pop_error_scope`, what the driver refuses is kept out of `faults`. Scopes nest.
+pub fn Gpu.push_error_scope(mut gpu: Gpu) {
+    gpu.open_scopes += 1
+    put_op(mut gpu.words, .PushScope, 1)
+}
+
+pub fn Gpu.pop_error_scope(mut gpu: Gpu) -> Scope requires gpu.open_scopes > 0 {
+    gpu.open_scopes -= 1
+    let id = take_slot(mut gpu, .Answer(.Waiting))
+    put_op(mut gpu.words, .PopScope, 2)
+    gpu.words.push(id)
+    Scope { id }
+}
+
+/// `.Ready` when nothing in the scope was refused, `.Failed` when something was.
+pub fn Gpu.scope_state(gpu: Gpu, scope: Scope) -> AnswerState { gpu.answer_state(scope.id) }
+
+/// The first thing that was refused in the scope.
+pub fn Gpu.scope_message(gpu: Gpu, scope: Scope) -> str {
+    std.text.from_utf8_lossy(gpu.read_bytes(Readback { id: scope.id }))
+}
+
+/// A mark in the work: `work_done(mark)` turns true when the GPU has finished all that was submitted
+/// before it.
+pub fn Gpu.mark_work(mut gpu: Gpu) -> u32 {
+    gpu.marks += 1
+    put_op(mut gpu.words, .WorkMark, 2)
+    gpu.words.push(gpu.marks)
+    gpu.marks
+}
+
+pub fn Gpu.work_done(gpu: Gpu, mark: u32) -> bool { gpu.done >= mark }
+
+// The driver ----------------------------------------------------------------------------------------
+
+/// Memory the lists keep from one flush to the next; loading a level may need far more, once.
+priv const KEPT_PAYLOAD: u64 = 32 * 1024 * 1024
+
+/// Hands over everything asked for since the last flush, and takes in what has been answered. Once
+/// a frame, and while loading whenever a good deal has been uploaded.
+pub fn Gpu.flush(mut gpu: Gpu) needs { Driver } { exchange(mut gpu, false) }
+
+/// Flushes where `most` bytes or more wait to be handed over: between the pieces of something large, so that it is never
+/// whole in memory a second time. (What a browser's module once took, it never gives back.)
+pub fn Gpu.flush_past(mut gpu: Gpu, most: u64) needs { Driver } { if gpu.payload.len() >= most { gpu.flush() } }
+
+/// Bytes the lists hold on to for what is asked for between two flushes: as much as ever waited at once, but for a
+/// load's peak (`KEPT_PAYLOAD`).
+pub fn Gpu.list_bytes(gpu: Gpu) -> u64 { gpu.words.cap() * 4 + gpu.payload.cap() }
+
+/// Flushes and waits until the GPU has finished and every readback has arrived. In a browser nothing
+/// can wait: there it is `flush`, and the answers come in later frames.
+pub fn Gpu.wait(mut gpu: Gpu) needs { Driver } { exchange(mut gpu, true) }
+
+/// Waits for the GPU, then lets go of everything.
+pub fn Gpu.close(move gpu: Gpu) needs { Driver } {
+    exchange(mut gpu, true)
+    stop_driver(gpu.state)
+}
+
+priv fn exchange(mut gpu: Gpu, wait: bool) needs { Driver } {
+    let size = flush_driver(gpu.state, gpu.words, gpu.payload.view_of(), wait)
+    gpu.words.clear()
+    gpu.payload.clear()
+    if gpu.payload.cap() > KEPT_PAYLOAD { gpu.payload = std.bytes.Bytes.new() }
+    if size == 0 { return }
+    let answer = std.mem.take(mut gpu.answer)
+    answer.clear()
+    answer.resize(size, 0)
+    let room = answer.slice_mut(0, size)
+    take_answers(gpu.state, mut room)
+    accept(mut gpu, answer.view_of())
+    gpu.answer = move answer
+}

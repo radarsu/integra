@@ -46,7 +46,6 @@ pub struct VfxMesh {
     pub shape: u32,
     /// Its material's index in the frame's [`Vfx::materials`].
     pub material: u32,
-    pub _pad: [u32; 2],
 }
 
 impl VfxMesh {
@@ -58,7 +57,6 @@ impl VfxMesh {
             reveal: [0.0, 1.0, 0.0, 0.0],
             shape: shape as u32,
             material,
-            _pad: [0; 2],
         }
     }
 

@@ -1,0 +1,595 @@
+/// Indirect light from irradiance probes: how much of the sky a point near a town sees, and the light the sunlit (and
+/// lamplit) surfaces round it throw back into the shade, bounce after bounce.
+///
+/// A caller places probes and traces them against its own geometry once: a `ProbeSet` holds no light, so nothing is
+/// traced again when the light changes. Each `Probe` stands on a lattice of `PROBE_SPACING` and holds, for each of the
+/// fixed `probe_directions`, what that ray meets: the sky or a `Surfel`.
+///
+/// They are lit on the CPU when the sun or the sky changes enough to see: each surfel's light from the sun, the sky
+/// and the lamps, then what each probe's rays bring to a surface facing each way along the axes (`LightCube`), as the
+/// difference from the open sky's, so a probe that sees only sky changes nothing. Each side of the cube sums its rays
+/// by the clamped cosine, as a surface facing that way is lit, so what is bright or dark changes only the sides that
+/// face it, and none goes below black (as harmonics of so low an order would). A surfel also takes the light of the
+/// probe in front of it and throws it on, `BOUNCES` times over: what comes in through a doorway lights the floor, and
+/// the floor the walls and the ceiling.
+///
+/// The probes near the camera are written into a volume of the lattice, which every lit surface at `High` reads
+/// (indirect.wgsl) for its diffuse sky light and its sky reflections, faded out at the volume's edges. Cells left out
+/// are open sky; those inside solids take a neighbour's light (`ProbeSet.fills`), so that sampling between cells does
+/// not bleed the sky in. At `Fallback`, and with `Settings.probes` off, surfaces keep their own baked occlusion.
+namespace ig.render
+
+/// Rays a probe has; directions over the upper hemisphere a surfel's `sun` answers for.
+pub const PROBE_RAYS: u64 = 32
+pub const PROBE_SUN_BINS: u64 = 32
+/// The lattice's pitch, metres.
+pub const PROBE_SPACING: f32 = 2.0
+/// What a ray that meets the sky holds, and what a surfel with no probe in front of it does.
+pub const PROBE_SKY: u16 = 0xFFFF
+pub const PROBE_ALONE: u32 = 0xFFFF_FFFF
+/// Lattice cells of the volume round the camera.
+priv const PROBE_VOLUME: [u32; 3] = [96, 24, 96]
+/// Texels a cell takes: the cube's eighteen values, four to a texel, each texel in a slab of its own beside the
+/// others along x (`PROBE_SLABS` in indirect.wgsl).
+priv const PROBE_SLABS: u32 = 5
+/// Cells the camera may move from the volume's centre before that is moved.
+priv const PROBE_REACH: i32 = 8
+/// Times the gathered light is thrown on by the surfaces round, after the first bounce.
+priv const BOUNCES: u64 = 3
+/// Directions the open sky is averaged over a ray's share in (`sky_shares`).
+priv const SKY_SAMPLES: u64 = 2048
+
+/// Direction `i` of `count` spread evenly over the sphere (`upper`: above the horizon), on a Fibonacci spiral.
+priv fn spiral_direction(i: u64, count: u64, upper: bool) -> ig.math.Vec3 {
+    let golden = std.f32.PI * (3.0 - (5.0f32).sqrt())
+    let t = (i.to_f32() + 0.5) / count.to_f32()
+    let y = if upper { 1.0 - t } else { 1.0 - 2.0 * t }
+    let r = (1.0 - y * y).max(0.0).sqrt()
+    let (s, c) = ig.math.sin_cos(golden * i.to_f32())
+    ig.math.vec3(r * c, y, r * s)
+}
+
+/// The directions of a probe's rays, each an equal share of the sphere.
+pub fn probe_directions() -> [ig.math.Vec3; 32] {
+    let out: [ig.math.Vec3; 32] = [ig.math.Vec3.ZERO; 32]
+    for i in 0..PROBE_RAYS { out[i] = spiral_direction(i, PROBE_RAYS, false) }
+    out
+}
+
+/// The directions above the horizon that a surfel's `sun` answers for.
+pub fn probe_sun_bins() -> [ig.math.Vec3; 32] {
+    let out: [ig.math.Vec3; 32] = [ig.math.Vec3.ZERO; 32]
+    for i in 0..PROBE_SUN_BINS { out[i] = spiral_direction(i, PROBE_SUN_BINS, true) }
+    out
+}
+
+/// A patch of surface that probes' rays meet.
+@derive(Copy, Eq, Show)
+pub struct Surfel {
+    albedo: ig.math.Vec3
+    /// Unit, out of the surface.
+    normal: ig.math.Vec3
+    /// How much of the sky it sees, by the cosine, 0..1.
+    open: f32
+    /// Bit `k`: the sky is in sight from it in direction `probe_sun_bins()[k]`.
+    sun: u32
+    /// Light from lamps on it as a white diffuse surface reflects it (irradiance / π): of those lit as the evening is
+    /// (`Lighting.lamps`), and of those lit at every hour.
+    lamp: ig.math.Vec3
+    always: ig.math.Vec3
+    /// The probe of its set in front of it, whose light falls on it and is thrown on, or `PROBE_ALONE`.
+    probe: u32
+    /// A share of the open sky's light shown besides its own along each ray that meets it, 0..1: a caller's lift for
+    /// what an eye used to a room's dark sees. Not thrown on.
+    fill: f32
+}
+
+/// Its lattice cell and, for each of `probe_directions`, the surfel met or `PROBE_SKY`.
+@derive(Copy, Eq)
+pub struct Probe { cell: [i32; 3], rays: [u16; 32] }
+
+/// A cell without a probe of its own (inside a solid, under the ground) that takes `probe`'s light.
+@derive(Copy, Eq)
+pub struct ProbeFill { cell: [i32; 3], probe: u32 }
+
+/// Probes placed and traced together (a town's chunk).
+pub struct ProbeSet { surfels: Vec<Surfel> = [], probes: Vec<Probe> = [], fills: Vec<ProbeFill> = [] }
+
+/// The cell a world point is in.
+pub fn ProbeSet.cell_of(p: ig.math.Vec3) -> [i32; 3] {
+    [
+        (p.x / PROBE_SPACING).round().to_i32(), (p.y / PROBE_SPACING).round().to_i32()
+        (p.z / PROBE_SPACING).round().to_i32()
+    ]
+}
+
+/// Where a cell's probe stands, world metres.
+pub fn ProbeSet.centre(cell: [i32; 3]) -> ig.math.Vec3 {
+    ig.math.vec3(cell[0].to_f32(), cell[1].to_f32(), cell[2].to_f32()).scale(PROBE_SPACING)
+}
+
+/// Lattice cells, both ends included.
+@derive(Copy)
+priv struct CellBounds { lo: [i32; 3] = [std.i32.MAX; 3], hi: [i32; 3] = [std.i32.MIN; 3] }
+
+priv fn CellBounds.include(mut b: CellBounds, cell: [i32; 3]) {
+    for k in 0..3 {
+        b.lo[k] = std.num.min(b.lo[k], cell[k])
+        b.hi[k] = std.num.max(b.hi[k], cell[k])
+    }
+}
+
+/// Bytes it holds in memory.
+priv fn ProbeSet.bytes(set: ProbeSet) -> u64 {
+    set.surfels.len() * std.mem.size_of<Surfel>() + set.probes.len() * std.mem.size_of<Probe>()
+        + set.fills.len() * std.mem.size_of<ProbeFill>()
+}
+
+/// Light on a surface facing +x, -x, +y, -y, +z, -z: irradiance / π, as `sh_irradiance` gives it.
+@derive(Copy, Eq, Show)
+pub struct LightCube { sides: [ig.math.Vec3; 6] = [ig.math.Vec3.ZERO; 6] }
+
+/// Its light on a surface facing unit `n`, which takes each axis' side it leans to by the square of that component
+/// (`ambient_light` in common.wgsl).
+pub fn LightCube.at(c: LightCube, n: ig.math.Vec3) -> ig.math.Vec3 {
+    let x = c.sides[if n.x >= 0.0 { 0 } else { 1 }]
+    let y = c.sides[if n.y >= 0.0 { 2 } else { 3 }]
+    let z = c.sides[if n.z >= 0.0 { 4 } else { 5 }]
+    x.scale(n.x * n.x).add(y.scale(n.y * n.y)).add(z.scale(n.z * n.z))
+}
+
+/// Falls on it from unit direction `d`.
+@inline
+priv fn LightCube.receive(mut c: LightCube, d: ig.math.Vec3, light: ig.math.Vec3) {
+    let x = if d.x > 0.0 { 0 } else { 1 }
+    let y = if d.y > 0.0 { 2 } else { 3 }
+    let z = if d.z > 0.0 { 4 } else { 5 }
+    c.sides[x] = c.sides[x].add(light.scale(d.x.abs()))
+    c.sides[y] = c.sides[y].add(light.scale(d.y.abs()))
+    c.sides[z] = c.sides[z].add(light.scale(d.z.abs()))
+}
+
+// Lighting them ------------------------------------------------------------------------------------
+
+/// What probes are lit for.
+@derive(Copy)
+pub struct ProbeKey {
+    sun: ig.math.Vec3
+    sunlight: ig.math.Vec3
+    zenith: ig.math.Vec3
+    horizon: ig.math.Vec3
+    ground: ig.math.Vec3
+    haze: f32
+    lamps: f32
+}
+
+pub fn ProbeKey.of(l: Lighting) -> ProbeKey {
+    ProbeKey {
+        sun: l.sun.direction.normalize_or_zero(), sunlight: l.sun.rgb(), zenith: l.sky.zenith, horizon: l.sky.horizon
+        ground: l.sky.ground, haze: l.sky.haze, lamps: l.lamps
+    }
+}
+
+/// The light looks the same: the sun within a fraction of a degree, colours within a few percent.
+pub fn ProbeKey.close(a: ProbeKey, b: ProbeKey) -> bool {
+    a.sun.dot(b.sun) > 0.99996 && near_color(a.sunlight, b.sunlight) && near_color(a.zenith, b.zenith)
+        && near_color(a.horizon, b.horizon) && near_color(a.ground, b.ground) && (a.haze - b.haze).abs() < 0.01
+        && (a.lamps - b.lamps).abs() < 0.02
+}
+
+priv fn near_color(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
+    let brightest = magnitudes(a).max(magnitudes(b))
+    let least = (1e-3f32).max(brightest.x).max(brightest.y).max(brightest.z) * 0.02
+    let off = magnitudes(a.sub(b))
+    off.x <= least && off.y <= least && off.z <= least
+}
+
+priv fn magnitudes(v: ig.math.Vec3) -> ig.math.Vec3 { ig.math.vec3(v.x.abs(), v.y.abs(), v.z.abs()) }
+
+/// One lighting as probes take it, and room to work in.
+pub struct ProbeLighting {
+    priv sun: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Irradiance / π.
+    priv sunlight: ig.math.Vec3 = ig.math.Vec3.ZERO
+    priv sky: [ig.math.Vec4; 9] = [ig.math.Vec4 {}; 9]
+    /// How much each sun bin stands for the sun.
+    priv bins: [f32; 32] = [0.0; 32]
+    priv rays: [ig.math.Vec3; 32]
+    /// The open sky's mean radiance over each ray's share of the sphere.
+    priv sky_rays: [ig.math.Vec3; 32] = [ig.math.Vec3.ZERO; 32]
+    priv lamps: f32 = 0.0
+    /// Per surfel, what it sends out by the sun, the sky and the lamps, and with what is thrown on.
+    priv direct: Vec<ig.math.Vec3> = []
+    priv light: Vec<ig.math.Vec3> = []
+    priv gathered: Vec<LightCube> = []
+}
+
+pub fn ProbeLighting.new() -> ProbeLighting { ProbeLighting { rays: probe_directions() } }
+
+/// Takes `lighting`, whose open sky's harmonics are `sky`.
+pub fn ProbeLighting.set(mut p: ProbeLighting, mut models: AirModels, lighting: Lighting, sky: [ig.math.Vec4; 9]) {
+    p.sun = lighting.sun.direction.normalize_or_zero()
+    p.sunlight = divided(lighting.sun.rgb(), std.f32.PI)
+    p.sky = sky
+    p.lamps = lighting.lamps.clamp(0.0, 1.0)
+    p.bins = [0.0; 32]
+    // Whether the sun is seen is read off the bins nearest it, weighed by closeness (a bin is about a radian across),
+    // so it changes smoothly as the sun moves.
+    if p.sun.y > 0.0 {
+        let toward = probe_sun_bins()
+        let total: f32 = 0.0
+        for i in 0..PROBE_SUN_BINS {
+            p.bins[i] = ig.math.exp(24.0 * (toward[i].dot(p.sun) - 1.0))
+            total += p.bins[i]
+        }
+        for i in 0..PROBE_SUN_BINS { p.bins[i] /= total }
+    }
+    p.sky_rays = if models.sky(lighting.sky, lighting.fog.haze) is .Some((tables, model)) {
+        sky_shares(p.rays, |d| models.tables_at(tables).ambient(model, lighting.sky, d))
+    } else {
+        sky_shares(p.rays, |d| gradient_radiance(lighting, d))
+    }
+}
+
+/// The open sky's mean radiance over the directions nearer each of `rays` than any other. A single sample along the
+/// ray would make its share as bright as the sky is just there, and the glow round the sun, many times the rest of
+/// the sky, would be lost whole with one ray.
+priv fn sky_shares(rays: [ig.math.Vec3; 32], radiance: |ig.math.Vec3| -> ig.math.Vec3) -> [ig.math.Vec3; 32] {
+    let sums: [ig.math.Vec3; 32] = [ig.math.Vec3.ZERO; 32]
+    let counts: [u32; 32] = [0; 32]
+    for i in 0..SKY_SAMPLES {
+        let d = spiral_direction(i, SKY_SAMPLES, false)
+        let nearest: u64 = 0
+        let best = rays[0].dot(d)
+        for k in 1..PROBE_RAYS {
+            let near = rays[k].dot(d)
+            if near >= best {
+                best = near
+                nearest = k
+            }
+        }
+        sums[nearest] = sums[nearest].add(radiance(d))
+        counts[nearest] += 1
+    }
+    for k in 0..PROBE_RAYS { sums[k] = divided(sums[k], std.num.max(counts[k], 1).to_f32()) }
+    sums
+}
+
+/// The open sky's diffuse light on a surface facing `n` (`sh_irradiance` in common.wgsl).
+pub fn ProbeLighting.sky_on(p: ProbeLighting, n: ig.math.Vec3) -> ig.math.Vec3 {
+    let basis: [f32; 9] = [
+        1.0, n.y, n.z, n.x, n.x * n.y, n.y * n.z, 3.0 * n.z * n.z - 1.0, n.x * n.z, n.x * n.x - n.y * n.y
+    ]
+    let sum = ig.math.Vec3.ZERO
+    for i in 0..9 { sum = sum.add(xyz(p.sky[i]).scale(basis[i])) }
+    sum.max(ig.math.Vec3.ZERO)
+}
+
+/// The radiance a surfel sends out by the sun, the sky and the lamps.
+priv fn ProbeLighting.surfel(p: ProbeLighting, s: Surfel) -> ig.math.Vec3 {
+    let facing = s.normal.dot(p.sun).max(0.0)
+    let seen: f32 = 0.0
+    let left = s.sun
+    while left != 0 {
+        seen += p.bins[left.trailing_zeros().to_u64()]
+        left &= left - 1
+    }
+    let sky = p.sky_on(s.normal)
+    s.albedo.mul(
+        p.sunlight.scale(facing).scale(seen).add(sky.scale(s.open)).add(s.lamp.scale(p.lamps)).add(s.always)
+    )
+}
+
+/// Each probe of `set`'s light less the open sky's, into `into`: a ray that meets a surface puts that surface's light
+/// in place of the sky's share it hides, with the surface's `fill` of the sky besides.
+pub fn ProbeLighting.relight(mut p: ProbeLighting, set: ProbeSet, mut into: Vec<LightCube>) {
+    p.direct.clear()
+    for s in set.surfels { p.direct.push(p.surfel(s)) }
+    p.light.clear()
+    p.light.append_copy(p.direct)
+    for _ in 0..BOUNCES {
+        p.gathered.clear()
+        for probe in set.probes { p.gathered.push(p.gather(probe, |_, _| ig.math.Vec3.ZERO)) }
+        for i in 0..set.surfels.len() {
+            let s = set.surfels[i]
+            if s.probe.to_u64() >= p.gathered.len() { continue }
+            p.light[i] = p.direct[i].add(s.albedo.mul(p.gathered[s.probe.to_u64()].at(s.normal)))
+        }
+    }
+    into.clear()
+    let sky = p.sky_rays
+    for probe in set.probes {
+        into.push(p.gather(probe, |ray, surfel| sky[ray].scale(1.0 - set.surfels[surfel].fill)))
+    }
+}
+
+/// What a probe's rays bring from the surfaces they meet, by the cosine: a ray's share of the sphere over π, as the
+/// harmonics give light. `hidden` is what of the sky ray `i` loses to the surfel it meets.
+priv fn ProbeLighting.gather(p: ProbeLighting, probe: Probe, hidden: |u64, u64| -> ig.math.Vec3) -> LightCube {
+    let share = 4.0 / PROBE_RAYS.to_f32()
+    let cube = LightCube {}
+    for i in 0..PROBE_RAYS {
+        let met = probe.rays[i].to_u64()
+        if met >= p.light.len() { continue }
+        cube.receive(p.rays[i], p.light[met].sub(hidden(i, met)).scale(share))
+    }
+    cube
+}
+
+// All of them -------------------------------------------------------------------------------------
+
+/// Names a set handed to `Probes.add`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ProbesId { priv index: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct ProbeStats {
+    sets: u64 = 0
+    probes: u64 = 0
+    surfels: u64 = 0
+    /// The sets' own memory and their light.
+    bytes: u64 = 0
+    /// The volume's (none below `High`).
+    volume_bytes: u64 = 0
+    /// Times the probes were lit, and the volume written.
+    relights: u64 = 0
+    uploads: u64 = 0
+}
+
+priv struct HeldProbes {
+    set: ProbeSet
+    /// It was not removed.
+    here: bool = true
+    /// Per probe, once `lit`.
+    light: Vec<LightCube> = []
+    lit: bool = false
+    bounds: CellBounds
+}
+
+/// The volume's uniform (`ProbeVolume` in indirect.wgsl).
+@derive(Copy, ig.gpu.Packed)
+priv struct ProbeVolumeUniform {
+    /// Where cell (0, 0, 0)'s probe is, and 1 / spacing.
+    origin: ig.math.Vec4
+    /// Cells each way; w is 1 when it is read.
+    size: ig.math.Vec4
+}
+
+/// `High` only: the volume, or a cell's stand-in that keeps the bindings where the probes are off.
+@derive(Copy)
+priv struct ProbeVolume { full: bool, cells: Tex }
+
+/// Every set of probes, their light and the volume.
+pub struct Probes {
+    priv sets: Vec<HeldProbes> = []
+    priv lighting: ProbeLighting
+    priv key: Option<ProbeKey> = .None
+    /// The volume's lowest cell, and whether what is in it is out of date.
+    priv origin: Option<[i32; 3]> = .None
+    priv dirty: bool = true
+    priv relights: u64 = 0
+    priv uploads: u64 = 0
+    priv volume: Option<ProbeVolume> = .None
+    priv block: UniformBuffer
+    priv held: Held = Held {}
+}
+
+pub fn Probes.new(mut core: Core) -> Probes {
+    let block = UniformBuffer.new(mut core, "probe volume", ig.gpu.Packed.size<ProbeVolumeUniform>())
+    let p = Probes { lighting: ProbeLighting.new(), block }
+    let _ = p.resize(mut core)
+    p
+}
+
+/// Allocates the volume where the settings now ask for it, or lets it go; whether it did, so that what binds it must
+/// be made again.
+pub fn Probes.resize(mut p: Probes, mut core: Core) -> bool {
+    if !core.is_high() { return false }
+    let full = core.settings.probes
+    if p.volume is .Some(volume) { if volume.full == full { return false } }
+    p.held.release(mut core)
+    let size: [u32; 3] = if full { PROBE_VOLUME } else { [1, 1, 1] }
+    p.volume = .Some(.{
+        full
+        cells: p.held.texture(mut core, .{
+            label: "probes", width: size[0] * PROBE_SLABS, height: size[1], layers: size[2], dimension: .D3
+            format: .Rgba16Float
+            usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+        })
+    })
+    p.origin = .None
+    p.dirty = true
+    true
+}
+
+/// Bindings 14 to 16.
+pub fn Probes.bind(p: Probes, core: Core, mut entries: Vec<ig.gpu.BindEntry>) {
+    if p.volume is .Some(volume) {
+        entries.push(buffer_at(14, p.block.buffer))
+        entries.push(sampler_of(15, core.samplers.linear))
+        entries.push(volume.cells.at(16))
+    }
+}
+
+pub fn Probes.walk(p: Probes, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    p.held.walk(mut walk, gpu, .Tables)
+    walk.buffer(gpu, .Frame, p.block.buffer)
+}
+
+pub fn Probes.add(mut p: Probes, move set: ProbeSet) -> ProbesId {
+    let bounds = CellBounds {}
+    for probe in set.probes { bounds.include(probe.cell) }
+    for fill in set.fills { bounds.include(fill.cell) }
+    p.sets.push(HeldProbes { set, bounds })
+    p.dirty = true
+    ProbesId { index: p.sets.len() - 1 }
+}
+
+/// Forgets a set; nothing if it was already.
+pub fn Probes.remove(mut p: Probes, id: ProbesId) {
+    if id.index >= p.sets.len() || !p.sets[id.index].here { return }
+    p.sets[id.index] = HeldProbes { set: ProbeSet {}, here: false, bounds: CellBounds {} }
+    p.dirty = true
+}
+
+/// Takes the probes of `lost`, whose device is gone, as they were lit: written into this one's volume when that is
+/// next read.
+pub fn Probes.take_over(mut p: Probes, move lost: Probes) requires p.sets.is_empty() {
+    p.key = lost.key
+    p.relights = lost.relights
+    p.uploads = lost.uploads
+    p.origin = .None
+    p.dirty = true
+    std.mem.swap(mut p.sets, mut lost.sets)
+}
+
+pub fn Probes.stats(p: Probes) -> ProbeStats {
+    let s = ProbeStats { relights: p.relights, uploads: p.uploads }
+    for held in p.sets {
+        if !held.here { continue }
+        s.sets += 1
+        s.probes += held.set.probes.len()
+        s.surfels += held.set.surfels.len()
+        s.bytes += held.set.bytes() + held.light.len() * std.mem.size_of<LightCube>()
+    }
+    if p.volume is .Some(volume) { if volume.full { s.volume_bytes = probe_volume_bytes() } }
+    s
+}
+
+priv fn probe_volume_bytes() -> u64 {
+    (PROBE_VOLUME[0] * PROBE_VOLUME[1] * PROBE_VOLUME[2] * PROBE_SLABS * 8).to_u64()
+}
+
+/// Brings the probes up to date with `lighting` (whose open sky's harmonics are `sky`) and the volume with the camera
+/// at `eye`, where they are read.
+pub fn Probes.prepare(
+    mut p: Probes, mut core: Core, mut models: AirModels, lighting: Lighting, sky: [ig.math.Vec4; 9], eye: ig.math.Vec3,
+) {
+    let volume = p.volume ?? return
+    let on = core.settings.probes && volume.full && p.sets.any(|s| s.here)
+    if on {
+        p.relight(mut models, lighting, sky)
+        let origin = p.place(ProbeSet.cell_of(eye))
+        if p.origin != .Some(origin) {
+            p.origin = .Some(origin)
+            p.dirty = true
+        }
+        if p.dirty {
+            p.dirty = false
+            p.uploads += 1
+            p.upload(mut core, volume.cells.texture, origin)
+        }
+    }
+    let origin = p.origin ?? [0, 0, 0]
+    p.block.write(mut core, 0, ProbeVolumeUniform {
+        origin: extended(ProbeSet.centre(origin), 1.0 / PROBE_SPACING)
+        size: vec4(
+            PROBE_VOLUME[0].to_f32(), PROBE_VOLUME[1].to_f32(), PROBE_VOLUME[2].to_f32(), if on { 1.0 } else { 0.0 }
+        )
+    })
+}
+
+/// Lights the sets that are not, or all of them where the light is no longer what it was.
+priv fn Probes.relight(mut p: Probes, mut models: AirModels, lighting: Lighting, sky: [ig.math.Vec4; 9]) {
+    let key = ProbeKey.of(lighting)
+    let same = if p.key is .Some(lit) { lit.close(key) } else { false }
+    if !same {
+        p.key = .Some(key)
+        for i in 0..p.sets.len() { p.sets[i].lit = false }
+    }
+    if !p.sets.any(|s| s.here && !s.lit) { return }
+    p.lighting.set(mut models, lighting, sky)
+    for i in 0..p.sets.len() {
+        if !p.sets[i].here || p.sets[i].lit { continue }
+        light_held(mut p.lighting, mut p.sets[i])
+    }
+    p.relights += 1
+    p.dirty = true
+}
+
+priv fn light_held(mut lighting: ProbeLighting, mut held: HeldProbes) {
+    lighting.relight(held.set, mut held.light)
+    held.lit = true
+}
+
+/// The volume's lowest cell for the camera in cell `at`: where it is while the camera is near its centre, else
+/// centred on it; upright, over the probes round the camera.
+priv fn Probes.place(p: Probes, at: [i32; 3]) -> [i32; 3] {
+    let half: [i32; 3] = [PROBE_VOLUME[0].to_i32() / 2, 0, PROBE_VOLUME[2].to_i32() / 2]
+    let old = p.origin ?? [std.i32.MAX / 2, 0, 0]
+    let near = (at[0] - (old[0] + half[0])).abs() <= PROBE_REACH && (at[2] - (old[2] + half[2])).abs() <= PROBE_REACH
+    let origin: [i32; 3] = if near { old } else { [at[0] - half[0], 0, at[2] - half[2]] }
+    let lo = std.i32.MAX
+    let hi = std.i32.MIN
+    for s in p.sets {
+        if s.here && covers(origin, s.bounds, 0) && covers(origin, s.bounds, 2) {
+            lo = std.num.min(lo, s.bounds.lo[1])
+            hi = std.num.max(hi, s.bounds.hi[1])
+        }
+    }
+    let tall = PROBE_VOLUME[1].to_i32()
+    let want = at[1] - tall / 3
+    if lo <= hi { want = std.num.clamp(want, lo, std.num.max(hi - tall + 1, lo)) }
+    // Moved upright only when the camera leaves the middle of it, as across.
+    if !near || (want - origin[1]).abs() > PROBE_REACH / 2 { origin[1] = want }
+    origin
+}
+
+/// The volume from `origin` and `b` meet along axis `k`.
+priv fn covers(origin: [i32; 3], b: CellBounds, k: u64) -> bool {
+    b.hi[k] >= origin[k] && b.lo[k] < origin[k] + PROBE_VOLUME[k].to_i32()
+}
+
+/// Writes the probes in the volume from `origin`: a cell's cube, its sides' values in order, four to a texel. (Its 9
+/// MB are let go of again: the volume moves once in many metres.)
+priv fn Probes.upload(p: Probes, mut core: Core, texture: ig.gpu.Texture, origin: [i32; 3]) {
+    let texels: Vec<u8> = Vec.filled(probe_volume_bytes(), 0)
+    for s in p.sets {
+        if !s.here || !(covers(origin, s.bounds, 0) && covers(origin, s.bounds, 1) && covers(origin, s.bounds, 2)) {
+            continue
+        }
+        for i in 0..s.set.probes.len() { put_cube(mut texels, origin, s.set.probes[i].cell, s.light[i]) }
+        for fill in s.set.fills {
+            if fill.probe.to_u64() < s.light.len() {
+                put_cube(mut texels, origin, fill.cell, s.light[fill.probe.to_u64()])
+            }
+        }
+    }
+    core.write_texture(.{ texture }, texels, .{}, .{
+        width: PROBE_VOLUME[0] * PROBE_SLABS, height: PROBE_VOLUME[1], layers: PROBE_VOLUME[2]
+    })
+}
+
+priv fn put_cube(mut texels: [u8], origin: [i32; 3], cell: [i32; 3], cube: LightCube) {
+    let at: [u64; 3] = [0; 3]
+    for k in 0..3 {
+        let c = cell[k] - origin[k]
+        if c < 0 || c >= PROBE_VOLUME[k].to_i32() { return }
+        at[k] = c.to_u64()
+    }
+    let across = PROBE_VOLUME[0].to_u64()
+    let row = (at[2] * PROBE_VOLUME[1].to_u64() + at[1]) * across * PROBE_SLABS.to_u64()
+    for side in 0..6 {
+        let c = cube.sides[side]
+        for k in 0..3 {
+            let i = side * 3 + k
+            let value = if k == 0 { c.x } else if k == 1 { c.y } else { c.z }
+            let to = (row + i / 4 * across + at[0]) * 8 + i % 4 * 2
+            std.bytes.store_u16_le_slice(mut texels, to, half_float(value))
+        }
+    }
+}
+
+/// IEEE half from a float in the range light takes (no NaNs; what overflows is the largest there is).
+priv fn half_float(v: f32) -> u16 {
+    let bits = v.to_bits()
+    let sign = (bits >> 16) & 0x8000
+    let exponent = ((bits >> 23) & 0xFF).to_i32() - 127 + 15
+    let mantissa = bits & 0x7F_FFFF
+    let size: u32 = if exponent < -10 { 0 } else if exponent <= 0 {
+        (((mantissa | 0x80_0000) >> (1 - exponent).to_u32()) + 0x1000) >> 13
+    } else if exponent >= 31 { 0x7BFF } else {
+        std.num.min((exponent.to_u32() << 10 | mantissa >> 13) + ((mantissa >> 12) & 1), 0x7BFF)
+    }
+    (sign | size).to_u16()
+}

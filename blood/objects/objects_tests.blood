@@ -1,0 +1,113 @@
+/// The contract of a backend in memory, under a prefix and in a directory, what names a place, and a world stored and
+/// journaled through one. A bucket is held to it in `bucket_tests.blood`.
+namespace ig.objects
+
+/// What a place is reached over in these tests, beside a disk in memory and an HTTP client that reaches nothing.
+priv layer Offline = { std.sys.Clock.Live, std.sys.Random.Live }
+
+priv fn sorted(move keys: Vec<str>) -> Vec<str> {
+    keys.sort()
+    keys
+}
+
+priv fn text(got: Option<Vec<u8>>) -> str {
+    match got { .Some(bytes) => std.text.from_utf8_lossy(bytes), .None => "none" }
+}
+
+/// What every backend is held to.
+fn assert_contract() needs { ig.host.Backend } fails { std.sys.IoError } {
+    assert text(ig.host.Backend.get("a/b/x")?) == "none"
+    ig.host.Backend.put("a/b/x", b"one")?
+    ig.host.Backend.put("a/b/y", b"two")?
+    ig.host.Backend.put("a/c", b"three")?
+    ig.host.Backend.put("ab", b"four")?
+    ig.host.Backend.put_all([("a/b/z", b"five"), ("d/e", b"six")])?
+    assert text(ig.host.Backend.get("a/b/x")?) == "one"
+    assert text(ig.host.Backend.get("d/e")?) == "six"
+    assert sorted(ig.host.Backend.list("a/b/")?) == ["a/b/x", "a/b/y", "a/b/z"]
+    assert sorted(ig.host.Backend.list("a/")?) == ["a/b/x", "a/b/y", "a/b/z", "a/c"]
+    assert sorted(ig.host.Backend.list("a")?) == ["a/b/x", "a/b/y", "a/b/z", "a/c", "ab"]
+    assert ig.host.Backend.list("")?.len() == 6
+    assert ig.host.Backend.list("nothing/")?.is_empty()
+    ig.host.Backend.put("a/b/x", b"replaced")?
+    assert text(ig.host.Backend.get("a/b/x")?) == "replaced"
+    ig.host.Backend.delete("a/b/x")?
+    ig.host.Backend.delete("a/b/x")?
+    assert text(ig.host.Backend.get("a/b/x")?) == "none"
+    assert sorted(ig.host.Backend.list("a/b/")?) == ["a/b/y", "a/b/z"]
+}
+
+priv fn here(spec: str) -> Place fails { BadPlace } { Place.open(spec, std.sys.EnvMap.empty())? }
+
+test "memory keeps the contract, with a prefix and without" {
+    provide { Offline, std.sys.MemFs(), http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { ig.host.Backend.Kept(here("memory://")?) } { assert_contract()? }
+        provide { ig.host.Backend.Kept(here("memory:///under/a/prefix")?) } { assert_contract()? }
+    }
+}
+
+test "a directory keeps the contract, named by a path or by a URL" {
+    provide { Offline, std.sys.MemFs(), http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { ig.host.Backend.Kept(here("kept/here")?) } { assert_contract()? }
+        assert std.sys.Fs.read("kept/here/d/e")? == b"six"
+        provide { ig.host.Backend.Kept(here("file:///srv/worlds")?) } {
+            assert_contract()?
+            assert ig.host.Backend.location() == "file:///srv/worlds"
+        }
+        assert std.sys.Fs.read("/srv/worlds/d/e")? == b"six"
+    }
+}
+
+priv fn split(spec: str) -> (str, str) fails { BadPlace } {
+    let (place, name) = Place.open_world(spec, std.sys.EnvMap.empty())?
+    (place.said, name)
+}
+
+test "the last segment of what names a world is its name" {
+    assert split("worlds/meadow")? == ("worlds", "meadow") && split("meadow/")? == (".", "meadow")
+    assert split("memory:///place-3")? == ("memory://", "place-3")
+    assert split("memory:///prefix/deeper/meadow/")? == ("memory:///prefix/deeper", "meadow")
+    assert split("file:///srv/meadow")? == ("file:///srv", "meadow")
+    for spec in ["memory://", "memory:///", "", "/"] { assert (try split(spec)).is_err() }
+}
+
+test "a place nobody keeps anything in is refused, and says why" {
+    assert (try here("nothing://x")).error()?.why == "no store is reached by `nothing`"
+    assert (try here("s3://")).error()?.why == "names no bucket"
+    assert (try here("s3://worlds/a")).error()?.why.contains("AWS_ACCESS_KEY_ID")
+}
+
+test "a world goes through memory and back with its journal" {
+    provide { Offline, std.sys.MemFs(), http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { ig.host.Backend.Kept(here("memory:///worlds")?) } {
+            let game = ig.toy.toy()?
+            let store = ig.host.Store.new("meadow", ig.kernel.Epoch { raw: 7 })
+            let a = ig.host.Authority.new(game, game.start(.Some(ig.toy.LEVEL), 0x5eed)?)
+            let _ = a.join_bot(game, ig.kernel.Join { identity: 1 }, 0x5eed, ig.host.Link {})
+            for _ in 0..5 { let _ = a.step(game) }
+            assert store.load(game, .Some(ig.toy.LEVEL)) { _, _ => () }? is .None
+            let kept = ig.host.Kept.new()
+            let build = ig.host.Build {}
+            store.begin(
+                ig.host.Stored.of(game, a.world, build, .Some(ig.toy.LEVEL), ig.kernel.Epoch { raw: 7 }, mut kept, 0)
+            )?
+            let journal = ig.host.Journal.new(store, 0)
+            for _ in 0..6 {
+                let input = a.step(game)
+                journal.append(ig.host.JournalTick.of(input, a.world.hash()), 0)?
+            }
+            journal.flush(0)?
+            let .Some(loaded) = store.load(game, .Some(ig.toy.LEVEL)) { _, _ => () }? else { fail std.NotFound {} }
+            assert loaded.epoch.raw == 7 && loaded.meta.tick == 5 && loaded.replayed == 6 && loaded.world.tick == 11
+            let expected = a.world.replica()
+            game.restored(mut expected, .Some(ig.toy.LEVEL))
+            assert loaded.world.snapshot() == expected.snapshot()
+            assert ig.host.Backend.list("meadow/")?.all { key => key.starts_with("meadow/00000000000000000007/") }
+            // A tool's way in, under any epoch.
+            let any = ig.host.Store.new("meadow", ig.kernel.Epoch { raw: std.u64.MAX })
+            assert any.newest()?.get()?.tick == 5
+            store.erase()?
+            assert !store.exists()?
+        }
+    }
+}

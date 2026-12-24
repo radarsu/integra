@@ -1,0 +1,282 @@
+/// Habitat: what the land offers the scatter, read once per land, so that props stand where nature would put them rather
+/// than wherever a zone's density allows. The scatter feeds collision, so this is rules geometry: it follows `num.blood`
+/// (basic IEEE operations, `sqrt` and comparisons; sorts by a total order).
+///
+/// Most of it lies on a coarse grid ([[HABITAT_CELL]] metres, its samples on the land's own), each sample standing for the
+/// block of the land's samples round it:
+///
+/// - **Fall** (talus): blocks break off steep ground and roll down the fall line until the ground is gentler than their
+///   angle of repose, then come to rest, the most near the foot and fewer farther out. From the highest sample down, each
+///   whose block holds ground at least `from` steep (rise/run) sheds the drop to its steepest lower neighbour, and passes
+///   what it sheds and what reached it to its lower neighbours by the square of their slope, so it gathers in chutes and
+///   fans out below them. Wherever the ground is gentler than `repose`, a share comes to rest (all of it in still water or
+///   a hollow), so that over flat ground about two in three stop within `runout` metres. What rests is read as the metres
+///   of face shed onto a spot, and the mean distance it ran past the foot (what sorts blocks by size).
+/// - **Beds**: the most area drained through any sample of a block and its neighbours: a stream's bed and its banks.
+/// - **Above**: the height over the lowest ground within [[FLOOR_REACH]]: 0 on a valley's floor, a mesa's height on its
+///   top, a ridge's over the valleys either side.
+///
+/// And on the land's own grid, **settled**: the distance off whatever a settlement built.
+namespace ig.terrain
+
+/// Side of the coarse grid's cells, metres (the land's own where that is coarser).
+pub const HABITAT_CELL: f32 = 4.0
+
+/// The fields of one land that its recipe's scatter layers ask for, each made once.
+pub struct Habitat {
+    blocks: Blocks
+    above: Option<Grid<f32>> = .None
+    /// What came to rest, once for every way layers ask for it to fall.
+    fallen: Vec<Fallen> = []
+    /// Distance off what a settlement built, metres, on the land's own grid.
+    settled: Option<Vec<f32>> = .None
+    /// The land's lowest ground and how far its highest is over it, metres.
+    low: f32 = 0.0
+    rise: f32 = 1.0
+}
+
+/// The land over the coarse grid.
+priv struct Blocks {
+    frame: Frame
+    /// Mean ground height of each block, metres.
+    height: Grid<f32>
+    /// Whether any of a block's samples is under a lake.
+    wet: Vec<bool>
+    /// The steepest of a block's samples (rise/run).
+    steep: Vec<f32>
+    /// The most area drained through a block or one beside it, m², if asked for.
+    beds: Option<Grid<f32>> = .None
+}
+
+/// Rock come to rest over the coarse grid.
+priv struct Fallen {
+    from: f32
+    repose: f32
+    runout: f32
+    /// Metres of face shed onto each sample.
+    face: Grid<f32>
+    /// Mean distance what rests there ran past the foot, metres.
+    travel: Grid<f32>
+}
+
+@inline priv fn Fallen.fell_by(r: Fallen, f: Fall) -> bool { r.from == f.from && r.repose == f.repose && r.runout == f.runout }
+
+/// The fields `land`'s own scatter layers ask of it, with `blocked` what a settlement built (when given).
+pub fn Habitat.of(land: Land, blocked: Option<Grid<bool>>) -> Habitat {
+    let layers = land.recipe.scatter
+    let above = false
+    let beds = false
+    let height = false
+    let settled = false
+    let falls = false
+    for l in layers {
+        if l.niche is .Some(n) {
+            above = above || n.above.is_some()
+            beds = beds || n.drained.is_some()
+            height = height || n.height.is_some()
+        }
+        if l.fall is .Some(f) {
+            falls = true
+            beds = beds || f.beds.is_some()
+        }
+        settled = settled || l.settled > 0.0
+    }
+    let habitat = Habitat { blocks: Blocks.of(land, above || beds || falls, beds) }
+    let blocks = habitat.blocks
+    if above {
+        habitat.above = .Some(Grid {
+            nx: blocks.height.nx, nz: blocks.height.nz, data: blocks.height.above_floor(blocks.frame.cell),
+        })
+    }
+    for l in layers {
+        if l.fall is .Some(f) { if !habitat.fallen.any({ r => r.fell_by(f) }) { habitat.fallen.push(come_to_rest(blocks, f)) } }
+    }
+    if height {
+        let span = land.ground.range()
+        habitat.low = span.low
+        habitat.rise = max(span.high - span.low, 1e-3)
+    }
+    if settled && blocked is .Some(b) { habitat.settled = .Some(distance(b.nx, b.nz, b.data, land.ground.frame.cell)) }
+    habitat
+}
+
+/// Each block of `land`, if `any` is asked for: its mean height, whether it is wet, its steepest ground and (`beds`) what
+/// it drains.
+priv fn Blocks.of(land: Land, any: bool, beds: bool) -> Blocks {
+    let fine = land.ground.frame
+    let step = std.num.max((HABITAT_CELL / fine.cell).round().to_u64(), 1)
+    let frame = Frame {
+        origin: fine.origin, cell: fine.cell * step.to_f32(), nx: (fine.nx + step - 2) / step + 1,
+        nz: (fine.nz + step - 2) / step + 1,
+    }
+    let n = if any { frame.nx * frame.nz } else { 0 }
+    let height: Vec<f32> = Vec.with_capacity(n)
+    let wet: Vec<bool> = Vec.with_capacity(n)
+    let steep: Vec<f32> = Vec.with_capacity(n)
+    let drained: Vec<f32> = Vec.with_capacity(if beds { n } else { 0 })
+    let heights = land.ground.heights.data
+    let lake = land.hydrology.lake.data
+    for c in 0..n {
+        let (i0, i1) = block_span(c % frame.nx, step, fine.nx)
+        let (j0, j1) = block_span(c / frame.nx, step, fine.nz)
+        let sum: f32 = 0.0
+        let under = false
+        let most: f32 = 0.0
+        let steepest: f32 = 0.0
+        for j in j0..j1 {
+            for k in j * fine.nx + i0..j * fine.nx + i1 {
+                sum += heights[k]
+                under = under || lake[k] != 0
+                steepest = max(steepest, land.slope.data[k])
+                if beds { most = max(most, land.hydrology.flow.data[k]) }
+            }
+        }
+        height.push(sum / ((j1 - j0) * (i1 - i0)).to_f32())
+        wet.push(under)
+        steep.push(steepest)
+        if beds { drained.push(most) }
+    }
+    Blocks {
+        frame, height: Grid { nx: frame.nx, nz: frame.nz, data: height }, wet, steep,
+        beds: if beds { .Some(Grid { nx: frame.nx, nz: frame.nz, data: drained }.widened()) } else { .None },
+    }
+}
+
+/// The samples of a line of `n` that block `c` of `step` stands for, from the first to before the second: never none.
+@inline
+priv fn block_span(c: u64, step: u64, n: u64) -> (u64, u64) {
+    let half = step / 2
+    let first = std.num.min(if c * step > half { c * step - half } else { 0 }, n - 1)
+    (first, std.num.max(std.num.min(c * step + step - half, n), first + 1))
+}
+
+/// The most of each value and those of its eight neighbours.
+priv fn Grid.widened(g: Grid<f32>) -> Grid<f32> {
+    let across = Vec.from_fn(g.len(), { k =>
+        let i = k % g.nx
+        let most = g.data[k]
+        if i > 0 { most = max(most, g.data[k - 1]) }
+        if i + 1 < g.nx { most = max(most, g.data[k + 1]) }
+        most
+    })
+    let data = Vec.from_fn(g.len(), { k =>
+        let most = across[k]
+        if k >= g.nx { most = max(most, across[k - g.nx]) }
+        if k + g.nx < across.len() { most = max(most, across[k + g.nx]) }
+        most
+    })
+    Grid { nx: g.nx, nz: g.nz, data }
+}
+
+/// A lower neighbour: its slope from the one above, and how far it is, metres.
+@derive(Copy, Default)
+priv struct Lower { at: u64 = 0, slope: f32 = 0.0, length: f32 = 0.0 }
+
+/// Where rock falling by `f` comes to rest (see above).
+priv fn come_to_rest(blocks: Blocks, f: Fall) -> Fallen {
+    let h = blocks.height
+    let n = h.len()
+    let cell = blocks.frame.cell
+    // What reaches each sample and the sum of how far each share of it ran past the foot.
+    let carried: Vec<f32> = Vec.filled(n, 0.0)
+    let ran: Vec<f32> = Vec.filled(n, 0.0)
+    let face: Vec<f32> = Vec.filled(n, 0.0)
+    let travel: Vec<f32> = Vec.filled(n, 0.0)
+    let keep = cell / f.runout
+    let order = lowest_first(h.data)
+    for back in 1..=n {
+        let k = order[n - back]
+        // Nothing to pass on and nothing to shed: the gentle ground nothing reaches.
+        if carried[k] <= 0.0 && blocks.steep[k] < f.from { continue }
+        // Lower neighbours and their slopes; the steepest and its drop.
+        let lower: [Lower; 8] = [Lower {}; 8]
+        let count: u64 = 0
+        let steepest: f32 = 0.0
+        let drop: f32 = 0.0
+        h.around8(k, { next, cells =>
+            let d = h.data[k] - h.data[next]
+            if d > 0.0 {
+                let length = cells * cell
+                let slope = d / length
+                lower[count] = Lower { at: next, slope, length }
+                count += 1
+                if slope > steepest {
+                    steepest = slope
+                    drop = d
+                }
+            }
+        })
+        if blocks.steep[k] >= f.from { carried[k] += drop }
+        let here = carried[k]
+        if here <= 0.0 { continue }
+        let stop = if blocks.wet[k] || count == 0 {
+            1.0
+        } else if ig.math.fault("terrain.rock_rests_on_steep_ground") {
+            keep
+        } else {
+            clamp01(keep * (1.0 - steepest / f.repose))
+        }
+        face[k] = here * stop
+        travel[k] = ran[k] * stop
+        let on = here * (1.0 - stop)
+        if on <= 0.0 { continue }
+        // On to the lower neighbours by the square of their slope.
+        let total: f32 = 0.0
+        for l in lower[..count] { total += l.slope * l.slope }
+        let run = ran[k] * (1.0 - stop)
+        let gentle = steepest < f.repose
+        for l in lower[..count] {
+            let share = l.slope * l.slope / total
+            carried[l.at] += on * share
+            ran[l.at] += (run + (if gentle { on * l.length } else { 0.0 })) * share
+        }
+    }
+    // As metres of face shed onto a spot (over flat ground, a share `keep` of what passes rests at each sample), and the
+    // mean distance run.
+    for k in 0..n {
+        travel[k] = if face[k] > 0.0 { travel[k] / face[k] } else { 0.0 }
+        face[k] = face[k] / keep
+    }
+    Fallen {
+        from: f.from, repose: f.repose, runout: f.runout, face: Grid { nx: h.nx, nz: h.nz, data: face },
+        travel: Grid { nx: h.nx, nz: h.nz, data: travel },
+    }
+}
+
+/// The indices of `heights` from the lowest to the highest, ties by index.
+priv fn lowest_first(heights: [f32]) -> Vec<u64> {
+    let keys = Vec.from_fn(heights.len(), { k => queue_key(heights[k], k) })
+    keys.sort_u64()
+    keys.map({ key => key & 0xffff_ffff })
+}
+
+/// A field of the coarse grid at a point, 0 without it.
+@inline
+priv fn Habitat.read(h: Habitat, field: Option<Grid<f32>>, x: f32, z: f32) -> f32 {
+    if field is .Some(g) { h.blocks.frame.sample(g, x, z) } else { 0.0 }
+}
+
+/// Metres of face fallen by `f` shed onto a point, and how far what rests there ran past the foot, metres.
+pub fn Habitat.fallen_at(h: Habitat, f: Fall, x: f32, z: f32) -> (f32, f32) {
+    for r in h.fallen {
+        if r.fell_by(f) { return (h.blocks.frame.sample(r.face, x, z), h.blocks.frame.sample(r.travel, x, z)) }
+    }
+    (0.0, 0.0)
+}
+
+/// Area drained by the stream bed nearest a point within a block or so, m² (0 without the field).
+@inline pub fn Habitat.drained(h: Habitat, x: f32, z: f32) -> f32 { h.read(h.blocks.beds, x, z) }
+
+/// Distance from sample `k` of the land's grid to whatever a settlement built, metres (unbounded without it).
+@inline pub fn Habitat.settled_at(h: Habitat, k: u64) -> f32 { if h.settled is .Some(d) { d[k] } else { std.f32.MAX } }
+
+/// How well a point (sample `k` of the land's grid) suits a niche, 0..1: the product of every band it asks for, the
+/// cheapest asked first and none once it is 0.
+pub fn Habitat.suit(h: Habitat, niche: Niche, land: Land, k: u64, x: f32, z: f32) -> f32 {
+    let suits = band(niche.moisture, land.moisture.data[k]) * band(niche.slope, land.slope.data[k])
+        * band(niche.shore, land.hydrology.shore.data[k])
+        * band(niche.height, (land.ground.heights.data[k] - h.low) / h.rise)
+    if suits > 0.0 && niche.above.is_some() { suits *= band(niche.above, h.read(h.above, x, z)) }
+    if suits > 0.0 && niche.drained.is_some() { suits *= band(niche.drained, h.drained(x, z)) }
+    suits
+}

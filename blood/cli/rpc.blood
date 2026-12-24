@@ -1,0 +1,502 @@
+/// `integra rpc`: JSON-RPC 2.0 over stdin/stdout, one request per line.
+///
+/// An agent drives in-memory sessions with the same operations a server and a replay use:
+///
+/// ```text
+/// {"id":1,"method":"open","params":{"seed":7}}                      -> {"session":1,"tick":0}
+///   (`"level": "<name>"` starts from one of the game's named levels; `"record": "<dir>"`, here
+///   and on `load`, records every step into a run directory, finished on `close` or at the end
+///   of input, for `replay`, `inspect` and `trace`)
+/// {"id":2,"method":"join","params":{"session":1,"actor":1}}
+///   (`"identity"`: who the actor is to the game, `"name"`: who they are to people (empty unless
+///   given), `"arrival"`: what another partition handed over; both 0 unless given; `"profile"`:
+///   32 hex digits, none unless given; `"record"`: what the rules earned for the identity, as an
+///   even number of hex digits, none unless given)
+/// {"id":3,"method":"say","params":{"session":1,"actor":1,"text":"hello","name":"agent"}}
+///   (words for the game to deliver to whoever it lets hear them, in the next step's input;
+///   `"name"` is who is speaking, empty unless given)
+/// {"id":3,"method":"step","params":{"session":1,"ticks":30,
+///     "commands":{"1":{"move":[0,1],"aim":[0,0,1],"jump":true}},"bots":true}}
+///   (`"asks": {"1": [{"game.Trade": {"Buy": {"what": 7}}}]}`: what actors ask of the rules once, in
+///   the first tick stepped, each by its kind's name (`schema` lists them under `"asks"`); the
+///   result says what became of each under `"answers"`)
+/// {"id":4,"method":"inspect","params":{"session":1,"components":["game.Player"]}}
+/// {"id":5,"method":"snapshot","params":{"session":1}}               -> {"snapshot":0,...}
+/// {"id":6,"method":"fork","params":{"session":1}}                   -> {"session":2}
+/// {"id":7,"method":"set","params":{"session":2,"target":"world/game.Tuning:gravity","value":9}}
+///   (or a row of a definition table: `"target":"table/game.Skill/12:cooldown_ticks"`)
+/// {"id":8,"method":"restore","params":{"session":1,"snapshot":0}}
+/// {"id":9,"method":"op","params":{"session":1,"tool":"goto","args":{"place":"plaza"},"actor":1}}
+///   (an operator tool, `tools` lists them: checked now, applied at the start of the next step,
+///   whose result says what each did under `"ops"`; `"actor"` for tools that act on a player)
+/// {"id":10,"method":"why","params":{"run":"runs/x","entity":325,"tick":5400,"topic":"hunt"}}
+///   (why an entity did what it did, as `integra why` says it: the run replayed with the rules'
+///   notes heard; `"since"` the first tick of the history)
+/// {"id":11,"method":"listen","params":{"session":1,"entity":325}}   -> {"from":120}
+///   (the session hears the rules' notes from now on, about `"entity"` alone if given; then
+///   `{"method":"why","params":{"session":1,"entity":325}}` says what they said, as of its last
+///   step. A fork of it starts deaf; a restore forgets what it heard from the tick restored to)
+/// ```
+///
+/// Commands are whatever the game's toolkit accepts (`ig.kernel.Toolkit.command`).
+namespace ig.cli
+
+/// JSON-RPC 2.0 over stdin/stdout, one request per line.
+///
+/// Methods: open, load, join, leave, say, op, step, inspect, set, snapshot, restore, fork, close, schema, tools,
+/// listen, why.
+@derive(cli.Command)
+pub struct RpcArgs {}
+
+pub fn rpc<
+    S: ig.kernel.Columns + std.Storable,
+    C: Copy + std.Default + std.Json + std.Clone + std.Storable + ig.kernel.Wire
+>(mut p: Program, d: Driven<S, C>) needs { std.sys.Stdio, std.sys.Fs } {
+    p.offer<RpcArgs>("rpc") { _ => try d.serve_rpc() }
+}
+
+priv struct Session<S> {
+    id: u64
+    world: ig.kernel.World<S>
+    /// What waits for the next step.
+    events: Vec<ig.kernel.Event> = []
+    ops: Vec<ig.kernel.Op> = []
+    /// The stand-ins that have thought so far, each beside whom it stands in for.
+    seats: Vec<ig.kernel.ActorId> = []
+    minds: Vec<ig.kernel.Mind> = []
+    /// Its recording, if it makes one.
+    recordings: Vec<Recording> = []
+    /// The tick it began to hear its notes (`listen`), if it does: what was said before is unknown.
+    heard_from: Option<u64> = .None
+}
+
+priv struct Sessions<S> { open: Vec<Session<S>> = [], last: u64 = 0, kept: Vec<ig.kernel.World<S>> = [] }
+
+/// How much of the input is read at once.
+priv const READ_AT_ONCE: u64 = 65_536
+
+priv fn Driven.serve_rpc<
+    S: ig.kernel.Columns + std.Storable,
+    C: Copy + std.Default + std.Json + std.Clone + std.Storable + ig.kernel.Wire
+>(d: Driven<S, C>) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Failed } {
+    let sessions = Sessions<S> {}
+    let held = std.bytes.Bytes.new()
+    let ended = false
+    while !ended {
+        let read = std.sys.Stdio.read_in_max(mut held, READ_AT_ONCE) catch { why =>
+            fail Failed { why: "standard input: ${why.kind}" }
+        }
+        ended = read == 0
+        let from: u64 = 0
+        while from < held.len() {
+            let end = std.bytes.find_byte(held, from, held.len(), '\n')
+            // A line that is not whole waits for its rest.
+            if end == held.len() && !ended { break }
+            let line = held.to_str_range(from, end) catch { _ => fail Failed { why: "standard input is not text" } }
+            from = std.num.min(end + 1, held.len())
+            if !line.trim().is_empty() { print_out("${sessions.answer(d, line).encode()}\n") }
+        }
+        held.consume(from)
+    }
+    for i in 0..sessions.open.len() { sessions.open[i].finish()? }
+    .Null
+}
+
+priv fn Sessions.answer<
+    S: ig.kernel.Columns + std.Storable,
+    C: Copy + std.Default + std.Json + std.Clone + std.Storable + ig.kernel.Wire
+>(mut s: Sessions<S>, d: Driven<S, C>, line: str) -> std.json.Value needs { std.sys.Fs } {
+    let request = ig.kernel.parse_json(line) catch { why => return refusal(.Null, -32700, why.format()) }
+    let id = field(request, "id")
+    let result = try s.call(d, field(request, "method").as_str() ?? "", field(request, "params"))
+    match result {
+        .Ok(result) => ig.kernel.json_object([
+            ("id", id), ("jsonrpc", ig.kernel.json_str("2.0")), ("result", ig.kernel.json_canonical(result))
+        ]),
+        .Err(failed) => refusal(id, -32000, failed.why),
+    }
+}
+
+priv fn refusal(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let error = ig.kernel.json_object([
+        ("code", std.json.Value.from_i64(code)), ("message", ig.kernel.json_str(message))
+    ])
+    ig.kernel.json_object([("error", error), ("id", id.clone()), ("jsonrpc", ig.kernel.json_str("2.0"))])
+}
+
+/// `p`'s whole number `name`, which it must have.
+priv fn required(p: std.json.Value, name: str) -> u64 fails { Failed } {
+    let .Some(n) = field(p, name).as_u64() else { fail Failed { why: "`$name` is required" } }
+    n
+}
+
+priv fn required_text(p: std.json.Value, name: str) -> str fails { Failed } {
+    let .Some(text) = field(p, name).as_str() else { fail Failed { why: "`$name` is required" } }
+    text
+}
+
+priv fn actor_of(p: std.json.Value) -> ig.kernel.ActorId fails { Failed } {
+    let raw = required(p, "actor")?
+    ig.kernel.ActorId { raw: raw.to_u32() }
+}
+
+/// Where the session `p` names is among those open.
+priv fn Sessions.named<S>(s: Sessions<S>, p: std.json.Value) -> u64 fails { Failed } {
+    let id = required(p, "session")?
+    for i in 0..s.open.len() { if s.open[i].id == id { return i } }
+    fail Failed { why: "no session $id" }
+}
+
+/// A new session on `world`, recorded into `p`'s `record` if it says where.
+priv fn Sessions.add<S: ig.kernel.Columns + std.Storable, C>(
+    mut s: Sessions<S>, d: Driven<S, C>, move world: ig.kernel.World<S>, p: std.json.Value, seed: Option<u64>
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let recordings: Vec<Recording> = []
+    if field(p, "record").as_str() is .Some(dir) {
+        recordings.push(d.record(world, dir, seed, "integra rpc") catch { failed =>
+            fail Failed { why: "`record`: ${failed.why}" }
+        })
+    }
+    s.last += 1
+    let said = ig.kernel.json_object([
+        ("session", std.json.Value.from_u64(s.last)), ("tick", std.json.Value.from_u64(world.tick)),
+        ("hash", json_hash(world.hash()))
+    ])
+    s.open.push(Session<S> { id: s.last, world, recordings })
+    said
+}
+
+priv fn Session.finish<S: ig.kernel.Columns + std.Storable>(mut s: Session<S>) needs { std.sys.Fs } fails { Failed } {
+    for i in 0..s.recordings.len() { s.recordings[i].finish(s.world)? }
+    s.recordings.clear()
+}
+
+/// What the session was given waits for its next step.
+priv fn Session.queued<S>(s: Session<S>) -> Vec<(str, std.json.Value)> {
+    [("queued", json_bool(true)), ("applies_at_tick", std.json.Value.from_u64(s.world.tick))]
+}
+
+priv fn Sessions.call<
+    S: ig.kernel.Columns + std.Storable,
+    C: Copy + std.Default + std.Json + std.Clone + std.Storable + ig.kernel.Wire
+>(
+    mut s: Sessions<S>, d: Driven<S, C>, method: str, p: std.json.Value
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    match method {
+        "schema" => d.describe()?,
+        "tools" => read_value(ig.kernel.describe(d.game.tools()))?,
+        "open" => {
+            let seed = field(p, "seed").as_u64() ?? 1
+            s.add(d, d.start(field(p, "level").as_str(), seed)?, p, .Some(seed))?
+        },
+        "load" => {
+            let run = d.run(required_text(p, "run")?)?
+            s.add(d, d.state_at(run, field(p, "tick").as_u64() ?? run.end_tick())?, p, .None)?
+        },
+        "op" => {
+            let actor: Option<ig.kernel.ActorId> = match field(p, "actor").as_u64() {
+                .Some(raw) => .Some(ig.kernel.ActorId { raw: raw.to_u32() }),
+                .None => .None,
+            }
+            let .Some(tool) = field(p, "tool").as_str() else {
+                fail Failed { why: "`tool` is required (see `tools`)" }
+            }
+            let args = field(p, "args")
+            let op = ig.kernel.Op { actor, tool, args: if args is .Null { "{}" } else { args.encode() } }
+            let taken = d.game.check(op) catch { why => fail Failed { why: why.why } }
+            let i = s.named(p)?
+            s.open[i].ops.push(op)
+            let said = s.open[i].queued()
+            said.push(("args", read_value(taken.to_json())?))
+            ig.kernel.json_object(said)
+        },
+        "join" | "leave" | "say" => {
+            let event = event_of(method, p)?
+            let i = s.named(p)?
+            s.open[i].events.push(event)
+            ig.kernel.json_object(s.open[i].queued())
+        },
+        "step" => {
+            let i = s.named(p)?
+            s.open[i].step(d, p)?
+        },
+        "inspect" => {
+            let shown = ig.kernel.Filter {}
+            if field(p, "components") is .List { items } {
+                for i in 0..items.len() { if items.get(i).as_str() is .Some(name) { shown.components.push(name) } }
+            }
+            if field(p, "entities") is .List { items } {
+                for i in 0..items.len() {
+                    if items.get(i).as_u64() is .Some(raw) { shown.entities.push(ig.kernel.EntityId { raw }) }
+                }
+            }
+            read_value(s.open[s.named(p)?].world.inspect(shown))?
+        },
+        "set" => {
+            let .Some(target) = field(p, "target").as_str() else {
+                fail Failed { why: "`target` is required (ENTITY/COMPONENT[:FIELD.PATH])" }
+            }
+            if !has(p, "value") { fail Failed { why: "`value` is required" } }
+            let i = s.named(p)?
+            set_value(mut s.open[i].world, target, field(p, "value"))?
+            let said: Vec<(str, std.json.Value)> = [("hash", json_hash(s.open[i].world.hash()))]
+            if s.open[i].recordings.len() > 0 {
+                let warning = "an edit is not input: replaying this recording diverges here (an `op` is recorded)"
+                said.push(("warning", ig.kernel.json_str(warning)))
+            }
+            ig.kernel.json_object(said)
+        },
+        "snapshot" => {
+            // The world itself, so that what it names of its content stays with it.
+            let kept = s.open[s.named(p)?].world.replica()
+            let said = ig.kernel.json_object([
+                ("snapshot", std.json.Value.from_u64(s.kept.len())), ("hash", json_hash(kept.hash())),
+                ("bytes", std.json.Value.from_u64(kept.snapshot().len()))
+            ])
+            s.kept.push(kept)
+            said
+        },
+        "restore" => {
+            let of = required(p, "snapshot")?
+            if of >= s.kept.len() { fail Failed { why: "no snapshot $of" } }
+            let i = s.named(p)?
+            if s.open[i].recordings.len() > 0 {
+                fail Failed { why: "this session is recording: a recording only goes forward (fork it first)" }
+            }
+            s.open[i].world.become(s.kept[of])
+            let tick = s.open[i].world.tick
+            if s.open[i].heard_from is .Some(from) { s.open[i].heard_from = .Some(std.num.min(from, tick)) }
+            ig.kernel.json_object([
+                ("tick", std.json.Value.from_u64(tick)), ("hash", json_hash(s.open[i].world.hash()))
+            ])
+        },
+        "fork" => s.add(d, s.open[s.named(p)?].world.replica(), .Null, .None)?,
+        "listen" => {
+            let i = s.named(p)?
+            let about = match field(p, "entity").as_u64() {
+                .Some(raw) => ig.kernel.EntityId { raw },
+                .None => ig.kernel.NOBODY,
+            }
+            let from = s.open[i].world.tick
+            s.open[i].world.notes = ig.kernel.Notes.listen(about, ig.kernel.MOST_NOTES)
+            s.open[i].heard_from = .Some(from)
+            ig.kernel.json_object([("listening", json_bool(true)), ("from", std.json.Value.from_u64(from))])
+        },
+        "why" => {
+            let entity = required(p, "entity")?
+            let (tick, since) = (field(p, "tick").as_u64(), field(p, "since").as_u64())
+            let topic = field(p, "topic").as_str()
+            if field(p, "run").as_str() is .Some(run) {
+                return d.hear(WhyArgs { run, entity, tick, since, topic })?
+            }
+            let i = s.named(p) catch { failed =>
+                fail Failed { why: "${failed.why} (or `run`: a recording to replay)" }
+            }
+            s.open[i].explained(ig.host.WhyAsk { entity: ig.kernel.EntityId { raw: entity }, tick, since, topic })?
+        },
+        "close" => {
+            let id = required(p, "session")?
+            let closing: Vec<Session<S>> = []
+            for i in 0..s.open.len() {
+                if s.open[i].id == id {
+                    if (try s.open.remove(i)) is .Ok(held) { closing.push(held) }
+                    break
+                }
+            }
+            // Gone even where its recording cannot be finished: nothing more is to be had of it.
+            for i in 0..closing.len() { closing[i].finish()? }
+            ig.kernel.json_object([("closed", json_bool(!closing.is_empty()))])
+        },
+        _ => fail Failed { why: "unknown method `$method`" },
+    }
+}
+
+/// What `p` says happens to an actor.
+priv fn event_of(method: str, p: std.json.Value) -> ig.kernel.Event fails { Failed } {
+    let actor = actor_of(p)?
+    if method == "leave" { return .Leave(actor) }
+    let name = field(p, "name").as_str() ?? ""
+    if method == "say" { return .Say { actor, name, text: required_text(p, "text")? } }
+    let who = ig.kernel.Join {
+        actor, name, identity: field(p, "identity").as_u64() ?? 0, arrival: field(p, "arrival").as_u64() ?? 0
+    }
+    if field(p, "profile").as_str() is .Some(hex) {
+        let .Some(profile) = ig.kernel.Profile.parse(hex) else {
+            fail Failed { why: "`profile`: `$hex` is not 32 hex digits" }
+        }
+        who.profile = profile
+    }
+    if field(p, "record").as_str() is .Some(hex) {
+        let .Some(record) = ig.kernel.Record.parse(hex) else {
+            fail Failed { why: "`record`: `$hex` is not an even number of hex digits, or too many" }
+        }
+        who.record = record
+    }
+    who.origin = ig.kernel.Origin {
+        r#region: (field(p, "region").as_u64() ?? 0).to_u16(),
+        latitude: (field(p, "latitude").as_i64() ?? 0).to_i16(),
+        longitude: (field(p, "longitude").as_i64() ?? 0).to_i16()
+    }
+    .Join(who)
+}
+
+/// Every actor a JSON object has something for, in the order of its keys.
+priv fn by_actor(v: std.json.Value) -> Vec<(ig.kernel.ActorId, std.json.Value)> fails { Failed } {
+    let out: Vec<(ig.kernel.ActorId, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let raw = std.num.parse_u32(keys.get(i)) catch { _ =>
+                fail Failed { why: "`${keys.get(i)}` is not an actor id" }
+            }
+            out.push((ig.kernel.ActorId { raw }, values.get(i).clone()))
+        }
+    }
+    out
+}
+
+/// The command `said` is, as the game reads it.
+priv fn Driven.command_of<S, C: Copy + std.Json + std.Clone + std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, said: std.json.Value
+) -> C fails { Failed } {
+    // By its bytes: what a function held in a field answers counts as keeping what it was asked with.
+    let text = said.encode()
+    let bytes = match d.toolkit.command(text) {
+        .Ok(command) => ig.kernel.to_wire(command),
+        .Err(why) => fail Failed { why: why.clone() },
+    }
+    ig.kernel.from_wire(bytes) catch { why => fail Failed { why: "$why" } }
+}
+
+/// Step the session as `p` says, and what came of it.
+priv fn Session.step<
+    S: ig.kernel.Columns + std.Storable,
+    C: Copy + std.Json + std.Clone + std.Storable + ig.kernel.Wire
+>(
+    mut s: Session<S>, d: Driven<S, C>, p: std.json.Value
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let commands: Vec<ig.kernel.ActorCommand<C>> = []
+    for (actor, said) in by_actor(field(p, "commands"))? {
+        commands.push(ig.kernel.ActorCommand<C> { actor, command: d.command_of(said)? })
+    }
+    let with_bots = field(p, "bots").as_bool() ?? false
+    // Made once: in the first tick's input.
+    let asks = asks_of(d.game, field(p, "asks"))?
+    let (answers, ops): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+    for _ in 0..field(p, "ticks").as_u64() ?? 1 {
+        let input: ig.kernel.TickInput<C> = ig.kernel.TickInput.new(s.world.tick)
+        input.events = std.mem.take(mut s.events)
+        input.ops = std.mem.take(mut s.ops)
+        for given in commands { input.set_command(given.actor, given.command.clone()) }
+        for asked in asks { input.add_ask(asked.actor, asked.ask.clone()) }
+        asks.clear()
+        if with_bots {
+            for seat in d.last_commands(s.world) {
+                if commands.any({ given => given.actor == seat.actor }) { continue }
+                input.set_command(seat.actor, s.thought(d, seat.actor))
+            }
+        }
+        let reports = d.game.step(mut s.world, input)
+        for i in 0..s.recordings.len() { s.recordings[i].tick(input, s.world)? }
+        for asked in input.asks { answers.push(answered(d.game, s.world, asked)?) }
+        for i in 0..reports.len() {
+            let (done, name, said) = match reports[i] {
+                .Ok(result) => (true, "result", read_value(result)?),
+                .Err(why) => (false, "error", ig.kernel.json_str(why.why)),
+            }
+            ops.push(ig.kernel.json_object([
+                ("tool", ig.kernel.json_str(input.ops[i].tool)), ("tick", std.json.Value.from_u64(input.tick)),
+                ("ok", json_bool(done)), (name.clone(), said)
+            ]))
+        }
+    }
+    for i in 0..s.recordings.len() {
+        s.recordings[i].recorder.flush() catch { why => fail Failed { why: "$why" } }
+    }
+    let out: Vec<(str, std.json.Value)> = [
+        ("tick", std.json.Value.from_u64(s.world.tick)), ("hash", json_hash(s.world.hash())),
+        ("summary", d.toolkit.of(s.world))
+    ]
+    if !ops.is_empty() { out.push(("ops", ig.kernel.json_list(ops))) }
+    if !answers.is_empty() { out.push(("answers", ig.kernel.json_list(answers))) }
+    ig.kernel.json_object(out)
+}
+
+/// What the stand-in for `actor` does next.
+priv fn Session.thought<S, C: Copy + std.Storable>(
+    mut s: Session<S>, d: Driven<S, C>, actor: ig.kernel.ActorId
+) -> C {
+    let at = s.seats.len()
+    for i in 0..s.seats.len() { if s.seats[i] == actor { at = i } }
+    if at == s.seats.len() {
+        s.seats.push(actor)
+        s.minds.push(ig.kernel.Mind { seed: actor.raw.to_u64() })
+    }
+    let think = d.game.play.think
+    let thought: Vec<C> = []
+    thought.append_copy([think(s.world, actor, mut s.minds[at])])
+    thought[0].clone()
+}
+
+/// What the rules said of `ask.entity`, as of the session's last step.
+priv fn Session.explained<S>(s: Session<S>, ask: ig.host.WhyAsk) -> std.json.Value fails { Failed } {
+    let .Some(from) = s.heard_from else {
+        fail Failed { why: "this session hears no notes: `listen` first, then step" }
+    }
+    if s.world.tick <= from { fail Failed { why: "nothing stepped since it began to listen" } }
+    let tick = s.world.tick - 1
+    if ask.tick is .Some(asked) && asked != tick {
+        fail Failed { why: "a session says why as of its last step ($tick): `tick` is for a `run`" }
+    }
+    let since = std.num.clamp(ask.since ?? 0, from, tick)
+    let heard = ig.host.Heard { tick, since, from, exists: s.world.lives(ask.entity) }
+    ig.host.explain(s.world.notes, ask, heard).json()
+}
+
+/// The asks `v` says (`{ "<actor>": [{ "<kind's name>": <the ask> }] }`; null: none), numbered from 1 through all
+/// of them, so that each answer names one: answers say the number and not who asked.
+priv fn asks_of<S, C>(
+    game: ig.kernel.Game<S, C>, v: std.json.Value
+) -> Vec<ig.kernel.ActorAsk> fails { Failed } {
+    let out: Vec<ig.kernel.ActorAsk> = []
+    for (actor, made) in by_actor(v)? {
+        let .List { items } = made else { fail Failed { why: "`asks` holds a list for each actor" } }
+        for i in 0..items.len() {
+            let said = items.get(i)
+            let (name, body) = match said {
+                .Object { keys, values } if keys.len() == 1 => (keys.get(0).clone(), values.get(0).clone()),
+                _ => fail Failed { why: "an ask is `{ \"<name>\": … }`, not ${said.encode()}" },
+            }
+            let names: Vec<str> = []
+            let found = false
+            for kind in game.rules.asks {
+                names.push(kind.name.clone())
+                if kind.name != name { continue }
+                found = true
+                let ask = kind.parse((out.len() + 1).to_u32(), body.encode()) catch { why =>
+                    fail Failed { why: why.why }
+                }
+                out.push(ig.kernel.ActorAsk { actor, ask })
+            }
+            if !found { fail Failed { why: "no ask `$name` (asks: ${std.text.join(names, ", ")})" } }
+        }
+    }
+    out
+}
+
+/// What the tick `w` was just stepped to made of what was asked: done, refused and why, or nothing (nobody to carry it
+/// out for).
+priv fn answered<S, C>(
+    game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, asked: ig.kernel.ActorAsk
+) -> std.json.Value fails { Failed } {
+    let .Some(kind) = game.ask_info(asked.ask.kind) else { fail Failed { why: "asked of nobody" } }
+    let said = "{\"done\":false}"
+    for a in w.signals.all<ig.kernel.Answered>() {
+        if a.kind == asked.ask.kind && a.serial == asked.ask.serial {
+            said = kind.answer(a)
+            break
+        }
+    }
+    json_with(json_with(
+        read_value(said)?, "actor", std.json.Value.from_u64(asked.actor.raw.to_u64())
+    ), "ask", ig.kernel.json_str(kind.name))
+}

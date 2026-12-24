@@ -160,15 +160,20 @@ impl Stats {
     /// Taken and not written yet.
     pub fn queued(&self) -> u64 {
         let offered = self.offered.load(Ordering::Relaxed);
-        offered.saturating_sub(self.written.load(Ordering::Relaxed) + self.dropped.load(Ordering::Relaxed))
+        offered.saturating_sub(self.written() + self.dropped())
     }
 
+    /// In their files.
     pub fn written(&self) -> u64 {
         self.written.load(Ordering::Relaxed)
     }
 
     /// Dropped: the queue was full, the writer had failed, or analytics is off.
     pub fn dropped(&self) -> u64 {
+        if self.failed() {
+            // All it did not write is lost: what it had taken, what still waited, what came after.
+            return self.offered.load(Ordering::Relaxed).saturating_sub(self.written());
+        }
         self.dropped.load(Ordering::Relaxed)
     }
 
@@ -223,6 +228,7 @@ impl Sink {
             node: config.node,
             stats: stats.clone(),
             open: None,
+            unflushed: 0,
         };
         let handle = thread::Builder::new().name("analytics".into()).spawn(move || writer.run(rx))?;
         Ok((Sink { tx: Some(tx), stats }, handle))
@@ -260,6 +266,8 @@ struct Writer {
     stats: Arc<Stats>,
     /// The day being written, and its file.
     open: Option<(String, BufWriter<File>)>,
+    /// Events written to it since it was last flushed.
+    unflushed: u64,
 }
 
 impl Writer {
@@ -267,8 +275,6 @@ impl Writer {
         if let Err(e) = self.serve(&rx) {
             self.stats.failed.store(true, Ordering::Relaxed);
             eprintln!("integra-analytics: stopped, every later event is dropped: {e}");
-            // What was taken and never written counts as dropped, and so does what still waits.
-            drop(rx);
         }
     }
 
@@ -307,15 +313,16 @@ impl Writer {
         let mut line = event.line(&self.build, &self.node);
         line.push('\n');
         file.write_all(line.as_bytes())?;
-        self.stats.written.fetch_add(1, Ordering::Relaxed);
+        self.unflushed += 1;
         Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match &mut self.open {
-            Some((_, file)) => file.flush(),
-            None => Ok(()),
+        if let Some((_, file)) = &mut self.open {
+            file.flush()?;
+            self.stats.written.fetch_add(std::mem::take(&mut self.unflushed), Ordering::Relaxed);
         }
+        Ok(())
     }
 }
 

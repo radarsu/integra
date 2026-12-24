@@ -1,0 +1,615 @@
+/// The queries as their users see them: every answer an index gives is the one asking each solid,
+/// body or shape in turn gives.
+namespace ig.spatial
+
+priv fn v(x: f32, y: f32, z: f32) -> ig.math.Vec3 { ig.math.vec3(x, y, z) }
+priv fn box(a: ig.math.Vec3, b: ig.math.Vec3) -> ig.math.Aabb { ig.math.Aabb { min: a, max: b } }
+priv fn unit() -> Hull { Hull.boxed(box(ig.math.Vec3.ZERO, ig.math.Vec3.ONE)) }
+priv fn within(mut r: ig.math.Rng, x: f32, y: f32, z: f32) -> ig.math.Vec3 {
+    let a = r.range(-x, x)
+    let b = r.range(-y, y)
+    let c = r.range(-z, z)
+    v(a, b, c)
+}
+
+test "a sweep keeps the rounded step endpoint and exact slab order" {
+    let target = box(v(1.0, -1.0, -1.0), v(2.0, 1.0, 1.0))
+    let tie = -std.f32.EPSILON * 0.5
+    let from = v(tie, 0.0, 0.0)
+    assert sweep(from, from, ig.math.Vec3.ZERO, target, v(-1.0, 0.0, 0.0)) == .Some(1.0)
+    // At the x entry, the y slab has already ended, even though both fractions round to 1.
+    assert sweep(from, from, ig.math.Vec3.ZERO, target, v(-1.0, -1.0, 0.0)) == .None
+    let below = v(std.f32.from_bits(tie.to_bits() + 1), 0.0, 0.0)
+    assert sweep(below, below, ig.math.Vec3.ZERO, target, v(-1.0, 0.0, 0.0)) == .None
+}
+
+test "an entry face keeps its f32 ties and f64 hit decisions" {
+    let target = box(v(1.0, 1.75, -1.0), v(4.0, 4.0, 1.0))
+    let from = v(-33_554_432.0, -33_554_432.0, 0.0)
+    // The true entry is through y, but the face times tie at 1 in f32, so x wins.
+    assert entry_face(target, from, ig.math.Vec3.ZERO, ig.math.Vec3.ZERO) == .Some((v(1.0, 1.75, 0.0), v(-1.0, 0.0, 0.0)))
+    // The x slab now ends before the y entry. Their f32 times still tie.
+    target.max.x = 1.5
+    assert entry_face(target, from, ig.math.Vec3.ZERO, ig.math.Vec3.ZERO) == .None
+    // An infinite displacement is no finite miss: the contact is clamped to the box.
+    let behind = box(v(-2.0, -1.0, -1.0), v(-1.0, 1.0, 1.0))
+    let hit = entry_face(behind, v(1.0, 0.0, 0.0), v(std.f32.INFINITY, 0.0, 0.0), ig.math.Vec3.ZERO)
+    assert hit == .Some((v(-2.0, 0.0, 0.0), v(-1.0, 0.0, 0.0)))
+}
+
+test "a walker in the skin of a slope goes up along it whatever the rounding" {
+    // A stair's ramp (a generated town's, where a walker stalled half way up): rising 0.75 m a metre
+    // towards +z, a walker's soles a few hundredths of a millimetre off it, in the skin.
+    let ramp = Hull.cut(
+        box(v(-32.717823, 3.8948174, -49.89415), v(-31.617823, 6.7948174, -46.02748)),
+        [Plane { normal: v(0.0, 0.8, -0.6), offset: 33.052345 }],
+    ).get()?
+    let walker = Probe.Walker { half: v(0.4, 0.9, 0.4), walkable: 0.7 }
+    let at = v(-32.167824, 7.026069, -46.919193)
+    let n = ramp.cuts()[0].normal
+    // Its walk across, turned along the slope as a walker's is: rounding leaves it pointing a hair into
+    // the slope, which is still along it, not into it.
+    let across = v(0.0, 0.0, 6.2283463).scale(1.0 / 60.0)
+    let up = across.add(v(0.0, -(n.x * across.x + n.z * across.z) / n.y, 0.0))
+    assert n.dot(up) < 0.0 && n.dot(up) > -1e-7
+    assert ramp.sweep(at, up, walker, 1e-3) == .None
+    // Nor when its soles are at the very edge of the skin.
+    let edge = at.add_scaled(n, 1e-3 + ramp.depth(at, walker))
+    assert ramp.sweep(edge, up, walker, 1e-3) == .None
+    // Into it, it is met at once.
+    let into = ramp.sweep(at, v(0.0, -0.05, 0.1), walker, 1e-3)
+    assert into.get()?.t == 0.0
+}
+
+test "a hull is turned, moved and kept in files as it is" {
+    let wedge = Hull.cut(box(v(0.0, 0.0, 0.0), v(2.0, 1.0, 1.0)), [Plane.through(v(1.0, 1.0, 0.0), v(1.0, 2.0, 0.0))]).get()?
+    let all_round = wedge
+    for _ in 0..4 { all_round = all_round.turned(1) }
+    assert all_round == wedge && wedge.turned(3) == wedge.turned(1).turned(2)
+    assert (wedge.translated(v(5.0, 0.0, 0.0)).volume() - wedge.volume()).abs() < 1e-5
+    assert wedge.corners().len() == 10 && wedge.planes() == 7
+    let back: Hull = std.json.decode(std.json.encode(wedge))?
+    assert back == wedge
+    let short: Result<Hull, std.json.Bad> = try std.json.decode("{\"bounds\":{\"min\":[0,0,0],\"max\":[1,1,1]},\"cuts\":[],\"count\":0}")
+    assert short is .Err(_)
+}
+
+/// Boxes of every size, some cut (roofs), some flush with others and some on whole numbers, where a
+/// ray's slab distances round alike.
+priv fn town(mut r: ig.math.Rng, n: u64) -> Vec<Hull> {
+    let out: Vec<Hull> = []
+    for k in 0..n {
+        let c = within(mut r, 60.0, 12.0, 60.0)
+        if k % 5 == 0 { c = v(c.x.round(), c.y.round(), c.z.round()) }
+        let hx = r.range(0.05, 4.0)
+        let hy = r.range(0.05, 3.0)
+        let hz = r.range(0.05, 4.0)
+        let h = if k % 7 == 0 { v(hx * 20.0, 0.1, hz) } else { v(hx, hy, hz) }
+        let bounds = ig.math.Aabb.from_center(c, h)
+        let hull = Hull.boxed(bounds)
+        if k % 3 == 0 {
+            let nx = r.range(-1.0, 1.0)
+            let nz = r.range(-1.0, 1.0)
+            let n = v(nx, 1.0, nz).normalize_or_zero()
+            hull = Hull.cut(bounds, [Plane { normal: n, offset: n.dot(c) }]) ?? hull
+        }
+        out.push(hull)
+    }
+    out
+}
+
+test "an index answers every line and region as testing each hull does" {
+    let r = ig.math.Rng.seeded(7)
+    let sizes: [u64; 7] = [0, 1, 3, 9, 40, 300, 2000]
+    for n in sizes {
+        let hulls = town(mut r, n)
+        let index = HullIndex.new(hulls.clone())
+        assert index.len() == n
+        let found: Vec<u32> = []
+        for k in 0u64..3000 {
+            let from = within(mut r, 70.0, 14.0, 70.0)
+            let to = within(mut r, 70.0, 14.0, 70.0)
+            // Along an axis (zeros in the direction), in a face's own plane, and ending on a face.
+            if k % 4 == 0 { to = v(from.x + to.x, from.y, from.z) }
+            if k % 4 == 1 && n > 0 { to = hulls[k % n].bounds.max }
+            if k % 16 == 2 && n > 0 { from = v(from.x, hulls[k % n].bounds.max.y, hulls[k % n].bounds.min.z) }
+            if k % 16 == 2 { to = v(-from.x, from.y, from.z) }
+            // Grazing counted and not, as sight and a climber's way ask.
+            for graze in [0.0f32, 1e-4] {
+                let line = Segment.new(from, to, 1e-3, graze)
+                assert index.clear(line) == line.clear_of(hulls)
+            }
+            let hx = r.range(0.0, 6.0)
+            let near = ig.math.Aabb.from_center(from, v(hx, hx * 0.5, 6.0 - hx))
+            found.clear()
+            index.overlapping(near, mut found)
+            let at: u64 = 0
+            for i in 0..n {
+                if hulls[i].bounds.overlaps(near) {
+                    assert found[at] == i.to_u32()
+                    at += 1
+                }
+            }
+            assert at == found.len()
+        }
+    }
+}
+
+test "the packet test passes over no box a line crosses, at any scale and direction" {
+    let r = ig.math.Rng.seeded(1729)
+    let scales: [f32; 7] = [1e-36, 1e-18, 0.5, 1.0, 1e6, 1e18, 1e36]
+    for size in scales {
+        for k in 0u64..4000 {
+            let p = v(r.range(1.0, 10.0), r.range(-10.0, -1.0), r.range(1.0, 10.0)).scale(size)
+            let q = v(if k & 1 == 0 { p.x } else { -p.x }, if k & 2 == 0 { p.y } else { -p.y }, if k & 4 == 0 { p.z } else { -p.z })
+            // Through the box's very corner from the origin, and from beside it along an axis.
+            let b = box(q, q.add(ig.math.Vec3.splat(size)))
+            crossed(b, ig.math.Vec3.ZERO, q.scale(2.0))
+            crossed(b, v(q.x - size, q.y, q.z), v(q.x + 3.0 * size, q.y, q.z))
+        }
+    }
+    // Any finite floats at all.
+    let bits: u32 = 42
+    for _ in 0..100_000 {
+        let w: [f32; 12] = [0.0; 12]
+        for i in 0u64..12 {
+            bits = bits.wrapping_mul(1664525).wrapping_add(1013904223)
+            w[i] = std.f32.from_bits(bits & 0xfeff_ffff)
+        }
+        let a = v(w[0], w[1], w[2])
+        let b = v(w[3], w[4], w[5])
+        crossed(box(a.min(b), a.max(b)), v(w[6], w[7], w[8]), v(w[9], w[10], w[11]))
+    }
+}
+
+/// An index of `b` and five boxes nowhere near says of the line what `b` itself does.
+priv fn crossed(b: ig.math.Aabb, from: ig.math.Vec3, to: ig.math.Vec3) {
+    let line = Segment.new(from, to, 0.0, 0.0)
+    if line.empty { return }
+    let boxes: [ig.math.Aabb; 4] = [b; 4]
+    let through = b.ray(line.from, line.dir)
+    if through is .Some((enter, exit)) && enter < line.end && exit > line.start {
+        assert packet(slabs_of(line), wide(boxes, 4)) == 15
+    }
+}
+
+test "a line through a solid is blocked and one past it is clear" {
+    assert Segment.new(v(-1.0, 0.5, 0.5), v(2.0, 0.5, 0.5), 1e-3, 0.0).crosses(unit())
+    assert !Segment.new(v(-1.0, 1.5, 0.5), v(2.0, 1.5, 0.5), 1e-3, 0.0).crosses(unit())
+    // Over a roof's slope is clear of the roof, under it is not.
+    let two: f32 = 2.0
+    let roof = Hull.cut(box(ig.math.Vec3.ZERO, v(2.0, 2.0, 1.0)), [Plane { normal: v(1.0, 1.0, 0.0).normalize_or_zero(), offset: two.sqrt() }]).get()?
+    assert !Segment.new(v(1.6, 1.6, -1.0), v(1.6, 1.6, 2.0), 1e-3, 0.0).crosses(roof)
+    assert Segment.new(v(0.5, 0.5, -1.0), v(0.5, 0.5, 2.0), 1e-3, 0.0).crosses(roof)
+}
+
+test "what touches either end within its margin does not count" {
+    // An eye on a wall's face, and a target on the far face of another.
+    assert !Segment.new(v(1.0005, 0.5, 0.5), v(3.0, 0.5, 0.5), 1e-3, 0.0).crosses(unit())
+    assert !Segment.new(v(-2.0, 0.5, 0.5), v(-0.0005, 0.5, 0.5), 1e-3, 0.0).crosses(unit())
+    // Further in than the margin, it counts.
+    assert Segment.new(v(-2.0, 0.5, 0.5), v(0.01, 0.5, 0.5), 1e-3, 0.0).crosses(unit())
+    // No longer than its two margins: nothing between its ends, even inside a solid.
+    assert !Segment.new(v(0.5, 0.5, 0.5), v(0.5015, 0.5, 0.5), 1e-3, 0.0).crosses(unit())
+    assert Segment.new(v(0.5, 0.5, 0.5), v(0.5, 0.5, 0.5), 0.0, 0.0).clear_of([unit()])
+}
+
+/// Across the unit box's top edge along x = 1, y = 1, cutting `e` off its corner: through it for about
+/// `e` of its length.
+priv fn clip(e: f32, graze: f32) -> bool { Segment.new(v(-1.0, 3.0 - e, 0.5), v(3.0 - e, -1.0, 0.5), 1e-4, graze).crosses(unit()) }
+
+test "a line that only clips an edge grazes it where grazing is allowed" {
+    assert clip(1e-5, 0.0)
+    assert !clip(1e-5, 1e-4)
+    assert !clip(0.0, 1e-4)
+    assert clip(0.01, 1e-4)
+    // Along a face is through it all the way, not a graze.
+    assert Segment.new(v(-1.0, 1.0, 0.5), v(2.0, 1.0, 0.5), 1e-4, 1e-4).crosses(unit())
+}
+
+priv fn at(x: f32, z: f32) -> ig.math.Vec2 { ig.math.vec2(x, z) }
+priv fn seen(g: Grid<u32>, p: ig.math.Vec2, radius: f32, value: u32) -> u64 {
+    let n: u64 = 0
+    g.candidates(p, radius, { x => n += if x == value { 1 } else { 0 } })
+    n
+}
+priv fn gathered(g: Grid<u32>, lo: ig.math.Vec2, hi: ig.math.Vec2, pad: i32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    g.gathered(lo, hi, pad, { x => x }, mut out)
+    out
+}
+
+test "a box put in a grid is found from every cell it touches once a query" {
+    let grid: Grid<u32> = Grid.new(2.0)
+    grid.insert(at(0.5, 0.5), 1)
+    grid.insert_box(at(-3.0, 0.5), at(5.0, 0.7), 2)
+    grid.insert(at(20.0, 20.0), 3)
+    // The cells the box touches and one more each way.
+    assert gathered(grid, at(4.5, 0.5), at(4.5, 0.5), 1) == [2]
+    assert gathered(grid, at(-1.0, -1.0), at(1.0, 1.0), 0) == [1, 2]
+    assert gathered(grid, at(-10.0, -10.0), at(30.0, 30.0), 0) == [1, 2, 3]
+    assert gathered(grid, at(10.0, -10.0), at(12.0, -8.0), 1).is_empty()
+    // Candidates come once for each cell reached: a box in many cells, many times.
+    assert seen(grid, at(0.5, 0.5), 2.0, 2) == 3 && seen(grid, at(0.5, 0.5), 2.0, 1) == 1
+    // A box is in every cell it touches, those of its far corner too, and in none beyond.
+    let far: Grid<u32> = Grid.new(1.0)
+    far.insert_box(at(0.5, 0.5), at(2.5, 1.5), 7)
+    for x in -1i32..=3 {
+        for z in -1i32..=2 {
+            let inside = x >= 0 && x <= 2 && z >= 0 && z <= 1
+            assert seen(far, at(x.to_f32() + 0.5, z.to_f32() + 0.5), 0.0, 7) == if inside { 1 } else { 0 }
+        }
+    }
+}
+
+test "a point is reached exactly when what is there is a candidate" {
+    let grid: Grid<u32> = Grid.new(2.0)
+    let points: Vec<ig.math.Vec2> = []
+    for x in -12i32..=12 {
+        for z in -12i32..=12 {
+            let p = at(x.to_f32() * 0.75, z.to_f32() * 0.75 - 0.1)
+            grid.insert(p, points.len().to_u32())
+            points.push(p)
+        }
+    }
+    let centres = [at(0.0, 0.0), at(-3.9, 2.0), at(4.0, -6.01), at(7.3, 7.3)]
+    for c in centres {
+        for radius in [0.0f32, 0.5, 2.0, 3.99, 4.0, 5.2] {
+            for i in 0..points.len() { assert grid.reaches(c, radius, points[i]) == (seen(grid, c, radius, i.to_u32()) == 1) }
+        }
+    }
+}
+
+priv fn body_box(mut r: ig.math.Rng, size: f32) -> ig.math.Aabb {
+    let c = within(mut r, size, 2.0, size)
+    // Mostly bodies, now and then something long (a felled trunk, a wall) or flat.
+    let kind = r.range(0.0, 1.0)
+    let a = r.range(0.0, 1.0)
+    let b = r.range(0.0, 1.0)
+    let half = if kind < 0.8 { v(0.1 + a, 0.6, 0.1 + b) } else if kind < 0.95 { v(a * 12.0, b, b * 3.0) } else { v(20.0 + a * 70.0, 0.5, 20.0 + b * 70.0) }
+    ig.math.Aabb.from_center(c, half)
+}
+
+/// What asking each box in turn answers.
+priv fn asked(boxes: [ig.math.Aabb], near: ig.math.Aabb) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..boxes.len() {
+        if meets(boxes[i], near) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+test "every query of bodies is what testing every box gives however they moved" {
+    let r = ig.math.Rng.seeded(17)
+    let kinds: [(f32, u64); 6] = [(0.5, 300), (2.0, 300), (4.0, 300), (16.0, 300), (2.0, 20), (2.0, 125)]
+    for (cell, count) in kinds {
+        // A few boxes, tested in turn, grow past the most that are and are bucketed from then on.
+        let boxes: Vec<ig.math.Aabb> = []
+        let index = BodyIndex.new(cell)
+        for _ in 0..count {
+            boxes.push(body_box(mut r, 60.0))
+            index.push(boxes[boxes.len() - 1])
+        }
+        let found: Vec<u32> = []
+        let scratch: Vec<u32> = []
+        for round in 0u64..40 {
+            for _ in 0..60 {
+                let slot = r.below(boxes.len().to_u32()).to_u64()
+                let b = boxes[slot]
+                boxes[slot] = if round % 3 == 0 {
+                    b.translated(within(mut r, 0.6, 0.2, 0.6))
+                } else if round % 3 == 1 {
+                    body_box(mut r, 60.0)
+                } else {
+                    b.translated(v(cell, 0.0, -cell))
+                }
+                index.set(slot.to_u32(), boxes[slot])
+            }
+            if round % 10 == 0 || boxes.len() < BodyIndex.FEW + 4 {
+                boxes.push(body_box(mut r, 60.0))
+                assert index.push(boxes[boxes.len() - 1]).to_u64() == boxes.len() - 1
+            }
+            for _ in 0..30 {
+                let c = within(mut r, 70.0, 3.0, 70.0)
+                let radius = r.range(0.0, if round % 3 == 0 { 0.001 } else if round % 3 == 1 { 3.0 } else { 30.0 })
+                let cube = ig.math.Aabb.from_center(c, ig.math.Vec3.splat(radius))
+                found.clear()
+                index.near(c, radius, mut found)
+                assert found == asked(boxes, cube)
+                // As candidates: every one of them among them, ascending.
+                let next: u32 = 0
+                let k: u64 = 0
+                index.candidates(cube, mut scratch, { s =>
+                    assert s >= next
+                    next = s + 1
+                    if k < found.len() && found[k] == s { k += 1 }
+                })
+                assert k == found.len()
+                let near = false
+                for b in boxes { near = near || b.distance_to(c) <= radius }
+                assert index.any(cube, mut scratch, { s => boxes[s.to_u64()].distance_to(c) <= radius }) == near
+                let to = c.add(within(mut r, 9.0, 1.0, 9.0))
+                let half = ig.math.Vec3.splat(r.range(0.0, 0.5))
+                found.clear()
+                index.swept(c, to, half, mut found)
+                assert found == asked(boxes, box(c.min(to).sub(half), c.max(to).add(half)))
+            }
+            let wide = [
+                box(ig.math.Vec3.splat(std.f32.NEG_INFINITY), ig.math.Vec3.splat(std.f32.INFINITY)),
+                box(v(-1e30, -1.0, -1e30), v(1e30, 1.0, 1e30)),
+                box(v(-0.0, -1.0, -0.0), v(0.0, 1.0, 0.0)),
+            ]
+            for w in wide {
+                found.clear()
+                index.overlapping(w, mut found)
+                assert found == asked(boxes, w)
+            }
+        }
+        for i in 0..boxes.len() { assert index.get(i.to_u32()) == boxes[i] }
+        index.clear()
+        assert index.is_empty()
+    }
+}
+
+priv const HALF: ig.math.Vec3 = ig.math.Vec3 { x: 0.3, y: 0.9, z: 0.3 }
+priv const CHEST: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 0.9, z: 0.0 }
+
+priv fn body(key: u32, x: f32, z: f32) -> Candidate<u32> { Candidate { key, centre: v(x, 0.9, z), half: HALF, aim: v(x, 0.9, z) } }
+priv fn stand(bodies: [Candidate<u32>]) -> Targets<u32> {
+    let t: Targets<u32> = Targets {}
+    t.set(bodies)
+    t
+}
+priv fn struck(t: Targets<u32>, shapes: [Reach]) -> Vec<(u32, f32)> {
+    let work = Struck {}
+    let out: Vec<(u32, f32)> = []
+    t.reach(shapes, { _ => true }, { _, _ => true }, mut work, mut out)
+    out
+}
+priv fn keys(t: Targets<u32>, shape: Reach) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for h in struck(t, [shape]) { out.push(h.0) }
+    out
+}
+priv fn sector(facing: ig.math.Vec3, spread: f32) -> Reach {
+    .Sector { apex: CHEST, half: HALF, facing, radius: 3.0, spread, height: 2.0, eye: CHEST }
+}
+
+test "a sector holds who stands in front within its reach and spread" {
+    let t = stand([body(3, 0.0, 2.0), body(1, 2.5, 0.5), body(2, 0.0, 3.5), body(4, 0.0, -1.0)])
+    assert keys(t, sector(ig.math.Vec3.Z, 0.6)) == [3]
+    assert keys(t, sector(ig.math.Vec3.Z, 1.5)) == [1, 3]
+}
+
+test "sight blocks, and answers do not depend on the broadphase" {
+    let many: Vec<Candidate<u32>> = []
+    for i in 0u32..400 {
+        let centre = v((i % 20).to_f32() * 0.7 - 7.0, (i % 7).to_f32() * 0.4, (i / 20).to_f32() * 0.7 - 7.0)
+        let half = match i % 5 {
+            0 => v(1.6, 0.4, 0.2),
+            1 => v(0.2, 1.2, 1.4),
+            _ => HALF,
+        }
+        many.push(Candidate { key: i, centre, half, aim: centre })
+    }
+    let t = stand(many)
+    let from = v(0.3, 0.9, 0.2)
+    let ahead = v(0.6, 0.0, 0.8)
+    let shapes: [Reach; 10] = [
+        sector(ig.math.Vec3.Z, 0.8),
+        .Arc { apex: from, half: HALF, from: ig.math.Vec3.X, to: ahead, radius: 3.0, spread: 0.2, height: 1.0, eye: from },
+        .Disc { centre: from, radius: 2.5, band: Band.feet(0.5), side: .Round, eye: from },
+        .Disc { centre: from, radius: 2.5, band: .Meets { low: -1.0, high: 1.0 }, side: .Box, eye: from },
+        .Ball { centre: from, radius: 2.0, eye: from },
+        .Swipe { centre: from.add_scaled(ahead, 1.5), radius: 2.0, from, facing: ahead, back: 0.3, eye: from },
+        .Lane { from, way: ahead, length: 5.0, half: 0.5, height: 1.0, tall: 0.9 },
+        .Strip { from, to: from.add_scaled(ahead, 5.0), radius: 0.7, band: .Meets { low: -0.3, high: 2.0 }, side: .Round },
+        .Strip { from, to: from.add_scaled(ahead, 5.0), radius: 0.7, band: Band.ANY, side: .Box },
+        .Capsule { from, to: from.add_scaled(ahead, 4.0), radius: 0.4 },
+    ]
+    for shape in shapes {
+        let each: Vec<(u32, f32)> = []
+        for c in many {
+            if shape.holds(c.centre, c.half) is .Some((_, d)) { each.push((c.key, d)) }
+        }
+        assert each.len() > 3
+        assert struck(t, [shape]) == each
+    }
+    let work = Struck {}
+    let out: Vec<(u32, f32)> = []
+    t.reach([shapes[0]], { _ => true }, { a, b => !(a.z < 1.0 && b.z > 1.0) }, mut work, mut out)
+    assert out.len() > 0
+    for h in out { assert many[h.0.to_u64()].centre.z <= 1.0 }
+}
+
+test "an arc strikes what a blade passed between two ticks" {
+    let right = v(-1.0, 0.0, 0.0)
+    let left = ig.math.Vec3.X
+    let ahead = ig.math.Vec3.Z
+    let t = stand([body(1, 0.0, 2.0), body(2, 0.0, -2.0)])
+    for until in [ahead, left.add(ahead).normalize_or_zero()] {
+        assert keys(t, .Arc { apex: CHEST, half: HALF, from: right, to: until, radius: 3.0, spread: 0.1, height: 2.0, eye: CHEST }) == [1]
+    }
+    // Two sectors a tick apart, either end, miss them.
+    assert keys(t, sector(right, 0.1)).is_empty() && keys(t, sector(left, 0.1)).is_empty()
+}
+
+test "a disc, a lane and a capsule hold what they cover" {
+    let t = stand([body(1, 0.0, 2.0), body(2, 0.7, 4.0), body(3, 0.0, 7.0)])
+    assert keys(t, .Disc { centre: ig.math.Vec3.ZERO, radius: 2.0, band: Band.feet(1.0), side: .Round, eye: CHEST }) == [1]
+    assert keys(t, .Lane { from: CHEST, way: ig.math.Vec3.Z, length: 6.0, half: 0.5, height: 2.0, tall: 0.9 }) == [1, 2]
+    assert keys(t, .Capsule { from: v(0.0, 1.0, 0.0), to: v(0.0, 1.0, 8.0), radius: 0.1 }) == [1, 3]
+    // A lane reaches as far past its end as before its start: within a body's half width.
+    let row = stand([body(1, 0.0, -0.2), body(2, 0.0, 4.2), body(3, 0.0, -0.4), body(4, 0.0, 4.4)])
+    assert keys(row, .Lane { from: CHEST, way: ig.math.Vec3.Z, length: 4.0, half: 0.5, height: 2.0, tall: 0.9 }) == [1, 2]
+}
+
+test "a ball holds a box by its nearest point and a swipe nobody behind" {
+    let t = stand([body(1, 0.0, 2.3), body(2, 2.0, 0.0), body(3, 0.0, -1.0), body(4, 1.6, 1.6)])
+    assert keys(t, .Ball { centre: CHEST, radius: 2.0, eye: CHEST }) == [1, 2, 3, 4]
+    assert keys(t, .Ball { centre: CHEST, radius: 1.9, eye: CHEST }) == [2, 3, 4]
+    assert keys(t, .Ball { centre: CHEST, radius: 1.6, eye: CHEST }) == [3]
+    let front = v(0.0, 0.9, 0.5)
+    assert keys(t, .Swipe { centre: front, radius: 2.5, from: CHEST, facing: ig.math.Vec3.Z, back: 0.3, eye: CHEST }) == [1, 2, 4]
+    assert keys(t, .Swipe { centre: front, radius: 2.5, from: CHEST, facing: ig.math.Vec3.Z, back: 1.2, eye: CHEST }) == [1, 2, 3, 4]
+}
+
+priv fn disc(band: Band, side: Side) -> Reach { .Disc { centre: ig.math.Vec3.ZERO, radius: 1.0, band, side, eye: CHEST } }
+
+test "a disc holds by its band and measures by its side" {
+    let standing = v(0.0, 0.9, 0.5)
+    let low = disc(.Feet { low: -1.0, high: 0.6 }, .Box)
+    assert low.holds(standing, HALF).is_some() && low.holds(standing.add(v(0.0, 0.7, 0.0)), HALF).is_none()
+    let met = disc(.Meets { low: -1.0, high: 1.0 }, .Box)
+    assert met.holds(standing.add(v(0.0, 0.7, 0.0)), HALF).is_some() && met.holds(standing.add(v(0.0, 1.2, 0.0)), HALF).is_none()
+    // Across a corner, a box's nearest point is nearer than a round body's side.
+    let corner = v(1.0, 0.9, 1.0)
+    assert disc(Band.ANY, .Box).holds(corner, HALF).is_some() && disc(Band.ANY, .Round).holds(corner, HALF).is_none()
+}
+
+test "a strip holds who is by its segment and says how far along" {
+    let strip = Reach.Strip { from: ig.math.Vec3.ZERO, to: v(0.0, 0.0, 6.0), radius: 0.75, band: .Meets { low: -0.3, high: 2.0 }, side: .Round }
+    let hit = struck(stand([body(1, 0.9, 3.0), body(2, 0.0, 7.0), body(3, 1.2, 3.0), body(4, 0.0, 7.2)]), [strip])
+    assert hit.len() == 2 && hit[0].0 == 1 && hit[1].0 == 2
+    assert (hit[0].1 - 3.0).abs() < 1e-5 && (hit[1].1 - 6.0).abs() < 1e-5
+    assert strip.holds(v(0.0, 3.0, 2.0), HALF).is_none()
+}
+
+test "a union strikes each once, keeps the nearer distance and asks who may be struck only of those held" {
+    let t = stand([body(1, 0.0, 2.0), body(2, 2.0, 4.0), body(3, 5.0, 5.0), body(4, 4.0, 4.0)])
+    let path: Vec<Reach> = []
+    lanes([CHEST, v(0.0, 0.9, 4.0), v(4.0, 0.9, 4.0)], 0.4, 1.0, 0.9, mut path)
+    assert path.len() == 2
+    let asked: Vec<u32> = []
+    let work = Struck {}
+    let out: Vec<(u32, f32)> = []
+    t.reach(path, { c =>
+        asked.push(c.key)
+        c.key != 4
+    }, { _, _ => true }, mut work, mut out)
+    assert out.len() == 2 && out[0].0 == 1 && out[1].0 == 2
+    assert asked == [1, 2, 4]
+    let one = stand([body(1, 0.0, 2.0)])
+    let ball = Reach.Ball { centre: v(0.0, 0.9, 2.0), radius: 0.5, eye: CHEST }
+    let round = Reach.Disc { centre: ig.math.Vec3.ZERO, radius: 5.0, band: Band.ANY, side: .Round, eye: CHEST }
+    assert struck(one, [round, ball]) == [(1, 0.0)] && struck(one, [ball, round]) == [(1, 0.0)]
+}
+
+/// A wall, a hill (ground at height 5 between x = 4 and x = 6, flat 0 elsewhere) and a cloud 3 m deep
+/// between z = 10 and 13.
+priv struct Yard { walls: HullIndex }
+impl Obstacles for Yard {
+    fn clear(w: Yard, line: Segment) -> bool { w.walls.clear(line) }
+    fn under(_w: Yard, start: ig.math.Vec3, dir: ig.math.Vec3, length: f32) -> Option<f32> {
+        let t: f32 = 0.0
+        while t <= length {
+            let p = start.add_scaled(dir, t)
+            if p.y < if p.x >= 4.0 && p.x <= 6.0 { 5.0 } else { 0.0 } { return .Some(t) }
+            t += 0.1
+        }
+        .None
+    }
+    fn hides(_w: Yard, from: ig.math.Vec3, to: ig.math.Vec3, margin: f32, depth: f32) -> bool {
+        (from.z.max(to.z) - margin).min(13.0) - (from.z.min(to.z) + margin).max(10.0) >= depth
+    }
+}
+priv const RULES: Rules = Rules { margin: 1e-3, touching: 1.0, probe: 0.05, depth: 2.5 }
+priv fn wall(top: f32) -> HullIndex { HullIndex.new([Hull.boxed(box(v(-1.0, 0.0, 4.0), v(1.0, top, 4.3)))]) }
+
+test "walls, hills and smoke stop a line and nothing else does" {
+    let yard = Yard { walls: wall(3.0) }
+    let sight = Sight { rules: RULES, remembers: true }
+    let eye = v(0.0, 1.0, 0.0)
+    assert !sight.clear(yard, eye, v(0.0, 1.0, 8.0))
+    assert !sight.clear(yard, eye, v(10.0, 1.0, 0.0))
+    assert sight.clear(yard, v(0.0, 6.0, 0.0), v(10.0, 6.0, 0.0))
+    assert RULES.veiled(yard, v(20.0, 1.0, 8.0), v(20.0, 1.0, 16.0))
+    assert !RULES.veiled(yard, v(20.0, 1.0, 11.0), v(20.0, 1.0, 12.5))
+    let target = ig.math.Aabb.from_center(v(0.0, 0.9, 8.0), v(0.4, 0.9, 0.4))
+    assert !sight.sees(yard, eye, target, 30.0)
+    // Rounding the corner in a moment: seen ahead.
+    assert sight.sees_ahead(yard, eye, ig.math.Vec3.ZERO, target, v(3.0, 0.0, 0.0), 30.0)
+    // Asked again it remembers, though the wall is gone, until it is told to forget.
+    let open = Yard { walls: HullIndex {} }
+    assert !sight.clear(open, eye, v(0.0, 1.0, 8.0))
+    sight.forget()
+    assert sight.clear(open, eye, v(0.0, 1.0, 8.0))
+    // Its head over a lower wall is seen, within range.
+    let over = Sight { rules: RULES }
+    assert over.sees_any(wall(1.2), [v(0.0, 0.1, 0.0), v(0.0, 1.6, 0.0)], target, 30.0)
+    assert !over.sees(wall(1.2), v(0.0, 1.6, 0.0), target, 5.0)
+}
+
+priv fn to_the_mm(p: ig.math.Vec3) -> ig.math.Vec3 {
+    v(millimetres(p.x).to_f32() / 1000.0, millimetres(p.y).to_f32() / 1000.0, millimetres(p.z).to_f32() / 1000.0)
+}
+
+test "a history gives back each tick's box and starts over on a new shape" {
+    let h = History {}
+    for t in 1u64..=36 { h.keep(t, v(t.to_f32() * 0.137, 1.0, -t.to_f32() * 0.291), HALF, 32) }
+    assert h.len == 32
+    for t in h.oldest()..h.newest {
+        let there = to_the_mm(v(t.to_f32() * 0.137, 1.0, -t.to_f32() * 0.291))
+        assert h.at(t.to_f64(), 4.0) == .Some(ig.math.Aabb.from_center(there, HALF))
+    }
+    assert h.at(36.0, 4.0) == .None
+    h.keep(37, ig.math.Vec3.ZERO, HALF.scale(2.0), 32)
+    assert h.len == 1
+}
+
+test "a body that strays from its anchor keeps every centre and a far teleport ends it" {
+    let h = History {}
+    for t in 1u64..=400 {
+        h.keep(t, v(5000.0 + t.to_f32() * 0.5, 2.0, -1234.5678), HALF, 16)
+        assert h.len.to_u64() == std.num.min(t, 16)
+        for back in 0..h.len.to_u64() { assert h.centre_at(t - back) == to_the_mm(v(5000.0 + (t - back).to_f32() * 0.5, 2.0, -1234.5678)) }
+    }
+    h.keep(401, v(5200.0, 2.0, -1194.5678), HALF, 16)
+    assert h.len == 1
+    h.keep(402, v(5200.0, 2.0, -1214.5678), HALF, 16)
+    assert h.len == 2
+    // From one end of the world to the other: no overflow, the ring starts over.
+    h.keep(403, v(3e9, 0.0, 0.0), HALF, 16)
+    h.keep(404, v(-3e9, 0.0, 0.0), HALF, 16)
+    assert h.len == 1
+}
+
+test "between ticks a history interpolates unless the body snapped" {
+    let h = History {}
+    h.keep(1, ig.math.Vec3.ZERO, HALF, 8)
+    h.keep(2, v(1.0, 0.0, 0.0), HALF, 8)
+    h.keep(3, v(9.0, 0.0, 0.0), HALF, 8)
+    h.keep(4, v(9.0, 0.0, 0.0), HALF, 8)
+    assert (h.at(1.5, 4.0).get()?.center().x - 0.5).abs() < 1e-6
+    assert h.at(2.5, 4.0).get()?.center().x == 9.0
+}
+
+test "a history is written as its numbers, and nothing else is read as one" {
+    let h = History {}
+    h.keep(7, v(1.0, 2.0, -3.5), HALF, 8)
+    h.keep(8, v(1.25, 2.0, -3.5), HALF, 8)
+    let text = std.json.encode(h)
+    assert text.starts_with("{\"newest\":8,\"len\":2,\"half\":") && text.contains("\"anchor\":[1000,2000,-3500],\"centre\":[[0,0,0],")
+    assert std.json.decode<History>(text)? == h
+    let bent: Result<History, std.json.Bad> = try { std.json.decode<History>(text.replace("[250,0,0]", "[250,0]"))? }
+    let long: Result<History, std.json.Bad> = try { std.json.decode<History>(text.replace("\"len\":2", "\"len\":33"))? }
+    assert bent.is_err() && long.is_err()
+    let info = ig.kernel.component_info<History>()
+    assert info == ig.kernel.ComponentInfo { name: "spatial.History", version: 4, size: 232, view: .InSight }
+}
+
+/// A game with bodies whose past it keeps.
+@derive(ig.kernel.Columns)
+priv struct Arena { past: State }
+
+test "a game that nests the histories has them in its snapshots" {
+    let w: ig.kernel.World<Arena> = ig.kernel.World.new(ig.kernel.Layout { fingerprint: 1 })
+    let body = w.spawn()
+    let _ = w.state.past.histories.insert(body, History {})
+    let _ = w.state.past.histories.edit(body, { mut h => h.keep(7, v(1.0, 2.0, -3.5), HALF, 8) })
+    let back = w.replica()
+    let _ = back.state.past.histories.remove(body)
+    back.restore(w.snapshot())?
+    assert back.state.past.histories.get(body) == w.state.past.histories.get(body)
+    assert w.json_value(body, "spatial.History")?.contains("\"newest\":7")
+}

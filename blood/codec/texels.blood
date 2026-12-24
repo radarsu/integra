@@ -1,0 +1,423 @@
+/// What the block encoders share: a block's sixteen texels as vectors, and fitting lines to them.
+/// Every encoder here says a block's colours as points on a few lines, each from one end to another.
+/// `[simd<f32, 8>; 2]` is a number for each texel, row by row; `[simd<f32, 4>; 6]` the colours at the
+/// two ends of up to three lines, one line after the other.
+namespace ig.codec
+
+/// A block's channels, 0 to 255.
+@derive(Copy)
+priv struct Texels { channel: [[simd<f32, 8>; 2]; 4] }
+
+/// Which line each texel is on: one where it is on it, zero where not. `masks` has a bit for each
+/// texel.
+@derive(Copy)
+priv struct Subsets { many: u64, on: [[simd<f32, 8>; 2]; 3], masks: [u32; 3] }
+
+priv const LANE_BITS: [i32; 8] = [1, 2, 4, 8, 16, 32, 64, 128]
+
+@inline
+priv fn lanes(x: f32) -> [simd<f32, 8>; 2] { [std.simd.f32x8.splat(x), std.simd.f32x8.splat(x)] }
+
+@inline
+priv fn lanes_sum(x: [simd<f32, 8>; 2]) -> f32 { (x[0] + x[1]).reduce_add() }
+
+/// The texels at column `x` and row `y`, in fours, of an image `width` texels wide.
+priv fn load_texels(rgba: [u8], width: u64, x: u64, y: u64) -> Texels {
+    let c: [[f32; 16]; 4] = [[0.0; 16]; 4]
+    for row in 0u64..4 {
+        let line = rgba[((y * 4 + row) * width + x * 4) * 4..((y * 4 + row) * width + x * 4 + 4) * 4]
+        for i in 0u64..4 {
+            for k in 0u64..4 { c[k][row * 4 + i] = line[i * 4 + k].to_f32() }
+        }
+    }
+    let t = Texels { channel: [lanes(0.0); 4] }
+    for k in 0u64..4 {
+        for v in 0u64..2 { t.channel[k][v] = std.simd.f32x8.load_slice(c[k], v * 8) }
+    }
+    t
+}
+
+@inline
+priv fn mask_lanes(mask: u32) -> [simd<f32, 8>; 2] {
+    let bits = std.simd.i32x8.from_array(LANE_BITS)
+    let none = std.simd.i32x8.splat(0)
+    let one = std.simd.f32x8.splat(1.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let low = std.simd.i32x8.splat((mask & 255).to_i32()) & bits
+    let high = std.simd.i32x8.splat((mask >> 8).to_i32()) & bits
+    [std.simd.f32x8.select(low == none, zero, one), std.simd.f32x8.select(high == none, zero, one)]
+}
+
+priv const EVERY: u32 = 0xffff
+
+/// All texels on one line.
+priv fn one_subset() -> Subsets {
+    Subsets { many: 1, on: [lanes(1.0), lanes(0.0), lanes(0.0)], masks: [EVERY, 0, 0] }
+}
+
+priv fn two_subsets(second: u32) -> Subsets {
+    let first = EVERY ^ second
+    Subsets { many: 2, on: [mask_lanes(first), mask_lanes(second), lanes(0.0)], masks: [first, second, 0] }
+}
+
+priv fn three_subsets(second: u32, third: u32) -> Subsets {
+    let first = EVERY ^ second ^ third
+    Subsets { many: 3, on: [mask_lanes(first), mask_lanes(second), mask_lanes(third)], masks: [first, second, third] }
+}
+
+/// Sums over some texels: of each channel, and of each product of two (`xx xy xz xw`, `yy yz yw zz`,
+/// `zw ww`), and how many texels there are.
+@derive(Copy)
+priv struct Moments { low: simd<f32, 8>, high: simd<f32, 8> }
+
+/// The moments of any set of texels, from those of each row's sixteen subsets, about the block's mean.
+priv struct MomentTable { rows: [Moments; 64], mean: [f32; 4] }
+
+/// `channels` is how many channels count; the others are taken as even.
+priv fn moment_table(t: Texels, channels: u64) -> MomentTable {
+    let mean: [f32; 4] = [0.0; 4]
+    let c: [[f32; 16]; 4] = [[0.0; 16]; 4]
+    for k in 0..channels {
+        mean[k] = lanes_sum(t.channel[k]) / 16.0
+        let middle = std.simd.f32x8.splat(mean[k])
+        for v in 0u64..2 { std.simd.f32x8.store_slice(t.channel[k][v] - middle, mut c[k], v * 8) }
+    }
+    let none = Moments { low: std.simd.f32x8.splat(0.0), high: std.simd.f32x8.splat(0.0) }
+    let table = MomentTable { rows: [none; 64], mean }
+    for i in 0u64..16 {
+        let x = c[0][i]
+        let y = c[1][i]
+        let z = c[2][i]
+        let w = c[3][i]
+        let one = Moments {
+            low: std.simd.f32x8.from_array([x, y, z, w, x * x, x * y, x * z, x * w])
+            high: std.simd.f32x8.from_array([y * y, y * z, y * w, z * z, z * w, w * w, 1.0, 0.0])
+        }
+        let bit: u64 = 1 << (i % 4)
+        let row = i / 4 * 16
+        for below in 0..bit { table.rows[row + bit + below] = add_moments(table.rows[row + below], one) }
+    }
+    table
+}
+
+@inline
+priv fn add_moments(a: Moments, b: Moments) -> Moments { Moments { low: a.low + b.low, high: a.high + b.high } }
+
+@inline
+priv fn moments_of(table: MomentTable, mask: u32) -> Moments {
+    let m = mask.to_u64()
+    let first = add_moments(table.rows[m & 15], table.rows[16 + (m >> 4 & 15)])
+    add_moments(first, add_moments(table.rows[32 + (m >> 8 & 15)], table.rows[48 + (m >> 12 & 15)]))
+}
+
+/// The line that runs closest to a set of texels: through `mean` along `axis`, which has length one.
+/// `rest` is the sum of the squares of what lies off it.
+@derive(Copy)
+priv struct Line { mean: simd<f32, 4>, axis: simd<f32, 4>, rest: f32 }
+
+/// The line of the largest spread, by `turns` steps of the power method from the channel that varies
+/// most.
+@inline
+priv fn fitted_line(m: Moments, turns: u64) -> Line {
+    let low = m.low.to_array()
+    let high = m.high.to_array()
+    let n = std.num.max(high[6], 1.0)
+    let sum = std.simd.f32x4.from_array([low[0], low[1], low[2], low[3]])
+    let mean = sum * std.simd.f32x4.splat(1.0 / n)
+    let columns: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.from_array([low[4], low[5], low[6], low[7]]) - mean * std.simd.f32x4.splat(low[0]),
+        std.simd.f32x4.from_array([low[5], high[0], high[1], high[2]]) - mean * std.simd.f32x4.splat(low[1]),
+        std.simd.f32x4.from_array([low[6], high[1], high[3], high[4]]) - mean * std.simd.f32x4.splat(low[2]),
+        std.simd.f32x4.from_array([low[7], high[2], high[4], high[5]]) - mean * std.simd.f32x4.splat(low[3]),
+    ]
+    let spread = [columns[0].lane(0), columns[1].lane(1), columns[2].lane(2), columns[3].lane(3)]
+    let total = spread[0] + spread[1] + spread[2] + spread[3]
+    let widest: u64 = 0
+    for k in 1u64..4 { if spread[k] > spread[widest] { widest = k } }
+    let axis = columns[widest]
+    let size = (axis * axis).reduce_add()
+    if size < 1.0e-6 {
+        return Line { mean, axis: std.simd.f32x4.splat(0.5), rest: std.num.max(total, 0.0) }
+    }
+    axis = axis * std.simd.f32x4.splat(1.0 / size.sqrt())
+    let along: f32 = 0.0
+    for _ in 0..turns {
+        let next = columns[0] * std.simd.f32x4.splat(axis.lane(0)) + columns[1] * std.simd.f32x4.splat(axis.lane(1))
+            + columns[2] * std.simd.f32x4.splat(axis.lane(2)) + columns[3] * std.simd.f32x4.splat(axis.lane(3))
+        along = (next * next).reduce_add().sqrt()
+        if along < 1.0e-6 { break }
+        axis = next * std.simd.f32x4.splat(1.0 / along)
+    }
+    Line { mean, axis, rest: std.num.max(total - along, 0.0) }
+}
+
+/// A number for each texel from one for each line's `channel`, the first or the second end's.
+@inline(always)
+priv fn spread_end(ends: [simd<f32, 4>; 6], s: Subsets, second: u64, channel: u64) -> [simd<f32, 8>; 2] {
+    let out = lanes(ends[second].to_array()[channel])
+    if s.many == 1 { return out }
+    for v in 0u64..2 { out[v] = out[v] * s.on[0][v] }
+    for i in 1..s.many {
+        let x = std.simd.f32x8.splat(ends[i * 2 + second].to_array()[channel])
+        for v in 0u64..2 { out[v] = out[v] + x * s.on[i][v] }
+    }
+    out
+}
+
+/// What moments keep where one channel does not count, for each of the four and for none.
+priv const KEPT: [[f32; 16]; 5] = kept_moments()
+
+priv fn kept_moments() -> [[f32; 16]; 5] {
+    let of: [[u64; 2]; 14] = [
+        [0, 0], [1, 1], [2, 2], [3, 3], [0, 0], [0, 1], [0, 2], [0, 3], [1, 1], [1, 2], [1, 3], [2, 2], [2, 3], [3, 3],
+    ]
+    let out: [[f32; 16]; 5] = [[1.0; 16]; 5]
+    for k in 0u64..4 {
+        for i in 0u64..14 { if of[i][0] == k || of[i][1] == k { out[k][i] = 0.0 } }
+    }
+    out
+}
+
+/// Moments as if `channel` were even; 4 leaves them as they are.
+@inline
+priv fn moments_without(m: Moments, channel: u64) -> Moments {
+    Moments {
+        low: m.low * std.simd.f32x8.load_slice(KEPT[channel], 0)
+        high: m.high * std.simd.f32x8.load_slice(KEPT[channel], 8)
+    }
+}
+
+/// Lines through the texels of each subset, from the farthest texel one way to the farthest the other.
+priv fn fitted_ends(t: Texels, s: Subsets, table: MomentTable) -> [simd<f32, 4>; 6] {
+    laid_ends(t, s, table, 4)
+}
+
+/// Lines as those of [[fitted_ends]] for which `apart` does not count, and along which it is even.
+priv fn laid_ends(t: Texels, s: Subsets, table: MomentTable, apart: u64) -> [simd<f32, 4>; 6] {
+    let means: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    let center = std.simd.f32x4.from_array(table.mean)
+    let lines: [Line; 3] = [Line { mean: center, axis: center, rest: 0.0 }; 3]
+    for i in 0..s.many {
+        let line = fitted_line(moments_without(moments_of(table, s.masks[i]), apart), 6)
+        lines[i] = line
+        means[i * 2] = line.mean + center
+        means[i * 2 + 1] = line.axis
+    }
+    let along = lanes(0.0)
+    for k in 0u64..4 {
+        let mean = spread_end(means, s, 0, k)
+        let axis = spread_end(means, s, 1, k)
+        for v in 0u64..2 { along[v] = along[v] + (t.channel[k][v] - mean[v]) * axis[v] }
+    }
+    let ends: [simd<f32, 4>; 6] = means
+    let far = std.simd.f32x8.splat(1.0e9)
+    let near = std.simd.f32x8.splat(-1.0e9)
+    let zero = std.simd.f32x8.splat(0.0)
+    for i in 0..s.many {
+        let least = far
+        let most = near
+        for v in 0u64..2 {
+            let on = s.on[i][v] != zero
+            least = std.simd.f32x8.min(least, std.simd.f32x8.select(on, along[v], far))
+            most = std.simd.f32x8.max(most, std.simd.f32x8.select(on, along[v], near))
+        }
+        ends[i * 2] = held_color(means[i * 2] + lines[i].axis * std.simd.f32x4.splat(least.reduce_min()))
+        ends[i * 2 + 1] = held_color(means[i * 2] + lines[i].axis * std.simd.f32x4.splat(most.reduce_max()))
+    }
+    ends
+}
+
+@inline
+priv fn held_color(x: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.clamp(x, 0.0, 255.0) }
+
+/// Ends of lines and, for each line and channel, how much it costs to miss them: `x` off the first and
+/// `y` off the second miss the texels by `pull[0] * x * x + 2 * pull[1] * x * y + pull[2] * y * y` more.
+@derive(Copy)
+priv struct Solved { ends: [simd<f32, 4>; 6], pull: [[simd<f32, 4>; 3]; 3] }
+
+/// Ends that nothing is known of yet, as if texels lay evenly along their lines.
+@inline
+priv fn unsolved(ends: [simd<f32, 4>; 6]) -> Solved {
+    let far = std.simd.f32x4.splat(2.0)
+    Solved { ends, pull: [[far, std.simd.f32x4.splat(1.0), far]; 3] }
+}
+
+/// The ends that bring the lines closest to the texels where each texel's `share` of the way along
+/// its line is given. A line whose texels are all at one place keeps its ends.
+priv fn solved_ends(t: Texels, s: Subsets, share: [simd<f32, 8>; 2], old: Solved) -> Solved {
+    let out = old
+    let one = std.simd.f32x8.splat(1.0)
+    for i in 0..s.many {
+        let first: [simd<f32, 8>; 2] = lanes(0.0)
+        let second: [simd<f32, 8>; 2] = lanes(0.0)
+        let aa = std.simd.f32x8.splat(0.0)
+        let ab = aa
+        let bb = aa
+        for v in 0u64..2 {
+            first[v] = (one - share[v]) * s.on[i][v]
+            second[v] = share[v] * s.on[i][v]
+            aa = aa + first[v] * first[v]
+            ab = ab + first[v] * second[v]
+            bb = bb + second[v] * second[v]
+        }
+        let a = aa.reduce_add()
+        let b = ab.reduce_add()
+        let d = bb.reduce_add()
+        let size = a * d - b * b
+        if size < 1.0e-3 { continue }
+        out.pull[i] = [std.simd.f32x4.splat(a), std.simd.f32x4.splat(b), std.simd.f32x4.splat(d)]
+        let x: [f32; 4] = [0.0; 4]
+        let y: [f32; 4] = [0.0; 4]
+        for k in 0u64..4 {
+            x[k] = (first[0] * t.channel[k][0] + first[1] * t.channel[k][1]).reduce_add()
+            y[k] = (second[0] * t.channel[k][0] + second[1] * t.channel[k][1]).reduce_add()
+        }
+        let from = std.simd.f32x4.from_array(x)
+        let to = std.simd.f32x4.from_array(y)
+        let scale = std.simd.f32x4.splat(1.0 / size)
+        out.ends[i * 2] = held_color((from * std.simd.f32x4.splat(d) - to * std.simd.f32x4.splat(b)) * scale)
+        out.ends[i * 2 + 1] = held_color((to * std.simd.f32x4.splat(a) - from * std.simd.f32x4.splat(b)) * scale)
+    }
+    out
+}
+
+/// Of the values below and above each of two ends, the pair for each channel that costs least.
+@inline
+priv fn nearest_pair(
+    from: simd<f32, 4>, to: simd<f32, 4>, below: [simd<f32, 4>; 2], above: [simd<f32, 4>; 2], pull: [simd<f32, 4>; 3],
+) -> [simd<f32, 4>; 2] {
+    let best = below
+    let least = std.simd.f32x4.splat(1.0e30)
+    for i in 0u64..4 {
+        let a = if i & 1 == 0 { below[0] } else { above[0] }
+        let b = if i & 2 == 0 { below[1] } else { above[1] }
+        let x = a - from
+        let y = b - to
+        let cost = pull[0] * x * x + pull[1] * x * (y + y) + pull[2] * y * y
+        let less = cost < least
+        least = std.simd.f32x4.select(less, cost, least)
+        best[0] = std.simd.f32x4.select(less, a, best[0])
+        best[1] = std.simd.f32x4.select(less, b, best[1])
+    }
+    best
+}
+
+/// The points on a line that a block can name, from 0 to `last`: the `i`th up to the middle lies
+/// `i * step + more` of 64 along it, rounded down, and those above it mirror them. A decoder makes
+/// `x * gain + lift`, rounded down, of a color `x` between two others.
+@derive(Copy)
+priv struct Steps { last: f32, step: f32, more: f32, gain: f32, lift: f32 }
+
+/// Each texel's nearest point on its line, and the sum of the squares of what they miss.
+@derive(Copy)
+priv struct Nearest { index: [simd<f32, 8>; 2], error: f32 }
+
+@inline(always)
+priv fn whole(x: simd<f32, 8>) -> simd<f32, 8> { x.to_i32().to_f32() }
+
+/// How far along its line each texel's index lies, 0 to 1.
+@inline(always)
+priv fn index_share(index: simd<f32, 8>, steps: Steps) -> simd<f32, 8> {
+    let last = std.simd.f32x8.splat(steps.last)
+    let low = std.simd.f32x8.min(index, last - index)
+    let along = whole(low * std.simd.f32x8.splat(steps.step) + std.simd.f32x8.splat(steps.more))
+        * std.simd.f32x8.splat(1.0 / 64.0)
+    std.simd.f32x8.select(low == index, along, std.simd.f32x8.splat(1.0) - along)
+}
+
+/// The index of each texel's nearest color on its line by the channels `from` to `to`, as a decoder
+/// will compute it.
+@inline
+priv fn nearest_indices(
+    t: Texels, s: Subsets, values: [simd<f32, 4>; 6], from: u64, to: u64, steps: Steps,
+) -> Nearest { nearest_but(t, s, values, from, to, 4, steps) }
+
+/// [[nearest_indices]] by all of the channels but `apart`.
+@inline
+priv fn nearest_but(
+    t: Texels, s: Subsets, values: [simd<f32, 4>; 6], from: u64, to: u64, apart: u64, steps: Steps,
+) -> Nearest {
+    let one = std.simd.f32x8.splat(1.0)
+    let gain = std.simd.f32x8.splat(steps.gain)
+    let lift = std.simd.f32x8.splat(steps.lift)
+    let last = std.simd.f32x8.splat(steps.last)
+    let start: [[simd<f32, 8>; 2]; 4] = [lanes(0.0); 4]
+    let way = start
+    for k in from..to {
+        if k == apart { continue }
+        start[k] = spread_end(values, s, 0, k)
+        let end = spread_end(values, s, 1, k)
+        for v in 0u64..2 { way[k][v] = end[v] - start[k][v] }
+    }
+    let out = Nearest { index: lanes(0.0), error: 0.0 }
+    let missed = std.simd.f32x8.splat(0.0)
+    for v in 0u64..2 {
+        let along = std.simd.f32x8.splat(0.0)
+        let length = std.simd.f32x8.splat(1.0e-6)
+        for k in from..to {
+            if k == apart { continue }
+            along = along + (t.channel[k][v] - start[k][v]) * way[k][v]
+            length = length + way[k][v] * way[k][v]
+        }
+        let above = std.simd.f32x8.min(std.simd.f32x8.max(whole(along * last / length) + one, one), last)
+        let below = above - one
+        let high = index_share(above, steps)
+        let low = index_share(below, steps)
+        let high_missed = std.simd.f32x8.splat(0.0)
+        let low_missed = high_missed
+        for k in from..to {
+            if k == apart { continue }
+            let a = whole((start[k][v] + way[k][v] * high) * gain + lift) - t.channel[k][v]
+            let b = whole((start[k][v] + way[k][v] * low) * gain + lift) - t.channel[k][v]
+            high_missed = high_missed + a * a
+            low_missed = low_missed + b * b
+        }
+        out.index[v] = std.simd.f32x8.select(high_missed < low_missed, above, below)
+        missed = missed + std.simd.f32x8.min(high_missed, low_missed)
+    }
+    out.error = missed.reduce_add()
+    out
+}
+
+@inline
+priv fn shares(index: [simd<f32, 8>; 2], steps: Steps) -> [simd<f32, 8>; 2] {
+    [index_share(index[0], steps), index_share(index[1], steps)]
+}
+
+@inline
+priv fn whole_indices(x: [simd<f32, 8>; 2]) -> [u32; 16] {
+    let low = x[0].to_i32().to_array()
+    let high = x[1].to_i32().to_array()
+    let out: [u32; 16] = [0; 16]
+    for i in 0u64..8 {
+        out[i] = low[i].to_u32()
+        out[i + 8] = high[i].to_u32()
+    }
+    out
+}
+
+/// The bits of a block as they are filled in, the first in the lowest place.
+priv struct BlockBits { low: u64 = 0, high: u64 = 0, at: u64 = 0 }
+
+@inline
+priv fn fill_bits(mut b: BlockBits, n: u32, x: u32) {
+    let value = x.to_u64()
+    if b.at < 64 {
+        b.low = b.low | value << b.at
+        if b.at > 32 { b.high = b.high | value >> (64 - b.at) }
+    } else {
+        b.high = b.high | value << (b.at - 64)
+    }
+    b.at += n.to_u64()
+}
+
+/// The next `n` bits, at most 32.
+@inline
+priv fn read_bits(mut b: BlockBits, n: u32) -> u32 {
+    let at = b.at
+    b.at += n.to_u64()
+    let bits = if at == 0 { b.low } else if at < 64 { b.low >> at | b.high << (64 - at) } else { b.high >> (at - 64) }
+    (bits & ((1u64 << n.to_u64()) - 1)).to_u32()
+}
+
+priv const BLOCK_BYTES: u64 = 16

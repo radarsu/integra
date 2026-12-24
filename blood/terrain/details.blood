@@ -1,0 +1,254 @@
+/// Details: the small things on the ground between the scatter's trees, bushes and boulders (ferns, flowers, mushrooms,
+/// fallen branches, litter, pebbles, shells, seedlings), a recipe's `details` layers generated square by square for
+/// drawing. As ground cover this is presentation, never part of the simulation or the fingerprint, and deterministic all
+/// the same: every [[DETAIL_CELL]] of every layer draws from its own seeded stream, so a square holds the same pieces
+/// however the map is cut into squares and whenever it is generated again.
+///
+/// Where a piece grows is ecology, not a sprinkle (`ecology.blood`):
+///
+/// - **density by zone**, blended across zone borders, as the densest it gets where every condition holds;
+/// - **the site**: the layer's [[Ecology]] bands over moisture, slope, sun (from the ground's normal and the hero sun), the
+///   distance to water, to the nearest tree and the crowns' shade;
+/// - **clumps**: noise patches of `scale` metres, and seed points (`seeds` per m², each a clump of `radius`), so a species
+///   grows in colonies with open ground between;
+/// - **competition**: layers naming the same `compete` group share the ground. Each has a vigour field of its own; at a
+///   point only the species best suited there (its site times its vigour) grows, others only near a tie, so species hold
+///   patches and meet along borders;
+/// - **taper**: scale shrinks with the distance from the nearest trunk across a `taper` band, so saplings and shrubs at a
+///   wood's border grade it down to the open;
+/// - **pigment**: each piece's colour drawn towards the hue of the ground beneath it.
+///
+/// Each piece carries its `rank` (0..1) within the density it was kept at: a drawer thinning with distance or for a weaker
+/// machine keeps those under a threshold, always a subset of the full set.
+namespace ig.terrain
+
+/// Side of the cells each with its own random stream, metres. Squares asked for are made of them (their corners and sides
+/// are whole multiples of it).
+pub const DETAIL_CELL: i32 = 4
+/// How close to the best competitor's score a species still grows, as a share of it.
+priv const TIE: f32 = 0.08
+
+/// One piece, ready to draw. Plain data (generated where there is time for it and handed over).
+@repr(C)
+@derive(Copy, Eq, Show, std.Json)
+pub struct Piece {
+    /// Its layer (an index into the recipe's `details`) and which of the layer's variants.
+    pub layer: u16
+    pub variant: u16
+    /// Posed on the ground, turned, scaled and moved to its root.
+    pub transform: Transform
+    /// Its root, world metres.
+    pub position: ig.math.Vec3
+    pub scale: f32
+    /// Linear RGB multiplier: its own brightness and the ground's hue.
+    pub color: ig.math.Vec3
+    /// Where it ranks within the density it was kept at, 0..1.
+    pub rank: f32
+}
+
+/// A layer ready to generate from: what it is sown by, its noises, and the other layers it shares the ground with.
+priv struct DetailSown {
+    sown: Sown
+    seed: u64
+    patches: Fractal
+    vigour: Fractal
+    rivals: Vec<u64>
+}
+
+/// A map's detail layers with what they need from the ground, from which squares of pieces are generated on demand.
+pub struct Details {
+    shade: Shade
+    /// Where the light comes from, a unit vector never under the horizon.
+    sun: ig.math.Vec3
+    layers: Vec<DetailSown>
+}
+
+/// The details of `land` with the trees of `props`, lit by a hero sun towards `sun` (any length).
+pub fn Details.of(land: Land, props: Props, sun: ig.math.Vec3) -> Details {
+    let specs = land.recipe.details
+    let layers = Vec.from_fn(specs.len(), { index =>
+        let spec = specs[index]
+        // Nothing loose on a bank: only what roots there.
+        let density = land.recipe.zones.rules.map({ z =>
+            if z.bank && spec.pose != .Upright && !ig.math.fault("terrain.stones_on_banks") {
+                0.0
+            } else {
+                spec.density.lookup(z.name) ?? 0.0
+            }
+        })
+        let seed = derive(land.seed, salt("details ${spec.name}"))
+        let rivals: Vec<u64> = []
+        if spec.compete is .Some(own) {
+            for o in 0..specs.len() {
+                if o != index && specs[o].compete is .Some(c) && c.group == own.group { rivals.push(o) }
+            }
+        }
+        DetailSown {
+            sown: Sown { most: most_of(density), density }, seed, patches: Fractal.fbm(derive(seed, 1).to_u32(), 3),
+            vigour: Fractal.fbm(derive(seed, 2).to_u32(), 2), rivals,
+        }
+    })
+    let up = ig.math.Vec3.UP
+    let toward = sun.normalize_or(up)
+    if toward.y < 0.05 { toward = ig.math.vec3(toward.x, 0.05, toward.z).normalize_or(up) }
+    Details { shade: Shade.of(land, props), sun: toward, layers }
+}
+
+/// Whether `land` grows any details at all.
+pub fn Land.grows_details(land: Land) -> bool {
+    land.recipe.details.any({ l => grown_in(l.density, land.recipe.zones.rules) })
+}
+
+/// The pieces of every layer rooted in the square of side `size` metres from `(x, z)` (metres; all whole multiples of
+/// [[DETAIL_CELL]]), over ground that looks like `look` ([[Land.appearance]]), each layer's density scaled by `density`
+/// (0..1: a thinner set is a subset of the full one). `wanted` picks the layers to generate.
+pub fn Details.pieces(
+    d: Details, land: Land, look: Appearance, x: i32, z: i32, size: u32, density: f32, wanted: u64 -> bool,
+) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let share = clamp01(density)
+    if share <= 0.0 { return pieces }
+    // Rounded down, also under 0.
+    let first_x = (x.to_f32() / DETAIL_CELL.to_f32()).floor().to_i32()
+    let first_z = (z.to_f32() / DETAIL_CELL.to_f32()).floor().to_i32()
+    let n = (size.to_i32() + DETAIL_CELL - 1) / DETAIL_CELL
+    for l in 0..d.layers.len() {
+        if d.layers[l].sown.most <= 0.0 || !wanted(l) { continue }
+        land.ground.frame.each_cell(first_x, first_z, n, DETAIL_CELL.to_f32(), { cx, cz =>
+            d.grow_cell(land, look, l, cx, cz, share, mut pieces)
+        })
+    }
+    pieces
+}
+
+/// One cell of layer `index`.
+priv fn Details.grow_cell(
+    d: Details, land: Land, look: Appearance, index: u64, cx: i32, cz: i32, density: f32, mut pieces: Vec<Piece>,
+) {
+    let spec = land.recipe.details[index]
+    let layer = d.layers[index]
+    let side = DETAIL_CELL.to_f32()
+    let (rng, count) = cell_stream(layer.seed, cx, cz, layer.sown.most * side * side)
+    let frame = land.ground.frame
+    let variants = std.num.max(spec.variants, 1)
+    for _ in 0..count {
+        // Every candidate draws the same numbers whether kept or not, so neighbours stay put.
+        let x = (cx.to_f32() + rng.unit()) * side
+        let z = (cz.to_f32() + rng.unit()) * side
+        let keep = rng.unit()
+        let yaw = rng.unit() * TAU
+        let size = rng.unit()
+        let variant = std.num.min((rng.unit() * variants.to_f32()).to_u32(), variants - 1)
+        let tilt = rng.unit()
+        let shade = rng.unit()
+        if !frame.contains(x, z) { continue }
+        let at = frame.cell_at(x, z)
+        let by_zone = land.density_at(layer.sown.density, spec.ramp, at)
+        if by_zone <= 0.0 { continue }
+        let site = d.shade.offer(land, d.sun, x, z)
+        if spec.ecology.shore.is_none() && land.water_in(at) is .Some(level) && level > site.height - 0.05 { continue }
+        let here = layer.share(spec, by_zone, site, x, z)
+        if here <= 0.0 || keep >= here * density { continue }
+        if !d.wins(land, index, site, here, x, z) { continue }
+        let scale = if spec.taper is .Some(t) {
+            let out = clamp01((site.trees - t.low) / (t.high - t.low).max(1e-3))
+            lerp(spec.scale.high, spec.scale.low, out) * (0.88 + 0.24 * size)
+        } else {
+            spec.scale.at(size)
+        }
+        let position = ig.math.vec3(x, site.height - spec.sink * scale, z)
+        let bright = 1.0 + (shade - 0.5) * 2.0 * spec.variation
+        let g = blended_at(look.colors, at)
+        let mean = ((g.x + g.y + g.z) / 3.0).max(1e-4)
+        let hue = ig.math.vec3(
+            (g.x / mean).clamp(0.3, 2.0), (g.y / mean).clamp(0.3, 2.0), (g.z / mean).clamp(0.3, 2.0),
+        )
+        pieces.push(Piece {
+            layer: index.to_u16(), variant: variant.to_u16(), transform: spec.pose.set(yaw, site.normal, tilt, scale, position),
+            position, scale, color: ig.math.vec3(1.0, 1.0, 1.0).lerp(hue, spec.pigment).scale(bright),
+            rank: keep / (here * density),
+        })
+    }
+}
+
+/// A piece turned by `yaw`, posed on ground with the unit normal `n` (`tilt`: 0..1, how far from its pose's own lean it
+/// sways), `scale` times its size, its base at `at`.
+priv fn Pose.set(pose: Pose, yaw: f32, n: ig.math.Vec3, tilt: f32, scale: f32, at: ig.math.Vec3) -> Transform {
+    let (sin, cos) = ig.math.sin_cos(yaw)
+    let e = ig.math.vec3(cos, 0.0, -sin)
+    let up = ig.math.Vec3.UP
+    match pose {
+        .Upright => {
+            // A slight lean, any way.
+            let lean = (tilt - 0.5) * 0.12
+            let y = ig.math.vec3(e.x * lean, 1.0, e.z * lean).normalize_or(up)
+            let x = y.cross(ig.math.vec3(sin, 0.0, cos)).normalize_or(y.perpendicular())
+            Transform.of(x, y, x.cross(y), scale, at)
+        }
+        .Ground => {
+            let x = e.sub(n.scale(n.dot(e))).normalize_or(n.perpendicular())
+            Transform.of(x, n, x.cross(n), scale, at)
+        }
+        .Lying => {
+            // Its length along the ground, its up (+Z) out of the ground, propped a little.
+            let along = e.sub(n.scale(n.dot(e))).normalize_or(n.perpendicular())
+            let y = along.add(n.scale(0.06 + 0.08 * tilt)).normalize_or(along)
+            Transform.of(y.cross(n), y, n, scale, at)
+        }
+    }
+}
+
+/// The share of a layer's densest that grows at a point its zones give `by_zone`, 0..1: zone, site and clumps.
+priv fn DetailSown.share(layer: DetailSown, spec: DetailLayer, by_zone: f32, site: Offer, x: f32, z: f32) -> f32 {
+    if by_zone <= 0.0 { return 0.0 }
+    let suit = spec.ecology.suit(site)
+    if suit <= 0.0 { return 0.0 }
+    let clumped: f32 = 1.0
+    if spec.clumps is .Some(c) { clumped = layer.clumped(c, x, z) }
+    clamp01(by_zone / layer.sown.most * suit * clumped)
+}
+
+/// A layer's clumping at a point: between `1 - amount` (open ground) and 1 (in a clump).
+priv fn DetailSown.clumped(layer: DetailSown, c: Clumps, x: f32, z: f32) -> f32 {
+    let inside: f32 = 0.0
+    if c.scale is .Some(scale) { inside = ig.math.smoothstep(-0.05, 0.35, layer.patches.sample(x / scale, z / scale)) }
+    if c.seeds > 0.0 {
+        let seed = derive(layer.seed, 3)
+        let i = (x / SEED_CELL).floor().to_i32()
+        let j = (z / SEED_CELL).floor().to_i32()
+        for b in j - 1..=j + 1 {
+            for a in i - 1..=i + 1 {
+                let rng = ig.math.Rng { state: derive(seed, hash2(seed.to_u32(), a, b).to_u64()) }
+                for _ in 0..chance_count(mut rng, c.seeds * SEED_CELL * SEED_CELL) {
+                    let sx = (a.to_f32() + rng.unit()) * SEED_CELL
+                    let sz = (b.to_f32() + rng.unit()) * SEED_CELL
+                    let r = c.radius.at(rng.unit())
+                    let d = ig.math.vec2(x, z).distance(ig.math.vec2(sx, sz))
+                    inside = inside.max(1.0 - ig.math.smoothstep(r * 0.45, r, d))
+                }
+            }
+        }
+    }
+    1.0 - c.amount + c.amount * inside
+}
+
+/// Whether a layer that grows `here` at a point wins its ground against the others it competes with.
+priv fn Details.wins(d: Details, land: Land, index: u64, site: Offer, here: f32, x: f32, z: f32) -> bool {
+    let rivals = d.layers[index].rivals
+    if rivals.is_empty() { return true }
+    let at = land.ground.frame.cell_at(x, z)
+    let mine = d.score(land, index, here, x, z)
+    !rivals.any({ o =>
+        let rival = d.layers[o]
+        let spec = land.recipe.details[o]
+        let share = rival.share(spec, land.density_at(rival.sown.density, spec.ramp, at), site, x, z)
+        mine < d.score(land, o, share, x, z) * (1.0 - TIE)
+    })
+}
+
+/// How strongly a competing layer that grows `share` at a point holds it: by its vigour there.
+priv fn Details.score(d: Details, land: Land, index: u64, share: f32, x: f32, z: f32) -> f32 {
+    let .Some(compete) = land.recipe.details[index].compete else { return 0.0 }
+    let vigour = d.layers[index].vigour.sample(x / compete.scale + 17.3, z / compete.scale - 4.1)
+    share * (0.05 + clamp01(0.5 + 1.2 * vigour))
+}

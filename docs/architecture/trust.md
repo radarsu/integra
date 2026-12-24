@@ -46,8 +46,9 @@ The server is the only authority; clients are untrusted input devices.
   unused), or a ticket the node itself issued (`Auth::Ticket`: good once, for `TICKET_LIFE`, and
   only on the node that admitted the player). Each character has a stable numeric id, which is
   the `identity` of its joins: the game knows players by it, never by name. Wrong passwords are
-  throttled per name and per address, fleet-wide; signing in again, anywhere, ends the older
-  session. `Auth::Enter` signs in if the name has an account and creates it if not (tools, tests).
+  throttled per name and per address (of IPv6, the /64 a household is given), fleet-wide, however
+  many are tried at once; signing in again, anywhere, ends the older session. `Auth::Enter`
+  signs in if the name has an account and creates it if not (tools, tests).
   A newcomer's browser sends `Auth::Provisional`: a **provisional** account with no password and
   one character, named and dressed by the game (`Hosting::newcomer`), seated by the control plane
   in the busiest place with room (`Route`'s `settle`; a spare place founded when every one is full,

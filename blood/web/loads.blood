@@ -1,0 +1,199 @@
+/// What each load cost: one record from the moment the veil goes up for something (a world entered, a journey, the
+/// creator) until it lifts onto it, summed up once as plain JSON for the flight log and the page's analytics: how
+/// long it took, when each thing it waited for came, where the page's own thread went, what the workers built (and
+/// what the page's store already had, or the server built ahead), and how badly the page stalled meanwhile.
+///
+/// The record is the page's, one at a time ([[Loads.begin]] opens it, [[Loads.end]] closes it and answers its
+/// summary), so whatever does loading work reports to it where it happens: page work by its owner, a build by its
+/// kind and where it came from, each frame behind the veil, each thing waited for as it is reached. With none open,
+/// every report is dropped. What it names (a kind of load, a milestone, an owner, a kind of build) is the game's.
+///
+/// It reads no clock: every time is handed in, from the page's clock, so a replay's records are its own and change
+/// nothing it plays.
+namespace ig.web
+
+/// A frame at least this long (a gap between two frames, ms) is a stall the player would see.
+pub const LONG_FRAME_MS: f64 = 50.0
+
+/// Where a build's answer came from ([[Load.job]]).
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// Built on a worker, off the page's thread.
+    Worker
+    /// Had in the page's memory, built or found a moment ago for another asker: nothing built it.
+    Memory
+    /// Found in the page's store, kept from an earlier visit: nothing built it.
+    Kept
+    /// Fetched from the server, which built it ahead of any page.
+    Server
+    /// Built on the page's own thread (no worker could be had, or a headless client).
+    Page
+}
+
+/// Work done so often, in ms summed.
+@derive(Copy)
+priv struct Work { ms: f64 = 0.0, times: u32 = 0 }
+
+priv fn Work.add(mut w: Work, ms: f64) {
+    w.ms += ms.max(0.0)
+    w.times += 1
+}
+
+/// `[times, ms]`.
+priv fn Work.json(w: Work) -> std.json.Value {
+    ig.kernel.json_list([count(w.times.to_u64()), number(round(w.ms, 1))])
+}
+
+/// What builds of one kind cost a load.
+@derive(Copy)
+priv struct Built { worker: Work = Work {}, memory: u32 = 0, kept: u32 = 0, server: u32 = 0, page: Work = Work {} }
+
+priv fn Built.json(b: Built) -> std.json.Value {
+    let out = std.json.object()
+    if b.worker.times > 0 { out.push("worker", b.worker.json()) }
+    if b.memory > 0 { out.push("memory", count(b.memory.to_u64())) }
+    if b.kept > 0 { out.push("kept", count(b.kept.to_u64())) }
+    if b.server > 0 { out.push("server", count(b.server.to_u64())) }
+    if b.page.times > 0 { out.push("page", b.page.json()) }
+    out.finish()
+}
+
+/// One load.
+pub struct Load {
+    /// What is loaded (the game's word: a journey, an arrival, the creator).
+    kind: str
+    /// When it began (the page's clock, ms).
+    priv began_ms: f64
+    /// Each milestone the first time it was reached, ms after it began, in the order reached.
+    priv reached: Vec<(str, f64)>
+    /// The page's thread, by owner.
+    priv page: Vec<(str, Work)>
+    priv builds: Vec<(str, Built)>
+    /// Frames behind the veil, the longest gap between two of them and how many were at least [[LONG_FRAME_MS]].
+    priv frames: u32
+    priv longest_ms: f64
+    priv long_frames: u32
+}
+
+/// A load of `kind` begun at `now_ms`.
+pub fn Load.new(kind: str, now_ms: f64) -> Load {
+    Load {
+        kind: kind.clone(), began_ms: now_ms, reached: [], page: [], builds: [], frames: 0, longest_ms: 0.0
+        long_frames: 0
+    }
+}
+
+/// `milestone` reached at `now_ms`: kept the first time only.
+pub fn Load.reached(mut l: Load, milestone: str, now_ms: f64) {
+    if l.reached.any({ one => one.0 == milestone }) { return }
+    l.reached.push((milestone.clone(), (now_ms - l.began_ms).max(0.0)))
+}
+
+/// `ms` of the page's thread spent on `owner`'s work, in one step.
+pub fn Load.page(mut l: Load, owner: str, ms: f64) {
+    let at = l.page.find_index({ one => one.0 == owner }) ?? l.page.len()
+    if at == l.page.len() { l.page.push((owner.clone(), Work {})) }
+    l.page[at].1.add(ms)
+}
+
+/// A build of `kind` handed over, from `from`, having taken `ms` where it was built (none for one found kept).
+pub fn Load.job(mut l: Load, kind: str, from: Source, ms: f64) {
+    let at = l.builds.find_index({ one => one.0 == kind }) ?? l.builds.len()
+    if at == l.builds.len() { l.builds.push((kind.clone(), Built {})) }
+    match from {
+        .Worker => l.builds[at].1.worker.add(ms),
+        .Memory => l.builds[at].1.memory += 1,
+        .Kept => l.builds[at].1.kept += 1,
+        .Server => l.builds[at].1.server += 1,
+        .Page => l.builds[at].1.page.add(ms),
+    }
+}
+
+/// A frame drawn (or not) behind the veil, `gap_ms` after the one before.
+pub fn Load.frame(mut l: Load, gap_ms: f64) {
+    l.frames += 1
+    l.longest_ms = l.longest_ms.max(gap_ms)
+    if gap_ms >= LONG_FRAME_MS { l.long_frames += 1 }
+}
+
+/// Its summary, ended at `now_ms`: `kind`, `ms` (all of it), `at` (each milestone, ms after it began), `page_ms` (the
+/// page's thread on loading work, all of it) and `page` (by owner: `[ms, steps]`), `builds` (by kind: `worker: [count,
+/// ms]`, `memory: count`, `kept: count`, `server: count`, `page: [count, ms]`, each left out when none), and the
+/// frames (`frames`, `longest_ms`, `long_frames`).
+pub fn Load.summary(l: Load, now_ms: f64) -> std.json.Value {
+    let (at, page, builds) = (std.json.object(), std.json.object(), std.json.object())
+    for one in l.reached { at.push(one.0, number(round(one.1, 1))) }
+    // Summed in the order of the owners' names, as the parts are written.
+    let owners: Vec<u64> = [i for i in 0..l.page.len()]
+    owners.sort_by { a, b => l.page[a].0.cmp(l.page[b].0) }
+    // As the Rust sums: nothing at all is -0.
+    let page_ms: f64 = -0.0
+    for i in owners {
+        let work = l.page[i].1
+        page_ms += work.ms
+        page.push(l.page[i].0, ig.kernel.json_list([number(round(work.ms, 1)), count(work.times.to_u64())]))
+    }
+    for one in l.builds { builds.push(one.0, one.1.json()) }
+    ig.kernel.json_object([
+        ("kind", ig.kernel.json_str(l.kind)), ("ms", number(round((now_ms - l.began_ms).max(0.0), 1)))
+        ("at", at.finish()), ("page_ms", number(round(page_ms, 1))), ("page", page.finish())
+        ("builds", builds.finish())
+        ("frames", count(l.frames.to_u64())), ("longest_ms", number(round(l.longest_ms, 1)))
+        ("long_frames", count(l.long_frames.to_u64()))
+    ])
+}
+
+/// The load open on this page, if any.
+pub struct Loads { priv load: Vec<Load> }
+
+pub fn Loads.new() -> Loads { Loads { load: [] } }
+
+/// A load of `kind` begins at `now_ms`, unless one is open already: a load that runs on into another (a journey's
+/// redirect, then the node's own answer; a newcomer sent on as they sign in) is one load, of the kind it began as.
+pub fn Loads.begin(mut l: Loads, kind: str, now_ms: f64) {
+    if l.load.len() == 0 { l.load.push(Load.new(kind, now_ms)) }
+}
+
+pub fn Loads.is_open(l: Loads) -> bool { l.load.len() > 0 }
+
+/// The open load ends at `now_ms`: its summary ([[Load.summary]]), if one was open.
+pub fn Loads.end(mut l: Loads, now_ms: f64) -> Option<std.json.Value> {
+    let summary = l.peek(now_ms)
+    l.abandon()
+    summary
+}
+
+/// The open load's summary as it stands at `now_ms`, left open: for a tool or a benchmark reading it as it goes.
+pub fn Loads.peek(l: Loads, now_ms: f64) -> Option<std.json.Value> {
+    if l.load.len() == 0 { return .None }
+    .Some(l.load[0].summary(now_ms))
+}
+
+/// The open load is given up without a summary (the page failed, or what it loaded was left before it was shown).
+pub fn Loads.abandon(mut l: Loads) { l.load.clear() }
+
+/// [[Load.reached]], [[Load.page]], [[Load.job]] and [[Load.frame]], of the open load.
+pub fn Loads.reached(mut l: Loads, milestone: str, now_ms: f64) {
+    for i in 0..l.load.len() { l.load[i].reached(milestone, now_ms) }
+}
+
+pub fn Loads.page(mut l: Loads, owner: str, ms: f64) { for i in 0..l.load.len() { l.load[i].page(owner, ms) } }
+
+pub fn Loads.job(mut l: Loads, kind: str, from: Source, ms: f64) {
+    for i in 0..l.load.len() { l.load[i].job(kind, from, ms) }
+}
+
+pub fn Loads.frame(mut l: Loads, gap_ms: f64) { for i in 0..l.load.len() { l.load[i].frame(gap_ms) } }
+
+/// A load's `summary` as the flight log's `load` event: the flight log tells its events apart by their `kind`, so the
+/// load's own kind (`arrival`, `journey`) is its `load` there. The page's analytics names the event itself, and is
+/// told the summary as it is.
+pub fn load_event(summary: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if summary is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push(if keys.get(i) == "kind" { "load" } else { keys.get(i) }, values.get(i).clone())
+        }
+    }
+    out.finish()
+}

@@ -1,0 +1,214 @@
+/// What matter looks like where it is drawn, shared by its meshes ([[Matter.mesh]]) and its falling pieces
+/// ([[Lump.pieces]]).
+///
+/// Colour and material weights (`[rock, soil, grass]`, as the ground shader reads them) come from the material (its
+/// `color`, and its `look` and `wear`: [[Look.weights]]), darker where it was dug from under the land's surface.
+/// Surfaces that face up and are within ~0.3 m of the land's original surface blend into the land's own colour, weights
+/// (paving included, packed as [[ig.terrain.ground_params]] packs them), occlusion and normal there, so an edit's rim
+/// shows no seam and untouched ground in a slow column looks as it did. Occlusion is the share of a few short rays up
+/// and around the normal that leave the matter (crater floors and tunnels darken).
+///
+/// Presentation only: nothing here feeds the simulation.
+namespace ig.matter
+
+/// Fill from which a voxel counts as solid when drawn: the highest bit a fill has, so a voxel is solid exactly when
+/// that bit is set (eight voxels are told at once).
+priv const SOLID: u8 = 8
+/// Steps an occlusion ray takes, and how long each is (voxels): it reaches `RAY × RAY_STEP`, which with the cell a
+/// vertex is in stays inside a mesh's [[APRON]].
+priv const RAY: u64 = 6
+priv const RAY_STEP: f32 = 1.5
+/// Rays around a point: straight up, and [[AROUND]] at each of two elevations. Every one rises.
+priv const AROUND: u64 = 8
+priv const RAYS: u64 = 17
+/// How much darker freshly dug matter is (broken, damp, its fines fallen in), fully from the second depth in metres
+/// under the land's original surface, not at all to the first.
+priv const DUG_SHADE: f32 = 0.55
+priv const DUG_FROM: f32 = 0.3
+priv const DUG_TO: f32 = 1.2
+
+/// Whether a voxel is drawn as solid.
+@inline(always) priv fn is_drawn(v: u8) -> bool { v & SOLID != 0 }
+
+/// The twelve edges of a cell of a surface net (the cube between eight voxel centres, its corners numbered
+/// `x + 2y + 4z` over its lowest voxel), in the order its crossings are summed: for each axis the lower corners of the
+/// four edges along it (the upper one is `1 << axis` further).
+priv const EDGES: [[u64; 4]; 3] = [[0, 2, 4, 6], [0, 4, 1, 5], [0, 1, 2, 3]]
+
+/// The four cells round an edge along each axis (whose quad it is), as offsets from its lower voxel: in the quad's
+/// order, wound to face out of the lower voxel.
+priv const RINGS: [[Coord; 4]; 3] = [
+    [Coord { x: 0, y: -1, z: -1 }, Coord { x: 0, y: 0, z: -1 }, Coord { x: 0, y: 0, z: 0 }, Coord { x: 0, y: -1, z: 0 }],
+    [Coord { x: -1, y: 0, z: -1 }, Coord { x: -1, y: 0, z: 0 }, Coord { x: 0, y: 0, z: 0 }, Coord { x: 0, y: 0, z: -1 }],
+    [Coord { x: -1, y: -1, z: 0 }, Coord { x: 0, y: -1, z: 0 }, Coord { x: 0, y: 0, z: 0 }, Coord { x: -1, y: 0, z: 0 }],
+]
+
+/// The voxel one further along an axis.
+@inline(always)
+priv fn beyond(c: Coord, axis: u64) -> Coord {
+    match axis { 0 => Coord { x: c.x + 1, y: c.y, z: c.z }, 1 => Coord { x: c.x, y: c.y + 1, z: c.z }, _ => Coord { x: c.x, y: c.y, z: c.z + 1 } }
+}
+
+/// The voxel at corner `corner` of cell `c` (see [[EDGES]]).
+@inline(always)
+priv fn corner_of(c: Coord, corner: u64) -> Coord {
+    Coord { x: c.x + (corner & 1).to_i32(), y: c.y + (corner >> 1 & 1).to_i32(), z: c.z + (corner >> 2).to_i32() }
+}
+
+/// Where the edge along `axis` from voxel `p` is crossed, `t` of the way to the next voxel's middle.
+@inline(always)
+priv fn along(p: Coord, axis: u64, t: f32, s: f32) -> ig.math.Vec3 {
+    let at = ig.math.vec3((p.x.to_f32() + 0.5) * s, (p.y.to_f32() + 0.5) * s, (p.z.to_f32() + 0.5) * s)
+    match axis { 0 => at.x += t * s, 1 => at.y += t * s, _ => at.z += t * s }
+    at
+}
+
+/// Where along an edge from voxel `a` to the next voxel `b` (stacked on it along the second axis) the surface crosses,
+/// as a share of the way between their middles.
+@inline
+priv fn crossing(a: u8, b: u8, axis: u64) -> f32 {
+    let (fa, fb) = (fill(a).to_f32() / 15.0, fill(b).to_f32() / 15.0)
+    if axis != 1 { return ((fa - 0.5) / (fa - fb)).clamp(0.0, 1.0) }
+    // Matter fills a voxel from the bottom: the crossing is at the top of what is solid. Solid above an air gap: the
+    // upper voxel's bottom.
+    if !is_drawn(a) { return 0.5 }
+    // Solid below: its top, or the top of what lies in the voxel above if it is full.
+    let top = if fill(a) == FULL { 1.0 + fb } else { fa }
+    (top - 0.5).clamp(0.0, 1.0)
+}
+
+/// Each component over `n`.
+@inline(always)
+priv fn over(v: ig.math.Vec3, n: f32) -> ig.math.Vec3 { ig.math.vec3(v.x / n, v.y / n, v.z / n) }
+
+/// Whether a quad is split along its first and third corners: along the shorter diagonal.
+@inline(always)
+priv fn is_first_shorter(p: [ig.math.Vec3; 4]) -> bool { p[2].sub(p[0]).length() <= p[3].sub(p[1]).length() }
+
+/// The two triangles of a quad.
+@inline(always)
+priv fn halves(v: [u32; 4], is_first: bool) -> [[u32; 3]; 2] {
+    if is_first { [[v[0], v[1], v[2]], [v[0], v[2], v[3]]] } else { [[v[0], v[1], v[3]], [v[1], v[2], v[3]]] }
+}
+
+/// The drawn look of a world's matter.
+priv struct Paint {
+    base: view Base
+    look: Option<view ig.terrain.GroundLook>
+    /// A voxel's edge as drawn, metres.
+    s: f32
+    /// Each material's colour and weights (grey for one there is not).
+    materials: [(ig.math.Vec3, ig.math.Vec3); 16]
+    /// Materials drawn as nothing, by bit.
+    unseen: u32
+    /// The occlusion rays: the way each goes and how much sky light comes from there.
+    ways: [(ig.math.Vec3, f32); 17]
+    /// The weights' sum.
+    total: f32
+    /// Where each step of each ray is from its start.
+    steps: [[ig.math.Vec3; 6]; 17]
+}
+
+/// The look of `base`'s matter drawn in voxels of `s` metres, the land's own blended in with `look`.
+priv fn paint_of(base: Base, look: Option<view ig.terrain.GroundLook>, s: f32) -> Paint from { base, look } {
+    let p = Paint {
+        base, look, s, materials: [(ig.math.Vec3.splat(0.3), ig.math.Vec3.ZERO); 16], unseen: 0,
+        ways: [(ig.math.Vec3.UP, 2.0); 17], total: 0.0, steps: [[ig.math.Vec3.ZERO; 6]; 17],
+    }
+    for i in 0..base.config.materials.len() {
+        let m: view Material = base.config.materials[i]
+        p.materials[i] = (m.color, m.look.weights(m.wear))
+        if m.unseen { p.unseen |= 1u32 << i.to_u32() }
+    }
+    // (elevation's sine, weight): low rays see walls, high rays the sky over a pit.
+    let elevations: [(f32, f32); 2] = [(0.5, 1.0), (0.87, 1.4)]
+    for ring in 0..2 {
+        let (rise, weight) = elevations[ring]
+        let out = (1.0 - rise * rise).sqrt()
+        for r in 0..AROUND {
+            let (sin, cos) = ig.math.sin_cos((r.to_f32() + 0.5) / 8.0 * std.f32.TAU)
+            p.ways[1 + ring * AROUND + r] = (ig.math.vec3(cos * out, rise, sin * out), weight)
+        }
+    }
+    for i in 0..RAYS {
+        let (way, weight) = p.ways[i]
+        p.total += weight
+        for n in 0..RAY { p.steps[i][n] = way.scale((n + 1).to_f32() * RAY_STEP * s) }
+    }
+    p
+}
+
+/// A voxel as drawn: unseen matter (what something else draws, a colossus's carved body under its model) is empty.
+@inline(always)
+priv fn as_drawn(p: Paint, v: u8) -> u8 { if p.unseen >> material(v).to_u32() & 1 != 0 { 0 } else { v } }
+
+/// How much of the sky a point sees past the matter around it, 0..1: rays straight up and around it at two elevations,
+/// each counting for how far it gets before it meets matter (so the shade fades in smoothly towards a wall), weighted
+/// by how much sky light comes from there. `solid` reads the matter by voxel; nothing is solid over voxel height `top`.
+@inline
+priv fn Paint.openness(p: Paint, at: ig.math.Vec3, n: ig.math.Vec3, top: i32, solid: (i32, i32, i32) -> bool) -> f32 {
+    let s = p.s
+    let start = ig.math.vec3(at.x + n.x * s * 0.6, at.y + n.y * s * 0.6, at.z + n.z * s * 0.6)
+    let open: f32 = 0.0
+    for i in 0..RAYS {
+        let (way, weight) = p.ways[i]
+        // Rays into the surface see nothing.
+        if way.dot(n) <= -0.2 { continue }
+        let reach: f32 = 1.0
+        for step in 0..RAY {
+            let q = start.add(p.steps[i][step])
+            let y = floor(q.y / s)
+            // Over everything solid: so is the rest of the ray, rising.
+            if y > top { break }
+            if solid(floor(q.x / s), y, floor(q.z / s)) {
+                reach = step.to_f32() / 6.0
+                break
+            }
+        }
+        open += weight * reach
+    }
+    0.25 + 0.75 * open / p.total
+}
+
+/// The colour and weights of a cell's voxels mixed by how full they are (so where two materials meet, at a wall's foot,
+/// the colour changes evenly instead of voxel by voxel).
+priv fn paint_mixed(p: Paint, corners: [u8; 8]) -> (ig.math.Vec3, ig.math.Vec3) {
+    let (color, params, weight) = (ig.math.Vec3.ZERO, ig.math.Vec3.ZERO, 0.0f32)
+    for v in corners {
+        let w = fill(v).to_f32()
+        let (c, m) = p.materials[material(v).to_u64()]
+        color = color.add_scaled(c, w)
+        params = params.add_scaled(m, w)
+        weight += w
+    }
+    let weight = weight.max(1.0)
+    (over(color, weight), over(params, weight))
+}
+
+/// The surface's vertex at `at`, facing `normal`: of a cell with these voxels at its corners, `open` of whose four
+/// voxel columns have nothing just above it.
+@inline
+priv fn paint_vertex(
+    p: Paint, at: ig.math.Vec3, normal: ig.math.Vec3, corners: [u8; 8], open: f32, top: i32, solid: (i32, i32, i32) -> bool,
+) -> ig.terrain.Vertex {
+    let (color, params) = paint_mixed(p, corners)
+    let occlusion = p.openness(at, normal, top) { x, y, z => solid(x, y, z) }
+    let land = p.base.ground.height_at(at.x, at.z)
+    let dug = ig.math.smoothstep(DUG_FROM, DUG_TO, land - at.y)
+    let v = ig.terrain.Vertex {
+        position: at, normal, color: color.scale(1.0 - (1.0 - DUG_SHADE) * dug), occlusion, params,
+    }
+    if p.look is .Some(look) {
+        let near = 1.0 - ig.math.smoothstep(0.15, 0.3, (at.y - land).abs())
+        // Open ground, not facing down.
+        let k = near * open * ig.math.smoothstep(-0.2, 0.4, normal.y)
+        if k > 0.0 {
+            let g = look.at(at.x, at.z)
+            v.color = v.color.lerp(g.color, k)
+            v.params = v.params.lerp(ig.terrain.ground_params(g.materials), k)
+            v.normal = normal.lerp(g.normal, k).normalize_or(ig.math.Vec3.UP)
+            v.occlusion *= 1.0 - k + k * g.occlusion
+        }
+    }
+    v
+}

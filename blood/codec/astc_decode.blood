@@ -1,0 +1,182 @@
+/// Reading ASTC blocks of 4 by 4 texels, without the format's high dynamic range, back to texels.
+namespace ig.codec
+
+/// How colours between two others are rounded: `Color` for images in sRGB, `Linear` for the rest.
+@derive(Copy, Eq)
+pub enum AstcSpace { Color, Linear }
+
+/// The RGBA8 texels of an image's 4 by 4 ASTC blocks, as a GPU rounds them to 8 bits. Blocks that
+/// say nothing, or colours beyond white, come out magenta.
+pub fn astc_decode(blocks: [u8], width: u32, height: u32, space: AstcSpace) -> Vec<u8> needs { std.tasks.Tasks }
+    requires width % 4 == 0 && height % 4 == 0 && blocks.len() == width.to_u64() * height.to_u64()
+{
+    decoded_rows(blocks, width, if space is .Color { .AstcColor } else { .AstcLinear })
+}
+
+priv const MAGENTA: u32 = 0xffff_00ff
+
+/// One block's texels, red in the lowest byte.
+priv fn astc_block(block: [u8], color: bool) -> [u32; 16] {
+    let bits = block_bits(block)
+    let code = read_bits(mut bits, 11)
+    if code & 0x1ff == 0x1fc { return [even_color(bits.low, bits.high); 16] }
+    let .Some(grid) = astc_grid(code) else { return [MAGENTA; 16] }
+    let many = (read_bits(mut bits, 2) + 1).to_u64()
+    if grid.planes == 2 && many == 4 { return [MAGENTA; 16] }
+    let count = grid.across * grid.down * grid.planes
+    // Weights are written from the block's end, backwards; what does not fit below follows them.
+    let end = 128 - packed_size(count, grid.range)
+    let kinds: [u32; 4] = [0; 4]
+    let parts: u32 = 0
+    if many == 1 {
+        kinds[0] = read_bits(mut bits, 4)
+    } else {
+        parts = astc_parts(read_bits(mut bits, 10), many.to_u32())
+        let base = read_bits(mut bits, 2)
+        let rest = read_bits(mut bits, 4)
+        if base == 0 {
+            kinds = [rest; 4]
+        } else {
+            let size = 3 * many.to_u32() - 4
+            end -= size
+            let more = BlockBits { low: bits.low, high: bits.high, at: end.to_u64() }
+            rest = rest | read_bits(mut more, size) << 4
+            for i in 0..many {
+                let k = i.to_u32()
+                kinds[i] = (base - 1 + (rest >> k & 1)) << 2 | rest >> (many.to_u32() + 2 * k) & 3
+            }
+        }
+    }
+    let apart: u64 = 4
+    if grid.planes == 2 {
+        end -= 2
+        let more = BlockBits { low: bits.low, high: bits.high, at: end.to_u64() }
+        apart = read_bits(mut more, 2).to_u64()
+    }
+    let numbers: u32 = 0
+    for i in 0..many { numbers += (kinds[i] >> 2) * 2 + 2 }
+    if numbers > 18 || end < bits.at.to_u32() { return [MAGENTA; 16] }
+    let .Some(range) = color_range(numbers, end - bits.at.to_u32()) else { return [MAGENTA; 16] }
+    let codes = read_packed(mut bits, numbers.to_u64(), range)
+    let ends: [[[u32; 4]; 2]; 4] = [[[0; 4]; 2]; 4]
+    let at: u64 = 0
+    for i in 0..many {
+        let v: [i32; 8] = [0; 8]
+        let size = ((kinds[i] >> 2) * 2 + 2).to_u64()
+        for k in 0..size { v[k] = COLOR_VALUES[range][codes[at + k].to_u64()].to_i32() }
+        at += size
+        ends[i] = color_ends(kinds[i], v)
+    }
+    let turned = BlockBits { low: bits.high.reverse_bits(), high: bits.low.reverse_bits() }
+    let packed = read_packed(mut turned, count.to_u64(), grid.range)
+    let weights: [[u32; 16]; 2] = [[0; 16]; 2]
+    let planes = grid.planes.to_u64()
+    for i in 0..count.to_u64() {
+        weights[i % planes][i / planes] = WEIGHT_VALUES[grid.range][packed[i].to_u64()].to_u32()
+    }
+    if grid.across < 4 || grid.down < 4 {
+        for p in 0..planes { weights[p] = spread_weights(weights[p], grid.across, grid.down) }
+    }
+    let out: [u32; 16] = [0; 16]
+    for i in 0u64..16 {
+        let e = ends[(parts >> (2 * i.to_u32()) & 3).to_u64()]
+        for k in 0u64..4 {
+            let weight = if k == apart { weights[1][i] } else { weights[0][i] }
+            let from = if color { e[0][k] << 8 | 128 } else { e[0][k] * 257 }
+            let to = if color { e[1][k] << 8 | 128 } else { e[1][k] * 257 }
+            out[i] = out[i] | (from * (64 - weight) + to * weight + 32) >> 14 << (8 * k.to_u32())
+        }
+    }
+    out
+}
+
+/// The color of a block that is all one. Such blocks may say how far around them that is so.
+priv fn even_color(low: u64, high: u64) -> u32 {
+    let area = low >> 12
+    let none = area == (1 << 52) - 1
+    let backwards = area & 8191 >= area >> 13 & 8191 || area >> 26 & 8191 >= area >> 39
+    if low >> 9 & 7 != 6 || backwards && !none { return MAGENTA }
+    (high >> 8 & 255 | (high >> 24 & 255) << 8 | (high >> 40 & 255) << 16 | high >> 56 << 24).to_u32()
+}
+
+/// A weight for each texel between those of a smaller grid.
+priv fn spread_weights(grid: [u32; 16], across: u32, down: u32) -> [u32; 16] {
+    let out: [u32; 16] = [0; 16]
+    for i in 0u32..16 {
+        let x = (342 * (i % 4) * (across - 1) + 32) >> 6
+        let y = (342 * (i / 4) * (down - 1) + 32) >> 6
+        let right = x & 15
+        let below = y & 15
+        let both = (right * below + 8) >> 4
+        let at = ((y >> 4) * across + (x >> 4)).to_u64()
+        let sum = grid[at] * (16 + both - right - below) + 8
+        // What has no share may lie outside the grid.
+        if right > 0 { sum += grid[at + 1] * (right - both) }
+        if below > 0 { sum += grid[at + across.to_u64()] * (below - both) }
+        if both > 0 { sum += grid[at + across.to_u64() + 1] * both }
+        out[i.to_u64()] = sum >> 4
+    }
+    out
+}
+
+/// The two colours that the numbers `v` name in one of the sixteen ways to say them.
+priv fn color_ends(kind: u32, v: [i32; 8]) -> [[u32; 4]; 2] {
+    match kind {
+        0 => [gray(v[0], 255), gray(v[1], 255)]
+        1 => {
+            let low = v[0] >> 2 | v[1] & 192
+            [gray(low, 255), gray(low + (v[1] & 63), 255)]
+        }
+        4 => [gray(v[0], v[2]), gray(v[1], v[3])]
+        5 => {
+            let (low, more) = signed_step(v[0], v[1])
+            let (alpha, step) = signed_step(v[2], v[3])
+            [gray(low, alpha), gray(low + more, alpha + step)]
+        }
+        6 => [held(v[0] * v[3] >> 8, v[1] * v[3] >> 8, v[2] * v[3] >> 8, 255), held(v[0], v[1], v[2], 255)]
+        8 => ordered_ends([v[0], v[2], v[4], 255], [v[1], v[3], v[5], 255], v[0] + v[2] + v[4] > v[1] + v[3] + v[5])
+        9 => stepped_ends(v, 3)
+        10 => [held(v[0] * v[3] >> 8, v[1] * v[3] >> 8, v[2] * v[3] >> 8, v[4]), held(v[0], v[1], v[2], v[5])]
+        12 => ordered_ends([v[0], v[2], v[4], v[6]], [v[1], v[3], v[5], v[7]], v[0] + v[2] + v[4] > v[1] + v[3] + v[5])
+        13 => stepped_ends(v, 4)
+        _ => [[255, 0, 255, 255]; 2]
+    }
+}
+
+priv fn byte(x: i32) -> u32 { std.num.clamp(x, 0, 255).to_u32() }
+
+priv fn held(r: i32, g: i32, b: i32, a: i32) -> [u32; 4] {
+    [byte(r), byte(g), byte(b), byte(a)]
+}
+
+priv fn gray(x: i32, alpha: i32) -> [u32; 4] { held(x, x, x, alpha) }
+
+/// A number and a signed step from it, which lends it its highest bit.
+priv fn signed_step(base: i32, step: i32) -> (i32, i32) {
+    let more = step >> 1 & 63
+    (base >> 1 | step & 128, if more >= 32 { more - 64 } else { more })
+}
+
+/// Two colours as they are, or, where they come in the wrong order, the other way round with red and
+/// green drawn towards blue.
+priv fn ordered_ends(a: [i32; 4], b: [i32; 4], turned: bool) -> [[u32; 4]; 2] {
+    if !turned { return [held(a[0], a[1], a[2], a[3]), held(b[0], b[1], b[2], b[3])] }
+    [
+        held((b[0] + b[2]) >> 1, (b[1] + b[2]) >> 1, b[2], b[3]),
+        held((a[0] + a[2]) >> 1, (a[1] + a[2]) >> 1, a[2], a[3]),
+    ]
+}
+
+/// A color and one a step from it, in its first `channels` channels, in the wrong order where the step leads down.
+priv fn stepped_ends(v: [i32; 8], channels: u64) -> [[u32; 4]; 2] {
+    let a: [i32; 4] = [255; 4]
+    let b: [i32; 4] = [255; 4]
+    let sum: i32 = 0
+    for k in 0..channels {
+        let (base, step) = signed_step(v[k * 2], v[k * 2 + 1])
+        a[k] = base
+        b[k] = base + step
+        if k < 3 { sum += step }
+    }
+    ordered_ends(a, b, sum < 0)
+}

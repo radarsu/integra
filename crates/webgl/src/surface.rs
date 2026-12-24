@@ -87,6 +87,9 @@ struct Swapchain {
     size: (u32, u32),
     /// The sRGB present program, for an sRGB surface.
     program: Option<glow::Program>,
+    /// The page behind the canvas never shows through (`CompositeAlphaMode::Opaque`): the first
+    /// surface's.
+    opaque: bool,
 }
 
 /// The texture handed out for a frame, and what presenting it needs.
@@ -236,8 +239,12 @@ impl wgpu::custom::SurfaceInterface for Surface {
                 gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
             }
         });
-        *self.swapchain.lock() =
-            Some(Arc::new(Swapchain { texture: Arc::new(texture), size: (config.width, config.height), program }));
+        *self.swapchain.lock() = Some(Arc::new(Swapchain {
+            texture: Arc::new(texture),
+            size: (config.width, config.height),
+            program,
+            opaque: self.inset.is_none(),
+        }));
     }
 
     fn get_current_texture(
@@ -322,6 +329,12 @@ fn draw(swapchain: &Swapchain, shared: &Shared) {
                 // SAFETY: both framebuffers are bound; the blit flips Y back.
                 unsafe { gl.blit_framebuffer(0, h, w, 0, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST) };
             }
+        }
+        if swapchain.opaque {
+            // The drawing buffer's alpha is what the browser lays the canvas over the page with.
+            rt.state.color_mask(gl, [false, false, false, true]);
+            // SAFETY: the default framebuffer is bound for drawing, the scissor test off.
+            unsafe { gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]) };
         }
     });
 }

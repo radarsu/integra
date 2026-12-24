@@ -1,0 +1,473 @@
+/// `integra trace`: how values change over a span of time, in a recording or a client's flight log, so that following
+/// one entity tick by tick never needs a throwaway probe.
+///
+/// A trace is a set of series (one per entity or actor, component and field) sampled on one axis: the recording's
+/// ticks, or the flight log's frames. Agents read the output in a context window, so the default is small: per series a
+/// summary (first and last value, how often it changed, ranges and the biggest step for numbers and vectors) and at
+/// most `--limit` points. `--changes` lists only where values changed, `--jump DIST` only the steps longer than DIST
+/// (teleports, snaps, corrections), and `--out` writes every sample to a file for anything else.
+///
+/// A recording is stepped from the nearest snapshot as `ig.host.Run.state_at` does, and only the selected components
+/// are written as JSON (as `inspect` has them), read again only on ticks where that text is another than the last:
+/// minutes of a session trace in seconds.
+namespace ig.cli
+
+/// How values change over time in a recording (by tick) or a client flight log (by frame).
+///
+/// Per entity or actor, component and field, a summary and thinned points; or only the changes (--changes), only the
+/// jumps (--jump DIST), or every sample into a file (--out).
+@derive(cli.Command)
+pub struct TraceArgs {
+    /// A recording directory (as `replay` and `inspect` take) or a client flight log (`*.flight.jsonl`).
+    @cli.Command(positional: true)
+    source: str
+    /// First tick (recordings) or frame (flight logs) to trace; default: the start.
+    from: Option<u64>
+    /// Last tick or frame to trace; default: the end.
+    to: Option<u64>
+    /// Flight logs: first frame at or after this many milliseconds since the client started.
+    from_ms: Option<f64>
+    /// Flight logs: last frame at or before this many milliseconds.
+    to_ms: Option<f64>
+    /// Recordings: an entity to follow (repeatable).
+    @cli.Command(long: "entity", value_name: "ENTITY")
+    entities: Vec<u64>
+    /// Recordings: an actor to follow (repeatable), as whichever entity it controls at each tick.
+    @cli.Command(long: "actor", value_name: "ACTOR")
+    actors: Vec<u32>
+    /// Recordings: a component to read (repeatable), e.g. game.Body; of every entity unless --entity or --actor.
+    @cli.Command(long: "component", value_name: "COMPONENT")
+    components: Vec<str>
+    /// A path into each component (`pos.y`) or frame (`own.drawn`, `others[entity=9].drawn`), repeatable.
+    @cli.Command(long: "field", value_name: "FIELD")
+    fields: Vec<str>
+    /// Sample every N ticks or frames.
+    every: u64 = 1
+    /// At most this many points (or changes, or jumps) per series on stdout.
+    limit: u64 = 60
+    /// Instead of points: the runs of equal value (value, from, to).
+    changes: bool
+    /// Instead of points: only steps between consecutive samples longer than DIST.
+    ///
+    /// Of vectors the Euclidean distance, of numbers the absolute difference. Series without one are left out.
+    @cli.Command(value_name: "DIST")
+    jump: Option<f64>
+    /// Write every sample of every series to FILE (`.jsonl` or `.csv`); stdout keeps the summary.
+    out: Option<str>
+    /// Decimal places of numbers shown on stdout (--out keeps them whole).
+    digits: u32 = 3
+    /// At most this many series on stdout.
+    max_series: u64 = 24
+}
+
+pub fn trace<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Stdio, std.sys.Fs } { p.offer<TraceArgs>("trace") { a => try d.trace_values(a) } }
+
+/// One series: who, what and where, as shown and as a one-line label.
+priv struct Traced { about: Vec<(str, std.json.Value)>, label: str, series: Series }
+
+priv struct Trace { source: std.json.Value, axis: Axis, series: Vec<Traced> }
+
+priv fn Driven.trace_values<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: TraceArgs
+) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Failed } {
+    if a.every == 0 { fail Failed { why: "--every must be at least 1" } }
+    let fields: Vec<FieldPath> = []
+    for text in a.fields { fields.push(FieldPath.parse(text)?) }
+    let trace = if is_file(a.source) {
+        flight(a, fields)?
+    } else if is_stored(a.source) {
+        let dir = a.source.clone()
+        fail Failed {
+            why: "$dir is a stored world: one moment, nothing to trace over time. `integra inspect $dir` shows it; `integra sim --from $dir --record <run>` makes a recording to trace"
+        }
+    } else {
+        d.trace_recording(a, fields)?
+    }
+    if a.out is .Some(out) { trace.write_out(out)? }
+    let text = ""
+    put_compact(ig.kernel.json_canonical(trace.report(a)), 0, mut text)
+    print_out("$text\n")
+    .Null
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match stat { .Some(stat) => stat.kind == .File, .None => false }
+}
+
+/// Who a recording's series follows: actors before entities.
+@derive(Copy, Eq, Ord, Hash)
+priv enum Target {
+    Actor { raw: u32 }
+    Entity { raw: u64 }
+}
+
+/// A component of someone's, followed: a series for each field asked for (one of the whole, where none was).
+priv struct Followed {
+    who: Target
+    /// Its place among those traced.
+    component: u64
+    /// The last sample it was asked at, and what it was then, as a snapshot holds it (none: it had none).
+    asked: u64
+    held: Option<Vec<u8>>
+    fields: Vec<Series>
+}
+
+/// A recording's series as they grow.
+priv struct Following {
+    /// By number in the game's schema, and by name.
+    components: Vec<(u64, str)>
+    /// What the values of each told of themselves ([[ig.kernel.World.json_at]]).
+    learnt: Vec<Vec<u64>>
+    fields: Vec<FieldPath>
+    series: Vec<Followed>
+    index: Map<(Target, u64), u64>
+}
+
+/// What everything followed of `who` is in `w` at sample `i`, as entity `id` (none: it has none then). What it never
+/// had is no series, unless it `must` be one.
+priv fn Following.ask<S: ig.kernel.Columns + std.Storable>(
+    mut f: Following, w: ig.kernel.World<S>, i: u64, who: Target, id: Option<ig.kernel.EntityId>, must: bool
+) {
+    for c in 0..f.components.len() {
+        let row: Vec<u8> = []
+        let has = id is .Some(id) && w.put_value(id, f.components[c].0, mut row)
+        let held: Option<Vec<u8>> = if has { .Some(row) } else { .None }
+        let known = f.index.lookup((who, c))
+        let at = known ?? f.series.len()
+        if known is .None {
+            if !has && !must { continue }
+            let fields: Vec<Series> = []
+            for _ in 0..std.num.max(f.fields.len(), 1) { fields.push(Series {}) }
+            f.series.push(Followed { who, component: c, asked: i, held: .None, fields })
+            f.index.insert((who, c), at)
+        }
+        f.series[at].asked = i
+        if known is .Some(_) && f.series[at].held == held { continue }
+        let said: Option<str> = match id {
+            .Some(id) => w.json_at(id, f.components[c].0, mut f.learnt[c]),
+            .None => .None,
+        }
+        let whole: Option<std.json.Value> = if said is .Some(text) { try std.json.Value.parse(text) } else { .None }
+        if f.fields.is_empty() {
+            f.series[at].fields[0].say(i, whole)
+        } else {
+            for k in 0..f.fields.len() {
+                let value: Option<std.json.Value> = if whole is .Some(v) { f.fields[k].get(v) } else { .None }
+                f.series[at].fields[k].say(i, value)
+            }
+        }
+        f.series[at].held = held
+    }
+}
+
+/// Everything not asked about at sample `i` was not there.
+priv fn Following.absent(mut f: Following, i: u64) {
+    for at in 0..f.series.len() {
+        if f.series[at].asked == i { continue }
+        for k in 0..f.series[at].fields.len() { f.series[at].fields[k].say(i, .None) }
+        f.series[at].held = .None
+    }
+}
+
+priv fn Driven.trace_recording<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: TraceArgs, fields: Vec<FieldPath>
+) -> Trace needs { std.sys.Fs } fails { Failed } {
+    if a.from_ms is .Some(_) || a.to_ms is .Some(_) {
+        fail Failed { why: "--from-ms/--to-ms are for flight logs; a recording takes --from/--to in ticks" }
+    }
+    let run = d.run(a.source)?
+    let (start, end) = (run.start_tick(), run.end_tick())
+    let (from, to) = (a.from ?? start, a.to ?? end)
+    if from < start || to > end || from > to {
+        fail Failed { why: "--from $from --to $to: this run holds ticks $start..=$end" }
+    }
+    let components: Vec<(u64, str)> = []
+    for name in a.components {
+        let .Some(i) = ig.kernel.column_named<S>(d.game.layout, name) else {
+            fail Failed { why: "no component `$name` in ${d.game.name} (see `integra schema`)" }
+        }
+        components.push((i, name.clone()))
+    }
+    let named: Vec<Target> = []
+    for raw in a.actors { named.push(.Actor { raw }) }
+    for raw in a.entities { named.push(.Entity { raw }) }
+    if named.is_empty() && components.is_empty() {
+        fail Failed {
+            why: "say what to trace: --entity or --actor, and/or --component (then every entity that has it)"
+        }
+    }
+    let all = components.is_empty()
+    if all {
+        for i in 0..ig.kernel.column_count<S>(d.game.layout) {
+            components.push((i, ig.kernel.column_info<S>(d.game.layout, i).name))
+        }
+    }
+
+    let learnt: Vec<Vec<u64>> = [[] for _ in components]
+    let f = Following { components, learnt, fields: fields.clone(), series: [], index: Map.new() }
+    // The entities each actor was.
+    let bodies: Map<u32, Vec<u64>> = Map.new()
+    let samples: Vec<Sample> = []
+    let w = d.state_at(run, from)?
+    loop {
+        let tick = w.tick
+        if (tick - from) % a.every == 0 || tick == to {
+            let i = samples.len()
+            samples.push(Sample { at: tick })
+            if named.is_empty() { for id in w.living() { f.ask(w, i, .Entity { raw: id.raw }, .Some(id), false) } }
+            for who in named {
+                let id: Option<ig.kernel.EntityId> = match who {
+                    .Entity { raw } => {
+                        let id = ig.kernel.EntityId { raw }
+                        if w.lives(id) { .Some(id) } else { .None }
+                    },
+                    .Actor { raw } => match d.game.play.avatar {
+                        .Some(of) => of(w, ig.kernel.ActorId { raw }),
+                        .None => .None,
+                    },
+                }
+                if who is .Actor { raw } && id is .Some(id) {
+                    let were = bodies.remove(raw) ?? []
+                    if !were.contains(id.raw) { were.push(id.raw) }
+                    were.sort()
+                    bodies.insert(raw, were)
+                }
+                f.ask(w, i, who, id, !all)
+            }
+            f.absent(i)
+        }
+        if tick >= to { break }
+        let _ = d.game.step(mut w, run.input(tick))
+    }
+
+    f.series.sort_by { x, y => x.who.cmp(y.who).then(x.component.cmp(y.component)) }
+    let series: Vec<Traced> = []
+    for at in 0..f.series.len() {
+        let (target, component_at) = (f.series[at].who, f.series[at].component)
+        let about: Vec<(str, std.json.Value)> = []
+        let who = match target {
+            .Entity { raw: 0 } => {
+                about.push(("entity", ig.kernel.json_str("world")))
+                "world"
+            },
+            .Entity { raw } => {
+                about.push(("entity", std.json.Value.from_u64(raw)))
+                "entity $raw"
+            },
+            .Actor { raw } => {
+                let were = [std.json.Value.from_u64(id) for id in bodies.remove(raw) ?? []]
+                about.push(("actor", std.json.Value.from_u64(raw.to_u64())))
+                about.push(("entities", ig.kernel.json_list(were)))
+                "actor $raw"
+            },
+        }
+        let component = f.components[component_at].1.clone()
+        about.push(("component", ig.kernel.json_str(component)))
+        for k in 0..f.series[at].fields.len() {
+            let (told, label) = (about.clone(), "$who $component")
+            if k < f.fields.len() {
+                told.push(("field", ig.kernel.json_str(f.fields[k].text)))
+                label = "$label.${f.fields[k].text}"
+            }
+            series.push(Traced { about: told, label, series: std.mem.take(mut f.series[at].fields[k]) })
+        }
+    }
+    let source = ig.kernel.json_object([
+        ("run", ig.kernel.json_str(a.source)), ("game", ig.kernel.json_str(run.manifest.game)),
+        ("commit", json_text_or_null(run.manifest.commit)),
+        ("ticks", ig.kernel.json_list([std.json.Value.from_u64(start), std.json.Value.from_u64(end)])),
+        ("tick_hz", std.json.Value.from_u64(run.manifest.tick_hz.to_u64()))
+    ])
+    Trace { source, axis: Axis { unit: "tick", samples }, series }
+}
+
+/// A client's flight log: a header line (`"flight": 1`), then one JSON object a frame with at least `frame`, `t_ms` and
+/// `tick`; everything else is read through `--field`.
+priv fn flight(a: TraceArgs, fields: Vec<FieldPath>) -> Trace needs { std.sys.Fs } fails { Failed } {
+    if a.entities.len() + a.actors.len() + a.components.len() > 0 {
+        fail Failed {
+            why: "a flight log has no components: select with --field into each frame, e.g. --field own.drawn or --field 'others[entity=9].drawn'"
+        }
+    }
+    let name = a.source.clone()
+    let text = std.sys.Fs.read_text(name) catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "$name: $kind" },
+        _ => fail Failed { why: "$name: not text" },
+    }
+    if text.is_empty() { fail Failed { why: "$name is empty" } }
+    let (header, samples): (std.json.Value, Vec<Sample>) = (.Null, [])
+    let series = [Traced {
+        about: [("field", ig.kernel.json_str(f.text))], label: f.text.clone(), series: Series {}
+    } for f in fields]
+    let (taken, at, n): (u64, u64, u64) = (0, 0, 0)
+    while at < text.len() {
+        let end = std.text.find(text[at..], "\n") ?? text.len() - at
+        let line = text[at..at + end].trim().clone()
+        at += end + 1
+        n += 1
+        if line.is_empty() && n > 1 { continue }
+        let frame = ig.kernel.parse_json(line) catch { why => fail Failed { why: "$name: line $n: ${why.format()}" } }
+        if n == 1 {
+            header = frame
+            if !has(header, "flight") {
+                fail Failed {
+                    why: "$name is not a flight log (its first line has no \"flight\"), nor a recording directory"
+                }
+            }
+            continue
+        }
+        let .Some(number) = field(frame, "frame").as_u64() else { fail Failed { why: "$name: line $n: no frame" } }
+        if fields.is_empty() {
+            let keys = match frame { .Object { keys, .. } => [keys.get(i).clone() for i in 0..keys.len()], _ => [] }
+            fail Failed { why: nothing_picked(name, keys) }
+        }
+        let t_ms = field(frame, "t_ms").as_f64()
+        if number < (a.from ?? 0) || number > (a.to ?? number) { continue }
+        if a.from_ms is .Some(from) && !(t_ms is .Some(t) && t >= from) { continue }
+        if a.to_ms is .Some(to) && !(t_ms is .Some(t) && t <= to) { continue }
+        taken += 1
+        if (taken - 1) % a.every != 0 { continue }
+        for k in 0..fields.len() { series[k].series.say(samples.len(), fields[k].get(frame)) }
+        samples.push(Sample { at: number, t_ms, tick: field(frame, "tick").as_u64() })
+    }
+    if fields.is_empty() { fail Failed { why: nothing_picked(name, []) } }
+    let source = ig.kernel.json_object([("flight", ig.kernel.json_str(name)), ("header", header)])
+    Trace { source, axis: Axis { unit: "frame", samples }, series }
+}
+
+priv fn nothing_picked(name: str, keys: Vec<str>) -> str {
+    "say what to trace with --field (a path into each frame); frames of $name have: ${std.text.join(keys, ", ")}"
+}
+
+/// What is printed: the source, the span and each series in the shape asked for.
+priv fn Trace.report(trace: Trace, a: TraceArgs) -> std.json.Value {
+    let scale: f64 = 1.0
+    for _ in 0..std.num.min(a.digits, 12) { scale *= 10.0 }
+    let (axis, shown) = (trace.axis.clone(), Shown { scale })
+    let listed: Vec<std.json.Value> = []
+    let jumps_total: u64 = 0
+    for traced in trace.series {
+        let entry = traced.about.clone()
+        entry.push(("summary", traced.series.summary(axis, shown)))
+        if a.jump is .Some(threshold) {
+            let jumps = traced.series.jumps(axis, threshold, shown)
+            if jumps.is_empty() { continue }
+            jumps_total += jumps.len()
+            put_capped(mut entry, "jumps", jumps, a.limit)
+        }
+        if a.changes { put_capped(mut entry, "changes", traced.series.changes(axis, shown), a.limit) }
+        if a.jump is .None && !a.changes {
+            entry.push(("points", ig.kernel.json_list(traced.series.points(axis, a.limit, shown))))
+        }
+        listed.push(ig.kernel.json_object(entry))
+    }
+    let n = axis.samples.len()
+    let out: Vec<(str, std.json.Value)> = [
+        ("ok", json_bool(true)), ("source", trace.source.clone()), ("unit", ig.kernel.json_str(axis.unit)),
+        ("from", axis.end(0)), ("to", axis.end(n.saturating_sub(1))), ("samples", std.json.Value.from_u64(n)),
+        ("series_traced", std.json.Value.from_u64(trace.series.len()))
+    ]
+    if a.every > 1 { out.push(("every", std.json.Value.from_u64(a.every))) }
+    if a.jump is .Some(threshold) {
+        out.push(("jump", std.json.Value.from_f64(threshold)))
+        out.push(("jumps", std.json.Value.from_u64(jumps_total)))
+    }
+    if listed.len() > a.max_series {
+        let more = listed.len() - a.max_series
+        let narrow = "narrow with --entity/--actor/--field, raise --max-series, or use --out"
+        out.push(("more_series", ig.kernel.json_str("$more more series not shown: $narrow")))
+        listed.truncate(a.max_series)
+    }
+    out.push(("series", ig.kernel.json_list(listed)))
+    if a.out is .Some(path) { out.push(("out", ig.kernel.json_str(path))) }
+    ig.kernel.json_object(out)
+}
+
+/// Where sample `i` is, null where there is none.
+priv fn Axis.end(axis: Axis, i: u64) -> std.json.Value {
+    if i < axis.samples.len() { std.json.Value.from_u64(axis.samples[i].at) } else { std.json.Value.Null }
+}
+
+/// The first `limit` of `list` under `key`, and how many more there are.
+priv fn put_capped(mut entry: Vec<(str, std.json.Value)>, key: str, list: Vec<std.json.Value>, limit: u64) {
+    let kept = std.num.min(list.len(), limit)
+    entry.push((key.clone(), ig.kernel.json_list(list.view_of()[..kept].to_vec())))
+    if list.len() > kept { entry.push(("more_$key", std.json.Value.from_u64(list.len() - kept))) }
+}
+
+/// How much is gathered before it is written.
+priv const OUT_BUFFER: u64 = 1 << 20
+
+/// Every present sample of every series, unrounded: a line each of JSON (`{"series","<unit>","value"}`) or of CSV
+/// (`series,<unit>,value,x,y,z`, the last three of vectors and numbers).
+priv fn Trace.write_out(trace: Trace, path: str) needs { std.sys.Fs } fails { Failed } {
+    let csv = path.ends_with(".csv")
+    if !csv && !path.ends_with(".jsonl") { fail Failed { why: "--out $path: write .jsonl or .csv" } }
+    trace.write_samples(path, csv) catch { why => fail Failed { why: "$path: ${why.kind}" } }
+}
+
+priv fn Trace.write_samples(trace: Trace, path: str, csv: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let unit = trace.axis.unit.clone()
+    let text = if csv { "series,$unit,value,x,y,z\n" } else { "" }
+    for traced in trace.series {
+        let label = if csv { quoted(traced.label) } else { std.json.encode(traced.label) }
+        for span in traced.series.spans(trace.axis.samples.len()) {
+            let .Some(value) = traced.series.runs[span.run].value else { continue }
+            let text_of = ig.kernel.json_text(value)
+            let rest = ""
+            if csv {
+                let xyz = numbers(value) ?? Numbers {}
+                rest = ",${quoted(text_of)}"
+                for k in 0..3 { rest.push(if k < xyz.count { ",${ig.kernel.plain_number(xyz.of[k])}" } else { "," }) }
+            }
+            for i in span.from..span.to + 1 {
+                let at = trace.axis.samples[i].at
+                text.push(if csv {
+                    "$label,$at$rest\n"
+                } else if unit == "frame" {
+                    // The keys in order.
+                    "{\"frame\":$at,\"series\":$label,\"value\":$text_of}\n"
+                } else {
+                    "{\"series\":$label,\"tick\":$at,\"value\":$text_of}\n"
+                })
+                if text.len() >= OUT_BUFFER {
+                    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+                    text.clear()
+                }
+            }
+        }
+    }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+/// A cell of CSV.
+priv fn quoted(text: str) -> str { "\"${text.replace("\"", "\"\"")}\"" }
+
+/// Append `v` as pretty JSON that keeps anything short on one line, so that a list of points reads as a column of
+/// `[tick, value]` rather than a page a point.
+priv fn put_compact(v: std.json.Value, indent: u64, mut out: str) {
+    let flat = v.encode()
+    let nests = v is .List { .. } || v is .Object { .. }
+    if indent + flat.len() <= 110 || !nests {
+        out.push(flat)
+        return
+    }
+    let pad = "\n${" ".repeat(indent + 2)}"
+    let n = v.len()
+    out.push(if v is .List { .. } { "[" } else { "{" })
+    for i in 0..n {
+        out.push(pad)
+        if v is .Object { keys, values } {
+            out.push("${std.json.encode(keys.get(i))}: ")
+            put_compact(values.get(i), indent + 2, mut out)
+        }
+        if v is .List { items } { put_compact(items.get(i), indent + 2, mut out) }
+        if i + 1 < n { out.push(",") }
+    }
+    out.push("\n${" ".repeat(indent)}${if v is .List { .. } { "]" } else { "}" }}")
+}

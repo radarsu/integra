@@ -1,0 +1,276 @@
+/// Drawing each entity on its own clock: the one accessor everything drawn or heard reads.
+///
+/// A client shows two clocks at once: the **predicted present**, where the player's own body is drawn (and what it
+/// drives, and what flies straight: what the prediction has right), and the **timeline**, a buffer in the past, where
+/// everyone else is drawn from real states ([[Timeline]]). Which clock an entity is drawn on is a property of the
+/// entity, decided once here and never at the place that draws it:
+///
+/// - the player's own: its avatar ([[Present]]`.avatar`) and what else it drives (`.inhabited`) are **predicted**,
+///   drawn where their smoothing has them (between local ticks, corrections eased out: [[Smoother]]);
+/// - what the game says is interpolated (`.interpolated`: other players, monsters) is drawn from the **timeline**
+///   while there is one, played back between two real states (teleports snap, steps eased out by [[Steps]]);
+/// - anything else is drawn from the **predicted present**, a frame `alpha` of the way through its tick: where it is,
+///   back along its flight by what of its move is still to come.
+///
+/// While a session only watches (a screening), nothing is predicted: everything with a timeline is drawn from it.
+///
+/// A [[Frame]] answers for one frame: which clock an entity is on ([[Frame.clock]]), the world it is read from
+/// ([[Frame.world]]), where it is drawn ([[Frame.position]]), a value interpolated between its two states
+/// ([[Frame.between]]), and **how long ago something happened as it is drawn**: a tick stamped on an entity (a phase
+/// begun, a cooldown started) is an on-screen age on that entity's clock ([[Frame.age]]), and a signal's on the clock
+/// it is shown on ([[Frame.signal_age]]: the predicted present's for the player's own, the timeline's for the rest),
+/// so a blow or a burst goes off as its figures are drawn reaching it (one about something drawn in the present, a
+/// shot, a prop, on the present's). The last signal of a kind about an entity as of then is [[Frame.last]]. What the
+/// game stamps in its own time ([[Present]]`.time`: one that may stand still while the kernel's ticks go on) is aged
+/// in it, on the clock its entity is drawn on ([[Frame.time_age]]), or as what one did to another is shown
+/// ([[Frame.shown_age]]: at once if it is the player's, [[Frame.behind]] later if not).
+///
+/// Ticks here are the kernel's, fractional: a world at tick `T` is the state after `T` steps, and a frame `alpha` of
+/// the way from the predicted present's last local tick to its newest is drawn at `T - 1 + alpha`, as the timeline
+/// draws `sample.clock()`. A signal emitted by the step from `t` (its key's tick) happens at `t`: it is due, and its
+/// age is 0, as that step is drawn.
+namespace ig.client
+
+/// Where a thing is (the middle of its box), and how fast it moves.
+@derive(Copy, Default, Eq, Show)
+pub struct Motion { at: ig.math.Vec3 = ig.math.Vec3 {}, velocity: ig.math.Vec3 = ig.math.Vec3 {} }
+
+/// What a game's presentation tells a client session of its world. The rules carry none of it.
+///
+/// It is functions, and what lives on between the events of a page may hold none (`std.Storable`: a function belongs to
+/// the program's image). So a session keeps a value of the game's that says them ([[Presents]]) and asks it anew.
+@derive(Copy)
+pub struct Present<S> {
+    /// The fastest anything legitimately moves on screen, in m/s: a drawn move faster than this in one frame (and
+    /// short of a teleport) is an on-screen jump ([[ClientSession.observe]]).
+    fastest: f32
+    /// Where an entity is and how it moves, if it is anywhere.
+    motion: fn(ig.kernel.World<S>, ig.kernel.EntityId) -> Option<Motion>
+    /// Whether an entity that is not the player's own is drawn from the timeline (interpolated between real states)
+    /// rather than in the predicted present.
+    interpolated: fn(ig.kernel.World<S>, ig.kernel.EntityId) -> bool
+    /// The body an actor plays (mostly what the rules say, `ig.kernel.Play.avatar`), drawn in the predicted present
+    /// where its smoothing has it. None: nobody plays any.
+    avatar: Option<fn(ig.kernel.World<S>, ig.kernel.ActorId) -> Option<ig.kernel.EntityId>> = .None
+    /// Other bodies an actor drives with its own commands (a beast it possesses), drawn as its avatar is, each
+    /// smoothed apart.
+    inhabited: Option<fn(ig.kernel.World<S>, ig.kernel.ActorId) -> Vec<ig.kernel.EntityId>> = .None
+    /// What the timeline eases the steps of ([[Steps]]).
+    stepped: Option<fn(ig.kernel.World<S>) -> Vec<Moving>> = .None
+    /// Whether the tick that made a world moved anything (a tick the game's time stood still moves nothing: the
+    /// smoothing does not step). None: every one does.
+    moved: Option<fn(ig.kernel.World<S>) -> bool> = .None
+    /// Where an entity was at a fractional tick, from a record of the ticks between two states that the newer keeps,
+    /// when the states drawn between are more than a tick apart (a coalesced state): interpolating the two alone
+    /// would cut corners.
+    recorded: Option<fn(ig.kernel.World<S>, ig.kernel.EntityId, f64) -> Option<ig.math.Vec3>> = .None
+    /// The game's own time in a world, in ticks: what its rules stamp a moment with and measure from (a phase begun,
+    /// a blow dealt). None: the kernel's tick; a game whose time may stand still while the kernel's ticks go on (time
+    /// held) gives the ticks it moved.
+    time: Option<fn(ig.kernel.World<S>) -> u64> = .None
+}
+
+/// Whoever says how a game's worlds are drawn: a struct of the game's own, empty as a rule.
+pub trait Presents<S> { fn drawn(p: Self) -> Present<S> from {} }
+
+/// The clock an entity is drawn on.
+@derive(Copy, Eq, Show)
+pub enum Clock {
+    /// The predicted present.
+    Predicted
+    /// The timeline's past.
+    Timeline
+}
+
+/// One of the player's own, and where its smoothing draws it.
+@derive(Copy)
+priv struct Owned { id: ig.kernel.EntityId, at: Option<ig.math.Vec3> }
+
+/// One frame of drawing.
+pub struct Frame<S> {
+    /// The predicted present (the world drawn when there is no session; an empty one before any state came).
+    present: view ig.kernel.World<S>
+    /// How far through its tick the predicted present is drawn.
+    alpha: f32
+    /// The timeline's two states around its clock, if there is a timeline.
+    sample: Option<Sample<S>>
+    /// What was shown happening.
+    history: view History
+    /// Whether nothing is predicted (a screening watched).
+    watching: bool
+    priv steps: Option<view Steps>
+    /// The player's own, its avatar first if it plays one.
+    priv own: Vec<Owned>
+    priv has_avatar: bool
+    priv how: Present<S>
+    priv hz: u32
+}
+
+/// A frame of `present` alone, `alpha` of the way through its tick, nobody's own and nothing on a timeline (a
+/// cut-scene's world, a level shown before playing), with what was shown happening in it.
+pub fn Frame.alone<S>(
+    present: ig.kernel.World<S>, alpha: f32, history: History, how: Present<S>, hz: u32
+) -> Frame<S> from { present, history, how } {
+    Frame<S> {
+        present, alpha, sample: .None, history, watching: false, steps: .None, own: [], has_avatar: false, how, hz
+    }
+}
+
+/// The world everything drawn from the timeline is read from (its newer state), else the present.
+pub fn Frame.past_world<S>(f: Frame<S>) -> view ig.kernel.World<S> from { f } {
+    if f.sample is .Some(sample) { sample.to } else { f.present }
+}
+
+/// The player's avatar, if it plays one.
+pub fn Frame.avatar<S>(f: Frame<S>) -> Option<ig.kernel.EntityId> {
+    if f.has_avatar { .Some(f.own[0].id) } else { .None }
+}
+
+/// Whether `id` is the player's own (its avatar, or a body it drives).
+pub fn Frame.is_own<S>(f: Frame<S>, id: ig.kernel.EntityId) -> bool { f.own.any({ one => one.id == id }) }
+
+/// The clock `id` is drawn on.
+pub fn Frame.clock<S>(f: Frame<S>, id: ig.kernel.EntityId) -> Clock {
+    if f.is_own(id) { return .Predicted }
+    let .Some(sample) = f.sample else { return .Predicted }
+    if f.watching { return .Timeline }
+    let interpolated = f.how.interpolated
+    let is_past = if sample.to.lives(id) { interpolated(sample.to, id) } else { interpolated(f.present, id) }
+    if is_past { .Timeline } else { .Predicted }
+}
+
+/// The fractional tick `clock` is drawn at.
+pub fn Frame.tick<S>(f: Frame<S>, clock: Clock) -> f64 {
+    if clock == .Timeline && f.sample is .Some(sample) { return sample.clock() }
+    f.present.tick.to_f64() - 1.0 + f.alpha.to_f64()
+}
+
+/// The fractional tick `id` is drawn at.
+pub fn Frame.tick_of<S>(f: Frame<S>, id: ig.kernel.EntityId) -> f64 { f.tick(f.clock(id)) }
+
+/// The clock signal `s` is shown on: the predicted present's for the player's own (while it plays); else the clock of
+/// what it is about (its first party: a figure drawn in the past, a shot drawn in the present), the timeline's for
+/// what is about nothing.
+pub fn Frame.signal_clock<S>(f: Frame<S>, s: Shown) -> Clock {
+    if f.watching { return .Timeline }
+    if s.own { return .Predicted }
+    let subject = s.key.parties.first
+    if subject.is_nobody() { .Timeline } else { f.clock(subject) }
+}
+
+/// The fractional tick signal `s`'s clock is drawn at ([[History.release]] judges its moment by it).
+pub fn Frame.signal_tick<S>(f: Frame<S>, s: Shown) -> f64 { f.tick(f.signal_clock(s)) }
+
+/// `ticks` in seconds.
+priv fn Frame.seconds<S>(f: Frame<S>, ticks: f64) -> f32 { (ticks / f.hz.to_f64()).to_f32() }
+
+/// Seconds since tick `tick` on `id`'s clock, as it is drawn (negative: not yet).
+pub fn Frame.age<S>(f: Frame<S>, id: ig.kernel.EntityId, tick: u64) -> f32 { f.seconds(f.tick_of(id) - tick.to_f64()) }
+
+/// Seconds since signal `s` happened, as it is shown (negative: not yet).
+pub fn Frame.signal_age<S>(f: Frame<S>, s: Shown) -> f32 { f.seconds(f.signal_tick(s) - s.key.tick.to_f64()) }
+
+/// Seconds the timeline (everyone else, as drawn) is drawn behind the predicted present: none without a timeline.
+pub fn Frame.behind<S>(f: Frame<S>) -> f32 { f.seconds((f.tick(.Predicted) - f.tick(.Timeline)).max(0.0)) }
+
+/// Whether what `by` did to `on` (either may be nobody) is the player's to see at once, on the predicted present's
+/// clock, rather than on the timeline's: the player's own did it or took it.
+pub fn Frame.is_yours<S>(f: Frame<S>, by: ig.kernel.EntityId, on: ig.kernel.EntityId) -> bool {
+    !by.is_nobody() && f.is_own(by) || !on.is_nobody() && f.is_own(on)
+}
+
+/// Seconds since tick `tick` of the game's own time as `clock` draws it (negative: not yet): the predicted present's
+/// time drawn `alpha` through its tick, less [[Frame.behind]] on the timeline. So a tick the game's time stood still
+/// ages nothing.
+pub fn Frame.time_age_on<S>(f: Frame<S>, clock: Clock, tick: u64) -> f32 {
+    let now = match f.how.time { .Some(of) => of(f.present), .None => f.present.tick }
+    let age = f.seconds(now.to_f64() - 1.0 + f.alpha.to_f64() - tick.to_f64())
+    if clock == .Timeline { age - f.behind() } else { age }
+}
+
+/// Seconds since `id`'s own tick `tick` of the game's time (a phase of its move begun, something it was stamped
+/// with), on the clock `id` is drawn on: [[Frame.age]], in the game's time rather than the kernel's ticks.
+pub fn Frame.time_age<S>(f: Frame<S>, id: ig.kernel.EntityId, tick: u64) -> f32 { f.time_age_on(f.clock(id), tick) }
+
+/// Seconds since what `by` did to `on` at tick `tick` of the game's time happened, as it is shown: on the predicted
+/// present's clock if it is the player's ([[Frame.is_yours]]), else on the timeline's.
+pub fn Frame.shown_age<S>(f: Frame<S>, tick: u64, by: ig.kernel.EntityId, on: ig.kernel.EntityId) -> f32 {
+    f.time_age_on(if f.is_yours(by, on) { .Predicted } else { .Timeline }, tick)
+}
+
+/// A signal and how long ago it happened, in seconds.
+@derive(Copy, Eq, Show)
+pub struct Past<T> { signal: T, age: f32 }
+
+/// The last signal of kind `T` whose subject is `party` as of the tick `party` is drawn at, with how long before then
+/// it happened ([[History.last]]): what the entity drawn has been through by now.
+pub fn Frame.last<T: ig.kernel.Signal + ig.kernel.Pod, S>(f: Frame<S>, party: ig.kernel.EntityId) -> Option<Past<T>> {
+    let tick = f.tick_of(party)
+    let shown = f.history.at(f.history.last<T>(party, tick)?)
+    .Some(Past<T> { signal: shown.get<T>()?, age: f.seconds(tick - shown.key.tick.to_f64()) })
+}
+
+/// The last signal of kind `T` whose subject is `party` whose moment has come on its own clock, with its age as it is
+/// shown ([[History.last_shown]]): what the player has seen happen to it.
+pub fn Frame.last_shown<T: ig.kernel.Signal + ig.kernel.Pod, S>(
+    f: Frame<S>, party: ig.kernel.EntityId
+) -> Option<Past<T>> {
+    let shown = f.history.at(f.history.last_shown<T>(party)?)
+    .Some(Past<T> { signal: shown.get<T>()?, age: f.signal_age(shown) })
+}
+
+/// How far through its tick `id`'s clock is drawn: the present's alpha, or the timeline's.
+pub fn Frame.alpha_of<S>(f: Frame<S>, id: ig.kernel.EntityId) -> f32 {
+    if f.sample is .Some(sample) && f.clock(id) == .Timeline { sample.alpha } else { f.alpha }
+}
+
+/// The world `id` is read from: the timeline's newer state, or the present.
+pub fn Frame.world<S>(f: Frame<S>, id: ig.kernel.EntityId) -> view ig.kernel.World<S> from { f } {
+    if f.sample is .Some(sample) && f.clock(id) == .Timeline { sample.to } else { f.present }
+}
+
+/// A value in two states, and how far from the first to the second it is drawn.
+@derive(Copy, Eq, Show)
+pub struct Between<T> { from: T, to: T, alpha: f32 }
+
+/// What `read` finds of `id` in the two states its clock is drawn between: the timeline's (the older one's, or the
+/// newer's where the older has none), or the present's twice (the prediction keeps no state before its newest), all
+/// of the way.
+pub fn Frame.between<S, T: std.Copy>(
+    f: Frame<S>, id: ig.kernel.EntityId, read: ig.kernel.World<S> -> Option<T>
+) -> Option<Between<T>> {
+    if f.sample is .Some(sample) && f.clock(id) == .Timeline {
+        let to = read(sample.to)?
+        return .Some(Between<T> { from: read(sample.from) ?? to, to, alpha: sample.alpha })
+    }
+    let now = read(f.present)?
+    .Some(Between<T> { from: now, to: now, alpha: 1.0 })
+}
+
+/// Where `id` is drawn, if it is anywhere.
+pub fn Frame.position<S>(f: Frame<S>, id: ig.kernel.EntityId) -> Option<ig.math.Vec3> {
+    let motion = f.how.motion
+    if f.own.find_index({ one => one.id == id }) is .Some(i) {
+        if f.own[i].at is .Some(at) { return .Some(at) }
+        return .Some(motion(f.present, id)?.at)
+    }
+    let .Some(sample) = f.sample else { return .Some(f.in_flight(motion(f.present, id)?)) }
+    if f.clock(id) == .Predicted { return .Some(f.in_flight(motion(f.present, id)?)) }
+    let at: Option<ig.math.Vec3> = .None
+    if sample.to.tick - sample.from.tick > 1 && f.how.recorded is .Some(of) { at = of(sample.to, id, sample.clock()) }
+    if at is .None { at = sample.position() { w => .Some(motion(w, id)?.at) } }
+    let eased = match f.steps { .Some(steps) => steps.offset(id, sample.clock(), f.hz), .None => ig.math.Vec3 {} }
+    .Some((at?).sub(eased))
+}
+
+/// Where a thing of the present is, `alpha` of the way through its tick: back along its flight by what is still to
+/// come.
+priv fn Frame.in_flight<S>(f: Frame<S>, m: Motion) -> ig.math.Vec3 {
+    m.at.sub(m.velocity.scale((1.0 - f.alpha) / f.hz.to_f32()))
+}
+
+/// How fast `id` moves, as of its clock.
+pub fn Frame.velocity<S>(f: Frame<S>, id: ig.kernel.EntityId) -> Option<ig.math.Vec3> {
+    let motion = f.how.motion
+    .Some(motion(f.world(id), id)?.velocity)
+}

@@ -1,0 +1,534 @@
+/// A whole server: every part made, given its thread, and taken down in order.
+///
+/// **Threads**, all borrowing the one [[Desks]]: the simulation ([[run_realm]]) with the helpers that step partitions
+/// beside it ([[help_step]]), the builders ([[build_worlds]]), the keeper of stored worlds ([[keep_worlds]]), the
+/// archivist of recordings ([[keep_runs]]), the projectors that screen partitions and episodes ([[run_projector]]), the
+/// network threads ([[keep_porch]]), the plane ([[keep_plane]]) with those that look at its passwords, the HTTP server
+/// with its workers ([[Pages]], [[Answers]]), and what writes player analytics. A control server has the last three, and
+/// no game.
+///
+/// **Starting.** The address is held before anything stored is read: a second server started on the same data stops
+/// there, before it could start the game over under the one already serving it. What is stored must fit this build: a
+/// lone server whose control plane's database, or one of whose worlds, another game, format or schema wrote starts the
+/// whole game over by itself (every world, founded place and account erased, the `--seed-admin` account kept) instead of
+/// refusing to start. Where the session is recorded is made before anything is hosted: a server that cannot write there
+/// does not start, and one that hosts nothing yet keeps what it measures from the first.
+///
+/// **Stopping.** The simulation stops first: it saves, ends every session and hands its partitions back once they are
+/// written. Then the network threads say goodbye, the plane sees that the last records and claims were taken, and the
+/// rest ends.
+namespace ig.server
+
+/// The seats one network thread serves by default. One thread writes several thousand states a second, a hundred
+/// players or so at 60 states a second; this leaves it a good share of that for what else it serves.
+pub const SEATS_A_NET_THREAD: u64 = 64
+/// Partitions made side by side at most.
+priv const BUILDERS: u64 = 4
+/// Requests answered side by side, and waiting for that at most.
+priv const HTTP_WORKERS: u64 = 8
+priv const HTTP_WAITING: u64 = 512
+/// How long a client may take to read an answer (its largest file, over a slow link).
+priv const HTTP_READING_MS: u64 = 15 * 60 * 1000
+priv const HTTP_LARGEST: u64 = 1 << 30
+/// Connections the system holds for it that it has not taken yet.
+priv const HTTP_BACKLOG: i32 = 1024
+
+/// Connections beside the seats a network thread takes: those on their way in, and turned away.
+priv const SPARE_CONNECTIONS: u64 = 256
+
+/// What a server stands on: the machine it runs on (`std.sys.Host`), and tasks.
+pub bundle ServerHost = {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process,
+    std.sys.TlsRoots, http.HostLookup, std.os.Libc, std.tasks.Tasks,
+}
+
+/// Why it does not start.
+@derive(Eq, Show)
+pub struct CannotServe { pub why: str }
+
+/// What `options` say of a server, checked.
+priv struct Setup {
+    www: str
+    data: str
+    state_every: u32
+    build: ig.host.Build
+    /// How many threads step, and how many serve sockets.
+    threads: u64
+    nets: u64
+    keeps_worlds: bool
+    record: Option<str>
+    monitor: Option<Monitor>
+    link: SimLink
+}
+
+/// The whole program: serves game `title` with what the command line says, its browser client from `www` and its data
+/// from `data` unless that says otherwise, until asked to stop. The exit code.
+pub fn serve_main<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(title: T, www: str, data: str) -> u8 needs { ServerHost, Windows, std.sys.Signals } {
+    cli.run<Options> { options =>
+        let o = options.clone()
+        if o.www is .None { o.www = .Some(www.clone()) }
+        if o.data is .None { o.data = .Some(data.clone()) }
+        match (try serve<S, C, T>(title, o)) {
+            .Ok(_) => 0u8,
+            .Err(why) => {
+                note_trouble(why.why)
+                1u8
+            },
+        }
+    }
+}
+
+/// Serves until asked to stop (Ctrl-C, SIGTERM), then saves and closes.
+pub fn serve<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(title: T, options: Options) needs { ServerHost, Windows, std.sys.Signals } fails { CannotServe } {
+    let requests = stop_requests() catch { why => fail CannotServe { why: "cannot listen for requests to stop: $why" } }
+    settle_in()
+    defer settle_out()
+    let reins = Reins.new()
+    let served: Result<(), CannotServe> = scope {
+        // The system's own environment may be read by one thread only: the server reads it as it was at the start.
+        let server = fork {
+            provide { std.sys.Env.Snapshot } { try serve_until<S, C, T>(title, options, reins) }
+        }
+        match (try wait_to_stop(reins, requests)) {
+            .Ok(.Some(asked)) => {
+                note("asked to stop ($asked): saving and closing every connection")
+                reins.stop()
+            },
+            .Ok(.None) => {},
+            .Err(why) => note_trouble("no longer listening for requests to stop: $why"),
+        }
+        std.tasks.Task.join_ok(move server)
+    }
+    let _ = try requests.close()
+    reins.release()
+    served?
+    note("stopped")
+}
+
+/// Serves until `reins` or trouble of its own stops it: then saves, closes every connection, and returns once the final
+/// saves are written.
+pub fn serve_until<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(title: T, options: Options, reins: Reins) needs { ServerHost } fails { CannotServe } {
+    defer reins.drop()
+    if serve_well<S, C, T>(title, options, reins)? is .Some(why) { fail CannotServe { why } }
+}
+
+/// The same: why it stopped, if it did not mean to.
+priv fn serve_well<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(title: T, options: Options, reins: Reins) -> Option<str> needs { ServerHost } fails { CannotServe } {
+    let at = options.address() catch { why => fail CannotServe { why: why.why } }
+    let .Some(data_root) = options.data else { fail CannotServe { why: "--data <dir> is needed" } }
+    let data = read_data<S, C, T>(title, data_root)?
+    let game = rules_of<S, C, T>(title, data) catch { why => fail CannotServe { why: "the game: ${why.why}" } }
+    let setup = set_up(options, data, game.tick_hz, commit_of<S, C, T>(title))?
+    let place = if setup.keeps_worlds { options.worlds.clone() } else { "memory:///" }
+    let kept = ig.objects.Place.open(place, std.sys.Env.snapshot()) catch { why =>
+        fail CannotServe { why: "--worlds $why" }
+    }
+    let proxies = options.proxies() catch { why => fail CannotServe { why: why.why } }
+    let key = std.crypto.SipKey.random() catch { why => fail CannotServe { why: "no random numbers: $why" } }
+    let bundle = bundle_of(data, data_root)?
+    let (http_server, handle) = listen_at(at) catch {
+        why => {
+            bundle.release()
+            fail CannotServe { why: "--addr `${options.addr}`: $why" }
+        },
+    }
+    defer handle.release()
+    let (sink, writer) = open_analytics(options, setup.build.commit, http_server.port())
+    provide { http.Client.Reactor(kept.client_config()) } {
+        provide { ig.host.Backend.Kept(move kept) } {
+            let served: Result<Option<str>, CannotServe> = scope {
+                let writing = fork { if writer is .Some(w) { w.run() } }
+                let api = Api.new(proxies, options.role != .Control, key)
+                api.admin_token = options.token()
+                api.seed_admin = options.seed_admin.clone()
+                api.kept = setup.record.clone()
+                api.tools = catalog(game)
+                let site = Site.new(move bundle, setup.www, options.built, move api)
+                // It ends with the last of the sinks, which the server lets go of last.
+                let served = try host<S, C, T>(
+                    title, options, setup, game, move data, move site, move sink, move http_server, handle, reins
+                )
+                std.tasks.Task.join_ok(move writing)
+                served
+            }
+            if move writer is .Some(w) { w.close() }
+            served?
+        }
+    }
+}
+
+/// The HTTP server at `at`: over IPv4, or over IPv6 (where `[::]` lets in who comes over IPv4 too, as the system does).
+priv fn listen_at(at: std.sys.SocketAddr) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(at, .{ backlog: HTTP_BACKLOG })?
+    let port = try {
+        std.sys.Net.set_nonblocking(door, true)?
+        std.sys.Net.local_port(door)?
+    } catch {
+        why => {
+            std.sys.Net.close_quiet(move door)
+            fail why
+        },
+    }
+    // It keeps the address to show it, and only one of IPv4: nothing here asks for it.
+    let shown: u32 = match at.ip() { .V4(ip) => ip.bits(), .V6(_) => 0 }
+    http.BoundServer.from_listener(move door, .Tcp { addr: shown, port }, http.ServerConfig {
+        drain_ms: 2000, config: http.Config { max_body: most_asked(), write_ms: HTTP_READING_MS },
+    })
+}
+
+/// The game's data in directory `root`, with what the rules read of it held.
+priv fn read_data<S: ig.kernel.Columns, C, T: Title<S, C>>(title: T, root: str) -> ig.data.Pack
+    needs { std.sys.Fs, std.tasks.Tasks } fails { CannotServe } {
+    let data = try {
+        let data = ig.data.Pack.read(root)?
+        data.hold_tables<S>()?
+        for dir in Title.data(title) { data.hold(dir)? }
+        data
+    } catch {
+        std.sys.IoError { kind, path } => fail unusable(root, "$path: $kind"),
+        why => fail unusable(root, "$why"),
+    }
+    data
+}
+
+priv fn bundle_of(data: ig.data.Pack, root: str) -> Bundle needs { std.sys.Fs, std.tasks.Tasks } fails { CannotServe } {
+    Bundle.of(data) catch {
+        std.sys.IoError { kind, path } => fail unusable(root, "$path: $kind"),
+        why => fail unusable(root, "$why"),
+    }
+}
+
+priv fn unusable(root: str, why: str) -> CannotServe {
+    CannotServe { why: "the game's data (--data $root): $why; pass --data <the game's data directory>" }
+}
+
+priv fn set_up(o: Options, data: ig.data.Pack, tick_hz: u32, move commit: Option<str>) -> Setup
+    needs { std.sys.Clock, std.os.Libc } fails { CannotServe } {
+    let .Some(www) = o.www.clone() else { fail CannotServe { why: "--www <dir> is needed" } }
+    let state_every = match state_interval(tick_hz, o.state_hz) {
+        .Ok(n) => n,
+        .Err(why) => fail CannotServe { why },
+    }
+    // Unique even for servers started within one second.
+    let record: Option<str> = if o.no_record { .None } else { .Some("${o.runs}/session-${std.sys.Clock.wall().ns}") }
+    let cores = std.num.max(std.os.cpu_count(), 1)
+    let wanted = (o.max_players.to_u64() + SEATS_A_NET_THREAD - 1) / SEATS_A_NET_THREAD
+    Setup {
+        www, data: o.data.clone() ?? "", state_every,
+        build: ig.host.Build { commit, data: data.fingerprint(ig.data.MAIN) },
+        threads: if o.threads == 0 { cores } else { o.threads },
+        nets: if o.role is .Control { 0 } else if o.net_threads == 0 { std.num.max(std.num.min(wanted, cores), 1) } else { o.net_threads },
+        keeps_worlds: !o.ephemeral && o.level is .None && o.role != .Control,
+        record, monitor: Monitor.asked(o, record)?,
+        link: SimLink {
+            link: ig.host.Link { latency_ms: o.sim_latency_ms.to_u64(), jitter_ms: o.sim_jitter_ms.to_u64() },
+            loss_percent: o.sim_loss_percent, kbps: o.sim_kbps,
+        },
+    }
+}
+
+/// What a server's threads are given besides its desks: what each is started with.
+priv struct Staff { terms: Terms, realm: RealmConfig, tick_hz: u32, tools: str, port: u16 }
+
+
+/// Everything over a backend for the stored worlds, until the server stopped; why, if it did not mean to.
+priv fn host<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(
+    title: T, options: Options, setup: Setup, game: ig.kernel.Game<S, C>, move data: ig.data.Pack,
+    move site: Site, move sink: ig.analytics.Sink, move http_server: http.BoundServer, handle: http.ServerHandle, reins: Reins
+) -> Option<str> needs { ServerHost, ig.host.Backend } fails { CannotServe } {
+    errdefer http_server.close()
+    errdefer site.release()
+    let port = http_server.port()
+    let terms = Terms {
+        game: game.name.clone(), schema: game.layout.fingerprint, data: setup.build.data ?? 0,
+        max_characters: options.max_characters,
+    }
+    let seats = options.max_players.to_u64()
+    let desks = Desks.new(move data, setup.nets, seats, options.max_connections_per_ip, move sink) catch { why =>
+        fail CannotServe { why: "$why" }
+    }
+    errdefer desks.release()
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: HTTP_WAITING }, workers: HTTP_WORKERS, max_response_bytes: HTTP_LARGEST,
+    }) catch { why => fail CannotServe { why: "HTTP workers: $why" } }
+    errdefer pool.release()
+    let (plane, hashers) = open_plane(options, terms, setup.build.commit, ig.control.ControlGame.of(game, Title.hosting(title)))?
+    if options.role != .Control && setup.record is .Some(dir) && (try make_record_dir(dir)) is .Err(why) {
+        plane.release()
+        if move hashers is .Some(those) { those.close() }
+        fail why
+    }
+    announce(options, setup, terms, game.tick_hz, port, site.bundle.sizes())
+    if options.open { open_browser(port) }
+
+    let site = std.sync.Shared.new(move site)
+    let shared = std.sync.Shared.new(move desks)
+    let works = Works.new<S, C>()
+    let crew = Crew.new<S, C>(setup.threads - 1)
+
+    let staff = Staff { terms, realm: RealmConfig {
+        seed: options.seed, bots: options.bots,
+        bot_link: ig.host.Link { latency_ms: options.bot_latency_ms.to_u64(), jitter_ms: options.bot_jitter_ms.to_u64() },
+        record: setup.record.clone(), replays: if setup.record is .None { .None } else { .Some(options.runs.clone()) },
+        keeps_worlds: setup.keeps_worlds, starts_over: options.role is .Standalone,
+        save_every: options.save_every_secs * game.tick_hz.to_u64(), state_every: setup.state_every,
+        nets: setup.nets.to_u32(), build: setup.build.clone(),
+    }, tick_hz: game.tick_hz, tools: catalog(game), port }
+    // How the socket that listens reaches the thread that has it.
+    let listening: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1)
+    if move listening.send(move http_server) is .Err(.Closed { item } | .Full { item }) { item.close() }
+    on_air(shared, site, works, crew, title, options, setup, staff, pool, listening, move plane, hashers, handle, reins)
+    for left in move listening.into_vec() { left.close() }
+    if move hashers is .Some(those) { those.close() }
+    pool.release()
+    crew.release()
+    works.release()
+    site.release_with({ move s => s.release() })
+    let trouble = shared.with({ d => d.trouble() })
+    shared.release_with({ move d => d.release() })
+    trouble
+}
+
+/// Every thread, until the server stopped. This one is the plane's, until the others need it no more.
+priv fn on_air<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(
+    shared: std.sync.Shared<Desks>, site: std.sync.Shared<Site>, works: Works<S, C>, crew: Crew<S, C>, title: T,
+    options: Options, setup: Setup, staff: Staff, pool: http.WorkerPool,
+    listening: std.sync.Channel<http.BoundServer>, move plane: Plane, hashers: Option<ig.control.Hashers>,
+    handle: http.ServerHandle, reins: Reins
+) needs { ServerHost, ig.host.Backend } {
+    scope {
+        let others = fork {
+            on_duty(shared, site, works, crew, title, options, setup, staff, pool, listening, hashers, handle, reins)
+        }
+        keep_plane(shared, move plane)
+        std.tasks.Task.join_ok(move others)
+    }
+}
+
+priv fn on_duty<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(
+    shared: std.sync.Shared<Desks>, site: std.sync.Shared<Site>, works: Works<S, C>, crew: Crew<S, C>, title: T,
+    options: Options, setup: Setup, staff: Staff, pool: http.WorkerPool,
+    listening: std.sync.Channel<http.BoundServer>, hashers: Option<ig.control.Hashers>, handle: http.ServerHandle,
+    reins: Reins
+) needs { ServerHost, ig.host.Backend } {
+    shared.with { desks =>
+        if options.role is .Control {
+            attended(desks, shared, site, pool, listening, hashers, handle, reins, staff.port)
+        } else {
+            staffed(
+                desks, shared, site, works, crew, title, options, setup, staff, pool, listening, hashers, handle, reins
+            )
+        }
+    }
+}
+
+/// A control server's threads but the plane's: those that answer pages and look at passwords.
+priv fn attended(
+    desks: Desks, shared: std.sync.Shared<Desks>, site: std.sync.Shared<Site>, pool: http.WorkerPool,
+    listening: std.sync.Channel<http.BoundServer>, hashers: Option<ig.control.Hashers>, handle: http.ServerHandle,
+    reins: Reins, port: u16
+) needs { ServerHost } {
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..wanted(hashers) { threads.push_linear(fork { look_at_passwords(hashers) }) }
+        let workers = fork { answer_pages(shared, site, pool) }
+        let pages = fork { serve_pages(desks, site, pool, listening) }
+        reins.hold(desks, port)
+        handle.shutdown()
+        std.tasks.Task.join_ok(move pages)
+        pool.close()
+        std.tasks.Task.join_ok(move workers)
+        desks.plane.close()
+        desks.plane_bell.ring()
+        for thread in move threads { std.tasks.Task.join_ok(move thread) }
+    }
+}
+
+/// How many threads look at passwords: none where nobody signs in.
+priv fn wanted(hashers: Option<ig.control.Hashers>) -> u64 needs { std.os.Libc } {
+    if hashers is .Some(_) { ig.control.Hashers.wanted(std.os.cpu_count()) } else { 0 }
+}
+
+/// As long as accounts may be signed in to here.
+priv fn look_at_passwords(hashers: Option<ig.control.Hashers>) { if hashers is .Some(those) { those.work() } }
+
+/// Every thread but the plane's, from the first's start to the last's end.
+priv fn staffed<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(
+    desks: Desks, shared: std.sync.Shared<Desks>, site: std.sync.Shared<Site>, works: Works<S, C>, crew: Crew<S, C>,
+    title: T, options: Options, setup: Setup, staff: Staff, pool: http.WorkerPool,
+    listening: std.sync.Channel<http.BoundServer>, hashers: Option<ig.control.Hashers>, handle: http.ServerHandle,
+    reins: Reins
+) needs { ServerHost, ig.host.Backend } {
+    scope {
+        let simulation = fork { simulate(desks, works, crew, title, staff.realm.clone()) }
+        let keeper = fork { keep_worlds(desks) }
+        let archivist = fork { keep_runs(desks) }
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 1..setup.threads { threads.push_linear(fork { help(desks, crew, title, setup.build) }) }
+        for _ in 0..std.num.max(std.num.min(BUILDERS, setup.threads / 2), 1) {
+            threads.push_linear(fork { build(desks, works, title) })
+        }
+        for n in 0..PROJECTORS { threads.push_linear(fork { project(desks, works, n, title, setup) }) }
+        threads.push_linear(fork { record_screen(desks, site, setup.monitor) })
+        for index in 0..setup.nets {
+            threads.push_linear(fork { attend(desks, works, title, options, setup, staff, index) })
+        }
+        if options.live_data { threads.push_linear(fork { follow(desks, title, setup.data) }) }
+        for _ in 0..wanted(hashers) { threads.push_linear(fork { look_at_passwords(hashers) }) }
+        let workers = fork { answer_pages(shared, site, pool) }
+        let pages = fork { serve_pages(desks, site, pool, listening) }
+
+        reins.hold(desks, staff.port)
+        std.tasks.Task.join_ok(move simulation)
+        std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move archivist)
+        crew.close()
+        for n in 0..desks.doors.len() {
+            desks.doors[n].mail.close()
+            desks.doors[n].bell.ring()
+        }
+        handle.shutdown()
+        std.tasks.Task.join_ok(move pages)
+        pool.close()
+        std.tasks.Task.join_ok(move workers)
+        // What the simulation and its clients last asked of the control plane is in it: it can be told there is no more.
+        desks.plane.close()
+        desks.plane_bell.ring()
+        for thread in move threads { std.tasks.Task.join_ok(move thread) }
+    }
+}
+
+// ---- the threads that can fail ----
+
+/// Whatever becomes of the simulation, the server stops with it, and nobody waits for it any more.
+priv fn simulate<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(desks: Desks, works: Works<S, C>, crew: Crew<S, C>, title: T, move config: RealmConfig)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    run_realm(desks, works, crew, title, config) catch {
+        BadGame { why } => desks.fail_with("the game: $why"),
+        why => desks.fail_with("the simulation: ${why.why}"),
+    }
+    desks.stop()
+    for shows in works.shows { shows.close() }
+    desks.saves.close()
+    desks.plans.close()
+    desks.reels.close()
+}
+
+priv fn help<S: ig.kernel.Columns + std.Storable, C: Copy + ig.kernel.Wire + std.Storable, T: Title<S, C> + Copy>(
+    desks: Desks, crew: Crew<S, C>, title: T, build: ig.host.Build
+) needs { std.sys.Clock } {
+    help_step(desks, crew, title, build) catch { why => desks.fail_with("the game: ${why.why}") }
+}
+
+priv fn build<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable, T: Title<S, C> + Copy>(
+    desks: Desks, works: Works<S, C>, title: T
+) needs { ig.host.Backend } {
+    build_worlds(desks, works, title) catch { why => desks.fail_with("the game: ${why.why}") }
+}
+
+priv fn project<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: ig.kernel.Wire + std.Storable,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(desks: Desks, works: Works<S, C>, n: u64, title: T, setup: Setup)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    run_projector(desks, works, n, title, setup.build, setup.state_every) catch { why => desks.fail_with("the game: ${why.why}") }
+}
+
+/// The screen, if it is recorded.
+priv fn record_screen(desks: Desks, site: std.sync.Shared<Site>, monitor: Option<Monitor>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let .Some(monitor) = monitor else { return }
+    site.with { s =>
+        monitor.record(desks, s.api.pinned) catch { why => desks.fail_with(why.why.clone()) }
+    }
+}
+
+priv fn follow<S: ig.kernel.Columns, C, T: Title<S, C>>(desks: Desks, title: T, root: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let live = Title.hosting(title).live_data
+    if live.len() == 0 {
+        note_trouble("--live-data: the game names no data to watch")
+    } else {
+        follow_data(desks, root, live)
+    }
+}
+
+/// A network thread; the first takes WebTransport too, on the UDP port of the HTTP server's number unless told another.
+priv fn attend<S, C: std.Storable + ig.kernel.Wire, T: Title<S, C> + Copy>(
+    desks: Desks, works: Works<S, C>, title: T, o: Options, setup: Setup, staff: Staff, index: u64
+) needs { ig.net.NetHost, std.os.Libc, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+    let config = PorchConfig {
+        index, threads: setup.nets, terms: staff.terms.clone(), tick_hz: staff.tick_hz, catalog: staff.tools.clone(),
+        link: setup.link, seed: std.sys.Clock.now() + index,
+    }
+    let porch = Porch.new<C>(config, o.max_players.to_u64() + SPARE_CONNECTIONS, works.inputs.sink()) catch {
+        why => {
+            desks.fail_with("a network thread cannot start: $why")
+            return
+        },
+    }
+    if index == 0 && !o.no_webtransport {
+        let host = (try o.address()).ok() ?? std.sys.SocketAddr.unspecified(staff.port)
+        let opened = try porch.listen_quic(desks, QuicOptions {
+            at: host.with_port(o.webtransport_port ?? staff.port), cert: o.webtransport_cert.clone(), key: o.webtransport_key.clone(),
+        })
+        match opened {
+            .Ok(at) => {
+                let by = if o.webtransport_cert is .Some(_) { "its certificate" } else { "a self-signed certificate" }
+                note("WebTransport on UDP port $at ($by), offered at /webtransport")
+            },
+            .Err(why) => desks.fail_with(why.why.clone()),
+        }
+    }
+    keep_porch<S, C, T>(desks, title, move porch)
+}
+
+/// The workers' threads, which it starts and ends itself.
+priv fn answer_pages(desks: std.sync.Shared<Desks>, site: std.sync.Shared<Site>, pool: http.WorkerPool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    provide { Answers(desks, site), http.SseHub.None } { pool.run() }
+}
+
+/// The HTTP server's own thread.
+priv fn serve_pages(
+    desks: Desks, site: std.sync.Shared<Site>, pool: http.WorkerPool, listening: std.sync.Channel<http.BoundServer>
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let .Ok(server) = move (try listening.recv()) else { return }
+    provide { http.SseHub.None } {
+        provide { http.WorkerLane.FromPool(pool), Listening(site) } {
+            provide { Pages(desks, site), http.Ticker.None, http.PipeLane.None } {
+                server.run() catch {
+                    std.sys.IoError { kind, .. } => desks.fail_with("the HTTP server: $kind"),
+                    why => desks.fail_with("the HTTP server: $why"),
+                }
+            }
+        }
+    }
+}

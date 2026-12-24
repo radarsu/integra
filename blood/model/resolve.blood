@@ -1,0 +1,659 @@
+/// A recipe's files, merged, resolved into a [[Model]]: every name checked (its bones, materials, parts and
+/// decals), every mirror expanded, every point made absolute and every limit held.
+namespace ig.model
+
+/// A resolved recipe, ready to bake.
+@derive(Eq)
+pub struct Model {
+    pub name: str
+    /// The recipe file it was loaded from (its includes are elsewhere).
+    pub file: str
+    pub resolution: f32 = DEFAULT_RESOLUTION
+    pub skeleton: Skeleton = Skeleton {}
+    /// Its slung bones (`"slung": true`), whose gear is kept out of the body ([[Sling]]).
+    pub slung: Vec<u64> = []
+    pub materials: Vec<Material> = []
+    pub parts: Vec<Part> = []
+    pub decals: Vec<Decal> = []
+    pub meshes: Vec<MeshInstance> = []
+    /// Surface detail baking (UV charts, normal, occlusion and colour maps), when on.
+    pub detail: Option<Detail> = .None
+    /// Hair to grow at bake (the recipe's `hair`).
+    pub hair: Option<Hair> = .None
+    /// Simulated garment pieces (the recipe's `cloth`, mirrors expanded).
+    pub cloth: Vec<Piece> = []
+    /// What of it to bake, if not all of it.
+    pub keep: Option<Keep> = .None
+    /// Its far level of detail, if it has one.
+    pub far: Option<FarSpec> = .None
+    /// How many times bigger than it is made the whole of it is baked: its surface, its hair cards and its
+    /// skeleton's joints, so a body made at life size (a human's mesh, its morphs and gear) is posed and drawn
+    /// as a giant of it, its feet still at y = 0, by the same clips (a clip's root moves in leg lengths). Not
+    /// with cloth, strand hair or slung gear, which keep lengths of their own.
+    pub scale: f32 = 1.0
+}
+
+/// What an **attachment** keeps of its recipe (`"keep"`): the hair, and parts by name (with their mirrored
+/// copies). Everything else is baked into nothing but still shapes what is kept: the hair is pressed under the
+/// gear and rests on the body, `skin` parts are worn on the body, and the skeleton is the whole recipe's. So a
+/// recipe that includes a character's layers and keeps only its hair (or a mask) bakes a model drawn over that
+/// character with its pose's bones.
+@derive(Eq, Show, Default)
+pub struct Keep { pub hair: bool = false, pub parts: Vec<str> = [] }
+
+/// Ends the name of a part, decal or piece `mirror` made.
+priv const MIRRORED: str = " (mirrored)"
+
+/// The name of what `name` is, or is the mirrored copy of.
+priv fn unmirrored(name: str) -> str {
+    let own = name.clone()
+    while own.ends_with(MIRRORED) { own = own[..own.len() - MIRRORED.len()].clone() }
+    own
+}
+
+/// Whether a part (by its name; a mirrored copy by its original's) is kept.
+pub fn Keep.part(k: Keep, name: str) -> bool { k.parts.contains(unmirrored(name)) }
+
+/// An imported mesh in a model: the asset, and how this model uses it.
+@derive(Eq)
+pub struct MeshInstance {
+    pub name: str
+    /// The `.glb` it came from.
+    pub file: str
+    pub asset: MeshAsset
+    /// Per asset morph target, its weight.
+    pub morphs: Vec<f32>
+    /// Per asset joint, the skeleton bone it binds to.
+    pub bones: Vec<u64>
+    /// Per asset material, how it is drawn.
+    pub materials: Vec<Drawn>
+    /// Culling under parts: the inward pull in metres, or `None` to keep every triangle.
+    pub cull: Option<f32>
+    /// Gear worn on another of the model's meshes (its index in [[Model.meshes]]), made for that mesh at rest: at
+    /// bake each vertex moves as the surface nearest it does under that mesh's morphs (one pair of boots fits
+    /// every build), takes that mesh's skin weights there (it moves with the skin under it; its own joints are
+    /// not used and it needs none), and it covers that mesh (its triangles inside the gear are dropped, as parts
+    /// drop them). `paint` parts leave it alone and `skin` parts are worn on the body, not on it.
+    pub worn: Option<u64>
+    /// Longest texture side, in texels.
+    pub texture_size: Option<u32>
+    /// Occlusion and grain baked into its textures.
+    pub surface: SurfaceDetail
+}
+
+/// How a mesh's material is drawn in the model.
+@derive(Eq)
+pub struct Drawn {
+    /// The model material; none for one never drawn (hidden, and of no use to the palette, whose size is
+    /// limited).
+    pub material: Option<u8> = .None
+    /// The colour its texture is tinted to (average), if the recipe defines the material; else the material was
+    /// made from it, and its colour is the texture's.
+    pub tint: Option<ig.math.Vec3> = .None
+    /// An image replacing its base colour texture.
+    pub texture: Option<EncodedImage> = .None
+    /// Its triangles are left out (`hide`).
+    pub hidden: bool = false
+}
+
+pub fn Model.material(m: Model, name: str) -> Option<u8> {
+    if m.materials.find_index({ x => x.name == name }) is .Some(i) { .Some(i.to_u8()) } else { .None }
+}
+
+/// The model `merged` (the recipe at `path` and its includes) comes to; `read`: what its parts import.
+priv fn resolve_model(path: str, move merged: Merged, read: str -> Option<Vec<u8>>) -> Model fails { RecipeError } {
+    let resolution = merged.resolution ?? DEFAULT_RESOLUTION
+    if !(resolution >= 0.002 && resolution <= 0.5) {
+        fail wrong(path, "resolution ${said_number(resolution)} m is outside 0.002..0.5")
+    }
+    let model = Model { name: merged.name ?? path.clone(), file: path.clone(), resolution, far: merged.far }
+    let bones = with_twins(merged.bones)?
+    let from_mesh: Map<str, str> = Map.new()
+    for m in merged.meshes {
+        let mesh = try { import_mesh(m.spec, read, mut model.skeleton, mut from_mesh)? } catch { Unreadable { why } =>
+            fail wrong(m.file, "mesh `${m.spec.name}`: $why")
+        }
+        model.meshes.push(mesh)
+    }
+    model.place_bones(bones, from_mesh)?
+    for b in bones {
+        if b.spec.slung && model.skeleton.find(b.spec.name) is .Some(i) { model.slung.push(i) }
+    }
+
+    // The palette is in the order of its materials' names, those made from meshes after them.
+    let materials = move merged.materials.into_entries()
+    materials.sort_by { a, b => a.0.cmp(b.0) }
+    // Which materials name their own coat (the others take the coat of a mesh material they tint).
+    let coated: Vec<bool> = []
+    let layered = false
+    for (name, m) in materials {
+        let material = try { resolve_material(m.spec, name)? } catch { Unreadable { why } => fail wrong(m.file, "material `$name`: $why") }
+        layered = layered || m.spec.preset.is_some() || !material.detail.is_empty()
+        coated.push(m.spec.coat.is_some())
+        model.materials.push(material)
+    }
+    let defined = model.materials.len()
+    for i in 0..merged.meshes.len() {
+        try { model.bind_mesh(i, merged.meshes, defined, mut coated, read)? } catch { Unreadable { why } =>
+            fail wrong(merged.meshes[i].file, "mesh `${merged.meshes[i].spec.name}`: $why")
+        }
+    }
+    if model.materials.len() > MAX_MATERIALS { fail wrong(path, "${model.materials.len()} materials; at most $MAX_MATERIALS") }
+
+    for i in 0..merged.parts.len() {
+        let (file, spec) = (merged.parts[i].file.clone(), merged.parts[i].spec.clone())
+        let name = spec.name ?? "part $i (${spec.bone})"
+        try {
+            let detail = resolve_layers(spec.detail)?
+            layered = layered || !detail.is_empty()
+            for mirror in [false, true] {
+                if mirror && !spec.mirror { continue }
+                let part = model.part(spec, mirror)?
+                part.name = if mirror { "$name$MIRRORED" } else { name.clone() }
+                part.file = file.clone()
+                part.detail = detail.clone()
+                model.parts.push(part)
+            }
+        } catch { Unreadable { why } => fail wrong(file, "part `$name`: $why") }
+    }
+
+    for d in merged.decals {
+        let source = join_path(d.file, d.spec.svg)
+        try {
+            let svg = need(read(source), "$source not found")?
+            let text = try { std.text.from_utf8(svg)? } catch { _ => fail Unreadable { why: "$source is not UTF-8 text" } }
+            for mirror in [false, true] {
+                if mirror && !d.spec.mirror { continue }
+                let decal = model.decal(d.spec, text, source, mirror)?
+                model.decals.push(decal)
+            }
+        } catch { Unreadable { why } => fail wrong(d.file, "decal `${d.spec.name}`: $why") }
+    }
+    if model.decals.len() > MAX_DECALS { fail wrong(path, "${model.decals.len()} decals; at most $MAX_DECALS") }
+
+    if merged.hair is .Some(h) {
+        model.hair = try { .Some(h.spec.resolve(model.skeleton, model.materials)?) } catch { Unreadable { why } =>
+            fail wrong(h.file, "hair: $why")
+        }
+    }
+    for c in merged.cloth {
+        for mirror in [false, true] {
+            if mirror && !c.spec.mirror { continue }
+            let piece = try { model.piece(c.spec, mirror)? } catch { Unreadable { why } => fail wrong(c.file, "cloth `${c.spec.name}`: $why") }
+            piece.file = c.file.clone()
+            model.cloth.push(piece)
+        }
+    }
+
+    try {
+        if merged.keep is .Some(keep) { model.keep = .Some(model.kept(keep)?) }
+        if model.far is .Some(far) { far.check()? }
+        model.scale = merged.scale ?? 1.0
+        if !(model.scale >= 0.1 && model.scale <= 10.0) {
+            fail Unreadable { why: "scale ${said_number(model.scale)} is outside 0.1..10" }
+        }
+        if model.scale != 1.0 && !(model.cloth.is_empty() && model.slung.is_empty()) {
+            fail Unreadable { why: "`scale` cannot make cloth or slung gear bigger: they keep lengths of their own" }
+        }
+        model.detail = detail_settings(merged.detail, layered)?
+    } catch { Unreadable { why } => fail wrong(path, why) }
+    model
+}
+
+/// What `keep` keeps, all of it there.
+priv fn Model.kept(m: Model, keep: KeepSpec) -> Keep fails { Unreadable } {
+    if keep.hair && m.hair.is_none() { fail Unreadable { why: "`keep`: the recipe has no hair to keep" } }
+    for name in keep.parts {
+        if !m.parts.any({ p => p.name == name }) { fail Unreadable { why: "`keep`: no part is named `$name`" } }
+    }
+    if !keep.hair && keep.parts.is_empty() { fail Unreadable { why: "`keep` keeps nothing" } }
+    Keep { hair: keep.hair, parts: keep.parts.clone() }
+}
+
+// ---- bones ---------------------------------------------------------------------------------------
+
+/// `bones` with the twins `mirror` asks for (but where the recipe has the twin itself).
+priv fn with_twins(bones: [Written<BoneSpec>]) -> Vec<Written<BoneSpec>> fails { RecipeError } {
+    let out: Vec<Written<BoneSpec>> = []
+    for b in bones {
+        out.push(b.clone())
+        if !b.spec.mirror { continue }
+        let name = mirror_name(b.spec.name)
+        if name == b.spec.name { fail wrong(b.file, "bone `$name` is mirrored but has no `.l`/`.r` side") }
+        if std.slice.any(bones, { o => o.spec.name == name }) { continue }
+        let parent: Option<str> = if b.spec.parent is .Some(p) { .Some(mirror_name(p)) } else { .None }
+        out.push(Written {
+            file: b.file.clone(),
+            spec: BoneSpec { name, parent, at: b.spec.at.mirrored(), slung: b.spec.slung },
+        })
+    }
+    out
+}
+
+/// Puts the recipe's own `bones` after the meshes' (`from_mesh`: which mesh each of those is of), parents
+/// first, their joints made absolute.
+priv fn Model.place_bones(
+    mut m: Model,
+    bones: [Written<BoneSpec>],
+    from_mesh: Map<str, str>,
+) -> () fails { RecipeError } {
+    for b in bones {
+        if from_mesh.get_view(b.spec.name) is .Some(mesh) {
+            fail wrong(b.file, "bone `${b.spec.name}` comes from mesh `$mesh`; move it there, or rename the mesh's joint with `bones`")
+        }
+    }
+    let total = bones.len() + m.skeleton.bones.len()
+    while m.skeleton.bones.len() < total {
+        let before = m.skeleton.bones.len()
+        for b in bones {
+            if m.skeleton.find(b.spec.name).is_some() { continue }
+            let parent: Option<u64> = .None
+            if b.spec.parent is .Some(p) {
+                parent = m.skeleton.find(p)
+                if parent.is_none() {
+                    if !is_among(bones, p) { fail wrong(b.file, "bone `${b.spec.name}`: unknown parent `$p`") }
+                    continue
+                }
+            }
+            let (joint, offset): (Option<str>, ig.math.Vec3) = match b.spec.at {
+                .Offset(o) => (.None, o),
+                .Joint(j) => (.Some(j.clone()), ig.math.Vec3.ZERO),
+                .JointOffset { joint, offset } => (.Some(joint.clone()), offset),
+            }
+            let at = offset
+            if joint is .Some(j) {
+                let .Some(from) = m.skeleton.find(j) else {
+                    if !is_among(bones, j) { fail wrong(b.file, "bone `${b.spec.name}`: `at` names no bone `$j`") }
+                    continue
+                }
+                at = m.skeleton.bones[from].at.add(offset)
+            }
+            if b.spec.slung && parent.is_none() {
+                fail wrong(b.file, "bone `${b.spec.name}` is slung but hangs from no `parent`")
+            }
+            m.skeleton.bones.push(Bone { name: b.spec.name.clone(), parent, at })
+        }
+        if m.skeleton.bones.len() == before { fail wrong(m.file, "bones form a cycle") }
+    }
+    if m.skeleton.bones.is_empty() { fail wrong(m.file, "no bones: a model needs at least one") }
+    if m.skeleton.bones.len() > MAX_BONES { fail wrong(m.file, "${m.skeleton.bones.len()} bones; at most $MAX_BONES") }
+}
+
+/// Whether one of `bones` is called `name`.
+priv fn is_among(bones: [Written<BoneSpec>], name: str) -> bool { std.slice.any(bones, { b => b.spec.name == name }) }
+
+// ---- meshes --------------------------------------------------------------------------------------
+
+/// The bone a mesh's `joint` is.
+priv fn bone_name(m: MeshSpec, joint: str) -> str { m.bones.lookup(joint) ?? joint.clone() }
+
+/// `spec`'s asset and its morphs, its joints (unless it opts out) added to `skeleton`; what binds it to the
+/// model ([[Model.bind_mesh]]) is not there yet.
+priv fn import_mesh(
+    spec: MeshSpec,
+    read: str -> Option<Vec<u8>>,
+    mut skeleton: Skeleton,
+    mut from_mesh: Map<str, str>,
+) -> MeshInstance fails { Unreadable } {
+    let file = (spec.file ?? "").clone()
+    let bytes = need(read(file), "$file not found")?
+    let asset = try { parse_glb(bytes)? } catch { Unreadable { why } => fail Unreadable { why: "$file: $why" } }
+    if spec.worn.is_some() {
+        if spec.skeleton.is_some() || !spec.bones.is_empty() {
+            fail Unreadable { why: "a worn mesh moves with the body it is worn on: it takes no `skeleton` or `bones`" }
+        }
+    } else if asset.skeleton.bones.is_empty() {
+        fail Unreadable { why: "$file: no joint for its vertices to follow (a recipe's meshes are bound to bones)" }
+    }
+    let morphs: Vec<f32> = Vec.filled(asset.morphs.len(), 0.0)
+    for (name, w) in spec.morphs.entries() {
+        let .Some(i) = asset.morph(name) else {
+            let known = std.text.join([m.name.clone() for m in asset.morphs], ", ")
+            fail Unreadable { why: "no morph target `$name` (it has: $known)" }
+        }
+        morphs[i] = w
+    }
+    for joint in spec.bones.keys() {
+        if asset.skeleton.find(joint).is_none() { fail Unreadable { why: "`bones`: no joint `$joint` in $file" } }
+    }
+    if spec.worn.is_none() && (spec.skeleton ?? true) {
+        let at = asset.joint_positions(morphs)
+        for j in 0..at.len() {
+            let name = bone_name(spec, asset.skeleton.bones[j].name)
+            if skeleton.find(name).is_some() { continue }
+            // Joints come parents first, so its parent's bone is there.
+            let parent: Option<u64> = if asset.skeleton.bones[j].parent is .Some(p) {
+                skeleton.find(bone_name(spec, asset.skeleton.bones[p].name))
+            } else {
+                .None
+            }
+            from_mesh.insert(name.clone(), spec.name.clone())
+            skeleton.bones.push(Bone { name, parent, at: at[j] })
+        }
+    }
+    MeshInstance {
+        name: spec.name.clone(),
+        file,
+        asset,
+        morphs,
+        bones: [],
+        materials: [],
+        cull: match spec.cull {
+            .None | .Some(.On(true)) => .Some(DEFAULT_CULL_MARGIN),
+            .Some(.On(false)) => .None,
+            .Some(.Margin(m)) => .Some(m.max(0.0)),
+        },
+        worn: .None,
+        texture_size: spec.texture_size,
+        surface: SurfaceDetail {
+            occlusion: (spec.occlusion ?? 0.0).clamp(0.0, 1.0),
+            grain: if spec.grain is .Some(g) { .Some(Grain { scale: g.scale.max(1e-4), depth: g.depth.max(0.0) }) } else { .None },
+        },
+    }
+}
+
+/// Binds mesh `i` (of `specs`) to the model's bones and materials, adding to the palette what the mesh brings
+/// and the recipe does not define (`defined`: how many it does). `coated`: which materials have a coat of their
+/// own.
+priv fn Model.bind_mesh(
+    mut m: Model,
+    i: u64,
+    specs: [Written<MeshSpec>],
+    defined: u64,
+    mut coated: Vec<bool>,
+    read: str -> Option<Vec<u8>>,
+) -> () fails { Unreadable } {
+    let spec = specs[i].spec.clone()
+    m.meshes[i].worn = body_of(specs, i)?
+    if m.meshes[i].worn.is_none() {
+        for j in 0..m.meshes[i].asset.skeleton.bones.len() {
+            let name = bone_name(spec, m.meshes[i].asset.skeleton.bones[j].name)
+            let bone = need(
+                m.skeleton.find(name),
+                "joint `$name` is not a bone of the recipe (declare it, or map it with `bones`)",
+            )?
+            m.meshes[i].bones.push(bone)
+        }
+    }
+    let hide: Vec<str> = spec.hide.clone() ?? []
+    let asked = hide.clone()
+    for key in spec.materials.keys() { asked.push(key.clone()) }
+    for key in spec.textures.keys() { asked.push(key.clone()) }
+    for key in asked {
+        if m.meshes[i].asset.material(key).is_none() {
+            let known = std.text.join([x.name.clone() for x in m.meshes[i].asset.materials], ", ")
+            fail Unreadable { why: "no material `$key` in ${m.meshes[i].file} (it has: $known)" }
+        }
+    }
+    for k in 0..m.meshes[i].asset.materials.len() {
+        let own = m.meshes[i].asset.materials[k].clone()
+        let hidden = hide.contains(own.name)
+        let target = spec.materials.lookup(own.name) ?? own.name.clone()
+        let at = m.materials.find_index({ x => x.name == target })
+        if at is .Some(at) {
+            if !coated[at] && own.coat > 0.0 {
+                m.materials[at].coat = own.coat
+                m.materials[at].coat_roughness = own.coat_roughness
+            }
+        } else if hidden {
+            m.meshes[i].materials.push(Drawn { hidden })
+            continue
+        } else {
+            at = .Some(m.materials.len())
+            coated.push(true)
+            m.materials.push(own.as_material(target))
+        }
+        let index = at ?? 0
+        let texture = image_of(spec, own.name, read)?
+        // A material the recipe defines tints the texture; one made from the mesh is the texture.
+        let tint: Option<ig.math.Vec3> = if index < defined { .Some(m.materials[index].color) } else { .None }
+        m.meshes[i].materials.push(Drawn { material: .Some(index.to_u8()), tint, texture, hidden })
+    }
+}
+
+/// Which mesh of the recipe wears mesh `i`, where one does.
+priv fn body_of(specs: [Written<MeshSpec>], i: u64) -> Option<u64> fails { Unreadable } {
+    let body = specs[i].spec.worn.clone()?
+    let .Some(at) = std.slice.find_index(specs, { s => s.spec.name == body }) else {
+        fail Unreadable { why: "worn on `$body`, which is not a mesh of the recipe" }
+    }
+    if at == i || specs[at].spec.worn.is_some() {
+        fail Unreadable { why: "worn on `$body`: gear is worn on a body, not on itself or other gear" }
+    }
+    .Some(at)
+}
+
+/// What replaces the base colour of the mesh's material `name`.
+priv fn image_of(spec: MeshSpec, name: str, read: str -> Option<Vec<u8>>) -> Option<EncodedImage> fails { Unreadable } {
+    let image = spec.textures.lookup(name)?
+    let bytes = need(read(image), "texture $image not found")?
+    .Some(EncodedImage { name: image, bytes })
+}
+
+/// The model material `name` a mesh's own makes.
+priv fn MeshMaterial.as_material(m: MeshMaterial, name: str) -> Material {
+    let color = ig.math.vec3(m.base_color.x, m.base_color.y, m.base_color.z)
+    Material {
+        name: name.clone(),
+        color,
+        outline: color.scale(0.22),
+        roughness: m.roughness.clamp(0.0, 1.0),
+        metalness: m.metallic.clamp(0.0, 1.0),
+        subsurface: m.subsurface.clamp(0.0, 1.0),
+        coat: m.coat,
+        coat_roughness: m.coat_roughness,
+    }
+}
+
+// ---- materials -----------------------------------------------------------------------------------
+
+/// The material it is, its preset's factors where it leaves them out.
+priv fn resolve_material(m: MaterialSpec, name: str) -> Material fails { Unreadable } {
+    let color = try { ig.math.hex_linear(m.color)? } catch { e => fail Unreadable { why: "colour `${m.color}`: $e" } }
+    let base = if m.preset is .Some(p) { Preset.named(p)? } else { Preset { roughness: 0.8, layers: [] } }
+    let outline = color.scale(0.22)
+    if m.outline is .Some(c) {
+        outline = try { ig.math.hex_linear(c)? } catch { e => fail Unreadable { why: "outline `$c`: $e" } }
+    }
+    Material {
+        name: name.clone(),
+        color,
+        rim: m.rim.clamp(0.0, 1.0),
+        outline,
+        outline_width: m.outline_width.max(0.0),
+        roughness: (m.roughness ?? base.roughness).clamp(0.0, 1.0),
+        metalness: (m.metalness ?? base.metalness).clamp(0.0, 1.0),
+        subsurface: (m.subsurface ?? base.subsurface).clamp(0.0, 1.0),
+        sheen: (m.sheen ?? base.sheen).clamp(0.0, 1.0),
+        anisotropy: (m.anisotropy ?? base.anisotropy).clamp(0.0, 1.0),
+        coat: (m.coat ?? 0.0).clamp(0.0, 1.0),
+        coat_roughness: m.coat_roughness.clamp(0.02, 1.0),
+        emissive: m.emissive.max(0.0),
+        detail: if m.detail is .Some(layers) { resolve_layers(layers)? } else { base.layers },
+    }
+}
+
+// ---- parts, decals and cloth ---------------------------------------------------------------------
+
+priv fn Model.bone(m: Model, name: str, mirror: bool) -> u64 fails { Unreadable } {
+    let name = if mirror { mirror_name(name) } else { name.clone() }
+    need(m.skeleton.find(name), "unknown bone `$name`")?
+}
+
+priv fn Model.known_material(m: Model, name: str) -> u8 fails { Unreadable } {
+    if m.material(name) is .Some(i) { return i }
+    let known = std.text.join([x.name.clone() for x in m.materials], ", ")
+    fail Unreadable { why: "unknown material `$name` (known: $known)" }
+}
+
+@inline priv fn sided(v: ig.math.Vec3, mirror: bool) -> ig.math.Vec3 { if mirror { v.mirror_x() } else { v } }
+
+/// `p` in model space: an offset from `bone`'s joint, or another joint.
+priv fn Model.point(m: Model, p: Point, bone: u64, mirror: bool) -> ig.math.Vec3 fails { Unreadable } {
+    match p {
+        .Offset(o) => m.skeleton.bones[bone].at.add(sided(o, mirror)),
+        .Joint(name) => m.skeleton.bones[m.bone(name, mirror)?].at,
+        .JointOffset { joint, offset } => m.skeleton.bones[m.bone(joint, mirror)?].at.add(sided(offset, mirror)),
+    }
+}
+
+/// `v`, a length `what` that must be one.
+priv fn positive(what: str, v: f32) -> f32 fails { Unreadable } {
+    if v > 0.0 { v } else { fail Unreadable { why: "$what must be > 0" } }
+}
+
+@inline priv fn least(v: ig.math.Vec3) -> f32 { v.x.min(v.y).min(v.z) }
+
+/// The part `spec` is, on its own side or the other; not yet named, nor its layers there.
+priv fn Model.part(m: Model, spec: PartSpec, mirror: bool) -> Part fails { Unreadable } {
+    let bone = m.bone(spec.bone, mirror)?
+    let shape = match spec.shape {
+        .Sphere { c, r } => Shape.Sphere { c: m.point(c, bone, mirror)?, r: positive("r", r)? },
+        .Ellipsoid { c, r } => {
+            let _ = positive("r", least(r))?
+            Shape.Ellipsoid { c: m.point(c, bone, mirror)?, r }
+        }
+        .Capsule { a, b, r, rb } => Shape.RoundCone {
+            a: m.point(a, bone, mirror)?,
+            b: m.point(b, bone, mirror)?,
+            ra: positive("r", r)?,
+            rb: positive("rb", rb ?? r)?,
+        },
+        .Box { c, half, round } => {
+            let most = positive("half", least(half))?
+            Shape.Box { c: m.point(c, bone, mirror)?, half, round: round.clamp(0.0, most) }
+        }
+        .Cylinder { a, b, r, round } => Shape.Cylinder {
+            a: m.point(a, bone, mirror)?,
+            b: m.point(b, bone, mirror)?,
+            r: positive("r", r)?,
+            round: round.clamp(0.0, r),
+        },
+        .Torus { c, major, minor } => Shape.Torus {
+            c: m.point(c, bone, mirror)?,
+            major: positive("major", major)?,
+            minor: positive("minor", minor)?,
+        },
+    }
+    let rotation = Quat.IDENTITY
+    if spec.rotate is .Some(r) {
+        let side: f32 = if mirror { -1.0 } else { 1.0 }
+        rotation = Quat.from_euler(radians(r.x), radians(side * r.y), radians(side * r.z))
+    }
+    let material: Option<u8> = if spec.material is .Some(name) { .Some(m.known_material(name)?) } else { .None }
+    if material.is_none() && (spec.op == .Add || spec.op == .Paint) { fail Unreadable { why: "needs a `material`" } }
+    if spec.blend < 0.0 { fail Unreadable { why: "blend must be >= 0" } }
+    if spec.skin is .Some(offset) {
+        if spec.op != .Add || spec.shell.is_some() || spec.collider {
+            fail Unreadable { why: "`skin` is for an `add` part (no `shell`, not a `collider`)" }
+        }
+        if !(offset >= 0.0 && offset <= MAX_OFFSET) { fail Unreadable { why: "`skin` must be 0..$MAX_OFFSET m" } }
+    }
+    if spec.collider {
+        if spec.op != .Add || spec.shell.is_some() || spec.clip.is_some() {
+            fail Unreadable { why: "a `collider` must be a solid `add` part (no `shell`, no `clip`)" }
+        }
+        if shape is .Torus { .. } { fail Unreadable { why: "a torus cannot be a `collider` (use a capsule or a box)" } }
+    }
+    let clip: Option<Clip> = .None
+    if spec.clip is .Some(box) {
+        if least(box.half) <= 0.0 { fail Unreadable { why: "clip half extents must be > 0" } }
+        clip = .Some(Clip { c: m.point(box.c, bone, mirror)?, half: box.half })
+    }
+    Part {
+        name: "",
+        bone,
+        shape,
+        rotation,
+        material,
+        op: spec.op,
+        blend: spec.blend,
+        shell: if (spec.shell ?? 0.0) > 0.0 { spec.shell } else { .None },
+        skin: spec.skin,
+        collider: spec.collider,
+        clip,
+    }
+}
+
+priv fn Model.decal(m: Model, spec: DecalSpec, svg: str, source: str, mirror: bool) -> Decal fails { Unreadable } {
+    let bone = m.bone(spec.bone, mirror)?
+    let facing = sided(spec.facing, mirror).normalize_or_zero()
+    if facing == ig.math.Vec3.ZERO { fail Unreadable { why: "`facing` must not be zero" } }
+    // Make `up` perpendicular to `facing`, then right = up × facing (seen from the front).
+    let raw = sided(spec.up, mirror)
+    let up = raw.sub(facing.scale(raw.dot(facing))).normalize_or_zero()
+    if up == ig.math.Vec3.ZERO { fail Unreadable { why: "`up` must not be parallel to `facing`" } }
+    let materials: u32 = if spec.materials.is_empty() { std.u32.MAX } else { 0 }
+    for name in spec.materials { materials |= 1u32 << m.known_material(name)?.to_u32() }
+    if spec.size.x <= 0.0 || spec.size.y <= 0.0 || spec.depth <= 0.0 {
+        fail Unreadable { why: "size and depth must be > 0" }
+    }
+    Decal {
+        name: if mirror { "${spec.name}$MIRRORED" } else { spec.name.clone() },
+        svg: svg.clone(),
+        source: source.clone(),
+        bone,
+        origin: m.point(spec.at, bone, mirror)?,
+        facing,
+        up,
+        right: up.cross(facing),
+        size: spec.size,
+        depth: spec.depth,
+        materials,
+        pixels: std.num.clamp(spec.pixels, 16, 1024),
+        flip: mirror,
+    }
+}
+
+/// Which way a panel faces (forwards if not said).
+priv fn panel_facing(given: Option<ig.math.Vec3>, mirror: bool) -> ig.math.Vec3 fails { Unreadable } {
+    let way = sided(given ?? ig.math.Vec3.Z, mirror).normalize_or_zero()
+    if way == ig.math.Vec3.ZERO { fail Unreadable { why: "`facing` must not be zero" } }
+    way
+}
+
+priv fn Model.piece(m: Model, spec: PieceSpec, mirror: bool) -> Piece fails { Unreadable } {
+    let bone = m.bone(spec.bone, mirror)?
+    let spacing = spec.spacing ?? 0.04
+    if !(spacing >= 0.01 && spacing <= 0.5) { fail Unreadable { why: "`spacing` must be within 0.01..0.5" } }
+    let panel = match spec.shape {
+        .Tube { a, b, r, rb, arc, facing } => {
+            let from = r.pair()
+            let to = if rb is .Some(r) { r.pair() } else { from }
+            if from.x.min(from.y).min(to.x).min(to.y) <= 0.0 { fail Unreadable { why: "tube radii must be > 0" } }
+            let a = m.point(a, bone, mirror)?
+            let b = m.point(b, bone, mirror)?
+            if b.distance(a) < spacing * 0.5 { fail Unreadable { why: "tube `a` and `b` are too close" } }
+            let part: Option<ig.math.Vec2> = .None
+            if arc is .Some(way) {
+                let span = (way.y - way.x).abs()
+                if span < 1.0 || span > 360.0 { fail Unreadable { why: "`arc` must span 1..360 degrees" } }
+                // Mirrored: angles towards the model's left turn to its right.
+                part = .Some(if mirror {
+                    ig.math.vec2(radians(-way.y), radians(-way.x))
+                } else {
+                    ig.math.vec2(radians(way.x), radians(way.y))
+                })
+            }
+            Panel.Tube { a, b, r: from, rb: to, arc: part, facing: panel_facing(facing, mirror)? }
+        }
+        .Strip { along, width, width_end, facing } => {
+            if along.len() < 2 { fail Unreadable { why: "a strip needs at least two points `along`" } }
+            let end = width_end ?? width
+            if width <= 0.0 || end <= 0.0 { fail Unreadable { why: "strip widths must be > 0" } }
+            let points: Vec<ig.math.Vec3> = []
+            for p in along { points.push(m.point(p, bone, mirror)?) }
+            Panel.Strip { along: points, width, width_end: end, facing: panel_facing(facing, mirror)? }
+        }
+    }
+    Piece {
+        name: if mirror { "${spec.name}$MIRRORED" } else { spec.name.clone() },
+        bone,
+        material: m.known_material(spec.material)?,
+        panel,
+        spacing,
+        pin: (spec.pin ?? 0.0).max(0.0),
+        params: spec.params()?,
+        file: "",
+    }
+}

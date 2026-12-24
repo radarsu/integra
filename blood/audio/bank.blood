@@ -1,0 +1,435 @@
+/// A game's sounds checked and indexed ([[Bank]]): sounds, buses, samples and events by number, so
+/// nothing is looked up by name while the game runs.
+///
+/// **Recordings** are the game's to load: the bank knows each by name and length ([[Recorded]]) before
+/// it is checked, and the game decodes its samples when it has them ([[Preparation.recording]]), so a
+/// bank can be checked and played before every recording has been fetched. An event is had by its name
+/// ([[Bank.key]]) or by a chain of names tried most particular first ([[Bank.resolve]]: worked out once,
+/// not every frame). A game that fetches its libraries' files as they are wanted adds each to the bank
+/// as it comes ([[Bank.add]]) and takes it out once let go ([[Bank.remove]]); what the bank holds keeps
+/// its numbers throughout, so a mixer holding samples by them goes on as it was, and an event taken out
+/// and added again is the same event.
+namespace ig.audio
+
+/// A sound, by its number in the bank.
+@derive(Copy, Eq, Show)
+pub struct SoundId { pub index: u32 }
+
+/// An event, by its number in the bank: what its name or a chain of names comes to, kept for the bank's
+/// life (an event taken out and added again comes back to its own).
+@derive(Copy, Eq, Show)
+pub struct EventId { pub index: u32 }
+
+/// What names an event to the bank: its name, its number (or none: nothing), or what a chain came to
+/// (nothing, unless it came to one).
+pub trait EventKey {
+    /// Its number, if the bank has it now.
+    fn id(key: Self, bank: Bank) -> Option<EventId>;
+}
+
+impl EventKey for str {
+    fn id(key: str, bank: Bank) -> Option<EventId> { bank.key(key) }
+}
+
+impl EventKey for EventId {
+    fn id(key: EventId, bank: Bank) -> Option<EventId> { if bank.here(key) { .Some(key) } else { .None } }
+}
+
+impl EventKey for Option<EventId> {
+    fn id(key: Option<EventId>, bank: Bank) -> Option<EventId> {
+        if key is .Some(event) { event.id(bank) } else { .None }
+    }
+}
+
+impl EventKey for Resolved {
+    fn id(key: Resolved, bank: Bank) -> Option<EventId> {
+        if key is .Named { event, .. } && bank.here(event) { .Some(event) } else { .None }
+    }
+}
+
+/// A duck, as the bank keeps it: its depth on every bus, by the mixer's bus number.
+@derive(Copy, Eq, Show)
+pub struct Duck { pub depth: [f32; 8], pub attack: f32, pub hold: f32, pub release: f32 }
+
+/// A layer of an event, checked: as [[LayerDef]] has it.
+pub struct Layer {
+    pub sounds: Vec<SoundId>
+    pub delay: f32
+    pub volume: f32
+    pub pitch: Span
+    pub chance: f32
+    pub within: Option<Span>
+    pub beyond: Option<Span>
+    pub who: Who
+}
+
+/// How loud it is heard by a listener `distance` metres away (its `within` and `beyond`).
+pub fn Layer.reach(l: Layer, distance: f32) -> f32 {
+    let near = if l.within is .Some(s) { 1.0 - ig.math.smoothstep(s.from, s.to, distance) } else { 1.0 }
+    let far = if l.beyond is .Some(s) { ig.math.smoothstep(s.from, s.to, distance) } else { 1.0 }
+    near * far
+}
+
+/// An event by its number: its layers and every sound any of them may make, while it is here.
+priv struct Event { name: str, here: bool = false, layers: Vec<Layer> = [], sounds: Vec<SoundId> = [] }
+
+/// A sound as the bank keeps it.
+pub struct Sound {
+    pub name: str
+    pub def: SoundDef
+    pub bus: u32
+    /// Whether its bus is heard in the world.
+    pub world: bool
+    /// Its variants' samples.
+    pub samples: Vec<u32>
+    pub shape: Shape
+    pub duck: Option<Duck>
+}
+
+/// A sample to make: a recipe's variant, or a recording.
+@derive(Eq, Hash, Show)
+pub enum SampleSpec { Recipe { recipe: str, seed: u64 }, Recording { name: str } }
+
+/// A library, checked and indexed.
+pub struct Bank {
+    pub sounds: Vec<Sound> = []
+    priv by_name: Map<str, SoundId> = Map.new()
+    /// The sounds taken out, by name: their numbers, kept for them to come back to.
+    priv retired: Map<str, SoundId> = Map.new()
+    /// The buses and their names, in their mixer order.
+    pub buses: Vec<(str, BusDef)>
+    /// Every sample the sounds need, by number.
+    pub samples: Vec<SampleSpec> = []
+    priv sample_ids: Map<SampleSpec, u32> = Map.new()
+    priv recipes: Map<str, Recipe> = Map.new()
+    priv recordings: Map<str, Recorded>
+    /// Every event name the bank has had, by its number (kept when it is taken out).
+    priv keys: Map<str, EventId> = Map.new()
+    priv events: Vec<Event> = []
+    /// What an event it does not have is.
+    priv none: Event = Event { name: "" }
+    /// What chains of names came to, until an event is added or taken out.
+    priv resolved: Kept = Kept {}
+    /// How walls and the ways round them take sound away.
+    pub hearing: Hearing
+}
+
+/// Most variants a sound has.
+priv const VARIANTS: u64 = 16
+
+/// The bank of `library`, its recordings those of `recordings` (how long each is).
+pub fn Bank.new(move library: Library, move recordings: Map<str, Recorded>) -> Bank fails { Error } {
+    if library.buses.len() > BUSES { fail Error { why: "${library.buses.len()} buses: at most $BUSES" } }
+    let buses = sorted(std.mem.take(mut library.buses))
+    let bank = Bank { buses, recordings, hearing: library.hearing ?? Hearing {} }
+    library.hearing = .None
+    bank.add(move library)?
+    bank
+}
+
+/// Its entries in name order: what numbers are given in.
+priv fn sorted<V>(move m: Map<str, V>) -> Vec<(str, V)> {
+    let entries = m.into_entries()
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    entries
+}
+
+/// Its keys in order.
+priv fn names_of<V>(m: Map<str, V>) -> Vec<str> {
+    let names = m.keys()
+    names.sort()
+    names
+}
+
+/// `library`'s recipes, sounds and events added to the bank, checked against the buses and the
+/// recordings the bank was made with. What the bank had keeps its numbers; a new sound or sample takes
+/// the next (a sound taken out before, its own again), so a mixer holding samples by number goes on as
+/// it was. Its buses must be none (a mixer's are set when it is made), and a name the bank has already
+/// is an error. Nothing is added unless all of it is.
+pub fn Bank.add(mut b: Bank, move library: Library) fails { Error } {
+    b.check(library)?
+    for (name, recipe) in move std.mem.take(mut library.recipes).into_entries() {
+        b.recipes.insert(move name, move recipe)
+    }
+    for (name, def) in move sorted(std.mem.take(mut library.sounds)) {
+        let bus = b.bus(def.bus) ?? 0
+        let samples: Vec<u32> = []
+        for spec in move specs(name, def) {
+            if !b.sample_ids.contains(spec) {
+                b.sample_ids.insert(spec.clone(), b.samples.len().to_u32())
+                b.samples.push(spec.clone())
+            }
+            samples.push(b.sample_ids.get_cloned(spec) ?? 0)
+        }
+        let world = b.buses[bus.to_u64()].1.world
+        let sound = Sound { name: name.clone(), bus, world, samples, shape: def.shape(), duck: b.duck(def), def }
+        let id = b.retired.remove(name) ?? SoundId { index: b.sounds.len().to_u32() }
+        if id.index < b.sounds.len() { b.sounds[id.index.to_u64()] = move sound } else { b.sounds.push(move sound) }
+        b.by_name.insert(move name, id)
+    }
+    for (name, def) in move sorted(std.mem.take(mut library.events)) {
+        if !b.keys.contains(name) {
+            b.keys.insert(name.clone(), EventId { index: b.events.len().to_u32() })
+            b.events.push(Event { name: name.clone() })
+        }
+        let i = (b.keys.get_cloned(name) ?? EventId { index: 0 }).index.to_u64()
+        b.events[i] = b.event_from(move name, def)
+    }
+    b.resolved.came.clear()
+}
+
+/// The event `def` writes, its sounds all known.
+priv fn Bank.event_from(b: Bank, move name: str, def: EventDef) -> Event {
+    let layers: Vec<Layer> = []
+    let every: Vec<SoundId> = []
+    for d in def.layers {
+        let sounds: Vec<SoundId> = []
+        for name in d.sound.all { if b.by_name.get_cloned(name) is .Some(id) { sounds.push(id) } }
+        for id in sounds { if !every.contains(id) { every.push(id) } }
+        layers.push(Layer { sounds, delay: d.delay, volume: d.volume, pitch: d.pitch, chance: d.chance,
+            within: d.within, beyond: d.beyond, who: d.who })
+    }
+    Event { name, here: true, layers, sounds: every }
+}
+
+/// The samples sound `name` needs.
+priv fn specs(name: str, def: SoundDef) -> Vec<SampleSpec> {
+    if def.recipe.is_empty() {
+        return Vec.from_fn(def.recordings.len()) { i => SampleSpec.Recording(def.recordings[i].clone()) }
+    }
+    // Its own name too: two sounds made of one recipe do not sound alike.
+    let seed = ig.math.fnv64("${def.recipe}/$name")
+    Vec.from_fn(def.variants.to_u64()) { v => SampleSpec.Recipe { recipe: def.recipe.clone(), seed: seed ^ v } }
+}
+
+/// The duck of a checked sound.
+priv fn Bank.duck(b: Bank, def: SoundDef) -> Option<Duck> {
+    if def.duck is .Some(d) {
+        let depth: [f32; 8] = [0.0; 8]
+        for i in 0..b.buses.len() { if d.buses.get_cloned(b.buses[i].0) is .Some(amount) { depth[i] = amount } }
+        return .Some(Duck { depth, attack: d.attack, hold: d.hold, release: d.release })
+    }
+    .None
+}
+
+/// Fails with the first thing wrong with adding `library`.
+priv fn Bank.check(b: Bank, library: Library) fails { Error } {
+    if !library.buses.is_empty() {
+        fail Error { why: "bus `${library.buses.keys_view()[0]}`: a bank's buses are set when it is made" }
+    }
+    if library.hearing is .Some(_) { fail Error { why: "`hearing`: a bank's hearing is set when it is made" } }
+    for name in names_of(library.recipes) {
+        let .Some(recipe) = library.recipes.get_view(name) else { continue }
+        if b.recipes.contains(name) { fail Error { why: "recipe `$name` is defined twice" } }
+        if (try recipe.check()) is .Err(e) { fail Error { why: "recipe `$name`: ${e.why}" } }
+    }
+    for name in names_of(library.sounds) {
+        let .Some(def) = library.sounds.get_view(name) else { continue }
+        if b.wrong_sound(library, name, def) is .Some(why) { fail Error { why: "sound `$name`: $why" } }
+    }
+    for name in names_of(library.events) {
+        let .Some(def) = library.events.get_view(name) else { continue }
+        if b.key(name) is .Some(_) { fail Error { why: "event `$name` is defined twice" } }
+        for i in 0..def.layers.len() {
+            if b.wrong_layer(library, def.layers[i]) is .Some(why) {
+                fail Error { why: "event `$name`: layer $i: $why" }
+            }
+        }
+    }
+}
+
+/// What is wrong with sound `name` of `library`, if anything.
+priv fn Bank.wrong_sound(b: Bank, library: Library, name: str, def: SoundDef) -> Option<str> {
+    if b.by_name.contains(name) { return .Some("it is defined twice") }
+    if def.recipe.is_empty() == def.recordings.is_empty() { return .Some("needs a recipe or recordings, not both") }
+    // Its shortest variant: `peak` must fall within every one of them.
+    let shortest = std.f32.INFINITY
+    if def.recipe.is_empty() {
+        if def.recordings.len() > VARIANTS { return .Some("at most $VARIANTS recordings") }
+        for r in def.recordings {
+            let .Some(known) = b.recordings.get_view(r) else { return .Some("no recording `$r`") }
+            shortest = shortest.min(known.seconds())
+        }
+    } else {
+        let own = library.recipes.get_view(def.recipe)
+        let .Some(recipe) = (if own is .Some(_) { own } else { b.recipes.get_view(def.recipe) }) else {
+            return .Some("no recipe `${def.recipe}`")
+        }
+        if def.looping && !recipe.loops() {
+            return .Some("it loops, but recipe `${def.recipe}` is not made to (`loop`)")
+        }
+        if def.variants < 1 || def.variants > VARIANTS { return .Some("variants must be 1 to $VARIANTS") }
+        shortest = recipe.length
+    }
+    if b.bus(def.bus) is .None { return .Some("no bus `${def.bus}`") }
+    if !(def.near > 0.0 && def.far > def.near) { return .Some("needs 0 < near < far") }
+    if !(def.pitch.from > 0.0 && def.pitch.to >= def.pitch.from) {
+        return .Some("its pitch range must be positive and rising")
+    }
+    if !is_share(def.vary) { return .Some("`vary` is a share, 0 to 1") }
+    if !(def.peak >= 0.0 && def.peak < shortest) {
+        return .Some("its `peak` must be within every one of its samples (0 to $shortest s)")
+    }
+    if def.duck is .Some(d) {
+        for (bus, amount) in d.buses.entries() {
+            if b.bus(bus) is .None { return .Some("it ducks bus `$bus`, which there is none of") }
+            if !is_share(amount) { return .Some("it ducks `$bus` by $amount: a share, 0 to 1") }
+        }
+        if !(is_wait(d.attack) && is_wait(d.hold) && is_wait(d.release) && d.release > 0.0) {
+            return .Some("its duck's attack and hold are 0 to 10 s, its release above 0")
+        }
+    }
+    .None
+}
+
+priv fn is_share(x: f32) -> bool { x >= 0.0 && x <= 1.0 }
+
+/// Seconds a data file may ask to wait.
+priv fn is_wait(x: f32) -> bool { x >= 0.0 && x <= 10.0 }
+
+/// What is wrong with a layer of an event of `library`, if anything.
+priv fn Bank.wrong_layer(b: Bank, library: Library, d: LayerDef) -> Option<str> {
+    if d.sound.all.is_empty() { return .Some("names no sound") }
+    for n in d.sound.all { if !b.by_name.contains(n) && !library.sounds.contains(n) { return .Some("no sound `$n`") } }
+    if !is_wait(d.delay) { return .Some("its delay ${d.delay} is not within 0..10 s") }
+    if !(d.volume >= 0.0 && d.volume.is_finite()) { return .Some("its volume must be 0 or more") }
+    if !(d.pitch.from > 0.0 && d.pitch.to >= d.pitch.from && d.pitch.to.is_finite()) {
+        return .Some("its pitch range must be positive and rising")
+    }
+    if !is_share(d.chance) { return .Some("its chance is a share, 0 to 1") }
+    if d.within is .Some(s) && !rises(s, 0.0) { return .Some("`within` needs two rising distances from 0") }
+    if d.beyond is .Some(s) && !rises(s, 0.0) { return .Some("`beyond` needs two rising distances from 0") }
+    .None
+}
+
+/// The events, sounds and recipes `library` defines taken out of the bank (the file a game added them
+/// from, let go): no event or name finds them from now on. Their numbers are kept for them alone (added
+/// again, each comes back to its own), so a voice still playing one plays out; their samples stay known
+/// (what the mixer holds of them is the game's to let go).
+pub fn Bank.remove(mut b: Bank, library: Library) {
+    for name in library.recipes.keys_view() { let _ = b.recipes.remove(name) }
+    for name in library.events.keys_view() {
+        if b.keys.get_cloned(name) is .Some(id) {
+            let i = id.index.to_u64()
+            b.events[i] = Event { name: name.clone() }
+        }
+    }
+    for name in library.sounds.keys_view() {
+        if b.by_name.remove(name) is .Some(id) { b.retired.insert(name.clone(), id) }
+    }
+    b.resolved.came.clear()
+}
+
+/// A sound by name.
+pub fn Bank.sound(b: Bank, name: str) -> Option<SoundId> { b.by_name.get_cloned(name) }
+
+/// Sound `id`.
+@inline pub fn Bank.get(b: Bank, id: SoundId) -> view Sound { b.sounds[id.index.to_u64()] }
+
+/// The event named `key`, if the data names it now (an event of no layers too).
+pub fn Bank.key(b: Bank, key: str) -> Option<EventId> {
+    if b.keys.get_cloned(key) is .Some(id) && b.here(id) { .Some(id) } else { .None }
+}
+
+/// Whether event `id` is in the bank now.
+priv fn Bank.here(b: Bank, id: EventId) -> bool { id.index < b.events.len() && b.events[id.index.to_u64()].here }
+
+/// What `chain` comes to: the first of its names the data names (an event of no layers too: silent on
+/// purpose, it stops the chain), most particular first, unless a name before it is one the game waits for
+/// (`pending`: an event of a file of its own not added yet), and then [[Resolved]]'s `Pending`. Worked
+/// out once, kept until an event is added or taken out: `pending` is asked only then, so what it says may
+/// change only as a file the game waits for is added or taken out.
+pub fn Bank.resolve(mut b: Bank, chain: Chain, pending: str -> bool) -> Resolved {
+    let hash = chain_hash(chain)
+    if kept(b.resolved, hash, chain) is .Some(r) { return r }
+    let came = Resolved.Unnamed
+    for i in 0..chain.len {
+        let name = chain.name(i)
+        if b.key(name) is .Some(event) {
+            came = .Named { event, name: i }
+            break
+        }
+        if pending(name) {
+            came = .Pending
+            break
+        }
+    }
+    keep(mut b.resolved, hash, chain, came)
+    came
+}
+
+/// The name of event `id` (one taken out too).
+pub fn Bank.name(b: Bank, id: EventId) -> view str { b.events[id.index.to_u64()].name }
+
+/// Whether the data names event `key`, even as one silent on purpose (no layers).
+pub fn Bank.names<K: EventKey>(b: Bank, key: K) -> bool { key.id(b) is .Some(_) }
+
+/// Every sound event `key` may make, each once, in the order its layers name them (none if the data
+/// names none).
+pub fn Bank.event<K: EventKey>(b: Bank, key: K) -> [SoundId] {
+    if key.id(b) is .Some(id) { b.events[id.index.to_u64()].sounds } else { b.none.sounds }
+}
+
+/// Event `key`'s layers (one for an event naming a sound or several).
+pub fn Bank.layers<K: EventKey>(b: Bank, key: K) -> [Layer] {
+    if key.id(b) is .Some(id) { b.events[id.index.to_u64()].layers } else { b.none.layers }
+}
+
+/// The names of the events the data has, in order.
+pub fn Bank.events(b: Bank) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in b.events { if e.here { names.push(e.name.clone()) } }
+    names.sort()
+    names
+}
+
+/// The number of bus `name`.
+pub fn Bank.bus(b: Bank, name: str) -> Option<u32> {
+    for i in 0..b.buses.len() { if b.buses[i].0 == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Prepares sample `id` for a mixer rendering at `rate`, if it is a recipe's; a recording is prepared
+/// from its file ([[Preparation.recording]], with [[Bank.recording]]).
+pub fn Bank.prepare(b: Bank, id: u32, rate: f32) -> Option<Preparation> {
+    if id < b.samples.len() && b.samples[id.to_u64()] is .Recipe { recipe, seed } {
+        if b.recipes.get_view(recipe) is .Some(r) { return .Some(Preparation { render: Render.new(r, seed, rate) }) }
+    }
+    .None
+}
+
+/// Sample `id`'s recording, by name and as the bank knows it, if it is one.
+pub fn Bank.recording(b: Bank, id: u32) -> Option<(str, Recorded)> {
+    if id < b.samples.len() && b.samples[id.to_u64()] is .Recording(name) {
+        if b.recordings.get_cloned(name) is .Some(r) { return .Some((name.clone(), r)) }
+    }
+    .None
+}
+
+/// One sample being prepared for the mixer: a recipe rendered, or a recording decoded, either in bounded
+/// steps so the game can spread the work over frames.
+pub struct Preparation {
+    /// What a recording must come out as.
+    priv recorded: Option<Recorded> = .None
+    priv decoding: Decoding = Decoding {}
+    priv render: Render = Render {}
+}
+
+/// A recording's FLAC file, to decode into what the bank knows it as (`recorded`).
+pub fn Preparation.recording(move file: Vec<u8>, recorded: Recorded) -> Preparation fails { Error } {
+    Preparation { recorded: .Some(recorded), decoding: Decoding.new(move file)? }
+}
+
+/// About `frames` more frames made; whether it is done.
+pub fn Preparation.step(mut p: Preparation, frames: u64) -> bool fails { Error } {
+    if p.recorded is .Some(_) { p.decoding.step(frames)? } else { p.render.step(frames) }
+}
+
+/// The sample, what is left of it made now. A recording that decodes to other than the bank knows it as
+/// is an error.
+pub fn Preparation.finish(mut p: Preparation) -> Pcm fails { Error } {
+    let .Some(known) = p.recorded else { return p.render.finish() }
+    let pcm = p.decoding.finish()?
+    if pcm.recorded() != known { fail Error { why: "decoded as ${pcm.recorded()}, known as $known" } }
+    pcm
+}

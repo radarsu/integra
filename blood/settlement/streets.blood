@@ -1,0 +1,188 @@
+/// The streets: the landmarks off the roads and the ways to them, streets grown into every part of town, and loops
+/// that close dead ends into blocks.
+namespace ig.settlement
+
+/// Sites for the landmarks that stand off the roads (hilltops, lookouts), claimed before the streets grow, and joined
+/// to the network.
+priv fn site_landmarks(mut p: Planner) {
+    for l in 0..p.recipe.landmarks.len() {
+        if !(p.recipe.landmarks[l].at is .Hilltop | .Lookout) { continue }
+        let archetype = must(p.recipe.archetype(p.recipe.landmarks[l].archetype))
+        let count = p.recipe.landmarks[l].count.to_u64()
+        let clear = p.recipe.landmarks[l].clear
+        let across = ig.terrain.max(
+            p.recipe.archetypes[archetype].width.high, p.recipe.archetypes[archetype].depth.high,
+        )
+        let half = across * 0.5 + 1.0
+        let most_rise = rise_taken(p, archetype)
+        let separation: f32 = if p.recipe.landmarks[l].at is .Lookout { 50.0 } else { 40.0 }
+        let placed: Vec<u32> = []
+        for n in high_ground(p, l, archetype, half) {
+            if placed.len() >= count { break }
+            let at = p.pos(n)
+            if (placed.any({ q => node_distance(p, q, n) < separation })) { continue }
+            if !is_clear_of_sites(p, at, across * 0.5, clear) { continue }
+            let ground = Rect.round(at, ig.math.vec2(half, half))
+            let under = p.ground_under(ground)
+            if under.wet > 0.0 || under.high - under.low > most_rise || !p.rect_free(ground, [], false) { continue }
+            // Facing the core: the axis it lies most along.
+            let facing = facing_towards(on_ground(p.core).sub(at))
+            p.claim_rect(ground, .Building)
+            if p.recipe.landmarks[l].road is .Some(road) {
+                // The road comes to the front.
+                let front = at.add(forward(facing).scale(half + 1.5))
+                let kind_index = must(p.recipe.road(road))
+                let node = p.node_at(front.x, front.y)
+                if !join_to_network(mut p, kind_index, node) { continue }
+            }
+            p.landmark_sites.push(LandmarkSite { landmark: l, at, facing })
+            placed.push(n)
+        }
+    }
+}
+
+/// The free, dry nodes landmark `l` (of `archetype`, `half` across from its middle) may stand on, the highest first;
+/// or, where being seen counts, the highest of them ranked by that too.
+priv fn high_ground(p: Planner, l: u64, archetype: u64, half: f32) -> Vec<u32> {
+    let landmark = p.recipe.landmarks[l]
+    let found: Vec<(u32, u32)> = []
+    for n in 0..p.nodes.len().to_u32() {
+        if !(p.claim_of(n) is .Free) || p.wet(n) || !is_within_map(p, n, half + 4.0) { continue }
+        if !landmark.distance.holds(p.from_core(n)) { continue }
+        let h = p.height(n)
+        if landmark.at is .Lookout {
+            // A local top: nothing higher within 12 m.
+            let around = p.samples_in(Rect.round(p.pos(n), ig.math.vec2(12.0, 12.0)))
+            let is_top = around.all({ i, j => !(p.land.ground.heights.get(i, j) > h + 0.05) })
+            if !is_top { continue }
+        }
+        found.push((ig.terrain.order_key(-h), n))
+    }
+    found.sort_unstable()
+    if landmark.seen > 0.0 {
+        let views = salience_points(p)
+        let a = p.recipe.archetypes[archetype]
+        let top = a.floors.most.to_f32() * a.floor_height
+        found.truncate(SALIENT)
+        for one in mut found {
+            let n = one.1
+            let at = p.pos(n)
+            let h = p.height(n)
+            let seen = seen_from(p, views, ig.math.vec3(at.x, h + top, at.y))
+            one = (ig.terrain.order_key(-(h + landmark.seen * seen)), n)
+        }
+        found.sort_unstable()
+    }
+    found.map({ f => f.1 })
+}
+
+/// Grow the streets, pass by pass: every place that wants a road (in reach, gentle enough, dry, free, and at least
+/// `spacing` from any road), nearest the core first, joined to the network the cheapest way.
+priv fn grow_streets(mut p: Planner) {
+    for g in 0..p.recipe.growth.len() {
+        let kind_index = must(p.recipe.road(p.recipe.growth[g].road))
+        let spacing = p.recipe.growth[g].spacing
+        for n in growth_places(p, p.recipe.growth[g]) {
+            if p.road_distance[n.to_u64()] < spacing || !(p.claim_of(n) is .Free) { continue }
+            let search = p.search(
+                p.recipe.roads[kind_index], [n], { m => p.on_road[m.to_u64()] != 0 }, spacing * 6.0,
+                { m => p.open_for_roads(m) },
+            )
+            let .Some(end) = search.found else { continue }
+            let path = search.path(end)
+            path.reverse()
+            let _ = add_road(mut p, kind_index, path)
+        }
+    }
+}
+
+/// The places a pass of growth wants roads at, nearest the core first.
+priv fn growth_places(p: Planner, pass: StreetGrowth) -> Vec<u32> {
+    let found: Vec<(u32, u32)> = []
+    for n in 0..p.nodes.len().to_u32() {
+        if !(p.claim_of(n) is .Free) || !is_within_map(p, n, 6.0) { continue }
+        let is_fit = if p.wet(n) { pass.water && water_depth(p, n) <= p.recipe.grading.piles } else {
+            !pass.water && slope_of(p, n) <= pass.max_slope
+        }
+        let d = p.from_core(n)
+        if is_fit && pass.reach.holds(d) && is_on_side(p, pass.side, n) { found.push((ig.terrain.order_key(d), n)) }
+    }
+    found.sort_unstable()
+    found.map({ f => f.1 })
+}
+
+/// How deep the water is over node `n`, metres (0 on land).
+priv fn water_depth(p: Planner, n: u32) -> f32 {
+    let (i, j) = p.nodes.sample(n)
+    let lake = p.land.hydrology.lake.get(i, j)
+    if lake == 0 { return 0.0 }
+    p.land.hydrology.lakes[lake.to_u64() - 1].level - p.land.ground.heights.get(i, j)
+}
+
+/// Join dead ends to nearby roads that are far away by road, so streets make blocks.
+priv fn join_loops(mut p: Planner) {
+    let .Some(spec) = p.recipe.loops else { return }
+    let kind_index = must(p.recipe.road(spec.road))
+    let reach = spec.reach
+    let detour = spec.detour
+    for r in 0..p.roads.len() {
+        let last = p.roads[r].points[p.roads[r].points.len() - 1]
+        let end = p.node_at(last.x, last.z)
+        if !is_dead_end(p, r.to_u32(), end) { continue }
+        // How far every road node is from the end, by road.
+        let along = along_roads(p, end, reach * detour * 1.5)
+        let search = p.search(
+            p.recipe.roads[kind_index], [end], { m => is_worth_joining(p, end, m, along, reach, detour) }, reach * 2.5,
+            { m =>
+                p.open_for_roads(m)
+                    && (p.on_road[m.to_u64()] == 0 || is_worth_joining(p, end, m, along, reach, detour))
+            },
+        )
+        let .Some(to) = search.found else { continue }
+        let _ = add_road(mut p, kind_index, search.path(to))
+    }
+}
+
+/// Whether node `m` is on a road within `reach` of `end`, whose way round by road (`along`) is over `detour` times as
+/// long.
+priv fn is_worth_joining(p: Planner, end: u32, m: u32, along: Vec<f32>, reach: f32, detour: f32) -> bool {
+    if p.on_road[m.to_u64()] == 0 { return false }
+    let straight = node_distance(p, end, m)
+    straight <= reach && straight >= p.nodes.cell * 3.0 && along[m.to_u64()] > straight * detour
+}
+
+/// Whether the end of road `road` at `end` leads nowhere: no other road within a step.
+priv fn is_dead_end(p: Planner, road: u32, end: u32) -> bool {
+    let is_others = p.on_road[end.to_u64()] != 0 && p.on_road[end.to_u64()] != road + 1
+    if is_others || p.from_core(end) <= p.recipe.core.plaza + p.nodes.cell * 1.5 { return false }
+    each_step(p.nodes, end, { n, _s =>
+        let on = p.on_road[n.to_u64()]
+        is_others = is_others || (on != 0 && on != road + 1)
+    })
+    if is_others { return false }
+    let at = p.pos(end)
+    p.sites.all({ s => on_ground(s.at).sub(at).length_squared() > (s.radius + 3.0) * (s.radius + 3.0) })
+}
+
+/// Metres from `from` to every road node along the roads, up to `limit` (`std.f32.MAX` beyond).
+priv fn along_roads(p: Planner, from: u32, limit: f32) -> Vec<f32> {
+    let cost: Vec<f32> = Vec.filled(p.nodes.len(), std.f32.MAX)
+    let front = frontier()
+    cost[from.to_u64()] = 0.0
+    look_later(mut front, 0.0, from)
+    while look_next(mut front) is .Some(top) {
+        let (key, node) = top
+        let c = cost[node.to_u64()]
+        if ig.terrain.order_key(c) != key || c > limit { continue }
+        each_step(p.nodes, node, { next, s =>
+            if p.on_road[next.to_u64()] != 0 {
+                let total = c + p.nodes.cell * s.length
+                if total < cost[next.to_u64()] {
+                    cost[next.to_u64()] = total
+                    look_later(mut front, total, next)
+                }
+            }
+        })
+    }
+    cost
+}

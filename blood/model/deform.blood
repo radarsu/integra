@@ -1,0 +1,775 @@
+/// How skinned meshes deform: the skinning the renderer's shaders do on the CPU, what baking prepares
+/// for it, and a measure of how well a baked model keeps its shape around its joints across a range of
+/// poses ([[measure]]).
+///
+/// **Skinning with optimised centres of rotation** (Le & Hodgins, "Real-time Skeletal Skinning with
+/// Optimized Centers of Rotation", 2016): each vertex turns by the blend of its bones' rotations
+/// (quaternions, as dual-quaternion skinning does, so twisting forearms and bending elbows keep their
+/// volume: no candy wrapper, no pinched joint) about its own centre of rotation, which goes where linear
+/// blending takes it. The centre ([[Vertex.centre]], baked) is the area-weighted average of the surface
+/// whose weights are like the vertex's: on a joint's band it sits on the bone's axis inside the limb, so
+/// the band rolls round the joint like a sleeve instead of bulging out as dual quaternions do when a
+/// shoulder or knee bends far, or collapsing as linear blending does. A vertex on one bone moves rigidly
+/// with it, whatever its centre. Linear and dual-quaternion [[Skinning]] are here for comparison.
+///
+/// **Clothes follow the skin** ([[finish_parts]]): a surface baked from parts that sits on an imported
+/// body (a sleeve, trousers, a collar) takes the weights of the body's surface under it, so cloth and
+/// skin move as one and the skin culled under the cloth never shows through; parts standing away from the
+/// body (gear, a scabbard, a hat brim) keep the weights their blends gave.
+namespace ig.model
+
+/// How a vertex's bone transforms combine.
+@derive(Copy, Eq, Show)
+pub enum Skinning {
+    /// The weighted average of the bones' matrices.
+    Linear
+    DualQuaternion
+    /// Blended rotation about the vertex's centre of rotation (what the renderer does).
+    CentreOfRotation
+}
+
+/// Rest → posed model space, per bone ([[skinning]]), for a one-off pose.
+pub fn bone_skinning(pose: Pose, skeleton: Skeleton) -> Vec<Rigid> {
+    let joints: Vec<Rigid> = []
+    let out: Vec<Rigid> = []
+    pose.skinning_into(skeleton, mut joints, mut out)
+    out
+}
+
+priv const NO_TURN: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+
+@inline
+priv fn Quat.add_scaled(q: Quat, o: Quat, k: f32) -> Quat {
+    Quat { x: q.x + o.x * k, y: q.y + o.y * k, z: q.z + o.z * k, w: q.w + o.w * k }
+}
+
+/// Bone `joint`'s transform; one the skeleton lacks stays at rest.
+@inline
+priv fn bone_of(bones: [Rigid], joint: u8) -> Rigid {
+    if joint.to_u64() < bones.len() { bones[joint.to_u64()] } else { Rigid.IDENTITY }
+}
+
+/// Where the weighted average of the bones' transforms takes `p`.
+@inline
+priv fn linear_point(bones: [Rigid], joints: [u8; 4], w: [f32; 4], p: ig.math.Vec3) -> ig.math.Vec3 {
+    let sum = ig.math.Vec3.ZERO
+    for s in 0u64..4 {
+        if w[s] > 0.0 { sum = sum.add(bone_of(bones, joints[s]).apply(p).scale(w[s])) }
+    }
+    sum
+}
+
+/// `p` turned about `centre` by the blend of the bones' rotations, each the short way round from the
+/// first, and carried where [[linear_point]] takes `centre`.
+@inline
+priv fn centred_point(
+    bones: [Rigid],
+    joints: [u8; 4],
+    w: [f32; 4],
+    p: ig.math.Vec3,
+    centre: ig.math.Vec3,
+) -> ig.math.Vec3 {
+    let first = bone_of(bones, joints[0]).rotation
+    let turn = NO_TURN
+    let at = ig.math.Vec3.ZERO
+    for s in 0u64..4 {
+        if w[s] <= 0.0 { continue }
+        let bone = bone_of(bones, joints[s])
+        turn = turn.add_scaled(bone.rotation, if bone.rotation.dot(first) < 0.0 { -w[s] } else { w[s] })
+        at = at.add(bone.apply(centre).scale(w[s]))
+    }
+    (if turn.dot(turn) < 1e-16 { first } else { turn.normalize() }).rotate(p.sub(centre)).add(at)
+}
+
+/// A bone's transform as a unit dual quaternion: its rotation, and half its translation times it.
+@derive(Copy)
+priv struct DualQuat {
+    real: Quat
+    dual: Quat
+}
+
+@inline
+priv fn DualQuat.of(r: Rigid) -> DualQuat {
+    let real = r.rotation.normalize()
+    let t = r.translation
+    DualQuat { real, dual: Quat { x: t.x, y: t.y, z: t.z, w: 0.0 }.mul(real).scaled(0.5) }
+}
+
+@inline
+priv fn Quat.scaled(q: Quat, k: f32) -> Quat { Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k } }
+
+/// Where the weights' blend of the bones' dual quaternions takes `p`.
+@inline
+priv fn dual_point(bones: [DualQuat], joints: [u8; 4], w: [f32; 4], p: ig.math.Vec3) -> ig.math.Vec3 {
+    let rest = DualQuat { real: Quat.IDENTITY, dual: NO_TURN }
+    let first = if joints[0].to_u64() < bones.len() { bones[joints[0].to_u64()].real } else { rest.real }
+    let real = NO_TURN
+    let dual = NO_TURN
+    for s in 0u64..4 {
+        if w[s] <= 0.0 { continue }
+        let bone = if joints[s].to_u64() < bones.len() { bones[joints[s].to_u64()] } else { rest }
+        let k = if bone.real.dot(first) < 0.0 { -w[s] } else { w[s] }
+        real = real.add_scaled(bone.real, k)
+        dual = dual.add_scaled(bone.dual, k)
+    }
+    let length = real.dot(real).sqrt().max(1e-8)
+    real = Quat { x: real.x / length, y: real.y / length, z: real.z / length, w: real.w / length }
+    let r = ig.math.vec3(real.x, real.y, real.z)
+    let d = ig.math.vec3(dual.x, dual.y, dual.z).over(length)
+    let shift = d.scale(real.w).sub(r.scale(dual.w / length)).add(r.cross(d)).scale(2.0)
+    real.rotate(p).add(shift)
+}
+
+/// Weights out of 255 as shares of one.
+@inline
+priv fn shares(weights: [u8; 4]) -> [f32; 4] {
+    [weights[0].to_f32() / 255.0, weights[1].to_f32() / 255.0, weights[2].to_f32() / 255.0, weights[3].to_f32() / 255.0]
+}
+
+/// One vertex (`p`, rest pose; `centre` its centre of rotation) skinned by `bones` with `joints` and
+/// `weights` (/255).
+@inline
+pub fn skin_point(
+    bones: [Rigid],
+    joints: [u8; 4],
+    weights: [u8; 4],
+    p: ig.math.Vec3,
+    centre: ig.math.Vec3,
+    how: Skinning,
+) -> ig.math.Vec3 {
+    let w = shares(weights)
+    match how {
+        .Linear => linear_point(bones, joints, w, p),
+        .CentreOfRotation => centred_point(bones, joints, w, p, centre),
+        .DualQuaternion => {
+            let own = [
+                DualQuat.of(bone_of(bones, joints[0])), DualQuat.of(bone_of(bones, joints[1])),
+                DualQuat.of(bone_of(bones, joints[2])), DualQuat.of(bone_of(bones, joints[3])),
+            ]
+            dual_point(own, [0, 1, 2, 3], w, p)
+        }
+    }
+}
+
+/// Every vertex of `baked` in `pose`.
+pub fn Baked.skinned(baked: Baked, pose: Pose, how: Skinning) -> Vec<ig.math.Vec3> {
+    let bones = bone_skinning(pose, baked.skeleton)
+    let out: Vec<ig.math.Vec3> = Vec.with_capacity(baked.vertices.len())
+    if how == .DualQuaternion {
+        let duals = [DualQuat.of(b) for b in bones]
+        for v in baked.vertices { out.push(dual_point(duals, v.joints, shares(v.weights), v.position)) }
+    } else {
+        for v in baked.vertices { out.push(skin_point(bones, v.joints, v.weights, v.position, v.centre, how)) }
+    }
+    out
+}
+
+/// A point of an imported body's surface, before parts cull it: what clothes over it follow.
+@derive(Copy, Eq, Show)
+pub struct SkinPoint {
+    pub position: ig.math.Vec3
+    /// Strongest first; unused slots weigh 0.
+    pub bones: [Influence; 4]
+    pub centre: ig.math.Vec3
+}
+
+/// Clothes within this distance (metres) of an imported body's surface move with it entirely...
+priv const FOLLOW_NEAR: f32 = 0.03
+/// ...and from this far away keep their own weights.
+priv const FOLLOW_FAR: f32 = 0.08
+
+/// A part whose surface lies this much (share of its vertices) within [[FOLLOW_NEAR]] of the body is worn
+/// (a garment) and follows the skin; one mostly away from it is gear and keeps its own weights even where
+/// it touches the body (a gourd on the back).
+priv const WORN_FROM: f32 = 0.3
+priv const WORN_FULLY: f32 = 0.6
+/// Rounds of smoothing how worn the surface is, across part boundaries.
+priv const WORN_SMOOTHING: u32 = 8
+
+/// Baking's last step for the surface made from parts (`vertices`, `triangles` over them, each vertex's
+/// part in `owners`): where it is worn on the imported `skin` it takes the skin's weights and centres of
+/// rotation, so cloth and skin under it move as one; elsewhere its own blend weights get their own
+/// centres.
+pub fn finish_parts(
+    skeleton: Skeleton,
+    mut vertices: [Vertex],
+    triangles: [ig.math.Triangle],
+    owners: [u64],
+    skin: [SkinPoint],
+) {
+    let positions = [v.position for v in vertices]
+    let follow = follow_skin(skeleton, mut vertices, positions, triangles, owners, skin)
+    let weights = [influences_of(v) for v in vertices]
+    let own = centres_of_rotation(positions, weights, triangles)
+    for i in 0..vertices.len() {
+        vertices[i].centre = match follow[i] {
+            .Some((k, centre)) => own[i].lerp(centre, k)
+            .None => own[i]
+        }
+    }
+}
+
+/// A vertex's bones and their weights (summing to 1), those it has.
+priv fn influences_of(v: Vertex) -> Vec<Influence> {
+    let out: Vec<Influence> = []
+    for s in 0u64..4 {
+        if v.weights[s] > 0 {
+            out.push(Influence { bone: v.joints[s].to_u64(), weight: v.weights[s].to_f32() / 255.0 })
+        }
+    }
+    out
+}
+
+/// `weight` more of `bone` in `list`.
+priv fn gather(mut list: Vec<Influence>, bone: u64, weight: f32) {
+    match std.slice.find_index(list, { i => i.bone == bone }) {
+        .Some(at) => { list[at].weight += weight }
+        .None => list.push(Influence { bone, weight })
+    }
+}
+
+/// Moves the weights of worn vertices towards the skin's under them; per vertex, how far (0..1) and the
+/// skin's centre of rotation there. A vertex takes only skin bones on its own bones' line (their ancestors
+/// and descendants): a tunic's hem over the thighs follows the hips, not the legs, which would tear it
+/// apart.
+priv fn follow_skin(
+    skeleton: Skeleton,
+    mut vertices: [Vertex],
+    positions: [ig.math.Vec3],
+    triangles: [ig.math.Triangle],
+    owners: [u64],
+    skin: [SkinPoint],
+) -> Vec<Option<(f32, ig.math.Vec3)>> {
+    let out: Vec<Option<(f32, ig.math.Vec3)>> = Vec.with_capacity(vertices.len())
+    if skin.len() == 0 || vertices.len() == 0 {
+        for _ in vertices { out.push(.None) }
+        return out
+    }
+    let near_skin = PointGrid.new([s.position for s in skin], 0.02)
+    let found: Vec<Vec<Near>> = [near_skin.nearest(p, FOLLOW_FAR) for p in positions]
+    // Per part, how much of it is worn on the body.
+    let parts = 0u64
+    for owner in owners { parts = std.num.max(parts, owner + 1) }
+    let close: Vec<u64> = Vec.filled(parts, 0)
+    let whole: Vec<u64> = Vec.filled(parts, 0)
+    for i in 0..owners.len() {
+        whole[owners[i]] += 1
+        if !found[i].is_empty() && found[i][0].distance < FOLLOW_NEAR { close[owners[i]] += 1 }
+    }
+    // Per vertex, smoothed over the surface: where a garment meets gear (or two garments meet) the
+    // weights change gradually, and vertices doubled along material edges agree.
+    let surface = weld(positions, triangles, { _ => true })
+    let worn: Vec<f32> = Vec.filled(surface.first.len(), 0.0)
+    for i in 0..owners.len() {
+        let share = close[owners[i]].to_f32() / std.num.max(whole[owners[i]], 1).to_f32()
+        worn[surface.point[i]] = ig.math.smoothstep(WORN_FROM, WORN_FULLY, share)
+    }
+    for _ in 0..WORN_SMOOTHING {
+        let next: Vec<f32> = Vec.with_capacity(worn.len())
+        for w in 0..worn.len() {
+            let sum = 0.0f32
+            for o in surface.neighbours[w] { sum += worn[o] }
+            let count = surface.neighbours[w].len()
+            next.push(if count == 0 { worn[w] } else { worn[w] * 0.5 + sum / count.to_f32() * 0.5 })
+        }
+        worn = next
+    }
+    for i in 0..vertices.len() {
+        out.push(follow_one(skeleton, mut vertices[i], worn[surface.point[i]], found[i], skin))
+    }
+    out
+}
+
+priv fn follow_one(
+    skeleton: Skeleton,
+    mut v: Vertex,
+    worn: f32,
+    near: [Near],
+    skin: [SkinPoint],
+) -> Option<(f32, ig.math.Vec3)> {
+    if near.len() == 0 { return .None }
+    let nearest = near[0].distance
+    let follow = (1.0 - ig.math.smoothstep(FOLLOW_NEAR, FOLLOW_FAR, nearest)) * worn
+    if follow <= 0.0 { return .None }
+    let own = influences_of(v)
+    // Inverse-distance blend of the skin within a centimetre of the nearest.
+    let blend: Vec<Influence> = []
+    let total = 0.0f32
+    let centre = ig.math.Vec3.ZERO
+    for n in near {
+        if n.distance > nearest + 0.01 { continue }
+        let k = 1.0 / (n.distance + 0.003)
+        let s = skin[n.point.to_u64()]
+        total += k
+        centre = centre.add(s.centre.scale(k))
+        for b in s.bones {
+            if b.weight > 0.0 && std.slice.any(own, { o => skeleton.lineal(o.bone, b.bone) }) {
+                gather(mut blend, b.bone, b.weight * k)
+            }
+        }
+    }
+    // Where the skin is mostly on other lines, follow it only that much.
+    let kept = 0.0f32
+    for b in blend { kept += b.weight }
+    kept /= total
+    if kept <= 1e-4 { return .None }
+    follow *= kept
+    let mixed = [Influence { bone: b.bone, weight: b.weight / (total * kept) * follow } for b in blend]
+    for o in own { gather(mut mixed, o.bone, o.weight * (1.0 - follow)) }
+    strongest_four(mut mixed)
+    let (joints, weights) = quantise_weights(mixed)
+    v.joints = joints
+    v.weights = weights
+    // The skin's centre fits only weights it had: none where bones were left out.
+    .Some((follow * ig.math.smoothstep(0.9, 1.0, kept), centre.over(total)))
+}
+
+/// A point of a [[PointGrid]] and how far it is.
+@derive(Copy, Eq, Show)
+priv struct Near { distance: f32, point: u32 }
+
+/// The points nearest a place, at most this many.
+priv const NEAREST: u64 = 8
+
+/// Points bucketed into cubic cells (a dense grid over their bounds).
+priv struct PointGrid {
+    at: Vec<ig.math.Vec3>
+    origin: ig.math.Vec3
+    cell: f32
+    size: [i64; 3]
+    /// Per cell, where its points start in `points` (and the next cell's start ends them).
+    starts: Vec<u32>
+    points: Vec<u32>
+}
+
+priv fn PointGrid.new(move at: Vec<ig.math.Vec3>, cell: f32) -> PointGrid {
+    let low = ig.math.vec3(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let high = low.neg()
+    for p in at {
+        low = low.min(p)
+        high = high.max(p)
+    }
+    let grid = PointGrid { at, origin: low, cell, size: [0, 0, 0], starts: [], points: [] }
+    let last = grid.key(high)
+    grid.size = [last[0] + 1, last[1] + 1, last[2] + 1]
+    let starts: Vec<u32> = Vec.filled((grid.size[0] * grid.size[1] * grid.size[2]).to_u64() + 1, 0)
+    let cells = [grid.index(grid.key(p)) ?? 0 for p in grid.at]
+    for c in cells { starts[c + 1] += 1 }
+    for c in 1..starts.len() { starts[c] += starts[c - 1] }
+    let fill = starts.clone()
+    let points: Vec<u32> = Vec.filled(cells.len(), 0)
+    for i in 0..cells.len() {
+        points[fill[cells[i]].to_u64()] = i.to_u32()
+        fill[cells[i]] += 1
+    }
+    grid.starts = starts
+    grid.points = points
+    grid
+}
+
+priv fn PointGrid.key(g: PointGrid, p: ig.math.Vec3) -> [i64; 3] {
+    let d = p.sub(g.origin)
+    [(d.x / g.cell).floor().to_i64(), (d.y / g.cell).floor().to_i64(), (d.z / g.cell).floor().to_i64()]
+}
+
+priv fn PointGrid.index(g: PointGrid, k: [i64; 3]) -> Option<u64> {
+    for a in 0u64..3 {
+        if k[a] < 0 || k[a] >= g.size[a] { return .None }
+    }
+    .Some(((k[2] * g.size[1] + k[1]) * g.size[0] + k[0]).to_u64())
+}
+
+/// The points nearest `p`, nearest first, at most [[NEAREST]]; none beyond `reach`. The search widens ring
+/// by ring until the nearest found is surely the nearest.
+priv fn PointGrid.nearest(g: PointGrid, p: ig.math.Vec3, reach: f32) -> Vec<Near> {
+    let k = g.key(p)
+    let near: Vec<Near> = Vec.with_capacity(NEAREST + 1)
+    let rings = (reach / g.cell).ceil().to_i64()
+    for r in 0..=rings {
+        // The shell of cells r away (in the max norm).
+        for z in -r..=r {
+            for y in -r..=r {
+                let shell = std.num.max(y.abs(), z.abs()) == r
+                let x = -r
+                while x <= r {
+                    if g.index([k[0] + x, k[1] + y, k[2] + z]) is .Some(c) {
+                        for at in g.starts[c].to_u64()..g.starts[c + 1].to_u64() {
+                            let point = g.points[at]
+                            let distance = g.at[point.to_u64()].sub(p).length()
+                            if near.len() == NEAREST && distance >= near[NEAREST - 1].distance { continue }
+                            let slot = near.len()
+                            near.push(Near { distance, point })
+                            while slot > 0 && !(near[slot - 1].distance <= distance) {
+                                near[slot] = near[slot - 1]
+                                slot -= 1
+                            }
+                            near[slot] = Near { distance, point }
+                            near.truncate(NEAREST)
+                        }
+                    }
+                    x += if shell || r == 0 { 1 } else { 2 * r }
+                }
+            }
+        }
+        // Everything within r cells of `p` has been seen: with the nearest (and what is within a
+        // centimetre of it, which the blend takes) that close, done.
+        if !near.is_empty() && near[0].distance + 0.01 <= r.to_f32() * g.cell { break }
+    }
+    while !near.is_empty() && near[near.len() - 1].distance > reach { near.truncate(near.len() - 1) }
+    near
+}
+
+/// Weight-space bins per axis when gathering similar surface (the similarity changes over about 0.1 of
+/// weight, so 1/32 steps are fine).
+priv const BINS: u64 = 32
+/// The similarity's width (σ of the paper).
+priv const SIGMA: f32 = 0.1
+/// Rounds of smoothing the centres get over the surface.
+priv const CENTRE_SMOOTHING: u32 = 16
+
+/// Surface shared by two bones about alike: Σ area·w_a·w_b, Σ area·w_a·w_b·centre and its mean weights
+/// (by that same measure).
+@derive(Copy, Default)
+priv struct Bin { mass: f32 = 0.0, sum: ig.math.Vec3 = ig.math.Vec3.ZERO, wa: f32 = 0.0, wb: f32 = 0.0 }
+
+priv fn bin_of(weight: f32) -> u64 { std.num.min((weight * BINS.to_f32()).to_u64(), BINS - 1) }
+
+/// Each vertex's optimised centre of rotation: the average of the surface (triangle centres, by area)
+/// weighted by how alike their bone weights are, bone pair by bone pair. Triangles are gathered per bone
+/// pair into bins of their two weights, so a vertex visits bins, not triangles. A vertex on one bone gets
+/// its own position (any centre moves it rigidly).
+pub fn centres_of_rotation(
+    positions: [ig.math.Vec3],
+    weights: [Vec<Influence>],
+    triangles: [ig.math.Triangle],
+) -> Vec<ig.math.Vec3> {
+    let bones = 0u64
+    for list in weights {
+        for i in list { bones = std.num.max(bones, i.bone + 1) }
+    }
+    // Where each bone pair's bins are, the lower bone first.
+    let slot: Vec<Option<u64>> = Vec.from_fn(bones * bones, { _ => .None })
+    let pairs: Vec<Vec<Bin>> = []
+    let w: Vec<Influence> = []
+    for t in triangles {
+        let a = positions[t.a.to_u64()]
+        let b = positions[t.b.to_u64()]
+        let c = positions[t.c.to_u64()]
+        let area = b.sub(a).cross(c.sub(a)).length() * 0.5
+        if area <= 0.0 { continue }
+        let centre = a.add(b).add(c).over(3.0)
+        w.clear()
+        for corner in [t.a, t.b, t.c] {
+            for i in weights[corner.to_u64()] { gather(mut w, i.bone, i.weight / 3.0) }
+        }
+        for i in 0..w.len() {
+            for j in i + 1..w.len() {
+                let (low, high) = if w[i].bone < w[j].bone { (w[i], w[j]) } else { (w[j], w[i]) }
+                let at = low.bone * bones + high.bone
+                let pair = slot[at] ?? pairs.len()
+                if pair == pairs.len() {
+                    slot[at] = .Some(pair)
+                    pairs.push(Vec.filled(BINS * BINS, Bin {}))
+                }
+                let m = area * low.weight * high.weight
+                let bin = bin_of(low.weight) * BINS + bin_of(high.weight)
+                pairs[pair][bin].add(m, centre, low.weight, high.weight)
+            }
+        }
+    }
+    for bins in mut pairs {
+        bins = [Bin { mass: b.mass, sum: b.sum, wa: b.wa / b.mass, wb: b.wb / b.mass } for b in bins if b.mass > 0.0]
+    }
+    let centres: Vec<ig.math.Vec3> = Vec.with_capacity(positions.len())
+    for v in 0..positions.len() {
+        let sum = ig.math.Vec3.ZERO
+        let mass = 0.0f32
+        for i in 0..weights[v].len() {
+            for j in i + 1..weights[v].len() {
+                let (low, high) = if weights[v][i].bone < weights[v][j].bone {
+                    (weights[v][i], weights[v][j])
+                } else {
+                    (weights[v][j], weights[v][i])
+                }
+                let pair = slot[low.bone * bones + high.bone] ?? continue
+                for bin in pairs[pair] {
+                    let d = low.weight * bin.wb - high.weight * bin.wa
+                    let s = low.weight * high.weight * libm_exp(-(d * d) / (SIGMA * SIGMA))
+                    if s < 1e-6 { continue }
+                    sum = sum.add(bin.sum.scale(s))
+                    mass += bin.mass * s
+                }
+            }
+        }
+        centres.push(if mass > 1e-12 { sum.over(mass) } else { positions[v] })
+    }
+    smooth_centres(positions, weights, triangles, mut centres)
+    centres
+}
+
+@inline
+priv fn Bin.add(mut b: Bin, mass: f32, centre: ig.math.Vec3, wa: f32, wb: f32) {
+    b.mass += mass
+    b.sum = b.sum.add(centre.scale(mass))
+    b.wa += wa * mass
+    b.wb += wb * mass
+}
+
+/// Where three bones meet, which bone pairs dominate the similarity changes from vertex to vertex and the
+/// centre can jump (from the waist to the hip, say), folding the skin when the joint bends far. Smoothing
+/// the centres of shared vertices over the surface (welded across UV seams) takes the jumps out.
+priv fn smooth_centres(
+    positions: [ig.math.Vec3],
+    weights: [Vec<Influence>],
+    triangles: [ig.math.Triangle],
+    mut centres: [ig.math.Vec3],
+) {
+    let surface = weld(positions, triangles, { i => weights[i].len() > 1 })
+    let at: Vec<ig.math.Vec3> = Vec.filled(surface.first.len(), ig.math.Vec3.ZERO)
+    for i in 0..centres.len() { at[surface.point[i]] = centres[i] }
+    for _ in 0..CENTRE_SMOOTHING {
+        let next: Vec<ig.math.Vec3> = Vec.with_capacity(at.len())
+        for w in 0..at.len() {
+            let sum = ig.math.Vec3.ZERO
+            for o in surface.neighbours[w] { sum = sum.add(at[o]) }
+            let count = surface.neighbours[w].len()
+            next.push(if count == 0 { at[w] } else { at[w].scale(0.5).add(sum.over(count.to_f32()).scale(0.5)) })
+        }
+        at = next
+    }
+    for i in 0..centres.len() {
+        if weights[i].len() > 1 { centres[i] = at[surface.point[i]] }
+    }
+}
+
+/// How one joint's skin fares across the poses measured.
+@derive(Eq, Show)
+pub struct JointMeasure {
+    /// `shoulder`, `elbow`, `wrist`, `hip`, `knee`, `ankle`, `waist` or `neck`.
+    pub joint: str
+    /// Triangles in the joint's region (near it, both sides together).
+    pub triangles: u64
+    /// Mean and 95th percentile of |stretched edge length / rest length − 1| over the region's edges (a
+    /// millimetre or longer) and the poses.
+    pub strain_mean: f32
+    pub strain_p95: f32
+    /// Mean |volume / rest volume − 1| of the region (the cone from the joint to the region's triangles),
+    /// over the poses.
+    pub volume_loss: f32
+    /// Share of the region's triangles that fold over (normal turned more than 90° from where its
+    /// strongest bone carries it) or shrink below a quarter of their area, over the poses.
+    pub collapsed: f32
+}
+
+/// [[measure]]'s result.
+@derive(Eq, Show)
+pub struct Measure {
+    /// By name.
+    pub joints: Vec<JointMeasure>
+    /// Mean |volume / rest volume − 1| of the whole mesh over the poses.
+    pub volume_change: f32
+}
+
+/// The joints measured, by name: the bone whose joint each is and the radius of its region in metres.
+priv struct Measured { joint: str, bone: str, radius: f32 }
+
+priv const MEASURED: [Measured; 8] = [
+    Measured { joint: "ankle", bone: "foot", radius: 0.07 },
+    Measured { joint: "elbow", bone: "forearm", radius: 0.08 },
+    Measured { joint: "hip", bone: "thigh", radius: 0.14 },
+    Measured { joint: "knee", bone: "shin", radius: 0.09 },
+    Measured { joint: "neck", bone: "neck", radius: 0.08 },
+    Measured { joint: "shoulder", bone: "upper_arm", radius: 0.12 },
+    Measured { joint: "waist", bone: "spine", radius: 0.12 },
+    Measured { joint: "wrist", bone: "hand", radius: 0.06 },
+]
+
+/// One side of a measured joint: its bone and its triangles.
+priv struct JointRegion { bone: u64, triangles: Vec<u64> }
+
+/// Six times the volume `triangles` enclose, as seen from `about`.
+priv fn volume6(at: [ig.math.Vec3], triangles: [ig.math.Triangle], about: ig.math.Vec3) -> f32 {
+    let sum = 0.0f32
+    for t in triangles {
+        let a = at[t.a.to_u64()].sub(about)
+        sum += a.dot(at[t.b.to_u64()].sub(about).cross(at[t.c.to_u64()].sub(about)))
+    }
+    sum
+}
+
+/// Deformation of `baked` across the [[RANGE]] poses (the rest pose is the reference). Only triangles
+/// whose vertices all pass `keep` count (all of them, or the skin only); cloth never does (it is
+/// simulated, not skinned).
+pub fn Baked.measure(baked: Baked, how: Skinning, keep: u64 -> bool) -> Measure {
+    let poses = [range_of_motion(baked.skeleton, i) for i in 1..RANGE.len()]
+    baked.measure_poses(poses, how, keep)
+}
+
+pub fn Baked.measure_poses(baked: Baked, poses: [Pose], how: Skinning, keep: u64 -> bool) -> Measure {
+    let rest = [v.position for v in baked.vertices]
+    let triangles: Vec<ig.math.Triangle> = []
+    for i in 0..baked.indices.len() / 3 {
+        let t = ig.math.Triangle { a: baked.indices[i * 3], b: baked.indices[i * 3 + 1], c: baked.indices[i * 3 + 2] }
+        let counts = true
+        for corner in [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()] {
+            if !keep(corner) || baked.vertices[corner].material & CLOTH != 0 { counts = false }
+        }
+        if counts { triangles.push(t) }
+    }
+    // The joints' regions (sides apart): triangles whose centre is within the radius of the joint, each
+    // in its relatively nearest joint's.
+    let regions: Vec<Vec<JointRegion>> = Vec.from_fn(MEASURED.len(), { j =>
+        let out: Vec<JointRegion> = []
+        for side in ["", ".l", ".r"] {
+            if baked.skeleton.find("${MEASURED[j].bone}$side") is .Some(bone) {
+                out.push(JointRegion { bone, triangles: [] })
+            }
+        }
+        out
+    })
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        let c = rest[t.a.to_u64()].add(rest[t.b.to_u64()]).add(rest[t.c.to_u64()]).over(3.0)
+        let nearest: Option<(u64, u64)> = .None
+        let least = 1.0f32
+        for j in 0..MEASURED.len() {
+            for r in 0..regions[j].len() {
+                let d = c.sub(baked.skeleton.bones[regions[j][r].bone].at).length() / MEASURED[j].radius
+                if d < least {
+                    least = d
+                    nearest = .Some((j, r))
+                }
+            }
+        }
+        if nearest is .Some((j, r)) { regions[j][r].triangles.push(i) }
+    }
+    let strain: Vec<Vec<f32>> = Vec.from_fn(MEASURED.len(), { _ => [] })
+    let volume: Vec<f32> = Vec.filled(MEASURED.len(), 0.0)
+    let collapsed: Vec<u64> = Vec.filled(MEASURED.len(), 0)
+    let rest_volume = volume6(rest, triangles, ig.math.Vec3.ZERO) / 6.0
+    let volume_change = 0.0f32
+    for pose in poses {
+        let posed = baked.skinned(pose, how)
+        let bones = bone_skinning(pose, baked.skeleton)
+        volume_change += (volume6(posed, triangles, ig.math.Vec3.ZERO) / 6.0 / rest_volume - 1.0).abs()
+        for j in 0..MEASURED.len() {
+            let sides = 0u64
+            for r in regions[j] {
+                if !r.triangles.is_empty() { sides += 1 }
+            }
+            for r in regions[j] {
+                if r.triangles.is_empty() { continue }
+                for i in r.triangles {
+                    let t = triangles[i]
+                    for (from, to) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                        // Edges under a millimetre (slivers along material edges) say nothing.
+                        let before = rest[from.to_u64()].sub(rest[to.to_u64()]).length()
+                        if before > 1e-3 {
+                            let now = posed[from.to_u64()].sub(posed[to.to_u64()]).length()
+                            strain[j].push((now / before - 1.0).abs())
+                        }
+                    }
+                    let n0 = doubled_area(rest, t)
+                    let n1 = doubled_area(posed, t)
+                    // Carried by the strongest bone of its first corner.
+                    let v = baked.vertices[t.a.to_u64()]
+                    let strongest = 0u64
+                    for s in 1u64..4 {
+                        if v.weights[s] >= v.weights[strongest] { strongest = s }
+                    }
+                    let carrier = v.joints[strongest].to_u64()
+                    let turned = bones[if carrier < bones.len() { carrier } else { r.bone }].rotation.rotate(n0)
+                    if n1.dot(turned) < 0.0 || n1.length() < 0.25 * n0.length() { collapsed[j] += 1 }
+                }
+                // Volume per bone's region (left and right separately), about the bone's joint.
+                let joint = baked.skeleton.bones[r.bone].at
+                let own = [triangles[i] for i in r.triangles]
+                let before = volume6(rest, own, joint)
+                if before.abs() > 1e-9 {
+                    let now = volume6(posed, own, bones[r.bone].apply(joint))
+                    volume[j] += (now / before - 1.0).abs() / sides.to_f32()
+                }
+            }
+        }
+    }
+    let n = std.num.max(poses.len(), 1).to_f32()
+    let joints: Vec<JointMeasure> = []
+    for j in 0..MEASURED.len() {
+        let count = 0u64
+        for r in regions[j] { count += r.triangles.len() }
+        if count == 0 || poses.len() == 0 { continue }
+        strain[j].sort_by { a, b => a.cmp(b) }
+        let sum = 0.0f32
+        for s in strain[j] { sum += s }
+        let edges = strain[j].len()
+        joints.push(JointMeasure {
+            joint: MEASURED[j].joint.clone(),
+            triangles: count,
+            strain_mean: sum / std.num.max(edges, 1).to_f32(),
+            strain_p95: if edges == 0 { 0.0 } else { strain[j][edges * 95 / 100] },
+            volume_loss: volume[j] / n,
+            collapsed: collapsed[j].to_f32() / (count * poses.len()).to_f32(),
+        })
+    }
+    Measure { joints, volume_change: volume_change / n }
+}
+
+/// A triangle's normal, as long as twice its area.
+@inline
+priv fn doubled_area(at: [ig.math.Vec3], t: ig.math.Triangle) -> ig.math.Vec3 {
+    let a = at[t.a.to_u64()]
+    at[t.b.to_u64()].sub(a).cross(at[t.c.to_u64()].sub(a))
+}
+
+/// How near a part's surface (metres) skin counts as under it.
+priv const UNDER: f32 = 0.02
+
+/// Skin showing through clothes: of the imported meshes' visible vertices (hair cards and cloth aside)
+/// lying under a part's surface in the rest pose (within 2 cm below it), the share that ends up outside
+/// it, per pose of `poses`.
+pub fn Baked.poke_through(baked: Baked, poses: [Pose], how: Skinning) -> Vec<f32> {
+    let parts = baked.report.part_vertices
+    if parts == 0 || parts >= baked.vertices.len() { return Vec.filled(poses.len(), 0.0) }
+    let used: Vec<bool> = Vec.filled(baked.vertices.len(), false)
+    for i in baked.indices { used[i.to_u64()] = true }
+    let rest = [v.position for v in baked.vertices]
+    let worn = Worn.new(baked, rest)
+    let under: Vec<u64> = []
+    for i in parts..rest.len() {
+        if !used[i] || baked.vertices[i].material & (HAIR | CLOTH) != 0 { continue }
+        if (worn.height(rest[i]) ?? 0.0) < 0.0 { under.push(i) }
+    }
+    [poked(Worn.new(baked, posed), posed, under) for posed in [baked.skinned(p, how) for p in poses]]
+}
+
+/// The share of `under` (vertices, at `at`) more than 2 mm outside `worn`.
+priv fn poked(worn: Worn, at: [ig.math.Vec3], under: [u64]) -> f32 {
+    let out = 0u64
+    for i in under {
+        if (worn.height(at[i]) ?? 0.0) > 0.002 { out += 1 }
+    }
+    out.to_f32() / std.num.max(under.len(), 1).to_f32()
+}
+
+/// The parts' surface in one pose: its points and their area-weighted normals.
+priv struct Worn { grid: PointGrid, normals: Vec<ig.math.Vec3> }
+
+priv fn Worn.new(baked: Baked, at: [ig.math.Vec3]) -> Worn {
+    let parts = baked.report.part_vertices
+    let normals: Vec<ig.math.Vec3> = Vec.filled(parts, ig.math.Vec3.ZERO)
+    for i in 0..baked.indices.len() / 3 {
+        let t = ig.math.Triangle { a: baked.indices[i * 3], b: baked.indices[i * 3 + 1], c: baked.indices[i * 3 + 2] }
+        if std.num.max(t.a, std.num.max(t.b, t.c)).to_u64() >= parts { continue }
+        let n = doubled_area(at, t)
+        for corner in [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()] { normals[corner] = normals[corner].add(n) }
+    }
+    Worn { grid: PointGrid.new([p for p in at[0..parts]], UNDER), normals }
+}
+
+/// How far `p` is above the surface at its nearest point, where that is within [[UNDER]].
+priv fn Worn.height(w: Worn, p: ig.math.Vec3) -> Option<f32> {
+    let near = w.grid.nearest(p, UNDER)
+    if near.is_empty() || near[0].distance >= UNDER { return .None }
+    let at = near[0].point.to_u64()
+    .Some(p.sub(w.grid.at[at]).dot(w.normals[at].normalize_or_zero()))
+}

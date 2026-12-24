@@ -1,0 +1,357 @@
+/// Streams: running water where the land's drainage gathers enough of it, traced down the valleys from the area
+/// each place drains and laid into the ground.
+///
+/// - **Where.** Water is routed over the ground as it lies ([[Grid.drainage]]: every hollow filled to where it
+///   spills), and a stream runs wherever a place drains at least `source` m², except across a hollow deeper than
+///   `pond` (the stream ends there, in the still water the water stage will fill it with, and the hollow's outflow
+///   starts another).
+/// - **Lines.** Every stream follows its water down to the map's edge, a hollow or a larger stream it joins: at each
+///   confluence the branch draining most carries the line on (the main stem), the others end there. Only the `most`
+///   largest by the area they drain at their mouth are kept, none shorter than `shortest` metres, and their lines are
+///   smoothed out of the grid's steps.
+/// - **Water.** As a course's river ([[RiverSpec.carve]]) the water of each stream lies `sunk` below the lowest ground
+///   upstream of each point (it never climbs), held level in pools, a new one beginning where that falls `step` below
+///   the last: long pools where the land is gentle, riffles and falls where it is steep. Each pool is a lake of its
+///   own ([[Hydrology.of]] adds them), so what stands on, swims in or draws water treats a stream as any water, and
+///   moisture, the zones and the ecology follow its shores.
+/// - **Channel.** A stream is `width` wide and its bed `depth` under its water, from its source to where the most water
+///   runs, growing with the square root of the area it drains (as real channels do with their discharge); its banks
+///   are laid just above its water and blended into the land over `bank` metres, wider where the land stands high over
+///   the water or low under it (a bank or levee never steeper than walkable).
+///
+/// The streams are traced on the ground before any is carved, every sample of the map taking the nearest stream's
+/// channel, the larger stream's where two are as near.
+namespace ig.terrain
+
+/// The recipe's streams (`streams`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Streams {
+    pub note: Option<str> = .None
+    /// Area a place must drain for a stream to run there, m².
+    pub source: f32 = 5000.0
+    /// Width of a stream at its source and where the most water runs, metres.
+    pub width: Range = Range { low: 1.2, high: 5.0 }
+    /// Depth of its bed under its water at its source and where the most water runs, metres.
+    pub depth: Range = Range { low: 0.3, high: 1.0 }
+    /// How far its water lies below the lowest ground upstream, metres.
+    pub sunk: f32 = 0.25
+    /// Fall from one pool to the next, metres.
+    pub step: f32 = 0.5
+    /// Width of the banks blended into the land, metres.
+    pub bank: f32 = 2.0
+    /// Depth of a hollow a stream ends in (as still water), metres.
+    pub pond: f32 = 1.0
+    /// The shortest stream kept, metres.
+    pub shortest: f32 = 30.0
+    /// The most streams kept (the largest by the area they drain at their mouths).
+    pub most: u32 = 16
+    /// Smoothing passes over the traced lines.
+    pub smooth: u32 = 3
+    /// `[scale, amount]`: where the ground is flat (a valley floor the water would cross straight, as the
+    /// grid's flow does), each stream wanders off its traced line by up to `amount` metres, in bends about
+    /// `scale` metres long, as streams meander over their floodplains; none on slopes, where the valley
+    /// holds it. A branch's mouth is kept on the stream it joins.
+    @std.Json(omit_empty: true) pub meander: Option<ig.math.Vec2> = .None
+}
+
+/// The streams laid into a map.
+@derive(Eq, Show, std.Json)
+pub struct Network {
+    /// The streams, largest first.
+    pub streams: Vec<Stream>
+    /// Per sample: 0, or the index + 1 into `levels` of the pool over it.
+    pub pools: Grid<u16>
+    /// Every pool's water level, metres.
+    pub levels: Vec<f32>
+}
+
+/// One stream, from its source to its mouth.
+@derive(Eq, Show, std.Json)
+pub struct Stream {
+    /// Its line, world `(x, z)`.
+    pub points: Vec<ig.math.Vec2>
+    /// The area drained at each point, m².
+    pub flow: Vec<f32>
+    /// Its water's level at each point, metres.
+    pub surface: Vec<f32>
+    /// Its width at each point, metres.
+    pub width: Vec<f32>
+}
+
+/// How far the banks stand above the water, metres.
+priv const STREAM_FREEBOARD: f32 = 0.2
+/// The most pools all the streams of a map are laid in (each is a lake).
+priv const MOST_POOLS: u64 = 4000
+/// The steepest a bank rises from the water to the land beside, rise over run: a bank widens past `bank` where the
+/// land stands higher, so it is walked up, not hung on.
+priv const BANK_SLOPE: f32 = 0.5
+/// The widest a bank grows, metres.
+priv const WIDEST_BANK: f32 = 16.0
+/// No sample, line or stream.
+priv const NOWHERE: u32 = 0xffff_ffff
+
+/// Distance from `p` to the segment from `a` to `b`, and how far along it the nearest point is, 0..1.
+@inline
+priv fn to_segment(p: ig.math.Vec2, a: ig.math.Vec2, b: ig.math.Vec2) -> (f32, f32) {
+    let (near, t) = ig.math.closest_on_segment2(p, a, b)
+    (near.distance(p), t)
+}
+
+/// Whether a world point lies in a stream's channel (within half its width of its line).
+pub fn Network.in_channel(n: Network, x: f32, z: f32) -> bool {
+    for s in n.streams {
+        for k in 1..s.points.len() {
+            let (d, t) = to_segment(ig.math.vec2(x, z), s.points[k - 1], s.points[k])
+            if d <= 0.5 * lerp(s.width[k - 1], s.width[k], t) { return true }
+        }
+    }
+    false
+}
+
+/// A stream's line as traced, and the area drained at each of its points.
+priv struct Traced { points: Vec<ig.math.Vec2>, flow: Vec<f32> }
+
+/// A stream with its water: at each point the pool it lies in (its index + 1) and how deep its bed is.
+priv struct Channel { stream: Stream, pools: Vec<u16>, depth: Vec<f32> }
+
+/// Trace the streams of `ground` and lay them into it.
+pub fn Streams.lay(spec: Streams, mut ground: Heightfield, water: Water, seed: u64) -> Network {
+    // The lakes the water stage will keep (streams end at their shores), and through every other hollow, filled to
+    // where it spills, the water runs on. A lake risen to its rim passes on what runs into it: its outflow carries it
+    // all on. Only a closed lake (stopped at its share of the map, evaporating) keeps it.
+    let lakes = fill_and_spill(ground, water)
+    let nx = ground.frame.nx
+    let nz = ground.frame.nz
+    let closed = Grid { nx, nz, data: lakes.at.data.map({ id => if id != 0 && lakes.spills[id.to_u64() - 1] { 0 } else { id } }) }
+    let drained = ground.heights.drainage(ground.frame.cell * ground.frame.cell, .Some(closed))
+    let lines = spec.trace(ground, drained, lakes.at)
+    if spec.meander is .Some(m) {
+        let wander = Fractal.fbm(derive(seed, salt("stream meander")).to_u32(), 2)
+        for index in 0..lines.len() {
+            let points = meander(lines[index].points, ground, wander, index, m.x, m.y)
+            // A branch's mouth onto a larger stream (meandered before it) stays on it.
+            let mouth = points[points.len() - 1]
+            let nearest = std.f32.MAX
+            let onto = mouth
+            for k in 0..index {
+                let line = lines[k].points
+                for i in 1..line.len() {
+                    let (d, t) = to_segment(mouth, line[i - 1], line[i])
+                    if d < nearest {
+                        nearest = d
+                        onto = line[i - 1].lerp(line[i], t)
+                    }
+                }
+            }
+            if nearest <= 2.0 * m.y + 2.0 { points[points.len() - 1] = onto }
+            lines[index].points = points
+        }
+    }
+    let levels: Vec<f32> = []
+    let channels = spec.fill(lines, ground, drained.filled, seed, mut levels)
+    let pools = spec.carve(channels, mut ground)
+    Network { streams: channels.map({ c => c.stream.clone() }), pools, levels }
+}
+
+/// The lines of the streams, largest first, each from its source to its mouth.
+priv fn Streams.trace(spec: Streams, ground: Heightfield, drained: Drainage, lakes: Grid<u16>) -> Vec<Traced> {
+    let n = ground.heights.len()
+    let flow = drained.flow.data
+    let parent = drained.parent
+    let running = Vec.from_fn(n, { k =>
+        flow[k] >= spec.source && lakes.data[k] == 0 && drained.filled[k] - ground.heights.data[k] < spec.pond
+    })
+    // The main stem through each sample: the running sample draining most of those running into it.
+    let stem: Vec<u32> = Vec.filled(n, NOWHERE)
+    for k in 0..n {
+        let p = parent[k].to_u64()
+        if running[k] && p != k && running[p] && (stem[p] == NOWHERE || flow[k] > flow[stem[p].to_u64()]) {
+            stem[p] = k.to_u32()
+        }
+    }
+    // Lines of samples, from the sources down (every sample visited before the one it runs to).
+    let line_of: Vec<u32> = Vec.filled(n, NOWHERE)
+    let lines: Vec<Traced> = []
+    for back in 1..=n {
+        let k = drained.order[n - back].to_u64()
+        if !running[k] { continue }
+        if stem[k] == NOWHERE {
+            line_of[k] = lines.len().to_u32()
+            lines.push(Traced { points: [], flow: [] })
+        } else {
+            line_of[k] = line_of[stem[k].to_u64()]
+        }
+        let line = line_of[k].to_u64()
+        // A branch ends where it joins a larger stream, or at the hollow it runs into.
+        let p = parent[k].to_u64()
+        let on = [k, p]
+        let count: u64 = if p != k && (!running[p] || stem[p] != k.to_u32()) { 2 } else { 1 }
+        for m in on[..count] {
+            let (i, j) = ground.heights.coords(m)
+            lines[line].points.push(ground.frame.position(i, j))
+            lines[line].flow.push(flow[m])
+        }
+    }
+    // The largest (by the area drained at the mouth; the earlier traced of equals), long enough, smoothed.
+    let ranked: Vec<u64> = []
+    for i in 0..lines.len() {
+        let points = lines[i].points
+        let length: f32 = 0.0
+        for k in 1..points.len() { length += points[k].distance(points[k - 1]) }
+        if points.len() >= 2 && length >= spec.shortest { ranked.push(i) }
+    }
+    let mouth = lines.map({ l => l.flow[l.flow.len() - 1] })
+    ranked.sort_by({ a, b => if mouth[a] == mouth[b] { std.Ord.cmp(a, b) } else if mouth[a] > mouth[b] { .Less } else { .Greater } })
+    let kept: Vec<Traced> = []
+    for i in ranked[..std.num.min(ranked.len(), spec.most.to_u64())] {
+        let points = std.mem.take(mut lines[i].points)
+        smooth_line(mut points, spec.smooth)
+        kept.push(Traced { points, flow: std.mem.take(mut lines[i].flow) })
+    }
+    kept
+}
+
+/// The streams' water and width along their lines, from the ground as it lies and as it is `filled`: each pool's
+/// level is added to `levels`.
+priv fn Streams.fill(
+    spec: Streams, lines: Vec<Traced>, ground: Heightfield, filled: Vec<f32>, seed: u64, mut levels: Vec<f32>,
+) -> Vec<Channel> {
+    let most: f32 = 0.0
+    for l in lines { for f in l.flow { most = max(most, f) } }
+    let noise = Fractal.fbm(derive(seed, salt("stream width")).to_u32(), 2)
+    let channels: Vec<Channel> = []
+    for index in 0..lines.len() {
+        let line = lines[index]
+        let surface: Vec<f32> = []
+        let pools: Vec<u16> = []
+        let width: Vec<f32> = []
+        let depth: Vec<f32> = []
+        let lowest = std.f32.MAX
+        let level = std.f32.MAX
+        let s: f32 = 0.0
+        for i in 0..line.points.len() {
+            let p = line.points[i]
+            if i > 0 { s += p.distance(line.points[i - 1]) }
+            // Over a shallow hollow the water stands at its spill point.
+            let at = ground.frame.cell_at(p.x, p.y)
+            lowest = min(lowest, max(ground.height_in(at), filled[at.j * ground.frame.nx + at.i]) - spec.sunk)
+            if pools.is_empty() || lowest < level - spec.step {
+                if levels.len() >= MOST_POOLS { break }
+                level = lowest
+                levels.push(level)
+            }
+            surface.push(level)
+            pools.push(levels.len().to_u16())
+            let share = (line.flow[i] / most).sqrt()
+            let wobble = 1.0 + 0.25 * noise.sample(s / 25.0, index.to_f32() * 7.31)
+            width.push(spec.width.at(share) * wobble)
+            depth.push(spec.depth.at(share))
+        }
+        let n = surface.len()
+        if n < 2 { continue }
+        let stream = Stream { points: line.points[..n].to_vec(), flow: line.flow[..n].to_vec(), surface, width }
+        channels.push(Channel { stream, pools, depth })
+    }
+    channels
+}
+
+/// The nearest place on a stream to a sample: the stream, its segment and how far along that, 0..1.
+@derive(Copy)
+priv struct OnStream { stream: u32, segment: u32, t: f32 }
+
+/// Cut the channels into the ground and lay their banks; per sample, the pool over it (its index + 1).
+priv fn Streams.carve(spec: Streams, channels: Vec<Channel>, mut ground: Heightfield) -> Grid<u16> {
+    let frame = ground.frame
+    let widest = max(spec.bank, WIDEST_BANK)
+    // Each sample takes the nearest stream's channel (the larger's, of equals).
+    let nearest = frame.grid(std.f32.MAX)
+    let on = frame.grid(OnStream { stream: NOWHERE, segment: 0, t: 0.0 })
+    for si in 0..channels.len() {
+        let stream = channels[si].stream
+        for seg in 0..stream.points.len() - 1 {
+            let a = stream.points[seg]
+            let b = stream.points[seg + 1]
+            let reach = 0.5 * max(stream.width[seg], stream.width[seg + 1]) + widest
+            let from = frame.cell_at(min(a.x, b.x) - reach, min(a.y, b.y) - reach)
+            let to = frame.cell_at(max(a.x, b.x) + reach, max(a.y, b.y) + reach)
+            for j in from.j..=to.j + 1 {
+                for i in from.i..=to.i + 1 {
+                    let (d, t) = to_segment(frame.position(i, j), a, b)
+                    let k = j * frame.nx + i
+                    if d < nearest.data[k] && d < 0.5 * lerp(stream.width[seg], stream.width[seg + 1], t) + widest {
+                        nearest.data[k] = d
+                        on.data[k] = OnStream { stream: si.to_u32(), segment: seg.to_u32(), t }
+                    }
+                }
+            }
+        }
+    }
+    let pools = frame.grid(0u16)
+    for k in 0..pools.len() {
+        let OnStream { stream: si, segment, t } = on.data[k]
+        if si == NOWHERE { continue }
+        let channel = channels[si.to_u64()]
+        let stream = channel.stream
+        let seg = segment.to_u64()
+        let at = if t < 0.5 { seg } else { seg + 1 }
+        let level = stream.surface[at]
+        let w = 0.5 * lerp(stream.width[seg], stream.width[seg + 1], t)
+        let d = nearest.data[k]
+        let h = ground.heights.data[k]
+        if d < w {
+            let u = d / w
+            let bed = min(h, level - lerp(channel.depth[seg], channel.depth[seg + 1], t) * (1.0 - u * u))
+            ground.heights.data[k] = bed
+            if bed < level { pools.data[k] = channel.pools[at] }
+        } else {
+            // As wide as keeps it walkable where the land stands high over the water, or low under it (a levee where
+            // the stream crosses a shallow hollow).
+            let rise = (h - level - STREAM_FREEBOARD).abs()
+            let bank = clamp(1.5 * rise / BANK_SLOPE, spec.bank, widest)
+            if d - w >= bank { continue }
+            let out = ig.math.smoothstep(0.0, 1.0, (d - w) / bank)
+            // Never below the water on the bank: a levee where the land beside is lower.
+            ground.heights.data[k] = max(lerp(level + STREAM_FREEBOARD, h, out), level + STREAM_FREEBOARD * (1.0 - out))
+        }
+    }
+    pools
+}
+
+/// `line` with its points moved sideways by up to `amount` metres of `wander` (along the line, in bends of `scale`
+/// metres), where the ground under them is flat, easing in from nothing over the line's last `scale` metres so its
+/// mouth stays where it was.
+priv fn meander(
+    line: Vec<ig.math.Vec2>, ground: Heightfield, wander: Fractal, index: u64, scale: f32, amount: f32,
+) -> Vec<ig.math.Vec2> {
+    let points = line.clone()
+    let along: Vec<f32> = [0.0f32].to_vec()
+    for i in 1..line.len() { along.push(along[i - 1] + line[i].distance(line[i - 1])) }
+    for i in 1..line.len() - 1 {
+        let way = line[i + 1].sub(line[i - 1])
+        let length = way.length()
+        if length < 1e-4 { continue }
+        let (i0, j0) = ground.frame.nearest(line[i].x, line[i].y)
+        let flat = 1.0 - ig.math.smoothstep(0.06, 0.25, ground.slope(i0, j0))
+        let mouth = ig.math.smoothstep(0.0, scale, along[line.len() - 1] - along[i])
+        let off = amount * flat * mouth * wander.sample(along[i] / scale, index.to_f32() * 7.31 + 0.5)
+        points[i] = ig.math.vec2(line[i].x - way.y / length * off, line[i].y + way.x / length * off)
+    }
+    points
+}
+
+/// `passes` of a [1/4, 1/2, 1/4] average over the line's inner points: the grid's steps eased into curves, its ends
+/// where they were.
+priv fn smooth_line(mut points: [ig.math.Vec2], passes: u32) {
+    for _ in 0..passes {
+        let last = points[0]
+        for i in 1..points.len() - 1 {
+            let here = points[i]
+            let next = points[i + 1]
+            points[i] = ig.math.vec2(
+                0.25 * last.x + 0.5 * here.x + 0.25 * next.x, 0.25 * last.y + 0.5 * here.y + 0.25 * next.y,
+            )
+            last = here
+        }
+    }
+}

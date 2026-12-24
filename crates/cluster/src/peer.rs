@@ -25,7 +25,7 @@
 use std::net::SocketAddr;
 
 use integra_kernel::{Origin, Profile, Record};
-use integra_protocol::{ContentNode, ScreenAsk, Screening};
+use integra_protocol::{ContentNode, ScreenAsk, Screening, Secret};
 use serde::{Deserialize, Serialize};
 
 /// What one node asks another.
@@ -77,7 +77,7 @@ pub enum Screened<S = Vec<u8>> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerReply {
     /// The seat is kept: the client connects with this ticket (`Auth::Ticket`).
-    Admitted { ticket: String },
+    Admitted { ticket: Secret },
     /// No seat, and why (for the log).
     NotAdmitted(String),
     /// The screening runs: what its watcher is told first (`Screening::Started`).
@@ -94,7 +94,7 @@ pub struct Traveller {
     pub account: String,
     /// The account's number: what never changes about it (its name may: `Secure`).
     pub account_id: u64,
-    pub token: String,
+    pub token: Secret,
     pub admin: bool,
     /// The character: its identity and name, profile and newest record.
     pub identity: u64,

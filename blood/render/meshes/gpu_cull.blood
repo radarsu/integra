@@ -1,0 +1,821 @@
+/// Culling on the GPU, at `High`: the instances of retained placement sets are tested there against every view of
+/// the frame, and each set is drawn per view with one indirect draw of what survived.
+///
+/// - **Views.** Slot 0 is the camera's own; then each shadow cascade, the shelter map and the hero lights' in the
+///   order the frame culls them; then, when a prepass is drawn, a copy of the camera's frustum for it (its depth is
+///   what the camera's view is tested against). A set is drawn in a view only where one of its clusters can be, so a
+///   view far from most of a town-wide set issues no empty draws.
+/// - **Up to two dispatches a set** (cull.wgsl): before the shadow maps, `cs_frustum` fills every slot but the
+///   camera's; after the prepass its depth is reduced into a pyramid of farthest depths (hiz.wgsl) and `cs_main`
+///   fills slot 0 with what is inside the camera's frustum and not behind what the prepass drew.
+/// - **Two phases.** When earlier counts show enough hidden triangles, the previous frame's depth predicts which
+///   instances to draw in the prepass. `cs_main` tests every instance against the current depth and writes those the
+///   prediction wrongly left out into a retry slot; drawing it completes the prepass, and a second pyramid keeps its
+///   depth for the next frame. Cuts, other targets and still images draw a full prepass. Prediction never decides
+///   what is seen at last: what is newly exposed is recovered in the same frame.
+/// - **Coarse tests.** Large sets test the spheres round their clusters first: a rejected cluster loads no
+///   transforms, and one wholly inside skips its members' planes.
+/// - **What it writes.** Per set and slot a run of the output buffer as long as the set, so no view can overflow
+///   its run, and one indirect draw a mesh, whose instance count the survivors add to. The arguments are set back
+///   from a template before each encoding of the frame.
+/// - **Levels of detail** (`lods.blood`): an LOD set's instances are given their level as they are kept, and written
+///   into that level's run; each of the level's meshes is one draw of it. Its runs are as long as the CPU's bound on
+///   what it may hold this frame; an instance past it is counted out again.
+/// - **What stays on the CPU.** `Fallback`; sets smaller than [[MIN_GPU_INSTANCES]]; merged sets; water; and whatever
+///   does not fit [[MAX_OUT_BYTES]] that frame.
+/// - **What it counted.** The arguments are copied back a frame or two late, without waiting, for the frame's stats
+///   and the decision to predict.
+namespace ig.render
+
+/// Retained sets with fewer instances are culled on the CPU: a dispatch costs more than they do.
+pub const MIN_GPU_INSTANCES: u64 = 16
+/// Sets of this many test their clusters first; below, the coarse tests' own cost is more than they save.
+pub const MIN_CLUSTERED_INSTANCES: u64 = 8192
+/// View slots at most: the camera, four cascades, the shelter map, the hero lights' shadows, the prepass's.
+pub const MAX_CULL_SLOTS: u64 = 12
+/// The output buffer at most: WebGPU's default largest storage binding.
+pub const MAX_OUT_BYTES: u64 = 134217728
+/// Bytes between sets' parameters: WebGPU's uniform offset alignment.
+priv const CULL_SET_STRIDE: u64 = 256
+priv const CULL_WORKGROUP: u32 = 64
+/// Hidden triangles from which drawing the prepass in two phases saves more than it costs, whatever the size.
+priv const MIN_HIDDEN_TRIANGLES: u64 = 524288
+/// Frames whose counts are on their way back at most.
+priv const CULL_RING: u64 = 2
+priv const INSTANCE_BYTES: u64 = 80
+
+/// What the GPU kept, over every set it culled, from the newest frame read back.
+@derive(Copy, Eq, Show)
+pub struct CullStats {
+    /// The frame it was counted in.
+    frame: u64 = 0
+    /// Sets culled, and their instances.
+    sets: u32 = 0
+    instances: u64 = 0
+    /// Instances inside the camera's frustum, before any prediction.
+    in_frustum: u64 = 0
+    /// Instances the prepass drew at first, and those recovered in its second phase.
+    prepassed: u64 = 0
+    retried: u64 = 0
+    /// Instances the camera's view draws: inside its frustum and not hidden behind the prepass.
+    drawn: u64 = 0
+    /// Instances drawn into the shadow maps and the shelter map, over all of them.
+    casters: u64 = 0
+}
+
+/// The camera's side of a frame's culling.
+@derive(Copy)
+pub struct CullCamera {
+    /// World → view.
+    view: ig.math.Mat4
+    /// The projection's x and y scales.
+    scale: ig.math.Vec2
+    /// The prepass is drawn this frame, and so the pyramid holds it.
+    occlusion: bool
+    /// Frames follow each other: the last one may predict this one. (A still's samples are independent.)
+    temporal: bool
+    /// The eye levels of detail are picked from, and the depth views'.
+    eye: ig.math.Vec3
+    depth_eye: ig.math.Vec3
+}
+
+/// cull.wgsl `Views`.
+@derive(Copy, ig.gpu.Packed)
+priv struct CullViewsUniform {
+    planes: [ig.math.Vec4; 72] = [ig.math.Vec4 {}; 72]
+    /// Per slot, a local light's position and reach (w 0: not a local light's view).
+    lights: [ig.math.Vec4; 12] = [ig.math.Vec4 {}; 12]
+    view: ig.math.Mat4
+    params: ig.math.Vec4
+    /// x: the least a caster may look across from a local light.
+    local: ig.math.Vec4
+    previous_view: ig.math.Mat4 = ig.math.Mat4 { x: .{}, y: .{}, z: .{}, w: .{} }
+    /// The previous projection's scales; z is 1 where the first phase may ask that pyramid, w where there is a
+    /// prepass.
+    previous: ig.math.Vec4
+    eye: ig.math.Vec4
+    depth_eye: ig.math.Vec4
+}
+
+/// cull.wgsl `Set`.
+@derive(Copy, ig.gpu.Packed)
+priv struct CullSetUniform {
+    sphere: ig.math.Vec4
+    count: u32
+    args: u32
+    out: u32
+    slots: u32 = 0
+    flags: u32
+    counter: u32 = 0
+    /// Commands between one draw's slots and the next draw's.
+    stride: u32
+    /// Its levels of detail (0: not an LOD set: one level, drawn whole).
+    levels: u32
+    /// Per level: `until`, `within`, `fade`.
+    until: [ig.math.Vec4; 4]
+    /// Per level: its runs' place after `out`, the length of one (its bound), its first draw and its draws.
+    runs: [[u32; 4]; 4]
+    /// The size law (xyz) and the reach (w).
+    size: ig.math.Vec4
+    /// x: the distance instances give way within.
+    near: ig.math.Vec4
+}
+
+/// One draw of a culled set: the level it is of, and its mesh's indices.
+@derive(Copy, Eq, Show)
+pub struct CullDraw { level: u32, indices: u32 }
+
+/// How a set is drawn: one level, whole, or an LOD set's levels.
+@derive(Copy)
+pub struct CullLevels {
+    levels: u32 = 0
+    until: [ig.math.Vec4; 4] = [ig.math.Vec4 {}; 4]
+    size: ig.math.Vec4 = ig.math.Vec4 {}
+    near: ig.math.Vec4 = ig.math.Vec4 {}
+    /// Per level, at most how many instances it draws this frame.
+    bounds: [u32; 4]
+}
+
+/// One set culled this frame.
+@derive(Copy)
+priv struct CullSet { retained: u32, uniform: CullSetUniform, first_draw: u32, draws: u32 }
+
+/// What a retained set's dispatches bind: its instances, its clusters' spheres, its picks' memory.
+@derive(Copy, Eq)
+priv struct CullInput {
+    instances: ig.gpu.Buffer
+    clusters: ig.gpu.Buffer
+    state: ig.gpu.Buffer
+    group: ig.gpu.BindGroup
+}
+
+/// A culled set as its counts are read back.
+@derive(Copy)
+priv struct CullLaid { retained: u32, args: u32, count: u32, first_draw: u32, draws: u32 }
+
+/// Its draws there: each one's indices, and whether it is its level's first, whose count is the level's instances.
+@derive(Copy)
+priv struct LaidDraw { indices: u32, leads: bool }
+
+/// The counts of a frame: the commands as the GPU left them, then per set how many were in the camera's frustum
+/// (`temporal`), and what lies where in them.
+pub struct CullCounts {
+    words: Vec<u32> = []
+    sets: Vec<CullLaid> = []
+    draws: Vec<LaidDraw> = []
+    slots: u32 = 0
+    has_prepass: bool = false
+    temporal: bool = false
+    frame: u64 = 0
+}
+
+priv struct CullReading { slot: ReadSlot, counts: CullCounts = CullCounts {}, bytes: u64 = 0 }
+
+@derive(Copy)
+priv struct PyramidLevel { group: ig.gpu.BindGroup, extent: Size }
+
+/// The pyramid of farthest depths over the prepass's view depth.
+priv struct DepthPyramid {
+    size: Size
+    source: ig.gpu.TextureView
+    all: ig.gpu.TextureView
+    levels: Vec<PyramidLevel>
+    held: Held
+}
+
+pub struct Culling {
+    /// At `High`: elsewhere nothing here is made or done.
+    on: bool
+    views: UniformBuffer
+    priv params: UniformBuffer
+    priv params_room: u64 = 1
+    /// The draws' commands, and as each encoding of the frame starts them.
+    priv commands: ig.gpu.Buffer = NO_BUFFER
+    priv template: ig.gpu.Buffer = NO_BUFFER
+    priv commands_room: u64 = 0
+    priv template_words: Vec<DrawCommand> = []
+    priv last_template: Vec<DrawCommand> = []
+    /// What survives.
+    priv out: ig.gpu.Buffer = NO_BUFFER
+    priv out_room: u64 = 0
+    /// Set counters, then one word an instance for what the prediction drew.
+    priv visibility: ig.gpu.Buffer = NO_BUFFER
+    priv visibility_room: u64 = 0
+    /// Bound as the picks' memory of a set that keeps none (never written).
+    priv no_state: ig.gpu.Buffer = NO_BUFFER
+    /// One texel, until the prepass's pyramid exists.
+    priv empty: Held = Held {}
+    priv empty_view: ig.gpu.TextureView = ig.gpu.TextureView { id: 0xffff_ffff }
+    priv shared: Option<ig.gpu.BindGroup> = .None
+    /// Per retained set.
+    priv inputs: Vec<Option<CullInput>> = []
+    priv sets: Vec<CullSet> = []
+    priv draws: Vec<CullDraw> = []
+    priv slots: u32 = 0
+    priv commands_used: u32 = 0
+    priv out_used: u64 = 0
+    priv flags_used: u32 = 0
+    priv has_prepass: bool = false
+    priv two_phase: bool = false
+    /// Chunks are tested against this frame's pyramid.
+    priv tests_chunks: bool = false
+    priv camera: Option<CullCamera> = .None
+    /// The camera whose depth the pyramid holds, once its frame is submitted; and of the frame being recorded.
+    priv history: Option<CullCamera> = .None
+    priv encoded: Option<CullCamera> = .None
+    priv pyramid: Option<DepthPyramid> = .None
+    priv readings: Vec<CullReading> = []
+    priv pending: Option<u64> = .None
+    /// The newest counts read back.
+    priv newest: CullCounts = CullCounts {}
+    stats: CullStats = CullStats {}
+    priv hidden_triangles: u64 = 0
+    priv frame: u64 = 0
+}
+
+pub fn Culling.new(mut core: Core) -> Culling {
+    let c = Culling {
+        on: core.is_high()
+        views: UniformBuffer.new(mut core, "cull views", ig.gpu.Packed.size<CullViewsUniform>())
+        params: UniformBuffer.new(mut core, "cull sets", CULL_SET_STRIDE)
+    }
+    if !c.on { return c }
+    let usage = ig.gpu.BufferUsage.STORAGE
+    c.no_state = core.gpu.create_buffer(.{ label: "no levels of detail picked", size: 16, usage })
+    c.empty_view = c.empty.texture(mut core, .{
+        label: "empty depth pyramid", width: 1, height: 1, format: PYRAMID_FORMAT
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING
+    }).view
+    c.grow_commands(mut core, 1)
+    c.grow_out(mut core, 1)
+    c.grow_visibility(mut core, 4)
+    c
+}
+
+/// The next power of two.
+priv fn cull_room(count: u64) -> u64 {
+    let room: u64 = 1
+    while room < count { room *= 2 }
+    room
+}
+
+priv fn Culling.grow_commands(mut c: Culling, mut core: Core, count: u64) {
+    core.gpu.destroy_buffer(c.commands)
+    core.gpu.destroy_buffer(c.template)
+    c.commands_room = cull_room(count)
+    let copied = ig.gpu.BufferUsage.COPY_SRC | ig.gpu.BufferUsage.COPY_DST
+    let size = c.commands_room * COMMAND_BYTES
+    let usage = copied | ig.gpu.BufferUsage.STORAGE | ig.gpu.BufferUsage.INDIRECT
+    c.commands = core.gpu.create_buffer(.{ label: "cull draws", size, usage })
+    c.template = core.gpu.create_buffer(.{ label: "cull draws as they start", size, usage: copied })
+    c.last_template.clear()
+}
+
+priv fn Culling.grow_out(mut c: Culling, mut core: Core, count: u64) {
+    core.gpu.destroy_buffer(c.out)
+    c.out_room = std.num.min(cull_room(count), MAX_OUT_BYTES / INSTANCE_BYTES)
+    // (Read back by tests.)
+    let usage = ig.gpu.BufferUsage.STORAGE | ig.gpu.BufferUsage.VERTEX | ig.gpu.BufferUsage.COPY_SRC
+    c.out = core.gpu.create_buffer(.{ label: "culled instances", size: c.out_room * INSTANCE_BYTES, usage })
+}
+
+priv fn Culling.grow_visibility(mut c: Culling, mut core: Core, words: u64) {
+    core.gpu.destroy_buffer(c.visibility)
+    c.visibility_room = cull_room(words)
+    let usage = ig.gpu.BufferUsage.STORAGE | ig.gpu.BufferUsage.COPY_DST | ig.gpu.BufferUsage.COPY_SRC
+    c.visibility = core.gpu.create_buffer(.{ label: "cull initial visibility", size: c.visibility_room * 4, usage })
+}
+
+// A frame's sets -------------------------------------------------------------------------------------
+
+/// A jump only costs what the prediction gets wrong, for the retry shows whatever it left out; but one after which
+/// nearly everything would be a retry predicts nothing.
+priv fn history_matches(a: CullCamera, b: CullCamera) -> bool {
+    let near = view_eye(a.view).sub(view_eye(b.view)).length_squared() < 64.0
+    axis_dot(a.view, b.view, 2) > 0.85 && axis_dot(a.view, b.view, 1) > 0.85 && near
+        && b.scale.x > a.scale.x * 0.67 && b.scale.x < a.scale.x * 1.5
+        && b.scale.y > a.scale.y * 0.67 && b.scale.y < a.scale.y * 1.5
+}
+
+priv fn axis_dot(a: ig.math.Mat4, b: ig.math.Mat4, row: u64) -> f32 { xyz(a.row(row)).dot(xyz(b.row(row))) }
+
+priv fn view_eye(v: ig.math.Mat4) -> ig.math.Vec3 {
+    let at = xyz(v.w)
+    ig.math.Vec3 { x: -xyz(v.x).dot(at), y: -xyz(v.y).dot(at), z: -xyz(v.z).dot(at) }
+}
+
+/// A frame's culling starts, over `slots` views; `has_prepass`: the last of them is the prepass's copy of the
+/// camera's.
+pub fn Culling.begin(mut c: Culling, slots: u64, has_prepass: bool, camera: CullCamera)
+    requires slots <= MAX_CULL_SLOTS {
+    if !c.on { return }
+    c.sets.clear()
+    c.draws.clear()
+    c.slots = slots.to_u32()
+    c.has_prepass = has_prepass
+    c.out_used = 0
+    c.commands_used = 0
+    c.flags_used = 0
+    c.camera = .Some(camera)
+    c.encoded = .None
+    // The work a second pyramid is grows with its area.
+    let least = if c.pyramid is .Some(p) {
+        std.num.max(MIN_HIDDEN_TRIANGLES, 2 * p.size.width.to_u64() * p.size.height.to_u64())
+    } else {
+        MIN_HIDDEN_TRIANGLES
+    }
+    let known = if c.history is .Some(last) { history_matches(last, camera) } else { false }
+    c.two_phase = has_prepass && camera.temporal && camera.occlusion && c.hidden_triangles >= least && known
+    c.pending = .None
+    c.frame += 1
+}
+
+/// Slots a draw has: the views', and the retry's.
+priv fn Culling.draw_slots(c: Culling) -> u32 { c.slots + (if c.two_phase { 1 } else { 0 }) }
+
+/// Whether this frame draws its prepass in two phases.
+pub fn Culling.is_two_phase(c: Culling) -> bool { c.two_phase && !c.sets.is_empty() }
+
+/// Whether a set is culled that the camera's prepass is to be drawn for.
+pub fn Culling.needs_depth(c: Culling) -> bool {
+    if c.camera is .Some(camera) { camera.occlusion && !c.sets.is_empty() } else { false }
+}
+
+/// The last frame's depth predicts nothing any more.
+pub fn Culling.forget_history(mut c: Culling) {
+    c.history = .None
+    c.encoded = .None
+}
+
+/// Culls retained set `id` this frame, its transforms in `instances`, its clusters' spheres in `clusters` where it is
+/// large, drawn as `levels` say with `draws` (nearest level first), remembering its picks in `state`. Its place among
+/// the frame's sets, or none when the output is full.
+pub fn Culling.add(
+    mut c: Culling, mut core: Core, id: u64, instances: ig.gpu.Buffer, clusters: Option<ig.gpu.Buffer>,
+    state: Option<ig.gpu.Buffer>, set: InstanceSet, levels: CullLevels, draws: [CullDraw],
+) -> Option<u32> requires set.len() < MIN_CLUSTERED_INSTANCES || clusters.is_some() {
+    let stride = c.draw_slots()
+    // Per level its runs, one a slot and each as long as its bound, after the last level's.
+    let runs: [[u32; 4]; 4] = [[0, 0, 0, 0]; 4]
+    let need: u64 = 0
+    for l: u32 in 0..std.num.max(levels.levels, 1) {
+        let first: u32 = 0
+        let count: u32 = 0
+        for i in 0..draws.len() {
+            if draws[i].level != l { continue }
+            if count == 0 { first = i.to_u32() }
+            count += 1
+        }
+        // A level that draws nothing (an impostor's, in a set of the other parts) has no run.
+        let bound: u32 = if count == 0 { 0 } else { levels.bounds[l.to_u64()] }
+        runs[l.to_u64()] = [need.to_u32(), bound, first, count]
+        need += bound.to_u64() * stride.to_u64()
+    }
+    if (c.out_used + need) * INSTANCE_BYTES > MAX_OUT_BYTES { return .None }
+    // (Below that size the shader never reads the clusters: anything stands in for them.)
+    let spheres = if set.len() >= MIN_CLUSTERED_INSTANCES { clusters ?? instances } else { instances }
+    c.bind_input(mut core, id, instances, spheres, state ?? c.no_state)
+    let count = set.len().to_u32()
+    c.sets.push(.{
+        retained: id.to_u32(), first_draw: c.draws.len().to_u32(), draws: draws.len().to_u32()
+        uniform: CullSetUniform {
+            sphere: set.local_bounds, count, args: c.commands_used, out: c.out_used.to_u32(), flags: c.flags_used
+            stride, levels: levels.levels, until: levels.until, runs, size: levels.size, near: levels.near
+        }
+    })
+    for d in draws { c.draws.push(d) }
+    c.commands_used += draws.len().to_u32() * stride
+    c.out_used += need
+    c.flags_used += count
+    .Some(c.sets.len().to_u32() - 1)
+}
+
+priv fn Culling.bind_input(
+    mut c: Culling, mut core: Core, id: u64, instances: ig.gpu.Buffer, clusters: ig.gpu.Buffer, state: ig.gpu.Buffer,
+) {
+    while c.inputs.len() <= id { c.inputs.push(.None) }
+    if c.inputs[id] is .Some(i) {
+        if i.instances == instances && i.clusters == clusters && i.state == state { return }
+        core.gpu.release(i.group)
+    }
+    let group = core.group("cull input", .CullInput, [
+        buffer_at(0, instances), buffer_at(1, clusters), buffer_at(2, state)
+    ])
+    c.inputs[id] = .Some(.{ instances, clusters, state, group })
+}
+
+/// Retained set `id` is gone.
+pub fn Culling.forget(mut c: Culling, mut core: Core, id: u64) {
+    if id >= c.inputs.len() { return }
+    if c.inputs[id] is .Some(i) { core.gpu.release(i.group) }
+    c.inputs[id] = .None
+}
+
+/// Whether chunks are tested against the pyramid this frame: `drawn`, where it has chunks and draws a prepass. Said
+/// before [[Culling.finish]].
+pub fn Culling.test_chunks(mut c: Culling, drawn: bool) -> bool {
+    let occlusion = if c.camera is .Some(camera) { camera.occlusion } else { false }
+    c.tests_chunks = drawn && c.pyramid.is_some() && occlusion
+    c.tests_chunks
+}
+
+/// The frame's sets are in: sends their parameters, their draws as they start, the views and the camera's side.
+pub fn Culling.finish(mut c: Culling, mut core: Core, views: [MeshView], margin: f32) {
+    if c.sets.is_empty() && !c.tests_chunks { return }
+    let grown = c.shared is .None
+    if c.sets.len() > c.params_room {
+        c.params_room = cull_room(c.sets.len())
+        core.gpu.destroy_buffer(c.params.buffer)
+        c.params = UniformBuffer.new(mut core, "cull sets", c.params_room * CULL_SET_STRIDE)
+        grown = true
+    }
+    if c.commands_used.to_u64() > c.commands_room {
+        c.grow_commands(mut core, c.commands_used.to_u64())
+        grown = true
+    }
+    if c.out_used > c.out_room {
+        c.grow_out(mut core, c.out_used)
+        grown = true
+    }
+    let words = c.params_room + c.flags_used.to_u64()
+    if c.two_phase && words > c.visibility_room {
+        c.grow_visibility(mut core, words)
+        grown = true
+    }
+    if grown { c.bind_shared(mut core) }
+    if !c.sets.is_empty() {
+        c.send_sets(mut core)
+        c.reserve(mut core)
+    }
+    c.send_views(mut core, views, margin)
+}
+
+priv fn Culling.send_sets(mut c: Culling, mut core: Core) {
+    let size = c.sets.len() * CULL_SET_STRIDE
+    let slots = c.draw_slots()
+    let room = c.params_room.to_u32()
+    let to = c.params.stage(size)
+    for i in 0..c.sets.len() {
+        let set = c.sets[i].uniform
+        let uniform = CullSetUniform { slots: c.slots, flags: room + set.flags, counter: i.to_u32(), ..set }
+        let _ = ig.gpu.Packed.put(uniform, mut to, i * CULL_SET_STRIDE)
+    }
+    c.params.send(mut core, 0, size)
+    c.template_words.clear()
+    for d in c.draws {
+        for _ in 0..slots {
+            c.template_words.push(.{ indices: d.indices, instances: 0, first_index: 0, first_instance: 0 })
+        }
+    }
+    if c.template_words == c.last_template { return }
+    core.write(c.template, 0, c.template_words)
+    std.mem.swap(mut c.template_words, mut c.last_template)
+}
+
+priv fn Culling.send_views(mut c: Culling, mut core: Core, views: [MeshView], margin: f32) {
+    let .Some(camera) = c.camera else { return }
+    let occlusion: f32 = if camera.occlusion { 1.0 } else { 0.0 }
+    let prepass: f32 = if c.has_prepass { 1.0 } else { 0.0 }
+    let u = CullViewsUniform {
+        view: camera.view, params: vec4(camera.scale.x, camera.scale.y, margin, occlusion)
+        local: vec4(HERO_LEAST, 0.0, 0.0, 0.0), previous: vec4(0.0, 0.0, 0.0, prepass)
+        eye: extended(camera.eye, 0.0), depth_eye: extended(camera.depth_eye, 0.0)
+    }
+    // (The prepass's slot, after the views', is the camera's again.)
+    for slot in 0..c.slots.to_u64() {
+        let v = if slot < views.len() { slot } else { 0 }
+        for i in 0..6 { u.planes[slot * 6 + i] = views[v].frustum.planes[i] }
+        u.lights[slot] = views[v].light
+    }
+    if c.two_phase {
+        if c.history is .Some(last) {
+            u.previous_view = last.view
+            u.previous = vec4(last.scale.x, last.scale.y, 1.0, 1.0)
+        }
+    }
+    c.views.write(mut core, 0, u)
+}
+
+priv fn Culling.bind_shared(mut c: Culling, mut core: Core) {
+    if c.shared is .Some(old) { core.gpu.release(old) }
+    let set_size = ig.gpu.Packed.size<CullSetUniform>()
+    c.shared = .Some(core.group("cull", .Cull, [
+        buffer_at(0, c.views.buffer), buffer_at(1, c.commands), buffer_at(2, c.out)
+        view_at(3, c.pyramid_view() ?? c.empty_view)
+        .{ binding: 4, resource: c.params.buffer.range(0, set_size) }
+        buffer_at(5, c.visibility)
+    ]))
+}
+
+// The depth pyramid ----------------------------------------------------------------------------------
+
+/// What sees all of the pyramid, once there is one.
+pub fn Culling.pyramid_view(c: Culling) -> Option<ig.gpu.TextureView> {
+    if c.pyramid is .Some(p) { .Some(p.all) } else { .None }
+}
+
+/// The prepass's colour target of `size` (its view depth in alpha), or none, is what the pyramid is built over.
+pub fn Culling.resize(mut c: Culling, mut core: Core, prepass: Option<ig.gpu.TextureView>, size: Size) {
+    if !c.on { return }
+    let same = match (prepass, c.pyramid) {
+        (.Some(source), .Some(p)) => p.source == source && p.size == size
+        (.None, .None) => true
+        _ => false
+    }
+    if same { return }
+    c.forget_history()
+    if c.pyramid.take() is .Some(old) {
+        let held = Held { ..old.held }
+        held.release(mut core)
+    }
+    if prepass is .Some(source) { c.pyramid = .Some(DepthPyramid.new(mut core, source, size)) }
+    c.bind_shared(mut core)
+}
+
+priv fn DepthPyramid.new(mut core: Core, source: ig.gpu.TextureView, size: Size) -> DepthPyramid {
+    let count = level_count(size)
+    let held = Held {}
+    let whole = held.texture(mut core, .{
+        label: "depth pyramid", width: size.width, height: size.height, mips: count, format: PYRAMID_FORMAT
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.STORAGE_BINDING
+    })
+    let levels: Vec<PyramidLevel> = []
+    let above = source
+    let extent = size
+    for mip: u32 in 0..count {
+        let view = held.view(mut core, whole.texture, .{ base_mip: mip, mips: .Some(1) })
+        let group = held.group(mut core, "depth pyramid level", .Pyramid, [view_at(0, above), view_at(1, view)])
+        levels.push(.{ group, extent })
+        above = view
+        extent = extent.half()
+    }
+    DepthPyramid { size, source, all: whole.view, levels, held }
+}
+
+priv fn Culling.build_pyramid(c: Culling, mut core: Core, mut pass: ig.gpu.ComputePass) {
+    let .Some(p) = c.pyramid else { return }
+    for i in 0..p.levels.len() {
+        pass.set_pipeline(core.kernel(if i == 0 { .PyramidFirst } else { .PyramidDown }))
+        pass.set_bind_group(0, p.levels[i].group)
+        pass.dispatch((p.levels[i].extent.width + 7) / 8, (p.levels[i].extent.height + 7) / 8)
+    }
+}
+
+// Encoding -------------------------------------------------------------------------------------------
+
+priv fn Culling.dispatch(c: Culling, mut core: Core, mut pass: ig.gpu.ComputePass, main: bool) {
+    let .Some(shared) = c.shared else { return }
+    let bound: Option<Kernel> = .None
+    for i in 0..c.sets.len() {
+        let .Some(input) = c.inputs[c.sets[i].retained.to_u64()] else { continue }
+        let count = c.sets[i].uniform.count
+        let clustered = count.to_u64() >= MIN_CLUSTERED_INSTANCES
+        let kernel: Kernel = match (main, clustered) {
+            (true, true) => .CullMainClustered
+            (true, false) => .CullMain
+            (false, true) => .CullFrustumClustered
+            (false, false) => .CullFrustum
+        }
+        if bound != .Some(kernel) {
+            pass.set_pipeline(core.kernel(kernel))
+            bound = .Some(kernel)
+        }
+        pass.set_bind_group_at(0, shared, [(i * CULL_SET_STRIDE).to_u32()])
+        pass.set_bind_group(1, input.group)
+        pass.dispatch((count + CULL_WORKGROUP - 1) / CULL_WORKGROUP)
+    }
+}
+
+/// Every slot but the camera's, before the shadow maps.
+pub fn Culling.encode_frustum(c: Culling, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler) {
+    if c.sets.is_empty() { return }
+    encoder.copy_buffer(c.template, 0, c.commands, 0, c.commands_used.to_u64() * COMMAND_BYTES)
+    if c.two_phase { encoder.clear_buffer(c.visibility, 0, (c.params_room + c.flags_used.to_u64()) * 4) }
+    if c.slots <= 1 { return }
+    let pass = encoder.compute_pass(.{ label: "cull", timestamps: profiler.pass("cull") })
+    c.dispatch(mut core, mut pass, false)
+    pass.end(mut encoder)
+}
+
+/// The camera's slot, after the prepass: `occlusion` says that it was drawn, and the pyramid is built from it first.
+/// `chunks`: what the camera's chunks are tested by, and how many. Then the counts are copied to be read back.
+pub fn Culling.encode_main(
+    mut c: Culling, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, occlusion: bool,
+    chunks: Option<(ig.gpu.BindGroup, u32)>,
+) {
+    if c.sets.is_empty() && chunks is .None { return }
+    let pass = encoder.compute_pass(.{ label: "occlusion cull", timestamps: profiler.pass("cull") })
+    let wanted = if c.camera is .Some(camera) { camera.occlusion } else { false }
+    if occlusion && wanted {
+        c.build_pyramid(mut core, mut pass)
+        if !c.two_phase && c.pyramid.is_some() { c.encoded = c.camera }
+    }
+    c.dispatch(mut core, mut pass, true)
+    if chunks is .Some((group, count)) {
+        pass.set_pipeline(core.kernel(.CullChunks))
+        pass.set_bind_group(0, group)
+        pass.dispatch((count + CULL_WORKGROUP - 1) / CULL_WORKGROUP)
+    }
+    pass.end(mut encoder)
+    let .Some(i) = c.pending else { return }
+    let bytes = c.commands_used.to_u64() * COMMAND_BYTES
+    encoder.copy_buffer(c.commands, 0, c.readings[i].slot.buffer, 0, bytes)
+    if c.two_phase { encoder.copy_buffer(c.visibility, 0, c.readings[i].slot.buffer, bytes, c.sets.len() * 4) }
+    c.readings[i].slot.recorded(c.readings[i].bytes)
+}
+
+/// The retry's depth has been drawn: keeps the whole of it to predict the next frame by.
+pub fn Culling.encode_complete(mut c: Culling, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler) {
+    if !c.is_two_phase() { return }
+    let pass = encoder.compute_pass(.{ label: "complete depth pyramid", timestamps: profiler.pass("cull") })
+    c.build_pyramid(mut core, mut pass)
+    pass.end(mut encoder)
+    c.encoded = c.camera
+}
+
+// Counts ---------------------------------------------------------------------------------------------
+
+/// Holds a free reading for this frame's counts (none free: this frame is not read).
+priv fn Culling.reserve(mut c: Culling, mut core: Core) {
+    for r in mut c.readings { r.slot.release_unused() }
+    c.pending = .None
+    let bytes = c.commands_used.to_u64() * COMMAND_BYTES + (if c.two_phase { c.sets.len() * 4 } else { 0 })
+    let i: u64 = 0
+    while i < c.readings.len() && !c.readings[i].slot.is_free() { i += 1 }
+    if i == CULL_RING { return }
+    if i == c.readings.len() { c.readings.push(CullReading { slot: cull_slot(mut core, bytes) }) }
+    if core.gpu.buffer_size(c.readings[i].slot.buffer) < bytes {
+        c.readings[i].slot.destroy(mut core)
+        c.readings[i].slot = cull_slot(mut core, bytes)
+    }
+    c.readings[i].counts.lay(c.sets, c.draws)
+    c.readings[i].counts.slots = c.slots
+    c.readings[i].counts.has_prepass = c.has_prepass
+    c.readings[i].counts.temporal = c.two_phase
+    c.readings[i].counts.frame = c.frame
+    c.readings[i].bytes = bytes
+    c.readings[i].slot.reserve()
+    c.pending = .Some(i)
+}
+
+priv fn cull_slot(mut core: Core, bytes: u64) -> ReadSlot {
+    ReadSlot.new(mut core, "cull draws read back", cull_room(std.num.max(bytes, 16)))
+}
+
+/// What lies where in the counts of `sets` with their `draws`.
+priv fn CullCounts.lay(mut counts: CullCounts, sets: [CullSet], draws: [CullDraw]) {
+    counts.sets.clear()
+    counts.draws.clear()
+    for s in sets {
+        counts.sets.push(.{
+            retained: s.retained, args: s.uniform.args, count: s.uniform.count, first_draw: s.first_draw, draws: s.draws
+        })
+        for d in 0..s.draws {
+            let draw = draws[(s.first_draw + d).to_u64()]
+            counts.draws.push(.{ indices: draw.indices, leads: s.uniform.runs[draw.level.to_u64()][2] == d })
+        }
+    }
+}
+
+/// The frame was submitted: asks for its counts, and what it encoded is what the next is predicted by.
+pub fn Culling.submitted(mut c: Culling, mut core: Core) {
+    // (Never an older pyramid, across a gap in the work.)
+    c.history = c.encoded
+    c.encoded = .None
+    for r in mut c.readings { r.slot.ask(mut core) }
+}
+
+/// Takes in whatever counts have come back, without waiting.
+pub fn Culling.collect(mut c: Culling, mut core: Core) {
+    for i in 0..c.readings.len() {
+        let .Some(readback) = c.readings[i].slot.arrived(mut core) else { continue }
+        if c.readings[i].counts.frame > c.stats.frame {
+            let bytes: [u8] = core.gpu.read_bytes(readback)
+            std.mem.swap(mut c.newest, mut c.readings[i].counts)
+            c.newest.words.clear()
+            for at in 0..bytes.len() / 4 { c.newest.words.push(std.bytes.load_u32_le(bytes, at * 4)) }
+            let (stats, hidden) = c.newest.tally()
+            c.stats = stats
+            c.hidden_triangles = hidden
+        }
+        c.readings[i].slot.done(mut core)
+    }
+}
+
+/// The instances a set's draw drew in `slot`.
+@inline
+pub fn CullCounts.drew(c: CullCounts, set: CullLaid, draw: u32, slot: u32) -> Option<u32> {
+    let slots = c.slots + (if c.temporal { 1 } else { 0 })
+    let at = ((set.args + draw * slots + slot) * 5 + 1).to_u64()
+    if slot >= slots || at >= c.words.len() { return .None }
+    // (Never more than the set holds.)
+    .Some(std.num.min(c.words[at], set.count))
+}
+
+/// What draw `draw` of retained set `id` drew in `slot`, if it was there. `at` is the set's place among the sets of
+/// another frame, which is most often the one it had in this.
+pub fn CullCounts.drawn(c: CullCounts, id: u32, at: u32, draw: u32, slot: u32) -> Option<u32> {
+    let count = c.sets.len()
+    for i in 0..count {
+        let set = c.sets[(at.to_u64() + i) % count]
+        if set.retained == id { return if draw < set.draws { c.drew(set, draw, slot) } else { .None } }
+    }
+    .None
+}
+
+/// The same, as last read back; none while that is not known.
+pub fn Culling.drawn(c: Culling, id: u32, at: u32, draw: u32, slot: u32) -> Option<u32> {
+    c.newest.drawn(id, at, draw, slot)
+}
+
+/// The counts summed: each level's instances once, by its first draw; and the triangles the prepass hid, as if they
+/// were of each set's first draw.
+pub fn CullCounts.tally(c: CullCounts) -> (CullStats, u64) {
+    let stats = CullStats { frame: c.frame, sets: c.sets.len().to_u32() }
+    let hidden: u64 = 0
+    let slots = c.slots + (if c.temporal { 1 } else { 0 })
+    let commands: u64 = 0
+    for set in c.sets { commands += (set.draws * slots).to_u64() }
+    for i in 0..c.sets.len() {
+        let set = c.sets[i]
+        stats.instances += set.count.to_u64()
+        let in_frustum = if c.temporal {
+            let at = commands * 5 + i
+            if at < c.words.len() { std.num.min(c.words[at], set.count) } else { 0 }
+        } else {
+            c.in_slot(set, if c.has_prepass { c.slots - 1 } else { 0 })
+        }
+        stats.in_frustum += in_frustum.to_u64()
+        let indices: u32 = if set.draws > 0 { c.draws[set.first_draw.to_u64()].indices } else { 0 }
+        hidden += in_frustum.saturating_sub(c.in_slot(set, 0)).to_u64() * (indices / 3).to_u64()
+        for d: u32 in 0..set.draws {
+            if !c.draws[(set.first_draw + d).to_u64()].leads { continue }
+            for slot: u32 in 0..slots {
+                let n = (c.drew(set, d, slot) ?? 0).to_u64()
+                if slot == 0 {
+                    stats.drawn += n
+                } else if c.has_prepass && slot + 1 == c.slots {
+                    stats.prepassed += n
+                } else if slot == c.slots {
+                    stats.retried += n
+                } else {
+                    stats.casters += n
+                }
+            }
+        }
+    }
+    (stats, hidden)
+}
+
+/// The instances of a set drawn in `slot`, over its levels.
+priv fn CullCounts.in_slot(c: CullCounts, set: CullLaid, slot: u32) -> u32 {
+    let sum: u32 = 0
+    for d: u32 in 0..set.draws {
+        if c.draws[(set.first_draw + d).to_u64()].leads { sum += c.drew(set, d, slot) ?? 0 }
+    }
+    std.num.min(sum, set.count)
+}
+
+// What draws bind ------------------------------------------------------------------------------------
+
+/// Where one draw of a culled set finds its instances, and its command among [[Culling.commands]].
+@derive(Copy, Eq, Show)
+pub struct CulledDraw { start: u64, size: u64, command: u64 }
+
+/// Draw `draw` of the frame's set `set` in `slot`.
+@inline
+pub fn Culling.draw_parts(c: Culling, set: u32, slot: u32, draw: u32) -> CulledDraw {
+    let i = set.to_u64()
+    let level = c.draws[(c.sets[i].first_draw + draw).to_u64()].level.to_u64()
+    let run = c.sets[i].uniform.runs[level]
+    let start = c.sets[i].uniform.out.to_u64() + run[0].to_u64() + slot.to_u64() * run[1].to_u64()
+    CulledDraw {
+        start: start * INSTANCE_BYTES, size: run[1].to_u64() * INSTANCE_BYTES
+        command: (c.sets[i].uniform.args + draw * c.draw_slots() + slot).to_u64() * COMMAND_BYTES
+    }
+}
+
+/// At most how many instances draw `draw` of the frame's set `set` draws.
+@inline
+pub fn Culling.bound(c: Culling, set: u32, draw: u32) -> u32 {
+    let i = set.to_u64()
+    let level = c.draws[(c.sets[i].first_draw + draw).to_u64()].level.to_u64()
+    c.sets[i].uniform.runs[level][1]
+}
+
+/// Bytes the depth pyramid takes.
+pub fn Culling.pyramid_bytes(c: Culling) -> u64 {
+    let .Some(p) = c.pyramid else { return 0 }
+    let bytes: u64 = 0
+    for level in p.levels { bytes += level.extent.width.to_u64() * level.extent.height.to_u64() * 4 }
+    bytes
+}
+
+pub fn Culling.walk(c: Culling, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for b in [c.views.buffer, c.params.buffer, c.commands, c.template, c.out, c.visibility, c.no_state] {
+        walk.buffer(gpu, .Meshes, b)
+    }
+    for r in c.readings { walk.buffer(gpu, .Meshes, r.slot.buffer) }
+    c.empty.walk(mut walk, gpu, .Targets)
+    if c.pyramid is .Some(p) { p.held.walk(mut walk, gpu, .Targets) }
+}

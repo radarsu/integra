@@ -1,0 +1,324 @@
+/// The roof solver: roofs over a building's footprint as convex slabs a walker stands on and a camera collides with,
+/// exactly where they are drawn.
+///
+/// A footprint is one or more **wings** ([[RoofWing]]): rectangles in the building's frame (a building is
+/// quarter-turned into the world, so every footprint edge runs along an axis), each with the height its walls stop at
+/// and the roof it carries ([[RoofKind]]). Compound footprints (L, T, U, a courtyard) are wings joined at their sides
+/// ([[WingEnd]]): a wing whose ridge stays under the wall it meets **abuts** it (its slabs run on to that wall); one as
+/// high as the wing it meets runs into its roof in a **valley** (its slabs carry on into the other's until they sink
+/// under its slope: one more cut each). This is the rectilinear straight skeleton: with every slope of a wing following
+/// the same section, hips are the diagonals of its line rectangle, whatever the curve.
+///
+/// Each side of a wing falls along a [[Section]]: straight, swept (steep at the ridge, flattening into the eaves),
+/// bell-cast or round. Every stretch between two of its points is one planar slab per side (a hull's six cuts bound it:
+/// a slab is its box cut by its top and underside and at most two hips and two valleys), so a curved roof's rules
+/// geometry is a few flat slabs that follow the curve, and its presentation draws the smooth surface through the same
+/// points ([[RoofSurface]], a hook a style dresses from).
+///
+/// A pitched roof rests on its supports whole, or **in bays** ([[Rests]]: a corridor's, between each two posts): every
+/// slab, the ridge and a shed's high wall cut across where the bays meet, each bay on its own supports, so a blow
+/// breaks the bays it reaches and the rest stand; whole, it is drawn as the one roof it was ([[Piece]] `joined`).
+///
+/// Deterministic like the rest of planning: basic float operations and `sqrt` only.
+namespace ig.settlement
+
+/// The sides of a rectangle, each its outward way: front (+z), right (+x), back (-z), left (-x).
+pub const SIDES: [ig.math.Vec2; 4] = [
+    ig.math.Vec2 { x: 0.0, y: 1.0 }, ig.math.Vec2 { x: 1.0, y: 0.0 }, ig.math.Vec2 { x: 0.0, y: -1.0 },
+    ig.math.Vec2 { x: -1.0, y: 0.0 },
+]
+
+/// Whether side `k` runs along x: the front and the back.
+@inline priv fn is_x_side(k: u64) -> bool { k % 2 == 0 }
+
+/// The corner between sides `k` and `j`.
+pub fn Rect.corner(r: Rect, k: u64, j: u64) -> ig.math.Vec2 {
+    let o = SIDES[k]
+    let q = SIDES[j]
+    ig.math.vec2(if o.x + q.x > 0.0 { r.x1 } else { r.x0 }, if o.y + q.y > 0.0 { r.z1 } else { r.z0 })
+}
+
+/// Where side `k` lies along its outward axis.
+pub fn Rect.side_line(r: Rect, k: u64) -> f32 {
+    match k { 0 => r.z1, 1 => r.x1, 2 => r.z0, _ => r.x0 }
+}
+
+/// How far it reaches along side `k`, from its lower end to its higher (x for the front and back, z for the sides).
+@inline pub fn Rect.along_side(r: Rect, k: u64) -> (f32, f32) { if is_x_side(k) { (r.x0, r.x1) } else { (r.z0, r.z1) } }
+
+/// A point on side `k`, `e` inside it, at `u` along it.
+pub fn Rect.on_side(r: Rect, k: u64, e: f32, u: f32) -> ig.math.Vec2 {
+    let o = SIDES[k]
+    let line = r.side_line(k) - (o.x + o.y) * e
+    if is_x_side(k) { ig.math.vec2(u, line) } else { ig.math.vec2(line, u) }
+}
+
+/// The cut keeping side `k`'s part of a roof at its hip with side `j`: upright, through the corner `c` of the line
+/// rectangle they meet over.
+pub fn hip(c: ig.math.Vec2, k: u64, j: u64) -> Cut { upright(c, 0.0, SIDES[j].sub(SIDES[k])) }
+
+/// What a wing is roofed with.
+@derive(Copy, Eq, Show)
+pub enum RoofKind {
+    /// Two slopes up to a ridge along the wing's longer side (or across a join), its ends walled up under them.
+    Gable
+    /// Four slopes meeting at hips.
+    Hip
+    /// Hip-and-gable (irimoya): hips low down, a gable set in at their head under the long slopes, which run on to its
+    /// verges.
+    HipGable
+    /// One slope from the front up to a wall at the back (a lean-to: rising towards a join, if it has one).
+    Shed
+    /// Flat behind a parapet.
+    Flat
+    /// A barrel vault along the longer side, its ends walled up under it.
+    Vault
+    /// A flat roof with a dome over its middle.
+    Dome
+}
+
+impl std.Default for RoofKind { fn default() -> RoofKind { .Gable } }
+
+pub const RoofKind.NAMES: [str; 7] = ["gable", "hip", "hip-gable", "shed", "flat", "vault", "dome"]
+
+/// The kind a recipe calls `name`.
+pub fn RoofKind.named(name: str) -> Option<RoofKind> {
+    match name {
+        "gable" => .Some(.Gable), "hip" => .Some(.Hip), "hip-gable" => .Some(.HipGable), "shed" => .Some(.Shed),
+        "flat" => .Some(.Flat), "vault" => .Some(.Vault), "dome" => .Some(.Dome), _ => .None,
+    }
+}
+
+/// Whether it is pitched (its slopes follow a section).
+pub fn RoofKind.is_pitched(kind: RoofKind) -> bool { !(kind is .Flat || kind is .Dome) }
+
+/// Whether its slopes meet at hips.
+pub fn RoofKind.is_hipped(kind: RoofKind) -> bool { kind is .Hip || kind is .HipGable }
+
+/// How one side of a wing meets what is beside it.
+@derive(Copy, Eq, Show)
+pub enum WingEnd {
+    /// Nothing: eaves, a gable or a parapet.
+    Open
+    /// A wall rises past its roof: its slabs run on so far past this side to meet it, and it has no eaves, gable or
+    /// parapet here.
+    Abut(f32)
+    /// It runs into the roof of that wing (an earlier one, as high or higher): its slabs carry on into that one's, kept
+    /// only over its slope on the side facing this one.
+    Valley(u64)
+}
+
+impl std.Default for WingEnd { fn default() -> WingEnd { .Open } }
+
+/// One wing of a footprint.
+@derive(Copy, Eq, Show)
+pub struct RoofWing {
+    /// Its walls' outside faces.
+    pub rect: Rect
+    /// Where its walls stop (the underside of its roof at the wall line).
+    pub top: f32
+    pub kind: RoofKind = .Gable
+    /// How each side (front, right, back, left) meets what is beside it.
+    pub ends: [WingEnd; 4] = [WingEnd.Open; 4]
+    /// How far its roof reaches past each side's wall as eaves, at most its section's overhang (less where a neighbour
+    /// stands close).
+    pub eaves: [f32; 4] = [0.0; 4]
+}
+
+/// The shape of a whole roof, the same on every wing of it.
+@derive(Copy, Eq, Show, Default)
+pub struct RoofShape {
+    /// Rise over run of a straight slope (a curve's chord).
+    pub pitch: f32 = 0.6
+    pub curve: Curve = .Straight
+    /// How much it curves, 0..1.
+    pub amount: f32 = 0.0
+    /// Stretches per slope (the eaves one more): what a curve is made of.
+    pub segments: u32 = 1
+    /// How far its eaves reach past the walls, at most.
+    pub overhang: f32 = 0.6
+    /// Its slabs' thickness, upright.
+    pub thick: f32 = 0.3
+    /// How far in from its walls' outside faces the slope's underside meets their top (their thickness).
+    pub rim: f32 = 0.3
+    /// A hip-and-gable's gable: how far up the run, 0..1, its hips stop.
+    pub gable_at: f32 = 0.6
+    /// How far its verges reach past a gable.
+    pub verge: f32 = 0.5
+    /// A flat roof's parapet over its slab (0: none), and the gap between its crenels (0: a plain parapet).
+    pub parapet: f32 = 0.8
+    pub crenel: f32 = 0.0
+    /// How far a hipped roof's eave corners lift, and how far past the corner they reach (0: none).
+    pub lift: f32 = 0.0
+    pub tip: f32 = 0.0
+    /// A dome's height over its radius.
+    pub dome: f32 = 0.8
+    /// Whether a gable's or a vault's ends are walled up under it (not over an open shed).
+    pub gables: bool = true
+}
+
+/// What a wing's roof rests on: the same supports the length of its ridge, or **bay by bay**, each bay on its own (a
+/// corridor's roof on the beams between each two posts). A roof in bays is cut across where they meet, slab, ridge and
+/// wall alike, each bay of it resting on that bay's supports and joined to the bay before it ([[Piece]] `joined`).
+@derive(Eq, Show)
+pub struct Rests {
+    /// Where the bays meet along the ridge, in the building's frame (x where the ridge runs along x, else z), in order;
+    /// none: one bay.
+    pub joints: Vec<f32>
+    /// What each bay rests on, the lowest along the ridge first: one more than the joints.
+    pub on: Vec<Vec<u16>>
+}
+
+/// All of it on `on`.
+pub fn Rests.whole(on: [u16]) -> Rests { Rests { joints: [], on: [on.to_vec()] } }
+
+/// In bays meeting at `joints` (in order), each resting on its own of `on`.
+pub fn Rests.bays(move joints: Vec<f32>, move on: Vec<Vec<u16>>) -> Rests {
+    assert on.len() == joints.len() + 1
+    for k in 1..joints.len() { assert joints[k - 1] < joints[k] }
+    Rests { joints: move joints, on: move on }
+}
+
+/// How many bays.
+@inline pub fn Rests.count(r: Rests) -> u64 { r.on.len() }
+
+/// Where bay `i` reaches along the ridge (unbounded at the ends).
+priv fn bay_span(r: Rests, i: u64) -> (f32, f32) {
+    let low = if i == 0 { -std.f32.MAX } else { r.joints[i - 1] }
+    let high = if i == r.joints.len() { std.f32.MAX } else { r.joints[i] }
+    (low, high)
+}
+
+/// What everything from `low` to `high` along the ridge rests on: the supports of every bay it reaches by more than a
+/// sliver (of the nearest, if it reaches none so far).
+priv fn supports_over(r: Rests, low: f32, high: f32) -> Vec<u16> {
+    if r.count() == 1 { return r.on[0].clone() }
+    let out: Vec<u16> = []
+    let is_reached = false
+    for i in 0..r.count() {
+        let (from, to) = bay_span(r, i)
+        if ig.terrain.min(high, to) - ig.terrain.max(low, from) <= 1e-3 { continue }
+        is_reached = true
+        for s in r.on[i] { if !out.contains(s) { out.push(s) } }
+    }
+    if is_reached { return out }
+    let mid = (low + high) * 0.5
+    let nearest: u64 = 0
+    for j in r.joints { if j < mid { nearest += 1 } }
+    for s in r.on[nearest] { if !out.contains(s) { out.push(s) } }
+    out
+}
+
+/// What a roof is drawn in: its covering, its boarded undersides, its gables' faces and the timbers under it.
+@derive(Copy, Eq, Show)
+pub struct RoofMaterials { pub cover: u16, pub under: u16, pub wall: u16, pub frame: u16 }
+
+/// A slab of a roof (a piece) and the side it falls to.
+@derive(Copy, Eq, Show)
+pub struct RoofSlab { pub piece: u16, pub side: u8 }
+
+/// A flat roof's slab (a piece) a roof's furnishing may stand on, and the height of its top.
+@derive(Copy, Eq, Show)
+pub struct RoofDeck { pub piece: u16, pub top: f32 }
+
+/// A flat roof's parapet (a piece) and its box in the building's frame.
+@derive(Copy, Eq, Show)
+pub struct Parapet { pub piece: u16, pub low: ig.math.Vec3, pub high: ig.math.Vec3 }
+
+/// One wing's roof, built: its slabs, its caps, its gables and walls, its deck and parapets if it is flat.
+@derive(Eq, Show, Default)
+pub struct BuiltRoof {
+    pub slabs: Vec<RoofSlab> = []
+    pub caps: Vec<u16> = []
+    pub walls: Vec<u16> = []
+    pub deck: Option<RoofDeck> = .None
+    pub parapets: Vec<Parapet> = []
+}
+
+/// The line rectangle of a wing: where its slopes' undersides meet its walls' top (the walls' inside faces).
+pub fn RoofWing.line(w: RoofWing, shape: RoofShape) -> Rect { w.rect.grown(-shape.rim) }
+
+/// Whether its ridge runs along x: across a join (into what it meets), else along the longer side.
+pub fn RoofWing.is_ridge_x(w: RoofWing) -> bool {
+    if !(w.ends[1] is .Open) || !(w.ends[3] is .Open) { return true }
+    if !(w.ends[0] is .Open) || !(w.ends[2] is .Open) { return false }
+    w.rect.x1 - w.rect.x0 >= w.rect.z1 - w.rect.z0
+}
+
+/// The side a shed's one slope falls to: low at the front (or the side opposite a join), up to the wall across.
+priv fn shed_low(w: RoofWing) -> u64 {
+    for k in 0..4u64 { if !(w.ends[(k + 2) % 4] is .Open) { return k } }
+    0
+}
+
+/// Whether its bays ([[Rests]]) follow each other along x: along its ridge (a shed's along its high wall).
+pub fn RoofWing.is_bays_x(w: RoofWing) -> bool { if w.kind is .Shed { is_x_side(shed_low(w)) } else { w.is_ridge_x() } }
+
+/// The section side `k` of a wing follows with its slope running `run`.
+priv fn sloped(w: RoofWing, shape: RoofShape, run: f32, k: u64) -> Section {
+    Section.slope(shape.pitch, run, w.eaves[k] + shape.rim, shape.curve, shape.amount, shape.segments)
+}
+
+/// The section each side of a wing follows; none: no slope that side.
+pub fn RoofWing.sections(w: RoofWing, shape: RoofShape) -> [Option<Section>; 4] {
+    let line = w.line(shape)
+    let across_x = line.x1 - line.x0
+    let across_z = line.z1 - line.z0
+    let none: Option<Section> = .None
+    let sides: [Option<Section>; 4] = [none.clone(), none.clone(), none.clone(), none]
+    match w.kind {
+        .Flat | .Dome => {}
+        .Gable | .Vault => {
+            let is_x = w.is_ridge_x()
+            let run = if is_x { across_z * 0.5 } else { across_x * 0.5 }
+            for k in (if is_x { [0u64, 2] } else { [1u64, 3] }) {
+                let is_round = w.kind is .Vault
+                let own = if is_round { Section.round(run, shape.pitch * run) } else { sloped(w, shape, run, k) }
+                sides[k] = .Some(move own)
+            }
+        }
+        .Hip => {
+            let run = ig.terrain.min(across_x, across_z) * 0.5
+            for k in 0..4u64 { if w.ends[k] is .Open { sides[k] = .Some(sloped(w, shape, run, k)) } }
+        }
+        .HipGable => {
+            let run = ig.terrain.min(across_x, across_z) * 0.5
+            // A point where the hips stop, so no stretch straddles the gables' feet.
+            let e = run * shape.gable_at
+            for k in 0..4u64 {
+                sides[k] = .Some(split_at(sloped(w, shape, run, k), e))
+            }
+        }
+        .Shed => {
+            let low = shed_low(w)
+            sides[low] = .Some(sloped(w, shape, if is_x_side(low) { across_z } else { across_x }, low))
+        }
+    }
+    sides
+}
+
+/// Build the roofs of `wings` (in order: a wing joins only earlier ones) after `shape`, resting on `rests` (each
+/// wing's: a pitched roof in bays, bay by bay; a flat one or a dome whole, on all of them). Each pitched one leaves its
+/// [[RoofSurface]] hook.
+pub fn Builder.roofs(
+    b: Builder, mut p: Planner, wings: [RoofWing], shape: RoofShape, materials: RoofMaterials, rests: [Rests],
+) -> Vec<BuiltRoof> {
+    let out: Vec<BuiltRoof> = []
+    let sections: Vec<[Option<Section>; 4]> = []
+    for i in 0..wings.len() {
+        sections.push(wings[i].sections(shape))
+        out.push(match wings[i].kind {
+            .Flat => b.flat_roof(mut p, wings[i], shape, materials, all_supports(rests[i]), .None),
+            .Dome => {
+                let flat = b.flat_roof(mut p, wings[i], shape, materials, all_supports(rests[i]), .None)
+                raise_dome(mut p, b, wings[i], shape, materials, mut flat)
+                flat
+            }
+            _ => raise_pitched(mut p, b, wings, sections, shape, materials, rests[i]),
+        })
+    }
+    out
+}
+
+/// Every support of a roof.
+priv fn all_supports(r: Rests) -> Vec<u16> { supports_over(r, -std.f32.MAX, std.f32.MAX) }

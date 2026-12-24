@@ -1,0 +1,245 @@
+/// Saves and journals: taken by the simulation, written on a thread of their own.
+///
+/// Every durable partition (the game's own, a place founded, an instance the game keeps) is stored under its lease's
+/// epoch (`ig.host.Store`). Once it is hosted its first save under that epoch goes to the [[Keeper]] before anything
+/// else of it ([[Save.Begin]]), then every tick it steps goes to its journal, and now and then a snapshot. One that
+/// stops stepping (nobody is in it) has its journal flushed; one let go is flushed and saved a last time; at shutdown
+/// all are. A crash loses the ticks a journal held and had not put yet, and those on their way: about a second of play.
+///
+/// **Nothing journaled is dropped, and the simulation never waits for the disk.** The way to the keeper is unbounded;
+/// what is on it is counted ([[Saves]]). A periodic save, a let-go save and a line of telemetry are *offered*: put off
+/// (to the next save, the next check, never) while [[SAVE_QUEUE]] writes wait already. A tick's journal always goes:
+/// held back on this side it would have to be held in order with everything after it, which is what the way is. Once
+/// the oldest batch not written has waited [[JOURNAL_BACKLOG]], the server stops with an error, as it does when the
+/// keeper fails: past that a crash would lose more than a journal is for, and memory would grow without bound.
+///
+/// Every write has a number, and the keeper says how far it got: whatever waits for one (hosting a partition again
+/// loads it only once its last save is written) waits for its number.
+namespace ig.server
+
+/// How many offered writes may wait for the keeper before more are put off.
+pub const SAVE_QUEUE: u64 = 64
+/// How far behind the simulation (in play) the journal's writes may fall before the server stops.
+pub const JOURNAL_BACKLOG: u64 = 30 * SECOND
+
+/// Something on its way to the keeper.
+pub enum Save {
+    /// The partition is stored as `store` from now on: its first save there, and its journal from that. A journal it
+    /// had under an older epoch is dropped: the save covers it.
+    Begin { name: str, store: ig.host.Store, stored: ig.host.Stored }
+    /// One tick of the simulation: every durable partition that stepped in it, and its input.
+    Ticks(Vec<(str, ig.host.JournalTick)>)
+    Snapshot { name: str, stored: ig.host.Stored }
+    /// It stopped stepping.
+    Flush { name: str }
+    /// It is let go: its journal flushed, then saved a last time.
+    Close { name: str, stored: ig.host.Stored }
+    /// The game starts over: every stored world is erased.
+    Erase
+    /// A line for a file of the session's recording. One that cannot be written is lost, and said so.
+    Append { path: str, line: str }
+}
+
+/// How the keeper gets on.
+pub enum Kept {
+    /// Everything up to this number is written.
+    Wrote(u64)
+    /// It stopped, nothing it is handed after reaching the disk.
+    Failed(str)
+    /// Everything up to this number is written but one line, and why that is not.
+    Trouble { up_to: u64, said: str }
+}
+
+/// The keeper stopped, or fell too far behind: the server stops with it.
+@derive(Eq, Show)
+pub struct SaveFailed { pub why: str }
+
+/// What the simulation counts of its writes.
+pub struct Saves {
+    /// Taken, not handed over yet.
+    pub out: Vec<Save> = []
+    /// The numbers of the last taken, and of the last written.
+    pub taken: u64 = 0
+    pub written: u64 = 0
+    /// Of those not written: the journal batches, each with when it was taken, and the rest.
+    priv journals: std.VecDeque<(u64, u64)> = std.VecDeque.new()
+    priv others: std.VecDeque<u64> = std.VecDeque.new()
+    /// Why the keeper stopped, once it did.
+    pub failed: Option<str> = .None
+}
+
+pub fn Saves.heard(mut s: Saves, kept: Kept) {
+    match kept {
+        .Wrote(up_to) | .Trouble { up_to, .. } => {
+            s.written = up_to
+            while s.journals.front() is .Some(first) && first.0 <= up_to { let _ = s.journals.pop_front() }
+            while s.others.front() is .Some(first) && first <= up_to { let _ = s.others.pop_front() }
+        },
+        .Failed(why) => s.failed = .Some(why.clone()),
+    }
+}
+
+/// Take `save`, however many wait: what must reach the disk. Its number.
+pub fn Saves.send(mut s: Saves, move save: Save) -> u64 {
+    s.taken += 1
+    s.others.push_back(s.taken)
+    s.out.push(save)
+    s.taken
+}
+
+/// Whether one more may be offered now.
+pub fn Saves.has_room(s: Saves) -> bool { s.others.len() < SAVE_QUEUE }
+
+/// Take one tick's journal, nothing if it is empty.
+pub fn Saves.journal(mut s: Saves, move ticks: Vec<(str, ig.host.JournalTick)>, now: u64) fails { SaveFailed } {
+    if ticks.len() == 0 { return }
+    if s.journals.front() is .Some(first) && now >= first.1 + JOURNAL_BACKLOG {
+        let behind = JOURNAL_BACKLOG / SECOND
+        fail SaveFailed {
+            why: "the stored worlds' writer fell $behind s behind the journal: the disk (or object store) cannot keep up"
+        }
+    }
+    s.taken += 1
+    s.journals.push_back((s.taken, now))
+    s.out.push(.Ticks(ticks))
+}
+
+/// Writes what it is handed, each in turn.
+pub struct Keeper { priv journals: Map<str, ig.host.Journal>, priv written: u64 = 0 }
+
+pub fn Keeper.new() -> Keeper { Keeper { journals: Map.new() } }
+
+/// Write `save`. It fails with why nothing after it would reach the disk either.
+pub fn Keeper.write(mut k: Keeper, move save: Save) -> Kept needs { ig.host.Backend, std.sys.Fs, std.sys.Clock } fails {
+    SaveFailed
+} {
+    let now = std.sys.Clock.now()
+    let trouble: Option<str> = .None
+    match save {
+        .Begin { name, store, stored } => {
+            let _ = k.journals.remove(name)
+            store.begin(stored) catch {
+                ig.host.BadStore { why } => fail lost("could not begin", name, why),
+                why => fail lost("could not begin", name, "$why"),
+            }
+            k.journals.insert(name.clone(), ig.host.Journal.new(store, now))
+        },
+        .Ticks(batch) => for (name, tick) in batch {
+            let .Some(at) = k.journals.index_of_opt(name) else {
+                fail SaveFailed { why: "a tick of `$name`, which has no journal" }
+            }
+            let journals = k.journals.values_view_mut()
+            journals[at].append(tick.clone(), now) catch {
+                why => fail lost("could not journal", name, "$why")
+            }
+        },
+        .Snapshot { name, stored } => {
+            let at = k.journal_of(name)?
+            let journals = k.journals.values_view_mut()
+            journals[at].save(stored) catch {
+                ig.host.BadStore { why } => fail lost("could not save", name, why),
+                why => fail lost("could not save", name, "$why"),
+            }
+        },
+        .Flush { name } => if k.journals.index_of_opt(name) is .Some(at) {
+            let journals = k.journals.values_view_mut()
+            journals[at].flush(now) catch { why => fail lost("could not journal", name, "$why") }
+        },
+        .Close { name, stored } => {
+            let at = k.journal_of(name)?
+            let journals = k.journals.values_view_mut()
+            journals[at].flush(now) catch { why => fail lost("could not save", name, "$why") }
+            journals[at].save(stored) catch {
+                ig.host.BadStore { why } => fail lost("could not save", name, why),
+                why => fail lost("could not save", name, "$why"),
+            }
+            let _ = k.journals.remove(name)
+        },
+        .Erase => {
+            k.journals.clear()
+            erase_worlds() catch { why => fail lost("could not erase", "the worlds", "$why") }
+        },
+        .Append { path, line } => {
+            let bytes = std.bytes.of_str("$line\n")
+            append(path, bytes) catch { why => trouble = .Some("could not write $path: $why") }
+        },
+    }
+    k.written += 1
+    if trouble is .Some(said) { return .Trouble { up_to: k.written, said: said.clone() } }
+    .Wrote(k.written)
+}
+
+priv fn lost(what: str, name: str, why: str) -> SaveFailed needs { ig.host.Backend } {
+    SaveFailed { why: "$what `$name` in ${ig.host.Backend.location()}: $why" }
+}
+
+priv fn Keeper.journal_of(k: Keeper, name: str) -> u64 fails { SaveFailed } {
+    let .Some(at) = k.journals.index_of_opt(name) else {
+        fail SaveFailed { why: "`$name` has no journal here: it was never begun" }
+    }
+    at
+}
+
+/// The simulation is done: what every journal holds goes out.
+pub fn Keeper.finish(mut k: Keeper) needs { ig.host.Backend, std.sys.Clock } fails { SaveFailed } {
+    let now = std.sys.Clock.now()
+    for name in k.journals.keys() {
+        let at = k.journal_of(name)?
+        let journals = k.journals.values_view_mut()
+        journals[at].flush(now) catch { why => fail lost("could not journal", name, "$why") }
+    }
+}
+
+/// Every partition the backend holds anything under: a key's first part.
+pub fn stored_names() -> Vec<str> needs { ig.host.Backend } fails { std.sys.IoError } {
+    let names: std.Set<str> = std.Set.new()
+    for key in ig.host.Backend.list("")? {
+        if (try std.text.split_once(key, "/")) is .Ok(at) { names.insert(at.before.clone()) }
+    }
+    let out = names.items()
+    out.sort()
+    out
+}
+
+/// Erase every partition kept, every epoch of each.
+pub fn erase_worlds() needs { ig.host.Backend } fails { std.sys.IoError } {
+    for name in stored_names()? { ig.host.Store.new(name, ig.kernel.Epoch {}).erase()? }
+}
+
+/// Why a world the backend keeps cannot be loaded by a build of the game called `game`, whose schema's fingerprint is
+/// `schema`, if one cannot: another game, store format or schema saved it.
+pub fn unfit_world(game: str, schema: u64) -> Option<str> needs { ig.host.Backend } {
+    let names = stored_names() catch { why => return .Some("the worlds in ${ig.host.Backend.location()} cannot be listed: $why") }
+    for name in names {
+        // Read as the newest epoch there could be: the newest complete save of all.
+        let store = ig.host.Store.new(name, ig.kernel.Epoch { raw: std.u64.MAX })
+        let newest = store.newest() catch {
+            ig.host.BadStore { why } => return .Some("`$name`: $why"),
+            why => return .Some("`$name`: $why"),
+        }
+        if newest is .Some(meta) {
+            if meta.game != game { return .Some("`$name` is a world of `${meta.game}`") }
+            if meta.schema != ig.kernel.hex16(schema) { return .Some("`$name` was saved with another schema") }
+        } else {
+            // Nothing complete under any epoch: a first save cut short, or no epochs at all.
+            let is_begun = store.exists() catch { why => return .Some("`$name`: $why") }
+            if !is_begun { return .Some("`$name` is stored in a layout this build does not read") }
+        }
+    }
+    .None
+}
+
+/// `bytes` as the file at `path`, whatever was there, not waiting for the disk to have them.
+fn overwrite(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// `bytes` at the end of the file at `path`, made if it is not there.
+fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bytes.is_empty() { return }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}

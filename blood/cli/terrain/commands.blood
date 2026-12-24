@@ -1,0 +1,268 @@
+/// `terrain`: generate a map from a terrain recipe, say what it is and how long it took, draw it from above (`--map`)
+/// and render it in 3D (`--view`). How an author, a language model included, sees what a recipe makes.
+namespace ig.cli
+
+@derive(Copy, Eq, cli.Value)
+pub enum CameraKind { Aerial, Ground }
+
+@derive(Copy, Eq, cli.Value)
+pub enum VolumetricsKind { Off, Half, Full }
+
+/// Generate a map from a terrain recipe, report on it, and draw it from above and in 3D.
+@derive(cli.Command)
+priv struct TerrainArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+    seed: u64 = 1
+    /// A JSON merge patch over the recipe (inline JSON, or a file holding it): '{"size": [384, 384]}'.
+    @cli.Command(value_name: "JSON")
+    patch: Option<str>
+    /// Draw the map from above (zones, hill shading, 5 m contours, water, props) into this PNG.
+    @cli.Command(value_name: "PNG")
+    map: Option<str>
+    /// Pixels per metre of the --map picture.
+    px_per_m: f32 = 3.0
+    /// Render the map in 3D (ground, water, props) into this PNG.
+    @cli.Command(value_name: "PNG")
+    view: Option<str>
+    /// aerial (the default): the whole map from high in the south-east; ground: at eye height.
+    camera: CameraKind = .Aerial
+    /// Where a ground camera stands, world X,Z.
+    ///
+    /// By default a third of the way from the centre to the +Z edge.
+    at: Option<str>
+    /// Where a ground camera looks, world X,Z (default: the map's centre), at eye height.
+    toward: Option<str>
+    /// Size of the --view image, WIDTHxHEIGHT.
+    size: str = "1280x720"
+    /// Height of a ground camera over the ground, metres (1.7: eye height; 3: a third-person camera).
+    eye_height: f32 = 1.7
+    /// Ground cover (the recipe's `cover` blades) in a ground view: the share of its density drawn, 0 (none) to 1.
+    cover: f32 = 1.0
+    /// How far from the camera ground cover reaches, metres.
+    ///
+    /// It thins out beyond a quarter of it and is gone by this distance.
+    cover_reach: f32 = 55.0
+    /// After the --view still, draw this many real-time frames (one sample each, as on a screen) and report their times.
+    ///
+    /// Wall-clock, and per pass on the GPU (where it has timestamp queries) with what each pass drew. A software
+    /// renderer's GPU times are its own emulation's.
+    frames: u32 = 0
+    /// Draw the scene at this share of the --view size, per side, and scale it up (below 1) or down (above 1).
+    render_scale: f32 = 1.0
+    /// The moment the view is drawn at, seconds (waves, swaying plants, drifting clouds).
+    time: f32 = 12.0
+    /// The outdoor air to draw the view in, at its time --moment, instead of a fair day with the view's own sun.
+    @cli.Command(value_name: "FILE[#/POINTER]")
+    air: Option<str>
+    /// Which of the --air's times of day to draw (hero, dusk…; default: hero).
+    @cli.Command(require: "air")
+    moment: Option<str>
+    /// Light shafts in mist and haze (`High` tier only), as a quality preset sets them.
+    volumetrics: Option<VolumetricsKind>
+    /// Wind over the ground, X,Z metres per second (2.5,0.8: a light breeze).
+    wind: str = "2.5,0.8"
+    /// Plan a town on the map from this settlement recipe.
+    ///
+    /// It grades and paints the land, props keep off what it builds, and the report, --map and --view show it, every
+    /// building a plain block of its size (a game's own style is the game's).
+    @cli.Command(value_name: "RECIPE")
+    settlement: Option<str>
+    /// Where the town's plaza is, world X,Z (default: where the town would best have it).
+    core: Option<str>
+    /// Make the ground destructible matter from this config and draw it as clients do.
+    ///
+    /// The heightfield with holes, dug and stamped brick columns meshed from their voxels.
+    @cli.Command(value_name: "FILE")
+    matter: Option<str>
+    /// A JSON merge patch over the --matter config: '{"stamps": [...]}'.
+    @cli.Command(value_name: "JSON", require: "matter")
+    matter_patch: Option<str>
+    /// Dig a crater before drawing (repeatable): X,Z,RADIUS[,STRENGTH], a sphere centred on the land's surface.
+    ///
+    /// Strength 1 is an explosion's; 3 if left out.
+    @cli.Command(require: "matter")
+    dig: Vec<str>
+}
+
+pub fn terrain(mut p: Program)
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+    } {
+    p.offer<TerrainArgs>("terrain") { a => try a.run() }
+}
+
+/// A generated map, and how long each step took, milliseconds, in order.
+struct GeneratedMap { terrain: ig.terrain.Terrain, timings: Vec<(str, f64)> }
+
+/// A patch: inline JSON, or a file holding it.
+priv fn patch_value(patch: str) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    match (try std.json.Value.parse(patch)) {
+        .Ok(value) => value,
+        .Err(inline) => {
+            let file = read_text(patch) catch { unread =>
+                fail Failed { why: "--patch: neither JSON (${inline.format()}) nor a readable file (${unread.why})" }
+            }
+            std.json.Value.parse(file) catch { why => fail Failed { why: "--patch $patch: ${why.format()}" } }
+        },
+    }
+}
+
+/// The recipe at `path` (with a patch over it, inline JSON or a file).
+priv fn terrain_recipe(
+    path: str, patch: Option<str>
+) -> ig.terrain.Recipe needs { std.sys.Fs } fails { Failed } {
+    let text = read_text(path)?
+    if patch is .Some(over) {
+        let value = patch_value(over)?
+        return ig.terrain.Recipe.patched(text, value) catch {
+            ig.terrain.BadRecipe { message } => fail Failed { why: "$path: $message" },
+            why => fail Failed { why: "$path: ${why.format()}" },
+        }
+    }
+    ig.terrain.Recipe.from_json(text) catch {
+        ig.terrain.BadRecipe { message } => fail Failed { why: "$path: $message" },
+        why => fail Failed { why: "$path: ${why.format_in(std.bytes.of_str(text))}" },
+    }
+}
+
+/// Shape the recipe's land and scatter its props with nothing kept clear, timing every stage.
+fn GeneratedMap.of(recipe: ig.terrain.Recipe, seed: u64) -> GeneratedMap needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let last = began
+    let timings: Vec<(str, f64)> = []
+    let land = ig.terrain.Land.shape_with(recipe, seed, { stage =>
+        let now = std.sys.Clock.now()
+        timings.push((std.text.ascii_lower_str(variant_name("$stage")), (now - last).to_f64() / 1e6))
+        last = now
+    })
+    let props = land.scatter([])
+    timings.push(("scatter", milliseconds(last)))
+    timings.push(("total", milliseconds(began)))
+    GeneratedMap { terrain: ig.terrain.Terrain { land, props }, timings }
+}
+
+/// What a generated map is: how long it took, its relief, water, zones and props.
+priv fn GeneratedMap.told(g: GeneratedMap, recipe: str) -> Vec<(str, std.json.Value)> {
+    let land = g.terrain.land
+    let props = g.terrain.props
+    let frame = land.ground.frame
+    let samples = std.num.max(land.zones.data.len(), 1).to_f64()
+    let relief = land.ground.range()
+    let rules = land.recipe.zones.rules
+    let per_zone: Vec<u64> = Vec.filled(rules.len(), 0u64)
+    for z in land.zones.data { if z.to_u64() < per_zone.len() { per_zone[z.to_u64()] += 1 } }
+    let wet: u64 = 0
+    for l in land.hydrology.lake.data { if l != 0 { wet += 1 } }
+    let counts = props.counts()
+    [
+        ("recipe", ig.kernel.json_str(recipe)), ("name", ig.kernel.json_str(land.recipe.name)), ("seed", json_u64(land.seed)),
+        ("fingerprint", ig.kernel.json_str(std.text.fmt_hex_u64(g.terrain.fingerprint(), 16))),
+        ("size", json_f32s([land.recipe.size.x, land.recipe.size.y])),
+        ("samples", ig.kernel.json_list([json_u64(frame.nx), json_u64(frame.nz)])),
+        ("timings_ms", ig.kernel.json_object([(name.clone(), json_tenths(ms)) for (name, ms) in g.timings])),
+        ("height", ig.kernel.json_object([
+            ("min", json_rounded(relief.low.to_f64(), 100.0)), ("max", json_rounded(relief.high.to_f64(), 100.0))
+        ])),
+        ("lakes", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("level", json_rounded(l.level.to_f64(), 100.0)), ("area", json_rounded(l.area.to_f64(), 1.0)),
+                ("depth", json_rounded(l.depth.to_f64(), 100.0)),
+                ("centre", ig.kernel.json_list([json_tenths(l.centre.x.to_f64()), json_tenths(l.centre.y.to_f64())]))
+            ]) for l in land.hydrology.lakes
+        ])),
+        ("water_share", json_rounded(wet.to_f64() / samples, 1e4)),
+        ("zones", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("name", ig.kernel.json_str(rules[i].name)), ("share", json_rounded(per_zone[i].to_f64() / samples, 1e4))
+            ]) for i in 0..rules.len()
+        ])),
+        ("props", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("name", ig.kernel.json_str(props.layers[i].name)), ("count", json_u64(counts[i])),
+                ("solid", json_bool(props.layers[i].solid)), ("model", json_text_or_null(props.layers[i].model))
+            ]) for i in 0..props.layers.len()
+        ]))
+    ]
+}
+
+/// The largest side of a --map picture, pixels.
+priv const MOST_MAP_SIDE: f32 = 8192.0
+
+/// The map from above at `pixels_per_metre` (fewer, with a warning, where the picture would be huge).
+priv fn map_picture(t: ig.terrain.Terrain, pixels_per_metre: f32, mut warnings: Vec<str>) -> Image {
+    let frame = t.land.ground.frame
+    let across = frame.far().sub(frame.origin)
+    let widest = across.x.max(across.y).max(1.0)
+    let scale = if pixels_per_metre.is_finite() && pixels_per_metre > 0.0 { pixels_per_metre } else { 3.0 }
+    if widest * scale > MOST_MAP_SIDE {
+        scale = MOST_MAP_SIDE / widest
+        warnings.push("--px-per-m $pixels_per_metre makes too big a map; drawn at ${hundredths(scale)}")
+    }
+    let image = t.land.top_down(t.props, [], scale, 5.0)
+    Image { width: image.width, height: image.height, pixels: image.pixels }
+}
+
+priv fn xz_or_none(text: Option<str>) -> Option<ig.math.Vec2> fails { Failed } {
+    match text { .Some(t) => .Some(parse_xz(t)?), .None => .None }
+}
+
+priv fn TerrainArgs.run(
+    a: TerrainArgs
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    let (width, height) = parse_size(a.size)?
+    let digs = [Dig.parse(d)? for d in a.dig]
+    let (at, toward, core) = (xz_or_none(a.at)?, xz_or_none(a.toward)?, xz_or_none(a.core)?)
+    let wind = parse_xz(a.wind)?
+    let warnings: Vec<str> = []
+    let g = GeneratedMap.of(terrain_recipe(a.recipe, a.patch)?, a.seed)
+    let extra: Vec<(str, std.json.Value)> = []
+    let town: Option<ig.settlement.Settlement> = .None
+    if a.settlement is .Some(path) {
+        let planned = g.settle(path, core)?
+        extra.push(("settlement", town_told(planned)))
+        town = .Some(planned)
+    }
+    if a.map is .Some(out) {
+        let began = std.sys.Clock.now()
+        let picture = match town {
+            .Some(t) => town_map(g.terrain, t, a.px_per_m),
+            .None => map_picture(g.terrain, a.px_per_m, mut warnings),
+        }
+        picture.save(out)?
+        extra.push(("map", ig.kernel.json_str(out)))
+        extra.push(("map_size", json_u32s([picture.width, picture.height])))
+        extra.push(("map_ms", json_tenths(milliseconds(began))))
+    }
+    let dug: Vec<Dug> = []
+    if a.matter is .Some(file) {
+        let (made, told) = Dug.of(g.terrain.land, file, a.matter_patch, digs)?
+        dug.push(made)
+        extra.push(("matter", told))
+    }
+    if a.view is .Some(out) {
+        let began = std.sys.Clock.now()
+        if a.camera is .Aerial && (at.is_some() || toward.is_some()) {
+            warnings.push("--at and --toward only move a --camera ground view")
+        }
+        let from = match a.camera { .Aerial => ViewFrom.Aerial, .Ground => ViewFrom.Ground { at, toward, eye: a.eye_height } }
+        let options = ViewOptions {
+            town, cover: a.cover.max(0.0).min(1.0), cover_reach: a.cover_reach.max(0.0), frames: a.frames,
+            render_scale: a.render_scale, time: a.time, wind
+        }
+        if a.air is .Some(spec) { options.air = .Some(outdoors(spec, a.moment ?? "hero")?) }
+        if a.volumetrics is .Some(v) { options.volumetrics = .Some(match v { .Off => .Off, .Half => .Half, .Full => .Full }) }
+        let models = ModelFiles { folder: std.path.parent(a.recipe) ?? "." }
+        let (picture, told) = terrain_view(g.terrain, move models, from, width, height, options, mut dug, mut warnings)?
+        picture.save(out)?
+        extra.push(("view", ig.kernel.json_str(out)))
+        extra.push(("view_ms", json_tenths(milliseconds(began))))
+        extra.append_move(move told)
+    }
+    let told = g.told(a.recipe)
+    told.push(("warnings", json_strs(warnings)))
+    told.append_move(move extra)
+    ig.kernel.json_object(told)
+}

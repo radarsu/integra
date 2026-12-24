@@ -1,0 +1,893 @@
+/// A network thread: the connections of its share of the clients, from their first word to their last.
+///
+/// Each takes turns ([[Porch.turn]]): what its clients said (to the simulation at once, or to whoever answers it), what
+/// the other threads have for them ([[ToNet]]), what is late, and then everything there is to send, a frame a client at
+/// a time, all of them handed to the system together. In between it waits for a socket, for its [[Bell]], or for the
+/// next thing due. It never waits for anything else: whatever is asked for a client comes back as a [[ToNet.Answer]].
+///
+/// A client is let in by its [[Entry]], heard by its [[Reader]] and written to by its [[Outbox]]. From its `Hello` on it
+/// has a number, its *session*, which is what the simulation knows it by.
+///
+/// **Bounded**, each: what it may say ahead of its welcome ([[EARLY]]), how many answers wait for it ([[REPLIES]]), the
+/// words it may have on their way to its home, how long each step on its way in may take ([[HANDSHAKE]], [[FOUNDING]]),
+/// how long it may be silent ([[IDLE]]) and how long it may take nothing ([[write_deadline]]).
+namespace ig.server
+
+/// How long a new connection has to say `Hello`, and the accounts and the simulation to answer each step after it.
+pub const HANDSHAKE: u64 = 10 * SECOND
+/// How long the simulation has to seat a client that founds a place: the world is built first.
+pub const FOUNDING: u64 = 60 * SECOND
+/// How long another node has to say whether it keeps a seat: it is dialled first.
+priv const ADMISSION: u64 = 15 * SECOND
+/// How long a client waits for a seat: an older session of its account is on its way out.
+priv const SEAT_WAIT: u64 = 2 * SECOND
+/// A client whose connection carries nothing for this long, not even the answer to a probe, is gone.
+pub const IDLE: u64 = 60 * SECOND
+/// How many messages may wait for a client. Answers past that are dropped, and a client that takes nothing of what it
+/// cannot do without is let go.
+pub const REPLIES: u64 = 128
+/// How many messages a client may say before it is welcomed.
+pub const EARLY: u64 = 64
+/// How many of a session's words to its home may wait to go to the control plane: those beyond are dropped.
+priv const HOME_WORDS: u64 = ig.protocol.SAY_BURST.to_u64()
+/// How many frames in a row go to a client before the others have their turn.
+priv const FRAMES_A_TURN: u64 = 16
+/// The longest it waits for something to happen, and while someone waits for a seat.
+priv const NAP: u64 = 250 * MS
+priv const SEAT_NAP: u64 = 20 * MS
+/// How often the simulation hears how links fare.
+priv const REPORT_EVERY: u64 = SECOND
+/// How long the last words of a server that stops may take.
+priv const GOODBYE: u64 = 2 * SECOND
+
+const NOT_IN_TIME: str = "the server could not seat you in time: try again"
+const NO_SEAT: str = "the server is full"
+const TOO_MANY_WAIT: str = "control queue is full"
+const SIGNED_IN_ELSEWHERE: str = "you signed in somewhere else"
+
+/// What a network thread is part of.
+pub struct PorchConfig {
+    /// Which of how many it is.
+    pub index: u64
+    pub threads: u64
+    pub terms: Terms
+    pub tick_hz: u32
+    /// The operators' tools, for clients who are.
+    pub catalog: str
+    /// The simulated link every client is on, and what its chances are drawn from.
+    pub link: SimLink = SimLink {}
+    pub seed: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// It has not said `Hello`.
+    Greeting
+    /// Its [[Entry]] waits for an answer.
+    Entering
+    /// It waits for a seat.
+    Sitting
+    /// The simulation is to seat it.
+    Joining
+    Playing
+}
+
+priv struct Client<C> {
+    id: ig.net.ConnectionId
+    session: u64
+    address: std.sys.IpAddr
+    /// Where it is from, if that is known: for analytics, which keeps no address.
+    country: Option<str>
+    unordered: bool
+    stage: Stage = .Greeting
+    /// When what it waits for is late, and the number of the ask its entry waits for.
+    until: u64
+    asked: u64 = 0
+    entry: Option<Entry> = .None
+    reader: Reader<C>
+    outbox: Outbox
+    /// What it said ahead of its welcome (true: on its own).
+    early: Vec<(Vec<u8>, bool)> = []
+    account: str = ""
+    /// The account's number, once it plays.
+    account_id: Option<u64> = .None
+    token: str = ""
+    /// The watch its states are of ([[ToNet.World]]), or 0 while they are of the world it plays in.
+    show: u64 = 0
+    /// Its claims: the control plane's, and [[Guard]]'s; none before it has them.
+    claim: Option<ig.kernel.Epoch> = .None
+    hold: Option<u64> = .None
+    has_seat: bool = false
+    /// Its words on their way to its home, one after the other, and whether the first is.
+    words: std.VecDeque<str> = std.VecDeque.new()
+    is_speaking: bool = false
+}
+
+/// What an answer is for.
+priv enum About {
+    /// The next step on its way in.
+    Entry
+    /// The tool `reset_game`, asked for as `id`.
+    Reset { id: u32 }
+    Home
+    Secure
+}
+
+priv struct Asked { session: u64, account: str, about: About }
+
+pub linear struct Porch<C> {
+    pub config: PorchConfig
+    pub net: ig.net.Connections
+    priv heard: ig.net.NetEvents
+    priv clients: Vec<Client<C>>
+    /// Where each is, by its connection and by its session.
+    priv by_id: Map<ig.net.ConnectionId, u64>
+    priv by_session: Map<u64, u64>
+    /// How many there were so far.
+    priv met: u64
+    priv asks: Map<u64, Asked>
+    priv next_ask: u64
+    priv shelf: Shelf
+    /// This node, while it is in the fleet.
+    priv here: Option<Here>
+    /// Where commands go.
+    priv inputs: std.sync.Sink<Input<C>>
+    /// Used again and again: a frame, and what was said.
+    priv frame: Vec<u8>
+    priv said: Vec<Uttered<C>>
+    priv reported: u64
+    /// The UDP port it takes WebTransport at, and when its certificate is to be signed again.
+    quic_port: u16 = 0
+    renew_at: u64 = std.u64.MAX
+    /// Nothing more comes for its clients: the server stops.
+    priv is_over: bool
+}
+
+/// One for at most `connections`, whose clients' commands go into `inputs`.
+pub fn Porch.new<C: ig.kernel.Wire>(move config: PorchConfig, connections: u64, move inputs: std.sync.Sink<Input<C>>) -> Porch<C>
+    needs { ig.net.NetHost, std.sys.Random } fails { std.sys.IoError } {
+    errdefer inputs.release()
+    let net = ig.net.Connections.open(ig.net.NetLimits {
+        connections, message: ig.protocol.MAX_HELLO_MESSAGE, greeting: HANDSHAKE, silence: IDLE,
+    })?
+    Porch<C> {
+        config, net, heard: ig.net.NetEvents.new(), clients: [], by_id: Map.new(), by_session: Map.new(), met: 0,
+        asks: Map.new(), next_ask: 1, shelf: Shelf.new(), here: .None, inputs, frame: [], said: [], reported: 0, is_over: false,
+    }
+}
+
+/// How many clients it has, those on their way in too.
+pub fn Porch.count<C>(p: Porch<C>) -> u64 { p.clients.len() }
+
+/// One turn: waits for something to do, at most `patience`, and does it. False once the server stops.
+pub fn Porch.turn<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, looks: Looks, patience: u64 = NAP
+) -> bool needs { ig.net.NetHost, std.os.Libc, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let heard = std.mem.replace(mut p.heard, ig.net.NetEvents.new())
+    p.net.wait(mut heard, std.num.min(patience, p.nap(std.sys.Clock.now())))?
+    let now = std.sys.Clock.now()
+    for event in move std.mem.take(mut heard.list) { p.happened(desks, looks, heard, event, now) }
+    p.heard = heard
+    p.take_arrivals(desks, now)
+    p.take_mail(desks, looks, now)
+    p.pass_time(desks, looks, now)
+    p.write_all(desks)
+    if now >= p.reported + REPORT_EVERY {
+        p.reported = now
+        p.report(desks)
+        p.tidy()
+        p.renew(desks, now)
+    }
+    !p.is_over
+}
+
+/// How long there is nothing to do, unless something happens.
+priv fn Porch.nap<C>(p: Porch<C>, now: u64) -> u64 {
+    let due = now + NAP
+    for c in p.clients {
+        match c.stage {
+            .Playing => {
+                if !c.outbox.is_stuck() && c.outbox.next_due() is .Some(at) { due = std.num.min(due, at) }
+                if c.reader.next_due() is .Some(at) { due = std.num.min(due, at) }
+            },
+            .Sitting => due = std.num.min(due, now + SEAT_NAP),
+            _ => due = std.num.min(due, c.until),
+        }
+    }
+    due.saturating_sub(now)
+}
+
+// ---- who comes ----
+
+priv fn Porch.happened<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, looks: Looks, heard: ig.net.NetEvents, move event: ig.net.NetEvent, now: u64
+) needs { std.os.Libc, std.sys.Stdio } {
+    match move event {
+        .Asked { id, path, .. } => p.asked_in(desks, id, path, now),
+        .Opened { .. } => {},
+        .Message { id, bytes } => if p.by_id.get_cloned(id) is .Some(i) {
+            p.hear(desks, looks, i, heard.view(bytes), false, now)
+        },
+        .Datagram { id, bytes } => if p.by_id.get_cloned(id) is .Some(i) {
+            p.hear(desks, looks, i, heard.view(bytes), true, now)
+        },
+        .RoundTrip { id, ns } => if p.by_id.get_cloned(id) is .Some(i) { p.clients[i].outbox.measured(ns) },
+        .Over { id, why } => if p.by_id.get_cloned(id) is .Some(i) {
+            // Nobody to tell, but say how in the log, so that a lost connection can be told apart from one this
+            // server ended.
+            if p.clients[i].stage == .Playing {
+                note("`${p.clients[i].account}` connection ended: ${how_ended(why)}")
+            }
+            let left: Ended = if why == .Silent { .Idle } else { .Closed }
+            p.part(desks, i, .None, .Some(left))
+        },
+    }
+}
+
+priv fn how_ended(why: ig.net.NetEnd) -> str {
+    match why {
+        .Closed { code, reason } => if reason.len() > 0 { "closed ($code, $reason)" } else { "closed ($code)" },
+        .Silent => "it stopped answering",
+        .Garbled => "it broke the protocol",
+        .Lost | .Refused { .. } => "the link ended",
+    }
+}
+
+/// Someone wants in over WebTransport.
+priv fn Porch.asked_in<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, id: ig.net.ConnectionId, path: str, now: u64
+) needs { std.os.Libc } {
+    if path != WT_PATH || p.is_over {
+        p.net.refuse(id, 404)
+        return
+    }
+    let address = p.net.peer(id) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+    if !desks.guard.connect(address) {
+        p.net.refuse(id, 429)
+        return
+    }
+    p.net.accept(id)
+    p.meet(id, address, .None, true, now)
+}
+
+/// WebSockets the HTTP server let in.
+priv fn Porch.take_arrivals<C: std.Storable + ig.kernel.Wire>(mut p: Porch<C>, desks: Desks, now: u64)
+    needs { ig.net.NetHost, std.sys.Stdio } {
+    while desks.doors[p.config.index].arrivals.try_recv() is .Ok(arrival) {
+        let Arrival { fd, already, address, country } = move arrival
+        match (try p.net.adopt(fd, already)) {
+            .Ok(id) => p.meet(id, address, country, false, now),
+            .Err(why) => {
+                desks.guard.disconnect(address)
+                note_trouble("a connection could not be taken over: $why")
+            },
+        }
+    }
+}
+
+fn Porch.meet<C: ig.kernel.Wire>(
+    mut p: Porch<C>, id: ig.net.ConnectionId, address: std.sys.IpAddr, move country: Option<str>, unordered: bool, now: u64
+) {
+    p.met += 1
+    let session = p.met * p.config.threads + p.config.index
+    let (link, seed) = (p.config.link, p.config.seed.wrapping_add(session.wrapping_mul(2)))
+    let i = p.clients.len()
+    p.by_id.insert(id, i)
+    p.by_session.insert(session, i)
+    p.clients.push(Client<C> {
+        id, session, address, country, unordered, until: now + HANDSHAKE,
+        reader: Reader.new(false, p.config.tick_hz, link, unordered, seed + 1, now),
+        outbox: Outbox.new(unordered, link, seed),
+    })
+}
+
+// ---- who goes ----
+
+/// Client `i` is over, `last` the last it hears; `left`: why, for the simulation, unless that ended it.
+priv fn Porch.part<C: std.Storable>(
+    mut p: Porch<C>, desks: Desks, i: u64, last: Option<Vec<u8>>, left: Option<Ended>
+) {
+    let .Some(c) = (try p.clients.swap_remove(i)).ok() else { return }
+    let _ = p.by_id.remove(c.id)
+    let _ = p.by_session.remove(c.session)
+    if i < p.clients.len() {
+        p.by_id.insert(p.clients[i].id, i)
+        p.by_session.insert(p.clients[i].session, i)
+    }
+    if last is .Some(message) { let _ = p.net.send(c.id, message) }
+    p.net.close(c.id, 1000, "")
+    if c.stage == .Playing { let _ = desks.seats.send(.Links(reports_of(mut c))) }
+    if (c.stage == .Playing || c.stage == .Joining) && left is .Some(why) {
+        let _ = desks.seats.send(.Leave {
+            session: c.session, why: if c.stage == .Joining && why == .Closed { .NeverSeated } else { why },
+        })
+    }
+    // The claim of one that played is the simulation's to release, once its last record is on its way.
+    if c.stage != .Playing && c.claim is .Some(claim) {
+        desks.tell_plane(.Notice(.Release { account: c.account.clone(), claim }))
+    }
+    desks.guard.disconnect(c.address)
+    if c.hold is .Some(hold) { desks.guard.release(c.account, hold) }
+    if c.has_seat { desks.guard.stand() }
+}
+
+/// Client `i` is turned away, or ended by this thread.
+priv fn Porch.refuse<C: std.Storable>(
+    mut p: Porch<C>, desks: Desks, i: u64, kind: ig.protocol.Refusal, reason: str
+) needs { std.sys.Stdio } {
+    if p.clients[i].stage == .Playing { note("`${p.clients[i].account}` disconnected: $reason") }
+    let left: Ended = match kind {
+        .SlowLink => .SlowLink,
+        .Misbehaved | .Oversize => .Misbehaved,
+        .Replaced => .Replaced,
+        _ => .Refused,
+    }
+    let last: ig.protocol.ServerMsg = .Refused { kind, reason: reason.clone() }
+    p.part(desks, i, .Some(ig.protocol.encode(last)), .Some(left))
+}
+
+// ---- on its way in ----
+
+priv fn Porch.hear<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, looks: Looks, i: u64, bytes: [u8], datagram: bool, now: u64
+) needs { std.sys.Stdio } {
+    match p.clients[i].stage {
+        .Playing => p.hear_player(desks, i, bytes, datagram, now),
+        .Greeting => match (try Entry.greet<C>(bytes, datagram, p.config.terms)) {
+            .Ok(entry) => {
+                let step = entry.begin(p.here, p.clients[i].address)
+                p.clients[i].entry = .Some(entry)
+                p.clients[i].stage = .Entering
+                p.act(desks, i, step, now)
+            },
+            .Err(why) => p.refuse(desks, i, why.kind, why.reason),
+        },
+        _ => {
+            if p.clients[i].early.len() >= EARLY {
+                p.refuse(desks, i, .Misbehaved, TOO_MANY)
+                return
+            }
+            p.clients[i].early.push((bytes.to_vec(), datagram))
+        },
+    }
+}
+
+/// A number for what is asked for client `i`, whose answer is about `about`.
+priv fn Porch.ask<C>(mut p: Porch<C>, i: u64, move about: About) -> Ask {
+    let id = p.next_ask
+    p.next_ask += 1
+    p.asks.insert(id, Asked { session: p.clients[i].session, account: p.clients[i].account.clone(), about })
+    Ask { desk: p.config.index.to_u32(), id }
+}
+
+/// Does what the entry of client `i` needs next.
+priv fn Porch.act<C: std.Storable>(mut p: Porch<C>, desks: Desks, i: u64, move step: Step, now: u64)
+    needs { std.sys.Stdio } {
+    match move step {
+        .Ask(request) => {
+            let ask = p.step_asked(i, now + HANDSHAKE)
+            desks.tell_plane(.Call { ask, request })
+        },
+        .Redeem(ticket) => {
+            let ask = p.step_asked(i, now + HANDSHAKE)
+            let _ = desks.seats.send(.Redeem { ticket, ask })
+        },
+        .Admit { location, traveller } => {
+            let ask = p.step_asked(i, now + ADMISSION)
+            desks.tell_plane(.Admit { ask, location, traveller })
+        },
+        .Sit => {
+            // Any older session of this account here ends first, whichever character it plays.
+            let session = p.clients[i].session
+            p.clients[i].account = match p.clients[i].entry { .Some(entry) => entry.who.account.clone(), .None => "" }
+            let (hold, older) = desks.guard.claim(p.clients[i].account, session)
+            p.clients[i].hold = .Some(hold)
+            p.clients[i].stage = .Sitting
+            p.clients[i].until = now + SEAT_WAIT
+            if older is .Some(other) { desks.tell(other % p.config.threads, [.Replaced { session: other }]) }
+            let _ = p.sit(desks, i, now)
+        },
+        .Join => {
+            let session = p.clients[i].session
+            let .Some(entry) = std.mem.take(mut p.clients[i].entry) else { return }
+            p.clients[i].claim = .Some(entry.who.claim)
+            p.clients[i].token = entry.who.token.clone()
+            p.clients[i].stage = .Joining
+            p.clients[i].until = now + (if entry.founds() { FOUNDING } else { HANDSHAKE })
+            let _ = desks.seats.send(.Join(entry.joining(session)))
+            p.clients[i].entry = .Some(entry)
+        },
+        .Over { last, line } => {
+            if line is .Some(text) { note(text) }
+            p.part(desks, i, .Some(ig.protocol.encode(last)), .None)
+        },
+    }
+}
+
+priv fn Porch.step_asked<C>(mut p: Porch<C>, i: u64, until: u64) -> Ask {
+    let ask = p.ask(i, .Entry)
+    p.clients[i].asked = ask.id
+    p.clients[i].until = until
+    p.clients[i].stage = .Entering
+    ask
+}
+
+/// Client `i` takes a seat, if there is one. False: it still waits.
+priv fn Porch.sit<C: std.Storable>(mut p: Porch<C>, desks: Desks, i: u64, now: u64) -> bool
+    needs { std.sys.Stdio } {
+    if !desks.guard.sit() { return false }
+    p.clients[i].has_seat = true
+    let .Some(entry) = std.mem.take(mut p.clients[i].entry) else { return false }
+    let step = entry.seated()
+    p.clients[i].entry = .Some(entry)
+    p.act(desks, i, step, now)
+    true
+}
+
+/// The simulation seated client `i`: it is welcomed, and what it said meanwhile is heard.
+priv fn Porch.seated<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, i: u64, actor: ig.kernel.ActorId, partition: str, interval: u32, now: u64
+) needs { std.sys.Stdio, std.sys.Clock } {
+    let .Some(entry) = std.mem.take(mut p.clients[i].entry) else { return }
+    let (session, quic) = (p.clients[i].session, p.clients[i].unordered)
+    p.clients[i].stage = .Playing
+    p.clients[i].account_id = .Some(entry.who.account_id)
+    p.clients[i].outbox.say(ig.protocol.encode(entry.welcome(actor, partition, p.config.tick_hz)), now)
+    if entry.who.admin {
+        let tools: ig.protocol.ServerMsg = .Tools { catalog: p.config.catalog.clone() }
+        p.clients[i].outbox.say(ig.protocol.encode(tools), now)
+        note("`${p.clients[i].account}` is an admin: offered the operator tools")
+    }
+    if desks.analytics.on() { desks.analytics.offer(entered(entry.who, partition, quic, p.clients[i].country)) }
+    let rate: ig.protocol.ServerMsg = .Rate { interval: interval.to_u8() }
+    p.clients[i].outbox.say(ig.protocol.encode(rate), now)
+    let seed = p.config.seed.wrapping_add(session.wrapping_mul(2)) + 1
+    p.clients[i].reader = Reader.new(entry.who.admin, p.config.tick_hz, p.config.link, quic, seed, now)
+    for (bytes, datagram) in move std.mem.take(mut p.clients[i].early) {
+        // It may be let go for one of them.
+        if p.by_session.get_cloned(session) is .Some(at) { p.hear_player(desks, at, bytes, datagram, now) }
+    }
+}
+
+/// `who` plays from now on, as analytics is told.
+priv fn entered(who: Playing, partition: str, quic: bool, country: Option<str>) -> ig.analytics.Event needs { std.sys.Clock } {
+    let props = ig.kernel.json_object([
+        ("country", match country { .Some(from) => ig.kernel.json_str(from), .None => .Null }),
+        ("name", ig.kernel.json_str(who.name)), ("provisional", flag(who.provisional)),
+        ("region", count(who.origin.r#region.to_u64())),
+        ("transport", ig.kernel.json_str(if quic { "webtransport" } else { "ws" })),
+    ])
+    ig.analytics.Event {
+        account: .Some(who.account_id), character: .Some(who.identity), partition: .Some(partition.clone()),
+        props: .Json(props), ..ig.analytics.Event.new(.Server, "session_start")
+    }
+}
+
+// ---- what a player says ----
+
+priv fn Porch.hear_player<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, i: u64, bytes: [u8], datagram: bool, now: u64
+) needs { std.sys.Stdio } {
+    let said = std.mem.take(mut p.said)
+    match (try p.clients[i].reader.hear(bytes, datagram, now, mut said)) {
+        .Ok(is_too_often) => {
+            if is_too_often { p.tell(desks, i, .NotSecured { why: TOO_MANY_TRIES }, now) }
+            p.pass_on(desks, i, mut said, now)
+        },
+        .Err(ended) => {
+            said.clear()
+            p.refuse(desks, i, .Misbehaved, ended.why)
+        },
+    }
+    p.said = said
+}
+
+/// Hands on what client `i` said, in order, until it is let go for some of it.
+priv fn Porch.pass_on<C: std.Storable>(
+    mut p: Porch<C>, desks: Desks, i: u64, mut said: Vec<Uttered<C>>, now: u64
+) needs { std.sys.Stdio } {
+    said.reverse()
+    while said.try_pop() is .Some(one) { if !p.utter(desks, i, one, now) { said.clear() } }
+}
+
+/// False: client `i` is no more.
+priv fn Porch.utter<C: std.Storable>(
+    mut p: Porch<C>, desks: Desks, i: u64, move one: Uttered<C>, now: u64
+) -> bool needs { std.sys.Stdio } {
+    let Uttered { message, arrived, held } = move one
+    let session = p.clients[i].session
+    match move message {
+        // The simulation's inbox is everyone's: full (the simulation fell behind, or others flood it within their
+        // rates), the command is dropped and counted, never held against this session. Its tick repeats its last
+        // command, as for one late on the link.
+        .Input { epoch, seq, command } => {
+            if p.inputs.try_send(Input<C> { session, epoch, seq, sent: command, arrived: now }) is .Err(_) {
+                let _ = desks.overflows.fetch_add(1, .Relaxed)
+            }
+        },
+        .Ping { client_time } => if p.clients[i].outbox.unsaid() < REPLIES {
+            p.clients[i].outbox.pong(client_time, arrived, held, now)
+        },
+        .Resync => p.clients[i].outbox.resync(),
+        .Ack { state } => p.clients[i].outbox.acknowledge(state),
+        .Op { id, tool, args } => if tool == RESET_TOOL {
+            // The whole fleet's, never a recorded world tick: the control plane's.
+            let ask = p.ask(i, .Reset { id })
+            desks.tell_plane(.Call { ask, request: .Reset { operator: p.clients[i].account.clone(), args } })
+        } else if desks.asks.try_send(.SessionOp { session, id, tool, args }) is .Err(_) {
+            return p.tell(desks, i, .OpResult { id, ok: false, tick: 0, result: BUSY }, now)
+        },
+        .Say { to: .Near, text } => {
+            // Lost in the crowd if everyone is talking at once; nobody is to blame.
+            let _ = desks.says.try_send(Said { session, text })
+        },
+        .Say { to: .Home, text } => if p.clients[i].words.len() < HOME_WORDS {
+            // Never a world's: the control plane's to pass on. Dropped when too many are on their way already.
+            p.clients[i].words.push_back(text)
+            p.speak(desks, i)
+        },
+        .Screen(ask) => {
+            // Dropped when the simulation is busy: the client asks again.
+            let _ = desks.asks.try_send(.Screen { session, ask })
+        },
+        .Rate { interval } => if desks.asks.try_send(.Rate { session, interval: interval.to_u32() }) is .Err(_) {
+            p.refuse(desks, i, .Misbehaved, TOO_MANY_WAIT)
+            return false
+        },
+        .Secure { name, password } => {
+            // The control plane's, never a world's: secured, the session ends with the word, and the client signs in
+            // again as the account it is now.
+            let ask = p.ask(i, .Secure)
+            desks.tell_plane(.Call { ask, request: .Secure { account: p.clients[i].account.clone(), name, password } })
+        },
+        // Taken apart, or refused, by the reader.
+        .Inputs { .. } | .Hello { .. } => {},
+    }
+    true
+}
+
+/// The next of client `i`'s words to its home goes to the control plane, once the one before was answered.
+priv fn Porch.speak<C: std.Storable>(mut p: Porch<C>, desks: Desks, i: u64) {
+    if p.clients[i].is_speaking { return }
+    let .Some(text) = p.clients[i].words.pop_front() else { return }
+    p.clients[i].is_speaking = true
+    let ask = p.ask(i, .Home)
+    desks.tell_plane(.Call { ask, request: .SayHome { account: p.clients[i].account.clone(), text } })
+}
+
+/// `message` for client `i`. False: too much waits for it, and it is let go.
+priv fn Porch.tell<C: std.Storable>(
+    mut p: Porch<C>, desks: Desks, i: u64, message: ig.protocol.ServerMsg, now: u64
+) -> bool needs { std.sys.Stdio } { p.say(desks, i, ig.protocol.encode(message), now) }
+
+priv fn Porch.say<C: std.Storable>(
+    mut p: Porch<C>, desks: Desks, i: u64, move message: Vec<u8>, now: u64
+) -> bool needs { std.sys.Stdio } {
+    if p.clients[i].outbox.unsaid() >= REPLIES {
+        p.refuse(desks, i, .Misbehaved, TOO_MANY_WAIT)
+        return false
+    }
+    p.clients[i].outbox.say(message, now)
+    true
+}
+
+// ---- what is for the clients ----
+
+priv fn Porch.take_mail<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, looks: Looks, now: u64
+) needs { std.sys.Stdio, std.sys.Clock } {
+    loop {
+        match desks.doors[p.config.index].mail.try_recv() {
+            .Ok(mail) => for what in move mail { p.told(desks, looks, what, now) },
+            .Err(why) => {
+                if why == .Closed { p.is_over = true }
+                return
+            },
+        }
+    }
+}
+
+fn Porch.told<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, looks: Looks, move what: ToNet, now: u64
+) needs { std.sys.Stdio, std.sys.Clock } {
+    match move what {
+        .States(states) => {
+            for state in mut states {
+                if p.by_session.get_cloned(state.session) is .Some(i) { p.clients[i].outbox.state(mut state, now) }
+            }
+            let _ = desks.doors[p.config.index].spares.send(states)
+        },
+        .Say { session, message } => if p.by_session.get_cloned(session) is .Some(i) {
+            let _ = p.say(desks, i, message, now)
+        },
+        .World { session, message, show } => if p.by_session.get_cloned(session) is .Some(i) {
+            p.clients[i].show = show
+            p.clients[i].outbox.leave_world(message, now)
+        },
+        .Shown(one) => p.screened(desks, one, now),
+        .Content { session, content } => if p.by_session.get_cloned(session) is .Some(i) {
+            if !p.clients[i].outbox.content(content, now) { p.refuse(desks, i, .SlowLink, TOO_MUCH_CONTENT) }
+        },
+        .Nodes(nodes) => {
+            p.shelf.take(nodes) catch { ig.kernel.NotItsHash { .. } => note_trouble("content came under another name than its own: dropped") }
+        },
+        .Forget(hashes) => p.shelf.forget(hashes),
+        .Seated { session, actor, partition, interval } => if p.by_session.get_cloned(session) is .Some(i) {
+            p.seated(desks, i, actor, partition, interval, now)
+        },
+        .NotSeated { session, kind, why } => if p.by_session.get_cloned(session) is .Some(i) {
+            p.clients[i].stage = .Entering
+            p.refuse(desks, i, kind, why)
+        },
+        .End { session, last } => if p.by_session.get_cloned(session) is .Some(i) {
+            if last is .Some(message) && ending(p.clients[i].account, message) is .Some(line) { note(line) }
+            p.part(desks, i, last, .None)
+        },
+        .Replaced { session } => if p.by_session.get_cloned(session) is .Some(i) {
+            p.refuse(desks, i, .Replaced, SIGNED_IN_ELSEWHERE)
+        },
+        .Here(here) => p.here = here,
+        .Heard { account, claim, message } => for i in 0..p.clients.len() {
+            // Words are the last to be missed: they never take the room of what play needs.
+            if p.clients[i].stage == .Playing && p.clients[i].claim == .Some(claim) && p.clients[i].account.eq_ignore_ascii_case(account)
+                && p.clients[i].outbox.unsaid() < REPLIES / 2 {
+                p.clients[i].outbox.say(message.clone(), now)
+            }
+        },
+        .Answer { id, answer } => p.answered(desks, looks, id, answer, now),
+    }
+}
+
+/// What a screening has for one of its watchers, unless its watch is over.
+priv fn Porch.screened<C: std.Storable>(mut p: Porch<C>, desks: Desks, move one: Aired, now: u64) needs { std.sys.Stdio } {
+    let Aired { session, show, what } = move one
+    let found = p.by_session.get_cloned(session)
+    let is_watching = found is .Some(at) && p.clients[at].show == show
+    let i = found ?? 0
+    match move what {
+        .State(state) => {
+            if is_watching { p.clients[i].outbox.state(mut state, now) }
+            let _ = desks.shown.try_send(state)
+        },
+        .Say(what) => if is_watching { let _ = p.tell(desks, i, .Screening(what), now) },
+        .Messages(messages) => if is_watching && !p.clients[i].outbox.content_made(messages, now) {
+            p.refuse(desks, i, .SlowLink, TOO_MUCH_CONTENT)
+        },
+        // Only for another node.
+        .Nodes(_) => {},
+    }
+}
+
+/// How `message` ends the session of `account`, for the log.
+priv fn ending(account: str, message: [u8]) -> Option<str> {
+    let last = (try ig.protocol.decode<ig.protocol.ServerMsg>(message)).ok()?
+    match last {
+        .Redirect { url, partition, .. } => .Some("`$account` goes on in `$partition` at $url"),
+        .Refused { reason, .. } => .Some("`$account` disconnected: $reason"),
+        _ => .None,
+    }
+}
+
+priv fn Porch.answered<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, looks: Looks, id: u64, move answer: Answer, now: u64
+) needs { std.sys.Stdio, std.sys.Clock } {
+    let .Some(Asked { session, account, about }) = p.asks.remove(id) else { return }
+    let place = p.by_session.get_cloned(session)
+    match move about {
+        .Entry => {
+            if place is .Some(i) && p.clients[i].asked == id && p.clients[i].stage == .Entering {
+                let .Some(entry) = std.mem.take(mut p.clients[i].entry) else { return }
+                let step = entry.answered(answer, looks, p.config.terms)
+                p.clients[i].entry = .Some(entry)
+                p.act(desks, i, step, now)
+            } else if answer is .Control(.Ok(.Claimed(claimed))) {
+                // It left before it had what it asked for.
+                desks.tell_plane(.Notice(.Release { account, claim: claimed.claim }))
+            }
+        },
+        .Reset { id: op } => if place is .Some(i) {
+            let (ok, result) = match answer {
+                .Control(.Ok(.Json(result))) => (true, result.clone()),
+                _ => (false, why_not(answer)),
+            }
+            let _ = p.tell(desks, i, .OpResult { id: op, ok, tick: 0, result }, now)
+        },
+        .Home => if place is .Some(i) {
+            p.clients[i].is_speaking = false
+            let unsaid: Option<ig.protocol.Unsaid> = match answer {
+                .Control(.Ok(.Ok)) => .None,
+                .Control(.Ok(.Unsaid(why))) => .Some(why),
+                _ => {
+                    note_trouble("`$account` spoke to its home: ${why_not(answer)}")
+                    .Some(.Unreachable)
+                },
+            }
+            if unsaid is .Some(why) && !p.tell(desks, i, .Unsaid { why }, now) { return }
+            p.speak(desks, i)
+        },
+        .Secure => if place is .Some(i) {
+            match answer {
+                .Control(.Ok(.Secured { account: secured, name })) => {
+                    note("`$account` secured: signing in again as `$name`")
+                    if desks.analytics.on() {
+                        let account = p.clients[i].account_id
+                        let event = ig.analytics.Event { account, ..ig.analytics.Event.new(.Server, "secured") }
+                        desks.analytics.offer(event)
+                    }
+                    let last: ig.protocol.ServerMsg = .Secured {
+                        account: secured.clone(), name: name.clone(), token: p.clients[i].token.clone(),
+                    }
+                    p.part(desks, i, .Some(ig.protocol.encode(last)), .Some(.Secured))
+                },
+                _ => {
+                    let _ = p.tell(desks, i, .NotSecured { why: why_not(answer) }, now)
+                },
+            }
+        },
+    }
+}
+
+/// Why `answer` is not the one hoped for.
+priv fn why_not(answer: Answer) -> str {
+    match answer {
+        .Control(.Err(why)) | .Control(.Ok(.Error(why))) => why.clone(),
+        _ => "the control plane answered something else",
+    }
+}
+
+// ---- as time passes ----
+
+priv fn Porch.pass_time<C: std.Storable + ig.kernel.Wire>(
+    mut p: Porch<C>, desks: Desks, looks: Looks, now: u64
+) needs { std.sys.Stdio } {
+    // From the last on: whoever goes, only one looked at already takes its place.
+    let i = p.clients.len()
+    while i > 0 {
+        i -= 1
+        let is_late = now >= p.clients[i].until
+        match p.clients[i].stage {
+            .Playing => if (p.clients[i].reader.next_due() ?? std.u64.MAX) <= now {
+                let said = std.mem.take(mut p.said)
+                p.clients[i].reader.due(now, mut said)
+                p.pass_on(desks, i, mut said, now)
+                p.said = said
+            },
+            // Silent: nobody to tell.
+            .Greeting => if is_late { p.part(desks, i, .None, .None) },
+            .Entering => if is_late {
+                let .Some(entry) = std.mem.take(mut p.clients[i].entry) else { continue }
+                let step = entry.unanswered(looks, p.config.terms)
+                p.clients[i].entry = .Some(entry)
+                p.act(desks, i, step, now)
+            },
+            .Sitting => if !p.sit(desks, i, now) && is_late { p.refuse(desks, i, .Full, NO_SEAT) },
+            .Joining => if is_late { p.refuse(desks, i, .Full, NOT_IN_TIME) },
+        }
+    }
+}
+
+/// Everything there is to send goes to the system.
+priv fn Porch.write_all<C: std.Storable>(mut p: Porch<C>, desks: Desks)
+    needs { ig.net.NetHost, std.sys.Stdio } {
+    for _ in 0..FRAMES_A_TURN {
+        p.settle(desks)
+        if !p.write_some(desks) { return }
+        p.net.flush()
+    }
+    p.settle(desks)
+}
+
+/// What of every client's frames the system took by now: one whose link stopped is let go.
+priv fn Porch.settle<C: std.Storable>(mut p: Porch<C>, desks: Desks)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let i = p.clients.len()
+    while i > 0 {
+        i -= 1
+        if !p.clients[i].outbox.is_stuck() { continue }
+        let queued = p.net.queued(p.clients[i].id)
+        if !p.clients[i].outbox.flushed(queued, now) {
+            let why = p.clients[i].outbox.stopped()
+            p.refuse(desks, i, .SlowLink, why)
+        }
+    }
+}
+
+/// The next frame of every client that can take one. False: there was none.
+priv fn Porch.write_some<C: std.Storable>(mut p: Porch<C>, desks: Desks) -> bool
+    needs { std.sys.Clock, std.sys.Stdio } {
+    let is_any = false
+    let i = p.clients.len()
+    while i > 0 {
+        i -= 1
+        if p.clients[i].stage != .Playing || p.clients[i].outbox.is_stuck() { continue }
+        let id = p.clients[i].id
+        let began = std.sys.Clock.now()
+        match (try p.clients[i].outbox.next(mut p.shelf, mut p.frame, began)) {
+            .Ok(how) => {
+                if p.clients[i].outbox.measures.is_untimed() {
+                    p.clients[i].outbox.measures.encoded(std.sys.Clock.now() - began)
+                }
+                if how == .Nothing { continue }
+                let before = p.net.queued(id)
+                let sent = if how is .State { ordered: false, .. } && p.clients[i].unordered {
+                    p.net.send_newest(id, p.frame)
+                } else {
+                    p.net.send(id, p.frame)
+                }
+                if sent == .Full {
+                    let why = p.clients[i].outbox.stopped()
+                    p.refuse(desks, i, .SlowLink, why)
+                    continue
+                }
+                p.clients[i].outbox.wrote(how, p.net.queued(id).saturating_sub(before))
+                is_any = true
+            },
+            .Err(lacking) => {
+                note_trouble("$lacking, which `${p.clients[i].account}` was to be sent: it is let go")
+                p.refuse(desks, i, .Full, "this server lost part of your world: sign in again")
+            },
+        }
+    }
+    is_any
+}
+
+/// How the links of those who play fare, for their rates and the server's status.
+priv fn Porch.report<C: std.Storable>(mut p: Porch<C>, desks: Desks) {
+    let reports: Vec<LinkReport> = []
+    for i in 0..p.clients.len() {
+        if p.clients[i].stage == .Playing { reports.append_move(reports_of(mut p.clients[i])) }
+    }
+    if reports.len() > 0 { let _ = desks.seats.send(.Links(reports)) }
+}
+
+priv fn reports_of<C>(mut c: Client<C>) -> Vec<LinkReport> {
+    let out: Vec<LinkReport> = []
+    let taken = c.outbox.take_measures()
+    for measures in move taken {
+        out.push(LinkReport { session: c.session, health: c.outbox.health, measures })
+        c.outbox.health = LinkHealth {}
+    }
+    out
+}
+
+/// Content no world names any more goes, once no client waits for it.
+priv fn Porch.tidy<C>(mut p: Porch<C>) {
+    if !p.shelf.is_full() { return }
+    let wanted: std.Set<ig.kernel.ContentHash> = std.Set.new()
+    for c in p.clients { c.outbox.queued_nodes(mut wanted) }
+    p.shelf.tidy(wanted)
+}
+
+/// Every client is let go, after what it was told last.
+pub fn Porch.shut<C: std.Storable>(move p: Porch<C>, desks: Desks)
+    needs { ig.net.NetHost } fails { std.sys.IoError } {
+    while p.clients.len() > 0 { p.part(desks, p.clients.len() - 1, .None, .None) }
+    let Porch { net, heard, inputs, .. } = move p
+    inputs.release()
+    let until = std.sys.Clock.now() + GOODBYE
+    let failed: Option<std.sys.IoError> = .None
+    while net.count() > 0 && std.sys.Clock.now() < until && failed is .None {
+        if (try net.wait(mut heard, SEAT_NAP)) is .Err(why) { failed = .Some(why) }
+        heard.clear()
+    }
+    net.shut()
+    if failed is .Some(why) { fail why }
+}
+
+/// A network thread's whole work: turns until the server stops.
+pub fn keep_porch<S, C: std.Storable + ig.kernel.Wire, T: Title<S, C> + Copy>(
+    desks: Desks, title: T, move p: Porch<C>
+) needs { ig.net.NetHost, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+    let looks = Looks.of(Title.hosting(title))
+    let index = p.config.index
+    let done = try {
+        desks.doors[index].bell.hang(p.net.waker()?)
+        while p.turn(desks, looks)? {}
+    }
+    // Nobody rings a thread that is gone.
+    desks.doors[index].bell.take_down()
+    let shut = try p.shut(desks)
+    if done is .Err(why) { note_trouble("a network thread stopped: $why") }
+    if shut is .Err(why) { note_trouble("a network thread stopped: $why") }
+}

@@ -10,7 +10,9 @@
 //!   nobody in; a token unused for [`SESSION_IDLE`] expires.
 //! - Guessing is throttled, fleet-wide and in memory: a name gets [`NAME_FAILURES`] wrong
 //!   passwords per [`FAILURE_WINDOW`], an address [`ADDRESS_FAILURES`], and an address may
-//!   register [`REGISTRATIONS`] accounts per hour. Unknown names cost as much time as wrong
+//!   register [`REGISTRATIONS`] accounts per [`REGISTRATION_WINDOW`]. Once they are used up nothing
+//!   is told of any password, right or wrong, however many were asked about at once. An address is
+//!   a household's: of IPv6, its first 64 bits. Unknown names cost as much time as wrong
 //!   passwords, so they reveal nothing.
 //! - `Enter` signs in when the name has an account and creates the account otherwise.
 //! - A **provisional** account (`Provisional`) has no password: it is made on the spot with a
@@ -26,6 +28,7 @@
 //!   kept only when the `(claim, seq)` it was written under is newer than the kept one's.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::phc::PasswordHash;
@@ -40,11 +43,15 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(30 * 24 * 3600);
 pub const NAME_FAILURES: usize = 5;
 pub const ADDRESS_FAILURES: usize = 20;
 pub const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Accounts one address may create per hour (provisional ones too).
+/// Accounts one address may create per [`REGISTRATION_WINDOW`] (provisional ones too).
 pub const REGISTRATIONS: usize = 20;
+pub const REGISTRATION_WINDOW: Duration = Duration::from_secs(3600);
+/// How many names and addresses are counted at most. Each costs whoever makes it a password hashed
+/// or an account made, so there are never so many; if there are, nobody new is let through.
+pub const MOST_COUNTED: usize = 1_000_000;
 /// A provisional account nobody has signed in with or played for this long is deleted.
 pub const PROVISIONAL_IDLE: Duration = Duration::from_secs(7 * 24 * 3600);
-/// How often the control plane looks for provisional accounts left idle that long.
+/// How often the control plane looks for sessions and provisional accounts left idle that long.
 pub const EXPIRY_EVERY: Duration = Duration::from_secs(60);
 
 pub(crate) struct Account {
@@ -91,7 +98,7 @@ pub(crate) struct Accounts {
     pub owners: HashMap<u64, u64>,
     /// By token hash: the account id and when last used (Unix seconds).
     pub sessions: HashMap<[u8; 32], (u64, u64)>,
-    /// Recent failures (or registrations), by throttle key.
+    /// Recent failures (or registrations), by throttle key ([`MOST_COUNTED`] at most).
     pub attempts: HashMap<String, VecDeque<Instant>>,
     /// Characters a record too long to keep was reported for (logged once each).
     pub refused: HashSet<u64>,
@@ -150,11 +157,17 @@ impl Accounts {
         account && !self.characters.values().any(|c| Some(c.id) != character && c.name.eq_ignore_ascii_case(name))
     }
 
-    /// When account `account` was last of use: made, signed in with, or played.
-    pub fn last_used(&self, account: &Account) -> u64 {
-        let played = account.characters.iter().filter_map(|id| self.characters.get(id)).map(|c| c.played);
-        let signed = self.sessions.values().filter(|(a, _)| *a == account.id).map(|(_, used)| *used);
-        played.chain(signed).fold(account.created, u64::max)
+    /// The provisional accounts nobody plays that were last of use (made, signed in with, or
+    /// played) before `before`.
+    pub fn idle(&self, before: u64) -> Vec<&Account> {
+        let signed: HashSet<u64> =
+            self.sessions.values().filter(|(_, used)| *used >= before).map(|(account, _)| *account).collect();
+        let played = |id: &u64| self.characters.get(id).is_some_and(|c| c.played >= before);
+        self.accounts
+            .values()
+            .filter(|a| a.provisional() && a.playing.is_none() && a.created < before)
+            .filter(|a| !signed.contains(&a.id) && !a.characters.iter().any(played))
+            .collect()
     }
 
     /// `account`'s characters as they stand, the one that entered play last first (then the
@@ -179,29 +192,45 @@ impl Accounts {
     }
 
     /// Whether this name or address has failed too often lately.
-    pub fn throttled(&mut self, key: &str, address: std::net::IpAddr) -> bool {
-        self.recent(&format!("name:{key}"), FAILURE_WINDOW) >= NAME_FAILURES
-            || self.recent(&format!("address:{address}"), FAILURE_WINDOW) >= ADDRESS_FAILURES
+    pub fn throttled(&mut self, name: &str, address: IpAddr) -> bool {
+        !integra_kernel::fault!("control.sign_in_not_throttled")
+            && (self.over(&format!("name:{name}"), NAME_FAILURES)
+                || self.over(&format!("address:{address}"), ADDRESS_FAILURES))
     }
 
-    pub fn recent(&mut self, key: &str, window: Duration) -> usize {
+    /// Whether `key` was noted at least `most` times lately ([`window`]).
+    pub fn over(&mut self, key: &str, most: usize) -> bool {
         let now = Instant::now();
-        let Some(times) = self.attempts.get_mut(key) else { return 0 };
-        while times.front().is_some_and(|&t| now - t > window.max(FAILURE_WINDOW)) {
+        let counted = self.attempts.len();
+        let Some(times) = self.attempts.get_mut(key) else { return counted >= MOST_COUNTED };
+        while times.front().is_some_and(|&t| now - t > window(key)) {
             times.pop_front();
         }
-        times.iter().filter(|&&t| now - t <= window).count()
+        times.len() >= most
     }
 
-    pub fn note(&mut self, keys: &[String]) {
-        let now = Instant::now();
-        if self.attempts.len() > 100_000 {
-            // Bounded memory even under a flood of made-up names.
-            self.attempts.retain(|_, times| times.back().is_some_and(|&t| now - t < Duration::from_secs(3600)));
-        }
-        for key in keys {
-            self.attempts.entry(key.clone()).or_default().push_back(now);
-        }
+    pub fn note(&mut self, key: String) {
+        self.attempts.entry(key).or_default().push_back(Instant::now());
+    }
+
+    /// Forget who has done nothing lately.
+    pub fn forget_attempts(&mut self, now: Instant) {
+        let lately = |key: &str, t: &Instant| now.saturating_duration_since(*t) <= window(key);
+        self.attempts.retain(|key, times| times.back().is_some_and(|t| lately(key, t)));
+    }
+}
+
+/// How long what is noted under a throttle key counts.
+fn window(key: &str) -> Duration {
+    if key.starts_with("register:") { REGISTRATION_WINDOW } else { FAILURE_WINDOW }
+}
+
+/// Who an address is to a throttle and to a count of connections: an IPv4 address (one written as IPv6 too), and all of what one
+/// household is given of IPv6, its first 64 bits.
+pub fn household(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64)),
+        v4 => v4,
     }
 }
 

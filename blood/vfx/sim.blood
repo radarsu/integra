@@ -1,0 +1,309 @@
+/// What makes an emitter's particles remember: its `simulate` as a file writes it, and as a library reads it.
+/// How they are kept and stepped is [[Sims]]'.
+namespace ig.vfx
+
+/// Seconds a simulation step: the same at every frame rate.
+pub const STEP: f32 = 1.0 / 60.0
+/// The most substeps a step.
+pub const MOST_SUBSTEPS: u32 = 8
+
+/// `"simulate"`: a sprite emitter's particles kept and stepped (see the module docs). `{}` is
+/// enough to simulate one (its closed-form motion, stepped); each part adds a behaviour.
+@derive(Default, Form)
+pub struct SimulateFile {
+    /// Meeting the scene: the ground (and, on the GPU, whatever the depth buffer holds).
+    pub collide: Option<CollideFile> = .None
+    /// Air that moves its particles: curl-noise turbulence, a vortex, a gust, a pull.
+    pub flow: Vec<Flow> = []
+    /// Particles of another layer of this effect spawned where one of these hits.
+    pub on_hit: Option<EventFile> = .None
+    /// Particles of another layer of this effect spawned where one of these dies.
+    pub on_death: Option<EventFile> = .None
+    /// Steps a `STEP` is cut into (1..8): more for fast sparks that would skip through thin
+    /// things.
+    pub substeps: u32 = 1
+}
+
+/// How a simulated particle meets the scene.
+@derive(Default, Form)
+pub struct CollideFile {
+    /// What happens when it hits: `bounce` (the default), `stick` (it stays where it struck),
+    /// `die` (it ends there; its `on_death` fires).
+    pub hit: Option<str> = .None
+    /// The share of its speed into the surface it bounces back with, 0..1.
+    pub bounce: f32 = 0.3
+    /// How much a hit, and sliding, slows it along the surface, 0..1 (1: it stops dead).
+    pub friction: f32 = 0.3
+    /// Seconds it lies once it settles (slides or sticks): its curves held where they were for the
+    /// first half of them, then run to their end (an ember on the ground glowing, then going out).
+    /// Absent: it lives out its life.
+    pub rest: Option<f32> = .None
+    /// Whether it collides with what the renderer's depth buffer holds too (on the GPU, where
+    /// the renderer simulates): walls, rocks, bodies. The ground is always met.
+    pub depth: bool = true
+}
+
+/// Particles of another layer spawned by an event.
+@derive(Default, Form)
+pub struct EventFile {
+    /// The layer of this effect spawned (a simulated sprite layer; named as this file names its
+    /// layers). Its particles are born where the event was, its `velocity` from there (`normal`:
+    /// off the surface hit), its `inherit` the share of this particle's velocity they carry.
+    pub spawn: str
+    /// How many each event spawns.
+    pub count: u32 = 1
+    /// The chance each event spawns at all, 0..1.
+    pub chance: f32 = 1.0
+    /// The most it spawns a step, every particle's events together.
+    pub most: u32 = 32
+    /// The most times one particle's hits fire it (a bouncing spark's first few).
+    pub hits: u32 = 1
+}
+
+/// A field of air that moves simulated particles (lengths in the effect's frame, sized with the
+/// layer): a particle with `drag` is carried towards the air's speed at that rate, one without
+/// is moved by it outright.
+@derive(Eq, Show)
+pub enum Flow { Curl(CurlFlow), Vortex(VortexFlow), Gust(GustFlow), Attract(AttractFlow) }
+impl Default for Flow { fn default() -> Flow { .Curl(CurlFlow { strength: 0.0 }) } }
+
+/// Divergence-free turbulence (the curl of a smooth noise): eddies `scale` metres across
+/// moving at about `strength` metres a second, changing `evolve` times a second.
+@derive(Copy, Eq, Show, Default, Form)
+pub struct CurlFlow { pub strength: f32, pub scale: f32 = 1.0, pub evolve: f32 = 0.0 }
+
+/// Air turning about `axis` (in the effect's frame; default up) through `at`: `strength`
+/// metres a second at `radius`, slower inside it (a solid core) and outside it (as 1/r);
+/// `pull` metres a second drawn in towards the axis.
+@derive(Copy, Eq, Show, Default, Form)
+pub struct VortexFlow {
+    pub strength: f32
+    pub at: ig.math.Vec3 = ig.math.Vec3 {}
+    pub axis: ig.math.Vec3 = UP
+    pub radius: f32 = 1.0
+    pub pull: f32 = 0.0
+}
+
+/// Wind along `direction` (the effect's frame) at `strength` metres a second, gusting
+/// `pulse` times a second between 0.4 and 1 of it (0: steady).
+@derive(Copy, Eq, Show, Default, Form)
+pub struct GustFlow { pub strength: f32, pub direction: ig.math.Vec3, pub pulse: f32 = 0.0 }
+
+/// A pull of `strength` metres a second squared towards `at` (or the nearest point of the
+/// line from `at` to `to`), weaker within `radius` of it.
+@derive(Copy, Eq, Show, Default, Form)
+pub struct AttractFlow {
+    pub strength: f32
+    pub at: ig.math.Vec3 = ig.math.Vec3 {}
+    pub to: Option<ig.math.Vec3> = .None
+    pub radius: f32 = 1.0
+}
+
+priv const UP: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+/// The kinds of flow (`flow[].kind`), in the order of [[Flow]].
+pub const FLOWS: [Named; 4] = [
+    Named {
+        name: "curl",
+        about: folded("""
+            divergence-free turbulence: eddies `scale` m across at about `strength` m/s, changing `evolve` times a
+            second
+        """),
+    },
+    Named {
+        name: "vortex",
+        about: "air turning about `axis` through `at`, `strength` m/s at `radius`, `pull` m/s in towards the axis",
+    },
+    Named { name: "gust", about: "wind along `direction` at `strength` m/s, gusting `pulse` times a second" },
+    Named {
+        name: "attract",
+        about: "a pull of `strength` m/s² towards `at` (or the line from `at` to `to`), weaker within `radius`",
+    },
+]
+
+impl Form for Flow {
+    fn take(mut x: Flow, v: Json, mut trouble: Trouble) {
+        let .Object(o) = v else { trouble.say("", mistyped(v, "internally tagged enum FlowFile")); return }
+        let .Some(kind) = o.get("kind") else {
+            trouble.say("", Wrong { because: "missing field `kind`" })
+            return
+        }
+        let .Text(name) = kind else { trouble.say("", mistyped(kind, "variant identifier")); return }
+        let own = o.clone()
+        own.take("kind")
+        let own = Json.Object(own)
+        match name {
+            "curl" => { let f: CurlFlow = Default.default(); Form.take(mut f, own, mut trouble); x = .Curl(f) },
+            "vortex" => { let f: VortexFlow = Default.default(); Form.take(mut f, own, mut trouble); x = .Vortex(f) },
+            "gust" => { let f: GustFlow = Default.default(); Form.take(mut f, own, mut trouble); x = .Gust(f) },
+            "attract" => {
+                let f: AttractFlow = Default.default()
+                Form.take(mut f, own, mut trouble)
+                x = .Attract(f)
+            },
+            _ => {
+                let names: Vec<str> = [f.name.clone() for f in FLOWS]
+                trouble.say("", Wrong { because: "unknown variant `$name`, expected ${ticked(names)}" })
+            },
+        }
+    }
+    fn title(_like: Flow) -> str { "FlowFile" }
+    fn describe(_like: Flow, mut shape: Fields, mut defs: Fields) {
+        let all: Vec<Json> = []
+        for i in 0..FLOWS.len() {
+            let one = Fields {}
+            match i {
+                0 => { let f: CurlFlow = Default.default(); Form.describe(f, mut one, mut defs) },
+                1 => { let f: VortexFlow = Default.default(); Form.describe(f, mut one, mut defs) },
+                2 => { let f: GustFlow = Default.default(); Form.describe(f, mut one, mut defs) },
+                _ => { let f: AttractFlow = Default.default(); Form.describe(f, mut one, mut defs) },
+            }
+            let kind = Fields {}
+            kind.set("const", Json.text(FLOWS[i].name))
+            typed(mut kind, "string")
+            if one.take("properties") is .Some(.Object(held)) {
+                let properties = held.clone()
+                properties.set("kind", .Object(kind))
+                one.set("properties", .Object(properties))
+            }
+            let needed: Vec<Json> = [Json.text("kind")]
+            if one.take("required") is .Some(.List(held)) { for name in held { needed.push(name.clone()) } }
+            one.set("required", .List(needed))
+            all.push(.Object(one))
+        }
+        shape.set("description", Json.text(FLOW_ABOUT))
+        shape.set("oneOf", .List(all))
+    }
+    fn written(_like: Flow) -> Option<Json> { .None }
+}
+priv const FLOW_ABOUT: str =
+    folded("""
+        A field of air that moves simulated particles (lengths in the effect's frame, sized with the\nlayer): a
+        particle with `drag` is carried towards the air's speed at that rate, one without\nis moved by it outright.
+    """)
+
+// ---- As a library reads it ----
+
+/// What a simulated particle does when it hits.
+@derive(Copy, Eq, Show)
+pub enum Hit { Bounce, Stick, Die }
+
+/// The ways a collision may end (`collide.hit`), in the order of [[Hit]].
+pub const HITS: [Named; 3] = [
+    Named {
+        name: "bounce",
+        about: folded("""
+            it bounces off by its `bounce`, slowed along the surface by its `friction`, and slides, then rests, once
+            it no longer leaves it
+        """),
+    },
+    Named { name: "stick", about: "it stays where it struck" },
+    Named { name: "die", about: "it ends where it struck (its `on_death` fires)" },
+]
+
+@derive(Copy, Eq, Show)
+pub struct Collide { pub hit: Hit, pub bounce: f32, pub friction: f32, pub rest: Option<f32>, pub depth: bool }
+
+/// An event's spawn, its layer found by its place among the effect's layers.
+@derive(Eq, Show)
+pub struct Event {
+    /// The layer spawned, as named (worked out: under the `use`s that brought it).
+    pub name: str
+    pub layer: u64 = 0
+    pub count: u32
+    pub chance: f32
+    pub most: u32
+    pub hits: u32
+}
+
+/// An emitter's simulation ([[SimulateFile]], read).
+@derive(Eq, Show, Default)
+pub struct Sim {
+    pub collide: Option<Collide> = .None
+    pub flow: Vec<Flow> = []
+    pub on_hit: Option<Event> = .None
+    pub on_death: Option<Event> = .None
+    pub substeps: u32 = 1
+}
+
+priv fn is_share(x: f32) -> bool { x >= 0.0 && x <= 1.0 }
+
+/// `file` read; its events' layers are found once the effect's layers are all read ([[Sim.link]]).
+pub fn Sim.read(file: SimulateFile) -> Sim fails { Wrong } {
+    let substeps = if file.substeps < 1 {
+        1
+    } else if file.substeps > MOST_SUBSTEPS {
+        MOST_SUBSTEPS
+    } else {
+        file.substeps
+    }
+    let sim = Sim { substeps }
+    if file.collide is .Some(c) {
+        let hit = try { place_of("hit", c.hit ?? "bounce", ["bounce", "stick", "die"])? } catch {
+            wrong => fail within("`simulate.collide.hit`", wrong),
+        }
+        if !is_share(c.bounce) || !is_share(c.friction) {
+            fail Wrong { because: "`simulate.collide`: its `bounce` and `friction` are 0..1" }
+        }
+        if c.rest is .Some(rest) && !(rest >= 0.0) {
+            fail Wrong { because: "`simulate.collide.rest` is seconds, 0 or more" }
+        }
+        let hit: Hit = match hit { 0 => .Bounce, 1 => .Stick, _ => .Die }
+        sim.collide = .Some(Collide { hit, bounce: c.bounce, friction: c.friction, rest: c.rest, depth: c.depth })
+    }
+    for flow in file.flow { sim.flow.push(checked_flow(flow)?) }
+    sim.on_hit = read_event(file.on_hit, "on_hit")?
+    sim.on_death = read_event(file.on_death, "on_death")?
+    sim
+}
+priv fn checked_flow(flow: Flow) -> Flow fails { Wrong } {
+    let because = match flow {
+        .Curl(f) => {
+            if f.scale > 0.0 { return flow.clone() }
+            "a `curl` flow's `scale` (metres) is above 0"
+        },
+        .Vortex(f) => {
+            if f.radius > 0.0 && f.axis.length() > 1e-6 {
+                return .Vortex(VortexFlow { axis: f.axis.normalize_or(UP), ..f })
+            }
+            "a `vortex` flow's `radius` is above 0 and its `axis` not nothing"
+        },
+        .Gust(f) => {
+            if f.direction.length() > 1e-6 && f.pulse >= 0.0 {
+                return .Gust(GustFlow { direction: f.direction.normalize_or(UP), ..f })
+            }
+            "a `gust` flow's `direction` is not nothing and its `pulse` 0 or more"
+        },
+        .Attract(f) => {
+            if f.radius > 0.0 { return flow.clone() }
+            "an `attract` flow's `radius` is above 0"
+        },
+    }
+    fail Wrong { because: "`simulate.flow`: $because" }
+}
+priv fn read_event(file: Option<EventFile>, key: str) -> Option<Event> fails { Wrong } {
+    let .Some(e) = file else { return .None }
+    if !is_share(e.chance) { fail Wrong { because: "`simulate.$key.chance` is 0..1" } }
+    let hits = if e.hits > 1 { e.hits } else { 1 }
+    .Some(Event { name: e.spawn.clone(), count: e.count, chance: e.chance, most: e.most, hits })
+}
+
+/// Its events' layers found among `names` (the effect's layers', in order), each a simulated sprite layer
+/// (`simulated`, by its place).
+pub fn Sim.link(mut s: Sim, names: Vec<str>, simulated: Vec<bool>) fails { Wrong } {
+    s.on_hit = linked("on_hit", s.on_hit, names, simulated)?
+    s.on_death = linked("on_death", s.on_death, names, simulated)?
+}
+priv fn linked(key: str, event: Option<Event>, names: Vec<str>, simulated: Vec<bool>) -> Option<Event> fails { Wrong } {
+    let .Some(e) = event else { return .None }
+    let layer = try { place_of("layer", e.name, names)? } catch {
+        wrong => fail within("`simulate.$key.spawn`", wrong),
+    }
+    if simulated[layer] { return .Some(Event { layer, ..e.clone() }) }
+    fail Wrong {
+        because: folded("""
+            `simulate.$key.spawn`: `${e.name}` is not a simulated sprite layer (give it `"simulate": {}`): only a
+            simulation spawns into it
+        """),
+    }
+}

@@ -1,0 +1,205 @@
+/// Weathering. Running water wears the ground by one of two methods, as the recipe chooses ([[Hydraulic]]).
+/// **Droplets** ([[Droplets.wear]]): simulated rain droplets run downhill, pick up material where they speed up and
+/// drop it where they slow down, cutting gullies into slopes and laying fans and flat floors below them. **Gullies**
+/// ([[Gullies.carve]]): the erosion filter carves branching gullies and ridges down every slope as noise, sample by
+/// sample. **Thermal** ([[Erosion.slide]]): wherever the ground is steeper than its talus slope, material slides down
+/// until it is not, softening what noise makes too sharp; droplets run before it, gullies after it, so the slide does
+/// not flatten their walls into planes.
+///
+/// All are seeded and evaluated in a fixed order, so they give the same ground on every target.
+namespace ig.terrain
+
+/// Hydraulic erosion by droplets, where the recipe's water works by droplets.
+pub fn Erosion.droplets(e: Erosion, mut field: Heightfield, seed: u64) {
+    if e.hydraulic is .Some(.Droplets(d)) { d.wear(mut field, derive(seed, salt("erosion"))) }
+}
+
+/// The erosion filter, where the recipe's water works by gullies.
+pub fn Erosion.gullies(e: Erosion, mut field: Heightfield, seed: u64) {
+    if e.hydraulic is .Some(.Gullies(g)) { g.carve(mut field, derive(seed, salt("gullies"))) }
+}
+
+/// Fastest a droplet may go, in cells per step squared terms (keeps capacity bounded).
+priv const MAX_SPEED: f32 = 12.0
+
+/// A run of cells along a row, near a droplet, and the share of its bite each takes.
+priv struct BrushRow {
+    /// Row offset, and the column offset of the run's first cell.
+    dj: i32
+    di: i32
+    weights: Vec<f32>
+}
+
+/// The cells a droplet erodes around itself and their weights (`radius - distance`, summing to 1): the disc of cells
+/// closer than `radius`, as runs along rows, in row order.
+priv fn brush(radius: i32) -> Vec<BrushRow> {
+    let rows: Vec<BrushRow> = []
+    let total: f32 = 0.0
+    for dj in -radius..=radius {
+        let row = BrushRow { dj, di: 0, weights: [] }
+        for di in -radius..=radius {
+            let d = (di * di + dj * dj).to_f32().sqrt()
+            if d < radius.to_f32() {
+                if row.weights.is_empty() { row.di = di }
+                row.weights.push(radius.to_f32() - d)
+                total += radius.to_f32() - d
+            }
+        }
+        if !row.weights.is_empty() { rows.push(row) }
+    }
+    for row in mut rows { for w in mut row.weights { w /= total } }
+    rows
+}
+
+/// Run the droplets over the ground.
+pub fn Droplets.wear(d: Droplets, mut field: Heightfield, seed: u64) {
+    let nx = field.heights.nx
+    let nz = field.heights.nz
+    // Nothing is cut deeper than `max_cut` below where it started: without a floor, droplets funnelled into one
+    // gully (where water leaves the map, above all) cut it without end.
+    let floor = field.heights.data.map({ h => h - d.max_cut })
+    let rows = brush(std.num.max(d.radius, 1).to_i32())
+    let rng = ig.math.Rng.seeded(seed)
+    let limit_x = (nx - 1).to_f32()
+    let limit_z = (nz - 1).to_f32()
+    for _ in 0..(d.per_sample * (nx * nz).to_f32()).to_u64() {
+        let px = rng.range(0.0, limit_x)
+        let pz = rng.range(0.0, limit_z)
+        let dx: f32 = 0.0
+        let dz: f32 = 0.0
+        let speed: f32 = 1.0
+        let water: f32 = 1.0
+        let sediment: f32 = 0.0
+        for _ in 0..d.lifetime {
+            let ci = px.to_u64()
+            let cj = pz.to_u64()
+            let u = px - ci.to_f32()
+            let v = pz - cj.to_f32()
+            let c = cj * nx + ci
+            let h00 = field.heights.data[c]
+            let h10 = field.heights.data[c + 1]
+            let h01 = field.heights.data[c + nx]
+            let h11 = field.heights.data[c + nx + 1]
+            let gx = (h10 - h00) * (1.0 - v) + (h11 - h01) * v
+            let gz = (h01 - h00) * (1.0 - u) + (h11 - h10) * u
+            dx = dx * d.inertia - gx * (1.0 - d.inertia)
+            dz = dz * d.inertia - gz * (1.0 - d.inertia)
+            let length = (dx * dx + dz * dz).sqrt()
+            // A perfectly flat spot: the droplet soaks in.
+            if length < 1e-6 { break }
+            dx /= length
+            dz /= length
+            px += dx
+            pz += dz
+            // Off the map, with whatever it carries.
+            if !(px >= 0.0 && px < limit_x && pz >= 0.0 && pz < limit_z) { break }
+
+            let dh = field.heights.bilinear_at(px, pz) - bilinear(h00, h10, h01, h11, u, v)
+            let capacity = max(-dh * speed * water * d.capacity, d.min_capacity)
+            if sediment > capacity || dh > 0.0 {
+                // Uphill, it fills the hollow it left (at most what it carries); otherwise it drops part of what it
+                // cannot hold.
+                let amount = if dh > 0.0 { min(dh, sediment) } else { (sediment - capacity) * d.deposit }
+                sediment -= amount
+                field.heights.data[c] = h00 + amount * (1.0 - u) * (1.0 - v)
+                field.heights.data[c + 1] = h10 + amount * u * (1.0 - v)
+                field.heights.data[c + nx] = h01 + amount * (1.0 - u) * v
+                field.heights.data[c + nx + 1] = h11 + amount * u * v
+            } else {
+                // Never dig deeper than the drop it just made, or it would carve pits.
+                let amount = min((capacity - sediment) * d.erode, -dh)
+                for row in rows {
+                    let j = cj.to_i64() + row.dj.to_i64()
+                    if j < 0 || j >= nz.to_i64() { continue }
+                    // The run's cells on the map.
+                    let start = ci.to_i64() + row.di.to_i64()
+                    let skip = if start < 0 { (-start).to_u64() } else { 0 }
+                    let end = std.num.min((start + row.weights.len().to_i64()).to_u64(), nx)
+                    let first = j.to_u64() * nx + (start + skip.to_i64()).to_u64()
+                    for m in 0..end - (start + skip.to_i64()).to_u64() {
+                        let cell = field.heights.data[first + m]
+                        let take = min(amount * row.weights[skip + m], max(0.0, cell - floor[first + m]))
+                        field.heights.data[first + m] = cell - take
+                        sediment += take
+                    }
+                }
+            }
+            speed = min(max(0.0, speed * speed - dh * d.gravity).sqrt(), MAX_SPEED)
+            water *= 1.0 - d.evaporate
+        }
+    }
+}
+
+/// The height between four corners, `u` across and `v` down.
+@inline(always)
+priv fn bilinear(h00: f32, h10: f32, h01: f32, h11: f32, u: f32, v: f32) -> f32 {
+    h00 * (1.0 - u) * (1.0 - v) + h10 * u * (1.0 - v) + h01 * (1.0 - u) * v + h11 * u * v
+}
+
+/// [[bilinear]] at grid coordinates inside the grid.
+@inline(always)
+priv fn Grid.bilinear_at(g: Grid<f32>, px: f32, pz: f32) -> f32 {
+    let i = px.to_u64()
+    let j = pz.to_u64()
+    let c = j * g.nx + i
+    bilinear(g.data[c], g.data[c + 1], g.data[c + g.nx], g.data[c + g.nx + 1], px - i.to_f32(), pz - j.to_f32())
+}
+
+/// Thermal erosion, where the recipe has a talus slope and passes: material slides from every sample to lower
+/// neighbours past the talus limit.
+///
+/// Each sample's change is gathered from its neighbours rather than scattered to them, eight samples at a time, its
+/// terms in the order in which the samples of a row by row sweep would hand them out. The ground lies on a wider grid
+/// whose border is not a number, which nothing slides to or from.
+pub fn Erosion.slide(e: Erosion, mut field: Heightfield) {
+    if e.talus <= 0.0 { return }
+    let nx = field.heights.nx
+    let nz = field.heights.nz
+    let stride = (nx + 7) / 8 * 8 + 2
+    let from: Vec<f32> = Vec.filled(stride * (nz + 2), std.f32.NAN)
+    for j in 0..nz {
+        for i in 0..nx { from[(j + 1) * stride + i + 1] = field.heights.data[j * nx + i] }
+    }
+    let to = from.clone()
+    let side = all(e.talus * field.frame.cell)
+    let corner = all(e.talus * SQRT_2 * field.frame.cell)
+    let rate = all(e.talus_rate)
+    for _ in 0..e.talus_passes {
+        for j in 1..=nz {
+            let i = j * stride + 1
+            while i < (j + 1) * stride - 1 {
+                let here = std.simd.f32x8.load_slice(from, i)
+                let north_west = std.simd.f32x8.load_slice(from, i - stride - 1)
+                let north = std.simd.f32x8.load_slice(from, i - stride)
+                let north_east = std.simd.f32x8.load_slice(from, i - stride + 1)
+                let west = std.simd.f32x8.load_slice(from, i - 1)
+                let east = std.simd.f32x8.load_slice(from, i + 1)
+                let south_west = std.simd.f32x8.load_slice(from, i + stride - 1)
+                let south = std.simd.f32x8.load_slice(from, i + stride)
+                let south_east = std.simd.f32x8.load_slice(from, i + stride + 1)
+                let delta = slid(north_west, here, corner, rate) + slid(north, here, side, rate)
+                    + slid(north_east, here, corner, rate) + slid(west, here, side, rate)
+                    - slid(here, west, side, rate) - slid(here, east, side, rate) - slid(here, north, side, rate)
+                    - slid(here, south, side, rate) - slid(here, north_west, corner, rate)
+                    - slid(here, north_east, corner, rate) - slid(here, south_west, corner, rate)
+                    - slid(here, south_east, corner, rate) + slid(east, here, side, rate)
+                    + slid(south_west, here, corner, rate) + slid(south, here, side, rate)
+                    + slid(south_east, here, corner, rate)
+                std.simd.f32x8.store_slice(here + delta, mut to, i)
+                i += 8
+            }
+        }
+        std.mem.swap(mut from, mut to)
+    }
+    for j in 0..nz {
+        for i in 0..nx { field.heights.data[j * nx + i] = from[(j + 1) * stride + i + 1] }
+    }
+}
+
+/// What slides from the ground at `high` to that at `low` in a pass, their heights apart held to `limit`: split
+/// between up to eight lower neighbours, so a peak never overshoots.
+@inline(always)
+priv fn slid(high: simd<f32, 8>, low: simd<f32, 8>, limit: simd<f32, 8>, rate: simd<f32, 8>) -> simd<f32, 8> {
+    let drop = high - low
+    std.simd.f32x8.select(drop > limit, rate * (drop - limit) * all(0.5) / all(8.0), all(0.0))
+}

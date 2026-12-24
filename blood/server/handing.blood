@@ -1,0 +1,150 @@
+/// What crosses between partitions after a tick: records and looks the rules earned someone, mail, and actors.
+namespace ig.server
+
+/// Keep what the last tick changed of anyone, deliver what partitions sent each other, and move the actors the rules
+/// sent elsewhere (with their records), in that order, before anyone is sent a new state.
+pub fn Realm.hand_over<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>
+) {
+    r.keep_records()
+    r.deliver()
+    r.transfer()
+}
+
+/// Every record and look the last tick changed is kept with the session playing its character here (its next join, a
+/// move, hands it over), numbered within its claim for the control plane: the newest of each character goes out about
+/// once a second.
+priv fn Realm.keep_records<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    let changed: Vec<(Key, u64, ig.kernel.Record)> = []
+    let restyled: Vec<(u64, ig.kernel.Profile)> = []
+    for i in 0..r.hosts.list.len() {
+        let h: view Hosted<S, C> = r.hosts.list[i]
+        if !h.stepped { continue }
+        for (identity, record) in r.hosting.earned(h.authority.world) { changed.push((h.key, identity, record.clone())) }
+        for one in r.hosting.restyled(h.authority.world) { restyled.push(one) }
+    }
+    for (key, identity, record) in move changed { r.keep_record(key, identity, record) }
+    for (identity, profile) in restyled { r.keep_profile(identity, profile) }
+}
+
+/// The session playing the character `identity`.
+priv fn Realm.playing<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, identity: u64) -> Option<u64> {
+    r.sessions.find_index { s => s.who.identity == identity }
+}
+
+/// Keep `profile`, which the rules gave `identity`. A character nobody plays here keeps the one it had.
+fn Realm.keep_profile<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, identity: u64, profile: ig.kernel.Profile) {
+    if identity == 0 { return }
+    let .Some(i) = r.playing(identity) else { return }
+    r.sessions[i].who.profile = profile
+    for k in 0..r.records.len() {
+        if r.records[k].identity == identity {
+            r.records[k].profile = .Some(profile)
+            return
+        }
+    }
+    r.sessions[i].seq += 1
+    r.records.push(ig.cluster.RecordWrite {
+        identity, claim: r.sessions[i].who.claim, seq: r.sessions[i].seq, record: r.sessions[i].who.record.clone(),
+        profile: .Some(profile),
+    })
+}
+
+/// Keep `record`, which the rules of partition `key` earned `identity`: under its session's claim, or that of one just
+/// ended; for a character nobody plays here (a battle's result for a player whose connection dropped) under the
+/// partition's lease, numbered within the partition: claims and leases are numbered by one counter, so it is newer than
+/// every claim older than the lease. In a partition hosted under no lease it has no claim to go under, and is not kept.
+/// Nor are those of nobody in particular, or longer than a record may be.
+fn Realm.keep_record<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, key: Key, identity: u64, move record: ig.kernel.Record) {
+    if identity == 0 || record.bytes.len() > ig.kernel.MAX_RECORD { return }
+    let (claim, seq) = (ig.kernel.Epoch {}, 0u64)
+    let ended: Option<u64> = .None
+    for k in 0..r.leaving.len() { if r.leaving[k].identity == identity { ended = .Some(k) } }
+    if r.playing(identity) is .Some(i) {
+        r.sessions[i].seq += 1
+        r.sessions[i].who.record = record.clone()
+        claim = r.sessions[i].who.claim
+        seq = r.sessions[i].seq
+    } else if ended is .Some(k) {
+        r.leaving[k].seq += 1
+        claim = r.leaving[k].claim
+        seq = r.leaving[k].seq
+    } else {
+        let .Some(at) = r.hosts.place(key) else { return }
+        let .Some(epoch) = r.hosts.list[at].epoch else { return }
+        r.hosts.list[at].record_seq += 1
+        claim = epoch
+        seq = r.hosts.list[at].record_seq
+    }
+    let write = ig.cluster.RecordWrite { identity, claim, seq, record, profile: .None }
+    for k in 0..r.records.len() {
+        if r.records[k].identity != identity { continue }
+        // A look waiting to go goes with the newer record.
+        write.profile = r.records[k].profile
+        r.records[k] = write
+        return
+    }
+    r.records.push(write)
+}
+
+/// Deliver what every partition's last tick sent into its destination's next tick: senders in hosted order, each one's
+/// in the order it listed them. Mail for a partition not hosted here goes to the node that hosts it. Too long a letter,
+/// and what a partition sends past `ig.kernel.MAX_MESSAGES` in a tick, wherever to, are dropped, each kind told once.
+priv fn Realm.deliver<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    for from in 0..r.hosts.list.len() {
+        if !r.hosts.list[from].stepped { continue }
+        let messages = r.hosting.mail(r.game, mut r.hosts.list[from].authority.world)
+        if messages.len() == 0 { continue }
+        let sender = r.hosts.list[from].name.clone()
+        let sent: u64 = 0
+        for message in move messages {
+            if sent == ig.kernel.MAX_MESSAGES {
+                r.once("many $sender", "`$sender` sends more than ${ig.kernel.MAX_MESSAGES} messages a tick: the rest are dropped")
+                break
+            }
+            if message.body.len() > ig.kernel.MAX_MESSAGE {
+                r.once("long $sender", "`$sender` sends messages longer than ${ig.kernel.MAX_MESSAGE} bytes: dropped")
+                continue
+            }
+            sent += 1
+            let ig.kernel.Message { to, body } = move message
+            match r.hosts.named(to) {
+                .Some(at) => r.hosts.list[at].authority.tell(.Message { from: sender.clone(), body }),
+                .None => r.post.plane.push(.Mail { from: sender.clone(), to, body }),
+            }
+        }
+    }
+}
+
+/// Say `text`, once for `about`.
+fn Realm.once<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, about: str, move text: str) {
+    if r.told.insert(about.clone()) { r.post.warn(text) }
+}
+
+/// Move every actor the last tick sent to another partition: hosted here, at once; being made here, once it is; else
+/// through the fleet.
+priv fn Realm.transfer<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>
+) {
+    let departures: Vec<(Key, ig.kernel.Departure)> = []
+    for i in 0..r.hosts.list.len() {
+        let h: view Hosted<S, C> = r.hosts.list[i]
+        if !h.stepped { continue }
+        for one in r.hosting.leaving(h.authority.world) { departures.push((h.key, one.clone())) }
+    }
+    for (from, departure) in move departures {
+        let ig.kernel.Departure { actor, to, arrival } = move departure
+        if r.hosts.named(to) is .Some(at) {
+            let key = r.hosts.list[at].key
+            if key == from {
+                r.once("stay $to", "`$to` sends actors to itself: they stay")
+            } else {
+                let _ = r.relocate(from, actor, key, arrival)
+            }
+        } else if r.building_as(to) is .Some(b) {
+            r.building[b].waiting.push(.Departure { from, actor, arrival })
+        } else {
+            r.depart_away(from, actor, to, arrival)
+        }
+    }
+}

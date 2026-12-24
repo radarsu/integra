@@ -1270,13 +1270,15 @@ impl Gait {
                 self.idle > 0.5 && self.speed < 0.6 && self.air_time == 0.0 && self.air < 0.05 && contact[foot] > 0.5;
             if let (true, Some(lock), None, None) = (settling, self.locks[foot], self.steps[foot], self.steps[1 - foot])
             {
-                let lock = carry.rotate(lock) + travel;
-                if V3::new(lock.x - target.x, 0.0, lock.z - target.z).length() > SETTLE_STEP {
+                let from = carry.rotate(lock) + travel;
+                if V3::new(from.x - target.x, 0.0, from.z - target.z).length() > SETTLE_STEP {
+                    // As it was: a step under way is carried with the ground just below.
                     self.steps[foot] = Some((lock, 0.0));
                     self.locks[foot] = None;
                     self.release[foot] = V3::ZERO;
                 }
             }
+            let mut set_down = false;
             if let Some((from, t)) = self.steps[foot] {
                 let from = carry.rotate(from) + travel;
                 let t = (t + elapsed / SETTLE_SECONDS).min(1.0);
@@ -1287,6 +1289,7 @@ impl Gait {
                 if t >= 1.0 {
                     self.steps[foot] = None;
                     self.locks[foot] = Some(target);
+                    set_down = true;
                 } else if settling {
                     self.steps[foot] = Some((from, t));
                     target = drawn;
@@ -1300,6 +1303,8 @@ impl Gait {
             // has wandered off: a sudden change of speed), easing the gap out.
             let flat = contact[foot] > 0.5 && target.y - floor < 0.03 && self.steps[foot].is_none();
             self.locks[foot] = match (flat, self.locks[foot]) {
+                // Where the ground is now: not carried until it next moves.
+                (true, Some(lock)) if set_down => Some(lock),
                 (true, Some(lock)) => {
                     let lock = carry.rotate(lock) + travel;
                     let held = V3::new(lock.x, target.y, lock.z);
@@ -1614,6 +1619,38 @@ mod tests {
         assert!((gait.drop - DROP_MOST * rig.leg_length).abs() < 1e-3, "{}", gait.drop);
         // The foot over the drop reaches down no further than its leg does.
         assert!(ankles[1].y > rig.ankle_height[1] - FLOOR_REACH * rig.leg_length - 1e-3, "{:?}", ankles[1]);
+    }
+
+    #[test]
+    fn a_foot_starting_or_ending_a_settling_step_moves_with_the_ground_once_that_frame() {
+        let rig = rig(0.0);
+        let moveset = Moveset::default();
+        let (mut gait, mut pose, mut scratch) =
+            (Gait::default(), Pose { rotations: Vec::new(), root_offset: V3::ZERO }, Vec::new());
+        gait.pose_into(&rig, &moveset, &mut pose, &mut scratch);
+        // Coming to a stand while turning, the left foot 20 cm ahead of its mark.
+        (gait.idle, gait.speed, gait.velocity, gait.spin) = (1.0, 0.5, [0.0, 0.5], 3.0);
+        let elapsed = 1.0 / 60.0;
+        let mut feet = |gait: &mut Gait| {
+            gait.feet(&rig, &mut pose.clone(), &mut scratch, &[1.0, 1.0], [0.0, 0.0], 1.0, elapsed, 0.0, &flat_ground);
+        };
+        let carried = |at: V3| {
+            Quat::from_axis_angle(V3::Y, -3.0 * elapsed).rotate(at) + V3::new(0.0, 0.0, -0.5 * elapsed)
+        };
+        let lock = V3::new(0.1, rig.ankle_height[0], 0.2);
+        (gait.locks, gait.steps) = ([Some(lock), None], [None, None]);
+        feet(&mut gait);
+        let (from, _) = gait.steps[0].expect("the foot steps onto its mark");
+        assert!((from - carried(lock)).length() < 1e-6, "{from:?}, not {:?}", carried(lock));
+        // Set down, it stands on its mark (a planted foot of the same clip, just landed), not beside it.
+        gait.steps[0] = Some((from, 1.0));
+        feet(&mut gait);
+        assert_eq!(gait.steps[0], None);
+        let set_down = gait.locks[0].expect("the foot is held where it is set down");
+        (gait.locks[0], gait.release[0]) = (None, V3::ZERO);
+        gait.speed = 1.0;
+        feet(&mut gait);
+        assert_eq!(gait.locks[0], Some(set_down));
     }
 
     #[test]

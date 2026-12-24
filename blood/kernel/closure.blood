@@ -1,0 +1,529 @@
+/// The closure: which definitions a world holds, worked out from its state.
+///
+/// A game's content grows without bound, and a world (one map, one instance) must hold only what its live
+/// state can come to need: the skills its players carry and have learned, the kinds of monster present
+/// and those its spawners can make, the props lying about, and whatever those name in turn. So what a
+/// world holds is not listed but followed:
+///
+/// - **Components name definitions.** A feature says, by a component's name, which definitions the
+///   world's values of it name ([[Rules.needs]]): a thrown kunai its skill, a spawner every kind it can
+///   make, a library every scroll on its shelves. Not only what is in use now, but what the next tick can
+///   put in use without a word from outside.
+/// - **Definitions name definitions** ([[Def.needs]]): a skill the prop it conjures, a scroll the skill
+///   it teaches.
+/// - **Records name definitions** ([[Rules.arrival_needs]]): what an arriving identity's record gives it
+///   when it joins.
+///
+/// [[Game.needed]] follows these from the world's state until nothing new turns up (each definition is
+/// visited once, so loops end), reading each definition from the world if it holds it, else from the
+/// game's **atlas**: a world of the game's that is never stepped and holds every definition and setting of
+/// its data, put there by its features (`rules.atlas.put_defs(..)`).
+///
+/// **Changed between ticks, as an op.** A driver keeps a [[Curator]] per world: before each tick it works
+/// out what the world needs (and what that tick's arrivals need) and makes one op of the difference:
+/// definitions to put in, each with its row and its source, and definitions to take away, each once it has
+/// gone unneeded for a grace (so a player stepping in and out costs nothing). The op enters the tick's
+/// input like any tool's, ahead of the others, so it is recorded and replays bit for bit without the
+/// game's files, and the world's tables (and so every client's) follow from it. A definition the world
+/// made itself ([[Provenance]]) is never taken away.
+///
+/// **Tick 0.** [[Game.start]] puts the closure in at once when the game has built the world. What a game
+/// reads of a definition while it builds one it brings in itself ([[World.fill]]).
+namespace ig.kernel
+
+/// A definition named: which table, and which in it.
+@derive(Copy, Eq, Ord, Show)
+pub struct Named { table: u32, id: DefId }
+
+/// The definitions something names: what the functions given to [[Rules.needs]] and
+/// [[Rules.arrival_needs]], and a [[Def.needs]], add to.
+pub struct Needs {
+    /// Each table's row type; 0 for one that is not keyed.
+    priv kinds: Vec<u64>
+    /// The table last added to, most often the next too.
+    priv latest: u64
+    /// Every id wanted, a table, ascending.
+    priv wanted: Vec<Vec<DefId>>
+    /// Those wanted whose own needs are not followed yet.
+    priv frontier: Vec<Named>
+    /// Only listing what is named, in the order named and as often: `wanted` is not kept.
+    priv listing: bool
+    /// Who names it, for [[Game.named]]: whose value is being read, and of each of `frontier`.
+    priv who: EntityId
+    priv whose: Vec<EntityId>
+    priv telling: bool
+}
+
+/// What a world needs, or one definition.
+@derive(Eq)
+pub struct Needed {
+    /// Every definition needed, a table, ascending.
+    wanted: Vec<Vec<DefId>>
+    /// Those needed that the world does not hold and the atlas does, by table and id.
+    incoming: Vec<Named>
+    /// Those needed that neither has.
+    missing: Vec<Named>
+}
+
+/// What the values of one component name.
+priv struct Naming<S> { component: str, column: u64, names: fn(World<S>, mut Needs) -> () }
+
+/// What a record names.
+priv struct Arrival { names: fn(Record, mut Needs) -> () }
+
+priv fn Needs.new<S: Columns>() -> Needs {
+    let kinds: Vec<u64> = []
+    let wanted: Vec<Vec<DefId>> = []
+    for t in tables_of<S>() {
+        kinds.push(if t.form == .Keyed { t.kind } else { 0 })
+        wanted.push([])
+    }
+    Needs { kinds, latest: 0, wanted, frontier: [], listing: false, who: WORLD, whose: [], telling: false }
+}
+
+/// Definition `id` of `T` is needed; none is nothing.
+@inline
+pub fn Needs.add<T: Component + Def>(mut n: Needs, id: DefId) {
+    if id.is_none() { return }
+    let kind = Component.kind<T>()
+    if n.latest >= n.kinds.len() || n.kinds[n.latest] != kind { n.turn_to(kind) }
+    n.want(n.latest, id)
+}
+
+/// The table of row type `kind` is added to next. It must be a keyed table of the game.
+priv fn Needs.turn_to(mut n: Needs, kind: u64) {
+    let found = n.kinds.len()
+    for i in 0..n.kinds.len() { if n.kinds[i] == kind { found = i } }
+    assert found < n.kinds.len()
+    n.latest = found
+}
+
+/// Every one of `ids` of `T` is needed.
+pub fn Needs.all<T: Component + Def>(mut n: Needs, ids: [DefId]) { for id in ids { n.add<T>(id) } }
+
+/// Definition `id` of the keyed table numbered `table` is needed.
+pub fn Needs.add_at(mut n: Needs, table: u64, id: DefId) requires n.kinds[table] != 0 {
+    if !id.is_none() { n.want(table, id) }
+}
+
+/// See every value of a column, what is added meanwhile being what that entity names. For a [[One]], its
+/// `column()`.
+pub fn Needs.of<T>(mut n: Needs, column: Column<T>, see: (T, mut Needs) -> ()) {
+    let settled = column.rows.settled()
+    let order: Vec<u32> = if settled { [] } else { column.rows.ordered() }
+    for k in 0..column.rows.len() {
+        let row = if settled { k } else { order[k].to_u64() }
+        n.who = column.rows.ids[row]
+        see(column.data[row], mut n)
+    }
+    n.who = WORLD
+}
+
+@inline
+priv fn Needs.want(mut n: Needs, table: u64, id: DefId) {
+    if !n.listing && !insert_id(mut n.wanted[table], id) { return }
+    n.frontier.push(Named { table: table.to_u32(), id })
+    if n.telling { n.whose.push(n.who) }
+}
+
+/// Add `id` to an ascending list. Whether it was not in it.
+priv fn insert_id(mut ids: Vec<DefId>, id: DefId) -> bool {
+    let at = id_place(ids, id)
+    if at == ids.len() {
+        ids.push(id)
+        return true
+    }
+    if ids[at] == id { return false }
+    ids.insert(at, id) ?? {}
+    true
+}
+
+/// Follow every definition `needs` wants to what it names, until nothing new turns up: read from `held`,
+/// else from `library`, where either is to be asked.
+priv fn follow<S: Columns + std.Storable>(
+    move needs: Needs, held: World<S>, ask_held: bool, library: World<S>, ask_library: bool
+) -> Needed {
+    let incoming: Vec<Named> = []
+    let missing: Vec<Named> = []
+    while needs.frontier.try_pop() is .Some(next) {
+        let table = next.table.to_u64()
+        if ask_held && Columns.catalog(held.state, table).position(next.id) is .Some(at) {
+            Columns.def_needs(held.state, table, at, mut needs)
+        } else if ask_library && Columns.catalog(library.state, table).position(next.id) is .Some(at) {
+            Columns.def_needs(library.state, table, at, mut needs)
+            incoming.push(next)
+        } else {
+            missing.push(next)
+        }
+    }
+    incoming.sort()
+    missing.sort()
+    Needed { wanted: std.mem.replace(mut needs.wanted, []), incoming, missing }
+}
+
+/// Put definitions of `library` in a world.
+priv fn world_take_defs<S: Columns + std.Storable>(mut w: World<S>, library: World<S>, incoming: Vec<Named>) {
+    let at: u64 = 0
+    while at < incoming.len() {
+        let table = incoming[at].table
+        let drafts: Vec<RawDraft> = []
+        while at < incoming.len() && incoming[at].table == table {
+            drafts.push(world_def_draft(library, incoming[at]))
+            at += 1
+        }
+        // A library's keys have distinct ids; that of another key the world made is the world's own doing.
+        let put: Result<Vec<DefId>, BadDefs> = try w.put_raw(table.to_u64(), drafts)
+        assert put is .Ok(_)
+    }
+}
+
+/// A definition of the game's data, as it is put in a world.
+priv fn world_def_draft<S: Columns + std.Storable>(w: World<S>, d: Named) -> RawDraft {
+    let catalog = Columns.catalog(w.state, d.table.to_u64())
+    let .Some(at) = catalog.position(d.id) else { return no_such<RawDraft>() }
+    let draft = definition_draft(catalog.entries[at], w.nodes)
+    draft.provenance = .Data
+    draft
+}
+
+/// Hold what `seed` adds and everything that names in turn, taking what is not held from `library`: what a
+/// game that builds a world from its atlas brings in before it reads it. Those the library does not have.
+pub fn World.fill<S: Columns + std.Storable>(
+    mut w: World<S>, library: World<S>, seed: (mut Needs) -> ()
+) -> Vec<Named> {
+    let needs = Needs.new<S>()
+    seed(mut needs)
+    let needed = follow(needs, w, true, library, true)
+    world_take_defs(mut w, library, needed.incoming)
+    needed.missing
+}
+
+/// What `seed` adds, followed through the definitions this world holds to everything they name in turn.
+/// One reached that the world does not hold is among `missing`, and what it would name is not followed.
+/// For what reads a world without curating it, as a client ranking what its view needs.
+pub fn World.closure_of<S: Columns + std.Storable>(w: World<S>, seed: (mut Needs) -> ()) -> Needed {
+    let needs = Needs.new<S>()
+    seed(mut needs)
+    follow(needs, w, true, w, false)
+}
+
+/// [[World.closure_of]], read on from the atlas where the world does not hold one (then `incoming`).
+pub fn Game.closure_of<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, w: World<S>, seed: (mut Needs) -> ()
+) -> Needed {
+    let needs = Needs.new<S>()
+    seed(mut needs)
+    follow(needs, w, true, game.rules.atlas, true)
+}
+
+/// The definitions a world needs: those its components name, those `extra` adds (an arrival's record), and
+/// every one those name in turn.
+pub fn Game.needed<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, w: World<S>, extra: (mut Needs) -> ()
+) -> Needed {
+    game.closure_of(w) { mut needs =>
+        for k in 0..game.rules.naming.len() {
+            let names = game.rules.naming[k].names
+            names(w, mut needs)
+        }
+        extra(mut needs)
+    }
+}
+
+/// Definition `id` of the keyed table numbered `table` and every definition it names in turn, all from the
+/// atlas: what a world holding it must hold too, whatever else it holds (what an author's tools weigh a
+/// piece of content by).
+pub fn Game.needed_by<S: Columns + std.Storable, C: std.Storable>(game: Game<S, C>, table: u64, id: DefId) -> Needed {
+    let needs = Needs.new<S>()
+    needs.add_at(table, id)
+    follow(needs, game.rules.atlas, false, game.rules.atlas, true)
+}
+
+/// Put in every definition a world needs and does not hold, at once. Those needed that the atlas does not
+/// have. `extra` as in [[Game.needed]]: what a tool that puts something from the game's data in a world (a
+/// monster of a kind it names) brings in first.
+pub fn Game.fill_definitions<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, mut w: World<S>, extra: (mut Needs) -> ()
+) -> Vec<Named> {
+    let needed = game.needed(w, extra)
+    world_take_defs(mut w, game.rules.atlas, needed.incoming)
+    needed.missing
+}
+
+/// Every definition a world's components name, each with the entity that names it ([[WORLD]] for a
+/// [[One]]) and its table's number: what [[Game.needed]] begins from, entity by entity. Only what is named
+/// directly, in the order the features registered what names, each component's entities in order, and as
+/// often as named.
+pub fn Game.named<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, w: World<S>, see: (EntityId, u64, DefId) -> ()
+) {
+    for k in 0..game.rules.naming.len() { game.named_by(w, k, see) }
+}
+
+/// The columns that name definitions, in the order of [[Game.named]].
+pub fn Game.naming<S: Columns + std.Storable, C: std.Storable>(game: Game<S, C>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in game.rules.naming { out.push(n.column) }
+    out
+}
+
+/// What the `k`th of [[Game.naming]] names, as [[Game.named]] reports it: what tells a change to what a
+/// column names from one to the rest of its rows (a monster's kind from where it is going), which its stamp
+/// does not.
+pub fn Game.named_by<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, w: World<S>, k: u64, see: (EntityId, u64, DefId) -> ()
+) {
+    let needs = Needs.new<S>()
+    needs.listing = true
+    needs.telling = true
+    let names = game.rules.naming[k].names
+    names(w, mut needs)
+    for i in 0..needs.whose.len() { see(needs.whose[i], needs.frontier[i].table.to_u64(), needs.frontier[i].id) }
+}
+
+/// The name of the op a [[Curator]] makes, which the kernel applies itself ([[World.apply_definitions]]; a
+/// game's tools never see it): `{"put":[{"key","row","source","table"}…],"remove":[{"key","table"}…]}`, a
+/// row as the hex of its bytes.
+pub const DEFINITIONS_OP: str = "kernel.definitions"
+
+/// Keeps one world's definitions to what it needs, between ticks. A driver holds one per world it steps
+/// and asks it for the op of every tick ([[Curator.op]]). What it keeps (when each definition went
+/// unneeded, and what the world's columns named when it last read them) is only the driver's: the op it
+/// makes is what is recorded.
+///
+/// **What a tick costs.** What a world needs follows from three things alone: the definitions its
+/// components name, those its tables hold, and the atlas. So the curator keeps, for every column that names
+/// definitions, what it named when its stamp was what it is, and each tick reads again only the columns
+/// written since (a battle writes its monsters every tick; what kinds they are stays the same). The closure
+/// is followed again, and the held definitions looked through, only when the set of everything named came
+/// out different, the world's tables changed, someone arrives, or the last op is still to show in the
+/// world. Every other tick costs a stamp for each such column and a reading of the few that were written:
+/// exactly the op the whole walk would have made, which is none.
+pub struct Curator {
+    priv grace: u64
+    /// The held definitions from the game's data the world stopped needing, in order, with the tick it did.
+    priv unneeded: Vec<(Named, u64)>
+    /// What each column that names definitions named when last read ([[Game.naming]]), and its stamp then.
+    priv columns: Vec<ColumnNames>
+    /// Everything those columns name together, each once, in order: what the last walk began from.
+    priv roots: Vec<Named>
+    /// The tables' root the last walk saw.
+    priv tables: Option<ContentHash>
+    /// Whether the world was walked at all yet.
+    priv walked: bool
+    /// Whether the last walk had arrivals or definitions to put in, or a definition was taken away since:
+    /// what it worked out may not hold once the world moves on, so the next call that finds any of those
+    /// columns written walks again.
+    priv unsettled: bool
+    /// What a column's names are read into, kept for the next (none yet, or one).
+    priv listing: Vec<Needs>
+}
+
+priv struct ColumnNames { stamp: u64, ids: Vec<Named> }
+
+/// A curator that takes a definition away once it has gone unneeded for `grace` ticks.
+pub fn Curator.new(grace: u64) -> Curator {
+    Curator { grace, unneeded: [], columns: [], roots: [], tables: .None, walked: false, unsettled: false, listing: [] }
+}
+
+/// Read again what the columns written since the last call name. Whether any was written, and whether what
+/// they name together changed.
+priv fn Curator.read<S: Columns + std.Storable, C: std.Storable>(
+    mut c: Curator, game: Game<S, C>, w: World<S>
+) -> (bool, bool) {
+    if c.columns.len() != game.rules.naming.len() {
+        c.columns.clear()
+        for n in game.rules.naming { c.columns.push(ColumnNames { stamp: 0, ids: [] }) }
+        c.walked = false
+    }
+    let (written, renamed) = (false, !c.walked)
+    for k in 0..c.columns.len() {
+        let stamp = w.stamp(game.rules.naming[k].column)
+        if c.walked && stamp == c.columns[k].stamp { continue }
+        written = true
+        c.columns[k].stamp = stamp
+        if c.listing.len() == 0 {
+            let needs = Needs.new<S>()
+            needs.listing = true
+            c.listing.push(needs)
+        }
+        c.listing[0].frontier.clear()
+        let names = game.rules.naming[k].names
+        names(w, mut c.listing[0])
+        if !same_names(c.listing[0].frontier, c.columns[k].ids) {
+            std.mem.swap(mut c.listing[0].frontier, mut c.columns[k].ids)
+            renamed = true
+        }
+    }
+    if !renamed { return (written, false) }
+    // Columns name the same definitions over and over, and in another order as entities come and go: only
+    // the set of them says what the world needs.
+    let roots: Vec<Named> = []
+    let last = [Named { table: 0, id: NO_DEF }; 256]
+    for column in c.columns {
+        for name in column.ids {
+            // Most repeats end here, so that little is left to sort.
+            let slot = (name.id.raw ^ name.table) & 255
+            if last[slot].id.raw == name.id.raw && last[slot].table == name.table { continue }
+            last[slot] = name
+            roots.push(name)
+        }
+    }
+    roots.sort_unstable()
+    roots.dedup()
+    let changed = !same_names(roots, c.roots)
+    if changed { c.roots = roots }
+    (written, changed)
+}
+
+priv fn same_names(a: Vec<Named>, b: Vec<Named>) -> bool {
+    if a.len() != b.len() { return false }
+    let same = true
+    for i in 0..a.len() { same = same && a[i].id.raw == b[i].id.raw && a[i].table == b[i].table }
+    same
+}
+
+/// The op that brings a world's definitions to what it needs before its next tick, with `arrivals` (the
+/// records of the identities joining in it) joining it: every definition it needs and does not hold put in,
+/// and those it held from the game's data and has not needed for the grace taken away. None if nothing
+/// changes. A world that names the same definitions and holds the same tables as when it was last walked is
+/// not walked again.
+pub fn Curator.op<S: Columns + std.Storable, C: std.Storable>(
+    mut c: Curator, game: Game<S, C>, w: World<S>, arrivals: [Record]
+) -> Option<Op> {
+    if Columns.tables<S>() == 0 { return .None }
+    let (written, renamed) = c.read(game, w)
+    let tables = w.tables_root()
+    let put: Vec<Named> = []
+    if !c.walked || renamed || arrivals.len() > 0 || tables != c.tables || (c.unsettled && written) {
+        c.walked = true
+        c.tables = tables
+        put = c.walk(game, w, arrivals)
+        c.unsettled = arrivals.len() > 0 || put.len() > 0
+    }
+    if c.unneeded.len() == 0 && put.len() == 0 { return .None }
+    let gone: Vec<Named> = []
+    let still: Vec<(Named, u64)> = []
+    for u in c.unneeded { if w.tick >= u.1.saturating_add(c.grace) { gone.push(u.0) } else { still.push(u) } }
+    if gone.len() > 0 {
+        c.unneeded = still
+        c.unsettled = true
+    }
+    if put.len() == 0 && gone.len() == 0 { return .None }
+
+    let args: str = "{\"put\":["
+    for k in 0..put.len() {
+        let draft = world_def_draft(game.rules.atlas, put[k])
+        let table = Columns.table<S>(put[k].table.to_u64()).name
+        args.push("${if k > 0 { "," } else { "" }}{\"key\":${std.json.encode(draft.key)},")
+        args.push("\"row\":\"${hex_bytes(draft.row)}\",")
+        args.push("\"source\":${std.json.encode(draft.source)},\"table\":${std.json.encode(table)}}")
+    }
+    args.push("],\"remove\":[")
+    for k in 0..gone.len() {
+        let table = gone[k].table.to_u64()
+        let catalog = Columns.catalog(w.state, table)
+        let .Some(at) = catalog.position(gone[k].id) else { continue }
+        args.push("${if k > 0 { "," } else { "" }}{\"key\":${std.json.encode(catalog.entries[at].key)},")
+        args.push("\"table\":${std.json.encode(Columns.table<S>(table).name)}}")
+    }
+    args.push("]}")
+    .Some(Op { tool: DEFINITIONS_OP.clone(), actor: .None, args })
+}
+
+/// Follow the closure, and note which held definitions of the game's data are outside it, since when. What
+/// is to be put in.
+priv fn Curator.walk<S: Columns + std.Storable, C: std.Storable>(
+    mut c: Curator, game: Game<S, C>, w: World<S>, arrivals: [Record]
+) -> Vec<Named> {
+    let needed = game.closure_of(w) { mut needs =>
+        for name in c.roots { needs.want(name.table.to_u64(), name.id) }
+        for k in 0..game.rules.arrivals.len() {
+            let names = game.rules.arrivals[k].names
+            for record in arrivals { names(record, mut needs) }
+        }
+    }
+    let was = std.mem.replace(mut c.unneeded, [])
+    for table in 0..Columns.tables<S>() {
+        if Columns.table<S>(table).form != .Keyed { continue }
+        let catalog = Columns.catalog(w.state, table)
+        for d in catalog.entries {
+            if d.provenance == .World || has_id(needed.wanted[table], d.id) { continue }
+            let name = Named { table: table.to_u32(), id: d.id }
+            let since = w.tick
+            for u in was { if u.0 == name { since = u.1 } }
+            c.unneeded.push((name, since))
+        }
+    }
+    needed.incoming
+}
+
+@derive(std.Json)
+priv struct DefinitionsOp { put: Vec<PutEntry> = [], remove: Vec<RemoveEntry> = [] }
+
+@derive(std.Json)
+priv struct PutEntry { key: str, row: str, source: str, table: str }
+
+@derive(std.Json)
+priv struct RemoveEntry { key: str, table: str }
+
+/// Do what a [[Curator]]'s op says: put its definitions in and take its others away, as
+/// `{"put":n,"removed":n}`. Refused, changing nothing, if it is malformed or names a table that is not
+/// keyed.
+pub fn World.apply_definitions<S: Columns + std.Storable>(mut w: World<S>, args: str) -> str fails { BadDefs } {
+    let read: Result<DefinitionsOp, std.json.Bad> = try std.json.decode<DefinitionsOp>(args)
+    let op = match read { .Ok(op) => op, .Err(why) => fail BadDefs { why: "`$DEFINITIONS_OP`: ${why.format()}" } }
+    let count = Columns.tables<S>()
+    let put: Vec<Vec<RawDraft>> = []
+    let gone: Vec<Vec<DefId>> = []
+    for _ in 0..count {
+        put.push([])
+        gone.push([])
+    }
+    for d in op.put {
+        let .Some(row) = parse_hex_bytes(d.row) else { fail BadDefs { why: "`$DEFINITIONS_OP`: a row is not hex" } }
+        put[keyed_named<S>(d.table)?].push(RawDraft { key: d.key.clone(), row, source: d.source.clone() })
+    }
+    for d in op.remove { gone[keyed_named<S>(d.table)?].push(DefId.of(d.key)) }
+    let before = w.tables_root()
+    for i in 0..count {
+        if put[i].len() == 0 { continue }
+        let done: Result<Vec<DefId>, BadDefs> = try w.put_raw(i, put[i])
+        if done is .Err(why) {
+            let _ = world_point_tables(mut w, before)
+            fail BadDefs { why: why.why.clone() }
+        }
+    }
+    for i in 0..count { if gone[i].len() > 0 { w.remove_raw(i, gone[i]) } }
+    "{\"put\":${op.put.len()},\"removed\":${op.remove.len()}}"
+}
+
+/// The number of the keyed table called `name`.
+priv fn keyed_named<S: Columns>(name: str) -> u64 fails { BadDefs } {
+    let .Some(i) = table_named<S>(name) else { fail BadDefs { why: "`$DEFINITIONS_OP`: no table `$name`" } }
+    if Columns.table<S>(i).form != .Keyed { fail BadDefs { why: "`$DEFINITIONS_OP`: `$name` is not keyed" } }
+    i
+}
+
+/// With everything registered: find what names definitions, and hold the atlas to what a game's worlds need
+/// of it. Every setting is there, for each world to start from.
+priv fn rules_close_atlas<S: Columns + std.Storable, C: std.Storable>(
+    mut r: Rules<S, C>, layout: Layout
+) fails { Unordered } {
+    for n in mut r.naming {
+        let .Some(column) = column_named<S>(layout, n.component) else {
+            fail Unordered.Unknown { by: "needs", name: n.component.clone() }
+        }
+        n.column = column
+    }
+    let tables = tables_of<S>()
+    for i in 0..tables.len() {
+        if tables[i].form == .Setting && Columns.table_node(r.atlas.state, i).is_none() {
+            fail Unordered.Unknown { by: "atlas", name: tables[i].name.clone() }
+        }
+    }
+    r.atlas.layout = layout
+    let roots = r.atlas.roots()
+    for i in 0..tables.len() { roots.push(Columns.table_node(r.atlas.state, i)) }
+    let _ = r.atlas.nodes.prune(roots)
+}

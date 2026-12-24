@@ -1,0 +1,699 @@
+/// Indirect light baked on the CPU, for a caller to hand the renderer: a ray tracer over boxes and a heightfield that
+/// gives surfaces their ambient occlusion and the sky they see ([[Tracer.light_at]], [[Tracer.box_light]]), and traces
+/// irradiance probes ([[Probing]]) whose rays end on the sky or on surfels, lighting-free ([[ProbeSet]]: the renderer
+/// relights them as the sun and sky change). The same scene bakes the same, bit for bit, on every thread, so a caller
+/// may bake off its own thread and hand the result over.
+///
+/// What light meets is the caller's ([[Surroundings]]): solids, each a box ([[Solid]]) bucketed in columns over the
+/// ground and met on its box or, for an `exact` one, on the shape the caller traces inside it; the ground under them, a
+/// heightfield marched in steps that grow with distance, skipping whole tiles while the ray is over their highest
+/// sample, and water over it; and what is translucent or roofed:
+///
+/// - **Panes** ([[Pane]]): patches of a solid that are clear glass: a ray that meets the solid inside one goes on
+///   through it as through an opening, so the sky and the sun reach a room through its windows.
+/// - **Rooms** ([[Room]]): spaces whose surfaces show a share of the sky besides the light that reaches them (what an
+///   eye adapted to a room's dark sees), on what they see and along each probe's ray that meets them (`Surfel.fill`).
+///
+/// A surface sample casts [[SURFACE_RAYS]] rays into its hemisphere, cosine-weighted: those meeting something within
+/// [[AO_REACH]] occlude it (the nearer the darker), those meeting nothing within [[SKY_REACH]] see the sky. Work is
+/// counted in rays (`Tracer.rays`), so a caller can slice it.
+namespace ig.render
+
+/// Side of the columns the tracer buckets solids in, metres.
+priv const BAKE_COLUMN: f32 = 2.0
+/// How far rays look for what occludes a surface, metres: nearer is darker.
+pub const AO_REACH: f32 = 2.0
+/// How far a surface's rays look for what hides the sky from it, metres.
+pub const SKY_REACH: f32 = 24.0
+/// How far a probe's rays look for a surface, and a surfel's for what hides the sun, metres.
+pub const BAKE_REACH: f32 = 48.0
+pub const SUN_REACH: f32 = 64.0
+/// Rays each surface sample casts.
+pub const SURFACE_RAYS: u64 = 12
+/// Side of a surfel, metres.
+pub const SURFEL_SIDE: f32 = 2.0
+/// Samples of the ground along each side of the tiles whose highest points let rays over it skip ahead.
+priv const BAKE_TILE: u64 = 8
+/// Off a surface, before a ray starts, metres.
+priv const BAKE_LIFT: f32 = 0.03
+/// How far round a room's box a surface still counts as inside it, and how far off a surface the point is that must be
+/// inside it too, metres.
+priv const ROOM_MARGIN: f32 = 0.05
+priv const ROOM_OFF: f32 = 0.25
+/// How far inside a pane's box a ray must meet its solid to go through it, metres (its frame is solid).
+priv const PANE_MARGIN: f32 = 0.02
+/// Below this a direction does not move along an axis.
+priv const BAKE_STILL: f32 = 1e-9
+
+/// What light is traced against besides the tracer's boxes: the exact shapes inside the solids that have one, and the
+/// ground.
+pub trait Surroundings {
+    /// Where the ray from `o` along unit `d` first meets the shape of exact solid `solid` (one whose box it meets),
+    /// and the shape's outward normal there; none if it misses it.
+    fn meet(s: Self, solid: u32, o: ig.math.Vec3, d: ig.math.Vec3) -> Option<(f32, ig.math.Vec3)>;
+    /// The ground's height at `(x, z)`.
+    fn height(s: Self, x: f32, z: f32) -> f32;
+    /// The water's level over the ground at `(x, z)`, where there is water.
+    fn water(s: Self, x: f32, z: f32) -> Option<f32>;
+    /// The ground's albedo at `(x, z)` (linear RGB).
+    fn albedo(s: Self, x: f32, z: f32) -> ig.math.Vec3;
+}
+
+/// A solid light meets: its box, its albedo (linear RGB), whether it is met on the exact shape the caller traces
+/// inside its box rather than on the box, and whether it is gone (not met at all).
+@derive(Copy, Eq, Show)
+pub struct Solid {
+    min: ig.math.Vec3
+    max: ig.math.Vec3
+    albedo: ig.math.Vec3
+    exact: bool = false
+    gone: bool = false
+}
+
+/// A clear patch of solid `solid` (a glazed window in a wall): the box it fills and the way its outside faces (unit).
+@derive(Copy, Eq, Show)
+pub struct Pane { solid: u32, min: ig.math.Vec3, max: ig.math.Vec3, out: ig.math.Vec3 }
+
+/// A space whose surfaces show a share of the sky: its box, and how high its own floor's box reaches (above that, up
+/// under a roof, a surface counts only where a solid is over it).
+@derive(Copy, Eq, Show)
+pub struct Room { min: ig.math.Vec3, max: ig.math.Vec3, ceiling: f32 }
+
+/// The ground's samples the tracer skips over: its grid's corner (x, z), its cell's side (metres), its samples across
+/// and along.
+@derive(Copy, Eq, Show)
+pub struct Heights { origin: ig.math.Vec2, cell: f32, nx: u64, nz: u64 }
+
+/// What a ray met.
+@derive(Copy, Eq, Show)
+pub struct BakeHit {
+    t: f32
+    normal: ig.math.Vec3
+    /// The solid, or none: the ground (or water over it).
+    solid: Option<u32> = .None
+    water: bool = false
+}
+
+/// The grid of columns over the ground, and which things stand in each.
+priv struct Columns { cols: u64, rows: u64, starts: Vec<u32>, items: Vec<u32> }
+
+/// The columns `count` things stand in, `of(i)` the first and last column and row of each.
+priv fn Columns.of(cols: u64, rows: u64, count: u64, of: |u64| -> [u64; 4]) -> Columns {
+    let starts: Vec<u32> = Vec.filled(cols * rows + 1, 0)
+    for i in 0..count {
+        let at = of(i)
+        for r in at[1]..at[3] + 1 { for c in at[0]..at[2] + 1 { starts[r * cols + c + 1] += 1 } }
+    }
+    for k in 0..cols * rows { starts[k + 1] += starts[k] }
+    let next = starts.clone()
+    let items: Vec<u32> = Vec.filled(starts[cols * rows].to_u64(), 0)
+    for i in 0..count {
+        let at = of(i)
+        for r in at[1]..at[3] + 1 {
+            for c in at[0]..at[2] + 1 {
+                items[next[r * cols + c].to_u64()] = i.to_u32()
+                next[r * cols + c] += 1
+            }
+        }
+    }
+    Columns { cols, rows, starts, items }
+}
+
+/// The column (or row) of `v` over an origin, on the grid.
+@inline
+priv fn bake_column(v: f32, origin: f32, count: u64) -> u64 {
+    ((v - origin) / BAKE_COLUMN).floor().max(0.0).min((count - 1).to_f32()).to_u64()
+}
+
+/// What light is traced against: the solids in columns over the ground, the ground's tiles, the panes and the rooms.
+pub struct Tracer {
+    priv solids: Vec<Solid>
+    priv origin: ig.math.Vec2
+    priv columns: Columns
+    /// The highest top in each column, and anywhere.
+    priv tops: Vec<f32>
+    priv top: f32
+    /// The ground's grid, its highest point, and in each tile of [[BAKE_TILE]] samples a side.
+    priv heights: Heights
+    priv peak: f32
+    priv tiles: Vec<f32>
+    priv tiles_x: u64
+    priv tiles_z: u64
+    /// The last ray that tested each solid (so one in several columns is tested once a ray).
+    priv stamps: Vec<u32>
+    priv ray: u32 = 0
+    /// The panes, and which each solid has.
+    priv panes: Vec<Pane>
+    priv panes_of: Columns
+    priv rooms: Vec<Room>
+    priv room_columns: Columns
+    /// The share of the open sky a room's surfaces show besides what reaches them.
+    indoor: f32
+    priv lobe: [ig.math.Vec3; 12]
+    /// Rays cast so far.
+    rays: u64 = 0
+}
+
+/// What light meets: `solids`, the clear `panes` in them, the `rooms` (whose surfaces show `indoor` of the open sky
+/// besides what reaches them), and the ground of `heights` (`sample(i, j)`: sample `i` across, `j` along).
+pub fn Tracer.new(
+    move solids: Vec<Solid>, move panes: Vec<Pane>, move rooms: Vec<Room>, heights: Heights
+    sample: |u64, u64| -> f32, indoor: f32,
+) -> Tracer {
+    let lo = ig.math.vec2(std.f32.MAX, std.f32.MAX)
+    let hi = ig.math.vec2(-std.f32.MAX, -std.f32.MAX)
+    let top = -std.f32.MAX
+    for s in solids {
+        lo = ig.math.vec2(lo.x.min(s.min.x), lo.y.min(s.min.z))
+        hi = ig.math.vec2(hi.x.max(s.max.x), hi.y.max(s.max.z))
+        top = top.max(s.max.y)
+    }
+    if solids.is_empty() { lo = ig.math.Vec2.ZERO; hi = ig.math.Vec2.ZERO }
+    let origin = ig.math.vec2(lo.x - BAKE_COLUMN, lo.y - BAKE_COLUMN)
+    let cols = ((hi.x - origin.x) / BAKE_COLUMN).ceil().to_u64() + 2
+    let rows = ((hi.y - origin.y) / BAKE_COLUMN).ceil().to_u64() + 2
+    let columns = Columns.of(cols, rows, solids.len(), |i| {
+        let s = solids[i]
+        [
+            bake_column(s.min.x, origin.x, cols), bake_column(s.min.z, origin.y, rows)
+            bake_column(s.max.x, origin.x, cols), bake_column(s.max.z, origin.y, rows)
+        ]
+    })
+    let tops: Vec<f32> = Vec.filled(cols * rows, -std.f32.MAX)
+    for k in 0..cols * rows {
+        for at in columns.starts[k]..columns.starts[k + 1] {
+            tops[k] = tops[k].max(solids[columns.items[at.to_u64()].to_u64()].max.y)
+        }
+    }
+    let room_columns = Columns.of(cols, rows, rooms.len(), |i| {
+        let room = rooms[i]
+        [
+            bake_column(room.min.x - ROOM_MARGIN, origin.x, cols), bake_column(room.min.z - ROOM_MARGIN, origin.y, rows)
+            bake_column(room.max.x + ROOM_MARGIN, origin.x, cols), bake_column(room.max.z + ROOM_MARGIN, origin.y, rows)
+        ]
+    })
+    let panes_of = Columns.of(solids.len(), 1, panes.len(), |i| {
+        let solid = panes[i].solid.to_u64()
+        [solid, 0, solid, 0]
+    })
+    let tiles_x = (heights.nx + BAKE_TILE - 2) / BAKE_TILE
+    let tiles_z = (heights.nz + BAKE_TILE - 2) / BAKE_TILE
+    let tiles: Vec<f32> = Vec.filled(tiles_x * tiles_z, -std.f32.MAX)
+    let peak = -std.f32.MAX
+    for j in 0..heights.nz {
+        for i in 0..heights.nx {
+            let h = sample(i, j)
+            peak = peak.max(h)
+            // A sample on a tile's edge counts for the tiles either side.
+            for tj in j.saturating_sub(1) / BAKE_TILE..std.num.min(j / BAKE_TILE + 1, tiles_z) {
+                for ti in i.saturating_sub(1) / BAKE_TILE..std.num.min(i / BAKE_TILE + 1, tiles_x) {
+                    tiles[tj * tiles_x + ti] = tiles[tj * tiles_x + ti].max(h)
+                }
+            }
+        }
+    }
+    let stamps: Vec<u32> = Vec.filled(solids.len(), 0)
+    Tracer {
+        solids: move solids, origin, columns, tops, top, heights, peak, tiles, tiles_x, tiles_z, stamps
+        panes: move panes, panes_of, rooms: move rooms, room_columns, indoor, lobe: cosine_rays()
+    }
+}
+
+/// Marks which solids are there to meet: `gone(s)` for those that are not.
+pub fn Tracer.set_gone(mut t: Tracer, gone: |u32| -> bool) {
+    for i in 0..t.solids.len() { t.solids[i].gone = gone(i.to_u32()) }
+}
+
+/// Whether solid `s` is gone (not met).
+pub fn Tracer.gone(t: Tracer, s: u32) -> bool { t.solids[s.to_u64()].gone }
+
+/// The albedo of what `hit` met at `at`.
+pub fn Tracer.albedo<S: Surroundings>(t: Tracer, world: S, hit: BakeHit, at: ig.math.Vec3) -> ig.math.Vec3 {
+    if hit.solid is .Some(s) { return t.solids[s.to_u64()].albedo }
+    if hit.water { ig.math.vec3(0.05, 0.07, 0.08) } else { Surroundings.albedo(world, at.x, at.z) }
+}
+
+/// The first thing the ray from `o` along unit `d` meets within `reach` (with `any`, just whether something does, not
+/// necessarily the first).
+pub fn Tracer.trace<S: Surroundings>(
+    mut t: Tracer, world: S, o: ig.math.Vec3, d: ig.math.Vec3, reach: f32, any: bool,
+) -> Option<BakeHit> {
+    t.rays += 1
+    let solid = t.first_solid(world, o, d, reach, any)
+    if solid is .Some(hit) {
+        if any { return solid }
+        return .Some(t.ground(world, o, d, hit.t) ?? hit)
+    }
+    t.ground(world, o, d, reach)
+}
+
+/// How far along the ray the column after `cell` starts, and how much further each one after it.
+priv fn bake_steps(cell: u64, origin: f32, o: f32, d: f32) -> (f32, f32) {
+    if d.abs() < BAKE_STILL { return (std.f32.INFINITY, std.f32.INFINITY) }
+    let edge = origin + (cell + (if d > 0.0 { 1 } else { 0 })).to_f32() * BAKE_COLUMN
+    ((edge - o) / d, BAKE_COLUMN / d.abs())
+}
+
+/// The part of `span` along the ray that is over a grid `size` wide on one axis; none where it is not over it.
+priv fn bake_span(span: (f32, f32), origin: f32, size: f32, o: f32, d: f32) -> Option<(f32, f32)> {
+    let (t0, t1) = span
+    if d.abs() < BAKE_STILL { return if o < origin || o > origin + size { .None } else { .Some(span) } }
+    let a = (origin - o) / d
+    let b = (origin + size - o) / d
+    .Some((t0.max(a.min(b)), t1.min(a.max(b))))
+}
+
+/// The nearest solid the ray meets within `reach`, column by column along it.
+priv fn Tracer.first_solid<S: Surroundings>(
+    mut t: Tracer, world: S, o: ig.math.Vec3, d: ig.math.Vec3, reach: f32, any: bool,
+) -> Option<BakeHit> {
+    if o.y > t.top && d.y >= 0.0 { return .None }
+    t.ray = t.ray.wrapping_add(1)
+    if t.ray == 0 {
+        std.slice.fill(mut t.stamps, 0)
+        t.ray = 1
+    }
+    let cols = t.columns.cols
+    let rows = t.columns.rows
+    let across = bake_span((0.0, reach), t.origin.x, cols.to_f32() * BAKE_COLUMN, o.x, d.x) ?? return .None
+    let (t0, t1) = bake_span(across, t.origin.y, rows.to_f32() * BAKE_COLUMN, o.z, d.z) ?? return .None
+    if t0 > t1 { return .None }
+    let start = o.add(d.scale(t0))
+    let c = bake_column(start.x, t.origin.x, cols)
+    let r = bake_column(start.z, t.origin.y, rows)
+    let (next_c, along_c) = bake_steps(c, t.origin.x, o.x, d.x)
+    let (next_r, along_r) = bake_steps(r, t.origin.y, o.z, d.z)
+    let best: Option<BakeHit> = .None
+    let nearest = t1
+    let enter = t0
+    while enter <= nearest {
+        let exit = next_c.min(next_r).min(t1)
+        let index = r * cols + c
+        let low = (o.y + d.y * enter).min(o.y + d.y * exit)
+        if low <= t.tops[index] {
+            for at in t.columns.starts[index]..t.columns.starts[index + 1] {
+                let i = t.columns.items[at.to_u64()]
+                if t.stamps[i.to_u64()] == t.ray || t.solids[i.to_u64()].gone { continue }
+                t.stamps[i.to_u64()] = t.ray
+                let limit = if best is .Some(b) { b.t } else { reach }
+                if t.meet_solid(world, i, o, d, limit) is .Some(hit) {
+                    if any { return .Some(hit) }
+                    best = .Some(hit)
+                    nearest = hit.t
+                }
+            }
+        }
+        if exit >= t1 { break }
+        if next_c < next_r {
+            if if d.x > 0.0 { c + 1 == cols } else { c == 0 } { break }
+            c = if d.x > 0.0 { c + 1 } else { c - 1 }
+            next_c += along_c
+        } else {
+            if if d.z > 0.0 { r + 1 == rows } else { r == 0 } { break }
+            r = if d.z > 0.0 { r + 1 } else { r - 1 }
+            next_r += along_r
+        }
+        enter = exit
+    }
+    best
+}
+
+/// Where the ray meets solid `i` nearer than `limit`: not through a pane, as through an opening.
+priv fn Tracer.meet_solid<S: Surroundings>(
+    t: Tracer, world: S, i: u32, o: ig.math.Vec3, d: ig.math.Vec3, limit: f32,
+) -> Option<BakeHit> {
+    let solid = t.solids[i.to_u64()]
+    let (near, _) = ig.math.ray_box(solid.min, solid.max, o, d) ?? return .None
+    if near > limit { return .None }
+    let met = if solid.exact { Surroundings.meet(world, i, o, d) } else { box_entry(o, d, solid.min, solid.max) }
+    let (at, normal) = met ?? return .None
+    if !(at > 0.0 && at < limit) { return .None }
+    let point = o.add(d.scale(at))
+    for k in t.panes_of.starts[i.to_u64()]..t.panes_of.starts[i.to_u64() + 1] {
+        if t.panes[t.panes_of.items[k.to_u64()].to_u64()].clears(point) { return .None }
+    }
+    .Some(BakeHit { t: at, normal, solid: .Some(i) })
+}
+
+/// Whether a ray that meets the pane's solid at `p` goes through it.
+priv fn Pane.clears(pane: Pane, p: ig.math.Vec3) -> bool {
+    clears_along(p.x, pane.min.x, pane.max.x, pane.out.x) && clears_along(p.y, pane.min.y, pane.max.y, pane.out.y)
+        && clears_along(p.z, pane.min.z, pane.max.z, pane.out.z)
+}
+
+@inline
+priv fn clears_along(p: f32, low: f32, high: f32, out: f32) -> bool {
+    let margin = PANE_MARGIN * (1.0 - out.abs()) - 0.01 * out.abs()
+    p > low + margin && p < high - margin
+}
+
+/// Where the ray first goes under the ground (or the water over it) within `reach`, marching in steps that grow with
+/// distance and bisecting the crossing.
+priv fn Tracer.ground<S: Surroundings>(
+    tr: Tracer, world: S, o: ig.math.Vec3, d: ig.math.Vec3, reach: f32,
+) -> Option<BakeHit> {
+    let frame = tr.heights
+    let side = frame.cell * BAKE_TILE.to_f32()
+    let t: f32 = 0.0
+    let prev: f32 = 0.0
+    while t < reach {
+        // Over the highest point of the tile it is in: on to where it leaves the tile or comes down to that height,
+        // whichever is first.
+        let p = o.add(d.scale(t))
+        let ti = ((p.x - frame.origin.x) / side).floor().max(0.0).min((tr.tiles_x - 1).to_f32()).to_u64()
+        let tj = ((p.z - frame.origin.y) / side).floor().max(0.0).min((tr.tiles_z - 1).to_f32()).to_u64()
+        let top = tr.tiles[tj * tr.tiles_x + ti]
+        if p.y > top {
+            let skip = tile_exit(std.f32.INFINITY, frame.origin.x + ti.to_f32() * side, side, o.x, d.x)
+            skip = tile_exit(skip, frame.origin.y + tj.to_f32() * side, side, o.z, d.z)
+            if d.y < -BAKE_STILL { skip = skip.min((top - o.y) / d.y) }
+            if p.y > tr.peak && d.y >= 0.0 || skip >= reach { return .None }
+            prev = t
+            t = skip.max(t + 0.05)
+            continue
+        }
+        t = (t + (0.5 + t * 0.08).min(3.0)).min(reach)
+        let under = o.add(d.scale(t))
+        if under.y < Surroundings.height(world, under.x, under.z) { return .Some(crossing(world, o, d, prev, t)) }
+        prev = t
+    }
+    .None
+}
+
+/// `skip`, or where the ray leaves a tile from `low` along one axis if that is sooner.
+priv fn tile_exit(skip: f32, low: f32, side: f32, o: f32, d: f32) -> f32 {
+    if d > BAKE_STILL { return skip.min((low + side - o) / d) }
+    if d < -BAKE_STILL { skip.min((low - o) / d) } else { skip }
+}
+
+/// What the ray meets where it goes under the ground between `a` and `b` along it.
+priv fn crossing<S: Surroundings>(world: S, o: ig.math.Vec3, d: ig.math.Vec3, above: f32, below: f32) -> BakeHit {
+    let a = above
+    let b = below
+    for _ in 0..5 {
+        let m = 0.5 * (a + b)
+        let q = o.add(d.scale(m))
+        if q.y < Surroundings.height(world, q.x, q.z) { b = m } else { a = m }
+    }
+    let at = o.add(d.scale(b))
+    // Water over the ground there: met at its top, if the ray comes down to it.
+    if Surroundings.water(world, at.x, at.z) is .Some(level) && level > at.y && d.y < 0.0 {
+        let down = (level - o.y) / d.y
+        if down > 0.0 && down <= b { return BakeHit { t: down, normal: ig.math.Vec3.UP, water: true } }
+    }
+    let e: f32 = 0.5
+    let gx = Surroundings.height(world, at.x + e, at.z) - Surroundings.height(world, at.x - e, at.z)
+    let gz = Surroundings.height(world, at.x, at.z + e) - Surroundings.height(world, at.x, at.z - e)
+    BakeHit { t: b, normal: ig.math.vec3(-gx, 2.0 * e, -gz).normalize_or(ig.math.Vec3.UP) }
+}
+
+/// The ambient occlusion (x) and the sky seen (y) at `p` on a surface facing unit `n`, each 0..1. The sky counts what
+/// is seen of it through panes; a room's surface also shows the tracer's `indoor` share of the sky on what it does not
+/// see of it.
+pub fn Tracer.light_at<S: Surroundings>(mut tr: Tracer, world: S, p: ig.math.Vec3, n: ig.math.Vec3) -> ig.math.Vec2 {
+    let (t, b) = bake_basis(n)
+    let o = p.add(n.scale(BAKE_LIFT))
+    let occluded: f32 = 0.0
+    let sky: f32 = 0.0
+    for k in 0..SURFACE_RAYS {
+        let local = tr.lobe[k]
+        let d = t.scale(local.x).add(n.scale(local.y)).add(b.scale(local.z)).normalize_or(ig.math.Vec3.UP)
+        if tr.trace(world, o, d, SKY_REACH, false) is .Some(hit) {
+            if hit.t < AO_REACH {
+                let near = 1.0 - hit.t / AO_REACH
+                occluded += near * near
+            }
+        } else {
+            sky += 1.0
+        }
+    }
+    let rays = SURFACE_RAYS.to_f32()
+    let seen = (sky / rays).min(1.0)
+    let indoor = if tr.room_at(world, p, n) != .None { tr.indoor } else { 0.0 }
+    ig.math.vec2(1.0 - occluded / rays, seen + (1.0 - seen) * indoor)
+}
+
+priv fn Room.holds(room: Room, p: ig.math.Vec3) -> bool {
+    p.x > room.min.x - ROOM_MARGIN && p.x < room.max.x + ROOM_MARGIN && p.y > room.min.y - ROOM_MARGIN
+        && p.y < room.max.y + ROOM_MARGIN && p.z > room.min.z - ROOM_MARGIN && p.z < room.max.z + ROOM_MARGIN
+}
+
+/// The room a surface at `p` facing unit `n` is a surface of: whose space holds it and the point a little off it the
+/// way it faces, which, over the room's own floor's box (up under a roof), is under a solid.
+pub fn Tracer.room_at<S: Surroundings>(
+    mut t: Tracer, world: S, p: ig.math.Vec3, n: ig.math.Vec3,
+) -> Option<u32> {
+    let cols = t.columns.cols
+    let at = bake_column(p.z, t.origin.y, t.columns.rows) * cols + bake_column(p.x, t.origin.x, cols)
+    let off = p.add(n.scale(ROOM_OFF))
+    for k in t.room_columns.starts[at]..t.room_columns.starts[at + 1] {
+        let i = t.room_columns.items[k.to_u64()]
+        let room = t.rooms[i.to_u64()]
+        if !room.holds(p) || !room.holds(off) { continue }
+        if off.y.max(p.y) <= room.ceiling + ROOM_MARGIN { return .Some(i) }
+        let reach = room.max.y - off.y + 1.0
+        return if t.trace(world, off, ig.math.Vec3.UP, reach, true) == .None { .None } else { .Some(i) }
+    }
+    .None
+}
+
+/// The faces of a box lit, each its occlusion and its sky: faces -x, +x, -y, +y, -z, +z, each the mean of a sample or
+/// two over it (along its longer side, where it is long); a small box (under 0.15 m every way from its middle) lit as a
+/// whole, facing up.
+pub fn Tracer.box_light<S: Surroundings>(
+    mut t: Tracer, world: S, min: ig.math.Vec3, max: ig.math.Vec3,
+) -> [ig.math.Vec2; 6] {
+    let c = [(min.x + max.x) * 0.5, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5]
+    let h = [(max.x - min.x) * 0.5, (max.y - min.y) * 0.5, (max.z - min.z) * 0.5]
+    if h[0].max(h[1]).max(h[2]) < 0.15 {
+        return [t.light_at(world, ig.math.vec3(c[0], c[1] + h[1], c[2]), ig.math.Vec3.UP); 6]
+    }
+    let out: [ig.math.Vec2; 6] = [ig.math.Vec2.ZERO; 6]
+    for f in 0..6 {
+        let axis = f / 2
+        let sign: f32 = if f % 2 == 1 { 1.0 } else { -1.0 }
+        let n: [f32; 3] = [0.0; 3]
+        n[axis] = sign
+        let facing = ig.math.vec3(n[0], n[1], n[2])
+        let at = c
+        at[axis] += sign * h[axis]
+        // Across the face: its two other axes, the longer first.
+        let u: u64 = if axis == 0 { 1 } else { 0 }
+        let v: u64 = if axis == 2 { 1 } else { 2 }
+        let long = if h[u] >= h[v] { u } else { v }
+        if h[long] > 0.5 {
+            let one = at
+            one[long] += -0.5 * h[long]
+            let two = at
+            two[long] += 0.5 * h[long]
+            let a = t.light_at(world, ig.math.vec3(one[0], one[1], one[2]), facing)
+            let b = t.light_at(world, ig.math.vec3(two[0], two[1], two[2]), facing)
+            out[f] = ig.math.vec2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+        } else {
+            out[f] = t.light_at(world, ig.math.vec3(at[0], at[1], at[2]), facing)
+        }
+    }
+    out
+}
+
+/// Where a ray from `o` along `d` enters the box (none if it starts inside or misses), and the normal of the face it
+/// enters by: of the axis whose slab it enters last.
+priv fn box_entry(
+    o: ig.math.Vec3, d: ig.math.Vec3, min: ig.math.Vec3, max: ig.math.Vec3,
+) -> Option<(f32, ig.math.Vec3)> {
+    let (enter, _) = ig.math.ray_box(min, max, o, d) ?? return .None
+    if enter <= 0.0 { return .None }
+    let x = slab_entry(o.x, d.x, min.x, max.x)
+    let y = slab_entry(o.y, d.y, min.y, max.y)
+    let z = slab_entry(o.z, d.z, min.z, max.z)
+    let n = ig.math.Vec3.ZERO
+    if z > x && z > y { n.z = against(d.z) } else if y > x { n.y = against(d.y) } else { n.x = against(d.x) }
+    .Some((enter, n))
+}
+
+@inline
+priv fn slab_entry(o: f32, d: f32, low: f32, high: f32) -> f32 {
+    if d == 0.0 { -std.f32.MAX } else { ((if d > 0.0 { low } else { high }) - o) / d }
+}
+
+@inline
+priv fn against(d: f32) -> f32 { if d < 0.0 { 1.0 } else { -1.0 } }
+
+/// Two directions across unit `n`.
+priv fn bake_basis(n: ig.math.Vec3) -> (ig.math.Vec3, ig.math.Vec3) {
+    let t = n.perpendicular().neg()
+    (t, n.cross(t))
+}
+
+/// [[SURFACE_RAYS]] directions over the hemisphere round +y, spread as the cosine is (more towards the normal), in its
+/// frame: (across, along the normal, across).
+priv fn cosine_rays() -> [ig.math.Vec3; 12] {
+    let golden = std.f32.PI * (3.0 - (5.0f32).sqrt())
+    let out: [ig.math.Vec3; 12] = [ig.math.Vec3.ZERO; 12]
+    for i in 0..SURFACE_RAYS {
+        let r = ((i.to_f32() + 0.5) / SURFACE_RAYS.to_f32()).sqrt()
+        let (sin, cos) = ig.math.sin_cos(golden * i.to_f32())
+        out[i] = ig.math.vec3(r * cos, (1.0 - r * r).max(0.0).sqrt(), r * sin)
+    }
+    out
+}
+
+/// A lamp as it lights probes' surfels: where it is, its light (colour × intensity: irradiance at a metre), how far it
+/// reaches, and whether it is lit at every hour rather than of an evening (`Surfel.always`, `Surfel.lamp`).
+@derive(Copy, Eq, Show)
+pub struct BakeLamp { at: ig.math.Vec3, light: ig.math.Vec3, radius: f32, always: bool = false }
+
+/// Irradiance from a light at squared distance `d2` that reaches `radius` (common.wgsl `point_falloff`).
+priv fn bake_falloff(d2: f32, radius: f32) -> f32 {
+    let f = d2 / (radius * radius).max(1e-4)
+    let window = (1.0 - f * f).clamp(0.0, 1.0)
+    window * window / (d2 + 0.25)
+}
+
+/// The patch of a surface a surfel stands for: its cell, the side it faces, the solid (or the ground).
+@derive(Copy, Eq, Hash)
+priv struct SurfelKey { cell: [i32; 3], side: u32, solid: u32 }
+
+/// Probes being traced, a step at a time.
+pub struct Probing {
+    /// The cells to probe, and those to fill from a neighbour, in order.
+    priv cells: Vec<[i32; 3]>
+    priv unlit: Vec<[i32; 3]>
+    priv next: u64 = 0
+    priv lamps: Vec<BakeLamp>
+    priv set: ProbeSet = ProbeSet {}
+    priv surfels: std.Map<SurfelKey, u16>
+    /// Where each surfel is lit: where a ray first met it.
+    priv at: Vec<ig.math.Vec3> = []
+    priv directions: [ig.math.Vec3; 32]
+    priv bins: [ig.math.Vec3; 32]
+}
+
+/// Probes at `cells` (each traced), and `fills` (each given a neighbour's light: inside a solid, under the ground),
+/// their surfels lit by `lamps`.
+pub fn Probing.new(move cells: Vec<[i32; 3]>, move fills: Vec<[i32; 3]>, move lamps: Vec<BakeLamp>) -> Probing {
+    Probing {
+        cells: move cells, unlit: move fills, lamps: move lamps, surfels: std.Map.new()
+        directions: probe_directions(), bins: probe_sun_bins()
+    }
+}
+
+/// Traces probes until `tracer` has cast `until` rays; whether all are done.
+pub fn Probing.step<S: Surroundings>(mut p: Probing, mut tracer: Tracer, world: S, until: u64) -> bool {
+    while p.next < p.cells.len() {
+        if tracer.rays >= until { return false }
+        let cell = p.cells[p.next]
+        p.next += 1
+        let o = ProbeSet.centre(cell)
+        let rays: [u16; 32] = [PROBE_SKY; 32]
+        for i in 0..PROBE_RAYS {
+            let d = p.directions[i]
+            if tracer.trace(world, o, d, BAKE_REACH, false) is .Some(hit) {
+                rays[i] = p.surfel(mut tracer, world, o.add(d.scale(hit.t)), hit)
+            }
+        }
+        p.set.probes.push(Probe { cell, rays })
+    }
+    true
+}
+
+/// The surfel where a ray met `hit` at `at` (made the first time one meets its patch).
+priv fn Probing.surfel<S: Surroundings>(
+    mut p: Probing, mut tracer: Tracer, world: S, at: ig.math.Vec3, hit: BakeHit,
+) -> u16 {
+    let n = hit.normal
+    let x = n.x.abs()
+    let y = n.y.abs()
+    let z = n.z.abs()
+    let (axis, along): (u32, f32) = if x >= y && x >= z { (0, n.x) } else if y >= z { (1, n.y) } else { (2, n.z) }
+    let key = SurfelKey {
+        cell: [surfel_cell(at.x), surfel_cell(at.y), surfel_cell(at.z)]
+        side: axis * 2 + (if along > 0.0 { 1 } else { 0 }), solid: hit.solid ?? std.u32.MAX
+    }
+    if p.surfels.get_cloned(key) is .Some(held) { return held }
+    let made = p.light_surfel(mut tracer, world, at.add(n.scale(BAKE_LIFT)), n, tracer.albedo(world, hit, at))
+    if made != PROBE_SKY { p.surfels.insert(key, made) }
+    made
+}
+
+@inline
+priv fn surfel_cell(v: f32) -> i32 { (v / SURFEL_SIDE).floor().to_i32_sat() }
+
+/// A new surfel at `o` (just off its surface) facing `n`, of `albedo`, lit by what of the sun, the sky and the lamps
+/// reaches it there, and showing the tracer's `indoor` share of the sky as a room's surface (none past the most a set
+/// holds).
+priv fn Probing.light_surfel<S: Surroundings>(
+    mut p: Probing, mut tracer: Tracer, world: S, o: ig.math.Vec3, n: ig.math.Vec3, albedo: ig.math.Vec3,
+) -> u16 {
+    if p.set.surfels.len() >= PROBE_SKY.to_u64() { return PROBE_SKY }
+    let sun: u32 = 0
+    let open: f32 = 0.0
+    // Each bin stands for an equal share (2 pi / bins) of the sky; the cosine-weighted hemisphere is pi.
+    let share = 2.0 / PROBE_SUN_BINS.to_f32()
+    for k in 0..PROBE_SUN_BINS {
+        let facing = n.dot(p.bins[k])
+        if facing <= 0.0 { continue }
+        if tracer.trace(world, o, p.bins[k], SUN_REACH, true) == .None {
+            sun |= 1u32 << k.to_u32()
+            open += facing * share
+        }
+    }
+    let lamp = ig.math.Vec3.ZERO
+    let always = ig.math.Vec3.ZERO
+    for l in p.lamps {
+        let to = l.at.sub(o)
+        let d2 = to.dot(to)
+        if d2 >= l.radius * l.radius { continue }
+        let d = d2.sqrt()
+        let dir = to.scale(1.0 / d.max(1e-4))
+        let facing = n.dot(dir)
+        if facing <= 0.0 || tracer.trace(world, o, dir, (d - 0.4).max(0.0), true) != .None { continue }
+        let e = bake_falloff(d2, l.radius) * facing / std.f32.PI
+        if l.always { always = always.add(l.light.scale(e)) } else { lamp = lamp.add(l.light.scale(e)) }
+    }
+    let fill = if tracer.room_at(world, o, n) != .None { tracer.indoor } else { 0.0 }
+    p.set.surfels.push(Surfel { albedo, normal: n, open: open.min(1.0), sun, lamp, always, probe: PROBE_ALONE, fill })
+    p.at.push(o)
+    (p.set.surfels.len() - 1).to_u16()
+}
+
+/// A cell, as a key.
+@derive(Copy, Eq, Hash)
+priv struct CellKey { x: i32, y: i32, z: i32 }
+
+priv fn cell_key(cell: [i32; 3]) -> CellKey { CellKey { x: cell[0], y: cell[1], z: cell[2] } }
+
+/// Where a cell to fill looks for a probe: above first, then beside, then below.
+priv const FILL_ORDER: [[i32; 3]; 10] = [
+    [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1], [0, -1, 0]
+]
+
+/// The probes traced, with each cell to fill given the first of its neighbours that is a probe, and each surfel the
+/// probe in front of it (in the cell half a lattice step off it, else a step), whose light it throws on.
+pub fn Probing.finish(move p: Probing) -> ProbeSet {
+    let index: std.Map<CellKey, u32> = std.Map.new()
+    for i in 0..p.set.probes.len() { index.insert(cell_key(p.set.probes[i].cell), i.to_u32()) }
+    for cell in p.unlit {
+        for o in FILL_ORDER {
+            if index.get_cloned(cell_key([cell[0] + o[0], cell[1] + o[1], cell[2] + o[2]])) is .Some(probe) {
+                p.set.fills.push(ProbeFill { cell, probe })
+                break
+            }
+        }
+    }
+    for fill in p.set.fills { index.insert(cell_key(fill.cell), fill.probe) }
+    for i in 0..p.set.surfels.len() {
+        let normal = p.set.surfels[i].normal
+        for k in [0.5f32, 1.0] {
+            let cell = ProbeSet.cell_of(p.at[i].add(normal.scale(PROBE_SPACING * k)))
+            if index.get_cloned(cell_key(cell)) is .Some(probe) {
+                p.set.surfels[i].probe = probe
+                break
+            }
+        }
+    }
+    p.set
+}
+
+/// Probes it will hold.
+pub fn Probing.planned(p: Probing) -> u64 { p.cells.len() }

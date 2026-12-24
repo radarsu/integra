@@ -1,0 +1,398 @@
+namespace ig.web
+
+@derive(Copy, Eq, Show, ig.kernel.Wire)
+priv struct NetStep { x: i16 }
+
+priv fn tools(words: str) -> Vec<u8> { ig.protocol.encode(ig.protocol.ServerMsg.Tools { catalog: words.clone() }) }
+priv fn pong(client_time: f64, held_ms: f32) -> Vec<u8> {
+    ig.protocol.encode(ig.protocol.ServerMsg.Pong { client_time, held_ms })
+}
+
+test "a closed connection keeps what it queued and ignores late readers" {
+    let (r, nodes) = (Received.new(), ig.kernel.Nodes.new())
+    r.opened()
+    let bytes = tools("queued before closing")
+    assert r.arrived(1.0, bytes, mut nodes) is .None
+    r.closed("first reason")
+    let received = r.received()
+    r.opened()
+    let _ = r.arrived(2.0, bytes, mut nodes)
+    let _ = r.arrived(3.0, pong(0.0, 0.0), mut nodes)
+    r.closed("late reason")
+    assert r.status() == .Closed("first reason")
+    assert r.received() == received && r.rtt_ms() is .None
+    // Messages accepted before closing still reach the screen.
+    let queued = r.drain()
+    assert queued.len() == 1 && queued[0].0 is .Tools { catalog } && catalog == "queued before closing"
+    assert queued[0].1 == ig.protocol.Arrival { at: 1.0, wire: bytes.len() }
+}
+
+test "a ping is timed as its answer arrives, and too much waiting closes the connection" {
+    let (r, nodes) = (Received.new(), ig.kernel.Nodes.new())
+    r.opened()
+    let _ = r.arrived(130.0, pong(100.0, 2.5), mut nodes)
+    assert (r.rtt_ms(), r.pong_held_ms()) == (.Some(30.0), .Some(2.5))
+    assert r.drain().is_empty()
+    for _ in 0..9 { let _ = r.arrived(1.0, tools("t"), mut nodes) }
+    assert r.status() == .Closed("too many pending server messages")
+    assert r.drain().len() == 8
+}
+
+test "a resync is the same bytes whatever the game commands, and asked for once" {
+    let bytes = ig.protocol.encode(ig.protocol.ClientMsg<u8>.Resync)
+    assert bytes == ig.protocol.encode(ig.protocol.ClientMsg<NetStep>.Resync)
+    assert bytes == ig.protocol.encode(ig.protocol.ClientMsg<(u8, str)>.Resync)
+    let (r, nodes) = (Received.new(), ig.kernel.Nodes.new())
+    r.opened()
+    assert r.arrived(1.0, [255u8], mut nodes) == .Some(bytes)
+    assert r.arrived(1.0, [255u8], mut nodes) is .None
+    let notes = r.take_notes()
+    assert notes.len() == 1 && r.take_notes().is_empty()
+    assert notes[0].starts_with("integra: bad message: ") && notes[0].ends_with("; requesting a full state")
+}
+
+// On a page ---------------------------------------------------------------------------------------------
+
+/// A connection of the tests' game, and what it is heard with.
+priv struct Linked { links: Links, journal: Journal, nodes: ig.kernel.Nodes, c: Connection<NetStep> }
+
+priv fn hello() -> ig.protocol.ClientMsg<NetStep> { .Ping { client_time: 7.0 } }
+
+priv fn linked() -> Linked needs { Page } fails { CannotOpen } {
+    let (links, journal) = (Links.new(), Journal.new())
+    let c = Connection.open(mut links, mut journal, "ws://here:80/ws", hello())?
+    .{ links, journal, nodes: ig.kernel.Nodes.new(), c }
+}
+
+/// Tells the connection its `step` came to `about` (a message's `bytes` beside it).
+priv fn step_on(mut l: Linked, step: u32, kind: EventKind, about: Thing, words: str = "") needs { Page } {
+    let event = Event { ear: .{ who: .Link, number: (1 << 14) + step, kind }, about, at: 50.0, words: words.clone() }
+    l.c.hear(mut l.links, mut l.journal, mut l.nodes, event, [])
+}
+/// Tells its socket of a message.
+priv fn message_on(mut l: Linked, bytes: [u8]) needs { Page } {
+    let event = Event { ear: .{ who: .Link, number: 1 << 14, kind: .Message }, at: 50.0 }
+    l.c.hear(mut l.links, mut l.journal, mut l.nodes, event, bytes)
+}
+priv fn put_on(mut l: Linked, move message: ig.protocol.ClientMsg<NetStep>) needs { Page } { l.c.send(mut l.journal, message) }
+priv fn step_command(seq: u32) -> ig.protocol.ClientMsg<NetStep> {
+    .Input { epoch: 0, seq, command: .{ command: NetStep { x: seq.to_i16() } } }
+}
+
+test "a socket says hello as it opens, sends while it can, and closes with its reason" {
+    let page = FakePage.new("")
+    provide { Page.Fake(page.share()) } {
+        let l = linked() catch {
+            why => {
+                page.close()
+                fail why
+            },
+        }
+        let socket = l.c.socket
+        assert page.asked()[0] == "new WebSocket(\"ws://here:80/ws\")"
+        assert Page.get(socket, "binaryType") == .Words("arraybuffer")
+        // Not open: nothing is sent, and nothing is lost for it.
+        put_on(mut l, step_command(1))
+        assert page.asked().is_empty()
+        step_on(mut l, 0, .Open, socket)
+        page.give(socket, "readyState", .Number(1.0))
+        page.give(socket, "bufferedAmount", .Number(0.0))
+        assert l.c.received.is_open()
+        assert page.asked() == ["send(${ig.protocol.encode(hello()).len()} bytes)"]
+        message_on(mut l, tools("t"))
+        assert l.c.received.drain().len() == 1
+        put_on(mut l, step_command(1))
+        assert l.c.say(mut l.journal, .Near, "hail")
+        assert page.asked().len() == 2
+        // Backed up: words are refused, inputs still go.
+        page.give(socket, "bufferedAmount", .Number(4096.0))
+        assert l.c.say(mut l.journal, .Near, "hail") && page.asked().len() == 1
+        page.give(socket, "bufferedAmount", .Number(4097.0))
+        assert !l.c.say(mut l.journal, .Near, "hail")
+        put_on(mut l, step_command(2))
+        assert page.asked().len() == 1 && l.c.received.is_open()
+        let ended = page.object([("reason", .Words("")), ("code", .Number(1006.0))])
+        step_on(mut l, 0, .Close, ended)
+        assert l.c.received.status() == .Closed("code 1006")
+    }
+    assert page.kept() == 0
+    page.close()
+}
+
+test "a link that cannot carry a hold's worth of inputs ends" {
+    let page = FakePage.new("")
+    provide { Page.Fake(page.share()) } {
+        let l = linked() catch {
+            why => {
+                page.close()
+                fail why
+            },
+        }
+        let socket = l.c.socket
+        step_on(mut l, 0, .Open, socket)
+        page.give(socket, "readyState", .Number(1.0))
+        // As much as fits, to the byte.
+        let room = MAX_UNSENT - ig.protocol.encode(step_command(1)).len()
+        page.give(socket, "bufferedAmount", .Number(room.to_f64()))
+        put_on(mut l, step_command(1))
+        assert l.c.received.is_open()
+        page.give(socket, "bufferedAmount", .Number(room.to_f64() + 1.0))
+        let _ = page.asked()
+        put_on(mut l, step_command(1))
+        assert l.c.received.status() == .Closed("connection cannot keep up with inputs")
+        assert page.asked() == ["close()"]
+        // What it says as it closes is no longer heard.
+        step_on(mut l, 0, .Close, page.object([("reason", .Words("late"))]))
+        assert l.c.received.status() == .Closed("connection cannot keep up with inputs")
+    }
+    page.close()
+}
+
+test "a page whose browser opens no socket says why" {
+    let page = FakePage.new("")
+    provide { Page.Fake(page.share()) } {
+        page.answer("new WebSocket", .Threw("SyntaxError: no URL"))
+        assert (try linked()) is .Err(_)
+    }
+    page.close()
+}
+
+// WebTransport ------------------------------------------------------------------------------------------
+
+/// A page whose browser has WebTransport: every call of it answers a promise, `asked` saying which.
+priv fn transport_page() -> FakePage {
+    let page = FakePage.new("")
+    page.give(WINDOW, "WebTransport", .Thing(WINDOW))
+    let promise = Js.Thing(page.object([]))
+    for name in ["fetch", "json", "createBidirectionalStream", "read", "write"] { page.answer(name, promise) }
+    page
+}
+
+/// A reader's answer: `value`, or that it is done.
+priv fn read_of(page: FakePage, move value: Js) -> Thing { page.object([("done", .Truth(value is .Nothing)), ("value", value.clone())]) }
+
+/// The session opened step by step, as a browser opens one.
+priv fn open_session(page: FakePage, mut l: Linked) needs { Page } {
+    let session = page.object([
+        ("ready", .Thing(page.object([]))), ("closed", .Thing(page.object([]))), ("datagrams", .Thing(page.object([("writable", .Thing(page.object([])))])))
+    ])
+    page.answer("new WebTransport", .Thing(session))
+    for path in ["writable.getWriter", "getWriter", "readable.getReader", "incomingUnidirectionalStreams.getReader"] {
+        page.answer(path, .Thing(page.object([])))
+    }
+    step_on(mut l, 0, .Done, page.object([("ok", .Truth(true))]))
+    page.answer("hashes", .List([.Words("00ff")]))
+    step_on(mut l, 1, .Done, page.object([("port", .Number(4433.0)), ("path", .Words("/play"))]))
+    step_on(mut l, 2, .Done, WINDOW)
+    step_on(mut l, 4, .Done, page.object([]))
+}
+
+test "a session is opened where the server offers one, and says hello on its stream" {
+    let page = transport_page()
+    provide { Page.Fake(page.share()) } {
+        let l = linked() catch {
+            why => {
+                page.close()
+                fail why
+            },
+        }
+        assert page.asked()[0] == "fetch(\"http://here:80/webtransport\")"
+        open_session(page, mut l)
+        let asked = page.asked()
+        assert asked.any { a => a.starts_with("new WebTransport(\"https://here:4433/play\", {requireUnreliable: true, congestionControl: \"low-latency\"") && a.contains("sha-256") && a.contains("2 bytes") }
+        assert asked.contains("write(${ig.protocol.encode(hello()).len() + 4} bytes)")
+        // The stream, the datagrams and the streams of states are each read.
+        assert asked.filter({ a => a.clone() == "read()" }).len() == 3
+        assert l.c.received.is_open() && l.c.way == .Transport
+        l.c.close()
+        assert page.asked().contains("close()")
+    }
+    assert page.kept() == 0
+    page.close()
+}
+
+test "a session's messages come framed on its stream, whole in datagrams and on streams of their own" {
+    let page = transport_page()
+    provide { Page.Fake(page.share()) } {
+        let l = linked() catch {
+            why => {
+                page.close()
+                fail why
+            },
+        }
+        open_session(page, mut l)
+        let framed: Vec<u8> = []
+        ig.protocol.put_frame(tools("a"), mut framed)
+        ig.protocol.put_frame(tools("b"), mut framed)
+        // Cut anywhere, two messages in a chunk.
+        step_on(mut l, 5, .Done, read_of(page, .Bytes(framed[..5].to_vec())))
+        assert l.c.received.drain().is_empty()
+        step_on(mut l, 5, .Done, read_of(page, .Bytes(framed[5..].to_vec())))
+        assert l.c.received.drain().len() == 2
+        step_on(mut l, 6, .Done, read_of(page, .Bytes(tools("c"))))
+        assert l.c.received.drain().len() == 1
+        // Two streams of states at once, one of them reset: nothing of it is heard.
+        let encoder = ig.protocol.StateEncoder.new(.Sent)
+        let state = encoder.encode(.{ ack: 3, snapshot: [] })
+        page.answer("getReader", .Thing(page.object([])))
+        step_on(mut l, 7, .Done, read_of(page, .Thing(page.object([]))))
+        step_on(mut l, 7, .Done, read_of(page, .Thing(page.object([]))))
+        step_on(mut l, 16, .Done, read_of(page, .Bytes(state[..3].to_vec())))
+        step_on(mut l, 17, .Done, read_of(page, .Bytes([1, 2, 3])))
+        step_on(mut l, 17, .Failed, WINDOW, "WebTransportError: reset")
+        step_on(mut l, 16, .Done, read_of(page, .Bytes(state[3..].to_vec())))
+        assert l.c.received.drain().is_empty()
+        let _ = page.asked()
+        step_on(mut l, 16, .Done, read_of(page, .Nothing))
+        assert l.c.received.drain()[0].0 is .State(s) && s.ack == 3
+        // It is acknowledged, alone in a datagram.
+        let ack = ig.protocol.encode(ig.protocol.ClientMsg<NetStep>.Ack { state: 1 })
+        assert page.asked().contains("write(${ack.len()} bytes)")
+        step_on(mut l, 5, .Done, read_of(page, .Nothing))
+        assert l.c.received.status() == .Closed("the server ended its stream")
+    }
+    assert page.kept() == 0
+    page.close()
+}
+
+test "a session's stream that frames more than a message ends, saying how much" {
+    let page = transport_page()
+    provide { Page.Fake(page.share()) } {
+        let l = linked() catch {
+            why => {
+                page.close()
+                fail why
+            },
+        }
+        open_session(page, mut l)
+        let framed: Vec<u8> = []
+        ig.protocol.put_frame(tools("a"), mut framed)
+        framed.append_copy([255u8, 255, 255, 255])
+        step_on(mut l, 5, .Done, read_of(page, .Bytes(framed)))
+        // What came before it is kept.
+        assert l.c.received.drain().len() == 1
+        let why = "bad message: a framed message of 4294967295 bytes, more than $MAX_FRAMED"
+        assert l.c.received.status() == .Closed(why)
+    }
+    page.close()
+}
+
+test "commands go one datagram at a time, each with those the server has not acknowledged" {
+    let page = transport_page()
+    provide { Page.Fake(page.share()) } {
+        let l = linked() catch {
+            why => {
+                page.close()
+                fail why
+            },
+        }
+        open_session(page, mut l)
+        let _ = page.asked()
+        put_on(mut l, step_command(1))
+        assert page.asked().contains(written_run(1, 1))
+        // The browser has not finished that one: the next waits, and carries both.
+        put_on(mut l, step_command(2))
+        put_on(mut l, step_command(3))
+        assert page.asked().is_empty()
+        l.c.acknowledged(0, 1)
+        step_on(mut l, 8, .Done, WINDOW)
+        assert page.asked().contains(written_run(2, 3))
+        // None new: nothing more goes.
+        step_on(mut l, 8, .Done, WINDOW)
+        assert page.asked().is_empty()
+        // A gap breaks the run, for the server numbers them from the last.
+        put_on(mut l, step_command(9))
+        assert page.asked().contains(written_run(9, 9))
+        for seq in 10u32..40 { put_on(mut l, step_command(seq)) }
+        let _ = page.asked()
+        step_on(mut l, 8, .Done, WINDOW)
+        assert page.asked().contains(written_run(24, 39))
+        // A write that fails means the session is over.
+        step_on(mut l, 8, .Failed, WINDOW)
+        put_on(mut l, step_command(40))
+        assert page.asked().is_empty()
+    }
+    page.close()
+}
+
+/// The line of the datagram that carries commands `from` to `to`.
+priv fn written_run(from: u32, to: u32) -> str {
+    let commands: Vec<ig.kernel.Sent<NetStep>> = [.{ command: NetStep { x: seq.to_i16() } } for seq in from..to + 1]
+    "write(${ig.protocol.inputs_datagram(0, to, commands, .None).len()} bytes)"
+}
+
+test "a session that cannot be opened leaves the page to its socket, for good" {
+    // Refused, offered nowhere, never ready, late.
+    for (step, kind, about) in [(0u32, EventKind.Failed, false), (0, .Done, false), (2, .Failed, true), (3, .Due, true), (4, .Failed, true)] {
+        let page = transport_page()
+        provide { Page.Fake(page.share()) } {
+            let l = linked() catch {
+                why => {
+                    page.close()
+                    fail why
+                },
+            }
+            if about {
+                page.answer("new WebTransport", .Thing(page.object([("ready", .Thing(page.object([])))])))
+                step_on(mut l, 0, .Done, page.object([("ok", .Truth(true))]))
+                step_on(mut l, 1, .Done, page.object([("port", .Number(1.0)), ("path", .Words("/p"))]))
+            }
+            let _ = page.asked()
+            step_on(mut l, step, kind, page.object([("ok", .Truth(false))]), "TypeError: no")
+            assert page.asked().any { a => a.starts_with("new WebSocket") }
+            assert l.c.way == .Socket && l.links.transport_failed
+            l.c.close()
+            // The next one asks for no session.
+            let again = Connection.open(mut l.links, mut l.journal, "ws://here:80/ws", hello()) catch {
+                why => {
+                    page.close()
+                    fail why
+                },
+            }
+            assert !page.asked().any { a => a.starts_with("fetch") }
+            again.close()
+        }
+        assert page.kept() == 0
+        page.close()
+    }
+}
+
+test "a session's address is the page's host with the port offered" {
+    assert origin("wss://play.here/ws") == .Some(("https", "play.here"))
+    assert origin("ws://[::1]:80/ws") == .Some(("http", "[::1]:80"))
+    assert origin("nowhere") is .None
+    assert hostname("[::1]:80") == "[::1]" && hostname("[::1]") == "[::1]"
+    assert hostname("here:80") == "here" && hostname("here") == "here"
+}
+
+test "the server is the page's own host" {
+    let page = FakePage.new("")
+    provide { Page.Fake(page.share()) } {
+        page.give(WINDOW, "location.protocol", .Words("https:"))
+        page.give(WINDOW, "location.host", .Words("here:8080"))
+        assert server_url() == "wss://here:8080/ws"
+    }
+    page.close()
+}
+
+test "a connection hears only what is its own" {
+    let page = FakePage.new("")
+    provide { Page.Fake(page.share()) } {
+        let l = linked() catch {
+            why => {
+                page.close()
+                fail why
+            },
+        }
+        let _ = page.asked()
+        // Another part's, whatever its number; and another connection's, before it and after.
+        for ear in [
+            Ear { who: .Host, kind: .Message }, .{ who: .Speaker, number: (1 << 14) + 1, kind: .Failed }
+            .{ who: .Link, number: 0, kind: .Open }, .{ who: .Link, number: 2 << 14, kind: .Open }
+        ] { l.c.hear(mut l.links, mut l.journal, mut l.nodes, .{ ear }, []) }
+        assert page.asked().is_empty() && l.c.received.status() == .Connecting
+        step_on(mut l, 0, .Open, WINDOW)
+        assert l.c.received.is_open()
+    }
+    page.close()
+}

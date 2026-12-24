@@ -1,0 +1,137 @@
+/// How large a datagram a way takes (RFC 8899, as the Rust crate `quinn` does it): a search between
+/// what every way takes and what Ethernet does, gone through again now and then as ways change; and
+/// a judge of losses that notices when a way has come to take less.
+namespace ig.net
+
+/// The search for the largest datagram, while it goes on.
+@derive(Copy)
+priv struct QuicSearch {
+    /// It is no less and no more than these.
+    low: u64
+    high: u64
+    /// What was tried last, and how many of that size were lost in a row.
+    tried: u64
+    misses: u64 = 0
+    /// The packet that is on its way to try it.
+    out: Option<u64> = .None
+}
+
+/// Packets sent one after the other and lost together: the last of them, and the least of their sizes.
+@derive(Copy)
+priv struct QuicBurst { last: u64, least: u64 }
+
+priv struct QuicSize {
+    /// The largest that is known to arrive.
+    bytes: u64 = QUIC_LEAST
+    search: Option<QuicSearch> = .None
+    /// When it is searched again, once no search goes on.
+    again_at: u64 = 0
+    /// The least size of each burst of losses that a narrower way would explain, and the burst that
+    /// is being gathered.
+    suspects: Vec<u64> = []
+    burst: Option<QuicBurst> = .None
+    /// The largest that arrived since the last of those, and the packet that was.
+    arrived: u64 = QUIC_LEAST
+    arrived_last: u64 = 0
+}
+
+/// The largest tried: Ethernet's 1500 less IP's, UDP's and a tunnel's heads.
+priv const QUIC_MOST: u64 = 1452
+/// Two sizes less apart than this are as good as one.
+priv const SIZE_STEP: u64 = 20
+/// How many of a size have to be lost before it is taken for too large.
+priv const SIZE_MISSES: u64 = 3
+/// After how long it is searched again: after a search, and after the way turned out to take less.
+priv const SIZE_AGAIN: u64 = 600_000_000_000
+priv const SIZE_REST: u64 = 60_000_000_000
+/// How many bursts of losses may look as if the way took less before that is believed.
+priv const SIZE_SUSPECTS: u64 = 3
+
+/// The size to try now with packet `number`, to someone who takes at most `most`; none when there is
+/// nothing to learn, or a try is on its way.
+priv fn size_try(mut s: QuicSize, now: u64, number: u64, most: u64) -> Option<u64> {
+    if s.search is .None {
+        if now < s.again_at { return .None }
+        let low = std.num.min(s.bytes, most)
+        s.search = .Some(QuicSearch { low, high: std.num.max(low, std.num.min(QUIC_MOST, most)), tried: low })
+    }
+    let search = s.search?
+    if search.out is .Some(_) { return .None }
+    if search.misses == 0 || search.misses >= SIZE_MISSES {
+        let .Some(next) = size_next(mut search) else {
+            s.search = .None
+            s.again_at = now + SIZE_AGAIN
+            return .None
+        }
+        search.tried = next
+    }
+    search.out = .Some(number)
+    s.search = .Some(search)
+    .Some(search.tried)
+}
+
+/// The next size to try after one that arrived, or one that is too large: half way between the
+/// bounds, or the upper one where that is next to the last.
+priv fn size_next(mut search: QuicSearch) -> Option<u64> {
+    if search.misses == 0 { search.low = search.tried } else { search.high = search.tried - 1 }
+    search.misses = 0
+    let next = (search.low + search.high) / 2
+    if std.num.max(next, search.tried) - std.num.min(next, search.tried) >= SIZE_STEP { return .Some(next) }
+    if search.high >= search.tried + SIZE_STEP { .Some(search.high) } else { .None }
+}
+
+/// Whether packet `number` is the one that tries a size.
+priv fn size_is_try(s: QuicSize, number: u64) -> bool { s.search is .Some(search) && search.out == .Some(number) }
+
+/// Packet `number` of `bytes` arrived.
+priv fn size_arrived(mut s: QuicSize, number: u64, bytes: u64) {
+    if s.search is .Some(search) && search.out == .Some(number) {
+        s.search = .Some(QuicSearch { out: .None, misses: 0, ..search })
+        s.bytes = search.tried
+        // Larger than any before it: nothing lost until now was lost for its size.
+        s.suspects.clear()
+        s.arrived = bytes
+        s.arrived_last = number
+        return
+    }
+    if bytes < s.arrived { return }
+    if bytes == s.arrived { s.arrived_last = std.num.max(s.arrived_last, number); return }
+    s.arrived = bytes
+    s.arrived_last = number
+    s.suspects.retain { least => least > bytes }
+}
+
+/// The packet that tried a size is lost.
+priv fn size_missed(mut s: QuicSize) {
+    if s.search is .Some(search) { s.search = .Some(QuicSearch { out: .None, misses: search.misses + 1, ..search }) }
+}
+
+/// Packet `number` of `bytes`, which tried nothing, is lost. Told in order of the numbers, and
+/// followed by [[size_shrank]].
+priv fn size_lost(mut s: QuicSize, number: u64, bytes: u64) {
+    if s.burst is .Some(burst) && number != burst.last + 1 { size_judge(mut s) }
+    let least = match s.burst { .Some(burst) => std.num.min(burst.least, bytes), .None => bytes }
+    s.burst = .Some(QuicBurst { last: number, least })
+}
+
+/// Whether the way has come to take less, by all that was lost: then it is taken to take the least
+/// that every way does, until it is searched again.
+priv fn size_shrank(mut s: QuicSize, now: u64) -> bool {
+    size_judge(mut s)
+    if s.suspects.len() <= SIZE_SUSPECTS { return false }
+    s.suspects.clear()
+    s.bytes = QUIC_LEAST
+    s.search = .None
+    s.again_at = now + SIZE_REST
+    true
+}
+
+/// Holds a burst of losses against the way, if a narrower one would explain it: if all in it were
+/// larger than every way takes, and than what arrived after it.
+priv fn size_judge(mut s: QuicSize) {
+    let .Some(burst) = s.burst else { return }
+    s.burst = .None
+    if burst.least <= QUIC_LEAST || (burst.last < s.arrived_last && burst.least <= s.arrived) { return }
+    if burst.last > s.arrived_last { s.arrived = QUIC_LEAST }
+    s.suspects.push(burst.least)
+}

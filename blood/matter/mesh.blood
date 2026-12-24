@@ -1,0 +1,279 @@
+/// Matter as drawn: a smooth surface over a brick column's voxels, in the form the land's own meshes take
+/// ([[ig.terrain.Mesh]]), so whatever draws the ground draws it. Presentation only: nothing feeds the simulation.
+///
+/// **Where it is drawn.** Untouched ground is the land's heightfield and is drawn as one. Only a **slow** brick column
+/// (one with an edited or stamped brick: [[Matter.is_slow]]) is meshed from its voxels, over its whole footprint and
+/// every height its surfaces may be at; whoever draws the heightfield leaves a hole there ([[Matter.slow_columns]]).
+///
+/// **Surface nets.** One vertex per cell (the cube between eight voxel centres) where the cell's voxels are not all
+/// solid or all empty (solid: at least half full), a quad across every edge between a solid and an empty voxel. A
+/// crossing between voxels stacked one on another lies where the matter's top is (a voxel fills from the bottom), so a
+/// dug floor is as smooth as its fills; across columns it is interpolated. A vertex is the mean of its cell's crossings.
+///
+/// **No cracks.** Every edge is drawn by exactly one mesh: the brick column holding its lower voxel if that is slow,
+/// else the one holding its upper voxel. Vertices and normals are worked out from voxels read through the matter around
+/// the column (an apron of [[APRON]] voxels, base included), so two meshes compute a shared vertex alike. Where a slow
+/// column meets one drawn by the heightfield, the vertices on that border (cells crossed by the land's own ground in the
+/// fast column) are put on the heightfield's edge, at a cell middle, where the heightfield's samples are too, so the
+/// two meet exactly.
+///
+/// **Unseen matter** (a material that is `unseen`) is read as empty: it is never meshed, and what is drawn meets it as
+/// it meets the air. What a vertex looks like is `paint.blood`'s.
+namespace ig.matter
+
+/// Voxels read around a brick column on every side: into the next brick column round, no further.
+pub const APRON: i32 = 11
+/// Voxels along a window's sides.
+priv const ACROSS: i32 = 38
+/// A quad's cells are at most a voxel out of the column and a voxel under the lowest it draws, their neighbours a voxel
+/// further; one more all round.
+priv const MARGIN: i32 = 3
+/// Cells along x and z of the box around a column that its quads' cells and their neighbours are in.
+priv const CELLS_ACROSS: i32 = 22
+/// No vertex worked out yet.
+priv const UNSET: u32 = 0xffff_ffff
+
+/// Every brick column drawn from its voxels, by its place along x and then z.
+pub fn Matter.slow_columns(m: Matter) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for s in m.base.stamped() { out.push((s.x, s.z)) }
+    m.each_edited { c, _ => out.push((c.x, c.z)) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// One brick column's surface as it is built.
+priv struct Surface {
+    paint: Paint
+    /// The voxels around the column, read once: `low` is the first's place, a voxel column's together, bottom up, `tall`
+    /// of them.
+    low: Coord
+    tall: i32
+    voxels: Vec<u8>
+    /// The highest voxel anything solid among them is at.
+    top: i32
+    /// Whether each of the 3 × 3 brick columns around it is drawn by the heightfield.
+    fast: [bool; 9]
+    /// Per cell (named by its lowest voxel) of a box from `cells_low` on: where its vertex is (an index into `places`,
+    /// worked out when first asked) and which vertex of the mesh it is.
+    cells_low: Coord
+    cells_tall: i32
+    place: Vec<u32>
+    places: Vec<ig.math.Vec3>
+    vertex: Vec<u32>
+    mesh: ig.terrain.Mesh
+}
+
+/// The mesh of brick column `(bx, bz)`'s matter: nothing for a column the heightfield draws. With `look`, rims and
+/// untouched ground blend into the land's look.
+pub fn Matter.mesh(m: Matter, bx: i32, bz: i32, look: Option<view ig.terrain.GroundLook>) -> ig.terrain.Mesh {
+    if !m.is_slow(bx, bz) { return ig.terrain.Mesh {} }
+    let (gx, gz) = (bx * BRICK, bz * BRICK)
+    // Heights to mesh: every slow brick in and around the column, and the ground's surface under every voxel column cells
+    // reach.
+    let fast: [bool; 9] = [false; 9]
+    let (low, high) = (std.i32.MAX, std.i32.MIN)
+    for n in 0i32..9 {
+        let (cx, cz) = (bx + n / 3 - 1, bz + n % 3 - 1)
+        fast[n.to_u64()] = !m.is_slow(cx, cz)
+        for list in [m.edited_bricks(cx, cz), m.base.stamped_bricks(cx, cz)] {
+            if list.len() == 0 { continue }
+            low = std.num.min(low, list[0].y * BRICK - 1)
+            high = std.num.max(high, list[list.len() - 1].y * BRICK + BRICK - 1)
+        }
+    }
+    for i in -2..=BRICK + 1 {
+        for k in -2..=BRICK + 1 {
+            let top = m.base.ground_top(m.base.column(gx + i, gz + k))
+            low = std.num.min(low, top - 2)
+            high = std.num.max(high, top + 2)
+        }
+    }
+    low = std.num.max(low, m.base.extent.low.y)
+    high = std.num.min(high, m.base.extent.high.y - 1)
+    let cells_tall = high - low + 1 + 2 * MARGIN
+    let cells = (CELLS_ACROSS * CELLS_ACROSS * cells_tall).to_u64()
+    let s = Surface {
+        paint: paint_of(m.base, look, m.base.config.voxel),
+        low: Coord { x: gx - APRON, y: low - APRON, z: gz - APRON }, tall: high - low + 1 + 2 * APRON, voxels: [], top: 0, fast,
+        cells_low: Coord { x: gx - MARGIN, y: low - MARGIN, z: gz - MARGIN }, cells_tall,
+        place: Vec.filled(cells, UNSET), places: [], vertex: Vec.filled(cells, UNSET), mesh: ig.terrain.Mesh {},
+    }
+    s.read(m)
+    s.draw(Coord { x: gx, y: low, z: gz }, high)
+    s.mesh.bound()
+    std.mem.replace(mut s.mesh, ig.terrain.Mesh {})
+}
+
+/// Read its voxels through the matter (edits, stamps, base).
+priv fn Surface.read(mut s: Surface, m: Matter) {
+    let tall = s.tall.to_u64()
+    s.voxels = Vec.filled((ACROSS * ACROSS).to_u64() * tall, 0)
+    // The highest solid voxel yet, as how many of the window's are up to it.
+    let top: u64 = 0
+    let at: u64 = 0
+    for lx in 0..ACROSS {
+        for lz in 0..ACROSS {
+            let (i, k) = (s.low.x + lx, s.low.z + lz)
+            let c = m.column(i, k)
+            c.voxels(s.low.y, mut s.voxels[at..at + tall])
+            if s.paint.unseen != 0 { for v in at..at + tall { s.voxels[v] = as_drawn(s.paint, s.voxels[v]) } }
+            let end = tall
+            while end > top && !is_drawn(s.voxels[at + end - 1]) { end -= 1 }
+            top = end
+            at += tall
+        }
+    }
+    s.top = s.low.y + top.to_i32() - 1
+}
+
+/// The voxel at a place: full under the window, empty over it, the nearest beside it.
+@inline
+priv fn Surface.voxel(s: Surface, x: i32, y: i32, z: i32) -> u8 {
+    let ly = y - s.low.y
+    if ly < 0 { return FULL }
+    if ly >= s.tall { return 0 }
+    let (lx, lz) = (std.num.clamp(x - s.low.x, 0, ACROSS - 1), std.num.clamp(z - s.low.z, 0, ACROSS - 1))
+    s.voxels[((lx * ACROSS + lz) * s.tall + ly).to_u64()]
+}
+
+/// Where a voxel inside the window is in `voxels`.
+@inline(always)
+priv fn Surface.at(s: Surface, v: Coord) -> u64 {
+    (((v.x - s.low.x) * ACROSS + (v.z - s.low.z)) * s.tall + (v.y - s.low.y)).to_u64()
+}
+
+/// The voxels at a cell's corners (see [[EDGES]]).
+@inline
+priv fn Surface.corners(s: Surface, c: Coord) -> [u8; 8] {
+    let (x, z) = ((ACROSS * s.tall).to_u64(), s.tall.to_u64())
+    let v = s.voxels[s.at(c)..]
+    [v[0], v[x], v[1], v[x + 1], v[z], v[x + z], v[z + 1], v[x + z + 1]]
+}
+
+/// Whether voxel column `(x, z)` is in a brick column drawn by the heightfield.
+@inline
+priv fn Surface.is_fast(s: Surface, x: i32, z: i32) -> bool {
+    let (dx, dz) = (brick_of(x - s.low.x + BRICK - APRON), brick_of(z - s.low.z + BRICK - APRON))
+    s.fast[(std.num.clamp(dx, 0, 2) * 3 + std.num.clamp(dz, 0, 2)).to_u64()]
+}
+
+/// Every edge the column draws, as a quad of cells, from `from` (its lowest voxel drawn) up to voxel `high`. Every edge's
+/// voxels are inside the window: its lower one at most a voxel out of the column.
+priv fn Surface.draw(mut s: Surface, from: Coord, high: i32) {
+    let strides: [u64; 3] = [(ACROSS * s.tall).to_u64(), 1, s.tall.to_u64()]
+    for axis in 0..3 {
+        let stride = strides[axis]
+        let first_i = if axis == 0 && s.is_fast(from.x - 1, from.z) { -1i32 } else { 0 }
+        let first_k = if axis == 2 && s.is_fast(from.x, from.z - 1) { -1i32 } else { 0 }
+        for i in first_i..BRICK {
+            for k in first_k..BRICK {
+                let p = Coord { x: from.x + i, y: from.y, z: from.z + k }
+                let at = s.at(p)
+                while p.y <= high {
+                    // Eight voxels at once: none of them differs from the next along the axis in being solid.
+                    if p.y + 7 <= high {
+                        let differ = std.bytes.load_u64_le(s.voxels, at) ^ std.bytes.load_u64_le(s.voxels, at + stride)
+                        if differ & 0x0808_0808_0808_0808 == 0 {
+                            p.y += 8
+                            at += 8
+                            continue
+                        }
+                    }
+                    let is_solid = is_drawn(s.voxels[at])
+                    if is_solid != is_drawn(s.voxels[at + stride]) { s.quad(p, axis, is_solid) }
+                    p.y += 1
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+/// The quad across the edge along `axis` from voxel `p`, facing out of the solid one of its two voxels.
+priv fn Surface.quad(mut s: Surface, p: Coord, axis: u64, is_solid: bool) {
+    let ring = RINGS[axis]
+    let v: [u32; 4] = [0; 4]
+    for r in 0..4 { v[r] = s.vertex(p.add(ring[if is_solid { r } else { (4 - r) & 3 }])) }
+    let at: [ig.math.Vec3; 4] = [ig.math.Vec3.ZERO; 4]
+    for r in 0..4 { at[r] = s.mesh.vertices[v[r].to_u64()].position }
+    for t in halves(v, is_first_shorter(at)) {
+        // Unless two of its corners were put in the same place (on the heightfield's edge).
+        let (a, b, c) = (s.mesh.vertices[t[0].to_u64()].position, s.mesh.vertices[t[1].to_u64()].position, s.mesh.vertices[t[2].to_u64()].position)
+        if a != b && b != c && a != c { for i in t { s.mesh.indices.push(i) } }
+    }
+}
+
+/// Where cell `c` is in the lists of cells.
+@inline
+priv fn Surface.slot(s: Surface, c: Coord) -> u64 {
+    let (x, y, z) = (c.x - s.cells_low.x, c.y - s.cells_low.y, c.z - s.cells_low.z)
+    ((x * CELLS_ACROSS + z) * s.cells_tall + y).to_u64()
+}
+
+/// Where cell `c`'s vertex is, worked out once.
+@inline
+priv fn Surface.placed(mut s: Surface, c: Coord) -> ig.math.Vec3 {
+    let slot = s.slot(c)
+    let known = s.place[slot]
+    if known != UNSET { return s.places[known.to_u64()] }
+    let p = s.net(c)
+    s.place[slot] = s.places.len().to_u32()
+    s.places.push(p)
+    p
+}
+
+/// Where the vertex of a cell the surface passes through is.
+priv fn Surface.net(s: Surface, c: Coord) -> ig.math.Vec3 {
+    let size = s.paint.s
+    let corners = s.corners(c)
+    let (sum, count) = (ig.math.Vec3.ZERO, 0.0f32)
+    // Whether the land's own ground, in a column the heightfield draws, crosses this cell.
+    let is_on_land = false
+    for axis in 0..3 {
+        for lower in EDGES[axis] {
+            let (a, b) = (corners[lower], corners[lower | 1 << axis])
+            if is_drawn(a) == is_drawn(b) { continue }
+            let p = corner_of(c, lower)
+            let q = beyond(p, axis)
+            if s.is_fast(p.x, p.z) && s.is_fast(q.x, q.z) { is_on_land = true }
+            sum = sum.add(along(p, axis, crossing(a, b, axis), size))
+            count += 1.0
+        }
+    }
+    if !is_on_land { return over(sum, count) }
+    // On the border with the heightfield: onto its edge, at the cell's middle.
+    let (x, z) = ((c.x + 1).to_f32() * size, (c.z + 1).to_f32() * size)
+    ig.math.vec3(x, s.paint.base.ground.height_at(x, z), z)
+}
+
+/// Cell `c`'s vertex in the mesh, made when first asked for.
+priv fn Surface.vertex(mut s: Surface, c: Coord) -> u32 {
+    let slot = s.slot(c)
+    if s.vertex[slot] != UNSET { return s.vertex[slot] }
+    let at = s.placed(c)
+    let corners = s.corners(c)
+    // Its normal from the quads around its cell (whoever draws them), so a vertex two meshes share is lit alike.
+    let normal = ig.math.Vec3.ZERO
+    for axis in 0..3 {
+        for lower in EDGES[axis] {
+            let is_solid = is_drawn(corners[lower])
+            if is_solid == is_drawn(corners[lower | 1 << axis]) { continue }
+            let p = corner_of(c, lower)
+            let ring = RINGS[axis]
+            let (a, b, d, e) = (s.placed(p.add(ring[0])), s.placed(p.add(ring[1])), s.placed(p.add(ring[2])), s.placed(p.add(ring[3])))
+            normal = normal.add_scaled(d.sub(a).cross(e.sub(b)), if is_solid { 1.0 } else { -1.0 })
+        }
+    }
+    // How much it is open ground: the share of its cell's four voxel columns with nothing just above (half along a wall's
+    // foot all the way round, where normals alternate with the voxels' steps).
+    let open: f32 = 0.0
+    for d in 0i32..4 { if !is_drawn(s.voxel(c.x + (d & 1), c.y + 2, c.z + (d >> 1))) { open += 1.0 } }
+    let n = normal.normalize_or(ig.math.Vec3.UP)
+    let v = paint_vertex(s.paint, at, n, corners, open / 4.0, s.top) { x, y, z => is_drawn(s.voxel(x, y, z)) }
+    let id = s.mesh.vertices.len().to_u32()
+    s.vertex[slot] = id
+    s.mesh.vertices.push(v)
+    id
+}

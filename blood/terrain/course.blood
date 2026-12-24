@@ -1,0 +1,390 @@
+/// The course: a bending line from the map's +Z edge to its -Z edge that the land runs along
+/// (`shape.course`), and the lines that follow it (a path, a river).
+///
+/// A [[Line]] has one point per row of the map's grid, so it is a function of z: `x = f(z)`. The course's line
+/// runs through control points at evenly spaced z, swaying to alternate sides (a Catmull-Rom curve in x), and its
+/// floor is a width that varies along it. Every sample of the map learns from it, once, three things
+/// ([[Course]]):
+///
+/// - **along**: how far along the line its nearest point is, 0 at the +Z end to 1 at the -Z end (by arc length);
+/// - **across**: its signed distance from the line, positive on the +X side;
+/// - **beyond**: how far it lies outside the floor (negative inside it), the floor being the line's own width and
+///   any side pockets'.
+///
+/// The nearest point of a line is found by descent from a neighbour's answer (the sample before it in its row,
+/// and the one before it in its column), so the whole map costs a few segment tests per sample, not a search of
+/// the line.
+namespace ig.terrain
+
+/// A line through the map with one point per grid row, in row order (z ascending, so from the -Z end to the +Z
+/// end), and the arc length to each point from the first.
+@derive(Eq, Show, std.Json)
+pub struct Line {
+    pub points: Vec<ig.math.Vec2>
+    pub s: Vec<f32>
+}
+
+/// Where a point is against a line.
+@derive(Copy, Eq, Show)
+pub struct Nearest {
+    /// The segment the nearest point is on (points `index` and `index + 1`) and how far along it, 0..1.
+    pub index: u64
+    pub t: f32
+    /// 0 at the line's +Z end, 1 at its -Z end.
+    pub along: f32
+    /// Signed distance, positive on the +X side, metres.
+    pub across: f32
+    /// Unsigned distance, metres.
+    pub distance: f32
+}
+
+/// The line `x = xs[j]` at every row of `frame`.
+pub fn Line.from_rows(frame: Frame, xs: Vec<f32>) -> Line {
+    let points = Vec.from_fn(xs.len(), { j => ig.math.vec2(xs[j], frame.position(0, j).y) })
+    let s: Vec<f32> = Vec.with_capacity(points.len())
+    let total: f32 = 0.0
+    for k in 0..points.len() {
+        if k > 0 { total += points[k].distance(points[k - 1]) }
+        s.push(total)
+    }
+    Line { points, s }
+}
+
+/// Length, metres.
+@inline pub fn Line.length(l: Line) -> f32 { l.s[l.s.len() - 1] }
+
+/// A point of a line, and the segment it is on.
+@derive(Copy, Eq, Show)
+pub struct OnLine { pub at: ig.math.Vec2, pub index: u64 }
+
+/// The point `along` of the way from the +Z end (0) to the -Z end (1).
+pub fn Line.at(l: Line, along: f32) -> OnLine {
+    let target = (1.0 - clamp01(along)) * l.length()
+    let k = std.num.min(std.num.max(std.slice.partition_point(l.s, { s => s < target }), 1), l.points.len() - 1)
+    let span = l.s[k] - l.s[k - 1]
+    let t = if span > 0.0 { clamp01((target - l.s[k - 1]) / span) } else { 0.0 }
+    OnLine { at: l.points[k - 1].lerp(l.points[k], t), index: k - 1 }
+}
+
+/// The unit direction of segment `k`, from the -Z end towards the +Z end.
+pub fn Line.tangent(l: Line, k: u64) -> ig.math.Vec2 {
+    let from = std.num.min(k, l.points.len() - 2)
+    let d = l.points[from + 1].sub(l.points[from])
+    let length = max(d.length(), 1e-6)
+    ig.math.vec2(d.x / length, d.y / length)
+}
+
+/// Squared distance from a point to segment `k`, and where on it.
+@inline
+priv fn Line.segment(l: Line, k: u64, p: ig.math.Vec2) -> (f32, f32) {
+    let (q, t) = ig.math.closest_on_segment2(p, l.points[k], l.points[k + 1])
+    (q.sub(p).length_squared(), t)
+}
+
+/// The nearest point found by descent along the line from segment `hint`.
+pub fn Line.nearest(l: Line, p: ig.math.Vec2, hint: u64) -> Nearest {
+    let last = l.points.len() - 2
+    let k = std.num.min(hint, last)
+    let (d2, t) = l.segment(k, p)
+    loop {
+        let from = k
+        if k > 0 {
+            let (e2, u) = l.segment(k - 1, p)
+            if e2 < d2 {
+                k -= 1
+                d2 = e2
+                t = u
+                continue
+            }
+        }
+        if k < last {
+            let (e2, u) = l.segment(k + 1, p)
+            if e2 < d2 {
+                k += 1
+                d2 = e2
+                t = u
+            }
+        }
+        if k == from { break }
+    }
+    let a = l.points[k]
+    let b = l.points[k + 1]
+    let along = b.sub(a)
+    let distance = d2.sqrt()
+    let side = along.y * (p.x - lerp(a.x, b.x, t)) - along.x * (p.y - lerp(a.y, b.y, t))
+    let length = l.length()
+    let s = lerp(l.s[k], l.s[k + 1], t)
+    Nearest {
+        index: k, t, along: if length <= 0.0 { 0.0 } else { clamp01(1.0 - s / length) },
+        across: if side < 0.0 { -distance } else { distance }, distance,
+    }
+}
+
+/// The nearest point for every sample of `frame`, in sample order: each found by descent from its row
+/// neighbour's and its column neighbour's answers, the nearer kept.
+pub fn Line.field(l: Line, frame: Frame) -> Vec<Nearest> {
+    let nx = frame.nx
+    let out: Vec<Nearest> = Vec.with_capacity(nx * frame.nz)
+    for j in 0..frame.nz {
+        for i in 0..nx {
+            let p = frame.position(i, j)
+            let west = if i > 0 { out[j * nx + i - 1].index } else { std.num.min(j, l.points.len() - 2) }
+            let best = l.nearest(p, west)
+            if j > 0 {
+                let north = out[(j - 1) * nx + i].index
+                if north != west {
+                    let other = l.nearest(p, north)
+                    if other.distance < best.distance { best = other }
+                }
+            }
+            out.push(best)
+        }
+    }
+    out
+}
+
+/// A line following this one at every row, `offset` metres to its +X side plus `meander` (an fBm of arc length),
+/// kept `inset` metres inside the map.
+pub fn Line.offset(l: Line, frame: Frame, offset: f32, meander: Option<NoiseAmount>, seed: u64, inset: f32) -> Line {
+    let noise = Fractal.fbm(derive(seed, salt("meander")).to_u32(), 3)
+    let low = frame.origin.x + inset
+    let high = frame.far().x - inset
+    Line.from_rows(frame, Vec.from_fn(l.points.len(), { k =>
+        let wander = if meander is .Some(m) { m.amount * noise.sample(l.s[k] / m.scale, 0.37) } else { 0.0 }
+        clamp(l.points[k].x + offset + wander, low, high)
+    }))
+}
+
+/// The value of `values` (one per point) at a nearest point, between its segment's ends.
+@inline
+pub fn Nearest.interpolate(n: Nearest, values: Vec<f32>) -> f32 { lerp(values[n.index], values[n.index + 1], n.t) }
+
+/// A side pocket: a short bending line out from the floor's edge, its half width at each point.
+@derive(Eq, Show, std.Json)
+pub struct Pocket {
+    pub points: Vec<ig.math.Vec2>
+    pub half: Vec<f32>
+}
+
+/// Points of a pocket's line.
+priv const POCKET_POINTS: u64 = 12
+
+/// The course as every sample sees it.
+@derive(Eq, Show, std.Json)
+pub struct Course {
+    pub line: Line
+    /// The floor's full width at each point of the line, metres.
+    pub width: Vec<f32>
+    pub pockets: Vec<Pocket>
+    pub along: Grid<f32>
+    pub across: Grid<f32>
+    pub beyond: Grid<f32>
+    /// Height the course adds before weathering (its `profile`) and after it (its `steps`), per sample, metres.
+    pub profile: Grid<f32>
+    pub steps: Grid<f32>
+    /// The path's line and every sample's distance to it, once the path is laid.
+    pub path: Option<Path> = .None
+    /// The river's line, its pools and their levels, once it is carved.
+    pub river: Option<River> = .None
+    /// The pond's middle and radius, once it is carved.
+    pub pond: Option<Pond> = .None
+}
+
+/// A path's line, and every sample's distance to it, metres.
+@derive(Eq, Show, std.Json)
+pub struct Path { pub line: Line, pub distance: Grid<f32> }
+
+/// A river's line and its water: per sample, 0 or the pool it lies in plus one; each pool's level.
+@derive(Eq, Show, std.Json)
+pub struct River {
+    pub line: Line
+    pub pools: Grid<u16>
+    pub levels: Vec<f32>
+    /// The water's level at each point of the line, metres.
+    pub surface: Vec<f32>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pond { pub middle: ig.math.Vec2, pub radius: f32 }
+
+pub fn Course.lay(spec: CourseSpec, frame: Frame, seed: u64) -> Course {
+    let rng = ig.math.Rng.seeded(derive(seed, salt("course")))
+    let line = course_line(spec, frame, mut rng)
+    let width_noise = Fractal.fbm(derive(seed, salt("course width")).to_u32(), 3)
+    let width = line.s.map({ s => spec.width.at(clamp01(0.5 + 0.6 * width_noise.sample(s / spec.width_scale, 0.5))) })
+    let pockets: Vec<Pocket> = []
+    if spec.pockets is .Some(p) {
+        let count = p.count.draw(mut rng)
+        for k in 0..count {
+            let along = lerp(0.15, 0.85, (k.to_f32() + 0.2 + 0.6 * rng.unit()) / count.to_f32())
+            pockets.push(p.pocket(frame, line, width, along, spec.margin, mut rng))
+        }
+    }
+
+    let along = frame.grid(0.0f32)
+    let across = frame.grid(0.0f32)
+    let beyond = frame.grid(0.0f32)
+    let nearest = line.field(frame)
+    for k in 0..nearest.len() {
+        let n = nearest[k]
+        along.data[k] = n.along
+        across.data[k] = n.across
+        beyond.data[k] = n.distance - n.interpolate(width) * 0.5
+    }
+    for p in pockets { p.widen(frame, spec.width.high + spec.margin, mut beyond) }
+    let profile = spec.heights(line.length(), along, mut rng)
+    let steps = frame.grid(0.0f32)
+    if spec.steps is .Some(s) { s.raise(line.length(), along, across, derive(seed, salt("course steps")), mut rng, mut steps) }
+    Course { line, width, pockets, along, across, beyond, profile, steps }
+}
+
+/// The course's line, through control points from the +Z end to the -Z end, x swaying to alternate sides.
+priv fn course_line(spec: CourseSpec, frame: Frame, mut rng: ig.math.Rng) -> Line {
+    let low = frame.origin
+    let high = frame.far()
+    let half_map = (high.x - low.x) * 0.5
+    let centre = (low.x + high.x) * 0.5
+    let room = max(0.0, half_map - spec.width.high * 0.5 - spec.margin)
+    let last = spec.bends.draw(mut rng).to_u64() + 1
+    let side: f32 = if rng.unit() < 0.5 { -1.0 } else { 1.0 }
+    let control: Vec<f32> = Vec.filled(last + 1, centre)
+    for k in 1..last {
+        control[k] = centre + side * room * spec.sway * rng.range(0.55, 1.0)
+        side = -side
+    }
+    Line.from_rows(frame, Vec.from_fn(frame.nz, { j =>
+        let z = frame.position(0, j).y
+        let u = clamp((high.y - z) / max(high.y - low.y, 1e-6), 0.0, 1.0) * last.to_f32()
+        let k = std.num.min(u.to_u64(), last - 1)
+        let before = control[if k > 0 { k - 1 } else { 0 }]
+        let after = control[std.num.min(k + 2, last)]
+        clamp(catmull_rom(before, control[k], control[k + 1], after, u - k.to_f32()), centre - room, centre + room)
+    }))
+}
+
+/// One pocket of the course, its mouth `along` its line.
+priv fn Pockets.pocket(
+    p: Pockets, frame: Frame, line: Line, width: Vec<f32>, along: f32, margin: f32, mut rng: ig.math.Rng,
+) -> Pocket {
+    let root = line.at(along)
+    let t = line.tangent(root.index)
+    let side: f32 = if rng.unit() < 0.5 { -1.0 } else { 1.0 }
+    let lean = rng.range(-0.5, 0.5)
+    let out = ig.math.vec2(side * t.y + lean * t.x, -side * t.x + lean * t.y)
+    let norm = max(out.length(), 1e-6)
+    let way = ig.math.vec2(out.x / norm, out.y / norm)
+    let length = rng.range(p.length.low, p.length.high)
+    let half = rng.range(p.width.low, p.width.high) * 0.5
+    let floor = lerp(width[root.index], width[root.index + 1], 0.5) * 0.5
+    let start = ig.math.vec2(root.at.x + way.x * floor * 0.6, root.at.y + way.y * floor * 0.6)
+    let keep = margin + half
+    let far = frame.far()
+    let tip = ig.math.vec2(
+        clamp(start.x + way.x * length, frame.origin.x + keep, far.x - keep),
+        clamp(start.y + way.y * length, frame.origin.y + keep, far.y - keep),
+    )
+    let bend = rng.range(-0.25, 0.25) * length
+    let mid = ig.math.vec2((start.x + tip.x) * 0.5 + t.x * bend, (start.y + tip.y) * 0.5 + t.y * bend)
+    let points: Vec<ig.math.Vec2> = []
+    let halves: Vec<f32> = []
+    for q in 0..POCKET_POINTS {
+        let t = q.to_f32() / (POCKET_POINTS - 1).to_f32()
+        let a = (1.0 - t) * (1.0 - t)
+        let b = 2.0 * t * (1.0 - t)
+        let c = t * t
+        points.push(ig.math.vec2(a * start.x + b * mid.x + c * tip.x, a * start.y + b * mid.y + c * tip.y))
+        halves.push(half * (1.0 - 0.45 * t * t))
+    }
+    Pocket { points, half: halves }
+}
+
+/// The floor widened by the pocket, out to `reach` metres from it.
+priv fn Pocket.widen(p: Pocket, frame: Frame, reach: f32, mut beyond: Grid<f32>) {
+    let low = ig.math.vec2(std.f32.MAX, std.f32.MAX)
+    let high = ig.math.vec2(-std.f32.MAX, -std.f32.MAX)
+    for q in p.points {
+        low = ig.math.vec2(min(low.x, q.x), min(low.y, q.y))
+        high = ig.math.vec2(max(high.x, q.x), max(high.y, q.y))
+    }
+    let pad = p.half[0] + reach
+    let (i0, j0) = frame.nearest(low.x - pad, low.y - pad)
+    let (i1, j1) = frame.nearest(high.x + pad, high.y + pad)
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let k = beyond.index(i, j)
+            beyond.data[k] = min(beyond.data[k], p.beyond(frame.position(i, j)))
+        }
+    }
+}
+
+/// How far a point lies outside the pocket (negative inside).
+priv fn Pocket.beyond(p: Pocket, at: ig.math.Vec2) -> f32 {
+    let best = std.f32.MAX
+    for k in 0..p.points.len() - 1 {
+        let (near, t) = ig.math.closest_on_segment2(at, p.points[k], p.points[k + 1])
+        best = min(best, near.sub(at).length() - lerp(p.half[k], p.half[k + 1], t))
+    }
+    best
+}
+
+/// The height the course's profile and ends give every sample, the profile's points drawn from their ranges.
+priv fn CourseSpec.heights(spec: CourseSpec, length: f32, along: Grid<f32>, mut rng: ig.math.Rng) -> Grid<f32> {
+    let points: Vec<ig.math.Vec2> = []
+    for p in spec.profile { points.push(ig.math.vec2(p.x, rng.range(p.y, p.z))) }
+    let heights: Vec<f32> = Vec.from_fn(along.len(), { k =>
+        let a = along.data[k]
+        let h = if points.is_empty() { 0.0 } else { eased(points, a) }
+        if spec.ends is .Some(e) { h += e.x * (1.0 - ig.math.smoothstep(0.0, e.y, min(a, 1.0 - a) * length)) }
+        h
+    })
+    Grid { nx: along.nx, nz: along.nz, data: heights }
+}
+
+/// Raise `heights` by the steps: their places, heights and meandering edges.
+priv fn Steps.raise(
+    s: Steps, length: f32, along: Grid<f32>, across: Grid<f32>, seed: u64, mut rng: ig.math.Rng, mut heights: Grid<f32>,
+) {
+    let count = s.count.draw(mut rng)
+    let skew = Fractal.fbm(seed.to_u32(), 3)
+    for m in 0..count {
+        let at = lerp(0.12, 0.88, (m.to_f32() + 0.25 + 0.5 * rng.unit()) / count.to_f32())
+        let height = rng.range(s.height.low, s.height.high)
+        for k in 0..heights.len() {
+            let edge = s.skew * skew.sample(across.data[k] / 25.0, m.to_f32() * 7.31)
+            let d = (along.data[k] - at) * length + edge
+            heights.data[k] += height * ig.math.smoothstep(-s.sharp * 0.5, s.sharp * 0.5, d)
+        }
+    }
+}
+
+/// A uniform Catmull-Rom curve through `b` and `c` at `t` (0..1).
+priv fn catmull_rom(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * (t * t) + (3.0 * b - a - 3.0 * c + d) * (t * t * t))
+}
+
+/// `(along, height)` points eased into each other (smoothstep), held past the ends.
+priv fn eased(points: Vec<ig.math.Vec2>, along: f32) -> f32 {
+    let k = std.slice.partition_point(points, { p => p.x <= along })
+    if k == 0 { return points[0].y }
+    if k == points.len() { return points[k - 1].y }
+    let a = points[k - 1]
+    let b = points[k]
+    lerp(a.y, b.y, ig.math.smoothstep(a.x, b.x, along))
+}
+
+/// The ground's height along `line` at each of its points, averaged over `window` points either side (twice, a
+/// triangle filter).
+pub fn Heightfield.along(ground: Heightfield, line: Line, window: u64) -> Vec<f32> {
+    box_filter(box_filter(line.points.map({ p => ground.height_at(p.x, p.y) }), window), window)
+}
+
+priv fn box_filter(values: Vec<f32>, window: u64) -> Vec<f32> {
+    let n = values.len()
+    Vec.from_fn(n, { k =>
+        let a = if k > window { k - window } else { 0 }
+        let b = std.num.min(k + window, n - 1)
+        let sum: f32 = 0.0
+        for m in a..=b { sum += values[m] }
+        sum / (b - a + 1).to_f32()
+    })
+}

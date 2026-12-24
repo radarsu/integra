@@ -1,0 +1,150 @@
+/// What falls round the camera (weather.wgsl): rain and snow, made from nothing but the instance's index, and the
+/// shelter map: how high the scene stands round the camera, seen from above, so that nothing rains, wets or settles
+/// under a roof.
+namespace ig.render
+
+/// Streaks and flakes at most.
+priv const RAIN_MOST: f32 = 16000.0
+priv const SNOW_MOST: f32 = 10000.0
+/// How far the shelter map reaches either side of the camera, over it and under it, metres.
+priv const SHELTER_REACH: f32 = 48.0
+priv const SHELTER_ABOVE: f32 = 120.0
+priv const SHELTER_BELOW: f32 = 120.0
+
+/// Every amount within 0..1; what is no number is none.
+pub fn Weather.clamped(w: Weather) -> Weather {
+    Weather {
+        rain: as_share(w.rain), snow: as_share(w.snow), wetness: as_share(w.wetness), cover: as_share(w.cover)
+        flash: as_share(w.flash)
+    }
+}
+
+priv fn as_share(v: f32) -> f32 { if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 } }
+
+/// Whether it matters what stands overhead.
+pub fn Weather.sheltered(w: Weather) -> bool { w.rain > 0.0 || w.snow > 0.0 || w.wetness > 0.0 || w.cover > 0.0 }
+
+/// Streaks of rain and flakes of snow.
+pub fn Weather.counts(w: Weather) -> (u32, u32) {
+    ((w.rain * RAIN_MOST).round().to_u32(), (w.snow * SNOW_MOST).round().to_u32())
+}
+
+/// The shelter map's view: straight down, round the camera.
+@derive(Copy)
+pub struct Shelter { view_proj: ig.math.Mat4, x: f32, z: f32 }
+
+/// Round `eye`, moved by whole texels of a map of `size`, so what it holds does not crawl as the camera moves.
+pub fn Shelter.around(eye: ig.math.Vec3, size: u32) -> Shelter {
+    let texel = 2.0 * SHELTER_REACH / std.num.max(size, 1).to_f32()
+    let x = (eye.x / texel).floor() * texel
+    let z = (eye.z / texel).floor() * texel
+    let top = (eye.y / 4.0).floor() * 4.0 + SHELTER_ABOVE
+    let view = ig.math.Mat4.look_at(ig.math.vec3(x, top, z), ig.math.vec3(x, top - 1.0, z), ig.math.vec3(0.0, 0.0, -1.0))
+    let r = SHELTER_REACH
+    Shelter { view_proj: ig.math.Mat4.orthographic(-r, r, -r, r, 0.0, SHELTER_ABOVE + SHELTER_BELOW).mul(view), x, z }
+}
+
+/// What bounds what may stand in it: it is open above and below.
+pub fn Shelter.planes(s: Shelter) -> [ig.math.Vec4; 6] {
+    let r = SHELTER_REACH
+    [
+        vec4(1.0, 0.0, 0.0, r - s.x), vec4(-1.0, 0.0, 0.0, r + s.x), vec4(0.0, 0.0, 1.0, r - s.z)
+        vec4(0.0, 0.0, -1.0, r + s.z), vec4(0.0, 0.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 0.0)
+    ]
+}
+
+pub struct ShelterMap {
+    map: Tex
+    /// This frame's, while it is drawn.
+    view: Option<Shelter> = .None
+    /// Streaks and flakes this frame draws.
+    rain: u32 = 0
+    snow: u32 = 0
+    priv size: u32
+    /// Some frame's weather needed the map: a game that never sees rain never holds one.
+    priv needed: bool = false
+    priv held: Held
+}
+
+pub fn ShelterMap.new(mut core: Core) -> ShelterMap {
+    let held = Held {}
+    let map = held.target(mut core, "shelter", Size { width: 1, height: 1 }, SHADOW_FORMAT)
+    ShelterMap { map, size: 1, held }
+}
+
+/// As large as the settings and the weather so far ask for; whether it is another one now, so that what binds it must
+/// be made again.
+pub fn ShelterMap.resize(mut s: ShelterMap, mut core: Core) -> bool {
+    // (A browser that has WebGL only keeps a smaller one.)
+    let lean = std.os.target() is .Wasm && !core.is_high()
+    let size = shelter_size(core.settings, lean, core.max_dimension, s.needed)
+    if size == s.size { return false }
+    s.held.release(mut core)
+    s.map = s.held.target(mut core, "shelter", Size { width: size, height: size }, SHADOW_FORMAT)
+    s.size = size
+    true
+}
+
+/// Binding 6.
+pub fn ShelterMap.bind(s: ShelterMap, mut entries: Vec<ig.gpu.BindEntry>) { entries.push(s.map.at(6)) }
+
+/// Decides what of `weather` a frame draws, and fills in the scene's part of it and the map's view. Whether the map is
+/// another one now.
+pub fn ShelterMap.prepare(
+    mut s: ShelterMap, mut core: Core, weather: Weather, eye: ig.math.Vec3, mut views: [ViewUniform],
+    mut scene: SceneUniform,
+) -> bool {
+    let w = weather.clamped()
+    let anew = false
+    if w.sheltered() && !s.needed {
+        s.needed = true
+        anew = s.resize(mut core)
+    }
+    let drawn = w.sheltered() && s.size > 1 && core.has(.BoxShadow)
+    let shelter = Shelter.around(eye, s.size)
+    let side = s.size.to_f32()
+    scene.weather = vec4(w.rain, w.snow, w.wetness, w.cover)
+    scene.weather2 = vec4(w.flash, if drawn { 1.0 } else { 0.0 }, 1.0 / side, SHELTER_REACH)
+    scene.shelter = shelter.view_proj
+    s.view = .None
+    if drawn {
+        s.view = .Some(shelter)
+        views[SHELTER_SLOT] = .{
+            view_proj: shelter.view_proj, inv_view_proj: shelter.view_proj.inverse(), view: ig.math.Mat4.IDENTITY
+            eye: vec4(shelter.x, eye.y, shelter.z, 1.0), viewport: vec4(side, side, 0.0, 1.0), wind: .{ x: 1.0 }
+        }
+    }
+    let (rain, snow) = w.counts()
+    let share = if core.has(.RainMain) { core.settings.weather } else { 0.0 }
+    s.rain = (rain.to_f32() * share).round().to_u32()
+    s.snow = (snow.to_f32() * share).round().to_u32()
+    anew
+}
+
+/// Draws what stands overhead; `depth` is the depth-only passes' group 0 and `draw` draws the casters of a view.
+pub fn ShelterMap.encode(
+    s: ShelterMap, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, depth: ig.gpu.BindGroup,
+    draw: |mut Core, mut Profiler, mut ig.gpu.RenderPass, Casters| -> (),
+) {
+    if s.view is .None { return }
+    let pass = depth_pass(mut encoder, mut profiler, "shelter", s.map.view, false)
+    pass.set_bind_group_at(0, depth, [view_offset(SHELTER_SLOT)])
+    draw(mut core, mut profiler, mut pass, .{ slot: SHELTER_SLOT })
+    pass.end(mut encoder)
+}
+
+/// Draws what falls, over all that is in the scene.
+pub fn ShelterMap.draw_falling(
+    s: ShelterMap, mut core: Core, mut profiler: Profiler, mut pass: ig.gpu.RenderPass, mut bound: Bound,
+) {
+    for (pipe, count) in [(Pipe.RainMain, s.rain), (Pipe.SnowMain, s.snow)] {
+        if count == 0 { continue }
+        if core.pipe(pipe) is .Some(pipeline) {
+            bound.pipeline(mut pass, pipeline)
+            pass.draw(6, count)
+            profiler.draw(2 * count.to_u64(), count.to_u64())
+        }
+    }
+}
+
+pub fn ShelterMap.walk(s: ShelterMap, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) { s.held.walk(mut walk, gpu, .Shadows) }

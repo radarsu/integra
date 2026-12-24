@@ -1,0 +1,148 @@
+/// What a frame's local lights come to, seen from its camera: each flickered, faded with its distance, and ranked
+/// by how much it matters.
+///
+/// A frame hands in two kinds (`data/lights.blood`): `PointLight`s, plain and taken as they are (a spark, a flash of
+/// lightning), and `Lamp`s, lights that stay where they are (a lantern, a lit window, a hearth seen through a door).
+/// All of them fade out over the last part of `Settings.lamp_distance`, so a light leaving the reach dims away rather
+/// than popping. What is made of the ranked list:
+///
+/// - `High`: every pixel reads the lights of its own cluster (`clusters.blood`), and the few lamps that matter most of
+///   those that ask cast shadows (`heroes.blood`).
+/// - `Fallback`: the few most important are in the scene's own block (`steady.blood`).
+namespace ig.render
+
+/// The most lights a frame's clusters list (the most important; the rest light nothing).
+pub const MAX_CLUSTERED: u64 = 1024
+/// How far one light must outrank another to take its place (a `Fallback` slot, a hero shadow's tile), as a factor.
+pub const LIGHT_HOLD: f32 = 1.5
+/// What a light still matches itself by from frame to frame: how far it may move, metres.
+priv const SAME_LIGHT: f32 = 0.75
+/// Where the distance fade starts, as a share of the lamps' reach.
+priv const FADE_FROM: f32 = 0.6
+
+/// How much a light of `brightness` (colour × intensity, its strongest channel) and `radius` matters seen from `d2`
+/// square metres away.
+@inline
+pub fn importance(brightness: f32, radius: f32, d2: f32) -> f32 {
+    brightness * (radius * radius) / (d2 + radius * radius)
+}
+
+/// A lamp's flicker at `time` seconds, a factor about 1 (at most `flicker` × a fifth either way): as a flame behind
+/// paper wavers.
+pub fn lamp_flicker(flicker: f32, seed: u32, time: f32) -> f32 {
+    if flicker <= 0.0 { return 1.0 }
+    1.0 + flicker.min(1.0) * 0.2 * waver(seed, time)
+}
+
+/// How a flame of `seed` wavers at `time` seconds: an irregular wave in -1..1 (three sines of incommensurate rates,
+/// phased by the seed), the same for the same seed and time. A caller drawing a flame's own glow (a lantern's paper,
+/// a carving's ink) with the seed of its light wavers in step with it, and one wanting it faster or slower scales the
+/// time it asks at.
+pub fn waver(seed: u32, time: f32) -> f32 {
+    let p = (seed.wrapping_mul(0x9e37_79b9) >> 8).to_f32() / 16777216.0 * std.f32.TAU
+    let t = time % 3600.0
+    0.5 * ig.math.sin(t * 7.3 + p) + 0.3 * ig.math.sin(t * 13.1 + p * 2.7) + 0.2 * ig.math.sin(t * 23.7 + p * 4.1)
+}
+
+/// The share of a light's own light left at `d` metres from the camera when lights reach `reach` metres: 1, fading to
+/// nothing over the last part.
+pub fn distance_fade(d: f32, reach: f32) -> f32 {
+    let from = reach * FADE_FROM
+    if d <= from { return 1.0 }
+    let t = ((d - from) / (reach - from).max(1e-3)).clamp(0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// One frame's lights as the shaders read them, the most important first.
+pub struct Gathered {
+    lights: Vec<GpuLight> = []
+    importance: Vec<f32> = []
+    /// Which of them ask for a hero shadow.
+    shadow: Vec<bool> = []
+    /// The lights in the order they came, while they are ranked.
+    priv came: Vec<Came> = []
+    priv ranks: DepthOrder = DepthOrder {}
+}
+
+@derive(Copy)
+priv struct Came { light: GpuLight, shadow: bool }
+
+/// Where lights are seen from, when, and how far they reach.
+@derive(Copy)
+pub struct LightView { eye: ig.math.Vec3, time: f32, reach: f32 }
+
+/// Every light flickered and faded as it is seen at `view`, those that still light anything and reach into `visible`
+/// (a sphere's centre and radius), most important first; equal ones keep the order they came in.
+pub fn Gathered.gather(
+    mut g: Gathered,
+    points: [PointLight],
+    lamps: [Lamp],
+    view: LightView,
+    visible: |ig.math.Vec3, f32| -> bool,
+) {
+    g.came.clear()
+    g.ranks.clear()
+    for light in points {
+        let (fade, d2) = left_at(light, view) ?? continue
+        let strength = light.intensity * fade
+        if strength > 0.0 && visible(light.position, light.radius) { g.add(light, strength, d2, .None) }
+    }
+    for lamp in lamps {
+        let light = lamp.light
+        let (fade, d2) = left_at(light, view) ?? continue
+        let strength = light.intensity * lamp_flicker(lamp.flicker, lamp.seed, view.time) * fade
+        if strength > 0.0 && visible(light.position, light.radius) { g.add(light, strength, d2, .Some(lamp)) }
+    }
+    g.ranks.sort()
+    g.lights.clear()
+    g.importance.clear()
+    g.shadow.clear()
+    for i in 0..g.ranks.len() {
+        let came = g.came[g.ranks.index(i).to_u64()]
+        g.lights.push(came.light)
+        g.importance.push(g.ranks.key(i))
+        g.shadow.push(came.shadow)
+    }
+}
+
+/// The share of a light's own light left where it is seen from, and how far that is, squared; none out of reach, or if
+/// it lights nothing.
+@inline
+priv fn left_at(light: PointLight, view: LightView) -> Option<(f32, f32)> {
+    if !(light.radius > 0.0 && light.intensity > 0.0 && light.position.is_finite()) { return .None }
+    let d2 = light.position.sub(view.eye).length_squared()
+    if d2 >= view.reach * view.reach { return .None }
+    .Some((distance_fade(d2.sqrt(), view.reach), d2))
+}
+
+priv fn Gathered.add(mut g: Gathered, light: PointLight, strength: f32, d2: f32, lamp: Option<Lamp>) {
+    let c = ig.math.Vec3 {
+        x: light.color.x.max(0.0) * strength, y: light.color.y.max(0.0) * strength
+        z: light.color.z.max(0.0) * strength
+    }
+    let brightness = 0.0f32.max(c.x).max(c.y).max(c.z)
+    if brightness <= 0.0 { return }
+    let made = GpuLight {
+        position: light.position, radius: light.radius, color: c, axis: .{ x: 0.0, y: -1.0, z: 0.0 }, outer: -2.0
+        tile: -1.0
+    }
+    let shadow = false
+    if lamp is .Some(lamp) {
+        shadow = lamp.shadow
+        if lamp.shape == .Paper { made.shape = 1.0 }
+        if lamp.cone is .Some(cone) {
+            let inner = ig.math.cos(cone.inner.min(cone.outer))
+            made.axis = cone.direction.normalize_or_zero()
+            made.outer = ig.math.cos(cone.outer)
+            made.fade = 1.0 / (inner - made.outer).max(1e-3)
+        }
+    }
+    g.ranks.push(importance(brightness, light.radius, d2), g.came.len().to_u32())
+    g.came.push(.{ light: made, shadow })
+}
+
+/// Whether two are the same light a frame apart.
+@inline
+priv fn same_light(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
+    a.sub(b).length_squared() < SAME_LIGHT * SAME_LIGHT
+}

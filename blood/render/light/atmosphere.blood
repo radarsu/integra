@@ -1,0 +1,597 @@
+/// The air as physics has it: a planet's atmosphere (air molecules, aerosols, ozone, and a dense haze lying low over
+/// the ground), the sun and the moon above it, and everything a frame's light is derived from them by: the key light's
+/// colour and strength, the sky's colours, the ambient light, the exposure and the night's grade. One model, so a time
+/// of day is a sun's `Bearing` and nothing else: no colours are matched by hand per time.
+///
+/// - **The medium** (Hillaire, *A Scalable and Production Ready Sky and Atmosphere Rendering Technique*, 2020):
+///   Rayleigh scattering, aerosols, ozone absorbing in a band high up (the blue of the blue hour), and the ground haze:
+///   `Fog.haze` per metre at height 0, thinning by e every `HAZE_HEIGHT`, made of the same aerosols. Dusty air is
+///   turbid with an aerosol that drinks blue; humid air is turbid and white; crisp air is clear; a misty wood holds
+///   its mist low.
+/// - **On the CPU**, here: small tables of the transmittance and of multiple scattering, and the sky's radiance in any
+///   direction, single scattering plus Hillaire's multiple-scattering term. They give the key light, what `Fallback`
+///   draws as its sky, the ambient light on every tier, and the exposure.
+/// - **On the GPU** (`High`, `air.blood`): the same model in lookup tables, sampled more finely, for the CPU's are
+///   rebuilt within a frame when the air changes. A test holds the CPU's light within reach of the GPU's sampling.
+/// - **Night**: the moon is a second light in the same air, dimmer by `LUNAR`; when the sun is down it becomes the key
+///   light. The exposure adapts but not all the way, so dusk and night read darker than the day, with a cooler, less
+///   saturated grade, against which warm lamps read.
+///
+/// The tables of the last few airs asked for are kept, so asking for the same air every frame costs a lookup; a moving
+/// sun costs only the sky's sampling.
+namespace ig.render
+
+/// Earth's radius, and where the atmosphere ends, km from the planet's centre.
+priv const GROUND_RADIUS: f32 = 6360.0
+priv const TOP_RADIUS: f32 = 6460.0
+/// Scale heights, km: density falls by e every so much.
+priv const RAYLEIGH_HEIGHT: f32 = 8.0
+priv const MIE_HEIGHT: f32 = 1.2
+/// The ground haze's (`HAZE_FALLOFF` in common.wgsl is its inverse in metres).
+priv const HAZE_HEIGHT: f32 = 0.25
+/// How much of the ground haze the sky and the sunlight go through, against all of it lying between the eye and the
+/// land: haze is drawn thicker over the land than it would be overhead, so near and far separate while the sky stays
+/// blue and the sun bright. Must match `HAZE_SKY_SHARE` in air.wgsl.
+priv const HAZE_SKY_SHARE: f32 = 0.2
+/// Ozone's band: its peak's altitude and its half-width, km.
+priv const OZONE_CENTRE: f32 = 25.0
+priv const OZONE_WIDTH: f32 = 15.0
+/// Earth's Rayleigh scattering at sea level, a clear day's aerosol extinction there, and ozone's absorption at its
+/// peak, per km.
+priv const EARTH_RAYLEIGH: ig.math.Vec3 = ig.math.Vec3 { x: 5.802e-3, y: 13.558e-3, z: 33.1e-3 }
+priv const EARTH_AEROSOL: f32 = 4.44e-3
+priv const EARTH_OZONE: ig.math.Vec3 = ig.math.Vec3 { x: 0.65e-3, y: 1.881e-3, z: 0.085e-3 }
+/// The sun's irradiance above the air (relative units, as `DirectionalLight`'s).
+priv const SOLAR: ig.math.Vec3 = ig.math.Vec3 { x: 7.0, y: 7.0, z: 7.0 }
+/// A full moon's, as a share of it (brighter than Earth's, so the night is lit rather than black).
+priv const LUNAR: f32 = 0.004
+/// The night sky's own radiance (airglow, unresolved stars), everywhere above the horizon.
+priv const NIGHT_GLOW: ig.math.Vec3 = ig.math.Vec3 { x: 0.0011, y: 0.0016, z: 0.0032 }
+/// Where the derived light is taken, km from the planet's centre: a valley's floor.
+priv const VIEW_RADIUS: f32 = GROUND_RADIUS + 0.02
+/// The angular radius of the sun's disc, radians: how far it sinks before the planet hides it.
+priv const DISC_RADIUS: f32 = 0.0047
+/// How much of the change of light the exposure follows (1: every scene as bright as a clear noon; 0: none).
+priv const ADAPTATION: f32 = 0.72
+/// The most the exposure is lifted, stops.
+priv const MOST_LIFT: f32 = 6.5
+/// How much darker, stops, it is held once the lamps are lit: the blue hour kept dark enough for warm lamps and
+/// windows to read against it.
+priv const LAMPLIT_DARKEN: f32 = 1.5
+/// The key light switches from the sun to the moon this far below the horizon, degrees; the moon's light then grows
+/// over `MOON_RISE` more degrees of the sun's setting.
+priv const MOON_KEY: f32 = -1.0
+priv const MOON_RISE: f32 = 6.0
+/// The sun's elevations, degrees, over which the lamps are lit as it sets.
+priv const LAMPS_UNLIT: f32 = 6.0
+priv const LAMPS_LIT: f32 = -2.0
+/// The share of the key light a cloud's base passes on downwards (for the ambient light).
+priv const CLOUD_THROUGH: f32 = 0.08
+
+// The medium ----------------------------------------------------------------------------------------
+
+/// The atmosphere as coefficients, per km at the bottom of each layer.
+@derive(Copy, Eq)
+pub struct AirMedium {
+    rayleigh: ig.math.Vec3
+    /// Aerosols' scattering and their (grey) extinction.
+    mie_scatter: ig.math.Vec3
+    mie_extinction: f32
+    ozone: ig.math.Vec3
+    /// The ground haze's (grey) extinction at height 0.
+    haze: f32
+    albedo: ig.math.Vec3
+    g: f32
+    ground: ig.math.Vec3
+}
+
+priv fn at_least_none(v: f32) -> f32 { if v.is_finite() { v.max(0.0) } else { 0.0 } }
+
+/// Each a share: 0..1.
+priv fn as_shares(v: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.vec3(at_least_none(v.x).min(1.0), at_least_none(v.y).min(1.0), at_least_none(v.z).min(1.0))
+}
+
+pub fn AirMedium.of(a: Atmosphere, haze_per_metre: f32) -> AirMedium {
+    let albedo = as_shares(a.aerosol)
+    let mie = EARTH_AEROSOL * at_least_none(a.turbidity)
+    AirMedium {
+        rayleigh: EARTH_RAYLEIGH.scale(at_least_none(a.rayleigh)), mie_scatter: albedo.scale(mie), mie_extinction: mie
+        ozone: EARTH_OZONE.scale(at_least_none(a.ozone)), haze: at_least_none(haze_per_metre) * 1000.0, albedo
+        g: a.anisotropy.clamp(0.0, 0.95), ground: as_shares(a.ground)
+    }
+}
+
+/// The air at one altitude: what its molecules scatter, what its aerosols and haze do, and what all of it stops.
+@derive(Copy)
+priv struct AirAt { rayleigh: ig.math.Vec3, aerosol: ig.math.Vec3, extinction: ig.math.Vec3 }
+
+/// At `h` km, as the sky and the sunlight see it (with `HAZE_SKY_SHARE` of the haze).
+@inline
+priv fn AirMedium.at(medium: AirMedium, h: f32) -> AirAt {
+    let h = h.max(0.0)
+    let m = ig.math.exp(-h / MIE_HEIGHT)
+    let z = ig.math.exp(-h / HAZE_HEIGHT) * HAZE_SKY_SHARE
+    let o = (1.0 - (h - OZONE_CENTRE).abs() / OZONE_WIDTH).max(0.0)
+    let rayleigh = medium.rayleigh.scale(ig.math.exp(-h / RAYLEIGH_HEIGHT))
+    let grey = medium.mie_extinction * m + medium.haze * z
+    AirAt {
+        rayleigh
+        aerosol: medium.mie_scatter.scale(m).add(medium.albedo.scale(medium.haze).scale(z))
+        extinction: rayleigh.add(ig.math.Vec3.splat(grey)).add(medium.ozone.scale(o))
+    }
+}
+
+/// How far a ray from radius `r`, its cosine from the zenith `mu`, goes in the air, and whether the ground ends it.
+@inline
+priv fn way_through(r: f32, mu: f32) -> (f32, bool) {
+    let below = r * r * (mu * mu - 1.0) + GROUND_RADIUS * GROUND_RADIUS
+    if mu < 0.0 && below >= 0.0 { return ((-r * mu - below.sqrt()).max(0.0), true) }
+    let above = r * r * (mu * mu - 1.0) + TOP_RADIUS * TOP_RADIUS
+    ((-r * mu + above.max(0.0).sqrt()).max(0.0), false)
+}
+
+/// The cosine from the zenith of the horizon seen from radius `r`.
+@inline
+priv fn horizon_from(r: f32) -> f32 {
+    let share = GROUND_RADIUS / r
+    -(1.0 - share * share).max(0.0).sqrt()
+}
+
+/// Henyey–Greenstein's phase function.
+@inline
+priv fn phase_hg(cosine: f32, g: f32) -> f32 {
+    (1.0 - g * g) / (4.0 * std.f32.PI * ig.math.powf((1.0 + g * g - 2.0 * g * cosine).max(1e-4), 1.5))
+}
+
+@inline
+priv fn phase_rayleigh(cosine: f32) -> f32 { 3.0 / (16.0 * std.f32.PI) * (1.0 + cosine * cosine) }
+
+@inline
+priv fn light_luminance(c: ig.math.Vec3) -> f32 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+
+/// `1 - e^-x·d` over `x`, a channel each: what scatters along a step of `d` km is seen of through `x` per km.
+@inline
+priv fn seen_through(extinction: ig.math.Vec3, left: ig.math.Vec3, d: f32) -> ig.math.Vec3 {
+    ig.math.vec3(
+        if extinction.x > 1e-9 { (1.0 - left.x) / extinction.x } else { d }
+        if extinction.y > 1e-9 { (1.0 - left.y) / extinction.y } else { d }
+        if extinction.z > 1e-9 { (1.0 - left.z) / extinction.z } else { d }
+    )
+}
+
+/// What is left of light through `depth`, a channel each.
+@inline
+priv fn left_after(depth: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.vec3(ig.math.exp(-depth.x), ig.math.exp(-depth.y), ig.math.exp(-depth.z))
+}
+
+/// Step `i` of `steps` along a ray `length` long: its middle, and how long it is. Shortest where the ray starts.
+@inline
+priv fn ray_step(i: u64, steps: u64, length: f32) -> (f32, f32) {
+    let a = i.to_f32() / steps.to_f32()
+    let b = (i + 1).to_f32() / steps.to_f32()
+    let middle = 0.5 * (a + b)
+    (length * (middle * middle), length * (b * b - a * a))
+}
+
+// The tables ----------------------------------------------------------------------------------------
+
+/// The tables' height axis, 0..1 to km above the ground (dense low down, where the haze is), and back. Must match
+/// `air_height` in air.wgsl.
+priv fn height_of(v: f32) -> f32 { (TOP_RADIUS - GROUND_RADIUS) * (v * v * (v * v)) }
+@inline
+priv fn v_of_height(h: f32) -> f32 {
+    // (Its fourth root; two square roots are a quarter of a power's cost, and round to the same.)
+    (h / (TOP_RADIUS - GROUND_RADIUS)).clamp(0.0, 1.0).to_f64().sqrt().sqrt().to_f32()
+}
+
+/// The transmittance table's direction axis, 0..1 to the cosine from the zenith (dense at the horizon), and back. Must
+/// match `air_mu` in air.wgsl.
+priv fn mu_of(u: f32) -> f32 {
+    let x = 2.0 * u - 1.0
+    x * x.abs()
+}
+@inline
+priv fn u_of_mu(mu: f32) -> f32 {
+    let half = 0.5 * mu.abs().sqrt()
+    if mu < 0.0 { 0.5 - half } else { 0.5 + half }
+}
+
+/// How finely the model is integrated: steps along a ray for the transmittance table, rays over the sphere and steps
+/// along each for the multiple-scattering table, and steps along a view ray of the sky.
+@derive(Copy, Eq)
+pub struct AirSampling { transmittance_steps: u64, multiple_rays: u64, multiple_steps: u64, sky_steps: u64 }
+
+/// The CPU's: coarser than the GPU's (air_luts.wgsl) where that costs, so a change of the air (a weather coming in)
+/// rebuilds the tables within a frame.
+priv const CPU_SAMPLING: AirSampling = AirSampling {
+    transmittance_steps: 40, multiple_rays: 32, multiple_steps: 16, sky_steps: 24
+}
+
+/// A table over a square 0..1 a side, sampled bilinearly.
+pub struct AirTable { priv width: u64, priv height: u64, priv cells: Vec<ig.math.Vec3> = [] }
+
+pub fn AirTable.get(t: AirTable, u: f32, v: f32) -> ig.math.Vec3 {
+    let x = u.clamp(0.0, 1.0) * (t.width - 1).to_f32()
+    let y = v.clamp(0.0, 1.0) * (t.height - 1).to_f32()
+    let i = std.num.min(x.to_u64(), t.width - 2)
+    let j = std.num.min(y.to_u64(), t.height - 2)
+    let fx = x - i.to_f32()
+    let at = j * t.width + i
+    let a = t.cells[at]
+    let c = t.cells[at + t.width]
+    let top = a.add(t.cells[at + 1].sub(a).scale(fx))
+    let bottom = c.add(t.cells[at + t.width + 1].sub(c).scale(fx))
+    top.add(bottom.sub(top).scale(y - j.to_f32()))
+}
+
+/// The tables of one medium, shared by every time of day in it: the transmittance from a height in a direction to the
+/// edge of the air (its top, or the ground), and at a height under a sun the isotropic radiance every order of
+/// scattering past the first adds, per unit of scattering and of sunlight.
+pub struct AirTables {
+    medium: AirMedium
+    sampling: AirSampling
+    priv transmittance: AirTable = AirTable { width: 64, height: 32 }
+    priv multiple: AirTable = AirTable { width: 16, height: 16 }
+}
+
+pub fn AirTables.new(medium: AirMedium, sampling: AirSampling) -> AirTables {
+    let t = AirTables { medium, sampling }
+    t.remake(medium)
+    t
+}
+
+/// Made for another medium, in the same memory.
+priv fn AirTables.remake(mut t: AirTables, medium: AirMedium) {
+    t.medium = medium
+    t.transmittance.cells.clear()
+    for j in 0..t.transmittance.height {
+        let r = GROUND_RADIUS + height_of(j.to_f32() / (t.transmittance.height - 1).to_f32())
+        for i in 0..t.transmittance.width {
+            let mu = mu_of(i.to_f32() / (t.transmittance.width - 1).to_f32())
+            t.transmittance.cells.push(way_transmittance(medium, r, mu, t.sampling.transmittance_steps))
+        }
+    }
+    t.multiple.cells.clear()
+    for j in 0..t.multiple.height {
+        let r = GROUND_RADIUS + height_of(j.to_f32() / (t.multiple.height - 1).to_f32())
+        for i in 0..t.multiple.width {
+            let made = t.scattered_again(r, i.to_f32() / (t.multiple.width - 1).to_f32() * 2.0 - 1.0)
+            t.multiple.cells.push(made)
+        }
+    }
+}
+
+priv fn way_transmittance(medium: AirMedium, r: f32, mu: f32, steps: u64) -> ig.math.Vec3 {
+    let (length, _) = way_through(r, mu)
+    let depth = ig.math.Vec3.ZERO
+    for i in 0..steps {
+        let (t, d) = ray_step(i, steps, length)
+        let h = (r * r + t * t + 2.0 * r * mu * t).sqrt() - GROUND_RADIUS
+        depth = depth.add(medium.at(h).extinction.scale(d))
+    }
+    left_after(depth)
+}
+
+/// Sunlight left at a height (`v`, whose horizon is `horizon`) from a sun at the cosine `mu` from the zenith, the
+/// planet's shadow included.
+@inline
+priv fn AirTables.sunlight(t: AirTables, v: f32, horizon: f32, mu: f32) -> ig.math.Vec3 {
+    t.transmittance.get(u_of_mu(mu), v).scale(ig.math.smoothstep(-DISC_RADIUS, DISC_RADIUS, mu - horizon))
+}
+
+/// What of the sunlight reaching the ground at `p` it bounces, per unit of the sun's irradiance.
+priv fn AirTables.bounced(t: AirTables, p: ig.math.Vec3, sun: ig.math.Vec3) -> ig.math.Vec3 {
+    let cosine = sun.dot(p.normalize_or_zero())
+    t.sunlight(0.0, horizon_from(GROUND_RADIUS), cosine).scale(cosine.max(0.0))
+}
+
+priv fn AirTables.scattered_again(t: AirTables, r: f32, mu: f32) -> ig.math.Vec3 {
+    let sun = ig.math.vec3((1.0 - mu * mu).max(0.0).sqrt(), mu, 0.0)
+    let second = ig.math.Vec3.ZERO
+    let transfer = ig.math.Vec3.ZERO
+    let rays = t.sampling.multiple_rays
+    for ray in 0..rays {
+        let w = sphere_direction(ray, rays)
+        let (length, grounded) = way_through(r, w.y)
+        let throughput = ig.math.Vec3.ONE
+        for i in 0..t.sampling.multiple_steps {
+            let (along, d) = ray_step(i, t.sampling.multiple_steps, length)
+            let p = ig.math.vec3(w.x * along, r + w.y * along, w.z * along)
+            let radius = p.length()
+            let up = ig.math.vec3(p.x / radius, p.y / radius, p.z / radius)
+            let air = t.medium.at(radius - GROUND_RADIUS)
+            let lit = t.sunlight(v_of_height(radius - GROUND_RADIUS), horizon_from(radius), sun.dot(up))
+            let scatter = throughput.mul(air.rayleigh.add(air.aerosol))
+            let left = left_after(air.extinction.scale(d))
+            let integral = seen_through(air.extinction, left, d)
+            second = second.add(divided(scatter.mul(lit), 4.0 * std.f32.PI).mul(integral))
+            transfer = transfer.add(scatter.mul(integral))
+            throughput = throughput.mul(left)
+        }
+        if grounded {
+            let bounced = t.bounced(ig.math.vec3(w.x * length, r + w.y * length, w.z * length), sun)
+            second = second.add(divided(throughput.mul(bounced).mul(t.medium.ground), std.f32.PI))
+        }
+    }
+    let n = rays.to_f32()
+    let again = divided(transfer, n)
+    ig.math.vec3(
+        second.x / n / (1.0 - again.x.min(0.99)), second.y / n / (1.0 - again.y.min(0.99))
+        second.z / n / (1.0 - again.z.min(0.99))
+    )
+}
+
+/// The `i`th of `n` directions spread evenly over the sphere (a Fibonacci lattice).
+priv fn sphere_direction(i: u64, n: u64) -> ig.math.Vec3 {
+    let golden = std.f32.PI * (3.0 - 5.0f32.sqrt())
+    let y = 1.0 - 2.0 * (i.to_f32() + 0.5) / n.to_f32()
+    let ring = (1.0 - y * y).max(0.0).sqrt()
+    let (s, c) = ig.math.sin_cos(golden * i.to_f32())
+    ig.math.vec3(c * ring, y, s * ring)
+}
+
+@inline
+priv fn divided(v: ig.math.Vec3, by: f32) -> ig.math.Vec3 { ig.math.vec3(v.x / by, v.y / by, v.z / by) }
+
+// The model -----------------------------------------------------------------------------------------
+
+/// A body above the air: where it stands and its irradiance there.
+@derive(Copy, Eq)
+pub struct AirBody { direction: ig.math.Vec3, irradiance: ig.math.Vec3 }
+
+/// The sky's light in one `Air` and haze.
+@derive(Copy)
+pub struct AirModel {
+    medium: AirMedium
+    sun: AirBody
+    moon: AirBody
+    /// Their light through the air down to the valley's floor.
+    sunlight: DirectionalLight
+    moonlight: DirectionalLight
+    /// The sky's radiance up, at the horizon (across from the sun), and of the ground.
+    zenith: ig.math.Vec3 = ig.math.Vec3.ZERO
+    horizon: ig.math.Vec3 = ig.math.Vec3.ZERO
+    ground: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Irradiance on level ground from the sky alone (no sun or moon disc).
+    sky_irradiance: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+pub fn AirTables.model(t: AirTables, time: Daytime) -> AirModel {
+    let lunar = LUNAR * time.moon_light.clamp(0.0, 1.0)
+    let sun = AirBody { direction: time.sun.direction(), irradiance: SOLAR }
+    let moon = AirBody { direction: time.moon.direction(), irradiance: SOLAR.scale(lunar) }
+    let m = AirModel { medium: t.medium, sun, moon, sunlight: t.through(sun), moonlight: t.through(moon) }
+    m.zenith = t.radiance(m, ig.math.Vec3.UP)
+    let across = Bearing.of(sun.direction).azimuth + 90.0
+    let one = t.radiance(m, Bearing { elevation: 3.0, azimuth: across }.direction())
+    let other = t.radiance(m, Bearing { elevation: 3.0, azimuth: across + 180.0 }.direction())
+    m.horizon = one.add(other).scale(0.5)
+    // A coarse cosine-weighted quadrature.
+    let sky = ig.math.Vec3.ZERO
+    let weight: f32 = 0.0
+    for i in 0..64 {
+        let d = sphere_direction(i, 64)
+        if d.y <= 0.0 { continue }
+        sky = sky.add(t.radiance(m, d).scale(d.y))
+        weight += d.y
+    }
+    m.sky_irradiance = divided(sky, weight.max(1e-6)).scale(std.f32.PI)
+    let level = m.sky_irradiance.add(m.sunlight.rgb().scale(sun.direction.y.max(0.0)))
+        .add(m.moonlight.rgb().scale(moon.direction.y.max(0.0))).mul(t.medium.ground)
+    m.ground = divided(level, std.f32.PI)
+    m
+}
+
+/// A body's light through the air down to the valley's floor.
+priv fn AirTables.through(t: AirTables, body: AirBody) -> DirectionalLight {
+    let v = v_of_height(VIEW_RADIUS - GROUND_RADIUS)
+    let c = body.irradiance.mul(t.sunlight(v, horizon_from(VIEW_RADIUS), body.direction.y))
+    let peak = c.x.max(c.y).max(c.z)
+    DirectionalLight {
+        direction: body.direction, color: if peak > 0.0 { divided(c, peak) } else { ig.math.Vec3.ONE }, intensity: peak
+    }
+}
+
+@inline
+pub fn DirectionalLight.rgb(l: DirectionalLight) -> ig.math.Vec3 { l.color.scale(l.intensity) }
+
+/// The sky's radiance seen from the valley's floor in direction `d` (unit), the sun's and the moon's discs left out.
+/// Must match `sky_view` in air_luts.wgsl.
+pub fn AirTables.radiance(t: AirTables, m: AirModel, d: ig.math.Vec3) -> ig.math.Vec3 {
+    let (length, grounded) = way_through(VIEW_RADIUS, d.y)
+    let toward_sun = d.dot(m.sun.direction)
+    let toward_moon = d.dot(m.moon.direction)
+    let sun_rayleigh = phase_rayleigh(toward_sun)
+    let moon_rayleigh = phase_rayleigh(toward_moon)
+    let sun_mie = phase_hg(toward_sun, m.medium.g)
+    let moon_mie = phase_hg(toward_moon, m.medium.g)
+    let light = ig.math.Vec3.ZERO
+    let throughput = ig.math.Vec3.ONE
+    for i in 0..t.sampling.sky_steps {
+        let (along, step) = ray_step(i, t.sampling.sky_steps, length)
+        let p = ig.math.vec3(d.x * along, VIEW_RADIUS + d.y * along, d.z * along)
+        let radius = p.length()
+        let up = ig.math.vec3(p.x / radius, p.y / radius, p.z / radius)
+        let air = t.medium.at(radius - GROUND_RADIUS)
+        let v = v_of_height(radius - GROUND_RADIUS)
+        let horizon = horizon_from(radius)
+        let source = t.scattered(m.sun, air, up, v, horizon, sun_rayleigh, sun_mie)
+            .add(t.scattered(m.moon, air, up, v, horizon, moon_rayleigh, moon_mie))
+        let left = left_after(air.extinction.scale(step))
+        light = light.add(throughput.mul(source).mul(seen_through(air.extinction, left, step)))
+        throughput = throughput.mul(left)
+    }
+    if grounded {
+        let p = ig.math.vec3(d.x * length, VIEW_RADIUS + d.y * length, d.z * length)
+        for body in [m.sun, m.moon] {
+            let bounced = throughput.mul(body.irradiance).mul(t.bounced(p, body.direction))
+            light = light.add(divided(bounced.mul(m.medium.ground), std.f32.PI))
+        }
+    }
+    light.add(NIGHT_GLOW.scale(ig.math.smoothstep(-0.05, 0.05, d.y)))
+}
+
+/// What of a body's light the air at a point scatters towards the eye.
+@inline
+priv fn AirTables.scattered(
+    t: AirTables, body: AirBody, air: AirAt, up: ig.math.Vec3, v: f32, horizon: f32, rayleigh: f32, mie: f32,
+) -> ig.math.Vec3 {
+    let mu = body.direction.dot(up)
+    let lit = t.sunlight(v, horizon, mu)
+    let again = t.multiple.get(mu * 0.5 + 0.5, v)
+    body.irradiance.mul(
+        air.rayleigh.mul(lit.scale(rayleigh).add(again)).add(air.aerosol.mul(lit.scale(mie).add(again)))
+    )
+}
+
+/// Luminance of the irradiance on level ground: sky, sun and moon.
+priv fn AirModel.level_light(m: AirModel) -> f32 {
+    light_luminance(m.sky_irradiance)
+        + m.sunlight.intensity * light_luminance(m.sunlight.color) * m.sun.direction.y.max(0.0)
+        + m.moonlight.intensity * light_luminance(m.moonlight.color) * m.moon.direction.y.max(0.0)
+}
+
+/// How far `sky`'s zenith and horizon were moved off the model's own (by the weather), per channel; 1 when nothing
+/// changed them.
+pub fn AirModel.sky_scale(m: AirModel, sky: Sky) -> (ig.math.Vec3, ig.math.Vec3) {
+    (moved_off(sky.zenith, m.zenith), moved_off(sky.horizon, m.horizon))
+}
+
+priv fn moved_off(a: ig.math.Vec3, b: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.vec3(
+        if b.x > 1e-8 { (a.x / b.x).clamp(0.0, 4.0) } else { 1.0 }
+        if b.y > 1e-8 { (a.y / b.y).clamp(0.0, 4.0) } else { 1.0 }
+        if b.z > 1e-8 { (a.z / b.z).clamp(0.0, 4.0) } else { 1.0 }
+    )
+}
+
+/// The physical sky's radiance in direction `d` for the ambient light under `sky`: the model's, scaled by how far the
+/// colours were moved off its own, and greyed where clouds cover it.
+pub fn AirTables.ambient(t: AirTables, m: AirModel, sky: Sky, d: ig.math.Vec3) -> ig.math.Vec3 {
+    let (zenith, horizon) = m.sky_scale(sky)
+    let down = 1.0 - d.y.clamp(0.0, 1.0)
+    let up = 1.0 - down * down * down
+    let clear = t.radiance(m, d).mul(horizon.add(zenith.sub(horizon).scale(up)))
+    // Cloud seen from below: grey, as bright as the sky and the key light shining through it.
+    let through = light_luminance(m.sunlight.rgb()) * m.sun.direction.y.max(0.0) * CLOUD_THROUGH / std.f32.PI
+    let base = light_luminance(clear) * 0.7 + through
+    let cover = sky.clouds.coverage.clamp(0.0, 1.0) * ig.math.smoothstep(0.0, 0.25, d.y)
+    clear.add(ig.math.Vec3.splat(base).sub(clear).scale(cover))
+}
+
+// What is kept --------------------------------------------------------------------------------------
+
+/// How many models, and media, are kept.
+priv const KEPT_AIRS: u64 = 4
+
+/// The models of the last few airs asked for, and their tables. Whoever derives a frame's light from the air keeps
+/// one (the renderer has its own).
+pub struct AirModels {
+    priv tables: Vec<AirTables> = []
+    priv models: Vec<KeptAir> = []
+    /// Which of each is replaced next.
+    priv next_tables: u64 = 0
+    priv next_model: u64 = 0
+    /// The irradiance on level ground a clear noon gives: what the exposure adapts towards.
+    priv reference: Option<f32> = .None
+}
+
+priv struct KeptAir { air: Air, haze: u32, tables: u64, model: AirModel }
+
+/// The haze density as the tables are keyed by: to about 2%, so a haze that changes every frame, as a weather comes
+/// and goes, rebuilds them only every few percent.
+priv fn haze_key(haze: f32) -> u32 {
+    if haze.is_finite() && haze > 1e-7 { ((ig.math.ln(haze) + 20.0) * 50.0).round().to_u32() + 1 } else { 0 }
+}
+
+/// Which model is `air`'s with a ground haze of `haze` per metre, built the first time it is asked for.
+priv fn AirModels.find(mut a: AirModels, air: Air, haze: f32) -> u64 {
+    let key = haze_key(haze)
+    for i in 0..a.models.len() { if a.models[i].haze == key && a.models[i].air == air { return i } }
+    let haze = if key == 0 { 0.0 } else { ig.math.exp((key - 1).to_f32() / 50.0 - 20.0) }
+    let medium = AirMedium.of(air.atmosphere, haze)
+    let tables = a.tables.len()
+    for i in 0..a.tables.len() { if a.tables[i].medium == medium { tables = i } }
+    if tables == a.tables.len() {
+        if tables < KEPT_AIRS {
+            a.tables.push(AirTables.new(medium, CPU_SAMPLING))
+        } else {
+            tables = a.next_tables
+            a.next_tables = (tables + 1) % KEPT_AIRS
+            a.models.retain(|m| m.tables != tables)
+            a.next_model = 0
+            a.tables[tables].remake(medium)
+        }
+    }
+    let made = KeptAir { air, haze: key, tables, model: a.tables[tables].model(air.time) }
+    if a.models.len() < KEPT_AIRS {
+        a.models.push(made)
+        return a.models.len() - 1
+    }
+    let at = a.next_model
+    a.next_model = (at + 1) % KEPT_AIRS
+    a.models[at] = made
+    at
+}
+
+/// The model of `air` with a ground haze of `haze` per metre.
+pub fn AirModels.of(mut a: AirModels, air: Air, haze: f32) -> AirModel {
+    let at = a.find(air, haze)
+    a.models[at].model
+}
+
+/// Tables and model for `sky`; none without an air.
+pub fn AirModels.sky(mut a: AirModels, sky: Sky, haze: f32) -> Option<(u64, AirModel)> {
+    let air = sky.air ?? return .None
+    let at = a.find(air, haze)
+    .Some((a.models[at].tables, a.models[at].model))
+}
+
+/// The tables `AirModels.sky` names.
+@inline
+pub fn AirModels.tables_at(a: AirModels, i: u64) -> view AirTables { a.tables[i] }
+
+/// Outdoors at `o.time` in `o.atmosphere`: the key light (the sun, or the moon once the sun is down), the sky drawn
+/// from the atmosphere (on `High`; its colours for `Fallback`), the ambient light, the mist and haze, and the grade
+/// with the exposure adapted to the light.
+pub fn AirModels.outdoors(mut a: AirModels, o: Outdoors) -> Lighting {
+    let reference = a.reference ?? {
+        // The sun 45° up in clear air over a light haze.
+        let noon = Air { time: Daytime.sun_at(.{ elevation: 45.0, azimuth: 135.0 }) }
+        a.of(noon, 0.0011).level_light()
+    }
+    a.reference = .Some(reference)
+    let air = Air { atmosphere: o.atmosphere, time: o.time }
+    let m = a.of(air, o.fog.haze)
+    let elevation = o.time.sun.elevation
+    let key = m.sunlight
+    if elevation <= MOON_KEY {
+        let rise = ig.math.smoothstep(MOON_KEY, MOON_KEY - MOON_RISE, elevation)
+        key = DirectionalLight { intensity: m.moonlight.intensity * rise, ..m.moonlight }
+    }
+    // The exposure follows the light part of the way; the darker it is, the cooler and greyer the dim light is graded.
+    let stops = ig.math.ln(m.level_light().max(1e-6) / reference) / 0.6931472
+    let lamps = ig.math.smoothstep(LAMPS_UNLIT, LAMPS_LIT, elevation)
+    // The analytic sky's sun glow: as strong as the aerosols and haze are.
+    let glow = (0.05 + 0.03 * o.atmosphere.turbidity + 40.0 * o.fog.haze).min(0.4) * light_luminance(m.medium.albedo)
+    Lighting {
+        sun: key
+        sky: .{
+            zenith: m.zenith, horizon: m.horizon, ground: m.ground, haze: glow, sun_disc: true, clouds: o.clouds
+            air: .Some(air)
+        }
+        fog: o.fog, rim: 0.6, ambient_occlusion: 0.9, occlusion_radius: 0.6, eye_light: 0.35, lamps
+        grade: .{
+            exposure: o.grade.exposure + (-ADAPTATION * stops).clamp(-1.0, MOST_LIFT) - LAMPLIT_DARKEN * lamps
+            night: ig.math.smoothstep(2.0, 7.0, -stops), ..o.grade
+        }
+    }
+}
+
+/// Outdoors in daylight: the sun at `sun_direction` (towards the sun) in Earth's clear air, fair-weather clouds and a
+/// little haze and mist in the low ground.
+pub fn AirModels.daylight(mut a: AirModels, sun_direction: ig.math.Vec3) -> Lighting {
+    a.outdoors(Outdoors.fair(Daytime.sun_at(Bearing.of(sun_direction))))
+}

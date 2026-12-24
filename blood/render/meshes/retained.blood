@@ -1,0 +1,222 @@
+/// A retained placement set: its instances as culling keeps them, and what of them is on the GPU.
+///
+/// What a set holds there depends on what draws it: a merged one its vertices; one with levels of detail its
+/// instances for the GPU to pick from (or each level's own, `lods.blood`); a single placement nothing (those share
+/// a buffer, `Singles`); any other its instances, and where the GPU culls many of them the spheres round their
+/// clusters.
+namespace ig.render
+
+/// The mesh of a set whose levels draw none.
+pub const NO_MESH: MeshId = MeshId { index: 0xffff_ffff }
+
+/// A set; a released one stays as an empty entry.
+pub struct Retained {
+    live: bool = false
+    /// Its mesh (an LOD set's first; its bounds are round all of them).
+    mesh: MeshId = NO_MESH
+    /// Drawn at levels of detail: its one LOD set, else none.
+    lods: Vec<LodSet> = []
+    set: InstanceSet = InstanceSet { local_bounds: ig.math.Vec4 {} }
+    /// Its instances in stored order.
+    buffer: Option<InstanceBuffer> = .None
+    /// The spheres round its clusters.
+    clusters: Option<InstanceBuffer> = .None
+    merged: Option<Merged> = .None
+    /// The instances of views that see it in too many pieces, made for the first view that needs it.
+    packed: Option<InstanceBuffer> = .None
+    /// What each view draws of it, and the views it was planned for ([[FrameViews]]'s stamp).
+    views: Vec<ViewPlan> = []
+    priv planned: u64 = 0
+}
+
+/// `count` instances' room, exactly: there are many sets, most of them small.
+priv fn sized_instances(mut core: Core, label: str, count: u64, also: u32) -> InstanceBuffer {
+    let usage = ig.gpu.BufferUsage.VERTEX | ig.gpu.BufferUsage.COPY_DST | also
+    let size = std.num.max(count, 1) * ig.gpu.Packed.size<MeshInstance>()
+    InstanceBuffer {
+        buffer: core.gpu.create_buffer(.{ label: label.clone(), size, usage }), label: label.clone(), size, usage
+    }
+}
+
+/// Puts on the GPU what draws the set as it is now; merged where `merge` is its mesh's source and it may be.
+pub fn Retained.upload(mut r: Retained, mut core: Core, merge: Option<MergeSource>) needs { ig.gpu.Driver } {
+    if r.merged is .Some(old) { old.destroy(mut core) }
+    r.merged = if merge is .Some(source) { source.merge(mut core, r.set.data) } else { .None }
+    // Levels picked on the CPU have buffers of their own, merged vertices need no transforms, and single placements
+    // share a buffer.
+    let own = if r.lods.is_empty() {
+        r.merged.is_none() && r.set.len() > 1
+    } else {
+        core.is_high() && r.set.len() >= LOD_GPU_MIN
+    }
+    let held = r.buffer.take()
+    if own {
+        let also = if core.is_high() { ig.gpu.BufferUsage.STORAGE } else { 0 }
+        let buffer = move held ?? sized_instances(mut core, "retained mesh instances", r.set.len(), also)
+        let _ = buffer.upload(mut core, r.set.data)
+        r.buffer = .Some(move buffer)
+    } else if move held is .Some(buffer) {
+        core.gpu.destroy_buffer(buffer.buffer)
+    }
+    let spheres = r.clusters.take()
+    if core.is_high() && r.merged.is_none() && r.set.len() >= MIN_CLUSTERED_INSTANCES {
+        let also = ig.gpu.BufferUsage.STORAGE
+        let buffer = move spheres ?? InstanceBuffer.new<ig.math.Vec4>(mut core, "retained cluster bounds", also)
+        let all: Vec<ig.math.Vec4> = [c.sphere for c in r.set.clusters]
+        let _ = buffer.upload(mut core, all)
+        r.clusters = .Some(move buffer)
+    } else if move spheres is .Some(buffer) {
+        core.gpu.destroy_buffer(buffer.buffer)
+    }
+    r.planned = 0
+}
+
+/// It holds `data` from now on.
+pub fn Retained.replace(mut r: Retained, mut core: Core, merge: Option<MergeSource>, data: [MeshInstance])
+    needs { ig.gpu.Driver } {
+    r.set.replace(data)
+    if !r.lods.is_empty() { r.lods[0].replaced(mut core, r.set) }
+    r.upload(mut core, merge)
+}
+
+/// Writes `data` over its instances from `first`, in the caller's order: only what that changes is sent.
+pub fn Retained.write(
+    mut r: Retained, mut core: Core, merge: Option<MergeSource>, first: u64, data: [MeshInstance],
+) needs { ig.gpu.Driver } requires first + data.len() <= r.set.len() {
+    // It is stored in Morton order: the caller's run lands in runs of its own.
+    let runs: Vec<Span> = []
+    r.set.write(first, data, mut runs)
+    if r.clusters is .Some(clusters) { r.set.write_clusters(mut core, clusters.buffer, runs) }
+    if !r.lods.is_empty() { r.lods[0].written(r.set) }
+    r.planned = 0
+    if r.merged is .Some(merged) {
+        let gloss = r.set.data[0].gloss
+        if merge is .None || r.set.data.any({ i => i.gloss != gloss || i.dissolved != 0.0 || i.gives_way != 0.0 }) {
+            // They have to be told apart from now on.
+            let all = r.set.in_callers_order()
+            r.replace(mut core, merge, all)
+            return
+        }
+        if merge is .Some(source) {
+            // Sending a gap again makes its vertices again first.
+            let cost = source.vertices.len() * (2 * ig.gpu.Packed.size<MeshVertex>() + source.vertex_bytes())
+            coalesce(mut runs, cost, if merged.streams.is_some() { 4 } else { 1 })
+            for run in runs {
+                let at = run.start.to_u64()
+                let moved: [MeshInstance] = r.set.data[at..run.end.to_u64()]
+                source.write(mut core, merged.geometry.vertices, r.set.len(), moved, at)
+            }
+        }
+    } else if r.buffer is .Some(buffer) {
+        let size = ig.gpu.Packed.size<MeshInstance>()
+        coalesce(mut runs, size, 1)
+        for run in runs {
+            let at = run.start.to_u64()
+            core.write(buffer.buffer, at * size, r.set.data[at..run.end.to_u64()])
+        }
+    }
+}
+
+/// The spheres of the clusters that `dirty` instances are in, sent again.
+pub fn InstanceSet.write_clusters(s: InstanceSet, mut core: Core, buffer: ig.gpu.Buffer, dirty: [Span]) {
+    let size = CLUSTER_SIZE.to_u32()
+    let ranges: Vec<Span> = [Span { start: r.start / size, end: (r.end + size - 1) / size } for r in dirty]
+    coalesce(mut ranges, 16, 1)
+    for range in ranges {
+        let clusters: [Cluster] = s.clusters[range.start.to_u64()..range.end.to_u64()]
+        let spheres: Vec<ig.math.Vec4> = [c.sphere for c in clusters]
+        core.write(buffer, range.start.to_u64() * 16, spheres)
+    }
+}
+
+/// What each view draws of it, worked out again once they changed; `water` is drawn in the camera's alone.
+pub fn Retained.prepare(
+    mut r: Retained, mut core: Core, views: FrameViews, water: bool, mut scratch: Vec<MeshInstance>,
+) {
+    if r.planned == views.stamp { return }
+    r.planned = views.stamp
+    r.set.plan(views.list, r.merged.is_some(), water, mut r.views, mut scratch)
+    if scratch.is_empty() { return }
+    let packed = r.packed.take() ?? InstanceBuffer.new<MeshInstance>(mut core, "compacted mesh instances")
+    let _ = packed.upload(mut core, scratch)
+    r.packed = .Some(move packed)
+}
+
+/// It on a new device, in the order it is stored in.
+pub fn Retained.on(move r: Retained, mut core: Core, merge: Option<MergeSource>) -> Retained needs { ig.gpu.Driver } {
+    let Retained { live, mesh, lods, set, .. } = move r
+    let levels: Vec<LodSet> = []
+    for l in move lods { levels.push(l.on(mut core, set)) }
+    let made = Retained { live, mesh, lods: levels, set }
+    made.upload(mut core, merge)
+    made
+}
+
+pub fn Retained.destroy(r: Retained, mut core: Core) {
+    for lods in r.lods { lods.destroy(mut core) }
+    if r.buffer is .Some(b) { core.gpu.destroy_buffer(b.buffer) }
+    if r.clusters is .Some(b) { core.gpu.destroy_buffer(b.buffer) }
+    if r.packed is .Some(b) { core.gpu.destroy_buffer(b.buffer) }
+    if r.merged is .Some(merged) { merged.destroy(mut core) }
+}
+
+pub fn Retained.walk(r: Retained, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for lods in r.lods { lods.walk(mut walk, gpu) }
+    if r.buffer is .Some(b) { walk.buffer(gpu, .Meshes, b.buffer) }
+    if r.clusters is .Some(b) { walk.buffer(gpu, .Meshes, b.buffer) }
+    if r.packed is .Some(b) { walk.buffer(gpu, .Meshes, b.buffer) }
+    if r.merged is .Some(merged) { merged.geometry.walk(mut walk, gpu, .Meshes) }
+}
+
+// Single placements ----------------------------------------------------------------------------------
+
+/// The frame's sets of one placement, terrain and buildings mostly: their exact spheres side by side, so each view
+/// tests four at once without walking a cluster tree, and their transforms in one buffer.
+pub struct Singles {
+    priv spheres: Vec<ig.math.Vec4> = []
+    /// Per placement, the views that see it.
+    masks: Vec<u16> = []
+    placements: Vec<MeshInstance> = []
+    buffer: InstanceBuffer
+    priv changed: Vec<Span> = []
+}
+
+pub fn Singles.new(mut core: Core) -> Singles {
+    Singles { buffer: InstanceBuffer.new<MeshInstance>(mut core, "single mesh placements") }
+}
+
+/// The frame's next placement, in `sphere`; its place.
+pub fn Singles.push(mut s: Singles, sphere: ig.math.Vec4, at: MeshInstance) -> u32 {
+    let i = s.spheres.len()
+    s.spheres.push(sphere)
+    if i == s.placements.len() {
+        s.placements.push(at)
+    } else if at.same_bits(s.placements[i]) {
+        return i.to_u32()
+    } else {
+        s.placements[i] = at
+    }
+    s.changed.push(.{ start: i.to_u32(), end: i.to_u32() + 1 })
+    i.to_u32()
+}
+
+/// Every placement is in: sends those that changed, and tests all of them against `views`.
+pub fn Singles.prepare(mut s: Singles, mut core: Core, views: [MeshView]) {
+    s.placements.truncate(s.spheres.len())
+    let size = ig.gpu.Packed.size<MeshInstance>()
+    if s.buffer.reserve(mut core, s.placements.len() * size) {
+        core.write(s.buffer.buffer, 0, s.placements)
+    } else {
+        coalesce(mut s.changed, size, 1)
+        for run in s.changed {
+            let at = run.start.to_u64()
+            core.write(s.buffer.buffer, at * size, s.placements[at..run.end.to_u64()])
+        }
+    }
+    s.buffer.len = s.placements.len().to_u32()
+    s.changed.clear()
+    s.masks.clear()
+    s.masks.reserve(s.spheres.len())
+    for _ in 0..s.spheres.len() { s.masks.push(0) }
+    for v: u16 in 0..views.len().to_u16() { views[v.to_u64()].mark(s.spheres, mut s.masks, 1 << v, SWAY_MARGIN) }
+}

@@ -169,7 +169,8 @@ impl Opening {
         let [lo, hi] = self.hole;
         for j in (0..3).filter(|&j| j != k) {
             let keep = INSIDE.min((hi[j] - lo[j]) * 0.5);
-            p[j] = p[j].clamp(lo[j] + keep, hi[j] - keep);
+            // Not `clamp`: rounding may cross the two bounds at the middle of a narrow hole.
+            p[j] = p[j].min(hi[j] - keep).max(lo[j] + keep);
         }
         p
     }

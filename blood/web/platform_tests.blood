@@ -1,0 +1,133 @@
+namespace ig.web
+
+test "a journal is kept on this machine or where it is asked for, never where it is not" {
+    for (query, host, kept) in [
+        ("", "localhost", true), ("", "127.0.0.1", true), ("", "[::1]", true), ("", "play.example", false)
+        ("?journal=1", "play.example", true), ("?a=b&journal", "play.example", true), ("?journal=0", "localhost", false)
+        ("?journals=1", "play.example", false)
+    ] { assert keeps_journal(query, host) == kept }
+}
+
+test "the server's answer to the journal's lines says what became of them" {
+    assert upload_outcome(200, "", 10) == .Taken
+    // An upload whose answer was lost after it was taken.
+    assert upload_outcome(409, r#"{"bytes":10}"#, 10) == .Taken
+    assert upload_outcome(409, r#"{"bytes":7}"#, 10) == .Refused(r#"{"bytes":7}"#)
+    assert upload_outcome(409, "what", 10) == .Refused("what")
+    assert upload_outcome(401, "sign in", 10) == .Retry && upload_outcome(0, "", 10) == .Retry
+    assert upload_outcome(500, "", 10) == .Refused("refused (500)")
+}
+
+test "a page says its query, its data and its memory" {
+    let page = FakePage.new("")
+    provide { Page.Fake(page.share()) } {
+        assert query() == "" && page_data("build") is .None
+        page.give(WINDOW, "location.search", .Words("?hud=demo"))
+        page.answer("documentElement.getAttribute", .Words("abc123"))
+        assert query() == "?hud=demo" && page_data("build") == .Some("abc123")
+        assert page.asked().contains("documentElement.getAttribute(\"data-build\")")
+        page.give(GIVEN, "memory.buffer.byteLength", .Number(12_340_000.0))
+        assert std.json.encode(memory()) == r#"{"js_heap_mb":null,"wasm_mb":12.3}"#
+    }
+    page.close()
+}
+
+// What it sends the server ------------------------------------------------------------------------------
+
+/// Puts `answer` with `status` at `url` of the browser's server.
+priv fn serve_answer(browser: Shared<Mutex<FakeState>>, url: str, status: u32, answer: str) {
+    let bytes: Vec<u8> = std.bytes.of_str(answer)
+    browser.with_mutex { mut b =>
+        let _ = b.served.put(url.clone(), Came { status, bytes: bytes.clone(), why: "" })
+    }
+}
+
+test "a flight log is sent as the account's, and the console says what became of it" {
+    let (page, browser) = (FakePage.new(""), fake_browser())
+    provide { Page.Fake(page.share()), Browser.Fake(browser.share()) } {
+        let (sending, journal) = (Uploads.new(), Journal.new())
+        // Out of reach: the browser's server has no such address.
+        sending.send_flight("{}\n", "token")
+        for (status, answer) in [(200u32, "kept/7.jsonl"), (413, "too long"), (500, "")] {
+            serve_answer(browser, "/api/flight", status, answer)
+            sending.send_flight("{}\n", "token")
+        }
+        browser.with_mutex { mut b => b.is_slow = true }
+        sending.follow(mut journal)
+        assert page.asked().is_empty()
+        browser.with_mutex { mut b => b.is_slow = false }
+        sending.follow(mut journal)
+        assert page.asked() == [
+            "console.warn(\"integra: flight log not sent: the server is out of reach\")"
+            "console.info(\"integra: flight log sent: kept/7.jsonl\")"
+            "console.warn(\"integra: flight log not sent: too long\")"
+            "console.warn(\"integra: flight log not sent: refused (500)\")"
+        ]
+        // Each is answered once.
+        sending.follow(mut journal)
+        assert page.asked().is_empty()
+        assert browser.with_mutex({ mut b => b.fetched.clone() }) == Vec.filled(4, "POST /api/flight")
+    }
+    Shared.release_mutex(move browser)
+    page.close()
+}
+
+test "a client that stopped for good asks for its log to outlive the page, where the browser would take it" {
+    let sent = report("/api/flight", "{}\n", "token", true)
+    assert sent.keepalive && sent.method == "POST" && sent.token == "token" && sent.kind == "application/x-ndjson"
+    assert sent.body == std.bytes.of_str("{}\n")
+    assert !report("/api/flight", "{}\n", "token", false).keepalive
+    let longest = " ".repeat(64 * 1024)
+    assert report("/api/flight", longest, "token", true).keepalive
+    assert !report("/api/flight", "$longest ", "token", true).keepalive
+}
+
+test "a page's journal is named by when it started, sent a piece at a time, and stops where it is refused" {
+    let (page, browser) = (FakePage.new(""), fake_browser())
+    provide { Page.Fake(page.share()), Browser.Fake(browser.share()) } {
+        browser.with_mutex { mut b => b.date_ms = 1_700_000_000_123.0 }
+        let (sending, journal) = (Uploads.new(), Journal.new())
+        page.give(WINDOW, "location.hostname", .Words("play.example"))
+        // Kept nowhere: nothing is sent.
+        assert sending.start_journal(mut journal, []) is .None && !journal.is_recording()
+        sending.send_journal(mut journal, "token")
+        page.give(WINDOW, "location.hostname", .Words("localhost"))
+        page.give(WINDOW, "performance.timeOrigin", .Number(1_700_000_000_000.5))
+        let _ = page.asked()
+        let name = sending.start_journal(mut journal, [("game", ig.kernel.json_str("g"))]) ?? ""
+        assert name == "1700000000123-500000" && journal.is_recording()
+        assert page.asked() == [
+            "console.info(\"integra: keeping this page's journal ($name); `integra replay-client` plays it again\")"
+        ]
+        let first = "/api/journal?page=$name&offset=0"
+        serve_answer(browser, first, 401, "sign in")
+        sending.send_journal(mut journal, "token")
+        // One at a time, however often it is asked.
+        sending.send_journal(mut journal, "token")
+        assert browser.with_mutex({ mut b => std.mem.take(mut b.fetched) }) == ["POST $first"]
+        sending.follow(mut journal)
+        // Not signed in: the same lines again, and taken.
+        serve_answer(browser, first, 200, "")
+        sending.send_journal(mut journal, "token")
+        sending.follow(mut journal)
+        // Nothing new to send.
+        sending.send_journal(mut journal, "token")
+        assert browser.with_mutex({ mut b => std.mem.take(mut b.fetched) }) == ["POST $first"]
+        journal.mark("stall", .Null)
+        sending.send_journal(mut journal, "token")
+        let next = browser.with_mutex { mut b => std.mem.take(mut b.fetched) }
+        assert next.len() == 1 && next[0] != "POST $first"
+        assert next[0].starts_with("POST /api/journal?page=$name&offset=")
+        // The server has no such address any more: tried again later.
+        sending.follow(mut journal)
+        assert journal.is_recording() && page.asked().is_empty()
+        let url: str = next[0][5..].clone()
+        serve_answer(browser, url, 409, r#"{"bytes":3}"#)
+        sending.send_journal(mut journal, "token")
+        sending.follow(mut journal)
+        assert !journal.is_recording()
+        assert page.asked()[0].contains("integra: the journal stopped: the server did not take it: {\"bytes\":3}")
+    }
+    Shared.release_mutex(move browser)
+    page.close()
+}

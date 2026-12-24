@@ -1,0 +1,244 @@
+/// A frame's bodies of gas ([[VfxVolume]], `High` with `Settings.vfx_volumes`) readied and drawn: marched through
+/// for every pixel their boxes cover, at half resolution, in the soft sprites' one order; and the nearest of them
+/// shadowing the scene.
+namespace ig.render
+
+/// The share of a caster's extinction its shadow is cast with: its density as the shadow sees it is smooth, where
+/// the march's is broken by billows, frays and erosion, which take about two thirds of it away.
+priv const CASTER_FILL: f32 = 0.35
+/// How much clearer hot gas is than the soot it cools into (`VOLUME_HOT_CLEAR` in `vfx_volume.wgsl`).
+priv const HOT_CLEAR: f32 = 0.45
+/// Bytes of the block's head (steps across a volume, steps towards the sun) and of a volume's record.
+priv const MARCH_BYTES: u64 = 16
+priv const VOLUME_BYTES: u64 = 256
+/// Pixels the volumes' bounds are widened by, for the upsample's reach.
+priv const VOLUME_PAD: f32 = 4.0
+
+// Shadows -------------------------------------------------------------------------------------------
+
+/// The volumes that shadow the scene from `light` (`volumes_shadow` in `common.wgsl`), the nearest the eye first;
+/// how many. Of each: the rows of its world-to-own-space transform, its shape fitted to a unit ball or an infinite
+/// unit cylinder about y cut at ±1 (a column, at its mean radius); then the way to the light in that space with
+/// its extinction a metre at its heart (negative for a column). The light is dimmed by the density along its way,
+/// integrated in closed form. Rings and volumes that hold no smoke cast none.
+priv fn volume_casters(
+    volumes: [VfxVolume], eye: ig.math.Vec3, light: ig.math.Vec3, mut nearest: DepthOrder, mut out: [ig.math.Mat4; 8],
+) -> u64 {
+    nearest.clear()
+    for i in 0..volumes.len() {
+        let v = volumes[i]
+        if v.shape == .Ring || v.density <= 0.0 || !v.drawable() { continue }
+        let bounds = v.bounds()
+        nearest.push(-(xyz(bounds).sub(eye).length() - bounds.w), i.to_u32())
+    }
+    nearest.sort()
+    nearest.truncate(MAX_CASTERS)
+    for slot in 0..nearest.len() {
+        let v = volumes[nearest.index(slot).to_u64()]
+        let to_local = v.transform.affine_inverse()
+        let column = v.shape == .Column
+        // A column's radius goes from 1 at its foot to `param` at its top: its mean, fitted to 1.
+        let across = if column { 2.0 / (1.0 + v.param.clamp(0.0, 1.0)).max(0.05) } else { 1.0 }
+        let x = to_local.row(0).scale(across)
+        let y = to_local.row(1)
+        let z = to_local.row(2).scale(across)
+        let hot = if v.emissive > 0.0 { v.heat.clamp(0.0, 1.0) } else { 0.0 }
+        let extinction = v.density * CASTER_FILL * (1.0 - v.erosion.clamp(0.0, 1.0)) * (1.0 + (HOT_CLEAR - 1.0) * hot)
+            * v.opacity.clamp(0.0, 1.0)
+        out[slot] = ig.math.Mat4 {
+            x, y, z
+            w: vec4(
+                xyz(x).dot(light), xyz(y).dot(light), xyz(z).dot(light), if column { -extinction } else { extinction }
+            )
+        }
+    }
+    nearest.len()
+}
+
+// What is drawn -------------------------------------------------------------------------------------
+
+/// A volume as the shader reads it: `share` of the setting's steps, its light looked up along `segments`.
+priv fn put_volume(v: VfxVolume, march: Marching, mut to: [u8], at: u64) -> u64 {
+    let t = v.transform
+    let x = xyz(t.x).length()
+    let y = xyz(t.y).length()
+    let z = xyz(t.z).length()
+    // What its noise's scale is counted across: a ball's mean axis; a column's or a ring's across its y.
+    let radius = (if v.shape == .Ball { (x + y + z) / 3.0 } else { (x + z) * 0.5 }).max(1e-6)
+    let mirrored: f32 = if t.determinant3() < 0.0 { -1.0 } else { 1.0 }
+    let next = ig.gpu.put_all([t.affine_inverse(), t], mut to, at)
+    ig.gpu.put_all([
+        extended(v.albedo, v.density), vec4(v.ramp.to_f32(), v.emissive, v.heat, v.time)
+        vec4(v.billows, v.rounded, v.erosion, v.warp), extended(v.drift, v.swirl)
+        vec4(v.shape.index().to_f32(), v.edge, v.hollow, v.param), vec4(v.cooling, v.thinning, v.ragged, v.core)
+        // Its axes over its radius: the noise is read in this, so billows stay round however it is stretched.
+        vec4(x / radius, y / radius, z / radius, radius)
+        vec4(march.share, mirrored, march.segments.to_f32(), v.opacity.clamp(0.0, 1.0))
+    ], mut to, next)
+}
+
+/// What is on the GPU while volumes are drawn: the noise, the records, their group.
+priv struct VolumesHeld { noise: Tex, records: UniformBuffer, group: ig.gpu.BindGroup }
+
+/// A volume in view: its place in the frame's, its claim, its centre's depth along the view, and once it is drawn
+/// the pixels its box covers.
+@derive(Copy)
+priv struct SeenVolume { index: u32, rank: u32, depth: f32, pixels: f32 = 0.0 }
+
+/// A frame's volumes, farthest first.
+pub struct VolumesDrawn {
+    /// One once volumes are on: made with the first frame they are, not with the first volume, so a burst's first
+    /// frame costs no more than its others.
+    priv held: Vec<VolumesHeld> = []
+    priv seen: Vec<SeenVolume> = []
+    priv order: DepthOrder = DepthOrder {}
+    /// Each volume drawn, its centre's depth along the view.
+    depths: Vec<f32> = []
+    /// What of the picture they cover together, -1..1 each way, y up.
+    priv low: ig.math.Vec2 = ig.math.Vec2.ZERO
+    priv high: ig.math.Vec2 = ig.math.Vec2.ZERO
+}
+
+/// This frame's volumes: those in view, the `MAX_VOLUMES` of the first claims (the nearest of a rank first), their
+/// steps held to the settings' budget for a target of `pixels` in the order of their claims.
+pub fn VolumesDrawn.prepare(
+    mut d: VolumesDrawn, mut core: Core, volumes: [VfxVolume], view: ig.math.View
+    sees: |ig.math.Vec3, f32| -> bool, pixels: f32,
+) {
+    let detail = core.settings.vfx_volumes
+    d.depths.clear()
+    if detail == .Off {
+        d.release(mut core)
+        return
+    }
+    if d.held.is_empty() { d.held.push(volumes_held(mut core)) }
+    d.seen.clear()
+    for i in 0..volumes.len() {
+        let v = volumes[i]
+        if !v.drawable() { continue }
+        let bounds = v.bounds()
+        if !sees(xyz(bounds), bounds.w) { continue }
+        d.seen.push(.{ index: i.to_u32(), rank: v.rank, depth: xyz(bounds).sub(view.eye).dot(view.forward) })
+    }
+    if d.seen.is_empty() { return }
+    if d.seen.len() > MAX_VOLUMES {
+        d.seen.sort_by(|a, b| std.Ord.cmp(a.rank, b.rank).then(std.Ord.cmp(a.depth, b.depth)))
+        d.seen.truncate(MAX_VOLUMES)
+    }
+    d.order.clear()
+    for k in 0..d.seen.len() { d.order.push(d.seen[k].depth, k.to_u32()) }
+    d.order.sort()
+    d.low = .{ x: std.f32.INFINITY, y: std.f32.INFINITY }
+    d.high = .{ x: -std.f32.INFINITY, y: -std.f32.INFINITY }
+    for slot in 0..d.order.len() {
+        let k = d.order.index(slot).to_u64()
+        let covered = volumes[d.seen[k].index.to_u64()].covers(view)
+        d.seen[k].pixels = covered.area * pixels
+        d.low = .{ x: d.low.x.min(covered.low.x), y: d.low.y.min(covered.low.y) }
+        d.high = .{ x: d.high.x.max(covered.high.x), y: d.high.y.max(covered.high.y) }
+        d.depths.push(d.seen[k].depth)
+    }
+    d.write(mut core, volumes)
+}
+
+/// Each rank's claim is the pixels its volumes cover: past the frame's budget of marching the first keeps its light
+/// along the ray and its steps the longest, those after it give way first.
+priv fn VolumesDrawn.write(mut d: VolumesDrawn, mut core: Core, volumes: [VfxVolume]) {
+    let detail = core.settings.vfx_volumes
+    let ranks: [u32; 16] = [0; 16]
+    let claims: [f32; 16] = [0.0; 16]
+    let count: u64 = 0
+    for slot in 0..d.order.len() {
+        let s = d.seen[d.order.index(slot).to_u64()]
+        // Its rank's place among those there are, in ascending order.
+        let at: u64 = 0
+        while at < count && ranks[at] < s.rank { at += 1 }
+        if at == count || ranks[at] != s.rank {
+            for i in at..count { let to = count + at - i; ranks[to] = ranks[to - 1]; claims[to] = claims[to - 1] }
+            ranks[at] = s.rank
+            claims[at] = 0.0
+            count += 1
+        }
+        claims[at] += s.pixels
+    }
+    let planned: [Marching; 16] = [Marching {}; 16]
+    detail.plan_ranks(claims[0..count], mut planned)
+    let size = MARCH_BYTES + d.order.len() * VOLUME_BYTES
+    let to = d.held[0].records.stage(size)
+    let (steps, light) = detail.steps()
+    let at = ig.gpu.Packed.put(vec4(steps.to_f32(), light.to_f32(), 0.0, 0.0), mut to, 0)
+    for slot in 0..d.order.len() {
+        let s = d.seen[d.order.index(slot).to_u64()]
+        let rank: u64 = 0
+        while ranks[rank] != s.rank { rank += 1 }
+        at = put_volume(volumes[s.index.to_u64()], planned[rank], mut to, at)
+    }
+    d.held[0].records.send(mut core, 0, size)
+}
+
+/// Lets go of the noise and the records.
+priv fn VolumesDrawn.release(mut d: VolumesDrawn, mut core: Core) {
+    for held in d.held {
+        core.gpu.release(held.group)
+        core.gpu.destroy_texture(held.noise.texture)
+        core.gpu.destroy_buffer(held.records.buffer)
+    }
+    d.held.clear()
+}
+
+/// The pixels of a picture `size` the volumes drawn cover together (x, y from its top left, width, height), a few
+/// wider each way; none when none is drawn. The passes at half resolution that carry only volumes are cut to it.
+pub fn VolumesDrawn.covered(d: VolumesDrawn, size: Size) -> Option<[u32; 4]> {
+    if d.depths.is_empty() || d.low.x > d.high.x || d.low.y > d.high.y { return .None }
+    let w = size.width.to_f32()
+    let h = size.height.to_f32()
+    let x0 = ((d.low.x * 0.5 + 0.5) * w - VOLUME_PAD).floor().clamp(0.0, w)
+    let x1 = ((d.high.x * 0.5 + 0.5) * w + VOLUME_PAD).ceil().clamp(0.0, w)
+    let y0 = ((0.5 - d.high.y * 0.5) * h - VOLUME_PAD).floor().clamp(0.0, h)
+    let y1 = ((0.5 - d.low.y * 0.5) * h + VOLUME_PAD).ceil().clamp(0.0, h)
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some([x0.to_u32(), y0.to_u32(), (x1 - x0).to_u32(), (y1 - y0).to_u32()])
+}
+
+/// Draws `run` of them: `library` is the VFX's group (its ramps), `depth` the group of the depth they stop at.
+pub fn VolumesDrawn.draw(
+    d: VolumesDrawn, mut pass: ig.gpu.RenderPass, mut bound: Bound, pipeline: ig.gpu.RenderPipeline
+    library: ig.gpu.BindGroup, depth: ig.gpu.BindGroup, run: SoftRun,
+) {
+    bound.pipeline(mut pass, pipeline)
+    bound.group(mut pass, 1, library)
+    bound.group(mut pass, 2, d.held[0].group)
+    pass.set_bind_group(3, depth)
+    pass.draw(36, run.count, 0, run.start)
+}
+
+/// Whether its noise is on the GPU.
+pub fn VolumesDrawn.is_made(d: VolumesDrawn) -> bool { !d.held.is_empty() }
+
+pub fn VolumesDrawn.walk(d: VolumesDrawn, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for held in d.held {
+        walk.texture(gpu, .Tables, held.noise.texture)
+        walk.buffer(gpu, .Frame, held.records.buffer)
+    }
+}
+
+priv fn volumes_held(mut core: Core) -> VolumesHeld {
+    let side = NOISE_SIDE.to_u32()
+    let texture = core.gpu.create_texture(.{
+        label: "volume noise", width: side, height: side, layers: side, dimension: .D3, format: .Rgba8Unorm
+        mips: NOISE_LEVELS.to_u32(), usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+    })
+    let levels = volume_noise()
+    for i in 0..levels.len() {
+        let s = side >> i.to_u32()
+        core.write_texture(.{ texture, mip: i.to_u32() }, levels[i], .{}, .{ width: s, height: s, layers: s })
+    }
+    let noise = Tex { texture, view: core.gpu.create_view(texture) }
+    let sampler = core.gpu.create_sampler(.{
+        label: "volume noise", address_u: .Repeat, address_v: .Repeat, address_w: .Repeat, mag: .Linear, min: .Linear
+        mip: .Linear
+    })
+    let records = UniformBuffer.new(mut core, "volumes", MARCH_BYTES + MAX_VOLUMES * VOLUME_BYTES)
+    let group = core.group("volumes", .Volumes, [noise.at(0), sampler_of(1, sampler), buffer_at(2, records.buffer)])
+    VolumesHeld { noise, records, group }
+}

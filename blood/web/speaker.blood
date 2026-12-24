@@ -1,0 +1,212 @@
+/// Where a game's sound comes out on a page: an `AudioContext` with one `AudioWorkletNode` that runs [[ig.audio]]'s
+/// mixer on the browser's audio thread (`speaker.js`). Samples and each frame's commands are posted to it.
+///
+/// A page may not make sound until the player has done something on it (a click, a key), so the context and the
+/// worklet are opened by the first press, then resumed by every press after until it runs. A hidden tab is suspended
+/// too (its frames stop: nothing would steer the sound) and resumed when it is shown again. Until the context runs,
+/// [[Speaker.is_running]] says so, and the game starts no one-shots that would all play at once later.
+///
+/// The worklet's script is beside `page.js`. The mixer's module (its URL in `<html data-audio-wasm>`, set by the
+/// page's script) is fetched and posted to the node once it exists, compiled before it reaches the audio thread;
+/// whatever is posted before that waits, in order. If anything fails (no Web Audio, an old browser) the game runs
+/// silent and the console says why ([[Speaker.failed]]).
+namespace ig.web
+
+/// The rate the speakers play at, frames a second: what sounds are made at, before the first press as after it.
+pub const SPEAKER_RATE: f32 = 48_000.0
+
+/// The steps of its opening, as its ears number them.
+priv const SCRIPT_ADDED: u32 = 0
+priv const MIXER_FETCHED: u32 = 1
+priv const MIXER_READ: u32 = 2
+priv const MIXER_COMPILED: u32 = 3
+
+/// The page's speakers: the mixer on the audio thread, once a press has opened it.
+pub struct Speaker {
+    priv context: Option<Thing> = .None
+    priv node: Option<Thing> = .None
+    /// The node's port, once the mixer went to it, and what waits for it until then.
+    priv port: Option<Thing> = .None
+    priv waiting: Vec<Js> = []
+    priv is_ready: bool = false
+    priv stats: Option<ig.audio.MixStats> = .None
+    priv failed: Option<str> = .None
+    /// The player turned the master volume all the way down: the context is suspended (the audio thread renders
+    /// nothing) until it comes up again.
+    priv is_muted: bool = false
+}
+
+/// The speakers, opened by the page's first press from now on (none while not `enabled`: the game runs silent).
+pub fn Speaker.open(enabled: bool = true) -> Speaker needs { Page } {
+    if enabled {
+        for kind in [EventKind.Pointerdown, .Keydown, .Touchend] { listen(WINDOW, .{ who: .Speaker, kind }) }
+        listen(DOCUMENT, .{ who: .Speaker, kind: .Visibilitychange })
+    }
+    .{}
+}
+
+/// Whether sound comes out now (the player has pressed something, the tab is shown, the mixer runs).
+pub fn Speaker.is_running(s: Speaker) -> bool needs { Page } { s.is_ready && s.plays() }
+priv fn Speaker.plays(s: Speaker) -> bool needs { Page } {
+    if s.context is .Some(context) { Page.get(context, "state") == .Words("running") } else { false }
+}
+
+/// Whether it gave up (and why): the game is silent.
+pub fn Speaker.failed(s: Speaker) -> Option<str> { s.failed.clone() }
+/// What the mixer said it was doing, about twice a second.
+pub fn Speaker.stats(s: Speaker) -> Option<ig.audio.MixStats> { s.stats }
+
+/// Gives the mixer sample `id`.
+pub fn Speaker.load(mut s: Speaker, id: u32, pcm: ig.audio.Pcm) needs { Page } {
+    let data: Vec<u8> = Vec.with_capacity(4 * pcm.data.len())
+    for x in pcm.data { data.push_u32_le(x.to_bits()) }
+    s.post(.Table([
+        ("sample", .Number(id.to_f64())), ("channels", .Number(pcm.channels.to_f64())), ("rate", .Number(pcm.rate.to_f64()))
+        ("data", .Bytes(data))
+    ]))
+}
+
+/// Gives the mixer a frame's commands ([[ig.audio.Commands]]).
+pub fn Speaker.send(mut s: Speaker, words: [u32]) needs { Page } {
+    if words.is_empty() { return }
+    let data: Vec<u8> = Vec.with_capacity(4 * words.len())
+    for w in words { data.push_u32_le(w) }
+    s.post(.Table([("commands", .Bytes(data))]))
+}
+
+priv fn Speaker.post(mut s: Speaker, move message: Js) needs { Page } {
+    if s.failed is .Some(_) { return }
+    let .Some(port) = s.port else { return s.waiting.push(message) }
+    let _ = Page.call(port, "postMessage", [message, .Buffers])
+}
+
+/// Suspends the context while `muted` (the master volume at 0: nothing would be heard), and resumes it once it is
+/// not, if a press ever started it and the tab is shown.
+pub fn Speaker.set_muted(mut s: Speaker, muted: bool) needs { Page } {
+    s.is_muted = muted
+    s.follow_page()
+}
+
+/// Suspends a context nobody would hear, or resumes one that started.
+priv fn Speaker.follow_page(s: Speaker) needs { Page } {
+    let .Some(context) = s.context else { return }
+    if s.is_muted || is_hidden() { let _ = Page.call(context, "suspend", []) }
+    else if s.is_ready { let _ = Page.call(context, "resume", []) }
+}
+
+/// Hears what is the speakers' of the page's events.
+pub fn Speaker.hear(mut s: Speaker, event: Event) needs { Page } {
+    if event.ear.who != .Speaker { return }
+    // A context left by what failed later is still suspended while the page is hidden.
+    if event.ear.kind == .Visibilitychange { return s.follow_page() }
+    if s.failed is .Some(_) { return }
+    match event.ear.kind {
+        .Pointerdown | .Keydown | .Touchend => s.hear_press_of_page(),
+        .Processorerror => s.fail("the audio processor failed"),
+        .Message => s.hear_mixer(event.about),
+        .Failed => s.fail(
+            if event.ear.number == SCRIPT_ADDED { "${worklet()}: ${event.words}" } else { event.words.clone() }
+        ),
+        .Done => if s.go_on(event.ear.number, event.about) is .Some(why) { s.fail(why) },
+        _ => (),
+    }
+}
+
+/// Any press resumes the context until it runs (a page may make sound only after one); the first opens it.
+priv fn Speaker.hear_press_of_page(mut s: Speaker) needs { Page } {
+    if s.is_muted || is_hidden() { return }
+    if s.context is .None {
+        let options: Vec<(str, Js)> = [("latencyHint", .Words("interactive")), ("sampleRate", .Number(SPEAKER_RATE.to_f64()))]
+        match Page.make("AudioContext", [.Table(options)]) {
+            .Thing(context) => s.context = .Some(Page.keep(context)),
+            .Threw(why) => return s.fail("no Web Audio: $why"),
+            _ => return s.fail("no Web Audio"),
+        }
+        let context = s.context ?? return
+        if promised(Page.call(context, "audioWorklet.addModule", [.Words(worklet())]), SCRIPT_ADDED) is .Some(why) {
+            return s.fail(why)
+        }
+    }
+    if !s.plays() { let _ = Page.call(s.context ?? return, "resume", []) }
+}
+
+/// Where the worklet's script is.
+priv fn worklet() -> str needs { Page } { "${Page.get(GIVEN, "base").words() ?? ""}speaker.js" }
+
+/// Tells the speakers' `step` of the promise `asked`, or says why there is none.
+priv fn promised(asked: Js, step: u32) -> Option<str> needs { Page } {
+    match asked {
+        .Thing(promise) => {
+            follow_up(promise, .Speaker, step)
+            .None
+        },
+        .Threw(why) => .Some(why.clone()),
+        _ => .Some("the page has no audio worklet"),
+    }
+}
+
+/// `step` came to `about`: the next one asked. Returns why it cannot be.
+priv fn Speaker.go_on(mut s: Speaker, step: u32, about: Thing) -> Option<str> needs { Page } {
+    let context = s.context?
+    match step {
+        SCRIPT_ADDED => {
+            let .Some(wasm) = page_data("audio-wasm") else { return .Some("the page names no mixer module (data-audio-wasm)") }
+            let shape: Vec<(str, Js)> = [
+                ("numberOfInputs", .Number(0.0)), ("numberOfOutputs", .Number(1.0)), ("outputChannelCount", .List([.Number(2.0)]))
+            ]
+            match Page.make("AudioWorkletNode", [.Thing(context), .Words("integra-mixer"), .Table(shape)]) {
+                .Thing(node) => {
+                    listen(node, .{ who: .Speaker, kind: .Processorerror })
+                    if Page.get(node, "port") is .Thing(port) {
+                        listen(port, .{ who: .Speaker, kind: .Message })
+                        // A port hears nothing of a listener added until it is started.
+                        let _ = Page.call(port, "start", [])
+                    }
+                    if Page.call(node, "connect", [Page.get(context, "destination")]) is .Threw(why) { return .Some(why) }
+                    s.node = .Some(Page.keep(node))
+                },
+                .Threw(why) => return .Some(why),
+                _ => return .Some("the page has no audio worklet"),
+            }
+            promised(Page.call(WINDOW, "fetch", [.Words(wasm)]), MIXER_FETCHED)
+        },
+        MIXER_FETCHED => {
+            if Page.get(about, "ok").is_true() { promised(Page.call(about, "arrayBuffer", []), MIXER_READ) } else {
+                .Some("${page_data("audio-wasm") ?? ""}: HTTP ${plain_f64(Page.get(about, "status").number() ?? 0.0)}")
+            }
+        },
+        MIXER_READ => promised(Page.call(WINDOW, "WebAssembly.compile", [.Thing(about)]), MIXER_COMPILED),
+        MIXER_COMPILED => {
+            // The mixer first, then everything that waited, in order.
+            let port = Page.get(s.node?, "port").thing()?
+            let module = Js.Table([("module", .Thing(about))])
+            if Page.call(port, "postMessage", [module]) is .Threw(why) { return .Some(why) }
+            for message in std.mem.take(mut s.waiting) {
+                if Page.call(port, "postMessage", [message.clone(), .Buffers]) is .Threw(why) { return .Some(why) }
+            }
+            s.port = .Some(Page.keep(port))
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// What the mixer said (`speaker.js`): it runs, it stopped, or what it is doing.
+priv fn Speaker.hear_mixer(mut s: Speaker, message: Thing) needs { Page } {
+    if Page.get(message, "data.ready").is_true() {
+        s.is_ready = true
+        return info("integra: sound is on (the mixer runs on the audio thread)")
+    }
+    if Page.get(message, "data.error").words() is .Some(why) { return s.fail("the mixer stopped: $why") }
+    if Page.get(message, "data.stats.0") is .Number(voices) {
+        let (peak, limited) = (Page.get(message, "data.stats.1").number() ?? 0.0, Page.get(message, "data.stats.2").number() ?? 1.0)
+        s.stats = .Some(.{ voices: voices.to_u32(), peak: peak.to_f32(), limited: limited.to_f32() })
+    }
+}
+
+priv fn Speaker.fail(mut s: Speaker, why: str) needs { Page } {
+    warn("integra: no sound: $why")
+    s.failed = .Some(why.clone())
+    s.waiting.clear()
+    s.is_ready = false
+}

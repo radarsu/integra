@@ -1,0 +1,264 @@
+/// The order a finished mesh is drawn in: its triangles ordered for the GPU's post-transform vertex
+/// cache, then its vertices numbered in the order the triangles first use them, so the vertex fetch
+/// reads memory forwards. Neither changes what is drawn, only how fast. Every mesh producer shares it
+/// (`ig.detail`'s kits, `ig.props`' plants and rocks, `ig.model`'s bakes).
+///
+/// - **Triangles** ([[order]]): Tom Forsyth's linear-speed vertex cache optimisation as meshoptimizer
+///   refines it (Kapoulkine): each vertex scored by its place in a simulated cache and by how many of
+///   its triangles are left, the best-scoring triangle among the cached vertices' emitted next, the
+///   input order resumed at a dead end. A run whose own order already transforms each vertex about
+///   once (leaf cards, flat-shaded boxes) is kept as it is, at the cost of one pass over it.
+/// - **Vertices**: first use, each vertex kept within its span (a producer's vertex ranges that others
+///   count on, a baked model's cloth); unused vertices last in their span, as they were.
+///
+/// Index-based throughout, only basic float operations on the scores: the same order on every target.
+namespace ig.mesh
+
+/// Cache size the triangle order is tuned for (entries).
+priv const CACHE: u64 = 16
+
+/// Transforms per vertex (ATVR, in a FIFO cache of [[CACHE]] entries) a run's own order may cost and
+/// be kept as it is: one is the least any order can, so near it there is nothing to win.
+priv const ENOUGH: f32 = 1.05
+
+/// A vertex's score by its place in the cache: not cached (first), then most recently used first.
+/// meshoptimizer's table, tuned for the ACMR of NVIDIA and AMD caches.
+priv const CACHE_SCORE: [f32; 17] = [
+    0.0, 0.779, 0.791, 0.789, 0.981, 0.843, 0.726, 0.847, 0.882, 0.867, 0.799, 0.642, 0.613, 0.600, 0.568, 0.372, 0.234,
+]
+
+/// A vertex's score by how many of its triangles are not yet emitted (none first; 8 stands for more).
+priv const LIVE_SCORE: [f32; 9] = [0.0, 0.995, 0.713, 0.450, 0.404, 0.059, 0.005, 0.147, 0.006]
+
+/// Reorder `indices` (a triangle list over `vertex_count` vertices) for drawing and number its vertices
+/// by first use. `groups`: where each run of triangles ends (the last at `indices.len()`), each ordered
+/// on its own and kept in place; `spans`: where each run of vertices ends (the last at `vertex_count`),
+/// each vertex renumbered within its own. Rewrites `indices`; returns `remap` (`remap[old] = new`, for
+/// [[permute]]), or none if no vertex moves.
+pub fn order(mut indices: Vec<u32>, groups: [u64], vertex_count: u64, spans: [u64]) -> Option<Vec<u32>> {
+    let start: u64 = 0
+    for end in groups {
+        if !ordered_enough(indices.view_of()[start..end], vertex_count) {
+            cache_order(mut indices.slice_mut(start, end), vertex_count)
+        }
+        start = end
+    }
+    if in_first_use(indices) { return .None }
+    let remap = first_use(indices, vertex_count, spans)
+    let moved = false
+    for i in 0..remap.len() { moved = moved || remap[i] != i.to_u32() }
+    if !moved { return .None }
+    for i in mut indices { i = remap[i.to_u64()] }
+    .Some(remap)
+}
+
+/// `items` (one per vertex) in their new order: `items[i]` moves to `remap[i]`.
+pub fn permute<T: std.Copy>(mut items: Vec<T>, remap: [u32]) {
+    if items.len() == 0 { return }
+    let out: Vec<T> = Vec.filled(items.len(), items[0].clone())
+    for i in 0..items.len() { out[remap[i].to_u64()] = items[i].clone() }
+    items = out
+}
+
+/// Whether `indices` already use their vertices in order (each vertex first used is the next number),
+/// so numbering by first use, in any spans, moves none.
+priv fn in_first_use(indices: [u32]) -> bool {
+    let next: u32 = 0
+    for i in indices {
+        if i > next { return false }
+        if i == next { next += 1 }
+    }
+    true
+}
+
+/// Whether `indices`' own order transforms each vertex it uses at most [[ENOUGH]] times in a FIFO cache
+/// of [[CACHE]] entries (each vertex stamped with when it last entered the cache).
+priv fn ordered_enough(indices: [u32], vertex_count: u64) -> bool {
+    let entered: Vec<u32> = Vec.filled(vertex_count, 0)
+    let size = CACHE.to_u32()
+    let time = size + 1
+    let used: u32 = 0
+    for i in indices {
+        let at = entered[i.to_u64()]
+        if at == 0 { used += 1 }
+        if time - at > size {
+            entered[i.to_u64()] = time
+            time += 1
+        }
+    }
+    let misses = time - size - 1
+    misses.to_f32() <= ENOUGH * used.to_f32()
+}
+
+/// A vertex's score `place` places into the cache (0: not in it), with `live` triangles left.
+@inline
+priv fn score(place: u64, live: u32) -> f32 { CACHE_SCORE[place] + LIVE_SCORE[if live < 8 { live.to_u64() } else { 8 }] }
+
+/// The triangles of `indices` reordered for the vertex cache (in place).
+priv fn cache_order(mut indices: [u32], vertex_count: u64) {
+    let faces = indices.len() / 3
+    if faces < 2 { return }
+    let input = indices.to_vec()
+    // Each vertex's triangles not yet emitted (one entry per corner), listed from its offset on.
+    let live: Vec<u32> = Vec.filled(vertex_count, 0)
+    for i in input { live[i.to_u64()] += 1 }
+    let offsets: Vec<u64> = Vec.with_capacity(vertex_count)
+    let total: u64 = 0
+    for l in live {
+        offsets.push(total)
+        total += l.to_u64()
+    }
+    let fill = offsets.clone()
+    let adjacency: Vec<u32> = Vec.filled(input.len(), 0)
+    for corner in 0..input.len() {
+        let v = input[corner].to_u64()
+        adjacency[fill[v]] = (corner / 3).to_u32()
+        fill[v] += 1
+    }
+    let vertex_scores = live.map({ l => score(0, l) })
+    let triangle_scores: Vec<f32> = Vec.with_capacity(faces)
+    for t in 0..faces {
+        let sum: f32 = 0.0
+        for k in 0u64..3 { sum += vertex_scores[input[t * 3 + k].to_u64()] }
+        triangle_scores.push(sum)
+    }
+    let emitted: Vec<bool> = Vec.filled(faces, false)
+    let cache: Vec<u32> = Vec.with_capacity(CACHE + 3)
+    let next_cache: Vec<u32> = Vec.with_capacity(CACHE + 3)
+    let cursor: u64 = 1
+    let t: u64 = 0
+    for out in 0..faces {
+        let a = input[t * 3]
+        let b = input[t * 3 + 1]
+        let c = input[t * 3 + 2]
+        indices[out * 3] = a
+        indices[out * 3 + 1] = b
+        indices[out * 3 + 2] = c
+        emitted[t] = true
+        triangle_scores[t] = 0.0
+
+        next_cache.clear()
+        next_cache.push(a)
+        next_cache.push(b)
+        next_cache.push(c)
+        for v in cache {
+            if v != a && v != b && v != c { next_cache.push(v) }
+        }
+        std.mem.swap(mut cache, mut next_cache)
+
+        // The emitted triangle leaves its vertices' lists (every corner of it: a degenerate triangle is
+        // listed twice under one vertex).
+        for corner in 0u64..3 {
+            let v = input[t * 3 + corner].to_u64()
+            let begin = offsets[v]
+            let count = live[v].to_u64()
+            let k: u64 = 0
+            while k < count {
+                if adjacency[begin + k] == t.to_u32() {
+                    count -= 1
+                    adjacency[begin + k] = adjacency[begin + count]
+                } else {
+                    k += 1
+                }
+            }
+            live[v] = count.to_u32()
+        }
+
+        let best = faces
+        let best_score: f32 = 0.0
+        for position in 0..cache.len() {
+            let v = cache[position].to_u64()
+            if live[v] == 0 { continue }
+            let s = score(if position < CACHE { position + 1 } else { 0 }, live[v])
+            let change = s - vertex_scores[v]
+            vertex_scores[v] = s
+            for k in offsets[v]..offsets[v] + live[v].to_u64() {
+                let n = adjacency[k].to_u64()
+                let after = triangle_scores[n] + change
+                triangle_scores[n] = after
+                if best_score < after {
+                    best = n
+                    best_score = after
+                }
+            }
+        }
+        cache.truncate(CACHE)
+        if best == faces {
+            while cursor < faces && emitted[cursor] { cursor += 1 }
+            best = cursor
+        }
+        t = best
+    }
+}
+
+/// Each vertex's new number: by first use in `indices`, within its span; unused ones last there.
+priv fn first_use(indices: [u32], vertex_count: u64, spans: [u64]) -> Vec<u32> {
+    let span_of: Vec<u32> = Vec.with_capacity(vertex_count)
+    let next: Vec<u32> = Vec.with_capacity(spans.len())
+    let unset: u32 = 0xffff_ffff
+    for s in 0..spans.len() {
+        next.push(span_of.len().to_u32())
+        while span_of.len() < spans[s] { span_of.push(s.to_u32()) }
+    }
+    let remap: Vec<u32> = Vec.filled(vertex_count, unset)
+    for i in indices {
+        if remap[i.to_u64()] == unset { number(mut remap, mut next, i.to_u64(), span_of[i.to_u64()].to_u64()) }
+    }
+    for i in 0..vertex_count {
+        if remap[i] == unset { number(mut remap, mut next, i, span_of[i].to_u64()) }
+    }
+    remap
+}
+
+@inline
+priv fn number(mut remap: Vec<u32>, mut next: Vec<u32>, vertex: u64, span: u64) {
+    remap[vertex] = next[span]
+    next[span] += 1
+}
+
+/// How a triangle list fares in a simulated vertex cache: misses per triangle (ACMR) and per vertex used
+/// (ATVR), in a first-in-first-out cache of 16 entries and in a least-recently-used one of 32.
+@derive(Copy, Eq, Show)
+pub struct Stats { pub fifo_acmr: f32, pub fifo_atvr: f32, pub lru_acmr: f32, pub lru_atvr: f32 }
+
+/// How `indices` (over `vertex_count` vertices) fares in the simulated caches ([[Stats]]).
+pub fn stats(indices: [u32], vertex_count: u64) -> Stats {
+    let used: Vec<bool> = Vec.filled(vertex_count, false)
+    let unique: u64 = 0
+    // The oldest entry first; a hit leaves the FIFO as it is and moves to the LRU's end.
+    let fifo: Vec<u32> = []
+    let lru: Vec<u32> = []
+    let fifo_misses: u64 = 0
+    let lru_misses: u64 = 0
+    for i in indices {
+        if !used[i.to_u64()] {
+            used[i.to_u64()] = true
+            unique += 1
+        }
+        if !fifo.contains(i) {
+            fifo_misses += 1
+            if fifo.len() == 16 { fifo.drop_front(1) }
+            fifo.push(i)
+        }
+        match lru.find_index({ c => c == i }) {
+            .Some(at) => {
+                let _ = lru.try_remove(at)
+            }
+            .None => {
+                lru_misses += 1
+                if lru.len() == 32 { lru.drop_front(1) }
+            }
+        }
+        lru.push(i)
+    }
+    let triangles = std.num.max(indices.len() / 3, 1).to_f32()
+    let vertices = std.num.max(unique, 1).to_f32()
+    let fifo_count = fifo_misses.to_f32()
+    let lru_count = lru_misses.to_f32()
+    Stats {
+        fifo_acmr: fifo_count / triangles
+        fifo_atvr: fifo_count / vertices
+        lru_acmr: lru_count / triangles
+        lru_atvr: lru_count / vertices
+    }
+}

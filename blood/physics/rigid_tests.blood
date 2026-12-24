@@ -1,0 +1,330 @@
+/// Rigid bodies: how solids meet, and what falls, stands, topples, rolls, sleeps and wakes.
+namespace ig.physics
+
+priv fn cuboid(x: f32, y: f32, z: f32) -> ig.spatial.Hull { slab(ig.math.Vec3.ZERO, vec(x, y, z)) }
+
+priv fn floor() -> Yard { Yard { hulls: [slab(vec(0.0, -0.5, 0.0), vec(50.0, 0.5, 50.0))] } }
+
+/// An eight-sided drum standing on its end.
+priv fn drum(radius: f32, height: f32) -> ig.spatial.Hull {
+    let cuts: Vec<ig.spatial.Plane> = []
+    for n in [vec(1.0, 0.0, 1.0), vec(1.0, 0.0, -1.0), vec(-1.0, 0.0, 1.0), vec(-1.0, 0.0, -1.0)] {
+        cuts.push(ig.spatial.Plane { normal: n.normalize_or_zero(), offset: radius })
+    }
+    let bounds = ig.math.Aabb.from_center(ig.math.Vec3.ZERO, vec(radius, height * 0.5, radius))
+    ig.spatial.Hull.cut(bounds, cuts) ?? ig.spatial.Hull.boxed(bounds)
+}
+
+priv fn body(at: ig.math.Vec3, form: u32) -> RigidBody { RigidBody { state: Rigid.at(at), form } }
+
+/// Bodies of some forms in a yard, and what steps them.
+priv struct Scene<A> { bodies: Vec<RigidBody> = [], forms: Vec<Form>, yard: A, rigids: Rigids = Rigids {}, settings: RigidSettings = SETTINGS }
+
+priv fn Scene.run<A: Around + std.Storable>(mut s: Scene<A>, ticks: u64) {
+    for _ in 0..ticks { s.rigids.step(mut s.bodies, s.forms, s.yard, s.settings) }
+}
+
+/// How fast it struck what it struck hardest.
+priv fn blow(b: RigidBody) -> f32 { if b.struck is .Some(s) { s.speed } else { 0.0 } }
+
+priv fn up(b: RigidBody) -> f32 { b.state.turn.of(ig.math.Vec3.UP).y }
+
+/// How deep the two are in each other.
+priv fn depth(a: Block, b: Block) -> f32 {
+    let deep: f32 = 0.0
+    if touch(a, b, 0.0) is .Some(patch) {
+        for k in 0..patch.count { deep = deep.max(-patch.points[k].apart) }
+    }
+    deep
+}
+
+test "a block knows its corners, sides, edges and mass" {
+    let box = Block.of(cuboid(1.0, 2.0, 3.0))
+    assert box.corner_count == 8 && box.side_count == 6 && box.edge_count == 12 && box.way_count == 3
+    // Every side's corners go round it counter-clockwise, seen from outside, and lie on it.
+    for b in [box, Block.of(drum(0.5, 2.0))] {
+        for s in 0..b.side_count {
+            let side = b.sides[s]
+            let p = [b.corner(side.around[0].to_u64()), b.corner(side.around[1].to_u64()), b.corner(side.around[2].to_u64())]
+            assert p[1].sub(p[0]).cross(p[2].sub(p[1])).dot(side.normal) > 0.0
+            for k in 0..side.count.to_u64() { assert (b.corner(side.around[k].to_u64()).dot(side.normal) - side.offset).abs() < 1e-3 }
+        }
+        // Euler: corners and sides, less edges, are two.
+        assert b.corner_count + b.side_count == b.edge_count + 2
+    }
+    let (volume, middle, inertia) = box.mass()
+    assert (volume - 48.0).abs() < 1e-3 && middle.length() < 1e-5
+    assert inertia.sub(vec(13.0 / 3.0, 10.0 / 3.0, 5.0 / 3.0)).length() < 1e-3
+    // A gable roof balances a third of the way up: about that middle, not its box's, width²/24 and height²/18 of a
+    // triangle, length²/12.
+    let bounds = ig.math.Aabb { min: vec(-4.0, 0.0, -3.0), max: vec(4.0, 3.0, 3.0) }
+    let gable = ig.spatial.Hull.cut(bounds, [ig.spatial.Plane.through(vec(0.0, 0.0, 3.0), vec(0.0, 1.0, 1.0)), ig.spatial.Plane.through(vec(0.0, 0.0, -3.0), vec(0.0, 1.0, -1.0))]) ?? ig.spatial.Hull.boxed(bounds)
+    let (volume, middle, inertia) = Block.of(gable).mass()
+    assert (volume - 72.0).abs() < 1e-2 && middle.sub(vec(0.0, 1.0, 0.0)).length() < 1e-3
+    let (width, height, length): (f32, f32, f32) = (36.0 / 24.0, 9.0 / 18.0, 64.0 / 12.0)
+    assert inertia.sub(vec(width + height, width + length, height + length)).length() < 1e-2
+}
+
+/// Whether an edge of `one` passes through `other`, by points along it.
+priv fn through(one: Block, other: Block) -> bool {
+    for e in 0..one.edge_count {
+        let from = one.corner(one.edges[e].from.to_u64())
+        let to = one.corner(one.edges[e].to.to_u64())
+        for i in 0..61 {
+            let p = from.lerp(to, i.to_f32() / 60.0)
+            let inside = true
+            for s in 0..other.side_count { inside = inside && p.dot(other.sides[s].normal) - other.sides[s].offset < -0.0005 }
+            if inside { return true }
+        }
+    }
+    false
+}
+
+priv fn out_by(b: Block, p: ig.math.Vec3) -> f32 {
+    let far = std.f32.MIN
+    for s in 0..b.side_count { far = far.max(p.dot(b.sides[s].normal) - b.sides[s].offset) }
+    far
+}
+
+/// Two solids that share a point are told so whichever way they stand, pushed apart along a way that does part them, and held
+/// only at points near both.
+test "any two solids in each other are held apart" {
+    let r = ig.math.Rng.seeded(11)
+    let (met, parted): (u64, u64) = (0, 0)
+    for k in 0..40_000 {
+        let pair = [Block {}, Block {}]
+        for n in 0..2 {
+            let x = r.range(0.05, 1.0)
+            let y = r.range(0.05, 1.0)
+            let hull = if k % 3 == 0 { drum(0.2 + 0.6 * x, 0.3 + 1.7 * y) } else { cuboid(x, y, r.range(0.05, 1.0)) }
+            pair[n] = Block.of(hull).placed(Turn.small(within(mut r, 4.0, 4.0, 4.0)), vec(0.7, 0.4, -0.3).scale(n.to_f32()))
+        }
+        let (a, b) = (pair[0], pair[1])
+        let .Some(patch) = touch(a, b, 0.0) else {
+            assert !through(a, b) && !through(b, a)
+            parted += 1
+            continue
+        }
+        met += 1
+        let deep = depth(a, b)
+        assert depth(a.placed(Turn.NONE, patch.normal.scale(deep + 0.011)), b) <= 0.0
+        for p in 0..patch.count { assert out_by(a, patch.points[p].at) < deep + 0.02 && out_by(b, patch.points[p].at) < deep + 0.02 }
+    }
+    assert met > 10_000 && parted > 1000
+}
+
+/// A box a tenth of a millimetre thick, one side planed: the corners across it are one, so none of its sides is a face.
+priv fn sliver(length: f32) -> Option<ig.spatial.Hull> {
+    let hair: f32 = 1.1e-4
+    let bounds = ig.math.Aabb { min: ig.math.Vec3.ZERO, max: vec(hair, hair, length) }
+    ig.spatial.Hull.cut(bounds, [ig.spatial.Plane.through(vec(0.0, hair, 0.0), vec(0.0, 1.0, 5e-6 / length))])
+}
+
+test "a sliver too thin to have a face is held by its corners, and holds nothing itself" {
+    let block = Block.of(cuboid(0.5, 0.5, 0.5))
+    for (length, corners) in [(1.1e-4f32, 1u64), (1.0, 2)] {
+        let .Some(hull) = sliver(length) else { assert false; return }
+        let thin = Block.of(hull)
+        assert thin.side_count == 0 && thin.corner_count == corners
+        // A centimetre into the block's top, whichever is asked of the other: out of it, up.
+        let sunk = thin.placed(Turn.NONE, vec(0.0, 0.49, 0.0))
+        assert touch(sunk, block, 0.0) is .Some(above) && above.normal == ig.math.Vec3.UP
+            && above.count >= corners && (above.points[0].apart + 0.01).abs() < 2e-4
+        assert touch(block, sunk, 0.0) is .Some(below) && below.normal == ig.math.Vec3.UP.neg() && below.count == above_count(sunk, block)
+        assert touch(thin, thin, 0.0).is_none()
+    }
+}
+
+priv fn above_count(a: Block, b: Block) -> u64 { if touch(a, b, 0.0) is .Some(p) { p.count } else { 0 } }
+
+test "a sliver too thin to have a face lies on the floor it falls on" {
+    let .Some(hull) = sliver(1.0) else { assert false; return }
+    let s = Scene { bodies: [body(vec(0.0, 0.3, 0.0), 0)], forms: [Form.of(hull, 1000.0)], yard: floor() }
+    s.run(240)
+    assert s.bodies[0].state.pos.y.abs() < 0.02 && s.bodies[0].state.vel.length() < 0.05
+}
+
+/// What lies still under something that still moves does not put it to sleep.
+test "a group sleeps only when all of it is still" {
+    let ice = Form.of(cuboid(0.3, 0.3, 0.3), 50.0)
+    ice.friction = 0.0
+    ice.drag = 0.0
+    let s = Scene { bodies: [body(vec(-3.0, 0.8, 0.0), 0), body(vec(0.0, 0.25, 0.0), 1)], forms: [ice, Form.of(cuboid(6.0, 0.25, 1.0), 2000.0)], yard: floor() }
+    s.bodies[0].state.vel.x = 0.6
+    s.run(240)
+    assert (s.bodies[0].state.pos.x + 3.0 - 2.4).abs() < 0.1 && !s.bodies[1].state.asleep()
+}
+
+test "what is dropped falls as it should and comes to rest" {
+    let s = Scene { bodies: [body(vec(0.0, 5.5, 0.0), 0)], forms: [Form.of(cuboid(0.5, 0.5, 0.5), 1000.0)], yard: floor() }
+    s.run(30)
+    // Half a second: 1.25 m, a little less for the air.
+    assert (5.5 - s.bodies[0].state.pos.y - 1.25).abs() < 0.05
+    let hardest: f32 = 0.0
+    for _ in 0..90 {
+        s.run(1)
+        hardest = hardest.max(blow(s.bodies[0]))
+    }
+    // It fell five metres: ten metres a second.
+    assert (hardest - 10.0).abs() < 0.4
+    assert s.bodies[0].state.asleep()
+    assert (s.bodies[0].state.pos.y - 0.5).abs() < 0.01 && up(s.bodies[0]) > 0.9999
+}
+
+test "a tower stands and sleeps, and falls when its foot goes" {
+    let s = Scene { forms: [Form.of(cuboid(0.5, 0.5, 0.5), 500.0)], yard: floor() }
+    for k in 0..12 { s.bodies.push(body(vec(0.0, 0.5 + k.to_f32(), 0.0), 0)) }
+    s.run(240)
+    for b in s.bodies { assert b.state.asleep() }
+    assert s.bodies[11].state.pos.sub(vec(0.0, 11.5, 0.0)).length() < 0.06
+    let gone = s.bodies.remove(0)?
+    wake(mut s.bodies, s.forms, s.forms[0].bounds(gone.state))
+    // Only what stood on it wakes at once.
+    assert !s.bodies[0].state.asleep() && s.bodies[3].state.asleep()
+    s.run(240)
+    assert (s.bodies[10].state.pos.y - 10.5).abs() < 0.1
+}
+
+test "a pillar whose foot is cut aslant topples that way" {
+    // Eight metres of stone come down on a stump that is higher on one side.
+    let s = Scene { bodies: [body(vec(0.0, 5.0, 0.0), 0)], forms: [Form.of(cuboid(0.6, 4.0, 0.6), 2400.0)], yard: floor() }
+    s.yard.hulls.push(slab(vec(-0.35, 0.3, 0.0), vec(0.25, 0.3, 0.6)))
+    let fastest: f32 = 0.0
+    for _ in 0..400 {
+        s.run(1)
+        if up(s.bodies[0]) < 0.5 { fastest = fastest.max(blow(s.bodies[0])) }
+    }
+    // Its head lies far out on the low side, and nowhere else.
+    let head = s.bodies[0].state.point(vec(0.0, 4.0, 0.0))
+    assert head.x > 6.0 && head.y < 1.5 && head.z.abs() < 1.0
+    // It comes down as a rod's does, about sqrt(3 g h).
+    assert fastest > 10.0 && fastest < 18.0
+}
+
+test "a heap comes to rest and nothing leaves its box" {
+    let s = Scene { forms: [Form.of(cuboid(0.3, 0.3, 0.3), 600.0), Form.of(cuboid(0.5, 0.15, 0.25), 600.0), Form.of(drum(0.3, 0.7), 600.0)], yard: floor() }
+    for at in [vec(3.0, 2.0, 0.0), vec(-3.0, 2.0, 0.0)] { s.yard.hulls.push(slab(at, vec(0.25, 2.0, 3.25))) }
+    for at in [vec(0.0, 2.0, 3.0), vec(0.0, 2.0, -3.0)] { s.yard.hulls.push(slab(at, vec(3.25, 2.0, 0.25))) }
+    for k in 0..120 {
+        let jitter = ((k * 37) % 17).to_f32() * 0.01
+        let at = vec((k % 4).to_f32() * 1.2 - 1.8 + jitter, 0.7 + (k / 16).to_f32(), (k / 4 % 4).to_f32() * 1.2 - 1.8 - jitter)
+        s.bodies.push(body(at, (k % 3).to_u32()))
+    }
+    s.run(900)
+    let asleep: u64 = 0
+    let placed: Vec<Block> = []
+    for b in s.bodies {
+        asleep += if b.state.asleep() { 1 } else { 0 }
+        assert b.state.pos.x.abs() < 3.0 && b.state.pos.z.abs() < 3.0 && b.state.pos.y > 0.0
+        placed.push(s.forms[b.form.to_u64()].block.placed(b.state.turn, b.state.pos))
+    }
+    for h in s.yard.hulls { placed.push(Block.of(h)) }
+    assert asleep >= 110
+    for i in 0..120 {
+        for j in i + 1..placed.len() { assert depth(placed[i], placed[j]) < 0.03 }
+    }
+}
+
+test "nothing thin is passed through however fast" {
+    let s = Scene { forms: [Form.of(cuboid(0.2, 0.2, 0.2), 500.0)], yard: floor() }
+    s.yard.hulls.push(slab(vec(5.0, 2.0, 0.0), vec(0.05, 2.0, 3.0)))
+    s.settings.terminal_speed = 500.0
+    for speed in [20.0f32, 60.0, 200.0, 400.0] {
+        for start in 0..5 {
+            s.bodies.clear()
+            s.bodies.push(RigidBody { state: Rigid { pos: vec(start.to_f32() * 0.37, 1.5, 0.0), vel: vec(speed, 0.0, 0.0), spin: vec(3.0, 1.0, 9.0) }, form: 0 })
+            for _ in 0..120 {
+                s.run(1)
+                assert s.bodies[0].state.pos.x < 5.0
+            }
+        }
+    }
+}
+
+/// Ground that rises evenly along x.
+@derive(Copy)
+priv struct Slope { rise: f32 }
+
+impl Around for Slope {
+    fn solids(_w: Slope, _near: ig.math.Aabb, mut _out: Vec<ig.spatial.Hull>) {}
+    fn ground(w: Slope, at: ig.math.Vec3, reach: f32) -> Option<(f32, ig.math.Vec3)> {
+        let normal = vec(-w.rise, 1.0, 0.0).normalize_or_zero()
+        let apart = (at.y - at.x * w.rise) * normal.y
+        if apart < reach { .Some((apart, normal)) } else { .None }
+    }
+}
+
+test "it slides as far as its friction lets it, and stays on a gentle slope" {
+    let form = Form.of(cuboid(0.5, 0.2, 0.5), 500.0)
+    form.friction = 0.5
+    form.drag = 0.0
+    let s = Scene { bodies: [body(vec(0.0, 0.2, 0.0), 0)], forms: [form], yard: floor() }
+    s.bodies[0].state.vel.x = 6.0
+    s.run(200)
+    // v² / 2µg = 3.6 m.
+    assert (s.bodies[0].state.pos.x - 3.6).abs() < 0.15
+    // On ground that rises by a third it stays; by two thirds it goes down.
+    for (rise, stays) in [(1.0f32 / 3.0, true), (1.0f32 / 1.5, false)] {
+        let s = Scene { bodies: [body(vec(0.0, 0.6, 0.0), 0)], forms: [form], yard: Slope { rise } }
+        s.run(180)
+        assert (s.bodies[0].state.pos.x > -0.6) == stays
+    }
+}
+
+test "a drum on its side rolls down a slope" {
+    // A quarter turn about x, exactly.
+    let half = 0.5f32.sqrt()
+    let s = Scene { bodies: [body(vec(0.0, 0.7, 0.0), 0)], forms: [Form.of(drum(0.5, 1.2), 400.0)], yard: Slope { rise: -0.45 } }
+    s.bodies[0].state.turn = Turn { x: half, w: half }.normalized()
+    s.run(240)
+    let rolled = s.bodies[0].state
+    assert rolled.pos.x > 6.0
+    // It turns as it goes: rolling, not sliding.
+    assert (rolled.spin.z.abs() * 0.5 / rolled.vel.length() - 1.0).abs() < 0.35
+}
+
+test "a blow wakes what it strikes and only that" {
+    let s = Scene { bodies: [body(vec(0.0, 0.4, 0.0), 0), body(vec(10.0, 0.4, 0.0), 0)], forms: [Form.of(cuboid(0.4, 0.4, 0.4), 500.0)], yard: floor() }
+    s.run(60)
+    assert s.bodies[0].state.asleep() && s.bodies[1].state.asleep()
+    let far = s.bodies[1].state
+    s.bodies.push(RigidBody { state: Rigid { pos: vec(-4.0, 0.45, 0.0), vel: vec(12.0, 0.0, 0.0) }, form: 0 })
+    s.run(40)
+    assert s.bodies[0].state.pos.x > 0.3
+    // What nothing touched is as it was, to the bit.
+    assert s.bodies[1].state == far
+}
+
+test "the same bodies go the same way from a copy of their state" {
+    let forms = [Form.of(cuboid(0.4, 0.3, 0.5), 700.0), Form.of(drum(0.35, 0.8), 700.0)]
+    let one: Vec<RigidBody> = []
+    for k in 0..30 {
+        let at = vec((k % 3).to_f32() * 0.8, 0.6 + k.to_f32() * 0.7, (k % 2).to_f32() * 0.5)
+        one.push(RigidBody { state: Rigid { pos: at, spin: vec(0.3, k.to_f32() * 0.1, 0.0) }, form: (k % 2).to_u32() })
+    }
+    let two = one.clone()
+    let (yard, rigids) = (floor(), Rigids {})
+    for _ in 0..400 {
+        rigids.step(mut one, forms, yard, SETTINGS)
+        // The other is written down as its plain state and read again every tick, in new scratch.
+        for k in 0..30 {
+            let state: Rigid = std.json.decode(std.json.encode(two[k].state))?
+            let grips: Grips = std.json.decode(std.json.encode(two[k].grips))?
+            two[k] = RigidBody { state, grips, form: two[k].form }
+        }
+        let fresh = Rigids {}
+        fresh.step(mut two, forms, yard, SETTINGS)
+        for k in 0..30 { assert one[k].state == two[k].state && one[k].grips == two[k].grips }
+    }
+}
+
+test "what is no number does no harm" {
+    for v in [std.f32.NAN, std.f32.INFINITY, -1e30, 1e30, 0.0] {
+        let s = Scene { bodies: [body(vec(0.0, 2.0, 0.0), 0), body(vec(0.0, 0.5, 0.0), 0)], forms: [Form.of(cuboid(0.5, 0.5, 0.5), 500.0)], yard: floor() }
+        s.bodies[0].state.vel = vec(v, 1.0, 0.0)
+        s.bodies[0].state.spin = vec(0.0, v, 0.0)
+        s.bodies[0].state.turn.w = v
+        s.run(60)
+        for b in s.bodies { assert (b.state.pos.length_squared() + b.state.vel.length_squared() + b.state.spin.length_squared()).is_finite() }
+    }
+}

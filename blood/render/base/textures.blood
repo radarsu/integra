@@ -1,0 +1,166 @@
+/// Textures passes draw into and read, and what is let go of with them.
+namespace ig.render
+
+@derive(Copy, Eq)
+pub struct Tex { texture: ig.gpu.Texture, view: ig.gpu.TextureView }
+
+/// A size in pixels.
+@derive(Copy, Eq, Hash, Show)
+pub struct Size { width: u32, height: u32 }
+
+/// Half of it, rounded up.
+pub fn Size.half(s: Size) -> Size { Size { width: div_up(s.width, 2), height: div_up(s.height, 2) } }
+
+/// Everything a part made for one purpose (the targets of one size, a mesh set), so it can be let go of at
+/// once. Textures and buffers are destroyed there and then (`buffers.blood` says why).
+pub struct Held {
+    textures: Vec<ig.gpu.Texture> = []
+    priv buffers: Vec<ig.gpu.Buffer> = []
+    priv views: Vec<ig.gpu.TextureView> = []
+    priv groups: Vec<ig.gpu.BindGroup> = []
+}
+
+/// A 2D texture and a view of all of it.
+pub fn Held.texture(mut held: Held, mut core: Core, desc: ig.gpu.TextureDesc) -> Tex {
+    let texture = core.gpu.create_texture(desc)
+    held.textures.push(texture)
+    Tex { texture, view: held.view(mut core, texture, .{}) }
+}
+
+/// A target of one level, read by later passes too where it has one sample; `also` is what else it is used as.
+pub fn Held.target(
+    mut held: Held,
+    mut core: Core,
+    label: str,
+    size: Size,
+    format: ig.gpu.TextureFormat,
+    also: u32 = 0,
+    samples: u32 = 1,
+) -> Tex {
+    let read = if samples == 1 { ig.gpu.TextureUsage.TEXTURE_BINDING } else { 0 }
+    held.texture(mut core, .{
+        label: label.clone(), width: std.num.max(size.width, 1), height: std.num.max(size.height, 1), format, samples
+        usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | read | also
+    })
+}
+
+pub fn Held.view(
+    mut held: Held,
+    mut core: Core,
+    texture: ig.gpu.Texture,
+    desc: ig.gpu.ViewDesc,
+) -> ig.gpu.TextureView {
+    let view = core.gpu.create_view_of(texture, desc)
+    held.views.push(view)
+    view
+}
+
+/// As `Core.group`.
+pub fn Held.group(
+    mut held: Held,
+    mut core: Core,
+    label: str,
+    group: Group,
+    entries: [ig.gpu.BindEntry],
+) -> ig.gpu.BindGroup {
+    let made = core.group(label, group, entries)
+    held.groups.push(made)
+    made
+}
+
+/// Keeps a buffer with the rest.
+pub fn Held.buffer(mut held: Held, buffer: ig.gpu.Buffer) -> ig.gpu.Buffer {
+    held.buffers.push(buffer)
+    buffer
+}
+
+/// Lets go of all of it.
+pub fn Held.release(mut held: Held, mut core: Core) {
+    for group in held.groups { core.gpu.release(group) }
+    for view in held.views { core.gpu.release(view) }
+    for texture in held.textures { core.gpu.destroy_texture(texture) }
+    for buffer in held.buffers { core.gpu.destroy_buffer(buffer) }
+    held.groups.clear()
+    held.views.clear()
+    held.textures.clear()
+    held.buffers.clear()
+}
+
+/// What of it is in GPU memory, counted under `use_of`.
+pub fn Held.walk(held: Held, mut walk: MemoryWalk, gpu: ig.gpu.Gpu, use_of: GpuUse) {
+    for texture in held.textures { walk.texture(gpu, use_of, texture) }
+    for buffer in held.buffers { walk.buffer(gpu, use_of, buffer) }
+    walk.views.append_copy(held.views)
+    walk.groups.append_copy(held.groups)
+}
+
+/// The binding a texture's view goes in.
+@inline
+pub fn Tex.at(t: Tex, binding: u32) -> ig.gpu.BindEntry { .{ binding, resource: .View(t.view) } }
+
+@inline
+pub fn view_at(binding: u32, view: ig.gpu.TextureView) -> ig.gpu.BindEntry { .{ binding, resource: .View(view) } }
+
+@inline
+pub fn sampler_of(binding: u32, sampler: ig.gpu.Sampler) -> ig.gpu.BindEntry {
+    .{ binding, resource: .Sampler(sampler) }
+}
+
+@inline
+pub fn buffer_at(binding: u32, buffer: ig.gpu.Buffer) -> ig.gpu.BindEntry { .{ binding, resource: buffer.whole() } }
+
+/// `levels` of an uncompressed or block-compressed picture, from the largest, as a texture to sample.
+pub fn Core.upload_texture(
+    mut core: Core,
+    label: str,
+    size: Size,
+    format: ig.gpu.TextureFormat,
+    levels: [Vec<u8>],
+) -> Tex {
+    let texture = core.gpu.create_texture(.{
+        label: label.clone(), width: size.width, height: size.height, format
+        mips: std.num.max(levels.len(), 1).to_u32()
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+    })
+    for i in 0..levels.len() {
+        let mip = i.to_u32()
+        core.write_texture(.{ texture, mip }, levels[i], .{}, level_extent(size, mip))
+    }
+    Tex { texture, view: core.gpu.create_view(texture) }
+}
+
+/// What level `mip` of a picture of `size` measures.
+pub fn level_extent(size: Size, mip: u32) -> ig.gpu.Extent {
+    .{ width: std.num.max(size.width >> mip, 1), height: std.num.max(size.height >> mip, 1) }
+}
+
+/// How many levels a picture has down to a single texel.
+pub fn level_count(size: Size) -> u32 { 32 - std.num.max(size.width, size.height).leading_zeros() }
+
+/// A pass that draws nothing but clears `view`, to transparent black.
+pub fn clear_view(mut encoder: ig.gpu.Encoder, label: str, view: ig.gpu.TextureView) {
+    let pass = encoder.render_pass(.{ label: label.clone(), color: [.{ view, load: .Clear(.{}) }] })
+    pass.end(mut encoder)
+}
+
+/// A pass of the post module over the whole of `target`: `group` in group 0 and, where the variant has it, the
+/// lens in group 1. Draws nothing without a pipeline.
+pub fn full_screen(
+    mut encoder: ig.gpu.Encoder,
+    label: str,
+    target: ig.gpu.TextureView,
+    pipeline: Option<ig.gpu.RenderPipeline>,
+    group: ig.gpu.BindGroup,
+    lens: Option<ig.gpu.BindGroup>,
+    timestamps: Option<ig.gpu.TimestampWrites>,
+) {
+    let made = pipeline ?? return
+    let pass = encoder.render_pass(.{
+        label: label.clone(), color: [.{ view: target, load: .Clear(.{ a: 1.0 }) }], timestamps
+    })
+    pass.set_pipeline(made)
+    pass.set_bind_group(0, group)
+    if lens is .Some(lens) { pass.set_bind_group(1, lens) }
+    pass.draw(3)
+    pass.end(mut encoder)
+}

@@ -1,0 +1,154 @@
+/// What advances a world: the steps of a tick ([[Rules.steps]]), one after another ([[Rules.run]]), and what
+/// may be asked of them besides: what each cost ([[StepCosts]]), and what each wrote ([[WriteAudit]]).
+namespace ig.kernel
+
+/// Whether every guard of `step` finds nothing in the world to act on.
+priv fn is_idle<S: Columns + std.Storable>(step: Step, w: World<S>) -> bool {
+    if step.guard.len() == 0 { return false }
+    for column in step.guard {
+        if w.rows(column).len() > (if ig.math.fault("kernel.guard_skips_lone_holder") { 1 } else { 0 }) { return false }
+    }
+    true
+}
+
+/// Take `steps` ([[Rules.steps]]) on `w`, whose signals for this tick are begun, and move it on a tick;
+/// `after` is shown each that ran, by its place, and the world as it left it.
+pub fn Rules.run<S: Columns + std.Storable, C: std.Storable>(
+    r: Rules<S, C>, steps: Vec<Step>, mut w: World<S>, input: TickInput<C>, after: (Option<u64>, World<S>) -> ()
+) {
+    assert input.tick == w.tick
+    for i in 0..steps.len() {
+        if is_idle(steps[i], w) && !ig.math.fault("kernel.watched_step_runs_guarded") { continue }
+        match steps[i].run {
+            .System(place) => { let run = r.systems[place].run; run(mut w, input) },
+            .KeepEdges => for edge in r.edges { let keep = edge.keep; keep(mut w) },
+            .Edges => for edge in r.edges { let emit = edge.emit; emit(mut w) },
+            .LettersWent => letters_went(mut w),
+            .PostPages => post_pages(r.letters, mut w),
+        }
+        after(.Some(i), w)
+    }
+    w.settle()
+    w.tick += 1
+}
+
+/// See every entity whose value is another than it was, to the bit, in id order: `None` where it had,
+/// or has, none. A column no system touched (its stamp the same) is not looked at.
+pub fn changes<T: Pod>(was: Column<T>, now: Column<T>, see: (EntityId, Option<T>, Option<T>) -> ()) {
+    if was.stamp.get() == now.stamp.get() { return }
+    let (a, b) = (was.rows.ordered(), now.rows.ordered())
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        if j == b.len() && ig.math.fault("kernel.edge_drops_trailing") { return }
+        // Past the end of one, every entity left is the other's: `NOBODY` comes after them all.
+        let x = if i < a.len() { was.rows.ids[a[i].to_u64()] } else { NOBODY }
+        let y = if j < b.len() { now.rows.ids[b[j].to_u64()] } else { NOBODY }
+        let (before, after): (Option<T>, Option<T>) = (
+            if x <= y { .Some(Pod.own(was.data[a[i].to_u64()])) } else { .None },
+            if y <= x { .Some(Pod.own(now.data[b[j].to_u64()])) } else { .None },
+        )
+        if x <= y { i += 1 }
+        if y <= x { j += 1 }
+        if before is .Some(p) && after is .Some(q) && Pod.same(p, q) { continue }
+        see(if x <= y { x } else { y }, before, after)
+    }
+}
+
+/// What one metered step cost, in the unit of the clock its caller gave it. The kernel has no clock
+/// of its own: the caller's is read once when the step begins and once after each thing that ran, so
+/// each cost is the time between two readings and the costs add up to `ended - began`.
+@derive(Eq, Show, Default)
+pub struct StepCosts {
+    pub began: u64 = 0
+    pub ended: u64 = 0
+    /// Applying the input's ops; 0 when it has none.
+    pub ops: u64 = 0
+    /// Every system that ran, by its place in the tick, and what it cost. A guarded system that
+    /// was skipped is not here: asking its guard is counted with the next that ran.
+    pub systems: Vec<SystemCost> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct SystemCost { system: u64, spent: u64 }
+
+/// The whole step.
+pub fn StepCosts.total(c: StepCosts) -> u64 { c.ended.saturating_sub(c.began) }
+
+/// Start over at `now`, keeping the storage.
+pub fn StepCosts.begin(mut c: StepCosts, now: u64) {
+    c.began = now
+    c.ended = now
+    c.ops = 0
+    c.systems.clear()
+}
+
+/// Something that ended at `now` ran: `system`, or the ops ([[Option.None]]).
+pub fn StepCosts.ran(mut c: StepCosts, system: Option<u64>, now: u64) {
+    let spent = now.saturating_sub(c.ended)
+    match system { .Some(system) => c.systems.push(SystemCost { system, spent }), .None => { c.ops = spent } }
+    c.ended = now
+}
+
+/// How one rule wrote one column over the steps a [[WriteAudit]] saw.
+@derive(Copy, Eq, Show, Default)
+pub struct Written {
+    /// Steps after which the column had a new stamp: the rule took the column to write.
+    pub stamped: u64 = 0
+    /// Those of them after which the column's bytes were another too.
+    pub changed: u64 = 0
+}
+
+/// The writes that left the column's bytes as they were: each cost the state hash, every client's view
+/// and everything kept by the column's stamp the column worked out again, for nothing.
+pub fn Written.idle(w: Written) -> u64 { w.stamped - w.changed }
+
+/// Which columns each rule writes, and how often it writes one for nothing: a write that gives a column
+/// a new stamp while leaving its bytes as they were. Compared column by column after each rule, by
+/// stamp and then by digest: for tests, benches and tools, never a server's tick.
+///
+/// A rule is a number the caller chooses: a step's place in the tick.
+@derive(Default)
+pub struct WriteAudit {
+    /// Each column's stamp and digest as the last rule seen left it.
+    priv held: Vec<(u64, Digest)> = []
+    /// By rule, by column.
+    priv written: Vec<Vec<Written>> = []
+}
+
+/// Take every column as it is now: what the next [[WriteAudit.seen]] compares with, so that what was
+/// done to the world since is no rule's.
+pub fn WriteAudit.take<S: Columns + std.Storable>(mut a: WriteAudit, w: World<S>) {
+    let scratch: Vec<u8> = []
+    a.held.clear()
+    for c in 0..w.columns() { a.held.push((w.stamp(c), w.digest(c, mut scratch))) }
+}
+
+/// What `rule` left of the world since the last `take` or `seen`: each column whose stamp is another
+/// counts as stamped by it, and as changed if its digest is another too.
+pub fn WriteAudit.seen<S: Columns + std.Storable>(mut a: WriteAudit, rule: u64, w: World<S>) {
+    let scratch: Vec<u8> = []
+    let columns = w.columns()
+    while a.held.len() < columns { a.held.push((0, Digest { low: 0, high: 0 })) }
+    while a.written.len() <= rule { a.written.push([]) }
+    while a.written[rule].len() < columns { a.written[rule].push(Written {}) }
+    for c in 0..columns {
+        let (stamp, digest) = a.held[c]
+        let now = w.stamp(c)
+        if now == stamp { continue }
+        let bytes = w.digest(c, mut scratch)
+        a.written[rule][c].stamped += 1
+        if bytes != digest { a.written[rule][c].changed += 1 }
+        a.held[c] = (now, if ig.math.fault("kernel.audit_keeps_first_digest") { digest } else { bytes })
+    }
+}
+
+/// Every column a rule stamped, by rule, then by column: `(rule, column, how)`.
+pub fn WriteAudit.written(a: WriteAudit) -> Vec<(u64, u64, Written)> {
+    let out: Vec<(u64, u64, Written)> = []
+    for rule in 0..a.written.len() {
+        for c in 0..a.written[rule].len() {
+            if a.written[rule][c].stamped > 0 { out.push((rule, c, a.written[rule][c])) }
+        }
+    }
+    out
+}

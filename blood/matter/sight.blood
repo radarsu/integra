@@ -1,0 +1,196 @@
+/// Sight through walls of matter: whether matter stands between two points.
+namespace ig.matter
+
+/// A line walked in even steps.
+@derive(Copy)
+priv struct Line {
+    from: ig.math.Vec3
+    dir: ig.math.Vec3
+    /// How far along it the walk ends, and how far a step goes.
+    end: f32
+    step: f32
+    /// A voxel's edge, and a brick's.
+    s: f32
+    e: f32
+}
+
+@inline(always) priv fn Line.at(l: Line, t: f32) -> ig.math.Vec3 { l.from.add(l.dir.scale(t)) }
+
+/// How far along it leaves brick `b` along `axis`, from `p`.
+@inline(always)
+priv fn Line.exit(l: Line, p: ig.math.Vec3, axis: u64, b: i32) -> f32 {
+    let (pos, d) = (p.axis(axis), l.dir.axis(axis))
+    if d > 1e-6 { ((b + 1).to_f32() * l.e - pos) / d } else if d < -1e-6 { (b.to_f32() * l.e - pos) / d } else { std.f32.INFINITY }
+}
+
+/// A brick column as a line walks through it.
+@derive(Copy)
+priv struct Passed {
+    x: i32
+    z: i32
+    edited: [Brick]
+    stamped: [Brick]
+    /// Nothing in it is as high as this: the top of its highest brick or its ground's ceiling
+    /// ([[Base.ground_ceiling]]), whichever is higher.
+    ceiling: f32
+}
+
+priv fn passed(m: Matter, bx: i32, bz: i32) -> Passed from { m } {
+    let (edited, stamped) = (m.edited_bricks(bx, bz), m.base.stamped_bricks(bx, bz))
+    let ceiling = m.base.ground_ceiling(bx, bz)
+    for bricks in [edited, stamped] {
+        if bricks.len() == 0 { continue }
+        ceiling = upper(ceiling, ((bricks[bricks.len() - 1].y + 1) * BRICK).to_f32() * m.base.config.voxel)
+    }
+    Passed { x: bx, z: bz, edited, stamped, ceiling }
+}
+
+/// Whether matter that was dug, filled or stamped stands between `from` and `to` (sight through walls of matter;
+/// the land's own ground is left out, as sight always ignored hills). Within `margin` of either end nothing counts
+/// (an eye touching a wall still sees). Steps a voxel at a time through slow brick columns, grouping samples above
+/// their ceilings and in a brick's cells of air ([[occupancy]]), and skipping untouched columns whole. Grouped
+/// steps keep the same sample points, so every answer is as if each were tested.
+pub fn Matter.blocks_line(m: Matter, from: ig.math.Vec3, to: ig.math.Vec3, margin: f32) -> bool {
+    if !m.is_edited() && !m.base.has_stamps() { return false }
+    let delta = to.sub(from)
+    let length = delta.length()
+    if length <= 2.0 * margin { return false }
+    let s = m.base.config.voxel
+    let line = Line { from, dir: delta.scale(1.0 / length), end: length - margin, step: s * 0.75, s, e: s * 16.0 }
+    let extent = m.base.extent
+    let t = margin
+    // The brick column the last step was in, and the land under the last voxel column the ground was read for:
+    // looked up once, not every step.
+    let start = line.at(t)
+    let here = passed(m, floor(start.x / line.e), floor(start.z / line.e))
+    let land: Option<(i32, i32, BaseColumn)> = .None
+    while t < line.end {
+        let p = line.at(t)
+        let (bx, bz) = (floor(p.x / line.e), floor(p.z / line.e))
+        if here.x != bx || here.z != bz { here = passed(m, bx, bz) }
+        if here.edited.len() == 0 && here.stamped.len() == 0 {
+            // Out of this brick column in one go: to the nearer of its x and z edges.
+            let (ex, ez) = (line.exit(p, 0, bx), line.exit(p, 2, bz))
+            let skip = if ex < ez { ex } else { ez }
+            t += if skip > 1e-4 { skip + 1e-4 } else { line.step }
+            continue
+        }
+        // `Column.solid_at` of the voxel column the point is over (in its own brick column: at an edge, that can be
+        // the next one over), reading the ground only where no brick is, and nothing at all above what the brick
+        // column could hold.
+        let (i, k) = (floor(p.x / s), floor(p.z / s))
+        if here.x != brick_of(i) || here.z != brick_of(k) { here = passed(m, brick_of(i), brick_of(k)) }
+        let ceiling = here.ceiling + s
+        if p.y >= ceiling {
+            t = line.pass_above(t, here.x, here.z, ceiling)
+            continue
+        }
+        let j = floor(p.y / s)
+        let v = voxel(BEDROCK, FULL)
+        if j >= extent.high.y {
+            v = 0
+        } else if j >= extent.low.y {
+            let brick = brick_in(here.edited, brick_of(j))
+            if brick is .None { brick = brick_in(here.stamped, brick_of(j)) }
+            if brick is .Some(b) {
+                if b.occupied & cell_bit(within(i) >> 2, within(j) >> 2, within(k) >> 2) == 0 {
+                    // A cell of air: on past every sample in it.
+                    let cell = Coord { x: i >> 2, y: j >> 2, z: k >> 2 }
+                    let air = Air { x: bx, z: bz, cell, occupied: b.occupied, ceiling, low: extent.low.y, high: extent.high.y }
+                    t = line.pass_air(t, air)
+                    continue
+                }
+                v = b.voxels[index(within(i), within(j), within(k))]
+            } else {
+                let is_same = land is .Some(l) && l.0 == i && l.1 == k
+                if !is_same { land = .Some((i, k, m.base.column(i, k))) }
+                if land is .Some(l) { v = m.base.ground_voxel(l.2, j) }
+            }
+        }
+        let f = fill(v)
+        if f > 0 && p.y < j.to_f32() * s + f.to_f32() * s / 15.0 { return true }
+        t += line.step
+    }
+    false
+}
+
+/// The least of what it is to each edge of a brick and what is left of the line, in steps.
+@inline(always) priv fn Line.steps(l: Line, reach: f32) -> u64 { (reach / l.step).to_u64() }
+
+/// The parameter `count` steps after `t`: multiplying the step by `count` would round differently and move later
+/// samples.
+@inline(always)
+priv fn Line.after(l: Line, t: f32, count: u64) -> f32 {
+    let next = t
+    for _ in 0..count { next += l.step }
+    next
+}
+
+/// The next sample to test after the one at `t`, over the `ceiling` of the brick column at `(bx, bz)`: past a run
+/// that stays above it, estimated, then proved with its last sample. Every coordinate is monotone, so equal
+/// columns at both ends and both heights above the ceiling mean every sample between is air too.
+@inline(never)
+priv fn Line.pass_above(l: Line, t: f32, bx: i32, bz: i32, ceiling: f32) -> f32 {
+    let p = l.at(t)
+    let (px, pz) = (floor(p.x / l.e), floor(p.z / l.e))
+    let down = if l.dir.y < -1e-6 { (ceiling - p.y) / l.dir.y } else { std.f32.INFINITY }
+    let reach = l.exit(p, 0, px).min(l.exit(p, 2, pz)).min(down).min(l.end - t)
+    let count = std.num.min(std.num.max(l.steps(reach).saturating_sub(1), 1), 128)
+    let next = l.after(t, count)
+    let q = l.at(next)
+    let is_air = count > 1 && next < l.end && floor(q.x / l.e) == px && floor(q.z / l.e) == pz
+        && brick_of(floor(q.x / l.s)) == bx && brick_of(floor(q.z / l.s)) == bz && q.y >= ceiling
+    if is_air { next } else { t + l.step }
+}
+
+/// Air a line is in: `cell` (in cells, of voxel indices) of the brick whose [[occupancy]] is `occupied`, in brick
+/// column `(x, z)` (as the line's step finds it, by position), under `ceiling` and within the extent's
+/// `low..high` of voxels.
+@derive(Copy)
+priv struct Air { x: i32, z: i32, cell: Coord, occupied: u64, ceiling: f32, low: i32, high: i32 }
+
+/// The most samples [[Line.pass_air]] passes in one stride (more than a brick holds along any line at any voxel
+/// size: it only bounds the stepping), and how many shorter strides it tries when a longer one is not proved.
+priv const RUN_MOST: u64 = 256
+priv const RUN_TRIES: u64 = 4
+
+/// The parameter of the next sample to test after the one at `t` (in the cell): past the run of samples after it
+/// that provably fall in cells of air of the same brick, else the next. Every coordinate is monotone along the
+/// line, so a sample in the same brick and brick column, under the ceiling and within the rows, with every cell
+/// between its own and this one's (on each axis) air, means every sample before it lies in one of those cells too:
+/// each would have been tested, and found air.
+@inline(never)
+priv fn Line.pass_air(l: Line, t: f32, air: Air) -> f32 {
+    let p = l.at(t)
+    let (bx, by, bz) = (air.cell.x >> 2, air.cell.y >> 2, air.cell.z >> 2)
+    let reach = l.exit(p, 0, bx).min(l.exit(p, 1, by)).min(l.exit(p, 2, bz)).min(l.end - t)
+    // As many samples as the brick holds after this one, as estimated, else half as many, until a run is proved.
+    let count = std.num.min(l.steps(reach), RUN_MOST)
+    for _ in 0..RUN_TRIES {
+        if count == 0 { break }
+        let next = l.after(t, count)
+        if l.is_air_to(next, air) { return next + l.step }
+        count /= 2
+    }
+    t + l.step
+}
+
+/// Whether every sample from the one in `air` to the one at `t` is tested in a cell of air of its brick (see
+/// [[Line.pass_air]]).
+@inline
+priv fn Line.is_air_to(l: Line, t: f32, air: Air) -> bool {
+    let q = l.at(t)
+    let (i, j, k) = (floor(q.x / l.s), floor(q.y / l.s), floor(q.z / l.s))
+    let is_same = t < l.end && i >> 4 == air.cell.x >> 2 && j >> 4 == air.cell.y >> 2 && k >> 4 == air.cell.z >> 2
+        && floor(q.x / l.e) == air.x && floor(q.z / l.e) == air.z && j >= air.low && j < air.high && q.y < air.ceiling
+    if !is_same { return false }
+    let (ax, ay, az) = ((air.cell.x & 3).to_u64(), (air.cell.y & 3).to_u64(), (air.cell.z & 3).to_u64())
+    let (cx, cy, cz) = (within(i) >> 2, within(j) >> 2, within(k) >> 2)
+    let between: u64 = 0
+    for z in std.num.min(az, cz)..=std.num.max(az, cz) {
+        for x in std.num.min(ax, cx)..=std.num.max(ax, cx) {
+            for y in std.num.min(ay, cy)..=std.num.max(ay, cy) { between |= cell_bit(x, y, z) }
+        }
+    }
+    air.occupied & between == 0
+}

@@ -1,0 +1,168 @@
+/// The light probes throw on: what they lose of the sky, what lit surfaces give back, and when they are lit again.
+/// (That it is drawn as the Rust draws it is `frames_tests.blood`'s.)
+namespace ig.render
+
+test "halves round trip what light takes" {
+    for v in [0.0f32, 1.0, -0.5, 0.0123, 3.75, 1000.0, -2.0e-5] {
+        let h = half_float(v)
+        let e = (h >> 10 & 31).to_i32()
+        let m = (h & 1023).to_f32() / 1024.0
+        let size = if e == 0 { m * ig.math.powf(2.0, -14.0) } else { (1.0 + m) * ig.math.powf(2.0, (e - 15).to_f32()) }
+        let back = if h & 0x8000 != 0 { -size } else { size }
+        assert (back - v).abs() <= v.abs() * 1e-3 + 1e-7
+    }
+    assert half_float(1.0e6) == 0x7bff
+}
+
+test "the probes' directions cover their sphere evenly" {
+    let rays = probe_directions()
+    let mean = ig.math.Vec3.ZERO
+    for d in rays { mean = mean.add_scaled(d, 1.0 / 32.0) }
+    assert mean.x.abs() < 0.05 && mean.y.abs() < 0.05 && mean.z.abs() < 0.05
+    for d in rays { assert (d.length_squared() - 1.0).abs() < 1e-5 }
+    for d in probe_sun_bins() { assert d.y > 0.0 && (d.length_squared() - 1.0).abs() < 1e-5 }
+}
+
+/// `set`'s first probe lit under `lighting`, and the lighting it was lit by.
+priv fn lit_probe(set: ProbeSet, lighting: Lighting) -> (LightCube, ProbeLighting) {
+    let models = AirModels {}
+    let harmonics = SkyHarmonics {}
+    let sky = harmonics.of(mut models, lighting)
+    let p = ProbeLighting.new()
+    p.set(mut models, lighting, sky)
+    let cubes: Vec<LightCube> = []
+    p.relight(set, mut cubes)
+    (cubes[0], p)
+}
+
+priv fn dark_surface(albedo: ig.math.Vec3, normal: ig.math.Vec3) -> Surfel {
+    Surfel {
+        albedo, normal, open: 0.0, sun: 0, lamp: ig.math.Vec3.ZERO, always: ig.math.Vec3.ZERO, probe: PROBE_ALONE
+        fill: 0.0
+    }
+}
+
+priv fn channel_sum(v: ig.math.Vec3) -> f32 { v.x + v.y + v.z }
+
+test "a probe seeing only sky changes nothing" {
+    let set = ProbeSet { probes: [Probe { cell: [0; 3], rays: [PROBE_SKY; 32] }] }
+    let (cube, _) = lit_probe(set, noon())
+    for side in cube.sides { assert side == ig.math.Vec3.ZERO }
+}
+
+test "a dark roof takes light from above and a sunlit floor gives it back from below" {
+    let rays = probe_directions()
+    let down = ig.math.vec3(0.0, -1.0, 0.0)
+    let floor = Surfel { open: 1.0, sun: 0xFFFF_FFFF, ..dark_surface(ig.math.vec3(0.8, 0.6, 0.4), ig.math.Vec3.UP) }
+    let set = ProbeSet { surfels: [dark_surface(ig.math.Vec3.splat(0.05), down), floor] }
+    let probe = Probe { cell: [0; 3], rays: [0; 32] }
+    for i in 0..PROBE_RAYS { if rays[i].y <= 0.0 { probe.rays[i] = 1 } }
+    set.probes.push(probe)
+    let (cube, _) = lit_probe(set, noon())
+    let up = cube.sides[2]
+    assert up.x < 0.0 && up.y < 0.0 && up.z < 0.0
+    let below = cube.sides[3]
+    assert below.x > 0.0 && below.x > below.z
+}
+
+/// A probe in a room: ceiling and floor all round it, none open to the sky, but for a patch of floor the sun falls on
+/// through a doorway; the surfaces throw on what falls on `probe`.
+priv fn closed_room(probe: u32) -> ProbeSet {
+    let rays = probe_directions()
+    let grey = ig.math.Vec3.splat(0.6)
+    let ceiling = Surfel { probe, ..dark_surface(grey, ig.math.vec3(0.0, -1.0, 0.0)) }
+    let floor = Surfel { probe, ..dark_surface(grey, ig.math.Vec3.UP) }
+    let set = ProbeSet { surfels: [ceiling, floor, Surfel { sun: 0xFFFF_FFFF, ..floor }] }
+    let lowest: u64 = 0
+    for i in 0..PROBE_RAYS { if rays[i].y < rays[lowest].y { lowest = i } }
+    let seen = Probe { cell: [0; 3], rays: [0; 32] }
+    for i in 0..PROBE_RAYS { if rays[i].y <= 0.0 { seen.rays[i] = 1 } }
+    seen.rays[lowest] = 2
+    set.probes.push(seen)
+    set
+}
+
+/// The light on a surface facing `y` (up or down), the open sky's on it put back.
+priv fn light_facing(set: ProbeSet, y: f32) -> f32 {
+    let (cube, p) = lit_probe(set, noon())
+    let n = ig.math.vec3(0.0, y, 0.0)
+    channel_sum(p.sky_on(n).add(cube.at(n))).max(0.0)
+}
+
+test "light let into a closed room is thrown round it by its walls" {
+    let once = closed_room(PROBE_ALONE)
+    let down = light_facing(once, -1.0)
+    assert down > 0.0
+    // With one bounce, the dark ceiling gives none down.
+    assert light_facing(once, 1.0) < down * 0.05
+    let thrown = closed_room(0)
+    assert light_facing(thrown, 1.0) > down * 0.15
+    let more = light_facing(thrown, -1.0)
+    assert more > down && more < down * 3.0
+}
+
+test "a room's fill shows its share of the sky and is not thrown on" {
+    let set = ProbeSet {}
+    let probe = Probe { cell: [0; 3], rays: [0; 32] }
+    let rays = probe_directions()
+    for i in 0..PROBE_RAYS {
+        set.surfels.push(Surfel { probe: 0, fill: 0.4, ..dark_surface(ig.math.Vec3.splat(0.5), rays[i].neg()) })
+        probe.rays[i] = i.to_u16()
+    }
+    set.probes.push(probe)
+    let (cube, p) = lit_probe(set, noon())
+    let open = channel_sum(p.sky_on(ig.math.Vec3.UP))
+    let shown = (open + channel_sum(cube.at(ig.math.Vec3.UP))) / open
+    assert (shown - 0.4).abs() < 0.1
+}
+
+/// A low sun in a hazy air, straight along one of the rays, that ray hidden by a dark eave and every other one open:
+/// the probe loses that ray's share of the sky, glow and all, and no more.
+test "a probe that loses the glow round the sun keeps the rest of the sky" {
+    let rays = probe_directions()
+    let toward: Option<u64> = .None
+    for i in 0..PROBE_RAYS {
+        if rays[i].y > 0.2 && (toward is .None || rays[i].y < rays[toward ?? 0].y) { toward = .Some(i) }
+    }
+    let low = toward ?? fail std.NotFound {}
+    let models = AirModels {}
+    let lighting = models.outdoors(Outdoors {
+        atmosphere: Atmosphere { turbidity: 2.0 }, fog: Fog { haze: 0.0015 }
+        ..Outdoors.fair(Daytime.sun_at(Bearing.of(rays[low])))
+    })
+    let set = ProbeSet { surfels: [dark_surface(ig.math.Vec3.splat(0.1), rays[low].neg())] }
+    let probe = Probe { cell: [0; 3], rays: [PROBE_SKY; 32] }
+    probe.rays[low] = 0
+    set.probes.push(probe)
+    let (cube, p) = lit_probe(set, lighting)
+    for axis in [ig.math.Vec3.X, ig.math.Vec3.UP, ig.math.Vec3.Z] {
+        for n in [axis, axis.neg()] {
+            let open = p.sky_on(n)
+            assert light_luminance(open.add(cube.at(n))) > light_luminance(open) * 0.3
+            // Facing away from the eave, nothing is lost.
+            if n.dot(rays[low]) <= 0.0 { assert cube.at(n) == ig.math.Vec3.ZERO }
+        }
+    }
+}
+
+test "small changes of light are not lit again" {
+    let l = noon()
+    let key = ProbeKey.of(l)
+    l.sun.direction.x += 0.001
+    assert key.close(ProbeKey.of(l))
+    l.sun.direction.x += 0.1
+    assert !key.close(ProbeKey.of(l))
+}
+
+test "the probes are counted whole, the uniform that places them too" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let probes = Probes.new(mut core)
+        let walk = MemoryWalk.new()
+        probes.walk(mut walk, core.gpu)
+        assert walk.memory.part(.Frame) == .{ buffer_bytes: ig.gpu.Packed.size<ProbeVolumeUniform>(), buffers: 1 }
+        let volume = walk.memory.part(.Tables)
+        assert volume.textures == 1 && volume.texture_bytes == PROBE_SLABS.to_u64() * 8 && volume.buffers == 0
+        close_core(move core)
+    }
+}

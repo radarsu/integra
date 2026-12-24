@@ -1,0 +1,103 @@
+/// What S3 answers in XML: a page of a listing, and an error's code.
+namespace ig.net
+
+/// Not the XML it was to be, or too much of it.
+@derive(Copy, Eq, Show)
+priv struct S3Garbled { at: u64 }
+
+/// The most keys S3 puts on a page, and what is left to those that put more.
+priv const MAX_PAGE_KEYS: u64 = 10_000
+/// The longest key S3 takes, and the longest token it is believed to give.
+priv const MAX_KEY: u64 = 1024
+priv const MAX_TOKEN: u64 = 8192
+/// The most one element's text or tag may be before it is decoded: a key with each byte escaped.
+priv const MAX_PIECE: u64 = 65_536
+
+/// Walks `document` and calls `on` for the text of each element that has no elements in it, with
+/// its parent's name, its own and its text.
+priv fn xml_leaves(document: [u8], on: |str, str, str| -> () from {}) fails { S3Garbled } {
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: MAX_PIECE, max_attributes: 64 })
+    let names: Vec<str> = []
+    let text = std.bytes.Bytes.new()
+    let is_leaf = false
+    let fed: u64 = 0
+    while true {
+        let step = try { scanner.next()? } catch { _ => fail S3Garbled { at: scanner.offset() } }
+        match step {
+            .NeedMore => {
+                if fed == document.len() { scanner.finish(); continue }
+                let end = std.num.min(fed + MAX_PIECE, document.len())
+                scanner.push(document[fed..end])
+                fed = end
+            },
+            .Eof => { if names.len() > 0 { fail S3Garbled { at: fed } } else { return } },
+            .Token { token } => match token.kind {
+                .StartTag => {
+                    names.push(std.text.from_utf8_lossy(token.local(scanner.buffer())))
+                    if names.len() > 16 { fail S3Garbled { at: scanner.offset() } }
+                    text.clear()
+                    is_leaf = true
+                },
+                .Text => xml.decode_into(token.content(scanner.buffer()), mut text),
+                .Cdata => text.push_bytes(token.content(scanner.buffer())),
+                .EndTag => {
+                    let name = try {
+                        names.pop()?
+                    } catch {
+                        std.NotFound { .. } => fail S3Garbled { at: scanner.offset() },
+                    }
+                    if !token.named(scanner.buffer(), name) { fail S3Garbled { at: scanner.offset() } }
+                    if is_leaf {
+                        let said = try {
+                            text.to_str()?
+                        } catch {
+                            std.Malformed { .. } => fail S3Garbled { at: scanner.offset() },
+                        }
+                        on(if names.len() == 0 { "" } else { names[names.len() - 1] }, name, said)
+                    }
+                    is_leaf = false
+                },
+                .EmptyTag | .Comment | .Pi | .Declaration => {},
+            },
+        }
+    }
+}
+
+/// The keys of a page of a listing, appended to `keys`, and the token its next page is asked with,
+/// if it has one.
+priv fn s3_page(document: [u8], mut keys: Vec<str>) -> Option<str> fails { S3Garbled } {
+    let before = keys.len()
+    let is_more = false
+    let token: Option<str> = .None
+    let is_listing = false
+    xml_leaves(document) { parent, name, text =>
+        if parent == "Contents" && name == "Key" {
+            is_listing = true
+            keys.push(text.clone())
+        } else if parent == "ListBucketResult" {
+            is_listing = true
+            if name == "IsTruncated" { is_more = text == "true" }
+            if name == "NextContinuationToken" { token = .Some(text.clone()) }
+        }
+    }?
+    if !is_listing || keys.len() - before > MAX_PAGE_KEYS { fail S3Garbled { at: 0 } }
+    for i in before..keys.len() {
+        if keys[i].len() > MAX_KEY { fail S3Garbled { at: 0 } }
+    }
+    if token is .Some(t) && t.len() > MAX_TOKEN { fail S3Garbled { at: 0 } }
+    // More to come and no way to ask for it is a listing cut short, which a caller must not take
+    // for a whole one.
+    if is_more && token is .None { fail S3Garbled { at: document.len() } }
+    if is_more { token } else { .None }
+}
+
+/// The code an error's answer names (`NoSuchBucket`, `SignatureDoesNotMatch`), or nothing.
+priv fn s3_error_code(document: [u8]) -> str {
+    let code: str = ""
+    try {
+        xml_leaves(document) { parent, name, text => if parent == "Error" && name == "Code" { code = text.clone() } }?
+    } catch {
+        S3Garbled { .. } => return "without a reason"
+    }
+    if code.len() == 0 { "without a reason" } else { code }
+}

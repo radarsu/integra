@@ -138,6 +138,43 @@ fn any_two_solids_in_each_other_are_held_apart() {
     assert!(met > 10_000 && parted > 1_000, "{met} met, {parted} did not");
 }
 
+/// A box a tenth of a millimetre thick, `length` long, one side planed: the corners across it are
+/// one, so none of its sides is a face.
+fn sliver(length: f32) -> Hull {
+    let hair = 1.1e-4;
+    let bounds = Aabb { min: Vec3::ZERO, max: Vec3::new(hair, hair, length) };
+    Hull::cut(bounds, &[Plane::through(Vec3::new(0.0, hair, 0.0), Vec3::new(0.0, 1.0, 5e-6 / length))]).unwrap()
+}
+
+/// A sliver too thin to have a face is held by its corners, whichever solid is asked of the other,
+/// and holds nothing itself: two of them touch nowhere (and meeting is no panic).
+#[test]
+fn a_sliver_too_thin_to_have_a_face_is_held_by_its_corners_and_holds_nothing() {
+    let block = Block::of(&cuboid(Vec3::ONE * 0.5));
+    for (length, corners) in [(1.1e-4, 1), (1.0, 2)] {
+        let thin = Block::of(&sliver(length));
+        assert_eq!((thin.sides().len(), thin.corners().len()), (0, corners));
+        // A centimetre into the block's top: out of it, up.
+        let sunk = thin.placed(Turn::NONE, Vec3::new(0.0, 0.49, 0.0));
+        let above = touch(&sunk, &block, 0.0).unwrap();
+        assert!(above.normal == Vec3::UP && above.count >= corners, "{above:?}");
+        assert!(above.points().iter().all(|(_, apart)| (apart + 0.01).abs() < 2e-4), "{above:?}");
+        let below = touch(&block, &sunk, 0.0).unwrap();
+        assert!(below.normal == -Vec3::UP && below.count == above.count, "{below:?}");
+        assert!(touch(&thin, &thin, 0.0).is_none());
+    }
+}
+
+/// Such a sliver dropped on a floor lies on it as the rod it is, not through it.
+#[test]
+fn a_sliver_too_thin_to_have_a_face_lies_on_the_floor_it_falls_on() {
+    let form = Form::of(&sliver(1.0), 1000.0);
+    let mut bodies = [Body::new(Rigid::at(Vec3::new(0.0, 0.3, 0.0)), &form)];
+    run(&mut Rigids::default(), &mut bodies, &floor(), 240);
+    let state = bodies[0].state;
+    assert!(state.pos.y.abs() < 0.02 && state.vel.length() < 0.05, "{state:?}");
+}
+
 /// What lies still under something that still moves does not put it to sleep.
 #[test]
 fn a_group_sleeps_only_when_all_of_it_is_still() {

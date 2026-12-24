@@ -1,0 +1,532 @@
+/// Stages as GLSL ES 3.00, WebGL2's language.
+///
+/// An entry point is written as the function it is, after what it reaches and nothing else, and `main`
+/// calls it with its inputs and hands on its outputs. The names WebGL links by are fixed: uniform blocks
+/// `_block_<group>_<binding>_vs` or `_fs`, textures `_group_<group>_binding_<binding>_vs` or `_fs`, what
+/// passes between the stages `_vs2fs_location<n>`; attributes and outputs have their locations in the code.
+///
+/// WebGPU's clip space has its first row of pixels on top and depth from 0 to 1. A vertex shader's position
+/// is turned into GL's here, so targets are stored upside down, as WebGPU's textures are.
+namespace ig.webgl.shader
+
+/// A stage in GLSL, and what linking it needs.
+pub struct Glsl {
+    pub code: str
+    /// The uniform blocks it reads.
+    pub blocks: Vec<Block>
+    /// The textures it reads, each with the sampler it is always read with.
+    pub textures: Vec<SampledTexture>
+    /// Whether it has the `uint` uniform [[FIRST_INSTANCE]]: the number of the draw's first instance, which
+    /// GL leaves out of `gl_InstanceID`.
+    pub first_instance: bool
+}
+
+@derive(Eq, Show)
+pub struct Block { pub name: str, pub group: u32, pub binding: u32 }
+
+@derive(Eq, Show)
+pub struct SampledTexture {
+    pub name: str
+    pub group: u32
+    pub binding: u32
+    /// Its sampler's group and binding; none if its texels are only fetched.
+    pub sampler: Option<(u32, u32)>
+}
+
+/// A value a pipeline sets an `override` to, by its name (or its `@id`, in digits): numbers as they are,
+/// a `bool` as anything but zero.
+pub struct Setting { pub name: str, pub value: f64 }
+
+/// The uniform a vertex shader that asks for `instance_index` adds to GL's count.
+pub const FIRST_INSTANCE: str = "_first_instance"
+
+/// What a function being written has so far.
+priv struct Frame {
+    out: Vec<u8> = []
+    depth: u32 = 1
+    /// Expressions already written to a temporary each, with its number.
+    baked: Vec<(u32, u32)> = []
+    temporaries: u32 = 0
+    /// Names for pointers: the local and what it points at.
+    pointers: Vec<(u32, u32)> = []
+    /// For each loop that is open, what its `continue` does first.
+    rounds: Vec<Round> = []
+}
+
+/// The `continuing` block of a loop and the condition it ends by, how many `switch`es are open in it, and in one
+/// written as a loop ([[put_only_case]]) the temporary that says the loop around it goes on to its next turn.
+@derive(Copy)
+priv struct Round { first: u32 = NONE, leave: u32 = NONE, switches: u32 = 0, goes_on: u32 = NONE }
+
+/// A texture read through a sampler in a function, where one of the two is the function's parameter.
+@derive(Copy, Eq)
+priv struct Pair { function: u32, texture: u32, sampler: u32 }
+
+/// How a depth texture is read: compared with a depth, which GLSL has a type of its own for, or not.
+priv const COMPARED: u8 = 1
+priv const FETCHED: u8 = 2
+
+priv struct Writer {
+    stage: Stage
+    frame: Frame = Frame {}
+    /// The parts of the shader, in the order they go.
+    structs: Vec<u8> = []
+    globals: Vec<u8> = []
+    helpers: Vec<u8> = []
+    functions: Vec<u8> = []
+    /// Which of the module's structs, constants, variables and functions are written.
+    has_struct: Vec<bool>
+    has_constant: Vec<bool>
+    has_variable: Vec<bool>
+    has_function: Vec<bool>
+    has_helper: Vec<str> = []
+    /// The module's numbers and what the pipeline's constants add; each override's value, and those of the
+    /// expressions that have one in them ([[UNKNOWN]] until asked for).
+    numbers: Vec<u64>
+    overrides: Vec<u32>
+    settled: Vec<u32>
+    pairs: Vec<Pair> = []
+    /// For each variable that is a texture, its sampler's and how it is read.
+    samplers: Vec<u32>
+    reads: Vec<u8>
+    first_instance: bool = false
+}
+
+/// In [[Writer.settled]] and [[Writer.overrides]]: not worked out yet.
+priv const UNKNOWN: u32 = 0xffff_fffe
+
+/// Writes the entry point `name` for `stage`, with the module's overrides as `settings` has them.
+pub fn Module.translate(m: Module, stage: Stage, name: str, settings: [Setting]) -> Glsl fails { ShaderError } {
+    write_stage(m, stage, name, settings) catch {
+        Fault { at, message } => {
+            let source = std.text.from_utf8_lossy(m.names.text[TEXT_START..m.names.text.len() - 1])
+            fail located(source, Fault { at, message: message.clone() })
+        }
+    }
+}
+
+priv fn write_stage(m: Module, stage: Stage, name: str, settings: [Setting]) -> Glsl fails { Fault } {
+    let start = TEXT_START.to_u32()
+    let entry = NONE
+    for i in 0..m.functions.len() {
+        if m.functions[i].stage is .Some(of) && of == stage && name_text(m.names, m.functions[i].name) == name {
+            entry = i.to_u32()
+        }
+    }
+    if entry == NONE { fail Fault { at: start, message: "there is no such entry point: `$name`" } }
+    let f = m.functions[entry]
+    if stage == .Compute { fail Fault { at: f.at, message: "WebGL2 has no compute shaders" } }
+    let w = Writer {
+        stage
+        has_struct: Vec.filled(m.structs.len(), false), has_constant: Vec.filled(m.constants.len(), false)
+        has_variable: Vec.filled(m.variables.len(), false), has_function: Vec.filled(m.functions.len(), false)
+        numbers: m.numbers.clone(), overrides: Vec.filled(m.overrides.len(), UNKNOWN)
+        settled: Vec.filled(m.exprs.len(), UNKNOWN)
+        samplers: Vec.filled(m.variables.len(), NONE), reads: Vec.filled(m.variables.len(), 0)
+    }
+    set_overrides(mut w, m, settings, f.at)?
+    need_function(mut w, m, entry)?
+    write_main(mut w, m, f)?
+    let main = std.mem.take(mut w.frame.out)
+    let glsl = Glsl { code: "", blocks: [], textures: [], first_instance: w.first_instance }
+    declare_resources(mut w, m, mut glsl)?
+    if w.first_instance {
+        put(mut w, "uniform uint ")
+        put(mut w, FIRST_INSTANCE)
+        put(mut w, ";\n")
+    }
+    declare_ports(mut w, m, f)?
+    let out: Vec<u8> = Vec.with_capacity(w.functions.len() + w.structs.len() + w.globals.len() + w.helpers.len() + 4096)
+    out.push_str("#version 300 es\nprecision highp float;\nprecision highp int;\n")
+    out.push_bytes(w.structs)
+    out.push_bytes(w.frame.out)
+    out.push_bytes(w.globals)
+    out.push_bytes(w.helpers)
+    out.push_bytes(w.functions)
+    out.push_bytes(main)
+    glsl.code = std.text.from_utf8_lossy(out)
+    glsl
+}
+
+/// Reads the pipeline's constants into the overrides they are for.
+priv fn set_overrides(mut w: Writer, m: Module, settings: [Setting], at: u32) fails { Fault } {
+    for setting in settings {
+        let found = false
+        for i in 0..m.overrides.len() {
+            let of = m.overrides[i]
+            let known = if of.id == NONE { name_text(m.names, of.name) } else { "${of.id}" }
+            let named = known == setting.name
+            if !named { continue }
+            found = true
+            let value = w.numbers.len().to_u32()
+            w.numbers.push(pipeline_constant(setting, of.ty, at)?)
+            w.overrides[i] = value
+        }
+        if !found { fail Fault { at, message: "the module has no `override ${setting.name}`" } }
+    }
+}
+
+/// A pipeline's constant as one of `to`: a fraction is dropped, but what `to` does not hold is not cut to fit.
+priv fn pipeline_constant(setting: Setting, to: u32, at: u32) -> u64 fails { Fault } {
+    let x = setting.value
+    if to == BOOL { return truth(x != 0.0 && !x.is_nan()) }
+    let fits = match to {
+        I32 => x.trunc() >= -2147483648.0 && x.trunc() <= 2147483647.0,
+        U32 => x.trunc() >= 0.0 && x.trunc() <= 4294967295.0,
+        _ => x.to_f32().is_finite(),
+    }
+    if !fits {
+        fail Fault { at, message: "`override ${setting.name}` is ${scalar_name(to)}, which does not hold $x" }
+    }
+    cast(x.to_bits(), ABSTRACT_FLOAT, to, at)?
+}
+
+// ---- text -------------------------------------------------------------------------------------
+
+@inline priv fn put(mut w: Writer, text: str) { w.frame.out.push_str(text) }
+@inline priv fn put_number(mut w: Writer, x: u32) { w.frame.out.push_u64(x.to_u64()) }
+
+/// Starts a line at the depth of the block it is in.
+@inline
+priv fn indent(mut w: Writer) {
+    for _ in 0..w.frame.depth { w.frame.out.push_str("    ") }
+}
+
+/// Writes a name of the module's own scope, or a member's.
+@inline priv fn put_name(mut w: Writer, m: Module, name: u32) {
+    push_label(mut w.frame.out, m.names, name, m.suffixes[name])
+}
+@inline
+priv fn put_local(mut w: Writer, m: Module, local: u32) {
+    push_label(mut w.frame.out, m.names, m.locals[local].name, m.locals[local].suffix)
+}
+
+/// `_group_0_binding_1_fs`
+priv fn put_resource(mut w: Writer, m: Module, variable: u32) { put(mut w, resource_name(w, m.variables[variable])) }
+
+@cold
+priv fn unsupported(at: u32, what: str) fails { Fault } { fail Fault { at, message: "WebGL2 has no $what" } }
+
+priv fn resource_name(w: Writer, of: Variable) -> str {
+    "_group_${of.group}_binding_${of.binding}_${if w.stage == .Vertex { "vs" } else { "fs" }}"
+}
+
+/// Writes a type's name, and the struct it is before all else.
+priv fn put_type(mut w: Writer, m: Module, ty: u32, at: u32) fails { Fault } {
+    let of = m.types[ty]
+    let scalar = of.scalar.to_u32()
+    if scalar == F16 { unsupported(at, "`f16`")? }
+    match of.kind {
+        .Scalar => match scalar {
+            BOOL => put(mut w, "bool"),
+            I32 => put(mut w, "int"),
+            U32 => put(mut w, "uint"),
+            _ => put(mut w, "float"),
+        }
+        .Vector => {
+            put(mut w, match scalar {
+                BOOL => "bvec",
+                I32 => "ivec",
+                U32 => "uvec",
+                _ => "vec",
+            })
+            put_number(mut w, of.n.to_u32())
+        }
+        .Matrix => {
+            put(mut w, "mat")
+            put_number(mut w, of.n.to_u32())
+            put(mut w, "x")
+            put_number(mut w, of.rows.to_u32())
+        }
+        .Array => {
+            if m.types[of.elem].kind == .Array { unsupported(at, "arrays of arrays")? }
+            put_type(mut w, m, of.elem, at)?
+            put(mut w, "[")
+            put_number(mut w, of.count)
+            put(mut w, "]")
+        }
+        .Struct => {
+            need_struct(mut w, m, of.elem)?
+            put_name(mut w, m, m.structs[of.elem].name)
+        }
+        .Pointer => put_type(mut w, m, of.elem, at)?,
+        .Texture => put_sampler_type(mut w, of, of.rows & DEPTH != 0, at)?,
+        .StorageTexture => unsupported(at, "storage textures")?,
+        .Atomic => unsupported(at, "atomics")?,
+        _ => {}
+    }
+}
+
+/// `highp sampler2D` and its like; `compared` for a depth texture that depths are compared with.
+priv fn put_sampler_type(mut w: Writer, of: Type, compared: bool, at: u32) fails { Fault } {
+    if of.rows & MULTISAMPLED != 0 { unsupported(at, "multisampled textures")? }
+    if of.n == 1 { unsupported(at, "one-dimensional textures")? }
+    let arrayed = of.rows & ARRAYED != 0
+    if of.n == 4 && arrayed { unsupported(at, "arrays of cube textures")? }
+    put(mut w, "highp ")
+    put(mut w, match of.scalar.to_u32() {
+        I32 => "isampler",
+        U32 => "usampler",
+        _ => "sampler",
+    })
+    put(mut w, match of.n {
+        2 => "2D",
+        3 => "3D",
+        _ => "Cube",
+    })
+    if arrayed { put(mut w, "Array") }
+    if compared { put(mut w, "Shadow") }
+}
+
+/// Starts a part of its own, away from the function being written: what [[end_part]] goes back to.
+@inline priv fn start_part(mut w: Writer) -> Frame { std.mem.replace(mut w.frame, Frame {}) }
+/// Ends a part: its text.
+@inline priv fn end_part(mut w: Writer, move before: Frame) -> Vec<u8> { std.mem.replace(mut w.frame, move before).out }
+
+priv fn need_struct(mut w: Writer, m: Module, number: u32) fails { Fault } {
+    if w.has_struct[number] { return }
+    w.has_struct[number] = true
+    let s = m.structs[number]
+    let before = start_part(mut w)
+    put(mut w, "struct ")
+    put_name(mut w, m, s.name)
+    put(mut w, " {\n")
+    for i in s.first..s.first + s.count {
+        indent(mut w)
+        put_type(mut w, m, m.members[i].ty, m.members[i].at)?
+        put(mut w, " ")
+        put_name(mut w, m, m.members[i].name)
+        put(mut w, ";\n")
+    }
+    put(mut w, "};\n")
+    let text = end_part(mut w, move before)
+    w.structs.push_bytes(text)
+}
+
+/// Writes the constants and the variables that are not resources, each before the functions.
+priv fn need_constant(mut w: Writer, m: Module, number: u32, at: u32) fails { Fault } {
+    if w.has_constant[number] { return }
+    w.has_constant[number] = true
+    let of = m.constants[number]
+    let before = start_part(mut w)
+    put(mut w, "const ")
+    put_type(mut w, m, of.ty, at)?
+    put(mut w, " ")
+    put_name(mut w, m, of.name)
+    put(mut w, " = ")
+    put_value(mut w, m, of.ty, of.value, at)?
+    put(mut w, ";\n")
+    let text = end_part(mut w, move before)
+    w.globals.push_bytes(text)
+}
+
+priv fn need_variable(mut w: Writer, m: Module, number: u32) fails { Fault } {
+    if w.has_variable[number] { return }
+    w.has_variable[number] = true
+    let of = m.variables[number]
+    if of.place != .Private { return }
+    let before = start_part(mut w)
+    put_type(mut w, m, of.ty, of.at)?
+    put(mut w, " ")
+    put_name(mut w, m, of.name)
+    put(mut w, " = ")
+    if of.init == NONE {
+        put_zero(mut w, m, of.ty, of.at)?
+    } else {
+        put_value(mut w, m, of.ty, m.exprs[of.init].value, of.at)?
+    }
+    put(mut w, ";\n")
+    let text = end_part(mut w, move before)
+    w.globals.push_bytes(text)
+}
+
+// ---- the outside ------------------------------------------------------------------------------
+
+/// Declares the uniforms and textures the stage was found to read.
+priv fn declare_resources(mut w: Writer, m: Module, mut glsl: Glsl) fails { Fault } {
+    let suffix = if w.stage == .Vertex { "vs" } else { "fs" }
+    for i in 0..m.variables.len() {
+        if !w.has_variable[i] { continue }
+        let of = m.variables[i]
+        let name = resource_name(w, of)
+        match of.place {
+            .Uniform => {
+                same_layout(m, of.ty, of.at)?
+                let block = "_block_${of.group}_${of.binding}_$suffix"
+                put(mut w, "layout(std140) uniform $block { ")
+                put_type(mut w, m, of.ty, of.at)?
+                put(mut w, " $name; };\n")
+                glsl.blocks.push(Block { name: block, group: of.group, binding: of.binding })
+            }
+            .Storage => unsupported(of.at, "storage buffers")?,
+            .Handle => {
+                let ty = m.types[of.ty]
+                if ty.kind == .Sampler { continue }
+                put(mut w, "uniform ")
+                if ty.kind == .StorageTexture { unsupported(of.at, "storage textures")? }
+                if w.reads[i] == COMPARED | FETCHED {
+                    fail Fault {
+                        at: of.at
+                        message: "WebGL2 cannot both compare with a depth texture and read its depths"
+                    }
+                }
+                put_sampler_type(mut w, ty, w.reads[i] == COMPARED, of.at)?
+                put(mut w, " $name;\n")
+                let sampler: Option<(u32, u32)> = if w.samplers[i] == NONE {
+                    .None
+                } else {
+                    let by = m.variables[w.samplers[i]]
+                    .Some((by.group, by.binding))
+                }
+                glsl.textures.push(SampledTexture { name, group: of.group, binding: of.binding, sampler })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Refuses a uniform whose members `std140` would put elsewhere than WGSL does.
+priv fn same_layout(m: Module, ty: u32, at: u32) fails { Fault } {
+    let of = m.types[ty]
+    match of.kind {
+        .Matrix => if of.rows == 2 {
+            fail Fault {
+                at
+                message: "WebGL2 lays out ${type_text(m, ty)} otherwise: use `vec4<f32>`s in a uniform buffer"
+            }
+        },
+        .Array => same_layout(m, of.elem, at)?,
+        .Struct => {
+            let s = m.structs[of.elem]
+            let offset: u32 = 0
+            for i in s.first..s.first + s.count {
+                let member = m.members[i]
+                same_layout(m, member.ty, member.at)?
+                let own = m.types[member.ty]
+                let align = if own.kind is .Struct | .Array { round_up(own.align, 16) } else { own.align }
+                offset = round_up(offset, align)
+                if offset != member.offset {
+                    fail Fault {
+                        at: member.at
+                        message: "WebGL2 puts this member at byte $offset, not ${member.offset}"
+                    }
+                }
+                offset += if own.kind is .Struct | .Array { round_up(own.size, 16) } else { own.size }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One input or output of the entry point, by its place in the pipeline.
+priv fn put_port(mut w: Writer, io: Io, input: bool, at: u32) fails { Fault } {
+    if io.location != NONE {
+        let between = (w.stage == .Vertex) != input
+        put(mut w, if between { "_vs2fs_location" } else if input { "_p2vs_location" } else { "_fs2p_location" })
+        put_number(mut w, io.location)
+        return
+    }
+    match io.builtin {
+        x if x == POSITION => put(mut w, if input { "gl_FragCoord" } else { "gl_Position" }),
+        x if x == VERTEX_INDEX => put(mut w, "uint(gl_VertexID)"),
+        x if x == INSTANCE_INDEX => {
+            w.first_instance = true
+            put(mut w, "uint(gl_InstanceID) + ")
+            put(mut w, FIRST_INSTANCE)
+        }
+        x if x == FRONT_FACING => put(mut w, "gl_FrontFacing"),
+        x if x == FRAG_DEPTH => put(mut w, "gl_FragDepth"),
+        _ => unsupported(at, "value for this built-in")?,
+    }
+}
+
+/// Declares the entry point's inputs and outputs that have locations.
+priv fn declare_ports(mut w: Writer, m: Module, f: Function) fails { Fault } {
+    for i in f.first..f.first + f.count {
+        let of = m.locals[i]
+        declare_port(mut w, m, of.ty, of.io, true, of.at)?
+    }
+    if f.ty != VOID { declare_port(mut w, m, f.ty, f.io, false, f.at)? }
+}
+
+priv fn declare_port(mut w: Writer, m: Module, ty: u32, io: Io, input: bool, at: u32) fails { Fault } {
+    let of = m.types[ty]
+    if of.kind == .Struct {
+        let s = m.structs[of.elem]
+        for i in s.first..s.first + s.count {
+            declare_port(mut w, m, m.members[i].ty, m.members[i].io, input, m.members[i].at)?
+        }
+        return
+    }
+    if !input && io.builtin == POSITION && io.invariant { put(mut w, "invariant gl_Position;\n") }
+    if io.location == NONE { return }
+    if io.blend_src != NONE { unsupported(at, "second source for blending")? }
+    if (w.stage == .Vertex) == input {
+        put(mut w, "layout(location = ")
+        put_number(mut w, io.location)
+        put(mut w, ") ")
+    } else if io.interpolation == FLAT {
+        put(mut w, "flat ")
+    } else if io.interpolation != NONE && name_text(m.names, io.interpolation) == "linear" {
+        unsupported(at, "`linear` interpolation")?
+    } else if io.sampling != NONE && name_text(m.names, io.sampling) == "centroid" {
+        put(mut w, "centroid ")
+    } else if io.sampling != NONE && name_text(m.names, io.sampling) == "sample" {
+        unsupported(at, "interpolation at each sample")?
+    }
+    put(mut w, if input { "in " } else { "out " })
+    put_type(mut w, m, ty, at)?
+    put(mut w, " ")
+    put_port(mut w, io, input, at)?
+    put(mut w, ";\n")
+}
+
+/// `main`: the entry point called with its inputs, and what it returns handed on.
+priv fn write_main(mut w: Writer, m: Module, f: Function) fails { Fault } {
+    w.frame = Frame {}
+    put(mut w, "void main() {\n    ")
+    let of = m.types[f.ty]
+    let whole = f.ty != VOID && of.kind != .Struct
+    if whole {
+        put_port(mut w, f.io, false, f.at)?
+        put(mut w, " = ")
+    } else if f.ty != VOID {
+        put_type(mut w, m, f.ty, f.at)?
+        put(mut w, " _out = ")
+    }
+    put_name(mut w, m, f.name)
+    put(mut w, "(")
+    for i in f.first..f.first + f.count {
+        if i > f.first { put(mut w, ", ") }
+        let input = m.locals[i]
+        let ty = m.types[input.ty]
+        if ty.kind == .Struct {
+            put_type(mut w, m, input.ty, input.at)?
+            put(mut w, "(")
+            let s = m.structs[ty.elem]
+            for j in s.first..s.first + s.count {
+                if j > s.first { put(mut w, ", ") }
+                put_port(mut w, m.members[j].io, true, m.members[j].at)?
+            }
+            put(mut w, ")")
+        } else {
+            put_port(mut w, input.io, true, input.at)?
+        }
+    }
+    put(mut w, ");\n")
+    if f.ty != VOID && !whole {
+        let s = m.structs[of.elem]
+        for j in s.first..s.first + s.count {
+            put(mut w, "    ")
+            put_port(mut w, m.members[j].io, false, m.members[j].at)?
+            put(mut w, " = _out.")
+            put_name(mut w, m, m.members[j].name)
+            put(mut w, ";\n")
+        }
+    }
+    if w.stage == .Vertex {
+        put(mut w, "    gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n")
+        put(mut w, "    gl_PointSize = 1.0;\n")
+    }
+    put(mut w, "}\n")
+}

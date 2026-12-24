@@ -1,0 +1,400 @@
+/// What the rules ask of matter: where the floor under a point is, which walls and ceilings are near a body,
+/// whether a box touches it, where a ray meets it.
+///
+/// **Slow and fast columns.** A column of voxels in a brick column with no edited or stamped brick is exactly
+/// the land's ground, and every query answers it from the heightfield as the rules always did; only columns
+/// where something was dug, filled or stamped are read voxel by voxel. A map nobody has touched costs nothing
+/// more than before.
+///
+/// **Tops.** What a slow column is asked most is the floor under a body standing on it, and whether it rises
+/// over what the body steps up: both are said by what tops the column, which is kept per voxel column once read
+/// (`tops.blood`), so neither reads a voxel again.
+namespace ig.matter
+
+/// A world's matter as one tick reads it: the base, and the edits over it ([[State.over]]).
+@derive(Copy)
+pub struct Matter { base: view Base, priv kept: view Kept }
+
+/// Page nodes the world names that are not among its nodes (see [[State.over]]).
+pub fn Matter.missing(m: Matter) -> [ig.kernel.ContentHash] from { m } { m.kept.missing }
+
+/// Whether anything differs from the base.
+pub fn Matter.is_edited(m: Matter) -> bool { m.kept.pages.len() > 1 }
+
+/// The edited bricks of brick column `(bx, bz)`, bottom up.
+@inline
+pub fn Matter.edited_bricks(m: Matter, bx: i32, bz: i32) -> [Brick] from { m } { kept_column(m.kept, m.base, bx, bz).bricks }
+
+/// Every edited brick, a brick column at a time.
+pub fn Matter.each_edited(m: Matter, visit: (Coord, Brick) -> ()) {
+    for p in m.kept.pages {
+        for s in 0..p.columns.len() {
+            let (x, z) = (p.x * PAGE + (s & 7).to_i32(), p.z * PAGE + (s >> 3).to_i32())
+            for b in p.columns[s].bricks { visit(Coord { x, y: b.y, z }, b) }
+        }
+    }
+}
+
+/// The brick at `c` as it is now, if it differs from the base.
+pub fn Matter.edit(m: Matter, c: Coord) -> Option<view Brick> from { m } { brick_in(m.edited_bricks(c.x, c.z), c.y) }
+
+/// The brick at `c` as it is now, into `out`.
+pub fn Matter.brick(m: Matter, c: Coord, mut out: [u8]) requires out.len() == BRICK_VOXELS {
+    match m.edit(c) {
+        .Some(brick) => { let _ = std.slice.copy_from(mut out, brick.voxels) },
+        .None => m.base.brick(c, mut out),
+    }
+}
+
+/// A hash of the edited bricks of brick column `(bx, bz)` as they are now, what a drawing of them is keyed by:
+/// it changes exactly when they do.
+pub fn Matter.column_key(m: Matter, bx: i32, bz: i32) -> u64 {
+    let h = ig.math.Fnv64 {}
+    h.write_u64(m.base.fingerprint)
+    for b in m.edited_bricks(bx, bz) {
+        h.write_u64(b.y.to_u64())
+        h.write_u64(b.name.low)
+    }
+    h.hash
+}
+
+/// A brick column as a query reads it: its edited and stamped bricks, and what is kept of its voxel columns'
+/// tops (none where that is not).
+@derive(Copy)
+priv struct Spot { x: i32, z: i32, edited: [Brick], stamped: [Brick], tops: [Atomic<u32>] }
+
+/// Whether anything but the land's ground is in it.
+@inline(always) priv fn Spot.is_slow(s: Spot) -> bool { s.edited.len() > 0 || s.stamped.len() > 0 }
+
+/// Brick column `(bx, bz)`.
+@inline
+priv fn Matter.spot(m: Matter, bx: i32, bz: i32) -> Spot from { m } {
+    let kept = kept_column(m.kept, m.base, bx, bz)
+    let stamped = m.base.stamped_bricks(bx, bz)
+    if kept.bricks.len() > 0 { return Spot { x: bx, z: bz, edited: kept.bricks, stamped, tops: kept.tops } }
+    Spot { x: bx, z: bz, edited: kept.bricks, stamped, tops: base_tops(m.base, bx, bz) }
+}
+
+/// What tops voxel column `(i, k)` of `spot`, where that is kept.
+@inline
+priv fn Matter.top_in(m: Matter, spot: Spot, i: i32, k: i32) -> Option<Top> {
+    if spot.tops.len() == 0 { return .None }
+    let at = (within(k) << 4) | within(i)
+    let entry = spot.tops[at].load(.Relaxed)
+    if entry == 0 {
+        let column = column_in(m.base, i, k, spot.edited, spot.stamped)
+        entry = top_entry(mut column)
+        spot.tops[at].store(entry, .Relaxed)
+    }
+    top_of(entry, m.base.extent.low.y)
+}
+
+/// [[Column.under]] of voxel column `(i, k)` of `spot` at `y` (in voxel `jr`), from what tops it where that says
+/// ([[top_under]]).
+@inline
+priv fn Matter.under_in(m: Matter, spot: Spot, i: i32, k: i32, y: f32, jr: i32) -> Under {
+    if m.top_in(spot, i, k) is .Some(top) && top_under(top, y, jr, m.base.config.voxel) is .Some(under) { return under }
+    let column = column_in(m.base, i, k, spot.edited, spot.stamped)
+    column.under(y)
+}
+
+/// Voxel column `(i, k)`.
+pub fn Matter.column(m: Matter, i: i32, k: i32) -> Column from { m } {
+    let (bx, bz) = (brick_of(i), brick_of(k))
+    column_in(m.base, i, k, m.edited_bricks(bx, bz), m.base.stamped_bricks(bx, bz))
+}
+
+/// The voxel column a point is over.
+pub fn Matter.column_at(m: Matter, x: f32, z: f32) -> Column from { m } {
+    let s = m.base.config.voxel
+    m.column(floor(x / s), floor(z / s))
+}
+
+/// Whether anything but the land's ground is in brick column `(bx, bz)`.
+@inline
+pub fn Matter.is_slow(m: Matter, bx: i32, bz: i32) -> bool {
+    m.base.is_stamped(bx, bz) || m.edited_bricks(bx, bz).len() > 0
+}
+
+/// Whether anything but the land's ground is within the footprint of `area`.
+pub fn Matter.slow_within(m: Matter, area: ig.math.Aabb) -> bool {
+    let e = m.base.config.voxel * 16.0
+    for bx in floor(area.min.x / e)..=floor(area.max.x / e) {
+        for bz in floor(area.min.z / e)..=floor(area.max.z / e) { if m.is_slow(bx, bz) { return true } }
+    }
+    false
+}
+
+/// The floor under `(x, z)` no higher than `reference` (a body's feet plus what it steps up), smooth between
+/// voxel columns (blended from the four nearest), or none where the land's own ground is all there is (ask the
+/// heightfield). Columns where `reference` is inside matter count only if all are: then the lowest top they
+/// reach up to (a body put inside matter stands on it).
+pub fn Matter.floor_under(m: Matter, x: f32, z: f32, reference: f32) -> Option<f32> {
+    let s = m.base.config.voxel
+    let (fx, fz) = (x / s - 0.5, z / s - 0.5)
+    let (i, k) = (floor(fx), floor(fz))
+    let (tx, tz) = (fx - i.to_f32(), fz - k.to_f32())
+    // The brick columns the four are in: one, away from its edges.
+    let (bx0, bz0, bx1, bz1) = (brick_of(i), brick_of(k), brick_of(i + 1), brick_of(k + 1))
+    let near = m.spot(bx0, bz0)
+    let east = if bx1 == bx0 { near } else { m.spot(bx1, bz0) }
+    let south = if bz1 == bz0 { near } else { m.spot(bx0, bz1) }
+    let far = if bz1 == bz0 { east } else if bx1 == bx0 { south } else { m.spot(bx1, bz1) }
+    if !(near.is_slow() || east.is_slow() || south.is_slow() || far.is_slow()) { return .None }
+    let jr = floor(reference / s)
+    let blend = Blend { sum: 0.0, weight: 0.0, lowest: std.f32.INFINITY, is_inside: false }
+    blend.add(m.under_in(near, i, k, reference, jr), (1.0 - tx) * (1.0 - tz))
+    blend.add(m.under_in(east, i + 1, k, reference, jr), tx * (1.0 - tz))
+    blend.add(m.under_in(south, i, k + 1, reference, jr), (1.0 - tx) * tz)
+    blend.add(m.under_in(far, i + 1, k + 1, reference, jr), tx * tz)
+    if blend.weight > 1e-6 { return .Some(blend.sum / blend.weight) }
+    if blend.is_inside { .Some(blend.lowest) } else { .None }
+}
+
+/// Floors blended by weight, and the lowest top over the reference where it is inside matter.
+@derive(Copy)
+priv struct Blend { sum: f32, weight: f32, lowest: f32, is_inside: bool }
+
+@inline(always)
+priv fn Blend.add(mut b: Blend, under: Under, weight: f32) {
+    match under {
+        .Floor { top } => {
+            b.sum += top * weight
+            b.weight += weight
+        },
+        .Inside { top } => {
+            b.lowest = if !b.is_inside || top < b.lowest { top } else { b.lowest }
+            b.is_inside = true
+        },
+    }
+}
+
+/// The highest surface over `(x, z)` (what the ground is from above), smooth like [[Matter.floor_under]]; none
+/// where it is the land's own.
+pub fn Matter.top(m: Matter, x: f32, z: f32) -> Option<f32> { m.floor_under(x, z, std.f32.INFINITY) }
+
+/// Voxel columns, `i0..=i1` along x by `k0..=k1` along z.
+@derive(Copy, Eq, Show)
+pub struct Patch { i0: i32, i1: i32, k0: i32, k1: i32 }
+
+/// Those a box's footprint is over.
+@inline
+priv fn patch_of(area: ig.math.Aabb, s: f32) -> Patch {
+    Patch { i0: floor(area.min.x / s), i1: floor(area.max.x / s), k0: floor(area.min.z / s), k1: floor(area.max.z / s) }
+}
+
+/// The floor under `reference` of every voxel column of `patch`, into `out` (emptied first), row after row along
+/// `k`, each row along `i`: what [[Column.under]] says of it there, or infinity where `reference` is inside its
+/// matter (a wall there, no floor). The land's own columns too, whatever was edited. A column's floor is the
+/// floor [[Matter.floor_under]] has over its middle, so a game can read the ground round a body column by column
+/// (which of it is a ledge, how far off) without blending each point.
+pub fn Matter.floors(m: Matter, patch: Patch, reference: f32, mut out: Vec<f32>) {
+    out.clear()
+    let jr = floor(reference / m.base.config.voxel)
+    let here = m.spot(brick_of(patch.i0), brick_of(patch.k0))
+    for k in patch.k0..=patch.k1 {
+        for i in patch.i0..=patch.i1 {
+            if here.x != brick_of(i) || here.z != brick_of(k) { here = m.spot(brick_of(i), brick_of(k)) }
+            out.push(match m.under_in(here, i, k, reference, jr) { .Floor { top } => top, .Inside { top: _ } => std.f32.INFINITY })
+        }
+    }
+}
+
+/// Whether any voxel column within the footprint of `area`, the land's own included, could be topped over
+/// `least`: false only where none is (what is kept of the columns' tops says it for sixteen at once,
+/// [[Matter.walls]]' own test), so true may be said of ground that turns out no higher.
+pub fn Matter.tops_over(m: Matter, area: ig.math.Aabb, least: f32) -> bool {
+    m.any_over(patch_of(area, m.base.config.voxel), least, .Read)
+}
+
+/// Whether walls are looked for in the land's own columns.
+@derive(Copy, Eq)
+priv enum Lands { Left, Read }
+
+/// The walls [[Matter.walls]] found, and the lists it gathers them in, kept between calls (it is asked for every
+/// body every tick).
+@derive(Default)
+pub struct Walls {
+    found: Vec<ig.math.Aabb> = []
+    priv runs: Vec<Span> = []
+    /// The runs of the previous column in the row, for merging, and of this one.
+    priv previous: Vec<WallRun> = []
+    priv current: Vec<WallRun> = []
+}
+
+/// A run, and the wall it is part of.
+@derive(Copy)
+priv struct WallRun { run: Span, wall: u64 }
+
+/// Solid runs of slow columns within `area` whose tops are above `limit(x, z)` (for a body: its feet plus what
+/// it steps up, and what a walkable slope rises over the way to the column's middle `(x, z)`): the walls it runs
+/// into and the ceilings it bumps, as boxes (columns side by side with the same run merged along x), into
+/// `into.found`. Lower runs are floors ([[Matter.floor_under]]). `least` is a height no `limit` is under (minus
+/// infinity says nothing): where nothing in `area` is topped over it, which what is kept of the columns' tops
+/// says for sixteen of them at once, there is no wall, and no column is read nor any limit asked for. A body on
+/// a floor, most ticks.
+pub fn Matter.walls(m: Matter, area: ig.math.Aabb, least: f32, mut into: Walls, limit: (f32, f32) -> f32) {
+    m.walls_in(area, least, .Left, mut into) { x, z => limit(x, z) }
+}
+
+/// [[Matter.walls]], with the land's own columns within `area` as well, once anything there is slow: where dug
+/// ground meets ground nothing touched (a pit cut to the edge of what was edited, a crater reaching into the
+/// next brick column) the floor leaps from one to the other between two columns, and the land's side of that is
+/// a wall like the matter's. For a body, whose floor near slow columns is theirs and the land's blended
+/// ([[Matter.floor_under]]); not for what judges the land by its heightfield.
+pub fn Matter.walls_with_land(m: Matter, area: ig.math.Aabb, least: f32, mut into: Walls, limit: (f32, f32) -> f32) {
+    m.walls_in(area, least, .Read, mut into) { x, z => limit(x, z) }
+}
+
+/// The height no voxel column of cell `(ci, ck)` (of [[OCCUPANCY_CELL]] × [[OCCUPANCY_CELL]] voxel columns) of `spot` is topped
+/// over: the highest of their tops' heights, and no height at all (infinite) where the tops are not kept or a
+/// column has none. Kept itself, its bits inverted (so that no height is 0, not worked out).
+@inline
+priv fn Matter.cell_top(m: Matter, spot: Spot, ci: i32, ck: i32) -> f32 {
+    if spot.tops.len() == 0 { return std.f32.INFINITY }
+    let at = CELL_TOPS + (((ck & 3) << 2) | (ci & 3)).to_u64()
+    let entry = spot.tops[at].load(.Relaxed)
+    if entry != 0 { return std.f32.from_bits(~entry) }
+    let highest = m.cell_top_read(spot, ci, ck)
+    spot.tops[at].store(~highest.to_bits(), .Relaxed)
+    highest
+}
+
+@inline(never)
+priv fn Matter.cell_top_read(m: Matter, spot: Spot, ci: i32, ck: i32) -> f32 {
+    let highest = -std.f32.INFINITY
+    for k in ck * OCCUPANCY_CELL..(ck + 1) * OCCUPANCY_CELL {
+        for i in ci * OCCUPANCY_CELL..(ci + 1) * OCCUPANCY_CELL {
+            let .Some(top) = m.top_in(spot, i, k) else { return std.f32.INFINITY }
+            highest = upper(highest, top_height(top, m.base.config.voxel))
+        }
+    }
+    highest
+}
+
+/// No voxel column of `spot` has matter as high as this: the land's ceiling ([[Base.ground_ceiling]]) and the top
+/// of its bricks (a voxel over it, for rounding).
+@inline
+priv fn Matter.spot_ceiling(m: Matter, spot: Spot) -> f32 {
+    let bricks = (bricks_end(spot.edited, spot.stamped, std.i32.MIN).to_f32() + 1.0) * m.base.config.voxel
+    upper(m.base.ground_ceiling(spot.x, spot.z), bricks)
+}
+
+/// Whether any voxel column of `patch` that [[Matter.walls_in]] reads could have a run over `least`: by brick
+/// column its ceiling, then by cell what tops its columns ([[Matter.cell_top]]). False only where `walls_in`
+/// would find every column no higher than its limit, which is `least` or more.
+priv fn Matter.any_over(m: Matter, patch: Patch, least: f32, lands: Lands) -> bool {
+    for bz in brick_of(patch.k0)..=brick_of(patch.k1) {
+        for bx in brick_of(patch.i0)..=brick_of(patch.i1) {
+            let spot = m.spot(bx, bz)
+            // Written so that a `least` that is no number rules nothing out.
+            if (lands == .Left && !spot.is_slow()) || m.spot_ceiling(spot) <= least + EPS { continue }
+            for ck in cell_from(patch.k0, bz)..=cell_to(patch.k1, bz) {
+                for ci in cell_from(patch.i0, bx)..=cell_to(patch.i1, bx) {
+                    if !(m.cell_top(spot, ci, ck) <= least + EPS) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The first cell of brick `b` (along one axis) with a voxel at or past `low`, and the last with one at or before
+/// `high`.
+@inline(always) priv fn cell_from(low: i32, b: i32) -> i32 { std.num.max(low, b * BRICK) >> 2 }
+@inline(always) priv fn cell_to(high: i32, b: i32) -> i32 { std.num.min(high, b * BRICK + 15) >> 2 }
+
+priv fn Matter.walls_in(
+    m: Matter, area: ig.math.Aabb, least: f32, lands: Lands, mut into: Walls, limit: (f32, f32) -> f32,
+) {
+    into.found.clear()
+    let s = m.base.config.voxel
+    let patch = patch_of(area, s)
+    if !m.slow_within(area) || !m.any_over(patch, least, lands) { return }
+    // The brick column the last voxel column was in.
+    let here = m.spot(brick_of(patch.i0), brick_of(patch.k0))
+    let ceiling = m.spot_ceiling(here)
+    for k in patch.k0..=patch.k1 {
+        into.previous.clear()
+        for i in patch.i0..=patch.i1 {
+            into.current.clear()
+            if here.x != brick_of(i) || here.z != brick_of(k) {
+                here = m.spot(brick_of(i), brick_of(k))
+                ceiling = m.spot_ceiling(here)
+            }
+            let above = limit((i.to_f32() + 0.5) * s, (k.to_f32() + 0.5) * s)
+            if (lands == .Read || here.is_slow()) && ceiling > above + EPS && m.rises_over(here, i, k, above) {
+                into.runs.clear()
+                column_in(m.base, i, k, here.edited, here.stamped).runs(area.min.y, area.max.y, mut into.runs)
+                for run in into.runs {
+                    if run.high <= above + EPS || run.high < area.min.y || run.low > area.max.y { continue }
+                    let x0 = i.to_f32() * s
+                    let wall = into.found.len()
+                    for p in into.previous {
+                        if (p.run.low - run.low).abs() < EPS && (p.run.high - run.high).abs() < EPS {
+                            wall = p.wall
+                            break
+                        }
+                    }
+                    if wall < into.found.len() {
+                        into.found[wall].max.x = x0 + s
+                    } else {
+                        into.found.push(ig.math.Aabb {
+                            min: ig.math.vec3(x0, run.low, k.to_f32() * s),
+                            max: ig.math.vec3(x0 + s, run.high, (k + 1).to_f32() * s),
+                        })
+                    }
+                    into.current.push(WallRun { run, wall })
+                }
+            }
+            std.mem.swap(mut into.previous, mut into.current)
+        }
+    }
+}
+
+/// Whether a run of voxel column `(i, k)` may be higher than `above`: none is higher than what tops it
+/// ([[top_height]], which the top of its highest run is, to the bit: the floor a body stands on is under its
+/// limit).
+@inline
+priv fn Matter.rises_over(m: Matter, spot: Spot, i: i32, k: i32, above: f32) -> bool {
+    match m.top_in(spot, i, k) { .Some(top) => top_height(top, m.base.config.voxel) > above + EPS, .None => true }
+}
+
+/// Whether `b` touches solid matter, or none if its footprint is all the land's own ground (ask the heightfield).
+pub fn Matter.hit(m: Matter, b: ig.math.Aabb) -> Option<bool> {
+    if !m.slow_within(b) { return .None }
+    let patch = patch_of(b, m.base.config.voxel)
+    let runs: Vec<Span> = []
+    for k in patch.k0..=patch.k1 {
+        for i in patch.i0..=patch.i1 {
+            let column = m.column(i, k)
+            if !column.is_slow() {
+                if b.min.y <= column.ground().height { return .Some(true) }
+                continue
+            }
+            runs.clear()
+            column.runs(b.min.y, b.max.y, mut runs)
+            for r in runs { if r.low < b.max.y && r.high > b.min.y { return .Some(true) } }
+        }
+    }
+    .Some(false)
+}
+
+/// Whether a point is inside solid matter (the land's ground included).
+pub fn Matter.solid_at(m: Matter, p: ig.math.Vec3) -> bool {
+    let column = m.column_at(p.x, p.z)
+    if column.is_slow() { column.solid_at(p.y) } else { p.y < column.ground().height }
+}
+
+/// Where the ray `origin + t·dir` first enters solid matter, as `t`, within `max_t`; none if it does not (or
+/// starts inside: it passes out, [[ig.terrain.Start.Passes]]). Marches ([[ig.terrain.march]]) half a voxel at a
+/// time where matter was dug, filled or stamped and half a metre over the land's own ground, then bisects the
+/// crossing.
+pub fn Matter.raycast(m: Matter, origin: ig.math.Vec3, dir: ig.math.Vec3, max_t: f32) -> Option<f32> {
+    let s = m.base.config.voxel
+    let near = ig.math.Vec3.splat(0.6)
+    ig.terrain.march(
+        origin, dir, max_t, { p => if m.slow_within(ig.math.Aabb.from_center(p, near)) { s * 0.5 } else { 0.5 } }, .Passes,
+        { p => if m.solid_at(p) { -1.0 } else { 1.0 } },
+    )
+}

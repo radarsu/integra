@@ -245,7 +245,7 @@ async fn until<T, F: Future<Output = Option<T>>>(what: &str, mut done: impl FnMu
 }
 
 /// A directory under the system's temporary one, emptied.
-fn temporary(name: &str) -> PathBuf {
+pub(crate) fn temporary(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("integra-fleet-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a temporary directory");
@@ -380,7 +380,7 @@ impl Client {
     /// Signed in: the partition it plays in.
     async fn welcome(&mut self) -> (String, u64, String) {
         match self.next().await {
-            Some(ServerMsg::Welcome { partition, character, token, .. }) => (partition, character, token),
+            Some(ServerMsg::Welcome { partition, character, token, .. }) => (partition, character, token.0),
             other => panic!("not welcomed: {other:?}"),
         }
     }
@@ -388,7 +388,7 @@ impl Client {
     /// Told to go on elsewhere: where, and with which ticket.
     async fn redirect(&mut self) -> (String, String, String) {
         match self.next().await {
-            Some(ServerMsg::Redirect { url, ticket, partition, .. }) => (url, ticket, partition),
+            Some(ServerMsg::Redirect { url, ticket, partition, .. }) => (url, ticket.0, partition),
             other => panic!("not redirected: {other:?}"),
         }
     }

@@ -1,0 +1,495 @@
+/// Reading one effect: its file worked out, read layer by layer as the format and resolved against its library.
+namespace ig.vfx
+
+/// Radians in a degree.
+priv const DEGREES: f32 = std.f32.PI / 180.0
+priv fn radians(degrees: f32) -> f32 { degrees * DEGREES }
+
+/// An effect file worked out, read as the format and resolved.
+priv fn resolve_effect(l: Library, name: str, move from: Expanded) -> Effect fails { Wrong } {
+    let about = ""
+    if from.flat.get("about") is .Some(written) {
+        let .Text(text) = written else { fail Wrong { because: "`about` is text" } }
+        about = text.clone()
+    }
+    let duration = number_of(from.flat, "duration") ?? std.f32.INFINITY
+    if !(duration > 0.0) { fail Wrong { because: "its duration must be above 0" } }
+    let size = number_of(from.flat, "size") ?? 1.0
+    if !(size > 0.0) { fail Wrong { because: "its size must be above 0" } }
+    let layers: Vec<Layer> = []
+    if from.flat.get("layers") is .Some(.List(written)) {
+        for i in 0..written.len() {
+            let said = match written[i].get_str("name") {
+                .Some(name) => layer_name(name.to_owned(), i),
+                .None => layer_name("", i),
+            }
+            layers.push(try { l.layer(written[i], from.inputs, duration)? } catch {
+                wrong => fail within("layer `$said`", wrong),
+            })
+        }
+    }
+    link(mut layers)?
+    let beats = read_beats(from.flat, layers, duration)?
+    let low = read_low(from.flat, layers)?
+    let reference: Option<str> = .None
+    if from.flat.get("reference") is .Some(written) {
+        let path = written.str() ?? ""
+        if path == "" { fail Wrong { because: "`reference` is a path: the clip or picture it was matched against" } }
+        reference = .Some(path.to_owned())
+    }
+    Effect {
+        name: name.clone(), about, duration, size, layers, part: from.part, params: from.params, uses: from.uses
+        inputs: from.inputs, flat: .Object(from.flat), beats, low, reference
+    }
+}
+priv fn number_of(file: Fields, key: str) -> Option<f32> {
+    if file.get(key) is .Some(v) && v.number() is .Some(x) { .Some(x.to_f32()) } else { .None }
+}
+
+priv fn Library.layer(l: Library, v: Json, inputs: Vec<Input>, duration: f32) -> Layer fails { Wrong } {
+    let .Object(written) = v else { fail Wrong { because: "it is not an object" } }
+    let file = LayerFile.read(written)?
+    let end = file.end ?? duration
+    if file.start < 0.0 || end <= file.start {
+        fail Wrong { because: "its window (${plain(file.start)}..${plain(end)}) is empty" }
+    }
+    if file.start >= duration {
+        fail Wrong {
+            because: "it starts at ${plain(file.start)} s, when the effect (${plain(duration)} s) has ended"
+        }
+    }
+    let stands_in_for_itself = match file.what {
+        .Volume(_) => if file.without == .Some(.Volumes) { "a volume drawn `without` volumes" } else { "" },
+        .Fog(_) => if file.without == .Some(.Fog) { "fog drawn `without` fog" } else { "" },
+        .Decal(_) => if file.without == .Some(.Decals) { "a decal drawn `without` decals" } else { "" },
+        _ => "",
+    }
+    if stands_in_for_itself != "" {
+        fail Wrong { because: "$stands_in_for_itself is never drawn: `without` marks its stand-in" }
+    }
+    let intensity_by = read_formula(file.intensity_by, inputs)?
+    let scale_by = read_formula(file.scale_by, inputs)?
+    let what: What = match file.what {
+        .Sprites(e) => .Sprites(l.emitter(e, inputs)?),
+        .Ribbon(r) => .Ribbon(l.ribbon(r, inputs)?),
+        .Mesh(m) => .Mesh(l.mesh(m, inputs)?),
+        .Light(f) => .Light(LightLayer {
+            color: f.color.resolve(inputs)?, intensity: f.intensity.clone(), radius: f.radius.clone(),
+            flicker: f.flicker
+        }),
+        .Fog(f) => .Fog(FogLayer {
+            radius: f.radius.clone(), density: f.density.clone(), albedo: f.albedo.rgb, emission: f.emission.rgb
+            glow: f.glow.clone(), noise: f.noise.clamp(0.0, 1.0)
+        }),
+        .Volume(f) => .Volume(l.volume(f)?),
+        .Debris(d) => .Debris(DebrisLayer.resolve(d, l)?),
+        .Decal(d) => .Decal(read_decal(d)?),
+    }
+    Layer {
+        name: file.name, role: file.role, start: file.start, end, period: file.period, offset: file.offset
+        scale: file.scale, intensity: file.intensity, scale_by, intensity_by, at_least: file.at_least, below: file.below
+        without: file.without, what
+    }
+}
+priv fn read_formula(source: str, inputs: Vec<Input>) -> Option<Formula> fails { Wrong } {
+    if source == "" { return .None }
+    .Some(Formula.read(source, inputs)?)
+}
+
+/// The channel of `t` a file names, or counts.
+priv fn Texture.channel(t: Texture, channel: Option<Json>) -> u32 fails { Wrong } {
+    match channel {
+        .None => 0,
+        .Some(.Text(name)) => place_of("channel of texture `${t.name}`", name, t.channels)?.to_u32(),
+        .Some(v) => {
+            if v is .Whole(n) && n < 4 { return n.to_u32() }
+            fail Wrong { because: if v.is_number() { "channel $v: 0..3" } else { "channel $v: a name or 0..3" } }
+        },
+    }
+}
+
+/// `m` resolved; a distortion of strength `distort` when it is one.
+priv fn Library.material(l: Library, m: MaterialFile, distort: Option<f32>) -> ig.render.VfxMaterial fails { Wrong } {
+    let main = texture_place(l, m.texture)?
+    if l.textures[main].book is .Some(_) {
+        fail Wrong { because: "`${m.texture}` is a flipbook: a material shows a mask's channel" }
+    }
+    let channel = l.textures[main].channel(m.channel)?
+    let ramp: u32 = 0
+    if m.ramp is .Some(name) { ramp = l.ramp(name)? } else if distort is .None {
+        fail Wrong { because: "its material has no `ramp` (only a distortion's may leave it out)" }
+    }
+    let second: Option<ig.render.SecondChannel> = .None
+    if m.distort is .Some(d) {
+        let bent = texture_place(l, d.texture)?
+        second = .Some(ig.render.SecondChannel {
+            layer: l.textures[bent].layer, channel: l.textures[bent].channel(d.channel)?, scroll: d.scroll
+            distort: d.strength, erode: d.erode
+        })
+    }
+    if !is_share(m.lit) || !(m.relief >= 0.0) {
+        fail Wrong { because: "its material's `lit` is a share, 0..1, and its `relief` 0 or more" }
+    }
+    ig.render.VfxMaterial {
+        layer: l.textures[main].layer, channel, scroll: m.scroll, tiling: m.tiling, second, ramp
+        // (A distortion's is how strongly it bends.)
+        emissive: distort ?? m.intensity, distorts: distort is .Some(_)
+        opacity: m.opacity, erosion: m.erosion, edge: m.edge, along: m.fade, rim: m.rim, one_sided: m.one_sided
+        lit: m.lit, relief: m.relief
+    }
+}
+
+priv fn read_direction(v: Json) -> ig.math.Vec3 fails { Wrong } {
+    try { read_form(v)? } catch { wrong => fail within("direction", wrong) }
+}
+
+/// What an emitter shows.
+priv fn Library.look(l: Library, e: EmitterFile) -> Look fails { Wrong } {
+    if e.book is .Some(book) && e.sprite is .None {
+        let texture = texture_place(l, book)?
+        let index = l.textures[texture].book ?? fail Wrong { because: "`$book` is not a flipbook" }
+        let b = l.books[index.to_u64()]
+        let ramp: u32 = if e.ramp is .Some(name) { l.ramp(name)? } else { 0 }
+        return .Book(BookLook { book: index, frames: b.frames, looped: b.looped, ramp, liquid: b.liquid })
+    }
+    if e.sprite is .Some(sprite) && e.book is .None {
+        if e.distort is .Some(_) { fail Wrong { because: "a distortion bends by a `book`'s frames" } }
+        return LOOKS[named_in(SPRITES, "sprite", sprite)?]
+    }
+    fail Wrong { because: "an emitter shows a `book` or a `sprite`, one of them" }
+}
+
+priv fn Library.trail(l: Library, t: TrailFile, inputs: Vec<Input>) -> Trail fails { Wrong } {
+    if !(t.length > 0.0) { fail Wrong { because: "its trail's `length` (seconds) must be above 0" } }
+    let color = try { t.color.resolve(inputs)? } catch { wrong => fail within("its trail", wrong) }
+    let material = try { l.material(t.material, .None)? } catch { wrong => fail within("its trail", wrong) }
+    let segments = clamp_count(t.segments, 1, 64)
+    Trail {
+        length: t.length, segments, width: t.width.clone(), alpha: t.alpha.clone(), color, u_scale: t.u_scale, material
+    }
+}
+priv fn clamp_count(n: u32, least: u32, most: u32) -> u32 {
+    if n < least { least } else if n > most { most } else { n }
+}
+
+/// Where on a body `s` spawns, if it does.
+priv fn read_body(s: ShapeFile) -> Option<BodyShape> fails { Wrong } {
+    let .Some(body) = s.body else {
+        if s.bones.len() > 0 { fail Wrong { because: "its shape names `bones` and has no `body: \"bones\"`" } }
+        return .None
+    }
+    if s.kind is .Some(_) { fail Wrong { because: "a shape on a `body` has no `kind`: the body is where it spawns" } }
+    let of_bones = named_in(BODY_SHAPES, "body shape", body)? == 1
+    if !of_bones && s.bones.len() > 0 {
+        fail Wrong { because: "`body: \"surface\"` is the whole skin: name `bones` with `body: \"bones\"`" }
+    }
+    if of_bones && s.bones.is_empty() { fail Wrong { because: "`body: \"bones\"` names no `bones`" } }
+    .Some(BodyShape { bones: s.bones.clone() })
+}
+
+priv fn Library.emitter(l: Library, e: EmitterFile, inputs: Vec<Input>) -> Emitter fails { Wrong } {
+    let look = l.look(e)?
+    let trail: Option<Trail> = .None
+    if e.trail is .Some(t) {
+        if look is .Book(_) {
+            fail Wrong { because: "a `book` emitter cannot have a `trail`: a trail follows a procedural `sprite`" }
+        }
+        trail = .Some(l.trail(t, inputs)?)
+    } else if look is .Trail {
+        fail Wrong { because: "`\"sprite\": \"none\"` draws only a `trail`, and it has none" }
+    }
+    if look is .Book(_) && e.color.linear([]) is .None {
+        fail Wrong {
+            because: folded("""
+                a `book` emitter's `color` is its smoke's albedo at its birth and its death: at most two colours (its
+                fire's colours are its `ramp`)
+            """)
+        }
+    }
+    let body = read_body(e.shape)?
+    if body is .Some(_) && look is .Book(_) && e.distort is .Some(_) {
+        fail Wrong { because: "a distortion is not spawned on a body" }
+    }
+    let shape = if body is .Some(_) { ShapeKind.Body } else {
+        SHAPE_KINDS[named_in(EMITTER_SHAPES, "shape", e.shape.kind ?? "point")?]
+    }
+    let size = e.shape.size
+    if size != ig.math.Vec3.ZERO && shape != .Box { fail Wrong { because: "only a `box` shape has a `size`" } }
+    if shape == .Box && (!(size.x >= 0.0 && size.y >= 0.0 && size.z >= 0.0) || size == ig.math.Vec3.ZERO) {
+        fail Wrong { because: "a `box` shape's `size` ([across, up, along], metres) is 0 or more each, and not all 0" }
+    }
+    if e.shape.even && shape != .Sphere { fail Wrong { because: "only a `sphere` is laid `even`ly" } }
+    if shape == .Path && !(e.shape.length > 0.0) {
+        fail Wrong { because: "a `path` shape's `length` (seconds of where the effect's origin was) must be above 0" }
+    }
+    if !is_share(e.wind) { fail Wrong { because: "its `wind` is a share, 0..1" } }
+    let rate: f32 = 1.0
+    let rate_by: Option<Formula> = .None
+    match e.spawn.rate {
+        .Fixed(fixed) => rate = fixed.max(0.0),
+        .Formula(source) => {
+            rate_by = try { .Some(Formula.read(source, inputs)?) } catch { wrong => fail within("`spawn.rate`", wrong) }
+        },
+    }
+    let color = try { e.color.resolve(inputs)? } catch { wrong => fail within("`color`", wrong) }
+    let direction: Direction = match e.velocity.direction {
+        .None => .Outward,
+        .Some(.Text(name)) => WAYS[try { named_in(DIRECTIONS, "direction", name)? } catch {
+            Wrong { because } => fail Wrong { because: "$because (or [x, y, z] in the effect's frame)" },
+        }],
+        .Some(v) => .Frame(read_direction(v)?),
+    }
+    let frames: Frames = match e.frames {
+        .Life => .Life,
+        .Rate(fps) => .Rate(fps),
+        .Named(name) => {
+            if name != "life" { fail Wrong { because: "frames `$name`: \"life\" or a rate" } }
+            .Life
+        },
+    }
+    if e.curl.x > 0.0 && !(e.curl.y > 0.0) {
+        fail Wrong {
+            because: "its `curl`'s eddies (`[strength, scale, evolve]`) are some metres across: its `scale` is above 0"
+        }
+    }
+    if e.life.least <= 0.0 || e.life.most < e.life.least {
+        fail Wrong { because: "its life must be above 0, least first" }
+    }
+    let sim: Option<Sim> = .None
+    if e.simulate is .Some(simulate) { sim = .Some(Sim.read(simulate)?) }
+    Emitter {
+        look, burst: e.spawn.burst, rate, rate_by, per_metre: e.spawn.per_metre.max(0.0), most: e.spawn.most,
+        life: e.life
+        shape, radius: e.shape.radius, angle: radians(e.shape.angle), length: e.shape.length, box: size
+        surface: e.shape.surface, even: e.shape.even
+        speed: e.velocity.speed, direction, spread: radians(e.velocity.spread), inherit: e.velocity.inherit
+        gravity: e.gravity, drag: e.drag.max(0.0), wind: e.wind, turbulence: e.turbulence
+        curl: CurlFlow { strength: e.curl.x, scale: e.curl.y, evolve: e.curl.z }
+        orbit: radians(e.orbit), attract: e.attract.max(0.0)
+        size: e.size.clone(), size_random: e.size_random, alpha: e.alpha.clone(), color, glow: e.glow.clone()
+        erosion: e.erosion.clone(), frames, lit: e.lit ?? (if look is .Book(_) { 1.0 } else { 0.0 }), soft: e.soft
+        flat: e.flat, spin: e.spin.times(DEGREES), spin_rate: e.spin_rate.times(DEGREES), stretch: e.stretch
+        param: e.param, held: e.held, attached: e.attached, distort: e.distort, trail, body, sim
+    }
+}
+
+priv fn Library.ribbon(l: Library, r: RibbonFile, inputs: Vec<Input>) -> Ribbon fails { Wrong } {
+    let source = SOURCES[named_in(RIBBON_SOURCES, "ribbon source", r.source)?]
+    if r.branches > 0 && source != .Arc { fail Wrong { because: "only an `arc` has `branches`" } }
+    if r.rise is .Some(_) && source != .Wave { fail Wrong { because: "only a `wave` has a `rise`" } }
+    if r.to is .Some(_) && !source.spans() {
+        fail Wrong { because: "only a `line` or an `arc` runs `to` somewhere" }
+    }
+    Ribbon {
+        source, length: r.length.max(1e-3), segments: clamp_count(r.segments, 1, 256), amplitude: r.amplitude
+        rise: r.rise ?? 0.35 * r.amplitude, wavelength: r.wavelength.max(1e-3), speed: r.speed, phase: r.phase
+        branches: clamp_count(r.branches, 0, 16), to: r.to, width: r.width.clone(), alpha: r.alpha.clone()
+        fade: (r.fade ?? .Constant(1.0)).clone(), color: r.color.resolve(inputs)?, u_scale: r.u_scale, flat: r.flat
+        material: l.material(r.material, r.distort)?
+    }
+}
+
+priv fn Library.mesh(l: Library, m: MeshFile, inputs: Vec<Input>) -> MeshLayer fails { Wrong } {
+    let names: Vec<str> = [s.name.clone() for s in MESH_SHAPES]
+    let shape = MESH_SHAPES[place_of("mesh shape", m.shape, names)?]
+    MeshLayer {
+        shape: shape.shape, params: m.params ?? shape.params, scale: m.scale.clone(), dimensions: m.dimensions
+        rotation: m.rotation.scale(DEGREES), spin: radians(m.spin), upright: m.upright, color: m.color.resolve(inputs)?
+        alpha: m.alpha.clone(), reveal: (m.reveal ?? Reveal {}).clone(), material: l.material(m.material, m.distort)?
+    }
+}
+
+priv fn Library.volume(l: Library, v: VolumeFile) -> VolumeLayer fails { Wrong } {
+    let kind = named_in(VOLUME_SHAPES, "volume shape", v.shape)?
+    if kind == 0 && v.taper is .Some(_) {
+        fail Wrong { because: "a ball has no `taper` (a column's, a cone's or a ring's)" }
+    }
+    let shapes: [ig.render.VfxVolumeShape; 4] = [.Ball, .Column, .Column, .Ring]
+    let tapers: [f32; 4] = [1.0, 1.0, 0.15, 0.25]
+    let taper = v.taper ?? tapers[kind]
+    if !is_share(taper) { fail Wrong { because: "its `taper` is a share, 0..1" } }
+    if !is_above_nothing(v.dimensions) {
+        fail Wrong { because: "its `dimensions` (half extents, metres) must be above 0" }
+    }
+    let ramp: u32 = 0
+    if v.ramp is .Some(name) { ramp = l.ramp(name)? } else if v.glow.most() > 0.0 {
+        fail Wrong { because: "it has `glow` and no `ramp` to glow through" }
+    }
+    VolumeLayer {
+        shape: shapes[kind], cone: kind == 2, dimensions: v.dimensions, taper, scale: v.scale.clone()
+        rotation: v.rotation.scale(DEGREES), upright: v.upright, density: v.density.clone(), albedo: v.albedo.rgb, ramp
+        glow: v.glow.clone(), heat: v.heat.clone()
+        noise: VolumeNoiseFile {
+            scale: v.noise.scale.max(0.0), billow: v.noise.billow.clamp(0.0, 1.0), warp: v.noise.warp.clamp(0.0, 1.0)
+        }
+        erosion: v.erosion.clone(), flow: v.flow, swirl: radians(v.swirl), edge: v.edge.clamp(0.0, 1.0)
+        hollow: v.hollow.clone(), cool: v.cool.clone(), thin: v.thin.clone(), ragged: v.ragged.clone(),
+        core: v.core.clone()
+    }
+}
+
+priv fn read_decal(d: DecalFile) -> DecalLayer fails { Wrong } {
+    let names: Vec<str> = [m.name.clone() for m in MARKS]
+    let mark = MARKS[place_of("mark", d.mark, names)?]
+    if (d.depth is .Some(depth) && !(depth > 0.0)) || !(d.reach >= 0.0) {
+        fail Wrong { because: "its `depth` must be above 0 and its `reach` 0 or more" }
+    }
+    DecalLayer {
+        kind: mark.kind, radius: d.radius.clone(), opacity: d.opacity.clone()
+        color: if d.color is .Some(c) { c.rgb } else { mark.color }
+        glow: d.glow.clone(), glow_color: d.glow_color.rgb, rotation: d.rotation.times(DEGREES), depth: d.depth
+        ground: d.ground, reach: d.reach
+    }
+}
+
+// ---- Across an effect's layers ----
+
+/// Every simulated layer of an effect checked, and its events' layers found.
+priv fn link(mut layers: Vec<Layer>) fails { Wrong } {
+    let names: Vec<str> = [l.name.clone() for l in layers]
+    let simulated: Vec<bool> = [l.simulates() for l in layers]
+    for i in 0..layers.len() {
+        if !simulated[i] { continue }
+        let sim = try { linked_sim(layers[i], names, simulated)? } catch {
+            wrong => fail within("layer `${names[i]}`", wrong),
+        }
+        layers[i].set_sim(sim)
+    }
+    // What an event spawns is born at the event: of no spawn of its own, at a point or in a ball.
+    for layer in layers {
+        if !layer.simulates() { continue }
+        let .Sprites(own) = layer.what else { continue }
+        let sim = own.sim ?? continue
+        for key in ["on_hit", "on_death"] {
+            let .Some(event) = (if key == "on_hit" { sim.on_hit } else { sim.on_death }) else { continue }
+            let .Sprites(child) = layers[event.layer].what else { continue }
+            let where = "layer `${layer.name}`: `simulate.$key.spawn`: `${event.name}`"
+            if child.burst > 0 || child.rate > 0.0 || child.per_metre > 0.0 {
+                fail Wrong {
+                    because: folded("""
+                        $where spawns of its own too: a layer an event spawns into has no `spawn` (make a layer of its
+                        own for the events)
+                    """)
+                }
+            }
+            if !(child.shape is .Point | .Sphere) {
+                fail Wrong {
+                    because: "$where is born where the event was: its `shape` is a `point` or a `sphere` round it"
+                }
+            }
+        }
+    }
+}
+priv fn Layer.set_sim(mut l: Layer, move sim: Sim) {
+    if l.what is .Sprites(e) { l.what = .Sprites(Emitter { sim: .Some(sim), ..e.clone() }) }
+}
+priv fn linked_sim(layer: Layer, names: Vec<str>, simulated: Vec<bool>) -> Sim fails { Wrong } {
+    let .Sprites(e) = layer.what else { return Sim {} }
+    let sim = (e.sim ?? Sim {}).clone()
+    if layer.role.gameplay > 0.0 {
+        fail Wrong {
+            because: folded("""
+                a `gameplay` layer is never simulated: what a player must see is the same everywhere (simulate an
+                identity or cosmetic layer beside it)
+            """)
+        }
+    }
+    if e.distort is .Some(_) { fail Wrong { because: "a distortion is not simulated" } }
+    if layer.without == .Some(.Simulation) {
+        fail Wrong {
+            because: folded("""
+                a simulated layer drawn `without` simulation is never simulated: `without` marks a stand-in, and a
+                simulated layer stands in for itself (in closed form)
+            """)
+        }
+    }
+    let flows = sim.flow.len() + (if e.turbulence.x > 0.0 { 1 } else { 0 }) + (
+        if e.curl.strength > 0.0 { 1 } else { 0 }
+    )
+    if flows > ig.render.MAX_FLOWS {
+        fail Wrong {
+            because: folded("""
+                it has $flows flows (its `turbulence` among them, which a simulation rides as a `curl`): at most
+                ${ig.render.MAX_FLOWS}
+            """)
+        }
+    }
+    sim.link(names, simulated)?
+    sim
+}
+
+/// The places of the layers `name` names among `layers`.
+pub fn named_layers(layers: Vec<Layer>, name: str) -> Vec<u64> {
+    [i for i in 0..layers.len() if name != "" && names_layer(name, layers[i].name)]
+}
+
+/// Every name a beat or `low` may give among `layers`: each layer's, and each `use` its name says brought it
+/// (`a/b/c`: `a`, `a/b`, `a/b/c`), once each in order.
+priv fn layer_names(layers: Vec<Layer>) -> Vec<str> {
+    let all: Vec<str> = []
+    for layer in layers {
+        for end in 1..layer.name.len() + 1 {
+            if end == layer.name.len() || layer.name.byte(end) == 47 { add_once(mut all, layer.name[0..end].clone()) }
+        }
+    }
+    all
+}
+
+/// The places of what `names` name among `layers`, each once.
+priv fn places_of(what: str, names: Vec<str>, layers: Vec<Layer>) -> Vec<u64> fails { Wrong } {
+    let places: Vec<u64> = []
+    for name in names {
+        let found = named_layers(layers, name)
+        if found.is_empty() { fail within("`$what`", unknown("layer or `use`", name, layer_names(layers))) }
+        for place in found { if !places.contains(place) { places.push(place) } }
+    }
+    places
+}
+
+priv fn read_beats(file: Fields, layers: Vec<Layer>, duration: f32) -> Vec<Beat> fails { Wrong } {
+    let .Some(written) = file.get("beats") else { return [] }
+    let files: Vec<BeatFile> = try { read_form(written)? } catch { wrong => fail within("`beats`", said(wrong, [])) }
+    let beats: Vec<Beat> = []
+    for i in 0..files.len() {
+        let name = if files[i].name == "" { "beat ${i + 1}" } else { files[i].name.clone() }
+        beats.push(try { read_beat(files[i], name, layers, duration)? } catch {
+            wrong => fail within("beat `$name`", wrong),
+        })
+    }
+    beats
+}
+priv fn read_beat(file: BeatFile, name: str, layers: Vec<Layer>, duration: f32) -> Beat fails { Wrong } {
+    if file.lead.is_empty() {
+        fail Wrong { because: "its `lead` names nothing: the layers (or `use`s) that must dominate" }
+    }
+    let lead = places_of("lead", file.lead, layers)?
+    let over = if file.over.is_empty() { [i for i in 0..layers.len() if !lead.contains(i)] } else {
+        places_of("over", file.over, layers)?
+    }
+    for place in over {
+        if lead.contains(place) {
+            fail Wrong { because: "layer `${layers[place].name}` is both in its `lead` and `over` it" }
+        }
+    }
+    let end = file.end ?? duration
+    if file.start >= duration {
+        fail Wrong { because: "it starts at ${plain(file.start)} s, when the effect (${plain(duration)} s) has ended" }
+    }
+    if file.start < 0.0 || !(end > file.start) {
+        fail Wrong { because: "its window (${plain(file.start)}..${plain(end)}) is empty" }
+    }
+    Beat {
+        name: name.clone(), lead, lead_names: file.lead.clone(), over, over_names: file.over.clone(), start: file.start
+        end, by: file.by
+    }
+}
+
+priv fn read_low(file: Fields, layers: Vec<Layer>) -> Vec<SeenAtLow> fails { Wrong } {
+    let .Some(written) = file.get("low") else { return [] }
+    let names: Vec<str> = try { read_form(written)? } catch {
+        wrong => fail within("`low` is a list of layers' or `use`s' names", wrong),
+    }
+    let low: Vec<SeenAtLow> = []
+    for name in names { low.push(SeenAtLow { name: name.clone(), layers: places_of("low", [name.clone()], layers)? }) }
+    low
+}

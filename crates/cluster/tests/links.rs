@@ -11,6 +11,7 @@ use integra_cluster::link::{self, Bounds, Caller, Handler, LinkError, Session};
 use integra_cluster::peer::{PeerReply, PeerRequest};
 use integra_cluster::peers::{self, NoPush, Peers};
 use integra_cluster::{FleetKey, control_link};
+use integra_protocol::Secret;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -299,7 +300,7 @@ async fn a_peer_reconnects_after_its_server_restarts() {
     let peers = Peers::new(key.clone());
     let admit = PeerRequest::Admit { to: "field".into(), traveller: traveller() };
     // Lazily connected on first use; what is asked while connecting goes out once it is up.
-    assert_eq!(peers.call(addr, &admit).await.unwrap(), PeerReply::Admitted { ticket: "field".into() });
+    assert_eq!(peers.call(addr, &admit).await.unwrap(), PeerReply::Admitted { ticket: Secret("field".into()) });
     peers.notify(addr, &PeerRequest::Bot { to: "a".into(), arrival: 1 }).unwrap();
     until("the notice to arrive", || handler.notices.load(Ordering::SeqCst) == 1).await;
     assert!(peers.is_up(addr));
@@ -321,7 +322,7 @@ async fn a_peer_reconnects_after_its_server_restarts() {
     let listener = TcpListener::bind(addr).await.unwrap();
     let _server = tokio::spawn(peers::serve(listener, key.clone(), handler.clone()));
     until("the peer to be up again", || peers.is_up(addr)).await;
-    assert_eq!(peers.call(addr, &admit).await.unwrap(), PeerReply::Admitted { ticket: "field".into() });
+    assert_eq!(peers.call(addr, &admit).await.unwrap(), PeerReply::Admitted { ticket: Secret("field".into()) });
     peers.notify(addr, &PeerRequest::Bot { to: "a".into(), arrival: 3 }).unwrap();
     until("the notice to arrive", || handler.notices.load(Ordering::SeqCst) == 2).await;
 
@@ -347,7 +348,7 @@ impl Handler<PeerRequest, PeerReply, NoPush> for Relay {
 
     async fn handle(&self, _session: &Session<NoPush>, request: PeerRequest) -> Option<PeerReply> {
         match request {
-            PeerRequest::Admit { to, .. } => Some(PeerReply::Admitted { ticket: to }),
+            PeerRequest::Admit { to, .. } => Some(PeerReply::Admitted { ticket: Secret(to) }),
             PeerRequest::Mail { .. } | PeerRequest::Bot { .. } => {
                 self.notices.fetch_add(1, Ordering::SeqCst);
                 None
@@ -362,7 +363,7 @@ fn traveller() -> integra_cluster::peer::Traveller {
     integra_cluster::peer::Traveller {
         account: "ada".into(),
         account_id: 1,
-        token: "t".into(),
+        token: Secret("t".into()),
         admin: false,
         identity: 1,
         name: "Ada".into(),
@@ -444,4 +445,38 @@ async fn a_frame_as_long_as_the_bound_is_carried() {
     assert_eq!(caller.call(&at_bound).await.unwrap(), at_bound);
     assert!(matches!(caller.call(&Msg::Echo(vec![7; 64 - 6])).await, Err(LinkError::Oversize(_))), "one past it");
     assert!(!caller.is_closed());
+}
+
+/// Runs itself again in a process that may have few files open, where the system soon has no
+/// descriptor left for who connects.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listener_that_could_not_accept_accepts_again() {
+    const FEW: &str = "INTEGRA_TEST_FEW_DESCRIPTORS";
+    if std::env::var_os(FEW).is_none() {
+        let alone = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$0\" --exact a_listener_that_could_not_accept_accepts_again"])
+            .arg(std::env::current_exe().unwrap())
+            .env(FEW, "1")
+            .output()
+            .unwrap();
+        assert!(alone.status.success(), "{}", String::from_utf8_lossy(&alone.stdout));
+        return;
+    }
+    let key = FleetKey::generate();
+    let (addr, server) = serve(&key, Arc::new(Echo::default()), BOUNDS).await;
+    let mut files = Vec::new();
+    while let Ok(file) = std::fs::File::open("/dev/null") {
+        files.push(file);
+    }
+    // Room for the client's end, none for the server's.
+    files.pop();
+    let connecting = tokio::spawn(async move { connect(addr, &key, BOUNDS).await });
+    sleep(Duration::from_millis(200)).await;
+    assert!(!server.is_finished(), "the listener is gone for good");
+    assert!(!connecting.is_finished());
+
+    files.clear();
+    let (caller, _pushes) = connecting.await.unwrap();
+    assert_eq!(caller.call(&Msg::Ok).await.unwrap(), Msg::Ok);
 }

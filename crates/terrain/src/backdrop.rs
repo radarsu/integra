@@ -40,6 +40,7 @@ use integra_kernel::{Backdrop, Footing};
 
 use integra_math::color::{MISSING, hex_linear};
 use integra_math::ease::smoothstep;
+use integra_math::elementary::atan2;
 use serde::{Deserialize, Serialize};
 
 use crate::grid::{Frame, Grid, Heightfield};
@@ -183,7 +184,8 @@ pub fn generate(backdrop: &Backdrop) -> Result<Generated, String> {
         let (x, z, facing) = footing(&terrain.land, inner, at, mark.reach, mark.footing).ok_or_else(|| {
             format!("backdrop: landmark `{}` at {:?} finds no ground of the backdrop", mark.layer, mark.at)
         })?;
-        spots.push((layer, [x, terrain.land.ground.height_at(x, z), z, mark.scale, facing + mark.turn]));
+        let turn = facing + mark.turn;
+        spots.push((layer, [x, terrain.land.ground.height_at(x, z), z, mark.scale, turn - turn.floor()]));
     }
     let mut falls = Vec::new();
     for fall in &backdrop.falls {
@@ -513,7 +515,7 @@ fn sink_under(ground: &mut Heightfield, rect: [f32; 4], sink: f32) {
 }
 
 /// Where a landmark looking for `footing` within `reach` of `at` stands: `(x, z, facing)`,
-/// facing in turns (0..1) about +Y (down the slope on a cliff). Never under the play map.
+/// facing in turns about +Y (down the slope on a cliff). Never under the play map.
 fn footing(
     land: &Land,
     inner: Option<[f32; 4]>,
@@ -565,7 +567,7 @@ fn footing(
     }
     let (gx, gz) = land.ground.gradient(i, j);
     let [x, z] = frame.position(i, j);
-    Some((x, z, (-gx).atan2(-gz) / std::f32::consts::TAU))
+    Some((x, z, atan2(-gx, -gz) / std::f32::consts::TAU))
 }
 
 /// One sample on from `i` up the gradient component `g`.
@@ -967,6 +969,40 @@ mod tests {
             .find(|v| (v.position[0] - 96.0).abs() < 0.01 && v.position[2].abs() < 0.01)
             .unwrap();
         assert!((edge.color[2] - 0.3).abs() < 0.01, "{:?}", edge.color);
+    }
+
+    #[test]
+    fn a_landmark_on_a_cliff_faces_down_it_whichever_way_it_falls() {
+        let mut b = backdrop();
+        let around = [[300.0, 300.0], [-300.0, 250.0], [250.0, -300.0], [-300.0, -300.0], [350.0, 0.0], [0.0, -350.0]];
+        let mark =
+            |at: &[f32; 2], turn: f32| Landmark { at: *at, footing: Footing::Cliff, turn, ..b.landmarks[0].clone() };
+        b.landmarks = [0.0, 0.25]
+            .iter()
+            .flat_map(|&turn| around.iter().map(move |at| (at, turn)))
+            .map(|(at, turn)| mark(at, turn))
+            .collect();
+        let generated = generate(&b).unwrap();
+        let ground = &generated.terrain.land.ground;
+        let shrines: Vec<_> = generated
+            .terrain
+            .props
+            .items
+            .iter()
+            .filter(|p| generated.landmark_layers.contains(&(p.layer as usize)))
+            .collect();
+        assert_eq!(shrines.len(), 2 * around.len());
+        let mut turned_past = 0;
+        for (k, p) in shrines.iter().enumerate() {
+            let frame = generated.terrain.land.frame();
+            let (i, j) = frame.nearest(p.x, p.z);
+            let (gx, gz) = ground.gradient(i, j);
+            let want = (-gx).atan2(-gz) + if k < around.len() { 0.0 } else { std::f32::consts::FRAC_PI_2 };
+            let off = (p.yaw - want).rem_euclid(std::f32::consts::TAU);
+            assert!(off.min(std::f32::consts::TAU - off) < 1e-3, "{k}: turned {}, not {want}", p.yaw);
+            turned_past += (want < 0.0) as usize;
+        }
+        assert!(turned_past > 0, "one faces a way the turn wraps round to");
     }
 
     /// Ground wholly under what covers it is not drawn; what rises out of it is, whole.

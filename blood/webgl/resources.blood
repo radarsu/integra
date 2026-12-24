@@ -1,0 +1,397 @@
+/// Making and letting go of buffers, textures, samplers and what binds them.
+namespace ig.webgl
+
+/// A uniform buffer, texture or sampler in a bind group's layout.
+@derive(Copy, Eq)
+priv struct GroupEntry { binding: u32, kind: Bound, is_dynamic: bool, dimension: u32 }
+
+@derive(Copy, Eq)
+priv enum Bound { Uniform, Texture, Sampler }
+
+/// Bind group layouts of the same entries are one, so that comparing two is comparing their indexes.
+/// Entries stand in the order of their bindings. Those WebGL2 has nothing for are refused and only counted:
+/// a shader that does not read them draws all the same.
+@derive(Eq)
+priv struct GroupLayout { entries: Vec<GroupEntry>, uniforms: u32, textures: u32, samplers: u32, refused: u32 }
+
+@derive(Copy)
+priv struct BoundUniform { buffer: u32, offset: u32, size: u32, is_dynamic: bool }
+
+/// A texture, and the first and last mip of the view it is bound through.
+@derive(Copy)
+priv struct BoundTexture { texture: u32, base: u32, last: u32 }
+
+/// What a bind group binds, each kind in the order of its layout.
+priv struct Group { layout: u32, uniforms: Vec<BoundUniform>, textures: Vec<BoundTexture>, samplers: Vec<u32> }
+
+/// Where in a pipeline layout one group starts: GL numbers uniform buffers and textures on through all
+/// groups, and samplers are numbered so too.
+@derive(Copy, Eq)
+priv struct GroupPlace { layout: u32, uniform: u32, texture: u32, sampler: u32 }
+
+priv struct Layout { groups: Vec<GroupPlace> }
+
+/// Dynamic offsets a bind group may take.
+priv const MOST_OFFSETS: u32 = 8
+
+// Making --------------------------------------------------------------------------------------------
+
+priv fn make_buffer(mut s: Session, w: [u32]) needs { Gl } {
+    let usage = w[2]
+    let size = long(w, 3)
+    if size > 0x7FFF_FFF0 { return fault(mut s, .Buffer, "WebGL2 holds no more than 2 GiB in one") }
+    let room = if usage & ig.gpu.BufferUsage.UNIFORM != 0 { (size + 15) / 16 * 16 } else { size }
+    let target = if usage & ig.gpu.BufferUsage.INDEX != 0 { ELEMENT_ARRAY_BUFFER } else { ARRAY_BUFFER }
+    let raw = Gl.create(.Buffer)
+    bind_own_target(mut s.state, target, raw)
+    let is_read = usage & ig.gpu.BufferUsage.MAP_READ != 0
+    Gl.buffer_storage(target, room, if is_read { STREAM_READ } else { DYNAMIC_DRAW })
+    let index = put_in(mut s.buffers, Buffer { raw, target, size, room, is_in_array: false })
+    keep(mut s, w[1], .Buffer, index)
+}
+
+/// Makes a texture. What is only ever drawn into becomes a renderbuffer, the one thing here that holds
+/// several samples a texel. `rest` is the stream that follows.
+priv fn make_texture(mut s: Session, w: [u32], rest: [u32]) needs { Gl } {
+    let op = ig.gpu.Op.Texture
+    let .Some(format) = ig.gpu.TextureFormat.from_code(w[7]) else { return fault(mut s, op, "no such format") }
+    let is_volume = w[3] == 3
+    let most = s.caps.limits.get(if is_volume { .MaxTextureDimension3d } else { .MaxTextureDimension2d }).to_u32()
+    let deepest = if is_volume { most } else { s.caps.limits.get(.MaxTextureArrayLayers).to_u32() }
+    if w[4] == 0 || w[5] == 0 || w[6] == 0 || std.num.max(w[4], w[5]) > most || w[6] > deepest {
+        return fault(mut s, op, "${w[4]}x${w[5]}x${w[6]} texels: from 1 to $most a side, and to $deepest deep")
+    }
+    if !can_hold(s.caps, format) { return fault(mut s, op, "this browser has no ${format.name()} textures") }
+    if w[2] & 0x30 != 0 && !can_draw_into(s.caps, format) {
+        return fault(mut s, op, "this browser cannot draw into ${format.name()}")
+    }
+    if w[9] > 1 && (w[2] & ~0x30u32 != 0 || w[9] > s.caps.most_samples) {
+        let most = s.caps.most_samples
+        return fault(mut s, op, "several samples a texel, at most $most, are only to be drawn into in WebGL2")
+    }
+    let is_drawn_only = w[2] & ~0x30u32 == 0 && w[3] == 2 && w[6] == 1 && w[8] == 1
+    let texture = new_texture(mut s, format, if is_drawn_only { RENDERBUFFER } else { texture_target(w, rest) }, w)
+    keep(mut s, w[1], .Texture, texture)
+}
+
+/// Gives a texture of target `target` its storage, `w` being its command.
+priv fn new_texture(mut s: Session, format: ig.gpu.TextureFormat, target: u32, w: [u32]) -> u32 needs { Gl } {
+    let internal = gl_format(format).internal
+    let raw = if target == RENDERBUFFER {
+        let raw = Gl.create(.Renderbuffer)
+        Gl.bind_renderbuffer(raw)
+        Gl.renderbuffer_storage(if w[9] > 1 { w[9] } else { 0 }, internal, w[4], w[5])
+        raw
+    } else {
+        let raw = Gl.create(.Texture)
+        bind_texture(mut s.state, SCRATCH_UNIT, target, raw)
+        // A texture with a filter it cannot have reads as black, even where it is read texel by texel.
+        if !is_filterable(s.caps, format) || format.is_depth() {
+            Gl.texture_parameter(target, TEXTURE_MIN_FILTER, NEAREST_MIPMAP_NEAREST)
+            Gl.texture_parameter(target, TEXTURE_MAG_FILTER, NEAREST)
+        }
+        if is_layered(target) {
+            Gl.texture_storage_layers(target, w[8], internal, w[4], w[5], w[6])
+        } else {
+            Gl.texture_storage(target, w[8], internal, w[4], w[5])
+        }
+        raw
+    }
+    put_in(mut s.textures, Texture {
+        raw, target, format, width: w[4], height: w[5], layers: w[6], mips: w[8], samples: w[9]
+        // What GL gives a new one.
+        base: 0, last: 1000
+    })
+}
+
+/// The target of the texture that `w` makes. WebGL2 has it say from the start whether it is an array or a
+/// cube, which WebGPU leaves to its views: the first in `rest` that tells decides. Without one they are an
+/// array, six square ones too.
+priv fn texture_target(w: [u32], rest: [u32]) -> u32 {
+    if w[3] == 3 { return TEXTURE_3D }
+    let at: u64 = 0
+    while at < rest.len() {
+        if rest[at] & 0xFF == ig.gpu.Op.View.index().to_u32() && rest[at + 2] == w[1] {
+            let dimension = rest[at + 4]
+            if dimension == 3 || dimension == 4 { return view_target(dimension) }
+            if w[6] == 1 { return TEXTURE_2D }
+        }
+        at += (rest[at] >> 8).to_u64()
+    }
+    if w[6] == 1 { TEXTURE_2D } else { TEXTURE_2D_ARRAY }
+}
+
+priv fn make_view(mut s: Session, w: [u32]) {
+    let op = ig.gpu.Op.View
+    let index = find(mut s, op, w[2], .Texture)
+    if index == NONE { return }
+    let texture = s.textures.items[index.to_u64()]
+    if w[3] != 0 && w[3] != texture.format.code() {
+        return lacks(mut s, op, "way to read ${texture.format.name()} as another format")
+    }
+    if w[9] == 2 { return lacks(mut s, op, "way to read the stencil alone") }
+    use_again(mut s.textures, index)
+    let view = View { texture: index, dimension: w[4], mip: w[5], mips: w[6], layer: w[7], layers: w[8] }
+    let made = put_in(mut s.views, view)
+    keep(mut s, w[1], .View, made)
+}
+
+priv fn make_sampler(mut s: Session, w: [u32]) needs { Gl } {
+    let raw = Gl.create(.Sampler)
+    Gl.sampler_parameter(raw, TEXTURE_MIN_FILTER, gl_min_filter(w[6], w[7]))
+    Gl.sampler_parameter(raw, TEXTURE_MAG_FILTER, gl_mag_filter(w[5]))
+    Gl.sampler_parameter(raw, TEXTURE_WRAP_S, gl_address(w[2]))
+    Gl.sampler_parameter(raw, TEXTURE_WRAP_T, gl_address(w[3]))
+    Gl.sampler_parameter(raw, TEXTURE_WRAP_R, gl_address(w[4]))
+    Gl.sampler_number(raw, TEXTURE_MIN_LOD, f32.from_bits(w[8]))
+    Gl.sampler_number(raw, TEXTURE_MAX_LOD, f32.from_bits(w[9]))
+    let anisotropy = std.num.min(w[11], s.caps.most_anisotropy)
+    if anisotropy > 1 { Gl.sampler_number(raw, TEXTURE_MAX_ANISOTROPY, anisotropy.to_f32()) }
+    if w[10] != 0 {
+        Gl.sampler_parameter(raw, TEXTURE_COMPARE_MODE, COMPARE_REF_TO_TEXTURE)
+        Gl.sampler_parameter(raw, TEXTURE_COMPARE_FUNC, gl_compare(w[10]))
+    }
+    let made = put_in(mut s.samplers, raw)
+    keep(mut s, w[1], .Sampler, made)
+}
+
+priv fn make_group_layout(mut s: Session, w: [u32]) {
+    let op = ig.gpu.Op.BindGroupLayout
+    let made = GroupLayout { entries: [], uniforms: 0, textures: 0, samplers: 0, refused: 0 }
+    for i in 0..w[4].to_u64() {
+        let at = 5 + i * 8
+        let (kind, a, b, c) = (w[at + 2], w[at + 3], w[at + 4], w[at + 5])
+        let binding = w[at]
+        let lacking = if kind == 1 || kind == 4 {
+            "storage buffers and textures"
+        } else if kind == 2 && c == 1 {
+            "textures of several samples a texel for shaders"
+        } else if kind == 2 && view_target(b) == 0 {
+            "arrays of cube maps"
+        } else {
+            ""
+        }
+        if lacking.len() > 0 {
+            fault(mut s, op, "binding $binding: WebGL2 has no $lacking")
+            made.refused += 1
+            continue
+        }
+        made.entries.push(match kind {
+            0 => {
+                made.uniforms += 1
+                GroupEntry { binding, kind: .Uniform, is_dynamic: a == 1, dimension: 0 }
+            }
+            2 => {
+                made.textures += 1
+                GroupEntry { binding, kind: .Texture, is_dynamic: false, dimension: b }
+            }
+            _ => {
+                made.samplers += 1
+                GroupEntry { binding, kind: .Sampler, is_dynamic: false, dimension: 0 }
+            }
+        })
+    }
+    made.entries.sort_by_key { entry => entry.binding }
+    if made.entries.count({ entry => entry.is_dynamic }) > MOST_OFFSETS.to_u64() {
+        return fault(mut s, op, "at most $MOST_OFFSETS dynamic offsets a group")
+    }
+    for i in 0..s.group_layouts.items.len() {
+        if s.group_layouts.uses[i] > 0 && s.group_layouts.items[i] == made {
+            use_again(mut s.group_layouts, i.to_u32())
+            return keep(mut s, w[1], .GroupLayout, i.to_u32())
+        }
+    }
+    let index = put_in(mut s.group_layouts, move made)
+    keep(mut s, w[1], .GroupLayout, index)
+}
+
+priv fn make_group(mut s: Session, w: [u32]) {
+    let op = ig.gpu.Op.BindGroup
+    let layout = find(mut s, op, w[2], .GroupLayout)
+    if layout == NONE { return }
+    let count = s.group_layouts.items[layout.to_u64()].entries.len()
+    let wanted = count + s.group_layouts.items[layout.to_u64()].refused.to_u64()
+    if wanted != w[5].to_u64() { return fault(mut s, op, "${w[5]} entries for a layout of $wanted") }
+    let made = Group { layout, uniforms: [], textures: [], samplers: [] }
+    for i in 0..count {
+        let entry = s.group_layouts.items[layout.to_u64()].entries[i]
+        let at: u64 = 6
+        while at < w.len() && w[at] != entry.binding { at += 7 }
+        if at == w.len() { return fault(mut s, op, "nothing for binding ${entry.binding}") }
+        let fits = match entry.kind {
+            .Uniform => bind_uniform_entry(mut s, mut made, entry, w[at..at + 7])
+            .Texture => bind_texture_entry(mut s, mut made, entry, w[at..at + 7])
+            .Sampler => {
+                let sampler = find(mut s, op, w[at + 2], .Sampler)
+                made.samplers.push(sampler)
+                sampler != NONE
+            }
+        }
+        if !fits { return }
+    }
+    use_again(mut s.group_layouts, layout)
+    for bound in made.uniforms { use_again(mut s.buffers, bound.buffer) }
+    for bound in made.textures { use_again(mut s.textures, bound.texture) }
+    for sampler in made.samplers { use_again(mut s.samplers, sampler) }
+    let index = put_in(mut s.groups, move made)
+    keep(mut s, w[1], .Group, index)
+}
+
+/// Adds the buffer that `w` binds; false, and a fault, if it cannot be.
+priv fn bind_uniform_entry(mut s: Session, mut made: Group, entry: GroupEntry, w: [u32]) -> bool {
+    let op = ig.gpu.Op.BindGroup
+    let index = find(mut s, op, w[2], .Buffer)
+    if index == NONE { return false }
+    let buffer = s.buffers.items[index.to_u64()]
+    let offset = long(w, 3)
+    let size = if long(w, 5) == 0 { buffer.size.saturating_sub(offset) } else { long(w, 5) }
+    let alignment = s.caps.uniform_alignment
+    if buffer.target != ARRAY_BUFFER {
+        fault(mut s, op, "binding ${entry.binding}: WebGL2 reads no uniforms from an index buffer")
+        return false
+    }
+    if size == 0 || offset > buffer.size || size > buffer.size - offset || offset % alignment != 0 {
+        let why = "not at a multiple of $alignment or past its end"
+        fault(mut s, op, "binding ${entry.binding}: $size bytes at $offset of ${buffer.size}, $why")
+        return false
+    }
+    let whole = std.num.min((size + 15) / 16 * 16, buffer.room - offset)
+    made.uniforms.push(BoundUniform { buffer: index, offset, size: whole, is_dynamic: entry.is_dynamic })
+    true
+}
+
+/// As `bind_uniform_entry`, for a view of a texture.
+priv fn bind_texture_entry(mut s: Session, mut made: Group, entry: GroupEntry, w: [u32]) -> bool {
+    let op = ig.gpu.Op.BindGroup
+    let index = find(mut s, op, w[2], .View)
+    if index == NONE { return false }
+    let view = s.views.items[index.to_u64()]
+    let target = s.textures.items[view.texture.to_u64()].target
+    if target == RENDERBUFFER {
+        fault(mut s, op, "binding ${entry.binding}: the texture is not one for shaders (TEXTURE_BINDING)")
+        return false
+    }
+    if view.dimension != entry.dimension {
+        fault(mut s, op, "binding ${entry.binding}: the view has another dimension than the layout")
+        return false
+    }
+    // WebGL2 has no views: a shader sees a texture as it was made, all layers of it.
+    if view_target(view.dimension) != target || view.layer != 0 {
+        fault(mut s, op, "binding ${entry.binding}: WebGL2 reads all layers of a texture, as the array or cube it is")
+        return false
+    }
+    made.textures.push(BoundTexture { texture: view.texture, base: view.mip, last: view.mip + view.mips - 1 })
+    true
+}
+
+priv fn make_pipeline_layout(mut s: Session, w: [u32]) {
+    let op = ig.gpu.Op.PipelineLayout
+    let made = Layout { groups: [] }
+    let next = GroupPlace { layout: 0, uniform: 0, texture: 0, sampler: 0 }
+    if w[4] > MOST_GROUPS { return fault(mut s, op, "at most $MOST_GROUPS bind groups") }
+    for i in 5..w.len() {
+        let index = find(mut s, op, w[i], .GroupLayout)
+        if index == NONE { return }
+        next.layout = index
+        made.groups.push(next)
+        let layout = s.group_layouts.items[index.to_u64()]
+        next.uniform += layout.uniforms
+        next.texture += layout.textures
+        next.sampler += layout.samplers
+    }
+    let slots = s.caps.uniform_slots
+    if next.uniform > slots || next.texture > MOST_TEXTURES || next.sampler > MOST_TEXTURES {
+        let has = "${next.uniform} uniform buffers, ${next.texture} textures and ${next.sampler} samplers"
+        return fault(mut s, op, "$has, of at most $slots, $MOST_TEXTURES and $MOST_TEXTURES")
+    }
+    for place in made.groups { use_again(mut s.group_layouts, place.layout) }
+    let index = put_in(mut s.layouts, move made)
+    keep(mut s, w[1], .PipelineLayout, index)
+}
+
+// Letting go ----------------------------------------------------------------------------------------
+
+/// Empties the place of `id` and gives up the use its handle had.
+priv fn release(mut s: Session, id: u32) needs { Gl } {
+    let place = empty_place(mut s, id)
+    if place.kind != .None { let_go(mut s, place.kind, place.index) }
+}
+
+/// What the place of `id` held, and empties it; of kind `None` if that was nothing or something else.
+priv fn empty_place(mut s: Session, id: u32) -> Place {
+    let at = (id & ig.gpu.PLACE_MASK).to_u64()
+    if at >= s.places.len() || s.places[at].id != id { return Place { id: 0, kind: .None, index: 0 } }
+    let place = s.places[at]
+    s.places[at].kind = .None
+    place
+}
+
+/// Lets go of a buffer or texture and gives its memory back, whoever else still uses it.
+priv fn destroy(mut s: Session, id: u32) needs { Gl } {
+    let place = empty_place(mut s, id)
+    match place.kind {
+        .Buffer => delete_buffer(mut s, place.index)
+        .Texture => delete_texture(mut s, place.index)
+        _ => return
+    }
+    let_go(mut s, place.kind, place.index)
+}
+
+/// Gives up one use of a thing, and with the last one of it what it is made of and what it used.
+priv fn let_go(mut s: Session, kind: Kind, index: u32) needs { Gl } {
+    let at = index.to_u64()
+    match kind {
+        .None => {}
+        .Buffer => if is_last_use(mut s.buffers, index) { delete_buffer(mut s, index) }
+        .Texture => if is_last_use(mut s.textures, index) { delete_texture(mut s, index) }
+        .View => if is_last_use(mut s.views, index) {
+            let texture = s.views.items[at].texture
+            let_go(mut s, .Texture, texture)
+        }
+        .Sampler => if is_last_use(mut s.samplers, index) {
+            let raw = s.samplers.items[at]
+            forget_sampler(mut s.state, raw)
+            Gl.delete(.Sampler, raw)
+        }
+        .GroupLayout => { let _ = is_last_use(mut s.group_layouts, index) }
+        .Group => if is_last_use(mut s.groups, index) {
+            let nothing = Group { layout: 0, uniforms: [], textures: [], samplers: [] }
+            let group = std.mem.replace(mut s.groups.items[at], move nothing)
+            for bound in group.uniforms { let_go(mut s, .Buffer, bound.buffer) }
+            for bound in group.textures { let_go(mut s, .Texture, bound.texture) }
+            for sampler in group.samplers { let_go(mut s, .Sampler, sampler) }
+            let_go(mut s, .GroupLayout, group.layout)
+        }
+        .PipelineLayout => if is_last_use(mut s.layouts, index) {
+            let groups = std.mem.take(mut s.layouts.items[at].groups)
+            for place in groups { let_go(mut s, .GroupLayout, place.layout) }
+        }
+        .Source => if is_last_use(mut s.sources, index) { drop_source(mut s, at) }
+        .Pipeline => if is_last_use(mut s.pipelines, index) { drop_pipeline(mut s, at) }
+        .Bundle => if is_last_use(mut s.bundles, index) {
+            let held = std.mem.take(mut s.bundles.items[at].held)
+            s.bundles.items[at].words = []
+            for use in held { let_go(mut s, use.kind, use.index) }
+        }
+        .Surface => if is_last_use(mut s.surfaces, index) { drop_surface(mut s, at) }
+    }
+}
+
+priv fn delete_buffer(mut s: Session, index: u32) needs { Gl } {
+    let buffer = s.buffers.items[index.to_u64()]
+    if buffer.raw == 0 { return }
+    s.buffers.items[index.to_u64()].raw = 0
+    if buffer.is_in_array { forget_arrays_of(mut s.arrays, mut s.state, buffer.raw) }
+    forget_buffer(mut s.state, buffer.raw)
+    Gl.delete(.Buffer, buffer.raw)
+}
+
+priv fn delete_texture(mut s: Session, index: u32) needs { Gl } {
+    let texture = s.textures.items[index.to_u64()]
+    if texture.raw == 0 { return }
+    s.textures.items[index.to_u64()].raw = 0
+    let is_buffer = texture.target == RENDERBUFFER
+    forget_framebuffers_of(mut s, texture.raw, is_buffer)
+    if !is_buffer { forget_texture(mut s.state, texture.raw) }
+    Gl.delete(if is_buffer { .Renderbuffer } else { .Texture }, texture.raw)
+}

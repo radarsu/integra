@@ -1,0 +1,281 @@
+/// The predictor keeps its promises on a small game: its own movement is exact whatever else the server changes; lite
+/// prediction replays far less for what is not the player's own; a replay over its budget is cut short and recovers;
+/// the prediction limit follows the link; signals are never compared, the player's own are shown once as predicted,
+/// and the rest, and what the prediction missed, from the server.
+namespace ig.client
+
+/// A server and a client on a link three ticks each way; every tick the server changes the weather (out of the
+/// player's scope) if `storm`. The predictor and how many states replayed, after `ticks` ticks; the player's own
+/// position is always predicted exactly.
+priv fn played(
+    settings: Settings, storm: bool, ticks: u64
+) -> (Predictor<Walk, Stride>, u32) fails { ig.kernel.Unordered, ig.kernel.BadStart, ig.kernel.SnapshotError } {
+    let game = walking()?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME, 0, settings))
+    let up: Vec<Option<Gone>> = [.None, .None, .None]
+    let down: Vec<Option<ig.protocol.StateMsg>> = [.None, .None, .None]
+    let steps: Vec<i64> = []
+    let (acked, replays): (u32, u32) = (0, 0)
+    // A clock that moves a millisecond on every reading.
+    let clock: f64 = 0.0
+    for t in 0..ticks {
+        let sent = p.local_tick(game, Stride { dx: (t % 7).to_i32() - 3 }) { clock += 0.001; clock }
+        up.push(match sent { .Some(message) => .Some(gone(message)), .None => .None })
+        if sent is .Some(message) { steps.push(gone(message).step.dx.to_i64()) }
+        let applied = up[t]
+        step_with(game, mut server, match applied { .Some(one) => .Some(one.step), .None => .None })
+        if applied is .Some(one) { acked = one.seq }
+        if storm { let _ = server.state.weather.put(SKY, Weather { wind: t * 31 % 17 }) }
+        down.push(if t % 2 == 0 { .Some(state_of(game, server, acked)) } else { .None })
+        if down[t] is .Some(state) {
+            let how = p.on_state(game, state, ig.kernel.Nodes.new()) { clock += 0.001; clock }?
+            if how is .Replaced(_) { replays += 1 }
+        }
+        let (.Some(predicted), .Some(confirmed)) = (p.predicted(), p.confirmed()) else { continue }
+        // Every pending command applied on what the server confirmed: exactly.
+        let expected = x_of(confirmed)
+        for k in 0..p.pending() { expected += steps[p.acked().to_u64() + k] }
+        if settings.budget is .None { assert x_of(predicted) == expected }
+    }
+    (p, replays)
+}
+
+test "own movement is exact, and a quiet world never replays" {
+    let (_, replays) = played(Settings {}, false, 300)?
+    // Only the first few, which acknowledge nothing new to compare with.
+    assert replays <= 4 // Every later state is what the prediction had.
+}
+
+test "lite prediction replays far less for what is not the player's" {
+    let (_, full) = played(Settings {}, true, 600)?
+    let (_, few) = played(Settings { prediction: .Lite }, true, 600)?
+    assert full > 250 // Full prediction replays every state the storm changed.
+    assert few.to_f64() <= 600.0 / (LITE_REFRESH_SECONDS * 60.0) + 2.0 // Lite replays only to refresh.
+}
+
+test "a replay over its budget is cut short, and recovers" {
+    // A millisecond a reading, a budget of two: every replay of more than a tick or so is cut.
+    let (p, replays) = played(Settings { budget: .Some(0.002) }, true, 300)?
+    let cost = p.settings.cost
+    assert replays > 0 && cost.replays > 0 && cost.cut > 0 && cost.per_tick > 0.0
+    assert p.predicted() is .Some(_) // The prediction goes on.
+    assert !p.stalled() // Commands cut from the prediction are still in flight, not lost.
+}
+
+test "the prediction limit follows the link" {
+    let game = walking()?
+    let near = Predictor.new(game, ME)
+    assert near.max_ahead() == AHEAD_FLOOR // Before the link is measured.
+    for _ in 0u64..50 { near.observe_rtt(20.0) }
+    assert near.max_ahead() == AHEAD_FLOOR // A near server needs no more.
+    let far = Predictor.new(game, ME, 0, Settings { interval: 4 })
+    for i in 0u64..50 { far.observe_rtt(if i % 2 == 0 { 290.0 } else { 310.0 }) }
+    // In flight at 300 ms with a retransmission on top, and the state intervals.
+    assert far.max_ahead() >= (300 + 300) * 60 / 1000 + 8 && far.max_ahead() <= AHEAD_CEILING
+    let stuck = Predictor.new(game, ME)
+    stuck.observe_rtt(10000.0)
+    assert stuck.max_ahead() == AHEAD_CEILING
+    let moved = Predictor.new(game, ig.kernel.ActorId { raw: 9 }, 1, far.settings)
+    assert moved.max_ahead() == far.max_ahead() // A move keeps what was measured.
+}
+
+test "a deep queue on the server makes the client back off at once" {
+    let game = walking()?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME, 0, Settings { interval: 2 }))
+    let _ = told(mut p, game, state_of(game, server, 1, 1, 10.0))?
+    assert p.tick_rate_scale(1.0 / 60.0) > 0.94
+    let _ = told(mut p, game, state_of(game, server, 1, 20, 10.0))?
+    let backing = p.tick_rate_scale(1.0 / 60.0)
+    assert backing < 0.75 && backing >= 0.5 // Backs off hard.
+}
+
+/// How many signals of `shown` said `who` moved, `by` that much, predicted or not.
+priv fn count_of(shown: [Shown], who: ig.kernel.EntityId, by: Option<i64>, predicted: bool) -> u64 {
+    let n: u64 = 0
+    for one in shown {
+        let .Some(moved) = one.get<Moved>() else { continue }
+        if one.predicted == predicted && moved.who == who && (by is .None || by == .Some(moved.by)) { n += 1 }
+    }
+    n
+}
+
+test "signals are never compared, and each is shown once" {
+    let game = walking()?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME))
+    let _ = told(mut p, game, state_of(game, server, 0))?
+    let shown: Vec<Shown> = []
+    for t in 0u64..120 {
+        let sent = tick_of(mut p, game, 1)?
+        step_with(game, mut server, .Some(sent.step))
+        // What only the server emits: words about the sky every third tick (none of the player's), and every fifth a
+        // blow on the player the prediction knew nothing of.
+        if t % 3 == 0 { server.signals.emit(Moved { who: SKY, by: -1 }) }
+        if t % 5 == 0 { server.signals.emit(Moved { who: BODY, by: 100 }) }
+        let how = told(mut p, game, state_of(game, server, sent.seq))?
+        assert how is .Confirmed // A world that differs only in signals replays nothing.
+        for one in p.take_signals() { shown.push(one.clone()) }
+    }
+    assert p.replayed() == 0
+    assert count_of(shown, BODY, .Some(1), true) == 120 // Every own step shown once, as predicted.
+    assert count_of(shown, BODY, .Some(1), false) == 0 // And never again when the server confirms it.
+    assert count_of(shown, BODY, .Some(100), false) == 24 // An own signal the prediction missed is shown as it arrives.
+    assert count_of(shown, SKY, .None, true) == 0 // What is not the player's is never shown from the prediction.
+    assert count_of(shown, SKY, .None, false) == 120 + 40 // It is shown from the server, all of it.
+    let keys = [one.key for one in shown]
+    keys.sort()
+    keys.dedup()
+    assert keys.len() == shown.len() // No signal twice.
+}
+
+test "a replay shows again nothing it predicted" {
+    let game = walking()?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME))
+    let _ = told(mut p, game, state_of(game, server, 0))?
+    // Three ticks predicted before the server applies any.
+    let first = tick_of(mut p, game, 2)?
+    for _ in 0u64..2 { let _ = tick_of(mut p, game, 2)? }
+    assert count_of(p.take_signals(), BODY, .None, true) == 3 // Each step shown as it is predicted.
+    // The server applies the first and changes the weather: the rest is replayed.
+    step_with(game, mut server, .Some(first.step))
+    let _ = server.state.weather.put(SKY, Weather { wind: 9 })
+    assert told(mut p, game, state_of(game, server, first.seq))? is .Replaced(_)
+    let after = p.take_signals()
+    // The replayed ticks' own were shown already: only the sky's, from the server.
+    assert after.len() == 1 && !after[0].predicted
+}
+
+/// A replay rebuilds the prediction in the storage of the one the last replay replaced, copying only the columns
+/// whose stamps are not the confirmed world's: what it rebuilds is exactly a fresh copy of the confirmed world with
+/// every pending command applied again, its signals too, whatever the rules and the server spawned, despawned,
+/// inserted and removed in between, and the prediction it replaced is there to read as it was.
+test "a replay into the storage it had is a replay on a fresh copy" {
+    let game = walking(.Churning)?
+    let (server, p, r) = (game.start(.None, 1)?, Predictor.new(game, ME), ig.math.Rng.seeded(5))
+    let up: Vec<Option<Gone>> = [.None, .None, .None, .None]
+    let down: Vec<Option<ig.protocol.StateMsg>> = [.None, .None, .None, .None]
+    let steps: Vec<Stride> = []
+    let (acked, replays): (u32, u64) = (0, 0)
+    for t in 0u64..900 {
+        let sent = p.local_tick(game, Stride { dx: (t % 5).to_i32() - 2 }, still)
+        up.push(match sent { .Some(message) => .Some(gone(message)), .None => .None })
+        if sent is .Some(message) { steps.push(gone(message).step) }
+        let applied = up[t]
+        step_with(game, mut server, match applied { .Some(one) => .Some(one.step), .None => .None })
+        if applied is .Some(one) { acked = one.seq }
+        // What only the server does, now and then: the client cannot foresee it.
+        let marked = server.state.marks.ids()
+        match r.below(12) {
+            0 => { let id = server.spawn(); let _ = server.state.tags.insert(id, Tag { by: 1 }) },
+            1 => if marked.len() > 1 { let _ = server.despawn(marked[1]) },
+            2 => if marked.len() > 0 { let _ = server.state.weather.insert(marked[0], Weather { wind: t }) },
+            3 => { let _ = server.state.weather.put(SKY, Weather { wind: t }) },
+            _ => {},
+        }
+        down.push(if t % 2 == 0 { .Some(state_of(game, server, acked)) } else { .None })
+        let .Some(state) = down[t] else { continue }
+        let before = match p.predicted() { .Some(w) => w.snapshot(), .None => [] }
+        match told(mut p, game, state)? {
+            .Replaced(_) => {
+                replays += 1
+                assert (match p.replaced() { .Some(w) => w.snapshot() == before, .None => false }) // The one replaced.
+            },
+            .Started => {},
+            _ => { continue },
+        }
+        let (.Some(predicted), .Some(confirmed)) = (p.predicted(), p.confirmed()) else { fail std.NotFound {} }
+        let fresh = confirmed.replica()
+        for k in p.acked().to_u64()..steps.len() { step_with(game, mut fresh, .Some(steps[k])) }
+        assert predicted.snapshot() == fresh.snapshot() // The replay is a fresh one.
+        assert predicted.signals.len() == fresh.signals.len()
+        for i in 0..fresh.signals.len() {
+            assert predicted.signals.key(i) == fresh.signals.key(i)
+                && predicted.signals.bytes(i) == fresh.signals.bytes(i)
+        }
+    }
+    assert replays > 100 // The server's changes replayed.
+}
+
+test "a predicted signal the server never emitted is withdrawn" {
+    let game = walking()?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME))
+    let _ = told(mut p, game, state_of(game, server, 0))?
+    let first = tick_of(mut p, game, 1)?
+    for _ in 0u64..2 { let _ = tick_of(mut p, game, 1)? }
+    let predicted = [one.key for one in p.take_signals()]
+    assert predicted.len() == 3
+    // The server applies the first, then repeats nothing for a tick (the second came late).
+    step_with(game, mut server, .Some(first.step))
+    let _ = told(mut p, game, state_of(game, server, first.seq))?
+    assert p.take_withdrawn().len() == 0 // The first is confirmed.
+    step_with(game, mut server, .None)
+    let _ = told(mut p, game, state_of(game, server, first.seq))?
+    assert p.take_withdrawn() == [predicted[1]] // The step the server never took is withdrawn.
+    // The replay steps the third at the same tick: shown already, not again.
+    assert !p.take_signals().any({ one => one.key == predicted[2] })
+    assert p.take_withdrawn().len() == 0 // Each once.
+}
+
+test "what was taken from a state is not rebuilt again after a replay rebuilt it" {
+    let game = walking(.Reaching)?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME))
+    assert told(mut p, game, state_of(game, server, 0))? is .Started
+    let sent = tick_of(mut p, game, 1)?
+    step_with(game, mut server, .Some(sent.step))
+    // The sky moved where only the server knew: taken from the state as it is.
+    let _ = server.state.weather.put(SKY, Weather { wind: 5 })
+    assert told(mut p, game, state_of(game, server, sent.seq))? == Reconciled.Adopted { others: [SKY] }
+    let sent = tick_of(mut p, game, 1)?
+    step_with(game, mut server, .Some(sent.step))
+    // Something only the server knew moved the body: the prediction is rebuilt from the state.
+    let _ = server.state.pos.amend(BODY) { mut pos => pos.x += 1 }
+    assert told(mut p, game, state_of(game, server, sent.seq))? is .Replaced(_)
+    let replayed = p.replayed()
+    // The body comes within reach of the sky, which the prediction has from the state the replay started from.
+    let _ = tick_of(mut p, game, 10)?
+    assert p.replayed() == replayed // Nothing taken from a state is left to rebuild.
+    assert (match p.predicted() { .Some(w) => wind_of(w), .None => 0 }) == 5
+}
+
+test "what was taken from a state is rebuilt the moment the prediction reaches it" {
+    let game = walking(.Reaching)?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME))
+    let _ = told(mut p, game, state_of(game, server, 0))?
+    let sent = tick_of(mut p, game, 1)?
+    let _ = tick_of(mut p, game, 1)?
+    step_with(game, mut server, .Some(sent.step))
+    let _ = server.state.weather.put(SKY, Weather { wind: 5 })
+    assert told(mut p, game, state_of(game, server, sent.seq))? is .Adopted(_)
+    let replayed = p.replayed()
+    let _ = tick_of(mut p, game, 1)?
+    assert p.replayed() == replayed // Still short of it.
+    let _ = tick_of(mut p, game, 10)?
+    assert p.replayed() == replayed + 3 // Within reach: every command in flight again, from the state.
+}
+
+test "a link stalls after exactly as many commands in flight as it may run ahead" {
+    let game = walking()?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME))
+    assert p.local_tick(game, Stride { dx: 1 }, still) is .None // Nothing to predict from before the first state.
+    let _ = told(mut p, game, state_of(game, server, 0))?
+    let ahead = p.max_ahead()
+    let sent: u64 = 0
+    while sent < ahead + 5 && p.local_tick(game, Stride { dx: 1 }, still) is .Some(_) { sent += 1 }
+    assert sent == ahead // Every command up to the limit is predicted and sent, and not one more.
+    assert p.in_flight() == ahead && p.stalled()
+}
+
+test "a state that cannot be read changes nothing" {
+    let game = walking()?
+    let (server, p) = (game.start(.None, 1)?, Predictor.new(game, ME))
+    let _ = told(mut p, game, state_of(game, server, 0))?
+    let sent = tick_of(mut p, game, 3)?
+    step_with(game, mut server, .Some(sent.step))
+    let torn = state_of(game, server, sent.seq)
+    torn.snapshot.truncate(torn.snapshot.len() - 5)
+    assert (try told(mut p, game, torn)).is_err()
+    let garbled = state_of(game, server, sent.seq)
+    garbled.signals = [255, 255, 255]
+    assert (try told(mut p, game, garbled)).is_err()
+    assert p.acked() == 0 && p.pending() == 1 && (match p.confirmed() { .Some(w) => w.tick, .None => 9 }) == 0
+    assert told(mut p, game, state_of(game, server, sent.seq))? is .Confirmed
+}

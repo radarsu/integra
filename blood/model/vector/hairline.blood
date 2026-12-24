@@ -1,0 +1,311 @@
+/// Lines thinner than a pixel, drawn by how far each pixel's centre is from them (Skia's `SkScan_Hairline`
+/// and `SkScan_Antihair`): the outline of so thin a stroke would come and go between the scan's lines.
+namespace ig.model.vector
+
+priv const HALF16: i32 = 0x8000
+priv const DEEPEST_HAIR_QUAD: u32 = 5
+priv const DEEPEST_HAIR_CUBIC: u64 = 9
+
+/// The picture's pixels, and those within and about it that spare a curve the clipping.
+@derive(Copy)
+priv struct Screen { all: Cells, inner: Option<Rect>, outer: Rect }
+
+/// Draw the path a pixel wide: `dot` with each pixel touched, `(x, y, how much, whether of a level line)`, some of them
+/// twice.
+priv fn hairline(path: Outline, cap: Cap, width: u32, height: u32, dot: |u32, u32, u8, bool| -> ()) {
+    let picture = Cells { left: 0, top: 0, right: width.to_i32(), bottom: height.to_i32() }
+    let around = (((path.bounds() ?? return).grown(if cap is .Butt { 1.0 } else { 2.0 })) ?? return).cells()
+    if picture.within(around) is .None { return }
+    let screen = Screen { all: picture, inner: .None, outer: (picture.grown(1) ?? return).to_rect() }
+    if !picture.holds(around) { screen.inner = .Some((picture.grown(-1) ?? return).to_rect()) }
+    let course = Course {}
+    let capped = !(cap is .Butt)
+    let was_move = true
+    let first = ig.math.vec2(0.0, 0.0)
+    let from = first
+    while next_segment(mut course, path, false) is .Some(segment) {
+        let ends = course.verb == path.verbs.len() || path.verbs[course.verb] is .Move | .Close
+        let points: Vec<ig.math.Vec2> = [from]
+        let is_close = false
+        match segment {
+            .Move(p) => {
+                first = p
+                from = p
+                was_move = true
+                continue
+            }
+            .Line(p) => points.push(p)
+            .Quad { a, b } => {
+                points.push(a)
+                points.push(b)
+            }
+            .Cubic { a, b, c } => {
+                points.push(a)
+                points.push(b)
+                points.push(c)
+            }
+            .Close => {
+                points.push(first)
+                is_close = true
+            }
+        }
+        if !is_close { from = points[points.len() - 1] }
+        if capped && (!is_close || was_move) {
+            let reach: f32 = if cap is .Square { 0.5 } else { std.f32.PI / 8.0 }
+            if was_move { extend(mut points, reach) }
+            if ends {
+                points.reverse()
+                extend_back(mut points, reach)
+                points.reverse()
+            }
+        }
+        match points.len() {
+            2 => hair_line(points, .Some(picture), dot)
+            3 => hair_quad([points[0], points[1], points[2]], screen, dot)
+            _ => hair_cubic([points[0], points[1], points[2], points[3]], screen, dot)
+        }
+        // The cap moved the contour's first point: close to where it is now.
+        if capped && was_move && !is_close { first = points[0] }
+        was_move = false
+    }
+}
+
+/// The first point moved `by` out along the curve, with any that lie on it.
+priv fn extend(mut p: Vec<ig.math.Vec2>, by: f32) { extend_along(mut p, by, ig.math.vec2(1.0, 0.0)) }
+priv fn extend_back(mut p: Vec<ig.math.Vec2>, by: f32) { extend_along(mut p, by, ig.math.vec2(-1.0, 0.0)) }
+
+priv fn extend_along(mut p: Vec<ig.math.Vec2>, by: f32, fallback: ig.math.Vec2) {
+    let moved = 1u64
+    while moved + 1 < p.len() && p[moved] == p[0] { moved += 1 }
+    let out = p[0].sub(p[moved])
+    if out == ig.math.vec2(0.0, 0.0) {
+        out = fallback
+        moved = 1
+    } else { out = out.resized(1.0) ?? ig.math.vec2(0.0, 0.0) }
+    for i in 0..moved { p[i] = p[i].add(out.scale(by)) }
+}
+
+/// Where a curve needs clipping, if any of it shows.
+priv fn clip_for(points: [ig.math.Vec2], screen: Screen) -> Option<Option<Cells>> {
+    let inner = screen.inner ?? return .Some(.Some(screen.all))
+    let b = Rect.around(points) ?? return .None
+    let o = screen.outer
+    if !(o.left < b.right && b.left < o.right && o.top < b.bottom && b.top < o.bottom) { return .None }
+    if b.right <= inner.right && b.left >= inner.left && b.bottom <= inner.bottom && b.top >= inner.top {
+        return .Some(.None)
+    }
+    .Some(.Some(screen.all))
+}
+
+priv fn hair_quad(q: [ig.math.Vec2; 3], screen: Screen, dot: |u32, u32, u8, bool| -> ()) {
+    let clip = clip_for(q, screen) ?? return
+    let x = ((q[0].x + q[2].x) * 0.5 - q[1].x).abs().ceil().to_i32().to_u32()
+    let y = ((q[0].y + q[2].y) * 0.5 - q[1].y).abs().ceil().to_i32().to_u32()
+    let far = if x > y { x + (y >> 1) } else { y + (x >> 1) }
+    let count = 1u64 << std.num.min((33 - far.leading_zeros()) >> 1, DEEPEST_HAIR_QUAD).to_u64()
+    let b = doubled(q[1].sub(q[0]))
+    let a = q[2].sub(doubled(q[1])).add(q[0])
+    let points: Vec<ig.math.Vec2> = [q[0]]
+    let step = 1.0 / count.to_f32()
+    let t: f32 = 0.0
+    for _ in 1..count {
+        t += step
+        points.push(a.scale(t).add(b).scale(t).add(q[0]))
+    }
+    points.push(q[2])
+    hair_line(points, clip, dot)
+}
+
+priv fn hair_cubic(c: [ig.math.Vec2; 4], screen: Screen, dot: |u32, u32, u8, bool| -> ()) {
+    let clip = clip_for(c, screen) ?? return
+    if leans(c[1], c[0], c[3]) && leans(c[2], c[0], c[3]) && leans(c[1], c[3], c[0]) && leans(c[2], c[3], c[0]) {
+        return hair_cubic_piece(c, clip, dot)
+    }
+    let at = Roots {}
+    let bends = cubic_bends(c)
+    for i in 0..bends.count {
+        let t = bends.t[i]
+        if 0.0 < t && t < 1.0 { push_root(mut at, t.max(std.f32.EPSILON).min(1.0 - std.f32.EPSILON)) }
+    }
+    let pieces = split_cubic_at(c, at)
+    for i in 0..=at.count {
+        hair_cubic_piece([pieces[i * 3], pieces[i * 3 + 1], pieces[i * 3 + 2], pieces[i * 3 + 3]], clip, dot)
+    }
+}
+
+/// Whether two directions from `at` are within a right angle.
+priv fn leans(a: ig.math.Vec2, at: ig.math.Vec2, b: ig.math.Vec2) -> bool { a.sub(at).dot(b.sub(at)) >= 0.0 }
+
+priv fn hair_cubic_piece(c: [ig.math.Vec2; 4], clip: Option<Cells>, dot: |u32, u32, u8, bool| -> ()) {
+    // Lines enough for how far the control points are from a third and two of the chord.
+    let third: f32 = 1.0 / 3.0
+    let two_thirds: f32 = 2.0 / 3.0
+    let a = c[1].sub(c[3].scale(third).add(c[0].scale(two_thirds)))
+    let b = c[2].sub(c[0].scale(third).add(c[3].scale(two_thirds)))
+    let off = a.x.abs().max(b.x.abs()).max(a.y.abs().max(b.y.abs()))
+    let depth = 0u64
+    let within: f32 = 0.125
+    while depth < DEEPEST_HAIR_CUBIC && !(off < within) {
+        within *= 4.0
+        depth += 1
+    }
+    if depth == 0 { return hair_line([c[0], c[3]], clip, dot) }
+    let count = 1u64 << depth
+    let terms = cubic_terms(c)
+    let points: Vec<ig.math.Vec2> = [c[0]]
+    let step = 1.0 / count.to_f32()
+    let t: f32 = 0.0
+    for _ in 1..count {
+        t += step
+        points.push(cubic_at_terms(terms, t))
+    }
+    if std.slice.any(points, { p => !(p.x * p.y).is_finite() }) { return }
+    points.push(c[3])
+    hair_line(points, clip, dot)
+}
+
+/// Lines from point to point.
+priv fn hair_line(points: [ig.math.Vec2], clip: Option<Cells>, dot: |u32, u32, u8, bool| -> ()) {
+    let most: f32 = 32767.0
+    let all = Rect { left: -most, top: -most, right: most, bottom: most }
+    for i in 1..points.len() {
+        let (a, b) = cut_line(points[i - 1], points[i], all) ?? continue
+        let part: Option<Cells> = .None
+        if clip is .Some(c) {
+            let near = c.to_rect().grown(1.0) ?? return
+            let (p, q) = cut_line(a, b, near) ?? continue
+            a = p
+            b = q
+            let around = Cells {
+                left: (std.num.min(hair6(a.x), hair6(b.x)) >> 6) - 1,
+                top: (std.num.min(hair6(a.y), hair6(b.y)) >> 6) - 1,
+                right: ((std.num.max(hair6(a.x), hair6(b.x)) + 63) >> 6) + 1,
+                bottom: ((std.num.max(hair6(a.y), hair6(b.y)) + 63) >> 6) + 1,
+            }
+            let shown = around.within(c) ?? continue
+            if !c.holds(around) { part = .Some(shown) }
+        }
+        draw_hair(hair6(a.x), hair6(a.y), hair6(b.x), hair6(b.y), part, dot)
+    }
+}
+
+/// 26.6 fixed point, in pixels.
+@inline priv fn hair6(x: f32) -> i32 { (x * 64.0).to_i32() }
+
+/// The part of a line in a rectangle.
+priv fn cut_line(a: ig.math.Vec2, b: ig.math.Vec2, r: Rect) -> Option<(ig.math.Vec2, ig.math.Vec2)> {
+    if Rect.around([a, b]) is .Some(s) {
+        if r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom { return .Some((a, b)) }
+        if is_past(s.right, r.left, s.width()) || is_past(r.right, s.left, s.width())
+            || is_past(s.bottom, r.top, s.height()) || is_past(r.bottom, s.top, s.height()) { return .None }
+    }
+    let p: [ig.math.Vec2; 2] = [a, b]
+    let upper = if a.y < b.y { 0u64 } else { 1 }
+    if p[upper].y < r.top { p[upper] = ig.math.vec2(x_at(a, b, r.top), r.top) }
+    if p[1 - upper].y > r.bottom { p[1 - upper] = ig.math.vec2(x_at(a, b, r.bottom), r.bottom) }
+    let left = if p[0].x < p[1].x { 0u64 } else { 1 }
+    if (p[1 - left].x <= r.left || p[left].x >= r.right)
+        && (p[0].x != p[1].x || p[0].x < r.left || p[0].x > r.right) { return .None }
+    if p[left].x < r.left { p[left] = ig.math.vec2(r.left, y_at(a, b, r.left)) }
+    if p[1 - left].x > r.right { p[1 - left] = ig.math.vec2(r.right, y_at(a, b, r.right)) }
+    .Some((p[0], p[1]))
+}
+
+/// Whether one side is before another (or on it, where what it bounds has any extent).
+priv fn is_past(a: f32, b: f32, extent: f32) -> bool { a <= b && (a < b || extent > 0.0) }
+
+/// A line between points in 26.6, a pixel at a time along its longer axis, each step's pixel shared
+/// between the two that the line runs between.
+priv fn draw_hair(ax: i32, ay: i32, bx: i32, by: i32, clip: Option<Cells>, dot: |u32, u32, u8, bool| -> ()) {
+    let most: i32 = 511 << 6
+    if (bx - ax).abs() > most || (by - ay).abs() > most {
+        let x = (ax >> 1) + (bx >> 1)
+        let y = (ay >> 1) + (by >> 1)
+        draw_hair(ax, ay, x, y, clip, dot)
+        draw_hair(x, y, bx, by, clip, dot)
+        return
+    }
+    let is_flat = (bx - ax).abs() > (by - ay).abs()
+    // `u` runs along the longer axis, `v` across it.
+    let u0 = if is_flat { ax } else { ay }
+    let v0 = if is_flat { ay } else { ax }
+    let u1 = if is_flat { bx } else { by }
+    let v1 = if is_flat { by } else { bx }
+    if u0 > u1 {
+        std.mem.swap(mut u0, mut u1)
+        std.mem.swap(mut v0, mut v1)
+    }
+    if u0 == u1 { return }
+    let start = u0 >> 6
+    let stop = (u1 + 63) >> 6
+    let v = to16(v0)
+    let slope = 0i32
+    if v0 != v1 {
+        slope = ((v1 - v0) << 16) / (u1 - u0)
+        v += (slope * (32 - (u0 & 63)) + 32) >> 6
+    }
+    // How much of the first and the last pixel the line covers, of 64.
+    let first = if stop - start == 1 { u1 - u0 } else { 64 - (u0 & 63) }
+    let last = if stop - start == 1 { 0 } else { u1 & 63 }
+    let cut: Option<Cells> = .None
+    if clip is .Some(c) {
+        let low = if is_flat { c.left } else { c.top }
+        let high = if is_flat { c.right } else { c.bottom }
+        if start >= high || stop <= low { return }
+        if start < low {
+            v += slope * (low - start)
+            start = low
+            first = 64
+            if stop - start == 1 {
+                first = ((u1 - 1) & 63) + 1
+                last = 0
+            }
+        }
+        if stop > high {
+            stop = high
+            last = 0
+        }
+        if start == stop { return }
+        let far = v + (stop - start - 1) * slope
+        let top = ((std.num.min(v, far) - HALF16) >> 16) - 1
+        let bottom = ((std.num.max(v, far) + HALF16 + 0xffff) >> 16) + 1
+        let near_side = if is_flat { c.top } else { c.left }
+        let far_side = if is_flat { c.bottom } else { c.right }
+        if top >= far_side || bottom <= near_side { return }
+        if !(near_side <= top && far_side >= bottom) { cut = clip }
+    }
+    for u in start..stop {
+        let share = if u == start { first } else if u == stop - 1 && last > 0 { last } else { 64 }
+        v = std.num.max(v + HALF16, 0)
+        let line = v >> 16
+        let far = (v >> 8) & 0xff
+        let near_share = (((255 - far) * share) >> 6).to_u8()
+        let far_share = ((far * share) >> 6).to_u8()
+        if slope != 0 {
+            let near = std.num.max(line, 1) - 1
+            hair_dot(is_flat, u, near, near_share, cut, false, dot)
+            hair_dot(is_flat, u, near + 1, far_share, cut, false, dot)
+        } else {
+            hair_dot(is_flat, u, line, far_share, cut, is_flat, dot)
+            // Against the picture's own edge an upright line's near half falls on its first column.
+            if line > 0 || !is_flat { hair_dot(is_flat, u, std.num.max(line, 1) - 1, near_share, cut, is_flat, dot) }
+        }
+        v += slope - HALF16
+    }
+}
+
+@inline
+priv fn hair_dot(
+    is_flat: bool,
+    u: i32,
+    v: i32,
+    share: u8,
+    cut: Option<Cells>,
+    is_run: bool,
+    dot: |u32, u32, u8, bool| -> (),
+) {
+    let x = if is_flat { u } else { v }
+    let y = if is_flat { v } else { u }
+    if cut is .Some(c) { if x < c.left || x >= c.right || y < c.top || y >= c.bottom { return } }
+    if share != 0 { dot(x.to_u32(), y.to_u32(), share, is_run) }
+}

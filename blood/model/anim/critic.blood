@@ -1,0 +1,674 @@
+/// What numbers can say about whether a motion moves like a body: the critic an author (a person or a
+/// language model) reads between writing key poses and watching them.
+///
+/// Nobody can watch motion from its data, and a model cannot watch it at all. But the ways authored
+/// motion goes wrong are few, and each leaves a mark that can be measured against what captured people
+/// do ([[Measures]]):
+///
+/// - **Unison.** Interpolating whole poses moves every joint on the same curve: all start, peak and
+///   stop together. A body never does; its parts overlap. `unison` is how alike the joints' speed
+///   profiles are, `stops` how often the whole body halts between two movements, `corners` how often
+///   its joints change speed in a single frame.
+/// - **Order.** Force comes from the ground up: hips, chest, shoulder, elbow, wrist, each a few
+///   hundredths of a second after the last. `sequence_ms` is that lag in a blow.
+/// - **Weight.** Standing, the centre of mass stays over the feet (`off_balance_cm`). In the air it
+///   flies a parabola and the body's angular momentum cannot change (`flight_cm`, `spin_drift`).
+///   Planted feet neither slide nor sink (`slide_cm_s`, `sink_cm`).
+/// - **Anatomy.** Elbows and knees bend one way, and no joint turns further than a joint can
+///   (`limit_deg`).
+/// - **Life.** A living body is never perfectly still (`frozen_s`); a blow is fastest as it lands
+///   (`contact_speed`, measured, not judged: a seal or a cast need not be).
+///
+/// [[critique]] measures a [[Track]] on a [[Body]] and turns what it finds into [[Finding]]s: what is
+/// wrong, when, by how much, and what to change. It can say a motion is broken or stiff; it cannot say
+/// a clean one is good: that is what watching it, captured in the game, is for.
+namespace ig.model.anim
+
+/// What was measured. Distances in centimetres on the reference body, times in seconds.
+@derive(Eq, Show, Default, std.Json)
+pub struct Measures {
+    /// How alike the moving joints' speed profiles are (the mean correlation between them, 0..1): near
+    /// 1 they all speed up and slow down as one. None when fewer than four joints move.
+    pub unison: Option<f32> = .None
+    /// Whole-body stops between two movements, per second of motion.
+    pub stops: f32 = 0.0
+    /// Frames in which a third or more of the moving joints change speed abruptly, per second.
+    pub corners: f32 = 0.0
+    /// With a hand faster than [[BLOW_SPEED]]: how long after the hips that hand does its turning,
+    /// milliseconds. Negative: the hand leads.
+    pub sequence_ms: Option<f32> = .None
+    /// The fastest a hand moves, metres per second, and when.
+    pub hand_speed: f32 = 0.0
+    pub hand_speed_at: f32 = 0.0
+    /// With a `key` event: the fastest hand's speed at it as a share of its fastest (0..1): a blow is
+    /// fastest as it lands (a seal or a cast need not be).
+    pub contact_speed: Option<f32> = .None
+    /// The longest the whole body is perfectly still.
+    pub frozen_s: f32 = 0.0
+    /// How fast two planted feet move against each other (the mean over all such contact, and the
+    /// worst), cm per second.
+    pub slide_cm_s: f32 = 0.0
+    pub slide_worst_cm_s: f32 = 0.0
+    /// The deepest a foot goes below the ground.
+    pub sink_cm: f32 = 0.0
+    /// The furthest the centre of mass stays outside what the body stands on (planted feet, a knee or
+    /// hand on the ground) through a hold.
+    pub off_balance_cm: f32 = 0.0
+    /// In a hop (off the ground and back within the motion): the furthest the centre of mass strays
+    /// from the parabola gravity allows.
+    pub flight_cm: f32 = 0.0
+    /// In the air: how much the body's angular momentum changes, as the turning rate that change would
+    /// give the whole body, radians per second.
+    pub spin_drift: f32 = 0.0
+    /// The furthest a joint turns past what it can, degrees.
+    pub limit_deg: f32 = 0.0
+}
+
+/// What kind of thing is wrong with a motion.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Fault { Unison, Stop, Corner, Order, Frozen, Slide, Sink, Balance, Flight, Spin, Limit }
+
+/// One thing wrong.
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub kind: Fault
+    /// When, seconds from the start (the worst moment of it).
+    pub at: f32
+    /// How bad: 0 a blemish .. 1 broken.
+    pub severity: f32
+    /// What was measured, and what to change.
+    pub what: str
+}
+
+/// A motion's critique.
+@derive(Eq, Show, std.Json)
+pub struct Critique {
+    pub seconds: f32
+    pub frames: u64
+    pub measures: Measures
+    /// Worst first.
+    pub findings: Vec<Finding>
+    /// 100 nothing found .. 0.
+    pub score: f32
+}
+
+/// A hand faster than this (m/s) is striking or throwing.
+pub const BLOW_SPEED: f32 = 3.0
+/// A joint turning slower than this (rad/s) at its fastest is not counted as moving.
+priv const MOVING: f32 = 0.6
+/// Captured motion's unison stays under this, and it corners less often than this, per second.
+priv const UNISON_OK: f32 = 0.6
+priv const CORNERS_OK: f32 = 1.0
+/// A blow's hand may turn this long before its hips (it leads by a negative lag), milliseconds.
+priv const SEQUENCE_OK: f32 = -30.0
+/// A body may be perfectly still this long, seconds.
+priv const FROZEN_OK: f32 = 0.25
+/// Two planted feet move against each other slower than this at their worst (cm per second), and go no
+/// deeper than this (cm).
+priv const SLIDE_OK: f32 = 30.0
+priv const SINK_OK: f32 = 6.0
+/// A hold is this long or longer, seconds; held still a body may carry its weight this far outside its
+/// support (the reference body is not the character's own), centimetres.
+priv const HOLD: f32 = 0.25
+priv const BALANCE_OK: f32 = 8.0
+/// A hop's centre of mass keeps within this of its parabola (cm), and its spin within this (rad/s).
+priv const FLIGHT_OK: f32 = 5.0
+priv const SPIN_OK: f32 = 1.5
+/// A joint past its range by less than this is within the body's own variety, degrees.
+priv const LIMIT_OK: f32 = 10.0
+
+/// Bones whose turning is read: the body's, not its fingers' or toes'.
+priv const READ: [u64; 17] = [
+    HIPS, SPINE, CHEST, NECK, HEAD, UPPER_ARM_L, FOREARM_L, HAND_L, UPPER_ARM_R, FOREARM_R, HAND_R, THIGH_L, SHIN_L, FOOT_L,
+    THIGH_R, SHIN_R, FOOT_R,
+]
+
+/// A joint that bends one way: the bone, its name, the axis it bends about in its parent and its own
+/// long axis (canonical rest), and how far it may bend, degrees. The left side's; the right's are
+/// mirrored.
+priv struct OneWay { bone: u64, name: str, hinge: ig.math.Vec3, long: ig.math.Vec3, most: f32 }
+
+priv const ONE_WAY: [OneWay; 2] = [
+    OneWay {
+        bone: FOREARM_L, name: "elbow", most: 155.0,
+        hinge: ig.math.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        long: ig.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+    },
+    OneWay {
+        bone: SHIN_L, name: "knee", most: 160.0,
+        hinge: ig.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        long: ig.math.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+    },
+]
+
+/// How far a ball joint may swing from rest (its roll about its own length apart), degrees.
+priv struct Ball { bone: u64, name: str, long: ig.math.Vec3, most: f32, may_roll: bool }
+
+priv const BALLS: [Ball; 6] = [
+    Ball { bone: SPINE, name: "spine", long: ig.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, most: 40.0, may_roll: false },
+    Ball { bone: CHEST, name: "chest", long: ig.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, most: 40.0, may_roll: false },
+    Ball { bone: NECK, name: "neck", long: ig.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, most: 45.0, may_roll: false },
+    Ball { bone: HEAD, name: "head", long: ig.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, most: 50.0, may_roll: false },
+    Ball { bone: HAND_L, name: "wrist (l)", long: ig.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, most: 90.0, may_roll: true },
+    Ball { bone: HAND_R, name: "wrist (r)", long: ig.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, most: 90.0, may_roll: true },
+]
+/// How far the spine's joints and the neck's may roll about their own length, degrees.
+priv const MOST_ROLL: f32 = 50.0
+/// A hinge may bend the wrong way by this much before it reads as broken, degrees: an elbow or a knee
+/// stretched past straight, as many are. No captured clip bends one backwards at all.
+priv const HINGE_SLACK: f32 = 10.0
+/// And off its axis by this much, degrees, and by 0.3 more for every degree it is bent (a limb's roll is
+/// shared loosely between its two bones in captures: the worst of them is 33 by this measure, the orb
+/// cast's elbow). Authored key poses are rolled onto their hinges by the compiler ([[Body.hinges]]), so
+/// one flagged here is a pose no arm or leg can take.
+priv const SIDEWAYS: f32 = 30.0
+
+/// `x` with `places` decimals.
+priv fn shown(x: f32, places: u8) -> str { ig.math.Figure.Decimals(places).text(x.to_f64()) }
+
+/// How far `x` is from `ok` towards `bad`, 0..1.
+priv fn towards(x: f32, ok: f32, bad: f32) -> f32 { ((x - ok) / (bad - ok)).clamp(0.0, 1.0) }
+
+/// A motion being criticised: read once (every frame posed, every joint's turning between frames), and
+/// what was found so far.
+priv struct Critic {
+    posed: Vec<Posed>
+    dt: f32
+    /// Steps from one frame to the next.
+    steps: u64
+    /// Per step and bone, how it turns in its parent, and in model space (rad/s, as a rotation vector).
+    local: Vec<[ig.math.Vec3; 25]>
+    global: Vec<[ig.math.Vec3; 25]>
+    measures: Measures = Measures {}
+    findings: Vec<Finding> = []
+}
+
+/// Measure `track` on `body` and say what is wrong with it.
+pub fn critique(track: Track, body: Body) -> Critique {
+    let c = Critic.read(track, body)
+    if c.steps >= 2 {
+        c.together(track)
+        c.blow(track, body)
+        c.still(track)
+        c.feet(track, body)
+        c.stance(track, body)
+        c.airtime(track, body)
+        c.limits(track)
+    }
+    c.findings.sort_by { a, b => b.severity.cmp(a.severity) }
+    let cost: f32 = 0.0
+    for f in c.findings { cost += 6.0 + 24.0 * f.severity }
+    Critique {
+        seconds: track.duration(), frames: track.frames.len(), measures: c.measures.clone(),
+        findings: std.mem.take(mut c.findings), score: (100.0 - cost).max(0.0),
+    }
+}
+
+priv fn Critic.read(track: Track, body: Body) -> Critic {
+    let posed = [body.pose(s) for s in track.frames]
+    let per = 1.0 / track.dt()
+    let still = [ig.math.Vec3.ZERO; 25]
+    let steps = track.intervals()
+    let c = Critic { posed: move posed, dt: track.dt(), steps, local: Vec.filled(steps, still), global: Vec.filled(steps, still) }
+    for f in 0..steps {
+        let next = c.next(f)
+        for b in 0..BONE_COUNT {
+            c.local[f][b] = turning(track.frames[f].rotations[b], track.frames[next].rotations[b], per)
+            c.global[f][b] = turning(c.posed[f].globals[b], c.posed[next].globals[b], per)
+        }
+    }
+    c
+}
+
+@inline
+priv fn turning(from: ig.model.Quat, to: ig.model.Quat, per: f32) -> ig.math.Vec3 { from.conjugate().mul(to).to_scaled_axis().scale(per) }
+
+priv fn Critic.find(mut c: Critic, kind: Fault, at: f32, severity: f32, move what: str) {
+    c.findings.push(Finding { kind, at, severity: severity.clamp(0.0, 1.0), what: move what })
+}
+
+@inline priv fn Critic.next(c: Critic, f: u64) -> u64 { (f + 1) % c.posed.len() }
+
+/// Seconds at frame `f`, and at the middle of step `f`.
+@inline priv fn Critic.time(c: Critic, f: u64) -> f32 { f.to_f32() * c.dt }
+@inline priv fn Critic.mid(c: Critic, f: u64) -> f32 { (f.to_f32() + 0.5) * c.dt }
+
+/// A joint's speed over step `f`, metres per second.
+priv fn Critic.joint_speed(c: Critic, body: Body, joint: u64, f: u64) -> f32 {
+    c.posed[c.next(f)].joints[joint].sub(c.posed[f].joints[joint]).length() / c.dt * body.leg
+}
+
+/// Unison, whole-body stops and corners.
+priv fn Critic.together(mut c: Critic, track: Track) {
+    // The bones that move, and each one's speed profile, its fastest 1.
+    let moving: Vec<u64> = []
+    let profiles: Vec<Vec<f32>> = []
+    for b in READ {
+        let peak: f32 = 0.0
+        for w in c.local { peak = peak.max(w[b].length()) }
+        if peak <= MOVING { continue }
+        moving.push(b)
+        profiles.push([w[b].length() / peak for w in c.local])
+    }
+    if moving.len() < 4 { return }
+    let seconds = c.steps.to_f32() * c.dt
+    if mean_correlation(profiles) is .Some(unison) {
+        c.measures.unison = .Some(unison)
+        if unison > UNISON_OK {
+            let what = std.text.join([
+                "the joints move in unison (${shown(unison, 2)}; captured people: ${shown(UNISON_OK, 2)} or less): every joint speeds up ",
+                "and slows down on one curve, the mark of whole poses interpolated. Let the hips and chest lead and ",
+                "the arms follow (raise `motion.overlap`), or offset limbs between keys",
+            ], "")
+            c.find(.Unison, 0.0, towards(unison, UNISON_OK, 0.95), what)
+        }
+    }
+    let stops = c.stops(profiles)
+    c.measures.stops = stops.len().to_f32() / seconds
+    for at in stops {
+        let what = std.text.join([
+            "the whole body halts at ${shown(at, 2)} s between two movements: every joint turns back in the same frame. ",
+            "Let some of it carry on through that pose (the hips already returning, a hand still arriving: put ",
+            "their extremes on the keys either side), or hold the pose on purpose",
+        ], "")
+        c.find(.Stop, at, 0.5, what)
+    }
+    let corners = c.corners(moving, track)
+    c.measures.corners = corners.len().to_f32() / seconds
+    if c.measures.corners > CORNERS_OK {
+        let listed = [shown(corners[i], 2) for i in 0..std.num.min(corners.len(), 6)]
+        let what = std.text.join([
+            "the joints change speed in a single frame ${corners.len()} times (${shown(c.measures.corners, 1)} a second; captured people: under ",
+            "${shown(CORNERS_OK, 1)}), at ${std.text.join(listed, ", ")} s: the velocity breaks where one key's easing meets the next",
+        ], "")
+        c.find(.Corner, corners[0], towards(c.measures.corners, CORNERS_OK, 6.0), what)
+    }
+}
+
+/// How alike the profiles are: the mean correlation between them, if any two vary.
+priv fn mean_correlation(profiles: Vec<Vec<f32>>) -> Option<f32> {
+    let means = [mean_of(p) for p in profiles]
+    let sum: f32 = 0.0
+    let pairs = 0u64
+    for i in 0..profiles.len() {
+        for j in i + 1..profiles.len() {
+            let ab: f32 = 0.0
+            let aa: f32 = 0.0
+            let bb: f32 = 0.0
+            for f in 0..profiles[i].len() {
+                let x = profiles[i][f] - means[i]
+                let y = profiles[j][f] - means[j]
+                ab += x * y
+                aa += x * x
+                bb += y * y
+            }
+            if aa > 1e-9 && bb > 1e-9 {
+                sum += ab / (aa * bb).sqrt()
+                pairs += 1
+            }
+        }
+    }
+    if pairs > 0 { .Some(sum / pairs.to_f32()) } else { .None }
+}
+
+priv fn mean_of(p: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for x in p { sum += x }
+    sum / p.len().to_f32()
+}
+
+/// When the whole body halts between two movements: its activity, the mean of the profiles, lowest and
+/// nearly nothing with plenty either side.
+priv fn Critic.stops(c: Critic, profiles: Vec<Vec<f32>>) -> Vec<f32> {
+    let activity = Vec.from_fn(c.steps, { f =>
+        let sum: f32 = 0.0
+        for p in profiles { sum += p[f] }
+        sum / profiles.len().to_f32()
+    })
+    let span = std.num.max((0.3 / c.dt).to_u64(), 2)
+    let out: Vec<f32> = []
+    for f in 1..c.steps - 1 {
+        let here = activity[f]
+        if here > activity[f - 1] || here >= activity[f + 1] || here >= 0.12 { continue }
+        let before: f32 = 0.0
+        for k in f - std.num.min(f, span)..f { before = before.max(activity[k]) }
+        let after: f32 = 0.0
+        for k in f + 1..std.num.min(f + 1 + span, c.steps) { after = after.max(activity[k]) }
+        if before > 0.35 && after > 0.35 { out.push(c.mid(f)) }
+    }
+    out
+}
+
+/// How much bone `b`'s turning changes at frame `f`.
+@inline priv fn Critic.jump(c: Critic, b: u64, f: u64) -> f32 { c.local[f][b].sub(c.local[f - 1][b]).length() }
+
+/// When a third or more of the `moving` bones corner: a bone's turning jumps in one frame, its
+/// neighbours' changes small beside it.
+priv fn Critic.corners(c: Critic, moving: Vec<u64>, track: Track) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for f in 2..std.num.max(c.steps - 1, 2) {
+        let cornering = 0u64
+        for b in moving {
+            let here = c.jump(b, f)
+            if here > 2.0 && here > 3.0 * 0.5 * (c.jump(b, f - 1) + c.jump(b, f + 1)) { cornering += 1 }
+        }
+        // A blow landing is a break that is meant.
+        let is_landing = match track.moment("key") { .Some(key) => (c.time(f) - key).abs() < 1.5 * c.dt, .None => false }
+        if cornering * 3 >= moving.len() && !is_landing { out.push(c.time(f)) }
+    }
+    out
+}
+
+/// When event `name` is, if the motion has it.
+priv fn Track.moment(t: Track, name: str) -> Option<f32> {
+    match t.events.find(name) { .Some(i) => .Some(t.events.items[i]), .None => .None }
+}
+
+/// The step a hand moves fastest in, and how fast.
+priv fn Critic.fastest(c: Critic, body: Body, hand: u64) -> (f32, u64) {
+    let best: f32 = 0.0
+    let at = 0u64
+    for f in 0..c.steps {
+        let speed = c.joint_speed(body, hand, f)
+        if speed > best {
+            best = speed
+            at = f
+        }
+    }
+    (best, at)
+}
+
+/// When bone `b` does its turning in the steps `from..to`, on average, if it turns at all.
+priv fn Critic.when(c: Critic, b: u64, from: u64, to: u64) -> Option<f32> {
+    let sum: f32 = 0.0
+    let total: f32 = 0.0
+    for f in from..to {
+        let speed = c.global[f][b].length()
+        sum += speed * speed * c.mid(f)
+        total += speed * speed
+    }
+    if total > 1e-6 { .Some(sum / total) } else { .None }
+}
+
+/// A blow: the order the body turns in, and how fast the hand is as it lands.
+priv fn Critic.blow(mut c: Critic, track: Track, body: Body) {
+    let left = c.fastest(body, HAND_L)
+    let right = c.fastest(body, HAND_R)
+    let is_left = left.0 > right.0
+    let (speed, peak) = if is_left { left } else { right }
+    c.measures.hand_speed = speed
+    c.measures.hand_speed_at = c.mid(peak)
+    if speed < BLOW_SPEED { return }
+    let arm: [u64; 3] = if is_left { [UPPER_ARM_L, FOREARM_L, HAND_L] } else { [UPPER_ARM_R, FOREARM_R, HAND_R] }
+    let key = track.moment("key")
+    // Each link's turning in model space within a quarter of a second of the hand's fastest moment.
+    let span = (0.25 / c.dt).to_u64()
+    let from = peak - std.num.min(peak, span)
+    let to = std.num.min(peak + span + 1, c.steps)
+    let links = [HIPS, CHEST, arm[0], arm[1], arm[2]]
+    let times: Vec<Option<f32>> = [c.when(b, from, to) for b in links]
+    if times[0] is .Some(hips) && times[4] is .Some(end) {
+        let lag = (end - hips) * 1000.0
+        c.measures.sequence_ms = .Some(lag)
+        if lag < SEQUENCE_OK && key is .Some(_) {
+            let said = [match t { .Some(t) => shown(t * 1000.0, 0), .None => "-" } for t in times]
+            let what = std.text.join([
+                "the blow at ${shown(c.mid(peak), 2)} s starts from the hand: it turns ${shown(-lag, 0)} ms before the hips (hips, chest, upper ",
+                "arm, forearm, hand at ${std.text.join(said, " ")} ms; force comes from the ground up, each link after the last). Turn the ",
+                "hips first and let the arm come late",
+            ], "")
+            c.find(.Order, c.mid(peak), towards(-lag, -SEQUENCE_OK, 120.0), what)
+        }
+    }
+    if key is .Some(key) {
+        // The frame it lands in or the one before: a blow stopped by its target is slow after.
+        let f = std.num.min((key / c.dt - 0.5).round().max(0.0).to_u64(), c.steps - 1)
+        let at_contact = c.joint_speed(body, arm[2], f).max(c.joint_speed(body, arm[2], f - std.num.min(f, 1)))
+        c.measures.contact_speed = .Some(at_contact / speed)
+    }
+}
+
+/// The body perfectly still.
+priv fn Critic.still(mut c: Critic, track: Track) {
+    let longest = 0u64
+    let ending = 0u64
+    let run = 0u64
+    for f in 0..c.steps {
+        let fastest: f32 = 0.0
+        for b in READ { fastest = fastest.max(c.local[f][b].length()) }
+        let travel = track.frames[c.next(f)].root.sub(track.frames[f].root).length() / c.dt
+        run = if fastest < 0.01 && travel < 0.002 { run + 1 } else { 0 }
+        if run > longest {
+            longest = run
+            ending = f
+        }
+    }
+    let frozen = longest.to_f32() * c.dt
+    c.measures.frozen_s = frozen
+    if frozen > FROZEN_OK {
+        let from = c.time(ending + 1 - longest)
+        let what = std.text.join([
+            "the body is perfectly still for ${shown(frozen, 2)} s from ${shown(from, 2)} s: a held pose still breathes, sways and ",
+            "settles. Drift the pose a little across the hold (two keys a few degrees apart)",
+        ], "")
+        c.find(.Frozen, from, towards(frozen, FROZEN_OK, 1.0), what)
+    }
+}
+
+/// Planted feet: moving against each other, and sinking into the ground.
+priv fn Critic.feet(mut c: Critic, track: Track, body: Body) {
+    let cm = body.leg * 100.0
+    let slid: f32 = 0.0
+    let planted = 0u64
+    let worst: f32 = 0.0
+    let worst_at: f32 = 0.0
+    let sink: f32 = 0.0
+    let sink_at: f32 = 0.0
+    for f in 0..c.steps {
+        let next = c.next(f)
+        let here = track.frames[f].contact
+        let there = track.frames[next].contact
+        // Authored motion plays in place while the rules carry the body, so one planted foot may
+        // travel; two cannot travel apart.
+        if here[0] >= 0.5 && here[1] >= 0.5 && there[0] >= 0.5 && there[1] >= 0.5 {
+            let speed = c.apart(next).sub(c.apart(f)).horizontal().length() / c.dt * cm
+            slid += speed
+            planted += 1
+            if speed > worst {
+                worst = speed
+                worst_at = c.mid(f)
+            }
+        }
+        for foot in 0u64..2 {
+            let under = (body.ankle - c.posed[f].joints[FEET[foot]].y) * cm
+            if here[foot] >= 0.5 && under > sink {
+                sink = under
+                sink_at = c.time(f)
+            }
+        }
+    }
+    if planted > 0 {
+        c.measures.slide_cm_s = slid / planted.to_f32()
+        c.measures.slide_worst_cm_s = worst
+    }
+    c.measures.sink_cm = sink
+    if worst > SLIDE_OK {
+        let what = std.text.join([
+            "with both feet planted they move against each other at up to ${shown(worst, 0)} cm/s (at ${shown(worst_at, 2)} s; ",
+            "${shown(c.measures.slide_cm_s, 0)} cm/s over all such contact): a foot marked in contact stays where it is set down. Keep its place ",
+            "from key to key (`plant`), or unmark the foot that moves",
+        ], "")
+        c.find(.Slide, worst_at, towards(worst, SLIDE_OK, 150.0), what)
+    }
+    if sink > SINK_OK {
+        let what = std.text.join([
+            "a planted foot is ${shown(sink, 0)} cm under the ground at ${shown(sink_at, 2)} s: raise the hips (`root` y) or bend ",
+            "the knee more",
+        ], "")
+        c.find(.Sink, sink_at, towards(sink, SINK_OK, 20.0), what)
+    }
+}
+
+/// From the right ankle to the left at frame `f`.
+priv fn Critic.apart(c: Critic, f: u64) -> ig.math.Vec3 { c.posed[f].joints[FOOT_L].sub(c.posed[f].joints[FOOT_R]) }
+
+/// Whether the body's weight hardly moves over step `f`.
+priv fn Critic.is_held(c: Critic, body: Body, f: u64) -> bool {
+    c.posed[c.next(f)].com.sub(c.posed[f].com).length() / c.dt * body.leg < 0.15
+}
+
+/// Held nearly still, the weight is over what the body stands on.
+priv fn Critic.stance(mut c: Critic, track: Track, body: Body) {
+    let cm = body.leg * 100.0
+    let worst: f32 = 0.0
+    let at: f32 = 0.0
+    let least = std.num.max((HOLD / c.dt).round().to_u64(), 2)
+    let f = 0u64
+    while f < c.steps {
+        let from = f
+        while f < c.steps && c.is_held(body, f) { f += 1 }
+        if f - from >= least {
+            // The best the hold does: a body can catch itself for a moment, not for the whole of it.
+            let gap: Option<f32> = .None
+            for k in from..f {
+                let on = track.frames[k].contact
+                let .Some(g) = body.support_gap(c.posed[k], [on[0] >= 0.5, on[1] >= 0.5]) else { continue }
+                gap = .Some(match gap { .Some(least) => least.min(g), .None => g })
+            }
+            if gap is .Some(g) && g * cm > worst {
+                worst = g * cm
+                at = c.time(from)
+            }
+        }
+        if f == from { f += 1 }
+    }
+    c.measures.off_balance_cm = worst
+    if worst > BALANCE_OK {
+        let what = std.text.join([
+            "from ${shown(at, 2)} s the body holds nearly still with its weight ${shown(worst, 0)} cm outside what it stands on: it ",
+            "would fall. Bring the hips back over the feet (`weight`), widen the stance, or put a hand or knee down",
+        ], "")
+        c.find(.Balance, at, towards(worst, BALANCE_OK, 30.0), what)
+    }
+}
+
+/// In the air: a parabola, and no change of angular momentum.
+priv fn Critic.airtime(mut c: Critic, track: Track, body: Body) {
+    let air = body.airborne(track, c.posed)
+    // A hop leaves the ground and comes back to it within the motion, by itself (a jump the rules fly
+    // is drawn on their arc).
+    let may_hop = !track.looping && track.moment("takeoff") is .None
+    let n = c.posed.len()
+    let f = 0u64
+    while f < n {
+        let from = f
+        while f < n && air[f] { f += 1 }
+        if f == from {
+            f += 1
+            continue
+        }
+        let to = f - 1
+        if may_hop && from > 0 && to + 1 < n && to > from { c.parabola(body, from, to) }
+        if to > from + 1 { c.spins(body, from, to) }
+    }
+}
+
+/// The centre of mass through a hop's frames `from..=to` keeps to the arc gravity allows.
+priv fn Critic.parabola(mut c: Critic, body: Body, from: u64, to: u64) {
+    let t0 = from.to_f32() - 1.0
+    let t1 = to.to_f32() + 1.0
+    let g = body.gravity() * c.dt * c.dt
+    for k in from..to + 1 {
+        let at = k.to_f32()
+        let path = c.posed[from - 1].com.lerp(c.posed[to + 1].com, (at - t0) / (t1 - t0))
+            .add(ig.math.Vec3.UP.scale(0.5 * g * (at - t0) * (t1 - at)))
+        let off = c.posed[k].com.sub(path).length() * (body.leg * 100.0)
+        if off <= c.measures.flight_cm { continue }
+        c.measures.flight_cm = off
+        if off <= FLIGHT_OK { continue }
+        let what = std.text.join([
+            "in the air from ${shown(c.time(from), 2)} to ${shown(c.time(to + 1), 2)} s the centre of mass is ",
+            "${shown(off, 0)} cm off the parabola ",
+            "gravity allows (at ${shown(c.time(k), 2)} s): nothing can push a body in flight. Carry the hips so the ",
+            "whole body, limbs tucked or thrown, keeps to one arc (`motion.flight`)",
+        ], "")
+        c.findings.retain { f => f.kind != .Flight }
+        c.find(.Flight, c.time(k), towards(off, FLIGHT_OK, 25.0), what)
+    }
+}
+
+/// Its angular momentum through the stretch `from..=to` in the air, against its mean.
+priv fn Critic.spins(mut c: Critic, body: Body, from: u64, to: u64) {
+    let momenta = [body.angular_momentum(c.posed[k], c.posed[k + 1], c.dt) for k in from..to]
+    let sum = ig.math.Vec3.ZERO
+    for l in momenta { sum = sum.add(l) }
+    let mean = sum.scale(1.0 / momenta.len().to_f32())
+    for k in 0..momenta.len() {
+        let drift = body.inertia(c.posed[from + k]).solve(momenta[k].sub(mean)).length()
+        if drift <= c.measures.spin_drift { continue }
+        c.measures.spin_drift = drift
+        if drift <= SPIN_OK { continue }
+        let at = c.mid(from + k)
+        let what = std.text.join([
+            "in the air the body's spin changes by ${shown(drift, 1)} rad/s (at ${shown(at, 2)} s) with nothing to ",
+            "push against: tucking must speed a turn and opening slow it, and a limb thrown one way ",
+            "turns the rest the other (`motion.flight`)",
+        ], "")
+        c.findings.retain { f => f.kind != .Spin }
+        c.find(.Spin, at, towards(drift, SPIN_OK, 6.0), what)
+    }
+}
+
+/// The joint furthest past its range so far: by how much, when, and what it does.
+priv struct Past { over: f32 = 0.0, at: f32 = 0.0, what: str = "" }
+
+@inline
+priv fn Past.note(mut p: Past, over: f32, at: f32, what: () -> str) {
+    if over > p.over { p = Past { over, at, what: what() } }
+}
+
+/// A rotation as its swing (a rotation vector across `long`) and its roll about `long` (degrees).
+priv fn swing_and_roll(q: ig.model.Quat, long: ig.math.Vec3) -> (ig.math.Vec3, f32) {
+    let roll = q.twist_cardinal(long)
+    (q.mul(roll.conjugate()).to_scaled_axis(), degrees(roll.to_scaled_axis().dot(long)))
+}
+
+/// Joints past what a joint can do.
+priv fn Critic.limits(mut c: Critic, track: Track) {
+    let worst = Past {}
+    for f in 0..track.frames.len() {
+        let at = c.time(f)
+        let s = track.frames[f]
+        for h in ONE_WAY {
+            past_hinge(mut worst, at, h, s.rotations[h.bone], "l")
+            let mirrored = h.clone()
+            mirrored.hinge = v3(h.hinge.x, -h.hinge.y, -h.hinge.z)
+            mirrored.long = h.long.mirror_x()
+            past_hinge(mut worst, at, mirrored, s.rotations[MIRROR[h.bone]], "r")
+        }
+        for b in BALLS {
+            let (swing, roll) = swing_and_roll(s.rotations[b.bone], b.long)
+            let swung = degrees(swing.length())
+            worst.note(swung - b.most, at, { => "the ${b.name} bends ${shown(swung, 0)} degrees, past ${shown(b.most, 0)}" })
+            if b.may_roll { continue }
+            let turned = shown(roll.abs(), 0)
+            worst.note(roll.abs() - MOST_ROLL, at, { => "the ${b.name} twists $turned degrees, past ${shown(MOST_ROLL, 0)}" })
+        }
+    }
+    c.measures.limit_deg = worst.over
+    if worst.over > LIMIT_OK {
+        let what = "at ${shown(worst.at, 2)} s ${worst.what}: no joint goes there. Share the turn with the joints next to it"
+        c.find(.Limit, worst.at, towards(worst.over, LIMIT_OK, 60.0), what)
+    }
+}
+
+/// A hinge bent by `q`: backwards, folded past its most, or off its axis.
+priv fn past_hinge(mut worst: Past, at: f32, h: OneWay, q: ig.model.Quat, side: str) {
+    let (swing, _) = swing_and_roll(q, h.long)
+    let bend = degrees(swing.dot(h.hinge))
+    let off = degrees(swing.sub(h.hinge.scale(swing.dot(h.hinge))).length())
+    worst.note(-bend - HINGE_SLACK, at, { => "the ${h.name} ($side) bends ${shown(-bend, 0)} degrees backwards" })
+    worst.note(bend - h.most, at, { => "the ${h.name} ($side) folds ${shown(bend, 0)} degrees, past ${shown(h.most, 0)}" })
+    worst.note(off - SIDEWAYS - 0.3 * bend.abs(), at, { => "the ${h.name} ($side) bends ${shown(off, 0)} degrees sideways, off its hinge" })
+}

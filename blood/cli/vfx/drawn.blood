@@ -1,0 +1,214 @@
+/// What of an effect is drawn at each quality and what that costs, worked out without a renderer ([[drawn_at_each]]):
+/// the effect is played on the stage `preview` would look at it on (the same framing and camera, so its screens' worth
+/// of fill agree with a preview's cost report) at ages over its span, whole and one layer at a time. `explain` says it
+/// layer by layer; `catalog` keeps each effect's peak.
+namespace ig.cli
+
+/// The ages an effect is played at to find its dearest moment, evenly over its span.
+priv const DRAWN_SAMPLES: u32 = 48
+
+/// One of the game's presets, as an effect is played at it: the effects' quality it names, and what its renderer draws
+/// and does itself (the tools' renderer is WebGPU's, which draws decals at every preset; on WebGL2 what stands in for
+/// them is drawn instead).
+struct DrawnPreset {
+    name: str
+    quality: ig.vfx.Quality
+    volumes: bool
+    fog: bool
+    simulated: bool
+    decals: bool = true
+}
+
+/// What a command that draws nothing plays an effect for, by a preset's settings.
+fn DrawnPreset.of(name: str, settings: ig.render.Settings, quality: ig.vfx.Quality) -> DrawnPreset {
+    DrawnPreset {
+        name: name.clone(), quality
+        volumes: settings.vfx_volumes != .Off && !settings.flat
+        fog: settings.volumetrics != .Off && !settings.flat
+        simulated: !settings.flat && quality >= .High
+    }
+}
+
+fn DrawnPreset.renderer(p: DrawnPreset) -> ig.vfx.Renderer {
+    ig.vfx.Renderer {
+        volumes: p.volumes, fog: p.fog, decals: p.decals
+        simulation: if p.simulated { ig.vfx.Simulation.Here } else { .Closed }
+    }
+}
+
+/// One layer at one quality.
+struct LayerDrawn {
+    /// Why it is not drawn there (none: it is).
+    skipped: Option<str>
+    /// The share drawn of what it spawns (an emitter thinned by its roles; anything else whole).
+    kept: f32
+    /// The most it hands over at once, played alone.
+    peak: ig.vfx.Cost = ig.vfx.Cost {}
+}
+
+/// An effect at one preset.
+struct EffectDrawn {
+    preset: DrawnPreset
+    /// The most of each count and fill at once, and the age its soft sprites are most at.
+    peak: ig.vfx.Cost = ig.vfx.Cost {}
+    peak_age: f32 = 0.0
+    /// Each of its layers, in the effect's order.
+    layers: Vec<LayerDrawn>
+}
+
+/// Why `layer` is not drawn at `preset` (none: it is), and the share of what it spawns that is.
+fn drawn_gate(layer: ig.vfx.Layer, preset: DrawnPreset) -> (Option<str>, f32) {
+    let quality = preset.quality
+    // Decals are played only where the renderer draws them and the quality has them (from `medium` up); their
+    // stand-ins elsewhere.
+    let decals = preset.decals && quality.draws_decals()
+    let why: Option<str> = .None
+    if layer.at_least is .Some(least) && quality < least { why = .Some("`at_least` ${least.name()}") }
+    else if layer.below is .Some(below) && quality >= below { why = .Some("`below` ${below.name()}") }
+    else if layer.what is .Volume(_) && !preset.volumes { why = .Some("volumes are not drawn here: its stand-in is") }
+    else if layer.what is .Fog(_) && !preset.fog {
+        why = .Some("fog is not drawn here (no volumetric light): its stand-in is")
+    }
+    else if layer.without == .Some(.Volumes) && preset.volumes { why = .Some("a stand-in: the volume is drawn here") }
+    else if layer.without == .Some(.Fog) && preset.fog { why = .Some("a stand-in: the fog is drawn here") }
+    else if layer.without == .Some(.Simulation) && preset.simulated {
+        why = .Some("a stand-in: the simulation plays here")
+    }
+    else if layer.what is .Decal(_) && !decals { why = .Some("decals are not drawn here: its stand-in is") }
+    else if layer.without == .Some(.Decals) && decals { why = .Some("a stand-in: the decal is drawn here") }
+    else if layer.what is .Sprites(e) && e.sim is .Some(_) && !preset.simulated && e.burst == 0 && e.rate <= 0.0
+        && e.per_metre <= 0.0 {
+        why = .Some("only a simulation's events spawn it, and nothing simulates here: its stand-in is")
+    }
+    if why is .Some(_) { return (why, 0.0) }
+    let thinned = layer.what is .Sprites(_) | .Debris(_)
+    let kept = if thinned { layer.role.shares(quality, 1.0).drawn } else { quality.keeps(layer.role.highest()) }
+    if kept <= 0.0 {
+        let dropped = std.text.join([r.name().clone() for r in ig.vfx.ROLES if layer.role.share(r) > 0.0], ", ")
+        return (.Some("its role ($dropped) is left out at ${quality.name()}"), 0.0)
+    }
+    // Drawn whole or not at all, but for an emitter and debris.
+    (.None, if thinned { kept } else { 1.0 })
+}
+
+/// The first effect of `plan` at each of its qualities.
+fn drawn_at_each(library: ig.vfx.Library, plan: VfxPlan) -> Vec<EffectDrawn> {
+    let subject = plan.subjects[0]
+    let .Some(effect) = library.get(subject.effect) else { return [] }
+    let aspect = plan.size.0.to_f32() / plan.size.1.to_f32()
+    let all: Vec<EffectDrawn> = []
+    let out = ig.vfx.Output {}
+    for q in plan.qualities {
+        let preset = DrawnPreset.of(q.name, q.settings, q.quality)
+        out.renderer = preset.renderer()
+        let layers: Vec<LayerDrawn> = []
+        for layer in effect.layers {
+            let (skipped, kept) = drawn_gate(layer, preset)
+            layers.push(LayerDrawn { skipped, kept })
+        }
+        let peak = ig.vfx.Cost {}
+        let (peak_age, most_soft) = (0.0f32, 0u32)
+        for k in 0..DRAWN_SAMPLES + 1 {
+            let age = plan.span * k.to_f32() / DRAWN_SAMPLES.to_f32()
+            let instance = plan.stage.instance(subject, age)
+            let place = plan.stage.place(subject, age)
+            let camera = plan.stage.camera(subject, age)
+            let cost = played_alone(library, instance, place, q.quality, camera, aspect, .None, mut out)
+            if cost.soft() > most_soft {
+                most_soft = cost.soft()
+                peak_age = age
+            }
+            peak = peak.most(cost)
+            for i in 0..layers.len() {
+                if layers[i].skipped is .Some(_) { continue }
+                let alone = played_alone(library, instance, place, q.quality, camera, aspect, .Some(i), mut out)
+                layers[i].peak = layers[i].peak.most(alone)
+            }
+        }
+        all.push(EffectDrawn { preset, peak, peak_age, layers })
+    }
+    all
+}
+
+/// What the instance costs played whole, or only its layer `only`.
+priv fn played_alone(
+    library: ig.vfx.Library, instance: ig.vfx.Instance, place: StagePlace, quality: ig.vfx.Quality
+    camera: ig.render.Camera, aspect: f32, only: Option<u64>, mut out: ig.vfx.Output,
+) -> ig.vfx.Cost {
+    out.clear()
+    out.only = only
+    ig.vfx.play(library, instance, place, quality, mut out)
+    ig.vfx.measure(out, camera, aspect)
+}
+
+/// A cost as a report says it: every count, and the screens' worth to a thousandth.
+fn cost_told(cost: ig.vfx.Cost) -> ig.vfx.Json {
+    let .Object(out) = cost.json() else { return .Null }
+    for screens in ["fill", "surfaces", "surfaces_lit", "distortion", "march"] {
+        let was = match out.get(screens) { .Some(v) => v.number() ?? 0.0, .None => 0.0 }
+        out.set(screens, told_round(was, 3))
+    }
+    .Object(out)
+}
+
+/// What `cost` takes the reference GPU at `quality`'s own picture ([[ig.vfx.GpuModel]]), as a report says it: the
+/// milliseconds in all, and by what is drawn, to a thousandth.
+fn ms_told(cost: ig.vfx.Cost, quality: ig.vfx.Quality) -> ig.vfx.Json {
+    let ms = cost.ms(quality)
+    told([("total", told_finite(ms.total())), ("parts", told([
+        ("fill", told_finite(ms.fill)), ("surfaces", told_finite(ms.surfaces))
+        ("distortion", told_finite(ms.distortion)), ("volumes", told_finite(ms.volumes))
+        ("lights", told_finite(ms.lights)), ("decals", told_finite(ms.decals)), ("once", told_finite(ms.once))
+    ]))])
+}
+
+/// The counts of `cost` that are not nothing, by name.
+fn cost_counts(cost: ig.vfx.Cost) -> ig.vfx.Fields {
+    let out = ig.vfx.Fields {}
+    let numbers = [
+        ("soft", cost.soft()), ("ribbons", cost.ribbons), ("points", cost.points), ("meshes", cost.meshes)
+        ("lights", cost.lights), ("distortions", cost.distortions), ("volumes", cost.volumes)
+        ("decals", cost.decals)
+    ]
+    for (name, count) in numbers { if count > 0 { out.set(name, told_count(count.to_u64())) } }
+    out
+}
+
+/// What it costs at its dearest against what one effect may: the peak, its milliseconds on the reference GPU at the
+/// quality's own picture ([[ms_told]]), the budget, and what of it is over.
+fn EffectDrawn.cost(d: EffectDrawn) -> ig.vfx.Fields {
+    let budget = ig.vfx.Budget.of(d.preset.quality)
+    let out = ig.vfx.Fields {}
+    out.set("quality", told_text(d.preset.quality.name()))
+    out.set("volumes", .Bool(d.preset.volumes))
+    out.set("fog", .Bool(d.preset.fog))
+    out.set("simulated", .Bool(d.preset.simulated))
+    out.set("decals", .Bool(d.preset.decals))
+    out.set("peak", cost_told(d.peak))
+    out.set("ms", ms_told(d.peak, d.preset.quality))
+    out.set("peak_age", told_finite(d.peak_age))
+    out.set("budget", budget.json())
+    out.set("over", told_texts(d.peak.over(budget)))
+    out
+}
+
+/// Its layers by name: what each hands over at most, or why it is not drawn.
+fn EffectDrawn.told_layers(d: EffectDrawn, effect: ig.vfx.Effect) -> Vec<ig.vfx.Json> {
+    let rows: Vec<ig.vfx.Json> = []
+    for i in 0..d.layers.len() {
+        let layer = d.layers[i]
+        let row = if layer.skipped is .Some(_) { ig.vfx.Fields {} } else { cost_counts(layer.peak) }
+        row.set("layer", told_text(effect.layers[i].name))
+        row.set("drawn", .Bool(layer.skipped is .None))
+        match layer.skipped {
+            .Some(why) => row.set("why", told_text(why)),
+            .None => {
+                row.set("kept", told_round(layer.kept.to_f64(), 2))
+                // Alone: what is paid once a frame (distortion's copy, the volumes' pass) among it.
+                row.set("ms", told_finite(layer.peak.ms(d.preset.quality).total()))
+            }
+        }
+        rows.push(.Object(row))
+    }
+    rows
+}

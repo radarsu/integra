@@ -1,0 +1,1075 @@
+/// The native backend, running: carries a command stream out with wgpu-native.
+///
+/// A stream is walked once, in order, each command becoming the call it stands for. A command that
+/// names a released handle becomes a fault instead, since the driver would end the program over a
+/// null; one inside a pass that did not open is passed over.
+namespace ig.gpu
+
+@derive(Copy, Eq)
+priv enum PassKind { None, Render, Compute, Bundle }
+
+/// One flush: the stream's bytes, and what is open at this point of it.
+priv struct Run {
+    memory: Memory
+    scratch: Scratch
+    /// Where the payload lies, and its size.
+    bytes: u64
+    size: u64
+    /// Where the `text` operands of the open encoder or bundle count from.
+    base: u64
+    encoder: u64
+    pass: u64
+    kind: PassKind
+    bundle: u32
+}
+
+priv fn flush_native(
+    state: u64, words: [u32], bytes: u64, size: u64, wait: bool,
+) -> u32 needs { C, std.Unsafe } {
+    let memory = at_address<Memory>(state).read()
+    let run = Run {
+        memory, scratch: Scratch { base: memory.scratch, at: memory.scratch }, bytes, size, base: 0, encoder: 0
+        pass: 0, kind: .None, bundle: 0
+    }
+    let at: u64 = 0
+    while at < words.len() {
+        let length = (words[at] >> 8).to_u64()
+        run.scratch.at = run.scratch.base
+        let op: Op = std.arena.Ordinal.of((words[at] & 0xFF).to_u64())
+        let w = words[at..at + length]
+        if is_lost(memory.answers) { run.step_lost(op, w) } else { run.step(op, w) }
+        at += length
+    }
+    if run.memory.device != 0 {
+        run.submit_batch()
+        if !is_lost(memory.answers) { run.poll(wait) }
+        if is_lost(memory.answers) { run.fail_mappings() }
+    }
+    at_address<Memory>(state).write(run.memory)
+    at_address<Answers>(memory.answers).read().length.to_u32()
+}
+
+/// Lets the driver answer, and collects what has been mapped.
+priv fn Run.poll(mut run: Run, wait: bool) needs { C, std.Unsafe } {
+    loop {
+        let _ = C.poll(entry(run.memory, .DevicePoll), run.memory.device, if wait { 1 } else { 0 }, 0)
+        let kept: u64 = 0
+        let at = run.memory.mappings
+        while at != 0 {
+            let mapping = at_address<Mapping>(at).read()
+            if mapping.status == 0 {
+                at_address<Mapping>(at).write(Mapping { before: kept, ..mapping })
+                kept = at
+            } else {
+                run.finish_mapping(mapping)
+                C.free(at_address<u8>(at))
+            }
+            at = mapping.before
+        }
+        run.memory.mappings = kept
+        if !wait || kept == 0 || is_lost(run.memory.answers) { return }
+    }
+}
+
+/// Nothing that is awaited of a lost device comes. (What was asked stays where the driver may still write to it.)
+priv fn Run.fail_mappings(mut run: Run) needs { C, std.Unsafe } {
+    let at = run.memory.mappings
+    while at != 0 {
+        let mapping = at_address<Mapping>(at).read()
+        answer_text(run.memory.answers, .Read, mapping.readback, 0, "")
+        at = mapping.before
+    }
+    run.memory.mappings = 0
+}
+
+priv fn Run.finish_mapping(mut run: Run, mapping: Mapping) needs { C, std.Unsafe } {
+    // `WGPUMapAsyncStatus_Success`.
+    if mapping.status == 1 {
+        let from = C.mapped(
+            entry(run.memory, .BufferGetConstMappedRange), mapping.buffer, mapping.offset, mapping.size,
+        )
+        answer(run.memory.answers, .Read, mapping.readback, 1, std.ffi.Ptr.from_raw<u8>(from), mapping.size)
+        C.end(entry(run.memory, .BufferUnmap), mapping.buffer)
+    } else {
+        answer_text(run.memory.answers, .Read, mapping.readback, 0, "")
+    }
+    C.end(entry(run.memory, .BufferRelease), mapping.buffer)
+}
+
+/// Hands over the command buffers finished so far, in one submission.
+priv fn Run.submit_batch(mut run: Run) needs { C, std.Unsafe } {
+    let count = run.memory.batch_count
+    if count == 0 { return }
+    if !is_lost(run.memory.answers) {
+        C.submit(entry(run.memory, .QueueSubmit), run.memory.queue, count, run.memory.batch)
+    }
+    for i in 0..count {
+        C.end(entry(run.memory, .CommandBufferRelease), at_address<u64>(run.memory.batch).read_at(i))
+    }
+    run.memory.batch_count = 0
+}
+
+// Ids -----------------------------------------------------------------------------------------------
+
+/// What `id` stands for, 0 (and a fault that names `op`) if it was let go of or never made.
+priv fn Run.find(run: Run, op: Op, id: u32) -> u64 needs { C, std.Unsafe } {
+    let place = (id & PLACE_MASK).to_u64()
+    if place < run.memory.slot_count {
+        let slot = at_address<NativeSlot>(run.memory.slots).read_at(place)
+        if slot.pointer != 0 && slot.generation == id >> PLACE_BITS { return slot.pointer }
+    }
+    unknown(run.memory, op, id)
+    0
+}
+
+@cold
+priv fn unknown(memory: Memory, op: Op, id: u32) needs { C, std.Unsafe } {
+    fault_text(memory.answers, "${op.name()}: handle ${id & PLACE_MASK}.${id >> PLACE_BITS} was released, or never made")
+}
+
+/// Remembers what was made for `id`. `made` is the creating command, which says how to let go of it.
+priv fn Run.keep(mut run: Run, made: Op, id: u32, pointer: u64, more: u64 = 0) needs { C, std.Unsafe } {
+    let place = (id & PLACE_MASK).to_u64()
+    if place >= run.memory.slot_count {
+        let bytes = std.mem.size_of<NativeSlot>()
+        let count = std.num.max(run.memory.slot_count * 2, place + 1)
+        let slots = allocate(count * bytes)
+        let old = std.ffi.Ptr.from_raw<u8>(run.memory.slots)
+        let _ = C.memcpy(at_address<u8>(slots), old, size_t(run.memory.slot_count * bytes))
+        C.free(at_address<u8>(run.memory.slots))
+        run.memory.slots = slots
+        run.memory.slot_count = count
+    }
+    at_address<NativeSlot>(run.memory.slots).write_at(place, NativeSlot {
+        pointer, more, generation: id >> PLACE_BITS, kind: made.index().to_u32()
+    })
+}
+
+priv fn let_go(memory: Memory, slot: NativeSlot) needs { C, std.Unsafe } {
+    let made: Op = std.arena.Ordinal.of(slot.kind.to_u64())
+    let call: Call = match made {
+        .Buffer => .BufferRelease
+        .Texture => .TextureRelease
+        .View => .TextureViewRelease
+        .Sampler => .SamplerRelease
+        .BindGroupLayout => .BindGroupLayoutRelease
+        .BindGroup => .BindGroupRelease
+        .PipelineLayout => .PipelineLayoutRelease
+        .Shader => .ShaderModuleRelease
+        .RenderPipeline => .RenderPipelineRelease
+        .ComputePipeline => .ComputePipelineRelease
+        .QuerySet => .QuerySetRelease
+        .Bundle => .RenderBundleRelease
+        _ => .SurfaceRelease
+    }
+    C.end(entry(memory, call), slot.pointer)
+    if slot.more != 0 { C.free(at_address<u8>(slot.more)) }
+}
+
+/// Empties the place of `id` and returns what it held, `.None` if nothing.
+priv fn empty(memory: Memory, id: u32) -> Option<NativeSlot> needs { std.Unsafe } {
+    let place = (id & PLACE_MASK).to_u64()
+    if place >= memory.slot_count { return .None }
+    let slot = at_address<NativeSlot>(memory.slots).read_at(place)
+    if slot.pointer == 0 || slot.generation != id >> PLACE_BITS { return .None }
+    at_address<NativeSlot>(memory.slots).write_at(place, NativeSlot { pointer: 0, more: 0, generation: 0, kind: 0 })
+    .Some(slot)
+}
+
+// Operands ------------------------------------------------------------------------------------------
+
+@inline
+priv fn long(w: [u32], i: u64) -> u64 { w[i].to_u64() | w[i + 1].to_u64() << 32 }
+
+/// The address of the bytes a `text` operand names.
+priv fn Run.text_at(run: Run, w: [u32], i: u64) -> u64
+    requires run.base + w[i].to_u64() + w[i + 1].to_u64() <= run.size
+{
+    run.bytes + run.base + w[i].to_u64()
+}
+
+/// A `text` operand as a `WGPUStringView`.
+priv fn Run.put_text(mut run: Run, w: [u32], i: u64) needs { std.Unsafe } {
+    let from = run.text_at(w, i)
+    lay_u64(mut run.scratch, from)
+    lay_u64(mut run.scratch, w[i + 1].to_u64())
+}
+
+/// 0 is the rest of the buffer: `WGPU_WHOLE_SIZE`.
+@inline
+priv fn size_or_rest(size: u64) -> u64 { if size == 0 { 0xFFFF_FFFF_FFFF_FFFF } else { size } }
+
+/// Makes something of the device from the descriptor at `desc` and keeps it.
+priv fn Run.make(mut run: Run, op: Op, call: Call, id: u32, desc: u64) needs { C, std.Unsafe } {
+    run.keep(op, id, C.make(entry(run.memory, call), run.memory.device, desc))
+}
+
+// Commands ------------------------------------------------------------------------------------------
+
+/// What still means something once the device is gone: letting go, and answering what is waited for.
+@cold
+priv fn Run.step_lost(mut run: Run, op: Op, w: [u32]) needs { C, std.Unsafe } {
+    let answers = run.memory.answers
+    match op {
+        .Release | .Destroy => run.release(w[1])
+        .Read => answer_text(answers, .Read, w[1], 0, "")
+        .Surface => answer_text(answers, .Surface, w[1], 0, "")
+        .Acquire => answer_text(answers, .Acquired, w[1], Acquired.Lost.index().to_u32(), "")
+        .PushScope => open_scope(answers)
+        .PopScope => close_scope(answers, w[1])
+        _ => {}
+    }
+}
+
+priv fn Run.release(mut run: Run, id: u32) needs { C, std.Unsafe } {
+    if empty(run.memory, id) is .Some(slot) {
+        if slot.kind == Op.Surface.index().to_u32() { drop_surface(run.memory, slot) } else { let_go(run.memory, slot) }
+    }
+}
+
+priv fn Run.step(mut run: Run, op: Op, w: [u32]) needs { C, std.Unsafe } {
+    match op {
+        .SetPipeline => if run.pass != 0 {
+            let pipeline = run.find(op, w[1])
+            let call: Call = match run.kind {
+                .Compute => .ComputePassEncoderSetPipeline
+                .Bundle => .RenderBundleEncoderSetPipeline
+                _ => .RenderPassEncoderSetPipeline
+            }
+            if pipeline != 0 { C.give(entry(run.memory, call), run.pass, pipeline) }
+        }
+        .SetBindGroup => if run.pass != 0 {
+            let group = run.find(op, w[2])
+            let offsets = lay_start(mut run.scratch)
+            for i in 3..w.len() { lay_u32(mut run.scratch, w[i]) }
+            let call: Call = match run.kind {
+                .Compute => .ComputePassEncoderSetBindGroup
+                .Bundle => .RenderBundleEncoderSetBindGroup
+                _ => .RenderPassEncoderSetBindGroup
+            }
+            if group != 0 { C.set_group(entry(run.memory, call), run.pass, w[1], group, w.len() - 3, offsets) }
+        }
+        .SetVertexBuffer => if run.pass != 0 {
+            let buffer = run.find(op, w[2])
+            let call: Call = if run.kind is .Bundle {
+                .RenderBundleEncoderSetVertexBuffer
+            } else {
+                .RenderPassEncoderSetVertexBuffer
+            }
+            if buffer != 0 {
+                C.set_vertices(entry(run.memory, call), run.pass, w[1], buffer, long(w, 3), size_or_rest(long(w, 5)))
+            }
+        }
+        .SetIndexBuffer => if run.pass != 0 {
+            let buffer = run.find(op, w[2])
+            let call: Call = if run.kind is .Bundle {
+                .RenderBundleEncoderSetIndexBuffer
+            } else {
+                .RenderPassEncoderSetIndexBuffer
+            }
+            if buffer != 0 {
+                C.set_indices(entry(run.memory, call), run.pass, buffer, w[1], long(w, 3), size_or_rest(long(w, 5)))
+            }
+        }
+        .Draw => if run.pass != 0 {
+            let call: Call = if run.kind is .Bundle { .RenderBundleEncoderDraw } else { .RenderPassEncoderDraw }
+            C.draw(entry(run.memory, call), run.pass, w[1], w[2], w[3], w[4])
+        }
+        .DrawIndexed => if run.pass != 0 {
+            let call: Call = if run.kind is .Bundle {
+                .RenderBundleEncoderDrawIndexed
+            } else {
+                .RenderPassEncoderDrawIndexed
+            }
+            C.draw_indexed(entry(run.memory, call), run.pass, w[1], w[2], w[3], w[4].to_i32(), w[5])
+        }
+        .DrawIndexedIndirect => run.draw_indirect(op, w)
+        .ExecuteBundles => if run.pass != 0 {
+            let list = lay_start(mut run.scratch)
+            for i in 1..w.len() {
+                let bundle = run.find(op, w[i])
+                if bundle == 0 { return }
+                lay_u64(mut run.scratch, bundle)
+            }
+            C.bundles(entry(run.memory, .RenderPassEncoderExecuteBundles), run.pass, w.len() - 1, list)
+        }
+        .Viewport => if run.pass != 0 {
+            let call = entry(run.memory, .RenderPassEncoderSetViewport)
+            let x = f32.from_bits(w[1])
+            let y = f32.from_bits(w[2])
+            let width = f32.from_bits(w[3])
+            let height = f32.from_bits(w[4])
+            C.viewport(call, run.pass, x, y, width, height, f32.from_bits(w[5]), f32.from_bits(w[6]))
+        }
+        .Scissor => if run.pass != 0 {
+            C.scissor(entry(run.memory, .RenderPassEncoderSetScissorRect), run.pass, w[1], w[2], w[3], w[4])
+        }
+        .Dispatch => if run.pass != 0 {
+            C.dispatch(entry(run.memory, .ComputePassEncoderDispatchWorkgroups), run.pass, w[1], w[2], w[3])
+        }
+        .RenderPass => run.render_pass(w)
+        .ComputePass => run.compute_pass(w)
+        .EndPass => run.end_pass()
+        .Encode => run.encode(w)
+        .Submit => run.finish_encoder()
+        .CopyBuffer | .CopyTextureToBuffer | .CopyTexture | .ClearBuffer | .ResolveQueries => run.record_copy(op, w)
+        .WriteBuffer => {
+            run.submit_batch()
+            let buffer = run.find(op, w[1])
+            let from = run.text_at(w, 4)
+            if buffer != 0 {
+                let call = entry(run.memory, .QueueWriteBuffer)
+                C.write_buffer(call, run.memory.queue, buffer, long(w, 2), from, w[5].to_u64())
+            }
+        }
+        .WriteTexture => run.write_texture(w)
+        .Read => run.read(w)
+        .Buffer => {
+            let desc = lay_start(mut run.scratch)
+            lay_next(mut run.scratch)
+            run.put_text(w, 5)
+            lay_u64(mut run.scratch, w[2].to_u64())
+            lay_u64(mut run.scratch, long(w, 3))
+            lay_u64(mut run.scratch, 0)
+            run.make(op, .DeviceCreateBuffer, w[1], desc)
+        }
+        .Texture => run.texture(w)
+        .View => run.view(w)
+        .Sampler => run.sampler(w)
+        .BindGroupLayout => run.bind_group_layout(w)
+        .BindGroup => run.bind_group(w)
+        .PipelineLayout => {
+            let groups = lay_start(mut run.scratch)
+            for i in 5..w.len() {
+                let layout = run.find(op, w[i])
+                if layout == 0 { return }
+                lay_u64(mut run.scratch, layout)
+            }
+            let desc = lay_start(mut run.scratch)
+            lay_next(mut run.scratch)
+            run.put_text(w, 2)
+            lay_u64(mut run.scratch, w[4].to_u64())
+            lay_u64(mut run.scratch, groups)
+            lay_u64(mut run.scratch, 0)
+            run.make(op, .DeviceCreatePipelineLayout, w[1], desc)
+        }
+        .Shader => {
+            let source = lay_start(mut run.scratch)
+            lay_next(mut run.scratch)
+            // `WGPUSType_ShaderSourceWGSL`.
+            lay_u32(mut run.scratch, 2)
+            run.put_text(w, 4)
+            let desc = lay_start(mut run.scratch)
+            lay_u64(mut run.scratch, source)
+            run.put_text(w, 2)
+            run.make(op, .DeviceCreateShaderModule, w[1], desc)
+        }
+        .RenderPipeline => run.render_pipeline(w)
+        .ComputePipeline => run.compute_pipeline(w)
+        .QuerySet => {
+            let desc = lay_start(mut run.scratch)
+            lay_next(mut run.scratch)
+            run.put_text(w, 3)
+            // `WGPUQueryType_Timestamp`.
+            lay_u32(mut run.scratch, 2)
+            lay_u32(mut run.scratch, w[2])
+            run.make(op, .DeviceCreateQuerySet, w[1], desc)
+        }
+        .Bundle => run.begin_bundle(w)
+        .EndBundle => if run.pass != 0 {
+            let desc = lay_start(mut run.scratch)
+            for _ in 0..3 { lay_u64(mut run.scratch, 0) }
+            let bundle = C.make(entry(run.memory, .RenderBundleEncoderFinish), run.pass, desc)
+            C.end(entry(run.memory, .RenderBundleEncoderRelease), run.pass)
+            run.keep(.Bundle, run.bundle, bundle)
+            run.close_pass()
+            run.base = 0
+        }
+        .Surface => run.surface(w)
+        .Configure => run.configure(w)
+        .Acquire => run.acquire(w)
+        .Present => run.present(w)
+        .Release => run.release(w[1])
+        .Destroy => {
+            run.submit_batch()
+            if empty(run.memory, w[1]) is .Some(slot) {
+                let buffer = slot.kind == Op.Buffer.index().to_u32()
+                C.end(entry(run.memory, if buffer { .BufferDestroy } else { .TextureDestroy }), slot.pointer)
+                let_go(run.memory, slot)
+            }
+        }
+        .PushScope => {
+            run.submit_batch()
+            open_scope(run.memory.answers)
+        }
+        .PopScope => {
+            run.submit_batch()
+            close_scope(run.memory.answers, w[1])
+        }
+        .WorkMark => {
+            run.submit_batch()
+            let _ = C.ask(entry(run.memory, .QueueOnSubmittedWorkDone), run.memory.queue, Callback {
+                next: 0, mode: SPONTANEOUS, callback: callback_at(.Done), user1: run.memory.answers
+                user2: w[1].to_u64()
+            })
+        }
+        .Open => open_device(mut run.memory, w[1].to_u64())
+    }
+}
+
+// Making --------------------------------------------------------------------------------------------
+
+priv fn Run.texture(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let formats = lay_start(mut run.scratch)
+    for i in 13..w.len() { lay_u32(mut run.scratch, w[i]) }
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 10)
+    lay_u64(mut run.scratch, w[2].to_u64())
+    for i in 3..10 { lay_u32(mut run.scratch, w[i]) }
+    lay_u64(mut run.scratch, w[12].to_u64())
+    lay_u64(mut run.scratch, formats)
+    run.make(.Texture, .DeviceCreateTexture, w[1], desc)
+}
+
+priv fn Run.view(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let texture = run.find(.View, w[2])
+    if texture == 0 { return }
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 10)
+    for i in 3..10 { lay_u32(mut run.scratch, w[i]) }
+    lay_u64(mut run.scratch, 0)
+    run.keep(.View, w[1], C.make(entry(run.memory, .TextureCreateView), texture, desc))
+}
+
+priv fn Run.sampler(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 12)
+    for i in 2..11 { lay_u32(mut run.scratch, w[i]) }
+    // `maxAnisotropy` is a `uint16_t`, the last field but padding.
+    lay_u32(mut run.scratch, w[11])
+    run.make(.Sampler, .DeviceCreateSampler, w[1], desc)
+}
+
+priv fn Run.bind_group_layout(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let entries = lay_start(mut run.scratch)
+    let at: u64 = 5
+    for _ in 0..w[4] {
+        let kind = w[at + 2]
+        let a = w[at + 3]
+        let b = w[at + 4]
+        let c = w[at + 5]
+        lay_next(mut run.scratch)
+        lay_u32(mut run.scratch, w[at])
+        lay_u64(mut run.scratch, w[at + 1].to_u64())
+        lay_u32(mut run.scratch, 0)
+        // The one of the four layouts that is this entry's kind; zeros say the others are not used.
+        lay_next(mut run.scratch)
+        lay_u32(mut run.scratch, if kind == 0 { 2 } else if kind != 1 { 0 } else if a == 1 { 4 } else { 3 })
+        lay_u32(mut run.scratch, if kind == 0 { a } else if kind == 1 { b } else { 0 })
+        lay_u64(mut run.scratch, long(w, at + 6))
+        lay_next(mut run.scratch)
+        lay_u32(mut run.scratch, if kind == 3 { a } else { 0 })
+        lay_next(mut run.scratch)
+        for value in [a, b, c] { lay_u32(mut run.scratch, if kind == 2 { value } else { 0 }) }
+        lay_next(mut run.scratch)
+        for value in [a, b, c] { lay_u32(mut run.scratch, if kind == 4 { value } else { 0 }) }
+        at += 8
+    }
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 2)
+    lay_u64(mut run.scratch, w[4].to_u64())
+    lay_u64(mut run.scratch, entries)
+    run.make(.BindGroupLayout, .DeviceCreateBindGroupLayout, w[1], desc)
+}
+
+priv fn Run.bind_group(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let layout = run.find(.BindGroup, w[2])
+    if layout == 0 { return }
+    let entries = lay_start(mut run.scratch)
+    let at: u64 = 6
+    for _ in 0..w[5] {
+        let kind = w[at + 1]
+        let resource = run.find(.BindGroup, w[at + 2])
+        if resource == 0 { return }
+        lay_next(mut run.scratch)
+        lay_u32(mut run.scratch, w[at])
+        lay_u64(mut run.scratch, if kind == 0 { resource } else { 0 })
+        lay_u64(mut run.scratch, long(w, at + 3))
+        lay_u64(mut run.scratch, size_or_rest(long(w, at + 5)))
+        lay_u64(mut run.scratch, if kind == 2 { resource } else { 0 })
+        lay_u64(mut run.scratch, if kind == 1 { resource } else { 0 })
+        at += 7
+    }
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 3)
+    lay_u64(mut run.scratch, layout)
+    lay_u64(mut run.scratch, w[5].to_u64())
+    lay_u64(mut run.scratch, entries)
+    run.make(.BindGroup, .DeviceCreateBindGroup, w[1], desc)
+}
+
+/// An `entry` operand read: where its constants lie in scratch, and where the next operand is.
+@derive(Copy)
+priv struct Entry { shader: u64, at: u64, constants: u64, next: u64 }
+
+/// Reads the `entry` at `at` and writes its constants; `shader` is 0 if there is none to use.
+priv fn Run.entry(mut run: Run, op: Op, w: [u32], at: u64) -> Entry needs { C, std.Unsafe } {
+    let shader = if w[at] == 0 { 0 } else { run.find(op, w[at]) }
+    let constants = lay_start(mut run.scratch)
+    let next = at + 4
+    for _ in 0..w[at + 3] {
+        lay_next(mut run.scratch)
+        run.put_text(w, next)
+        lay_u64(mut run.scratch, long(w, next + 2))
+        next += 4
+    }
+    Entry { shader, at, constants, next }
+}
+
+/// The fields every stage starts with: module, entry point, constants.
+priv fn Run.put_entry(mut run: Run, w: [u32], entry: Entry) needs { std.Unsafe } {
+    lay_next(mut run.scratch)
+    lay_u64(mut run.scratch, entry.shader)
+    run.put_text(w, entry.at + 1)
+    lay_u64(mut run.scratch, w[entry.at + 3].to_u64())
+    lay_u64(mut run.scratch, entry.constants)
+}
+
+priv fn Run.render_pipeline(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let op = Op.RenderPipeline
+    let layout = run.find(op, w[5])
+    let vertex = run.entry(op, w, 6)
+    let has_fragment = w[vertex.next] != 0
+    let fragment = run.entry(op, w, vertex.next)
+    if layout == 0 || vertex.shader == 0 || has_fragment && fragment.shader == 0 { return run.compile_nothing(w[1]) }
+    let state = fragment.next
+    // Depth: bias and masks after two stencil faces that always pass and keep.
+    let depth = lay_start(mut run.scratch)
+    let has_depth = w[state + 5] != 0
+    lay_next(mut run.scratch)
+    for i in 5..8 { lay_u32(mut run.scratch, w[state + i]) }
+    for _ in 0..2 { for value in [8u32, 1, 1, 1] { lay_u32(mut run.scratch, value) } }
+    for value in [0u32, 0, w[state + 8], w[state + 9], w[state + 10]] { lay_u32(mut run.scratch, value) }
+
+    // Vertex buffers: each one's attributes, then the list that points to them.
+    let buffers_at = state + 11
+    let buffer_count = w[buffers_at].to_u64()
+    let attributes = lay_start(mut run.scratch)
+    let at = buffers_at + 1
+    for _ in 0..buffer_count {
+        let count = w[at + 2].to_u64()
+        at += 3
+        for _ in 0..count {
+            lay_next(mut run.scratch)
+            lay_u32(mut run.scratch, w[at])
+            lay_u64(mut run.scratch, w[at + 1].to_u64())
+            lay_u64(mut run.scratch, w[at + 2].to_u64())
+            at += 3
+        }
+    }
+    let targets_at = at
+    let buffers = lay_start(mut run.scratch)
+    at = buffers_at + 1
+    let before: u64 = 0
+    for _ in 0..buffer_count {
+        let count = w[at + 2].to_u64()
+        lay_next(mut run.scratch)
+        lay_u32(mut run.scratch, w[at + 1])
+        lay_u64(mut run.scratch, w[at].to_u64())
+        lay_u64(mut run.scratch, count)
+        lay_u64(mut run.scratch, attributes + before * 32)
+        before += count
+        at += 3 + count * 3
+    }
+
+    let target_count = w[targets_at].to_u64()
+    let blends = lay_start(mut run.scratch)
+    for i in 0..target_count {
+        for k in 0..6 { lay_u32(mut run.scratch, w[targets_at + 1 + i * 9 + 3 + k]) }
+    }
+    let targets = lay_start(mut run.scratch)
+    for i in 0..target_count {
+        let target = targets_at + 1 + i * 9
+        lay_next(mut run.scratch)
+        lay_u32(mut run.scratch, w[target])
+        lay_u64(mut run.scratch, if w[target + 2] == 1 { blends + i * 24 } else { 0 })
+        lay_u64(mut run.scratch, w[target + 1].to_u64())
+    }
+    let fragment_at = lay_start(mut run.scratch)
+    if has_fragment {
+        run.put_entry(w, fragment)
+        lay_u64(mut run.scratch, target_count)
+        lay_u64(mut run.scratch, targets)
+    }
+
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 3)
+    lay_u64(mut run.scratch, layout)
+    run.put_entry(w, vertex)
+    lay_u64(mut run.scratch, buffer_count)
+    lay_u64(mut run.scratch, buffers)
+    // Primitive: topology, strip index format, front face, cull mode, depth clamp.
+    lay_next(mut run.scratch)
+    for value in [w[state], 0, w[state + 1], w[state + 2], 0] { lay_u32(mut run.scratch, value) }
+    lay_u64(mut run.scratch, if has_depth { depth } else { 0 })
+    // Multisample: count, mask, alpha to coverage.
+    lay_next(mut run.scratch)
+    for value in [w[state + 3], 0xFFFF_FFFF, w[state + 4]] { lay_u32(mut run.scratch, value) }
+    lay_u64(mut run.scratch, if has_fragment { fragment_at } else { 0 })
+    run.compile(op, .DeviceCreateRenderPipeline, w[1], desc)
+}
+
+priv fn Run.compute_pipeline(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let layout = run.find(.ComputePipeline, w[5])
+    let compute = run.entry(.ComputePipeline, w, 6)
+    if layout == 0 || compute.shader == 0 { return run.compile_nothing(w[1]) }
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 3)
+    lay_u64(mut run.scratch, layout)
+    run.put_entry(w, compute)
+    run.compile(.ComputePipeline, .DeviceCreateComputePipeline, w[1], desc)
+}
+
+/// Answers for a pipeline whose shader or layout was let go of: nobody waits for one that never comes.
+priv fn Run.compile_nothing(mut run: Run, id: u32) needs { C, std.Unsafe } {
+    answer_text(run.memory.answers, .Compiled, id, 0, "")
+}
+
+/// Makes a pipeline, which compiles it here and now, and answers how long that took.
+priv fn Run.compile(mut run: Run, op: Op, call: Call, id: u32, desc: u64) needs { C, std.Unsafe } {
+    let from = std.perf.now_ns()
+    run.make(op, call, id, desc)
+    answer_text(run.memory.answers, .Compiled, id, ((std.perf.now_ns() - from) / 1000).to_u32(), "")
+}
+
+// Passes --------------------------------------------------------------------------------------------
+
+priv fn Run.encode(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    run.base = w[1].to_u64()
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 3)
+    run.encoder = C.make(entry(run.memory, .DeviceCreateCommandEncoder), run.memory.device, desc)
+}
+
+priv fn Run.finish_encoder(mut run: Run) needs { C, std.Unsafe } {
+    let desc = lay_start(mut run.scratch)
+    for _ in 0..3 { lay_u64(mut run.scratch, 0) }
+    let faults = run.faults()
+    let commands = C.make(entry(run.memory, .CommandEncoderFinish), run.encoder, desc)
+    C.end(entry(run.memory, .CommandEncoderRelease), run.encoder)
+    run.encoder = 0
+    run.base = 0
+    if run.faults() != faults {
+        // Commands that did not record well: wgpu-native ends the program over submitting them.
+        C.end(entry(run.memory, .CommandBufferRelease), commands)
+        return
+    }
+    if run.memory.batch_count == MOST_BATCHED { run.submit_batch() }
+    at_address<u64>(run.memory.batch).write_at(run.memory.batch_count, commands)
+    run.memory.batch_count += 1
+}
+
+/// How many faults there have been so far.
+priv fn Run.faults(run: Run) -> u64 needs { std.Unsafe } { at_address<Answers>(run.memory.answers).read().faults }
+
+/// `WGPUPassTimestampWrites` from the three words at `i`, 0 if the pass takes none.
+priv fn Run.timestamps(mut run: Run, op: Op, w: [u32], i: u64) -> u64 needs { C, std.Unsafe } {
+    if w[i] == 0 { return 0 }
+    let set = run.find(op, w[i])
+    if set == 0 { return 0 }
+    let writes = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    lay_u64(mut run.scratch, set)
+    lay_u32(mut run.scratch, w[i + 1])
+    lay_u32(mut run.scratch, w[i + 2])
+    writes
+}
+
+priv fn Run.render_pass(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let op = Op.RenderPass
+    let count = w[11].to_u64()
+    let colors = lay_start(mut run.scratch)
+    for i in 0..count {
+        let at = 12 + i * 13
+        let view = run.find(op, w[at])
+        let resolve = if w[at + 1] == 0 { 0 } else { run.find(op, w[at + 1]) }
+        if view == 0 || w[at + 1] != 0 && resolve == 0 { return }
+        lay_next(mut run.scratch)
+        lay_u64(mut run.scratch, view)
+        lay_u32(mut run.scratch, w[at + 2])
+        lay_u64(mut run.scratch, resolve)
+        lay_u32(mut run.scratch, w[at + 3])
+        lay_u32(mut run.scratch, w[at + 4])
+        for k in 0..4 { lay_u64(mut run.scratch, long(w, at + 5 + k * 2)) }
+    }
+    let depth: u64 = 0
+    if w[3] != 0 {
+        let view = run.find(op, w[3])
+        if view == 0 { return }
+        let read_only = w[7] == 1
+        depth = lay_start(mut run.scratch)
+        lay_next(mut run.scratch)
+        lay_u64(mut run.scratch, view)
+        lay_u32(mut run.scratch, w[4])
+        lay_u32(mut run.scratch, if read_only { 0 } else { w[5] })
+        lay_u32(mut run.scratch, w[6])
+        lay_u32(mut run.scratch, w[7])
+        for _ in 0..4 { lay_u32(mut run.scratch, 0) }
+    }
+    let timestamps = run.timestamps(op, w, 8)
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 1)
+    lay_u64(mut run.scratch, count)
+    lay_u64(mut run.scratch, colors)
+    lay_u64(mut run.scratch, depth)
+    lay_u64(mut run.scratch, 0)
+    lay_u64(mut run.scratch, timestamps)
+    run.pass = C.make(entry(run.memory, .CommandEncoderBeginRenderPass), run.encoder, desc)
+    run.kind = .Render
+}
+
+priv fn Run.compute_pass(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let timestamps = run.timestamps(.ComputePass, w, 3)
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 1)
+    lay_u64(mut run.scratch, timestamps)
+    run.pass = C.make(entry(run.memory, .CommandEncoderBeginComputePass), run.encoder, desc)
+    run.kind = .Compute
+}
+
+priv fn Run.end_pass(mut run: Run) needs { C, std.Unsafe } {
+    if run.pass == 0 { return }
+    let compute = run.kind is .Compute
+    C.end(entry(run.memory, if compute { .ComputePassEncoderEnd } else { .RenderPassEncoderEnd }), run.pass)
+    C.end(entry(run.memory, if compute { .ComputePassEncoderRelease } else { .RenderPassEncoderRelease }), run.pass)
+    run.close_pass()
+}
+
+priv fn Run.close_pass(mut run: Run) {
+    run.pass = 0
+    run.kind = .None
+}
+
+priv fn Run.begin_bundle(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    run.base = w[1].to_u64()
+    run.bundle = w[2]
+    let formats = lay_start(mut run.scratch)
+    for i in 9..w.len() { lay_u32(mut run.scratch, w[i]) }
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    run.put_text(w, 3)
+    lay_u64(mut run.scratch, w[8].to_u64())
+    lay_u64(mut run.scratch, formats)
+    for value in [w[5], w[6], w[7], 1] { lay_u32(mut run.scratch, value) }
+    run.pass = C.make(entry(run.memory, .DeviceCreateRenderBundleEncoder), run.memory.device, desc)
+    run.kind = .Bundle
+}
+
+priv fn Run.draw_indirect(mut run: Run, op: Op, w: [u32]) needs { C, std.Unsafe } {
+    if run.pass == 0 { return }
+    let buffer = run.find(op, w[2])
+    if buffer == 0 { return }
+    let offset = long(w, 3)
+    if w[1] > 1 && !(run.kind is .Bundle) {
+        let call = entry(run.memory, .RenderPassEncoderMultiDrawIndexedIndirect)
+        C.multi_draw_indirect(call, run.pass, buffer, offset, w[1])
+        return
+    }
+    let call: Call = if run.kind is .Bundle {
+        .RenderBundleEncoderDrawIndexedIndirect
+    } else {
+        .RenderPassEncoderDrawIndexedIndirect
+    }
+    for i in 0..w[1].to_u64() { C.draw_indirect(entry(run.memory, call), run.pass, buffer, offset + i * 20) }
+}
+
+// Copies and uploads --------------------------------------------------------------------------------
+
+/// `WGPUTexelCopyTextureInfo` from the six words at `i`, 0 if the texture is gone.
+priv fn Run.texture_place(mut run: Run, op: Op, w: [u32], i: u64) -> u64 needs { C, std.Unsafe } {
+    let texture = run.find(op, w[i])
+    if texture == 0 { return 0 }
+    let place = lay_start(mut run.scratch)
+    lay_u64(mut run.scratch, texture)
+    for k in 1..6 { lay_u32(mut run.scratch, w[i + k]) }
+    place
+}
+
+/// `WGPUExtent3D` from the three words at `i`.
+priv fn Run.extent(mut run: Run, w: [u32], i: u64) -> u64 needs { std.Unsafe } {
+    let extent = lay_start(mut run.scratch)
+    for k in 0..3 { lay_u32(mut run.scratch, w[i + k]) }
+    extent
+}
+
+priv fn Run.write_texture(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    run.submit_batch()
+    let target = run.texture_place(.WriteTexture, w, 1)
+    if target == 0 { return }
+    let layout = lay_start(mut run.scratch)
+    lay_u64(mut run.scratch, 0)
+    lay_u32(mut run.scratch, w[9])
+    lay_u32(mut run.scratch, w[10])
+    let extent = run.extent(w, 11)
+    let from = run.text_at(w, 7)
+    let call = entry(run.memory, .QueueWriteTexture)
+    C.write_texture(call, run.memory.queue, target, from, w[8].to_u64(), layout, extent)
+}
+
+priv fn Run.record_copy(mut run: Run, op: Op, w: [u32]) needs { C, std.Unsafe } {
+    let encoder = run.encoder
+    match op {
+        .CopyBuffer => {
+            let source = run.find(op, w[1])
+            let target = run.find(op, w[4])
+            if source == 0 || target == 0 { return }
+            let call = entry(run.memory, .CommandEncoderCopyBufferToBuffer)
+            C.copy_buffer(call, encoder, source, long(w, 2), target, long(w, 5), long(w, 7))
+        }
+        .CopyTextureToBuffer => {
+            let source = run.texture_place(op, w, 1)
+            let buffer = run.find(op, w[7])
+            if source == 0 || buffer == 0 { return }
+            let target = lay_start(mut run.scratch)
+            lay_u64(mut run.scratch, long(w, 8))
+            lay_u32(mut run.scratch, w[10])
+            lay_u32(mut run.scratch, w[11])
+            lay_u64(mut run.scratch, buffer)
+            let extent = run.extent(w, 12)
+            C.copy_texels(entry(run.memory, .CommandEncoderCopyTextureToBuffer), encoder, source, target, extent)
+        }
+        .CopyTexture => {
+            let source = run.texture_place(op, w, 1)
+            let target = run.texture_place(op, w, 7)
+            if source == 0 || target == 0 { return }
+            let extent = run.extent(w, 13)
+            C.copy_texels(entry(run.memory, .CommandEncoderCopyTextureToTexture), encoder, source, target, extent)
+        }
+        .ClearBuffer => {
+            let buffer = run.find(op, w[1])
+            if buffer == 0 { return }
+            let call = entry(run.memory, .CommandEncoderClearBuffer)
+            C.clear_buffer(call, encoder, buffer, long(w, 2), size_or_rest(long(w, 4)))
+        }
+        _ => {
+            let set = run.find(op, w[1])
+            let target = run.find(op, w[4])
+            if set == 0 || target == 0 { return }
+            let call = entry(run.memory, .CommandEncoderResolveQuerySet)
+            C.resolve(call, encoder, set, w[2], w[3], target, long(w, 5))
+        }
+    }
+}
+
+/// Asks for a buffer's bytes; `poll` takes them when they have come.
+priv fn Run.read(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    run.submit_batch()
+    let buffer = run.find(.Read, w[2])
+    if buffer == 0 {
+        answer_text(run.memory.answers, .Read, w[1], 0, "")
+        return
+    }
+    C.end(entry(run.memory, .BufferAddRef), buffer)
+    let at = allocate(std.mem.size_of<Mapping>())
+    let offset = long(w, 3)
+    let size = long(w, 5)
+    at_address<Mapping>(at).write(Mapping {
+        status: 0, readback: w[1], buffer, offset, size, before: run.memory.mappings
+    })
+    run.memory.mappings = at
+    let callback = Callback { next: 0, mode: SPONTANEOUS, callback: callback_at(.Mapped), user1: at, user2: 0 }
+    // `WGPUMapMode_Read`.
+    let _ = C.map(entry(run.memory, .BufferMapAsync), buffer, 1, offset, size, callback)
+}
+
+// Surfaces ------------------------------------------------------------------------------------------
+
+/// `WGPUCompositeAlphaMode_Premultiplied`, `_Opaque` and `_Inherit` among the bits of `offered`.
+priv const PREMULTIPLIED: u32 = 1 << 2
+priv const OPAQUE_OR_INHERITED: u32 = 1 << 1 | 1 << 4
+
+/// A list of small numbers the driver wrote, as bits.
+priv fn offered(count: u64, list: std.ffi.Ptr<u32>) -> u32 needs { std.Unsafe } {
+    let bits: u32 = 0
+    for i in 0..count { bits = bits | 1 << list.read_at(i) }
+    bits
+}
+
+priv fn Run.surface(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let surface = make_surface(run.memory, mut run.scratch, w, 2)
+    if surface == 0 {
+        answer_text(run.memory.answers, .Surface, w[1], 0, "")
+        return
+    }
+    let caps = read_caps(run.memory, mut run.scratch, surface, run.memory.adapter)
+    let transparent = offered(caps.alpha_mode_count, caps.alpha_modes) & PREMULTIPLIED != 0
+    let usages = caps.usages.to_u32() | if transparent { SURFACE_TRANSPARENT } else { 0 }
+    let formats = std.ffi.Ptr.from_raw<u8>(caps.formats.raw())
+    answer(run.memory.answers, .Surface, w[1], usages, formats, caps.format_count * 4)
+    C.free_caps(entry(run.memory, .SurfaceCapabilitiesFreeMembers), caps)
+    let kept = allocate(std.mem.size_of<NativeSurface>())
+    at_address<NativeSurface>(kept).write(NativeSurface {
+        texture: 0, view: 0, view_format: 0, configured: 0, stays: 0
+    })
+    run.keep(.Surface, w[1], surface, kept)
+}
+
+/// Where a surface keeps what it was told, 0 if it is gone.
+priv fn Run.surface_more(run: Run, op: Op, id: u32) -> u64 needs { C, std.Unsafe } {
+    if run.find(op, id) == 0 { return 0 }
+    at_address<NativeSlot>(run.memory.slots).read_at((id & PLACE_MASK).to_u64()).more
+}
+
+/// The `WGPUPresentMode` that waits for the display, or does not, among those `offered`: every surface has `Fifo`.
+priv fn present_mode(vsync: bool, offered: u32) -> u32 {
+    if vsync {
+        // A frame that is late is shown at once rather than waiting for the next turn (`FifoRelaxed`).
+        return if offered & 1 << 2 != 0 { 2 } else { 1 }
+    }
+    // `Immediate`, else `Mailbox`: the newest frame.
+    if offered & 1 << 3 != 0 { 3 } else if offered & 1 << 4 != 0 { 4 } else { 1 }
+}
+
+/// Why a surface that can do `caps` cannot be configured as `w` says, empty where it can. wgpu-native would end the
+/// program over it.
+priv fn Run.unshowable(run: Run, w: [u32], caps: NativeSurfaceCaps) -> str needs { std.Unsafe } {
+    let (width, height, usage) = (w[2], w[3], w[5].to_u64())
+    let widest = run.memory.widest
+    if width == 0 || height == 0 { return "a surface has at least one texel, not $width by $height" }
+    if width.to_u64() > widest || height.to_u64() > widest {
+        return "a surface of $width by $height is larger than this device's $widest"
+    }
+    let known = false
+    for i in 0..caps.format_count { if caps.formats.read_at(i) == w[4] { known = true } }
+    if !known { return "the surface cannot be drawn on in this format" }
+    let format = TextureFormat.from_code(w[4]) ?? TextureFormat.Rgba8Unorm
+    let seen = TextureFormat.from_code(w[8]) ?? format
+    if seen.linear() != format.linear() { return "a surface's view has its format, or that one's sRGB twin" }
+    if caps.usages & usage != usage { return "the surface's textures can only be used as ${caps.usages}, not as $usage" }
+    let alphas = offered(caps.alpha_mode_count, caps.alpha_modes)
+    if w[7] == 2 && alphas & PREMULTIPLIED == 0 { return "the surface cannot be composited with transparency" }
+    if w[7] != 2 && alphas & OPAQUE_OR_INHERITED == 0 { return "the surface is only composited with transparency" }
+    ""
+}
+
+priv fn Run.configure(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let more_at = run.surface_more(.Configure, w[1])
+    if more_at == 0 { return }
+    run.submit_batch()
+    let surface = run.find(.Configure, w[1])
+    // A frame that was not shown is given back first.
+    drop_frame(run.memory, more_at)
+    let caps = read_caps(run.memory, mut run.scratch, surface, run.memory.adapter)
+    let wrong = run.unshowable(w, caps)
+    let presents = offered(caps.present_mode_count, caps.present_modes)
+    let alphas = offered(caps.alpha_mode_count, caps.alpha_modes)
+    C.free_caps(entry(run.memory, .SurfaceCapabilitiesFreeMembers), caps)
+    let configured: u32 = if wrong == "" { 1 } else { 0 }
+    let before = at_address<NativeSurface>(more_at).read()
+    at_address<NativeSurface>(more_at).write(NativeSurface {
+        texture: w[9], view: w[10], view_format: w[8], configured, ..before
+    })
+    if configured == 0 {
+        fault_text(run.memory.answers, "configure: $wrong")
+        return
+    }
+    // (Where it is not said to be opaque, what shows it knows better: `Auto`.)
+    let alpha: u32 = if alphas & 1 << w[7] != 0 { w[7] } else { 0 }
+    let formats = lay_start(mut run.scratch)
+    lay_u32(mut run.scratch, w[8])
+    let config = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    lay_u64(mut run.scratch, run.memory.device)
+    lay_u32(mut run.scratch, w[4])
+    lay_u64(mut run.scratch, w[5].to_u64())
+    lay_u32(mut run.scratch, w[2])
+    lay_u32(mut run.scratch, w[3])
+    lay_u64(mut run.scratch, if w[8] == w[4] { 0 } else { 1 })
+    lay_u64(mut run.scratch, formats)
+    lay_u32(mut run.scratch, alpha)
+    lay_u32(mut run.scratch, present_mode(w[6] == 1, presents))
+    C.give(entry(run.memory, .SurfaceConfigure), surface, config)
+}
+
+/// What a `WGPUSurfaceGetCurrentTextureStatus` is here.
+priv fn acquired_of(status: u32) -> Acquired {
+    match status {
+        1 => .Ready
+        2 => .Suboptimal
+        // The last is wgpu-native's own: the window is covered, or on a display that is off.
+        3 | 0x0003_0001 => .Timeout
+        4 => .Outdated
+        5 => .Lost
+        _ => .Failed
+    }
+}
+
+priv fn Run.acquire(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let acquired = run.next_frame(w[1])
+    answer_text(run.memory.answers, .Acquired, w[1], acquired.index().to_u32(), "")
+}
+
+/// Asks for a surface's next texture, and keeps it and its view.
+priv fn Run.next_frame(mut run: Run, id: u32) -> Acquired needs { C, std.Unsafe } {
+    let more_at = run.surface_more(.Acquire, id)
+    if more_at == 0 { return .Failed }
+    run.submit_batch()
+    drop_frame(run.memory, more_at)
+    let more = at_address<NativeSurface>(more_at).read()
+    if more.configured == 0 {
+        fault_text(run.memory.answers, "acquire: the surface is not configured")
+        return .Failed
+    }
+    let place = at_address<NativeSurfaceTexture>(lay_start(mut run.scratch))
+    for _ in 0..3 { lay_u64(mut run.scratch, 0) }
+    C.give(entry(run.memory, .SurfaceGetCurrentTexture), run.find(.Acquire, id), place.raw())
+    let frame = place.read()
+    let acquired = acquired_of(frame.status)
+    if acquired is .Failed { fault_text(run.memory.answers, "acquire: the driver gave no texture (${frame.status})") }
+    if frame.texture == 0 { return acquired }
+    let desc = lay_start(mut run.scratch)
+    lay_next(mut run.scratch)
+    for _ in 0..2 { lay_u64(mut run.scratch, 0) }
+    for value in [more.view_format, 2, 0, 1, 0, 1, 1] { lay_u32(mut run.scratch, value) }
+    lay_u64(mut run.scratch, 0)
+    let view = C.make(entry(run.memory, .TextureCreateView), frame.texture, desc)
+    run.keep(.Texture, more.texture, frame.texture)
+    run.keep(.View, more.view, view)
+    acquired
+}
+
+/// Lets go of a surface's texture and view, if a frame is under way. One of a lost device stays: wgpu-native ends the
+/// program over it, and over its surface then too.
+priv fn drop_frame(memory: Memory, more_at: u64) needs { C, std.Unsafe } {
+    let more = at_address<NativeSurface>(more_at).read()
+    for id in [more.view, more.texture] {
+        if id != 0 && empty(memory, id) is .Some(slot) {
+            if is_lost(memory.answers) { more.stays = 1 } else { let_go(memory, slot) }
+        }
+    }
+    at_address<NativeSurface>(more_at).write(more)
+}
+
+/// Lets go of a surface and the frame it has.
+priv fn drop_surface(memory: Memory, slot: NativeSlot) needs { C, std.Unsafe } {
+    drop_frame(memory, slot.more)
+    if at_address<NativeSurface>(slot.more).read().stays == 0 { let_go(memory, slot) }
+}
+
+priv fn Run.present(mut run: Run, w: [u32]) needs { C, std.Unsafe } {
+    let more_at = run.surface_more(.Present, w[1])
+    if more_at == 0 { return }
+    run.submit_batch()
+    if !is_lost(run.memory.answers) { C.end(entry(run.memory, .SurfacePresent), run.find(.Present, w[1])) }
+    drop_frame(run.memory, more_at)
+}

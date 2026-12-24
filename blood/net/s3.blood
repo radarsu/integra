@@ -1,0 +1,389 @@
+/// A client of S3 and of what speaks its protocol (Cloudflare R2, MinIO): the operations stored
+/// worlds need, retried as the Rust crate `object_store` retries them.
+///
+/// ```text
+/// let bucket = S3.from_env("worlds", std.sys.Env.snapshot())?
+/// provide { http.Client.Reactor(bucket.client_config()) } {
+///     bucket.put("realm/manifest", move bytes)?
+///     let back = bucket.get("realm/manifest")?       // None when there is no such object
+///     let keys = bucket.list("realm/")?              // however many pages
+/// }
+/// ```
+///
+/// **Which bucket** is said by the variables every S3 tool reads ([[S3.from_env]]).
+///
+/// **Retries.** A request the server answered with 5xx, 408 or 429, and one that was never sent
+/// (no such host, no connection), goes again; one that broke off or timed out goes again if doing
+/// it twice is doing it once, which holds for all of these but [[S3.put_if]]. Up to
+/// [[S3_RETRIES]] times in [[S3_RETRY_FOR]], waiting 0.1 s first and then at random up to twice the
+/// wait before, at most 15 s.
+///
+/// Objects go up in one request each, which S3 allows up to 5 GiB; there is no multipart upload.
+/// Everything a server answers is bounded and taken apart as hostile input.
+namespace ig.net
+
+/// How often a request goes again before its failure is the caller's.
+pub const S3_RETRIES: u64 = 10
+/// How long after the first attempt a request may still go again: three minutes, in nanoseconds.
+pub const S3_RETRY_FOR: u64 = 180_000_000_000
+/// How many puts of [[S3.put_all]] go at once.
+pub const S3_PUTS_AT_ONCE: u64 = 16
+/// The most bytes of an object [[S3.get]] takes, unless [[S3.max_object]] says otherwise: 1 GiB.
+pub const S3_MAX_OBJECT: u64 = 1_073_741_824
+
+/// The most bytes of one page of a listing: 1000 keys of 1024 bytes, each byte escaped.
+priv const MAX_PAGE: u64 = 16_777_216
+/// The most pages one listing follows: a server that never ends one is not listened to for ever.
+priv const MAX_PAGES: u64 = 100_000
+priv const FIRST_WAIT: f64 = 0.1
+priv const LONGEST_WAIT: f64 = 15.0
+/// Five seconds to connect, thirty for the whole of a request: `object_store`'s.
+priv const PATIENCE: http.ClientTimeout = http.ClientTimeout {
+    connect_ms: 5_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000,
+}
+
+/// Why a request did not do what it was to.
+pub enum S3Error {
+    /// The settings name no bucket that can be asked.
+    Misconfigured { detail: str }
+    /// The server refused, for good or for as long as we asked.
+    Refused { key: str, status: u16, code: str }
+    /// No answer, for as long as we asked.
+    Unreachable { key: str, detail: str }
+    /// An answer that is none.
+    Malformed { key: str, detail: str }
+}
+
+/// One line for a log.
+pub fn S3Error.describe(e: S3Error) -> str {
+    match e {
+        .Misconfigured { detail } => "S3: ${detail}",
+        .Refused { key, status, code } => "S3 refused ${key}: ${status} ${code}",
+        .Unreachable { key, detail } => "S3 did not answer for ${key}: ${detail}",
+        .Malformed { key, detail } => "S3 answered nonsense for ${key}: ${detail}",
+    }
+}
+
+/// A bucket, and who asks it.
+pub struct S3 {
+    priv scheme: http.Scheme
+    /// The host as the `host` header has it, with its port unless that is the scheme's own.
+    priv host: str
+    /// The bucket's path on that host, without a slash at its end.
+    priv base: str
+    priv place: str
+    priv key: AwsKey
+    /// Whether the endpoint was named by the operator, who may well mean a machine next door.
+    priv is_named: bool
+    priv allows_http: bool
+    pub max_object: u64 = S3_MAX_OBJECT
+}
+
+/// How [[S3.put_if]] is to find what it writes over.
+pub enum S3Expect { Nothing, Unchanged { etag: str } }
+
+/// What became of a conditional put.
+@derive(Eq, Show)
+pub enum S3Put { Stored { etag: str }, Conflict }
+
+/// The settings by the names `object_store` and AWS's own tools give them: `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` where the key is a temporary one,
+/// `AWS_DEFAULT_REGION` or `AWS_REGION` (`auto` for R2, `us-east-1` unless said), `AWS_ENDPOINT_URL`
+/// for R2 (`https://<account>.r2.cloudflarestorage.com`) and MinIO, `AWS_ALLOW_HTTP=true` for a
+/// MinIO without TLS.
+pub fn S3.from_env(bucket: str, env: std.sys.EnvMap) -> S3 fails { S3Error } {
+    let id = env_says(env, "AWS_ACCESS_KEY_ID") ?? ""
+    let secret = env_says(env, "AWS_SECRET_ACCESS_KEY") ?? ""
+    if id.len() == 0 || secret.len() == 0 {
+        fail S3Error.Misconfigured { detail: "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are to be set" }
+    }
+    let place = env_says(env, "AWS_DEFAULT_REGION") ?? env_says(env, "AWS_REGION") ?? "us-east-1"
+    let key = AwsKey { id: move id, secret: move secret, token: env_says(env, "AWS_SESSION_TOKEN") }
+    let said = env_says(env, "AWS_ALLOW_HTTP") ?? ""
+    let allows_http = said.eq_ignore_ascii_case("true") || said == "1"
+    S3.at(bucket, move place, move key, env_says(env, "AWS_ENDPOINT_URL"), allows_http)?
+}
+
+priv fn env_says(env: std.sys.EnvMap, name: str) -> Option<str> {
+    let said = env.get(name) ?? ""
+    if said.len() == 0 { .None } else { .Some(said) }
+}
+
+/// `bucket` of AWS's S3 in `place`, or of `endpoint` where one is named; `allows_http` lets that
+/// one be without TLS.
+pub fn S3.at(bucket: str, move place: str, move key: AwsKey, move endpoint: Option<str>, allows_http: bool) -> S3
+    fails { S3Error } {
+    if bucket.len() == 0 || std.text.contains(bucket, "/") {
+        fail S3Error.Misconfigured { detail: "'${bucket}' is no bucket's name" }
+    }
+    let is_named = endpoint is .Some(_)
+    let from = endpoint ?? "https://s3.${place}.amazonaws.com"
+    let url = try { http.parse_url(from)? } catch {
+        http.BadUrl { .. } => fail S3Error.Misconfigured { detail: "'${from}' is no address of an S3 server" }
+    }
+    if url.scheme is .Http && !allows_http {
+        fail S3Error.Misconfigured { detail: "'${from}' is without TLS, which AWS_ALLOW_HTTP=true allows" }
+    }
+    let host = if url.port == 0 || url.port == http.default_port(url.scheme) {
+        url.host.clone()
+    } else {
+        "${url.host}:${url.port}"
+    }
+    let under = std.text.trim_matches(url.target, "/")
+    let base = if under.len() == 0 { "/${aws_path(bucket)}" } else { "/${under}/${aws_path(bucket)}" }
+    S3 { scheme: url.scheme, host: move host, base: move base, place: move place, key: move key, is_named, allows_http }
+}
+
+/// The bucket and the prefix `s3://bucket/prefix` names, the prefix without slashes around it.
+pub fn s3_url(url: str) -> Option<(str, str)> {
+    let rest = try { std.text.strip_prefix(url, "s3://")? } catch { std.NotFound { .. } => return .None }
+    let end = std.text.find(rest, "/") ?? rest.len()
+    if end == 0 { return .None }
+    let after = rest[end..].clone()
+    .Some((rest[0..end].clone(), std.text.trim_matches(after, "/").clone()))
+}
+
+/// What the HTTP client of a root is opened with to reach this bucket.
+pub fn S3.client_config(s: S3) -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(s.allows_http).with_allow_private_ips(s.is_named)
+}
+
+/// One request, but for what every one of them has.
+priv struct Ask {
+    method: http.Method
+    /// What it is about, for whoever reads the error.
+    key: str
+    path: str
+    query: str = ""
+    extra: Vec<AwsHeader> = []
+    body: Vec<u8> = []
+    max_answer: u64 = MAX_ERROR
+    /// Whether doing it twice is doing it once.
+    repeats: bool = true
+    /// Whether 409 says to try again rather than that it is lost.
+    contends: bool = false
+}
+
+/// The most bytes of an answer that says no more than whether it worked.
+priv const MAX_ERROR: u64 = 65_536
+
+priv fn S3.object(s: S3, method: http.Method, key: str) -> Ask {
+    Ask { method, key: key.clone(), path: "${s.base}/${aws_path(key)}" }
+}
+
+/// `ask` signed as of now, ready to go as often as it takes.
+priv fn S3.request(s: S3, move ask: Ask, at: std.time.Timestamp) -> http.ClientRequest fails { S3Error } {
+    let Ask { method, key, path, query, extra, body, max_answer, .. } = move ask
+    let payload = aws_payload(body)
+    let headers: Vec<AwsHeader> = move extra
+    headers.push(AwsHeader { name: "x-amz-content-sha256", value: payload.clone() })
+    headers.push(AwsHeader { name: "x-amz-date", value: aws_date(at) })
+    if s.key.token is .Some(token) { headers.push(AwsHeader { name: "x-amz-security-token", value: token.clone() }) }
+    let scheme: str = if s.scheme is .Https { "https" } else { "http" }
+    let url = if query.len() == 0 { "${scheme}://${s.host}${path}" } else { "${scheme}://${s.host}${path}?${query}" }
+    let request = http.ClientRequest { method, url: move url, timeout: PATIENCE, max_response_bytes: max_answer }
+    try {
+        for header in headers { request.headers.set(header.name, header.value)? }
+        headers.push(AwsHeader { name: "host", value: s.host.clone() })
+        let scope = AwsScope { place: s.place.clone(), service: "s3" }
+        let said = AwsRequest {
+            method: http.method_name(method), path: move path, query: move query, headers: move headers,
+            payload: move payload,
+        }
+        request.headers.set("authorization", aws_authorization(s.key, scope, at, said))?
+    } catch {
+        _ => fail S3Error.Misconfigured { detail: "the key or the region is no header's text" }
+    }
+    if body.len() > 0 || method is .Put { request.body = .Bytes { data: move body } }
+    request
+}
+
+/// Whether an attempt is to be made again, `n` were made again before.
+@derive(Copy)
+priv struct Again { method: http.Method, repeats: bool, contends: bool }
+
+priv fn goes_again(a: Again, got: Result<http.ClientResponse, http.ClientError>) -> bool {
+    match got {
+        .Ok(answer) => answer.status >= 500 || answer.status == 429 || answer.status == 408
+            || (a.contends && answer.status == 409),
+        .Err(http.ClientError.Response { .. }) => false,
+        .Err(http.ClientError.Request { kind, .. }) => match kind {
+            // Never sent.
+            .Connect { .. } | .Dns { .. } | .Tls { .. } => true,
+            .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => a.repeats,
+            _ => false,
+        },
+    }
+}
+
+/// How long to wait before each next attempt, and whether there is one.
+@derive(Copy)
+priv struct Waits { started: u64, made: u64 = 0, next: f64 = FIRST_WAIT }
+
+priv fn waits_are_over(w: Waits, now: u64) -> bool { w.made >= S3_RETRIES || now - w.started > S3_RETRY_FOR }
+
+/// The wait before the next attempt, in nanoseconds; `chance` is where in its range the one after
+/// that falls, from 0 to 1.
+priv fn next_wait(mut waits: Waits, chance: f64) -> i64 {
+    let wait = waits.next
+    waits.made += 1
+    waits.next = std.num.min(LONGEST_WAIT, FIRST_WAIT + chance * (wait * 2.0 - FIRST_WAIT))
+    (wait * 1e9).to_i64()
+}
+
+priv fn wait_before_next(mut waits: Waits) needs { std.sys.Clock, std.sys.Random } {
+    // Without randomness the waits stand in the middle of their ranges: worse spread, still apart.
+    let chance = try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0).to_f64() / 18446744073709551616.0 } catch {
+        std.os.Errno { .. } => 0.5
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: next_wait(mut waits, chance) })
+}
+
+/// Sends `ask` until it is answered for good.
+priv fn S3.send(s: S3, move ask: Ask) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let again = Again { method: ask.method, repeats: ask.repeats, contends: ask.contends }
+    let key = ask.key.clone()
+    let request = s.request(move ask, std.sys.Clock.wall())?
+    let waits = Waits { started: std.sys.Clock.now() }
+    loop {
+        let got: Result<http.ClientResponse, http.ClientError> = try {
+            .Ok(http.Client.execute(request)?)
+        } catch {
+            e => .Err(e),
+        }
+        if waits_are_over(waits, std.sys.Clock.now()) || !goes_again(again, got) {
+            match move got {
+                .Ok(answer) => break answer,
+                .Err(e) => fail unanswered(key, e),
+            }
+        }
+        wait_before_next(mut waits)
+    }
+}
+
+/// Why there is no answer.
+priv fn unanswered(key: str, e: http.ClientError) -> S3Error {
+    match e.status() {
+        .Some(_) => S3Error.Malformed { key: key.clone(), detail: e.describe() },
+        .None => S3Error.Unreachable { key: key.clone(), detail: e.describe() },
+    }
+}
+
+/// An answer that is not the one wanted.
+priv fn refused(key: str, answer: http.ClientResponse) -> S3Error {
+    S3Error.Refused { key: key.clone(), status: answer.status, code: s3_error_code(answer.bytes()) }
+}
+
+/// The object `key`, or nothing if there is none.
+pub fn S3.get(
+    s: S3, key: str,
+) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let answer = s.send(Ask { max_answer: s.max_object, ..s.object(.Get, key) })?
+    if answer.is_ok() { return .Some(answer.body) }
+    if answer.status == 404 { return .None }
+    fail refused(key, answer)
+}
+
+/// Stores `bytes` as `key`, over whatever is there.
+pub fn S3.put(
+    s: S3, key: str, move bytes: Vec<u8>,
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let answer = s.send(Ask { body: move bytes, ..s.object(.Put, key) })?
+    if !answer.is_ok() { fail refused(key, answer) }
+}
+
+/// Stores `bytes` as `key` if what is there is what `expect` says, all at once: of two writers one
+/// wins. An answer that never came is this call's error, since the put may have happened.
+pub fn S3.put_if(s: S3, key: str, move bytes: Vec<u8>, expect: S3Expect) -> S3Put
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let (condition, contends) = match expect {
+        .Nothing => (AwsHeader { name: "if-none-match", value: "*" }, false),
+        // S3 answers 409 to one of two such puts at once, which says nothing about the object yet.
+        .Unchanged { etag } => (AwsHeader { name: "if-match", value: etag.clone() }, true),
+    }
+    let ask = Ask { body: move bytes, extra: [move condition], repeats: false, contends, ..s.object(.Put, key) }
+    let answer = s.send(move ask)?
+    if answer.is_ok() { return .Stored { etag: answer.header("etag") ?? "" } }
+    match answer.status {
+        // S3 says 412, some say 304; and 404 where the object to replace is gone.
+        304 | 412 => .Conflict,
+        404 if expect is .Unchanged { .. } => .Conflict,
+        409 if expect is .Nothing => .Conflict,
+        _ => fail refused(key, answer),
+    }
+}
+
+/// Stores every pair of a key and its bytes, [[S3_PUTS_AT_ONCE]] at a time. The first that fails
+/// for good is this call's error, with others stored or not.
+pub fn S3.put_all(
+    s: S3, move items: Vec<(str, Vec<u8>)>,
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    items.reverse()
+    while items.len() > 0 {
+        let keys: Vec<str> = []
+        let requests: Vec<http.ClientRequest> = []
+        let now = std.sys.Clock.wall()
+        while requests.len() < S3_PUTS_AT_ONCE {
+            let (key, bytes) = try { items.pop()? } catch { std.NotFound { .. } => break }
+            requests.push(s.request(Ask { body: move bytes, ..s.object(.Put, key) }, now)?)
+            keys.push(move key)
+        }
+        put_together(move keys, move requests)?
+    }
+}
+
+/// Sends the puts at once, and those to be made again at once again.
+priv fn put_together(move keys: Vec<str>, move requests: Vec<http.ClientRequest>)
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let again = Again { method: .Put, repeats: true, contends: false }
+    let waits = Waits { started: std.sys.Clock.now() }
+    while true {
+        let answers = http.Client.execute_all(requests, S3_PUTS_AT_ONCE)
+        let is_over = waits_are_over(waits, std.sys.Clock.now())
+        let left: u64 = 0
+        for i in 0..answers.len() {
+            if !is_over && goes_again(again, answers[i]) {
+                keys.swap(left, i)
+                requests.swap(left, i)
+                left += 1
+                continue
+            }
+            match answers[i] {
+                .Ok(answer) => if !answer.is_ok() { fail refused(keys[i], answer) },
+                .Err(e) => fail unanswered(keys[i], e),
+            }
+        }
+        if left == 0 { return }
+        keys.truncate(left)
+        requests.truncate(left)
+        wait_before_next(mut waits)
+    }
+}
+
+/// Removes the object `key`, if there is one.
+pub fn S3.delete(s: S3, key: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let answer = s.send(s.object(.Delete, key))?
+    if !answer.is_ok() && answer.status != 404 { fail refused(key, answer) }
+}
+
+/// Every key that begins with `prefix`, in the order of their bytes.
+pub fn S3.list(s: S3, prefix: str) -> Vec<str> needs { http.Client, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let keys: Vec<str> = []
+    let next: Option<str> = .None
+    for _ in 0..MAX_PAGES {
+        let query: Vec<(str, str)> = [("list-type", "2"), ("prefix", prefix.clone())]
+        if next is .Some(token) { query.push(("continuation-token", token.clone())) }
+        let path = if s.base.len() == 0 { "/" } else { s.base.clone() }
+        let ask = Ask {
+            method: .Get, key: prefix.clone(), path: move path, query: aws_query(query), max_answer: MAX_PAGE,
+        }
+        let answer = s.send(move ask)?
+        if !answer.is_ok() { fail refused(prefix, answer) }
+        next = try { s3_page(answer.bytes(), mut keys)? } catch {
+            S3Garbled { at } => fail S3Error.Malformed { key: prefix.clone(), detail: "a listing broken at byte ${at}" }
+        }
+        if next is .None { return keys }
+    }
+    fail S3Error.Malformed { key: prefix.clone(), detail: "a listing without end" }
+}

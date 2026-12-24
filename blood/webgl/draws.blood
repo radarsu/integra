@@ -1,0 +1,335 @@
+/// Draws. A command that sets something writes it down; a draw then carries out what changed since the
+/// last one, and `state.blood` leaves out of that what the context has already.
+///
+/// WebGL2 binds one sampler to each texture unit and has no first instance or base vertex. So the units a
+/// program reads get the samplers its shaders name, and buffers are read from further on.
+namespace ig.webgl
+
+/// `Drawing.pipeline` of one that was refused: what is drawn with it is passed over.
+priv const BROKEN: u32 = 0xFFFF_FFFE
+
+/// What the open pass has set for its next draw.
+@derive(Copy)
+priv struct Drawing {
+    pipeline: u32
+    /// What draws need of the pipeline.
+    program: u32
+    layout: u32
+    input: u32
+    topology: u32
+    first_location: u32
+    reads_vertex_index: bool
+    /// The bind group of each index, its dynamic offsets, and those changed since they were bound.
+    groups: [u32; 8]
+    offsets: [[u32; 8]; 8]
+    offset_counts: [u32; 8]
+    stale: u32
+    /// The groups the layout has, one bit each.
+    wanted: u32
+    /// GL's samplers by the layout's numbers, and whether a unit may need another.
+    samplers: [u32; 32]
+    has_new_samplers: bool
+    buffers: [u32; 8]
+    starts: [u32; 8]
+    index_buffer: u32
+    index_start: u32
+    index_bytes: u32
+    index_kind: u32
+    index_shift: u32
+    /// Whether the vertex array has to be found again, and for which draw it was.
+    has_new_input: bool
+    is_indexed: bool
+    first_instance: u32
+    base_vertex: i32
+}
+
+priv fn nothing_set() -> Drawing {
+    Drawing {
+        pipeline: NONE, program: NONE, layout: NONE, input: 0, topology: 0, first_location: 0
+        reads_vertex_index: false, groups: [NONE; 8], offsets: [[0; 8]; 8], offset_counts: [0; 8], stale: 0
+        wanted: 0, samplers: [0; 32], has_new_samplers: false, buffers: [NONE; 8], starts: [0; 8]
+        index_buffer: NONE, index_start: 0, index_bytes: 0, index_kind: 0, index_shift: 0, has_new_input: true
+        is_indexed: false, first_instance: 0, base_vertex: 0
+    }
+}
+
+// Setting -------------------------------------------------------------------------------------------
+
+priv fn set_pipeline(mut s: Session, index: u32) needs { Gl } {
+    if s.drawing.pipeline == index { return }
+    let at = index.to_u64()
+    if !s.pipelines.items[at].is_answered || s.pipelines.items[at].program == NONE {
+        if !settle_pipeline(mut s, index) {
+            s.drawing.pipeline = BROKEN
+            return
+        }
+    }
+    s.drawing.pipeline = index
+    let program = s.pipelines.items[at].program
+    if s.drawing.program != program {
+        s.drawing.program = program
+        s.drawing.has_new_samplers = true
+        s.drawing.first_location = s.programs.items[program.to_u64()].first_location
+        let vertex = s.programs.items[program.to_u64()].vertex
+        s.drawing.reads_vertex_index = s.codes.items[vertex.to_u64()].reads_vertex_index
+        set_program(mut s.state, s.programs.items[program.to_u64()].raw)
+    }
+    if s.drawing.layout != s.pipelines.items[at].layout { set_layout(mut s, s.pipelines.items[at].layout) }
+    if s.drawing.input != s.pipelines.items[at].vertex {
+        s.drawing.input = s.pipelines.items[at].vertex
+        s.drawing.has_new_input = true
+    }
+    s.drawing.topology = s.pipelines.items[at].topology
+    set_raster(mut s.state, s.pipelines.items[at].raster, s.pipelines.items[at].targets)
+}
+
+/// Takes on another layout: the groups that stand elsewhere in it, or are of another kind, are bound again.
+priv fn set_layout(mut s: Session, layout: u32) {
+    let before = s.drawing.layout
+    let count = s.layouts.items[layout.to_u64()].groups.len()
+    for g in 0..count {
+        let stays = before != NONE && g < s.layouts.items[before.to_u64()].groups.len()
+            && s.layouts.items[before.to_u64()].groups[g] == s.layouts.items[layout.to_u64()].groups[g]
+        if !stays { s.drawing.stale |= 1 << g.to_u32() }
+    }
+    // A group past those of the layout is bound once one has it again.
+    s.drawing.wanted = (1 << count.to_u32()) - 1
+    s.drawing.stale |= ~s.drawing.wanted
+    s.drawing.layout = layout
+}
+
+priv fn set_group(mut s: Session, g: u32, group: u32, offsets: [u32]) {
+    let at = g.to_u64()
+    if g >= MOST_GROUPS || offsets.len() > MOST_OFFSETS.to_u64() {
+        let most = "at most $MOST_GROUPS and $MOST_OFFSETS"
+        return fault(mut s, .SetBindGroup, "group $g with ${offsets.len()} offsets: there are $most")
+    }
+    s.drawing.groups[at] = group
+    s.drawing.offset_counts[at] = offsets.len().to_u32()
+    for i in 0..offsets.len() { s.drawing.offsets[at][i] = offsets[i] }
+    s.drawing.stale |= 1 << g
+}
+
+priv fn set_vertex_buffer(mut s: Session, slot: u32, buffer: u32, offset: u32) {
+    if slot >= MOST_VERTEX_BUFFERS {
+        return fault(mut s, .SetVertexBuffer, "slot $slot of at most $MOST_VERTEX_BUFFERS")
+    }
+    let at = slot.to_u64()
+    if s.drawing.buffers[at] == buffer && s.drawing.starts[at] == offset { return }
+    s.drawing.buffers[at] = buffer
+    s.drawing.starts[at] = offset
+    s.drawing.has_new_input = true
+}
+
+priv fn set_index_buffer(mut s: Session, format: u32, buffer: u32, offset: u32, size: u32) {
+    let of = s.buffers.items[buffer.to_u64()]
+    if of.target != ELEMENT_ARRAY_BUFFER || offset > of.size {
+        let what = "a buffer without INDEX usage, or an offset of $offset past its ${of.size} bytes"
+        return fault(mut s, .SetIndexBuffer, what)
+    }
+    if s.drawing.index_buffer != buffer { s.drawing.has_new_input = true }
+    s.drawing.index_buffer = buffer
+    s.drawing.index_start = offset
+    s.drawing.index_bytes = if size == 0 { of.size - offset } else { std.num.min(size, of.size - offset) }
+    s.drawing.index_kind = if format == 1 { UNSIGNED_SHORT } else { UNSIGNED_INT }
+    s.drawing.index_shift = if format == 1 { 1 } else { 2 }
+}
+
+// Drawing -------------------------------------------------------------------------------------------
+
+priv fn draw(mut s: Session, w: [u32]) needs { Gl } {
+    let (count, instances) = (w[1], w[2])
+    if count == 0 || instances == 0 || !is_ready(mut s, .Draw, false, w[4], 0) { return }
+    Gl.draw(s.drawing.topology, w[3], count, instances)
+}
+
+priv fn draw_indexed(mut s: Session, w: [u32]) needs { Gl } {
+    let (count, instances, first) = (w[1], w[2], w[3])
+    if count == 0 || instances == 0 || !is_ready(mut s, .DrawIndexed, true, w[5], w[4].to_i32()) { return }
+    let shift = s.drawing.index_shift
+    let has = s.drawing.index_bytes >> shift
+    if first > has || count > has - first {
+        return fault(mut s, .DrawIndexed, "$count indices from $first on, of $has")
+    }
+    let offset = s.drawing.index_start + (first << shift)
+    Gl.draw_indexed(s.drawing.topology, count, s.drawing.index_kind, offset, instances)
+}
+
+/// Binds what a draw reads; false, and mostly a fault, if it cannot be drawn.
+@inline
+priv fn is_ready(
+    mut s: Session, op: ig.gpu.Op, is_indexed: bool, first_instance: u32, base_vertex: i32,
+) -> bool needs { Gl } {
+    if s.drawing.pipeline >= BROKEN {
+        if s.drawing.pipeline == NONE && s.pass.is_open { fault(mut s, op, "no pipeline is set") }
+        return false
+    }
+    let stale = s.drawing.stale & s.drawing.wanted
+    if stale != 0 {
+        for g in 0..MOST_GROUPS {
+            if stale >> g & 1 == 1 && !bind_group(mut s, op, g) { return false }
+        }
+    }
+    if s.drawing.has_new_samplers { bind_samplers(mut s) }
+    let is_same = s.drawing.first_instance == first_instance && s.drawing.base_vertex == base_vertex
+        && s.drawing.is_indexed == is_indexed
+    if s.drawing.has_new_input || !is_same {
+        s.drawing.first_instance = first_instance
+        s.drawing.base_vertex = base_vertex
+        s.drawing.is_indexed = is_indexed
+        s.drawing.has_new_input = true
+        if !bind_input(mut s, op) { return false }
+        s.drawing.has_new_input = false
+    }
+    if s.drawing.first_location != 0 {
+        let program = s.drawing.program.to_u64()
+        if s.programs.items[program].first_instance != first_instance {
+            s.programs.items[program].first_instance = first_instance
+            Gl.uniform_uint(s.drawing.first_location, first_instance)
+        }
+    }
+    true
+}
+
+/// Binds what the group at `g` holds where the pipeline's layout has it.
+priv fn bind_group(mut s: Session, op: ig.gpu.Op, g: u32) -> bool needs { Gl } {
+    let group = s.drawing.groups[g.to_u64()].to_u64()
+    let place = s.layouts.items[s.drawing.layout.to_u64()].groups[g.to_u64()]
+    if s.drawing.groups[g.to_u64()] == NONE {
+        fault(mut s, op, "the pipeline reads bind group $g, and none is set")
+        return false
+    }
+    if s.groups.items[group].layout != place.layout {
+        fault(mut s, op, "bind group $g is of another layout than the pipeline's")
+        return false
+    }
+    let next: u64 = 0
+    for i in 0..s.groups.items[group].uniforms.len() {
+        let bound = s.groups.items[group].uniforms[i]
+        let offset = bound.offset
+        if bound.is_dynamic {
+            offset += s.drawing.offsets[g.to_u64()][next]
+            next += 1
+        }
+        let buffer = s.buffers.items[bound.buffer.to_u64()]
+        if buffer.raw == 0 || offset > buffer.room || bound.size > buffer.room - offset
+            || offset & (s.caps.uniform_alignment - 1) != 0
+        {
+            let of = "a buffer that has ${buffer.room}, or was destroyed"
+            fault(mut s, op, "bind group $g reads ${bound.size} bytes at $offset of $of")
+            return false
+        }
+        set_uniforms(
+            mut s.state, place.uniform + i.to_u32(), UniformRange { buffer: buffer.raw, offset, size: bound.size },
+        )
+    }
+    if next != s.drawing.offset_counts[g.to_u64()].to_u64() {
+        fault(mut s, op, "bind group $g takes $next dynamic offsets, not ${s.drawing.offset_counts[g.to_u64()]}")
+        return false
+    }
+    let count = s.groups.items[group].textures.len()
+    // The unit that is active goes first: one change of unit less.
+    let active = s.state.unit.wrapping_sub(place.texture).to_u64()
+    if active < count && !bind_group_texture(mut s, op, group, place.texture, active) { return false }
+    for i in 0..count { if !bind_group_texture(mut s, op, group, place.texture, i) { return false } }
+    for i in 0..s.groups.items[group].samplers.len() {
+        let raw = s.samplers.items[s.groups.items[group].samplers[i].to_u64()]
+        let slot = place.sampler.to_u64() + i
+        if s.drawing.samplers[slot] != raw {
+            s.drawing.samplers[slot] = raw
+            s.drawing.has_new_samplers = true
+        }
+    }
+    s.drawing.stale &= ~(1u32 << g)
+    true
+}
+
+@inline
+priv fn bind_group_texture(mut s: Session, op: ig.gpu.Op, group: u64, unit: u32, i: u64) -> bool needs { Gl } {
+    let bound = s.groups.items[group].textures[i]
+    let texture = s.textures.items[bound.texture.to_u64()]
+    if texture.raw == 0 {
+        fault(mut s, op, "a texture it reads was destroyed")
+        return false
+    }
+    if bind_sampled(mut s.state, unit + i.to_u32(), texture, bound.base, bound.last) {
+        s.textures.items[bound.texture.to_u64()].base = bound.base
+        s.textures.items[bound.texture.to_u64()].last = bound.last
+    }
+    true
+}
+
+/// Gives each unit the program reads the sampler its shaders read it with; none where they only fetch
+/// texels, which leaves the texture's own settings to hold.
+priv fn bind_samplers(mut s: Session) needs { Gl } {
+    s.drawing.has_new_samplers = false
+    let program = s.drawing.program.to_u64()
+    let left = s.programs.items[program].links.units
+    while left != 0 {
+        let unit = left.trailing_zeros()
+        left &= left - 1
+        let slot = s.programs.items[program].links.samplers[unit.to_u64()]
+        set_sampler(mut s.state, unit, if slot == NO_SAMPLER { 0 } else { s.drawing.samplers[slot.to_u64()] })
+    }
+}
+
+/// Binds the vertex array the draw reads, made if there is none yet.
+priv fn bind_input(mut s: Session, op: ig.gpu.Op) -> bool needs { Gl } {
+    let drawing = s.drawing
+    let input = drawing.input.to_u64()
+    if drawing.base_vertex != 0 && drawing.reads_vertex_index {
+        lacks(mut s, op, "base vertex for shaders that ask for the vertex index")
+        return false
+    }
+    let key = ArrayKey { layout: drawing.input, count: 0, index: 0, buffers: [0; 8], starts: [0; 8] }
+    if drawing.is_indexed {
+        key.index = if drawing.index_buffer == NONE { 0 } else { s.buffers.items[drawing.index_buffer.to_u64()].raw }
+        if key.index == 0 {
+            fault(mut s, op, "no index buffer is set, or it was destroyed")
+            return false
+        }
+        s.buffers.items[drawing.index_buffer.to_u64()].is_in_array = true
+    }
+    let (by_vertex, by_instance) = (s.vertex_layouts[input].by_vertex, s.vertex_layouts[input].by_instance)
+    key.count = s.vertex_layouts[input].count
+    for slot in 0..key.count {
+        let bit = 1u32 << slot
+        if (by_vertex | by_instance) & bit == 0 { continue }
+        let at = slot.to_u64()
+        let buffer = drawing.buffers[at]
+        if buffer == NONE || s.buffers.items[buffer.to_u64()].raw == 0 {
+            fault(mut s, op, "the pipeline reads vertex buffer $slot, and none is set or it was destroyed")
+            return false
+        }
+        if s.buffers.items[buffer.to_u64()].target != ARRAY_BUFFER {
+            fault(mut s, op, "vertex buffer $slot has INDEX usage: WebGL2 keeps index buffers apart")
+            return false
+        }
+        let steps = if by_instance & bit != 0 { drawing.first_instance.to_i64() } else { drawing.base_vertex.to_i64() }
+        let start = drawing.starts[at].to_i64() + steps * s.vertex_layouts[input].strides[at].to_i64()
+        if start < 0 || start > 0x7FFF_FFFF {
+            fault(mut s, op, "vertex buffer $slot is read from $start on")
+            return false
+        }
+        s.buffers.items[buffer.to_u64()].is_in_array = true
+        key.buffers[at] = s.buffers.items[buffer.to_u64()].raw
+        key.starts[at] = start.to_u32()
+    }
+    if key.index == 0 && by_vertex | by_instance == 0 {
+        let empty = s.state.empty_array
+        set_vertex_array(mut s.state, empty)
+        return true
+    }
+    let array = array_of(mut s.arrays, key)
+    if array != 0 {
+        set_vertex_array(mut s.state, array)
+        return true
+    }
+    let made = make_array(mut s.state, s.vertex_layouts[input], key)
+    let evicted = keep_array(mut s.arrays, key, made)
+    if evicted != 0 {
+        forget_vertex_array(mut s.state, evicted)
+        Gl.delete(.VertexArray, evicted)
+    }
+    true
+}

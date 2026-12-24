@@ -1,0 +1,314 @@
+/// Painting a frame: the laid-out tree walked with each node's state, its entrances, leavings and fades, the
+/// sounds it calls for, and the keep-clear zones it must stay out of.
+namespace ig.ui
+
+/// What places a node: its `at` and its `translate`, as bound.
+@derive(Copy)
+priv struct Spot { at: ig.math.Vec2 = .{}, by: ig.math.Vec2 = .{} }
+
+/// Animation state of one node.
+@derive(Copy)
+priv struct NodeState {
+    seen: bool = false
+    opacity: f32 = 0.0
+    value: f32 = 0.0
+    target: f32 = 0.0
+    trail: f32 = 0.0
+    hold: f32 = 0.0
+    /// A bar's `rise`: seconds since it last climbed (its value rose, or its fill was still on the way up), and
+    /// how strong the light on its leading end is (0..1).
+    rose: f32 = std.f32.INFINITY
+    glint: f32 = 0.0
+    flash: f32 = 0.0
+    flash_was: bool = false
+    /// The number `flash` names, as it was the last frame it was painted (`flash_on`).
+    flash_last: f64 = 0.0
+    /// The node's `reset` value last frame.
+    reset: f32 = 0.0
+    /// The last frame it was painted shown (not hidden, nor left out by `present`), seconds since its entrance
+    /// (`enter`) began, and whether the entrance has shown it yet (past its delay).
+    shown_in: u64 = 0
+    entered: f32 = 0.0
+    entrance_shown: bool = false
+    /// In the layout: `present`, or leaving (`leave`) and not yet gone. And seconds since `present` turned
+    /// false (0 while it holds).
+    staying: bool = false
+    left: f32 = 0.0
+    /// Where it was last placed while shown: its `at` and its `translate`, as bound then.
+    placed: Spot = .{}
+}
+
+/// What a node is painted within.
+@derive(Copy)
+priv struct Above {
+    /// Its parent's top left, and where that lands: the same but for entrances under way.
+    origin: ig.math.Vec2 = .{}
+    landed: ig.math.Vec2 = .{}
+    opacity: f32 = 1.0
+    /// The opacity its parents are to have, the easing apart: 0 when hidden.
+    shown: f32 = 1.0
+    /// One of them started over.
+    restart: bool = false
+    /// The keep-clear zones they may cover.
+    allowed: u64 = 0
+}
+
+/// Less opaque than this is not shown.
+priv const SEEN: f32 = 0.002
+
+/// What a node's effects are this frame, read from the values.
+@derive(Copy)
+priv struct Read {
+    target: f32
+    value: f32
+    flashing: bool
+    /// With `flash_on`, the number `flash` names.
+    watched: f64
+    pulsing: bool
+    reset: f32
+}
+
+/// How a node is drawn this frame: what `draw` is told of it.
+@derive(Copy)
+priv struct Pose {
+    /// As laid out and moved, and how much an entrance has it grown about its middle (1: as laid out).
+    rect: Rect = .{}
+    grow: f32 = 1.0
+    opacity: f32
+    value: f32
+    trail: f32
+    /// Where a bar with a `rise` is climbing to, and how strong the light on its leading end is (0..1).
+    climbs_to: f32
+    glint: f32
+    flash: f32
+}
+
+priv fn moved_to(state: f32, target: f32, tau: f32, dt: f32) -> f32 {
+    if tau <= 0.0 { target } else { state + (target - state) * ig.math.approach(dt, tau) }
+}
+
+/// Paints node `at` and what is under it.
+priv fn paint(mut k: Kept, s: Scene, at: u64, above: Above) {
+    let node = s.doc.nodes[at]
+    let spec = node.spec
+    // Out of the layout (`present` false), unless it is leaving and not gone yet.
+    let present = if spec.present is .Some(c) { holds_in(c, s, mut k.report.warnings) } else { true }
+    if spec.style.display == .None || !(present || k.states[node.state].staying) { return }
+    let laid = if k.laid is .Some(l) { l.tree.placed(at) } else { return }
+    let state = k.states[node.state]
+    let read = read_of(spec, s, mut k.report.warnings)
+    state.placed = placement(spec, state, above.shown * read.target > 0.0, s, mut k.report.warnings)
+    let rect = put(spec, laid, above.origin, state.placed, s)
+    let landed = put(spec, laid, above.landed, state.placed, s)
+    // A label goes where it was placed this frame, from its parent's top left (or nowhere).
+    let left_out = false
+    if spec.label is .Some(_) {
+        let spot = k.labels.at[node.ordinal]
+        left_out = spot.out
+        rect = .{ x: above.origin.x + spot.offset.x, y: above.origin.y + spot.offset.y, ..rect }
+        landed = .{ x: above.landed.x + spot.offset.x, y: above.landed.y + spot.offset.y, ..landed }
+    }
+    let restart = above.restart || (state.seen && read.reset != state.reset)
+    if !state.seen || restart { state.start_over(read) }
+    let flash_starts = state.step(read, spec, s.dt)
+    // An optional label with no room is drawn nowhere, as though hidden.
+    let shown = if left_out { 0.0 } else { above.shown * read.target }
+    let entrance = state.enter(spec.enter, shown, restart, k.frames, s.dt)
+    if shown > SEEN { state.shown_in = k.frames }
+    k.states[node.state] = state
+    // A leaving: how far gone (it gathers speed as it goes).
+    let gone = if spec.leave is .Some(leave) && !present { leave.gone(state.left) } else { 0.0 }
+    let pulse = if read.pulsing {
+        0.55 + 0.45 * (0.5 + 0.5 * ig.math.cos(std.f32.TAU * spec.pulse_rate * k.clock))
+    } else { 1.0 }
+    let opacity = if left_out { 0.0 } else { above.opacity * state.opacity * pulse * entrance.faded * (1.0 - gone) }
+    if spec.sound is .Some(sound) && shown > SEEN && (if sound.on == .Enter { entrance.shows } else { flash_starts }) {
+        k.paint.sounds.push(Sound { event: sound.event.clone(), volume: sound.volume, node: node.key.clone() })
+    }
+    // Reports say where it lands, not where an entrance has it on the way.
+    let grow: f32 = 1.0
+    if spec.enter is .Some(enter) {
+        rect.x += enter.from[0] * (1.0 - entrance.moved) * s.scale
+        rect.y += enter.from[1] * (1.0 - entrance.moved) * s.scale
+        if enter.scale != 1.0 { grow = 1.0 + (enter.scale - 1.0) * (1.0 - entrance.moved) }
+    }
+    if spec.leave is .Some(leave) {
+        rect.x += leave.to[0] * gone * gone * s.scale
+        rect.y += leave.to[1] * gone * gone * s.scale
+    }
+    let allowed = above.allowed | node.may_cover
+    let before = k.paint.quads.len()
+    if opacity > SEEN {
+        let filled = entrance.moved.min(1.0)
+        draw(mut k, s, at, .{
+            rect, grow, opacity, value: state.value * filled, trail: state.trail * filled,
+            climbs_to: state.target * filled, glint: state.glint, flash: state.flash,
+        })
+    }
+    if k.paint.quads.len() > before && shown > SEEN {
+        // What it covers: its rectangle as grown; a text growing in, its glyphs as grown (they grow about its
+        // rectangle's centre, and seldom fill it).
+        let drawn = if spec.kind == .Text && grow != 1.0 { bounds(k.paint.quads[before..]) } else { rect.grown(grow) }
+        check_place(node.key, drawn, allowed, k.zones, s, mut k.report.warnings)
+    }
+    if spec.id is .Some(id) { report_node(mut k, id, landed, opacity) }
+    // What is under a text is not laid out.
+    if node.text is .Some(_) { return }
+    let under = Above {
+        origin: ig.math.vec2(rect.x, rect.y), landed: ig.math.vec2(landed.x, landed.y), opacity, shown, restart,
+        allowed,
+    }
+    let child = at + 1
+    while child < node.end {
+        paint(mut k, s, child, under)
+        child = s.doc.nodes[child].end
+    }
+}
+
+/// The opacity a node of `spec` is to have this frame, by its `opacity` and `visible`.
+priv fn target_of(spec: NodeSpec, s: Scene, mut warnings: Vec<str>) -> f32 {
+    let opacity = number_in(spec.opacity, s, mut warnings).clamp(0.0, 1.0)
+    let visible = if spec.visible is .Some(c) { holds_in(c, s, mut warnings) } else { true }
+    if visible { opacity } else { opacity * 0.0 }
+}
+
+priv fn read_of(spec: NodeSpec, s: Scene, mut warnings: Vec<str>) -> Read {
+    let read = Read {
+        target: target_of(spec, s, mut warnings), value: 0.0, flashing: false, watched: 0.0, pulsing: false, reset: 0.0,
+    }
+    if spec.flash is .Some(c) {
+        if spec.flash_on is .None { read.flashing = holds_in(c, s, mut warnings) } else {
+            read.watched = if read_in(c.bound, s, mut warnings) is .Some(v) { v.number() } else { 0.0 }
+        }
+    }
+    if spec.pulse is .Some(c) { read.pulsing = holds_in(c, s, mut warnings) }
+    if spec.kind == .Bar || spec.kind == .Ring { read.value = number_in(spec.value, s, mut warnings).clamp(0.0, 1.0) }
+    if spec.reset is .Some(n) { read.reset = number_in(n, s, mut warnings) }
+    read
+}
+
+/// What places a node this frame: as bound while it is `shown` (and the first time it is painted); hidden, where
+/// it was last shown, so it fades out there (what places it may have moved on already: a mark hidden is put at
+/// 0, 0).
+priv fn placement(spec: NodeSpec, state: NodeState, shown: bool, s: Scene, mut warnings: Vec<str>) -> Spot {
+    let spot = Spot {}
+    if spec.at is .Some(p) { spot.at = .{ x: number_in(p.x, s, mut warnings), y: number_in(p.y, s, mut warnings) } }
+    if spec.translate is .Some(p) {
+        spot.by = .{ x: number_in(p.x, s, mut warnings), y: number_in(p.y, s, mut warnings) }
+    }
+    if shown || !state.seen { spot } else { state.placed }
+}
+
+/// A node of `spec` laid out as `laid` in what starts at `origin`, put where its `at` and `translate` say.
+priv fn put(spec: NodeSpec, laid: Placed, origin: ig.math.Vec2, spot: Spot, s: Scene) -> Rect {
+    let r = rect(origin.x + laid.at.x, origin.y + laid.at.y, laid.size.x, laid.size.y)
+    if spec.at is .Some(_) {
+        let (x, y) = (spot.at.x * s.viewport.x - spec.pivot[0] * r.w, spot.at.y * s.viewport.y - spec.pivot[1] * r.h)
+        r.x = x.clamp(0.0, (s.viewport.x - r.w).max(0.0)).round()
+        r.y = y.clamp(0.0, (s.viewport.y - r.h).max(0.0)).round()
+    }
+    if spec.translate is .Some(_) {
+        r.x += spot.by.x * s.scale
+        r.y += spot.by.y * s.scale
+    }
+    r
+}
+
+/// What is shown is as `read` says at once: painted for the first time, or started over.
+priv fn NodeState.start_over(mut state: NodeState, read: Read) {
+    state = NodeState {
+        opacity: if state.seen { state.opacity } else { read.target },
+        shown_in: if state.seen { state.shown_in } else { 0 },
+        entered: if state.seen { state.entered } else { 0.0 },
+        entrance_shown: state.seen && state.entrance_shown,
+        seen: true, value: read.value, target: read.value, trail: read.value, flash_was: read.flashing,
+        flash_last: read.watched, reset: read.reset, staying: state.staying, left: state.left, placed: state.placed,
+    }
+}
+
+/// Eases it on by `dt` towards what is read; whether its flash starts.
+priv fn NodeState.step(mut state: NodeState, read: Read, spec: NodeSpec, dt: f32) -> bool {
+    let value = read.value
+    state.opacity = moved_to(state.opacity, read.target, spec.fade, dt)
+    if spec.rise is .Some(rise) && value > state.value {
+        // Climbing: a steady pace, so a value rising by the tick grows as one stroke.
+        state.value = (state.value + rise.rate * dt).min(value)
+    } else { state.value = moved_to(state.value, value, spec.ease, dt) }
+    if spec.rise is .Some(rise) {
+        let climbing = value > state.target + 1e-6 || state.value < value - 1e-4
+        state.rose = if climbing { 0.0 } else { state.rose + dt }
+        let fade = rise.glint.fade
+        state.glint = moved_to(state.glint, if state.rose < fade { 1.0 } else { 0.0 }, fade / 3.0, dt)
+    }
+    if spec.trail is .Some(trail) {
+        if value < state.target - 1e-4 { state.hold = trail.delay }
+        // Rising, it keeps to the fill as drawn: what a drop took stands behind the fill, and nothing ever
+        // stands ahead of it.
+        if value >= state.trail { state.trail = state.value } else if state.hold > 0.0 { state.hold -= dt } else {
+            state.trail = (state.trail - trail.rate * dt).max(value)
+        }
+    }
+    state.target = value
+    let starts = false
+    // Another node of its key may watch something else: only what this one reads is remembered.
+    if spec.flash_on is .Some(on) {
+        starts = on.sees(read.watched - state.flash_last)
+        state.flash_last = read.watched
+    } else if spec.flash is .Some(_) {
+        starts = read.flashing && !state.flash_was
+        state.flash_was = read.flashing
+    }
+    if starts { state.flash = 1.0 }
+    state.flash = (state.flash - dt / spec.flash_time.max(0.01)).max(0.0)
+    starts
+}
+
+/// How far in an entrance is (`moved`, past 1 while `back` overshoots), how faded in, and whether this is the
+/// first frame it shows its node (its sound's).
+@derive(Copy)
+priv struct Entrance { moved: f32 = 1.0, faded: f32 = 1.0, shows: bool = false }
+
+priv fn NodeState.enter(
+    mut state: NodeState, enter: Option<Enter>, shown: f32, restart: bool, frame: u64, dt: f32,
+) -> Entrance {
+    let .Some(e) = enter else { return .{} }
+    // It comes into view: shown where it was not, or started over (`reset`).
+    if shown > SEEN && (state.shown_in + 1 != frame || restart) {
+        state.entered = 0.0
+        state.entrance_shown = false
+    } else { state.entered += dt }
+    let t = ((state.entered - e.delay) / e.time.max(1e-3)).clamp(0.0, 1.0)
+    let started = state.entered >= e.delay
+    let shows = started && shown > SEEN && !state.entrance_shown
+    state.entrance_shown = state.entrance_shown || shows
+    .{
+        moved: e.curve.at(t), faded: if !started { 0.0 } else if e.fade { 1.0 - (1.0 - t) * (1.0 - t) } else { 1.0 },
+        shows,
+    }
+}
+
+/// Reports the node `id`, written over last frame's report of it where that is in the same place.
+priv fn report_node(mut k: Kept, id: str, rect: Rect, opacity: f32) {
+    let i = k.reported
+    k.reported += 1
+    if i < k.report.nodes.len() && k.report.nodes[i].id == id {
+        k.report.nodes[i].rect = rect
+        k.report.nodes[i].opacity = opacity
+        return
+    }
+    k.report.nodes.truncate(i)
+    k.report.nodes.push(NodeReport { id: id.clone(), rect, opacity })
+}
+
+priv fn check_place(key: str, r: Rect, allowed: u64, zones: [Rect], s: Scene, mut warnings: Vec<str>) {
+    if r.x < -0.5 || r.y < -0.5 || r.right() > s.viewport.x + 0.5 || r.bottom() > s.viewport.y + 0.5 {
+        warnings.push("$key is partly off screen")
+    }
+    for i in 0..zones.len() {
+        let z = zones[i]
+        let (across, down) = (r.right().min(z.right()) - r.x.max(z.x), r.bottom().min(z.bottom()) - r.y.max(z.y))
+        if across > 0.5 && down > 0.5 && allowed >> i.to_u32() & 1 == 0 {
+            warnings.push("$key covers keep-clear zone `${s.doc.keep_clear[i].name}`")
+        }
+    }
+}

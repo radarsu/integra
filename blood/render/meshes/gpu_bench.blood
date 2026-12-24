@@ -1,0 +1,294 @@
+/// `blood run render --release -- mesh-gpu-bench [culling|layers|phases] [rounds]`: what meshes cost a real GPU (a
+/// software adapter's times are its emulation's): sets culled, hidden or not and in few or in many; a scan with an
+/// overlay or without; the prepass in one phase or two. The same work as the Rust's `retained_culling_cost`,
+/// `layered_draw_gpu_cost` and `two_phase_occlusion_gpu_cost`.
+namespace ig.render
+
+/// How long each pass took, over the frames looked at.
+priv struct PassSamples { names: Vec<str> = [], times: Vec<Vec<f32>> = [] }
+
+priv fn PassSamples.add(mut p: PassSamples, name: str, ms: f32) {
+    for i in 0..p.names.len() {
+        if p.names[i] == name {
+            p.times[i].push(ms)
+            return
+        }
+    }
+    p.names.push(name.clone())
+    p.times.push([ms])
+}
+
+priv fn PassSamples.add_frame(mut p: PassSamples, frame: FrameTimes) {
+    p.add("total", frame.total_ms)
+    for pass in frame.passes { p.add(pass.pass, pass.ms) }
+}
+
+/// The median of each pass, under `title`.
+priv fn PassSamples.write(mut p: PassSamples, title: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$title:\n")?
+    for i in 0..p.names.len() {
+        std.sys.Stdio.write_out("  ${p.names[i]}: ${percentile_of(mut p.times[i], 0.5)} ms\n")?
+    }
+}
+
+/// The sample that `share` of them are no more than.
+priv fn percentile_of(mut samples: Vec<f32>, share: f32) -> f32 requires samples.len() > 0 {
+    std.slice.sort_f32(mut samples)
+    samples[((samples.len() - 1).to_f32() * share).round().to_u64()]
+}
+
+/// All of it, or the one part called `only`.
+priv fn run_mesh_gpu_bench(only: str, rounds: u64)
+    needs { std.sys.Stdio, ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, ig.gpu.Refused } {
+    if only == "" || only == "culling" { bench_gpu_culling(rounds * 2)? }
+    if only == "" || only == "layers" { bench_layers(rounds)? }
+    if only == "" || only == "phases" { bench_phases(rounds)? }
+}
+
+// Sets culled ----------------------------------------------------------------------------------------
+
+/// `count` instances side by side, 300 metres ahead.
+priv fn bench_wall(count: u64) -> InstanceSet {
+    let side = count.to_f32().sqrt().ceil()
+    let across = side.to_u64()
+    let list: Vec<MeshInstance> = [
+        standing(.{ x: (i % across).to_f32() - side * 0.5, y: (i / across).to_f32() - side * 0.5, z: -300.0 }, 1.0)
+        for i in 0..count
+    ]
+    InstanceSet.new(vec4(0.0, 0.0, 0.0, 0.25), list)
+}
+
+/// Within `half` of the eye's line of sight.
+priv fn bench_view(half: f32) -> MeshView {
+    MeshView.new([
+        vec4(1.0, 0.0, 0.0, half), vec4(-1.0, 0.0, 0.0, half), vec4(0.0, 1.0, 0.0, half), vec4(0.0, -1.0, 0.0, half)
+        vec4(0.0, 0.0, 1.0, 1000.0), vec4(0.0, 0.0, -1.0, 0.0)
+    ])
+}
+
+/// The culling alone, eight times a frame so that the small sets are measured too.
+priv fn bench_gpu_culling(rounds: u64)
+    needs { std.sys.Stdio, ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, ig.gpu.Refused } {
+    let core = Core.new(open_headless()?, ShaderLibrary.load(), .{ settings: Settings { shadow_resolution: 64 } })
+    let profiler = Profiler.new(mut core, true)
+    std.sys.Stdio.write_out("${core.gpu.info.name}\n")?
+    if !profiler.timed() { std.sys.Stdio.write_out("it tells no times\n")? }
+    let culling = Culling.new(mut core)
+    let held = Held {}
+    let side = Size { width: 64, height: 64 }
+    let depth = held.target(mut core, "bench depth", side, .Rgba16Float)
+    // What hides everything, five metres off.
+    let encoder = core.gpu.encoder("bench depth")
+    let hiding = encoder.render_pass(.{
+        label: "bench depth", color: [.{ view: depth.view, load: .Clear(.{ r: 0.0, g: 0.0, b: 1.0, a: 5.0 }) }]
+    })
+    hiding.end(mut encoder)
+    core.gpu.submit(move encoder)
+    culling.resize(mut core, .Some(depth.view), side)
+    let frame: u64 = 0
+    for count: u64 in [64u64, 4096, 65536] {
+        if !profiler.timed() { break }
+        let set = bench_wall(count)
+        let instances = core.buffer_of("bench instances", ig.gpu.BufferUsage.STORAGE, set.data)
+        let spheres: Vec<ig.math.Vec4> = [c.sphere for c in set.clusters]
+        let clusters = core.buffer_of("bench clusters", ig.gpu.BufferUsage.STORAGE, spheres)
+        for slots: u64 in [2u64, 6] {
+            for case in ["visible", "narrow", "occluded"] {
+                let occlusion = case == "occluded"
+                let half = if case == "narrow" { count.to_f32().sqrt() / 8.0 } else { 1000.0 }
+                let views: Vec<MeshView> = [bench_view(half) for _ in 0..slots]
+                culling.begin(slots, true, CullCamera {
+                    view: ig.math.Mat4.IDENTITY, scale: .{ x: 1.0, y: 1.0 }, occlusion, temporal: false
+                    eye: ig.math.Vec3.ZERO, depth_eye: ig.math.Vec3.ZERO
+                })
+                let _ = culling.add(
+                    mut core, 0, instances, .Some(clusters), .None, set
+                    CullLevels { bounds: [count.to_u32(), 0, 0, 0] }, [CullDraw { level: 0, indices: 3 }],
+                )
+                culling.finish(mut core, views, SWAY_MARGIN)
+                let samples: Vec<f32> = []
+                for round in 0..rounds {
+                    frame += 1
+                    profiler.begin()
+                    let encoder = core.gpu.encoder("bench")
+                    for _ in 0..8 {
+                        culling.encode_frustum(mut core, mut encoder, mut profiler)
+                        culling.encode_main(mut core, mut encoder, mut profiler, occlusion, .None)
+                    }
+                    profiler.finish(mut encoder, FrameStats { frame })
+                    core.gpu.submit(move encoder)
+                    profiler.submitted(mut core)
+                    core.gpu.wait()
+                    profiler.collect(mut core)
+                    let .Some(times) = profiler.gpu_times() else { continue }
+                    if round < rounds / 4 || times.frame != frame { continue }
+                    let sum: f32 = 0.0
+                    for pass in times.passes { sum += pass.ms }
+                    samples.push(sum / 8.0)
+                }
+                if samples.is_empty() { continue }
+                let (half_of, most) = (percentile_of(mut samples, 0.5), percentile_of(mut samples, 0.95))
+                std.sys.Stdio.write_out(
+                    "cull $case, instances $count, views $slots: p50 $half_of ms, p95 $most ms\n",
+                )?
+            }
+        }
+        culling.forget(mut core, 0)
+        core.gpu.destroy_buffer(instances)
+        core.gpu.destroy_buffer(clusters)
+    }
+    core.print_errors()
+    let Core { gpu, .. } = move core
+    gpu.close()
+}
+
+// Whole frames ---------------------------------------------------------------------------------------
+
+/// A bumpy ball like a scan's, `columns` cells round and `rows` from pole to pole.
+priv fn bench_ball(columns: u32, rows: u32) -> Triangles {
+    let t = Triangles { vertices: [], indices: [] }
+    for y in 0..rows + 1 {
+        for x in 0..columns + 1 {
+            let u = x.to_f32() / columns.to_f32()
+            let v = y.to_f32() / rows.to_f32()
+            let (s, c) = ig.math.sin_cos(v * std.f32.PI)
+            let (a, b) = ig.math.sin_cos(u * std.f32.PI * 2.0)
+            let normal = ig.math.Vec3 { x: s * b, y: c, z: s * a }
+            let (bump, _) = ig.math.sin_cos(u * 37.0 + v * 19.0)
+            t.vertices.push(MeshVertex {
+                position: normal.scale(0.8 + 0.07 * bump), normal, color: ig.math.Vec3.splat(1.0)
+                params: .{ x: u, y: v, z: 0.0 }
+            })
+            if x == columns || y == rows { continue }
+            let i = y * (columns + 1) + x
+            let j = i + columns + 1
+            for k in [i, i + 1, j, i + 1, j + 1, j] { t.indices.push(k) }
+        }
+    }
+    t
+}
+
+/// 64 of them on a square before the camera.
+priv fn bench_square() -> Vec<MeshInstance> {
+    [
+        MeshInstance {
+            gloss: 0.0, ..standing(.{ x: (i % 8).to_f32() * 2.4 - 8.4, y: 1.0, z: -(i / 8).to_f32() * 2.4 }, 1.0)
+        } for i in 0..64
+    ]
+}
+
+/// A renderer of `size`, its passes timed; and `set` before its camera, behind `boxes`.
+priv fn bench_renderer(size: Size, shadow_resolution: u32) -> Renderer
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let settings = Settings {
+        msaa: false, shadow_resolution, image_samples: 1, clouds: .Off
+        gpu_timing: true
+    }
+    Renderer.headless(size, .{ settings, switches: Switches { shadow_cache: false, shadow_stagger: false } })?
+}
+
+priv fn bench_shown(set: MeshInstancesId, move boxes: Vec<Instance>) -> SceneFrame {
+    SceneFrame {
+        camera: .{
+            eye: ig.math.vec3(0.0, 5.0, 16.0), target: ig.math.vec3(0.0, 1.0, -8.0), fov_y: 1.0, near: 0.1, far: 100.0
+        }
+        lighting: Lighting.studio(), meshes: [.Retained(set)], boxes
+    }
+}
+
+/// Draws `shown`, waits for it, and adds what its passes took where it is `kept`.
+priv fn Renderer.bench_draw(mut r: Renderer, shown: SceneFrame, kept: bool, mut samples: PassSamples)
+    needs { ig.gpu.Driver } {
+    r.draw(shown.frame([]))
+    r.core.gpu.flush()
+    r.core.gpu.wait()
+    r.meshes.statics.culling.collect(mut r.core)
+    if r.gpu_times() is .Some(times) { if kept { samples.add_frame(times) } }
+}
+
+/// Waits until every pipeline asked for is drawn with.
+priv fn Renderer.bench_settle(mut r: Renderer) needs { ig.gpu.Driver } {
+    while !r.core.world_whole() {
+        let _ = r.prepare_world()
+        r.advance()
+        r.core.gpu.wait()
+    }
+}
+
+/// The prepass in one phase and in two, taking turns, of what is hidden and what is not.
+priv fn bench_phases(rounds: u64)
+    needs { std.sys.Stdio, ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, ig.gpu.Refused } {
+    let r = bench_renderer(.{ width: 960, height: 540 }, 256)?
+    let numbers = Lcg { state: 7 }
+    let maps = r.meshes.statics.add_maps(mut r.core, numbers.maps(256)) ?? return
+    for size in [Size { width: 960, height: 540 }, Size { width: 1920, height: 1080 }] {
+        r.resize(size)
+        for (columns, rows) in [(48u32, 16u32), (96, 32), (192, 64)] {
+            let t = bench_ball(columns, rows)
+            let mesh = r.meshes.statics.upload_textured(mut r.core, t.vertices, t.indices, maps) ?? return
+            let set = r.meshes.statics.retain(mut r.core, mesh, bench_square())
+            for occluded in [false, true] {
+                let wall = Instance.new(
+                    ig.math.vec3(0.0, 4.0, 7.0), ig.math.vec3(14.0, 6.0, 0.5), ig.math.Vec3.splat(0.3),
+                )
+                let boxes: Vec<Instance> = if occluded { [wall] } else { [] }
+                let shown = bench_shown(set, boxes)
+                let samples = [PassSamples {}, PassSamples {}]
+                let phases: u32 = 1
+                for round in 0..rounds {
+                    for mode in [round % 2, 1 - round % 2] {
+                        if mode == 0 { r.meshes.statics.culling.forget_history() }
+                        r.bench_draw(shown, round >= rounds / 5, mut samples[mode])
+                        if mode == 1 && r.meshes.statics.culling.is_two_phase() { phases = 2 }
+                    }
+                }
+                let what = "${if occluded { "occluded" } else { "open" }}, ${t.indices.len() / 3 * 64} triangles"
+                let at = "${size.width} by ${size.height}"
+                samples[0].write("nothing predicted, $what, $at")?
+                samples[1].write("predicted by the last frame ($phases phases), $what, $at")?
+            }
+        }
+    }
+    r.core.print_errors()
+    r.close()
+}
+
+/// A scan and the same one with an overlay tiled and turned over its maps, taking turns.
+priv fn bench_layers(rounds: u64)
+    needs { std.sys.Stdio, ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, ig.gpu.Refused } {
+    let r = bench_renderer(.{ width: 1920, height: 1080 }, 1024)?
+    let numbers = Lcg { state: 8 }
+    let maps = r.meshes.statics.add_maps(mut r.core, numbers.maps(1024)) ?? return
+    let overlay = r.meshes.statics.add_maps(mut r.core, numbers.maps(1024)) ?? return
+    let t = bench_ball(192, 64)
+    r.core.pipelines.warm(mut r.core.gpu)
+    r.core.gpu.wait()
+    let (before, _) = r.core.pipelines.count()
+    let plain = r.meshes.statics.upload_textured(mut r.core, t.vertices, t.indices, maps) ?? return
+    let layer: Vec<ig.math.Vec2> = [.{ x: v.params.y * 6.0, y: v.params.x * 4.0 } for v in t.vertices]
+    let start = std.perf.now_ns()
+    let layered = r.meshes.statics.upload_layered(mut r.core, t.vertices, t.indices, maps, overlay, layer) ?? return
+    r.bench_settle()
+    let took = (std.perf.now_ns() - start).to_f64() / 1e6
+    let (after, _) = r.core.pipelines.count()
+    std.sys.Stdio.write_out("pipelines: $before without an overlay, $after with one (made in $took ms)\n")?
+    let sets = [
+        r.meshes.statics.retain(mut r.core, plain, bench_square())
+        r.meshes.statics.retain(mut r.core, layered, bench_square())
+    ]
+    let samples = [PassSamples {}, PassSamples {}]
+    for round in 0..rounds {
+        for kind in [round % 2, 1 - round % 2] {
+            r.bench_draw(bench_shown(sets[kind], []), round >= rounds / 5, mut samples[kind])
+        }
+    }
+    samples[0].write("a scan, ${t.indices.len() / 3 * 64} triangles")?
+    samples[1].write("the same with an overlay")?
+    r.core.print_errors()
+    r.close()
+}

@@ -1,0 +1,326 @@
+/// Elementary functions (sines, arc tangents, exponentials, powers) the rules may call.
+///
+/// Made of IEEE-754 basic operations only (`+ - * /`, `sqrt`, rounding to an integer), carried in
+/// `f64` and rounded to `f32` once, so they are bit-identical on every target and within an ulp or
+/// so of the exact value. One shape serves every target: Blood never fuses a multiply and an add,
+/// and lowers these to the same operations natively and in WebAssembly.
+namespace ig.math
+
+priv const PI_2: f64 = 1.570_796_326_794_896_6
+priv const PI_6: f64 = 0.523_598_775_598_298_8
+priv const TWO_OVER_PI: f64 = 0.636_619_772_367_581_4
+priv const LN_2: f64 = 0.693_147_180_559_945_3
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+
+/// Adding this to a binary64 below 2⁵¹ in magnitude rounds it to an integer `k` and leaves `k` in
+/// the low bits, including for negative `k`: 1.5·2⁵².
+priv const BIAS: f64 = 6_755_399_441_055_744.0
+
+/// The 33-bit high part of π/2, whose product with a quarter-turn count of at most 20 bits is
+/// exact, and the rest of it.
+priv const PI_2_HIGH: f64 = 1.570_796_326_734_125_6
+priv const PI_2_LOW: f64 = 6.077_100_506_506_192e-11
+
+/// The angle `a` (radians) brought into `-π..π`: the same direction, the short way round. Basic
+/// operations only (an exact remainder), so rules may use it.
+@inline pub fn wrap_angle(a: f32) -> f32 { (a + std.f32.PI).rem_euclid(std.f32.TAU) - std.f32.PI }
+
+/// `v` with its sign flipped where `sign` has the sign bit set.
+@inline(always) priv fn flip(v: f64, sign: u64) -> f64 { std.f64.from_bits(v.to_bits() ^ sign) }
+
+/// The degree-11 sine and degree-12 cosine Taylor polynomials at `r`. For a quadrant-reduced angle
+/// `|r| <= π/4` their absolute errors are below 1e-11. This performs no range reduction.
+@inline
+pub fn sin_cos_polynomial(r: f64) -> (f64, f64) {
+    let t = r * r
+    let s = r * (1.0 + t * (-1.0 / 6.0 + t * (1.0 / 120.0 + t * (-1.0 / 5040.0 + t * (1.0 / 362_880.0 + t * (-1.0 / 39_916_800.0))))))
+    let c = 1.0 + t * (-0.5 + t * (1.0 / 24.0 + t * (-1.0 / 720.0 + t * (1.0 / 40_320.0 + t * (-1.0 / 3_628_800.0 + t * (1.0 / 479_001_600.0))))))
+    (s, c)
+}
+
+/// [[sin_cos_polynomial]] with its quarter-turn quadrant restored. The exchange and sign changes
+/// preserve the polynomials' bits, including signed zeros.
+@inline
+pub fn sin_cos_polynomial_in_quadrant(r: f64, quadrant: u32) -> (f64, f64) {
+    let (s, c) = sin_cos_polynomial(r)
+    let (a, b) = if quadrant & 1 == 0 { (s, c) } else { (c, s) }
+    (flip(a, (quadrant & 2).to_u64() << 62), flip(b, ((quadrant + 1) & 2).to_u64() << 62))
+}
+
+// Small-angle coefficients adapted from Arm optimized-routines math/sincosf_data.c, as is
+// `reduce_huge` from math/sincosf.h. Copyright (c) 1999-2024, Arm Limited, MIT license:
+// see LICENSE-ARM beside this file.
+priv const S1: f64 = std.f64.from_bits(0xbfc5_5554_5995_a603)
+priv const S2: f64 = std.f64.from_bits(0x3f81_1076_0523_0bc4)
+priv const S3: f64 = std.f64.from_bits(0xbf29_94eb_3774_cf24)
+priv const C1: f64 = std.f64.from_bits(0xbfdf_ffff_fd0c_621c)
+priv const C2: f64 = std.f64.from_bits(0x3fa5_5553_e106_8f19)
+priv const C3: f64 = std.f64.from_bits(0xbf56_c087_e89a_359d)
+priv const C4: f64 = std.f64.from_bits(0x3ef9_9343_027b_f8c3)
+
+/// A degree-7/8 sine and cosine for `|r| <= π/4`, before rounding: within one f32 ulp once rounded.
+@inline(always)
+priv fn short_polynomial(r: f64) -> (f64, f64) {
+    let t = r * r
+    (r * (1.0 + t * (S1 + t * (S2 + t * S3))), 1.0 + t * (C1 + t * (C2 + t * (C3 + t * C4))))
+}
+
+/// Sine and cosine of `x` radians.
+@inline
+pub fn sin_cos(x: f32) -> (f32, f32) {
+    let magnitude = x.to_bits() & 0x7fff_ffff
+    // Below π/4 the nearest quarter turn is zero, so the reduced angle is x itself. The integer
+    // test also sends NaNs and infinities to the general path. + 0.0 keeps the general path's +0
+    // for either zero.
+    if magnitude <= 0x3f49_0fda {
+        let (s, c) = short_polynomial(x.to_f64() + 0.0)
+        return (s.to_f32(), c.to_f32())
+    }
+    if magnitude >= 0x4600_0000 { return large_sin_cos(x) }
+    let angle = x.to_f64()
+    let biased = angle * TWO_OVER_PI + BIAS
+    let k = biased - BIAS
+    // Subtract the low part of π/2 separately to keep the remainder's low bits near its multiples.
+    let (s, c) = short_polynomial((angle - k * PI_2_HIGH) - k * PI_2_LOW)
+    // Odd quadrants exchange the polynomials. Bit 1 of this and the next quadrant gives the sine
+    // and cosine signs.
+    let quadrant = biased.to_bits()
+    let (a, b) = if quadrant & 1 == 0 { (s, c) } else { (c, s) }
+    (flip(a, (quadrant & 2) << 62).to_f32(), flip(b, ((quadrant & 3) + 1 & 2) << 62).to_f32())
+}
+
+/// Four sines at once, each of `x` radians and `turns` quarter turns (1: the cosine), for angles under a million: the
+/// bits [[sin_cos]] has under 8192.
+@inline(always)
+pub fn sines(x: [f32; 4], turns: [u64; 4]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let angle = x[i].to_f64()
+        let biased = angle * TWO_OVER_PI + BIAS
+        let k = biased - BIAS
+        let (s, c) = short_polynomial((angle - k * PI_2_HIGH) - k * PI_2_LOW)
+        let quadrant = biased.to_bits().wrapping_add(turns[i])
+        out[i] = flip(if quadrant & 1 == 0 { s } else { c }, (quadrant & 2) << 62).to_f32()
+    }
+    out
+}
+
+/// Sine of `x` radians.
+@inline pub fn sin(x: f32) -> f32 { sin_cos(x).0 }
+
+/// Cosine of `x` radians.
+@inline pub fn cos(x: f32) -> f32 { sin_cos(x).1 }
+
+/// Below this one `f64` product takes the turns out of an angle and leaves an f32's worth of the
+/// rest. The product's rounding grows with the angle: from here on it is worse than an f32's, and
+/// long before `std.f32.MAX` nothing of the angle within its turn is left.
+priv const ONE_PRODUCT_BELOW: f64 = 536_870_912.0
+
+@cold
+priv fn large_sin_cos(x: f32) -> (f32, f32) {
+    let angle = x.to_f64()
+    if angle.abs() < ONE_PRODUCT_BELOW {
+        let (k, quadrant) = nearest_quarter_turn(angle * TWO_OVER_PI)
+        let (s, c) = sin_cos_polynomial_in_quadrant(angle - k * PI_2, quadrant)
+        return (s.to_f32(), c.to_f32())
+    }
+    if !x.is_finite() { return (std.f32.NAN, std.f32.NAN) }
+    let (r, quarter) = reduce_huge(x.to_bits() & 0x7fff_ffff)
+    let (s, c) = sin_cos_polynomial_in_quadrant(r, quarter.to_u32())
+    ((if x < 0.0 { -s } else { s }).to_f32(), c.to_f32())
+}
+
+/// Nearest integer number of quarter turns (ties to even), and its Euclidean remainder by 4, for the
+/// quarter turns of an angle below [[ONE_PRODUCT_BELOW]].
+priv fn nearest_quarter_turn(scaled: f64) -> (f64, u32) {
+    let biased = scaled + BIAS
+    // The copied sign restores negative zero: it affects the sign of x - k·π/2 at -0.
+    ((biased - BIAS).copysign(scaled), (biased.to_bits() & 3).to_u32())
+}
+
+/// The angle whose bits are `magnitude` (positive, 2²⁰ or more, finite), less its nearest number of
+/// quarter turns, and that number modulo four: Payne–Hanek reduction with 96 bits of 2/π chosen by
+/// the exponent. The low 64 bits of significand · 2^(exponent mod 8) · window hold x · 2/π modulo 4
+/// with 62 fraction bits; the integer part above them is a multiple of four and drops out. For every
+/// binary32 from 2²⁰ up the tangent this leaves rounds as a 192-bit reduction's does.
+@inline(always) @overflow(wrap)
+priv fn reduce_huge(magnitude: u32) -> (f64, u64) {
+    let first = ((magnitude >> 26) & 15).to_u64()
+    let significand = ((magnitude & 0x007f_ffff) | 0x0080_0000) << ((magnitude >> 23) & 7)
+    let top = (significand * TWO_OVER_PI_WINDOWS[first]).to_u64()
+    let middle = significand.to_u64() * TWO_OVER_PI_WINDOWS[first + 4].to_u64()
+    let bottom = significand.to_u64() * TWO_OVER_PI_WINDOWS[first + 8].to_u64()
+    let turns = ((bottom >> 32) | (top << 32)) + middle
+    // Round to the nearest quarter turn and keep the signed remainder.
+    let quarter = (turns + 0x2000_0000_0000_0000) >> 62
+    let fraction = (turns - (quarter << 62)).to_i64()
+    (fraction.to_f64() * (PI_2 / 4_611_686_018_427_387_904.0), quarter)
+}
+
+/// Tangent of `x` radians, within one f32 ulp. Either zero maps to positive zero.
+@inline
+pub fn tan(x: f32) -> f32 {
+    let angle = x.to_f64()
+    let magnitude = x.to_bits() & 0x7fff_ffff
+    if magnitude <= 0x3f49_0fda {
+        let (n, d) = tan_reduced(angle)
+        return (n / d + 0.0).to_f32()
+    }
+    if magnitude >= 0x4980_0000 { return large_tan(x, magnitude) }
+    let biased = angle * TWO_OVER_PI + BIAS
+    let turns = biased - BIAS
+    let (n, d) = tan_reduced((angle - turns * PI_2_HIGH) - turns * PI_2_LOW)
+    (if biased.to_bits() & 1 != 0 { -d / n } else { n / d }).to_f32()
+}
+
+/// Numerator and denominator of the seventh convergent of Lambert's continued fraction for
+/// `tan(r)`, on `|r| <= π/4`.
+@inline(always)
+priv fn tan_reduced(r: f64) -> (f64, f64) {
+    let z = r * r
+    let z2 = z * z
+    let n = (135_135.0 - 17_325.0 * z) + z2 * (378.0 - z)
+    let d = (135_135.0 - 62_370.0 * z) + z2 * (3_150.0 - 28.0 * z)
+    (r * n, d)
+}
+
+/// `tan(x)` for `|x| >= 2²⁰`, and NaN for infinities and NaNs.
+@inline(never)
+priv fn large_tan(x: f32, magnitude: u32) -> f32 {
+    if !x.is_finite() { return std.f32.NAN }
+    let (r, quarter) = reduce_huge(magnitude)
+    let (n, d) = tan_reduced(r)
+    // Odd quarter turns give -d / n, and a negative x negates the result.
+    let value = (if quarter & 1 != 0 { -d / n } else { n / d }).to_f32()
+    std.f32.from_bits(value.to_bits() ^ (x.to_bits() & 0x8000_0000))
+}
+
+/// 2/π from bit 8i on, 32 bits at a time: entry i is bits 8i..8i+32 of its binary expansion.
+priv const TWO_OVER_PI_WINDOWS: [u32; 24] = [
+    0x0000_00a2, 0x0000_a2f9, 0x00a2_f983, 0xa2f9_836e, 0xf983_6e4e, 0x836e_4e44, 0x6e4e_4415, 0x4e44_1529,
+    0x4415_29fc, 0x1529_fc27, 0x29fc_2757, 0xfc27_57d1, 0x2757_d1f5, 0x57d1_f534, 0xd1f5_34dd, 0xf534_ddc0,
+    0x34dd_c0db, 0xddc0_db62, 0xc0db_6295, 0xdb62_9599, 0x6295_993c, 0x9599_3c43, 0x993c_4390, 0x3c43_9041,
+]
+
+priv const TAN_PI_12: f64 = 0.267_949_192_431_122_7
+priv const SQRT_3: f64 = 1.732_050_807_568_877_2
+
+/// The angle whose tangent is `y / x`, in the quadrant of `(x, y)`: radians in `[-π, π]`.
+///
+/// It folds `(|x|, |y|)` into the first octant and shifts by π/6 above tan(π/12), applying the
+/// angle addition formula to the components so one division remains.
+@inline
+pub fn atan2(y: f32, x: f32) -> f32 {
+    let yd = y.to_f64()
+    let xd = x.to_f64()
+    let ax = xd.abs()
+    let ay = yd.abs()
+    let west = xd.to_bits() & SIGN
+    let south = yd.to_bits() & SIGN
+    // 0, or π for the west half-plane (π/2 + π/2 is exact).
+    let half_turn = PI_2 - flip(PI_2, west)
+    // Both zero would divide 0 by 0; they keep ±0, or ±π west of the origin.
+    if ax + ay == 0.0 { return flip(half_turn, south).to_f32() }
+    let swap = ay > ax
+    let small = if swap { ax } else { ay }
+    let large = if swap { ay } else { ax }
+    let turn = (if swap { SIGN } else { 0 }) ^ west
+    let quadrant = if swap { PI_2 } else { half_turn }
+    let (num, den, base) = if small > large * TAN_PI_12 {
+        (flip(small * SQRT_3 - large, turn), large * SQRT_3 + small, quadrant + flip(PI_6, turn))
+    } else {
+        (flip(small, turn), large, quadrant + flip(0.0, turn))
+    }
+    atan_add(flip(base, south), flip(num, south) / den).to_f32()
+}
+
+/// `base + atan(r)`. Below w = 2⁻⁵⁴ the correction is under half an ulp of `base + r`, so it is
+/// skipped. + 0.0 turns the ±0 of the positive x axis into +0, as the (negative) correction would.
+@inline(always)
+priv fn atan_add(base: f64, r: f64) -> f64 {
+    let w = r * r
+    let near = base + r
+    if w < 5.551_115_123_125_783e-17 { near + 0.0 } else { near + (r * w) * atan_correction(w) }
+}
+
+/// `(atan(√w)/√w - 1)/w` on `[0, tan²(π/12)]`: weighted minimax fit of degree 3 by Estrin's scheme,
+/// relative error of the arc tangent below 2⁻³⁰·⁸.
+@inline(always)
+priv fn atan_correction(w: f64) -> f64 {
+    (-0.333_333_203_123_617_25 + 0.199_979_940_755_517_5 * w) + (w * w) * (-0.141_981_387_592_907_46 + 0.096_299_315_080_796_88 * w)
+}
+
+/// The angle whose tangent is `x`, radians in `[-π/2, π/2]`.
+@inline
+pub fn atan(x: f32) -> f32 {
+    let xd = x.to_f64()
+    let t = xd.abs()
+    let sign = xd.to_bits() & SIGN
+    // Above 1, atan(t) = π/2 - atan(1/t); above tan(π/12), atan(t) = π/6 + atan((t·√3 - 1)/(√3 + t)).
+    // Both fold into one quotient, whose sign the fold and x decide before the division.
+    let (small, large, turn, quadrant): (f64, f64, u64, f64) = if t > 1.0 { (1.0, t, SIGN, PI_2) } else { (t, 1.0, 0, 0.0) }
+    let (num, den, offset): (f64, f64, f64) = if small > large * TAN_PI_12 {
+        (small * SQRT_3 - large, large * SQRT_3 + small, PI_6)
+    } else {
+        (small, large, 0.0)
+    }
+    let base = flip(quadrant + flip(offset, turn), sign)
+    let r = flip(num, turn ^ sign) / den
+    let w = r * r
+    ((base + r) + (r * w) * atan_correction(w)).to_f32()
+}
+
+/// The angle whose sine is `x` (clamped to `[-1, 1]`), radians in `[-π/2, π/2]`.
+@inline
+pub fn asin(x: f32) -> f32 {
+    let v = x.to_f64()
+    let sign = v.to_bits() & SIGN
+    // ±π/2 above 1/2. Below, +0, so asin(-0) = +0 + -0 = +0.
+    let (z, s, a) = arc_terms(v, sign, flip(PI_2, sign), 0.0)
+    ((a + s) + (s * z) * arc_correction(z)).to_f32()
+}
+
+/// The angle whose cosine is `x` (clamped to `[-1, 1]`), radians in `[0, π]`.
+@inline
+pub fn acos(x: f32) -> f32 {
+    let v = x.to_f64()
+    let sign = v.to_bits() & SIGN
+    // π/2 - asin(x): π/2 below 1/2; above, 0 for positive x and π for negative.
+    let (z, s, a) = arc_terms(v, sign, PI_2 - flip(PI_2, sign), PI_2)
+    ((a - s) - (s * z) * arc_correction(z)).to_f32()
+}
+
+/// The reduction shared by asin and acos, for `v = x` and its sign bit. Up to |x| = 1/2, z = x²
+/// and asin x = x·(1 + z·q(z)), so s = x. Above, z = (1 - |x|)/2 and asin|x| = π/2 -
+/// 2√z·(1 + z·q(z)), so s = ∓2√z signed like x. Returns z, s and the constant `upper` or `lower` of
+/// the half, so the result is (a + s) + (s·z)·q(z).
+@inline(always)
+priv fn arc_terms(v: f64, sign: u64, upper: f64, lower: f64) -> (f64, f64, f64) {
+    let m = flip(v, sign)
+    if m > 0.5 {
+        // 1/2 - m/2 is (1 - m)/2 exactly up to m = 1. Past 1 it is negative and 0 stands for the
+        // clamped magnitude 1; NaN fails the test above and stays NaN below.
+        let raw = 0.5 - 0.5 * m
+        let z = if raw < 0.0 { 0.0 } else { raw }
+        (z, flip(-2.0, sign) * z.sqrt(), upper)
+    } else {
+        (v * v, v, lower)
+    }
+}
+
+/// `(asin(√z)/√z - 1)/z` on `[0, 1/4]`: weighted minimax fit of degree 5 by Estrin's scheme,
+/// relative error of asin and acos below 2⁻³⁰·⁶.
+@inline(always)
+priv fn arc_correction(z: f64) -> f64 {
+    let z2 = z * z
+    let z4 = z2 * z2
+    ((0.166_666_622_198_220_54 + 0.075_004_290_838_935_19 * z) + z2 * (0.044_523_616_096_517_796 + 0.031_799_506_912_402_98 * z)) + z4 * (0.014_335_053_301_911_49 + 0.037_806_361_535_886_554 * z)
+}
+
+/// `sqrt(x² + y²)`, without the overflow or rounding of computing it in `f32`.
+@inline
+pub fn hypot(x: f32, y: f32) -> f32 {
+    let a = x.to_f64()
+    let b = y.to_f64()
+    (a * a + b * b).sqrt().to_f32()
+}

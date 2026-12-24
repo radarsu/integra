@@ -1,0 +1,332 @@
+/// One end of a WebSocket (RFC 6455) without its socket: bytes in, events and bytes out, for the
+/// server's side and the client's. [[Connections]] moves the bytes.
+///
+/// What a frame alone cannot tell (`socket_frames.blood`) is checked here: who masks, how the
+/// pieces of a message follow each other, how long it may get in all. Messages are binary; text is
+/// refused, as nothing of the engine speaks it.
+namespace ig.net
+
+/// Where a WebSocket's life is.
+@derive(Copy, Eq, Show)
+priv enum SocketPhase {
+    /// Our TCP connection is being made.
+    Dialing
+    /// One side's HTTP head is awaited: the client's by a server, the server's by a client.
+    Greeting
+    /// The client asked; whoever runs the server is to say yes or no.
+    Asked
+    Open
+    /// We said goodbye, and wait for theirs or the end.
+    Leaving
+    /// As `Leaving`, but nothing they say is read as frames any more: they broke the protocol, or
+    /// never got into it.
+    Deaf
+    /// All is said: over as soon as it is sent.
+    Left
+}
+
+priv struct SocketLink {
+    fd: i32
+    turn: u32
+    phase: SocketPhase
+    is_client: bool
+    /// Whether whoever runs the connections knows this one, and has not been told it is over.
+    is_known: bool
+    /// The `Sec-WebSocket-Accept` a client awaits, or a server is to say.
+    accept: str
+    /// What came and is not a whole frame, or head, yet.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The pieces of a message that is not whole yet.
+    parts: std.bytes.Bytes = std.bytes.Bytes.new()
+    is_in_parts: bool = false
+    /// What is to be sent, of which `sent` bytes were.
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// The longest message taken.
+    longest: u64
+    heard_at: u64
+    /// When a greeting or a goodbye has taken too long.
+    deadline: u64
+    /// What the last ping said, which its pong is to repeat; 0 once it did.
+    pinged: u64 = 0
+    ping_at: u64
+    round_trip: u64 = 0
+    /// The timer set for it.
+    armed: u64 = FOREVER
+    is_watching_writes: bool = false
+    is_dirty: bool = false
+    is_waiting_inside: bool = false
+}
+
+/// The status codes of RFC 6455 the link itself closes with.
+priv const PROTOCOL_ERROR: u16 = 1002
+priv const UNSUPPORTED: u16 = 1003
+priv const TOO_LONG: u16 = 1009
+/// The most an HTTP head may be.
+priv const MAX_HEAD: u64 = 8192
+/// Pongs are not queued behind this much: who does not read is not owed answers.
+priv const MAX_PONG_QUEUE: u64 = 16_384
+
+priv fn socket_queued(l: SocketLink) -> u64 { l.tx.len() - l.sent }
+
+/// Queues one frame. A client's is masked, under a key drawn for it.
+priv fn socket_frame(mut l: SocketLink, code: u8, payload: [u8], mut chance: Chance) {
+    if l.is_client {
+        let mask: [u8; 4] = [0; 4]
+        chance_fill(mut chance, mut mask)
+        http.ws_encode_frame_into(mut l.tx, true, code, payload, .Some(mask))
+    } else {
+        http.ws_encode_frame_into(mut l.tx, true, code, payload, .None)
+    }
+}
+
+/// Says goodbye, unless it was said, and waits for theirs until `deadline`.
+priv fn socket_leave(mut l: SocketLink, phase: SocketPhase, code: u16, reason: str, deadline: u64, mut chance: Chance) {
+    if l.phase is .Open {
+        let said = std.bytes.Bytes.new()
+        said.push_u16_be(code)
+        // A close frame's payload is at most 125 bytes; a reason is cut where it is still UTF-8.
+        let end = std.num.min(reason.len(), 123)
+        while !std.text.is_char_boundary(reason, end) { end -= 1 }
+        said.push_str(reason[0..end])
+        socket_frame(mut l, http.WS_OPCODE_CLOSE, said, mut chance)
+    }
+    l.phase = phase
+    l.deadline = deadline
+}
+
+/// Takes what came, `data`, which follows what is in `rx`: `data` is `rx` itself where that held
+/// something. Returns how much of it is dealt with.
+priv fn socket_take(
+    mut l: SocketLink, data: [u8], id: ConnectionId, now: u64, mut chance: Chance, mut events: NetEvents,
+) -> u64 {
+    l.heard_at = now
+    let at: u64 = 0
+    while at < data.len() {
+        let used = match l.phase {
+            .Greeting => if l.is_client {
+                socket_hear_answer(mut l, data, id, now, mut events)
+            } else {
+                socket_hear_question(mut l, data, id, now, mut chance, mut events)
+            },
+            .Open | .Leaving => socket_hear_frame(mut l, data[at..], id, now, mut chance, mut events),
+            // Said before it was asked to: kept until the answer, within reason.
+            .Asked => {
+                if data.len() - at > MAX_HEAD {
+                    l.phase = .Left
+                    l.is_known = false
+                    events_over(mut events, id, .Garbled)
+                }
+                0
+            },
+            .Dialing | .Deaf | .Left => data.len() - at,
+        }
+        if used == 0 { break }
+        at += used
+    }
+    at
+}
+
+/// They broke the protocol, `code` says how.
+priv fn socket_garbled(
+    mut l: SocketLink, id: ConnectionId, code: u16, now: u64, mut chance: Chance, mut events: NetEvents,
+) {
+    socket_leave(mut l, .Deaf, code, "", now + LINGER, mut chance)
+    if l.is_known { events_over(mut events, id, .Garbled) }
+    l.is_known = false
+}
+
+/// The next frame of `data`: how long it was, or 0 when it is not all there.
+priv fn socket_hear_frame(
+    mut l: SocketLink, data: [u8], id: ConnectionId, now: u64, mut chance: Chance, mut events: NetEvents,
+) -> u64 {
+    let room = l.longest - std.num.min(l.longest, l.parts.len())
+    let head = match frame_seen(data, room) {
+        .Short => return 0,
+        .Wrong { code } => { socket_garbled(mut l, id, code, now, mut chance, mut events); return data.len() },
+        .Whole { head } => head,
+    }
+    // Each side's frames tell whose they are: a client masks, a server never does.
+    let is_piece = head.code == http.WS_OPCODE_CONTINUATION
+    let is_data = head.code < http.WS_OPCODE_CLOSE
+    if head.is_masked == l.is_client || (is_data && is_piece != l.is_in_parts) {
+        socket_garbled(mut l, id, PROTOCOL_ERROR, now, mut chance, mut events)
+        return data.len()
+    }
+    if head.code == http.WS_OPCODE_TEXT {
+        socket_garbled(mut l, id, UNSUPPORTED, now, mut chance, mut events)
+        return data.len()
+    }
+    if !is_data { return socket_hear_control(mut l, data, head, id, now, mut chance, mut events) }
+    if !(l.phase is .Open) { return head.end }
+    if head.is_last && !is_piece {
+        events_message(mut events, id, data, head)
+        return head.end
+    }
+    frame_payload(mut l.parts, data, head)
+    l.is_in_parts = !head.is_last
+    if head.is_last {
+        let whole = std.mem.replace(mut l.parts, std.bytes.Bytes.new())
+        events_message(mut events, id, whole, FrameHead { from: 0, end: whole.len(), mask: 0, ..head })
+    }
+    head.end
+}
+
+/// A ping, a pong or a goodbye: returns how long it was, or all of `data` when nothing after it counts.
+priv fn socket_hear_control(
+    mut l: SocketLink, data: [u8], head: FrameHead, id: ConnectionId, now: u64, mut chance: Chance,
+    mut events: NetEvents,
+) -> u64 {
+    let said = std.bytes.Bytes.new()
+    frame_payload(mut said, data, head)
+    if head.code == http.WS_OPCODE_PING {
+        if l.phase is .Open && socket_queued(l) <= MAX_PONG_QUEUE {
+            socket_frame(mut l, http.WS_OPCODE_PONG, said, mut chance)
+        }
+        return head.end
+    }
+    if head.code == http.WS_OPCODE_PONG {
+        socket_hear_pong(mut l, said, id, now, mut events)
+        return head.end
+    }
+    let has_code = said.len() >= 2
+    let code: u16 = if has_code { std.bytes.load_u16_be(said, 0) } else { 1005 }
+    let reason = said.view_range(std.num.min(2, said.len()), said.len())
+    if said.len() == 1 || (has_code && !is_goodbye(code)) || !std.bytes.is_valid_utf8(reason) {
+        socket_garbled(mut l, id, PROTOCOL_ERROR, now, mut chance, mut events)
+        return data.len()
+    }
+    // Theirs is answered with the same code; ours is thereby answered.
+    socket_leave(mut l, .Left, if has_code { code } else { 1000 }, "", now + LINGER, mut chance)
+    if l.is_known {
+        events_over(mut events, id, .Closed { code: code.to_u32(), reason: std.text.from_utf8_lossy(reason) })
+    }
+    l.is_known = false
+    data.len()
+}
+
+/// A pong that repeats the last ping measures the way there and back; any other says only that
+/// they are there.
+priv fn socket_hear_pong(mut l: SocketLink, payload: [u8], id: ConnectionId, now: u64, mut events: NetEvents) {
+    if payload.len() != 8 || l.pinged == 0 || std.bytes.load_u64_le(payload, 0) != l.pinged { return }
+    l.round_trip = now - std.num.min(l.pinged, now)
+    l.pinged = 0
+    if l.is_known { events.list.push(.RoundTrip { id, ns: l.round_trip }) }
+}
+
+/// A client's request to be connected, once its head is whole: how long that is, or 0.
+priv fn socket_hear_question(
+    mut l: SocketLink, data: [u8], id: ConnectionId, now: u64, mut chance: Chance, mut events: NetEvents,
+) -> u64 {
+    let scanned: u64 = 0
+    match http.next_head(data, mut scanned, http.ConnLimits { max_head: MAX_HEAD }) {
+        .More => 0,
+        .Refused { status, .. } => { socket_refuse(mut l, status, now, mut chance); data.len() },
+        .Whole { head, end } => {
+            let version = socket_header(data, head, "sec-websocket-version") ?? ""
+            let accept = http.websocket_accept_key(socket_header(data, head, "sec-websocket-key") ?? "")
+            let is_upgrade = http.is_upgrade_request(data, head) && head.method is .Get
+                && (socket_header(data, head, "upgrade") ?? "").eq_ignore_ascii_case("websocket")
+            if !is_upgrade || version != "13" || accept.len() == 0 || head.content_length > 0 || head.chunked {
+                socket_refuse(mut l, if is_upgrade { 400 } else { 426 }, now, mut chance)
+                return data.len()
+            }
+            l.accept = move accept
+            l.phase = .Asked
+            l.is_known = true
+            events.list.push(.Asked { id, path: http.target(data, head), headers: socket_headers(data[0..end]) })
+            end
+        },
+    }
+}
+
+priv fn socket_header(data: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    try {
+        let span = http.header(data, head, name)?
+        .Some(std.text.from_utf8_lossy(data[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+    } catch { std.NotFound { .. } => .None }
+}
+
+/// Every header line of a head, whose first line is not one.
+priv fn socket_headers(head: [u8]) -> Vec<NetHeader> {
+    let out: Vec<NetHeader> = []
+    if head.len() == 0 { return out }
+    let at: u64 = 0
+    let _ = head.next_line(mut at)
+    while at < head.len() {
+        let from = at
+        let line = head[from..head.next_line(mut at)]
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == line.len() { continue }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(line[0..colon]))
+        out.push(NetHeader { name: move name, value: std.text.trim(std.text.from_utf8_lossy(line[colon + 1..])) })
+    }
+    out
+}
+
+/// Answers a request with yes.
+priv fn socket_accept(mut l: SocketLink) {
+    l.tx.push_str(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+    )
+    l.tx.push_str(l.accept)
+    l.tx.push_str("\r\n\r\n")
+    l.phase = .Open
+}
+
+/// Answers a request with no, and why in HTTP's words.
+priv fn socket_refuse(mut l: SocketLink, status: u16, now: u64, mut chance: Chance) {
+    l.tx.push_str("HTTP/1.1 ${status} ${http.reason(status)}\r\n")
+    if status == 426 { l.tx.push_str("Upgrade: websocket\r\n") }
+    l.tx.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n")
+    l.is_known = false
+    socket_leave(mut l, .Deaf, 0, "", now + LINGER, mut chance)
+}
+
+/// A client's first words.
+priv fn socket_ask(mut l: SocketLink, host: str, path: str, mut chance: Chance) {
+    let nonce: [u8; 16] = [0; 16]
+    chance_fill(mut chance, mut nonce)
+    let key = std.enc.base64_str(nonce, .Standard)
+    l.accept = http.websocket_accept_key(key)
+    l.tx.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    l.tx.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${key}\r\n\r\n")
+}
+
+/// The server's answer to that, once its head is whole: how long that is, or 0.
+priv fn socket_hear_answer(mut l: SocketLink, data: [u8], id: ConnectionId, now: u64, mut events: NetEvents) -> u64 {
+    let end = data.find(0, data.len(), "\r\n\r\n")
+    if end == data.len() && end <= MAX_HEAD { return 0 }
+    let said = if end < data.len() { data[0..end + 2] } else { data[0..0] }
+    let status = if said.len() > 12 && std.bytes.eq(said[0..9], "HTTP/1.1 ") {
+        try {
+            std.num.parse_u64(std.text.from_utf8_lossy(said[9..12]))?.to_u16()
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0,
+        }
+    } else { 0 }
+    let (is_accepted, is_upgraded, is_switched, is_more) = (false, false, false, false)
+    for header in socket_headers(said) {
+        match header.name {
+            "sec-websocket-accept" => is_accepted = header.value == l.accept,
+            "upgrade" => is_upgraded = header.value.eq_ignore_ascii_case("websocket"),
+            "connection" => for token in header.value.split(",") {
+                if token.trim().eq_ignore_ascii_case("upgrade") { is_switched = true }
+            },
+            // Something that we did not ask for, and would not understand.
+            "sec-websocket-protocol" | "sec-websocket-extensions" => is_more = true,
+            _ => {},
+        }
+    }
+    if status == 101 && is_accepted && is_upgraded && is_switched && !is_more {
+        l.phase = .Open
+        events.list.push(.Opened { id })
+        return end + 4
+    }
+    l.phase = .Left
+    if l.is_known {
+        events_over(mut events, id, if status == 101 || status == 0 { .Garbled } else { .Refused { status } })
+    }
+    l.is_known = false
+    data.len()
+}

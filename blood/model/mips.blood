@@ -1,0 +1,276 @@
+/// A model's surface maps at the sizes clients pick from (texture **tiers**: a device holds what it
+/// can afford), and block-compressed ([[Blocks]]: BC7 for desktop GPUs, ASTC 4×4 for mobile ones) with
+/// their whole mip chains, which the renderer cannot make for compressed maps itself.
+///
+/// Every level is made by the CPU's one mip filter, [[resize_map]], as the renderer makes the levels of
+/// uncompressed maps on the GPU (its `mipmaps.wgsl`, to within a byte): an area filter over the level
+/// above (a 2×2 box where the size is even), colour averaged in linear light, a normal as the
+/// renormalised sum of its texels' directions, the rest as stored. So a tier is the full-size maps' own
+/// mip level, and a compressed chain holds the same levels as the uncompressed maps' would. A decal
+/// atlas's levels are made by the same filter. Encoding blocks is a tool's.
+namespace ig.model
+
+/// A block-compressed format of a model's surface maps: 16 bytes per 4×4 texels.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BlockFormat { Bc7, Astc4x4 }
+
+/// Texels per block side, and bytes per block, of every [[BlockFormat]].
+pub const BLOCK: u32 = 4
+pub const BLOCK_BYTES: u64 = 16
+
+/// Its name in a manifest.
+pub fn BlockFormat.name(f: BlockFormat) -> str {
+    match f {
+        .Bc7 => "bc7"
+        .Astc4x4 => "astc"
+    }
+}
+
+pub fn BlockFormat.named(name: str) -> Option<BlockFormat> {
+    if name == "bc7" { .Some(.Bc7) } else if name == "astc" { .Some(.Astc4x4) } else { .None }
+}
+
+/// A model's three surface maps block-compressed, each its whole mip chain (largest first, down to
+/// 1×1; each level its blocks row by row, a level smaller than a block padded to one).
+@derive(Eq, Show)
+pub struct Blocks {
+    pub format: BlockFormat
+    pub width: u32
+    pub height: u32
+    pub base_color: Vec<Vec<u8>>
+    pub normal: Vec<Vec<u8>>
+    pub orm: Vec<Vec<u8>>
+}
+
+/// The bytes a level of a `width`×`height` chain takes.
+pub fn Blocks.level_bytes(width: u32, height: u32, level: u64) -> u64 {
+    let s = level_size(width, height, level)
+    (blocks_of(s.w) / BLOCK * (blocks_of(s.h) / BLOCK)).to_u64() * BLOCK_BYTES
+}
+
+/// Whether every map holds the same whole chain, every level the bytes its size takes.
+pub fn Blocks.valid(b: Blocks) -> bool {
+    let whole = levels(b.width, b.height)
+    if b.width % BLOCK != 0 || b.height % BLOCK != 0 { return false }
+    if b.base_color.len() != whole || b.normal.len() != whole || b.orm.len() != whole { return false }
+    for l in 0..whole {
+        let size = Blocks.level_bytes(b.width, b.height, l)
+        if b.base_color[l].len() != size || b.normal[l].len() != size || b.orm[l].len() != size { return false }
+    }
+    true
+}
+
+/// What the three chains take on the GPU.
+pub fn Blocks.bytes(b: Blocks) -> u64 {
+    let sum = 0u64
+    for l in b.base_color { sum += l.len() }
+    for l in b.normal { sum += l.len() }
+    for l in b.orm { sum += l.len() }
+    sum
+}
+
+/// What three `width`×`height` RGBA8 maps take on the GPU with their whole mip chains.
+pub fn rgba8_bytes(width: u32, height: u32) -> u64 {
+    let sum = 0u64
+    for l in 0..levels(width, height) {
+        let s = level_size(width, height, l)
+        sum += (s.w * s.h).to_u64() * 4 * 3
+    }
+    sum
+}
+
+/// How many levels a whole chain of a `width`×`height` map has.
+pub fn levels(width: u32, height: u32) -> u64 {
+    (32 - std.num.max(std.num.max(width, height), 1).leading_zeros()).to_u64()
+}
+
+/// The size of a chain's `level`.
+pub fn level_size(width: u32, height: u32, level: u64) -> Size {
+    let l = level.to_u32()
+    Size { w: std.num.max(width >> l, 1), h: std.num.max(height >> l, 1) }
+}
+
+/// The next mip level of `maps` (each side halved, at least 1), as the renderer makes it.
+pub fn Textures.halved(maps: Textures) -> Textures { maps.resized(maps.width / 2, maps.height / 2) }
+
+/// `maps` filtered down to `width`×`height` (no larger than they are, nor smaller than 1), each texel
+/// the area-weighted average of what it covers. Maps are addressed by normalised UVs, so any size draws
+/// the same surface.
+pub fn Textures.resized(maps: Textures, width: u32, height: u32) -> Textures {
+    let from = Size { w: maps.width, h: maps.height }
+    let to = Size { w: std.num.clamp(width, 1, from.w), h: std.num.clamp(height, 1, from.h) }
+    Textures {
+        width: to.w,
+        height: to.h,
+        base_color: resize_map(maps.base_color.view_of(), from, to, .Color),
+        normal: resize_map(maps.normal.view_of(), from, to, .Normal),
+        orm: resize_map(maps.orm.view_of(), from, to, .Linear),
+    }
+}
+
+/// `maps` halved until their longer side is at most `size` (as they are if it already is), then trimmed
+/// to whole blocks (each side down to a multiple of [[BLOCK]]) so a block-compressed chain can start
+/// from them.
+pub fn Textures.at_most(maps: Textures, size: u32) -> Textures {
+    let level = maps.clone()
+    while std.num.max(level.width, level.height) > std.num.max(size, 1) { level = level.halved() }
+    let width = whole_blocks(level.width)
+    let height = whole_blocks(level.height)
+    if width == level.width && height == level.height { level } else { level.resized(width, height) }
+}
+
+priv fn whole_blocks(side: u32) -> u32 { if side < BLOCK { side } else { side / BLOCK * BLOCK } }
+
+/// The whole mip chain of `maps`, `maps` first.
+pub fn Textures.chain(move maps: Textures) -> Vec<Textures> {
+    let out: Vec<Textures> = []
+    let level = maps
+    while level.width > 1 || level.height > 1 {
+        let next = level.halved()
+        out.push(level)
+        level = next
+    }
+    out.push(level)
+    out
+}
+
+/// What an RGBA8 map's texels hold, which says how [[resize_map]] averages them.
+@derive(Copy, Eq, Show)
+pub enum Texels {
+    /// sRGB colour and linear alpha: the colour averaged in linear light, so a colour premultiplied in
+    /// linear light (a decal atlas) stays premultiplied.
+    Color
+    /// A direction encoded `n * 0.5 + 0.5`, and a linear alpha: the directions summed (each byte centred
+    /// on 127.5, so opposing normals cancel without inventing one) and renormalised.
+    Normal
+    /// Values as stored (occlusion, roughness, metalness, subsurface), averaged.
+    Linear
+}
+
+priv fn texel_values(texels: Texels) -> [f64; 256] {
+    let out: [f64; 256] = [0.0; 256]
+    for i in 0u64..256 {
+        out[i] = match texels {
+            .Color => ig.math.srgb8_to_linear(i.to_u8()).to_f64()
+            .Normal => i.to_f64() * 2.0 - 255.0
+            .Linear => i.to_f64()
+        }
+    }
+    out
+}
+
+priv const LINEAR_LIGHT: [f64; 256] = texel_values(.Color)
+priv const DIRECTION: [f64; 256] = texel_values(.Normal)
+priv const STORED: [f64; 256] = texel_values(.Linear)
+
+/// One RGBA8 map of size `from` filtered down to `to` (each side at least 1, no larger than it is): each
+/// texel the area-weighted average of the texels it covers, odd sizes included (a texel straddling two
+/// is shared by the area of each it covers), as `texels` says.
+pub fn resize_map(rgba: [u8], from: Size, to: Size, texels: Texels) -> Vec<u8> {
+    let values = match texels {
+        .Color => LINEAR_LIGHT
+        .Normal => DIRECTION
+        .Linear => STORED
+    }
+    let sw = from.w.to_u64()
+    let sh = from.h.to_u64()
+    let dw = std.num.clamp(to.w, 1, from.w).to_u64()
+    let dh = std.num.clamp(to.h, 1, from.h).to_u64()
+    let out: Vec<u8> = Vec.with_capacity(dw * dh * 4)
+    for y in 0..dh {
+        // The source rows this one covers, each with its share of it (in units of `dh`).
+        let low_y = y * sh
+        let high_y = (y + 1) * sh
+        for x in 0..dw {
+            let low_x = x * sw
+            let high_x = (x + 1) * sw
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let weight = 0.0f64
+            for sy in low_y / dh..ceil_div(high_y, dh) {
+                let wy = (std.num.min(high_y, (sy + 1) * dh) - std.num.max(low_y, sy * dh)).to_f64()
+                for sx in low_x / dw..ceil_div(high_x, dw) {
+                    let w = (std.num.min(high_x, (sx + 1) * dw) - std.num.max(low_x, sx * dw)).to_f64() * wy
+                    let at = (sy * sw + sx) * 4
+                    for c in 0u64..3 { sum[c] += values[rgba[at + c].to_u64()] * w }
+                    sum[3] += rgba[at + 3].to_f64() * w
+                    weight += w
+                }
+            }
+            match texels {
+                .Color => for c in 0u64..3 { out.push(ig.math.linear_to_srgb8((sum[c] / weight).to_f32())) }
+                .Normal => {
+                    let length = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt().max(1e-6)
+                    for c in 0u64..3 {
+                        out.push(((sum[c] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round().to_u8())
+                    }
+                }
+                .Linear => for c in 0u64..3 { out.push((sum[c] / weight).round().to_u8()) }
+            }
+            out.push((sum[3] / weight).round().to_u8())
+        }
+    }
+    out
+}
+
+/// The whole mip chain of one RGBA8 `width`×`height` map ([[resize_map]] level by level), `base` first,
+/// down to 1×1.
+pub fn map_chain(move base: Vec<u8>, width: u32, height: u32, texels: Texels) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [base]
+    for l in 1..levels(width, height) {
+        let next = resize_map(
+            out[l - 1].view_of(), level_size(width, height, l - 1), level_size(width, height, l), texels,
+        )
+        out.push(next)
+    }
+    out
+}
+
+/// How finely a model wears its surface maps: of its textured triangles (`indices` into `vertices`,
+/// those flagged [[TEXTURED]]), each wears √(its UV area / its surface area) of the maps' UV units along
+/// a metre, and this is the least of those worn by all but the coarsest `coarse` share of its textured
+/// surface (by area; 0: the coarsest triangle of all), to within a sixteenth of a doubling. A map `w`
+/// texels wide lays `w` × this texels along a metre of the surface: what a renderer weighs against the
+/// pixels a metre of it covers on screen to know which level it samples. None without a textured
+/// triangle of any area.
+pub fn uv_per_metre(vertices: [Vertex], indices: [u32], coarse: f32) -> Option<f32> {
+    // Areas by log2 of what each wears, in steps of an eighth of a doubling from 2^-16 to 2^16.
+    let areas: [f32; 256] = [0.0; 256]
+    for t in 0..indices.len() / 3 {
+        let i = indices[t * 3].to_u64()
+        let j = indices[t * 3 + 1].to_u64()
+        let k = indices[t * 3 + 2].to_u64()
+        if std.num.max(i, std.num.max(j, k)) >= vertices.len() { continue }
+        if vertices[i].material & vertices[j].material & vertices[k].material & TEXTURED == 0 { continue }
+        let p = vertices[i].position
+        let surface = vertices[j].position.sub(p).cross(vertices[k].position.sub(p)).length()
+        let uv = vertices[i].uv
+        let picture = vertices[j].uv.sub(uv).cross(vertices[k].uv.sub(uv)).abs()
+        if surface > 1e-12 && picture > 0.0 {
+            let step = ((0.5 * (picture / surface).log2() + 16.0) * 8.0).floor()
+            areas[std.num.min(step.max(0.0).to_u64(), 255)] += surface
+        }
+    }
+    let total = 0.0f32
+    for a in areas { total += a }
+    if total <= 0.0 { return .None }
+    let past = total * coarse.clamp(0.0, 1.0)
+    let covered = 0.0f32
+    for step in 0u64..256 {
+        covered += areas[step]
+        if areas[step] > 0.0 && covered > past { return .Some(((step.to_f32() + 0.5) / 8.0 - 16.0).exp2()) }
+    }
+    .None
+}
+
+/// One level's texels padded (edge texels repeated) to whole blocks, for an encoder, and their size.
+pub fn padded(rgba: [u8], width: u32, height: u32) -> (Vec<u8>, Size) {
+    let size = Size { w: blocks_of(width), h: blocks_of(height) }
+    let out: Vec<u8> = Vec.with_capacity((size.w * size.h).to_u64() * 4)
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let at = (std.num.min(y, height - 1) * width + std.num.min(x, width - 1)).to_u64() * 4
+            out.push_bytes(rgba[at..at + 4])
+        }
+    }
+    (out, size)
+}

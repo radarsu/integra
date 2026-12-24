@@ -1,0 +1,163 @@
+/// What a baked model is made of on the GPU: its vertices as they go up, its indices with the hair cards last and
+/// its far level's after them, its cloth's triangles and strands, and what its draws' uniforms hold of it. The
+/// renderer keeps one for each model it is to put on a new device itself.
+namespace ig.render
+
+/// Bytes a model's vertex and a strand's point take on the GPU.
+pub const MODEL_VERTEX: u64 = 84
+pub const STRAND_POINT: u64 = 24
+
+pub struct ModelSource {
+    name: str = ""
+    vertices: Vec<u8> = []
+    indices: Vec<u32> = []
+    /// The indices from here on are the hair cards', and from here on the far level's.
+    hair_start: u32 = 0
+    far_start: u32 = 0
+    /// How far its far level strays from its surface, metres (infinitely: it has none), and the least share of its
+    /// strands drawn.
+    far_error: f32 = std.f32.INFINITY
+    least_strands: f32 = LEAST_STRANDS
+    /// Its cloth's triangles, their indices from its first vertex; that vertex, and how many.
+    cloth: Vec<u32> = []
+    cloth_first: u32 = 0
+    cloth_vertices: u32 = 0
+    strands: StrandSource = StrandSource {}
+    materials: [ig.math.Vec4; 96] = [ig.math.Vec4 {}; 96]
+    decals: [ig.math.Vec4; 8] = [ig.math.Vec4 {}; 8]
+    /// Its sphere in model space.
+    sphere: ig.math.Vec4 = ig.math.Vec4 {}
+    /// Kept for a new device: its decal atlas, its surface maps.
+    atlas: ig.model.Atlas = ig.model.Atlas.empty()
+    maps: Prepared = Prepared {}
+}
+
+/// A groom's strands as they go up. None has no points.
+pub struct StrandSource {
+    points: Vec<u8> = []
+    /// The hair's material (roughness, transmission, rim).
+    material: u32 = 0
+    /// Points before each step of the share drawn (`ig.model.Strands.lod`).
+    lod: Vec<u32> = []
+    count: u32 = 0
+    /// The size whose height on screen decides the share drawn.
+    detail: f32 = 0.0
+}
+
+/// A model's vertex as the GPU reads it.
+@inline
+priv fn put_model_vertex(v: ig.model.Vertex, mut to: [u8], at: u64) -> u64 {
+    let next = ig.gpu.put_all([v.position, v.normal], mut to, at)
+    next = ig.gpu.Packed.put(v.tangent, mut to, next)
+    next = ig.gpu.Packed.put(v.uv, mut to, next)
+    next = ig.gpu.put_all([bytes_word(v.joints), bytes_word(v.weights)], mut to, next)
+    next = ig.gpu.Packed.put(v.decal_uv, mut to, next)
+    next = ig.gpu.put_all([v.decal_fade.to_bits(), v.material], mut to, next)
+    ig.gpu.Packed.put(v.centre, mut to, next)
+}
+
+@inline
+priv fn bytes_word(b: [u8; 4]) -> u32 {
+    b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24
+}
+
+priv fn put_model_vertices(vertices: [ig.model.Vertex], mut to: [u8]) {
+    let at: u64 = 0
+    for v in vertices { at = put_model_vertex(v, mut to, at) }
+}
+
+/// `baked` with `strands` of its groom's, without its atlas and maps.
+pub fn ModelSource.of(baked: ig.model.Baked, strands: Option<ig.model.Strands>) -> ModelSource {
+    let s = ModelSource {
+        name: baked.name.clone(), vertices: Vec.filled(baked.vertices.len() * MODEL_VERTEX, 0u8)
+        sphere: posed_sphere(baked.bounds)
+    }
+    put_model_vertices(baked.vertices, mut s.vertices)
+    s.part_hair(baked)
+    if baked.far is .Some(far) {
+        if !far.indices.is_empty() {
+            s.indices.append_copy(far.indices)
+            s.far_error = far.error
+            s.least_strands = far.strands ?? LEAST_STRANDS
+        }
+    }
+    if baked.cloth is .Some(cloth) {
+        let first = cloth.first_index.to_u64()
+        if first < baked.indices.len() {
+            s.cloth = [i.saturating_sub(cloth.first_vertex) for i in baked.indices[first..baked.indices.len()]]
+            s.cloth_first = cloth.first_vertex
+            s.cloth_vertices = baked.vertices.len().to_u32() - cloth.first_vertex
+        }
+    }
+    if baked.groom is .Some(groom) {
+        if strands is .Some(grown) { s.strands = StrandSource.of(grown, groom.material) }
+    }
+    for i in 0..std.num.min(baked.materials.len(), MAX_MATERIALS) {
+        let m: view ig.model.Material = baked.materials[i]
+        let at = i * MATERIAL_ROWS
+        s.materials[at] = extended(m.color, m.roughness)
+        s.materials[at + 1] = extended(m.outline, m.outline_width)
+        s.materials[at + 2] = vec4(m.metalness, m.subsurface, m.sheen, m.anisotropy)
+        s.materials[at + 3] = vec4(m.emissive, m.rim, m.coat, m.coat_roughness)
+    }
+    for i in 0..std.num.min(baked.decal_rects.len(), MAX_MODEL_DECALS) { s.decals[i] = baked.decal_rects[i] }
+    s
+}
+
+/// Posed limbs can reach past the rest pose's box: a third more covers any gait.
+priv fn posed_sphere(b: ig.math.Aabb) -> ig.math.Vec4 {
+    let half = b.half_extents()
+    extended(b.center(), half.dot(half).sqrt() * 1.35 + 0.05)
+}
+
+/// The triangles but the cloth's (the last of a bake's, drawn on their own), those of hair cards after the rest:
+/// they have pipelines of their own, both faces and their coverage.
+priv fn ModelSource.part_hair(mut s: ModelSource, baked: ig.model.Baked) {
+    let end = baked.indices.len()
+    if baked.cloth is .Some(cloth) { end = std.num.min(cloth.first_index.to_u64(), end) }
+    s.indices.reserve(end)
+    for hair in [false, true] {
+        if hair { s.hair_start = s.indices.len().to_u32() }
+        for t in 0..end / 3 {
+            let first = baked.indices[t * 3].to_u64()
+            let card = first < baked.vertices.len() && baked.vertices[first].material & ig.model.HAIR != 0
+            if card == hair { for k in 0..3 { s.indices.push(baked.indices[t * 3 + k]) } }
+        }
+    }
+    s.far_start = s.indices.len().to_u32()
+}
+
+pub fn StrandSource.of(strands: ig.model.Strands, material: u8) -> StrandSource {
+    if strands.points.len() < 2 { return StrandSource {} }
+    let s = StrandSource {
+        points: Vec.filled(strands.points.len() * STRAND_POINT, 0u8), material: material.to_u32()
+        lod: strands.lod.clone(), count: strands.points.len().to_u32(), detail: strands.detail
+    }
+    let at: u64 = 0
+    for p in strands.points {
+        at = ig.gpu.Packed.put(p.position, mut s.points, at)
+        at = ig.gpu.put_all([bytes_word(p.color), bytes_word(p.frame), bytes_word(p.info)], mut s.points, at)
+    }
+    s
+}
+
+/// The bytes it holds on the CPU.
+pub fn ModelSource.bytes(s: ModelSource) -> u64 {
+    let bytes = s.vertices.len() + (s.indices.len() + s.cloth.len()) * 4 + s.strands.points.len()
+    if s.atlas != ig.model.Atlas.empty() { for level in s.atlas.levels { bytes += level.len() } }
+    if s.maps.surface is .Some(t) { bytes += t.base_color.len() + t.normal.len() + t.orm.len() }
+    bytes
+}
+
+/// A baked model's vertices as a static mesh's, in its rest pose (with the bake's indices, `.Plain`): what props and
+/// scenery that never animate are drawn with, instanced by the thousand. Each takes its material's colour, textured
+/// ones too; there is no skinning, no decals, no textures and no outlines.
+pub fn baked_mesh(baked: ig.model.Baked) -> Vec<MeshVertex> {
+    [MeshVertex { position: v.position, normal: v.normal, color: baked_color(baked, v) } for v in baked.vertices]
+}
+
+@inline
+priv fn baked_color(baked: ig.model.Baked, v: ig.model.Vertex) -> ig.math.Vec3 {
+    let m = v.material_index()
+    if m < baked.materials.len() { baked.materials[m].color } else { ig.math.Vec3 { x: 1.0, y: 0.0, z: 1.0 } }
+}

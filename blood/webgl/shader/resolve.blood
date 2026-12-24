@@ -1,0 +1,572 @@
+/// The checker's first half: what each name means where it stands, the types that are written, how structs
+/// lie in memory, and what a module declares. Declarations are resolved as they are asked for, in any
+/// order, as WGSL lets them be written.
+namespace ig.webgl.shader
+
+/// A module being checked.
+priv struct Checker {
+    m: Module
+    /// What each name means at this point ([[meaning]]), zero for nothing.
+    bound: Vec<u32>
+    /// What the names bound in the blocks that are open meant before.
+    hidden: Vec<Hidden> = []
+    /// How many blocks are open.
+    depth: u32 = 0
+    /// The function being checked, and which one last used each variable (its number plus one).
+    function: u32 = NONE
+    used_by: Vec<u32> = []
+    /// For each name, the last function that had a local of it (its number plus one), and the next suffix
+    /// for another there.
+    named_by: Vec<NamedBy> = []
+}
+
+@derive(Copy)
+priv struct Hidden { name: u32, meant: u32 }
+
+@derive(Copy)
+priv struct NamedBy { function: u32 = 0, suffix: u32 = 0 }
+
+/// Set in [[Checker.bound]] for a local, clear for a declaration, above its number plus one.
+priv const LOCAL: u32 = 0x8000_0000
+
+priv const FIRST_TYPE: u32 = word("bool")
+/// `function private workgroup uniform storage`, in the order [[space_code]] numbers them, and `read write
+/// read_write` in [[access_code]]'s.
+priv const FIRST_SPACE: u32 = word("function")
+priv const FIRST_ACCESS: u32 = word("read")
+priv const FIRST_FORMAT: u32 = word("rgba8unorm")
+priv const LAST_FORMAT: u32 = word("rg11b10ufloat")
+
+/// Resolves and checks a parsed module.
+priv fn checked_module(move m: Module) -> Module fails { Fault } {
+    m.suffixes = glsl_suffixes(m.names)
+    let names = m.names.names.len()
+    let c = Checker {
+        bound: Vec.filled(names, 0)
+        used_by: Vec.filled(m.variables.len(), 0)
+        named_by: Vec.filled(names, NamedBy {})
+        m
+    }
+    for i in 0..c.m.decls.len() {
+        let decl = c.m.decls[i]
+        if c.bound[decl.name] != 0 {
+            fail Fault { at: decl.at, message: "${shown_name(c, decl.name)} is declared twice" }
+        }
+        c.bound[decl.name] = (i + 1).to_u32()
+    }
+    for i in 0..c.m.decls.len() { resolve(mut c, i.to_u32(), c.m.decls[i].at)? }
+    for i in 0..c.m.asserts.len() { check_assert(mut c, c.m.asserts[i])? }
+    for i in 0..c.m.functions.len() { check_with_callees(mut c, i.to_u32())? }
+    for i in 0..c.m.functions.len() {
+        if c.m.functions[i].stage is .Some(stage) { check_entry(mut c, i.to_u32(), stage)? }
+    }
+    c.m
+}
+
+/// A name in an error message.
+@cold priv fn shown_name(c: Checker, name: u32) -> str { "`${name_text(c.m.names, name)}`" }
+@cold priv fn shown_type(c: Checker, ty: u32) -> str {
+    if c.m.types[ty].kind == .Scalar && is_abstract_scalar(ty) { scalar_name(ty) } else { "`${type_text(c.m, ty)}`" }
+}
+
+/// Opens a function's or a block's scope: what [[close_scope]] goes back to.
+@inline priv fn open_scope(mut c: Checker) -> u64 {
+    c.depth += 1
+    c.hidden.len()
+}
+
+@inline
+priv fn close_scope(mut c: Checker, from: u64) {
+    c.depth -= 1
+    while c.hidden.len() > from {
+        let last = c.hidden[c.hidden.len() - 1]
+        c.bound[last.name] = last.meant
+        c.hidden.truncate(c.hidden.len() - 1)
+    }
+}
+
+/// Makes the local's name mean it until its block closes. In GLSL it is another than those of the function's
+/// other locals and of what the module declares: what the writer adds may name one the local hides.
+priv fn bind_local(mut c: Checker, local: u32) fails { Fault } {
+    let of = c.m.locals[local]
+    let meant = c.bound[of.name]
+    if meant & LOCAL != 0 && c.m.locals[(meant & ~LOCAL) - 1].depth == c.depth {
+        fail Fault { at: of.at, message: "${shown_name(c, of.name)} is already declared in this block" }
+    }
+    c.m.locals[local].depth = c.depth
+    let named = c.named_by[of.name]
+    let suffix = c.m.suffixes[of.name]
+    if suffix != NUMBERED {
+        if named.function == c.function + 1 {
+            suffix = free_suffix(c.m.names, of.name, named.suffix)
+        } else if meant != 0 {
+            suffix = free_suffix(c.m.names, of.name, suffix + 1)
+        }
+    }
+    c.m.locals[local].suffix = suffix
+    c.named_by[of.name] = NamedBy { function: c.function + 1, suffix: suffix.wrapping_add(1) }
+    c.hidden.push(Hidden { name: of.name, meant })
+    c.bound[of.name] = LOCAL | (local + 1)
+}
+
+// ---- declarations -----------------------------------------------------------------------------
+
+/// Resolves a declaration if it is not yet; `at` is where it is asked for.
+priv fn resolve(mut c: Checker, number: u32, at: u32) fails { Fault } {
+    let decl = c.m.decls[number]
+    if decl.progress == .Done { return }
+    if decl.progress == .Started { fail Fault { at, message: "${shown_name(c, decl.name)} depends on itself" } }
+    c.m.decls[number].progress = .Started
+    let i = decl.index
+    match decl.kind {
+        .Alias => c.m.aliases[i].ty = type_of(mut c, c.m.aliases[i].type_expr)?,
+        .Struct => lay_out(mut c, i)?,
+        .Const => {
+            let of = c.m.constants[i]
+            let ty = initial(mut c, of.type_expr, of.init)?
+            let value = c.m.exprs[of.init].value
+            if value == NONE { not_constant(c, of.init, "a `const`")? }
+            c.m.constants[i] = Constant { ty, value, ..of }
+        }
+        .Override => {
+            let of = c.m.overrides[i]
+            let ty = if of.type_expr == NONE && of.init == NONE {
+                fail Fault { at: decl.at, message: "an `override` needs a type or a value" }
+            } else if of.init == NONE {
+                type_of(mut c, of.type_expr)?
+            } else {
+                initial(mut c, of.type_expr, of.init)?
+            }
+            let ty = concrete_type(mut c.m.types, ty)
+            if of.init != NONE { coerce(mut c, of.init, ty)? }
+            if c.m.types[ty].kind != .Scalar {
+                fail Fault { at: decl.at, message: "an `override` is a scalar, not ${shown_type(c, ty)}" }
+            }
+            if of.init != NONE && c.m.exprs[of.init].value == NONE && c.m.exprs[of.init].flags & SETTLES == 0 {
+                not_constant(c, of.init, "an `override`")?
+            }
+            let id = if of.id == NONE { NONE } else { constant_index(mut c, of.id, "`@id`")? }
+            c.m.overrides[i] = Override { ty, id, ..of }
+        }
+        .Variable => variable(mut c, i)?,
+        .Function => signature(mut c, i)?,
+    }
+    c.m.decls[number].progress = .Done
+}
+
+/// Checks a declaration's value against its type as written, if it is: its type.
+priv fn initial(mut c: Checker, type_expr: u32, init: u32) -> u32 fails { Fault } {
+    let found = check_value(mut c, init)?
+    if type_expr == NONE { return found }
+    let ty = type_of(mut c, type_expr)?
+    coerce(mut c, init, ty)?
+    ty
+}
+
+@cold
+priv fn not_constant(c: Checker, e: u32, what: str) fails { Fault } {
+    fail Fault { at: start_of(c.m, e), message: "$what needs a value known when the shader is read" }
+}
+
+/// The value of an attribute that is a whole number.
+priv fn constant_index(mut c: Checker, e: u32, what: str) -> u32 fails { Fault } {
+    let ty = check_value(mut c, e)?
+    let at = start_of(c.m, e)
+    if c.m.exprs[e].value == NONE || !(c.m.types[ty].kind == .Scalar && is_integer(ty)) {
+        fail Fault { at, message: "$what takes a constant integer" }
+    }
+    let value = whole_of(c.m.numbers[c.m.exprs[e].value])
+    if value < 0 || value > 0x7fff_ffff { fail Fault { at, message: "$what cannot be $value" } }
+    value.to_u32()
+}
+
+priv fn variable(mut c: Checker, i: u32) fails { Fault } {
+    let of = c.m.variables[i]
+    if of.group != NONE { of.group = constant_index(mut c, of.group, "`@group`")? }
+    if of.binding != NONE { of.binding = constant_index(mut c, of.binding, "`@binding`")? }
+    if of.type_expr == NONE && of.init == NONE {
+        fail Fault { at: of.at, message: "${shown_name(c, of.name)} needs a type" }
+    }
+    let ty = if of.init == NONE { type_of(mut c, of.type_expr)? } else { initial(mut c, of.type_expr, of.init)? }
+    of.ty = concrete_type(mut c.m.types, ty)
+    if of.init != NONE { coerce(mut c, of.init, of.ty)? }
+    let kind = c.m.types[of.ty].kind
+    let handle = kind is .Texture | .StorageTexture | .Sampler
+    if of.space == NONE && !handle {
+        fail Fault { at: of.at, message: "${shown_name(c, of.name)} needs an address space, as `var<private>`" }
+    }
+    of.place = if of.space == NONE { Space.Handle } else { space_word(c, of.space, of.at)? }
+    if of.place == .Function {
+        fail Fault { at: of.at, message: "a module's variable cannot be in `function` space" }
+    }
+    if of.access != NONE && of.place != .Storage {
+        fail Fault { at: of.at, message: "only a `storage` variable has an access" }
+    }
+    of.reach = match of.place {
+        .Storage => if of.access == NONE { Access.Read } else { access_word(c, of.access, of.at)? },
+        .Private | .Workgroup => .ReadWrite,
+        _ => .Read,
+    }
+    let bound = of.place is .Uniform | .Storage | .Handle
+    let name = shown_name(c, of.name)
+    if bound && (of.group == NONE || of.binding == NONE) {
+        fail Fault { at: of.at, message: "$name needs `@group(…)` and `@binding(…)`" }
+    }
+    if !bound && (of.group != NONE || of.binding != NONE) {
+        fail Fault { at: of.at, message: "$name is no resource: it takes no `@group` or `@binding`" }
+    }
+    if of.init != NONE {
+        if of.place != .Private { fail Fault { at: of.at, message: "only a `private` variable starts with a value" } }
+        if c.m.exprs[of.init].value == NONE { not_constant(c, of.init, "a module's variable")? }
+    }
+    match of.place {
+        .Uniform => shareable(c, of.ty, true, of.at)?,
+        .Storage => shareable(c, of.ty, false, of.at)?,
+        .Private => if c.m.types[of.ty].leaves == 0 {
+            fail Fault { at: of.at, message: "a `private` variable cannot be ${shown_type(c, of.ty)}" }
+        },
+        .Workgroup => if handle || kind == .Pointer || holds_runtime_array(c, of.ty) {
+            fail Fault { at: of.at, message: "a `workgroup` variable cannot be ${shown_type(c, of.ty)}" }
+        },
+        _ => {}
+    }
+    c.m.variables[i] = of
+}
+
+priv fn space_word(c: Checker, word: u32, at: u32) -> Space fails { Fault } {
+    if word < FIRST_SPACE || word > FIRST_SPACE + 4 {
+        fail Fault { at, message: "${shown_name(c, word)} is not an address space" }
+    }
+    space_named(word - FIRST_SPACE)
+}
+
+priv fn access_word(c: Checker, word: u32, at: u32) -> Access fails { Fault } {
+    if word < FIRST_ACCESS || word > FIRST_ACCESS + 2 {
+        fail Fault { at, message: "an access is `read`, `write` or `read_write`, not ${shown_name(c, word)}" }
+    }
+    access_named((word - FIRST_ACCESS).to_u8())
+}
+
+priv fn holds_runtime_array(c: Checker, ty: u32) -> bool {
+    let of = c.m.types[ty]
+    match of.kind {
+        .Array => of.count == 0,
+        .Struct => {
+            let s = c.m.structs[of.elem]
+            holds_runtime_array(c, c.m.members[s.first + s.count - 1].ty)
+        }
+        _ => false,
+    }
+}
+
+/// Refuses a type a buffer cannot hold; in a uniform buffer arrays and structs also have to lie on
+/// multiples of 16 bytes.
+priv fn shareable(c: Checker, ty: u32, uniform: bool, at: u32) fails { Fault } {
+    let of = c.m.types[ty]
+    match of.kind {
+        .Scalar | .Vector | .Matrix | .Atomic => {
+            if of.scalar.to_u32() == BOOL {
+                fail Fault { at, message: "a buffer cannot hold a `bool`: use a `u32`" }
+            }
+            if uniform && of.kind == .Atomic { fail Fault { at, message: "an atomic is not in a uniform buffer" } }
+        }
+        .Array => {
+            let stride = stride_of(c.m.types, ty)
+            if uniform && of.count == 0 {
+                fail Fault { at, message: "a uniform buffer's array needs a length" }
+            }
+            if uniform && stride % 16 != 0 {
+                fail Fault { at, message: "a uniform buffer's array needs elements every 16 bytes, not every $stride" }
+            }
+            shareable(c, of.elem, uniform, at)?
+        }
+        .Struct => {
+            let s = c.m.structs[of.elem]
+            for i in s.first..s.first + s.count {
+                let member = c.m.members[i]
+                let kind = c.m.types[member.ty].kind
+                if uniform && kind is .Struct | .Array && member.offset % 16 != 0 {
+                    let rule = "has to start at a multiple of 16 bytes, not at ${member.offset}"
+                    fail Fault { at: member.at, message: "in a uniform buffer ${shown_name(c, member.name)} $rule" }
+                }
+                if uniform && i > s.first && c.m.types[c.m.members[i - 1].ty].kind == .Struct {
+                    let before = c.m.members[i - 1]
+                    if member.offset < before.offset + round_up(c.m.types[before.ty].size, 16) {
+                        let rule = "has to start 16-byte aligned after a struct"
+                        fail Fault { at: member.at, message: "in a uniform buffer ${shown_name(c, member.name)} $rule" }
+                    }
+                }
+                shareable(c, member.ty, uniform, member.at)?
+            }
+        }
+        _ => fail Fault { at, message: "a buffer cannot hold ${shown_type(c, ty)}" },
+    }
+}
+
+/// Gives a struct's members their types and offsets, and the struct its type.
+priv fn lay_out(mut c: Checker, number: u32) fails { Fault } {
+    let s = c.m.structs[number]
+    let offset: u32 = 0
+    let align: u32 = 1
+    let leaves: u32 = 0
+    let whole = true
+    for i in s.first..s.first + s.count {
+        let member = c.m.members[i]
+        for j in s.first..i {
+            if c.m.members[j].name == member.name {
+                fail Fault { at: member.at, message: "${shown_name(c, member.name)} is already a member" }
+            }
+        }
+        member.ty = type_of(mut c, member.type_expr)?
+        let of = c.m.types[member.ty]
+        if of.size == 0 { fail Fault { at: member.at, message: "a struct cannot hold ${shown_type(c, member.ty)}" } }
+        if holds_runtime_array(c, member.ty) && i + 1 < s.first + s.count {
+            fail Fault { at: member.at, message: "an array without a length is a struct's last member" }
+        }
+        let own_align = of.align
+        if member.align != NONE {
+            own_align = constant_index(mut c, member.align, "`@align`")?
+            if own_align == 0 || own_align & (own_align - 1) != 0 || own_align % of.align != 0 {
+                fail Fault { at: member.at, message: "`@align` is a power of two and a multiple of ${of.align} here" }
+            }
+        }
+        let size = of.size
+        if member.size != NONE {
+            size = constant_index(mut c, member.size, "`@size`")?
+            if size < of.size { fail Fault { at: member.at, message: "`@size` is at least ${of.size} here" } }
+        }
+        member.offset = round_up(offset, own_align)
+        member.io = settled_io(mut c, member.io)?
+        offset = member.offset + size
+        align = std.num.max(align, own_align)
+        if of.leaves == 0 { whole = false }
+        leaves += of.leaves
+        c.m.members[i] = member
+    }
+    c.m.structs[number].ty = type_number(mut c.m.types, Type {
+        kind: .Struct, elem: number, size: round_up(offset, align), align, leaves: if whole { leaves } else { 0 }
+    })
+}
+
+/// The attributes with the numbers their expressions give.
+priv fn settled_io(mut c: Checker, io: Io) -> Io fails { Fault } {
+    let out = io
+    if io.location != NONE { out.location = constant_index(mut c, io.location, "`@location`")? }
+    if io.blend_src != NONE { out.blend_src = constant_index(mut c, io.blend_src, "`@blend_src`")? }
+    out
+}
+
+priv fn signature(mut c: Checker, number: u32) fails { Fault } {
+    let f = c.m.functions[number]
+    for i in f.first..f.first + f.count {
+        let ty = type_of(mut c, c.m.locals[i].type_expr)?
+        let of = c.m.types[ty]
+        let handle = of.kind is .Texture | .StorageTexture | .Sampler | .Pointer
+        if !handle && of.leaves == 0 {
+            fail Fault { at: c.m.locals[i].at, message: "a parameter cannot be ${shown_type(c, ty)}" }
+        }
+        if of.kind == .Pointer && !(space_named(of.count) is .Function | .Private) {
+            fail Fault { at: c.m.locals[i].at, message: "a parameter only points into `function` or `private`" }
+        }
+        c.m.locals[i].ty = ty
+        c.m.locals[i].io = settled_io(mut c, c.m.locals[i].io)?
+    }
+    if f.type_expr != NONE {
+        f.ty = type_of(mut c, f.type_expr)?
+        if c.m.types[f.ty].leaves == 0 {
+            fail Fault { at: start_of(c.m, f.type_expr), message: "a function cannot return ${shown_type(c, f.ty)}" }
+        }
+    }
+    f.io = settled_io(mut c, f.io)?
+    for i in 0u64..3 {
+        if f.workgroup[i] != NONE {
+            f.workgroup[i] = constant_index(mut c, f.workgroup[i], "`@workgroup_size`")?
+            if f.workgroup[i] == 0 { fail Fault { at: f.at, message: "`@workgroup_size` is at least 1" } }
+        } else if i > 0 {
+            f.workgroup[i] = 1
+        }
+    }
+    c.m.functions[number] = f
+}
+
+// ---- types ------------------------------------------------------------------------------------
+
+/// What a predeclared type's name stands for: a type, or what makes one of the arguments in its `<…>`.
+@derive(Copy, Eq)
+priv enum Form {
+    Plain, Vector, Matrix, Array, Atomic, Pointer, Sampler, Texture, DepthTexture, StorageTexture, Unsupported
+}
+
+/// `which` is a type's number, a vector's length, a matrix's shape, 1 for a sampler that compares, or which
+/// texture ([[texture_type]]).
+@derive(Copy)
+priv struct TypeWord { form: Form, which: u32 }
+
+/// By number from [[FIRST_TYPE]] on.
+priv const TYPE_WORDS: [TypeWord; 69] = type_words()
+
+priv fn type_words() -> [TypeWord; 69] {
+    let out: [TypeWord; 69] = [TypeWord { form: .Unsupported, which: 0 }; 69]
+    let scalars: [u32; 5] = [BOOL, I32, U32, F32, F16]
+    for i in 0u32..5 { out[i] = TypeWord { form: .Plain, which: scalars[i] } }
+    for i in 0u32..3 {
+        out[5 + i] = TypeWord { form: .Vector, which: i + 2 }
+        for s in 0u32..4 { out[8 + 3 * s + i] = TypeWord { form: .Plain, which: vector_of(scalars[s + 1], i + 2) } }
+    }
+    for i in 0u32..9 {
+        out[20 + i] = TypeWord { form: .Matrix, which: i }
+        out[29 + i] = TypeWord { form: .Plain, which: matrix_of(F32, 2, 2) + i }
+        out[38 + i] = TypeWord { form: .Plain, which: matrix_of(F16, 2, 2) + i }
+    }
+    out[47].form = .Array
+    out[48].form = .Atomic
+    out[49].form = .Pointer
+    for i in 0u32..2 { out[50 + i] = TypeWord { form: .Sampler, which: i } }
+    for i in 0u32..12 { out[52 + i] = TypeWord { form: if i < 7 { .Texture } else { .DepthTexture }, which: i } }
+    for i in 0u32..4 { out[64 + i] = TypeWord { form: .StorageTexture, which: i } }
+    out
+}
+
+/// The type an expression names.
+priv fn type_of(mut c: Checker, e: u32) -> u32 fails { Fault } {
+    let expr = c.m.exprs[e]
+    let name = expr.a
+    if expr.op != .Name { fail Fault { at: start_of(c.m, e), message: "expected a type" } }
+    let bound = c.bound[name]
+    if bound != 0 {
+        if bound & LOCAL == 0 {
+            let decl = c.m.decls[bound - 1]
+            if decl.kind is .Struct | .Alias {
+                if expr.b != NONE { fail Fault { at: expr.at, message: "${shown_name(c, name)} takes no `<…>`" } }
+                resolve(mut c, bound - 1, expr.at)?
+                return if decl.kind == .Struct { c.m.structs[decl.index].ty } else { c.m.aliases[decl.index].ty }
+            }
+        }
+        fail Fault { at: expr.at, message: "${shown_name(c, name)} is not a type" }
+    }
+    if name < FIRST_TYPE || name >= FIRST_BUILTIN { undeclared(c, name, expr.at)? }
+    let written = TYPE_WORDS[name - FIRST_TYPE]
+    let which = written.which
+    let takes_list = written.form is .Vector | .Matrix | .Array | .Atomic | .Pointer | .Texture | .StorageTexture
+    if takes_list != (expr.b != NONE) {
+        let what = if takes_list { "needs its type in `<…>`" } else { "takes no `<…>`" }
+        fail Fault { at: expr.at, message: "${shown_name(c, name)} $what" }
+    }
+    match written.form {
+        .Plain => which,
+        .Vector => vector_of(scalar_argument(mut c, expr)?, which),
+        .Matrix => {
+            let scalar = scalar_argument(mut c, expr)?
+            if !is_float(scalar) { fail Fault { at: expr.at, message: "a matrix is of `f32` or `f16`" } }
+            matrix_of(scalar, 2, 2) + which
+        }
+        .Array => array_type(mut c, expr)?,
+        .Atomic => {
+            let scalar = scalar_argument(mut c, expr)?
+            if scalar != I32 && scalar != U32 {
+                fail Fault { at: expr.at, message: "an atomic is of `i32` or `u32`" }
+            }
+            type_number(mut c.m.types, Type { kind: .Atomic, scalar: scalar.to_u8(), elem: scalar, size: 4, align: 4 })
+        }
+        .Pointer => pointer_type(mut c, expr)?,
+        .Sampler => type_number(mut c.m.types, Type { kind: .Sampler, rows: which.to_u8() }),
+        .Texture => {
+            let scalar = scalar_argument(mut c, expr)?
+            if scalar != F32 && scalar != I32 && scalar != U32 {
+                fail Fault { at: expr.at, message: "a texture is of `f32`, `i32` or `u32`" }
+            }
+            texture_type(mut c, scalar, which)
+        }
+        .DepthTexture => texture_type(mut c, F32, which),
+        .StorageTexture => storage_texture_type(mut c, expr, which)?,
+        .Unsupported => fail Fault { at: expr.at, message: "${shown_name(c, name)} is not supported" },
+    }
+}
+
+@cold
+priv fn undeclared(c: Checker, name: u32, at: u32) fails { Fault } {
+    fail Fault { at, message: "${shown_name(c, name)} is not declared" }
+}
+
+/// The one argument of `vec3<…>` and its like.
+priv fn scalar_argument(mut c: Checker, expr: Expr) -> u32 fails { Fault } {
+    let ty = type_of(mut c, expr.b)?
+    if ty > SCALARS || ty == VOID || c.m.exprs[expr.b].next != NONE {
+        fail Fault { at: expr.at, message: "${shown_name(c, expr.a)} takes one scalar type" }
+    }
+    ty
+}
+
+/// The texture whose name is `which` after `texture_1d`: the sampled ones, then the depth ones.
+priv fn texture_type(mut c: Checker, scalar: u32, which: u32) -> u32 {
+    let (n, rows) = match which {
+        0 => (1u8, 0u8),
+        1 => (2u8, 0u8),
+        2 => (2u8, ARRAYED),
+        3 => (3u8, 0u8),
+        4 => (4u8, 0u8),
+        5 => (4u8, ARRAYED),
+        6 => (2u8, MULTISAMPLED),
+        7 => (2u8, DEPTH),
+        8 => (2u8, DEPTH | ARRAYED),
+        9 => (4u8, DEPTH),
+        10 => (4u8, DEPTH | ARRAYED),
+        _ => (2u8, DEPTH | MULTISAMPLED),
+    }
+    type_number(mut c.m.types, Type { kind: .Texture, scalar: scalar.to_u8(), n, rows })
+}
+
+priv fn storage_texture_type(mut c: Checker, expr: Expr, which: u32) -> u32 fails { Fault } {
+    let format = c.m.exprs[expr.b]
+    let access = if format.next == NONE { format } else { c.m.exprs[format.next] }
+    if format.op != .Name || format.a < FIRST_FORMAT || format.a > LAST_FORMAT || access.op != .Name {
+        fail Fault { at: expr.at, message: "${shown_name(c, expr.a)} takes a texel format and an access" }
+    }
+    let access_flags = match access_word(c, access.a, access.at)? {
+        .Read => READABLE,
+        .Write => WRITABLE,
+        .ReadWrite => READABLE | WRITABLE,
+    }
+    let name = name_text(c.m.names, format.a)
+    let scalar = if name.ends_with("uint") { U32 } else if name.ends_with("sint") { I32 } else { F32 }
+    let (n, rows) = match which {
+        0 => (1u8, 0u8),
+        1 => (2u8, 0u8),
+        2 => (2u8, ARRAYED),
+        _ => (3u8, 0u8),
+    }
+    type_number(mut c.m.types, Type {
+        kind: .StorageTexture, scalar: scalar.to_u8(), n, rows: rows | access_flags, elem: format.a
+    })
+}
+
+priv fn array_type(mut c: Checker, expr: Expr) -> u32 fails { Fault } {
+    let elem = type_of(mut c, expr.b)?
+    let of = c.m.types[elem]
+    if of.size == 0 || holds_runtime_array(c, elem) {
+        fail Fault { at: expr.at, message: "an array cannot hold ${shown_type(c, elem)}" }
+    }
+    let length = c.m.exprs[expr.b].next
+    if length == NONE { return array_of(mut c.m.types, elem, 0) }
+    let count = constant_index(mut c, length, "an array's length")?
+    if count == 0 { fail Fault { at: expr.at, message: "an array has at least one element" } }
+    array_of(mut c.m.types, elem, count)
+}
+
+priv fn pointer_type(mut c: Checker, expr: Expr) -> u32 fails { Fault } {
+    let space = c.m.exprs[expr.b]
+    if space.op != .Name || space.next == NONE {
+        fail Fault { at: expr.at, message: "`ptr` takes an address space and a type" }
+    }
+    let place = space_word(c, space.a, space.at)?
+    let elem = type_of(mut c, space.next)?
+    let access = c.m.exprs[space.next].next
+    let reach: Access = if access != NONE {
+        access_word(c, c.m.exprs[access].a, c.m.exprs[access].at)?
+    } else if place is .Uniform | .Storage {
+        .Read
+    } else {
+        .ReadWrite
+    }
+    pointer_to(mut c.m.types, elem, place, reach)
+}

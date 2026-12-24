@@ -1,0 +1,595 @@
+/// Static meshes: triangle meshes the caller builds (terrain chunks, water surfaces, plants, rocks, buildings),
+/// uploaded once with a [[Shading]] and drawn instanced, every instance with its own transform, tint and gloss.
+///
+/// This file holds what is uploaded and what is let go: the meshes, the pages chunks share, the groups impostors
+/// and scans bind, the placement sets. `mesh_prepare.blood` works out what each view draws of them, and
+/// `mesh_draw.blood` draws it.
+///
+/// - **Placements.** A mesh with one retained placement and no levels of detail shares its transform buffer with
+///   the other such meshes, and each view tests their spheres four at a time. Larger sets keep their transforms
+///   and bounds in Morton order, cut into clusters (`visibility.blood`); the caller still addresses them in its
+///   own order. Rigid meshes of up to 1,024 vertices with equal gloss are merged instead (`merged.blood`).
+///   Transient batches are tested against every view of the frame at once and packed once (`view_cull.blood`).
+/// - **Chunks** (`chunks.blood`) of one surface share a page and are drawn together.
+/// - **Levels of detail** (`lods.blood`): a retained set may know its levels, and picks each instance's itself.
+/// - **Solid draws.** A mesh may leave out some of its fragments: what dissolves, gives way to the subject or hands
+///   over to its stand-ins does so by `discard`, and a shader that may discard and writes depth is depth-tested
+///   only once it has run. So each camera draw is told apart on the CPU (`Draw.solid`): where nothing of it is left
+///   out this frame it is drawn with a pipeline compiled without the discards, and is depth-tested first. The
+///   picture is the same.
+/// - **Vertex formats.** With `Switches.packed_vertices`, read when the renderer is made and kept for its life,
+///   vertices are packed on upload (`math/packed.blood`); instances are not, since culling on the GPU reads them.
+namespace ig.render
+
+/// Names nothing: a draw or a bind group that uses it is refused as an error.
+pub const NO_BUFFER: ig.gpu.Buffer = ig.gpu.Buffer { id: 0xffff_ffff }
+
+/// One uploaded mesh. A removed one stays as an empty entry: ids are never used again.
+pub struct StaticMesh {
+    live: bool = false
+    shading: Shading = .Plain
+    /// Its triangles; a chunk's are `geometry.count` indices of its page's, from `first_index`.
+    geometry: Geometry = Geometry { vertices: NO_BUFFER, indices: NO_BUFFER, format: .Uint16, count: 0 }
+    first_index: u32 = 0
+    /// The page a chunk shares, among `StaticMeshes.pages`, and the box round the chunk in mesh space.
+    page: Option<u32> = .None
+    low: ig.math.Vec3 = ig.math.Vec3.ZERO
+    high: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The sphere round it, mesh space.
+    bounds: ig.math.Vec4 = ig.math.Vec4 {}
+    /// Any of its vertices sway in the wind.
+    sways: bool = false
+    /// Of a building: any of it is drawn near only, any is a stand-in.
+    near: bool = false
+    stand_in: bool = false
+    /// What its sets are merged from.
+    merge: Option<MergeSource> = .None
+    source: MeshSource = .None
+    /// What its pipelines bind as group 1, among `StaticMeshes.groups`: an impostor's atlas, a scan's maps.
+    group: Option<u32> = .None
+}
+
+/// What a mesh is made again from on a new device.
+pub enum MeshSource {
+    /// Nothing is kept: it is lost with the device (a scan's maps are not kept, so neither is it).
+    None
+    /// Its vertices as they went to the GPU, and its indices.
+    Bytes { vertices: Vec<u8>, indices: Vec<u32> }
+    /// Its merge source's.
+    Merged
+    /// An impostor of these parts, baked again.
+    Impostor(Vec<MeshId>)
+}
+
+/// The bytes it holds on the CPU (a merge source's are the merging's).
+pub fn MeshSource.bytes(s: MeshSource) -> u64 {
+    match s {
+        .Bytes { vertices, indices } => vertices.len() + indices.len() * 4
+        .Impostor(parts) => parts.len() * 4
+        .None | .Merged => 0
+    }
+}
+
+/// What the chunks of one page share.
+priv struct MeshPage {
+    users: u32
+    geometry: Geometry
+    /// Rigid chunks' positions alone, for what draws depth alone.
+    positions: Option<ig.gpu.Buffer>
+}
+
+/// What a mesh's pipelines bind as group 1.
+priv struct MeshGroup {
+    users: u32
+    group: ig.gpu.BindGroup
+    /// The surface maps it samples, among `StaticMeshes.maps`: its own, its overlay's.
+    maps: Vec<u32>
+    /// A scan's: where its vertices' positions and texture coordinates lie.
+    decode: Option<ig.gpu.Buffer>
+    /// An impostor's atlas.
+    atlas: Held
+}
+
+/// Surface maps on the GPU. Let go of, they stay until the last mesh made with them is removed.
+pub struct SurfaceMaps { open: bool, users: u32, textures: [ig.gpu.Texture; 3], views: [ig.gpu.TextureView; 3] }
+
+/// The uploaded meshes and placement sets, and each frame's draws of them.
+pub struct StaticMeshes {
+    meshes: Vec<StaticMesh> = []
+    /// Whether their vertices are packed (`Switches.packed_vertices`), for as long as they are kept.
+    priv packed_vertices: bool
+    /// Whether any is foliage: it is drawn with the leaf cards (`Baked.need_leaves`).
+    leaves: bool = false
+    priv pages: Vec<MeshPage> = []
+    priv groups: Vec<MeshGroup> = []
+    priv maps: Vec<SurfaceMaps> = []
+    retained: Vec<Retained> = []
+    /// Counts what changed the meshes or their sets: part of a cached shadow tile's key.
+    revision: u64 = 0
+    /// Culling on the GPU, at `High`.
+    culling: Culling
+    /// What the map's ground is drawn with as group 1 this frame, at `High` (the light's part sets it).
+    land_group: Option<ig.gpu.BindGroup> = .None
+    /// Whether this frame's wind sways what can sway.
+    windy: bool = false
+    /// The views (one bit each) that draw what sways as it stands this frame: there it is in the static layer.
+    rigid: u32 = 0
+    /// Where this frame leaves something out of what fades.
+    leaving: Leaving = Leaving {}
+    /// The eye LOD sets pick from on the CPU, and on the GPU for the depth views: where the camera's was when it
+    /// last moved [[LOD_STEP]] away from it; and how many times it has moved.
+    priv anchor: Option<ig.math.Vec3> = .None
+    priv anchor_moves: u64 = 0
+    priv depth_eye: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The views of the frame as retained sets were last planned for them.
+    priv views: FrameViews = FrameViews {}
+    singles: Singles
+    chunks: ChunkDraws
+    /// Transient batches, packed: every view's.
+    instances: InstanceBuffer
+    priv packed: Vec<MeshInstance> = []
+    priv view_cull: ViewCull = ViewCull {}
+    priv buckets: Vec<Bucket> = []
+    /// Per batch, how its draws are found.
+    priv plans: Vec<BatchPlan> = []
+    /// The batches' draws as the caller gave them, last frame's and this one's; then in the order the camera's
+    /// view draws them, and in the depth views' order.
+    priv batch_draws: Vec<BatchDraw> = []
+    priv next_draws: Vec<BatchDraw> = []
+    priv order: Vec<BatchDraw> = []
+    priv by_mesh: Vec<BatchDraw> = []
+    priv runs: Vec<Span> = []
+    priv compacted: Vec<MeshInstance> = []
+    priv lod_scratch: LodScratch = LodScratch {}
+    /// Per view, then the prepass's, then the prepass's retry.
+    priv draws: Vec<Vec<Draw>> = []
+    /// How many of those lists are this frame's: the views' and two.
+    priv listed: u64 = 0
+    /// The draws of the set being handed to the GPU.
+    priv level_draws: Vec<CullDraw> = []
+    /// The camera's draws, and those of its depth-first pass, recorded once and replayed.
+    priv main_bundle: MeshBundle = MeshBundle {}
+    priv first_bundle: MeshBundle = MeshBundle {}
+}
+
+pub fn StaticMeshes.new(mut core: Core) -> StaticMeshes {
+    StaticMeshes {
+        packed_vertices: core.switches.packed_vertices, culling: Culling.new(mut core)
+        singles: Singles.new(mut core), chunks: ChunkDraws.new(mut core)
+        instances: InstanceBuffer.new<MeshInstance>(mut core, "transient mesh instances")
+    }
+}
+
+/// Mesh `id`, if it is there.
+@inline
+pub fn StaticMeshes.mesh(s: StaticMeshes, id: MeshId) -> Option<view StaticMesh> {
+    let mesh = s.meshes.get_view(id.index.to_u64())?
+    if mesh.live { .Some(mesh) } else { .None }
+}
+
+pub fn StaticMeshes.add(mut s: StaticMeshes, move mesh: StaticMesh) -> MeshId {
+    if mesh.shading == .Foliage { s.leaves = true }
+    s.meshes.push(move mesh)
+    MeshId { index: s.meshes.len().to_u32() - 1 }
+}
+
+/// Draws were let go of or their buffers changed: what was recorded of them is not replayed.
+pub fn StaticMeshes.changed(mut s: StaticMeshes, mut core: Core) {
+    s.revision += 1
+    s.main_bundle.forget(mut core)
+    s.first_bundle.forget(mut core)
+}
+
+// Uploading ------------------------------------------------------------------------------------------
+
+/// Whole triangles, all of vertices there are.
+pub fn are_triangles(indices: [u32], vertices: u64) -> bool {
+    for i in indices { if i.to_u64() >= vertices { return false } }
+    indices.len() % 3 == 0
+}
+
+/// The sphere round every point: the middle of the box round them, and the farthest from it.
+pub fn bounding_sphere<T>(items: [T], position: |T| -> ig.math.Vec3) -> ig.math.Vec4 {
+    if items.is_empty() { return ig.math.Vec4 {} }
+    let low = ig.math.Vec3.splat(std.f32.MAX)
+    let high = ig.math.Vec3.splat(std.f32.MIN)
+    for i in items {
+        let p = position(i)
+        low = low.min(p)
+        high = high.max(p)
+    }
+    let center = low.add(high).scale(0.5)
+    let most: f32 = 0.0
+    for i in items { most = most.max(position(i).sub(center).length_squared()) }
+    extended(center, most.sqrt())
+}
+
+/// `vertices` as they go to the GPU.
+priv fn mesh_bytes(core: Core, vertices: [MeshVertex]) -> Vec<u8> {
+    let stride = if core.switches.packed_vertices { PACKED_VERTEX } else { ig.gpu.Packed.size<MeshVertex>() }
+    let bytes: Vec<u8> = Vec.filled(vertices.len() * stride, 0u8)
+    if core.switches.packed_vertices {
+        pack_vertices(vertices, mut bytes)
+    } else {
+        let _ = ig.gpu.put_all(vertices, mut bytes, 0)
+    }
+    bytes
+}
+
+/// A mesh; scans, buildings and impostors have uploads of their own. `indices` are triangles wound
+/// counter-clockwise seen from outside.
+pub fn StaticMeshes.upload(
+    mut s: StaticMeshes, mut core: Core, vertices: [MeshVertex], indices: [u32], shading: Shading,
+) -> MeshId
+    requires are_triangles(indices, vertices.len()) && !(shading is .Textured | .Layered | .Built | .Impostor) {
+    if shading == .Foliage {
+        if with_blade_partners(vertices, indices) is .Some(blades) {
+            return s.upload_plain(mut core, blades, indices, shading)
+        }
+    }
+    s.upload_plain(mut core, vertices, indices, shading)
+}
+
+priv fn StaticMeshes.upload_plain(
+    mut s: StaticMeshes, mut core: Core, vertices: [MeshVertex], indices: [u32], shading: Shading,
+) -> MeshId {
+    let merge = MergeSource.of(vertices, indices, shading, core.switches.packed_vertices)
+    let bytes = mesh_bytes(core, vertices)
+    let geometry = Geometry.new(mut core, "static mesh", bytes, indices)
+    s.add(StaticMesh {
+        live: true, shading, geometry, bounds: bounding_sphere(vertices, { v => v.position })
+        sways: vertices.any({ v => v.sway > 0.0 })
+        // (Its merge source keeps its vertices.)
+        source: if merge.is_some() { .Merged } else { .Bytes { vertices: bytes, indices: [i for i in indices] } }
+        merge
+    })
+}
+
+/// A building.
+pub fn StaticMeshes.upload_built(
+    mut s: StaticMeshes, mut core: Core, vertices: [BuiltVertex], indices: [u32],
+) -> MeshId requires are_triangles(indices, vertices.len()) {
+    let packed = core.switches.packed_vertices
+    let stride = if packed { PACKED_BUILT } else { ig.gpu.Packed.size<BuiltVertex>() }
+    let bytes: Vec<u8> = Vec.filled(vertices.len() * stride, 0u8)
+    if packed { pack_built(vertices, mut bytes) } else { let _ = ig.gpu.put_all(vertices, mut bytes, 0) }
+    s.add(StaticMesh {
+        live: true, shading: .Built, geometry: Geometry.new(mut core, "built mesh", bytes, indices)
+        bounds: bounding_sphere(vertices, { v => v.position })
+        near: vertices.any({ v => v.dressing & BUILT_NEAR != 0 })
+        stand_in: vertices.any({ v => v.dressing & BUILT_STAND_IN != 0 })
+        source: .Bytes { vertices: bytes, indices: [i for i in indices] }
+    })
+}
+
+/// An impostor's card, drawn with `group` from its `atlas`, round `sphere`: a new mesh, or `at` made again.
+pub fn StaticMeshes.add_impostor(
+    mut s: StaticMeshes, mut core: Core, sphere: ig.math.Vec4, group: ig.gpu.BindGroup, move atlas: Held,
+    parts: [MeshId], at: Option<MeshId>,
+) -> MeshId {
+    let card = impostor_card(sphere)
+    let bytes = mesh_bytes(core, card.vertices)
+    s.groups.push(MeshGroup { users: 1, group, maps: [], decode: .None, atlas })
+    let mesh = StaticMesh {
+        live: true, shading: .Impostor, geometry: Geometry.new(mut core, "impostor", bytes, card.indices)
+        bounds: sphere, source: .Impostor([part for part in parts]), group: .Some(s.groups.len().to_u32() - 1)
+    }
+    if at is .Some(id) {
+        s.meshes[id.index.to_u64()] = mesh
+        s.changed(mut core)
+        id
+    } else {
+        s.add(move mesh)
+    }
+}
+
+// Blades ---------------------------------------------------------------------------------------------
+
+/// The pattern code of a blade card (foliage's `params.z`). Its vertices carry, in the fraction of the code, the way
+/// across the card to the vertex opposite (static_mesh.wgsl `blade_across`): in so many steps of a turn about +Y,
+/// times so many metres of length in as many steps (0: none).
+pub const BLADE_PATTERN: f32 = 2.0
+pub const ACROSS_TURNS: u32 = 128
+pub const ACROSS_LENGTHS: u32 = 128
+pub const ACROSS_STEP: f32 = 0.0005
+
+/// `vertices` with every blade card's vertex told the way to the one opposite it across the card (the vertex of the
+/// same row, its `params.x` one whole card's width apart), so the vertex shader can keep a blade at least about a
+/// pixel wide seen from any side; none if the mesh has no blade cards. Cards whose width is not level in the mesh,
+/// or wider than the code holds, are left as they are.
+pub fn with_blade_partners(vertices: [MeshVertex], indices: [u32]) -> Option<Vec<MeshVertex>> {
+    if !vertices.any({ v => v.params.z == BLADE_PATTERN }) { return .None }
+    let out: Vec<MeshVertex> = [v for v in vertices]
+    for t in 0..indices.len() / 3 {
+        let corner = [indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]]
+        for side in 0..3 {
+            let a = corner[side].to_u64()
+            let b = corner[(side + 1) % 3].to_u64()
+            let va = vertices[a]
+            let vb = vertices[b]
+            let partners = va.params.z == BLADE_PATTERN && vb.params.z == BLADE_PATTERN && va.params.y == vb.params.y
+                && !(((va.params.x - vb.params.x).abs() - 1.0).abs() > 0.001)
+            if !partners { continue }
+            let d = vb.position.sub(va.position)
+            let level = (d.x * d.x + d.z * d.z).sqrt()
+            let steps = (level / ACROSS_STEP).round().to_u32()
+            if d.y.abs() > 0.05 * level || steps == 0 || steps >= ACROSS_LENGTHS { continue }
+            let turn = d.z.atan2(d.x) / std.f32.TAU
+            let q = around((turn * ACROSS_TURNS.to_f32()).round().to_i32(), ACROSS_TURNS.to_i32())
+            // The opposite vertex's way back is half a turn round: exactly, in steps.
+            out[a].params.z = blade_code(q, steps)
+            out[b].params.z = blade_code((q + ACROSS_TURNS / 2) % ACROSS_TURNS, steps)
+        }
+    }
+    .Some(out)
+}
+
+/// `x` round a circle of `n`.
+priv fn around(x: i32, n: i32) -> u32 { ((x % n + n) % n).to_u32() }
+
+priv fn blade_code(turn: u32, steps: u32) -> f32 {
+    let code = turn * ACROSS_LENGTHS + steps
+    BLADE_PATTERN + (code.to_f32() + 0.5) / (ACROSS_TURNS * ACROSS_LENGTHS).to_f32()
+}
+
+// Removing -------------------------------------------------------------------------------------------
+
+/// Lets go of a mesh and of every set of it (an LOD set goes with the last of its meshes).
+pub fn StaticMeshes.remove(mut s: StaticMeshes, mut core: Core, mesh: MeshId) {
+    s.changed(mut core)
+    let i = mesh.index.to_u64()
+    if i >= s.meshes.len() || !s.meshes[i].live { return }
+    if s.meshes[i].group is .Some(group) { s.leave_group(mut core, group.to_u64()) }
+    if s.meshes[i].page is .Some(page) {
+        s.leave_page(mut core, page.to_u64())
+    } else {
+        s.meshes[i].geometry.destroy(mut core)
+    }
+    s.meshes[i] = StaticMesh {}
+    for id in 0..s.retained.len() {
+        if !s.retained[id].live { continue }
+        let gone = if s.retained[id].lods.is_empty() {
+            s.retained[id].mesh == mesh
+        } else {
+            // (One whose levels draw nothing goes only when released.)
+            let draws: [LevelDraw] = s.retained[id].lods[0].draws
+            !draws.is_empty() && !draws.any({ d => s.mesh(d.mesh).is_some() })
+        }
+        if gone { s.drop_set(mut core, id) }
+    }
+}
+
+priv fn StaticMeshes.leave_page(mut s: StaticMeshes, mut core: Core, page: u64) {
+    s.pages[page].users -= 1
+    if s.pages[page].users > 0 { return }
+    s.pages[page].geometry.destroy(mut core)
+    if s.pages[page].positions is .Some(positions) { core.gpu.destroy_buffer(positions) }
+}
+
+priv fn StaticMeshes.leave_group(mut s: StaticMeshes, mut core: Core, group: u64) {
+    s.groups[group].users -= 1
+    if s.groups[group].users > 0 { return }
+    core.gpu.release(s.groups[group].group)
+    if s.groups[group].decode is .Some(decode) { core.gpu.destroy_buffer(decode) }
+    s.groups[group].atlas.release(mut core)
+    for map in s.groups[group].maps {
+        s.maps[map.to_u64()].users -= 1
+        s.maps[map.to_u64()].destroy_unused(mut core)
+    }
+}
+
+pub fn SurfaceMaps.destroy_unused(m: SurfaceMaps, mut core: Core) {
+    if m.open || m.users > 0 { return }
+    for view in m.views { core.gpu.release(view) }
+    for texture in m.textures { core.gpu.destroy_texture(texture) }
+}
+
+priv fn StaticMeshes.drop_set(mut s: StaticMeshes, mut core: Core, id: u64) {
+    s.retained[id].destroy(mut core)
+    s.retained[id] = Retained {}
+    s.culling.forget(mut core, id)
+}
+
+// Placement sets -------------------------------------------------------------------------------------
+
+priv fn StaticMeshes.add_set(mut s: StaticMeshes, move set: Retained) -> MeshInstancesId {
+    s.retained.push(move set)
+    MeshInstancesId { index: s.retained.len().to_u32() - 1 }
+}
+
+/// Keeps `data`, placements of `mesh`, on the GPU. (One of a mesh that is not there holds nothing.)
+pub fn StaticMeshes.retain(mut s: StaticMeshes, mut core: Core, mesh: MeshId, data: [MeshInstance]) -> MeshInstancesId
+    needs { ig.gpu.Driver } {
+    let i = mesh.index.to_u64()
+    if s.mesh(mesh).is_none() { return s.add_set(Retained {}) }
+    let set = Retained { live: true, mesh, set: InstanceSet.new(s.meshes[i].bounds, data) }
+    set.upload(mut core, s.meshes[i].merge)
+    s.add_set(move set)
+}
+
+/// Keeps `data` drawn at `lods`' levels, culled with the sphere round all their meshes. One whose levels draw no
+/// mesh still holds its instances.
+pub fn StaticMeshes.retain_lods(
+    mut s: StaticMeshes, mut core: Core, lods: Lods, data: [MeshInstance],
+) -> MeshInstancesId needs { ig.gpu.Driver } requires lods.fault() == "" {
+    let instances = InstanceSet.new(s.level_bounds(lods), data)
+    let levels = LodSet.new(mut core, lods, instances, core.is_high())
+    let set = Retained { live: true, mesh: first_mesh(lods), lods: [move levels], set: instances }
+    set.upload(mut core, .None)
+    s.add_set(move set)
+}
+
+/// The sphere round all the meshes of `lods` that are there (or are baked again soon).
+priv fn StaticMeshes.level_bounds(s: StaticMeshes, lods: Lods) -> ig.math.Vec4 {
+    let spheres: Vec<ig.math.Vec4> = []
+    for draw in lods.draws() {
+        if s.meshes.get_view(draw.mesh.index.to_u64()) is .Some(mesh) {
+            if mesh.live || mesh.source is .Impostor(_) { spheres.push(mesh.bounds) }
+        }
+    }
+    enclosing(spheres)
+}
+
+priv fn first_mesh(lods: Lods) -> MeshId {
+    for level in lods.levels { for mesh in level.meshes { return mesh } }
+    NO_MESH
+}
+
+/// The place of a set that is there.
+@inline
+pub fn StaticMeshes.set_at(s: StaticMeshes, id: MeshInstancesId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < s.retained.len() && s.retained[i].live { .Some(i) } else { .None }
+}
+
+/// An LOD set's levels anew, its instances kept (nothing for any other set).
+pub fn StaticMeshes.relevel(mut s: StaticMeshes, mut core: Core, id: MeshInstancesId, lods: Lods)
+    needs { ig.gpu.Driver } requires lods.fault() == "" {
+    let i = s.set_at(id) ?? return
+    if s.retained[i].lods.is_empty() || s.retained[i].lods[0].lods == lods { return }
+    s.retained[i].lods[0].relevel(lods)
+    let bounds = s.level_bounds(lods)
+    if bounds != s.retained[i].set.local_bounds {
+        // Culled with its new meshes' sphere: its instances' bounds anew.
+        let data = s.retained[i].set.in_callers_order()
+        s.retained[i].set.local_bounds = bounds
+        s.retained[i].replace(mut core, .None, data)
+    }
+    s.retained[i].mesh = first_mesh(lods)
+    s.revision += 1
+}
+
+/// The set holds `data` from now on.
+pub fn StaticMeshes.replace(mut s: StaticMeshes, mut core: Core, id: MeshInstancesId, data: [MeshInstance])
+    needs { ig.gpu.Driver } {
+    let i = s.set_at(id) ?? return
+    if s.retained[i].set.holds(data) { return }
+    let mesh = s.retained[i].mesh.index.to_u64()
+    if mesh < s.meshes.len() && s.retained[i].lods.is_empty() {
+        s.retained[i].replace(mut core, s.meshes[mesh].merge, data)
+    } else {
+        s.retained[i].replace(mut core, .None, data)
+    }
+    s.revision += 1
+}
+
+/// Writes `data` over the set's instances from `first` (in the caller's order).
+pub fn StaticMeshes.write(
+    mut s: StaticMeshes, mut core: Core, id: MeshInstancesId, first: u64, data: [MeshInstance],
+) needs { ig.gpu.Driver } {
+    let i = s.set_at(id) ?? return
+    if data.is_empty() { return }
+    s.revision += 1
+    let mesh = s.retained[i].mesh.index.to_u64()
+    if mesh < s.meshes.len() && s.retained[i].lods.is_empty() {
+        s.retained[i].write(mut core, s.meshes[mesh].merge, first, data)
+    } else {
+        s.retained[i].write(mut core, .None, first, data)
+    }
+}
+
+/// Lets go of a set.
+pub fn StaticMeshes.release(mut s: StaticMeshes, mut core: Core, id: MeshInstancesId) {
+    s.changed(mut core)
+    let i = s.set_at(id) ?? return
+    s.drop_set(mut core, i)
+}
+
+/// How many instances set `id` has.
+pub fn StaticMeshes.count(s: StaticMeshes, id: MeshInstancesId) -> u64 {
+    let i = s.set_at(id) ?? return 0
+    s.retained[i].set.len()
+}
+
+/// Whether set `id` is there: one released is not, nor one let go of with its meshes.
+pub fn StaticMeshes.holds(s: StaticMeshes, id: MeshInstancesId) -> bool { s.set_at(id).is_some() }
+
+// A lost device --------------------------------------------------------------------------------------
+
+/// Takes over the meshes and sets of `lost`, a renderer's whose device is gone: each made again on this one, under
+/// its own id, from what was kept of it. A scan is lost with its maps, and so is every set placing it. The impostors
+/// are answered, to be baked again: they draw nothing until then. Only onto meshes that hold nothing yet, and with the
+/// lost one's switches: vertices kept packed are lost where they are not to be, and the other way round.
+pub fn StaticMeshes.take_over(mut s: StaticMeshes, mut core: Core, move lost: StaticMeshes) -> Vec<MeshId>
+    needs { ig.gpu.Driver } requires s.meshes.is_empty() && s.retained.is_empty() {
+    let impostors: Vec<MeshId> = []
+    let StaticMeshes { meshes, retained, maps, leaves, packed_vertices, .. } = move lost
+    let alike = packed_vertices == s.packed_vertices
+    s.leaves = leaves
+    for mesh in move meshes {
+        if !alike {
+            if mesh.source is .Bytes { .. } { mesh.source = .None }
+            let merge = mesh.merge.take()
+            if move merge is .Some(kept) { mesh.merge = .Some(MergeSource { packed: s.packed_vertices, ..move kept }) }
+        }
+        let made: Option<Geometry> = match mesh.source {
+            .Bytes { vertices, indices } => .Some(Geometry.new(mut core, "static mesh", vertices, indices))
+            .Merged => if mesh.merge is .Some(merge) {
+                .Some(Geometry.new(mut core, "static mesh", mesh_bytes(core, merge.vertices), merge.indices))
+            } else {
+                .None
+            }
+            .Impostor(_) => {
+                impostors.push(MeshId { index: s.meshes.len().to_u32() })
+                .None
+            }
+            .None => .None
+        }
+        let kept = StaticMesh { page: .None, group: .None, first_index: 0, live: made.is_some(), ..move mesh }
+        if made is .Some(geometry) { kept.geometry = geometry } else { kept.geometry = StaticMesh {}.geometry }
+        s.meshes.push(move kept)
+        core.gpu.flush_past(MERGE_CHUNK)
+    }
+    // No surface maps are kept: every one is lost, and its id never handed out again.
+    for m in maps { s.maps.push(SurfaceMaps { open: false, users: 0, ..m }) }
+    for set in move retained {
+        let i = set.mesh.index.to_u64()
+        let there = set.live && (!set.lods.is_empty() || !(s.meshes[i].source is .None))
+        if !there {
+            s.retained.push(Retained {})
+        } else if set.lods.is_empty() {
+            s.retained.push(set.on(mut core, s.meshes[i].merge))
+        } else {
+            s.retained.push(set.on(mut core, .None))
+        }
+        core.gpu.flush_past(MERGE_CHUNK)
+    }
+    s.revision += 1
+    impostors
+}
+
+/// Keeps nothing to make mesh `id` again from: it will be lost with the device.
+pub fn StaticMeshes.release_source(mut s: StaticMeshes, id: MeshId) {
+    let i = id.index.to_u64()
+    if i < s.meshes.len() { s.meshes[i].source = .None }
+}
+
+/// The bytes kept to make the meshes again, and of those the buildings'.
+pub fn StaticMeshes.kept_bytes(s: StaticMeshes) -> (u64, u64) {
+    let all: u64 = 0
+    let built: u64 = 0
+    for mesh in s.meshes {
+        all += mesh.source.bytes()
+        if mesh.shading == .Built { built += mesh.source.bytes() }
+    }
+    (all, built)
+}
+
+// Memory ---------------------------------------------------------------------------------------------
+
+pub fn StaticMeshes.walk(s: StaticMeshes, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for mesh in s.meshes { mesh.geometry.walk(mut walk, gpu, .Meshes) }
+    for page in s.pages { if page.positions is .Some(positions) { walk.buffer(gpu, .Meshes, positions) } }
+    for set in s.retained { if set.live { set.walk(mut walk, gpu) } }
+    for maps in s.maps {
+        if maps.open || maps.users > 0 { for texture in maps.textures { walk.texture(gpu, .Meshes, texture) } }
+    }
+    for group in s.groups {
+        if group.decode is .Some(decode) { walk.buffer(gpu, .Meshes, decode) }
+        group.atlas.walk(mut walk, gpu, .Impostors)
+    }
+    walk.buffer(gpu, .Meshes, s.singles.buffer.buffer)
+    walk.buffer(gpu, .Frame, s.instances.buffer)
+    s.chunks.walk(mut walk, gpu)
+    s.culling.walk(mut walk, gpu)
+}

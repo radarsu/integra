@@ -1,0 +1,309 @@
+/// The stage an effect is looked at on, shared by every command that plays one: where an effect is at an age and the
+/// camera that looks at it ([[VfxStage]]), and the game's character standing on it for the effects that play on a body.
+namespace ig.cli
+
+/// How an effect is staged and shot: what `preview` and `compare` both take. As declared, how a command with no such
+/// options of its own stages one.
+@derive(cli.Command)
+struct StageArgs {
+    /// The qualities, comma-separated: the game's presets of those names (`preview`: all; `compare`: high).
+    @cli.Command(delimiter: ",")
+    quality: Vec<str> = []
+    /// Where the sheets, films and report go (default: /tmp/integra-vfx-<effect>).
+    @cli.Command(value_name: "DIR")
+    out: Option<str> = .None
+    /// Over a clear night under a full moon (what glows, glowing), midday (it has to hold its shape), or both (the default).
+    backdrop: BackdropArg = .Both
+    /// The library (default: the game's).
+    @cli.Command(value_name: "DIR")
+    library: Option<str> = .None
+    /// Pictures on each sheet, at evenly spaced ages over its life.
+    frames: u32 = 8
+    /// Its ages on the sheets instead, seconds, comma-separated.
+    @cli.Command(delimiter: ",")
+    ages: Vec<f32> = []
+    /// How long one played as long as it is kept (no `duration`) is looked at, seconds.
+    hold: f32 = 3.0
+    /// Each picture's size, WIDTHxHEIGHT.
+    size: str = "640x360"
+    /// Pictures across each sheet.
+    cols: u32 = 4
+    /// Its origin's speed, metres a second, flying along +x (default: 30 for an effect that trails, else still).
+    speed: Option<f32> = .None
+    /// The age it is let go at: its emitters stop (default: a moving one's `duration`, a still one never).
+    until: Option<f32> = .None
+    /// Its origin's height over the ground, metres.
+    height: f32 = 1.0
+    /// Its size, a multiple of the authored one.
+    scale: f32 = 1.0
+    /// Its brightness, a multiple of the authored one.
+    intensity: f32 = 1.0
+    /// The camera's distance from the origin, metres (default: it fits the effect).
+    distance: Option<f32> = .None
+    /// Where the camera stands round it, degrees (0: in front of a still one; for a moving one, to its side).
+    yaw: f32 = 30.0
+    /// The films' pictures a second (0: no film, and pops are looked for between the sheet's ages, flicker not at all).
+    fps: u32 = 30
+    /// The seed its particles' randomness is picked by.
+    seed: u64 = 1
+    /// A picture it must stand beside (PNG or JPEG), put on every sheet as a cell labelled `reference`. Repeatable.
+    @cli.Command(value_name: "FILE")
+    reference: Vec<str> = []
+    /// Also write a sheet of what was measured (`<name>.<quality>.masks.png`): the body bright, the rest dimmed.
+    masks: bool = false
+}
+
+@derive(Copy, Eq, Show, cli.Value)
+enum BackdropArg { Dark, Bright, Both }
+
+/// What an effect is seen against: a clear night under a full moon, or midday.
+@derive(Copy, Eq, Show)
+enum Backdrop { Dark, Bright }
+
+fn Backdrop.name(b: Backdrop) -> str { match b { .Dark => "dark", .Bright => "bright" } }
+fn BackdropArg.each(b: BackdropArg) -> Vec<Backdrop> {
+    match b { .Dark => [.Dark], .Bright => [.Bright], .Both => [.Dark, .Bright] }
+}
+
+/// An effect on the stage.
+struct Subject {
+    name: str
+    effect: ig.vfx.EffectId
+    /// The age it is let go at (infinite: never).
+    until: f32
+    /// When the last of it is gone (infinite for one played as long as it is kept).
+    lasts: f32
+}
+
+/// It played as `effect`, one of its muted copies.
+fn Subject.played_as(s: Subject, effect: ig.vfx.EffectId) -> Subject {
+    Subject { name: s.name.clone(), effect, until: s.until, lasts: s.lasts }
+}
+
+priv const STAGE_FOV: f32 = std.f32.PI / 4.0
+/// How the figure for scale stands: its middle, half its height up.
+priv const FIGURE_MIDDLE: f32 = 0.875
+
+/// Where an instance is at an age, how it is played, and the camera that looks at it.
+struct VfxStage {
+    /// Where its origin starts, which way it flies and how fast (it stops where it is let go, what it spawned living
+    /// on).
+    start: ig.math.Vec3
+    forward: ig.math.Vec3
+    speed: f32
+    /// Its size and brightness as multiples of the authored ones, and its particles' seed.
+    scale: f32
+    intensity: f32
+    seed: u64
+    /// The camera's offset from the origin, and what it looks at from the origin.
+    eye: ig.math.Vec3 = ig.math.Vec3.ZERO
+    look: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The camera's distance, and the box (from the origin) the effects reach over the ages shown.
+    distance: f32 = 0.0
+    low: ig.math.Vec3 = ig.math.Vec3.ZERO
+    high: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// How far the origin travels while it is looked at, and where the figure for scale stands.
+    travelled: f32
+    figure: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The body its effects play on (none, or one), where one spawns on a body: standing at its origin, facing the way
+    /// it faces, carried along with a moving one.
+    body: Vec<StageBody>
+}
+
+/// The game's character standing on the stage: baked, posed, kept to draw and for effects to spawn on.
+struct StageBody {
+    baked: ig.model.Baked
+    bones: Vec<ig.model.Rigid>
+    surface: ig.render.BodySurface
+    transform: ig.math.Mat4 = ig.math.Mat4.IDENTITY
+    /// Its skin posed and placed.
+    joints: Vec<ig.math.Mat4> = []
+}
+
+fn StageBody.stood(figure: StudioFigure) -> StageBody needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let Standing { baked, bones } = standing(figure.recipe, figure.style)?
+    let surface = ig.render.BodySurface.of(baked)
+    StageBody { baked, bones, surface }
+}
+
+/// Facing the way the effect faces: +z where it stands still, +x (its flight) where it moves.
+fn StageBody.face(mut b: StageBody, moving: bool) {
+    b.transform = if moving {
+        ig.math.Mat4 {
+            x: .{ x: 0.0, y: 0.0, z: -1.0, w: 0.0 }, y: .{ x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+            z: .{ x: 1.0, y: 0.0, z: 0.0, w: 0.0 }, w: .{ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+        }
+    } else { ig.math.Mat4.IDENTITY }
+    b.surface.pose(b.bones, b.transform, mut b.joints)
+}
+
+/// The place an effect plays in at one age: level ground at its origin's foot (y 0), and the stage's body, carried
+/// along with the origin.
+@derive(Copy)
+struct StagePlace { body: [StageBody], carried: ig.math.Vec3 }
+
+impl ig.vfx.Surroundings for StagePlace {
+    fn grounded(_place: Self) -> bool { true }
+    fn height(_place: Self, _x: f32, _z: f32) -> f32 { 0.0 }
+    fn bone(place: Self, name: str) -> Option<u32> {
+        if place.body.is_empty() { .None } else { place.body[0].surface.bone(name) }
+    }
+    fn surface(place: Self, pick: ig.math.Vec3, bones: [u32]) -> Option<(ig.math.Vec3, ig.math.Vec3)> {
+        if place.body.is_empty() { return .None }
+        let (at, normal) = place.body[0].surface.at(place.body[0].joints, pick, bones) ?? return .None
+        .Some((at.add(place.carried), normal))
+    }
+}
+
+fn VfxStage.origin(s: VfxStage, subject: Subject, age: f32) -> ig.math.Vec3 {
+    s.start.add(s.forward.scale(s.speed * age.clamp(0.0, subject.until)))
+}
+
+fn VfxStage.camera(s: VfxStage, subject: Subject, age: f32) -> ig.render.Camera {
+    // A moving one is followed; a still one looked at where it is.
+    let at = if s.speed > 0.0 { s.origin(subject, age) } else { s.start }
+    ig.render.Camera { eye: at.add(s.eye), target: at.add(s.look), fov_y: STAGE_FOV, near: 0.05, far: 3000.0 }
+}
+
+/// How far the body its effects play on has been carried at `age` from where it stands: along with a moving origin (a
+/// dash, a runner trailing steam), else nowhere.
+fn VfxStage.carried(s: VfxStage, subject: Subject, age: f32) -> ig.math.Vec3 {
+    if s.speed > 0.0 { s.origin(subject, age).sub(s.start) } else { ig.math.Vec3.ZERO }
+}
+
+/// Where the body its effects play on is drawn at `age`.
+fn VfxStage.body_transform(s: VfxStage, subject: Subject, age: f32) -> ig.math.Mat4 {
+    let moved = s.carried(subject, age)
+    let t = s.body[0].transform
+    t.w = ig.math.Vec4 { x: t.w.x + moved.x, y: t.w.y + moved.y, z: t.w.z + moved.z, w: t.w.w }
+    t
+}
+
+/// `subject` as it is played at `age`, and what is round it then.
+fn VfxStage.instance(s: VfxStage, subject: Subject, age: f32) -> ig.vfx.Instance {
+    ig.vfx.Instance {
+        effect: subject.effect, seed: s.seed, age, origin: s.origin(subject, age), forward: s.forward
+        velocity: s.forward.scale(s.speed), scale: s.scale, intensity: s.intensity, until: subject.until
+    }
+}
+fn VfxStage.place(s: VfxStage, subject: Subject, age: f32) -> StagePlace {
+    StagePlace { body: s.body, carried: s.carried(subject, age) }
+}
+
+/// How far the camera is from what it looks at: the effect's depth in the picture.
+fn VfxStage.depth(s: VfxStage) -> f32 { s.eye.sub(s.look).length() }
+
+/// The stage framed on `subjects`: by where they reach over `ages`, from their origin.
+fn VfxStage.frame(
+    mut s: VfxStage, library: ig.vfx.Library, subjects: [Subject], ages: [f32], args: StageArgs, size: (u32, u32),
+) {
+    s.reaches(library, subjects, ages)
+    let (lo, hi) = (s.low, s.high)
+    // Far enough that its box fills most of the picture: its height, or its width for the aspect.
+    let half = ig.math.vec3((hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5, (hi.z - lo.z) * 0.5)
+    let across = half.x.max(half.z).max(0.4)
+    let radius = across.max(half.y)
+    let tall = (across / (size.0.to_f32() / size.1.to_f32())).max(half.y).max(0.4)
+    let distance = args.distance ?? (tall / ig.math.tan(STAGE_FOV * 0.5) * 1.1 + across)
+    let (sin, cos) = ig.math.sin_cos(args.yaw * (std.f32.PI / 180.0))
+    // A still one is seen from in front (+z, the way it faces), a moving one from its side and a little behind; both a
+    // little from above.
+    let around = if s.speed > 0.0 {
+        ig.math.vec3(-sin * 0.6 - 0.15, 0.0, cos.abs().max(0.6))
+    } else { ig.math.vec3(sin, 0.0, cos) }
+    let toward = around.normalize_or(ig.math.Vec3.Z)
+    s.look = lo.lerp(hi, 0.5)
+    s.eye = s.look.add(ig.math.vec3(toward.x * distance, distance * 0.22 + 0.4, toward.z * distance))
+    // Never under the ground.
+    s.eye.y = s.eye.y.max(0.6 - args.height)
+    s.distance = distance
+    // A figure for scale: 1.75 m, where a caster would stand (beside a still one).
+    s.figure = if s.speed > 0.0 { ig.math.vec3(-0.8, FIGURE_MIDDLE, -0.6) } else {
+        ig.math.vec3(-(radius + 0.8), FIGURE_MIDDLE, -0.3)
+    }
+}
+
+/// Finds the box (from the origin) everything `subjects` draw at `ages` reaches, played at their finest, with their
+/// volumes, fog and decals and with what stands in for them: one stage serves every quality, whichever its renderer
+/// draws.
+priv fn VfxStage.reaches(mut s: VfxStage, library: ig.vfx.Library, subjects: [Subject], ages: [f32]) {
+    let r = Reached {}
+    let out = ig.vfx.Output {}
+    for subject in subjects {
+        for age in ages {
+            for whole in [false, true] {
+                out.clear()
+                out.renderer = ig.vfx.Renderer {
+                    volumes: whole, fog: whole, decals: whole
+                    simulation: if whole { ig.vfx.Simulation.Here } else { .Closed }
+                }
+                ig.vfx.play(library, s.instance(subject, age), s.place(subject, age), .Max, mut out)
+                // A moving one is followed: framed round where it is; a still one round where it stands.
+                r.origin = if s.speed > 0.0 { s.origin(subject, age) } else { s.start }
+                r.all(out)
+            }
+        }
+    }
+    // The body it plays on is in the picture too.
+    if !s.body.is_empty() {
+        let bounds = s.body[0].baked.bounds
+        r.low = r.low.min(bounds.min.sub(s.start))
+        r.high = r.high.max(bounds.max.sub(s.start))
+    }
+    if r.low.x > r.high.x {
+        r.low = ig.math.Vec3.splat(-1.0)
+        r.high = ig.math.Vec3.ONE
+    } else if s.speed > 0.0 {
+        // Moving ones trail a long way: frame the part near the origin.
+        r.low.x = r.low.x.max(-3.5)
+    }
+    s.low = r.low
+    s.high = r.high
+}
+
+/// What has been reached so far, from `origin`.
+@derive(Copy)
+priv struct Reached {
+    low: ig.math.Vec3 = ig.math.Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX }
+    high: ig.math.Vec3 = ig.math.Vec3 { x: std.f32.MIN, y: std.f32.MIN, z: std.f32.MIN }
+    origin: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+@inline priv fn Reached.grow(mut r: Reached, p: ig.math.Vec3, reach: ig.math.Vec3) {
+    let from = p.sub(r.origin)
+    r.low = r.low.min(from.sub(reach))
+    r.high = r.high.max(from.add(reach))
+}
+@inline priv fn Reached.round(mut r: Reached, p: ig.math.Vec3, reach: f32) { r.grow(p, ig.math.Vec3.splat(reach)) }
+
+priv fn Reached.all(mut r: Reached, out: ig.vfx.Output) {
+    for s in out.sprites { r.round(s.position, s.size) }
+    // Sparks and embers fly far and are small: the frame is for the body of it.
+    for p in out.particles { if p.size > 0.08 { r.round(p.center, p.size) } }
+    for e in out.effects { if e.size > 0.08 { r.round(e.position, e.size) } }
+    for p in out.points { r.round(p.position, p.width * 0.5) }
+    // What its reveal draws of its shape (a paper strip on a wide tube's arc is the strip).
+    for m in out.meshes {
+        let (middle, reach) = m.bounds()
+        r.round(middle, reach)
+    }
+    // A volume fills its box: how far the box reaches along each of the world's axes.
+    for v in out.volumes {
+        let t = v.transform
+        r.grow(ig.math.vec3(t.w.x, t.w.y, t.w.z), ig.math.vec3(
+            t.x.x.abs() + t.y.x.abs() + t.z.x.abs(), t.x.y.abs() + t.y.y.abs() + t.z.y.abs()
+            t.x.z.abs() + t.y.z.abs() + t.z.z.abs(),
+        ))
+    }
+    // A mark on the ground reaches its radius round its middle.
+    for d in out.decals {
+        let reach = d.right.length()
+        r.grow(d.center, ig.math.vec3(reach, 0.0, reach))
+    }
+    // Chips of debris fly far and are small, as sparks: the body is the big pieces.
+    for d in out.debris {
+        let i = d.instance
+        let reach = i.x.length().max(i.y.length()).max(i.z.length())
+        if reach >= 0.25 { r.round(i.at, reach) }
+    }
+}

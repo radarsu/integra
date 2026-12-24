@@ -1,0 +1,345 @@
+/// The village the control plane's tests are played in: a small game whose places players found, a control plane with
+/// a clock of its own, and the nodes that ask it things, one line each.
+namespace ig.control
+
+priv bundle LiveControl = { std.sys.SystemFs, std.sys.Random.Live }
+
+priv const EU: u16 = 1
+priv const US: u16 = 2
+/// The level places are built from, and the game's own partition.
+priv const LEVEL: str = "field"
+priv const SQUARE: str = "square"
+priv const PASSWORD: str = "a good password"
+priv const SECOND: u64 = 1_000_000_000
+/// How many colours a look has.
+priv const COLOURS: u64 = 8
+
+// ---- the game ----
+
+priv fn colour(n: u64) -> ig.kernel.Profile { ig.kernel.Profile { low: n, high: 0 } }
+
+priv fn is_colour(profile: ig.kernel.Profile) -> Result<(), str> {
+    if profile.high == 0 && profile.low >= 1 && profile.low <= COLOURS { return .Ok(()) }
+    .Err("a look is one of $COLOURS colours and nothing else")
+}
+
+priv fn is_count(record: ig.kernel.Record) -> Result<(), str> {
+    let n = record.bytes.len()
+    if n == 0 || n == 8 { .Ok(()) } else { .Err("a record is a count of 8 bytes, not $n") }
+}
+
+/// A guest, numbered and coloured by the seed.
+priv fn guest(seed: u64) -> Option<(str, ig.kernel.Profile)> {
+    .Some(("Guest${seed % 100_000}", colour(1 + seed % COLOURS)))
+}
+
+priv fn is_called(place: ig.kernel.Listed, name: str) -> bool { std.text.eq_ignore_ascii_case(place.name, name) }
+
+/// A place called as asked, unless one hosted or being founded is called so, whatever the case. Its partition is its
+/// name; where a world kept but not hosted has that name, its name with the first number after it that none has.
+priv fn charter_place(request: str, places: Vec<ig.kernel.Listed>) -> Result<ig.kernel.Charter, str> {
+    for place in places {
+        if !(place.listing is .Null) && is_called(place, request) {
+            return .Err("there is a place called $request already")
+        }
+    }
+    let (partition, n): (str, u64) = (request.clone(), 1)
+    while is_taken(places, partition) {
+        n += 1
+        partition = "$request-$n"
+    }
+    let listing = ig.kernel.json_object([("mark", json_number(0))])
+    .Ok(ig.kernel.Charter { partition, level: LEVEL, seed: 0, listing })
+}
+
+priv fn is_taken(places: Vec<ig.kernel.Listed>, name: str) -> bool {
+    for place in places { if is_called(place, name) { return true } }
+    false
+}
+
+/// `spare-N`, the first such name no place has.
+priv fn spare_place(places: Vec<ig.kernel.Listed>) -> Option<str> {
+    let n: u64 = 1
+    while is_taken(places, "spare-$n") { n += 1 }
+    .Some("spare-$n")
+}
+
+/// `battle-N` is the field, laid out by `N`.
+priv fn battle(name: str) -> Option<ig.kernel.Instance> {
+    if !name.starts_with("battle-") { return .None }
+    let seed = (try std.text.parse_u64(name[7..])).ok()?
+    .Some(ig.kernel.Instance { level: LEVEL, seed, keep: false })
+}
+
+priv fn village() -> ControlGame {
+    ControlGame {
+        name: "village", partitions: [SQUARE], levels: [LEVEL, SQUARE], check_profile: .Some(is_colour),
+        check_record: .Some(is_count), newcomer: .Some(guest), charter: .Some(charter_place), spare: .Some(spare_place),
+        instances: [InstanceMaker { make: battle }],
+    }
+}
+
+// ---- the fleet ----
+
+priv fn village_build() -> ig.cluster.Build {
+    ig.cluster.Build { game: "village", schema: 0x5c4e, protocol: 1, commit: .None }
+}
+
+priv fn village_config(db: Option<str> = .None) -> ControlConfig {
+    ControlConfig {
+        db: db.clone(),
+        build: village_build(),
+        regions: [
+            ig.cluster.Region { id: EU, name: "eu", latitude: 5000, longitude: 1000 },
+            ig.cluster.Region { id: US, name: "us", latitude: 4000, longitude: -7500 },
+        ],
+        home: "eu", seed: 7, max_characters: 2, max_founded: 3, lease: 60 * SECOND, grace: 30 * SECOND,
+        follow: 60 * SECOND,
+    }
+}
+
+priv fn node_info(its_region: str, n: u16) -> ig.cluster.NodeInfo {
+    ig.cluster.NodeInfo {
+        r#region: its_region.clone(), url: "ws://node-$n/ws",
+        peer: ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(9000 + n) }, build: village_build(), capacity: 100,
+    }
+}
+
+priv fn from_region(one: u16) -> ig.kernel.Origin { ig.kernel.Origin { r#region: one, latitude: 0, longitude: 0 } }
+
+priv fn no_epoch(raw: u64) -> ig.kernel.Epoch { ig.kernel.Epoch { raw } }
+
+priv fn from_ip(text: str) -> ig.cluster.Address {
+    ig.cluster.Address { of: (try std.sys.IpAddr.parse(text)).ok() ?? .V4(std.sys.Ipv4Addr.from_bits(0)) }
+}
+
+priv const HERE: str = "127.0.0.1"
+
+/// A control plane, and what its tests say the time is.
+pub linear struct Realm { control: Control, now: Moment }
+
+priv fn realm(config: ControlConfig) -> Realm needs { ControlHost } fails { OpenError } {
+    let now = Moment { at: 1000 * SECOND, unix: 1_700_000_000 }
+    Realm { control: Control.open(config, village(), now)?, now }
+}
+
+pub fn Realm.close(move r: Realm) needs { std.sys.Fs } {
+    let Realm { control, .. } = move r
+    control.close()
+}
+
+/// `seconds` pass.
+pub fn Realm.pass(mut r: Realm, seconds: u64) {
+    r.now.at += seconds * SECOND
+    r.now.unix += seconds
+}
+
+pub fn Realm.ask(mut r: Realm, from: Option<ig.cluster.NodeId>, request: ig.cluster.ControlRequest)
+    -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    r.control.answer(from, request, r.now)? ?? .Error("it was taken for a notice")
+}
+
+/// Whether a notice was taken for one.
+pub fn Realm.tell(mut r: Realm, from: ig.cluster.NodeId, notice: ig.cluster.ControlRequest)
+    needs { ControlHost } fails { std.os.Errno } {
+    let answer = r.control.answer(.Some(from), notice, r.now)?
+    assert answer is .None
+}
+
+/// Registers a node, its link attached.
+pub fn Realm.join(mut r: Realm, info: ig.cluster.NodeInfo, hosting: Vec<(str, ig.kernel.Epoch)> = [])
+    -> ig.cluster.NodeId
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.ask(.None, .Register { node: info.clone(), hosting: hosting.clone() })? {
+        .Registered { node, .. } => node,
+        _ => ig.cluster.NodeId { raw: 0 },
+    }
+}
+
+/// `node` still beats.
+pub fn Realm.beat(mut r: Realm, node: ig.cluster.NodeId) needs { ControlHost } fails { std.os.Errno } {
+    r.tell(node, .Heartbeat { load: ig.cluster.Load {} })?
+}
+
+/// What `node` was told since last asked; nothing once it is lost.
+pub fn Realm.pushed(mut r: Realm, node: ig.cluster.NodeId) -> Vec<ig.cluster.ControlPush> {
+    r.control.take_pushes(node) ?? []
+}
+
+/// The partitions `node` was told to host since last asked, each with its epoch.
+pub fn Realm.given(mut r: Realm, node: ig.cluster.NodeId) -> Vec<(str, ig.kernel.Epoch)> {
+    hosts(r.pushed(node))
+}
+
+priv fn hosts(pushes: Vec<ig.cluster.ControlPush>) -> Vec<(str, ig.kernel.Epoch)> {
+    [(spec.name.clone(), spec.epoch) for push in pushes if push is .Host { spec }]
+}
+
+/// The partitions `node` was told to let go of with nowhere to send its players.
+pub fn Realm.taken(mut r: Realm, node: ig.cluster.NodeId) -> Vec<str> {
+    [partition.clone() for push in r.pushed(node) if push is .Unhost { partition, to: .None }]
+}
+
+pub fn Realm.locate(mut r: Realm, partition: str) -> Option<ig.cluster.Location>
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.ask(.None, .Locate { partition: partition.clone() })? { .Located(location) => location, _ => .None }
+}
+
+/// The number of the node that hosts `partition`: 0 for none.
+pub fn Realm.host_of(mut r: Realm, partition: str) -> u64 needs { ControlHost } fails { std.os.Errno } {
+    match r.locate(partition)? { .Some(location) => location.node.raw, .None => 0 }
+}
+
+/// Who holds `partition`, and under which lease: node 0 for nobody.
+pub fn Realm.lease(mut r: Realm, partition: str) -> (ig.cluster.NodeId, ig.kernel.Epoch)
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.locate(partition)? {
+        .Some(location) => (location.node, location.epoch),
+        .None => (ig.cluster.NodeId { raw: 0 }, no_epoch(0)),
+    }
+}
+
+/// What the control plane answers as JSON, the way it writes it.
+pub fn Realm.json(mut r: Realm, request: ig.cluster.ControlRequest) -> str
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.ask(.None, request)? { .Json(text) => text, _ => "" }
+}
+
+/// `node` says it hosts what it was given.
+pub fn Realm.host(mut r: Realm, node: ig.cluster.NodeId, partition: str, epoch: ig.kernel.Epoch)
+    needs { ControlHost } fails { std.os.Errno } {
+    let answer = r.ask(.Some(node), .Hosted { partition: partition.clone(), epoch })?
+    assert answer == .Ok
+}
+
+// ---- the people ----
+
+pub fn Realm.sign(mut r: Realm, auth: ig.protocol.Auth, address: str = HERE) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    r.ask(.None, .Authenticate { auth: auth.clone(), address: from_ip(address) })?
+}
+
+/// Who is signed in; nobody (account 0) if it was refused.
+priv fn signed(reply: ig.cluster.ControlReply) -> ig.cluster.SignedIn {
+    match reply {
+        .SignedIn(one) => one.clone(),
+        _ => ig.cluster.SignedIn { id: 0, name: "", token: "", admin: false, provisional: false, characters: [] },
+    }
+}
+
+/// Why it was refused; nothing if it was not.
+priv fn why_not(reply: ig.cluster.ControlReply) -> str {
+    match reply { .Refused { reason, .. } | .Error(reason) | .PlaceNeeded(reason) => reason.clone(), _ => "" }
+}
+
+pub fn Realm.enter(mut r: Realm, name: str) -> ig.cluster.SignedIn needs { ControlHost } fails { std.os.Errno } {
+    signed(r.sign(.Enter { name: name.clone(), password: PASSWORD })?)
+}
+
+/// Makes `account` a character called `name`: what is answered.
+pub fn Realm.make(mut r: Realm, account: str, name: str) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    r.ask(.None, .CreateCharacter {
+        account: account.clone(), name: name.clone(), profile: colour(1), record: ig.kernel.Record {},
+    })?
+}
+
+/// The id of the character made; 0 if it was refused.
+priv fn made(reply: ig.cluster.ControlReply) -> u64 { match reply { .Character(kept) => kept.id, _ => 0 } }
+
+pub fn Realm.characters(mut r: Realm, account: str) -> Vec<ig.cluster.Kept>
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.ask(.None, .Characters { account: account.clone() })? { .Characters(kept) => kept, _ => [] }
+}
+
+/// `account` plays `character` on `node`: the claim, and the record it starts from. Epoch 0 if it was refused.
+pub fn Realm.claim(mut r: Realm, node: ig.cluster.NodeId, account: str, character: u64, from: u16 = 0)
+    -> ig.cluster.Claimed
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.ask(.Some(node), .Claim { account: account.clone(), character, origin: from_region(from) })? {
+        .Claimed(claimed) => claimed,
+        _ => ig.cluster.Claimed { claim: no_epoch(0), record: ig.kernel.Record {} },
+    }
+}
+
+// ---- places ----
+
+/// A node with `players` in it beats.
+priv fn busy(players: u32) -> ig.cluster.ControlRequest { .Heartbeat { load: ig.cluster.Load { players } } }
+
+priv fn founder(account: str, identity: u64, name: str) -> ig.cluster.Founder {
+    ig.cluster.Founder { account: account.clone(), identity, name: name.clone() }
+}
+
+/// What a listing says: how many places are founded of how many, then each place, what it lists as and its vacancies.
+priv fn listing(founded: u64, most: u64, places: Vec<(str, str, u64)>) -> str {
+    let each = [
+        "{\"listing\":${p.1},\"name\":\"${p.0}\",\"open\":${p.2 > 0},\"vacancies\":${p.2}}" for p in places
+    ]
+    let founding = "{\"founded\":$founded,\"max\":$most,\"open\":${founded < most}}"
+    "{\"founding\":$founding,\"places\":[${std.text.join(each, ",")}]}"
+}
+
+/// An operator moves `partition` to a region.
+pub fn Realm.move_to(mut r: Realm, partition: str, to: str) -> ig.cluster.ControlReply
+    needs { ControlHost } fails { std.os.Errno } {
+    r.ask(.None, .Move { partition: partition.clone(), r#region: to.clone() })?
+}
+
+/// Founds a place from `node`, built and hosted there: its partition and lease, or why not.
+pub fn Realm.found(mut r: Realm, node: ig.cluster.NodeId, request: str, by: ig.cluster.Founder)
+    -> Result<(str, ig.kernel.Epoch), str>
+    needs { ControlHost } fails { std.os.Errno } {
+    match r.ask(.Some(node), .Found { request: request.clone(), founder: by.clone(), origin: from_region(EU) })? {
+        .Chartered { spec, .. } => {
+            r.host(node, spec.name, spec.epoch)?
+            .Ok((spec.name, spec.epoch))
+        },
+        other => .Err(why_not(other)),
+    }
+}
+
+/// What a node reports of a partition nobody is in.
+priv fn reported(name: str, epoch: ig.kernel.Epoch, homes: Vec<u64>, vacancies: Option<u32>, present: u32 = 0)
+    -> ig.cluster.PartitionReport {
+    ig.cluster.PartitionReport {
+        name: name.clone(), epoch, homes: .Some(homes.clone()), listing: .Some("{}"), vacancies: .Some(vacancies),
+        present: .Some(present),
+    }
+}
+
+pub fn Realm.report(mut r: Realm, node: ig.cluster.NodeId, partitions: Vec<ig.cluster.PartitionReport>)
+    needs { ControlHost } fails { std.os.Errno } { r.tell(node, .Report { partitions: partitions.clone() })? }
+
+/// Reports what `node` was given (the square) as a node does once it hosts it: calling nobody home and taking no
+/// newcomer. Until each place has reported, whom it calls home is not known, and nobody is routed as a newcomer.
+pub fn Realm.wake(mut r: Realm, node: ig.cluster.NodeId) needs { ControlHost } fails { std.os.Errno } {
+    let given = r.given(node)
+    r.report(node, [reported(one.0, one.1, [], .None) for one in given])?
+}
+
+pub fn Realm.route(
+    mut r: Realm, identity: u64, kin: Vec<u64> = [], wanted: Option<str> = .None, found: bool = false,
+    settle: bool = false,
+) -> ig.cluster.Routed needs { ControlHost } fails { std.os.Errno } {
+    match r.ask(.None, .Route { identity, kin: kin.clone(), wanted: wanted.clone(), found, settle })? {
+        .Routed(routed) => routed,
+        _ => .PlaceNeeded("not routed"),
+    }
+}
+
+/// The partition it is seated in; nothing if it is not.
+priv fn seat(routed: ig.cluster.Routed) -> str {
+    match routed { .Seat(location) => location.partition.clone(), _ => "" }
+}
+
+priv fn battle_for(name: str, its_region: u16) -> ig.cluster.ControlRequest {
+    .Place { partition: name.clone(), level: LEVEL, seed: 3, keep: false, origin: from_region(its_region) }
+}
+
+test "the village is the one the tests know" {
+    assert is_colour(colour(8)).is_ok() && is_colour(colour(9)).is_err()
+    assert battle("battle-7") == .Some(ig.kernel.Instance { level: LEVEL, seed: 7, keep: false })
+    assert battle("home") is .None
+}

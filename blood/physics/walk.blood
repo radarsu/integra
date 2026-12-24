@@ -1,0 +1,414 @@
+/// Walking: a body on its feet moved through solids and over terrain by a step.
+namespace ig.physics
+
+/// Collision tolerances and movement parameters, all explicitly supplied by a game.
+@derive(Copy)
+pub struct CharacterSettings {
+    pub dt: f32
+    pub gravity: f32
+    pub terminal_speed: f32
+    /// Optional lower bound on vertical velocity, after gravity (lift or a controlled fall).
+    pub min_vertical_speed: Option<f32> = .None
+    pub step_height: f32
+    pub skin: f32
+    pub sink: f32
+    pub snap: f32
+    /// Additional caller-owned support flags cleared before moving.
+    pub clear_flags: u32 = 0
+    /// Acceleration used for terrain support; it need not be the body's airborne gravity.
+    pub terrain_gravity: f32
+    /// The steepest a face may be and still be stood on, as the cosine of its slope ([[walker]]). A face
+    /// facing up at least this much is ground (a floor, a roof, a ramp, a stair's run, a stone's sloping
+    /// top); anything steeper is a wall to walk into, climb or slide down.
+    pub walkable: f32
+}
+
+/// A face a character's motion was stopped by ([[move_character]]).
+@derive(Copy, Eq, Show)
+pub struct Wall {
+    /// Its outward normal, facing the character (upright faces' are horizontal).
+    pub normal: ig.math.Vec3
+    /// The box of the solid it belongs to.
+    pub bounds: ig.math.Aabb
+    /// How high that solid rises over where it was touched.
+    pub top: f32
+}
+
+/// What one [[move_character]] step met.
+@derive(Copy, Eq, Show)
+pub struct Moved {
+    /// The last wall (an upright face, or one too steep to stand on) the motion was stopped by, not one
+    /// stepped up onto, if any.
+    pub wall: Option<Wall>
+    /// The box outside which the step looked at no solid: one whose box does not overlap it had no part in
+    /// the step. So a step of the same body, with the same settings, over the same terrain, among solids of
+    /// which those overlapping this box are the same ones in the same order, does the same and ends the
+    /// same, whatever else there is. [[EVERYWHERE]] when the body was in a solid and had to be taken out of
+    /// it, which may look anywhere ([[unstick]]).
+    pub looked: ig.math.Aabb
+}
+
+/// The box nothing is outside of ([[Moved.looked]]).
+pub const EVERYWHERE: ig.math.Aabb = ig.math.Aabb {
+    min: ig.math.Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY },
+    max: ig.math.Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY },
+}
+
+/// It has looked at `near` too.
+@inline
+priv fn Look.at(mut l: Look, near: ig.math.Aabb) {
+    l.looked.min = l.looked.min.min(near.min)
+    l.looked.max = l.looked.max.max(near.max)
+}
+
+/// How many faces one motion slides along before it stops: a wall, the floor, a corner.
+const SLIDES: u64 = 4
+
+/// Advance and resolve a walking body (any creature: players, bots, whatever walks next) against convex
+/// solids and terrain ([[NoTerrain]] where there is none). Every walker goes through here, so all of them
+/// get the same guarantees, whatever happens to the solids around them (a floor left standing alone, a heap
+/// of rubble dropped on them, a piece rebuilt round them):
+///
+/// - **Swept, never sampled.** The body's motion is traced through the solids to where it first touches one
+///   ([[ig.spatial.Hull.sweep]]), however fast it goes: nothing thinner than a tick's motion is passed
+///   through, a wall or a roof. It then slides along what it met (along a wall, into a corner's crease, up a
+///   ramp at the pace it walks), as far as its motion takes it.
+/// - **Stands on what it is drawn standing on.** On ground ([[CharacterSettings.walkable]]) the middle of
+///   its soles is on the surface, a roof's slope included: feet are on the roof, never under it, never above
+///   it on the box's lowest corner. Steeper faces are walls: walked along, slid down.
+/// - **Steps up** onto a ledge no higher than `step_height` (a threshold, a stair, rubble) by tracing up,
+///   across and down, never into what is overhead.
+/// - **Never left in a solid.** A body inside one (a solid appeared round it) leaves by the shortest straight
+///   way out of all of them ([[unstick]]): up onto a floor it sank into, out of a wall's side, never across a
+///   block to its far side. And when the step is done it is in no solid: if anything left it in one, it is
+///   put back where it began the step, clear.
+/// - **On a block wherever the terrain under it is lower**: the terrain's snap downhill never pulls a body
+///   down into the floor it stands on.
+pub fn move_character<G: CharacterTerrain>(mut body: Body, solids: [ig.spatial.Hull], ground: G, settings: CharacterSettings) -> Moved {
+    let wall: Option<Wall> = .None
+    let was_grounded = body.grounded()
+    body.vel.y = (body.vel.y - settings.gravity * settings.dt).max(-settings.terminal_speed)
+    if settings.min_vertical_speed is .Some(least) { body.vel.y = body.vel.y.max(least) }
+    body.flags &= ~(Body.GROUNDED | settings.clear_flags)
+    let walkable = settings.walkable
+    let probe = walker(body.half, walkable)
+    let skin = settings.skin
+    // As far as the step can take it by itself, walking, stepping up and coming down.
+    let far = ig.math.Vec3.splat(body.vel.length() * settings.dt + settings.step_height + settings.snap + skin * 4.0)
+    // Every question the step asks of the solids is asked of those whose boxes overlap a box round where the
+    // body is then: `looked` holds them all ([[Moved.looked]]).
+    let near = held_in(body.pos, probe, skin)
+    let look = Look { nearby: Nearby.pick(ig.math.Aabb.from_center(body.pos, body.half.add(far)), solids), looked: near, probe, skin }
+    if look.nearby.holds(near, body.pos, probe, solids) {
+        look.looked = EVERYWHERE
+        let _was_in = unstick_probe(mut body, solids, probe, skin, .None)
+        look.nearby = Nearby.pick(ig.math.Aabb.from_center(body.pos, body.half.add(far)), solids)
+    }
+    let clear = body.pos
+
+    let motion = allowed(mut body, ground, body.vel.scale(settings.dt))
+    // On its feet it walks: across, kept to the ground after ([[floor_under]]); otherwise it flies the whole
+    // of its motion.
+    let walking = was_grounded && body.vel.y <= 0.0
+    if walking { motion.y = 0.0 }
+    let slid = slide(body.pos, motion, solids, walking, walkable, mut look)
+    // Whether it met ground it stands on this step (landing on it, stepping up onto it, walking up it): on
+    // its feet now, it is kept to the ground at the end of the step as a walker is.
+    let met_ground = false
+    // A wall met on the way across while not rising: a step up onto it, if it is low enough and the body
+    // gets further that way.
+    let walled = false
+    for k in 0..slid.count { walled = walled || is_wall(slid.met[k].normal, walkable) }
+    if walled && body.vel.y <= 0.0 {
+        if step_up(body.pos, motion.horizontal(), solids, settings, mut look) is .Some(up)
+            && up.end.sub(body.pos).horizontal().length() > slid.end.sub(body.pos).horizontal().length() + 1e-4 {
+            slid = up
+            met_ground = true
+        }
+    }
+    for k in 0..slid.count {
+        let n = slid.met[k].normal
+        if n.y >= walkable {
+            // Ground met coming down (or walking) is stood on. Met rising (a jump or a dash's lift grazing a
+            // roof), the motion goes on along it and may leave it (over a ridge, a cone's top), and it is not.
+            met_ground = met_ground || body.vel.y <= 0.0
+            if body.vel.y < 0.0 { body.vel.y = 0.0 }
+        } else if n.y < -0.3 {
+            // Bumped its head: the jump is spent, it drops.
+            if body.vel.y > 0.0 { body.vel.y = 0.0 }
+            body.flags &= ~Body.JUMPING
+        } else {
+            let into = body.vel.dot(n)
+            // Into a wall, nothing goes on; down a face too steep to stand on, it slides.
+            if into < 0.0 { body.vel = body.vel.sub(n.scale(into)) }
+            if is_wall(n, walkable) {
+                let at = slid.end.sub(n.scale(probe.reach(n)))
+                let hull = solids[slid.met[k].solid]
+                wall = .Some(Wall { normal: n, bounds: hull.bounds, top: hull.top_at(at.x, at.z) ?? hull.bounds.max.y })
+            }
+        }
+    }
+    body.pos = slid.end
+    CharacterTerrain.constrain(ground, mut body)
+    // On a solid (a floor, a roof, a ledge, rubble) wherever the terrain under it is lower: the ground's snap
+    // downhill must not pull it into the solid it stands on.
+    //
+    // Standing is where it ends up, never only what it met on the way: a body that landed and went on across
+    // (off the slope it landed on, down onto the floor beyond its edge, over a ridge) is on its feet only on
+    // the ground under it at the end, kept to it as a walker is (a few centimetres above it, it is snapped
+    // down onto it), and in the air if there is none.
+    let on_feet = was_grounded || met_ground
+    let reach = if on_feet && body.vel.y <= 0.0 { settings.snap } else { settings.sink }
+    if floor_in(body.pos, walkable, reach, solids, mut look) is .Some(top) && top >= CharacterTerrain.height(ground, body.pos.x, body.pos.z) {
+        settle(mut body, top, on_feet, settings)
+    } else {
+        CharacterTerrain.stand(ground, mut body, on_feet, settings.terrain_gravity)
+    }
+    if body.grounded() { body.flags &= ~Body.JUMPING }
+    // Clear of every solid when the step is done, whatever the terrain or a trunk pushed it into.
+    look.at(body.aabb())
+    if look.nearby.holds(body.aabb(), body.pos, probe, solids) {
+        look.looked = EVERYWHERE
+        unstick(mut body, solids, walkable, skin, .Some(clear))
+        if embedded(body.pos, body.half, walkable, solids) {
+            body.pos = clear
+            body.vel = ig.math.Vec3.ZERO
+        }
+    }
+    Moved { wall, looked: look.looked }
+}
+
+/// What the terrain allows of the step across (ground too steep to walk up: a cliff is a wall), one axis
+/// after the other, so a body slides along a slope it cannot climb; or, where that stops it short, along the
+/// slope's foot square to its rise ([[slide_along_slope]]), as along a wall's face: a cliff's foot running
+/// aslant the axes stops neither axis's way alone.
+@inline
+priv fn allowed<G: CharacterTerrain>(mut body: Body, ground: G, wished: ig.math.Vec3) -> ig.math.Vec3 {
+    let motion = wished
+    let at = body.pos
+    let blocked = [false, false]
+    for k in 0..2 {
+        let step = motion.axis(k * 2)
+        if step == 0.0 { continue }
+        let probe = body
+        probe.pos = at.with_axis(k * 2, at.axis(k * 2) + step)
+        blocked[k] = CharacterTerrain.blocks(ground, at, probe)
+        if blocked[k] { motion = motion.with_axis(k * 2, 0.0) } else { at = probe.pos }
+    }
+    if !blocked[0] && !blocked[1] { return motion }
+    if slide_along_slope(mut body, ground, wished, motion) is .Some(along) { return ig.math.vec3(along.x, motion.y, along.z) }
+    if blocked[0] { body.vel.x = 0.0 }
+    if blocked[1] { body.vel.z = 0.0 }
+    motion
+}
+
+/// How far down a slope a step slid along its foot is turned besides, metres: a hair, so the step does not
+/// read as rising up it by rounding ([[slide_along_slope]]).
+priv const ALONG_SLACK: f32 = 1e-4
+
+/// The step across `wished` of a body the terrain stopped some way of (`kept`: what it allowed of it, one axis
+/// after the other), slid along the slope that stopped it instead: less its part up the slope where it would
+/// end ([[CharacterTerrain.rising]]), and a hair down it, so it follows the slope's foot round. Taken, and the
+/// body's velocity up the slope spent, if the terrain allows it and it goes further than `kept`; else none.
+priv fn slide_along_slope<G: CharacterTerrain>(mut body: Body, ground: G, wished: ig.math.Vec3, kept: ig.math.Vec3) -> Option<ig.math.Vec3> {
+    let across = wished.horizontal()
+    let probe = body
+    probe.pos = body.pos.add(across)
+    let rise = CharacterTerrain.rising(ground, probe)?
+    let up_it = across.dot(rise)
+    if up_it <= 0.0 { return .None }
+    let along = across.sub(rise.scale(up_it + ALONG_SLACK))
+    if along.length_squared() <= kept.horizontal().length_squared() { return .None }
+    probe.pos = body.pos.add(along)
+    if CharacterTerrain.blocks(ground, body.pos, probe) { return .None }
+    let into = body.vel.dot(rise)
+    if into > 0.0 { body.vel = body.vel.sub(rise.scale(into)) }
+    .Some(along)
+}
+
+/// Whether a face with outward normal `n` is a wall: upright, or near enough (not ground, facing up less than
+/// `walkable`; not a ceiling).
+@inline
+priv fn is_wall(n: ig.math.Vec3, walkable: f32) -> bool { n.y < walkable && n.y > -0.3 }
+
+/// One face a motion met, and which solid it is on.
+@derive(Copy)
+priv struct Hit { normal: ig.math.Vec3 = ig.math.Vec3.ZERO, solid: u64 = 0 }
+
+/// Where a slide ended and the faces it met on the way, in order: one a slide, and the ground a [[step_up]]
+/// comes down on after its own (kept in place: a step makes no list).
+@derive(Copy)
+priv struct Slid { end: ig.math.Vec3, met: [Hit; 5] = [Hit {}; 5], count: u64 = 0 }
+
+@inline
+priv fn Slid.hit(mut s: Slid, normal: ig.math.Vec3, solid: u64) {
+    s.met[s.count] = Hit { normal, solid }
+    s.count += 1
+}
+
+/// How a step looks at the solids it is among: the few it has to do with, where it has looked for them so far
+/// ([[Moved.looked]]), and what is moved through them, `skin` clear of each.
+@derive(Copy)
+priv struct Look { nearby: Nearby, looked: ig.math.Aabb, probe: ig.spatial.Probe, skin: f32 }
+
+/// The first of `solids` a probe moving from `from` by `motion` touches.
+@inline
+priv fn Look.first(mut l: Look, from: ig.math.Vec3, motion: ig.math.Vec3, solids: [ig.spatial.Hull]) -> Option<First> {
+    let near = swept(from, motion, l.probe, l.skin)
+    l.at(near)
+    l.nearby.first(near, from, motion, solids, l.probe, l.skin)
+}
+
+/// The faces a motion has met, each once, and whether it goes on the ground: then ground it meets (facing up
+/// at least `walkable`) is walked up or down at the pace it goes across, and faces too steep to stand on are
+/// walls it goes along, never up.
+@derive(Copy)
+priv struct Faces {
+    normals: [ig.math.Vec3; 4] = [ig.math.Vec3.ZERO; 4]
+    count: u64 = 0
+    on_ground: bool
+    walkable: f32
+}
+
+/// A face met again is one face; any other is kept, however nearly parallel to one met before: two roof bands a
+/// fraction of a degree apart (a flared eave's and the slope above it), taken for one, turn the walk along the
+/// first and into the second for good.
+@inline
+priv fn Faces.meet(mut f: Faces, n: ig.math.Vec3) {
+    for k in 0..f.count {
+        if f.normals[k] == n { return }
+    }
+    f.normals[f.count] = n
+    f.count += 1
+}
+
+/// The face `n` as a motion has to keep out of it: as it is, or, on the ground, a face too steep to stand on
+/// (facing up less than `walkable`) as the upright wall it is to a walker (it is gone along, never up).
+@inline
+priv fn Faces.keep_out(f: Faces, n: ig.math.Vec3) -> ig.math.Vec3 {
+    if f.on_ground && n.y < f.walkable && n.y > 0.0 {
+        let h = n.horizontal().normalize_or_zero()
+        if h != ig.math.Vec3.ZERO { return h }
+    }
+    n
+}
+
+/// `v` along the face `n`: on the ground, ground (facing up at least `walkable`) is walked up or down at the
+/// same pace across (a ramp, a roof); otherwise what goes into the face is taken off.
+@inline
+priv fn Faces.along(f: Faces, v: ig.math.Vec3, n: ig.math.Vec3) -> ig.math.Vec3 {
+    if f.on_ground && n.y >= f.walkable {
+        let h = v.horizontal()
+        return h.add(ig.math.Vec3.UP.scale(-(n.x * h.x + n.z * h.z) / n.y))
+    }
+    let k = f.keep_out(n)
+    let into = v.dot(k)
+    if into < 0.0 { v.sub(k.scale(into)) } else { v }
+}
+
+/// Whether `v` goes into none of the faces but those from `from` to before `to`.
+priv fn Faces.lets(f: Faces, v: ig.math.Vec3, from: u64, to: u64) -> bool {
+    for k in 0..f.count {
+        if (k < from || k >= to) && !(v.dot(f.keep_out(f.normals[k])) >= -1e-6) { return false }
+    }
+    true
+}
+
+/// What of `v` may go on against every face met: along one of them without going into the others, else along the
+/// crease of the last two, else nothing.
+priv fn Faces.clip(f: Faces, v: ig.math.Vec3) -> ig.math.Vec3 {
+    let walks = false
+    for k in 0..f.count { walks = walks || (f.on_ground && f.normals[k].y >= f.walkable) }
+    if !walks && f.lets(v, 0, 0) { return v }
+    let i = f.count
+    while i > 0 {
+        i -= 1
+        let c = f.along(v, f.normals[i])
+        if f.lets(c, i, i + 1) { return c }
+    }
+    if f.count >= 2 {
+        let crease = f.keep_out(f.normals[f.count - 1]).cross(f.keep_out(f.normals[f.count - 2])).normalize_or_zero()
+        let c = crease.scale(v.dot(crease))
+        if crease != ig.math.Vec3.ZERO && f.lets(c, f.count - 2, f.count) { return c }
+    }
+    ig.math.Vec3.ZERO
+}
+
+/// Move a probe from `from` by `motion` through `solids`, sliding along what it meets. `on_ground`: walking
+/// (it is, too, once it lands).
+priv fn slide(from: ig.math.Vec3, motion: ig.math.Vec3, solids: [ig.spatial.Hull], on_ground: bool, walkable: f32, mut look: Look) -> Slid {
+    let slid = Slid { end: from }
+    let rest = motion
+    let faces = Faces { on_ground, walkable }
+    for _ in 0..SLIDES {
+        if rest.length_squared() <= 1e-14 { break }
+        let .Some(hit) = look.first(slid.end, rest, solids) else {
+            slid.end = slid.end.add(rest)
+            break
+        }
+        slid.end = slid.end.add_scaled(rest, hit.t)
+        rest = rest.scale(1.0 - hit.t)
+        slid.hit(hit.normal, hit.solid)
+        if hit.normal.y >= walkable && rest.y <= 0.0 && !faces.on_ground {
+            // Landed: the fall is spent, what is left goes on across the ground.
+            faces.on_ground = true
+            rest.y = 0.0
+        }
+        faces.meet(hit.normal)
+        rest = faces.clip(rest)
+    }
+    slid
+}
+
+/// A step up onto a ledge in the way of a walker going `across` from `from`: up as far as the step (or the
+/// ceiling) lets it, across, then down onto ground it can stand on, no higher than the step. None if there is no
+/// such ground there.
+priv fn step_up(from: ig.math.Vec3, across: ig.math.Vec3, solids: [ig.spatial.Hull], settings: CharacterSettings, mut look: Look) -> Option<Slid> {
+    let skin = settings.skin
+    let rise = ig.math.Vec3.UP.scale(settings.step_height)
+    let up: f32 = if look.first(from, rise, solids) is .Some(over) { over.t } else { 1.0 }
+    let lifted = from.add_scaled(rise, up)
+    let slid = slide(lifted, across, solids, true, settings.walkable, mut look)
+    let drop = ig.math.Vec3.UP.scale(-(lifted.y - from.y + settings.snap.min(settings.step_height)))
+    let down = look.first(slid.end, drop, solids)?
+    if down.normal.y < settings.walkable { return .None }
+    slid.end = slid.end.add_scaled(drop, down.t)
+    if slid.end.y - from.y > settings.step_height + skin * 2.0 || slid.end.y < from.y - skin { return .None }
+    slid.hit(down.normal, down.solid)
+    .Some(slid)
+}
+
+/// The ground among `solids` under a body on its feet at `pos` (box `half`) within `reach` below its feet: the
+/// height its soles rest at there (the top of a floor, the slope of a roof under the middle of them). None if what
+/// is under it within reach is nothing, or too steep to stand on (facing up less than `walkable`: [[walker]]).
+///
+/// The height is the surface's own, under the middle of the soles (its face's plane there), not where the drop
+/// stopped less the skin: a body already within the skin of it, or flush with it, is told where the surface is, not
+/// where it is itself.
+pub fn floor_under(pos: ig.math.Vec3, half: ig.math.Vec3, walkable: f32, reach: f32, solids: [ig.spatial.Hull], skin: f32) -> Option<f32> {
+    let look = Look { nearby: Nearby.all(), looked: EVERYWHERE, probe: walker(half, walkable), skin }
+    floor_in(pos, walkable, reach, solids, mut look)
+}
+
+/// [[floor_under]], adding where it looked to `looked`.
+priv fn floor_in(pos: ig.math.Vec3, walkable: f32, reach: f32, solids: [ig.spatial.Hull], mut look: Look) -> Option<f32> {
+    let hit = look.first(pos, ig.math.Vec3.UP.scale(-(reach + look.skin * 2.0)), solids)?
+    let n = hit.normal
+    if n.y < walkable { return .None }
+    let k: u64 = 0
+    while solids[hit.solid].plane(k).normal != n { k += 1 }
+    .Some((solids[hit.solid].plane(k).offset - n.x * pos.x - n.z * pos.z) / n.y)
+}
+
+priv fn settle(mut body: Body, top: f32, was_grounded: bool, settings: CharacterSettings) {
+    let gap = body.pos.y - body.half.y - top
+    // In the air above it.
+    if gap > settings.sink && !(was_grounded && body.vel.y <= 0.0 && gap < settings.snap + settings.skin * 2.0) { return }
+    // On it, its feet `skin` clear of it, as a body is kept of everything it meets: never flush with its top or in
+    // it by rounding (put there, by a spawn or a teleport), where the side of a floor beside it, level with it (a
+    // balcony's deck at its door), is a wall to its feet, and one it cannot step up over under a lintel. (Deeper in
+    // it, it is in it: taken out below.)
+    if gap >= -settings.sink { body.pos.y = top + body.half.y + settings.skin }
+    body.vel.y = body.vel.y.max(0.0)
+    body.flags |= Body.GROUNDED
+}

@@ -1,0 +1,470 @@
+/// Standing hulls under one tree: lines through them, and what a region reaches.
+namespace ig.spatial
+
+/// An immutable index of hulls: boxes and cut solids share the same broad phase, with exact tests
+/// at the leaves. Only an index: every query answers exactly what testing every hull in turn would
+/// ([[HullIndex.clear]] as [[Segment.crosses]] of each hull, [[HullIndex.overlapping]] as each box's
+/// `overlaps`), whatever the tree's shape.
+///
+/// Built by binned surface-area heuristic ([[HullIndex.BINS]] candidate splits per axis, leaves of up
+/// to [[HullIndex.LEAF]] hulls, median splits past [[HullIndex.DEEP]] levels so depth stays bounded),
+/// then collapsed into nodes of four, each tested by one packet of vectors: an inner node's lanes are
+/// its children's boxes, a leaf's its hulls' own. Orders kept per direction octant visit nearer
+/// children first without sorting on the way.
+pub struct HullIndex {
+    /// In tree order: a leaf's hulls lie side by side.
+    blocks: Vec<Hull> = []
+    /// Where each of `blocks` was in the list the index was built from.
+    order: Vec<u32> = []
+    nodes: Vec<Wide> = []
+    /// The most a walk of the tree ever leaves waiting.
+    pending: u64 = 0
+}
+
+/// Most hulls in a leaf.
+pub const HullIndex.LEAF: u64 = 4
+/// Candidate split planes per axis.
+pub const HullIndex.BINS: u64 = 12
+/// Levels split by the heuristic; deeper ones split at the median (depth stays logarithmic).
+pub const HullIndex.DEEP: u64 = 32
+
+/// At most three pending siblings a level: DEEP heuristic levels, then at most 30 median levels for
+/// u32-indexed hulls, four to a leaf.
+priv const STACK: u64 = 192
+/// What all but freakish trees need: a stack this small costs nothing to set up.
+priv const SHALLOW: u64 = 48
+
+/// Four boxes, one lane each, by plane: the least x, y and z of each, then the greatest.
+@derive(Copy)
+priv struct Wide {
+    planes: [simd<f32, 4>; 6]
+    /// An inner node's children; a leaf's first hull, in lane 0.
+    child: [u32; 4]
+    /// Far-to-near child order for each direction octant, packed as four two-bit indices.
+    order: [u8; 8]
+    /// The lanes that hold anything.
+    valid: u32
+    /// A leaf's cut hulls, which its boxes' test does not pass over: their exact interval is worked
+    /// out from their planes, and rounds apart from their boxes'.
+    cut: u32
+    leaf: bool
+}
+
+/// Construction scratch: a leaf lists `count` hulls from `first`; an inner node's children are the
+/// next node and node `first` (`count == 0`).
+@derive(Copy)
+priv struct Node { bounds: Bounds, first: u32, count: u32 }
+
+/// A box while the tree is built, its corners in vectors.
+@derive(Copy)
+priv struct Bounds { lo: simd<f32, 4>, hi: simd<f32, 4> }
+
+@inline
+priv fn Bounds.of(b: ig.math.Aabb) -> Bounds {
+    Bounds { lo: std.simd.f32x4.from_array([b.min.x, b.min.y, b.min.z, 0.0]), hi: std.simd.f32x4.from_array([b.max.x, b.max.y, b.max.z, 0.0]) }
+}
+@inline
+priv fn Bounds.nothing() -> Bounds { Bounds { lo: std.simd.f32x4.splat(std.f32.INFINITY), hi: std.simd.f32x4.splat(std.f32.NEG_INFINITY) } }
+@inline
+priv fn Bounds.with(a: Bounds, b: Bounds) -> Bounds { Bounds { lo: std.simd.f32x4.min(a.lo, b.lo), hi: std.simd.f32x4.max(a.hi, b.hi) } }
+@inline
+priv fn Bounds.area(a: Bounds) -> f32 {
+    let d = a.hi - a.lo
+    d.lane(0) * d.lane(1) + d.lane(1) * d.lane(2) + d.lane(2) * d.lane(0)
+}
+@inline
+priv fn Bounds.box(a: Bounds) -> ig.math.Aabb {
+    ig.math.Aabb { min: ig.math.vec3(a.lo.lane(0), a.lo.lane(1), a.lo.lane(2)), max: ig.math.vec3(a.hi.lane(0), a.hi.lane(1), a.hi.lane(2)) }
+}
+
+priv struct Builder {
+    boxes: Vec<Bounds>
+    /// Twice each box's centre.
+    centres: Vec<[f32; 4]>
+    order: Vec<u32>
+    nodes: Vec<Node>
+}
+
+/// The bits of `x` as a key that orders every float, `-0` below `+0`, NaN at the ends (what Rust
+/// calls `total_cmp`).
+@inline
+pub fn total_order(x: f32) -> i32 {
+    let bits = x.to_bits().cast_signed()
+    bits ^ ((bits >> 31).cast_unsigned() >> 1).cast_signed()
+}
+
+/// An index of `blocks`: hull `i` answers as `i`.
+pub fn HullIndex.new(move blocks: Vec<Hull>) -> HullIndex {
+    let n = blocks.len()
+    if n == 0 { return HullIndex {} }
+    let b = Builder { boxes: [], centres: [], order: [], nodes: [] }
+    b.boxes.reserve(n)
+    b.centres.reserve(n)
+    b.order.reserve(n)
+    b.nodes.reserve(2 * n / HullIndex.LEAF + 1)
+    for i in 0..n {
+        let box = Bounds.of(blocks[i].bounds)
+        b.boxes.push(box)
+        b.centres.push((box.lo + box.hi).to_array())
+        b.order.push(i.to_u32())
+    }
+    b.build(0, n, 0)
+    let index = HullIndex {}
+    index.blocks.reserve(n)
+    for o in b.order { index.blocks.push(blocks[o.to_u64()]) }
+    index.order = b.order
+    index.pending = index.collapse(b.nodes, 0)
+    index
+}
+
+/// How many hulls it holds.
+@inline pub fn HullIndex.len(ix: HullIndex) -> u64 { ix.blocks.len() }
+@inline pub fn HullIndex.is_empty(ix: HullIndex) -> bool { ix.blocks.is_empty() }
+
+/// Whether `line` passes through none of the hulls ([[Segment.crosses]]).
+pub fn HullIndex.clear(ix: HullIndex, line: Segment) -> bool {
+    if line.empty { return true }
+    if ix.blocks.len() <= HullIndex.LEAF { return line.clear_of(ix.blocks) }
+    if ix.pending <= SHALLOW {
+        let stack: [u32; 48] = [0; 48]
+        return !ix.hit(line, mut stack)
+    }
+    let stack: [u32; 192] = [0; 192]
+    !ix.hit(line, mut stack)
+}
+
+/// Every hull whose box overlaps `within` ([[ig.math.Aabb.overlaps]]), by its index in the list the
+/// index was built from, ascending, appended to `out`.
+pub fn HullIndex.overlapping(ix: HullIndex, within: ig.math.Aabb, mut out: Vec<u32>) {
+    if ix.nodes.is_empty() { return }
+    let from = out.len()
+    if ix.pending <= SHALLOW {
+        let stack: [u32; 48] = [0; 48]
+        ix.reached(within, mut stack, mut out)
+    } else {
+        let stack: [u32; 192] = [0; 192]
+        ix.reached(within, mut stack, mut out)
+    }
+    sort_from(mut out, from)
+}
+
+/// The slots `out` holds from `from` on, ascending: a handful by insertion.
+@inline
+priv fn sort_from(mut out: Vec<u32>, from: u64) {
+    let n = out.len()
+    if n - from > 24 {
+        std.slice.sort_unstable(mut out.items.slice_mut(from, n))
+        return
+    }
+    for i in from + 1..n {
+        let v = out[i]
+        let k = i
+        while k > from && out[k - 1] > v {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[k] = v
+    }
+}
+
+/// A forward ray as the packet test takes it: conservative, the exact test at the leaves decides.
+///
+/// Ize, Robust BVH Ray Traversal (2013, corrected 2015): https://jcgt.org/published/0002/02/02/.
+/// Each axis's near and far planes are picked by the ray's direction once, and a distance that is not
+/// a number (a ray running in a box's own plane, or one with nothing finite about it) falls out of
+/// the reduction, so it never culls.
+@derive(Copy)
+priv struct Slabs {
+    origin: [simd<f32, 4>; 3]
+    inv: [simd<f32, 4>; 3]
+    /// Which plane of each axis the ray meets first, among [[Wide]]'s.
+    near: [u64; 3]
+    start: simd<f32, 4>
+    end: simd<f32, 4>
+}
+
+/// Larger than the accumulated rounding of subtraction, reciprocal, padding and multiplication.
+priv const SLACK: f32 = 1e-5
+priv const FAR_PAD: f32 = 1.00002
+/// What a node's boxes are grown by, metres: nothing at all but at the origin's own scale, where
+/// distances may round as subnormal numbers do.
+priv const HAIR: f32 = 1e-30
+
+@inline
+priv fn slabs_of(line: Segment) -> Slabs {
+    let from = line.from
+    let d = line.dir
+    let inv = ig.math.vec3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z)
+    // A subnormal direction's inverse is infinite though the ray does move: nothing is culled by it.
+    let ix = if d.x != 0.0 && !inv.x.is_finite() { std.f32.NAN } else { inv.x }
+    let iy = if d.y != 0.0 && !inv.y.is_finite() { std.f32.NAN } else { inv.y }
+    let iz = if d.z != 0.0 && !inv.z.is_finite() { std.f32.NAN } else { inv.z }
+    let start = if line.start > 0.0 { line.start * (1.0 - SLACK) } else { 0.0 }
+    let end = if line.end > 0.0 { line.end * (1.0 + SLACK) } else { line.end }
+    Slabs {
+        origin: [std.simd.f32x4.splat(from.x), std.simd.f32x4.splat(from.y), std.simd.f32x4.splat(from.z)],
+        inv: [std.simd.f32x4.splat(ix), std.simd.f32x4.splat(iy), std.simd.f32x4.splat(iz)],
+        near: [if ix < 0.0 { 3 } else { 0 }, if iy < 0.0 { 4 } else { 1 }, if iz < 0.0 { 5 } else { 2 }],
+        start: std.simd.f32x4.splat(start),
+        end: std.simd.f32x4.splat(end),
+    }
+}
+
+/// How far along the ray one plane of each box lies on one axis.
+@inline(always)
+priv fn Slabs.at(s: Slabs, plane: simd<f32, 4>, axis: u64) -> simd<f32, 4> { (plane - s.origin[axis]) * s.inv[axis] }
+
+/// The lanes of `w` the ray may cross.
+@inline(always)
+priv fn packet(s: Slabs, w: Wide) -> u32 {
+    // Vector `max(a, b)` answers `b` where either is NaN: what came before.
+    let near = std.simd.f32x4.max(s.at(w.planes[s.near[0]], 0), s.start)
+    near = std.simd.f32x4.max(s.at(w.planes[s.near[1]], 1), near)
+    near = std.simd.f32x4.max(s.at(w.planes[s.near[2]], 2), near)
+    let far = std.simd.f32x4.min(s.at(w.planes[(s.near[0] + 3) % 6], 0), s.end)
+    far = std.simd.f32x4.min(s.at(w.planes[(s.near[1] + 3) % 6], 1), far)
+    far = std.simd.f32x4.min(s.at(w.planes[(s.near[2] + 3) % 6], 2), far)
+    (near > far * std.simd.f32x4.splat(FAR_PAD)).bitmask() ^ 15
+}
+
+/// Whether `line` passes through any hull, as each hull's exact test says.
+@inline(always)
+priv fn HullIndex.hit(ix: HullIndex, line: Segment, mut stack: [u32]) -> bool {
+    let slabs = slabs_of(line)
+    let octant = (if line.dir.x < 0.0 { 1u64 } else { 0 }) | (if line.dir.y < 0.0 { 2u64 } else { 0 }) | (if line.dir.z < 0.0 { 4u64 } else { 0 })
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let node = ix.nodes[stack[top].to_u64()]
+        let mask = packet(slabs, node) & node.valid | node.cut
+        if node.leaf {
+            while mask != 0 {
+                let lane = mask.trailing_zeros()
+                mask &= mask - 1
+                if line.crosses(ix.blocks[(node.child[0] + lane).to_u64()]) { return true }
+            }
+            continue
+        }
+        if mask == 0 { continue }
+        let order = node.order[octant].to_u32()
+        for _ in 0..4 {
+            let lane = order & 3
+            order = order >> 2
+            stack[top] = node.child[lane.to_u64()]
+            top += (mask >> lane & 1).to_u64()
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn HullIndex.reached(ix: HullIndex, within: ig.math.Aabb, mut stack: [u32], mut out: Vec<u32>) {
+    let lo = [std.simd.f32x4.splat(within.min.x), std.simd.f32x4.splat(within.min.y), std.simd.f32x4.splat(within.min.z)]
+    let hi = [std.simd.f32x4.splat(within.max.x), std.simd.f32x4.splat(within.max.y), std.simd.f32x4.splat(within.max.z)]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let node = ix.nodes[stack[top].to_u64()]
+        let p = node.planes
+        let met = (p[0] < hi[0]) & (p[1] < hi[1]) & (p[2] < hi[2]) & (p[3] > lo[0]) & (p[4] > lo[1]) & (p[5] > lo[2])
+        let mask = met.bitmask() & node.valid
+        while mask != 0 {
+            let lane = mask.trailing_zeros()
+            mask &= mask - 1
+            if node.leaf {
+                let at = (node.child[0] + lane).to_u64()
+                if ix.blocks[at].bounds.overlaps(within) { out.push(ix.order[at]) }
+            } else {
+                stack[top] = node.child[lane.to_u64()]
+                top += 1
+            }
+        }
+    }
+}
+
+/// Node `root` of the binary tree and all under it as nodes of four, appended: how much a walk from
+/// it may leave waiting. An inner child of the largest area gives way to its own two children until
+/// the node is full (Wald et al. 2008, multi-branching BVHs).
+priv fn HullIndex.collapse(mut ix: HullIndex, binary: Vec<Node>, root: u64) -> u64 {
+    let whole = binary[root]
+    let slot = ix.nodes.len()
+    let boxes: [ig.math.Aabb; 4] = [ig.math.Aabb {}; 4]
+    if whole.count > 0 {
+        let cut: u32 = 0
+        for k in 0..whole.count {
+            let h = ix.blocks[(whole.first + k).to_u64()]
+            boxes[k.to_u64()] = h.bounds
+            if !h.is_box() { cut |= 1 << k }
+        }
+        ix.nodes.push(Wide { leaf: true, child: [whole.first; 4], cut, ..wide(boxes, whole.count) })
+        return 1
+    }
+    let frontier: [u64; 4] = [root; 4]
+    let len: u64 = 1
+    while len < 4 {
+        let widest: Option<u64> = .None
+        for k in 0..len {
+            if binary[frontier[k]].count == 0 && !(widest is .Some(w) && binary[frontier[k]].bounds.area() < binary[frontier[w]].bounds.area()) {
+                widest = .Some(k)
+            }
+        }
+        let .Some(k) = widest else { break }
+        let parent = frontier[k]
+        frontier[k] = parent + 1
+        frontier[len] = binary[parent].first.to_u64()
+        len += 1
+    }
+    for k in 0..len { boxes[k] = binary[frontier[k]].bounds.box() }
+    ix.nodes.push(wide(boxes, len.to_u32()))
+    let deepest: u64 = 0
+    for k in 0..len {
+        ix.nodes[slot].child[k] = ix.nodes.len().to_u32()
+        let waits = ix.collapse(binary, frontier[k])
+        if waits > deepest { deepest = waits }
+    }
+    // Its children wait together, one slot is written past the last that does, and all but one still
+    // wait while the last taken is walked.
+    if deepest > 2 { len - 1 + deepest } else { len + 1 }
+}
+
+/// A node of the first `len` of `boxes`, its children still to be named.
+priv fn wide(boxes: [ig.math.Aabb; 4], len: u32) -> Wide {
+    let planes: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    for a in 0u64..3 {
+        let lo: [f32; 4] = [0.0; 4]
+        let hi: [f32; 4] = [0.0; 4]
+        for k in 0u64..4 {
+            lo[k] = boxes[k].min.axis(a) - HAIR
+            hi[k] = boxes[k].max.axis(a) + HAIR
+        }
+        planes[a] = std.simd.f32x4.from_array(lo)
+        planes[a + 3] = std.simd.f32x4.from_array(hi)
+    }
+    let order: [u8; 8] = [0; 8]
+    for octant in 0u64..8 {
+        let score: [f32; 4] = [std.f32.NEG_INFINITY; 4]
+        for k in 0..len.to_u64() {
+            let c = boxes[k].center()
+            score[k] = (if octant & 1 == 0 { c.x } else { -c.x }) + (if octant & 2 == 0 { c.y } else { -c.y }) + (if octant & 4 == 0 { c.z } else { -c.z })
+        }
+        // Furthest first: it is pushed first and taken last.
+        let lanes: [u64; 4] = [0, 1, 2, 3]
+        for i in 1u64..4 {
+            let k = i
+            while k > 0 && score[lanes[k]] > score[lanes[k - 1]] {
+                let l = lanes[k]
+                lanes[k] = lanes[k - 1]
+                lanes[k - 1] = l
+                k -= 1
+            }
+        }
+        order[octant] = (lanes[0] | lanes[1] << 2 | lanes[2] << 4 | lanes[3] << 6).to_u8()
+    }
+    Wide { planes, child: [0; 4], order, valid: (1 << len) - 1, cut: 0, leaf: false }
+}
+
+/// A box nothing has been put in yet.
+priv const NOTHING: ig.math.Aabb = ig.math.Aabb {
+    min: ig.math.Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY },
+    max: ig.math.Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY },
+}
+
+/// The tree over `start..end`, appended to `nodes`.
+priv fn Builder.build(mut b: Builder, start: u64, end: u64, depth: u64) {
+    let bounds = Bounds.nothing()
+    let centres = Bounds.nothing()
+    for i in start..end {
+        let o = b.order[i].to_u64()
+        bounds = bounds.with(b.boxes[o])
+        let c = std.simd.f32x4.from_array(b.centres[o])
+        centres = centres.with(Bounds { lo: c, hi: c })
+    }
+    let index = b.nodes.len()
+    let n = end - start
+    b.nodes.push(Node { bounds, first: start.to_u32(), count: n.to_u32() })
+    if n <= HullIndex.LEAF { return }
+    let extent = (centres.hi - centres.lo).to_array()
+    let axis: u64 = if extent[0] >= extent[1] && extent[0] >= extent[2] { 0 } else if extent[1] >= extent[2] { 1 } else { 2 }
+    let span = extent[axis]
+    let split: Option<u64> = if span > 0.0 && depth < HullIndex.DEEP {
+        b.cheapest(start, end, bounds, axis, centres.lo.lane(axis), span)
+    } else {
+        .None
+    }
+    let mid = split ?? b.median(start, end, axis)
+    b.nodes[index].count = 0
+    b.build(start, mid, depth + 1)
+    b.nodes[index].first = b.nodes.len().to_u32()
+    b.build(mid, end, depth + 1)
+}
+
+/// Order `start..end` by centres along `axis`: where its middle is.
+priv fn Builder.median(mut b: Builder, start: u64, end: u64, axis: u64) -> u64 {
+    let items: Vec<(i32, u32)> = []
+    items.reserve(end - start)
+    for i in start..end {
+        let o = b.order[i]
+        items.push((total_order(b.centres[o.to_u64()][axis]), o))
+    }
+    std.slice.sort_unstable(mut items)
+    for k in 0..items.len() { b.order[start + k] = items[k].1 }
+    (start + end) / 2
+}
+
+/// The cheapest split of `start..end` along `axis` by the surface-area heuristic over
+/// [[HullIndex.BINS]] bins of centres, partitioned in place; none when scanning them all is cheaper
+/// or every split leaves one side empty.
+priv fn Builder.cheapest(mut b: Builder, start: u64, end: u64, whole: Bounds, axis: u64, lo: f32, span: f32) -> Option<u64> {
+    let counts: [u64; 12] = [0; 12]
+    let boxes: [Bounds; 12] = [Bounds.nothing(); 12]
+    for i in start..end {
+        let o = b.order[i].to_u64()
+        let k = bin_of(b.centres[o][axis], lo, span)
+        counts[k] += 1
+        boxes[k] = boxes[k].with(b.boxes[o])
+    }
+    // What lies left of each plane, then right of it from the far end back.
+    let left: [(u64, f32); 12] = [(0, 0.0); 12]
+    let side = Bounds.nothing()
+    let count: u64 = 0
+    for k in 0..HullIndex.BINS - 1 {
+        count += counts[k]
+        side = side.with(boxes[k])
+        left[k] = (count, side.area())
+    }
+    let best: Option<(f32, u64)> = .None
+    side = Bounds.nothing()
+    count = 0
+    for back in 1..HullIndex.BINS {
+        let k = HullIndex.BINS - back
+        count += counts[k]
+        side = side.with(boxes[k])
+        let (left_count, left_area) = left[k - 1]
+        if left_count == 0 || count == 0 { continue }
+        let cost = left_count.to_f32() * left_area + count.to_f32() * side.area()
+        if !(best is .Some((least, _)) && !(cost < least)) { best = .Some((cost, k)) }
+    }
+    let (cost, plane) = best?
+    // A node costs about one more box test per hull than a leaf's hulls do.
+    let n = end - start
+    if n <= HullIndex.LEAF * 4 && cost >= whole.area() * (n.to_f32() - 1.0) { return .None }
+    let at = start
+    let last = end
+    while at < last {
+        if bin_of(b.centres[b.order[at].to_u64()][axis], lo, span) < plane {
+            at += 1
+        } else {
+            last -= 1
+            let o = b.order[at]
+            b.order[at] = b.order[last]
+            b.order[last] = o
+        }
+    }
+    .Some(at)
+}
+
+@inline
+priv fn bin_of(centre: f32, lo: f32, span: f32) -> u64 {
+    let k = ((centre - lo) / span * HullIndex.BINS.to_f32()).to_u64()
+    if k < HullIndex.BINS { k } else { HullIndex.BINS - 1 }
+}

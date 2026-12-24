@@ -1,0 +1,522 @@
+/// A **link**: one secured connection between two members of the fleet, carrying calls and their answers, notices
+/// and pushes, in frames. Here it is a value: bytes that came go in ([[Link.hear]]), bytes to send come out
+/// ([[Link.outgoing]]), what happened is a list of [[LinkEvent]]s. [[Links]] keeps many with their sockets.
+///
+/// **What a link carries.** From the side that connected (the *client*: a node, to the control plane or to another
+/// node) to the side that accepted (the *server*): a *call* (answered, by id, in any order: as many may be in
+/// flight as the queue holds) or a *notice* (one way, never answered). From the server to the client, unasked: a
+/// *push*. One frame is one of these, as a kind byte, the call's id where it has one, and a body as
+/// `ig.kernel.Wire` writes it; on the plaintext stream each frame follows a big-endian 32-bit length (the bytes
+/// after it).
+///
+/// **How it is secured.** Each side sends one handshake message of Noise (`ig.net`'s, keyed by the fleet's one
+/// secret, both sides binding [[PROLOGUE]] into it), behind a big-endian 16-bit length of at most
+/// [[HANDSHAKE_MESSAGE]]. A stranger's first message fails to open and is answered nothing; no more than one
+/// message of a stranger's is ever held, and only for [[HANDSHAKE_TIMEOUT]]. From then on every byte is in records
+/// the cipher seals, which cut the stream wherever a write happened to end. Between the halves of one process
+/// ([[Links.pair]]) there is no cipher: the same frames, bounded the same.
+///
+/// **Bounds.** A frame longer than the kind's [[LinkKind.max_frame]] is refused before it is sent, and one arriving
+/// ends the link: its length is read first, so the bytes are never waited for. What a side queues and has not yet
+/// handed to the wire is bounded by [[LinkKind.max_queued]]: past it nothing more is taken ([[LinkError.Full]]), and
+/// nothing waits. A call waits for its answer at most [[CALL_TIMEOUT]], or what it is given.
+///
+/// **Order.** What one side queues arrives in that order: mail between two partitions stays in order, and a push
+/// never overtakes another.
+namespace ig.cluster
+
+/// Bound into every handshake: what these links are, and which version of them.
+priv const PROLOGUE: str = "integra-cluster link 2"
+/// The longest a handshake message may be on the wire: a longer length is no member's.
+pub const HANDSHAKE_MESSAGE: u64 = 128
+/// How long both handshake messages have to go through, in nanoseconds.
+pub const HANDSHAKE_TIMEOUT: u64 = 5_000_000_000
+/// How long connecting may take before that.
+pub const CONNECT_TIMEOUT: u64 = 5_000_000_000
+/// How long a call waits for its answer before it fails with [[LinkError.Timeout]].
+pub const CALL_TIMEOUT: u64 = 10_000_000_000
+/// How much is taken from the other side at once.
+priv const READ_AT_ONCE: u64 = 65_536
+/// A buffer that grew past this is given back once it is empty.
+priv const KEPT_BUFFER: u64 = 1_048_576
+priv const FOREVER: u64 = std.u64.MAX
+
+priv const CALL: u8 = 1
+priv const REPLY: u8 = 2
+priv const UNANSWERED: u8 = 3
+priv const NOTICE: u8 = 4
+priv const PUSH: u8 = 5
+
+/// One kind of link: its bounds, and whether its server pushes.
+@derive(Copy, Eq, Show)
+pub struct LinkKind {
+    /// The most bytes one frame may be, after its length.
+    pub max_frame: u64
+    /// The most bytes a side may have queued before it refuses more.
+    pub max_queued: u64
+    pub has_pushes: bool = true
+}
+
+/// The link a node keeps to the control plane ([[ControlRequest]], [[ControlReply]], [[ControlPush]]): a frame may
+/// be as large as a batch of record writes or the fleet's whole listing, and a node may have a few such queued
+/// while the control plane is slow to read.
+pub const CONTROL_LINK: LinkKind = LinkKind { max_frame: 16_777_216, max_queued: 67_108_864 }
+/// A link between nodes ([[PeerRequest]], [[PeerReply]]): a frame may be as large as a traveller with a large record,
+/// or a partition's mail of one tick, and a node may have a tick's worth of them queued to a peer that is slow to
+/// read. Nodes push nothing to each other.
+pub const PEER_LINK: LinkKind = LinkKind { max_frame: 4_194_304, max_queued: 16_777_216, has_pushes: false }
+
+/// Why a link could not do what was asked, or is over.
+@derive(Eq)
+pub enum LinkError {
+    /// The link is over: the other side went away, or one of them closed it.
+    Closed
+    /// More is queued than the link's bound allows; nothing was sent.
+    Full
+    /// No answer within the time it had.
+    Timeout
+    /// The peer is down: nothing was sent, and nothing waited ([[Peers]]).
+    Down
+    /// The other side answered the call with nothing.
+    Unanswered
+    /// A frame longer than the link's bound: nothing was sent, or the link is over if it was the other side's.
+    Oversize { bytes: u64 }
+    /// The other side does not hold the fleet key, or is no member at all.
+    Rejected
+    /// The other side broke the framing.
+    Protocol(str)
+    /// A body is nothing it can be: another build on the other side.
+    Garbled(str)
+    /// The connection failed.
+    Io(str)
+}
+
+impl std.Show for LinkError {
+    fn show(e: LinkError, mut out: str) {
+        match e {
+            .Closed => out.push("the link is closed"),
+            .Full => out.push("the link's queue is full"),
+            .Timeout => out.push("no answer within the deadline"),
+            .Down => out.push("the peer is down"),
+            .Unanswered => out.push("the call was not answered"),
+            .Oversize { bytes } => out.push("a frame of $bytes bytes is over the link's bound"),
+            .Rejected => out.push("the other side is not a member of the fleet"),
+            .Protocol(what) => out.push("the other side broke the framing: $what"),
+            .Garbled(what) => out.push("a body could not be read: $what"),
+            .Io(what) => out.push(what),
+        }
+    }
+}
+
+/// Names a link, as long as it lasts and never another after it.
+@derive(Copy, Eq, Hash, Show)
+pub struct LinkId { priv slot: u32, priv turn: u32 }
+
+/// Names a call: the link it went over, and its number there.
+@derive(Copy, Eq, Hash, Show)
+pub struct CallId { pub link: LinkId, priv number: u32 }
+
+/// A body among the bytes of a [[LinkEvents]].
+@derive(Copy)
+pub struct Body { priv from: u64, priv length: u64 }
+
+/// What happened to a link.
+pub enum LinkEvent {
+    /// Both sides hold the key: it carries what was queued, and more.
+    Opened { link: LinkId }
+    /// The client asks: answer with [[Links.reply]], or [[Links.leave_unanswered]].
+    Call { call: CallId, body: Body }
+    /// The client says, and expects nothing.
+    Notice { link: LinkId, body: Body }
+    /// The server answers a call.
+    Answer { call: CallId, body: Body }
+    /// A call will not be answered any more.
+    Failed { call: CallId, why: LinkError }
+    /// The server says, unasked.
+    Push { link: LinkId, body: Body }
+    /// It is over, and why, unless one side just closed it. Every call that waited has failed before this, and
+    /// nothing of this link comes after it.
+    Closed { link: LinkId, why: Option<LinkError> }
+}
+
+/// What was heard, kept by the caller so that its memory is used again.
+pub struct LinkEvents {
+    pub list: Vec<LinkEvent> = []
+    /// Why nobody could be taken in who stood before a door, for the log: it rests for a second and tries again.
+    pub shut_out: Option<str> = .None
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Nothing heard yet.
+pub fn LinkEvents.new() -> LinkEvents { LinkEvents {} }
+
+pub fn LinkEvents.clear(mut events: LinkEvents) {
+    events.list.clear()
+    events.shut_out = .None
+    events.bytes.clear()
+}
+
+/// The bytes of a body of `events`.
+pub fn LinkEvents.view(events: LinkEvents, body: Body) -> [u8] from { events } {
+    events.bytes.view_range(body.from, body.from + body.length)
+}
+
+priv fn LinkEvents.keep(mut events: LinkEvents, bytes: [u8]) -> Body {
+    let body = Body { from: events.bytes.len(), length: bytes.len() }
+    events.bytes.push_bytes(bytes)
+    body
+}
+
+@derive(Copy, Eq)
+pub enum Side { Client, Server }
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// The connection is not made yet.
+    Dialing
+    /// It is, and the handshake is not over.
+    Greeting
+    Open
+    Over
+}
+
+/// One side of a link.
+pub struct Link {
+    priv id: LinkId
+    priv kind: LinkKind
+    priv side: Side
+    priv stage: Stage
+    priv key: FleetKey
+    /// The client's half of the handshake, until it is answered.
+    priv hello: Option<ig.net.NoiseHello> = .None
+    /// The cipher, one once shaken; none ever between the halves of one process.
+    priv ends: Vec<ig.net.NoiseEnds> = []
+    /// It was open, so what is queued may still go.
+    priv has_opened: bool = false
+    /// By when it must be connected, or shaken.
+    priv deadline: u64 = FOREVER
+    /// Whole frames, queued and not yet on their way.
+    priv queued: Vec<u8> = []
+    /// What is on its way, and how much of it went.
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sent: u64 = 0
+    /// What came and is no whole message or record yet, and what records opened to that is no whole frame yet.
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// By when each call in flight must be answered, and the soonest of those.
+    priv waiting: Map<u32, u64> = Map.new()
+    priv soonest: u64 = FOREVER
+    priv next_call: u32 = 1
+    /// Why it is over, once it is, and whether that was told.
+    priv why: Option<LinkError> = .None
+    priv is_told: bool = false
+}
+
+// ---- how one begins ----
+
+/// The side that connects, while it does.
+pub fn Link.dialing(id: LinkId, key: FleetKey, kind: LinkKind, now: u64) -> Link {
+    Link { id, kind, side: .Client, stage: .Dialing, key: key.clone(), deadline: now + CONNECT_TIMEOUT }
+}
+
+/// It is connected: the first handshake message goes out.
+pub fn Link.connected(mut l: Link, now: u64) needs { std.sys.Random } fails { std.os.Errno } {
+    let hello = ig.net.NoiseHello.new(l.key.bytes, PROLOGUE)?
+    l.say_greeting(hello.message)
+    l.hello = .Some(move hello)
+    l.stage = .Greeting
+    l.deadline = now + HANDSHAKE_TIMEOUT
+}
+
+/// The side that accepted: it waits for the first message.
+pub fn Link.accepted(id: LinkId, key: FleetKey, kind: LinkKind, now: u64) -> Link {
+    Link { id, kind, side: .Server, stage: .Greeting, key: key.clone(), deadline: now + HANDSHAKE_TIMEOUT }
+}
+
+/// One half of a pair in one process: open at once, no cipher.
+pub fn Link.local(id: LinkId, kind: LinkKind, side: Side) -> Link {
+    Link { id, kind, side, stage: .Open, key: FleetKey { bytes: [0; 32] }, has_opened: true }
+}
+
+priv fn Link.say_greeting(mut l: Link, message: [u8]) {
+    l.out.push_u16_be(message.len().to_u16())
+    l.out.push_bytes(message)
+}
+
+// ---- what is said ----
+
+priv fn Link.begin(mut l: Link, frame: u8) -> u64 fails { LinkError } {
+    if l.stage is .Over { fail .Closed }
+    if l.queued.len() >= l.kind.max_queued { fail .Full }
+    let start = l.queued.len()
+    l.queued.push_u32_be(0)
+    l.queued.push(frame)
+    start
+}
+
+priv fn Link.finish(mut l: Link, start: u64) fails { LinkError } {
+    let bytes = l.queued.len() - start - 4
+    if bytes > l.kind.max_frame && !ig.math.fault("cluster.oversize_frame_sent") {
+        l.queued.truncate(start)
+        fail .Oversize { bytes }
+    }
+    l.queued.put_u32_be(start, bytes.to_u32())
+}
+
+/// Asks, and gives the answer until `now + within`: the call's number.
+pub fn Link.call<T: ig.kernel.Wire>(mut l: Link, request: T, within: u64, now: u64) -> CallId fails { LinkError } {
+    let start = l.begin(CALL)?
+    let number = l.next_call
+    l.queued.push_u32_be(number)
+    ig.kernel.Wire.put_wire(request, mut l.queued)
+    l.finish(start)?
+    l.next_call = number.wrapping_add(1)
+    let due = now.saturating_add(within)
+    l.waiting.insert(number, due)
+    l.soonest = std.num.min(l.soonest, due)
+    CallId { link: l.id, number }
+}
+
+/// Says, and expects no answer.
+pub fn Link.notify<T: ig.kernel.Wire>(mut l: Link, request: T) fails { LinkError } { l.say(NOTICE, request)? }
+
+/// Tells the client something unasked.
+pub fn Link.push<T: ig.kernel.Wire>(mut l: Link, push: T) fails { LinkError } { l.say(PUSH, push)? }
+
+priv fn Link.say<T: ig.kernel.Wire>(mut l: Link, frame: u8, body: T) fails { LinkError } {
+    let start = l.begin(frame)?
+    ig.kernel.Wire.put_wire(body, mut l.queued)
+    l.finish(start)?
+}
+
+/// Answers a call.
+pub fn Link.reply<T: ig.kernel.Wire>(mut l: Link, call: CallId, reply: T) fails { LinkError } {
+    let start = l.begin(REPLY)?
+    l.queued.push_u32_be(call.number)
+    ig.kernel.Wire.put_wire(reply, mut l.queued)
+    l.finish(start)?
+}
+
+/// Answers a call with nothing: it fails on the other side ([[LinkError.Unanswered]]).
+pub fn Link.leave_unanswered(mut l: Link, call: CallId) fails { LinkError } {
+    let start = l.begin(UNANSWERED)?
+    l.queued.push_u32_be(call.number)
+    l.finish(start)?
+}
+
+/// Makes ready what is to be handed to the wire next: all that was queued since the last, once that has gone.
+/// Whether there is something.
+pub fn Link.fill(mut l: Link) -> bool {
+    if l.sent < l.out.len() { return true }
+    if l.queued.len() == 0 || !l.has_opened { return false }
+    l.sent = 0
+    if l.ends.len() == 0 {
+        l.out = std.bytes.Bytes.from_vec(std.mem.take(mut l.queued))
+        return true
+    }
+    if l.out.cap() > KEPT_BUFFER { l.out = std.bytes.Bytes.new() } else { l.out.clear() }
+    l.ends[0].sealer.seal(l.queued, mut l.out)
+    if l.queued.cap() > KEPT_BUFFER { l.queued = [] } else { l.queued.clear() }
+    true
+}
+
+/// What is to be handed to the wire next.
+pub fn Link.outgoing(mut l: Link) -> [u8] from { l } {
+    let _ = l.fill()
+    l.out.view_range(l.sent, l.out.len())
+}
+
+/// `n` bytes of [[Link.outgoing]] went.
+pub fn Link.went(mut l: Link, n: u64) { l.sent += n }
+
+/// How much waits to go.
+pub fn Link.queued(l: Link) -> u64 { l.queued.len() + l.out.len() - l.sent }
+
+/// Whether it is over and has nothing left to send.
+pub fn Link.is_spent(l: Link) -> bool {
+    l.stage is .Over && l.sent == l.out.len() && (l.queued.len() == 0 || !l.has_opened)
+}
+
+// ---- how one ends ----
+
+/// Ends it: what is queued still goes, nothing more is taken, and every call in flight fails.
+pub fn Link.close(mut l: Link) { l.end(.None) }
+
+/// What it said is nothing it can be ([[LinkError.Garbled]]): it is over.
+pub fn Link.garbled(mut l: Link, what: str) { l.end(.Some(.Garbled(what.clone()))) }
+
+priv fn Link.end(mut l: Link, move why: Option<LinkError>) {
+    if l.stage is .Over { return }
+    l.stage = .Over
+    l.why = move why
+}
+
+/// The connection ended, `failing` with something or simply over.
+pub fn Link.lost(mut l: Link, failing: Option<str>) {
+    // Nothing more goes over it.
+    l.queued.clear()
+    l.out.clear()
+    l.sent = 0
+    l.end(match failing {
+        .Some(how) => .Some(.Io(how.clone())),
+        // Whoever hangs up during the handshake is no member.
+        .None => if l.stage is .Open { .None } else { .Some(.Rejected) },
+    })
+}
+
+/// When it is to be looked at again.
+pub fn Link.next_due(l: Link) -> u64 {
+    match l.stage {
+        .Over => if l.is_told { FOREVER } else { 0 },
+        .Open => l.soonest,
+        .Dialing | .Greeting => std.num.min(l.deadline, l.soonest),
+    }
+}
+
+/// Fails the calls that waited too long, ends a greeting that did, and tells of the end.
+pub fn Link.tick(mut l: Link, now: u64, mut events: LinkEvents) {
+    if (l.stage is .Dialing | .Greeting) && now >= l.deadline { l.end(.Some(.Timeout)) }
+    if l.stage is .Over {
+        if l.is_told { return }
+        l.is_told = true
+        for number in l.waiting.keys_view() { events.fail_call(l.id, number, .Closed) }
+        l.waiting.clear()
+        // A stranger's was never told of.
+        if l.side is .Client || l.has_opened { events.list.push(.Closed { link: l.id, why: l.why.clone() }) }
+        return
+    }
+    if now < l.soonest { return }
+    l.soonest = FOREVER
+    let late: Vec<u32> = []
+    for number in l.waiting.keys_view() {
+        let due = l.waiting.get_cloned(number) ?? FOREVER
+        if due <= now { late.push(number) } else { l.soonest = std.num.min(l.soonest, due) }
+    }
+    for number in late {
+        let _ = l.waiting.remove(number)
+        events.fail_call(l.id, number, .Timeout)
+    }
+}
+
+priv fn LinkEvents.fail_call(mut events: LinkEvents, link: LinkId, number: u32, move why: LinkError) {
+    events.list.push(.Failed { call: CallId { link, number }, why })
+}
+
+// ---- what is heard ----
+
+/// The most it takes now: of who has not shown that they hold the key, one message.
+pub fn Link.wants(l: Link) -> u64 {
+    match l.stage {
+        .Greeting => 2 + HANDSHAKE_MESSAGE - std.num.min(l.raw.len(), 2 + HANDSHAKE_MESSAGE),
+        _ => READ_AT_ONCE,
+    }
+}
+
+/// Takes what came.
+pub fn Link.hear(mut l: Link, bytes: [u8], mut events: LinkEvents) needs { std.sys.Random } {
+    l.raw.push_bytes(bytes)
+    l.digest(mut events)
+}
+
+/// Reads on in what came: `l.raw` has grown.
+pub fn Link.digest(mut l: Link, mut events: LinkEvents) needs { std.sys.Random } {
+    if l.stage is .Greeting && !l.greet(mut events) { return }
+    if !(l.stage is .Open) { l.raw.clear(); return }
+    if l.ends.len() == 0 {
+        let raw = std.mem.replace(mut l.raw, std.bytes.Bytes.new())
+        l.take_frames(mut raw, mut events)
+        l.raw = move raw
+        return
+    }
+    let is_whole = try { l.ends[0].opener.open(mut l.raw, mut l.plain)?; true } catch {
+        ig.net.NoiseRejected {} => false,
+    }
+    let plain = std.mem.replace(mut l.plain, std.bytes.Bytes.new())
+    l.take_frames(mut plain, mut events)
+    l.plain = move plain
+    if !is_whole { l.end(.Some(.Rejected)) }
+}
+
+/// Takes the other side's handshake message, once it is whole: whether it opened the link.
+priv fn Link.greet(mut l: Link, mut events: LinkEvents) -> bool needs { std.sys.Random } {
+    if l.raw.len() < 2 { return false }
+    let length = std.bytes.load_u16_be(l.raw, 0).to_u64()
+    if length == 0 || length > HANDSHAKE_MESSAGE { l.end(.Some(.Rejected)); return false }
+    if l.raw.len() < 2 + length { return false }
+    let message = l.raw.view_range(2, 2 + length).to_vec()
+    l.raw.consume(2 + length)
+    let ends = try {
+        match l.hello.take() {
+            .Some(hello) => hello.finish(message)?,
+            .None => {
+                let answer = ig.net.noise_answer(l.key.bytes, PROLOGUE, message)?
+                l.say_greeting(answer.message)
+                answer.ends
+            },
+        }
+    } catch {
+        ig.net.NoiseRejected {} => { l.end(.Some(.Rejected)); return false },
+        std.os.Errno { code } => { l.end(.Some(.Io("no randomness: error $code"))); return false },
+    }
+    l.ends = [move ends]
+    l.has_opened = true
+    l.stage = .Open
+    events.list.push(.Opened { link: l.id })
+    true
+}
+
+/// Takes every whole frame off the front of `stream`, until one ends the link.
+priv fn Link.take_frames(mut l: Link, mut stream: std.bytes.Bytes, mut events: LinkEvents) {
+    let at: u64 = 0
+    while l.stage is .Open && stream.len() - at >= 4 {
+        let length = std.bytes.load_u32_be(stream, at).to_u64()
+        let slack: u64 = if ig.math.fault("cluster.frame_at_bound_refused") { 1 } else { 0 }
+        if length + slack > l.kind.max_frame { l.end(.Some(.Oversize { bytes: length })); break }
+        if stream.len() - at - 4 < length { break }
+        l.take_frame(stream.view_range(at + 4, at + 4 + length), mut events)
+        at += 4 + length
+    }
+    if l.stage is .Open { stream.consume(at) } else { stream.clear() }
+}
+
+priv fn Link.break_off(mut l: Link, what: str) { l.end(.Some(.Protocol(what.clone()))) }
+
+priv fn Link.take_frame(mut l: Link, frame: [u8], mut events: LinkEvents) {
+    if frame.len() == 0 { l.break_off("an empty frame"); return }
+    let what = frame[0]
+    if what < CALL || what > PUSH { l.break_off("an unknown frame kind"); return }
+    let is_numbered = what <= UNANSWERED
+    if is_numbered && frame.len() < 5 { l.break_off("a frame without its id"); return }
+    let is_asking = what == CALL || what == NOTICE
+    if is_asking != (l.side is .Server) {
+        l.break_off(if is_asking { "a call to the client side" } else { "an answer or a push to the server side" })
+        return
+    }
+    let number: u32 = if is_numbered { std.bytes.load_u32_be(frame, 1) } else { 0 }
+    let body = frame[if is_numbered { 5u64 } else { 1 }..]
+    let call = CallId { link: l.id, number }
+    match what {
+        CALL => events.list.push(.Call { call, body: events.keep(body) }),
+        NOTICE => events.list.push(.Notice { link: l.id, body: events.keep(body) }),
+        PUSH => {
+            if !l.kind.has_pushes { l.break_off("a push on a link that has none"); return }
+            events.list.push(.Push { link: l.id, body: events.keep(body) })
+        },
+        // An answer nobody waits for any more is late: dropped.
+        _ => if l.waiting.remove(number) is .Some(_) {
+            if what == REPLY { events.list.push(.Answer { call, body: events.keep(body) }) } else {
+                events.fail_call(l.id, number, .Unanswered)
+            }
+        },
+    }
+}
+
+/// Forgets the link's secrets.
+pub fn Link.wipe(mut l: Link) {
+    std.mem.volatile_zero(mut l.key.bytes)
+    if l.hello.take() is .Some(hello) { hello.wipe() }
+    for ends in mut l.ends {
+        ends.sealer.wipe()
+        ends.opener.wipe()
+    }
+}

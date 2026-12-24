@@ -1,0 +1,121 @@
+namespace ig.client
+
+/// The server's rate, its states', and the link each way (a near one, ms).
+priv const PACE_HZ: u32 = 60
+priv const PACE_INTERVAL: u32 = 2
+priv const PACE_LATENCY_MS: f64 = 0.3
+/// How long the server starts ticking after the client's first frame (ms): the client starts with commands queued, as
+/// after a hitch.
+priv const LATE_START_MS: f64 = 70.0
+/// How long a play lasts, and the last part of it measured (s).
+priv const PLAY_SECONDS: f64 = 40.0
+priv const PLAY_TAIL: f64 = 10.0
+
+/// What a client made of its commands' wait on the server: the worst wait and the mean one (ms), and the ticks that
+/// found none waiting.
+@derive(Copy)
+priv struct Waited { worst: f64, mean: f64, late: u32 }
+
+/// A state on its way back: when it arrives, the worst margin since the last, and how many commands wait.
+@derive(Copy)
+priv struct Reported { at: f64, margin: Option<f32>, queued: u16 }
+
+/// The last [[PLAY_TAIL]] of a play by a client whose frames are about `frame_ms` long (each a ms longer or shorter
+/// at random).
+priv fn paced(frame_ms: f64) -> Waited {
+    let tick_ms = 1000.0 / PACE_HZ.to_f64()
+    let (pace, r) = (Pace {}, ig.math.Rng.seeded(7))
+    // The client's end: its frames, the local ticks they owe, and its commands on the way.
+    let (frame_at, owed): (f64, f64) = (0.0, 0.0)
+    let up: std.VecDeque<f64> = std.VecDeque.new()
+    // The server's: the commands arrived and waiting, the worst wait since the last state, and the states on their
+    // way back.
+    let queue: std.VecDeque<f64> = std.VecDeque.new()
+    let down: std.VecDeque<Reported> = std.VecDeque.new()
+    let (worst_since, applied_any, next_tick, ticks) = (std.f32.INFINITY, false, LATE_START_MS, 0u64)
+    let (worst, waited, applied, late): (f64, f64, u32, u32) = (std.f64.INFINITY, 0.0, 0, 0)
+    while frame_at < PLAY_SECONDS * 1000.0 {
+        // Every server tick up to this frame.
+        while next_tick <= frame_at {
+            while up.front() is .Some(at) && at <= next_tick {
+                if up.pop_front() is .Some(one) { queue.push_back(one) }
+            }
+            let counted = next_tick >= (PLAY_SECONDS - PLAY_TAIL) * 1000.0
+            if queue.pop_front() is .Some(arrived) {
+                let wait = next_tick - arrived
+                worst_since = worst_since.min(wait.to_f32())
+                applied_any = true
+                if counted {
+                    worst = worst.min(wait)
+                    waited += wait
+                    applied += 1
+                }
+            } else if applied_any {
+                worst_since = ig.protocol.LATE_MARGIN_MS
+                if counted { late += 1 }
+            }
+            ticks += 1
+            if ticks % PACE_INTERVAL.to_u64() == 0 {
+                let margin: Option<f32> = if applied_any { .Some(worst_since) } else { .None }
+                down.push_back(Reported { at: next_tick + PACE_LATENCY_MS, margin, queued: queue.len().to_u16() })
+                worst_since = std.f32.INFINITY
+            }
+            next_tick += tick_ms
+        }
+        while down.front() is .Some(state) && state.at <= frame_at {
+            if down.pop_front() is .Some(one) { pace.report(one.margin, one.queued, PACE_HZ, PACE_INTERVAL) }
+        }
+        let dt = (frame_ms + (r.unit().to_f64() - 0.5) * 2.0) / 1000.0
+        owed += dt * 1000.0 * pace.scale(dt, PACE_HZ, PACE_INTERVAL)
+        while owed >= tick_ms {
+            up.push_back(frame_at + PACE_LATENCY_MS)
+            owed -= tick_ms
+        }
+        frame_at += dt * 1000.0
+    }
+    Waited { worst, mean: waited / std.num.max(applied, 1).to_f64(), late }
+}
+
+test "with long frames the client still gives back slack, down to the target" {
+    let tick_ms = 1000.0 / PACE_HZ.to_f64()
+    for frames in [0.41f64, 1.0, 2.0, 3.0] {
+        let frame_ms = frames * tick_ms
+        let was = paced(frame_ms)
+        assert was.late == 0 && was.worst >= 0.0
+        // Within one step of the target: a frame where frames are shorter than a tick, else a tick (frames carrying
+        // several ticks' commands each still wait between them).
+        assert was.worst <= TARGET_BUFFER_MS + frame_ms.min(tick_ms) + 1.5
+    }
+}
+
+priv fn healthy(mut p: Pace, states: u64) { for _ in 0..states { p.report(.Some(30.0), 1, PACE_HZ, PACE_INTERVAL) } }
+
+priv fn late_state(mut p: Pace) { p.report(.Some(ig.protocol.LATE_MARGIN_MS), 1, PACE_HZ, PACE_INTERVAL) }
+
+test "a late command now and then keeps no margin for the whole window" {
+    // Two lost datagrams in a second of states with slack: still given back.
+    let pace = Pace {}
+    healthy(mut pace, 30)
+    late_state(mut pace)
+    healthy(mut pace, 10)
+    late_state(mut pace)
+    healthy(mut pace, 10)
+    assert pace.scale(1.0 / 60.0, PACE_HZ, PACE_INTERVAL) < 1.0
+    assert pace.late() == 2
+}
+
+test "of a stall's late states only the first few are counted" {
+    let pace = Pace {}
+    healthy(mut pace, 30)
+    for _ in 0u64..10 { late_state(mut pace) }
+    assert pace.late() == 10
+    assert [margin for margin in pace.buffered if margin < 0.0].len() == STALL_STATES.to_u64()
+    assert pace.scale(1.0 / 60.0, PACE_HZ, PACE_INTERVAL) > 1.0 // Late just now: it speeds up.
+    healthy(mut pace, 10)
+    assert pace.scale(1.0 / 60.0, PACE_HZ, PACE_INTERVAL) < 1.0 // Slack is given back at once after it.
+}
+
+test "before anything was applied, a client runs fast to get its commands there" {
+    let pace = Pace {}
+    assert pace.scale(1.0 / 60.0, 60, 1) == 1.0 + MAX_SPEEDUP && pace.worst_ms() is .None
+}

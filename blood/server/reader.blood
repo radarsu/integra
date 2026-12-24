@@ -1,0 +1,198 @@
+/// What a playing client says, judged: decoded, held to its rates, held back by a simulated link, and handed on.
+///
+/// Nothing a client sends is trusted beyond what it is. Every message costs a token of a bucket a little above one
+/// command a tick (clients run up to 6% fast to stay ahead) and a ping a second, with a second's worth at once; an
+/// acknowledgement of a state, one of a bucket of its own (one a tick). A message past that is dropped, and more than
+/// [[MAX_DROPPED]] of those within [[DROP_WINDOW]] end the session, as more than [[MAX_GARBAGE]] messages do that make
+/// no sense: undecodable, too long, a second `Hello`, a tool of an operator's from one who is none, a command no game
+/// takes. Words have a bucket of their own ([[ig.protocol.SAY_BURST]], one every [[ig.protocol.SAY_EVERY_MS]]), as
+/// attempts to secure an account do, which cost the control plane a password's hashing.
+///
+/// Over WebTransport commands come as datagrams, each with those before it the server had not acknowledged: each is
+/// handed on once, by the first datagram that carries it, so a lost one costs nothing; and each costs a token as a
+/// message of its own would, the first paid for by the datagram: carrying many is no way past the rate.
+///
+/// A simulated link ([[SimLink]]) holds what came until it is due, the stream's messages in order and the datagrams in
+/// theirs, never behind what the stream holds up.
+namespace ig.server
+
+/// Messages past the rate that may be dropped within [[DROP_WINDOW]], and messages that make no sense (in all).
+const MAX_DROPPED: u32 = 600
+const DROP_WINDOW: u64 = 10 * SECOND
+const MAX_GARBAGE: u32 = 10
+/// How many times a session may try to secure its account at once, and then how often a second.
+priv const SECURE_BURST: f64 = 3.0
+priv const SECURE_PER_SECOND: f64 = 0.25
+/// How many messages each way of a simulated link holds at most.
+priv const INBOUND: u64 = 120
+
+const TOO_MANY: str = "too many messages"
+const MALFORMED: str = "malformed messages"
+const LINK_FULL: str = "incoming queue is full"
+const TOO_MANY_TRIES: str = "too many tries: wait a moment"
+
+/// A message on its way on: when it came off the wire, and how long a simulated link held it since.
+pub struct Uttered<C> { pub message: ig.protocol.ClientMsg<C>, pub arrived: u64, pub held: u64 = 0 }
+
+pub struct Reader<C> {
+    /// Whether it may use operators' tools.
+    priv is_admin: bool
+    priv messages: Bucket
+    priv acks: Bucket
+    priv words: Bucket
+    priv secures: Bucket
+    priv dropped: Strikes
+    priv garbage: u32 = 0
+    priv newest: Newest = Newest {}
+    /// The simulated link to the server, and what it holds: the stream's messages, and the datagrams.
+    priv is_held: bool
+    priv way: SimWay
+    priv stream: std.VecDeque<(u64, Uttered<C>)>
+    priv apart: std.VecDeque<(u64, Uttered<C>)>
+}
+
+/// One for a client that plays from `now` on over `link` a game of `tick_hz`.
+pub fn Reader.new<C>(is_admin: bool, tick_hz: u32, link: SimLink, quic: bool, seed: u64, now: u64) -> Reader<C> {
+    let hz = tick_hz.to_f64()
+    Reader<C> {
+        is_admin, messages: Bucket.new(hz, hz * 1.15 + 4.0, now), acks: Bucket.new(hz, hz, now),
+        words: Bucket.new(ig.protocol.SAY_BURST.to_f64(), 1000.0 / ig.protocol.SAY_EVERY_MS.to_f64(), now),
+        secures: Bucket.new(SECURE_BURST, SECURE_PER_SECOND, now),
+        dropped: Strikes { limit: MAX_DROPPED, window: DROP_WINDOW }, is_held: !link.is_none(),
+        way: SimWay.new(link, quic, seed), stream: std.VecDeque.new(), apart: std.VecDeque.new(),
+    }
+}
+
+/// Why a session is to be ended, for its client.
+@derive(Eq, Show)
+pub struct Misbehaved { pub why: str }
+
+/// Hears `bytes`, which came at `now` (`datagram`: on their own). What of it is to be done now goes into `out`; it
+/// fails with why the client is to be let go. True: it tried to secure its account too often, which it is to be told.
+pub fn Reader.hear<C: ig.kernel.Wire>(
+    mut r: Reader<C>, bytes: [u8], datagram: bool, now: u64, mut out: Vec<Uttered<C>>
+) -> bool fails { Misbehaved } {
+    let heard: Option<ig.protocol.ClientMsg<C>> = if datagram {
+        (try ig.protocol.decode_client_datagram<C>(bytes)).ok()
+    } else if bytes.len() > ig.protocol.MAX_CLIENT_MESSAGE {
+        .None
+    } else {
+        (try ig.protocol.decode<ig.protocol.ClientMsg<C>>(bytes)).ok()
+    }
+    let is_allowed = if heard is .Some(.Ack { .. }) { r.acks.take(now) } else { r.messages.take(now) }
+    if !is_allowed {
+        r.strike(now)?
+        return false
+    }
+    // When it is due past the simulated link: a datagram may be lost on the way.
+    let due = now
+    if r.is_held {
+        if datagram {
+            match r.way.datagram(now, bytes.len()) { .Lost => return false, .At(at) => due = at }
+        } else {
+            due = r.way.due(now, bytes.len())
+        }
+    }
+    let .Some(message) = move heard else {
+        r.nonsense()?
+        return false
+    }
+    match message {
+        .Secure { .. } => if !r.secures.take(now) { return true },
+        .Say { text, .. } => if text.len() > ig.protocol.MAX_SAY_BYTES {
+            r.nonsense()?
+            return false
+        } else if !r.words.take(now) {
+            r.strike(now)?
+            return false
+        },
+        .Rate { interval } => if interval == 0 || interval.to_u32() > ig.protocol.MAX_STATE_INTERVAL {
+            r.nonsense()?
+            return false
+        },
+        .Hello { .. } => {
+            r.nonsense()?
+            return false
+        },
+        .Op { .. } => if !r.is_admin {
+            r.nonsense()?
+            return false
+        },
+        .Input { command, .. } => if !command.fits() {
+            r.nonsense()?
+            return false
+        },
+        _ => {},
+    }
+    if message is .Inputs { .. } {
+        r.unpack(message, datagram, due, now, mut out)?
+        return false
+    }
+    // An acknowledgement that finds the link full is lost: the next says as much.
+    let is_ack = message is .Ack { .. }
+    if !r.pass(message, datagram && is_ack, due, now, mut out) && !(datagram && is_ack) { fail Misbehaved { why: LINK_FULL } }
+    false
+}
+
+/// The commands of a datagram that no earlier one carried, and what it acknowledges.
+priv fn Reader.unpack<C>(
+    mut r: Reader<C>, move message: ig.protocol.ClientMsg<C>, datagram: bool, due: u64, now: u64, mut out: Vec<Uttered<C>>
+) fails { Misbehaved } {
+    let .Inputs { epoch, seq, commands, ack } = move message else { return }
+    let count = commands.len()
+    let fits = count > 0 && count <= ig.protocol.INPUT_REDUNDANCY && seq.to_u64() >= count
+    if !fits || commands.any({ one => !one.fits() }) { return r.nonsense()? }
+    let fresh = r.newest.fresh(epoch, seq, count)
+    let k: u64 = 0
+    let is_paid = true
+    let is_over = false
+    for command in move commands {
+        let of = seq - (count - 1 - k).to_u32()
+        k += 1
+        if k <= count - fresh || is_over { continue }
+        if !std.mem.take(mut is_paid) && !r.messages.take(now) {
+            is_over = true
+            continue
+        }
+        if !r.pass(.Input { epoch, seq: of, command }, datagram, due, now, mut out) { fail Misbehaved { why: LINK_FULL } }
+    }
+    if is_over { r.strike(now)? }
+    if ack is .Some(state) { let _ = r.pass(.Ack { state }, datagram, due, now, mut out) }
+}
+
+/// Hands `message` on, at once or once the link lets it go. False: that holds as much as it may.
+priv fn Reader.pass<C>(
+    mut r: Reader<C>, move message: ig.protocol.ClientMsg<C>, datagram: bool, due: u64, now: u64, mut out: Vec<Uttered<C>>
+) -> bool {
+    if !r.is_held {
+        out.push(Uttered<C> { message, arrived: now })
+        return true
+    }
+    if (if datagram { r.apart.len() } else { r.stream.len() }) >= INBOUND { return false }
+    let one = (due, Uttered<C> { message, arrived: now, held: due - now })
+    if datagram { r.apart.push_back(one) } else { r.stream.push_back(one) }
+    true
+}
+
+/// What the simulated link lets go by `now`.
+pub fn Reader.due<C>(mut r: Reader<C>, now: u64, mut out: Vec<Uttered<C>>) {
+    while r.stream.front() is .Some(first) && first.0 <= now { if r.stream.pop_front() is .Some((_, said)) { out.push(said) } }
+    while r.apart.front() is .Some(first) && first.0 <= now { if r.apart.pop_front() is .Some((_, said)) { out.push(said) } }
+}
+
+/// When it lets the next go.
+pub fn Reader.next_due<C>(r: Reader<C>) -> Option<u64> {
+    let first: Option<u64> = .None
+    if r.stream.front() is .Some(one) { first = .Some(one.0) }
+    if r.apart.front() is .Some(one) { first = .Some(std.num.min(one.0, first ?? std.u64.MAX)) }
+    first
+}
+
+priv fn Reader.strike<C>(mut r: Reader<C>, now: u64) fails { Misbehaved } {
+    if r.dropped.strike(now) { fail Misbehaved { why: TOO_MANY } }
+}
+
+priv fn Reader.nonsense<C>(mut r: Reader<C>) fails { Misbehaved } {
+    r.garbage += 1
+    if r.garbage > MAX_GARBAGE { fail Misbehaved { why: MALFORMED } }
+}

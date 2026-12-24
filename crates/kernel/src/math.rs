@@ -4,13 +4,12 @@
 //! rounded on every target Rust compiles to, including `wasm32`, so the server and a browser
 //! client compute bit-identical results. The platform's transcendental functions (`f32::sin`,
 //! `f32::powf`, ...) vary by platform library: simulation code calls this module's instead
-//! ([`sin_cos`], [`atan2`], [`powf`], ...: `elementary`, made of basic operations), and the
+//! ([`sin_cos`], [`atan2`], [`powf`], ...: [`integra_math::elementary`], basic operations), and the
 //! rules crates' `clippy.toml` refuses the platform's. Presentation code may use either.
 
 use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
-mod elementary;
-pub use elementary::{acos, asin, atan, atan2, cos, exp, hypot, ln, powf, sin, sin_cos, tan};
+pub use integra_math::elementary::{acos, asin, atan, atan2, cos, exp, hypot, ln, powf, sin, sin_cos, tan};
 
 use bytemuck::{Pod, Zeroable};
 use integra_math::vec;

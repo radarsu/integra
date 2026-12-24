@@ -110,7 +110,7 @@ pub fn cooldown_step(rate: f32, tick: u64) -> u16 {
     let whole = rate.floor();
     let frac = rate - whole;
     let extra = (tick as f64 * frac).floor() != (tick.saturating_sub(1) as f64 * frac).floor();
-    whole as u16 + extra as u16
+    (whole as u16).saturating_add(extra as u16)
 }
 
 /// Run `cooldowns` down by one tick's `step` ([`cooldown_step`]): what [`Runtime::tick`] does to

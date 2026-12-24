@@ -1,0 +1,153 @@
+/// A wood valley and its pine (`integra/bench/src/cases/terrain.rs`): noise, the ground's meshes, rays, and the
+/// making of the land and of a tree.
+namespace ig.bench
+
+priv const SEED: u64 = 1
+/// Noise units a metre.
+priv const NOISE_FREQUENCY: f32 = 1.0 / 32.0
+
+priv fn valley_recipe(files: Files) -> ig.terrain.Recipe fails { Unopened } {
+    ig.terrain.Recipe.from_json(files.text("terrain/valley.json")?) catch { _ => fail Unopened { why: "the valley" } }
+}
+
+priv fn valley(files: Files) -> ig.terrain.Terrain fails { Unopened } {
+    ig.terrain.Terrain.generate(valley_recipe(files)?, SEED)
+}
+
+pub struct Noise { fractal: ig.terrain.Fractal, size: u64 }
+
+impl Work for Noise {
+    fn open(p: Params, _files: Files) -> Noise fails { Unopened } {
+        Noise { fractal: ig.terrain.Fractal.fbm(7, p.count("octaves")?.to_u32()), size: p.count("size")? }
+    }
+    fn run(mut w: Noise) -> f64 {
+        let sum: f32 = 0.0
+        for j in 0..w.size {
+            for i in 0..w.size { sum += w.fractal.sample(i.to_f32() * NOISE_FREQUENCY, j.to_f32() * NOISE_FREQUENCY) }
+        }
+        let _ = std.f32.black_box(sum)
+        (w.size * w.size).to_f64()
+    }
+}
+
+/// The ground in chunks: positions, normals, indices and bounds.
+pub struct GroundShape { land: ig.terrain.Terrain, chunk: u64 }
+
+impl Work for GroundShape {
+    fn open(p: Params, files: Files) -> GroundShape fails { Unopened } {
+        GroundShape { land: valley(files)?, chunk: p.count("chunk")? }
+    }
+    fn run(mut w: GroundShape) -> f64 { triangles_of(w.land.land.ground.meshes(w.chunk)) }
+}
+
+/// The same with colour, horizon and materials baked in, as a client draws it.
+pub struct GroundLook { land: ig.terrain.Terrain, chunk: u64 }
+
+impl Work for GroundLook {
+    fn open(p: Params, files: Files) -> GroundLook fails { Unopened } {
+        GroundLook { land: valley(files)?, chunk: p.count("chunk")? }
+    }
+    fn run(mut w: GroundLook) -> f64 { triangles_of(w.land.land.ground_meshes(w.land.props, w.chunk)) }
+}
+
+priv fn triangles_of(meshes: [ig.terrain.Mesh]) -> f64 {
+    let n: u64 = 0
+    for m in meshes { n += m.indices.len() / 3 }
+    n.to_f64()
+}
+
+@derive(Copy)
+priv struct Cast { origin: ig.math.Vec3, dir: ig.math.Vec3, max_t: f32 }
+
+/// Rays from above and grazing, each meeting dry ground inside the map.
+pub struct Raycast { land: ig.terrain.Terrain, rays: Vec<Cast> }
+
+impl Work for Raycast {
+    fn open(p: Params, files: Files) -> Raycast fails { Unopened } {
+        let land = valley(files)?
+        let rays = casts(land.land, p.count("rays")?)
+        Raycast { land, rays }
+    }
+    fn run(mut w: Raycast) -> f64 {
+        let sum: f64 = 0.0
+        for r in w.rays { if w.land.land.raycast(r.origin, r.dir, r.max_t) is .Some(t) { sum += t.to_f64() } }
+        sum
+    }
+}
+
+priv fn casts(land: ig.terrain.Land, n: u64) -> Vec<Cast> {
+    let frame = land.ground.frame
+    let (low, high) = (frame.origin, frame.far())
+    let rng = Rng.new(0x7e44_a1)
+    let out: Vec<Cast> = []
+    while out.len() < n {
+        let x = rng.range(low.x.to_f64() + 20.0, high.x.to_f64() - 20.0).to_f32()
+        let z = rng.range(low.y.to_f64() + 20.0, high.y.to_f64() - 20.0).to_f32()
+        let ray = if out.len() % 2 == 0 {
+            let dx = rng.range(-0.4, 0.4).to_f32()
+            let dz = rng.range(-0.4, 0.4).to_f32()
+            Cast { origin: ig.math.vec3(x, 150.0, z), dir: ig.math.vec3(dx, -1.0, dz).normalize_or_zero(), max_t: 400.0 }
+        } else {
+            let a = rng.range(0.0, std.f64.TAU)
+            let down = -rng.range(0.02, 0.12).to_f32()
+            let dir = ig.math.vec3(a.cos().to_f32(), down, a.sin().to_f32())
+            let y = land.surface_at(x, z).height + rng.range(1.5, 6.0).to_f32()
+            Cast { origin: ig.math.vec3(x, y, z), dir: dir.normalize_or_zero(), max_t: 200.0 }
+        }
+        let .Some(t) = land.raycast(ray.origin, ray.dir, ray.max_t) else { continue }
+        let hit = ray.origin.add(ray.dir.scale(t))
+        if !frame.contains(hit.x, hit.z) || land.surface_at(hit.x, hit.z).water is .Some(_) { continue }
+        let step = frame.cell * 0.005
+        let fine = ig.terrain.march(
+            ray.origin, ray.dir, ray.max_t, { _ => step }, .Passes, { p => p.y - land.ground.height_at(p.x, p.z) },
+        )
+        if fine is .Some(f) && (f - t).abs() < 0.001 { out.push(ray) }
+    }
+    out
+}
+
+/// The valley's shape and a number of thermal passes over it.
+pub struct GenerateHeights { recipe: ig.terrain.Recipe, erosion: ig.terrain.Erosion }
+
+impl Work for GenerateHeights {
+    fn open(p: Params, files: Files) -> GenerateHeights fails { Unopened } {
+        let recipe = valley_recipe(files)?
+        let erosion = ig.terrain.Erosion {
+            hydraulic: .None, talus: recipe.erosion.talus, talus_passes: p.count("talus_passes")?.to_u32(),
+            talus_rate: recipe.erosion.talus_rate,
+        }
+        GenerateHeights { recipe, erosion }
+    }
+    fn run(mut w: GenerateHeights) -> f64 {
+        let frame = ig.terrain.Frame.centred(w.recipe.size, w.recipe.cell)
+        let course: Option<ig.terrain.Course> = match w.recipe.shape.course {
+            .Some(spec) => .Some(ig.terrain.Course.lay(spec, frame, ig.terrain.derive(SEED, ig.terrain.salt("course")))),
+            .None => .None,
+        }
+        let seed = ig.terrain.derive(SEED, ig.terrain.salt("shape"))
+        let ground = ig.terrain.shape_ground(w.recipe, frame, seed, course)
+        w.erosion.slide(mut ground)
+        ground.heights.data.len().to_f64()
+    }
+}
+
+/// The whole land, every stage but the scattering of props.
+pub struct GenerateLand { recipe: ig.terrain.Recipe }
+
+impl Work for GenerateLand {
+    fn open(_p: Params, files: Files) -> GenerateLand fails { Unopened } { GenerateLand { recipe: valley_recipe(files)? } }
+    fn run(mut w: GenerateLand) -> f64 { ig.terrain.Land.shape(w.recipe, SEED).ground.heights.data.len().to_f64() }
+}
+
+pub struct Tree { recipe: ig.props.Recipe, seed: u64 }
+
+impl Work for Tree {
+    fn open(p: Params, files: Files) -> Tree fails { Unopened } {
+        let recipe = ig.props.Recipe.from_json(files.text("terrain/pine.json")?) catch { _ => fail Unopened { why: "the pine" } }
+        Tree { recipe, seed: p.count("seed")? }
+    }
+    fn run(mut w: Tree) -> f64 {
+        let _ = std.u64.black_box(ig.props.build(w.recipe, w.seed, .Full).triangles())
+        1.0
+    }
+}

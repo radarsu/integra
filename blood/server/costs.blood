@@ -1,0 +1,151 @@
+/// What each rule costs on this server: every partition's tick metered, part by part, and kept by level.
+///
+/// One clock is read when a partition's tick begins and after each part, so the parts add up to the tick: the input's
+/// ops and every system of the step by name, and around the step the parts of [[PARTS]]. A part that did not run that
+/// tick (nothing recorded, nothing journaled) is not timed. The ticks of every partition of a level go into one table
+/// (`ig.host.Costs`): since the server started, and of the current window. A partition keeps its own as they end, on
+/// the thread it steps on, and they are put in the table together once they are enough, or when the table is read.
+namespace ig.server
+
+/// Where every window's rule costs go in a session's recording.
+pub const RULES_FILE: str = "rules.jsonl"
+
+/// The parts of a partition's tick beside its step, in the order they run: deciding the input (the bots think here),
+/// the world's hash (once for the recording and the journal), taking it for the recording, and for the journal, writing
+/// down what happened in its episodes, what is kept for screenings and for the sessions' next states, and keeping the
+/// tick's own costs (each tick carries what the one before took).
+pub const PARTS: [str; 7] = ["input", "hash", "record", "journal", "chronicle", "history", "metering"]
+const INPUT: u64 = 0
+const HASH: u64 = 1
+const RECORD: u64 = 2
+const JOURNAL: u64 = 3
+const CHRONICLE: u64 = 4
+const HISTORY: u64 = 5
+const METERING: u64 = 6
+
+/// The level of a partition built from none.
+priv const NO_LEVEL: str = "(default)"
+/// How many parts a slow tick's line names.
+priv const NAMED: u64 = 4
+
+/// One tick of a partition, by part, in nanoseconds, and those before it that are not in its level's table yet.
+pub struct TickCosts {
+    pub step: ig.kernel.StepCosts = ig.kernel.StepCosts {}
+    /// As [[PARTS]]; 0: the part did not run.
+    parts: [u64; 7] = [0; 7]
+    last: u64 = 0
+    batch: ig.host.CostBatch
+    is_full: bool = false
+}
+
+pub fn TickCosts.new() -> TickCosts { TickCosts { batch: std.Default.default() } }
+
+pub fn TickCosts.whole(c: TickCosts) -> u64 {
+    let sum = c.step.total()
+    for part in c.parts { sum += part }
+    sum
+}
+
+/// The step ended (it began when deciding the input ended): the parts after it go on from there.
+fn TickCosts.stepped(mut c: TickCosts) {
+    let metering = c.parts[METERING]
+    c.parts = [0; 7]
+    c.parts[INPUT] = c.step.began
+    c.parts[METERING] = metering
+    c.last = c.step.ended
+}
+
+/// `part` ended at `now`, since the tick began.
+fn TickCosts.lap(mut c: TickCosts, part: u64, now: u64) {
+    c.parts[part] = now - c.last
+    c.last = now
+}
+
+/// Every level's costs.
+pub struct Rules {
+    priv levels: Vec<LevelCosts> = []
+    /// The simulation's ticks in the current window.
+    priv ticks: u64 = 0
+}
+
+priv struct LevelCosts { name: str, costs: ig.host.Costs }
+
+fn level_name(level: Option<str>) -> str { match level { .Some(name) => name.clone(), .None => NO_LEVEL } }
+
+/// The table of `level`, by its place.
+pub fn Rules.table<S, C>(mut r: Rules, game: ig.kernel.Game<S, C>, level: Option<str>) -> u64 {
+    let name = level_name(level)
+    for i in 0..r.levels.len() { if r.levels[i].name == name { return i } }
+    r.levels.push(LevelCosts { name, costs: ig.host.Costs.new(game, PARTS.to_vec()) })
+    r.levels.len() - 1
+}
+
+pub fn Rules.tick(mut r: Rules) { r.ticks += 1 }
+
+fn Rules.settle(mut r: Rules, table: u64, mut costs: TickCosts) {
+    r.levels[table].costs.settle(mut costs.batch)
+    costs.is_full = false
+}
+
+/// What `level` of partitions, `stepped` of them in the last tick, is reported as.
+priv fn Rules.report(r: Rules, span: ig.host.Span, partitions: (str, ig.host.Costs) -> std.json.Value) -> std.json.Value {
+    let (all, ticks): (u64, u64) = (0, 0)
+    for level in r.levels {
+        all += level.costs.spent(span)
+        ticks += level.costs.ticks(span)
+    }
+    let reports: Vec<(u64, std.json.Value)> = []
+    let order = [i for i in 0..r.levels.len() if r.levels[i].costs.ticks(span) > 0]
+    order.sort_by { a, b => r.levels[a].name.cmp(r.levels[b].name) }
+    for i in order {
+        let costs = r.levels[i].costs
+        let (name, report) = (r.levels[i].name.clone(), costs.report(span, all, span == .Window))
+        reports.push((costs.spent(span), with_fields(report, [
+            ("level", ig.kernel.json_str(name)), ("partitions", partitions(name, costs)),
+        ])))
+    }
+    reports.sort_by { a, b => b.0.cmp(a.0) }
+    ig.kernel.json_object([
+        ("partition_ticks", std.json.Value.from_u64(ticks)),
+        ("spent_ms", std.json.Value.from_f64((all.to_f64() / 1e6 * 1e3).round() / 1e3)),
+        ("levels", ig.kernel.json_list([one.1.clone() for one in reports])),
+    ])
+}
+
+/// `value`, an object, with `more` fields after its own.
+fn with_fields(move value: std.json.Value, move more: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push((keys.get(i).clone(), values.get(i).clone())) }
+    }
+    for one in more { fields.push(one.clone()) }
+    ig.kernel.json_object(fields)
+}
+
+/// Since the server started: every level that stepped, the costliest first, each with every part that ran, the
+/// costliest first; `stepping` says how many of a level stepped in the last tick.
+pub fn Rules.status(r: Rules, stepping: str -> u64) -> std.json.Value {
+    r.report(.Start, { name, _ => std.json.Value.from_u64(stepping(name)) })
+}
+
+/// The window since the last call, for the recording, and a new window.
+pub fn Rules.take_window(mut r: Rules) -> std.json.Value {
+    let ticks = std.num.max(r.ticks, 1).to_f64()
+    let report = r.report(.Window, { _, costs =>
+        std.json.Value.from_f64((costs.ticks(.Window).to_f64() / ticks * 100.0).round() / 100.0)
+    })
+    for i in 0..r.levels.len() { r.levels[i].costs.end_window() }
+    r.ticks = 0
+    report
+}
+
+/// The costliest parts of `costs`, a tick of partition `name`, for a slow tick's line.
+pub fn Rules.slowest(r: Rules, table: u64, name: str, costs: TickCosts) -> str {
+    let said = "its slowest partition `$name` took ${costs.whole() / MS} ms"
+    let first = true
+    for (part, spent) in r.levels[table].costs.costliest(costs.step, costs.parts, NAMED) {
+        said.push("${if first { ":" } else { "," }} $part ${spent / MS} ms")
+        first = false
+    }
+    said
+}

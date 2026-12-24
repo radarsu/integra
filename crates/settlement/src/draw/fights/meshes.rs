@@ -139,19 +139,15 @@ pub fn shared(mesh: &Mesh, within: f32) -> Vec<Shared> {
 }
 
 /// What is kept of a mesh's triangles from one look at them to the next: their order, by the way they
-/// face and then by their planes, and by way which a line that way may cross.
+/// face and then by their planes, and where they are, once a face is to be told hidden or not.
 struct Look {
     order: Vec<u32>,
-    columns: HashMap<[i32; 3], Columns>,
+    boxes: Option<Boxes>,
 }
-
-/// So few faces fighting one way are each held against every triangle, sooner than those are laid out
-/// in [`Columns`].
-const FEW: usize = 3;
 
 impl Look {
     fn new(triangles: &[Triangle]) -> Look {
-        Look { order: (0..triangles.len() as u32).collect(), columns: HashMap::new() }
+        Look { order: (0..triangles.len() as u32).collect(), boxes: None }
     }
 
     /// Every two of `triangles` that share a surface seen, of those `asked` says to look at.
@@ -168,6 +164,7 @@ impl Look {
             a.way.cmp(&b.way).then(a.offset.total_cmp(&b.offset)).then(i.cmp(&j))
         });
         let mut out = Vec::new();
+        let mut standing = false;
         for alike in self.order.chunk_by(|&i, &j| at(i).way == at(j).way) {
             let mut met = Vec::new();
             for (x, &i) in alike.iter().enumerate() {
@@ -185,13 +182,16 @@ impl Look {
                     }
                 }
             }
-            let (way, n) = (at(alike[0]).way, at(alike[0]).normal);
-            if self.columns.contains_key(&way) || met.len() > FEW {
-                let columns = self.columns.entry(way).or_insert_with(|| Columns::new(triangles, n));
-                met.retain(|pair| !columns.hide(triangles, front(pair.at, n, within)));
-            } else {
-                met.retain(|pair| !leaves(triangles.iter(), front(pair.at, n, within), n));
+            if met.is_empty() {
+                continue;
             }
+            let n = at(alike[0]).normal;
+            let boxes = self.boxes.get_or_insert_with(|| Boxes::new(triangles));
+            if !standing {
+                boxes.stand(triangles);
+                standing = true;
+            }
+            met.retain(|pair| !boxes.hide(triangles, front(pair.at, n, within), n));
             out.append(&mut met);
         }
         out
@@ -226,104 +226,116 @@ fn overlap(a: &Triangle, b: &Triangle) -> Option<([f32; 3], f32)> {
     Some((add(add(scale(t, x), scale(u, y)), scale(a.normal, out)), area))
 }
 
-/// A mesh's triangles by where they lie seen along one way: which a line that way may cross.
-struct Columns {
-    normal: [f32; 3],
-    frame: ([f32; 3], [f32; 3]),
-    lo: [f32; 2],
-    /// Cells a metre, each way.
-    scale: [f32; 2],
-    /// Where each cell's triangles begin in `held`, row by row, and one past the last's.
-    starts: Vec<u32>,
-    held: Vec<u32>,
+/// A mesh's triangles by where they are: a box round them all, halved and halved again, for which of
+/// them a line crosses, whichever way it goes.
+struct Boxes {
+    /// The triangles, those near each other together.
+    order: Vec<u32>,
+    /// Each box's least and greatest corner: the whole's at 1, the halves of the one at `k` at `2k` and
+    /// `2k + 1`, and the last half of them hold [`Boxes::LEAF`] triangles each, in order.
+    round: Vec<([f32; 3], [f32; 3])>,
 }
 
-impl Columns {
-    const ACROSS: usize = 64;
+impl Boxes {
+    const LEAF: usize = 4;
 
-    /// How far round itself a triangle is held, metres: it is still found once settled ([`settle_mesh`]).
-    const ROUND: f32 = LAYERS as f32 * APART;
+    /// How far outside its triangles a box reaches, metres: further than a line is rounded by.
+    const ROUND: f32 = 1e-3;
 
-    fn new(triangles: &[Triangle], normal: [f32; 3]) -> Columns {
-        let frame = face_frame(normal);
-        // Those a line that way crosses, not runs along.
-        let crossed = || triangles.iter().enumerate().filter(|(_, t)| dot(t.normal, normal).abs() >= 1e-4);
-        let extent = |t: &Triangle| {
-            let mut e = ([f32::MAX; 2], [f32::MIN; 2]);
-            for p in t.points {
-                for (k, c) in [dot(p, frame.0), dot(p, frame.1)].into_iter().enumerate() {
-                    (e.0[k], e.1[k]) = (e.0[k].min(c - Self::ROUND), e.1[k].max(c + Self::ROUND));
+    /// A box nothing is in, which no line crosses.
+    const EMPTY: ([f32; 3], [f32; 3]) = ([f32::MAX; 3], [f32::MIN; 3]);
+
+    /// Those boxes round nothing yet ([`Boxes::stand`]).
+    fn new(triangles: &[Triangle]) -> Boxes {
+        let (lo, hi) = triangles.iter().fold(Self::EMPTY, |b, t| joined(b, (t.lo, t.hi)));
+        // Which of 1024 steps across the whole its middle is at, each way, their digits taken in turn: near
+        // in that number is near in space.
+        let place = |t: &Triangle| {
+            (0..3).fold(0u32, |place, k| {
+                let step = ((t.lo[k] + t.hi[k]) * 0.5 - lo[k]) / (hi[k] - lo[k]).max(1e-6) * 1023.0;
+                (0..10).fold(place, |place, bit| place | (step as u32 >> bit & 1) << (3 * bit + k as u32))
+            })
+        };
+        let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
+        order.sort_by_cached_key(|&i| (place(&triangles[i as usize]), i));
+        let leaves = order.len().div_ceil(Self::LEAF).next_power_of_two();
+        Boxes { order, round: vec![Self::EMPTY; 2 * leaves] }
+    }
+
+    /// Put each box round its triangles where they are now.
+    fn stand(&mut self, triangles: &[Triangle]) {
+        let leaves = self.round.len() / 2;
+        for (held, round) in self.order.chunks(Self::LEAF).zip(&mut self.round[leaves..]) {
+            let (lo, hi) =
+                held.iter().map(|&i| &triangles[i as usize]).fold(Self::EMPTY, |b, t| joined(b, (t.lo, t.hi)));
+            *round = (lo.map(|c| c - Self::ROUND), hi.map(|c| c + Self::ROUND));
+        }
+        for k in (1..leaves).rev() {
+            self.round[k] = joined(self.round[2 * k], self.round[2 * k + 1]);
+        }
+    }
+
+    /// Whether a line from `from` along `n` leaves more shapes than it enters, of those `triangles` make.
+    fn hide(&self, triangles: &[Triangle], from: [f32; 3], n: [f32; 3]) -> bool {
+        // (A line along a side of a box stays by it, near enough, however far it goes.)
+        let per = n.map(|c| 1.0 / if c.abs() < 1e-6 { 1e-6 } else { c });
+        let leaves = self.round.len() / 2;
+        let (mut left, mut at) = (0, 1);
+        loop {
+            if meets(&self.round[at], from, per) {
+                if at < leaves {
+                    at *= 2;
+                    continue;
                 }
+                let first = (at - leaves) * Self::LEAF;
+                let held = &self.order[first..self.order.len().min(first + Self::LEAF)];
+                left += held.iter().map(|&i| crossing(&triangles[i as usize], from, n)).sum::<i32>();
             }
-            e
-        };
-        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-        for (_, t) in crossed() {
-            let (l, h) = extent(t);
-            for k in 0..2 {
-                (lo[k], hi[k]) = (lo[k].min(l[k]), hi[k].max(h[k]));
-            }
-        }
-        let scale = [0, 1].map(|k| Self::ACROSS as f32 / (hi[k] - lo[k]).max(1e-3));
-        let mut out =
-            Columns { normal, frame, lo, scale, starts: vec![0; Self::ACROSS * Self::ACROSS + 1], held: Vec::new() };
-        // Counted, then put in place.
-        let cells = |c: &Columns, t: &Triangle| {
-            let (l, h) = extent(t);
-            let ([x0, y0], [x1, y1]) = (c.cell(l), c.cell(h));
-            (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| y * Self::ACROSS + x))
-        };
-        for (_, t) in crossed() {
-            for cell in cells(&out, t) {
-                out.starts[cell + 1] += 1;
+            // The one after it, of those not inside one already passed.
+            at += 1;
+            at >>= at.trailing_zeros();
+            if at == 1 {
+                return left > 0;
             }
         }
-        for cell in 0..Self::ACROSS * Self::ACROSS {
-            out.starts[cell + 1] += out.starts[cell];
-        }
-        let mut next = out.starts.clone();
-        out.held = vec![0; out.starts[Self::ACROSS * Self::ACROSS] as usize];
-        for (i, t) in crossed() {
-            for cell in cells(&out, t) {
-                out.held[next[cell] as usize] = i as u32;
-                next[cell] += 1;
-            }
-        }
-        out
-    }
-
-    fn cell(&self, p: [f32; 2]) -> [usize; 2] {
-        [0, 1].map(|k| (((p[k] - self.lo[k]) * self.scale[k]) as usize).min(Self::ACROSS - 1))
-    }
-
-    /// Whether a line from `from` this way [`leaves`] a shape.
-    fn hide(&self, triangles: &[Triangle], from: [f32; 3]) -> bool {
-        let [x, y] = self.cell([dot(from, self.frame.0), dot(from, self.frame.1)]);
-        let cell = y * Self::ACROSS + x;
-        let held = &self.held[self.starts[cell] as usize..self.starts[cell + 1] as usize];
-        leaves(held.iter().map(|&i| &triangles[i as usize]), from, self.normal)
     }
 }
 
-/// Whether a line from `from` along `n` leaves more shapes than it enters, of those `triangles` make.
-fn leaves<'a>(triangles: impl Iterator<Item = &'a Triangle>, from: [f32; 3], n: [f32; 3]) -> bool {
-    let mut left = 0i32;
-    for s in triangles {
-        let facing = dot(s.normal, n);
-        let along = (s.offset - dot(s.normal, from)) / facing;
-        if facing.abs() < 1e-4 || along < 0.0 {
-            continue;
-        }
-        let hit = add(from, scale(n, along));
-        let inside = (0..3).all(|k| {
-            let (p, q) = (s.points[k], s.points[(k + 1) % 3]);
-            dot(cross(sub(q, p), sub(hit, p)), s.normal) >= 0.0
-        });
-        if inside {
-            left += if facing > 0.0 { 1 } else { -1 };
-        }
+fn joined((lo, hi): ([f32; 3], [f32; 3]), (l, h): ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
+    ([0, 1, 2].map(|k| lo[k].min(l[k])), [0, 1, 2].map(|k| hi[k].max(h[k])))
+}
+
+/// Whether a line on from `from` crosses a box; `per`, how far along it goes a metre each way.
+fn meets((lo, hi): &([f32; 3], [f32; 3]), from: [f32; 3], per: [f32; 3]) -> bool {
+    let (mut enters, mut leaves) = (0.0f32, f32::MAX);
+    for k in 0..3 {
+        let (near, far) = if per[k] > 0.0 { (lo[k], hi[k]) } else { (hi[k], lo[k]) };
+        enters = enters.max((near - from[k]) * per[k]);
+        leaves = leaves.min((far - from[k]) * per[k]);
     }
-    left > 0
+    enters <= leaves
+}
+
+/// What a line from `from` along `n` does at a triangle: 1 it leaves a shape there, -1 it enters one, 0 it
+/// misses it.
+fn crossing(t: &Triangle, from: [f32; 3], n: [f32; 3]) -> i32 {
+    let facing = dot(t.normal, n);
+    let along = (t.offset - dot(t.normal, from)) / facing;
+    if facing.abs() < 1e-4 || along < 0.0 {
+        return 0;
+    }
+    let hit = add(from, scale(n, along));
+    let inside = (0..3).all(|k| {
+        let (p, q) = (t.points[k], t.points[(k + 1) % 3]);
+        dot(cross(sub(q, p), sub(hit, p)), t.normal) >= 0.0
+    });
+    if !inside {
+        0
+    } else if facing > 0.0 {
+        1
+    } else {
+        -1
+    }
 }
 
 /// The parts of a mesh: each one's vertices, and what shapes they make.

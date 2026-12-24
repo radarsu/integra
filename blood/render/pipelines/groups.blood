@@ -1,0 +1,276 @@
+/// What every shader binds: each bind group of the renderer, by name, with its entries.
+///
+/// One table for all of them, because a pipeline (`recipes.blood`) and whoever makes the group it draws with
+/// are in different parts: both take the layout from `Pipelines.layout`.
+///
+/// Group 0 of everything lit is `Scene`: the view, the scene's uniforms, and what the lighting reads. A part
+/// that owns some of it hands its entries to `scene_group` (`core.blood`).
+namespace ig.render
+
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum Group {
+    /// The view and the lighting: what the variant drawn with binds of it.
+    Scene
+    /// Depth-only passes: the view, the scene (plants sway in shadows too) and the leaf cards' shapes.
+    SceneDepth
+    /// Nothing: a hole between groups.
+    Nothing
+    /// A model's draw; with its vertices skinned beforehand; its maps and decals.
+    Draw, DrawSkinned, ModelMaps
+    /// Skinning: the draws with what they fill, the model they read.
+    Skinning, SkinnedModel
+    Blades, Impostor, ImpostorLevel
+    /// A scan's own maps; with the overlay's.
+    ScanMaps, LayeredMaps
+    /// The map's ground as it was baked; what its bake reads and writes.
+    Land, LandLattice, LandBake
+    /// GPU-driven culling: the views and draws, a mesh's instances, chunks of a page; a depth pyramid's level.
+    Cull, CullInput, CullChunks, Pyramid
+    /// The water over the scene's copy; its depth pyramid's first level, from one sample or several, and next.
+    Water, WaterDepth, WaterDepthMsaa, WaterPyramid
+    Clouds, CloudMarch
+    /// The atmosphere: what its passes read of the scene, then what each reads and writes.
+    AirScene, AirFirst, AirTables, AirFrustum
+    ShadowCache
+    Post
+    /// The lens: the adapted exposure and the look table; and what meters and bakes them.
+    Lens, Meter
+    Temporal, Velocity
+    SoftDepth, SoftDepthMsaa, SoftComposite, SoftCompositeMsaa
+    /// The VFX library; the scene's depth its distortions test, and the pushes and copy they apply.
+    Vfx, DistortDepth, DistortDepthMsaa, DistortApply
+    Volumes, VolumeDepth
+    VfxEmit, VfxSim, VfxSimLooks
+    TagsDepth, TagsDepthMsaa
+    Mipmaps, Interface
+}
+
+priv const IN_VERTEX: u32 = 1
+priv const IN_FRAGMENT: u32 = 2
+priv const IN_BOTH: u32 = 3
+priv const IN_COMPUTE: u32 = 4
+
+priv fn uniform_at(binding: u32, stages: u32) -> ig.gpu.LayoutEntry {
+    .{ binding, stages, kind: ig.gpu.BindingKind.UNIFORM }
+}
+
+/// A uniform buffer whose offset each draw gives.
+priv fn dynamic_at(binding: u32, stages: u32) -> ig.gpu.LayoutEntry {
+    .{ binding, stages, kind: ig.gpu.BindingKind.UNIFORM_DYNAMIC }
+}
+
+priv fn storage_at(binding: u32, stages: u32, read_only: bool) -> ig.gpu.LayoutEntry {
+    .{ binding, stages, kind: .Storage { read_only, dynamic: false, min_size: 0 } }
+}
+
+priv fn texture_at(binding: u32, stages: u32, sample: ig.gpu.SampleType) -> ig.gpu.LayoutEntry {
+    .{ binding, stages, kind: .Texture { sample, dimension: .D2, multisampled: false } }
+}
+
+priv fn samples_at(binding: u32, stages: u32) -> ig.gpu.LayoutEntry {
+    .{ binding, stages, kind: .Texture { sample: .Depth, dimension: .D2, multisampled: true } }
+}
+
+priv fn shaped_at(binding: u32, stages: u32, dimension: ig.gpu.ViewDimension) -> ig.gpu.LayoutEntry {
+    .{ binding, stages, kind: .Texture { sample: .Float, dimension, multisampled: false } }
+}
+
+priv fn sampler_at(binding: u32, stages: u32) -> ig.gpu.LayoutEntry {
+    .{ binding, stages, kind: .Sampler(.Filtering) }
+}
+
+/// A storage texture that is only written.
+priv fn image_at(
+    binding: u32,
+    format: ig.gpu.TextureFormat,
+    dimension: ig.gpu.ViewDimension = .D2,
+) -> ig.gpu.LayoutEntry {
+    .{ binding, stages: IN_COMPUTE, kind: .StorageTexture { format, access: .WriteOnly, dimension } }
+}
+
+/// The lights the clusters list, and the hero shadows (`High`): of the scene's group and of the air's.
+priv fn lights_at(stages: u32) -> Vec<ig.gpu.LayoutEntry> {
+    [uniform_at(19, stages), storage_at(20, stages, true), storage_at(21, stages, true), texture_at(22, stages, .Depth)]
+}
+
+/// The scene's group 0, as `variant` binds it. What the vertex stage reads besides the view: the shadow maps
+/// and the air, where soft things gather the light they are lit by, and where the grass is burnt.
+priv fn scene_entries_of(tier: Tier, variant: Variant) -> Vec<ig.gpu.LayoutEntry> {
+    let entries: Vec<ig.gpu.LayoutEntry> = [dynamic_at(0, IN_BOTH), uniform_at(1, IN_BOTH)]
+    if variant.shadows { entries.push(texture_at(2, IN_BOTH, .Depth)) }
+    entries.push(.{ binding: 3, stages: IN_BOTH, kind: .Sampler(.Comparison) })
+    if variant.ao { entries.push(texture_at(4, IN_FRAGMENT, .Float)) }
+    entries.push(texture_at(5, IN_VERTEX, .Float))
+    if variant.shelter { entries.push(texture_at(6, IN_FRAGMENT, .Depth)) }
+    entries.push(uniform_at(7, IN_FRAGMENT))
+    if tier.is_high() { entries.push(uniform_at(8, IN_FRAGMENT)) }
+    entries.append_copy(baked_entries())
+    if tier.is_high() {
+        entries.push(sampler_at(9, IN_BOTH))
+        for binding: u32 in 10..12 { entries.push(shaped_at(binding, IN_BOTH, .D2)) }
+        for binding: u32 in 12..14 { entries.push(shaped_at(binding, IN_BOTH, .D3)) }
+        entries.push(uniform_at(14, IN_FRAGMENT))
+        entries.push(sampler_at(15, IN_FRAGMENT))
+        entries.push(shaped_at(16, IN_FRAGMENT, .D3))
+        entries.append_copy(lights_at(IN_BOTH))
+    }
+    entries
+}
+
+/// The noise lattice and the leaf cards' shapes, in one array.
+priv fn baked_entries() -> Vec<ig.gpu.LayoutEntry> {
+    [shaped_at(17, IN_FRAGMENT, .D2Array), sampler_at(18, IN_FRAGMENT)]
+}
+
+priv fn soft_depth(multisampled: bool) -> ig.gpu.LayoutEntry {
+    if multisampled { samples_at(1, IN_FRAGMENT) } else { texture_at(1, IN_FRAGMENT, .UnfilterableFloat) }
+}
+
+priv fn water_depth(multisampled: bool) -> Vec<ig.gpu.LayoutEntry> {
+    let depth = if multisampled { samples_at(1, IN_COMPUTE) } else { texture_at(1, IN_COMPUTE, .Depth) }
+    let entries: Vec<ig.gpu.LayoutEntry> = [uniform_at(0, IN_COMPUTE), depth, image_at(2, PYRAMID_FORMAT)]
+    if multisampled { entries.push(image_at(5, PYRAMID_FORMAT)) }
+    entries
+}
+
+/// Whether anything at `tier` binds the group: what holds storage is `High`'s, and WebGL2 has none.
+pub fn Group.is_made_at(group: Group, tier: Tier) -> bool {
+    if tier.is_high() { return true }
+    match group {
+        .Scene | .SceneDepth | .Nothing | .Draw | .ModelMaps | .Blades | .Impostor | .ImpostorLevel | .ScanMaps
+        | .LayeredMaps | .Post | .SoftDepth | .SoftComposite | .Vfx | .ShadowCache | .Mipmaps | .Interface => true
+        _ => false
+    }
+}
+
+/// The group's entries at `tier`; only the scene's depend on the variant (`Variant.bindings`).
+pub fn Group.entries(group: Group, tier: Tier, variant: Variant) -> Vec<ig.gpu.LayoutEntry> {
+    match group {
+        .Scene => scene_entries_of(tier, variant)
+        .SceneDepth => [dynamic_at(0, IN_BOTH), uniform_at(1, IN_BOTH), baked_entries()[0], baked_entries()[1]]
+        .Nothing => []
+        .Draw => [dynamic_at(0, IN_BOTH)]
+        .DrawSkinned => [dynamic_at(0, IN_BOTH), storage_at(1, IN_VERTEX, true)]
+        .ModelMaps => [
+            maps_at(0), sampler_at(1, IN_FRAGMENT), maps_at(2), maps_at(3), maps_at(4), sampler_at(5, IN_FRAGMENT)
+        ]
+        .Skinning => [dynamic_at(0, IN_COMPUTE), storage_at(1, IN_COMPUTE, false)]
+        .SkinnedModel => [storage_at(0, IN_COMPUTE, true)]
+        .Blades => [uniform_at(0, IN_VERTEX)]
+        .Impostor => [maps_at(0), maps_at(1), sampler_at(2, IN_FRAGMENT)]
+        .ImpostorLevel => [
+            texture_at(0, IN_FRAGMENT, .UnfilterableFloat), texture_at(1, IN_FRAGMENT, .UnfilterableFloat)
+        ]
+        .ScanMaps => scan_maps()
+        .LayeredMaps => {
+            let entries = scan_maps()
+            for binding: u32 in 8..11 { entries.push(maps_at(binding)) }
+            entries
+        }
+        .Land => [
+            uniform_at(0, IN_FRAGMENT), shaped_at(1, IN_FRAGMENT, .D2Array), shaped_at(2, IN_FRAGMENT, .D2Array)
+            shaped_at(3, IN_FRAGMENT, .D2Array), shaped_at(4, IN_FRAGMENT, .D2Array), sampler_at(5, IN_FRAGMENT)
+        ]
+        .LandLattice => [shaped_at(17, IN_COMPUTE, .D2Array)]
+        .LandBake => [
+            dynamic_at(0, IN_COMPUTE), storage_at(1, IN_COMPUTE, true), image_at(2, BAKED_FORMAT, .D2Array)
+            image_at(3, BAKED_FORMAT, .D2Array)
+        ]
+        .Cull => [
+            uniform_at(0, IN_COMPUTE), storage_at(1, IN_COMPUTE, false), storage_at(2, IN_COMPUTE, false)
+            texture_at(3, IN_COMPUTE, .UnfilterableFloat), dynamic_at(4, IN_COMPUTE), storage_at(5, IN_COMPUTE, false)
+        ]
+        .CullInput => [
+            storage_at(0, IN_COMPUTE, true), storage_at(1, IN_COMPUTE, true), storage_at(2, IN_COMPUTE, false)
+        ]
+        .CullChunks => [
+            uniform_at(0, IN_COMPUTE), texture_at(3, IN_COMPUTE, .UnfilterableFloat), storage_at(6, IN_COMPUTE, true)
+            storage_at(7, IN_COMPUTE, false)
+        ]
+        .Pyramid => [texture_at(0, IN_COMPUTE, .UnfilterableFloat), image_at(1, PYRAMID_FORMAT)]
+        .Water => [
+            uniform_at(0, IN_BOTH), texture_at(1, IN_BOTH, .UnfilterableFloat), texture_at(2, IN_BOTH, .Float)
+            texture_at(3, IN_BOTH, .Float), sampler_at(4, IN_BOTH), texture_at(5, IN_BOTH, .UnfilterableFloat)
+        ]
+        .WaterDepth => water_depth(false)
+        .WaterDepthMsaa => water_depth(true)
+        .WaterPyramid => [texture_at(3, IN_COMPUTE, .UnfilterableFloat), image_at(4, PYRAMID_FORMAT)]
+        .Clouds => [maps_at(0), sampler_at(1, IN_FRAGMENT), uniform_at(2, IN_BOTH), maps_at(3)]
+        .CloudMarch => [uniform_at(2, IN_BOTH)]
+        .AirScene => {
+            let entries: Vec<ig.gpu.LayoutEntry> = [
+                uniform_at(0, IN_COMPUTE), uniform_at(1, IN_COMPUTE), texture_at(2, IN_COMPUTE, .Depth)
+                .{ binding: 3, stages: IN_COMPUTE, kind: .Sampler(.Comparison) }
+            ]
+            entries.append_copy(lights_at(IN_COMPUTE))
+            entries
+        }
+        .AirFirst => [image_at(3, FLOAT_FORMAT)]
+        .AirTables => [
+            sampler_at(0, IN_COMPUTE), texture_at(1, IN_COMPUTE, .Float), texture_at(2, IN_COMPUTE, .Float)
+            image_at(3, FLOAT_FORMAT)
+        ]
+        .AirFrustum => [
+            sampler_at(0, IN_COMPUTE), texture_at(1, IN_COMPUTE, .Float), texture_at(2, IN_COMPUTE, .Float)
+            image_at(4, FLOAT_FORMAT, .D3), uniform_at(5, IN_COMPUTE)
+        ]
+        .ShadowCache => [texture_at(0, IN_FRAGMENT, .UnfilterableFloat)]
+        .Post => [maps_at(0), maps_at(1), sampler_at(2, IN_FRAGMENT), uniform_at(3, IN_BOTH)]
+        .Lens => [maps_at(0), shaped_at(1, IN_FRAGMENT, .D3)]
+        .Meter => [
+            texture_at(0, IN_COMPUTE, .Float), storage_at(1, IN_COMPUTE, false), image_at(2, FLOAT_FORMAT)
+            uniform_at(3, IN_COMPUTE), image_at(4, FLOAT_FORMAT, .D3)
+        ]
+        .Temporal => [
+            texture_at(0, IN_FRAGMENT, .UnfilterableFloat), texture_at(1, IN_FRAGMENT, .Depth)
+            texture_at(2, IN_FRAGMENT, .UnfilterableFloat), texture_at(3, IN_FRAGMENT, .UnfilterableFloat), maps_at(4)
+            sampler_at(5, IN_FRAGMENT), uniform_at(6, IN_BOTH), texture_at(7, IN_FRAGMENT, .Uint)
+        ]
+        .Velocity => [
+            uniform_at(0, IN_VERTEX), storage_at(1, IN_VERTEX, true), storage_at(2, IN_VERTEX, true)
+            storage_at(3, IN_VERTEX, true)
+        ]
+        .SoftDepth => [uniform_at(0, IN_FRAGMENT), soft_depth(false)]
+        .SoftDepthMsaa => [uniform_at(0, IN_FRAGMENT), soft_depth(true)]
+        .SoftComposite => soft_composite(false)
+        .SoftCompositeMsaa => soft_composite(true)
+        .Vfx => [shaped_at(0, IN_FRAGMENT, .D2Array), sampler_at(1, IN_FRAGMENT), maps_at(2), uniform_at(3, IN_BOTH)]
+        .DistortDepth => [texture_at(0, IN_FRAGMENT, .Depth)]
+        .DistortDepthMsaa => [samples_at(0, IN_FRAGMENT)]
+        .DistortApply => [texture_at(1, IN_FRAGMENT, .UnfilterableFloat), maps_at(2), sampler_at(3, IN_FRAGMENT)]
+        .Volumes => [shaped_at(0, IN_FRAGMENT, .D3), sampler_at(1, IN_FRAGMENT), uniform_at(2, IN_BOTH)]
+        .VolumeDepth => [texture_at(0, IN_FRAGMENT, .Depth)]
+        .VfxEmit => [
+            uniform_at(0, IN_COMPUTE), storage_at(1, IN_COMPUTE, true), storage_at(2, IN_COMPUTE, true)
+            storage_at(3, IN_COMPUTE, true), storage_at(4, IN_COMPUTE, false)
+        ]
+        .VfxSim => [
+            dynamic_at(0, IN_COMPUTE), storage_at(1, IN_COMPUTE, true), storage_at(2, IN_COMPUTE, false)
+            storage_at(3, IN_COMPUTE, false), storage_at(4, IN_COMPUTE, false), storage_at(5, IN_COMPUTE, true)
+            storage_at(6, IN_COMPUTE, true), texture_at(7, IN_COMPUTE, .Depth)
+        ]
+        .VfxSimLooks => [
+            storage_at(0, IN_COMPUTE, true), storage_at(1, IN_COMPUTE, true), storage_at(2, IN_COMPUTE, false)
+            storage_at(3, IN_COMPUTE, false)
+        ]
+        .TagsDepth => [texture_at(0, IN_FRAGMENT, .Depth)]
+        .TagsDepthMsaa => [samples_at(0, IN_FRAGMENT)]
+        .Mipmaps => [maps_at(0), maps_at(1), maps_at(2), sampler_at(3, IN_FRAGMENT)]
+        .Interface => [uniform_at(0, IN_BOTH), maps_at(1), sampler_at(2, IN_FRAGMENT)]
+    }
+}
+
+/// A picture read with a filter by the fragment stage.
+priv fn maps_at(binding: u32) -> ig.gpu.LayoutEntry { texture_at(binding, IN_FRAGMENT, .Float) }
+
+/// A scan's three maps, their sampler, and what its packed vertices are decoded with.
+priv fn scan_maps() -> Vec<ig.gpu.LayoutEntry> {
+    [maps_at(3), maps_at(4), maps_at(5), sampler_at(6, IN_FRAGMENT), uniform_at(7, IN_VERTEX)]
+}
+
+priv fn soft_composite(multisampled: bool) -> Vec<ig.gpu.LayoutEntry> {
+    [
+        uniform_at(0, IN_FRAGMENT), soft_depth(multisampled), texture_at(2, IN_FRAGMENT, .UnfilterableFloat)
+        texture_at(3, IN_FRAGMENT, .UnfilterableFloat)
+    ]
+}

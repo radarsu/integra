@@ -1,0 +1,315 @@
+/// Writing Brotli's bits: numbers least significant bit first, and prefix codes with their own
+/// description before them (RFC 7932, section 3). The code lengths are Huffman's, held to the
+/// format's limit by raising the rarest counts until they fit, after Google's encoder (MIT).
+namespace ig.codec
+
+/// Bits packed into bytes, the first in the lowest.
+priv struct BitSink {
+    bytes: Vec<u8>
+    /// The whole bytes written, and the up to 31 bits after them.
+    at: u64 = 0
+    held: u64 = 0
+    count: u64 = 0
+}
+
+/// Where a sink stood, to take back what follows.
+@derive(Copy)
+priv struct BitMark { at: u64, held: u64, count: u64 }
+
+priv fn bit_mark(s: BitSink) -> BitMark { BitMark { at: s.at, held: s.held, count: s.count } }
+
+priv fn rewind(mut s: BitSink, mark: BitMark) {
+    s.at = mark.at
+    s.held = mark.held
+    s.count = mark.count
+}
+
+/// Makes room for `n` more bytes, which [[put_bits]] does not look for.
+priv fn reserve_bytes(mut s: BitSink, n: u64) {
+    let want = s.at + n + 16
+    if s.bytes.len() < want { s.bytes.resize_u8(want + want / 2, 0) }
+}
+
+/// The low `n` bits of `x`, at most 32 and no others set.
+@inline(always)
+priv fn put_bits(mut s: BitSink, n: u32, x: u32) {
+    s.held = s.held | x.to_u64() << s.count
+    s.count += n.to_u64()
+    if s.count >= 32 {
+        std.bytes.store_u32_le_slice(mut s.bytes, s.at, s.held.to_u32())
+        s.at += 4
+        s.held = s.held >> 32
+        s.count -= 32
+    }
+}
+
+priv fn put_bit(mut s: BitSink, x: bool) { put_bits(mut s, 1, if x { 1 } else { 0 }) }
+
+/// Zeroes up to the next byte, and what is held as bytes.
+priv fn close_byte(mut s: BitSink) {
+    while s.count > 0 {
+        s.bytes[s.at] = s.held.to_u8()
+        s.at += 1
+        s.held = s.held >> 8
+        s.count = if s.count > 8 { s.count - 8 } else { 0 }
+    }
+    s.held = 0
+}
+
+/// The longest code of a symbol.
+priv const LONGEST_CODE: u32 = 15
+/// The longest code of a code length.
+priv const LONGEST_LENGTH_CODE: u32 = 5
+
+/// A node of a Huffman tree: a leaf (`right` is its symbol, `left` is [[LEAF]]) or two nodes.
+@derive(Copy)
+priv struct HuffmanNode { count: u32, left: u32, right: u32 }
+priv const LEAF: u32 = 0xffff_ffff
+
+/// Fills `lengths` with the code length of each symbol of `counts`, none above `limit`.
+priv fn code_lengths(counts: [u32], limit: u32, mut lengths: [u8]) {
+    let floor: u32 = 1
+    let nodes: Vec<HuffmanNode> = Vec.with_capacity(counts.len() * 2 + 2)
+    loop {
+        nodes.clear()
+        for i in 0..counts.len() {
+            lengths[i] = 0
+            if counts[i] > 0 {
+                nodes.push(HuffmanNode { count: std.num.max(counts[i], floor), left: LEAF, right: i.to_u32() })
+            }
+        }
+        let n = nodes.len()
+        if n == 0 { return }
+        if n == 1 {
+            lengths[nodes[0].right.to_u64()] = 1
+            return
+        }
+        nodes.sort_unstable_by { a, b => if a.count == b.count { b.right.cmp(a.right) } else { a.count.cmp(b.count) } }
+        if joined(mut nodes, limit, mut lengths) { return }
+        floor *= 2
+    }
+}
+
+/// Joins the sorted leaves of `nodes` into a tree and reads each one's depth, or answers `false`
+/// where one lies deeper than `limit`.
+priv fn joined(mut nodes: Vec<HuffmanNode>, limit: u32, mut lengths: [u8]) -> bool {
+    let n = nodes.len()
+    let leaf: u64 = 0
+    let inner = n
+    for _ in 1..n {
+        let left = lighter(nodes, n, mut leaf, mut inner)
+        let right = lighter(nodes, n, mut leaf, mut inner)
+        nodes.push(HuffmanNode {
+            count: nodes[left].count + nodes[right].count
+            left: left.to_u32()
+            right: right.to_u32()
+        })
+    }
+    // From the root down, a node's depth takes the place of its count.
+    let top = nodes.len() - 1
+    nodes[top].count = 0
+    for back in 0..n - 1 {
+        let node = nodes[top - back]
+        nodes[node.left.to_u64()].count = node.count + 1
+        nodes[node.right.to_u64()].count = node.count + 1
+    }
+    for i in 0..n {
+        if nodes[i].count > limit { return false }
+        lengths[nodes[i].right.to_u64()] = nodes[i].count.to_u8()
+    }
+    true
+}
+
+/// Takes the lighter of the next leaf and the next inner node.
+@inline
+priv fn lighter(nodes: Vec<HuffmanNode>, leaves: u64, mut leaf: u64, mut inner: u64) -> u64 {
+    if leaf < leaves && (inner >= nodes.len() || nodes[leaf].count <= nodes[inner].count) {
+        leaf += 1
+        return leaf - 1
+    }
+    inner += 1
+    inner - 1
+}
+
+/// The canonical codes of `lengths`, each as `code << 4 | length` with the code's bits in the order
+/// they are written.
+priv fn codes_of(lengths: [u8], mut codes: [u32]) {
+    let many: [u32; 16] = [0; 16]
+    for i in 0..lengths.len() { many[lengths[i].to_u64()] += 1 }
+    many[0] = 0
+    let next: [u32; 16] = [0; 16]
+    let code: u32 = 0
+    for i in 1u64..16 {
+        code = (code + many[i - 1]) << 1
+        next[i] = code
+    }
+    for i in 0..lengths.len() {
+        let length = lengths[i].to_u32()
+        codes[i] = 0
+        if length > 0 {
+            codes[i] = next[length.to_u64()].reverse_bits() >> (32 - length) << 4 | length
+            next[length.to_u64()] += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn put_code(mut s: BitSink, code: u32) { put_bits(mut s, code & 15, code >> 4) }
+
+/// Writes a prefix code for the symbols counted in `counts` and leaves its codes in `codes`.
+priv fn put_prefix_code(mut s: BitSink, counts: [u32], mut codes: [u32]) {
+    let used: [u64; 4] = [0; 4]
+    let n: u64 = 0
+    for i in 0..counts.len() {
+        if counts[i] > 0 {
+            if n < 4 { used[n] = i }
+            n += 1
+        }
+    }
+    let symbol_bits = 32 - (counts.len() - 1).to_u32().leading_zeros()
+    if n <= 1 {
+        put_bits(mut s, 4, 1)
+        put_bits(mut s, symbol_bits, used[0].to_u32())
+        codes[used[0]] = 0
+        return
+    }
+    let lengths: [u8; 704] = [0; 704]
+    code_lengths(counts, LONGEST_CODE, mut lengths[0..counts.len()])
+    codes_of(lengths[0..counts.len()], mut codes)
+    if n > 4 {
+        put_code_lengths(mut s, lengths[0..counts.len()])
+        return
+    }
+    put_bits(mut s, 2, 1)
+    put_bits(mut s, 2, n.to_u32() - 1)
+    for i in 0..n {
+        for j in i + 1..n {
+            if lengths[used[j]] < lengths[used[i]] {
+                let held = used[i]
+                used[i] = used[j]
+                used[j] = held
+            }
+        }
+        put_bits(mut s, symbol_bits, used[i].to_u32())
+    }
+    if n == 4 { put_bit(mut s, lengths[used[0]] == 1) }
+}
+
+/// A code length as it is written: itself, or 16 to repeat the last one, or 17 to repeat zero, with
+/// the extra bits that say how often.
+@derive(Copy)
+priv struct LengthSymbol { symbol: u8, extra: u8 }
+
+priv const LENGTH_ORDER: [u64; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+/// The fixed code of the lengths 0 to 5 of a length's code.
+priv const LENGTH_CODE_BITS: [u32; 6] = [0, 7, 3, 2, 1, 15]
+priv const LENGTH_CODE_LENGTHS: [u32; 6] = [2, 4, 3, 2, 2, 4]
+
+/// Writes the code lengths of more than four symbols, themselves prefix coded.
+priv fn put_code_lengths(mut s: BitSink, lengths: [u8]) {
+    let symbols = length_symbols(lengths)
+    let counts: [u32; 18] = [0; 18]
+    for x in symbols { counts[x.symbol.to_u64()] += 1 }
+    let depths: [u8; 18] = [0; 18]
+    let codes: [u32; 18] = [0; 18]
+    code_lengths(counts, LONGEST_LENGTH_CODE, mut depths)
+    codes_of(depths, mut codes)
+    let different: u64 = 0
+    for i in 0u64..18 { if counts[i] > 0 { different += 1 } }
+    let end: u64 = 18
+    if different > 1 { while depths[LENGTH_ORDER[end - 1]] == 0 { end -= 1 } }
+    let start: u64 = 0
+    if depths[1] == 0 && depths[2] == 0 { start = if depths[3] == 0 { 3 } else { 2 } }
+    put_bits(mut s, 2, start.to_u32())
+    for i in start..end {
+        let depth = depths[LENGTH_ORDER[i]].to_u64()
+        put_bits(mut s, LENGTH_CODE_LENGTHS[depth], LENGTH_CODE_BITS[depth])
+    }
+    for x in symbols {
+        // A single length needs no bits to tell it from others.
+        if different > 1 { put_code(mut s, codes[x.symbol.to_u64()]) }
+        if x.symbol == 16 { put_bits(mut s, 2, x.extra.to_u32()) }
+        if x.symbol == 17 { put_bits(mut s, 3, x.extra.to_u32()) }
+    }
+}
+
+/// `lengths` without the zeroes at their end, runs shortened where that pays.
+priv fn length_symbols(lengths: [u8]) -> Vec<LengthSymbol> {
+    let end = lengths.len()
+    while end > 0 && lengths[end - 1] == 0 { end -= 1 }
+    let repeat_zero = false
+    let repeat_other = false
+    if lengths.len() > 50 {
+        let zeroes: u64 = 0
+        let zero_runs: u64 = 1
+        let others: u64 = 0
+        let other_runs: u64 = 1
+        let i: u64 = 0
+        while i < end {
+            let run = run_at(lengths, i, end)
+            if lengths[i] == 0 && run >= 3 {
+                zeroes += run
+                zero_runs += 1
+            }
+            if lengths[i] != 0 && run >= 4 {
+                others += run
+                other_runs += 1
+            }
+            i += run
+        }
+        repeat_zero = zeroes > zero_runs * 2
+        repeat_other = others > other_runs * 2
+    }
+    let out: Vec<LengthSymbol> = Vec.with_capacity(end)
+    let last: u8 = 8
+    let i: u64 = 0
+    while i < end {
+        let length = lengths[i]
+        let repeats = if length == 0 { repeat_zero } else { repeat_other }
+        let run = if repeats { run_at(lengths, i, end) } else { 1 }
+        i += run
+        if length == 0 {
+            push_run(mut out, run, 11, LengthSymbol { symbol: 0, extra: 0 }, 17, 3)
+            continue
+        }
+        if length != last {
+            out.push(LengthSymbol { symbol: length, extra: 0 })
+            run -= 1
+            last = length
+        }
+        push_run(mut out, run, 7, LengthSymbol { symbol: length, extra: 0 }, 16, 2)
+    }
+    out
+}
+
+/// How many of `lengths` from `at` on are the same.
+priv fn run_at(lengths: [u8], at: u64, end: u64) -> u64 {
+    let next = at + 1
+    while next < end && lengths[next] == lengths[at] { next += 1 }
+    next - at
+}
+
+/// Says `one` `n` times, by the symbol `again` whose `bits` extra bits are a digit of the count.
+/// A run of `odd` is shorter by saying one of it outright.
+priv fn push_run(mut out: Vec<LengthSymbol>, n: u64, odd: u64, one: LengthSymbol, again: u8, bits: u64) {
+    let left = n
+    if left == odd {
+        out.push(one)
+        left -= 1
+    }
+    if left < 3 {
+        for _ in 0..left { out.push(one) }
+        return
+    }
+    let digits: [u8; 16] = [0; 16]
+    let many: u64 = 0
+    left -= 3
+    loop {
+        digits[many] = (left & ((1 << bits) - 1)).to_u8()
+        many += 1
+        left = left >> bits
+        if left == 0 { break }
+        left -= 1
+    }
+    for i in 0..many { out.push(LengthSymbol { symbol: again, extra: digits[many - 1 - i] }) }
+}

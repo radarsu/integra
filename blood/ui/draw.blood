@@ -1,0 +1,265 @@
+/// Drawing one node's quads: its fill, border and ring, its text glyph by glyph, and its pictures.
+namespace ig.ui
+
+/// How soft a climbing bar's light is at its edges, in the bar's heights, and how strong the wash under it is, of
+/// the light's own strength.
+priv const GLINT_FEATHER: f32 = 0.4
+priv const GLINT_WASH: f32 = 0.4
+
+/// Less than this share of a bar or a ring is none of it.
+priv const FILLED: f32 = 1e-3
+
+/// A glyph of a text on the screen, and its corners in the atlas.
+@derive(Copy)
+priv struct Cut { rect: Rect, uv: ig.math.Vec4 }
+
+/// A quad of one colour: a rounded rectangle with no border.
+priv fn plain(r: Rect, color: ig.math.Vec4, radius: f32) -> Quad { rect_quad(r, color, color, radius, .{}, 1.0, .{}) }
+
+/// Draws node `at` as `pose` has it.
+priv fn draw(mut k: Kept, s: Scene, at: u64, pose: Pose) {
+    let node = s.doc.nodes[at]
+    let spec = node.spec
+    let rect = pose.rect.grown(pose.grow)
+    match spec.kind {
+        .Box | .Bar => draw_box(mut k, s, spec, rect, pose),
+        .Ring => draw_ring(mut k, s, spec, rect, pose),
+        .Text => draw_text(mut k, s, at, pose),
+        .Image => if drawn_picture(mut k, node.key, spec.image) is .Some(slot) {
+            let radius = spec.radius.on(rect.w, rect.h, s.scale)
+            picture(mut k, s, spec, rect, slot, IMAGE, spec.tint.at(pose.opacity), radius)
+        },
+        .Icon => if icon_of(mut k, s, node) is .Some(icon) { draw_icon(mut k, s, spec, icon, rect, pose) },
+    }
+    if pose.flash > 0.0 && spec.kind != .Ring && spec.kind != .Text {
+        k.paint.quads.push(
+            plain(rect, spec.flash_color.at(pose.opacity * pose.flash), spec.radius.on(rect.w, rect.h, s.scale)),
+        )
+    }
+}
+
+priv fn radians(degrees: f32) -> f32 { degrees * (std.f32.PI / 180.0) }
+
+/// Adds the quad of the picture in `slot`, turned as `spec` says.
+priv fn picture(
+    mut k: Kept, s: Scene, spec: NodeSpec, r: Rect, slot: Slot, mode: f32, color: ig.math.Vec4, radius: f32,
+) {
+    let turn = if spec.rotate is .Some(n) { radians(number_in(n, s, mut k.report.warnings)) } else { 0.0 }
+    k.paint.quads.push(Quad {
+        rect: r, color, color_bottom: color, uv: k.atlas.uv(slot),
+        // A picture clipped to a radius has its edge faded over a pixel.
+        shape: if spec.kind == .Image { vec4(radius, 0.0, 0.0, 1.0) } else { .{} },
+        mode: vec4(mode, 0.0, 1.0, turn),
+    })
+}
+
+priv fn draw_icon(mut k: Kept, s: Scene, spec: NodeSpec, icon: u64, rect: Rect, pose: Pose) {
+    if spec.slice is .Some(bands) { return sliced(mut k, s, icon, rect, bands.of, spec.tint.at(pose.opacity)) }
+    // Rasterised at the size it is laid out at, and only that: an entrance that grows it in grows the quad, not the
+    // picture, which is not drawn again at every size it passes through.
+    let laid = pose.rect
+    let (w, h) = (laid.w.round(), laid.h.round())
+    let slot = drawn_icon(mut k, icon, w.to_u32(), h.to_u32(), spec.ink is .Some(_)) ?? return
+    // Its picture, or with `ink` its ink alone in that colour (read as a glyph's coverage is).
+    let (mode, color) = if spec.ink is .Some(ink) { (GLYPH, ink) } else { (IMAGE, spec.tint) }
+    let on = Rect { x: laid.x.round(), y: laid.y.round(), w, h }
+    picture(mut k, s, spec, on.grown(pose.grow), slot, mode, color.at(pose.opacity), 0.0)
+}
+
+/// A box's shadow, fill and border, and a bar's parts over them.
+priv fn draw_box(mut k: Kept, s: Scene, spec: NodeSpec, r: Rect, pose: Pose) {
+    let radius = spec.radius.on(r.w, r.h, s.scale)
+    if spec.shadow is .Some(sh) {
+        let spread = sh.spread * s.scale
+        let under = r.outset(spread)
+        under.x = r.x + sh.offset[0] * s.scale - spread
+        under.y = r.y + sh.offset[1] * s.scale - spread
+        let color = sh.color.at(pose.opacity)
+        k.paint.quads.push(rect_quad(under, color, color, radius + spread, .{}, (sh.blur * s.scale).max(1.0), .{}))
+    }
+    let sweep = Sweep {}
+    if spec.sweep is .Some(n) {
+        let share = number_in(n, s, mut k.report.warnings).clamp(0.0, 1.0)
+        sweep = .{ start: radians(spec.sweep_start), turn: if spec.sweep_ccw { -share } else { share } }
+    }
+    let border = Border {}
+    if spec.border is .Some(b) { border = .{ width: b.width * s.scale, color: b.color.at(pose.opacity) } }
+    if (spec.fill is .Some(_) || spec.border is .Some(_)) && sweep.turn != 0.0 {
+        let fill = spec.fill ?? .{ top: CLEAR, bottom: CLEAR }
+        k.paint.quads.push(
+            rect_quad(r, fill.top.at(pose.opacity), fill.bottom.at(pose.opacity), radius, border, 1.0, sweep),
+        )
+    }
+    if spec.kind == .Bar {
+        draw_bar(mut k.paint.quads, spec, r.outset(-border.width), (radius - border.width).max(0.0), s.scale, pose)
+    }
+}
+
+/// Of the bar `r`, the stretch from share `from` to share `to` of it, under the fill's round end by `under`.
+priv fn stretch(r: Rect, from: f32, to: f32, under: f32, reverse: bool) -> Rect {
+    let x = if reverse { r.x + r.w * (1.0 - to) } else { r.x + r.w * from - under }
+    rect(x, r.y, r.w * (to - from) + under, r.h)
+}
+
+priv fn draw_bar(mut quads: Vec<Quad>, spec: NodeSpec, inner: Rect, radius: f32, scale: f32, pose: Pose) {
+    let value = pose.value
+    if spec.trail is .Some(t) && pose.trail > value + FILLED {
+        quads.push(plain(stretch(inner, value, pose.trail, radius, spec.reverse), t.color.at(pose.opacity), radius))
+    }
+    // What a jump up promises, ahead of the fill until it gets there.
+    if spec.rise is .Some(rise) && pose.climbs_to > value + FILLED {
+        quads.push(
+            plain(stretch(inner, value, pose.climbs_to, radius, spec.reverse), rise.color.at(pose.opacity), radius),
+        )
+    }
+    if value > FILLED {
+        let r = rect(
+            if spec.reverse { inner.x + inner.w * (1.0 - value) } else { inner.x }, inner.y, inner.w * value, inner.h,
+        )
+        let (top, bottom) = (spec.color.top.at(pose.opacity), spec.color.bottom.at(pose.opacity))
+        quads.push(rect_quad(r, top, bottom, radius, .{}, 1.0, .{}))
+    }
+    // The light on the leading end while it climbs: feathered inside the fill's height, reaching its end and glowing a
+    // little past it.
+    if spec.rise is .Some(rise) && pose.glint > 0.003 && value > FILLED {
+        let glint = rise.glint
+        let feather = inner.h * GLINT_FEATHER
+        // A faint wash twice as long under the light itself: it fades in along the stroke rather than standing on it.
+        for (reach, share) in [(2.0f32, GLINT_WASH), (1.0, 1.0)] {
+            let length = (inner.h * glint.length * reach).min(inner.w * value)
+            let x = if spec.reverse { inner.x + inner.w * (1.0 - value) } else { inner.x + inner.w * value - length }
+            let r = rect(x, inner.y + feather * 0.5, length, inner.h - feather)
+            let strength = pose.opacity * glint.opacity * share * pose.glint
+            quads.push(
+                rect_quad(r, glint.color.at(strength), glint.color.at(strength * 0.3), r.h * 0.5, .{}, feather, .{}),
+            )
+        }
+    }
+    let width = scale.max(1.0).round()
+    let color = spec.tick_color.at(pose.opacity)
+    for i in 1..std.num.max(spec.ticks, 1) {
+        let x = (inner.x + inner.w * i.to_f32() / spec.ticks.to_f32() - width / 2.0).round()
+        quads.push(rect_quad(rect(x, inner.y, width, inner.h), color, color, 0.0, .{}, 0.5, .{}))
+    }
+}
+
+priv fn draw_ring(mut k: Kept, s: Scene, spec: NodeSpec, r: Rect, pose: Pose) {
+    let size = r.w.min(r.h)
+    let square = rect(r.x + (r.w - size) / 2.0, r.y + (r.h - size) / 2.0, size, size)
+    let thickness = spec.thickness * s.scale
+    let sweep = Sweep { start: radians(spec.start), turn: spec.span / 360.0 }
+    if spec.shadow is .Some(sh) {
+        let spread = sh.spread * s.scale
+        let under = square.outset(spread)
+        under.x = square.x - spread + sh.offset[0] * s.scale
+        under.y = square.y - spread + sh.offset[1] * s.scale
+        let wide = if thickness > 0.0 { thickness + 2.0 * spread } else { 0.0 }
+        k.paint.quads.push(ring_quad(under, sh.color.at(pose.opacity), wide, (sh.blur * s.scale).max(1.0), sweep))
+    }
+    if spec.track is .Some(track) {
+        k.paint.quads.push(ring_quad(square, track.at(pose.opacity), thickness, 1.0, sweep))
+    }
+    if pose.value > FILLED {
+        let filled = Sweep { turn: sweep.turn * pose.value, ..sweep }
+        k.paint.quads.push(ring_quad(square, spec.color.top.at(pose.opacity), thickness, 1.0, filled))
+    }
+    if pose.flash > 0.0 {
+        k.paint.quads.push(ring_quad(square, spec.flash_color.at(pose.opacity * pose.flash), thickness, 1.0, sweep))
+    }
+}
+
+/// Draws the text of node `at`, its glyphs (their outline and their shadow with them) magnified about the middle of its
+/// rectangle by an entrance: the glyphs as rasterised at the size it is laid out at, their quads grown, as an
+/// icon's is.
+priv fn draw_text(mut k: Kept, s: Scene, at: u64, pose: Pose) {
+    let node = s.doc.nodes[at]
+    let spec = node.spec
+    let r = pose.rect
+    let glyphs = std.mem.take(mut k.glyph_quads)
+    let strokes = std.mem.take(mut k.stroke_quads)
+    glyphs.clear()
+    strokes.clear()
+    cut_glyphs(mut k, s, at, r, mut glyphs, mut strokes)
+    let middle = r.middle()
+    if spec.shadow is .Some(sh) {
+        let color = sh.color.at(pose.opacity)
+        let away: [f32; 2] = if sh.offset[0] == 0.0 && sh.offset[1] == 0.0 { [0.0, 1.0] } else { sh.offset }
+        let by = ig.math.vec2((away[0] * s.scale).round(), (away[1] * s.scale).round().max(1.0))
+        draw_glyphs(mut k.paint.quads, glyphs, by, middle, pose.grow, color, color)
+    }
+    if spec.outline is .Some(outline) {
+        // The glyphs grown by its width, once, in its colour.
+        let color = outline.color.at(pose.opacity)
+        draw_glyphs(mut k.paint.quads, strokes, .{}, middle, pose.grow, color, color)
+    }
+    draw_glyphs(
+        mut k.paint.quads, glyphs, .{}, middle, pose.grow, spec.color.top.at(pose.opacity),
+        spec.color.bottom.at(pose.opacity),
+    )
+    k.glyph_quads = glyphs
+    k.stroke_quads = strokes
+}
+
+/// Finds in the atlas the glyphs of the text node `at` laid out at `r`, and their outlines.
+priv fn cut_glyphs(mut k: Kept, s: Scene, at: u64, r: Rect, mut glyphs: Vec<Cut>, mut strokes: Vec<Cut>) {
+    let node = s.doc.nodes[at]
+    let spec = node.spec
+    // Not held while it is walked: the glyphs it finds may take room in the atlas.
+    let laid = std.mem.take(mut k.laid) ?? return
+    let shapes = std.mem.take(mut k.shapes)
+    let padding = laid.tree.placed(at).padding
+    let box = laid.texts[node.text_ordinal]
+    let setting = shapes.settings[box.setting]
+    let (font, px) = (setting.font, setting.style.px)
+    if box.shaped is .Some(shaped) {
+        let text = shapes.held[shaped].text
+        let width = r.w - padding[0][0] - padding[0][1]
+        if text.width > width + 1.0 {
+            let (wide, box_wide) = (text.width.round().to_i64(), width.round().to_i64())
+            k.report.warnings.push("${node.key}: text ${quoted(box.text)} is $wide px wide but its box is $box_wide px")
+        }
+        let left = r.x + padding[0][0]
+        // The outline's width on screen, in pixels (none: no outline).
+        let stroke = if spec.outline is .Some(o) { (o.width * s.scale).max(1.0) } else { 0.0 }
+        for i in 0..text.lines.len() {
+            let line = text.lines[i]
+            let x = match spec.align {
+                .Left => left,
+                .Center => left + (width - line.width) / 2.0,
+                .Right => left + width - line.width,
+            }
+            let baseline = (r.y + padding[1][0] + text.ascent + i.to_f32() * text.line_height).round()
+            for g in text.glyphs[line.from..line.to] {
+                let pen = ig.math.vec2((x + g.at.x).round(), baseline + g.at.y)
+                if glyph_in(mut k, s.fonts, font, g.id, px, 0.0) is .Some(inked) {
+                    glyphs.push(cut(inked, pen, k.atlas))
+                }
+                if stroke > 0.0 && glyph_in(mut k, s.fonts, font, g.id, px, stroke) is .Some(inked) {
+                    strokes.push(cut(inked, pen, k.atlas))
+                }
+            }
+        }
+    }
+    k.laid = .Some(laid)
+    k.shapes = shapes
+}
+@inline
+priv fn cut(inked: Inked, pen: ig.math.Vec2, atlas: Atlas) -> Cut {
+    .{
+        rect: rect(pen.x + inked.offset.x, pen.y + inked.offset.y, inked.slot.w.to_f32(), inked.slot.h.to_f32()),
+        uv: atlas.uv(inked.slot),
+    }
+}
+
+priv fn draw_glyphs(
+    mut quads: Vec<Quad>, cuts: [Cut], by: ig.math.Vec2, about: ig.math.Vec2, grow: f32, top: ig.math.Vec4,
+    bottom: ig.math.Vec4,
+) {
+    for c in cuts {
+        let r = Rect { x: c.rect.x + by.x, y: c.rect.y + by.y, ..c.rect }
+        quads.push(Quad {
+            rect: r.grown_about(about, grow), color: top, color_bottom: bottom, uv: c.uv,
+            mode: vec4(GLYPH, 0.0, 1.0, 0.0),
+        })
+    }
+}

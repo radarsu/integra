@@ -1,0 +1,306 @@
+/// A living ragdoll: a body that is struck and stays on its feet, a ragdoll for as long as the blow has it.
+///
+/// It **follows** the pose its animation goes on making ([[Ragdoll.aim]], every frame) with its muscles: each
+/// body is turned towards where the pose has it and carried to its place in the whole, as hard as that body's
+/// **tone** (1: as good as posed; 0: limp), and the whole back over where it stood, as hard as its anchors'
+/// (its hips', its feet's). A blow takes tone from where it lands and, less, from all of it
+/// ([[Ragdoll.loosen]]), and [[Ragdoll.push]] throws it; the tone comes back ([[Ragdoll.brace]]), the anchors
+/// first, and with it the body: it finds its feet, then its stance, then its arms. A foot may be told to stand
+/// off its pose's place ([[Ragdoll.stand]]: a step to catch itself, [[Feet]]). What it holds up of its own
+/// weight is what its anchors' tone says, so its knees give as it is hit. A joint its animation bends past its
+/// limits is let as far (the limits are for what the blow does), and [[Ragdoll.blend_into]] draws each body
+/// between its pose and the simulation by its tone, so it is taken up and let go of without a step; the bones
+/// between two bodies (a spine, a neck) share the turn between them.
+namespace ig.model.anim
+
+/// A body whole again is drawn as the simulation has it while it is still further than these off its pose
+/// (metres, radians: none of it, all of it)...
+priv const FAR_OFF: [f32; 2] = [0.008, 0.05]
+priv const FAR_TURNED: [f32; 2] = [0.04, 0.2]
+/// ...for no longer than this (seconds: from when that begins to go, to when it has).
+priv const LATE: [f32; 2] = [0.35, 0.8]
+
+/// How a body follows its animation.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FollowSpec {
+    /// How fast full muscles bring a body to its turn and its place in the whole, and the whole back to where it
+    /// stood: swings a second.
+    pub turn: f32 = 5.0
+    pub place: f32 = 2.6
+    /// How that is damped (1: without passing it).
+    pub damping: f32 = 0.9
+    /// The tone at which the pose is all there is to draw, and at which the simulation is.
+    pub shown: ig.math.Vec2 = ig.math.Vec2 { x: 0.98, y: 0.7 }
+    /// How far the whole may go from where it stands across the ground, and from where it flies while it is
+    /// aloft (metres): further, it is carried back at once.
+    pub leash: f32 = 0.8
+    pub aloft: f32 = 0.2
+}
+
+/// Begun ([[Ragdoll.begin]]), it stays alive: it follows its animation as `spec` says, whole, held in its
+/// place by `anchors` (bones that are bodies, each with how much: 1 as hard as `spec.place`).
+pub fn Ragdoll.follow(mut r: Ragdoll, spec: FollowSpec, anchors: [(u64, f32)]) {
+    r.follow = .Some(spec)
+    r.into = 0.0
+    r.whole = 0.0
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        b.tone = 1.0
+        b.shown = 0.0
+        b.anchor = match std.slice.find_index(anchors, { a => a.0 == b.bone }) { .Some(k) => anchors[k].1, .None => 0.0 }
+        b.aim = Aim { at: b.at, turn: b.turn }
+        b.off = ig.math.Vec3.ZERO
+        r.bodies[i] = b
+    }
+}
+
+/// The body bone `bone` is, if it is one.
+priv fn Ragdoll.body_at(r: Ragdoll, bone: u64) -> Option<u64> { if bone < r.body_of.len() { r.body_of[bone] } else { .None } }
+
+/// Bone `bone` (an anchor's) stands `off` its pose's place (world) from now on.
+pub fn Ragdoll.stand(mut r: Ragdoll, bone: u64, off: ig.math.Vec3) {
+    if r.body_at(bone) is .Some(b) { r.bodies[b].off = off }
+}
+
+/// Whether its pose flies (thrown into the air, falling): the whole goes with it, however limp it hangs there,
+/// instead of being left behind on the ground it was struck from.
+pub fn Ragdoll.fly(mut r: Ragdoll, is_flying: bool) { r.is_flying = is_flying }
+
+/// Where a body's pose has it `into` seconds into the frame.
+@inline priv fn Aim.at_in(a: Aim, into: f32) -> ig.math.Vec3 { a.at.add(a.velocity.scale(into)) }
+@inline priv fn Aim.turn_in(a: Aim, into: f32) -> ig.model.Quat { nudged(a.turn, a.spin.scale(into)) }
+
+/// How far a body is from its pose's place, `into` seconds into the frame.
+@inline priv fn Lump.astray(b: Lump, into: f32) -> ig.math.Vec3 { b.at.sub(b.aim.at).sub(b.aim.velocity.scale(into)) }
+
+/// How far bone `bone` (a body's) is from where its pose has it, and how fast it goes from there (world).
+pub fn Ragdoll.astray(r: Ragdoll, bone: u64) -> (ig.math.Vec3, ig.math.Vec3) {
+    let .Some(i) = r.body_at(bone) else { return (ig.math.Vec3.ZERO, ig.math.Vec3.ZERO) }
+    let b = r.bodies[i]
+    (b.astray(r.into), b.velocity.sub(b.aim.velocity))
+}
+
+/// The pose it follows, as this frame of `dt` seconds ends: `joints` (model space) stood at `placement`
+/// (model → world). Before [[Ragdoll.step]].
+pub fn Ragdoll.aim(mut r: Ragdoll, joints: [ig.model.Rigid], placement: ig.model.Rigid, dt: f32) {
+    stand_bones(joints, placement, mut r.world)
+    r.keep_locals()
+    for i in 0..r.parents.len() { if r.parents[i] is .None { r.rooted = r.world[i].translation } }
+    let rate = if dt > 1e-4 { 1.0 / dt } else { 0.0 }
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        let turn = r.world[b.bone].rotation.normalize()
+        let at = r.world[b.bone].translation.add(turn.rotate(b.com))
+        // From where the last frame's pose had it.
+        let from = b.aim.at_in(r.into)
+        let turned = b.aim.turn_in(r.into)
+        let velocity = at.sub(from).scale(rate)
+        if velocity.length() > r.solver.max_speed {
+            // A teleport, or an animation's cut: nothing to carry it on.
+            b.aim = Aim { at, turn }
+            b.at = b.at.add(at.sub(from))
+            b.was_at = b.was_at.add(at.sub(from))
+        } else {
+            let spin = shortest(turn.mul(turned.conjugate())).to_scaled_axis().scale(rate)
+            b.aim = Aim { at: from, turn: turned, velocity, spin: if spin.length() > r.solver.max_spin { ig.math.Vec3.ZERO } else { spin } }
+        }
+        r.bodies[i] = b
+    }
+    r.into = 0.0
+    for i in 0..r.joints.len() {
+        let j = r.joints[i]
+        let on = r.world[r.bodies[j.parent].bone]
+        let turn = on.rotation.normalize()
+        r.hang(mut j, turn, on.translation.add(turn.rotate(r.bodies[j.parent].com)))
+        j.allow_posed()
+        j.reckon()
+        r.joints[i] = j
+    }
+}
+
+/// Let as far past its limits as its pose goes.
+priv fn RagJoint.allow_posed(mut j: RagJoint) {
+    let t = j.posed
+    match j.limit {
+        .Ball { cone, centre, twist } => {
+            let a = twist_of(t, j.along)
+            j.past_cone = (opening(centre, t.rotate(j.along)) - cone + 0.03).max(0.0)
+            j.past = [(a - 0.03 - twist[0]).min(0.0), (a + 0.03 - twist[1]).max(0.0)]
+        },
+        .Hinge { axis, perp, range } => {
+            let phi = angle_about(perp, squared_to(t.rotate(perp), axis, perp), axis)
+            let back = t.conjugate()
+            j.own = .Some(HingeAxes { axis: back.rotate(axis), perp: back.rotate(turn_about(axis, phi).rotate(perp)) })
+            j.past_cone = 0.0
+            j.past = [(phi - 0.02 - range[0]).min(0.0), (phi + 0.02 - range[1]).max(0.0)]
+        },
+    }
+}
+
+/// A blow at `at` (world) takes `loss` of its tone (1: all of it) where it lands, and `floor` of that from all
+/// of it, falling off over `spread` metres.
+pub fn Ragdoll.loosen(mut r: Ragdoll, at: ig.math.Vec3, loss: f32, floor: f32, spread: f32) {
+    let wide = spread.max(0.05)
+    let nearest = std.f32.MAX
+    for b in r.bodies { nearest = nearest.min(b.gap(at)) }
+    for i in 0..r.bodies.len() {
+        let d = r.bodies[i].gap(at) - nearest
+        let near = floor + (1.0 - floor) * ig.math.exp(-d * d / (2.0 * wide * wide))
+        r.bodies[i].tone = r.bodies[i].tone.min(1.0 - (loss * near).clamp(0.0, 1.0))
+    }
+}
+
+/// Its tone coming back, `dt` seconds on: whole in `seconds` from none, its anchors `sooner` times as fast, no
+/// body's (by its bone) past `most` (a body in the air, or lying down, holds itself no harder; less than it
+/// has, it lets go of the rest as fast).
+pub fn Ragdoll.brace(mut r: Ragdoll, dt: f32, seconds: f32, sooner: f32, most: u64 -> f32) {
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        let rate = dt / seconds.max(1e-3) * (if b.anchor > 0.0 { sooner } else { 1.0 })
+        let most = most(b.bone).clamp(0.0, 1.0)
+        r.bodies[i].tone = if b.tone > most { (b.tone - dt / 0.06).max(most) } else { (b.tone + rate).min(most) }
+    }
+}
+
+/// The least tone of any of its bodies.
+pub fn Ragdoll.tone(r: Ragdoll) -> f32 {
+    let least: f32 = 1.0
+    for b in r.bodies { least = least.min(b.tone) }
+    least
+}
+
+/// How far any of its bodies is drawn from its pose (0..1).
+pub fn Ragdoll.shown(r: Ragdoll) -> f32 {
+    let most: f32 = 0.0
+    for b in r.bodies { most = most.max(b.shown) }
+    most
+}
+
+/// How `v`, `off` its place, changes over `h` seconds by muscles of `w` radians a second: implicit, as hard as
+/// it likes, never past it.
+@inline(always)
+priv fn muscle(off: ig.math.Vec3, v: ig.math.Vec3, w: f32, damping: f32, h: f32) -> ig.math.Vec3 {
+    let damp = 2.0 * damping * w
+    off.sub(v.scale(h)).scale(w * w).sub(v.scale(damp)).scale(h / (1.0 + damp * h + w * w * h * h))
+}
+
+/// Its muscles carrying it after its pose for a substep of `h` seconds. The whole of it is carried back over
+/// its place together (as hard as its first anchor's tone), and each body to its place in the whole and its own
+/// turn, as hard as its own: every body bears its own weight on the way, so a heavy trunk comes back as surely
+/// as a hand does.
+fn Ragdoll.muscles(mut r: Ragdoll, h: f32, spec: FollowSpec) {
+    let into = r.into
+    let astray = ig.math.Vec3.ZERO
+    let drifting = ig.math.Vec3.ZERO
+    for b in r.bodies {
+        astray = astray.add(b.astray(into).scale(b.mass))
+        drifting = drifting.add(b.velocity.sub(b.aim.velocity).scale(b.mass))
+    }
+    astray = astray.scale(1.0 / r.mass)
+    drifting = drifting.scale(1.0 / r.mass)
+    // At the end of its leash it goes no further, and is carried back within it.
+    let off = if r.is_flying { astray } else { astray.horizontal() }
+    let leash = if r.is_flying { spec.aloft } else { spec.leash }
+    let far = off.length()
+    if far > leash {
+        let out = off.scale(1.0 / far)
+        let carried = out.scale((far - leash) * ig.math.approach(h, 0.04))
+        let stopped = out.scale(drifting.dot(out).max(0.0))
+        for i in 0..r.bodies.len() {
+            r.bodies[i].at = r.bodies[i].at.sub(carried)
+            r.bodies[i].velocity = r.bodies[i].velocity.sub(stopped)
+        }
+        astray = astray.sub(carried)
+        drifting = drifting.sub(stopped)
+    }
+    let held = match r.bodies.find_index({ b => b.anchor > 0.0 }) { .Some(i) => r.bodies[i].tone * r.bodies[i].anchor, .None => 0.0 }
+    let back = muscle(astray.neg(), drifting, std.f32.TAU * spec.place * held, spec.damping, h)
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        b.velocity = b.velocity.add(back)
+        if b.tone > 0.0 {
+            let w = std.f32.TAU * spec.turn * b.tone
+            let turned = shortest(b.aim.turn_in(into).mul(b.turn.conjugate())).to_scaled_axis()
+            b.spin = b.spin.add(muscle(turned, b.spin.sub(b.aim.spin), w, spec.damping, h))
+            // Its place in the whole; a foot's, where it stands, whatever the rest does.
+            let is_standing = b.anchor > 0.0 && b.anchor < 1.0
+            let place = b.aim.at_in(into).add(if is_standing { b.off } else { astray }).sub(b.at)
+            let going = b.velocity.sub(b.aim.velocity).sub(if is_standing { ig.math.Vec3.ZERO } else { drifting })
+            b.velocity = b.velocity.add(muscle(place, going, w * (if is_standing { b.anchor } else { 1.0 }), spec.damping, h))
+        }
+        r.bodies[i] = b
+    }
+}
+
+/// How much of its own weight it holds up: its anchors' tone.
+fn Ragdoll.held_up(r: Ragdoll) -> f32 {
+    let sum: f32 = 0.0
+    let anchored: f32 = 0.0
+    for b in r.bodies {
+        if b.anchor > 0.0 {
+            sum += b.tone * b.anchor
+            anchored += b.anchor
+        }
+    }
+    if anchored > 0.0 { sum / anchored } else { 0.0 }
+}
+
+/// Following, its pose as drawn, placed in `frame` (model → world), `dt` seconds on from the last: each body
+/// between its animation and the simulation, by its tone.
+pub fn Ragdoll.blend_into(mut r: Ragdoll, frame: ig.model.Rigid, dt: f32, mut pose: ig.model.Pose) {
+    let .Some(spec) = r.follow else { return r.pose_into(frame, mut pose) }
+    r.show(spec, dt)
+    r.place_bones()
+    r.share_turns()
+    fit_pose(mut pose, r.rest.len())
+    let inverse = frame.inverse()
+    // A bone that is no body is drawn as far from its pose as the body it carries, or hangs from.
+    let shown: f32 = 0.0
+    for i in 0..r.rest.len() {
+        if r.drawn_by(i) is .Some(b) { shown = r.bodies[b].shown }
+        pose.rotations[i] = match r.parents[i] {
+            .Some(p) => r.locals[i].slerp(r.world[p].rotation.conjugate().mul(r.world[i].rotation).normalize(), shown),
+            .None => {
+                pose.root_offset = inverse.apply(r.rooted.lerp(r.world[i].translation, shown)).sub(r.rest[i])
+                inverse.rotation.mul(r.locals[i].slerp(r.world[i].rotation, shown)).normalize()
+            },
+        }
+    }
+}
+
+/// The body bone `i` is, or the one its joint carries it between.
+@inline priv fn Ragdoll.drawn_by(r: Ragdoll, i: u64) -> Option<u64> { if r.body_of[i] is .Some(b) { .Some(b) } else { r.carrier[i] } }
+
+/// How much of the simulation each body shows, `dt` seconds on: as loose as its tone says; and whole, until it
+/// is back where its pose has it.
+priv fn Ragdoll.show(mut r: Ragdoll, spec: FollowSpec, dt: f32) {
+    r.whole = if r.tone() >= 0.999 { r.whole + dt } else { 0.0 }
+    let late = 1.0 - ig.math.smoothstep(LATE[0], LATE[1], r.whole)
+    let (full, none) = (spec.shown.x, spec.shown.y)
+    for i in 0..r.bodies.len() {
+        let b = r.bodies[i]
+        let place = if b.anchor > 0.0 { b.aim.at_in(r.into).sub(b.at).length() } else { 0.0 }
+        let turned = b.aim.turn_in(r.into).mul(b.turn.conjugate()).angle()
+        let far = ig.math.smoothstep(FAR_OFF[0], FAR_OFF[1], place).max(ig.math.smoothstep(FAR_TURNED[0], FAR_TURNED[1], turned)) * late
+        let want = ig.math.smoothstep(full, none.min(full - 1e-3), b.tone).max(far.min(b.shown))
+        // Taken up within a couple of frames; let go as its tone says.
+        r.bodies[i].shown = if want > b.shown { (b.shown + dt / 0.03).min(want) } else { want }
+    }
+}
+
+/// The bones between two bodies share the turn between them.
+priv fn Ragdoll.share_turns(mut r: Ragdoll) {
+    for i in 0..r.joints.len() {
+        let count = r.chains[i].len()
+        if count == 0 { continue }
+        let j = r.joints[i]
+        let straight = r.bodies[j.parent].turn.mul(j.between).mul(j.posed).normalize()
+        let off = shortest(r.bodies[j.child].turn.mul(straight.conjugate()).normalize())
+        let share = 1.0 / (count + 1).to_f32()
+        for k in 0..count {
+            let bone = r.chains[i][k]
+            r.world[bone].rotation = off.scale(share * (k + 1).to_f32()).mul(r.world[bone].rotation).normalize()
+        }
+    }
+}

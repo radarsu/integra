@@ -1,0 +1,248 @@
+/// What survives the control plane: a database opened again says all that was answered, one that does not fit starts
+/// the game over, and one that is damaged or someone else's is never read as ours.
+namespace ig.control
+
+/// A directory of its own, for the time of a test.
+priv fn a_folder() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("control")?
+}
+
+priv bundle OnDisk = { std.sys.SystemFs, std.sys.Random.Live, std.sys.SystemEnv }
+
+/// Why the database of `config` does not open.
+priv fn unopened(config: ControlConfig) -> OpenError needs { ControlHost } {
+    let opened = try Control.open(config, village(), Moment { at: 0, unix: 1_700_000_000 })
+    match move opened {
+        .Ok(control) => {
+            control.close()
+            .Failed("it opens")
+        },
+        .Err(why) => why,
+    }
+}
+
+/// Runs `sql` on the database at `path`, the control plane closed.
+priv fn tamper(path: str, sql: str) needs { ControlHost } fails { bsqlite.Error } {
+    let db = connect(.Some(path.clone()))?
+    defer db.close()
+    let _ = db.exec(sql)?
+}
+
+test "accounts, tokens, founded places and epochs survive a restart" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let config = village_config(.Some(folder.join("deep/er/control.db")?))
+        let (token, rowan, leaf, epoch, claim) = {
+            let r = realm(config)?
+            defer r.close()
+            let token = r.enter("rowan")?.token
+            let rowan = made(r.make("rowan", "Rowan")?)
+            let node = r.join(node_info("eu", 1))?
+            let founded = r.found(node, "Leaf", founder("rowan", rowan, "Rowan"))?
+            let .Ok((leaf, epoch)) = founded else { assert false; return }
+            (token, rowan, leaf, epoch, r.claim(node, "rowan", rowan)?.claim)
+        }
+
+        config.adopt = 60 * SECOND
+        let r = realm(config)?
+        defer r.close()
+        assert r.control.count() == 1
+        let signed_in = signed(r.sign(.Token(token.clone()))?)
+        assert signed_in.id == 1 && [c.id for c in signed_in.characters] == [rowan]
+        assert r.json(.Listing)? == listing(1, 3, [(SQUARE, "null", 0), ("Leaf", "null", 0)])
+        // Still in play, on a node unknown since the restart: a newer claim ends it everywhere.
+        assert why_not(r.ask(.None, .DeleteCharacter { account: "rowan", character: rowan })?).contains("in play")
+
+        // The node that held Leaf registers again with its lease: kept, not given anew, nor given to another first.
+        let other = r.join(node_info("eu", 2))?
+        assert r.given(other) == []
+        let node = r.join(node_info("eu", 1), [(leaf.clone(), epoch)])?
+        assert ![one.0.clone() for one in r.given(node)].contains(leaf) && r.lease(leaf)? == (node, epoch)
+        let _ = r.pushed(other)
+        let newer = r.claim(node, "rowan", rowan)?.claim
+        assert newer > claim && newer > epoch
+        assert r.pushed(node) == [.Kick { account: "rowan", claim }] && r.pushed(other) == [
+            .Kick { account: "rowan", claim },
+        ]
+        // Never founded over: the name is used for good.
+        let .Ok((again, _)) = r.found(node, "Leaf", founder("rowan", rowan, "Rowan"))? else { assert false; return }
+        assert again == "Leaf-2"
+    }
+}
+
+test "a lease given after a restart is newer than any given before it" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let config = village_config(.Some(folder.join("control.db")?))
+        let before = {
+            let r = realm(config)?
+            defer r.close()
+            let node = r.join(node_info("eu", 1))?
+            r.given(node)
+        }
+        assert before.len() == 1 && before[0].0 == SQUARE
+        // Its node never comes back: the square goes to the next one under a lease of its own.
+        let r = realm(config)?
+        defer r.close()
+        let node = r.join(node_info("eu", 2))?
+        let after = r.given(node)
+        assert after.len() == 1 && after[0].0 == SQUARE && after[0].1 > before[0].1
+    }
+}
+
+test "a record the game refuses starts the game over, keeping the admin" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let config = village_config(.Some(folder.join("control.db")?))
+        {
+            let r = realm(config)?
+            defer r.close()
+            r.control.seed_admin("boss", PASSWORD, r.now)?
+            let _ = r.enter("rowan")?
+            let rowan = made(r.make("rowan", "Rowan")?)
+            let node = r.join(node_info("eu", 1))?
+            r.tell(node, .Records { writes: [write(rowan, no_epoch(1), 1, [0xff, 0xff, 0xff])] })?
+        }
+        let why = unopened(config)
+        assert why is .Incompatible(text) && text.contains("record")
+        assert start_over(config, village(), .Some("boss"), Moment { at: 0, unix: 0 })?
+            == "the game starts over; admin `boss` keeps its login"
+        let r = realm(config)?
+        defer r.close()
+        assert r.control.count() == 1 && r.control.admins() == ["boss"]
+        let boss = signed(r.sign(sign_in_as("boss"))?)
+        assert boss.admin && boss.id == 1
+    }
+}
+
+test "a seeded admin's password is the one last configured" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let config = village_config(.Some(folder.join("control.db")?))
+        let other = "another-admin-password"
+        {
+            let r = realm(config)?
+            defer r.close()
+            r.control.seed_admin("boss", PASSWORD, r.now)?
+            r.control.seed_admin("Boss", other, r.now)?
+        }
+        let r = realm(config)?
+        defer r.close()
+        assert r.control.count() == 1 && r.control.admins() == ["boss"]
+        assert signed(r.sign(sign_in_as("boss", other))?).admin && why_not(r.sign(sign_in_as("boss"))?) == WRONG
+        // Nothing changes when it is right already; one who is no admin yet becomes one.
+        r.control.seed_admin("boss", other, r.now)?
+        let _ = r.enter("rowan")?
+        assert r.control.grant_admin(["rowan", "nobody"])? == ["nobody"] && r.control.admins() == ["boss", "rowan"]
+    }
+}
+
+test "a database is made with the directories above it" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let config = village_config(.Some(folder.join("kept/by/the/server/control.db")?))
+        for count in [0u64, 1] {
+            let r = realm(config)?
+            defer r.close()
+            assert r.control.count() == count
+            let _ = r.enter("rowan")?
+        }
+    }
+}
+
+test "a database of another format or game, or not a control plane's, is not read" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let path = folder.join("control.db")?
+        let config = village_config(.Some(path.clone()))
+        {
+            let r = realm(config)?
+            r.close()
+        }
+        tamper(path, "UPDATE meta SET value = 1 WHERE key = 'format'")?
+        assert unopened(config) == .Incompatible("its format is 1, this build's 2")
+        tamper(path, "UPDATE meta SET value = 2 WHERE key = 'format';
+            UPDATE meta SET value = 'city' WHERE key = 'game'")?
+        assert unopened(config) == .Incompatible("it is for game `city`, not `village`")
+        tamper(path, "DROP TABLE meta")?
+        assert unopened(config) == .Incompatible("it is not a control plane's database")
+        // A file that is no database at all is left alone.
+        let junk = "nothing SQLite wrote, but long enough to be looked at".repeat(40)
+        std.sys.Fs.write(folder.join("other.db")?, std.bytes.of_str(junk))?
+        assert unopened(village_config(.Some(folder.join("other.db")?))) is .Failed(_)
+        assert std.sys.Fs.read_text(folder.join("other.db")?)?.starts_with("nothing SQLite wrote")
+    }
+}
+
+test "what the database says is checked before it is believed" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let path = folder.join("control.db")?
+        let config = village_config(.Some(path.clone()))
+        {
+            let r = realm(config)?
+            defer r.close()
+            let _ = r.enter("rowan")?
+            assert made(r.make("rowan", "Rowan")?) == 1
+            let node = r.join(node_info("eu", 1))?
+            assert r.found(node, "Leaf", founder("rowan", 1, "Rowan"))? is .Ok(_)
+        }
+        let grey = "x'01000000000000000000000000000000'"
+        for (change, back, why) in [
+            ("characters SET profile = x'0102'", "characters SET profile = $grey", "profile"),
+            (
+                "characters SET profile = x'01000000000000000000000000000001'", "characters SET profile = $grey",
+                "colours",
+            ),
+            ("characters SET record = x'0102'", "characters SET record = x''", "record"),
+            (
+                "partitions SET name = '../Leaf' WHERE name = 'Leaf'",
+                "partitions SET name = 'Leaf' WHERE name = '../Leaf'", "cannot name a place",
+            ),
+        ] {
+            tamper(path, "UPDATE $change")?
+            let refused = unopened(config)
+            assert refused is .Incompatible(text) && text.contains(why)
+            tamper(path, "UPDATE $back")?
+        }
+        let r = realm(config)?
+        defer r.close()
+        assert r.control.count() == 1
+        // What no code of ours would write is refused by the tables themselves.
+        for sql in [
+            "INSERT INTO characters VALUES (9, 77, 'x', 'x', 0, 0, x'', x'', 0, 0, 0)",
+            "INSERT INTO partitions VALUES ('p', 'other', 'field', 0, 1, 0, 9)",
+            "INSERT INTO accounts VALUES (9, 'rowan', 'Rowan', '', 0, 0, 0, 0)",
+            "INSERT INTO accounts VALUES (9, 'nine', 'nine', '', 'noon', 0, 0, 0)",
+        ] { assert (try r.control.db.exec(sql)).is_err() }
+    }
+}
+
+test "the numbers of 64 bits are kept by their bits" {
+    provide { OnDisk } {
+        let folder = a_folder()?
+        defer folder.close_quiet()
+        let path = folder.join("control.db")?
+        let db = connect(.Some(path))?
+        defer db.close()
+        lay_out(mut db, "village")?
+        let row = PartitionRow {
+            name: "far", is_founded: true, level: LEVEL, seed: 0xfedc_ba98_7654_3210, r#region: 65_535,
+            epoch: no_epoch(~0u64), order: 3,
+        }
+        store_partition(mut db, row)?
+        assert stored_partitions(mut db)? == [row]
+        set_counter(mut db, .NextEpoch, 1u64 << 63)?
+        assert count_of(mut db, .NextEpoch)? == 1u64 << 63 && count_of(mut db, .NextAccount)? == 1
+        store_name(mut db, "far")?
+        store_name(mut db, "far")?
+        assert stored_names(mut db)? == ["far"]
+    }
+}

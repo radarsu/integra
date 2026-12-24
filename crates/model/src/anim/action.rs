@@ -129,6 +129,7 @@ impl ActionSet {
             || spec.blend_out < 0.0
             || !(0.0..=1.0).contains(&spec.weight)
             || !(0.0..=1.0).contains(&spec.moving_lower)
+            || !(0.0..=1.0).contains(&spec.aloft_lower)
         {
             return Err(format!("{name}: invalid action tuning"));
         }
@@ -732,6 +733,27 @@ mod tests {
         assert_eq!(owned(1, 1.0), (0.0, 1.0, 0.0), "in the air its arms cut, the jump keeps the legs");
         assert_eq!(owned(1, 0.5).0, 0.5, "half way, half each");
         assert_eq!(owned(0, 1.0), (1.0, 1.0, 1.0), "one authored for the air keeps its own legs");
+    }
+
+    #[test]
+    fn an_action_tuned_out_of_bounds_is_an_error() {
+        let clip = set().actions[0].clip.clone();
+        let sound = ActionSpec::default;
+        let wrong = [
+            ActionSpec { rate: 0.0, ..sound() },
+            ActionSpec { blend_in: -0.1, ..sound() },
+            ActionSpec { blend_out: f32::NAN, ..sound() },
+            ActionSpec { weight: 1.1, ..sound() },
+            ActionSpec { moving_lower: -0.1, ..sound() },
+            ActionSpec { aloft_lower: 1.1, ..sound() },
+            ActionSpec { aloft_lower: -0.1, ..sound() },
+            ActionSpec { aloft_lower: f32::NAN, ..sound() },
+        ];
+        for spec in wrong {
+            let said = set().add("again".into(), clip.clone(), spec.clone());
+            assert_eq!(said, Err("again: invalid action tuning".to_string()), "{spec:?}");
+        }
+        assert_eq!(set().add("again".into(), clip, sound()), Ok(1));
     }
 
     #[test]

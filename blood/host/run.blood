@@ -1,0 +1,203 @@
+/// A finished run, loaded to be replayed, looked into and forked: the state at any tick, whether a replay reproduces
+/// every recorded hash, and how a fork goes on ([[Bots]]).
+namespace ig.host
+
+/// Where nothing the JSON view shows differs though the hashes do.
+priv const NOTHING_SHOWN: str =
+    "no component differs: the difference is in state the JSON view does not show (such as the entity id counter)"
+
+/// A run whose actors give commands `C`.
+pub struct Run<C> {
+    dir: str
+    manifest: Manifest
+    /// The input of each tick from `manifest.start_tick` on.
+    inputs: Vec<ig.kernel.TickInput<C>>
+    /// The state hash once the world reached each tick.
+    hashes: Vec<(u64, ig.kernel.StateHash)>
+    /// The ticks that have a snapshot on disk, ascending.
+    snapshots: Vec<u64>
+    /// What the snapshots name.
+    priv content: ig.kernel.Nodes
+}
+
+/// The run in `dir`, read whole, if `build` can replay it ([[replayable]]). It is written (one still being written is
+/// a [[Tape]]'s), so an input or a line of the index that ends early is a failure.
+pub fn Run.open<S, C: ig.kernel.Wire>(
+    game: ig.kernel.Game<S, C>, build: Build, dir: str
+) -> Run<C> needs { std.sys.Fs } fails { std.sys.IoError, RunError, BadContent } {
+    let manifest = replayable(game, build, dir)?
+    let start = manifest.start_tick
+    let inputs: Vec<ig.kernel.TickInput<C>> = []
+    let frames = Frames.at(dir, 0, start, .Finished)
+    while frames.next_input<C>()? is .Some(input) { inputs.push(input) }
+    let hashes: Vec<(u64, ig.kernel.StateHash)> = []
+    let log = std.sys.Fs.read(std.path.join(dir, "hashes.log"))?
+    for i in 0..log.len() / 16 {
+        hashes.push(
+            (std.bytes.load_u64_le(log, i * 16), ig.kernel.StateHash { raw: std.bytes.load_u64_le(log, i * 16 + 8) })
+        )
+    }
+    let content = ig.kernel.Nodes.new()
+    load_nodes(std.path.join(dir, CONTENT_DIR), mut content)?
+    let snapshots = [line.0 for line in snapshots_of(dir, start, .Finished)?]
+    Run<C> { dir: dir.clone(), manifest, inputs, hashes, snapshots, content }
+}
+
+pub fn Run.start_tick<C>(r: Run<C>) -> u64 { r.manifest.start_tick }
+
+/// The tick the world reaches after the last recorded input.
+pub fn Run.end_tick<C>(r: Run<C>) -> u64 { r.manifest.start_tick + r.inputs.len() }
+
+/// The input of `tick`.
+pub fn Run.input<C>(r: Run<C>, tick: u64) -> view ig.kernel.TickInput<C> from { r } {
+    r.inputs[tick - r.manifest.start_tick]
+}
+
+/// The last snapshot at or before `tick`, which is in the run.
+fn Run.snapshot_before<C>(r: Run<C>, tick: u64) -> u64 {
+    r.snapshots[std.slice.partition_point(r.snapshots, { at => at <= tick }) - 1]
+}
+
+/// The world at `tick`: the nearest snapshot at or before it, then the recorded inputs.
+pub fn Run.state_at<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    r: Run<C>, game: ig.kernel.Game<S, C>, tick: u64
+) -> ig.kernel.World<S> needs { std.sys.Fs } fails { std.sys.IoError, RunError, ig.kernel.BadStart } {
+    let (start, end) = (r.start_tick(), r.end_tick())
+    if tick < start || tick > end { out_of_range("tick $tick is outside this run ($start..=$end)")? }
+    let w = snapshot_world(game, r.dir, r.snapshot_before(tick), r.content)?
+    r.step_to(game, mut w, tick)
+    w
+}
+
+/// Step `w` by the recorded inputs until it is at `tick`.
+fn Run.step_to<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    r: Run<C>, game: ig.kernel.Game<S, C>, mut w: ig.kernel.World<S>, tick: u64
+) { while w.tick < tick { let _ = game.step(mut w, r.input(w.tick)) } }
+
+/// The outcome of replaying a recording and comparing every state hash.
+@derive(Eq)
+pub struct Verification {
+    ok: bool
+    from_tick: u64
+    to_tick: u64
+    ticks_checked: u64
+    /// The first tick whose replayed state differs from the recording.
+    first_divergence: Option<u64>
+    final_hash: ig.kernel.StateHash
+    /// What diverged, when something did.
+    divergence: Option<Divergence>
+}
+
+/// What a diverging replay got wrong, as seen at a recorded snapshot.
+@derive(Eq)
+pub struct Divergence {
+    /// The tick of the snapshot compared with (the replay is stepped on to it), `None` when the recording kept none
+    /// at or after it.
+    compared_at: Option<u64>
+    diff: WorldDiff
+    /// What the comparison could not say in `diff`.
+    note: Option<str>
+}
+
+priv fn json_tick(tick: Option<u64>) -> std.json.Value {
+    match tick { .Some(tick) => std.json.Value.from_u64(tick), .None => .Null }
+}
+
+pub fn Verification.json(v: Verification) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("ok", std.json.Value.Bool { value: v.ok }), ("from_tick", std.json.Value.from_u64(v.from_tick)),
+        ("to_tick", std.json.Value.from_u64(v.to_tick)), ("ticks_checked", std.json.Value.from_u64(v.ticks_checked)),
+        ("first_divergence", json_tick(v.first_divergence)),
+        ("final_hash", ig.kernel.json_str(std.text.show(v.final_hash))),
+    ]
+    if v.divergence is .Some(d) {
+        let told: Vec<(str, std.json.Value)> = [("compared_at", json_tick(d.compared_at))]
+        for field in d.diff.fields() { told.push(field.clone()) }
+        if d.note is .Some(note) { told.push(("note", ig.kernel.json_str(note))) }
+        fields.push(("divergence", ig.kernel.json_object(told)))
+    }
+    ig.kernel.json_object(fields)
+}
+
+/// Replay from the first snapshot and compare every recorded state hash, up to `until` (the run's end).
+pub fn Run.verify<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    r: Run<C>, game: ig.kernel.Game<S, C>, until: Option<u64>
+) -> Verification needs { std.sys.Fs } fails { std.sys.IoError, RunError, ig.kernel.BadStart } {
+    let to = std.num.min(until ?? r.end_tick(), r.end_tick())
+    let w = r.state_at(game, r.start_tick())?
+    let (checked, at): (u64, u64) = (0, 0)
+    let first: Option<u64> = .None
+    while w.tick < to && first is .None {
+        r.step_to(game, mut w, w.tick + 1)
+        while at < r.hashes.len() && r.hashes[at].0 < w.tick { at += 1 }
+        if at < r.hashes.len() && r.hashes[at].0 == w.tick {
+            checked += 1
+            if r.hashes[at].1 != w.hash() { first = .Some(w.tick) }
+        }
+    }
+    let (reached, hash) = (w.tick, w.hash())
+    let divergence: Option<Divergence> = match first {
+        .Some(tick) => .Some(r.divergence(game, mut w, tick)?),
+        .None => .None,
+    }
+    Verification {
+        ok: first is .None && checked > 0, from_tick: r.start_tick(), to_tick: reached, ticks_checked: checked,
+        first_divergence: first,
+        final_hash: hash, divergence,
+    }
+}
+
+/// Step a replay that diverged at `tick` on to the next recorded snapshot and compare.
+priv fn Run.divergence<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    r: Run<C>, game: ig.kernel.Game<S, C>, mut replayed: ig.kernel.World<S>, tick: u64
+) -> Divergence needs { std.sys.Fs } fails { std.sys.IoError, RunError, ig.kernel.BadStart } {
+    let next = std.slice.partition_point(r.snapshots, { at => at < tick })
+    if next == r.snapshots.len() {
+        let note = "the recording kept no snapshot at or after tick $tick to compare with"
+        return Divergence { compared_at: .None, diff: WorldDiff {}, note: .Some(note) }
+    }
+    let at = r.snapshots[next]
+    r.step_to(game, mut replayed, at)
+    let found = diff(snapshot_world(game, r.dir, at, r.content)?, replayed)
+    let note: Option<str> = if found.is_empty() {
+        .Some(NOTHING_SHOWN.clone())
+    } else { .None }
+    Divergence { compared_at: .Some(at), diff: found, note }
+}
+
+/// The game's bot in every actor's seat of a world: how a fork goes on after it diverges from its recording. Recorded
+/// human inputs were reactions to the original world, so replaying them into a changed one is meaningless; bots react
+/// to the world they are actually in.
+///
+/// ```blood
+/// let bots = ig.host.Bots.of(game, w, seed)
+/// for _ in 0..ticks {
+///     let input = bots.input(game, w)
+///     let _ = game.step(mut w, input)
+///     recorder.write(capture.tick(input, w, w.hash()))? // If it is to be recorded.
+/// }
+/// ```
+pub struct Bots { priv actors: Vec<ig.kernel.ActorId>, priv minds: Vec<ig.kernel.Mind> }
+
+/// Bots for everyone in `w`, what they do drawn from `seed`.
+pub fn Bots.of<S, C: Copy>(game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, seed: u64) -> Bots {
+    let last = game.play.last_commands
+    let actors = [c.actor for c in last(w)]
+    Bots { minds: [ig.kernel.Mind { seed: seed ^ w.tick } for _ in actors], actors }
+}
+
+/// What they do in the next tick of `w`.
+pub fn Bots.input<S, C: Copy + std.Storable>(
+    mut b: Bots, game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>
+) -> ig.kernel.TickInput<C> {
+    let input: ig.kernel.TickInput<C> = ig.kernel.TickInput.new(w.tick)
+    let think = game.play.think
+    // Through a list: what a function held in a field answers counts as keeping what it was asked with, a copy out of
+    // one does not.
+    let thoughts: Vec<C> = []
+    for i in 0..b.actors.len() {
+        thoughts.append_copy([think(w, b.actors[i], mut b.minds[i])])
+        input.set_command(b.actors[i], thoughts[i])
+    }
+    input
+}

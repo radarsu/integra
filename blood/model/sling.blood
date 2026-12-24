@@ -1,0 +1,447 @@
+/// Slung gear, as it is baked: rigid gear worn off the body (a great blade across the back, a gourd, a
+/// quiver) that hangs from a bone of its own, and the points of the body's surface that keep it out.
+namespace ig.model
+
+/// A slung bone and what keeps its gear out of the body.
+@derive(Eq, Show)
+pub struct Sling {
+    pub bone: u8
+    /// Its gear at rest (model space).
+    pub gear: Vec<Gear>
+    /// How much a push turns it rather than shifts it: its inverse moment of inertia over its inverse
+    /// mass (1/m²), from its size about the pivot.
+    pub turn: f32
+    pub sentinels: Vec<Sentinel>
+    /// Per solid of its gear, a sphere round it (centre, radius): what spares measuring most.
+    pub bounds: Vec<(ig.math.Vec3, f32)>
+}
+
+pub fn Sling.new(bone: u8, move gear: Vec<Gear>, turn: f32, move sentinels: Vec<Sentinel>) -> Sling {
+    let bounds = [g.bound() for g in gear]
+    Sling { bone, gear, turn, sentinels, bounds }
+}
+
+/// A solid of gear: a shape riding the slung bone.
+@derive(Copy, Eq, Show)
+pub struct Gear {
+    pub shape: ColliderShape
+    /// A thin box's side the body is on (+1: its local +z, −1: its −z); 0 for any other shape.
+    pub side: f32
+}
+
+/// A point of the body's surface that pushes the gear.
+@derive(Copy, Eq, Show)
+pub struct Sentinel {
+    /// Rest position (model space) and skinning, as its vertex has them.
+    pub rest: ig.math.Vec3
+    pub joints: [u8; 4]
+    pub weights: [u8; 4]
+    pub centre: ig.math.Vec3
+    /// The least distance from the gear it keeps (metres; negative: that deep inside).
+    pub clearance: f32
+}
+
+/// Signed distance of `p` (metres, negative inside), the body's side of a thin box counted as outside:
+/// over its outline, a point is as far as it is on the body's side of the box.
+pub fn Gear.distance(g: Gear, p: ig.math.Vec3) -> f32 {
+    if g.shape is .Box { c, rotation, core, round } && g.side != 0.0 {
+        let q = rotation.conjugate().rotate(p.sub(c))
+        if q.x.abs() < core.x + round && q.y.abs() < core.y + round { return g.side * q.z - core.z - round }
+    }
+    g.shape.distance(p)
+}
+
+/// A sphere round it: centre and radius.
+pub fn Gear.bound(g: Gear) -> (ig.math.Vec3, f32) {
+    match g.shape {
+        .Capsule { a, b, ra, rb } => (a.add(b).scale(0.5), b.sub(a).length() * 0.5 + ra.max(rb))
+        .Box { c, core, round, .. } => (c, core.length() + round)
+        .Ellipsoid { c, r, .. } => (c, r.max_element())
+    }
+}
+
+/// How far `p` (the gear's rest frame) is from its gear, and which of its solids is nearest.
+pub fn Sling.distance(s: Sling, p: ig.math.Vec3) -> (f32, u64) {
+    let best = std.f32.INFINITY
+    let which = 0u64
+    for i in 0..s.gear.len() {
+        // No nearer than its bounding sphere: past the best, it cannot be the nearest.
+        let (centre, radius) = s.bounds[i]
+        if p.sub(centre).length() - radius >= best { continue }
+        let d = s.gear[i].distance(p)
+        if d < best {
+            best = d
+            which = i
+        }
+    }
+    (best, which)
+}
+
+/// The clearance a sentinel keeps from the gear when it had more at rest (metres).
+priv const MARGIN: f32 = 0.003
+/// How far the gear may press into what it rests on (metres): a sentinel inside it at rest keeps that depth
+/// up to this, never more.
+priv const PRESS: f32 = 0.004
+/// Body surface this close to the gear at rest (metres) can push it (a thigh swung back reaches a blade's tip
+/// from this far).
+priv const PUSH_REACH: f32 = 0.2
+/// Sentinels are about this far apart (metres): the surface's nearest point to the gear per cell of this size,
+/// within [[NEAR_GEAR]] of the gear at rest; further out (where only a limb swinging in meets it, broadside)
+/// [[FAR_CELL]].
+priv const NEAR_CELL: f32 = 0.03
+priv const NEAR_GEAR: f32 = 0.06
+priv const FAR_CELL: f32 = 0.04
+/// The most sentinels one slung bone keeps (its nearest to the gear).
+priv const MAX_SENTINELS: u64 = 768
+/// How long the gear takes to ease back to where its bone holds it (seconds, the time constant).
+priv const SETTLE_S: f32 = 0.12
+/// How freely the sling lets the gear shift, against turning about the pivot (1: as freely as a free body of
+/// its size).
+priv const GIVE: f32 = 0.4
+/// The most the gear is ever turned (radians) and shifted (metres) out of the body: a pose it cannot get out of
+/// in that shows it through the body rather than the gear flung about.
+priv const MAX_TURN: f32 = 0.6
+priv const MAX_SHIFT: f32 = 0.08
+/// Rounds of pushing per step, over the sentinels near enough to touch it ([[SLACK]]).
+priv const ROUNDS: u64 = 8
+priv const SLACK: f32 = 0.015
+/// The fastest the body is taken to move against its gear (m/s): a sentinel `x` metres further from the gear
+/// than it may touch is next looked at `x / (REACH_SPEED · dt)` steps on.
+priv const REACH_SPEED: f32 = 1.5
+
+/// Which way out of it `p` lies (unit): along which [[Gear.distance]] grows.
+priv fn Gear.normal(g: Gear, p: ig.math.Vec3) -> ig.math.Vec3 {
+    match g.shape {
+        .Capsule { a, b, .. } => p.sub(ig.math.closest_on_segment(a, b, p).0).normalize_or(ig.math.Vec3.UP)
+        .Box { c, rotation, core, round } => {
+            let q = rotation.conjugate().rotate(p.sub(c))
+            if g.side != 0.0 && over_box(q, core, round) { return rotation.rotate(ig.math.vec3(0.0, 0.0, g.side)) }
+            let e = q.abs().sub(core)
+            let ways = ig.math.vec3(way(q.x), way(q.y), way(q.z))
+            rotation.rotate(if e.max_element() > 0.0 {
+                e.max(ig.math.Vec3.ZERO).mul(ways).normalize_or_zero()
+            } else if e.x >= e.y && e.x >= e.z {
+                ig.math.vec3(ways.x, 0.0, 0.0)
+            } else if e.y >= e.z {
+                ig.math.vec3(0.0, ways.y, 0.0)
+            } else {
+                ig.math.vec3(0.0, 0.0, ways.z)
+            })
+        }
+        .Ellipsoid { .. } => {
+            let h: f32 = 1e-3
+            let x = ig.math.Vec3.X.scale(h)
+            let y = ig.math.Vec3.UP.scale(h)
+            let z = ig.math.Vec3.Z.scale(h)
+            ig.math.vec3(
+                g.shape.distance(p.add(x)) - g.shape.distance(p.sub(x)),
+                g.shape.distance(p.add(y)) - g.shape.distance(p.sub(y)),
+                g.shape.distance(p.add(z)) - g.shape.distance(p.sub(z)),
+            ).normalize_or(ig.math.Vec3.UP)
+        }
+    }
+}
+
+priv fn hangs_on(slung: [u64], bone: u64) -> bool { slung.any({ s => s == bone }) }
+
+@inline(always) priv fn way(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+/// What baking the slung bones makes: their slings, and what an author should hear.
+pub struct BuiltSlings { pub slings: Vec<Sling> = [], pub warnings: Vec<str> = [] }
+
+@derive(Copy, Eq, Hash)
+priv struct SentinelCell { x: i32, y: i32, z: i32, far: bool }
+
+/// The slings of a model's slung bones (`slung`), their gear the `parts` they carry flagged as colliders,
+/// their sentinels taken from `surface` (the visible surface baked so far: no hair, no cloth).
+pub fn build_slings(
+    skeleton: Skeleton,
+    slung: [u64],
+    parts: [Part],
+    surface: [Vertex],
+) -> BuiltSlings fails { Unreadable } {
+    let built = BuiltSlings {}
+    // What can push gear: the trunk and the thighs (by the humanoid rig's names).
+    let trunk: Vec<str> = ["hips", "spine", "chest", "neck", "thigh.l", "thigh.r"]
+    let pushes = [trunk.contains(b.name) for b in skeleton.bones]
+    for bone in slung {
+        let name = skeleton.bones[bone].name.clone()
+        let pivot = skeleton.bones[bone].at
+        let inside = if skeleton.bones[bone].parent is .Some(p) { skeleton.bones[p].at } else { pivot }
+        let gear: Vec<Gear> = []
+        for part in parts {
+            if part.bone != bone || !part.collider { continue }
+            let .Some(shape) = part_shape(part) else { continue }
+            let side = 0.0f32
+            if shape is .Box { c, rotation, .. } && shape.thin() {
+                side = way(rotation.conjugate().rotate(inside.sub(c)).z)
+            }
+            gear.push(Gear { shape, side })
+        }
+        if gear.is_empty() {
+            fail Unreadable { why: "slung bone `$name` carries no gear: flag the parts it carries `\"collider\": true`" }
+        }
+        let reach = 0.05f32
+        for g in gear {
+            let (c, r) = g.bound()
+            reach = reach.max(c.sub(pivot).length() + r)
+        }
+        let sling = Sling.new(bone.to_u8(), gear, 3.0 / (reach * reach), [])
+        sling.sentinels = sling.watch(slung, pushes, surface)
+        if sling.sentinels.is_empty() {
+            built.warnings.push(
+                "slung bone `$name`: no body near its gear to rest on (it hangs where its bone holds it)",
+            )
+        } else if sling.sentinels[0].clearance < -PRESS {
+            let deep = std.text.fmt_f32_fixed_ties_even(-sling.sentinels[0].clearance * 100.0, 1)
+            built.warnings.push(
+                "slung bone `$name`: its gear is $deep cm inside the body at rest (pushed out when drawn): fit it clear",
+            )
+        }
+        for s in mut sling.sentinels { s.clearance = s.clearance.clamp(-PRESS, MARGIN) }
+        built.slings.push(sling)
+    }
+    built
+}
+
+/// The points of the body's surface near the gear, its nearest to it in each cell of space, nearest first.
+priv fn Sling.watch(sling: Sling, slung: [u64], pushes: [bool], surface: [Vertex]) -> Vec<Sentinel> {
+    let cells: std.Map<SentinelCell, u32> = std.Map.new()
+    let sentinels: Vec<Sentinel> = []
+    for v in surface {
+        if v.material & (HAIR | CLOTH) != 0 { continue }
+        let bone = strongest_bone(v).to_u64()
+        if bone >= pushes.len() || !pushes[bone] { continue }
+        let hangs = false
+        for s in 0u64..4 { hangs = hangs || (v.weights[s] > 0 && hangs_on(slung, v.joints[s].to_u64())) }
+        if hangs { continue }
+        let p = v.position
+        let (d, _which) = sling.distance(p)
+        if d >= PUSH_REACH { continue }
+        let far = d >= NEAR_GEAR
+        let cell = if far { FAR_CELL } else { NEAR_CELL }
+        let key = SentinelCell {
+            x: (p.x / cell).floor().to_i32(), y: (p.y / cell).floor().to_i32(), z: (p.z / cell).floor().to_i32(), far,
+        }
+        let sentinel = Sentinel { rest: p, joints: v.joints, weights: v.weights, centre: v.centre, clearance: d }
+        if cells.get_cloned(key) is .Some(i) {
+            if d < sentinels[i.to_u64()].clearance { sentinels[i.to_u64()] = sentinel }
+        } else {
+            cells.insert(key, sentinels.len().to_u32())
+            sentinels.push(sentinel)
+        }
+    }
+    sentinels.sort_by { a, b => a.clearance.cmp(b.clearance).then(a.rest.y.cmp(b.rest.y)) }
+    sentinels.truncate(MAX_SENTINELS)
+    sentinels
+}
+
+/// Keep a part's vertex `v` (of a part on bone `owner`) to its side of the slung bones in `slung`: a slung
+/// bone's gear rigid on it, anything else off it.
+pub fn separate(mut v: Vertex, owner: Option<u64>, slung: [u64]) {
+    if owner is .Some(bone) && hangs_on(slung, bone) {
+        v.joints = [bone.to_u8(), 0, 0, 0]
+        v.weights = [255, 0, 0, 0]
+        v.centre = v.position
+        return
+    }
+    let kept: Vec<Influence> = []
+    let total = 0.0f32
+    let hangs = false
+    for s in 0u64..4 {
+        if v.weights[s] == 0 { continue }
+        if hangs_on(slung, v.joints[s].to_u64()) {
+            hangs = true
+            continue
+        }
+        kept.push(Influence { bone: v.joints[s].to_u64(), weight: v.weights[s].to_f32() })
+        total += v.weights[s].to_f32()
+    }
+    if !hangs { return }
+    for k in mut kept { k.weight /= total }
+    if kept.is_empty() { kept.push(Influence { bone: owner ?? 0, weight: 1.0 }) }
+    kept.sort_by { a, b => b.weight.cmp(a.weight) }
+    let (joints, weights) = quantise_weights(kept)
+    v.joints = joints
+    v.weights = weights
+}
+
+/// The slung gear of one drawn figure: how far each sling's gear is turned and shifted from where its bone
+/// holds it (a turn about the pivot, then a shift; the gear's rest frame).
+@derive(Default)
+pub struct SlingState {
+    held: Vec<Rigid> = []
+    /// Per sentinel, sling after sling: how many more steps it is left unlooked at (too far from the gear for the
+    /// body to have brought it there sooner: [[REACH_SPEED]]).
+    due: Vec<u8> = []
+    /// Reused each step: every bone's rest → posed transform, as it is and to blend, and the sentinels that may
+    /// touch, with their clearances.
+    bones: Vec<Rigid> = []
+    blended: Vec<BoneColumns> = []
+    near: Vec<(ig.math.Vec3, f32)> = []
+}
+
+/// A bone's transform as the columns of its matrix, and its rotation.
+@derive(Copy)
+priv struct BoneColumns { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, w: simd<f32, 4>, turn: simd<f32, 4> }
+
+priv fn BoneColumns.of(bone: Rigid) -> BoneColumns {
+    let m = bone.to_mat4()
+    let q = bone.rotation
+    let turn = std.simd.f32x4.from_array([q.x, q.y, q.z, q.w])
+    BoneColumns { x: lanes(m.x), y: lanes(m.y), z: lanes(m.z), w: lanes(m.w), turn }
+}
+
+@inline priv fn lanes(v: ig.math.Vec4) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) }
+
+pub fn SlingState.new(slings: [Sling]) -> SlingState {
+    let sentinels = 0u64
+    for s in slings { sentinels += s.sentinels.len() }
+    SlingState {
+        held: Vec.filled(slings.len(), Rigid.IDENTITY),
+        due: Vec.filled(sentinels, 0),
+        near: Vec.with_capacity(sentinels),
+    }
+}
+
+/// Pose the slung bones of a figure posed as `joints` and `skinning` (each bone's transform and its skinning,
+/// model space, as [[Pose.skinning_into]] leaves them) `dt` seconds after the last step (infinite: as if it had
+/// stood so a long while): their joints and skinning are rewritten with their gear out of the body.
+pub fn SlingState.step(
+    mut s: SlingState,
+    slings: [Sling],
+    skeleton: Skeleton,
+    mut joints: [Rigid],
+    mut skinning: [Rigid],
+    dt: f32,
+) {
+    if slings.is_empty() || joints.len() != skeleton.bones.len() || skinning.len() != joints.len() { return }
+    let sentinels = 0u64
+    for sling in slings { sentinels += sling.sentinels.len() }
+    if s.held.len() != slings.len() || s.due.len() != sentinels { s = SlingState.new(slings) }
+    s.bones.clear()
+    s.blended.clear()
+    for bone in skinning {
+        s.bones.push(bone)
+        s.blended.push(BoneColumns.of(bone))
+    }
+    let still = !dt.is_finite()
+    let ease: f32 = if still { 1.0 } else { 1.0 - libm_exp(-dt.max(0.0) / SETTLE_S) }
+    // How far the body may come towards the gear in a step: none to wait for a still.
+    let stride = if still { std.f32.INFINITY } else { REACH_SPEED * dt.max(1e-3) }
+    let first = 0u64
+    for i in 0..slings.len() {
+        let g = slings[i].bone.to_u64()
+        let pivot = skeleton.bones[g].at
+        let driven = s.bones[g]
+        let held = s.held[i]
+        let turn = held.rotation.slerp(Quat.IDENTITY, ease)
+        let shift = held.translation.scale(1.0 - ease)
+        s.look(slings[i], first, driven.inverse(), Rigid { rotation: turn, translation: shift }, pivot, stride)
+        first += slings[i].sentinels.len()
+        held = slings[i].push_out(s.near, turn, shift, pivot)
+        s.held[i] = held
+        // Rest → posed: where its bone holds it, after the offset (x ↦ turn (x − pivot) + pivot + shift).
+        let offset = pivot.add(held.translation).sub(held.rotation.rotate(pivot))
+        let posed = driven.then(Rigid { rotation: held.rotation, translation: offset })
+        skinning[g] = Rigid { rotation: posed.rotation.normalize(), translation: posed.translation }
+        joints[g] = posed.then(Rigid { rotation: Quat.IDENTITY, translation: pivot })
+    }
+}
+
+/// Fill `near` with the sling's sentinels (whose dues start at `first`) as the body has them now, in the gear's
+/// rest frame (where its bone alone would hold it: `back` from the model): those near enough to touch it.
+priv fn SlingState.look(
+    mut s: SlingState,
+    sling: Sling,
+    first: u64,
+    back: Rigid,
+    held: Rigid,
+    pivot: ig.math.Vec3,
+    stride: f32,
+) {
+    s.near.clear()
+    let unturn = held.rotation.conjugate()
+    for i in 0..sling.sentinels.len() {
+        let due = s.due[first + i]
+        if due > 0 {
+            s.due[first + i] = due - 1
+            continue
+        }
+        let u = back.apply(sentinel_at(s.bones, s.blended, sling.sentinels[i]))
+        let v = unturn.rotate(u.sub(pivot).sub(held.translation)).add(pivot)
+        let clearance = sling.sentinels[i].clearance
+        let slack = sling.distance(v).0 - clearance - SLACK
+        if slack < 0.0 { s.near.push((u, clearance)) } else { s.due[first + i] = (slack / stride).min(255.0).to_u8() }
+    }
+}
+
+/// The gear pushed out of each of `near`: as much as it moves at that point, shared between turning about the
+/// pivot (where it is now) and shifting by how far out the point is.
+priv fn Sling.push_out(
+    sling: Sling,
+    near: [(ig.math.Vec3, f32)],
+    from: Quat,
+    moved: ig.math.Vec3,
+    pivot: ig.math.Vec3,
+) -> Rigid {
+    let turn = from
+    let shift = moved
+    for _round in 0..ROUNDS {
+        let pushed = false
+        for (u, clearance) in near {
+            let arm = u.sub(pivot).sub(shift)
+            let v = turn.conjugate().rotate(arm).add(pivot)
+            let (d, k) = sling.distance(v)
+            let depth = clearance - d
+            if depth <= 1e-5 { continue }
+            let n = turn.rotate(sling.gear[k].normal(v))
+            let lever = arm.cross(n)
+            let lambda = depth / (GIVE + lever.dot(lever) * sling.turn)
+            shift = shift.sub(n.scale(lambda * GIVE))
+            turn = Quat.from_scaled_axis(lever.scale(-lambda * sling.turn)).mul(turn).normalize()
+            pushed = true
+        }
+        if !pushed { break }
+    }
+    let angle = turn.angle()
+    if angle > MAX_TURN { turn = turn.scale(MAX_TURN / angle) }
+    if shift.length() > MAX_SHIFT { shift = shift.normalize_or_zero().scale(MAX_SHIFT) }
+    Rigid { rotation: turn, translation: shift }
+}
+
+/// Where the body has a sentinel (model space), skinned as the renderer skins it (centres of rotation:
+/// [[skin_point]]), its bones' blend taken from their `columns`.
+@inline
+priv fn sentinel_at(bones: [Rigid], columns: [BoneColumns], s: Sentinel) -> ig.math.Vec3 {
+    let first = bones[s.joints[0].to_u64()]
+    if s.weights[0] == 255 { return first.apply(s.rest) }
+    let none = std.simd.f32x4.splat(0.0)
+    let sum = BoneColumns { x: none, y: none, z: none, w: none, turn: none }
+    for k in 0u64..4 {
+        if s.weights[k] == 0 { continue }
+        let share = s.weights[k].to_f32() / 255.0
+        let j = s.joints[k].to_u64()
+        let m = columns[j]
+        let w = std.simd.f32x4.splat(share)
+        let toward = std.simd.f32x4.splat(if bones[j].rotation.dot(first.rotation) < 0.0 { -share } else { share })
+        sum = BoneColumns {
+            x: sum.x + m.x * w, y: sum.y + m.y * w, z: sum.z + m.z * w,
+            w: sum.w + m.w * w, turn: sum.turn + m.turn * toward,
+        }
+    }
+    let c = s.centre
+    let centre = (sum.x * std.simd.f32x4.splat(c.x) + sum.y * std.simd.f32x4.splat(c.y) + sum.z * std.simd.f32x4.splat(c.z)
+        + sum.w).to_array()
+    let q = sum.turn.to_array()
+    let q = Quat { x: q[0], y: q[1], z: q[2], w: q[3] }
+    let turn = if q.dot(q) < 1e-16 { first.rotation } else { q.normalize() }
+    turn.rotate(s.rest.sub(c)).add(ig.math.vec3(centre[0], centre[1], centre[2]))
+}
+
+/// [[SlingState.step]] for a pose alone (a still, a measure): the gear pushed out of the body from where its bone
+/// holds it.
+pub fn settle_slings(slings: [Sling], skeleton: Skeleton, mut joints: [Rigid], mut skinning: [Rigid]) {
+    let s = SlingState.new(slings)
+    s.step(slings, skeleton, mut joints, mut skinning, std.f32.INFINITY)
+}

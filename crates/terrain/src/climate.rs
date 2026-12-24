@@ -30,7 +30,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::grid::{Grid, Heightfield};
-use crate::num::{clamp, max, min};
+use crate::num::{clamp, max};
 
 /// The recipe's climate (`climate`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,6 +186,7 @@ fn min_index(i: usize, n: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::num::min;
 
     /// A ridge across the wind, rising from x = 40 to its crest at x = 60 and falling to x = 80.
     fn ridge(nx: usize, nz: usize) -> Vec<f32> {

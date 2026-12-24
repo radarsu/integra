@@ -1,0 +1,123 @@
+/// How a server hosts: threads that own their worlds, one that writes, and messages between them ([[ig.host]] says
+/// why).
+namespace ig.host
+
+/// What a thread that steps worlds is told.
+priv enum Desk {
+    /// A command came for `actor`, seated in world `world`.
+    Command { world: u64, actor: ig.kernel.ActorId, seq: u32, press: ig.toy.Press, at: f64 }
+    /// Step every world once.
+    Tick
+}
+
+/// What the thread that writes is given, of world `world`.
+priv enum Page {
+    Opened { world: u64, start: RunStart }
+    Ticked { world: u64, tick: RecordedTick }
+    Closed { world: u64, last: Taken }
+}
+
+/// Host worlds `first`, `first + every`... below `worlds` as `desk` says until it closes, each recorded through
+/// `pages`. The game is built here: a `Game` holds functions, which a thread does not hand to another.
+priv fn host_worlds(first: u64, every: u64, worlds: u64, desk: std.sync.Channel<Desk>, pages: std.sync.Channel<Page>) {
+    let built = try ig.toy.toy()
+    let .Ok(game) = move built else { return }
+    // This thread's worlds: number `first + i * every` at `i`.
+    let (hosted, captures): (Vec<Authority<ig.toy.Toy, ig.toy.Press>>, Vec<Capture>) = ([], [])
+    for i in 0..(worlds - first + every - 1) / every {
+        let number = first + i * every
+        let started = try game.start(.None, number)
+        let .Ok(w) = move started else { return }
+        let (capture, start) = Capture.start(game, w, Build {}, .Some(number), 10, "test")
+        let _ = pages.send(.Opened { world: number, start })
+        let a = Authority.new(game, w)
+        let _ = a.join(ig.kernel.Join { identity: number + 1 })
+        hosted.push(a)
+        captures.push(capture)
+    }
+    loop {
+        let heard = try desk.recv()
+        let .Ok(word) = move heard else { break }
+        match move word {
+            .Command { world, actor, seq, press, at } => {
+                hosted[world / every].submit(game, actor, seq, ig.kernel.Sent<ig.toy.Press> { command: press }, at)
+            },
+            .Tick => {
+                for i in 0..hosted.len() {
+                    let input = hosted[i].step(game)
+                    let tick = captures[i].tick(input, hosted[i].world, hosted[i].world.hash())
+                    let _ = pages.send(.Ticked { world: first + i * every, tick })
+                }
+            },
+        }
+    }
+    for i in 0..hosted.len() {
+        let last = captures[i].end(hosted[i].world)
+        let _ = pages.send(.Closed { world: first + i * every, last })
+    }
+}
+
+/// Write every world's run until `pages` closes.
+priv fn write_runs(pages: std.sync.Channel<Page>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let runs: std.Map<u64, Recorder> = std.Map.new()
+    loop {
+        let heard = try pages.recv()
+        let .Ok(page) = move heard else { return }
+        match move page {
+            .Opened { world, start } => runs.insert(world, Recorder.create("runs/$world", start)?),
+            .Ticked { world, tick } => { let _ = runs.modify(world) { mut r => r.write(tick)? }? },
+            .Closed { world, last } => { let _ = runs.modify(world) { mut r => r.finish(last)? }? },
+        }
+    }
+}
+
+/// Whether the run of `world` is all there: its 25 ticks, replayed on this thread to every hash, and every press of
+/// its one player.
+priv fn is_whole(
+    world: u64
+) -> bool needs { std.sys.Fs } fails {
+    std.sys.IoError, RunError, BadContent, ig.kernel.BadStart, ig.kernel.Unordered
+} {
+    let game = ig.toy.toy()?
+    let r = Run.open(game, Build {}, "runs/$world")?
+    let last = r.state_at(game, 25)?
+    r.manifest.seed == .Some(world) && r.end_tick() == 25 && r.verify(
+        game, .None
+    )?.ok && last.state.state.get().presses.of[0] == 25
+}
+
+test "worlds on two threads and their recordings on a third are what one thread makes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let desks = (std.sync.Channel.unbounded<Desk>(), std.sync.Channel.unbounded<Desk>())
+        let pages = std.sync.Channel.unbounded<Page>()
+        let wrote = scope {
+            let writer = fork { write_runs(pages)? }
+            let (even, odd) = (
+                fork { host_worlds(0, 2, 5, desks.0, pages) }, fork { host_worlds(1, 2, 5, desks.1, pages) }
+            )
+            for t in 0u32..25 {
+                for world in 0u64..5 {
+                    let word = Desk.Command {
+                        world, actor: ig.kernel.ActorId { raw: 1 }, seq: t + 1,
+                        press: ig.toy.Press { buttons: ig.toy.PRESS, arg: t }, at: 0.0,
+                    }
+                    let _ = if world % 2 == 0 { desks.0.send(word) } else { desks.1.send(word) }
+                }
+                let _ = desks.0.send(.Tick)
+                let _ = desks.1.send(.Tick)
+            }
+            desks.0.close()
+            desks.1.close()
+            even.join_ok()
+            odd.join_ok()
+            pages.close()
+            std.tasks.Task.join(move writer).is_ok()
+        }
+        let (one, two) = desks
+        one.release()
+        two.release()
+        pages.release()
+        assert wrote
+        for world in 0u64..5 { assert is_whole(world)? }
+    }
+}

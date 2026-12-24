@@ -1,0 +1,121 @@
+/// Matter in a terrain view (`terrain … --matter FILE --dig X,Z,R`): the ground made destructible by a matter config,
+/// dug where asked, and drawn as a client draws it: the heightfield with holes over every slow brick column, each such
+/// column meshed from its voxels.
+namespace ig.cli
+
+/// The state of a world that has nothing but matter.
+@derive(ig.kernel.Columns)
+priv struct Pit { matter: ig.matter.State }
+
+impl ig.matter.HasMatter for Pit {
+    fn swap_matter(mut s: Pit, mut with: ig.matter.State) { std.mem.swap(mut s.matter, mut with) }
+}
+
+/// The ground as matter: what it was made of, and the world it was dug in.
+struct Dug { priv world: ig.kernel.World<Pit>, base: ig.matter.Base }
+
+/// A crater to dig: a sphere centred on the land's surface.
+@derive(Copy)
+struct Dig { x: f32, z: f32, radius: f32, strength: f32 }
+
+/// `X,Z,RADIUS[,STRENGTH]`.
+fn Dig.parse(text: str) -> Dig fails { Failed } {
+    let shape = "X,Z,RADIUS[,STRENGTH]"
+    let v = parse_floats(text, shape)?
+    if v.len() != 3 && v.len() != 4 { fail misused("`$text`: expected $shape") }
+    Dig { x: v[0], z: v[1], radius: v[2], strength: if v.len() == 4 { v[3] } else { 3.0 } }
+}
+
+/// The matter of `land` from the config at `file` (with `patch`, inline JSON, over it), dug by `digs`; and what it is.
+fn Dug.of(
+    land: ig.terrain.Land, file: str, patch: Option<str>, digs: [Dig]
+) -> (Dug, std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let text = read_text(file)?
+    let value = std.json.Value.parse(text) catch { why => fail Failed { why: "$file: ${why.format()}" } }
+    if patch is .Some(text) {
+        let with = std.json.Value.parse(text) catch { why => fail Failed { why: "--matter-patch: ${why.format()}" } }
+        value = ig.terrain.patch(value, with)
+    }
+    let zones: Vec<str> = [z.name.clone() for z in land.recipe.zones.rules]
+    let config = ig.matter.Config.parse(value, zones) catch {
+        ig.matter.BadConfig { message } => fail Failed { why: "$file: $message" },
+        why => fail Failed { why: "$file: ${why.format()}" },
+    }
+    let began = std.sys.Clock.now()
+    let base = ig.matter.Base.new(move config, land)
+    let base_ms = milliseconds(began)
+    let world: ig.kernel.World<Pit> = ig.kernel.World.new(ig.kernel.Layout {})
+    world.state.matter.head.set(ig.matter.Head { base: base.fingerprint })
+    let removed: f32 = 0.0
+    for i in 0..digs.len() {
+        let d = digs[i]
+        let center = ig.math.vec3(d.x, land.ground.height_at(d.x, d.z), d.z)
+        let op = ig.matter.Op.Carve { shape: .Sphere { center, radius: d.radius }, strength: d.strength }
+        removed += ig.matter.apply(mut world, base, [op], i + 1).removed_total()
+    }
+    let dug = Dug { world, base }
+    let (edited, slow) = dug.look { m => (m.report().bricks, m.slow_columns().len()) }
+    let told = ig.kernel.json_object([
+        ("base_ms", json_tenths(base_ms)), ("digs", json_u64(digs.len())), ("dug_m3", json_rounded(removed.to_f64(), 100.0)),
+        ("edited_bricks", json_u64(edited)), ("slow_columns", json_u64(slow))
+    ])
+    (dug, told)
+}
+
+/// What `see` makes of the matter.
+fn Dug.look<R>(mut d: Dug, see: (ig.matter.Matter) -> R) -> R {
+    see(d.world.state.matter.over(d.world.nodes, d.base))
+}
+
+/// The ground as drawn over the matter: heightfield chunks with every slow brick column left out, then a mesh for each
+/// slow column; and how long meshing took.
+fn Dug.ground(
+    mut d: Dug, land: ig.terrain.Land, props: ig.terrain.Props
+) -> (Vec<ig.terrain.Mesh>, std.json.Value) needs { std.sys.Clock } {
+    let look = ig.terrain.GroundLook.of(land, props, 64)
+    let slow = d.look { m => m.slow_columns() }
+    let holes: Set<(i32, i32)> = Set.new()
+    for at in slow { let _ = holes.insert(at) }
+    let side = d.base.config.voxel * ig.matter.BRICK.to_f32()
+    let began = std.sys.Clock.now()
+    let meshes: Vec<ig.terrain.Mesh> = []
+    for i in 0..look.chunk_count() {
+        meshes.push(look.chunk_mesh(land, i, { x, z => holes.contains(((x / side).floor().to_i32(), (z / side).floor().to_i32())) }))
+    }
+    let chunk_ms = milliseconds(began) / std.num.max(look.chunk_count(), 1).to_f64()
+    let times: Vec<f64> = []
+    let triangles: u64 = 0
+    for (x, z) in slow {
+        let began = std.sys.Clock.now()
+        let mesh = d.look { m => m.mesh(x, z, .Some(look)) }
+        times.push(milliseconds(began))
+        triangles += mesh.indices.len() / 3
+        meshes.push(move mesh)
+    }
+    let column_ms = std.json.Value.Null
+    if times.len() > 0 {
+        std.slice.sort_f64(mut times)
+        column_ms = ig.kernel.json_object([
+            ("mean", json_rounded(times.fold(0.0f64, { sum, t => sum + t }) / times.len().to_f64(), 1000.0)),
+            ("median", json_rounded(times[times.len() / 2], 1000.0)), ("max", json_rounded(times[times.len() - 1], 1000.0))
+        ])
+    }
+    let told = ig.kernel.json_object([
+        ("chunk_ms", json_rounded(chunk_ms, 1000.0)), ("columns_meshed", json_u64(times.len())),
+        ("triangles", json_u64(triangles)), ("column_ms", column_ms)
+    ])
+    (meshes, told)
+}
+
+/// The slow brick columns ground cover does not grow over.
+fn Dug.without_cover(mut d: Dug, blades: Vec<ig.terrain.Blade>) -> Vec<ig.terrain.Blade> {
+    let side = d.base.config.voxel * ig.matter.BRICK.to_f32()
+    let out: Vec<ig.terrain.Blade> = []
+    d.look { m =>
+        for b in blades {
+            let (x, z) = ((b.position.x / side).floor().to_i32(), (b.position.z / side).floor().to_i32())
+            if !m.is_slow(x, z) { out.push(b) }
+        }
+    }
+    out
+}

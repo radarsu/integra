@@ -1,0 +1,152 @@
+/// What an emitter draws, worked out on the CPU: vfx_emit.wgsl line for line, for what draws without it, and what
+/// culls and orders it.
+namespace ig.render
+
+/// Its row `row` at `x`, 0..1.
+priv fn row_at(rows: [VfxRow], row: u32, x: f32) -> ig.math.Vec4 {
+    let at = x.clamp(0.0, 1.0) * (ROW - 1).to_f32()
+    let i = std.num.min(at.to_u64(), ROW - 2)
+    let f = at - i.to_f32()
+    let a = rows[row.to_u64()].samples[i]
+    let b = rows[row.to_u64()].samples[i + 1]
+    vec4(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f, a.w + (b.w - a.w) * f)
+}
+
+@inline
+priv fn between(range: ig.math.Vec2, k: f32) -> f32 { range.x + (range.y - range.x) * k }
+
+/// `p` turned `angle` radians about the unit `axis` through `pivot`.
+priv fn turned(p: ig.math.Vec3, pivot: ig.math.Vec3, axis: ig.math.Vec3, angle: f32) -> ig.math.Vec3 {
+    let v = p.sub(pivot)
+    let (s, c) = ig.math.sin_cos(angle)
+    pivot.add(v.scale(c).add(axis.cross(v).scale(s)).add(axis.scale(axis.dot(v) * (1.0 - c))))
+}
+
+/// Where its origin was `ago` seconds before now (none: it was not yet).
+priv fn VfxEmitter.was(e: VfxEmitter, rows: [VfxRow], ago: f32) -> Option<ig.math.Vec3> {
+    if e.path == NO_PATH { return .Some(e.origin.sub(e.velocity.scale((ago - e.still).max(0.0)))) }
+    let p = row_at(rows, e.path, ago / e.path_span.max(1e-6))
+    if p.w > 0.999 { .Some(xyz(p)) } else { .None }
+}
+
+/// Its candidate `j` (newest first), or none where it draws nothing. `rows` holds the rows it names.
+pub fn VfxEmitter.particle(e: VfxEmitter, rows: [VfxRow], j: u32) -> Option<VfxSprite> {
+    if j >= e.drawn || j >= e.candidates() { return .None }
+    let id: u32 = 0
+    let born = e.start
+    if j < e.rates {
+        let k = e.newest - j
+        id = 1_000_000 + k
+        born = e.start + (k.to_f32() + emit_hash(e.seed, 7, k)) / e.rate
+    } else {
+        id = e.bursts - 1 - (j - e.rates)
+    }
+    if born > e.age { return .None }
+    let life = between(e.life, e.roll(1, id))
+    let a = e.age - born
+    if a > life || (e.keep < 1.0 && e.roll(2, id) >= e.keep) { return .None }
+    let u = (a / life).clamp(0.0, 1.0)
+    let origin = if e.kind.attached { e.origin } else { e.was(rows, a)? }
+    let s = e.scale
+    let (spot, outward) = match e.kind.shape {
+        .Sphere => {
+            let d = sphere_at(e.roll(3, id), e.roll(4, id))
+            (d.scale(if e.kind.surface { e.radius } else { e.radius * ig.math.powf(e.roll(5, id), 1.0 / 3.0) }), d)
+        }
+        .Disc | .Ring => {
+            let (sin, cos) = ig.math.sin_cos(e.roll(3, id) * std.f32.TAU)
+            let d = e.right.scale(cos).add(e.forward.scale(sin))
+            let whole = e.kind.surface || e.kind.shape == .Ring
+            (d.scale(if whole { e.radius } else { e.radius * e.roll(5, id).sqrt() }), d)
+        }
+        .Cone => (ig.math.Vec3.ZERO, stray(e.forward, e.angle, e.roll(3, id), e.roll(4, id)))
+        .Line => (e.forward.scale(e.length * e.roll(3, id)), sphere_at(e.roll(4, id), e.roll(5, id)))
+        .Point => (ig.math.Vec3.ZERO, sphere_at(e.roll(3, id), e.roll(4, id)))
+    }
+    let aimed = match e.kind.aim {
+        .Random => sphere_at(e.roll(6, id), e.roll(7, id))
+        .Frame => e.direction
+        .Outward => outward
+    }
+    let direction = stray(aimed, e.spread, e.roll(8, id), e.roll(9, id))
+    let v0 = direction.scale(between(e.speed, e.roll(10, id)) * s).add(e.velocity.scale(e.inherit))
+    // Moved: drag towards where gravity carries it, in closed form.
+    let offset = v0.scale(a).add(e.gravity.scale(0.5 * a * a))
+    let velocity = v0.add(e.gravity.scale(a))
+    if e.drag > 1e-4 {
+        let decay = ig.math.exp(-e.drag * a)
+        let terminal = e.gravity.scale(1.0 / e.drag)
+        offset = terminal.scale(a).add(v0.sub(terminal).scale((1.0 - decay) / e.drag))
+        velocity = terminal.add(v0.sub(terminal).scale(decay))
+    }
+    let p = origin.add(spot).add(offset)
+    if e.attract > 0.0 { p = origin.add(p.sub(origin).scale(ig.math.exp(-e.attract * a))) }
+    if e.orbit != 0.0 { p = turned(p, origin, e.up, e.orbit * a) }
+    if e.turbulence.x > 0.0 {
+        let w = e.turbulence.y.max(0.01) * a * std.f32.TAU
+        let phases: [f32; 8] = [w, w * 2.3, w * 0.9, w * 1.7, w * 1.1, w * 2.1, 0.0, 0.0]
+        // (6.283 as vfx_emit.wgsl writes it.)
+        for n: u32 in 0..6 { phases[n.to_u64()] += e.roll(11 + n, id) * 6.283 }
+        let first = ig.math.sines([phases[0], phases[1], phases[2], phases[3]], [0, 0, 0, 0])
+        let last = ig.math.sines([phases[4], phases[5], 0.0, 0.0], [0, 0, 0, 0])
+        let wobble = ig.math.Vec3 { x: first[0] + 0.5 * first[1], y: first[2] + 0.5 * first[3], z: last[0] + 0.5 * last[1] }
+        p = p.add(wobble.scale(e.turbulence.x * s * 0.67 * u.sqrt()))
+    }
+    if e.curl.x > 0.0 { p = p.add(curled(origin.add(spot), e.curl, e.curl_evolve, born, a)) }
+    let curves = row_at(rows, e.curves, u)
+    let size = curves.x * between(e.size_random, e.roll(17, id)) * s
+    let alpha = (curves.y * e.intensity).clamp(0.0, 1.0)
+    if size <= 0.0 || alpha <= 0.0 { return .None }
+    // Standing in for those thinned away: thicker and brighter by as much.
+    if e.keep < 1.0 { alpha = 1.0 - ig.math.powf(1.0 - alpha, 1.0 / e.keep) }
+    let new = VfxSprite.new(e.book, p, size)
+    let along = if e.stretch > 0.0 { velocity.scale(e.stretch) } else { new.axis }
+    .Some(VfxSprite {
+        frame: if e.fps < 0.0 { u * e.frame_span } else { e.roll(21, id) * e.frame_span + a * e.fps }
+        tint: e.color.lerp(e.color_end, u), alpha
+        axis: if e.kind.flat { ig.math.Vec3.UP } else { along }, flat: e.kind.flat
+        spin: between(e.spin, e.roll(18, id)) + between(e.spin_rate, e.roll(19, id)) * a
+        ramp: e.ramp.to_u32(), emissive: curves.z * e.intensity / e.keep, erosion: curves.w.clamp(0.0, 1.0)
+        seed: 0.001 + 0.998 * e.roll(20, id), lit: e.lit, soft: if e.soft >= 0.0 { e.soft } else { new.soft }, ..new
+    })
+}
+
+/// The `n`th number rolled for particle `id`.
+@inline
+priv fn VfxEmitter.roll(e: VfxEmitter, n: u32, id: u32) -> f32 { emit_hash(e.seed, n, id) }
+
+/// Every sprite it draws, newest first, onto `out`.
+pub fn VfxEmitter.expand(e: VfxEmitter, rows: [VfxRow], mut out: Vec<VfxSprite>) {
+    for j: u32 in 0..std.num.min(e.candidates(), e.drawn) {
+        if e.particle(rows, j) is .Some(sprite) { out.push(sprite) }
+    }
+}
+
+/// A sphere (its centre and radius) holding everything it draws: how far a particle may be born from its origin,
+/// travel in its longest life and wander, its origin's own travel back, and its largest sprite.
+pub fn VfxEmitter.bounds(e: VfxEmitter, rows: [VfxRow]) -> ig.math.Vec4 {
+    let life = e.life.x.max(e.life.y).max(0.0)
+    let largest: f32 = 0.0
+    for sample in rows[e.curves.to_u64()].samples { largest = largest.max(sample.x) }
+    largest *= e.size_random.x.max(e.size_random.y) * e.scale
+    let speed = e.speed.x.abs().max(e.speed.y.abs()) * e.scale + e.velocity.length() * e.inherit.abs()
+    let fall = 0.5 * e.gravity.length() * life * life
+    let flight = (if e.drag > 1e-4 { (speed / e.drag).min(speed * life) } else { speed * life }) + fall
+    let wander = e.turbulence.x * e.scale * 1.01 + e.curl.x * life
+    let center = e.origin
+    let trail: f32 = 0.0
+    if e.kind.attached {
+    } else if e.path != NO_PATH {
+        for p in rows[e.path.to_u64()].samples {
+            if p.w > 0.999 { trail = trail.max(xyz(p).sub(e.origin).length()) }
+        }
+    } else {
+        // Its origin's travel back over a life: centred on its middle.
+        let back = e.velocity.scale(-(life - e.still).clamp(0.0, life))
+        center = e.origin.add(back.scale(0.5))
+        trail = 0.5 * back.length()
+    }
+    let stretched = if e.kind.flat { 0.0 } else { (speed + e.gravity.length() * life) * e.stretch }
+    let reach = e.radius.max(e.length) + flight + wander + trail + largest * 2.0 * SQRT_2 + stretched
+    extended(center, reach)
+}

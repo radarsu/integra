@@ -1,0 +1,397 @@
+/// Links as values: what one side says is carried to the other by hand, so a test sees every byte.
+namespace ig.cluster
+
+@derive(Eq, Show, ig.kernel.Wire)
+priv enum Said { Echo(Vec<u8>), Number(u64), Nothing }
+
+priv const LOOSE: LinkKind = LinkKind { max_frame: 8_388_608, max_queued: 16_777_216 }
+priv const TIGHT: LinkKind = LinkKind { max_frame: 64, max_queued: 4096 }
+
+/// The two sides of a link, and what each heard.
+priv struct Two {
+    client: Link
+    server: Link
+    to_client: LinkEvents = LinkEvents {}
+    to_server: LinkEvents = LinkEvents {}
+}
+
+priv const CLIENT: LinkId = LinkId { slot: 1, turn: 1 }
+priv const SERVER: LinkId = LinkId { slot: 2, turn: 1 }
+
+/// In one process: open at once.
+priv fn two_within(kind: LinkKind) -> Two {
+    Two { client: Link.local(CLIENT, kind, .Client), server: Link.local(SERVER, kind, .Server) }
+}
+
+/// Over a connection, before a byte went.
+priv fn two_apart(kind: LinkKind, ours: FleetKey, theirs: FleetKey) -> Two
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let client = Link.dialing(CLIENT, ours, kind, 0)
+    client.connected(0)?
+    Two { client: move client, server: Link.accepted(SERVER, theirs, kind, 0) }
+}
+
+/// Carries all that waits either way, `cut` bytes at a time, and tells who is over.
+pub fn Two.carry(mut two: Two, cut: u64 = 65_536) needs { std.sys.Random } {
+    let is_moving = true
+    while is_moving {
+        is_moving = false
+        while two.client.fill() {
+            let piece = two.client.outgoing()
+            let n = std.num.min(piece.len(), cut)
+            two.server.hear(piece[0..n], mut two.to_server)
+            two.client.went(n)
+            is_moving = true
+        }
+        while two.server.fill() {
+            let piece = two.server.outgoing()
+            let n = std.num.min(piece.len(), cut)
+            two.client.hear(piece[0..n], mut two.to_client)
+            two.server.went(n)
+            is_moving = true
+        }
+    }
+}
+
+pub fn Two.tick(mut two: Two, now: u64) {
+    two.client.tick(now, mut two.to_client)
+    two.server.tick(now, mut two.to_server)
+}
+
+/// What a side heard, one word for each: tests read it as text.
+pub fn LinkEvents.told(events: LinkEvents) -> str {
+    let out: Vec<str> = []
+    for event in events.list {
+        out.push(match event {
+            .Opened { .. } => "opened",
+            .Call { body, .. } => "asked ${said_in(events, body)}",
+            .Notice { body, .. } => "told ${said_in(events, body)}",
+            .Answer { call, body } => "answered ${call.number}: ${said_in(events, body)}",
+            .Failed { call, why } => "failed ${call.number}: $why",
+            .Push { body, .. } => "pushed ${said_in(events, body)}",
+            .Closed { why: .Some(why), .. } => "over: $why",
+            .Closed { .. } => "over",
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn said_in(events: LinkEvents, body: Body) -> str {
+    match (try ig.protocol.decode<Said>(events.view(body))).ok() {
+        .Some(.Echo(bytes)) => "${bytes.len()} bytes",
+        .Some(.Number(n)) => "$n",
+        .Some(.Nothing) => "nothing",
+        .None => "gibberish",
+    }
+}
+
+/// The calls a side heard.
+pub fn LinkEvents.calls(events: LinkEvents) -> Vec<CallId> {
+    [call for event in events.list if event is .Call { call, .. }]
+}
+
+test "asked, told and answered over the cipher" {
+    provide { std.sys.Random.Live } {
+        let key = FleetKey.generate()?
+        let two = two_apart(LOOSE, key, key)?
+        two.carry()
+        let first = two.client.call(Said.Echo([1, 2, 3]), CALL_TIMEOUT, 0)?
+        two.client.notify(Said.Number(7))?
+        let second = two.client.call(Said.Number(8), CALL_TIMEOUT, 0)?
+        two.carry()
+        assert two.to_server.told() == "opened, asked 3 bytes, told 7, asked 8"
+        // Answered in any order, or with nothing.
+        let calls = two.to_server.calls()
+        two.server.leave_unanswered(calls[1])?
+        two.server.reply(calls[0], Said.Echo([1, 2, 3]))?
+        two.server.push(Said.Number(42))?
+        two.carry()
+        assert first.number == 1 && second.number == 2
+        assert two.to_client.told() == "opened, failed 2: the call was not answered, answered 1: 3 bytes, pushed 42"
+    }
+}
+
+test "the same frames within one process" {
+    provide { std.sys.Random.Live } {
+        let two = two_within(LOOSE)
+        let _ = two.client.call(Said.Number(1), CALL_TIMEOUT, 0)?
+        two.client.notify(Said.Number(2))?
+        // Nothing is between them: a frame lies there as it is, its length first.
+        assert std.bytes.eq(
+            two.client.outgoing(), b"\x00\x00\x00\x07\x01\x00\x00\x00\x01\x01\x01\x00\x00\x00\x03\x04\x01\x02",
+        )
+        two.carry()
+        assert two.to_server.told() == "asked 1, told 2"
+        two.server.reply(two.to_server.calls()[0], Said.Nothing)?
+        two.server.push(Said.Number(3))?
+        two.carry()
+        assert two.to_client.told() == "answered 1: nothing, pushed 3"
+    }
+}
+
+test "what is asked and told before the link is up goes out once it is, in order" {
+    provide { std.sys.Random.Live } {
+        let key = FleetKey.generate()?
+        let two = two_apart(PEER_LINK, key, key)?
+        for i in 0..2000u64 { two.client.notify(Said.Number(i))? }
+        let _ = two.client.call(Said.Nothing, CALL_TIMEOUT, 0)?
+        two.carry(1000)
+        let next: u64 = 0
+        for event in two.to_server.list {
+            if event is .Notice { body, .. } {
+                assert ig.protocol.decode<Said>(two.to_server.view(body))? == Said.Number(next)
+                next += 1
+            }
+        }
+        assert next == 2000 && two.to_server.calls().len() == 1
+    }
+}
+
+test "a frame larger than a record arrives whole, wherever the bytes are cut" {
+    provide { std.sys.Random.Live } {
+        let key = FleetKey.generate()?
+        for (length, cut) in [(3_000_000u64, 65_536u64), (65_514, 7), (65_519, 1_000), (65_536, 65_537)] {
+            let two = two_apart(LOOSE, key, key)?
+            two.carry(1)
+            let big = Vec.filled<u8>(length, 0)
+            for i in 0..length { big[i] = (i * 2_654_435_761 >> 13).to_u8() }
+            two.client.notify(Said.Echo(big.clone()))?
+            two.client.notify(Said.Number(length))?
+            two.carry(cut)
+            assert two.to_server.told() == "opened, told $length bytes, told $length"
+            let body = match two.to_server.list[1] { .Notice { body, .. } => body, _ => Body { from: 0, length: 0 } }
+            assert ig.protocol.decode<Said>(two.to_server.view(body))? == Said.Echo(move big)
+        }
+    }
+}
+
+test "a member with another key is refused, and neither side learns anything" {
+    provide { std.sys.Random.Live } {
+        let two = two_apart(LOOSE, FleetKey.generate()?, FleetKey.generate()?)?
+        let call = two.client.call(Said.Nothing, CALL_TIMEOUT, 0)?
+        two.carry()
+        assert !two.server.fill() && two.server.is_spent()
+        two.tick(0)
+        // The server was never open, so it has nothing to tell. The client is hung up on.
+        assert two.to_server.told() == ""
+        two.client.lost(.None)
+        two.tick(0)
+        let stranger = "the other side is not a member of the fleet"
+        assert two.to_client.told() == "failed ${call.number}: the link is closed, over: $stranger"
+    }
+}
+
+/// What a side of ours answers to these first bytes, and whether it is over after them.
+priv fn first_words(bytes: [u8]) -> (u64, bool) needs { std.sys.Random } fails { std.os.Errno } {
+    let server = Link.accepted(SERVER, FleetKey.generate()?, LOOSE, 0)
+    let events = LinkEvents {}
+    server.hear(bytes, mut events)
+    let is_silent = !server.fill()
+    server.tick(0, mut events)
+    (if is_silent && events.list.len() == 0 { 0 } else { 1 }, server.stage is .Over)
+}
+
+test "a stranger is answered nothing, and no more than one message of theirs is held" {
+    provide { std.sys.Random.Live } {
+        let shaped = Vec.filled<u8>(50, 0)
+        shaped[1] = 48
+        assert first_words(shaped)? == (0, true)
+        assert first_words("GET / HTTP/1.1\r\n\r\n")? == (0, true)
+        // Lengths no handshake message has are refused before their bytes come.
+        assert first_words(b"\x00\x00")? == (0, true)
+        assert first_words(b"\x00\x81")? == (0, true)
+        assert first_words(b"\xFF\xFF")? == (0, true)
+        // One that is short is waited for; one of another length than Noise's is refused.
+        assert first_words(b"\x00\x80 and then little")? == (0, false)
+        let short: Vec<u8> = b"\x00\x05hello"
+        assert first_words(short)? == (0, true)
+
+        let server = Link.accepted(SERVER, FleetKey.generate()?, LOOSE, 0)
+        assert server.wants() == 2 + HANDSHAKE_MESSAGE
+        server.hear(b"\x00\x80 and then little", mut LinkEvents {})
+        assert server.wants() == HANDSHAKE_MESSAGE - 16
+    }
+}
+
+test "a handshake has five seconds, and connecting before it five" {
+    provide { std.sys.Random.Live } {
+        let key = FleetKey.generate()?
+        let two = two_apart(LOOSE, key, key)?
+        assert two.client.next_due() == HANDSHAKE_TIMEOUT && two.server.next_due() == HANDSHAKE_TIMEOUT
+        two.tick(HANDSHAKE_TIMEOUT - 1)
+        assert two.to_client.told() == ""
+        two.tick(HANDSHAKE_TIMEOUT)
+        assert two.to_client.told() == "over: no answer within the deadline" && two.to_server.told() == ""
+        assert two.server.is_spent()
+
+        let dialing = Link.dialing(CLIENT, key, LOOSE, 0)
+        let events = LinkEvents {}
+        assert !dialing.fill()
+        dialing.tick(CONNECT_TIMEOUT, mut events)
+        assert events.told() == "over: no answer within the deadline"
+    }
+}
+
+test "a call waits for its answer only as long as it was given, and one that comes late is dropped" {
+    provide { std.sys.Random.Live } {
+        let two = two_within(LOOSE)
+        let _ = two.client.call(Said.Number(1), 50, 100)?
+        let _ = two.client.call(Said.Number(2), CALL_TIMEOUT, 100)?
+        two.carry()
+        assert two.client.next_due() == 150
+        two.tick(149)
+        assert two.to_client.told() == ""
+        two.tick(150)
+        assert two.client.next_due() == 100 + CALL_TIMEOUT
+        for call in two.to_server.calls() { two.server.reply(call, Said.Nothing)? }
+        two.server.reply(CallId { link: SERVER, number: 77 }, Said.Nothing)?
+        two.carry()
+        assert two.to_client.told() == "failed 1: no answer within the deadline, answered 2: nothing"
+        two.tick(100 + CALL_TIMEOUT)
+        assert two.to_client.list.len() == 2 && two.client.next_due() == FOREVER
+    }
+}
+
+test "a frame over the bound is not sent, and one that comes ends the link before it is waited for" {
+    provide { std.sys.Random.Live } {
+        // A call's frame: its kind, its number, the variant, the count and the bytes.
+        let two = two_within(TIGHT)
+        let _ = two.client.call(Said.Echo(Vec.filled<u8>(64 - 7, 7)), CALL_TIMEOUT, 0)?
+        let refused = try two.client.call(Said.Echo(Vec.filled<u8>(64 - 6, 7)), CALL_TIMEOUT, 0)
+        assert refused.err() == .Some(.Oversize { bytes: 65 })
+        assert (try two.client.notify(Said.Echo(Vec.filled<u8>(2048, 0)))).err() is .Some(.Oversize { .. })
+        two.carry()
+        assert two.to_server.told() == "asked 57 bytes"
+        two.server.reply(two.to_server.calls()[0], Said.Echo(Vec.filled<u8>(64 - 7, 7)))?
+        two.carry()
+        assert two.to_client.told() == "answered 1: 57 bytes"
+
+        let key = FleetKey.generate()?
+        let lax = Link.dialing(CLIENT, key, LOOSE, 0)
+        lax.connected(0)?
+        let mixed = Two { client: move lax, server: Link.accepted(SERVER, key, TIGHT, 0) }
+        mixed.carry()
+        mixed.client.notify(Said.Number(1))?
+        mixed.client.notify(Said.Echo(Vec.filled<u8>(2048, 0)))?
+        mixed.client.notify(Said.Number(2))?
+        mixed.carry()
+        mixed.tick(0)
+        assert mixed.to_server.told() == "opened, told 1, over: a frame of 2052 bytes is over the link's bound"
+    }
+}
+
+/// What a side makes of bytes that come after the greeting.
+priv fn heard_by(side: Side, kind: LinkKind, stream: [u8]) -> str needs { std.sys.Random } {
+    let link = Link.local(CLIENT, kind, side)
+    let events = LinkEvents {}
+    link.hear(stream, mut events)
+    link.tick(0, mut events)
+    events.told()
+}
+
+test "whoever breaks the framing is hung up on" {
+    provide { std.sys.Random.Live } {
+        let broke = "over: the other side broke the framing: "
+        assert heard_by(.Server, LOOSE, b"\x00\x00\x00\x00") == "${broke}an empty frame"
+        assert heard_by(.Server, LOOSE, b"\x00\x00\x00\x01\x00") == "${broke}an unknown frame kind"
+        assert heard_by(.Client, LOOSE, b"\x00\x00\x00\x01\x06") == "${broke}an unknown frame kind"
+        assert heard_by(.Server, LOOSE, b"\x00\x00\x00\x04\x01\x00\x00\x01") == "${broke}a frame without its id"
+        assert heard_by(.Client, LOOSE, b"\x00\x00\x00\x02\x02\x00") == "${broke}a frame without its id"
+        assert heard_by(.Client, LOOSE, b"\x00\x00\x00\x05\x01\x00\x00\x00\x01") == "${broke}a call to the client side"
+        assert heard_by(.Client, LOOSE, b"\x00\x00\x00\x02\x04\x02") == "${broke}a call to the client side"
+        let wrong_way = "${broke}an answer or a push to the server side"
+        assert heard_by(.Server, LOOSE, b"\x00\x00\x00\x05\x02\x00\x00\x00\x01") == wrong_way
+        assert heard_by(.Server, LOOSE, b"\x00\x00\x00\x05\x03\x00\x00\x00\x01") == wrong_way
+        assert heard_by(.Server, LOOSE, b"\x00\x00\x00\x02\x05\x02") == wrong_way
+        assert heard_by(.Client, PEER_LINK, b"\x00\x00\x00\x02\x05\x02") == "${broke}a push on a link that has none"
+        // What came whole before it still counts, and nothing after it does.
+        let good_then_bad = b"\x00\x00\x00\x02\x04\x02\x00\x00\x00\x00\x00\x00\x00\x02\x04\x02"
+        assert heard_by(.Server, LOOSE, good_then_bad) == "told nothing, ${broke}an empty frame"
+        let too_long = "over: a frame of 4294967295 bytes is over the link's bound"
+        assert heard_by(.Server, LOOSE, b"\xFF\xFF\xFF\xFF") == too_long
+    }
+}
+
+@derive(Copy)
+priv enum Mischief { Flip { at: u64 }, Replay, Skip, Shorten }
+
+/// What a server hears of a member whose third record someone on the way spoils.
+priv fn on_the_way(mischief: Mischief) -> str needs { std.sys.Random } fails { std.os.Errno, LinkError } {
+    let key = FleetKey.generate()?
+    let two = two_apart(LOOSE, key, key)?
+    two.carry()
+    two.client.notify(Said.Number(1))?
+    let first = two.client.outgoing().to_vec()
+    two.carry()
+    two.client.notify(Said.Number(2))?
+    let second = two.client.outgoing().to_vec()
+    two.client.went(second.len())
+    match mischief {
+        .Flip { at } => second[at] = second[at] ^ 1,
+        .Replay => second = move first,
+        .Skip => {
+            two.client.notify(Said.Number(3))?
+            second = two.client.outgoing().to_vec()
+        },
+        .Shorten => { second[1] = 15 },
+    }
+    two.server.hear(second, mut two.to_server)
+    two.tick(0)
+    two.to_server.told()
+}
+
+test "a record changed, repeated, left out or cut short on the way ends the link" {
+    provide { std.sys.Random.Live } {
+        let refused = "opened, told 1, over: the other side is not a member of the fleet"
+        for at in [2u64, 5, 12, 20] { assert on_the_way(.Flip { at })? == refused }
+        assert on_the_way(.Replay)? == refused
+        assert on_the_way(.Skip)? == refused
+        assert on_the_way(.Shorten)? == refused
+    }
+}
+
+test "a full queue refuses at once, and takes more once it has gone" {
+    provide { std.sys.Random.Live } {
+        let two = two_within(LinkKind { max_frame: 4096, max_queued: 4096 })
+        let sent: u64 = 0
+        while (try two.client.notify(Said.Echo(Vec.filled<u8>(1000, 0)))).is_ok() { sent += 1 }
+        assert sent == 5
+        assert (try two.client.notify(Said.Nothing)).err() == .Some(.Full)
+        assert (try two.client.call(Said.Nothing, CALL_TIMEOUT, 0)).err() == .Some(.Full)
+        two.carry()
+        two.client.notify(Said.Nothing)?
+        two.carry()
+        assert two.to_server.list.len() == 6
+    }
+}
+
+test "closing hands on what was queued, fails who waits, and takes nothing more" {
+    provide { std.sys.Random.Live } {
+        let key = FleetKey.generate()?
+        let two = two_apart(LOOSE, key, key)?
+        two.carry()
+        let _ = two.client.call(Said.Number(1), CALL_TIMEOUT, 0)?
+        two.client.notify(Said.Number(2))?
+        two.client.close()
+        assert (try two.client.notify(Said.Nothing)).err() == .Some(.Closed)
+        assert !two.client.is_spent() && two.client.next_due() == 0
+        two.carry()
+        assert two.client.is_spent()
+        two.server.lost(.None)
+        two.tick(0)
+        two.tick(0)
+        assert two.to_client.told() == "opened, failed 1: the link is closed, over"
+        assert two.to_server.told() == "opened, asked 1, told 2, over"
+        // Told once, and then never to be looked at again.
+        assert two.client.next_due() == FOREVER
+    }
+}
+
+test "a connection that fails says how" {
+    let link = Link.dialing(CLIENT, FleetKey.from_hex("ab".repeat(32))?, LOOSE, 0)
+    let events = LinkEvents {}
+    let _ = link.call(Said.Nothing, CALL_TIMEOUT, 0)?
+    link.lost(.Some("connection refused"))
+    link.tick(0, mut events)
+    assert events.told() == "failed 1: the link is closed, over: connection refused"
+}

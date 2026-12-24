@@ -15,7 +15,7 @@ use integra_kernel::{Pattern, Weathering};
 use integra_math::color::{MISSING, hex_linear};
 use integra_math::vec::{UP, add, cross, dot, face_normal, normalize_or, perpendicular, scale, sub};
 
-use crate::{Decor, Dressed, Hull, Plane, Settlement, Shape};
+use crate::{Dressed, Hull, Plane, Settlement, Shape};
 
 mod fights;
 pub use fights::{APART, COPLANAR, Drawn, Fight, LEAST_OVERLAP, Shared, fights, settle_mesh, shared, told_apart};

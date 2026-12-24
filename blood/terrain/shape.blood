@@ -1,0 +1,366 @@
+/// The ground: noise layers and the border before weathering ([[shape_ground]]), and what must stay sharp
+/// after it ([[shape_late]]: a course's steps, late layers, terraces).
+///
+/// The field is evaluated a row of samples at a time ([[Row]]): each noise field is sampled for the whole
+/// row at once, and a layer's value only where its mask lets it through.
+namespace ig.terrain
+
+/// The shaped ground of a recipe before weathering: layers, then edges, then the course's profile.
+pub fn shape_ground(recipe: Recipe, frame: Frame, seed: u64, course: Option<Course>) -> Heightfield {
+    let shape = recipe.shape
+    let field = Heightfield.flat(frame, shape.base)
+    let border = Border.of(shape.edges, frame, seed)
+    let layers = shape.layers.map({ l => LayerField.of(l, seed) })
+    let row = Row.on(frame)
+    for j in 0..frame.nz {
+        row.start(j, course, border)
+        for h in mut row.h { h = shape.base }
+        for k in 0..layers.len() { layers[k].apply(shape.layers[k], shape.base, mut row) }
+        if border is .Some(b) { for i in 0..frame.nx { row.h[i] += b.height * row.edge[i] } }
+        if course is .Some(c) { for i in 0..frame.nx { row.h[i] += c.profile.get(i, j) } }
+        row.store(j, mut field)
+    }
+    field
+}
+
+/// After weathering: the course's steps, the late layers and the terraces, in that order, so their edges
+/// stay sharp.
+pub fn shape_late(mut field: Heightfield, recipe: Recipe, seed: u64, course: Option<Course>) {
+    let shape = recipe.shape
+    let frame = field.frame
+    if course is .Some(c) { for k in 0..field.heights.len() { field.heights.data[k] += c.steps.data[k] } }
+    if shape.late.is_empty() && shape.terraces.is_empty() { return }
+    let border = Border.of(shape.edges, frame, seed)
+    let layers = shape.late.map({ l => LayerField.of(l, seed) })
+    // Where each terrace is masked, and where farmers would cut it (its `tread` and `above`), read off the
+    // ground before them; the floor found once for all of them.
+    let masks = shape.terraces.map({ t => MaskField.of(t.mask, t.name, seed) })
+    let before = field.clone()
+    let above = if shape.terraces.any({ t => t.above is .Some(_) }) { before.heights.above_floor(frame.cell) } else { [] }
+    let fits = shape.terraces.map({ t => t.fit(before, above) })
+    let row = Row.on(frame)
+    for j in 0..frame.nz {
+        row.start(j, course, border)
+        row.load(j, field)
+        for k in 0..layers.len() { layers[k].apply(shape.late[k], shape.base, mut row) }
+        for k in 0..shape.terraces.len() {
+            let t = shape.terraces[k]
+            masks[k].fill(t.mask, mut row)
+            for i in 0..frame.nx {
+                let h = row.h[i]
+                let m = clamp01(row.mask[i])
+                if !fits[k].is_empty() { m *= fits[k][j * frame.nx + i] }
+                if m <= 0.0 || (t.height is .Some(r) && !r.holds(h)) { continue }
+                let stepped = t.cut(h, before.slope(i, j))
+                // Never below the lowest ground terraced: what lies between it and the first step over it is
+                // the bottom tread, not a trench cut down to the step under it.
+                if t.height is .Some(r) { stepped = max(stepped, r.low) }
+                row.h[i] = lerp(h, stepped, m)
+            }
+        }
+        row.store(j, mut field)
+    }
+}
+
+/// How much of each sample the terrace may cut, 0..1, read off the ground `before` it, `above` each sample's
+/// height over the floor; empty (all of it) where it has neither a `tread` nor an `above`.
+priv fn Terraces.fit(t: Terraces, before: Heightfield, above: Vec<f32>) -> Vec<f32> {
+    if t.tread is .None && t.above is .None { return [] }
+    let nx = before.frame.nx
+    let nz = before.frame.nz
+    let cell = before.frame.cell
+    let h = before.heights.data
+    let fit: Vec<f32> = Vec.filled(nx * nz, 1.0)
+    if t.tread is .Some(tread) {
+        // The slope across a whole tread, not the ground's every ripple.
+        let r = std.num.max((tread.high * 0.5 / cell).round().to_u64(), 1)
+        let steep = t.step / tread.low
+        let gentle = t.step / tread.high
+        for j in 0..nz {
+            let j0 = if j > r { j - r } else { 0 }
+            let j1 = std.num.min(j + r, nz - 1)
+            for i in 0..nx {
+                let i0 = if i > r { i - r } else { 0 }
+                let i1 = std.num.min(i + r, nx - 1)
+                let gx = (h[j * nx + i1] - h[j * nx + i0]) / ((i1 - i0).to_f32() * cell)
+                let gz = (h[j1 * nx + i] - h[j0 * nx + i]) / ((j1 - j0).to_f32() * cell)
+                fit[j * nx + i] = 1.0 - ig.math.smoothstep(gentle, steep, (gx * gx + gz * gz).sqrt())
+            }
+        }
+    }
+    if t.above is .Some(b) { for k in 0..fit.len() { fit[k] *= b.weight(above[k]) } }
+    fit
+}
+
+/// `h` cut into the terrace's steps on ground of `slope`: flat treads, risers, and a lip round each tread's
+/// outer edge.
+priv fn Terraces.cut(t: Terraces, h: f32, slope: f32) -> f32 {
+    let u = h / t.step
+    let k = u.floor()
+    let f = u - k
+    let tread = k * t.step
+    if f >= 1.0 - t.riser { return tread + t.step * ig.math.smoothstep(1.0 - t.riser, 1.0, f) }
+    // The lip's reach in metres is this share of a step's height on ground this steep.
+    let lip = clamp01(t.lip_width * slope / t.step)
+    if t.lip > 0.0 && f < lip { tread + t.lip * (1.0 - ig.math.smoothstep(lip * 0.5, lip, f)) } else { tread }
+}
+
+/// One row of samples under evaluation, with working space reused from row to row. Its arrays are as long as whole runs of
+/// eight need: what is worked out past the row's end is never read.
+priv struct Row {
+    frame: Frame
+    /// World positions of the row's samples.
+    x: Vec<f32>
+    z: Vec<f32>
+    /// Heights combined so far.
+    h: Vec<f32>
+    /// Closeness to the border, or to the course's walls (0 without a border).
+    edge: Vec<f32>
+    /// The (wobbled) width the border's closeness is measured over.
+    width: Vec<f32>
+    /// The signed distance to the course's line (0 without a course).
+    line: Vec<f32>
+    /// The current layer's mask per sample.
+    mask: Vec<f32>
+    /// The samples the current layer's mask lets through, and its value at each, in that order.
+    live: Vec<u64>
+    value: Vec<f32>
+    /// Noise coordinates.
+    u: Vec<f32>
+    v: Vec<f32>
+}
+
+priv fn Row.on(frame: Frame) -> Row {
+    let empty: Vec<f32> = Vec.filled(whole_lanes(frame.nx), 0.0)
+    Row {
+        frame, x: Vec.from_fn(empty.len(), { i => frame.position(i, 0).x }), z: empty.clone(), h: empty.clone(),
+        edge: empty.clone(), width: empty.clone(), line: empty.clone(), mask: empty.clone(),
+        live: Vec.filled(empty.len(), 0u64), value: empty.clone(), u: empty.clone(), v: empty,
+    }
+}
+
+/// Ready the row for row `j` of the frame: its positions, its distances to the course's line and its
+/// closeness to the border or, with a course, to the walls beyond its floor (whichever is nearer): 1 at the
+/// border or its width out from the floor's edge, 0 in (and everywhere without a border).
+priv fn Row.start(mut row: Row, j: u64, course: Option<Course>, border: Option<Border>) {
+    let z = row.frame.position(0, j).y
+    for v in mut row.z { v = z }
+    if border is .Some(b) { b.fill(mut row) }
+    if course is .Some(c) {
+        for i in 0..row.frame.nx {
+            row.line[i] = c.across.get(i, j)
+            if border is .Some(_) {
+                row.edge[i] = max(row.edge[i], ig.math.smoothstep(0.0, max(row.width[i], 1e-3), c.beyond.get(i, j)))
+            }
+        }
+    }
+}
+
+priv fn Row.load(mut row: Row, j: u64, field: Heightfield) {
+    for i in 0..row.frame.nx { row.h[i] = field.heights.get(i, j) }
+}
+
+priv fn Row.store(row: Row, j: u64, mut field: Heightfield) {
+    for i in 0..row.frame.nx { field.heights.set(i, j, row.h[i]) }
+}
+
+/// A layer's noises.
+priv struct LayerField {
+    noise: Fractal
+    warp: Option<Warp>
+    mask: MaskField
+}
+
+/// Whether a shape's warp or mask is given decides whether its noise is.
+priv fn warp_of(spec: Option<WarpSpec>, seed: u32) -> Option<Warp> {
+    match spec {
+        .Some(w) => .Some(Warp.new(seed, w.octaves, w.scale, w.amount)),
+        .None => .None,
+    }
+}
+
+priv fn LayerField.of(l: Layer, seed: u64) -> LayerField {
+    let layer_seed = derive(seed, salt(l.name))
+    LayerField {
+        noise: Fractal {
+            seed: layer_seed.to_u32(), kind: l.noise, octaves: l.octaves, lacunarity: l.lacunarity, gain: l.gain,
+        },
+        warp: warp_of(l.warp, (layer_seed >> 32).to_u32()),
+        mask: MaskField.of(l.mask, l.name, seed),
+    }
+}
+
+/// Apply the layer to the row's heights, `base` the shape's base height.
+priv fn LayerField.apply(f: LayerField, spec: Layer, base: f32, mut row: Row) {
+    f.mask.fill(spec.mask, mut row)
+    let n: u64 = 0
+    for i in 0..row.frame.nx {
+        row.u[n] = row.x[i]
+        row.v[n] = row.z[i]
+        row.live[n] = i
+        // A mask that is not a number is not skipped.
+        if !(row.mask[i] <= 0.0) { n += 1 }
+    }
+    if n == 0 { return }
+    let lanes = whole_lanes(n)
+    if f.warp is .Some(w) { w.apply_many(mut row.u.slice_mut(0, lanes), mut row.v.slice_mut(0, lanes)) }
+    scale_down(mut row.u, spec.scale)
+    scale_down(mut row.v, spec.scale)
+    f.noise.sample_many(row.u, row.v, mut row.value.slice_mut(0, lanes))
+    for k in 0..n {
+        let i = row.live[k]
+        let value = spec.amplitude * (row.value[k] + spec.bias)
+        let mask = row.mask[i]
+        let h = row.h[i]
+        row.h[i] = match spec.op {
+            .Add => h + value * mask,
+            .Max => h + mask * (max(h, base + value) - h),
+            .Min => h + mask * (min(h, base + value) - h),
+        }
+    }
+}
+
+/// `values` over `scale`, noise coordinates of metres.
+priv fn scale_down(mut values: [f32], scale: f32) { for v in mut values { v /= scale } }
+
+/// A mask's region noise, and the warp it is read through (seeded by its region, so masks sharing a region and
+/// a warp cover the same ground).
+priv struct MaskField { noise: Option<Fractal>, warp: Option<Warp> }
+
+/// The noises of `mask`, its region named `name` unless it names one.
+priv fn MaskField.of(mask: Option<Mask>, name: str, seed: u64) -> MaskField {
+    let .Some(m) = mask else { return MaskField { noise: .None, warp: .None } }
+    let region_seed = derive(seed, salt(if m.r#region is .Some(own) { own.clone() } else { name.clone() }))
+    MaskField {
+        noise: if m.scale is .Some(_) {
+            .Some(Fractal.fbm(derive(region_seed, salt("mask")).to_u32(), m.octaves))
+        } else {
+            .None
+        },
+        warp: warp_of(m.warp, derive(region_seed, salt("mask warp")).to_u32()),
+    }
+}
+
+/// The mask at every sample of the row (1 where there is none): the region noise thresholded by `from`..`to`,
+/// pushed up by closeness to the border or walls (the layer gathers towards the edge but still follows the
+/// noise there: passes between mountains, spurs reaching in), to the map's centre and to the course's line,
+/// then weighed by the band of the ground's height it asks for.
+priv fn MaskField.fill(f: MaskField, mask: Option<Mask>, mut row: Row) {
+    let .Some(m) = mask else {
+        for v in mut row.mask { v = 1.0 }
+        return
+    }
+    if m.scale is .Some(scale) && f.noise is .Some(noise) {
+        let _ = std.slice.copy_from(mut row.u, row.x)
+        let _ = std.slice.copy_from(mut row.v, row.z)
+        if f.warp is .Some(w) { w.apply_many(mut row.u, mut row.v) }
+        scale_down(mut row.u, scale)
+        scale_down(mut row.v, scale)
+        noise.sample_many(row.u, row.v, mut row.mask)
+    } else {
+        for v in mut row.mask { v = 0.0 }
+    }
+    let k: u64 = 0
+    while k < row.mask.len() {
+        let push = load8(row.mask, k) + all(m.edge) * load8(row.edge, k)
+        if m.centre is .Some(_) || m.outline is .Some(_) { push = push + m.near_centre(row, k) }
+        if m.line is .Some(l) {
+            let line = std.simd.f32x8.abs(load8(row.line, k))
+            push = push + all(l.x) * (all(1.0) - smoothstep8(all(0.0), all(max(l.y, 1e-3)), line))
+        }
+        store8(if m.scale is .Some(_) { smoothstep8(all(m.from), all(m.to), push) } else { push }, mut row.mask, k)
+        k += LANES
+    }
+    if m.invert { for v in mut row.mask { v = 1.0 - v } }
+    if m.height is .Some(b) { for i in 0..row.frame.nx { row.mask[i] *= b.weight(row.h[i]) } }
+}
+
+/// The mask's push towards the map's centre (or its `at`): its weight there, none at its reach; and its
+/// outline's: its weight inside the shape, none `reach` past its line.
+priv fn Mask.near_centre(m: Mask, row: Row, at: u64) -> simd<f32, 8> {
+    let from = m.at ?? ig.math.Vec2.ZERO
+    let dx = load8(row.x, at) - all(from.x)
+    let dz = load8(row.z, at) - all(from.y)
+    let d = std.simd.f32x8.sqrt(dx * dx + dz * dz)
+    let push = all(0.0)
+    if m.centre is .Some(c) { push = all(c.x) * (all(1.0) - smoothstep8(all(0.0), all(max(c.y, 1e-3)), d)) }
+    if m.outline is .Some(o) {
+        let line: [f32; 8] = [0.0; 8]
+        for k in 0..LANES { line[k] = o.radius(turns(-(row.z[at + k] - from.y), row.x[at + k] - from.x)) }
+        let line = std.simd.f32x8.from_array(line)
+        push = push + all(o.weight) * (all(1.0) - smoothstep8(line - all(o.reach), line + all(o.reach), d))
+    }
+    push
+}
+
+/// Closeness to the map's edge, 1 at the edge to 0 at `width` in. With a wobble, both the width and the line it
+/// is measured from meander (a domain warp), so the border never reads as the square it is.
+priv struct Border {
+    height: f32
+    width: f32
+    low: ig.math.Vec2
+    high: ig.math.Vec2
+    sides: ig.math.Vec4
+    wobble: Option<Wobble>
+}
+
+priv struct Wobble { noise: Fractal, warp: Warp, scale: f32, amount: f32 }
+
+priv fn Border.of(edges: Option<Edges>, frame: Frame, seed: u64) -> Option<Border> {
+    let .Some(e) = edges else { return .None }
+    let own = derive(seed, salt("edges"))
+    let wobble: Option<Wobble> = .None
+    if e.wobble is .Some(w) {
+        wobble = .Some(Wobble {
+            noise: Fractal.fbm(own.to_u32(), 3),
+            warp: Warp.new((own >> 32).to_u32(), 3, w.scale, w.amount * e.width * 0.5),
+            scale: w.scale, amount: w.amount,
+        })
+    }
+    .Some(Border { height: e.height, width: e.width, low: frame.origin, high: frame.far(), sides: e.sides, wobble })
+}
+
+/// The closeness at every sample of the row, and the (wobbled) width it is measured over there.
+priv fn Border.fill(b: Border, mut row: Row) {
+    let _ = std.slice.copy_from(mut row.u, row.x)
+    let _ = std.slice.copy_from(mut row.v, row.z)
+    if b.wobble is .Some(w) {
+        scale_down(mut row.u, w.scale)
+        scale_down(mut row.v, w.scale)
+        w.noise.sample_many(row.u, row.v, mut row.width)
+        for v in mut row.width { v = b.width * (1.0 + w.amount * v) }
+        let _ = std.slice.copy_from(mut row.u, row.x)
+        let _ = std.slice.copy_from(mut row.v, row.z)
+        w.warp.apply_many(mut row.u, mut row.v)
+    } else {
+        for v in mut row.width { v = b.width }
+    }
+    let k: u64 = 0
+    while k < row.edge.len() {
+        store8(b.closeness(load8(row.u, k), load8(row.v, k), max8(load8(row.width, k), all(1e-3))), mut row.edge, k)
+        k += LANES
+    }
+}
+
+/// Closeness at (displaced) points for a border `reach` wide there: to the nearest side, each side's by its share of the
+/// border, the most of them.
+@inline
+priv fn Border.closeness(b: Border, x: simd<f32, 8>, z: simd<f32, 8>, reach: simd<f32, 8>) -> simd<f32, 8> {
+    let west = x - all(b.low.x)
+    let east = all(b.high.x) - x
+    let north = z - all(b.low.y)
+    let south = all(b.high.y) - z
+    let s = b.sides
+    if s.x == 1.0 && s.y == 1.0 && s.z == 1.0 && s.w == 1.0 {
+        return near_side(min8(min8(west, east), min8(north, south)), reach)
+    }
+    max8(
+        max8(all(s.x) * near_side(west, reach), all(s.y) * near_side(east, reach)),
+        max8(all(s.z) * near_side(north, reach), all(s.w) * near_side(south, reach)),
+    )
+}
+
+@inline
+priv fn near_side(d: simd<f32, 8>, reach: simd<f32, 8>) -> simd<f32, 8> {
+    all(1.0) - smoothstep8(all(0.0), reach, max8(all(0.0), d))
+}

@@ -682,6 +682,29 @@ fn a_label_is_kept_within_its_parent() {
 }
 
 #[test]
+fn a_label_as_wide_as_its_parent_starts_where_it_does() {
+    // Wherever that is: the last place it fits, rounded, may come before the first.
+    let children: Vec<String> = (0..40)
+        .map(|i| {
+            format!(
+                r#"{{"id": "p{i}", "translate": [{}, 0],
+                     "style": {{"position": "absolute", "top": 0, "width": {}, "height": 60}},
+                     "children": [{{"id": "l{i}", "label": {{"group": "map", "around": [5, 5, 10]}},
+                                    "style": {{"position": "absolute", "width": "100%", "height": 10}}}}]}}"#,
+                0.1 + i as f32 * 0.37,
+                30 + i,
+            )
+        })
+        .collect();
+    let mut ui = ui_of(&children.join(","));
+    ui.frame(500.0, 500.0, &Values::new(), 0.0);
+    for i in 0..40 {
+        let ([x, _, w, _], ([px, _, pw, _], _)) = (landed(&ui, &format!("l{i}")).0, landed(&ui, &format!("p{i}")));
+        assert_eq!((x, w), (px, pw), "l{i}");
+    }
+}
+
+#[test]
 fn labels_keep_clear_of_those_placed_before_them_and_first_ones_go_first() {
     let mut ui = map_of(&[mark("p"), mark("q"), name("p", ""), name("q", r#", "first": "$q.lit""#)].join(","));
     let mut values = Values::new();

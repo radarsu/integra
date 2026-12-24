@@ -1,0 +1,246 @@
+/// Shattered meshes on the GPU: each fragment mesh's vertices in the renderer's format, a record of its fragment per
+/// vertex and its indices, uploaded once; the frame's objects as instances, seven vec4 each, the only bytes a frame;
+/// and per view the draws that show them, objects of one mesh side by side drawn together.
+///
+/// Every pass draws them as the scene's static meshes are drawn: the sun's cascades, the hero shadows, the prepass and
+/// the scene, lit, shadowed and weathered alike; what is drawn in world space takes its pattern from where each point
+/// was at rest, so patterns ride on the tumbling pieces.
+namespace ig.render
+
+/// What each vertex of a fragment mesh carries of its fragment (`FragmentIn` in `static_mesh/shatter.wgsl`).
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+priv struct FragmentRow { centroid: ig.math.Vec3, size: f32, index: u32 }
+
+/// A fragment mesh on the GPU, and what it is made again from on a new device.
+priv struct ShatterMesh {
+    vertices: ig.gpu.Buffer
+    fragments: ig.gpu.Buffer
+    indices: ig.gpu.Buffer
+    count: u32
+    shading: Shading
+    extent: ShatterExtent
+    /// Its vertices as they went to the GPU, their fragments and its indices.
+    vertex_bytes: Vec<u8>
+    rows: Vec<FragmentRow>
+    index_list: Vec<u32>
+}
+
+/// What a pass draws of them.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum ShatterPass { Scene, Prepass, Shadow }
+
+/// The pipeline a pass draws `shading` with.
+priv fn ShatterPass.pipe(pass: ShatterPass, shading: Shading) -> Pipe {
+    match pass {
+        .Scene => match shading {
+            .Stone => .ShatteredStone
+            .Ground => .ShatteredGround
+            .Built => .ShatteredBuilt
+            _ => .ShatteredPlain
+        }
+        .Prepass => if shading == .Built { .ShatteredBuiltPre } else { .ShatteredPre }
+        .Shadow => if shading == .Built { .ShatteredBuiltShadow } else { .ShatteredShadow }
+    }
+}
+
+/// Instances `from..to` of the frame's, all of one mesh.
+@derive(Copy)
+priv struct ShatterDraw { mesh: u32, from: u32, to: u32 }
+
+/// The renderer's shattered meshes and this frame's objects.
+pub struct Shatters {
+    /// By id: none or one, none once removed.
+    priv meshes: Vec<Vec<ShatterMesh>> = []
+    priv instances: InstanceBuffer
+    /// The frame's objects drawn, in mesh order: their data, their spheres, their meshes and whether they cast shadows.
+    priv order: Vec<u64> = []
+    priv rows: Vec<LaunchRow> = []
+    priv spheres: Vec<ig.math.Vec4> = []
+    priv mesh_of: Vec<u32> = []
+    priv casts: Vec<bool> = []
+    /// Per view (the camera's first, the shadow views after it), its draws.
+    priv draws: Vec<Vec<ShatterDraw>> = []
+}
+
+pub fn Shatters.new(mut core: Core) -> Shatters {
+    Shatters { instances: InstanceBuffer.new<LaunchRow>(mut core, "shattered instances") }
+}
+
+/// Puts a fractured mesh on the GPU, drawn `Plain`, `Stone` or `Ground`, each fragment's pieces moving as its object's
+/// [[Launch]] says. It stays valid until it is removed; ids are never reused.
+pub fn Shatters.upload(
+    mut s: Shatters, mut core: Core, fractured: ig.fracture.Fractured<MeshVertex>, shading: Shading,
+) -> ShatteredId requires shading == .Plain || shading == .Stone || shading == .Ground {
+    let bytes: Vec<u8> = []
+    if core.switches.packed_vertices {
+        bytes.resize_u8(fractured.vertices.len() * PACKED_VERTEX, 0)
+        pack_vertices(fractured.vertices, mut bytes)
+    } else {
+        bytes.resize_u8(fractured.vertices.len() * ig.gpu.Packed.size<MeshVertex>(), 0)
+        let _ = ig.gpu.put_all(fractured.vertices, mut bytes, 0)
+    }
+    s.add(mut core, fractured, move bytes, shading)
+}
+
+/// Puts a fractured building's mesh on the GPU: drawn and removed as any shattered mesh is. A piece is drawn whole
+/// wherever it is: no part in a [[Handover]].
+pub fn Shatters.upload_built(
+    mut s: Shatters, mut core: Core, fractured: ig.fracture.Fractured<BuiltVertex>,
+) -> ShatteredId {
+    let vertices: Vec<BuiltVertex> = []
+    for v in fractured.vertices { vertices.push(BuiltVertex { dressing: v.dressing & ~(0b11 << 25), ..v }) }
+    let bytes: Vec<u8> = []
+    if core.switches.packed_vertices {
+        bytes.resize_u8(vertices.len() * PACKED_BUILT, 0)
+        pack_built(vertices, mut bytes)
+    } else {
+        bytes.resize_u8(vertices.len() * ig.gpu.Packed.size<BuiltVertex>(), 0)
+        let _ = ig.gpu.put_all(vertices, mut bytes, 0)
+    }
+    s.add(mut core, fractured, move bytes, .Built)
+}
+
+priv fn Shatters.add<V: ig.fracture.Attributes>(
+    mut s: Shatters, mut core: Core, fractured: ig.fracture.Fractured<V>, move bytes: Vec<u8>, shading: Shading,
+) -> ShatteredId {
+    let n = fractured.vertices.len().to_u32()
+    assert fractured.indices.all(|i| i < n) && fractured.indices.len() % 3 == 0
+    let none = FragmentRow { centroid: ig.math.Vec3.ZERO, size: 0.0, index: 0 }
+    let rows: Vec<FragmentRow> = Vec.filled(n.to_u64(), none)
+    for i in 0..fractured.fragments.len() {
+        let f = fractured.fragments[i]
+        let row = FragmentRow { centroid: f.centroid, size: size_of_volume(f.volume), index: i.to_u32() }
+        for k in f.vertices.from..f.vertices.to { rows[k.to_u64()] = row }
+    }
+    let extent = ShatterExtent.of(fractured)
+    s.meshes.push([shatter_mesh(mut core, move bytes, move rows, fractured.indices.clone(), shading, extent)])
+    ShatteredId { index: s.meshes.len().to_u32() - 1 }
+}
+
+priv fn shatter_mesh(
+    mut core: Core, move vertex_bytes: Vec<u8>, move rows: Vec<FragmentRow>, move index_list: Vec<u32>
+    shading: Shading, extent: ShatterExtent,
+) -> ShatterMesh {
+    let vertices = shatter_buffer(mut core, "shattered vertices", ig.gpu.BufferUsage.VERTEX, vertex_bytes)
+    let fragments = shatter_buffer(mut core, "shattered fragments", ig.gpu.BufferUsage.VERTEX, rows)
+    let indices = shatter_buffer(mut core, "shattered indices", ig.gpu.BufferUsage.INDEX, index_list)
+    ShatterMesh {
+        vertices, fragments, indices, count: index_list.len().to_u32(), shading, extent
+        vertex_bytes: move vertex_bytes, rows: move rows, index_list: move index_list
+    }
+}
+
+/// A buffer is never empty: WebGPU binds none of zero bytes.
+priv fn shatter_buffer<T: ig.gpu.Packed>(mut core: Core, label: str, usage: u32, items: [T]) -> ig.gpu.Buffer {
+    if items.len() == 0 { core.buffer_of(label, usage, [0u32]) } else { core.buffer_of(label, usage, items) }
+}
+
+/// Frees a mesh's buffers; its id draws nothing afterwards.
+pub fn Shatters.remove(mut s: Shatters, mut core: Core, id: ShatteredId) {
+    if id.index.to_u64() >= s.meshes.len() { return }
+    for m in s.meshes[id.index.to_u64()] {
+        for buffer in [m.vertices, m.fragments, m.indices] { core.gpu.destroy_buffer(buffer) }
+    }
+    s.meshes[id.index.to_u64()].clear()
+}
+
+/// What culling knows of a mesh: none once removed.
+pub fn Shatters.extent(s: Shatters, id: ShatteredId) -> Option<ShatterExtent> {
+    let i = id.index.to_u64()
+    if i < s.meshes.len() && !s.meshes[i].is_empty() { .Some(s.meshes[i][0].extent) } else { .None }
+}
+
+/// Everything `lost` held, made again on this renderer's device: its ids still name the same meshes.
+pub fn Shatters.take_over(mut s: Shatters, mut core: Core, move lost: Shatters) {
+    s.meshes.clear()
+    for held in mut lost.meshes {
+        let made: Vec<ShatterMesh> = []
+        for m in mut held {
+            made.push(shatter_mesh(
+                mut core, std.mem.take(mut m.vertex_bytes), std.mem.take(mut m.rows), std.mem.take(mut m.index_list)
+                m.shading, m.extent
+            ))
+        }
+        s.meshes.push(move made)
+    }
+}
+
+/// The frame's objects, culled for each of `views` views by `sees(view, centre, radius)`: the camera's (0) draws every
+/// object it sees, the shadow views after it those that cast shadows. Objects not yet started, gone by their age, or of
+/// a mesh no longer held are left out.
+pub fn Shatters.prepare(
+    mut s: Shatters, mut core: Core, items: [Shattered], views: u64, sees: |u64, ig.math.Vec3, f32| -> bool,
+) {
+    s.order.clear()
+    s.rows.clear()
+    s.spheres.clear()
+    s.mesh_of.clear()
+    s.casts.clear()
+    for i in 0..items.len() {
+        let item = items[i]
+        if s.extent(item.mesh) == .None || !(item.age >= 0.0 && item.age < item.launch.end()) { continue }
+        s.order.push(item.mesh.index.to_u64() << 32 | i)
+    }
+    s.order.sort_unstable()
+    for key in s.order {
+        let item = items[key & 0xffff_ffff]
+        s.rows.push(item.launch.row(item.age))
+        s.spheres.push(item.sphere(s.meshes[key >> 32][0].extent))
+        s.mesh_of.push(item.mesh.index)
+        s.casts.push(item.launch.shadows)
+    }
+    while s.draws.len() < views { s.draws.push([]) }
+    s.draws.truncate(views)
+    for v in 0..views {
+        s.draws[v].clear()
+        for k in 0..s.spheres.len() {
+            if v > 0 && !s.casts[k] || !sees(v, xyz(s.spheres[k]), s.spheres[k].w) { continue }
+            let at = k.to_u32()
+            let last = s.draws[v].len()
+            if last > 0 && s.draws[v][last - 1].mesh == s.mesh_of[k] && s.draws[v][last - 1].to == at {
+                s.draws[v][last - 1].to = at + 1
+            } else {
+                s.draws[v].push(.{ mesh: s.mesh_of[k], from: at, to: at + 1 })
+            }
+        }
+    }
+    let _ = s.instances.upload(mut core, s.rows)
+}
+
+/// The draws view `view` takes this frame: one a run of objects of one mesh, 0 when it shows none.
+pub fn Shatters.draw_count(s: Shatters, view: u64) -> u64 { if view < s.draws.len() { s.draws[view].len() } else { 0 } }
+
+/// Hands `take` the sphere (centre, radius) of each object view `view` draws.
+pub fn Shatters.spheres_in(s: Shatters, view: u64, take: |ig.math.Vec4|) {
+    if view >= s.draws.len() { return }
+    for d in s.draws[view] { for k in d.from..d.to { take(s.spheres[k.to_u64()]) } }
+}
+
+/// View `view`'s draws in the open pass, a `which`.
+pub fn Shatters.draw(
+    s: Shatters, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler
+    which: ShatterPass, view: u64,
+) {
+    if view >= s.draws.len() { return }
+    for d in s.draws[view] {
+        for m in s.meshes[d.mesh.to_u64()] {
+            if core.pipe(which.pipe(m.shading)) is .Some(pipeline) {
+                bound.pipeline(mut pass, pipeline)
+                bound.vertices(mut pass, 0, m.vertices)
+                bound.vertices(mut pass, 1, m.fragments)
+                bound.vertices(mut pass, 2, s.instances.buffer)
+                bound.indices(mut pass, m.indices, .Uint32)
+                pass.draw_indexed(m.count, d.to - d.from, 0, 0, d.from)
+                let instances = (d.to - d.from).to_u64()
+                profiler.draw(m.count.to_u64() / 3 * instances, instances)
+            }
+        }
+    }
+}
+
+pub fn Shatters.walk(s: Shatters, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for held in s.meshes {
+        for m in held { for buffer in [m.vertices, m.fragments, m.indices] { walk.buffer(gpu, .Meshes, buffer) } }
+    }
+    walk.buffer(gpu, .Frame, s.instances.buffer)
+}

@@ -1,0 +1,256 @@
+/// A tile: the floors of a square of columns (its core) and of the band round it (its margin), found from
+/// the world's solids and ground ([[build]]), and the gaps jumped across them.
+///
+/// **Columns, runs and floors.** Every column is the upright line through a cell's middle. What is solid
+/// on it is a list of runs (each hull's part of the line, and the ground's runs), sorted and merged where
+/// they touch. A hull thinner than a cell that lies between two lines (a thin wall, a rail) stands on the
+/// cell its middle is in, asked at its point nearest that cell's line: nothing solid slips through the
+/// grid. Every merged run's top is a floor, with the room over it up to the next run's bottom (a storey's
+/// floor and its ceiling, a roof, a bridge over a road: a column has as many floors as it has runs). The
+/// floors of a column are a pure function of what stands on that line alone, so the same column seen from
+/// two tiles (one's core, the other's margin) has the same floors to the bit.
+namespace ig.navigation
+
+/// The most floors a column keeps (the lowest ones).
+priv const MOST_FLOORS: u64 = 15
+/// Runs closer than this are one run (no room to stand between them), metres.
+priv const MERGE: f32 = 0.05
+/// A gap is jumped from a floor to one no higher or lower than this, metres.
+priv const JUMP_RISE: f32 = 1.0
+/// What lies in a gap is at least this far under the floor jumped from, metres (else it is walked or
+/// dropped onto, not jumped over).
+priv const JUMP_DIP: f32 = 1.0
+/// The room a jump's arc needs over the floor it leaves, metres: a gap under a wall or a ceiling is no
+/// gap.
+priv const JUMP_ARC: f32 = 1.8
+
+/// A floor: the top of a run, the room over it, and how far down its run goes.
+@derive(Copy)
+priv struct Floor { y: f32, room: f32, base: f32, surface: u8, u: u8, v: u8 }
+
+/// A gap jumped in a straight line: from a floor of one column to one of another, `cells` columns apart
+/// along x or z.
+@derive(Copy)
+priv struct Jump { from: u32, to: u32, cells: u32 }
+
+/// The floors of a tile's window (its core and margin), column by column.
+priv struct Tile {
+    coord: ig.math.Coord = ig.math.Coord {}
+    /// The global column of the window's first, and how many columns it is across.
+    origin: ig.math.Coord = ig.math.Coord {}
+    width: i32 = 0
+    /// How wide a column is, metres.
+    cell: f32 = 0.0
+    /// Column `c`'s floors are `floors[starts[c]..starts[c + 1]]`, bottom up.
+    starts: Vec<u32> = []
+    floors: Vec<Floor> = []
+    /// Gaps jumped from a floor of the core, each floor's jumps together, in floor order.
+    jumps: Vec<Jump> = []
+    /// What it was built from, as one number: the same for the same words of [[Source.inputs]].
+    id: u64 = 0
+    /// Another tile kept at the same coordinates, built from other words ([[NOWHERE]]: none).
+    other: u32 = NOWHERE
+    /// The first of the layers laid over it.
+    layers: u32 = NOWHERE
+    used: u64 = 0
+    kept: bool = true
+}
+
+/// The floors of window column `c`, as indices into `floors`: from the first up to the second.
+@inline priv fn column(t: Tile, c: u64) -> (u64, u64) { (t.starts[c].to_u64(), t.starts[c + 1].to_u64()) }
+
+/// The window column `(u, v)`.
+@inline priv fn column_of(t: Tile, u: i32, v: i32) -> u64 { (v * t.width + u).to_u64() }
+
+/// Whether `(u, v)` is in the window.
+@inline priv fn in_window(t: Tile, u: i32, v: i32) -> bool { u >= 0 && v >= 0 && u < t.width && v < t.width }
+
+/// The area of tile `coord`'s window.
+priv fn window(config: Config, coord: ig.math.Coord) -> Area {
+    let first = window_first(config, coord)
+    let width = config.tile.to_i32() + 2 * config.margin().to_i32()
+    let cell = config.cell
+    Area {
+        min: ig.math.vec2(first.i.to_f32() * cell, first.j.to_f32() * cell),
+        max: ig.math.vec2((first.i + width).to_f32() * cell, (first.j + width).to_f32() * cell),
+    }
+}
+
+/// The global column of the first of tile `coord`'s window.
+@inline
+priv fn window_first(config: Config, coord: ig.math.Coord) -> ig.math.Coord {
+    let t = config.tile.to_i32()
+    let m = config.margin().to_i32()
+    ig.math.coord(coord.i * t - m, coord.j * t - m)
+}
+
+/// What building tiles works in, kept so that building another allocates only what it keeps.
+priv struct Quarry {
+    hulls: Vec<ig.spatial.Hull> = []
+    /// Every run with its window column, as found, then column by column.
+    found: Vec<(u32, Run)> = []
+    runs: Vec<Run> = []
+    starts: Vec<u32> = []
+}
+
+/// The columns along one axis a hull from `lo` to `hi` stands on, less `origin` and kept to the window: those
+/// whose middles it spans, or, where it is thinner than a column and lies between two middles (a thin wall,
+/// a rail), the one its own middle is in.
+@inline
+priv fn stood_on(lo: f32, hi: f32, origin: i32, width: i32, cell: f32) -> (i32, i32) {
+    let first = (lo / cell - 0.5).ceil().to_i32()
+    let last = (hi / cell - 0.5).floor().to_i32()
+    if first > last {
+        first = column_at((lo + hi) * 0.5, cell)
+        last = first
+    }
+    let from = first.saturating_sub(origin)
+    let to = last.saturating_sub(origin)
+    (if from > 0 { from } else { 0 }, if to < width - 1 { to } else { width - 1 })
+}
+
+/// `x` kept to `lo..hi`.
+@inline priv fn held(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// Tile `coord` of `source`, built from the words numbered `id`.
+priv fn build<S: Source>(config: Config, coord: ig.math.Coord, source: S, id: u64, mut q: Quarry) -> Tile {
+    let cell = config.cell
+    let origin = window_first(config, coord)
+    let width = config.tile.to_i32() + 2 * config.margin().to_i32()
+    let columns = (width * width).to_u64()
+    q.hulls.clear()
+    q.found.clear()
+    Source.solids(source, window(config, coord), mut q.hulls)
+    for h in q.hulls {
+        let b = h.bounds
+        let (u0, u1) = stood_on(b.min.x, b.max.x, origin.i, width, cell)
+        let (v0, v1) = stood_on(b.min.z, b.max.z, origin.j, width, cell)
+        for v in v0..=v1 {
+            let z = held(mid(origin.j + v, cell), b.min.z, b.max.z)
+            for u in u0..=u1 {
+                let x = held(mid(origin.i + u, cell), b.min.x, b.max.x)
+                if h.column(x, z) is .Some((bottom, top)) { q.found.push(((v * width + u).to_u32(), Run { bottom, top })) }
+            }
+        }
+    }
+    Source.ground(source, Columns { first: origin, width: width.to_u32(), cell }, mut q.found)
+    by_column(mut q, columns)
+    let t = Tile { coord, origin, width, cell, id }
+    t.starts.reserve(columns + 1)
+    t.floors.reserve(columns + columns / 4)
+    for c in 0..columns {
+        t.starts.push(t.floors.len().to_u32())
+        let u = (c % width.to_u64()).to_u8()
+        let v = (c / width.to_u64()).to_u8()
+        add_floors(mut q.runs, q.starts[c].to_u64(), q.starts[c + 1].to_u64(), u, v, mut t.floors)
+    }
+    t.starts.push(t.floors.len().to_u32())
+    find_jumps(mut t, config.tile.to_i32(), config.margin().to_i32())
+    t
+}
+
+/// The runs found, column by column, each column's in the order they were found.
+priv fn by_column(mut q: Quarry, columns: u64) {
+    q.starts.clear()
+    for _ in 0..columns + 1 { q.starts.push(0) }
+    for f in q.found { q.starts[f.0.to_u64() + 1] += 1 }
+    for c in 0..columns { q.starts[c + 1] += q.starts[c] }
+    q.runs.clear()
+    for _ in 0..q.found.len() { q.runs.push(Run { bottom: 0.0, top: 0.0 }) }
+    // Each column's start is moved along as it fills, and is the next one's when it is full.
+    for f in q.found {
+        let c = f.0.to_u64()
+        q.runs[q.starts[c].to_u64()] = f.1
+        q.starts[c] += 1
+    }
+    for back in 0..columns { q.starts[columns - back] = q.starts[columns - back - 1] }
+    q.starts[0] = 0
+}
+
+/// Whether run `a` goes under run `b`: by its bottom, then its top.
+@inline
+priv fn under(a: Run, b: Run) -> bool {
+    let x = ig.spatial.total_order(a.bottom)
+    let y = ig.spatial.total_order(b.bottom)
+    x < y || (x == y && ig.spatial.total_order(a.top) < ig.spatial.total_order(b.top))
+}
+
+/// The floors of one column's `runs[from..to]` (sorted, then merged in place), appended to `floors`.
+priv fn add_floors(mut runs: Vec<Run>, from: u64, to: u64, u: u8, v: u8, mut floors: Vec<Floor>) {
+    for i in from + 1..to {
+        let r = runs[i]
+        let k = i
+        while k > from && under(r, runs[k - 1]) {
+            runs[k] = runs[k - 1]
+            k -= 1
+        }
+        runs[k] = r
+    }
+    let n = from
+    for i in from..to {
+        let r = runs[i]
+        if !(r.top >= r.bottom) { continue }
+        if n > from && r.bottom <= runs[n - 1].top + MERGE {
+            if r.top > runs[n - 1].top {
+                runs[n - 1].top = r.top
+                runs[n - 1].surface = r.surface
+            } else if r.top == runs[n - 1].top {
+                runs[n - 1].surface &= r.surface
+            }
+        } else {
+            runs[n] = r
+            n += 1
+        }
+    }
+    for i in from..std.num.min(n, from + MOST_FLOORS) {
+        let r = runs[i]
+        let room = if i + 1 < n { runs[i + 1].bottom - r.top } else { std.f32.INFINITY }
+        floors.push(Floor { y: r.top, room, base: r.bottom, surface: r.surface, u, v })
+    }
+}
+
+/// Whether every floor of column `c` lies far enough under height `y` to be jumped over from there, with
+/// the room for an arc over it.
+@inline
+priv fn gap_under(t: Tile, c: u64, y: f32) -> bool {
+    let (a, b) = column(t, c)
+    for g in a..b {
+        let f = t.floors[g]
+        if !(f.y < y - JUMP_DIP && f.y + f.room > y + JUMP_ARC) { return false }
+    }
+    true
+}
+
+/// Every gap jumped from a floor of the core (`size` columns across, inside a margin `m` wide): along x
+/// and z both ways, over columns whose floors all lie [[JUMP_DIP]] under it with the room for an arc over
+/// them, to the first column with a floor within [[JUMP_RISE]] of it, at most the margin away.
+priv fn find_jumps(mut t: Tile, size: i32, m: i32) {
+    for v in m..m + size {
+        for u in m..m + size {
+            let (first, last) = column(t, column_of(t, u, v))
+            for f in first..last {
+                let y = t.floors[f].y
+                for d in 0u64..4 {
+                    let way = AROUND[d]
+                    if !gap_under(t, column_of(t, u + way.i, v + way.j), y) { continue }
+                    for k in 2..=m {
+                        let c = column_of(t, u + way.i * k, v + way.j * k)
+                        let to = landing_near(t, c, y)
+                        if to != NOWHERE { t.jumps.push(Jump { from: f.to_u32(), to, cells: k.to_u32() }) }
+                        if to != NOWHERE || !gap_under(t, c, y) { break }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The lowest floor of column `c` a jump from height `y` lands on, [[NOWHERE]] if none.
+@inline
+priv fn landing_near(t: Tile, c: u64, y: f32) -> u32 {
+    let (a, b) = column(t, c)
+    for g in a..b {
+        if (t.floors[g].y - y).abs() <= JUMP_RISE && t.floors[g].room > JUMP_ARC * 0.5 { return g.to_u32() }
+    }
+    NOWHERE
+}

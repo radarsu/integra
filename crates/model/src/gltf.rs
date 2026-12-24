@@ -370,7 +370,6 @@ impl Doc<'_> {
     fn asset(&self) -> Result<MeshAsset, String> {
         let doc = self.doc;
         let nodes = arr(doc, "nodes");
-        // World matrices and parents.
         let mut parent = vec![None; nodes.len()];
         for (i, node) in nodes.iter().enumerate() {
             for c in arr(node, "children") {
@@ -379,26 +378,27 @@ impl Doc<'_> {
                 }
             }
         }
-        let mut world: Vec<Option<Mat4>> = vec![None; nodes.len()];
-        fn world_of(
-            i: usize,
-            nodes: &[Value],
-            parent: &[Option<usize>],
-            world: &mut Vec<Option<Mat4>>,
-            depth: usize,
-        ) -> Mat4 {
-            if let Some(m) = world[i] {
-                return m;
+        // How many nodes stand above each: a tree, so fewer than there are.
+        let mut depth = vec![0; nodes.len()];
+        for n in 0..nodes.len() {
+            let mut up = parent[n];
+            while let Some(p) = up {
+                if depth[n] == nodes.len() {
+                    return Err(format!("node {n} is its own ancestor"));
+                }
+                depth[n] += 1;
+                up = parent[p];
             }
-            let local = local_matrix(&nodes[i]);
-            let m = match parent[i] {
-                Some(p) if depth < 256 => mat_mul(&world_of(p, nodes, parent, world, depth + 1), &local),
-                _ => local,
-            };
-            world[i] = Some(m);
-            m
         }
-        let worlds: Vec<Mat4> = (0..nodes.len()).map(|i| world_of(i, nodes, &parent, &mut world, 0)).collect();
+        // World matrices, parents before children.
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by_key(|&n| depth[n]);
+        let mut worlds: Vec<Mat4> = nodes.iter().map(local_matrix).collect();
+        for n in order {
+            if let Some(p) = parent[n] {
+                worlds[n] = mat_mul(&worlds[p], &worlds[n]);
+            }
+        }
 
         // Joints: every node any skin names, ordered parents first.
         let skins = arr(doc, "skins");
@@ -414,15 +414,7 @@ impl Doc<'_> {
                 }
             }
         }
-        let depth = |mut n: usize| {
-            let mut d = 0;
-            while let Some(p) = parent[n] {
-                n = p;
-                d += 1;
-            }
-            d
-        };
-        joint_nodes.sort_by_key(|&n| (depth(n), n));
+        joint_nodes.sort_by_key(|&n| (depth[n], n));
         let joint_of_node: HashMap<usize, usize> = joint_nodes.iter().enumerate().map(|(j, &n)| (n, j)).collect();
         let mut joints = Vec::new();
         for &n in &joint_nodes {
@@ -885,5 +877,71 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
         Ok(Image { width: info.width as u32, height: info.height as u32, rgba })
     } else {
         Err("not a PNG or JPEG".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A `.glb` of one triangle, placed by `nodes`, whose joints are those of a skin of `joints`.
+    fn triangle(nodes: Value, joints: &[usize]) -> Vec<u8> {
+        let corners: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut bin: Vec<u8> = corners.iter().flat_map(|c| c.to_le_bytes()).collect();
+        bin.extend([0u16, 1, 2, 0].iter().flat_map(|i| i.to_le_bytes()));
+        let doc = json!({
+            "nodes": nodes,
+            "skins": [{ "joints": joints }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }, { "buffer": 0, "byteOffset": 36, "byteLength": 8 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                          { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }]
+        });
+        let mut text = doc.to_string().into_bytes();
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let mut out = b"glTF".to_vec();
+        for word in [2, (28 + text.len() + bin.len()) as u32, text.len() as u32, 0x4E4F534A] {
+            out.extend(word.to_le_bytes());
+        }
+        out.extend(&text);
+        for word in [bin.len() as u32, 0x004E4942] {
+            out.extend(word.to_le_bytes());
+        }
+        out.extend(&bin);
+        out
+    }
+
+    /// Nodes that hold each other in a ring stand nowhere: the file is refused, whether or not the ring
+    /// (or what is under it) is a skin's.
+    #[test]
+    fn a_node_that_is_its_own_ancestor_is_refused() {
+        for (nodes, joints) in [
+            (json!([{ "mesh": 0, "children": [1] }, { "children": [0] }]), vec![]),
+            (json!([{ "children": [0] }, { "mesh": 0 }]), vec![0]),
+            // Under a ring, not in it.
+            (json!([{ "children": [1] }, { "children": [0, 2] }, { "mesh": 0 }]), vec![2]),
+        ] {
+            let refused = parse_glb(&triangle(nodes.clone(), &joints)).expect_err("a ring of nodes");
+            assert!(refused.contains("is its own ancestor"), "{nodes}: {refused}");
+        }
+    }
+
+    /// Every node above one moves it, however many there are: the last of a chain of 1,000, listed
+    /// deepest first, each a millimetre above the one that holds it.
+    #[test]
+    fn a_deep_chain_of_nodes_moves_its_last_by_all_of_them() {
+        let mut nodes = vec![json!({ "mesh": 0, "translation": [0, 0, 1] })];
+        for held in 0..1000 {
+            nodes.push(json!({ "name": format!("link {held}"), "translation": [0, 0.001, 0], "children": [held] }));
+        }
+        let read = parse_glb(&triangle(json!(nodes), &[1, 500])).unwrap();
+        let first = read.primitives[0].positions[0];
+        assert!((first - V3::new(0.0, 1.0, 1.0)).length() < 1e-4, "{first:?}");
+        // The skin's two joints stand in it, the higher first and the lower's parent.
+        let at: Vec<(Option<usize>, f32)> = read.joints.iter().map(|j| (j.parent, j.at.y)).collect();
+        assert!(at[0].0.is_none() && at[1].0 == Some(0), "{at:?}");
+        assert!((at[0].1 - 0.501).abs() < 1e-4 && (at[1].1 - 1.0).abs() < 1e-4, "{at:?}");
     }
 }

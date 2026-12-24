@@ -1,0 +1,387 @@
+/// How the ground looks, sample by sample, as everything drawn on it reads it: its colours, what it is made of, the sky it
+/// sees, and its meshes with all of that baked in.
+namespace ig.terrain
+
+/// The ground's look at every sample: colour (linear RGB), material weights (rock, soil, grass, paving) and sky occlusion.
+/// Plain data, worked out where there is time for it and handed over.
+@derive(Eq, Show, std.Json)
+pub struct Appearance {
+    pub colors: Grid<ig.math.Vec3>
+    pub materials: Grid<ig.math.Vec4>
+    pub occlusion: Grid<f32>
+}
+
+/// A ground vertex's `params` from its material weights, as the renderer's ground shading reads them: rock less paving,
+/// soil, grass. Rock and paving share the first (rock positive, paving negative): no zone is made of both (the recipe
+/// refuses it), so they only meet where one zone's ground softens into another's.
+@inline pub fn ground_params(m: ig.math.Vec4) -> ig.math.Vec3 { ig.math.vec3(m.x - m.w, m.y, m.z) }
+
+/// A grid at a place in a cell, its four samples weighted by how near they are.
+@inline
+priv fn mixed_at<T: std.Copy + ig.math.Point + std.Storable>(g: Grid<T>, at: Spot) -> T {
+    let k = g.index(at.i, at.j)
+    let near = ig.math.Point.weigh(
+        g.data[k].clone(), (1.0 - at.fx) * (1.0 - at.fz), g.data[k + 1].clone(), at.fx * (1.0 - at.fz)
+    )
+    let next = ig.math.Point.weigh(near, 1.0, g.data[k + g.nx].clone(), (1.0 - at.fx) * at.fz)
+    ig.math.Point.weigh(next, 1.0, g.data[k + g.nx + 1].clone(), at.fx * at.fz)
+}
+
+/// One 3×3 pass that softens one-sample steps (between zones): the weighted mean of a sample (weight 2) and its neighbours
+/// on the map (weight 1 each), a sum divided by its weights with `over`.
+priv fn softened<T: std.Copy + ig.math.Point + std.Storable>(g: Grid<T>, over: (T, f32) -> T) -> Grid<T> {
+    let nx = g.nx
+    let d = g.data
+    let soft: Vec<T> = Vec.with_capacity(d.len())
+    for j in 0..g.nz {
+        for i in 0..nx {
+            let k = j * nx + i
+            let sum = ig.math.Point.weigh(d[k].clone(), 0.0, d[k].clone(), 0.0)
+            let count: f32 = 0.0
+            for b in (if j > 0 { j - 1 } else { 0 })..std.num.min(j + 2, g.nz) {
+                for a in (if i > 0 { i - 1 } else { 0 })..std.num.min(i + 2, nx) {
+                    let w = if a == i && b == j { 2.0 } else { 1.0 }
+                    sum = ig.math.Point.weigh(sum, 1.0, d[b * nx + a].clone(), w)
+                    count += w
+                }
+            }
+            soft.push(over(sum, count))
+        }
+    }
+    Grid { nx, nz: g.nz, data: soft }
+}
+
+/// A zone's two colours (one of them twice, where it has one), mixed in patches.
+@derive(Copy)
+priv struct Pair { a: ig.math.Vec3, b: ig.math.Vec3 }
+
+priv fn Pair.of(colors: Vec<str>) -> Pair {
+    let a = color_or_missing(colors[0])
+    Pair { a, b: if colors.len() > 1 { color_or_missing(colors[1]) } else { a } }
+}
+
+/// The colour of every sample: its zone's colours mixed in patches, brightness varied a little, softened across zone
+/// borders.
+pub fn Land.colors(land: Land) -> Grid<ig.math.Vec3> {
+    let frame = land.ground.frame
+    let nx = frame.nx
+    let near = land.recipe.zones.rules.map({ z => Pair.of(z.colors) })
+    // Where the ramp reaches 1, each zone is drawn in its far colours (its own without them).
+    let far = land.recipe.zones.rules.map({ z => if z.far is .Some(colors) { Pair.of(colors) } else { Pair.of(z.colors) } })
+    let patches = Fractal.fbm(derive(land.seed, salt("color patches")).to_u32(), 3)
+    let grain = Fractal.fbm(derive(land.seed, salt("color grain")).to_u32(), 2)
+    let scale = land.recipe.zones.patches
+    let colors: Vec<ig.math.Vec3> = Vec.with_capacity(nx * frame.nz)
+    let patch: Vec<f32> = Vec.filled(nx, 0.0)
+    let grains: Vec<f32> = Vec.filled(nx, 0.0)
+    // A row at a time, both noises sampled for the whole row at once.
+    let patch_xs = Vec.from_fn(nx, { i => frame.position(i, 0).x / scale })
+    let grain_xs = Vec.from_fn(nx, { i => frame.position(i, 0).x * 0.7 })
+    for j in 0..frame.nz {
+        let z = frame.position(0, j).y
+        patches.sample_many(patch_xs, Vec.filled(nx, z / scale), mut patch)
+        grain.sample_many(grain_xs, Vec.filled(nx, z * 0.7), mut grains)
+        for i in 0..nx {
+            let k = j * nx + i
+            let zone = land.zones.data[k].to_u64()
+            let pair = near[zone]
+            if land.ramp is .Some(ramp) {
+                pair = Pair { a: pair.a.lerp(far[zone].a, ramp.data[k]), b: pair.b.lerp(far[zone].b, ramp.data[k]) }
+            }
+            colors.push(pair.a.lerp(pair.b, ig.math.smoothstep(-0.35, 0.35, patch[i])).scale(1.0 + 0.07 * grains[i]))
+        }
+    }
+    softened(Grid { nx, nz: frame.nz, data: colors }) { v, n => v.over(n) }
+}
+
+/// The ground's appearance: zone colours and materials softened across borders, paler on ridges and darker in gullies
+/// ([[Land.convexity]]); occlusion from the land's own horizon ([[Land.horizon]]); under the crowns of `props` (layers with
+/// a canopy) shade, and leaf litter instead of turf; damp, darker ground just above the waterline; bare earth showing on
+/// steep grassy slopes; then the recipe's pigments painted over it.
+pub fn Land.appearance(land: Land, props: Props) -> Appearance {
+    let weights = land.recipe.zones.rules.map({ z => z.material.weights() })
+    let materials = softened(Grid {
+        nx: land.zones.nx, nz: land.zones.nz, data: land.zones.data.map({ zone => weights[zone.to_u64()] }),
+    }) { v, n => v.over(n) }
+    let colors = land.colors()
+    let occlusion = land.horizon()
+    let convexity = land.convexity()
+    for k in 0..colors.len() {
+        let m = materials.data[k]
+        // Relief that reads from afar: ridges and spurs paler (weathered, dry), gullies and hollows darker (damp, debris,
+        // shade), most where the ground is bare.
+        let bare = (m.x + m.w + 0.5 * m.y).min(1.0)
+        let c = colors.data[k].scale(1.0 + (convexity.data[k] / 2.0).clamp(-1.0, 1.0) * (0.1 + 0.2 * bare))
+        // Damp ground at the waterline; earth through turf on steep slopes.
+        let shore = land.hydrology.shore.data[k]
+        if land.hydrology.lake.data[k] == 0 && shore < 1.6 {
+            c = c.scale(1.0 - 0.35 * (1.0 - ig.math.smoothstep(0.2, 1.6, shore)))
+        }
+        colors.data[k] = c
+        let earth = ig.math.smoothstep(0.5, 0.95, land.slope.data[k]) * 0.6 * m.z
+        materials.data[k] = ig.math.Vec4 { z: m.z - earth, y: m.y + earth, ..m }
+    }
+    let look = Appearance { colors, materials, occlusion }
+    if props.layers.any({ l => l.canopy > 0.0 }) { look.shade_under(land.ground.frame, props) }
+    if !land.recipe.pigments.is_empty() { look.paint(land, Shade.of(land, props)) }
+    look
+}
+
+/// The ground under the crowns of `props`: less sky, litter for turf, and browner and darker for the needles and old leaves.
+priv fn Appearance.shade_under(mut look: Appearance, frame: Frame, props: Props) {
+    let shade = frame.grid(0.0f32)
+    for prop in props.items {
+        let r = props.layers[prop.layer.to_u64()].canopy * prop.scale
+        if props.layers[prop.layer.to_u64()].canopy <= 0.0 { continue }
+        let trunk = ig.math.vec2(prop.x, prop.z)
+        frame.each_near(trunk, r * 1.35, { i, j, p =>
+            let s = 1.0 - ig.math.smoothstep(r * 0.35, r * 1.35, p.distance(trunk))
+            let k = shade.index(i, j)
+            shade.data[k] = 1.0 - (1.0 - shade.data[k]) * (1.0 - s * 0.7)
+        })
+    }
+    for k in 0..shade.len() {
+        let s = shade.data[k]
+        if s <= 0.0 { continue }
+        look.occlusion.data[k] *= 1.0 - 0.3 * s
+        let m = look.materials.data[k]
+        let litter = m.z * 0.75 * s
+        look.materials.data[k] = ig.math.Vec4 { z: m.z - litter, y: m.y + litter, ..m }
+        look.colors.data[k] = look.colors.data[k].mul(ig.math.vec3(1.0 - 0.18 * s, 1.0 - 0.3 * s, 1.0 - 0.4 * s))
+    }
+}
+
+/// How light a colour is, never 0.
+@inline priv fn luma(c: ig.math.Vec3) -> f32 { (0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z).max(1e-5) }
+
+/// The recipe's pigments, in order, painted over the ground's colours (see [[Pigment]]): each sample's hue drawn towards
+/// the pigment's where its zone, site, material and patches agree.
+priv fn Appearance.paint(mut look: Appearance, land: Land, shade: Shade) {
+    let frame = land.ground.frame
+    for index in 0..land.recipe.pigments.len() {
+        let pigment = land.recipe.pigments[index]
+        let tone = color_or_missing(pigment.color)
+        let zones = land.recipe.zones.rules.map({ z =>
+            if pigment.zones.is_empty() { 1.0 } else { pigment.zones.lookup(z.name) ?? 0.0 }
+        })
+        let noise = Fractal.fbm(derive(land.seed, salt("pigment $index ${pigment.name}")).to_u32(), 4)
+        // Along the streaks' length the noise is stretched out.
+        let angle: f32 = if pigment.patches is .Some(p) { p.angle } else { 0.0 }
+        let (sin, cos) = ig.math.sin_cos(angle * ONE_DEGREE)
+        for k in 0..look.colors.len() {
+            let zone = zones[land.zones.data[k].to_u64()]
+            if zone <= 0.0 { continue }
+            let m = look.materials.data[k]
+            let on = if pigment.materials is .Some(w) { clamp01(m.x * w.x + m.y * w.y + m.z * w.z) } else { 1.0 }
+            if on <= 0.0 { continue }
+            let (i, j) = look.colors.coords(k)
+            let suit = pigment.ecology.suit(shade.offer_at_sample(land, i, j))
+            if suit <= 0.0 { continue }
+            let patch: f32 = 1.0
+            if pigment.patches is .Some(p) {
+                let at = frame.position(i, j)
+                let u = at.x * cos + at.y * sin
+                let v = -at.x * sin + at.y * cos
+                patch = ig.math.smoothstep(p.cover.low, p.cover.high, noise.sample(u / (p.scale * p.stretch), v / p.scale))
+            }
+            let t = pigment.amount * zone * on * suit * patch * land.ramp_weight(pigment.ramp, k)
+            if t <= 0.0 { continue }
+            let c = look.colors.data[k]
+            let keep = luma(c) / luma(tone)
+            look.colors.data[k] = c.lerp(tone.scale(keep + (1.0 - keep) * pigment.value), t)
+        }
+    }
+}
+
+/// In radians.
+priv const ONE_DEGREE: f32 = 0.017453292519943295
+
+/// The eight ways to a sample's neighbours, all round.
+priv const WAYS: [(i64, i64); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+
+/// `k + step` kept to a line of `n` samples.
+@inline
+priv fn step_within(k: u64, step: i64, n: u64) -> u64 { std.num.clamp(k.to_i64() + step, 0i64, n.to_i64() - 1).to_u64() }
+
+/// How far each sample stands above (positive: ridges, spurs, knolls) or below (gullies, hollows) the land around it,
+/// metres: its height less the mean of rings 2 m and 6 m out.
+pub fn Land.convexity(land: Land) -> Grid<f32> {
+    let frame = land.ground.frame
+    let heights = land.ground.heights
+    let nx = frame.nx
+    let rings: [(f32, f32); 2] = [(2.0, 0.6), (6.0, 0.4)]
+    let out = frame.grid(0.0f32)
+    let sum: Vec<f32> = Vec.filled(nx, 0.0)
+    for (distance, weight) in rings {
+        let r = std.num.max((distance / frame.cell).round().to_i64(), 1)
+        // Off the map, the nearest sample on it: a row's first and last `edge` of them reach for those.
+        let edge = std.num.min(r.to_u64(), nx)
+        for j in 0..frame.nz {
+            std.slice.fill(mut sum, 0.0)
+            for (dx, dz) in WAYS {
+                let start = step_within(j, dz * r, frame.nz) * nx
+                let row = heights.data[start..start + nx]
+                for i in 0..edge { sum[i] += row[step_within(i, dx * r, nx)] }
+                if 2 * edge < nx {
+                    let from = (edge.to_i64() + dx * r).to_u64()
+                    add_run(mut sum.slice_mut(edge, nx - edge), row[from..from + nx - 2 * edge])
+                }
+                for i in std.num.max(edge, nx - edge)..nx { sum[i] += row[step_within(i, dx * r, nx)] }
+            }
+            let at = j * nx
+            for i in 0..nx { out.data[at + i] += (heights.data[at + i] - sum[i] / 8.0) * weight }
+        }
+    }
+    out
+}
+
+/// Add each of `more` to its own of `sum`.
+priv fn add_run(mut sum: [f32], more: [f32]) {
+    let i: u64 = 0
+    while i + LANES <= sum.len() {
+        store8(load8(sum, i) + load8(more, i), mut sum, i)
+        i += LANES
+    }
+    while i < sum.len() {
+        sum[i] += more[i]
+        i += 1
+    }
+}
+
+/// How much of the sky each sample sees past the land around it: in eight directions, the highest the land rises out to
+/// about 30 m, as the share of cosine-weighted sky light left (a horizon at θ all round leaves cos²θ).
+pub fn Land.horizon(land: Land) -> Grid<f32> {
+    let frame = land.ground.frame
+    let heights = land.ground.heights.data
+    let nx = frame.nx
+    let steps = [1.5f32, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0].to_vec().map({ d =>
+        std.num.max((d / frame.cell).round().to_i64(), 1)
+    })
+    let out: Vec<f32> = Vec.with_capacity(nx * frame.nz)
+    // A row at a time, a direction at a time, a step at a time, as straight runs along rows: a march from each sample stops
+    // at the border, and every later step of it would be off the map too.
+    let best: Vec<f32> = Vec.filled(nx, 0.0)
+    let blocked: Vec<f32> = Vec.filled(nx, 0.0)
+    for j in 0..frame.nz {
+        std.slice.fill(mut blocked, 0.0)
+        for (dx, dz) in WAYS {
+            let length = (dx * dx + dz * dz).to_f32().sqrt()
+            std.slice.fill(mut best, 0.0)
+            for n in steps {
+                let row = j.to_i64() + dz * n
+                if row < 0 || row >= frame.nz.to_i64() { break }
+                // The samples whose neighbour that way is on the map.
+                let shift = dx * n
+                let low = std.num.max(-shift, 0i64)
+                let high = nx.to_i64() - std.num.max(shift, 0i64)
+                if low >= high { break }
+                let there = row * nx.to_i64() + low + shift
+                raise_horizon(
+                    mut best.slice_mut(low.to_u64(), high.to_u64()), heights[j * nx + low.to_u64()..j * nx + high.to_u64()],
+                    heights[there.to_u64()..(there + high - low).to_u64()], n.to_f32() * length * frame.cell,
+                )
+            }
+            // sin²θ from tanθ.
+            for i in 0..nx { blocked[i] += best[i] * best[i] / (1.0 + best[i] * best[i]) }
+        }
+        for b in blocked { out.push(1.0 - b / 8.0) }
+    }
+    Grid { nx, nz: frame.nz, data: out }
+}
+
+/// Raise each of `best` (rise over run) to the ground `there` seen from `here`, `run` metres off.
+priv fn raise_horizon(mut best: [f32], here: [f32], there: [f32], run: f32) {
+    let i: u64 = 0
+    while i + LANES <= best.len() {
+        store8(max8(load8(best, i), (load8(there, i) - load8(here, i)) / all(run)), mut best, i)
+        i += LANES
+    }
+    while i < best.len() {
+        best[i] = max(best[i], (there[i] - here[i]) / run)
+        i += 1
+    }
+}
+
+/// The ground, in square chunks of `chunk` cells (the last ones may be smaller), its appearance shaped by `props`
+/// ([[Land.appearance]]): [[Heightfield.meshes]] with colour, occlusion and material weights baked into every vertex.
+pub fn Land.ground_meshes(land: Land, props: Props, chunk: u64) -> Vec<Mesh> {
+    let look = GroundLook.of(land, props, chunk)
+    Vec.from_fn(look.chunk_count(), { index => look.chunk_mesh(land, index, { _x, _z => false }) })
+}
+
+/// The ground as drawn, kept so its chunks can be built one at a time and built again with holes (where something else
+/// draws the ground: dug matter), and so what is drawn over it can match it ([[GroundLook.at]]). Plain data, as
+/// [[Appearance]] is.
+@derive(Eq, Show, std.Json)
+pub struct GroundLook {
+    pub appearance: Appearance
+    /// The heightfield's normal at every sample.
+    pub normals: Grid<ig.math.Vec3>
+    pub frame: Frame
+    /// Cells along a chunk's edge.
+    pub chunk: u64
+}
+
+/// The ground as drawn at a point ([[GroundLook.at]]).
+@derive(Copy, Eq, Show)
+pub struct GroundSample {
+    pub color: ig.math.Vec3
+    /// Rock, soil, grass, paving.
+    pub materials: ig.math.Vec4
+    pub occlusion: f32
+    pub normal: ig.math.Vec3
+}
+
+pub fn GroundLook.of(land: Land, props: Props, chunk: u64) -> GroundLook {
+    GroundLook {
+        appearance: land.appearance(props), normals: land.ground.normals(), frame: land.ground.frame,
+        chunk: std.num.max(chunk, 1),
+    }
+}
+
+/// How many chunks there are, row by row.
+pub fn GroundLook.chunk_count(look: GroundLook) -> u64 {
+    let (across, deep) = chunks_across(look.frame, look.chunk)
+    across * deep
+}
+
+/// The chunks whose cells meet the world rectangle from `low` to `high` (`(x, z)`).
+pub fn GroundLook.chunks_over(look: GroundLook, low: ig.math.Vec2, high: ig.math.Vec2) -> Vec<u64> {
+    let (across, deep) = chunks_across(look.frame, look.chunk)
+    let size = look.chunk.to_f32() * look.frame.cell
+    let from = low.sub(look.frame.origin)
+    let to = high.sub(look.frame.origin)
+    let found: Vec<u64> = []
+    for j in (from.y / size).to_u64()..=sample_index(to.y / size, deep - 1) {
+        for i in (from.x / size).to_u64()..=sample_index(to.x / size, across - 1) { found.push(j * across + i) }
+    }
+    found
+}
+
+/// Chunk `index`, leaving out every cell whose middle `hole(x, z)` says is drawn by something else (its vertices stay,
+/// unused).
+pub fn GroundLook.chunk_mesh(look: GroundLook, land: Land, index: u64, hole: (f32, f32) -> bool) -> Mesh {
+    patch_mesh(look.frame, chunk_patch(look.frame, look.chunk, index), { i, j => look.vertex(land, i, j) }, { x, z => hole(x, z) })
+}
+
+/// The ground as drawn at a sample.
+@inline
+pub fn GroundLook.vertex(look: GroundLook, land: Land, i: u64, j: u64) -> Vertex {
+    let a = look.appearance
+    let p = look.frame.position(i, j)
+    let k = a.colors.index(i, j)
+    Vertex {
+        position: ig.math.vec3(p.x, land.ground.heights.data[k], p.y), normal: look.normals.data[k],
+        color: a.colors.data[k], occlusion: a.occlusion.data[k], params: ground_params(a.materials.data[k]),
+    }
+}
+
+/// The ground as drawn at world `(x, z)`: its samples mixed by how near they are (clamped to the map).
+pub fn GroundLook.at(look: GroundLook, x: f32, z: f32) -> GroundSample {
+    let at = look.frame.cell_at(x, z)
+    let a = look.appearance
+    GroundSample {
+        color: mixed_at(a.colors, at), materials: mixed_at(a.materials, at), occlusion: mixed_at(a.occlusion, at),
+        normal: mixed_at(look.normals, at).normalize_or_zero(),
+    }
+}

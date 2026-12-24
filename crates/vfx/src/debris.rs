@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::color::Color;
 use crate::curve::{Curve, Range};
-use crate::eval::{Instance, Output, Quality, hash};
+use crate::eval::{Instance, Output, Quality, hash, spawned_in};
 use crate::expand::unknown;
 use crate::format::{ShapeFile, SpawnFile, VelocityFile};
 use crate::library::{Direction, Library, names};
@@ -268,7 +268,11 @@ impl Library {
                 "down" => Direction::Frame([0.0, -1.0, 0.0]),
                 "forward" => Direction::Frame([0.0, 0.0, 1.0]),
                 "back" => Direction::Frame([0.0, 0.0, -1.0]),
-                other => return Err(unknown("direction", other, names(&crate::library::DIRECTIONS))),
+                // (Not `normal`: nothing it is thrown off has a surface.)
+                other => {
+                    let ways = names(&crate::library::DIRECTIONS).filter(|&way| way != "normal");
+                    return Err(unknown("direction", other, ways));
+                }
             },
             Some(v) => Direction::Frame(serde_json::from_value(v.clone()).map_err(|e| format!("direction: {e}"))?),
         };
@@ -606,8 +610,8 @@ pub(crate) fn play(
         spawned.extend((0..burst as u64).map(|i| (i, start)));
     }
     if rate > 0.0 && age.min(end) > start {
-        let from = ((first_alive - start) * rate).floor().max(0.0) as u64;
-        let to = ((age.min(end) - start) * rate).floor() as u64;
+        let from = spawned_in(first_alive - start, rate);
+        let to = spawned_in(age.min(end) - start, rate);
         let from = from.max(to.saturating_sub(512));
         for k in from..=to {
             let born = start + (k as f32 + hash(instance.seed, salt + 7, k)) / rate;

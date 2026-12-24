@@ -1,0 +1,390 @@
+/// What the writer makes of WGSL, piece by piece.
+namespace ig.webgl.shader
+
+priv const PARAMETERS: str = "@location(0) x: f32, @location(1) v: vec3<f32>, @location(2) @interpolate(flat) i: i32"
+
+/// The fragment shader `f` of `code` with these settings, without what every shader has.
+priv fn fragment(code: str, settings: [Setting]) -> str fails { ShaderError } {
+    let glsl = parse(code)?.translate(.Fragment, "f", settings)?
+    let head = "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+    assert glsl.code.starts_with(head)
+    glsl.code[head.len()..].clone()
+}
+
+/// The GLSL of `statements`, in a function of [[PARAMETERS]] that returns a `vec4`.
+priv fn body(statements: str) -> str fails { ShaderError } { body_with(statements, "", [])? }
+
+priv fn body_with(statements: str, before: str, settings: [Setting]) -> str fails { ShaderError } {
+    let code = "$before\n@fragment fn f($PARAMETERS) -> @location(0) vec4<f32> {\n$statements\n}"
+    let out = fragment(code, settings)?
+    let opening = "int i) {\n"
+    let from = (out.find(opening) ?? 0) + opening.len()
+    let to = out.find("}\nvoid main()") ?? out.len()
+    // A level less, as the statements were written.
+    let lines = [if l.starts_with("    ") { l[4..].clone() } else { l.clone() } for l in out[from..to].lines()]
+    std.text.join(lines, "\n").trim()
+}
+
+test "operators keep their meaning with as few parentheses as GLSL needs" {
+    assert body("return vec4<f32>(x * (x + 1.0) - (x - 2.0), x - x - x, -(-x), x / (x * x));")?
+        == "return vec4(x * (x + 1.0) - (x - 2.0), x - x - x, -(-x), x / (x * x));"
+    assert body("let a = ((i & 3) == 1 && x > 0.0) || i < 2; return vec4<f32>(select(0.0, 1.0, a));")?
+        == "bool a = (i & 3) == 1 && x > 0.0 || i < 2;\nreturn vec4(a ? 1.0 : 0.0);"
+    assert body("let a = v.zyx + v; return vec4<f32>(a, 1.0);")? == "vec3 a = v.zyx + v;\nreturn vec4(a, 1.0);"
+    assert body("let a = x % 2.0; return vec4<f32>(a);")? == "float a = _remainder(x, 2.0);\nreturn vec4(a);"
+    assert body("let a = v < vec3(0.5); return vec4<f32>(f32(all(a)));")?
+        == "bvec3 a = lessThan(v, vec3(0.5));\nreturn vec4(float(all(a)));"
+}
+
+test "constants are written as their values, large ones by name" {
+    let code = fragment(
+        """
+        const HALF = 1.0 / 2.0;
+        const TABLE = array<vec2<f32>, 2>(vec2(HALF), vec2(1.0, -2.0));
+        @fragment fn f(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4<f32> {
+            return vec4(TABLE[i], TABLE[1].y, HALF);
+        }
+        """
+        []
+    )?
+    assert code.contains("const vec2[2] TABLE = vec2[2](vec2(0.5), vec2(1.0, -2.0));\n")
+    assert code.contains("return vec4(TABLE[i], -2.0, 0.5);")
+    assert body("const A = 3; let b = i + A; return vec4<f32>(f32(b) * f32(A));")?
+        == "int b = i + 3;\nreturn vec4(float(b) * 3.0);"
+    assert body("var a: i32 = -2147483648; a += i; return vec4<f32>(f32(a));")?
+        == "int a = (-2147483647 - 1);\na += i;\nreturn vec4(float(a));"
+}
+
+test "a pipeline's constants leave out what they rule out" {
+    let before = "override SOLID: bool = false;\noverride LEVEL: i32 = 2;"
+    let code = """
+        if SOLID { return vec4<f32>(1.0); }
+        if x > 0.0 && !SOLID { return vec4<f32>(x); } else if LEVEL > 2 { discard; }
+        return vec4<f32>(f32(LEVEL * i));
+        """
+    assert body_with(code, before, [])? == """
+        if (x > 0.0 && true) {
+            return vec4(x);
+        }
+        return vec4(float(2 * i));
+        """
+    assert body_with(code, before, [Setting { name: "SOLID", value: 1.0 }])? == "return vec4(1.0);"
+    assert body_with(code, before, [Setting { name: "LEVEL", value: 3.0 }])? == """
+        if (x > 0.0 && true) {
+            return vec4(x);
+        } else {
+            discard;
+        }
+        return vec4(float(3 * i));
+        """
+    assert (try body_with(code, before, [Setting { name: "DEEP", value: 3.0 }])) is .Err(_)
+}
+
+/// What a function of four overrides comes to with one of them given, or why it is refused.
+priv fn given(name: str, value: f64) -> str {
+    let before = "override N: u32 = 1u;\noverride I: i32 = 1;\noverride X: f32 = 1.0;\noverride B: bool = false;"
+    let code = "if B { discard; } return vec4<f32>(f32(N), f32(I), X, 0.0);"
+    let written = try body_with(code, before, [Setting { name: name.clone(), value }])
+    match written {
+        .Ok(text) => text.clone(),
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "a pipeline's constant that its override does not hold is refused, not cut to fit" {
+    assert given("N", 3.75) == "return vec4(3.0, 1.0, 1.0, 0.0);"
+    assert given("N", -0.5) == "return vec4(0.0, 1.0, 1.0, 0.0);"
+    // The shortest number that is it as an `f32`.
+    assert given("I", -2147483648.0) == "return vec4(1.0, -2147483600.0, 1.0, 0.0);"
+    assert given("N", -1.0) == "`override N` is u32, which does not hold -1.0"
+    assert given("N", 4294967296.0).contains("does not hold")
+    assert given("I", 2147483648.0).contains("does not hold")
+    for value in [f64.NAN, f64.INFINITY] {
+        for name in ["N", "I", "X"] { assert given(name, value).contains("does not hold") }
+    }
+    assert given("X", 1e39).contains("`override X` is f32")
+    assert given("B", f64.NAN) == "return vec4(1.0, 1.0, 1.0, 0.0);" && given("B", 0.1).contains("discard;")
+}
+
+test "a condition its left side decides is not asked further" {
+    let before = """
+        const HIGH = false;
+        var<private> n: f32;
+        fn next() -> f32 { n += 1.0; return n; }
+        """
+    assert body_with("return vec4<f32>(f32(HIGH && x > 0.0));", before, [])? == "return vec4(0.0);"
+    assert body_with("return vec4<f32>(f32(!HIGH || x > 0.0));", before, [])? == "return vec4(1.0);"
+    assert body_with("return vec4<f32>(f32(HIGH || x > 0.0));", before, [])? == "return vec4(float(x > 0.0));"
+    assert body_with("if HIGH && next() > 1.0 { discard; } return vec4<f32>(x);", before, [])? == "return vec4(x);"
+    assert body_with("let a = !HIGH && next() > 1.0; return vec4<f32>(f32(a));", before, [])? == """
+        float _e0 = next();
+        bool a = _e0 > 1.0;
+        return vec4(float(a));
+        """
+}
+
+test "calls that change something happen in WGSL's order" {
+    let before = """
+        var<private> n: f32;
+        fn next() -> f32 { n += 1.0; return n; }
+        fn grow(p: ptr<function, f32>) -> f32 { *p *= 2.0; return *p; }
+        """
+    assert body_with("return vec4<f32>(next(), next(), n, x);", before, [])? == """
+        float _e0 = next();
+        float _e1 = next();
+        return vec4(_e0, _e1, n, x);
+        """
+    assert body_with("var a = x; let b = a + grow(&a) * a; return vec4<f32>(b);", before, [])? == """
+        float a = x;
+        float _e0 = a;
+        float _e1 = grow(a);
+        float _e2 = _e1 * a;
+        float b = _e0 + _e2;
+        return vec4(b);
+        """
+    let guarded = "if x > 0.0 && next() > 1.0 { return vec4<f32>(0.0); } return vec4<f32>(1.0);"
+    assert body_with(guarded, before, [])? == """
+        bool _e0 = x > 0.0;
+        if (_e0) {
+            float _e1 = next();
+            _e0 = _e1 > 1.0;
+        }
+        if (_e0) {
+            return vec4(0.0);
+        }
+        return vec4(1.0);
+        """
+}
+
+test "loops" {
+    let counted = "var s = 0.0; for (var k = 0u; k < 4u; k++) { if k == 2u { continue; } s += x; }"
+    assert body("$counted return vec4<f32>(s);")? == """
+        float s = 0.0;
+        for (uint k = 0u; k < 4u; k++) {
+            if (k == 2u) {
+                continue;
+            }
+            s += x;
+        }
+        return vec4(s);
+        """
+    // What follows a turn is written before each `continue` too.
+    let turns = """
+        var k = 0;
+        loop {
+            if k == 2 { k = 4; continue; }
+            if x > 9.0 { break; }
+            continuing { k++; break if k > 5; }
+        }
+        return vec4<f32>(x);
+        """
+    assert body(turns)? == """
+        int k = 0;
+        while (true) {
+            if (k == 2) {
+                k = 4;
+                k++;
+                if (k > 5) { break; }
+                continue;
+            }
+            if (x > 9.0) {
+                break;
+            }
+            k++;
+            if (k > 5) { break; }
+        }
+        return vec4(x);
+        """
+}
+
+test "switches" {
+    assert body("switch i { case 1, 2: { return vec4<f32>(1.0); } default: { } } return vec4<f32>(x);")? == """
+        switch (i) {
+            case 1: case 2: {
+                return vec4(1.0);
+            }
+            default: {
+                break;
+            }
+        }
+        return vec4(x);
+        """
+}
+
+test "a switch with one body is written without one" {
+    assert body("switch i { default: { if x > 0.0 { return vec4<f32>(1.0); } } } return vec4<f32>(x);")? == """
+        {
+            if (x > 0.0) {
+                return vec4(1.0);
+            }
+        }
+        return vec4(x);
+        """
+    // A `continue` of the loop around it is one of the loop it is written as, and then done again.
+    let turns = """
+        var s = 0.0;
+        for (var k = 0; k < i; k++) {
+            switch k {
+                case 1, default: {
+                    if s > 2.0 { continue; }
+                    if s > 1.0 { break; }
+                    switch i { case 3: { continue; } default: {} }
+                    s += 1.0;
+                }
+            }
+            s += x;
+        }
+        return vec4<f32>(s);
+        """
+    assert body(turns)? == """
+        float s = 0.0;
+        for (int k = 0; k < i; k++) {
+            bool _e0 = false;
+            do {
+                if (s > 2.0) {
+                    _e0 = true;
+                    continue;
+                }
+                if (s > 1.0) {
+                    break;
+                }
+                switch (i) {
+                    case 3: {
+                        _e0 = true;
+                        continue;
+                    }
+                    default: {
+                        break;
+                    }
+                }
+                s += 1.0;
+            } while (false);
+            if (_e0) { continue; }
+            s += x;
+        }
+        return vec4(s);
+        """
+    // Asking for the number may change something.
+    let before = "var<private> n: i32;\nfn next() -> i32 { n += 1; return n; }"
+    assert body_with("switch next() { default: { } } return vec4<f32>(f32(n));", before, [])? == """
+        int _e0 = next();
+        {
+        }
+        return vec4(float(n));
+        """
+}
+
+test "both sides of a choice are done where one looks at the pixels beside it" {
+    assert body("return select(vec4<f32>(x), vec4<f32>(v, 1.0), i > 1);")? == "return i > 1 ? vec4(v, 1.0) : vec4(x);"
+    assert body("return vec4<f32>(select(x, dpdx(x), i > 1));")? == "return vec4(mix(x, dFdx(x), i > 1));"
+    assert body("return select(vec4<f32>(x), vec4<f32>(v, fwidth(x)), i > 1);")?
+        == "return mix(vec4(x), vec4(v, fwidth(x)), bvec4(i > 1));"
+    // Through a function too, and between numbers GLSL has no choice for.
+    let before = "fn steep(x: f32) -> i32 { return i32(dpdy(x)); }"
+    assert body_with("return vec4<f32>(f32(select(i, steep(x), x > 0.0)));", before, [])?
+        == "return vec4(float(_select(i, steep(x), x > 0.0)));"
+    let whole = fragment(
+        """
+        fn steep(x: f32) -> vec2<u32> { return vec2(u32(dpdy(x))); }
+        @fragment fn f(@location(0) x: f32) -> @location(0) vec4<u32> {
+            return vec4(select(vec2(0u), steep(x), x > 0.0), 0u, 0u);
+        }
+        """
+        []
+    )?
+    let chosen = "uvec2(c.x ? b.x : a.x, c.y ? b.y : a.y)"
+    assert whole.contains("uvec2 _select(uvec2 a, uvec2 b, bvec2 c) { return $chosen; }\n")
+    assert whole.contains("_select(uvec2(0u), steep(x), bvec2(x > 0.0))")
+}
+
+test "names GLSL keeps, or a function uses twice, are written otherwise" {
+    let code = "let texture = x; { let texture = texture * 2.0; var sample = texture; } return vec4<f32>(texture);"
+    let out = body(code)?
+    assert out.contains("float texture_1 = x;")
+    assert out.contains("float texture_2 = texture_1 * 2.0;")
+    assert out.contains("float sample_1 = texture_2;")
+    assert out.contains("return vec4(texture_1);")
+    // Not kept in GLSL ES 3.00, but Mesa trips over it.
+    assert body("let packed = x; return vec4<f32>(packed);")?.contains("float packed_1 = x;")
+    assert !body("let gl_x = x; return vec4<f32>(gl_x);")?.contains("gl_x")
+    assert !body("let a__b = x; return vec4<f32>(a__b);")?.contains("__")
+    // One the module declares may be needed where a local hides it: here for the type of `other`.
+    let before = """
+        struct Light { power: f32 }
+        fn lit() -> Light { return Light(2.0); }
+        fn power(x: f32) -> f32 { return x; }
+        """
+    let hiding = "let Light = lit(); let power = power(x); let other = lit(); return vec4<f32>(power);"
+    assert body_with(hiding, before, [])?
+        == "Light Light_1 = lit();\nfloat power_1 = power(x);\nLight other = lit();\nreturn vec4(power_1);"
+}
+
+test "a texture and its sampler are one, through functions too" {
+    let glsl = parse(
+        """
+        @group(0) @binding(1) var t: texture_2d<f32>;
+        @group(0) @binding(2) var s: sampler;
+        @group(1) @binding(0) var d: texture_depth_2d;
+        @group(1) @binding(1) var c: sampler_comparison;
+        fn read(tex: texture_2d<f32>, by: sampler, at: vec2<f32>) -> vec4<f32> {
+            return textureSampleLevel(tex, by, at, 0.0);
+        }
+        @fragment fn f(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+            return read(t, s, uv) * textureSampleCompareLevel(d, c, uv, 0.5);
+        }
+        """
+    )?.translate(.Fragment, "f", [])?
+    assert glsl.textures == [
+        SampledTexture { name: "_group_0_binding_1_fs", group: 0, binding: 1, sampler: .Some((0, 2)) }
+        SampledTexture { name: "_group_1_binding_0_fs", group: 1, binding: 0, sampler: .Some((1, 1)) }
+    ]
+    assert glsl.code.contains("vec4 read(highp sampler2D tex, vec2 at)")
+    assert glsl.code.contains(
+        "read(_group_0_binding_1_fs, uv) * textureLod(_group_1_binding_0_fs, vec3(uv, 0.5), 0.0)"
+    )
+    assert glsl.code.contains("uniform highp sampler2DShadow _group_1_binding_0_fs;")
+}
+
+test "the vertex stage is turned into GL's clip space, and counts instances from the draw's first" {
+    let glsl = parse(
+        """
+        struct Out { @builtin(position) at: vec4<f32>, @location(0) @interpolate(flat) n: u32 }
+        struct K { m: mat4x4<f32> }
+        @group(2) @binding(0) var<uniform> k: K;
+        @vertex fn v(@location(3) p: vec3<f32>, @builtin(instance_index) n: u32) -> Out {
+            return Out(k.m * vec4(p, 1.0), n);
+        }
+        """
+    )?.translate(.Vertex, "v", [])?
+    assert glsl.blocks == [Block { name: "_block_2_0_vs", group: 2, binding: 0 }]
+    assert glsl.first_instance
+    for part in [
+        "layout(std140) uniform _block_2_0_vs { K _group_2_binding_0_vs; };\n"
+        "uniform uint _first_instance;\n"
+        "layout(location = 3) in vec3 _p2vs_location3;\n"
+        "flat out uint _vs2fs_location0;\n"
+        "    Out _out = v(_p2vs_location3, uint(gl_InstanceID) + _first_instance);\n"
+        "    gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n"
+    ] { assert glsl.code.contains(part) }
+}
+
+/// Why `statements` cannot be written for WebGL2.
+priv fn unwritten(before: str, statements: str) -> str {
+    let written = try body_with(statements, before, [])
+    match written {
+        .Ok(_) => "fine",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "what WebGL2 has not is refused by name" {
+    assert unwritten("@group(0) @binding(0) var<storage> b: array<f32>;", "return vec4<f32>(b[0]);")
+        .contains("WebGL2 has no storage buffers")
+    let two = """
+        @group(0) @binding(0) var t: texture_2d<f32>;
+        @group(0) @binding(1) var s: sampler;
+        @group(0) @binding(2) var r: sampler;
+        """
+    assert unwritten(two, "return textureGather(0, t, s, v.xy);").contains("WebGL2 has no `textureGather`")
+    assert unwritten(two, "return textureSample(t, s, v.xy) + textureSample(t, r, v.xy);").contains("read through two")
+}

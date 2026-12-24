@@ -1,0 +1,132 @@
+/// A model's own surface maps and the finest of their levels it is drawn with. A model's maps grow and shrink as it
+/// is needed nearer or farther (a character's look, another of its texture tiers), and its draws never sample a
+/// level finer than `shown`, which moves towards `finest` at `rate` levels a second as the model is drawn, so
+/// levels come and go without a step. Whole levels are kept by the views the draws bind, which start at level
+/// `base` (no GPU samples a level a view leaves out); the rest, a fraction of a level, by the footprint the draws
+/// sample with (`surface_footprint` in model.wgsl).
+namespace ig.render
+
+/// The longest step a model's maps fade by between two frames it is drawn in, seconds: one unseen for a while picks
+/// its fade up where it left it.
+priv const MAX_FADE_STEP: f32 = 0.1
+
+pub struct ModelSurface {
+    textures: [ig.gpu.Texture; 3]
+    /// What its draws bind: each map from level `base` on.
+    views: [ig.gpu.TextureView; 3]
+    size: Size
+    levels: u32
+    shown: f32 = 0.0
+    finest: f32 = 0.0
+    rate: f32 = 0.0
+    base: u32 = 0
+    /// `Frame.time` when it was last drawn.
+    at: Option<f32> = .None
+    /// The most pixels a metre of it covered on screen since that was last cleared.
+    seen: f32 = 0.0
+}
+
+/// What a model's surface maps are on the GPU.
+@derive(Copy, Eq, Show)
+pub struct ModelMaps {
+    /// Their level 0's size.
+    size: Size
+    /// The finest level its draws sample now (0: level 0; fractional while fading), and the one that fades towards.
+    shown: f32
+    finest: f32
+    /// The most pixels a metre of it covered on screen since [[Models.clear_pixels_per_metre]].
+    pixels_per_metre: f32
+}
+
+pub fn ModelSurface.new(mut core: Core, textures: [ig.gpu.Texture; 3]) -> ModelSurface {
+    let size = Size { width: 1, height: 1 }
+    let levels: u32 = 1
+    if core.gpu.texture_info(textures[0]) is .Some(info) {
+        size = .{ width: info.width, height: info.height }
+        levels = info.mips
+    }
+    ModelSurface { textures, views: views_from(mut core, textures, 0), size, levels }
+}
+
+priv fn views_from(mut core: Core, textures: [ig.gpu.Texture; 3], base: u32) -> [ig.gpu.TextureView; 3] {
+    let desc = ig.gpu.ViewDesc { base_mip: base }
+    [
+        core.gpu.create_view_of(textures[0], desc), core.gpu.create_view_of(textures[1], desc)
+        core.gpu.create_view_of(textures[2], desc)
+    ]
+}
+
+/// An instance of its model drawn at `time`, a metre of it covering `pixels` on screen. True if its draws' views
+/// should start at another level now.
+pub fn ModelSurface.drawn(mut s: ModelSurface, time: f32, pixels: f32) -> bool {
+    s.seen = s.seen.max(pixels)
+    let dt = if s.at is .Some(at) { (time - at).clamp(0.0, MAX_FADE_STEP) } else { 0.0 }
+    s.at = .Some(time)
+    let step = s.rate * dt
+    s.shown = if s.shown > s.finest { (s.shown - step).max(s.finest) } else { (s.shown + step).min(s.finest) }
+    s.whole() != s.base
+}
+
+/// The level its draws' views start at for what they show.
+pub fn ModelSurface.whole(s: ModelSurface) -> u32 { std.num.min(s.shown.max(0.0).to_u32(), s.levels - 1) }
+
+/// The finest level its draws sample, counted from the first their views bind (`draw.params.x` less one).
+pub fn ModelSurface.finest_bound(s: ModelSurface) -> f32 { (s.shown - s.base.to_f32()).max(0.0) }
+
+pub fn ModelSurface.rebase(mut s: ModelSurface, mut core: Core) {
+    s.base = s.whole()
+    for view in s.views { core.gpu.release(view) }
+    s.views = views_from(mut core, s.textures, s.base)
+}
+
+pub fn ModelSurface.destroy(s: ModelSurface, mut core: Core) {
+    for view in s.views { core.gpu.release(view) }
+    for texture in s.textures { core.gpu.destroy_texture(texture) }
+}
+
+/// Puts `maps` in place of model `id`'s surface maps (their strands are not used). What the model showed it shows
+/// still: its draws keep sampling no level finer than they did, and the finer levels the new maps bring fade in at
+/// `fade` levels a second. So a model faded out to the level a smaller set starts at ([[Models.fade_maps]]) takes it
+/// without a change on screen. Nothing for a model released or untextured, or maps that are not whole.
+pub fn Models.set_maps(mut m: Models, mut core: Core, id: ModelId, maps: Prepared, fade: f32) {
+    let i = m.at(id) ?? return
+    if m.models[i].surface.is_empty() { return }
+    let textures = core.upload_maps(maps) ?? return
+    let surface = ModelSurface.new(mut core, textures)
+    let old = m.models[i].surface[0]
+    let finer = (longest(surface.size) / longest(old.size)).log2()
+    surface.shown = (old.shown + finer).max(0.0)
+    surface.rate = fade
+    surface.at = old.at
+    surface.seen = old.seen
+    surface.rebase(mut core)
+    old.destroy(mut core)
+    m.models[i].surface[0] = surface
+    m.models[i].bind_maps(mut core)
+}
+
+priv fn longest(size: Size) -> f32 { std.num.max(std.num.max(size.width, size.height), 1).to_f32() }
+
+/// Has model `id`'s draws fade towards sampling no level finer than `finest` (0: all), at `fade` levels a second as
+/// it is drawn: out before its maps give way to smaller ones, so their going is not seen.
+pub fn Models.fade_maps(mut m: Models, id: ModelId, finest: f32, fade: f32) {
+    let i = m.at(id) ?? return
+    for surface in mut m.models[i].surface {
+        surface.finest = finest.max(0.0)
+        surface.rate = fade
+    }
+}
+
+/// What model `id`'s surface maps are; none for a model released or untextured.
+pub fn Models.maps(m: Models, id: ModelId) -> Option<ModelMaps> {
+    let i = m.at(id)?
+    if m.models[i].surface.is_empty() { return .None }
+    let s = m.models[i].surface[0]
+    .Some(.{ size: s.size, shown: s.shown, finest: s.finest, pixels_per_metre: s.seen })
+}
+
+/// Starts counting anew how large each textured model is seen: a caller deciding which maps its models need asks,
+/// then clears, at its own pace.
+pub fn Models.clear_pixels_per_metre(mut m: Models) {
+    for i in 0..m.models.len() { for surface in mut m.models[i].surface { surface.seen = 0.0 } }
+}

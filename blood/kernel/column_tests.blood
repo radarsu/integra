@@ -1,0 +1,227 @@
+namespace ig.kernel
+
+@derive(Copy, Eq, Show, std.Json, Pod, Component)
+@ig.kernel.Component(name: "test.Num", view: "always")
+priv struct NumSample { n: u32 }
+
+@derive(Copy, Eq, Show, std.Json, Pod, Component)
+@ig.kernel.Component(name: "test.Pair", view: "always")
+priv struct PairSample { x: f32, y: f32 }
+
+priv fn at(raw: u64) -> EntityId { EntityId { raw } }
+priv fn num(n: u32) -> NumSample { NumSample { n } }
+
+priv fn listed(c: Column<NumSample>) -> str {
+    let out = ""
+    c.each { id, v => out.push("$id=${v.n} ") }
+    out
+}
+
+test "values come in id order whatever order they went in" {
+    let c: Column<NumSample> = Column.new()
+    for id in [5u64, 9, 7, 2, 1_000_000_000, 3] { assert c.insert(at(id), num(id.to_u32())) == .None }
+    assert listed(c) == "e2=2 e3=3 e5=5 e7=7 e9=9 e1000000000=1000000000 "
+    assert c.get(at(7)) == .Some(num(7))
+    assert c.get(at(1_000_000_000)) == .Some(num(1_000_000_000))
+    assert c.get(at(8)) == .None
+    assert c.insert(at(7), num(70)) == .Some(num(7))
+    assert c.remove(at(2)) == .Some(num(2))
+    assert c.remove(at(2)) == .None
+    assert listed(c) == "e3=3 e5=5 e7=70 e9=9 e1000000000=1000000000 "
+    let stamp = c.stamp()
+    c.settle()
+    assert c.stamp() == stamp && c.rows().settled()
+    assert listed(c) == "e3=3 e5=5 e7=70 e9=9 e1000000000=1000000000 "
+}
+
+test "a column agrees with a map through a long random history" {
+    let rng = ig.math.Rng.seeded(11)
+    let c: Column<NumSample> = Column.new()
+    let model: Map<u64, u32> = []
+    for step in 0..20000 {
+        let id = rng.below(300).to_u64() + 1
+        let value = step.to_u32()
+        let roll = rng.below(10)
+        if roll < 5 {
+            let had: Option<NumSample> = match model.get_cloned(id) { .Some(n) => .Some(num(n)), .None => .None }
+            assert c.insert(at(id), num(value)) == had
+            model.insert(id, value)
+        } else if roll < 9 {
+            let gone = c.remove(at(id)) is .Some(_)
+            assert gone == model.contains(id)
+            let _ = model.remove(id) ?? 0
+        } else if roll == 9 && rng.below(20) == 0 {
+            c.settle()
+        }
+        assert c.len() == model.len()
+    }
+    let keys = model.keys()
+    keys.sort()
+    assert c.ids() == [at(k) for k in keys]
+    for k in keys { assert c.get(at(k)) == .Some(num(model.get(k)?)) }
+}
+
+test "a stamp moves with the contents and only with them" {
+    let c: Column<NumSample> = Column.new()
+    for id in 1..100 { let _ = c.insert(at(id), num(1)) }
+    let held = c.stamp()
+    let same = c.replica()
+    assert same.stamp() == held
+    assert !c.amend(at(4), { mut v => v.n = 1 })
+    assert !c.put(at(4), num(1))
+    assert c.stamp() == held
+    assert c.amend(at(4), { mut v => v.n = 2 })
+    assert c.stamp() != held && same.stamp() == held
+    same.become(c)
+    assert same.stamp() == c.stamp() && same.get(at(4)) == .Some(num(2))
+    let before = c.stamp()
+    c.remove_many([at(4), at(6), at(200)])
+    assert c.len() == 97 && c.stamp() != before
+    let after = c.stamp()
+    c.remove_many([at(4), at(300)])
+    assert c.stamp() == after
+    let lone: Column<NumSample> = Column.new()
+    lone.each_mut { _, mut v => v.n += 1 }
+    let empty = lone.stamp()
+    lone.each_mut { _, mut v => v.n += 1 }
+    assert lone.stamp() == empty
+    let _ = lone.insert(at(3), num(1))
+    let one = lone.stamp()
+    lone.each_mut { _, mut v => v.n += 1 }
+    assert lone.stamp() != one && lone.get(at(3)) == .Some(num(2))
+}
+
+test "joins meet the entities with both, in order" {
+    let rng = ig.math.Rng.seeded(5)
+    for round in 0..60 {
+        let a: Column<NumSample> = Column.new()
+        let b: Column<PairSample> = Column.new()
+        let (dense, shuffled) = (round % 3 == 0, round % 3 == 2)
+        for k in 0..80 {
+            let id = if shuffled { rng.below(200).to_u64() + 1 } else { k + 1 }
+            if dense || rng.below(3) > 0 { let _ = a.insert(at(id), num(id.to_u32())) }
+            if (dense && k > round) || (!dense && rng.below(4) == 0) { let _ = b.insert(at(id), PairSample { x: 1.0, y: id.to_f32() }) }
+        }
+        for _ in 0..rng.below(9) { let _ = a.remove(at(rng.below(80).to_u64() + 1)) }
+        let want: Vec<EntityId> = []
+        for id in a.ids() { if b.has(id) { want.push(id) } }
+        let met: Vec<EntityId> = []
+        join(a, b) { id, n, p =>
+            assert n.n.to_f32() == p.y && n.n.to_u64() == id.raw
+            met.push(id)
+        }
+        assert met == want
+        let (sa, sb) = (a.stamp(), b.stamp())
+        join_amend(mut a, mut b) { id, mut n, mut p => if id.raw == 1 { p.x = 1.0 } else { n.n += 0 } }
+        assert a.stamp() == sa && b.stamp() == sb
+        join_mut(mut a, b) { _, mut n, p => n.n += p.x.to_u32() }
+        assert (a.stamp() == sa) == (want.len() == 0)
+        join_both(mut a, mut b) { _, mut n, mut p =>
+            n.n -= 1
+            p.x += 1.0
+        }
+        for id in want { assert a.get(id) == .Some(num(id.raw.to_u32())) && b.get(id) == .Some(PairSample { x: 2.0, y: id.raw.to_f32() }) }
+    }
+}
+
+test "a value read is a copy, free of the column it came from" {
+    let c: Column<NumSample> = Column.new()
+    let _ = c.insert(at(1), num(1))
+    let held = c.get(at(1))
+    let _ = c.insert(at(2), num(2))
+    assert held == .Some(num(1))
+    if c.get(at(1)) is .Some(n) {
+        n.n += 1
+        let _ = c.insert(at(1), n)
+        c.settle()
+    }
+    let one: One<NumSample> = One.new()
+    one.set(num(4))
+    let was = one.get()
+    one.set(num(5))
+    assert was == num(4) && c.get(at(1)) == .Some(num(2))
+}
+
+/// Ids of every spacing a world makes: next to each other, one in many, and lots far from each other.
+priv fn spread_id(mut rng: ig.math.Rng) -> u64 {
+    let id = rng.below(200).to_u64()
+    match rng.below(4) {
+        0 => 1 + id,
+        1 => 1_000 + id * 97,
+        2 => (3 << 40) + id,
+        _ => (rng.below(6).to_u64() + 1 << 33) + id * 1_000,
+    }
+}
+
+test "rows of ids near and far are found, met and passed over as a map says" {
+    let rng = ig.math.Rng.seeded(29)
+    for _ in 0..12 {
+        let (a, b): (Column<NumSample>, Column<PairSample>) = (Column.new(), Column.new())
+        let (in_a, in_b): (Map<u64, u32>, Map<u64, u32>) = ([], [])
+        let most = [40u64, 400, 3_000][rng.below(3).to_u64()]
+        let last: u64 = 0
+        for step in 0..most * 2 {
+            let (id, value) = (spread_id(mut rng), step.to_u32())
+            // The first half mostly in order of their ids, as entities are made.
+            if step < most && rng.below(50) > 0 {
+                last += 1 + rng.below(90).to_u64() * rng.below(2).to_u64()
+                id = last
+            }
+            match rng.below(8) {
+                0 | 1 | 2 => { let _ = a.insert(at(id), num(value)); in_a.insert(id, value) },
+                3 | 4 => { let _ = b.insert(at(id), PairSample { x: value.to_f32(), y: 0.0 }); in_b.insert(id, value) },
+                5 => { let _ = a.remove(at(id)); let _ = in_a.remove(id) ?? 0 },
+                6 => { let _ = b.remove(at(id)); let _ = in_b.remove(id) ?? 0 },
+                _ => if rng.below(12) == 0 { a.settle() } else if rng.below(12) == 0 { b.settle() },
+            }
+            if step % (most / 8) != 0 { continue }
+            let ids = in_a.keys()
+            ids.sort()
+            let both: Vec<u64> = []
+            for id in ids { if in_b.contains(id) { both.push(id) } }
+            let met: Vec<u64> = []
+            join(a, b) { id, v, p =>
+                assert v.n == (in_a.get(id.raw) ?? 0) && p.x == (in_b.get(id.raw) ?? 0).to_f32()
+                met.push(id.raw)
+            }
+            assert met == both
+            let asked = [at(spread_id(mut rng)) for _ in 0u64..60]
+            for k in ids { asked.push(at(k)) }
+            let (seen, due): (Vec<u64>, Vec<u64>) = ([], [])
+            a.each_of(asked) { id, v => seen.push(id.raw ^ v.n.to_u64() << 20) }
+            for e in asked { if in_a.get_cloned(e.raw) is .Some(n) { due.push(e.raw ^ n.to_u64() << 20) } }
+            assert seen == due
+            for e in asked { assert a.has(e) == in_a.contains(e.raw) && b.has(e) == in_b.contains(e.raw) }
+        }
+    }
+}
+
+test "ids that come and go for ever leave few words behind, and every row is found" {
+    // A village and its arrows: many that stay, and a few at a time that do not, each with an id of its own.
+    let (all, arrows): (Column<NumSample>, Column<NumSample>) = (Column.new(), Column.new())
+    for id in 0u64..3_000 { let _ = all.insert(at(id), num(1)) }
+    let next: u64 = 3_000
+    for _ in 0..4_000 {
+        for _ in 0..20 {
+            let _ = all.insert(at(next), num(2))
+            let _ = arrows.insert(at(next), num(3))
+            next += 1
+        }
+        if next < 3_600 { continue }
+        let spent: Vec<EntityId> = [at(id) for id in next - 600..next - 580]
+        all.remove_many(spent)
+        arrows.remove_many(spent)
+        all.settle()
+        arrows.settle()
+        // 580 ids are in 11 words at most.
+        assert arrows.rows.words.len() <= 2 * 11 + 64
+        assert all.get(at(next - 580)) == .Some(num(2)) && all.get(at(next - 581)) is .None && all.get(at(2_999)) == .Some(num(1))
+        assert arrows.get(at(next - 580)) == .Some(num(3)) && arrows.get(at(next - 581)) is .None && arrows.get(at(2_999)) is .None
+    }
+    let met: u64 = 0
+    join(all, arrows) { _, a, b =>
+        assert a.n == 2 && b.n == 3
+        met += 1
+    }
+    assert met == 580 && all.len() == 3_580
+}

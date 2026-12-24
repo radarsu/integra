@@ -1,0 +1,193 @@
+/// Stepping the hosted partitions, over as many threads as it is worth.
+///
+/// **Partitions nobody is in wait.** One with nobody seated (no player, no bot), no event queued (a join, a message,
+/// the time) and no op does not step: its tick, its recording and its store stand still with it, and it goes on from
+/// there the moment anything arrives (the time comes once a minute, so it steps then too). Nothing is skipped that a
+/// replay would have: a recording holds the ticks that ran, in order. What a world that did not step would say again
+/// (its mail, its departures, its records) is not asked of it, so nothing is sent or moved twice. Its own time pauses
+/// meanwhile, as it does while the server is down, rather than being made up later.
+///
+/// **Partitions step side by side.** They are independent worlds: nothing in one reads another, and what crosses
+/// between them is collected after all of them have stepped, in hosted order. So a tick that has been costing more than
+/// [[ig.host.GRAIN]] is shared out: each helper of the [[Crew]] is sent some of the partitions to step (the partition
+/// itself goes, and comes back: no two threads ever share one), as even in cost as their last ticks say, and the
+/// simulation takes back what no helper took by the time its own are done. The result is what one thread would have
+/// made. (The clients' views are shared out within a partition too, over the pool: `ig.host.Views`.)
+namespace ig.server
+
+/// The threads that step partitions beside the simulation's.
+pub struct Crew<S, C> {
+    /// Each a share of a tick's partitions.
+    priv todo: std.sync.Channel<Vec<Hosted<S, C>>>
+    priv done: std.sync.Channel<Vec<Hosted<S, C>>>
+    pub helpers: u64
+    /// What a tick must cost for each helper woken for it.
+    priv grain: u64
+}
+
+/// For `helpers` threads, each running [[Crew.work]].
+pub fn Crew.new<S: std.Storable, C: std.Storable>(helpers: u64, grain: u64 = ig.host.GRAIN) -> Crew<S, C> {
+    Crew<S, C> { todo: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), helpers, grain }
+}
+
+/// A helper: steps what it is sent until the crew is closed.
+pub fn Crew.work<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable + ig.kernel.Wire, T: Title<S, C>>(
+    c: Crew<S, C>, game: ig.kernel.Game<S, C>, title: T, build: ig.host.Build
+) needs { std.sys.Clock } {
+    loop {
+        let share = c.todo.recv() catch { std.sync.ChannelClosed => return }
+        for i in 0..share.len() { share[i].tick(game, title, build) }
+        // The simulation waits for every share it sent.
+        let _ = c.done.send(share)
+    }
+}
+
+pub fn Crew.close<S: std.Storable, C: std.Storable>(c: Crew<S, C>) { c.todo.close() }
+
+pub fn Crew.release<S: std.Storable, C: std.Storable>(move c: Crew<S, C>) {
+    let Crew { todo, done, .. } = move c
+    todo.release()
+    done.release()
+}
+
+/// How many helpers a tick of `n` partitions expected to cost `cost` is worth waking.
+pub fn Crew.worth<S, C>(c: Crew<S, C>, n: u64, cost: u64) -> u64 {
+    if n < 2 { return 0 }
+    std.num.min(std.num.min(c.helpers, n - 1), cost / c.grain)
+}
+
+/// One tick of every partition that has anything to do, at `now` (or is watched: a screening follows it tick by tick);
+/// then, in hosted order, its input to its screening and the answers to its ops.
+pub fn Realm.step<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable + ig.kernel.Wire, T: Title<S, C>>(
+    mut r: Realm<S, C, T>, crew: Crew<S, C>
+) needs { std.sys.Clock } {
+    let (n, cost): (u64, u64) = (0, 0)
+    for i in 0..r.hosts.list.len() {
+        let is_watched = r.screens.is_watched(r.hosts.list[i].key)
+        r.hosts.list[i].is_watched = is_watched
+        r.hosts.list[i].delay = r.observed.watching.delay
+        let is_stepping = is_watched || !r.hosts.list[i].authority.is_idle()
+        r.hosts.list[i].stepped = is_stepping
+        if is_stepping {
+            r.hosts.list[i].is_unreported = true
+            n += 1
+            cost += r.hosts.list[i].costs.whole()
+        }
+    }
+    r.rules.tick()
+    let helpers = crew.worth(n, cost)
+    if helpers == 0 {
+        for i in 0..r.hosts.list.len() {
+            if r.hosts.list[i].stepped { r.hosts.list[i].tick(r.game, r.title, r.config.build) }
+        }
+    } else {
+        r.share_out(crew, helpers)
+    }
+    let answers: Vec<(Asker, u64, Result<str, NotDone>)> = []
+    for i in 0..r.hosts.list.len() {
+        if r.hosts.list[i].costs.is_full { r.rules.settle(r.hosts.list[i].table, mut r.hosts.list[i].costs) }
+        if !r.hosts.list[i].stepped { continue }
+        if std.mem.take(mut r.hosts.list[i].input) is .Some(input) { r.screens.input(r.hosts.list[i].key, input) }
+        if r.hosts.list[i].asked.len() == 0 { continue }
+        let asked = std.mem.take(mut r.hosts.list[i].asked)
+        let k: u64 = 0
+        for asker in move asked {
+            let answer: Result<str, NotDone> = match r.hosts.list[i].authority.reports[k] {
+                .Ok(said) => .Ok(said.clone()),
+                .Err(bad) => .Err(NotDone { status: 422, why: bad.why.clone() }),
+            }
+            answers.push((asker, i, answer))
+            k += 1
+        }
+    }
+    for (asker, i, answer) in move answers {
+        // The tick its op was part of.
+        let tick = r.hosts.list[i].now() - 1
+        r.answer(asker, i, tick, answer)
+    }
+}
+
+/// Step what steps on `helpers` threads beside this one.
+priv fn Realm.share_out<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable + ig.kernel.Wire, T: Title<S, C>>(
+    mut r: Realm<S, C, T>, crew: Crew<S, C>, helpers: u64
+) needs { std.sys.Clock } {
+    let all = std.mem.take(mut r.hosts.list)
+    let kept: Vec<Hosted<S, C>> = []
+    let moving: Vec<Hosted<S, C>> = []
+    for h in move all { if h.stepped { moving.push(h) } else { kept.push(h) } }
+    // The costliest first, each to whoever has the least so far.
+    moving.sort_by { a, b => b.costs.whole().cmp(a.costs.whole()) }
+    let shares: Vec<Vec<Hosted<S, C>>> = [[] for _ in 0..helpers + 1]
+    let loads: Vec<u64> = [0u64 for _ in 0..helpers + 1]
+    for h in move moving {
+        let least: u64 = 0
+        for k in 1..loads.len() { if loads[k] < loads[least] { least = k } }
+        loads[least] += h.costs.whole() + 1
+        shares[least].push(h)
+    }
+    let mine: Vec<Hosted<S, C>> = []
+    let sent: u64 = 0
+    for share in move shares {
+        if sent == 0 && mine.len() == 0 { mine = share } else if crew.todo.send(share) is .Ok(_) { sent += 1 }
+    }
+    loop {
+        for i in 0..mine.len() { mine[i].tick(r.game, r.title, r.config.build) }
+        kept.append_move(std.mem.take(mut mine))
+        // What nobody took yet.
+        match crew.todo.try_recv() {
+            .Ok(share) => {
+                mine = share
+                sent -= 1
+            },
+            .Err(_) => break,
+        }
+    }
+    for _ in 0..sent {
+        let share = crew.done.recv() catch { std.sync.ChannelClosed => break }
+        kept.append_move(share)
+    }
+    kept.sort_by { a, b => a.key.cmp(b.key) }
+    r.hosts.list = kept
+}
+
+/// The tick every stored partition just stepped goes to its journal, as one batch, and the journal of each that did
+/// not step is flushed if it did since its last flush.
+pub fn Realm.journal<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) fails { SaveFailed } {
+    let batch: Vec<(str, ig.host.JournalTick)> = []
+    for i in 0..r.hosts.list.len() {
+        if r.hosts.list[i].store is .None { continue }
+        if r.hosts.list[i].stepped {
+            let name = r.hosts.list[i].name.clone()
+            for tick in move std.mem.take(mut r.hosts.list[i].journal) { batch.push((name.clone(), tick)) }
+            r.hosts.list[i].is_unflushed = true
+        } else if r.hosts.list[i].is_unflushed {
+            r.hosts.list[i].is_unflushed = false
+            let _ = r.saves.send(.Flush { name: r.hosts.list[i].name.clone() })
+        }
+    }
+    r.saves.journal(batch, r.now)?
+}
+
+/// Every stored partition's state that changed since it was last saved: whatever waits already if `is_last` (the server
+/// stops), else as far as there is room, the rest going with the next save.
+pub fn Realm.save_all<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, is_last: bool) {
+    for i in 0..r.hosts.list.len() {
+        let .Some(store) = r.hosts.list[i].store.clone() else { continue }
+        // One nobody was in since did not step: what is stored is what it holds.
+        if r.hosts.list[i].last_saved == .Some(r.hosts.list[i].now()) { continue }
+        let name = r.hosts.list[i].name.clone()
+        if !is_last && !r.saves.has_room() {
+            r.post.warn("save of `$name` put off: the disk is behind")
+            continue
+        }
+        let stored = r.hosts.list[i].stored(r.game, r.config.build, store.epoch, r.unix)
+        let _ = r.saves.send(.Snapshot { name, stored })
+    }
+}
+
+/// Partition `i` is stored under its store's epoch from now on: its first save there, which its journal starts from.
+fn Realm.begin_store<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, i: u64) {
+    let .Some(store) = r.hosts.list[i].store.clone() else { return }
+    let stored = r.hosts.list[i].stored(r.game, r.config.build, store.epoch, r.unix)
+    let _ = r.saves.send(.Begin { name: r.hosts.list[i].name.clone(), store, stored })
+}

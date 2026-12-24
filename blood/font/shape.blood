@@ -1,0 +1,274 @@
+/// Turns a run of characters of one script and direction into the font's glyphs, in the order they are
+/// drawn, left to right: which glyphs, how far each moves the pen, and which characters each is for.
+///
+/// What HarfBuzz (in its Rust port, harfrust: MIT) does for scripts whose letters stand alone, in its
+/// order: letters and marks put together the way the font has them, substitutions, widths, kerning.
+/// Scripts that need more (Arabic's joined letters, Indic syllables, Thai vowels, Korean's parts) are
+/// written letter by letter: no font of the engine has their glyphs. Hebrew is kerned as other text is, where
+/// HarfBuzz kerns nothing in it, not even its digits, unless the font has kerning of its own for it.
+namespace ig.font
+
+priv const ZERO_WIDTH_NON_JOINER: u32 = 0x200c
+priv const ZERO_WIDTH_JOINER: u32 = 0x200d
+/// Keeps marks apart that would change places.
+priv const GRAPHEME_JOINER: u32 = 0x34f
+
+/// A glyph on its way to being placed.
+@derive(Copy)
+priv struct Slot {
+    glyph: u16
+    /// The character it stands for, and its [[kind_of]].
+    c: u32
+    kind: u32
+    /// The first character of those it stands for, by index in the text; glyphs with the same one
+    /// stand for the same characters.
+    cluster: u32
+    /// Made by a substitution, so seen even if its character would not be.
+    substituted: bool = false
+    /// Never seen, but not walked past either by a rule looking for its next glyph.
+    holds: bool = false
+    /// Drawn with the font's space in place of one it has not, of this character's own width.
+    other_space: bool = false
+    /// In the font's units, y up.
+    x: i32 = 0
+    y: i32 = 0
+    advance: i32 = 0
+}
+
+/// For a character that is never seen and that nothing was made of.
+@inline priv fn never_seen(s: Slot) -> bool { is_ignorable(s.kind) && !s.substituted }
+
+priv fn turn_into(mut s: Slot, glyph: u64) {
+    s.glyph = glyph.to_u16()
+    s.substituted = true
+}
+
+/// Characters `from..to` of a text: of one level and script.
+@derive(Copy)
+priv struct Run {
+    from: u64
+    to: u64
+    level: u8
+    /// Of a script written right to left, whichever way this run goes.
+    rightward_script: bool
+}
+
+priv fn is_reversed(run: Run) -> bool { run.level % 2 == 1 }
+
+/// The run's glyphs. `starts` says where in the text a reader sees a character start; `spaced` text
+/// has its letters set apart.
+priv fn shape_run(font: Font, chars: [u32], kinds: [u32], starts: [bool], run: Run, spaced: bool) -> Vec<Slot> {
+    let slots: Vec<Slot> = Vec.with_capacity(run.to - run.from)
+    let plain = true
+    for i in run.from..run.to {
+        let c = chars[i]
+        if is_reversed(run) && mirror(c) is .Some(other) && font.glyph(other.to) != 0 { c = other.to }
+        let kind = kinds[i]
+        let glyph = font.glyph(c)
+        let holds = c == GRAPHEME_JOINER || (c >= 0x180b && c <= 0x180d) || (c >= 0xe0020 && c <= 0xe007f)
+        plain = plain && glyph != 0 && !is_mark(kind)
+        slots.push(.{ glyph, c, kind, cluster: i.to_u32(), holds })
+    }
+    // Rules see a script the way it is written: a run going the other way is turned round first.
+    let backward = run.rightward_script && (is_reversed(run) || !only_numbers(slots))
+    if backward != is_reversed(run) { turn_round(mut slots, starts) }
+    if !plain { compose(font, mut slots) }
+    substitute(font, mut slots, spaced)
+    for s in mut slots { s.advance = if s.other_space { space_width(font, s.c) } else { units(font, s.glyph) } }
+    if backward && font.features.pairs is .Some(_) {
+        slots.reverse()
+        kern(font, mut slots)
+        slots.reverse()
+    } else { kern(font, mut slots) }
+    for s in mut slots {
+        if never_seen(s) {
+            s.glyph = font.glyph(0x20)
+            s.advance = 0
+            s.x = 0
+        }
+    }
+    if backward { slots.reverse() }
+    slots
+}
+
+/// Digits and flags run left to right among right-to-left letters too, and are no reason to turn them.
+priv fn only_numbers(slots: [Slot]) -> bool {
+    slots.any({ s => is_digit(s.kind) || (s.c >= 0x1f1e6 && s.c <= 0x1f1ff) }) && !slots.any({ s => is_letter(s.kind) })
+}
+
+/// The last character first, each with the marks on it still after it.
+priv fn turn_round(mut slots: Vec<Slot>, starts: [bool]) {
+    let turned: Vec<Slot> = Vec.with_capacity(slots.len())
+    let end = slots.len()
+    while end > 0 {
+        let from = end - 1
+        while from > 0 && stays_after(slots[from], slots[from - 1], starts) { from -= 1 }
+        for i in from..end {
+            let slot = slots[i]
+            slot.cluster = slots[from].cluster
+            turned.push(slot)
+        }
+        end = from
+    }
+    slots = turned
+}
+
+/// Marks and joiners stay after what they are on, whatever it is, and an emoji after a joiner.
+priv fn stays_after(slot: Slot, before: Slot, starts: [bool]) -> bool {
+    is_mark(slot.kind) || slot.c == ZERO_WIDTH_JOINER || (before.c == ZERO_WIDTH_JOINER && slot.c >= 0x1f200)
+        || (!starts[slot.cluster.to_u64()] && slot.c != ZERO_WIDTH_NON_JOINER)
+}
+
+/// Makes the glyphs `from..to` stand for the same characters, together with those that already stand
+/// for the same ones as the first or the last.
+priv fn merge_clusters(mut slots: Vec<Slot>, from: u64, to: u64) {
+    let least = slots[from].cluster
+    for i in from..to { least = std.num.min(least, slots[i].cluster) }
+    let end = to
+    let last = slots[to - 1].cluster
+    if last != least { while end < slots.len() && slots[end].cluster == last { end += 1 } }
+    let start = from
+    let first = slots[from].cluster
+    if first != least { while start > 0 && slots[start - 1].cluster == first { start -= 1 } }
+    for i in start..end { slots[i].cluster = least }
+}
+
+/// Writes letters and their marks with as few glyphs as the font has for them: `e` and an accent as
+/// `é`, or `é` as the two if the font has only those. Marks on one letter come in Unicode's order.
+priv fn compose(font: Font, mut slots: Vec<Slot>) {
+    let parts: Vec<Slot> = Vec.with_capacity(slots.len())
+    let marked = false
+    let i: u64 = 0
+    while i < slots.len() {
+        let end = i + 1
+        while end < slots.len() && is_mark(slots[end].kind) { end += 1 }
+        let alone = end == i + 1
+        marked = marked || !alone
+        // A letter with a variation asked for stays as it is.
+        let varied = false
+        for j in i..end { varied = varied || is_variation(slots[j].c) }
+        for j in i..end { if varied && !alone { parts.push(slots[j]) } else { put(font, mut parts, slots[j], alone) } }
+        i = end
+    }
+    slots = parts
+    if marked {
+        order_marks(mut slots)
+        join_marks(font, mut slots)
+    }
+}
+
+priv fn is_variation(c: u32) -> bool { (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef) }
+
+/// Adds a character's glyph, or those of its parts: `whole` when the one is preferred to the others.
+priv fn put(font: Font, mut parts: Vec<Slot>, from: Slot, whole: bool) {
+    let slot = from
+    if (whole && slot.glyph != 0) || !take_apart(font, mut parts, slot, slot.c, whole) {
+        if slot.glyph == 0 {
+            if is_other_space(slot.c) && font.glyph(0x20) != 0 {
+                slot.glyph = font.glyph(0x20)
+                slot.other_space = true
+            } else if slot.c == 0x2011 {
+                // A hyphen lines do not break at looks like any other.
+                slot.glyph = font.glyph(0x2010)
+            }
+        }
+        parts.push(slot)
+    }
+}
+
+/// Adds the parts of `c`, if it has any and the font has them all; `whole` stops at the first it has.
+priv fn take_apart(font: Font, mut parts: Vec<Slot>, slot: Slot, c: u32, whole: bool) -> bool {
+    let .Some((first, second)) = split(c) else { return false }
+    if second != 0 && font.glyph(second) == 0 { return false }
+    let glyph = font.glyph(first)
+    if (whole && glyph != 0) || !take_apart(font, mut parts, slot, first, whole) {
+        if glyph == 0 { return false }
+        parts.push(.{ glyph, c: first, kind: kind_of(first), cluster: slot.cluster })
+    }
+    if second != 0 {
+        parts.push(.{ glyph: font.glyph(second), c: second, kind: kind_of(second), cluster: slot.cluster })
+    }
+    true
+}
+
+/// More marks on one letter than this are left as they came.
+priv const MAX_MARKS: u64 = 32
+
+/// Puts the marks on each letter in the order of their classes, those of a class as they came.
+priv fn order_marks(mut slots: Vec<Slot>) {
+    let from: u64 = 0
+    while from < slots.len() {
+        let end = from
+        while end < slots.len() && combining_class(slots[end].kind) != 0 { end += 1 }
+        if end - from <= MAX_MARKS {
+            for i in from + 1..end {
+                let to = i
+                while to > from && combining_class(slots[to - 1].kind) > combining_class(slots[i].kind) { to -= 1 }
+                if to == i { continue }
+                merge_clusters(mut slots, to, i + 1)
+                for k in to..i { slots.swap(k, i) }
+            }
+        }
+        from = end + 1
+    }
+    // A joiner that kept no two marks apart may be walked past.
+    for i in 1..slots.len().saturating_sub(1) {
+        let after = combining_class(slots[i + 1].kind)
+        if slots[i].c == GRAPHEME_JOINER && (after == 0 || combining_class(slots[i - 1].kind) <= after) {
+            slots[i].holds = false
+        }
+    }
+}
+
+/// Joins marks to the letter before them where one character is both and the font has it.
+priv fn join_marks(font: Font, mut slots: Vec<Slot>) {
+    let letter: u64 = 0
+    let i: u64 = 1
+    while i < slots.len() {
+        let class = combining_class(slots[i].kind)
+        // Another mark between them, of a class as high, is in the way.
+        let next_to = letter == i - 1 || combining_class(slots[i - 1].kind) < class
+        let may_join = is_mark(slots[i].kind) && next_to
+        let joined: Option<u32> = if may_join { join(slots[letter].c, slots[i].c) } else { .None }
+        if joined is .Some(both) && font.glyph(both) != 0 {
+            merge_clusters(mut slots, letter, i + 1)
+            slots[letter] = .{ glyph: font.glyph(both), c: both, kind: kind_of(both), cluster: slots[letter].cluster }
+            let _ = slots.try_remove(i)
+            continue
+        }
+        if class == 0 { letter = i }
+        i += 1
+    }
+}
+
+/// Spaces that can be stood in for by the common one, of another width.
+priv fn is_other_space(c: u32) -> bool {
+    c == 0xa0 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// How wide a space is by its name, in the font's units.
+priv fn space_width(font: Font, c: u32) -> i32 {
+    let em = font.em.to_i32()
+    let own = units(font, font.glyph(0x20))
+    match c {
+        0x2000 | 0x2002 => (em + 2 / 2) / 2,
+        0x2001 | 0x2003 | 0x3000 => em,
+        0x2004 => (em + 3 / 2) / 3,
+        0x2005 => (em + 4 / 2) / 4,
+        0x2006 => (em + 6 / 2) / 6,
+        0x2009 => (em + 5 / 2) / 5,
+        0x200a => (em + 16 / 2) / 16,
+        0x205f => em * 4 / 18,
+        // As wide as a digit, as a full stop, and narrow.
+        0x2007 => width_of_first(font, "0123456789", own),
+        0x2008 => width_of_first(font, ".,", own),
+        0x202f => own / 2,
+        _ => own,
+    }
+}
+
+/// The width of the first of `names` the font has.
+priv fn width_of_first(font: Font, names: str, otherwise: i32) -> i32 {
+    for c in names.chars() { if font.glyph(c) != 0 { return units(font, font.glyph(c)) } }
+    otherwise
+}

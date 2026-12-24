@@ -87,7 +87,8 @@ pub fn measure(model: &Model) -> Appeal {
                 .filter_map(|n| asset.morph(n).map(|i| (n.clone(), mesh.morphs[i])))
                 .filter(|(_, w)| *w != 0.0)
                 .collect();
-            let distinctiveness = weights.iter().map(|(_, w)| w * w).sum::<f32>().sqrt();
+            // From 0: the sum of none is -0.
+            let distinctiveness = weights.iter().fold(0.0, |sum, (_, w)| sum + w * w).sqrt();
             weights.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
             if group == "face" {
                 if distinctiveness > FACE_BUDGET {
@@ -183,4 +184,22 @@ fn proportions(mesh: &MeshInstance) -> Option<Proportions> {
         legs: round(hips / height),
         shoulders_to_hips: round((at[arm_l].x - at[arm_r].x).abs() / hip_width),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_face_of_no_weights_is_no_way_from_the_average() {
+        let recipe = r##"{ "name": "plain", "bones": [{ "name": "root", "at": [0, 0, 0] }], "materials": { "skin": { "color": "#ffffff" } } }"##;
+        let files =
+            crate::FileSet { text: |p: &str| (p == "plain.json").then(|| recipe.to_string()), bytes: |_: &str| None };
+        let mut model = crate::recipe::load("plain.json", &files).expect("a recipe");
+        model.meshes.push(crate::imported::tests::triangles(&[(false, Some(0))]));
+        let groups = measure(&model).meshes.remove(0).groups;
+        assert_eq!(groups[0].distinctiveness.to_bits(), 0.0f64.to_bits(), "{}", groups[0].distinctiveness);
+        model.meshes[0].morphs[0] = -0.5;
+        assert_eq!(measure(&model).meshes[0].groups[0].distinctiveness, 0.5);
+    }
 }

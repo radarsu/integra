@@ -1,0 +1,498 @@
+/// The simulation's side of the fleet: what the control plane and the other nodes say, and what goes back.
+///
+/// **Hosting at the control plane's word.** `Host` makes a partition as its kind says (one of the game's own: loaded,
+/// else built; a place being founded: built and made its founder's; one founded before: loaded; an instance: loaded if
+/// the game keeps it, else built; a visit's level: built) under the lease's epoch, unless it is hosted or being made
+/// already: then it only takes the new epoch, a stored one beginning its store under it. `Unhost` saves it a last time
+/// and lets it go: its players are sent where it is hosted now (each admitted there first, as a departure is) within
+/// [[UNHOST_WAIT]], or, when it is hosted nowhere (the control plane moves it to another region), signed out, and the
+/// control plane hears `Unhosted` once that last save is written, so the next holder loads every tick. `Reset` drops
+/// every partition without saving, ends every session and erases every stored world; what is hosted after waits for it.
+///
+/// **Handing back.** A node that stops says `Unhosted` for every partition it held a lease on, once its last saves are
+/// written ([[Realm.hand_back]]): the control plane gives each durable one to another node at once. One that crashes
+/// says nothing; its partitions wait for its lease to run out.
+///
+/// **Admissions.** Another node (or this one's sign-in, for a player whose place is here) asks to admit a traveller: a
+/// partition hosted here gives it a ticket, good once for [[TICKET_LIFE]], which its client brings; one being made here
+/// answers once it is hosted. A join or an admission for a partition neither hosted nor being made waits [[PARK_WAIT]]
+/// for the control plane's `Host` (which may be on its way), then is refused.
+///
+/// **Moves out.** A departure to a partition not hosted here goes to the fleet as the player's traveller (or a bot), and
+/// the actor stays where it is until the answer comes: admitted elsewhere, its client is told to go there (its session's
+/// last message) and its session here ends; placed on this node, the partition is built here and the actor moves in;
+/// refused, it stays.
+///
+/// **Records and claims.** The records the rules changed go to the control plane about once a second, the newest of each
+/// character only. A session that ends leaves a [[Leaving]], whose claim is released once its partition stepped past it,
+/// after the records of that step.
+namespace ig.server
+
+pub const TICKET_LIFE: u64 = 30 * SECOND
+/// How long a partition the control plane moved elsewhere keeps its players while they are admitted there; those still
+/// in it then are signed out.
+pub const UNHOST_WAIT: u64 = 10 * SECOND
+/// How long a join or an admission waits for the control plane to have this node host its partition.
+pub const PARK_WAIT: u64 = 5 * SECOND
+/// What a player hears when the place it plays in, or would, is not here any more.
+pub const MOVED: str = "this place moved: sign in again"
+priv const STARTS_OVER: str = "the game starts over: sign in again"
+
+/// An admission this node issued: whom the client bringing it plays, and where.
+pub struct Ticket { pub partition: str, pub traveller: ig.cluster.Traveller, pub until: u64 }
+
+/// A move out of partition `from` the fleet has not answered yet.
+pub struct Away { pub id: u64, pub from: Key, pub actor: ig.kernel.ActorId, pub arrival: u64 }
+
+/// A session that ended, whose claim is released once `partition` stepped past `tick` (the records of that step
+/// numbered under it first).
+pub struct Leaving {
+    pub account: str
+    pub identity: u64
+    pub claim: ig.kernel.Epoch
+    pub seq: u64
+    pub partition: Key
+    pub tick: u64
+}
+
+/// A join or an admission waiting for the control plane to have `to` hosted here.
+pub struct Parked { pub to: str, pub bound: Bound, pub until: u64 }
+
+/// What this node hosts under a lease, for its link to register with.
+fn Realm.hosting_changed<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    let hosting: Vec<(str, ig.kernel.Epoch)> = []
+    for i in 0..r.hosts.list.len() {
+        let h: view Hosted<S, C> = r.hosts.list[i]
+        if h.epoch is .Some(epoch) { hosting.push((h.name.clone(), epoch)) }
+    }
+    r.post.plane.push(.Hosting(hosting))
+}
+
+/// What the fleet said.
+pub fn Realm.heard<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, move what: FromPlane
+) needs { std.sys.Random } {
+    match what {
+        .Registered(me) => {
+            r.me = .Some(me)
+            // The control plane may have lost what was reported: report everything anew.
+            r.screens.is_changed = true
+            for i in 0..r.hosts.list.len() {
+                r.hosts.list[i].reported = .None
+                r.hosts.list[i].is_unreported = true
+            }
+        },
+        .Push(push) => r.pushed(push),
+        .Mail { from, to, body } => match r.hosts.named(to) {
+            .Some(i) => r.hosts.list[i].authority.tell(.Message { from, body }),
+            .None => r.once("mail $to", "mail from `$from` for `$to`, which is not hosted here: dropped"),
+        },
+        .Bot { to, arrival } => match r.hosts.named(to) {
+            .Some(i) => {
+                let seed = r.config.seed ^ ig.control.name_hash(to) ^ (r.hosts.list[i].now() << 32)
+                let _ = r.hosts.list[i].authority.join_bot(r.game, ig.kernel.Join { arrival }, seed, r.config.bot_link)
+            },
+            .None => r.post.warn("a bot sent to `$to`, which is not hosted here, is lost"),
+        },
+        .Admit { id, to, traveller } => match r.hosts.named(to) {
+            .Some(i) if r.hosts.list[i].unhosting is .None => r.admit(i, id, traveller),
+            .Some(_) => r.post.plane.push(.Admitted { id, ticket: .Err("`$to` is moving") }),
+            .None => r.wait_for(to, .Admit { id, traveller }),
+        },
+        .Departed { id, to, outcome } => r.departed(id, to, outcome),
+        .Prewarmed { to, epoch } => r.prewarmed(to, epoch),
+        other => r.heard_of_screens(other),
+    }
+}
+
+priv fn Realm.pushed<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, move push: ig.cluster.ControlPush
+) needs { std.sys.Random } {
+    match push {
+        .Host { spec } => r.host(spec, []),
+        .Unhost { partition, to } => r.unhost(partition, to),
+        .Kick { account, claim } => {
+            let found = r.sessions.find_index { s => s.who.claim == claim && s.who.account.eq_ignore_ascii_case(account) }
+            let .Some(i) = found else { return }
+            let id = r.sessions[i].id
+            if r.end_session(id, .Replaced) is .Some(ended) {
+                r.post.say("`$account` signed in elsewhere: ${ended.actor} leaves")
+                r.post.kick(id, .Replaced, "you signed in somewhere else")
+            }
+        },
+        .Forget { identity } => {
+            for i in 0..r.hosts.list.len() { r.hosts.list[i].authority.tell(.Forget { identity }) }
+            r.post.say("character #$identity forgotten in every place hosted here")
+        },
+        .Reset => r.start_over(),
+        // Words go to the sessions, never to a world.
+        .Heard { .. } => {},
+    }
+}
+
+/// Where a partition of `kind` called `name` is stored under `epoch`, if it is.
+priv fn Realm.store_for<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, name: str, kind: ig.cluster.PartitionKind, epoch: ig.kernel.Epoch
+) -> Option<ig.host.Store> {
+    match kind {
+        .Game | .Founded { .. } => if r.config.keeps_worlds { .Some(ig.host.Store.new(name, epoch)) } else { .None },
+        .Instance { keep } => match r.make(name, keep, epoch) { .Kept(store) => .Some(store.clone()), _ => .None },
+        .Visit => .None,
+    }
+}
+
+/// Host the partition `spec` says, under its lease, and take `waiting` there once it is.
+fn Realm.host<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, move spec: ig.cluster.PartitionSpec, move waiting: Vec<Bound>
+) needs { std.sys.Random } {
+    let ig.cluster.PartitionSpec { name, level, seed, kind, epoch } = move spec
+    let store = r.store_for(name, kind, epoch)
+    if r.hosts.named(name) is .Some(i) {
+        r.hosts.list[i].unhosting = .None
+        let is_renewed = match r.hosts.list[i].epoch { .Some(held) => held != epoch, .None => true }
+        r.hosts.list[i].epoch = .Some(epoch)
+        if is_renewed || r.hosts.list[i].store is .None {
+            // Under a new lease, or given back while it was being let go: stored under its epoch from here, beginning
+            // with what it holds now.
+            r.hosts.list[i].store_as(store)
+            r.begin_store(i)
+        }
+        let key = r.hosts.list[i].key
+        r.post.plane.push(.Hosted { partition: name, epoch })
+        r.hosting_changed()
+        for bound in move waiting { r.serve(key, bound) }
+        return
+    }
+    let how = Tenure { epoch: .Some(epoch) }
+    let make: Make = match kind {
+        .Game => match store { .Some(at) => .Kept(at), .None => .Fresh },
+        .Founded { founding: .Some(founding) } => {
+            how.founded = true
+            .Found { store, founding }
+        },
+        .Founded { founding: .None } => {
+            how.founded = true
+            let .Some(at) = store else {
+                r.post.warn("founded place `$name` cannot be hosted: this server keeps no worlds")
+                r.fail(waiting, "`$name` cannot be hosted here")
+                return
+            }
+            .Stored(at)
+        },
+        .Instance { .. } => {
+            how.on_demand = true
+            match store { .Some(at) => .Kept(at), .None => .Fresh }
+        },
+        .Visit => {
+            how.on_demand = true
+            .Fresh
+        },
+    }
+    let level: Option<str> = if level == "" { .None } else { .Some(level) }
+    r.build(name, level, seed, make, how, waiting, "the control plane")
+}
+
+/// Let partition `name` go at the control plane's word, its players sent `to` where it is hosted now, if anywhere. One
+/// being made is abandoned.
+priv fn Realm.unhost<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, name: str, to: Option<ig.cluster.Location>
+) {
+    if r.building_as(name) is .Some(b) {
+        r.post.say("`$name` is not this node's to host any more: its build is abandoned")
+        if r.building.try_remove(b) is .Some(building) { r.fail(building.waiting, MOVED) }
+        return
+    }
+    let .Some(i) = r.hosts.named(name) else { return }
+    let key = r.hosts.list[i].key
+    // Saved one last time, under its old epoch, then never again: the node hosting it now writes it.
+    let written: u64 = 0
+    if std.mem.take(mut r.hosts.list[i].store) is .Some(store) {
+        let stored = r.hosts.list[i].stored(r.game, r.config.build, store.epoch, r.unix)
+        written = r.saves.send(.Close { name: name.clone(), stored })
+        r.hosts.list[i].store_as(.None)
+        r.written.insert(name.clone(), written)
+    }
+    let lease = std.mem.take(mut r.hosts.list[i].epoch)
+    if to is .None {
+        // A move: the control plane gives it to its next holder once it is written.
+        if lease is .Some(epoch) { r.handing_back.push((name.clone(), epoch, written)) }
+    }
+    r.hosting_changed()
+    let seated = r.hosts.list[i].seated.clone()
+    let .Some(location) = to else {
+        for id in seated { if r.end_session(id, .Moved) is .Some(_) { r.post.kick(id, .Replaced, MOVED) } }
+        r.post.say("let `$name` go at tick ${r.hosts.list[i].now()} (the control plane's word)")
+        r.drop_hosted(key)
+        return
+    }
+    r.post.say("`$name` is hosted by ${location.node} now: its ${seated.len()} players go there")
+    r.hosts.list[i].unhosting = .Some(r.now + UNHOST_WAIT)
+    for id in seated {
+        let .Some(s) = r.session(id) else { continue }
+        let who = r.sessions[s].who
+        let departing = Departing {
+            id: 0, to: location.partition.clone(), traveller: .Some(who.traveller(0)), arrival: 0, instance: .None,
+            origin: who.origin, location: .Some(location.clone()),
+        }
+        r.send_away(key, r.sessions[s].actor, departing)
+    }
+}
+
+/// The game starts over.
+priv fn Realm.start_over<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    r.stop_remotes("The game starts over")
+    for id in [s.id for s in r.sessions] { r.stop_watching(id, .None) }
+    r.reset_told()
+    for s in move std.mem.take(mut r.sessions) {
+        r.session_ended(s, .Reset)
+        r.post.kick(s.id, .Replaced, STARTS_OVER)
+    }
+    for key in r.hosts.keys() { r.drop_hosted(key) }
+    for b in move std.mem.take(mut r.building) { r.fail(b.waiting, STARTS_OVER) }
+    for p in move std.mem.take(mut r.parked) { r.fail([p.bound], STARTS_OVER) }
+    r.tickets.clear()
+    r.away.clear()
+    r.records.clear()
+    r.leaving.clear()
+    r.written.clear()
+    r.handing_back.clear()
+    r.told.clear()
+    if r.config.keeps_worlds { r.erased = r.saves.send(.Erase) }
+    r.waiting_bots = r.config.bots
+    r.is_starting_over = false
+    r.post.say("the game starts over: every place here let go, every world erased")
+}
+
+/// Partition `name`'s store holds a world this build cannot take on. A standalone server's worlds are its own, so it has
+/// its control plane start the whole game over (asked once, until its `Reset` comes back), as it does at start for
+/// worlds of another format or schema, and those waiting are told to sign in again; a node of a fleet only refuses them:
+/// the fleet's operator decides.
+fn Realm.unfit<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, move waiting: Vec<Bound>, name: str, why: str) {
+    if !r.config.starts_over {
+        r.fail(waiting, "cannot host `$name`: $why")
+        return
+    }
+    r.fail(waiting, STARTS_OVER)
+    if r.is_starting_over { return }
+    r.is_starting_over = true
+    r.post.say("`$name` does not fit this build: starting the game over")
+    r.post.notice(.Reset { operator: "integra-server", args: "{\"confirm\":\"RESET\"}" })
+}
+
+/// Keep a seat in partition `i` for `traveller`, and answer admission `id` with the ticket its client brings.
+fn Realm.admit<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, i: u64, id: u64, move traveller: ig.cluster.Traveller) needs {
+    std.sys.Random
+} {
+    let ticket = ig.cluster.token() catch {
+        why => {
+            r.post.plane.push(.Admitted { id, ticket: .Err("no ticket could be made: $why") })
+            return
+        },
+    }
+    let partition = r.hosts.list[i].name.clone()
+    r.post.say("`${traveller.name}` admitted into `$partition`")
+    r.tickets.insert(ticket.clone(), Ticket { partition, traveller, until: r.now + TICKET_LIFE })
+    r.post.plane.push(.Admitted { id, ticket: .Ok(ticket) })
+}
+
+/// The traveller and the partition an unexpired `ticket` admitted, once.
+fn Realm.redeem<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, ticket: str) -> Option<(ig.cluster.Traveller, str)> {
+    let Ticket { partition, traveller, until } = r.tickets.remove(ticket)?
+    if r.now < until { .Some((traveller, partition)) } else { .None }
+}
+
+/// `bound` waits for partition `to`: being made here, until it is hosted; else for the control plane to say to host it.
+fn Realm.wait_for<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, to: str, move bound: Bound) {
+    match r.building_as(to) {
+        .Some(b) => r.building[b].waiting.push(bound),
+        .None => r.parked.push(Parked { to: to.clone(), bound, until: r.now + PARK_WAIT }),
+    }
+}
+
+/// Take what waited for a partition hosted (or being made) now; refuse what waited too long.
+pub fn Realm.unpark<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>
+) needs { std.sys.Random } {
+    if r.parked.len() == 0 { return }
+    for p in move std.mem.take(mut r.parked) {
+        let ready: Option<Key> = match r.hosts.named(p.to) {
+            .Some(i) if r.hosts.list[i].unhosting is .None => .Some(r.hosts.list[i].key),
+            _ => .None,
+        }
+        if ready is .Some(key) {
+            r.serve(key, p.bound)
+        } else if r.building_as(p.to) is .Some(b) {
+            r.building[b].waiting.push(p.bound)
+        } else if r.now >= p.until {
+            r.fail([p.bound], "that place is not here now: sign in again")
+        } else {
+            r.parked.push(p)
+        }
+    }
+}
+
+/// Send `actor` of partition `from` to partition `to`, not hosted here, through the fleet: a player as its traveller, a
+/// bot as a bot; anyone else stays.
+fn Realm.depart_away<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, from: Key, actor: ig.kernel.ActorId, to: str, arrival: u64
+) {
+    if r.away.any({ a => a.from == from && a.actor == actor }) { return }
+    let traveller: Option<ig.cluster.Traveller> = .None
+    let origin = r.origin()
+    if r.player(from, actor) is .Some(i) {
+        traveller = .Some(r.sessions[i].who.traveller(arrival))
+        origin = r.sessions[i].who.origin
+    } else {
+        let .Some(at) = r.hosts.place(from) else { return }
+        if !r.hosts.list[at].authority.bots().contains(actor) { return }
+    }
+    let instance = r.hosting.builds(r.game, to)
+    r.send_away(from, actor, Departing { id: 0, to: to.clone(), traveller, arrival, instance, origin, location: .None })
+}
+
+/// Where this node plays from, once it is of a fleet.
+fn Realm.origin<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>) -> ig.kernel.Origin {
+    match r.me { .Some(me) => me.r#region.origin(), .None => ig.kernel.Origin {} }
+}
+
+/// Hand the fleet a move of `actor` out of partition `from`, numbered, to answer later.
+priv fn Realm.send_away<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, from: Key, actor: ig.kernel.ActorId, move departing: Departing) {
+    let id = r.next_away
+    r.next_away += 1
+    departing.id = id
+    r.away.push(Away { id, from, actor, arrival: departing.arrival })
+    r.post.plane.push(.Depart(departing))
+}
+
+/// How move `id` to `to` turned out.
+priv fn Realm.departed<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, id: u64, to: str, move outcome: Outcome
+) needs { std.sys.Random } {
+    let .Some(k) = r.away.find_index({ a => a.id == id }) else { return }
+    let .Some(Away { from, actor, arrival, .. }) = r.away.try_remove(k) else { return }
+    match outcome {
+        .Admitted { url, ticket } => {
+            let left: Option<Session> = .None
+            if r.player(from, actor) is .Some(i) { left = r.end_session(r.sessions[i].id, .Redirect) }
+            let .Some(s) = left else {
+                r.post.say("$actor left before its move to `$to`: its ticket goes unused")
+                return
+            }
+            if r.hosts.place(from) is .Some(at) {
+                r.travelled(s.who.account_id, s.who.identity, r.hosts.list[at].name.clone(), to)
+            }
+            r.post.say("$actor (`${s.who.name}`) goes to `$to` on $url (${r.sessions.len()} connected)")
+            r.post.end(s.id, .Some(.Redirect { url, ticket, partition: to.clone(), token: s.who.token.clone() }))
+        },
+        .Sent => if r.hosts.place(from) is .Some(at) {
+            if r.hosts.list[at].authority.bots().contains(actor) { r.hosts.list[at].authority.leave(actor) }
+        },
+        .Here { epoch } => {
+            let bound = Bound.Departure { from, actor, arrival }
+            if r.hosts.named(to) is .Some(at) {
+                r.serve(r.hosts.list[at].key, bound)
+            } else if r.building_as(to) is .Some(b) {
+                r.building[b].epoch = .Some(epoch)
+                r.building[b].waiting.push(bound)
+            } else if r.hosting.builds(r.game, to) is .Some(ig.kernel.Instance { level, seed, keep }) {
+                let make = r.make(to, keep, epoch)
+                let what = match r.hosts.place(from) {
+                    .Some(at) => "a departure from `${r.hosts.list[at].name}`",
+                    .None => "a departure",
+                }
+                r.build(to, .Some(level), seed, make, Tenure { epoch: .Some(epoch), on_demand: true }, [bound], what)
+            } else {
+                r.once("stay $to", "`$to` is this node's to host, but it does not: $actor stays")
+            }
+        },
+        .Stays(why) => r.once("stay $to", "actors sent to `$to` stay where they are: $why"),
+    }
+}
+
+/// End session `id`: its actor leaves its partition, and its claim is released once the records of that last step are on
+/// their way. Every way a session ends here goes through this.
+fn Realm.end_session<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, id: u64, why: Ended) -> Option<Session> {
+    let .Some(i) = r.session(id) else { return .None }
+    r.stop_watching(id, .None)
+    let .Some(s) = r.sessions.try_remove(i) else { return .None }
+    let tick: u64 = 0
+    if r.hosts.place(s.partition) is .Some(at) {
+        r.hosts.list[at].authority.leave(s.actor)
+        r.hosts.list[at].hide_from(id)
+        tick = r.hosts.list[at].now()
+    }
+    r.past.add(why)
+    r.session_ended(s, why)
+    r.leaving.push(Leaving {
+        account: s.who.account.clone(), identity: s.who.identity, claim: s.who.claim, seq: s.seq,
+        partition: s.partition, tick,
+    })
+    .Some(s)
+}
+
+/// The records changed since the last time, then the claims of sessions ended whose last step has run.
+priv fn Realm.send_records_and_releases<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    if r.records.len() > 0 { r.post.notice(.Records { writes: std.mem.take(mut r.records) }) }
+    for one in move std.mem.take(mut r.leaving) {
+        let is_past = match r.hosts.place(one.partition) { .Some(i) => r.hosts.list[i].now() > one.tick, .None => true }
+        if is_past {
+            r.post.notice(.Release { account: one.account.clone(), claim: one.claim })
+        } else {
+            r.leaving.push(one)
+        }
+    }
+}
+
+/// What the fleet hears about once a second, and what runs out.
+fn Realm.fleet_chores<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    r.send_records_and_releases()
+    r.send_reports()
+    r.tell_shown()
+    r.post.notice(.Heartbeat { load: ig.cluster.Load {
+        players: r.sessions.len().to_u32(), partitions: r.hosts.list.len().to_u32(),
+        tick_ms: (std.mem.take(mut r.slowest).to_f64() / 1e6).to_f32(),
+    } })
+    let now = r.now
+    r.tickets.retain { _, ticket => ticket.until > now }
+    for (partition, epoch, written) in move std.mem.take(mut r.handing_back) {
+        if written > r.saves.written {
+            r.handing_back.push((partition, epoch, written))
+            continue
+        }
+        r.post.say("`$partition` is written: handed back to the control plane")
+        r.post.notice(.Unhosted { partition, epoch })
+    }
+    for key in r.hosts.keys() {
+        let .Some(i) = r.hosts.place(key) else { continue }
+        let .Some(until) = r.hosts.list[i].unhosting else { continue }
+        let seated = r.hosts.list[i].seated.clone()
+        let is_moving = r.away.any({ a => a.from == key })
+        if (seated.len() > 0 || is_moving) && now < until { continue }
+        for id in seated { if r.end_session(id, .Moved) is .Some(_) { r.post.kick(id, .Replaced, MOVED) } }
+        r.post.say("let `${r.hosts.list[i].name}` go: it is hosted elsewhere now")
+        r.drop_hosted(key)
+    }
+}
+
+/// The server stops: everything is saved, every recording finished, every session ended, and the records and claims go
+/// out.
+pub fn Realm.stop<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    r.save_all(true)
+    for i in 0..r.hosts.list.len() { r.hosts.list[i].finish_reel() }
+    r.stop_remotes("The node screening this stopped")
+    for id in [s.id for s in r.sessions] {
+        if r.end_session(id, .Shutdown) is .Some(_) { r.post.end(id, .None) }
+    }
+    // Their partitions step no more: their claims go now.
+    for i in 0..r.leaving.len() { r.leaving[i].partition = Key { raw: std.u64.MAX } }
+    r.send_records_and_releases()
+}
+
+/// The last saves are written: every partition hosted under a lease is let go.
+pub fn Realm.hand_back<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    for i in 0..r.hosts.list.len() {
+        let h: view Hosted<S, C> = r.hosts.list[i]
+        if h.epoch is .Some(epoch) { r.post.notice(.Unhosted { partition: h.name.clone(), epoch }) }
+    }
+    r.post.say("every partition handed back to the control plane")
+}

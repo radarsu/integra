@@ -1,0 +1,234 @@
+/// A TrueType font held in memory: which glyph a character is, how wide it is, and the font's vertical
+/// measures. [[Font.layout]] turns text into placed glyphs and [[Font.rasterize]] a glyph into pixels.
+///
+/// The work `parley` and `ab_glyph` do for the Rust engine, for the fonts the engine draws with: one
+/// font at a time, TrueType outlines (`glyf`), no variations, no hinting. What a font would need and
+/// this does not do is refused when the font is loaded ([[Error.Unsupported]]), never drawn wrong.
+/// Formats: the OpenType specification 1.9.1, https://learn.microsoft.com/typography/opentype/spec/.
+namespace ig.font
+
+/// Why bytes are not a font this can draw with.
+@derive(Eq, Show)
+pub enum Error {
+    NotAFont
+    /// A table the font must have is not there, or runs past the end of its bytes.
+    Missing { table: str }
+    /// The font asks for something this does not do.
+    Unsupported { what: str }
+}
+
+/// Characters below this find their glyph in a table: what most text is written with.
+priv const DIRECT: u64 = 0x250
+
+/// A font: immutable once loaded, so it can be shared and used from anywhere.
+pub struct Font {
+    priv data: Vec<u8>
+    /// The font's units to the em square: every measure in the font is in them.
+    pub em: f32
+    /// How far the font reaches over the baseline and under it, in its units, both positive as a rule.
+    pub ascent: f32
+    pub descent: f32
+    /// How many glyphs it has.
+    pub glyphs: u64
+    /// Each glyph's advance width, in the font's units.
+    priv advances: Vec<u16>
+    /// The glyph of each character below [[DIRECT]].
+    priv direct: Vec<u16>
+    priv characters: CharacterMap
+    /// Where the outlines are, and where in them each glyph's is.
+    priv outlines: Table
+    priv locations: Table
+    priv long_locations: bool
+    priv features: Features
+}
+
+/// A table of the font: its first byte and how many it has.
+@derive(Copy)
+priv struct Table { at: u64 = 0, len: u64 = 0 }
+
+/// The `cmap` subtable characters are looked up in.
+@derive(Copy)
+priv enum CharacterMap {
+    /// Format 4: segments of the basic plane.
+    Segments { at: u64, segments: u64 }
+    /// Format 12: groups over all of Unicode.
+    Groups { at: u64, groups: u64 }
+}
+
+// What the font says at an offset. Past its end it says nothing (0), so a damaged font draws blanks.
+@inline priv fn u16_at(data: [u8], at: u64) -> u64 {
+    if at + 2 <= data.len() { std.bytes.load_u16_be(data, at).to_u64() } else { 0 }
+}
+@inline priv fn i16_at(data: [u8], at: u64) -> i32 { u16_at(data, at).to_i16().to_i32() }
+@inline priv fn u32_at(data: [u8], at: u64) -> u64 {
+    if at + 4 <= data.len() { std.bytes.load_u32_be(data, at).to_u64() } else { 0 }
+}
+
+priv const TRUETYPE: u64 = 0x0001_0000
+priv const TRUETYPE_APPLE: u64 = 0x7472_7565
+priv const OPENTYPE_CFF: u64 = 0x4f54_544f
+priv const COLLECTION: u64 = 0x7474_6366
+priv const WOFF: u64 = 0x774f_4646
+priv const WOFF2: u64 = 0x774f_4632
+
+/// The font `data` holds (a `.ttf` file's bytes).
+pub fn Font.load(move data: Vec<u8>) -> Font fails { Error } {
+    match u32_at(data, 0) {
+        TRUETYPE | TRUETYPE_APPLE => {}
+        OPENTYPE_CFF => fail .Unsupported("CFF outlines"),
+        COLLECTION => fail .Unsupported("font collections"),
+        WOFF | WOFF2 => fail .Unsupported("compressed fonts"),
+        _ => fail .NotAFont,
+    }
+    if find_table(data, "fvar") is .Some(_) { fail .Unsupported("variable fonts") }
+    let head = need_table(data, "head", 54)?
+    let hhea = need_table(data, "hhea", 36)?
+    let glyphs = u16_at(data, need_table(data, "maxp", 6)?.at + 4)
+    let em = u16_at(data, head.at + 18)
+    // The range the format allows.
+    if em < 16 || em > 16_384 || glyphs == 0 { fail .NotAFont }
+    let (ascent, descent) = reach(data, hhea.at)
+    let long_locations = u16_at(data, head.at + 50) != 0
+    let locations = need_table(data, "loca", (glyphs + 1) * (if long_locations { 4 } else { 2 }))?
+    let widths = u16_at(data, hhea.at + 34)
+    let hmtx = need_table(data, "hmtx", widths * 4)?
+    let characters = character_map(data, need_table(data, "cmap", 4)?.at)?
+    Font {
+        em: em.to_f32()
+        ascent: ascent.to_f32()
+        descent: descent.to_f32()
+        glyphs
+        // Glyphs past the last width are as wide as it.
+        advances: [u16_at(data, hmtx.at + std.num.min(g, widths.saturating_sub(1)) * 4).to_u16() for g in 0..glyphs]
+        direct: [find_glyph(data, characters, c.to_u32()) for c in 0..DIRECT]
+        characters
+        outlines: need_table(data, "glyf", 0)?
+        locations
+        long_locations
+        features: read_features(data, glyphs, maps_marks(data, characters))?
+        data
+    }
+}
+
+/// The glyph of a character; 0, the font's "missing" box, when it has none.
+@inline
+pub fn Font.glyph(font: Font, c: u32) -> u16 {
+    if c < DIRECT { font.direct[c.to_u64()] } else { find_glyph(font.data, font.characters, c) }
+}
+
+/// How far a glyph moves the pen, in the font's units.
+@inline
+pub fn Font.advance(font: Font, glyph: u16) -> f32 { units(font, glyph).to_f32() }
+
+@inline priv fn units(font: Font, glyph: u16) -> i32 {
+    if glyph < font.advances.len() { font.advances[glyph.to_u64()].to_i32() } else { 0 }
+}
+
+/// The characters of `text` the font has no glyph for, each once, in the order they come: not spaces,
+/// controls and the marks that are never seen (joiners, directions, variation selectors).
+pub fn Font.missing(font: Font, text: str) -> Vec<u32> {
+    let missing: Vec<u32> = []
+    for char in text.chars() {
+        let c: u32 = char
+        if font.glyph(c) != 0 || std.text.is_whitespace(char) || unseen(c) { continue }
+        if !missing.any({ m => m == c }) { missing.push(c) }
+    }
+    missing
+}
+
+priv fn unseen(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0xad || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e)
+        || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xe0100 && c <= 0xe01ef)
+}
+
+/// The table named `tag`, when it is all there.
+priv fn find_table(data: [u8], tag: str) -> Option<Table> {
+    let name = u32_at(tag, 0)
+    for i in 0..u16_at(data, 4) {
+        let at = 12 + i * 16
+        if u32_at(data, at) != name { continue }
+        let table = Table { at: u32_at(data, at + 8), len: u32_at(data, at + 12) }
+        return if table.at + table.len <= data.len() { .Some(table) } else { .None }
+    }
+    .None
+}
+
+priv fn need_table(data: [u8], tag: str, least: u64) -> Table fails { Error } {
+    if find_table(data, tag) is .Some(table) && table.len >= least { return table }
+    fail .Missing(tag.clone())
+}
+
+/// How far the font reaches over its baseline and under it: by its typographic measures when it says
+/// so (or says nothing in `hhea`), else by `hhea`'s; by the Windows clipping box failing both.
+priv fn reach(data: [u8], hhea: u64) -> (i32, i32) {
+    let own = (i16_at(data, hhea + 4), -i16_at(data, hhea + 6))
+    let .Some(os2) = find_table(data, "OS/2") else { return own }
+    let typographic = (i16_at(data, os2.at + 68), -i16_at(data, os2.at + 70))
+    let use_typographic = u16_at(data, os2.at) >= 4 && u16_at(data, os2.at + 62) & 0x80 != 0
+    if use_typographic { return typographic }
+    if own.0 != 0 || own.1 != 0 { return own }
+    if typographic.0 != 0 || typographic.1 != 0 { return typographic }
+    (u16_at(data, os2.at + 74).to_i32(), u16_at(data, os2.at + 76).to_i32())
+}
+
+/// The subtable that covers the most of Unicode: groups when there are any, else segments.
+priv fn character_map(data: [u8], cmap: u64) -> CharacterMap fails { Error } {
+    let segments: Option<CharacterMap> = .None
+    for i in 0..u16_at(data, cmap + 2) {
+        let platform = u16_at(data, cmap + 4 + i * 8)
+        let encoding = u16_at(data, cmap + 6 + i * 8)
+        let at = cmap + u32_at(data, cmap + 8 + i * 8)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        match u16_at(data, at) {
+            12 => return .Groups { at, groups: u32_at(data, at + 12) },
+            4 => segments = .Some(.Segments { at, segments: u16_at(data, at + 6) / 2 }),
+            _ => {}
+        }
+    }
+    let .Some(found) = segments else { fail .Unsupported("a character map that is neither format 4 nor 12") }
+    found
+}
+
+priv fn find_glyph(data: [u8], map: CharacterMap, c: u32) -> u16 {
+    let code = c.to_u64()
+    match map {
+        .Segments { at, segments } => {
+            if code > 0xffff { return 0 }
+            // The first segment ending at the character or after it.
+            let ends = at + 14
+            let s = first_from(segments, { i => u16_at(data, ends + i * 2) >= code })
+            let starts = ends + segments * 2 + 2
+            let start = u16_at(data, starts + s * 2)
+            if s == segments || code < start { return 0 }
+            let delta = u16_at(data, starts + (segments + s) * 2)
+            let range_at = starts + (segments * 2 + s) * 2
+            let range = u16_at(data, range_at)
+            if range == 0 { return (code + delta).to_u16() }
+            let glyph = u16_at(data, range_at + range + (code - start) * 2)
+            if glyph == 0 { 0 } else { (glyph + delta).to_u16() }
+        }
+        .Groups { at, groups } => {
+            let g = at + 16 + first_from(groups, { i => u32_at(data, at + 20 + i * 12) >= code }) * 12
+            if g >= at + 16 + groups * 12 || code < u32_at(data, g) { return 0 }
+            (u32_at(data, g + 8) + code - u32_at(data, g)).to_u16()
+        }
+    }
+}
+
+/// Whether there are glyphs for the common marks, those from the acute to the ones under letters.
+priv fn maps_marks(data: [u8], map: CharacterMap) -> bool {
+    for c in 0x300..0x370 { if find_glyph(data, map, c.to_u32()) != 0 { return true } }
+    false
+}
+
+/// The first of `n` sorted things that `reaches`, or `n`: a binary search.
+@inline
+priv fn first_from(n: u64, reaches: u64 -> bool) -> u64 {
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let middle = (low + high) / 2
+        if reaches(middle) { high = middle } else { low = middle + 1 }
+    }
+    low
+}

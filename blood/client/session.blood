@@ -1,0 +1,440 @@
+/// A client's stay in one world, whole: the prediction, the timeline, the smoothing, and what was shown happening,
+/// run as one loop the game supplies only its commands to.
+///
+/// Every client of every game assembles the same parts the same way, so a [[ClientSession]] holds the assembly (a
+/// driver keeps one per partition it is in: a move starts another):
+///
+/// - **The fixed-step loop** ([[ClientSession.advance]]): the frame's time, run at the rate the [[Pace]] asks, owes
+///   local ticks; each is predicted and its command sent at once. A frame owing more than a tenth of a second of
+///   ticks (a hitch, a hidden tab) runs that many and lets the rest go: the server has already repeated the last
+///   command for them. While the link has stalled ([[Predictor.stalled]]) no tick runs and the frame's time is let go
+///   every frame, so what is drawn between the last two ticks stays put instead of shaking. Each command is told when
+///   the timeline drew everyone else, as of the frame before (lag compensation: what a shot meets is where its
+///   shooter saw them).
+/// - **The smoothing of the player's own** ([[Smoother]]): its avatar, followed from body to body (a body switched to
+///   starts where it stands and is said, [[ClientSession.switched]]), and every body it drives besides, each smoothed
+///   apart; a tick the game's time stood still steps none of them.
+/// - **The timeline**: every state that arrives is buffered (and the steps it shows eased, [[Steps]]), however many
+///   come in one frame; **only the newest of a frame is reconciled** ([[ClientSession.receive]]: the others only show
+///   what they said happened), as reconciling one costs what it replays and the newest makes the older moot.
+/// - **Corrections, classified**: a state that moved the player's avatar at a tick already predicted is a
+///   *disturbance* when what others did to it changed (`ig.kernel.Play.disturbance`: a hit no prediction could know)
+///   and a *misprediction* otherwise ([[Correction]]); both counted.
+/// - **What happened**, kept on the clocks it is drawn on ([[History]]): fed from the predictor, withdrawn where the
+///   server says so, released each frame.
+/// - **On-screen jumps** ([[ClientSession.observe]]): a drawn move too long for one frame that is no teleport,
+///   counted as smoothness is measured.
+/// - **What a frame draws from** ([[ClientSession.presence]]): its worlds, in the era the driver says (moved on
+///   whenever another world comes: a new session, a screening, a timeline started over), which is all the maps kept
+///   per entity need to forget it ([[EntityMap]]).
+///
+/// What it draws is [[ClientSession.frame]], every entity on its clock. A session only watching (a screening) runs no
+/// local ticks ([[ClientSession.watch]]): nothing is predicted, everything is drawn from the timeline.
+namespace ig.client
+
+/// How long what happened is kept behind the newest signal, in seconds: longer than anything shows one, and than the
+/// timeline is ever behind.
+priv const KEEP_SECONDS: u64 = 8
+/// A prediction moved by no more than this (metres) was not moved.
+priv const UNMOVED: f32 = 0.0001
+/// The shortest move in one frame that may count as a jump (metres).
+priv const LEAST_JUMP: f32 = 0.6
+
+/// Why a state moved the player's avatar at a tick already predicted.
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    /// Nothing another did to it changed: the prediction was wrong.
+    Misprediction
+    /// Another did something to it the prediction could not know of (a hit).
+    Disturbance
+}
+
+/// As a log says it.
+pub fn Cause.name(c: Cause) -> str {
+    match c { .Misprediction => "misprediction", .Disturbance => "disturbance" }
+}
+
+/// A state that moved the player's avatar at a tick already predicted.
+@derive(Copy, Eq, Show)
+pub struct Correction {
+    cause: Cause
+    /// The predicted tick it was moved at.
+    tick: u64
+    /// Where the prediction had it, and where it is now.
+    predicted: ig.math.Vec3
+    now: ig.math.Vec3
+}
+
+pub fn Correction.distance(c: Correction) -> f32 { c.predicted.sub(c.now).length() }
+
+/// What reconciling the newest state of a frame came to ([[ClientSession.receive]]).
+pub struct Reconciliation {
+    /// Ticks replayed.
+    replayed: u64
+    /// What the state did to the prediction (with why, if it was replayed).
+    reconciled: Reconciled
+    /// How it moved the player's avatar, if it did.
+    correction: Option<Correction>
+}
+
+/// A thing drawn this frame: where, and whether it is the player's own.
+@derive(Copy)
+pub struct Drawn { id: ig.kernel.EntityId, at: ig.math.Vec3, own: bool }
+
+/// A drawn move too long for one frame, and no teleport ([[ClientSession.observe]]).
+@derive(Copy, Eq, Show)
+pub struct Jump { id: ig.kernel.EntityId, own: bool, distance: f32 }
+
+/// What a session counted.
+@derive(Copy, Default, Eq, Show)
+pub struct Counted {
+    /// Times a state moved the avatar with nothing to explain it (should stay 0), and times something another did
+    /// explains it.
+    mispredictions: u32 = 0
+    disturbances: u32 = 0
+    /// On-screen jumps, of the player's own and of everyone else.
+    own_jumps: u32 = 0
+    other_jumps: u32 = 0
+}
+
+/// One stay in one world.
+pub struct ClientSession<S, C, P> {
+    /// To set up (its mode, its budget, the link measured), and to ask of the rules with.
+    predictor: Predictor<S, C>
+    timeline: Timeline<S>
+    history: History
+    counted: Counted = Counted {}
+    /// Whether it only watches: nothing predicted or sent, everything drawn from the timeline.
+    watching: bool = false
+    priv how: P
+    priv hz: u32
+    priv actor: ig.kernel.ActorId
+    /// For a frame before any state came.
+    priv nothing: ig.kernel.World<S>
+    priv steps: Steps
+    /// The avatar followed (nobody: none), and how it is drawn.
+    priv followed: ig.kernel.EntityId
+    priv smoother: Smoother = Smoother {}
+    priv is_switched: bool = false
+    /// The bodies it drives besides, each smoothed apart.
+    priv driven: EntityMap<Smoother>
+    /// Local time not yet simulated, in seconds.
+    priv owed: f64 = 0.0
+    /// Where each thing observed was drawn last frame.
+    priv drawn: EntityMap<ig.math.Vec3>
+    /// When the prediction began to hold for a stalled link.
+    priv held_since: Option<f64> = .None
+}
+
+/// A stay as `actor`, drawn as `how` says, its inputs carrying `epoch`, the predictor set up as `settings` (the last
+/// session's: the link and the device are the same); or only `watching`.
+pub fn ClientSession.new<S: ig.kernel.Columns + std.Storable, C: std.Storable, P: Presents<S> + std.Copy>(
+    game: ig.kernel.Game<S, C>, how: P, actor: ig.kernel.ActorId, epoch: u8 = 0,
+    settings: Settings = Settings {},
+    watching: bool = false,
+) -> ClientSession<S, C, P> {
+    let hz = game.tick_hz
+    ClientSession<S, C, P> {
+        predictor: Predictor.new(game, actor, epoch, settings), timeline: Timeline.new(hz),
+        history: History.new(KEEP_SECONDS * hz.to_u64()),
+        watching, how, hz, actor, nothing: game.empty(), steps: Steps.new(), followed: ig.kernel.NOBODY,
+        driven: EntityMap.new(),
+        drawn: EntityMap.new(),
+    }
+}
+
+/// Whose stay it is, or who is followed.
+pub fn ClientSession.actor<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> ig.kernel.ActorId { s.actor }
+
+/// Follow `actor` from now on (watching, another fighter): drawn from where it stands.
+pub fn ClientSession.follow<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>, actor: ig.kernel.ActorId) {
+    if actor == s.actor { return }
+    s.actor = actor
+    s.followed = ig.kernel.NOBODY
+    s.smoother = Smoother {}
+    s.drawn.clear()
+}
+
+/// The predicted present, once a state came.
+pub fn ClientSession.present<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> Option<view ig.kernel.World<S>> from { s } {
+    s.predictor.predicted()
+}
+
+/// What a frame draws from, for what is kept per entity ([[EntityMap]]), in `era` (the driver's: moved on whenever
+/// another world comes).
+pub fn ClientSession.presence<S, C, P: Presents<S>>(s: ClientSession<S, C, P>, era: u64) -> Presence<S> from { s } {
+    Presence.new(era, s.present(), s.timeline.drawn())
+}
+
+/// The server sends a state every `ticks` from now on: the timeline's buffer and the pace follow at once.
+pub fn ClientSession.declare_interval<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>, ticks: u32) {
+    s.timeline.declare_interval(ticks.to_u64())
+    s.predictor.settings.interval = std.num.max(ticks, 1)
+}
+
+/// The timeline starts over (a screening sought elsewhere): another world as far as drawing goes (the driver moves
+/// its era on).
+pub fn ClientSession.restart_timeline<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) {
+    s.timeline = Timeline.new(s.hz)
+    s.steps = Steps.new()
+    s.history.clear()
+}
+
+/// How far (0..1) the next local tick is due: frames come faster than ticks.
+pub fn ClientSession.alpha<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> f32 {
+    (s.owed * s.hz.to_f64()).clamp(0.0, 1.0).to_f32()
+}
+
+/// The player's avatar in the present.
+pub fn ClientSession.avatar<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> Option<ig.kernel.EntityId> {
+    avatar_in(s.how.drawn(), s.present()?, s.actor)
+}
+
+priv fn avatar_in<S>(how: Present<S>, w: ig.kernel.World<S>, actor: ig.kernel.ActorId) -> Option<ig.kernel.EntityId> {
+    match how.avatar { .Some(of) => of(w, actor), .None => .None }
+}
+
+/// Whether the avatar was switched to another body since this was last asked (a camera cuts to it).
+pub fn ClientSession.switched<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) -> bool { std.mem.take(mut s.is_switched) }
+
+/// The frame to draw.
+pub fn ClientSession.frame<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> Frame<S> from { s } {
+    let alpha = s.alpha()
+    let .Some(present) = s.present() else {
+        return Frame<S> {
+            present: s.nothing, alpha, sample: .None, history: s.history, watching: s.watching, steps: .None, own: [],
+            has_avatar: false,
+            how: s.how.drawn(), hz: s.hz,
+        }
+    }
+    let own: Vec<Owned> = []
+    let avatar: Option<ig.kernel.EntityId> = if s.watching { .None } else { avatar_in(s.how.drawn(), present, s.actor) }
+    if avatar is .Some(id) {
+        own.push(Owned { id, at: if s.followed == id { s.smoother.position(alpha) } else { .None } })
+    }
+    if !s.watching {
+        for i in 0..s.driven.len() { own.push(Owned { id: s.driven.ids[i], at: s.driven.rows[i].position(alpha) }) }
+    }
+    Frame<S> {
+        present, alpha, sample: s.timeline.sample(), history: s.history, watching: s.watching, steps: .Some(s.steps),
+        own,
+        has_avatar: avatar is .Some(_), how: s.how.drawn(), hz: s.hz,
+    }
+}
+
+/// The signals whose moment came this frame, each once ([[History.release]]).
+pub fn ClientSession.cues<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> [Shown] from { s } { s.history.due() }
+
+/// The own signals already due that the server withdrew since the last frame.
+pub fn ClientSession.withdrawn<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> [ig.kernel.SignalKey] from { s } {
+    s.history.withdrawn()
+}
+
+/// How long (in the caller's seconds) the prediction has held for a stalled link, if it does.
+pub fn ClientSession.held_for<S, C, P: Presents<S>>(s: ClientSession<S, C, P>, now: f64) -> Option<f64> {
+    .Some(now - s.held_since?)
+}
+
+/// Run the local ticks this frame owes (`dt` seconds since the last, `now` the clock states' arrivals are measured
+/// on), each predicted with `command` (told the tick the timeline drew everyone else at, last frame), its message to
+/// the server put on `sent`; then advance the timeline and release what happened. How many ticks ran. `clock`
+/// measures replays ([[Predictor.on_state]]).
+pub fn ClientSession.advance<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable, P: Presents<S>>(
+    mut s: ClientSession<S, C, P>, game: ig.kernel.Game<S, C>, dt: f64, now: f64, clock: () -> f64,
+    mut sent: Vec<ig.protocol.ClientMsg<C>>, command: |Option<f64>| -> C from {}
+) -> u32 {
+    let step = 1.0 / s.hz.to_f64()
+    s.owed += dt * s.predictor.tick_rate_scale(dt)
+    // Held: every frame lets its time go, not only one owing a whole tick, so the way between the last two local
+    // ticks stays put (kept for frames shorter than a tick, it would climb and snap back to 0, and the player would
+    // shake for as long as the hold lasts).
+    if s.predictor.stalled() { s.owed = 0.0 }
+    let seen = s.timeline.clock()
+    let ticks: u32 = 0
+    while s.owed >= step {
+        if ticks == s.hz / 10 || s.predictor.stalled() {
+            // Far behind (a hitch, a hidden tab), or stalled: let the time go. The server has repeated the last
+            // command for those ticks already.
+            s.owed = 0.0
+            break
+        }
+        if move s.predictor.local_tick(game, command(seen), clock) is .Some(message) { sent.push(message) }
+        s.take_signals()
+        s.follow_avatar()
+        s.step_own()
+        s.owed -= step
+        ticks += 1
+    }
+    s.held_since = if s.predictor.stalled() { .Some(s.held_since ?? now) } else { .None }
+    s.smoother.update(dt)
+    for smoother in mut s.driven.rows { smoother.update(dt) }
+    s.timeline.advance(dt, now)
+    s.release()
+    ticks
+}
+
+/// One frame of only watching: no local ticks; how far through its tick the present is runs on from the newest state
+/// (a [[ClientSession.receive]] starts it again) up to a whole tick; the timeline advances by `dt` at `rate` of real
+/// time (a replay's speed) to `now`.
+pub fn ClientSession.watch<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>, dt: f64, rate: f64, now: f64) {
+    s.owed = (s.owed + dt * rate).min(1.0 / s.hz.to_f64())
+    s.timeline.advance(dt * rate, now)
+    s.release()
+}
+
+/// A frame in which neither [[ClientSession.advance]] nor [[ClientSession.watch]] runs (no link): only what is due is
+/// released, so this frame's cues are this frame's (none new) and nothing is played twice.
+pub fn ClientSession.idle<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) { s.release() }
+
+/// A state arrived at `now` (the clock the timeline plays on), the content it names taken from `nodes`. Every state
+/// is buffered for the timeline, and what it says happened shown; the `newest` of a frame's states is also reconciled
+/// with the prediction, and how that went said.
+pub fn ClientSession.receive<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable, P: Presents<S>>(
+    mut s: ClientSession<S, C, P>, game: ig.kernel.Game<S, C>, state: ig.protocol.StateMsg, nodes: ig.kernel.Nodes,
+    now: f64, newest: bool,
+    clock: () -> f64,
+) -> Option<Reconciliation> fails { ig.kernel.SnapshotError } {
+    if !newest {
+        s.predictor.skip_state(game, state)?
+        s.take_signals()
+        s.timeline.push_snapshot(game, state.snapshot, nodes, now)?
+        s.observe_steps()
+        return .None
+    }
+    let before = s.predictor.replayed()
+    let reconciled = s.predictor.on_state(game, state, nodes, clock)?
+    let replayed = s.predictor.replayed() - before
+    s.take_signals()
+    // A screening's present is its newest state: the way through its tick starts again.
+    if s.watching { s.owed = 0.0 }
+    // Copied from the confirmed world, which was restored from it: its bytes are read once.
+    if s.predictor.confirmed() is .Some(confirmed) { s.timeline.push_copy(confirmed, now) }
+    s.observe_steps()
+    // What the player drives besides glides to where the state puts it.
+    for one in s.driven_now() { if s.driven.place(one.id) is .Some(at) { s.driven.rows[at].correct(one.at) } }
+    s.follow_avatar()
+    let .Some(avatar) = s.avatar_now() else {
+        s.smoother = Smoother {}
+        return .Some(Reconciliation { replayed, reconciled, correction: .None })
+    }
+    let correction: Option<Correction> = if reconciled is .Replaced(_) { s.correction(game, avatar) } else { .None }
+    match correction {
+        .Some(Correction { cause: .Disturbance, .. }) => s.counted.disturbances += 1,
+        .Some(_) => s.counted.mispredictions += 1,
+        .None => {},
+    }
+    s.smoother.correct(avatar.at)
+    .Some(Reconciliation { replayed, reconciled, correction })
+}
+
+/// How the prediction just rebuilt moved the avatar from where the one before had it, if it did. Only such a one can
+/// have: one the state confirmed stands as it was.
+priv fn ClientSession.correction<S, C, P: Presents<S>>(
+    s: ClientSession<S, C, P>, game: ig.kernel.Game<S, C>, avatar: Moving
+) -> Option<Correction> {
+    let (previous, present) = (s.predictor.replaced()?, s.present()?)
+    if previous.tick != present.tick { return .None }
+    let motion = s.how.drawn().motion
+    let predicted = motion(previous, avatar.id)?.at
+    if predicted.sub(avatar.at).length() <= UNMOVED { return .None }
+    let is_hit = match game.play.disturbance {
+        .Some(of) => of(present, s.actor) != of(previous, s.actor),
+        .None => false,
+    }
+    .Some(Correction {
+        cause: if is_hit { .Disturbance } else { .Misprediction }, tick: present.tick, predicted, now: avatar.at
+    })
+}
+
+/// Count the on-screen jumps among `drawn` (each thing observed this frame), `dt` seconds after the last frame: a
+/// move longer than [[Present]]`.fastest` allows in that time (everyone else's at the rate the timeline plays) and no
+/// teleport. The jumps, for a log.
+pub fn ClientSession.observe<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>, drawn: [Drawn], dt: f64) -> Vec<Jump> {
+    let limit = (s.how.drawn().fastest * dt.to_f32()).max(LEAST_JUMP)
+    let rate = s.timeline.rate().max(1.0).to_f32()
+    let jumps: Vec<Jump> = []
+    let next: EntityMap<ig.math.Vec3> = EntityMap.new()
+    for one in drawn {
+        next.set(one.id, one.at)
+        let .Some(before) = s.drawn.place(one.id) else { continue }
+        let distance = one.at.sub(s.drawn.rows[before]).length()
+        if distance <= (if one.own { limit } else { limit * rate }) || distance > ig.math.TELEPORT_DISTANCE { continue }
+        jumps.push(Jump { id: one.id, own: one.own, distance })
+        if one.own { s.counted.own_jumps += 1 } else { s.counted.other_jumps += 1 }
+    }
+    s.drawn = next
+    jumps
+}
+
+/// Forget where things were drawn (a camera cut: what moved across it is no jump).
+pub fn ClientSession.forget_drawn<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) { s.drawn.clear() }
+
+/// Hand the history what the predictor showed and withdrew since the last call.
+priv fn ClientSession.take_signals<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) {
+    let withdrawn = s.predictor.take_withdrawn()
+    if withdrawn.len() > 0 { s.history.withdraw(withdrawn) }
+    s.history.take(s.predictor.take_signals())
+}
+
+/// Release what happened whose moment came on the clock it is shown on.
+priv fn ClientSession.release<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) {
+    let history = std.mem.replace(mut s.history, History.new(0))
+    {
+        let frame = s.frame()
+        history.release({ shown => frame.signal_tick(shown) })
+    }
+    s.history = history
+}
+
+priv fn ClientSession.observe_steps<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) {
+    if s.how.drawn().stepped is .Some(things) { s.steps.observe(s.timeline, { w => things(w).clone() }) }
+}
+
+/// Where `id` is in `w`, if it is anywhere.
+priv fn moving<S>(how: Present<S>, w: ig.kernel.World<S>, id: ig.kernel.EntityId) -> Option<Moving> {
+    let motion = how.motion
+    let now = motion(w, id)?
+    .Some(Moving { id, at: now.at, velocity: now.velocity })
+}
+
+/// The avatar in the present, and where it is.
+priv fn ClientSession.avatar_now<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> Option<Moving> {
+    moving(s.how.drawn(), s.present()?, s.avatar()?)
+}
+
+/// The bodies driven besides the avatar in the present, and where each is.
+priv fn ClientSession.driven_now<S, C, P: Presents<S>>(s: ClientSession<S, C, P>) -> Vec<Moving> {
+    let out: Vec<Moving> = []
+    if s.how.drawn().inhabited is .Some(of) && s.present() is .Some(w) {
+        for id in of(w, s.actor) { if moving(s.how.drawn(), w, id) is .Some(one) { out.push(one) } }
+    }
+    out
+}
+
+priv fn is_among(things: [Moving], id: ig.kernel.EntityId) -> bool { things.any({ one => one.id == id }) }
+
+/// After a local tick or a state: which body the avatar is now. Another one than before (a switch from body to body),
+/// it starts over where it stands rather than gliding there, and is said switched.
+priv fn ClientSession.follow_avatar<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) {
+    let now = s.avatar_now()
+    let (was, id) = (s.followed, match now { .Some(one) => one.id, .None => ig.kernel.NOBODY })
+    if was == id { return }
+    s.followed = id
+    s.smoother = Smoother {}
+    if now is .Some(one) { s.smoother.step(one.at) }
+    s.is_switched = s.is_switched || !was.is_nobody() && !id.is_nobody()
+}
+
+/// A local tick ran: step the avatar's smoothing and each driven body's, if the game's time moved in it; a body
+/// driven now for the first time starts where it stands, one no longer driven is let go.
+priv fn ClientSession.step_own<S, C, P: Presents<S>>(mut s: ClientSession<S, C, P>) {
+    let moved = match (s.how.drawn().moved, s.present()) { (.Some(of), .Some(w)) => of(w), _ => true }
+    if moved && s.avatar_now() is .Some(one) { s.smoother.step(one.at) }
+    let driven = s.driven_now()
+    s.driven.retain({ id, _ => is_among(driven, id) })
+    for one in driven {
+        let is_new = !s.driven.contains(one.id)
+        let at = s.driven.entry(one.id) { Smoother {} }
+        if moved || is_new { s.driven.rows[at].step(one.at) }
+    }
+}

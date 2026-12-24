@@ -1,0 +1,120 @@
+/// Compressing to an LZ4 block, the same bytes the Rust engine's compressor (`lz4_flex`) writes.
+///
+/// A block may be written in many ways, and Blood's `lz4` writes others (every reader reads them all, so what
+/// comes in is read by it). Messages are the Rust's to the byte, so the search is its too: every four bytes (five
+/// in a long input) are hashed into a table of 4096 places, and the longer nothing is found, the wider the steps.
+namespace ig.protocol
+
+const TABLE: u64 = 4096
+/// The last match starts 12 bytes before the end at the latest and ends 6 before it.
+const LAST_START: u64 = 12
+const LAST_END: u64 = 6
+const FAR: u64 = 65535
+
+/// The table, kept from block to block.
+priv struct Compressor {
+    /// Where the bytes with each hash were last seen, counted from `base`. What an earlier input left is less
+    /// than `base` and counts as position 0, what a place not written yet would hold: nothing is cleared.
+    table: Vec<u32> = []
+    base: u32 = 0
+}
+
+/// The most bytes `n` can take compressed.
+priv fn compressed_most(n: u64) -> u64 { 20 + n * 110 / 100 }
+
+/// Write `input` compressed at the start of `out`, which must have [[compressed_most]] bytes: how many it took.
+priv fn compress_with(mut c: Compressor, input: [u8], mut out: [u8]) -> u64 {
+    assert out.len() >= compressed_most(input.len())
+    if input.len() <= LAST_START { return put_last(input, 0, mut out, 0) }
+    if c.table.len() == 0 || input.len() >= (std.u32.MAX - c.base).to_u64() {
+        c.table = Vec.filled(TABLE, 0)
+        c.base = 0
+    }
+    let written = if input.len() < FAR {
+        search(input, mut out, mut c.table, c.base, false)
+    } else {
+        search(input, mut out, mut c.table, c.base, true)
+    }
+    c.base += input.len().to_u32()
+    written
+}
+
+/// Append `input` compressed to `out`, with a table of its own.
+priv fn compress_block(input: [u8], mut out: Vec<u8>) {
+    let (c, at) = (Compressor {}, out.len())
+    out.resize_u8(at + compressed_most(input.len()), 0)
+    let written = compress_with(mut c, input, mut out.slice_mut(at, out.len()))
+    out.truncate(at + written)
+}
+
+@inline(always)
+priv fn table_place(input: [u8], at: u64, long: bool) -> u64 {
+    if long {
+        (std.bytes.load_u64_le(input, at) << 24).wrapping_mul(889523592379) >> 52
+    } else {
+        (std.bytes.load_u32_le(input, at).wrapping_mul(2654435761) >> 20).to_u64()
+    }
+}
+
+@inline(always)
+priv fn search(input: [u8], mut out: [u8], mut table: [u32], base: u32, long: bool) -> u64 {
+    let last = input.len() - LAST_START
+    let (put, literals, cur): (u64, u64, u64) = (0, 0, 1)
+    table[table_place(input, 0, long)] = base
+    loop {
+        let (tries, next, from): (u64, u64, u64) = (32, cur, 0)
+        loop {
+            cur = next
+            next += tries >> 5
+            tries += 1
+            if cur > last { return put_last(input, literals, mut out, put) }
+            let place = table_place(input, cur, long)
+            let seen = table[place]
+            table[place] = base + cur.to_u32()
+            from = if seen < base { 0 } else { (seen - base).to_u64() }
+            if cur - from <= FAR && std.bytes.load_u32_le(input, from) == std.bytes.load_u32_le(input, cur) { break }
+        }
+        let distance = cur - from
+        while from > 0 && cur > literals && input[from - 1] == input[cur - 1] {
+            from -= 1
+            cur -= 1
+        }
+        let skipped = cur - literals
+        cur += 4
+        let more = std.bytes.common_prefix_len(input[cur - distance..], input[cur..input.len() - LAST_END])
+        cur += more
+        table[table_place(input, cur - 2, long)] = base + (cur - 2).to_u32()
+
+        out[put] = (std.num.min(skipped, 15) << 4 | std.num.min(more, 15)).to_u8()
+        put = put_literals(input[literals..literals + skipped], mut out, put + 1)
+        std.bytes.store_u16_le_slice(mut out, put, distance.to_u16())
+        put += 2
+        if more >= 15 { put = put_rest(more - 15, mut out, put) }
+        literals = cur
+    }
+}
+
+/// What a length has beyond the 15 its half of the token holds: bytes that add up to it, all but the last 255.
+priv fn put_rest(rest: u64, mut out: [u8], at: u64) -> u64 {
+    let (left, put) = (rest, at)
+    while left >= 255 {
+        out[put] = 255
+        put += 1
+        left -= 255
+    }
+    out[put] = left.to_u8()
+    put + 1
+}
+
+@inline(always)
+priv fn put_literals(literals: [u8], mut out: [u8], at: u64) -> u64 {
+    let put = if literals.len() >= 15 { put_rest(literals.len() - 15, mut out, at) } else { at }
+    let _ = std.slice.copy_bytes(mut out[put..put + literals.len()], literals)
+    put + literals.len()
+}
+
+/// The rest of the input as it is.
+priv fn put_last(input: [u8], from: u64, mut out: [u8], put: u64) -> u64 {
+    out[put] = (std.num.min(input.len() - from, 15) << 4).to_u8()
+    put_literals(input[from..], mut out, put + 1)
+}

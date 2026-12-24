@@ -28,8 +28,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::InstanceBuffer;
 use crate::fill::{Fill, FillStats, Screen, Soft};
+use crate::{InstanceBuffer, gpu};
 use integra_math::vec::{dot, sub};
 
 /// One soft sprite drawn into the scene: a puff of smoke or steam, a tongue of fire, a spark, a
@@ -294,11 +294,8 @@ const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
 
 /// The one vertex buffer the particle pipeline reads (the quad's corners come from the vertex
 /// index: a strip of four).
-pub(crate) const BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] = [Some(wgpu::VertexBufferLayout {
-    array_stride: size_of::<Particle>() as u64,
-    step_mode: wgpu::VertexStepMode::Instance,
-    attributes: &ATTRIBUTES,
-})];
+pub(crate) const BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(gpu::rows(size_of::<Particle>(), wgpu::VertexStepMode::Instance, &ATTRIBUTES))];
 
 /// This frame's particles on the GPU, sorted back to front; the sort's scratch kept between
 /// frames.

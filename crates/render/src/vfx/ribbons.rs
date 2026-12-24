@@ -37,7 +37,6 @@ pub(crate) struct RibbonVertex {
     normal: [f32; 3],
     pub(super) side: f32,
     pub(super) material: u32,
-    _pad: [u32; 3],
 }
 
 /// A ribbon's triangles: two a segment, each vertex its point, its side and the way the line
@@ -59,7 +58,6 @@ pub(super) fn ribbon_vertices(r: &VfxRibbon, out: &mut Vec<RibbonVertex>) {
             normal: r.normal,
             side,
             material: r.material,
-            _pad: [0; 3],
         }
     };
     for i in 0..n - 1 {

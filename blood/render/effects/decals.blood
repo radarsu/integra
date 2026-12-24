@@ -1,0 +1,182 @@
+/// Decals: marks projected onto whatever surfaces their boxes overlap, read by the scene's shaders from one uniform
+/// block (`High`): the nearest the camera, each a bit in the cells of a level grid round it, so a pixel looks at the
+/// few decals of its own cell.
+namespace ig.render
+
+/// Decals drawn at once, the nearest. Enough that a scene's own never run out: past it, which are left out turns on
+/// the camera, and a decal on the edge of the nearest comes and goes as it moves.
+pub const MAX_DECALS: u64 = 256
+/// Words of a cell's bits, a bit per drawn decal.
+priv const DECAL_WORDS: u64 = 8
+/// Cells along each side of the grid round the camera, and a cell's side, metres.
+priv const DECAL_GRID: u64 = 16
+priv const DECAL_CELL: f32 = 8.0
+/// Bytes of a decal as the shader reads it (`DecalEntry` in `decals.wgsl`), where the first lies in the block (after
+/// what was drawn, a cell's side and the grid's corner, then the cells' bits), and the block's.
+priv const DECAL_BYTES: u64 = 80
+priv const DECALS_AT: u64 = 16 + 16 * 16 * 8 * 4
+priv const DECAL_BLOCK: u64 = 16 + 16 * 16 * 8 * 4 + 256 * 80
+
+/// A set of decals placed: none once removed.
+priv struct DecalSet { decals: Vec<Decal>, removed: bool = false }
+
+/// Every set of decals, and what is drawn of them.
+pub struct Decals {
+    /// The scene's binding 8.
+    block: UniformBuffer
+    priv sets: Vec<DecalSet> = []
+    /// The candidates by how near they are, each a set's place above its own in the set; and those drawn.
+    priv near: DepthOrder = DepthOrder {}
+    priv found: Vec<u64> = []
+    priv drawn: Vec<u64> = []
+}
+
+pub fn Decals.new(mut core: Core) -> Decals {
+    Decals { block: UniformBuffer.new(mut core, "decals", DECAL_BLOCK) }
+}
+
+/// Decals that stay until they are removed.
+pub fn Decals.add(mut d: Decals, decals: [Decal]) -> DecalsId {
+    d.sets.push(.{ decals: decals.to_vec() })
+    DecalsId { index: d.sets.len().to_u32() - 1 }
+}
+
+/// `decals` in place of the set's; one removed stays away.
+pub fn Decals.replace(mut d: Decals, id: DecalsId, decals: [Decal]) {
+    let i = id.index.to_u64()
+    if i < d.sets.len() && !d.sets[i].removed { refill(mut d.sets[i].decals, decals) }
+}
+
+pub fn Decals.remove(mut d: Decals, id: DecalsId) {
+    let i = id.index.to_u64()
+    if i < d.sets.len() { d.sets[i] = .{ decals: [], removed: true } }
+}
+
+/// Takes the decals of `lost`, whose device is gone, under their ids.
+pub fn Decals.take_over(mut d: Decals, move lost: Decals) { d.sets = std.mem.take(mut lost.sets) }
+
+/// Every number of it is one: a frame's own may have worked out badly.
+priv fn Decal.drawable(d: Decal) -> bool {
+    d.center.is_finite() && d.right.is_finite() && d.up.is_finite() && d.color.is_finite() && d.glow.is_finite()
+        && d.depth.is_finite() && d.opacity.is_finite()
+}
+
+/// How far `eye` is from a sphere round it.
+priv fn Decal.away(d: Decal, eye: ig.math.Vec3) -> f32 {
+    let across = d.right.length()
+    let up = d.up.length()
+    d.center.sub(eye).length() - (across * across + up * up + d.depth * d.depth).sqrt()
+}
+
+/// The block to draw from `eye` with: the nearest decals, binned round it, the frame's own (`own`: an effect's
+/// marks) with them. Where more are near than are drawn, the frame's nearest come first and the nearest of those
+/// placed fill what is left; the frame's are laid over those placed.
+pub fn Decals.prepare(mut d: Decals, mut core: Core, eye: ig.math.Vec3, own: [Decal]) {
+    let half = DECAL_GRID.to_f32() * DECAL_CELL * 0.5
+    let last = d.sets.len()
+    d.found.clear()
+    d.drawn.clear()
+    d.near.clear()
+    for i in 0..own.len() {
+        let away = own[i].away(eye)
+        if away < half && own[i].opacity > 0.0 && own[i].drawable() { d.find(away, last, i) }
+    }
+    d.take_nearest()
+    d.near.clear()
+    for s in 0..last {
+        for i in 0..d.sets[s].decals.len() {
+            let away = d.sets[s].decals[i].away(eye)
+            if away < half && d.sets[s].decals[i].opacity > 0.0 { d.find(away, s, i) }
+        }
+    }
+    d.take_nearest()
+    if d.drawn.is_empty() {
+        d.block.write(mut core, 0, ig.math.Vec4 {})
+        return
+    }
+    // In the order they were placed, as when all are drawn: decals over each other are laid one over the other in
+    // their slots' order, which would otherwise follow the camera's every move.
+    d.drawn.sort_unstable()
+    let corner = ig.math.vec2(
+        (eye.x / DECAL_CELL).round() * DECAL_CELL - half, (eye.z / DECAL_CELL).round() * DECAL_CELL - half
+    )
+    let size = DECALS_AT + d.drawn.len() * DECAL_BYTES
+    let to = d.block.stage(size)
+    std.slice.fill(mut to, 0)
+    let _ = ig.gpu.Packed.put(vec4(d.drawn.len().to_f32(), DECAL_CELL, corner.x, corner.y), mut to, 0)
+    for slot in 0..d.drawn.len() {
+        let s = d.drawn[slot] >> 32
+        let i = d.drawn[slot] & 0xffff_ffff
+        let decal = if s == last { own[i] } else { d.sets[s].decals[i] }
+        let normal = decal.right.cross(decal.up).normalize_or_zero()
+        put_decal(decal, normal, mut to, DECALS_AT + slot * DECAL_BYTES)
+        bin_decal(decal, normal, corner, slot, mut to)
+    }
+    d.block.send(mut core, 0, size)
+}
+
+priv fn Decals.find(mut d: Decals, away: f32, set: u64, i: u64) {
+    d.near.push(-away, d.found.len().to_u32())
+    d.found.push(set << 32 | i)
+}
+
+/// The nearest of those found, as many as there is room left for.
+priv fn Decals.take_nearest(mut d: Decals) {
+    let room = MAX_DECALS - d.drawn.len()
+    if d.near.len() > room {
+        d.near.sort()
+        d.near.truncate(room)
+    }
+    for k in 0..d.near.len() { d.drawn.push(d.found[d.near.index(k).to_u64()]) }
+}
+
+/// A decal as the shader reads it: (centre, opacity), (right over its length squared, its length), the same of up,
+/// (normal over depth, depth), then its kind, its seed, its colour and its glow.
+priv fn put_decal(d: Decal, normal: ig.math.Vec3, mut to: [u8], at: u64) {
+    let depth = d.depth.max(1e-3)
+    let next = ig.gpu.put_all([
+        extended(d.center, d.opacity.clamp(0.0, 1.0)), over_square(d.right), over_square(d.up)
+        extended(.{ x: normal.x / depth, y: normal.y / depth, z: normal.z / depth }, depth)
+    ], mut to, at)
+    let color = rooted(d.color.x) | rooted(d.color.y) << 8 | rooted(d.color.z) << 16
+    let _ = ig.gpu.put_all([d.kind.index().to_u32(), d.seed, color, packed_glow(d.glow)], mut to, next)
+}
+
+priv fn over_square(v: ig.math.Vec3) -> ig.math.Vec4 {
+    let square = v.length_squared().max(1e-8)
+    vec4(v.x / square, v.y / square, v.z / square, square.sqrt())
+}
+
+/// A share as its square root, 8 bits.
+priv fn rooted(v: f32) -> u32 { (v.clamp(0.0, 1.0).sqrt() * 255.0).round().to_u32_sat() }
+
+/// A glow: its hue as square roots of each channel over the brightest, and the brightest's share of [[GLOW_MOST]]
+/// in the top 8 bits.
+priv fn packed_glow(glow: ig.math.Vec3) -> u32 {
+    let most = 0.0f32.max(glow.x).max(glow.y).max(glow.z).min(GLOW_MOST)
+    let level = (most / GLOW_MOST * 255.0).round().to_u32_sat()
+    if level == 0 { return 0 }
+    rooted(glow.x / most) | rooted(glow.y / most) << 8 | rooted(glow.z / most) << 16 | level << 24
+}
+
+/// Marks the cells its box reaches, level.
+priv fn bin_decal(d: Decal, normal: ig.math.Vec3, corner: ig.math.Vec2, slot: u64, mut to: [u8]) {
+    let x = d.right.x.abs() + d.up.x.abs() + normal.x.abs() * d.depth
+    let z = d.right.z.abs() + d.up.z.abs() + normal.z.abs() * d.depth
+    let word = slot / 32 * 4
+    let bit = 1u32 << (slot % 32).to_u32()
+    let left = decal_cell(d.center.x - x, corner.x)
+    let right = decal_cell(d.center.x + x, corner.x)
+    for row in decal_cell(d.center.z - z, corner.y)..decal_cell(d.center.z + z, corner.y) + 1 {
+        for column in left..right + 1 {
+            let at = 16 + (row * DECAL_GRID + column) * DECAL_WORDS * 4 + word
+            let _ = ig.gpu.Packed.put(std.bytes.load_u32_le(to, at) | bit, mut to, at)
+        }
+    }
+}
+
+priv fn decal_cell(v: f32, corner: f32) -> u64 {
+    ((v - corner) / DECAL_CELL).floor().clamp(0.0, DECAL_GRID.to_f32() - 1.0).to_u32_sat().to_u64()
+}
+
+pub fn Decals.walk(d: Decals, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) { walk.buffer(gpu, .Frame, d.block.buffer) }

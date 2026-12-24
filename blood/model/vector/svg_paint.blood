@@ -1,0 +1,215 @@
+/// What the shapes of an SVG are drawn with: colours, gradients and patterns, resolved as usvg does.
+namespace ig.model.vector
+
+fn Scene.shape(
+    s: Scene,
+    move path: Outline,
+    style: Style,
+    clipping: bool,
+    depth: u64,
+) -> Shape fails { BadSvg } {
+    let box = path.tight_bounds() ?? NOTHING
+    if clipping {
+        return Shape {
+            path,
+            box,
+            is_hidden: style.is_hidden,
+            fill: .Some(Ink.Paint(.Solid(color8(0, 0, 0, 255)))),
+            even_odd: style.clips_even_odd,
+            stroke: .None,
+            stroke_ink: .None,
+        }
+    }
+    let whole = s.whole("stroke-width")
+    let width = share_of(style.width, whole)
+    let fill = s.ink(style.fill, style, style.fill_opacity, path, depth)?
+    let has_stroke = style.stroke != "none" && is_length(width)
+    let stroke_ink: Option<Ink> = if has_stroke { s.ink(style.stroke, style, style.stroke_opacity, path, depth)? }
+        else { .None }
+    let stroke: Option<Stroke> = if has_stroke {
+        .Some(Stroke {
+            width,
+            miter_limit: style.miter_limit,
+            cap: style.cap,
+            join: style.join,
+            dash: style.dashes(whole),
+            dash_offset: share_of(style.dash_offset, whole),
+        })
+    } else { .None }
+    Shape { path, box, is_hidden: style.is_hidden, fill, even_odd: style.even_odd, stroke, stroke_ink }
+}
+
+/// What `value` says to draw `path` with.
+priv fn Scene.ink(
+    s: Scene,
+    value: str,
+    style: Style,
+    opacity: f32,
+    path: Outline,
+    depth: u64,
+) -> Option<Ink> fails { BadSvg } {
+    if value == "none" { return .None }
+    if value.starts_with("url(") {
+        let i = s.target(value)?
+        if s.elements[i].name == "pattern" { return s.pattern(i, opacity, path, depth + 1)? }
+        return if s.gradient(i, opacity, path)? is .Some(paint) { .Some(Ink.Paint(paint)) } else { .None }
+    }
+    let color = read_color(if value == "currentColor" { style.color } else { value })?
+    .Some(Ink.Paint(.Solid(faded(color, opacity))))
+}
+
+priv fn faded(c: [u8; 4], opacity: f32) -> ig.math.Vec4 {
+    color8(c[0], c[1], c[2], to_eight(unit_clamp(c[3].to_f32() / 255.0 * opacity)).to_u8())
+}
+
+/// Element `i` and those it takes what it lacks from, all of a `kind` (what their names end in).
+priv fn Scene.chain(s: Scene, i: u64, kind: str) -> Vec<Element> fails { BadSvg } {
+    let out: Vec<Element> = [s.elements[i].clone()]
+    loop {
+        let e = out[out.len() - 1]
+        if !e.name.ends_with(kind) || out.len() > DEEPEST { fail BadSvg { why: "<${e.name}> cannot paint here" } }
+        let link = e.attribute("href") ?? e.attribute("xlink:href") ?? break
+        out.push(s.elements[s.target(link)?].clone())
+    }
+    out
+}
+
+/// What a paint measured by its shape is measured by.
+priv fn box_to_paint(path: Outline) -> Option<Rect> {
+    let rough = path.bounds() ?? return .None
+    let tight = path.tight_bounds() ?? return .None
+    if rough.has_area() && tight.has_area() { .Some(tight) } else { .None }
+}
+
+/// Gradient `i` across `path`.
+priv fn Scene.gradient(s: Scene, i: u64, opacity: f32, path: Outline) -> Option<Paint> fails { BadSvg } {
+    let chain = s.chain(i, "Gradient")?
+    let is_radial = chain[0].name == "radialGradient"
+    let stops: Vec<Stop> = []
+    for e in chain { if stops.is_empty() { stops = s.stops(e, opacity)? } }
+    if stops.is_empty() { fail BadSvg { why: "a gradient without stops" } }
+    if stops.len() == 1 { return .Some(Paint.Solid(stops[0].color)) }
+    let by_box = is_by_box(found(chain, "gradientUnits"), true)?
+    let transform = Affine {}
+    if found(chain, "gradientTransform") is .Some(t) { transform = read_transform(t)? }
+    if !transform.is_valid() { transform = Affine {} }
+    if by_box {
+        let b = box_to_paint(path) ?? return .None
+        transform = box_of(b).then_after(transform)
+    }
+    let spread = match found(chain, "spreadMethod") {
+        .None => Spread.Pad
+        .Some("pad") => Spread.Pad
+        .Some("reflect") => Spread.Reflect
+        .Some("repeat") => Spread.Repeat
+        .Some(v) => fail unknown("the spread", v)
+    }
+    let number = [0.0f32; 4]
+    let names: [str; 4] = if is_radial { ["cx", "cy", "r", "r"] } else { ["x1", "y1", "x2", "y2"] }
+    for k in 0u64..4 {
+        let l = Length { value: if is_radial { 50.0 } else if k == 2 { 100.0 } else { 0.0 }, is_percent: true }
+        if found(chain, names[k]) is .Some(v) { l = read_length(v)? }
+        number[k] = share_of(l, if by_box { 1.0 } else { s.whole(names[k]) })
+    }
+    let from = ig.math.vec2(number[0], number[1])
+    if !is_radial { return linear_gradient(from, ig.math.vec2(number[2], number[3]), stops, spread, transform) }
+    if !is_length(number[2]) { return .Some(Paint.Solid(stops[stops.len() - 1].color)) }
+    let focus: [f32; 3] = [number[0], number[1], 0.0]
+    for k in 0u64..3 {
+        let name = (["fx", "fy", "fr"])[k]
+        if found(chain, name) is .Some(v) {
+            focus[k] = share_of(read_length(v)?, if by_box { 1.0 } else { s.whole(name) })
+        }
+    }
+    let circles = Circles {
+        start: ig.math.vec2(focus[0], focus[1]),
+        start_radius: focus[2].max(0.0),
+        end: from,
+        end_radius: number[2],
+    }
+    radial_gradient(circles, stops, spread, transform)
+}
+
+/// An attribute of a gradient or pattern, or of those it leans on; where a gradient lies only from its own kind.
+priv fn found(chain: [Element], name: str) -> Option<str> {
+    for e in chain {
+        if e.name != chain[0].name && !(name.starts_with("gradient") || name == "spreadMethod") { return .None }
+        if e.attribute(name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// The stops of one gradient, ascending: those on top of each other a hair apart.
+priv fn Scene.stops(s: Scene, e: Element, opacity: f32) -> Vec<Stop> fails { BadSvg } {
+    let out: Vec<Stop> = []
+    let last = 0.0
+    for c in e.children {
+        let stop = s.elements[c]
+        if stop.name != "stop" { fail BadSvg { why: "<${stop.name}> in a gradient" } }
+        if stop.attribute("offset") is .Some(v) {
+            let l = read_length(v)?
+            last = if l.is_percent { l.value / 100.0 } else { l.value }
+        }
+        let share = read_share(stop.attribute("stop-opacity") ?? "1")?
+        let color = read_color(stop.attribute("stop-color") ?? "black")?
+        let own = unit_clamp(color[3].to_f32() / 255.0 * share)
+        out.push(Stop {
+            at: last.to_f32().clamp(0.0, 1.0),
+            color: color8(color[0], color[1], color[2], to_eight(unit_clamp(own * opacity)).to_u8()),
+        })
+    }
+    let i = 0u64
+    while i + 2 < out.len() {
+        if is_nearly(out[i].at, out[i + 1].at) && is_nearly(out[i + 1].at, out[i + 2].at) {
+            let _ = (try out.remove(i + 1)).ok()
+        } else { i += 1 }
+    }
+    for k in 1..out.len() {
+        if is_nearly(out[k - 1].at, 0.0) && is_nearly(out[k].at, 0.0) { out[k].at = out[k - 1].at + std.f32.EPSILON }
+    }
+    for k in 1..out.len() {
+        let before = out[k - 1].at
+        if before > out[k].at || is_nearly(before, out[k].at) {
+            out[k - 1].at = (before - std.f32.EPSILON).clamp(0.0, 1.0)
+            out[k].at = before
+        }
+    }
+    out
+}
+
+/// Pattern `i` across `path`; none where there is nothing in it.
+priv fn Scene.pattern(s: Scene, i: u64, opacity: f32, path: Outline, depth: u64) -> Option<Ink> fails { BadSvg } {
+    let chain = s.chain(i, "pattern")?
+    let by_box = is_by_box(found(chain, "patternUnits"), true)?
+    let is_content_by_box = is_by_box(found(chain, "patternContentUnits"), false)?
+    let edge: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        let name = (["x", "y", "width", "height"])[k]
+        let l = if found(chain, name) is .Some(v) { read_length(v)? } else { Length {} }
+        edge[k] = share_of(l, if by_box { 1.0 } else { s.whole(name) })
+    }
+    let area = Rect.sized(edge[0], edge[1], edge[2], edge[3]) ?? NOWHERE
+    if !area.has_area() { fail BadSvg { why: "a <pattern> of no size" } }
+    let transform = Affine {}
+    if found(chain, "patternTransform") is .Some(t) { transform = read_transform(t)? }
+    if !transform.is_valid() { transform = Affine {} }
+    let view: Option<Rect> = if found(chain, "viewBox") is .Some(v) { .Some(read_view_box(v)?) } else { .None }
+    let root = Group {}
+    if by_box || is_content_by_box {
+        let b = box_to_paint(path) ?? return .None
+        if by_box { area = area.across(b) ?? return .None }
+        if view is .None && is_content_by_box { root.transform = Affine.scaling(b.width(), b.height()) }
+    }
+    if view is .Some(v) {
+        root.transform = v.fitted(area.width(), area.height(), found(chain, "preserveAspectRatio") ?? "xMidYMid")?
+    }
+    for e in chain {
+        if e.children.is_empty() { continue }
+        let parent = s.elements[e.children[0]].parent ?? i
+        let style = s.style_at(parent)?
+        for c in e.children { s.add(c, style, false, depth, mut root)? }
+        break
+    }
+    if root.nodes.is_empty() { return .None }
+    .Some(Ink.Pattern(Pattern { area, transform, opacity, root: Group { nodes: [Node.Group(root)] } }))
+}

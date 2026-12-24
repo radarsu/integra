@@ -360,6 +360,7 @@ impl<G: Observed + Hosting + Toolkit> Server<G> {
         self.written.clear();
         self.unknown.clear();
         self.dropped.clear();
+        self.accounts.clear();
         if let Some(worlds) = &self.worlds {
             let erased = Done::new();
             writes.send(Save::Erase(worlds.clone(), erased.clone()))?;
@@ -394,7 +395,7 @@ impl<G: Observed + Hosting + Toolkit> Server<G> {
     pub(crate) fn admit(&mut self, key: Key, traveller: Traveller, reply: oneshot::Sender<PeerReply>) {
         let ticket = integra_cluster::key::token();
         let partition = self.hosted[key].name.clone();
-        if reply.send(PeerReply::Admitted { ticket: ticket.clone() }).is_ok() {
+        if reply.send(PeerReply::Admitted { ticket: Secret(ticket.clone()) }).is_ok() {
             println!("integra-server: `{}` admitted into `{partition}`", traveller.name);
             self.tickets.insert(ticket, Ticket { partition, traveller, expires: Instant::now() + TICKET_LIFE });
         }

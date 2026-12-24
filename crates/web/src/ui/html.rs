@@ -183,9 +183,10 @@ impl<'o> Tag<'o> {
         self.attr("data-act", act.as_str())
     }
 
-    /// What letting go of it does, for a field (`data-change`, `super::Presses`).
+    /// What letting go of it does, for a field (`data-change`, `super::Presses`): `press`, holding any value as its
+    /// last field, which is what the field then holds ([`super::act::field`]).
     pub fn change<T: Serialize + ?Sized>(self, press: &T) -> Self {
-        self.attr("data-change", act(press))
+        self.attr("data-change", super::act::Written::field(press).as_str())
     }
 
     /// Markup of the panel's own written into the open tag (attributes a caller built).
@@ -240,6 +241,13 @@ mod tests {
     enum Press {
         Find(String),
         Buy(u32),
+    }
+
+    #[test]
+    fn a_field_let_go_of_leaves_its_value_to_what_it_holds() {
+        let mut o = String::new();
+        Tag::new(&mut o, "input").change(&Press::Find("any".into())).void();
+        assert_eq!(o, r#"<input data-change="find">"#);
     }
 
     #[test]

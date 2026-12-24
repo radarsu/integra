@@ -1,0 +1,150 @@
+/// A state of a world of 2,000 entities, seven in ten of them moving, written and read. The same world and work
+/// as `oracle/protocol`'s `bench`.
+namespace ig.protocol
+
+priv struct Crowd { values: Vec<Vec<u8>>, tokens: Vec<u64>, tick: u64 }
+
+priv const CROWD: u64 = 2000
+priv const CROWD_SIZES: [u64; 5] = [24, 48, 8, 24, 8]
+
+priv fn crowd_new(mut r: ig.math.Rng) -> Crowd {
+    let c = Crowd { values: [], tokens: [1, 2, 3, 4, 5], tick: 0 }
+    for k in 0..5 {
+        let column: Vec<u8> = []
+        for _ in 0..CROWD * CROWD_SIZES[k] / 4 {
+            column.push_u32_le(if k < 2 { r.range(-100.0, 100.0).to_bits() } else { r.below(50) })
+        }
+        c.values.push(column)
+    }
+    c
+}
+
+priv fn crowd_nudge(mut c: Crowd, mut r: ig.math.Rng, k: u64, row: u64, i: u64) {
+    let at = row * CROWD_SIZES[k] + i * 4
+    let x = std.f32.from_bits(std.bytes.load_u32_le(c.values[k], at)) + r.range(-0.1, 0.1)
+    c.values[k].put_u32_le(at, x.to_bits())
+}
+
+/// Seven in ten move, one in ten is posed anew.
+priv fn crowd_step(mut c: Crowd, mut r: ig.math.Rng) {
+    c.tick += 1
+    c.tokens[0] += 100
+    c.tokens[1] += 100
+    for row in 0..CROWD {
+        if r.below(10) < 7 { for i in [0u64, 2, 3, 5] { crowd_nudge(mut c, mut r, 0, row, i) } }
+        if r.below(10) == 0 { for i in 0..12 { crowd_nudge(mut c, mut r, 1, row, i) } }
+    }
+}
+
+priv fn crowd_cut(c: Crowd, marked: bool) -> Cut {
+    let (out, marks): (Vec<u8>, Vec<ig.kernel.SectionMark>) = ([], [])
+    out.push_str("INTG")
+    out.push_u32_le(1)
+    out.push_u64_le(7)
+    out.push_u16_le(0)
+    out.push_u64_le(c.tick)
+    out.push_u64_le(CROWD + 1)
+    out.push_u32_le(CROWD.to_u32() + 1)
+    for id in 0..CROWD + 1 { out.push_u64_le(id) }
+    marks.push(ig.kernel.SectionMark { end: out.len(), token: if marked { 99 } else { 0 } })
+    out.push_u32_le(5)
+    for k in 0..5 {
+        out.push_u16_le(12)
+        out.push_str("bench.Column")
+        out.push_u32_le(k.to_u32())
+        out.push_u32_le(CROWD_SIZES[k].to_u32())
+        out.push_u32_le(CROWD.to_u32())
+        for id in 1..CROWD + 1 { out.push_u64_le(id) }
+        out.push_bytes(c.values[k])
+        marks.push(ig.kernel.SectionMark { end: out.len(), token: if marked { c.tokens[k] } else { 0 } })
+    }
+    Cut.marked(out, marks)
+}
+
+priv const STATES: u64 = 64
+
+priv fn crowd_cuts(marked: bool) -> Vec<Cut> {
+    let r = ig.math.Rng.seeded(1)
+    let (c, cuts) = (crowd_new(mut r), Vec.new<Cut>())
+    for _ in 0..STATES {
+        crowd_step(mut c, mut r)
+        cuts.push(crowd_cut(c, marked))
+    }
+    cuts
+}
+
+/// 64 states written one after another, each against the one before.
+priv fn bench_encode(mut b: std.perf.Bencher, marked: bool, how: StateCompression, whole: bool) -> u64 {
+    let (cuts, e, out) = (crowd_cuts(marked), StateEncoder.new(.Sent, how), Vec.new<u8>())
+    // The last is what the first is written against, so that every state is written against the one before it
+    // however often they go round: the one written changes places with its baseline.
+    let last = cuts.try_remove(STATES - 1) ?? Cut {}
+    e.encode_cut(mut last, Head {}, [], mut out)
+    let (sum, i): (u64, u64) = (0, 0)
+    while b.step() {
+        for _ in 0..STATES {
+            out.clear()
+            let at = i % (STATES - 1)
+            if whole {
+                let kept = std.mem.take(mut e.kept)
+                let _ = write_state(mut e, cuts[at], Head {}, [], mut out)
+                e.kept = kept
+            } else {
+                let _ = write_state(mut e, cuts[at], Head {}, [], mut out)
+                std.mem.swap(mut e.kept[0].cut, mut cuts[at])
+            }
+            sum += out.len()
+            i += 1
+        }
+    }
+    sum
+}
+
+pub fn bench_state_encode_64(mut b: std.perf.Bencher) -> u64 { bench_encode(mut b, true, .Lz4, false) }
+
+pub fn bench_state_encode_64_plain(mut b: std.perf.Bencher) -> u64 { bench_encode(mut b, true, .None, false) }
+
+/// Every byte of it read, as when nothing is known of what is the same.
+pub fn bench_state_encode_64_unmarked(mut b: std.perf.Bencher) -> u64 { bench_encode(mut b, false, .Lz4, false) }
+
+pub fn bench_state_encode_64_unmarked_plain(mut b: std.perf.Bencher) -> u64 { bench_encode(mut b, false, .None, false) }
+
+/// With no baseline: 262 KB compressed.
+pub fn bench_state_encode_64_whole(mut b: std.perf.Bencher) -> u64 { bench_encode(mut b, true, .Lz4, true) }
+
+/// 64 states read one after another, the first of them whole.
+priv fn bench_decode(mut b: std.perf.Bencher, how: StateCompression) -> u64 {
+    let (cuts, e, messages) = (crowd_cuts(true), StateEncoder.new(.Sent, how), Vec.new<Vec<u8>>())
+    for i in 0..STATES {
+        let out: Vec<u8> = []
+        e.encode_cut(mut cuts[i], Head {}, [], mut out)
+        messages.push(out)
+    }
+    let (nodes, sum) = (ig.kernel.Nodes.new(), 0u64)
+    while b.step() {
+        let decoder = StateDecoder {}
+        for bytes in messages {
+            let message: ServerMsg = decode<ServerMsg>(bytes) catch { DecodeError { .. } => .Watched { watchers: 0 } }
+            match (try decoder.decode(message, mut nodes)) {
+                .Ok(.State(state)) => sum += state.snapshot.len(),
+                _ => return 0,
+            }
+        }
+    }
+    sum
+}
+
+pub fn bench_state_decode_64(mut b: std.perf.Bencher) -> u64 { bench_decode(mut b, .Lz4) }
+
+pub fn bench_state_decode_64_plain(mut b: std.perf.Bencher) -> u64 { bench_decode(mut b, .None) }
+
+test "the states measured are a crowd's" {
+    let (cuts, e, sum) = (crowd_cuts(true), StateEncoder.new(.Sent, .None), 0u64)
+    for i in 0..STATES {
+        let out: Vec<u8> = []
+        e.encode_cut(mut cuts[i], Head {}, [], mut out)
+        sum += out.len()
+    }
+    // What `oracle/protocol`'s `bench` prints for the same states.
+    assert sum == 3133639
+}

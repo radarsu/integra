@@ -1,0 +1,74 @@
+/// The other end of `page.blood`'s connections: a server on loopback of `ig.net`, WebSocket and WebTransport, that
+/// answers every command with a state, says back what it is told, and acknowledges what the page does. It prints both
+/// its ports and its certificate's hash.
+namespace answering
+
+@derive(Copy, Eq, ig.kernel.Wire)
+struct Step { x: i16 }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.os.Libc } { try { serve()?; 0 } catch { _ => 1 } }
+}
+
+struct Told { id: ig.net.ConnectionId, encoder: ig.protocol.StateEncoder, seq: u32 }
+
+priv fn serve() needs { ig.net.NetHost, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, ig.net.NetIdentityError } {
+    let net = ig.net.Connections.open(ig.net.NetLimits { message: 262_144 })?
+    defer net.shut()
+    let here = std.sys.SocketAddr.localhost(0)
+    let identity = ig.net.NetIdentity.self_signed(["localhost", "127.0.0.1"], 13)?
+    let hash = identity.hashes()[0].clone()
+    let sockets = net.listen(here)?
+    let sessions = net.listen_webtransport(here, move identity)?
+    std.sys.Stdio.write_out("$sockets $sessions $hash\n")?
+    let (heard, clients): (ig.net.NetEvents, Vec<Told>) = (ig.net.NetEvents.new(), [])
+    while true {
+        net.wait(mut heard, 1_000_000_000)?
+        for event in heard.list {
+            match event {
+                .Asked { id, path, .. } => if path == "/ws" || path == "/wt" {
+                    clients.push(Told { id, encoder: ig.protocol.StateEncoder.new(.Acknowledged), seq: 0 })
+                    net.accept(id)
+                } else { net.refuse(id, 404) },
+                .Message { id, bytes } => {
+                    let said: Result<ig.protocol.ClientMsg<Step>, ig.protocol.DecodeError> = try ig.protocol.decode(heard.view(bytes))
+                    if said is .Ok(message) { answer(mut net, mut clients, id, message) }
+                },
+                .Datagram { id, bytes } => {
+                    let said: Result<ig.protocol.ClientMsg<Step>, ig.protocol.DecodeError> = try ig.protocol.decode_client_datagram(heard.view(bytes))
+                    if said is .Ok(message) { answer(mut net, mut clients, id, message) }
+                },
+                .Over { id, .. } => clients.retain { c => c.id != id },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn answer(mut net: ig.net.Connections, mut clients: Vec<Told>, id: ig.net.ConnectionId, message: ig.protocol.ClientMsg<Step>) {
+    let at = clients.find_index({ c => c.id == id }) ?? return
+    match message {
+        .Ping { client_time } => {
+            let _ = net.send(id, ig.protocol.encode(ig.protocol.ServerMsg.Pong { client_time, held_ms: 0.5 }))
+        },
+        .Say { text, .. } => { let _ = net.send(id, ig.protocol.encode(ig.protocol.ServerMsg.Tools { catalog: text.clone() })) },
+        .Input { seq, .. } => state(mut net, mut clients[at], seq),
+        .Inputs { seq, ack, .. } => {
+            if ack is .Some(held) { clients[at].encoder.acknowledge(held) }
+            state(mut net, mut clients[at], seq)
+        },
+        .Ack { state } => clients[at].encoder.acknowledge(state),
+        .Resync => clients[at].encoder.reset(),
+        _ => (),
+    }
+}
+
+/// The state after command `seq`; every sixtieth is too long for a datagram, and comes on a stream of its own.
+priv fn state(mut net: ig.net.Connections, mut c: Told, seq: u32) {
+    if seq <= c.seq { return }
+    c.seq = seq
+    let len: u64 = if seq % 60 == 0 { 6000 } else { 40 }
+    let bytes = c.encoder.encode(.{ ack: seq, snapshot: [((i * 131 + seq.to_u64() * i * i) % 251).to_u8() for i in 0..len] })
+    let _ = net.send_newest(c.id, bytes)
+}

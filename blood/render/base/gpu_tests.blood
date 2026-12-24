@@ -1,0 +1,367 @@
+/// What parts are built on, on the software renderer: what is sent, what comes back, what is held, mip chains.
+/// `gpu-run --cpu -- blood test render/base/gpu_tests.blood`.
+namespace ig.render
+
+/// What `buffer` holds.
+priv fn Core.read_whole(mut core: Core, buffer: ig.gpu.Buffer) -> Vec<u8> needs { ig.gpu.Driver } {
+    let size = core.gpu.buffer_size(buffer)
+    let slot = ReadSlot.new(mut core, "held", size)
+    let encoder = core.gpu.encoder("read buffer")
+    encoder.copy_buffer(buffer, 0, slot.buffer, 0, size)
+    core.gpu.submit(move encoder)
+    slot.recorded(size)
+    slot.ask(mut core)
+    core.gpu.wait()
+    let bytes: Vec<u8> = Vec.filled(size, 0u8)
+    if slot.arrived(mut core) is .Some(readback) { bytes.copy_from_slice(0, core.gpu.read_bytes(readback), 0, size) }
+    slot.destroy(mut core)
+    bytes
+}
+
+test "a block is sent where it changed and nowhere else" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let usage = ig.gpu.BufferUsage.UNIFORM | ig.gpu.BufferUsage.COPY_DST | ig.gpu.BufferUsage.COPY_SRC
+        let block = UniformBuffer { ..UniformBuffer.new(mut core, "block", 368) }
+        core.gpu.destroy_buffer(block.buffer)
+        block.buffer = core.gpu.create_buffer(.{ label: "block", size: 368, usage })
+        let _ = core.take_uploaded()
+        let picture = PostUniform { tint: vec4(1.0, 2.0, 3.0, 4.0) }
+        block.write(mut core, 0, picture)
+        assert core.take_uploaded() == 16 && block.revision == 1
+        block.write(mut core, 0, picture)
+        assert core.take_uploaded() == 0 && block.revision == 1
+        // A part of it: the same bytes are known to be held.
+        block.write(mut core, 96, vec4(1.0, 2.0, 9.0, 4.0))
+        assert core.take_uploaded() == 4 && block.revision == 2
+        block.write_all(mut core, 0, [vec4(5.0, 0.0, 0.0, 0.0), vec4(0.0, 6.0, 0.0, 0.0)])
+        assert core.take_uploaded() == 24
+        let warm = std.perf.heap_allocs()
+        for i in 0..50 { block.write(mut core, 0, PostUniform { dim: vec4(i.to_f32(), 1.0, 1.0, 1.0) }) }
+        assert std.perf.heap_allocs() - warm < 12
+        let held = core.read_whole(block.buffer)
+        assert held == block.bytes && std.bytes.load_u32_le(held, 352) == 49.0f32.to_bits()
+        close_core(move core)
+    }
+}
+
+test "contents go up whole, padded with nothing, and instances grow" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        for length in [1u64, 2, 3, 4, 5, 16, 1024 * 1024 + 1] {
+            let contents = [(i % 251).to_u8() for i in 0..length]
+            let buffer = core.buffer_of("contents", ig.gpu.BufferUsage.COPY_SRC, contents)
+            assert core.gpu.buffer_size(buffer) == (length + 3) / 4 * 4
+            let held = core.read_whole(buffer)
+            for i in 0..held.len() { assert held[i] == (if i < length { (i % 251).to_u8() } else { 0 }) }
+            core.gpu.destroy_buffer(buffer)
+        }
+        let list = InstanceBuffer.new<MeshInstance>(mut core, "list", ig.gpu.BufferUsage.COPY_SRC)
+        assert !list.upload(mut core, [MeshInstance {} for _ in 0..64]) && list.len == 64
+        assert list.upload(mut core, [MeshInstance { gloss: i.to_f32() } for i in 0..65]) && list.len == 65
+        assert core.gpu.buffer_size(list.buffer) == 128 * 80
+        assert std.bytes.load_u32_le(core.read_whole(list.buffer), 64 * 80 + 76) == 64.0f32.to_bits()
+        // Small indices are 16 bits, padded to a word.
+        let small = Geometry.new(mut core, "small", [ig.math.Vec3.UP], [0, 1, 0xFFFE])
+        let large = Geometry.new(mut core, "large", [ig.math.Vec3.UP], [0, 1, 0xFFFF])
+        assert small.format == .Uint16 && core.gpu.buffer_size(small.indices) == 8
+        assert large.format == .Uint32 && core.gpu.buffer_size(large.indices) == 12
+        close_core(move core)
+    }
+}
+
+priv fn write_half_red_half_blue(mut core: Core) -> ig.gpu.Texture {
+    let texture = core.gpu.create_texture(.{
+        label: "picture", width: 64, height: 32, format: .Rgba8Unorm
+        usage: ig.gpu.TextureUsage.COPY_SRC | ig.gpu.TextureUsage.COPY_DST
+    })
+    let texels: Vec<u8> = []
+    for i: u64 in 0..2048 {
+        for channel in if i % 64 < 32 { [255u8, 0, 0, 9] } else { [0u8, 0, 255, 9] } { texels.push(channel) }
+    }
+    core.write_texture(.{ texture }, texels, .{}, .{ width: 64, height: 32 })
+    texture
+}
+
+test "a picture is glanced at and comes back small, each once" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let texture = write_half_red_half_blue(mut core)
+        let glancer = Glancer {}
+        let snapper = Snapper {}
+        for frame in 5..8 {
+            if frame == 6 { snapper.want(16, 42) }
+            let encoder = core.gpu.encoder("look")
+            glancer.look(mut core, mut encoder, texture, frame)
+            snapper.look(mut core, mut encoder, texture)
+            core.gpu.submit(move encoder)
+            glancer.submitted(mut core)
+            snapper.submitted(mut core)
+            core.gpu.wait()
+            let glances = glancer.collect(mut core)
+            assert glances.len() == 1 && glances[0].frame == frame
+            assert (glances[0].mean - (0.2126 + 0.0722) / 2.0).abs() < 1e-3
+            assert glancer.collect(mut core).is_empty()
+            let snaps = snapper.collect(mut core)
+            assert snaps.len() == (if frame == 6 { 1 } else { 0 })
+            if frame == 6 {
+                assert snaps[0].tag == 42 && snaps[0].size == Size { width: 16, height: 8 }
+                assert snaps[0].rgba.len() == 16 * 8 * 4 && snaps[0].rgba[0..4] == [255u8, 0, 0, 255]
+                assert snaps[0].rgba[60..64] == [0u8, 0, 255, 255]
+            }
+        }
+        close_core(move core)
+    }
+}
+
+test "a picture that cannot be copied from is asked for no more" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let copied = write_half_red_half_blue(mut core)
+        let drawn = core.gpu.create_texture(.{
+            label: "drawn", width: 64, height: 32, format: .Rgba8Unorm, usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT
+        })
+        let snapper = Snapper {}
+        snapper.want(16, 1)
+        for texture in [drawn, copied] {
+            let encoder = core.gpu.encoder("look")
+            snapper.look(mut core, mut encoder, texture)
+            core.gpu.submit(move encoder)
+            snapper.submitted(mut core)
+            core.gpu.wait()
+            assert snapper.collect(mut core).is_empty()
+        }
+        close_core(move core)
+    }
+}
+
+/// Why the device was lost, if that is what came of asking for a picture.
+fn said_lost(asked: std.Result<Vec<u8>, RenderFault>) -> str {
+    match asked {
+        .Err(.DeviceLost { why }) => why.clone()
+        _ => ""
+    }
+}
+
+test "what the driver refuses is said once, with how often, and a picture it did not copy is no picture" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        // A texture that may not be copied from.
+        let drawn = core.gpu.create_texture(.{
+            label: "drawn", width: 8, height: 8, format: .Rgba8Unorm, usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT
+        })
+        for _ in 0..3 {
+            let read = core.start_picture(drawn)
+            // (Its buffer goes before it is asked for: the read itself fails, too.)
+            core.gpu.destroy_buffer(read.slot.buffer)
+            assert (try core.finish_picture(move read)) is .Err(.Refused { .. })
+        }
+        // Where the device is gone that is why, and it is said.
+        core.gpu.lost = .Some("unplugged")
+        let read = core.start_picture(drawn)
+        core.gpu.destroy_buffer(read.slot.buffer)
+        assert said_lost(try core.finish_picture(move read)) == "unplugged"
+        let said = core.take_errors()
+        assert !said.is_empty() && said.all(|f| f.kind == .Validation && f.count > 0) && said.any(|f| f.count >= 3)
+        assert core.take_errors().is_empty()
+        core.gpu.close()
+    }
+}
+
+test "each resource is counted once, at every level and sample" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let texture = core.gpu.create_texture(.{
+            label: "levels", width: 16, height: 8, mips: 3, format: .Rgba8Unorm
+            usage: ig.gpu.TextureUsage.TEXTURE_BINDING
+        })
+        let buffer = core.gpu.create_buffer(.{ label: "b", size: 256, usage: ig.gpu.BufferUsage.VERTEX })
+        let view = core.gpu.create_view(texture)
+        let walk = MemoryWalk.new()
+        walk.buffer(core.gpu, .Meshes, buffer)
+        walk.buffer(core.gpu, .Frame, buffer)
+        walk.view(core.gpu, .Models, view)
+        walk.texture(core.gpu, .Targets, texture)
+        assert walk.memory.part(.Meshes) == GpuPart { buffer_bytes: 256, buffers: 1 }
+        assert walk.memory.part(.Models) == GpuPart { texture_bytes: (16 * 8 + 8 * 4 + 4 * 2) * 4, textures: 1 }
+        assert walk.memory.part(.Frame) == GpuPart {} && walk.memory.total() == 256 + 672
+        // What a part lets go of is gone.
+        let uniforms = Uniforms.new(mut core)
+        let targets = Targets.new(mut core, uniforms, Size { width: 40, height: 20 })
+        let held = MemoryWalk.new()
+        targets.held.walk(mut held, core.gpu, .Targets)
+        // Depth (32 bits), the scene (64) and the prepass a still always has, at half size (64 and 32), a texel.
+        assert held.memory.total() >= 40 * 20 * 12 + 20 * 10 * 12 + 4
+        let larger = targets.held.textures.len()
+        targets.remake(mut core, uniforms, Size { width: 80, height: 40 })
+        assert targets.held.textures.len() == larger && targets.size.width == 80
+        targets.held.release(mut core)
+        let after = MemoryWalk.new()
+        targets.held.walk(mut after, core.gpu, .Targets)
+        assert after.memory.total() == 0
+        close_core(move core)
+    }
+}
+
+test "a frame's passes are counted and timed, and warm frames allocate nothing for it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let held = Held {}
+        let target = held.target(mut core, "target", Size { width: 32, height: 32 }, .Rgba8Unorm)
+        let profiler = Profiler.new(mut core, true)
+        for frame in 1..5 {
+            profiler.cpu_begin("prepare")
+            profiler.begin()
+            let encoder = core.gpu.encoder("timed")
+            for name in ["scene", "bloom down", "bloom down"] {
+                let timestamps = profiler.pass(name)
+                assert timestamps is .Some == profiler.timed()
+                let pass = encoder.render_pass(.{ label: name.clone(), color: [.{ view: target.view }], timestamps })
+                pass.end(mut encoder)
+                profiler.draw(12, 3)
+            }
+            profiler.mark("submit")
+            profiler.finish(mut encoder, .{ frame, uploaded: core.take_uploaded() })
+            core.gpu.submit(move encoder)
+            profiler.submitted(mut core)
+            profiler.cpu_end(frame)
+            core.gpu.wait()
+            profiler.collect(mut core)
+        }
+        let stats = profiler.frame_stats()
+        assert stats.frame == 4 && stats.draws() == 3 && stats.triangles() == 36 && stats.instances() == 9
+        assert stats.passes == [
+            PassStats { pass: "scene", draws: 1, triangles: 12, instances: 3 }
+            .{ pass: "bloom down", draws: 2, triangles: 24, instances: 6 }
+        ]
+        let cpu = profiler.cpu_times()
+        assert cpu.frame == 4 && [p.pass.clone() for p in cpu.passes] == ["prepare", "scene", "bloom down", "submit"]
+        if profiler.timed() {
+            let gpu = profiler.gpu_times() ?? FrameTimes { frame: 0, passes: [], total_ms: 0.0 }
+            assert gpu.frame == 4 && gpu.passes.len() == 2 && gpu.total_ms >= gpu.passes[0].ms
+            profiler.invalidate(9)
+            assert profiler.gpu_times() is .None
+        }
+        close_core(move core)
+    }
+}
+
+// Mip chains -----------------------------------------------------------------------------------------
+
+/// The next level by area, in f64: colours in linear light, normals centred before they are summed (so opposing
+/// ones have no invented direction) and made unit again.
+priv fn level_below(bytes: [u8], size: Size, map: u64) -> Vec<u8> {
+    let nw = std.num.max(size.width / 2, 1)
+    let nh = std.num.max(size.height / 2, 1)
+    let out: Vec<u8> = []
+    let across = size.width.to_f64() / nw.to_f64()
+    let down = size.height.to_f64() / nh.to_f64()
+    for y in 0..nh {
+        for x in 0..nw {
+            let left = x.to_f64() * across
+            let top = y.to_f64() * down
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let weight: f64 = 0.0
+            for sy in top.floor().to_u64()..(top + down).ceil().to_u64() {
+                for sx in left.floor().to_u64()..(left + across).ceil().to_u64() {
+                    if sx >= size.width.to_u64() || sy >= size.height.to_u64() { continue }
+                    let a = ((left + across).min(sx.to_f64() + 1.0) - left.max(sx.to_f64()))
+                        * ((top + down).min(sy.to_f64() + 1.0) - top.max(sy.to_f64()))
+                    for c in 0..4 {
+                        let b = bytes[(sy * size.width.to_u64() + sx) * 4 + c].to_f64()
+                        sum[c] += a * (if c == 3 || map == 2 { b / 255.0 } else if map == 1 { b * 2.0 - 255.0 } else {
+                            ig.math.srgb_to_linear((b / 255.0).to_f32()).to_f64()
+                        })
+                    }
+                    weight += a
+                }
+            }
+            let length = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt()
+            for c in 0..4 {
+                let v = if c == 3 || map == 2 { sum[c] / weight } else if map == 1 {
+                    if length == 0.0 { 0.5 } else { sum[c] / length * 0.5 + 0.5 }
+                } else {
+                    ig.math.linear_to_srgb((sum[c] / weight).to_f32()).to_f64()
+                }
+                out.push((v * 255.0).round().clamp(0.0, 255.0).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// Level `level` of a texture of 8-bit RGBA.
+priv fn Core.read_level(mut core: Core, texture: ig.gpu.Texture, size: Size, level: u32) -> Vec<u8>
+    needs { ig.gpu.Driver } {
+    let extent = level_extent(size, level)
+    let info = core.gpu.texture_info(texture) ?? return []
+    let one = core.gpu.create_texture(.{
+        label: "level", width: extent.width, height: extent.height, format: info.format
+        usage: ig.gpu.TextureUsage.COPY_SRC | ig.gpu.TextureUsage.COPY_DST
+    })
+    let encoder = core.gpu.encoder("level")
+    encoder.copy_texture(.{ texture, mip: level }, .{ texture: one }, extent)
+    core.gpu.submit(move encoder)
+    let bytes = core.texels_of(one)
+    core.gpu.destroy_texture(one)
+    bytes
+}
+
+priv fn check_mip_chains(tier: Tier)
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { ig.gpu.Refused } {
+    let core = test_core(.{ settings: plain_settings(), tier: .Some(tier) })?
+    for coherent in [false, true] {
+        for (width, height) in [(1u32, 1u32), (2, 2), (8, 8), (6, 10), (7, 5), (31, 17), (1, 9), (9, 1)] {
+            let size = Size { width, height }
+            let count = width.to_u64() * height.to_u64() * 4
+            let normal = [((i * 43 + 11) % 256).to_u8() for i in 0..count]
+            // Two pairs of opposite directions, which cancel.
+            if width == 2 { normal = [0, 127, 255, 13, 255, 128, 0, 127, 255, 128, 0, 251, 0, 127, 255, 255] }
+            if coherent {
+                for i in 0..count / 4 {
+                    let x = ((i * 17 % 101).to_f32() / 100.0 - 0.5) * 0.2
+                    let y = ((i * 37 % 103).to_f32() / 102.0 - 0.5) * 0.2
+                    normal[i * 4] = ((x * 0.5 + 0.5) * 255.0).round().to_u8()
+                    normal[i * 4 + 1] = ((y * 0.5 + 0.5) * 255.0).round().to_u8()
+                    normal[i * 4 + 2] = (((1.0 - x * x - y * y).sqrt() * 0.5 + 0.5) * 255.0).round().to_u8()
+                }
+            }
+            let maps: Vec<Vec<u8>> = [
+                [((i * 71 + 37) % 256).to_u8() for i in 0..count], move normal
+                [((i * 131 + 19) % 256).to_u8() for i in 0..count]
+            ]
+            let views = [maps[0].view_of(), maps[1].view_of(), maps[2].view_of()]
+            let textures = upload_surface_maps(mut core, size, views, 4096)
+            for map in 0..3 {
+                let above = maps[map].clone()
+                let at = size
+                for level: u32 in 1..level_count(size) {
+                    let expected = level_below(above, at, map)
+                    let actual = core.read_level(textures[map], size, level)
+                    assert actual.len() == expected.len()
+                    for i in 0..actual.len() { assert (actual[i].to_f32() - expected[i].to_f32()).abs() <= 1.0 }
+                    above = move actual
+                    at = Size { width: std.num.max(at.width / 2, 1), height: std.num.max(at.height / 2, 1) }
+                }
+            }
+            // The largest levels left out are not on the GPU, and the rest are the same.
+            if width == 31 {
+                let copied = ig.gpu.TextureUsage.COPY_SRC | ig.gpu.TextureUsage.COPY_DST
+                let usage = copied | ig.gpu.TextureUsage.TEXTURE_BINDING
+                let few = surface_maps(mut core, size, views, 16, usage)
+                assert core.gpu.texture_info(few[0]) is .Some(info) && info.width == 15 && info.mips == 4
+                assert core.read_level(few[2], .{ width: 15, height: 8 }, 1) == core.read_level(textures[2], size, 2)
+            }
+            for texture in textures { core.gpu.destroy_texture(texture) }
+        }
+    }
+    close_core(move core)
+}
+
+test "mip chains keep what their maps mean, on odd sizes and opposing normals, at High" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { check_mip_chains(.High)? }
+}
+
+test "mip chains keep what their maps mean, on odd sizes and opposing normals, at Fallback" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { check_mip_chains(.Fallback)? }
+}

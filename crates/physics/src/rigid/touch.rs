@@ -87,12 +87,14 @@ pub fn touch(a: &Block, b: &Block, margin: f32) -> Option<Patch> {
         let (p, q) = nearest(p, q);
         return Some(Patch::one(n, (p + q) * 0.5, apart));
     }
+    // Of two slivers whose corners across are one ([`Block::sides`]), neither has a face for the
+    // other to lie on.
     if from_a > from_b + SECOND {
-        let mut patch = rest(a, &a.sides()[side_a], b, margin)?;
+        let mut patch = rest(a, a.sides().get(side_a)?, b, margin)?;
         patch.normal = -patch.normal;
         Some(patch)
     } else {
-        rest(b, &b.sides()[side_b], a, margin)
+        rest(b, b.sides().get(side_b)?, a, margin)
     }
 }
 
@@ -132,8 +134,10 @@ fn rest(under: &Block, base: &Side, other: &Block, margin: f32) -> Option<Patch>
         }
     }
     let mut points = Outline::default();
-    for k in other.sides().get(facing.1)?.around() {
-        points.push(other.corner(*k));
+    match other.sides().get(facing.1) {
+        Some(face) => face.around().iter().for_each(|k| points.push(other.corner(*k))),
+        // A sliver without a face lies on it by its corners.
+        None => other.corners().iter().for_each(|p| points.push(*p)),
     }
     let around = base.around();
     for k in 0..around.len() {

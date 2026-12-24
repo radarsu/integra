@@ -1,0 +1,157 @@
+/// Buffers as passes use them: uniform blocks that are sent only where they changed, instance buffers that
+/// grow, geometry with the smallest indices that name it.
+///
+/// **What is let go is destroyed** (`Gpu.destroy_buffer`), not merely released: a browser keeps a released
+/// buffer's memory until its garbage collector happens to run, which on a page with a small heap may take
+/// minutes. That is safe where nothing still draws from it: releases come between frames, and every bind
+/// group and bundle that names one goes with it or is made anew before a frame records anything.
+namespace ig.render
+
+/// A uniform buffer and what it was last sent. Comparing these small blocks saves the upload, and what a
+/// driver waits for it, on frames that change nothing. A write of a part of it updates the same copy.
+pub struct UniformBuffer {
+    buffer: ig.gpu.Buffer
+    /// What it holds.
+    bytes: Vec<u8>
+    priv staged: Vec<u8>
+    /// Counts the writes that changed something.
+    revision: u64 = 0
+}
+
+/// `size` bytes, all zero.
+pub fn UniformBuffer.new(mut core: Core, label: str, size: u64) -> UniformBuffer {
+    let usage = ig.gpu.BufferUsage.UNIFORM | ig.gpu.BufferUsage.COPY_DST
+    UniformBuffer {
+        buffer: core.gpu.create_buffer(.{ label: label.clone(), size, usage }), bytes: Vec.filled(size, 0), staged: []
+    }
+}
+
+/// Holds `value` at `offset`.
+pub fn UniformBuffer.write<T: ig.gpu.Packed>(mut u: UniformBuffer, mut core: Core, offset: u64, value: T) {
+    let size = ig.gpu.Packed.size<T>()
+    if u.staged.len() < size { u.staged.resize_u8(size, 0) }
+    let _ = ig.gpu.Packed.put(value, mut u.staged, 0)
+    u.send(mut core, offset, size)
+}
+
+/// Holds `items`, one after another, from `offset`.
+pub fn UniformBuffer.write_all<T: ig.gpu.Packed>(mut u: UniformBuffer, mut core: Core, offset: u64, items: [T]) {
+    let size = items.len() * ig.gpu.Packed.size<T>()
+    if u.staged.len() < size { u.staged.resize_u8(size, 0) }
+    let _ = ig.gpu.put_all(items, mut u.staged, 0)
+    u.send(mut core, offset, size)
+}
+
+/// Room for `size` bytes to be filled in and then sent (`send`): for a block that is made in place.
+pub fn UniformBuffer.stage(mut u: UniformBuffer, size: u64) -> [u8] {
+    if u.staged.len() < size { u.staged.resize_u8(size, 0) }
+    u.staged.slice_mut(0, size)
+}
+
+/// Sends what of the first `size` bytes staged is not what the buffer holds at `offset`, from the first word
+/// that differs to the last.
+pub fn UniformBuffer.send(mut u: UniformBuffer, mut core: Core, offset: u64, size: u64)
+    requires size % 4 == 0 && offset % 4 == 0 && offset + size <= u.bytes.len() && size <= u.staged.len() {
+    let next: [u8] = u.staged[0..size]
+    let held: [u8] = u.bytes[offset..offset + size]
+    let start = std.bytes.common_prefix_len(held, next) / 4 * 4
+    if start == size { return }
+    let end = size
+    while std.bytes.load_u32_le(held, end - 4) == std.bytes.load_u32_le(next, end - 4) { end -= 4 }
+    let to = core.write_in_place(u.buffer, offset + start, end - start)
+    let _ = std.slice.copy_bytes(mut to, u.staged[start..end])
+    u.bytes.copy_from_slice(offset + start, u.staged, start, end - start)
+    u.revision += 1
+}
+
+/// Joins sorted ranges of changed items where sending the gap costs less than another write. A write's own cost
+/// is taken as 128 KiB of copying, for each of the `streams` it is made to; `item` is an item's bytes in all of
+/// them, with what is rebuilt on the CPU for it. So distant edits never become one great upload.
+pub fn coalesce(mut ranges: Vec<Span>, item: u64, streams: u64) {
+    let kept: u64 = 0
+    for i in 1..ranges.len() {
+        let next = ranges[i]
+        let gap = next.start.saturating_sub(ranges[kept].end).to_u64()
+        if gap * item <= 128 * 1024 * streams {
+            ranges[kept].end = std.num.max(ranges[kept].end, next.end)
+        } else {
+            kept += 1
+            ranges[kept] = next
+        }
+    }
+    if ranges.len() > 0 { ranges.truncate(kept + 1) }
+}
+
+/// The items from `start` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct Span { start: u32, end: u32 }
+
+@inline
+pub fn Span.len(s: Span) -> u32 { s.end - s.start }
+
+/// Instances for a frame, in a buffer that grows to the next power of two when there are more.
+pub struct InstanceBuffer { buffer: ig.gpu.Buffer, len: u32 = 0, priv label: str, priv size: u64, priv usage: u32 }
+
+/// Nothing in it, with room for 64 `T`; `also` is what the buffer is used as besides a vertex buffer
+/// (`BufferUsage.STORAGE` for GPU culling's input).
+pub fn InstanceBuffer.new<T: ig.gpu.Packed>(mut core: Core, label: str, also: u32 = 0) -> InstanceBuffer {
+    let usage = ig.gpu.BufferUsage.VERTEX | ig.gpu.BufferUsage.COPY_DST | also
+    let size = 64 * ig.gpu.Packed.size<T>()
+    let buffer = core.gpu.create_buffer(.{ label: label.clone(), size, usage })
+    InstanceBuffer { buffer, label: label.clone(), size, usage }
+}
+
+/// Holds `items`, and only them. True if the buffer is another one now: a group or bundle that names it is made
+/// anew.
+pub fn InstanceBuffer.upload<T: ig.gpu.Packed>(mut b: InstanceBuffer, mut core: Core, items: [T]) -> bool {
+    let grown = b.reserve(mut core, items.len() * ig.gpu.Packed.size<T>())
+    if items.len() > 0 { core.write(b.buffer, 0, items) }
+    b.len = items.len().to_u32()
+    grown
+}
+
+/// Room for `size` bytes, what it held gone if that takes another buffer (then true).
+pub fn InstanceBuffer.reserve(mut b: InstanceBuffer, mut core: Core, size: u64) -> bool {
+    if size <= b.size { return false }
+    while b.size < size { b.size *= 2 }
+    core.gpu.destroy_buffer(b.buffer)
+    b.buffer = core.gpu.create_buffer(.{ label: b.label.clone(), size: b.size, usage: b.usage })
+    true
+}
+
+/// Triangles on the GPU.
+@derive(Copy)
+pub struct Geometry { vertices: ig.gpu.Buffer, indices: ig.gpu.Buffer, format: ig.gpu.IndexFormat, count: u32 }
+
+/// Uploads triangles, their indices as 16-bit ones where those reach. (WebGL keeps the largest of either kind
+/// for restarting a strip.)
+pub fn Geometry.new<V: ig.gpu.Packed>(mut core: Core, label: str, vertices: [V], indices: [u32]) -> Geometry {
+    let small = indices.all(|i| i < 0xFFFF)
+    let usage = ig.gpu.BufferUsage.INDEX | ig.gpu.BufferUsage.COPY_DST
+    let size = if small { (indices.len() * 2 + 3) / 4 * 4 } else { indices.len() * 4 }
+    let buffer = core.gpu.create_buffer(.{ label: label.clone(), size, usage })
+    if size > 0 {
+        let to = core.write_in_place(buffer, 0, size)
+        if small {
+            for i in 0..indices.len() { std.bytes.store_u16_le_slice(mut to, i * 2, indices[i].to_u16()) }
+        } else {
+            let _ = ig.gpu.put_all(indices, mut to, 0)
+        }
+    }
+    Geometry {
+        vertices: core.buffer_of(label, ig.gpu.BufferUsage.VERTEX, vertices), indices: buffer
+        format: if small { .Uint16 } else { .Uint32 }, count: indices.len().to_u32()
+    }
+}
+
+/// Binds it: the vertices in slot 0.
+@inline
+pub fn Geometry.bind(g: Geometry, mut pass: ig.gpu.RenderPass) {
+    pass.set_vertex_buffer(0, g.vertices)
+    pass.set_index_buffer(g.indices, g.format)
+}
+
+pub fn Geometry.destroy(g: Geometry, mut core: Core) {
+    core.gpu.destroy_buffer(g.vertices)
+    core.gpu.destroy_buffer(g.indices)
+}

@@ -425,7 +425,7 @@ impl Tick {
         Tick {
             schedule,
             world,
-            input: TickInput { tick: 0, events: Vec::new(), ops: Vec::new(), commands: Vec::new() },
+            input: TickInput { tick: 0, events: Vec::new(), ops: Vec::new(), commands: Vec::new(), asks: Vec::new() },
         }
     }
 }

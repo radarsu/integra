@@ -1,0 +1,393 @@
+/// Clients of the arena over bad links, tick for tick as the Rust plays them (`oracle/client`): late, lost and
+/// overtaken states, a server that repeats what comes late, others struck, spawned and gone. The same states
+/// confirmed, predictions, corrections, answers and pictures.
+namespace ig.client
+
+priv const TICKS: u64 = 1500
+/// A tick, and a millisecond, in nanoseconds.
+priv const PERIOD: u64 = 16_666_667
+priv const MS: u64 = 1_000_000
+
+/// A command that came up the link.
+priv struct Queued { seq: u32, sent: ig.kernel.Sent<Push>, came: u64 }
+
+/// One client: its session, its link both ways, and what the server keeps of it.
+priv struct Client {
+    actor: ig.kernel.ActorId
+    session: ClientSession<Arena, Push, ArenaDrawn>
+    inbound: ig.protocol.Inbound
+    nodes: ig.kernel.Nodes
+    up: ig.protocol.Delayed<ig.protocol.ClientMsg<Push>>
+    /// Two ways down, so states overtake one another.
+    down: Vec<ig.protocol.Delayed<Vec<u8>>>
+    push: Push
+    seen: u64
+    server: Seat
+}
+
+priv struct Seat {
+    encoder: ig.protocol.StateEncoder
+    queue: std.VecDeque<Queued>
+    last: Push = Push {}
+    last_queued: u32 = 0
+    acked: u32 = 0
+    asked: u32 = 0
+    margin: Option<f32> = .None
+    signals: Vec<u8> = []
+}
+
+@derive(Copy, Default, Eq)
+priv struct Counts {
+    stale: u32 = 0
+    failed: u32 = 0
+    started: u32 = 0
+    confirmed: u32 = 0
+    adopted: u32 = 0
+    unacknowledged: u32 = 0
+    differs: u32 = 0
+    corrected: u32 = 0
+}
+
+/// What the clients showed, hashed by what it is.
+@derive(Default)
+priv struct Told {
+    confirmed: ig.math.Fnv64 = ig.math.Fnv64 {}
+    predicted: ig.math.Fnv64 = ig.math.Fnv64 {}
+    reconciled: ig.math.Fnv64 = ig.math.Fnv64 {}
+    drawn: ig.math.Fnv64 = ig.math.Fnv64 {}
+    cues: ig.math.Fnv64 = ig.math.Fnv64 {}
+    asks: ig.math.Fnv64 = ig.math.Fnv64 {}
+    n: Counts = Counts {}
+}
+
+/// A link of the play.
+@derive(Copy)
+priv struct Trip { latency_ms: u64, jitter_ms: u64 }
+
+priv fn Trip.way(t: Trip, seed: u64, more: u64) -> ig.protocol.Schedule {
+    ig.protocol.Schedule.new((t.latency_ms + more) * MS, t.jitter_ms * MS, seed, 1.0, 200 * MS)
+}
+
+/// A drawn number to a thousandth: what an exponential of the platform's may round otherwise is not told.
+priv fn thousandths(x: f32) -> u64 { bits((x.to_f64() * 1000.0).round()) }
+priv fn bits(x: f64) -> u64 { if x < 0.0 { (0u64).wrapping_sub((-x).to_u64()) } else { x.to_u64() } }
+
+priv fn tell_ids(mut told: ig.math.Fnv64, ids: [ig.kernel.EntityId]) {
+    told.write_u64(ids.len())
+    for id in ids { told.write_u64(id.raw) }
+}
+
+priv fn join(n: u32) -> ig.kernel.Event {
+    .Join(ig.kernel.Join { actor: ig.kernel.ActorId { raw: n }, identity: n.to_u64() })
+}
+
+/// What every client was, and the server's last hash.
+priv fn play(
+    settings: Settings, seed: u64, trip: Trip
+) -> Vec<u64> fails { ig.kernel.Unordered, ig.kernel.BadStart, ig.kernel.SnapshotError } {
+    let (game, r, told) = (arena()?, ig.math.Rng.seeded(seed), Told {})
+    let server = game.start(.None, seed)?
+    let clients: Vec<Client> = []
+    for n in 1u32..=3 {
+        let link = seed + n.to_u64() * 10
+        let session = ClientSession.new(game, ArenaDrawn {}, ig.kernel.ActorId { raw: n }, n.to_u8(), settings)
+        session.declare_interval(settings.interval)
+        clients.push(Client {
+            actor: ig.kernel.ActorId { raw: n }, session, inbound: std.Default.default(), nodes: ig.kernel.Nodes.new(),
+            up: ig.protocol.Delayed.new(trip.way(link, 0)),
+            down: [ig.protocol.Delayed.new(trip.way(link + 1, 0)), ig.protocol.Delayed.new(trip.way(link + 2, 30))],
+            push: Push {}, seen: 0,
+            server: Seat { encoder: ig.protocol.StateEncoder.new(.Acknowledged), queue: std.VecDeque.new() },
+        })
+    }
+    let idle = Push {}
+    for t in 0..TICKS {
+        for client in mut clients { client.frame(game, mut r, mut told, t, trip)? }
+        let input: ig.kernel.TickInput<Push> = ig.kernel.TickInput.new(t)
+        if t == 0 { for n in 1u32..=4 { input.events.push(join(n)) } }
+        if t % 200 == 150 { input.events.push(.Leave(ig.kernel.ActorId { raw: 4 })) }
+        if t > 0 && t % 200 == 0 { input.events.push(join(4)) }
+        if r.below(70) == 0 { input.events.push(.Time { unix: r.below(5).to_u64() }) }
+        if r.below(20) == 0 { idle = Push { dx: r.below(3).to_i32() - 1, fire: r.below(2) } }
+        input.set_command(ig.kernel.ActorId { raw: 4 }, idle)
+        for client in mut clients { client.apply(mut input, t * PERIOD) }
+        let _ = game.step(mut server, input)
+        for client in mut clients { client.serve(game, server, mut r, t, settings.interval.to_u64()) }
+    }
+    let end = ig.math.Fnv64 {}
+    for c in mut clients {
+        end.write(
+            std.bytes.of_str(tally(c.session.predictor, c.session.counted, c.session.timeline.waits(), c.server.asked))
+        )
+    }
+    [
+        server.hash().raw, told.confirmed.hash, told.predicted.hash, told.reconciled.hash, told.drawn.hash,
+        told.cues.hash,
+        told.asks.hash, end.hash,
+    ]
+}
+
+priv fn tally(p: Predictor<Arena, Push>, k: Counted, waits: u32, asked: u32) -> str {
+    let jumps = "(${k.own_jumps}, ${k.other_jumps}) $waits $asked"
+    "${p.replayed()} ${p.late_ticks()} ${p.acked()} ${p.in_flight()} (${k.mispredictions}, ${k.disturbances}) $jumps"
+}
+
+/// The server's tick: what came up the client's link taken in, and its command applied, or the last again if none
+/// came in time.
+priv fn Client.apply(mut c: Client, mut input: ig.kernel.TickInput<Push>, at: u64) {
+    while c.up.pop_due(at) is .Some(due) {
+        match due.1 {
+            .Input { seq, command, .. } => if seq > c.server.last_queued {
+                c.server.last_queued = seq
+                c.server.queue.push_back(Queued { seq, sent: command.clone(), came: due.0 })
+            },
+            .Ack { state } => c.server.encoder.acknowledge(state),
+            .Resync => c.server.encoder.reset(),
+            _ => {},
+        }
+    }
+    let margin: Option<f32> = if c.server.acked > 0 { .Some(ig.protocol.LATE_MARGIN_MS) } else { .None }
+    if c.server.queue.pop_front() is .Some(one) {
+        c.server.acked = one.seq
+        c.server.last = one.sent.command
+        for ask in one.sent.asks {
+            if ask.serial == c.server.asked + 1 {
+                c.server.asked = ask.serial
+                input.add_ask(c.actor, ask)
+            }
+        }
+        margin = .Some(((at - one.came).to_f64() / 1_000_000_000.0 * 1000.0).to_f32())
+    }
+    if margin is .Some(now) {
+        c.server.margin = .Some(match c.server.margin { .Some(worst) => worst.min(now), .None => now })
+    }
+    input.set_command(c.actor, c.server.last)
+}
+
+/// What the tick emitted, kept for the client's next state; and every `every` ticks that state, down its link.
+priv fn Client.serve(
+    mut c: Client, game: ig.kernel.Game<Arena, Push>, w: ig.kernel.World<Arena>, mut r: ig.math.Rng, t: u64, every: u64
+) {
+    let (kinds, told) = (game.rules.signal_kinds(), ig.kernel.Signals.new(0))
+    told.become(w.signals)
+    told.without_private(kinds)
+    told.encode(kinds, mut c.server.signals)
+    if (t + 1) % every != 0 { return }
+    let bytes = c.server.encoder.encode(ig.protocol.StateMsg {
+        ack: c.server.acked, asked: c.server.asked, queued: c.server.queue.len().to_u16(),
+        buffered_ms: std.mem.take(mut c.server.margin) ?? 0.0, snapshot: w.snapshot(),
+        signals: std.mem.take(mut c.server.signals),
+    })
+    // Some never come; the next carries what they said again.
+    if r.below(25) == 0 { return }
+    let way: u64 = if r.below(4) == 0 { 1 } else { 0 }
+    let long = bytes.len()
+    c.down[way].push(bytes, long, t * PERIOD)
+}
+
+/// A client's frame: the states that came, the local ticks it owes, what it draws.
+priv fn Client.frame(
+    mut c: Client, game: ig.kernel.Game<Arena, Push>, mut r: ig.math.Rng, mut told: Told, t: u64, trip: Trip
+) fails { ig.kernel.SnapshotError } {
+    let (at, now) = (t * PERIOD, t.to_f64() / 60.0)
+    if t % 60 == 0 {
+        c.session.predictor.observe_rtt((2 * trip.latency_ms).to_f64() + r.unit().to_f64() * trip.jitter_ms.to_f64())
+    }
+    let states: Vec<ig.protocol.StateMsg> = []
+    for way in 0u64..2 {
+        while c.down[way].pop_due(at) is .Some(due) {
+            match c.inbound.take(due.1, mut c.nodes) {
+                .Message(message) => if message is .State(state) { states.push(state.clone()) },
+                .Stale => told.n.stale += 1,
+                .Failed { resync, .. } => {
+                    told.n.failed += 1
+                    if resync { c.up.push(.Resync, 1, at) }
+                },
+            }
+        }
+    }
+    for i in 0..states.len() {
+        let done = c.session.receive(game, states[i], c.nodes, now, i + 1 == states.len(), still)?
+        if done is .Some(done) { c.tell_reconciled(done, mut told) }
+    }
+    if c.inbound.newest() is .Some(id) && id != c.seen {
+        c.seen = id
+        c.up.push(.Ack { state: id }, 1, at)
+    }
+    if r.below(12) == 0 { c.push = Push { dx: r.below(3).to_i32() - 1, fire: r.below(2) } }
+    if r.below(40) == 0 { let _ = c.session.predictor.ask(Mend { hp: r.below(5) }) }
+    c.run(game, if t == 0 { 0.0 } else { 1.0 / 60.0 }, now, at, mut told)
+    let frame = c.session.frame()
+    tell_asks(c.session.predictor.asks, mut told.asks)
+    if c.session.present() is .Some(w) { told.predicted.write_u64(w.hash().raw) }
+    let drawn = tell_drawn(frame, mut told.drawn)
+    told.cues.write_u64(cues_of(frame, c.session.cues(), c.session.withdrawn()))
+    c.observe(drawn, mut told.drawn)
+}
+
+priv fn Client.observe(mut c: Client, drawn: Vec<Drawn>, mut told: ig.math.Fnv64) {
+    for jump in c.session.observe(drawn, 1.0 / 60.0) {
+        told.write_u64(jump.id.raw * 2 + (if jump.own { 1 } else { 0 }))
+    }
+}
+
+/// The local ticks the frame owes, sent up the link.
+priv fn Client.run(mut c: Client, game: ig.kernel.Game<Arena, Push>, dt: f64, now: f64, at: u64, mut told: Told) {
+    let sent: Vec<ig.protocol.ClientMsg<Push>> = []
+    c.steps(game, dt, now, mut told, mut sent)
+    for message in sent { c.up.push(message.clone(), 1, at) }
+}
+
+priv fn Client.steps(
+    mut c: Client, game: ig.kernel.Game<Arena, Push>, dt: f64, now: f64, mut told: Told,
+    mut sent: Vec<ig.protocol.ClientMsg<Push>>
+) {
+    let push = c.push
+    let _ = c.session.advance(game, dt, now, still, mut sent) { seen =>
+        told.drawn.write_u64(match seen { .Some(clock) => (clock * 1000.0).round().to_u64(), .None => 0 })
+        push
+    }
+}
+priv fn Client.tell_reconciled(c: Client, done: Reconciliation, mut told: Told) {
+    if c.session.predictor.confirmed() is .Some(w) { told.confirmed.write_u64(w.hash().raw) }
+    told.reconciled.write_u64(done.replayed)
+    match done.reconciled {
+        .Started => {
+            told.n.started += 1
+            told.reconciled.write_u64(1)
+        },
+        .Confirmed => {
+            told.n.confirmed += 1
+            told.reconciled.write_u64(2)
+        },
+        .Adopted { others } => {
+            told.n.adopted += 1
+            told.reconciled.write_u64(3)
+            tell_ids(mut told.reconciled, others)
+        },
+        .Replaced { miss: .Unacknowledged } => {
+            told.n.unacknowledged += 1
+            told.reconciled.write_u64(4)
+        },
+        .Replaced { miss: .Differs { differences } } => {
+            told.n.differs += 1
+            let then: Vec<u8> = []
+            let _ = c.session.predictor.missed(mut then)
+            told.reconciled.write(then)
+            told.reconciled.write_u64(
+                (if differences.tick { 2 } else { 0 }) + (if differences.sequence { 1 } else { 0 })
+            )
+            tell_ids(mut told.reconciled, differences.entities)
+            for (name, ids) in differences.columns {
+                told.reconciled.write(std.bytes.of_str(name))
+                tell_ids(mut told.reconciled, ids)
+            }
+        },
+    }
+    if done.correction is .Some(k) {
+        told.n.corrected += 1
+        told.reconciled.write(std.bytes.of_str(if k.cause == .Disturbance { "disturbance" } else { "misprediction" }))
+        told.reconciled.write_u64(k.tick)
+        told.reconciled.write_u64(k.predicted.x.to_bits().to_u64())
+        told.reconciled.write_u64(k.now.x.to_bits().to_u64())
+    }
+}
+
+/// The newest [[Mend]]'s answer, as Rust shows it.
+priv fn tell_asks(asks: Asks, mut told: ig.math.Fnv64) {
+    let last: Option<Answer<Dear>> = asks.last<Mend, Dear>()
+    if last is .Some(a) {
+        let outcome = match a.outcome {
+            .Unknown => "Unknown",
+            .Done => "Done",
+            .Void => "Void",
+            .Refused(.Coins { has }) => "Refused(Coins { has: $has })",
+        }
+        told.write(std.bytes.of_str("Answer { serial: ${a.serial}, outcome: $outcome, settled: ${a.settled} }"))
+    }
+    told.write_u64(asks.unsettled())
+}
+
+priv fn tell_drawn(frame: Frame<Arena>, mut told: ig.math.Fnv64) -> Vec<Drawn> {
+    let drawn: Vec<Drawn> = []
+    for id in frame.present.state.bodies.ids() {
+        let .Some(place) = frame.position(id) else { continue }
+        told.write_u64(id.raw)
+        told.write_u64(thousandths(place.x))
+        told.write_u64(thousandths(match frame.velocity(id) { .Some(v) => v.x, .None => 0.0 }))
+        drawn.push(Drawn { id, at: place, own: frame.is_own(id) })
+    }
+    for id in frame.present.state.shots.ids() {
+        if frame.position(id) is .Some(place) { told.write_u64(thousandths(place.x)) }
+    }
+    told.write_u64(thousandths(frame.behind()))
+    drawn
+}
+
+/// What the frame plays, summed: which of a tick's signals comes first is their kinds' order, which is not the Rust's.
+priv fn cues_of(frame: Frame<Arena>, cues: [Shown], withdrawn: [ig.kernel.SignalKey]) -> u64 {
+    let sum: u64 = 0
+    for one in cues {
+        let of = ig.math.Fnv64 {}
+        of.write(std.bytes.of_str(kind_name(one.key.kind)))
+        of.write_u64(one.key.tick)
+        of.write_u64(one.key.ordinal.to_u64())
+        of.write(one.bytes)
+        of.write_u64((if one.own { 2 } else { 0 }) + (if one.predicted { 1 } else { 0 }))
+        of.write_u64(thousandths(frame.signal_age(one)))
+        sum = sum.wrapping_add(of.hash)
+    }
+    for key in withdrawn { sum = sum.wrapping_add(key.tick * 31 + key.ordinal.to_u64() + key.parties.first.raw * 7) }
+    let .Some(me) = frame.avatar() else { return sum }
+    let struck: Option<Past<Struck>> = frame.last(me)
+    if struck is .Some(was) {
+        sum = sum.wrapping_add(bits(was.signal.hp.to_f64()).wrapping_mul(3)).wrapping_add(thousandths(was.age))
+    }
+    let fired: Option<Past<Fired>> = frame.last_shown(me)
+    if fired is .Some(was) {
+        sum = sum.wrapping_add(bits(was.signal.x.to_f64()).wrapping_mul(5)).wrapping_add(thousandths(was.age))
+    }
+    sum
+}
+
+priv fn kind_name(kind: u32) -> str {
+    if kind == ig.kernel.Signal.kind<Struck>() { return "arena.Struck" }
+    if kind == ig.kernel.Signal.kind<Fired>() { return "arena.Fired" }
+    if kind == ig.kernel.Signal.kind<Gust>() { return "arena.Gust" }
+    if kind == ig.kernel.Signal.kind<ig.kernel.Answered>() { return "integra.Answered" }
+    "?"
+}
+
+/// Eight hashes and the counts, as `oracle/client` prints them.
+priv fn told_as(
+    settings: Settings, seed: u64, trip: Trip
+) -> Vec<str> fails { ig.kernel.Unordered, ig.kernel.BadStart, ig.kernel.SnapshotError } {
+    let of = play(settings, seed, trip)?
+    [ig.kernel.hex16(one) for one in of]
+}
+
+test "the arena is the rust's" { assert ig.kernel.hex16((arena()?).layout.fingerprint) == "e697385fdd88116d" }
+
+test "clients near a server are as the rust's" {
+    let told = told_as(Settings { interval: 1 }, 1, Trip { latency_ms: 15, jitter_ms: 5 })?
+    assert told == [
+        "e668301080fecf72", "5a2e2e5f94b821f3", "648849fe5f800e4d", "8b68848994e7e9a9", "f77125d6c837b3f3",
+        "7dfb51e772e85254", "91090cb0d0ff2665", "a4110943731a33e4"
+    ]
+}
+
+test "clients far from a server that says little are as the rust's" {
+    let told = told_as(Settings { interval: 2 }, 2, Trip { latency_ms: 70, jitter_ms: 40 })?
+    assert told == [
+        "f0547a14f7fcd3cc", "2c9d6c8fb2bcc3d6", "f33387a71f9f1557", "a93f5685c64617a0", "5bd141b45e30e301",
+        "682f337f7f1425a5", "9d0014fccd12d01f", "aca0f4b5af13ad35"
+    ]
+}
+
+test "clients in lite prediction are as the rust's" {
+    let told = told_as(Settings { prediction: .Lite, interval: 2 }, 3, Trip { latency_ms: 50, jitter_ms: 25 })?
+    assert told == [
+        "c600ca4dd2def9f2", "382a22da753b4288", "4ba87074ebfac504", "747247ca47d1a2fd", "0d0cd80346b16e63",
+        "6dcac1d5c5a25c81", "ac7b810284d9b383", "28554ea3f3746e7a"
+    ]
+}

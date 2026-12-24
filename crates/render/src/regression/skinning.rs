@@ -91,3 +91,85 @@ fn compute_skinning_draws_what_vertex_skinning_draws() {
         previous = Some(&b.0);
     }
 }
+
+/// A crowd of more skinned vertices than one storage binding may hold (128 MiB is all WebGPU promises,
+/// 2.8 million of them) is spread over several buffers, and drawn as vertex skinning draws it. Under
+/// temporal anti-aliasing its motion is read from the buffers of both frames: the picture is the one
+/// a device that takes them all in one buffer draws.
+#[test]
+fn a_crowd_past_what_a_binding_holds_is_drawn_from_several_buffers() {
+    const LIMIT: u64 = 1 << 20;
+    let settings = Settings { shadow_resolution: 128, ..Settings::default() };
+    let ground = [Instance::new([0.0, -0.05, 0.0], [8.0, 0.05, 8.0], [0.5, 0.5, 0.45])];
+    let camera =
+        Camera { eye: [0.0, 2.6, 5.6], target: [0.0, 0.8, 0.0], fov_y: 0.9, near: 0.1, far: 30.0, up: Camera::UP };
+    // The crowd's pictures as it walks, the buffers its vertices were in and the most one held.
+    let draw = |settings: Settings| {
+        let mut renderer = match pollster::block_on(Renderer::headless(128, 96, settings)) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                eprintln!("skipped: {error}");
+                return None;
+            }
+        };
+        if renderer.tier() < Tier::High {
+            return None;
+        }
+        renderer.capture_errors();
+        let model = two_bones(&mut renderer);
+        let vertices = renderer.models[model.0].as_ref().unwrap().vertices.size() / size_of::<ModelVertex>() as u64;
+        // Enough of them for three buffers under the limit.
+        let crowd = (LIMIT * 5 / 2).div_ceil(vertices * crate::skinning::SKINNED_BYTES) as usize;
+        let bones = Shared::from(vec![integra_model::Rigid::IDENTITY; 2]);
+        let pictures: Vec<_> = (0..4)
+            .map(|k| {
+                let models: Vec<_> = (0..crowd)
+                    .map(|i| {
+                        let mut transform = IDENTITY;
+                        let (row, column) = (i / 6, i % 6);
+                        transform[3] = [column as f32 - 2.5 + 0.04 * k as f32, 0.0, 1.0 - row as f32, 1.0];
+                        ModelInstance {
+                            model,
+                            transform,
+                            bones: bones.clone(),
+                            tints: Tints::NONE,
+                            cloth: Shared::EMPTY,
+                            flash: ModelInstance::NO_FLASH,
+                            dissolve: ModelInstance::SOLID,
+                        }
+                    })
+                    .collect();
+                let frame = Frame { camera, boxes: &ground, models: &models, outlines: true, ..frame(&[]) };
+                renderer.draw(&frame).expect("draws");
+                renderer.read_image().expect("reads back")
+            })
+            .collect();
+        let errors = renderer.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        Some((pictures, renderer.skin.as_ref().map(|skin| skin.held())))
+    };
+    let tight = |settings: Settings| {
+        let _held = gpu::tight::Storage::of(LIMIT);
+        draw(settings)
+    };
+    let same = |what: &str, a: &[Vec<u8>], b: &[Vec<u8>]| {
+        for (k, (a, b)) in a.iter().zip(b).enumerate() {
+            let most = a.iter().zip(b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+            let mean = mean_difference(a, b);
+            assert!(most <= 2 && mean < 0.02, "{what}, frame {k}: differs by up to {most} (mean {mean})");
+        }
+        assert!(mean_difference(&a[0], &a[3]) > 0.2, "{what}: the crowd does not walk");
+    };
+    let Some((by_vertex, _)) = draw(Settings { compute_skinning: false, ..settings }) else { return };
+    let Some((spread, held)) = tight(settings) else { return };
+    let (buffers, most) = held.expect("skinned in the compute pass");
+    assert!(
+        buffers == 3 && most * crate::skinning::SKINNED_BYTES <= LIMIT,
+        "{buffers} buffers of up to {most} vertices"
+    );
+    same("a frame", &by_vertex, &spread);
+    let temporal = Settings { temporal: true, ..settings };
+    let (Some((whole, one)), Some((spread, several))) = (draw(temporal), tight(temporal)) else { return };
+    assert_eq!([one, several].map(|held| held.unwrap().0), [2, 6], "the frame's and the one before's");
+    same("under temporal anti-aliasing", &whole, &spread);
+}

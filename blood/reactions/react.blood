@@ -1,0 +1,776 @@
+/// Reacting: stimuli applied to the field and to entities by the rules ([[State.apply]]), and the tick that
+/// keeps them alive ([[State.step]]): materials decay, spread to their neighbours, touch whoever stands in them;
+/// statuses tick down and act on the ground under their bearers. Rules that `emit` chain within the same tick, up
+/// to [[Settings.chain_limit]] applications.
+///
+/// Everything here is a function of the state, the game's ground ([[Host]]) and the reactors it lists: cells are
+/// visited in coordinate order, entities in id order, and chance is a hash of cell and tick (never the world's
+/// generator), so a client stepping the same world predicts every flame and spark the server simulates.
+namespace ig.reactions
+
+/// How far below and above a surface the bottom of a body may be for it to touch the surface, in metres: a body
+/// jumping over a fire is not in it.
+pub const CONTACT_BELOW: f32 = 0.3
+pub const CONTACT_ABOVE: f32 = 0.3
+
+/// The most cells one flooding rule visits: a bound on its cost, however large the puddle (a basin it reaches is
+/// flooded whole all the same, without visiting its cells).
+pub const FLOOD_LIMIT: u64 = 16_384
+
+/// The ground as the game knows it, for the field: where surfaces lie and what they are made of.
+pub trait Host {
+    /// The highest ground at (`x`, `z`) whose surface is at or below `top`, or none (the void, or nothing low
+    /// enough).
+    fn ground(h: Self, x: f32, z: f32, top: f32) -> Option<Ground> from {}
+
+    /// Whether the ground everywhere from `low` to `high` (corners along x and z, in metres, the edges too),
+    /// whatever height it is asked at, is nothing a body touches: of no material or of a bare one
+    /// ([[Defs.is_bare]]), and in no basin (so no flood lies over it). Where it is, [[Host.ground]] is not asked
+    /// what a body stands on: only what cells hold there can touch it. It must never say so of ground that is
+    /// anything else; a host that cannot tell cheaply says no (as this does), and is asked cell by cell.
+    fn plain(h: Self, defs: Defs, low: ig.math.Vec2, high: ig.math.Vec2) -> bool { false }
+}
+
+/// A piece of ground: its surface height, the material it counts as when no cell covers it (a lake is water:
+/// lightning electrifies it, cold freezes it, and it is there again when what covered it is gone; a meadow is
+/// grass, a cliff rock, when the rules name such bare kinds), and the basin it belongs to: the connected body of
+/// that material (one lake, one pond), as any number but 0 the host keeps the same for every point of it, so a
+/// rule that floods takes all of it at once ([[Flood]]).
+@derive(Copy, Eq, Default, Show)
+pub struct Ground { pub height: f32 = 0.0, pub base: Ref = NO_REF, pub basin: u32 = 0 }
+
+/// An entity that reacts, where it is now. Only those with [[Statuses]] react.
+@derive(Copy, Eq, Show)
+pub struct Reactor { pub entity: ig.kernel.EntityId, pub bounds: ig.math.Aabb }
+
+/// Where the elements meet, this call.
+pub struct Scene<H> {
+    /// The world's.
+    pub tick: u64
+    pub host: H
+    pub reactors: [Reactor]
+    /// Everything alive, ascending (`w.living()`): whom what cells and statuses do can be credited to.
+    pub living: [ig.kernel.EntityId]
+}
+
+/// A stimulus applied within `radius` metres of `at`: to the cells whose surface lies within that sphere (and the
+/// cell under `at`) and to the reactors it reaches. Credited to `source`.
+@derive(Copy, Eq, Show)
+pub struct Application {
+    pub stimulus: u64
+    pub at: ig.math.Vec3
+    pub radius: f32
+    pub source: ig.kernel.EntityId = ig.kernel.NOBODY
+    /// Whether it acts on the field, and on reactors.
+    pub field: bool = true
+    pub entities: bool = true
+}
+
+/// An event a rule raised for the game (`"signal": "explode"`), where it happened.
+@derive(Copy, Eq, Show)
+pub struct Signal {
+    /// The signal's index ([[Rules.signal]]).
+    pub kind: u64
+    pub at: ig.math.Vec3
+    pub magnitude: f32
+    /// Who caused what raised it.
+    pub source: ig.kernel.EntityId
+    /// The entity it happened to (nobody for a cell).
+    pub entity: ig.kernel.EntityId
+}
+
+/// Signals of the same kind raised at cells (not entities) within `radius` of each other, merged into one at their
+/// centre with the greatest magnitude: a patch exploding is one explosion.
+pub fn merge(signals: Vec<Signal>, radius: f32) -> Vec<Signal> {
+    let merged: Vec<Signal> = []
+    let sums: Vec<(ig.math.Vec3, f32)> = []
+    for s in signals {
+        let near = merged.find_index { m =>
+            m.kind == s.kind && m.entity.is_nobody() && s.entity.is_nobody() && m.at.distance(s.at) <= radius
+        }
+        let .Some(i) = near else {
+            merged.push(s)
+            sums.push((s.at, 1.0))
+            continue
+        }
+        let (sum, count) = (sums[i].0.add(s.at), sums[i].1 + 1.0)
+        sums[i] = (sum, count)
+        merged[i].at = sum.scale(1.0 / count)
+        merged[i].magnitude = merged[i].magnitude.max(s.magnitude)
+    }
+    merged
+}
+
+// ---- What lies underfoot ----
+
+/// What lies under something's bottom ([[Field.lying]]).
+@derive(Copy, Eq, Show)
+pub struct Lying {
+    /// What it is made of: bare ground too; none for ground of nothing the field names (a block, a building's
+    /// floor).
+    pub material: Ref
+    /// Who caused it, as cells store it.
+    pub culprit: u32
+    /// The height of its surface.
+    pub level: f32
+}
+
+/// How far below and above a bottom, in metres, a surface may be for it to count as there.
+@derive(Copy)
+pub struct Window { pub below: f32, pub above: f32 }
+
+priv const CONTACT: Window = Window { below: CONTACT_BELOW, above: CONTACT_ABOVE }
+
+@inline
+priv fn Window.reaches(w: Window, feet: f32, level: f32) -> bool { feet >= level - w.below && feet <= level + w.above }
+
+/// What lies under a bottom at height `feet` in cell `at`, its surface within `window` of it: the cell's own
+/// material where its surface is that near, else the ground there (the host's, at the cell's centre) and what it is
+/// made of where no cell covers it (a flood over its basin, or its base). None with no ground that near, or ground a
+/// cell's material covers out of reach. What a body touches ([[State.touched]]), and what a client says is
+/// underfoot, by one rule.
+pub fn Field.lying<H: Host>(f: Field, host: H, at: ig.math.Coord, feet: f32, window: Window) -> Option<Lying> {
+    let cell = f.get(at)
+    let level = cell.level()
+    if cell.ground != 0 && window.reaches(feet, level) {
+        return .Some(Lying { material: cell.surface(), culprit: cell.source, level })
+    }
+    lying_beneath(f, host, cell, at, feet, window)
+}
+
+/// The ground under `cell` where what the cell holds does not cover it.
+priv fn lying_beneath<H: Host>(
+    f: Field, host: H, cell: Cell, at: ig.math.Coord, feet: f32, window: Window
+) -> Option<Lying> {
+    let (x, z) = f.centre(at)
+    let .Some(ground) = Host.ground(host, x, z, feet + window.above) else { return .None }
+    if !window.reaches(feet, ground.height) { return .None }
+    if cell.ground != 0 && (cell.level() - ground.height).abs() <= f.settings.level_tolerance { return .None }
+    let under = f.under(ground)
+    .Some(Lying { material: under.material, culprit: under.culprit, level: ground.height })
+}
+
+/// Whether a host has said its ground is plain ([[Host.plain]]) over a cell's centre.
+@derive(Copy, Eq)
+priv enum Plain { Yes, No, Unasked }
+
+/// The surface and the cloud a body occupying `bounds` touches in cell `at`: what lies under its bottom within
+/// [[CONTACT_BELOW]] and [[CONTACT_ABOVE]] of it (never bare ground, which does nothing to it), and the cloud it is
+/// in there. Plain ground is not asked for, since whatever it is touches nothing.
+priv fn touching<H: Host>(
+    f: Field, defs: Defs, host: H, at: ig.math.Coord, bounds: ig.math.Aabb, plain: Plain
+) -> (Touch, Touch) {
+    let cell = f.get(at)
+    let level = cell.level()
+    let surface = Touch {}
+    if cell.ground != 0 && CONTACT.reaches(bounds.min.y, level) {
+        surface = Touch { material: cell.surface(), culprit: cell.source }
+    } else {
+        let known = plain
+        if plain is .Unasked {
+            let (x, z) = f.centre(at)
+            let centre = ig.math.vec2(x, z)
+            known = if Host.plain(host, defs, centre, centre) { .Yes } else { .No }
+        }
+        if known is .No && lying_beneath(f, host, cell, at, bounds.min.y, CONTACT) is .Some(l) {
+            surface = Touch { material: l.material, culprit: l.culprit }
+        }
+    }
+    if !surface.material.is_none() && defs.is_bare(surface.material) { surface = Touch {} }
+    let clouded = cell.air != 0 && bounds.max.y >= level && bounds.min.y <= level + f.settings.cloud_height
+    (surface, if clouded { Touch { material: cell.cloud(), culprit: cell.source } } else { Touch {} })
+}
+
+// ---- Applying and stepping ----
+
+/// An application on its way, its culprit as cells store it.
+@derive(Copy)
+priv struct Hit {
+    stimulus: u64
+    at: ig.math.Vec3
+    radius: f32
+    culprit: u32
+    field: bool = true
+    entities: bool = true
+}
+
+/// A stimulus a material spreads to a cell beside it.
+@derive(Copy)
+priv struct Emission { stimulus: u64, at: ig.math.Coord, level: f32, culprit: u32, layer: u32 }
+
+/// What a call works with, its storage kept from one to the next.
+@derive(Default)
+pub struct Work {
+    /// Hits to process, from `next` on.
+    priv queue: Vec<Hit> = []
+    priv next: u64 = 0
+    /// The chained ones so far.
+    priv chained: u32 = 0
+    priv signals: Vec<Signal> = []
+    priv applied: Vec<u32> = []
+    priv emissions: Vec<Emission> = []
+    priv touched: Vec<Touch> = []
+    /// Culprits looked up.
+    priv resolved: Vec<(u32, ig.kernel.EntityId)> = []
+    /// A flood's: the cells it has seen, those it is to visit with the level it came from, and the basins it
+    /// reached.
+    priv seen: ig.math.Grid = ig.math.Grid {}
+    priv front: Vec<(ig.math.Coord, f32)> = []
+    priv basins: Vec<Ground> = []
+}
+
+/// Apply stimuli (a technique landing, a jar bursting, a level's puddles at tick 0), with whatever they set off.
+/// Returns the signals raised. What it did to the field is the world's once it is stored ([[store]]).
+pub fn State.apply<H: Host>(mut s: State, scene: Scene<H>, applications: [Application]) -> Vec<Signal> from {} {
+    if !s.begin() { return [] }
+    for a in applications {
+        s.work.queue.push(Hit {
+            stimulus: a.stimulus, at: a.at, radius: a.radius, culprit: culprit(a.source), field: a.field,
+            entities: a.entities,
+        })
+    }
+    s.drain(scene)
+    std.mem.take(mut s.work.signals)
+}
+
+/// One tick of the field and of every reactor's statuses, in this order: materials whose time is up decay
+/// (leaving their clouds); materials spread to their neighbours; what reactors stand in touches them; statuses
+/// age, act on the ground under their bearers and run out. Returns the signals raised. What it did to the field is
+/// the world's once it is stored ([[store]]).
+pub fn State.step<H: Host>(mut s: State, scene: Scene<H>) -> Vec<Signal> from {} {
+    if !s.begin() { return [] }
+    s.decay(scene)
+    s.spread(scene)
+    s.drain(scene)
+    s.contact(scene)
+    s.age(scene)
+    s.drain(scene)
+    std.mem.take(mut s.work.signals)
+}
+
+/// Whether there is anything to go by.
+priv fn State.begin(mut s: State) -> bool {
+    if s.defs.materials.len() == 0 && s.defs.statuses.len() == 0 { return false }
+    s.load()
+    index_refresh(mut s.defs)
+    s.statuses.settle()
+    s.work.chained = 0
+    s.work.resolved.clear()
+    true
+}
+
+/// The entity a culprit names.
+priv fn State.source(mut s: State, living: [ig.kernel.EntityId], culprit: u32) -> ig.kernel.EntityId {
+    if culprit == 0 { return ig.kernel.NOBODY }
+    for (named, id) in s.work.resolved { if named == culprit { return id } }
+    let id = resolve(living, culprit)
+    s.work.resolved.push((culprit, id))
+    id
+}
+
+/// The timer of `material` made by `rule` (its duration, or the material's), from now.
+priv fn State.until(s: State, rule: Rule, material: Ref) -> u32 {
+    let own = rule.duration_ticks > 0 && !ig.math.fault("reactions.rule_duration_ignored")
+    let ticks = if own { rule.duration_ticks } else { s.defs.material(material).duration_ticks }
+    s.field.until(std.num.min(ticks, MAX_DURATION))
+}
+
+/// The timer of `material` for its own duration, from now.
+priv fn State.material_until(s: State, material: Ref) -> u32 { s.field.until(s.defs.material_duration(material)) }
+
+/// What every rule does besides changing what it acted on: chain on, and raise signals.
+@inline
+priv fn State.outcomes(
+    mut s: State, living: [ig.kernel.EntityId], rule: Rule, at: ig.math.Vec3, culprit: u32, entity: ig.kernel.EntityId
+) {
+    if emitted(rule, s.field.settings.chain_limit, mut s.work.chained) is .Some(stimulus) {
+        s.work.queue.push(Hit { stimulus, at, radius: rule.radius, culprit })
+    }
+    if rule.signal.get() is .Some(kind) {
+        let source = s.source(living, culprit)
+        s.work.signals.push(Signal { kind, at, magnitude: rule.magnitude, source, entity })
+    }
+}
+
+priv fn State.drain<H: Host>(mut s: State, scene: Scene<H>) {
+    while s.work.next < s.work.queue.len() {
+        let hit = s.work.queue[s.work.next]
+        s.work.next += 1
+        if hit.field { s.strike(scene, hit) }
+        if hit.entities {
+            for r in scene.reactors {
+                if r.bounds.distance_to(hit.at) <= hit.radius {
+                    s.react_entity(scene.living, r.entity, r.bounds.center(), hit.stimulus, hit.culprit)
+                }
+            }
+        }
+    }
+    s.work.queue.clear()
+    s.work.next = 0
+}
+
+/// A hit reaching the cells about it.
+priv fn State.strike<H: Host>(mut s: State, scene: Scene<H>, hit: Hit) {
+    let (r, at, tolerance) = (hit.radius, hit.at, s.field.settings.level_tolerance)
+    let reach = r.max(tolerance)
+    let home = s.field.coord(at.x, at.z)
+    let first = s.field.coord(at.x - r, at.z - r)
+    let last = s.field.coord(at.x + r, at.z + r)
+    for j in first.j..=last.j {
+        for i in first.i..=last.i {
+            let cell = ig.math.Coord { i, j }
+            let (x, z) = s.field.centre(cell)
+            let (dx, dz) = (x - at.x, z - at.z)
+            if dx * dx + dz * dz > r * r && cell != home { continue }
+            let .Some(ground) = Host.ground(scene.host, x, z, at.y + reach) else { continue }
+            if ground.height < at.y - reach - tolerance { continue }
+            s.react_ground(scene, cell, ground, hit.stimulus, hit.culprit)
+            s.react_air(scene, cell, ground.height, hit.stimulus, hit.culprit)
+        }
+    }
+}
+
+/// Whether `cell` holds something on the level of a surface at `height`.
+@inline
+priv fn Field.at_level(f: Field, cell: Cell, height: f32) -> bool {
+    let apart = (cell.height.to_i32() - centimetres(height).to_i32()).abs()
+    !cell.is_empty() && apart <= centimetres(f.settings.level_tolerance).to_i32()
+}
+
+/// The rule at `found`, an index + 1.
+@inline priv fn State.rule(s: State, found: u64) -> Rule { s.defs.rules.rows()[found - 1] }
+
+/// A stimulus reaching the ground of cell `at`, over `ground`.
+priv fn State.react_ground<H: Host>(
+    mut s: State, scene: Scene<H>, at: ig.math.Coord, ground: Ground, stimulus: u64, culprit: u32
+) {
+    let cell = s.field.get(at)
+    let held = if s.field.at_level(cell, ground.height) { cell.surface() } else { NO_REF }
+    if held.is_none() { held = s.field.under(ground).material }
+    let found = index_find(s.defs.index, GROUND, stimulus, held)
+    if found == 0 { return }
+    let rule = s.rule(found)
+    if rule.flood != 0 && !held.is_none() {
+        s.flood_ground(scene.host, at, ground, rule, held, culprit)
+    } else {
+        s.ground_effect(at, ground, rule, culprit)
+    }
+    let (x, z) = s.field.centre(at)
+    s.outcomes(scene.living, rule, ig.math.vec3(x, ground.height + 0.05, z), culprit, ig.kernel.NOBODY)
+}
+
+/// A stimulus reaching the air of cell `at`, over a surface at `height`.
+priv fn State.react_air<H: Host>(
+    mut s: State, scene: Scene<H>, at: ig.math.Coord, height: f32, stimulus: u64, culprit: u32
+) {
+    let cell = s.field.get(at)
+    let held = if s.field.at_level(cell, height) { cell.cloud() } else { NO_REF }
+    let found = index_find(s.defs.index, AIR, stimulus, held)
+    if found == 0 { return }
+    let rule = s.rule(found)
+    if rule.flood != 0 && !held.is_none() {
+        s.flood_air(at, height, rule, held, culprit)
+    } else {
+        s.air_effect(at, height, rule, culprit)
+    }
+    let (x, z) = s.field.centre(at)
+    let middle = height + s.field.settings.cloud_height * 0.5
+    s.outcomes(scene.living, rule, ig.math.vec3(x, middle, z), culprit, ig.kernel.NOBODY)
+}
+
+/// What a ground rule does to the ground layer of cell `at` (over `ground`): `become` or `clear` it, raise its
+/// cloud.
+priv fn State.ground_effect(mut s: State, at: ig.math.Coord, ground: Ground, rule: Rule, culprit: u32) {
+    let cell = s.field.get(at)
+    let here = s.field.at_level(cell, ground.height)
+    let changed = rule.clear != 0 && here && cell.ground != 0
+    if changed { cell.ground = 0 }
+    if !rule.becomes.is_none() || !rule.air.is_none() {
+        if !here { cell = Cell { height: centimetres(ground.height) } }
+        here = true
+        changed = true
+    }
+    if !rule.becomes.is_none() {
+        cell.ground = rule.becomes.raw.to_u8()
+        cell.ground_until = s.until(rule, rule.becomes)
+    }
+    if !rule.air.is_none() {
+        cell.air = rule.air.raw.to_u8()
+        cell.air_until = s.material_until(rule.air)
+    }
+    if !changed { return }
+    if culprit != 0 { cell.source = culprit }
+    // What the ground already is needs no cell.
+    if here && !ground.base.is_none() && cell.surface() == ground.base { cell.ground = 0 }
+    s.field.set(at, cell)
+}
+
+/// What an air rule does to the cloud of cell `at` (over a surface at `height`).
+priv fn State.air_effect(mut s: State, at: ig.math.Coord, height: f32, rule: Rule, culprit: u32) {
+    let cell = s.field.get(at)
+    let here = s.field.at_level(cell, height)
+    let changed = rule.clear != 0 && here && cell.air != 0
+    if changed { cell.air = 0 }
+    if !rule.becomes.is_none() {
+        if !here { cell = Cell { height: centimetres(height) } }
+        cell.air = rule.becomes.raw.to_u8()
+        cell.air_until = s.until(rule, rule.becomes)
+        changed = true
+    }
+    if !changed { return }
+    if culprit != 0 { cell.source = culprit }
+    s.field.set(at, cell)
+}
+
+/// Whether a flood is to visit `at` now: it has not seen it, nor as many as it may.
+priv fn Work.reach(mut w: Work, at: ig.math.Coord, level: f32) {
+    if w.seen.len() >= FLOOD_LIMIT || w.seen.slot(at) != ig.math.Grid.NONE { return }
+    w.seen.insert(at, 0)
+    w.front.push((at, level))
+}
+
+priv fn Work.flood_from(mut w: Work, at: ig.math.Coord, level: f32) {
+    w.seen.clear()
+    w.front.clear()
+    w.basins.clear()
+    w.reach(at, level)
+}
+
+/// A flooding ground rule matched `from` at cell `start`: it acts on every cell connected to it (four neighbours,
+/// each on the level of the one before) whose ground holds `from`, and floods whole every basin it reaches whose
+/// ground is `from` where no cell covers it. A basin is not walked cell by cell: the cells holding `from` beside it
+/// are, so a current reaching a lake still runs on into the puddles on its shore.
+priv fn State.flood_ground<H: Host>(
+    mut s: State, host: H, start: ig.math.Coord, ground: Ground, rule: Rule, from: Ref, culprit: u32
+) {
+    let tolerance = s.field.settings.level_tolerance
+    s.work.flood_from(start, ground.height)
+    let next: u64 = 0
+    while next < s.work.front.len() {
+        let (at, level) = s.work.front[next]
+        next += 1
+        let (x, z) = s.field.centre(at)
+        let .Some(g) = Host.ground(host, x, z, level + tolerance) else { continue }
+        if (g.height - level).abs() > tolerance { continue } // no ground on this level here: the water ends at an edge
+        let cell = s.field.get(at)
+        let held = if s.field.at_level(cell, g.height) { cell.surface() } else { NO_REF }
+        if held == from {
+            s.ground_effect(at, g, rule, culprit)
+            for way in ig.math.FOUR { s.work.reach(at.add(way), g.height) }
+        } else if held.is_none() && g.basin != 0 && s.field.under(g).material == from
+            && !s.work.basins.any({ b => b.basin == g.basin }) {
+            s.work.basins.push(g)
+            // The cells holding `from` on its shore, wherever they are.
+            shore_of(s.field, host, g.basin, from, mut s.work)
+        }
+    }
+    if rule.becomes.is_none() { return }
+    for i in 0..s.work.basins.len() {
+        let g = s.work.basins[i]
+        if g.base == rule.becomes {
+            s.field.drain(g.basin) // back to what it is
+            continue
+        }
+        let before: u32 = match s.field.flood(g.basin) { .Some(over) => over.source, .None => 0 }
+        s.field.set_flood(Flood {
+            basin: g.basin, material: rule.becomes.raw.to_u8(), native: g.base.raw.to_u8(),
+            height: centimetres(g.height), until: s.until(rule, rule.becomes),
+            source: if culprit != 0 { culprit } else { before },
+        })
+    }
+}
+
+/// Have a flood visit every cell of ground `from` with a cell of `basin` beside it, on its level.
+priv fn shore_of<H: Host>(f: Field, host: H, basin: u32, from: Ref, mut work: Work) {
+    let tolerance = f.settings.level_tolerance
+    f.each { at, cell =>
+        if cell.surface() == from {
+            let level = cell.level()
+            for way in ig.math.FOUR {
+                let (x, z) = f.centre(at.add(way))
+                let .Some(n) = Host.ground(host, x, z, level + tolerance) else { continue }
+                if n.basin == basin && (n.height - level).abs() <= tolerance {
+                    work.reach(at, level)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// A flooding air rule matched `from` at cell `start`: it acts on every cell of the cloud connected to it (four
+/// neighbours, each on the level of the one before).
+priv fn State.flood_air(mut s: State, start: ig.math.Coord, height: f32, rule: Rule, from: Ref, culprit: u32) {
+    let tolerance = centimetres(s.field.settings.level_tolerance).to_i32()
+    s.work.flood_from(start, centimetres(height).to_f32())
+    let next: u64 = 0
+    while next < s.work.front.len() {
+        let (at, level) = s.work.front[next]
+        next += 1
+        let cell = s.field.get(at)
+        if cell.cloud() != from || (cell.height.to_i32() - level.to_i32()).abs() > tolerance { continue }
+        s.air_effect(at, cell.level(), rule, culprit)
+        for way in ig.math.FOUR { s.work.reach(at.add(way), cell.height.to_f32()) }
+    }
+}
+
+/// A stimulus reaching `entity` (centred at `at`): its statuses react, and each rule that applied chains on and
+/// signals from there.
+priv fn State.react_entity(
+    mut s: State, living: [ig.kernel.EntityId], entity: ig.kernel.EntityId, at: ig.math.Vec3, stimulus: u64,
+    culprit: u32,
+) {
+    let .Some(was) = s.statuses.get(entity) else { return }
+    let source = s.source(living, culprit)
+    let now = was
+    statuses_react(mut now, s.defs, s.defs.index, stimulus, source, mut s.work.applied)
+    for k in 0..s.work.applied.len() {
+        let rule = s.defs.rules.rows()[s.work.applied[k].to_u64()]
+        s.outcomes(living, rule, at, culprit, entity)
+    }
+    // One no rule changed is as it was: nothing to write.
+    if now != was { let _ = s.statuses.insert(entity, now) }
+}
+
+/// Materials whose time is up become what they decay to (ground ones leave their cloud); a flood decaying back into
+/// what its basin is made of drains away. The field's clock takes a step first, if anything is timed; only what runs
+/// out now is touched, and a chunk is not looked through while the soonest of its timers is still to come.
+priv fn State.decay<H: Host>(mut s: State, scene: Scene<H>) {
+    if !field_timed(mut s.field) { return }
+    field_advance(mut s.field)
+    field_survey(mut s.field) // its timers went back with the clock, now and then
+    let now = s.field.clock
+    let i: u64 = 0
+    while i < s.field.floods.len() {
+        let flood = s.field.floods[i].flood
+        i += 1
+        if flood.until == 0 || flood.until > now { continue }
+        let next = s.defs.material(Ref { raw: flood.material.to_u32() }).decays_to
+        if next.is_none() || next.raw == flood.native {
+            s.field.drain(flood.basin)
+            i -= 1
+        } else {
+            s.field.set_flood(Flood { material: next.raw.to_u8(), until: s.material_until(next), ..flood })
+        }
+    }
+    for k in 0..s.field.order.len() {
+        let p = s.field.order[k].to_u64()
+        if s.field.places[p].survey.soonest > now { continue }
+        let held = s.field.places[p].held
+        while held != 0 {
+            let bit = held.trailing_zeros()
+            held &= held - 1
+            let cell = s.field.cells[p * CELLS + bit]
+            let clears = cell.air != 0 && cell.air_until != 0 && cell.air_until <= now
+            let ends = cell.ground != 0 && cell.ground_until != 0 && cell.ground_until <= now
+            if clears || ends { s.run_out(scene.host, cell_at(s.field, p, bit), cell, clears, ends) }
+        }
+    }
+}
+
+/// The time of `cell`'s cloud is up (`clears`), or of its surface (`ends`).
+priv fn State.run_out<H: Host>(mut s: State, host: H, at: ig.math.Coord, was: Cell, clears: bool, ends: bool) {
+    let cell = was
+    if clears {
+        let next = s.defs.material(cell.cloud()).decays_to
+        cell.air = next.raw.to_u8()
+        cell.air_until = if next.is_none() { 0 } else { s.material_until(next) }
+    }
+    if ends {
+        let def = s.defs.material(cell.surface())
+        cell.ground = def.decays_to.raw.to_u8()
+        cell.ground_until = 0
+        if !def.leaves.is_none() {
+            cell.air = def.leaves.raw.to_u8()
+            cell.air_until = s.material_until(def.leaves)
+        }
+        if !def.decays_to.is_none() {
+            cell.ground_until = s.material_until(def.decays_to)
+            // Ice over a lake melting back into water is just the lake again.
+            let ((x, z), level, tolerance) = (s.field.centre(at), cell.level(), s.field.settings.level_tolerance)
+            if Host.ground(host, x, z, level + tolerance) is .Some(g) && g.base == def.decays_to
+                && (g.height - level).abs() <= tolerance {
+                cell.ground = 0
+            }
+        }
+    }
+    s.field.set(at, cell)
+}
+
+/// Materials that spread pass their stimulus to the four neighbouring cells of their layer at their level, all
+/// decided from the field as it was before any of them, so the order cells are visited in never shows.
+priv fn State.spread<H: Host>(mut s: State, scene: Scene<H>) {
+    field_survey(mut s.field)
+    if !s.field.whole.materials.meets(s.defs.index.spreading) { return }
+    s.work.emissions.clear()
+    for slot in s.field.order {
+        let p = slot.to_u64()
+        if !s.field.places[p].survey.materials.meets(s.defs.index.spreading) { continue }
+        let held = s.field.places[p].held
+        while held != 0 {
+            let bit = held.trailing_zeros()
+            held &= held - 1
+            let cell = s.field.cells[p * CELLS + bit]
+            let at = cell_at(s.field, p, bit)
+            let (ground_left, air_left) = (s.field.left(cell.ground_until), s.field.left(cell.air_until))
+            emit_from(s.defs, scene.tick, at, cell, GROUND, cell.surface(), ground_left, mut s.work.emissions)
+            emit_from(s.defs, scene.tick, at, cell, AIR, cell.cloud(), air_left, mut s.work.emissions)
+        }
+    }
+    for k in 0..s.work.emissions.len() {
+        let e = s.work.emissions[k]
+        // Nothing to ask the ground for where no rule could apply to what may be there.
+        let cell = s.field.get(e.at)
+        let held = if e.layer == GROUND { cell.surface() } else { cell.cloud() }
+        let on_held = index_find(s.defs.index, e.layer, e.stimulus, held)
+        if on_held == 0 && index_find(s.defs.index, e.layer, e.stimulus, NO_REF) == 0 { continue }
+        let ((x, z), tolerance) = (s.field.centre(e.at), s.field.settings.level_tolerance)
+        let .Some(ground) = Host.ground(scene.host, x, z, e.level + tolerance) else { continue }
+        // No ground at this level there: it does not spread over an edge.
+        if ground.height < e.level - tolerance && !ig.math.fault("reactions.spreads_down_over_edges") { continue }
+        if e.layer == GROUND {
+            // Spreading runs through what cells hold, not through what the ground merely is: a bolt into a lake
+            // electrifies where it lands, not the whole lake.
+            s.react_ground(scene, e.at, Ground { height: ground.height }, e.stimulus, e.culprit)
+        } else {
+            s.react_air(scene, e.at, ground.height, e.stimulus, e.culprit)
+        }
+    }
+}
+
+/// What a layer of `cell` holding `material`, with `left` ticks to go, spreads this tick.
+@inline
+priv fn emit_from(
+    defs: Defs, tick: u64, at: ig.math.Coord, cell: Cell, layer: u32, material: Ref, left: u32, mut out: Vec<Emission>
+) {
+    if !defs.index.spreading.has(material.raw.to_u64()) { return }
+    let def = defs.material(material)
+    if def.emit_for > 0 && def.duration_ticks.saturating_sub(left) >= def.emit_for { return } // its front has passed
+    if tick.wrapping_add(cell_hash(at, layer.to_u64())) % std.num.max(def.emit_every, 1).to_u64() != 0 { return }
+    let throw = cell_hash(at, tick ^ ((layer.to_u64() + 1) << 56))
+    if def.emit_chance < 1.0 && ig.math.unit(throw) >= def.emit_chance { return }
+    let stimulus = def.emit.raw.to_u64() - 1
+    for way in ig.math.FOUR {
+        out.push(Emission { stimulus, at: at.add(way), level: cell.level(), culprit: cell.source, layer })
+    }
+}
+
+/// A well-mixed hash of a cell and a salt.
+@inline
+priv fn cell_hash(at: ig.math.Coord, salt: u64) -> u64 {
+    ig.math.scramble((at.i.to_u32().to_u64() | (at.j.to_u32().to_u64() << 32)) ^ salt.wrapping_mul(ig.math.GOLDEN))
+}
+
+/// Every reactor is touched by the materials it stands in and the clouds it is in, each distinct material once.
+///
+/// The host is asked for the ground under a cell only where that could touch anything: not under a reactor all of
+/// whose cells are on plain ground ([[Host.plain]], asked once for the reactor, then cell by cell), and where the
+/// field holds nothing either that reactor is not looked at at all.
+priv fn State.contact<H: Host>(mut s: State, scene: Scene<H>) {
+    for r in scene.reactors {
+        if !s.statuses.has(r.entity) { continue }
+        let b = r.bounds
+        let first = s.field.coord(b.min.x, b.min.z)
+        let last = s.field.coord(b.max.x, b.max.z)
+        if first.i > last.i || first.j > last.j { continue }
+        // The ground is asked at the cells' centres: all of them plain, or not known to be.
+        let ((x0, z0), (x1, z1)) = (s.field.centre(first), s.field.centre(last))
+        let plain = Host.plain(scene.host, s.defs, ig.math.vec2(x0, z0), ig.math.vec2(x1, z1))
+        if plain && !s.field.holds(first, last) { continue }
+        // Not plain as a whole, its cells may still be, one by one (but not its only cell).
+        let known: Plain = if plain { .Yes } else if first == last { .No } else { .Unasked }
+        s.work.touched.clear()
+        for j in first.j..=last.j {
+            for i in first.i..=last.i {
+                let (surface, cloud) = touching(s.field, s.defs, scene.host, ig.math.Coord { i, j }, b, known)
+                s.work.touch(surface)
+                s.work.touch(cloud)
+            }
+        }
+        for k in 0..s.work.touched.len() {
+            let touch = s.work.touched[k]
+            if s.defs.material(touch.material).contact.get() is .Some(stimulus) {
+                s.react_entity(scene.living, r.entity, b.center(), stimulus, touch.culprit)
+            }
+        }
+    }
+}
+
+@inline
+priv fn Work.touch(mut w: Work, touch: Touch) {
+    if touch.material.is_none() { return }
+    for t in w.touched { if t.material == touch.material { return } }
+    w.touched.push(touch)
+}
+
+/// Statuses age, act on the ground under their bearers (when the game listed them), and run out.
+priv fn State.age<H: Host>(mut s: State, scene: Scene<H>) {
+    for row in 0..s.statuses.len() {
+        let entity = s.statuses.rows().ids()[row]
+        let .Some(was) = s.statuses.get(entity) else { continue }
+        if was.is_empty() { continue }
+        let now = was
+        for i in 0..MAX_STATUSES {
+            let a = now.slots[i]
+            if a.status == 0 { continue }
+            a.age = a.age.saturating_add(1)
+            let def = s.defs.status(a.kind())
+            let due = a.age % std.num.max(def.emit_every, 1) == 0 && (def.emit_for == 0 || a.age <= def.emit_for)
+            if due && def.emit.get() is .Some(stimulus)
+                && scene.reactors.find_index({ r => r.entity == entity }) is .Some(at) {
+                let b = scene.reactors[at].bounds
+                let (c, half) = (b.center(), b.half_extents())
+                s.work.queue.push(Hit {
+                    stimulus, at: ig.math.vec3(c.x, b.min.y + 0.05, c.z), radius: half.x.max(half.z),
+                    culprit: culprit(a.source), entities: false,
+                })
+            }
+            if a.ticks > 0 {
+                a.ticks -= 1
+                if a.ticks == 0 { a = Affliction {} }
+            }
+            now.slots[i] = a
+        }
+        if now != was { let _ = s.statuses.insert(entity, now) }
+    }
+}
+
+// ---- What a body is in ----
+
+/// What the field and its statuses do to a body right now ([[State.influence]]).
+@derive(Copy, Eq, Show)
+pub struct Influence {
+    /// Statuses', the surface's under its centre and the cloud's it is in, combined.
+    pub effects: Effects
+    /// Their tags.
+    pub tags: u32
+    /// The surface under its centre, and the cloud it is in, if any.
+    pub ground: Ref
+    pub air: Ref
+}
+
+/// What the field and its own statuses do to `entity`, a body occupying `bounds`. The field must be loaded
+/// ([[State.load]]), as it is after a step.
+pub fn State.influence<H: Host>(s: State, host: H, entity: ig.kernel.EntityId, bounds: ig.math.Aabb) -> Influence {
+    let (effects, tags): (Effects, u32) = match s.statuses.get_view(entity) {
+        .Some(held) => held.effects(s.defs),
+        .None => (NEUTRAL, 0),
+    }
+    let (surface, cloud) = s.touched(host, bounds)
+    for touch in [surface, cloud] {
+        if touch.material.is_none() { continue }
+        let def = s.defs.material(touch.material)
+        effects = effects.combine(def.effects)
+        tags |= def.tags
+    }
+    Influence { effects, tags, ground: surface.material, air: cloud.material }
+}
+
+/// The surface and the cloud a box at `bounds` touches now (as a reactor there would: the surface under its centre
+/// its bottom is on, the cloud it is in), each with the culprit of what made it ([[resolve]] names the entity): for
+/// things that are not reactors but react, such as a game's threads. The field must be loaded.
+pub fn State.touched<H: Host>(s: State, host: H, bounds: ig.math.Aabb) -> (Touch, Touch) {
+    assert s.is_loaded()
+    let centre = bounds.center()
+    touching(s.field, s.defs, host, s.field.coord(centre.x, centre.z), bounds, .Unasked)
+}

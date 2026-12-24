@@ -1,0 +1,351 @@
+/// Tumbling through the air: a whole-body spin about the centre of mass, fitted so the body lies
+/// the way it should exactly as it comes down.
+///
+/// A heavy blow throws a body: it pitches over along the throw (head back over heels for a blow
+/// from ahead, onto its face for one from behind) and rolls about its own length for a push from
+/// the side. A fixed rate would land it at whatever angle the flight happens to end on. A [[Tumble]]
+/// keeps two angles, **pitch** (about the body's left, +X: positive tips it forward onto its front)
+/// and **roll** (about its forward axis, +Z: positive lifts its left side and lays it on its right),
+/// and fits each one's spin, every frame, so that it reaches its target exactly as the body
+/// touches down: on its back, its front or a side ([[Lie]]), chosen from the launch's direction
+/// against its facing or given by the caller to match the lie pose it will play.
+///
+/// **The fit.** From what the caller knows now ([[Air]]) it works out the time to touchdown `T`, then
+/// for each angle the turn still to make `Δ` (the target less where it is, measured the way it
+/// turns, plus any number of whole extra turns) and the constant angular acceleration that makes
+/// exactly `Δ` in `T` from its rate now: `α = 2(Δ − ωT)/T²`. A plan that would have to turn back
+/// (its rate passing through zero before `T`) is replaced by one that slows to a stop exactly on
+/// the target and holds there. Of the plans with 0, 1, 2… extra turns it keeps the one that
+/// needs the least acceleration, near the spin the launch gave it, within the limits, and holds that
+/// choice from frame to frame unless another is clearly better. Re-planned every frame from the state
+/// it is in, a constant-acceleration plan is the same plan again, so the fit is smooth; when something
+/// does happen (a juggle hit lifting it again, a bounce, a lie changed mid-air) it re-plans from its
+/// angle and rate as they are, so neither ever jumps: the rate changes by at most the acceleration
+/// limit a frame (and a blow's own kick, `jolt`, as it lands, never faster than the plan it lands on
+/// turns on average: a kick that would carry it past a target it could then not stop on is not
+/// given) and never turns back.
+///
+/// **Weight.** A heavier or larger body turns slower: its inertia (1: a person) divides the spin a
+/// launch gives it and the acceleration it may use, and the square root of it its fastest rate.
+///
+/// **Down.** Once it touches down (no height left and not rising) the tumble holds where it came to,
+/// its spin dying away (what a roll on along the ground may carry on with); lifted again, it fits
+/// again from there.
+///
+/// Per body: [[Tumble.launch]] as a blow throws it (and again for each blow that lifts it in the
+/// air), [[Tumble.update]] every frame it flies, and [[Tumble.rotation]] laid over its pose about
+/// its centre of mass. A tumble is a few floats; its tuning ([[TumbleSpec]]) is data.
+///
+/// **Model space** is the rig's: +Y up, the figure facing +Z, its left side at +X.
+namespace ig.model.anim
+
+/// The most extra whole turns a fit considers.
+priv const MOST_TURNS: u64 = 6
+/// Another plan replaces the one held only when it costs less than this share of it (and
+/// `SWITCH_MARGIN` less), so a fit does not flicker between two.
+priv const SWITCH_SHARE: f32 = 0.8
+priv const SWITCH_MARGIN: f32 = 0.05
+/// Longest time to touchdown reckoned, seconds (a body with no gravity drifts on).
+priv const LONGEST_FLIGHT: f32 = 10.0
+/// Turning slower than this (rad/s), a relaunch may set it turning the other way.
+priv const TURNING: f32 = 1.0
+/// Passed its target by less than this (radians) it is on it.
+priv const PAST: f32 = 0.3
+
+/// How bodies tumble: their limits and how hard a launch spins them. Data names only what it tunes.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TumbleSpec {
+    /// The fastest a body of inertia 1 turns, radians per second.
+    pub max_rate: f32 = 14.0
+    /// The hardest it speeds up or slows its turning, radians per second squared.
+    pub max_accel: f32 = 70.0
+    /// The spin a launch gives a body of inertia 1, radians per second per metre a second of push
+    /// across it: what the fit keeps near.
+    pub kick: f32 = 0.9
+    /// The least spin a launch gives (rad/s), however gentle: a body thrown turns.
+    pub least: f32 = 2.0
+    /// The most a blow changes its spin at once (rad/s): the kick of the blow itself; the rest comes
+    /// as the fit's acceleration.
+    pub jolt: f32 = 5.0
+    /// How fast its spin dies once it is down, per second.
+    pub ground: f32 = 12.0
+    /// How much a fit weighs keeping near the launch's spin against using little acceleration
+    /// (0: only the acceleration counts).
+    pub keep: f32 = 0.5
+}
+
+/// What the caller knows of the flight this frame.
+@derive(Copy, Eq, Show)
+pub struct Air {
+    /// How far its centre of mass is above where it will be lying, metres (0 or less: down).
+    pub height: f32
+    /// How fast it rises, m/s (negative: falling).
+    pub vertical: f32
+    /// Gravity's pull, m/s² (positive).
+    pub gravity: f32
+}
+
+/// Seconds until it touches down; zero when it is down already.
+pub fn Air.time_to_touchdown(a: Air) -> f32 {
+    let h = a.height
+    let v = a.vertical
+    let g = a.gravity
+    if h <= 0.0 && v <= 0.0 { return 0.0 }
+    let t = if g > 1e-4 {
+        (v + (v * v + 2.0 * g * h).max(0.0).sqrt()) / g
+    } else if v < -1e-4 {
+        h / -v
+    } else {
+        LONGEST_FLIGHT
+    }
+    t.clamp(0.0, LONGEST_FLIGHT)
+}
+
+/// How a body lies once it is down.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Lie {
+    /// Belly up.
+    Back
+    /// Face down; a beast on its belly or its feet.
+    Front
+    Left
+    Right
+}
+
+/// The lie a push (its own axes: +X its left, +Z ahead) lands a body in: pushed back (a blow
+/// from ahead) on its back, pushed on (from behind) on its front, pushed mostly to one side
+/// onto the side it is pushed towards.
+pub fn Lie.of(push: ig.math.Vec3) -> Lie {
+    if push.x.abs() > push.z.abs() * 1.5 {
+        if push.x > 0.0 { .Left } else { .Right }
+    } else if push.z > 0.0 {
+        .Front
+    } else {
+        .Back
+    }
+}
+
+/// Its pitch and roll (radians), for a body that stands `upright` (a person, along +Y) or
+/// level (a beast, its spine along +Z).
+pub fn Lie.angles(l: Lie, upright: bool) -> [f32; 2] {
+    let quarter = std.f32.PI / 2.0
+    match l {
+        .Back => if upright { [-quarter, 0.0] } else { [0.0, std.f32.PI] },
+        .Front => if upright { [quarter, 0.0] } else { [0.0, 0.0] },
+        .Left => [0.0, -quarter],
+        .Right => [0.0, quarter],
+    }
+}
+
+/// One angle's spin.
+@derive(Copy, Eq, Show, Default)
+priv struct Spin {
+    /// Radians, as far as it has turned (not wrapped).
+    angle: f32 = 0.0
+    /// Radians per second.
+    rate: f32 = 0.0
+    /// The way the fit turns it: 1 or -1. Never reversed by the fit.
+    way: f32 = 1.0
+    /// Where it should be as it touches down, radians (any whole turn of it will do).
+    target: f32 = 0.0
+    /// The spin the launch gave it (rad/s along `way`), what the fit keeps near.
+    natural: f32 = 0.0
+    /// The extra whole turns of the plan held.
+    turns: Option<u64> = .None
+    /// The turn left to make on the plan held (radians along `way`).
+    left: f32 = 0.0
+    /// The blow's kick still to give (rad/s along `way`): given as it is next fitted, no faster than
+    /// the plan it lands on turns.
+    kick: f32 = 0.0
+}
+
+/// Aimed at `target`, turning the way `push` (its share of the launch across this angle, the
+/// way it would turn the body) says, its natural spin `natural`; the blow turns it at once
+/// towards that spin by up to `jolt` (rad/s).
+priv fn Spin.launch(mut s: Spin, target: f32, push: f32, natural: f32, jolt: f32) {
+    s.target = target
+    let is_turning = s.rate.abs() > TURNING
+    s.way = if is_turning {
+        1.0f32.copysign(s.rate)
+    } else if push.abs() > 1e-3 {
+        1.0f32.copysign(push)
+    } else if (target - s.angle).rem_euclid(std.f32.TAU) <= std.f32.PI {
+        // No push across it: the short way round.
+        1.0
+    } else {
+        -1.0
+    }
+    // A push against the way it already turns slows its wish to turn.
+    let along = if push * s.way >= 0.0 { natural } else { -natural }
+    s.natural = if is_turning { (s.natural + along).max(0.0) } else { natural }
+    // Towards its natural spin, by no more than `jolt` (given once its plan is fitted).
+    s.kick = if push.abs() > 1e-3 { (s.natural - s.turning()).clamp(0.0, jolt) } else { 0.0 }
+    s.turns = .None
+}
+
+/// How fast it turns its way.
+@inline priv fn Spin.turning(s: Spin) -> f32 { (s.rate * s.way).max(0.0) }
+
+/// A way to turn that lands on the target.
+@derive(Copy)
+priv struct SpinPlan {
+    /// The turn to make, radians.
+    delta: f32
+    /// Its constant acceleration, rad/s², and the fastest it comes to turn.
+    accel: f32
+    peak: f32
+    /// It slows to a stop exactly on the target and holds there.
+    stops: bool
+}
+
+/// The plan turning `delta` radians in `t` seconds from a rate `w` (both along the way it turns):
+/// at a constant acceleration, or, where that plan's rate would have to pass zero before `t`,
+/// stopping.
+priv fn SpinPlan.to(delta: f32, w: f32, t: f32) -> SpinPlan {
+    if delta >= w * t * 0.5 {
+        let accel = 2.0 * (delta - w * t) / (t * t)
+        SpinPlan { delta, accel, peak: w.max(w + accel * t), stops: false }
+    } else if delta > 1e-6 {
+        SpinPlan { delta, accel: -w * w / (2.0 * delta), peak: w, stops: true }
+    } else {
+        SpinPlan { delta, accel: if w > 1e-6 { -std.f32.INFINITY } else { 0.0 }, peak: w, stops: true }
+    }
+}
+
+/// The limits a body turns within.
+@derive(Copy)
+priv struct SpinLimits { rate: f32, accel: f32, keep: f32 }
+
+/// The plan to land on the target in `t` seconds, its acceleration within the limits.
+priv fn Spin.fit(mut s: Spin, t: f32, limits: SpinLimits) -> SpinPlan {
+    let w = s.turning()
+    let base = (s.way * (s.target - s.angle)).rem_euclid(std.f32.TAU)
+    // Just past the target (a stop that could not quite make it) is on it: never a whole
+    // turn more for a few degrees.
+    if std.f32.TAU - base < PAST { base = 0.0 }
+    let seconds = t.max(1e-4)
+    let best = SpinPlan.to(base, w, seconds)
+    let least = std.f32.INFINITY
+    let chosen: u64 = 0
+    let held = std.f32.INFINITY
+    let holding = best
+    for turns in 0u64..=MOST_TURNS {
+        let plan = SpinPlan.to(base + std.f32.TAU * turns.to_f32(), w, seconds)
+        let cost = plan.cost(s.natural, seconds, limits)
+        if cost < least {
+            least = cost
+            best = plan
+            chosen = turns
+        }
+        if s.turns == .Some(turns) {
+            held = cost
+            holding = plan
+        }
+    }
+    if s.turns is .Some(kept) && kept != chosen && least > held * SWITCH_SHARE - SWITCH_MARGIN {
+        best = holding
+        chosen = kept
+    }
+    s.turns = .Some(chosen)
+    s.left = best.delta
+    best.accel = best.accel.clamp(-limits.accel, limits.accel)
+    best
+}
+
+priv fn SpinPlan.cost(p: SpinPlan, natural: f32, seconds: f32, limits: SpinLimits) -> f32 {
+    let over = (p.accel.abs() / limits.accel - 1.0).max(0.0) + (p.peak / limits.rate - 1.0).max(0.0)
+    p.accel.abs() / limits.accel + limits.keep * (p.delta / seconds - natural).abs() / limits.rate + 8.0 * over
+}
+
+/// `dt` seconds on (`t` to touchdown), turning as the plan fitted says.
+priv fn Spin.step(mut s: Spin, dt: f32, t: f32, limits: SpinLimits) {
+    if s.kick > 0.0 {
+        // No faster than the plan it lands on turns on average.
+        let _ = s.fit(t, limits)
+        let w = s.turning()
+        s.rate = s.way * (s.left / t.max(1e-4)).clamp(w, w + s.kick)
+        s.kick = 0.0
+    }
+    let plan = s.fit(t, limits)
+    let step = dt.min(t.max(0.0))
+    if step <= 0.0 { return }
+    let w = s.turning()
+    let next = (w + plan.accel * step).clamp(0.0, limits.rate)
+    let turned = (w + next) * 0.5 * step
+    if plan.stops && turned >= s.left && w <= limits.accel * step {
+        // On the target, slow enough to stop there within the limit: stopped there.
+        turned = s.left.max(0.0)
+        next = 0.0
+    }
+    s.angle += s.way * turned
+    s.rate = s.way * next
+    s.left -= turned
+}
+
+/// A body's tumble: its pitch and roll as it flies.
+@derive(Copy, Eq, Show, Default)
+pub struct Tumble {
+    pitch: Spin = Spin {}
+    roll: Spin = Spin {}
+    /// 1: a person's.
+    inertia: f32 = 1.0
+    /// Seconds to touchdown as last fitted (0: down).
+    pub remaining: f32 = 0.0
+    /// It has touched down (or was never launched).
+    pub is_down: bool = true
+}
+
+/// A blow throws it: `push` (the impulse it was given, m/s, in the body's own axes: +X its
+/// left, +Y up, +Z ahead), to land lying at `lie` (pitch and roll, radians: [[Lie.angles]]),
+/// a body of `inertia` (1: a person; a heavier or larger body more). A push back (from ahead)
+/// pitches it back, a push on pitches it forward, a push to a side rolls it that way; a body
+/// already turning keeps the way it turns (a push against it lessens the spin it keeps to).
+/// Lifted again mid-air (a juggle hit), call it again: it re-plans from its angles and rates
+/// as they are, without a jump.
+pub fn Tumble.launch(mut t: Tumble, push: ig.math.Vec3, lie: [f32; 2], inertia: f32, spec: TumbleSpec) {
+    t.inertia = inertia.max(1e-3)
+    // Pushed back (−Z) it pitches back (negative about +X), never slower than `least`; pushed to
+    // its left (+X) its top goes left, rolling it negatively about +Z.
+    t.pitch.launch(lie[0], push.z, (spec.kick * push.z.abs()).max(spec.least) / t.inertia, spec.jolt)
+    t.roll.launch(lie[1], -push.x, spec.kick * push.x.abs() / t.inertia, spec.jolt)
+    t.is_down = false
+}
+
+/// Aim at another lie mid-air (the lie pose it will land in changed), keeping its spin.
+pub fn Tumble.retarget(mut t: Tumble, lie: [f32; 2]) {
+    t.pitch.target = lie[0]
+    t.roll.target = lie[1]
+    t.pitch.turns = .None
+    t.roll.turns = .None
+}
+
+/// `dt` seconds on, its flight now as `air` says: each angle re-fitted to land on its target
+/// at touchdown and turned along its plan; down, it holds where it came to and its spin dies
+/// away.
+pub fn Tumble.update(mut t: Tumble, dt: f32, air: Air, spec: TumbleSpec) {
+    let seconds = air.time_to_touchdown()
+    t.is_down = seconds <= 0.0
+    if t.is_down {
+        t.remaining = 0.0
+        let fade = ig.math.exp(-spec.ground * dt.max(0.0))
+        t.pitch.rate *= fade
+        t.roll.rate *= fade
+        return
+    }
+    let limits = SpinLimits { rate: spec.max_rate / t.inertia.sqrt(), accel: spec.max_accel / t.inertia, keep: spec.keep }
+    t.pitch.step(dt, seconds, limits)
+    t.roll.step(dt, seconds, limits)
+    t.remaining = (seconds - dt).max(0.0)
+}
+
+/// Its turn about its centre of mass (model space): rolled about its own length, then pitched
+/// about its left.
+pub fn Tumble.rotation(t: Tumble) -> ig.model.Quat { turn_x(t.pitch.angle).mul(turn_z(t.roll.angle)).normalize() }
+
+/// Its pitch and roll so far (radians, not wrapped).
+@inline pub fn Tumble.angles(t: Tumble) -> [f32; 2] { [t.pitch.angle, t.roll.angle] }
+
+/// How fast each turns (rad/s): pitch, roll.
+@inline pub fn Tumble.spin(t: Tumble) -> [f32; 2] { [t.pitch.rate, t.roll.rate] }

@@ -431,7 +431,7 @@ impl Sims {
 // ---------------------------------------------------------------------------------------------
 // Playing.
 
-use crate::eval::{Instance, Placed, Quality, Seen, birth, hash, in_frame, seed32};
+use crate::eval::{Instance, Placed, Quality, Seen, birth, hash, in_frame, seed32, spawned_in};
 use crate::inputs::Values;
 use crate::library::{Direction, Effect, Emitter, Layer, ShapeKind, What};
 
@@ -676,10 +676,11 @@ fn spawn(instance: &Instance, basis: &[[f32; 3]; 3], p: &Played, t0: f32, t1: f3
         births.extend((0..p.burst as u64).map(|i| (i, start)));
     }
     if p.rate > 0.0 && t1 > start {
-        let from = ((t0 - start) * p.rate).floor().max(0.0) as u64;
-        let to = ((t1 - start) * p.rate).floor() as u64;
-        // As the closed form spawns them: every spawn whose turn came before the window closed.
-        let last = ((p.end - start) * p.rate).floor() as u64;
+        let from = spawned_in(t0 - start, p.rate);
+        let to = spawned_in(t1 - start, p.rate);
+        // As the closed form spawns them: every spawn whose turn came before the window closed (of
+        // a rate past counting, as many as fill any pool).
+        let last = spawned_in(p.end - start, p.rate).min(from + 100_000);
         for k in from.saturating_sub(1)..=to.min(last) {
             let born = start + (k as f32 + hash(instance.seed, salt(p.index) + 7, k)) / p.rate;
             if born >= t0 && born < t1 {
@@ -1037,7 +1038,7 @@ pub(crate) fn hand_over(effect: &Effect, instance: &Instance, quality: Quality, 
         let rows = sims.gpu.rows.len() as u32;
         sims.gpu.rows.push(std::array::from_fn(|i| {
             let u = i as f32 / (integra_render::VFX_ROW - 1) as f32;
-            [e.size.at(u), e.alpha.at(u), e.glow.at(u), e.erosion.at(u)]
+            [e.size.at(u), e.alpha.at(u), e.glow.at(u), e.eaten(u)]
         }));
         sims.gpu.rows.push(std::array::from_fn(|i| {
             let c = e.color.at_with(i as f32 / (integra_render::VFX_ROW - 1) as f32, &values.colors);

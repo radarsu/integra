@@ -1,0 +1,559 @@
+/// `model turnaround`: a model from all sides in one picture, posed, under a portrait's light, with where its body's
+/// parts are beside it.
+namespace ig.cli
+
+/// What a turnaround's full-body views frame.
+@derive(Copy, Eq, cli.Value)
+pub enum FrameKind {
+    /// The standing frame while the pose stays in it; else all that the pose reaches (of a contact sheet's row, in all
+    /// its frames) and the ground under it.
+    Fit
+    /// Always the standing frame, following a jump's height.
+    Fixed
+}
+
+/// Which of a model's levels of detail is drawn.
+@derive(Copy, Eq, cli.Value)
+pub enum LevelKind {
+    /// The one the renderer picks by its size on screen.
+    Auto
+    /// Its whole mesh, however small.
+    Full
+    /// Its far level (its recipe's `far`), however close: to look at it.
+    Far
+}
+
+/// Render a recipe front, three-quarter, side, back and face into one PNG, under portrait lighting.
+///
+/// Key, fill, two rims, catchlights; `--portrait` for close-ups of the face. Writes `<name>.regions.json` beside it:
+/// each view's rect and its body regions (see `image crop`).
+@derive(cli.Command)
+priv struct TurnaroundArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+    /// Draw this packed asset of the recipe (`model pack`'s, one texture tier and format) instead of baking it.
+    ///
+    /// What a client is sent, its maps compressed as packed (decoded on the CPU where the GPU cannot sample the format).
+    @cli.Command(value_name: "FILE")
+    asset: Option<str>
+    /// Where to write the PNG.
+    ///
+    /// Default: next to the recipe, `<name>.turnaround.png`; of a sheet for every action, `<name>.actions.png`.
+    @cli.Command(value_name: "PNG")
+    out: Option<str>
+    /// Width of each view in pixels (views are 1.4 times as tall).
+    size: u32 = 384
+    /// rest, range, one of its poses, or with a style a state of the gait.
+    ///
+    /// range: range-of-motion poses for checking deformation, by phase (with `--frames 9` all of them), or one of them
+    /// by name: arms-down, arms-up, guard, arms-back, squat, kick, twist, stance. With a style: idle, a cycle by its
+    /// clip's name (walk, jog, run…), sprint, jump, fall, land, sequence (stand, run, jump, land, dash, stop) or cut
+    /// (run, reverse, cut left, stop: the facing turned as a game turns it).
+    pose: str = "rest"
+    /// An action name from --actions, or `all` for a key-pose overview.
+    @cli.Command(require: "actions")
+    action: Option<str>
+    /// Generic action-set JSON (clip paths relative to it).
+    @cli.Command(value_name: "FILE")
+    actions: Option<str>
+    /// Where in the state (0..1).
+    ///
+    /// The gait cycle (0: the left foot strikes), the jump (0: take-off, then push-off, flight and landing over 1.6 s),
+    /// the fall, the landing, the idle loop.
+    phase: f32 = 0.25
+    /// A gait style JSON file (and the clips it names) for every pose but rest.
+    @cli.Command(value_name: "FILE")
+    style: Option<str>
+    /// Ground speed (m/s) instead of the state's own.
+    speed: Option<f32>
+    /// Render this many phases (evenly from `--phase`, at most 240) as a contact sheet, one row per view.
+    frames: u32 = 1
+    /// Views for a contact sheet: front, three-quarter, side, back, face (default: side).
+    @cli.Command(delimiter: ",")
+    views: Vec<str>
+    /// Draw ink outlines.
+    outlines: bool
+    /// A portrait sheet instead: the head and shoulders close up from the front, three-quarter and side.
+    portrait: bool
+    /// Seconds of the motion leading into the pose to simulate cloth over (0: cloth skinned like the body).
+    settle: f32 = 1.5
+    /// Frame every view on one body region at full resolution instead.
+    ///
+    /// head, face, torso, hands, hand.l, hand.r, feet, foot.l, foot.r, arm.l, arm.r, leg.l, leg.r, body.
+    @cli.Command(conflicts: "portrait")
+    focus: Option<str>
+    /// fit (the default): the camera widens to keep a pose that leaves the standing frame in view; fixed: it stays.
+    frame: FrameKind = .Fit
+    /// Attachments drawn over it, posed by its bones (matched by name): recipes that `keep` only their hair or a mask.
+    @cli.Command(delimiter: ",", value_name: "RECIPE")
+    with: Vec<str>
+    /// Tint materials, by name, as a player's colours do: `hair=#cdc9c2,skin=#7a5442`.
+    @cli.Command(delimiter: ",", value_name: "MATERIAL=#rrggbb")
+    tint: Vec<str>
+    /// Against a plain sky of this colour with no floor, instead of the grey studio.
+    @cli.Command(value_name: "#rrggbb")
+    backdrop: Option<str>
+    /// Which level of detail to draw: as the renderer picks it (the default), the whole mesh, or the far level up close.
+    level: LevelKind = .Auto
+}
+
+pub fn turnaround(mut p: Program)
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+    } {
+    p.offer<TurnaroundArgs>("model turnaround") { a => try a.draw() }
+}
+
+/// A view: what it is called, how far the model is turned, degrees, and whether it is of the head.
+priv struct View { name: str, yaw: f32, is_close: bool = false }
+
+priv const VIEWS: [View; 5] = [
+    View { name: "front", yaw: 0.0 }, View { name: "three-quarter", yaw: 35.0 }, View { name: "side", yaw: 90.0 },
+    View { name: "back", yaw: 180.0 }, View { name: "face", yaw: 20.0, is_close: true },
+]
+
+/// The head and shoulders close up.
+priv const PORTRAIT_VIEWS: [View; 3] = [
+    View { name: "portrait front", yaw: 0.0, is_close: true },
+    View { name: "portrait three-quarter", yaw: 32.0, is_close: true },
+    View { name: "portrait side", yaw: 82.0, is_close: true },
+]
+
+/// Moments of a loop its rows are framed on.
+priv const LOOP_SAMPLES: u32 = 64
+
+/// How wide a view sees, radians.
+priv const FIELD: f32 = 24.0 * (std.f32.PI / 180.0)
+
+/// A model drawn over the turnaround's: per bone of its own, the model's of that name and the joint at rest (it follows
+/// the model's joint).
+priv struct Attachment {
+    model: ig.render.ModelId
+    bones: Vec<Option<(u64, ig.math.Vec3)>>
+    tints: Vec<ig.render.MaterialTint>
+}
+
+/// A material's name and the colour it is tinted.
+priv struct NamedTint { name: str, color: ig.math.Vec3 }
+
+/// What every sheet of a turnaround is drawn from.
+priv struct Turntable {
+    baked: ig.model.Baked
+    bake_ms: f64
+    /// How its maps were had.
+    surface: str
+    model: ig.render.ModelId
+    tints: Vec<ig.render.MaterialTint>
+    attachments: Vec<Attachment>
+    /// Per vertex, the regions it is of.
+    masks: Vec<u16>
+    /// The region every view frames.
+    focus: Option<u64>
+    /// The plain sky's colour.
+    backdrop: Option<ig.math.Vec3>
+}
+
+priv fn color_of(hex: str, what: str) -> ig.math.Vec3 fails { Failed } {
+    ig.math.hex_linear(hex) catch { why => fail Failed { why: "$what: $why" } }
+}
+
+priv fn tints_of(asked: [NamedTint], baked: ig.model.Baked) -> Vec<ig.render.MaterialTint> {
+    let out: Vec<ig.render.MaterialTint> = []
+    for t in asked {
+        if baked.materials.find_index({ m => m.name == t.name }) is .Some(i) {
+            out.push(ig.render.MaterialTint { material: i.to_u8(), color: t.color })
+        }
+    }
+    out
+}
+
+/// A packed asset as a client has it: its model, its maps as the renderer takes them (block-compressed where the GPU
+/// samples the format, else decoded on the CPU), and which.
+priv fn packed(
+    path: str, r: ig.render.Renderer
+) -> (ig.model.Baked, ig.render.Prepared, str) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let bytes = read_bytes(path)?
+    let decoded = ig.model.decode_asset(bytes) catch { why => fail Failed { why: "$path: ${why.why}" } }
+    let blocks = decoded.blocks.take()
+    let baked = decoded.assemble() catch { why => fail Failed { why: "$path: ${why.why}" } }
+    let prepared = ig.render.Prepared.of(baked)
+    let .Some(b) = move blocks else {
+        let size = match baked.textures { .Some(t) => std.num.max(t.width, t.height), .None => 0 }
+        return (baked, prepared, "rgba8 $size")
+    }
+    let what = "${b.format.name()} ${std.num.max(b.width, b.height)}"
+    if r.core.decodes(b.format) {
+        prepared.surface = .None
+        prepared.compressed = .Some(b)
+        return (baked, prepared, "$what, sampled compressed")
+    }
+    prepared.surface = .Some(ig.assets.decompress(b))
+    (baked, prepared, "$what, decoded on the CPU (the adapter cannot sample it)")
+}
+
+priv fn TurnaroundArgs.studio(
+    a: TurnaroundArgs, mut r: ig.render.Renderer
+) -> Turntable needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let backdrop: Option<ig.math.Vec3> = .None
+    if a.backdrop is .Some(hex) { backdrop = .Some(color_of(hex, "--backdrop $hex")?) }
+    let tints: Vec<NamedTint> = []
+    for t in a.tint {
+        let pair = std.text.split_once(t, "=") catch { _ => fail Failed { why: "--tint $t: MATERIAL=#rrggbb" } }
+        tints.push(NamedTint { name: pair.before.clone(), color: color_of(pair.after, "--tint $t")? })
+    }
+    let focus: Option<u64> = .None
+    if a.focus is .Some(name) {
+        focus = REGIONS.find_index({ r => r == name })
+        if focus.is_none() { fail Failed { why: "unknown --focus `$name` (${std.text.join(REGIONS.to_vec(), ", ")})" } }
+    }
+    let bake_ms = 0.0
+    let (baked, prepared, surface) = if a.asset is .Some(path) { packed(path, r)? } else {
+        let (made, ms) = timed_bake(a.recipe)?
+        bake_ms = ms
+        let ready = ig.render.Prepared.of(made)
+        (made, ready, "baked")
+    }
+    match a.level {
+        .Auto => {},
+        .Full => { baked.far = .None },
+        // Straying nothing, it stands in for the whole mesh at any distance.
+        .Far => {
+            let .Some(far) = baked.far.take() else {
+                fail Failed { why: "${a.recipe}: no far level (`far` in its recipe)" }
+            }
+            far.error = 0.0
+            baked.far = .Some(far)
+        },
+    }
+    let attachments: Vec<Attachment> = []
+    for path in a.with {
+        let worn = bake(path)?
+        let bones: Vec<Option<(u64, ig.math.Vec3)>> = []
+        for b in worn.skeleton.bones {
+            bones.push(match baked.skeleton.find(b.name) { .Some(i) => .Some((i, b.at)), .None => .None })
+        }
+        let model = r.meshes.models.upload(mut r.core, worn)
+        attachments.push(Attachment { model, bones, tints: tints_of(tints, worn) })
+    }
+    let model = r.meshes.models.upload_prepared(mut r.core, baked, prepared)
+    let own = tints_of(tints, baked)
+    let parts = masks(baked)
+    Turntable { baked, bake_ms, surface, model, tints: own, attachments, masks: parts, focus, backdrop }
+}
+
+priv fn TurnaroundArgs.draw(
+    a: TurnaroundArgs
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    let size = std.num.clamp(a.size, 64, 2048)
+    let choice = PoseChoice {
+        action: a.action.clone(), actions: a.actions.clone(), name: a.pose.clone(), phase: a.phase
+        style: a.style.clone(), speed: a.speed, frames: std.num.clamp(a.frames, 1, 240), views: a.views.clone()
+        is_portrait: a.portrait, settle: a.settle.max(0.0).min(30.0)
+    }
+    let r = open_renderer(size, panel_height(size), ig.render.Settings {})?
+    let studio = a.studio(mut r)?
+    let is_each = choice.frames > 1 && a.action is .Some(name) && name == "all"
+    let kind = if is_each { "actions.png" } else { "turnaround.png" }
+    let out = a.out.clone() ?? std.path.with_extension(a.recipe, kind) ?? "${a.recipe}.$kind"
+    if !is_each {
+        let told = a.sheet(mut r, studio, choice, out)?
+        told.push(("surface", ig.kernel.json_str(studio.surface)))
+        r.close()
+        return ig.kernel.json_object(told)
+    }
+    // A sheet for every action, then all of them on one.
+    let sheets: Vec<std.json.Value> = []
+    let folder = std.path.parent(out) ?? ""
+    for action in choice.action_set("--action all")?.actions {
+        let file = std.path.join(folder, "${file_stem(out)}-${action.name}.png")
+        let one = PoseChoice { action: .Some(action.name.clone()), ..choice.clone() }
+        sheets.push(ig.kernel.json_object(a.sheet(mut r, studio, one, file)?))
+    }
+    sheets.push(ig.kernel.json_object(a.sheet(mut r, studio, PoseChoice { frames: 1, ..choice.clone() }, out)?))
+    r.close()
+    ig.kernel.json_object([("sheets", ig.kernel.json_list(sheets)), ("surface", ig.kernel.json_str(studio.surface))])
+}
+
+@inline priv fn panel_height(width: u32) -> u32 { (width.to_f32() * 1.4).round().to_u32() }
+
+/// What a sheet shows: its views, and the moments of each.
+priv struct Shots {
+    views: Vec<View>
+    phases: Vec<f32>
+    /// An overview's actions, one to a moment; none in any other sheet.
+    names: Vec<str>
+    /// Of an action that loops.
+    is_loop: bool
+}
+
+/// Of one moment, the views side by side; of several, a row a view.
+///
+/// A looping action's sheet may start past its first loop (`--phase 1`: a whole loop after the blend-in from idle;
+/// `--phase 2`: the loop after that), so its seam can be watched; one that ends stops at its end.
+priv fn Shots.of(c: PoseChoice, is_focused: bool) -> Shots needs { std.sys.Fs } fails { Failed } {
+    let phases: Vec<f32> = []
+    let names: Vec<str> = []
+    let is_loop = false
+    if c.action is .Some(name) {
+        if name == "all" {
+            let set = c.action_set("--action all")?
+            if set.actions.is_empty() { fail Failed { why: "${c.actions ?? ""}: no actions to draw" } }
+            for a in set.actions {
+                let at = if a.clip.event("key") is .Some(t) { t / a.spec.rate } else {
+                    (a.clip.event("release") ?? 0.0) / a.spec.rate + 0.12
+                }
+                phases.push(at / action_seconds(a))
+                names.push(a.name.clone())
+            }
+        } else {
+            let set = c.action_set("--action")?
+            if set.index(name) is .Some(i) { is_loop = set.actions[i].clip.looping }
+            for i in 0..c.frames {
+                let along = if c.frames > 1 { i.to_f32() / (c.frames - 1).to_f32() } else { 0.0 }
+                let phase = (c.phase + along).max(0.0)
+                phases.push(if is_loop { phase } else { phase.min(1.0) })
+            }
+        }
+    } else {
+        for i in 0..c.frames { phases.push(c.phase + i.to_f32() / c.frames.to_f32()) }
+    }
+    let is_still = phases.len() == 1
+    let views: Vec<View> = []
+    if c.is_portrait && is_still {
+        for v in PORTRAIT_VIEWS { views.push(v.clone()) }
+    } else if is_still && !(is_focused && !c.views.is_empty()) {
+        // Focused on a region, the head close up says nothing more: the four sides.
+        for v in VIEWS { if !(is_focused && v.is_close) { views.push(v.clone()) } }
+    } else {
+        let asked: Vec<str> = if c.views.is_empty() { ["side"] } else { c.views.clone() }
+        for name in asked {
+            let .Some(i) = VIEWS.find_index({ v => v.name == name }) else { fail Failed { why: "unknown view `$name`" } }
+            views.push(VIEWS[i].clone())
+        }
+    }
+    Shots { views, phases, names, is_loop }
+}
+
+/// A moment's figure, and its vertices in model space: what regions are projected from and framings fit.
+priv struct Moment { figure: Settled, points: Vec<ig.math.Vec3> }
+
+priv fn View.turn(v: View) -> ig.model.Quat { ig.model.Quat.from_axis_angle(ig.math.Vec3.UP, radians(v.yaw)) }
+
+priv fn View.place(v: View, m: Moment) -> ig.model.Rigid {
+    ig.model.Rigid { rotation: v.turn(), translation: ig.math.vec3(0.0, m.figure.height, 0.0) }
+}
+
+/// The rest figure's low side and height, metres.
+priv fn Turntable.stature(s: Turntable) -> (f32, f32) {
+    (s.baked.bounds.min.y, (s.baked.bounds.max.y - s.baked.bounds.min.y).max(0.1))
+}
+
+/// How far off a frame `height` tall fills the view.
+@inline priv fn away_for(height: f32) -> f32 { height * 0.5 / ig.math.tan(FIELD * 0.5) }
+
+/// The standing frame: the whole rest figure, from a little above its middle.
+priv fn Turntable.standing(s: Turntable) -> Framing {
+    let (low, height) = s.stature()
+    Framing { focus: ig.math.vec3(0.0, low + height * 0.5, 0.0), distance: away_for(height * 1.12) }
+}
+
+/// One framing for all of a full-body view's moments, so that motion stays comparable: the standing frame (unmoving, so
+/// a jump is seen rising off the ground) while everything is in it, else what frames every pose and the ground under
+/// them; and which it is. A loop's are framed on its whole second round, `round`, rather than on the sheet's own
+/// moments: every sheet of it gets the same camera, so sheets offset in phase interleave into one steady sequence.
+priv fn Turntable.row_framing(
+    s: Turntable, view: View, moments: [Moment], round: [Vec<ig.math.Vec3>], width: u32, height: u32
+) -> (Framing, str) {
+    let seen: Vec<ig.math.Vec3> = []
+    let turn = view.turn()
+    for points in round { for p in points { seen.push(turn.rotate(p)) } }
+    if round.is_empty() {
+        for m in moments {
+            let place = view.place(m)
+            for p in m.points { seen.push(place.apply(p)) }
+        }
+    }
+    let still = s.standing()
+    if Lens.new(still.camera(FIELD), width, height).sees_all(seen, 0.02) { return (still, "standing") }
+    let (left, right, front): (f32, f32, f32) = (std.f32.MAX, -std.f32.MAX, 0.0)
+    for p in seen {
+        left = left.min(p.x)
+        right = right.max(p.x)
+        front = front.max(p.z)
+    }
+    let (low, _) = s.stature()
+    seen.push(ig.math.vec3(left, low, front))
+    seen.push(ig.math.vec3(right, low, front))
+    (fit(seen, FIELD, width.to_f32() / height.to_f32(), 0.04, 0.2), "fitted")
+}
+
+/// Everything of the region `bit` framed, in every view the model has of it.
+priv fn Turntable.region_framing(
+    s: Turntable, view: View, m: Moment, bit: u64, aspect: f32, recipe: str
+) -> Framing fails { Failed } {
+    let place = view.place(m)
+    let part: Vec<ig.math.Vec3> = []
+    for i in 0..std.num.min(m.points.len(), s.masks.len()) {
+        if s.masks[i] >> bit.to_u16() & 1 == 1 { part.push(place.apply(m.points[i])) }
+    }
+    if part.is_empty() { fail Failed { why: "$recipe: the model has no `${REGIONS[bit]}` region" } }
+    fit(part, FIELD, aspect, 0.12, 0.06)
+}
+
+/// The posed head close up (a portrait's, from brow to collarbones, centred a little above the eyes), or the standing
+/// frame where there is no head or the view is not of it, following a jump.
+priv fn Turntable.close_framing(s: Turntable, view: View, m: Moment, is_portrait: bool) -> Framing {
+    let lift = ig.math.vec3(0.0, m.figure.height, 0.0)
+    if view.is_close && s.baked.skeleton.find("head") is .Some(h) {
+        let head = view.turn().rotate(m.figure.pose.bone_transforms(s.baked.skeleton)[h].translation)
+        let (above, tall): (f32, f32) = if is_portrait { (0.075, 0.36) } else { (0.1, 0.42) }
+        return Framing { focus: ig.math.vec3(head.x, head.y + above, head.z).add(lift), distance: away_for(tall) }
+    }
+    let still = s.standing()
+    Framing { focus: still.focus.add(lift), distance: still.distance }
+}
+
+/// The skinning of an attachment on a model whose joints are posed so; what follows no bone of it stays put.
+priv fn Attachment.skinning(a: Attachment, joints: [ig.model.Rigid]) -> Vec<ig.model.Rigid> {
+    [match b {
+        .Some((i, at)) => joints[i].then(ig.model.Rigid {
+            rotation: ig.model.Quat.IDENTITY, translation: ig.math.Vec3.ZERO.sub(at)
+        }),
+        .None => ig.model.Rigid.IDENTITY,
+    } for b in a.bones]
+}
+
+/// The picture of a moment from `camera`.
+priv fn Turntable.panel(
+    s: Turntable, mut r: ig.render.Renderer, m: Moment, place: ig.model.Rigid, camera: ig.render.Camera, outlines: bool
+) -> Image needs { ig.gpu.Driver } fails { Failed } {
+    let lighting = ig.render.Lighting.portrait()
+    let floor: Vec<ig.render.Instance> = []
+    if s.backdrop is .Some(color) {
+        lighting.sky.zenith = color
+        lighting.sky.horizon = color
+        lighting.sky.ground = color
+    } else {
+        // A neutral studio floor, wide enough to read as a horizon, catching the key light's shadow.
+        let (low, _) = s.stature()
+        floor.push(ig.render.Instance {
+            roughness: 0.65, ..ig.render.Instance.new(
+                ig.math.vec3(0.0, low - 0.05, 0.0), ig.math.vec3(30.0, 0.05, 30.0), ig.math.vec3(0.2, 0.2, 0.21)
+            )
+        })
+    }
+    let transform = place.to_mat4()
+    let bones = skinned(m.figure.pose, s.baked)
+    let joints = m.figure.pose.bone_transforms(s.baked.skeleton)
+    let worn: Vec<Vec<ig.model.Rigid>> = [a.skinning(joints) for a in s.attachments]
+    let cloth: Vec<ig.model.Vertex> = match m.figure.cloth { .Some(c) => c.clone(), .None => [] }
+    let none: Vec<ig.model.Vertex> = []
+    let models: Vec<ig.render.ModelInstance> = [ig.render.ModelInstance {
+        model: s.model, transform, bones: bones[..], tints: s.tints[..], cloth: cloth[..]
+    }]
+    for i in 0..s.attachments.len() {
+        let a = s.attachments[i]
+        models.push(ig.render.ModelInstance {
+            model: a.model, transform, bones: worn[i][..], tints: a.tints[..], cloth: none[..]
+        })
+    }
+    let laid = Laid {}
+    picture_of(mut r, ig.render.Frame {
+        boxes: floor, models, outlines, time: 0.0, wind: ig.math.Vec2.ZERO, ..laid.frame(camera, lighting)
+    })?
+}
+
+/// A sheet of `c` into `out`, and what is told of it.
+priv fn TurnaroundArgs.sheet(
+    a: TurnaroundArgs, mut r: ig.render.Renderer, s: Turntable, c: PoseChoice, out: str
+) -> Vec<(str, std.json.Value)>
+    needs { std.sys.Fs, std.sys.Clock, ig.gpu.Driver } fails { Failed } {
+    let shots = Shots.of(c, s.focus.is_some())?
+    let began = std.sys.Clock.now()
+    let moments: Vec<Moment> = []
+    let one = c.clone()
+    for i in 0..shots.phases.len() {
+        if !shots.names.is_empty() { one.action = .Some(shots.names[i].clone()) }
+        let figure = one.settled(s.baked, shots.phases[i])?
+        let points = posed(s.baked, figure.pose, match figure.cloth { .Some(v) => .Some(v[..]), .None => .None })
+        moments.push(Moment { figure, points })
+    }
+    let settled_ms = milliseconds(began)
+    // A loop's whole second round, its cloth skinned.
+    let round: Vec<Vec<ig.math.Vec3>> = []
+    if shots.is_loop {
+        let still = PoseChoice { settle: 0.0, ..c.clone() }
+        for i in 0..LOOP_SAMPLES {
+            round.push(posed(
+                s.baked, still.settled(s.baked, 1.0 + i.to_f32() / LOOP_SAMPLES.to_f32())?.pose, .None
+            ))
+        }
+    }
+
+    let size = r.size()
+    let aspect = size.width.to_f32() / size.height.to_f32()
+    let began = std.sys.Clock.now()
+    let is_still = moments.len() == 1
+    let (columns, rows) = if is_still { (shots.views.len(), 1u64) } else { (moments.len(), shots.views.len()) }
+    let sheet = Image.filled(size.width * columns.to_u32(), size.height * rows.to_u32(), [0, 0, 0, 0])
+    let cells: Vec<Cell> = []
+    let framed: Vec<(str, std.json.Value)> = []
+    for v in 0..shots.views.len() {
+        let view = shots.views[v]
+        let shared: Option<Framing> = .None
+        if !view.is_close && s.focus.is_none() && a.frame is .Fit {
+            let (framing, how) = s.row_framing(view, moments, round, size.width, size.height)
+            framed.push((view.name.clone(), ig.kernel.json_str(how)))
+            shared = .Some(framing)
+        }
+        for m in 0..moments.len() {
+            let framing = if s.focus is .Some(bit) { s.region_framing(view, moments[m], bit, aspect, a.recipe)? } else {
+                shared ?? s.close_framing(view, moments[m], c.is_portrait)
+            }
+            let camera = framing.camera(FIELD)
+            let place = view.place(moments[m])
+            let (column, row) = if is_still { (v.to_u32(), 0u32) } else { (m.to_u32(), v.to_u32()) }
+            let rect: [u32; 4] = [column * size.width, row * size.height, size.width, size.height]
+            sheet.blit(s.panel(mut r, moments[m], place, camera, a.outlines)?, rect[0], rect[1])
+            let name = if view.name.starts_with("portrait ") { view.name.replace("portrait ", "") } else { view.name.clone() }
+            let phase = if c.action.is_some() { shots.phases[m] } else { shots.phases[m].rem_euclid(1.0) }
+            cells.push(Cell {
+                name: if is_still { name.clone() } else { "$name/$m" }, view: name
+                frame: if is_still { .None } else { .Some(m.to_u32()) }, phase: if is_still { .None } else { .Some(phase) }
+                action: if shots.names.is_empty() { .None } else { .Some(shots.names[m].clone()) }, rect
+                camera: CameraInfo.of(camera)
+                regions: project(moments[m].points, s.masks, place, Lens.new(camera, size.width, size.height), rect)
+            })
+        }
+    }
+    let render_ms = milliseconds(began)
+    sheet.save(out)?
+    let regions = Sheet { image: file_name(out), size: [sheet.width, sheet.height], cells }
+    let file = regions.write(out)?
+
+    let told = bake_told(a.recipe, s.baked, s.bake_ms)
+    told.push(("out", ig.kernel.json_str(out)))
+    told.push(("pose", ig.kernel.json_str(c.name)))
+    told.push(("action", json_text_or_null(c.action)))
+    told.push(("actions", json_strs(shots.names)))
+    let phases: Vec<f32> = [if c.action.is_some() { p } else { p.rem_euclid(1.0) } for p in shots.phases]
+    told.push(("phases", json_f32s(phases)))
+    let names: Vec<str> = [v.name.clone() for v in shots.views]
+    told.push(("views", json_strs(names)))
+    told.push(("frame", if s.focus is .Some(bit) {
+        ig.kernel.json_object([("focus", ig.kernel.json_str(REGIONS[bit]))])
+    } else if a.frame is .Fixed { ig.kernel.json_str("fixed") } else {
+        ig.kernel.json_object([("fit", ig.kernel.json_object(framed))])
+    }))
+    told.push(("regions", ig.kernel.json_object([("file", ig.kernel.json_str(file)), ("cells", regions.cells_told())])))
+    told.append_move(drawn_by(r))
+    told.push(("render_ms", json_tenths(render_ms)))
+    if s.baked.cloth.is_some() {
+        told.push(("cloth_settle", ig.kernel.json_object([
+            ("seconds", json_f32(c.settle)), ("ms", json_tenths(settled_ms))
+        ])))
+    }
+    told
+}

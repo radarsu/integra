@@ -1,0 +1,293 @@
+/// What a world's tick costs, rule by rule: the table every metered tick is put in, by whoever steps the world (a
+/// server for every level it hosts, a tool replaying a run, a bench).
+///
+/// What is timed: the kernel's metered step reads its caller's clock once when the step begins and once after each
+/// thing that ran: the input's ops ([[OPS]]) and every system whose turn came (a guarded one skipped that tick is not
+/// timed and cost nothing). Whoever steps the world times what it does around the step the same way (a server:
+/// deciding the input, the world's hash, the recording...) and names those parts when it makes the table. Every
+/// reading ends one part and begins the next, so the parts of a tick add up to the tick.
+///
+/// What the table keeps, for every system and every part: a [[Histogram]] of what it cost on each tick it ran, in
+/// nanoseconds, since the table was made and of the current window, and beside them how many ticks were put in and
+/// what each cost whole.
+///
+/// What putting a tick in costs: a count in a histogram for everything that ran, a line of memory each, which the
+/// step that came between has pushed out of the processor's nearest cache. So whoever steps a world tick after tick,
+/// always, keeps its ticks in a [[CostBatch]] (a few words a tick, one after the other) and puts them in the table
+/// together when the batch is full, or when the table is read: the same counts in about half the time. It is also
+/// what a thread that owns its worlds sends to the one that owns the tables.
+///
+/// A line's `share` is its part of everything the table timed. A system's time is everything it did, shared services
+/// included: a rule that asks the terrain or the spatial index pays for the question, so taking a rule out saves at
+/// most its line, and less where another rule then asks the same thing first (a cache it had warmed).
+namespace ig.host
+
+/// The line of the input's ops, applied before the systems.
+pub const OPS: str = "ops"
+
+/// Since when a table is read.
+@derive(Copy, Eq, Show)
+pub enum Span {
+    /// Since the table was made.
+    Start
+    /// Since the last [[Costs.end_window]].
+    Window
+}
+
+/// How much of a [[CostBatch]]'s word a system's time takes (ns: under five hours), below its place.
+priv const SPENT_BITS: u64 = 44
+priv const SPENT: u64 = (1 << SPENT_BITS) - 1
+/// How many words make a batch full: a few thousand counts, in memory the nearest cache holds.
+priv const BATCH_FULL: u64 = 2048
+
+/// The ticks of one world not yet in a table: for each, how many systems ran, a word for each (its place and what it
+/// cost), the ops, and every part.
+@derive(Default)
+pub struct CostBatch { priv words: Vec<u64> = [] }
+
+/// One tick, as [[Costs.tick]] takes it. True once the batch is full: it is then to be put in its table
+/// ([[Costs.settle]]).
+pub fn CostBatch.tick(mut b: CostBatch, step: ig.kernel.StepCosts, parts: [u64]) -> bool {
+    b.words.push(step.systems.len())
+    for c in step.systems { b.words.push(c.system << SPENT_BITS | std.num.min(c.spent, SPENT)) }
+    b.words.push(step.ops)
+    for part in parts { b.words.push(part) }
+    b.words.len() >= BATCH_FULL
+}
+
+/// The costs of every tick put in, by system and by part.
+pub struct Costs {
+    /// Every line's name: the game's systems in their order, [[OPS]], then the parts.
+    names: Vec<str>
+    systems: u64
+    /// What each cost each tick it ran, as `names`, and last each tick's whole: in the windows that ended, and in the
+    /// current one (the only one written to as ticks come in).
+    priv ended: Vec<Histogram>
+    priv window: Vec<Histogram>
+    priv ticks_ended: u64 = 0
+    priv ticks_window: u64 = 0
+}
+
+/// One line of a table: a system or a part, and what it cost.
+@derive(Eq, Show)
+pub struct CostLine {
+    name: str
+    /// A system of the game (a rule); otherwise another part of the tick.
+    rule: bool
+    /// How many ticks it ran on.
+    ran: u64
+    /// Everything it cost, ns.
+    spent: u64
+    /// Microseconds a tick, over every tick of the table (zero where it did not run).
+    mean: f64
+    p95: f64
+    p99: f64
+    max: f64
+    /// Its part of everything the table timed.
+    share: f64
+}
+
+/// ns as µs, to the nanosecond.
+priv fn microseconds(ns: f64) -> f64 { ns.round() / 1000.0 }
+
+priv fn share_of(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { (part.to_f64() / whole.to_f64() * 10_000.0).round() / 10_000.0 }
+}
+
+/// A table for worlds of `game`, whose stepper times `parts` beside the step (in the order it gives them to
+/// [[Costs.tick]]).
+pub fn Costs.new<S, C>(game: ig.kernel.Game<S, C>, parts: Vec<str>) -> Costs {
+    Costs.of([step.name.clone() for step in game.steps], parts)
+}
+
+fn Costs.of(move names: Vec<str>, parts: Vec<str>) -> Costs {
+    let systems = names.len()
+    names.push(OPS.clone())
+    for part in parts { names.push(part.clone()) }
+    let lines = names.len() + 1
+    Costs { names, systems, ended: [Histogram.new() for _ in 0..lines], window: [Histogram.new() for _ in 0..lines] }
+}
+
+/// One tick: its step as the kernel metered it, and the stepper's own parts (as named in [[Costs.new]]; 0: the part
+/// did not run), in nanoseconds.
+pub fn Costs.tick(
+    mut t: Costs, step: ig.kernel.StepCosts, parts: [u64]
+) requires parts.len() == t.names.len() - t.systems - 1 {
+    let whole: u64 = 0
+    for c in step.systems {
+        t.window[c.system].record(c.spent)
+        whole += c.spent
+    }
+    t.end_tick(whole, step.ops, parts)
+}
+
+/// The rest of a tick whose systems cost `whole`.
+priv fn Costs.end_tick(mut t: Costs, whole: u64, ops: u64, parts: [u64]) {
+    if ops > 0 { t.window[t.systems].record(ops) }
+    let all = whole + ops
+    for i in 0..parts.len() {
+        if parts[i] > 0 { t.window[t.systems + 1 + i].record(parts[i]) }
+        all += parts[i]
+    }
+    t.window[t.names.len()].record(all)
+    t.ticks_window += 1
+}
+
+/// Every tick of `batch` (kept with the parts this table was made for), which is then empty.
+pub fn Costs.settle(mut t: Costs, mut batch: CostBatch) {
+    let parts = t.names.len() - t.systems - 1
+    let at: u64 = 0
+    while at < batch.words.len() {
+        let end = at + 1 + batch.words[at]
+        let whole: u64 = 0
+        for word in batch.words[at + 1..end] {
+            t.window[word >> SPENT_BITS].record(word & SPENT)
+            whole += word & SPENT
+        }
+        t.end_tick(whole, batch.words[end], batch.words[end + 1..end + 1 + parts])
+        at = end + 1 + parts
+    }
+    batch.words.clear()
+}
+
+/// The costliest `most` lines of one tick, the costliest first, ns each: what a slow tick is put down to.
+pub fn Costs.costliest(t: Costs, step: ig.kernel.StepCosts, parts: [u64], most: u64) -> Vec<(str, u64)> {
+    let lines = [(t.names[c.system].clone(), c.spent) for c in step.systems if c.spent > 0]
+    if step.ops > 0 { lines.push((OPS.clone(), step.ops)) }
+    for i in 0..parts.len() { if parts[i] > 0 { lines.push((t.names[t.systems + 1 + i].clone(), parts[i])) } }
+    lines.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    lines.truncate(std.num.min(most, lines.len()))
+    lines
+}
+
+/// How many ticks were put in.
+pub fn Costs.ticks(t: Costs, span: Span) -> u64 { t.ticks_window + (if span == .Start { t.ticks_ended } else { 0 }) }
+
+/// Everything timed, ns.
+pub fn Costs.spent(t: Costs, span: Span) -> u64 {
+    let whole = t.names.len()
+    t.window[whole].sum + (if span == .Start { t.ended[whole].sum } else { 0 })
+}
+
+/// What line `i` cost.
+priv fn Costs.over(t: Costs, i: u64, span: Span) -> Histogram {
+    let all = Histogram.new()
+    if span == .Start { all.merge(t.ended[i]) }
+    all.merge(t.window[i])
+    all
+}
+
+/// Every line that ran, the costliest first.
+pub fn Costs.lines(t: Costs, span: Span) -> Vec<CostLine> {
+    let (ticks, whole) = (t.ticks(span), t.spent(span))
+    let lines: Vec<CostLine> = []
+    for i in 0..t.names.len() {
+        let h = t.over(i, span)
+        if h.count == 0 { continue }
+        lines.push(CostLine {
+            name: t.names[i].clone(), rule: i < t.systems, ran: h.count, spent: h.sum,
+            mean: microseconds(h.sum.to_f64() / std.num.max(ticks, 1).to_f64()),
+            p95: microseconds(h.quantile_among(0.95, ticks).to_f64()),
+            p99: microseconds(h.quantile_among(0.99, ticks).to_f64()), max: microseconds(h.max.to_f64()),
+            share: share_of(h.sum, whole),
+        })
+    }
+    lines.sort_by { a, b => b.spent.cmp(a.spent).then(a.name.cmp(b.name)) }
+    lines
+}
+
+/// The whole tick of a world, µs.
+pub fn Costs.whole(t: Costs, span: Span) -> Summary { t.over(t.names.len(), span).summary(1000.0) }
+
+/// What each value of a line is, as [[Costs.report]] tells it.
+pub const COST_COLUMNS: [str; 9] = [
+    "name", "kind", "ran", "mean_us", "p95_us", "p99_us", "max_us", "share", "share_of_all"
+]
+
+priv fn CostLine.kind(l: CostLine) -> str { if l.rule { "rule" } else { "part" } }
+
+/// Its values as [[COST_COLUMNS]] names them; `all` is what the last is a share of (ns: every table of a server
+/// together).
+priv fn CostLine.row(l: CostLine, all: u64) -> Vec<std.json.Value> {
+    let out = [ig.kernel.json_str(l.name), ig.kernel.json_str(l.kind()), std.json.Value.from_u64(l.ran)]
+    for x in [l.mean, l.p95, l.p99, l.max, l.share, share_of(l.spent, all)] { out.push(std.json.Value.from_f64(x)) }
+    out
+}
+
+/// The table as JSON: how many ticks, what a tick cost whole (µs), its share of `all` (ns: every table of a server
+/// together; this table's own [[Costs.spent]] where it stands alone), and every line that ran, the costliest first:
+/// objects, or with `compact` lists under the names of their columns.
+pub fn Costs.report(t: Costs, span: Span, all: u64, compact: bool) -> std.json.Value {
+    let names = [ig.kernel.json_str(name) for name in COST_COLUMNS]
+    let parts: Vec<std.json.Value> = []
+    for line in t.lines(span) {
+        let row = line.row(all)
+        parts.push(
+            if compact {
+                ig.kernel.json_list(row)
+            } else {
+                ig.kernel.json_object([(COST_COLUMNS[i], row[i].clone()) for i in 0..row.len()])
+            }
+        )
+    }
+    let out: Vec<(str, std.json.Value)> = [
+        ("ticks", std.json.Value.from_u64(t.ticks(span))), ("tick_us", t.whole(span).value()),
+        ("share_of_all", std.json.Value.from_f64(share_of(t.spent(span), all)))
+    ]
+    if compact { out.push(("columns", ig.kernel.json_list(names))) }
+    out.push(("parts", ig.kernel.json_list(parts)))
+    ig.kernel.json_object(out)
+}
+
+/// The current window ends: what it held is kept with the windows before it.
+pub fn Costs.end_window(mut t: Costs) {
+    for i in 0..t.window.len() {
+        if t.window[i].count == 0 { continue }
+        t.ended[i].merge(t.window[i])
+        t.window[i].clear()
+    }
+    t.ticks_ended += t.ticks_window
+    t.ticks_window = 0
+}
+
+/// `lines` as a table for people: µs a tick and the share of the whole, in the order they are given; lines under
+/// `least` of the whole are left out and counted in a last line.
+pub fn cost_table(lines: Vec<CostLine>, ticks: u64, least: f64) -> str {
+    let width: u64 = 6
+    for l in lines { if l.share >= least { width = std.num.max(width, l.name.len()) } }
+    let out = ""
+    put_cost_row(mut out, width, "name", "kind", ["ran %", "mean µs", "p95 µs", "p99 µs", "max µs", "share %"])
+    let (rest, mean, share): (u64, f64, f64) = (0, 0.0, 0.0)
+    for l in lines {
+        if l.share < least {
+            rest += 1
+            mean += l.mean
+            share += l.share
+            continue
+        }
+        let ran = std.text.fmt_f64_fixed(l.ran.to_f64() / std.num.max(ticks, 1).to_f64() * 100.0, 1)
+        put_cost_row(
+            mut out, width, l.name, l.kind(),
+            [ran, cents(l.mean), cents(l.p95), cents(l.p99), cents(l.max), cents(l.share * 100.0)]
+        )
+    }
+    if rest > 0 {
+        put_cost_row(mut out, width, "($rest more)", "", ["", cents(mean), "", "", "", cents(share * 100.0)])
+    }
+    out
+}
+
+priv fn cents(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+/// A row of the table: the ticks it ran on, four times, the share.
+priv fn put_cost_row(mut out: str, width: u64, name: str, kind: str, cells: Vec<str>) {
+    let blank = std.text.Char(32)
+    std.text.push_pad_end(mut out, name, width, blank)
+    out.push("  ")
+    std.text.push_pad_end(mut out, kind, 4, blank)
+    for i in 0..cells.len() {
+        out.push("  ")
+        std.text.push_pad_start(mut out, cells[i], if i == 0 { 6 } else if i == 5 { 7 } else { 10 }, blank)
+    }
+    out.push("\n")
+}

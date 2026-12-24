@@ -1,0 +1,149 @@
+/// The game's data as a browser fetches it: each part in the best form it takes and told apart by its fingerprint, each
+/// lazy file under the name that carries its content's hash, and as few as fit kept ready.
+namespace ig.server
+
+priv const KUNAI: str = "{\"range\": 1}"
+priv const GORGE: str = "{\"map\": 1}"
+
+/// Asks one bundle for everything.
+priv layer ABundle(shared: std.sync.Shared<Bundle>, data: ig.data.Pack): http.App
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/data/{file}", 0)?
+        b.add(.Get, "/data/files/*name", 1)?
+        // As it is kept, if it is.
+        b.add(.Get, "/kept/{name}", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = (try std.bytes.to_str(req.path())).ok() ?? ""
+        let route = req.route_id
+        let part = path[6..].clone()
+        shared.with { bundle =>
+            match route {
+                0 => bundle.part(part, req).whole(),
+                1 => bundle.file(data, path[12..], req).whole(),
+                _ => {
+                    let held = bundle.kept(part)
+                    if move held is .Some(ready) {
+                        ready.release()
+                        http.Response.empty(200)
+                    } else { http.Response.empty(404) }
+                },
+            }
+        }
+    }
+}
+
+/// A data directory holding a spec and a file of each part, read.
+priv fn pack() -> ig.data.Pack needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ig.data.BadData } {
+    for dir in ["/data/skills", "/data/characters", "/data/levels"] { std.sys.Fs.make_dir_all(dir)? }
+    let parts = "{\"parts\": {\"lazy\": [{\"dir\": \"levels\", \"extensions\": [\"json\"]}],
+        \"main\": [{\"dir\": \"\", \"extensions\": [\"json\"]}],
+        \"meshes\": [{\"dir\": \"characters\", \"extensions\": [\"glb\"]}]}}"
+    std.sys.Fs.write("/data/pack.json", std.bytes.of_str(parts))?
+    std.sys.Fs.write("/data/skills/kunai.json", std.bytes.of_str(std.text.repeat(KUNAI, 100)))?
+    // Not all alike.
+    let mesh = [(i.wrapping_mul(2_654_435_761u32) >> 24).to_u8() for i in 0u32..200_000]
+    std.sys.Fs.write("/data/characters/body.glb", mesh)?
+    std.sys.Fs.write("/data/levels/gorge.json", std.bytes.of_str(std.text.repeat(GORGE, 100)))?
+    ig.data.Pack.read("/data")?
+}
+
+priv fn plain(r: http.TestRes) -> Vec<u8> {
+    let body = r.body.clone()
+    match told_in(r, "Content-Encoding") {
+        "br" => (try brotli.decompress(body, 1 << 24)).ok() ?? [],
+        "gzip" => (try std.compress.gzip.decompress(body, 1 << 24)).ok() ?? [],
+        _ => body,
+    }
+}
+
+test "each part is sent compressed and told apart by its fingerprint" {
+    provide { std.sys.MemFs(), std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let data = pack()?
+        let bundle = std.sync.Shared.new(Bundle.of(data)?)
+        defer bundle.release_with({ move b => b.release() })
+        let main = data.encode("main")?
+        let etag = "\"${ig.kernel.hex16(data.fingerprint("main") ?? 0)}\""
+        provide { ABundle(bundle, data) } {
+            let r = asked("/data/main.idata", "Accept-Encoding: gzip, br, zstd")
+            assert (r.status, told_in(r, "Content-Encoding")) == (200, "br")
+            assert told_in(r, "ETag") == etag && told_in(r, "Cache-Control") == REVALIDATE
+            assert plain(r) == main && r.body.len() < main.len()
+
+            let r = asked("/data/main.idata", "Accept-Encoding: gzip, br;q=0")
+            assert told_in(r, "Content-Encoding") == "gzip"
+            assert plain(r) == main
+
+            // Who takes no encoding is sent the part itself.
+            let meshes = data.encode("meshes")?
+            for said in ["", "Accept-Encoding: identity"] {
+                let r = asked("/data/meshes.idata", said)
+                assert told_in(r, "Content-Encoding") == ""
+                assert r.body == meshes
+            }
+
+            let r = asked("/data/main.idata", "If-None-Match: $etag")
+            assert r.status == 304 && told_in(r, "ETag") == etag && r.body.len() == 0
+            assert asked("/data/main.idata", "If-None-Match: \"0000000000000000\"").status == 200
+            for nobodys in ["sounds.idata", "lazy.idata", "main.json"] {
+                assert asked("/data/$nobodys").status == 404
+            }
+        }
+    }
+}
+
+test "a lazy file is sent by its hash, read when it is asked for" {
+    provide { std.sys.MemFs(), std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let data = pack()?
+        let bundle = std.sync.Shared.new(Bundle.of(data)?)
+        let url = "/${data.url("levels/gorge.json") ?? ""}"
+        defer bundle.release_with({ move b => b.release() })
+        assert bundle.with({ b => b.cached() }) == (0, 0)
+        provide { ABundle(bundle, data) } {
+            let r = asked(url, "Accept-Encoding: gzip")
+            assert (r.status, told_in(r, "Content-Encoding"), told_in(r, "Cache-Control")) == (200, "gzip", IMMUTABLE)
+            assert told_in(r, "Content-Type") == "application/json"
+            assert std.text.from_utf8_lossy(plain(r)) == std.text.repeat(GORGE, 100)
+            assert bundle.with({ b => b.cached() }).0 == 1
+
+            let at = std.text.rsplit_once(url, ".")?
+            let stem = std.text.rsplit_once(at.before, ".")?
+            assert asked("${stem.before}.0123456789abcdef.json").status == 404
+            // What is packed is sent with its part.
+            assert asked("/data/files/skills/kunai.0123456789abcdef.json").status == 404
+
+            // Still sent from what is kept; once let go, the changed file is refused.
+            std.sys.Fs.write("/data/levels/gorge.json", std.bytes.of_str("{\"map\": 2}"))?
+            assert asked(url).status == 200
+        }
+        let fresh = std.sync.Shared.new(Bundle.of(data)?)
+        provide { ABundle(fresh, data) } { assert asked(url).status == 404 }
+        fresh.release_with({ move b => b.release() })
+    }
+}
+
+test "the lazy files sent longest ago leave first" {
+    provide { std.sys.MemFs(), std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let data = pack()?
+        let bundle = std.sync.Shared.new(Bundle.of(data)?)
+        let third = CACHE_BYTES / 3
+        let ready = Ready { whole: 1, brotli: Vec.filled(third, 0u8), gzip: [] }
+        for name in ["a", "b", "c"] { bundle.with({ b => b.keep(name, std.sync.Shared.new(ready.clone())) }) }
+        assert bundle.with({ b => b.cached() }) == (3, third * 3)
+        provide { ABundle(bundle, data) } {
+            // `a` is asked for again: `b` is the one sent longest ago.
+            assert asked("/kept/a", "Accept-Encoding: br").status == 200
+            bundle.with({ b => b.keep("d", std.sync.Shared.new(ready.clone())) })
+            assert bundle.with({ b => b.cached() }) == (3, third * 3)
+            for (name, status) in [("a", 200u16), ("b", 404), ("c", 200), ("d", 200)] {
+                assert asked("/kept/$name", "Accept-Encoding: br").status == status
+            }
+        }
+        // One larger than all there is room for is not kept, and one kept again counts once.
+        bundle.with({ b => b.keep("huge", std.sync.Shared.new(Ready { whole: 1, brotli: Vec.filled(CACHE_BYTES + 1, 0u8), gzip: [] })) })
+        bundle.with({ b => b.keep("d", std.sync.Shared.new(Ready { whole: 1, brotli: [1], gzip: [2] })) })
+        assert bundle.with({ b => b.cached() }) == (3, third * 2 + 2)
+        bundle.release_with({ move b => b.release() })
+    }
+}

@@ -1,0 +1,605 @@
+/// Pictures drawn on whichever backend the page opened: `ig.gpu`'s own page first, then one for each thing
+/// WebGL2 does its own way. `../page.js` draws them over WebGPU and over WebGL2 and compares.
+namespace page
+
+/// A picture asked for: 64x64 texels of `Rgba8Unorm`.
+struct Shot { name: str, read: ig.gpu.Readback }
+
+struct Studio {
+    gpu: ig.gpu.Gpu
+    shader: ig.gpu.Shader
+    square: ig.gpu.Buffer
+    indices: ig.gpu.Buffer
+    nearest: ig.gpu.Sampler
+    linear: ig.gpu.Sampler
+    shots: Vec<Shot>
+}
+
+const SIDE: u32 = 64
+const DRAWN_AND_READ: u32 = 0x15
+const WRITTEN_AND_READ: u32 = 0x07
+const BOTH: u32 = 3
+
+// What pictures are made with -----------------------------------------------------------------------
+
+fn studio(move gpu: ig.gpu.Gpu, wgsl: str) -> Studio {
+    let shader = gpu.create_shader(.{ label: "pictures", wgsl: wgsl.clone() })
+    Studio {
+        shader
+        square: gpu.create_buffer_of("square", ig.gpu.BufferUsage.VERTEX, [0.0f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+        indices: gpu.create_buffer_of("indices", ig.gpu.BufferUsage.INDEX, [0u16, 1, 2, 0, 2, 3])
+        nearest: gpu.create_sampler(.{})
+        linear: gpu.create_sampler(.{ mag: .Linear, min: .Linear, mip: .Linear, address_u: .Repeat })
+        shots: []
+        gpu
+    }
+}
+
+fn Studio.target(mut s: Studio, format: ig.gpu.TextureFormat) -> ig.gpu.Texture {
+    s.gpu.create_texture(.{ width: SIDE, height: SIDE, format, usage: DRAWN_AND_READ })
+}
+
+/// Reads a texture back as the picture `name`.
+fn Studio.keep(mut s: Studio, name: str, texture: ig.gpu.Texture) {
+    let usage = ig.gpu.BufferUsage.MAP_READ | ig.gpu.BufferUsage.COPY_DST
+    let back = s.gpu.create_buffer(.{ size: 256 * 64, usage })
+    let encoder = s.gpu.encoder("keep")
+    encoder.copy_texture_to_buffer(.{ texture }, back, .{ bytes_per_row: 256 }, .{ width: SIDE, height: SIDE })
+    s.gpu.submit(move encoder)
+    let read = s.gpu.read_buffer(back, 0, 256 * 64)
+    s.shots.push(Shot { name: name.clone(), read })
+}
+
+/// A layout of one group with `kinds` at bindings 0, 1, ..
+fn Studio.group_layout(mut s: Studio, kinds: [ig.gpu.BindingKind]) -> ig.gpu.BindGroupLayout {
+    let entries: Vec<ig.gpu.LayoutEntry> = []
+    for i in 0..kinds.len() { entries.push(.{ binding: i.to_u32(), stages: BOTH, kind: kinds[i] }) }
+    s.gpu.create_bind_group_layout(.{ entries })
+}
+
+fn Studio.group(
+    mut s: Studio, layout: ig.gpu.BindGroupLayout, resources: [ig.gpu.Resource],
+) -> ig.gpu.BindGroup {
+    let entries: Vec<ig.gpu.BindEntry> = []
+    for i in 0..resources.len() { entries.push(.{ binding: i.to_u32(), resource: resources[i] }) }
+    s.gpu.create_bind_group(.{ layout, entries })
+}
+
+/// Fills a new picture with what `fragment` makes of a texture and a sampler, and keeps it.
+fn Studio.show(
+    mut s: Studio, name: str, fragment: str, kinds: [ig.gpu.BindingKind], resources: [ig.gpu.Resource],
+) -> ig.gpu.Texture {
+    let layout = s.group_layout(kinds)
+    let group = s.group(layout, resources)
+    let pipeline = s.gpu.create_render_pipeline(.{
+        label: name.clone()
+        layout: s.gpu.create_pipeline_layout(.{ groups: [layout] })
+        vertex: .{ shader: s.shader, name: "cover" }
+        fragment: .Some(.{ shader: s.shader, name: fragment.clone() })
+        targets: [.{ format: .Rgba8Unorm }]
+    })
+    let target = s.target(.Rgba8Unorm)
+    let encoder = s.gpu.encoder(name)
+    let pass = encoder.render_pass(.{ color: [.{ view: s.gpu.create_view(target) }] })
+    pass.set_pipeline(pipeline)
+    pass.set_bind_group(0, group)
+    pass.draw(3)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    s.keep(name, target)
+    target
+}
+
+/// A texel at x, y of image z that no other place has.
+fn texel(x: u32, y: u32, z: u32) -> [u8; 4] {
+    let bits = (x * 73 ^ y * 151) + z * 97
+    [(bits & 255).to_u8(), (bits * 3 & 255).to_u8(), (bits * 7 & 255).to_u8(), 255]
+}
+
+/// Images of `texel`s, rows `row` bytes apart.
+fn texels(width: u32, height: u32, layers: u32, row: u32, seed: u32 = 0) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled((row * height * layers).to_u64(), 0xEE)
+    for z in 0..layers {
+        for y in 0..height {
+            for x in 0..width {
+                let one = texel(x, y, z + seed)
+                for k in 0..4 { bytes[((z * height + y) * row + x * 4).to_u64() + k] = one[k] }
+            }
+        }
+    }
+    bytes
+}
+
+const PICTURE: ig.gpu.BindingKind = .Texture { sample: .Float, dimension: .D2, multisampled: false }
+const SAMPLER: ig.gpu.BindingKind = .Sampler(.Filtering)
+
+// The pictures --------------------------------------------------------------------------------------
+
+@derive(Copy, ig.gpu.Packed)
+struct Tile { offset: ig.math.Vec2, color: [u8; 4] }
+
+/// `ig.gpu`'s page: two of a picture's four quarters, multisampled, one from a bundle; then that picture
+/// shown.
+fn draw_tiles(mut s: Studio) {
+    let picture = s.target(.Rgba8Unorm)
+    let view = s.gpu.create_view(picture)
+    let samples = s.gpu.create_texture(.{
+        width: 64, height: 64, samples: 4, format: .Rgba8Unorm
+        usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | ig.gpu.TextureUsage.TRANSIENT_ATTACHMENT
+    })
+    let depth = s.gpu.create_texture(.{
+        width: 64, height: 64, samples: 4, format: .Depth32Float, usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT
+    })
+    let tiles = s.gpu.create_render_pipeline(.{
+        layout: s.gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader: s.shader, name: "tile" }
+        fragment: .Some(.{ shader: s.shader, name: "flat_color" })
+        buffers: [
+            ig.gpu.VertexLayout.packed(.Vertex, 0, [.Float32x2])
+            ig.gpu.VertexLayout.packed(.Instance, 1, [.Float32x2, .Unorm8x4])
+        ]
+        targets: [.{ format: .Rgba8Unorm, blend: .Some(ig.gpu.Blend.PREMULTIPLIED) }]
+        depth: .Some(.{ format: .Depth32Float, compare: .Less })
+        samples: 4
+        cull: .Back
+    })
+    let corners = s.gpu.create_buffer_of(
+        "corners", ig.gpu.BufferUsage.VERTEX, [-1.0f32, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0],
+    )
+    let places = s.gpu.create_buffer_of("places", ig.gpu.BufferUsage.VERTEX, [
+        Tile { offset: .{}, color: [255, 0, 0, 255] }, Tile { offset: .{ x: 1.0, y: 1.0 }, color: [0, 0, 255, 255] }
+    ])
+    let bundled = s.gpu.begin_bundle(.{ color: [.Rgba8Unorm], depth: .Some(.Depth32Float), samples: 4 })
+    bundled.set_pipeline(tiles)
+    bundled.set_vertex_buffer(0, corners)
+    bundled.set_vertex_buffer(1, places, 12)
+    bundled.set_index_buffer(s.indices, .Uint16)
+    bundled.draw_indexed(6)
+    let bundle = s.gpu.end_bundle(move bundled)
+    let encoder = s.gpu.encoder("tiles")
+    let pass = encoder.render_pass(.{
+        color: [.{
+            view: s.gpu.create_view(samples), resolve: .Some(view), load: .Clear(.{ g: 1.0, a: 1.0 }), store: false
+        }]
+        depth: .Some(.{ view: s.gpu.create_view(depth), store: false })
+    })
+    pass.execute_bundles([bundle])
+    pass.set_pipeline(tiles)
+    pass.set_vertex_buffer(0, corners)
+    pass.set_vertex_buffer(1, places)
+    pass.set_index_buffer(s.indices, .Uint16)
+    pass.draw_indexed(6)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    s.keep("tiles", picture)
+    let _ = s.show("shown", "sampled", [PICTURE, SAMPLER], [.View(view), .Sampler(s.linear)])
+}
+
+/// Every way to say where a draw starts, over instances that ask for their number.
+fn draw_numbered(mut s: Studio) {
+    let pipeline = s.gpu.create_render_pipeline(.{
+        layout: s.gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader: s.shader, name: "numbered" }
+        fragment: .Some(.{ shader: s.shader, name: "shaded", constants: [.{ name: "shade", value: 0.5 }] })
+        buffers: [
+            ig.gpu.VertexLayout.packed(.Vertex, 0, [.Float32x2])
+            ig.gpu.VertexLayout.packed(.Instance, 1, [.Unorm8x4])
+        ]
+        targets: [.{ format: .Rgba8Unorm }]
+    })
+    // Three squares one after another, each smaller: the base vertex picks one.
+    let corners: Vec<f32> = []
+    for i in 0..3 {
+        let side = 1.0f32 - i.to_f32() * 0.25
+        for x in [0.0f32, 0.0, side, 0.0, side, side, 0.0, side] { corners.push(x) }
+    }
+    let corners = s.gpu.create_buffer_of("corners", ig.gpu.BufferUsage.VERTEX, corners)
+    let colors: Vec<u8> = []
+    for i in 0..16u32 { for byte in texel(i * 3, i, 5) { colors.push(byte) } }
+    let colors = s.gpu.create_buffer_of("colors", ig.gpu.BufferUsage.VERTEX, colors)
+    let indices = s.gpu.create_buffer_of(
+        "wide indices", ig.gpu.BufferUsage.INDEX, [9u32, 9, 9, 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+    )
+    let target = s.target(.Rgba8Unorm)
+    let encoder = s.gpu.encoder("numbered")
+    let pass = encoder.render_pass(.{ color: [.{ view: s.gpu.create_view(target) }] })
+    pass.set_pipeline(pipeline)
+    pass.set_vertex_buffer(0, corners)
+    pass.set_vertex_buffer(1, colors)
+    pass.set_index_buffer(indices, .Uint32)
+    pass.draw_indexed(6, 3, 3, 0, 0)
+    pass.draw_indexed(6, 3, 3, 4, 3)
+    pass.draw_indexed(6, 3, 9, 4, 6)
+    pass.set_vertex_buffer(0, corners, 64)
+    pass.draw_indexed(6, 1, 9, -4, 10)
+    pass.set_vertex_buffer(0, corners)
+    pass.draw(3, 4, 4, 12)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    s.keep("numbered", target)
+}
+
+@derive(Copy, ig.gpu.Packed)
+struct Each { at: ig.math.Vec4, color: ig.math.Vec4 }
+
+/// Uniforms for all and for each, at dynamic offsets; what is behind, hidden, culled and cut off.
+fn draw_placed(mut s: Studio) {
+    let all = s.group_layout([ig.gpu.BindingKind.UNIFORM])
+    let one = s.group_layout([ig.gpu.BindingKind.UNIFORM_DYNAMIC])
+    let usage = ig.gpu.BufferUsage.UNIFORM | ig.gpu.BufferUsage.COPY_DST
+    let each = s.gpu.create_buffer(.{ size: 256 * 16, usage })
+    for i in 0..16u32 {
+        let at = ig.math.Vec4 {
+            x: (i % 4).to_f32() * 0.5 - 0.95, y: (i / 4).to_f32() * 0.5 - 0.95, z: 0.4
+            w: if i % 5 == 0 { -0.4 } else { 0.4 }
+        }
+        let color = ig.math.Vec4 { x: i.to_f32() / 16.0, y: 1.0 - i.to_f32() / 16.0, z: 0.5, w: 1.0 }
+        s.gpu.write_buffer(each, i.to_u64() * 256, [Each { at, color }])
+    }
+    let tint = s.gpu.create_buffer_of("tint", usage, [1.0f32, 0.5, 1.0, 1.0])
+    let for_all = s.group(all, [tint.whole()])
+    let for_one = s.group(one, [each.range(0, 32)])
+    let layout = s.gpu.create_pipeline_layout(.{ groups: [all, one] })
+    let depth = s.gpu.create_texture(.{ width: 64, height: 64, format: .Depth24Plus, usage: 0x10 })
+    let pipelines: Vec<ig.gpu.RenderPipeline> = []
+    for (compare, cull) in [(ig.gpu.Compare.Less, ig.gpu.Cull.Back), (.Always, .None), (.LessEqual, .Front)] {
+        pipelines.push(s.gpu.create_render_pipeline(.{
+            layout
+            vertex: .{ shader: s.shader, name: "placed" }
+            fragment: .Some(.{ shader: s.shader, name: "flat_color" })
+            buffers: [ig.gpu.VertexLayout.packed(.Vertex, 0, [.Float32x2])]
+            targets: [.{ format: .Rgba8Unorm, blend: .Some(ig.gpu.Blend.ALPHA), write: 0b1101 }]
+            depth: .Some(.{ format: .Depth24Plus, compare, bias: 2, bias_slope: 1.0 })
+            cull
+        }))
+    }
+    let target = s.target(.Rgba8Unorm)
+    let encoder = s.gpu.encoder("placed")
+    let pass = encoder.render_pass(.{
+        color: [.{ view: s.gpu.create_view(target), load: .Clear(.{ r: 0.2, g: 0.4, b: 0.6, a: 0.8 }) }]
+        depth: .Some(.{ view: s.gpu.create_view(depth) })
+    })
+    pass.set_vertex_buffer(0, s.square)
+    pass.set_index_buffer(s.indices, .Uint16)
+    pass.set_bind_group(0, for_all)
+    for i in 0..16u32 {
+        pass.set_pipeline(pipelines[(i / 6).to_u64()])
+        pass.set_bind_group_at(1, for_one, [i * 256])
+        if i == 8 { pass.set_scissor(8, 20, 40, 30) }
+        if i == 12 { pass.set_viewport(4.0, 4.0, 50.0, 40.0, 0.0, 1.0) }
+        pass.draw_indexed(6)
+    }
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    s.keep("placed", target)
+}
+
+/// A cube, an array with rows that are no whole number of texels, and a volume.
+fn draw_shapes(mut s: Studio) {
+    let usage = WRITTEN_AND_READ
+    let cube = s.gpu.create_texture(.{ width: 4, height: 4, layers: 6, format: .Rgba8Unorm, usage })
+    s.gpu.write_texture(.{ texture: cube }, texels(4, 4, 6, 16), .{}, .{ width: 4, height: 4, layers: 6 })
+    let view = s.gpu.create_view_of(cube, .{ dimension: .Some(.Cube) })
+    let _ = s.show("cube", "cube", [ig.gpu.BindingKind.texture(.Float, .Cube), SAMPLER], [.View(view), .Sampler(s.nearest)])
+
+    let array = s.gpu.create_texture(.{ width: 5, height: 3, layers: 3, format: .Rgba8Unorm, usage })
+    s.gpu.write_texture(
+        .{ texture: array }, texels(5, 3, 3, 23), .{ bytes_per_row: 23 }, .{ width: 5, height: 3, layers: 3 },
+    )
+    let view = s.gpu.create_view_of(array, .{ dimension: .Some(.D2Array) })
+    let kinds = [ig.gpu.BindingKind.texture(.Float, .D2Array), SAMPLER]
+    let _ = s.show("array", "layered", kinds, [.View(view), .Sampler(s.linear)])
+    // Six layers that are an array all the same.
+    let six = s.gpu.create_texture(.{ width: 8, height: 8, layers: 6, format: .Rgba8Unorm, usage })
+    s.gpu.write_texture(
+        .{ texture: six }, texels(8, 8, 6, 40), .{ bytes_per_row: 40 }, .{ width: 8, height: 8, layers: 6 },
+    )
+    let view = s.gpu.create_view_of(six, .{ dimension: .Some(.D2Array) })
+    let _ = s.show("six layers", "layered", kinds, [.View(view), .Sampler(s.nearest)])
+
+    let volume = s.gpu.create_texture(.{
+        width: 4, height: 4, layers: 4, dimension: .D3, format: .Rgba8Unorm, usage
+    })
+    s.gpu.write_texture(
+        .{ texture: volume, x: 1, layer: 1 }, texels(3, 4, 3, 12), .{}, .{ width: 3, height: 4, layers: 3 },
+    )
+    s.gpu.write_texture(.{ texture: volume }, texels(4, 4, 1, 16, 9), .{}, .{ width: 4, height: 4 })
+    let view = s.gpu.create_view(volume)
+    let _ = s.show("volume", "deep", [ig.gpu.BindingKind.texture(.Float, .D3), SAMPLER], [.View(view), .Sampler(s.linear)])
+}
+
+/// A chain of mips, each drawn from the one before.
+fn draw_mips(mut s: Studio) {
+    let usage = 0x17u32
+    let chain = s.gpu.create_texture(.{ width: 32, height: 32, mips: 4, format: .Rgba8UnormSrgb, usage })
+    s.gpu.write_texture(.{ texture: chain }, texels(32, 32, 1, 128), .{}, .{ width: 32, height: 32 })
+    let layout = s.group_layout([PICTURE, SAMPLER])
+    let pipeline = s.gpu.create_render_pipeline(.{
+        layout: s.gpu.create_pipeline_layout(.{ groups: [layout] })
+        vertex: .{ shader: s.shader, name: "cover" }
+        fragment: .Some(.{ shader: s.shader, name: "sampled" })
+        targets: [.{ format: .Rgba8UnormSrgb }]
+    })
+    let encoder = s.gpu.encoder("mips")
+    for mip in 1..4u32 {
+        let from = s.gpu.create_view_of(chain, .{ base_mip: mip - 1, mips: .Some(1) })
+        let to = s.gpu.create_view_of(chain, .{ base_mip: mip, mips: .Some(1) })
+        let group = s.group(layout, [.View(from), .Sampler(s.linear)])
+        let pass = encoder.render_pass(.{ color: [.{ view: to }] })
+        pass.set_pipeline(pipeline)
+        pass.set_bind_group(0, group)
+        pass.draw(3)
+        pass.end(mut encoder)
+    }
+    s.gpu.submit(move encoder)
+    let whole = s.gpu.create_view(chain)
+    let _ = s.show("mips", "mipped", [PICTURE, SAMPLER], [.View(whole), .Sampler(s.nearest)])
+}
+
+/// Depth drawn without colours, then read: texel by texel, and compared.
+fn draw_depths(mut s: Studio) {
+    let depth = s.gpu.create_texture(.{
+        width: 64, height: 64, format: .Depth32Float
+        usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | ig.gpu.TextureUsage.TEXTURE_BINDING
+    })
+    let view = s.gpu.create_view(depth)
+    let pipeline = s.gpu.create_render_pipeline(.{
+        layout: s.gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader: s.shader, name: "numbered" }
+        buffers: [
+            ig.gpu.VertexLayout.packed(.Vertex, 0, [.Float32x2])
+            ig.gpu.VertexLayout.packed(.Instance, 1, [.Unorm8x4])
+        ]
+        depth: .Some(.{ format: .Depth32Float, compare: .Less })
+    })
+    let colors = s.gpu.create_buffer(.{ size: 64, usage: ig.gpu.BufferUsage.VERTEX })
+    let encoder = s.gpu.encoder("depths")
+    let pass = encoder.render_pass(.{ color: [], depth: .Some(.{ view }) })
+    pass.set_pipeline(pipeline)
+    pass.set_vertex_buffer(0, s.square)
+    pass.set_vertex_buffer(1, colors)
+    pass.set_index_buffer(s.indices, .Uint16)
+    pass.draw_indexed(6, 14, 0, 0, 1)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    let sampler = s.gpu.create_sampler(.{ compare: .Some(.LessEqual) })
+    let kind = ig.gpu.BindingKind.texture(.Depth, .D2)
+    let _ = s.show("depths", "depths", [kind], [.View(view)])
+    let _ = s.show("lit", "lit", [kind, .Sampler(.Comparison)], [.View(view), .Sampler(sampler)])
+}
+
+/// Integers and colours drawn at once, each target with a mask of its own, and joined.
+fn draw_targets(mut s: Studio) {
+    let whole = s.target(.Rgba8Uint)
+    let color = s.target(.Rgba8Unorm)
+    let layout = s.group_layout([PICTURE, SAMPLER])
+    let pipeline = s.gpu.create_render_pipeline(.{
+        label: "targets"
+        layout: s.gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader: s.shader, name: "cover" }
+        fragment: .Some(.{ shader: s.shader, name: "two" })
+        targets: [
+            .{ format: .Rgba8Uint, write: 0b0001 }
+            .{ format: .Rgba8Unorm, write: 0b1110, blend: .Some(ig.gpu.Blend.ALPHA) }
+        ]
+    })
+    let _ = layout
+    let encoder = s.gpu.encoder("targets")
+    let pass = encoder.render_pass(.{ color: [
+        .{ view: s.gpu.create_view(whole), load: .Clear(.{ r: 7.0, g: 90.0, b: 3.0, a: 200.0 }) }
+        .{ view: s.gpu.create_view(color), load: .Clear(.{ r: 0.1, g: 0.2, b: 0.3, a: 0.4 }) }
+    ] })
+    pass.set_pipeline(pipeline)
+    pass.set_scissor(0, 0, 48, 64)
+    pass.draw(3)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    let views = [ig.gpu.Resource.View(s.gpu.create_view(whole)), .View(s.gpu.create_view(color))]
+    let _ = s.show("targets", "joined", [ig.gpu.BindingKind.texture(.Uint, .D2), PICTURE], views)
+}
+
+/// Half floats, uploaded from an odd place and drawn into.
+fn draw_halves(mut s: Studio) {
+    let halves: Vec<u8> = []
+    for i in 0..16u32 * 16 * 4 {
+        // 0 to 1 by the exponent and a few bits of the fraction.
+        let bits: u32 = if i % 4 == 3 { 0x3C00 } else { 0x3000 + (i * 37 & 0xBFF) }
+        halves.push((bits & 255).to_u8())
+        halves.push((bits >> 8).to_u8())
+    }
+    let source = s.gpu.create_texture(.{ label: "odd", width: 16, height: 16, format: .Rgba16Float, usage: 0x17 })
+    s.gpu.write_texture(.{ texture: source }, halves, .{}, .{ width: 16, height: 16 })
+    let drawn = s.target(.Rgba16Float)
+    let layout = s.group_layout([PICTURE, SAMPLER])
+    let pipeline = s.gpu.create_render_pipeline(.{
+        layout: s.gpu.create_pipeline_layout(.{ groups: [layout] })
+        vertex: .{ shader: s.shader, name: "cover" }
+        fragment: .Some(.{ shader: s.shader, name: "sampled" })
+        targets: [.{ format: .Rgba16Float, blend: .Some(.{
+            color: .{ src: .One, dst: .One }, alpha: .{ operation: .Max, src: .One, dst: .One }
+        }) }]
+    })
+    let group = s.group(layout, [.View(s.gpu.create_view(source)), .Sampler(s.linear)])
+    let encoder = s.gpu.encoder("halves")
+    let pass = encoder.render_pass(.{
+        color: [.{ view: s.gpu.create_view(drawn), load: .Clear(.{ r: 0.25, g: -0.25, a: 0.5 }) }]
+    })
+    pass.set_pipeline(pipeline)
+    pass.set_bind_group(0, group)
+    pass.draw(3)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    let view = s.gpu.create_view(drawn)
+    let _ = s.show("halves", "fetched", [PICTURE], [.View(view)])
+}
+
+/// Blocks of solid colours: two mips, the first with rows farther apart than they are long.
+fn draw_blocks(mut s: Studio) {
+    let colors: [[u8; 4]; 5] = [
+        [255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255], [128, 128, 128, 255]
+    ]
+    for (format, name) in [(ig.gpu.TextureFormat.Bc7RgbaUnorm, "bc7"), (.Astc4x4Unorm, "astc")] {
+        if !s.gpu.format_caps(format).sampled { continue }
+        let blocks: Vec<u8> = []
+        for i in 0..5 {
+            for byte in if name == "bc7" { solid_bc7(colors[i]) } else { solid_astc(colors[i]) } { blocks.push(byte) }
+            // Eight bytes more between the rows of the first mip.
+            if i == 1 || i == 3 { for _ in 0..8 { blocks.push(0xEE) } }
+        }
+        let texture = s.gpu.create_texture(.{ width: 8, height: 8, mips: 2, format, usage: 0x06 })
+        s.gpu.write_texture(
+            .{ texture }, blocks.view_of()[..80], .{ bytes_per_row: 40 }, .{ width: 8, height: 8 },
+        )
+        s.gpu.write_texture(.{ texture, mip: 1 }, blocks.view_of()[80..], .{}, .{ width: 4, height: 4 })
+        let first = s.gpu.create_view_of(texture, .{ mips: .Some(1) })
+        let second = s.gpu.create_view_of(texture, .{ base_mip: 1, mips: .Some(1) })
+        let _ = s.show(name, "fetched", [PICTURE], [.View(first)])
+        let _ = s.show("$name, mip 1", "fetched", [PICTURE], [.View(second)])
+    }
+}
+
+fn solid_astc(color: [u8; 4]) -> [u8; 16] {
+    let block: [u8; 16] = [0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..4 {
+        block[8 + i * 2] = color[i]
+        block[9 + i * 2] = color[i]
+    }
+    block
+}
+
+/// Mode 6: two ends of 7 bits a channel and one shared, here the same.
+fn solid_bc7(color: [u8; 4]) -> [u8; 16] {
+    let block: [u8; 16] = [0; 16]
+    let at: u64 = 0
+    put_bits(mut block, mut at, 0x40, 7)
+    for i in 0..4 {
+        put_bits(mut block, mut at, color[i].to_u32() >> 1, 7)
+        put_bits(mut block, mut at, color[i].to_u32() >> 1, 7)
+    }
+    put_bits(mut block, mut at, color[3].to_u32() & 1, 1)
+    put_bits(mut block, mut at, color[3].to_u32() & 1, 1)
+    block
+}
+
+fn put_bits(mut block: [u8; 16], mut at: u64, value: u32, count: u32) {
+    for i in 0..count {
+        block[at / 8] |= ((value >> i & 1) << (at % 8).to_u32()).to_u8()
+        at += 1
+    }
+}
+
+/// Writes of several megabytes with a small one between them, in the order they were made.
+fn draw_writes(mut s: Studio) {
+    let big = s.gpu.create_texture(.{ width: 1100, height: 1100, format: .Rgba8Unorm, usage: WRITTEN_AND_READ })
+    let area = ig.gpu.Extent { width: 1100, height: 1100 }
+    s.gpu.write_texture(.{ texture: big }, texels(1100, 1100, 1, 4400, 1), .{}, area)
+    s.gpu.write_texture(.{ texture: big, x: 100, y: 200 }, texels(64, 32, 1, 256, 2), .{}, .{ width: 64, height: 32 })
+    let other = s.gpu.create_texture(.{ width: 1100, height: 1100, format: .Rgba8Unorm, usage: WRITTEN_AND_READ })
+    s.gpu.write_texture(.{ texture: other }, texels(1100, 1100, 1, 4400, 3), .{}, area)
+    s.gpu.write_texture(.{ texture: big, x: 132, y: 200 }, texels(64, 40, 1, 256, 4), .{}, .{ width: 64, height: 40 })
+    let picture = s.gpu.create_texture(.{ width: 64, height: 64, format: .Rgba8Unorm, usage: WRITTEN_AND_READ })
+    let encoder = s.gpu.encoder("writes")
+    encoder.copy_texture(.{ texture: big, x: 100, y: 190 }, .{ texture: picture }, .{ width: 64, height: 48 })
+    encoder.copy_texture(.{ texture: other, x: 1036, y: 1084 }, .{ texture: picture, y: 48 }, .{ width: 64, height: 16 })
+    s.gpu.submit(move encoder)
+    s.keep("writes", picture)
+}
+
+/// Buffers copied and cleared before they are drawn with, and layers copied from one array to another.
+fn draw_copies(mut s: Studio) {
+    let usage = ig.gpu.BufferUsage.VERTEX | ig.gpu.BufferUsage.COPY_DST | ig.gpu.BufferUsage.COPY_SRC
+    let colors: Vec<u8> = Vec.filled(64, 200)
+    let first = s.gpu.create_buffer_of("first", usage, colors)
+    let second = s.gpu.create_buffer(.{ size: 64, usage })
+    let pipeline = s.gpu.create_render_pipeline(.{
+        layout: s.gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader: s.shader, name: "numbered" }
+        fragment: .Some(.{ shader: s.shader, name: "flat_color" })
+        buffers: [
+            ig.gpu.VertexLayout.packed(.Vertex, 0, [.Float32x2])
+            ig.gpu.VertexLayout.packed(.Instance, 1, [.Unorm8x4])
+        ]
+        targets: [.{ format: .Rgba8Unorm }]
+        topology: .TriangleStrip
+    })
+    let target = s.target(.Rgba8Unorm)
+    let encoder = s.gpu.encoder("copies")
+    encoder.copy_buffer(first, 8, second, 16, 40)
+    encoder.clear_buffer(second, 24, 8)
+    let pass = encoder.render_pass(.{ color: [.{ view: s.gpu.create_view(target), load: .Clear(.{ b: 1.0, a: 1.0 }) }] })
+    pass.set_pipeline(pipeline)
+    pass.set_vertex_buffer(0, s.square)
+    pass.set_vertex_buffer(1, second)
+    pass.draw(4, 16)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    s.keep("copies", target)
+
+    let from = s.gpu.create_texture(.{ width: 8, height: 8, layers: 4, format: .Rgba8Unorm, usage: WRITTEN_AND_READ })
+    let to = s.gpu.create_texture(.{ width: 8, height: 8, layers: 4, format: .Rgba8Unorm, usage: WRITTEN_AND_READ })
+    let area = ig.gpu.Extent { width: 8, height: 8, layers: 4 }
+    s.gpu.write_texture(.{ texture: from }, texels(8, 8, 4, 32), .{}, area)
+    s.gpu.write_texture(.{ texture: to }, texels(8, 8, 4, 32, 20), .{}, area)
+    let encoder = s.gpu.encoder("layers")
+    encoder.copy_texture(
+        .{ texture: from, x: 2, y: 1, layer: 2 }, .{ texture: to, x: 4, y: 3, layer: 1 }
+        .{ width: 4, height: 5, layers: 2 },
+    )
+    s.gpu.submit(move encoder)
+    let kinds = [ig.gpu.BindingKind.texture(.Float, .D2Array), SAMPLER]
+    let view = s.gpu.create_view_of(to, .{ dimension: .Some(.D2Array) })
+    let _ = s.show("copied layers", "layered", kinds, [.View(view), .Sampler(s.nearest)])
+}
+
+/// Attributes of every kind: fractions, half floats, packed and whole numbers.
+fn draw_formats(mut s: Studio) {
+    let bytes: Vec<u8> = []
+    for i in 0..4u32 {
+        for byte in texel(i, 3, 1) { bytes.push(byte) }
+        for half in [0x4000u32 + i, 0x2000, 0x3800, 0x3400] {
+            bytes.push((half & 255).to_u8())
+            bytes.push((half >> 8).to_u8())
+        }
+        for word in [0x9_3C7Fu32 | 3 << 30, 300 + i, 700, 0xF6D8] {
+            for shift in [0u32, 8, 16, 24] { bytes.push((word >> shift & 255).to_u8()) }
+        }
+    }
+    let mixed = s.gpu.create_buffer_of("mixed", ig.gpu.BufferUsage.VERTEX, bytes)
+    let formats: [ig.gpu.VertexFormat; 6] = [.Unorm8x4, .Snorm16x2, .Float16x2, .Unorm10_10_10_2, .Uint32x2, .Sint8x4]
+    let pipeline = s.gpu.create_render_pipeline(.{
+        layout: s.gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader: s.shader, name: "formatted" }
+        fragment: .Some(.{ shader: s.shader, name: "flat_color" })
+        buffers: [
+            ig.gpu.VertexLayout.packed(.Vertex, 0, [.Float32x2])
+            ig.gpu.VertexLayout.packed(.Instance, 1, formats)
+        ]
+        targets: [.{ format: .Rgba8Unorm }]
+    })
+    let target = s.target(.Rgba8Unorm)
+    let encoder = s.gpu.encoder("formats")
+    let pass = encoder.render_pass(.{ color: [.{ view: s.gpu.create_view(target) }] })
+    pass.set_pipeline(pipeline)
+    pass.set_vertex_buffer(0, s.square)
+    pass.set_vertex_buffer(1, mixed)
+    pass.set_index_buffer(s.indices, .Uint16)
+    pass.draw_indexed(6, 4)
+    pass.end(mut encoder)
+    s.gpu.submit(move encoder)
+    s.keep("formats", target)
+}
+
+fn draw_pictures(mut s: Studio) {
+    draw_tiles(mut s)
+    draw_numbered(mut s)
+    draw_placed(mut s)
+    draw_shapes(mut s)
+    draw_mips(mut s)
+    draw_depths(mut s)
+    draw_targets(mut s)
+    draw_halves(mut s)
+    draw_blocks(mut s)
+    draw_writes(mut s)
+    draw_copies(mut s)
+    draw_formats(mut s)
+}

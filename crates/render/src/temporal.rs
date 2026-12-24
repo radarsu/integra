@@ -55,6 +55,7 @@ use integra_math::vec::{dot, sub};
 use crate::gpu::{Tex, UniformBuffer};
 use crate::math::{Mat4, Vec3};
 use crate::pipelines::{sampler_entry, texture_entry, uniform_entry};
+use crate::skinning::Place;
 use crate::tier::{self, Tier, Variant};
 
 /// The resolve's shader module (`tier.rs`).
@@ -567,12 +568,12 @@ fn invert(m: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
 /// skinned vertices, by which model it is and its order among the frame's instances of that model.
 #[derive(Default)]
 pub(crate) struct Moved {
-    /// The frame before's: (model, its order among that model's instances) → its first skinned
-    /// vertex, its vertices and where it stood.
-    before: std::collections::HashMap<(usize, u32), (u32, u32, Vec3)>,
-    now: std::collections::HashMap<(usize, u32), (u32, u32, Vec3)>,
-    /// This frame's runs, one per model drawn with motion: its draw slot, its first skinned vertex
-    /// now and a frame before.
+    /// The frame before's: (model, its order among that model's instances) → its skinned vertices'
+    /// place, how many they are and where it stood.
+    before: std::collections::HashMap<(usize, u32), (Place, u32, Vec3)>,
+    now: std::collections::HashMap<(usize, u32), (Place, u32, Vec3)>,
+    /// This frame's runs, one per model drawn with motion: its draw slot, its skinned vertices now
+    /// and a frame before.
     pub(crate) runs: Vec<Run>,
     /// The runs as the motion pass reads them, and the buffer's size.
     buffer: Option<(wgpu::Buffer, u64)>,
@@ -582,8 +583,8 @@ pub(crate) struct Moved {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Run {
     pub(crate) slot: u32,
-    pub(crate) now: u32,
-    pub(crate) before: u32,
+    pub(crate) now: Place,
+    pub(crate) before: Place,
 }
 
 impl Moved {
@@ -601,15 +602,15 @@ impl Moved {
         self.runs.clear();
     }
 
-    /// Model `model`, the `order`th instance of it this frame, standing at `at`, skinned from
-    /// vertex `base` (`vertices` of them) into draw slot `slot`; `moves`: it may be drawn with its
+    /// Model `key.0`, the `key.1`th instance of it this frame, standing at `at`, its `vertices`
+    /// skinned to `place` for draw slot `slot`; `moves`: it may be drawn with its
     /// motion (seen by the camera, solid, skinned rather than posed).
-    pub(crate) fn skinned(&mut self, key: (usize, u32), slot: u32, base: u32, vertices: u32, at: Vec3, moves: bool) {
-        self.now.insert(key, (base, vertices, at));
+    pub(crate) fn skinned(&mut self, key: (usize, u32), slot: u32, place: Place, vertices: u32, at: Vec3, moves: bool) {
+        self.now.insert(key, (place, vertices, at));
         let Some(&(before, count, was)) = self.before.get(&key) else { return };
         let step = sub(at, was);
         if moves && count == vertices && dot(step, step) <= MOST_MOVE * MOST_MOVE {
-            self.runs.push(Run { slot, now: base, before });
+            self.runs.push(Run { slot, now: place, before });
         }
     }
 
@@ -618,7 +619,7 @@ impl Moved {
         if self.runs.is_empty() {
             return None;
         }
-        let bytes: Vec<[u32; 4]> = self.runs.iter().map(|r| [r.now, r.before, 0, 0]).collect();
+        let bytes: Vec<[u32; 4]> = self.runs.iter().map(|r| [r.now.first, r.before.first, 0, 0]).collect();
         let size = (bytes.len() * 16) as u64;
         if self.buffer.as_ref().is_none_or(|(_, capacity)| *capacity < size) {
             let capacity = size.next_power_of_two().max(256);
@@ -721,7 +722,6 @@ impl crate::Renderer {
         targets: &TemporalTargets,
     ) {
         let (Some(skin), Some(runs)) = (&self.skin, self.moved.buffer()) else { return };
-        let group = gpu.velocity_group(&targets.uniform.buffer, runs, skin.vertices());
         let stamp = self.profiler.pass("velocity");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("velocity"),
@@ -744,8 +744,15 @@ impl crate::Renderer {
             multiview_mask: None,
         });
         pass.set_pipeline(gpu.velocity());
-        pass.set_bind_group(0, &group, &[]);
+        // The buffers bound: a crowd's vertices may be in several (`skinning`).
+        let mut bound = None;
         for (j, run) in self.moved.runs.iter().enumerate() {
+            let buffers = (run.now.buffer, run.before.buffer);
+            if bound != Some(buffers) {
+                let group = gpu.velocity_group(&targets.uniform.buffer, runs, skin.vertices(run.now, run.before));
+                pass.set_bind_group(0, &group, &[]);
+                bound = Some(buffers);
+            }
             let slot = run.slot as usize;
             let model = self.models[plan.slot_models[slot]].as_ref().expect(crate::UPLOADED);
             let instance = j as u32..j as u32 + 1;
@@ -841,23 +848,24 @@ mod tests {
 
     #[test]
     fn a_model_moves_from_its_own_place_only() {
+        let at = |first| Place { buffer: 0, first };
         let mut moved = Moved::default();
         moved.begin();
-        moved.skinned((3, 0), 0, 0, 100, [0.0; 3], true);
-        moved.skinned((3, 1), 1, 100, 100, [5.0, 0.0, 0.0], true);
+        moved.skinned((3, 0), 0, at(0), 100, [0.0; 3], true);
+        moved.skinned((3, 1), 1, at(100), 100, [5.0, 0.0, 0.0], true);
         assert!(moved.runs.is_empty(), "nothing before the first frame");
         moved.begin();
         // The second instance of model 3 is drawn first now, the first is no longer drawn.
-        moved.skinned((3, 1), 0, 0, 100, [5.1, 0.0, 0.0], true);
-        moved.skinned((4, 0), 1, 100, 50, [0.0; 3], true);
-        assert_eq!(moved.runs, vec![Run { slot: 0, now: 0, before: 100 }]);
+        moved.skinned((3, 1), 0, at(0), 100, [5.1, 0.0, 0.0], true);
+        moved.skinned((4, 0), 1, at(100), 50, [0.0; 3], true);
+        assert_eq!(moved.runs, vec![Run { slot: 0, now: at(0), before: at(100) }]);
         moved.begin();
-        moved.skinned((3, 1), 0, 0, 100, [5.1 + MOST_MOVE + 0.1, 0.0, 0.0], true);
+        moved.skinned((3, 1), 0, at(0), 100, [5.1 + MOST_MOVE + 0.1, 0.0, 0.0], true);
         assert!(moved.runs.is_empty(), "too far to be the same one");
         moved.begin();
         moved.forget();
         moved.begin();
-        moved.skinned((3, 1), 0, 0, 100, [5.1, 0.0, 0.0], true);
+        moved.skinned((3, 1), 0, at(0), 100, [5.1, 0.0, 0.0], true);
         assert!(moved.runs.is_empty(), "nothing kept from before a forgetting");
     }
 }

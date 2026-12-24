@@ -1,0 +1,256 @@
+/// The sun's shadow maps: this frame's cascades, what of them is drawn, and the passes that draw it into a 2×2 atlas,
+/// one tile a cascade (`cascades.blood`, `receivers.blood`, `shadow_cache.blood` say how each is decided).
+///
+/// A frame goes through it in this order: `fit` (its cascades and their views), then whoever lights soft things tells
+/// `receivers` of what is lit off the picture, `settle`, the casters culled for each cascade's `receivers.planes`,
+/// `plan` once it is known what moves where, and `encode`.
+namespace ig.render
+
+/// A cascade that begins nearer than this, metres from the camera, draws what sways as it sways.
+priv const SWAY_SHADOWS: f32 = 20.0
+
+pub struct SunShadows {
+    /// This frame's; none while the sun casts no shadow.
+    cascades: Cascades = Cascades {}
+    axes: LightAxes
+    /// How far they reach, metres.
+    distance: f32 = 0.0
+    receivers: Receivers
+    work: ShadowWork = ShadowWork {}
+    /// The view slots, a bit each, in which what sways stands still.
+    rigid: u32 = 0
+    /// Every cascade is drawn whole (for tests).
+    whole: bool = false
+    atlas: Tex
+    priv cache: Option<ShadowLayerAtlas>
+    priv tile: u32
+    priv following: HeldCascades = HeldCascades {}
+    priv last: Cascades = Cascades {}
+    priv tiles: ShadowTiles = ShadowTiles {}
+    priv held: Held
+}
+
+/// The static layers' atlas, laid out as the sun's, and what restores from it.
+@derive(Copy)
+priv struct ShadowLayerAtlas { atlas: Tex, reads: ig.gpu.BindGroup }
+
+/// A view whose casters are to be drawn: what was culled for its slot, and which cascade it is.
+@derive(Copy)
+pub struct Casters { slot: u64, layer: MeshLayer = .All, cascade: Option<u64> = .None }
+
+pub fn SunShadows.new(mut core: Core) -> SunShadows {
+    let held = Held {}
+    let tile = shadow_atlas_tile(core.settings)
+    let (atlas, cache) = shadow_atlases(mut held, mut core, tile)
+    let axes = LightAxes.of(ig.math.Vec3.UP)
+    let nowhere = CameraShape {
+        eye: ig.math.Vec3.ZERO, right: ig.math.Vec3.X, up: ig.math.Vec3.UP, forward: ig.math.Vec3.Z, tan_half_fov: 1.0
+        aspect: 1.0, near: 0.1
+    }
+    SunShadows { atlas, cache, tile, held, axes, receivers: Receivers.new(nowhere, axes, Cascades {}, tile) }
+}
+
+priv fn shadow_atlases(mut held: Held, mut core: Core, tile: u32) -> (Tex, Option<ShadowLayerAtlas>) {
+    let size = Size { width: tile * 2, height: tile * 2 }
+    let atlas = held.target(mut core, "shadow atlas", size, SHADOW_FORMAT)
+    if !core.switches.shadow_cache { return (atlas, .None) }
+    let layers = held.target(mut core, "shadow cache", size, SHADOW_FORMAT)
+    let reads = held.group(mut core, "shadow cache", .ShadowCache, [layers.at(0)])
+    (atlas, .Some(.{ atlas: layers, reads }))
+}
+
+/// After a change of settings: the atlases made anew where their size or the cache changed, and nothing of what was
+/// drawn before kept, for the settings may say what casts. Whether the atlas is another one, so that what binds it
+/// must be made again.
+pub fn SunShadows.resize(mut s: SunShadows, mut core: Core) -> bool {
+    s.tiles.forget()
+    s.following.clear()
+    let tile = shadow_atlas_tile(core.settings)
+    if tile == s.tile && core.switches.shadow_cache == (s.cache is .Some(_)) { return false }
+    s.held.release(mut core)
+    let (atlas, cache) = shadow_atlases(mut s.held, mut core, tile)
+    s.atlas = atlas
+    s.cache = cache
+    s.tile = tile
+    true
+}
+
+/// Bindings 2 and 3.
+pub fn SunShadows.bind(s: SunShadows, core: Core, mut entries: Vec<ig.gpu.BindEntry>) {
+    entries.push(s.atlas.at(2))
+    entries.push(sampler_of(3, core.samplers.shadow))
+}
+
+/// Whether the sun casts shadows in this frame.
+@inline
+pub fn SunShadows.drawn(s: SunShadows) -> bool { s.cascades.count > 0 }
+
+/// This frame's cascades: their views, and what the lighting reads of them. `still`: a picture on its own, which must
+/// not depend on the frames before it.
+pub fn SunShadows.fit(
+    mut s: SunShadows,
+    core: Core,
+    lighting: Lighting,
+    camera: Camera,
+    shape: CameraShape,
+    still: bool,
+    mut views: [ViewUniform],
+    mut scene: SceneUniform,
+) {
+    let set = core.settings
+    let sun = lighting.sun.direction.normalize_or_zero()
+    let drawn = set.shadows && lighting.sun.intensity > 0.0 && sun.y > -0.05
+    s.axes = LightAxes.of(sun)
+    s.distance = lighting.shadow_distance.min(set.shadow_distance).min(camera.far).max(camera.near * 4.0)
+    let count = std.num.clamp(set.cascades, 1, 4).to_u64()
+    let light = Sunlight { sun, distance: s.distance, count, tile: s.tile }
+    s.cascades = if !drawn {
+        Cascades {}
+    } else if core.switches.shadow_stagger && !still {
+        s.following.follow(shape, light)
+    } else {
+        Cascades.fresh(shape, light)
+    }
+    s.receivers = Receivers.new(shape, s.axes, s.cascades, s.tile)
+    s.rigid = 0
+    let splits: [f32; 4] = [0.0; 4]
+    let texels: [f32; 4] = [0.0; 4]
+    let side = s.tile.to_f32()
+    for i in 0..s.cascades.count {
+        let c = s.cascades.of[i]
+        // Where the cache keeps what static casters wrote: a cascade with a swaying caster in it is drawn whole every
+        // frame of wind, and this far off a crown's sway is lost in a texel.
+        let begins = if i == 0 { camera.near } else { splits[i - 1] }
+        let sways = still || !core.switches.shadow_cache || begins < SWAY_SHADOWS
+        if !sways { s.rigid |= 1 << (CASCADE_SLOT + i).to_u32() }
+        splits[i] = c.split
+        texels[i] = c.texel
+        scene.cascades[i] = c.view_proj
+        views[CASCADE_SLOT + i] = .{
+            view_proj: c.view_proj, inv_view_proj: ig.math.Mat4.IDENTITY, view: ig.math.Mat4.IDENTITY
+            viewport: .{ x: side, y: side, w: 1.0 }, wind: .{ x: if sways { 1.0 } else { 0.0 } }
+        }
+    }
+    scene.splits = vec4(splits[0], splits[1], splits[2], splits[3])
+    scene.texel = vec4(texels[0], texels[1], texels[2], texels[3])
+    scene.shadow = vec4(0.5 / set.shadow_resolution.to_f32(), count.to_f32(), s.distance * 0.85, s.distance)
+    scene.sun_dir = extended(sun, if drawn { 1.0 } else { 0.0 })
+}
+
+/// What of each cascade is drawn, once all that is lit off the picture is known: `whole` where something is looked up
+/// that is not (an impostor, a particle simulated on the GPU), and wherever a cascade stayed where it was, for it may
+/// be kept for the frames to come.
+pub fn SunShadows.settle(mut s: SunShadows, whole: bool) {
+    for i in 0..s.cascades.count {
+        let stayed = i < s.last.count && s.last.of[i].view_proj == s.cascades.of[i].view_proj
+        if whole || s.whole || stayed { s.receivers.everywhere(i) }
+    }
+    s.last = s.cascades
+}
+
+/// What this frame draws of each tile (`ShadowTiles.plan`); everything, without a cache.
+pub fn SunShadows.plan(
+    mut s: SunShadows,
+    mut core: Core,
+    moving: [Option<TexelRect>; 4],
+    heroes: [HeroShadow],
+    still: bool,
+    layer: |mut Core, u64, mut ig.math.Fnv64| -> bool,
+) {
+    let ready = s.cache is .Some(_) && core.has(.ShadowRestore) && core.has(.ShadowClear)
+    if !ready {
+        s.work = ShadowWork {}
+        s.tiles.forget()
+        return
+    }
+    s.work = s.tiles.plan(s.cascades, s.tile, moving, heroes, still, { slot, key => layer(mut core, slot, mut key) })
+}
+
+/// Draws them: the static layers the cache must have anew first, then each tile restored from them or drawn whole, and
+/// what moves drawn over it. `depth` is the depth-only passes' group 0; `draw` draws the casters of a view.
+pub fn SunShadows.encode(
+    mut s: SunShadows,
+    mut core: Core,
+    mut encoder: ig.gpu.Encoder,
+    mut profiler: Profiler,
+    depth: ig.gpu.BindGroup,
+    draw: |mut Core, mut Profiler, mut ig.gpu.RenderPass, Casters| -> (),
+) {
+    if !s.drawn() { return }
+    let refills = false
+    for i in 0..s.cascades.count { refills = refills || s.work.cascades[i] == .Refill }
+    if refills && s.cache is .Some(cache) {
+        // The other cascades' tiles keep their static layers: only the tiles drawn anew are cleared, one by one.
+        let pass = depth_pass(mut encoder, mut profiler, "shadow cache", cache.atlas.view, true)
+        for i in 0..s.cascades.count {
+            if s.work.cascades[i] != .Refill { continue }
+            s.into_tile(mut pass, i, TexelRect.whole(s.tile))
+            draw_tile(mut pass, core.pipe(.ShadowClear), .None)
+            pass.set_bind_group_at(0, depth, [view_offset(CASCADE_SLOT + i)])
+            draw(mut core, mut profiler, mut pass, .{ slot: CASCADE_SLOT + i, layer: .Static, cascade: .Some(i) })
+        }
+        pass.end(mut encoder)
+    }
+    let kept = s.work.sun_kept(s.cascades.count)
+    let pass = depth_pass(mut encoder, mut profiler, "shadows", s.atlas.view, kept)
+    for i in 0..s.cascades.count {
+        let whole = TexelRect.whole(s.tile)
+        s.into_tile(mut pass, i, whole)
+        let layer: MeshLayer = .Moving
+        let restored: Option<TexelRect> = .None
+        match s.work.cascades[i] {
+            .Direct => {
+                if kept { draw_tile(mut pass, core.pipe(.ShadowClear), .None) }
+                // Drawn for this frame alone: no more of it than is looked up.
+                s.into_tile(mut pass, i, s.receivers.rect(i))
+                layer = .All
+            }
+            .Refill => restored = .Some(whole)
+            .Reuse(rect) => restored = rect
+        }
+        if restored is .Some(rect) && s.cache is .Some(cache) {
+            s.into_tile(mut pass, i, rect)
+            draw_tile(mut pass, core.pipe(.ShadowRestore), .Some(cache.reads))
+            profiler.draw(1, 1)
+            s.into_tile(mut pass, i, whole)
+        }
+        pass.set_bind_group_at(0, depth, [view_offset(CASCADE_SLOT + i)])
+        draw(mut core, mut profiler, mut pass, .{ slot: CASCADE_SLOT + i, layer, cascade: .Some(i) })
+    }
+    pass.end(mut encoder)
+}
+
+/// Draws into cascade `i`'s tile, no more than `rect` of it.
+priv fn SunShadows.into_tile(s: SunShadows, mut pass: ig.gpu.RenderPass, i: u64, rect: TexelRect) {
+    let x = (i % 2).to_u32() * s.tile
+    let y = (i / 2).to_u32() * s.tile
+    let side = s.tile.to_f32()
+    pass.set_viewport(x.to_f32(), y.to_f32(), side, side, 0.0, 1.0)
+    pass.set_scissor(x + rect.x0, y + rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0)
+}
+
+/// Clears what the scissor leaves of a shadow map to the far plane, or restores it from what `reads` holds.
+priv fn draw_tile(
+    mut pass: ig.gpu.RenderPass,
+    pipeline: Option<ig.gpu.RenderPipeline>,
+    reads: Option<ig.gpu.BindGroup>,
+) {
+    pass.set_pipeline(pipeline ?? return)
+    if reads is .Some(reads) { pass.set_bind_group(0, reads) }
+    pass.draw(3)
+}
+
+/// A pass into a shadow map, which keeps the standard depth: far is 1.
+priv fn depth_pass(
+    mut encoder: ig.gpu.Encoder,
+    mut profiler: Profiler,
+    label: str,
+    view: ig.gpu.TextureView,
+    kept: bool,
+) -> ig.gpu.RenderPass {
+    let timestamps = profiler.pass(label)
+    let load: ig.gpu.LoadDepth = if kept { .Load } else { .Clear(1.0) }
+    encoder.render_pass(.{ label: label.clone(), color: [], depth: .Some(.{ view, load }), timestamps })
+}
+
+pub fn SunShadows.walk(s: SunShadows, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) { s.held.walk(mut walk, gpu, .Shadows) }

@@ -1,0 +1,283 @@
+/// `vfx compare`: two effects on the same stage (one camera framing both, the same ages over the longer of them, the
+/// same seed), or one effect's file in the working tree against the same file at a git revision (`--rev`): a sheet with
+/// A's row above B's over each backdrop, a film of them side by side, and a report of both's look, what changed (B - A)
+/// and the findings each has that the other has not. Each is held to its own visual target where its file declares one
+/// (`beats.blood`): a beat B loses that A held is among `only_b`.
+namespace ig.cli
+
+/// Draw two effects side by side, or one before and after a git revision, and say what changed.
+///
+/// The first is A, the one before; the second B, the one after. With `--strict`, B is held to the bar.
+@derive(cli.Command)
+priv struct VfxCompareArgs {
+    /// The first effect (A, the one before), by name or an effect file's path. With `--rev`: the only one.
+    @cli.Command(positional: true)
+    a: str
+    /// The second (B, the one after).
+    @cli.Command(positional: true)
+    b: Option<str> = .None
+    /// Compare the effect's file as it is (B) against the same file at this git revision (A, `git show <rev>:<file>`).
+    @cli.Command(value_name: "REV", conflicts: "b")
+    rev: Option<str> = .None
+    /// Hold B to the bar: fail if any `warn` finding of B's stands, or anything of B's is over its budget.
+    strict: bool = false
+    stage: StageArgs
+}
+
+pub fn vfx_compare(mut p: Program, studio: Studio) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+} {
+    p.offer<VfxCompareArgs>("vfx compare") { a => try a.compared(studio) }
+}
+
+/// The file at `path` as it was at the git revision `rev`.
+priv fn at_revision(path: str, rev: str) -> str needs { std.sys.Process } fails { Failed } {
+    let dir = match std.path.parent_view(path) { .Some(d) if !d.is_empty() => d.to_owned(), _ => "." }
+    let what = "$rev:./${file_name(path)}"
+    let git = std.sys.command("git")
+    for a in ["-C", dir.clone(), "show", what.clone()] { std.sys.arg(mut git, a) }
+    let shown = std.sys.Process.run(git) catch {
+        std.sys.Nonzero { output } => fail Failed { why: "git show $what (in $dir): ${output.stderr.trim()}" }
+        std.sys.IoError { kind, .. } => fail Failed { why: "git: $kind" }
+    }
+    shown.stdout
+}
+
+/// B - A of every number two values both hold, as deep as they go (null where either has none).
+fn told_delta(a: ig.vfx.Json, b: ig.vfx.Json) -> ig.vfx.Json {
+    if a is .Object(one) && b is .Object(other) {
+        let out = ig.vfx.Fields {}
+        for i in 0..one.len() {
+            let name = one.name(i)
+            if other.get(name) is .Some(there) { out.set(name.to_owned(), told_delta(one.value(i), there)) }
+        }
+        return .Object(out)
+    }
+    if a.number() is .Some(x) && b.number() is .Some(y) { told_round(y - x, 4) } else { .Null }
+}
+
+/// `x` as a sentence says it: a whole number without its point.
+fn plainly(x: f64) -> str {
+    let text = ig.vfx.Json.of(x).write()
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+/// What a number moved by from A's to B's, as a line says it (none: it stands).
+priv fn number_moved(key: str, a: ig.vfx.Json, b: ig.vfx.Json) -> Option<str> {
+    match (a.number(), b.number()) {
+        (.Some(x), .Some(y)) => {
+            if (y - x).abs() <= 5e-4 { return .None }
+            let by = rounded_to(y - x, 4)
+            .Some("$key ${plainly(x)} -> ${plainly(y)} (${if by >= 0.0 { "+" } else { "" }}${plainly(by)})")
+        },
+        (.None, .Some(y)) => .Some("$key - -> ${plainly(y)}"),
+        (.Some(x), .None) => .Some("$key ${plainly(x)} -> -"),
+        _ => .None,
+    }
+}
+
+/// A line a backdrop of what changed: each number of the motion that moved, from A's to B's.
+priv fn look_changes(quality: str, a: LookReport, b: LookReport) -> Vec<str> {
+    let (one, other) = (a.numbers(), b.numbers())
+    let (lines, rest): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..one.len() {
+        let key = one.name(i)
+        let .Some(there) = other.get(key) else { continue }
+        if one.value(i) is .Object(mine) && there is .Object(theirs) {
+            let parts: Vec<str> = []
+            for k in 0..mine.len() {
+                let .Some(their) = theirs.get(mine.name(k)) else { continue }
+                if number_moved(mine.name(k), mine.value(k), their) is .Some(said) { parts.push(said.clone()) }
+            }
+            lines.push("$quality $key, B against A: ${if parts.is_empty() { "the same" } else { std.text.join(parts, ", ") }}")
+        } else if number_moved(key, one.value(i), there) is .Some(said) { rest.push(said.clone()) }
+    }
+    if !rest.is_empty() { lines.push("$quality, B against A: ${std.text.join(rest, ", ")}") }
+    lines
+}
+
+/// The findings of `these` that `those` have not ([[LookFinding.same]]: by code, backdrop, layer and target).
+fn found_only(these: [LookFinding], those: [LookFinding]) -> Vec<LookFinding> {
+    [f.clone() for f in these if !those.any({ o => o.same(f) })]
+}
+priv fn told_findings(these: [LookFinding]) -> ig.vfx.Json { .List([f.json() for f in these]) }
+
+/// A name as a folder's takes it.
+priv fn tidy_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+            || c == '.' || c == '@'
+        out.push_char(if kept { c } else { std.text.Char('-') })
+    }
+    out
+}
+
+/// A and B as they are read: each its name and what it holds, and where it came from.
+priv fn VfxCompareArgs.sides(
+    a: VfxCompareArgs, files: EffectFiles,
+) -> (Vec<ig.vfx.Source>, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let one = files.effect(a.a)?
+    let path = files.path(a.a)
+    let (sides, from): (Vec<ig.vfx.Source>, Vec<str>) = if a.rev is .Some(rev) {
+        ([effect_source("${one.name}@$rev", at_revision(path, rev)?), one], ["$path at $rev", path])
+    } else if a.b is .Some(b) { ([one, files.effect(b)?], [path, files.path(b)]) } else {
+        fail misused("compare: a second effect, or --rev")
+    }
+    if sides[0].name == sides[1].name {
+        let name = sides[0].name.clone()
+        sides[0].name = "$name (a)"
+        sides[1].name = "$name (b)"
+    }
+    (sides, from)
+}
+
+/// Over each backdrop, each run of ages as A's row with B's row under it: the takes' pictures, or what was measured of
+/// them (`masks`), and their labels. A run short of a row is filled up.
+priv fn pair_cells(plan: VfxPlan, takes: [Take], columns: u64, masks: bool) -> (Vec<Image>, Vec<str>) {
+    let (cells, labels): (Vec<Image>, Vec<str>) = ([], [])
+    let ages = plan.ages.len()
+    for row in 0..plan.backdrops.len() {
+        let first: u64 = 0
+        while first < ages {
+            for side in 0u64..2 {
+                for k in first..first + columns {
+                    if k >= ages {
+                        cells.push(Image.filled(1, 1, [24, 24, 28, 255]))
+                        labels.push("")
+                        continue
+                    }
+                    let at = row * ages + k
+                    cells.push(if masks { takes[side].masks[at].clone() } else { takes[side].cells[at].clone() })
+                    labels.push(
+                        "${plan.subjects[side].name} ${fixed(plan.ages[k], 2)} s ${plan.backdrops[row].name()}"
+                    )
+                }
+            }
+            first += columns
+        }
+    }
+    (cells, labels)
+}
+
+/// A side's own words: its summary's lines under its letter.
+priv fn say_side(mut summary: Vec<str>, side: str, report: LookReport, target: TargetMeasured) {
+    for l in report.lines() { summary.push("$side $l") }
+    for l in target.lines { summary.push("$side $l") }
+}
+
+priv fn VfxCompareArgs.compared(a: VfxCompareArgs, studio: Studio) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    let start = std.perf.now_ns()
+    let files = EffectFiles.read(a.stage.library.clone() ?? studio.library.clone())?
+    let (sides, sources) = a.sides(files)?
+    let names = [s.name.clone() for s in sides]
+    let EffectsNamed { library, ids, .. } = files.named(sides)?
+    // The copies of each its visual target is weighed with (its `beats` and `low`).
+    let copies: Vec<TargetCopies> = []
+    for id in ids { copies.push(TargetCopies.add(mut library, id)) }
+    let layers = files.layers(library)?
+    let cast: Vec<StageBody> = []
+    let folder = "compare-${tidy_name(names[0])}-vs-${tidy_name(names[1])}"
+    let plan = VfxPlan.new(library, names, a.stage, studio, ["high"], folder, mut cast)?
+    let references: Vec<Reference> = []
+    for path in a.stage.reference { references.push(Reference.load(path)?) }
+    make_folder(plan.out)?
+    let columns = std.num.min(std.num.max(a.stage.cols, 1).to_u64(), plan.ages.len())
+    let s = Shoot.open(move library, move layers, move plan)?
+    let sections: Vec<ig.vfx.Fields> = []
+    let taken: Vec<Vec<Take>> = []
+    // A's at each quality, then B's.
+    let reports: Vec<Vec<LookReport>> = [[], []]
+    let targets: Vec<Vec<TargetMeasured>> = [[], []]
+    for preset in s.plan.qualities.clone() {
+        s.set_quality(preset)?
+        let base = std.path.join(s.plan.out, "compare.${preset.name}")
+        let film: Option<(str, u32)> = if a.stage.fps > 0 { .Some(("$base.mp4", a.stage.fps)) } else { .None }
+        let takes = record(mut s, film, a.stage.masks)?
+        let said = ig.vfx.Fields {}
+        s.told_renderer(mut said)
+        let (cells, labels) = pair_cells(s.plan, takes, columns, false)
+        sheet(cells, labels, columns.to_u32(), references).save("$base.png")?
+        said.set("sheet", told_text("$base.png"))
+        if a.stage.masks {
+            let (cells, labels) = pair_cells(s.plan, takes, columns, true)
+            sheet(cells, labels, columns.to_u32(), []).save("$base.masks.png")?
+            said.set("masks", told_text("$base.masks.png"))
+        }
+        said.set("film", match film { .Some(f) => told_text(f.0), .None => .Null })
+        for side in 0u64..2 {
+            let subject = s.plan.subjects[side].clone()
+            let report = s.judged(subject, preset.name, mut takes[side])
+            // Each held to its own visual target, where its file declares one.
+            let target = s.measure_target(subject, copies[side], preset.name)?
+            for f in target.findings { report.findings.push(f.clone()) }
+            reports[side].push(report)
+            targets[side].push(target)
+        }
+        sections.push(said)
+        taken.push(takes)
+    }
+    for side in 0u64..2 { look_drift(mut reports[side]) }
+
+    let qualities = ig.vfx.Fields {}
+    let (summary, over): (Vec<str>, u64) = ([], 0)
+    for k in 0..sections.len() {
+        let one = reports[0][k]
+        let other = reports[1][k]
+        let (mine, theirs) = (ig.vfx.Fields {}, ig.vfx.Fields {})
+        let quality = s.plan.qualities[k].quality
+        quality_section(mut mine, taken[k][0], one, targets[0][k], quality)
+        quality_section(mut theirs, taken[k][1], other, targets[1][k], quality)
+        let (mine, theirs) = (ig.vfx.Json.Object(mine), ig.vfx.Json.Object(theirs))
+        over += section_over(theirs)
+        sections[k].set("delta", told([
+            ("look", told_delta(.Object(one.numbers()), .Object(other.numbers())))
+            ("peak", told_delta(taken[k][0].most.json(), taken[k][1].most.json()))
+        ]))
+        sections[k].set("only_a", told_findings(found_only(one.findings, other.findings)))
+        sections[k].set("only_b", told_findings(found_only(other.findings, one.findings)))
+        sections[k].set("a", mine)
+        sections[k].set("b", theirs)
+        say_side(mut summary, "A", one, targets[0][k])
+        say_side(mut summary, "B", other, targets[1][k])
+        summary.append_move(look_changes(one.quality, one, other))
+        qualities.set(one.quality, .Object(sections[k].clone()))
+    }
+    // Each side's findings: what its data alone shows, then what its pictures do.
+    let merged: Vec<Vec<LookFinding>> = []
+    let about: Vec<ig.vfx.Json> = []
+    for side in 0u64..2 {
+        let id = s.plan.subjects[side].effect
+        let found = static_findings(s.library, id)
+        for r in reports[side] { for f in r.findings { found.push(f.clone()) } }
+        merged.push(look_merged(found))
+        let .Some(effect) = s.library.get(id) else { continue }
+        about.push(told([
+            ("effect", told_text(names[side])), ("file", told_text(sources[side])), ("about", told_text(effect.about))
+            ("duration", told_finite(effect.duration)), ("size", told_round(effect.size.to_f64(), 3))
+        ]))
+    }
+    // Whether B, the one after, is within the bar.
+    let (warn, note) = look_counts(merged[1])
+    let out = s.plan.fields()
+    out.set("ok", .Bool(look_passes(warn, over, a.strict)))
+    out.set("warn", told_count(warn))
+    out.set("note", told_count(note))
+    out.set("over", told_count(over))
+    out.set("a", about[0].clone())
+    out.set("b", about[1].clone())
+    out.set("findings", told([
+        ("a", told_findings(merged[0])), ("b", told_findings(merged[1]))
+        ("only_a", told_findings(found_only(merged[0], merged[1])))
+        ("only_b", told_findings(found_only(merged[1], merged[0])))
+    ]))
+    out.set("summary", told_texts(summary))
+    out.set("qualities", .Object(qualities))
+    let ShootDone { adapter, plan, .. } = s.close()?
+    out.set("out", told_text(plan.out))
+    out.set("adapter", told_text(adapter))
+    out.set("ms", told_round((std.perf.now_ns() - start).to_f64() / 1e6, 0))
+    write_report(out, plan.out)?
+}

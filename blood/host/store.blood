@@ -1,0 +1,378 @@
+/// Durable worlds: one that outlives the process running it (a place players live in), kept in a [[Backend]] between
+/// runs of the same schema, and across the nodes of a fleet.
+///
+/// A world is hosted under a lease epoch (`ig.kernel.Epoch`): one higher every time it is given to a node (hosted the
+/// first time, after a node is lost, moved). Everything a holder writes goes under its epoch, so a node that lost its
+/// lease and does not know it yet writes where nothing reads, and never removes what the newer holder needs:
+///
+/// ```text
+/// <name>/<epoch>/meta.json                 the commit marker, written last: what the save is, and the tick of its
+///                                          snapshot
+/// <name>/<epoch>/snapshots/<tick>.snap     the world at that tick
+/// <name>/<epoch>/content/<hash>.bin        the content nodes it names, one each ([[encode_node]])
+/// <name>/<epoch>/journal/<first>-<last>.seg  every tick's input since the snapshot ([[Journal]])
+/// ```
+///
+/// Epochs and ticks are zero-padded so that keys list in order.
+///
+/// - **A save** ([[Store.save]], where files are written) puts the content that is not under the epoch yet, the
+///   snapshot, then the meta naming it. Each put is whole or nothing, so a save interrupted before the meta leaves
+///   the previous meta in force, naming the previous snapshot, which is still there: only once the meta is in place
+///   does retention remove what it supersedes.
+/// - **A load** ([[Store.load]], as some epoch) reads the newest epoch at or before it that holds a complete save,
+///   replays the journal after that snapshot (each tick checked against its recorded hash), and has the game take the
+///   world on (`ig.kernel.Game.restored`). A build that steps the world differently from the one that journaled it
+///   (any change to the rules does, sooner or later) keeps the world as of the last tick it replays to the recorded
+///   state, and drops the journal from there ([[Diverged]]): what a crash under the old build would have lost, and no
+///   more.
+/// - **The holder of a newly given epoch** loads as it, then [[Store.begin]]s: a snapshot under its own epoch, before
+///   it steps, so each epoch's journal starts at a snapshot of its own and the older epochs can go.
+/// - [[Stored.of]] copies everything a save needs out of the world, so that the thread that steps it never encodes or
+///   writes.
+///
+/// Loading never starts a world over: what a store that cannot be read means is the caller's to decide.
+namespace ig.host
+
+/// The store's format: any change to the layout or to what a file holds takes a new one.
+priv const STORE_FORMAT: u32 = 3
+priv const META: str = "meta.json"
+priv const SNAPSHOTS: str = "snapshots/"
+priv const CONTENT: str = "content/"
+priv const JOURNAL: str = "journal/"
+
+/// `meta.json`.
+@derive(Eq, Show, std.Json)
+pub struct StoreMeta {
+    format: u32
+    game: str
+    /// The fingerprint of the schema of the build that saved it, as 16 hex digits, and its git commit ([[Build]]).
+    schema: str
+    commit: Option<str>
+    /// The level the world was created from, if any.
+    level: Option<str>
+    /// The epoch it was saved under.
+    epoch: u64
+    /// The tick of its snapshot.
+    tick: u64
+    /// Unix seconds.
+    saved: u64
+}
+
+/// The files are there but cannot be read as this game's world.
+@derive(Eq)
+pub struct BadStore { why: str }
+
+impl std.Show for BadStore {
+    fn show(e: BadStore, mut out: str) { out.push(e.why) }
+}
+
+priv fn bad_store(why: str) fails { BadStore } { fail BadStore { why: why.clone() } }
+
+/// A world as loaded.
+pub struct Loaded<S> {
+    world: ig.kernel.World<S>
+    /// What the game says it did as it took it on.
+    restored: std.json.Value
+    meta: StoreMeta
+    /// The epoch it was read from.
+    epoch: ig.kernel.Epoch
+    /// How many journaled ticks were replayed onto the snapshot.
+    replayed: u64
+    /// Where this build stopped replaying the journal, if it did before its end.
+    diverged: Option<Diverged>
+}
+
+/// A journaled tick this build does not step to the state the journal recorded after it.
+@derive(Copy, Eq)
+pub struct Diverged {
+    /// The tick (of its input) it differs at: the first one dropped. The world is as of the tick before.
+    tick: u64
+    recorded: ig.kernel.StateHash
+    replayed: ig.kernel.StateHash
+    /// How many journaled ticks were dropped, that one included.
+    dropped: u64
+}
+
+impl std.Show for Diverged {
+    fn show(d: Diverged, mut out: str) {
+        out.push("this build steps the world differently from the one that journaled it: at tick ${d.tick} ")
+        out.push("the journal recorded state ${d.recorded}, this build reached ${d.replayed}; kept as of tick ${d.tick}, ")
+        out.push("${d.dropped} journaled ticks dropped")
+    }
+}
+
+/// One world in a backend, as held under one epoch: what this epoch's holder reads and writes.
+@derive(Eq)
+pub struct Store { name: str, epoch: ig.kernel.Epoch }
+
+/// The world called `name`, held under `epoch`.
+pub fn Store.new(name: str, epoch: ig.kernel.Epoch) -> Store { Store { name: name.clone(), epoch } }
+
+/// As messages name it.
+fn Store.describe(s: Store) -> str needs { Backend } { "${Backend.location()}/${s.name} (epoch ${s.epoch.raw})" }
+
+/// `<name>/<epoch>/`.
+priv fn epoch_prefix(name: str, epoch: u64) -> str { "$name/${digits(epoch, 20)}/" }
+fn Store.prefix(s: Store) -> str { epoch_prefix(s.name, s.epoch.raw) }
+
+priv fn snapshot_key(prefix: str, tick: u64) -> str { "${prefix}$SNAPSHOTS${digits(tick, 20)}.snap" }
+priv fn node_key(prefix: str, hash: ig.kernel.ContentHash) -> str { "${prefix}$CONTENT${hash.hex()}$NODE_SUFFIX" }
+
+/// The epoch `key` is under.
+priv fn Store.epoch_of(s: Store, key: str) -> Option<u64> {
+    let parts = std.text.splitn(key[s.name.len() + 1..].clone(), "/", 2)
+    if parts.len() == 2 { (try std.text.parse_u64(parts[0])).ok() } else { .None }
+}
+
+/// Every key of this world, any epoch.
+priv fn Store.keys(s: Store) -> Vec<(u64, str)> needs { Backend } fails { std.sys.IoError } {
+    let out: Vec<(u64, str)> = []
+    for key in Backend.list("${s.name}/")? { if s.epoch_of(key) is .Some(epoch) { out.push((epoch, key.clone())) } }
+    out
+}
+
+/// Whether anything was ever written here, under any epoch (a name in use).
+pub fn Store.exists(s: Store) -> bool needs { Backend } fails { std.sys.IoError } { s.keys()?.len() > 0 }
+
+/// The meta of the newest epoch at or before this store's that holds a complete save; `None` if there is none.
+pub fn Store.newest(s: Store) -> Option<StoreMeta> needs { Backend } fails { std.sys.IoError, BadStore } {
+    let newest: Option<u64> = .None
+    for (epoch, key) in s.keys()? {
+        if epoch <= s.epoch.raw && epoch >= (newest ?? 0) && key == "${epoch_prefix(s.name, epoch)}$META" {
+            newest = .Some(epoch)
+        }
+    }
+    let .Some(epoch) = newest else { return .None }
+    let key = "${epoch_prefix(s.name, epoch)}$META"
+    let read: Result<StoreMeta, std.json.Bad> = try std.json.decode_bytes(s.read(key)?)
+    match move read {
+        .Err(why) => {
+            bad_store("${s.describe()}: $key: ${std.text.show(why)}")?
+            .None
+        },
+        .Ok(meta) => {
+            if meta.format != STORE_FORMAT {
+                bad_store("${s.describe()}: store format ${meta.format}, this build reads $STORE_FORMAT")?
+            }
+            .Some(meta)
+        },
+    }
+}
+
+/// The bytes of `key`, which was there.
+priv fn Store.read(s: Store, key: str) -> Vec<u8> needs { Backend } fails { std.sys.IoError, BadStore } {
+    let bytes = Backend.get(key)?
+    if bytes is .None { bad_store("${s.describe()}: $key is not there")? }
+    bytes ?? []
+}
+
+/// Load the newest complete save at or before this epoch: its snapshot, the journal after it replayed, each tick
+/// shown to `on_tick` (the world after it, and its input: for whatever the rules earned in those ticks), then taken
+/// on by the game. `None` if nothing is stored.
+pub fn Store.load<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable>(
+    s: Store, game: ig.kernel.Game<S, C>, level: Option<str>,
+    on_tick: (ig.kernel.World<S>, ig.kernel.TickInput<C>) -> ()
+) -> Option<Loaded<S>> needs { Backend } fails { std.sys.IoError, BadStore } {
+    s.load_with(game, { mut w => game.restored(mut w, level) }, on_tick)?
+}
+
+/// [[Store.load]], the world taken on by `restore`: a closure, as a world whose state may be any type counts as
+/// keeping what it is handed.
+priv fn Store.load_with<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable>(
+    s: Store, game: ig.kernel.Game<S, C>, restore: (mut ig.kernel.World<S>) -> Result<std.json.Value, str>,
+    on_tick: (ig.kernel.World<S>, ig.kernel.TickInput<C>) -> ()
+) -> Option<Loaded<S>> needs { Backend } fails { std.sys.IoError, BadStore } {
+    let .Some(meta) = s.newest()? else { return .None }
+    let here = s.describe()
+    let opens = open_with(meta.commit, "inspect ${Backend.location()}/${s.name}")
+    if meta.game != game.name { bad_store("$here holds a world of `${meta.game}`, not `${game.name}`; $opens")? }
+    let prefix = epoch_prefix(s.name, meta.epoch)
+    let keys = Backend.list(prefix)?
+    let content = s.content(prefix, keys)?
+    let snapshot = s.read(snapshot_key(prefix, meta.tick))?
+    let w = s.resumed(game, snapshot, content, meta, opens)?
+    let journal = s.journal_after(prefix, keys, meta.tick)?
+    let (replayed, diverged): (u64, Option<Diverged>) = (0, .None)
+    while replayed < journal.len() && diverged is .None {
+        let t = journal[replayed]
+        let input = s.input_of<C>(t)?
+        let _ = game.step(mut w, input)
+        let reached = w.hash()
+        if reached == t.hash {
+            on_tick(w, input)
+            replayed += 1
+        } else {
+            diverged = .Some(Diverged {
+                tick: t.tick, recorded: t.hash, replayed: reached, dropped: journal.len() - replayed
+            })
+        }
+    }
+    if diverged is .Some(_) {
+        // It stepped the tick it differs at: the world before it is the snapshot and the ticks that matched, stepped
+        // again.
+        w = s.resumed(game, snapshot, content, meta, opens)?
+        for i in 0..replayed { let _ = game.step(mut w, s.input_of<C>(journal[i])?) }
+    }
+    match restore(mut w) {
+        .Ok(restored) => .Some(Loaded<S> {
+            world: w, restored: restored.clone(), epoch: ig.kernel.Epoch { raw: meta.epoch }, meta, replayed, diverged
+        }),
+        .Err(why) => {
+            bad_store("$here: this build cannot take the world on: $why")?
+            .None
+        },
+    }
+}
+
+/// The world `snapshot` holds, which `meta` names.
+priv fn Store.resumed<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    s: Store, game: ig.kernel.Game<S, C>, snapshot: Vec<u8>, content: ig.kernel.Nodes, meta: StoreMeta, opens: str
+) -> ig.kernel.World<S> needs { Backend } fails { BadStore } {
+    let w = game.resume(snapshot, content) catch { why =>
+        fail BadStore { why: "${s.describe()}: tick ${meta.tick}: ${std.text.show(why)}; $opens" }
+    }
+    if w.tick != meta.tick { bad_store("${s.describe()}: the snapshot of tick ${meta.tick} is at tick ${w.tick}")? }
+    w
+}
+
+priv fn Store.input_of<C: ig.kernel.Wire>(
+    s: Store, t: JournalTick
+) -> ig.kernel.TickInput<C> needs { Backend } fails { BadStore } {
+    ig.kernel.from_wire(t.input) catch { why =>
+        fail BadStore { why: "${s.describe()}: journal: tick ${t.tick}: ${std.text.show(why)}" }
+    }
+}
+
+/// Every content node under `prefix`, whose keys are `keys`.
+priv fn Store.content(
+    s: Store, prefix: str, keys: Vec<str>
+) -> ig.kernel.Nodes needs { Backend } fails { std.sys.IoError, BadStore } {
+    let nodes = ig.kernel.Nodes.new()
+    let folder = "$prefix$CONTENT"
+    for key in keys {
+        if !key.starts_with(folder) { continue }
+        let .Some(hash) = node_named(key[folder.len()..].clone()) else { continue }
+        let bytes = s.read(key)?
+        let taken = try take_node(mut nodes, hash, key, bytes)
+        if taken is .Err(why) { bad_store("${s.describe()}: ${std.text.show(why)}")? }
+    }
+    nodes
+}
+
+/// Every journaled tick under `prefix` (whose keys are `keys`) from tick `from` on, in order.
+priv fn Store.journal_after(
+    s: Store, prefix: str, keys: Vec<str>, from: u64
+) -> Vec<JournalTick> needs { Backend } fails { std.sys.IoError, BadStore } {
+    let folder = "$prefix$JOURNAL"
+    let segments: Vec<((u64, u64), str)> = []
+    for key in keys {
+        if !key.starts_with(folder) { continue }
+        if segment_ticks(key[folder.len()..].clone()) is .Some(ticks) { segments.push((ticks, key.clone())) }
+    }
+    segments.sort()
+    let journal: Vec<JournalTick> = []
+    for ((first, last), key) in segments {
+        // Before the snapshot: covered by it.
+        if last < from || (last == from && ig.math.fault("host.load_skips_segment_at_snapshot")) { continue }
+        for t in decode_segment(key, s.read(key)?, first, last)? {
+            if t.tick < from { continue }
+            let next = from + journal.len()
+            if t.tick != next {
+                bad_store(
+                    "${s.describe()}: the journal has a gap: $key continues at tick ${t.tick}, the world is at $next"
+                )?
+            }
+            journal.push(t.clone())
+        }
+    }
+    journal
+}
+
+/// The first save under this epoch: the snapshot its journal starts from. The holder of a newly given epoch calls it
+/// with the world as loaded, before stepping it. An epoch something was already written under is refused: an epoch is
+/// given to one holder once.
+pub fn Store.begin(s: Store, stored: Stored) needs { Backend } fails { std.sys.IoError, BadStore } {
+    if Backend.list(s.prefix())?.len() > 0 && !ig.math.fault("host.epoch_begun_twice") {
+        bad_store("${s.describe()}: this epoch already holds a save; an epoch is given to one holder once")?
+    }
+    s.save(stored)?
+}
+
+/// Remove everything of this world, every epoch: a reset.
+pub fn Store.erase(s: Store) needs { Backend } fails { std.sys.IoError } {
+    for key in Backend.list("${s.name}/")? { Backend.delete(key)? }
+}
+
+/// A world copied out for saving.
+pub struct Stored {
+    meta: StoreMeta
+    priv snapshot: Vec<u8>
+    /// Every content node it names, and those of them the store has not been given.
+    priv names: Vec<ig.kernel.ContentHash>
+    priv content: Vec<ig.kernel.Node>
+}
+
+/// Everything a save of `w` under `epoch` needs, at `now` (Unix seconds). `kept` is what the epoch's saves were given
+/// so far, a new one after a save that failed.
+pub fn Stored.of<S: ig.kernel.Columns + std.Storable, C>(
+    game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, build: Build, level: Option<str>, epoch: ig.kernel.Epoch,
+    mut kept: Kept, now: u64
+) -> Stored {
+    let content = kept.copy_new(w)
+    let names = w.nodes.reachable(w.roots())
+    kept.keep_only(names)
+    Stored {
+        meta: StoreMeta {
+            format: STORE_FORMAT, game: game.name.clone(), schema: ig.kernel.hex16(game.layout.fingerprint),
+            commit: build.commit.clone(),
+            level: level.clone(), epoch: epoch.raw, tick: w.tick, saved: now,
+        },
+        snapshot: w.snapshot(), names, content,
+    }
+}
+
+/// Write it under this epoch: the content it names that is not there yet, the snapshot, then the meta naming it,
+/// which commits the save; and once that is in place, remove what it supersedes.
+pub fn Store.save(s: Store, stored: Stored) needs { Backend } fails { std.sys.IoError, BadStore } {
+    let prefix = s.prefix()
+    let before = s.keys()?
+    let there: std.Set<str> = std.Set.new()
+    for (epoch, key) in before { if epoch == s.epoch.raw { there.insert(key.clone()) } }
+    let nodes: Vec<(str, Vec<u8>)> = []
+    for node in stored.content {
+        let key = node_key(prefix, node.hash())
+        if !there.contains(key) { nodes.push((key.clone(), encode_node(node))) }
+        there.insert(key)
+    }
+    let named: std.Set<str> = std.Set.new()
+    for hash in stored.names {
+        let key = node_key(prefix, hash)
+        if !there.contains(key) {
+            bad_store("${s.describe()}: content ${hash.hex()} was given before and is not there")?
+        }
+        named.insert(key)
+    }
+    Backend.put_all(nodes)?
+    let snapshot = snapshot_key(prefix, stored.meta.tick)
+    Backend.put(snapshot, stored.snapshot)?
+    Backend.put("$prefix$META", std.bytes.of_str(std.json.encode_pretty(stored.meta)))?
+    for (epoch, key) in before {
+        if s.supersedes(prefix, epoch, key, snapshot, stored.meta.tick, named) { Backend.delete(key)? }
+    }
+}
+
+/// Whether a save of `tick`, in place as `snapshot` and the content `named`, has no more use for `key` of `epoch`:
+/// the epoch's older snapshots, its journal before this snapshot, content no longer named, and every older epoch.
+priv fn Store.supersedes(
+    s: Store, prefix: str, epoch: u64, key: str, snapshot: str, tick: u64, named: std.Set<str>
+) -> bool {
+    // A newer holder's is never ours to touch.
+    if epoch > s.epoch.raw { return ig.math.fault("host.stale_holder_deletes_newer_epoch") }
+    if epoch < s.epoch.raw { return true }
+    let rest = key[prefix.len()..].clone()
+    if rest.starts_with(JOURNAL) {
+        return segment_ticks(rest[JOURNAL.len()..].clone()) is .Some(ticks) && ticks.1 < tick
+    }
+    if rest.starts_with(SNAPSHOTS) { return key != snapshot }
+    rest.starts_with(CONTENT) && !named.contains(key)
+}

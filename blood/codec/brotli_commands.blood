@@ -1,0 +1,147 @@
+/// Brotli's commands: some literals, then a copy of what came before or of the dictionary. How
+/// lengths and distances become symbols and extra bits (RFC 7932, sections 4 and 5).
+namespace ig.codec
+
+/// One command. `coded` is the length the copy is announced with, which for a dictionary word is the
+/// word's own and may differ from `copied`, the bytes that come of it.
+@derive(Copy)
+priv struct BrotliCommand {
+    literals: u32
+    copied: u32
+    coded: u32
+    /// Below 16 one of the last distances, else the distance and 15.
+    distance: u32
+    symbol: u32
+}
+
+/// Commands from here on name their distance.
+priv const COMMANDS_WITH_DISTANCE: u32 = 128
+priv const COMMAND_SYMBOLS: u64 = 704
+priv const LITERAL_SYMBOLS: u64 = 256
+priv const SHORT_DISTANCES: u32 = 16
+
+priv const LITERALS_FROM: [u32; 24] =
+    [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+priv const LITERALS_EXTRA: [u32; 24] =
+    [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+priv const COPIED_FROM: [u32; 24] =
+    [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+priv const COPIED_EXTRA: [u32; 24] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+
+@inline
+priv fn log2_floor(x: u32) -> u32 { 31 - x.leading_zeros() }
+
+/// The class of a number of literals.
+@inline
+priv fn literals_class(n: u32) -> u32 {
+    if n < 6 { return n }
+    if n < 130 {
+        let bits = log2_floor(n - 2) - 1
+        return bits * 2 + ((n - 2) >> bits) + 2
+    }
+    if n < 2114 { return log2_floor(n - 66) + 10 }
+    if n < 6210 { return 21 }
+    if n < 22594 { 22 } else { 23 }
+}
+
+/// The class of a copy's length.
+@inline
+priv fn copied_class(n: u32) -> u32 {
+    if n < 10 { return n - 2 }
+    if n < 134 {
+        let bits = log2_floor(n - 6) - 1
+        return bits * 2 + ((n - 6) >> bits) + 4
+    }
+    if n < 2118 { log2_floor(n - 70) + 12 } else { 23 }
+}
+
+/// The command symbol of the two classes. `repeats` where the copy's distance is the last one again,
+/// which the shortest classes say without a distance symbol.
+@inline
+priv fn command_symbol(literals: u32, copied: u32, repeats: bool) -> u32 {
+    let low = copied & 7 | (literals & 7) << 3
+    if repeats && literals < 8 && copied < 16 { return if copied < 8 { low } else { low | 64 } }
+    let cell = ((copied >> 3) + 3 * (literals >> 3)) * 2
+    (cell << 5) + 64 + (0x52_0d40 >> cell & 0xc0) | low
+}
+
+@inline
+priv fn command(literals: u64, copied: u64, coded: u64, distance: u64) -> BrotliCommand {
+    let symbol = command_symbol(literals_class(literals.to_u32()), copied_class(coded.to_u32()), distance == 0)
+    BrotliCommand {
+        literals: literals.to_u32()
+        copied: copied.to_u32()
+        coded: coded.to_u32()
+        distance: distance.to_u32()
+        symbol
+    }
+}
+
+/// The literals after the last copy. The stream ends before the copy this announces.
+priv fn last_literals(n: u64) -> BrotliCommand {
+    let literals = n.to_u32()
+    let symbol = command_symbol(literals_class(literals), 2, false)
+    BrotliCommand { literals, copied: 0, coded: 4, distance: 16, symbol }
+}
+
+/// Whether the command is followed by a distance symbol.
+@inline
+priv fn names_distance(c: BrotliCommand) -> bool { c.copied > 0 && c.symbol >= COMMANDS_WITH_DISTANCE }
+
+/// How the distances of a part of the stream are divided into symbols: `direct` of them have one of
+/// their own, and those farther share one with `postfix` low bits in common.
+@derive(Copy, Eq)
+priv struct DistanceCoding { postfix: u32 = 0, direct: u32 = 0 }
+
+@inline
+priv fn distance_symbols(d: DistanceCoding) -> u64 {
+    (SHORT_DISTANCES + d.direct + (48 << d.postfix)).to_u64()
+}
+
+/// A distance's symbol and the `bits` low bits of it, `extra`, that follow.
+@derive(Copy)
+priv struct DistanceSymbol { symbol: u32, bits: u32, extra: u32 }
+
+@inline
+priv fn distance_symbol(distance: u32, d: DistanceCoding) -> DistanceSymbol {
+    let single = SHORT_DISTANCES + d.direct
+    if distance < single { return DistanceSymbol { symbol: distance, bits: 0, extra: 0 } }
+    let far = (4 << d.postfix) + (distance - single)
+    let bucket = log2_floor(far) - 1
+    let upper = far >> bucket & 1
+    let bits = bucket - d.postfix
+    let group = (bits - 1) * 2 + upper
+    DistanceSymbol {
+        symbol: single + (group << d.postfix) + (far & ((1 << d.postfix) - 1))
+        bits
+        extra: (far - ((2 + upper) << bucket)) >> d.postfix
+    }
+}
+
+/// The context a distance symbol is read in: how short the copy is.
+@inline
+priv fn distance_context(symbol: u32) -> u64 {
+    let row = symbol >> 6
+    let copied = symbol & 7
+    if (row == 0 || row == 2 || row == 4 || row == 7) && copied <= 2 { copied.to_u64() } else { 3 }
+}
+
+/// Distances reach this much less far back than the window is wide.
+priv const WINDOW_GAP: u64 = 16
+
+/// The commands of a part of the stream as they are found.
+priv struct Commands {
+    list: Vec<BrotliCommand> = []
+    /// The last four distances, the last one first.
+    last: [u32; 4] = [4, 11, 15, 16]
+    /// The literals since the last copy.
+    literals_left: u64 = 0
+    /// The literals of `list`.
+    literals: u64 = 0
+}
+
+priv fn push_command(mut step: Commands, literals: u64, copied: u64, coded: u64, distance: u64) {
+    step.list.push(command(literals, copied, coded, distance))
+    step.literals += literals
+}

@@ -1,0 +1,400 @@
+/// `integra predict`: what a player's client saw of their own movement during a recording.
+///
+/// A server recording holds every tick's input and enough snapshots to rebuild every state, so the client can be
+/// rebuilt too: the states the server sent the player (only what they may see: `ig.kernel.World.view_snapshot`) are fed
+/// to the game's own `ig.client.Predictor` over a link of `latency` ticks each way, with the commands the server
+/// applied for them as their own. Every state that moves the player's own predicted position at a tick it had already
+/// predicted is a **correction**: what the player saw as a jump, a jitter or a rubber band.
+///
+/// Corrections that come with a change in what the game calls a disturbance (`ig.kernel.Play.disturbance`: being hit, a
+/// respawn) are *explained*: the client could not have known. The rest are *unexplained*: the client's simulation and
+/// the server's disagreed, which is a bug (hidden information the rules depend on, a guess about others that the rules
+/// let reach the player, nondeterminism).
+///
+/// Each run of corrections close together is an **episode**, and each says where it began: the first tick the client's
+/// guess went wrong. The client predicted that tick from the state before it with its own command and everyone else's
+/// extrapolated; the server's state at that tick says what really happened, and every field that differs is listed, the
+/// player's own first. That is the cause, or the first thing it touched.
+///
+/// What this cannot see: the link itself (late or lost inputs, a stalled connection) and the browser (frame times,
+/// drawing). Those are the client's own telemetry.
+namespace ig.cli
+
+/// How far apart (ticks) two corrections may be and still belong to one episode.
+priv const EPISODE_GAP: u64 = 30
+/// The most differing fields listed for one episode's cause.
+priv const MAX_FIELDS: u64 = 40
+
+/// What a player's client saw of their own movement during a server recording.
+///
+/// The states they were sent are fed to the game's own prediction over a link of `--latency` ticks each way. Reports
+/// every correction of their own position (a jump, a jitter, a rubber band), grouped into episodes, each with its
+/// cause: the first tick the client got wrong and every field it got wrong there, their own player's first.
+@derive(cli.Command)
+pub struct PredictArgs {
+    @cli.Command(positional: true)
+    run: str
+    /// The actor (see the run's `accounts.jsonl`).
+    actor: u32
+    /// One-way latency, in ticks.
+    latency: u64 = 3
+    from: Option<u64>
+    to: Option<u64>
+    /// Corrections smaller than this (metres) are ignored.
+    min_error: f32 = 0.001
+    /// The most episodes reported in full.
+    limit: u64 = 20
+}
+
+/// `viewing` is what the game's players are sent of a world.
+pub fn predict<
+    S: ig.kernel.Columns + std.Storable, C: Copy + std.Clone + std.Default + std.Show + std.Storable + ig.kernel.Wire,
+    V: ig.kernel.Viewing<S>
+>(mut p: Program, d: Driven<S, C>, viewing: V) needs { std.sys.Stdio, std.sys.Fs } {
+    p.offer<PredictArgs>("predict") { a => try d.predict_run(viewing, a) }
+}
+
+/// Where a replayed state moved an actor in the prediction.
+@derive(Copy)
+struct Moved {
+    delta: ig.math.Vec3
+    /// How far, in metres: a correction when more than nothing.
+    error: f32
+    /// A disturbance explains it, which the client could not have known about; else the client's simulation and the
+    /// server's disagreed.
+    explained: bool
+}
+
+/// What a replay that replaced `previous` with `current` did to where `actor` stands, if the two can be compared: at
+/// the same tick, and the actor somewhere in both. The one judgement of a correction every tool makes (`integra
+/// predict`, `integra netcheck`).
+fn moved<S, C>(
+    game: ig.kernel.Game<S, C>, previous: ig.kernel.World<S>, current: ig.kernel.World<S>, actor: ig.kernel.ActorId
+) -> Option<Moved> {
+    if previous.tick != current.tick { return .None }
+    let place = game.play.position?
+    let (before, after) = (place(previous, actor)?, place(current, actor)?)
+    let delta = after.sub(before)
+    let explained = match game.play.disturbance {
+        .Some(of) => of(previous, actor) != of(current, actor),
+        .None => false,
+    }
+    .Some(Moved { delta, error: delta.length(), explained })
+}
+
+priv struct Correction {
+    /// The tick whose prediction moved.
+    tick: u64
+    /// The confirmed state that moved it.
+    confirmed: u64
+    moved: Moved
+}
+
+/// The command the server applied for `actor` at `tick` of `run`: what it applied for one who gave none where the run
+/// has no such tick.
+priv fn applied<C: Copy + std.Clone + std.Default + std.Storable>(
+    run: ig.host.Run<C>, actor: ig.kernel.ActorId, tick: u64
+) -> C {
+    let given: Vec<C> = []
+    if tick >= run.start_tick() && tick < run.end_tick() {
+        for one in run.input(tick).commands { if one.actor == actor { given.append_copy([one.command]) } }
+    }
+    if given.is_empty() { std.Default.default() } else { given[0].clone() }
+}
+
+/// A state on its way down: when it arrives, and the server's tick it is of.
+priv struct Down { at: u64, state: ig.protocol.StateMsg, of: u64 }
+
+priv fn Driven.predict_run<
+    S: ig.kernel.Columns + std.Storable, C: Copy + std.Clone + std.Default + std.Show + std.Storable + ig.kernel.Wire,
+    V: ig.kernel.Viewing<S>
+>(d: Driven<S, C>, viewing: V, a: PredictArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let run = d.run(a.run)?
+    let me = ig.kernel.ActorId { raw: a.actor }
+    let latency = std.num.max(a.latency, 1)
+    let from = std.num.max(a.from ?? 0, run.start_tick())
+    let to = std.num.min(a.to ?? run.end_tick(), run.end_tick())
+    if from >= to { fail Failed { why: "nothing to replay between ticks $from and $to" } }
+    let server = d.state_at(run, from)?
+    let client: ig.client.Predictor<S, C> = ig.client.Predictor.new(d.game, me)
+    let down: Vec<Down> = []
+    let arrived: u64 = 0
+    // Each command the client sent: its number, and the tick it is for. The recording says what the server applied at
+    // every tick, so a command counts as applied once the server is past its tick.
+    let sent: Vec<(u32, u64)> = []
+    let taken: u64 = 0
+    let acked: u32 = 0
+    let corrections: Vec<Correction> = []
+    let present: u64 = 0
+    for t in from..to {
+        // The client: take what arrived, then predict ahead to where its commands reach the server in time (a link's
+        // latency past the tick being stepped now).
+        while arrived < down.len() && down[arrived].at <= t {
+            let of = down[arrived].of
+            let done = client.on_state(d.game, down[arrived].state, server.nodes) { 0.0 } catch { why =>
+                fail Failed { why: "$why" }
+            }
+            down[arrived].state = ig.protocol.StateMsg {}
+            arrived += 1
+            if !(done is .Replaced { .. }) { continue }
+            let (Some(current), Some(previous)) = (client.predicted(), client.replaced()) else { continue }
+            let .Some(m) = moved(d.game, previous, current, me) else { continue }
+            if m.error >= a.min_error && m.error > 0.0 {
+                corrections.push(Correction { tick: current.tick, confirmed: of, moved: m })
+            }
+        }
+        loop {
+            let .Some(now) = client.predicted() else { break }
+            let ahead = now.tick
+            if ahead > t.saturating_add(latency) || client.stalled() { break }
+            let made = client.local_tick(d.game, applied(run, me, ahead)) { 0.0 }
+            if made is .Some(.Input { seq, .. }) { sent.push((seq, ahead)) }
+        }
+        // The server steps tick `t` as recorded, and sends what the player may see of it.
+        let _ = d.game.step(mut server, run.input(t))
+        while taken < sent.len() && sent[taken].1 < server.tick {
+            acked = sent[taken].0
+            taken += 1
+        }
+        if d.is_somewhere(server, me) { present += 1 }
+        let snapshot = server.view_snapshot(viewing, me)
+        down.push(Down {
+            at: t.saturating_add(latency), of: server.tick,
+            state: ig.protocol.StateMsg { ack: acked, buffered_ms: 1.0, snapshot }
+        })
+    }
+
+    let episodes = episodes_of(corrections)
+    let reported: Vec<std.json.Value> = []
+    for (first, last) in episodes.view_of()[..std.num.min(episodes.len(), a.limit)] {
+        // Its cause needs the views around it: replay again to its start.
+        let cause = d.cause(viewing, run, me, corrections[first].confirmed)?
+        reported.push(episode_json(corrections.view_of()[first..last + 1], cause))
+    }
+    ig.kernel.json_object([
+        ("ok", json_bool(true)), ("run", ig.kernel.json_str(a.run)),
+        ("actor", std.json.Value.from_u64(a.actor.to_u64())), ("latency_ticks", std.json.Value.from_u64(latency)),
+        ("from_tick", std.json.Value.from_u64(from)), ("to_tick", std.json.Value.from_u64(to)),
+        ("ticks_present", std.json.Value.from_u64(present)), ("states", std.json.Value.from_u64(arrived)),
+        ("corrections", std.json.Value.from_u64(corrections.len())),
+        ("unexplained", unexplained(corrections)), ("worst_m", worst(corrections)),
+        ("episodes", std.json.Value.from_u64(episodes.len())), ("reported", ig.kernel.json_list(reported)),
+        ("note", ig.kernel.json_str(CORRECTIONS_NOTE))
+    ])
+}
+
+priv const CORRECTIONS_NOTE: str = "corrections: a server state moved your own predicted position at a tick already predicted. explained: something you could not have known hit you (Game::disturbance). cause: the first tick the client got wrong, predicted from the state before it with your command and everyone else extrapolated, against what the server sent for that tick."
+
+fn Driven.is_somewhere<S, C>(d: Driven<S, C>, w: ig.kernel.World<S>, actor: ig.kernel.ActorId) -> bool {
+    match d.game.play.position { .Some(of) => of(w, actor) is .Some(_), .None => false }
+}
+
+/// Metres to the millimetre.
+fn millimetres(x: f32) -> std.json.Value { std.json.Value.from_f64(((x * 1000.0).round() / 1000.0).to_f64()) }
+
+priv fn worst(corrections: [Correction]) -> std.json.Value {
+    let worst: f32 = 0.0
+    for c in corrections { worst = std.num.max(worst, c.moved.error) }
+    millimetres(worst)
+}
+
+priv fn unexplained(corrections: [Correction]) -> std.json.Value {
+    let n: u64 = 0
+    for c in corrections { if !c.moved.explained { n += 1 } }
+    std.json.Value.from_u64(n)
+}
+
+/// Runs of corrections no more than [[EPISODE_GAP]] apart: the first of each and the last.
+priv fn episodes_of(corrections: [Correction]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..corrections.len() {
+        let n = out.len()
+        if n > 0 && corrections[i].tick <= corrections[out[n - 1].1].tick + EPISODE_GAP {
+            out[n - 1].1 = i
+        } else { out.push((i, i)) }
+    }
+    out
+}
+
+/// One episode, `of` its corrections.
+priv fn episode_json(of: [Correction], cause: std.json.Value) -> std.json.Value {
+    let first = of[0].moved
+    ig.kernel.json_object([
+        ("from_tick", std.json.Value.from_u64(of[0].tick)),
+        ("to_tick", std.json.Value.from_u64(of[of.len() - 1].tick)),
+        ("corrections", std.json.Value.from_u64(of.len())), ("unexplained", unexplained(of)), ("worst_m", worst(of)),
+        ("first", ig.kernel.json_object([
+            ("tick", std.json.Value.from_u64(of[0].tick)),
+            ("confirmed_tick", std.json.Value.from_u64(of[0].confirmed)), ("error_m", millimetres(first.error)),
+            ("delta", ig.kernel.json_list([
+                millimetres(first.delta.x), millimetres(first.delta.y), millimetres(first.delta.z)
+            ])),
+            ("explained", json_bool(first.explained))
+        ])),
+        ("ticks", ig.kernel.json_list([
+            ig.kernel.json_list([
+                std.json.Value.from_u64(c.tick), millimetres(c.moved.error), json_bool(c.moved.explained)
+            ]) for c in of
+        ])),
+        ("cause", cause.clone())
+    ])
+}
+
+/// Where the client first went wrong for a correction confirmed at `tick`: the view of the tick before, stepped once as
+/// the client steps it, against the view of `tick`.
+priv fn Driven.cause<
+    S: ig.kernel.Columns + std.Storable, C: Copy + std.Clone + std.Default + std.Show + std.Storable + ig.kernel.Wire,
+    V: ig.kernel.Viewing<S>
+>(
+    d: Driven<S, C>, viewing: V, run: ig.host.Run<C>, me: ig.kernel.ActorId, tick: u64
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    if tick <= run.start_tick() { return .Null }
+    let server = d.state_at(run, tick - 1)?
+    let guess = d.seen(viewing, mut server, me)?
+    let input: ig.kernel.TickInput<C> = ig.kernel.TickInput.new(guess.tick)
+    for other in d.last_commands(guess) {
+        if other.actor != me { input.set_command(other.actor, d.game.extrapolated_command(other.command.clone())) }
+    }
+    let mine = applied(run, me, tick - 1)
+    input.set_command(me, mine.clone())
+    let _ = d.game.step(mut guess, input)
+    let _ = d.game.step(mut server, run.input(tick - 1))
+    let truth = d.seen(viewing, mut server, me)?
+
+    let own: Option<ig.kernel.EntityId> = match d.game.play.avatar { .Some(of) => of(truth, me), .None => .None }
+    let own_id = match own { .Some(id) => "${id.raw}", .None => "" }
+    let differing = differences(by_entity(guess)?, by_entity(truth)?, own_id)
+    let components: Vec<(str, std.json.Value)> = []
+    let fields: Vec<std.json.Value> = []
+    for (id, paths) in differing {
+        let names: Vec<str> = []
+        for at in paths {
+            let name = match split_first(at.path, ".") { .Some((head, _)) => head, .None => at.path.clone() }
+            if !names.contains(name) { names.push(name) }
+            if fields.len() < MAX_FIELDS {
+                fields.push(ig.kernel.json_object([
+                    ("entity", ig.kernel.json_str(id)), ("field", ig.kernel.json_str(at.path)),
+                    ("predicted", at.predicted.clone()), ("server", at.server.clone())
+                ]))
+            }
+        }
+        names.sort()
+        components.push((id.clone(), ig.kernel.json_list([ig.kernel.json_str(name) for name in names])))
+    }
+    ig.kernel.json_object([
+        ("tick", std.json.Value.from_u64(tick)),
+        ("own_entity", match own { .Some(id) => std.json.Value.from_u64(id.raw), .None => .Null }),
+        ("own_command", ig.kernel.json_str("$mine")),
+        ("entities_differing", std.json.Value.from_u64(components.len())),
+        ("components", ig.kernel.json_object(components)), ("fields", ig.kernel.json_list(fields))
+    ])
+}
+
+/// What `actor` is sent of `w`, as a world of its own.
+priv fn Driven.seen<S: ig.kernel.Columns + std.Storable, C: std.Storable, V: ig.kernel.Viewing<S>>(
+    d: Driven<S, C>, viewing: V, mut w: ig.kernel.World<S>, actor: ig.kernel.ActorId
+) -> ig.kernel.World<S> fails { Failed } {
+    let snapshot = w.view_snapshot(viewing, actor)
+    d.game.resume(snapshot, w.nodes) catch { why => fail Failed { why: "$why" } }
+}
+
+/// A leaf where two worlds differ: null where one has none.
+struct Differing { path: str, predicted: std.json.Value, server: std.json.Value }
+
+/// A world's entities by id, `world` for its resources.
+priv fn by_entity<S: ig.kernel.Columns + std.Storable>(
+    w: ig.kernel.World<S>
+) -> Vec<(str, std.json.Value)> fails { Failed } {
+    // Its keys in order, as [[put_differing]] walks them.
+    let shown = ig.kernel.parse_json(w.inspect(ig.kernel.Filter {})) catch { why => fail Failed { why: why.format() } }
+    let out: Vec<(str, std.json.Value)> = [("world", field(shown, "resources"))]
+    if field(shown, "entities") is .List { items } {
+        for i in 0..items.len() {
+            let rest = std.json.object()
+            if items.get(i) is .Object { keys, values } {
+                for k in 0..keys.len() { if keys.get(k) != "id" { rest.push(keys.get(k), values.get(k).clone()) } }
+            }
+            out.push((field(items.get(i), "id").encode(), rest.finish()))
+        }
+    }
+    out
+}
+
+/// Every entity the two differ in and where, `own` first, then the world, then the others in the order of their ids as
+/// text.
+fn differences(
+    guessed: Vec<(str, std.json.Value)>, real: Vec<(str, std.json.Value)>, own: str
+) -> Vec<(str, Vec<Differing>)> {
+    let a: Map<str, std.json.Value> = Map.new()
+    let b: Map<str, std.json.Value> = Map.new()
+    let ids: Vec<str> = []
+    for (id, v) in guessed {
+        a.insert(id.clone(), v.clone())
+        ids.push(id.clone())
+    }
+    for (id, v) in real {
+        b.insert(id.clone(), v.clone())
+        if a.lookup(id) is .None { ids.push(id.clone()) }
+    }
+    ids.sort_by_key({ id => (id != own, id != "world", id.clone()) })
+    let out: Vec<(str, Vec<Differing>)> = []
+    for id in ids {
+        let found: Vec<Differing> = []
+        match (a.lookup(id), b.lookup(id)) {
+            (.Some(x), .Some(y)) => put_differing(x, y, "", mut found),
+            (guessed, _) => {
+                let (there, gone) = (ig.kernel.json_str(if guessed is .Some(_) { "predicted" } else { "absent" }), "")
+                let other = ig.kernel.json_str(if guessed is .Some(_) { "absent" } else { "present" })
+                found.push(Differing { path: gone, predicted: there, server: other })
+            },
+        }
+        if !found.is_empty() { out.push((id.clone(), found)) }
+    }
+    out
+}
+
+/// Every leaf where `a` and `b` differ, by its dotted path. Floats within a millionth agree; a list of numbers is one
+/// leaf.
+priv fn put_differing(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<Differing>) {
+    let within = if path.is_empty() { "" } else { "$path." }
+    match (a, b) {
+        (.Object { keys, values }, .Object { keys: others, values: held }) => {
+            // Both in the order of their keys.
+            let (i, j): (u64, u64) = (0, 0)
+            while i < keys.len() || j < others.len() {
+                let only_a = j == others.len() || (i < keys.len() && keys.get(i) < others.get(j))
+                let only_b = !only_a && (i == keys.len() || others.get(j) < keys.get(i))
+                if only_a {
+                    let path = "$within${keys.get(i)}"
+                    out.push(Differing { path, predicted: values.get(i).clone(), server: .Null })
+                } else if only_b {
+                    let path = "$within${others.get(j)}"
+                    out.push(Differing { path, predicted: .Null, server: held.get(j).clone() })
+                } else { put_differing(values.get(i), held.get(j), "$within${keys.get(i)}", mut out) }
+                if !only_b { i += 1 }
+                if !only_a { j += 1 }
+            }
+            return
+        },
+        (.List { items }, .List { items: held }) if items.len() == held.len() => {
+            let numbers = true
+            for i in 0..items.len() { if !(items.get(i) is .Number { .. }) { numbers = false } }
+            let same = true
+            for i in 0..items.len() {
+                if numbers { same = same && is_close(items.get(i), held.get(i)) } else {
+                    put_differing(items.get(i), held.get(i), "$within$i", mut out)
+                }
+            }
+            if same { return }
+        },
+        _ => if is_close(a, b) { return },
+    }
+    out.push(Differing { path: path.clone(), predicted: a.clone(), server: b.clone() })
+}
+
+priv fn is_close(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
+        return (x - y).abs() <= 1e-6 * (1.0 + std.num.max(x.abs(), y.abs()))
+    }
+    a == b
+}

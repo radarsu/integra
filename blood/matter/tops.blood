@@ -1,0 +1,152 @@
+/// What tops each voxel column of a brick column, kept: the floor under a point is asked many times a tick,
+/// almost always from above the ground or from just inside its top, and that part of a column never changes
+/// while its bricks do not.
+///
+/// These are a memo, not state. Each entry is a pure function of the column's voxels (the bricks edited and
+/// stamped there and the land under them), worked out the first time the column is asked about by reading it
+/// exactly as [[Column.under]] does, and every answer taken from it is the one `Column.under` gives, to the
+/// bit ([[top_under]] says why). The base keeps those of its own columns ([[TopsPool]]); an edited brick
+/// column's are kept with its bricks ([[Kept]]) and forgotten when those change.
+///
+/// Entries are atomics: whoever only reads matter can fill them in, and threads racing to do so all write the
+/// same value.
+namespace ig.matter
+
+/// Entries of a brick column: one a voxel column, then one a cell of [[OCCUPANCY_CELL]] × [[OCCUPANCY_CELL]] of them, the height
+/// none of those is topped over. 0: not worked out.
+priv const TOPS: u64 = 272
+priv const CELL_TOPS: u64 = 256
+
+/// How far under a column's top voxel its solid run is followed, in voxels: a height asked about deeper
+/// inside the ground than this is read voxel by voxel ([[Column.under]]).
+priv const DEPTH: i32 = 64
+
+/// What tops one voxel column: its highest voxel with anything in it, that voxel's fill, and how many voxels
+/// right under it are full (`ALL` when every one down to the bottom of the extent is, so bedrock follows).
+@derive(Copy)
+priv struct Top { j: i32, fill: u8, depth: i32 }
+
+priv const ALL: i32 = 127
+
+/// An entry: a top's voxel over the extent's bottom (bits 0..16), its fill (16..20) and depth (20..27); bit 30
+/// marks a column with nothing to stand on kept (none in it at all, or too high to say), always read voxel by
+/// voxel, bit 31 an entry worked out.
+priv const TOP_KNOWN: u32 = 0x8000_0000
+priv const TOP_NONE: u32 = 0x4000_0000
+
+/// The top an entry says; none where the column has to be read.
+@inline(always)
+priv fn top_of(entry: u32, bottom: i32) -> Option<Top> {
+    if entry & TOP_NONE != 0 { return .None }
+    let j = bottom + (entry & 0xffff).to_i32()
+    .Some(Top { j, fill: ((entry >> 16) & 15).to_u8(), depth: ((entry >> 20) & 127).to_i32() })
+}
+
+/// The entry of `column`, read as [[Column.under]] reads it from above everything.
+@inline(never)
+priv fn top_entry(mut column: Column) -> u32 {
+    let bottom = column.base.extent.low.y
+    // The walk down from over everything, to the first voxel with any fill.
+    let j = column_highest(mut column)
+    let f: u8 = 0
+    while j >= bottom {
+        j = column_next_down(mut column, j)
+        if j < bottom { break }
+        f = fill(column.at(j))
+        if f > 0 { break }
+        j -= 1
+    }
+    if f == 0 || j - bottom > 0xffff { return TOP_KNOWN | TOP_NONE }
+    // How far the run goes on down, full voxel after full voxel.
+    let low = std.num.max(j - DEPTH, bottom)
+    let under: [u8; 64] = [0; 64]
+    let count = (j - low).to_u64()
+    column.voxels(low, mut under[..count])
+    let full: u64 = 0
+    while full < count && fill(under[count - 1 - full]) == FULL { full += 1 }
+    let depth = if full == count && low == bottom { ALL } else { full.to_i32() }
+    TOP_KNOWN | (depth.to_u32() << 20) | (f.to_u32() << 16) | (j - bottom).to_u32()
+}
+
+/// The height of the column's top, as every run of [[Column.runs]] and floor of [[Column.under]] has it (`s`
+/// the voxel size).
+@inline(always)
+priv fn top_height(t: Top, s: f32) -> f32 { t.j.to_f32() * s + t.fill.to_f32() * (s / 15.0) }
+
+/// [[Column.under]] of the column at height `y` (`jr` its voxel, `floor(y / s)`), where the top alone says it;
+/// none where the column has to be read (a height under the top run: in a tunnel, under an overhang, deep in
+/// the ground).
+///
+/// With `j` the top voxel (the highest with any fill: every voxel over it is empty) and `f` its fill,
+/// `Column.under` does this:
+///
+/// - `jr > j`: over everything it starts from the highest voxel anything could be in, otherwise it reads
+///   voxel `jr`, empty, and goes on from the one under it; either way it walks down to the first voxel with
+///   any fill, `j`, and answers the floor at its top.
+/// - `jr == j`: it reads `f`; the voxel over it is empty, so the answer is that top, a floor if it is no
+///   higher than `y` and what `y` is inside otherwise.
+/// - `jr < j` with every voxel from `jr` to under `j` full: voxel `jr` is full with matter over it, so `y` is
+///   inside a run, whose top it climbs to: `j`'s (as `Column.run_top` computes it, which rounds differently
+///   from a floor's).
+@inline(always)
+priv fn top_under(t: Top, y: f32, jr: i32, s: f32) -> Option<Under> {
+    if jr >= t.j {
+        let top = top_height(t, s)
+        return .Some(if jr > t.j || top <= y + EPS { .Floor(top) } else { .Inside(top) })
+    }
+    if t.depth == ALL || t.j.to_i64() - jr.to_i64() <= t.depth.to_i64() {
+        return .Some(.Inside(t.j.to_f32() * s + t.fill.to_f32() * s / 15.0))
+    }
+    .None
+}
+
+/// The tops of a base's own brick columns, as the world starts. What is asked about is mostly near what was
+/// stamped or dug, a small part of a map: a brick column takes one of a fixed number of sets the first time it
+/// is asked about, and where all are taken the rest are read each time.
+priv struct TopsPool {
+    /// Each brick column's set, plus one (0: none taken).
+    sets: Vec<Atomic<u32>>
+    /// The sets, [[TOPS]] entries each.
+    entries: Vec<Atomic<u32>>
+    taken: Atomic<u32>
+}
+
+priv const TOP_SETS: u64 = 4096
+
+/// For `columns` brick columns.
+priv fn tops_pool(columns: u64) -> TopsPool {
+    TopsPool {
+        sets: Vec.zeroed_atomic_u32(columns), entries: Vec.zeroed_atomic_u32(std.num.min(columns, TOP_SETS) * TOPS),
+        taken: Atomic.new(0),
+    }
+}
+
+/// The entries of brick column `cell`; none where they are not kept.
+@inline
+priv fn tops_of(p: TopsPool, cell: u64) -> [Atomic<u32>] from { p } {
+    let sets: [Atomic<u32>] = p.sets
+    let set = sets[cell].load(.Relaxed)
+    if set == 0 { set = take_set(p, cell) }
+    if set == 0 { return tops_none(p) }
+    let at = (set - 1).to_u64() * TOPS
+    p.entries[at..at + TOPS]
+}
+
+@inline(never)
+priv fn take_set(p: TopsPool, cell: u64) -> u32 {
+    let sets = (p.entries.len() / TOPS).to_u32()
+    if p.taken.load(.Relaxed) >= sets { return 0 }
+    let mine = p.taken.fetch_add(1, .Relaxed)
+    if mine >= sets { return 0 }
+    // Two threads at once: one's set is the column's, the other's is never used.
+    first_set(p.sets[cell], mine + 1)
+}
+
+/// `set`, or the one `slot` was given first.
+priv fn first_set(slot: Atomic<u32>, set: u32) -> u32 {
+    let (had, ok) = slot.compare_exchange(0, set, .Relaxed, .Relaxed)
+    if ok { set } else { had }
+}
+
+/// No entries.
+@inline priv fn tops_none(p: TopsPool) -> [Atomic<u32>] from { p } { p.entries[..0] }

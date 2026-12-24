@@ -1,0 +1,515 @@
+/// GLSL's functions and statements. A branch the pipeline's constants rule out is not written. WGSL works
+/// out operands from left to right and GLSL in any order, so where a call that changes something is part of
+/// a larger expression, it and what is read before it go to temporaries first ([[bake]]).
+namespace ig.webgl.shader
+
+/// Writes a function after those it calls, once.
+priv fn need_function(mut w: Writer, m: Module, number: u32) fails { Fault } {
+    if w.has_function[number] { return }
+    w.has_function[number] = true
+    let f = m.functions[number]
+    let before = start_part(mut w)
+    if f.ty == VOID { put(mut w, "void") } else { put_type(mut w, m, f.ty, f.at)? }
+    put(mut w, " ")
+    put_name(mut w, m, f.name)
+    put(mut w, "(")
+    let first = true
+    for i in f.first..f.first + f.count {
+        let of = m.locals[i]
+        let ty = m.types[of.ty]
+        if ty.kind == .Sampler { continue }
+        if !first { put(mut w, ", ") }
+        first = false
+        if ty.kind == .Pointer { put(mut w, "inout ") }
+        put_type(mut w, m, of.ty, of.at)?
+        put(mut w, " ")
+        put_local(mut w, m, i)
+    }
+    put(mut w, ") {\n")
+    put_list(mut w, m, f.body)?
+    put(mut w, "}\n")
+    let text = end_part(mut w, move before)
+    w.functions.push_bytes(text)
+}
+
+/// Writes statements up to one that nothing follows; whether there was one.
+priv fn put_list(mut w: Writer, m: Module, first: u32) -> bool fails { Fault } {
+    let s = first
+    while s != NONE {
+        if put_stmt(mut w, m, m.stmts[s])? { return true }
+        s = m.stmts[s].next
+    }
+    false
+}
+
+/// ` {`, the statements, and `}` at the depth the block is in.
+priv fn put_block(mut w: Writer, m: Module, first: u32) fails { Fault } {
+    put(mut w, "{\n")
+    w.frame.depth += 1
+    put_list(mut w, m, first)?
+    w.frame.depth -= 1
+    indent(mut w)
+    put(mut w, "}")
+}
+
+/// Writes a statement on lines of its own; whether nothing can follow it.
+priv fn put_stmt(mut w: Writer, m: Module, stmt: Stmt) -> bool fails { Fault } {
+    match stmt.kind {
+        .Block => put_list(mut w, m, stmt.a)?,
+        .If => put_if(mut w, m, stmt)?,
+        .Switch => {
+            put_switch(mut w, m, stmt)?
+            false
+        }
+        .Loop => {
+            indent(mut w)
+            put(mut w, "while (true) ")
+            put_round(mut w, m, stmt.a, Round { first: stmt.b, leave: stmt.c }, NONE)?
+            false
+        }
+        .While | .For => {
+            put_loop(mut w, m, stmt)?
+            false
+        }
+        .Return => {
+            if stmt.a != NONE { bake_inside(mut w, m, stmt.a)? }
+            indent(mut w)
+            put(mut w, "return")
+            if stmt.a != NONE {
+                put(mut w, " ")
+                put_expr(mut w, m, stmt.a, ANY)?
+            }
+            put(mut w, ";\n")
+            true
+        }
+        .Break | .Discard => {
+            indent(mut w)
+            put(mut w, if stmt.kind == .Break { "break;\n" } else { "discard;\n" })
+            stmt.kind == .Break
+        }
+        .Continue => {
+            let round = w.frame.rounds[w.frame.rounds.len() - 1]
+            put_list(mut w, m, round.first)?
+            if round.leave != NONE {
+                if round.switches > 0 {
+                    fail Fault {
+                        at: stmt.at
+                        message: "`continue` in a `switch`, in a loop with `break if`, is not supported"
+                    }
+                }
+                put_leave(mut w, m, round.leave)?
+            }
+            if round.goes_on != NONE {
+                indent(mut w)
+                put(mut w, "_e${round.goes_on} = true;\n")
+            }
+            indent(mut w)
+            put(mut w, "continue;\n")
+            true
+        }
+        .Case | .Assert => false,
+        _ => {
+            if is_silent(mut w, m, stmt)? { return false }
+            if has_effects_inside(m, stmt) { bake_statement(mut w, m, stmt)? }
+            indent(mut w)
+            put_simple(mut w, m, stmt)?
+            put(mut w, ";\n")
+            false
+        }
+    }
+}
+
+/// Whether a statement has nothing to write: a constant, whose uses are its value; a name for a pointer,
+/// whose uses are what it points at; a value nothing keeps.
+priv fn is_silent(mut w: Writer, m: Module, stmt: Stmt) -> bool fails { Fault } {
+    match stmt.kind {
+        .Const => is_plain(m.types[m.locals[stmt.a].ty]),
+        .Let => {
+            if m.types[m.locals[stmt.a].ty].kind != .Pointer { return false }
+            bake_indices(mut w, m, stmt.b)?
+            w.frame.pointers.push((stmt.a, stmt.b))
+            true
+        }
+        .Assign => stmt.a == NONE && m.exprs[stmt.b].flags & EFFECTS == 0,
+        _ => false,
+    }
+}
+
+/// Whether constants of a type are written where they are used, not by name.
+@inline priv fn is_plain(of: Type) -> bool { of.kind is .Scalar | .Vector }
+
+/// A statement without its line's start and end, as `for (…)` holds them.
+priv fn put_simple(mut w: Writer, m: Module, stmt: Stmt) fails { Fault } {
+    match stmt.kind {
+        .Var | .Let | .Const => {
+            let of = m.locals[stmt.a]
+            if stmt.kind == .Const { put(mut w, "const ") }
+            put_type(mut w, m, of.ty, of.at)?
+            put(mut w, " ")
+            put_local(mut w, m, stmt.a)
+            put(mut w, " = ")
+            if stmt.b == NONE { put_zero(mut w, m, of.ty, of.at)? } else { put_expr(mut w, m, stmt.b, ANY)? }
+        }
+        .Assign => {
+            if stmt.a != NONE {
+                put_expr(mut w, m, stmt.a, UNARY)?
+                put(mut w, " = ")
+            }
+            put_expr(mut w, m, stmt.b, ANY)?
+        }
+        .Compound => {
+            let left = m.types[m.exprs[stmt.a].ty]
+            let scalar = left.scalar.to_u32()
+            let direct = !(stmt.op == .Remainder && is_float(scalar)) && scalar != BOOL
+            put_place(mut w, m, stmt.a)?
+            if direct && temporary_of(w, stmt.a) == NONE {
+                put(mut w, " ${operator_text(stmt.op)}= ")
+                put_expr(mut w, m, stmt.b, ANY)?
+            } else {
+                put(mut w, " = ")
+                put_binary(mut w, m, stmt.op, stmt.a, stmt.b, ANY)?
+            }
+        }
+        .Increment | .Decrement => {
+            put_expr(mut w, m, stmt.a, UNARY)?
+            put(mut w, if stmt.kind == .Increment { "++" } else { "--" })
+        }
+        _ => put_expr(mut w, m, stmt.a, ANY)?,
+    }
+}
+
+/// Writes what is assigned to, even if its value before is in a temporary.
+priv fn put_place(mut w: Writer, m: Module, e: u32) fails { Fault } {
+    if temporary_of(w, e) != NONE {
+        let kept = std.mem.take(mut w.frame.baked)
+        for b in kept { if b.0 != e { w.frame.baked.push(b) } }
+        put_expr(mut w, m, e, UNARY)?
+        w.frame.baked = move kept
+    } else {
+        put_expr(mut w, m, e, UNARY)?
+    }
+}
+
+priv fn put_if(mut w: Writer, m: Module, stmt: Stmt) -> bool fails { Fault } {
+    let value = value_of(mut w, m, stmt.a)?
+    if value != NONE {
+        if w.numbers[value] == 1 { return put_list(mut w, m, stmt.b)? }
+        return stmt.c != NONE && put_stmt(mut w, m, m.stmts[stmt.c])?
+    }
+    bake_inside(mut w, m, stmt.a)?
+    indent(mut w)
+    let at = stmt
+    loop {
+        put(mut w, "if (")
+        put_expr(mut w, m, at.a, ANY)?
+        put(mut w, ") ")
+        put_block(mut w, m, at.b)?
+        // What else, past the conditions that are known.
+        let rest = at.c
+        while rest != NONE && m.stmts[rest].kind == .If {
+            let known = value_of(mut w, m, m.stmts[rest].a)?
+            if known == NONE { break }
+            if w.numbers[known] == 1 {
+                put(mut w, " else ")
+                put_block(mut w, m, m.stmts[rest].b)?
+                rest = NONE
+            } else {
+                rest = m.stmts[rest].c
+            }
+        }
+        if rest == NONE { break }
+        put(mut w, " else ")
+        let next = m.stmts[rest]
+        if next.kind == .If && m.exprs[next.a].flags & EFFECTS == 0 {
+            at = next
+            continue
+        }
+        put_block(mut w, m, if next.kind == .Block { next.a } else { rest })?
+        break
+    }
+    put(mut w, "\n")
+    false
+}
+
+priv fn put_switch(mut w: Writer, m: Module, stmt: Stmt) fails { Fault } {
+    bake_inside(mut w, m, stmt.a)?
+    if m.stmts[stmt.b].next == NONE {
+        // What is switched on is of no use, but what asking for it changes is.
+        if m.exprs[stmt.a].flags & EFFECTS != 0 { bake(mut w, m, stmt.a)? }
+        return put_only_case(mut w, m, m.stmts[stmt.b].b)?
+    }
+    if w.frame.rounds.len() > 0 { w.frame.rounds[w.frame.rounds.len() - 1].switches += 1 }
+    indent(mut w)
+    put(mut w, "switch (")
+    put_expr(mut w, m, stmt.a, ANY)?
+    put(mut w, ") {\n")
+    w.frame.depth += 1
+    let number = stmt.b
+    while number != NONE {
+        let case = m.stmts[number]
+        indent(mut w)
+        let selector = case.a
+        while selector != NONE {
+            put(mut w, "case ")
+            put_expr(mut w, m, selector, ANY)?
+            put(mut w, ": ")
+            selector = m.exprs[selector].next
+        }
+        if case.c == 1 { put(mut w, "default: ") }
+        put(mut w, "{\n")
+        w.frame.depth += 1
+        if !put_list(mut w, m, case.b)? {
+            indent(mut w)
+            put(mut w, "break;\n")
+        }
+        w.frame.depth -= 1
+        indent(mut w)
+        put(mut w, "}\n")
+        number = case.next
+    }
+    w.frame.depth -= 1
+    indent(mut w)
+    put(mut w, "}\n")
+    if w.frame.rounds.len() > 0 { w.frame.rounds[w.frame.rounds.len() - 1].switches -= 1 }
+}
+
+/// The body of a `switch` that has no other. Some drivers make nonsense of such a `switch`
+/// (https://github.com/gfx-rs/wgpu/issues/4514), so it is a block, or where something in it breaks out, a loop of
+/// one turn. A `continue` in that only ends the turn: a temporary has it done again after it.
+priv fn put_only_case(mut w: Writer, m: Module, body: u32) fails { Fault } {
+    if !leaves_by(m, body, .Break) {
+        indent(mut w)
+        put_block(mut w, m, body)?
+        put(mut w, "\n")
+        return
+    }
+    let is_looped = w.frame.rounds.len() > 0
+    let round = if is_looped { w.frame.rounds[w.frame.rounds.len() - 1] } else { Round {} }
+    let inside = Round { switches: round.switches + 1, ..round }
+    let continues = leaves_by(m, body, .Continue)
+    if continues && round.goes_on == NONE {
+        inside.goes_on = w.frame.temporaries
+        w.frame.temporaries += 1
+        indent(mut w)
+        put(mut w, "bool _e${inside.goes_on} = false;\n")
+    }
+    if is_looped { w.frame.rounds[w.frame.rounds.len() - 1] = inside }
+    indent(mut w)
+    put(mut w, "do ")
+    put_block(mut w, m, body)?
+    put(mut w, " while (false);\n")
+    if continues {
+        indent(mut w)
+        put(mut w, "if (_e${inside.goes_on}) { continue; }\n")
+    }
+    if is_looped { w.frame.rounds[w.frame.rounds.len() - 1] = round }
+}
+
+/// Whether one of the statements from `first` on leaves what they are in by `kind`, a `Break` or a `Continue`.
+priv fn leaves_by(m: Module, first: u32, kind: StmtKind) -> bool {
+    let s = first
+    while s != NONE {
+        let stmt = m.stmts[s]
+        let does = match stmt.kind {
+            .Block => leaves_by(m, stmt.a, kind),
+            .If => leaves_by(m, stmt.b, kind) || leaves_by(m, stmt.c, kind),
+            // A `break` in it leaves only itself.
+            .Switch => kind == .Continue && leaves_by(m, stmt.b, kind),
+            .Case => leaves_by(m, stmt.b, kind),
+            _ => stmt.kind == kind,
+        }
+        if does { return true }
+        s = stmt.next
+    }
+    false
+}
+
+/// A `for` or a `while`: as they are where GLSL's do the same, else with the condition and what is done
+/// each time inside.
+priv fn put_loop(mut w: Writer, m: Module, stmt: Stmt) fails { Fault } {
+    let is_for = stmt.kind == .For
+    let condition = if is_for { stmt.b } else { stmt.a }
+    let body = if is_for { stmt.d } else { stmt.b }
+    let init = if is_for { stmt.a } else { NONE }
+    let update = if is_for { stmt.c } else { NONE }
+    let plain = (condition == NONE || m.exprs[condition].flags & EFFECTS == 0)
+        && (update == NONE || !has_effects_inside(m, m.stmts[update]))
+        && (init == NONE || (!has_effects_inside(m, m.stmts[init]) && !is_silent(mut w, m, m.stmts[init])?))
+    if plain {
+        indent(mut w)
+        if is_for {
+            put(mut w, "for (")
+            if init != NONE { put_simple(mut w, m, m.stmts[init])? }
+            put(mut w, "; ")
+            if condition != NONE { put_expr(mut w, m, condition, ANY)? }
+            put(mut w, "; ")
+            if update != NONE { put_simple(mut w, m, m.stmts[update])? }
+        } else {
+            put(mut w, "while (")
+            put_expr(mut w, m, condition, ANY)?
+        }
+        put(mut w, ") ")
+        put_round(mut w, m, body, Round {}, NONE)?
+        return
+    }
+    if init != NONE { put_stmt(mut w, m, m.stmts[init])? }
+    indent(mut w)
+    put(mut w, "while (true) ")
+    put_round(mut w, m, body, Round { first: update }, condition)?
+}
+
+/// A loop's body, with how each round starts (`enter`, a condition) and ends.
+priv fn put_round(mut w: Writer, m: Module, body: u32, round: Round, enter: u32) fails { Fault } {
+    w.frame.rounds.push(round)
+    put(mut w, "{\n")
+    w.frame.depth += 1
+    if enter != NONE {
+        bake_inside(mut w, m, enter)?
+        indent(mut w)
+        put(mut w, "if (!")
+        put_expr(mut w, m, enter, UNARY)?
+        put(mut w, ") { break; }\n")
+    }
+    if !put_list(mut w, m, body)? {
+        put_list(mut w, m, round.first)?
+        if round.leave != NONE { put_leave(mut w, m, round.leave)? }
+    }
+    w.frame.depth -= 1
+    indent(mut w)
+    put(mut w, "}\n")
+    w.frame.rounds.truncate(w.frame.rounds.len() - 1)
+}
+
+/// `break if`
+priv fn put_leave(mut w: Writer, m: Module, condition: u32) fails { Fault } {
+    bake_inside(mut w, m, condition)?
+    indent(mut w)
+    put(mut w, "if (")
+    put_expr(mut w, m, condition, ANY)?
+    put(mut w, ") { break; }\n")
+}
+
+// ---- order ------------------------------------------------------------------------------------
+
+/// Whether a statement has a call with effects in it that is not all there is to it.
+priv fn has_effects_inside(m: Module, stmt: Stmt) -> bool {
+    let assigns = stmt.kind is .Assign | .Compound | .Increment | .Decrement
+    let left = assigns && stmt.a != NONE && m.exprs[stmt.a].flags & EFFECTS != 0
+    let right = match stmt.kind {
+        .Var | .Let | .Const | .Assign | .Compound => stmt.b,
+        .Call => stmt.a,
+        _ => NONE,
+    }
+    if left { return true }
+    if right == NONE || m.exprs[right].flags & EFFECTS == 0 { return false }
+    if stmt.kind == .Compound { return true }
+    let argument = m.exprs[right].b
+    if m.exprs[right].op != .CallFunction { return true }
+    while argument != NONE {
+        if m.exprs[argument].flags & EFFECTS != 0 { return true }
+        argument = m.exprs[argument].next
+    }
+    stmt.kind == .Assign && stmt.a != NONE && m.exprs[stmt.a].op == .Index
+}
+
+priv fn bake_statement(mut w: Writer, m: Module, stmt: Stmt) fails { Fault } {
+    match stmt.kind {
+        .Var | .Let | .Const => bake_inside(mut w, m, stmt.b)?,
+        .Call => bake_inside(mut w, m, stmt.a)?,
+        .Assign => {
+            if stmt.a != NONE { bake_indices(mut w, m, stmt.a)? }
+            bake_inside(mut w, m, stmt.b)?
+        }
+        .Compound => {
+            bake_indices(mut w, m, stmt.a)?
+            bake(mut w, m, stmt.a)?
+            bake_inside(mut w, m, stmt.b)?
+            bake(mut w, m, stmt.b)?
+        }
+        _ => bake_indices(mut w, m, stmt.a)?,
+    }
+}
+
+/// Writes the value of `e` to a temporary, which stands for it from then on.
+priv fn bake(mut w: Writer, m: Module, e: u32) fails { Fault } {
+    let expr = m.exprs[e]
+    if value_of(mut w, m, e)? != NONE || !(m.types[expr.ty].leaves > 0) { return }
+    indent(mut w)
+    put_type(mut w, m, expr.ty, expr.at)?
+    put(mut w, " _e")
+    let number = w.frame.temporaries
+    w.frame.temporaries += 1
+    put_number(mut w, number)
+    put(mut w, " = ")
+    put_expr(mut w, m, e, ANY)?
+    put(mut w, ";\n")
+    w.frame.baked.push((e, number))
+}
+
+/// Writes to temporaries what has to happen before the rest of `e`: the calls with effects in it, but for
+/// `e` itself, and all that is read before the last of them.
+priv fn bake_inside(mut w: Writer, m: Module, e: u32) fails { Fault } {
+    let expr = m.exprs[e]
+    if expr.flags & EFFECTS == 0 || value_of(mut w, m, e)? != NONE { return }
+    match expr.op {
+        .AndAnd | .OrOr => {
+            // The right side may not happen at all.
+            if value_of(mut w, m, expr.a)? != NONE { return bake_inside(mut w, m, expr.b)? }
+            bake_inside(mut w, m, expr.a)?
+            if m.exprs[expr.b].flags & EFFECTS == 0 { return }
+            let number = w.frame.temporaries
+            w.frame.temporaries += 1
+            indent(mut w)
+            put(mut w, "bool _e$number = ")
+            put_expr(mut w, m, expr.a, ANY)?
+            put(mut w, ";\n")
+            indent(mut w)
+            put(mut w, if expr.op == .AndAnd { "if (_e$number) {\n" } else { "if (!_e$number) {\n" })
+            w.frame.depth += 1
+            bake_inside(mut w, m, expr.b)?
+            indent(mut w)
+            put(mut w, "_e$number = ")
+            put_expr(mut w, m, expr.b, ANY)?
+            put(mut w, ";\n")
+            w.frame.depth -= 1
+            indent(mut w)
+            put(mut w, "}\n")
+            w.frame.baked.push((e, number))
+        }
+        .CallFunction | .CallBuiltin | .Construct => {
+            let last = NONE
+            let argument = expr.b
+            while argument != NONE {
+                if m.exprs[argument].flags & EFFECTS != 0 { last = argument }
+                argument = m.exprs[argument].next
+            }
+            argument = expr.b
+            while last != NONE {
+                bake_operand(mut w, m, argument)?
+                if argument == last { break }
+                argument = m.exprs[argument].next
+            }
+        }
+        .Field | .Swizzle | .Negate | .Not | .BitNot | .AddressOf | .Deref => bake_operand(mut w, m, expr.a)?,
+        _ => {
+            bake_operand(mut w, m, expr.a)?
+            if m.exprs[expr.b].flags & EFFECTS != 0 { bake_operand(mut w, m, expr.b)? }
+        }
+    }
+}
+
+/// An operand to a temporary; of something in memory that is not read here, only where it is.
+priv fn bake_operand(mut w: Writer, m: Module, e: u32) fails { Fault } {
+    if m.types[m.exprs[e].ty].kind == .Pointer { return bake_indices(mut w, m, e)? }
+    bake_inside(mut w, m, e)?
+    bake(mut w, m, e)?
+}
+
+/// The indices in a place to temporaries, so that it stays the same place.
+priv fn bake_indices(mut w: Writer, m: Module, e: u32) fails { Fault } {
+    let at = e
+    while m.exprs[at].op is .Field | .Swizzle | .Index | .Deref | .AddressOf {
+        if m.exprs[at].op == .Index { bake_operand(mut w, m, m.exprs[at].b)? }
+        at = m.exprs[at].a
+    }
+}

@@ -1,0 +1,362 @@
+/// Live conversations with the Rust crates this package replaces: `oracle/net`, which
+/// `oracle/net/run.sh` builds, starts and names in `ORACLE_NET` (its port). Without it each test
+/// says that it has nobody to talk to and checks nothing.
+namespace ig.net
+
+/// How a conversation with the oracle ended.
+@derive(Eq, Show)
+priv enum Conversed { Agreed, NoOracle, Differed(str) }
+
+priv fn Conversed.is_fine(c: Conversed) -> bool {
+    match c {
+        .Agreed => true,
+        .NoOracle => { let _ = dbg("no oracle: run oracle/net/run.sh"); true },
+        .Differed(how) => { let _ = dbg(how.clone()); false },
+    }
+}
+
+/// The oracle's port, if there is an oracle.
+priv fn oracle_port() -> Option<u16> needs { std.sys.Env } {
+    let .Some(said) = std.sys.Env.var("ORACLE_NET") else { return .None }
+    try { .Some(std.num.parse_u16(said)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// A blocking connection to the oracle, asked for one conversation.
+priv linear struct Talk { fd: std.os.Fd, heard: std.bytes.Bytes }
+
+priv fn talk_open(port: u16, ask: str) -> Talk needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let talk = Talk { fd: move fd, heard: std.bytes.Bytes.new() }
+    errdefer talk_close(move talk)
+    std.sys.Net.send(talk.fd, ask)?
+    std.sys.Net.send(talk.fd, "\n")?
+    talk
+}
+
+priv fn talk_close(move talk: Talk) needs { std.sys.Net } {
+    let Talk { fd, .. } = move talk
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits until `n` bytes are there, or the oracle hung up.
+priv fn talk_hear(mut talk: Talk, n: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while talk.heard.len() < n {
+        if std.sys.Net.recv_upto(talk.fd, mut talk.heard, 1 << 16)? == 0 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum Role { WeInitiate, WeRespond }
+@derive(Copy)
+priv enum Mischief { None, Tamper, Replay, Truncate }
+
+/// A handshake with `snow` and three records there and back, then a fourth that `mischief`
+/// spoils, which it has to refuse, as we refuse its last one spoilt.
+priv fn noise_with_snow(role: Role, mischief: Mischief) -> Conversed
+    needs { std.sys.Env, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, NoiseRejected } {
+    let .Some(port) = oracle_port() else { return .NoOracle }
+    let key = array32("the fleet key of the oracle test")
+    let prologue: str = "the link of the tests, 2"
+    let ask: str = if role is .WeInitiate { "noise respond" } else { "noise initiate" }
+    let talk = talk_open(port, ask)?
+    defer talk_close(move talk)
+    let ends = match role {
+        .WeInitiate => {
+            let hello = NoiseHello.new(key, prologue)?
+            std.sys.Net.send(talk.fd, hello.message)?
+            if !talk_hear(mut talk, NOISE_MESSAGE)? { return .Differed("snow did not answer") }
+            let ends = hello.finish(talk.heard.view_range(0, NOISE_MESSAGE))?
+            talk.heard.consume(NOISE_MESSAGE)
+            ends
+        },
+        .WeRespond => {
+            if !talk_hear(mut talk, NOISE_MESSAGE)? { return .Differed("snow said nothing") }
+            let answer = noise_answer(key, prologue, talk.heard.view_range(0, NOISE_MESSAGE))?
+            talk.heard.consume(NOISE_MESSAGE)
+            std.sys.Net.send(talk.fd, answer.message)?
+            answer.ends
+        },
+    }
+    let echoed = std.bytes.Bytes.new()
+    let last = std.bytes.Bytes.new()
+    for length in [1u64, 65_519, 200_000] {
+        let said = Vec.filled<u8>(length, 0)
+        for i in 0..length { said[i] = (i * 31 + length).to_u8() }
+        last.clear()
+        ends.sealer.seal(said, mut last)
+        std.sys.Net.send(talk.fd, last)?
+        echoed.clear()
+        while echoed.len() < length {
+            if !talk_hear(mut talk, talk.heard.len() + 1)? { return .Differed("snow hung up on a good record") }
+            ends.opener.open(mut talk.heard, mut echoed)?
+        }
+        if !std.bytes.eq(echoed, said) { return .Differed("the echo is not what was said") }
+    }
+    let next = std.bytes.Bytes.new()
+    ends.sealer.seal("the last word", mut next)
+    match mischief {
+        .None => return .Agreed,
+        .Tamper => next.set(5, next.view_of()[5] ^ 1),
+        // The third message's last record, once more.
+        .Replay => {
+            next.clear()
+            next.push_bytes(last.view_range(3 * (2 + NOISE_MAX_RECORD), last.len()))
+        },
+        .Truncate => { next.truncate(next.len() - 1); next.put_u16_be(0, (next.len() - 2).to_u16()) },
+    }
+    std.sys.Net.send(talk.fd, next)?
+    if !talk_hear(mut talk, 8)? { return .Differed("snow hung up without a word") }
+    if !std.bytes.eq(talk.heard, "rejected") { return .Differed("snow took a spoilt record") }
+    .Agreed
+}
+
+priv fn noise_agrees(role: Role, mischief: Mischief) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, NoiseRejected } {
+    noise_with_snow(role, mischief)?.is_fine()
+}
+
+test "snow answers our handshake, and records cross both ways" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Random.Live } { assert noise_agrees(.WeInitiate, .None)? }
+}
+
+test "we answer snow's handshake, and records cross both ways" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Random.Live } { assert noise_agrees(.WeRespond, .None)? }
+}
+
+test "snow refuses a record tampered with, replayed or cut short" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Random.Live } {
+        assert noise_agrees(.WeInitiate, .Tamper)?
+        assert noise_agrees(.WeRespond, .Replay)?
+        assert noise_agrees(.WeInitiate, .Truncate)?
+    }
+}
+
+/// Asks the oracle for one conversation and waits for its verdict, a line.
+priv fn oracle_says(port: u16, ask: str) -> Conversed needs { std.sys.Net } fails { std.sys.IoError } {
+    let talk = talk_open(port, ask)?
+    defer talk_close(move talk)
+    let said = talk_line(mut talk)?
+    if said == "ok" { .Agreed } else { .Differed(said) }
+}
+
+/// The next line the oracle says, or what there is of it when it hung up.
+priv fn talk_line(mut talk: Talk) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let end = talk.heard.view_of().find_byte(0, talk.heard.len(), '\n')
+        if end < talk.heard.len() || !talk_hear(mut talk, talk.heard.len() + 1)? {
+            let line = std.text.from_utf8_lossy(talk.heard.view_range(0, end))
+            talk.heard.consume(std.num.min(end + 1, talk.heard.len()))
+            return line
+        }
+    }
+}
+
+test "object_store and this client's S3 agree on every signature and answer" {
+    provide { std.sys.SystemEnv, LiveS3 } {
+        let conversed = if oracle_port() is .Some(oracle) {
+            let listener = http.listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            scope {
+                let asking = fork {
+                    let said = oracle_says(oracle, "s3 ${port}")?
+                    fake_stop(port)?
+                    said
+                }
+                let served = try {
+                    let _ = fake_serve(listener, FakeS3 { page: 10 })?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                match std.tasks.Task.join(move asking) {
+                    .Ok(said) if served => said,
+                    _ => Conversed.Differed("the server failed"),
+                }
+            }
+        } else { Conversed.NoOracle }
+        assert conversed.is_fine()
+    }
+}
+
+/// The oracle's verdict on `ask`, a conversation with `net`, which echoes until then.
+priv fn echo_for_oracle(oracle: u16, ask: str, mut net: Connections) -> Conversed
+    needs { NetHost, std.test.Asserts } fails { std.sys.IoError } {
+    let talk = talk_open(oracle, ask)?
+    defer talk_close(move talk)
+    std.sys.Net.set_nonblocking(talk.fd, true)?
+    let events = NetEvents.new()
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < until {
+        let _ = echo_once(mut net, mut events)?
+        let is_over = try { std.sys.Net.recv_upto(talk.fd, mut talk.heard, 4096)? == 0 } catch {
+            e => if http.errno_of(e) == std.os.EAGAIN { false } else { fail e },
+        }
+        if is_over || std.bytes.ends_with(talk.heard, "\n") {
+            let said = talk_line(mut talk)?
+            return if said == "ok" { .Agreed } else { .Differed(said) }
+        }
+    }
+    .Differed("no verdict in 20 s")
+}
+
+test "tokio-tungstenite is served by ours, to the last frame" {
+    provide { std.sys.SystemEnv, LiveNet } {
+        let conversed = if oracle_port() is .Some(oracle) {
+            let server = Connections.open(NetLimits { message: 262_144 })?
+            defer server.shut()
+            let port = server.listen(std.sys.SocketAddr.localhost(0))?
+            echo_for_oracle(oracle, "ws-client ${port}", mut server)?
+        } else { Conversed.NoOracle }
+        assert conversed.is_fine()
+    }
+}
+
+/// What a client of ours hears when it says each of `lengths` to an echo and sends each of `states`,
+/// then `close`.
+priv fn echoed(mut client: Connections, id: ConnectionId, lengths: [u64], states: [u64]) -> str
+    needs { NetHost, std.test.Asserts } fails { std.sys.IoError } {
+    let events = NetEvents.new()
+    let heard: str = ""
+    let (back, sent, came) = (0u64, 0u64, 0u64)
+    let is_open = false
+    let is_closing = false
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let patience: u64 = 0
+    while std.sys.Clock.now() < until {
+        client.wait(mut events, 5_000_000)?
+        for event in events.list {
+            match event {
+                .Opened { .. } => {
+                    for i in 0..lengths.len() { assert_taken(client.send(id, Vec.filled<u8>(lengths[i], i.to_u8()))) }
+                    is_open = true
+                },
+                .Message { bytes, .. } => {
+                    let view = events.view(bytes)
+                    assert view.len() == lengths[back] && (view.len() == 0 || view[view.len() - 1] == back.to_u8())
+                    back += 1
+                },
+                .Datagram { bytes, .. } => {
+                    let view = events.view(bytes)
+                    let which = view[0].to_u64()
+                    assert view.len() == states[which] && view[view.len() - 1] == which.to_u8()
+                    came += 1
+                },
+                .Over { why: .Closed { code, reason }, .. } => {
+                    return "${heard}${back} back, ${came} states, ${code} ${reason}"
+                },
+                .Over { why, .. } => return "${heard}${back} back, ${came} states, ${why}",
+                .RoundTrip { .. } => { if heard.len() == 0 { heard = "measured, " } },
+                _ => {},
+            }
+        }
+        if !is_open || back < lengths.len() { continue }
+        if sent < states.len() {
+            assert_taken(client.send_newest(id, Vec.filled<u8>(states[sent], sent.to_u8())))
+            sent += 1
+            continue
+        }
+        // Some of them may be lost; the last is waited for a while.
+        patience += 1
+        if !is_closing && (came == states.len() || patience > 200) {
+            assert_taken(client.send(id, "close"))
+            is_closing = true
+        }
+    }
+    "nothing in 20 s"
+}
+
+test "axum serves our client" {
+    provide { std.sys.SystemEnv, LiveNet } {
+        let conversed = if oracle_port() is .Some(oracle) {
+            let talk = talk_open(oracle, "ws-server")?
+            defer talk_close(move talk)
+            let port = std.num.parse_u16(talk_line(mut talk)?)?
+            let client = Connections.open(NetLimits { message: 262_144 })?
+            defer client.shut()
+            let place = std.sys.SocketAddr.localhost(port)
+            let id = client.dial(place, "localhost", "/ws")?
+            let said = echoed(mut client, id, [0, 1, 125, 126, 65_535, 65_536, 200_000], [])?
+            let lost = client.dial(place, "localhost", "/nowhere")?
+            let refused = echoed(mut client, lost, [], [])?
+            if said.ends_with("7 back, 0 states, 4001 as asked") && refused.contains("404") { Conversed.Agreed } else {
+                Conversed.Differed("${said}; ${refused}")
+            }
+        } else { Conversed.NoOracle }
+        assert conversed.is_fine()
+    }
+}
+
+/// The port of a way to the server at `port` that loses 5 of 100 datagrams and holds back 10.
+priv fn bad_way(mut talk: Talk) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.num.parse_u16(talk_line(mut talk)?) ?? 0
+}
+
+/// Has wtransport's client talk to a server of ours, over a bad way or one on which it is given another
+/// port after every so many `moves`.
+priv fn served(is_bad: bool, seed: u64, moves: u64) -> Conversed
+    needs { std.sys.Env, NetHost, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, NetIdentityError } {
+    let .Some(oracle) = oracle_port() else { return .NoOracle }
+    let server = Connections.open(NetLimits { message: 262_144 })?
+    defer server.shut()
+    let identity = NetIdentity.self_signed(["localhost", "127.0.0.1"], 13)?
+    let hash = identity.hashes()[0].clone()
+    let port = server.listen_webtransport(std.sys.SocketAddr.localhost(0), move identity)?
+    if !is_bad && moves == 0 { return echo_for_oracle(oracle, "wt-client ${port} ${hash}", mut server)? }
+    let weather: str = if is_bad { "50 100" } else { "0 0" }
+    let relay = talk_open(oracle, "relay ${port} ${weather} ${seed} ${moves}")?
+    defer talk_close(move relay)
+    let port = bad_way(mut relay)?
+    echo_for_oracle(oracle, "wt-client-lossy ${port} ${hash}", mut server)?
+}
+
+/// Has a client of ours talk to wtransport's server.
+priv fn serves(is_bad: bool, seed: u64) -> Conversed
+    needs { std.sys.Env, NetHost, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(oracle) = oracle_port() else { return .NoOracle }
+    let talk = talk_open(oracle, "wt-server")?
+    defer talk_close(move talk)
+    let line = talk_line(mut talk)?
+    let words = std.text.split(line, " ")
+    let port = std.num.parse_u16(words[0]) ?? 0
+    let relay = talk_open(oracle, "relay ${port} 50 100 ${seed} 0")?
+    defer talk_close(move relay)
+    if is_bad { port = bad_way(mut relay)? }
+    let client = Connections.open(NetLimits { message: 262_144, probe: 50_000_000 })?
+    defer client.shut()
+    client.trust(.Hashes { sha256: [words[1].clone()] })
+    let place = std.sys.SocketAddr.localhost(port)
+    let id = client.dial_webtransport(place, "localhost:${port}", "/wt")?
+    let states = Vec.filled<u64>(61, 0)
+    for i in 0..60u64 { states[i] = 1 + i * 18 }
+    states[60] = 50_000
+    let said = echoed(mut client, id, [0, 1, 1000, 70_000, 200_000], states)?
+    let lost = client.dial_webtransport(place, "localhost:${port}", "/nowhere")?
+    let refused = echoed(mut client, lost, [], [])?
+    let is_right = if is_bad { said.contains("5 back") } else { said.contains("5 back, 61 states") }
+    if is_right && said.ends_with("4001 as asked") && refused.contains("404") { return .Agreed }
+    .Differed("${said}; ${refused}")
+}
+
+test "wtransport's client is served by ours" {
+    provide { std.sys.SystemEnv, LiveNet } { assert served(false, 0, 0)?.is_fine() }
+}
+
+test "wtransport's client is followed when a router gives it another port" {
+    provide { std.sys.SystemEnv, LiveNet } {
+        for moves in [30u64, 70] { assert served(false, 0, moves)?.is_fine() }
+    }
+}
+
+test "wtransport's client is served by ours over a bad way" (seed: u64) {
+    provide { std.sys.SystemEnv, LiveNet } { assert served(true, seed, if seed % 2 == 0 { 0 } else { 100 })?.is_fine() }
+}
+
+test "wtransport serves our client" {
+    provide { std.sys.SystemEnv, LiveNet } { assert serves(false, 0)?.is_fine() }
+}
+
+test "wtransport serves our client over a bad way" (seed: u64) {
+    provide { std.sys.SystemEnv, LiveNet } { assert serves(true, seed)?.is_fine() }
+}

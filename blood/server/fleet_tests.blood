@@ -1,0 +1,472 @@
+/// A server's partitions under stable keys: instances let go once nobody needs them (and kept ones saved, then loaded
+/// again), directory reports, hosted order across keys that come and go, tickets that expire, stored partitions
+/// journaled every tick and loaded by the next holder with what the journal held (and the records earned in it), a
+/// stale holder's writes never read, and bots spread over the partitions hosted.
+namespace ig.server
+
+priv const HOME: (str, bool) = ("home", false)
+
+/// Worlds are kept.
+priv fn keeping() -> RealmConfig { RealmConfig { seed: 1, keeps_worlds: true, starts_over: true } }
+
+priv fn has(r: Yard, name: str) -> bool { r.is_hosted(name) }
+
+/// Ticks until `name` is let go; whether it was.
+priv fn Yard.until_gone(mut r: Yard, name: str) -> bool needs { YardHost } fails { SaveFailed } {
+    r.until({ realm => realm.hosts.named(name) is .None })?
+}
+
+priv fn Yard.until_hosted(mut r: Yard, name: str) -> bool needs { YardHost } fails { SaveFailed } {
+    r.until({ realm => realm.hosts.named(name) is .Some(_) })?
+}
+
+/// The toy's own place, stored under `epoch` once hosted.
+priv fn Yard.host_square(mut r: Yard, epoch: u64) -> bool needs { YardHost } fails { SaveFailed } {
+    r.host(ig.toy.SQUARE, ig.toy.SQUARE, epoch)
+    r.until_hosted(ig.toy.SQUARE)?
+}
+
+test "an instance nobody is in is let go after the grace, and built again" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([HOME])?
+            assert r.send_bot("home", 1)?
+            let first = r.key("battle-1")
+            r.ticks(GRACE)?
+            assert r.is_hosted("battle-1") // The bot is in it.
+            r.empty("battle-1")
+            r.ticks(GRACE - 2 * HZ)?
+            assert r.is_hosted("battle-1") && r.key("battle-1") == first
+            r.ticks(2 * HZ)?
+            assert !r.is_hosted("battle-1") && r.realm.released == 1 && r.realm.hosts.list.len() == 1
+            // The next departure there builds it afresh, under a key never used before.
+            assert r.send_bot("home", 1)?
+            assert r.key("battle-1").raw > first.raw && r.state("battle-1").mark == 0
+        }
+    }
+}
+
+test "a battle that still calls someone home is not let go" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([HOME])?
+            assert r.send_bot("home", 2)?
+            // It holds a place for a player whose connection dropped.
+            r.tell("battle-2", "home 7")
+            r.empty("battle-2")
+            r.ticks(3 * GRACE)?
+            assert r.is_hosted("battle-2")
+            r.tell("battle-2", "away")
+            r.ticks(GRACE + HZ)?
+            assert !r.is_hosted("battle-2")
+        }
+    }
+}
+
+test "a kept instance is saved when it is let go, and comes back with what it held" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([HOME], keeping())?
+            assert r.send_bot("home", 100)?
+            r.tell("kept-100", "mark 42")
+            r.ticks(2)?
+            assert r.state("kept-100").mark == 42
+            r.empty("kept-100")
+            assert r.until_gone("kept-100")? && r.realm.released == 1
+            assert r.send_bot("home", 100)?
+            assert r.state("kept-100").mark == 42
+            assert std.sys.Fs.exists("worlds/kept-100")?
+
+            // A battle is never kept.
+            assert r.send_bot("home", 3)?
+            r.tell("battle-3", "mark 9")
+            r.ticks(2)?
+            r.empty("battle-3")
+            assert r.until_gone("battle-3")? && !std.sys.Fs.exists("worlds/battle-3")?
+            assert r.send_bot("home", 3)?
+            assert r.state("battle-3").mark == 0
+        }
+    }
+}
+
+test "a server that keeps nothing keeps no instance" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([HOME])?
+            assert r.send_bot("home", 101)?
+            r.tell("kept-101", "mark 5")
+            r.ticks(2)?
+            r.empty("kept-101")
+            assert r.until_gone("kept-101")?
+            assert r.send_bot("home", 101)?
+            assert r.state("kept-101").mark == 0
+        }
+    }
+}
+
+/// The reports queued since the last taken.
+priv fn Yard.reports(mut r: Yard) -> Vec<ig.cluster.PartitionReport> {
+    let all = std.mem.take(mut r.realm.directory)
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    all
+}
+
+test "directory reports carry only what changed, and the first carries all" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([("a", false), ("b", false)])?
+            let first: Vec<ig.cluster.PartitionReport> = []
+            // Those under no lease go no further than the queue: taken from it before it is emptied.
+            for h in mut r.realm.hosts.list { h.is_unreported = true }
+            r.realm.report_directory()
+            first = r.reports()
+            assert [one.name.clone() for one in first] == ["a", "b"]
+            for one in first {
+                assert one.homes == .Some([]) && one.listing == .Some("{\"mark\":0}")
+                assert one.vacancies == .Some(.Some(8)) && one.present == .Some(0)
+            }
+            // Nothing changed (and nobody stepped): nothing to report.
+            r.realm.report_directory()
+            assert r.reports().len() == 0
+
+            r.tell("a", "mark 3")
+            r.ticks(2)?
+            r.realm.report_directory()
+            let changed = r.reports()
+            assert changed.len() == 1 && changed[0].name == "a" && changed[0].listing == .Some("{\"mark\":3}")
+            assert changed[0].homes is .None && changed[0].vacancies is .None && changed[0].present is .None
+
+            // Two not taken in between are one: what changed in either, the newest.
+            r.tell("b", "home 9")
+            r.ticks(2)?
+            r.realm.report_directory()
+            r.tell("b", "mark 4")
+            r.ticks(2)?
+            r.realm.report_directory()
+            let merged = r.reports()
+            assert merged.len() == 1 && merged[0].name == "b" && merged[0].homes == .Some([9])
+            // Calling 9 home leaves newcomers' vacancies as they were.
+            assert merged[0].listing == .Some("{\"mark\":4}") && merged[0].vacancies is .None
+        }
+    }
+}
+
+test "hosted order follows keys across partitions let go" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            // `a`, then an instance let go, then the sink: `c` hosted after is last.
+            let r = Yard.new([("a", false), ("gone", true), (ig.toy.SINK, false)])?
+            assert r.until_gone("gone")?
+            let c = r.realm.host_level("c", 9, false)?
+            assert r.place("a") == 0 && r.place(ig.toy.SINK) == 1 && r.place("c") == 2
+            let keys = r.realm.hosts.keys()
+            assert keys[0].raw < keys[1].raw && keys[1].raw < keys[2].raw && r.realm.hosts.place(c) == .Some(2)
+            // Both relay in the same tick: the sink hears them in hosted order.
+            r.tell("c", "relay 3")
+            r.tell("a", "relay 1")
+            r.ticks(3)?
+            assert r.state(ig.toy.SINK).heard == 13
+        }
+    }
+}
+
+test "an instance let go is recorded beside its last run when it is hosted again" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([HOME], RealmConfig { record: .Some("runs/session") })?
+            // A battle is built afresh each time, so every run of it starts at tick 0.
+            for dir in ["battle-5", "battle-5@0", "battle-5@0-2"] {
+                assert r.send_bot("home", 5)?
+                r.tick()?
+                let at = r.place("battle-5")
+                assert r.realm.hosts.list[at].reel is .Some(reel) && reel.dir == .Some("runs/session/$dir")
+                assert std.sys.Fs.exists("runs/session/$dir/manifest.json")?
+                r.empty("battle-5")
+                assert r.until_gone("battle-5")?
+            }
+            assert r.realm.released == 3
+        }
+    }
+}
+
+test "starting over erases every world, and nothing beside them" {
+    provide { std.sys.MemFs() } {
+        provide { ig.host.Backend.Local("worlds") } {
+            for name in ["kept-100", "battle-1", "square"] {
+                for epoch in ["00000000000000000001", "00000000000000000002"] {
+                    ig.host.Backend.put("$name/$epoch/meta.json", b"{}")?
+                }
+            }
+            std.sys.Fs.write("worlds/beside.txt", b"kept".to_vec())?
+            erase_worlds()?
+            for name in ["kept-100", "battle-1", "square"] { assert !std.sys.Fs.exists("worlds/$name")? }
+            assert std.sys.Fs.exists("worlds/beside.txt")?
+        }
+        provide { ig.host.Backend.Local("missing") } { erase_worlds()? }
+    }
+}
+
+/// A square this build cannot read (a meta of no store format).
+priv fn keep_unfit_square() needs { ig.host.Backend } fails { std.sys.IoError } {
+    ig.host.Backend.put("${ig.toy.SQUARE}/00000000000000000001/meta.json", b"{}")?
+}
+
+test "a stored world this build cannot take on starts a standalone game over, once" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            keep_unfit_square()?
+            let r = Yard.new([], keeping())?
+            r.host(ig.toy.SQUARE, ig.toy.SQUARE, 2)
+            r.ticks(4)?
+            assert r.resets == 1 && !r.is_hosted(ig.toy.SQUARE)
+            // Asked again before the control plane answers: the game is starting over already.
+            r.host(ig.toy.SQUARE, ig.toy.SQUARE, 3)
+            r.ticks(4)?
+            assert r.resets == 1 && r.realm.building.len() == 0 && !r.is_hosted(ig.toy.SQUARE)
+            // The control plane starts the game over: the world is erased, and built afresh.
+            r.realm.heard(.Push(.Reset))
+            r.tick()?
+            assert r.host_square(4)? && r.resets == 1
+        }
+    }
+}
+
+test "a node of a fleet only refuses a stored world this build cannot take on" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            keep_unfit_square()?
+            let r = Yard.new([], RealmConfig { keeps_worlds: true, starts_over: false })?
+            r.host(ig.toy.SQUARE, ig.toy.SQUARE, 2)
+            r.ticks(4)?
+            assert r.resets == 0 && r.realm.building.len() == 0 && !r.is_hosted(ig.toy.SQUARE)
+            assert std.sys.Fs.exists("worlds/${ig.toy.SQUARE}")?
+        }
+    }
+}
+
+/// What the player called `name` is admitted as.
+priv fn traveller(name: str) -> ig.cluster.Traveller {
+    ig.cluster.Traveller {
+        account: name.clone(), account_id: 1, token: "token", admin: false, identity: 5, name: name.clone(),
+        profile: ig.kernel.Profile { low: 0, high: 0 }, record: ig.kernel.Record { bytes: [] }, arrival: 0,
+        origin: ig.kernel.Origin { r#region: 0, latitude: 0, longitude: 0 }, provisional: false,
+    }
+}
+
+/// Another node asks to keep `name` a seat in `to`: the ticket it is answered.
+priv fn Yard.admitted(mut r: Yard, to: str, name: str) -> Option<str> needs { YardHost } fails { SaveFailed } {
+    r.admitted.clear()
+    r.realm.heard(.Admit { id: 1, to: to.clone(), traveller: traveller(name) })
+    r.tick()?
+    if r.admitted.len() == 1 && r.admitted[0] is .Ok(ticket) { .Some(ticket.clone()) } else { .None }
+}
+
+test "a ticket is good once, and only until it expires" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([("battle-9", true)])?
+            r.ticks(2)?
+            assert r.realm.is_vacant(0)
+            let .Some(ticket) = r.admitted("battle-9", "once")? else { assert false; return }
+            assert ticket.len() == 64 // 256 bits, as hex.
+            assert !r.realm.is_vacant(0) // It holds its partition.
+            let .Some((who, partition)) = r.realm.redeem(ticket) else { assert false; return }
+            assert who.name == "once" && partition == "battle-9"
+            assert r.realm.redeem(ticket) is .None
+
+            let .Some(late) = r.admitted("battle-9", "late")? else { assert false; return }
+            r.realm.now += TICKET_LIFE
+            assert r.realm.redeem(late) is .None && r.realm.redeem("not a ticket") is .None
+        }
+    }
+}
+
+priv fn count_of(record: ig.kernel.Record) -> u64 {
+    let n: u64 = 0
+    for i in 0..record.bytes.len() { n |= record.bytes[i].to_u64() << (8 * i) }
+    n
+}
+
+/// What is kept of character `identity` and not sent yet: the epoch it is written under, its number there, its count.
+priv fn Yard.record_of(r: Yard, identity: u64) -> Option<(u64, u64, u64)> {
+    for write in r.realm.records {
+        if write.identity == identity { return .Some((write.claim.raw, write.seq, count_of(write.record))) }
+    }
+    .None
+}
+
+test "the next holder loads every tick the journal put, and the records earned in them" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let a = Yard.new([], keeping())?
+            assert a.host_square(3)?
+            a.seat_bot(ig.toy.SQUARE, 1)
+            a.tell(ig.toy.SQUARE, "tally 42")
+            a.ticks(20)?
+            // Nobody plays 42 here: what the rules credit it goes under the square's own lease.
+            let .Some((claim, _, count)) = a.record_of(42) else { assert false; return }
+            assert claim == 3 && count == a.state(ig.toy.SQUARE).counter
+
+            // A newer lease while it is hosted: stored under it from here, starting with what it holds.
+            a.host(ig.toy.SQUARE, ig.toy.SQUARE, 4)
+            a.ticks(20)?
+            let at = a.place(ig.toy.SQUARE)
+            assert a.realm.hosts.list[at].store is .Some(store) && store.epoch.raw == 4
+            let count = a.state(ig.toy.SQUARE).counter
+            assert count >= 39
+            // Everyone leaves: it steps once more, then waits, and its journal is flushed. Then the node dies.
+            a.empty(ig.toy.SQUARE)
+            a.ticks(3)?
+            let tick = a.now_of(ig.toy.SQUARE)
+            assert a.state(ig.toy.SQUARE).counter == count
+            let .Some(meta) = ig.host.Store.new(ig.toy.SQUARE, ig.kernel.Epoch { raw: 4 }).newest()? else { assert false; return }
+            assert meta.tick + 20 <= tick // The journal holds the rest.
+
+            // The next holder has it as it was at the last tick journaled, and the record of it.
+            let b = Yard.new([], keeping())?
+            assert b.host_square(5)?
+            assert b.now_of(ig.toy.SQUARE) == tick && b.state(ig.toy.SQUARE).counter == count
+            assert b.record_of(42) == .Some((5, 1, count))
+        }
+    }
+}
+
+test "what a holder writes after a newer one began is never read" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let a = Yard.new([], keeping())?
+            assert a.host_square(3)?
+            a.seat_bot(ig.toy.SQUARE, 1)
+            a.ticks(10)?
+            a.empty(ig.toy.SQUARE)
+            a.ticks(3)?
+            let count = a.state(ig.toy.SQUARE).counter
+
+            // The square is given to b, which loads what a flushed and begins under its own epoch, then stops.
+            let b = Yard.new([], keeping())?
+            assert b.host_square(5)? && b.state(ig.toy.SQUARE).counter == count
+            b.ticks(3)?
+            b.stop()?
+
+            // A never heard: it goes on writing under its old epoch, its journal and a save.
+            a.seat_bot(ig.toy.SQUARE, 2)
+            a.tell(ig.toy.SQUARE, "mark 999")
+            a.ticks(20)?
+            a.stop()?
+            assert ig.host.Store.new(ig.toy.SQUARE, ig.kernel.Epoch { raw: 3 }).newest()? is .Some(_)
+
+            // Whoever loads it next reads b's, never a's.
+            let next = ig.host.Store.new(ig.toy.SQUARE, ig.kernel.Epoch { raw: 9 })
+            let .Some(loaded) = next.load(ig.toy.toy()?, .Some(ig.toy.SQUARE), { _, _ => () })? else { assert false; return }
+            let state = loaded.world.state.state.get()
+            assert loaded.epoch.raw == 5 && state.mark == 0 && state.counter == count
+        }
+    }
+}
+
+test "bots waiting spread over the partitions hosted together" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([], RealmConfig { bots: 5 })?
+            r.host("north", ig.toy.LEVEL, 1)
+            r.host("south", ig.toy.LEVEL, 2)
+            assert r.until_hosted("north")? && r.until_hosted("south")?
+            let (north, south) = (r.bots("north").len(), r.bots("south").len())
+            assert north + south == 5 && std.num.max(north, south) == 3 && r.realm.waiting_bots == 0
+        }
+    }
+}
+
+/// `home` with a bot in it, so that it steps: only a partition that stepped is asked where its actors go soon.
+priv fn home_with_a_bot(places: Vec<(str, bool)>, move config: RealmConfig = RealmConfig {}) -> Yard
+    needs { YardHost } fails { BadGame, ig.kernel.BadStart, SaveFailed } {
+    let r = Yard.new(places, config)?
+    r.seat_bot("home", 1)
+    r.tick()?
+    r
+}
+
+test "a prewarm builds the instance with nobody in it, and the journey after waits for nothing" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = home_with_a_bot([HOME])?
+            r.tell("home", "soon 5")
+            assert r.until_hosted("battle-5")?
+            let battle = r.key("battle-5")
+            assert r.bots("battle-5").len() == 0 && r.realm.hosts.list[r.place("battle-5")].on_demand
+            assert r.realm.prewarming.len() == 0
+            r.ticks(3 * HZ)?
+            assert r.prewarms == ["battle-5"] // Once, however often the game says it.
+            // The bot leaves home in the tick its rules send it, into the instance hosted.
+            r.tell("home", "go 5")
+            r.tick()?
+            assert r.bots("home").len() == 0 && r.bots("battle-5").len() == 1
+            assert r.key("battle-5") == battle && r.realm.building.len() == 0
+        }
+    }
+}
+
+test "a prewarmed instance nobody enters is let go, saved, and not prewarmed again until it cooled" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = home_with_a_bot([HOME], keeping())?
+            r.tell("home", "soon 100")
+            assert r.until_hosted("kept-100")?
+            r.tell("kept-100", "mark 42")
+            r.ticks(2)?
+            assert r.state("kept-100").mark == 42
+            r.ticks(GRACE - 2 * HZ)?
+            assert r.is_hosted("kept-100")
+            r.ticks(2 * HZ)?
+            assert !r.is_hosted("kept-100") && r.realm.released == 1 && std.sys.Fs.exists("worlds/kept-100")?
+            // The game still says it: not again within the cool-down, then once more, with what it held.
+            r.ticks((COOL_DOWN - 2) * HZ)?
+            assert !r.is_hosted("kept-100") && r.prewarms == ["kept-100"]
+            assert r.until_hosted("kept-100")?
+            assert r.prewarms == ["kept-100", "kept-100"] && r.state("kept-100").mark == 42
+        }
+    }
+}
+
+test "prewarms skip what is hosted or elsewhere, and build a few at once" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = home_with_a_bot([HOME, ("battle-9", true)])?
+            r.elsewhere = "battle-4"
+            for n in [1u64, 2, 3, 9] { r.tell("home", "soon $n") }
+            assert r.until({ realm => realm.prewarming.len() > 0 })?
+            assert r.realm.prewarming.len() == MAX_PREWARMS
+            assert r.until_hosted("battle-1")? && r.until_hosted("battle-2")? && r.until_hosted("battle-3")?
+            r.tell("home", "later")
+            r.tell("home", "soon 4")
+            r.ticks(3 * HZ)?
+            // Placed on another node: left to it.
+            assert !r.is_hosted("battle-4") && r.realm.prewarming.len() == 0
+            let asked = r.prewarms.clone()
+            asked.sort()
+            assert asked == ["battle-1", "battle-2", "battle-3", "battle-4"] // Each once; the hosted one never.
+        }
+    }
+}
+
+/// A hundred letters a tick, every other one to a partition nobody here hosts.
+priv fn flood(w: ig.kernel.World<ig.toy.Toy>) -> Vec<ig.kernel.Message> {
+    [ig.kernel.Message { to: if n % 2 == 0 { "square" } else { "far" }, body: [n] } for n in 0u8..100]
+}
+
+test "what a partition may send in a tick counts what goes to other nodes too" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let r = Yard.new([("home", false), ("square", false)])?
+            r.realm.hosting.messages = .Some(flood)
+            r.tick()?
+            let sent: Vec<(str, u8)> = []
+            for what in r.realm.post.plane { if what is .Mail { from, to: "far", body } { sent.push((from.clone(), body[0])) } }
+            let most = ig.kernel.MAX_MESSAGES.to_u8()
+            for sender in ["home", "square"] {
+                let of_it = [n for (from, n) in sent if from == sender]
+                assert of_it == [n for n in 0u8..most if n % 2 == 1]
+            }
+        }
+    }
+}

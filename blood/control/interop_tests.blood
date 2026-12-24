@@ -1,0 +1,322 @@
+/// Live conversations with the Rust crate this package replaces: `oracle/control`, which `oracle/control/run.sh`
+/// builds, starts and names in `ORACLE_CONTROL` (its port). Without it each test says that it has nobody to talk to
+/// and checks nothing.
+namespace ig.control
+
+priv bundle LiveInterop = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+}
+
+priv const FLEET_KEY: str = "00112233445566778899aabbccddeeff0123456789abcdef0011223344556677"
+
+/// The oracle's port, if there is an oracle.
+priv fn oracle_port() -> Option<u16> needs { std.sys.Env } {
+    (try std.num.parse_u16(std.sys.Env.var("ORACLE_CONTROL")?)).ok()
+}
+
+/// Whether nobody named an oracle, which it says: one named that is no port is a mistake.
+priv fn is_alone() -> bool needs { std.sys.Env } {
+    let _ = dbg("no oracle: run oracle/control/run.sh")
+    std.sys.Env.var("ORACLE_CONTROL") is .None
+}
+
+/// A connection to the oracle, asked for its part in one conversation.
+linear struct Talk { fd: std.os.Fd, heard: std.bytes.Bytes }
+
+priv fn talk_open(port: u16, ask: str) -> Talk needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let talk = Talk { fd: move fd, heard: std.bytes.Bytes.new() }
+    errdefer talk.close()
+    std.sys.Net.send(talk.fd, "$ask\n")?
+    std.sys.Net.set_nonblocking(talk.fd, true)?
+    talk
+}
+
+pub fn Talk.close(move talk: Talk) needs { std.sys.Net } {
+    let Talk { fd, .. } = move talk
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The line the oracle says, once it has.
+pub fn Talk.line(mut talk: Talk) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = try { std.sys.Net.recv_upto(talk.fd, mut talk.heard, 4096)? } catch {
+        why => if why.kind is .WouldBlock { 0u64 } else { fail why },
+    }
+    let text = std.text.from_utf8_lossy(talk.heard.view_of())
+    if text.ends_with("\n") { .Some("${text[..text.len() - 1]}") } else { .None }
+}
+
+/// The line it says, waited for.
+pub fn Talk.answer(mut talk: Talk) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..20_000u64 {
+        if talk.line()? is .Some(line) { return line }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    "it says nothing"
+}
+
+/// What the oracle answers to `ask`.
+priv fn said(oracle: u16, ask: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let talk = talk_open(oracle, ask)?
+    defer talk.close()
+    talk.answer()?
+}
+
+// ---- our nodes ----
+
+/// Nodes of ours, each a link to the same control plane, and what each was told.
+linear struct Nodes {
+    links: ig.cluster.Links
+    at: ig.cluster.Endpoint
+    events: ig.cluster.LinkEvents
+    answers: Map<ig.cluster.CallId, ig.cluster.ControlReply>
+    told: Vec<(ig.cluster.LinkId, ig.cluster.ControlPush)>
+    is_over: bool
+}
+
+priv fn nodes_of(port: u16) -> Nodes needs { LiveInterop } fails { std.sys.IoError, ig.cluster.KeyError } {
+    let links = ig.cluster.Links.open(ig.cluster.FleetKey.from_hex(FLEET_KEY)?)?
+    let at = ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(port) }
+    Nodes { links, at, events: ig.cluster.LinkEvents.new(), answers: Map.new(), told: [], is_over: false }
+}
+
+pub fn Nodes.close(move n: Nodes) needs { LiveInterop } {
+    let Nodes { links, .. } = move n
+    links.shut()
+}
+
+pub fn Nodes.turn(mut n: Nodes) needs { LiveInterop } fails { std.sys.IoError } {
+    n.links.wait(mut n.events, 5_000_000)?
+    for event in n.events.list {
+        match event {
+            .Answer { call, body } => match n.links.read<ig.cluster.ControlReply>(n.events, call.link, body) {
+                .Some(reply) => n.answers.insert(call, reply),
+                .None => n.is_over = true,
+            },
+            .Push { link, body } => if n.links.read<ig.cluster.ControlPush>(n.events, link, body) is .Some(push) {
+                n.told.push((link, push))
+            },
+            .Failed { .. } | .Closed { .. } => n.is_over = true,
+            _ => {},
+        }
+    }
+}
+
+pub fn Nodes.ask(mut n: Nodes, link: ig.cluster.LinkId, request: ig.cluster.ControlRequest) -> ig.cluster.ControlReply
+    needs { LiveInterop } fails { std.sys.IoError, ig.cluster.LinkError } {
+    let call = n.links.call(link, request)?
+    for _ in 0..2_000u64 {
+        if n.answers.get_cloned(call) is .Some(reply) { return reply }
+        if n.is_over { return .Error("the link is over") }
+        n.turn()?
+    }
+    .Error("nothing was answered")
+}
+
+/// The next thing `link`'s node is told.
+pub fn Nodes.next(mut n: Nodes, link: ig.cluster.LinkId) -> Option<ig.cluster.ControlPush>
+    needs { LiveInterop } fails { std.sys.IoError } {
+    for _ in 0..1_000u64 {
+        for i in 0..n.told.len() {
+            if n.told[i].0 != link { continue }
+            let push = n.told[i].1.clone()
+            let _ = (try n.told.remove(i))
+            return .Some(push)
+        }
+        if n.is_over { return .None }
+        n.turn()?
+    }
+    .None
+}
+
+/// A node in region `its` registers: its link and its number.
+pub fn Nodes.join(mut n: Nodes, its: str, number: u16) -> (ig.cluster.LinkId, ig.cluster.NodeId)
+    needs { LiveInterop } fails { std.sys.IoError, ig.cluster.LinkError } {
+    let link = n.links.dial(n.at, ig.cluster.CONTROL_LINK)
+    let reply = n.ask(link, .Register { node: toy_node(its, number), hosting: [] })?
+    let .Registered { node, r#region: given, regions } = reply else { assert false; return (link, .{ raw: 0 }) }
+    assert given.name == its && regions == toy_config().regions
+    (link, node)
+}
+
+test "our nodes and a control plane in Rust" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let talk = talk_open(oracle, "plane $FLEET_KEY -")?
+        defer talk.close()
+        let n = nodes_of((try std.num.parse_u16(talk.answer()?)).ok() ?? 0)?
+        defer n.close()
+        let (a, _) = n.join("eu", 1)?
+        let (b, b_id) = n.join("us", 2)?
+        let .Some(.Host { spec: square }) = n.next(a)? else { assert false; return }
+        assert square.name == SQUARE && square.kind == .Game && square.seed == 7 ^ name_hash(SQUARE)
+        assert n.ask(a, .Hosted { partition: SQUARE, epoch: square.epoch })? == .Ok
+        assert why_not(n.ask(b, .Hosted { partition: SQUARE, epoch: square.epoch })?) != ""
+
+        let enter: ig.protocol.Auth = .Enter { name: "rowan", password: PASSWORD }
+        let rowan = signed(n.ask(a, .Authenticate { auth: enter, address: from_ip(HERE) })?)
+        assert rowan.id == 1 && rowan.token.len() == 64 && !rowan.admin
+        let wrong: ig.protocol.Auth = .Enter { name: "rowan", password: "another password" }
+        assert n.ask(a, .Authenticate { auth: wrong, address: from_ip("::1") })? is .Refused { kind: .Unauthorized, .. }
+        assert signed(n.ask(b, .Authenticate { auth: .Token(rowan.token.clone()), address: from_ip(HERE) })?).id == 1
+        let five = ig.kernel.Record { bytes: [5, 0, 0, 0, 0, 0, 0, 0] }
+        let six = ig.kernel.Record { bytes: [6, 0, 0, 0, 0, 0, 0, 0] }
+        let create: ig.cluster.ControlRequest = .CreateCharacter {
+            account: "rowan", name: "Rowan", profile: colour(3), record: five.clone(),
+        }
+        let reply = n.ask(a, create)?
+        let .Character(kept) = reply else { assert false; return }
+        assert kept.profile == colour(3) && kept.record == five && kept.home is .None
+
+        let claim: ig.cluster.ControlRequest = .Claim { account: "rowan", character: kept.id, origin: from_region(EU) }
+        let .Claimed(first) = n.ask(a, claim)? else { assert false; return }
+        let write = ig.cluster.RecordWrite {
+            identity: kept.id, claim: first.claim, seq: 1, record: six.clone(), profile: .Some(colour(4)),
+        }
+        n.links.notify(a, ig.cluster.ControlRequest.Records { writes: [write] })?
+        // Its answers come as they are ready: asked until the write is among what they know.
+        let is_kept = false
+        for _ in 0..200u64 {
+            let .Characters(all) = n.ask(a, .Characters { account: "rowan" })? else { assert false; return }
+            is_kept = all[0].record == six && all[0].profile == colour(4)
+            if is_kept { break }
+        }
+        assert is_kept
+        let .Claimed(second) = n.ask(b, claim)? else { assert false; return }
+        assert second.claim > first.claim && second.record == six
+        assert n.next(a)? == .Some(.Kick { account: "rowan", claim: first.claim })
+
+        let by = founder("rowan", kept.id, "Rowan")
+        let chartered = n.ask(a, .Found { request: "Leaf", founder: by, origin: from_region(US) })?
+        let .Chartered { spec, location } = chartered else { assert false; return }
+        assert location.node == b_id && location.r#region == US && spec.epoch > second.claim
+        assert n.next(b)? == .Some(.Host { spec: spec.clone() })
+        assert n.ask(b, .Hosted { partition: "Leaf", epoch: spec.epoch })? == .Ok
+        assert why_not(n.ask(b, .Move { partition: "Leaf", r#region: "eu" })?) == ""
+        assert n.next(b)? == .Some(.Unhost { partition: "Leaf", to: .None })
+        n.links.notify(b, ig.cluster.ControlRequest.Unhosted { partition: "Leaf", epoch: spec.epoch })?
+        assert n.next(a)? is .Some(.Host { spec: moved }) && moved.name == "Leaf" && moved.epoch > spec.epoch
+    }
+}
+
+test "nodes in Rust and our control plane" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let links = ig.cluster.Links.open(ig.cluster.FleetKey.from_hex(FLEET_KEY)?)?
+        defer links.shut()
+        let port = links.listen(std.sys.SocketAddr.localhost(0), ig.cluster.CONTROL_LINK)?
+        let service = ControlService.new(Control.open(toy_config(), toy(), Moment.now())?)
+        defer service.close(mut links)
+        let talk = talk_open(oracle, "node $port $FLEET_KEY")?
+        defer talk.close()
+        let events = ig.cluster.LinkEvents.new()
+        let line: Option<str> = .None
+        for _ in 0..10_000u64 {
+            links.wait(mut events, 5_000_000)?
+            service.turn(mut links, events, Moment.now())?
+            line = talk.line()?
+            if line is .Some(_) { break }
+        }
+        assert (line ?? "nothing") == "ok"
+    }
+}
+
+// ---- the same database ----
+
+/// A control plane over the database at `path`, by the clock: the oracle's sessions end by it.
+priv fn toy_realm(path: str) -> Realm needs { LiveInterop } fails { OpenError } {
+    let now = Moment.now()
+    Realm { control: Control.open(toy_config(.Some(path.clone())), toy(), now)?, now }
+}
+
+/// What the oracle's `write` writes, which its `read` finds there.
+priv fn write_ours(mut r: Realm, path: str)
+    needs { LiveInterop } fails { OpenError, std.sys.IoError, std.os.Errno, ig.protocol.NotAllowed } {
+    r.control.seed_admin("boss", PASSWORD, r.now)?
+    std.sys.write_text("$path.token", r.enter("rowan")?.token)?
+    for name in ["Rowan", "Kaede"] {
+        let made = r.ask(.None, .CreateCharacter {
+            account: "rowan", name: name.clone(), profile: colour(3), record: ig.kernel.Record {},
+        })?
+        assert made is .Character(_)
+    }
+    assert r.ask(.None, .DeleteCharacter { account: "rowan", character: 2 })? == .Ok
+    let node = r.join(toy_node("us", 1))?
+    let chartered = r.ask(.Some(node), .Found {
+        request: "Leaf", founder: founder("rowan", 1, "Rowan"), origin: from_region(US),
+    })?
+    let .Chartered { spec, .. } = chartered else { assert false; return }
+    r.host(node, "Leaf", spec.epoch)?
+    let claimed = r.claim(node, "rowan", 1, US)?
+    let nine = ig.kernel.Record { bytes: [9, 0, 0, 0, 0, 0, 0, 0] }
+    let write = ig.cluster.RecordWrite {
+        identity: 1, claim: claimed.claim, seq: 4, record: nine, profile: .Some(colour(5)),
+    }
+    r.tell(node, .Records { writes: [write] })?
+}
+
+/// Finds in the database at `path` what the oracle's `write` wrote.
+priv fn read_theirs(mut r: Realm, path: str)
+    needs { LiveInterop } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    assert r.control.count() == 2 && r.control.admins() == ["boss"]
+    let nine = ig.kernel.Record { bytes: [9, 0, 0, 0, 0, 0, 0, 0] }
+    let ways: [ig.protocol.Auth; 2] = [
+        .Token(std.sys.Fs.read_text("$path.token")?), .SignIn { name: "ROWAN", password: PASSWORD },
+    ]
+    for auth in ways {
+        let rowan = signed(r.sign(auth)?)
+        assert rowan.id == 2 && rowan.characters.len() == 1
+        let kept = rowan.characters[0]
+        assert kept.id == 1 && kept.name == "Rowan" && kept.played > 0
+        assert kept.record == nine && kept.profile == colour(5)
+    }
+    // Ids are never given again, nor is a record older than what is kept.
+    let made = r.ask(.None, .CreateCharacter {
+        account: "rowan", name: "Kaede", profile: colour(3), record: ig.kernel.Record {},
+    })?
+    assert made is .Character(kaede) && kaede.id == 3
+    let one = ig.kernel.Record { bytes: [1, 0, 0, 0, 0, 0, 0, 0] }
+    let late = ig.cluster.RecordWrite { identity: 1, claim: no_epoch(3), seq: 3, record: one, profile: .None }
+    assert r.control.answer(.None, .Records { writes: [late] }, r.now)? is .None
+    assert [c.record.clone() for c in r.characters("rowan")? if c.id == 1] == [nine]
+    let node = r.join(toy_node("us", 1))?
+    let given = r.given(node)
+    assert given.len() == 2 && given[0].0 == "Leaf" && given[1].0 == SQUARE
+    for one in given { assert one.1 > no_epoch(3) && r.lease(one.0)? == (node, one.1) }
+    let again = r.ask(.Some(node), .Found {
+        request: "Leaf", founder: founder("boss", 9, "Boss"), origin: from_region(US),
+    })?
+    assert again is .Chartered { spec, .. } && spec.name == "Leaf-2"
+}
+
+test "a database either wrote is the other's" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let folder = std.r#test.TempDir.with_prefix("control")?
+        defer folder.close_quiet()
+        let theirs = folder.join("theirs.db")?
+        assert said(oracle, "write $theirs")? == "ok"
+        {
+            let r = toy_realm(theirs)?
+            defer r.close()
+            read_theirs(mut r, theirs)?
+        }
+        // And theirs again, after ours has written in it.
+        let shared = folder.join("shared.db")?
+        {
+            let r = toy_realm(shared)?
+            defer r.close()
+            write_ours(mut r, shared)?
+        }
+        assert said(oracle, "read $shared")? == "ok"
+    }
+}
+
+test "a password we keep is theirs too" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let phc = hash_password(PASSWORD, std.bytes.of_str("0123456789abcdef"))
+        assert said(oracle, "verify $phc a_good_password")? == "ok"
+        assert said(oracle, "verify $phc a_good_passwore")? != "ok"
+    }
+}

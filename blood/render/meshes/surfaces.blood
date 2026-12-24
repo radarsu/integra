@@ -1,0 +1,116 @@
+/// Surface maps on their way to the GPU: a model's or a scan's colour, normals, and occlusion with roughness and
+/// metalness. Block-compressed ones come with their mip chains and go up as they are where the adapter decodes
+/// them; plain ones have theirs made on the GPU (`mipmaps.blood`). Either way without the levels over
+/// `Settings.texture_size`, so a weaker preset holds smaller maps.
+///
+/// Decoding is the caller's (on a worker, in a browser): nothing is copied here but to the GPU.
+namespace ig.render
+
+/// What putting a baked model on the GPU takes besides the model itself, made apart from it so it can be made
+/// elsewhere.
+@derive(Eq, Show)
+pub struct Prepared {
+    surface: Option<ig.model.Textures> = .None
+    /// The same maps block-compressed, taken instead where the adapter decodes them.
+    compressed: Option<ig.model.Blocks> = .None
+    /// The groom's strands (none: no strand hair).
+    strands: Option<ig.model.Strands> = .None
+}
+
+/// What `baked` needs.
+pub fn Prepared.of(baked: ig.model.Baked) -> Prepared {
+    let p = Prepared {}
+    if baked.textures is .Some(t) { if are_whole_maps(t) { p.surface = .Some(t.clone()) } }
+    if baked.groom is .Some(groom) { p.strands = .Some(groom.strands()) }
+    p
+}
+
+/// Whether the maps have a size, and each its bytes.
+pub fn are_whole_maps(t: ig.model.Textures) -> bool {
+    let size = t.width.to_u64() * t.height.to_u64() * 4
+    size > 0 && t.base_color.len() == size && t.normal.len() == size && t.orm.len() == size
+}
+
+/// Whether every map has the same levels, each with the bytes its size takes, and no more than there can be.
+pub fn are_whole_blocks(b: ig.model.Blocks) -> bool {
+    let count = b.base_color.len()
+    if b.width == 0 || b.height == 0 || b.width % ig.model.BLOCK != 0 || b.height % ig.model.BLOCK != 0 { return false }
+    if count == 0 || count > ig.model.levels(b.width, b.height) { return false }
+    if b.normal.len() != count || b.orm.len() != count { return false }
+    for i in 0..count {
+        let size = ig.model.Blocks.level_bytes(b.width, b.height, i)
+        if b.base_color[i].len() != size || b.normal[i].len() != size || b.orm[i].len() != size { return false }
+    }
+    true
+}
+
+/// The block formats the adapter decodes, best first.
+pub fn Core.compressed_formats(core: Core) -> Vec<ig.model.BlockFormat> {
+    let list: Vec<ig.model.BlockFormat> = []
+    for format in [ig.model.BlockFormat.Bc7, ig.model.BlockFormat.Astc4x4] {
+        if core.decodes(format) { list.push(format) }
+    }
+    list
+}
+
+pub fn Core.decodes(core: Core, format: ig.model.BlockFormat) -> bool {
+    core.gpu.has(match format {
+        .Bc7 => .TextureCompressionBc
+        .Astc4x4 => .TextureCompressionAstc
+    })
+}
+
+/// `prepared`'s maps on the GPU in the form the adapter takes them; none where it has none that are whole.
+pub fn Core.upload_maps(mut core: Core, prepared: Prepared) -> Option<[ig.gpu.Texture; 3]> {
+    let most = core.settings.texture_size
+    if prepared.compressed is .Some(blocks) {
+        if core.decodes(blocks.format) && are_whole_blocks(blocks) {
+            return .Some(upload_blocks(mut core, blocks, most))
+        }
+    }
+    let .Some(t) = prepared.surface else { return .None }
+    if !are_whole_maps(t) { return .None }
+    let size = Size { width: t.width, height: t.height }
+    .Some(upload_surface_maps(mut core, size, [t.base_color.view_of(), t.normal.view_of(), t.orm.view_of()], most))
+}
+
+/// Block-compressed maps, their levels over `most` texels left out.
+pub fn upload_blocks(mut core: Core, blocks: ig.model.Blocks, most: u32) -> [ig.gpu.Texture; 3] {
+    let size = Size { width: blocks.width, height: blocks.height }
+    let levels = blocks.base_color.len().to_u32()
+    let formats: [ig.gpu.TextureFormat; 3] = match blocks.format {
+        .Bc7 => [.Bc7RgbaUnormSrgb, .Bc7RgbaUnorm, .Bc7RgbaUnorm]
+        .Astc4x4 => [.Astc4x4UnormSrgb, .Astc4x4Unorm, .Astc4x4Unorm]
+    }
+    // A compressed texture's size is whole blocks at its top level.
+    let dropped: u32 = 0
+    while dropped + 1 < levels && std.num.max(size.width, size.height) >> dropped > most {
+        let next = level_extent(size, dropped + 1)
+        if next.width % ig.model.BLOCK != 0 || next.height % ig.model.BLOCK != 0 { break }
+        dropped += 1
+    }
+    let top = level_extent(size, dropped)
+    let made: Vec<ig.gpu.Texture> = []
+    for i in 0..3 {
+        let texture = core.gpu.create_texture(.{
+            label: "compressed surface", width: top.width, height: top.height, mips: levels - dropped
+            format: formats[i], usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+        })
+        for level: u32 in dropped..levels {
+            let bytes = match i {
+                0 => blocks.base_color[level.to_u64()]
+                1 => blocks.normal[level.to_u64()]
+                _ => blocks.orm[level.to_u64()]
+            }
+            // (A level is copied as whole blocks.)
+            let e = level_extent(size, level)
+            let extent = ig.gpu.Extent {
+                width: (e.width + 3) / ig.model.BLOCK * ig.model.BLOCK
+                height: (e.height + 3) / ig.model.BLOCK * ig.model.BLOCK
+            }
+            core.write_texture(.{ texture, mip: level - dropped }, bytes, .{}, extent)
+        }
+        made.push(texture)
+    }
+    [made[0], made[1], made[2]]
+}

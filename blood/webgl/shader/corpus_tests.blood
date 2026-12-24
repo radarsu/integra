@@ -1,0 +1,270 @@
+/// Every shader the renderer makes, assembled from the engine's WGSL as `integra-render`'s `tier.rs`
+/// assembles it: each reads without a fault and reflects what naga says, and each stage of those WebGL2
+/// draws with becomes GLSL.
+///
+/// `golden/modules.txt` lists the modules: a label, the tiers it is for, its files in order, and the entry
+/// points kept if not all. `@name` is another line's files; `name:high` is a file of only that tier, and
+/// `name?flag` or `name?!flag` of only the variants with or without the flag. `golden/reflection.txt` has
+/// the hash of each module's WGSL and of naga's reflection of it (`oracle/webgl`); a module whose WGSL has
+/// changed since is only read and written.
+namespace ig.webgl.shader
+
+priv const SHADERS: str = "../crates/render/src/shaders"
+priv const GOLDEN: str = "webgl/shader/golden"
+
+/// What renderers are built with: everything, each feature off by itself, the Flat path, and nothing.
+priv const VARIANTS: [str; 10] = [
+    "cloudy marched shadows ao shelter lens full_effects skin packed"
+    "cloudy marched ao shelter lens full_effects skin packed"
+    "cloudy marched shadows shelter lens full_effects skin packed"
+    "cloudy marched shadows ao lens full_effects skin packed"
+    "cloudy marched shadows ao shelter full_effects skin packed"
+    "cloudy flat_clouds shadows ao shelter lens full_effects skin packed"
+    "cloudy marched shadows ao shelter lens skin packed"
+    "flat cloudy flat_clouds shadows shelter full_effects skin packed"
+    ""
+    "flat"
+]
+
+/// A declaration of a file, without comments and blank lines, and the identifiers in it.
+priv struct Item { text: str, words: Vec<str>, name: str, entry: bool, asserts: bool }
+
+/// A line of `modules.txt`.
+priv struct Listing { label: str, tiers: Vec<str>, files: Vec<str>, kept: Vec<str> }
+
+/// The files read so far, by name, as their directives and declarations.
+priv struct Library { listings: Vec<Listing>, files: Map<str, (Vec<str>, Vec<Item>)> = Map.new() }
+
+priv fn words_of(text: str) -> Vec<str> { text.split(" ").filter { w => w.len() > 0 } }
+
+priv fn library(text: str) -> Library {
+    let listings: Vec<Listing> = []
+    for line in text.lines() {
+        let parts = line.split("|")
+        let kept: Vec<str> = if parts.len() > 3 { words_of(parts[3]) } else { [] }
+        listings.push(Listing { label: parts[0].trim(), tiers: words_of(parts[1]), files: words_of(parts[2]), kept })
+    }
+    Library { listings }
+}
+
+priv fn code_of(line: str) -> str {
+    let end = line.find("//") ?? line.len()
+    let code: view str = line[..end]
+    code.trim_end()
+}
+
+/// The identifiers and keywords in some code.
+priv fn identifiers(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let from = i
+        while i < code.len() && CLASSES[code.byte(i)] & (LETTER | DIGIT) != 0 { i += 1 }
+        if i > from && CLASSES[code.byte(from)] == LETTER { out.push(code[from..i].clone()) }
+        if i == from { i += 1 }
+    }
+    out
+}
+
+/// A file's declarations, each from its first line of code to the one it ends on.
+priv fn items_of(text: str) -> (Vec<str>, Vec<Item>) {
+    let directives: Vec<str> = []
+    let items: Vec<Item> = []
+    let open = ""
+    let depth: i64 = 0
+    for line in text.lines() {
+        let line = code_of(line)
+        if line.trim().is_empty() { continue }
+        if line.starts_with("enable ") || line.starts_with("requires ") || line.starts_with("diagnostic(") {
+            directives.push(line.trim())
+            continue
+        }
+        for i in 0..line.len() {
+            if line.byte(i) == '{' { depth += 1 }
+            if line.byte(i) == '}' { depth -= 1 }
+        }
+        open = "$open$line\n"
+        if depth == 0 && (line.ends_with(";") || line.ends_with("}")) {
+            let words = identifiers(open)
+            let at = words.find_index { w => w is "fn" | "struct" | "const" | "var" | "alias" | "override" }
+            let name = match at {
+                .None => "",
+                .Some(at) => {
+                    let skip = if words[at] == "var" && open.contains("var<") {
+                        let inside = open[(open.find("var<") ?? 0)..]
+                        identifiers(inside[..(inside.find(">") ?? 0)]).len() - 1
+                    } else {
+                        0
+                    }
+                    words[at + 1 + skip].clone()
+                }
+            }
+            let entry = open.contains("@vertex") || open.contains("@fragment") || open.contains("@compute")
+            let asserts = words[0] == "const_assert"
+            items.push(Item { text: std.mem.replace(mut open, ""), words, name, entry, asserts })
+        }
+    }
+    assert depth == 0 && open.is_empty()
+    (directives, items)
+}
+
+/// The files of `names`, those of other listings in their place.
+priv fn spread(l: Library, names: Vec<str>, mut out: Vec<str>) {
+    for name in names {
+        if name.starts_with("@") {
+            for listing in l.listings { if listing.label == name { spread(l, listing.files, mut out) } }
+        } else {
+            out.push(name.clone())
+        }
+    }
+}
+
+/// A module's WGSL: its directives, the tier's constants, and what its entry points reach.
+priv fn assemble(mut l: Library, number: u64, tier: str, variant: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let flags = words_of(variant)
+    if tier == "fallback" { flags.retain { f => f != "lens" && f != "skin" } }
+    let names: Vec<str> = []
+    spread(l, l.listings[number].files, mut names)
+    let files: Vec<str> = []
+    for name in names {
+        let parts = name.split("?")
+        let of = parts[0].split(":")
+        if of.len() > 1 && of[1] != tier { continue }
+        if parts.len() > 1 {
+            let flag = parts[1]
+            let held = if flag.starts_with("!") { !flags.contains(flag[1..]) } else { flags.contains(flag) }
+            if !held { continue }
+        }
+        if !l.files.contains(of[0]) {
+            let text = std.sys.Fs.read_text("$SHADERS/${of[0]}.wgsl")?
+            l.files.insert(of[0].clone(), items_of(text))
+        }
+        files.push(of[0].clone())
+    }
+    let kept = l.listings[number].kept.clone()
+    let out = ""
+    // What each name is declared by: a file and a declaration in it. A later one hides an earlier.
+    let by_name: Map<str, (u64, u64)> = Map.new()
+    let reached: Set<(u64, u64)> = Set.new()
+    let waiting: Vec<(u64, u64)> = []
+    for f in 0..files.len() {
+        let .Some(file) = l.files.get_view(files[f]) else { continue }
+        for d in file.0 { if !out.contains(d) { out.push("$d\n") } }
+        for i in 0..file.1.len() {
+            let item = file.1[i]
+            if !item.name.is_empty() { by_name.insert(item.name.clone(), (f, i)) }
+            if item.asserts || (item.entry && (kept.is_empty() || kept.contains(item.name))) { waiting.push((f, i)) }
+        }
+    }
+    let level = if tier == "high" { 1u32 } else { 0u32 }
+    out.push("const TIER_FALLBACK: u32 = 0u;\nconst TIER_HIGH: u32 = 1u;\nconst TIER: u32 = ${level}u;\n")
+    out.push("const FLAT: bool = ${flags.contains("flat")};\n")
+    while waiting.try_pop() is .Some(at) {
+        if !reached.insert(at) { continue }
+        let .Some(file) = l.files.get_view(files[at.0]) else { continue }
+        for word in file.1[at.1].words {
+            if by_name.get_view(word) is .Some(to) { if !reached.contains(to) { waiting.push(to.to_owned()) } }
+        }
+    }
+    for f in 0..files.len() {
+        let .Some(file) = l.files.get_view(files[f]) else { continue }
+        for i in 0..file.1.len() { if reached.contains((f, i)) { out.push(file.1[i].text) } }
+    }
+    out
+}
+
+/// What a module declares, one item a line, as `oracle/webgl` writes it of naga's.
+priv fn reflection_text(m: Module) -> str {
+    let out = ""
+    let overrides = m.overrides()
+    overrides.sort_by { a, b => a.name.cmp(b.name) }
+    for o in overrides { out.push("override ${o.name} ${o.ty}\n") }
+    for b in m.bindings() {
+        let space = match b.resource {
+            .Uniform => "uniform ",
+            .Storage(access) => if access == .Read { "storage read " } else { "storage read_write " },
+            _ => "",
+        }
+        out.push("${b.group} ${b.binding} ${b.name} $space${b.layout}\n")
+    }
+    let entries = m.entry_points()
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let stage = match e.stage {
+            .Vertex => "vertex",
+            .Fragment => "fragment",
+            .Compute => "compute",
+        }
+        let size = if e.stage == .Compute { " [${e.workgroup[0]}, ${e.workgroup[1]}, ${e.workgroup[2]}]" } else { "" }
+        out.push("$stage ${e.name}$size\n")
+        for p in e.inputs { out.push(port_text("in", p)) }
+        for p in e.outputs { out.push(port_text("out", p)) }
+        for (group, binding) in e.uses { out.push(" uses $group $binding\n") }
+    }
+    out
+}
+
+priv fn port_text(way: str, p: Port) -> str {
+    let flat = if p.flat && p.ty.contains("f32") { " flat" } else { "" }
+    match p.location {
+        .Some(location) => " $way $location ${p.ty}$flat\n",
+        .None => " $way builtin ${p.ty}\n",
+    }
+}
+
+priv fn hexadecimal(x: u64) -> str {
+    let out = ""
+    out.push_hex_u64(x, 16)
+    out
+}
+
+test "every module of the renderer reads, reflects as naga does, and becomes GLSL" {
+    provide { std.sys.Host } {
+        let l = library(std.sys.Fs.read_text("$GOLDEN/modules.txt")?)
+        let golden: Map<str, str> = Map.new()
+        for line in std.sys.Fs.read_text("$GOLDEN/reflection.txt")?.lines() {
+            let parts = line.split(" ")
+            golden.insert(parts[1].clone(), parts[2].clone())
+        }
+        let seen: Set<u64> = Set.new()
+        let known: u64 = 0
+        let stages: u64 = 0
+        let solid: Vec<Setting> = [Setting { name: "SOLID", value: 1.0 }]
+        for variant in VARIANTS {
+            for i in 0..l.listings.len() {
+                for tier in l.listings[i].tiers.clone() {
+                    let label = "${l.listings[i].label} at $tier with $variant"
+                    let code = assemble(mut l, i, tier, variant)?
+                    if !seen.insert(ig.math.fnv64(code)) { continue }
+                    let naga = golden.get_view(hexadecimal(ig.math.fnv64(code)))
+                    if naga is .Some(said) && said == "refused" {
+                        known += 1
+                        assert (try parse(code)) is .Err(_)
+                        continue
+                    }
+                    let read = try parse(code)
+                    if read is .Err(e) { dbg("$label: ${e.text()}") }
+                    let m = read?
+                    if naga is .Some(said) {
+                        known += 1
+                        if hexadecimal(ig.math.fnv64(reflection_text(m))) != said {
+                            dbg("$label\n${reflection_text(m)}")
+                            assert false
+                        }
+                    }
+                    if tier == "high" { continue }
+                    for e in m.entry_points() {
+                        m.translate(e.stage, e.name, [])?
+                        stages += 1
+                        if (m.overrides().any { o => o.name == "SOLID" }) { m.translate(e.stage, e.name, solid)? }
+                    }
+                }
+            }
+        }
+        // Not one of them known: the golden file is of other shaders.
+        assert known > 0
+        assert stages > 100
+    }
+}

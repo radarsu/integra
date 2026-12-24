@@ -1,0 +1,334 @@
+/// What the town gathers where: sites for its resources as the land offers them, each joined to the roads; those
+/// planned with the town before its streets, and those planned after it.
+namespace ig.settlement
+
+/// How many of the highest candidates for something that should be seen (or see) are judged by it.
+priv const SALIENT: u64 = 160
+
+/// A sample of the land as it was before a yard was levelled over it.
+@derive(Copy)
+priv struct Was { at: u64, height: f32, graded: f32, graded_by: u32 }
+
+/// A yard's level, and the ground levelling it changed.
+priv struct Levelled { level: f32, before: Vec<Was> }
+
+/// Sites for every resource where the land offers it, nearest the core first, each joined to the roads; all but those
+/// planned after the town.
+priv fn site_resources(mut p: Planner) {
+    for r in 0..p.recipe.resources.len() {
+        if p.recipe.resources[r].after_town { continue }
+        let resource = p.recipe.resources[r].clone()
+        let band = resource.distance
+        let placed: Vec<u32> = []
+        let tried: Vec<bool> = Vec.filled(p.nodes.len(), false)
+        if resource.overlook > 0.0 {
+            // Ranked by the land as it is before any of them is levelled into it.
+            let found = overlooks(p, resource, candidates(p, resource, band, true))
+            if resource.grade {
+                let far = ig.terrain.Range { low: band.low, high: std.f32.MAX }
+                for is_sided in [true, false] {
+                    for n in overlooks(p, resource, candidates(p, resource, far, is_sided)) {
+                        if !found.contains(n) { found.push(n) }
+                    }
+                }
+            }
+            site_among(mut p, r, resource, found, mut tried, mut placed)
+            continue
+        }
+        site_among(mut p, r, resource, candidates(p, resource, band, true), mut tried, mut placed)
+        // A plot kept for a building to come is never left out: where its band (and its side of the edge) has no room,
+        // it is sought out to the map's edge, then on either side.
+        if resource.grade {
+            let far = ig.terrain.Range { low: band.low, high: std.f32.MAX }
+            for is_sided in [true, false] {
+                if placed.len() >= resource.count.to_u64() { break }
+                site_among(mut p, r, resource, candidates(p, resource, far, is_sided), mut tried, mut placed)
+            }
+        }
+    }
+}
+
+/// Site resource `r` at the first of `found` it may stand at and be reached, until there are as many as it asks,
+/// passing over those `tried` before.
+priv fn site_among(
+    mut p: Planner, r: u64, resource: Resource, found: Vec<u32>, mut tried: Vec<bool>, mut placed: Vec<u32>,
+) {
+    let kind_index = must(p.recipe.road(resource.road))
+    let whole = resource.radius + resource.open
+    for n in found {
+        if placed.len() >= resource.count.to_u64() { return }
+        if tried[n.to_u64()] { continue }
+        tried[n.to_u64()] = true
+        let at = p.pos(n)
+        if !is_site_apart(p, resource, placed, n) || !(p.claim_of(n) is .Free) { continue }
+        if resource.grade && !is_open_yard(p, at, resource.radius) { continue }
+        if resource.open > 0.0 && !is_open_disc(p, at, whole) { continue }
+        // A yard to level is levelled before its road is laid to it, so the road comes in on its level; undone if no
+        // road reaches it.
+        let graded: Option<Levelled> = if resource.grade {
+            .Some(level_yard(mut p, at, resource.radius))
+        } else {
+            .None
+        }
+        // A yard kept open all round is held before its road is sought, which comes to its rim (the side towards what
+        // it is sought nearest to) rather than across it.
+        let held: Vec<u64> = if resource.open > 0.0 { hold_disc(mut p, at, whole) } else { [] }
+        let from: Option<u32> = if resource.open > 0.0 { rim_node(p, resource, at, whole) } else { .Some(n) }
+        let is_reached = false
+        if from is .Some(node) { is_reached = join_to_network(mut p, kind_index, node) }
+        if !is_reached {
+            if graded is .Some(l) { unlevel(mut p, l) }
+            for k in held { p.claim.data[k] = .Free }
+            continue
+        }
+        let y = match graded { .Some(l) => l.level, .None => p.land.surface_at(at.x, at.y).height }
+        p.claim_disc(at, resource.radius, .Yard)
+        p.sites.push(Site { resource: r.to_u16(), at: ig.math.vec3(at.x, y, at.y), radius: resource.radius })
+        placed.push(n)
+    }
+}
+
+/// Sites for the resources planned after the town, once everything else stands: each a yard on ground the finished
+/// town left untouched (no claim of any kind, no lot, no piece of a building, wall or furnishing anywhere its
+/// levelling reaches), joined to the nearest road by a lane of its own kind laid only over such ground (bridging water
+/// where its kind may) and ending where it meets that road, with the bridges, stairs and paving of any road of its
+/// kind; nearest the core first within its `distance`, and, where none is, out to the map's edge from the band's near
+/// end. Nothing placed before moves: the stage draws on no random stream, and levels, claims and paints only ground
+/// nothing stands on, its pieces added after every other.
+priv fn site_after_town(mut p: Planner) {
+    if (p.recipe.resources.all({ r => !r.after_town })) { return }
+    // The samples under a lot or a piece's box: what the town built, its small things included.
+    let stood: ig.terrain.Grid<bool> = p.land.ground.frame.grid(false)
+    for l in p.lots { p.samples_in(l.footprint).each({ i, j => stood.set(i, j, true) }) }
+    for q in p.pieces { p.samples_in(rect_under(q.hull.bounds)).each({ i, j => stood.set(i, j, true) }) }
+    for r in 0..p.recipe.resources.len() {
+        if !p.recipe.resources[r].after_town { continue }
+        let resource = p.recipe.resources[r].clone()
+        let near = resource.distance.low
+        let placed: u64 = 0
+        let sites: Vec<u32> = []
+        for band in [resource.distance, ig.terrain.Range { low: near, high: std.f32.MAX }] {
+            if placed >= resource.count.to_u64() { break }
+            for n in candidates(p, resource, band, true) {
+                if placed >= resource.count.to_u64() { break }
+                if !is_site_apart(p, resource, sites, n) || !site_late(mut p, r, resource, n, stood) { continue }
+                sites.push(n)
+                placed += 1
+            }
+        }
+    }
+}
+
+/// Site resource `r` at node `n` once the town stands, if its yard is untouched ground a lane may be laid to.
+priv fn site_late(mut p: Planner, r: u64, resource: Resource, n: u32, stood: ig.terrain.Grid<bool>) -> bool {
+    let at = p.pos(n)
+    let blend = p.recipe.grading.blend
+    if !is_untouched(p, stood, at, resource.radius + blend * 2.0, [], false) { return false }
+    let kind_index = must(p.recipe.road(resource.road))
+    let levelled = level_yard(mut p, at, resource.radius)
+    // The lane: from the yard over untouched ground (beside a road's way, across a protected view, or bridging water,
+    // as any road of its kind may) to the first road it meets.
+    let kind = p.recipe.roads[kind_index]
+    let reach = kind.width * 0.5 + blend
+    let search = p.search(kind, [n], { m => p.on_road[m.to_u64()] != 0 }, p.recipe.extent * 6.0, { m =>
+        p.on_road[m.to_u64()] != 0 || is_untouched(p, stood, p.pos(m), reach, [Claim.Road, Claim.View], true)
+    })
+    let laid: Option<u32> = .None
+    if search.found is .Some(end) {
+        let path = search.path(end)
+        path.reverse()
+        let line = ig.math.simplify(positions(p, path), p.nodes.cell * 0.45)
+        laid = lay(mut p, kind_index, line, path)
+        // Its bridges, stairs and paving, as every road of its kind has them.
+        if laid is .Some(road) { build_road(mut p, road) }
+    }
+    if laid is .None {
+        unlevel(mut p, levelled)
+        return false
+    }
+    p.claim_disc(at, resource.radius, .Yard)
+    p.sites.push(Site { resource: r.to_u16(), at: ig.math.vec3(at.x, levelled.level, at.y), radius: resource.radius })
+    true
+}
+
+/// Whether nothing stands on the ground within `reach` of a point and nothing but `also` claims it, and it is dry
+/// unless `wet_ok`.
+priv fn is_untouched(
+    p: Planner, stood: ig.terrain.Grid<bool>, at: ig.math.Vec2, reach: f32, also: [Claim], wet_ok: bool,
+) -> bool {
+    let around = Rect.round(at, ig.math.vec2(reach, reach))
+    p.rect_free(around, also, wet_ok) && p.samples_in(around).all({ i, j => !stood.get(i, j) })
+}
+
+/// The free nodes the land offers `resource` on within `band` metres of the core (straight), on its side of the town's
+/// edge (if `is_sided`), nearest what it is sought nearest to first.
+priv fn candidates(p: Planner, resource: Resource, band: ig.terrain.Range, is_sided: bool) -> Vec<u32> {
+    let is_zoned: [bool; 256] = [resource.zones.len() == 0; 256]
+    for z in resource.zones { if p.land.recipe.zone(z) is .Some(i) { is_zoned[i & 255] = true } }
+    let gates = p.gate_points()
+    let wet_ok = resource.shore is .Some(s) && s.low < 0.0
+    let found: Vec<(u32, u32)> = []
+    for n in 0..p.nodes.len().to_u32() {
+        if !(p.claim_of(n) is .Free) || !is_within_map(p, n, resource.radius + 4.0) { continue }
+        let d = p.from_core(n)
+        if !band.holds(d) || (!wet_ok && p.wet(n)) || (is_sided && !is_on_side(p, resource.side, n)) { continue }
+        let (i, j) = p.nodes.sample(n)
+        if !is_zoned[p.land.zones.get(i, j).to_u64()] { continue }
+        if resource.shore is .Some(r) && !r.holds(p.land.hydrology.shore.get(i, j)) { continue }
+        if resource.slope is .Some(r) && !r.holds(p.land.slope.get(i, j)) { continue }
+        if resource.flow is .Some(r) && !r.holds(p.land.hydrology.flow.get(i, j)) { continue }
+        let at = p.pos(n)
+        if resource.edge is .Some(edge) {
+            let frame = p.land.ground.frame
+            let is_inland = p.samples_in(Rect.round(at, ig.math.vec2(edge, edge))).all({ a, b =>
+                is_zoned[p.land.zones.get(a, b).to_u64()] || frame.position(a, b).sub(at).length_squared() > edge * edge
+            })
+            if is_inland { continue }
+        }
+        let near = d
+        if resource.anchor is .Gate { for g in gates { near = ig.terrain.min(near, at.distance(g)) } }
+        found.push((ig.terrain.order_key(near), n))
+    }
+    found.sort_unstable()
+    found.map({ f => f.1 })
+}
+
+/// `found` (a resource's candidates, nearest first) ranked again for a lookout over the town ([[Resource]] `overlook`):
+/// the highest of them first, then by height over the core and how much of the town's viewpoints see an eye at their
+/// middle.
+priv fn overlooks(p: Planner, resource: Resource, found: Vec<u32>) -> Vec<u32> {
+    let highest = found.map({ n => (ig.terrain.order_key(-p.height(n)), n) })
+    highest.sort_unstable()
+    highest.truncate(SALIENT)
+    let views = salience_points(p)
+    let ranked = highest.map({ f =>
+        let at = p.pos(f.1)
+        let h = p.height(f.1)
+        let seen = seen_from(p, views, ig.math.vec3(at.x, h + 1.7, at.y))
+        (ig.terrain.order_key(-(h - p.core.y + resource.overlook * seen)), f.1)
+    })
+    ranked.sort_unstable()
+    ranked.map({ f => f.1 })
+}
+
+/// Whether every sample within `radius` of `centre` is free, dry ground inside the map.
+priv fn is_open_disc(p: Planner, centre: ig.math.Vec2, radius: f32) -> bool {
+    let frame = p.land.ground.frame
+    let around = Rect.round(centre, ig.math.vec2(radius, radius))
+    p.rect_free(around, [], true) && p.samples_in(around).all({ i, j =>
+        p.land.hydrology.lake.get(i, j) == 0 || frame.position(i, j).sub(centre).length_squared() > radius * radius
+    })
+}
+
+/// Claim the free samples within `radius` of `centre` as a yard: which it claimed.
+priv fn hold_disc(mut p: Planner, centre: ig.math.Vec2, radius: f32) -> Vec<u64> {
+    let frame = p.land.ground.frame
+    let held: Vec<u64> = []
+    p.samples_in(Rect.round(centre, ig.math.vec2(radius, radius))).each({ i, j =>
+        if frame.position(i, j).sub(centre).length_squared() <= radius * radius && p.claim.get(i, j) is .Free {
+            p.claim.set(i, j, .Yard)
+            held.push(p.claim.index(i, j))
+        }
+    })
+    held
+}
+
+/// The node just past the rim of an open yard of `radius` round `centre` its road starts from: on the side facing what
+/// the resource is sought nearest to (the core, or the nearest gate), else the nearest way round to it that is open,
+/// dry ground.
+priv fn rim_node(p: Planner, resource: Resource, centre: ig.math.Vec2, radius: f32) -> Option<u32> {
+    let toward = on_ground(p.core)
+    if resource.anchor is .Gate {
+        let least = std.f32.INFINITY
+        for g in p.gate_points() {
+            let d = g.distance(centre)
+            if d < least {
+                least = d
+                toward = g
+            }
+        }
+    }
+    let d = toward.sub(centre)
+    let len = ig.terrain.max(d.length(), 1e-6)
+    let want = ig.math.vec2(d.x / len, d.y / len)
+    let ways = Vec.from_fn(16, { k => (ig.terrain.order_key(-(ROUND[k].x * want.x + ROUND[k].y * want.y)), k) })
+    ways.sort_unstable()
+    let out = radius + p.nodes.cell * 1.5
+    for way in ways {
+        let n = p.node_at(centre.x + ROUND[way.1].x * out, centre.y + ROUND[way.1].y * out)
+        if is_within_map(p, n, 4.0) && !p.wet(n) && p.open_for_roads(n) { return .Some(n) }
+    }
+    .None
+}
+
+/// Whether a site of `resource` at node `n` keeps its distance from the resource's sites `placed` so far, from every
+/// other site, and from the landmarks.
+priv fn is_site_apart(p: Planner, resource: Resource, placed: Vec<u32>, n: u32) -> bool {
+    let at = p.pos(n)
+    let whole = resource.radius + resource.open
+    for q in placed { if node_distance(p, q, n) < resource.separation { return false } }
+    for s in p.sites {
+        let open = p.recipe.resources[s.resource.to_u64()].open
+        if on_ground(s.at).distance(at) < s.radius + open + whole + 4.0 { return false }
+    }
+    is_clear_of_sites(p, at, whole, resource.clear)
+}
+
+/// Whether the ground a levelled yard of `radius` round `centre` is built on (the square within three quarters of its
+/// radius) is free and dry: no road, building or other yard crosses it.
+priv fn is_open_yard(p: Planner, centre: ig.math.Vec2, radius: f32) -> bool {
+    let r = radius * 0.75
+    // Its levelling blends into the land round it: never into ground claimed for a building (a core landmark's, a
+    // hilltop's), whose own ground it would move.
+    let reach = radius + p.recipe.grading.blend * 2.0
+    p.rect_free(Rect.round(centre, ig.math.vec2(r, r)), [], false)
+        && p.rect_clear_of(Rect.round(centre, ig.math.vec2(reach, reach)), .Building)
+}
+
+/// Level a yard of `radius` round `centre` to the mean ground under it, blending into the land round it.
+priv fn level_yard(mut p: Planner, centre: ig.math.Vec2, radius: f32) -> Levelled {
+    let blend = p.recipe.grading.blend * 2.0
+    let reach = radius + blend
+    let before: Vec<Was> = []
+    p.samples_in(Rect.round(centre, ig.math.vec2(reach, reach))).each({ i, j =>
+        let at = p.graded.index(i, j)
+        before.push(Was {
+            at, height: p.land.ground.heights.data[at], graded: p.graded.data[at], graded_by: p.graded_by.data[at],
+        })
+    })
+    let level = p.ground_under(Rect.round(centre, ig.math.vec2(radius, radius))).mean
+    p.grade_disc(centre, radius, level, blend)
+    Levelled { level, before }
+}
+
+/// Give the ground under a yard back as it was, to the road that graded it if one did (which, taken up later, gives it
+/// back in turn).
+priv fn unlevel(mut p: Planner, l: Levelled) {
+    for was in l.before {
+        p.land.ground.heights.data[was.at] = was.height
+        p.graded.data[was.at] = was.graded
+        p.graded_by.data[was.at] = was.graded_by
+    }
+}
+
+/// Join node `n` to the network by a road of kind `kind_index` (searched from `n`, so only the ground round it is
+/// explored): whether it could be.
+priv fn join_to_network(mut p: Planner, kind_index: u64, n: u32) -> bool {
+    let kind = p.recipe.roads[kind_index]
+    let limit = p.recipe.extent * 6.0
+    let has_roads = p.roads.len() > 0
+    // Every node of the plaza's edge a road may come to, where there is no road to join yet.
+    let is_edge: Vec<bool> = []
+    if !has_roads {
+        is_edge = Vec.filled(p.nodes.len(), false)
+        for m in mouth_nodes(p, { _s => true }) { is_edge[m.to_u64()] = true }
+    }
+    let search = p.search(
+        kind, [n], { m => if has_roads { p.on_road[m.to_u64()] != 0 } else { is_edge[m.to_u64()] } }, limit,
+        { m => p.open_for_roads(m) },
+    )
+    let .Some(end) = search.found else { return false }
+    let path = search.path(end)
+    path.reverse()
+    add_road(mut p, kind_index, path) is .Some(_)
+}

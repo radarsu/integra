@@ -1,0 +1,288 @@
+/// Lots along both sides of every road, the most important roads first: the frontage walked, and where the district
+/// builds, an archetype facing the road with a foundation the ground allows.
+namespace ig.settlement
+
+/// Metres within which a building of the same archetype makes a lot draw its archetype again.
+priv const ALIKE: f32 = 18.0
+/// How many points (metres) either way a road's turn is judged over, and the cosine below which it is sharp.
+priv const CORNER_SPAN: u64 = 3
+priv const SHARP: f32 = 0.7
+/// How far a row's block of ground is looked over for what stands in it, metres up.
+priv const ROW_CLEAR: f32 = 60.0
+
+/// Which district a lot at a point fronting a road of kind `kind` is in, if any.
+priv fn district_at(p: Planner, at: ig.math.Vec2, kind: u16) -> Option<u64> {
+    let centrality = p.centrality_at(at)
+    if centrality > p.recipe.extent { return .None }
+    let (i, j) = p.land.ground.frame.nearest(at.x, at.y)
+    let slope = p.land.slope.get(i, j)
+    let shore = p.land.hydrology.shore.get(i, j)
+    let height = p.land.ground.heights.get(i, j) - p.core.y
+    let name = p.recipe.roads[kind.to_u64()].name
+    p.recipe.districts.find_index({ d =>
+        is_in(d.distance, centrality) && (d.roads.len() == 0 || d.roads.contains(name)) && is_in(d.slope, slope)
+            && is_in(d.shore, shore) && is_in(d.height, height) && is_on_side_at(p, d.side, at.x, at.y)
+            && is_near(p, d, at)
+    })
+}
+
+/// Whether a value lies in a range, where one is asked.
+@inline priv fn is_in(range: Option<ig.terrain.Range>, x: f32) -> bool {
+    match range { .Some(r) => r.holds(x), .None => true }
+}
+
+/// Whether a point is as near a site of the resource a district keeps to as it asks.
+priv fn is_near(p: Planner, d: District, at: ig.math.Vec2) -> bool {
+    let .Some(near) = d.near else { return true }
+    let resource = must(p.recipe.resource(near.resource))
+    for s in p.sites {
+        if s.resource.to_u64() == resource && on_ground(s.at).sub(at).length_squared() <= near.within * near.within {
+            return true
+        }
+    }
+    false
+}
+
+/// An archetype drawn from a district's weights.
+priv fn draw_from(p: Planner, district: u64, mut rng: ig.math.Rng) -> Option<u64> {
+    let weights = p.recipe.districts[district].archetypes
+    if total_weight(weights) <= 0.0 { return .None }
+    drawn_of(p, weights, rng.unit())
+}
+
+/// Whether a building of an archetype stands within [[ALIKE]] of a point.
+priv fn is_alike_near(p: Planner, archetype: u64, at: ig.math.Vec2) -> bool {
+    for lot in p.lots {
+        let b = p.buildings[lot.building.to_u64()]
+        if b.what is .Archetype(a) && a.to_u64() == archetype
+                && on_ground(b.origin).sub(at).length_squared() <= ALIKE * ALIKE {
+            return true
+        }
+    }
+    false
+}
+
+/// One side of a road, as its frontage is walked.
+@derive(Copy)
+priv struct RoadSide {
+    road: u32
+    kind: u16
+    /// 1 to its left, -1 to its right.
+    side: f32
+    /// Half its width, metres.
+    half: f32
+    /// Buildings may front its bridges too.
+    is_pier: bool
+    /// It runs square inside the town's edge: one setback for the whole side there, its fronts in one line, this far up
+    /// the district's range.
+    is_square: bool
+    setback: f32
+}
+
+/// A place on a road's frontage: on its centre line, the way along it and out from it on this side, and where the
+/// district is asked.
+@derive(Copy)
+priv struct FrontPlace { at: ig.math.Vec2, along: ig.math.Vec2, out: ig.math.Vec2, probe: ig.math.Vec2, district: u64 }
+
+/// What is to stand at a place on the frontage.
+@derive(Copy)
+priv struct FrontDraw {
+    archetype: u64
+    width: f32
+    depth: f32
+    facing: u8
+    /// It faces the sun, not its road.
+    is_to_sun: bool
+    /// Room to the next, metres.
+    gap: f32
+    /// How far off the road its plot stands, and itself (its front yard between).
+    plot_setback: f32
+    setback: f32
+    /// How far its front leans off the road: 1 across it.
+    lean: f32
+    /// 0..1: how high it builds.
+    height: f32
+}
+
+/// A lot placed on the frontage, and how much of the road a courtyard block takes, metres (its footprint's side, else).
+@derive(Copy)
+priv struct FrontLot { lot: u32, block: f32 }
+
+/// Lots along both sides of every road, then the resources' own buildings.
+priv fn build_frontage(mut p: Planner) {
+    for r in roads_by_kind(p) {
+        let road = p.roads[r].clone()
+        let arc = road.arc()
+        let turns = turns_of(road, arc)
+        let kind = p.recipe.roads[road.kind.to_u64()]
+        let is_pier = kind.pier
+        let is_square = squared(p, kind) is .Some(_)
+        for index in 0..2u64 {
+            let rng = ig.math.Rng.seeded(p.stream("frontage", (r << 1) | index))
+            let side = RoadSide {
+                road: r.to_u32(), kind: road.kind, side: if index == 0 { 1.0 } else { -1.0 }, half: road.width * 0.5,
+                is_pier,
+                is_square, setback: rng.unit(),
+            }
+            build_side(mut p, side, road, arc, turns, mut rng)
+        }
+    }
+    build_works(mut p)
+}
+
+/// Where a road turns sharply (a squared street's corner), metres along it: no group of frontage begins within a road's
+/// half width and a little past it, so what closes their plots to the street starts along it, not round the turn.
+priv fn turns_of(road: Road, arc: Vec<f32>) -> Vec<f32> {
+    let turns: Vec<f32> = []
+    let last = road.points.len() - 1
+    for k in 1..last {
+        let b = on_ground(road.points[k])
+        let u = b.sub(on_ground(road.points[if k > CORNER_SPAN { k - CORNER_SPAN } else { 0 }]))
+        let v = on_ground(road.points[std.num.min(k + CORNER_SPAN, last)]).sub(b)
+        let lu = u.length()
+        let lv = v.length()
+        if lu > 1e-3 && lv > 1e-3 && u.dot(v) / (lu * lv) < SHARP { turns.push(arc[k]) }
+    }
+    turns
+}
+
+/// Walk one side of a road, a lot at a time.
+priv fn build_side(mut p: Planner, side: RoadSide, road: Road, arc: Vec<f32>, turns: Vec<f32>, mut rng: ig.math.Rng) {
+    let total = arc[arc.len() - 1]
+    let s: f32 = 3.0
+    let k: u64 = 0
+    // The lot placed last on this side, while its run goes on unbroken.
+    let last: Option<u32> = .None
+    // The archetype placed last on this side: the next is drawn again (twice at most) while it is the same or one of
+    // the same stands near, so neighbours seldom repeat one another.
+    let before: Option<u64> = .None
+    while s < total - 2.0 {
+        while k + 1 < arc.len() - 1 && arc[k + 1] < s { k += 1 }
+        if road.ways[k] is .Bridge && !side.is_pier {
+            last = .None
+            s += 2.0
+            continue
+        }
+        let .Some(place) = place_on(p, side, road, arc, k, s) else {
+            last = .None
+            s += 4.0
+            continue
+        }
+        let gaps = p.recipe.districts[place.district].gap
+        let gap = ig.terrain.lerp(gaps.low, gaps.high, rng.unit())
+        if rng.unit() >= p.recipe.districts[place.district].fill {
+            last = .None
+            s += 4.0 + gap
+            continue
+        }
+        let .Some(archetype) = draw_unlike(p, place.district, before, place.probe, mut rng) else {
+            last = .None
+            s += 4.0
+            continue
+        }
+        let (width, depth) = drawn_size(p, archetype, mut rng)
+        if last is .Some(l) { width = unlike_width(p, l, archetype, width) }
+        // The first of a group: its frontage (centred where it stands along the road) clear of the road's turns.
+        let start = s - width * 0.5
+        let margin = side.half + 2.0
+        if last is .None && turns.any({ c => c >= start - margin && c <= start + margin }) {
+            s += 2.0
+            continue
+        }
+        let draw = drawn_for(p, side, place, archetype, width, depth, gap, mut rng)
+        let placed = place_lot(mut p, side, place, draw, last, mut rng)
+        // Along the road, the footprint takes its width across and its depth along the slant (a courtyard block its
+        // whole width).
+        if placed is .Some(own) {
+            let deep = if draw.is_to_sun {
+                depth + front_depth(p, archetype) + garden_depth(p, archetype)
+            } else {
+                depth
+            }
+            s += ig.terrain.max(width * (1.0 - draw.lean) + deep * draw.lean, own.block) + gap
+            last = .Some(own.lot)
+            before = .Some(archetype)
+        } else {
+            s += 2.0
+            last = .None
+        }
+    }
+}
+
+/// The place `s` metres along a road, on its stretch `k`, and the district there, if any builds.
+priv fn place_on(p: Planner, side: RoadSide, road: Road, arc: Vec<f32>, k: u64, s: f32) -> Option<FrontPlace> {
+    let a = on_ground(road.points[k])
+    let b = on_ground(road.points[k + 1])
+    let len = ig.terrain.max(arc[k + 1] - arc[k], 1e-4)
+    let t = ((s - arc[k]) / len).clamp(0.0, 1.0)
+    let at = between(a, b, t)
+    let along = ig.math.vec2((b.x - a.x) / len, (b.y - a.y) / len)
+    let out = ig.math.vec2(-along.y * side.side, along.x * side.side)
+    let probe = at.add(out.scale(side.half + 5.0))
+    let district = district_at(p, probe, side.kind)?
+    .Some(FrontPlace { at, along, out, probe, district })
+}
+
+/// An archetype drawn from a district's weights, drawn again (twice at most) while it is the one `before` it or one of
+/// the same stands near `at`.
+priv fn draw_unlike(
+    p: Planner, district: u64, before: Option<u64>, at: ig.math.Vec2, mut rng: ig.math.Rng,
+) -> Option<u64> {
+    let archetype = draw_from(p, district, mut rng)?
+    for _ in 0..2u64 {
+        if !(before is .Some(b) && b == archetype) && !is_alike_near(p, archetype, at) { break }
+        if draw_from(p, district, mut rng) is .Some(again) { archetype = again }
+    }
+    .Some(archetype)
+}
+
+/// A building's width beside lot `l`: never the twin of the building before it, half a metre wider or narrower.
+priv fn unlike_width(p: Planner, l: u32, archetype: u64, width: f32) -> f32 {
+    let lot = p.lots[l.to_u64()]
+    if !(p.buildings[lot.building.to_u64()].what is .Archetype(a) && a.to_u64() == archetype) { return width }
+    let r = lot.footprint
+    let own = if lot.facing & 1 == 0 { r.x1 - r.x0 } else { r.z1 - r.z0 }
+    if (own - width).abs() >= 0.25 { return width }
+    let range = p.recipe.archetypes[archetype].width
+    if width + 0.5 <= range.high { width + 0.5 } else { ig.terrain.max(width - 0.5, range.low) }
+}
+
+/// What is to stand at a place: which way it faces, how far back and how high.
+priv fn drawn_for(
+    p: Planner, side: RoadSide, place: FrontPlace, archetype: u64, width: f32, depth: f32, gap: f32,
+    mut rng: ig.math.Rng,
+) -> FrontDraw {
+    let is_inside_edge = is_inside(p, place.probe)
+    // Outside the edge, an archetype that faces the sun turns its front to it, wherever its road runs; any other faces
+    // its road.
+    let sun = if is_inside_edge { Option<u8>.None } else { to_sun(p, archetype) }
+    let facing = sun ?? facing_towards(place.out.neg())
+    let f = forward(facing)
+    // The snapped front leans off the road by the angle between the axis and the normal: the footprint is pushed back
+    // so its near corner clears the way.
+    let lean = (f.x * place.along.x + f.y * place.along.y).abs()
+    // Along a squared street one setback for the whole side, from the middle of the district's range (neither hard on
+    // the way nor far from it).
+    let drawn = rng.unit()
+    let share = if side.is_square && is_inside_edge { 0.25 + side.setback * 0.5 } else { drawn }
+    let range = p.recipe.districts[place.district].setback
+    let setback = ig.terrain.lerp(range.low, range.high, share)
+    let centrality = p.centrality_at(place.at)
+    let rise = p.recipe.districts[place.district].rise
+    let height = 1.0 - (centrality / p.recipe.extent).clamp(0.0, 1.0) * (1.0 - rise) - (1.0 - rise) * 0.3
+    FrontDraw {
+        archetype, width, depth, facing, is_to_sun: sun is .Some(_), gap, plot_setback: setback,
+        // Room for its front yard between it and the road's shoulder (one facing the sun keeps its whole plot off the
+        // road by the setback, whichever way it faces).
+        setback: ig.terrain.max(setback, front_depth(p, archetype)), lean, height,
+    }
+}
+
+/// The way an archetype that faces the sun turns, where the composition has one.
+priv fn to_sun(p: Planner, archetype: u64) -> Option<u8> {
+    if p.recipe.composition.sun is .Some(sun) && p.recipe.archetypes[archetype].face is .Sun {
+        .Some(facing_towards(sun.toward))
+    } else {
+        .None
+    }
+}

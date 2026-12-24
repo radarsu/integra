@@ -1,0 +1,323 @@
+/// A town as drawn: boxes ([[Settlement.boxes]]: box pieces and box decor, each with its material's look, for a
+/// renderer's patterned boxes) and a triangle mesh ([[Settlement.mesh]]) of every other piece (its hull's faces: roofs,
+/// round walls, cones, decks, braces) and decor shape (beams, tubes), each vertex with its material and where it is on
+/// its face, so a renderer lays the material's pattern out on a mesh as on a box, roof tiles in courses from the eaves.
+/// Plain data, in chunks a client can cull and rebuild one at a time: each chunk's buildings dressed
+/// ([[Settlement.dress]]) and drawn from their pieces and that [[Dressed]]. Nothing drawn z-fights: dressing settles
+/// what would. The bays of a run standing side by side ([[Piece]] `joined`) are drawn as the one solid they were cut
+/// from, in one variation ([[Variation]]): no seam, no faces between them, nothing more to draw than the piece.
+///
+/// Here: what materials look like, how one thing is told from another, and which solids a building is drawn as.
+namespace ig.settlement
+
+/// How a material is drawn.
+@derive(Copy, Eq, Show)
+pub struct Look {
+    /// Linear RGB.
+    pub color: ig.math.Vec3
+    /// What its faces are dressed as.
+    pub pattern: ig.surface.Pattern
+    pub scale: f32
+    pub roughness: f32
+    pub emissive: f32
+    /// How it has aged where the town stands.
+    pub weathering: ig.surface.Weathering
+}
+
+/// Whether it glows as a lamp does (lamps, embers, candles), rather than not at all or as a screen lit from behind.
+@inline pub fn Look.is_lamp(l: Look) -> bool { l.emissive >= 1.0 }
+
+/// Every material's look, in index order.
+pub fn Settlement.looks(town: Settlement) -> Vec<Look> {
+    town.recipe.materials.values.map({ m => Look {
+        color: ig.math.hex_linear(m.color) ?? ig.math.MISSING, pattern: m.pattern, scale: m.scale,
+        roughness: m.roughness, emissive: m.emissive, weathering: town.recipe.weathering_of(m)
+    } })
+}
+
+/// What tells one building's pieces from another's in how they are drawn (each house its own shade and age within its
+/// materials' colours): the building's index in the high 16 bits, the piece's (or decor's, past the pieces) within it
+/// in the low 16.
+@inline pub fn seed_of(building: u32, part: u32) -> u32 { (building & 0xffff) << 16 | (part & 0xffff) }
+
+/// The parts of a building's variation ([[seed_of]]): each piece its own place among its pieces, but the bays of a run
+/// ([[Piece]] `joined`) all their first's, so a run has the one variation the piece it was cut from had; its decor
+/// after them, each its place among its decor. Built only of what is planned, so it reads back the piece or the decor a
+/// seed is of ([[Variation.of]]).
+@derive(Eq, Show)
+pub struct Variation {
+    building: u32
+    /// Its first piece (an index into the town's).
+    start: u32
+    /// Each of its pieces' part, in order.
+    parts: Vec<u32>
+    /// Each part's first piece (an index within the building).
+    firsts: Vec<u32>
+}
+
+/// What a part of a building's variation is of.
+@derive(Copy, Eq, Show)
+pub enum VariationOf {
+    /// A piece (an index into the town's): a run's first.
+    Piece(u32)
+    /// A decor shape (its place among its building's decor).
+    Decor(u32)
+}
+
+pub fn Settlement.variation(town: Settlement, b: u32) -> Variation {
+    let pieces = town.pieces_of(b)
+    let parts: Vec<u32> = Vec.with_capacity(pieces.len())
+    let firsts: Vec<u32> = Vec.with_capacity(pieces.len())
+    for k in 0..pieces.len() {
+        if !pieces[k].joined || firsts.len() == 0 { firsts.push(k.to_u32()) }
+        parts.push(firsts.len().to_u32() - 1)
+    }
+    Variation { building: b, start: town.buildings[b.to_u64()].pieces.start, parts, firsts }
+}
+
+/// The seed piece `p` (of this building) is drawn with.
+@inline pub fn Variation.piece(v: Variation, p: u32) -> u32 { seed_of(v.building, v.parts[(p - v.start).to_u64()]) }
+
+/// The seed the `j`th of the building's decor is drawn with.
+@inline pub fn Variation.decor(v: Variation, j: u32) -> u32 { seed_of(v.building, v.firsts.len().to_u32() + j) }
+
+/// What a `seed` of this building's is of.
+pub fn Variation.of(v: Variation, seed: u32) -> VariationOf {
+    let part = seed & 0xffff
+    if part.to_u64() < v.firsts.len() { return .Piece(v.start + v.firsts[part.to_u64()]) }
+    .Decor(part - v.firsts.len().to_u32())
+}
+
+/// How far round a room's box a point still counts as in it, metres.
+priv const ROOM_MARGIN: f32 = 0.05
+
+/// Whether `p` is in one of a building's rooms ([[Settlement.storeys_of]]): inside its walls, between its floor and its
+/// ceiling.
+pub fn is_indoors(rooms: [Storey], p: ig.math.Vec3) -> bool {
+    for s in rooms {
+        let low = s.room.min
+        let high = s.room.max
+        if p.x > low.x - ROOM_MARGIN && p.x < high.x + ROOM_MARGIN && p.y > low.y - ROOM_MARGIN
+            && p.y < high.y + ROOM_MARGIN && p.z > low.z - ROOM_MARGIN && p.z < high.z + ROOM_MARGIN
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// A solid drawn of a building: a piece, or bays of one run standing side by side drawn as the one piece they were cut
+/// from.
+@derive(Copy)
+priv struct DrawnSolid {
+    /// Its first piece, what it is drawn as.
+    piece: u32
+    hull: ig.spatial.Hull
+    /// Whether its pieces' own hulls are boxes (drawn as boxes).
+    is_box: bool
+}
+
+/// Visits what of building `b` is drawn, solid by solid: each piece `drawn` says to draw, with the hull `hull` gives
+/// it, the bays of a run drawn side by side merged into one (in the hull the pieces were cut from), so a run whole is
+/// drawn as the piece it was, and broken, each stretch of it still standing as one; a piece `alone` says (a wall open
+/// through a window) never merged.
+priv fn each_solid(
+    town: Settlement, b: u32, drawn: u32 -> bool, alone: u32 -> bool, hull: u32 -> ig.spatial.Hull,
+    visit: DrawnSolid -> (),
+) {
+    let pieces = town.buildings[b.to_u64()].pieces
+    // The solid the next bay may still be merged into: its last bay's run is unbroken.
+    let last: Option<DrawnSolid> = .None
+    let is_open = false
+    for p in pieces.start..pieces.end {
+        if !drawn(p) {
+            is_open = false
+            continue
+        }
+        let piece = town.pieces[p.to_u64()]
+        let solid = DrawnSolid { piece: p, hull: hull(p), is_box: piece.hull.is_box() }
+        let is_alone = alone(p)
+        if last is .Some(before) {
+            if is_open && piece.joined && !is_alone && before.is_box == solid.is_box
+                && merged(before.hull, solid.hull) is .Some(whole)
+            {
+                last = .Some(DrawnSolid { hull: whole, ..before })
+                continue
+            }
+            visit(before)
+            last = .None
+        }
+        // Only a solid a bay follows waits to see whether it is one with it.
+        is_open = !is_alone && p + 1 < pieces.end && town.pieces[p.to_u64() + 1].joined
+        if is_open { last = .Some(solid) } else { visit(solid) }
+    }
+    if last is .Some(before) { visit(before) }
+}
+
+/// Which of a hull's box's sides (low and high along each axis) it has a face on.
+priv fn mark_faced(h: ig.spatial.Hull, box: ig.math.Aabb, mut faced: [bool; 6]) {
+    h.each_face { plane, points =>
+        for axis in 0..3u64 {
+            let n = plane.normal.axis(axis)
+            for side in 0..2u64 {
+                let at = if side == 0 { box.min.axis(axis) } else { box.max.axis(axis) }
+                let is_facing = if side == 0 { n < -0.999 } else { n > 0.999 }
+                if is_facing && (points[0].axis(axis) - at).abs() < 1e-4 && face_area(points) > 1e-6 {
+                    faced[axis * 2 + side] = true
+                }
+            }
+        }
+    }
+}
+
+/// Two bays of a run drawn as one: the hull they were cut from (their boxes' and cuts' together), if they are side by
+/// side (it holds what both do and no more).
+priv fn merged(a: ig.spatial.Hull, b: ig.spatial.Hull) -> Option<ig.spatial.Hull> {
+    let cuts: [ig.spatial.Plane; 6] = [ig.spatial.Plane {}; 6]
+    let count = a.cuts().len()
+    for k in 0..count { cuts[k] = a.cuts()[k] }
+    for own in b.cuts() {
+        let is_known = false
+        for k in 0..count { is_known = is_known || cuts[k] == own }
+        if is_known { continue }
+        if count == ig.spatial.Hull.CUTS { return .None }
+        cuts[count] = own
+        count += 1
+    }
+    // Their boxes together; but a side of it neither has a face on (its cuts meet it only along an edge: a slab's
+    // underside) is left to its cuts, so where each bay's box was shrunk to it a hair apart leaves no sliver of a face.
+    let box = a.bounds.union(b.bounds)
+    let faced: [bool; 6] = [false; 6]
+    mark_faced(a, box, mut faced)
+    mark_faced(b, box, mut faced)
+    let room = box
+    for axis in 0..3u64 {
+        if !faced[axis * 2] { room.min = room.min.with_axis(axis, box.min.axis(axis) - 0.05) }
+        if !faced[axis * 2 + 1] { room.max = room.max.with_axis(axis, box.max.axis(axis) + 0.05) }
+    }
+    let .Some(hull) = ig.spatial.Hull.cut(room, cuts[0..count]) else { return .None }
+    let parts = a.volume() + b.volume()
+    if (hull.volume() - parts).abs() <= 0.01 * parts.max(1e-3) { .Some(hull) } else { .None }
+}
+
+/// The area of a flat polygon (its corners in order round it).
+priv fn face_area(points: [ig.math.Vec3]) -> f32 {
+    let sum = ig.math.Vec3.ZERO
+    for k in 2..points.len() { sum = sum.add(points[k - 1].sub(points[0]).cross(points[k].sub(points[0]))) }
+    sum.length() * 0.5
+}
+
+/// Where soot darkens a wall over a window: a plume rising from the opening's head on the wall's outer face, as strong
+/// as the wall's material soots.
+@derive(Copy, Eq, Show)
+pub struct Soot {
+    /// The middle of the plume, on the wall's outer face.
+    pub center: ig.math.Vec3
+    /// Out of the wall, level.
+    pub out: ig.math.Vec3
+    pub width: f32
+    pub height: f32
+    pub strength: f32
+}
+
+/// How wide an opening is along its wall's face, and through it.
+@inline
+priv fn opening_size(opening: ig.math.Aabb, out: ig.math.Vec3) -> (f32, f32) {
+    let size = opening.max.sub(opening.min)
+    (size.x * out.z.abs() + size.z * out.x.abs(), size.x * out.x.abs() + size.z * out.z.abs())
+}
+
+/// Soot over the town's windows in walls whose material soots.
+pub fn Settlement.soot(town: Settlement, looks: [Look]) -> Vec<Soot> {
+    let plumes: Vec<Soot> = []
+    for w in town.windows {
+        let piece = town.pieces[w.piece.to_u64()]
+        // A held form's walls are drawn only once a game stands it: no soot is laid for them.
+        let strength = looks[piece.material.to_u64()].weathering.soot
+        if !town.planned(piece.building) || strength <= 0.0 { continue }
+        let (across_it, through) = opening_size(w.opening, w.out)
+        let height = (w.opening.max.y - w.opening.min.y) * 0.9
+        let c = w.opening.center()
+        plumes.push(Soot {
+            center: ig.math.vec3(
+                c.x + w.out.x * through * 0.5, w.opening.max.y + height * 0.5, c.z + w.out.z * through * 0.5,
+            )
+            out: ig.math.vec3(w.out.x, 0.0, w.out.z), width: across_it.max(0.2) * 1.4, height, strength
+        })
+    }
+    plumes
+}
+
+/// Buildings that stand in one square of the town, and its centre.
+@derive(Eq, Show)
+pub struct TownChunk { pub centre: ig.math.Vec2, pub buildings: Vec<u32> }
+
+/// Which of a town's buildings [[Settlement.chunks]] groups.
+@derive(Copy, Eq, Show)
+pub enum ChunkOf {
+    /// The town as planned.
+    Planned
+    /// Its held forms too, for a game that stands some of them to draw those (and hide the rest).
+    AllForms
+}
+
+/// Buildings grouped into square chunks of `size` metres by where they stand, in row order.
+pub fn Settlement.chunks(town: Settlement, size: f32, of: ChunkOf) -> Vec<TownChunk> {
+    let keyed: Vec<(i32, i32, u32)> = []
+    for i in 0..town.buildings.len() {
+        let b = i.to_u32()
+        if of is .Planned && !town.planned(b) { continue }
+        let c = town.buildings[i].bounds.center()
+        keyed.push(((c.z / size).floor().to_i32(), (c.x / size).floor().to_i32(), b))
+    }
+    keyed.sort_unstable()
+    let chunks: Vec<TownChunk> = []
+    for k in 0..keyed.len() {
+        let (row, column, b) = keyed[k]
+        if k == 0 || keyed[k - 1].0 != row || keyed[k - 1].1 != column {
+            let centre = ig.math.vec2((column.to_f32() + 0.5) * size, (row.to_f32() + 0.5) * size)
+            chunks.push(TownChunk { centre, buildings: [] })
+        }
+        chunks[chunks.len() - 1].buildings.push(b)
+    }
+    chunks
+}
+
+/// Something of a town that glows as a lamp does.
+@derive(Copy, Eq, Show)
+pub struct Glow {
+    /// Its centre, and its size across, metres.
+    pub at: ig.math.Vec3
+    pub size: f32
+    /// In a room of its building ([[is_indoors]]): a room's lamp, hearth or candle, lit at every hour; else a lantern
+    /// of the street, lit of an evening.
+    pub indoors: bool
+}
+
+/// Where some dressed buildings glow: every piece and decor shape of theirs in a material that glows as a lamp does
+/// ([[Look.is_lamp]]), for pieces `shown` says are there, but for buildings nobody keeps a light in
+/// ([[Settlement.unlit]]). What a renderer lights rooms and streets by.
+pub fn Settlement.lamps(town: Settlement, dressed: Dressed, looks: [Look], shown: u32 -> bool) -> Vec<Glow> {
+    let glows: Vec<Glow> = []
+    for own in dressed.buildings {
+        if town.unlit(own.building) { continue }
+        let rooms = town.storeys_of(own.building)
+        let pieces = town.buildings[own.building.to_u64()].pieces
+        for p in pieces.start..pieces.end {
+            let piece = town.pieces[p.to_u64()]
+            if looks[piece.material.to_u64()].is_lamp() && shown(p) { glows.push(glow_of(piece.hull.bounds, rooms)) }
+        }
+        for decor in own.decor.of(dressed.decor.view_of()) {
+            if looks[decor.material.to_u64()].is_lamp() && decor.is_drawn({ p => shown(p) }) {
+                glows.push(glow_of(decor.shape.bounds(), rooms))
+            }
+        }
+    }
+    glows
+}
+
+priv fn glow_of(box: ig.math.Aabb, rooms: [Storey]) -> Glow {
+    let size = box.max.sub(box.min)
+    let at = box.center()
+    Glow { at, size: size.x.max(0.0).max(size.y).max(size.z), indoors: is_indoors(rooms, at) }
+}

@@ -9,7 +9,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use integra_kernel::{Origin, Participant, Profile, Record};
-use integra_protocol::{Auth, Refusal, Unsaid};
+use integra_protocol::{Auth, Refusal, Secret, Unsaid};
 use serde::{Deserialize, Serialize};
 
 use crate::fleet::{Epoch, Load, Location, NodeId, NodeInfo, Region};
@@ -52,7 +52,7 @@ pub enum ControlRequest {
     /// `name` with `password` from now on, and its character is called `name` too.
     /// [`ControlReply::Secured`], or an error for people (the name taken or not allowed, the
     /// password too short, the account no provisional one).
-    Secure { account: String, name: String, password: String },
+    Secure { account: String, name: String, password: Secret },
 
     // ---- play ----
     /// `account` plays `character` on the asking node from now on, from `origin` (where the
@@ -198,7 +198,7 @@ pub enum ControlPush {
 pub struct SignedIn {
     pub id: u64,
     pub name: String,
-    pub token: String,
+    pub token: Secret,
     pub admin: bool,
     pub provisional: bool,
     pub characters: Vec<Kept>,

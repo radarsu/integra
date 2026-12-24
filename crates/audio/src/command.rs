@@ -13,7 +13,7 @@
 //! | `REVERB` | decay (s), damping (0..1), wet |
 //! | `MASTER` | gain |
 //! | `HUSH` | fade-out (s): every voice |
-//! | `UNLOAD` | sample, fade-out (s): every voice playing it; its PCM dropped once none does |
+//! | `UNLOAD` | sample, fade-out (s): every voice playing it; its PCM dropped once none does, as another is loaded |
 
 pub const PLAY: u32 = 1;
 pub const SET: u32 = 2;

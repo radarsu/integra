@@ -1,0 +1,146 @@
+/// Worlds as JSON documents addressed by the names of components: what storage keeps when it is to be read
+/// by people and other programs, and how a world is moved between places by hand.
+///
+/// ```text
+/// {"components":{"<name>":{"values":[[id,value]…],"version":n}…},"entities":[id…],"format":1,
+///  "next_sequence":n,"partition":n,"schema":"<fingerprint>","tick":n}
+/// ```
+///
+/// A document keeps entity ids, the tick and the id counter, and names its content by hash as a snapshot does,
+/// so whoever stores one stores the nodes beside it ([[World.roots]]). Reading one takes this build's exact
+/// schema, component versions and set of components; anything else is an error.
+namespace ig.kernel
+
+const DOCUMENT_FORMAT: u64 = 1
+
+/// Why text is not a document this build can read.
+@derive(Eq)
+pub enum BadDocument {
+    Json { why: std.json.Bad }
+    /// It is one, of something else.
+    Other { why: str }
+    /// It names content that was not where it was to be had from.
+    Missing { nodes: Vec<ContentHash> }
+}
+
+impl std.Show for BadDocument {
+    fn show(b: BadDocument, mut out: str) {
+        match b {
+            .Json(why) => out.push(why.format()),
+            .Other(why) => out.push(why),
+            .Missing(nodes) => out.push(std.text.show(Lacking { nodes: nodes.clone() })),
+        }
+    }
+}
+
+/// The world as such a document.
+pub fn World.to_document<S: Columns + std.Storable>(w: World<S>) -> str {
+    let names: Vec<(str, u64)> = []
+    for i in 0..w.columns() { names.push((w.info(i).name.clone(), i)) }
+    names.sort()
+    let out: str = "{\"components\":{"
+    for k in 0..names.len() {
+        if k > 0 { out.push(",") }
+        out.push("${std.json.encode(names[k].0)}:{\"values\":")
+        w.write_json(names[k].1, mut out)
+        out.push(",\"version\":${w.info(names[k].1).version}}")
+    }
+    out.push("},\"entities\":${std.json.encode([id.raw for id in w.living()])},\"format\":$DOCUMENT_FORMAT,\"next_sequence\":${w.next_sequence},\"partition\":${w.partition},")
+    out.push("\"schema\":\"${hex16(w.layout.fingerprint)}\",\"tick\":${w.tick}}")
+    out
+}
+
+/// The world a document of a world of this layout says, the content it names taken from `from`. A game with
+/// definition tables reads one by [[Game.from_document]].
+pub fn World.from_document<S: Columns + std.Storable>(
+    layout: Layout, text: str, from: Nodes = Nodes.new()
+) -> World<S> fails { BadDocument } {
+    let w: World<S> = World.new(layout)
+    document_into(mut w, text, from)?
+    w
+}
+
+/// The world of the game's that a document says, the content it names taken from `from`.
+pub fn Game.from_document<S: Columns + std.Storable, C: std.Storable>(
+    game: Game<S, C>, text: str, from: Nodes = Nodes.new(),
+) -> World<S> fails { BadDocument } {
+    let w = game.empty()
+    document_into(mut w, text, from)?
+    w
+}
+
+/// Have an empty world be what `text` says. It is of no use if this fails.
+priv fn document_into<S: Columns + std.Storable>(mut w: World<S>, text: str, from: Nodes) fails { BadDocument } {
+    try { document_read(mut w, text)? } catch {
+        std.json.Bad { at, field, expected, found } =>
+            fail BadDocument.Json { why: std.json.Bad { at, field, expected, found } },
+        _ => ?,
+    }
+    let brought: Result<(), Lacking> = try w.nodes.bring(w.roots(), from)
+    if brought is .Err(lacking) { fail BadDocument.Missing { nodes: lacking.nodes.clone() } }
+    if !world_read_tables(mut w) { fail BadDocument.Other { why: "its definition tables are not this game's" } }
+}
+
+/// A document, its components as they are written.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DocumentHead {
+    @std.Json(raw: true) components: str
+    entities: Vec<u64>
+    format: u64
+    next_sequence: u64
+    partition: u64
+    schema: str
+    tick: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DocumentColumn {
+    @std.Json(raw: true) values: str
+    version: u32
+}
+
+priv fn document_read<S: Columns + std.Storable>(mut w: World<S>, text: str) fails { BadDocument, std.json.Bad } {
+    let head: DocumentHead = std.json.decode(text)?
+    if head.format != DOCUMENT_FORMAT {
+        fail BadDocument.Other { why: "document format ${head.format}, this build reads $DOCUMENT_FORMAT" }
+    }
+    let ours = hex16(w.layout.fingerprint)
+    if head.schema != ours { fail BadDocument.Other { why: "document schema ${head.schema}, this build reads $ours" } }
+    if head.partition > 0xffff { fail BadDocument.Other { why: "`partition` is out of range" } }
+    if head.entities.len() == 0 || head.entities[0] != WORLD.raw {
+        fail BadDocument.Other { why: "the world entity is missing" }
+    }
+    let ids = Vec.with_capacity<EntityId>(head.entities.len())
+    for i in 0..head.entities.len() {
+        if i > 0 && head.entities[i - 1] >= head.entities[i] {
+            fail BadDocument.Other { why: "entity ids are not strictly increasing" }
+        }
+        ids.push(EntityId { raw: head.entities[i] })
+    }
+    if ids[ids.len() - 1].is_nobody() { fail BadDocument.Other { why: "an entity id is out of range" } }
+    w.partition = head.partition.to_u16()
+    w.tick = head.tick
+    w.next_sequence = head.next_sequence
+    w.entities.rows.reset(ids)
+    w.entities.stamp.changed()
+
+    let read: Vec<bool> = Vec.filled(w.columns(), false)
+    let components = std.json.Cursor.new(head.components)
+    while components.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        let i = column_named<S>(w.layout, name) ?? w.columns()
+        if i == w.columns() || read[i] {
+            fail BadDocument.Other { why: "document components do not match this schema" }
+        }
+        read[i] = true
+        let column: DocumentColumn = field.value.decode()?
+        let version = w.info(i).version
+        if column.version != version {
+            fail BadDocument.Other { why: "`$name` version ${column.version}, this build reads $version" }
+        }
+        world_read_column(mut w, i, column.values)?
+    }
+    for i in 0..read.len() { if !read[i] { fail BadDocument.Other { why: "missing component `${w.info(i).name}`" } } }
+}

@@ -826,29 +826,29 @@ fn walk(
 #[cfg(not(target_arch = "wasm32"))]
 fn stamp_all(files: &[(String, std::path::PathBuf, &'static str)]) -> Result<Vec<Stamp>, String> {
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let chunk = files.len().div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        let working: Vec<_> = files
-            .chunks(chunk)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|(_, absolute, _)| {
-                            std::fs::read(absolute)
-                                .map(|bytes| Stamp::of(&bytes))
-                                .map_err(|e| format!("{}: {e}", absolute.display()))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-            })
+    let stamps = one_at_a_time(files.len(), threads, |i| {
+        let absolute = &files[i].1;
+        let bytes = std::fs::read(absolute).map_err(|e| format!("{}: {e}", absolute.display()))?;
+        Ok(Stamp::of(&bytes))
+    });
+    stamps.into_iter().collect()
+}
+
+/// What `work` gives for each of `0..count`, in order. Each of `threads` threads takes the next one
+/// when it is done with its last, so that a few long ones (a game's largest files lie side by side)
+/// leave no other thread idle.
+#[cfg(not(target_arch = "wasm32"))]
+fn one_at_a_time<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let take = || Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|&i| i < count);
+    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let working: Vec<_> = (0..threads.min(count))
+            .map(|_| scope.spawn(|| std::iter::from_fn(take).map(|i| (i, work(i))).collect::<Vec<_>>()))
             .collect();
-        let mut stamps = Vec::with_capacity(files.len());
-        for work in working {
-            stamps.extend(work.join().expect("stamping the data's files")?);
-        }
-        Ok(stamps)
-    })
+        working.into_iter().flat_map(|thread| thread.join().expect("a thread's share of the work")).collect()
+    });
+    done.sort_unstable_by_key(|&(i, _)| i);
+    done.into_iter().map(|(_, value)| value).collect()
 }
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {

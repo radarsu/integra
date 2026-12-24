@@ -1,0 +1,72 @@
+/// `gpu-run --cpu -- blood run render --release -- upload-bench`: what sending edits scattered over a large buffer
+/// costs, each on its own, all in one, and joined as `coalesce` joins them. What a write of its own costs there is
+/// what `coalesce` weighs a gap against.
+namespace ig.render
+
+/// `count` single items, one every `apart`.
+priv fn every(count: u32, apart: u32) -> Vec<Span> {
+    Vec.from_fn(count.to_u64(), { i => Span { start: i.to_u32() * apart, end: i.to_u32() * apart + 1 } })
+}
+
+/// Sends `ranges` of the items, each stream of them apart, as retained sets do: microseconds until the driver has them.
+priv fn Core.send_ranges(
+    mut core: Core, buffer: ig.gpu.Buffer, data: [u8], count: u64, stride: u64, streams: u64, ranges: [Span],
+) -> f32 needs { ig.gpu.Driver } {
+    let each = stride / streams
+    let start = std.perf.now_ns()
+    for range in ranges {
+        for stream in 0..streams {
+            let at = (stream * count + range.start.to_u64()) * each
+            let size = range.len().to_u64() * each
+            let to = core.write_in_place(buffer, at, size)
+            let _ = std.slice.copy_bytes(mut to, data[at..at + size])
+        }
+    }
+    core.gpu.flush()
+    let took = (std.perf.now_ns() - start).to_f32() / 1e3
+    core.gpu.wait()
+    took
+}
+
+priv fn run_upload_bench()
+    needs { std.sys.Stdio, ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ig.gpu.Refused } {
+    let core = Core.new(open_headless()?, ShaderLibrary.load(), .{ settings: Settings {} })
+    std.sys.Stdio.write_out("${core.gpu.info.name}\n")?
+    for (stride, streams, count) in [(80u64, 1u64, 262_144u64), (4096, 4, 16_384)] {
+        let data: Vec<u8> = Vec.filled(count * stride, 17u8)
+        let buffer = core.gpu.create_buffer(.{
+            label: "upload bench", size: data.len(), usage: ig.gpu.BufferUsage.COPY_DST
+        })
+        let far = std.num.min(count / 64, if stride == 80 { 4096 } else { 1024 }).to_u32()
+        let patterns: Vec<(str, Vec<Span>)> = [
+            ("dense", [Span { start: 0, end: 256 }]), ("close", every(64, 4)), ("scattered 24", every(24, 256))
+            ("scattered 64", every(64, 256)), ("far 64", every(64, far))
+        ]
+        for (name, edits) in patterns {
+            let joined = edits.clone()
+            coalesce(mut joined, stride, streams)
+            let whole = [Span { start: 0, end: edits[edits.len() - 1].end }]
+            let took: [Vec<f32>; 3] = [[], [], []]
+            for round in 0..50 {
+                // Which is first changes, so that none always finds what another warmed.
+                for k in 0..3 {
+                    let i = (round + k) % 3
+                    let ranges: [Span] = if i == 0 { edits } else if i == 1 { whole } else { joined }
+                    let us = core.send_ranges(buffer, data, count, stride, streams, ranges)
+                    if round >= 10 { took[i].push(us) }
+                }
+            }
+            for (i, how) in [(0u64, "each"), (1, "all in one"), (2, "joined")] {
+                std.slice.sort_f32(mut took[i])
+                let ranges: [Span] = if i == 0 { edits } else if i == 1 { whole } else { joined }
+                let items: u64 = 0
+                for range in ranges { items += range.len().to_u64() }
+                std.sys.Stdio.write_out(
+                    "$name, $stride bytes in $streams, $how: ${ranges.len() * streams} writes, ${items * stride} bytes, p50 ${took[i][20]} us, p95 ${took[i][38]} us\n",
+                )?
+            }
+        }
+        core.gpu.destroy_buffer(buffer)
+    }
+    core.gpu.close()
+}

@@ -1,0 +1,149 @@
+/// What a client may say, and how often.
+namespace ig.server
+
+priv const HERTZ: u32 = 60
+
+priv fn reader(link: SimLink = SimLink {}, is_admin: bool = false) -> Reader<ig.toy.Press> {
+    Reader.new(is_admin, HERTZ, link, false, 7, 0)
+}
+
+priv fn press(arg: u32) -> ig.kernel.Sent<ig.toy.Press> { ig.kernel.Sent<ig.toy.Press> { command: ig.toy.Press { arg } } }
+
+priv fn input(seq: u32) -> Vec<u8> {
+    let message: ig.protocol.ClientMsg<ig.toy.Press> = .Input { epoch: 0, seq, command: press(seq) }
+    ig.protocol.encode(message)
+}
+
+priv fn encoded(message: ig.protocol.ClientMsg<ig.toy.Press>) -> Vec<u8> { ig.protocol.encode(message) }
+
+/// Says `bytes` over and over at `at`: after how many it was let go, and why.
+priv fn until_let_go(mut r: Reader<ig.toy.Press>, bytes: [u8], at: u64, most: u64 = 10_000) -> (u64, str) {
+    let out: Vec<Uttered<ig.toy.Press>> = []
+    for n in 1u64..=most { if (try r.hear(bytes, false, at, mut out)) is .Err(why) { return (n, why.why) } }
+    (most, "")
+}
+
+/// The sequence numbers of the commands in `out`, and what they carried.
+priv fn numbers(out: Vec<Uttered<ig.toy.Press>>) -> Vec<u32> {
+    let seqs: Vec<u32> = []
+    for one in out {
+        if one.message is .Input { seq, command, .. } {
+            assert command.command.arg == seq
+            seqs.push(seq)
+        }
+    }
+    seqs
+}
+
+test "a client may send a little more than a command a tick, what is past that is dropped, and it is let go for much of it" {
+    let (r, out): (Reader<ig.toy.Press>, Vec<Uttered<ig.toy.Press>>) = (reader(), [])
+    // Six per cent fast for ten seconds: nothing is dropped.
+    let sent: u32 = 0
+    for t in 0u64..640 {
+        sent += 1
+        assert !r.hear(input(sent), false, t * SECOND / 64, mut out)?
+    }
+    assert numbers(out).len() == 640
+    // All at once: a second's worth, and then none.
+    let r = reader()
+    out.clear()
+    for n in 1u32..=200 { assert !r.hear(input(n), false, 0, mut out)? }
+    assert numbers(out).len() == 60 && numbers(out)[59] == 60
+    assert until_let_go(mut r, input(1), 0) == (MAX_DROPPED.to_u64() + 1 - 140, TOO_MANY)
+}
+
+test "messages that make no sense end a session after a few" {
+    let says: Vec<(str, Vec<u8>)> = [
+        ("no message", [255, 1, 2, 3]),
+        ("nothing", []),
+        ("a message too long", Vec.filled(ig.protocol.MAX_CLIENT_MESSAGE + 1, 0u8)),
+        ("a second hello", encoded(.Hello {
+            protocol: ig.protocol.PROTOCOL_VERSION, game: "toy", schema: 1, data: 1, auth: .Provisional, partition: .None,
+            play: .Auto, found: .None, state_interval: 1, known: ig.protocol.Hashes {},
+        })),
+        ("an operator's tool", encoded(.Op { id: 1, tool: "set", args: "{}" })),
+        ("no rate", encoded(.Rate { interval: 0 })),
+        ("a rate too slow", encoded(.Rate { interval: ig.protocol.MAX_STATE_INTERVAL.to_u8() + 1 })),
+        ("words too long", encoded(.Say { to: .Near, text: std.text.repeat("a", ig.protocol.MAX_SAY_BYTES + 1) })),
+        ("commands of no datagram", encoded(.Inputs { epoch: 0, seq: 1, commands: [], ack: .None })),
+        ("commands from before the first", encoded(.Inputs { epoch: 0, seq: 1, commands: [press(1), press(2)], ack: .None })),
+    ]
+    for i in 0..says.len() {
+        let r = reader()
+        let (many, why) = until_let_go(mut r, says[i].1, 0)
+        assert "${says[i].0}: $why after $many" == "${says[i].0}: $MALFORMED after ${MAX_GARBAGE + 1}"
+    }
+    // Who is an operator uses tools.
+    let (r, out): (Reader<ig.toy.Press>, Vec<Uttered<ig.toy.Press>>) = (reader(SimLink {}, true), [])
+    assert !r.hear(encoded(.Op { id: 1, tool: "set", args: "{}" }), false, 0, mut out)?
+    assert out.len() == 1
+}
+
+test "a command asks for so much at once, and no more" {
+    let (r, out): (Reader<ig.toy.Press>, Vec<Uttered<ig.toy.Press>>) = (reader(), [])
+    let much = press(1)
+    for n in 0..=ig.kernel.MAX_ASKS { much.asks.push(ig.kernel.Asked { serial: n.to_u32(), kind: 0, body: [] }) }
+    assert !r.hear(encoded(.Input { epoch: 0, seq: 1, command: much }), false, 0, mut out)?
+    assert out.len() == 0
+}
+
+test "each command of a datagram costs what a message would, however many it carries" {
+    let (r, out): (Reader<ig.toy.Press>, Vec<Uttered<ig.toy.Press>>) = (reader(), [])
+    let most = ig.protocol.INPUT_REDUNDANCY.to_u32()
+    // Every datagram all new: a second's worth of commands, not of datagrams.
+    let seq: u32 = 0
+    for _ in 0..20 {
+        let commands = [press(seq + 1 + i) for i in 0..most]
+        seq += most
+        assert !r.hear(ig.protocol.inputs_datagram(0, seq, commands, .None), true, 0, mut out)?
+    }
+    let took = numbers(out).len()
+    assert took >= 60 && took <= 64
+    // What was carried before comes again for nothing, and is handed on once.
+    let (r, out): (Reader<ig.toy.Press>, Vec<Uttered<ig.toy.Press>>) = (reader(), [])
+    for n in 1u32..=600 {
+        let first = if n > most { n - most + 1 } else { 1 }
+        let commands = [press(i) for i in first..=n]
+        assert !r.hear(ig.protocol.inputs_datagram(0, n, commands, .Some(n.to_u64())), true, n.to_u64() * SECOND / 60, mut out)?
+    }
+    let seqs = numbers(out)
+    assert seqs.len() == 600
+    for i in 0..600 { assert seqs[i] == i.to_u32() + 1 }
+}
+
+test "words and tries to secure an account have a rate of their own" {
+    let (r, out): (Reader<ig.toy.Press>, Vec<Uttered<ig.toy.Press>>) = (reader(), [])
+    let words = encoded(.Say { to: .Near, text: "hello" })
+    for _ in 0..40 { assert !r.hear(words, false, 0, mut out)? }
+    assert out.len() == ig.protocol.SAY_BURST.to_u64()
+    out.clear()
+    assert !r.hear(words, false, ig.protocol.SAY_EVERY_MS * MS, mut out)?
+    assert out.len() == 1
+    // It is told, not struck, when it tries too often.
+    out.clear()
+    let tries = encoded(.Secure { name: "ann", password: "a good password" })
+    let told: u64 = 0
+    for _ in 0..6 { if r.hear(tries, false, 2 * SECOND, mut out)? { told += 1 } }
+    assert (out.len(), told) == (3, 3)
+}
+
+test "a simulated link holds what is said, each way of it only so much" {
+    let link = SimLink { link: ig.host.Link { latency_ms: 50, jitter_ms: 0 } }
+    let (r, out): (Reader<ig.toy.Press>, Vec<Uttered<ig.toy.Press>>) = (reader(link), [])
+    assert !r.hear(input(1), false, 0, mut out)?
+    assert out.len() == 0 && r.next_due() == .Some(50 * MS)
+    r.due(49 * MS, mut out)
+    assert out.len() == 0
+    r.due(50 * MS, mut out)
+    assert out.len() == 1 && out[0].held == 50 * MS && r.next_due() == .None
+    // A link that takes seconds is full before the client's rate is.
+    let slow = reader(SimLink { link: ig.host.Link { latency_ms: 60_000, jitter_ms: 0 } })
+    let went = ""
+    for n in 1u32..=1_000 {
+        if (try slow.hear(input(n), false, n.to_u64() * SECOND / 60, mut out)) is .Err(why) {
+            went = why.why
+            break
+        }
+    }
+    assert went == LINK_FULL
+}

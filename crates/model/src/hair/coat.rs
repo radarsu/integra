@@ -10,12 +10,13 @@ use crate::gltf::MeshGroom;
 use crate::math::V3;
 
 /// `groom` on the model: its joints are the mesh's (`bones` maps them to the model's bones) and
-/// its material the mesh's (`materials` maps it to the model's).
-pub(crate) fn resolve(groom: &MeshGroom, bones: &[usize], materials: &[u8]) -> Result<Groom, String> {
+/// its material the mesh's (`materials` maps it to the model's; one the mesh never draws has the
+/// model's first).
+pub(crate) fn resolve(groom: &MeshGroom, bones: &[usize], materials: &[Option<u8>]) -> Result<Groom, String> {
     let bone = |j: usize| -> Result<u8, String> {
         bones.get(j).map(|&b| b as u8).ok_or_else(|| format!("groom: joint {j} is bound to no bone"))
     };
-    let material = *materials.get(groom.material).ok_or("groom: its material is not the model's")?;
+    let material = materials.get(groom.material).ok_or("groom: its material is not the model's")?.unwrap_or(0);
     let mut locks = Vec::with_capacity(groom.locks.len());
     for (k, l) in groom.locks.iter().enumerate() {
         let dirs = directions(&l.points);
@@ -106,7 +107,7 @@ mod tests {
             segment: 0.02,
             locks: vec![lock(V3::new(0.0, 1.0, 0.0), [0, 1], [0.3, 0.3]), lock(V3::new(0.5, 1.0, 1.0), [1, 1], [0.0, 0.0])],
         };
-        let coat = resolve(&groom, &[4, 7], &[2]).unwrap();
+        let coat = resolve(&groom, &[4, 7], &[Some(2)]).unwrap();
         assert!(coat.scalp.is_none());
         assert_eq!(coat.material, 2);
         assert_eq!((coat.locks[0].root_bone, coat.locks[0].tip_bone), (4, 7));
@@ -144,6 +145,6 @@ mod tests {
             segment: 0.02,
             locks: vec![lock(V3::ZERO, [0, 3], [0.2, 0.2])],
         };
-        assert!(resolve(&groom, &[0, 1], &[0]).is_err());
+        assert!(resolve(&groom, &[0, 1], &[Some(0)]).is_err());
     }
 }

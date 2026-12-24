@@ -1,0 +1,293 @@
+/// Stored worlds: saves and loads through files (in memory), the journal replayed byte for byte, epochs fenced from
+/// each other, retention, a save interrupted before its commit, damage found.
+namespace ig.host
+
+priv const SEED: u64 = 0x5eed
+/// The world stored.
+priv const NAME: str = "meadow"
+
+/// A toy with bots in it, its journal, and what its saves were given.
+priv struct Place {
+    game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>, a: Authority<ig.toy.Toy, ig.toy.Press>, journal: Journal, kept: Kept
+}
+
+/// A place under `epoch`, stepped `ticks` ticks.
+priv fn playing(epoch: u64, ticks: u64) -> Place fails { ig.kernel.Unordered, ig.kernel.BadStart } {
+    let game = ig.toy.toy()?
+    let a = Authority.new(game, game.start(.Some(ig.toy.LEVEL), SEED)?)
+    for bot in 0u64..2 { let _ = a.join_bot(game, ig.kernel.Join {}, SEED + bot, Link {}) }
+    for _ in 0..ticks { let _ = a.step(game) }
+    Place { game, a, journal: Journal.new(held(epoch), 0), kept: Kept.new() }
+}
+
+/// The world, held under `epoch`.
+priv fn held(epoch: u64) -> Store { Store.new(NAME, ig.kernel.Epoch { raw: epoch }) }
+
+priv fn Place.stored(mut p: Place) -> Stored {
+    Stored.of(p.game, p.a.world, Build {}, .Some(ig.toy.LEVEL), p.journal.store.epoch, mut p.kept, 77)
+}
+
+/// Step `ticks` more ticks, each into the journal.
+priv fn Place.step(mut p: Place, ticks: u64) needs { Backend } fails { std.sys.IoError } {
+    for _ in 0..ticks {
+        let input = p.a.step(p.game)
+        p.journal.append(JournalTick.of(input, p.a.world.hash()), 0)?
+    }
+}
+
+/// The world as a load leaves it: taken on by the game.
+priv fn Place.taken_on(p: Place) -> Vec<u8> {
+    let w = p.a.world.replica()
+    assert p.game.restored(mut w, .Some(ig.toy.LEVEL)) is .Ok(_)
+    w.snapshot()
+}
+
+priv fn Place.load(
+    p: Place, epoch: u64
+) -> Option<Loaded<ig.toy.Toy>> needs { Backend } fails { std.sys.IoError, BadStore } {
+    held(epoch).load(p.game, .Some(ig.toy.LEVEL), { _, _ => })?
+}
+
+/// Which epoch a load as `epoch` reads, and the tick it reaches; zeros for nothing.
+priv fn Place.reaches(p: Place, epoch: u64) -> (u64, u64) needs { Backend } fails { std.sys.IoError, BadStore } {
+    match p.load(epoch)? { .Some(l) => (l.epoch.raw, l.world.tick), .None => (0, 0) }
+}
+
+/// The keys of the world, its name and what is before `of` left out.
+priv fn keys_of(of: str) -> Vec<str> needs { Backend } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for key in Backend.list("$NAME/")? {
+        if (try std.text.find(key, of)).ok() is .Some(at) { out.push(key[at..].clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn text_of(e: BadStore) -> str { e.why.clone() }
+
+/// Whether beginning the epoch of `store` once more is refused.
+priv fn began_twice(
+    store: Store, stored: Stored
+) -> bool needs { Backend } { let began: Option<()> = try store.begin(stored)
+    began is .None
+}
+
+test "a save and its load are the same world" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(1, 40)?
+        let store = held(1)
+        assert p.load(1)? is .None && !store.exists()?
+        store.begin(p.stored())?
+        assert store.exists()?
+        let .Some(l) = p.load(1)? else { assert false; return }
+        assert l.world.tick == 40 && l.epoch.raw == 1 && l.replayed == 0 && l.diverged is .None
+        assert l.meta.level == .Some(ig.toy.LEVEL) && l.meta.tick == 40 && l.meta.saved == 77
+        assert l.world.snapshot() == p.taken_on()
+        // An epoch begins once.
+        assert began_twice(store, p.stored())
+    }
+}
+
+test "the journal replays to the same world" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(1, 10)?
+        held(1).begin(p.stored())?
+        p.step(7)?
+        let at_seven = p.a.world.hash()
+        p.journal.flush(0)?
+        for _ in 0u64..2 {
+            p.step(7)?
+            p.journal.flush(0)?
+        }
+        p.step(4)?
+        assert p.journal.pending() == 4
+        p.journal.flush(0)?
+        assert p.journal.pending() == 0 && keys_of("journal/")?.len() == 4
+        let seen: Vec<(u64, ig.kernel.StateHash)> = []
+        let l = held(1).load(p.game, .Some(ig.toy.LEVEL), { w, input => seen.push((input.tick, w.hash())) })?
+        let .Some(l) = l else { assert false; return }
+        assert l.replayed == 25 && seen.len() == 25 && seen[0].0 == 10 && seen[6].1 == at_seven
+        assert l.world.tick == 35 && l.world.snapshot() == p.taken_on()
+        // A tick out of order is refused.
+        let gap = JournalTick { tick: 36, hash: at_seven, input: [] }
+        assert (try p.journal.append(gap, 0)).err().is_some()
+    }
+}
+
+test "the journal puts what it holds once a second has passed" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let j = Journal.new(held(1), 0)
+        for tick in 0u64..5 {
+            j.append(
+                JournalTick { tick, hash: ig.kernel.StateHash { raw: tick }, input: [] }, tick * JOURNAL_FLUSH / 3
+            )?
+        }
+        assert j.pending() == 1 && keys_of("journal/")? == ["journal/${digits(0, 20)}-${digits(3, 20)}.seg"]
+        // A clock behind that of the last flush has waited no time at all.
+        j.append(JournalTick { tick: 5, hash: ig.kernel.StateHash { raw: 5 }, input: [] }, JOURNAL_FLUSH / 2)?
+        assert j.pending() == 2 && keys_of("journal/")?.len() == 1
+    }
+}
+
+test "a stale epoch writes where nothing reads" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let old = playing(1, 5)?
+        held(1).begin(old.stored())?
+        old.step(10)?
+        old.journal.flush(0)?
+        // The world is given to another node: it loads as epoch 2 and begins there.
+        let .Some(l) = old.load(2)? else { assert false; return }
+        assert l.epoch.raw == 1 && l.world.tick == 15
+        let new = playing(2, 0)?
+        new.a = Authority.new(new.game, l.world.replica())
+        held(2).begin(new.stored())?
+        assert old.reaches(2)? == (2, 15)
+        // The old holder, not knowing, journals and saves on under epoch 1.
+        old.step(10)?
+        old.journal.save(old.stored())?
+        assert old.reaches(1)? == (1, 25) && old.reaches(2)? == (2, 15)
+        // Epoch 2's next save takes epoch 1 away whole.
+        new.step(3)?
+        new.journal.save(new.stored())?
+        for key in Backend.list("$NAME/")? { assert key.starts_with("$NAME/${digits(2, 20)}/") }
+        assert old.reaches(1)? == (0, 0) && old.reaches(2)? == (2, 18)
+        // The stale holder's own save, once it has nothing left, touches nothing of the newer one's.
+        old.kept = Kept.new()
+        old.journal.save(old.stored())?
+        assert old.reaches(2)? == (2, 18)
+    }
+}
+
+test "a save retains only what follows it" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(3, 0)?
+        held(3).begin(p.stored())?
+        p.step(5)?
+        p.journal.flush(0)?
+        p.step(5)?
+        p.journal.flush(0)?
+        p.step(2)?
+        p.journal.save(p.stored())?
+        assert p.journal.pending() == 0 && keys_of("journal/")?.len() == 0
+        assert keys_of("snapshots/")? == ["snapshots/${digits(12, 20)}.snap"]
+        // A segment reaching past the snapshot stays, and a load skips its first ticks.
+        p.step(4)?
+        p.journal.flush(0)?
+        let at_sixteen = p.stored()
+        p.step(3)?
+        p.journal.flush(0)?
+        p.step(2)?
+        p.journal.save(at_sixteen)?
+        assert p.journal.pending() == 2
+        p.journal.flush(0)?
+        assert keys_of("journal/")? == [
+            "journal/${digits(16, 20)}-${digits(18, 20)}.seg", "journal/${digits(19, 20)}-${digits(20, 20)}.seg"
+        ]
+        let .Some(l) = p.load(3)? else { assert false; return }
+        assert l.meta.tick == 16 && l.replayed == 5 && l.world.tick == 21 && l.world.snapshot() == p.taken_on()
+    }
+}
+
+/// A disk full whenever a meta is to be put.
+priv layer Backend.Full: Backend needs { Backend } {
+    fn put(key: str, bytes: [u8]) fails { std.sys.IoError } {
+        if key.ends_with("/meta.json") { fail std.sys.IoError { kind: .Other { code: 28 }, path: key.clone() } }
+        Backend.put(key, bytes)?
+    }
+    ..
+}
+
+test "an interrupted save leaves the one before" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(1, 3)?
+        held(1).begin(p.stored())?
+        for _ in 0u64..4 { let _ = p.a.step(p.game) }
+        let failed: Option<()> = provide { Backend.Full } { try held(1).save(p.stored()) }
+        assert failed is .None
+        assert keys_of("snapshots/")? == ["snapshots/${digits(3, 20)}.snap", "snapshots/${digits(7, 20)}.snap"]
+        assert p.reaches(1)? == (1, 3)
+        // The next complete save supersedes both.
+        p.kept = Kept.new()
+        held(1).save(p.stored())?
+        assert keys_of("snapshots/")? == ["snapshots/${digits(7, 20)}.snap"] && p.reaches(1)? == (1, 7)
+    }
+}
+
+test "a damaged journal is a failure, and one that diverges is cut where it does" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(1, 2)?
+        held(1).begin(p.stored())?
+        p.step(3)?
+        p.journal.flush(0)?
+        let as_of_five = p.taken_on()
+        p.step(3)?
+        p.journal.flush(0)?
+        let (first, last) = (segment_key(held(1).prefix(), 2, 4), segment_key(held(1).prefix(), 5, 7))
+        let intact = Backend.get(last)? ?? []
+        // Truncated, even the newest: a segment is put whole, so a short one is damage.
+        Backend.put(last, intact[..intact.len() - 3])?
+        assert refused(p)?.contains("truncated")
+        // A recorded hash the replay does not reach, the first tick's: the world is kept as of the tick before.
+        let wrong = intact.clone()
+        wrong[16] = wrong[16] ^ 0xff
+        Backend.put(last, wrong)?
+        let seen: Vec<u64> = []
+        let l = held(1).load(p.game, .Some(ig.toy.LEVEL), { _, input => seen.push(input.tick) })?
+        let .Some(l) = l else { assert false; return }
+        assert l.diverged is .Some(d) && d.tick == 5 && d.dropped == 3
+        assert l.replayed == 3 && l.world.tick == 5 && seen == [2u64, 3, 4] && l.world.snapshot() == as_of_five
+        // A segment missing from the middle is a gap.
+        Backend.put(last, intact)?
+        Backend.delete(first)?
+        assert refused(p)?.contains("gap")
+    }
+}
+
+/// Why a load as epoch 1 is refused.
+priv fn refused(p: Place) -> str needs { Backend } fails { std.sys.IoError } {
+    let _ = p.load(1) catch {
+        BadStore { why } => return why.clone(),
+        why => fail why,
+    }
+    ""
+}
+
+test "a store of another game, or one this build cannot read, is refused" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(1, 2)?
+        held(1).begin(p.stored())?
+        let name = p.game.name.clone()
+        p.game.name = "other"
+        assert refused(p)?.contains("holds a world of `$name`, not `other`")
+        Backend.put("${held(1).prefix()}$META", std.bytes.of_str("{\"format\":2}"))?
+        assert refused(p)?.contains(META)
+    }
+}
+
+test "erasing leaves nothing" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(1, 1)?
+        held(1).begin(p.stored())?
+        Backend.put("$NAME/notes.txt", [1])? // Whatever is under its name, an epoch's or not.
+        Backend.put("${NAME}s/kept", [1])? // And nothing that is not.
+        assert std.sys.Fs.exists("worlds/$NAME")?
+        held(1).erase()?
+        assert !held(1).exists()? && !std.sys.Fs.exists("worlds/$NAME")?
+        assert Backend.list("${NAME}s/")? == ["${NAME}s/kept"]
+    }
+}
+
+test "a segment ending on the snapshot's tick is kept and replayed" {
+    provide { std.sys.MemFs(), Backend.Local("worlds") } {
+        let p = playing(1, 0)?
+        held(1).begin(p.stored())?
+        p.step(4)?
+        let at_four = p.stored()
+        p.step(1)?
+        p.journal.flush(0)?
+        p.journal.save(at_four)?
+        assert keys_of("journal/")?.len() == 1
+        let .Some(l) = p.load(1)? else { assert false; return }
+        assert l.meta.tick == 4 && l.replayed == 1 && l.world.tick == 5 && l.world.snapshot() == p.taken_on()
+    }
+}

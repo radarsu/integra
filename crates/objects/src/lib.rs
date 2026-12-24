@@ -58,7 +58,13 @@ impl ObjectBackend {
     /// The store `url` names (see the crate docs), with its runtime.
     pub fn open(url: &str) -> io::Result<ObjectBackend> {
         let parsed = Url::parse(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{url}: {e}")))?;
-        let (store, prefix) = object_store::parse_url(&parsed).map_err(|e| io::Error::other(format!("{url}: {e}")))?;
+        let aws = std::env::vars_os().filter_map(|(name, value)| {
+            let (name, value) = (name.into_string().ok()?, value.into_string().ok()?);
+            // (Set to nothing is not set.)
+            (name.starts_with("AWS_") && !value.is_empty()).then_some((name, value))
+        });
+        let (store, prefix) =
+            object_store::parse_url_opts(&parsed, aws).map_err(|e| io::Error::other(format!("{url}: {e}")))?;
         let runtime =
             tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name(THREAD).enable_all().build()?;
         Ok(ObjectBackend { url: url.to_string(), store: Arc::from(store), prefix, runtime })

@@ -73,20 +73,51 @@ fn events_are_lines_of_their_day() {
 }
 
 #[test]
-fn a_writer_that_fails_stops_analytics_and_nothing_else() {
+fn a_writer_that_fails_stops_analytics_counts_what_it_lost_and_nothing_else() {
     let dir = scratch("fails");
     fs::write(&dir, b"a file where the directory should be").unwrap();
     let config = Config { dir: dir.clone(), node: "n".into(), build: "b".into(), queue: QUEUE };
     let (sink, writer) = Sink::start(config).unwrap();
-    sink.offer(Event::new(Source::Server, "session_start"));
+    for _ in 0..5 {
+        sink.offer(Event::new(Source::Server, "session_start"));
+    }
     writer.join().unwrap();
     assert!(sink.stats().failed());
+    assert_eq!((sink.stats().written(), sink.stats().dropped(), sink.stats().queued()), (0, 5, 0));
     assert!(!sink.on());
     let started = std::time::Instant::now();
     for _ in 0..1000 {
         sink.offer(Event::new(Source::Server, "where"));
     }
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(sink.stats().dropped(), 1000);
+    assert_eq!((sink.stats().dropped(), sink.stats().queued()), (1005, 0));
     let _ = fs::remove_file(dir);
+}
+
+/// A full disk is told as the file is flushed: what waited in its buffer was not written.
+#[cfg(target_os = "linux")]
+#[test]
+fn events_count_as_written_once_they_are_in_their_file() {
+    let dir = scratch("full");
+    let mut event = Event::new(Source::Server, "where");
+    event.t = 0;
+    fs::create_dir_all(dir.join(day(0))).unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.join(day(0)).join("full.jsonl")).unwrap();
+    let (tx, rx) = sync_channel(QUEUE);
+    let stats: Arc<Stats> = Arc::default();
+    let writer = Writer {
+        raw: dir.clone(),
+        file_name: "full.jsonl".into(),
+        build: "b".into(),
+        node: "n".into(),
+        stats: stats.clone(),
+        open: None,
+        unflushed: 0,
+    };
+    let sink = Sink { tx: Some(tx), stats };
+    (0..3).for_each(|_| sink.offer(event.clone()));
+    writer.run(rx);
+    assert!(sink.stats().failed());
+    assert_eq!((sink.stats().written(), sink.stats().dropped(), sink.stats().queued()), (0, 3, 0));
+    let _ = fs::remove_dir_all(dir);
 }

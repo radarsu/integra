@@ -1,0 +1,329 @@
+/// Automatic UV charts for baked surfaces (SDF meshes and painted mesh areas have none of their own), so
+/// detail can be baked into the model's texture atlas.
+///
+/// 1. **Charts by normal clustering**: triangles are grown into connected charts from seeds,
+///    best-aligned neighbours first, while every triangle's normal stays within a cone
+///    ([[CONE_DEGREES]]) of the chart's mean normal. Connectivity is by vertex index, so charts never
+///    cross a material boundary (baking splits vertices there).
+/// 2. **Planar projection** onto the plane of the chart's mean normal: with every normal inside the cone,
+///    no triangle flips and stretch is at most `1 / cos(cone)` along one direction, none along the other.
+///    Each chart's `u` axis is the model's up projected onto its plane, so tangents run "up the body"
+///    (hair strands and the like keep their highlight direction). A chart that would still overlap itself
+///    (a surface curling over itself within the cone) is split in two until none does.
+/// 3. Each chart is a rectangle of texels at `texel` metres each, ready for an [[AtlasPlan]]; vertices on
+///    chart borders are split, one per chart.
+namespace ig.model
+
+/// Widest angle between a triangle's normal and its chart's mean normal.
+pub const CONE_DEGREES: f32 = 42.0
+priv const CONE_COS: f32 = std.f64.cos((CONE_DEGREES * (std.f32.PI / 180.0)).to_f64()).to_f32()
+
+/// One chart: its triangles, projection and size in texels.
+@derive(Eq, Show)
+pub struct Chart {
+    /// Indices into the triangles given to [[unwrap]], ascending.
+    pub triangles: Vec<u64>
+    /// Mean normal, and the projection axes (unit; `u × v = normal`).
+    pub normal: ig.math.Vec3
+    pub u: ig.math.Vec3
+    pub v: ig.math.Vec3
+    /// Size in texels (without atlas padding).
+    pub size: Size
+}
+
+/// The result: charts, the split vertices and the triangles re-indexed onto them (same order as given).
+@derive(Eq, Show)
+pub struct Unwrap {
+    pub charts: Vec<Chart>
+    pub vertices: Vec<ChartVertex>
+    pub triangles: Vec<ig.math.Triangle>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChartVertex {
+    /// The vertex it was split from.
+    pub source: u32
+    pub chart: u32
+    /// Texel coordinates within the chart (0..size).
+    pub uv: ig.math.Vec2
+}
+
+/// The surface being unwrapped.
+priv struct Sheet {
+    positions: [ig.math.Vec3]
+    triangles: [ig.math.Triangle]
+    /// Metres per texel.
+    texel: f32
+    /// Each triangle's unit normal (zero when it has no area) times its area, and the normal itself.
+    normals: Vec<ig.math.Vec3>
+    pulls: Vec<ig.math.Vec3>
+}
+
+/// Unwrap `triangles` (indices into `positions`) at `texel` metres per texel.
+pub fn unwrap(positions: [ig.math.Vec3], triangles: [ig.math.Triangle], texel: f32) -> Unwrap {
+    let normals: Vec<ig.math.Vec3> = Vec.with_capacity(triangles.len())
+    let pulls: Vec<ig.math.Vec3> = Vec.with_capacity(triangles.len())
+    for t in triangles {
+        let a = positions[t.a.to_u64()]
+        let n = positions[t.b.to_u64()].sub(a).cross(positions[t.c.to_u64()].sub(a))
+        let unit = n.normalize_or_zero()
+        normals.push(unit)
+        pulls.push(unit.scale((n.length() * 0.5).max(1e-12)))
+    }
+    let sheet = Sheet { positions, triangles, texel, normals, pulls }
+    let charts: Vec<Chart> = []
+    let pending = sheet.clusters()
+    while pending.try_pop() is .Some(members) {
+        let chart = sheet.project(members)
+        if chart.triangles.len() > 1 && sheet.overlaps(chart) {
+            let (near, far) = sheet.split(chart)
+            pending.push(near)
+            pending.push(far)
+        } else {
+            charts.push(chart)
+        }
+    }
+    // Biggest first (a fixed order for packing and baking).
+    charts.sort_by { a, b =>
+        (b.size.w * b.size.h).cmp(a.size.w * a.size.h).then(a.triangles.view_of().cmp(b.triangles.view_of()))
+    }
+    let vertices: Vec<ChartVertex> = []
+    let out: Vec<ig.math.Triangle> = Vec.filled(triangles.len(), ig.math.Triangle {})
+    // Per vertex, the split it had last, and the chart (plus one) that made it: charts go one by one.
+    let split_of: Vec<u32> = Vec.filled(positions.len(), 0)
+    let split_in: Vec<u32> = Vec.filled(positions.len(), 0)
+    for c in 0..charts.len() {
+        let origin = sheet.origin(charts[c])
+        for t in charts[c].triangles {
+            let corners: [u32; 3] = [triangles[t].a, triangles[t].b, triangles[t].c]
+            for corner in mut corners {
+                let at = corner.to_u64()
+                if split_in[at] != c.to_u32() + 1 {
+                    split_in[at] = c.to_u32() + 1
+                    split_of[at] = vertices.len().to_u32()
+                    vertices.push(ChartVertex {
+                        source: corner,
+                        chart: c.to_u32(),
+                        uv: charts[c].place(positions[at], texel).sub(origin),
+                    })
+                }
+                corner = split_of[at]
+            }
+            out[t] = ig.math.Triangle { a: corners[0], b: corners[1], c: corners[2] }
+        }
+    }
+    Unwrap { charts, vertices, triangles: out }
+}
+
+/// For each triangle, those it shares an edge with, by edge, then by index.
+priv fn edge_neighbours(triangles: [ig.math.Triangle]) -> Vec<Vec<u64>> {
+    // Every triangle's sides by the edge they lie on, triangles in order within an edge.
+    let sides: Vec<(u64, u64)> = Vec.with_capacity(triangles.len() * 3)
+    for t in 0..triangles.len() {
+        for k in 0u64..3 { sides.push((edge_key(triangles[t], k), t * 3 + k)) }
+    }
+    sides.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let start_of: Vec<u64> = Vec.filled(sides.len(), 0)
+    let from = 0u64
+    for i in 0..sides.len() {
+        if sides[i].0 != sides[from].0 { from = i }
+        start_of[sides[i].1] = from
+    }
+    Vec.from_fn(triangles.len(), { t =>
+        let out: Vec<u64> = []
+        for k in 0u64..3 {
+            let start = start_of[t * 3 + k]
+            let i = start
+            while i < sides.len() && sides[i].0 == sides[start].0 {
+                let n = sides[i].1 / 3
+                if n != t && !out.contains(n) { out.push(n) }
+                i += 1
+            }
+        }
+        out
+    })
+}
+
+/// Side `k` of a triangle as one number, the same for the triangle beyond it.
+priv fn edge_key(t: ig.math.Triangle, k: u64) -> u64 {
+    let (a, b) = match k {
+        0 => (t.a, t.b)
+        1 => (t.b, t.c)
+        _ => (t.c, t.a)
+    }
+    std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64()
+}
+
+/// A triangle waiting to join a chart, as one number: the better aligned the higher, then the lower its
+/// index.
+@inline
+priv fn candidate(alignment: f32, triangle: u64) -> u64 {
+    ((alignment + 1.0) * 1.0e6).to_u32().to_u64() << 32 | (std.u32.MAX - triangle.to_u32()).to_u64()
+}
+
+/// A binary heap's push and pop, greatest first.
+priv fn heap_push(mut heap: Vec<u64>, x: u64) {
+    let at = heap.len()
+    heap.push(x)
+    while at > 0 && heap[(at - 1) / 2] < x {
+        heap[at] = heap[(at - 1) / 2]
+        at = (at - 1) / 2
+    }
+    heap[at] = x
+}
+
+priv fn heap_pop(mut heap: Vec<u64>) -> Option<u64> {
+    let last = heap.try_pop() ?? return .None
+    if heap.is_empty() { return .Some(last) }
+    let top = heap[0]
+    let at = 0u64
+    loop {
+        let child = at * 2 + 1
+        if child >= heap.len() { break }
+        if child + 1 < heap.len() && heap[child + 1] > heap[child] { child += 1 }
+        if heap[child] <= last { break }
+        heap[at] = heap[child]
+        at = child
+    }
+    heap[at] = last
+    .Some(top)
+}
+
+/// Triangles grown into connected groups whose normals keep to the cone round their mean.
+priv fn Sheet.clusters(s: Sheet) -> Vec<Vec<u64>> {
+    let neighbours = edge_neighbours(s.triangles)
+    let taken: Vec<bool> = Vec.filled(s.triangles.len(), false)
+    let groups: Vec<Vec<u64>> = []
+    let heap: Vec<u64> = []
+    for seed in 0..s.triangles.len() {
+        if taken[seed] { continue }
+        taken[seed] = true
+        let members: Vec<u64> = [seed]
+        let sum = s.pulls[seed]
+        let axis = s.normals[seed]
+        heap.clear()
+        for n in neighbours[seed] { heap_push(mut heap, candidate(s.normals[n].dot(axis), n)) }
+        while heap_pop(mut heap) is .Some(next) {
+            let t = (std.u32.MAX - (next & 0xffff_ffff).to_u32()).to_u64()
+            if taken[t] { continue }
+            // The cone must still hold for every member once this one joins.
+            let next_sum = sum.add(s.pulls[t])
+            let next_axis = next_sum.normalize_or_zero()
+            if s.normals[t].dot(next_axis) < CONE_COS { continue }
+            if std.slice.any(members, { m => s.normals[m].dot(next_axis) < CONE_COS }) { continue }
+            taken[t] = true
+            members.push(t)
+            sum = next_sum
+            axis = next_axis
+            for n in neighbours[t] {
+                if !taken[n] { heap_push(mut heap, candidate(s.normals[n].dot(axis), n)) }
+            }
+        }
+        groups.push(members)
+    }
+    groups
+}
+
+/// Where a point falls on the chart's plane, in texels.
+@inline
+priv fn Chart.place(c: Chart, p: ig.math.Vec3, texel: f32) -> ig.math.Vec2 {
+    ig.math.vec2(p.dot(c.u) / texel, p.dot(c.v) / texel)
+}
+
+priv fn Sheet.project(s: Sheet, move members: Vec<u64>) -> Chart {
+    members.sort()
+    let sum = ig.math.Vec3.ZERO
+    for t in members { sum = sum.add(s.pulls[t]) }
+    let normal = sum.normalize_or_zero()
+    if normal == ig.math.Vec3.ZERO { normal = s.normals[members[0]] }
+    if normal == ig.math.Vec3.ZERO { normal = ig.math.Vec3.Z }
+    let up = if normal.dot(ig.math.Vec3.UP).abs() < 0.95 { ig.math.Vec3.UP } else { ig.math.Vec3.Z }
+    let u = up.sub(normal.scale(up.dot(normal))).normalize_or_zero()
+    let chart = Chart { triangles: members, normal, u, v: normal.cross(u), size: Size { w: 1, h: 1 } }
+    let (low, high) = s.extent(chart)
+    chart.size = Size {
+        w: std.num.max(((high.x - low.x) / s.texel).ceil().to_u32() + 2, 2),
+        h: std.num.max(((high.y - low.y) / s.texel).ceil().to_u32() + 2, 2),
+    }
+    chart
+}
+
+/// The chart's projected bounds, in metres.
+priv fn Sheet.extent(s: Sheet, chart: Chart) -> (ig.math.Vec2, ig.math.Vec2) {
+    let low = ig.math.vec2(std.f32.MAX, std.f32.MAX)
+    let high = low.neg()
+    for t in chart.triangles {
+        for i in [s.triangles[t].a, s.triangles[t].b, s.triangles[t].c] {
+            let p = s.positions[i.to_u64()]
+            let q = ig.math.vec2(p.dot(chart.u), p.dot(chart.v))
+            low = low.min(q)
+            high = high.max(q)
+        }
+    }
+    (low, high)
+}
+
+/// Texel coordinate of the chart's corner: one texel of margin inside its rectangle.
+priv fn Sheet.origin(s: Sheet, chart: Chart) -> ig.math.Vec2 {
+    let (low, _) = s.extent(chart)
+    ig.math.vec2(low.x / s.texel - 1.0, low.y / s.texel - 1.0)
+}
+
+/// Whether the chart's projection flips a triangle or covers a texel centre twice.
+priv fn Sheet.overlaps(s: Sheet, chart: Chart) -> bool {
+    let origin = s.origin(chart)
+    let covered: Vec<bool> = Vec.filled((chart.size.w * chart.size.h).to_u64(), false)
+    for t in chart.triangles {
+        let a = chart.place(s.positions[s.triangles[t].a.to_u64()], s.texel).sub(origin)
+        let b = chart.place(s.positions[s.triangles[t].b.to_u64()], s.texel).sub(origin)
+        let c = chart.place(s.positions[s.triangles[t].c.to_u64()], s.texel).sub(origin)
+        if b.sub(a).cross(c.sub(a)) < 0.0 { return true }
+        let twice = false
+        cover(a, b, c, chart.size, { x, y =>
+            let at = (y * chart.size.w + x).to_u64()
+            if covered[at] { twice = true }
+            covered[at] = true
+        })
+        if twice { return true }
+    }
+    false
+}
+
+/// Call `texel` for every texel of a `size` region whose centre lies in the triangle. Centres on a shared
+/// edge go to one side only (top-left rule), so neighbours never both claim one.
+pub fn cover(a: ig.math.Vec2, b: ig.math.Vec2, c: ig.math.Vec2, size: Size, texel: |u32, u32| -> ()) {
+    let low = a.min(b).min(c)
+    let high = a.max(b).max(c)
+    let area = b.sub(a).cross(c.sub(a))
+    if area.abs() < 1e-12 { return }
+    let s: f32 = if area > 0.0 { 1.0 } else { -1.0 }
+    for y in low.y.floor().max(0.0).to_u32()..std.num.min(high.y.ceil().max(0.0).to_u32(), size.h) {
+        for x in low.x.floor().max(0.0).to_u32()..std.num.min(high.x.ceil().max(0.0).to_u32(), size.w) {
+            let p = ig.math.vec2(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            if left_of(a, b, p, s) && left_of(b, c, p, s) && left_of(c, a, p, s) { texel(x, y) }
+        }
+    }
+}
+
+/// Whether `p` is on the inner side of the edge, or on the edge and the edge is a left or top one.
+@inline
+priv fn left_of(from: ig.math.Vec2, to: ig.math.Vec2, p: ig.math.Vec2, s: f32) -> bool {
+    let along = to.sub(from)
+    let e = (along.x * (p.y - from.y) - along.y * (p.x - from.x)) * s
+    e > 0.0 || (e == 0.0 && (along.y * s > 0.0 || (along.y == 0.0 && along.x * s < 0.0)))
+}
+
+/// The chart's triangles split across its longer projected extent, at the median triangle.
+priv fn Sheet.split(s: Sheet, chart: Chart) -> (Vec<u64>, Vec<u64>) {
+    let (low, high) = s.extent(chart)
+    let axis = if high.x - low.x >= high.y - low.y { chart.u } else { chart.v }
+    let keyed: Vec<(f32, u64)> = []
+    for t in chart.triangles {
+        let corners = s.triangles[t]
+        let sum = s.positions[corners.a.to_u64()].add(s.positions[corners.b.to_u64()])
+        keyed.push((sum.add(s.positions[corners.c.to_u64()]).over(3.0).dot(axis), t))
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let half = keyed.len() / 2
+    ([k.1 for k in keyed.view_of()[0..half]], [k.1 for k in keyed.view_of()[half..]])
+}

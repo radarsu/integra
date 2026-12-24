@@ -9,7 +9,8 @@
 //! - multisampled attachments resolve with `blitFramebuffer` at the end of the pass, and
 //!   attachments stored with `Discard` are invalidated;
 //! - every draw is instanced (ANGLE ignores the instance divisor of non-instanced draws), with
-//!   the `first_instance` uniform set for shaders that read the instance index;
+//!   the `first_instance` uniform set for shaders that read the instance index (a first instance and
+//!   a base vertex move where the vertex buffers are read from: `vertex.rs`);
 //! - texture views bind their texture with `TEXTURE_BASE_LEVEL`/`TEXTURE_MAX_LEVEL` from their
 //!   mip range, and each texture unit gets the sampler its program pairs it with.
 
@@ -119,31 +120,14 @@ fn run_list(gl: &glow::Context, rt: &mut Runtime, list: &CommandList, pass: &mut
                     gl.draw_arrays_instanced(p.topology, first_vertex as i32, count as i32, instances as i32);
                 }
             }
-            Command::DrawIndexed { index_type, count, offset, base_vertex, first_instance, instances } => {
+            Command::DrawIndexed { index_type, count, offset, first_instance, instances } => {
                 let Some(p) = pipeline else { continue };
                 if !set_first_instance(gl, p, first_instance) {
                     continue;
                 }
                 // SAFETY: as for `Draw`, with the index buffer bound in the vertex array.
                 unsafe {
-                    if base_vertex == 0 {
-                        gl.draw_elements_instanced(
-                            p.topology,
-                            count as i32,
-                            index_type,
-                            offset as i32,
-                            instances as i32,
-                        );
-                    } else {
-                        gl.draw_elements_instanced_base_vertex(
-                            p.topology,
-                            count as i32,
-                            index_type,
-                            offset as i32,
-                            instances as i32,
-                            base_vertex,
-                        );
-                    }
+                    gl.draw_elements_instanced(p.topology, count as i32, index_type, offset as i32, instances as i32);
                 }
             }
             Command::Bundle(index) => {
@@ -315,13 +299,6 @@ fn attach(gl: &glow::Context, point: u32, attachment: Attachment, samples: u8) {
                 (glow::TEXTURE_2D, _) => {
                     gl.framebuffer_texture_2d(target, point, glow::TEXTURE_2D, Some(raw), level as i32)
                 }
-                (glow::TEXTURE_CUBE_MAP, layer) => gl.framebuffer_texture_2d(
-                    target,
-                    point,
-                    glow::TEXTURE_CUBE_MAP_POSITIVE_X + layer.unwrap_or(0),
-                    Some(raw),
-                    level as i32,
-                ),
                 (_, layer) => {
                     gl.framebuffer_texture_layer(target, point, Some(raw), level as i32, layer.unwrap_or(0) as i32)
                 }
@@ -435,7 +412,8 @@ fn copy(gl: &glow::Context, rt: &mut Runtime, copy: &Copy) {
         }
         Copy::BufferToTexture { src, layout, dst, size } => {
             let desc = describe_texture_format(dst.format);
-            if let Some(blocks) = BlockLayout::new(dst.format, size, layout) {
+            if dst.format.is_compressed() {
+                let blocks = BlockLayout::new(dst.format, size, layout).expect("a compressed format has one aspect");
                 state.pixel_buffer(gl, glow::PIXEL_UNPACK_BUFFER, Some(src));
                 state.bind_texture(gl, SCRATCH_UNIT, dst.target, dst.raw);
                 for upload in blocks.buffer_uploads() {
@@ -531,13 +509,8 @@ fn copy(gl: &glow::Context, rt: &mut Runtime, copy: &Copy) {
                             size.height as i32,
                         );
                     } else {
-                        let target = if dst.target == glow::TEXTURE_CUBE_MAP {
-                            glow::TEXTURE_CUBE_MAP_POSITIVE_X + dst.origin.z + z
-                        } else {
-                            dst.target
-                        };
                         gl.copy_tex_sub_image_2d(
-                            target,
+                            dst.target,
                             dst.level as i32,
                             dst.origin.x as i32,
                             dst.origin.y as i32,
@@ -598,13 +571,8 @@ pub(crate) fn sub_image(
                 data,
             );
         } else {
-            let target = if region.target == glow::TEXTURE_CUBE_MAP {
-                glow::TEXTURE_CUBE_MAP_POSITIVE_X + origin.z
-            } else {
-                region.target
-            };
             gl.tex_sub_image_2d(
-                target,
+                region.target,
                 region.level as i32,
                 origin.x as i32,
                 origin.y as i32,

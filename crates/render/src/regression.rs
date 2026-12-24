@@ -7,6 +7,7 @@ use super::*;
 mod clouds;
 mod ground;
 mod inset;
+mod kept;
 mod materials;
 mod meshes;
 mod passes;

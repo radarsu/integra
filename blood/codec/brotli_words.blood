@@ -1,0 +1,186 @@
+/// Finding Brotli's dictionary words in what is being compressed.
+namespace ig.codec
+
+/// A dictionary word that may begin at a place, as `length | index << 5`. Zero is none, for no word
+/// has no letters.
+priv struct WordHash {
+    /// Two words for each hash of their first four letters.
+    slots: Vec<u16>
+}
+
+priv const WORD_HASH_BITS: u32 = 14
+priv const HASH_FACTOR: u32 = 0x1e35_a7bd
+priv const SHORTEST_WORD: u64 = 4
+priv const LONGEST_WORD: u64 = 24
+
+@inline
+priv fn hash_4(x: u32, bits: u32) -> u64 { (x.wrapping_mul(HASH_FACTOR) >> (32 - bits)).to_u64() }
+
+/// Where in [[WORDS]] the word of `length` letters with this index begins.
+@inline
+priv fn word_start(length: u64, index: u64) -> u64 { WORDS_AT[length] + index * length }
+
+/// The two first words of each hash, short ones before long and frequent ones before rare.
+priv fn word_hash() -> WordHash {
+    let slots: Vec<u16> = Vec.filled(2 << WORD_HASH_BITS.to_u64(), 0u16)
+    for length in SHORTEST_WORD..LONGEST_WORD + 1 {
+        for index in 0..1u64 << WORD_BITS[length].to_u64() {
+            let at = hash_4(std.bytes.load_u32_le(WORDS, word_start(length, index)), WORD_HASH_BITS) * 2
+            let entry = (length | index << 5).to_u16()
+            if slots[at] == 0 { slots[at] = entry } else if slots[at + 1] == 0 { slots[at + 1] = entry }
+        }
+    }
+    WordHash { slots }
+}
+
+/// How many bytes `a` and `b` have in common at their start, at most `most`.
+@inline
+priv fn common_length(data: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= most {
+        let differ = std.bytes.load_u64_le(data, a + n) ^ std.bytes.load_u64_le(data, b + n)
+        if differ != 0 { return n + (differ.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while n < most && data[a + n] == data[b + n] { n += 1 }
+    n
+}
+
+/// Where a word may be written in some case, for [[WordIndex]].
+@derive(Copy)
+priv struct WordEntry { length: u8, case: WordCase, index: u16 }
+
+/// Every dictionary word in every case, by the hash of its first four letters.
+priv struct WordIndex {
+    /// Where each hash's entries begin in `entries`, and one more for the end.
+    starts: Vec<u32>
+    entries: Vec<WordEntry>
+}
+
+priv const WORD_INDEX_BITS: u32 = 15
+
+/// A lower-case letter's capital, as the format has it: in two- and three-byte UTF-8 letters another
+/// bit is what tells the cases apart.
+priv fn capitalize(mut letters: [u8], at: u64, end: u64) -> u64 {
+    let c = letters[at]
+    if c < 0xc0 {
+        if c >= 'a' && c <= 'z' { letters[at] = c ^ 32 }
+        return 1
+    }
+    if c < 0xe0 {
+        if at + 1 < end { letters[at + 1] = letters[at + 1] ^ 32 }
+        return 2
+    }
+    if at + 2 < end { letters[at + 2] = letters[at + 2] ^ 5 }
+    3
+}
+
+/// Writes a word in its case to `letters`.
+priv fn write_word(mut letters: [u8], length: u64, index: u64, case: WordCase) {
+    let start = word_start(length, index)
+    std.slice.copy_from(mut letters[0..length], WORDS[start..start + length])
+    if case is .Plain { return }
+    let at = capitalize(mut letters, 0, length)
+    if case is .Capital { return }
+    while at < length { at += capitalize(mut letters, at, length) }
+}
+
+priv fn word_index() -> WordIndex {
+    let hashed: Vec<(u32, WordEntry)> = Vec.with_capacity(40_000)
+    let cases: [WordCase; 3] = [.Plain, .Capital, .Capitals]
+    let letters: [u8; 24] = [0; 24]
+    for length in SHORTEST_WORD..LONGEST_WORD + 1 {
+        for index in 0..1u64 << WORD_BITS[length].to_u64() {
+            for case in cases {
+                write_word(mut letters, length, index, case)
+                let hash = hash_4(std.bytes.load_u32_le(letters, 0), WORD_INDEX_BITS).to_u32()
+                hashed.push((hash, WordEntry { length: length.to_u8(), case, index: index.to_u16() }))
+            }
+        }
+    }
+    let starts: Vec<u32> = Vec.filled((1 << WORD_INDEX_BITS.to_u64()) + 1, 0u32)
+    for x in hashed { starts[x.0.to_u64() + 1] += 1 }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let next = starts.clone()
+    let entries: Vec<WordEntry> = Vec.filled(hashed.len(), WordEntry { length: 0, case: .Plain, index: 0 })
+    for x in hashed {
+        entries[next[x.0.to_u64()].to_u64()] = x.1
+        next[x.0.to_u64()] += 1
+    }
+    WordIndex { starts, entries }
+}
+
+/// The longest match a word with all its trimmings makes.
+priv const LONGEST_WORD_MATCH: u64 = 37
+priv const NO_WORD: u32 = 0xffff_ffff
+
+/// The best way the dictionary has to say the next bytes, for each number of them: the word's place
+/// in the format's order of them all, `<< 5`, and its length. [[NO_WORD]] is none.
+priv struct WordMatches { found: [u32; 38] = [NO_WORD; 38] }
+
+/// Looks up what the dictionary has for `data` at `at`, at least `least` and at most `most` bytes.
+/// Returns whether anything was found; `matches` must hold nothing before.
+priv fn find_words(index: WordIndex, data: [u8], at: u64, least: u64, most: u64, mut matches: WordMatches) -> bool {
+    let found = false
+    let first = data[at]
+    for opening in WORD_OPENINGS {
+        let skip = opening.before.len()
+        if skip > 0 && (first != opening.before.byte(0) || !starts_with(data, at, most, opening.before)) { continue }
+        if skip + SHORTEST_WORD > most { continue }
+        let hash = hash_4(std.bytes.load_u32_le(data, at + skip), WORD_INDEX_BITS)
+        let from = index.starts[hash].to_u64()
+        let to = index.starts[hash + 1].to_u64()
+        if from == to { continue }
+        for entry in index.entries.view_of()[from..to] {
+            if match_word(entry, opening, data, at, least, most, mut matches) { found = true }
+        }
+    }
+    found
+}
+
+priv fn starts_with(data: [u8], at: u64, most: u64, text: str) -> bool {
+    let n = text.len()
+    if n > most { return false }
+    for i in 0..n { if data[at + i] != text.byte(i) { return false } }
+    true
+}
+
+/// Notes everything `entry` can say after `opening`.
+priv fn match_word(
+    entry: WordEntry, opening: WordOpening, data: [u8], at: u64, least: u64, most: u64, mut matches: WordMatches,
+) -> bool {
+    let length = entry.length.to_u64()
+    let skip = opening.before.len()
+    let start = at + skip
+    let room = std.num.min(most - skip, length)
+    let letters: [u8; 24] = [0; 24]
+    write_word(mut letters, length, entry.index.to_u64(), entry.case)
+    let same: u64 = 0
+    while same < room && letters[same] == data[start + same] { same += 1 }
+    let bits = WORD_BITS[length]
+    let found = false
+    if skip == 0 && entry.case is .Plain {
+        // The word with up to nine letters off its end.
+        let from = std.num.max(least, if length > 9 { length - 9 } else { 0 })
+        for n in from..std.num.min(same, length - 1) + 1 {
+            note_word(mut matches, n, SHORTENED[length - n], entry, bits)
+            found = true
+        }
+    }
+    if same < length { return found }
+    for i in opening.from..opening.to {
+        let form = WORD_FORMS[i]
+        if form.case != entry.case { continue }
+        let n = skip + length + form.after.len()
+        if n < least || !starts_with(data, start + length, most - skip - length, form.after) { continue }
+        note_word(mut matches, n, form.id, entry, bits)
+        found = true
+    }
+    found
+}
+
+@inline
+priv fn note_word(mut matches: WordMatches, n: u64, form: u32, entry: WordEntry, bits: u32) {
+    let place = entry.index.to_u32() + (form << bits)
+    matches.found[n] = std.num.min(matches.found[n], place << 5 | entry.length.to_u32())
+}

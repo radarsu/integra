@@ -1,0 +1,112 @@
+/// What of a frame's effects is made on the CPU for the shaders, and what the GPU makes of an emitter, held to what
+/// the CPU makes of it. `gpu-run --cpu -- blood test render/effects/vfx_draw_tests.blood`.
+namespace ig.render
+
+test "a ribbon is two triangles a segment, each vertex knowing its side and the line" {
+    let points: Vec<RibbonPoint> = [
+        .{ position: ig.math.vec3(i.to_f32(), 0.0, 0.0), width: 0.5, color: vec4(1.0, 1.0, 1.0, 1.0), u: i.to_f32() }
+        for i: u32 in 0..4
+    ]
+    let bytes: Vec<u8> = Vec.filled(3 * 6 * RIBBON_BYTES, 0u8)
+    let ribbon = VfxRibbon { first: 0, count: 4, material: 2 }
+    assert put_ribbon(ribbon, points, mut bytes, 0) == bytes.len()
+    let words = words_of(bytes)
+    let sides: Vec<f32> = []
+    for v: u64 in 0..18 {
+        let at = v * RIBBON_BYTES / 4
+        assert words[at + 16] == 2 && std.f32.from_bits(words[at + 4]) > 0.0
+        // Where it is and how far along it says so.
+        assert words[at] == words[at + 7] && std.f32.from_bits(words[at + 3]) == 0.5
+        sides.push(std.f32.from_bits(words[at + 15]))
+    }
+    for segment: u64 in 0..3 { assert sides[segment * 6..segment * 6 + 6] == [-1.0f32, 1.0, 1.0, -1.0, 1.0, -1.0] }
+}
+
+/// Words of a sprite as the GPU holds it, and where its size, its book and its seed are.
+priv const SPRITE_WORDS: u64 = 20
+priv const SPRITE_SIZE: u64 = 3
+priv const SPRITE_BOOK: u64 = 12
+priv const SPRITE_SEED: u64 = 17
+
+/// Where each sprite of `words` starts, those of size nothing left out, in the order of their seeds.
+priv fn by_seed(words: [u32]) -> Vec<u64> {
+    let keys: Vec<(u32, u32, u64)> = []
+    for i in 0..words.len() / SPRITE_WORDS {
+        let at = i * SPRITE_WORDS
+        if std.f32.from_bits(words[at + SPRITE_SIZE]) > 0.0 { keys.push((words[at + SPRITE_SEED], words[at], at)) }
+    }
+    keys.sort()
+    [key.2 for key in keys]
+}
+
+/// A fountain with room for `alive` particles at once, more than a workgroup sorts where they are over a thousand.
+priv fn fountain(alive: u32) -> VfxEmitter {
+    let rate = alive.to_f32() / 1.2
+    VfxEmitter {
+        origin: ig.math.vec3(0.2, 0.8, 0.4), age: 3.0, rate, newest: (3.0 * rate).to_u32(), rates: alive, seed: 77
+        life: .{ x: 0.7, y: 1.2 }, speed: .{ x: 0.5, y: 1.5 }, radius: 0.3, spread: 0.5
+        gravity: .{ x: 0.0, y: -1.0, z: 0.0 }, size_random: .{ x: 0.5, y: 1.0 }, spin: .{ x: 0.0, y: 6.0 }
+        color: ig.math.vec3(0.5, 0.4, 0.3), color_end: ig.math.vec3(0.2, 0.2, 0.2), book: 0, curves: 1, frame_span: 16.0
+    }
+}
+
+test "emitters expanded on the gpu are the cpu's sprite by sprite, a big one dealt out in chunks" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let m = all_made()
+        m.emitters.push(fountain(3000))
+        let s = overlay_stage(Settings { fill: 1.0e6, ..plain_settings() })?
+        let _ = s.look_vfx(shot("emitters"), .{
+            sprites: [], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: m.emitters, rows: m.rows
+            volumes: [], decals: [], shattered: []
+        })
+        let v = s.overlays.vfx
+        assert v.emitted.len() == m.emitters.len() && v.gpu.len() == 1
+        let slots = v.gpu[0].sprites.len.to_u64()
+        assert v.emitted_depths.len() == slots
+        let made = read_words(mut s.core, v.gpu[0].sprites.buffer, slots * SPRITE_WORDS * 4)
+        let view = MADE_CAMERA.view(STAGE_SIZE.width.to_f32() / STAGE_SIZE.height.to_f32())
+        let next: u32 = 0
+        let most_chunks: u64 = 0
+        let worst: f32 = 0.0
+        for i in 0..v.emitted.len() {
+            let theirs: Vec<u32> = []
+            let chunks: u64 = 0
+            for chunk in v.chunks {
+                if chunk.emitter != i.to_u32() { continue }
+                chunks += 1
+                // One after another, none longer than a workgroup sorts.
+                assert chunk.base == next && chunk.count > 0 && chunk.count <= CHUNK
+                next += chunk.count
+                // What draws nothing first, then the farthest to the nearest.
+                let last = std.f32.INFINITY
+                let live = false
+                for slot in chunk.base.to_u64()..(chunk.base + chunk.count).to_u64() {
+                    let sprite = made[slot * SPRITE_WORDS..(slot + 1) * SPRITE_WORDS]
+                    if std.f32.from_bits(sprite[SPRITE_SIZE]) <= 0.0 { assert !live; continue }
+                    live = true
+                    let depth = pool_vec(sprite, 0).sub(view.eye).dot(view.forward)
+                    assert depth <= last + 1.0e-4
+                    last = depth
+                    for word in sprite { theirs.push(word) }
+                }
+            }
+            most_chunks = std.num.max(most_chunks, chunks)
+            let sprites: Vec<VfxSprite> = []
+            v.emitted[i].expand(m.rows, mut sprites)
+            let ours = words_of(packed_items(sprites))
+            assert !sprites.is_empty() && theirs.len() == ours.len()
+            let (a, b) = (by_seed(theirs), by_seed(ours))
+            assert a.len() == b.len()
+            for k in 0..a.len() {
+                assert theirs[a[k] + SPRITE_BOOK] == ours[b[k] + SPRITE_BOOK]
+                for w in 0..SPRITE_WORDS {
+                    if w == SPRITE_BOOK { continue }
+                    let (got, want) = (std.f32.from_bits(theirs[a[k] + w]), std.f32.from_bits(ours[b[k] + w]))
+                    worst = worst.max((got - want).abs() / (1.0 + want.abs()))
+                }
+            }
+        }
+        assert next.to_u64() == slots && most_chunks == 3 && worst <= 2.0e-4
+        s.close()
+    }
+}

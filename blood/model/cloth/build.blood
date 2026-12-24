@@ -1,0 +1,660 @@
+/// Cloth at bake: panels of particles from the recipe's pieces, their constraints, their pins'
+/// skinning (from the body under them), what they collide with (capsules derived from the skeleton and
+/// the body, and the recipe's gear) with the sides of thin gear each particle keeps to, and the render
+/// vertices (two sides) that join the model's mesh.
+///
+/// Each piece is a grid of particles about `spacing` apart. Those within `pin` metres of its attached edge
+/// are **pins**, skinned like the body surface nearest them, so a sleeve's shoulder seam moves with the
+/// body. The rest are simulated, held by distance constraints (structure, shear across each quad, bending
+/// as skip-one distances), a long-range attachment to the pin above them, a reach they never stray past
+/// and collisions with:
+///
+/// - **body capsules**, rough, so a particle never gets one it starts inside of (the author's rest shape
+///   wins);
+/// - **gear** (parts flagged `"collider": true`), each its own shape riding its bone. Exact shapes, so a
+///   particle starting inside a solid one is a recipe error (reported; it ignores that collider). A thin
+///   box (a blade, a plate) has two sides and cloth keeps to the one it is on, past where a piece runs
+///   through it at rest to the side its pins are on (also reported).
+namespace ig.model
+
+/// Body surface this close to gear (metres) is the gear's: it does not size the body capsules.
+priv const GEAR_SURFACE: f32 = 0.012
+
+/// Cloth for a model, before it joins the mesh.
+pub struct BuiltCloth {
+    /// Everything but `first_vertex`, `first_index` and `render` (set by [[finish_cloth]]).
+    pub cloth: Cloth = Cloth {}
+    /// Render vertices (flag [[CLOTH]]; their `centre` tags their particle until [[finish_cloth]]).
+    pub vertices: Vec<Vertex> = []
+    /// Triangles, indices into `vertices`.
+    pub indices: Vec<u32> = []
+    pub warnings: Vec<str> = []
+}
+
+/// One piece's particles at rest, row by row from its attached edge, which is `start` in the cloth.
+priv struct ClothSheet {
+    start: u32
+    points: Vec<ig.math.Vec3>
+    rows: u64
+    columns: u64
+    /// Whether it closes around.
+    closed: bool
+    /// How far each row is from the attached edge.
+    distances: Vec<f32>
+}
+
+@inline
+priv fn ClothSheet.at(s: ClothSheet, i: u64, j: u64) -> u32 {
+    s.start + (i * s.columns + if s.closed { j % s.columns } else { j }).to_u32()
+}
+
+/// Mean spacing between neighbours around the first row.
+priv fn ClothSheet.spacing(s: ClothSheet) -> f32 {
+    let n = if s.closed { s.columns } else { s.columns - 1 }
+    let sum = 0.0f32
+    for j in 0..n { sum += s.points[j].sub(s.points[(j + 1) % s.columns]).length() }
+    (sum / n.to_f32()).max(1e-3)
+}
+
+/// Gear cloth collides with, and its part's name.
+priv struct GearPart { collider: Collider, name: str }
+
+/// Build the cloth of `pieces` over `body` (the baked surface so far: parts and imported meshes, no hair).
+/// `parts` flagged as colliders are its gear.
+pub fn build_cloth(pieces: [Piece], parts: [Part], decals: [Decal], skeleton: Skeleton, body: [Vertex]) -> BuiltCloth {
+    let built = BuiltCloth {}
+    let materials: Vec<u8> = []
+    let sheets: Vec<ClothSheet> = []
+    let at = [v.position for v in body]
+    let skin = SkinLookup { body: body.to_vec(), cells: cells_of(at, SKIN_CELL) }
+    for piece in pieces {
+        let sheet = piece.sheet(built.cloth.particles.len().to_u32())
+        if built.cloth.particles.len() + sheet.points.len() > MAX_PARTICLES {
+            built.warnings.push(
+                "cloth `${piece.name}`: over $MAX_PARTICLES particles in all; dropped (raise its `spacing`)",
+            )
+            continue
+        }
+        built.cloth.add_piece(piece, sheet, skin, skeleton)
+        materials.push(piece.material)
+        sheets.push(sheet)
+    }
+    let cloth = std.mem.replace(mut built.cloth, Cloth {})
+    cloth.prepare_normals()
+    let gear = cloth.collide(parts, skeleton, body, mut built.warnings)
+    cloth.meet(sheets, gear, mut built.warnings)
+
+    // An outer side over each particle and an inner side behind it.
+    let positions = [p.rest for p in cloth.particles]
+    let normals: Vec<ig.math.Vec3> = Vec.filled(positions.len(), ig.math.Vec3.ZERO)
+    cloth.normals(positions, mut normals)
+    let n = positions.len().to_u32()
+    for inner in [false, true] {
+        for k in 0..positions.len() {
+            let p = cloth.particles[k]
+            let material = materials[p.piece.to_u64()]
+            let normal = if inner { normals[k].neg() } else { normals[k] }
+            let position = p.rest.add_scaled(normal, cloth.pieces[p.piece.to_u64()].params.thickness * 0.5)
+            let shown: Option<(u8, ig.math.Vec2, f32)> = if inner {
+                .None
+            } else {
+                decal_at(decals, position, normal, material)
+            }
+            let (decal, decal_uv, decal_fade) = shown ?? (NO_DECAL, ig.math.Vec2.ZERO, 0.0f32)
+            built.vertices.push(Vertex {
+                position,
+                normal,
+                joints: p.joints,
+                weights: p.weights,
+                decal_uv,
+                decal_fade,
+                material: material.to_u32() | decal.to_u32() << 8 | CLOTH,
+                centre: ig.math.vec3(k.to_f32(), if inner { 1.0 } else { 0.0 }, CLOTH_TAG),
+            })
+        }
+    }
+    for t in cloth.triangles { for k in [t.a, t.b, t.c] { built.indices.push(k) } }
+    for t in cloth.triangles { for k in [t.a, t.c, t.b] { built.indices.push(k + n) } }
+    built.cloth = cloth
+    built
+}
+
+/// Marks a cloth vertex's `centre` as holding its particle (x) and side (y) until [[finish_cloth]].
+priv const CLOTH_TAG: f32 = -12345.0
+
+/// After the model's textures are made (which may split, copy and reorder vertices): move the cloth
+/// vertices and triangles to the end, record which particle each vertex shows, express its tangent in the
+/// particle's frame and give it its particle's centre of rotation.
+pub fn finish_cloth(mut cloth: Cloth, mut vertices: Vec<Vertex>, mut indices: Vec<u32>) {
+    let remap: Vec<u32> = Vec.filled(vertices.len(), 0)
+    let ordered: Vec<Vertex> = Vec.with_capacity(vertices.len())
+    for pass in [false, true] {
+        if pass { cloth.first_vertex = ordered.len().to_u32() }
+        for i in 0..vertices.len() {
+            let v = vertices[i]
+            if (v.material & CLOTH != 0 && v.centre.z == CLOTH_TAG) != pass { continue }
+            remap[i] = ordered.len().to_u32()
+            ordered.push(v)
+        }
+    }
+    vertices = ordered
+    let body: Vec<u32> = Vec.with_capacity(indices.len())
+    let worn: Vec<u32> = []
+    for t in 0..indices.len() / 3 {
+        let first = remap[indices[t * 3].to_u64()]
+        for k in 0u64..3 {
+            let to = remap[indices[t * 3 + k].to_u64()]
+            if first >= cloth.first_vertex { worn.push(to) } else { body.push(to) }
+        }
+    }
+    cloth.first_index = body.len().to_u32()
+    body.append_copy(worn)
+    indices = body
+
+    let positions = [p.rest for p in cloth.particles]
+    let normals: Vec<ig.math.Vec3> = Vec.filled(positions.len(), ig.math.Vec3.ZERO)
+    cloth.normals(positions, mut normals)
+    cloth.render.clear()
+    for i in cloth.first_vertex.to_u64()..vertices.len() {
+        let v = vertices[i]
+        let particle = v.centre.x.to_u32()
+        let p = cloth.particles[particle.to_u64()]
+        let (x, y, z) = particle_axes(p, positions, normals, particle.to_u64())
+        let t = ig.math.vec3(v.tangent.x, v.tangent.y, v.tangent.z)
+        cloth.render.push(RenderVertex {
+            particle, inner: v.centre.y > 0.5, tangent: ig.math.vec3(t.dot(x), t.dot(y), t.dot(z)),
+        })
+        vertices[i].centre = p.centre
+    }
+}
+
+/// A piece's rest particles; the first is particle `start` of the cloth.
+priv fn Piece.sheet(piece: Piece, start: u32) -> ClothSheet {
+    let spacing = piece.spacing
+    let points: Vec<ig.math.Vec3> = []
+    let distances: Vec<f32> = []
+    match piece.panel {
+        .Tube { a, b, r, rb, arc, facing } => {
+            let d = b.sub(a)
+            let length = d.length().max(1e-4)
+            let axis = d.over(length)
+            let front = facing.sub(axis.scale(facing.dot(axis))).normalize_or_zero()
+            if front == ig.math.Vec3.ZERO { front = ig.math.Vec3.UP.sub(axis.scale(axis.y)).normalize_or_zero() }
+            let side = front.cross(axis)
+            let closed = arc.is_none()
+            let ends = arc ?? ig.math.vec2(-std.f32.PI, std.f32.PI)
+            let turn = ends.y - ends.x
+            let span = (perimeter(r) + perimeter(rb)) * 0.5 * turn.abs() / std.f32.TAU
+            let around = (span / spacing).round().to_u64()
+            let columns = if closed { std.num.max(around, 6) } else { std.num.max(around + 1, 2) }
+            let rows = std.num.max((length / spacing).round().to_u64() + 1, 2)
+            for i in 0..rows {
+                let u = i.to_f32() / (rows - 1).to_f32()
+                let c = a.add_scaled(d, u)
+                let wide = r.lerp(rb, u)
+                distances.push(length * u)
+                for j in 0..columns {
+                    let t = if closed {
+                        ends.x + std.f32.TAU * j.to_f32() / columns.to_f32()
+                    } else {
+                        ends.x + turn * j.to_f32() / (columns - 1).to_f32()
+                    }
+                    points.push(c.on(side, wide.x * libm_sin(t), front, wide.y * libm_cos(t)))
+                }
+            }
+            ClothSheet { start, points, rows, columns, closed, distances }
+        }
+        .Strip { along, width, width_end, facing } => {
+            // The curve resampled evenly by arc length.
+            let lengths: Vec<f32> = [0.0]
+            for k in 1..along.len() { lengths.push(lengths[k - 1] + along[k].sub(along[k - 1]).length()) }
+            let total = lengths[lengths.len() - 1].max(1e-4)
+            let rows = std.num.max((total / spacing).round().to_u64() + 1, 2)
+            let columns = std.num.max((width.max(width_end) / spacing).round().to_u64() + 1, 2)
+            let h = total / (rows - 1).to_f32() * 0.5
+            for i in 0..rows {
+                let u = i.to_f32() / (rows - 1).to_f32()
+                let s = total * u
+                let c = place_along(along, lengths, s)
+                let ahead = place_along(along, lengths, (s + h).min(total))
+                let tangent = ahead.sub(place_along(along, lengths, (s - h).max(0.0))).normalize_or_zero()
+                let across = tangent.cross(facing).normalize_or_zero()
+                if across == ig.math.Vec3.ZERO { across = tangent.cross(ig.math.Vec3.Z).normalize_or_zero() }
+                let w = width + (width_end - width) * u
+                distances.push(s)
+                for j in 0..columns {
+                    points.push(c.add_scaled(across, w * (j.to_f32() / (columns - 1).to_f32() - 0.5)))
+                }
+            }
+            ClothSheet { start, points, rows, columns, closed: false, distances }
+        }
+    }
+}
+
+/// The length around an ellipse of these radii (Ramanujan).
+priv fn perimeter(r: ig.math.Vec2) -> f32 {
+    let e = (r.x - r.y) / (r.x + r.y).max(1e-6)
+    let h = e * e
+    std.f32.PI * (r.x + r.y) * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()))
+}
+
+/// The place `s` metres along a curve, whose points are at `lengths`.
+priv fn place_along(curve: [ig.math.Vec3], lengths: [f32], s: f32) -> ig.math.Vec3 {
+    let k = std.num.max(lengths.find_index({ l => l >= s }) ?? lengths.len() - 1, 1)
+    let span = (lengths[k] - lengths[k - 1]).max(1e-6)
+    curve[k - 1].lerp(curve[k], ((s - lengths[k - 1]) / span).clamp(0.0, 1.0))
+}
+
+/// A piece's particles, constraints and triangles.
+priv fn Cloth.add_piece(mut c: Cloth, piece: Piece, sheet: ClothSheet, skin: SkinLookup, skeleton: Skeleton) {
+    let p = piece.params
+    let points = sheet.points.view_of()
+    let distances = sheet.distances.view_of()
+    let (rows, columns, closed) = (sheet.rows, sheet.columns, sheet.closed)
+    // Pins: the rows within `pin` of the attached edge (the first row at least).
+    let past = distances.find_index({ d => d > piece.pin.max(1e-4) }) ?? rows
+    let pinned = std.num.max(past, 1)
+    let dv = (distances[rows - 1] / (rows - 1).to_f32()).max(1e-3)
+    let inv_mass = 1.0 / (p.mass * sheet.spacing() * dv).max(1e-6)
+    for i in 0..rows {
+        let anchor_row = std.num.min(i, pinned - 1)
+        for j in 0..columns {
+            let rest = points[i * columns + j]
+            let (joints, weights, centre) = skin.at(skeleton, piece.bone, rest)
+            let ahead = j + 1 < columns || closed
+            let anchor_length = 0.0f32
+            for k in anchor_row..i {
+                anchor_length += points[(k + 1) * columns + j].sub(points[k * columns + j]).length()
+            }
+            c.particles.push(Particle {
+                rest,
+                joints,
+                weights,
+                centre,
+                inv_mass: if i < pinned { 0.0 } else { inv_mass },
+                reach: p.reach * (distances[i] - distances[pinned - 1]).max(0.0),
+                anchor: sheet.at(anchor_row, j),
+                anchor_length,
+                frame: if ahead { sheet.at(i, j + 1) } else { sheet.at(i, j - 1) },
+                frame_sign: if ahead { 1.0 } else { -1.0 },
+                piece: c.pieces.len().to_u16(),
+                colliders: [NO_COLLIDER; 8],
+                sides: 0,
+            })
+        }
+    }
+    // Constraints, row by row from the pins outwards (Gauss-Seidel carries corrections down).
+    let wrap = if closed { columns } else { columns - 1 }
+    let skip = if columns < 3 { 0 } else if closed { columns } else { columns - 2 }
+    for i in 0..rows {
+        for j in 0..wrap { c.tie(sheet.at(i, j), sheet.at(i, j + 1), p.stiffness) }
+        if i > 0 {
+            for j in 0..columns { c.tie(sheet.at(i - 1, j), sheet.at(i, j), p.stiffness) }
+            for j in 0..wrap {
+                c.tie(sheet.at(i - 1, j), sheet.at(i, j + 1), p.shear)
+                c.tie(sheet.at(i - 1, j + 1), sheet.at(i, j), p.shear)
+            }
+        }
+        for j in 0..skip { c.tie(sheet.at(i, j), sheet.at(i, j + 2), p.bend) }
+        if i > 1 {
+            for j in 0..columns { c.tie(sheet.at(i - 2, j), sheet.at(i, j), p.bend) }
+        }
+    }
+    // Triangles, wound outwards (away from a tube's axis, towards a strip's facing).
+    let first = c.triangles.len()
+    let score = 0.0f32
+    for i in 0..rows - 1 {
+        for j in 0..wrap {
+            let (a, b) = (sheet.at(i, j), sheet.at(i, j + 1))
+            let across = sheet.at(i + 1, j + 1)
+            let two = [ig.math.Triangle { a, b, c: across }, ig.math.Triangle { a, b: across, c: sheet.at(i + 1, j) }]
+            for t in two {
+                score += sign(piece.outward(
+                    points[(t.a - sheet.start).to_u64()],
+                    points[(t.b - sheet.start).to_u64()],
+                    points[(t.c - sheet.start).to_u64()],
+                ))
+                c.triangles.push(t)
+            }
+        }
+    }
+    if score < 0.0 {
+        let end = c.triangles.len()
+        for k in first..end {
+            let t = c.triangles[k]
+            c.triangles[k] = ig.math.Triangle { a: t.a, b: t.c, c: t.b }
+        }
+    }
+    c.pieces.push(PieceInfo {
+        name: piece.name.clone(), start: sheet.start, end: c.particles.len().to_u32(), params: p,
+    })
+}
+
+/// Hold two particles as far apart as they are at rest.
+priv fn Cloth.tie(mut c: Cloth, a: u32, b: u32, stiffness: f32) {
+    let pa = c.particles[a.to_u64()]
+    let pb = c.particles[b.to_u64()]
+    if (pa.inv_mass == 0.0 && pb.inv_mass == 0.0) || stiffness <= 0.0 { return }
+    c.constraints.push(Constraint { a, b, rest: pa.rest.sub(pb.rest).length(), stiffness })
+}
+
+/// How much a triangle of the piece faces out.
+priv fn Piece.outward(piece: Piece, a: ig.math.Vec3, b: ig.math.Vec3, c: ig.math.Vec3) -> f32 {
+    let n = b.sub(a).cross(c.sub(a))
+    match piece.panel {
+        .Tube { a: from, b: to, .. } => {
+            let axis = to.sub(from).normalize_or_zero()
+            let rel = a.add(b).add(c).over(3.0).sub(from)
+            n.dot(rel.sub(axis.scale(rel.dot(axis))))
+        }
+        .Strip { facing, .. } => n.dot(facing)
+    }
+}
+
+/// The strongest bone of a vertex.
+@inline
+priv fn strongest_bone(v: Vertex) -> u8 {
+    let best = 0u64
+    for k in 1u64..4 { if v.weights[k] >= v.weights[best] { best = k } }
+    v.joints[best]
+}
+
+/// Nearest body vertex lookup.
+priv struct SkinLookup { body: Vec<Vertex>, cells: CellGrid }
+
+priv const SKIN_CELL: f32 = 0.04
+
+/// Skinning for a point near the body: the nearest surface on `bone`'s line moves it (its weights and
+/// centre of rotation); with none within half a metre, `bone` alone.
+priv fn SkinLookup.at(
+    s: SkinLookup,
+    skeleton: Skeleton,
+    bone: u64,
+    p: ig.math.Vec3,
+) -> ([u8; 4], [u8; 4], ig.math.Vec3) {
+    let c = cell_of(p, SKIN_CELL)
+    let nearest = std.f32.INFINITY
+    let best: Option<u64> = .None
+    for ring in 0i32..=12 {
+        for x in -ring..=ring {
+            for y in -ring..=ring {
+                // The shell only: inside it, just the two ends of the column.
+                let step = if x.abs() == ring || y.abs() == ring { 1 } else { 2 * ring }
+                let z = -ring
+                while z <= ring {
+                    let (from, to) = cells_row(s.cells, c.x + x, c.x + x, c.y + y, c.z + z)
+                    z += std.num.max(step, 1)
+                    for k in from..to {
+                        let i = s.cells.items[k].to_u64()
+                        let v = s.body[i]
+                        if !skeleton.lineal(strongest_bone(v).to_u64(), bone) { continue }
+                        let d = v.position.sub(p).length()
+                        if best.is_some() && !(d < nearest) { continue }
+                        nearest = d
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+        // Anything in a further ring is at least `ring` cells away.
+        if best.is_some() && nearest < ring.to_f32() * SKIN_CELL { break }
+    }
+    let .Some(i) = best else { return ([bone.to_u8(), 0, 0, 0], [255, 0, 0, 0], p) }
+    // Strongest bone first: the solver's cheap goals use it alone.
+    let v = s.body[i]
+    let joints = v.joints
+    let weights = v.weights
+    for from in 1u64..4 {
+        let k = from
+        while k > 0 && weights[k] > weights[k - 1] {
+            let (j, w) = (joints[k], weights[k])
+            joints[k] = joints[k - 1]
+            weights[k] = weights[k - 1]
+            joints[k - 1] = j
+            weights[k - 1] = w
+            k -= 1
+        }
+    }
+    (joints, weights, v.centre)
+}
+
+/// Capsules on the skeleton's bone segments (a sphere on bones without children), sized from the body
+/// surface skinned to each bone (but near `gear`, which is its surface): the radius six tenths of them are within, so
+/// they sit just inside the surface. The most of the body first.
+priv fn body_capsules(skeleton: Skeleton, body: [Vertex], gear: [GearPart]) -> Vec<Collider> {
+    let bones = skeleton.bones.view_of()
+    let by_bone: Vec<Vec<ig.math.Vec3>> = Vec.from_fn(bones.len(), { _i => [] })
+    for v in body {
+        if gear.any({ g => g.collider.shape.distance(v.position) < GEAR_SURFACE }) { continue }
+        let b = strongest_bone(v).to_u64()
+        if b < bones.len() { by_bone[b].push(v.position) }
+    }
+    let found: Vec<(u64, Collider)> = []
+    for i in 0..bones.len() {
+        let points = by_bone[i].view_of()
+        if points.len() < 24 { continue }
+        let from = bones[i].at
+        let children: Vec<ig.math.Vec3> = [
+            b.at for b in bones if b.parent == .Some(i) && b.at.sub(from).length() > 0.03
+        ]
+        if children.is_empty() {
+            let sum = ig.math.Vec3.ZERO
+            for p in points { sum = sum.add(p) }
+            let centre = sum.over(points.len().to_f32())
+            found.capsule(i, centre, centre, [p.sub(centre).length() for p in points])
+            continue
+        }
+        let distances: Vec<Vec<f32>> = Vec.from_fn(children.len(), { _k => [] })
+        for p in points {
+            let nearest = std.f32.INFINITY
+            let which = 0u64
+            let along = 0.0f32
+            for k in 0..children.len() {
+                let (q, t) = ig.math.closest_on_segment(from, children[k], p)
+                let d = p.distance(q)
+                if d < nearest {
+                    nearest = d
+                    which = k
+                    along = t
+                }
+            }
+            if along >= 0.1 && along <= 0.9 && nearest < 0.3 { distances[which].push(nearest) }
+        }
+        for k in 0..children.len() {
+            if distances[k].len() >= 12 { found.capsule(i, from, children[k], distances[k].clone()) }
+        }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    found.truncate(MAX_BODY_COLLIDERS)
+    [c for (_n, c) in found]
+}
+
+priv trait Capsules {
+    fn capsule(mut found: Self, bone: u64, a: ig.math.Vec3, b: ig.math.Vec3, move distances: Vec<f32>)
+}
+
+impl Capsules for Vec<(u64, Collider)> {
+    fn capsule(mut found: Vec<(u64, Collider)>, bone: u64, a: ig.math.Vec3, b: ig.math.Vec3, move distances: Vec<f32>) {
+        let n = distances.len()
+        distances.sort_by { a, b => a.cmp(b) }
+        let r = distances[n * 6 / 10]
+        if r < 0.02 { return }
+        let radius = r.min(0.25)
+        found.push((n, Collider { bone: bone.to_u8(), gear: false, shape: .Capsule { a, b, ra: radius, rb: radius } }))
+    }
+}
+
+/// A part's shape as a collider: spheres, capsules and cylinders longer than they are wide as capsules,
+/// boxes (their thinnest side made z) and discs (short cylinders) as rounded boxes, ellipsoids as they
+/// are; none for a torus.
+pub fn part_shape(part: Part) -> Option<ColliderShape> {
+    let (pivot, _r) = part.shape.bounding_sphere()
+    match part.shape {
+        .Sphere { c, r } => .Some(.Capsule { a: c, b: c, ra: r, rb: r })
+        .Ellipsoid { c, r } => .Some(.Ellipsoid { c, rotation: part.rotation, r })
+        .RoundCone { a, b, ra, rb } => .Some(.Capsule { a: part.turned(pivot, a), b: part.turned(pivot, b), ra, rb })
+        .Box { c, half, round } => {
+            let round = round.clamp(0.0, half.x.min(half.y).min(half.z))
+            let core = half.sub(ig.math.Vec3.splat(round))
+            // Turn the thinnest side to z: x→y→z→x is a third of a turn about (1, 1, 1).
+            let (turned, core) = if half.x <= half.y && half.x <= half.z {
+                (Quat { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }, ig.math.vec3(core.y, core.z, core.x))
+            } else if half.y <= half.z {
+                (Quat { x: -0.5, y: -0.5, z: -0.5, w: 0.5 }, ig.math.vec3(core.z, core.x, core.y))
+            } else {
+                (Quat.IDENTITY, core)
+            }
+            .Some(.Box { c, rotation: part.rotation.mul(turned), core, round })
+        }
+        .Cylinder { a, b, r, .. } => {
+            let from = part.turned(pivot, a)
+            let to = part.turned(pivot, b)
+            let length = to.sub(from).length()
+            let axis = to.sub(from).over(length.max(1e-9))
+            if length >= 2.0 * r {
+                return .Some(.Capsule { a: from.add_scaled(axis, r), b: to.sub(axis.scale(r)), ra: r, rb: r })
+            }
+            let h = length * 0.5
+            let rotation = Quat.from_rotation_arc(ig.math.Vec3.Z, axis)
+            .Some(.Box { c: from.add(to).scale(0.5), rotation, core: ig.math.vec3(r - h, r - h, 0.0), round: h })
+        }
+        .Torus { .. } => .None
+    }
+}
+
+/// Where the part's own rotation puts `p`.
+priv fn Part.turned(part: Part, pivot: ig.math.Vec3, p: ig.math.Vec3) -> ig.math.Vec3 {
+    part.rotation.rotate(p.sub(pivot)).add(pivot)
+}
+
+/// Give the cloth its colliders: capsules derived from the body around the gear (whose own surface is left
+/// out), then the gear, which is returned.
+priv fn Cloth.collide(
+    mut c: Cloth,
+    parts: [Part],
+    skeleton: Skeleton,
+    body: [Vertex],
+    mut warnings: Vec<str>,
+) -> Vec<GearPart> {
+    let gear: Vec<GearPart> = []
+    for part in parts {
+        if !part.collider { continue }
+        let .Some(shape) = part_shape(part) else { continue }
+        gear.push(GearPart {
+            collider: Collider { bone: part.bone.to_u8(), gear: true, shape },
+            name: part.name.clone(),
+        })
+    }
+    c.colliders = body_capsules(skeleton, body, gear)
+    let room = MAX_COLLIDERS - c.colliders.len()
+    if gear.len() > room {
+        let dropped = ""
+        for g in gear.view_of()[room..gear.len()] {
+            if !dropped.is_empty() { dropped.push("`, `") }
+            dropped.push(g.name)
+        }
+        warnings.push("over $MAX_COLLIDERS colliders: parts `$dropped` do not collide")
+        gear.truncate(room)
+    }
+    for g in gear { c.colliders.push(g.collider) }
+    gear
+}
+
+/// The few colliders each particle can meet as the body moves under it. Body capsules: those within its
+/// reach (at most a quarter metre: a limb swinging further through it is rare), but none it starts inside
+/// of. Gear after them (resolved last, so it wins): within its reach and a little more (gear rides another
+/// bone than the cloth, often), and thin boxes whichever side of them it is on; a particle starting inside
+/// solid gear ignores it (reported).
+priv fn Cloth.meet(mut c: Cloth, sheets: [ClothSheet], gear: [GearPart], mut warnings: Vec<str>) {
+    let sides = c.thin_sides(sheets, gear, mut warnings)
+    let first_gear = c.colliders.len() - gear.len()
+    let n = c.particles.len()
+    let inside: Vec<u64> = Vec.filled(gear.len() * c.pieces.len(), 0)
+    let near: Vec<(f32, u64)> = []
+    let worn: Vec<(f32, u64)> = []
+    for i in 0..n {
+        let p = c.particles[i]
+        if p.inv_mass == 0.0 { continue }
+        let thickness = c.pieces[p.piece.to_u64()].params.thickness
+        near.clear()
+        worn.clear()
+        for k in 0..c.colliders.len() {
+            let shape = c.colliders[k].shape
+            let d = shape.distance(p.rest)
+            if k < first_gear {
+                if d >= thickness * 0.5 && d < p.reach.min(0.25) + 0.06 { near.push((d, k)) }
+            } else if !shape.thin() && d < thickness * 0.5 {
+                inside[(k - first_gear) * c.pieces.len() + p.piece.to_u64()] += 1
+            } else if d.abs() < p.reach.min(0.3) + 0.12 {
+                worn.push((d.abs(), k))
+            }
+        }
+        near.sort_by { a, b => a.0.cmp(b.0) }
+        near.truncate(BODY_SLOTS)
+        worn.sort_by { a, b => a.0.cmp(b.0) }
+        near.append_copy(worn)
+        near.truncate(SLOTS)
+        for slot in 0..near.len() {
+            let k = near[slot].1
+            c.particles[i].colliders[slot] = k.to_u8()
+            if k >= first_gear && sides[(k - first_gear) * n + i] { c.particles[i].sides |= 1u8 << slot.to_u8() }
+        }
+    }
+    for k in 0..gear.len() {
+        for piece in 0..c.pieces.len() {
+            let count = inside[k * c.pieces.len() + piece]
+            if count == 0 { continue }
+            warnings.push(
+                "cloth `${c.pieces[piece].name}`: $count particles start inside collider `${gear[k].name}` and pass through it",
+            )
+        }
+    }
+}
+
+/// Which side of each thin gear box every particle keeps to (`[gear * particles + particle]`: true for its
+/// −z side). Down each column from the pins, the side is the one the cloth is on, and it changes only where
+/// the column passes the box's plane off its outline (round an edge or the tip); a column passing through the
+/// box (or a particle inside it) keeps the side it came from, and the piece is reported.
+priv fn Cloth.thin_sides(c: Cloth, sheets: [ClothSheet], gear: [GearPart], mut warnings: Vec<str>) -> Vec<bool> {
+    let n = c.particles.len()
+    let sides: Vec<bool> = Vec.filled(gear.len() * n, false)
+    for g in 0..gear.len() {
+        let shape = gear[g].collider.shape
+        if !shape.thin() { continue }
+        let .Box { c: centre, rotation, core, round } = shape else { continue }
+        let turned = rotation.conjugate()
+        for s in 0..sheets.len() {
+            let sheet = sheets[s]
+            let r = round + c.pieces[s].params.thickness
+            let through = 0u64
+            for j in 0..sheet.columns {
+                let before = ig.math.Vec3.ZERO
+                let negative = false
+                for i in 0..sheet.rows {
+                    let k = sheet.at(i, j).to_u64()
+                    let q = turned.rotate(c.particles[k].rest.sub(centre))
+                    if i == 0 {
+                        negative = q.z < 0.0
+                    } else if before.z < 0.0 != (q.z < 0.0) && q.z != 0.0 {
+                        if !over_box(before.lerp(q, before.z / (before.z - q.z)), core, r) { negative = q.z < 0.0 }
+                    }
+                    let wrong = q.z < 0.0 != negative || q.z.abs() < core.z + r
+                    if wrong && over_box(q, core, r) && c.particles[k].inv_mass > 0.0 { through += 1 }
+                    sides[g * n + k] = negative
+                    before = q
+                }
+            }
+            if through == 0 { continue }
+            warnings.push(
+                "cloth `${c.pieces[s].name}` passes through collider `${gear[g].name}` at rest: $through particles are kept to the side of its pins",
+            )
+        }
+    }
+    sides
+}
+
+/// Whether `q` (in the box's axes) is over its outline, grown by `r`.
+@inline
+priv fn over_box(q: ig.math.Vec3, core: ig.math.Vec3, r: f32) -> bool {
+    q.x.abs() < core.x + r && q.y.abs() < core.y + r
+}

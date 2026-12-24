@@ -1,0 +1,168 @@
+/// `terrain --settlement`: a town planned on a generated map, told of, drawn over the map's picture and handed to the
+/// 3D view. Its buildings are plain blocks: the plan is the recipe's, the look a game's own style.
+namespace ig.cli
+
+/// Plan the town of the recipe at `path` on the map's land: the land becomes the graded one and the props are
+/// scattered again off what the town built. How long each stage took joins the map's.
+fn GeneratedMap.settle(
+    mut g: GeneratedMap, path: str, core: Option<ig.math.Vec2>
+) -> ig.settlement.Settlement needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let recipe = town_recipe(path)?
+    let began = std.sys.Clock.now()
+    let last = began
+    let stages: Vec<(str, f64)> = []
+    let planned = ig.settlement.Settlement.plan_with(
+        g.terrain.land, recipe, ig.settlement.Style.blocks(), g.terrain.land.seed, core, { stage, _p =>
+        let now = std.sys.Clock.now()
+        let name = if stage is .AfterTown { "after-town" } else { std.text.ascii_lower_str(variant_name("$stage")) }
+        stages.push(("settlement.$name", (now - last).to_f64() / 1e6))
+        last = now
+    }) catch { why => fail Failed { why: "$path: ${why.message}" } }
+    let ig.settlement.Planned { land, town } = move planned
+    let props = land.scatter_avoiding(town.clearings(), town.built)
+    stages.push(("settlement.rescatter", milliseconds(last)))
+    stages.push(("settlement.settlement", milliseconds(began)))
+    g.timings.append_move(move stages)
+    g.terrain = ig.terrain.Terrain { land, props }
+    town
+}
+
+/// The buildings that stand as the town is planned: its held forms stand only where a game raises them.
+priv fn standing_buildings(town: ig.settlement.Settlement) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..town.buildings.len() { if town.planned(i.to_u32()) { out.push(i.to_u32()) } }
+    out
+}
+
+/// The town's materials as the renderer draws them, and their weatherings by its names.
+priv fn town_looks(
+    town: ig.settlement.Settlement, mut r: ig.render.Renderer
+) -> (Vec<Dressing>, Vec<ig.render.WeatheringId>) {
+    let looks = [
+        Dressing {
+            pattern: l.pattern, unit: l.scale, color: l.color, roughness: l.roughness, emissive: l.emissive,
+            weathering: l.weathering
+        } for l in town.looks()
+    ]
+    let worn = [r.weatherings.intern(l.weathering) for l in looks]
+    (looks, worn)
+}
+
+/// The town as a game draws it: its boxes, which are returned; its other shapes (roofs, round walls, beams), a mesh for
+/// every 48 m; and soot over the windows of walls whose material soots.
+fn draw_town(
+    town: ig.settlement.Settlement, land: ig.terrain.Land, mut r: ig.render.Renderer, mut laid: Laid
+) -> Vec<ig.render.Instance> {
+    let (looks, worn) = town_looks(town, mut r)
+    let dressed = town.dress(ig.settlement.Style.blocks(), land, standing_buildings(town))
+    let boxes: Vec<ig.render.Instance> = []
+    for b in town.boxes(dressed, { p => town.planned(town.pieces[p.to_u64()].building) }) {
+        let look = looks[b.material.to_u64()]
+        boxes.push(ig.render.Instance {
+            center: b.bounds.min.add(b.bounds.max).scale(0.5), half: b.bounds.max.sub(b.bounds.min).scale(0.5).max(ig.math.Vec3.splat(0.005))
+            color: look.color.scale(b.shade), roughness: look.roughness, emissive: look.emissive, pattern: look.pattern
+            scale: look.unit, wear: 0.0, weathering: worn[b.material.to_u64()], seed: b.seed, ground: b.ground
+        })
+    }
+    for chunk in town.chunks(48.0, .Planned) {
+        let mesh = town.mesh(town.dress(ig.settlement.Style.blocks(), land, chunk.buildings), town.looks(), { _p => true })
+        let vertices = dressed_vertices(mesh, looks, worn, true)
+        laid.put(r.meshes.statics.upload_built(mut r.core, vertices, mesh.indices), ig.render.MeshInstance {})
+    }
+    let soot = town.soot(town.looks())
+    let decals: Vec<ig.render.Decal> = []
+    for i in 0..soot.len() {
+        let s = soot[i]
+        decals.push(ig.render.Decal {
+            color: ig.math.vec3(0.2, 0.18, 0.17), opacity: s.strength, depth: 0.25, seed: i.to_u32()
+            ..ig.render.Decal.on(.Soot, s.center, s.out, s.width, s.height)
+        })
+    }
+    if !decals.is_empty() { let _ = r.overlays.decals.add(decals) }
+    boxes
+}
+
+/// The map from above with the town over it.
+fn town_map(t: ig.terrain.Terrain, town: ig.settlement.Settlement, pixels_per_metre: f32) -> Image {
+    let scale = pixels_per_metre.max(0.25).min(8.0)
+    let image = t.land.top_down(t.props, [], scale, 5.0)
+    let dressed = town.dress(ig.settlement.Style.blocks(), t.land, standing_buildings(town))
+    town.draw_over(dressed, mut image, t.land.ground.frame.origin, scale)
+    Image { width: image.width, height: image.height, pixels: image.pixels }
+}
+
+/// What the town is: roads by kind and way, districts, buildings by archetype and foundation, landmarks, resources,
+/// anchors.
+fn town_told(town: ig.settlement.Settlement) -> std.json.Value {
+    let recipe = town.recipe
+    let roads: Vec<std.json.Value> = []
+    for k in 0..recipe.roads.len() {
+        let (ground, stairs, bridge): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        let count: u64 = 0
+        for road in town.roads {
+            if road.kind.to_u64() != k { continue }
+            count += 1
+            let l = road.lengths()
+            ground += l.ground
+            stairs += l.stairs
+            bridge += l.bridge
+        }
+        roads.push(ig.kernel.json_object([
+            ("kind", ig.kernel.json_str(recipe.roads[k].name)), ("count", json_u64(count)),
+            ("ground_m", json_rounded(ground.to_f64(), 1.0)), ("stairs_m", json_rounded(stairs.to_f64(), 1.0)),
+            ("bridge_m", json_rounded(bridge.to_f64(), 1.0))
+        ]))
+    }
+    let districts: Vec<u64> = Vec.filled(recipe.districts.len(), 0u64)
+    let foundations: [u64; 4] = [0; 4]
+    for lot in town.lots {
+        if lot.district.to_u64() < districts.len() { districts[lot.district.to_u64()] += 1 }
+        foundations[lot.foundation.index()] += 1
+    }
+    let (items, bridges): (u64, u64) = (0, 0)
+    let tallest: f32 = 0.0
+    for b in town.buildings {
+        match b.what { .Item(_) => { items += 1 }, .Bridge(_) => { bridges += 1 }, _ => {} }
+        tallest = tallest.max(b.bounds.max.y - b.origin.y)
+    }
+    let residents: u64 = 0
+    let anchors: [u64; 5] = [0; 5]
+    for a in town.anchors {
+        let k: u64 = match a.kind { .Home => 0, .Work(_) => 1, .Gathering => 2, .Pasture => 3, .Wild => 4 }
+        anchors[k] += 1
+        if k == 0 { residents += a.capacity.to_u64() }
+    }
+    let archetypes = town.archetype_counts()
+    let kinds: [ig.settlement.Foundation; 4] = [.Pad, .Terrace, .Stilts, .Piles]
+    ig.kernel.json_object([
+        ("name", ig.kernel.json_str(recipe.name)), ("fingerprint", ig.kernel.json_str(std.text.fmt_hex_u64(town.fingerprint(), 16))),
+        ("core", json_point_to(town.core, 10.0)),
+        ("exits", ig.kernel.json_list([json_point_to(e, 10.0) for e in town.exits])), ("roads", ig.kernel.json_list(roads)),
+        ("lots", json_u64(town.lots.len())),
+        ("districts", ig.kernel.json_list([named_count(recipe.districts[i].name, "lots", districts[i]) for i in 0..districts.len()])),
+        ("foundations", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("kind", ig.kernel.json_str(kinds[i].name())), ("lots", json_u64(foundations[kinds[i].index()]))
+            ]) for i in 0..4
+        ])),
+        ("archetypes", ig.kernel.json_list([
+            named_count(recipe.archetypes[i].name, "count", archetypes[i]) for i in 0..archetypes.len()
+        ])),
+        ("resources", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("name", ig.kernel.json_str(recipe.resources[s.resource.to_u64()].name)),
+                ("at", ig.kernel.json_list([json_tenths(s.at.x.to_f64()), json_tenths(s.at.z.to_f64())]))
+            ]) for s in town.resources
+        ])),
+        ("furnishings", json_u64(items)), ("bridges_and_stairs", json_u64(bridges)), ("pieces", json_u64(town.pieces.len())),
+        ("hooks", json_u64(town.hooks.len())), ("tallest_m", json_tenths(tallest.to_f64())),
+        ("anchors", ig.kernel.json_object([
+            ("homes", json_u64(anchors[0])), ("residents", json_u64(residents)), ("work", json_u64(anchors[1])),
+            ("gathering", json_u64(anchors[2])), ("pasture", json_u64(anchors[3])), ("wild", json_u64(anchors[4]))
+        ]))
+    ])
+}
+
+priv fn named_count(name: str, what: str, count: u64) -> std.json.Value {
+    ig.kernel.json_object([("name", ig.kernel.json_str(name)), (what.clone(), json_u64(count))])
+}

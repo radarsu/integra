@@ -1,0 +1,235 @@
+/// What a game's server sends each of its clients of a tick: its own view of the world, and the signals
+/// it may know of.
+///
+/// A game says who sees what in a [[Viewing]], a type of its own beside its [[Play]], and a driver that
+/// sends worlds keeps a [[Replication]] for each and a [[Viewer]] for each client. A build goes in three
+/// steps, each waiting for the one before: the world is brought up as every view reads it, what each
+/// [[Side]] sees is worked out and cut (one side a task), then every viewer's snapshot is cut and its
+/// signals picked (one viewer a task). The world is only read, and what a viewer is sent depends on
+/// nothing but the world, the viewer and what was kept for it, so the bytes are the same however many
+/// threads there are and whichever does what.
+namespace ig.kernel
+
+/// Who sees and hears what of worlds of `S`. What a game does not say is the neutral answer, and
+/// [[Everything]] is what a game that hides nothing hands its drivers.
+///
+/// A trait and not a struct of functions as [[Play]] is, because these run on many threads at once, and
+/// only a function known when the program is built may.
+///
+/// Every function must depend on nothing but its arguments, and none runs inside the simulation: the
+/// next tick is always stepped from the full world.
+pub trait Viewing<S> {
+    /// Whether everyone is shown the world whole: it is then snapshotted once for all, and no sight asked
+    /// for.
+    fn is_open(v: Self) -> bool { false }
+    /// Bring up what the others read that is worked out from the world and kept beside its state (its
+    /// `derived` fields): they are lent the world to read only.
+    fn prepare(v: Self, mut w: World<S>) {}
+    /// The side a viewer is shown the world with, by a number of the game's: the viewers of a side share
+    /// what it sees.
+    fn side(v: Self, w: World<S>, actor: ActorId) -> u64 { 0 }
+    /// What a side sees, said into an empty [[Sight]]: whom it hides, whom it redacts, what all of the
+    /// side is shown otherwise.
+    fn shared(v: Self, w: World<S>, side: u64, mut sight: Sight) {}
+    /// What one viewer is shown otherwise than its side, whose sight is `shared`, said into an empty one
+    /// that lies over it: its own entity's purse, its own hand.
+    fn own(v: Self, w: World<S>, actor: ActorId, shared: Sight, mut sight: Sight) {}
+    /// Take from a tick's signals those a viewer must not know of ([[Signals.retain]]), and tell it
+    /// otherwise what it may know a part of ([[Signals.edit]]), given its side's sight and its own.
+    fn hears(v: Self, w: World<S>, actor: ActorId, shared: Sight, own: Sight, mut signals: Signals) {}
+}
+
+/// Nothing is hidden from anyone.
+@derive(Copy, Default)
+pub struct Everything<S> {}
+
+impl<S> Viewing<S> for Everything<S> {
+    fn is_open(v: Everything<S>) -> bool { true }
+}
+
+/// One client a world is shown to: what is kept for it from state to state, and what it is sent next.
+pub struct Viewer {
+    pub actor: ActorId
+    /// Whether the next build is to make a state for it.
+    pub due: bool = true
+    /// The first tick whose signals it has not been sent.
+    pub since: u64 = 0
+    /// Its snapshot, that one's sections, and the signals it may know of ([[Signals.encode]]; empty
+    /// where there are none), as of the last build it was due in.
+    pub snapshot: Vec<u8> = []
+    pub marks: Vec<SectionMark> = []
+    pub signals: Vec<u8> = []
+    /// Its side, by its place among those of the [[Replication]], and the entity it plays.
+    priv side: u64 = 0
+    priv avatar: EntityId = NOBODY
+    priv own: Sight = Sight {}
+    priv cache: ViewCache = ViewCache {}
+    priv heard: Signals = Signals.new(0)
+    /// Its task of the last build: nothing, if it was not due.
+    pub spent: Spent = Spent {}
+}
+
+pub fn Viewer.new(actor: ActorId) -> Viewer { Viewer { actor } }
+
+/// What the views of one world are cut from, kept from tick to tick.
+pub struct Replication {
+    /// The world as it is, each column's bytes once.
+    priv world: Sections
+    priv sides: Vec<Side>
+    priv kinds: SignalKinds
+}
+
+pub fn Replication.new<S, C>(game: Game<S, C>) -> Replication from {} {
+    Replication { world: Sections.new(), sides: [], kinds: game.rules.signal_kinds() }
+}
+
+/// One task of a build, on the `std.sys.Clock` it ran by (ns): when a thread took it up, how long it was on it, and
+/// which thread it was. What it costs to replicate a world is found from these ([[Side.spent]], [[Viewer.spent]]).
+@derive(Copy, Default, Eq, Show)
+pub struct Spent { pub from: u64 = 0, pub took: u64 = 0, pub thread: u64 = 0 }
+
+priv fn Spent.since(from: u64) -> Spent needs { std.sys.Clock } {
+    Spent { from, took: std.sys.Clock.now().saturating_sub(from), thread: std.perf.thread_id() }
+}
+
+/// A clock nobody reads: a build nobody measures.
+priv layer Still: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+/// Make every viewer that is due its snapshot of `w` and, of `batches` (each one tick's signals, in the
+/// order of ticks), the signals since its last state. `since` is the caller's to move on, once what was
+/// made is sent.
+///
+/// It is the three steps in turn, [[Replication.prepare]], [[Replication.look]] and [[Replication.see]],
+/// which a driver that measures them, or gives each threads of its own, takes itself.
+pub fn Replication.build<V: Viewing<S> + std.Storable + std.Shareable, S: Columns + std.Storable + std.Shareable, C: std.Storable>(
+    mut r: Replication, game: Game<S, C>, viewing: V, mut w: World<S>, mut viewers: [Viewer], batches: [Signals],
+) needs { std.tasks.Tasks } {
+    provide { Still } {
+        let _ = r.prepare(game, viewing, mut w, mut viewers)
+        r.look(viewing, w)
+        r.see(viewing, w, mut viewers, batches)
+    }
+}
+
+/// The first step: the world brought up, and every viewer found its side. How many sides are to be looked
+/// for: those a viewer that is due is on, none if everyone is shown the world whole.
+pub fn Replication.prepare<V: Viewing<S>, S: Columns + std.Storable, C>(
+    mut r: Replication, game: Game<S, C>, viewing: V, mut w: World<S>, mut viewers: [Viewer],
+) -> u64 {
+    Viewing.prepare(viewing, mut w)
+    r.world.keep(0, w)
+    r.seat(game, viewing, w, mut viewers)
+    let wanted: u64 = 0
+    for s in r.sides { if s.wanted { wanted += 1 } }
+    wanted
+}
+
+/// The second: what each of those sides sees, a side a task.
+pub fn Replication.look<V: Viewing<S> + std.Storable + std.Shareable, S: std.Storable + std.Shareable>(
+    mut r: Replication, viewing: V, w: World<S>,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    look_all(r.world, mut r.sides, viewing, w)
+}
+
+/// The third: what each viewer that is due is sent, a viewer a task.
+pub fn Replication.see<V: Viewing<S> + std.Storable + std.Shareable, S: std.Storable + std.Shareable>(
+    r: Replication, viewing: V, w: World<S>, mut viewers: [Viewer], batches: [Signals],
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    see_all(r.world, r.sides, mut viewers, viewing, w, r.kinds, batches)
+}
+
+/// The sides of the last build's viewers.
+pub fn Replication.sides(r: Replication) -> [Side] from { r } { r.sides }
+
+priv fn look_all<V: Viewing<S> + std.Storable + std.Shareable, S: std.Storable + std.Shareable>(
+    world: Sections, mut sides: Vec<Side>, viewing: V, w: World<S>,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    std.tasks.par_for_chunks_mut(mut sides, 1) { _, mut part =>
+        if part[0].wanted {
+            let from = std.sys.Clock.now()
+            look(mut part[0], world, viewing, w)
+            part[0].spent = Spent.since(from)
+        }
+    }
+}
+
+priv fn see_all<V: Viewing<S> + std.Storable + std.Shareable, S: std.Storable + std.Shareable>(
+    world: Sections, sides: Vec<Side>, mut viewers: [Viewer], viewing: V, w: World<S>, kinds: SignalKinds, batches: [Signals],
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    std.tasks.par_for_chunks_mut(mut viewers, 1) { _, mut part =>
+        part[0].spent = Spent {}
+        if part[0].due {
+            let from = std.sys.Clock.now()
+            see(mut part[0], world, sides[part[0].side], viewing, w, kinds, batches)
+            part[0].spent = Spent.since(from)
+        }
+    }
+}
+
+/// Find every viewer its side and its entity, and let the sides nobody is on go.
+priv fn Replication.seat<V: Viewing<S>, S, C>(mut r: Replication, game: Game<S, C>, viewing: V, w: World<S>, mut viewers: [Viewer]) {
+    let keys: Vec<u64> = []
+    for v in viewers { keys.push(Viewing.side(viewing, w, v.actor)) }
+    r.sides.retain { s => keys.contains(s.key) }
+    for s in mut r.sides {
+        s.wanted = false
+        s.spent = Spent {}
+    }
+    for i in 0..viewers.len() {
+        let at: u64 = 0
+        while at < r.sides.len() && r.sides[at].key != keys[i] { at += 1 }
+        if at == r.sides.len() { r.sides.push(Side.new(keys[i])) }
+        if viewers[i].due { r.sides[at].wanted = !Viewing.is_open(viewing) }
+        viewers[i].side = at
+        viewers[i].avatar = match game.play.avatar { .Some(find) => find(w, viewers[i].actor) ?? NOBODY, .None => NOBODY }
+    }
+}
+
+/// See what the side does of the world now.
+priv fn look<V: Viewing<S>, S>(mut s: Side, world: Sections, viewing: V, w: World<S>) {
+    s.sight.clear()
+    Viewing.shared(viewing, w, s.key, mut s.sight)
+    s.sight.tidy()
+    s.follow(world)
+}
+
+/// Make the viewer what it is sent.
+priv fn see<V: Viewing<S>, S>(mut v: Viewer, world: Sections, side: Side, viewing: V, w: World<S>, kinds: SignalKinds, batches: [Signals]) {
+    v.snapshot.clear()
+    if Viewing.is_open(viewing) {
+        world.snapshot(0, mut v.snapshot)
+        world.marks(0, mut v.marks)
+    } else {
+        v.own.clear()
+        Viewing.own(viewing, w, v.actor, side.sight, mut v.own)
+        v.own.tidy()
+        v.cache.cut(world, side, v.own, mut v.snapshot)
+        let _ = v.cache.take_marks(v.snapshot, mut v.marks)
+    }
+    v.signals.clear()
+    for batch in batches {
+        if batch.tick < v.since || batch.is_empty() { continue }
+        v.heard.become(batch)
+        // What is the driver's alone, or one client's, goes to nobody else, whatever the game lets by.
+        v.heard.without_private(kinds)
+        Viewing.hears(viewing, w, v.actor, side.sight, v.own, mut v.heard)
+        v.heard.own_to(kinds, v.avatar)
+        if !v.heard.is_empty() { v.heard.encode(kinds, mut v.signals) }
+    }
+}
+
+/// The snapshot a client playing `actor` is sent of `w`, with nothing kept: for tools and tests.
+pub fn World.view_snapshot<V: Viewing<S>, S: Columns + std.Storable>(mut w: World<S>, viewing: V, actor: ActorId) -> Vec<u8> {
+    if Viewing.is_open(viewing) { return w.snapshot() }
+    Viewing.prepare(viewing, mut w)
+    let (side, own): (Sight, Sight) = (Sight {}, Sight {})
+    Viewing.shared(viewing, w, Viewing.side(viewing, w, actor), mut side)
+    side.tidy()
+    Viewing.own(viewing, w, actor, side, mut own)
+    w.filtered_snapshot(side, own)
+}

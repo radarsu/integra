@@ -1,0 +1,359 @@
+/// Animation clips: the local rotations of a skeleton's bones (its tracks) sampled at a fixed rate,
+/// with the root's motion split off and the feet's ground contacts marked. A clip is over any
+/// skeleton: its tracks are the bones it is bound to ([[Clip.over]], by name), held as
+/// ozz-animation holds them, structure of arrays four tracks to a group ([[ig.model.SoaQuat]]), and
+/// sampled four tracks at a time into a [[Sample]] as long as the skeleton. The canonical humanoid's
+/// clips ([[Clip.from_file]]: its [[BONES]], in their order) are one profile of it, which the humanoid
+/// layers index by its bone names.
+///
+/// On disk a clip is JSON ([[ClipFile]]): metadata a person can read, and rotations quantised to
+/// 16 bits per quaternion component (`x, y, z` of the unit quaternion with `w ≥ 0`), frame after
+/// frame, bone after bone in the order its `bones` name them. Distances are in **leg lengths** (hip
+/// joint to ankle), so a clip fits any body size: the runtime multiplies by the skeleton's own leg.
+namespace ig.model.anim
+
+/// A clip as stored.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ClipFile {
+    pub name: str
+    /// Where the motion came from (dataset, subject/trial, licence).
+    pub source: str = ""
+    /// Frames per second.
+    pub fps: f32
+    /// Plays round: the frame after the last is the first.
+    pub looping: bool
+    /// Average forward (+Z) ground speed, leg lengths per second.
+    pub speed: f32
+    /// Bone names, in the order rotations are stored (the canonical humanoid's for its clips).
+    pub bones: Vec<str>
+    /// Per frame, the root's offset from where it stands in the canonical rest pose (leg lengths;
+    /// forward motion at `speed` removed). Rounded to 1/10000.
+    pub root: Vec<ig.math.Vec3>
+    /// Per frame and bone, the local rotation (relative to the parent, canonical rest = identity):
+    /// quaternion `x, y, z` (with `w ≥ 0`) × 32767.
+    pub rotations: Vec<i16>
+    /// Two, the left foot's and the right's, one character per frame: `#` on the ground, `.` not.
+    pub contacts: Vec<str>
+    /// Named moments, in seconds from the start (`takeoff`, `touchdown`, ...).
+    pub events: Named<f32> = Named { names: [], items: [] }
+}
+
+/// `x` as a person writes it: no `.0` after a whole number.
+priv fn plain(x: f32) -> str {
+    let text = std.json.encode(x)
+    text.strip_suffix(".0") ?? text
+}
+
+/// JSON with one line per frame: readable metadata, diffable data.
+pub fn ClipFile.to_text(f: ClipFile) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\n  \"name\": ${std.json.encode(f.name)},\n  \"source\": ${std.json.encode(f.source)},\n")
+    out.push_str("  \"fps\": ${plain(f.fps)},\n  \"looping\": ${f.looping},\n  \"speed\": ${plain(f.speed)},\n")
+    out.push_str("  \"events\": ${std.json.encode(f.events)},\n  \"contacts\": [\n    ")
+    for i in 0..f.contacts.len() {
+        if i > 0 { out.push_str(",\n    ") }
+        out.push_str(std.json.encode(f.contacts[i]))
+    }
+    out.push_str("\n  ],\n  \"bones\": ${std.json.encode(f.bones)},\n  \"root\": [\n    ")
+    for i in 0..f.root.len() {
+        if i > 0 { out.push_str(",\n    ") }
+        out.push_str(std.json.encode(f.root[i]))
+    }
+    out.push_str("\n  ],\n  \"rotations\": [\n    ")
+    let per = std.num.max(f.rotations.len() / std.num.max(f.root.len(), 1), 1)
+    for i in 0..f.rotations.len() {
+        if i > 0 { out.push_str(if i % per == 0 { ",\n    " } else { "," }) }
+        out.push_str("${f.rotations[i]}")
+    }
+    out.push_str("\n  ]\n}\n")
+    out.finish()
+}
+
+/// A clip ready to sample.
+@derive(Eq)
+pub struct Clip {
+    pub name: str
+    pub fps: f32
+    pub looping: bool
+    /// Leg lengths per second.
+    pub speed: f32
+    pub frames: u64
+    /// The bones its tracks turn, by name, in track order.
+    pub tracks: Vec<str>
+    /// Per frame, its tracks' local rotations, four to a group (the last group padded with the
+    /// identity): `frames × groups`.
+    keys: Vec<ig.model.SoaQuat>
+    /// Leg lengths.
+    pub root: Vec<ig.math.Vec3>
+    /// Per frame, per foot: on the ground.
+    pub contacts: Vec<[bool; 2]>
+    pub events: Named<f32>
+    /// For a looping cycle: where each foot strikes the ground, as fractions of the loop.
+    pub strikes: [Option<f32>; 2]
+}
+
+/// One sampled frame: local rotations of every track (a humanoid's: every canonical bone), the root
+/// offset and the feet's contact weights. Kept from frame to frame, sampling into it allocates
+/// nothing once it is as long as the clips sampled into it.
+@derive(Eq, Show, Default)
+pub struct Sample {
+    pub rotations: Vec<ig.model.Quat> = []
+    /// Leg lengths.
+    pub root: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// 0..1 per foot.
+    pub contact: [f32; 2] = [1.0, 1.0]
+}
+
+/// `tracks` long, at rest.
+pub fn Sample.new(tracks: u64) -> Sample { Sample { rotations: Vec.filled(tracks, ig.model.Quat.IDENTITY) } }
+
+/// The canonical humanoid's, at rest.
+pub fn Sample.humanoid() -> Sample { Sample.new(BONE_COUNT) }
+
+/// `tracks` long, what it holds kept.
+@inline
+priv fn Sample.fit(mut s: Sample, tracks: u64) {
+    if s.rotations.len() > tracks { s.rotations.truncate(tracks) }
+    while s.rotations.len() < tracks { s.rotations.push(ig.model.Quat.IDENTITY) }
+}
+
+/// Back to rest, `tracks` long (no allocation once it has been).
+pub fn Sample.reset(mut s: Sample, tracks: u64) {
+    s.rotations.clear()
+    s.fit(tracks)
+    s.root = ig.math.Vec3.ZERO
+    s.contact = [1.0, 1.0]
+}
+
+/// As `o` is, allocating nothing once as long.
+pub fn Sample.become(mut s: Sample, o: Sample) {
+    s.fit(o.rotations.len())
+    let _ = std.slice.copy_from(mut s.rotations.view_of_mut(), o.rotations.view_of())
+    s.root = o.root
+    s.contact = o.contact
+}
+
+/// As `pose` (of the skeleton its clip is over, [[Clip.on]]): its rotations, and its
+/// root offset `scale` times the sample's (a clip's root is in leg lengths).
+pub fn Sample.pose_into(s: Sample, scale: f32, mut pose: ig.model.Pose) {
+    pose.rotations.clear()
+    pose.rotations.append_copy(s.rotations)
+    pose.root_offset = s.root.scale(scale)
+}
+
+/// Blend towards `other` by `t`.
+pub fn Sample.blend(mut s: Sample, other: Sample, t: f32) {
+    if t <= 0.0 { return }
+    if t >= 1.0 { return s.become(other) }
+    for i in 0..std.num.min(s.rotations.len(), other.rotations.len()) { s.rotations[i] = s.rotations[i].nlerp(other.rotations[i], t) }
+    s.root = s.root.lerp(other.root, t)
+    for foot in 0u64..2 { s.contact[foot] += (other.contact[foot] - s.contact[foot]) * t }
+}
+
+/// Model-space rotation of every canonical bone (the root's included): a humanoid's sample.
+pub fn Sample.globals(s: Sample) -> [ig.model.Quat; 25] { globals_of(s.rotations) }
+
+/// Model-space rotations of the canonical bones turned by `rotations`, each relative to its parent.
+@inline
+priv fn globals_of(rotations: [ig.model.Quat]) -> [ig.model.Quat; 25] {
+    let out: [ig.model.Quat; 25] = [ig.model.Quat.IDENTITY; 25]
+    let rotations = rotations[0..BONE_COUNT]
+    // Most bones hang from the one before them: its turn is kept at hand, not read back (three times
+    // as fast).
+    let last = rotations[0]
+    out[0] = last
+    for i in 1..BONE_COUNT {
+        let parent = PARENTS[i]
+        last = (if parent + 1 == i { last } else { out[parent] }).mul(rotations[i])
+        out[i] = last
+    }
+    out
+}
+
+pub fn quantise(q: ig.model.Quat) -> [i16; 3] {
+    let s: f32 = if q.w < 0.0 { -1.0 } else { 1.0 }
+    [q16(q.x * s), q16(q.y * s), q16(q.z * s)]
+}
+
+@inline priv fn q16(c: f32) -> i16 { (c.clamp(-1.0, 1.0) * 32767.0).round().to_i16() }
+
+pub fn dequantise(v: [i16; 3]) -> ig.model.Quat {
+    let x = v[0].to_f32() / 32767.0
+    let y = v[1].to_f32() / 32767.0
+    let z = v[2].to_f32() / 32767.0
+    ig.model.Quat { x, y, z, w: (1.0 - x * x - y * y - z * z).max(0.0).sqrt() }.normalize()
+}
+
+/// The canonical humanoid's clip of `file`: its tracks the humanoid's [[BONES]].
+pub fn Clip.from_file(file: ClipFile) -> Clip fails { Error } { Clip.over(file, BONES)? }
+
+/// `file` as a clip over `skeleton`: a track for each of its bones, in its order, so a sample is
+/// a pose's rotations ([[Sample.pose_into]]).
+pub fn Clip.on(file: ClipFile, skeleton: ig.model.Skeleton) -> Clip fails { Error } {
+    let tracks = [b.name.clone() for b in skeleton.bones]
+    Clip.over(file, tracks)?
+}
+
+/// `file` as a clip over `tracks` (a skeleton's bones, by name): each track the file's bone of
+/// its name, at rest where the file has none (the file may list its bones in any order, or
+/// only some).
+pub fn Clip.over(file: ClipFile, tracks: [str]) -> Clip fails { Error } {
+    let frames = file.root.len()
+    let listed = file.bones.len()
+    if frames == 0 { fail Error { why: "clip `${file.name}`: no frames" } }
+    if !(file.fps > 0.0) { fail Error { why: "clip `${file.name}`: fps must be positive" } }
+    if file.rotations.len() != frames * listed * 3 {
+        fail Error { why: "clip `${file.name}`: ${file.rotations.len()} rotation values for $frames frames of $listed bones" }
+    }
+    if file.contacts.len() != 2 || file.contacts.any({ c => c.len() != frames }) {
+        fail Error { why: "clip `${file.name}`: a contact string's length is not the frame count" }
+    }
+    let count = tracks.len()
+    let rotations = Vec.filled(frames * count, ig.model.Quat.IDENTITY)
+    for k in 0..listed {
+        let .Some(track) = std.slice.find_index(tracks, { t => t == file.bones[k] }) else { continue }
+        for f in 0..frames {
+            let at = (f * listed + k) * 3
+            rotations[f * count + track] = dequantise([file.rotations[at], file.rotations[at + 1], file.rotations[at + 2]])
+        }
+    }
+    let clip = Clip.new(file.name, file.fps, file.looping, file.speed, tracks, rotations)
+    for f in 0..frames {
+        clip.root[f] = file.root[f]
+        for foot in 0u64..2 { clip.contacts[f][foot] = file.contacts[foot].byte(f) == '#' }
+    }
+    clip.events = file.events.clone()
+    if file.looping {
+        for foot in 0u64..2 {
+            for f in 0..frames {
+                if clip.contacts[f][foot] && !clip.contacts[(f + frames - 1) % frames][foot] {
+                    clip.strikes[foot] = .Some(f.to_f32() / frames.to_f32())
+                    break
+                }
+            }
+        }
+    }
+    clip
+}
+
+pub fn Clip.parse(text: str) -> Clip fails { std.json.Bad, Error } { Clip.from_file(std.json.decode(text)?)? }
+
+/// A clip file of either kind: motion captured ([[Clip.parse]]) or authored key poses
+/// ([[KeyframeFile]], told apart by its `keys`).
+pub fn Clip.parse_any(text: str) -> Clip fails { std.json.Bad, Error } {
+    if std.json.Cursor.new(text).get_field("keys")? is .Some(_) { return KeyframeFile.parse(text)?.clip()? }
+    Clip.parse(text)?
+}
+
+/// Length in seconds (for a loop: until it is back at its first frame).
+@inline
+pub fn Clip.duration(c: Clip) -> f32 {
+    let frames = if c.looping { c.frames } else if c.frames > 1 { c.frames - 1 } else { 1 }
+    frames.to_f32() / c.fps
+}
+
+pub fn Clip.event(c: Clip, name: str) -> Option<f32> {
+    match c.events.find(name) { .Some(i) => .Some(c.events.items[i]), .None => .None }
+}
+
+/// The frame pair around `time` seconds and the weight of the second.
+@inline
+priv fn Clip.frames_at(c: Clip, time: f32) -> (u64, u64, f32) {
+    let last = c.frames - 1
+    let x = if c.looping { (time * c.fps).rem_euclid(c.frames.to_f32()) } else { (time * c.fps).clamp(0.0, last.to_f32()) }
+    let a = std.num.min(x.to_u64(), last)
+    let b = if a < last { a + 1 } else if c.looping { 0 } else { last }
+    (a, b, x - a.to_f32())
+}
+
+/// The pose at `time` seconds (wrapped for a loop, clamped otherwise), into `out` (made as long
+/// as its tracks).
+pub fn Clip.sample(c: Clip, time: f32, mut out: Sample) {
+    let (a, b, t) = c.frames_at(time)
+    let count = c.tracks.len()
+    out.fit(count)
+    let groups = c.groups()
+    let from = c.keys.view_of()[a * groups..(a + 1) * groups]
+    let to = c.keys.view_of()[b * groups..(b + 1) * groups]
+    for g in 0..groups {
+        let blended = from[g].nlerp(to[g], t)
+        for lane in 0..std.num.min(count - g * 4, 4) { out.rotations[g * 4 + lane] = blended.get(lane) }
+    }
+    out.root = c.root[a].lerp(c.root[b], t)
+    for foot in 0u64..2 {
+        let ca: f32 = if c.contacts[a][foot] { 1.0 } else { 0.0 }
+        let cb: f32 = if c.contacts[b][foot] { 1.0 } else { 0.0 }
+        out.contact[foot] = ca + (cb - ca) * t
+    }
+}
+
+/// Its tracks' count.
+@inline pub fn Clip.track_count(c: Clip) -> u64 { c.tracks.len() }
+
+@inline priv fn Clip.groups(c: Clip) -> u64 { (c.tracks.len() + 3) / 4 }
+
+/// Track `track`'s local rotation at frame `frame`.
+@inline
+pub fn Clip.rotation(c: Clip, frame: u64, track: u64) -> ig.model.Quat { c.keys[frame * c.groups() + track / 4].get(track % 4) }
+
+/// Set track `track`'s local rotation at frame `frame`.
+pub fn Clip.set_rotation(mut c: Clip, frame: u64, track: u64, q: ig.model.Quat) {
+    let at = frame * c.groups() + track / 4
+    c.keys[at].set(track % 4, q)
+}
+
+/// A clip over `tracks` (bone names) of `rotations` (frame after frame, track after track),
+/// its root still, its feet down, no events.
+pub fn Clip.new(name: str, fps: f32, looping: bool, speed: f32, tracks: [str], rotations: [ig.model.Quat]) -> Clip {
+    let frames = rotations.len() / std.num.max(tracks.len(), 1)
+    let clip = Clip {
+        name: name.clone(),
+        fps,
+        looping,
+        speed,
+        frames,
+        tracks: std.slice.to_vec(tracks),
+        keys: Vec.filled(frames * ((tracks.len() + 3) / 4), ig.model.SoaQuat {}),
+        root: Vec.filled(frames, ig.math.Vec3.ZERO),
+        contacts: Vec.filled(frames, [true, true]),
+        events: Named { names: [], items: [] },
+        strikes: [.None, .None],
+    }
+    for f in 0..frames {
+        for t in 0..tracks.len() { clip.set_rotation(f, t, rotations[f * tracks.len() + t]) }
+    }
+    clip
+}
+
+/// Its rotations, frame after frame, track after track.
+pub fn Clip.rotations(c: Clip) -> Vec<ig.model.Quat> {
+    let count = c.tracks.len()
+    Vec.from_fn(c.frames * count, { i => c.rotation(i / count, i % count) })
+}
+
+/// For a cycle: the clip time at normalised gait phase `phase` (0: left foot strikes, 0.5:
+/// right foot strikes), warping the clip so both strikes land on those phases.
+pub fn Clip.time_at_phase(c: Clip, phase: f32) -> f32 {
+    let at = phase.rem_euclid(1.0)
+    let left = c.strikes[0] ?? 0.0
+    let right = match c.strikes[1] { .Some(r) => (r - left).rem_euclid(1.0), .None => 0.5 }.clamp(0.2, 0.8)
+    let u = if at < 0.5 { at / 0.5 * right } else { right + (at - 0.5) / 0.5 * (1.0 - right) }
+    (left + u) * c.duration()
+}
+
+/// Stride: distance covered per cycle, leg lengths.
+pub fn Clip.stride(c: Clip) -> f32 { c.speed * c.duration() }
+
+/// Root motion: how far the root travels from clip time `from` to `to` seconds (leg lengths,
+/// model space): the forward travel at the clip's `speed` plus how its root moved off that,
+/// whole loops of a cycle counted. What a figure driven by its clip (a lunge, a dodge, a
+/// climb) is moved by, rather than sliding at a speed of its own.
+pub fn Clip.root_motion(c: Clip, from: f32, to: f32) -> ig.math.Vec3 {
+    ig.math.vec3(0.0, 0.0, c.speed * (to - from)).add(c.root_at(to)).sub(c.root_at(from))
+}
+
+priv fn Clip.root_at(c: Clip, time: f32) -> ig.math.Vec3 {
+    let (a, b, t) = c.frames_at(time)
+    c.root[a].lerp(c.root[b], t)
+}

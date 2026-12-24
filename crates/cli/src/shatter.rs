@@ -81,6 +81,13 @@ pub struct ShatterArgs {
     pub frames: usize,
 }
 
+impl ShatterArgs {
+    /// The colour of what a break bares.
+    fn inside_color(&self) -> [f32; 3] {
+        if self.model.is_some() { self.inside.unwrap_or(PALE_WOOD) } else { FRESH_STONE }
+    }
+}
+
 /// The colour of fresh-broken stone inside a rock: paler than its weathered face, no moss.
 const FRESH_STONE: [f32; 3] = [0.30, 0.29, 0.27];
 /// The inside of broken wood (linear).
@@ -144,7 +151,7 @@ pub fn run(args: ShatterArgs) -> Result<Value, String> {
         }
         (None, None) => ("a block".to_string(), None, Shading::Stone),
     };
-    let inside_color = if args.model.is_some() { args.inside.unwrap_or(PALE_WOOD) } else { FRESH_STONE };
+    let inside_color = args.inside_color();
     let inside = |p: Point| MeshVertex { position: p.position, normal: p.normal, color: inside_color, occlusion: 0.85, sway: 0.0, params: [0.0; 3] };
     let block = |p: Point| MeshVertex {
         color: if p.broken { FRESH_STONE } else { [0.2, 0.19, 0.18] },
@@ -357,7 +364,8 @@ fn bench(
     if !renderer.gpu_timed() {
         return Err(format!("{}: no timestamp queries (tier {:?}), nothing can be timed", renderer.adapter_name(), renderer.tier()));
     }
-    let inside = |p: Point| MeshVertex { position: p.position, normal: p.normal, color: FRESH_STONE, occlusion: 0.85, sway: 0.0, params: [0.0; 3] };
+    let inside_color = args.inside_color();
+    let inside = |p: Point| MeshVertex { position: p.position, normal: p.normal, color: inside_color, occlusion: 0.85, sway: 0.0, params: [0.0; 3] };
     let block = |p: Point| MeshVertex { color: if p.broken { FRESH_STONE } else { [0.2, 0.19, 0.18] }, ..MeshVertex::new(p.position, p.normal, [0.0; 3]) };
     // A grid four across, the objects a little apart; seen whole from `--yaw`, a little above.
     let step = radius * 2.6;
@@ -382,7 +390,7 @@ fn bench(
             .map(|o| {
                 let at = [((o % 4) as f32 - 1.5) * step, 0.0, -((o / 4) as f32) * step];
                 let hit = [at[0] + impact[0], impact[1], at[2] + impact[2]];
-                let launch = Launch { push, seed: args.seed as u32 + o as u32, shadows, ..Launch::new(at, hit, args.speed, radius, 0.0) };
+                let launch = Launch { push, seed: (args.seed as u32).wrapping_add(o as u32), shadows, ..Launch::new(at, hit, args.speed, radius, 0.0) };
                 Shattered { mesh: id, launch, age: 0.3 + 0.15 * (o % 6) as f32 }
             })
             .collect();

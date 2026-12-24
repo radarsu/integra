@@ -1,0 +1,115 @@
+/// What of each cascade a frame looks up: the camera's slice of it, and what is lit at a point just off the picture,
+/// along the light's axes from the cascade's centre. A cascade is a square round the sphere round its slice, so a good
+/// part of it is never looked up. What can only shadow that part need not be drawn, nor any texel of it: a caster
+/// shadows what is straight behind it along the light, so one beside every receiver, or behind them all, darkens
+/// nothing.
+///
+/// Only a cascade drawn whole for this frame alone may be cut down so: one that is kept (`shadow_cache.blood`) holds
+/// what later frames look up too.
+namespace ig.render
+
+/// Metres past a receiver its shadow may be looked up at, whatever the texels' size: what strands are offset by
+/// (strands.wgsl, 16 mm).
+priv const LOOKUP_REACH: f32 = 0.02
+
+pub struct Receivers {
+    priv axes: LightAxes
+    priv eye: ig.math.Vec3
+    priv forward: ig.math.Vec3
+    priv tile: u32
+    priv count: u64
+    priv slices: [ReceiverSlice; 4]
+}
+
+/// One cascade's: where its slice begins (its blend with the one before included), and the least and the most of what
+/// is looked up in it along the light's right, up and forward.
+@derive(Copy)
+priv struct ReceiverSlice {
+    from: f32 = 0.0
+    cascade: Cascade = Cascade {}
+    /// Anything of it may be looked up.
+    everywhere: bool = false
+    least: ig.math.Vec3 = .{ x: 3.4028235e38, y: 3.4028235e38, z: 3.4028235e38 }
+    most: ig.math.Vec3 = .{ x: -3.4028235e38, y: -3.4028235e38, z: -3.4028235e38 }
+}
+
+pub fn Receivers.new(camera: CameraShape, axes: LightAxes, cascades: Cascades, tile: u32) -> Receivers {
+    let slices: [ReceiverSlice; 4] = [ReceiverSlice {}; 4]
+    let start: f32 = 0.0
+    for i in 0..cascades.count {
+        let c = cascades.of[i]
+        // `map_shadow` blends into the next cascade over the last 15% of each.
+        slices[i] = ReceiverSlice { from: start * 0.85, cascade: c }
+        for corner in slice_corners(camera, start * 0.85, c.split) { slices[i].reach(axes, corner, 0.0) }
+        start = c.split
+    }
+    Receivers { axes, eye: camera.eye, forward: camera.forward, tile, count: cascades.count, slices }
+}
+
+/// Grows it to take in a sphere.
+@inline
+priv fn ReceiverSlice.reach(mut s: ReceiverSlice, axes: LightAxes, center: ig.math.Vec3, radius: f32) {
+    let d = center.sub(s.cascade.center)
+    let at = ig.math.Vec3 { x: d.dot(axes.right), y: d.dot(axes.up), z: d.dot(axes.forward) }
+    s.least = s.least.min(at.sub(ig.math.Vec3.splat(radius)))
+    s.most = s.most.max(at.add(ig.math.Vec3.splat(radius)))
+}
+
+/// Something is lit at a point within `radius` of `center` that may be off the picture.
+pub fn Receivers.light(mut r: Receivers, center: ig.math.Vec3, radius: f32) {
+    let depth = center.sub(r.eye).dot(r.forward)
+    for i in 0..r.count {
+        let s = r.slices[i]
+        // (What is behind the eye is looked up in the first.)
+        if !s.everywhere && depth - radius < s.cascade.split && (depth + radius > s.from || s.from <= 0.0) {
+            r.slices[i].reach(r.axes, center, radius)
+        }
+    }
+}
+
+/// Anything of cascade `c` may be looked up.
+pub fn Receivers.everywhere(mut r: Receivers, c: u64) { r.slices[c].everywhere = true }
+
+/// Anything that lies `from` metres or more before the eye may be lit off the picture.
+pub fn Receivers.everywhere_from(mut r: Receivers, from: f32) {
+    for i in 0..r.count { if r.slices[i].cascade.split > from { r.slices[i].everywhere = true } }
+}
+
+/// Whether what is looked up in some cascade comes within `texels` of its tile's edge.
+pub fn Receivers.reach_edge(r: Receivers, texels: f32) -> bool {
+    for i in 0..r.count {
+        let s = r.slices[i]
+        let inner = s.cascade.radius - texels * s.cascade.texel
+        if s.everywhere { continue }
+        if s.least.x.abs().max(s.most.x.abs()) > inner || s.least.y.abs().max(s.most.y.abs()) > inner { return true }
+    }
+    false
+}
+
+/// The texels of cascade `c` that may be looked up.
+pub fn Receivers.rect(r: Receivers, c: u64) -> TexelRect {
+    let s = r.slices[c]
+    if s.everywhere { return TexelRect.whole(r.tile) }
+    let side = r.tile.to_f32()
+    let radius = s.cascade.radius
+    let margin = HOLD_MARGIN + LOOKUP_REACH / s.cascade.texel
+    TexelRect {
+        x0: ((s.least.x / radius * 0.5 + 0.5) * side - margin).floor().clamp(0.0, side - 1.0).to_u32()
+        y0: ((-s.most.y / radius * 0.5 + 0.5) * side - margin).floor().clamp(0.0, side - 1.0).to_u32()
+        x1: ((s.most.x / radius * 0.5 + 0.5) * side + margin).ceil().clamp(1.0, side).to_u32()
+        y1: ((-s.least.y / radius * 0.5 + 0.5) * side + margin).ceil().clamp(1.0, side).to_u32()
+    }
+}
+
+/// The planes round what can cast into what is looked up of cascade `c`, as `Cascade.planes` has them round what can
+/// cast into all of it.
+pub fn Receivers.planes(r: Receivers, c: u64) -> [ig.math.Vec4; 6] {
+    let s = r.slices[c]
+    let planes = s.cascade.planes(r.axes)
+    if s.everywhere { return planes }
+    let margin = HOLD_MARGIN * s.cascade.texel + LOOKUP_REACH
+    // (Not the last, towards the sun: what stands there casts onto everything behind it.)
+    let extents: [f32; 5] = [-s.least.x, s.most.x, -s.least.y, s.most.y, s.most.z]
+    for i in 0..5 { planes[i].w -= (s.cascade.radius - (extents[i] + margin)).max(0.0) }
+    planes
+}

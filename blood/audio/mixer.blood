@@ -1,0 +1,483 @@
+/// The real-time mixer: what runs on the audio thread. It is given samples ([[Mixer.load]]) and
+/// commands ([[Mixer.apply]]) and renders stereo ([[Mixer.render]]), [[BLOCK]] frames at a time. A
+/// sample is held until it is let go ([[Mixer.unload]]): its voices fade out, none starts on it again,
+/// and once the last of them has ended its data is dropped as another sample is loaded.
+///
+/// 1. **Voices** (up to [[VOICES]]): each reads its sample at its playback rate with cubic
+///    (Catmull-Rom) interpolation, looping or ending. A voice placed in space then delays each ear on
+///    its own (a short ring buffer read at a fractional delay: the interaural difference) and filters
+///    each ear (two one-pole low-passes, 12 dB an octave: the head's shadow, air, walls); a stereo
+///    sample (a bed of ambience) is heard as made, at its gains. Gains, rate, delays, cutoffs and the
+///    reverb send move towards the values last sent over about [[GLIDE]] seconds, block by block and
+///    linearly within each, so a voice moving every frame neither steps nor clicks; starting and
+///    stopping fade (a one-shot starts at once, its attack intact).
+/// 2. **Buses** scale their voices (volume, ducking: eased the same way). A bus *in the world* sends
+///    its voices into the world's mix (and the reverb, by each voice's send); any other (the
+///    interface) into a mix the world's effects never touch.
+/// 3. **Reverb** ([[Reverb]]), added to the world's mix.
+/// 4. **The world filter**: a low-pass and gain over the world's mix (time slowed, a dream).
+/// 5. **The limiter** ([[Limiter]]), then the master volume.
+///
+/// It neither allocates nor frees while it renders and follows commands: everything is sized when it is
+/// made or a sample is loaded, and a sample let go is freed as another is loaded.
+namespace ig.audio
+
+/// Voices mixed at once at most.
+pub const VOICES: u64 = 64
+/// Buses.
+pub const BUSES: u64 = 8
+/// Frames rendered at a time (a Web Audio render quantum).
+pub const BLOCK: u64 = 128
+/// Seconds a parameter takes to get most of the way to a new value.
+pub const GLIDE: f32 = 0.012
+/// Frames of an ear's delay line (a power of two; the most it delays is two less).
+priv const DELAY: u64 = 64
+
+/// Sampled sound: `channels` interleaved (1 or 2), at `rate` frames a second.
+@derive(Eq)
+pub struct Pcm { pub channels: u8 = 0, pub rate: f32 = 0.0, pub data: Vec<f32> = [] }
+
+pub fn Pcm.frames(p: Pcm) -> u64 { p.data.len() / std.num.max(p.channels, 1).to_u64() }
+
+pub fn Pcm.seconds(p: Pcm) -> f32 { p.frames().to_f32() / p.rate.max(1.0) }
+
+/// A value easing towards a target, block by block.
+@derive(Copy)
+priv struct Ramp { now: f32, target: f32 }
+
+priv fn still(v: f32) -> Ramp { Ramp { now: v, target: v } }
+
+@inline priv fn aim(mut r: Ramp, target: f32) { if target.is_finite() { r.target = target } }
+
+/// Moves it `k` of the way to its target over `n` frames: the value at the start and the step a frame.
+@inline
+priv fn glide(mut r: Ramp, k: f32, n: f32) -> (f32, f32) {
+    let start = r.now
+    let end = start + (r.target - start) * k
+    if (end - r.target).abs() <= 1e-6 * r.target.abs().max(1e-3) { end = r.target }
+    r.now = end
+    (start, (end - start) / n)
+}
+
+@derive(Copy)
+priv struct Playing {
+    active: bool = false
+    sample: u32 = 0
+    bus: u64 = 0
+    looping: bool = false
+    spatial: bool = false
+    /// Frames into the sample.
+    pos: f64 = 0.0
+    rate: Ramp = still(1.0)
+    gain: [Ramp; 2] = [still(0.0); 2]
+    send: Ramp = still(0.0)
+    /// Each ear's one-pole coefficient (1: open), and delay in frames.
+    coef: [Ramp; 2] = [still(1.0); 2]
+    delay: [Ramp; 2] = [still(0.0); 2]
+    line: [f32; 64] = [0.0; 64]
+    write: u64 = 0
+    /// Each ear's two filter stages, left then right.
+    lp: [f32; 4] = [0.0; 4]
+    /// Fading: level and step a frame (rising or falling; at 0 falling, it ends).
+    env: f32 = 1.0
+    env_step: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Bus { gain: Ramp = still(1.0), world: bool = true }
+
+/// Where a sample is: not here, to be played, or let go and not yet dropped.
+@derive(Copy, Eq)
+priv enum Held { Nothing, Here, Leaving }
+
+priv struct Sample { pcm: Pcm = Pcm {}, held: Held = .Nothing }
+
+/// What the mixer has been doing, for a stats panel.
+@derive(Copy, Eq, Show)
+pub struct MixStats {
+    /// Voices playing.
+    pub voices: u32 = 0
+    /// The highest peak since last asked, before the limiter, and the most it turned down (a gain).
+    pub peak: f32 = 0.0
+    pub limited: f32 = 1.0
+}
+
+/// A stereo mix of a block.
+priv struct Mix { left: Vec<f32> = Vec.filled(BLOCK, 0.0), right: Vec<f32> = Vec.filled(BLOCK, 0.0) }
+
+pub struct Mixer {
+    /// Frames rendered a second.
+    pub rate: f32
+    priv samples: Vec<Sample> = []
+    /// Samples let go and not yet dropped.
+    priv leaving: u64 = 0
+    priv voices: Vec<Playing>
+    priv buses: [Bus; 8] = [Bus {}; 8]
+    priv world_cutoff: Ramp = still(OPEN)
+    priv world_gain: Ramp = still(1.0)
+    priv world_filter: [Svf; 2] = [Svf {}; 2]
+    priv reverb: Reverb
+    priv master: Ramp = still(1.0)
+    priv limiter: Limiter
+    /// How far a ramp moves in a full block.
+    priv full: f32
+    /// The mixes of a block: the world's, the other, and what goes to the reverb.
+    priv world: Mix = Mix {}
+    priv flat: Mix = Mix {}
+    priv send: Vec<f32>
+    priv stats: MixStats = MixStats {}
+}
+
+/// A mixer rendering at `rate` frames a second.
+pub fn Mixer.new(rate: f32) -> Mixer {
+    let hz = if rate.is_finite() && rate >= 8000.0 { rate } else { 48_000.0 }
+    Mixer {
+        rate: hz,
+        voices: Vec.filled(VOICES, Playing {}),
+        reverb: Reverb.new(hz),
+        limiter: Limiter.new(hz, CEILING),
+        full: moved(BLOCK, hz),
+        send: Vec.filled(BLOCK, 0.0),
+    }
+}
+
+/// How far a ramp moves in `n` frames.
+priv fn moved(n: u64, rate: f32) -> f32 { 1.0 - ig.math.exp(-n.to_f32() / (GLIDE * rate)) }
+
+/// Keeps `pcm` as sample `id` (any voice playing what was there stops). One of other than one or two
+/// channels is no sample.
+pub fn Mixer.load(mut m: Mixer, id: u32, move pcm: Pcm) {
+    m.drop_unread()
+    while m.samples.len() <= id { m.samples.push(Sample {}) }
+    for v in mut m.voices { if v.sample == id { v.active = false } }
+    let i = id.to_u64()
+    if m.samples[i].held == .Leaving { m.leaving -= 1 }
+    let here = pcm.channels == 1 || pcm.channels == 2
+    m.samples[i] = if here { Sample { pcm: move pcm, held: .Here } } else { Sample {} }
+}
+
+/// Lets sample `id` go: every voice playing it fades out over `fade` seconds (stops at once for 0; one
+/// fading out already keeps its own fade), none starts on it from now on, and its data is dropped as the
+/// next sample is loaded, if no voice reads it by then. Nothing for a sample it does not have; loaded
+/// again, it is the new one's.
+pub fn Mixer.unload(mut m: Mixer, id: u32, fade: f32) {
+    if !m.has(id) { return }
+    let rate = m.rate
+    for v in mut m.voices { if v.active && v.sample == id && v.env_step >= 0.0 { fade_out(mut v, fade, rate) } }
+    m.samples[id.to_u64()].held = .Leaving
+    m.leaving += 1
+}
+
+/// Drops every sample let go that no voice reads any more.
+fn Mixer.drop_unread(mut m: Mixer) {
+    if m.leaving == 0 { return }
+    for i in 0..m.samples.len() {
+        if m.samples[i].held != .Leaving { continue }
+        let read = false
+        for v in m.voices { if v.active && v.sample == i { read = true } }
+        if !read {
+            m.samples[i] = Sample {}
+            m.leaving -= 1
+        }
+    }
+}
+
+/// Whether it has sample `id` to play (not one let go, even while its voices fade out).
+pub fn Mixer.has(m: Mixer, id: u32) -> bool { id < m.samples.len() && m.samples[id.to_u64()].held == .Here }
+
+/// What it has been doing since last asked.
+pub fn Mixer.take_stats(mut m: Mixer) -> MixStats {
+    let s = m.stats
+    m.stats = MixStats { voices: s.voices }
+    s
+}
+
+/// Carries out `words` (see [[Commands]]); stops at anything malformed.
+pub fn Mixer.apply(mut m: Mixer, words: [u32]) {
+    let at: u64 = 0
+    while at < words.len() {
+        let op = words[at]
+        let size = if op < OPERANDS.len() { OPERANDS[op.to_u64()] } else { 0 }
+        let w = words[at + 1..]
+        if size == 0 || w.len() < size { return }
+        m.carry_out(op, w)
+        at += 1 + size
+    }
+}
+
+priv fn Mixer.carry_out(mut m: Mixer, op: u32, w: [u32]) {
+    let first = w[0].to_u64()
+    if op == Commands.PLAY {
+        m.play(w)
+    } else if op == Commands.SET {
+        if first < VOICES && m.voices[first].active { set(mut m.voices[first], read_params(w[1..]), m.rate) }
+    } else if op == Commands.STOP {
+        if first < VOICES && m.voices[first].active { fade_out(mut m.voices[first], number(w[1]), m.rate) }
+    } else if op == Commands.BUS {
+        if first < BUSES {
+            aim(mut m.buses[first].gain, number(w[1]).max(0.0))
+            m.buses[first].world = w[2] != 0
+        }
+    } else if op == Commands.WORLD {
+        aim(mut m.world_cutoff, number(w[0]).clamp(40.0, OPEN))
+        aim(mut m.world_gain, number(w[1]).max(0.0))
+    } else if op == Commands.REVERB {
+        m.reverb.set(number(w[0]), number(w[1]), number(w[2]))
+    } else if op == Commands.MASTER {
+        aim(mut m.master, number(w[0]).max(0.0))
+    } else if op == Commands.HUSH {
+        for v in mut m.voices { if v.active { fade_out(mut v, number(w[0]), m.rate) } }
+    } else {
+        m.unload(w[0], number(w[1]))
+    }
+}
+
+priv fn Mixer.play(mut m: Mixer, w: [u32]) {
+    let (slot, sample, flags) = (w[0].to_u64(), w[1], w[3])
+    if slot >= VOICES || !m.has(sample) { return }
+    let frames = m.samples[sample.to_u64()].pcm.frames().to_f64()
+    let v = Playing {
+        active: true,
+        sample,
+        bus: std.num.min(w[2].to_u64(), BUSES - 1),
+        looping: flags & Commands.LOOP != 0,
+        spatial: flags & Commands.SPATIAL != 0,
+        pos: if frames > 0.0 { number(w[4]).max(0.0).to_f64() % frames } else { 0.0 },
+    }
+    set(mut v, read_params(w[6..]), m.rate)
+    // A new voice starts where it was sent, not gliding there.
+    v.rate.now = v.rate.target
+    v.send.now = v.send.target
+    for e in 0..2 {
+        v.gain[e].now = v.gain[e].target
+        v.coef[e].now = v.coef[e].target
+        v.delay[e].now = v.delay[e].target
+    }
+    let fade_in = number(w[5])
+    if fade_in > 0.0 {
+        v.env = 0.0
+        v.env_step = 1.0 / (fade_in * m.rate)
+    }
+    m.voices[slot] = v
+}
+
+/// Sends `v` towards `p`.
+priv fn set(mut v: Playing, p: Params, rate: f32) {
+    aim(mut v.rate, p.rate.clamp(0.0, 8.0))
+    for e in 0..2 {
+        aim(mut v.gain[e], p.gain[e].max(0.0))
+        aim(mut v.delay[e], (p.delay[e] * rate).clamp(0.0, (DELAY - 2).to_f32()))
+        aim(mut v.coef[e], one_pole(p.cutoff[e], rate))
+    }
+    aim(mut v.send, p.send.max(0.0))
+}
+
+priv fn fade_out(mut v: Playing, seconds: f32, rate: f32) {
+    if seconds <= 0.0 { v.active = false } else { v.env_step = -(v.env.max(0.01)) / (seconds * rate) }
+}
+
+/// A one-pole low-pass's coefficient for `cutoff` (1: no filtering at all, at the top of hearing).
+priv fn one_pole(cutoff: f32, rate: f32) -> f32 {
+    if cutoff >= OPEN * 0.97 { 1.0 } else { 1.0 - ig.math.exp(-std.f32.TAU * cutoff.max(10.0) / rate) }
+}
+
+/// Renders `left.len()` frames into `left` and `right` (the same length).
+pub fn Mixer.render(mut m: Mixer, mut left: [f32], mut right: [f32]) {
+    let n = std.num.min(left.len(), right.len())
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + BLOCK, n)
+        m.block(mut left[at..end], mut right[at..end])
+        at = end
+    }
+}
+
+priv fn Mixer.block(mut m: Mixer, mut left: [f32], mut right: [f32]) {
+    let n = left.len()
+    let k = if n == BLOCK { m.full } else { moved(n, m.rate) }
+    let frames = n.to_f32()
+    std.slice.fill(mut m.world.left[..n], 0.0)
+    std.slice.fill(mut m.world.right[..n], 0.0)
+    std.slice.fill(mut m.flat.left[..n], 0.0)
+    std.slice.fill(mut m.flat.right[..n], 0.0)
+    std.slice.fill(mut m.send[..n], 0.0)
+    let gains: [(f32, f32); 8] = [(0.0, 0.0); 8]
+    for b in 0..BUSES { gains[b] = glide(mut m.buses[b].gain, k, frames) }
+    m.stats.voices = 0
+    for i in 0..VOICES {
+        if !m.voices[i].active { continue }
+        m.stats.voices += 1
+        let bus = m.voices[i].bus
+        let world = m.buses[bus].world
+        let s = m.voices[i].sample.to_u64()
+        let two = m.samples[s].pcm.channels == 2
+        if world {
+            voice(mut m.voices[i], m.samples[s].pcm.data, two, k, gains[bus], mut m.world.left[..n],
+                mut m.world.right[..n], mut m.send[..n])
+        } else {
+            voice(mut m.voices[i], m.samples[s].pcm.data, two, k, gains[bus], mut m.flat.left[..n],
+                mut m.flat.right[..n], mut m.send[..0])
+        }
+    }
+
+    // The world: its reverb, then its filter.
+    m.reverb.run(m.send, mut m.world.left[..n], mut m.world.right[..n], k)
+    let (cutoff, _) = glide(mut m.world_cutoff, k, frames)
+    let (g, dg) = glide(mut m.world_gain, k, frames)
+    if cutoff < 19_500.0 || m.world_cutoff.now != m.world_cutoff.target {
+        for c in 0..2 { tune(mut m.world_filter[c], cutoff, 20.0, 0.75, m.rate) }
+        for i in 0..n {
+            m.world.left[i] = filtered(mut m.world_filter[0], m.world.left[i]).0
+            m.world.right[i] = filtered(mut m.world_filter[1], m.world.right[i]).0
+        }
+    }
+    // Both mixes, limited, at the master volume.
+    let (master, dmaster) = glide(mut m.master, k, frames)
+    for i in 0..n {
+        let l = m.world.left[i] * g + m.flat.left[i]
+        let r = m.world.right[i] * g + m.flat.right[i]
+        g += dg
+        let out = m.limiter.run(l, r)
+        m.stats.peak = m.stats.peak.max(out.peak)
+        m.stats.limited = m.stats.limited.min(out.gain)
+        left[i] = out.left * master
+        right[i] = out.right * master
+        master += dmaster
+    }
+}
+
+/// Renders a block of voice `v` into `left` and `right` (and its send into `send`, unless that is
+/// empty): one loop for each kind of voice, so the loop a voice runs does only what it needs.
+priv fn voice(mut v: Playing, data: [f32], two: bool, k: f32, bus: (f32, f32), mut left: [f32], mut right: [f32],
+    mut send: [f32]) {
+    if data.is_empty() {
+        v.active = false
+    } else if two {
+        run(mut v, data, 2, false, k, bus, mut left, mut right, mut send)
+    } else if v.spatial {
+        run(mut v, data, 1, true, k, bus, mut left, mut right, mut send)
+    } else {
+        run(mut v, data, 1, false, k, bus, mut left, mut right, mut send)
+    }
+}
+
+/// A voice's loop: `channels` of it (a stereo sample is heard as made: its gains, no more), placed in
+/// space or not.
+@inline(always)
+priv fn run(mut v: Playing, data: [f32], channels: u64, spatial: bool, k: f32, bus: (f32, f32), mut left: [f32],
+    mut right: [f32], mut send: [f32]) {
+    let n = left.len()
+    let frames = data.len() / channels
+    let len = frames.to_f64()
+    let (rate, drate) = glide(mut v.rate, k, n.to_f32())
+    let (gl, dgl) = glide(mut v.gain[0], k, n.to_f32())
+    let (gr, dgr) = glide(mut v.gain[1], k, n.to_f32())
+    let (gs, dgs) = glide(mut v.send, k, n.to_f32())
+    let (cl, dcl) = glide(mut v.coef[0], k, n.to_f32())
+    let (cr, dcr) = glide(mut v.coef[1], k, n.to_f32())
+    let (dl, ddl) = glide(mut v.delay[0], k, n.to_f32())
+    let (dr, ddr) = glide(mut v.delay[1], k, n.to_f32())
+    let (level, dlevel) = bus
+    let (pos, env, write) = (v.pos, v.env, v.write)
+    let lp = v.lp
+    for i in 0..n {
+        if pos >= len {
+            if !v.looping {
+                v.active = false
+                break
+            }
+            pos = pos % len
+        }
+        let e = env
+        if v.env_step != 0.0 {
+            env += v.env_step
+            if env >= 1.0 {
+                env = 1.0
+                v.env_step = 0.0
+            } else if env <= 0.0 {
+                v.active = false
+                break
+            }
+        }
+        let (a, b) = read(data, channels, frames, pos, v.looping)
+        let loud = e * level
+        let (l, r) = (a, b)
+        if spatial {
+            v.line[write] = a
+            lp[0] += cl * (delayed(v.line, write, dl) - lp[0])
+            lp[1] += cl * (lp[0] - lp[1])
+            lp[2] += cr * (delayed(v.line, write, dr) - lp[2])
+            lp[3] += cr * (lp[2] - lp[3])
+            write = (write + 1) & (DELAY - 1)
+            cl += dcl
+            cr += dcr
+            dl += ddl
+            dr += ddr
+            l = lp[1]
+            r = lp[3]
+        }
+        left[i] = left[i] + l * gl * loud
+        right[i] = right[i] + r * gr * loud
+        if i < send.len() { send[i] = send[i] + (if channels == 2 { (a + b) * 0.5 } else { a }) * gs * loud }
+        pos += rate.to_f64()
+        rate += drate
+        gl += dgl
+        gr += dgr
+        gs += dgs
+        level += dlevel
+    }
+    v.pos = pos
+    v.env = env
+    v.write = write
+    v.lp = lp
+}
+
+/// The sample at frame `pos` (fractional), cubic between its neighbours: (left, right), the same for
+/// one channel.
+@inline(always)
+priv fn read(data: [f32], channels: u64, frames: u64, pos: f64, looping: bool) -> (f32, f32) {
+    let i = pos.to_u64()
+    let t = (pos - i.to_f64()).to_f32()
+    if i >= 1 && i + 2 < frames {
+        // The common case: all four neighbours inside, one bounds check.
+        let w = data[(i - 1) * channels..(i + 3) * channels]
+        let a = cubic(w[0], w[channels], w[2 * channels], w[3 * channels], t)
+        if channels == 1 { return (a, a) }
+        return (a, cubic(w[1], w[1 + channels], w[1 + 2 * channels], w[1 + 3 * channels], t))
+    }
+    let a = edge(data, channels, frames, i, 0, looping, t)
+    (a, if channels == 2 { edge(data, channels, frames, i, 1, looping, t) } else { a })
+}
+
+/// [[read]] of channel `c` near the sample's ends: its neighbours round the loop, or silence.
+priv fn edge(data: [f32], channels: u64, frames: u64, i: u64, c: u64, looping: bool, t: f32) -> f32 {
+    let x: [f32; 4] = [0.0; 4]
+    for j in 0..4 {
+        // One frame back, so counted from `frames` before it: never under 0.
+        let f = i + frames + j - 1
+        if looping {
+            x[j] = data[f % frames * channels + c]
+        } else if f >= frames && f < 2 * frames {
+            x[j] = data[(f - frames) * channels + c]
+        }
+    }
+    cubic(x[0], x[1], x[2], x[3], t)
+}
+
+@inline(always)
+priv fn cubic(x0: f32, x1: f32, x2: f32, x3: f32, t: f32) -> f32 {
+    let c1 = 0.5 * (x2 - x0)
+    let c2 = x0 - 2.5 * x1 + 2.0 * x2 - 0.5 * x3
+    let c3 = 0.5 * (x3 - x0) + 1.5 * (x1 - x2)
+    ((c3 * t + c2) * t + c1) * t + x1
+}
+
+/// The delay line's sample `delay` frames (fractional) before the one just written at `write`.
+@inline(always)
+priv fn delayed(line: [f32; 64], write: u64, delay: f32) -> f32 {
+    let d = if delay > 0.0 { delay } else { 0.0 }
+    let whole = d.to_u64()
+    let a = line[(write + DELAY - whole) & (DELAY - 1)]
+    let b = line[(write + DELAY - whole - 1) & (DELAY - 1)]
+    a + (b - a) * (d - whole.to_f32())
+}

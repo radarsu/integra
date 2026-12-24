@@ -2,16 +2,15 @@
 //! (and offsets) bound to its slots and the index buffer. Each is made on first use and then
 //! bound with one call, instead of specifying every attribute on every draw (as three.js keeps
 //! one per geometry and program). `first_instance` is emulated as wgpu's GL backend does, by
-//! offsetting the per-instance buffers, so a draw at another first instance is another vertex
-//! array; the cache keeps the most recently used [`VaoCache::CAPACITY`] of them.
+//! offsetting the per-instance buffers, and `base_vertex`, which WebGL2 has no draw for, by
+//! offsetting the per-vertex ones, so a draw at another first instance or base vertex is another
+//! vertex array; the cache keeps the most recently used [`VaoCache::CAPACITY`] of them.
 
+use crate::caps::MAX_VERTEX_BUFFERS;
 use crate::hash::FastMap;
 use crate::shader::VertexLayout;
 use glow::HasContext;
 use std::hash::{Hash, Hasher};
-
-/// Vertex buffer slots a vertex array key holds.
-pub(crate) const KEY_BUFFERS: usize = 8;
 
 /// What a vertex array is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,8 +20,8 @@ pub(crate) struct VertexKey {
     /// Slots used: `buffers[..len]`.
     pub(crate) len: u8,
     /// Per slot: the buffer and the byte offset its attributes start at (with `first_instance`
-    /// applied to per-instance slots).
-    pub(crate) buffers: [Option<(glow::Buffer, u32)>; KEY_BUFFERS],
+    /// applied to per-instance slots, and `base_vertex` to the others).
+    pub(crate) buffers: [Option<(glow::Buffer, u32)>; MAX_VERTEX_BUFFERS],
     pub(crate) index: Option<glow::Buffer>,
 }
 

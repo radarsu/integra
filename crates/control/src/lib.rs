@@ -70,8 +70,9 @@
 //! partition, flushes its journal and lets it go, and says [`ControlRequest::Unhosted`]; only then
 //! is the partition given, under a new epoch, to a node of the new region (which loads it, journal
 //! and all), or to any node once it has waited [`ControlConfig::grace`] for one there. A holder
-//! lost mid-move leaves the partition to the new region all the same. Nobody is seated in it
-//! meanwhile: a character whose home waits for a node is asked to come back in a moment.
+//! lost mid-move leaves the partition to the new region all the same, and one that comes back with
+//! it still hosted is told to let it go again. Nobody is seated in it meanwhile: a character whose
+//! home waits for a node is asked to come back in a moment.
 //!
 //! ## Episodes
 //!
@@ -99,6 +100,8 @@
 //! [`ControlRequest::Unhosted`] and [`ControlRequest::Heartbeat`] are notices: [`Control::handle`]
 //! answers them `None`. Every other request is answered, an [`ControlReply::Error`] when it cannot
 //! be done (a request only a node may make, from no node; a database that cannot be written).
+//! Passwords are hashed outside the lock, few at once ([`MOST_HASHING`]), so nobody waits for
+//! another's but those who come with one.
 
 pub mod accounts;
 mod chat;
@@ -107,6 +110,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -118,9 +122,10 @@ use integra_cluster::{
     PartitionReport, Region, SignedIn,
 };
 use integra_kernel::{Hosting, Listed, Origin, Profile, Record};
-use integra_protocol::{Auth, PARTITION_NAME_LENGTH, Refusal, check_name, check_password};
+use integra_protocol::{Auth, PARTITION_NAME_LENGTH, Refusal, Secret, check_name, check_password};
 use rusqlite::{Connection, Transaction};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Sender;
 
 use accounts::{Account, Accounts, Character, EXPIRY_EVERY, PROVISIONAL_IDLE, SESSION_IDLE, hash, token_hash, verify};
@@ -137,6 +142,10 @@ pub const LEASE: Duration = Duration::from_secs(10);
 pub const GRACE: Duration = Duration::from_secs(30);
 /// How often [`Control::watch`] looks for lost nodes and partitions waiting for one.
 pub const SWEEP: Duration = Duration::from_secs(1);
+/// How many passwords may be hashed or wait for it: whoever comes with one more is asked to come
+/// back. A few seconds' worth, less than a call waits for its answer. As many are hashed at once
+/// (each a few hundredths of a second and 19 MiB) as half the processors there are.
+pub const MOST_HASHING: usize = 128;
 /// How many made-up names a provisional account is offered before its making gives up.
 const NEWCOMER_TRIES: u64 = 64;
 /// How long most of a place's people must have played from another region before the place
@@ -224,6 +233,9 @@ struct Shared<G> {
     founds: bool,
     /// Verified against when a name is unknown, so that takes as long as a wrong password.
     dummy_hash: String,
+    /// Places to hash a password or wait for it ([`MOST_HASHING`]), and turns to.
+    hashing: Semaphore,
+    turns: Semaphore,
     core: Mutex<Core>,
     game: PhantomData<fn() -> G>,
 }
@@ -233,7 +245,7 @@ struct Core {
     accounts: Accounts,
     dir: Directory,
     next_epoch: u64,
-    /// When provisional accounts were last looked over for expiry.
+    /// When sessions and provisional accounts were last looked over for expiry.
     expired: Instant,
 }
 
@@ -403,6 +415,8 @@ impl<G: Hosting> Control<G> {
             home,
             founds,
             dummy_hash: hash("not a password of anyone's").map_err(OpenError::Failed)?,
+            hashing: Semaphore::new(MOST_HASHING),
+            turns: Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2))),
             core: Mutex::new(Core { db, accounts, dir, next_epoch, expired: now }),
             config,
             game: PhantomData,
@@ -451,15 +465,12 @@ impl<G: Hosting> Control<G> {
     }
 
     /// Pushes to `node` go down `pushes` from now on, those queued since it registered first.
-    /// A push never waits for room in the channel: when it is full, it follows from a task of the
-    /// tokio runtime this is called in (words, [`ControlPush::Heard`], are dropped instead).
+    /// A push never waits for room in the channel: when it is full, it follows in its order from a
+    /// task of the tokio runtime this is called in (words, [`ControlPush::Heard`], are dropped
+    /// instead).
     pub fn attach(&self, node: NodeId, pushes: Sender<ControlPush>) {
-        let mut core = self.shared.lock();
-        if let Some(node) = core.dir.nodes.get_mut(&node) {
-            node.sender = Some(pushes);
-            for push in std::mem::take(&mut node.queued) {
-                node.push(push);
-            }
+        if let Some(node) = self.shared.lock().dir.nodes.get_mut(&node) {
+            node.attach(pushes);
         }
     }
 
@@ -604,7 +615,7 @@ impl<G: Hosting> Shared<G> {
                 self.records(writes);
                 return None;
             }
-            ControlRequest::Secure { account, name, password } => self.secure(&account, name, &password),
+            ControlRequest::Secure { account, name, password } => self.secure(&account, name, &password.0),
             ControlRequest::Claim { account, character, origin } => match from {
                 Some(from) => self.claim(from, &account, character, origin),
                 None => needs_node(),
@@ -709,7 +720,7 @@ impl<G: Hosting> Shared<G> {
             load: Load::default(),
             beat: now,
             sender: None,
-            queued: Vec::new(),
+            queued: Default::default(),
             leaving: false,
             showing: Vec::new(),
         };
@@ -738,7 +749,8 @@ impl<G: Hosting> Shared<G> {
                     None => false,
                 },
             };
-            if !kept {
+            // One it left with mid-move is let go still.
+            if !kept || core.dir.parts.get(&name).is_some_and(|p| p.moving.is_some()) {
                 let to = core.dir.location(&name);
                 core.dir.push(id, ControlPush::Unhost { partition: name, to });
             }
@@ -826,7 +838,7 @@ impl<G: Hosting> Shared<G> {
         if !part.durable() {
             return ControlReply::Error(format!("`{name}` is not a place that moves (an instance, or being founded)"));
         }
-        if part.moving.is_some() {
+        if part.moving.is_some() && part.node.is_some() {
             return ControlReply::Error(format!("`{name}` is moving already"));
         }
         if part.region == region {
@@ -862,6 +874,8 @@ impl<G: Hosting> Shared<G> {
                     .flatten()
             });
             if let Some(node) = node {
+                // Given at once, so the next is weighed against it; taken back below if not saved.
+                core.dir.parts.get_mut(&name).expect("waiting above").node = Some(node);
                 given.push((name, node, core.epoch()));
             }
         }
@@ -877,11 +891,14 @@ impl<G: Hosting> Shared<G> {
         });
         if let Err(e) = saved {
             eprintln!("integra-control: cannot give partitions to nodes: {e}");
+            for (name, ..) in given {
+                core.dir.parts.get_mut(&name).expect("waiting above").node = None;
+            }
             return;
         }
         for (name, node, epoch) in given {
             let part = core.dir.parts.get_mut(&name).expect("waiting above");
-            (part.node, part.epoch, part.hosted, part.adopt_until) = (Some(node), epoch, false, None);
+            (part.epoch, part.hosted, part.adopt_until, part.moving) = (epoch, false, None, None);
             let spec = part.spec(&name);
             println!("integra-control: `{name}` goes to {node} (epoch {})", epoch.0);
             core.dir.push(node, ControlPush::Host { spec });
@@ -1113,6 +1130,7 @@ impl<G: Hosting> Shared<G> {
     // ---- accounts ----
 
     fn authenticate(&self, auth: Auth, address: IpAddr) -> ControlReply {
+        let address = accounts::household(address);
         let result = match auth {
             Auth::Token(token) => self.resume(token),
             // A ticket is checked by the node it is for, before the control plane is asked.
@@ -1157,7 +1175,7 @@ impl<G: Hosting> Shared<G> {
             Some(a) => Ok(SignedIn {
                 id: a.id,
                 name: a.name.clone(),
-                token,
+                token: Secret(token),
                 admin: a.admin,
                 provisional: a.provisional(),
                 characters: core.accounts.kept(a, |id| core.dir.home(id)),
@@ -1166,23 +1184,46 @@ impl<G: Hosting> Shared<G> {
         }
     }
 
-    /// Check `password` against the account `name`, answering `wrong` if it does not match.
+    /// Hash a password (`work`) in its turn: [`MOST_HASHING`] may wait for theirs.
+    fn in_turn<T>(&self, work: impl FnOnce() -> T) -> Result<T, (Refusal, String)> {
+        let Ok(_place) = self.hashing.try_acquire() else {
+            return Err((Refusal::Full, "the server is busy: try again in a moment".into()));
+        };
+        let _turn = tokio::runtime::Handle::current().block_on(self.turns.acquire()).expect("never closed");
+        Ok(work())
+    }
+
+    /// Check `password` against the account `name`, answering `wrong` if it does not match. Much may
+    /// have changed once it is hashed, so everything that depends on it is asked again then.
     fn sign_in(&self, name: &str, password: &str, address: IpAddr, wrong: &str) -> Result<SignedIn, (Refusal, String)> {
         let key = name.to_ascii_lowercase();
+        let throttled = || Err((Refusal::Unauthorized, "too many wrong passwords: wait a few minutes".to_string()));
         let stored = {
             let mut core = self.lock();
-            if core.accounts.throttled(&key, address) && !integra_kernel::fault!("control.sign_in_not_throttled") {
-                return Err((Refusal::Unauthorized, "too many wrong passwords: wait a few minutes".into()));
+            if core.accounts.throttled(&key, address) {
+                return throttled();
             }
             core.accounts.accounts.get(&key).map(|a| (a.id, a.password.clone()))
         };
+        // A name nobody can have is not kept to count by: it may be of any length.
+        let counted = stored.is_some() || check_name(name).is_ok();
         // A provisional account has no password: nothing signs it in but its token.
         let (id, phc) = stored.filter(|(_, phc)| !phc.is_empty()).unwrap_or_else(|| (0, self.dummy_hash.clone()));
-        if id == 0 || !verify(password, &phc) {
-            self.lock().accounts.note(&[format!("name:{key}"), format!("address:{address}")]);
-            return Err((Refusal::Unauthorized, wrong.to_string()));
+        let right = self.in_turn(|| verify(password, &phc))? && id != 0;
+        let mut core = self.lock();
+        // However many were asked about at once, no more are told of than may be wrong.
+        if core.accounts.throttled(&key, address) {
+            return throttled();
         }
-        self.start_session(id)
+        // The account it was right for, if that still has it: a reset gives its number to another.
+        if right && core.accounts.by_id(id).is_some_and(|a| a.password == phc) {
+            return start_session(&mut core, id);
+        }
+        if counted {
+            core.accounts.note(format!("name:{key}"));
+        }
+        core.accounts.note(format!("address:{address}"));
+        Err((Refusal::Unauthorized, wrong.to_string()))
     }
 
     /// Create the account `name`, then sign it in.
@@ -1190,12 +1231,16 @@ impl<G: Hosting> Shared<G> {
         check_name(&name).map_err(|e| (Refusal::BadName, e))?;
         check_password(password).map_err(|e| (Refusal::BadName, e))?;
         let registrations = format!("register:{address}");
-        if self.lock().accounts.recent(&registrations, Duration::from_secs(3600)) >= accounts::REGISTRATIONS {
-            return Err((Refusal::Unauthorized, "too many new accounts from your address: try again later".into()));
-        }
-        let phc = hash(password).map_err(|e| (Refusal::Unauthorized, e))?;
+        let throttled = |core: &mut Core| match core.accounts.over(&registrations, accounts::REGISTRATIONS) {
+            true => Err((Refusal::Unauthorized, "too many new accounts from your address: try again later".to_string())),
+            false => Ok(()),
+        };
+        throttled(&mut self.lock())?;
+        let phc = self.in_turn(|| hash(password))?.map_err(|e| (Refusal::Unauthorized, e))?;
         let mut core = self.lock();
         let core = &mut *core;
+        // Others from there may have registered meanwhile.
+        throttled(core)?;
         if core.accounts.accounts.contains_key(&name.to_ascii_lowercase()) {
             return Err((Refusal::BadName, format!("the name `{name}` is taken")));
         }
@@ -1219,7 +1264,7 @@ impl<G: Hosting> Shared<G> {
         }
         core.accounts.next_account = id + 1;
         core.accounts.insert(account_of(row));
-        core.accounts.note(&[registrations]);
+        core.accounts.note(registrations);
         println!("integra-control: account `{name}` registered as #{id}");
         start_session(core, id)
     }
@@ -1231,7 +1276,7 @@ impl<G: Hosting> Shared<G> {
         let registrations = format!("register:{address}");
         let mut core = self.lock();
         let core = &mut *core;
-        if core.accounts.recent(&registrations, Duration::from_secs(3600)) >= accounts::REGISTRATIONS {
+        if core.accounts.over(&registrations, accounts::REGISTRATIONS) {
             return Err((Refusal::Unauthorized, "too many new accounts from your address: try again later".into()));
         }
         let start = name_hash(&integra_cluster::key::token());
@@ -1299,7 +1344,7 @@ impl<G: Hosting> Shared<G> {
                 region: 0,
             },
         );
-        core.accounts.note(&[registrations]);
+        core.accounts.note(registrations);
         println!("integra-control: provisional account `{name}` made as #{id}, its character #{character}");
         start_session(core, id)
     }
@@ -1310,9 +1355,9 @@ impl<G: Hosting> Shared<G> {
         if let Err(why) = check_name(&name).and_then(|()| check_password(password)) {
             return ControlReply::Error(why);
         }
-        let phc = match hash(password) {
-            Ok(phc) => phc,
-            Err(e) => return ControlReply::Error(e),
+        let phc = match self.in_turn(|| hash(password)) {
+            Ok(Ok(phc)) => phc,
+            Ok(Err(why)) | Err((_, why)) => return ControlReply::Error(why),
         };
         let mut core = self.lock();
         let core = &mut *core;
@@ -1345,15 +1390,35 @@ impl<G: Hosting> Shared<G> {
         ControlReply::Secured { account: name.clone(), name }
     }
 
-    /// Delete every provisional account nobody has signed in with or played for
-    /// [`PROVISIONAL_IDLE`] (one in play, held by a match or founding a place waits): its
-    /// character is forgotten in every place, so its home and seat are free again.
+    /// Every [`EXPIRY_EVERY`], forget the failures too old to count, let go of every session
+    /// unused for [`SESSION_IDLE`], and delete every provisional account nobody has signed in with
+    /// or played for [`PROVISIONAL_IDLE`] (one in play, held by a match or founding a place waits):
+    /// its character is forgotten in every place, so its home and seat are free again.
     fn expire(&self, core: &mut Core, now: Instant) {
         if now.saturating_duration_since(core.expired) < EXPIRY_EVERY {
             return;
         }
         core.expired = now;
+        core.accounts.forget_attempts(now);
+        Self::expire_sessions(core, unix_now().saturating_sub(SESSION_IDLE.as_secs()));
         Self::expire_before(core, unix_now().saturating_sub(PROVISIONAL_IDLE.as_secs()));
+    }
+
+    /// Let go of every session last used before `before` (Unix seconds).
+    fn expire_sessions(core: &mut Core, before: u64) {
+        let unused: Vec<[u8; 32]> =
+            core.accounts.sessions.iter().filter(|(_, (_, used))| *used < before).map(|(hash, _)| *hash).collect();
+        if unused.is_empty() {
+            return;
+        }
+        let saved = write(&mut core.db, |tx| unused.iter().try_for_each(|hash| store::delete_session(tx, hash)));
+        if let Err(e) = saved {
+            eprintln!("integra-control: cannot delete unused sessions: {e}");
+            return;
+        }
+        for hash in unused {
+            core.accounts.sessions.remove(&hash);
+        }
     }
 
     /// Delete every provisional account last of use before `before` (Unix seconds): see
@@ -1365,9 +1430,8 @@ impl<G: Hosting> Shared<G> {
         };
         let idle: Vec<(u64, String, Vec<u64>)> = core
             .accounts
-            .accounts
-            .values()
-            .filter(|a| a.provisional() && a.playing.is_none() && core.accounts.last_used(a) < before)
+            .idle(before)
+            .into_iter()
             .filter(|a| !a.characters.iter().any(|&c| busy(&core.dir, c)))
             .map(|a| (a.id, a.name.clone(), a.characters.clone()))
             .collect();
@@ -1379,6 +1443,8 @@ impl<G: Hosting> Shared<G> {
             eprintln!("integra-control: cannot delete idle provisional accounts: {e}");
             return;
         }
+        let gone: HashSet<u64> = idle.iter().map(|(id, ..)| *id).collect();
+        core.accounts.sessions.retain(|_, (account, _)| !gone.contains(account));
         for (id, name, characters) in idle {
             for &character in &characters {
                 core.accounts.remove_character(character);
@@ -1386,16 +1452,11 @@ impl<G: Hosting> Shared<G> {
             if let Some(key) = core.accounts.keys.remove(&id) {
                 core.accounts.accounts.remove(&key);
             }
-            core.accounts.sessions.retain(|_, (account, _)| *account != id);
             for character in characters {
                 core.dir.push_all(&ControlPush::Forget { identity: character });
             }
             println!("integra-control: provisional account `{name}` (#{id}) left unplayed: deleted, its character forgotten");
         }
-    }
-
-    fn start_session(&self, id: u64) -> Result<SignedIn, (Refusal, String)> {
-        start_session(&mut self.lock(), id)
     }
 
     fn create(&self, account: &str, name: String, profile: Profile, record: Record) -> ControlReply {
@@ -1681,23 +1742,17 @@ fn start_session(core: &mut Core, id: u64) -> Result<SignedIn, (Refusal, String)
     let token = integra_cluster::key::token();
     let hash = token_hash(&token);
     let now = unix_now();
-    let expired = now.saturating_sub(SESSION_IDLE.as_secs());
-    let saved = write(&mut core.db, |tx| {
-        store::delete_sessions_before(tx, expired)?;
-        store::insert_session(tx, &hash, id, now)
-    });
-    if let Err(e) = saved {
+    if let Err(e) = write(&mut core.db, |tx| store::insert_session(tx, &hash, id, now)) {
         eprintln!("integra-control: cannot save a session: {e}");
         return Err((Refusal::Unauthorized, "the server could not sign you in".into()));
     }
-    core.accounts.sessions.retain(|_, (_, used)| *used >= expired);
     core.accounts.sessions.insert(hash, (id, now));
     let account =
         core.accounts.by_id(id).ok_or((Refusal::Unauthorized, "that account no longer exists".to_string()))?;
     Ok(SignedIn {
         id,
         name: account.name.clone(),
-        token,
+        token: Secret(token),
         admin: account.admin,
         provisional: account.provisional(),
         characters: core.accounts.kept(account, |c| core.dir.home(c)),
@@ -1715,8 +1770,9 @@ fn lose(core: &mut Core, node: NodeId, now: Instant) {
         let part = core.dir.parts.get_mut(&name).expect("listed above");
         if part.durable() {
             (part.node, part.hosted, part.waiting) = (None, false, now);
-            // Lost mid-move: it is in its new region all the same.
-            if let Some(region) = part.moving.take() {
+            // Lost mid-move: it is in its new region all the same, and still moving should the
+            // node come back with it.
+            if let Some(region) = part.moving {
                 (part.region, part.drift) = (region, None);
                 moved.push((name, region));
             }

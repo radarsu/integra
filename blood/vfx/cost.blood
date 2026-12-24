@@ -1,0 +1,498 @@
+/// What an effect costs a frame, measured on the CPU (no GPU, no renderer): how many of each primitive it hands over
+/// and how much of the picture they cover ([[Cost]], [[measure]]). What that costs a real GPU in milliseconds is
+/// [[GpuModel]]'s, and what it hands over over its life [[CostCurve]]'s. The preview reports it per quality and the
+/// game's cost test holds every effect file to a budget by it ([[Budget]]).
+///
+/// **Fill** is the screens' worth of quads a frame blends, each weighted by how dear it is to shade: a burst is cheap
+/// seen from afar and dear seen from inside, so no count bounds it. The soft sprites (particles, effect particles,
+/// flipbook sprites) are what the renderer's budget thins ([[ig.render.Camera.fit]], whose hidden ones are dropped
+/// here too); ribbons and meshes are drawn whole, so an effect's author answers for them alone (`surfaces`: a ribbon
+/// piece by its area, its points' widths whole widths). A distortion (a distorting sprite, ribbon or mesh) is drawn
+/// in a pass of its own that copies the whole frame first, so it is counted apart, unweighted. A volume is marched
+/// through for every pixel its box covers, each pixel's ray taking as many steps as its gas asks for ([[marched]]):
+/// the dearest thing an effect can ask for, so it has a budget of its own. The flipbook sprites are measured by their
+/// quads' area (two half widths a side, a lit one dearer, as the renderer weighs them); nothing hidden behind another
+/// is dropped, so this is what they cost at most. A soft particle is measured by its quad as its shader lays it (a
+/// streak a radius wide and as long as it is drawn out, where the renderer's budget counts it by the square of its
+/// length), weighted by what its sprite costs a pixel ([[particle_weight]]); and the soft particles are drawn at full
+/// resolution at every quality, where the flipbooks are drawn at half below `high` (`fill_full`).
+namespace ig.vfx
+
+/// What a frame's effects hand the renderer, as seen by one camera.
+@derive(Copy, Eq, Show, Default)
+pub struct Cost {
+    /// Flipbook sprites, soft particles, effect particles (fire, smoke, sparks), ribbons (and the points along them),
+    /// meshes, point lights, materials.
+    pub sprites: u32 = 0
+    pub particles: u32 = 0
+    pub effects: u32 = 0
+    pub ribbons: u32 = 0
+    pub points: u32 = 0
+    pub meshes: u32 = 0
+    pub lights: u32 = 0
+    pub materials: u32 = 0
+    /// Screens' worth of weighted soft-sprite quads in view (what the renderer's fill budget thins)...
+    pub fill: f32 = 0.0
+    /// ...of which drawn at full resolution at every quality: the soft particles and effect particles (and those
+    /// simulated on the GPU), where the flipbook sprites are drawn at half resolution below `high`...
+    pub fill_full: f32 = 0.0
+    /// ...and of ribbons and meshes (drawn whole; distorting ones are `distortion`)...
+    pub surfaces: f32 = 0.0
+    /// ...of which lit by the scene (their material's `lit` above nought, however much: shaded by the sun through its
+    /// shadows, the sky and the local lights, dearer than a glow).
+    pub surfaces_lit: f32 = 0.0
+    /// Distorting sprites, ribbons and meshes, and the screens' worth of the picture they cover, unweighted (every
+    /// pixel under one is bent; the pass also copies the whole frame once any is drawn).
+    pub distortions: u32 = 0
+    pub distortion: f32 = 0.0
+    /// Volumes, and the screens' worth of the picture their boxes cover (each pixel of it marched through)...
+    pub volumes: u32 = 0
+    pub march: f32 = 0.0
+    /// ...and those screens each times what a pixel of it takes ([[marched]]): the steps its ray takes, and the times
+    /// it marches towards the sun, per step of the setting ([[MARCH_STEPS]] across a volume's width; a setting or a
+    /// budget of fewer takes as many fewer).
+    pub march_steps: f32 = 0.0
+    pub march_sun: f32 = 0.0
+    /// Pieces of debris (meshes drawn as the scene's, shadowed), and their triangles at the level drawn.
+    pub debris: u32 = 0
+    pub triangles: u32 = 0
+    /// Marks projected on the ground (each read by every pixel of the static surfaces under it).
+    pub decals: u32 = 0
+}
+
+/// Every soft sprite (flipbook sprites, particles, effect particles).
+pub fn Cost.soft(c: Cost) -> u32 { c.sprites + c.particles + c.effects }
+/// Whether any of it is a volume in view.
+pub fn Cost.marches(c: Cost) -> bool { c.volumes > 0 && c.march > 0.0 }
+
+/// The most of each of `a` and `b`: the dearest moment of several.
+pub fn Cost.most(a: Cost, b: Cost) -> Cost { a.zip(b, { x, y => x.max(y) }, { x, y => if x > y { x } else { y } }) }
+/// Each part of both together.
+pub fn Cost.plus(a: Cost, b: Cost) -> Cost { a.zip(b, { x, y => x + y }, { x, y => x + y }) }
+/// What `a` has of each part beyond `b` (none where it has less): what one moment or one way of playing adds over
+/// another.
+pub fn Cost.less(a: Cost, b: Cost) -> Cost {
+    a.zip(b, { x, y => (x - y).max(0.0) }, { x, y => if x > y { x - y } else { 0 } })
+}
+/// Each part of `a` and `b` as `screens` (what covers the picture) and `count` (the rest) put them together.
+priv fn Cost.zip(a: Cost, b: Cost, screens: (f32, f32) -> f32, count: (u32, u32) -> u32) -> Cost {
+    Cost {
+        sprites: count(a.sprites, b.sprites), particles: count(a.particles, b.particles),
+        effects: count(a.effects, b.effects)
+        ribbons: count(a.ribbons, b.ribbons), points: count(a.points, b.points), meshes: count(a.meshes, b.meshes)
+        lights: count(a.lights, b.lights), materials: count(a.materials, b.materials), fill: screens(a.fill, b.fill)
+        fill_full: screens(a.fill_full, b.fill_full), surfaces: screens(a.surfaces, b.surfaces)
+        surfaces_lit: screens(a.surfaces_lit, b.surfaces_lit), distortions: count(a.distortions, b.distortions)
+        distortion: screens(a.distortion, b.distortion), volumes: count(a.volumes, b.volumes),
+        march: screens(a.march, b.march)
+        march_steps: screens(a.march_steps, b.march_steps), march_sun: screens(a.march_sun, b.march_sun)
+        debris: count(a.debris, b.debris), triangles: count(a.triangles, b.triangles), decals: count(a.decals, b.decals)
+    }
+}
+
+/// `c` with what it covers of the picture (fill, surfaces, distortion, march) `by` times as much: as it looks nearer or
+/// bigger. Counts are kept.
+pub fn Cost.scaled(c: Cost, by: f32) -> Cost { c.zip(c, { x, _ => x * by }, { x, _ => x }) }
+
+/// `far` (as seen from [[REFERENCE]]) as an instance `grown` times as big on the picture ([[grown]]) covers it,
+/// `near` being it seen from [[NEAR]]: smaller, by the square of how much smaller it looks; bigger, as a power of how
+/// much bigger it looks drawn through both (each of what it covers: its share of the picture grows from the
+/// reference's to the near one's, as slower than the square as a burst running off the picture grows); its counts the
+/// reference's.
+pub fn Cost.grown(far: Cost, near: Cost, grown: f32) -> Cost {
+    let grown = grown.clamp(0.0, NEAREST)
+    if grown <= 1.0 { return far.scaled(grown) }
+    let t = ig.math.ln(grown) / ig.math.ln(NEAREST)
+    far.zip(near, { far, near =>
+        if far > 0.0 && near > 0.0 {
+            far * ig.math.powf(near / far, t)
+        } else {
+            // One of them none: from the one to the other along the way.
+            far * grown * (1.0 - t) + near * grown / NEAREST * t
+        }
+    }, { far, _ => far })
+}
+
+pub fn Cost.json(c: Cost) -> Json {
+    object_of([
+        ("sprites", count_of(c.sprites)), ("particles", count_of(c.particles)), ("effects", count_of(c.effects))
+        ("ribbons", count_of(c.ribbons)), ("points", count_of(c.points)), ("meshes", count_of(c.meshes))
+        ("lights", count_of(c.lights)), ("materials", count_of(c.materials)), ("fill", real_of(c.fill))
+        ("fill_full", real_of(c.fill_full)), ("surfaces", real_of(c.surfaces)),
+        ("surfaces_lit", real_of(c.surfaces_lit))
+        ("distortions", count_of(c.distortions)), ("distortion", real_of(c.distortion)),
+        ("volumes", count_of(c.volumes))
+        ("march", real_of(c.march)), ("march_steps", real_of(c.march_steps)), ("march_sun", real_of(c.march_sun))
+        ("debris", count_of(c.debris)), ("triangles", count_of(c.triangles)), ("decals", count_of(c.decals)),
+    ])
+}
+
+/// How a picture `aspect` wide per high is seen: enough to place a quad on it.
+@derive(Copy)
+struct Eye { view: ig.math.View, aspect: f32 }
+fn Eye.of(camera: ig.render.Camera, aspect: f32) -> Eye {
+    Eye { view: camera.view(aspect.max(1e-3)), aspect: aspect.max(1e-3) }
+}
+
+/// The screens' worth of a square `reach` metres from its middle each way at `centre`, clipped to the picture (one
+/// whole screen when it reaches the eye).
+fn Eye.screens(eye: Eye, centre: ig.math.Vec3, reach: f32) -> f32 {
+    let d = centre.sub(eye.view.eye)
+    let depth = d.dot(eye.view.forward)
+    if depth - reach <= 1e-3 {
+        // Round the eye or behind it: the whole picture if it may be drawn over it.
+        return if depth + reach > 0.0 && d.length() < reach * 1.5 { 1.0 } else { 0.0 }
+    }
+    let per_y = 1.0 / (depth * eye.view.half_tan)
+    let per_x = per_y / eye.aspect
+    let x = d.dot(eye.view.right) * per_x
+    let y = d.dot(eye.view.up) * per_y
+    let across = (x + reach * per_x).min(1.0) - (x - reach * per_x).max(-1.0)
+    let down = (y + reach * per_y).min(1.0) - (y - reach * per_y).max(-1.0)
+    (across.max(0.0) * 0.5) * (down.max(0.0) * 0.5)
+}
+
+/// The screens' worth of a soft particle's quad at `centre`: `radius` round its middle, drawn out `along` metres more
+/// along its stretch (a streak), as a square of its area (one reaching the eye, by how far it reaches).
+fn Eye.quad(eye: Eye, centre: ig.math.Vec3, radius: f32, along: f32) -> f32 {
+    let radius = radius.max(0.0)
+    let reach = radius + 0.5 * along
+    if centre.sub(eye.view.eye).dot(eye.view.forward) - reach <= 1e-3 { return eye.screens(centre, reach) }
+    eye.screens(centre, (radius * reach).sqrt())
+}
+
+/// The screens' worth of a square `half` metres from its middle each way lying in the plane through `centre` facing
+/// `normal` (a sprite laid on the ground), as an [[Outline]] is seen.
+fn Eye.flat(eye: Eye, centre: ig.math.Vec3, normal: ig.math.Vec3, half: f32) -> f32 {
+    let n = normal.normalize_or(ig.math.Vec3.UP)
+    let across = n.cross(if n.y.abs() < 0.9 { ig.math.Vec3.UP } else { ig.math.Vec3.X }).normalize_or(ig.math.Vec3.X)
+    let u = across.scale(half)
+    let v = n.cross(across).scale(half)
+    let seen = eye.outline()
+    let around: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    for (a, b) in around { seen.corner(centre.add(u.scale(a).add(v.scale(b)))) }
+    seen.screens()
+}
+
+/// The outline of a flat polygon as an eye sees it: its corners given in order ([[Outline.corner]]), however many, each
+/// cut to what is before the eye and to the picture's edges as it comes. Each edge hands on what it leaves to the next,
+/// and what is past the last is the picture's. A thing lying on the ground is seen foreshortened, and from inside a
+/// ring only the ring.
+@derive(Copy)
+struct Outline {
+    eye: Eye
+    /// A little before the eye, the picture's four, and past them all the picture.
+    edges: [Edge; 6]
+    /// Twice the area of what is on the picture, itself two by two.
+    twice: f32 = 0.0
+}
+/// Leaves what is inside of it, where `x·p + w` is at least nought: the first corner that came to it and the last, and
+/// how many.
+@derive(Copy)
+priv struct Edge {
+    plane: ig.math.Vec4 = ig.math.Vec4 {}
+    first: ig.math.Vec3 = ig.math.Vec3.ZERO
+    last: ig.math.Vec3 = ig.math.Vec3.ZERO
+    count: u32 = 0
+}
+fn Eye.outline(eye: Eye) -> Outline {
+    let high = eye.view.half_tan
+    let wide = high * eye.aspect
+    Outline {
+        eye
+        edges: [
+            Edge { plane: ig.math.Vec4 { z: 1.0, w: -1e-3 } }
+            Edge { plane: ig.math.Vec4 { x: -1.0, z: wide } }, Edge { plane: ig.math.Vec4 { x: 1.0, z: wide } }
+            Edge { plane: ig.math.Vec4 { y: -1.0, z: high } }, Edge { plane: ig.math.Vec4 { y: 1.0, z: high } }
+            Edge {},
+        ]
+    }
+}
+/// Its next corner, in the world.
+fn Outline.corner(mut o: Outline, p: ig.math.Vec3) {
+    let view = o.eye.view
+    let d = p.sub(view.eye)
+    // As the eye sees it: across, up, and ahead.
+    o.come(0, ig.math.Vec3 { x: d.dot(view.right), y: d.dot(view.up), z: d.dot(view.forward) })
+}
+/// The corner `p` comes to the edge `at`.
+priv fn Outline.come(mut o: Outline, at: u64, p: ig.math.Vec3) {
+    if o.edges[at].count == 0 { o.edges[at].first = p } else { o.side(at, o.edges[at].last, p) }
+    o.edges[at].last = p
+    o.edges[at].count += 1
+}
+/// Its side from `p` to `q` comes to the edge `at`: what is left of it is handed on.
+priv fn Outline.side(mut o: Outline, at: u64, p: ig.math.Vec3, q: ig.math.Vec3) {
+    if at + 1 == o.edges.len() {
+        let high = o.eye.view.half_tan
+        let wide = high * o.eye.aspect
+        o.twice += p.x / (p.z * wide) * (q.y / (q.z * high)) - q.x / (q.z * wide) * (p.y / (p.z * high))
+        return
+    }
+    let plane = o.edges[at].plane
+    let dp = plane.x * p.x + plane.y * p.y + plane.z * p.z + plane.w
+    let dq = plane.x * q.x + plane.y * q.y + plane.z * q.z + plane.w
+    if dp >= 0.0 { o.come(at + 1, p) }
+    if (dp >= 0.0) != (dq >= 0.0) { o.come(at + 1, p.lerp(q, dp / (dp - dq))) }
+}
+/// The screens' worth of it, every corner given: its last side closes it, at each edge in turn.
+fn Outline.screens(o: Outline) -> f32 {
+    let seen = o
+    for at in 0..seen.edges.len() {
+        let edge = seen.edges[at]
+        if edge.count < 3 { return 0.0 }
+        seen.side(at, edge.last, edge.first)
+    }
+    seen.twice.abs() * 0.5 / 4.0
+}
+
+/// The steps along a flat mesh's edge its outline is followed in.
+priv const ALONG: u64 = 24
+/// The screens' worth of a flat shape (a `Band` or a `Disc`, lying in its own xz) as its reveal draws it: its outline
+/// is its outer edge along the share of u drawn, then its inner edge back. None for a shape that does not lie flat, and
+/// for a slash's crescent: a sliver a few pixels wide, seen near edge on, costs far more than its area (its thin
+/// triangles are shaded in blocks of pixels), and the measured slashes cost about what the square round them says.
+fn Eye.flat_mesh(eye: Eye, mesh: ig.render.VfxMesh) -> Option<f32> {
+    if !(mesh.shape is .Band | .Disc) { return .None }
+    let outline = eye.outline()
+    for k in 0..2 * (ALONG + 1) {
+        let i = if k <= ALONG { k } else { 2 * ALONG + 1 - k }
+        let u = mesh.reveal.x + (mesh.reveal.y - mesh.reveal.x) * i.to_f32() / ALONG.to_f32()
+        outline.corner(
+            in_place(mesh.transform, shape_point(mesh.shape, u, if k <= ALONG { 1.0 } else { 0.0 }, mesh.params))
+        )
+    }
+    .Some(outline.screens())
+}
+/// A point of `shape` at (`u`, `v`) in its own space: what the shader draws, on the CPU.
+priv fn shape_point(shape: ig.render.VfxShape, u: f32, v: f32, k: ig.math.Vec3) -> ig.math.Vec3 {
+    let turn: f32 = match shape {
+        .Sphere | .Dome | .Disc => u * std.f32.TAU,
+        .Tube => u * std.f32.TAU + k.y * std.f32.TAU * v,
+        .Band | .Crescent => k.z + u * std.f32.TAU * k.x,
+        .Spiral => u * std.f32.TAU * k.x,
+    }
+    let (r, y): (f32, f32) = match shape {
+        .Sphere | .Dome => {
+            let (sin, cos) = ig.math.sin_cos(v * (if shape == .Dome { std.f32.PI * 0.5 } else { std.f32.PI }))
+            (sin, cos)
+        },
+        .Tube => (1.0 + (k.x - 1.0) * v, v),
+        .Band => (k.y + (1.0 - k.y) * v, 0.0),
+        .Spiral => {
+            let height = k.z.clamp(0.0, 1.0)
+            (1.0 + (k.y - 1.0) * u, u * (1.0 - height) + v * height)
+        },
+        .Disc => (v, 0.0),
+        .Crescent => {
+            let inner = 1.0 - (1.0 - k.y) * ig.math.powf(ig.math.sin(std.f32.PI * u).max(0.0), 0.6)
+            (inner + (1.0 - inner) * v, 0.0)
+        },
+    }
+    let (sin, cos) = ig.math.sin_cos(turn)
+    ig.math.Vec3 { x: r * cos, y, z: r * sin }
+}
+/// `p` of a transform's own space, in the world.
+priv fn in_place(t: ig.math.Mat4, p: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.Vec3 {
+        x: t.x.x * p.x + t.y.x * p.y + t.z.x * p.z + t.w.x, y: t.x.y * p.x + t.y.y * p.y + t.z.y * p.z + t.w.y
+        z: t.x.z * p.x + t.y.z * p.y + t.z.z * p.z + t.w.z
+    }
+}
+/// The middle of what a mesh's reveal draws of its shape, and how far it reaches from there along the axes at most.
+priv fn mesh_bounds(mesh: ig.render.VfxMesh) -> (ig.math.Vec3, f32) {
+    let lo = ig.math.Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX }
+    let hi = lo.scale(-1.0)
+    for i in 0..17 {
+        let u = mesh.reveal.x + (mesh.reveal.y - mesh.reveal.x) * i.to_f32() / 16.0
+        for j in 0..5 {
+            let p = in_place(mesh.transform, shape_point(mesh.shape, u, j.to_f32() / 4.0, mesh.params))
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+    }
+    let across = hi.sub(lo)
+    (lo.add(hi).scale(0.5), (0.5 * across.x).max(0.5 * across.y).max(0.5 * across.z).max(0.0))
+}
+/// The longest of a transform's three axes: how far a unit shape placed by it reaches.
+priv fn half_extent(t: ig.math.Mat4) -> f32 {
+    ig.render.xyz(t.x).length().max(ig.render.xyz(t.y).length()).max(ig.render.xyz(t.z).length()).max(0.0)
+}
+
+/// What a pixel of a soft particle's quad costs to shade, as a share of a pixel of the soft particles' fill, by its
+/// sprite and how much of its light it gives off (`emits`, 0..1): a puff's lumps and noise (seven exponentials, five
+/// to seven octaves) most, and lit by the scene (`emits` 0) dearer by its per-pixel light; then a ripple, a droplet,
+/// a glow; a spark or a ring a few cheap terms. Fitted to the shipped effects (`integra vfx bench --fit` against the
+/// reports of 2026-12-01: smoke walls of lit puffs, fireworks' glows, puffs and stars on the Intel UHD at `low`,
+/// where they are drawn at full resolution and are most of what an effect costs), where the renderer's fill budget
+/// weighs its own (a puff 1, a spark 0.2).
+pub fn particle_weight(sprite: ig.render.Sprite, emits: f32) -> f32 {
+    match sprite {
+        .Puff => 2.0 - emits.clamp(0.0, 1.0),
+        .Ripple => 0.7,
+        .Drop => 0.5,
+        .Glow => 0.45,
+        .Spark => 0.05,
+        _ => 0.2,
+    }
+}
+/// [[particle_weight]] of an effect particle's sprite, as the renderer's fill budget weighs it: a billow of smoke or
+/// fire most, a spark least.
+priv fn effect_weight(sprite: ig.render.EffectSprite) -> f32 {
+    match sprite {
+        .Smoke | .Blaze => 1.0,
+        .Bolt => 0.8,
+        .Flame => 0.7,
+        .Arc => 0.6,
+        .Shard => 0.4,
+        .Drop | .Bubble => 0.3,
+        .Ember | .Glow | .Ring => 0.2,
+    }
+}
+/// The weighted screens of an effect particle's quad.
+priv fn Eye.effect(eye: Eye, e: ig.render.EffectParticle) -> f32 {
+    let stretched = e.sprite is .Flame | .Ember | .Arc | .Drop | .Bolt | .Blaze
+    let along = if stretched { e.axis.length() } else { 0.0 }
+    let middle = e.position.add(e.axis.scale(if stretched { 0.5 } else { 0.0 }))
+    let half = e.size * (if e.sprite == .Bolt { 36.0 } else { 1.0 })
+    let quad = if e.flat {
+        eye.flat(middle, ig.math.Vec3.UP, half + 0.5 * along)
+    } else {
+        eye.quad(middle, half, along)
+    }
+    quad * effect_weight(e.sprite)
+}
+
+/// What `out` costs seen by `camera` on a picture `aspect` wide per high.
+pub fn measure(out: Output, camera: ig.render.Camera, aspect: f32) -> Cost {
+    let eye = Eye.of(camera, aspect)
+    let sim = out.sims.frame()
+    let cost = Cost {
+        sprites: out.sprites.len().to_u32() + simulated(sim, .Sprites)
+        particles: out.particles.len().to_u32() + simulated(sim, .Particles), effects: out.effects.len().to_u32()
+        ribbons: out.ribbons.len().to_u32(), points: out.points.len().to_u32(), meshes: out.meshes.len().to_u32()
+        lights: out.lights.len().to_u32(), materials: out.materials.len().to_u32(), volumes: out.volumes.len().to_u32()
+        debris: out.debris.len().to_u32(), triangles: out.debris_triangles, decals: out.decals.len().to_u32()
+    }
+    eye.add_soft(out, camera, aspect, mut cost)
+    eye.add_surfaces(out, mut cost)
+    for v in out.volumes {
+        let covered = v.screens(camera, aspect)
+        if covered <= 0.0 { continue }
+        let (steps, sun) = marched(v, eye)
+        cost.march += covered
+        cost.march_steps += covered * steps
+        cost.march_sun += covered * sun
+    }
+    cost
+}
+/// About how many particles simulated on the GPU are drawn as `kind`, by the hand-over's estimate.
+priv fn simulated(sim: ig.render.VfxSimFrame, kind: ig.render.SimDrawn) -> u32 {
+    let count: u32 = 0
+    for k in sim.looks { if k.kind == kind { count += (k.count * k.keep).round().to_u32() } }
+    count
+}
+/// The fill of its soft sprites, and the distortion of those that bend light.
+priv fn Eye.add_soft(eye: Eye, out: Output, camera: ig.render.Camera, aspect: f32, mut cost: Cost) {
+    // What the renderer's fill budget leaves of them with no limit (the hidden dropped), each a quad `size` round its
+    // middle drawn out along its stretch: its area is what is shaded (the budget counts a streak by the square of its
+    // length, many times what a thin one covers).
+    let particles: f32 = 0.0
+    for p in camera.fit(out.particles, aspect, std.f32.INFINITY).0 {
+        // One lying in a plane (a ripple, a ring on the ground), as it lies.
+        let quad = if p.normal == ig.math.Vec3.ZERO { eye.quad(p.center, p.size, p.stretch.length()) } else {
+            eye.flat(p.center, p.normal, p.size)
+        }
+        particles += quad * particle_weight(p.sprite, p.emits)
+    }
+    let effects: f32 = 0.0
+    for e in camera.fit(out.effects, aspect, std.f32.INFINITY).0 { effects += eye.effect(e) }
+    let sprites: f32 = 0.0
+    for s in out.sprites {
+        if !(s.size > 0.0 && s.alpha > 0.0) { continue }
+        // Its quad (two half widths a side, longer along its axis when stretched), wherever its pivot puts it: its
+        // area is what is blended (or bent, for a distortion). Lying in a plane, its axis is the plane's normal: seen
+        // as it lies.
+        let screens = if s.flat { eye.flat(s.position, s.axis, s.size) } else {
+            eye.screens(s.position, s.size + 0.5 * s.axis.length())
+        }
+        if s.distorts {
+            cost.distortion += screens
+            cost.distortions += 1
+        } else {
+            sprites += screens * (if s.lit > 0.0 { 0.8 } else { 0.55 })
+        }
+    }
+    // What is simulated on the GPU: so many at their mean size. Its flipbook sprites go with the frame's, at half
+    // resolution below `high`; its soft particles with the particles, at full.
+    let soft: f32 = 0.0
+    let books: f32 = 0.0
+    for k in out.sims.frame().looks {
+        let screens = eye.screens(k.centre, k.size_mean) * k.count * k.keep
+        if k.kind == .Sprites { books += screens * 0.8 } else { soft += screens * particle_weight(k.sprite, 0.0) }
+    }
+    cost.fill_full = particles + effects + soft
+    cost.fill = cost.fill_full + sprites + books
+}
+/// The surfaces of its ribbons and meshes, and the distortion of those that bend light.
+priv fn Eye.add_surfaces(eye: Eye, out: Output, mut cost: Cost) {
+    for ribbon in out.ribbons {
+        let material = out.materials[ribbon.material.to_u64()]
+        if material.distorts { cost.distortions += 1 }
+        for i in ribbon.first + 1..ribbon.first + ribbon.count {
+            let a = out.points[(i - 1).to_u64()]
+            let b = out.points[i.to_u64()]
+            let long = a.position.sub(b.position).length()
+            // A strip piece as a square of its area.
+            let piece = 0.5 * (long * ((a.width + b.width) * 0.5)).sqrt()
+            cost.cover(material, eye.screens(a.position.lerp(b.position, 0.5), piece))
+        }
+    }
+    for mesh in out.meshes {
+        // What its reveal draws of its shape (a narrow arc of a wide tube is the arc), never more than the whole
+        // shape round its origin: what is drawn is a part of it. One lying flat (a band, a disc) as its outline is
+        // seen, foreshortened and from inside a ring only the ring, counted as the calibration's discs facing the eye
+        // were (by the square round them: 4/π of a disc).
+        let screens = match eye.flat_mesh(mesh) {
+            .Some(screens) => screens * 4.0 / std.f32.PI,
+            .None => {
+                let (middle, reach) = mesh_bounds(mesh)
+                eye.screens(middle, reach).min(
+                    eye.screens(ig.render.xyz(mesh.transform.w), half_extent(mesh.transform))
+                )
+            },
+        }
+        let material = out.materials[mesh.material.to_u64()]
+        if material.distorts { cost.distortions += 1 }
+        cost.cover(material, screens)
+    }
+}
+/// `screens` of a ribbon's or a mesh's material.
+priv fn Cost.cover(mut cost: Cost, material: ig.render.VfxMaterial, screens: f32) {
+    if material.distorts { cost.distortion += screens; return }
+    cost.surfaces += screens * 0.6
+    if material.lit > 0.0 { cost.surfaces_lit += screens * 0.6 }
+}
+
+/// How far from the origin anything `out` holds is drawn, metres.
+priv fn reached(out: Output) -> f32 {
+    let most: f32 = 0.0
+    for s in out.sprites { most = most.max(s.position.length() + s.size * 2.0) }
+    for p in out.particles { most = most.max(p.center.length() + p.size) }
+    for e in out.effects { most = most.max(e.position.length() + (e.size + e.axis.length())) }
+    for p in out.points { most = most.max(p.position.length() + p.width) }
+    for m in out.meshes {
+        let (middle, reach) = mesh_bounds(m)
+        most = most.max((middle.length() + reach).min(ig.render.xyz(m.transform.w).length() + half_extent(m.transform)))
+    }
+    for v in out.volumes {
+        let round = v.bounds()
+        most = most.max(ig.render.xyz(round).length() + round.w)
+    }
+    for d in out.debris {
+        let i = d.instance
+        most = most.max(i.at.length() + i.x.length().max(i.y.length()).max(i.z.length()))
+    }
+    for d in out.decals { most = most.max(d.center.length() + d.right.length()) }
+    most
+}

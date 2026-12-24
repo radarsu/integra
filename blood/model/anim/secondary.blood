@@ -1,0 +1,298 @@
+/// Secondary motion: the inertia of being carried through the world, laid over a finished pose.
+///
+/// A game's rules move a figure as a whole (a dash, a dodge, a knock-back, a hard stop, a snap
+/// turn, a jump and its landing) and the model is drawn in that moving, turning frame. A body
+/// carried in an accelerating frame lags it: the arms swing back as a dash starts and forward as
+/// it stops, arms held out drop on a landing, the chest and head trail a snap turn and catch up.
+/// No clip can know any of this, so it is made here, small and springy.
+///
+/// **What it does not react to** is the pose's own motion: an authored clip has its
+/// follow-through baked in and a captured one was performed with it. This layer reads only how
+/// the figure as a whole moves ([[Secondary.update]]), and the finished pose only for which way each
+/// bone points.
+///
+/// **How.** The figure's acceleration is found from one update's velocity to the next's (the
+/// earlier one turned into the later one's frame first, so turning on the spot while carried
+/// steadily along is no acceleration, and running a circle is the centripetal one it is),
+/// low-passed (other players' velocities arrive in steps) and held within a most; the yaw
+/// acceleration likewise. Each joint group (spine, chest, neck, head, clavicles, upper arms,
+/// forearms, hands) then carries a damped spring that *follows* that acceleration: its state is the
+/// acceleration as the group feels it, late and overshooting once, and the same for the yaw
+/// acceleration. Keeping the response as an acceleration, not as an angle, is what lets one spring
+/// serve bones pointing any way: [[Secondary.apply]] turns it into each bone's rotation from the bone's
+/// direction in the pose at hand, about the axis square to both (a bone along the shove does not turn,
+/// one square to it turns the most), so a hanging arm swings and one held out drops. A yaw
+/// acceleration turns every group back about the vertical, and reaches the arms as what it is at their
+/// joints too, a shove along the circle they are swung round (a hanging arm cannot show a turn about
+/// its own length; it shows this). Each bone's turn is bent smoothly into its group's `max`, which it
+/// never exceeds.
+///
+/// **What it leaves alone.** The hips, the legs and the feet, always: planted feet stay planted.
+/// Arms an action owns ([[Secondary.apply]]'s `keep`). And both arms while the hands are
+/// together (`grip`): a weapon held in both fists is placed there by the clip, and arms swinging each
+/// their own way would tear the grip apart, so they ride the chest's sway instead.
+///
+/// Per figure: [[Secondary.update]] each time it is posed, [[Secondary.apply]] after the pose is
+/// made ([[Figure.pose_into]]), before a [[Reaction]] and skinning; [[Secondary.reset]] when it is placed
+/// anew. At rest it costs nothing; nothing allocates.
+///
+/// **Model space** is the rig's: +Y up, the figure facing +Z, its left side at +X.
+namespace ig.model.anim
+
+/// Joint groups, each with its own springs: spine, chest, neck, head, then the arms'.
+priv const SWAY_GROUPS: u64 = 8
+priv const CLAVICLES: u64 = 4
+
+/// The canonical bones it turns and their groups, parents before children. Never the hips, the
+/// legs or the feet.
+priv const SWAYED: [(u64, u64); 12] = [
+    (SPINE, 0), (CHEST, 1), (NECK, 2), (HEAD, 3),
+    (SHOULDER_L, 4), (UPPER_ARM_L, 5), (FOREARM_L, 6), (HAND_L, 7),
+    (SHOULDER_R, 4), (UPPER_ARM_R, 5), (FOREARM_R, 6), (HAND_R, 7),
+]
+/// Where the wrists are among them.
+priv const WRISTS: [u64; 2] = [7, 11]
+
+/// At rest: every acceleration it holds below this (m/s²: a thousandth of a radian or so at the
+/// loosest joint) and changing slower than that (m/s³).
+priv const SETTLED_ACCELERATION: f32 = 0.1
+priv const SETTLED_JERK: f32 = 3.0
+/// At rest: every yaw acceleration it holds below this (rad/s²) and changing slower than that (rad/s³).
+priv const SETTLED_TURN: f32 = 0.3
+priv const SETTLED_TURN_JERK: f32 = 9.0
+
+/// One joint group's spring and how far it lets its bones swing.
+@derive(Copy, Eq, Show)
+pub struct Sway {
+    /// How fast the group follows the figure's acceleration and swings back: its spring's natural
+    /// frequency, oscillations per second. Lower is heavier, later.
+    pub frequency: f32
+    /// The spring's damping ratio: 1 comes back without overshooting, below 1 swings past rest
+    /// once or more, above 1 creeps back.
+    pub damping: f32
+    /// How far a bone square to an acceleration swings while it lasts, radians per m/s² (a brief
+    /// shove swings it less, by how brief against `frequency`).
+    pub lag: f32
+    /// How far the group turns about the vertical against a yaw acceleration while it lasts,
+    /// radians per rad/s².
+    pub turn: f32
+    /// The most a bone of the group turns from where its pose has it, radians, however hard the
+    /// figure is shoved.
+    pub max: f32
+}
+
+@inline
+priv fn sway(frequency: f32, damping: f32, lag: f32, turn: f32, max: f32) -> Sway { Sway { frequency, damping, lag, turn, max } }
+
+/// Each group as it is by default. The torso and head sway little (people steady their heads, and
+/// [[Gait]] already leans the whole body into an acceleration) and quickly; the arms hang loose, each
+/// part of them a little later than the one above.
+priv const SWAYS: [Sway; 8] = [
+    sway(5.0, 0.65, 0.0003, 0.0004, 0.06),
+    sway(4.5, 0.65, 0.0005, 0.0008, 0.08),
+    sway(5.5, 0.65, 0.0005, 0.0006, 0.08),
+    sway(5.0, 0.6, 0.0006, 0.001, 0.1),
+    sway(4.5, 0.6, 0.001, 0.0, 0.12),
+    sway(3.2, 0.5, 0.0065, 0.001, 0.45),
+    sway(2.8, 0.5, 0.003, 0.0008, 0.4),
+    sway(3.5, 0.55, 0.002, 0.0005, 0.3),
+]
+
+/// A [[Sway]] as data names it: only what it tunes, the rest its group's own.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SwaySpec {
+    @std.Json(omit_empty: true) pub frequency: Option<f32> = .None
+    @std.Json(omit_empty: true) pub damping: Option<f32> = .None
+    @std.Json(omit_empty: true) pub lag: Option<f32> = .None
+    @std.Json(omit_empty: true) pub turn: Option<f32> = .None
+    @std.Json(omit_empty: true) pub max: Option<f32> = .None
+}
+
+/// How loosely a body is carried: how its acceleration is read, and each joint group's spring.
+/// Data names only what it tunes, in a group too (`{ "upper_arms": { "lag": 0.008 } }` keeps the
+/// upper arms' other defaults).
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SecondarySpec {
+    /// The figure's acceleration is low-passed at this many oscillations per second before
+    /// anything follows it: velocities that arrive in steps (the network's, a rule setting a
+    /// speed at once) become shoves a few hundredths of a second long.
+    pub cutoff: f32 = 10.0
+    /// The hardest acceleration anything follows, m/s²: a harder one counts as this.
+    pub max_acceleration: f32 = 60.0
+    /// The hardest yaw acceleration anything follows, rad/s².
+    pub max_turn_acceleration: f32 = 80.0
+    /// A velocity changing by more than this between two updates (m/s) is the figure being
+    /// placed anew (a teleport, a respawn), not shoved: nothing follows it.
+    pub max_jump: f32 = 60.0
+    /// The same for the yaw rate, rad/s.
+    pub max_turn_jump: f32 = 40.0
+    /// How much of the vertical acceleration (a jump, a landing, a step up) is followed, against
+    /// the horizontal.
+    pub vertical: f32 = 0.6
+    /// With the wrists closer than this (metres) the hands hold one thing: the arms get no swing
+    /// of their own and ride the chest's.
+    pub grip: f32 = 0.14
+    /// The arms' swing comes back over this much more distance between the wrists, metres.
+    pub grip_band: f32 = 0.08
+    pub spine: SwaySpec = SwaySpec {}
+    pub chest: SwaySpec = SwaySpec {}
+    pub neck: SwaySpec = SwaySpec {}
+    pub head: SwaySpec = SwaySpec {}
+    /// Both clavicles (`shoulder.l`, `shoulder.r`).
+    pub clavicles: SwaySpec = SwaySpec {}
+    /// Both upper arms: with the forearms, most of what shows.
+    pub upper_arms: SwaySpec = SwaySpec {}
+    pub forearms: SwaySpec = SwaySpec {}
+    pub hands: SwaySpec = SwaySpec {}
+}
+
+/// Every group's spring.
+pub fn SecondarySpec.sways(s: SecondarySpec) -> [Sway; 8] {
+    let out = SWAYS
+    let own = [s.spine, s.chest, s.neck, s.head, s.clavicles, s.upper_arms, s.forearms, s.hands]
+    for g in 0..SWAY_GROUPS {
+        out[g] = Sway {
+            frequency: own[g].frequency ?? out[g].frequency,
+            damping: own[g].damping ?? out[g].damping,
+            lag: own[g].lag ?? out[g].lag,
+            turn: own[g].turn ?? out[g].turn,
+            max: own[g].max ?? out[g].max,
+        }
+    }
+    out
+}
+
+/// What one joint group feels: the acceleration (m/s²) and the yaw acceleration (rad/s²), and how fast
+/// each changes.
+@derive(Copy, Eq, Show, Default)
+priv struct Felt {
+    shove: ig.math.Vec3 = ig.math.Vec3.ZERO
+    shove_rate: ig.math.Vec3 = ig.math.Vec3.ZERO
+    turn: f32 = 0.0
+    turn_rate: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+priv struct Movement { velocity: ig.math.Vec3, turn_rate: f32 }
+
+/// One figure's secondary motion: what it last knew of the figure's movement, and the springs' state.
+@derive(Copy, Eq, Show, Default)
+pub struct Secondary {
+    /// The last update's movement, once there was one: what the next is differentiated against.
+    last: Option<Movement> = .None
+    /// The figure's acceleration, low-passed and not yet held within the most (model frame, m/s²).
+    acceleration: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Its yaw acceleration, low-passed, rad/s².
+    turn: f32 = 0.0
+    felt: [Felt; 8] = [Felt {}; 8]
+}
+
+/// Forget everything: at rest, and the next update is not measured against the last. For a
+/// figure placed anew (a respawn, another body) or one that must hold still.
+pub fn Secondary.reset(mut s: Secondary) { s = Secondary {} }
+
+/// The springs and what they follow, at rest; what the next update is measured against kept.
+priv fn Secondary.rest(mut s: Secondary) { s = Secondary { last: s.last } }
+
+/// At rest: applying it changes nothing that shows.
+pub fn Secondary.is_settled(s: Secondary) -> bool {
+    s.acceleration.length() < SETTLED_ACCELERATION && s.turn.abs() < SETTLED_TURN && std.slice.all(s.felt, { f =>
+        f.shove.length() < SETTLED_ACCELERATION && f.shove_rate.length() < SETTLED_JERK
+            && f.turn.abs() < SETTLED_TURN && f.turn_rate.abs() < SETTLED_TURN_JERK
+    })
+}
+
+/// Advance `dt` seconds, the figure now moving at `velocity` (in its own model frame: x its
+/// left, y up, z forward, m/s) and turning at `turn_rate` (its yaw rate, rad/s, positive
+/// towards its left). A `dt` that is no time, or a change no shove explains (`max_jump`), moves
+/// nothing.
+pub fn Secondary.update(mut s: Secondary, dt: f32, velocity: ig.math.Vec3, turn_rate: f32, spec: SecondarySpec) {
+    if !dt.is_finite() || dt <= 0.0 { return }
+    if !velocity.length().is_finite() || !turn_rate.is_finite() { return s.reset() }
+    let shove = ig.math.Vec3.ZERO
+    let spin: f32 = 0.0
+    if s.last is .Some(before) {
+        // The last velocity, in the frame the figure has turned to since.
+        let change = velocity.sub(turn_y(-turn_rate * dt).rotate(before.velocity))
+        if change.length() <= spec.max_jump && (turn_rate - before.turn_rate).abs() <= spec.max_turn_jump {
+            shove = v3(change.x, change.y * spec.vertical, change.z).over(dt)
+            spin = (turn_rate - before.turn_rate) / dt
+        }
+    }
+    s.last = .Some(Movement { velocity, turn_rate })
+    let time = dt.min(LONGEST_STEP)
+    let pass = ig.math.approach(time, 1.0 / (std.f32.TAU * spec.cutoff.max(0.01)))
+    s.acceleration = s.acceleration.add(shove.sub(s.acceleration).scale(pass))
+    s.turn += (spin - s.turn) * pass
+    if s.is_settled() { return s.rest() }
+    s.follow_shove(time, spec)
+    if s.is_settled() { s.rest() }
+}
+
+/// Every group's spring `time` seconds on, following what the figure is shoved by.
+priv fn Secondary.follow_shove(mut s: Secondary, time: f32, spec: SecondarySpec) {
+    let most = spec.max_acceleration.max(0.0)
+    let hard = s.acceleration.length()
+    let shove = if hard > most { s.acceleration.scale(most / hard) } else { s.acceleration }
+    let fastest = spec.max_turn_acceleration.max(0.0)
+    let turn = s.turn.clamp(-fastest, fastest)
+    let sways = spec.sways()
+    let steps = (time / SUBSTEP).ceil().max(1.0)
+    let h = time / steps
+    for g in 0..SWAY_GROUPS {
+        let omega = std.f32.TAU * sways[g].frequency.max(0.01)
+        let stiffness = omega * omega
+        let damping = 2.0 * sways[g].damping.max(0.0) * omega
+        let f = s.felt[g]
+        for _ in 0..steps.to_u64() {
+            // Semi-implicit Euler: rate first, then the value with the new rate.
+            f.shove_rate = f.shove_rate.add(shove.sub(f.shove).scale(stiffness).sub(f.shove_rate.scale(damping)).scale(h))
+            f.shove = f.shove.add(f.shove_rate.scale(h))
+            f.turn_rate += ((turn - f.turn) * stiffness - f.turn_rate * damping) * h
+            f.turn += f.turn_rate * h
+        }
+        s.felt[g] = f
+    }
+}
+
+/// Add the sway to `pose` (a skeleton bound as `rig`), on top of what it holds. `keep` says,
+/// per canonical bone ([[BONES]]), how much of its sway to keep, 0..1: less where something
+/// that must stay precise owns the bone (an action's arm: a game might keep
+/// `1 − 0.7 ×` [[ActionLayer.weight]]), 1 elsewhere. It is asked only when there is something
+/// to add. A bone the rig lacks is skipped (its children still get their own).
+pub fn Secondary.apply(s: Secondary, rig: Humanoid, mut pose: ig.model.Pose, spec: SecondarySpec, keep: u64 -> f32) {
+    if s.is_settled() { return }
+    // Each swayed bone's place in model space as posed, before any of them is turned.
+    let placed: [ig.model.Rigid; 12] = [ig.model.Rigid.IDENTITY; 12]
+    for i in 0..SWAYED.len() { if rig.bones[SWAYED[i].0] is .Some(b) { placed[i] = posed_joint(rig, pose, b) } }
+    // Hands together hold one thing: the arms then swing only as the chest carries them.
+    let arms: f32 = 1.0
+    if rig.has(HAND_L) && rig.has(HAND_R) {
+        let apart = placed[WRISTS[0]].translation.sub(placed[WRISTS[1]].translation).length()
+        arms = ig.math.smoothstep(spec.grip, spec.grip + spec.grip_band.max(1e-4), apart)
+    }
+    let sways = spec.sways()
+    for i in 0..SWAYED.len() {
+        let (canonical, g) = SWAYED[i]
+        let .Some(bone) = rig.bones[canonical] else { continue }
+        let is_arm = g >= CLAVICLES
+        let share = keep(canonical).clamp(0.0, 1.0) * (if is_arm { arms } else { 1.0 })
+        if share == 0.0 { continue }
+        // Which way the bone points as posed (the head, which leads nowhere, up its own axis).
+        let towards = if CHAIN[canonical].child == NO_BONE { ig.math.Vec3.UP } else { CHAIN[canonical].way }
+        let dir = placed[i].rotation.rotate(rig.align[canonical].conjugate().rotate(towards))
+        // A yaw acceleration reaches an arm's joint as a shove along the circle it is swung
+        // round, the figure's vertical axis at the model's origin.
+        let swung = if is_arm { ig.math.Vec3.UP.cross(placed[i].translation.horizontal()).scale(s.felt[g].turn) } else { ig.math.Vec3.ZERO }
+        let lean = dir.cross(s.felt[g].shove.add(swung).neg()).scale(sways[g].lag)
+            .sub(ig.math.Vec3.UP.scale(s.felt[g].turn * sways[g].turn))
+        let angle = lean.length()
+        let most = sways[g].max.max(0.0)
+        if angle < 1e-6 || most == 0.0 { continue }
+        // Bent smoothly into the most it may turn: as asked while small, never past it.
+        let turn = ig.model.Quat.from_scaled_axis(lean.scale(most * std.f32.tanh(angle / most) * share / angle))
+        add_turn(mut pose, bone, placed[i].rotation, turn)
+    }
+}

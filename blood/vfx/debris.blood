@@ -1,0 +1,217 @@
+/// Debris: mesh particles. A `debris` layer throws real meshes (the library's scanned pieces of stone and wood,
+/// `data/vfx/debris/<name>.json` naming each one's GLB) that fly, tumble, land on the ground the effect stands on,
+/// bounce, slide, come to rest and settle, and die without a pop (sinking into the ground, shrinking, or
+/// dissolving). They are drawn as the scene's own models are (textured static meshes: lit, shadowed, their scans'
+/// maps), and may glow as they cool (molten rock, embers in a crust).
+///
+/// Stateless as everything here: a piece's flight is a function of the instance's seed, its index and the age,
+/// worked out in closed form segment by segment (a ballistic arc with drag, a bounce with restitution and friction,
+/// a slide decelerating to rest), so it plays the same on every client, in a replay, at any frame rate and at every
+/// quality.
+namespace ig.vfx
+
+/// `data/vfx/debris/<name>.json`: a piece as `scripts/assets/scans.py debris` describes it.
+@derive(Default, Form)
+pub struct PieceFile {
+    pub note: str = ""
+    /// Its GLB beside it (`integra_model.scan`: its levels of detail, finest first, and maps).
+    pub scan: str
+    /// Its extent along x, y, z, metres (its longest side 1).
+    pub size: ig.math.Vec3
+    /// The middle it tumbles about (its area's), in its own space: the origin is the middle of its
+    /// footprint on its lowest point, as it rests.
+    pub centre: ig.math.Vec3
+    /// How far its farthest point is from its middle, metres.
+    pub radius: f32
+    /// Triangles of each level, finest first.
+    pub triangles: Vec<u32>
+}
+
+/// `"kind": "debris"`: real meshes thrown out (the library's pieces, `data/vfx/debris/`), each
+/// flying, tumbling, bouncing on the ground the effect stands on, coming to rest and settling,
+/// then dying without a pop; lit and shadowed as the scene's models, glowing where it is hot.
+@derive(Default, Form)
+pub struct DebrisFile {
+    /// The pieces thrown, by name (`data/vfx/debris/<name>.json`): each one picks one of them.
+    pub pieces: Vec<str>
+    pub spawn: SpawnFile = SpawnFile {}
+    /// Seconds each lives, landing, resting and dying in it.
+    pub life: Range
+    /// Where they are thrown from: point, sphere, disc, ring, cone (as an emitter's).
+    pub shape: ShapeFile = ShapeFile {}
+    pub velocity: VelocityFile = VelocityFile {}
+    /// Metres per second squared, in the world (absent: the Earth's, straight down). The world's
+    /// own: no `scale` changes it.
+    pub gravity: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// How fast its speed through the air dies away, per second.
+    pub drag: f32 = 0.0
+    /// Each one's longest side, metres, picked for each.
+    pub size: Range
+    /// Degrees a second it tumbles as it leaves, picked for each (about an axis of its own).
+    pub tumble: Range = Range { least: 180.0, most: 540.0 }
+    /// 0..1: the share of its speed into the ground it keeps as it bounces off (restitution).
+    pub bounce: f32 = 0.3
+    /// 0..1: the share of its speed along the ground it loses at each bounce; sliding, it slows by
+    /// this many times gravity.
+    pub friction: f32 = 0.45
+    /// The most times it bounces before it slides to rest.
+    pub bounces: u32 = 3
+    /// Where the ground is, metres up from the effect's origin (negative: below it), where whoever
+    /// plays it gives no ground (`Instance.ground`). A place, as `offset` is: an instance's scale
+    /// moves it.
+    pub ground: f32 = 0.0
+    /// Seconds it takes, come to rest, to settle onto the face it rests on.
+    pub settle: f32 = 0.2
+    /// How it dies over the last `fade` seconds of its life: sink, shrink, dissolve.
+    pub death: Option<str> = .None
+    pub fade: f32 = 0.6
+    /// What its scan's own colour is multiplied by (darker, warmer, scorched).
+    pub color: Color = Color {}
+    /// 0..1: how wet it looks (smoothing its scan's roughness).
+    pub gloss: f32 = 0.0
+    /// How brightly its cracks glow over its life (0: cold stone). Hot, it glows yellow-white;
+    /// cooling, orange, then a dull red, as rock does.
+    pub glow: Curve = .Constant(0.0)
+}
+
+
+/// A piece of the library.
+@derive(Eq)
+pub struct Piece {
+    pub name: str
+    /// What it is, as its descriptor says.
+    pub about: str
+    /// Its GLB beside it.
+    pub scan: str
+    pub size: ig.math.Vec3
+    pub centre: ig.math.Vec3
+    pub radius: f32
+    pub triangles: Vec<u32>
+}
+
+pub fn Piece.read(name: str, text: str) -> Piece fails { Wrong } {
+    let file: PieceFile = read_file(text)?
+    if file.triangles.is_empty() || !(file.radius > 0.0) || !is_above_nothing(file.size) {
+        fail Wrong { because: "a piece has a level, a `radius` and a `size` above 0" }
+    }
+    Piece {
+        name: name.clone(), about: file.note, scan: file.scan, size: file.size, centre: file.centre
+        radius: file.radius, triangles: file.triangles
+    }
+}
+priv fn is_above_nothing(v: ig.math.Vec3) -> bool { v.x > 0.0 && v.y > 0.0 && v.z > 0.0 }
+
+/// The level drawn at `quality`: the finest at `high` and `max`, the next at `low` and `medium`.
+pub fn Piece.level(p: Piece, quality: Quality) -> u32 {
+    if quality <= .Medium && p.triangles.len() > 1 { 1 } else { 0 }
+}
+
+/// How a piece of debris dies over the last `fade` seconds of its life, in the order of [[Death]].
+pub const DEATHS: [Named; 3] = [
+    Named { name: "sink", about: "sinks into the ground it rests on (rubble settling): the default" }
+    Named { name: "shrink", about: "shrinks to nothing about its middle (crumbling to dust)" }
+    Named { name: "dissolve", about: "dissolves pixel by pixel through an ordered dither (conjured stone unmade)" }
+]
+
+@derive(Copy, Eq, Show)
+pub enum Death { Sink, Shrink, Dissolve }
+
+/// Where a debris layer's pieces are thrown from (its `shape.kind`).
+@derive(Copy, Eq, Show)
+pub enum ThrownFrom { Point, Sphere, Disc, Ring, Cone }
+
+/// A debris layer, resolved: angles in radians.
+@derive(Eq)
+pub struct DebrisLayer {
+    /// The library's pieces it throws.
+    pub pieces: Vec<u32>
+    pub burst: u32
+    pub rate: f32
+    pub most: u32
+    pub life: Range
+    pub shape: ThrownFrom
+    pub radius: f32
+    pub angle: f32
+    pub surface: bool
+    pub speed: Range
+    pub direction: Direction
+    pub spread: f32
+    pub inherit: f32
+    pub gravity: ig.math.Vec3
+    pub drag: f32
+    pub size: Range
+    /// Radians a second.
+    pub tumble: Range
+    pub bounce: f32
+    pub friction: f32
+    pub bounces: u32
+    pub ground: f32
+    pub settle: f32
+    pub death: Death
+    pub fade: f32
+    pub color: ig.math.Vec3
+    pub gloss: f32
+    pub glow: Curve
+}
+
+priv const THROWN_FROM: [str; 5] = ["point", "sphere", "disc", "ring", "cone"]
+
+/// `d` checked, its pieces found in `library`.
+pub fn DebrisLayer.resolve(d: DebrisFile, library: Library) -> DebrisLayer fails { Wrong } {
+    if d.pieces.is_empty() { fail Wrong { because: "it throws no `pieces`" } }
+    let pieces: Vec<u32> = []
+    for name in d.pieces { pieces.push(library.piece(name)?) }
+    let shape: ThrownFrom = match place_of("debris shape", d.shape.kind ?? "point", THROWN_FROM)? {
+        0 => .Point, 1 => .Sphere, 2 => .Disc, 3 => .Ring, _ => .Cone,
+    }
+    if d.shape.body is .Some(_) {
+        fail Wrong {
+            because: "debris is thrown from the effect's place, not from a body: `shape.body` is an emitter's"
+        }
+    }
+    if d.shape.size != ig.math.Vec3.ZERO {
+        fail Wrong {
+            because: folded("""
+                a `size` is an emitter's `box` shape's: debris is thrown from a point, a sphere, a disc, a ring or a
+                cone
+            """)
+        }
+    }
+    let direction: Direction = match d.velocity.direction {
+        .None => .Outward,
+        .Some(.Text(name)) => {
+            // (Thrown, not spawned by an event: off no surface.)
+            WAYS[place_of("direction", name, ["outward", "random", "up", "down", "forward", "back"])?]
+        },
+        .Some(v) => .Frame(read_direction(v)?),
+    }
+    let death: Death = match named_in(DEATHS, "death", d.death ?? "sink")? { 0 => .Sink, 1 => .Shrink, _ => .Dissolve }
+    if d.life.least <= 0.0 || d.life.most < d.life.least {
+        fail Wrong { because: "its life must be above 0, least first" }
+    }
+    if d.size.least <= 0.0 || d.size.most < d.size.least {
+        fail Wrong { because: "its `size` (each piece's longest side, metres) must be above 0, least first" }
+    }
+    if !is_share(d.bounce) || !is_share(d.friction) {
+        fail Wrong { because: "its `bounce` and `friction` are shares, 0..1" }
+    }
+    if d.fade < 0.0 || d.fade > d.life.least {
+        fail Wrong {
+            because: folded("""
+                its `fade` (${plain(d.fade)} s) must be 0 or more and no longer than its shortest life
+                (${plain(d.life.least)} s)
+            """)
+        }
+    }
+    let .Fixed(rate) = d.spawn.rate else { fail Wrong { because: "a debris layer's `spawn.rate` is a number" } }
+    DebrisLayer {
+        pieces, burst: d.spawn.burst, rate: rate.max(0.0), most: d.spawn.most, life: d.life, shape
+        radius: d.shape.radius, angle: radians(d.shape.angle), surface: d.shape.surface, speed: d.velocity.speed,
+        direction
+        spread: radians(d.velocity.spread), inherit: d.velocity.inherit, gravity: d.gravity, drag: d.drag.max(0.0)
+        size: d.size, tumble: d.tumble.times(DEGREES), bounce: d.bounce, friction: d.friction
+        bounces: if d.bounces < 8 { d.bounces } else { 8 }, ground: d.ground, settle: d.settle.max(0.0), death,
+        fade: d.fade
+        color: d.color.rgb, gloss: unit_of(d.gloss), glow: d.glow.clone()
+    }
+}

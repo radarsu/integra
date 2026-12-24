@@ -1,0 +1,735 @@
+/// Every connection of a game server, or of a headless client, behind one small interface: who
+/// asks to be let in, what they say, what is said to them, and when they are gone. WebSocket and
+/// WebTransport are the carriers, and one [[Connections]] takes both: what a caller does is the same.
+///
+/// One thread owns a [[Connections]] and turns it round:
+///
+/// ```text
+/// let net = Connections.open(NetLimits {})?
+/// let port = net.listen(std.sys.SocketAddr.unspecified(8080))?
+/// let heard = NetEvents.new()
+/// loop {
+///     net.wait(mut heard, 10_000_000)?                     // at most 10 ms
+///     for event in heard.list {
+///         match event {
+///             .Asked { id, path, .. } => if path == "/ws" { net.accept(id) } else { net.refuse(id, 404) },
+///             .Message { id, bytes } => { let _ = net.send(id, heard.view(bytes)) },
+///             .Over { id, why } => forget(id),
+///             _ => {},
+///         }
+///     }
+/// }
+/// ```
+///
+/// - **What is said waits** in the connection until the next [[Connections.wait]] (or
+///   [[Connections.flush]]) hands it to the system, all of a turn at once. [[Connections.queued]] is
+///   how much waits; [[NetLimits.queued]] is how much may, and past it nothing more is taken.
+/// - **Other threads** wake a waiting one by its [[Connections.waker]], once they put into some
+///   queue of theirs what it is to say.
+/// - **The way there and back** is measured every [[NetLimits.probe]] ([[NetEvent.RoundTrip]]), which
+///   also finds out who is no longer there ([[NetEnd.Silent]]).
+/// - **Whatever comes from the other side** is bounded: heads, messages, connections, how long a
+///   greeting or a goodbye may take. What breaks the protocol ends that connection and no other.
+/// - **A system without a descriptor left** for who comes closes the door for a tenth of a second and
+///   opens it again, and that is said ([[NetEvents.shut_out]]).
+///
+/// **WebSockets** here are cleartext, as behind a proxy that has the certificate. One whose upgrade an
+/// HTTP server answered is taken over with [[Connections.adopt]].
+///
+/// **WebTransport** takes one session to a QUIC connection. The client opens one stream both ways, and
+/// on it each message goes behind its length, four bytes with the lowest first; the end of that stream
+/// is the end of the session. What is sent with [[Connections.send_newest]] goes as a datagram, or
+/// alone on a stream one way if it is too long for one, which is cut off by the next. A client that
+/// comes to have another address, as a telephone that leaves the house does or anyone behind a router
+/// that forgets, goes on from there, and [[Connections.peer]] says where it is now. One who was silent
+/// for so long that the server has let go of it hears that at once when it speaks again.
+namespace ig.net
+
+/// Names a connection, for as long as it lasts and never another after it.
+@derive(Copy, Eq, Hash, Show)
+pub struct ConnectionId { priv slot: u32, priv turn: u32 }
+
+/// What a [[Connections]] allows each connection, and all of them; times are in nanoseconds.
+@derive(Copy)
+pub struct NetLimits {
+    /// How many there may be at once, those still greeting too. One past them is hung up on. Of those
+    /// who have not shown yet that they are where their datagrams say, a quarter as many are kept, the
+    /// latest.
+    pub connections: u64 = 16_384
+    /// The longest message taken; [[Connections.set_longest]] says otherwise for one of them.
+    pub message: u64 = 65_536
+    /// How much may wait to be sent to one of them.
+    pub queued: u64 = 4_194_304
+    /// How long a new one has to say what it wants, and the caller to answer.
+    pub greeting: u64 = 10_000_000_000
+    /// How often one is asked whether it is still there.
+    pub probe: u64 = 1_000_000_000
+    /// How long one may say nothing at all, not even that.
+    pub silence: u64 = 60_000_000_000
+}
+
+/// A header of a request to be connected, its name in lower case.
+pub struct NetHeader { pub name: str, pub value: str }
+
+/// Bytes of a [[NetEvents]], which [[NetEvents.view]] shows.
+@derive(Copy)
+pub struct Heard { priv from: u64, priv length: u64 }
+
+/// What happened to a connection.
+pub enum NetEvent {
+    /// Someone wants in: to be answered with [[Connections.accept]] or [[Connections.refuse]].
+    Asked { id: ConnectionId, path: str, headers: Vec<NetHeader> }
+    /// The server let us in, whom we dialled.
+    Opened { id: ConnectionId }
+    /// A message, whole, in order after the one before it.
+    Message { id: ConnectionId, bytes: Heard }
+    /// Something said with [[Connections.send_newest]], over WebTransport.
+    Datagram { id: ConnectionId, bytes: Heard }
+    /// How long the way there and back took just now.
+    RoundTrip { id: ConnectionId, ns: u64 }
+    /// They are gone. Nothing of this id comes after it.
+    Over { id: ConnectionId, why: NetEnd }
+}
+
+/// Why a connection is over.
+@derive(Eq, Show)
+pub enum NetEnd {
+    /// They said goodbye. 1005 stands for no code.
+    Closed { code: u32, reason: str }
+    /// The server we dialled did not let us in.
+    Refused { status: u16 }
+    /// The way to them broke off, or never was one.
+    Lost
+    /// They said nothing for too long.
+    Silent
+    /// They broke the protocol, said more than allowed, or are not whom we trust to be the server.
+    Garbled
+}
+
+/// What became of something said.
+@derive(Copy, Eq, Show)
+pub enum Sent {
+    /// It is on its way.
+    Taken
+    /// Too much waits already: it was not taken.
+    Full
+    /// There is no such connection, or not any more.
+    Gone
+}
+
+/// What one [[Connections.wait]] heard, kept by the caller so that its memory is used again.
+pub struct NetEvents {
+    pub list: Vec<NetEvent>
+    /// Why a door took nobody just now, if one did not: it opens again by itself after a while.
+    pub shut_out: Option<str> = .None
+    priv bytes: std.bytes.Bytes
+}
+
+pub fn NetEvents.new() -> NetEvents { NetEvents { list: [], bytes: std.bytes.Bytes.new() } }
+
+/// The bytes of a message, or a datagram, of `events`.
+pub fn NetEvents.view(events: NetEvents, heard: Heard) -> [u8] from { events } {
+    events.bytes.view_range(heard.from, heard.from + heard.length)
+}
+
+pub fn NetEvents.clear(mut events: NetEvents) {
+    events.list.clear()
+    events.shut_out = .None
+    events.bytes.clear()
+}
+
+priv fn events_message(mut events: NetEvents, id: ConnectionId, data: [u8], head: FrameHead) {
+    events.list.push(.Message { id, bytes: Heard { from: events.bytes.len(), length: head.end - head.from } })
+    frame_payload(mut events.bytes, data, head)
+}
+
+/// `bytes` as a message, or as a datagram.
+priv fn events_bytes(mut events: NetEvents, id: ConnectionId, bytes: [u8], is_datagram: bool) {
+    let heard = Heard { from: events.bytes.len(), length: bytes.len() }
+    events.bytes.push_bytes(bytes)
+    events.list.push(if is_datagram { .Datagram { id, bytes: heard } } else { .Message { id, bytes: heard } })
+}
+
+priv fn events_over(mut events: NetEvents, id: ConnectionId, move why: NetEnd) { events.list.push(.Over { id, why }) }
+
+/// How long a goodbye may take.
+priv const LINGER: u64 = 2_000_000_000
+/// How much is read from one connection before the others have their turn.
+priv const READ_AT_ONCE: u64 = 65_536
+/// How many new connections are taken from a door before those that are open have their turn.
+priv const ACCEPT_AT_ONCE: u64 = 256
+/// How long a door stays shut when the system has no descriptor left for who stands before it.
+priv const DOOR_REST: u64 = 100_000_000
+/// A buffer that was larger is given back once it is empty.
+priv const KEPT_BUFFER: u64 = 4096
+/// The poller's tokens above every connection's: the doors', and the waker's.
+priv const DOOR: u64 = 1_099_511_627_776
+priv const WAKER: u64 = 2_199_023_255_552
+
+/// The connections, their sockets and what they wait for.
+pub linear struct Connections {
+    priv limits: NetLimits
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv timers: Timers
+    priv chance: Chance
+    /// Where a read goes first: most of the time what comes is whole.
+    priv scratch: std.bytes.Bytes
+    priv doors: Vec<i32>
+    priv sockets: Vec<SocketLink>
+    /// UDP sockets, the WebTransport connections that share them, and whose each name in a datagram is.
+    priv wires: Vec<Wire>
+    priv webs: Vec<WebLink>
+    priv names: std.Map<u64, u32>
+    priv name_key: std.crypto.SipKey
+    /// What the names' tokens are made with, and from when on someone may be told again that nobody
+    /// here knows them.
+    priv token_key: [u8; 32]
+    priv reset_at: u64
+    /// Whoever began and was not known to be where they say, in turn, some of whom are by now.
+    priv strangers: std.VecDeque<Stranger>
+    priv faith: QuicFaith
+    priv desk: QuicDesk
+    /// A datagram on its way out.
+    priv outgoing: std.bytes.Bytes
+    /// The places in `sockets` nobody has.
+    priv vacant: Vec<u32>
+    priv vacant_webs: Vec<u32>
+    /// Those with something to send, and those of them that wait for their wire. Here, as in a
+    /// [[ConnectionId]], those of `webs` are [[WEB]] and more.
+    priv dirty: Vec<u32>
+    priv stuck: Vec<u32>
+    /// Those accepted with more already said than their request.
+    priv waiting_inside: Vec<u32>
+    priv now: u64
+}
+
+/// The services [[Connections]] stands on.
+pub bundle NetHost = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// None yet: [[Connections.listen]], [[Connections.dial]] and [[Connections.adopt]] make them.
+pub fn Connections.open(limits: NetLimits) -> Connections
+    needs { NetHost, std.sys.Random } fails { std.sys.IoError } {
+    let chance = chance_new()?
+    let name_key: [u8; 16] = [0; 16]
+    chance_fill(mut chance, mut name_key)
+    let token_key: [u8; 32] = [0; 32]
+    chance_fill(mut chance, mut token_key)
+    Connections {
+        limits, poller: std.sys.Poll.open()?, ready: [], timers: timers_new(), chance: move chance,
+        scratch: std.bytes.Bytes.with_capacity(READ_AT_ONCE), doors: [], sockets: [], vacant: [], dirty: [],
+        waiting_inside: [], wires: [], webs: [], names: std.Map.new(), name_key: std.crypto.SipKey.from_bytes(name_key),
+        faith: QuicFaith { identities: [], trust: .Hashes { sha256: [] } }, desk: QuicDesk {}, vacant_webs: [],
+        stuck: [], token_key, reset_at: 0, strangers: std.VecDeque.new(),
+        outgoing: std.bytes.Bytes.with_capacity(1500), now: std.sys.Clock.now(),
+    }
+}
+
+/// Hangs up on everyone and closes the doors.
+pub fn Connections.shut(move net: Connections) needs { NetHost } {
+    net_leave_wires(mut net)
+    let Connections { poller, doors, sockets, wires, .. } = move net
+    for wire in wires { fd_close(wire.fd) }
+    for link in sockets { if link.fd >= 0 { fd_close(link.fd) } }
+    for door in doors { fd_close(door) }
+    std.sys.Poll.close(mut poller) ?? {}
+}
+
+/// Wakes the thread in [[Connections.wait]], from any other.
+pub fn Connections.waker(mut net: Connections) -> std.sys.Waker fails { std.sys.IoError } {
+    net.poller.waker(std.sys.Token { raw: WAKER })?
+}
+
+/// Takes WebSockets at `at` (port 0: one the system chooses) from now on, and says at which port.
+pub fn Connections.listen(
+    mut net: Connections, at: std.sys.SocketAddr,
+) -> u16 needs { NetHost } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    let token = std.sys.Token { raw: DOOR + net.doors.len() }
+    std.sys.Poll.register_fd(mut net.poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    net.doors.push(std.os.into_raw(move fd))
+    port
+}
+
+/// Takes WebTransport at the UDP port of `at` (port 0: one the system chooses) from now on, shows
+/// `identity` to who comes, and says at which port. Any path is asked for; a page finds the server
+/// by a certificate its browser trusts, or by [[NetIdentity.hashes]].
+pub fn Connections.listen_webtransport(mut net: Connections, at: std.sys.SocketAddr, move identity: NetIdentity) -> u16
+    needs { NetHost } fails { std.sys.IoError } {
+    let which = net_open_wire(mut net, at, true)?
+    net.renew(move identity)
+    let fd = std.os.from_raw(net.wires[which].fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+/// Shows `identity` to who comes from now on. Those who are here do not notice.
+pub fn Connections.renew(mut net: Connections, move identity: NetIdentity) { net.faith.identities = [move identity] }
+
+/// Whom to believe that they are the server dialled with WebTransport. Nobody, until this is said.
+pub fn Connections.trust(mut net: Connections, move trust: NetTrust) { net.faith.trust = move trust }
+
+/// How many there are, those still greeting or leaving too.
+pub fn Connections.count(net: Connections) -> u64 {
+    net.sockets.len() - net.vacant.len() + net.webs.len() - net.vacant_webs.len()
+}
+
+/// Dials the WebSocket `path` of the server at `to`, whom requests call `host`. The answer is an
+/// event: [[NetEvent.Opened]] or [[NetEvent.Over]].
+pub fn Connections.dial(mut net: Connections, to: std.sys.SocketAddr, host: str, path: str) -> ConnectionId
+    needs { NetHost } fails { std.sys.IoError } {
+    let (fd, phase) = match std.sys.Net.connect_start(to)? {
+        .Connected { fd } => (std.os.into_raw(move fd), SocketPhase.Greeting),
+        .InProgress { fd } => (std.os.into_raw(move fd), SocketPhase.Dialing),
+    }
+    let slot = net.seat(fd, phase, true)?
+    socket_ask(mut net.sockets[slot], host, path, mut net.chance)
+    net.sockets[slot].is_known = true
+    net.touch(slot)
+    net.id_of(slot)
+}
+
+/// Dials the WebTransport session `path` of the server at `to`, whom requests call `host` and who
+/// proves to be it as [[Connections.trust]] says. The answer is an event: [[NetEvent.Opened]] or
+/// [[NetEvent.Over]].
+pub fn Connections.dial_webtransport(mut net: Connections, to: std.sys.SocketAddr, host: str, path: str) -> ConnectionId
+    needs { NetHost } fails { std.sys.IoError } {
+    if net.count() >= net.limits.connections { fail too_many() }
+    let which = net_wire_to(mut net, to)?
+    let place = QuicPlace { at: to, wire: which }
+    let window = window_for(net.limits.message, true)
+    let quic = quic_dial(place, name_of_host(host), net.limits, window, net.now, mut net.chance)
+    let slot = net_seat_web(mut net, web_new(move quic, 1, host.clone(), path.clone(), net.limits, net.now))
+    net_touch_web(mut net, slot)
+    net_web_id(net, slot)
+}
+
+priv fn too_many() -> std.sys.IoError {
+    std.sys.IoError { kind: .Other { code: std.os.EMFILE }, path: "more connections than allowed" }
+}
+
+/// Takes over a WebSocket whose upgrade an HTTP server has answered: its socket, and what came
+/// after the request (`http.DetachedConn.into_fd`). It is open at once.
+pub fn Connections.adopt(mut net: Connections, move fd: std.os.Fd, already: [u8]) -> ConnectionId
+    needs { NetHost } fails { std.sys.IoError } {
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    let slot = net.seat(std.os.into_raw(move fd), .Open, false)?
+    net.sockets[slot].is_known = true
+    net.sockets[slot].rx.push_bytes(already)
+    net.look_inside(slot)
+    net.id_of(slot)
+}
+
+/// Lets in who asked to be. Gone meanwhile: nothing happens, and [[NetEvent.Over]] says so.
+pub fn Connections.accept(mut net: Connections, id: ConnectionId) {
+    let .Some(slot) = net.find(id) else { return }
+    if slot >= WEB {
+        if !(net.webs[slot - WEB].stage is .Asked) { return }
+        web_accept(mut net.webs[slot - WEB])
+        net_look_inside_web(mut net, slot - WEB)
+        return
+    }
+    if !(net.sockets[slot].phase is .Asked) { return }
+    socket_accept(mut net.sockets[slot])
+    net.sockets[slot].ping_at = net.now + net.limits.probe
+    net.look_inside(slot)
+    net.touch(slot)
+}
+
+/// Turns away who asked to be let in, with an HTTP status (404, 429, 503). The id is over with it.
+pub fn Connections.refuse(mut net: Connections, id: ConnectionId, status: u16) {
+    let .Some(slot) = net.find(id) else { return }
+    if slot >= WEB {
+        if !(net.webs[slot - WEB].stage is .Asked) { return }
+        web_refuse(mut net.webs[slot - WEB], status, net.now)
+        net_touch_web(mut net, slot - WEB)
+        return
+    }
+    if !(net.sockets[slot].phase is .Asked) { return }
+    socket_refuse(mut net.sockets[slot], status, net.now, mut net.chance)
+    net.touch(slot)
+}
+
+/// Says `message`, which arrives whole and after what was said before it, or the connection is
+/// over.
+pub fn Connections.send(mut net: Connections, id: ConnectionId, message: [u8]) -> Sent {
+    let .Some(slot) = net.find(id) else { return .Gone }
+    if slot >= WEB {
+        if !(net.webs[slot - WEB].stage is .Open) { return .Gone }
+        net_touch_web(mut net, slot - WEB)
+        return web_send(mut net.webs[slot - WEB], message, net.limits.queued)
+    }
+    if !(net.sockets[slot].phase is .Open) { return .Gone }
+    if socket_queued(net.sockets[slot]) + message.len() > net.limits.queued { return .Full }
+    socket_frame(mut net.sockets[slot], http.WS_OPCODE_BINARY, message, mut net.chance)
+    net.touch(slot)
+    .Taken
+}
+
+/// Says what is worth nothing once something newer was said: the state of a game. Over a carrier
+/// that has them it goes as a datagram, or alone if it is too long for one, and may be lost or
+/// overtaken ([[NetEvent.Datagram]]); over a WebSocket it is a message like any other.
+pub fn Connections.send_newest(mut net: Connections, id: ConnectionId, bytes: [u8]) -> Sent {
+    let .Some(slot) = net.find(id) else { return .Gone }
+    if slot < WEB { return net.send(id, bytes) }
+    if !(net.webs[slot - WEB].stage is .Open) { return .Gone }
+    net_touch_web(mut net, slot - WEB)
+    web_send_newest(mut net.webs[slot - WEB], bytes)
+}
+
+/// How many bytes wait to be handed to the system for this one, 0 if it is gone.
+pub fn Connections.queued(net: Connections, id: ConnectionId) -> u64 {
+    match net.find(id) {
+        .Some(slot) => if slot >= WEB { web_queued(net.webs[slot - WEB]) } else { socket_queued(net.sockets[slot]) },
+        .None => 0,
+    }
+}
+
+/// How long the way there and back last took, in nanoseconds; 0 before the first is known.
+pub fn Connections.round_trip(net: Connections, id: ConnectionId) -> u64 {
+    match net.find(id) {
+        .Some(slot) => {
+            if slot >= WEB { net.webs[slot - WEB].quic.way.pace.smooth } else { net.sockets[slot].round_trip }
+        },
+        .None => 0,
+    }
+}
+
+/// The longest message taken from this one from now on.
+pub fn Connections.set_longest(mut net: Connections, id: ConnectionId, bytes: u64) {
+    let .Some(slot) = net.find(id) else { return }
+    if slot < WEB { net.sockets[slot].longest = bytes; return }
+    net.webs[slot - WEB].longest = bytes
+    quic_widen(mut net.webs[slot - WEB].quic, window_for(bytes, false))
+    net_touch_web(mut net, slot - WEB)
+}
+
+/// The address at the other end: a proxy's, where there is one. An IPv4 one that came to a door of
+/// IPv6 is the IPv4 one it is, so that whoever comes counts as one address whichever way they come.
+/// The program that provides `std.os.Libc` for this says `ffi: Ffi {}` in its manifest.
+pub fn Connections.peer(net: Connections, id: ConnectionId) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    let slot = net.find(id)?
+    if slot >= WEB { return .Some(plain_ip(net.webs[slot - WEB].quic.way.place.at.ip())) }
+    fd_peer(net.sockets[slot].fd)
+}
+
+/// Has the system keep up to `bytes` that came, and as many that go, for each UDP socket there is so
+/// far. It keeps 208 KiB otherwise, which is a few hundred datagrams: with a thousand players that
+/// is what comes in a few milliseconds, and what comes while the caller is busy for longer is lost.
+/// No more than the system lets a program ask for (`net.core.rmem_max`, `wmem_max`). And has the
+/// datagrams never cut in two on the way, however large they are tried: a way that takes less is to
+/// lose them. The program that provides `std.os.Libc` for this says `ffi: Ffi {}` in its manifest.
+pub fn Connections.hold(mut net: Connections, bytes: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let value = std.num.min(bytes, 1_073_741_824).to_i32()
+    for wire in net.wires {
+        let fd = std.os.from_raw(wire.fd)
+        defer { let _ = std.os.into_raw(move fd) }
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, value)?
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, value)?
+        if std.os.target() is .Linux {
+            // A socket for the longer addresses carries the shorter ones too.
+            std.os.set_option(fd, IP_LEVEL, IP_WHOLE, WHOLE_ALWAYS)?
+            if !wire.is_v4 { std.os.set_option(fd, IPV6_LEVEL, IPV6_WHOLE, WHOLE_ALWAYS)? }
+        }
+    }
+}
+
+/// Linux's names for whether datagrams may be cut in two (`IP_MTU_DISCOVER`, `IPV6_MTU_DISCOVER`), and
+/// for never, whatever it takes the way to take (`IP_PMTUDISC_PROBE`).
+priv const IP_LEVEL: i32 = 0
+priv const IP_WHOLE: i32 = 10
+priv const IPV6_LEVEL: i32 = 41
+priv const IPV6_WHOLE: i32 = 23
+priv const WHOLE_ALWAYS: i32 = 3
+
+/// Says goodbye after all that was said before: a `code` from 1000 on (4000 to 4999 are the
+/// caller's own) and at most 123 bytes of reason. The id is over with it; no event says so.
+pub fn Connections.close(mut net: Connections, id: ConnectionId, code: u16, reason: str) {
+    let .Some(slot) = net.find(id) else { return }
+    if slot >= WEB {
+        web_leave(mut net.webs[slot - WEB], code, reason, net.now)
+        net_touch_web(mut net, slot - WEB)
+        return
+    }
+    socket_leave(mut net.sockets[slot], .Leaving, code, reason, net.now + LINGER, mut net.chance)
+    net.sockets[slot].is_known = false
+    net.touch(slot)
+}
+
+/// Hands on what was said, then waits until something is heard, at most for `patience`
+/// nanoseconds, and puts all of it into `events` in place of what they held.
+pub fn Connections.wait(mut net: Connections, mut events: NetEvents, patience: u64)
+    needs { NetHost } fails { std.sys.IoError } {
+    events.clear()
+    net.now = std.sys.Clock.now()
+    net.hear_inside(mut events)
+    net.flush()
+    let timer = timers_next(net.timers)
+    let still = if events.list.len() > 0 { 0 } else { std.num.min(patience, timer - std.num.min(net.now, timer)) }
+    net.ready.clear()
+    let _ = std.sys.Poll.wait(mut net.poller, mut net.ready, .Some(still))?
+    net.now = std.sys.Clock.now()
+    for i in 0..net.ready.len() {
+        let ready = net.ready[i]
+        let whose = ready.token.raw
+        if whose >= WIRE { net_attend_wire(mut net, whose - WIRE, ready, mut events); continue }
+        if whose >= WAKER { continue }
+        if whose >= DOOR { net.open_door(whose - DOOR, mut events); continue }
+        if whose < net.sockets.len() && net.sockets[whose].fd >= 0 { net.attend(whose, ready, mut events) }
+    }
+    net.look_at_clocks(mut events)
+}
+
+/// Hands on what was said without waiting for the next [[Connections.wait]].
+pub fn Connections.flush(mut net: Connections) needs { NetHost } {
+    while take_last(mut net.dirty) is .Some(slot) {
+        if slot >= WEB { net_write_web(mut net, slot - WEB); continue }
+        net.sockets[slot].is_dirty = false
+        net.write(slot)
+    }
+}
+
+/// The place of `id`, unless it is over.
+priv fn Connections.find(net: Connections, id: ConnectionId) -> Option<u64> {
+    let slot = id.slot.to_u64()
+    if slot >= WEB {
+        let place = slot - WEB
+        let is_there = place < net.webs.len() && net.webs[place].turn == id.turn && net.webs[place].is_known
+        return if is_there { .Some(slot) } else { .None }
+    }
+    if slot >= net.sockets.len() { return .None }
+    if net.sockets[slot].turn != id.turn || !net.sockets[slot].is_known { return .None }
+    .Some(slot)
+}
+
+priv fn Connections.id_of(net: Connections, slot: u64) -> ConnectionId {
+    ConnectionId { slot: slot.to_u32(), turn: net.sockets[slot].turn }
+}
+
+/// Gives a socket a place, and closes it where there is none.
+priv fn Connections.seat(mut net: Connections, fd: i32, phase: SocketPhase, is_client: bool) -> u64
+    needs { NetHost } fails { std.sys.IoError } {
+    errdefer fd_close(fd)
+    if net.count() >= net.limits.connections { fail too_many() }
+    let slot: u64 = take_last(mut net.vacant) ?? net.sockets.len()
+    let turn: u32 = if slot < net.sockets.len() { net.sockets[slot].turn } else { 1 }
+    let is_dialing = phase is .Dialing
+    let link = SocketLink {
+        fd, turn, phase, is_client, is_known: false, accept: "", longest: net.limits.message, heard_at: net.now,
+        deadline: net.now + net.limits.greeting, ping_at: net.now + net.limits.probe, is_watching_writes: is_dialing,
+    }
+    if slot < net.sockets.len() { net.sockets[slot] = move link } else { net.sockets.push(move link) }
+    let interest = std.sys.Interest.of(.Readable)
+    let interest = if is_dialing { interest.with(.Writable) } else { interest }
+    try { std.sys.Poll.register(mut net.poller, fd, std.sys.Token { raw: slot }, interest)? } catch {
+        e => { net.sockets[slot].fd = -1; net.vacant.push(slot.to_u32()); fail e }
+    }
+    net.set_clock(slot)
+    slot
+}
+
+/// Closes a socket and gives its place away.
+priv fn Connections.unseat(mut net: Connections, slot: u64) needs { NetHost } {
+    let fd = net.sockets[slot].fd
+    std.sys.Poll.deregister(mut net.poller, fd) ?? {}
+    fd_close(fd)
+    let turn = net.sockets[slot].turn
+    net.sockets[slot] = SocketLink {
+        fd: -1, turn: turn.wrapping_add(1), phase: .Left, is_client: false, is_known: false, accept: "",
+        longest: 0, heard_at: 0, deadline: 0, ping_at: 0,
+    }
+    net.vacant.push(slot.to_u32())
+}
+
+/// Notes that this one has something to send.
+priv fn Connections.touch(mut net: Connections, slot: u64) {
+    if net.sockets[slot].is_dirty { return }
+    net.sockets[slot].is_dirty = true
+    net.dirty.push(slot.to_u32())
+}
+
+/// Notes that this one has something in hand that was not read yet.
+priv fn Connections.look_inside(mut net: Connections, slot: u64) {
+    if net.sockets[slot].rx.len() == 0 || net.sockets[slot].is_waiting_inside { return }
+    net.sockets[slot].is_waiting_inside = true
+    net.waiting_inside.push(slot.to_u32())
+}
+
+priv fn Connections.hear_inside(mut net: Connections, mut events: NetEvents) {
+    while take_last(mut net.waiting_inside) is .Some(slot) {
+        if slot >= WEB { net_hear_inside_web(mut net, slot - WEB, mut events); continue }
+        net.sockets[slot].is_waiting_inside = false
+        if net.sockets[slot].fd >= 0 { net.take_kept(slot, mut events) }
+    }
+}
+
+/// Reads on in what is kept of a connection, and keeps what is still not whole.
+priv fn Connections.take_kept(mut net: Connections, slot: u64, mut events: NetEvents) {
+    let id = net.id_of(slot)
+    let rx = std.mem.replace(mut net.sockets[slot].rx, std.bytes.Bytes.new())
+    let used = socket_take(mut net.sockets[slot], rx, id, net.now, mut net.chance, mut events)
+    rx.consume(used)
+    if rx.len() > 0 { net.sockets[slot].rx = move rx }
+    net.touch(slot)
+}
+
+priv fn take_last(mut slots: Vec<u32>) -> Option<u64> {
+    try { .Some(slots.pop()?.to_u64()) } catch { std.NotFound { .. } => .None }
+}
+
+/// Takes who stands before a door.
+priv fn Connections.open_door(mut net: Connections, which: u64, mut events: NetEvents) needs { NetHost } {
+    for _ in 0..ACCEPT_AT_ONCE {
+        match fd_accept(net.doors[which]) {
+            .Came { fd } => { let _ = net.seat(fd, .Greeting, false) ?? 0 },
+            .Nobody => return,
+            // The door stays ready while they stand there: it rests, or this would spin.
+            .Refused { why } => {
+                events.shut_out = .Some(why)
+                std.sys.Poll.deregister(mut net.poller, net.doors[which]) ?? {}
+                timers_set(mut net.timers, net.now + DOOR_REST, DOOR + which, 0)
+                return
+            },
+        }
+    }
+}
+
+/// Moves the bytes of a connection whose socket is ready.
+priv fn Connections.attend(
+    mut net: Connections, slot: u64, ready: std.sys.PollEvent, mut events: NetEvents,
+) needs { NetHost } {
+    if net.sockets[slot].phase is .Dialing {
+        if !ready.writable && !ready.hangup && !ready.error { return }
+        if !fd_connected(net.sockets[slot].fd) { net.lose(slot, mut events); return }
+        net.sockets[slot].phase = .Greeting
+        net.touch(slot)
+        return
+    }
+    if ready.writable { net.touch(slot) }
+    if !ready.readable && !ready.hangup && !ready.error { return }
+    // Into the common buffer, unless this one kept something it goes behind.
+    if net.sockets[slot].rx.len() > 0 {
+        match fd_read(net.sockets[slot].fd, mut net.sockets[slot].rx, READ_AT_ONCE) {
+            .Moved => net.take_kept(slot, mut events),
+            .Blocked => {},
+            .Ended => net.lose(slot, mut events),
+        }
+        return
+    }
+    net.scratch.clear()
+    match fd_read(net.sockets[slot].fd, mut net.scratch, READ_AT_ONCE) {
+        .Moved => {
+            let id = net.id_of(slot)
+            let used = socket_take(mut net.sockets[slot], net.scratch, id, net.now, mut net.chance, mut events)
+            if used < net.scratch.len() {
+                net.sockets[slot].rx.push_bytes(net.scratch.view_range(used, net.scratch.len()))
+            }
+            net.touch(slot)
+        },
+        .Blocked => {},
+        .Ended => net.lose(slot, mut events),
+    }
+}
+
+/// The socket has ended: so has the connection.
+priv fn Connections.lose(mut net: Connections, slot: u64, mut events: NetEvents) needs { NetHost } {
+    if net.sockets[slot].is_known { events_over(mut events, net.id_of(slot), .Lost) }
+    net.unseat(slot)
+}
+
+/// Sends what the system takes of what waits, and lets go of who has nothing left to be told.
+priv fn Connections.write(mut net: Connections, slot: u64) needs { NetHost } {
+    let fd = net.sockets[slot].fd
+    if fd < 0 || net.sockets[slot].phase is .Dialing { return }
+    while socket_queued(net.sockets[slot]) > 0 {
+        let sent = net.sockets[slot].sent
+        let step = fd_write(fd, net.sockets[slot].tx, mut sent)
+        net.sockets[slot].sent = sent
+        if step is .Moved { continue }
+        // Ended: the reading side finds the same, and says so.
+        if step is .Ended { net.sockets[slot].tx.clear(); net.sockets[slot].sent = 0 }
+        break
+    }
+    let is_done = socket_queued(net.sockets[slot]) == 0
+    if is_done && net.sockets[slot].sent > 0 {
+        net.sockets[slot].sent = 0
+        if net.sockets[slot].tx.cap() > KEPT_BUFFER {
+            net.sockets[slot].tx = std.bytes.Bytes.new()
+        } else {
+            net.sockets[slot].tx.clear()
+        }
+    } else if net.sockets[slot].sent > READ_AT_ONCE {
+        let sent = net.sockets[slot].sent
+        net.sockets[slot].tx.consume(sent)
+        net.sockets[slot].sent = 0
+    }
+    if is_done && net.sockets[slot].phase is .Left { net.unseat(slot); return }
+    // They read our last word, then the end, though what they still say is not read any more.
+    if is_done && net.sockets[slot].phase is .Deaf { fd_end(fd) }
+    net.watch_writes(slot, !is_done)
+    net.set_clock(slot)
+}
+
+/// Asks the poller to say when the socket takes more, or no longer to.
+priv fn Connections.watch_writes(mut net: Connections, slot: u64, is_wanted: bool) needs { NetHost } {
+    if net.sockets[slot].is_watching_writes == is_wanted { return }
+    net.sockets[slot].is_watching_writes = is_wanted
+    let interest = std.sys.Interest.of(.Readable)
+    let interest = if is_wanted { interest.with(.Writable) } else { interest }
+    std.sys.Poll.modify(mut net.poller, net.sockets[slot].fd, std.sys.Token { raw: slot }, interest) ?? {}
+}
+
+/// When this one is to be looked at again.
+priv fn Connections.clock_of(net: Connections, slot: u64) -> u64 {
+    if net.sockets[slot].phase is .Open {
+        std.num.min(net.sockets[slot].ping_at, net.sockets[slot].heard_at + net.limits.silence)
+    } else {
+        net.sockets[slot].deadline
+    }
+}
+
+priv fn Connections.set_clock(mut net: Connections, slot: u64) {
+    let at = net.clock_of(slot)
+    if at >= net.sockets[slot].armed { return }
+    net.sockets[slot].armed = at
+    timers_set(mut net.timers, at, slot, net.sockets[slot].turn)
+}
+
+/// Pings who is to be pinged, and hangs up on who took too long.
+priv fn Connections.look_at_clocks(mut net: Connections, mut events: NetEvents) needs { NetHost } {
+    while timers_take(mut net.timers, net.now) is .Some(timer) {
+        if timer.whose >= DOOR { net.reopen_door(timer.whose - DOOR); continue }
+        if timer.whose >= WEB { net_look_at_web_clock(mut net, timer, mut events); continue }
+        let slot = timer.whose
+        if net.sockets[slot].turn != timer.turn || net.sockets[slot].fd < 0 { continue }
+        net.sockets[slot].armed = FOREVER
+        if net.clock_of(slot) <= net.now { net.act_on_time(slot, mut events) }
+        if net.sockets[slot].fd >= 0 && net.sockets[slot].turn == timer.turn { net.set_clock(slot) }
+    }
+}
+
+priv fn Connections.act_on_time(mut net: Connections, slot: u64, mut events: NetEvents) needs { NetHost } {
+    if !(net.sockets[slot].phase is .Open) || net.sockets[slot].heard_at + net.limits.silence <= net.now {
+        if net.sockets[slot].is_known { events_over(mut events, net.id_of(slot), .Silent) }
+        net.unseat(slot)
+        return
+    }
+    net.sockets[slot].ping_at = net.now + net.limits.probe
+    // Behind a queue that does not move a ping would measure the queue, once each second it stands.
+    if net.sockets[slot].pinged != 0 || socket_queued(net.sockets[slot]) > MAX_PONG_QUEUE { return }
+    let payload: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut payload, 0, net.now)
+    net.sockets[slot].pinged = net.now
+    socket_frame(mut net.sockets[slot], http.WS_OPCODE_PING, payload, mut net.chance)
+    net.touch(slot)
+}
+
+priv fn Connections.reopen_door(mut net: Connections, which: u64) needs { NetHost } {
+    let token = std.sys.Token { raw: DOOR + which }
+    try { std.sys.Poll.register(mut net.poller, net.doors[which], token, std.sys.Interest.of(.Readable))? } catch {
+        std.sys.IoError { .. } => timers_set(mut net.timers, net.now + DOOR_REST, DOOR + which, 0)
+    }
+}

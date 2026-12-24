@@ -1,0 +1,292 @@
+namespace ig.web
+
+priv fn pool(keys: [str]) -> Pool {
+    let pool = Pool.new(false)
+    for key in keys { let _ = pool.ask(key, 1.0, .None) }
+    pool
+}
+
+priv fn hire(mut pool: Pool, count: u64) { for _ in 0..count { let id = pool.hire(); pool.ready(id, 0.0) } }
+
+/// What is handed out now, as `worker key`.
+priv fn handed(mut pool: Pool) -> str {
+    let out = ""
+    for one in pool.assign(std.u64.MAX) { out.push("${one.worker} ${one.key}, ") }
+    out
+}
+
+/// The order one worker does what waits in.
+priv fn in_turn(mut pool: Pool) -> str {
+    let out = ""
+    for t in 0..pool.waiting() {
+        for one in pool.assign(std.u64.MAX) { out.push("${one.key}, ") }
+        let _ = pool.finished(1, t.to_f64())
+    }
+    out
+}
+
+test "one bounds function by cores and memory" {
+    let bounds = Bounds { most: 3, gb_each: 2.0 }
+    assert bounds.size(16.0, .Some(8.0)) == 3
+    assert bounds.size(4.0, .Some(8.0)) == 2
+    assert bounds.size(1.0, .Some(8.0)) == 1
+    assert bounds.size(16.0, .Some(1.0)) == 1
+    // A device saying nothing is taken to have little.
+    assert bounds.size(16.0, .Some(0.0)) == bounds.size(16.0, .None)
+    assert bounds.size(16.0, .None) < 3
+    assert bounds.size(0.0, .None) == 1
+}
+
+test "workers start for the work waiting, up to the bound and the warm ones" {
+    let few = pool(["a"])
+    assert few.to_start(3, 0) == 1
+    let many = pool(["a", "b", "c", "d", "e"])
+    assert many.to_start(3, 0) == 3
+    let _ = many.hire()
+    let _ = many.hire()
+    // The two starting take two of the five.
+    assert many.to_start(3, 0) == 1
+    let _ = few.hire()
+    assert few.to_start(3, 0) == 0
+    let idle = Pool.new(false)
+    // One kept warm with nothing to do, never past the bound.
+    assert idle.to_start(3, 1) == 1
+    assert idle.to_start(3, 5) == 3
+}
+
+test "the least priority goes first, then the first asked" {
+    let pool = pool([])
+    let _ = pool.ask("far", 30.0, .None)
+    let _ = pool.ask("near", 5.0, .None)
+    let _ = pool.ask("near too", 5.0, .None)
+    let _ = pool.ask("mid", 10.0, .None)
+    assert !pool.ask("mid", 0.0, .None)
+    hire(mut pool, 1)
+    assert in_turn(mut pool) == "near, near too, mid, far, "
+}
+
+// As the camera moves, what waits is moved: moved, a job goes behind those of its new priority already waiting.
+test "a waiting job is moved as its priority changes" {
+    let pool = pool([])
+    let _ = pool.ask("a", 1.0, .None)
+    let _ = pool.ask("b", 1.0, .None)
+    let _ = pool.ask("c", 0.0, .None)
+    let _ = pool.ask("d", 0.0, .None)
+    assert pool.prioritise("b", 0.0)
+    // Unchanged: it keeps its place.
+    assert pool.prioritise("c", 0.0)
+    assert !pool.prioritise("nothing", 0.0)
+    hire(mut pool, 1)
+    assert in_turn(mut pool) == "c, d, b, a, "
+}
+
+test "a cancelled job waiting never runs, and one running is dropped" {
+    let pool = pool(["s:a", "s:b", "t:c"])
+    hire(mut pool, 1)
+    assert handed(mut pool) == "1 s:a, "
+    let gone = pool.cancel_where({ key => key.starts_with("s:") })
+    assert gone.len() == 1 && gone[0].key == "s:b"
+    // Running, but cancelled: asked anew beside it.
+    assert !pool.has("s:a")
+    assert pool.ask("s:a", 1.0, .None)
+    assert pool.finished(1, 1.0).get()?.is_cancelled
+    // `t:c` was asked before the new `s:a`.
+    assert handed(mut pool) == "1 t:c, "
+}
+
+test "what may start is bounded by the room given" {
+    let pool = pool(["a", "b", "c"])
+    hire(mut pool, 3)
+    assert pool.assign(1).len() == 1
+    assert pool.assign(0).len() == 0
+    assert pool.busy() == 1
+    // Two idle, two waiting.
+    assert pool.free() == 0
+    assert pool.assign(std.u64.MAX).len() == 2
+}
+
+// A job building on a map goes to the worker holding it, if free; another worker is fresh to it, and is handed what it
+// starts from.
+test "a job goes to a worker holding what it builds on" {
+    let pool = Pool.new(false)
+    hire(mut pool, 2)
+    let _ = pool.ask("m1", 0.0, .Some(7))
+    assert pool.assign(9) == [Assigned { worker: 1, key: "m1", is_fresh: true }]
+    let _ = pool.finished(1, 1.0)
+    let _ = pool.ask("other", 0.0, .None)
+    let _ = pool.ask("m2", 1.0, .Some(7))
+    assert pool.assign(9) == [
+        Assigned { worker: 1, key: "other", is_fresh: false }
+        Assigned { worker: 2, key: "m2", is_fresh: true }
+    ]
+    let _ = pool.finished(1, 2.0)
+    let _ = pool.finished(2, 2.0)
+    let _ = pool.ask("m3", 0.0, .Some(7))
+    // Worker 1 still holds map 7 (`other` built on nothing).
+    assert pool.assign(9) == [Assigned { worker: 1, key: "m3", is_fresh: false }]
+}
+
+// In an eager pool, with no worker idle, a job goes to one still starting (its input fetched while it loads); an idle
+// one is preferred. In any other it waits for one ready.
+test "a starting worker takes a job when none is idle" {
+    let patient = pool(["a"])
+    let _ = patient.hire()
+    assert handed(mut patient) == ""
+    let pool = Pool.new(true)
+    let _ = pool.ask("a", 1.0, .None)
+    let _ = pool.ask("b", 1.0, .None)
+    let first = pool.hire()
+    assert handed(mut pool) == "1 a, "
+    pool.ready(first, 0.0)
+    // A late ready leaves it working.
+    assert pool.busy() == 1
+    hire(mut pool, 1)
+    let _ = pool.hire()
+    assert handed(mut pool) == "2 b, "
+}
+
+test "idle workers go but the warm ones" {
+    let pool = pool(["a"])
+    hire(mut pool, 3)
+    let _ = handed(mut pool)
+    assert pool.idle(5.0, 10.0, 0).len() == 0
+    // Two kept warm: the busy one and one of the two idle.
+    assert pool.idle(11.0, 10.0, 2).len() == 1
+    assert pool.workers() == 2
+    let _ = pool.ask("b", 1.0, .None)
+    assert pool.idle(100.0, 10.0, 0).len() == 0
+}
+
+test "a crashed worker's job is tried once more then failed, and crashes in a row give up" {
+    let pool = pool(["a"])
+    hire(mut pool, 1)
+    let _ = handed(mut pool)
+    let crash = pool.crashed(1)
+    assert crash.is_known && crash.failed is .None && !crash.is_off
+    assert pool.waiting() == 1
+    hire(mut pool, 1)
+    assert handed(mut pool) == "2 a, "
+    let crash = pool.crashed(2)
+    assert crash.failed.get()?.key == "a" && !crash.is_off
+    let _ = pool.ask("b", 1.0, .None)
+    hire(mut pool, 1)
+    assert pool.crashed(3).is_off
+    let (workers, tasks) = pool.disband()
+    // Handed back for the page.
+    assert workers.len() == 0 && tasks.len() == 1 && tasks[0].key == "b"
+    assert !pool.crashed(9).is_known
+}
+
+test "a job done ends a run of crashes" {
+    let pool = pool(["a", "b"])
+    hire(mut pool, 1)
+    let _ = pool.crashed(1)
+    hire(mut pool, 1)
+    let _ = pool.crashed(2)
+    hire(mut pool, 1)
+    let _ = handed(mut pool)
+    let _ = pool.finished(3, 1.0)
+    hire(mut pool, 1)
+    assert !pool.crashed(4).is_off
+}
+
+test "late messages keep work and idle deadlines" {
+    let pool = pool(["a"])
+    let id = pool.hire()
+    // Starting is no job done, and is not idle.
+    assert pool.finished(id, 0.0) is .None
+    assert pool.idle(100.0, 10.0, 0).len() == 0
+    pool.ready(id, 100.0)
+    assert handed(mut pool) == "1 a, "
+    pool.ready(id, 101.0)
+    assert pool.idle(200.0, 10.0, 0).len() == 0
+    assert pool.finished(id, 200.0).get()?.key == "a"
+    // A late ready cannot extend the idle deadline.
+    pool.ready(id, 205.0)
+    assert pool.idle(211.0, 10.0, 0) == [1]
+}
+
+test "disbanding hands back every job in its turn" {
+    let pool = pool([])
+    let _ = pool.ask("a", 2.0, .None)
+    let _ = pool.ask("b", 1.0, .None)
+    let _ = pool.ask("c", 3.0, .None)
+    hire(mut pool, 1)
+    assert handed(mut pool) == "1 b, "
+    let (workers, tasks) = pool.disband()
+    assert workers == [1]
+    assert tasks[0].key == "b" && tasks[1].key == "a" && tasks[2].key == "c"
+}
+
+priv fn twice(mut calls: u32, input: [u8], start: [u8], mut reply: Reply) {
+    calls += 1
+    let out = input.to_vec()
+    out.push_bytes(input)
+    out.push_bytes(start)
+    reply.parts.push(out)
+}
+
+test "work is done by its registered kind" {
+    let (kinds, calls) = (Kinds.new<u32>(), 0u32)
+    kinds.add("twice", twice)
+    let done = kinds.work("twice", mut calls, [1, 2], [9])
+    assert done.why is .None && done.parts == [[1, 2, 1, 2, 9]]
+    assert calls == 1
+    assert kinds.work("nothing", mut calls, [], []).why == .Some("no work of kind `nothing` is registered")
+}
+
+priv fn post_all(mut workers: Workers) needs { Browser } {
+    for one in workers.pump() { workers.post(one, Job { kind: "work", input: [if one.is_fresh { 1 } else { 0 }] }) }
+}
+
+test "the browser's workers do what is asked, are let go, and are done without when they fail" {
+    let page = fake_browser()
+    page.with_mutex { mut b => b.device = Device { cores: 4.0, memory_gb: .Some(8.0) } }
+    provide { Browser.Fake(page.share()) } {
+        let workers = Workers.new("build", Bounds { most: 3, gb_each: 1.0 }, 1000.0, false)
+        assert workers.in_flight() == 4
+        workers.ask("a", 1.0, .Some(5))
+        workers.ask("b", 2.0, .None)
+        workers.ask("c", 3.0, .None)
+        post_all(mut workers)
+        page.with_mutex { mut b =>
+            assert b.hired == [1, 2] && b.posted.len() == 0
+            b.saying.push((1, .Ready))
+            b.saying.push((2, .Ready))
+        }
+        assert workers.next() is .None
+        post_all(mut workers)
+        workers.cancel("b")
+        page.with_mutex { mut b =>
+            assert b.posted.len() == 2 && b.posted[0].1.input == [1]
+            b.saying.push((2, .Done { parts: [[1]], ms: 2.0 }))
+            b.saying.push((1, .Done { parts: [[2]], ms: 3.0 }))
+        }
+        // The cancelled one's answer is dropped.
+        assert workers.next() == .Some(("a", .Done { parts: [[2]], ms: 3.0 }))
+        assert workers.next() is .None
+        post_all(mut workers)
+        page.with_mutex { mut b =>
+            assert b.posted.len() == 3
+            b.saying.push((1, .Trapped { why: "unreachable" }))
+        }
+        assert workers.next() == .Some(("c", .Failed { why: "unreachable" }))
+        page.with_mutex { mut b =>
+            assert b.dismissed == [1]
+            assert b.said == ["integra: a build worker stopped (unreachable): starting another"]
+            b.now_ms = 2000.0
+        }
+        post_all(mut workers)
+        page.with_mutex { mut b =>
+            assert b.dismissed == [1, 2]
+            b.no_workers = .Some("blocked")
+        }
+        workers.ask("d", 1.0, .None)
+        post_all(mut workers)
+        assert workers.is_off()
+        assert workers.next() == .Some(("d", .Lost))
+        workers.ask("e", 1.0, .None)
+        assert workers.next() == .Some(("e", .Lost))
+    }
+    std.sync.Shared.release_mutex(move page)
+}

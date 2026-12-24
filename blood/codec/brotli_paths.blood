@@ -1,0 +1,490 @@
+/// Brotli's thorough way to its commands, quality 11 (after Google's encoder, MIT): all copies worth
+/// having at every place, found in binary trees of what follows each place, and the cheapest way
+/// through them by what each symbol costs. That is first guessed and then counted from the commands
+/// the guess led to.
+namespace ig.codec
+
+/// The places seen by the hash of their first four bytes, each hash's as a tree ordered by what
+/// follows and with the last place at its root. A place is kept as one more, zero being none.
+priv struct MatchTrees {
+    roots: Vec<u32>
+    /// The two children of each place in the window: what sorts after it and before it.
+    children: Vec<u32>
+    mask: u64
+}
+
+priv const TREE_BITS: u32 = 17
+/// How far down a tree is searched, and how much of what follows orders it.
+priv const TREE_DEPTH: u64 = 64
+priv const TREE_ORDER: u64 = 128
+/// The places just before that are looked at one by one for copies of two or three bytes.
+priv const NEARBY: u64 = 64
+/// A copy longer than this is taken as it is.
+priv const LONG_COPY: u64 = 325
+
+/// A copy of `length` bytes from `distance` back, or a dictionary word of `coded` letters there.
+@derive(Copy)
+priv struct Match { distance: u32, length: u32, coded: u32 }
+
+priv fn match_trees(size: u64, window: u32) -> MatchTrees {
+    let held: u64 = 2
+    while held < size && held < 1 << window.to_u64() { held *= 2 }
+    MatchTrees {
+        roots: Vec.filled(1 << TREE_BITS.to_u64(), 0u32)
+        children: Vec.filled(held * 2, 0u32)
+        mask: held - 1
+    }
+}
+
+/// Puts `at` into its tree and adds to `found` every copy longer than those before it and than
+/// `beat`, the nearest of each length, at most `most` long and `reach` far.
+priv fn plant(
+    mut trees: MatchTrees, data: [u8], at: u64, most: u64, reach: u64, beat: u64, mut found: Vec<Match>,
+) -> u64 {
+    let best = beat
+    // So near the end that its order is not known, a place only looks.
+    let planted = at + TREE_ORDER <= data.len()
+    let order = if planted { TREE_ORDER } else { most }
+    let limit = std.num.max(order, most)
+    let hash = hash_4(std.bytes.load_u32_le(data, at), TREE_BITS)
+    let next = trees.roots[hash]
+    if planted { trees.roots[hash] = at.to_u32() + 1 }
+    let children = trees.children.view_of_mut()
+    let mask = trees.mask
+    let after = (at & mask) * 2
+    let before = after + 1
+    let same_after: u64 = 0
+    let same_before: u64 = 0
+    for depth in 0..TREE_DEPTH + 1 {
+        let from = next.to_u64().wrapping_sub(1)
+        if next == 0 || at - from > reach || depth == TREE_DEPTH {
+            if planted {
+                children[after] = 0
+                children[before] = 0
+            }
+            break
+        }
+        let known = std.num.min(same_after, same_before)
+        let length = known + common_length(data, from + known, at + known, limit - known)
+        let taken = std.num.min(length, most)
+        if taken > best {
+            best = taken
+            found.push(Match { distance: (at - from).to_u32(), length: taken.to_u32(), coded: taken.to_u32() })
+        }
+        let own = (from & mask) * 2
+        if length >= order {
+            if planted {
+                children[after] = children[own]
+                children[before] = children[own + 1]
+            }
+            break
+        }
+        if data[at + length] > data[from + length] {
+            same_after = length
+            if planted { children[after] = next }
+            after = own + 1
+            next = children[after]
+        } else {
+            same_before = length
+            if planted { children[before] = next }
+            before = own
+            next = children[before]
+        }
+    }
+    best
+}
+
+/// Plants the places from `at` to `end`, of a long run only every eighth but for its last.
+priv fn plant_run(mut trees: MatchTrees, data: [u8], at: u64, end: u64, reach: u64) {
+    let none: Vec<Match> = []
+    let last = std.num.min(end, if data.len() < TREE_ORDER { 0 } else { data.len() - TREE_ORDER + 1 })
+    let dense = if at + 63 <= last { last - 63 } else { at }
+    if at + 512 <= dense {
+        let i = at
+        while i < dense {
+            plant(mut trees, data, i, 0, reach, 0, mut none)
+            i += 8
+        }
+    }
+    for i in dense..last { plant(mut trees, data, i, 0, reach, 0, mut none) }
+}
+
+/// Adds to `found` the copies for the bytes at `at`, longer and longer.
+priv fn all_matches(
+    mut trees: MatchTrees, words: WordIndex, data: [u8], at: u64, most: u64, reach: u64, mut found: Vec<Match>,
+) {
+    let best: u64 = 1
+    let stop = if at < NEARBY { 0 } else { at - NEARBY }
+    let i = at
+    while i > stop + 1 && best <= 2 {
+        i -= 1
+        if at - i > reach { break }
+        if data[at] != data[i] || data[at + 1] != data[i + 1] { continue }
+        let length = common_length(data, i, at, most)
+        if length > best {
+            best = length
+            found.push(Match { distance: (at - i).to_u32(), length: length.to_u32(), coded: length.to_u32() })
+        }
+    }
+    if best < most { best = plant(mut trees, data, at, most, reach, best, mut found) }
+    let least = std.num.max(4, best + 1)
+    let longest = std.num.min(most, LONGEST_WORD_MATCH)
+    if least > longest { return }
+    let matches = WordMatches {}
+    if !find_words(words, data, at, least, longest, mut matches) { return }
+    for n in least..longest + 1 {
+        let place = matches.found[n]
+        if place == NO_WORD { continue }
+        found.push(Match { distance: reach.to_u32() + (place >> 5) + 1, length: n.to_u32(), coded: place & 31 })
+    }
+}
+
+/// What symbols are taken to cost, in bits.
+priv struct Prices {
+    /// The literals up to each place of the part.
+    literals: Vec<f32>
+    command: [f32; 704] = [0.0; 704]
+    distance: [f32; 64] = [0.0; 64]
+    cheapest_command: f32 = 0.0
+}
+
+/// Adds up `Prices.literals` from what each costs, without losing the small ones to the sum.
+priv fn sum_literals(mut p: Prices, cost: [f32]) {
+    p.literals.clear()
+    p.literals.push(0.0)
+    let sum: f32 = 0.0
+    let carry: f32 = 0.0
+    for x in cost {
+        carry += x
+        let next = sum + carry
+        carry -= next - sum
+        sum = next
+        p.literals.push(sum)
+    }
+}
+
+/// Prices before anything is known of the commands.
+priv fn guessed_prices(data: [u8]) -> Prices {
+    let p = Prices { literals: Vec.with_capacity(data.len() + 1) }
+    sum_literals(mut p, literal_costs(data))
+    for i in 0..COMMAND_SYMBOLS { p.command[i] = log2_count(11 + i) }
+    for i in 0u64..64 { p.distance[i] = log2_count(20 + i) }
+    p.cheapest_command = log2_count(11)
+    p
+}
+
+/// The price of each symbol by how often it came. One that did not come has the price `missing` more
+/// symbols would give it.
+priv fn count_prices(counts: [u32], missing: bool, mut cost: [f32]) {
+    let sum = sum_of(counts)
+    let total = log2_count(sum)
+    let all = sum
+    if missing { for x in counts { if x == 0 { all += 1 } } }
+    let absent = log2_count(all) + 2.0
+    for i in 0..counts.len() {
+        cost[i] = if counts[i] == 0 { absent } else { std.num.max(total - log2_count(counts[i].to_u64()), 1.0) }
+    }
+}
+
+/// Prices as `commands` spend them, which make `data` from its byte `start` on, the first of them
+/// with the literals left from before.
+priv fn counted_prices(data: [u8], start: u64, size: u64, commands: [BrotliCommand], before: u64) -> Prices {
+    let literals: [u32; 256] = [0; 256]
+    let symbols: [u32; 704] = [0; 704]
+    let distances: [u32; 64] = [0; 64]
+    let at = start - before
+    for c in commands {
+        symbols[c.symbol.to_u64()] += 1
+        if names_distance(c) { distances[distance_symbol(c.distance, DistanceCoding {}).symbol.to_u64()] += 1 }
+        for x in data[at..at + c.literals.to_u64()] { literals[x.to_u64()] += 1 }
+        at += (c.literals + c.copied).to_u64()
+    }
+    let p = Prices { literals: Vec.with_capacity(size + 1) }
+    let literal: [f32; 256] = [0.0; 256]
+    count_prices(literals, false, mut literal)
+    count_prices(symbols, true, mut p.command)
+    count_prices(distances, true, mut p.distance)
+    p.cheapest_command = p.command[0]
+    for x in p.command { p.cheapest_command = std.num.min(p.cheapest_command, x) }
+    let cost: Vec<f32> = Vec.with_capacity(size)
+    for x in data[start..start + size] { cost.push(literal[x.to_u64()]) }
+    sum_literals(mut p, cost)
+    p
+}
+
+/// How a place is best reached: by a copy that ends there, after `literals` since the one before.
+@derive(Copy)
+priv struct Arrival { length: u32, coded: u32, distance: u32, literals: u32, symbol: u32 }
+
+/// The ways through a part of the input.
+priv struct Paths {
+    arrivals: Vec<Arrival>
+    /// The least it costs to get to each place by a copy.
+    cost: Vec<f32>
+    /// The nearest place at or before each, on its way, where a copy ended that changed the last
+    /// distances. When all is weighed, the place that follows each on the best way.
+    link: Vec<u32>
+    starts: Starts
+}
+
+/// A place a command may start from.
+@derive(Copy)
+priv struct Start {
+    at: u64
+    last: [u32; 4]
+    cost: f32
+    /// Its cost over that of coming to it by literals alone, less than nothing.
+    lead: f32
+}
+
+/// The best eight, best first.
+priv struct Starts {
+    held: [Start; 8] = [Start { at: 0, last: [0, 0, 0, 0], cost: 0.0, lead: 0.0 }; 8]
+    many: u64 = 0
+}
+
+priv const FAR: f32 = 1.7e38
+priv const UNREACHED: Arrival = Arrival { length: 1, coded: 1, distance: 0, literals: 0, symbol: 0 }
+/// How many starts are tried at each place, and how many of them with all the copies found there.
+priv const TRIED: u64 = 5
+priv const TRIED_FULLY: u64 = 2
+
+priv fn new_paths(size: u64) -> Paths {
+    let p = Paths {
+        arrivals: Vec.filled(size + 1, UNREACHED)
+        cost: Vec.filled(size + 1, FAR)
+        link: Vec.filled(size + 1, 0u32)
+        starts: Starts {}
+    }
+    p.arrivals[0].length = 0
+    p.cost[0] = 0.0
+    p
+}
+
+priv fn keep_start(mut s: Starts, start: Start) {
+    if s.many < 8 { s.many += 1 }
+    let i = s.many - 1
+    while i > 0 && s.held[i - 1].lead >= start.lead {
+        s.held[i] = s.held[i - 1]
+        i -= 1
+    }
+    s.held[i] = start
+}
+
+/// The part of the input whose ways are weighed.
+@derive(Copy)
+priv struct Part { start: u64, size: u64, farthest: u64, last: [u32; 4] }
+
+/// Settles `at`: which last distances a command from here would find, and whether it is worth
+/// starting from.
+priv fn settle_place(mut p: Paths, part: Part, prices: Prices, at: u64) {
+    let cost = p.cost[at]
+    let from = p.arrivals[at]
+    if at > 0 {
+        let length = from.length.to_u64()
+        let distance = from.distance.to_u64()
+        let copied = distance + length <= part.start + at && distance <= part.farthest
+        p.link[at] = if copied && from.symbol != 1 {
+            at.to_u32()
+        } else {
+            p.link[at - length - from.literals.to_u64()]
+        }
+    }
+    if cost > prices.literals[at] { return }
+    let last: [u32; 4] = [0; 4]
+    let place = p.link[at].to_u64()
+    let i: u64 = 0
+    while i < 4 && place > 0 {
+        let arrival = p.arrivals[place]
+        last[i] = arrival.distance
+        i += 1
+        place = p.link[place - (arrival.length + arrival.literals).to_u64()].to_u64()
+    }
+    let old: u64 = 0
+    while i < 4 {
+        last[i] = part.last[old]
+        i += 1
+        old += 1
+    }
+    keep_start(mut p.starts, Start { at, last, cost, lead: cost - prices.literals[at] })
+}
+
+/// Shorter copies than this cannot better what already leads to where they end.
+priv fn least_length(p: Paths, size: u64, at: u64, cost: f32) -> u64 {
+    let least = cost
+    let length: u64 = 2
+    let bucket: u64 = 4
+    let next: u64 = 10
+    while at + length <= size && p.cost[at + length] <= least {
+        length += 1
+        if length == next {
+            least += 1.0
+            next += bucket
+            bucket *= 2
+        }
+    }
+    length
+}
+
+/// Weighs every command that ends in a copy at `at`. Returns the length of the longest that was the
+/// best way to where it ends.
+@inline(never)
+priv fn weigh_place(mut p: Paths, part: Part, prices: Prices, data: [u8], at: u64, matches: [Match]) -> u64 {
+    settle_place(mut p, part, prices, at)
+    let place = part.start + at
+    let reach = std.num.min(place, part.farthest)
+    let most = part.size - at
+    let first = p.starts.held[0]
+    let to_here = prices.literals[at]
+    let least = least_length(
+        p, part.size, at, first.cost + prices.cheapest_command + to_here - prices.literals[first.at],
+    )
+    let longest: u64 = 0
+    for k in 0..std.num.min(TRIED, p.starts.many) {
+        let start = p.starts.held[k]
+        let literals = (at - start.at).to_u32()
+        let class = literals_class(literals)
+        let base = start.lead + LITERALS_EXTRA[class.to_u64()].to_f32() + to_here
+        let best = least - 1
+        let near = near_distances(start.last)
+        for j in 0u64..16 {
+            if best >= most { break }
+            let distance = near[j].to_u64()
+            if distance.wrapping_sub(1) >= reach { continue }
+            let from = place - distance
+            if data[place + best] != data[from + best] { continue }
+            let length = common_length(data, from, place, most)
+            if length <= best { continue }
+            let with_distance = base + prices.distance[j]
+            for n in best + 1..length + 1 {
+                let copied = copied_class(n.to_u32())
+                let symbol = command_symbol(class, copied, j == 0)
+                let cost = (if symbol < COMMANDS_WITH_DISTANCE { base } else { with_distance })
+                    + COPIED_EXTRA[copied.to_u64()].to_f32() + prices.command[symbol.to_u64()]
+                if cost < p.cost[at + n] {
+                    p.cost[at + n] = cost
+                    p.arrivals[at + n] = Arrival {
+                        length: n.to_u32(), coded: n.to_u32(), distance: distance.to_u32(), literals
+                        symbol: j.to_u32() + 1
+                    }
+                    longest = std.num.max(longest, n)
+                }
+            }
+            best = length
+        }
+        if k >= TRIED_FULLY { continue }
+        let n = least
+        for m in matches {
+            let length = m.length.to_u64()
+            let is_word = m.distance > reach
+            let named = distance_symbol(m.distance + 15, DistanceCoding {})
+            let with_distance = base + named.bits.to_f32() + prices.distance[named.symbol.to_u64()]
+            if n < length && (is_word || length > LONG_COPY) { n = length }
+            while n <= length {
+                let coded = if is_word { m.coded } else { n.to_u32() }
+                let copied = copied_class(coded)
+                let symbol = command_symbol(class, copied, false)
+                let cost = with_distance + COPIED_EXTRA[copied.to_u64()].to_f32() + prices.command[symbol.to_u64()]
+                if cost < p.cost[at + n] {
+                    p.cost[at + n] = cost
+                    let length = n.to_u32()
+                    p.arrivals[at + n] = Arrival { length, coded, distance: m.distance, literals, symbol: 0 }
+                    longest = std.num.max(longest, n)
+                }
+                n += 1
+            }
+        }
+    }
+    longest
+}
+
+/// A way that wins by this much is followed without looking for better ones along it.
+priv const FOLLOWED: u64 = 16384
+
+/// Weighs the whole part by `prices`, and leaves in `link` the best way through it.
+priv fn cheapest_way(part: Part, prices: Prices, data: [u8], matches: Vec<Match>, many: [u32]) -> Paths {
+    let p = new_paths(part.size)
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 3 < part.size {
+        let here = matches.view_of()[from..from + many[at].to_u64()]
+        from += many[at].to_u64()
+        let ahead = weigh_place(mut p, part, prices, data, at, here)
+        if ahead < FOLLOWED { ahead = 0 }
+        if here.len() == 1 && here[0].length > LONG_COPY { ahead = std.num.max(ahead, here[0].length.to_u64()) }
+        at += 1
+        while ahead > 1 && at + 3 < part.size {
+            settle_place(mut p, part, prices, at)
+            from += many[at].to_u64()
+            at += 1
+            ahead -= 1
+        }
+    }
+    let place = part.size
+    while place > 0 && p.arrivals[place].length == 1 { place -= 1 }
+    p.link[place] = LEAF
+    while place > 0 {
+        let length = p.arrivals[place].length + p.arrivals[place].literals
+        place -= length.to_u64()
+        p.link[place] = length
+    }
+    p
+}
+
+/// Adds the commands of the way through `part` to `step`.
+priv fn follow(p: Paths, part: Part, mut step: Commands) {
+    let at: u64 = 0
+    while p.link[at] != LEAF {
+        at += p.link[at].to_u64()
+        let arrival = p.arrivals[at]
+        let distance = arrival.distance.to_u64()
+        let start = part.start + at - arrival.length.to_u64()
+        let code = if arrival.symbol == 0 { distance + 15 } else { arrival.symbol.to_u64() - 1 }
+        if distance <= std.num.min(start, part.farthest) && code > 0 {
+            step.last = [arrival.distance, step.last[0], step.last[1], step.last[2]]
+        }
+        let literals = arrival.literals.to_u64() + step.literals_left
+        push_command(mut step, literals, arrival.length.to_u64(), arrival.coded.to_u64(), code)
+        step.literals_left = 0
+    }
+    step.literals_left += part.size - at
+}
+
+/// What the thorough way keeps from one part of the input to the next.
+priv struct PathSearch { trees: MatchTrees, words: WordIndex }
+
+/// Adds the commands for the `size` bytes of `data` from `start` on to `step`.
+priv fn best_commands(mut s: PathSearch, data: [u8], start: u64, size: u64, window: u32, mut step: Commands) {
+    let farthest = (1u64 << window.to_u64()) - WINDOW_GAP
+    let part = Part { start, size, farthest, last: step.last }
+    let matches: Vec<Match> = Vec.with_capacity(size * 2)
+    let many: Vec<u32> = Vec.filled(size, 0u32)
+    let at: u64 = 0
+    while at + 3 < size {
+        let before = matches.len()
+        let place = start + at
+        let reach = std.num.min(place, farthest)
+        all_matches(mut s.trees, s.words, data, place, size - at, reach, mut matches)
+        many[at] = (matches.len() - before).to_u32()
+        at += 1
+        if matches.len() == before { continue }
+        let longest = matches[matches.len() - 1]
+        if longest.length > LONG_COPY {
+            matches.truncate(before)
+            matches.push(longest)
+            many[at - 1] = 1
+            plant_run(mut s.trees, data, place + 1, place + longest.length.to_u64(), farthest)
+            at += longest.length.to_u64() - 1
+        }
+    }
+    let first = step.list.len()
+    let literals = step.literals
+    let left = step.literals_left
+    follow(cheapest_way(part, guessed_prices(data[start..start + size]), data, matches, many), part, mut step)
+    let prices = counted_prices(data, start, size, step.list.view_of()[first..], left)
+    step.list.truncate(first)
+    step.literals = literals
+    step.literals_left = left
+    step.last = part.last
+    follow(cheapest_way(part, prices, data, matches, many), part, mut step)
+}

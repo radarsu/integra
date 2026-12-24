@@ -1,0 +1,341 @@
+/// `vfx explain <effect>`: an effect as the engine sees it, for whoever did not write it: its file worked out (params
+/// put in, the effects it uses laid into it), where each layer came from ([[layer_origin]]: the `use`s that brought it,
+/// by its `a/b/layer` name), a text timeline ([[effect_timeline]]: a row a layer, its window as a bar over the effect's
+/// span), what each quality draws of it and what that costs against the budget (counts, screens of the picture, and
+/// milliseconds on the reference GPU, in all and layer by layer: [[drawn_at_each]], no renderer), its visual target
+/// (its beats and what `low` names, each resolved to the layers `preview` weighs), and its static findings. One call,
+/// milliseconds.
+namespace ig.cli
+
+/// An effect as the engine sees it: its file worked out, a timeline, costs, findings. No renderer.
+///
+/// Where each layer came from, what each quality draws and what it costs against the budget, and its static findings.
+@derive(cli.Command)
+priv struct VfxExplainArgs {
+    /// The effect, by name (`effects/<name>.json` of the library), or an effect file's path.
+    @cli.Command(positional: true)
+    effect: str
+    /// The library (default: the game's).
+    @cli.Command(value_name: "DIR")
+    library: Option<str> = .None
+    /// Leave out the expanded JSON (`flat`): the timeline, the layers, the costs and the findings alone.
+    brief: bool = false
+}
+
+pub fn vfx_explain(mut p: Program, studio: Studio) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    p.offer<VfxExplainArgs>("vfx explain") { a => try a.explain(studio) }
+}
+
+/// The presets a report of every quality is made at.
+const EVERY_QUALITY: [str; 4] = ["low", "medium", "high", "max"]
+
+/// How many characters wide a timeline's bars are.
+priv const TIMELINE_BAR: u64 = 40
+
+/// A variant as Blood shows it, by its own name in small letters: `spark`.
+priv fn said_of(shown: str) -> str { std.text.ascii_lower_str(bare_variant(shown)) }
+
+/// What a layer draws, in a few words: its kind and what of that kind (`sprites spark`, `sprites book smoke_puff`,
+/// `ribbon arc`, `mesh disc`, `volume cone`).
+fn layer_draws(library: ig.vfx.Library, layer: ig.vfx.Layer) -> str {
+    match layer.what {
+        .Sprites(e) => {
+            let trailed = match (e.trail is .Some(_), e.sim is .Some(_)) {
+                (true, true) => " + trail, simulated", (true, false) => " + trail", (false, true) => " simulated",
+                (false, false) => "",
+            }
+            match e.look {
+                .Book(look) => {
+                    let name = match library.book(look.book) { .Some(t) => t.name.clone(), .None => "?" }
+                    let bends = if e.distort is .Some(_) { " (distortion)" } else { "" }
+                    "sprites book $name$bends${if e.sim is .Some(_) { " simulated" } else { "" }}"
+                },
+                .Particle(sprite) => "sprites ${said_of("$sprite")}$trailed",
+                .Effect(sprite) => "sprites ${said_of("$sprite")}$trailed",
+                .Trail => "sprites none (trails)",
+            }
+        },
+        .Ribbon(r) => "ribbon ${said_of("${r.source}")}",
+        .Mesh(m) => "mesh ${said_of("${m.shape}")}",
+        .Light(_) => "light",
+        .Fog(_) => "fog",
+        .Volume(v) => if v.cone { "volume cone" } else { "volume ${said_of("${v.shape}")}" },
+        .Decal(d) => "decal ${said_of("${d.kind}")}",
+        .Debris(d) => "debris ${std.text.join([library.pieces[p.to_u64()].name.clone() for p in d.pieces], " ")}",
+    }
+}
+
+/// A layer's role as its shares: `gameplay`, or `identity 33% cosmetic 67%`.
+fn role_shares(role: ig.vfx.Roles) -> str {
+    if role.single() is .Some(one) { return one.name().clone() }
+    std.text.join(["${r.name()} ${fixed(role.share(r) * 100.0, 0)}%" for r in ig.vfx.ROLES if role.share(r) > 0.0], " ")
+}
+
+/// The presets that draw a layer, and how much of it where it is thinned (`low 60%, medium 85%, high, max`; `all`), then
+/// whether it is a volume, fog or a decal or stands in for one: each is drawn only at the presets whose renderer does,
+/// or does not, draw volumes, fog or decals.
+fn layer_drawn_at(layer: ig.vfx.Layer, presets: [DrawnPreset]) -> str {
+    let kept: Vec<str> = []
+    let whole = true
+    for preset in presets {
+        let (why, share) = drawn_gate(layer, preset)
+        if why is .Some(_) { whole = false; continue }
+        if share < 1.0 { whole = false }
+        kept.push(if share >= 1.0 { preset.name.clone() } else { "${preset.name} ${fixed(share * 100.0, 0)}%" })
+    }
+    let at = if whole { "all" } else if kept.is_empty() { "none" } else { std.text.join(kept, ", ") }
+    let lacks = layer.without
+    let where = match layer.what {
+        .Volume(_) => if lacks == .Some(.Fog) {
+            " (a volume standing in for fog: where volumes are drawn and fog is not)"
+        } else { " (a volume: where volumes are drawn)" },
+        .Fog(_) => if lacks == .Some(.Volumes) {
+            " (fog standing in for a volume: where fog is drawn and volumes are not)"
+        } else { " (fog: where fog is drawn)" },
+        _ => match lacks {
+            .Some(.Volumes) => " (a stand-in: where volumes are not drawn)",
+            .Some(.Fog) => " (a stand-in: where fog is not drawn)",
+            .Some(.Simulation) => " (a stand-in: where nothing simulates)",
+            _ => if layer.what is .Decal(_) { " (a decal: where decals are drawn, WebGPU from medium)" }
+            else if lacks == .Some(.Decals) { " (a stand-in: where decals are not drawn, low and WebGL2)" }
+            else if layer.what is .Sprites(e) && e.sim is .Some(_) {
+                " (simulated where the renderer simulates, at high and max; in closed form elsewhere)"
+            } else { "" },
+        },
+    }
+    "$at$where"
+}
+
+/// How long what a layer drew at its window's end is still there, seconds: an emitter's longest life, a trailing
+/// ribbon's length.
+priv fn layer_lives(layer: ig.vfx.Layer) -> f32 {
+    match layer.what {
+        .Sprites(e) => {
+            let rest: f32 = 0.0
+            if e.sim is .Some(sim) && sim.collide is .Some(c) && c.rest is .Some(rests) { rest = rests }
+            e.life.most + rest
+        },
+        .Debris(d) => d.life.most,
+        .Ribbon(r) => if r.source.spans() { 0.0 } else { r.length },
+        _ => 0.0,
+    }
+}
+
+/// `effect` over `span` seconds as text, a row a layer under a heading: its name, what it draws, its role, its window as
+/// a bar (`#` its window, `-` what it spawned living on, `.` nothing), the window in seconds, and which of `presets`
+/// draw it. The last row says how to read it.
+fn effect_timeline(
+    library: ig.vfx.Library, effect: ig.vfx.Effect, span: f32, presets: [DrawnPreset],
+) -> Vec<str> {
+    let end = "${fixed(span, 2)} s"
+    let gap = " ".repeat((TIMELINE_BAR - 3).saturating_sub(end.len()))
+    let rows: Vec<[str; 5]> = [["layer", "draws", "role", "|0 s$gap$end|  window", "drawn at (presets)"]]
+    for layer in effect.layers {
+        rows.push([
+            layer.name.clone(), layer_draws(library, layer), role_shares(layer.role)
+            layer_window(layer, layer.end.min(effect.duration), span), layer_drawn_at(layer, presets)
+        ])
+    }
+    let widths: [u64; 4] = [0; 4]
+    for row in rows { for c in 0..4 { widths[c] = std.num.max(widths[c], char_count(row[c])) } }
+    let lines: Vec<str> = []
+    for row in rows {
+        let line = ""
+        for c in 0..4 { line.push("${row[c]}${" ".repeat(widths[c] + 2 - char_count(row[c]))}") }
+        line.push(row[4])
+        lines.push(line.trim_end().clone())
+    }
+    let has_end = effect.duration.is_finite()
+    let duration = if has_end { "${fixed(effect.duration, 2)} s" } else { "none (played as long as it is kept)" }
+    lines.push(std.text.join([
+        "# its window (emitters spawn, the rest is drawn), - what it spawned living on, . nothing; duration $duration,"
+        "the last of it gone by $end${if has_end { "" } else { " of this look at it" }}"
+    ], " "))
+    lines
+}
+
+/// A layer's window, closing at `end`, as a bar over `span`, and in seconds.
+priv fn layer_window(layer: ig.vfx.Layer, end: f32, span: f32) -> str {
+    let lives = layer_lives(layer)
+    let bar = ""
+    for k in 0..TIMELINE_BAR {
+        let from = span * k.to_f32() / TIMELINE_BAR.to_f32()
+        let to = span * (k + 1).to_f32() / TIMELINE_BAR.to_f32()
+        bar.push(if layer.start < to && end > from { "#" } else if end <= from && end + lives > from { "-" } else { "." })
+    }
+    let until = if end.is_finite() { fixed(end, 2) } else { "kept" }
+    let tail = if lives > 0.0 { ", +${fixed(lives, 2)} s" } else { "" }
+    "|$bar|  ${fixed(layer.start, 2)}-$until s$tail"
+}
+
+/// A `use` that brought a layer: the name it was used under, the effect used, the params set, and how many times its
+/// authored size it was laid in at (the `use`'s `scale`, else its `size` or the using effect's over the used one's; none
+/// where one of them is worked out from a param).
+@derive(Eq)
+struct UsedVia { name: str, effect: str, with: ig.vfx.Json, scale: Option<f64> }
+
+/// Where a layer came from: the `use`s that laid it in, outermost first, and the effect whose file writes it, under
+/// which name.
+struct LayerOrigin { via: Vec<UsedVia> = [], file: str, layer: str }
+
+fn LayerOrigin.json(o: LayerOrigin) -> ig.vfx.Json {
+    told([
+        ("via", .List([told([
+            ("as", told_text(v.name)), ("use", told_text(v.effect)), ("with", v.with.clone())
+            ("scale", match v.scale { .Some(x) => ig.vfx.Json.of(x), .None => .Null })
+        ]) for v in o.via]))
+        ("file", told_text(o.file)), ("layer", told_text(o.layer))
+    ])
+}
+
+/// An effect's authored size, where its file writes a number (1 where it writes none).
+priv fn authored_size(files: ig.vfx.Fields, effect: str) -> Option<f64> {
+    let .Some(file) = files.get(effect) else { return .None }
+    match file.get("size") { .Some(size) => size.number(), .None => .Some(1.0) }
+}
+priv fn quotient(to: Option<f64>, from: Option<f64>) -> Option<f64> {
+    if to is .Some(t) && from is .Some(f) { .Some(t / f) } else { .None }
+}
+
+/// Where layer `layer` (`a/b/name`: each `use`'s name, then its own) of `effect` came from, read off the effect files as
+/// they are written (`files`: each by name).
+fn layer_origin(files: ig.vfx.Fields, effect: str, layer: str) -> LayerOrigin {
+    let found = LayerOrigin { file: effect.clone(), layer: layer.clone() }
+    while files.get(found.file) is .Some(file) && file.get("layers") is .Some(held) && held.list() is .Some(layers) {
+        if layers.any({ l => l.get("use") is .None && l.get_str("name") is .Some(own) && own == found.layer }) { break }
+        // The `use` whose name its own starts with (a used effect's nameless layer has that name whole).
+        let brought: Option<UsedVia> = .None
+        let rest = ""
+        for i in 0..layers.len() {
+            let l = layers[i]
+            let .Some(used) = l.get_str("use") else { continue }
+            let name = match l.get_str("name") { .Some(own) => own.to_owned(), .None => used.to_owned() }
+            if !found.layer.starts_with(name) { continue }
+            rest = found.layer[name.len()..].clone()
+            if !rest.is_empty() && !rest.starts_with("/") { continue }
+            let size = authored_size(files, used)
+            let scale = if l.get("scale") is .Some(scale) { scale.number() }
+            else if l.get("size") is .Some(fitted) { quotient(fitted.number(), size) }
+            else { quotient(authored_size(files, found.file), size) }
+            let with: ig.vfx.Json = match l.get("with") { .Some(with) => with.to_owned(), .None => .Null }
+            brought = .Some(UsedVia { name, effect: used.to_owned(), with, scale })
+            break
+        }
+        let .Some(via) = move brought else { break }
+        found.file = via.effect.clone()
+        found.layer = if rest.is_empty() { "" } else { rest[1..].clone() }
+        found.via.push(via)
+    }
+    found
+}
+
+/// The effects of `library` that use `effect`, each once.
+fn effects_using(library: ig.vfx.Library, effect: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in library.ids() {
+        if library.get(id) is .Some(e) && e.uses.any({ u => u == effect }) { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// An effect's params as a tool lists them: what a `use` may set, with what each is when nothing does.
+fn effect_params(effect: ig.vfx.Effect) -> ig.vfx.Json {
+    .List([told([
+        ("name", told_text(p.name)), ("default", p.default.clone()), ("about", told_text(p.about))
+    ]) for p in effect.params])
+}
+
+/// One layer as the engine holds it: what it is, when, where it came from.
+priv fn told_layer(
+    library: ig.vfx.Library, files: ig.vfx.Fields, effect: ig.vfx.Effect, layer: ig.vfx.Layer,
+) -> ig.vfx.Json {
+    told([
+        ("name", told_text(layer.name)), ("draws", told_text(layer_draws(library, layer)))
+        ("role", told_text(role_shares(layer.role)))
+        ("window", .List([told_finite(layer.start), told_finite(layer.end.min(effect.duration))]))
+        ("lives_on", told_finite(layer_lives(layer)))
+        ("at_least", match layer.at_least { .Some(q) => told_text(q.name()), .None => .Null })
+        ("below", match layer.below { .Some(q) => told_text(q.name()), .None => .Null })
+        ("period", match layer.period { .Some(p) => told_real(p), .None => .Null })
+        ("without", match layer.without { .Some(w) => told_text(w.name()), .None => .Null })
+        ("from", layer_origin(files, effect.name, layer.name).json())
+    ])
+}
+
+priv fn layer_names(effect: ig.vfx.Effect, places: [u64]) -> ig.vfx.Json {
+    .List([told_text(effect.layers[p].name) for p in places])
+}
+
+/// Its visual target, each name it gives resolved to the layers `preview` weighs.
+priv fn told_target(effect: ig.vfx.Effect) -> ig.vfx.Json {
+    let beats: Vec<ig.vfx.Json> = []
+    for beat in effect.beats {
+        let told = declared_beat(beat)
+        told.set("lead_layers", layer_names(effect, beat.lead))
+        told.set("over_layers", layer_names(effect, beat.over))
+        beats.push(.Object(told))
+    }
+    told([
+        ("beats", .List(beats))
+        ("low", .List([told([
+            ("name", told_text(s.name)), ("layers", layer_names(effect, s.layers))
+        ]) for s in effect.low]))
+        ("reference", told_maybe(effect.reference))
+    ])
+}
+
+/// Everything `explain` says of effect `id` of `library` (`files`: the effect files as written; `plan`: the stage it is
+/// costed on).
+fn explained(
+    library: ig.vfx.Library, files: ig.vfx.Fields, id: ig.vfx.EffectId, plan: VfxPlan, flat: bool,
+) -> ig.vfx.Fields {
+    let .Some(effect) = library.get(id) else { return ig.vfx.Fields {} }
+    let qualities = ig.vfx.Fields {}
+    for at in drawn_at_each(library, plan) {
+        let section = at.cost()
+        let drawn: u64 = 0
+        for l in at.layers { if l.skipped is .None { drawn += 1 } }
+        section.set("drawn", told_count(drawn))
+        section.set("layers", .List(at.told_layers(effect)))
+        qualities.set(at.preset.name, .Object(section))
+    }
+    let findings = lint_rows(library, [id])
+    let (warn, note) = lint_counts(findings)
+    let presets = [DrawnPreset.of(q.name, q.settings, q.quality) for q in plan.qualities]
+    let out = ig.vfx.Fields {}
+    out.set("effect", told_text(effect.name))
+    out.set("about", told_text(effect.about))
+    out.set("part", .Bool(effect.part))
+    out.set("duration", told_finite(effect.duration))
+    out.set("size", told_finite(effect.size))
+    out.set("lasts", told_finite(effect.lasts()))
+    out.set("trails", .Bool(effect.trails()))
+    out.set("params", effect_params(effect))
+    out.set("uses", told_texts(effect.uses))
+    out.set("used_by", told_texts(effects_using(library, effect.name)))
+    out.set("timeline", told_texts(effect_timeline(library, effect, plan.span, presets)))
+    out.set("target", told_target(effect))
+    out.set("layers", .List([told_layer(library, files, effect, l) for l in effect.layers]))
+    out.set("qualities", .Object(qualities))
+    out.set("stage", .Object(plan.fields()))
+    out.set("findings", told([
+        ("warn", told_count(warn)), ("note", told_count(note)), ("static", .List([r.json() for r in findings]))
+    ]))
+    if flat { out.set("flat", effect.flat.clone()) }
+    out
+}
+
+fn VfxExplainArgs.explain(
+    a: VfxExplainArgs, studio: Studio,
+) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let files = EffectFiles.read(a.library ?? studio.library.clone())?
+    let named = [files.effect(a.effect)?]
+    let read = files.named(named)?
+    let cast: Vec<StageBody> = []
+    let plan = VfxPlan.new(
+        read.library, [named[0].name.clone()], StageArgs {}, studio, EVERY_QUALITY, named[0].name, mut cast,
+    )?
+    let out = explained(read.library, files.values(named), read.ids[0], plan, !a.brief)
+    out.set("file", told_text(files.path(a.effect)))
+    printable(.Object(out))?
+}

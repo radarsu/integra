@@ -1,0 +1,114 @@
+/// One lit triangle through the real blocks, targets, pipelines and tone mapping is the Rust's picture.
+///
+/// `golden/triangle.bin` is what the Rust's whole renderer had for it (`oracle/render`, `probe/triangle.rs`): its
+/// view's block, its scene's, its picture's, then the 64×64 picture. Run on the software renderer:
+/// `gpu-run --cpu -- blood test render/base/triangle_tests.blood`.
+namespace ig.render
+
+priv const TRIANGLE_SIZE: u32 = 64
+
+/// Everything that takes a pass of its own off.
+priv fn plain_settings() -> Settings {
+    Settings {
+        shadows: false, contact_shadows: false, ambient_occlusion: false, occlusion_culling: false, probes: false
+        bloom: false, image_samples: 1, volumetrics: .Off, auto_exposure: false, lights: 0, hero_shadows: 0
+        reflections: .Off, clouds: .Off, weather: 0.0, strands: 0.0, distortion: false, vfx_volumes: .Off
+        gpu_timing: false
+    }
+}
+
+/// The texels of `texture`, for a test's helper that fails with nothing: a read refused stops the test here.
+fn Core.texels_of(mut core: Core, texture: ig.gpu.Texture) -> Vec<u8> needs { ig.gpu.Driver } {
+    let texels = core.read_picture(texture) ?? []
+    let _ = texels[0]
+    texels
+}
+
+/// The software renderer with everything a part builds on.
+priv fn test_core(options: CoreOptions) -> Core
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let gpu = open_headless()?
+    Core.new(move gpu, ShaderLibrary.load(), options)
+}
+
+/// Waits for the GPU and closes it, nothing having gone wrong.
+priv fn close_core(move core: Core) needs { ig.gpu.Driver, std.r#test.Asserts } {
+    core.gpu.wait()
+    let said = ["${fault.message} (${fault.count} times)" for fault in core.take_errors()]
+    std.r#test.assert_eq_str("the driver says", std.text.join(said, "\n"), "")
+    let Core { gpu, .. } = move core
+    gpu.close()
+}
+
+/// Holds the bytes given, as they are.
+priv fn UniformBuffer.hold(mut u: UniformBuffer, mut core: Core, bytes: [u8]) {
+    let to = u.stage(bytes.len())
+    let _ = std.slice.copy_bytes(mut to, bytes)
+    u.send(mut core, 0, bytes.len())
+}
+
+test "a lit triangle is drawn as the rust draws it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let golden = std.sys.Fs.read("render/golden/triangle.bin")?
+        let core = test_core(.{ settings: plain_settings() })?
+        let uniforms = Uniforms.new(mut core)
+        let baked = Baked.new(mut core)
+        let size = Size { width: TRIANGLE_SIZE, height: TRIANGLE_SIZE }
+        let targets = Targets.new(mut core, uniforms, size)
+        let held = Held {}
+        let picture = held.target(mut core, "picture", size, IMAGE_FORMAT, ig.gpu.TextureUsage.COPY_SRC)
+        let scene_at = ig.gpu.Packed.size<ViewUniform>()
+        let post_at = scene_at + ig.gpu.Packed.size<SceneUniform>()
+        let picture_at = post_at + ig.gpu.Packed.size<PostUniform>()
+        uniforms.views.hold(mut core, golden[0..scene_at])
+        uniforms.scene.hold(mut core, golden[scene_at..post_at])
+        uniforms.post.hold(mut core, golden[post_at..picture_at])
+
+        let normal = ig.math.Vec3 { x: 0.1, y: 0.2, z: 0.97 }
+        let vertices: [MeshVertex; 3] = [
+            .{ position: .{ x: -1.2, y: 0.1, z: 0.3 }, normal, color: .{ x: 0.7, y: 0.3, z: 0.2 } }
+            .{ position: .{ x: 1.3, y: -0.2, z: 0.0 }, normal, color: .{ x: 0.2, y: 0.6, z: 0.3 } }
+            .{ position: .{ x: 0.1, y: 1.6, z: -0.4 }, normal, color: .{ x: 0.2, y: 0.3, z: 0.8 } }
+        ]
+        let packed: Vec<u8> = Vec.filled(3 * PACKED_VERTEX, 0u8)
+        pack_vertices(vertices, mut packed)
+        let triangle = Geometry.new(mut core, "triangle", packed, [0, 1, 2])
+        let (s, c) = 0.3f32.sin_cos()
+        let instances = InstanceBuffer.new<MeshInstance>(mut core, "instances")
+        let _ = instances.upload(mut core, [MeshInstance {
+            x: .{ x: c, y: 0.0, z: -s }, z: .{ x: s, y: 0.0, z: c }, tint: .{ x: 1.0, y: 0.9, z: 0.8 }, gloss: 0.4
+        }])
+
+        let entries: Vec<ig.gpu.BindEntry> = []
+        uniforms.bind(mut entries)
+        baked.bind(mut entries)
+        let group = core.scene_group("scene", entries)
+        let surface = must(core.pipe(.MeshClear))?
+        let sky = must(core.pipe(.SkyClear))?
+        let encoder = core.gpu.encoder("frame")
+        let pass = encoder.render_pass(.{
+            label: "scene", color: [targets.scene_color(.Clear(.{ a: 1.0 }))]
+            depth: .Some(.{ view: targets.depth.view, load: .Clear(DEPTH_CLEAR) })
+        })
+        pass.set_bind_group_at(0, group, [view_offset(0)])
+        let bound = Bound {}
+        bound.pipeline(mut pass, surface)
+        triangle.bind(mut pass)
+        bound.vertices(mut pass, 1, instances.buffer)
+        pass.draw_indexed(triangle.count)
+        bound.pipeline(mut pass, sky)
+        pass.draw(3)
+        pass.end(mut encoder)
+        full_screen(
+            mut encoder, "composite", picture.view, core.pipelines.output(mut core.gpu, .CompositeStill, IMAGE_FORMAT)
+            targets.composite, .None, .None
+        )
+        core.gpu.submit(move encoder)
+        let drawn = core.read_picture(picture.texture)?
+        assert drawn.len() == golden.len() - picture_at
+        let worst: f32 = 0.0
+        for i in 0..drawn.len() { worst = worst.max((drawn[i].to_f32() - golden[picture_at + i].to_f32()).abs()) }
+        assert worst <= 1.0
+        close_core(move core)
+    }
+}

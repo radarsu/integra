@@ -1,0 +1,595 @@
+/// The fleet as the control plane keeps it: nodes that join, stop and are lost, leases, places that move and that
+/// players found, instances, and where someone who signs in goes.
+namespace ig.control
+
+// ---- nodes ----
+
+test "a node of another build or an unknown region is refused, and one registers once per link" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let other = node_info("eu", 1)
+        other.build.schema = 1
+        let reply = r.ask(.None, .Register { node: other, hosting: [] })?
+        let (ours, theirs) = ("schema 0000000000005c4e, protocol 1", "schema 0000000000000001, protocol 1")
+        assert why_not(reply)
+            == "this fleet runs `village` ($ours, commit unknown), not `village` ($theirs, commit unknown)"
+        let lost = r.ask(.None, .Register { node: node_info("mars", 1), hosting: [] })?
+        assert why_not(lost) == "there is no region `mars` in this fleet (eu, us)"
+        let node = r.join(node_info("eu", 1))?
+        let twice = r.ask(.Some(node), .Register { node: node_info("eu", 2), hosting: [] })?
+        assert why_not(twice) == "this node is registered already"
+    }
+}
+
+test "the game's partitions wait for a node of their region, then take any" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let us = r.join(node_info("us", 1))?
+        // The square lives in the home region.
+        assert r.given(us) == [] && r.host_of(SQUARE)? == 0
+        r.pass(29)
+        r.control.sweep(r.now)
+        assert r.given(us) == []
+        // Past the grace, any node will do.
+        r.pass(1)
+        r.beat(us)?
+        r.control.sweep(r.now)
+        let given = r.given(us)
+        assert given.len() == 1 && given[0].0 == SQUARE && given[0].1 > no_epoch(0) && r.host_of(SQUARE)? == us.raw
+
+        // A node of its region takes it at once.
+        let other = realm(village_config())?
+        defer other.close()
+        let eu = other.join(node_info("eu", 2))?
+        let pushes = other.pushed(eu)
+        let spec = ig.cluster.PartitionSpec {
+            name: SQUARE, level: SQUARE, seed: 7 ^ name_hash(SQUARE), kind: .Game, epoch: no_epoch(1),
+        }
+        assert pushes == [.Host { spec: spec.clone() }] && other.host_of(SQUARE)? == eu.raw
+    }
+}
+
+test "many partitions waiting at once are spread over the nodes there are" {
+    provide { LiveControl } {
+        let game = village()
+        game.partitions = ["a", "b", "c", "d", "e", "f"]
+        let now = Moment { at: 0, unix: 0 }
+        let r = Realm { control: Control.open(village_config(), move game, now)?, now }
+        defer r.close()
+        let one = r.join(node_info("us", 1))?
+        let two = r.join(node_info("us", 2))?
+        r.pass(30)
+        r.control.sweep(r.now)
+        assert r.given(one).len() == 3 && r.given(two).len() == 3
+    }
+}
+
+test "a lost node's partitions go to another under a higher epoch" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let a = r.join(node_info("eu", 1))?
+        let b = r.join(node_info("eu", 2))?
+        let first = r.given(a)
+        assert first[0].0 == SQUARE && r.given(b) == []
+        // B beats, A falls silent past its lease.
+        r.pass(61)
+        r.beat(b)?
+        r.control.sweep(r.now)
+        let second = r.given(b)
+        assert second.len() == 1 && second[0].1 > first[0].1
+        assert r.lease(SQUARE)? == (b, second[0].1)
+        // A hears that it is lost from its link, which is closed: it has no pushes any more.
+        assert r.control.take_pushes(a) is .None && r.control.take_pushes(b) is .Some(_)
+        assert r.control.dir.node(a) is .None && r.control.dir.node(b) is .Some(_)
+    }
+}
+
+test "a node that stops hands its partitions on at once, and is given nothing more" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let a = r.join(node_info("eu", 1))?
+        let first = r.given(a)[0].1
+        r.host(a, SQUARE, first)?
+        let b = r.join(node_info("eu", 2))?
+        assert r.given(b) == []
+        // A stops: its last saves written, it gives the square back, well within its lease.
+        r.tell(a, .Unhosted { partition: SQUARE, epoch: first })?
+        let second = r.given(b)
+        assert second.len() == 1 && second[0].1 > first && r.host_of(SQUARE)? == b.raw && r.given(a) == []
+        // B stops too: A, still registered, is leaving, so the square waits for a node.
+        r.tell(b, .Unhosted { partition: SQUARE, epoch: second[0].1 })?
+        assert r.given(a) == [] && r.given(b) == [] && r.host_of(SQUARE)? == 0
+        // Nor is an instance placed on a node that is leaving, even one asking for itself.
+        assert r.ask(.Some(a), battle_for("battle-1", EU))? == .Located(.None)
+        // A node that starts again registers anew, and is given the square.
+        let c = r.join(node_info("eu", 3))?
+        let third = r.given(c)
+        assert third.len() == 1 && third[0].1 > second[0].1 && r.host_of(SQUARE)? == c.raw
+    }
+}
+
+test "a node registering again keeps its current leases and lets stale ones go" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let a = r.join(node_info("eu", 1))?
+        let square = r.given(a)[0].clone()
+        r.host(a, SQUARE, square.1)?
+        // Its link broke and came back: it lists what it kept running.
+        let again = r.join(node_info("eu", 1), [square.clone(), ("gone-9", no_epoch(1))])?
+        assert again != a && r.pushed(again) == [.Unhost { partition: "gone-9", to: .None }]
+        assert r.lease(SQUARE)? == (again, square.1)
+        // Lost, its square given to another node, it comes back with an old lease: let go, and told where it went.
+        let b = r.join(node_info("eu", 2))?
+        r.pass(61)
+        r.beat(b)?
+        r.control.sweep(r.now)
+        assert r.given(b).len() == 1
+        let back = r.join(node_info("eu", 1), [square.clone()])?
+        let to = r.locate(SQUARE)?
+        assert to is .Some(at) && at.node == b && r.pushed(back) == [.Unhost { partition: SQUARE, to }]
+    }
+}
+
+test "an instance a control plane that restarted does not know is adopted as it is" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let a = r.join(node_info("us", 1))?
+        // Epoch 1 is the only one given so far, to nobody yet: nothing under a later one is anyone's.
+        assert r.ask(.Some(a), battle_for("battle-1", US))? is .Located(.Some(_))
+        let b = r.join(node_info("us", 2), [
+            ("battle-7", no_epoch(1)), ("battle-8", no_epoch(2)), ("battle-9", no_epoch(0)), ("castle", no_epoch(1)),
+        ])?
+        assert r.taken(b) == ["battle-8", "battle-9", "castle"]
+        assert r.host_of("battle-7")? == b.raw && r.host_of("battle-1")? == a.raw
+    }
+}
+
+test "what a node is told waits for its link, in order" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        r.control.detach(node)
+        let _ = r.enter("rowan")?
+        let first = made(r.make("rowan", "Rowan")?)
+        let _ = r.ask(.None, .DeleteCharacter { account: "rowan", character: first })?
+        let second = made(r.make("rowan", "Rowan")?)
+        let _ = r.ask(.None, .DeleteCharacter { account: "rowan", character: second })?
+        let pushes = r.pushed(node)
+        assert pushes.len() == 3 && pushes[0] is .Host { .. }
+        assert pushes[1] == .Forget { identity: first } && pushes[2] == .Forget { identity: second }
+    }
+}
+
+// ---- moving ----
+
+/// `node` reports the square under `epoch` calling `homes` home, with `present` players in it.
+pub fn Realm.report_square(mut r: Realm, node: ig.cluster.NodeId, epoch: ig.kernel.Epoch, homes: Vec<u64>, present: u32)
+    needs { ControlHost } fails { std.os.Errno } {
+    r.report(node, [reported(SQUARE, epoch, homes, .Some(10), present)])?
+}
+
+test "a place follows its people once nobody is in it, and loses no write of its holder" {
+    provide { LiveControl } {
+        // A drift counts at once; the sweep is the test's to run.
+        let config = village_config()
+        config.follow = 0
+        let r = realm(config)?
+        defer r.close()
+        let a = r.join(node_info("eu", 1))?
+        let b = r.join(node_info("us", 2))?
+        let first = r.given(a)[0].1
+        r.host(a, SQUARE, first)?
+        assert r.given(b) == []
+        // Rowan lives in the square and plays from the US.
+        let _ = r.enter("rowan")?
+        let rowan = made(r.make("rowan", "Rowan")?)
+        r.report_square(a, first, [rowan], 1)?
+        assert r.claim(a, "rowan", rowan, US)?.claim > no_epoch(0)
+        // Not while Rowan is in it.
+        r.control.sweep(r.now)
+        assert r.taken(a) == [] && r.host_of(SQUARE)? == a.raw
+        // Rowan leaves: the square follows, once A has let it go.
+        r.report_square(a, first, [rowan], 0)?
+        r.control.sweep(r.now)
+        assert r.taken(a) == [SQUARE] && r.given(b) == [] && r.host_of(SQUARE)? == 0
+        // Whoever arrives meanwhile is asked to come back in a moment.
+        assert r.route(rowan)? == .Refused { kind: .Full, reason: "`square` is waking up: try again in a moment" }
+        r.tell(a, .Unhosted { partition: SQUARE, epoch: first })?
+        let second = r.given(b)
+        assert second.len() == 1 && second[0].1 > first
+        // Its region is the new one for good.
+        assert r.json(.Fleet)?.contains("\"moving\":null,\"name\":\"square\",\"node\":2,\"present\":0,\"region\":2,")
+        assert r.host_of(SQUARE)? == b.raw
+        r.host(b, SQUARE, second[0].1)?
+        // A, still here and not leaving, is given nothing.
+        assert r.given(a) == []
+
+        // Its people now play from the EU again: it would follow them back, at a calm moment.
+        r.report_square(b, second[0].1, [rowan], 0)?
+        assert r.claim(b, "rowan", rowan, EU)?.claim > no_epoch(0)
+        r.control.sweep(r.now)
+        assert r.taken(b) == [SQUARE]
+        // Lost before it let go: the square is in the EU all the same, and A hosts it.
+        r.pass(61)
+        r.beat(a)?
+        r.control.sweep(r.now)
+        let third = r.given(a)
+        assert third.len() == 1 && third[0].1 > second[0].1
+    }
+}
+
+test "a drift is followed only once it has lasted, and one to another region starts afresh" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let a = r.join(node_info("eu", 1))?
+        let epoch = r.given(a)[0].1
+        r.host(a, SQUARE, epoch)?
+        let _ = r.enter("rowan")?
+        let rowan = made(r.make("rowan", "Rowan")?)
+        r.report_square(a, epoch, [rowan], 0)?
+        let _ = r.claim(a, "rowan", rowan, US)?
+        r.pass(59)
+        r.beat(a)?
+        r.control.sweep(r.now)
+        assert r.taken(a) == []
+        // Home for a moment: the clock starts over.
+        let _ = r.claim(a, "rowan", rowan, EU)?
+        let _ = r.claim(a, "rowan", rowan, US)?
+        r.pass(59)
+        r.beat(a)?
+        r.control.sweep(r.now)
+        assert r.taken(a) == []
+        r.pass(1)
+        r.control.sweep(r.now)
+        assert r.taken(a) == [SQUARE]
+    }
+}
+
+test "an operator moves a place, and only a place" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let a = r.join(node_info("eu", 1))?
+        let b = r.join(node_info("us", 2))?
+        let epoch = r.given(a)[0].1
+        r.host(a, SQUARE, epoch)?
+        assert why_not(r.move_to(SQUARE, "mars")?) == "`mars` is not a region of the fleet"
+        assert why_not(r.move_to("nowhere", "us")?) == "there is no partition `nowhere`"
+        // Where it is already: nothing to do.
+        assert r.ask(.None, .Move { partition: SQUARE, r#region: "eu" })? == .Ok && r.taken(a) == []
+        assert r.ask(.Some(a), battle_for("battle-1", EU))? is .Located(.Some(_))
+        assert why_not(r.move_to("battle-1", "us")?).contains("not a place that moves")
+        // The square goes to the US at the operator's word: A lets it go, then B is given it.
+        assert r.ask(.None, .Move { partition: SQUARE, r#region: "us" })? == .Ok && r.taken(a) == [SQUARE]
+        assert why_not(r.ask(.None, .Move { partition: SQUARE, r#region: "us" })?) == "`square` is moving already"
+        assert r.given(b) == []
+        r.tell(a, .Unhosted { partition: SQUARE, epoch })?
+        let given = r.given(b)
+        assert given.len() == 1 && given[0].1 > epoch && r.host_of(SQUARE)? == b.raw
+    }
+}
+
+test "a node back mid-move with the place it was moving lets it go still, and is not taken for one that stops" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let a = r.join(node_info("eu", 1))?
+        let b = r.join(node_info("us", 2))?
+        let square = r.given(a)[0].clone()
+        r.host(a, SQUARE, square.1)?
+        assert r.ask(.None, .Move { partition: SQUARE, r#region: "us" })? == .Ok && r.taken(a) == [SQUARE]
+        // The link breaks before A has let go of it, and A registers again.
+        let back = r.join(node_info("eu", 1), [square.clone()])?
+        assert r.taken(back) == [SQUARE] && r.given(b) == [] && r.host_of(SQUARE)? == 0
+        r.tell(back, .Unhosted { partition: SQUARE, epoch: square.1 })?
+        assert r.given(b).len() == 1 && r.host_of(SQUARE)? == b.raw
+        // It is given what comes next.
+        assert r.ask(.Some(back), battle_for("battle-1", EU))? is .Located(.Some(_))
+    }
+}
+
+// ---- placement ----
+
+test "an instance goes to the asker in its region, else to a node there" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let eu = r.join(node_info("eu", 1))?
+        let us = r.join(node_info("us", 2))?
+        let .Located(.Some(here)) = r.ask(.Some(eu), battle_for("battle-1", EU))? else { assert false; return }
+        assert here.node == eu && r.pushed(us) == []
+        // Players from the US play it there.
+        let .Located(.Some(there)) = r.ask(.Some(eu), battle_for("battle-2", US))? else { assert false; return }
+        assert there.node == us && there.r#region == US && there.epoch > here.epoch
+        let spec = ig.cluster.PartitionSpec {
+            name: "battle-2", level: LEVEL, seed: 3, kind: .Instance { keep: false }, epoch: there.epoch,
+        }
+        assert r.pushed(us) == [.Host { spec: spec.clone() }]
+        // Where it is hosted already.
+        assert r.ask(.Some(eu), battle_for("battle-2", EU))? == .Located(.Some(there.clone()))
+        r.tell(us, .Unhosted { partition: "battle-2", epoch: there.epoch })?
+        assert r.host_of("battle-2")? == 0
+        // Nobody else's word lets one go.
+        r.tell(us, .Unhosted { partition: "battle-1", epoch: here.epoch })?
+        r.tell(eu, .Unhosted { partition: "battle-1", epoch: there.epoch })?
+        assert r.host_of("battle-1")? == eu.raw
+    }
+}
+
+test "the least busy node is picked, and a full one last" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let one = r.join(node_info("us", 1))?
+        let two = r.join(node_info("us", 2))?
+        r.tell(one, busy(50))?
+        r.tell(two, busy(20))?
+        let _ = r.ask(.None, battle_for("battle-1", US))?
+        assert r.host_of("battle-1")? == two.raw
+        // The asking one is, whatever its load, as long as it has room.
+        let _ = r.ask(.Some(one), battle_for("battle-2", US))?
+        assert r.host_of("battle-2")? == one.raw
+        r.tell(one, busy(100))?
+        let _ = r.ask(.Some(one), battle_for("battle-3", US))?
+        assert r.host_of("battle-3")? == two.raw
+    }
+}
+
+// ---- routing ----
+
+test "an account's characters never share a home" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        r.wake(node)?
+        // Two founded places: Leaf, where character 100 lives, and Mist, where 200 does.
+        let .Ok((leaf, leaf_epoch)) = r.found(node, "Leaf", founder("a", 100, "A"))? else { assert false; return }
+        let .Ok((mist, mist_epoch)) = r.found(node, "Mist", founder("b", 200, "B"))? else { assert false; return }
+        r.report(node, [reported(leaf, leaf_epoch, [100], .Some(5)), reported(mist, mist_epoch, [200], .Some(5))])?
+        // 101 is 100's account's other character: not taken into Leaf, but into Mist.
+        let why = "another of your characters lives in `Leaf`: each lives in a place of its own"
+        assert r.route(101, [100], .Some(leaf.clone()))? == .PlaceNeeded(why)
+        assert seat(r.route(101, [100], .Some(mist.clone()))?) == mist
+        // Someone else's character is taken into Leaf; 100 still comes home there, whoever its kin.
+        assert seat(r.route(102, [300], .Some(leaf.clone()))?) == leaf
+        assert seat(r.route(100, [200], .Some(mist.clone()))?) == leaf
+    }
+}
+
+test "a resident whose home waits for a node is asked back, not taken in elsewhere" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        r.wake(node)?
+        let .Ok((leaf, leaf_epoch)) = r.found(node, "Leaf", founder("a", 100, "A"))? else { assert false; return }
+        let .Ok((mist, mist_epoch)) = r.found(node, "Mist", founder("b", 200, "B"))? else { assert false; return }
+        r.report(node, [reported(leaf, leaf_epoch, [100], .Some(5)), reported(mist, mist_epoch, [200], .Some(5))])?
+        // The only node falls silent past its lease: Leaf waits for another.
+        r.pass(61)
+        r.control.sweep(r.now)
+        assert r.host_of(leaf)? == 0
+        // Not seated in Mist, which would make it a second home.
+        let asleep: ig.cluster.Routed = .Refused { kind: .Full, reason: "`Leaf` is waking up: try again in a moment" }
+        assert r.route(100, [], .Some(mist.clone()))? == asleep
+    }
+}
+
+test "a held match comes first, then home, then a choice or a founding" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        r.wake(node)?
+        let .Ok((leaf, epoch)) = r.found(node, "Leaf", founder("a", 100, "A"))? else { assert false; return }
+        r.report(node, [reported(leaf, epoch, [100], .Some(1))])?
+        let .Located(.Some(battle)) = r.ask(.Some(node), battle_for("battle-1", EU))? else { assert false; return }
+        r.report(node, [reported("battle-1", battle.epoch, [100], .None)])?
+        // Back into the match it is held in.
+        assert seat(r.route(100)?) == "battle-1"
+        assert r.ask(.None, .Held { identities: [7, 100] })? == .Identity(.Some(100))
+        r.report(node, [reported("battle-1", battle.epoch, [], .None)])?
+        assert seat(r.route(100)?) == leaf && r.ask(.None, .Held { identities: [100] })? == .Identity(.None)
+
+        // A newcomer: nowhere until it chooses, founds, or picks a place with room (once Leaf reported again: 100
+        // coming home counted against its vacancy till then).
+        let refresh = ig.cluster.PartitionReport { name: leaf.clone(), epoch }
+        r.report(node, [refresh.clone()])?
+        assert r.route(5)? == .PlaceNeeded("") && r.route(5, [], .None, true)? == .Found
+        assert r.route(5, [], .Some("nowhere"))? == .PlaceNeeded("there is no place called `nowhere`")
+        // An instance is no place to choose.
+        assert r.route(5, [], .Some("battle-1"))? == .PlaceNeeded("there is no place called `battle-1`")
+        assert seat(r.route(5, [], .Some(leaf.clone()))?) == leaf
+        // The newcomer routed counts against Leaf's one vacancy until it next reports.
+        assert r.route(6, [], .Some(leaf.clone()))? == .PlaceNeeded("`Leaf` has no room now")
+        r.report(node, [refresh])?
+        assert seat(r.route(6, [], .Some(leaf.clone()))?) == leaf
+    }
+}
+
+test "where players found no places a newcomer goes where there is most room" {
+    provide { LiveControl } {
+        let config = village_config()
+        config.level = .Some(LEVEL)
+        let r = realm(config)?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        let given = r.given(node)
+        assert given.len() == 1 && given[0].0 == LEVEL
+        // Not reported yet: whom it calls home is not known.
+        let asleep = "the world is waking up: try again in a moment"
+        assert r.route(1, [], .None, true)? == .Refused { kind: .Full, reason: asleep }
+        r.report(node, [reported(LEVEL, given[0].1, [], .Some(1))])?
+        assert seat(r.route(1, [], .Some("elsewhere"), true)?) == LEVEL
+        // Its one vacancy is taken.
+        assert r.route(2)? == .Refused { kind: .Full, reason: "every place is full" }
+        assert r.found(node, "Leaf", founder("a", 1, "A"))? == .Err("places are not founded here")
+        assert r.json(.Listing)?.starts_with("{\"founding\":{\"founded\":0,\"max\":3,\"open\":false},")
+    }
+}
+
+test "a provisional newcomer is seated in the busiest place with room, else founds a spare" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        r.wake(node)?
+        // No place yet: a spare is founded for it (an empty request: the game's spare).
+        assert r.route(9, [], .None, false, true)? == .Found
+        let .Ok((spare, spare_epoch)) = r.found(node, "", founder("n", 9, "N"))? else { assert false; return }
+        let .Ok((leaf, leaf_epoch)) = r.found(node, "Leaf", founder("a", 1, "A"))? else { assert false; return }
+        assert spare == "spare-1"
+        r.report(node, [reported(leaf, leaf_epoch, [1], .Some(2), 3), reported(spare, spare_epoch, [9], .Some(5), 1)])?
+        assert seat(r.route(20, [], .None, false, true)?) == leaf
+        // An invitation's place comes first while it has room.
+        assert seat(r.route(21, [], .Some(spare.clone()), false, true)?) == spare
+        // Beyond `BUSY` players both are as lively: the one with more room.
+        r.report(node, [
+            reported(leaf, leaf_epoch, [1], .Some(2), 30), reported(spare, spare_epoch, [9], .Some(5), BUSY),
+        ])?
+        assert seat(r.route(22, [], .None, false, true)?) == spare
+        // A newcomer who chooses is still asked to.
+        assert r.route(23)? == .PlaceNeeded("")
+    }
+}
+
+// ---- founding ----
+
+priv fn founds(request: str, by: ig.cluster.Founder, its_region: u16) -> ig.cluster.ControlRequest {
+    .Found { request: request.clone(), founder: by.clone(), origin: from_region(its_region) }
+}
+
+test "founding is refused past the limit, twice at once, or over a name taken" {
+    provide { LiveControl } {
+        let config = village_config()
+        config.max_founded = 2
+        let r = realm(config)?
+        defer r.close()
+        let eu = r.join(node_info("eu", 1))?
+        let us = r.join(node_info("us", 2))?
+        // Rowan, playing from the US, founds Leaf there; the US node is told to host it.
+        let rowan = founder("rowan", 1, "Rowan")
+        let .Chartered { spec, location } = r.ask(.Some(eu), founds("Leaf", rowan, US))? else { assert false; return }
+        assert location.node == us && location.r#region == US
+        assert spec.kind == .Founded { founding: .Some(ig.cluster.Founding { request: "Leaf", founder: rowan }) }
+        assert r.pushed(us) == [.Host { spec: spec.clone() }]
+
+        // While it is founded: not twice by one account, not a name the charter shows taken, and not listed yet.
+        let twice = r.ask(.Some(eu), founds("Pine", founder("ROWAN", 2, "Other"), EU))?
+        assert twice == .PlaceNeeded("you are founding `Leaf` already")
+        let same = r.ask(.Some(eu), founds("leaf", founder("kaede", 3, "Kaede"), EU))?
+        assert same == .PlaceNeeded("there is a place called leaf already")
+        assert r.json(.Listing)? == listing(0, 2, [(SQUARE, "null", 0)])
+
+        r.host(us, spec.name, spec.epoch)?
+        assert r.found(eu, "Mist", founder("kaede", 3, "Kaede"))? is .Ok(_)
+        let full = r.ask(.Some(eu), founds("Pine", founder("other", 4, "Other"), EU))?
+        assert full == .PlaceNeeded("no more places can be founded here (this server keeps at most 2)")
+        // In hosting order; the last not reported yet.
+        r.report(us, [reported("Leaf", spec.epoch, [1], .Some(4))])?
+        assert r.json(.Listing)? == listing(2, 2, [(SQUARE, "null", 0), ("Leaf", "{}", 4), ("Mist", "null", 0)])
+    }
+}
+
+test "a founding lost with its node keeps its name used" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let eu = r.join(node_info("eu", 1))?
+        let us = r.join(node_info("us", 2))?
+        let rowan = founder("rowan", 1, "Rowan")
+        assert r.ask(.Some(us), founds("Leaf", rowan, US))? is .Chartered { .. }
+        // The US node is lost before it says it hosts Leaf.
+        r.pass(61)
+        r.beat(eu)?
+        r.control.sweep(r.now)
+        assert r.host_of("Leaf")? == 0
+        // Never founded over a name used.
+        let .Ok((again, _)) = r.found(eu, "Leaf", rowan)? else { assert false; return }
+        assert again == "Leaf-2"
+    }
+}
+
+test "a place is never called what no key can hold, nor what else is called so" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let node = r.join(node_info("eu", 1))?
+        let _ = r.given(node)
+        let who = founder("rowan", 1, "Rowan")
+        for name in ["../etc", ".hidden", "a/b", "a\\b", "field@7", "a:b", "a\u{85}b", "a\nb"] {
+            assert r.found(node, name, who)? == .Err("`$name` cannot name a place")
+        }
+        let long = "0123456789012345678901234567890123"
+        assert r.found(node, long, who)? == .Err("a place's name needs 1 to 32 bytes")
+        assert r.found(node, LEVEL, who)? == .Err("there is a place called `field` already")
+        assert r.control.dir.founded() == 0 && r.control.dir.used.len() == 0
+    }
+}
+
+// ---- operators ----
+
+test "a reset erases everything but the seed admin's login" {
+    provide { LiveControl } {
+        let config = village_config()
+        config.seed_admin = .Some("boss")
+        let r = realm(config)?
+        defer r.close()
+        r.control.seed_admin("boss", PASSWORD, r.now)?
+        assert r.control.grant_admin(["nobody"])? == ["nobody"]
+        let old = r.enter("rowan")?
+        let rowan = made(r.make("rowan", "Rowan")?)
+        let node = r.join(node_info("eu", 1))?
+        let square = r.given(node)[0].1
+        assert r.found(node, "Leaf", founder("rowan", rowan, "Rowan"))? is .Ok(_)
+
+        for args in ["{\"confirm\":\"no\"}", "{}", "RESET", ""] {
+            let reply = r.ask(.Some(node), .Reset { operator: "boss", args: args.clone() })?
+            assert why_not(reply) == "Type RESET in confirm to erase all worlds and accounts"
+        }
+        let reply = r.ask(.Some(node), .Reset { operator: "rowan", args: "{\"confirm\":\"RESET\"}" })?
+        // The seed admin is kept, whoever asks.
+        let message = "Reload and sign in with the same admin login. Create a new character."
+        assert reply == .Json("{\"admin\":\"boss\",\"message\":\"$message\",\"restarting\":true}")
+        let pushes = r.pushed(node)
+        let given = hosts(pushes)
+        assert pushes[0] == .Reset && given.len() == 1 && given[0].0 == SQUARE && given[0].1 > square
+        assert r.control.count() == 1 && r.control.admins() == ["boss"]
+        assert r.sign(.Token(old.token.clone()))? is .Refused { .. }
+        let boss = signed(r.sign(.SignIn { name: "boss", password: PASSWORD })?)
+        assert boss.id == 1 && boss.admin && boss.characters.len() == 0 && r.host_of("Leaf")? == 0
+        assert r.json(.Listing)?.starts_with("{\"founding\":{\"founded\":0,")
+        // The name is free again, and character ids start over.
+        let .Ok((again, _)) = r.found(node, "Leaf", founder("boss", 1, "Boss"))? else { assert false; return }
+        assert again == "Leaf" && made(r.make("boss", "Boss")?) == 1
+    }
+}
+
+test "only a registered node asks for what is a node's" {
+    provide { LiveControl } {
+        let r = realm(village_config())?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        let rowan = made(r.make("rowan", "Rowan")?)
+        let needs = ig.cluster.ControlReply.Error("only a registered node asks that")
+        assert r.ask(.None, .Claim { account: "rowan", character: rowan, origin: from_region(EU) })? == needs
+        assert r.ask(.None, .Hosted { partition: SQUARE, epoch: no_epoch(1) })? == needs
+        assert r.ask(.None, .SayHome { account: "rowan", text: "hi" })? == needs
+        // A node the control plane has let go holds nothing.
+        let gone = ig.cluster.NodeId { raw: 9 }
+        r.report(gone, [reported(SQUARE, no_epoch(0), [rowan], .Some(5))])?
+        r.tell(gone, .Unhosted { partition: SQUARE, epoch: no_epoch(0) })?
+        let reply = r.ask(.Some(gone), .Hosted { partition: SQUARE, epoch: no_epoch(0) })?
+        assert why_not(reply) == "`square` is not this node's under epoch 0"
+        assert r.route(rowan)? == .Refused { kind: .Full, reason: "the world is waking up: try again in a moment" }
+    }
+}

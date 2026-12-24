@@ -1,0 +1,244 @@
+/// One device over WebGL2: everything made with it, what the context holds, and what is still to be
+/// answered. `driver.blood` carries streams out on it.
+namespace ig.webgl
+
+/// Things of one kind, each at an index that stays its own while something uses it. Whatever can still
+/// reach a thing holds a use of it: a handle, a bind group its textures, a pipeline its program.
+priv struct Slab<T> { items: Vec<T>, uses: Vec<u32>, free: Vec<u32> }
+
+priv fn empty_slab<T>() -> Slab<T> { Slab { items: [], uses: [], free: [] } }
+
+/// Keeps `item` with one use, and returns where.
+priv fn put_in<T>(mut slab: Slab<T>, move item: T) -> u32 {
+    if slab.free.try_pop() is .Some(index) {
+        slab.items[index.to_u64()] = move item
+        slab.uses[index.to_u64()] = 1
+        return index
+    }
+    slab.items.push(move item)
+    slab.uses.push(1)
+    (slab.items.len() - 1).to_u32()
+}
+
+@inline
+priv fn use_again<T>(mut slab: Slab<T>, index: u32) { slab.uses[index.to_u64()] += 1 }
+
+/// Gives up one use; true if it was the last, after which the index is another's.
+@inline
+priv fn is_last_use<T>(mut slab: Slab<T>, index: u32) -> bool {
+    slab.uses[index.to_u64()] -= 1
+    if slab.uses[index.to_u64()] > 0 { return false }
+    slab.free.push(index)
+    true
+}
+
+/// Things in use.
+priv fn count_of<T>(slab: Slab<T>) -> u64 { slab.items.len() - slab.free.len() }
+
+@derive(Copy, Eq, std.Enum)
+priv enum Kind {
+    None, Buffer, Texture, View, Sampler, GroupLayout, Group, PipelineLayout, Source, Pipeline, Bundle, Surface
+}
+
+/// What an id's place stands for.
+@derive(Copy)
+priv struct Place { id: u32, kind: Kind, index: u32 }
+
+@derive(Copy)
+priv struct Buffer {
+    /// 0 once it is destroyed.
+    raw: u32
+    /// Where it is bound to be written: WebGL keeps index buffers apart from all others.
+    target: u32
+    /// Bytes asked for, and those it has: what holds uniforms is rounded up to 16, which WebGL asks of
+    /// the ranges shaders read.
+    size: u32
+    room: u32
+    /// Whether a vertex array may read it.
+    is_in_array: bool
+}
+
+@derive(Copy)
+priv struct Texture {
+    /// 0 once it is destroyed.
+    raw: u32
+    /// `RENDERBUFFER` for what is only ever drawn into, several samples a texel or not.
+    target: u32
+    format: ig.gpu.TextureFormat
+    width: u32
+    height: u32
+    layers: u32
+    mips: u32
+    samples: u32
+    /// The mips shaders last read, as the texture has them set.
+    base: u32
+    last: u32
+}
+
+@derive(Copy)
+priv struct View { texture: u32, dimension: u32, mip: u32, mips: u32, layer: u32, layers: u32 }
+
+/// An answer that waits for the GPU to pass a fence.
+@derive(Copy)
+priv struct Waiting { fence: u32, answer: Awaited }
+
+@derive(Copy)
+priv enum Awaited {
+    Read { id: u32, buffer: u32, offset: u32, size: u32 }
+    Work { mark: u32 }
+}
+
+priv struct Session {
+    /// What `Gl.claim` gave, 0 before the device opens.
+    claim: u32
+    is_lost: bool
+    is_checked: bool
+    caps: Caps
+    state: GlState
+    answers: std.bytes.Bytes
+    /// For each open error scope, the first thing refused in it.
+    scopes: Vec<str>
+    waiting: Vec<Waiting>
+    /// Where the texts of the open encoder or bundle count from.
+    base: u32
+
+    places: Vec<Place>
+    buffers: Slab<Buffer>
+    textures: Slab<Texture>
+    views: Slab<View>
+    samplers: Slab<u32>
+    group_layouts: Slab<GroupLayout>
+    groups: Slab<Group>
+    layouts: Slab<Layout>
+    sources: Slab<Source>
+    codes: Slab<Code>
+    programs: Slab<Program>
+    pipelines: Slab<Pipeline>
+    bundles: Slab<Bundle>
+    surfaces: Slab<Surface>
+
+    vertex_layouts: Vec<VertexLayout>
+    arrays: Arrays
+    framebuffers: Vec<Framebuffer>
+    spares: Vec<Spare>
+    staging: Staging
+    /// Pipelines whose programs are being linked beside the frame.
+    linking: Vec<u32>
+    /// The program sRGB surfaces are shown with, 0 until one is.
+    show_program: u32
+
+    pass: Pass
+    drawing: Drawing
+    recording: Recording
+    /// Programs linked since the device opened.
+    linked: u32
+}
+
+priv fn new_session() -> Session {
+    Session {
+        claim: 0
+        is_lost: false
+        is_checked: false
+        caps: no_caps()
+        state: unknown_state()
+        answers: std.bytes.Bytes.new()
+        scopes: []
+        waiting: []
+        base: 0
+        // Place 0 is nobody's: id 0 is none.
+        places: [Place { id: 0, kind: .None, index: 0 }]
+        buffers: empty_slab()
+        textures: empty_slab()
+        views: empty_slab()
+        samplers: empty_slab()
+        group_layouts: empty_slab()
+        groups: empty_slab()
+        layouts: empty_slab()
+        sources: empty_slab()
+        codes: empty_slab()
+        programs: empty_slab()
+        pipelines: empty_slab()
+        bundles: empty_slab()
+        surfaces: empty_slab()
+        vertex_layouts: []
+        arrays: no_arrays()
+        framebuffers: []
+        spares: []
+        staging: Staging { buffers: [], fills: [] }
+        linking: []
+        show_program: 0
+        pass: no_pass()
+        drawing: nothing_set()
+        recording: Recording { is_open: false, id: 0, words: [], held: [], is_broken: false }
+        linked: 0
+    }
+}
+
+// Answers -------------------------------------------------------------------------------------------
+
+priv fn answer(mut s: Session, event: ig.gpu.Event, a: u32, b: u32, body: [u8]) {
+    s.answers.push_u32_le(event.index().to_u32())
+    s.answers.push_u32_le(a)
+    s.answers.push_u32_le(b)
+    s.answers.push_u32_le(body.len().to_u32())
+    s.answers.push_bytes(body)
+    s.answers.resize((s.answers.len() + 3) / 4 * 4, 0)
+}
+
+/// Says what is wrong with a command, to the innermost open scope or else as a fault.
+@cold
+priv fn fault(mut s: Session, op: ig.gpu.Op, what: str) {
+    let message = "${op.name()}: $what"
+    if s.scopes.len() == 0 {
+        answer(mut s, .Fault, ig.gpu.FaultKind.Validation.index().to_u32(), 0, message)
+        return
+    }
+    let last = s.scopes.len() - 1
+    if s.scopes[last].len() == 0 { s.scopes[last] = move message }
+}
+
+/// For what WebGL2 has no way to do.
+@cold
+priv fn lacks(mut s: Session, op: ig.gpu.Op, what: str) { fault(mut s, op, "WebGL2 has no $what") }
+
+// Ids -----------------------------------------------------------------------------------------------
+
+priv fn keep(mut s: Session, id: u32, kind: Kind, index: u32) {
+    let at = (id & ig.gpu.PLACE_MASK).to_u64()
+    while s.places.len() <= at { s.places.push(Place { id: 0, kind: .None, index: 0 }) }
+    s.places[at] = Place { id, kind, index }
+}
+
+/// The index of the `kind` of thing `id` stands for; `NONE`, and a fault, if it was let go of, never made
+/// or something else.
+@inline
+priv fn find(mut s: Session, op: ig.gpu.Op, id: u32, kind: Kind) -> u32 {
+    let at = (id & ig.gpu.PLACE_MASK).to_u64()
+    if at < s.places.len() {
+        let place = s.places[at]
+        if place.id == id && place.kind == kind { return place.index }
+    }
+    unknown_handle(mut s, op, id)
+    NONE
+}
+
+@cold
+priv fn unknown_handle(mut s: Session, op: ig.gpu.Op, id: u32) {
+    fault(mut s, op, "handle ${id & ig.gpu.PLACE_MASK}.${id >> ig.gpu.PLACE_BITS} was released, or never made")
+}
+
+// Operands ------------------------------------------------------------------------------------------
+
+/// A `u64` operand of a size or an offset. Nothing in WebGL reaches past 2 GiB, so what does is cut to
+/// a number that fits nowhere.
+@inline
+priv fn long(w: [u32], i: u64) -> u32 { if w[i + 1] == 0 && w[i] < 0x8000_0000 { w[i] } else { 0x7FFF_FFFF } }
+
+/// A `text` operand.
+priv fn text(s: Session, w: [u32], i: u64) -> str needs { Gl } {
+    let length = w[i + 1].to_u64()
+    if length == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(length, 0)
+    Gl.payload(s.base + w[i], mut bytes.slice_mut(0, length))
+    std.text.from_utf8_lossy(bytes)
+}

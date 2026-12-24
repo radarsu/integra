@@ -1,0 +1,429 @@
+/// What effects are worked out to be on the CPU, held to the Rust's (`golden/vfx.bin`: `oracle-render vfx`), and how
+/// finely volumes are marched.
+namespace ig.render
+
+/// The numbers of a golden file, one after another.
+priv struct Floats { bytes: Vec<u8>, at: u64 = 0 }
+
+priv fn Floats.next(mut f: Floats) -> f32 {
+    let v = std.f32.from_bits(std.bytes.load_u32_le(f.bytes, f.at))
+    f.at += 4
+    v
+}
+
+/// How far `got` is from the next of `f`, as a share of it (of 1 where it is less).
+priv fn Floats.off(mut f: Floats, got: f32) -> f32 {
+    let want = f.next()
+    (got - want).abs() / want.abs().max(1.0)
+}
+priv fn Floats.off3(mut f: Floats, got: ig.math.Vec3) -> f32 {
+    let x = f.off(got.x)
+    let y = f.off(got.y)
+    x.max(y).max(f.off(got.z))
+}
+
+/// 0..n from the upper bits.
+priv fn Lcg.pick(mut r: Lcg, n: u32) -> u32 { (r.next() >> 16) % n }
+priv fn Lcg.pair(mut r: Lcg, scale: ig.math.Vec2) -> ig.math.Vec2 {
+    let x = r.unit() * scale.x
+    ig.math.Vec2 { x, y: r.unit() * scale.y }
+}
+
+/// Curves and paths as the oracle draws them.
+priv fn Lcg.row(mut r: Lcg, k: u64) -> VfxRow {
+    let a = r.unit()
+    let b = r.unit()
+    let row = VfxRow { samples: [ig.math.Vec4 {}; 32] }
+    for i in 0..32 {
+        let t = i.to_f32() / 31.0
+        row.samples[i] = if k < 6 {
+            vec4(0.2 + a * t, (1.0 - t) * b * 1.5, 2.0 * b * t, t * a)
+        } else {
+            vec4(a * t * 4.0, 1.0 + b * t, -2.0 * t, if t < 0.8 { 1.0 } else { 0.0 })
+        }
+    }
+    row
+}
+
+/// An emitter of any kind, as the oracle draws it.
+priv fn Lcg.emitter(mut r: Lcg) -> VfxEmitter {
+    let e = VfxEmitter { origin: r.vec3(20.0), age: 0.0, life: ig.math.Vec2.ZERO, color: ig.math.Vec3.ZERO
+        color_end: ig.math.Vec3.ZERO, book: 3, curves: 0 }
+    e.age = 0.5 + r.unit() * 3.0
+    e.velocity = r.vec3(4.0)
+    e.still = r.unit() * 0.3
+    e.scale = 0.5 + r.unit()
+    e.intensity = r.unit() * 1.4
+    e.keep = if r.pick(2) == 0 { 1.0 } else { 0.3 + 0.6 * r.unit() }
+    e.start = r.unit() * 0.2
+    e.rate = 5.0 + r.unit() * 30.0
+    e.newest = ((e.age - e.start) * e.rate).to_u32()
+    e.rates = std.num.min(r.pick(8), e.newest + 1)
+    e.bursts = r.pick(8)
+    e.seed = r.next()
+    let shape = std.Variants.values<EmitterShape>()[r.pick(6).to_u64()]
+    let aim = std.Variants.values<EmitterAim>()[r.pick(3).to_u64()]
+    let bits = r.pick(8)
+    e.kind = .{ shape, aim, surface: bits & 1 != 0, attached: bits & 2 != 0, flat: bits & 4 != 0 }
+    let least = 0.3 + r.unit() * 2.0
+    e.life = .{ x: least, y: least + r.unit() }
+    let slow = r.unit() * 3.0
+    e.speed = .{ x: slow, y: 3.0 + r.unit() * 3.0 }
+    e.radius = r.unit() * 2.0
+    e.angle = r.unit()
+    e.length = r.unit() * 4.0
+    e.spread = r.unit()
+    e.direction = r.vec3(1.0).normalize_or_zero()
+    e.inherit = r.unit()
+    e.gravity = r.vec3(9.0)
+    e.drag = if r.pick(2) == 0 { 0.0 } else { r.unit() * 3.0 }
+    e.attract = if r.pick(2) == 0 { 0.0 } else { r.unit() }
+    e.orbit = if r.pick(2) == 0 { 0.0 } else { r.signed() * 3.0 }
+    e.turbulence = if r.pick(2) == 0 { ig.math.Vec2.ZERO } else { r.pair(.{ x: 1.0, y: 2.0 }) }
+    e.size_random = .{ x: 0.5, y: 0.5 + r.unit() }
+    e.spin = .{ x: 0.0, y: r.unit() * 6.0 }
+    let back = r.signed()
+    e.spin_rate = .{ x: back, y: r.unit() * 2.0 }
+    e.stretch = if r.pick(2) == 0 { 0.0 } else { r.unit() * 0.1 }
+    e.lit = r.unit()
+    e.color = r.vec3(1.0)
+    e.color_end = r.vec3(1.0)
+    e.soft = r.signed()
+    e.ramp = 2.0
+    e.fps = r.signed() * 12.0
+    e.frame_span = 16.0
+    e.curves = r.pick(6)
+    e.path = if r.pick(2) == 0 { NO_PATH } else { 6 + r.pick(2) }
+    e.path_span = 1.0 + r.unit() * 3.0
+    if r.pick(2) != 0 {
+        let strength = r.unit() * 2.0
+        e.curl = .{ x: strength, y: 0.5 + r.unit() }
+    }
+    e.curl_evolve = r.unit()
+    e
+}
+
+test "emitters and simulated particles are the rust's" {
+    provide { std.sys.SystemFs } {
+        let golden = Floats { bytes: std.sys.Fs.read("render/golden/vfx.bin")? }
+        let r = Lcg { state: 77 }
+        let rows = [r.row(k) for k: u64 in 0..8]
+        let worst: f32 = 0.0
+        let drawn: u64 = 0
+        for _ in 0..80 {
+            let e = r.emitter()
+            let sprites: Vec<VfxSprite> = []
+            e.expand(rows, mut sprites)
+            assert sprites.len() == golden.next().to_u64()
+            let bounds = e.bounds(rows)
+            worst = worst.max(golden.off3(xyz(bounds))).max(golden.off(bounds.w))
+            for s in sprites {
+                worst = worst.max(golden.off3(s.position))
+                for v in [s.size, s.alpha, s.spin, s.frame, s.emissive, s.erosion, s.seed, s.soft, s.lit] {
+                    worst = worst.max(golden.off(v))
+                }
+                worst = worst.max(golden.off3(s.tint)).max(golden.off3(s.axis))
+                drawn += 1
+            }
+        }
+        assert drawn > 200 && worst < 1e-5
+        check_simulated(mut golden)
+        assert golden.at == golden.bytes.len()
+    }
+}
+
+/// Sparks over a slope through every kind of flow, a third of their hits chipping off two children that stick.
+priv fn check_simulated(mut golden: Floats) needs { std.r#test.Asserts } {
+    let n = GROUND_CELLS
+    let ground = vec4(-4.0, -4.0, 8.0 / (n - 1).to_f32(), n.to_f32())
+    let gravity = ig.math.Vec3 { x: 0.0, y: -12.0, z: 0.0 }
+    let up = ig.math.Vec3.UP
+    let layers: [VfxSimLayer; 2] = [
+        .{
+            gravity, drag: 1.5, scale: 1.0, hit: .Bounce, bounce: 0.4, friction: 0.3, rest: 1.0, substeps: 2
+            flows: 4, flow: [
+                .Curl { strength: 0.8, size: 0.6, evolve: 0.3 }
+                .Vortex { strength: 0.5, at: up, axis: up, radius: 1.0, pull: 0.2 }
+                .Gust { wind: .{ x: 0.3, y: 0.0, z: 0.1 }, pulse: 0.5 }
+                .Attract { strength: 0.4, at: ig.math.Vec3.ZERO, to: up.scale(2.0), radius: 1.5 }
+            ]
+            on_hit: .{ layer: 1, count: 2, most: 64, hits: 1 }, chance: .{ x: 0.35, y: 0.0 }, seed: 77, ground
+        }
+        .{
+            gravity, drag: 3.0, scale: 1.0, hit: .Stick, bounce: 0.2, friction: 0.5, rest: 0.3, seed: 91, ground
+            speed: .{ x: 0.5, y: 1.5 }, life: .{ x: 0.2, y: 0.4 }, spread: 1.2, inherit: 0.25, aim: .Normal
+            shape: .Sphere, radius: 0.05
+        }
+    ]
+    let heights = [0.04 * (i % n).to_f32() + 0.02 * (i / n).to_f32() for i in 0..n * n]
+    let sparks: Vec<VfxSimParticle> = []
+    let chips: Vec<VfxSimParticle> = []
+    for i: u32 in 0..96 {
+        sparks.push(.{
+            id: i, born: emit_hash(5, 4, i) * 0.1, life: 0.8 + emit_hash(5, 5, i), position: up
+            velocity: .{
+                x: emit_hash(5, 1, i) * 6.0 - 3.0, y: 2.0 + emit_hash(5, 2, i) * 4.0, z: emit_hash(5, 3, i) * 6.0 - 3.0
+            }
+            rolls: [0.0; 6]
+        })
+    }
+    let count: u64 = 0
+    let events: Vec<SimEvent> = []
+    let unheard: Vec<SimEvent> = []
+    for k in 0..72 {
+        let t0 = k.to_f32() / 60.0
+        let t1 = (k + 1).to_f32() / 60.0
+        events.clear()
+        unheard.clear()
+        step_all(layers[0], mut sparks, t0, t1, heights, mut events)
+        step_all(layers[1], mut chips, t0, t1, heights, mut unheard)
+        count += events.len()
+        for e in events {
+            if !layers[0].fires(e) { continue }
+            for j: u32 in 0..2 { chips.push(layers[1].child(e, j, t1, |x, z| layers[0].grid_height(heights, x, z))) }
+        }
+    }
+    assert count == golden.next().to_u64()
+    let worst: f32 = 0.0
+    for pool in [sparks.view_of(), chips.view_of()] {
+        assert pool.len() == golden.next().to_u64()
+        for p in pool {
+            worst = worst.max(golden.off3(p.position)).max(golden.off3(p.velocity))
+            let alive: f32 = if p.flags.alive { 1.0 } else { 0.0 }
+            for v in [p.life, p.travelled, p.flags.state.index().to_f32(), p.flags.hits.to_f32(), p.u(1.0), alive] {
+                worst = worst.max(golden.off(v))
+            }
+        }
+    }
+    assert chips.len() > 10 && worst < 1e-3
+}
+
+priv fn step_all(
+    layer: VfxSimLayer, mut pool: Vec<VfxSimParticle>, t0: f32, t1: f32, heights: [f32], mut events: Vec<SimEvent>,
+) {
+    for i in 0..pool.len() {
+        let p = pool[i]
+        if !p.flags.alive || p.born >= t1 { continue }
+        let _ = layer.step(mut p, t0.max(p.born), t1, mut events, |x, z| layer.grid_height(heights, x, z))
+        pool[i] = p
+    }
+}
+
+test "a frame with only a simulation or a broken object has something to draw" {
+    let none = Vfx {
+        sprites: [], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: [], rows: [], volumes: []
+        decals: [], shattered: []
+    }
+    assert none.is_empty()
+    let layers = [VfxSimLayer { gravity: ig.math.Vec3.ZERO, drag: 0.0, scale: 1.0 }]
+    let sim = VfxSimFrame { layers, looks: [], rows: [], heights: [], births: [], clears: [] }
+    assert !Vfx { sim: .Some(sim), ..none }.is_empty()
+    assert Vfx { sim: .Some(VfxSimFrame { layers: layers[0..0], ..sim }), ..none }.is_empty()
+    let launch = Launch { at: ig.math.Vec3.ZERO, impact: ig.math.Vec3.ZERO, speed: 1.0, reach: 1.0, floor: 0.0 }
+    let shattered = [Shattered { mesh: .{ index: 0 }, launch, age: 0.5 }]
+    assert !Vfx { shattered, ..none }.is_empty()
+}
+
+test "a ramp runs through its stops and holds past them" {
+    let ramp = Ramp.through([
+        (0.2, ig.math.Vec3.ZERO), (0.6, .{ x: 1.0, y: 0.5, z: 0.0 }), (0.9, .{ x: 4.0, y: 3.0, z: 2.0 })
+    ])
+    assert ramp.colors[0] == ig.math.Vec4 { w: 1.0 } && ramp.colors[(0.15 * 63.0f32).to_u64()].x == 0.0
+    let mid = ramp.colors[(0.4 * 63.0f32).round().to_u64()]
+    assert (mid.x - 0.5).abs() < 0.05 && (mid.y - 0.25).abs() < 0.05 && mid.z == 0.0
+    assert ramp.colors[63] == vec4(4.0, 3.0, 2.0, 1.0) && ramp.colors[60] == ramp.colors[63]
+    // No stops at all give no light.
+    assert Ramp.through([]).colors.all(|c| c == ig.math.Vec4 { w: 1.0 })
+}
+
+// Volumes ---------------------------------------------------------------------------------------------
+
+priv fn ball_at(position: ig.math.Vec3, size: f32) -> VfxVolume {
+    let t = ig.math.Mat4.at(position)
+    VfxVolume {
+        transform: .{ x: t.x.scale(size), y: t.y.scale(size), z: t.z.scale(size), w: t.w }, density: 1.0
+        shape: .Ball
+    }
+}
+
+test "a volume covers its box's share of the picture and all of it from inside" {
+    let eye = ig.math.Vec3 { x: 0.0, y: 0.0, z: 10.0 }
+    let camera = Camera { eye, target: ig.math.Vec3.ZERO, fov_y: 0.8, near: 0.1, far: 100.0 }
+    // A box two metres across seen face on from ten: its near face's outline, on a picture 2·9·tan(0.4) high there.
+    let high = 2.0 * 9.0 * ig.math.tan(0.4)
+    let one = ball_at(ig.math.Vec3.ZERO, 1.0).screens(camera, 1.5)
+    let expected = 4.0 / (high * high * 1.5)
+    assert (one - expected).abs() < 0.02 * expected
+    // Twice the size, four times the pixels and more (its near face is nearer).
+    let two = ball_at(ig.math.Vec3.ZERO, 2.0).screens(camera, 1.5)
+    assert two > 4.0 * one && two < 6.0 * one
+    // Its middle on the picture's edge: about half.
+    let edge = ball_at(.{ x: 10.0 * ig.math.tan(0.4) * 1.5, y: 0.0, z: 0.0 }, 1.0).screens(camera, 1.5)
+    assert edge > 0.35 * one && edge < 0.65 * one
+    // The eye inside it: the whole picture, once. Behind the eye, or out of view: nothing.
+    assert (ball_at(.{ x: 0.0, y: 0.0, z: 10.0 }, 3.0).screens(camera, 1.5) - 1.0).abs() < 1e-3
+    assert ball_at(.{ x: 0.0, y: 0.0, z: 30.0 }, 1.0).screens(camera, 1.5) == 0.0
+    assert ball_at(.{ x: 90.0, y: 0.0, z: 0.0 }, 1.0).screens(camera, 1.5) == 0.0
+    // Seen corner on it covers more than face on, never more than its faces together.
+    let turned = Camera { eye: .{ x: 6.0, y: 6.0, z: 6.0 }, ..camera }
+    let corner = ball_at(ig.math.Vec3.ZERO, 1.0).screens(turned, 1.5)
+    assert corner > one && corner < 3.0 * one
+    assert ball_at(ig.math.Vec3.ZERO, 0.0).screens(camera, 1.5) == 0.0
+}
+
+test "a volume that cannot be drawn is not" {
+    let whole = ball_at(ig.math.Vec3.ZERO, 1.0)
+    assert whole.drawable()
+    let gone: [VfxVolume; 11] = [
+        .{ transform: ig.math.Mat4.at(.{ x: std.f32.NAN, y: 0.0, z: 0.0 }), ..whole }
+        .{ albedo: .{ x: 0.5, y: std.f32.NAN, z: 0.5 }, ..whole }, .{ heat: std.f32.NAN, ..whole }
+        .{ billows: std.f32.NAN, ..whole }, .{ drift: .{ x: 0.0, y: std.f32.INFINITY, z: 0.0 }, ..whole }
+        .{ edge: std.f32.NAN, ..whole }, .{ ragged: std.f32.NAN, ..whole }, .{ density: 0.0, ..whole }
+        .{ erosion: 1.0, ..whole }, .{ opacity: 0.0, ..whole }
+        .{ transform: .{ y: ig.math.Vec4 {}, ..ig.math.Mat4.IDENTITY }, ..whole }
+    ]
+    for v in gone { assert !v.drawable() }
+    assert VfxVolume { density: 0.0, emissive: 1.0, ..whole }.drawable()
+}
+
+/// The plan of `claims` in that order, and the pixel-steps it marches.
+priv fn planned(detail: VolumeDetail, claims: [f32]) -> (Vec<Marching>, f32) {
+    let plan: Vec<Marching> = Vec.filled(claims.len(), Marching {})
+    detail.plan_ranks(claims, mut plan)
+    let work: f32 = 0.0
+    for i in 0..claims.len() {
+        let m = plan[i]
+        work += claims[i] * (detail.steps().0.to_f32() * m.share + m.segments.to_f32() * SEGMENT_STEPS)
+    }
+    (plan, work)
+}
+
+test "a frame past its budget loses the light along its rays, then steps" {
+    let whole = Marching { segments: 4, share: 1.0 }
+    let unlit = Marching { segments: 0, share: 1.0 }
+    assert VolumeDetail.Full.plan(50_000.0) == whole && VolumeDetail.Lean.plan(50_000.0) == unlit
+    assert VolumeDetail.Full.plan(190_000.0) == unlit
+    for detail in [VolumeDetail.Lean, .Full] {
+        for pixels: f32 in [300_000.0f32, 600_000.0, 1_000_000.0, 3_000_000.0] {
+            let (_, work) = planned(detail, [pixels])
+            let least = pixels * detail.steps().0.to_f32() * LEAST_STEPS
+            assert work <= detail.budget() * 1.0001 || work <= least * 1.0001
+        }
+    }
+}
+
+test "the first claim keeps its detail and those after it give way" {
+    let full = VolumeDetail.Full
+    let whole = Marching { segments: 4, share: 1.0 }
+    let unlit = Marching { segments: 0, share: 1.0 }
+    assert planned(full, [40_000.0, 30_000.0, 20_000.0]).0 == [whole, whole, whole]
+    // A big impact and three smaller, past the budget: the first keeps its light and its steps, the three after
+    // share the rest, alike.
+    let alike = full.plan(280_000.0)
+    let (ranked, work) = planned(full, [100_000.0, 60_000.0, 60_000.0, 60_000.0])
+    assert alike.segments == 0 && ranked[0] == whole
+    assert ranked[1] == ranked[2] && ranked[2] == ranked[3]
+    assert ranked[1].segments == 0 && ranked[1].share < alike.share
+    assert (work - full.budget()).abs() < full.budget() * 1e-4
+    let (even, _) = planned(full, [60_000.0, 60_000.0, 60_000.0, 60_000.0])
+    assert even[0] == whole && even[1] == whole
+    // A first claim too big to be lit along the ray keeps its steps, and none after it is lit.
+    assert planned(full, [160_000.0, 20_000.0]).0 == [unlit, unlit]
+    let (plan, _) = planned(full, [180_000.0, 40_000.0])
+    assert plan[0] == unlit && plan[1].segments == 0 && plan[1].share >= LEAST_STEPS && plan[1].share < 1.0
+    // One past the budget even alone shares it with all after, down to the least.
+    let least = Marching { segments: 0, share: LEAST_STEPS }
+    assert planned(.Lean, [3_000_000.0, 10_000.0]).0 == [least, least]
+}
+
+test "a claim the march would starve hands over and those after it try what it leaves" {
+    let lean = VolumeDetail.Lean
+    let marched: [bool; 6] = [false; 6]
+    lean.marched([50_000.0, 50_000.0, 50_000.0], mut marched)
+    assert marched[0] && marched[1] && marched[2]
+    lean.marched([200_000.0, 200_000.0, 30_000.0], mut marched)
+    assert marched[0] && !marched[1] && marched[2]
+    // The first is marched however big.
+    lean.marched([5_000_000.0, 1_000.0], mut marched)
+    assert marched[0] && !marched[1]
+    // Every one marched keeps at least its share.
+    let claims: [f32; 6] = [120_000.0, 90_000.0, 60_000.0, 60_000.0, 40_000.0, 10_000.0]
+    lean.marched(claims, mut marched)
+    let kept: Vec<f32> = []
+    for i in 0..6 { if marched[i] { kept.push(claims[i]) } }
+    let (plan, work) = planned(lean, kept)
+    assert kept.len() < 6 && work <= lean.budget() * 1.0001
+    for m in plan { assert m.share >= HAND_OVER }
+}
+
+// What is flung ---------------------------------------------------------------------------------------
+
+test "an arc ends where it comes down and a bounce rests on the floor" {
+    let arc = Arc { from: ig.math.Vec3.UP, velocity: .{ x: 2.0, y: 4.0, z: 0.0 }, gravity: 20.0 }
+    let down = arc.down(0.0)
+    assert arc.at(down).y.abs() < 1e-4
+    assert arc.before(0.0, down * 0.99) is .Some(_) && arc.before(0.0, down * 1.01) is .None
+    assert arc.bouncing(0.0, 5.0).0.y.abs() < 1e-4
+    let never = Arc { from: .{ x: 0.0, y: -2.0, z: 0.0 }, velocity: ig.math.Vec3.ZERO, gravity: 20.0 }
+    assert never.down(0.0) == std.f32.INFINITY
+}
+
+test "dragged slows to a stop and sags as it falls" {
+    let (gone, stopped) = dragged(.{ x: 10.0, y: 0.0, z: 0.0 }, 5.0, 0.0, 10.0)
+    assert (gone.x - 2.0).abs() < 1e-3 && stopped.length() < 1e-3
+    let (sag, falling) = dragged(ig.math.Vec3.ZERO, 5.0, 8.0, 0.5)
+    assert (sag.y + 1.0).abs() < 1e-4 && (falling.y + 4.0).abs() < 1e-4
+}
+
+test "across is square to its line and to itself, and level where it can be" {
+    let lines: [ig.math.Vec3; 4] = [
+        ig.math.Vec3.UP, ig.math.Vec3.X, ig.math.Vec3 { x: 0.3, y: 0.95, z: 0.1 }.normalize_or_zero()
+        ig.math.Vec3 { x: 0.6, y: 0.3, z: -0.7 }.normalize_or_zero()
+    ]
+    for n in lines {
+        let (u, w) = across(n)
+        assert u.dot(n).abs() < 1e-5 && w.dot(n).abs() < 1e-5 && u.dot(w).abs() < 1e-5
+        assert (u.length() - 1.0).abs() < 1e-5 && (w.length() - 1.0).abs() < 1e-5
+        assert n.y.abs() >= 0.9 || u.y.abs() < 1e-6
+    }
+    // A glint's rays lie square to the line of sight.
+    let rays: Vec<Particle> = []
+    glint(.{ x: 0.0, y: 1.0, z: -5.0 }, ig.math.Vec3.UP, 0.4, 0.01, .{ x: 1.0, y: 1.0, z: 1.0 }, mut rays)
+    assert rays.len() == 5
+    for ray in rays { assert ray.stretch.z.abs() < 1e-6 }
+}
+
+test "bursts last their life and the oldest give way" {
+    let bursts = Bursts<u8> { most: 3 }
+    bursts.push(1.0, 7, 1u8)
+    bursts.step(0.5)
+    bursts.push(0.2, 8, 2u8)
+    assert bursts.list.len() == 2 && bursts.age(0) == 0.5 && bursts.list[0].seed == 7 && bursts.age(1) == 0.0
+    bursts.step(0.3)
+    assert bursts.list.len() == 1 && bursts.list[0].what == 1
+    for c: u8 in 3..6 { bursts.push(5.0, 0, c) }
+    assert [b.what for b in bursts.list] == [3u8, 4, 5]
+    // On a page's clock: it ages by it, and never runs back.
+    let clocked = Bursts<u8> { most: 2 }
+    clocked.until(100.0)
+    clocked.push(1.0, 3, 1u8)
+    clocked.until(100.25)
+    assert clocked.age(0) == 0.25
+    clocked.until(99.0)
+    assert clocked.now == 100.25
+    clocked.until(101.5)
+    assert clocked.list.is_empty()
+    // None are kept where none may be.
+    let none = Bursts<u8> { most: 0 }
+    none.push(1.0, 3, 1u8)
+    assert none.list.is_empty()
+}
+
+test "dice roll the same numbers and point the way asked" {
+    let dice = Dice { seed: 0xD1CE }
+    assert dice.roll(3, 4) == Dice { seed: 0xD1CE }.roll(3, 4) && dice.roll(3, 4) != dice.roll(4, 3)
+    for i in 0..200 {
+        let d = dice.direction(i, 10, 1.0)
+        assert d.y >= 0.0 && (d.length() - 1.0).abs() < 1e-5
+    }
+}

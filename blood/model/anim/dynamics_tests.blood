@@ -1,0 +1,250 @@
+namespace ig.model.anim
+
+/// `count` frames, 60 a second, of `pose` by its time in seconds.
+priv fn filmed(count: u64, pose: f32 -> Sample) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    for f in 0..count { out.push(pose(f.to_f32() / 60.0)) }
+    out
+}
+
+/// How far round from where bone `b` points in `a` it points in `s` (the cross of the two).
+priv fn Sample.off_from(s: Sample, a: Sample, b: u64) -> ig.math.Vec3 {
+    a.globals()[b].rotate(ig.math.Vec3.X).cross(s.globals()[b].rotate(ig.math.Vec3.X))
+}
+
+/// A share of the way through a swing 0.1 s long.
+priv fn swung(t: f32) -> f32 { (t / 0.1).clamp(0.0, 1.0) }
+
+test "a swing that stops dead drags, carries on past its end and settles" {
+    // The chest swings a quarter turn about the vertical in 0.1 s and stops dead; the arm
+    // hangs off it, authored rigid.
+    let authored = filmed(60, { t =>
+        let s = Sample.humanoid()
+        s.rotations[CHEST] = turn_y(1.5 * swung(t))
+        s
+    })
+    let moved = authored.clone()
+    inertia(mut moved, 60.0, false, [], [], 1.0)
+    // Dragging behind as the swing takes off, then carrying on past where it stops, within what its
+    // spring allows, then settled.
+    assert moved[3].off_from(authored[3], FOREARM_L).y < -0.03
+    let past = -std.f32.MAX
+    let hand: f32 = 0.0
+    let upper: f32 = 0.0
+    for f in 7u64..20 {
+        past = past.max(moved[f].off_from(authored[f], FOREARM_L).y)
+        hand = hand.max(moved[f].off_from(authored[f], HAND_L).length())
+        upper = upper.max(moved[f].off_from(authored[f], UPPER_ARM_L).length())
+    }
+    assert past > 0.03 && past < 0.2
+    assert moved[45].off_from(authored[45], FOREARM_L).y.abs() < 0.01
+    assert moved[0] == authored[0]
+    assert moved[59].rotations == authored[59].rotations
+    // The hand is looser than the upper arm; the hips and legs are not sprung.
+    assert hand > upper
+    for f in 0u64..60 { for b in [HIPS, THIGH_L, SHIN_R, FOOT_L] { assert moved[f].rotations[b] == authored[f].rotations[b] } }
+    // No strength, no change; an anchor, and every bone is on it there.
+    let still = authored.clone()
+    inertia(mut still, 60.0, false, [], [], 0.0)
+    assert still == authored
+    let anchored = authored.clone()
+    inertia(mut anchored, 60.0, false, [0.05], [], 1.0)
+    assert anchored[3].off_from(authored[3], HAND_L).length() < 1e-4
+    assert moved[3].off_from(authored[3], HAND_L).length() > 0.02
+}
+
+/// The most the hands of `frames` come apart from how far they were in `authored`.
+priv fn most_apart(body: Body, frames: [Sample], authored: [Sample]) -> f32 {
+    let most: f32 = 0.0
+    for f in 0..frames.len() {
+        let a = body.pose(frames[f]).joints
+        let b = body.pose(authored[f]).joints
+        most = most.max((a[HAND_L].sub(a[HAND_R]).length() - b[HAND_L].sub(b[HAND_R]).length()).abs())
+    }
+    most
+}
+
+test "two hands on one hilt stay on it" {
+    let body = Body.standard()
+    // Both arms brought forward, the hands together; the left arm then jerks on its own.
+    let authored = filmed(40, { t =>
+        let s = Sample.humanoid()
+        s.rotations[UPPER_ARM_L] = turn_y(-1.3 + 0.5 * swung(t))
+        s.rotations[UPPER_ARM_R] = turn_y(1.3)
+        s
+    })
+    let loose = authored.clone()
+    inertia(mut loose, 60.0, false, [], [], 1.0)
+    let gripped = authored.clone()
+    let grip: Vec<f32> = Vec.filled(40, 1.0)
+    inertia(mut gripped, 60.0, false, [], grip, 1.0)
+    // Left to itself the arm's lag moves the hands apart; gripping, both arms take the chest's.
+    assert most_apart(body, loose, authored) > 0.01
+    assert most_apart(body, gripped, authored) < 1e-4
+}
+
+test "a planted foot stays where it is held under hips that move" {
+    let body = Body.standard()
+    let standing = body.pose(Sample.humanoid())
+    // The hips sink and sway; the left foot is held where it stood, the right is free.
+    let moved = filmed(30, { t => Sample { root: v3(0.1 * ig.math.sin(t * 9.0), -0.15, 0.08), ..Sample.humanoid() } })
+    let hold = Plant { ankle: standing.joints[FOOT_L], rotation: ig.model.Quat.IDENTITY, weight: 1.0 }
+    let plants: Vec<[Plant; 2]> = Vec.filled(30, [hold, Plant.FREE])
+    plant(mut moved, body, plants)
+    for s in moved {
+        let p = body.pose(s)
+        assert p.joints[FOOT_L].sub(hold.ankle).length() < 2e-3
+        // The foot stays flat, the free one rides along, the knee bends forwards.
+        assert p.globals[FOOT_L].rotate(ig.math.Vec3.Z).sub(ig.math.Vec3.Z).length() < 1e-3
+        assert p.joints[FOOT_R].sub(standing.joints[FOOT_R]).sub(s.root).length() < 1e-4
+        assert p.joints[SHIN_L].z > 0.5 * (p.joints[THIGH_L].z + p.joints[FOOT_L].z)
+    }
+}
+
+/// `frames` balanced against `on_time`.
+priv fn balanced(body: Body, frames: [Sample], looping: bool, in_air: bool, strength: f32) -> Vec<Sample> {
+    let moved = frames.to_vec()
+    let track = Track { fps: 60.0, looping, frames: frames.to_vec(), events: Named { names: [], items: [] } }
+    let air: Vec<bool> = Vec.filled(frames.len(), in_air)
+    balance(mut moved, body, track, air, strength)
+    moved
+}
+
+/// How far out of its feet's support a held pose's weight is at its worst, cm.
+priv fn off_balance(body: Body, frames: [Sample]) -> f32 {
+    let most = -std.f32.MAX
+    for s in frames { most = most.max(body.support_gap(body.pose(s), [s.contact[0] >= 0.5, s.contact[1] >= 0.5]) ?? 0.0) }
+    most * body.leg * 100.0
+}
+
+test "a held pose leaning past its toes is brought back over its feet" {
+    let body = Body.standard()
+    // Held leaning far forward, swaying a touch.
+    let authored = filmed(40, { t => leaning(0.4 + 0.01 * ig.math.sin(t * 6.0)) })
+    let moved = balanced(body, authored, false, false, 1.0)
+    // As authored it would fall; brought back to within its slack, it stands.
+    assert off_balance(body, authored) > 8.0
+    assert off_balance(body, moved) < 6.0
+    for f in 0u64..40 {
+        let pa = body.pose(authored[f])
+        let pb = body.pose(moved[f])
+        for foot in FEET { assert pa.joints[foot].sub(pb.joints[foot]).length() < 2e-3 }
+        // The hips keep their height.
+        assert authored[f].root.y == moved[f].root.y
+        let back = moved[f].root.z - authored[f].root.z
+        assert back < -0.05 && back.abs() <= MOST_LEAN + 1e-4
+    }
+    // The same pose passed through at speed is a lunge: left alone.
+    let lunge = filmed(40, { t => Sample { root: v3(0.0, 0.0, 2.0 * t), ..leaning(0.4) } })
+    assert balanced(body, lunge, false, false, 1.0) == lunge
+    // A foot off the ground goes with the hips; the one that stands stays.
+    let one_foot = filmed(40, { t => Sample { contact: [1.0, 0.0], ..leaning(0.4 + 0.01 * ig.math.sin(t * 6.0)) } })
+    let hopped = balanced(body, one_foot, false, false, 1.0)
+    let pa = body.pose(one_foot[20])
+    let pb = body.pose(hopped[20])
+    assert pa.joints[FOOT_L].sub(pb.joints[FOOT_L]).length() < 2e-3
+    let rode = pb.joints[FOOT_R].sub(pa.joints[FOOT_R])
+    assert rode.sub(hopped[20].root.sub(one_foot[20].root)).length() < 1e-4 && rode.length() > 0.02
+    // So is a pose held in the air, a hold that is balanced already, and any with no strength.
+    assert balanced(body, authored, false, true, 1.0) == authored
+    let standing = filmed(40, { t => Sample { root: v3(0.0, 0.002 * ig.math.sin(t * 6.0), 0.0), ..Sample.humanoid() } })
+    assert balanced(body, standing, false, false, 1.0) == standing
+    assert balanced(body, authored, false, false, 0.0) == authored
+}
+
+/// How far the hips of `moved` were carried from `authored`'s in frame `f`.
+priv fn carried_by(moved: [Sample], authored: [Sample], f: u64) -> ig.math.Vec3 { moved[f].root.sub(authored[f].root) }
+
+/// Where the weight is from under the left foot.
+priv fn under_foot(body: Body, s: Sample) -> ig.math.Vec3 {
+    let p = body.pose(s)
+    p.joints[FOOT_L].sub(p.com)
+}
+
+test "balancing comes and goes smoothly and a loop stays a loop" {
+    let body = Body.standard()
+    // Standing, then slowly out into a lean past the toes and held there.
+    let authored = filmed(150, { t => leaning(0.4 * ig.math.smoothstep(0.0, 1.0, (t - 0.3) / 1.6)) })
+    let moved = balanced(body, authored, false, false, 1.0)
+    assert carried_by(moved, authored, 0).length() == 0.0
+    assert carried_by(moved, authored, 149).length() > 0.08
+    // The feet go out from under the weight at some pace; the hips follow at much the same.
+    let jump: f32 = 0.0
+    let pace: f32 = 0.0
+    for f in 1u64..150 {
+        jump = jump.max((carried_by(moved, authored, f).length() - carried_by(moved, authored, f - 1).length()).abs())
+        pace = pace.max(under_foot(body, authored[f]).sub(under_foot(body, authored[f - 1])).length())
+    }
+    assert jump < 1.5 * pace
+    // A slow sway round a loop, furthest out where the loop joins: the join is as smooth as the rest.
+    let sway = filmed(240, { t => leaning(0.2 + 0.2 * ig.math.cos(t * std.f32.TAU / 4.0)) })
+    let round = balanced(body, sway, true, false, 1.0)
+    assert carried_by(round, sway, 0).length() > 0.08
+    let within: f32 = 0.0
+    for f in 1u64..240 { within = within.max(carried_by(round, sway, f).sub(carried_by(round, sway, f - 1)).length()) }
+    assert carried_by(round, sway, 0).sub(carried_by(round, sway, 239)).length() <= within + 1e-6
+}
+
+/// How far the weight strays from the fall between where it leaves the ground (frame 5) and where it
+/// lands (frame 31), at most.
+priv fn off_path(body: Body, p: [Posed]) -> f32 {
+    let most: f32 = 0.0
+    for k in 6u64..31 {
+        let t = (k - 5).to_f32()
+        let path = p[5].com.lerp(p[31].com, t / 26.0).add(v3(0.0, 0.5 * body.gravity() / 3600.0 * t * (26.0 - t), 0.0))
+        most = most.max(p[k].com.sub(path).length())
+    }
+    most
+}
+
+/// How far the angular momentum in the air strays from its mean, at most.
+priv fn spin_drift(body: Body, p: [Posed]) -> f32 {
+    let spins: Vec<ig.math.Vec3> = Vec.from_fn(24, { i => body.angular_momentum(p[i + 6], p[i + 7], FRAME) })
+    let mean = ig.math.Vec3.ZERO
+    for s in spins { mean = mean.add(s.scale(1.0 / 24.0)) }
+    let most: f32 = 0.0
+    for s in spins { most = most.max(s.sub(mean).length()) }
+    most
+}
+
+priv fn hip_rate(p: [Posed], k: u64) -> f32 { p[k + 1].globals[HIPS].mul(p[k].globals[HIPS].conjugate()).to_scaled_axis().x }
+
+test "in the air the weight keeps its path and the spin its momentum" {
+    let body = Body.standard()
+    // Off the ground from frame 6 to frame 30: the legs tuck up hard and open again while
+    // the hips, authored naively, hold one height and turn forwards at a steady rate.
+    let authored = filmed(37, { t =>
+        let u = ((t - 0.1) / 0.4).clamp(0.0, 1.0)
+        let tuck = 0.8 * ig.math.sin(u * std.f32.PI)
+        let s = Sample { root: v3(0.0, 0.6, 0.0), ..Sample.humanoid() }
+        for thigh in [THIGH_L, THIGH_R] {
+            s.rotations[thigh] = turn_x(-tuck)
+            s.rotations[thigh + 1] = turn_x(1.5 * tuck)
+        }
+        s.rotations[HIPS] = turn_x(2.0 * u)
+        s
+    })
+    let air: Vec<bool> = Vec.from_fn(37, { f => f >= 6 && f <= 30 })
+    let flown = authored.clone()
+    fly(mut flown, body, air, 60.0, false, true, 1.0)
+    let before: Vec<Posed> = [body.pose(s) for s in authored]
+    let after: Vec<Posed> = [body.pose(s) for s in flown]
+    // Authored, it is far off the parabola between where it leaves and where it lands; flown, on it.
+    assert off_path(body, before) > 0.08
+    assert off_path(body, after) < 5e-3
+    // Its angular momentum hardly changes; authored, it swung with the tuck.
+    assert spin_drift(body, after) < 0.6 * spin_drift(body, before)
+    // The legs thrown forwards turn the trunk on faster; thrown back, they hold it up.
+    assert hip_rate(after, 9) > 2.0 / 24.0 && hip_rate(after, 27) < 2.0 / 24.0
+    // It leaves the ground and lands as authored.
+    for k in [0u64, 5u64, 31u64, 36u64] {
+        assert flown[k].root.sub(authored[k].root).length() < 1e-4 && flown[k].rotations == authored[k].rotations
+    }
+    // On the ground throughout, or with no strength: nothing changes.
+    let grounded = authored.clone()
+    let never: Vec<bool> = Vec.filled(37, false)
+    fly(mut grounded, body, never, 60.0, false, true, 1.0)
+    assert grounded == authored
+    fly(mut grounded, body, air, 60.0, false, true, 0.0)
+    assert grounded == authored
+}

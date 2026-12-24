@@ -1,21 +1,25 @@
 //! Compute skinning ([`Settings::compute_skinning`](crate::Settings::compute_skinning), `High`):
 //! every model instance a frame draws (seen by the camera or casting into a cascade) is skinned
-//! once, in a compute pass before the shadow maps, into a run of its own of one shared buffer:
+//! once, in a compute pass before the shadow maps, into a run of its own of a shared buffer:
 //! each vertex posed by its bones (optimised centres of rotation, skin.wgsl's `skin_centre`) and
 //! placed in the world by the instance's transform (`skinned_world`). Every pass that draws the
 //! model (up to four cascades, the prepass, the scene, the outline; its hair cards too) then reads
 //! the skinned vertex back by its index (skin_compute.wgsl) rather than skinning it again. The
 //! skinning is the vertex shader's own functions, so the picture is the vertex-shader path's.
 //!
+//! A crowd of more vertices than one binding may hold (128 MiB is all WebGPU promises: 2.8 million
+//! vertices) is spread over several buffers ([`ComputeSkin::place`]), and each draw binds the one
+//! its model is in.
+//!
 //! A draw's run starts at `DrawUniform::params[3]`, vertices (a float holds every count a
-//! buffer can); cloth drawn from the model's own vertices is drawn with their first vertex as
-//! its base vertex, so its indices land in the model's run. Cloth the simulation posed is placed
-//! in the vertex shader (there is no skinning to share). Strand hair keeps its own skinning (its
-//! points are not the model's vertices).
+//! buffer is given, [`MOST_VERTICES`]); cloth drawn from the model's own vertices is drawn with
+//! their first vertex as its base vertex, so its indices land in the model's run. Cloth the
+//! simulation posed is placed in the vertex shader (there is no skinning to share). Strand hair
+//! keeps its own skinning (its points are not the model's vertices).
 //!
 //! Under temporal anti-aliasing (`temporal.rs`) the skinned vertices are kept a frame longer: two
-//! buffers in turn, this frame's written while the frame before's is read by the pass that draws
-//! the models' motion.
+//! frames' buffers in turn, this frame's written while the frame before's are read by the pass that
+//! draws the models' motion.
 //!
 //! `Fallback` (no compute) and the setting off skin in every pass's vertex shader
 //! (skin_vertex.wgsl), with none of this held.
@@ -29,6 +33,8 @@ use crate::tier::{self, Tier, Variant};
 const WORKGROUP: u32 = 64;
 /// Bytes of one skinned vertex: position, normal, tangent and up, in three vec4s.
 pub(crate) const SKINNED_BYTES: u64 = 48;
+/// The most vertices a buffer is given, whatever a binding may hold: what a float counts exactly.
+const MOST_VERTICES: u64 = 1 << f32::MANTISSA_DIGITS;
 
 /// One instance to skin this frame.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +44,26 @@ pub(crate) struct Job {
     /// Its model's index.
     pub(crate) model: usize,
     pub(crate) vertices: u32,
+    pub(crate) place: Place,
+}
+
+/// Where an instance's skinned vertices are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// Which of its frame's buffers they are in.
+    pub(crate) buffer: usize,
+    /// The first of them there.
+    pub(crate) first: u32,
+}
+
+/// One of a frame's buffers of skinned vertices.
+struct Skinned {
+    buffer: wgpu::Buffer,
+    /// How many vertices it holds.
+    capacity: u64,
+    /// The compute pass's group 0 and the model pipelines' group 1 (`Layouts::draw_skinned`), and
+    /// the draw uniform buffer they were made for.
+    groups: Option<(wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup)>,
 }
 
 pub(crate) struct ComputeSkin {
@@ -47,18 +73,19 @@ pub(crate) struct ComputeSkin {
     /// Group 0: the draw uniform and the skinned vertices, written; group 1: a model's vertices.
     draws_layout: wgpu::BindGroupLayout,
     model_layout: wgpu::BindGroupLayout,
-    /// The skinned vertices and how many each holds: this frame's, and while they are kept the
-    /// frame before's in the other ([`ComputeSkin::prepare`]).
-    buffers: Vec<(wgpu::Buffer, u64)>,
-    /// The buffer this frame writes.
+    /// The skinned vertices: this frame's, and while they are kept the frame before's in the other
+    /// ([`ComputeSkin::prepare`]).
+    frames: Vec<Vec<Skinned>>,
+    /// The one this frame writes.
     current: usize,
-    /// Per buffer, the compute pass's group 0 and the model pipelines' group 1
-    /// (`Layouts::draw_skinned`), made for the draw uniform buffer they hold.
-    groups: Vec<Option<(wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup)>>,
+    /// The most vertices one buffer holds: what a binding may.
+    most: u64,
+    /// How many vertices this frame places in each buffer.
+    placed: Vec<u64>,
     /// Per model, its vertices as the compute pass reads them.
     models: HashMap<usize, wgpu::BindGroup>,
-    /// This frame's instances.
-    pub(crate) jobs: Vec<Job>,
+    /// This frame's instances, one per draw slot.
+    jobs: Vec<Job>,
 }
 
 impl ComputeSkin {
@@ -93,16 +120,18 @@ impl ComputeSkin {
             label: Some("skinned model"),
             entries: &[storage(0, true)],
         });
-        let capacity = 1024;
+        let limits = device.limits();
+        let bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         ComputeSkin {
             device: device.clone(),
             pipeline_cache,
             pipeline: std::cell::OnceCell::new(),
             draws_layout,
             model_layout,
-            buffers: vec![(skinned_buffer(device, capacity), capacity)],
+            frames: vec![Vec::new()],
             current: 0,
-            groups: vec![None],
+            most: (bytes / SKINNED_BYTES).min(MOST_VERTICES),
+            placed: Vec::new(),
             models: HashMap::new(),
             jobs: Vec::new(),
         }
@@ -127,41 +156,59 @@ impl ComputeSkin {
         })
     }
 
-    /// Room for `vertices` skinned vertices, and the groups made for `draws` (the draw uniform
-    /// buffer) and `layout` (`Layouts::draw_skinned`). `keep`: the frame before's skinned vertices
-    /// are kept, this frame's written into the other buffer.
+    /// A new frame: nothing to skin yet.
+    pub(crate) fn begin(&mut self) {
+        self.jobs.clear();
+        self.placed.clear();
+    }
+
+    /// The next draw slot's instance, of `model` (`vertices` of them), skinned this frame: where
+    /// its skinned vertices go. A buffer takes models until the next is more than a binding may
+    /// hold. (One model always fits: its own vertices are larger, and bound whole.)
+    pub(crate) fn place(&mut self, model: usize, vertices: u32) -> Place {
+        let count = vertices as u64;
+        if self.placed.last().is_none_or(|placed| placed + count > self.most) {
+            self.placed.push(0);
+        }
+        let buffer = self.placed.len() - 1;
+        let place = Place { buffer, first: self.placed[buffer] as u32 };
+        self.placed[buffer] += count;
+        self.jobs.push(Job { slot: self.jobs.len() as u32, model, vertices, place });
+        place
+    }
+
+    /// Room for the skinned vertices placed ([`ComputeSkin::place`]), and the groups made for
+    /// `draws` (the draw uniform buffer) and `layout` (`Layouts::draw_skinned`). `keep`: the frame
+    /// before's skinned vertices are kept, this frame's written into the other frame's buffers.
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
-        vertices: u64,
         draws: &wgpu::Buffer,
         layout: &wgpu::BindGroupLayout,
         draw_bytes: u64,
         keep: bool,
     ) {
         if keep {
-            if self.buffers.len() < 2 {
-                let capacity = vertices.next_power_of_two().max(1024);
-                self.buffers.push((skinned_buffer(device, capacity), capacity));
-                self.groups.push(None);
-            }
+            self.frames.resize_with(2, Vec::new);
             self.current = 1 - self.current;
         } else {
-            self.buffers.truncate(1);
-            self.groups.truncate(1);
+            self.frames.truncate(1);
             self.current = 0;
         }
-        let i = self.current;
-        if vertices > self.buffers[i].1 {
-            let capacity = vertices.next_power_of_two();
-            self.buffers[i] = (skinned_buffer(device, capacity), capacity);
-            self.groups[i] = None;
-        }
-        if self.groups[i].as_ref().is_some_and(|(held, _, _)| held != draws) {
-            self.groups[i] = None;
-        }
-        if self.groups[i].is_none() {
-            let buffer = &self.buffers[i].0;
+        for (i, &vertices) in self.placed.iter().enumerate() {
+            let buffers = &mut self.frames[self.current];
+            if buffers.get(i).is_none_or(|held| held.capacity < vertices) {
+                let capacity = vertices.next_power_of_two().max(1024).min(self.most);
+                let made = Skinned { buffer: skinned_buffer(device, capacity), capacity, groups: None };
+                match buffers.get_mut(i) {
+                    Some(held) => *held = made,
+                    None => buffers.push(made),
+                }
+            }
+            let Skinned { buffer, groups, .. } = &mut buffers[i];
+            if groups.as_ref().is_some_and(|(held, _, _)| held == draws) {
+                continue;
+            }
             let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: draws,
                 offset: 0,
@@ -183,20 +230,34 @@ impl ComputeSkin {
                     wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
                 ],
             });
-            self.groups[i] = Some((draws.clone(), compute, render));
+            *groups = Some((draws.clone(), compute, render));
         }
     }
 
-    /// The model pipelines' group 1 (after [`ComputeSkin::prepare`]).
-    pub(crate) fn render_group(&self) -> &wgpu::BindGroup {
-        &self.groups[self.current].as_ref().expect("skinning prepared").2
+    /// The model pipelines' group 1 for the model in draw slot `slot` (after
+    /// [`ComputeSkin::prepare`]).
+    pub(crate) fn render_group(&self, slot: u32) -> &wgpu::BindGroup {
+        self.groups(self.jobs[slot as usize].place).1
     }
 
-    /// The skinned vertices this frame writes, and the frame before's (while they are kept: else
-    /// this frame's again).
-    pub(crate) fn vertices(&self) -> [&wgpu::Buffer; 2] {
-        let before = self.buffers.get(1 - self.current).unwrap_or(&self.buffers[self.current]);
-        [&self.buffers[self.current].0, &before.0]
+    /// The compute pass's group 0 and the model pipelines' group 1 for what is skinned at `place`.
+    fn groups(&self, place: Place) -> (&wgpu::BindGroup, &wgpu::BindGroup) {
+        let (_, compute, render) = self.frames[self.current][place.buffer].groups.as_ref().expect("skinning prepared");
+        (compute, render)
+    }
+
+    /// The buffer with what was skinned at `now` this frame, and the one with what was at `before`
+    /// a frame before (while those are kept).
+    pub(crate) fn vertices(&self, now: Place, before: Place) -> [&wgpu::Buffer; 2] {
+        let [now, before] = [(self.current, now), (1 - self.current, before)];
+        [now, before].map(|(frame, place)| &self.frames[frame][place.buffer].buffer)
+    }
+
+    /// How many buffers hold skinned vertices, and the most vertices one has room for.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, u64) {
+        let held = self.frames.iter().flatten().map(|skinned| skinned.capacity);
+        (held.clone().count(), held.max().unwrap_or(0))
     }
 
     /// The group the compute pass reads `model`'s `vertices` through, made when first asked for.
@@ -217,7 +278,6 @@ impl ComputeSkin {
 
     /// The frame's skinning, before anything draws a model.
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, profiler: &crate::timing::Profiler) {
-        let Some((_, compute, _)) = &self.groups[self.current] else { return };
         if self.jobs.is_empty() {
             return;
         }
@@ -228,7 +288,7 @@ impl ComputeSkin {
         });
         pass.set_pipeline(self.pipeline());
         for job in &self.jobs {
-            pass.set_bind_group(0, compute, &[(job.slot as u64 * crate::DRAW_STRIDE) as u32]);
+            pass.set_bind_group(0, self.groups(job.place).0, &[(job.slot as u64 * crate::DRAW_STRIDE) as u32]);
             pass.set_bind_group(1, &self.models[&job.model], &[]);
             pass.dispatch_workgroups(job.vertices.div_ceil(WORKGROUP), 1, 1);
         }

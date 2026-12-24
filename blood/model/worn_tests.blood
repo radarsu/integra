@@ -1,0 +1,711 @@
+/// Hair, cloth and slings against the Rust engine: `oracle/model/worn` makes the same
+/// inputs and prints the hashes.
+namespace ig.model
+
+test "the C library's functions" {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(31)
+    for i in 0u64..400_000 {
+        let small: f32 = [1.0f32, 1e-2, 1e-4, 1e-7][i % 4]
+        let x = r.range(-9.0, 9.0) * [1.0f32, 0.1, 1e-3, 12.0][i / 4 % 4]
+        h.f(libm_sin(x))
+        h.f(libm_cos(x))
+        let wide = std.f32.from_bits((x.to_bits() & 0xc7ff_ffff) + 0x2000_0000)
+        h.f(libm_sin(wide))
+        h.f(libm_cos(wide))
+        h.f(libm_sin(x * 1000.0))
+        h.f(libm_asin(r.range(-1.0, 1.0) * small))
+        let u = r.unit() * small
+        for y in [1.3f32, 1.4, 1.5, 1.6, 0.6] { h.f(libm_powf(u, y)) }
+        h.f(libm_atan2(x, r.range(-9.0, 9.0) * small))
+        h.f(libm_exp(-x.abs()))
+    }
+    assert h.hash == 0xf624443b7f8b2be7
+}
+
+priv fn hash_vertices(mut h: ig.math.Fnv64, list: [Vertex]) {
+    h.write_u64(list.len())
+    for x in list {
+        for a in [x.position, x.normal, x.centre] { h.v(a) }
+        for a in [x.tangent.x, x.tangent.y, x.tangent.z, x.tangent.w, x.uv.x, x.uv.y, x.decal_uv.x, x.decal_uv.y] { h.f(a) }
+        h.f(x.decal_fade)
+        h.write(x.joints)
+        h.write(x.weights)
+        h.write_u64(x.material.to_u64())
+    }
+}
+
+priv fn hash_numbers(mut h: ig.math.Fnv64, list: [u32]) {
+    h.write_u64(list.len())
+    for i in list { h.write_u64(i.to_u64()) }
+}
+
+priv fn hash_warnings(mut h: ig.math.Fnv64, list: [str]) {
+    h.write_u64(list.len())
+    for w in list { h.write(std.bytes.of_str(w)) }
+}
+
+/// The made-up body with a head on it.
+priv struct Figure { vertices: Vec<Vertex>, indices: Vec<u32> }
+
+priv fn made_figure(mut r: ig.math.Rng) -> Figure {
+    let b = made_model(mut r)
+    let figure = Figure { vertices: b.vertices, indices: b.indices }
+    let head = made_ball(mut r)
+    let start = figure.vertices.len().to_u32()
+    for i in 0..head.positions.len() {
+        let p = head.positions[i].scale(0.26).add(at(0.0, 1.715, 0.0))
+        let own: u8 = if p.y > 1.66 { 230 } else { 100 }
+        figure.vertices.push(Vertex {
+            position: p, normal: head.normals[i], joints: [4, 3, 0, 0], weights: [own, 255 - own, 0, 0],
+            material: 255 << 8, centre: p.scale(0.99),
+        })
+    }
+    for t in head.triangles { for i in [t.a, t.b, t.c] { figure.indices.push(i + start) } }
+    figure
+}
+
+priv fn worn_materials() -> Vec<Material> {
+    let out: Vec<Material> = []
+    for name in ["skin", "hair", "robe", "leather", "band"] {
+        let i = out.len().to_f32()
+        out.push(Material {
+            name: name.clone(), color: at(0.5 - i * 0.1, 0.3, 0.05 + i * 0.2), subsurface: i * 0.4 % 0.8, roughness: 0.6,
+        })
+    }
+    out
+}
+
+/// What is worn on the figure, every other of it thin.
+priv fn made_gear(mut r: ig.math.Rng, count: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for i in 0..count {
+        let from = at(0.0, 1.05, 0.0).add(vector(mut r).mul(at(0.3, 0.6, 0.3)))
+        let to = from.add(vector(mut r).scale(0.2))
+        let a = r.range(0.02, 0.09)
+        let b = r.range(0.02, 0.09)
+        let shape: Shape = match i % 8 {
+            0 => .Sphere { c: from, r: a }
+            1 => .Ellipsoid { c: from, r: at(a, b, 0.05) }
+            2 => .RoundCone { a: from, b: to, ra: a, rb: b }
+            3 => .Box { c: from, half: at(a, b, 0.05), round: a * 0.3 }
+            4 => .Cylinder { a: from, b: to, r: a, round: a * 0.2 }
+            5 => .Box { c: from, half: at(0.004, b + 0.1, a + 0.1), round: 0.002 }
+            6 => .Torus { c: from, major: a + 0.05, minor: b * 0.3 }
+            _ => .Box { c: from, half: at(a + 0.1, 0.006, b + 0.1), round: 0.01 }
+        }
+        let part = Part { name: "gear $i", bone: i % 21, shape, collider: i % 9 != 4 }
+        if i % 3 != 0 { part.rotation = quat(mut r).normalize() }
+        out.push(part)
+    }
+    out
+}
+
+/// The fixture's pieces on the skeleton.
+priv fn made_pieces(skeleton: Skeleton) -> Vec<Piece> fails { std.json.Bad, Unreadable } {
+    let materials = worn_materials()
+    let specs: Vec<PieceSpec> = std.json.decode(WORN_CLOTH)?
+    let out: Vec<Piece> = []
+    for spec in specs {
+        for mirror in [false, true] {
+            if mirror && !spec.mirror { continue }
+            let found = if mirror { skeleton.find(mirror_name(spec.bone)) } else { skeleton.find(spec.bone) }
+            let hang = Hang { skeleton: skeleton.clone(), bone: found ?? 999, mirror }
+            let panel: Panel = match spec.shape {
+                .Tube { a, b, r, rb, arc, facing } => .Tube {
+                    a: hang.place(a), b: hang.place(b), r: r.pair(), rb: (rb ?? r).pair(),
+                    arc: arc.map({ move a => a.scale(std.f32.PI / 180.0) }), facing: hang.faces(facing),
+                }
+                .Strip { along, width, width_end, facing } => .Strip {
+                    along: [hang.place(p) for p in along], width, width_end: width_end ?? width, facing: hang.faces(facing),
+                }
+            }
+            let material = (materials.find_index({ m => m.name == spec.material }) ?? 999).to_u8()
+            out.push(Piece {
+                name: spec.name.clone(), bone: hang.bone, material, panel, spacing: spec.spacing ?? 0.04,
+                pin: spec.pin ?? 0.0, params: spec.params()?, file: "",
+            })
+        }
+    }
+    out
+}
+
+priv struct Hang { skeleton: Skeleton, bone: u64, mirror: bool }
+
+priv fn Hang.turned(h: Hang, p: ig.math.Vec3) -> ig.math.Vec3 { if h.mirror { p.mirror_x() } else { p } }
+priv fn Hang.faces(h: Hang, p: Option<ig.math.Vec3>) -> ig.math.Vec3 { h.turned(p ?? ig.math.Vec3.Z).normalize_or_zero() }
+
+priv fn Hang.place(h: Hang, p: Point) -> ig.math.Vec3 {
+    match p {
+        .Offset(offset) => h.skeleton.bones[h.bone].at.add(h.turned(offset))
+        .Joint(joint) => h.joint(joint)
+        .JointOffset { joint, offset } => h.joint(joint).add(h.turned(offset))
+    }
+}
+
+priv fn Hang.joint(h: Hang, name: str) -> ig.math.Vec3 {
+    let found = h.skeleton.find(if h.mirror { mirror_name(name) } else { name.clone() })
+    h.skeleton.bones[found ?? 999].at
+}
+
+priv fn hash_shape(mut h: ig.math.Fnv64, s: ColliderShape) {
+    match s {
+        .Capsule { a, b, ra, rb } => {
+            h.v(a)
+            h.v(b)
+            h.f(ra)
+            h.f(rb)
+        }
+        .Box { c, rotation, core, round } => {
+            h.v(c)
+            h.q(rotation)
+            h.v(core)
+            h.f(round)
+        }
+        .Ellipsoid { c, rotation, r } => {
+            h.v(c)
+            h.q(rotation)
+            h.v(r)
+        }
+    }
+}
+
+priv fn hash_cloth(mut h: ig.math.Fnv64, c: Cloth) {
+    h.write_u64(c.first_vertex.to_u64())
+    h.write_u64(c.first_index.to_u64())
+    h.write_u64(c.pins())
+    h.write_u64(c.particles.len())
+    for p in c.particles {
+        h.v(p.rest)
+        h.v(p.centre)
+        h.write(p.joints)
+        h.write(p.weights)
+        for x in [p.inv_mass, p.reach, p.anchor_length, p.frame_sign] { h.f(x) }
+        for x in [p.anchor, p.frame, p.piece.to_u32(), p.sides.to_u32()] { h.write_u64(x.to_u64()) }
+        h.write(p.colliders)
+    }
+    h.write_u64(c.constraints.len())
+    for t in c.constraints {
+        h.write_u64(t.a.to_u64())
+        h.write_u64(t.b.to_u64())
+        h.f(t.rest)
+        h.f(t.stiffness)
+    }
+    h.write_u64(c.triangles.len())
+    for t in c.triangles { for i in [t.a, t.b, t.c] { h.write_u64(i.to_u64()) } }
+    for p in c.pieces {
+        h.write(std.bytes.of_str(p.name))
+        h.write_u64(p.start.to_u64())
+        h.write_u64(p.end.to_u64())
+    }
+    h.write_u64(c.colliders.len())
+    for k in c.colliders {
+        h.write_u64(k.bone.to_u64())
+        h.write_u64(if k.gear { 1 } else { 0 })
+        hash_shape(mut h, k.shape)
+    }
+    for r in c.render {
+        h.write_u64(r.particle.to_u64())
+        h.write_u64(if r.inner { 1 } else { 0 })
+        h.v(r.tangent)
+    }
+}
+
+priv fn made_decals() -> Vec<Decal> {
+    let front = Decal {
+        name: "", svg: "", source: "", bone: 0, origin: at(0.0, 0.75, 0.19), facing: ig.math.Vec3.Z, up: ig.math.Vec3.UP,
+        right: ig.math.Vec3.UP.cross(ig.math.Vec3.Z), size: ig.math.vec2(0.12, 0.2), depth: 0.08, materials: 8, pixels: 64,
+        flip: false,
+    }
+    let back = front.clone()
+    back.origin = at(0.05, 0.8, -0.2)
+    back.facing = ig.math.Vec3.Z.scale(-1.0)
+    back.right = ig.math.Vec3.UP.cross(back.facing)
+    back.materials = 12
+    back.flip = true
+    [front, back]
+}
+
+/// Cloth built on the figure and joined to its mesh.
+priv struct Dressed { cloth: Cloth, vertices: Vec<Vertex> }
+
+priv fn made_dress(mut h: ig.math.Fnv64, mut r: ig.math.Rng, count: u64) -> Dressed fails { std.json.Bad, Unreadable } {
+    let figure = made_figure(mut r)
+    let skeleton = made_skeleton()
+    let pieces = made_pieces(skeleton)?
+    let gear = made_gear(mut r, count)
+    let built = build_cloth(pieces, gear, made_decals(), skeleton, figure.vertices)
+    hash_vertices(mut h, built.vertices)
+    hash_numbers(mut h, built.indices)
+    hash_warnings(mut h, built.warnings)
+    // The cloth before the body, its tangents made up: what texturing leaves behind.
+    let cloth = built.cloth
+    let all = built.vertices
+    for i in 0..all.len() {
+        if i % 7 == 0 { continue }
+        let t = vector(mut r).normalize_or(ig.math.Vec3.X)
+        all[i].tangent = ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: if i % 2 == 0 { 1.0 } else { -1.0 } }
+    }
+    let start = all.len().to_u32()
+    let indices = built.indices
+    all.append_copy(figure.vertices)
+    for i in figure.indices { indices.push(i + start) }
+    finish_cloth(mut cloth, mut all, mut indices)
+    hash_cloth(mut h, cloth)
+    hash_vertices(mut h, all)
+    hash_numbers(mut h, indices)
+    Dressed { cloth, vertices: all }
+}
+
+test "cloth built and joined to a model's mesh" {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(32)
+    for count in [0u64, 12, 90] { let _d = made_dress(mut h, mut r, count)? }
+
+    assert h.hash == 0xc57a7e803cdd98f0
+}
+
+/// A gait between two made-up poses.
+priv struct Dance { a: Pose, b: Pose }
+
+priv fn made_pose(mut r: ig.math.Rng, skeleton: Skeleton) -> Pose {
+    let p = Pose.rest(skeleton)
+    for x in mut p.rotations { x = Quat.IDENTITY.nlerp(quat(mut r).normalize(), 0.2) }
+    p
+}
+
+priv fn made_dance(mut r: ig.math.Rng, skeleton: Skeleton) -> Dance {
+    let a = made_pose(mut r, skeleton)
+    Dance { a, b: made_pose(mut r, skeleton) }
+}
+
+priv fn Dance.at(d: Dance, frame: u64, skeleton: Skeleton, mut joints: Vec<Rigid>, mut skinning: Vec<Rigid>) {
+    let k = frame % 40
+    let t = (if k < 20 { k } else { 40 - k }).to_f32() / 20.0
+    d.a.blend(d.b, t).skinning_into(skeleton, mut joints, mut skinning)
+}
+
+test "cloth simulated and drawn on a dancing figure" {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(33)
+    let skeleton = made_skeleton()
+    for count in [0u64, 12, 40] {
+        let dress = made_dress(mut h, mut r, count)?
+        let cloth = dress.cloth
+        let dance = made_dance(mut r, skeleton)
+        let state = ClothState.new(cloth)
+        let joints: Vec<Rigid> = []
+        let bones: Vec<Rigid> = []
+        let out: Vec<Vertex> = []
+        state.write(cloth, dress.vertices, mut out)
+        hash_vertices(mut h, out)
+        let placed = Rigid { rotation: quat(mut r).normalize(), translation: ig.math.Vec3.ZERO }
+        placed.translation = vector(mut r)
+        let wind = ig.math.Vec3.ZERO
+        for frame in 0u64..200 {
+            dance.at(frame, skeleton, mut joints, mut bones)
+            placed.translation = placed.translation.add(vector(mut r).scale(0.04))
+            placed.rotation = placed.rotation.nlerp(quat(mut r).normalize(), 0.03).normalize()
+            if frame == 90 { placed.translation = placed.translation.add(at(3.0, 0.0, 1.0)) }
+            if frame == 130 { state.reset() }
+            if frame % 30 == 10 { wind = vector(mut r).scale(6.0) }
+            let dt = [1.0f32 / 60.0, 1.0 / 60.0, 1.0 / 30.0, 1.0 / 144.0, 0.0, 0.2][frame % 6]
+            state.step(cloth, bones, placed, dt, wind)
+            for p in state.positions() { h.v(p) }
+            if frame % 10 == 3 {
+                state.write(cloth, dress.vertices, mut out)
+                hash_vertices(mut h, out)
+            }
+        }
+        for x in [state.stats.steps, state.stats.substeps, state.stats.resets] { h.write_u64(x) }
+    }
+    assert h.hash == 0xbc7f910810092d0c
+}
+
+/// A figure with gear slung on bones of its own.
+priv struct Slung { skeleton: Skeleton, parts: Vec<Part>, body: Vec<Vertex> }
+
+priv fn made_slung(mut r: ig.math.Rng) -> Slung {
+    let skeleton = made_skeleton()
+    skeleton.bones.push(Bone { name: "back", parent: .Some(2), at: at(0.05, 1.38, -0.15) })
+    skeleton.bones.push(Bone { name: "hip gear", parent: .Some(0), at: at(0.12, 1.0, 0.1) })
+    skeleton.bones.push(Bone { name: "far off", parent: .Some(0), at: at(2.0, 1.0, 0.0) })
+    let tilt = Quat.IDENTITY.nlerp(quat(mut r).normalize(), 0.15).normalize()
+    let parts: Vec<Part> = [
+        Part {
+            name: "blade", bone: 21, shape: .Box { c: at(0.0, 1.1, -0.15), half: at(0.05, 0.5, 0.006), round: 0.004 },
+            rotation: tilt, collider: true,
+        },
+        Part {
+            name: "hilt", bone: 21,
+            shape: .RoundCone { a: at(0.0, 1.6, -0.15), b: at(0.02, 1.8, -0.16), ra: 0.02, rb: 0.015 }, collider: true,
+        },
+        Part { name: "strap", bone: 21, shape: .Sphere { c: at(0.0, 1.2, 0.0), r: 0.3 } },
+        Part {
+            name: "gourd", bone: 22, shape: .Ellipsoid { c: at(0.14, 0.93, 0.12), r: at(0.05, 0.08, 0.05) }, rotation: tilt,
+            collider: true,
+        },
+        Part {
+            name: "cork", bone: 22, shape: .Box { c: at(0.14, 1.02, 0.12), half: at(0.02, 0.02, 0.03), round: 0.005 },
+            rotation: tilt, collider: true,
+        },
+        Part { name: "lantern", bone: 23, shape: .Sphere { c: at(2.1, 1.0, 0.0), r: 0.1 }, collider: true },
+    ]
+    let body = made_figure(mut r).vertices
+    for i in 0..body.len() {
+        if i % 97 == 0 {
+            body[i].joints[3] = 21
+            body[i].weights[3] = 20
+        }
+        if i % 89 == 0 { body[i].material |= CLOTH }
+    }
+    Slung { skeleton, parts, body }
+}
+
+test "slung gear: its sentinels, its vertices, and its way out of a dancing body" {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(34)
+    let m = made_slung(mut r)
+    let slung = [21u64, 22, 23]
+    let built = build_slings(m.skeleton, slung, m.parts, m.body)?
+    for s in built.slings {
+        h.write_u64(s.bone.to_u64())
+        h.f(s.turn)
+        for g in s.gear {
+            hash_shape(mut h, g.shape)
+            h.f(g.side)
+        }
+        h.write_u64(s.sentinels.len())
+        for x in s.sentinels {
+            h.v(x.rest)
+            h.v(x.centre)
+            h.write(x.joints)
+            h.write(x.weights)
+            h.f(x.clearance)
+        }
+    }
+    hash_warnings(mut h, built.warnings)
+    let body = m.body.clone()
+    for i in 0..body.len() {
+        if i % 5 == 0 {
+            body[i].joints = [21, 2, 22, 1]
+            body[i].weights = if i % 2 == 0 { [100, 80, 40, 35] } else { [200, 0, 55, 0] }
+        }
+        let owner: Option<u64> = if i % 3 == 0 { .Some(21) } else if i % 3 == 1 { .Some(2) } else { .None }
+        separate(mut body[i], owner, slung)
+    }
+    hash_vertices(mut h, body)
+    let dance = made_dance(mut r, m.skeleton)
+    let state = SlingState.new(built.slings)
+    let joints: Vec<Rigid> = []
+    let bones: Vec<Rigid> = []
+    for frame in 0u64..240 {
+        dance.at(frame * 3, m.skeleton, mut joints, mut bones)
+        let dt = if frame % 50 == 49 { std.f32.INFINITY } else { [1.0f32 / 60.0, 1.0 / 30.0, 1.0 / 144.0][frame % 3] }
+        if frame % 60 == 59 {
+            settle_slings(built.slings, m.skeleton, mut joints, mut bones)
+        } else {
+            state.step(built.slings, m.skeleton, mut joints, mut bones, dt)
+        }
+        for b in joints.view_of()[21..24] {
+            h.q(b.rotation)
+            h.v(b.translation)
+        }
+        for b in bones.view_of()[21..24] {
+            h.q(b.rotation)
+            h.v(b.translation)
+        }
+    }
+    for p in mut m.parts { p.collider = false }
+    let refused = try {
+        let _b = build_slings(m.skeleton, slung, m.parts, body)?
+        "allowed"
+    } catch { e => e.why }
+    h.write(std.bytes.of_str(refused))
+    assert h.hash == 0xeccfef23c4376c83
+}
+
+priv fn hash_groom(mut h: ig.math.Fnv64, g: Groom) {
+    h.write_u64(g.material.to_u64())
+    if g.scalp is .Some(s) {
+        h.v(s.c)
+        h.v(s.r)
+        for x in s.hairline { h.f(x) }
+    }
+    for x in [g.width, g.detail, g.segment] { h.f(x) }
+    h.write_u64(g.locks.len())
+    for l in g.locks {
+        h.write_u64(l.points.len())
+        for list in [l.points.view_of(), l.across.view_of(), l.out.view_of()] { for p in list { h.v(p) } }
+        for x in [l.width, l.taper, l.clump, l.round, l.wave, l.stagger, l.depth, l.random, l.blend.0, l.blend.1] { h.f(x) }
+        h.v(l.root)
+        h.v(l.tip)
+        let pass: u8 = match l.pass {
+            .Under => 0
+            .Over => 1
+            .Free => 2
+        }
+        h.write([l.root_bone, l.tip_bone, pass])
+        h.write_u64(l.count.to_u64())
+        for x in l.outer { h.f(x) }
+    }
+    if g.cover is .Some(c) {
+        h.write(c.heights)
+        h.write(c.skull)
+    }
+    let s = g.strands()
+    h.write_u64(s.count.to_u64())
+    h.write_u64(g.strand_count())
+    hash_numbers(mut h, s.lod)
+    h.f(s.detail)
+    h.write_u64(s.points.len())
+    for p in s.points {
+        h.v(p.position)
+        h.write(p.color)
+        h.write(p.frame)
+        h.write(p.info)
+    }
+    for share in [0.0f32, 0.013, 0.4, 1.0] { h.write_u64(s.points_for(share).to_u64()) }
+}
+
+priv fn hash_image(mut h: ig.math.Fnv64, i: Image) {
+    h.write_u64(i.width.to_u64() * 65536 + i.height.to_u64())
+    h.write(i.rgba)
+}
+
+priv fn hash_hair(mut h: ig.math.Fnv64, hair: Hair, head: [Vertex], band: bool, collar: bool, hooded: bool) {
+    let c = at(0.0, 1.735, 0.0)
+    let rotation = Quat.IDENTITY
+    let ring = ColliderShape.Ellipsoid { c, rotation, r: at(0.118, 0.018, 0.12) }
+    let plate = ColliderShape.Box { c: at(0.0, 1.735, 0.115), rotation, core: at(0.03, 0.02, 0.002), round: 0.004 }
+    let hood = ColliderShape.Ellipsoid { c, rotation, r: at(0.13, 0.14, 0.13) }
+    let scarf = ColliderShape.Ellipsoid { c: at(0.0, 1.58, -0.04), rotation, r: at(0.14, 0.05, 0.15) }
+    let b = bake_hair(
+        hair,
+        head,
+        { p =>
+            if hooded {
+                hood.distance(p).abs() - 0.004
+            } else if band {
+                ring.distance(p).min(plate.distance(p))
+            } else {
+                std.f32.INFINITY
+            }
+        },
+        { p => if collar { scarf.distance(p) } else { std.f32.INFINITY } },
+        hooded,
+    )
+    hash_vertices(mut h, b.vertices)
+    hash_numbers(mut h, b.indices)
+    hash_numbers(mut h, b.vertex_regions)
+    for maps in b.regions {
+        hash_image(mut h, maps.base_color)
+        hash_image(mut h, maps.normal)
+        hash_image(mut h, maps.orm)
+    }
+    for x in [b.stats.cards, b.stats.triangles, b.stats.strands] { h.write_u64(x) }
+    hash_warnings(mut h, b.stats.warnings)
+    if b.groom is .Some(g) { hash_groom(mut h, g) }
+}
+
+/// The fixture's hair, resolved.
+priv fn made_hairs() -> Vec<Hair> fails { std.json.Bad, Unreadable } {
+    let skeleton = made_skeleton()
+    let materials = worn_materials()
+    let specs: Vec<HairSpec> = std.json.decode(WORN_HAIR)?
+    let out: Vec<Hair> = []
+    for s in specs { out.push(s.resolve(skeleton, materials)?) }
+    out
+}
+
+/// Each of `hairs` bare, over a collar, under a band and in a hood.
+priv fn hashed_hairs(hairs: [Hair]) -> u64 {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(35)
+    let head = made_figure(mut r).vertices
+    for hair in hairs {
+        hash_hair(mut h, hair, [], false, false, false)
+        hash_hair(mut h, hair, head, false, true, false)
+        hash_hair(mut h, hair, head, true, true, false)
+        hash_hair(mut h, hair, head, true, false, true)
+    }
+    h.hash
+}
+
+test "hair as strands: every kind of group, bare, under a band, over a collar, in a hood" {
+    let hairs = made_hairs()?
+    assert hashed_hairs(hairs.view_of()[0..1]) == 0x61484c6c21026cba
+}
+
+test "hair as cards, and the least a recipe can say" { let hairs = made_hairs()?
+    assert hashed_hairs(hairs.view_of()[1..3]) == 0x90f2c58a4a0ca682 }
+
+priv fn made_coat(mut r: ig.math.Rng, locks: u64) -> MeshGroom {
+    let width = r.range(0.0, 0.002)
+    let detail = r.range(0.5, 2.0)
+    let coat = MeshGroom { material: 1, width, detail, segment: r.range(0.01, 0.03), locks: [] }
+    for i in 0..locks {
+        let from = vector(mut r).scale(0.3)
+        let along = vector(mut r).scale(0.03)
+        let points: Vec<ig.math.Vec3> = []
+        for _k in 0..2 + i % 6 {
+            from = from.add(along).add(vector(mut r).scale(0.01))
+            points.push(from)
+        }
+        let normal = if i % 17 == 0 { ig.math.Vec3.ZERO } else { vector(mut r).normalize_or(ig.math.Vec3.UP) }
+        let width = r.range(0.005, 0.04)
+        let taper = r.unit()
+        let clump = r.unit()
+        let wave = r.range(0.0, 0.004)
+        let round = r.unit()
+        let stagger = r.unit()
+        let root = vector(mut r).abs()
+        let tip = vector(mut r).abs()
+        let first = r.unit()
+        coat.locks.push(MeshLock {
+            points, normal, width, taper, clump, wave, round, stagger, strands: (i % 23).to_u16(), root, tip,
+            joints: (i % 5, i % 3), blend: (first, r.unit()),
+        })
+    }
+    coat
+}
+
+test "coats carried by meshes" {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(36)
+    for locks in [1u64, 40, 700, 12_000] { hash_groom(mut h, made_coat(mut r, locks).resolve([4, 9, 2, 11, 0], [3, 2])?) }
+    let refused = try { "${made_coat(mut r, 4).resolve([4, 9, 2], [3, 2])?.width}" } catch { e => e.why }
+    h.write(std.bytes.of_str(refused))
+    assert h.hash == 0x4b521be9dcfb3086
+}
+
+/// A dressed figure, its gear and its dance, ready to be drawn frame after frame.
+priv struct Stage {
+    dress: Dressed
+    cloth: ClothState
+    out: Vec<Vertex> = []
+    skeleton: Skeleton
+    slings: Vec<Sling>
+    held: SlingState
+    /// The dance, a frame each: every bone's transform and its skinning, on the figure and on the one with
+    /// slung gear.
+    bones: Vec<Vec<Rigid>> = []
+    slung_joints: Vec<Vec<Rigid>> = []
+    slung_bones: Vec<Vec<Rigid>> = []
+    /// The slung gear's figure posed.
+    joints: Vec<Rigid> = []
+    skinning: Vec<Rigid> = []
+}
+
+priv fn made_stage() -> Stage fails { std.json.Bad, Unreadable } {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(33)
+    let dress = made_dress(mut h, mut r, 12)?
+    let skeleton = made_skeleton()
+    let dance = made_dance(mut r, skeleton)
+    let r = ig.math.Rng.seeded(34)
+    let m = made_slung(mut r)
+    let slings = build_slings(m.skeleton, [21, 22, 23], m.parts, m.body)?.slings
+    let stage = Stage {
+        cloth: ClothState.new(dress.cloth), dress, held: SlingState.new(slings), slings, skeleton: m.skeleton.clone(),
+    }
+    for frame in 0u64..40 {
+        let joints: Vec<Rigid> = []
+        let bones: Vec<Rigid> = []
+        dance.at(frame, skeleton, mut joints, mut bones)
+        stage.bones.push(bones.clone())
+        dance.at(frame, m.skeleton, mut joints, mut bones)
+        stage.slung_joints.push(joints)
+        stage.slung_bones.push(bones)
+    }
+    stage.joints = stage.slung_joints[0].clone()
+    stage.skinning = stage.slung_bones[0].clone()
+    stage
+}
+
+priv fn Stage.wear(mut s: Stage, drawn: bool) {
+    for bones in s.bones {
+        s.cloth.step(s.dress.cloth, bones, Rigid.IDENTITY, 1.0 / 59.0, ig.math.Vec3.X)
+        if drawn { s.cloth.write(s.dress.cloth, s.dress.vertices, mut s.out) }
+    }
+}
+
+priv fn Stage.sling(mut s: Stage) {
+    for i in 0..s.slung_joints.len() {
+        let _n = std.slice.copy_from(mut s.joints, s.slung_joints[i])
+        let _n = std.slice.copy_from(mut s.skinning, s.slung_bones[i])
+        s.held.step(s.slings, s.skeleton, mut s.joints, mut s.skinning, 1.0 / 60.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Stage.warm(mut s: Stage) {
+    s.wear(true)
+    s.sling()
+}
+
+test "cloth and slung gear, once warm, allocate nothing" {
+    let stage = made_stage()?
+    stage.wear(true)
+    stage.sling()
+    stage.warm()
+}
+
+/// The stage for a bench, which may not fail.
+priv fn ready_stage() -> Option<Stage> {
+    try { .Some(made_stage()?) } catch {
+        std.json.Bad { .. } => .None
+        Unreadable { .. } => .None
+    }
+}
+
+/// Forty frames of cloth a step (`cargo run --release -- bench` in `oracle/model/worn` takes the same).
+pub fn bench_cloth(mut b: std.perf.Bencher) -> u64 {
+    let .Some(stage) = ready_stage() else { return 0 }
+    while b.step() { stage.wear(false) }
+    stage.cloth.stats.substeps
+}
+
+/// The same, drawn.
+pub fn bench_cloth_drawn(mut b: std.perf.Bencher) -> u64 {
+    let .Some(stage) = ready_stage() else { return 0 }
+    while b.step() { stage.wear(true) }
+    stage.out.len()
+}
+
+/// Forty frames of slung gear a step.
+pub fn bench_slings(mut b: std.perf.Bencher) -> u64 {
+    let .Some(stage) = ready_stage() else { return 0 }
+    while b.step() { stage.sling() }
+    stage.skinning.len()
+}
+
+/// The fixture's hair for a bench, and its first baked onto the head.
+priv fn ready_hairs() -> Vec<Hair> {
+    try { made_hairs()? } catch {
+        std.json.Bad { .. } => []
+        Unreadable { .. } => []
+    }
+}
+
+priv fn ready_groom() -> Option<Groom> {
+    let r = ig.math.Rng.seeded(35)
+    let head = made_figure(mut r).vertices
+    bake_hair(ready_hairs()[0], head, { _p => std.f32.INFINITY }, { _p => std.f32.INFINITY }, false).groom
+}
+
+pub fn bench_strands(mut b: std.perf.Bencher) -> u64 {
+    let .Some(groom) = ready_groom() else { return 0 }
+    let n = 0u64
+    while b.step() { n += groom.strands().points.len() }
+    n
+}
+
+pub fn bench_hair_baked(mut b: std.perf.Bencher) -> u64 {
+    let hairs = ready_hairs()
+    let r = ig.math.Rng.seeded(35)
+    let head = made_figure(mut r).vertices
+    let n = 0u64
+    while b.step() { n += bake_hair(hairs[0], head, { _p => std.f32.INFINITY }, { _p => std.f32.INFINITY }, false).vertices.len() }
+    n
+}

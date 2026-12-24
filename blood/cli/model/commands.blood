@@ -1,0 +1,466 @@
+/// `model`: what a recipe makes, as numbers and as files. How an author, a language model included, sees what they
+/// wrote.
+namespace ig.cli
+
+/// Bake a recipe and report: counts, bounds, decal coverage, detail, hair, warnings.
+@derive(cli.Command)
+priv struct BakeArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+    /// Also write the model's texture atlas here (base_color.png, normal.png, orm.png).
+    @cli.Command(value_name: "DIR")
+    textures: Option<str>
+    /// Also write its surface as it rests here, as Wavefront OBJ (positions and triangles).
+    ///
+    /// To measure it against something else (a level's stone under a model drawn over it).
+    @cli.Command(value_name: "FILE")
+    obj: Option<str>
+}
+
+/// A recipe posed as a turnaround draws it, as data: every joint where the pose puts it.
+///
+/// An action at a phase, a gait state or rest; model space: metres, +Y up, facing +Z, its left at +X, the point it
+/// stands on at the origin. With `--obj`, its skin and clothes as posed too: what a prop fitted to a pose (a band of
+/// paper round a lying body's wrists) is modelled against.
+@derive(cli.Command)
+priv struct PoseArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+    /// As `turnaround`'s: rest, a range-of-motion pose, or a gait state (with a style).
+    pose: str = "idle"
+    /// An action name from --actions.
+    @cli.Command(require: "actions")
+    action: Option<str>
+    /// Generic action-set JSON (clip paths relative to it).
+    @cli.Command(value_name: "FILE")
+    actions: Option<str>
+    /// Where in the state or action (0..1), as `turnaround`'s.
+    phase: f32 = 0.0
+    /// A gait style JSON file (and the clips it names).
+    @cli.Command(value_name: "FILE")
+    style: Option<str>
+    /// Seconds of the motion leading into the pose to simulate cloth over (0: skinned).
+    settle: f32 = 1.5
+    /// Write the posed surface here as an OBJ (metres, model space).
+    @cli.Command(value_name: "FILE")
+    obj: Option<str>
+}
+
+/// Time a recipe's cloth simulation: per character and for a crowd, over a motion.
+@derive(cli.Command)
+priv struct ClothArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+    /// A gait style JSON file (and the clips it names).
+    @cli.Command(value_name: "FILE")
+    style: Option<str>
+    /// The motion: idle, a cycle (walk, run…), sprint.
+    pose: str = "run"
+    characters: u32 = 16
+    seconds: f32 = 4.0
+}
+
+/// Measure how a recipe's skin deforms around its joints across the range-of-motion poses.
+///
+/// With linear blend, dual-quaternion and centre-of-rotation skinning (the renderer's): edge strain, volume change and
+/// folded triangles per joint, and how much skin shows through clothes.
+@derive(cli.Command)
+priv struct DeformArgs {
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: str
+}
+
+/// Measure motion against what a body does and report what is wrong, when and by how much.
+///
+/// Clips, or key-pose files compiled as they are played: joints moving in unison, whole-body stops, velocity breaks,
+/// balance, flight, planted feet, joint limits. It can say a motion is stiff or broken, never that a clean one is good:
+/// watch that in the game.
+@derive(cli.Command)
+priv struct CritiqueArgs {
+    /// Clip or key-pose JSON files.
+    @cli.Command(positional: true, value_name: "FILE")
+    files: Vec<str>
+    /// Key-pose files as their keys alone give them, the compiler's passes off.
+    ///
+    /// What the passes are to be credited with.
+    plain: bool
+}
+
+/// Convert BVH motion capture into clips, as a manifest lists them, and report on them.
+///
+/// Each is written next to the manifest as `<name>.json`; the report is of loops, speeds and foot contacts.
+@derive(cli.Command)
+priv struct ImportArgs {
+    @cli.Command(positional: true, value_name: "FILE")
+    manifest: str
+    /// Directory holding the manifest's BVH files.
+    @cli.Command(value_name: "DIR")
+    bvh_dir: str
+    /// Only these clips (by name; default: all).
+    only: Vec<str>
+    /// Report without writing clips.
+    dry_run: bool
+}
+
+/// `model bake`, `pose`, `cloth`, `deform`, `critique` and `import-bvh`.
+pub fn models(mut p: Program) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    p.offer<BakeArgs>("model bake") { a => try a.bake() }
+    p.offer<PoseArgs>("model pose") { a => try a.pose() }
+    p.offer<ClothArgs>("model cloth") { a => try a.time() }
+    p.offer<DeformArgs>("model deform") { a => try a.measure() }
+    p.offer<CritiqueArgs>("model critique") { a => try a.critique() }
+    p.offer<ImportArgs>("model import-bvh") { a => try a.import() }
+}
+
+// ---- what a bake made ----
+
+/// `value` as the JSON its type writes.
+fn json_of<T: std.Json>(value: T) -> std.json.Value { std.json.Value.parse(std.json.encode(value)) ?? .Null }
+
+fn json_or_null<T>(value: Option<T>, told: T -> std.json.Value) -> std.json.Value {
+    match value { .Some(v) => told(v), .None => .Null }
+}
+
+/// The fields a baked recipe is told with.
+fn bake_told(recipe: str, baked: ig.model.Baked, bake_ms: f64) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    let r = baked.report
+    let bones = baked.skeleton.bones
+    let size = baked.bounds
+    // How it appeals (its morphs' distinctiveness, its proportions) is of the recipe, not of what was baked.
+    let appeal: Option<ig.model.Appeal> = try { ig.model.load_model(absolute(recipe), { file => file_bytes(file) })?.appeal() }
+    let looks = match appeal {
+        .Some(a) => if a.meshes.is_empty() && a.proportions.is_none() { std.json.Value.Null } else { appeal_told(a) },
+        .None => std.json.Value.Null,
+    }
+    [
+        ("appeal", looks), ("recipe", ig.kernel.json_str(recipe)), ("name", ig.kernel.json_str(baked.name)),
+        ("bake_ms", json_tenths(bake_ms)), ("vertices", json_u64(r.vertices)), ("triangles", json_u64(r.triangles)),
+        ("grid", ig.kernel.json_list([json_u64(n) for n in r.grid])), ("bones", json_u64(bones.len())),
+        ("joints", ig.kernel.json_object([
+            (b.name.clone(), ig.kernel.json_list([json_rounded(v.to_f64(), 1000.0) for v in b.at.to_array()])) for b in bones
+        ])),
+        ("materials", ig.kernel.json_list([ig.kernel.json_str(m.name) for m in baked.materials])),
+        ("culled_triangles", json_u64(r.culled)),
+        ("far", json_or_null(baked.far, { f =>
+            ig.kernel.json_object([
+                ("triangles", json_u64(f.indices.len() / 3)), ("error_mm", json_tenths(f.error.to_f64() * 1000.0))
+            ])
+        })),
+        ("hair_cards", json_u64(r.hair_cards)), ("cloth", json_or_null(baked.cloth, { c => cloth_json(c) })),
+        ("slings", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("bone", ig.kernel.json_str(bones[s.bone.to_u64()].name)), ("gear", json_u64(s.gear.len())),
+                ("sentinels", json_u64(s.sentinels.len()))
+            ]) for s in baked.slings
+        ])),
+        ("textures", json_or_null(baked.textures, { t => json_u32s([t.width, t.height]) })),
+        ("detail", if r.charts == 0 { std.json.Value.Null } else {
+            ig.kernel.json_object([
+                ("charts", json_u64(r.charts)), ("texels", json_u64(r.texels)), ("texel", json_f32(r.texel)),
+                ("seams", json_u64(r.seams))
+            ])
+        }),
+        ("decals", ig.kernel.json_list([
+            ig.kernel.json_object([("name", ig.kernel.json_str(name)), ("vertices", json_u64(n))])
+            for (name, n) in r.decal_coverage
+        ])),
+        ("bounds", ig.kernel.json_object([
+            ("min", json_point(size.min)), ("max", json_point(size.max)), ("height", json_f32(size.max.y - size.min.y))
+        ])),
+        ("warnings", json_strs(r.warnings))
+    ]
+}
+
+/// How a model appeals; a target's weight as the pair `[target, weight]`.
+priv fn appeal_told(a: ig.model.Appeal) -> std.json.Value {
+    let told: Vec<(str, std.json.Value)> = [
+        ("meshes", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("mesh", ig.kernel.json_str(m.mesh)), ("groups", ig.kernel.json_list([group_told(g) for g in m.groups]))
+            ]) for m in a.meshes
+        ])),
+        ("notes", json_strs(a.notes))
+    ]
+    if a.proportions is .Some(p) { told.push(("proportions", json_of(p))) }
+    ig.kernel.json_object(told)
+}
+
+priv fn group_told(g: ig.model.GroupDistance) -> std.json.Value {
+    ig.kernel.json_object([
+        ("group", ig.kernel.json_str(g.group)), ("distinctiveness", json_f64(g.distinctiveness)),
+        ("largest", ig.kernel.json_list([
+            ig.kernel.json_list([ig.kernel.json_str(t.target), json_f64(t.weight)]) for t in g.largest
+        ]))
+    ])
+}
+
+priv fn cloth_json(c: ig.model.Cloth) -> std.json.Value {
+    ig.kernel.json_object([
+        ("pieces", ig.kernel.json_list([
+            ig.kernel.json_object([
+                ("name", ig.kernel.json_str(p.name)), ("particles", json_u64((p.end - p.start).to_u64()))
+            ]) for p in c.pieces
+        ])),
+        ("particles", json_u64(c.particles.len())), ("pins", json_u64(c.pins())),
+        ("constraints", json_u64(c.constraints.len())), ("colliders", json_u64(c.colliders.len())),
+        ("vertices", json_u64(c.render.len()))
+    ])
+}
+
+/// [[bake]], and how long it took, milliseconds.
+fn timed_bake(
+    recipe: str
+) -> (ig.model.Baked, f64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let began = std.sys.Clock.now()
+    let baked = bake(recipe)?
+    (baked, milliseconds(began))
+}
+
+priv fn BakeArgs.bake(
+    a: BakeArgs
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let (baked, ms) = timed_bake(a.recipe)?
+    if a.textures is .Some(folder) && baked.textures is .Some(t) {
+        write_png(std.path.join(folder, "base_color.png"), t.width, t.height, t.base_color)?
+        write_png(std.path.join(folder, "normal.png"), t.width, t.height, t.normal)?
+        write_png(std.path.join(folder, "orm.png"), t.width, t.height, t.orm)?
+    }
+    if a.obj is .Some(path) { write_text(path, rest_obj(baked))? }
+    ig.kernel.json_object(bake_told(a.recipe, baked, ms))
+}
+
+/// A place, bit for bit.
+@derive(Copy, Eq, Hash)
+priv struct Corner { x: u32, y: u32, z: u32 }
+
+/// The surface of `baked` at rest as Wavefront OBJ: its positions, those in one place one, and its triangles.
+priv fn rest_obj(baked: ig.model.Baked) -> str {
+    let places: Map<Corner, u64> = Map.new()
+    let at: Vec<u64> = Vec.with_capacity(baked.vertices.len())
+    let out = ""
+    for v in baked.vertices {
+        let key = Corner { x: v.position.x.to_bits(), y: v.position.y.to_bits(), z: v.position.z.to_bits() }
+        at.push(places.lookup(key) ?? {
+            let next = places.len() + 1
+            places.insert(key, next)
+            push_corner(mut out, v.position)
+            next
+        })
+    }
+    for t in 0..baked.indices.len() / 3 {
+        let corner = [at[baked.indices[t * 3 + k].to_u64()] for k in 0..3]
+        out.push("f ${corner[0]} ${corner[1]} ${corner[2]}\n")
+    }
+    out
+}
+
+priv fn push_corner(mut out: str, p: ig.math.Vec3) {
+    out.push("v")
+    for x in p.to_array() {
+        out.push(" ")
+        push_plain(mut out, x)
+    }
+    out.push("\n")
+}
+
+// ---- a pose as data ----
+
+priv fn PoseArgs.pose(a: PoseArgs) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let baked = bake(a.recipe)?
+    let choice = PoseChoice {
+        action: a.action.clone(), actions: a.actions.clone(), name: a.pose.clone(), phase: a.phase, style: a.style.clone(),
+        settle: std.num.clamp(a.settle, 0.0, 30.0)
+    }
+    let stands = choice.settled(baked, a.phase)?
+    let lift = ig.math.Vec3 { x: 0.0, y: stands.height, z: 0.0 }
+    let joints = stands.pose.bone_transforms(baked.skeleton)
+    let told: Vec<(str, std.json.Value)> = [
+        ("recipe", ig.kernel.json_str(a.recipe)), ("pose", ig.kernel.json_str(a.pose)),
+        ("action", json_text_or_null(a.action)), ("phase", json_f32(a.phase)),
+        ("joints", ig.kernel.json_object([
+            (baked.skeleton.bones[i].name.clone(), rounded_point(joints[i].translation.add(lift))) for i in 0..joints.len()
+        ]))
+    ]
+    if a.obj is .Some(path) {
+        let points = skinned_surface(baked, stands, lift)
+        let out = ""
+        let bounds = ig.math.Aabb { min: points[0], max: points[0] }
+        for p in points {
+            bounds = ig.math.Aabb { min: bounds.min.min(p), max: bounds.max.max(p) }
+            push_corner(mut out, p)
+        }
+        let ix = baked.indices
+        for t in 0..ix.len() / 3 { out.push("f ${ix[t * 3] + 1} ${ix[t * 3 + 1] + 1} ${ix[t * 3 + 2] + 1}\n") }
+        write_text(path, out)?
+        told.push(("obj", ig.kernel.json_object([
+            ("out", ig.kernel.json_str(path)), ("vertices", json_u64(points.len())), ("triangles", json_u64(ix.len() / 3)),
+            ("bounds", ig.kernel.json_list([rounded_point(bounds.min), rounded_point(bounds.max)]))
+        ])))
+    }
+    ig.kernel.json_object(told)
+}
+
+/// The vertices of `baked` as the renderer skins them, its cloth as it settled, `lift` higher.
+priv fn skinned_surface(baked: ig.model.Baked, stands: Settled, lift: ig.math.Vec3) -> Vec<ig.math.Vec3> {
+    let bones = skinned(stands.pose, baked)
+    let first = match baked.cloth { .Some(c) => c.first_vertex.to_u64(), .None => std.u64.MAX }
+    let out: Vec<ig.math.Vec3> = Vec.with_capacity(baked.vertices.len())
+    for i in 0..baked.vertices.len() {
+        let v = baked.vertices[i]
+        let at = ig.model.skin_point(bones, v.joints, v.weights, v.position, v.centre, .CentreOfRotation)
+        if i >= first && stands.cloth is .Some(cloth) && i - first < cloth.len() { at = cloth[i - first].position }
+        out.push(at.add(lift))
+    }
+    out
+}
+
+// ---- cloth ----
+
+/// Each of a crowd: its gait, its cloth and where it runs.
+priv struct Runner { gait: ig.model.anim.Gait, cloth: ig.model.ClothState, at: ig.math.Vec3 }
+
+priv fn ClothArgs.time(
+    a: ClothArgs
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let (baked, bake_ms) = timed_bake(a.recipe)?
+    let cloth = match baked.cloth {
+        .Some(c) if !c.is_empty() => c.clone(),
+        _ => fail Failed { why: "${a.recipe}: no cloth" },
+    }
+    let moves = moveset(a.style)?
+    let rig = ig.model.anim.Humanoid.bind(baked.skeleton)
+    let speed = ground_speed(moves, a.pose, .None)
+    let frames = (std.num.clamp(a.seconds, 0.1, 60.0) / GAIT_FRAME).round().max(1.0).to_u64()
+    // Every character at another phase of the same motion: a crowd's worth of work.
+    let count = std.num.clamp(a.characters, 1, 256)
+    let crowd: Vec<Runner> = []
+    for i in 0..count {
+        crowd.push(Runner {
+            gait: gait_for(rig, moves, a.pose, i.to_f32() / count.to_f32(), .None)?, cloth: ig.model.ClothState.new(cloth),
+            at: ig.math.Vec3 { x: i.to_f32() * 2.0, y: 0.0, z: 0.0 }
+        })
+    }
+    let motion = ig.model.anim.Motion { speed, grounded: true }
+    let scratch = PoseScratch {}
+    let (steps, writes, whole): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    let out: Vec<ig.model.Vertex> = []
+    let substeps: u64 = 0
+    for _ in 0..frames {
+        let frame = std.sys.Clock.now()
+        for r in mut crowd {
+            r.gait.update(GAIT_FRAME, motion, rig, moves)
+            scratch.pose(mut r.gait, rig, moves)
+            let bones = skinned(scratch.pose, baked)
+            r.at.z += speed * GAIT_FRAME
+            let place = ig.model.Rigid { rotation: ig.model.Quat.IDENTITY, translation: r.at }
+            let before = r.cloth.stats.substeps
+            let step = std.sys.Clock.now()
+            r.cloth.step(cloth, bones, place, GAIT_FRAME, ig.math.Vec3.X)
+            steps.push(milliseconds(step) * 1000.0)
+            substeps += r.cloth.stats.substeps - before
+            let write = std.sys.Clock.now()
+            r.cloth.write(cloth, baked.vertices, mut out)
+            writes.push(milliseconds(write) * 1000.0)
+        }
+        whole.push(milliseconds(frame))
+    }
+    let told = bake_told(a.recipe, baked, bake_ms)
+    told.push(("bench", ig.kernel.json_object([
+        ("pose", ig.kernel.json_str(a.pose)), ("characters", json_u32(count)), ("frames", json_u64(frames)),
+        ("substeps_per_frame", json_f64(substeps.to_f64() / (frames * count.to_u64()).to_f64())),
+        ("step_us_per_character", ig.kernel.json_object(spread_of(mut steps))),
+        ("write_us_per_character", ig.kernel.json_object(spread_of(mut writes))),
+        ("frame_ms_all_characters_with_animation", ig.kernel.json_object(spread_of(mut whole))),
+        ("bytes_uploaded_per_character", json_u64(cloth.render.len() * std.mem.size_of<ig.model.Vertex>()))
+    ])))
+    ig.kernel.json_object(told)
+}
+
+// ---- deformation ----
+
+priv fn DeformArgs.measure(
+    a: DeformArgs
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let (baked, bake_ms) = timed_bake(a.recipe)?
+    let poses = [ig.model.range_of_motion(baked.skeleton, i) for i in 1..ig.model.RANGE.len()]
+    let told: Vec<(str, std.json.Value)> = [
+        ("recipe", ig.kernel.json_str(a.recipe)), ("bake_ms", json_f64(bake_ms.round())),
+        ("poses", json_strs(ig.model.RANGE[1..]))
+    ]
+    let hows: [(str, ig.model.Skinning); 3] = [
+        ("linear", .Linear), ("dual_quaternion", .DualQuaternion), ("centre_of_rotation", .CentreOfRotation)
+    ]
+    for (name, how) in hows {
+        // Hair cards are strips, no surface with volume: they would only blur the neck's numbers.
+        let m = baked.measure(how) { i => baked.vertices[i].material & ig.model.HAIR == 0 }
+        let poke = baked.poke_through(poses, how)
+        let mean = poke.fold(0.0f32, { sum, p => sum + p }) / std.num.max(poke.len(), 1).to_f32()
+        told.push((name.clone(), ig.kernel.json_object([
+            ("volume_change", json_f32(tenths(m.volume_change))),
+            ("poke_through", ig.kernel.json_list([json_f32(tenths(p)) for p in poke])), ("poke_through_mean", json_f32(tenths(mean))),
+            ("joints", ig.kernel.json_list([
+                ig.kernel.json_object([
+                    ("joint", ig.kernel.json_str(j.joint)), ("triangles", json_u64(j.triangles)),
+                    ("strain_mean", json_f32(tenths(j.strain_mean))), ("strain_p95", json_f32(tenths(j.strain_p95))),
+                    ("volume_loss", json_f32(tenths(j.volume_loss))), ("collapsed", json_f32(tenths(j.collapsed)))
+                ]) for j in m.joints
+            ]))
+        ])))
+    }
+    ig.kernel.json_object(told)
+}
+
+// ---- motion ----
+
+priv fn CritiqueArgs.critique(a: CritiqueArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    if a.files.is_empty() { fail misused("give the clips to judge") }
+    let body = ig.model.anim.Body.standard()
+    let out: Vec<std.json.Value> = []
+    for path in a.files {
+        let text = read_text(path)?
+        let track = try {
+            if std.json.Value.parse(text)?.get_view("keys") is .Some(_) {
+                let keys = ig.model.anim.KeyframeFile.parse(text)?
+                if a.plain { keys.track_as(ig.model.anim.Tuning.NONE)? } else { keys.track()? }
+            } else {
+                ig.model.anim.Track.of(ig.model.anim.Clip.parse(text)?)
+            }
+        } catch {
+            ig.model.anim.Error { why } => fail Failed { why: "$path: $why" },
+            why => fail Failed { why: "$path: ${why.format()}" },
+        }
+        out.push(json_with(json_of(ig.model.anim.critique(track, body)), "file", ig.kernel.json_str(path)))
+    }
+    ig.kernel.json_object([("critiques", ig.kernel.json_list(out))])
+}
+
+priv fn ImportArgs.import(a: ImportArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let text = read_text(a.manifest)?
+    let manifest: ig.model.anim.Manifest = std.json.decode(text) catch { why =>
+        fail Failed { why: "${a.manifest}: ${why.format()}" }
+    }
+    let joints = manifest.joint_names() catch { why => fail Failed { why: "${a.manifest}: ${why.why}" } }
+    let told: Vec<std.json.Value> = []
+    for clip in manifest.clips {
+        if !a.only.is_empty() && !a.only.contains(clip.name) { continue }
+        let path = std.path.join(a.bvh_dir, clip.bvh)
+        let bytes = std.sys.Fs.read(path) catch { why => fail Failed { why: "$path: ${why.kind}" } }
+        let bvh = ig.model.anim.Bvh.parse(bytes) catch { why => fail Failed { why: "$path: ${why.why}" } }
+        match (try ig.model.anim.import_clip(bvh, clip, joints, manifest.fps)) {
+            .Err(why) => told.push(ig.kernel.json_object([
+                ("name", ig.kernel.json_str(clip.name)), ("error", ig.kernel.json_str(why.why))
+            ])),
+            .Ok((made, report)) => {
+                let value = json_of(report)
+                if !a.dry_run {
+                    let out = beside(a.manifest, "${clip.name}.json")
+                    let text = made.to_text()
+                    write_text(out, text)?
+                    value = json_with(json_with(value, "out", ig.kernel.json_str(out)), "bytes", json_u64(text.len()))
+                }
+                told.push(value)
+            },
+        }
+    }
+    ig.kernel.json_object([("clips", ig.kernel.json_list(told))])
+}

@@ -458,6 +458,12 @@ impl Cache {
         }
     }
 
+    /// Whether the store is to keep the server's answer named `content`, which was just had: the
+    /// recipe of whoever waits for it keeps its answers.
+    pub fn keeps(&self, content: &str) -> bool {
+        self.entries.get(content).is_some_and(|entry| entry.spec.kept)
+    }
+
     /// The answer named `content` was had from the store or the server (`from`).
     pub fn found(&mut self, content: &str, bytes: Rc<Vec<u8>>, from: Source) {
         if let Some(&tag) = self.starters.get(content)
@@ -964,7 +970,9 @@ mod web {
                         };
                         match fetched {
                             Ok(bytes) => {
-                                builds.keep(content.clone(), js_sys::Uint8Array::from(bytes.as_slice()));
+                                if builds.state.borrow().cache.keeps(&content) {
+                                    builds.keep(content.clone(), js_sys::Uint8Array::from(bytes.as_slice()));
+                                }
                                 builds.state.borrow_mut().cache.found(&content, Rc::new(bytes), Source::Server);
                             }
                             Err(why) => {
@@ -1013,12 +1021,15 @@ mod web {
         }
 
         /// Open the store, unless it is open (or opening, or off). A page that names no
-        /// WebAssembly keeps none.
+        /// WebAssembly keeps none; before the data is installed it is left for the next to ask.
         fn open_store(&self) {
             if !matches!(self.state.borrow().store, Kept::Closed) {
                 return;
             }
             let Some(identity) = self.identity() else {
+                if self.state.borrow().identity.is_none() {
+                    return;
+                }
                 self.state.borrow_mut().store = Kept::Off;
                 self.state.borrow_mut().cache.lose_store();
                 return;
@@ -1220,6 +1231,22 @@ mod tests {
     fn computes_one(content: &str, cache: &Cache) -> Effect {
         let _ = cache;
         Effect::Compute { content: content.into(), input: Rc::new(content.as_bytes().to_vec()), priority: 1.0, affinity: None, extra: None }
+    }
+
+    /// What the server sent is kept in the store for the next visit as what a worker built is: only
+    /// where its recipe says its answers are.
+    #[test]
+    fn an_answer_of_the_servers_is_kept_only_if_its_recipe_keeps_them() {
+        for kept in [true, false] {
+            let mut cache = Cache::new(true, MEMORY_CAP);
+            cache.listed("g", Some(["k".to_owned()].into()), 0.0);
+            cache.ask("a", Spec { kept, group: Some("g".into()), ..spec("k", "light") }, 0.0);
+            cache.missed("k", 1.0);
+            assert!(cache.effects().contains(&Effect::Fetch("k".into())));
+            assert_eq!(cache.keeps("k"), kept);
+            cache.found("k", Rc::new(vec![5]), Source::Server);
+            assert_eq!(cache.take("a"), Some(Ok(vec![5])));
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use integra_math::vec::{add, cross, dot, scale, sub};
 use integra_spatial::{Hull, Plane};
 
 use super::{beam_corners, face_frame};
-use crate::{Decor, Dressed, Settlement, Shape};
+use crate::{Dressed, Settlement, Shape};
 
 mod meshes;
 pub use meshes::{Shared, settle_mesh, shared, told_apart};
@@ -86,14 +86,12 @@ pub struct Fight {
     pub gap: f32,
 }
 
-/// A convex solid drawn: its outward planes (unit normal, offset), its box and its faces
-/// (indices into [`Scene::faces`]).
+/// A convex solid drawn: its outward planes (unit normal, offset) and its box.
 struct Solid {
     drawn: Drawn,
     planes: Vec<([f32; 3], f32)>,
     lo: [f32; 3],
     hi: [f32; 3],
-    faces: Vec<usize>,
 }
 
 impl Solid {
@@ -104,15 +102,44 @@ impl Solid {
     }
 }
 
-/// A face of a solid: its plane, its corners (convex, in order round it) and their box.
+/// A face of a solid: its plane and its corners (convex, in order round it).
 struct Face {
-    /// Its solid (an index into [`Scene::solids`]); `usize::MAX` once the solid has moved on.
+    /// Its solid (an index into [`Scene::solids`]).
     solid: usize,
     normal: [f32; 3],
     offset: f32,
     points: Vec<[f32; 3]>,
+}
+
+/// A face where it is in the order they are looked at, with what tells most pairs apart.
+struct Ranked {
+    /// By the way it faces (exactly, for the axes most of a town faces), then by its plane's
+    /// offset.
+    rank: u64,
+    offset: f32,
+    /// An index into [`Scene::faces`].
+    face: usize,
+    solid: usize,
     lo: [f32; 3],
     hi: [f32; 3],
+}
+
+impl Ranked {
+    fn new(faces: &[Face], face: usize) -> Ranked {
+        let Face { solid, normal, offset, ref points } = faces[face];
+        let way = normal.iter().fold(0, |way, c| way << 10 | ((c * 256.0).round() as i32 + 256) as u64);
+        // As `f32::total_cmp` has it.
+        let bits = offset.to_bits() as i32;
+        let rank = way << 32 | u64::from((bits ^ (((bits >> 31) as u32) >> 1) as i32) as u32 ^ 1 << 31);
+        let (lo, hi) = bounds(points);
+        Ranked { rank, offset, face, solid, lo, hi }
+    }
+
+    /// Whether `next`, after it in the order, may lie in one plane with it (nor may any after that,
+    /// if not).
+    fn near(&self, next: &Ranked) -> bool {
+        self.rank >> 32 == next.rank >> 32 && next.offset - self.offset <= COPLANAR
+    }
 }
 
 /// What some dressed buildings draw, as convex solids and their faces.
@@ -121,12 +148,22 @@ struct Scene {
     faces: Vec<Face>,
     /// Each solid by what it is: (decor or not, its decor's or piece's index).
     of: HashMap<(bool, u32), usize>,
+    /// The solids' faces, by [`Ranked::rank`]: what may fight is near in it.
+    order: Vec<Ranked>,
+    /// Solids are only ever cut back, so it holds of them as they were first shaped.
+    index: Grid,
 }
 
 impl Scene {
     /// What `dressed` draws of the pieces `shown` says are there.
     fn new(town: &Settlement, dressed: &Dressed, shown: &dyn Fn(u32) -> bool) -> Scene {
-        let mut scene = Scene { solids: Vec::new(), faces: Vec::new(), of: HashMap::new() };
+        let mut scene = Scene {
+            solids: Vec::new(),
+            faces: Vec::new(),
+            of: HashMap::new(),
+            order: Vec::new(),
+            index: Grid { cells: HashMap::new() },
+        };
         for (k, (b, range)) in dressed.buildings.iter().enumerate() {
             let building = &town.buildings[*b as usize];
             for p in building.pieces.clone() {
@@ -136,7 +173,7 @@ impl Scene {
                 }
             }
             for (j, decor) in dressed.decor_of(k).iter().enumerate() {
-                if decor.piece == Decor::ALWAYS || shown(decor.piece) {
+                if decor.drawn(shown) {
                     let d = range.start + j as u32;
                     scene.add(
                         town,
@@ -146,21 +183,29 @@ impl Scene {
                 }
             }
         }
+        scene.rank(0, &[]);
+        scene.index = Grid::new(&scene.solids);
         scene
+    }
+
+    /// Take the faces the solids `moved` marks had out of the order, and put the ones they have
+    /// (from `from` on) in it.
+    fn rank(&mut self, from: usize, moved: &[bool]) {
+        self.order.retain(|r| !moved[r.solid]);
+        self.order.extend((from..self.faces.len()).map(|f| Ranked::new(&self.faces, f)));
+        // (Almost in order: a merge.)
+        self.order.sort_by_key(|r| (r.rank, r.face));
     }
 
     fn add(&mut self, town: &Settlement, dressed: &Dressed, drawn: Drawn) {
         let s = self.solids.len();
-        self.solids.push(Solid { drawn, planes: Vec::new(), lo: [0.0; 3], hi: [0.0; 3], faces: Vec::new() });
+        self.solids.push(Solid { drawn, planes: Vec::new(), lo: [0.0; 3], hi: [0.0; 3] });
         self.of.insert(key(&drawn), s);
         self.shape(town, dressed, s);
     }
 
     /// Solid `s`'s planes and faces as `dressed` draws it now.
     fn shape(&mut self, town: &Settlement, dressed: &Dressed, s: usize) {
-        for &f in &self.solids[s].faces {
-            self.faces[f].solid = usize::MAX;
-        }
         let drawn = self.solids[s].drawn;
         let polys: Vec<([f32; 3], f32, Vec<[f32; 3]>)> = match drawn.decor {
             None => hull_faces(dressed.hull(town, drawn.piece)),
@@ -171,14 +216,11 @@ impl Scene {
             },
         };
         let mut all = Vec::new();
-        let mut faces = Vec::new();
         let mut planes = Vec::new();
         for (normal, offset, points) in polys {
-            let (lo, hi) = bounds(&points);
             all.extend_from_slice(&points);
             planes.push((normal, offset));
-            faces.push(self.faces.len());
-            self.faces.push(Face { solid: s, normal, offset, points, lo, hi });
+            self.faces.push(Face { solid: s, normal, offset, points });
         }
         let (lo, hi) = if all.is_empty() { ([0.0; 3], [0.0; 3]) } else { bounds(&all) };
         let solid = &mut self.solids[s];
@@ -186,47 +228,43 @@ impl Scene {
         if drawn.decor.is_none() {
             planes = dressed.hull(town, drawn.piece).planes().map(|p| (p.normal.into_array(), p.offset)).collect();
         }
-        (solid.planes, solid.lo, solid.hi, solid.faces) = (planes, lo, hi, faces);
+        (solid.planes, solid.lo, solid.hi) = (planes, lo, hi);
     }
 
     /// The fights among its faces, the largest overlaps first; with `focus`, only those of a
     /// solid it marks.
     fn fights(&self, focus: Option<&[bool]>) -> Vec<Fight> {
-        // Faces by the way they face (exactly, for the axes most of a town faces), each way's in
-        // order of their planes' offsets: what may fight is near in that order.
-        let mut ways: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
-        for (i, f) in self.faces.iter().enumerate().filter(|(_, f)| f.solid != usize::MAX) {
-            let key = f.normal.map(|c| (c * 256.0).round() as i32);
-            ways.entry(key).or_default().push(i);
-        }
-        let index = Grid::new(&self.solids);
         let mut out = Vec::new();
-        let mut keys: Vec<&[i32; 3]> = ways.keys().collect();
-        keys.sort();
-        for key in keys {
-            let mut list = ways[key].clone();
-            list.sort_by(|&a, &b| self.faces[a].offset.total_cmp(&self.faces[b].offset).then(a.cmp(&b)));
-            for (x, &i) in list.iter().enumerate() {
-                let a = &self.faces[i];
-                for &j in &list[x + 1..] {
-                    let b = &self.faces[j];
-                    if b.offset - a.offset > COPLANAR {
-                        break;
-                    }
-                    if a.solid == b.solid || focus.is_some_and(|f| !f[a.solid] && !f[b.solid]) {
-                        continue;
-                    }
-                    if !boxes_meet(a, b) || dot(a.normal, b.normal) < SAME_WAY {
-                        continue;
-                    }
-                    if let Some(fight) = fight(a, b, &self.solids, &index) {
-                        out.push(fight);
+        let mut look = |x: usize, y: usize| {
+            let (a, b) = (&self.order[x], &self.order[y]);
+            if a.solid == b.solid || !boxes_meet(a, b) {
+                return;
+            }
+            let (a, b) = (&self.faces[a.face], &self.faces[b.face]);
+            if dot(a.normal, b.normal) >= SAME_WAY
+                && let Some(fight) = fight(a, b, &self.solids, &self.index)
+            {
+                out.push((x, y, fight));
+            }
+        };
+        for (x, a) in self.order.iter().enumerate() {
+            if let Some(focus) = focus {
+                if !focus[a.solid] {
+                    continue;
+                }
+                // Of two marked, the pair is the first's.
+                for y in (0..x).rev().take_while(|&y| self.order[y].near(a)) {
+                    if !focus[self.order[y].solid] {
+                        look(y, x);
                     }
                 }
             }
+            for y in (x + 1..self.order.len()).take_while(|&y| a.near(&self.order[y])) {
+                look(x, y);
+            }
         }
-        out.sort_by(|a, b| b.area.total_cmp(&a.area));
-        out
+        out.sort_by(|(x, y, a), (v, w, b)| b.area.total_cmp(&a.area).then((x, y).cmp(&(v, w))));
+        out.into_iter().map(|(_, _, fight)| fight).collect()
     }
 }
 
@@ -326,9 +364,11 @@ pub(crate) fn settle(town: &Settlement, dressed: &mut Dressed) {
             shift(town, dressed, &who, &plane, to);
             moved[scene.of[&key(&who)]] = true;
         }
+        let from = scene.faces.len();
         for s in (0..moved.len()).filter(|&s| moved[s]) {
             scene.shape(town, dressed, s);
         }
+        scene.rank(from, &moved);
         focus = Some(moved);
     }
 }
@@ -515,7 +555,10 @@ fn fight(a: &Face, b: &Face, solids: &[Solid], index: &Grid) -> Option<Fight> {
     let hidden = index.near(lo).any(|s| {
         s != a.solid && s != b.solid && {
             let solid = &solids[s];
-            inside_box(lo, hi, solid.lo, solid.hi) && solid.holds(probe) && front.iter().all(|&p| solid.holds(p))
+            inside_box(lo, hi, solid.lo, solid.hi)
+                && Grid::reaches(solid, lo)
+                && solid.holds(probe)
+                && front.iter().all(|&p| solid.holds(p))
         }
     });
     if hidden {
@@ -625,6 +668,12 @@ impl Grid {
         p.map(|c| (c / Grid::CELL).floor() as i32)
     }
 
+    /// Whether `solid`'s box, as it is now, reaches into the cell of `p`.
+    fn reaches(solid: &Solid, p: [f32; 3]) -> bool {
+        let (at, lo, hi) = (Grid::cell(p), Grid::cell(solid.lo), Grid::cell(solid.hi));
+        (0..3).all(|k| (lo[k]..=hi[k]).contains(&at[k]))
+    }
+
     /// The solids in the cell of `lo`: among them every one whose box holds a box from `lo`.
     fn near(&self, lo: [f32; 3]) -> impl Iterator<Item = usize> + '_ {
         self.cells.get(&Grid::cell(lo)).into_iter().flatten().copied()
@@ -632,7 +681,7 @@ impl Grid {
 }
 
 /// Whether two faces' boxes meet (grown by [`COPLANAR`]).
-fn boxes_meet(a: &Face, b: &Face) -> bool {
+fn boxes_meet(a: &Ranked, b: &Ranked) -> bool {
     (0..3).all(|k| a.lo[k] <= b.hi[k] + COPLANAR && b.lo[k] <= a.hi[k] + COPLANAR)
 }
 

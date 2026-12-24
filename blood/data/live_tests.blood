@@ -1,0 +1,175 @@
+/// A game whose spells and prices are data files, followed by a running world as they change.
+namespace ig.data
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "filed.Spell", view: "always")
+priv struct FiledSpell { power: u32 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "filed.Wand", view: "always")
+priv struct FiledWand { spell: ig.kernel.DefId }
+
+@derive(Eq, std.Json)
+priv struct FiledPrices { coins: u32 }
+
+priv fn read_filed<T: std.Json>(text: str) -> T fails { ig.kernel.BadDefs } {
+    let read: Result<T, std.json.Bad> = try std.json.decode<T>(text)
+    match move read { .Ok(value) => value, .Err(why) => fail ig.kernel.BadDefs { why: why.format() } }
+}
+
+impl ig.kernel.Def for FiledSpell {
+    fn dir() -> str { "spells" }
+    fn read(key: str, text: str) -> FiledSpell fails { ig.kernel.BadDefs } { read_filed<FiledSpell>(text)? }
+}
+
+impl ig.kernel.SettingKind for FiledPrices {
+    fn name() -> str { "filed.Prices" }
+    fn file() -> str { "rules/prices.json" }
+    fn parse(text: str) -> FiledPrices fails { ig.kernel.BadDefs } { read_filed<FiledPrices>(text)? }
+}
+
+@derive(ig.kernel.Columns)
+priv struct Filed {
+    wands: ig.kernel.Column<FiledWand>
+    spells: ig.kernel.Defs<FiledSpell>
+    prices: ig.kernel.Setting<FiledPrices>
+}
+
+priv fn filed_init(mut w: ig.kernel.World<Filed>, _atlas: ig.kernel.World<Filed>, _seed: u64) {}
+priv fn filed_last(w: ig.kernel.World<Filed>) -> Vec<ig.kernel.ActorCommand<FiledWand>> { [] }
+priv fn filed_think(w: ig.kernel.World<Filed>, _actor: ig.kernel.ActorId, mut _mind: ig.kernel.Mind) -> FiledWand {
+    FiledWand { spell: ig.kernel.NO_DEF }
+}
+priv fn filed_needs(w: ig.kernel.World<Filed>, mut needs: ig.kernel.Needs) {
+    needs.of(w.state.wands) { wand, mut needs => needs.add<FiledSpell>(wand.spell) }
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file(ROOT, path, std.bytes.of_str(text))?
+}
+
+/// The game of the files as they are now, and a world of it with a wand of fire and one of ice.
+priv fn filed() -> (ig.kernel.Game<Filed, FiledWand>, ig.kernel.World<Filed>)
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, BadData, ig.kernel.BadDefs, ig.kernel.Unordered }
+{
+    put_file(SPEC, r#"{"parts": {"main": [{"dir": "", "extensions": ["json"]}]}}"#)?
+    for (key, power) in [("fire", 3u32), ("ice", 4), ("wind", 5)] {
+        put_file("spells/$key.json", "{\"power\": $power}")?
+    }
+    put_file("spells/old/fire.json", "no spell: it lies deeper")?
+    put_file("rules/prices.json", "{\"coins\": 7}")?
+    put_file("rules/notes.json", "of nobody")?
+    let (pack, rules) = (Pack.read(ROOT)?, ig.kernel.Rules.new<Filed, FiledWand>())
+    pack.hold_tables<Filed>()?
+    fill_atlas(mut rules.atlas, pack)?
+    rules.needs("filed.Wand", filed_needs)
+    follow_live(mut rules)
+    let play = ig.kernel.Play<Filed, FiledWand> { init: filed_init, last_commands: filed_last, think: filed_think }
+    let game = rules.game("filed", 20, play)?
+    let w = game.empty()
+    for key in ["fire", "ice"] {
+        let _ = w.state.wands.insert(w.spawn(), FiledWand { spell: ig.kernel.DefId.of(key) })
+    }
+    let _ = game.fill_definitions(mut w) { _ => }
+    (game, w)
+}
+
+priv fn power_of(w: ig.kernel.World<Filed>, key: str) -> u32 {
+    match w.state.spells.get_view(ig.kernel.DefId.of(key)) { .Some(spell) => spell.power, .None => 0 }
+}
+
+test "a game's tables and settings are what its files say" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let (game, w) = filed()?
+        assert w.state.prices.get().coins == 7
+        assert power_of(w, "fire") == 3 && power_of(w, "ice") == 4 && power_of(w, "wind") == 0
+        assert game.rules.atlas.state.spells.get_view(ig.kernel.DefId.of("wind")) is .Some(wind) && wind.power == 5
+
+        put_file("spells/ice.json", "{\"power\": \"much\"}")?
+        let (pack, atlas) = (Pack.read(ROOT)?, game.empty())
+        // The data has them, and nobody held them.
+        let unheld: Result<(), ig.kernel.BadDefs> = try fill_atlas(mut atlas, pack)
+        assert unheld is .Err(why) && why.why.contains("is not held")
+        pack.hold_tables<Filed>()?
+        let filled: Result<(), ig.kernel.BadDefs> = try fill_atlas(mut atlas, pack)
+        assert filled is .Err(why) && why.why.starts_with("spells/ice.json: ")
+    }
+}
+
+test "a running world follows its files once a change has stood still" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let ((game, w), dirs) = (filed()?, ["spells", "rules", "nowhere"])
+        let live = LiveFiles.watch(ROOT, dirs)
+        assert live.look()? is .None
+        put_file("spells/fire.json", "{\"power\": 30}")?
+        assert live.look()? is .None
+        put_file("spells/fire.json", "{\"power\": 300}")?
+        assert live.look()? is .None
+        // Had until it is taken.
+        assert live.look()? is .Some(_)
+        let .Some(changed) = live.look()? else { assert false; return }
+        assert live.taken() == ["spells"] && (live.look()? is .None)
+
+        // As the tool has it: every file of the directory that changed, as JSON.
+        let text = std.json.encode(changed)
+        assert text.starts_with(r#"{"spells/fire.json":"{\"power\": 300}","spells/ice.json":"#) && changed.texts.len() == 3
+        let changed: Changed = std.json.decode(text)?
+        assert follow_files(game, mut w, changed)? == ["fire"] && power_of(w, "fire") == 300
+        assert follow_files(game, mut w, changed)?.len() == 0
+
+        put_file("rules/prices.json", "{\"coins\": 70}")?
+        assert live.look()? is .None
+        let .Some(changed) = live.look()? else { assert false; return }
+        assert live.taken() == ["rules"] && changed.texts.len() == 2
+        assert follow_files(game, mut w, changed)? == ["rules/prices.json"] && w.state.prices.get().coins == 70
+        assert power_of(w, "fire") == 300
+    }
+}
+
+test "files that do not read, and one gone, change nothing" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let (game, w) = filed()?
+        let live = LiveFiles.watch(ROOT, ["spells", "rules"])
+        let before = w.hash()
+        put_file("spells/fire.json", "{\"power\": 9}")?
+        put_file("rules/prices.json", "{")?
+        let _ = live.look()?
+        let .Some(changed) = live.look()? else { assert false; return }
+        let followed: Result<Vec<str>, ig.kernel.BadDefs> = try follow_files(game, mut w, changed)
+        assert followed is .Err(why) && why.why.starts_with("rules/prices.json: ") && w.hash() == before
+
+        std.sys.Fs.remove("$ROOT/spells/ice.json")?
+        put_file("rules/prices.json", "{\"coins\": 7}")?
+        let _ = live.look()?
+        let .Some(changed) = live.look()? else { assert false; return }
+        let followed: Result<Vec<str>, ig.kernel.BadDefs> = try follow_files(game, mut w, changed)
+        assert followed is .Err(why) && why.why.contains("spells/ice.json") && w.hash() == before
+    }
+}
+
+test "a game's own tool follows them, and files of the data directory itself are named as its settings name them" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let (game, w) = filed()?
+        put_file("top.json", "{}")?
+        let live = LiveFiles.watch(ROOT, ["", "rules"])
+        put_file("top.json", "{\"new\": 1}")?
+        put_file("rules/prices.json", "{\"coins\": 70}")?
+        let _ = live.look()?
+        let .Some(changed) = live.look()? else { assert false; return }
+        assert changed.texts.get_cloned("top.json") == .Some("{\"new\": 1}")
+        let answers = game.apply(mut w, [ig.kernel.Op {
+            actor: .None, tool: ig.kernel.LIVE_DATA_TOOL, args: live_args(std.json.encode(changed))
+        }])
+        assert answers == [Result.Ok("[\"rules/prices.json\"]")] && w.state.prices.get().coins == 70
+        let bad = game.apply(mut w, [ig.kernel.Op {
+            actor: .None, tool: ig.kernel.LIVE_DATA_TOOL, args: live_args("{\"rules/prices.json\": \"{\"}")
+        }])
+        assert bad[0] is .Err(why) && why.why.contains("rules/prices.json") && w.state.prices.get().coins == 70
+    }
+}
+
+/// As a server gives them.
+priv fn live_args(files: str) -> str {
+    ig.kernel.json_text(ig.kernel.json_object([("files", ig.kernel.json_str(files)), ("level", .Null)]))
+}

@@ -1,0 +1,293 @@
+/// A document's tree as its author shortens it: templates used by name, tokens named in place of what they
+/// hold, and nodes that repeat, all turned into the plain nodes they stand for.
+///
+/// `templates` are reusable subtrees: a node `{"use": "slot", "args": {"key": "Q"}}` is the template with
+/// every `@{key}` in its strings replaced, plus the node's own other fields on top: an object field
+/// (`style`, `shadow`, `enter`) merges key by key, so `"style": {"width": 300}` changes only the width;
+/// anything else replaces.
+///
+/// `tokens` are named constants (a colour, a size, a font's name) that any string of the tree (templates
+/// included) names as `@{name}`; a string that is exactly `"@{name}"` takes the token's type, so a size stays
+/// a number. A template's own arguments come first, so an argument can be a token (`"args": {"tone":
+/// "@{accent}"}`). A name may be built of others (`@{@{hue}-hi}`: an argument's value, then `-hi`), and a
+/// token's value may name another token (`"meter-hue-0": "azure"`, so `@{@{meter-hue-@{n}}-hi}` is the first
+/// meter segment's bright azure). Whatever `@{…}` is left once templates and tokens are filled in is an
+/// error, so a misspelt token or a missing argument is caught when the document loads.
+///
+/// `imports` names *kits*, files of `tokens` and `templates` only (paths relative to the document), so
+/// several documents draw from one component library and one palette. The document's own tokens and
+/// templates take precedence over a kit's (a document restyles a component by redefining it); two kits
+/// defining the same name are an error.
+namespace ig.ui
+
+/// What names stand for in a document.
+priv struct Kit {
+    tokens: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>()
+    templates: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>()
+}
+
+/// What the kit `from` (called `file`) defines, added: a name that is there already is an error unless
+/// `over` it.
+priv fn lend_all(mut kit: Kit, from: std.json.Value, file: str, over: bool) fails { Invalid } {
+    lend(mut kit.tokens, from, "tokens", "token", file, over)?
+    lend(mut kit.templates, from, "templates", "template", file, over)?
+}
+priv fn lend(
+    mut held: std.Map<str, std.json.Value>, from: std.json.Value, field: str, what: str, file: str, over: bool,
+) fails { Invalid } {
+    let given = from.get_view(field) ?? return
+    let .Object { keys, values } = given else { fail within(field, unlike("an object", given)) }
+    for i in 0..keys.len() {
+        if !over && held.get_view(keys[i]) is .Some(_) {
+            fail Invalid { because: "$file: $what `${keys[i]}` is in another kit too" }
+        }
+        held.insert(keys[i].clone(), values[i].clone())
+    }
+}
+
+/// A node's `repeat`: the node stands for `times` copies of itself (without `repeat`) in its place, copy `j`
+/// with every `@{name}` (`as`) in its strings, its template's `args` included, filled in with `j`, before its
+/// template is used and before tokens are filled in (`times` itself may be a token). A repeat inside another
+/// fills in its own name, so an inner one may name both indices (`@{n}`, `@{k}`), and one over the same name
+/// as an outer one hides the outer's. With `count` (`"$name"`), copy `j` is also `present` only while that
+/// value is more than `j` (`"$name > j"`), so as many copies show as it says; such a node has no `present` of
+/// its own. The root cannot repeat, and every `id` in a repeated node must name its index (copies with the
+/// same id would share their animation state).
+@derive(Default, ig.ui.Authored)
+priv struct Repeat {
+    times: u32
+    @ig.ui.Authored(key: "as") name: str = INDEX
+    count: Option<str> = .None
+}
+/// What a [[Repeat]] names its index when it does not say.
+priv const INDEX: str = "i"
+
+/// The deepest templates may use one another.
+priv const DEEPEST: u64 = 32
+
+/// Expands the node `v` into `out`: a `repeat` into its copies, a `use` into its template, and their children.
+/// `path` is where it lands in the tree (as a node without an `id` is named), `"root"` for the root.
+priv fn expand(kit: Kit, v: std.json.Value, path: str, depth: u64, mut out: buf<std.json.Value>) fails { Invalid } {
+    if depth > DEEPEST { fail Invalid { because: "templates nest more than $DEEPEST deep (a template using itself?)" } }
+    let .Object { keys, values } = v else { fail Invalid { because: "a node must be an object, not ${v.encode()}" } }
+    if v.get_view("repeat") is .Some(repeat) { return expand_repeat(kit, v, repeat, path, depth, mut out)? }
+    if v.get_view("use") is .Some(used) {
+        let .Str(name) = used else { fail Invalid { because: "`use` names a template" } }
+        let template = kit.templates.get_view(name) ?? fail Invalid { because: "no template `$name`" }
+        let args: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>()
+        if v.get_view("args") is .Some(given) {
+            if !given.is_object() { fail Invalid { because: "`args` of `$name` must be an object" } }
+            lend_args(mut args, given)
+        }
+        let instance = fill(template, args)
+        if !instance.is_object() { fail Invalid { because: "template `$name` is not an object" } }
+        return expand(kit, merged(instance, without(without(v, "use"), "args")), path, depth + 1, mut out)?
+    }
+    let node = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != "children" || !values[i].is_array() { node.push(keys[i], values[i].clone()); continue }
+        let children = std.buf.new<std.json.Value>()
+        for k in 0..values[i].len() {
+            let child = values[i].at_view(k) ?? continue
+            expand(kit, child, "$path/${children.len()}", depth, mut children)?
+        }
+        node.push("children", .List { items: move children })
+    }
+    out.push(node.finish())
+}
+priv fn lend_args(mut held: std.Map<str, std.json.Value>, given: std.json.Value) {
+    let .Object { keys, values } = given else { return }
+    for i in 0..keys.len() { held.insert(keys[i].clone(), values[i].clone()) }
+}
+
+/// Expands the node `v`, which repeats as `written` says, into its copies in `out`.
+priv fn expand_repeat(
+    kit: Kit, v: std.json.Value, written: std.json.Value, path: str, depth: u64, mut out: buf<std.json.Value>,
+) fails { Invalid } {
+    if path == "root" { fail Invalid { because: "root: the root cannot repeat" } }
+    let key = if v.get_view("id") is .Some(id) { (id.as_str() ?? path.clone()) } else { path.clone() }
+    let repeat = Repeat { times: 0 }
+    let unused = Bindings {}
+    try {
+        Authored.take(mut repeat, fill(written, kit.tokens), mut unused)?
+    } catch { e => fail Invalid { because: "$key: `repeat`: ${e.because}" } }
+    if repeat.count is .Some(count) {
+        let truthy = try { Cond.parse(count, mut unused)?.asks == .Truthy } catch { Invalid { .. } => false }
+        if !truthy {
+            fail Invalid { because: "$key: a repeat's `count` names a value, \"$$name\", not ${quoted(count)}" }
+        }
+    }
+    let node = without(v, "repeat")
+    let parent: view str = path[0..path.rfind("/") ?? path.len()]
+    // Every id found, and the copy it is in: one in two copies would have them share one node's state.
+    let copy_of: std.Map<str, u64> = std.Map.new<str, u64>()
+    for j in 0..repeat.times.to_u64() {
+        let start = out.len()
+        let index: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>()
+        index.insert(repeat.name.clone(), std.json.Value.from_u64(j))
+        expand(kit, fill_index(node, repeat.name, index), "$parent/$start", depth, mut out)?
+        for at in start..out.len() {
+            if repeat.count is .Some(count) {
+                if out[at].get_view("present") is .Some(_) {
+                    fail Invalid {
+                        because: "$key: a repeat with a `count` decides whether each copy is `present`, and it has a "
+                            .concat("`present` of its own"),
+                    }
+                }
+                out[at] = with(std.mem.replace(mut out[at], .Null), "present", .Str("$count > $j"))
+            }
+            let ids: Vec<str> = []
+            ids_in(out[at], mut ids)
+            for id in ids {
+                if (copy_of.get(id) ?? j) != j {
+                    fail Invalid {
+                        because: "$key: ids in a repeat must name its index (`$id` is the same in every copy: write "
+                            .concat("`@{${repeat.name}}` in it)"),
+                    }
+                }
+                copy_of.insert(id.clone(), j)
+            }
+        }
+    }
+}
+
+/// `v` with `@{name}` filled in as `index` says in its strings, but for the nodes in it that repeat over a
+/// `name` of their own (whose `@{name}` is their own index).
+priv fn fill_index(v: std.json.Value, name: str, index: std.Map<str, std.json.Value>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            if v.get_view("repeat") is .Some(repeat) && repeat.is_object() {
+                let own = if repeat.get_view("as") is .Some(named) {
+                    named.as_str() ?? INDEX.clone()
+                } else {
+                    INDEX.clone()
+                }
+                if own == name { return v.clone() }
+            }
+            let filled = std.json.object()
+            for i in 0..keys.len() { filled.push(keys[i], fill_index(values[i], name, index)) }
+            filled.finish()
+        }
+        .List(items) => {
+            let filled = std.buf.new<std.json.Value>()
+            for item in items.view_of() { filled.push(fill_index(item, name, index)) }
+            .List { items: move filled }
+        },
+        _ => fill(v, index),
+    }
+}
+
+/// Every `id` in the tree of the node `v`.
+priv fn ids_in(v: std.json.Value, mut out: Vec<str>) {
+    if v.get_view("id") is .Some(id) && id.as_str() is .Some(name) { out.push(name) }
+    if v.get_view("children") is .Some(children) {
+        for i in 0..children.len() { if children.at_view(i) is .Some(child) { ids_in(child, mut out) } }
+    }
+}
+
+/// How deep names may be built of names: past it, what is left unfilled is an error.
+priv const NESTING: u64 = 8
+
+/// `v` with what `names` holds in place of every `@{name}` in its strings, filled in again until nothing
+/// changes (a name may be built of others, and what one holds may name another), inner names first. A string
+/// that is one name alone takes the type of what it holds: numbers stay numbers.
+priv fn fill(v: std.json.Value, names: std.Map<str, std.json.Value>) -> std.json.Value {
+    match v {
+        .Str(value) => {
+            if !value.contains("@{") { return v.clone() }
+            let text = value.clone()
+            for _ in 0..NESTING {
+                let whole = text.starts_with("@{") && text.ends_with("}")
+                if whole && names.get_view(text[2..text.len() - 1]) is .Some(held) {
+                    match held {
+                        .Str(inner) => { text = inner.clone(); continue }
+                        _ => return held.to_owned(),
+                    }
+                }
+                let next = fill_once(text, names)
+                if next == text { break }
+                text = next
+            }
+            .Str(text)
+        }
+        .List(items) => {
+            let filled = std.buf.new<std.json.Value>()
+            for item in items.view_of() { filled.push(fill(item, names)) }
+            .List { items: move filled }
+        },
+        .Object { keys, values } => {
+            let filled = std.json.object()
+            for i in 0..keys.len() { filled.push(keys[i], fill(values[i], names)) }
+            filled.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+/// `text` with every `@{name}` that is in `names` and has none inside it filled in, once.
+priv fn fill_once(text: str, names: std.Map<str, std.json.Value>) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = text.find_from("@{", at) ?? break
+        let close = text.find_from("}", open) ?? break
+        let inner = open
+        while inner < close { open = inner; inner = text.find_from("@{", open + 2) ?? close }
+        out.push(text[at..open])
+        match names.get_view(text[open + 2..close]) {
+            .Some(.Str(held)) => out.push(held),
+            .Some(held) => out.push(held.encode()),
+            .None => out.push(text[open..close + 1]),
+        }
+        at = close + 1
+    }
+    out.push(text[at..])
+    out
+}
+
+/// The first `@{…}` left in a string of the tree.
+priv fn unfilled(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str(value) => {
+            let open = value.find("@{") ?? return .None
+            let close = value.find_from("}", open) ?? value.len() - 1
+            .Some(value[open..close + 1].clone())
+        }
+        .List(items) => {
+            for item in items.view_of() { if unfilled(item) is .Some(left) { return .Some(left) } }
+            .None
+        }
+        .Object { values, .. } => {
+            for item in values.view_of() { if unfilled(item) is .Some(left) { return .Some(left) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// `over` on top of `v`: objects key by key, anything else replaced.
+priv fn merged(v: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { return over.clone() }
+    let .Object { keys: over_keys, values: over_values } = over else { return over.clone() }
+    let both = std.json.object()
+    for i in 0..keys.len() {
+        both.push(
+            keys[i], if over.get_view(keys[i]) is .Some(own) { merged(values[i], own) } else { values[i].clone() },
+        )
+    }
+    for i in 0..over_keys.len() {
+        if v.get_view(over_keys[i]) is .None { both.push(over_keys[i], over_values[i].clone()) }
+    }
+    both.finish()
+}
+priv fn without(v: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let rest = std.json.object()
+    for i in 0..keys.len() { if keys[i] != key { rest.push(keys[i], values[i].clone()) } }
+    rest.finish()
+}
+priv fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let own = std.json.object()
+    own.push(key, value)
+    merged(v, own.finish())
+}

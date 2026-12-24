@@ -1,0 +1,376 @@
+/// Simulations stepped on the GPU: each takes a range of the renderer's pool while it plays, and each frame is handed
+/// over as its layers' records, what was born, and how each is drawn ([[ig.render.VfxSimFrame]]). The particles are
+/// the GPU's.
+namespace ig.vfx
+
+/// One instance's simulation on the GPU: each simulated layer's range of the pool (of no places: none) and how many
+/// it has spawned into it, and the steps run.
+struct GpuRun {
+    key: RunKey = RunKey {}
+    tick: i64 = NOT_BEGUN
+    ranges: Vec<ig.render.SimClear> = []
+    spawned: Vec<u64> = []
+    seen: bool = false
+}
+
+/// Every simulation on the GPU, the pool's free ranges, and what this frame hands it.
+struct GpuSims {
+    runs: Vec<GpuRun> = []
+    spare: Vec<GpuRun> = []
+    /// Whole numbers of blocks each, in the order of the pool, no two side by side.
+    free: Vec<ig.render.SimClear> = [ig.render.SimClear { first: 0, count: ig.render.SIM_POOL }]
+    /// Frames ended ([[ig.render.VfxSimFrame]]'s `serial`).
+    serial: u64 = 0
+    steps: u32 = 0
+    layers: Vec<ig.render.VfxSimLayer> = []
+    looks: Vec<ig.render.VfxSimLook> = []
+    rows: Vec<ig.render.VfxRow> = []
+    heights: Vec<f32> = []
+    births: Vec<ig.render.SimBirth> = []
+    clears: Vec<ig.render.SimClear> = []
+    born: Vec<Kept> = []
+}
+
+/// `count` places of the pool rounded up to whole blocks, if there is room.
+priv fn take_range(mut free: Vec<ig.render.SimClear>, count: u32) -> Option<ig.render.SimClear> {
+    for i in 0..free.len() {
+        let r = free[i]
+        if r.count < count { continue }
+        if r.count == count { let _ = free.try_remove(i) } else {
+            free[i] = ig.render.SimClear { first: r.first + count, count: r.count - count }
+        }
+        return .Some(ig.render.SimClear { first: r.first, count })
+    }
+    .None
+}
+priv fn in_blocks(count: u32) -> u32 { (count + ig.render.SIM_BLOCK - 1) / ig.render.SIM_BLOCK * ig.render.SIM_BLOCK }
+/// `range` free again, one with those beside it.
+priv fn give_range(mut free: Vec<ig.render.SimClear>, range: ig.render.SimClear) {
+    if range.count == 0 { return }
+    let at: u64 = 0
+    while at < free.len() && free[at].first < range.first { at += 1 }
+    free.insert(at, range) ?? ()
+    if at + 1 < free.len() && range.first + range.count == free[at + 1].first {
+        free[at].count += free[at + 1].count
+        let _ = free.try_remove(at + 1)
+    }
+    if at > 0 && free[at - 1].first + free[at - 1].count == free[at].first {
+        free[at - 1].count += free[at].count
+        let _ = free.try_remove(at)
+    }
+}
+fn GpuSims.free_run(mut gpu: GpuSims, mut run: GpuRun) {
+    for range in run.ranges { give_range(mut gpu.free, range) }
+    run.ranges.clear()
+    run.spawned.clear()
+}
+
+/// The frame is over on the GPU's side: what it was handed forgotten, a run not played freed.
+fn GpuSims.end_frame(mut gpu: GpuSims) {
+    gpu.serial += 1
+    gpu.steps = 0
+    gpu.layers.clear()
+    gpu.looks.clear()
+    gpu.rows.clear()
+    gpu.heights.clear()
+    gpu.births.clear()
+    gpu.clears.clear()
+    let i: u64 = 0
+    while i < gpu.runs.len() {
+        if gpu.runs[i].seen {
+            gpu.runs[i].seen = false
+            i += 1
+        } else {
+            let run = gpu.runs.swap_remove(i) ?? break
+            gpu.free_run(mut run)
+            gpu.spare.push(run)
+        }
+    }
+}
+
+/// What this frame hands the GPU.
+pub fn Sims.frame(sims: Sims) -> ig.render.VfxSimFrame {
+    let f = sims.gpu
+    ig.render.VfxSimFrame {
+        layers: f.layers, looks: f.looks, rows: f.rows, heights: f.heights, births: f.births, clears: f.clears
+        steps: f.steps, dt: STEP, serial: f.serial
+    }
+}
+
+/// Finds which simulated layers of `effect` are stepped and drawn on the GPU (none unless `gpu`): soft particles and
+/// flipbooks (not effect sprites, water nor distortions), and none whose events cross to or from a layer that is not
+/// (an event's parent and child are stepped together).
+fn Sims.choose(mut sims: Sims, effect: Effect, gpu: bool) {
+    sims.on_gpu.clear()
+    for layer in effect.layers {
+        let drawn_there = match layer.what {
+            .Sprites(e) => e.sim is .Some(_) && e.distort is .None && match e.look {
+                .Particle(_) => true, .Book(book) => !book.liquid, _ => false,
+            },
+            _ => false,
+        }
+        sims.on_gpu.push(gpu && drawn_there)
+    }
+    let changed = gpu
+    while changed {
+        changed = false
+        for i in 0..effect.layers.len() {
+            let .Sprites(e) = effect.layers[i].what else { continue }
+            let .Some(sim) = e.sim else { continue }
+            for on_hit in [true, false] {
+                let .Some(event) = (if on_hit { sim.on_hit } else { sim.on_death }) else { continue }
+                if sims.on_gpu[i] == sims.on_gpu[event.layer] { continue }
+                sims.on_gpu[i] = false
+                sims.on_gpu[event.layer] = false
+                changed = true
+            }
+        }
+    }
+}
+
+/// The most of the simulated layer at `index` alive at once: its own spawns, or what the events into it may spawn.
+priv fn capacity_of(effect: Effect, index: u64, layer: Layer, e: Emitter, most: u64) -> u32 {
+    let spawned: f32 = 0.0
+    for l in effect.layers {
+        let .Sprites(parent) = l.what else { continue }
+        let .Some(sim) = parent.sim else { continue }
+        for on_hit in [true, false] {
+            let .Some(event) = (if on_hit { sim.on_hit } else { sim.on_death }) else { continue }
+            if event.layer != index { continue }
+            let hits: f32 = if on_hit { event.hits.to_f32() } else { 1.0 }
+            spawned += alive_of(effect, l, parent) * hits * event.count.to_f32() * event.chance
+        }
+    }
+    let lives = (e.life.most + e.rest()) / e.life.most.max(1e-3)
+    ((alive_of(effect, layer, e) + spawned) * lives.min(3.0) * 1.15 + 8.0).min(most.to_f32()).to_u32()
+}
+
+/// About how many of `p` are alive at `age` (`capacity` at most): its burst and rate as the closed form spawns them
+/// over its longest life (resting included), or, spawned by events, half its range while what spawns it may be alive.
+/// What the fill budget and the cost weigh it by.
+priv fn alive_now(effect: Effect, e: Emitter, p: PlayedSim, age: f32, capacity: u32) -> f32 {
+    let lives = e.life.most + e.rest()
+    let t = age - p.start
+    if t < 0.0 { return 0.0 }
+    let own: f32 = 0.0
+    if p.burst > 0 || p.rate > 0.0 {
+        let spawning = t.min(p.end - p.start).max(0.0)
+        own = (if t <= lives { p.burst.to_f32() } else { 0.0 }) + p.rate * (spawning - (t - lives).max(0.0)).max(0.0)
+    } else if t <= effect.reach() {
+        own = capacity.to_f32() * 0.5
+    }
+    own.min(capacity.to_f32())
+}
+
+/// An instance's simulation of `effect` handed to the GPU for this frame: its ranges of the pool (taken when it
+/// starts, cleared when it starts again), the particles born over its steps (each into its slot), its layers' records
+/// with their steps, how each is drawn, its ground's grid.
+priv fn hand_over<S: Surroundings>(
+    effect: Effect, instance: Instance, around: S, quality: Quality, basis: Basis, values: Values, mut sims: Sims,
+) {
+    if !sims.on_gpu.contains(true) { return }
+    gather_sims(effect, instance, quality, basis, values, sims.on_gpu, true, mut sims.playing)
+    let key = RunKey { effect: instance.effect, seed: instance.seed }
+    let at: u64 = 0
+    while at < sims.gpu.runs.len() && sims.gpu.runs[at].key != key { at += 1 }
+    if at == sims.gpu.runs.len() { sims.gpu.runs.push(sims.gpu.spare.try_pop() ?? GpuRun {}) }
+    // (Taken out while it is worked on, so that the frame's lists can be added to beside it.)
+    let run = std.mem.replace(mut sims.gpu.runs[at], GpuRun {})
+    let handed = sims.gpu.begin(effect, instance, sims.playing, key, mut run)
+    if !handed { sims.skipped += 1 } else {
+        sims.gpu.give_births(effect, instance, around, basis, sims.playing, mut run, mut sims.dropped)
+        sims.gpu.give_layers(effect, instance, around, quality, values, sims.playing, mut run)
+    }
+    sims.gpu.runs[at] = run
+}
+
+/// Its ranges, taken once, and where it starts from. False where the pool has no room left: it is not simulated this
+/// frame.
+fn GpuSims.begin(
+    mut gpu: GpuSims, effect: Effect, instance: Instance, playing: Vec<PlayedSim>, key: RunKey, mut run: GpuRun,
+) -> bool {
+    if run.key != key || run.ranges.len() != effect.layers.len() {
+        gpu.free_run(mut run)
+        for _ in 0..effect.layers.len() {
+            run.ranges.push(ig.render.SimClear { first: 0, count: 0 })
+            run.spawned.push(0)
+        }
+        run.key = key
+        run.tick = NOT_BEGUN
+    }
+    run.seen = true
+    for p in playing {
+        if run.ranges[p.index].count > 0 { continue }
+        let .Sprites(e) = effect.layers[p.index].what else { continue }
+        let count = capacity_of(effect, p.index, effect.layers[p.index], e, p.most)
+        let range = take_range(
+            mut gpu.free, in_blocks(if count > ig.render.SIM_BLOCK { count } else { ig.render.SIM_BLOCK }),
+        ) ?? return false
+        run.ranges[p.index] = range
+        gpu.clears.push(range)
+        run.tick = NOT_BEGUN
+    }
+    if run_span(effect, instance.age, run.tick, playing).1 is .Some(first) {
+        for range in run.ranges { if range.count > 0 { gpu.clears.push(range) } }
+        for count in mut run.spawned { count = 0 }
+        run.tick = first
+    }
+    true
+}
+
+/// How many steps a run is behind an age, as many as a frame runs.
+priv fn steps_to(age: f32, tick: i64) -> u32 {
+    let behind = (age / STEP).floor().to_i64() - tick
+    if behind < 0 {
+        0
+    } else if behind > ig.render.MAX_SIM_STEPS.to_i64() {
+        ig.render.MAX_SIM_STEPS.to_u32()
+    } else {
+        behind.to_u32()
+    }
+}
+
+/// Its births over its steps, each into the next slot of its range's ring.
+fn GpuSims.give_births<S: Surroundings>(
+    mut gpu: GpuSims, effect: Effect, instance: Instance, around: S, basis: Basis, playing: Vec<PlayedSim>,
+    mut run: GpuRun, mut dropped: u32,
+) {
+    let start = run.tick.to_f32() * STEP
+    for p in playing {
+        let .Sprites(e) = effect.layers[p.index].what else { continue }
+        let range = run.ranges[p.index]
+        for k in 0..steps_to(instance.age, run.tick) {
+            let t0 = start + k.to_f32() * STEP
+            gpu.born.clear()
+            spawn_kept(instance, around, basis, e, p, t0, t0 + STEP, mut gpu.born, mut dropped)
+            for b in gpu.born {
+                let slot = range.first + (run.spawned[p.index] % range.count.to_u64()).to_u32()
+                run.spawned[p.index] += 1
+                gpu.births.push(ig.render.SimBirth { slot, particle: b.p })
+            }
+        }
+    }
+}
+
+/// Its layers' records, their events naming the frame's layers, and how each is drawn, over its ground's grid.
+fn GpuSims.give_layers<S: Surroundings>(
+    mut gpu: GpuSims, effect: Effect, instance: Instance, around: S, quality: Quality, values: Values,
+    playing: Vec<PlayedSim>, mut run: GpuRun,
+) {
+    let steps = steps_to(instance.age, run.tick)
+    let ground_at = gpu.heights.len().to_u32()
+    let ground = gpu.give_ground(effect, instance, around, playing)
+    let base = gpu.layers.len().to_u32()
+    for p in playing {
+        let .Sprites(e) = effect.layers[p.index].what else { continue }
+        let range = run.ranges[p.index]
+        gpu.layers.push(ig.render.VfxSimLayer {
+            first: range.first, capacity: range.count, start: run.tick.to_f32() * STEP, steps, ground, ground_at
+            on_hit: among(p.record.on_hit, playing, base), on_death: among(p.record.on_death, playing, base), ..p.record
+        })
+        let curves = gpu.rows.len().to_u32()
+        gpu.rows.push(curves_row(e))
+        gpu.rows.push(colors_row(e.color, values))
+        let at = (run.tick + steps.to_i64()).to_f32() * STEP
+        let shares = effect.layers[p.index].role.shares(quality, instance.keep)
+        let there = effect.layers[p.index].role.shares(quality, 1.0).present
+        let gone = e.held && instance.age > instance.until
+        gpu.looks.push(ig.render.VfxSimLook {
+            at, keep: if gone { 0.0 } else { unit_of(shares.drawn / there) }, curves, colors: curves + 1
+            count: alive_now(effect, e, p, instance.age, range.count), ..sim_look(e, p, instance)
+        })
+    }
+    if steps > gpu.steps { gpu.steps = steps }
+    run.tick += steps.to_i64()
+}
+
+/// An event's spawn naming its layer among the frame's (`base` its instance's first).
+priv fn among(events: ig.render.SimEvents, playing: Vec<PlayedSim>, base: u32) -> ig.render.SimEvents {
+    let at = playing.find_index({ p => p.index.to_u32() == events.layer })
+    let layer = match at { .Some(i) => base + i.to_u32(), .None => ig.render.NO_LAYER }
+    ig.render.SimEvents { layer, ..events }
+}
+
+/// A row of a gradient's colours over a life.
+priv fn colors_row(color: Gradient, values: Values) -> ig.render.VfxRow {
+    let row = ig.render.VfxRow { samples: [ig.math.Vec4 {}; 32] }
+    for i in 0..ig.render.ROW {
+        row.samples[i] = ig.render.extended(color.at(i.to_f32() / (ig.render.ROW - 1).to_f32(), values.colors), 1.0)
+    }
+    row
+}
+
+/// How a simulated layer is drawn, but for where its frame stands. A trail is drawn as a streak along its flight, as
+/// long as it.
+priv fn sim_look(e: Emitter, p: PlayedSim, instance: Instance) -> ig.render.VfxSimLook {
+    let streak = if e.trail is .Some(trail) { trail.length * 0.45 } else { 0.0 }
+    // What the order and the budget weigh: how big they are on the whole while they are seen.
+    let sizes: f32 = 0.0
+    let shown: f32 = 0.0
+    for i in 0..16 {
+        let u = i.to_f32() / 15.0
+        if e.alpha.at(u) > 0.0 { sizes += e.size.at(u); shown += 1.0 }
+    }
+    let look = ig.render.VfxSimLook {
+        age: instance.age, at: 0.0, intensity: p.intensity, flat: if e.flat { 1 } else { 0 },
+        stretch: e.stretch.max(streak)
+        param: e.param ?? -1.0, size_random: e.size_random.pair(), spin: e.spin.pair(), spin_rate: e.spin_rate.pair()
+        scale: p.scale, lit: 0.0, centre: instance.origin.add(p.offset), curves: 0, colors: 0, count: 0.0
+        size_mean: sizes / shown.max(1.0) * 0.5 * (e.size_random.least + e.size_random.most) * p.scale
+    }
+    match e.look {
+        .Particle(sprite) => look.sprite = sprite,
+        .Book(book) => {
+            let frames = book.frames.to_f32()
+            look.kind = .Sprites
+            look.book = book.book
+            look.ramp = book.ramp.to_f32()
+            look.lit = e.lit
+            if e.soft is .Some(soft) { look.soft = soft * p.scale }
+            match e.frames {
+                .Life => look.frame_span = if book.looped { frames } else { frames - 1.0 },
+                .Rate(fps) => {
+                    look.fps = fps
+                    look.frame_span = if book.looped { frames } else { 0.0 }
+                },
+            }
+        },
+        _ => {},
+    }
+    look
+}
+
+/// A grid of the ground's heights round an instance, as far as its particles fly: its corner's x and z, a cell's
+/// side, and the cells a side (all 0 where there is no ground to know).
+fn GpuSims.give_ground<S: Surroundings>(
+    mut gpu: GpuSims, effect: Effect, instance: Instance, around: S, playing: Vec<PlayedSim>,
+) -> ig.math.Vec4 {
+    if !Surroundings.grounded(around) { return ig.math.Vec4 {} }
+    let reach: f32 = 2.0
+    for p in playing {
+        let .Sprites(e) = effect.layers[p.index].what else { continue }
+        reach = reach.max(e.speed.most * p.scale * e.life.most.min(2.0) + e.radius * p.scale)
+    }
+    reach = reach.min(40.0)
+    let n = ig.render.GROUND_CELLS
+    let cell = 2.0 * reach / (n - 1).to_f32()
+    let x0 = instance.origin.x - reach
+    let z0 = instance.origin.z - reach
+    for iz in 0..n {
+        for ix in 0..n {
+            let height = Surroundings.height(around, x0 + ix.to_f32() * cell, z0 + iz.to_f32() * cell)
+            gpu.heights.push(if height.is_finite() { height } else { -1e30 })
+        }
+    }
+    ig.math.Vec4 { x: x0, y: z0, z: cell, w: n.to_f32() }
+}
+
+/// The speed a flight is judged at, metres a second (a projectile's).
+priv const FLIGHT_SPEED: f32 = 30.0
+/// How many of an emitter's particles are alive at once at its fullest, before any thinning: its burst and what its
+/// rate lays down in its longest life (or its window, if that is shorter), no more than its cap.
+priv fn alive_of(effect: Effect, layer: Layer, e: Emitter) -> f32 {
+    let window = layer.end.min(effect.duration) - layer.start
+    let count = e.burst.to_f32() + (e.rate + e.per_metre * FLIGHT_SPEED) * e.life.most.min(window)
+    if e.most > 0 { count.min(e.most.to_f32()) } else { count }
+}

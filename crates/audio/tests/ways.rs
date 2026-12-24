@@ -506,6 +506,17 @@ fn a_far_way_round_arrives_later() {
     assert!(heard > straight + 0.006, "{heard} s");
 }
 
+#[test]
+fn a_hole_narrower_than_the_way_keeps_clear_of_has_a_way_through_its_middle() {
+    // Its edges are kept 0.3 m clear of, more than there is on either side of its middle.
+    for cm in 1..=60 {
+        let wide = cm as f32 * 0.01;
+        let hole = Opening { hole: [[0.1, 0.0, -0.001], [0.1 + wide, 2.0, 0.001]], room: None };
+        let through = hole.through([5.0, 1.0, -4.0], [9.0, 1.0, 4.0]);
+        assert!((through[0] - 0.1 - wide * 0.5).abs() < 1e-5, "{wide} m wide: {through:?}");
+    }
+}
+
 fn command_plays(words: &[u32]) -> bool {
     let mut at = 0;
     while at < words.len() {

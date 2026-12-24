@@ -1,0 +1,432 @@
+/// What effects cost: what is measured of a frame, what that takes a GPU, the budgets it is held to, and what an
+/// instance is charged over its life.
+namespace ig.vfx
+
+/// So many screens of fill, distortion and a volume's box (its rays taking half a step and a twentieth of a march
+/// towards the sun a step of the setting), and lights.
+priv fn cost_of(fill: f32, distortion: f32, march: f32, lights: u32) -> Cost {
+    Cost {
+        fill, distortion, distortions: if distortion > 0.0 { 1 } else { 0 }, march, march_steps: march * 0.5
+        march_sun: march * 0.05, volumes: if march > 0.0 { 1 } else { 0 }, lights
+    }
+}
+priv const DEAREST: Renderer = Renderer { volumes: true, fog: true, decals: true }
+priv const WIDE: f32 = 16.0 / 9.0
+
+// ---- What a cost takes a GPU ----
+
+test "what covers the picture costs by its pixels, and what is counted does not" {
+    let high = GpuModel.of(.High)
+    let one = high.ms(cost_of(1.0, 0.0, 0.0, 0)).total()
+    // A screen of fill at 1080p: about a quarter of a millisecond, twice as dear on twice the pixels.
+    assert close_to(one, 0.1149 * 2.0736, 1e-4)
+    assert close_to(high.at((2 * 1920, 1080)).ms(cost_of(1.0, 0.0, 0.0, 0)).total() / one, 2.0, 1e-3)
+    // Ribbon points and simulated particles are nearly free: not counted.
+    assert high.ms(Cost { points: 5000, particles: 2000 }).total() == 0.0
+    // Below `high` no distortion and no volume is drawn: none is counted.
+    assert GpuModel.of(.Medium).ms(cost_of(0.0, 1.0, 0.5, 0)).total() == 0.0
+}
+
+test "a lit surface is dearer than a glowing one" {
+    let high = GpuModel.of(.High)
+    let glowing = high.ms(Cost { surfaces: 1.0 }).surfaces
+    let lit = high.ms(Cost { surfaces: 1.0, surfaces_lit: 1.0 }).surfaces
+    let half = high.ms(Cost { surfaces: 1.0, surfaces_lit: 0.5 }).surfaces
+    assert lit > glowing * 1.3 && close_to(half, 0.5 * (glowing + lit), 1e-6)
+}
+
+test "distortion, volumes and marks pay once a frame besides what they cover" {
+    let max = GpuModel.of(.Max)
+    let some = cost_of(0.0, 0.5, 0.2, 1)
+    let ms = max.ms(some)
+    assert ms.once > 0.0 && ms.distortion > 0.0 && ms.volumes > 0.0 && ms.lights > 0.0
+    assert close_to(ms.once, max.once(some), 1e-6) && close_to(ms.total() - ms.each(), ms.once, 1e-6)
+    assert ms.dearest().0 == .Once && ms.dearest().1 == ms.once
+    let marked = max.ms(Cost { decals: 2 })
+    assert marked.decals > 0.0 && close_to(marked.once, max.decals_on * max.megapixels(), 1e-6)
+    // The volumes' depth and upsample are cut to the pixels they cover: a small one pays little more than their pass,
+    // one filling the picture all of it, and no more past that.
+    let once: Vec<f32> = [max.once(cost_of(0.0, 0.0, march, 0)) for march in [0.01f32, 1.0, 3.0]]
+    let pass = max.march_on * max.megapixels()
+    assert once[0] < pass * 1.1 && once[1] > pass * 2.0 && close_to(once[2], once[1], 1e-6)
+}
+
+test "a volume is priced by the steps its rays really take" {
+    let high = GpuModel.of(.High)
+    let half = half_pixels(high.drawn)
+    // Within the budget, the setting's steps.
+    let small = high.march(cost_of(0.0, 0.0, 0.1, 0))
+    let towards = ig.render.VolumeDetail.Lean.steps().1.to_f32()
+    assert close_to(small.steps, 0.05 * half * MARCH_STEPS, small.steps * 1e-4)
+    assert close_to(small.sun, 0.005 * half * MARCH_STEPS * towards, small.sun * 1e-4)
+    // Past it a volume covering more takes no more steps, and costs more only by its pixels' own...
+    let (some, more) = (cost_of(0.0, 0.0, 0.8, 0), cost_of(0.0, 0.0, 1.2, 0))
+    assert close_to(high.march(some).steps, high.march(more).steps, high.march(more).steps * 1e-4)
+    assert high.ms(more).volumes > high.ms(some).volumes
+    // ...far past it, the least share of them the renderer marches with (never fewer than four).
+    let huge = high.march(cost_of(0.0, 0.0, 40.0, 0))
+    let least = (MARCH_STEPS * high.volumes.plan(40.0 * half).share).max(4.0)
+    assert least < MARCH_STEPS * 0.2 && close_to(huge.steps, 20.0 * half * least, huge.steps * 1e-4)
+    // Nothing marched: nothing taken.
+    assert high.march(Cost {}) == March {} && GpuModel.of(.Low).march(cost_of(0.0, 0.0, 0.5, 0)) == March {}
+}
+
+test "soft particles cost full resolution where flipbooks cost half" {
+    let books = Cost { fill: 1.0, sprites: 1 }
+    let soft = Cost { fill_full: 1.0, ..books }
+    for quality in [Quality.Low, Quality.Medium] {
+        let .Some(rtx) = GpuModel.on(.Rtx3080Laptop, quality) else { break }
+        assert close_to(rtx.ms(soft).fill / rtx.ms(books).fill, 4.0, 0.05)
+    }
+    let high = GpuModel.of(.High)
+    assert close_to(high.ms(soft).fill, high.ms(books).fill, 1e-6)
+    // On the Intel UHD at `low`, a screen of particles costs two and a half times a flipbook's.
+    let low = GpuModel.of(.Low)
+    let ratio = low.ms(soft).fill / low.ms(books).fill
+    assert ratio > 1.5 && ratio < 3.0
+}
+
+test "low is held on the weak GPU it is for" {
+    let low = GpuModel.of(.Low)
+    let fill = cost_of(1.0, 0.0, 0.0, 0)
+    assert low.gpu == .IntelUhd && GpuModel.on(.IntelUhd, .Max) is .None
+    let .Some(rtx) = GpuModel.on(.Rtx3080Laptop, .Low) else { assert false; return }
+    assert low.ms(fill).total() > 20.0 * rtx.ms(fill).total()
+    assert Gpu.named("Intel(R) UHD Graphics (Dx12)") == .Some(.IntelUhd)
+    assert Gpu.named("NVIDIA GeForce RTX 3080 Laptop GPU (Dx12)") == .Some(.Rtx3080Laptop)
+    assert Gpu.named("rtx-3080-laptop") == .Some(.Rtx3080Laptop) && Gpu.named("AMD Radeon") is .None
+}
+
+test "at a bigger picture what covers it costs by its pixels, and the march less" {
+    for quality in QUALITIES { assert GpuModel.of(quality).drawn == quality.picture() }
+    let high = GpuModel.of(.High)
+    let big = high.at((3840, 2160))
+    let fill = cost_of(1.0, 0.0, 0.0, 1)
+    assert close_to(big.ms(fill).total() / high.ms(fill).total(), 4.0, 1e-3)
+    let near = cost_of(0.0, 0.0, 0.4, 0)
+    let ratio = big.ms(near).volumes / high.ms(near).volumes
+    assert ratio > 1.0 && ratio < 4.0
+}
+
+test "what is over a budget is said" {
+    let budgets: Vec<(u32, u32, f32)> = [(b.points, b.volumes, b.march) for b in [Budget.of(q) for q in QUALITIES]]
+    assert budgets == [(200u32, 0u32, 0.0f32), (400, 0, 0.0), (800, 3, 1.5), (1200, 4, 2.5)]
+    let said = Cost { points: 900, volumes: 5, march: 3.0 }.over(Budget.of(.High))
+    for start in [
+        "900 ribbon points, over 800: ", "5 volumes, over 3: ", "3.00 screens of volume marched, over 1.5: "
+    ] {
+        assert said.any { why => why.starts_with(start) }
+    }
+    let low = Cost { volumes: 3, march: 0.1 }.over(Budget.of(.Low))
+    assert low.any { why => why.contains("3 volumes where none are drawn") }
+    // Ribbons are counted by their points.
+    assert Cost { ribbons: 100 }.over(Budget.of(.Low)).is_empty()
+}
+
+// ---- What a frame costs ----
+
+/// What one volume costs, seen from the reference eye.
+priv fn marched_alone(volume: ig.render.VfxVolume) -> Cost {
+    measure(Output { volumes: [volume] }, reference_eye(REFERENCE), WIDE)
+}
+priv fn boxed(at: ig.math.Vec3, half: ig.math.Vec3) -> ig.math.Mat4 {
+    ig.math.Mat4 {
+        x: vec4(half.x, 0.0, 0.0, 0.0), y: vec4(0.0, half.y, 0.0, 0.0), z: vec4(0.0, 0.0, half.z, 0.0)
+        w: vec4(at.x, at.y, at.z, 1.0)
+    }
+}
+
+test "a volume costs a pixel what the shader steps through, not its box" {
+    let transform = boxed(vec(0.0, 2.0, 0.0), vec(3.0, 1.5, 3.0))
+    // A storm cloud's belly (as `nue-thunder-cry`'s), its gas in a ring, a dense burst of fire, and it black.
+    let thin = ig.render.VfxVolume {
+        transform, shape: .Ball, density: 0.26, albedo: vec(0.24, 0.24, 0.27), billows: 2.4, rounded: 0.85,
+        erosion: 0.0, warp: 0.5
+    }
+    let dense = ig.render.VfxVolume {
+        transform, shape: .Ball, density: 9.0, albedo: vec(0.13, 0.12, 0.11), billows: 2.1, rounded: 1.0, erosion: 0.05
+        warp: 0.5, edge: 0.12, hollow: 0.0, param: 1.0
+    }
+    let belly = marched_alone(thin)
+    let ring = marched_alone(ig.render.VfxVolume { shape: .Ring, edge: 0.6, hollow: 0.0, param: 0.25, ..thin })
+    let fireball = marched_alone(dense)
+    let soot = marched_alone(ig.render.VfxVolume { albedo: ig.math.Vec3.ZERO, ..dense })
+    // The same box, the same pixels covered.
+    assert belly.march > 0.01
+    for c in [fireball, soot, ring] { assert close_to(c.march, belly.march, 1e-5) }
+    // About as many steps (the fireball's surface sought, then stepped under finely), but every step of the belly's
+    // marches towards the sun, the fireball's only until it is opaque.
+    let sunlit = belly.march_sun / belly.march
+    assert sunlit > 3.0 * fireball.march_sun / fireball.march && sunlit > 0.05 && belly.march_steps < belly.march
+    // Black soot gives no light back, and the hole in a ring is not marched.
+    assert soot.march_sun == 0.0 && ring.march_steps < 0.6 * belly.march_steps
+    // So a sunlit cloud costs several times a fireball of its size.
+    let high = GpuModel.of(.High)
+    assert high.ms(belly).volumes > 2.0 * high.ms(fireball).volumes
+}
+
+test "from inside a cloud every pixel is marched" {
+    let transform = boxed(vec(0.0, 1.6, REFERENCE), vec(20.0, 6.0, 20.0))
+    let around = marched_alone(
+        ig.render.VfxVolume { transform, shape: .Ball, density: 0.8, albedo: vec(0.08, 0.08, 0.08) }
+    )
+    assert close_to(around.march, 1.0, 1e-5) && around.march_steps > 0.1 && around.march_sun > 0.05
+}
+
+/// What one soft particle of a radius, drawn out along x, costs seen from straight before it.
+priv fn seen_alone(sprite: ig.render.Sprite, size: f32, stretch: f32, emits: f32) -> Cost {
+    let particle = ig.render.Particle {
+        center: vec(0.0, 1.0, 0.0), size, color: ig.math.Vec3.ONE, opacity: 0.5, stretch: vec(stretch, 0.0, 0.0), sprite
+        param: 0.0, emits
+    }
+    let eye = ig.render.Camera { eye: vec(0.0, 1.0, REFERENCE), ..reference_eye(REFERENCE) }
+    measure(Output { particles: [particle] }, eye, WIDE)
+}
+
+test "a soft particle is measured by its quad, drawn at full resolution, and weighed by its sprite" {
+    let (round, streak) = (seen_alone(.Spark, 0.05, 0.0, 1.0), seen_alone(.Spark, 0.05, 2.0, 1.0))
+    // Two metres long, a tenth wide: its area 0.1 x 2.1 square metres, not 2.1 x 2.1.
+    assert close_to(streak.fill / round.fill, 2.1 / 0.1, 0.5)
+    assert streak.fill > 0.0 && close_to(streak.fill_full, streak.fill, 1e-7)
+    // A puff's noise most, lit by the scene dearer; a glow, then a spark, far less.
+    let (lit, puff) = (seen_alone(.Puff, 0.5, 0.0, 0.0).fill, seen_alone(.Puff, 0.5, 0.0, 1.0).fill)
+    let glow = seen_alone(.Glow, 0.5, 0.0, 0.0).fill
+    assert lit > puff * 1.5 && puff > glow * 2.0
+    assert close_to(lit / glow, particle_weight(.Puff, 0.0) / particle_weight(.Glow, 0.0), 1e-3)
+    assert particle_weight(.Spark, 1.0) < 0.1 * particle_weight(.Puff, 1.0)
+}
+
+test "what lies flat is measured as it is seen" {
+    let eye = reference_eye(REFERENCE)
+    let upright = ig.render.VfxSprite.new(0, vec(0.0, 0.01, 0.0), 1.0)
+    let lying = ig.render.VfxSprite { axis: ig.math.Vec3.UP, flat: true, ..upright }
+    // Seen from 1.6 m up, 12 m off: foreshortened.
+    let faced = measure(Output { sprites: [upright] }, eye, WIDE).fill
+    let laid = measure(Output { sprites: [lying] }, eye, WIDE).fill
+    assert laid > 0.0 && laid < 0.25 * faced
+    let materials = [ig.render.VfxMaterial { layer: 0, channel: 0, ramp: 0, emissive: 1.0 }]
+    // A band from 24 to 30 m round the stage's middle, the eye 12 m from it: only the far side of the ring, at a graze.
+    let ring = ig.render.VfxMesh {
+        shape: .Band, transform: boxed(ig.math.Vec3.ZERO, vec(30.0, 1.0, 30.0)), material: 0, params: vec(1.0, 0.8, 0.0)
+    }
+    let round = measure(Output { materials: materials.to_vec(), meshes: [ring] }, eye, WIDE).surfaces
+    assert round > 0.0 && round < 0.1
+    // A disc 1.5 m across facing the eye (lying in its xz, turned up): as its bounding square.
+    let r: f32 = 1.5
+    let turned = ig.math.Mat4 {
+        x: vec4(r, 0.0, 0.0, 0.0), y: vec4(0.0, 0.0, r, 0.0), z: vec4(0.0, -r, 0.0, 0.0), w: vec4(0.0, 1.6, 0.0, 1.0)
+    }
+    let disc = ig.render.VfxMesh { shape: .Disc, transform: turned, material: 0, params: ig.math.Vec3.ZERO }
+    let covered = measure(Output { materials: materials.to_vec(), meshes: [disc] }, eye, WIDE).surfaces
+    assert close_to(covered / (0.6 * Eye.of(eye, WIDE).screens(vec(0.0, 1.6, 0.0), r)), 1.0, 0.05)
+}
+
+/// The screens' worth of a ring `wide` metres across its middle, revealed over so many `turns`.
+priv fn wound(turns: f32, wide: f32) -> f32 {
+    let materials = [ig.render.VfxMaterial { layer: 0, channel: 0, ramp: 0, emissive: 1.0 }]
+    let ring = ig.render.VfxMesh {
+        shape: .Band, transform: boxed(ig.math.Vec3.ZERO, vec(wide, 1.0, wide)), material: 0
+        params: vec(1.0, 0.8, 0.0), reveal: ig.math.Vec2 { x: 0.0, y: turns }
+    }
+    measure(Output { materials: materials.to_vec(), meshes: [ring] }, reference_eye(REFERENCE), WIDE).surfaces
+}
+test "a ring wound many times round is measured whole, however often the picture's edges cut it" {
+    // Followed in as many steps, eight turns are a triangle laid eight times over, and sixteen the same the other way
+    // round; every one of its sides ends off the picture.
+    for wide in [10.0f32, 14.0, 18.0] {
+        let eight = wound(8.0, wide)
+        assert eight > 0.0 && close_to(wound(16.0, wide) / eight, 1.0, 1e-3)
+    }
+}
+
+test "a ribbon is measured by its area, its width whole" {
+    provide { std.sys.SystemFs } {
+        let out = plainly(made()?, "strip", 0.5)?
+        let points = points_of(out, 0)
+        // Each piece as long as it is and as wide as its points are on the mean.
+        let area: f32 = 0.0
+        for i in 1..points.len() {
+            let (p, q) = (points[i - 1], points[i])
+            area += p.position.distance(q.position) * (p.width + q.width) * 0.5
+        }
+        let middle = points[0].position.lerp(points[points.len() - 1].position, 0.5)
+        let eye = ig.render.Camera {
+            eye: middle.add(vec(0.0, 0.0, REFERENCE)), target: middle, ..reference_eye(REFERENCE)
+        }
+        let square = ig.render.VfxSprite.new(0, middle, 0.5 * area.sqrt())
+        // (A surface weighs 0.6 a screen, a lit flipbook 0.8.)
+        let strip = measure(out, eye, WIDE).surfaces / 0.6
+        let sprite = measure(Output { sprites: [square] }, eye, WIDE).fill / 0.8
+        assert area > 0.5 && strip > 0.0 && close_to(strip / sprite, 1.0, 0.05)
+    }
+}
+
+test "volumes and debris are counted, dearer as the eye comes near" {
+    provide { std.sys.SystemFs } {
+        let library = made()?
+        let out = handed(library, standing_at(library, "gates", 0.5)?, Nowhere {}, .High, Renderer { volumes: true })
+        let far = ig.render.Camera {
+            eye: vec(0.0, 1.0, 20.0), target: vec(0.0, 1.0, 0.0), fov_y: 1.0, near: 0.1, far: 100.0
+        }
+        let cost = measure(out, far, 1.6)
+        assert cost.volumes == 3 && cost.march > 0.01 && cost.march < 1.0 && cost.over(Budget.of(.High)).is_empty()
+        assert measure(out, ig.render.Camera { eye: vec(0.0, 1.0, 3.0), ..far }, 1.6).march > cost.march * 5.0
+        assert measure(plainly(library, "gates", 0.5)?, far, 1.6).volumes == 0
+        let thrown = handed(library, standing_at(library, "rubble", 0.15)?, LevelGround {}, .Max, Renderer {})
+        let rubble = measure(thrown, far, 1.6)
+        assert rubble.debris == 24 && rubble.triangles == 24 * 400
+    }
+}
+
+test "what a fireball costs is counted, and its fill grows as the eye comes near" {
+    provide { std.sys.SystemFs } {
+        let library = made()?
+        let at = Instance {
+            velocity: vec(0.0, 0.0, 10.0), origin: vec(0.0, 1.0, 5.0), ..standing_at(library, "fireball", 0.5)?
+        }
+        let out = handed(library, at, Nowhere {}, .High, Renderer {})
+        let from = ig.render.Camera { eye: vec(0.0, 1.5, 15.0), target: at.origin, fov_y: 1.0, near: 0.1, far: 100.0 }
+        let far = measure(out, from, 1.6)
+        assert far.sprites == 3 && far.particles == out.particles.len().to_u32() && far.ribbons == 1 && far.meshes == 1
+        assert far.lights == 1 && far.materials == 2 && far.fill > 0.0
+        let near = measure(out, ig.render.Camera { eye: vec(0.0, 1.5, 8.0), ..from }, 1.6)
+        assert near.fill > far.fill * 2.0 && near.surfaces > far.surfaces
+        // Behind the eye: nothing covers the picture.
+        assert measure(out, ig.render.Camera { target: vec(0.0, 1.5, 30.0), ..from }, 1.6).fill == 0.0
+    }
+}
+
+// ---- What an instance is charged over its life ----
+
+test "an instance is priced by how big it looks, up to a limit" {
+    let tan = ig.math.tan(REFERENCE_FOV * 0.5)
+    assert close_to(grown(1.0, REFERENCE, tan), 1.0, 1e-5) && close_to(grown(1.0, REFERENCE * 2.0, tan), 0.25, 1e-5)
+    assert close_to(grown(2.0, REFERENCE * 2.0, tan), 1.0, 1e-5)
+    // From inside it covers the picture, no more.
+    assert grown(1.0, 0.2, tan) == NEAREST
+    let price = Price {
+        always: cost_of(0.5, 0.1, 0.0, 1), whole: cost_of(0.0, 0.0, 0.05, 0), thinned: cost_of(0.6, 0.0, 0.0, 0)
+    }
+    let far = price.scaled(0.25)
+    assert close_to(far.thinned.fill, 0.15, 1e-6) && close_to(far.whole.march, 0.0125, 1e-6) && far.always.lights == 1
+    assert price.all().less(price.always) == price.whole.plus(price.thinned)
+}
+
+/// What `name` costs over its life at `high`.
+priv fn curve_of(library: Library, name: str) -> CostCurve fails { Wrong } {
+    bake(library, standing_at(library, name, 0.0)?.effect, .High, DEAREST) ?? fail Wrong { because: "no such effect" }
+}
+/// What it charges an instance `age` seconds old seen as from the reference eye.
+priv fn charged(curve: CostCurve, age: f32) -> Price { curve.at(age, 1.0, GpuModel.of(.High)) }
+
+test "what a keep draws whatever it is and what it thins are priced apart" {
+    provide { std.sys.SystemFs } {
+        let library = made()?
+        let price = charged(curve_of(library, "burst")?, 0.5)
+        assert price.always.particles == 4 && price.always.meshes == 0 && price.always.fill > 0.0
+        assert price.whole.particles == 0 && price.whole.meshes == 1 && price.whole.surfaces > 0.0
+            && price.whole.fill == 0.0
+        assert price.thinned.particles == 40 && price.thinned.meshes == 0
+        assert close_to(price.thinned.fill / price.always.fill, 10.0, 0.5)
+        // All of it is what the effect played whole hands over.
+        let whole = measure(plainly(library, "burst", 0.5)?, reference_eye(REFERENCE), WIDE)
+        assert price.all().particles == whole.particles && price.all().meshes == whole.meshes
+        // An effect all of whose layers are gameplay leaves the budget nothing to share.
+        let most = curve_of(library, "core")?.most
+        assert most.always.fill > 0.0 && most.whole == Cost {} && most.thinned == Cost {}
+    }
+}
+
+test "a curve baked a few samples at a time is the one baked whole" {
+    provide { std.sys.SystemFs } {
+        let library = made()?
+        let id = standing_at(library, "core", 0.0)?.effect
+        let .Some(baking) = Baking.of(library, id, .High, DEAREST) else { assert false; return }
+        for _ in 0..(SAMPLES + 2) / 3 - 1 { assert baking.step(library, 3) is .None }
+        assert baking.effect == id && baking.step(library, 3) == .Some(curve_of(library, "core")?)
+    }
+}
+
+test "an instance is priced by where it is in its life, looking ahead" {
+    provide { std.sys.SystemFs } {
+        let library = made()?
+        let curve = curve_of(library, "late")?
+        // Over its life: its window and its last sparks' life after it.
+        assert curve.ends && curve.samples.len() == SAMPLES && curve.ahead.len() == SAMPLES
+        assert close_to(curve.every, effect_of(library, "late")?.span() / (SAMPLES - 1).to_f32(), 1e-6)
+        // Its flash, from 1.5 s to 1.7: charged a little before it comes, freed once it has passed.
+        let flashes: [(f32, u32); 4] = [(0.3, 0), (1.5 - AHEAD + curve.every, 1), (1.6, 1), (1.85, 0)]
+        for (age, many) in flashes { assert charged(curve, age).whole.meshes == many }
+        assert curve.most.whole.meshes == 1
+        // Within a sample the price holds; past the end of its life, what is left of it there.
+        assert charged(curve, curve.every * 4.0 + 0.001) == charged(curve, curve.every * 5.0 - 0.001)
+        assert charged(curve, 9.0) == curve.samples[SAMPLES - 1]
+        // Its gameplay sparks are there all along (from the first sample after it starts).
+        for k in 1..SAMPLES { assert curve.samples[k].always.particles > 0 }
+    }
+}
+
+test "looking ahead, an instance is charged its dearest moment whole, as big as it looks" {
+    provide { std.sys.SystemFs } {
+        let curve = curve_of(made()?, "flash_then_smoke")?
+        let model = GpuModel.of(.High)
+        // At 0.1 s its window holds the lamp's last moments and the smoke's first.
+        let age: f32 = 0.1
+        let k = (age / curve.every).to_u64()
+        let end = less(k + more((AHEAD / curve.every).ceil().to_u64(), 1) + 1, SAMPLES)
+        let (window, apart) = (Price {}, Price {})
+        for i in k..end {
+            window = window.most(curve.samples[i])
+            apart = apart.most(curve.near[i])
+        }
+        assert window.whole.lights == 1 && window.thinned.particles == 30
+        let (far, near) = (curve.at(age, 0.01, model), curve.at(age, NEAREST, model))
+        // Far off, the lamp's moment; near, the smoke's; each a moment's price whole.
+        assert far.whole.lights == 1 && far.thinned.particles == 0 && near.whole.lights == 0
+            && near.thinned.particles == 30
+        let moments: [(Price, f32); 2] = [(far, 0.01), (near, NEAREST)]
+        for (price, big) in moments {
+            let is_one = false
+            for i in 0..SAMPLES { if curve.samples[i].grown(curve.near[i], big) == price { is_one = true } }
+            assert is_one
+        }
+        // Less than each part's dearest summed (the lamp's light on top of the smoke), which no frame draws.
+        let dearest = model.ms(near.all()).total()
+        assert dearest < model.ms(apart.all()).total()
+        // As the eye comes nearer the price grows without a step.
+        let last = model.ms(curve.at(age, 0.0, model).all()).total()
+        for g in 1u32..91 {
+            let now = model.ms(curve.at(age, g.to_f32() * 0.1, model).all()).total()
+            assert now - last >= -1e-6 && now - last < dearest * 0.05
+            last = now
+        }
+    }
+}
+
+test "seen bigger, an instance is charged what it covers from nearer, not the square" {
+    provide { std.sys.SystemFs } {
+        let library = made()?
+        let curve = curve_of(library, "ball")?
+        let model = GpuModel.of(.High)
+        let fills: Vec<f32> = [curve.at(0.5, g.to_f32() * 0.1, model).all().fill for g in 0u32..91]
+        // Measured from the near eye at the same age, as baked: running off the picture.
+        let still = Instance { seed: 1, ..standing_at(library, "ball", 0.5)? }
+        let near = measure(handed(library, still, Nowhere {}, .High, Renderer {}), reference_eye(NEAR), WIDE).fill
+        assert close_to(fills[90], near, near * 0.15) && fills[90] < fills[10] * NEAREST * 0.7
+        // Smaller, by the square.
+        assert close_to(curve.at(0.5, 0.25, model).all().fill, fills[10] * 0.25, 1e-6)
+        for g in 1..91 { assert fills[g] > fills[g - 1] && fills[g] - fills[g - 1] < fills[90] * 0.05 }
+    }
+}
+
+test "a flight is priced flying, and reaches as far as it does still" {
+    provide { std.sys.SystemFs } {
+        let library = made()?
+        let curve = curve_of(library, "shot")?
+        assert effect_of(library, "shot")?.trails()
+        // Half a second's wake.
+        assert charged(curve, 0.5).thinned.particles >= (FLIGHT * 0.5 * 0.5).to_u32() - 2 && curve.reach < 2.0
+        // What an effect reaches: its volumes (their boxes) and its particles' trails among it.
+        assert curve_of(library, "gates")?.reach >= 6.0 && curve_of(library, "streamers")?.reach > 1.5
+    }
+}

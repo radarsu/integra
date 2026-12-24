@@ -1,0 +1,175 @@
+/// The threads screenings run on ([[Showing]]): a few, each with as many screenings as came to it, asleep while there is
+/// nothing to show. One steps its screenings in turn, none longer than a moment at once, so a replay on its way
+/// through minutes of play holds the others up by no more than that.
+namespace ig.server
+
+/// How many threads there are for screenings.
+pub const PROJECTORS: u64 = 4
+
+pub struct Projector<S, C, V> {
+    priv booth: Booth<S, C, V>
+    priv shows: Vec<Showing<S, C>> = []
+    /// When each is to be looked at again, in the same order.
+    priv due: Vec<u64> = []
+    pub out: Reelout = Reelout {}
+}
+
+pub fn Projector.new<S, C, V>(move booth: Booth<S, C, V>) -> Projector<S, C, V> { Projector<S, C, V> { booth } }
+
+/// Takes what the simulation has for its screening `id`.
+pub fn Projector.heard<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire + std.Storable, V>(
+    mut p: Projector<S, C, V>, id: u64, move what: ToShow<S, C>
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match move what {
+        .Live(opening) => {
+            p.shows.push(Showing.live(p.booth, id, opening, now))
+            p.due.push(now)
+        },
+        .Replay(rerun) => {
+            let (session, show, run) = (rerun.watcher.session, rerun.watcher.show, rerun.run.clone())
+            match (try Showing.replay(p.booth, id, rerun, now)) {
+                .Ok(s) => {
+                    p.shows.push(s)
+                    p.due.push(now)
+                },
+                .Err(lost) => {
+                    p.out.log.push("a replay of $run stopped: ${lost.why}")
+                    p.out.over.push(Over { session, show, why: NO_REPLAY })
+                },
+            }
+        },
+        .Input(input) => if p.place(id) is .Some(i) {
+            p.shows[i].input(input)
+            p.due[i] = now
+        },
+        .Told(told) => {
+            let .Some(i) = p.place(id) else {
+                // It was lost, and whoever comes to watch it is told as those who did were.
+                if told is .Watch(watcher) { p.out.end(watcher, LOST) }
+                return
+            }
+            p.due[i] = now
+            if (try p.shows[i].heard(p.booth, told, now, mut p.out)) is .Err(lost) { p.lose(i, lost) }
+        },
+        .Close => if p.place(id) is .Some(i) { p.drop(i) },
+    }
+}
+
+priv fn Projector.place<S, C, V>(p: Projector<S, C, V>, id: u64) -> Option<u64> {
+    for i in 0..p.shows.len() { if p.shows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Projector.drop<S, C, V>(mut p: Projector<S, C, V>, i: u64) {
+    let _ = p.shows.try_remove(i)
+    let _ = p.due.try_remove(i)
+}
+
+/// Screening `i` cannot go on: everyone watching it is told so.
+priv fn Projector.lose<S, C, V>(mut p: Projector<S, C, V>, i: u64, lost: Lost) {
+    let .Some(s) = p.shows.try_remove(i) else { return }
+    let _ = p.due.try_remove(i)
+    let why = if !s.is_live { NO_REPLAY } else if lost.why == FELL_BEHIND { FELL_BEHIND } else { LOST }
+    p.out.log.push("a ${if s.is_live { "live screening" } else { "replay" }} of `${s.name}` stopped: ${lost.why}")
+    for w in s.watchers { p.out.end(w, why) }
+}
+
+/// Every screening due goes on, each from the time it has its turn: what the others took, or what opening a run took, is
+/// no play a replay has to make up for.
+pub fn Projector.turn<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: ig.kernel.Wire + std.Storable,
+    V: ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut p: Projector<S, C, V>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < p.shows.len() {
+        let now = std.sys.Clock.now()
+        if p.due[i] <= now {
+            match (try p.shows[i].turn(p.booth, now, mut p.out)) {
+                .Ok(next) => p.due[i] = next,
+                .Err(lost) => {
+                    p.lose(i, lost)
+                    continue
+                },
+            }
+        }
+        i += 1
+    }
+}
+
+/// When the next of them is due; none has anything to do before it hears something if there is none.
+pub fn Projector.next_due<S, C, V>(p: Projector<S, C, V>) -> Option<u64> {
+    let next: Option<u64> = .None
+    for at in p.due { next = .Some(std.num.min(next ?? at, at)) }
+    next
+}
+
+/// How many screenings it has.
+pub fn Projector.len<S, C, V>(p: Projector<S, C, V>) -> u64 { p.shows.len() }
+
+/// What its screenings have for others goes to them: to the network threads, each woken once; to the [[Plane]], for
+/// watchers of other nodes; and to the simulation, who is done watching.
+pub fn Projector.hand_on<S: std.Storable, C: std.Storable, V>(mut p: Projector<S, C, V>, desks: Desks) needs { std.sys.Stdio } {
+    let nets = desks.doors.len()
+    let mail: Vec<Vec<ToNet>> = [[] for _ in 0..nets]
+    for one in move std.mem.take(mut p.out.aired) {
+        if one.session & REMOTE != 0 {
+            desks.tell_plane(.Relayed(one))
+        } else {
+            mail[one.session % nets].push(.Shown(one))
+        }
+    }
+    for n in 0..nets {
+        let mine = std.mem.take(mut mail[n])
+        if mine.len() > 0 { desks.tell(n, mine) }
+    }
+    for over in move std.mem.take(mut p.out.over) { let _ = desks.seats.send(.ScreenOver(over)) }
+    for line in move std.mem.take(mut p.out.log) { note_trouble(line) }
+}
+
+/// The pool, of which a screening takes nobody: it runs on its own thread, beside the simulation's.
+priv layer Alone(): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1 }
+    ..
+}
+
+/// Screens what comes to thread `n` until the desks are closed.
+pub fn run_projector<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: ig.kernel.Wire + std.Storable,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(desks: Desks, works: Works<S, C>, n: u64, title: T, build: ig.host.Build, state_every: u32)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BadGame } {
+    let booth = Booth<S, C, T> {
+        game: rules_of(title, desks.data)?, observed: Title.observed(title), viewing: title, build: build.clone(), state_every,
+    }
+    let p = Projector.new(booth)
+    provide { Alone } {
+        loop {
+            let first: Option<(u64, ToShow<S, C>)> = match p.next_due() {
+                .None => match (try works.shows[n].recv()) { .Ok(what) => .Some(what), .Err(_) => return },
+                .Some(at) => next_within(works.shows[n], at.saturating_sub(std.sys.Clock.now())) catch { std.sync.ChannelClosed { .. } => return },
+            }
+            if move first is .Some(one) {
+                let (id, what) = move one
+                p.heard(id, what)
+            }
+            while works.shows[n].try_recv() is .Ok(one) {
+                let (id, what) = move one
+                p.heard(id, what)
+            }
+            while p.out.spares.len() < SPARE_STATES && desks.shown.try_recv() is .Ok(state) { p.out.spares.push(state) }
+            p.turn()
+            p.hand_on(desks)
+        }
+    }
+}
+
+/// The next that comes of `from`, waited for `ns` at most: none if nothing did.
+priv fn next_within<T: ?Discard + std.Portable>(from: std.sync.Channel<T>, ns: u64) -> Option<T>
+    fails { std.sync.ChannelClosed } {
+    let heard = from.recv_timeout(ns)
+    match move heard { .Ok(what) => .Some(what), .Err(.Timeout) => .None, .Err(.Closed) => fail std.sync.ChannelClosed {} }
+}
+
+/// How many states' storage is kept to be used again.
+pub const SPARE_STATES: u64 = 16

@@ -4,6 +4,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FormatDesc {
     pub(crate) internal: u32,
+    /// `0` where WebGL2 has none: such texels are neither written nor read back.
     pub(crate) external: u32,
     pub(crate) data_type: u32,
 }
@@ -34,9 +35,9 @@ pub(crate) fn describe_texture_format(format: wgpu::TextureFormat) -> FormatDesc
         Tf::Rg16Float => (glow::RG16F, glow::RG, glow::HALF_FLOAT),
         Tf::Rgba8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
         Tf::Rgba8UnormSrgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
-        Tf::Bgra8UnormSrgb => (glow::SRGB8_ALPHA8, glow::BGRA, glow::UNSIGNED_BYTE),
+        Tf::Bgra8UnormSrgb => (glow::SRGB8_ALPHA8, 0, glow::UNSIGNED_BYTE),
         Tf::Rgba8Snorm => (glow::RGBA8_SNORM, glow::RGBA, glow::BYTE),
-        Tf::Bgra8Unorm => (glow::RGBA8, glow::BGRA, glow::UNSIGNED_BYTE),
+        Tf::Bgra8Unorm => (glow::RGBA8, 0, glow::UNSIGNED_BYTE),
         Tf::Rgba8Uint => (glow::RGBA8UI, glow::RGBA_INTEGER, glow::UNSIGNED_BYTE),
         Tf::Rgba8Sint => (glow::RGBA8I, glow::RGBA_INTEGER, glow::BYTE),
         Tf::Rgb10a2Uint => (glow::RGB10_A2UI, glow::RGBA_INTEGER, glow::UNSIGNED_INT_2_10_10_10_REV),
@@ -324,26 +325,18 @@ pub(crate) fn map_blend(blend: &wgpu::BlendState) -> Blend {
     Blend { color: map_blend_component(&blend.color), alpha: map_blend_component(&blend.alpha) }
 }
 
-/// The GL texture target a texture is created with (wgpu-hal's heuristic: a square 2D texture
-/// whose layers come in sixes is a cube map; 1D textures are 2D).
+/// The GL texture target a texture is created with (a 1D one is 2D). WebGL2 has a texture say from
+/// the start whether its layers are an array or a cube, which WebGPU leaves to its views: here they
+/// are always an array, and a view of them as a cube is refused (`Texture::create_view`).
 pub(crate) fn texture_target(desc: &wgpu::TextureDescriptor<'_>) -> u32 {
     match desc.dimension {
         wgpu::TextureDimension::D1 => glow::TEXTURE_2D,
-        wgpu::TextureDimension::D2 => {
-            let cube = desc.size.depth_or_array_layers.is_multiple_of(6)
-                && desc.sample_count == 1
-                && desc.size.width == desc.size.height;
-            match (cube, desc.size.depth_or_array_layers) {
-                (false, 1) => glow::TEXTURE_2D,
-                (false, _) => glow::TEXTURE_2D_ARRAY,
-                (true, 6) => glow::TEXTURE_CUBE_MAP,
-                (true, _) => glow::TEXTURE_CUBE_MAP_ARRAY,
-            }
-        }
+        wgpu::TextureDimension::D2 if desc.size.depth_or_array_layers == 1 => glow::TEXTURE_2D,
+        wgpu::TextureDimension::D2 => glow::TEXTURE_2D_ARRAY,
         wgpu::TextureDimension::D3 => glow::TEXTURE_3D,
     }
 }
 
 pub(crate) fn is_layered_target(target: u32) -> bool {
-    matches!(target, glow::TEXTURE_2D_ARRAY | glow::TEXTURE_CUBE_MAP_ARRAY | glow::TEXTURE_3D)
+    matches!(target, glow::TEXTURE_2D_ARRAY | glow::TEXTURE_3D)
 }

@@ -1,0 +1,273 @@
+/// Accounts and their characters, as the control plane keeps them in memory (the database holds the same, written
+/// first).
+///
+/// - An **account** is a name and a password, and a number: a stable id, given out in order and never reused, which
+///   is what an account is known by. Passwords are kept as Argon2id hashes; nothing keeps or logs a password.
+/// - Signing in (or registering) hands out a random 256-bit **session token**, which the client keeps and sends
+///   instead of the password next time, to any node. Only a hash of each token is kept (with when it was last used),
+///   so tokens survive restarts and a copy of the database signs nobody in; a token unused for [[SESSION_IDLE]]
+///   expires.
+/// - **Guessing is throttled**, fleet-wide and in memory: a name gets [[NAME_FAILURES]] wrong passwords per
+///   [[FAILURE_WINDOW]], an address [[ADDRESS_FAILURES]], and an address may register [[REGISTRATIONS]] accounts per
+///   [[REGISTRATION_WINDOW]]. Once they are used up nothing is told of any password, right or wrong, however many
+///   were asked about at once. Unknown names cost as much time as wrong passwords, so they reveal nothing.
+/// - `Enter` signs in when the name has an account and creates the account otherwise.
+/// - A **provisional** account has no password: it is made on the spot with a name and one character the game makes
+///   up (`ig.kernel.Hosting.newcomer`), and only its session token signs it in, until its player secures it with a
+///   name and a password of their own, its character renamed with it. It makes no other character meanwhile. One
+///   nobody has played for [[PROVISIONAL_IDLE]] is deleted, its character forgotten in every place.
+/// - An account may be an **admin**, set only by the operator ([[Control.grant_admin]], [[Control.seed_admin]]).
+/// - An account plays as one of its **characters** at a time. A character has a name of its own (unique among
+///   characters regardless of case) and an id of its own, given out in order and never reused: the identity the game
+///   knows it by. It keeps a **profile**, picked when it is made, and a **record**, which the rules rewrite: a record
+///   is kept only when the `(claim, seq)` it was written under is newer than the kept one's.
+namespace ig.control
+
+/// A session token unused this long expires, in seconds.
+pub const SESSION_IDLE: u64 = 2_592_000
+/// Wrong passwords allowed per name in each [[FAILURE_WINDOW]].
+pub const NAME_FAILURES: u64 = 5
+/// Wrong passwords allowed per address in each [[FAILURE_WINDOW]].
+pub const ADDRESS_FAILURES: u64 = 20
+/// In nanoseconds, as every length of time here not said to be in seconds.
+pub const FAILURE_WINDOW: u64 = 600_000_000_000
+/// Accounts one address may create per [[REGISTRATION_WINDOW]] (provisional ones too).
+pub const REGISTRATIONS: u64 = 20
+pub const REGISTRATION_WINDOW: u64 = 3_600_000_000_000
+/// A provisional account nobody has signed in with or played for this long is deleted, in seconds.
+pub const PROVISIONAL_IDLE: u64 = 604_800
+/// How often the control plane looks for sessions and provisional accounts left idle that long.
+pub const EXPIRY_EVERY: u64 = 60_000_000_000
+
+pub struct Account {
+    pub id: u64
+    pub name: str
+    /// Argon2id PHC string; empty for a provisional account, which has none.
+    priv password: str
+    /// When it was made (Unix seconds).
+    pub created: u64
+    pub is_admin: bool = false
+    /// Its characters' ids, in the order they were made.
+    pub characters: Vec<u64> = []
+    /// Its newest claim to play, the character it plays while it is in play, and on which node (not kept: unknown
+    /// after a restart, when an older claim is ended on every node).
+    pub claim: ig.kernel.Epoch = ig.kernel.Epoch {}
+    pub playing: Option<u64> = .None
+    pub claim_node: Option<ig.cluster.NodeId> = .None
+}
+
+/// It has no password yet: only its session token signs it in.
+pub fn Account.is_provisional(a: Account) -> bool { a.password == "" }
+
+@derive(Eq, Show)
+pub struct Character {
+    pub id: u64
+    /// The account it is of.
+    pub owner: u64
+    pub name: str
+    pub created: u64
+    /// When it last entered play (0: never).
+    pub played: u64 = 0
+    pub profile: ig.kernel.Profile
+    pub record: ig.kernel.Record
+    /// What the kept record was written under.
+    pub written: Written = Written {}
+    /// The region it last played from (`ig.kernel.Origin` of its claim; 0: never played): what the place it lives in
+    /// follows.
+    pub r#region: u16 = 0
+}
+
+/// What a record is written under: a newer one replaces an older.
+@derive(Copy, Eq, Ord, Show)
+pub struct Written { pub claim: ig.kernel.Epoch = ig.kernel.Epoch {}, pub seq: u64 = 0 }
+
+/// Whose token it is, and when it was last used (Unix seconds).
+@derive(Copy, Eq, Show)
+pub struct Session { account: u64, used: u64 }
+
+pub struct Accounts {
+    next_account: u64 = 1
+    next_character: u64 = 1
+    accounts: Map<u64, Account> = Map.new()
+    characters: Map<u64, Character> = Map.new()
+    /// The ids of both by name, in lowercase.
+    account_names: std.SecureMap<str, u64>
+    character_names: std.SecureMap<str, u64>
+    /// By the hash of each token.
+    sessions: std.SecureMap<Vec<u8>, Session>
+    /// Characters a record too long to keep was reported for (logged once each).
+    refused: Set<u64> = Set.new()
+}
+
+/// How a name is looked up: names that differ only in the case of their letters are one.
+priv fn name_key(name: str) -> str { std.text.ascii_lower_str(name) }
+
+/// None at all; `key` scatters what strangers choose.
+pub fn Accounts.new(key: std.crypto.SipKey) -> Accounts {
+    Accounts {
+        account_names: std.SecureMap.with_key(key), character_names: std.SecureMap.with_key(key),
+        sessions: std.SecureMap.with_key(key),
+    }
+}
+
+/// The account called `name`.
+pub fn Accounts.find(all: Accounts, name: str) -> Option<view Account> {
+    all.accounts.get_view(all.account_names.get_cloned_str(name_key(name))?)
+}
+
+/// Keeps `account`, whose name nobody has.
+pub fn Accounts.insert(mut all: Accounts, move account: Account) {
+    all.account_names.insert(name_key(account.name), account.id)
+    all.accounts.insert(account.id, move account)
+}
+
+/// Keeps `character` as its owner's newest; false when there is no such account.
+pub fn Accounts.add_character(mut all: Accounts, move character: Character) -> bool {
+    let (id, owner) = (character.id, character.owner)
+    if !all.accounts.modify(owner, |mut account: Account| { account.characters.push(id) }) { return false }
+    all.character_names.insert(name_key(character.name), id)
+    all.characters.insert(id, move character)
+    true
+}
+
+/// Lets character `id` go, from its account too.
+pub fn Accounts.remove_character(mut all: Accounts, id: u64) {
+    let .Some(character) = all.characters.remove(id) else { return }
+    let _ = all.character_names.remove(name_key(character.name))
+    let _ = all.accounts.modify(character.owner) { mut account => drop_id(mut account.characters, id) }
+}
+
+priv fn drop_id(mut ids: Vec<u64>, id: u64) { ids.retain { one => one != id } }
+
+/// Lets account `id` go, with its characters; its sessions go with those of others ([[Accounts.forget_sessions]]).
+pub fn Accounts.remove(mut all: Accounts, id: u64) {
+    let .Some(account) = all.accounts.remove(id) else { return }
+    let _ = all.account_names.remove(name_key(account.name))
+    for character in account.characters { all.remove_character(character) }
+}
+
+/// Lets everyone go: ids start over.
+pub fn Accounts.clear(mut all: Accounts) {
+    all.next_account = 1
+    all.next_character = 1
+    all.accounts = Map.new()
+    all.characters = Map.new()
+    all.account_names.clear()
+    all.character_names.clear()
+    all.sessions.clear()
+    all.refused = Set.new()
+}
+
+/// Lets every session go that `keep` does not say of whose account it is and when it was last used.
+pub fn Accounts.forget_sessions(mut all: Accounts, keep: (Session) -> bool) {
+    all.sessions.retain { _, session => keep(session) }
+}
+
+/// Account `id` is called `name` from now on, and signs in with `password` (a PHC string); its character
+/// `character` is called the same.
+pub fn Accounts.secure(mut all: Accounts, id: u64, name: str, password: str, character: Option<u64>) {
+    let old = ""
+    let _ = all.accounts.modify(id) { mut account =>
+        old = std.mem.replace(mut account.name, name.clone())
+        account.password = password.clone()
+    }
+    let _ = all.account_names.remove(name_key(old))
+    all.account_names.insert(name_key(name), id)
+    let .Some(character) = character else { return }
+    let _ = all.characters.modify(character) { mut c => old = std.mem.replace(mut c.name, name.clone()) }
+    let _ = all.character_names.remove(name_key(old))
+    all.character_names.insert(name_key(name), character)
+}
+
+/// Whether `name` is free for account `id` (none: a new one) and its character `character` (none: a new one): no
+/// other account, and no other character, is called that.
+pub fn Accounts.is_free(all: Accounts, name: str, id: Option<u64>, character: Option<u64>) -> bool {
+    let key = name_key(name)
+    let (account, other) = (all.account_names.get_cloned_str(key), all.character_names.get_cloned_str(key))
+    (account is .None || account == id) && (other is .None || other == character)
+}
+
+/// `account`'s characters as they stand, the one that entered play last first (then the newest), each with its home
+/// as `home` says.
+pub fn Accounts.kept(all: Accounts, account: Account, home: (u64) -> Option<str>) -> Vec<ig.cluster.Kept> {
+    let kept: Vec<ig.cluster.Kept> = []
+    for id in account.characters {
+        let .Some(c) = all.characters.get_view(id) else { continue }
+        kept.push(ig.cluster.Kept {
+            id, name: c.name.clone(), profile: c.profile, record: c.record.clone(), created: c.created,
+            played: c.played,
+            home: home(id),
+        })
+    }
+    kept.sort_by { a, b => b.played.cmp(a.played).then(b.created.cmp(a.created)).then(b.id.cmp(a.id)) }
+    kept
+}
+
+/// The provisional accounts nobody plays that were last of use (made, signed in with, or played) before `before`.
+pub fn Accounts.idle(all: Accounts, before: u64) -> Vec<u64> {
+    let idle: Map<u64, bool> = Map.new()
+    for account in all.accounts.values_view() {
+        if !account.is_provisional() || account.playing is .Some(_) || account.created >= before { continue }
+        let played: u64 = 0
+        for id in account.characters {
+            if all.characters.get_view(id) is .Some(c) { played = std.num.max(played, c.played) }
+        }
+        if played < before { idle.insert(account.id, true) }
+    }
+    if idle.is_empty() { return [] }
+    for session in all.sessions.values_view() { if session.used >= before { let _ = idle.remove(session.account) } }
+    let ids = idle.keys()
+    ids.sort()
+    ids
+}
+
+// ---- throttling ----
+
+/// How often something happened lately, by who did it: `room` are counted at most.
+pub struct Tally { window: u64, room: u64, times: std.SecureMap<str, Vec<u64>> }
+
+/// How many can be kept apart. Each costs whoever does it a password hashed or an account made, so there are never
+/// so many; if there are, nobody new is let through.
+priv const MOST_TALLIED: u64 = 1_000_000
+
+pub fn Tally.new(window: u64, key: std.crypto.SipKey, room: u64 = MOST_TALLIED) -> Tally {
+    Tally { window, room, times: std.SecureMap.with_key(key) }
+}
+
+/// Whether it happened to `who` at least `most` times in the window up to `now`.
+pub fn Tally.is_over(tally: Tally, who: str, most: u64, now: u64) -> bool {
+    let .Some(times) = tally.times.get_view_str(who) else { return tally.times.len() >= tally.room }
+    let count: u64 = 0
+    for i in 0..times.len() { if now - times[i] <= tally.window { count += 1 } }
+    count >= most
+}
+
+pub fn Tally.note(mut tally: Tally, who: str, now: u64) {
+    let (window, i) = (tally.window, tally.times.ensure_str(who, []))
+    tally.times.with_value_mut(i, |mut times: Vec<u64>| { noted(mut times, now, window) })
+}
+
+/// Adds `now` to `times`, and drops those a window ago.
+priv fn noted(mut times: Vec<u64>, now: u64, window: u64) {
+    times.retain { at => now - at <= window }
+    times.push(now)
+}
+
+/// Forgets who has done nothing lately.
+pub fn Tally.sweep(mut tally: Tally, now: u64) {
+    let window = tally.window
+    tally.times.retain { _, times => times.len() > 0 && now - times[times.len() - 1] <= window }
+}
+
+/// Who an address is to a throttle: an IPv4 address (one written as IPv6 too), and all of what one subscriber is
+/// given of IPv6, its first 64 bits.
+pub fn household(address: ig.cluster.Address) -> str {
+    match address.of {
+        .V4(ip) => "$ip",
+        .V6(ip) => if ip.hi == 0 && ip.lo >> 32 == 0xFFFF {
+            "${std.sys.Ipv4Addr.from_bits(ip.lo.to_u32())}"
+        } else {
+            "${std.sys.Ipv6Addr { hi: ip.hi, lo: 0 }}/64"
+        },
+    }
+}

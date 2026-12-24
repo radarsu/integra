@@ -1,0 +1,312 @@
+/// Props as data. A recipe (JSON) describes a **plant** (a trunk, branches in levels, each level
+/// growing from the one before, leaf cards on the outer twigs, or a tuft of blades) or a **rock**
+/// (a stone chiselled by random planes, weathered, mossy on top), and a seed turns it into a
+/// [[Prop]]: one mesh per surface, with per-vertex colour, baked occlusion, how far each vertex
+/// sways in the wind and the parameters a renderer's surface shading reads (bark coordinates,
+/// leaf-card coordinates and patterns, moss on stone). Every seed is a different plant
+/// of the same kind; [[build]] makes it at a level of detail.
+///
+/// ```text
+/// recipe.json + seed + detail
+///   ├► plant: trunk ─► branch levels ─► leaf cards / blades ─► crown normals, occlusion, sway ─┐
+///   └► rock:  sphere ─► noise ─► facet cuts ─► bedded base ─► moss, occlusion ─────────────────┴► Prop { parts }
+/// ```
+///
+/// Conventions: metres, Y up, base at the origin (where the prop meets the ground), linear RGB,
+/// triangles counter-clockwise seen from outside, each part in drawing order ([[ig.mesh.order]]). Leaf
+/// cards are single quads meant to be drawn from both sides; their normals point out of the
+/// crown, not along the card, so a crown shades like one volume.
+///
+/// This is presentation: nothing here enters a simulation.
+namespace ig.props
+
+/// How a part's surface is drawn (the renderer's shading of the same name reads the vertices'
+/// `params`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Shading {
+    /// Vertex colour only.
+    Plain
+    /// Natural ground detail: `params` are the `[rock, soil, grass]` weights.
+    Ground
+    /// Weathered stone: `params.x` is how much moss covers it (the colour already has it).
+    Stone
+    /// Bark: `params.x` and `.y` are metres around and along the branch.
+    Bark
+    /// Leaf cards: `params.x` and `.y` the card's coordinates (0..1 plus a whole-number offset per
+    /// card), `params.z` the [[Pattern]].
+    Foliage
+}
+
+@repr(C)
+@derive(Copy, Eq, Default, Show)
+pub struct Vertex {
+    pub position: ig.math.Vec3
+    pub normal: ig.math.Vec3
+    /// Linear RGB.
+    pub color: ig.math.Vec3
+    /// Sky light reaching it, 0..1 (inside a crown, under a rock's overhang: less).
+    pub occlusion: f32
+    /// How far it sways in the wind: 0 rigid, 1 a long branch's tip.
+    pub sway: f32
+    pub params: ig.math.Vec3
+}
+
+/// One surface of a prop: everything drawn with one shading.
+@derive(Eq)
+pub struct Part { pub shading: Shading, pub vertices: Vec<Vertex> = [], pub indices: Vec<u32> = [] }
+
+pub fn Part.triangles(p: Part) -> u64 { p.indices.len() / 3 }
+
+/// Two triangles round the strip between `a`, `a + 1` and `b`, `b + 1`, from `a`'s side: `a, c, d` and
+/// `a, d, b` for the corners `c`, `d`, `b` given.
+@inline
+priv fn push_quad(mut indices: Vec<u32>, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) {
+    indices.push(a)
+    indices.push(b)
+    indices.push(c)
+    indices.push(d)
+    indices.push(e)
+    indices.push(f)
+}
+
+/// A generated prop.
+@derive(Eq)
+pub struct Prop {
+    pub name: str
+    /// Non-empty parts, in drawing order.
+    pub parts: Vec<Part>
+    /// Bounds of every vertex.
+    pub bounds: ig.math.Aabb
+}
+
+pub fn Prop.triangles(p: Prop) -> u64 { p.parts.fold(0, { sum, part => sum + part.triangles() }) }
+
+/// The bounds of `vertices`' positions (`f32.MAX`, `f32.MIN` when empty: nothing to add to another's).
+priv fn bounds(vertices: [Vertex]) -> ig.math.Aabb {
+    let lo = ig.math.Vec3.splat(std.f32.MAX)
+    let hi = ig.math.Vec3.splat(std.f32.MIN)
+    for v in vertices {
+        let p = v.position
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.z < lo.z { lo.z = p.z }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+        if p.z > hi.z { hi.z = p.z }
+    }
+    ig.math.Aabb { min: lo, max: hi }
+}
+
+/// How finely to build a prop.
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub enum Detail {
+    /// Everything: up close.
+    Full
+    /// Tens of metres away: the same plant (same seed, same branches) without its finest twigs,
+    /// fewer and larger leaf cards, fewer sides; a coarser rock.
+    Far
+    /// Across a valley: only the trunk is geometry, the crown a few large cards; a coarse rock.
+    Distant
+    /// Across kilometres (land far below or beyond the play space): a trunk stub and a handful
+    /// of large cards keeping the crown's outline, a few pixels on screen; the coarsest rock.
+    Horizon
+}
+
+pub const Detail.ALL: [Detail; 4] = [Detail.Full, Detail.Far, Detail.Distant, Detail.Horizon]
+
+/// Up to how far [[Detail.Full]], then [[Detail.Far]], then [[Detail.Distant]] are drawn
+/// for a prop 8 m tall or taller, metres; smaller props switch sooner (see [[Detail.at]]).
+pub const Detail.RANGES: [f32; 3] = [35.0, 110.0, 380.0]
+
+/// Its place in [[Detail.ALL]].
+@inline pub fn Detail.index(d: Detail) -> u64 { std.arena.Ordinal.index(d) }
+
+/// Scale the distance thresholds with the picture's focal length in pixels, relative to
+/// 1080 pixels high at a 60-degree vertical FOV. A lower render resolution or wider lens
+/// switches sooner; zooming in retains detail farther away. Computed once per gathering,
+/// not per prop. This uses apparent size, not a measured simplification error bound.
+pub fn Detail.projection_scale(fov_y: f32, render_height: u32) -> f32 {
+    // tan(60 degrees / 2)
+    let reference: f32 = 0.577_350_26
+    std.num.max(render_height, 1).to_f32() / 1080.0 * reference / ig.math.tan(fov_y * 0.5).max(1e-4)
+}
+
+/// The detail to draw a prop `height` metres tall at `distance` metres from the eye: full
+/// within [[Detail.RANGES]]`[0]`, far within `[1]`, distant within `[2]`, horizon beyond. A
+/// prop under 8 m switches sooner, in proportion down to 0.4 of the ranges (a bush loses its
+/// finest leaves at 14 m, a tree at 35 m).
+pub fn Detail.at(distance: f32, height: f32) -> Detail {
+    let k = range_scale(height)
+    if distance < Detail.RANGES[0] * k {
+        .Full
+    } else if distance < Detail.RANGES[1] * k {
+        .Far
+    } else if distance < Detail.RANGES[2] * k {
+        .Distant
+    } else {
+        .Horizon
+    }
+}
+
+/// Where [[Detail.Horizon]] starts for a prop `height` metres tall, metres (see
+/// [[Detail.at]]): where a caller drawing impostors hands the prop over to them.
+pub fn Detail.horizon_from(height: f32) -> f32 { Detail.RANGES[2] * range_scale(height) }
+
+/// How [[Detail.RANGES]] grow with the scale `s` of a prop `height` metres tall at scale 1:
+/// multiplied by `clamp(s × law.x, law.y, law.z)` (what [[Detail.at]] does with its
+/// height; a renderer picking levels per instance by its scale, such as an LOD set's size law,
+/// is given this).
+pub fn Detail.size_law(height: f32) -> ig.math.Vec3 { ig.math.vec3(height / 8.0, 0.4, 1.0) }
+
+/// What [[Detail.RANGES]] are multiplied by for a prop `height` metres tall.
+priv fn range_scale(height: f32) -> f32 { (height / 8.0).clamp(0.4, 1.0) }
+
+/// The finest level of detail at which `recipe` (built from its first seed) has at most
+/// `triangles` triangles; the coarsest when none does. Small things drawn by the thousand (a
+/// pebble needs no boulder's facets) are built from there.
+pub fn finest_within(recipe: Recipe, triangles: u64) -> Detail {
+    for d in Detail.ALL {
+        if build(recipe, 1, d).triangles() <= triangles { return d }
+    }
+    .Horizon
+}
+
+/// Which of `count` variants (built from different seeds) the prop numbered `index` uses: a hash,
+/// so neighbours differ and the choice is the same on every run and machine.
+pub fn variant(index: u64, count: u64) -> u64 { if count == 0 { 0 } else { ig.math.mix(index) % count } }
+
+/// From a value to a value, each seed or branch picking one between: `[low, high]` in JSON.
+@derive(Copy, Eq, Show)
+pub struct Range { pub low: f32, pub high: f32 }
+
+impl std.Json for Range {
+    fn to_json(r: Range, mut out: [u8], mut at: u64) { ig.math.put_floats([r.low, r.high], mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Range fails { std.json.Bad } {
+        let ends: ig.math.Vec2 = std.Json.from_json(bytes, mut at)?
+        Range { low: ends.x, high: ends.y }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Range fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Range fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "[low, high]", found: .Missing }
+    }
+}
+
+/// How many, each seed or branch picking a number between: `[low, high]` in JSON.
+@derive(Copy, Eq, Show)
+pub struct Count { pub low: u32, pub high: u32 }
+
+impl std.Json for Count {
+    fn to_json(c: Count, mut out: [u8], mut at: u64) {
+        let ends: Vec<u32> = [c.low, c.high]
+        std.Json.to_json(ends, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Count fails { std.json.Bad } {
+        let start = at
+        let ends: Vec<u32> = std.Json.from_json(bytes, mut at)?
+        if ends.len() != 2 { fail std.json.Bad { at: start, field: .None, expected: "[low, high]", found: .Other } }
+        Count { low: ends[0], high: ends[1] }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Count fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Count fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "[low, high]", found: .Missing }
+    }
+}
+
+/// How many `r` picks.
+@inline priv fn drawn(c: Count, mut r: ig.math.Rng) -> u32 { r.range_u32(c.low, c.high) }
+
+/// What `r` picks between.
+@inline priv fn between(range: Range, mut r: ig.math.Rng) -> f32 { r.range(range.low, range.high) }
+
+/// What a recipe describes.
+@derive(Eq)
+pub enum Shape { Plant(Plant), Rock(Rock) }
+
+/// A prop recipe.
+@derive(Eq)
+pub struct Recipe { pub name: str, pub shape: Shape }
+
+/// A recipe that does not read, or asks for what cannot be built: where and why.
+@derive(Eq, Show)
+pub struct Unbuildable { pub why: str }
+
+/// A recipe's file: exactly one of `plant` and `rock`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct File {
+    name: str
+    @std.Json(omit_empty: true) note: Option<ig.math.Note> = .None
+    plant: Option<Plant> = .None
+    rock: Option<Rock> = .None
+}
+
+/// Whether `text` is meant as a prop recipe (it has a `plant` or a `rock`), so a caller
+/// holding a file of either this or another kind of recipe knows which to read it as.
+pub fn Recipe.is_prop(text: str) -> bool {
+    let file = std.json.Cursor.new(text)
+    (try file.field("plant")).is_ok() || (try file.field("rock")).is_ok()
+}
+
+pub fn Recipe.from_json(text: str) -> Recipe fails { Unbuildable } {
+    let read: Result<File, std.json.Bad> = try std.json.decode(text)
+    let file = match read {
+        .Ok(file) => file,
+        .Err(bad) => fail Unbuildable { why: bad.format_in(std.bytes.of_str(text)) },
+    }
+    let shape: Shape = match (file.plant, file.rock) {
+        (.Some(plant), .None) => .Plant(plant.clone()),
+        (.None, .Some(rock)) => .Rock(rock.clone()),
+        _ => fail Unbuildable { why: "`${file.name}`: a prop recipe needs exactly one of `plant` and `rock`" },
+    }
+    let (kind, checked) = match shape {
+        .Plant(plant) => ("plant", try check_plant(plant)),
+        .Rock(rock) => ("rock", try check_rock(rock)),
+    }
+    if checked is .Err(e) { fail Unbuildable { why: "`${file.name}`: $kind: ${e.why}" } }
+    Recipe { name: file.name.clone(), shape }
+}
+
+/// Build `recipe` for `seed` at `detail`.
+pub fn build(recipe: Recipe, seed: u64, detail: Detail) -> Prop {
+    let crown: Option<ig.math.Aabb> = .None
+    let parts = match recipe.shape {
+        .Plant(plant) => grow(plant, seed, detail, mut crown),
+        .Rock(rock) => {
+            let only: Vec<Part> = [chisel(rock, seed, detail)]
+            only
+        }
+    }
+    parts.retain { p => p.indices.len() > 0 }
+    let box = if parts.len() == 0 { ig.math.Aabb {} } else { bounds([]) }
+    for part in mut parts {
+        box = box.union(if part.shading == .Foliage && crown is .Some(known) { known } else { bounds(part.vertices) })
+        let count = part.vertices.len()
+        let ends: [u64; 1] = [part.indices.len()]
+        let spans: [u64; 1] = [count]
+        if ig.mesh.order(mut part.indices, ends, count, spans) is .Some(remap) {
+            ig.mesh.permute(mut part.vertices, remap)
+        }
+    }
+    Prop { name: recipe.name.clone(), parts, bounds: box }
+}
+
+priv fn check(ok: bool, why: str) fails { Unbuildable } {
+    if !ok { fail Unbuildable { why: why.clone() } }
+}
+
+priv fn check_colors(what: str, list: [ig.surface.Rgb]) fails { Unbuildable } {
+    check(list.len() > 0, "$what: needs at least one colour")?
+}
+
+priv fn check_range(what: str, r: Range) fails { Unbuildable } {
+    let fits = r.low.is_finite() && r.high.is_finite() && r.low <= r.high
+    check(fits, "$what: expected [low, high], got [${r.low}, ${r.high}]")?
+}
+
+priv fn check_positive(what: str, x: f32) fails { Unbuildable } {
+    check(x.is_finite() && x > 0.0, "$what: must be positive, is $x")?
+}

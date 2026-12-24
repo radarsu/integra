@@ -1,0 +1,425 @@
+/// Effects drawn from textures: flipbooks baked from fluid simulations, ribbons trailing what moves,
+/// shapes with scrolling, eroding noise on them, bodies of fog and gas. A frame hands them over whole
+/// ([[Vfx]]); the renderer keeps nothing of them but the library they draw from.
+namespace ig.render
+
+/// Colours in a ramp.
+pub const RAMP_WIDTH: u64 = 64
+/// The most flipbooks a library holds.
+pub const MAX_BOOKS: u64 = 32
+/// The most materials a frame's ribbons and meshes name.
+pub const MAX_VFX_MATERIALS: u64 = 64
+/// The mip levels a library's layers are given (the full size and four halvings): enough for an effect
+/// seen far off, few enough that a flipbook's frames never bleed into each other.
+pub const VFX_MIPS: u32 = 5
+
+/// Light (HDR) at even steps from 0 to 1 (w unused): what turns a texture's greyscale into colour.
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+pub struct Ramp { colors: [ig.math.Vec4; 64] }
+
+/// The textures every effect draws from, uploaded once.
+@derive(Copy)
+pub struct VfxLibrary {
+    /// The side of every layer, texels (a power of two).
+    size: u32
+    /// Its layers, linear data.
+    layers: VfxLayers
+    /// The flipbooks laid out in them, at most [[MAX_BOOKS]]: a [[VfxSprite]]'s `book` is an index here.
+    books: [VfxBook]
+    /// The colour ramps a sprite or material names by index.
+    ramps: [Ramp]
+}
+
+/// A library's layers: all of them in one of two forms, or none yet, each written in while something may
+/// draw from it and let go when nothing may.
+@derive(Copy)
+pub enum VfxLayers {
+    /// All layers one after another, `size × size × 4` bytes each; mipmapped at upload.
+    Rgba8([u8])
+    /// All layers one after another, each its mip chain as BC7 blocks (16 bytes a 4×4 block, row by
+    /// row), level 0 first, `levels` of them: a quarter of the memory. Only for a device that decodes
+    /// BC7.
+    Bc7 { chains: [u8], levels: u32 }
+    /// None of the library's `count` layers yet: each is written in when it comes, RGBA8 or BC7 ones
+    /// whose chains have `bc7` levels, and let go when nothing may draw from it any more. The renderer
+    /// holds only the layers written in, in the slots of an array that grows and shrinks with them. A
+    /// layer not in draws clear: play nothing that draws from it until it is in.
+    Resident { count: u32, bc7: Option<u32> }
+}
+
+/// One layer of a library as it is written in, in the form the library was uploaded in: its texels, or its mip
+/// chain as BC7 blocks.
+@derive(Copy)
+pub enum VfxLayer { Rgba8([u8]), Bc7([u8]) }
+
+/// One piece of debris an effect throws this frame: the library's piece, its level of detail, and its instance.
+@derive(Copy, Eq, Show)
+pub struct VfxDebris { piece: u32, level: u32, instance: MeshInstance }
+
+/// A flipbook in a library's layers: frames of `cols × rows` cells, row by row from the top left. Its
+/// first layer (A) holds the frames lit from the right, from above and from the left, and their
+/// opacity; the next (B) holds them lit from below, the light the hot gas gives off and motion vectors.
+@derive(Copy, Eq, Show)
+pub struct VfxBook {
+    /// Its A layer; its B layer is the next.
+    layer: u32
+    cols: u32
+    rows: u32
+    frames: u32
+    /// The motion vectors' scale: a stored 0 or 1 is this much of a cell's width.
+    motion_scale: f32
+    /// Where in a frame its source lies (0..1 across, 0..1 down): what a sprite's `position` places.
+    pivot: ig.math.Vec2
+    /// Whether frame 0 follows the last.
+    looped: bool
+    /// Whether it is water: A holds its normal's x and y, its thickness and opacity, B its foam and
+    /// motion; shaded by its normal rather than by six-way lightmaps.
+    liquid: bool = false
+}
+
+/// One flipbook frame drawn into the scene.
+@derive(Copy, Eq, Show)
+pub struct VfxSprite {
+    /// Where its book's pivot lies.
+    position: ig.math.Vec3
+    /// Half its frame's width, metres.
+    size: f32
+    /// What its smoke reflects (an albedo, 0..1).
+    tint: ig.math.Vec3 = ig.math.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    /// How much of it there is, 0..1.
+    alpha: f32 = 1.0
+    /// When non-zero: facing the eye, its frame's up is turned along this (as seen), and drawn longer
+    /// along it by its length (metres). Lying (`flat`): the plane's normal.
+    axis: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Turn in its plane, radians.
+    spin: f32 = 0.0
+    /// Its place among the library's books.
+    book: u32
+    /// Lying in the plane facing `axis` rather than facing the eye.
+    flat: bool = false
+    /// A distortion rather than smoke or fire (`High`, with `Settings.distortion`): its frame's opacity,
+    /// eroded, times its alpha, is a height whose slopes bend the light of what is behind it,
+    /// `emissive` metres (as seen at its depth) for every whole it rises over a metre, towards where it
+    /// rises (negative: away). It shows nothing of its own; give it `lit: 0.0`.
+    distorts: bool = false
+    /// The frame shown: fractional between two, blended along their motion vectors. Wraps in a looped
+    /// book, holds at the ends of another.
+    frame: f32 = 0.0
+    /// The ramp the light its gas gives off is coloured by.
+    ramp: u32 = 0
+    /// How bright that light is, a multiple of the ramp's (0: none). A distortion's strength. On a liquid book,
+    /// which gives off no light, how dense the liquid is ([[VfxSprite.with_density]]).
+    emissive: f32 = 0.0
+    /// 0..1: how much of it is eaten away, its thinnest parts first (a puff dying).
+    erosion: f32 = 0.0
+    /// 0..1: which of its kind it is (the fill budget's thinning; 0: never thinned).
+    seed: f32 = 0.0
+    /// How far in front of what stands behind it it fades in, metres (0: never).
+    soft: f32
+    /// 0..1: how much its smoke is lit by the scene (0: what it reflects is left out).
+    lit: f32 = 1.0
+}
+
+/// Frame 0 of `book` at `position`, `size` half its width, facing the eye, of no light of its own, soft
+/// over its radius.
+pub fn VfxSprite.new(book: u32, position: ig.math.Vec3, size: f32) -> VfxSprite {
+    VfxSprite { book, position, size, soft: size.min(1.5) * 0.6 }
+}
+
+/// On a liquid book: how dense the liquid is, from clear water (0) to one that hides what is behind it and is shaded
+/// in its own `tint`, darker where it is thick (1: blood, mud, oil).
+pub fn VfxSprite.with_density(s: VfxSprite, density: f32) -> VfxSprite { VfxSprite { emissive: density, ..s } }
+
+/// The bits of `book` for `flat` and `distorts`, as the shader reads them.
+priv const BOOK_FLAT: u64 = 0x1_0000
+priv const BOOK_DISTORTS: u64 = 0x2_0000
+
+impl ig.gpu.Packed for VfxSprite {
+    @inline fn size() -> u64 { 80 }
+    @inline fn put(s: Self, mut to: [u8], at: u64) -> u64 {
+        let next = ig.gpu.Packed.put(extended(s.position, s.size), mut to, at)
+        next = ig.gpu.Packed.put(extended(s.tint, s.alpha), mut to, next)
+        next = ig.gpu.Packed.put(extended(s.axis, s.spin), mut to, next)
+        let flags = (if s.flat { BOOK_FLAT } else { 0 }) | (if s.distorts { BOOK_DISTORTS } else { 0 })
+        next = put_word(s.book.to_u64() | flags, mut to, next)
+        ig.gpu.put_all([s.frame, s.ramp.to_f32(), s.emissive, s.erosion, s.seed, s.soft, s.lit], mut to, next)
+    }
+}
+
+/// One point a [[VfxRibbon]] passes through.
+@derive(Copy, Eq, Show)
+pub struct RibbonPoint {
+    position: ig.math.Vec3
+    /// Its whole width there, metres.
+    width: f32
+    /// What its material's light is multiplied by there (rgb), and how much of it there is (w).
+    color: ig.math.Vec4
+    /// How far along it this is, in its material's units (u): a wake's metres from its head.
+    u: f32
+}
+
+/// A strip through points, drawn with a [[VfxMaterial]]: u along it, v across it (0..1).
+@derive(Copy, Eq, Show)
+pub struct VfxRibbon {
+    /// Its points: a run of the frame's `Vfx.points`.
+    first: u32
+    count: u32
+    /// Its material's place among the frame's `Vfx.materials`.
+    material: u32
+    /// Zero: turned about its line to face the eye. Else lying in the plane facing this.
+    normal: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+/// What shape a [[VfxMesh]] is, and what its `params` mean. Each is a surface of (u, v) over 0..1 in its
+/// own unit space (about a unit across), placed by the mesh's transform.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum VfxShape {
+    /// A sphere of radius 1: u round it, v from its top to its bottom. `params` unused.
+    Sphere
+    /// An open tube along y from 0 to 1, u round it, v up it: radius 1 at the foot, `params.x` at the
+    /// top (0: a cone), turned `params.y` turns round from its foot to its top (a twist).
+    Tube
+    /// A flat band round y (a ring, an arc): u round it over `params.x` of a turn (1: whole) from angle
+    /// `params.z` (radians), v across it from radius `params.y` out to 1.
+    Band
+    /// The upper half of a sphere of radius 1: u round it, v from its top to its rim.
+    Dome
+    /// A spiral band up y from 0 to 1: `params.x` turns, radius 1 at the foot and `params.y` at the top,
+    /// `params.z` the band's height as a share of the climb (v across it).
+    Spiral
+    /// A disc of radius 1 lying in xz: u round it, v out from its centre.
+    Disc
+    /// A crescent in xz (a slash's sweep): u along its arc over `params.x` of a turn from angle
+    /// `params.z`, v across it from radius `params.y` to 1, thickest at its middle.
+    Crescent
+}
+
+/// One parametric shape drawn into the scene with a [[VfxMaterial]].
+@derive(Copy, Eq, Show)
+pub struct VfxMesh {
+    /// From its shape's own space to the world.
+    transform: ig.math.Mat4
+    /// What its material's light is multiplied by (rgb), and how much of it there is (w).
+    color: ig.math.Vec4 = ig.math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    /// Its shape's own (see [[VfxShape]]).
+    params: ig.math.Vec3 = ig.math.Vec3.X
+    /// The share of u drawn, from and to (a slash revealed as it sweeps: 0, 0.4).
+    reveal: ig.math.Vec2 = ig.math.Vec2 { x: 0.0, y: 1.0 }
+    /// Added to the material's scrolling time (seconds), so meshes alike scroll apart.
+    time: f32 = 0.0
+    shape: VfxShape
+    /// Its material's place among the frame's `Vfx.materials`.
+    material: u32
+}
+
+impl ig.gpu.Packed for VfxMesh {
+    @inline fn size() -> u64 { 120 }
+    @inline fn put(m: Self, mut to: [u8], at: u64) -> u64 {
+        let next = ig.gpu.Packed.put(m.transform, mut to, at)
+        next = ig.gpu.Packed.put(m.color, mut to, next)
+        next = ig.gpu.Packed.put(extended(m.params, 0.0), mut to, next)
+        next = ig.gpu.Packed.put(vec4(m.reveal.x, m.reveal.y, m.time, 0.0), mut to, next)
+        ig.gpu.put_all([m.shape.index().to_u32(), m.material], mut to, next)
+    }
+}
+
+/// What a ribbon or a mesh shows: a texture channel of the library scrolling over it (u along, v
+/// across), turned into light by a ramp, eroded and distorted by a second channel. As declared: glowing
+/// through its ramp at `emissive`, added to what is behind it, fading to its edges across.
+@derive(Copy, Eq, Show)
+pub struct VfxMaterial {
+    layer: u32
+    /// 0..3.
+    channel: u32
+    /// How fast it scrolls along u and v, per second, and how many times it repeats along them.
+    scroll: ig.math.Vec2 = ig.math.Vec2.ZERO
+    tiling: ig.math.Vec2 = ig.math.Vec2 { x: 1.0, y: 1.0 }
+    /// The channel that disturbs it; none: its own, disturbing nothing.
+    second: Option<SecondChannel> = .None
+    ramp: u32
+    /// A multiple of the ramp's light. A distortion's strength.
+    emissive: f32
+    /// How much it hides what is behind it (0: light added; 1: an over-composite).
+    opacity: f32 = 0.0
+    /// How much of it is eaten away, 0..1.
+    erosion: f32 = 0.0
+    /// How softly it fades towards its edges across v (0: hard .. 1: from its middle).
+    edge: f32 = 0.5
+    /// How it fades along u (0: not; above, a power: whole at u = 0 to nothing at u = 1).
+    along: f32 = 0.0
+    /// Meshes: brighter where it is seen edge on, a power; negative: where it is seen face on, a
+    /// distortion's lens, thinning to nothing at its outline; 0: neither.
+    rim: f32 = 0.0
+    /// Only its side facing the eye is drawn (a shell's front, not its inside too).
+    one_sided: bool = false
+    /// A distortion (`High`, with `Settings.distortion`): how much of it there is is a height whose
+    /// slopes bend the light of what is behind it, `emissive` metres (as seen at its depth) for every
+    /// whole it rises over a metre, towards where it rises (negative: away). Its ramp, light and opacity
+    /// are not drawn.
+    distorts: bool = false
+    /// 0..1, how much of it is lit by the scene rather than glowing: at 1 its colour is an albedo lit by
+    /// the sun through its shadows, the sky and the local lights, and its ramp draws nothing.
+    lit: f32 = 0.0
+    /// How far its channel's slopes tilt the normal it is lit by (0: flat).
+    relief: f32 = 0.0
+}
+
+/// A second channel scrolling over what a [[VfxMaterial]] shows.
+@derive(Copy, Eq, Show)
+pub struct SecondChannel {
+    layer: u32
+    channel: u32
+    scroll: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// How far it pushes the first's coordinates about (0: not at all).
+    distort: f32 = 0.0
+    /// How much it eats away of what is shown, 0..1.
+    erode: f32 = 0.0
+}
+
+impl ig.gpu.Packed for VfxMaterial {
+    fn size() -> u64 { 96 }
+    fn put(m: Self, mut to: [u8], at: u64) -> u64 {
+        let own = SecondChannel { layer: m.layer, channel: m.channel }
+        let second = m.second ?? own
+        let flags: f32 = (if m.one_sided { 1.0 } else { 0.0 }) + (if m.distorts { 2.0 } else { 0.0 })
+        let rows: [ig.math.Vec4; 6] = [
+            vec4(m.layer.to_f32(), m.channel.to_f32(), m.scroll.x, m.scroll.y)
+            vec4(m.tiling.x, m.tiling.y, second.layer.to_f32(), second.channel.to_f32())
+            vec4(second.scroll.x, second.scroll.y, second.distort, second.erode)
+            vec4(m.ramp.to_f32(), m.emissive, m.opacity, m.erosion)
+            vec4(m.edge, m.along, m.rim, flags)
+            vec4(m.lit.clamp(0.0, 1.0), m.relief.max(0.0), 0.0, 0.0)
+        ]
+        ig.gpu.put_all(rows, mut to, at)
+    }
+}
+
+/// A body of fog an effect fills the air with: a ball of it, thickest at its heart and thinning smoothly
+/// to nothing at its radius, broken up into billows (`High`, with volumetric light; else left out). Lit as
+/// the mist is, glowing with its own light. As declared, grey smoke a little billowed.
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+pub struct FogBlob {
+    centre: ig.math.Vec3
+    /// Metres.
+    radius: f32
+    /// What it scatters of the light falling on it, 0..1.
+    albedo: ig.math.Vec3 = ig.math.Vec3 { x: 0.6, y: 0.6, z: 0.6 }
+    /// How much light it takes out a metre at its heart (1: a metre of it lets through a third).
+    density: f32
+    /// The light it gives off a metre at its heart (HDR).
+    emission: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// 0..1: how much it is broken up into billows drifting upwards (0: smooth).
+    noise: f32 = 0.5
+}
+
+/// What a [[VfxVolume]] is shaped like, in its own space (the box -1..1 each way, which its transform
+/// places): how much of it there is at a point, before its noise breaks it up.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum VfxVolumeShape {
+    /// A ball of radius 1: thickest at its heart, thinning to its skin (a burst, an orb, a puff).
+    Ball
+    /// A column along y from -1 to 1, radius 1 at its foot and `param` of that at its top (a breath of
+    /// fire from its apex with the foot at the far end; a beam; a pillar), thickest along its axis. Its
+    /// gas travels along it the way its noise drifts, and may cool, thin and break up as it goes.
+    Column
+    /// A ring lying in xz (a torus of radius 1 to its outer skin), its tube `param` of its radius thick
+    /// (0: a quarter): a shockwave's dust, a ring of flame.
+    Ring
+}
+
+/// A body of gas marched through for every pixel it covers (`High`, with `Settings.vfx_volumes`): the
+/// heart of a burst, a breath of fire, an orb of chakra, a cloud of smoke. Unlike a flipbook sprite it
+/// has depth: it is seen rightly from every side and from inside, hides and shows what passes through it
+/// and shadows itself. As declared: grey smoke, softly edged, billowed, cold.
+@derive(Copy, Eq, Show)
+pub struct VfxVolume {
+    /// From its own space to the world.
+    transform: ig.math.Mat4
+    /// What its smoke scatters of the light falling on it (0..1; black: it takes light out and gives none
+    /// back, so an orb of energy is its own glow and never a cloud in the sun).
+    albedo: ig.math.Vec3 = ig.math.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    /// How much light it takes out a metre at its heart (1 lets a third through a metre).
+    density: f32
+    /// The ramp its hot gas glows through, and how bright that is, a multiple of the ramp's light (0:
+    /// none, cold smoke).
+    ramp: u32 = 0
+    emissive: f32 = 0.0
+    /// 0..1, how much of it is hot (1: all of it at its hottest; between, its billows' heads have cooled
+    /// and the creases between them and its heart still glow, the creases last).
+    heat: f32 = 0.0
+    /// Seconds added to its noise's time, so volumes alike differ.
+    time: f32 = 0.0
+    /// How many billows lie across its radius.
+    billows: f32 = 2.0
+    /// 0..1, their kind (0: wisps and streaks drawn out along its drift: tongues of flame, strands of
+    /// mist; 1: rounded billows on a solid body).
+    rounded: f32 = 0.7
+    /// 0..1, how much of it is eaten away (1: gone: a cloud thinning out as it dies).
+    erosion: f32 = 0.0
+    /// 0..1, how much its noise is warped (turned over on itself).
+    warp: f32 = 0.3
+    /// How its noise drifts through it, in its own space, units a second (rising: +y), and radians a
+    /// second it turns about its own y (a vortex).
+    drift: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 0.3, z: 0.0 }
+    swirl: f32 = 0.0
+    shape: VfxVolumeShape
+    /// 0..1, how softly it thins towards its skin (0: of a piece to its skin, 1: all the way from its
+    /// heart).
+    edge: f32 = 0.6
+    /// 0..1, how hollow (0 solid, 0.8 a thin skin: a blast's front).
+    hollow: f32 = 0.0
+    /// The shape's own (see [[VfxVolumeShape]]).
+    param: f32 = 1.0
+    /// 0..1, how much of its heat a column's gas has lost by its far end.
+    cooling: f32 = 0.0
+    /// 0..1, how much a column breaks up the way its gas travels (1: a smooth jet where it comes from,
+    /// torn into separate tongues by its far end).
+    thinning: f32 = 0.0
+    /// 0..1, how ragged it is: its surface torn by finer noise, and its wisps drawn into sharp filaments.
+    ragged: f32 = 0.0
+    /// 0..1, the radius (of its own) of a core at its hottest and densest whatever its heat and however
+    /// hollow it is: an orb's blinding heart, the bright axis of a jet (0: none).
+    core: f32 = 0.0
+    /// Its claim on the frame's march, 0 first: the first rank keeps its steps and its light along the
+    /// ray while the budget allows, those after share what it leaves; volumes of one rank share alike.
+    /// Whoever plays effects sets it from what matters most to the player.
+    rank: u32 = 0
+    /// 0..1, how much of it is drawn: its light and how much it hides both this share. A volume handing
+    /// over to what stands in for it fades out by it.
+    opacity: f32 = 1.0
+}
+
+/// A frame's effects; as declared, nothing.
+@derive(Copy)
+pub struct Vfx {
+    sprites: [VfxSprite] = []
+    ribbons: [VfxRibbon] = []
+    /// Every ribbon's points, one ribbon after another.
+    points: [RibbonPoint] = []
+    meshes: [VfxMesh] = []
+    /// What the ribbons and meshes name, at most [[MAX_VFX_MATERIALS]] (more are left out).
+    materials: [VfxMaterial] = []
+    /// Fog in the air; the nearest are kept.
+    fog: [FogBlob] = []
+    /// Streams of flipbook sprites the renderer expands itself (on the GPU at `High`), and the rows of
+    /// curves and paths they name.
+    emitters: [VfxEmitter] = []
+    rows: [VfxRow] = []
+    /// Bodies of gas marched through per pixel (`High`, with `Settings.vfx_volumes`; else left out).
+    volumes: [VfxVolume] = []
+    /// Particles simulated on the GPU (`High`, with `Settings.vfx_compute`; else left out, and whoever
+    /// plays simulates on the CPU).
+    sim: Option<VfxSimFrame> = .None
+    /// Marks projected on the ground and what stands round it this frame (a scorch, cracks, a splatter), drawn
+    /// with the decals placed, these first where more are near than are drawn. `High` only.
+    decals: [Decal] = []
+    /// Objects broken into pieces of themselves, each piece flying, landing and fading as its launch says.
+    shattered: [Shattered] = []
+}
+
+/// Nothing in it to draw or to step: a simulation of no layers is nothing.
+pub fn Vfx.is_empty(v: Vfx) -> bool {
+    let stepped = v.sim is .Some(sim) && !sim.layers.is_empty()
+    v.sprites.is_empty() && v.ribbons.is_empty() && v.meshes.is_empty() && v.fog.is_empty() && v.emitters.is_empty()
+        && v.volumes.is_empty() && !stepped && v.decals.is_empty() && v.shattered.is_empty()
+}

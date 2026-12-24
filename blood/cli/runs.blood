@@ -1,0 +1,557 @@
+/// Worlds run and looked into with nobody connected: simulate, replay, what the rules cost and wrote, inspect, why,
+/// fork, audit, and what the game is made of.
+namespace ig.cli
+
+/// Run a headless bot match as fast as possible, optionally recording it.
+@derive(cli.Command)
+pub struct SimArgs {
+    seed: u64 = 1
+    bots: u32 = 4
+    /// Ticks to run (at the game's tick rate).
+    ticks: u64 = 3600
+    /// Directory to record the run into.
+    record: Option<str>
+    /// Start from one of the game's named levels (see `schema`) instead of its default world.
+    @cli.Command(conflicts: "from")
+    level: Option<str>
+    /// Start from a stored world: a server's `worlds/<name>`, or a store URL (`s3://bucket/prefix/<name>`).
+    ///
+    /// As it is stored: its newest save with the journal after it replayed; nothing is written back to it.
+    from: Option<str>
+}
+
+pub fn sim<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } { p.offer<SimArgs>("sim") { a => try d.simulate(a) } }
+
+/// A recording being written beside the world it is of, on the same thread.
+struct Recording { capture: ig.host.Capture, recorder: ig.host.Recorder }
+
+/// Record `w` from now on into `dir`.
+fn Driven.record<S: ig.kernel.Columns + std.Storable, C>(
+    d: Driven<S, C>, w: ig.kernel.World<S>, dir: str, seed: Option<u64>, note: str
+) -> Recording needs { std.sys.Fs } fails { Failed } {
+    let every = ig.host.snapshot_every(d.game)
+    let (capture, start) = ig.host.Capture.start(d.game, w, d.build, seed, every, note)
+    let recorder = ig.host.Recorder.create(dir, start) catch { why => fail Failed { why: "$why" } }
+    Recording { capture, recorder }
+}
+
+/// `input` made `after` of the world before it.
+fn Recording.tick<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire>(
+    mut r: Recording, input: ig.kernel.TickInput<C>, after: ig.kernel.World<S>
+) needs { std.sys.Fs } fails { Failed } {
+    r.recorder.write(r.capture.tick(input, after, after.hash())) catch { why => fail Failed { why: "$why" } }
+}
+
+fn Recording.finish<S: ig.kernel.Columns + std.Storable>(
+    mut r: Recording, last: ig.kernel.World<S>
+) needs { std.sys.Fs } fails { Failed } {
+    r.recorder.finish(r.capture.end(last)) catch { why => fail Failed { why: "$why" } }
+}
+
+priv fn Driven.simulate<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: SimArgs
+) -> std.json.Value needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Failed } {
+    let (world, from) = match a.from {
+        .Some(spec) => d.load_stored(spec)?,
+        .None => (d.start(a.level, a.seed)?, std.json.Value.Null),
+    }
+    let recordings: Vec<Recording> = []
+    if a.record is .Some(dir) {
+        let seed: Option<u64> = if world.tick == 0 { .Some(a.seed) } else { .None }
+        recordings.push(d.record(world, dir, seed, "integra sim")?)
+    }
+    let authority = ig.host.Authority.new(d.game, move world)
+    for i in 0..a.bots {
+        let _ = authority.join_bot(d.game, ig.kernel.Join {}, a.seed.wrapping_add(i.to_u64()), ig.host.Link {})
+    }
+    let began = std.sys.Clock.now()
+    for _ in 0..a.ticks {
+        let input = authority.step(d.game)
+        for i in 0..recordings.len() { recordings[i].tick(input, authority.world)? }
+    }
+    let wall = (std.sys.Clock.now() - began).to_f64() / 1e9
+    for i in 0..recordings.len() { recordings[i].finish(authority.world)? }
+    let simulated = a.ticks.to_f64() / d.game.tick_hz.to_f64()
+    ig.kernel.json_object([
+        ("ok", json_bool(true)), ("seed", std.json.Value.from_u64(a.seed)), ("from", from),
+        ("tick", std.json.Value.from_u64(authority.world.tick)), ("hash", json_hash(authority.world.hash())),
+        ("simulated_seconds", std.json.Value.from_f64(simulated)), ("wall_seconds", std.json.Value.from_f64(wall)),
+        ("realtime_factor", std.json.Value.from_f64((simulated / std.num.max(wall, 1e-9)).round())),
+        ("summary", d.toolkit.of(authority.world)), ("record", json_text_or_null(a.record))
+    ])
+}
+
+/// Re-run a recording from its first snapshot and check every recorded state hash.
+///
+/// When one differs, compare the replay with the next recorded snapshot and say what diverged.
+@derive(cli.Command)
+pub struct ReplayArgs {
+    @cli.Command(positional: true)
+    run: str
+    /// The last tick checked (default: the run's last).
+    until: Option<u64>
+}
+
+pub fn replay<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Stdio, std.sys.Fs } { p.offer<ReplayArgs>("replay") { a => try d.verify(a) } }
+
+priv fn Driven.verify<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: ReplayArgs
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let run = d.run(a.run)?
+    let checked = run.verify(d.game, a.until) catch {
+        std.sys.IoError { kind, path } => fail Failed { why: "$path: $kind" },
+        ig.kernel.BadStart.Snapshot { why } => fail Failed { why: "$why" },
+        ig.kernel.BadStart.NoLevel { level, .. } => fail Failed { why: "no level `$level`" },
+        why => fail Failed { why: "$why" },
+    }
+    checked.json()
+}
+
+// ---- What the rules cost, and what they wrote ----
+
+/// What each of the game's rules costs, or with `--writes` what they wrote, on a recording replayed.
+///
+/// Every step is metered: per system (and for the input's ops), µs per tick (mean, p95, p99, max) and its share of
+/// the step, the costliest first. The same table a server keeps for every level (`rules` in its `/api/status`). A
+/// system's time includes the shared services it calls (terrain, the spatial index), so removing a rule saves at most
+/// its line. The replay is checked against the hash the recording kept at its last tick (`matches_recording`;
+/// `replay` checks every tick and says what diverged).
+@derive(cli.Command)
+pub struct CostsArgs {
+    @cli.Command(positional: true)
+    run: str
+    /// The last tick replayed (default: the run's last).
+    until: Option<u64>
+    /// A text table for a person instead of JSON.
+    table: bool
+    /// Instead of what the rules cost, what they wrote, and how often for nothing.
+    ///
+    /// Per rule, each column it took to write (its change stamp moved), on how many ticks, and on how many of those
+    /// the column's bytes were different afterwards. The rest are writes that changed nothing (`idle`): each has the
+    /// state hash, the views and whatever is derived from the column work it out again. The most idle first.
+    writes: bool
+}
+
+pub fn costs<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    p.offer<CostsArgs>("costs") { a => if a.writes { try d.write_audit(a) } else { try d.meter(a) } }
+}
+
+/// A share of the step under which the text table puts a system with "the rest".
+priv const LEAST_SHARE: f64 = 0.001
+
+/// A replay the two tables are made of: its world, first at the run's start, and how far it goes.
+priv struct Rerun<S, C> { run: ig.host.Run<C>, world: ig.kernel.World<S>, to: u64 }
+
+priv fn Driven.rerun<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: CostsArgs
+) -> Rerun<S, C> needs { std.sys.Fs } fails { Failed } {
+    let run = d.run(a.run)?
+    let world = d.state_at(run, run.start_tick())?
+    let to = std.num.min(a.until ?? run.end_tick(), run.end_tick())
+    Rerun<S, C> { run, world, to }
+}
+
+/// Whether the world reached is the recording's then, if it kept a hash.
+priv fn Rerun.matches<S: ig.kernel.Columns + std.Storable, C>(r: Rerun<S, C>) -> Option<bool> {
+    let hash = r.world.hash()
+    for kept in r.run.hashes { if kept.0 == r.to { return .Some(kept.1 == hash) } }
+    .None
+}
+
+/// The report, `parts` the table under its name.
+priv fn Rerun.report<S: ig.kernel.Columns + std.Storable, C>(
+    r: Rerun<S, C>, a: CostsArgs, parts: Vec<(str, std.json.Value)>
+) -> std.json.Value {
+    let matches = r.matches()
+    let fields: Vec<(str, std.json.Value)> = [
+        ("ok", json_bool(matches != .Some(false))), ("run", ig.kernel.json_str(a.run)),
+        ("from_tick", std.json.Value.from_u64(r.run.start_tick())), ("to_tick", std.json.Value.from_u64(r.to)),
+        ("final_hash", json_hash(r.world.hash())),
+        ("matches_recording", match matches { .Some(same) => json_bool(same), .None => .Null }),
+        ("ticks", std.json.Value.from_u64(r.to.saturating_sub(r.run.start_tick())))
+    ]
+    for part in parts { fields.push(part.clone()) }
+    ig.kernel.json_object(fields)
+}
+
+/// `<run>: <n> ticks <from>..<to> of <game>`.
+priv fn Rerun.heading<S, C>(r: Rerun<S, C>, a: CostsArgs, game: str) -> str {
+    let from = r.run.start_tick()
+    "${a.run}: ${r.to.saturating_sub(from)} ticks $from..${r.to} of $game"
+}
+
+priv fn Driven.meter<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: CostsArgs
+) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let r = d.rerun(a)?
+    let costs = ig.host.Costs.new(d.game, [])
+    let step = ig.kernel.StepCosts {}
+    while r.world.tick < r.to {
+        let input = r.run.input(r.world.tick)
+        let _ = d.game.step_metered(mut r.world, input, mut step) { std.sys.Clock.now() }
+        costs.tick(step, [])
+    }
+    let spent = costs.spent(.Start)
+    if a.table && r.matches() != .Some(false) {
+        let ticks = costs.ticks(.Start)
+        let mean = std.text.fmt_f64_fixed(spent.to_f64() / 1e3 / std.num.max(ticks, 1).to_f64(), 1)
+        print_out("${r.heading(a, d.game.name)}, $mean µs a step; per system, µs per tick\n")
+        print_out(ig.host.cost_table(costs.lines(.Start), ticks, LEAST_SHARE))
+        return .Null
+    }
+    let table = costs.report(.Start, spent, false)
+    r.report(a, [("step_us", field(table, "tick_us")), ("parts", field(table, "parts"))])
+}
+
+/// One rule's writes over a replay: how many of them changed nothing, and each column it stamped.
+priv struct RuleWrites { name: str, idle: u64, columns: Vec<(str, ig.kernel.Written)> }
+
+/// Which columns each rule writes, and how often for nothing, each column's stamp and digest compared before and
+/// after every rule.
+priv fn Driven.write_audit<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: CostsArgs
+) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Failed } {
+    let r = d.rerun(a)?
+    let audit: ig.kernel.WriteAudit = std.Default.default()
+    audit.take(r.world)
+    while r.world.tick < r.to {
+        let input = r.run.input(r.world.tick)
+        // Numbered as `names` below: the ops, then the systems in order.
+        let _ = d.game.step_watched(mut r.world, input) { system, w =>
+            audit.seen(match system { .Some(i) => i + 1, .None => 0 }, w)
+        }
+    }
+    let names: Vec<str> = [ig.host.OPS.clone()]
+    for step in d.game.steps { names.push(step.name.clone()) }
+    let rules: Vec<RuleWrites> = []
+    for (rule, column, w) in audit.written() {
+        if rules.len() == 0 || rules[rules.len() - 1].name != names[rule] {
+            rules.push(RuleWrites { name: names[rule].clone(), idle: 0, columns: [] })
+        }
+        let at = rules.len() - 1
+        rules[at].idle += w.idle()
+        rules[at].columns.push((r.world.info(column).name, w))
+    }
+    for rule in mut rules {
+        rule.columns.sort_by { x, y =>
+            y.1.idle().cmp(x.1.idle()).then(y.1.stamped.cmp(x.1.stamped)).then(x.0.cmp(y.0))
+        }
+    }
+    rules.sort_by { x, y => y.idle.cmp(x.idle).then(x.name.cmp(y.name)) }
+    if a.table && r.matches() != .Some(false) {
+        let heading = r.heading(a, d.game.name)
+        print_out("$heading; per rule, the columns it wrote: ticks stamped, ticks changed, idle\n")
+        print_out(written_table(rules))
+        return .Null
+    }
+    r.report(a, [("rules", ig.kernel.json_list([rule.json() for rule in rules]))])
+}
+
+priv fn RuleWrites.json(rule: RuleWrites) -> std.json.Value {
+    let columns = [
+        ig.kernel.json_object([
+            ("column", ig.kernel.json_str(name)), ("stamped", std.json.Value.from_u64(w.stamped)),
+            ("changed", std.json.Value.from_u64(w.changed)), ("idle", std.json.Value.from_u64(w.idle()))
+        ]) for (name, w) in rule.columns
+    ]
+    ig.kernel.json_object([
+        ("name", ig.kernel.json_str(rule.name)),
+        ("kind", ig.kernel.json_str(if rule.name == ig.host.OPS { "part" } else { "rule" })),
+        ("idle", std.json.Value.from_u64(rule.idle)), ("columns", ig.kernel.json_list(columns))
+    ])
+}
+
+/// A line a column, the rule named on its first.
+priv fn written_table(rules: Vec<RuleWrites>) -> str {
+    let (rule_width, column_width): (u64, u64) = (0, 0)
+    for rule in rules {
+        rule_width = std.num.max(rule_width, rule.name.len())
+        for column in rule.columns { column_width = std.num.max(column_width, column.0.len()) }
+    }
+    let (out, blank) = ("", std.text.Char(32))
+    for rule in rules {
+        for i in 0..rule.columns.len() {
+            let (name, w) = rule.columns[i]
+            std.text.push_pad_end(mut out, if i == 0 { rule.name } else { "" }, rule_width, blank)
+            out.push("  ")
+            std.text.push_pad_end(mut out, name, column_width, blank)
+            for n in [w.stamped, w.changed, w.idle()] {
+                out.push("  ")
+                std.text.push_pad_start(mut out, "$n", 8, blank)
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+// ---- Anti-cheat ----
+
+/// Anti-cheat: replay a recording through the game's auditor and report what looks like an aimbot or a wallhack.
+///
+/// Per actor, and per account where the server logged which account played which (`accounts.jsonl` in the run).
+@derive(cli.Command)
+pub struct AuditArgs {
+    @cli.Command(positional: true)
+    run: str
+}
+
+pub fn audit<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire, A: std.Storable>(
+    mut p: Program, d: Driven<S, C>, auditor: Option<ig.kernel.Auditor<S, C, A>>
+) needs { std.sys.Stdio, std.sys.Fs } {
+    p.offer<AuditArgs>("audit") { a =>
+        match auditor {
+            .Some(auditor) => try d.review(auditor, a.run),
+            .None => .Err(Failed { why: "${d.game.name} has no auditor" }),
+        }
+    }
+}
+
+priv fn Driven.review<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire, A: std.Storable>(
+    d: Driven<S, C>, auditor: ig.kernel.Auditor<S, C, A>, dir: str
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let run = d.run(dir)?
+    let w = d.state_at(run, run.start_tick())?
+    let (start, observe, report) = (auditor.start, auditor.observe, auditor.report)
+    let kept = start()
+    for input in run.inputs {
+        observe(mut kept, w, input)
+        let _ = d.game.step(mut w, input)
+    }
+    ig.kernel.json_object([
+        ("ok", json_bool(true)), ("run", ig.kernel.json_str(dir)),
+        ("from_tick", std.json.Value.from_u64(run.start_tick())), ("to_tick", std.json.Value.from_u64(run.end_tick())),
+        ("audit", with_accounts(report(kept).clone(), account_log(dir)))
+    ])
+}
+
+/// `report` with the `account` of each of its `actors` that has one.
+fn with_accounts(report: std.json.Value, accounts: Map<str, str>) -> std.json.Value {
+    let .Some(.List { items }) = report.get_view("actors") else { return report.clone() }
+    let actors: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let entry = items.get(i).clone()
+        if entry.get_view("actor") is .Some(actor) && accounts.lookup(actor.encode()) is .Some(name) {
+            entry = json_with(entry, "account", ig.kernel.json_str(name))
+        }
+        actors.push(entry)
+    }
+    json_with(report, "actors", ig.kernel.json_list(actors))
+}
+
+/// The object `v` with `key` set to `value`.
+fn json_with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != key { out.push(keys.get(i), values.get(i).clone()) } }
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+/// The account's name by actor (as its JSON) from a server recording's `accounts.jsonl`, one
+/// `{"actor":..,"account":..}` a line; empty where there is none (bots, `integra sim`).
+priv fn account_log(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let text = std.sys.Fs.read_text(std.path.join(dir, "accounts.jsonl")) ?? ""
+    for line in text.split("\n") {
+        let read: Option<std.json.Value> = try ig.kernel.parse_json(line)
+        if read is .Some(v) && v.get_view("actor") is .Some(actor) && v.get_view("account") is .Some(.Str { value }) {
+            out.insert(actor.encode(), value.clone())
+        }
+    }
+    out
+}
+
+// ---- Looking in ----
+
+/// Print the world at a tick of a recording, or a stored world as it is stored, its journal replayed.
+@derive(cli.Command)
+pub struct InspectArgs {
+    /// A recording, or a stored world: a server's `worlds/<name>`, or a store URL (`s3://bucket/prefix/<name>`).
+    @cli.Command(positional: true)
+    run: str
+    /// Which tick of the recording (default: its last).
+    tick: Option<u64>
+    /// Only these components (repeatable), e.g. --component game.Player
+    @cli.Command(long: "component", value_name: "COMPONENT")
+    components: Vec<str>
+    /// Only these entities (repeatable).
+    @cli.Command(long: "entity", value_name: "ENTITY")
+    entities: Vec<u64>
+}
+
+pub fn inspect<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } {
+    p.offer<InspectArgs>("inspect") { a => try d.look_into(a) }
+}
+
+priv fn Driven.look_into<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: InspectArgs
+) -> std.json.Value needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Failed } {
+    let shown = ig.kernel.Filter {
+        components: a.components.clone(), entities: [ig.kernel.EntityId { raw } for raw in a.entities]
+    }
+    if is_stored(a.run) {
+        if a.tick is .Some(_) { fail Failed { why: "a stored world is at one tick: `--tick` is for recordings" } }
+        let (w, _) = d.load_stored(a.run)?
+        return read_value(w.inspect(shown))?
+    }
+    let run = d.run(a.run)?
+    read_value(d.state_at(run, a.tick ?? run.end_tick())?.inspect(shown))?
+}
+
+/// Why an entity did what it did: what the rules noted of it, a recording replayed.
+///
+/// The recording is replayed from the snapshot before `--since` with the rules' notes heard (`World.note`), and what
+/// they said of it through `--tick`'s step is told: per topic its last word and since when (`now`), and everything
+/// said from `--since` on (`history`), each naming the entities it mentions. The same as `rpc`'s `why`.
+@derive(cli.Command)
+pub struct WhyArgs {
+    @cli.Command(positional: true)
+    run: str
+    /// The entity asked about (its id, as `inspect` shows it).
+    entity: u64
+    /// The last tick heard (default: the run's last).
+    tick: Option<u64>
+    /// The first tick of the history (default: 30 seconds before `--tick`).
+    since: Option<u64>
+    /// One topic alone (`hunt`, `way`, ...; every topic heard is listed in `topics`).
+    topic: Option<str>
+}
+
+pub fn why<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Stdio, std.sys.Fs } { p.offer<WhyArgs>("why") { a => try d.hear(a) } }
+
+fn Driven.hear<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: WhyArgs
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let run = d.run(a.run)?
+    let ask = ig.host.WhyAsk {
+        entity: ig.kernel.EntityId { raw: a.entity }, tick: a.tick, since: a.since, topic: a.topic.clone()
+    }
+    let told = run.why(d.game, ask) catch {
+        std.sys.IoError { kind, path } => fail Failed { why: "$path: $kind" },
+        ig.kernel.BadStart.Snapshot { why } => fail Failed { why: "$why" },
+        ig.kernel.BadStart.NoLevel { level, .. } => fail Failed { why: "no level `$level`" },
+        why => fail Failed { why: "$why" },
+    }
+    told.json()
+}
+
+/// Continue a recording from a tick with bots in every seat, after optional edits.
+@derive(cli.Command)
+pub struct ForkArgs {
+    @cli.Command(positional: true)
+    run: str
+    tick: u64
+    /// Ticks to run (at the game's tick rate).
+    ticks: u64 = 1800
+    seed: u64 = 1
+    /// Edit before continuing (repeatable): ENTITY/COMPONENT[:PATH]=JSON or table/TABLE/ROW[:PATH]=JSON.
+    ///
+    /// ENTITY is an id or `world`; a table is one of the definition tables. Examples:
+    /// --set world/game.Tuning:gravity=12, --set table/game.Skill/12:cooldown_ticks=30
+    @cli.Command(long: "set", value_name: "EDIT")
+    sets: Vec<str>
+    /// Directory to record the fork into.
+    record: Option<str>
+}
+
+pub fn fork<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable + ig.kernel.Wire>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Stdio, std.sys.Fs } { p.offer<ForkArgs>("fork") { a => try d.continue_from(a) } }
+
+priv fn Driven.continue_from<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, a: ForkArgs
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let source = d.run(a.run)?
+    let w = d.state_at(source, a.tick)?
+    for edit in a.sets { apply_set(mut w, edit)? }
+    let edits = ig.kernel.json_list([ig.kernel.json_str(edit) for edit in a.sets])
+    let recordings: Vec<Recording> = []
+    if a.record is .Some(dir) {
+        recordings.push(
+            d.record(w, dir, .None, "fork of ${a.run} at tick ${a.tick}, edits: ${edits.encode()}")?
+        )
+    }
+    d.go_on(mut w, a.seed, a.ticks, mut recordings)?
+    for i in 0..recordings.len() { recordings[i].finish(w)? }
+    // The recording at the same tick, for comparison, where it reaches it.
+    let original: std.json.Value = if w.tick <= source.end_tick() {
+        d.summed_up(d.state_at(source, w.tick)?)
+    } else { .Null }
+    ig.kernel.json_object([
+        ("ok", json_bool(true)),
+        ("from", ig.kernel.json_object([
+            ("run", ig.kernel.json_str(a.run)), ("tick", std.json.Value.from_u64(a.tick))
+        ])),
+        ("edits", edits), ("fork", d.summed_up(w)), ("original", original), ("record", json_text_or_null(a.record))
+    ])
+}
+
+/// Play `w` on for `ticks` with the game's bot in every actor's seat, into each of `recordings`.
+fn Driven.go_on<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable + ig.kernel.Wire>(
+    d: Driven<S, C>, mut w: ig.kernel.World<S>, seed: u64, ticks: u64, mut recordings: Vec<Recording>
+) needs { std.sys.Fs } fails { Failed } {
+    let bots = ig.host.Bots.of(d.game, w, seed)
+    for _ in 0..ticks {
+        let input = bots.input(d.game, w)
+        let _ = d.game.step(mut w, input)
+        for i in 0..recordings.len() { recordings[i].tick(input, w)? }
+    }
+}
+
+/// Where a world is and what it comes to.
+priv fn Driven.summed_up<S: ig.kernel.Columns + std.Storable, C>(
+    d: Driven<S, C>, w: ig.kernel.World<S>
+) -> std.json.Value {
+    ig.kernel.json_object([
+        ("tick", std.json.Value.from_u64(w.tick)), ("hash", json_hash(w.hash())), ("summary", d.toolkit.of(w))
+    ])
+}
+
+// ---- What the game is ----
+
+/// Describe the game: its components, tables, asks, systems, command, levels and operator tools.
+@derive(cli.Command)
+pub struct SchemaArgs {}
+
+pub fn schema<S: ig.kernel.Columns + std.Storable, C: std.Storable + std.Json + std.Default>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Stdio } { p.offer<SchemaArgs>("schema") { _ => try d.describe() } }
+
+fn Driven.describe<S: ig.kernel.Columns + std.Storable, C: std.Storable + std.Json + std.Default>(
+    d: Driven<S, C>
+) -> std.json.Value fails { Failed } {
+    let tools = read_value(ig.kernel.describe(d.game.tools()))?
+    ig.kernel.json_object([
+        ("game", ig.kernel.json_str(d.game.name)), ("tick_hz", std.json.Value.from_u64(d.game.tick_hz.to_u64())),
+        ("fingerprint", ig.kernel.json_str(ig.kernel.hex16(d.game.layout.fingerprint))),
+        ("components", read_value(d.game.describe_components())?),
+        ("tables", read_value(d.game.describe_tables())?), ("asks", read_value(d.game.describe_asks())?),
+        ("systems", ig.kernel.json_list([ig.kernel.json_str(step.name) for step in d.game.steps])),
+        ("command", d.toolkit.commands()),
+        ("levels", ig.kernel.json_list([ig.kernel.json_str(level) for level in d.game.play.levels])),
+        ("tools", field(tools, "tools"))
+    ])
+}
+
+/// The game's operator tools: what each does, its parameters as JSON Schema and an example.
+///
+/// Use them with `rpc`'s `op`, or on a live server with `POST /api/op` (a server adds its own, such as `bots`:
+/// `GET /api/tools`).
+@derive(cli.Command)
+pub struct ToolsArgs {}
+
+pub fn tools<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut p: Program, d: Driven<S, C>
+) needs { std.sys.Stdio } { p.offer<ToolsArgs>("tools") { _ => try read_value(ig.kernel.describe(d.game.tools())) } }

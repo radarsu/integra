@@ -1,0 +1,239 @@
+/// A glyph's outline (the `glyf` table): its contours as lines and quadratic curves, y up, in the
+/// font's units. Glyphs made of others (`é` is `e` and an accent) come out as one outline.
+namespace ig.font
+
+/// One stretch of a contour: straight, or a quadratic curve pulled towards `control`.
+@derive(Copy)
+priv struct Curve { from: ig.math.Vec2, control: ig.math.Vec2, to: ig.math.Vec2, straight: bool }
+
+priv struct Outline {
+    curves: Vec<Curve> = []
+    /// How many glyphs were put together for it.
+    pieces: u64 = 0
+    /// The box around every point, controls included.
+    low: ig.math.Vec2 = .{ x: std.f32.MAX, y: std.f32.MAX }
+    high: ig.math.Vec2 = .{ x: std.f32.MIN, y: std.f32.MIN }
+}
+
+/// Where a component is put: `(a·x + c·y + e, b·x + d·y + f)`.
+@derive(Copy)
+priv struct Place { a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 1.0, e: f32 = 0.0, f: f32 = 0.0 }
+
+priv fn Place.apply(p: Place, x: f32, y: f32) -> ig.math.Vec2 {
+    ig.math.vec2(p.a * x + p.c * y + p.e, p.b * x + p.d * y + p.f)
+}
+
+/// `inner` first, then `outer`.
+priv fn Place.within(inner: Place, outer: Place) -> Place {
+    Place {
+        a: outer.a * inner.a + outer.c * inner.b
+        b: outer.b * inner.a + outer.d * inner.b
+        c: outer.a * inner.c + outer.c * inner.d
+        d: outer.b * inner.c + outer.d * inner.d
+        e: outer.a * inner.e + outer.c * inner.f + outer.e
+        f: outer.b * inner.e + outer.d * inner.f + outer.f
+    }
+}
+
+/// Glyphs made of glyphs made of glyphs, no deeper and no more than this: a damaged font can name itself.
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_PIECES: u64 = 1024
+
+/// The outline of a glyph; no curves for one that is blank (a space) or that the font has not.
+priv fn outline_of(font: Font, glyph: u16) -> Outline {
+    let outline = Outline {}
+    draw_glyph(font, glyph.to_u64(), Place {}, 0, mut outline)
+    outline
+}
+
+priv fn draw_glyph(font: Font, glyph: u64, place: Place, depth: u64, mut outline: Outline) {
+    if depth == MAX_DEPTH || outline.pieces == MAX_PIECES || glyph >= font.glyphs { return }
+    outline.pieces += 1
+    let start = location(font, glyph)
+    if location(font, glyph + 1) <= start { return }
+    let at = font.outlines.at + start
+    let contours = i16_at(font.data, at)
+    if contours >= 0 {
+        draw_contours(font.data, at + 10, contours.to_u64(), place, mut outline)
+    } else {
+        draw_components(font, at + 10, place, depth, mut outline)
+    }
+}
+
+/// Where in the outlines a glyph's begins, which is where the one before it ends.
+priv fn location(font: Font, glyph: u64) -> u64 {
+    let at = font.locations.at
+    if font.long_locations { u32_at(font.data, at + glyph * 4) } else { u16_at(font.data, at + glyph * 2) * 2 }
+}
+
+priv const ARGUMENTS_ARE_WORDS: u64 = 1
+priv const ARGUMENTS_ARE_OFFSETS: u64 = 2
+priv const HAS_SCALE: u64 = 8
+priv const HAS_MORE: u64 = 0x20
+priv const HAS_TWO_SCALES: u64 = 0x40
+priv const HAS_MATRIX: u64 = 0x80
+
+priv fn fraction(data: [u8], at: u64) -> f32 { i16_at(data, at).to_f32() / 16384.0 }
+
+priv fn draw_components(font: Font, first: u64, place: Place, depth: u64, mut outline: Outline) {
+    let data = font.data.view_of()
+    let at = first
+    while at < data.len() {
+        let flags = u16_at(data, at)
+        let glyph = u16_at(data, at + 2)
+        at += 4
+        let own = Place {}
+        let words = flags & ARGUMENTS_ARE_WORDS != 0
+        if flags & ARGUMENTS_ARE_OFFSETS != 0 {
+            let both = u16_at(data, at)
+            own.e = (if words { both.to_i16().to_i32() } else { (both >> 8).to_i8().to_i32() }).to_f32()
+            own.f = (if words { i16_at(data, at + 2) } else { both.to_i8().to_i32() }).to_f32()
+        }
+        at += if words { 4 } else { 2 }
+        if flags & HAS_MATRIX != 0 {
+            own.a = fraction(data, at)
+            own.b = fraction(data, at + 2)
+            own.c = fraction(data, at + 4)
+            own.d = fraction(data, at + 6)
+            at += 8
+        } else if flags & HAS_TWO_SCALES != 0 {
+            own.a = fraction(data, at)
+            own.d = fraction(data, at + 2)
+            at += 4
+        } else if flags & HAS_SCALE != 0 {
+            own.a = fraction(data, at)
+            own.d = own.a
+            at += 2
+        }
+        draw_glyph(font, glyph, own.within(place), depth + 1, mut outline)
+        if flags & HAS_MORE == 0 { return }
+    }
+}
+
+priv const ON_CURVE: u8 = 1
+priv const X_SHORT: u8 = 2
+priv const Y_SHORT: u8 = 4
+priv const REPEATS: u8 = 8
+priv const X_SAME_OR_POSITIVE: u8 = 0x10
+priv const Y_SAME_OR_POSITIVE: u8 = 0x20
+
+/// A contour's points come as three runs: flags, each worth one point or several, then what every x
+/// adds to the one before it, then the same for y.
+priv fn draw_contours(data: [u8], at: u64, contours: u64, place: Place, mut outline: Outline) {
+    if contours == 0 { return }
+    let points = u16_at(data, at + contours * 2 - 2) + 1
+    // A lone point is an anchor older hinting programs used, not something to draw.
+    if points == 1 { return }
+    let next = at + contours * 2
+    next += 2 + u16_at(data, next)
+    let flags: Vec<u8> = Vec.with_capacity(points)
+    while flags.len() < points {
+        // A font cut short has no more points.
+        if next >= data.len() { return }
+        let flag = data[next]
+        next += 1
+        let more = flag & REPEATS != 0 && next < data.len()
+        for _ in 0..(if more { data[next].to_u64() } else { 0 }) + 1 { flags.push(flag) }
+        if more { next += 1 }
+    }
+    let xs = coordinates(data, mut next, flags, points, X_SHORT, X_SAME_OR_POSITIVE)
+    let ys = coordinates(data, mut next, flags, points, Y_SHORT, Y_SAME_OR_POSITIVE)
+    let first: u64 = 0
+    for c in 0..contours {
+        let end = std.num.min(u16_at(data, at + c * 2) + 1, points)
+        let pen = Pen {}
+        for i in first..end { pen.point(place.apply(xs[i], ys[i]), flags[i] & ON_CURVE != 0, mut outline) }
+        pen.close(mut outline)
+        first = std.num.max(first, end)
+    }
+}
+
+/// One coordinate of every point: a byte with its sign in the flags, a word, or the one before again.
+priv fn coordinates(data: [u8], mut at: u64, flags: [u8], points: u64, short: u8, same_or_positive: u8) -> Vec<f32> {
+    let value: i32 = 0
+    let values: Vec<f32> = Vec.with_capacity(points)
+    for i in 0..points {
+        let flag = flags[i]
+        let same = flag & same_or_positive != 0
+        if flag & short != 0 {
+            let by = if at < data.len() { data[at].to_i32() } else { 0 }
+            value += if same { by } else { -by }
+            at += 1
+        } else if !same {
+            value += i16_at(data, at)
+            at += 2
+        }
+        values.push(value.to_i16().to_f32())
+    }
+    values
+}
+
+/// Draws one contour through its points. Between two points off the curve there is one on it, half
+/// way, that the font leaves out; a contour may also start off the curve.
+@derive(Copy)
+priv struct Pen {
+    start: Option<ig.math.Vec2> = .None
+    last: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// The control point the next curve bends towards.
+    control: Option<ig.math.Vec2> = .None
+    /// A first point that was off the curve: the control of the curve that closes the contour.
+    opening: Option<ig.math.Vec2> = .None
+}
+
+priv fn Pen.point(mut pen: Pen, p: ig.math.Vec2, on_curve: bool, mut outline: Outline) {
+    if pen.start is .None {
+        if on_curve {
+            pen.begin(p, mut outline)
+        } else if pen.opening is .Some(first) {
+            pen.begin(first.lerp(p, 0.5), mut outline)
+            pen.control = .Some(p)
+        } else {
+            pen.opening = .Some(p)
+        }
+        return
+    }
+    if pen.control is .Some(control) {
+        pen.curve(control, if on_curve { p } else { control.lerp(p, 0.5) }, mut outline)
+        pen.control = if on_curve { .None } else { .Some(p) }
+    } else if on_curve {
+        pen.line(p, mut outline)
+    } else {
+        pen.control = .Some(p)
+    }
+}
+
+priv fn Pen.close(mut pen: Pen, mut outline: Outline) {
+    let .Some(start) = pen.start else { return }
+    if pen.opening is .Some(opening) {
+        if pen.control is .Some(control) { pen.curve(control, control.lerp(opening, 0.5), mut outline) }
+        pen.curve(opening, start, mut outline)
+    } else if pen.control is .Some(control) {
+        pen.curve(control, start, mut outline)
+    } else {
+        pen.line(start, mut outline)
+    }
+}
+
+priv fn Pen.begin(mut pen: Pen, p: ig.math.Vec2, mut outline: Outline) {
+    pen.start = .Some(p)
+    pen.last = p
+    outline.reach(p)
+}
+
+priv fn Pen.line(mut pen: Pen, to: ig.math.Vec2, mut outline: Outline) {
+    outline.curves.push(.{ from: pen.last, control: to, to, straight: true })
+    outline.reach(to)
+    pen.last = to
+}
+
+priv fn Pen.curve(mut pen: Pen, control: ig.math.Vec2, to: ig.math.Vec2, mut outline: Outline) {
+    outline.curves.push(.{ from: pen.last, control, to, straight: false })
+    outline.reach(control)
+    outline.reach(to)
+    pen.last = to
+}
+
+priv fn Outline.reach(mut outline: Outline, p: ig.math.Vec2) {
+    outline.low = outline.low.min(p)
+    outline.high = outline.high.max(p)
+}

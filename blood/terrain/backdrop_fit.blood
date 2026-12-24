@@ -1,0 +1,228 @@
+/// Fitting a backdrop's ground to the play map it meets, and letting the map's water out of it.
+namespace ig.terrain
+
+/// A rectangle of the ground, `(x, z)` corners, metres.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rect { pub low: ig.math.Vec2, pub high: ig.math.Vec2 }
+
+/// Grown by `by` on every side.
+pub fn Rect.grown(r: Rect, by: f32) -> Rect {
+    Rect { low: r.low.sub(ig.math.vec2(by, by)), high: r.high.add(ig.math.vec2(by, by)) }
+}
+
+/// Whether a point lies within it, off its edges.
+@inline
+pub fn Rect.holds(r: Rect, x: f32, z: f32) -> bool { x > r.low.x && x < r.high.x && z > r.low.y && z < r.high.y }
+
+/// How far a point lies outside it, metres (0 within and on its edges).
+@inline
+priv fn out_of(r: Rect, x: f32, z: f32) -> f32 {
+    let dx = max(max(r.low.x - x, x - r.high.x), 0.0)
+    let dz = max(max(r.low.y - z, z - r.high.y), 0.0)
+    (dx * dx + dz * dz).sqrt()
+}
+
+/// How far within it a point lies, metres (0 outside).
+priv fn depth_in(r: Rect, x: f32, z: f32) -> f32 {
+    max(min(min(min(x - r.low.x, r.high.x - x), z - r.low.y), r.high.y - z), 0.0)
+}
+
+/// How many cells beyond the map's edge grown land is fitted to it again once grown ([[Fit]]): a seam, not a band.
+pub const SEAM: f32 = 4.0
+
+/// The share of a meeting's sink the backdrop lies under the map at its very edge (deepest one cell in).
+priv const EDGE_SINK: f32 = 0.1
+
+/// How widely the map's rim is averaged for a point beyond it, as a share of how far beyond: the rim's own detail right at
+/// the edge, only its broad shape further out (so nothing of the edge is drawn out into streaks across the band).
+priv const RIM_SPREAD: f32 = 0.7
+
+/// Steps to the eight points of a ring round one.
+priv const RING: [(f32, f32); 8] = [
+    (1.0, 0.0), (0.70710678118654752440, 0.70710678118654752440), (0.0, 1.0), (-0.70710678118654752440, 0.70710678118654752440),
+    (-1.0, 0.0), (-0.70710678118654752440, -0.70710678118654752440), (0.0, -1.0), (0.70710678118654752440, -0.70710678118654752440),
+]
+
+/// Where the map's rim is read for a point `out` metres outside it, to be averaged: the nearest point of its edge and a
+/// ring round that, which widens with `out`.
+priv fn rim_of(r: Rect, x: f32, z: f32, out: f32) -> [ig.math.Vec2; 9] {
+    let at = ig.math.vec2(x.clamp(r.low.x, r.high.x), z.clamp(r.low.y, r.high.y))
+    let spread = out * RIM_SPREAD
+    let points: [ig.math.Vec2; 9] = [at; 9]
+    for k in 0..8 {
+        let (dx, dz) = RING[k]
+        points[k + 1] = ig.math.vec2(
+            (at.x + dx * spread).clamp(r.low.x, r.high.x), (at.y + dz * spread).clamp(r.low.y, r.high.y),
+        )
+    }
+    points
+}
+
+/// Fit `ground` to the play map in `rect`, over `band` metres beyond its edge: `map` is the map's height at a point of the
+/// backdrop's own coordinates. Under the map it is the map's own ground, so water settles on the backdrop as on the map
+/// (its lakes and rivers there, none in a pit the sink would leave); it is sunk out of sight only once the water has settled
+/// ([[sink_under]]).
+priv fn fit_to(mut ground: Heightfield, rect: Rect, band: f32, sink: f32, map: (f32, f32) -> f32) {
+    for k in 0..ground.heights.len() {
+        let (i, j) = ground.heights.coords(k)
+        let p = ground.frame.position(i, j)
+        let out = out_of(rect, p.x, p.y)
+        if out > band { continue }
+        if out <= 0.0 {
+            ground.heights.data[k] = map(p.x, p.y)
+            continue
+        }
+        let sum: f32 = 0.0
+        for q in rim_of(rect, p.x, p.y, out) { sum += map(q.x, q.y) }
+        let rim = sum / 9.0 - sink * EDGE_SINK
+        ground.heights.data[k] = lerp(rim, ground.heights.data[k], ig.math.smoothstep(0.0, 1.0, out / band))
+    }
+}
+
+/// How steeply the way the map's water leaves by falls along its floor at least (rise over run), how wide its floor is
+/// (cells either side of its line) and how steep the sides of a valley cut for it (rise over run).
+priv const OUTFLOW_GRADE: f32 = 0.004
+priv const OUTFLOW_FLOOR: f32 = 1.5
+priv const OUTFLOW_SIDES: f32 = 0.7
+/// How far from the map the way its water leaves by heads away from it, out of its mouth, before it may turn along the
+/// land, metres.
+priv const OUTFLOW_AWAY: f32 = 160.0
+
+/// A way out as far as sample `at`, for a heap to take the best of first: the highest it climbs (as an order key), then its
+/// length, in one word, and the least sample of equals; each counted down.
+@derive(Copy, Eq, Ord)
+priv struct Lead { ease: u64, first: u64 }
+
+@inline priv fn Lead.to(cost: u64, at: u64) -> Lead { Lead { ease: std.u64.MAX - cost, first: std.u64.MAX - at } }
+
+/// The way the map's water leaves: its samples from the map's mouth, and its floor there.
+priv struct Outflow { line: Vec<u64>, floor: Vec<f32> }
+
+/// The way the water of the map in `rect` leaves over `ground`: from the lowest sample of the map's edge (its mouth) along
+/// the way out that climbs least (of those, the shortest), outside the map and away from it from the mouth (within
+/// [[OUTFLOW_AWAY]] of the map only where it is no further from the mouth than from the map, give or take [[SEAM]] cells: a
+/// river leaves a valley, it does not run round it), to the first sample `done(sample, mouth's height)` says ends it. Its
+/// floor falls from the mouth's height at least [[OUTFLOW_GRADE]] and is never above the ground.
+priv fn way_out(ground: Heightfield, rect: Rect, done: (u64, f32) -> bool) -> Option<Outflow> {
+    let frame = ground.frame
+    let h = ground.heights
+    let n = h.len()
+    let places = Vec.from_fn(n, { k => frame.position(k % frame.nx, k / frame.nx) })
+    // How far off the map; 0 on it and its very edge (what is left as the map has it).
+    let out = places.map({ p => out_of(rect, p.x, p.y) })
+    let found: Option<u64> = .None
+    for k in 0..n {
+        if out[k] > 0.0 || (found is .Some(m) && order_key(h.data[k]) >= order_key(h.data[m])) { continue }
+        let edge = false
+        h.around8(k, { next, _length => edge = edge || out[next] > 0.0 })
+        if edge { found = .Some(k) }
+    }
+    let .Some(mouth) = found else { return .None }
+    let level = h.data[mouth]
+    let from: Vec<u32> = Vec.filled(n, 0)
+    let best: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    best[mouth] = order_key(level).to_u64() << 32
+    let ways: std.BinaryHeap<Lead> = std.BinaryHeap.new()
+    ways.push(Lead.to(best[mouth], mouth))
+    let end: Option<u64> = .None
+    while ways.pop() is .Some(way) {
+        let cost = std.u64.MAX - way.ease
+        let k = std.u64.MAX - way.first
+        if cost > best[k] { continue }
+        if k != mouth && done(k, level) {
+            end = .Some(k)
+            break
+        }
+        h.around8(k, { next, length =>
+            let by_the_edge = out[next] < OUTFLOW_AWAY && places[next].distance(places[mouth]) > out[next] + SEAM * frame.cell
+            if out[next] > 0.0 && !by_the_edge {
+                let climbs = std.num.max(cost >> 32, order_key(h.data[next]).to_u64())
+                let on = (climbs << 32) | ((cost & 0xffff_ffff) + (if length > 1.0 { 14 } else { 10 }))
+                if on < best[next] {
+                    best[next] = on
+                    from[next] = k.to_u32()
+                    ways.push(Lead.to(on, next))
+                }
+            }
+        })
+    }
+    let .Some(last) = end else { return .None }
+    let back = [last].to_vec()
+    while back[back.len() - 1] != mouth { back.push(from[back[back.len() - 1]].to_u64()) }
+    let line = Vec.from_fn(back.len(), { k => back[back.len() - 1 - k] })
+    let floor = [level].to_vec()
+    for k in 1..line.len() {
+        let falls = OUTFLOW_GRADE * places[line[k]].distance(places[line[k - 1]])
+        floor.push(min(floor[k - 1] - falls, h.data[line[k]]))
+    }
+    .Some(Outflow { line, floor })
+}
+
+/// Lay the river the map's water leaves by into the shape (`ground` read as uplift, before the land grows: `Fit.Uplift`):
+/// from the map's mouth along the way out that climbs least to the backdrop's edge, its floor falling all the way
+/// ([[way_out]]) and `wide` metres either side of its line. Answers the samples to be held as laid while the land grows
+/// round them and drains to them, the map's and that river's: the land cuts its valley down to it, as a river through
+/// rising land does.
+priv fn lay_outflow(mut ground: Heightfield, rect: Rect, wide: f32) -> Grid<bool> {
+    let frame = ground.frame
+    let h = ground.heights
+    let held = Grid {
+        nx: frame.nx, nz: frame.nz, data: Vec.from_fn(h.len(), { k =>
+            let p = frame.position(k % frame.nx, k / frame.nx)
+            out_of(rect, p.x, p.y) <= 0.0
+        }),
+    }
+    let .Some(way) = way_out(ground, rect, { k, _level => h.on_edge(k) }) else { return held }
+    let on = frame.grid(false)
+    for n in 0..way.line.len() {
+        let floor = way.floor[n]
+        let at = frame.position(way.line[n] % frame.nx, way.line[n] / frame.nx)
+        frame.each_near(at, wide, { i, j, p =>
+            let d = p.sub(at)
+            let k = on.index(i, j)
+            if out_of(rect, p.x, p.y) > 0.0 && d.dot(d) <= wide * wide {
+                ground.heights.data[k] = if on.data[k] { min(ground.heights.data[k], floor) } else { floor }
+                on.data[k] = true
+                held.data[k] = true
+            }
+        })
+    }
+    held
+}
+
+/// Give the map's water a way out (once the land is fitted to the map in `rect`: its ground): along [[way_out]] to the
+/// first place whose water already runs off lower than the mouth, a valley is cut whose floor only ever falls. Where the
+/// land beyond falls away already, nothing is cut; where it rose against the map's mouth, the map's valley would fill to the
+/// brim, a lake standing round the map: the map's river leaves by that valley instead.
+priv fn drain_out(mut ground: Heightfield, rect: Rect) {
+    let frame = ground.frame
+    // How high water stands everywhere, filled from the land's edge.
+    let filled = ground.heights.drainage(1.0, .None).filled
+    let .Some(way) = way_out(ground, rect, { k, level => filled[k] < level - 1.0 }) else { return }
+    // Already running off: nothing to cut.
+    if filled[way.line[0]] <= ground.heights.data[way.line[0]] { return }
+    // Cut where it stood higher: a floor `OUTFLOW_FLOOR` cells either side, sides rising from it.
+    let wide = OUTFLOW_FLOOR * frame.cell
+    let cuts = Vec.from_fn(way.line.len(), { n => ground.heights.data[way.line[n]] - way.floor[n] })
+    for n in 0..way.line.len() {
+        if cuts[n] <= 0.0 { continue }
+        let at = frame.position(way.line[n] % frame.nx, way.line[n] / frame.nx)
+        frame.each_near(at, wide + cuts[n] / OUTFLOW_SIDES, { i, j, p =>
+            let side = way.floor[n] + max(p.distance(at) - wide, 0.0) * OUTFLOW_SIDES
+            let k = ground.heights.index(i, j)
+            if side < ground.heights.data[k] && out_of(rect, p.x, p.y) > 0.0 { ground.heights.data[k] = side }
+        })
+    }
+}
+
+/// Sink `ground` under the play map in `rect` by `sink` (least at its very edge, deepest one cell in), so the map's own
+/// ground covers it everywhere.
+priv fn sink_under(mut ground: Heightfield, rect: Rect, sink: f32) {
+    for k in 0..ground.heights.len() {
+        let (i, j) = ground.heights.coords(k)
+        let p = ground.frame.position(i, j)
+        if out_of(rect, p.x, p.y) > 0.0 { continue }
+        let deep = ig.math.smoothstep(0.0, 1.0, depth_in(rect, p.x, p.y) / ground.frame.cell)
+        ground.heights.data[k] -= sink * (EDGE_SINK + (1.0 - EDGE_SINK) * deep)
+    }
+}

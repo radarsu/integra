@@ -50,6 +50,15 @@ fn leave_all(hosted: &mut Hosted<Game>) {
     }
 }
 
+#[test]
+fn telemetry_is_kept_by_a_node_that_has_recorded_nothing_yet() {
+    let dir = TempDir::new("telemetry");
+    let file = dir.0.join("runs/2026").join(status::TELEMETRY_FILE);
+    saves::append(&file, "one").expect("the folder is made");
+    saves::append(&file, "two").expect("and kept");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+}
+
 /// What the server does to one partition at `tick` of a run: its bots leave, or one comes back.
 fn schedule(hosted: &mut Hosted<Game>, tick: u64, leave: u64, join: u64) {
     if tick == leave {

@@ -1,0 +1,316 @@
+/// The cipher of a link between two members of a fleet: the Noise protocol (noiseprotocol.org,
+/// revision 34) for the one pattern and suite the links use, [[NOISE_PATTERN]], byte for byte what
+/// the Rust crate `snow` speaks.
+///
+/// **The handshake** is two messages of [[NOISE_MESSAGE]] bytes. `NN`: no static keys, a member is
+/// whoever holds the pre-shared key. `psk0`: that key is mixed in before anything else, so the very
+/// first message is already authenticated by it, and a stranger's fails to open and is answered
+/// nothing. X25519 ephemerals give forward secrecy, a key leaked later opens no recorded link. Both
+/// sides bind the same `prologue` (what the link is, and which version of it) or fail to open.
+///
+/// ```text
+/// initiator                                      responder
+/// let hello = NoiseHello.new(key, prologue)?     .
+/// send hello.message        ->                   let said = noise_answer(key, prologue, message)?
+/// let ends = hello.finish(answer)?         <-    send said.message, use said.ends
+/// ```
+///
+/// **Records.** Afterwards each direction is a stream of records: a big-endian 16-bit length, then
+/// that many sealed bytes, at most [[NOISE_MAX_PAYLOAD]] of plaintext each and the tag. They cut the
+/// plaintext wherever it is cut, so what is framed above sees a byte stream. Each direction counts
+/// its own records, so one that is tampered with, replayed, left out or out of order does not open.
+///
+/// Nothing here reads a socket. The cryptography is `std.crypto`'s, which is unaudited.
+namespace ig.net
+
+/// The Noise pattern and suite of every link.
+pub const NOISE_PATTERN: str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s"
+/// How long each of the two handshake messages is: a public key and a tag.
+pub const NOISE_MESSAGE: u64 = 48
+/// The most bytes one record's sealed part may be: what the Noise specification fixes.
+pub const NOISE_MAX_RECORD: u64 = 65_535
+/// The authentication tag each record ends with.
+pub const NOISE_TAG: u64 = 16
+/// The most plaintext one record carries.
+pub const NOISE_MAX_PAYLOAD: u64 = 65_519
+
+priv const KEY: u64 = 32
+
+/// What arrived is not from a holder of the key, or not what it sent, in the order it sent it: the
+/// link is over.
+@derive(Copy, Eq, Show)
+pub struct NoiseRejected {}
+
+/// HMAC-BLAKE2s of `a` then `b`.
+priv fn hmac(key: [u8; 32], a: [u8], b: [u8]) -> [u8; 32] {
+    let pad: [u8; 64] = [0x36; 64]
+    for i in 0..KEY { pad[i] = pad[i] ^ key[i] }
+    let inner = std.crypto.Blake2s.new()
+    inner.update(pad)
+    inner.update(a)
+    inner.update(b)
+    let digest = inner.finish()
+    for i in 0..64u64 { pad[i] = pad[i] ^ 0x6a } // 0x36 ^ 0x5c
+    let outer = std.crypto.Blake2s.new()
+    outer.update(pad)
+    outer.update(digest)
+    std.mem.volatile_zero(mut pad)
+    outer.finish()
+}
+
+/// Noise's `SymmetricState`: the chaining key, the handshake's running hash, and the cipher key it
+/// stands at. In this pattern every key seals one message, so its nonce is always 0.
+priv struct Symmetric {
+    priv chain: [u8; 32]
+    priv hash: [u8; 32]
+    priv key: [u8; 32]
+}
+
+/// Started on the pattern's name and the prologue, with the pre-shared key mixed in (the `psk`
+/// token, which this pattern begins with).
+priv fn Symmetric.new(psk: [u8; 32], prologue: [u8]) -> Symmetric {
+    let name = std.crypto.blake2s_256(NOISE_PATTERN)
+    let s = Symmetric { chain: name, hash: name, key: [0; 32] }
+    s.mix_hash(prologue)
+    let temp = hmac(s.chain, psk, "")
+    s.chain = hmac(temp, b"\x01", "")
+    let hashed = hmac(temp, s.chain, b"\x02")
+    s.mix_hash(hashed)
+    s.key = hmac(temp, hashed, b"\x03")
+    std.mem.volatile_zero(mut temp)
+    s
+}
+
+priv fn Symmetric.mix_hash(mut s: Symmetric, data: [u8]) {
+    let h = std.crypto.Blake2s.new()
+    h.update(s.hash)
+    h.update(data)
+    s.hash = h.finish()
+}
+
+/// The two keys HKDF draws from the chaining key and `input`.
+priv fn Symmetric.draw(s: Symmetric, input: [u8]) -> ([u8; 32], [u8; 32]) {
+    let temp = hmac(s.chain, input, "")
+    let first = hmac(temp, b"\x01", "")
+    let second = hmac(temp, first, b"\x02")
+    std.mem.volatile_zero(mut temp)
+    (first, second)
+}
+
+priv fn Symmetric.mix_key(mut s: Symmetric, input: [u8]) {
+    let (chain, key) = s.draw(input)
+    s.chain = chain
+    s.key = key
+}
+
+/// The `e` token, in a pattern with a pre-shared key: the public key hashed, and mixed in.
+priv fn Symmetric.mix_ephemeral(mut s: Symmetric, public: [u8]) {
+    s.mix_hash(public)
+    s.mix_key(public)
+}
+
+/// A handshake message's end: the tag that seals no payload under all that was mixed in so far.
+priv fn Symmetric.seal(mut s: Symmetric) -> [u8; 16] {
+    let tag: [u8; 16] = [0; 16]
+    std.crypto.chacha20_poly1305_seal_into(s.key, nonce(0), s.hash, "", mut tag) ?? {}
+    s.mix_hash(tag)
+    tag
+}
+
+priv fn Symmetric.open(mut s: Symmetric, tag: [u8]) fails { NoiseRejected } {
+    let nothing: [u8; 0] = []
+    try { std.crypto.chacha20_poly1305_open_into(s.key, nonce(0), s.hash, tag, mut nothing)? } catch {
+        _ => fail NoiseRejected {}
+    }
+    s.mix_hash(tag)
+}
+
+/// The two directions' ciphers, the initiator's sending one first. Ends the state: its secrets are
+/// wiped.
+priv fn Symmetric.split(mut s: Symmetric) -> ([u8; 32], [u8; 32]) {
+    let keys = s.draw("")
+    s.wipe()
+    keys
+}
+
+priv fn Symmetric.wipe(mut s: Symmetric) {
+    std.mem.volatile_zero(mut s.chain)
+    std.mem.volatile_zero(mut s.key)
+}
+
+priv fn nonce(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut out, 4, n)
+    out
+}
+
+priv fn array32(from: [u8]) -> [u8; 32] requires from.len() == 32 {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, from)
+    out
+}
+
+/// The secret the two ephemerals share, mixed in. A public key of low order shares nothing with
+/// anyone: refused.
+priv fn Symmetric.mix_shared(mut s: Symmetric, private: [u8; 32], public: [u8]) fails { NoiseRejected } {
+    let shared: [u8; 32] = [0; 32]
+    try { std.crypto.x25519_shared_into(private, array32(public), mut shared)? } catch {
+        _ => fail NoiseRejected {}
+    }
+    s.mix_key(shared)
+    std.mem.volatile_zero(mut shared)
+}
+
+priv fn random_key() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(KEY)?
+    let key = array32(bytes)
+    bytes.zeroize()
+    key
+}
+
+/// The side that connected, its first message made and the answer awaited.
+pub struct NoiseHello {
+    /// What to send.
+    pub message: [u8; 48]
+    priv state: Symmetric
+    priv private: [u8; 32]
+}
+
+/// Opens a link to whoever holds `key`.
+pub fn NoiseHello.new(key: [u8; 32], prologue: [u8]) -> NoiseHello needs { std.sys.Random } fails { std.os.Errno } {
+    say_hello(key, prologue, random_key()?)
+}
+
+priv fn say_hello(key: [u8; 32], prologue: [u8], private: [u8; 32]) -> NoiseHello {
+    let (state, message) = hello_from(key, prologue, std.crypto.x25519_public(private))
+    NoiseHello { message, state, private }
+}
+
+/// The first message of whoever holds the private key of `public`, and the handshake after it.
+priv fn hello_from(key: [u8; 32], prologue: [u8], public: [u8; 32]) -> (Symmetric, [u8; 48]) {
+    let state = Symmetric.new(key, prologue)
+    let message = say_ephemeral(mut state, public)
+    let _ = std.slice.copy_bytes(mut message[KEY..], state.seal())
+    (state, message)
+}
+
+/// A message begun with a public key.
+priv fn say_ephemeral(mut state: Symmetric, public: [u8; 32]) -> [u8; 48] {
+    let message: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut message[0..KEY], public)
+    state.mix_ephemeral(public)
+    message
+}
+
+/// The link, once the other side answered.
+pub fn NoiseHello.finish(move hello: NoiseHello, answer: [u8]) -> NoiseEnds fails { NoiseRejected } {
+    defer hello.wipe()
+    if answer.len() != NOISE_MESSAGE { fail NoiseRejected {} }
+    hello.state.mix_ephemeral(answer[0..KEY])
+    hello.state.mix_shared(hello.private, answer[0..KEY])?
+    hello.state.open(answer[KEY..])?
+    let (sending, receiving) = hello.state.split()
+    NoiseEnds.new(sending, receiving)
+}
+
+/// Forgets the handshake's secrets.
+pub fn NoiseHello.wipe(mut hello: NoiseHello) {
+    hello.state.wipe()
+    std.mem.volatile_zero(mut hello.private)
+}
+
+/// The side that accepted, once the first message opened: what to answer, and the link.
+pub struct NoiseAnswer {
+    /// What to send.
+    pub message: [u8; 48]
+    pub ends: NoiseEnds
+}
+
+/// Answers a first message. A stranger's fails here, and is to be answered nothing.
+pub fn noise_answer(key: [u8; 32], prologue: [u8], hello: [u8]) -> NoiseAnswer
+    needs { std.sys.Random } fails { NoiseRejected, std.os.Errno } {
+    let state = hear_hello(key, prologue, hello)?
+    // Drawn only for a member: a stranger costs no randomness and no public key.
+    say_answer(move state, hello[0..KEY], random_key()?)?
+}
+
+/// The handshake as it stands once a first message opened.
+priv fn hear_hello(key: [u8; 32], prologue: [u8], hello: [u8]) -> Symmetric fails { NoiseRejected } {
+    if hello.len() != NOISE_MESSAGE { fail NoiseRejected {} }
+    let state = Symmetric.new(key, prologue)
+    state.mix_ephemeral(hello[0..KEY])
+    state.open(hello[KEY..])?
+    state
+}
+
+priv fn say_answer(move state: Symmetric, theirs: [u8], move private: [u8; 32]) -> NoiseAnswer fails { NoiseRejected } {
+    defer state.wipe()
+    defer std.mem.volatile_zero(mut private)
+    let message = say_ephemeral(mut state, std.crypto.x25519_public(private))
+    state.mix_shared(private, theirs)?
+    let _ = std.slice.copy_bytes(mut message[KEY..], state.seal())
+    let (receiving, sending) = state.split()
+    NoiseAnswer { message, ends: NoiseEnds.new(sending, receiving) }
+}
+
+/// A link's two directions. They share nothing: a reader and a writer take one each.
+pub struct NoiseEnds {
+    pub sealer: NoiseSealer
+    pub opener: NoiseOpener
+}
+
+priv fn NoiseEnds.new(sending: [u8; 32], receiving: [u8; 32]) -> NoiseEnds {
+    NoiseEnds { sealer: NoiseSealer { key: sending, next: 0 }, opener: NoiseOpener { key: receiving, next: 0 } }
+}
+
+/// The sending direction: seals the plaintext stream into records. Not `Copy`: two copies would
+/// seal two records under one nonce.
+pub struct NoiseSealer {
+    priv key: [u8; 32]
+    priv next: u64
+}
+
+/// Appends `plain` to `wire` as records, as many as it takes.
+pub fn NoiseSealer.seal(mut s: NoiseSealer, plain: [u8], mut wire: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < plain.len() {
+        let end = std.num.min(at + NOISE_MAX_PAYLOAD, plain.len())
+        wire.push_u16_be((end - at + NOISE_TAG).to_u16())
+        // Never too long for the cipher: a record is at most 64 KiB.
+        std.crypto.chacha20_poly1305_seal(s.key, nonce(s.next), "", plain[at..end], mut wire) ?? {}
+        s.next += 1
+        at = end
+    }
+}
+
+pub fn NoiseSealer.wipe(mut s: NoiseSealer) { std.mem.volatile_zero(mut s.key) }
+
+/// The receiving direction: opens records back into the plaintext stream.
+pub struct NoiseOpener {
+    priv key: [u8; 32]
+    priv next: u64
+}
+
+/// Takes every whole record off the front of `wire` and appends what they carry to `plain`. What
+/// stays in `wire` is less than one record, and waits for the rest of it. Fails at the first record
+/// that does not open, with those before it opened: the link is over.
+pub fn NoiseOpener.open(
+    mut o: NoiseOpener, mut wire: std.bytes.Bytes, mut plain: std.bytes.Bytes,
+) fails { NoiseRejected } {
+    let at: u64 = 0
+    while wire.len() - at >= 2 {
+        let length = std.bytes.load_u16_be(wire, at).to_u64()
+        // Shorter than its tag: refused before the rest of it is waited for.
+        if length < NOISE_TAG { fail NoiseRejected {} }
+        if wire.len() - at - 2 < length { break }
+        let sealed = wire.view_range(at + 2, at + 2 + length)
+        try { std.crypto.chacha20_poly1305_open(o.key, nonce(o.next), "", sealed, mut plain)? } catch {
+            _ => fail NoiseRejected {}
+        }
+        if !ig.math.fault("net.noise_nonce_stands_still") { o.next += 1 }
+        at += 2 + length
+    }
+    wire.consume(at)
+}
+
+pub fn NoiseOpener.wipe(mut o: NoiseOpener) { std.mem.volatile_zero(mut o.key) }

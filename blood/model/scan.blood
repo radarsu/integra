@@ -1,0 +1,117 @@
+/// Scans: photogrammetry meshes (rocks, logs, stumps) with maps of their own, as models.
+///
+/// A scan is a glTF binary of one primitive per level of detail, finest first, each with its own material named
+/// `lod0`, `lod1`, …, every material sampling the same three images: base colour (sRGB), tangent-space normal and
+/// occlusion-roughness-metalness (glTF's packing: R, G, B). Its texture coordinates stay within 0..1. (A pipeline
+/// that makes such files from CC0 sources: the game's `scripts/assets/scans.py`.)
+///
+/// [[bake_scan]] makes it a [[Baked]] model as it is, with nothing re-meshed or re-atlased: every level's vertices
+/// and triangles one after another (each vertex's material index its level), one root bone, the images decoded as its
+/// [[Textures]]. So a scan is packed, stored, fetched and made ready as any model is, and a client draws its levels
+/// apart ([[scan_levels]]).
+namespace ig.model
+
+/// How far texture coordinates may stray outside 0..1 (rounding in the source): they are kept to it, as a packed asset
+/// stores them.
+priv const SCAN_UV_SLACK: f32 = 1e-3
+
+/// A scan GLB as a model named `name`.
+pub fn bake_scan(name: str, bytes: [u8]) -> Baked fails { Unreadable } {
+    let asset = parse_glb(bytes)?
+    // Each level's primitive.
+    let levels: Vec<(u64, u64)> = []
+    for p in 0..asset.primitives.len() {
+        let material = asset.materials[asset.primitives[p].material].name.clone()
+        let level = try { std.text.parse_u64(std.text.strip_prefix(material, "lod")?)? } catch { _ =>
+            fail Unreadable { why: "material `$material`: not a level of detail (`lod<k>`)" }
+        }
+        levels.push((level, p))
+    }
+    levels.sort_by { a, b => a.0.cmp(b.0) }
+    let whole = !levels.is_empty()
+    for k in 0..levels.len() { whole = whole && levels[k].0 == k }
+    if !whole { fail Unreadable { why: "levels ${[l.0 for l in levels]}: expected lod0, lod1, … one primitive each" } }
+    let first = asset.materials[asset.primitives[levels[0].1].material].clone()
+    for (level, p) in levels {
+        let m = asset.primitives[p].material
+        if asset.materials[m].base_color_texture != first.base_color_texture || asset.materials[m].normal_texture != first.normal_texture
+            || asset.materials[m].metallic_roughness_texture != first.metallic_roughness_texture {
+            fail Unreadable { why: "lod$level: its maps are not lod0's" }
+        }
+    }
+    let base = asset.images[need(first.base_color_texture, "no base colour map")?].decode()?
+    let (width, height) = (base.width, base.height)
+    let normal = asset.scan_map(first.normal_texture, "normal", width, height)?
+    let packed = if first.metallic_roughness_texture.is_some() { first.metallic_roughness_texture } else { first.occlusion_texture }
+    let orm = asset.scan_map(packed, "occlusion-roughness-metalness", width, height)?
+    // Its alpha is how much light passes in (none: stone and wood).
+    for t in 0..orm.len() / 4 { orm[t * 4 + 3] = 0 }
+
+    let out = Baked {
+        name: name.clone(),
+        skeleton: Skeleton { bones: [Bone { name: "root", parent: .None, at: ig.math.Vec3.ZERO }] },
+        textures: .Some(Textures { width, height, base_color: base.rgba, normal, orm }),
+    }
+    out.bounds = ig.math.Aabb { min: ig.math.Vec3.splat(std.f32.MAX), max: ig.math.Vec3.splat(-std.f32.MAX) }
+    for (level, p) in levels {
+        let .Some(normals) = asset.primitives[p].normals else { fail Unreadable { why: "lod$level: no normals" } }
+        let start = out.vertices.len().to_u32()
+        for i in 0..asset.primitives[p].positions.len() {
+            let position = asset.primitives[p].positions[i]
+            let uv = asset.primitives[p].uvs[i]
+            if !(uv.x.min(uv.y) >= -SCAN_UV_SLACK && uv.x.max(uv.y) <= 1.0 + SCAN_UV_SLACK) {
+                fail Unreadable { why: "lod$level: texture coordinates [${uv.x}, ${uv.y}] outside 0..1" }
+            }
+            reach(mut out.bounds, position)
+            out.vertices.push(Vertex {
+                position,
+                normal: normals[i].normalize_or_zero(),
+                uv: ig.math.vec2(uv.x.clamp(0.0, 1.0), uv.y.clamp(0.0, 1.0)),
+                weights: [255, 0, 0, 0],
+                material: level.to_u32() | NO_DECAL.to_u32() << 8 | TEXTURED,
+                centre: position,
+            })
+        }
+        for t in asset.primitives[p].triangles {
+            out.indices.push(t.a + start)
+            out.indices.push(t.b + start)
+            out.indices.push(t.c + start)
+        }
+        out.materials.push(Material { name: "lod$level", roughness: 1.0, outline_width: 0.0 })
+    }
+    out.report = Report { vertices: out.vertices.len(), triangles: out.indices.len() / 3 }
+    out
+}
+
+/// The texels of a scan's map `what`, the size of its base colour's.
+priv fn MeshAsset.scan_map(a: MeshAsset, index: Option<u64>, what: str, width: u32, height: u32) -> Vec<u8> fails { Unreadable } {
+    let image = a.images[need(index, "no $what map")?].decode()?
+    if image.width != width || image.height != height {
+        fail Unreadable { why: "the $what map is ${image.width}×${image.height}, the base colour $width×$height" }
+    }
+    image.rgba
+}
+
+/// One of a scan's levels of detail: its vertices, `vertices.0..vertices.1` of the model's, and its indices, likewise
+/// (each into all of the model's vertices).
+@derive(Copy, Eq, Show)
+pub struct ScanLevel { pub vertices: (u64, u64), pub indices: (u64, u64) }
+
+/// A scan's levels of detail in `baked` (as [[bake_scan]] lays them out, and an asset keeps them), finest first.
+pub fn scan_levels(baked: Baked) -> Vec<ScanLevel> {
+    let out: Vec<ScanLevel> = []
+    for i in 0..baked.vertices.len() {
+        let level = baked.vertices[i].material_index()
+        while out.len() <= level { out.push(ScanLevel { vertices: (i, i), indices: (0, 0) }) }
+        out[level].vertices.1 = i + 1
+    }
+    let at = 0u64
+    for level in mut out {
+        let start = at
+        while at < baked.indices.len() && baked.indices[at].to_u64() >= level.vertices.0 && baked.indices[at].to_u64() < level.vertices.1 {
+            at += 3
+        }
+        level.indices = (start, at)
+    }
+    out
+}

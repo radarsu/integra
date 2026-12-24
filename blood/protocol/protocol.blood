@@ -1,0 +1,171 @@
+/// What clients and servers say to each other. Every message is one run of bytes ([[encode]]; the format
+/// is `ig.kernel.Wire`'s) and goes as one transport frame: a WebSocket's binary message, or over
+/// WebTransport a message framed on its stream ([[Frames]]), a datagram, or a stream of its own.
+///
+/// The server decides, and clients predict (`docs/architecture/prediction.md`):
+///
+/// 1. The client sends one [[ClientMsg.Input]] per local tick, numbered by `seq`.
+/// 2. The server applies one queued command per actor and tick, and sends states: a snapshot of what this
+///    client may see of the world, with the last `seq` it applied for it ([[StateMsg]]).
+/// 3. The client starts its prediction again from that snapshot and applies its own commands after `ack`.
+///
+/// A state's snapshot is the kernel's canonical one, cut to this client's view: what the player may not
+/// know never reaches the wire.
+///
+/// **Trust.** Nothing a client sends is believed beyond what it is: an `Input` is a request for one tick,
+/// which the rules may refuse, and there is no message that sets state. Every connection starts with a
+/// [[ClientMsg.Hello]] carrying an [[Auth]]. A transport refuses messages longer than
+/// [[MAX_CLIENT_MESSAGE]] (a `Hello`: [[MAX_HELLO_MESSAGE]], a datagram: [[MAX_CLIENT_DATAGRAM]]).
+///
+/// **Characters.** An account is a login. It plays as one of its characters at a time, each with a name,
+/// an id the game keeps what is theirs by, and what the game keeps for it. A `Hello` says which
+/// ([[Play]]). When the choice is the player's, the server answers [[ServerMsg.Characters]] and the
+/// connection ends; the client comes back with the token and its choice.
+///
+/// **Provisional accounts.** A newcomer may play at once with no form to fill ([[Auth.Provisional]]): an
+/// account with a made-up name and one character, signed in again by its token alone. Its player secures it
+/// whenever they like ([[ClientMsg.Secure]]).
+///
+/// **Words.** What a player says ([[ClientMsg.Say]]) is for one of two [[Audience]]s, under one limit of
+/// how often. Said **near**, it becomes an event of the partition the client plays in, as input, and the
+/// game decides who hears it. Said to a **home**, it goes to everyone playing whose character the same
+/// place calls home, wherever in the fleet: at most once, kept nowhere, the speaker told too
+/// ([[ServerMsg.Heard]]), or told that nobody heard it ([[ServerMsg.Unsaid]]).
+///
+/// **Asks.** What a player asks of the rules once (`ig.kernel.Asked`) rides the commands, numbered from 1.
+/// The server takes each number once, in order, whatever became of the command it came with, and says the
+/// last it took with every state ([[StateMsg]]'s `asked`). The client sends one again whose command was
+/// applied without it.
+///
+/// **Signals.** What a tick emitted for whoever shows it is no state and in no snapshot. Each state
+/// carries the signals of every tick since the last state the client was sent, whatever states were
+/// dropped for newer ones in between, as this client's view lets it know them.
+///
+/// **Operator tools.** An admin account is sent the catalog of the server's tools after `Welcome`
+/// ([[ServerMsg.Tools]]) and may use them ([[ClientMsg.Op]]). Nobody else is, and an `Op` from anyone else
+/// counts as garbage. What a tool does to a world enters it as input, like everything else.
+///
+/// **Places.** A server may host several partitions. A client plays in one at a time, as one actor: the
+/// one `Welcome` names, until a [[ServerMsg.Moved]]. Each move starts a new `epoch`, which every input
+/// carries, so inputs in flight for the place just left are dropped rather than applied to the new actor.
+///
+/// **Screenings.** A client may watch an episode (a fight, say), live or replayed, while its actor stays
+/// where it is ([[ScreenAsk]], [[Screening]]). After [[Screening.Started]] the states are of the episode's
+/// world, and after [[Screening.Ended]] of the client's own again, which it keeps meanwhile. While it
+/// watches, it sends no inputs.
+///
+/// **Content.** Large, slowly changing state lives outside the world's rows, as immutable nodes named by
+/// hash. The server sends every node a state names, that the client was not sent yet, before that state
+/// ([[ServerMsg.Content]]). A client signing in again lists what it holds, which is not sent again.
+///
+/// **Rates.** A client asks for the fewest ticks between its states. The server never sends faster, sends
+/// slower while the client's link cannot carry them, and says so ([[ServerMsg.Rate]]).
+///
+/// **Transports.** Over a WebSocket everything arrives, in order: a delta references the last state sent
+/// ([[Baseline.Sent]]), and the client sends one `Input` per command. Over WebTransport a stream carries,
+/// in order, all but states and inputs. Each state travels alone, so a lost packet holds back only the
+/// state it was part of, and a state may come late, out of order or never: the client acknowledges those
+/// it decodes ([[ClientMsg.Ack]]), and a delta references the newest acknowledged
+/// ([[Baseline.Acknowledged]]). Inputs go as datagrams, each with those before it the server has not
+/// acknowledged yet ([[inputs_datagram]]), so a lost one loses no command while a later one carries it.
+namespace ig.protocol
+
+/// Raised on any change to these messages. Clients and servers are updated together.
+pub const PROTOCOL_VERSION: u32 = 30
+
+/// The longest message a client may send after its `Hello`, in bytes.
+pub const MAX_CLIENT_MESSAGE: u64 = 512
+/// The most commands one [[ClientMsg.Inputs]] carries: a datagram lost now and then costs no command, nor
+/// do a quarter of a second's sends lost while a link stalls.
+pub const INPUT_REDUNDANCY: u64 = 16
+/// The longest datagram a client may send, in bytes. One QUIC packet carries it on any path: QUIC's
+/// smallest is 1200 bytes, less its header, its tag and the datagram's framing, under 50 together.
+pub const MAX_CLIENT_DATAGRAM: u64 = 1024
+/// The most content a `Hello` may list as held already.
+pub const MAX_KNOWN_CONTENT: u64 = 512
+/// The longest `Hello`, in bytes: the limits below, and [[MAX_KNOWN_CONTENT]] hashes of at most two
+/// varints of ten bytes.
+pub const MAX_HELLO_MESSAGE: u64 = MAX_CLIENT_MESSAGE + MAX_KNOWN_CONTENT * 20 + 8
+
+/// The longest partition name a `Hello` may ask for, in bytes.
+pub const PARTITION_NAME_LENGTH: u64 = 32
+/// The longest request to found a place a `Hello` may carry, in bytes.
+pub const MAX_FOUND_BYTES: u64 = 160
+/// The longest text a [[ClientMsg.Say]] may carry, in bytes. The game may keep less.
+pub const MAX_SAY_BYTES: u64 = 256
+/// How many times a client may speak at once, and then once every [[SAY_EVERY_MS]]: a person talking, not
+/// a script. The server drops words beyond that, so a client keeping to it knows each is said.
+pub const SAY_BURST: u32 = 5
+pub const SAY_EVERY_MS: u64 = 1500
+/// The most ticks between two states a server sends a client, whatever the client asks for and its link
+/// carries. How far a client may predict ahead is derived from it.
+pub const MAX_STATE_INTERVAL: u32 = 4
+
+/// The least and most characters of an account's name or a character's, and bytes of a password.
+pub const NAME_LENGTH: (u64, u64) = (3, 20)
+pub const PASSWORD_LENGTH: (u64, u64) = (8, 128)
+
+/// Why a name or a password is not allowed, for whoever chose it.
+@derive(Eq)
+pub struct NotAllowed { why: str }
+
+impl std.Show for NotAllowed { fn show(e: NotAllowed, mut out: str) { out.push(e.why) } }
+
+priv fn is_letter_or_digit(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+/// Whether `name` may be an account's or a character's: 3 to 20 letters, digits, `_` and `-`, a letter or
+/// a digit first. Each is unique whatever its case, accounts among accounts and characters among characters.
+pub fn check_name(name: str) fails { NotAllowed } {
+    let (least, most) = NAME_LENGTH
+    if name.len() < least || name.len() > most { fail NotAllowed { why: "a name needs $least to $most characters" } }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_letter_or_digit(b) && b != '_' && b != '-' {
+            fail NotAllowed { why: "a name may use only letters, digits, underscores and hyphens" }
+        }
+    }
+    if !is_letter_or_digit(name.byte(0)) { fail NotAllowed { why: "a name must start with a letter or a digit" } }
+}
+
+/// Whether `password` may be one.
+pub fn check_password(password: str) fails { NotAllowed } {
+    let (least, most) = PASSWORD_LENGTH
+    if password.len() < least || password.len() > most {
+        fail NotAllowed { why: "a password needs $least to $most characters" }
+    }
+}
+
+/// Bytes that are no message, or a state that cannot be made of them: what is wrong, for a log.
+@derive(Eq)
+pub struct DecodeError { why: str }
+
+impl std.Show for DecodeError { fn show(e: DecodeError, mut out: str) { out.push("bad message: ${e.why}") } }
+
+/// `message` as bytes.
+pub fn encode<T: ig.kernel.Wire>(message: T) -> Vec<u8> { ig.kernel.to_wire(message) }
+
+/// The message `bytes` start with.
+pub fn decode<T: ig.kernel.Wire>(bytes: [u8]) -> T fails { DecodeError } {
+    let at: u64 = 0
+    ig.kernel.Wire.get_wire<T>(bytes, mut at) catch {
+        ig.kernel.NotWire { at: bad } => fail DecodeError { why: "nothing it can be at byte $bad of ${bytes.len()}" },
+    }
+}
+
+/// The version a client's first message says it speaks, if it is a `Hello` of any version, whatever else it
+/// holds: how a server tells a client of another protocol to reload, not that it made no sense.
+pub fn hello_protocol(bytes: [u8]) -> Option<u32> {
+    let at: u64 = 0
+    try {
+        if ig.kernel.Wire.get_wire<u32>(bytes, mut at)? != 0 { return .None }
+        .Some(ig.kernel.Wire.get_wire(bytes, mut at)?)
+    } catch {
+        ig.kernel.NotWire { .. } => .None,
+    }
+}
+
+/// The wall clock in whole seconds since 1970 (0 before it): what episodes, saves and sessions are dated by,
+/// and what a partition is told the time is.
+pub fn unix_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 }

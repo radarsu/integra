@@ -1,0 +1,140 @@
+/// The browser client's files as a browser gets them: the best form it takes, kept as long as its name allows, never
+/// one from outside the folder.
+namespace ig.server
+
+/// Asks one folder for everything.
+priv layer AFolder(folder: Folder): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/*path", 1)?
+        b.add(.Head, "/*path", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = (try std.bytes.to_str(req.path())).ok() ?? "/"
+        folder.answer(path[1..], req).whole()
+    }
+}
+
+/// The answer to a `GET` of `path` with one header more (`Name: value`), or none.
+fn asked(path: str, header: str = "") -> http.TestRes needs { http.App } {
+    let req = http.TestReq.get(path)
+    let sent = match (try std.text.split_once(header, ": ")) {
+        .Ok(at) => req.header(at.before, at.after),
+        .Err(_) => req,
+    }
+    http.call_req(sent)
+}
+
+/// Header `name` of an answer; nothing if it has none.
+fn told_in(r: http.TestRes, name: str) -> str { match r.header(name) { .Some(said) => "$said", .None => "" } }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.text.rsplit_once(path, "/")) is .Ok(at) { std.sys.Fs.make_dir_all(at.before)? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Status, policy, encoding and body of the answer to `path`, asked for with `headers`.
+priv fn got(folder: Folder, path: str, headers: str = "") -> (u16, str, str, str) needs { std.sys.Fs } {
+    provide { AFolder(folder) } {
+        let r = asked(path, headers)
+        (
+            r.status, told_in(r, "Cache-Control"), told_in(r, "Content-Encoding"), std.text.from_utf8_lossy(r.body),
+        )
+    }
+}
+
+test "the best sidecar the browser accepts is sent" {
+    provide { std.sys.MemFs() } {
+        let name = "client.0123456789abcdef.wasm"
+        try {
+            put("/www/$name", "plain")?
+            put("/www/$name.gz", "gzipped")?
+            put("/www/$name.br", "brotli")?
+        }?
+        let www = Folder.www("/www")
+        assert got(www, "/$name", "Accept-Encoding: gzip, deflate, br") == (200, IMMUTABLE, "br", "brotli")
+        assert got(www, "/$name", "Accept-Encoding: gzip") == (200, IMMUTABLE, "gzip", "gzipped")
+        assert got(www, "/$name", "Accept-Encoding: br;q=0, gzip;q=0.5") == (200, IMMUTABLE, "gzip", "gzipped")
+        assert got(www, "/$name", "Accept-Encoding: identity") == (200, IMMUTABLE, "", "plain")
+        provide { AFolder(www) } {
+            let r = asked("/$name", "Accept-Encoding: br")
+            assert told_in(r, "Vary") == "accept-encoding"
+            // What it is, not what it is packed as.
+            assert told_in(r, "Content-Type") == "application/wasm"
+        }
+    }
+}
+
+test "what a builder made is kept for good, a world's list checked, and what is not there not kept" {
+    provide { std.sys.MemFs() } {
+        try {
+            put("/built/0123456789abcdef/answer", "plain")?
+            put("/built/0123456789abcdef/answer.br", "brotli")?
+            put("/built/0123456789abcdef/world.keys", "answer\n")?
+        }?
+        let built = Folder.built("/built")
+        let br = "Accept-Encoding: br"
+        assert got(built, "/0123456789abcdef/answer", br) == (200, IMMUTABLE, "br", "brotli")
+        assert got(built, "/0123456789abcdef/world.keys", br) == (200, REVALIDATE, "", "answer\n")
+        let (status, policy, _, _) = got(built, "/0123456789abcdef/other.keys", br)
+        assert (status, policy) == (404, NOT_KEPT)
+    }
+}
+
+test "a page is checked every time, a directory shows its index, and nothing outside the folder is sent" {
+    provide { std.sys.MemFs() } {
+        try {
+            put("/www/index.html", "page")?
+            put("/www/shop/index.html", "shop")?
+            put("/secret", "secret")?
+        }?
+        let www = Folder.www("/www")
+        assert got(www, "/") == (200, REVALIDATE, "", "page")
+        assert got(www, "/shop/") == (200, REVALIDATE, "", "shop")
+        assert got(www, "/index.html/").0 == 404
+        for path in ["/../secret", "/%2e%2e/secret", "/shop/%2E%2E/%2E%2E/secret", "/..%5csecret", "/%00", "/c:/secret"] {
+            let (status, policy, _, body) = got(www, path)
+            assert policy == "" && !std.text.contains(body, "secret")
+            assert status == 404 || status == 400
+        }
+        provide { AFolder(www) } {
+            let r = asked("/shop")
+            assert r.status == 307 && told_in(r, "Location") == "shop/"
+        }
+    }
+}
+
+test "a file is sent in part, or not at all to a browser that has it" {
+    provide { std.sys.MemFs() } {
+        try { put("/www/song.ogg", "0123456789")? }?
+        let www = Folder.www("/www")
+        provide { AFolder(www) } {
+            for (said, status, body, span) in [
+                ("bytes=2-4", 206u16, "234", "bytes 2-4/10"), ("bytes=7-", 206, "789", "bytes 7-9/10"),
+                ("bytes=-3", 206, "789", "bytes 7-9/10"), ("bytes=5-99", 206, "56789", "bytes 5-9/10"),
+                ("bytes=10-", 416, "", "bytes */10"), ("bytes=-0", 416, "", "bytes */10"),
+                ("bytes=4-2", 200, "0123456789", ""), ("bytes=1-2,4-5", 200, "0123456789", ""), ("lines=1-2", 200, "0123456789", ""),
+            ] {
+                let r = asked("/song.ogg", "Range: $said")
+                assert r.status == status
+                assert std.text.from_utf8_lossy(r.body) == body
+                assert told_in(r, "Content-Range") == span
+            }
+            let first = asked("/song.ogg")
+            let changed = told_in(first, "Last-Modified")
+            let .Some(at) = http.parse_date(changed) else { assert false; return }
+            assert asked("/song.ogg", "If-Modified-Since: $changed").status == 304
+            assert asked("/song.ogg", "If-Unmodified-Since: $changed").status == 200
+            let is_before = asked("/song.ogg", "If-Unmodified-Since: Thu, 01 Jan 1970 00:00:00 GMT").status
+            assert is_before == if at.ns == 0 { 200 } else { 412 }
+        }
+    }
+}
+
+test "a content hash is sixteen hex digits before the extension" {
+    for (path, is_hashed) in [
+        ("client.0123456789abcdef.wasm", true), ("a/b/x.y.0123456789ABCDEF.js", true), ("client.wasm", false),
+        ("client.0123456789abcde.wasm", false), ("client.0123456789abcdeg.wasm", false), ("0123456789abcdef.wasm", false),
+        (".0123456789abcdef.wasm", false),
+    ] { assert is_content_hashed(path) == is_hashed }
+}

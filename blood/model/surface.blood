@@ -1,0 +1,376 @@
+/// Detail baked into an imported mesh's own textures (its `occlusion` and `grain`), so a sculpted
+/// body reads as skin rather than smooth plastic:
+///
+/// - **Ambient occlusion** from the mesh itself: per vertex, rays over the hemisphere around its
+///   normal find the mesh within a few centimetres (an armpit, under the bust, the navel, between the
+///   fingers, behind the knee), interpolated over its triangles into the occlusion channel of its ORM
+///   map. The renderer's screen-space occlusion adds what other surfaces cast (clothes).
+/// - **Grain**: fine bumps (skin's own texture, a few millimetres across) into its normal map, from
+///   noise over the surface in model space, so they are the same size everywhere however the texture
+///   is laid out, and break up highlights the way real skin does.
+///
+/// Both run after morphs, on the whole mesh as it is before parts cull it, so what clothes cover
+/// still occludes what is beside it.
+namespace ig.model
+
+/// How far a crease may be from the surface and still shade it (metres).
+priv const REACH: f32 = 0.07
+
+/// Rays per vertex.
+priv const RAYS: u64 = 40
+
+/// Side of the grid cells rays march through (metres), and its reciprocal.
+priv const CELL: f32 = 0.02
+priv const PER_CELL: f32 = 1.0 / CELL
+
+/// Bumps on a surface: how wide and how high (metres).
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Grain { pub scale: f32, pub depth: f32 }
+
+/// What a mesh bakes into its textures.
+@derive(Copy, Eq, Show, Default)
+pub struct SurfaceDetail {
+    /// 0..1: how much of the occlusion shows (0: none baked).
+    pub occlusion: f32 = 0.0
+    pub grain: Option<Grain> = .None
+}
+
+/// One vertex of the mesh being baked.
+@derive(Copy, Eq, Show)
+pub struct SurfacePoint {
+    pub p: ig.math.Vec3
+    pub n: ig.math.Vec3
+    pub uv: ig.math.Vec2
+    /// The texture region it samples (an index into the regions), if textured.
+    pub texture: Option<u32>
+}
+
+/// One texel a triangle covers: its region, its index there, the occlusion and the tangent-space
+/// bump it gets.
+@derive(Copy)
+priv struct TexelWrite { texture: u32, at: u32, occlusion: f32, bump: Option<ig.math.Vec2> }
+
+/// How occluded each of the points `which` is by the surface `points`/`triangles`, 0..1 (as an
+/// `occlusion` of 1 bakes it): for detail baked on a mesh's untextured surface, which has no textures
+/// of its own to carry it.
+pub fn surface_occlusion(
+    points: [SurfacePoint],
+    triangles: [ig.math.Triangle],
+    which: [u64],
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let grid = RayGrid.new(points, triangles)
+    std.tasks.par_map_dynamic(which, 64, { i => grid.occlusion(points, triangles, i) })
+}
+
+/// Bake `detail` into the regions the mesh's textured triangles sample.
+pub fn SurfaceDetail.bake(
+    detail: SurfaceDetail,
+    points: [SurfacePoint],
+    triangles: [ig.math.Triangle],
+    mut regions: [Region],
+) needs { std.tasks.Tasks } {
+    if detail.occlusion <= 0.0 && detail.grain is .None { return }
+    let open: Vec<f32> = if detail.occlusion > 0.0 {
+        let share = detail.occlusion.clamp(0.0, 1.0)
+        let all: Vec<u64> = Vec.from_fn(points.len(), { i => i })
+        let shut = surface_occlusion(points, triangles, all)
+        [1.0 - share * o for o in shut]
+    } else {
+        Vec.filled(points.len(), 1.0)
+    }
+    // Texels per triangle, worked out in parallel, written after, in the triangles' order.
+    let textured: Vec<ig.math.Triangle> = []
+    for t in triangles {
+        let r = points[t.a.to_u64()].texture
+        if r is .Some(_) && points[t.b.to_u64()].texture == r && points[t.c.to_u64()].texture == r { textured.push(t) }
+    }
+    let sizes: Vec<ig.math.Vec2> = [ig.math.vec2(r.orm.width.to_f32(), r.orm.height.to_f32()) for r in regions]
+    let chunks: Vec<u64> = Vec.from_fn(ceil_div(textured.len(), 256), { c => c * 256 })
+    let written = std.tasks.par_map_dynamic(chunks, 1, { from =>
+        let out: Vec<TexelWrite> = []
+        for t in textured.view_of()[from..std.num.min(from + 256, textured.len())] {
+            detail.texels(points, t, open, sizes, mut out)
+        }
+        out
+    })
+    for list in written {
+        for w in list {
+            let i = w.at.to_u64() * 4
+            let orm = regions[w.texture.to_u64()].orm.rgba[i]
+            regions[w.texture.to_u64()].orm.rgba[i] = std.num.min(orm, (w.occlusion * 255.0).round().to_u8())
+            if w.bump is .Some(bump) {
+                let n = regions[w.texture.to_u64()].normal.rgba.slice_mut(i, i + 3)
+                let old = ig.math.vec3(n[0].to_f32() / 127.5 - 1.0, n[1].to_f32() / 127.5 - 1.0, n[2].to_f32() / 127.5 - 1.0)
+                let bent = ig.math.vec3(old.x + bump.x, old.y + bump.y, old.z.max(0.05)).normalize_or_zero()
+                n[0] = to_unorm8(bent.x)
+                n[1] = to_unorm8(bent.y)
+                n[2] = to_unorm8(bent.z)
+            }
+        }
+    }
+}
+
+/// A unit vector's component as a normal map stores it.
+@inline(always) priv fn to_unorm8(c: f32) -> u8 { ((c * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0).to_u8() }
+
+/// Twice the signed area of the triangle `p`, `u`, `v`.
+@inline(always)
+priv fn doubled(u: ig.math.Vec2, v: ig.math.Vec2, p: ig.math.Vec2) -> f32 {
+    (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x)
+}
+
+/// The texels the triangle `t` covers, with a margin.
+priv fn SurfaceDetail.texels(
+    detail: SurfaceDetail,
+    points: [SurfacePoint],
+    t: ig.math.Triangle,
+    open: [f32],
+    sizes: [ig.math.Vec2],
+    mut out: Vec<TexelWrite>,
+) {
+    let a = points[t.a.to_u64()]
+    let b = points[t.b.to_u64()]
+    let c = points[t.c.to_u64()]
+    let texture = a.texture ?? 0
+    let size = sizes[texture.to_u64()]
+    let qa = a.uv.mul(size)
+    let qb = b.uv.mul(size)
+    let qc = c.uv.mul(size)
+    let area = (qb.x - qa.x) * (qc.y - qa.y) - (qc.x - qa.x) * (qb.y - qa.y)
+    if area.abs() < 1e-9 { return }
+    // The triangle's tangent frame, as the renderer's tangents are made (along +u, and +v).
+    let e1 = b.p.sub(a.p)
+    let e2 = c.p.sub(a.p)
+    let d1 = b.uv.sub(a.uv)
+    let d2 = c.uv.sub(a.uv)
+    let det = d1.x * d2.y - d2.x * d1.y
+    let tangent = ig.math.Vec3.ZERO
+    let bitangent = ig.math.Vec3.ZERO
+    if det.abs() > 1e-12 {
+        tangent = e1.scale(d2.y).sub(e2.scale(d1.y)).scale(1.0 / det)
+        bitangent = e2.scale(d1.x).sub(e1.scale(d2.x)).scale(1.0 / det)
+    }
+    // A texel and a half of margin, so the texels along UV seams are covered from each side.
+    let grow: f32 = 1.5
+    let lo = qa.min(qb).min(qc)
+    let hi = qa.max(qb).max(qc)
+    let x0 = (lo.x - grow).floor().max(0.0).to_u32()
+    let x1 = (hi.x + grow).ceil().max(0.0).min(size.x).to_u32()
+    let y0 = (lo.y - grow).floor().max(0.0).to_u32()
+    let y1 = (hi.y + grow).ceil().max(0.0).min(size.y).to_u32()
+    // How far outside an edge (in texels) still counts, as a fraction of the barycentric range.
+    let la = qc.sub(qb).length().max(1e-6)
+    let lb = qa.sub(qc).length().max(1e-6)
+    let lc = qb.sub(qa).length().max(1e-6)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = ig.math.vec2(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let wa = doubled(qb, qc, p) / area
+            let wb = doubled(qc, qa, p) / area
+            let wc = doubled(qa, qb, p) / area
+            // Inside, or within the margin of an edge (its barycentric over its height).
+            if wa * area.abs() / la < -grow || wb * area.abs() / lb < -grow || wc * area.abs() / lc < -grow { continue }
+            let sum = wa.max(0.0) + wb.max(0.0) + wc.max(0.0)
+            if sum <= 0.0 { continue }
+            let l = ig.math.vec3(wa.max(0.0) / sum, wb.max(0.0) / sum, wc.max(0.0) / sum)
+            out.push(TexelWrite {
+                texture,
+                at: y * size.x.to_u32() + x,
+                occlusion: open[t.a.to_u64()] * l.x + open[t.b.to_u64()] * l.y + open[t.c.to_u64()] * l.z,
+                bump: if detail.grain is .Some(grain) {
+                    grain.bump(mixed(a.p, b.p, c.p, l), mixed(a.n, b.n, c.n, l), tangent, bitangent)
+                } else { .None },
+            })
+        }
+    }
+}
+
+@inline(always)
+priv fn mixed(a: ig.math.Vec3, b: ig.math.Vec3, c: ig.math.Vec3, l: ig.math.Vec3) -> ig.math.Vec3 {
+    a.scale(l.x).add(b.scale(l.y)).add(c.scale(l.z))
+}
+
+/// The grain's slope at `p`, across the tangent frame there; nothing where the surface has none.
+priv fn Grain.bump(
+    g: Grain,
+    p: ig.math.Vec3,
+    normal: ig.math.Vec3,
+    tangent: ig.math.Vec3,
+    bitangent: ig.math.Vec3,
+) -> Option<ig.math.Vec2> {
+    let n = normal.normalize_or_zero()
+    let t = tangent.sub(n.scale(n.dot(tangent))).normalize_or_zero()
+    if t == ig.math.Vec3.ZERO || n == ig.math.Vec3.ZERO { return .None }
+    let across = n.cross(t)
+    let b = across.scale(if across.dot(bitangent) < 0.0 { -1.0 } else { 1.0 })
+    let e = g.scale * 0.25
+    let here = g.height(p)
+    let dt = (g.height(p.add(t.scale(e))) - here) / e
+    let db = (g.height(p.add(b.scale(e))) - here) / e
+    .Some(ig.math.vec2(-dt, -db))
+}
+
+/// Skin's grain at `p`: soft rounded cells and finer pitting.
+priv fn Grain.height(g: Grain, p: ig.math.Vec3) -> f32 {
+    let q = p.scale(1.0 / g.scale)
+    let cells = noise3(q)
+    let fine = noise3(q.scale(2.7).add(ig.math.Vec3.splat(17.3)))
+    let pits = noise3(q.scale(6.1).add(ig.math.Vec3.splat(5.1)))
+    g.depth * (cells * 0.55 + fine * 0.3 + pits.abs() * -0.3)
+}
+
+/// The mesh's triangles by grid cell, for marching rays: cell `c` holds
+/// `items[starts[c]..starts[c + 1]]`.
+priv struct RayGrid { lo: ig.math.Vec3, nx: u64, ny: u64, nz: u64, starts: Vec<u64>, items: Vec<u32> }
+
+/// The cells along one axis from `lo` to `hi`, of `n`.
+@inline
+priv fn cells(lo: f32, hi: f32, n: u64) -> (u64, u64) {
+    (std.num.min((lo * PER_CELL).max(0.0).to_u64(), n - 1), std.num.min((hi * PER_CELL).max(0.0).to_u64(), n - 1))
+}
+
+priv fn RayGrid.new(points: [SurfacePoint], triangles: [ig.math.Triangle]) -> RayGrid {
+    let lo = ig.math.Vec3.splat(std.f32.INFINITY)
+    let hi = ig.math.Vec3.splat(std.f32.NEG_INFINITY)
+    for p in points {
+        lo = lo.min(p.p)
+        hi = hi.max(p.p)
+    }
+    let size = hi.sub(lo).over(CELL)
+    let nx = std.num.max(size.x.ceil().to_u64(), 1)
+    let ny = std.num.max(size.y.ceil().to_u64(), 1)
+    let nz = std.num.max(size.z.ceil().to_u64(), 1)
+    let g = RayGrid { lo, nx, ny, nz, starts: [], items: [] }
+    let starts: Vec<u64> = Vec.filled(nx * ny * nz + 1, 0)
+    // Counted, summed up to where each cell starts, then filled, each cell's in their own order.
+    g.each_cell(points, triangles, { at, _ => starts[at + 1] += 1 })
+    for at in 0..nx * ny * nz { starts[at + 1] += starts[at] }
+    let next = starts.clone()
+    let items: Vec<u32> = Vec.filled(next[nx * ny * nz], 0)
+    g.each_cell(points, triangles, { at, i =>
+        items[next[at]] = i
+        next[at] += 1
+    })
+    RayGrid { starts, items, ..g }
+}
+
+/// Every cell each triangle's box touches, with the triangle's number.
+priv fn RayGrid.each_cell(g: RayGrid, points: [SurfacePoint], triangles: [ig.math.Triangle], f: (u64, u32) -> ()) {
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        let a = points[t.a.to_u64()].p
+        let b = points[t.b.to_u64()].p
+        let c = points[t.c.to_u64()].p
+        let lo = a.min(b).min(c).sub(g.lo)
+        let hi = a.max(b).max(c).sub(g.lo)
+        let (x0, x1) = cells(lo.x, hi.x, g.nx)
+        let (y0, y1) = cells(lo.y, hi.y, g.ny)
+        let (z0, z1) = cells(lo.z, hi.z, g.nz)
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                for x in x0..=x1 { f((z * g.ny + y) * g.nx + x, i.to_u32()) }
+            }
+        }
+    }
+}
+
+/// How occluded vertex `i` is, 0..1: the share of its hemisphere (cosine weighted) that meets the
+/// mesh within [[REACH]], nearer hits counting more.
+priv fn RayGrid.occlusion(g: RayGrid, points: [SurfacePoint], triangles: [ig.math.Triangle], i: u64) -> f32 {
+    let p = points[i].p
+    let n = points[i].n
+    if n == ig.math.Vec3.ZERO { return 0.0 }
+    let other = if n.x.abs() < 0.9 { ig.math.Vec3.X } else { ig.math.Vec3.UP }
+    let u = other.sub(n.scale(n.dot(other))).normalize_or_zero()
+    let v = n.cross(u)
+    let origin = p.add(n.scale(0.0008))
+    // Each vertex turns the pattern by its own angle, so neighbours' samples interleave.
+    let turn = (i.to_f32() * 0.618_034).fract() * std.f32.TAU
+    let sum: f32 = 0.0
+    for k in 0..RAYS {
+        let r1 = (k.to_f32() + 0.5) / RAYS.to_f32()
+        let (sine, cosine) = ig.math.sin_cos(k.to_f32() * 2.399_963 + turn)
+        let r = r1.sqrt()
+        let d = u.scale(r * cosine).add(v.scale(r * sine)).add(n.scale((1.0 - r1).sqrt())).normalize_or_zero()
+        if g.nearest(points, triangles, origin, d) is .Some(t) {
+            let f = 1.0 - t / REACH
+            sum += f * f
+        }
+    }
+    sum / RAYS.to_f32()
+}
+
+/// Along one axis of a march: the cell it is in, which way it steps, and the distance along the ray
+/// (metres) to the next boundary and from one to the next.
+@derive(Copy)
+priv struct March { cell: i64, step: i64, next: f32, delta: f32 }
+
+@inline(always)
+priv fn March.new(at: f32, along: f32) -> March {
+    let cell = at.floor().to_i64()
+    let step: i64 = if along >= 0.0 { 1 } else { -1 }
+    if !(along.abs() > 1e-9) { return March { cell, step, next: std.f32.INFINITY, delta: std.f32.INFINITY } }
+    let boundary = if step > 0 { cell.to_f32() + 1.0 } else { cell.to_f32() }
+    March { cell, step, next: (boundary - at) * CELL / along, delta: CELL / along.abs() }
+}
+
+@inline(always)
+priv fn March.advance(mut m: March) {
+    m.cell += m.step
+    m.next += m.delta
+}
+
+/// The nearest triangle along the ray within [[REACH]], marching cell by cell.
+priv fn RayGrid.nearest(
+    g: RayGrid,
+    points: [SurfacePoint],
+    triangles: [ig.math.Triangle],
+    o: ig.math.Vec3,
+    d: ig.math.Vec3,
+) -> Option<f32> {
+    let from = o.sub(g.lo).scale(PER_CELL)
+    let x = March.new(from.x, d.x)
+    let y = March.new(from.y, d.y)
+    let z = March.new(from.z, d.z)
+    let best: f32 = std.f32.INFINITY
+    let travelled: f32 = 0.0
+    while travelled <= REACH {
+        // A cell before the first one is a huge number, unsigned.
+        let cx = x.cell.cast_unsigned()
+        let cy = y.cell.cast_unsigned()
+        let cz = z.cell.cast_unsigned()
+        if cx < g.nx && cy < g.ny && cz < g.nz {
+            let at = (cz * g.ny + cy) * g.nx + cx
+            for k in g.starts[at]..g.starts[at + 1] {
+                let t = triangles[g.items[k].to_u64()]
+                let hit = ray_triangle(o, d, points[t.a.to_u64()].p, points[t.b.to_u64()].p, points[t.c.to_u64()].p)
+                if hit is .Some(h) && h > 1e-4 && h < REACH && h < best { best = h }
+            }
+        }
+        let axis: u32 = if x.next < y.next { if x.next < z.next { 0 } else { 2 } } else if y.next < z.next { 1 } else { 2 }
+        travelled = match axis { 0 => x.next, 1 => y.next, _ => z.next }
+        // A hit nearer than where the next cell starts cannot be beaten.
+        if best <= travelled { break }
+        match axis { 0 => x.advance(), 1 => y.advance(), _ => z.advance() }
+    }
+    if best < REACH { .Some(best) } else { .None }
+}
+
+/// Möller–Trumbore: the distance along the ray to the triangle, if it is hit.
+@inline
+priv fn ray_triangle(o: ig.math.Vec3, d: ig.math.Vec3, a: ig.math.Vec3, b: ig.math.Vec3, c: ig.math.Vec3) -> Option<f32> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let p = d.cross(e2)
+    let det = e1.dot(p)
+    if det.abs() < 1e-12 { return .None }
+    let inv = 1.0 / det
+    let s = o.sub(a)
+    let u = s.dot(p) * inv
+    if !(u >= 0.0 && u <= 1.0) { return .None }
+    let q = s.cross(e1)
+    let v = d.dot(q) * inv
+    if v < 0.0 || u + v > 1.0 { return .None }
+    .Some(e2.dot(q) * inv)
+}

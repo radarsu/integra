@@ -650,8 +650,11 @@ pub fn measure_poses(baked: &Baked, poses: &[Pose], how: Skinning, keep: impl Fn
                 }
                 entry.3 += 1;
             }
-            for (v0, v1) in volumes.values() {
-                if v0.abs() > 1e-9 {
+            // One side then the other, as `centres` has them: the same sum every time.
+            for (_, b, _) in centres.iter().filter(|c| c.0 == joint) {
+                if let Some((v0, v1)) = volumes.get(b)
+                    && v0.abs() > 1e-9
+                {
                     entry.1 += (v1 / v0 - 1.0).abs() / volumes.len() as f32;
                 }
             }

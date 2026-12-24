@@ -1,0 +1,208 @@
+/// The body's own surface as a distance field, for parts worn on it (`"skin"`): a top, a vest, a
+/// bodice, a breastplate that follow the body exactly, with a real thickness and real hems.
+///
+/// A part with `"skin": offset` is the imported meshes' surface pushed out by `offset` metres, kept
+/// inside the part's own shape (which then only says *where* it is worn: a box from the collarbones
+/// to the waist is a top). Its edges, where the shape cuts the layer, are hems rounded over about
+/// the layer's thickness. Being solid down into the body, it covers the skin under it (the mesh is
+/// culled there), so nothing shows through however it moves.
+///
+/// The field is sampled once per bake on a grid over the region the skin parts cover: in a band
+/// around the surface, the distance to the nearest triangle, signed by the surface's (interpolated)
+/// normal there; beyond the band, only the sign, carried in from the band (inside the body or out).
+namespace ig.model
+
+/// The thickest a worn layer may be: the field is exact this far out (and a little more).
+pub const MAX_OFFSET: f32 = 0.03
+
+/// A triangle mesh's surface: positions, smooth vertex normals, triangles.
+@derive(Eq, Show, Default)
+pub struct Surface {
+    pub positions: Vec<ig.math.Vec3> = []
+    pub normals: Vec<ig.math.Vec3> = []
+    pub triangles: Vec<ig.math.Triangle> = []
+}
+
+/// The body's signed distance (negative inside), sampled on a grid.
+@derive(Eq)
+pub struct SkinField {
+    origin: ig.math.Vec3
+    cell: f32
+    nx: u64
+    ny: u64
+    nz: u64
+    /// The last grid point's indices.
+    end: ig.math.Vec3
+    /// Distances beyond the band are ±`band`.
+    band: f32
+    values: Vec<f32>
+}
+
+/// Which side of the surface a grid point is on, once known.
+@derive(Copy, Eq)
+priv enum Side { Unknown, Inside, Outside }
+
+/// The grid points of one axis from `l` to `h`, both included, of `n` points from `origin`.
+@inline
+priv fn grid_range(l: f32, h: f32, origin: f32, cell: f32, n: u64) -> (u64, u64) {
+    (((l - origin) / cell).floor().max(0.0).to_u64(), std.num.min(((h - origin) / cell).ceil().max(0.0).to_u64(), n - 1))
+}
+
+/// The field of `surface` over the box `lo`..`hi`, `cell` metres apart, exact within `band`.
+pub fn SkinField.new(surface: Surface, lo: ig.math.Vec3, hi: ig.math.Vec3, cell: f32, band: f32) -> SkinField {
+    let origin = lo.sub(ig.math.Vec3.splat(cell))
+    let size = hi.add(ig.math.Vec3.splat(cell)).sub(origin)
+    let points = size.over(cell)
+    let nx = points.x.ceil().max(1.0).to_u64() + 1
+    let ny = points.y.ceil().max(1.0).to_u64() + 1
+    let nz = points.z.ceil().max(1.0).to_u64() + 1
+    let count = nx * ny * nz
+    // Per grid point: the nearest facet's squared distance (which facet is nearest), and the
+    // squared distance to the curved surface there.
+    let nearest = Vec.filled(count, std.f32.INFINITY)
+    let best = Vec.filled(count, std.f32.INFINITY)
+    let side = Vec.filled(count, Side.Unknown)
+    let reach = band + cell
+    let end = origin.add(size)
+    for t in surface.triangles {
+        let a = surface.positions[t.a.to_u64()]
+        let b = surface.positions[t.b.to_u64()]
+        let c = surface.positions[t.c.to_u64()]
+        let tlo = a.min(b).min(c).sub(ig.math.Vec3.splat(reach))
+        let thi = a.max(b).max(c).add(ig.math.Vec3.splat(reach))
+        if tlo.x > end.x || tlo.y > end.y || tlo.z > end.z { continue }
+        if thi.x < origin.x || thi.y < origin.y || thi.z < origin.z { continue }
+        let (i0, i1) = grid_range(tlo.x, thi.x, origin.x, cell, nx)
+        let (j0, j1) = grid_range(tlo.y, thi.y, origin.y, cell, ny)
+        let (k0, k1) = grid_range(tlo.z, thi.z, origin.z, cell, nz)
+        let na = surface.normals[t.a.to_u64()]
+        let nb = surface.normals[t.b.to_u64()]
+        let nc = surface.normals[t.c.to_u64()]
+        let a64 = a.to_f64()
+        let b64 = b.to_f64()
+        let c64 = c.to_f64()
+        // The triangle lies between two planes across its normal: a point farther from them than its
+        // nearest so far (with room for rounding) has nothing to gain here.
+        let across = b64.sub(a64).cross(c64.sub(a64)).to_f32().normalize_or_zero()
+        let slack = b.sub(a).dot(across).abs().max(c.sub(a).dot(across).abs()) + 1e-5
+        for k in k0..=k1 {
+            for j in j0..=j1 {
+                let row = (k * ny + j) * nx
+                for i in i0..=i1 {
+                    let p = origin.add(ig.math.vec3(i.to_f32(), j.to_f32(), k.to_f32()).scale(cell))
+                    let aside = p.sub(a).dot(across).abs() - slack
+                    if aside > 0.0 && aside * aside > nearest[row + i].min(reach * reach) { continue }
+                    let (q64, w64) = ig.math.closest_on_triangle(p.to_f64(), a64, b64, c64)
+                    let q = q64.to_f32()
+                    let off = p.sub(q)
+                    let flat = off.dot(off)
+                    let at = row + i
+                    if flat < nearest[at] && flat <= reach * reach {
+                        nearest[at] = flat
+                        // The nearest point on the curved surface the mesh stands for (Phong
+                        // tessellation over its vertex normals), not on its flat facets: an offset
+                        // of flat facets shows the body's polygons on every garment.
+                        let w = w64.to_f32()
+                        let curved = tangent_point(q, a, na).scale(w.x).add(tangent_point(q, b, nb).scale(w.y))
+                            .add(tangent_point(q, c, nc).scale(w.z))
+                        let gap = p.sub(q.add(curved.sub(q).scale(0.75)))
+                        let normal = na.scale(w.x).add(nb.scale(w.y)).add(nc.scale(w.z))
+                        best[at] = gap.dot(gap)
+                        side[at] = if gap.dot(normal) < 0.0 { .Inside } else { .Outside }
+                    }
+                }
+            }
+        }
+    }
+    carry_sides(mut side, nx, ny)
+    let values = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let d = if best[i].is_finite() { best[i].sqrt().min(band) } else { band }
+        values.push(if side[i] == .Inside { -d } else { d })
+    }
+    let last = ig.math.vec3((nx - 1).to_f32(), (ny - 1).to_f32(), (nz - 1).to_f32())
+    SkinField { origin, cell, nx, ny, nz, end: last, band, values }
+}
+
+/// `q` on the plane through `v` across `n`.
+@inline(always)
+priv fn tangent_point(q: ig.math.Vec3, v: ig.math.Vec3, n: ig.math.Vec3) -> ig.math.Vec3 { q.sub(n.scale(q.sub(v).dot(n))) }
+
+/// Beyond the band, carry the side in from it: the band separates inside from outside.
+priv fn carry_sides(mut side: [Side], nx: u64, ny: u64) {
+    let layer = nx * ny
+    let queue: Vec<u64> = []
+    for i in 0..side.len() {
+        if side[i] != .Unknown { queue.push(i) }
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let at = queue[head]
+        head += 1
+        let i = at % nx
+        let j = at / nx % ny
+        if i > 0 { visit(mut side, mut queue, at, at - 1) }
+        if i + 1 < nx { visit(mut side, mut queue, at, at + 1) }
+        if j > 0 { visit(mut side, mut queue, at, at - nx) }
+        if j + 1 < ny { visit(mut side, mut queue, at, at + nx) }
+        if at >= layer { visit(mut side, mut queue, at, at - layer) }
+        if at + layer < side.len() { visit(mut side, mut queue, at, at + layer) }
+    }
+}
+
+@inline
+priv fn visit(mut side: [Side], mut queue: Vec<u64>, from: u64, to: u64) {
+    if side[to] == .Unknown {
+        side[to] = side[from]
+        queue.push(to)
+    }
+}
+
+/// The four cubic B-spline weights at `t` between the middle two points.
+@inline(always)
+priv fn spline(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    let s = 1.0 - t
+    [s * s * s / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0, t3 / 6.0]
+}
+
+/// The point `offset` - 1 along from `at`, kept on an axis of `n`.
+@inline(always)
+priv fn along(at: u64, offset: u64, n: u64) -> u64 { std.num.min(if at + offset == 0 { 0 } else { at + offset - 1 }, n - 1) }
+
+/// The grid step nearest `x` (from zero up), halves up.
+@inline(always)
+priv fn nearest_step(x: f32) -> u64 {
+    let below = x.floor()
+    below.to_i64().to_u64() + (if x - below >= 0.5 { 1 } else { 0 })
+}
+
+/// Signed distance to the surface at `p` (the band outside the grid). Cubic B-spline interpolation:
+/// smooth to the second derivative, so the normals of what is worn on it (taken from its gradient)
+/// shade smoothly instead of in flat squares one cell wide, and the grid's own steps are smoothed
+/// away.
+pub fn SkinField.distance(s: SkinField, p: ig.math.Vec3) -> f32 {
+    let g = p.sub(s.origin).over(s.cell)
+    if g.x < 0.0 || g.y < 0.0 || g.z < 0.0 || g.x > s.end.x || g.y > s.end.y || g.z > s.end.z { return s.band }
+    // Deep inside or far out (most of what a region holds): the band's value, as it is.
+    let near = s.values[(nearest_step(g.z) * s.ny + nearest_step(g.y)) * s.nx + nearest_step(g.x)]
+    if near.abs() >= s.band * 0.999 { return near }
+    let i = g.x.to_i64().to_u64()
+    let j = g.y.to_i64().to_u64()
+    let k = g.z.to_i64().to_u64()
+    let wx = spline(g.x - g.x.floor())
+    let wy = spline(g.y - g.y.floor())
+    let wz = spline(g.z - g.z.floor())
+    let columns = [along(i, 0, s.nx), along(i, 1, s.nx), along(i, 2, s.nx), along(i, 3, s.nx)]
+    let sum: f32 = 0.0
+    for c in 0u64..4 {
+        for b in 0u64..4 {
+            let row = (along(k, c, s.nz) * s.ny + along(j, b, s.ny)) * s.nx
+            let line = 0.0 + wx[0] * s.values[row + columns[0]] + wx[1] * s.values[row + columns[1]]
+                + wx[2] * s.values[row + columns[2]] + wx[3] * s.values[row + columns[3]]
+            sum += line * wy[b] * wz[c]
+        }
+    }
+    sum
+}

@@ -1,0 +1,420 @@
+/// Cutting what a viewer is sent from a world's snapshot, at the cost of what changed.
+///
+/// A server cuts a view for every client every state, so what one costs must follow what changed since
+/// the last, not what there is. A [[ViewCache]] keeps each column as one viewer was last shown it, and
+/// writes it again only when its contents are others (its stamp), when the sight treats its rows
+/// otherwise, or when an entity in it went into hiding or came out. Whoever shares a side is lent what
+/// its [[Side]] was cut, once for all of them, and cuts only the columns that are its own: its purse,
+/// the hand it alone is shown.
+///
+/// Every cut is taken from the world's own snapshot as [[Sections]] hold it, whole runs of rows at a
+/// time, so nothing here knows a component's type, and any number of threads may cut at once.
+namespace ig.kernel
+
+/// Where a section ends in a snapshot's bytes (it starts where the one before ends: the list of
+/// entities after the header, the first column four bytes after that list), and which bytes it holds,
+/// as a number: two sections with the same token hold the same bytes, in whichever snapshots made in
+/// this process. The converse does not hold (a section written anew takes a new token, whatever came
+/// of it), which costs whoever compares them a look at the bytes, never a wrong answer. Never 0, and
+/// not state.
+@derive(Copy, Default, Eq, Show)
+pub struct SectionMark { pub end: u64 = 0, pub token: u64 = 0 }
+
+/// What was kept of the last snapshot cut for one viewer, or for a side. Not state, and nothing in it
+/// ever reaches the bytes but what a cut with nothing kept would write.
+@derive(Default)
+pub struct ViewCache {
+    priv fingerprint: u64 = 0
+    /// Whom the last view hid and whom it redacted, ascending.
+    priv hidden: Vec<EntityId> = []
+    priv redacted: Vec<EntityId> = []
+    priv entities: Kept = Kept {}
+    priv columns: Vec<Kept> = []
+    /// The sections of the last snapshot made, and its header (empty: nothing to give).
+    priv marks: Vec<SectionMark> = []
+    priv marked: Vec<u8> = []
+    priv reused: u64 = 0
+    priv written: u64 = 0
+    priv spare: Spare = Spare {}
+}
+
+pub fn ViewCache.new() -> ViewCache { ViewCache {} }
+
+/// A section as a view shows it.
+@derive(Default)
+priv struct Kept {
+    /// The stamp of what it was cut from (0: nothing is kept).
+    stamp: u64 = 0
+    /// [[SectionMark]]'s.
+    token: u64 = 0
+    /// Whether the last view was lent this section by its side, and so none is kept here.
+    lent: bool = false
+    /// Whose row an owner-only column shows.
+    owner: EntityId = NOBODY
+    /// What the rewrites say of its rows ([[put_rewritten_key]]).
+    key: Vec<u8> = []
+    bytes: Vec<u8> = []
+}
+
+/// Storage a view is worked out in.
+@derive(Default)
+priv struct Spare {
+    hidden: Vec<EntityId> = []
+    redacted: Vec<EntityId> = []
+    /// Both: whose rows a column seen only in full view leaves out.
+    unseen: Vec<EntityId> = []
+    /// Who went into hiding or came out since the last view, and who of the redacted.
+    turned: Vec<EntityId> = []
+    turned_redacted: Vec<EntityId> = []
+    /// Whom the viewer's own sight hides, and whom it hides or redacts, beyond its side's.
+    more_hidden: Vec<EntityId> = []
+    more_unseen: Vec<EntityId> = []
+    key: Vec<u8> = []
+    /// The rows a section keeps: from one place up to another.
+    runs: Vec<(u64, u64)> = []
+    kept: Vec<(u64, u64)> = []
+    /// The kept rows shown as another value.
+    shown: Vec<Showing> = []
+}
+
+/// Row `row` of those kept is shown as the value at `at` of the own rewrites' or the side's.
+@derive(Copy)
+priv struct Showing { row: u64, own: bool, at: u64 }
+
+/// The viewers shown a world alike, but for what is each one's own: what they see, and it cut.
+pub struct Side {
+    /// The game's name for it ([[Viewing]]).
+    key: u64
+    sight: Sight
+    view: ViewCache
+    /// Whether someone on it is due a view.
+    priv wanted: bool
+    /// Its task of the last build: nothing, if nobody on it was due a view.
+    spent: Spent
+}
+
+pub fn Side.new(key: u64) -> Side { Side { key, sight: Sight {}, view: ViewCache {}, wanted: false, spent: Spent {} } }
+
+/// Cut what the side sees from `world`'s last moment, ready to be lent. Its sight must be tidy.
+pub fn Side.follow(mut s: Side, world: Sections) requires world.len() > 0 {
+    let nobody = Side.new(0)
+    s.view.refresh(world, nobody, s.sight)
+    s.view.marked.clear()
+}
+
+/// Have `marks` be the sections of `snapshot`, if it is the last one [[ViewCache.cut]] made through this
+/// cache, as it made it: its list of entities, then each of its columns; and whether it is. They are given
+/// once, and for no other bytes, so marks never outlive the snapshot they are of (`marks` is left empty).
+/// What a state encoder goes by to tell which sections of two of a client's snapshots are the same without
+/// reading them.
+pub fn ViewCache.take_marks(mut c: ViewCache, snapshot: [u8], mut marks: Vec<SectionMark>) -> bool {
+    marks.clear()
+    let n = c.marks.len()
+    let made = n > 0 && c.marks[n - 1].end == snapshot.len() && c.marked.len() == HEADER && c.marked == snapshot[..HEADER]
+    c.marked.clear()
+    if made { std.mem.swap(mut marks, mut c.marks) }
+    made
+}
+
+/// How many columns the last view took from what was kept, here or by its side, and how many it wrote.
+pub fn ViewCache.last(c: ViewCache) -> (u64, u64) { (c.reused, c.written) }
+
+/// Append what a viewer with sight `own` over `side`'s is sent of `world`'s last moment. Both sights must
+/// be tidy, and the side brought up to that moment ([[Side.follow]]) with the sight it has, or never.
+/// The bytes are the same whatever is kept.
+pub fn ViewCache.cut(mut c: ViewCache, world: Sections, side: Side, own: Sight, mut out: Vec<u8>) requires world.len() > 0 {
+    c.refresh(world, side, own)
+    let start = out.len()
+    let entities = if c.entities.lent { side.view.entities.bytes.len() } else { c.entities.bytes.len() }
+    let size = HEADER + entities + 4
+    for i in 0..c.columns.len() {
+        size += if c.columns[i].lent { side.view.columns[i].bytes.len() } else { c.columns[i].bytes.len() }
+    }
+    out.reserve(size)
+    let header = world.moments[world.len() - 1].header.view_of()
+    c.marked.clear()
+    c.marked.push_bytes(header)
+    c.marks.clear()
+    out.push_bytes(header)
+    // (Each branch puts its own: a section chosen by an `if` would be a copy of it.)
+    if c.entities.lent { put_kept(side.view.entities, start, mut out, mut c.marks) } else { put_kept(c.entities, start, mut out, mut c.marks) }
+    out.push_u32_le(c.columns.len().to_u32())
+    for i in 0..c.columns.len() {
+        if c.columns[i].lent { put_kept(side.view.columns[i], start, mut out, mut c.marks) } else { put_kept(c.columns[i], start, mut out, mut c.marks) }
+    }
+}
+
+priv fn put_kept(k: Kept, start: u64, mut out: Vec<u8>, mut marks: Vec<SectionMark>) {
+    out.push_bytes(k.bytes)
+    marks.push(SectionMark { end: out.len() - start, token: k.token })
+}
+
+/// Bring what is kept up to `world`'s last moment as `own` over `side`'s shows it.
+///
+/// What is kept holds for whom the cache last hid and redacted, so what is taken from the side is
+/// dropped here: left kept, it would miss whoever came into or went out of sight while it was not looked
+/// at. Kept again later, it is cut anew.
+priv fn ViewCache.refresh(mut c: ViewCache, world: Sections, side: Side, own: Sight) {
+    let now = world.len() - 1
+    if c.fingerprint != world.fingerprint || c.columns.len() != world.slots.len() {
+        c = ViewCache { fingerprint: world.fingerprint }
+        for _ in 0..world.slots.len() { c.columns.push(Kept {}) }
+    }
+    let theirs = side.sight
+    c.spare.follow(c.hidden, c.redacted, theirs, own)
+    let lends = side.view.fingerprint == world.fingerprint && side.view.columns.len() == world.slots.len()
+
+    let entities = piece_of(world, now, 0)
+    c.entities.lent = lends && side.view.entities.stamp == entities.stamp && !holds_any(entities.bytes[4..], c.spare.more_hidden)
+    if c.entities.lent {
+        c.entities.drop_kept()
+    } else if c.entities.stamp != entities.stamp || c.spare.turned.len() > 0 {
+        runs_without(entities.bytes[4..], c.spare.hidden, mut c.spare.runs)
+        c.entities.write([], entities.bytes[4..], [], 0, c.spare.runs)
+        c.entities.stamp = entities.stamp
+    }
+
+    c.reused = 0
+    c.written = 0
+    for i in 0..world.slots.len() {
+        let slot = slot_of(world, i)
+        let piece = piece_of(world, now, i + 1)
+        if slot.view is .Never {
+            // Nobody is sent a row of it, whatever changes.
+            if c.columns[i].token == 0 { c.columns[i].write(piece.bytes[..slot.head], [], [], slot.size, []); c.written += 1 } else { c.reused += 1 }
+            continue
+        }
+        // Where the section's count, ids and values are.
+        let n = std.bytes.load_u32_le(piece.bytes, slot.head).to_u64()
+        let ids = piece.bytes[slot.head + 4..slot.head + 4 + n * 8]
+        let mine = rewritten_of(own.rewrites, slot.kind)
+        let shared = rewritten_of(theirs.rewrites, slot.kind)
+        let owner = NOBODY
+        if slot.view is .Owner(relation) {
+            owner = own.owners.of(relation)
+            if owner == NOBODY { owner = theirs.owners.of(relation) }
+            if is_among(c.spare.unseen, owner) { owner = NOBODY }
+        }
+        let always = slot.view is .Always
+        let whose = slot.view is .Owner(_)
+
+        let lent = lends && mine is .None && side.view.columns[i].stamp == piece.stamp && side.view.columns[i].owner == owner
+            && (whose || !holds_any(ids, if always { c.spare.more_hidden } else { c.spare.more_unseen }))
+        c.columns[i].lent = lent
+        if lent {
+            c.columns[i].drop_kept()
+            c.reused += 1
+            continue
+        }
+        c.spare.key.clear()
+        if mine is .Some(at) { put_rewritten_key(own.rewrites.columns[at], mut c.spare.key) }
+        if shared is .Some(at) { put_rewritten_key(theirs.rewrites.columns[at], mut c.spare.key) }
+        if c.columns[i].stamp == piece.stamp && c.columns[i].owner == owner && c.columns[i].key == c.spare.key
+            && (whose || !(holds_any(ids, c.spare.turned) || (!always && holds_any(ids, c.spare.turned_redacted)))) {
+            c.reused += 1
+            continue
+        }
+        if whose {
+            c.spare.runs.clear()
+            let row = seek(ids, 0, owner)
+            if row < n && id_at(ids, row) == owner { c.spare.runs.push((row, row + 1)) }
+            if ig.math.fault("kernel.owned_leaks") && n > 0 && row > 0 { c.spare.runs.insert(0, (0, 1)) ?? () }
+        } else {
+            runs_without(ids, if always { c.spare.hidden } else { c.spare.unseen }, mut c.spare.runs)
+        }
+        c.spare.shown.clear()
+        if mine is .Some(_) || shared is .Some(_) { c.spare.rewrite(ids, own.rewrites, mine, theirs.rewrites, shared) }
+        let head = slot.head
+        c.columns[i].write(piece.bytes[..head], ids, piece.bytes[head + 4 + n * 8..], slot.size, c.spare.runs)
+        for s in c.spare.shown {
+            let values = if s.own { own.rewrites.columns[mine ?? 0].values.view_of() } else { theirs.rewrites.columns[shared ?? 0].values.view_of() }
+            let kept = c.columns[i].bytes.len() - (c.spare.count() - s.row) * slot.size
+            c.columns[i].bytes.copy_from_slice(kept, values, s.at, slot.size)
+        }
+        c.columns[i].stamp = piece.stamp
+        c.columns[i].owner = owner
+        std.mem.swap(mut c.columns[i].key, mut c.spare.key)
+        c.written += 1
+    }
+    std.mem.swap(mut c.hidden, mut c.spare.hidden)
+    std.mem.swap(mut c.redacted, mut c.spare.redacted)
+}
+
+/// Whom the view hides and redacts now, and how that is not what it was.
+priv fn Spare.follow(mut s: Spare, hidden: Vec<EntityId>, redacted: Vec<EntityId>, side: Sight, own: Sight) {
+    put_either(side.hidden, own.hidden, mut s.hidden)
+    put_either(side.redacted, own.redacted, mut s.redacted)
+    put_either(s.hidden, s.redacted, mut s.unseen)
+    s.turned.clear()
+    if s.hidden != hidden { put_in_one(hidden, s.hidden, mut s.turned) }
+    s.turned_redacted.clear()
+    if s.redacted != redacted && !ig.math.fault("kernel.redaction_key_omits_ids") { put_in_one(redacted, s.redacted, mut s.turned_redacted) }
+    s.more_hidden.clear()
+    for id in own.hidden { if !is_among(side.hidden, id) { s.more_hidden.push(id) } }
+    s.more_unseen.clear()
+    for id in own.hidden { if !is_among(side.hidden, id) && !is_among(side.redacted, id) { s.more_unseen.push(id) } }
+    for id in own.redacted { if !is_among(side.hidden, id) && !is_among(side.redacted, id) { s.more_unseen.push(id) } }
+    if own.redacted.len() > 0 { tidy_ids(mut s.more_unseen) }
+}
+
+/// How many rows the runs keep.
+priv fn Spare.count(s: Spare) -> u64 {
+    let n: u64 = 0
+    for (from, to) in s.runs { n += to - from }
+    n
+}
+
+/// Leave out of the runs the rows that are withheld, and note those shown as another value: what is
+/// said of a row by the viewer's own sight, else by its side's.
+priv fn Spare.rewrite(mut s: Spare, ids: [u8], own: Rewrites, mine: Option<u64>, side: Rewrites, shared: Option<u64>) {
+    let own_rows: [(EntityId, Said)] = match mine { .Some(at) => own.columns[at].rows.view_of(), .None => [] }
+    let side_rows: [(EntityId, Said)] = match shared { .Some(at) => side.columns[at].rows.view_of(), .None => [] }
+    let own_all = match mine { .Some(at) => own.columns[at].all, .None => false }
+    let side_all = match shared { .Some(at) => side.columns[at].all, .None => false }
+    s.kept.clear()
+    let (at_own, at_side, row): (u64, u64, u64) = (0, 0, 0)
+    for k in 0..s.runs.len() {
+        let (from, to) = s.runs[k]
+        for i in from..to {
+            let id = id_at(ids, i)
+            while at_own < own_rows.len() && own_rows[at_own].0 < id { at_own += 1 }
+            while at_side < side_rows.len() && side_rows[at_side].0 < id { at_side += 1 }
+            let (said, is_own) = if at_own < own_rows.len() && own_rows[at_own].0 == id {
+                (own_rows[at_own].1, true)
+            } else if own_all {
+                (Said.Withheld, true)
+            } else if at_side < side_rows.len() && side_rows[at_side].0 == id {
+                (side_rows[at_side].1, false)
+            } else {
+                (if side_all { Said.Withheld } else { Said.AsIs }, false)
+            }
+            match said {
+                .Withheld => { continue },
+                .Shown(at) => s.shown.push(Showing { row, own: is_own, at: at.to_u64() }),
+                .AsIs => {},
+            }
+            let last = s.kept.len()
+            if last > 0 && s.kept[last - 1].1 == i { s.kept[last - 1].1 = i + 1 } else { s.kept.push((i, i + 1)) }
+            row += 1
+        }
+    }
+    std.mem.swap(mut s.runs, mut s.kept)
+}
+
+priv fn Kept.drop_kept(mut k: Kept) {
+    if k.stamp == 0 { return }
+    k.stamp = 0
+    k.token = 0
+    k.bytes = []
+}
+
+/// Write the section anew: `head`, a count, and these rows' ids and values.
+priv fn Kept.write(mut k: Kept, head: [u8], ids: [u8], values: [u8], size: u64, runs: [(u64, u64)]) {
+    let n: u64 = 0
+    for (from, to) in runs { n += to - from }
+    k.bytes.clear()
+    k.bytes.reserve(head.len() + 4 + n * (8 + size))
+    k.bytes.push_bytes(head)
+    k.bytes.push_u32_le(n.to_u32())
+    for (from, to) in runs { k.bytes.push_bytes(ids[from * 8..to * 8]) }
+    if size > 0 { for (from, to) in runs { k.bytes.push_bytes(values[from * size..to * size]) } }
+    k.token = fresh_token()
+}
+
+// ---- Lists of ids as bytes ----
+
+@inline
+priv fn id_at(ids: [u8], i: u64) -> EntityId { EntityId { raw: std.bytes.load_u64_le(ids, i * 8) } }
+
+/// The first place from `from` on whose id is not before `id`: looked for further and further on, since
+/// ids asked for in order lie near one another.
+@inline
+priv fn seek(ids: [u8], from: u64, id: EntityId) -> u64 {
+    let n = ids.len() / 8
+    let (lo, step): (u64, u64) = (from, 1)
+    while lo + step <= n && id_at(ids, lo + step - 1) < id {
+        lo += step
+        step *= 2
+    }
+    let hi = std.num.min(lo + step - 1, n)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if id_at(ids, mid) < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether any of `some` (ascending) is among `ids`.
+priv fn holds_any(ids: [u8], some: [EntityId]) -> bool {
+    let n = ids.len() / 8
+    if some.len() == 0 || n == 0 || some[some.len() - 1] < id_at(ids, 0) || id_at(ids, n - 1) < some[0] { return false }
+    let at: u64 = 0
+    for id in some {
+        at = seek(ids, at, id)
+        if at == n { return false }
+        if id_at(ids, at) == id { return true }
+    }
+    false
+}
+
+/// The runs of `ids` holding none of `out` (ascending).
+priv fn runs_without(ids: [u8], out: [EntityId], mut runs: Vec<(u64, u64)>) {
+    runs.clear()
+    let n = ids.len() / 8
+    let (from, at): (u64, u64) = (0, 0)
+    for id in out {
+        at = seek(ids, at, id)
+        if at == n { break }
+        if id_at(ids, at) != id { continue }
+        if at > from { runs.push((from, at)) }
+        at += 1
+        from = at
+    }
+    if from < n { runs.push((from, n)) }
+}
+
+/// The ids in either of two ascending lists, in the storage of `out`.
+priv fn put_either(a: [EntityId], b: [EntityId], mut out: Vec<EntityId>) {
+    out.clear()
+    if b.len() == 0 { for id in a { out.push(id) } } else if a.len() == 0 { for id in b { out.push(id) } } else {
+        let j: u64 = 0
+        for id in a {
+            while j < b.len() && b[j] < id { out.push(b[j]); j += 1 }
+            if j < b.len() && b[j] == id { j += 1 }
+            out.push(id)
+        }
+        while j < b.len() { out.push(b[j]); j += 1 }
+    }
+}
+
+/// Add the ids in exactly one of two ascending lists to `out`.
+priv fn put_in_one(a: [EntityId], b: [EntityId], mut out: Vec<EntityId>) {
+    let j: u64 = 0
+    for id in a {
+        while j < b.len() && b[j] < id { out.push(b[j]); j += 1 }
+        if j < b.len() && b[j] == id { j += 1 } else { out.push(id) }
+    }
+    while j < b.len() { out.push(b[j]); j += 1 }
+}
+
+// ---- Of a world ----
+
+/// What a viewer with sight `own` over `side` is sent of this world, with nothing kept.
+pub fn World.filtered_snapshot<S: Columns + std.Storable>(w: World<S>, side: Sight, own: Sight) -> Vec<u8> {
+    let (world, shown) = (Sections.new(), Side.new(0))
+    world.push(w)
+    shown.sight = side.clone()
+    shown.sight.tidy()
+    let mine = own.clone()
+    mine.tidy()
+    let (cache, out): (ViewCache, Vec<u8>) = (ViewCache {}, [])
+    cache.cut(world, shown, mine, mut out)
+    out
+}
+
+/// The world as such a viewer sees it: this one, holding what the viewer is sent.
+pub fn World.seen<S: Columns + std.Storable>(w: World<S>, side: Sight, own: Sight) -> World<S> fails { SnapshotError } {
+    let seen = w.replica()
+    seen.restore(w.filtered_snapshot(side, own))?
+    seen
+}

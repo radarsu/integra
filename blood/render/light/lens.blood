@@ -1,0 +1,217 @@
+/// What the lens does to a frame's light: at `High` the eye meters the scene and adapts (exposure.wgsl), the look (the
+/// tone curve and the saturation) is baked into a table, bright light blooms, and a still may have a depth of field.
+/// The composite and bloom's first level read the first two (lens_high.wgsl).
+namespace ig.render
+
+/// The metering's histogram: from this many stops, over so many.
+priv const METER_FLOOR: f32 = -12.0
+priv const METER_SPAN: f32 = 16.0
+/// What a scene is brought towards.
+priv const METER_KEY: f32 = 0.18
+/// The darkest and the brightest shares left out.
+priv const TRIM_DARK: f32 = 0.1
+priv const TRIM_BRIGHT: f32 = 0.05
+/// Every so many-th pixel each way is metered; a kernel takes 16 of them each way.
+priv const METER_STRIDE: u32 = 4
+/// A side of the look table.
+priv const LOOK_SIDE: u32 = 32
+/// The longest the eye adapts in a frame, seconds.
+priv const LONGEST_STEP: f32 = 0.25
+/// What blooms: from this brightness, softly from the knee below it.
+pub const BLOOM_THRESHOLD: f32 = 1.1
+pub const BLOOM_KNEE: f32 = 0.6
+
+/// `Meter` in exposure.wgsl.
+@derive(Copy, ig.gpu.Packed)
+priv struct MeterUniform { range: ig.math.Vec4, aim: ig.math.Vec4, limits: ig.math.Vec4, trim: ig.math.Vec4 }
+
+/// A frame's metering.
+@derive(Copy)
+pub struct Metering {
+    /// The eye adapts; what it was adapted to is forgotten otherwise.
+    auto: bool
+    exposure: Exposure
+    /// The grade's own exposure (a factor) and its saturation.
+    grade: f32
+    saturation: f32
+    /// The frame's; none for a still, which is adapted at once.
+    time: Option<f32>
+}
+
+pub struct EyeAndLook {
+    /// Group 1 of the post module's passes, while its variant has the lens.
+    group: Option<ig.gpu.BindGroup> = .None
+    /// This frame bakes the look, and meters.
+    bake: bool = false
+    meter: bool = false
+    priv block: UniformBuffer
+    priv maps: Option<LensMaps> = .None
+    /// Reads what is metered: the scene, or either of the histories it is resolved into.
+    priv meters: Vec<ig.gpu.BindGroup> = []
+    /// The saturation the look is baked with; the frame last metered.
+    priv baked: Option<f32> = .None
+    priv last: Option<f32> = .None
+    /// The adapted exposure is that of an eye that does not adapt.
+    priv neutral: bool = false
+    priv held: Held = Held {}
+    priv sized: Held = Held {}
+}
+
+@derive(Copy)
+priv struct LensMaps { adapted: Tex, look: Tex, histogram: ig.gpu.Buffer }
+
+pub fn EyeAndLook.new(mut core: Core) -> EyeAndLook {
+    EyeAndLook { block: UniformBuffer.new(mut core, "meter", ig.gpu.Packed.size<MeterUniform>()) }
+}
+
+/// Made or let go of as the post module's variant reads it or not, and bound to what is metered: the scene's picture,
+/// or the histories it is resolved into.
+pub fn EyeAndLook.resize(mut e: EyeAndLook, mut core: Core, targets: Targets, temporal: Temporal) {
+    let wanted = core.pipelines.variant().lens
+    e.sized.release(mut core)
+    e.meters.clear()
+    if !wanted {
+        e.held.release(mut core)
+        e.maps = .None
+        e.group = .None
+        return
+    }
+    let maps = e.maps ?? e.make_maps(mut core)
+    let metered: Vec<ig.gpu.TextureView> = [targets.hdr.view]
+    if temporal.histories() is .Some(histories) { metered = [histories[0].view, histories[1].view] }
+    for view in metered {
+        e.meters.push(e.sized.group(mut core, "meter", .Meter, [
+            view_at(0, view), buffer_at(1, maps.histogram), maps.adapted.at(2), buffer_at(3, e.block.buffer)
+            maps.look.at(4)
+        ]))
+    }
+}
+
+priv fn EyeAndLook.make_maps(mut e: EyeAndLook, mut core: Core) -> LensMaps {
+    let usage = ig.gpu.TextureUsage.STORAGE_BINDING | ig.gpu.TextureUsage.TEXTURE_BINDING
+    let maps = LensMaps {
+        adapted: e.held.texture(mut core, .{
+            label: "adapted exposure", width: 1, format: FLOAT_FORMAT, usage: usage | ig.gpu.TextureUsage.COPY_DST
+        })
+        look: e.held.texture(mut core, .{
+            label: "look table", width: LOOK_SIDE, height: LOOK_SIDE, layers: LOOK_SIDE, dimension: .D3
+            format: FLOAT_FORMAT, usage
+        })
+        histogram: e.held.buffer(core.gpu.create_buffer(.{
+            label: "exposure histogram", size: (64 + 2) * 4, usage: ig.gpu.BufferUsage.STORAGE
+        }))
+    }
+    write_unadapted(mut core, maps.adapted.texture)
+    e.neutral = true
+    e.baked = .None
+    e.last = .None
+    e.maps = .Some(maps)
+    e.group = .Some(e.held.group(mut core, "lens", .Lens, [maps.adapted.at(0), maps.look.at(1)]))
+    maps
+}
+
+/// (1, 0, 0, 1) in halves.
+priv fn write_unadapted(mut core: Core, adapted: ig.gpu.Texture) {
+    core.write_texture(.{ texture: adapted }, [0x00, 0x3C, 0, 0, 0, 0, 0x00, 0x3C], .{}, .{ width: 1 })
+}
+
+/// Decides what a frame does of it.
+pub fn EyeAndLook.prepare(mut e: EyeAndLook, mut core: Core, m: Metering) {
+    e.bake = false
+    e.meter = false
+    let maps = e.maps ?? return
+    let x = m.exposure
+    let since: f32 = 0.0
+    let at_once = true
+    if m.time is .Some(now) && e.last is .Some(then) {
+        since = (now - then).clamp(0.0, LONGEST_STEP)
+        at_once = false
+    }
+    e.last = if m.auto { m.time } else { .None }
+    e.block.write(mut core, 0, MeterUniform {
+        range: vec4(METER_FLOOR, METER_SPAN, since, if at_once { 1.0 } else { 0.0 })
+        aim: vec4(m.grade, METER_KEY, x.strength.clamp(0.0, 1.0), x.bias)
+        limits: vec4(x.brighten.max(0.0), x.darken.max(0.0), x.adapt_brighter.max(0.0), x.adapt_darker.max(0.0))
+        trim: vec4(TRIM_DARK, TRIM_BRIGHT, METER_STRIDE.to_f32(), m.saturation)
+    })
+    e.bake = e.baked != .Some(m.saturation)
+    e.baked = .Some(m.saturation)
+    if !m.auto && !e.neutral { write_unadapted(mut core, maps.adapted.texture) }
+    e.neutral = !m.auto
+    e.meter = m.auto
+}
+
+/// Bakes the look where it changed, and meters `targets`' scene (resolved into history `into`, under temporal
+/// anti-aliasing).
+pub fn EyeAndLook.encode(
+    mut e: EyeAndLook, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
+    into: Option<u64>,
+) {
+    if e.maps is .None { return }
+    let group = e.meters[into ?? 0]
+    if e.bake {
+        let kernel = core.kernel(.LensLook)
+        let pass = encoder.compute_pass(.{ label: "look table", timestamps: profiler.pass("look table") })
+        pass.set_pipeline(kernel)
+        pass.set_bind_group(0, group)
+        pass.dispatch(LOOK_SIDE / 4, LOOK_SIDE / 4, LOOK_SIDE / 4)
+        pass.end(mut encoder)
+        e.bake = false
+    }
+    if e.meter {
+        let count = core.kernel(.LensHistogram)
+        let adapt = core.kernel(.LensAdapt)
+        let size = if into is .Some(_) { targets.output } else { targets.size }
+        let pass = encoder.compute_pass(.{ label: "exposure", timestamps: profiler.pass("exposure") })
+        pass.set_bind_group(0, group)
+        pass.set_pipeline(count)
+        pass.dispatch(div_up(div_up(size.width, METER_STRIDE), 16), div_up(div_up(size.height, METER_STRIDE), 16))
+        pass.set_pipeline(adapt)
+        pass.dispatch(1)
+        pass.end(mut encoder)
+    }
+}
+
+pub fn EyeAndLook.walk(e: EyeAndLook, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    e.held.walk(mut walk, gpu, .Tables)
+    walk.buffer(gpu, .Frame, e.block.buffer)
+}
+
+/// The scene's bright light spread out level by level and brought back up: `first` is what the first level reads
+/// (`Targets.bloom_down`'s own, or the resolved picture's).
+pub fn encode_bloom(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
+    lens: Option<ig.gpu.BindGroup>, first: Option<ig.gpu.BindGroup>,
+) {
+    for i in 0..targets.bloom_down.len() {
+        let level = targets.bloom_down[i]
+        let reads = if i == 0 { first ?? level.reads } else { level.reads }
+        let pipe = core.pipe(if i == 0 { .BloomFirst } else { .BloomDown })
+        post_pass(mut encoder, mut profiler, "bloom down", level.target.view, pipe, reads, lens)
+    }
+    for back in 0..targets.bloom_up.len() {
+        let level = targets.bloom_up[targets.bloom_up.len() - 1 - back]
+        post_pass(mut encoder, mut profiler, "bloom up", level.target.view, core.pipe(.BloomUp), level.reads, lens)
+    }
+}
+
+/// What is out of a still's focus, blurred by the prepass's depths.
+pub fn encode_focus(
+    mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
+    lens: Option<ig.gpu.BindGroup>,
+) {
+    if targets.focus is .Some(focus) {
+        let pipe = core.pipe(.DepthOfField)
+        post_pass(mut encoder, mut profiler, "depth of field", focus.target.view, pipe, focus.reads, lens)
+    }
+}
+
+/// `full_screen`, counted and timed.
+pub fn post_pass(
+    mut encoder: ig.gpu.Encoder, mut profiler: Profiler, label: str, onto: ig.gpu.TextureView,
+    pipeline: Option<ig.gpu.RenderPipeline>, group: ig.gpu.BindGroup, lens: Option<ig.gpu.BindGroup>,
+) {
+    if pipeline is .None { return }
+    full_screen(mut encoder, label, onto, pipeline, group, lens, profiler.pass(label))
+    profiler.draw(1, 1)
+}

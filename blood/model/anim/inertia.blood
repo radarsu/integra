@@ -1,0 +1,198 @@
+/// Inertialization (Bollo, *Inertialization: High-Performance Animation Transitions in Gears of
+/// War*, GDC 2016): a transition switches to its new pose at once, and the difference between
+/// where the old motion was heading and the new pose is decayed to nothing over the blend time by
+/// a fifth-order polynomial that starts with the old motion's velocity and ends at rest. Unlike a
+/// crossfade, nothing is evaluated twice (the old state is dropped the moment it is left), and a
+/// limb moving when the switch comes carries on moving the way it went before it settles, so no
+/// transition starts with a jolt to a standstill.
+///
+/// [[Inertia]] does this as Bollo does, per bone over the solved pose (each bone's local
+/// rotation, the root's offset) and over how the figure lies ([[Posture.lying]]): offsets of
+/// rotations, which turn a bone, never an IK target a limb could flip over. Each bone keeps its own
+/// blend, so a layer switching over a tail blends only the tail's bones. Per figure:
+/// [[Inertia.start]] as a state is left (with the new state's first pose), [[Inertia.apply]] to
+/// every pose after. Nothing allocates once its buffers are sized to the skeleton.
+namespace ig.model.anim
+
+/// One offset's decay: its polynomial's coefficients, and how far it has run.
+@derive(Copy, Eq, Show, Default)
+priv struct Decay {
+    x0: f32 = 0.0
+    v0: f32 = 0.0
+    a0: f32 = 0.0
+    a: f32 = 0.0
+    b: f32 = 0.0
+    c: f32 = 0.0
+    t1: f32 = 0.0
+    elapsed: f32 = 0.0
+}
+
+/// Decaying `x0` (a distance, an angle; never negative) changing at `v0` to rest over `seconds`; a
+/// motion towards rest that would overshoot it is cut short, one away from it is dropped (Bollo).
+priv fn Decay.of(x0: f32, v0: f32, seconds: f32) -> Decay {
+    if x0 < 1e-6 || seconds < 1e-4 { return Decay {} }
+    let v0 = v0.min(0.0)
+    let t1 = (if v0 < 0.0 { seconds.min(-5.0 * x0 / v0) } else { seconds }).max(1e-4)
+    let t2 = t1 * t1
+    let a0 = (-8.0 * v0 * t1 - 20.0 * x0) / t2
+    Decay {
+        x0, v0, a0,
+        a: -(a0 * t2 + 6.0 * v0 * t1 + 12.0 * x0) / (2.0 * (t1 * (t2 * t2))),
+        b: (3.0 * a0 * t2 + 16.0 * v0 * t1 + 30.0 * x0) / (2.0 * (t2 * t2)),
+        c: -(3.0 * a0 * t2 + 12.0 * v0 * t1 + 20.0 * x0) / (2.0 * (t2 * t1)),
+        t1,
+    }
+}
+
+/// What is left of the offset `t` seconds in, as a share of `x0` (1 at the start).
+priv fn Decay.share(d: Decay, seconds: f32) -> f32 {
+    if d.x0 <= 0.0 || seconds >= d.t1 { return 0.0 }
+    let t = seconds.max(0.0)
+    let x = (((d.a * t + d.b) * t + d.c) * t + d.a0 * 0.5) * t * t + d.v0 * t + d.x0
+    (x / d.x0).clamp(0.0, 1.0)
+}
+
+/// Its share left now, and on by `dt`.
+@inline
+priv fn Decay.step(mut d: Decay, dt: f32) -> f32 {
+    let share = d.share(d.elapsed)
+    d.elapsed += dt
+    share
+}
+
+@inline priv fn Decay.is_live(d: Decay) -> bool { d.x0 > 0.0 && d.elapsed < d.t1 }
+
+/// See the top of this file.
+@derive(Eq, Default)
+pub struct Inertia {
+    /// The last two poses applied (what the old motion was and how it moved), how it lay in each,
+    /// how many of them there are, and the time between them.
+    last: Vec<ig.model.Quat> = []
+    before: Vec<ig.model.Quat> = []
+    root: [ig.math.Vec3; 2] = [ig.math.Vec3.ZERO; 2]
+    lying: [ig.model.Rigid; 2] = [ig.model.Rigid.IDENTITY; 2]
+    known: u64 = 0
+    dt: f32 = 0.0
+    /// Per bone, what its blend adds and how that decays; the root's and the lie's.
+    offsets: Vec<ig.model.Quat> = []
+    decays: Vec<Decay> = []
+    root_offset: ig.math.Vec3 = ig.math.Vec3.ZERO
+    root_decay: Decay = Decay {}
+    lie_offset: ig.model.Rigid = ig.model.Rigid.IDENTITY
+    lie_decay: Decay = Decay {}
+}
+
+/// `q` as the shortest rotation (w ≥ 0).
+@inline
+priv fn shortest(q: ig.model.Quat) -> ig.model.Quat {
+    if q.w < 0.0 { ig.model.Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } } else { q }
+}
+
+/// `last` carried on from `before` by `t` of the step between them.
+priv fn carry(before: ig.model.Quat, last: ig.model.Quat, t: f32) -> ig.model.Quat {
+    shortest(last.mul(before.conjugate())).scale(t).mul(last).normalize()
+}
+
+/// The offset taking `target` to `source`, its angle, and how fast it grows (radians a second) by
+/// how the old motion moved over `dt` (from `before` to `last`).
+priv fn rotation_offset(
+    source: ig.model.Quat, target: ig.model.Quat, before: ig.model.Quat, last: ig.model.Quat, dt: f32,
+) -> (ig.model.Quat, f32, f32) {
+    let offset = shortest(source.mul(target.conjugate()))
+    let axis = offset.to_scaled_axis().normalize_or(ig.math.Vec3.ZERO)
+    let moved = shortest(last.mul(before.conjugate())).to_scaled_axis()
+    (offset, offset.angle(), if dt > 1e-5 { moved.dot(axis) / dt } else { 0.0 })
+}
+
+/// Forget everything: the next pose is drawn as it is (a teleport, a new figure).
+pub fn Inertia.reset(mut n: Inertia) {
+    n.known = 0
+    n.decays.clear()
+    n.offsets.clear()
+    n.root_decay = Decay {}
+    n.lie_decay = Decay {}
+}
+
+/// Whether any blend is under way.
+pub fn Inertia.blending(n: Inertia) -> bool {
+    n.root_decay.is_live() || n.lie_decay.is_live() || n.decays.any({ d => d.is_live() })
+}
+
+/// A transition into `target` (the new state's first pose, this frame, lying as `lying`), over
+/// `seconds`, for the bones `bones` marks (all of them, and the root and the lie, when none):
+/// the old motion's place this frame (the last pose carried on at its velocity) less the new
+/// one becomes each offset, decayed from there.
+pub fn Inertia.start(
+    mut n: Inertia, target: ig.model.Pose, lying: ig.model.Rigid, seconds: f32, bones: Option<[bool]>, dt: f32,
+) {
+    let count = target.rotations.len()
+    if n.known == 0 || n.last.len() != count { return }
+    n.decays.truncate(count)
+    n.offsets.truncate(count)
+    while n.decays.len() < count {
+        n.decays.push(Decay {})
+        n.offsets.push(ig.model.Quat.IDENTITY)
+    }
+    let is_moving = n.known >= 2 && n.dt > 1e-5
+    let t = if is_moving { dt / n.dt } else { 0.0 }
+    for i in 0..count {
+        if bones is .Some(b) && !(i < b.len() && b[i]) { continue }
+        let last = n.last[i]
+        let before = if is_moving { n.before[i] } else { last }
+        let (offset, angle, rate) = rotation_offset(carry(before, last, t), target.rotations[i], before, last, n.dt)
+        n.offsets[i] = offset
+        n.decays[i] = Decay.of(angle, rate, seconds)
+    }
+    if bones is .Some(_) { return }
+    let root_last = n.root[1]
+    let root_moved = root_last.sub(if is_moving { n.root[0] } else { root_last })
+    let offset = root_last.add(root_moved.scale(t)).sub(target.root_offset)
+    let rate = if n.dt > 1e-5 { root_moved.dot(offset.normalize_or(ig.math.Vec3.ZERO)) / n.dt } else { 0.0 }
+    n.root_offset = offset
+    n.root_decay = Decay.of(offset.length(), rate, seconds)
+    let last = n.lying[1]
+    let before = if is_moving { n.lying[0] } else { last }
+    let turn = carry(before.rotation, last.rotation, t)
+    let at = last.translation.add(last.translation.sub(before.translation).scale(t))
+    let (rotation, angle, _) = rotation_offset(turn, lying.rotation, before.rotation, last.rotation, n.dt)
+    let translation = at.sub(lying.translation)
+    n.lie_offset = ig.model.Rigid { rotation, translation }
+    // Its turn and its place decay together, as far as the larger goes.
+    n.lie_decay = Decay.of((angle * 0.5).max(translation.length()), 0.0, seconds)
+}
+
+/// `pose` (and `lying`) with what is left of every blend under way added, `dt` after the last.
+pub fn Inertia.apply(mut n: Inertia, mut pose: ig.model.Pose, mut lying: ig.model.Rigid, dt: f32) {
+    for i in 0..std.num.min(pose.rotations.len(), n.decays.len()) {
+        if n.decays[i].is_live() {
+            let share = n.decays[i].step(dt)
+            pose.rotations[i] = n.offsets[i].scale(share).mul(pose.rotations[i]).normalize()
+        }
+    }
+    if n.root_decay.is_live() {
+        let share = n.root_decay.step(dt)
+        pose.root_offset = pose.root_offset.add(n.root_offset.scale(share))
+    }
+    if n.lie_decay.is_live() {
+        let share = n.lie_decay.step(dt)
+        lying = ig.model.Rigid {
+            rotation: n.lie_offset.rotation.scale(share).mul(lying.rotation).normalize(),
+            translation: lying.translation.add(n.lie_offset.translation.scale(share)),
+        }
+    }
+    std.mem.swap(mut n.before, mut n.last)
+    n.last.clear()
+    n.last.append_copy(pose.rotations)
+    n.root = [n.root[1], pose.root_offset]
+    n.lying = [n.lying[1], lying]
+    n.known = std.num.min(n.known + 1, 2)
+    n.dt = dt
+}
+
+test "a decay starts at its offset and ends at rest smoothly" {
+    let d = Decay.of(1.0, 0.0, 0.3)
+    assert (d.share(0.0) - 1.0).abs() < 1e-6
+    assert d.share(0.3).abs() < 1e-6
+    for i in 1u64..31 { assert d.share(i.to_f32() * 0.01) <= d.share((i - 1).to_f32() * 0.01) + 1e-6 }
+    assert d.share(0.29) < 0.01
+}

@@ -1,0 +1,300 @@
+/// The frames of `socket_frames.blood` and a WebSocket's end against another, without a socket between
+/// them, and against bytes no end would send. `interop_tests.blood` has the real ones.
+namespace ig.net
+
+priv const ID: ConnectionId = ConnectionId { slot: 7, turn: 3 }
+
+/// An end that is open already.
+priv fn open_end(is_client: bool, longest: u64) -> SocketLink {
+    SocketLink {
+        fd: -1, turn: 3, phase: .Open, is_client, is_known: true, accept: "", longest, heard_at: 0, deadline: 0,
+        ping_at: 0,
+    }
+}
+
+priv fn luck() -> Chance { chance_of([9; 32]) }
+
+/// Hands `data` to `end` in pieces of `step` bytes, as [[Connections]] would.
+priv fn feed(mut end: SocketLink, data: [u8], step: u64, now: u64) -> NetEvents {
+    let events = NetEvents.new()
+    let chance = luck()
+    let at: u64 = 0
+    while at < data.len() {
+        let next = std.num.min(at + step, data.len())
+        end.rx.push_bytes(data[at..next])
+        let rx = std.mem.replace(mut end.rx, std.bytes.Bytes.new())
+        let used = socket_take(mut end, rx, ID, now, mut chance, mut events)
+        rx.consume(used)
+        end.rx = move rx
+        at = next
+    }
+    events
+}
+
+/// What `end` has to send, taken.
+priv fn said(mut end: SocketLink) -> std.bytes.Bytes { std.mem.replace(mut end.tx, std.bytes.Bytes.new()) }
+
+/// The events in short: a message by its bytes, an end by its reason.
+priv fn told(events: NetEvents) -> str {
+    let out: str = ""
+    for event in events.list {
+        if out.len() > 0 { out.push(" ") }
+        match event {
+            .Message { bytes, .. } => out.push("m:${std.text.from_utf8_lossy(events.view(bytes))}"),
+            .Datagram { bytes, .. } => out.push("d:${std.text.from_utf8_lossy(events.view(bytes))}"),
+            .RoundTrip { ns, .. } => out.push("r:${ns}"),
+            .Asked { path, .. } => out.push("asked:${path}"),
+            .Opened { .. } => out.push("opened"),
+            .Over { why, .. } => match why {
+                .Closed { code, reason } => out.push("closed:${code}:${reason}"),
+                .Refused { status } => out.push("refused:${status}"),
+                .Lost => out.push("lost"),
+                .Silent => out.push("silent"),
+                .Garbled => out.push("garbled"),
+            },
+        }
+    }
+    out
+}
+
+/// A client's frame, masked.
+priv fn client_frame(is_last: bool, code: u8, payload: [u8]) -> std.bytes.Bytes {
+    http.ws_encode_frame(is_last, code, payload, .Some([1, 2, 3, 4]))
+}
+
+/// The code of the close frame `end` has to send, 0 if it has none.
+priv fn closes_with(mut end: SocketLink) -> u16 {
+    match http.ws_decode_frame(said(mut end), 125) {
+        .Frame { frame, .. } if frame.opcode == http.WS_OPCODE_CLOSE => std.bytes.load_u16_be(frame.payload, 0),
+        _ => 0,
+    }
+}
+
+test "a client asks, a server lets it in, and they talk" {
+    let chance = luck()
+    let client = SocketLink { phase: .Greeting, ..open_end(true, 1000) }
+    let server = SocketLink { phase: .Greeting, is_known: false, ..open_end(false, 1000) }
+    socket_ask(mut client, "example:80", "/ws?a=b", mut chance)
+    let asked = feed(mut server, said(mut client), 11, 0)
+    assert told(asked) == "asked:/ws?a=b"
+    let .Asked { headers, .. } = asked.list[0] else { assert false; return }
+    assert headers[0].name == "host" && headers[0].value == "example:80"
+    socket_accept(mut server)
+    assert told(feed(mut client, said(mut server), 7, 0)) == "opened"
+    socket_frame(mut client, http.WS_OPCODE_BINARY, "hello", mut chance)
+    socket_frame(mut client, http.WS_OPCODE_BINARY, "", mut chance)
+    assert told(feed(mut server, said(mut client), 1, 0)) == "m:hello m:"
+    socket_frame(mut server, http.WS_OPCODE_BINARY, "welcome", mut chance)
+    assert told(feed(mut client, said(mut server), 100, 0)) == "m:welcome"
+}
+
+test "what a server says right behind its yes is heard" {
+    let chance = luck()
+    let client = SocketLink { phase: .Greeting, ..open_end(true, 1000) }
+    let server = SocketLink { phase: .Greeting, is_known: false, ..open_end(false, 1000) }
+    socket_ask(mut client, "h", "/", mut chance)
+    let _ = feed(mut server, said(mut client), 1000, 0)
+    socket_accept(mut server)
+    socket_frame(mut server, http.WS_OPCODE_BINARY, "at once", mut chance)
+    assert told(feed(mut client, said(mut server), 1000, 0)) == "opened m:at once"
+}
+
+/// What a server answers RFC 6455's own nonce with.
+priv const ACCEPTED: str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+priv const UPGRADED: str = "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+
+/// A server's yes with these headers beside.
+priv fn yes_with(headers: str) -> str {
+    "HTTP/1.1 101 Switching Protocols\r\n${headers}Sec-WebSocket-Accept: ${ACCEPTED}\r\n\r\n"
+}
+
+test "a server that says no, or something else, is no server of ours" {
+    for (answer, end) in [
+        ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "refused:404"),
+        ("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: nonsense\r\n\r\n", "garbled"),
+        // One that has not said that it speaks another protocol now, or speaks one nobody asked for.
+        (yes_with("Connection: Upgrade\r\n"), "garbled"),
+        (yes_with("Upgrade: websocket\r\n"), "garbled"),
+        (yes_with("Upgrade: h2c\r\nConnection: Upgrade\r\n"), "garbled"),
+        (yes_with("Upgrade: websocket\r\nConnection: keep-alive\r\n"), "garbled"),
+        (yes_with("${UPGRADED}Sec-WebSocket-Protocol: chat\r\n"), "garbled"),
+        (yes_with("${UPGRADED}Sec-WebSocket-Extensions: permessage-deflate\r\n"), "garbled"),
+        (yes_with(UPGRADED), "opened"),
+        (yes_with("upgrade: WebSocket\r\nconnection: keep-alive, upgrade\r\n"), "opened"),
+        ("SSH-2.0-OpenSSH\r\n\r\n", "garbled"),
+        ("HTTP/1.1 abc\r\n\r\n", "garbled"),
+    ] {
+        let client = SocketLink { phase: .Greeting, accept: ACCEPTED, ..open_end(true, 1000) }
+        assert told(feed(mut client, answer, 1000, 0)) == end
+        assert client.phase is .Left || end == "opened"
+    }
+    let endless = SocketLink { phase: .Greeting, ..open_end(true, 1000) }
+    assert told(feed(mut endless, "x".repeat(MAX_HEAD + 1), 1000, 0)) == "garbled"
+}
+
+/// The start of a request for a WebSocket.
+priv const ASK: str = "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+
+test "a request that is none of a WebSocket is answered in HTTP" {
+    for (request, answer) in [
+        ("GET / HTTP/1.1\r\nHost: h\r\n\r\n", "HTTP/1.1 426 "),
+        ("${ASK}Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n", "HTTP/1.1 400 "),
+        ("${ASK}Sec-WebSocket-Version: 13\r\n\r\n", "HTTP/1.1 400 "),
+        ("nonsense\r\n\r\n", "HTTP/1.1 4"),
+    ] {
+        let server = SocketLink { phase: .Greeting, is_known: false, ..open_end(false, 1000) }
+        assert told(feed(mut server, request, 1000, 0)) == ""
+        assert server.phase is .Deaf
+        assert std.bytes.starts_with(said(mut server), answer)
+    }
+}
+
+test "a message in pieces is one, with what comes between them" {
+    let server = open_end(false, 12)
+    let wire = client_frame(false, http.WS_OPCODE_BINARY, "one ")
+    wire.push_bytes(client_frame(true, http.WS_OPCODE_PING, "there?"))
+    wire.push_bytes(client_frame(false, http.WS_OPCODE_CONTINUATION, "two "))
+    wire.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, "tree"))
+    assert told(feed(mut server, wire, 3, 0)) == "m:one two tree"
+    assert std.bytes.eq(said(mut server), http.ws_encode_frame(true, http.WS_OPCODE_PONG, "there?", .None))
+}
+
+test "what breaks the protocol is told so, and heard no more" {
+    let cases: Vec<(std.bytes.Bytes, u16)> = []
+    // A server's frame, unmasked, said by a client.
+    cases.push((http.ws_encode_frame(true, http.WS_OPCODE_BINARY, "x", .None), PROTOCOL_ERROR))
+    cases.push((client_frame(true, http.WS_OPCODE_CONTINUATION, "x"), PROTOCOL_ERROR))
+    cases.push((client_frame(true, http.WS_OPCODE_TEXT, "x"), UNSUPPORTED))
+    cases.push((client_frame(true, http.WS_OPCODE_BINARY, "x".repeat(101)), TOO_LONG))
+    cases.push((client_frame(false, http.WS_OPCODE_PING, "x"), PROTOCOL_ERROR))
+    cases.push((client_frame(true, 0x3, "x"), PROTOCOL_ERROR))
+    let twice = client_frame(false, http.WS_OPCODE_BINARY, "x")
+    twice.push_bytes(client_frame(true, http.WS_OPCODE_BINARY, "x"))
+    cases.push((move twice, PROTOCOL_ERROR))
+    let much = client_frame(false, http.WS_OPCODE_BINARY, "x".repeat(60))
+    much.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, "x".repeat(41)))
+    cases.push((move much, TOO_LONG))
+    for (broken, code) in cases {
+        let server = open_end(false, 100)
+        let wire = broken.clone()
+        wire.push_bytes(client_frame(true, http.WS_OPCODE_BINARY, "after"))
+        assert told(feed(mut server, wire, 1000, 0)) == "garbled"
+        assert closes_with(mut server) == code
+    }
+}
+
+test "goodbyes are said once by each" {
+    let chance = luck()
+    let client = open_end(true, 100)
+    let server = open_end(false, 100)
+    socket_leave(mut client, .Leaving, 4000, "enough", 5, mut chance)
+    socket_leave(mut client, .Leaving, 4000, "again", 5, mut chance)
+    assert told(feed(mut server, said(mut client), 1000, 0)) == "closed:4000:enough"
+    assert server.phase is .Left
+    let _ = feed(mut client, said(mut server), 1000, 0)
+    assert client.phase is .Left
+    assert said(mut client).len() == 0
+}
+
+test "a goodbye without a code is 1005, and answered" {
+    let server = open_end(false, 100)
+    assert told(feed(mut server, client_frame(true, http.WS_OPCODE_CLOSE, ""), 1000, 0)) == "closed:1005:"
+    assert closes_with(mut server) == 1000
+}
+
+test "a long reason is cut between two letters" {
+    let chance = luck()
+    let server = open_end(false, 100)
+    socket_leave(mut server, .Leaving, 4000, "é".repeat(100), 5, mut chance)
+    let client = open_end(true, 100)
+    assert told(feed(mut client, said(mut server), 1000, 0)) == "closed:4000:${"é".repeat(61)}"
+}
+
+test "only the pong to the last ping measures" {
+    let server = open_end(false, 100)
+    server.pinged = 1000
+    let wrong: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut wrong, 0, 999)
+    assert told(feed(mut server, client_frame(true, http.WS_OPCODE_PONG, wrong), 1000, 5000)) == ""
+    std.bytes.store_u64_le_slice(mut wrong, 0, 1000)
+    let right = client_frame(true, http.WS_OPCODE_PONG, wrong)
+    right.push_bytes(client_frame(true, http.WS_OPCODE_PONG, wrong))
+    assert told(feed(mut server, right, 1000, 5000)) == "r:4000"
+}
+
+test "who asks and does not read is not answered without end" {
+    let server = open_end(false, 100)
+    let ping = client_frame(true, http.WS_OPCODE_PING, "x".repeat(125))
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..2000u64 { wire.push_bytes(ping) }
+    let _ = feed(mut server, wire, 1000, 0)
+    assert socket_queued(server) <= MAX_PONG_QUEUE + 127
+}
+
+test "no bytes trap an end, no message is longer than allowed, and an end is told once" (seed: u64, mut t: std.Tape) {
+    let end = open_end(seed % 2 == 1, 64)
+    if t.draw<bool>() { end.phase = .Greeting }
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..t.pick(12) {
+        match t.pick(5) {
+            0 => wire.push_bytes(t.bytes(40)),
+            1 => wire.push_bytes(http.ws_encode_frame(t.draw<bool>(), t.pick(16).to_u8(), t.bytes(80), .None)),
+            2 => wire.push_str(
+                "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n",
+            ),
+            3 => wire.push_str("Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n"),
+            _ => wire.push_bytes(client_frame(t.draw<bool>(), t.pick(16).to_u8(), t.bytes(80))),
+        }
+    }
+    let events = feed(mut end, wire, 1 + t.pick(50), 77)
+    let over: u64 = 0
+    for event in events.list {
+        assert over == 0 || event is .Asked { .. }
+        match event {
+            .Message { bytes, .. } => { assert bytes.length <= 64 },
+            .Over { .. } => over += 1,
+            _ => {},
+        }
+    }
+    assert over <= 1
+}
+
+test "frames are read as Blood's own reader reads them" (seed: u64) {
+    let chance = chance_of([seed.to_u8(); 32])
+    let whole: u64 = 0
+    for _ in 0..2000u64 {
+        let payload = Vec.filled<u8>((chance_u32(mut chance) % 300).to_u64(), 0)
+        chance_fill(mut chance, mut payload)
+        // A tenth are one bit away from a frame, and a tenth are cut.
+        let mask: [u8; 4] = [0; 4]
+        chance_fill(mut chance, mut mask)
+        let is_masked = chance_u32(mut chance) % 2 == 0
+        let code = [0u8, 2, 9, 10][(chance_u32(mut chance) % 4).to_u64()]
+        let wire = http.ws_encode_frame(true, code, payload, if is_masked { .Some(mask) } else { .None })
+        let luck = chance_u32(mut chance)
+        if luck % 10 == 0 {
+            let at = ((luck >> 8) % 16).to_u64() % wire.len()
+            wire.set(at, wire.view_of()[at] ^ (1u8 << ((luck >> 4) % 8).to_u8()))
+        } else if luck % 10 == 1 {
+            wire.truncate((luck >> 8).to_u64() % wire.len())
+        }
+        match (frame_seen(wire, 250), http.ws_decode_frame(wire, 250)) {
+            (.Whole { head }, .Frame { frame, consumed }) => {
+                let read = std.bytes.Bytes.new()
+                frame_payload(mut read, wire, head)
+                assert std.bytes.eq(read, frame.payload) && head.end == consumed
+                assert head.code == frame.opcode && head.is_last == frame.fin && head.is_masked == frame.masked
+                whole += 1
+            },
+            (.Short, .Incomplete) => {},
+            // Ours says so from the head alone, and may find another fault first.
+            (.Wrong { .. }, .Malformed) | (.Wrong { .. }, .TooLarge { .. }) | (.Wrong { .. }, .Incomplete) => {},
+            // Text and goodbyes, whose payload the other reader looks into.
+            (.Whole { head }, .Malformed) => {
+                assert head.code == http.WS_OPCODE_TEXT || head.code == http.WS_OPCODE_CLOSE
+            },
+            _ => { assert false },
+        }
+    }
+    assert whole > 500
+}

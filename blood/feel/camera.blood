@@ -1,0 +1,268 @@
+/// A camera's feel: its [[Trauma]] shake and its [[CameraKick]] springs, laid over the pose the client's
+/// camera computed.
+///
+/// **Aim is never shaken.** [[CameraFeel.apply]] returns the pose to *draw* with; the client keeps the
+/// unshaken pose it passed in for everything that aims (the crosshair's ray, picking, the direction a
+/// command is given in). A shot goes where the player aimed, whatever the screen is doing.
+namespace ig.feel
+
+/// What moves a camera, in its own axes: a shake at one moment ([[Trauma.sample]]), the peaks a jolt
+/// swings to ([[CameraKick.jolt]]) or where its springs are now ([[CameraKick.motion]]).
+@derive(Copy, Eq, Default, Show)
+pub struct Motion {
+    /// Displacement, metres: right, up, back.
+    pub offset: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Turn about the camera's up axis, radians (positive turns left).
+    pub yaw: f32 = 0.0
+    /// Turn about its right axis, radians (positive looks up).
+    pub pitch: f32 = 0.0
+    /// Tilt about the view direction, radians (positive tilts the top to the left).
+    pub roll: f32 = 0.0
+    /// Widening of the vertical field of view, radians (negative narrows: a punch-in).
+    pub fov: f32 = 0.0
+}
+
+/// The same motion, every channel times `s`.
+pub fn Motion.scaled(m: Motion, s: f32) -> Motion {
+    Motion { offset: m.offset.scale(s), yaw: m.yaw * s, pitch: m.pitch * s, roll: m.roll * s, fov: m.fov * s }
+}
+
+/// Both motions at once.
+pub fn Motion.add(m: Motion, o: Motion) -> Motion {
+    Motion {
+        offset: m.offset.add(o.offset),
+        yaw: m.yaw + o.yaw,
+        pitch: m.pitch + o.pitch,
+        roll: m.roll + o.roll,
+        fov: m.fov + o.fov,
+    }
+}
+
+/// How trauma decays and how it shakes a camera.
+@derive(Copy, Eq, Default, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TraumaSpec {
+    /// Trauma lost per second (linear).
+    pub decay: f32 = 1.6
+    /// The power trauma is raised to before scaling the maximums.
+    pub exponent: f32 = 2.0
+    /// How fast the noise moves, Hz (random values per second per channel).
+    pub frequency: f32 = 14.0
+    /// The largest turn left/right at full trauma, degrees.
+    pub max_yaw: f32 = 2.5
+    /// The largest turn up/down at full trauma, degrees.
+    pub max_pitch: f32 = 2.5
+    /// The largest tilt about the view direction at full trauma, degrees.
+    pub max_roll: f32 = 3.0
+    /// The largest displacement at full trauma, metres, per axis (right, up, back).
+    pub max_offset: ig.math.Vec3 = ig.math.Vec3 { x: 0.06, y: 0.06, z: 0.03 }
+}
+
+/// A camera's trauma, `0..=1`, and how it shakes (Squirrel Eiserloh, GDC 2016, "Juicing Your Cameras
+/// With Math").
+///
+/// Impacts *add* trauma (clamped to 1); trauma decays linearly over time. The shake is
+/// `trauma^exponent` times each channel's maximum times smooth noise: raising trauma to a power makes
+/// small knocks barely felt and big ones violent, and stacking hits shakes harder without ever exceeding
+/// the maximums. The noise is smooth (never white), one curve per channel, each from its own seed, so
+/// yaw, pitch, roll and the three offsets move independently. The same `seed` shakes the same way at the
+/// same times.
+@derive(Copy, Eq, Show)
+pub struct Trauma {
+    pub spec: TraumaSpec = TraumaSpec {}
+    pub seed: u32
+    /// The trauma now, `0..=1`.
+    pub level: f32 = 0.0
+}
+
+/// Adds `amount` of trauma (negative amounts are ignored), keeping it at most 1.
+pub fn Trauma.add(mut t: Trauma, amount: f32) { t.level = (t.level + amount.max(0.0)).min(1.0) }
+
+/// Decays the trauma over `dt` seconds.
+pub fn Trauma.update(mut t: Trauma, dt: f32) { t.level = (t.level - t.spec.decay * dt).max(0.0) }
+
+/// The shake at `time` seconds (any clock that moves with the frames; the same time gives the same
+/// shake). None when there is no trauma.
+pub fn Trauma.sample(t: Trauma, time: f32) -> Motion {
+    if t.level <= 0.0 { return Motion {} }
+    let s = t.spec
+    let amount = ig.math.powf(t.level, s.exponent)
+    let x = time * s.frequency
+    let channels: [f32; 6] = [0.0; 6]
+    for i in 0u32..6 {
+        channels[i] = amount * noise(x, t.seed.wrapping_add(i.wrapping_mul(0x632B_E5AB)))
+    }
+    Motion {
+        yaw: radians(s.max_yaw) * channels[0],
+        pitch: radians(s.max_pitch) * channels[1],
+        roll: radians(s.max_roll) * channels[2],
+        offset: s.max_offset.mul(ig.math.vec3(channels[3], channels[4], channels[5])),
+    }
+}
+
+@inline priv fn radians(degrees: f32) -> f32 { degrees * (std.f32.PI / 180.0) }
+
+/// How a kick springs back. A damping ratio below 1 overshoots a little on the way back, which reads as
+/// weight; 1 returns without overshoot.
+@derive(Copy, Eq, Default, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct KickSpec {
+    /// The spring's undamped natural frequency, Hz.
+    pub frequency: f32 = 5.0
+    /// The damping ratio: below 1 overshoots, 1 is critically damped, above 1 is sluggish.
+    pub damping: f32 = 0.65
+}
+
+/// A camera jolted by an impulse that springs back to rest: a damped spring per channel (the offset's
+/// three, yaw, pitch, roll, the field of view).
+@derive(Copy, Eq, Show)
+pub struct CameraKick {
+    priv springs: [ig.math.Spring; 7]
+    /// Peak swing per unit of impulse, the same for every channel (they share one spec).
+    priv gain: f32
+}
+
+pub fn CameraKick.new(spec: KickSpec) -> CameraKick {
+    let spring = ig.math.Spring.new(spec.frequency, spec.damping)
+    CameraKick { springs: [spring; 7], gain: spring.peak_gain() }
+}
+
+/// Jolts the camera: each channel is given the impulse that, from rest, swings it to `peak`'s (jolts
+/// given while one is still swinging add up).
+pub fn CameraKick.jolt(mut k: CameraKick, peak: Motion) {
+    if k.gain <= 0.0 { return }
+    let peaks = [peak.offset.x, peak.offset.y, peak.offset.z, peak.yaw, peak.pitch, peak.roll, peak.fov]
+    let impulse = 1.0 / k.gain
+    for i in 0..7 { k.springs[i].impulse(peaks[i] * impulse) }
+}
+
+/// Advances every spring `dt` seconds.
+pub fn CameraKick.update(mut k: CameraKick, dt: f32) {
+    for i in 0..7 { k.springs[i].update(dt) }
+}
+
+/// Where the springs hold the camera now.
+pub fn CameraKick.motion(k: CameraKick) -> Motion {
+    let s = k.springs
+    Motion {
+        offset: ig.math.vec3(s[0].value, s[1].value, s[2].value),
+        yaw: s[3].value,
+        pitch: s[4].value,
+        roll: s[5].value,
+        fov: s[6].value,
+    }
+}
+
+pub fn CameraKick.at_rest(k: CameraKick) -> bool {
+    for s in k.springs {
+        if !s.at_rest() { return false }
+    }
+    true
+}
+
+/// A camera: where it is, what it looks at, which way is up, and its vertical field of view.
+@derive(Copy, Eq, Show)
+pub struct CameraPose {
+    /// World position, metres.
+    pub eye: ig.math.Vec3
+    /// A world point the camera looks at, metres.
+    pub target: ig.math.Vec3
+    /// The world direction that is up on screen (need not be perpendicular to the view).
+    pub up: ig.math.Vec3 = ig.math.Vec3.UP
+    /// Vertical field of view, radians.
+    pub fov_y: f32
+}
+
+/// One camera's trauma and kick.
+@derive(Copy, Eq, Show)
+pub struct CameraFeel {
+    pub trauma: Trauma
+    pub kick: CameraKick
+}
+
+/// Still, with no trauma. The same `seed` shakes the same way.
+pub fn CameraFeel.new(trauma: TraumaSpec, kick: KickSpec, seed: u32) -> CameraFeel {
+    CameraFeel { trauma: Trauma { spec: trauma, seed }, kick: CameraKick.new(kick) }
+}
+
+/// Adds trauma (see [[Trauma.add]]).
+pub fn CameraFeel.shake(mut c: CameraFeel, amount: f32) { c.trauma.add(amount) }
+
+/// Jolts the camera (see [[CameraKick.jolt]]).
+pub fn CameraFeel.jolt(mut c: CameraFeel, peak: Motion) { c.kick.jolt(peak) }
+
+/// Decays the trauma and advances the springs `dt` seconds.
+pub fn CameraFeel.update(mut c: CameraFeel, dt: f32) {
+    c.trauma.update(dt)
+    c.kick.update(dt)
+}
+
+/// `base` shaken and kicked at `time` seconds (the clock [[Trauma.sample]] reads), the whole motion
+/// times `scale` (the player's screen-shake setting, `0..=1`; 0 gives `base` back exactly). The view
+/// direction is turned by yaw and pitch about the eye, in the camera's own basis, `up` is rolled about
+/// the view direction, eye and target are moved by the offset, and the field of view is widened. With
+/// nothing to add, `base` comes back exactly.
+///
+/// Draw with the result; aim with `base` (see the file's docs).
+pub fn CameraFeel.apply(c: CameraFeel, base: CameraPose, time: f32, scale: f32) -> CameraPose {
+    if scale <= 0.0 { return base }
+    let m = c.trauma.sample(time).add(c.kick.motion()).scaled(scale)
+    let fov_y = base.fov_y + m.fov
+    let view = base.target.sub(base.eye)
+    let forward = view.normalize_or_zero()
+    let across = forward.cross(base.up)
+    if across.length() < 1e-6 {
+        // Looking straight along `up`: any perpendicular will do.
+        across = forward.cross(if forward.x.abs() < 0.9 { ig.math.Vec3.X } else { ig.math.Vec3.Z })
+    }
+    let right = across.normalize_or_zero()
+    let axes = Axes { right, up: right.cross(forward), back: forward.scale(-1.0) }
+    let moved = axes.world(m.offset)
+    let eye = base.eye.add(moved)
+    if m.yaw == 0.0 && m.pitch == 0.0 && m.roll == 0.0 {
+        return CameraPose { eye, target: base.target.add(moved), up: base.up, fov_y }
+    }
+    let ahead = axes.world(turned(ig.math.vec3(0.0, 0.0, -1.0), m))
+    CameraPose { eye, target: eye.add(ahead.scale(view.length())), up: axes.world(turned(ig.math.Vec3.UP, m)), fov_y }
+}
+
+/// A camera's own axes in the world.
+@derive(Copy)
+priv struct Axes { right: ig.math.Vec3, up: ig.math.Vec3, back: ig.math.Vec3 }
+
+priv fn Axes.world(a: Axes, local: ig.math.Vec3) -> ig.math.Vec3 {
+    a.back.scale(local.z).on(a.right, local.x, a.up, local.y)
+}
+
+/// `v` rolled about +z, then pitched about +x, then yawed about +y (each right-handed).
+priv fn turned(v: ig.math.Vec3, m: Motion) -> ig.math.Vec3 {
+    let (rs, rc) = ig.math.sin_cos(m.roll)
+    let rolled = ig.math.vec3(v.x * rc - v.y * rs, v.x * rs + v.y * rc, v.z)
+    let (ps, pc) = ig.math.sin_cos(m.pitch)
+    let pitched = ig.math.vec3(rolled.x, rolled.y * pc - rolled.z * ps, rolled.y * ps + rolled.z * pc)
+    let (ys, yc) = ig.math.sin_cos(m.yaw)
+    ig.math.vec3(pitched.x * yc + pitched.z * ys, pitched.y, -pitched.x * ys + pitched.z * yc)
+}
+
+/// A well-mixed 32-bit hash of a position and a seed.
+@overflow(wrap)
+priv fn noise_hash(i: i32, seed: u32) -> u32 {
+    let a = (i.to_u32() * 0x9E37_79B1) ^ (seed * 0x85EB_CA77)
+    let b = (a ^ (a >> 16)) * 0x7FEB_352D
+    let c = (b ^ (b >> 15)) * 0x846C_A68B
+    c ^ (c >> 16)
+}
+
+/// The random value at whole number `i`, in `-1..=1`.
+priv fn lattice(i: i32, seed: u32) -> f32 { (noise_hash(i, seed) >> 8).to_f32() / 16_777_215.0 * 2.0 - 1.0 }
+
+/// Smooth one-dimensional value noise at `x` (in lattice units: one random value per unit), in
+/// `-1..=1`: random values at whole numbers, joined by a quintic curve, so neighbouring samples are close
+/// and the slope never jumps. A different `seed` is a different curve; the same seed and position always
+/// give the same value.
+pub fn noise(x: f32, seed: u32) -> f32 {
+    let floor = x.floor()
+    let i = floor.to_i32()
+    let a = lattice(i, seed)
+    a + (lattice(i.wrapping_add(1), seed) - a) * ig.math.smoother(x - floor)
+}

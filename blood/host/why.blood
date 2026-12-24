@@ -1,0 +1,137 @@
+/// Why an entity did what it did at a moment of a recording ([[Run.why]]): the run replayed from the snapshot before
+/// the moment with its rules' notes heard (`ig.kernel.Notes`), and what they said about it, topic by topic.
+///
+/// Nothing is kept while the game plays: a recording replays bit for bit, so its notes are heard only when asked, of
+/// the moments asked about.
+namespace ig.host
+
+/// How far back a history is told unless asked, in seconds of the game.
+pub const HISTORY_SECONDS: u64 = 30
+
+/// What is asked of a recording: why `entity` is as it is at `tick`, since when, on which topic.
+@derive(Eq)
+pub struct WhyAsk {
+    pub entity: ig.kernel.EntityId
+    /// The tick whose step is the last heard (the run's last).
+    pub tick: Option<u64> = .None
+    /// The first tick of the history told ([[HISTORY_SECONDS]] before `tick`).
+    pub since: Option<u64> = .None
+    /// One topic alone (`"hunt"`), else every one.
+    pub topic: Option<str> = .None
+}
+
+/// What the rules said about an entity, as of a tick.
+@derive(Eq)
+pub struct Why {
+    entity: ig.kernel.EntityId
+    /// When it was heard: what is said here is as of `heard.tick`'s step.
+    heard: Heard
+    /// What is so then: each topic's last word, the oldest first.
+    now: Vec<Said>
+    /// Everything said since `heard.since`, the oldest first.
+    history: Vec<Said>
+    /// Every topic heard of it, whether asked for or not.
+    topics: Vec<str>
+    /// Notes dropped to keep within what [[ig.kernel.Notes]] holds (none but in a very long history).
+    dropped: u64
+    hint: Option<str>
+}
+
+/// When notes were heard.
+@derive(Copy, Eq, Show)
+pub struct Heard {
+    /// The last tick heard, the first of the history, and the first heard: what was said before that is not known, so
+    /// a word said then may have been said before ([[Said.or_earlier]]).
+    tick: u64
+    since: u64
+    from: u64
+    /// Whether the entity is in the world after `tick`'s step.
+    exists: bool
+}
+
+/// One thing said, on how many ticks (`note.times`) from the first (`note.from`) to the last (`note.to`).
+@derive(Eq)
+pub struct Said {
+    note: ig.kernel.Note
+    /// Said on the first tick heard: it may have been said before.
+    or_earlier: bool
+}
+
+/// Why `ask.entity` is as it is at `ask.tick`: the run replayed from the last snapshot at or before `ask.since`, its
+/// notes about the entity heard through `ask.tick`'s step.
+pub fn Run.why<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    r: Run<C>, game: ig.kernel.Game<S, C>, ask: WhyAsk
+) -> Why needs { std.sys.Fs } fails { std.sys.IoError, RunError, ig.kernel.BadStart } {
+    let (start, end) = (r.start_tick(), r.end_tick())
+    if end == start { out_of_range("this run stepped no tick")? }
+    let tick = ask.tick ?? end - 1
+    if tick < start || tick >= end { out_of_range("tick $tick was not stepped in this run ($start..$end)")? }
+    let since = std.num.clamp(ask.since ?? tick.saturating_sub(HISTORY_SECONDS * game.tick_hz.to_u64()), start, tick)
+    let from = r.snapshot_before(since)
+    let w = snapshot_world(game, r.dir, from, r.content)?
+    w.notes = ig.kernel.Notes.listen(ask.entity, ig.kernel.MOST_NOTES)
+    r.step_to(game, mut w, tick + 1)
+    let exists = ask.entity == ig.kernel.WORLD || w.lives(ask.entity)
+    explain(w.notes, ask, Heard { tick, since, from, exists })
+}
+
+/// What `notes` say about `ask.entity` as of `heard.tick`.
+pub fn explain(notes: ig.kernel.Notes, ask: WhyAsk, heard: Heard) -> Why {
+    let (topics, asked, now): (Vec<str>, Vec<Said>, Vec<Said>) = ([], [], [])
+    for one in notes.of(ask.entity) {
+        if one.from > heard.tick { continue }
+        if !topics.contains(one.topic) { topics.push(one.topic.clone()) }
+        if ask.topic is .Some(topic) && topic != one.topic { continue }
+        let note = one.clone()
+        note.to = std.num.min(note.to, heard.tick)
+        asked.push(Said { note, or_earlier: one.from == heard.from })
+    }
+    for topic in topics {
+        let last = asked.len()
+        while last > 0 && asked[last - 1].note.topic != topic { last -= 1 }
+        if last > 0 { now.push(asked[last - 1].clone()) }
+    }
+    now.sort_by_key({ said => (said.note.from, said.note.to) })
+    let hint: Option<str> = if asked.len() > 0 { .None } else { .Some(nothing_said(ask, heard, topics)) }
+    let history = [said.clone() for said in asked if said.note.to >= heard.since]
+    Why { entity: ask.entity, heard, now, history, topics, dropped: notes.dropped(), hint }
+}
+
+priv fn nothing_said(ask: WhyAsk, heard: Heard, topics: Vec<str>) -> str {
+    if ask.topic is .Some(topic) && topics.len() > 0 {
+        return "nothing about `$topic` was noted of ${ask.entity}; there is: ${std.text.join(topics, ", ")}"
+    }
+    let gone = if heard.exists { "" } else { ", and it is not in the world then" }
+    let when = "from tick ${heard.from} to ${heard.tick}"
+    "nothing was noted of ${ask.entity} $when$gone: a rule says why with `World.note`"
+}
+
+/// As tools print it. The entities a note names are listed for a tool to link.
+pub fn Why.json(w: Why) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [
+        ("entity", json_id(w.entity)), ("tick", std.json.Value.from_u64(w.heard.tick)),
+        ("since", std.json.Value.from_u64(w.heard.since)),
+        ("heard_from", std.json.Value.from_u64(w.heard.from)),
+        ("exists", std.json.Value.Bool { value: w.heard.exists }),
+        ("now", ig.kernel.json_list([said.json() for said in w.now])),
+        ("history", ig.kernel.json_list([said.json() for said in w.history])),
+        ("topics", ig.kernel.json_list([ig.kernel.json_str(topic) for topic in w.topics])),
+        ("dropped", std.json.Value.from_u64(w.dropped)),
+    ]
+    if w.hint is .Some(hint) { out.push(("hint", ig.kernel.json_str(hint))) }
+    ig.kernel.json_object(out)
+}
+
+priv fn json_id(id: ig.kernel.EntityId) -> std.json.Value { std.json.Value.from_u64(id.raw) }
+
+priv fn Said.json(s: Said) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [
+        ("topic", ig.kernel.json_str(s.note.topic)), ("text", ig.kernel.json_str(s.note.text)),
+        ("from", std.json.Value.from_u64(s.note.from)),
+        ("to", std.json.Value.from_u64(s.note.to)), ("times", std.json.Value.from_u64(s.note.times)),
+    ]
+    let names = [json_id(id) for id in s.note.names()]
+    if names.len() > 0 { out.push(("names", ig.kernel.json_list(names))) }
+    if s.or_earlier { out.push(("or_earlier", std.json.Value.Bool { value: true })) }
+    ig.kernel.json_object(out)
+}

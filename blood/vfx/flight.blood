@@ -1,0 +1,322 @@
+/// How a thrown piece of debris flies, tumbles, bounces, slides and comes to rest, in closed form segment by segment.
+namespace ig.vfx
+
+// ---- Rotations ----
+
+/// A turn: a unit quaternion.
+@derive(Copy)
+struct Turn { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, w: f32 = 1.0 }
+
+/// A turn of `angle` radians about the unit `axis`.
+priv fn turn_about(axis: ig.math.Vec3, angle: f32) -> Turn {
+    let (s, c) = ig.math.sin_cos(angle * 0.5)
+    Turn { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: c }
+}
+/// `a` after `b`.
+fn Turn.after(a: Turn, b: Turn) -> Turn {
+    Turn {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+fn Turn.apply(q: Turn, v: ig.math.Vec3) -> ig.math.Vec3 {
+    let u = ig.math.Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+priv fn Turn.normalized(q: Turn) -> Turn {
+    let n = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt().max(1e-12)
+    Turn { x: q.x / n, y: q.y / n, z: q.z / n, w: q.w / n }
+}
+/// From `a` to `b`, `t` of the way, the short way round.
+priv fn Turn.towards(a: Turn, b: Turn, t: f32) -> Turn {
+    let d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let to = b
+    if d < 0.0 {
+        d = -d
+        to = Turn { x: -b.x, y: -b.y, z: -b.z, w: -b.w }
+    }
+    if d > 0.9995 {
+        return Turn {
+            x: a.x + (to.x - a.x) * t, y: a.y + (to.y - a.y) * t, z: a.z + (to.z - a.z) * t, w: a.w + (to.w - a.w) * t
+        }.normalized()
+    }
+    let theta = ig.math.acos(d.clamp(-1.0, 1.0))
+    let sin = ig.math.sin(theta)
+    let from = ig.math.sin((1.0 - t) * theta) / sin
+    let on = ig.math.sin(t * theta) / sin
+    Turn { x: a.x * from + to.x * on, y: a.y * from + to.y * on, z: a.z * from + to.z * on, w: a.w * from + to.w * on }
+}
+/// A turn by `w` (radians a second about its direction) held for `t` seconds.
+priv fn spun(w: ig.math.Vec3, t: f32) -> Turn {
+    let rate = w.length()
+    if rate * t.abs() < 1e-6 { Turn {} } else { turn_about(w.scale(1.0 / rate), rate * t) }
+}
+/// `q` with only its turn about the world's up: lying as it was scanned, on its own base.
+fn Turn.upright(q: Turn) -> Turn {
+    let x = q.apply(ig.math.Vec3.X)
+    let z = q.apply(ig.math.Vec3.Z)
+    // Whichever of its axes lies flatter says where it faces.
+    let flat = x.y.abs() < z.y.abs()
+    let along = if flat { x } else { z }
+    let yaw = ig.math.atan2(-along.z, along.x) + (if flat { 0.0 } else { -std.f32.PI / 2.0 })
+    turn_about(ig.math.Vec3.UP, yaw)
+}
+
+// ---- Flight ----
+
+/// The ground and what a piece does when it meets it.
+@derive(Copy)
+priv struct Landing {
+    /// Height of the ground, world metres.
+    height: f32
+    gravity: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    drag: f32 = 0.0
+    bounce: f32
+    friction: f32
+    bounces: u32
+    settle: f32
+}
+
+/// Where a piece's middle is and how it is turned; `resting`: come to rest (its turn is its rest's, its middle at its
+/// rest height).
+@derive(Copy, Show)
+priv struct Pose { middle: ig.math.Vec3, turn: Turn, resting: bool }
+impl std.Show for Turn { fn show(q: Turn, mut s: str) { s = "$s(${q.x}, ${q.y}, ${q.z}, ${q.w})" } }
+
+/// How a piece is thrown: where its middle is, its velocity, its turn, how it tumbles (radians a second), how far its
+/// middle is over the ground as it strikes it and at rest.
+@derive(Copy)
+priv struct Throw { p: ig.math.Vec3, v: ig.math.Vec3, turn: Turn, tumble: ig.math.Vec3, contact: f32, rest: f32 }
+
+/// Where an arc from `p` at velocity `v` is `t` seconds on, and how fast it goes then, under gravity `g` with drag `k`.
+priv fn arc_at(p: ig.math.Vec3, v: ig.math.Vec3, g: ig.math.Vec3, k: f32, t: f32) -> (ig.math.Vec3, ig.math.Vec3) {
+    if k > 1e-4 {
+        let decay = ig.math.exp(-k * t)
+        let terminal = g.scale(1.0 / k)
+        let over = v.sub(terminal)
+        return (p.add(terminal.scale(t).add(over.scale((1.0 - decay) / k))), terminal.add(over.scale(decay)))
+    }
+    (p.add(v.scale(t).add(g.scale(0.5 * t * t))), v.add(g.scale(t)))
+}
+
+/// When an arc from `p` at `v` first comes down to `floor` (its middle's height there), within `most` seconds: exactly
+/// without drag, found by stepping and halving with it.
+priv fn lands(p: ig.math.Vec3, v: ig.math.Vec3, g: ig.math.Vec3, k: f32, floor: f32, most: f32) -> Option<f32> {
+    if k <= 1e-4 {
+        // floor = p.y + v.y t + g.y t²/2: the later root.
+        let a = 0.5 * g.y
+        let c = p.y - floor
+        if a.abs() < 1e-6 {
+            let t = if v.y < 0.0 { -c / v.y } else { return .None }
+            return if t >= 0.0 && t <= most { .Some(t) } else { .None }
+        }
+        let disc = v.y * v.y - 4.0 * a * c
+        if disc < 0.0 { return .None }
+        let r = disc.sqrt()
+        let t = std.f32.INFINITY
+        for root in [(-v.y - r) / (2.0 * a), (-v.y + r) / (2.0 * a)] { if root > 1e-5 { t = t.min(root) } }
+        return if t <= most { .Some(t) } else { .None }
+    }
+    let t0: f32 = 0.0
+    while t0 < most {
+        let t1 = (t0 + 1.0 / 30.0).min(most)
+        if arc_at(p, v, g, k, t1).0.y <= floor {
+            let low = t0
+            let high = t1
+            for _ in 0..20 {
+                let middle = 0.5 * (low + high)
+                if arc_at(p, v, g, k, middle).0.y <= floor { high = middle } else { low = middle }
+            }
+            return .Some(high)
+        }
+        t0 = t1
+    }
+    .None
+}
+
+/// A piece `a` seconds into its flight as `thrown`; `h` its own randomness (for the kicks its bounces give its tumble).
+priv fn fly(ground: Landing, thrown: Throw, a: f32, h: |u64| -> f32) -> Pose {
+    let contact = thrown.contact
+    let floor = ground.height + contact
+    let fall = (-ground.gravity.y).max(0.5)
+    // Thrown from under the ground: from on it.
+    let p = ig.math.Vec3 { y: thrown.p.y.max(floor), ..thrown.p }
+    let v = thrown.v
+    let q = thrown.turn
+    let w = thrown.tumble
+    let t: f32 = 0.0
+    let bounced: u32 = 0
+    loop {
+        let left = a - t
+        let dt = lands(p, v, ground.gravity, ground.drag, floor, left) ?? {
+            let middle = arc_at(p, v, ground.gravity, ground.drag, left).0
+            return Pose { middle, turn: spun(w, left).after(q), resting: false }
+        }
+        let (at, velocity) = arc_at(p, v, ground.gravity, ground.drag, dt)
+        q = spun(w, dt).after(q)
+        t += dt
+        p = ig.math.Vec3 { y: floor, ..at }
+        let along = velocity.horizontal()
+        let out = -velocity.y * ground.bounce
+        // Off again while it has bounces and comes off fast enough to leave the ground for more than a frame.
+        if bounced < ground.bounces && out > (fall * 0.06).max(0.4) {
+            bounced += 1
+            let kept = 1.0 - ground.friction
+            v = ig.math.Vec3 { x: along.x * kept, y: out, z: along.z * kept }
+            // The strike turns its tumble: partly kept, partly the roll the ground gives it, kicked a little askew.
+            let roll = ig.math.Vec3.UP.cross(v).scale(1.0 / contact.max(0.02))
+            let which = bounced.to_u64()
+            let askew = ig.math.Vec3 { x: h(40 + which) - 0.5, y: h(50 + which) - 0.5, z: h(60 + which) - 0.5 }
+            w = w.scale(0.35 * kept).add(roll.scale(0.5)).add(askew.scale(w.length() * 0.6))
+            continue
+        }
+        // It slides and rolls to rest.
+        let speed = along.length()
+        let slow = (ground.friction * fall).max(0.5)
+        let sliding = speed / slow
+        let way = along.normalize_or_zero()
+        let axis = ig.math.Vec3.UP.cross(way).normalize_or(ig.math.Vec3.X)
+        let s = (a - t).min(sliding).max(0.0)
+        let gone = speed * s - 0.5 * slow * s * s
+        let turned = turn_about(axis, gone / contact.max(0.02) * 0.6).after(q).normalized()
+        let middle = p.add(way.scale(gone))
+        if a - t <= sliding { return Pose { middle, turn: turned, resting: false } }
+        // At rest: settled onto its base over `settle` seconds, its middle down to its rest.
+        let settled = if ground.settle > 0.0 { unit_of((a - t - sliding) / ground.settle) } else { 1.0 }
+        let ease = settled * settled * (3.0 - 2.0 * settled)
+        return Pose {
+            middle: ig.math.Vec3 { y: floor + (ground.height + thrown.rest - floor) * ease, ..middle }
+            turn: turned.towards(turned.upright(), ease), resting: settled >= 1.0
+        }
+    }
+}
+
+// ---- A layer of it ----
+
+/// Plays a debris layer: every piece it threw that is still there, newest first.
+priv fn throw_debris<S: Surroundings>(
+    library: Library, instance: Instance, around: S, d: DebrisLayer, basis: Basis, placed: Placed, at: Emission
+    quality: Quality, mut out: Output,
+) {
+    let s = placed.scale
+    let age = instance.age
+    let end = at.end.min(instance.until)
+    let keep = at.keep
+    if age < at.start { return }
+    let burst = at.burst(d.burst)
+    let rate = d.rate * at.present.min(1.0)
+    let first_alive = (age - d.life.most).max(at.start)
+    let bursts: u64 = if at.start >= first_alive - 1e-6 { burst.to_u64() } else { 0 }
+    let newest: u64 = 0
+    let rates: u64 = 0
+    if rate > 0.0 && age.min(end) > at.start {
+        let from = spawned(first_alive - at.start, rate)
+        newest = spawned(age.min(end) - at.start, rate)
+        if newest > 512 && from < newest - 512 { from = newest - 512 }
+        if from <= newest { rates = newest - from + 1 }
+    }
+    // Standing in for those thinned away: as much stone in fewer, bigger pieces.
+    let bigger = if keep < 1.0 { cube_root(1.0 / keep) } else { 1.0 }
+    let drawn: u32 = 0
+    for j in 0..rates + bursts {
+        if d.most > 0 && drawn >= d.most { break }
+        let rolls = Rolls { seed: instance.seed, salt: at.salt, id: 0 }
+        let born = at.start
+        if j < rates {
+            let k = newest - j
+            born = at.start + (k.to_f32() + hash_of(instance.seed, at.salt + 7, k)) / rate
+            if born > age.min(end) { continue }
+            rolls.id = 1_000_000 + k
+        } else {
+            rolls.id = bursts - 1 - (j - rates)
+        }
+        let life = d.life.pick(rolls.at(1))
+        let a = age - born
+        if a > life || (keep < 1.0 && rolls.at(2) >= keep) { continue }
+        drawn += 1
+        let origin = (origin_then(instance, around, a) ?? continue).add(placed.offset)
+        let index = (rolls.at(11) * d.pieces.len().to_f32()).to_u64()
+        if index >= d.pieces.len() { index = d.pieces.len() - 1 }
+        let piece = library.pieces[d.pieces[index].to_u64()]
+        // Its size: its longest side (the scan's is 1 m).
+        let k = d.size.pick(rolls.at(12)) * s * bigger
+        // It strikes the ground about halfway between lying on its base and standing on its farthest point, and rests
+        // on its base.
+        let rest = piece.centre.y * k
+        let thrown = thrown_from(d, basis, s, rolls)
+        let turn = Turn {
+            x: rolls.at(13) - 0.5, y: rolls.at(14) - 0.5, z: rolls.at(15) - 0.5, w: rolls.at(16) - 0.5
+        }.normalized()
+        // The ground under where it is thrown from, as whoever plays it says, else its own.
+        let from = origin.add(thrown.0)
+        let height = Surroundings.height(around, from.x, from.z)
+        if !height.is_finite() { height = origin.y - placed.offset.y + d.ground * instance.scale }
+        let ground = Landing {
+            height, gravity: d.gravity, drag: d.drag, bounce: d.bounce, friction: d.friction, bounces: d.bounces
+            settle: d.settle
+        }
+        let throw = Throw {
+            p: from.add(turn.apply(piece.centre.scale(k))), v: thrown.1.add(instance.velocity.scale(d.inherit)), turn
+            tumble: ig.render.sphere_at(rolls.at(17), rolls.at(18)).scale(d.tumble.pick(rolls.at(19)))
+            contact: 0.5 * (rest + piece.radius * k), rest
+        }
+        let pose = fly(ground, throw, a) { n => rolls.at(n) }
+        // Its death over its last `fade` seconds, eased.
+        let dying = if d.fade > 0.0 { unit_of((a - (life - d.fade)) / d.fade) } else { 0.0 }
+        dying = dying * dying * (3.0 - 2.0 * dying)
+        let size = k
+        let middle = pose.middle
+        let dissolved: f32 = 0.0
+        match d.death {
+            .Sink => middle.y -= dying * (rest + piece.radius * k) * 1.05,
+            .Shrink => size *= 1.0 - dying,
+            .Dissolve => dissolved = dying,
+        }
+        if size <= 1e-4 || dissolved >= 1.0 { continue }
+        let glow = d.glow.at(unit_of(a / life)).max(0.0) * placed.intensity
+        let level = piece.level(quality)
+        out.debris_triangles += piece.triangles[level.to_u64()]
+        out.debris.push(ig.render.VfxDebris {
+            piece: d.pieces[index], level
+            instance: ig.render.MeshInstance {
+                dissolved, glow, tint: d.color, gloss: d.gloss, ..placed_piece(pose.turn, middle, size, piece.centre)
+            }
+        })
+    }
+}
+
+/// Where a piece starts from its layer's place, and the velocity it is thrown at.
+priv fn thrown_from(d: DebrisLayer, basis: Basis, s: f32, rolls: Rolls) -> (ig.math.Vec3, ig.math.Vec3) {
+    let r = d.radius * s
+    let spot = ig.math.Vec3.ZERO
+    let outward = match d.shape {
+        .Disc | .Ring => around_disc(basis, rolls.at(3)),
+        .Cone => ig.render.stray(basis.forward, d.angle, rolls.at(3), rolls.at(4)),
+        _ => ig.render.sphere_at(rolls.at(3), rolls.at(4)),
+    }
+    if d.shape == .Sphere { spot = outward.scale(if d.surface { r } else { r * cube_root(rolls.at(5)) }) }
+    if d.shape is .Disc | .Ring {
+        spot = outward.scale(if d.surface || d.shape == .Ring { r } else { r * rolls.at(5).sqrt() })
+    }
+    let direction = match d.direction {
+        .Outward => outward,
+        .Random => ig.render.sphere_at(rolls.at(6), rolls.at(7)),
+        .Frame(f) => in_world(basis, f).normalize_or(basis.up),
+        .Normal => basis.up,
+    }
+    (spot, ig.render.stray(direction, d.spread, rolls.at(8), rolls.at(9)).scale(d.speed.pick(rolls.at(10)) * s))
+}
+
+/// The placement of a piece turned `q`, its middle at `middle`, `k` metres across (its scan's space is 1 m across, its
+/// middle at `centre`).
+priv fn placed_piece(q: Turn, middle: ig.math.Vec3, k: f32, centre: ig.math.Vec3) -> ig.render.MeshInstance {
+    let x = q.apply(ig.math.Vec3.X).scale(k)
+    let y = q.apply(ig.math.Vec3.UP).scale(k)
+    let z = q.apply(ig.math.Vec3.Z).scale(k)
+    // Its own origin, where its middle is less its middle in its own space, turned and scaled.
+    let at = middle.sub(x.scale(centre.x).add(y.scale(centre.y)).add(z.scale(centre.z)))
+    ig.render.MeshInstance { x, y, z, at }
+}

@@ -145,6 +145,7 @@ impl Block {
         &self.corners[..self.counts[0] as usize]
     }
 
+    /// Its faces: none for a sliver so thin that its corners across are one.
     pub fn sides(&self) -> &[Side] {
         &self.sides[..self.counts[1] as usize]
     }
@@ -198,6 +199,13 @@ impl Block {
     /// out).
     pub fn mass(&self) -> (f32, Vec3, Vec3) {
         let o = self.bounds.center();
+        if self.sides().is_empty() {
+            // A sliver without a face: as if spread evenly through its box, so that it turns as the
+            // rod it is.
+            let size = self.bounds.max - self.bounds.min;
+            let through = Vec3::new(size.x * size.x, size.y * size.y, size.z * size.z) * (1.0 / 12.0);
+            return (1e-9, o, Vec3::new(through.y + through.z, through.x + through.z, through.x + through.y));
+        }
         let (mut volume, mut first, mut second) = (0.0f32, Vec3::ZERO, Vec3::ZERO);
         // A tetrahedron from the middle to each triangle of each face.
         for side in self.sides() {

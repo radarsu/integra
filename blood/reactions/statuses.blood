@@ -1,0 +1,206 @@
+/// Statuses on entities: what state a body is in (wet, burning, stunned), how long that lasts and who
+/// caused it. Any entity with [[Statuses]] reacts: stimuli that reach it are matched against the entity
+/// rules, the materials it stands in touch it every tick, and its statuses tick down ([[State.step]]).
+namespace ig.reactions
+
+/// The most statuses one entity holds at once.
+pub const MAX_STATUSES: u64 = 6
+
+/// One status an entity is in.
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Affliction {
+    /// Who caused it (or caused it last, if it was renewed): whom what it does is credited to.
+    pub source: ig.kernel.EntityId = ig.kernel.WORLD
+    /// The status, as index + 1 (0: an empty slot).
+    pub status: u16 = 0
+    /// Ticks left (0: until a rule removes it).
+    pub ticks: u16 = 0
+    /// Ticks since it began (renewing it does not reset this): how long something has burned.
+    pub age: u32 = 0
+}
+
+/// The statuses of an entity that reacts, and the ones it cannot have.
+@derive(Copy, Eq, Default, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "reactions.Statuses", view: "in_sight")
+pub struct Statuses {
+    pub slots: [Affliction; 6] = [Affliction {}; 6]
+    /// Bit `i`: it never gets status `i` (stone does not burn; [[Rules.status_mask]]).
+    pub immune: u64 = 0
+}
+
+@derive(std.Json)
+priv struct StatusesText { slots: Vec<Affliction>, immune: u64 }
+
+impl std.Json for Statuses {
+    fn to_json(s: Statuses, mut out: [u8], mut at: u64) {
+        std.Json.to_json(StatusesText { slots: s.slots[..].to_vec(), immune: s.immune }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Statuses fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Statuses fails { std.json.Bad } {
+        let start = at
+        let text: StatusesText = std.Json.from_json_at(bytes, mut at, depth)?
+        if text.slots.len() != MAX_STATUSES { fail short_of(start, "$MAX_STATUSES slots") }
+        let s = Statuses { immune: text.immune }
+        for i in 0..MAX_STATUSES { s.slots[i] = text.slots[i] }
+        s
+    }
+    fn absent() -> Statuses fails { std.json.Bad } { fail short_of(0, "statuses") }
+}
+
+priv fn short_of(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found: .Other }
+}
+
+@inline priv fn affliction_is(a: Affliction, status: u64) -> bool { a.status.to_u64() == status + 1 }
+
+/// The status of an occupied slot.
+pub fn Affliction.kind(a: Affliction) -> Ref { Ref { raw: a.status.to_u32() } }
+
+/// The slot of `status`, if it is in it.
+@inline
+pub fn Statuses.slot(s: Statuses, status: u64) -> Option<u64> {
+    for i in 0..MAX_STATUSES { if affliction_is(s.slots[i], status) { return .Some(i) } }
+    .None
+}
+
+pub fn Statuses.get(s: Statuses, status: u64) -> Option<Affliction> {
+    match s.slot(status) { .Some(i) => .Some(s.slots[i]), .None => .None }
+}
+
+pub fn Statuses.has(s: Statuses, status: u64) -> bool { s.slot(status) is .Some(_) }
+
+/// Whether it is in none.
+@inline
+pub fn Statuses.is_empty(s: Statuses) -> bool {
+    let any: u16 = 0
+    for i in 0..MAX_STATUSES { any |= s.slots[i].status }
+    any == 0
+}
+
+pub fn Statuses.is_immune(s: Statuses, status: u64) -> bool { status < 64 && s.immune >> status & 1 != 0 }
+
+/// Put it in `status` for `ticks` (0: until removed), caused by `source`. Already in it: it lasts at least
+/// that long from now and is credited to `source`. False if it is immune, or has no free slot.
+pub fn Statuses.add(mut s: Statuses, status: u64, ticks: u32, source: ig.kernel.EntityId) -> bool {
+    if s.is_immune(status) || status >= 255 { return false }
+    let lasts = std.num.min(ticks, 65_535).to_u16()
+    if s.slot(status) is .Some(i) {
+        let had = s.slots[i].ticks
+        s.slots[i].ticks = if had == 0 || lasts == 0 { 0 } else { std.num.max(had, lasts) }
+        if !ig.math.fault("reactions.renew_keeps_source") { s.slots[i].source = source }
+        return true
+    }
+    for i in 0..MAX_STATUSES {
+        if s.slots[i].status == 0 {
+            s.slots[i] = Affliction { source, status: status.to_u16() + 1, ticks: lasts, age: 0 }
+            return true
+        }
+    }
+    false
+}
+
+/// Take it out of `status`. Whether it was in it.
+pub fn Statuses.remove(mut s: Statuses, status: u64) -> bool {
+    let .Some(i) = s.slot(status) else { return false }
+    s.slots[i] = Affliction {}
+    true
+}
+
+/// Out of every status (a body respawning).
+pub fn Statuses.clear(mut s: Statuses) { s.slots = [Affliction {}; 6] }
+
+/// Its statuses' effects combined, and their tags.
+pub fn Statuses.effects(s: Statuses, defs: Defs) -> (Effects, u32) {
+    let (effects, tags): (Effects, u32) = (NEUTRAL, 0)
+    for a in s.slots {
+        if a.status == 0 { continue }
+        let def = defs.status(a.kind())
+        effects = effects.combine(def.effects)
+        tags |= def.tags
+    }
+    (effects, tags)
+}
+
+/// The status that harms most (ties: the later slot), with its source: whom harm is credited to.
+pub fn Statuses.worst(s: Statuses, defs: Defs) -> Option<Affliction> {
+    let (worst, most): (Option<Affliction>, f32) = (.None, 0.0)
+    for a in s.slots {
+        let harm = if a.status == 0 { 0.0 } else { defs.status(a.kind()).effects.harm }
+        if harm > 0.0 && harm >= most {
+            worst = .Some(a)
+            most = harm
+        }
+    }
+    worst
+}
+
+/// A stimulus reaching its bearer, caused by `source`: the stimulus's entity rules in order, until one
+/// stops them; its fallback's only if none of its own applied. Each that applies takes a status off
+/// (`remove`) and puts one on (`add`, for the rule's `duration_ticks` or the status's own; not one it is
+/// immune to, nor past [[MAX_STATUSES]]). `applied` then holds the rules that did, in order: what they `emit`
+/// and `signal` is the caller's.
+priv fn statuses_react(
+    mut s: Statuses, defs: Defs, index: Index, stimulus: u64, source: ig.kernel.EntityId, mut applied: Vec<u32>
+) {
+    applied.clear()
+    let link = stimulus
+    // An edit can make the fallbacks a circle: no chain has more links than there are stimuli.
+    for _ in 0..=defs.stimuli.len() {
+        for i in index_entity(index, link) {
+            let rule = defs.rules.rows()[i.to_u64()]
+            let applies = match rule.on_kind {
+                NOTHING => s.is_empty(),
+                ANYTHING => true,
+                _ => if rule.on.get() is .Some(status) { s.has(status) } else { false },
+            }
+            if !applies { continue }
+            if rule.remove.get() is .Some(status) { let _ = s.remove(status) }
+            if rule.add.get() is .Some(status) {
+                let own = rule.duration_ticks
+                let _ = s.add(status, if own > 0 { own } else { defs.status(rule.add).duration_ticks }, source)
+            }
+            applied.push(i)
+            if rule.stop != 0 { break }
+        }
+        if applied.len() > 0 && !ig.math.fault("reactions.fallback_rules_apply_too") { return }
+        let .Some(next) = fallback_of(defs, link) else { return }
+        link = next
+    }
+}
+
+/// The stimulus `rule` sets off where it fired (its `emit`), while the rules' `limit` lets the chain run (its
+/// links so far: `chained`, counted here).
+@inline
+priv fn emitted(rule: Rule, limit: u32, mut chained: u32) -> Option<u64> {
+    if rule.emit.is_none() || chained >= limit { return .None }
+    chained += 1
+    rule.emit.get()
+}
+
+/// The statuses `stimuli` (in the order they are let loose, as one [[State.apply]] of them) leave on a
+/// reactor in `statuses`, as a reactor's are played out: each stimulus's entity rules, then what they `emit`
+/// reaching it in turn (a chain reaction starts where it fired), as far as the rules' `chain_limit` lets a
+/// chain run. The field is left out (what the stimuli do to the ground, and the ground back): what they would
+/// put on someone in the open (a game's primer of a skill).
+pub fn Defs.statuses_from(d: Defs, stimuli: [u64], statuses: Statuses) -> Statuses {
+    if index_stands(d.index, d) { return play_out(d, d.index, stimuli, statuses) }
+    play_out(d, index_of(d), stimuli, statuses)
+}
+
+priv fn play_out(d: Defs, index: Index, stimuli: [u64], statuses: Statuses) -> Statuses {
+    let now = statuses
+    let queue: Vec<u64> = stimuli.to_vec()
+    let applied: Vec<u32> = []
+    let (next, chained): (u64, u32) = (0, 0)
+    let limit = d.geometry().chain_limit
+    while next < queue.len() {
+        statuses_react(mut now, d, index, queue[next], ig.kernel.NOBODY, mut applied)
+        for i in applied {
+            if emitted(d.rules.rows()[i.to_u64()], limit, mut chained) is .Some(stimulus) { queue.push(stimulus) }
+        }
+        next += 1
+    }
+    now
+}

@@ -1,0 +1,159 @@
+/// Textured scenery: scanned meshes (photogrammetry rocks, logs, stumps) drawn as static meshes with surface maps
+/// of their own.
+///
+/// - **The maps** are a model's (`surfaces.blood`), uploaded once and shared by the meshes made with them: a scan's
+///   levels of detail share theirs.
+/// - **The meshes** are vertex lists like any static mesh's, their texture coordinates in `params`. They are drawn
+///   instanced from retained or transient placements, culled per view, into the shadow cascades and the prepass
+///   (depth needs no maps) and the scene, and baked into impostors with their maps.
+/// - **Layered** ones are rigid scans with a second set of maps laid over their own by its alpha, at texture
+///   coordinates of their own carried where a vertex's occlusion and sway would be. They have pipelines of their
+///   own, compiled once the first is uploaded (`Core.need_layered`), so a plain scan pays nothing for them.
+namespace ig.render
+
+/// The largest half float: past it an overlay's coordinates cannot be packed.
+priv const HALF_MOST: f32 = 65504.0
+
+/// A scan's levels of detail (an imported model whose materials are its levels), finest first, as textured static
+/// meshes: white, so that the maps' own colour shows.
+pub fn scan_levels(baked: ig.model.Baked) -> Vec<Triangles> {
+    let list: Vec<Triangles> = []
+    let starts: Vec<u32> = []
+    for i in 0..baked.vertices.len() {
+        let v = baked.vertices[i]
+        let level = (v.material & 0xff).to_u64()
+        while list.len() <= level {
+            list.push(Triangles { vertices: [], indices: [] })
+            starts.push(i.to_u32())
+        }
+        // (A level's vertices are a run; what lies in it is its own.)
+        while starts[level] + list[level].vertices.len().to_u32() < i.to_u32() {
+            let between = baked.vertices[starts[level].to_u64() + list[level].vertices.len()]
+            list[level].vertices.push(scan_vertex(between))
+        }
+        list[level].vertices.push(scan_vertex(v))
+    }
+    let at: u64 = 0
+    for level in 0..list.len() {
+        let end = starts[level] + list[level].vertices.len().to_u32()
+        while at + 2 < baked.indices.len() && baked.indices[at] >= starts[level] && baked.indices[at] < end {
+            for k in at..at + 3 { list[level].indices.push(baked.indices[k] - starts[level]) }
+            at += 3
+        }
+    }
+    list
+}
+
+priv fn scan_vertex(v: ig.model.Vertex) -> MeshVertex {
+    MeshVertex {
+        position: v.position, normal: v.normal, color: ig.math.Vec3.ONE, params: ig.math.Vec3 { x: v.uv.x, y: v.uv.y }
+    }
+}
+
+/// Puts surface maps on the GPU for textured meshes to sample; none where `prepared` has none that are whole.
+pub fn StaticMeshes.add_maps(mut s: StaticMeshes, mut core: Core, prepared: Prepared) -> Option<SurfaceMapsId> {
+    let textures = core.upload_maps(prepared)?
+    let views = [
+        core.gpu.create_view(textures[0]), core.gpu.create_view(textures[1]), core.gpu.create_view(textures[2])
+    ]
+    s.maps.push(SurfaceMaps { open: true, users: 0, textures, views })
+    .Some(SurfaceMapsId { index: s.maps.len().to_u32() - 1 })
+}
+
+/// Lets surface maps go: no mesh can be made with them from now on, and they are freed once the meshes made with
+/// them are removed.
+pub fn StaticMeshes.remove_maps(mut s: StaticMeshes, mut core: Core, id: SurfaceMapsId) {
+    if !s.has_maps(id) { return }
+    s.maps[id.index.to_u64()].open = false
+    s.maps[id.index.to_u64()].destroy_unused(mut core)
+}
+
+pub fn StaticMeshes.has_maps(s: StaticMeshes, id: SurfaceMapsId) -> bool {
+    id.index.to_u64() < s.maps.len() && s.maps[id.index.to_u64()].open
+}
+
+/// The group of scans that sample `maps` (their own, their overlay's), for `users` meshes.
+pub fn StaticMeshes.scan_group(
+    mut s: StaticMeshes, mut core: Core, shading: Shading, decode: TexturedDecode, maps: [u32], users: u32,
+) -> u32 {
+    let buffer = core.buffer_of("textured mesh decode", ig.gpu.BufferUsage.UNIFORM, [decode])
+    let entries: Vec<ig.gpu.BindEntry> = [sampler_of(6, core.samplers.surface), buffer_at(7, buffer)]
+    for i in 0..maps.len() {
+        let of = maps[i].to_u64()
+        for k in 0..3 {
+            entries.push(view_at((if i == 0 { 3 } else { 8 }) + k.to_u32(), s.maps[of].views[k]))
+        }
+        s.maps[of].users += 1
+    }
+    let (label, layout): (str, Group) = if shading == .Layered {
+        ("layered mesh", .LayeredMaps)
+    } else {
+        ("textured mesh", .ScanMaps)
+    }
+    let group = core.group(label, layout, entries)
+    s.groups.push(MeshGroup {
+        users, group, maps: [m for m in maps], decode: .Some(buffer), atlas: Held {}
+    })
+    s.groups.len().to_u32() - 1
+}
+
+/// A scan's mesh drawn with `maps`: `params.x` and `.y` its texture coordinates, `color` the tint of the maps'
+/// (white for their own). None if `maps` were let go of.
+pub fn StaticMeshes.upload_textured(
+    mut s: StaticMeshes, mut core: Core, vertices: [MeshVertex], indices: [u32], maps: SurfaceMapsId,
+) -> Option<MeshId> requires are_triangles(indices, vertices.len()) {
+    if !s.has_maps(maps) { return .None }
+    if weld(vertices, indices) is .Some(welded) {
+        return .Some(s.add_scan(mut core, .Textured, welded.vertices, welded.indices, [], [maps.index]))
+    }
+    .Some(s.add_scan(mut core, .Textured, vertices, indices, [], [maps.index]))
+}
+
+/// As [[StaticMeshes.upload_textured]] with an overlay at coordinates of its own (`layer`, one pair a vertex), whose
+/// base colour's alpha lays its colour, normal and roughness over the base's. The surface stays opaque. None if
+/// either set of maps is gone, any vertex sways, or there is not one finite pair within a half float's range a
+/// vertex. It is drawn once its pipelines are compiled.
+pub fn StaticMeshes.upload_layered(
+    mut s: StaticMeshes, mut core: Core, vertices: [MeshVertex], indices: [u32], base: SurfaceMapsId,
+    overlay: SurfaceMapsId, layer: [ig.math.Vec2],
+) -> Option<MeshId> requires are_triangles(indices, vertices.len()) {
+    if !s.has_maps(base) || !s.has_maps(overlay) || layer.len() != vertices.len() { return .None }
+    let packs = layer.all({ uv => uv.x.abs() <= HALF_MOST && uv.y.abs() <= HALF_MOST })
+    if !packs || vertices.any({ v => v.sway != 0.0 }) { return .None }
+    let id = s.add_scan(mut core, .Layered, vertices, indices, layer, [base.index, overlay.index])
+    core.need_layered()
+    .Some(id)
+}
+
+/// Culled with the sphere round its vertices, wider by what packing moves them.
+priv fn StaticMeshes.add_scan(
+    mut s: StaticMeshes, mut core: Core, shading: Shading, vertices: [MeshVertex], indices: [u32],
+    layer: [ig.math.Vec2], maps: [u32],
+) -> MeshId {
+    let packed = core.switches.packed_vertices
+    let decode = if packed { TexturedDecode.of(vertices) } else { TexturedDecode {} }
+    let bytes: Vec<u8> = Vec.filled(
+        vertices.len() * (if packed { PACKED_TEXTURED } else { ig.gpu.Packed.size<MeshVertex>() }), 0u8,
+    )
+    if packed {
+        pack_textured(vertices, decode, layer, mut bytes)
+    } else if layer.is_empty() {
+        let _ = ig.gpu.put_all(vertices, mut bytes, 0)
+    } else {
+        // Unpacked, `params.z` is free for the occlusion.
+        let at: u64 = 0
+        for i in 0..vertices.len() {
+            let v = vertices[i]
+            let params = ig.math.Vec3 { x: v.params.x, y: v.params.y, z: v.occlusion }
+            let own = MeshVertex { occlusion: layer[i].x, sway: layer[i].y, params, ..v }
+            at = ig.gpu.Packed.put(own, mut bytes, at)
+        }
+    }
+    let sphere = bounding_sphere(vertices, { v => v.position })
+    let error = if packed { decode.position_error() } else { 0.0 }
+    let group = s.scan_group(mut core, shading, decode, maps, 1)
+    s.add(StaticMesh {
+        live: true, shading, geometry: Geometry.new(mut core, "textured mesh", bytes, indices)
+        bounds: extended(xyz(sphere), sphere.w + error), group: .Some(group)
+    })
+}

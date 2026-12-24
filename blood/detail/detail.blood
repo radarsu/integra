@@ -1,0 +1,328 @@
+/// Procedural detail meshes: the secondary and tertiary forms a building's rules geometry (its
+/// convex pieces, `ig.settlement`) leaves out, made by clients and tools only, at three
+/// levels of detail, never seen by a rule. A turned post, a curved roof with its tiles as
+/// geometry, a kumiko screen, a twisted rope, a coursed and battered stone wall, an earthen
+/// buttress, a dome, an arch of voussoirs, a stair with nosings.
+///
+/// ```text
+/// generator (lathe · sweep · roof · caps · coping · lattice · rope · streamers · stones · drystone · paving
+///            · earthen · dome · vault · arch · stairs · block · timber · leaf · plaster · sill · footstone
+///            · rubble · loose · cloth · tuft · foliage · litter)
+///     ─► Mesh at Lod.Near · Mid · Far (the far keeps the near's silhouette)
+/// kit recipe (data/kits/<…>.json: parts of generators or baked SDF models, material slots, LOD distances, budgets)
+///     ─► Kit ─► Lods per slot binding ─► a client's instanced meshes
+/// ```
+///
+/// **One vertex format.** Every generator makes [[MeshVertex]], a town's own: a material (a kit's
+/// slot, bound to a town material by whoever draws it), a normal, and where the point is on its face
+/// (`u` metres along the face's level direction, `rise` metres up it from its lowest edge,
+/// `along_level` for grain), so the renderer dresses a detail mesh exactly as it dresses a piece: tile
+/// courses from a roof's eaves, masonry on a stone's face, planks along a rail. Curved surfaces carry
+/// arc lengths, so patterns follow the curve. Colour is white until bound ([[bind]]). Flat faces carry
+/// their height and the distances to their ends (`height`, `ends`: what the renderer fits courses to and
+/// wears arrises by); curved surfaces are smooth. No two parts of a kit are left sharing a face
+/// ([[settle_mesh]]).
+///
+/// **Levels.** [[Lod.Near]] is geometry for arm's length (each tile, each bevel), [[Lod.Mid]] the same
+/// forms coarser (tile columns without courses, stones without bevels), [[Lod.Far]] the silhouette
+/// only, its surface left to the material's pattern: a roof's curved slab with its eave and ridge, a
+/// lattice's frame and panel, a wall's leaning face. Each generator's own docs say what its levels
+/// keep. A baked model, made at one level only, gets its coarser ones from [[simplify]] (quadric edge
+/// collapse, its form and outline kept). Every level a kit builds leaves in drawing order
+/// ([[ig.mesh.order]]).
+///
+/// **Generators** are plain structs, read from kit recipes, each shaping itself in its own frame
+/// (metres, y up) into a [[Shaper]] ([[Generator]]).
+///
+/// This is presentation: nothing here is a rule. What a style places with a kit or a detail mesh must
+/// still lie within the settlement's `PROUD` of its building's pieces unless it is soft, so a body never
+/// walks through what it sees.
+namespace ig.detail
+
+/// A vertex of a building's mesh: where it is, its colour and material, and where it is
+/// on its face (what a renderer lays the material's pattern out by: roof tiles from the eaves).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct MeshVertex {
+    pub position: ig.math.Vec3
+    pub normal: ig.math.Vec3
+    /// Linear RGB.
+    pub color: ig.math.Vec3 = ig.math.Vec3.ONE
+    /// Metres along its face's level direction ([[face_frame]]'s first; round a round wall,
+    /// unrolled), and metres up the face from its lowest edge.
+    pub u: f32
+    pub rise: f32
+    /// Metres up its face from the face's lowest edge to its highest, the same for every vertex of the face
+    /// (what courses are fitted to: a renderer counts them from it), where they are arrises (worn);
+    /// [[ROUND]] where the surface runs on round past them (round a tube).
+    pub height: f32 = ROUND
+    /// Metres to its face's ends where they are arrises (worn): back along `u` to its first, on along `u`
+    /// to its last; [[ROUND]] for one where the surface runs on round into the next face (round a round wall).
+    pub ends: ig.math.Vec2 = SMOOTH
+    /// Its variation. None on a detail mesh: an instanced mesh is one mesh.
+    pub seed: u32 = 0
+    /// The height of the ground its building stands on, metres. None under a detail mesh
+    /// (instances stand at any height), so no dirt rises on it.
+    pub ground: f32 = NO_GROUND
+    /// The material its face is drawn in (its colour is that material's, or darker).
+    pub material: u16
+    /// Grain runs along the face's level direction (boards along the eaves, along a beam lying
+    /// down); else down the face (a post).
+    pub along_level: bool
+    /// Its shape is in a room of its building.
+    pub indoors: bool = false
+}
+
+/// The ground height a detail vertex stands on: far below anything.
+pub const NO_GROUND: f32 = -1.0e4
+
+/// An edge of a face that is not an arris ([[MeshVertex.height]], [[MeshVertex.ends]]).
+pub const ROUND: f32 = 1.0e4
+
+/// Round at both ends: no worn arris.
+pub const SMOOTH: ig.math.Vec2 = ig.math.Vec2 { x: ROUND, y: ROUND }
+
+/// The frame a face with unit normal `n` is laid out in: first level along it (along a roof's eaves;
+/// x on a level face), then down it (down a wall, down a roof's slope; z on a level face). The
+/// same frame a renderer takes from the normal.
+@inline
+pub fn face_frame(n: ig.math.Vec3) -> (ig.math.Vec3, ig.math.Vec3) {
+    let l = (n.z * n.z + n.x * n.x).sqrt()
+    let t = if l > 1e-3 { ig.math.vec3(n.z, 0.0, -n.x).scale(1.0 / l) } else { ig.math.Vec3.X }
+    (t, t.cross(n))
+}
+
+/// A triangle mesh in a town's own vertex format, triangles wound counter-clockwise seen from outside.
+@derive(Eq, Default)
+pub struct Mesh { pub vertices: Vec<MeshVertex> = [], pub indices: Vec<u32> = [] }
+
+pub fn Mesh.triangles(m: Mesh) -> u64 { m.indices.len() / 3 }
+
+pub fn Mesh.is_empty(m: Mesh) -> bool { m.indices.len() == 0 }
+
+/// Add `other`'s triangles.
+pub fn Mesh.append(mut m: Mesh, other: Mesh) {
+    let base = m.vertices.len().to_u32()
+    m.vertices.append_copy(other.vertices)
+    m.indices.reserve(other.indices.len())
+    for i in other.indices { m.indices.push(i + base) }
+}
+
+/// The mesh moved by `place`.
+pub fn Mesh.placed(m: Mesh, place: Placement) -> Mesh {
+    let out = m.clone()
+    place.apply(mut out.vertices)
+    out
+}
+
+/// The extent of its vertices (all zero for none).
+pub fn Mesh.bounds(m: Mesh) -> ig.math.Aabb {
+    if m.vertices.len() == 0 { return ig.math.Aabb {} }
+    let box = ig.math.Aabb { min: m.vertices[0].position, max: m.vertices[0].position }
+    for v in m.vertices { box = ig.math.Aabb { min: box.min.min(v.position), max: box.max.max(v.position) } }
+    box
+}
+
+/// It mirrored across x = 0 (its winding turned back, so it still faces out).
+pub fn Mesh.mirrored(m: Mesh) -> Mesh {
+    let out = m.clone()
+    mirror(mut out.vertices, mut out.indices)
+    out
+}
+
+priv fn mirror(mut vertices: [MeshVertex], mut indices: [u32]) {
+    for v in mut vertices {
+        v.position.x = -v.position.x
+        v.normal.x = -v.normal.x
+        v.u = -v.u
+    }
+    for t in 0..indices.len() / 3 {
+        let kept = indices[t * 3 + 1]
+        indices[t * 3 + 1] = indices[t * 3 + 2]
+        indices[t * 3 + 2] = kept
+    }
+}
+
+/// `mesh` with each vertex's material (a slot index) turned into a town material and its colour,
+/// by `slots[material] = (material, colour)`.
+pub fn bind(mesh: Mesh, slots: [(u16, ig.math.Vec3)]) -> Mesh {
+    let out = mesh.clone()
+    for v in mut out.vertices {
+        let (material, color) = slots[v.material.to_u64()]
+        v.material = material
+        v.color = color
+    }
+    out
+}
+
+/// A triangle soup (a baked model's) as a detail mesh in `material`: its normals as given, each
+/// vertex placed on its own face's frame (`u`, `rise` from the face it most belongs to, by its
+/// normal), so a pattern lays out on it as on any face.
+pub fn from_triangles(positions: [ig.math.Vec3], normals: [ig.math.Vec3], indices: [u32], material: u16) -> Mesh {
+    let vertices: Vec<MeshVertex> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        let position = positions[i]
+        let normal = normals[i]
+        let (t, b) = face_frame(normal.normalize_or(ig.math.Vec3.UP))
+        vertices.push(MeshVertex {
+            position, normal, material, u: position.dot(t), rise: -position.dot(b), along_level: true
+        })
+    }
+    Mesh { vertices, indices: indices.to_vec() }
+}
+
+/// A mesh at three levels of detail: near, mid and far (the far keeps the near's silhouette).
+@derive(Eq, Default)
+pub struct Lods { pub near: Mesh = Mesh {}, pub mid: Mesh = Mesh {}, pub far: Mesh = Mesh {} }
+
+pub fn Lods.level(l: Lods, lod: Lod) -> view Mesh from { l } {
+    match lod { .Near => l.near, .Mid => l.mid, .Far => l.far }
+}
+
+/// The level to draw at `distance` metres, given the distances `until` which the near and the
+/// mid levels are drawn.
+pub fn Lod.at(until: ig.math.Vec2, distance: f32) -> Lod {
+    if distance < until.x { .Near } else if distance < until.y { .Mid } else { .Far }
+}
+
+/// Where a kit or a mesh is put: turned `yaw` radians about up (+Z towards +X, as a building's
+/// quarter turns), scaled `scale` times, then moved to `at`.
+@derive(Copy, Eq, Show)
+pub struct Placement { pub at: ig.math.Vec3, pub yaw: f32 = 0.0, pub scale: f32 = 1.0 }
+
+pub fn Placement.turned(p: Placement, yaw: f32) -> Placement { Placement { yaw: p.yaw + yaw, ..p } }
+
+pub fn Placement.scaled(p: Placement, scale: f32) -> Placement { Placement { scale: p.scale * scale, ..p } }
+
+/// `d` turned about up by the angle of this sine and cosine, +Z towards +X.
+@inline
+priv fn yawed(d: ig.math.Vec3, sin: f32, cos: f32) -> ig.math.Vec3 {
+    ig.math.vec3(d.x * cos + d.z * sin, d.y, -d.x * sin + d.z * cos)
+}
+
+/// A point of what is placed, where it ends up.
+pub fn Placement.point(p: Placement, x: ig.math.Vec3) -> ig.math.Vec3 { p.at.add(p.dir(x).scale(p.scale)) }
+
+/// A direction of what is placed, turned (not scaled).
+pub fn Placement.dir(p: Placement, d: ig.math.Vec3) -> ig.math.Vec3 {
+    let (sin, cos) = ig.math.sin_cos(p.yaw)
+    yawed(d, sin, cos)
+}
+
+/// Every one of `vertices` put where it ends up.
+pub fn Placement.apply(p: Placement, mut vertices: [MeshVertex]) {
+    let (sin, cos) = ig.math.sin_cos(p.yaw)
+    for v in mut vertices {
+        v.position = p.at.add(yawed(v.position, sin, cos).scale(p.scale))
+        v.normal = yawed(v.normal, sin, cos)
+    }
+}
+
+/// Mesh space to world, column by column (what a renderer's instance takes).
+pub fn Placement.matrix(p: Placement) -> [ig.math.Vec4; 4] {
+    let (sin, cos) = ig.math.sin_cos(p.yaw)
+    let k = p.scale
+    [
+        ig.math.Vec4 { x: cos * k, z: -sin * k },
+        ig.math.Vec4 { y: k },
+        ig.math.Vec4 { x: sin * k, z: cos * k },
+        ig.math.Vec4 { x: p.at.x, y: p.at.y, z: p.at.z, w: 1.0 },
+    ]
+}
+
+/// A level of detail.
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub enum Lod { Near, Mid, Far }
+
+pub const Lod.ALL: [Lod; 3] = [Lod.Near, Lod.Mid, Lod.Far]
+
+@inline pub fn Lod.index(l: Lod) -> u64 { std.arena.Ordinal.index(l) }
+
+/// This level's of three values.
+@inline
+pub fn Lod.pick<T: std.Copy>(l: Lod, near: T, mid: T, far: T) -> T {
+    match l { .Near => near, .Mid => mid, .Far => far }
+}
+
+/// One value per level: `[near, mid, far]` in JSON.
+@derive(Copy, Eq, Show)
+pub struct Levels<T> { pub near: T, pub mid: T, pub far: T }
+
+@inline pub fn Levels.at<T: std.Copy>(v: Levels<T>, l: Lod) -> T { l.pick(v.near, v.mid, v.far) }
+
+impl<T: std.Json> std.Json for Levels<T> {
+    fn to_json(v: Levels<T>, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(v.near, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(v.mid, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(v.far, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Levels<T> fails { std.json.Bad } {
+        let start = at
+        let read: Vec<T> = std.Json.from_json(bytes, mut at)?
+        let far = read.try_pop()
+        let mid = read.try_pop()
+        let near = read.try_pop()
+        match (near, mid, far, read.len()) {
+            (.Some(near), .Some(mid), .Some(far), 0) => Levels { near, mid, far },
+            _ => fail std.json.Bad { at: start, field: .None, expected: "[near, mid, far]", found: .Other },
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Levels<T> fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Levels<T> fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "[near, mid, far]", found: .Missing }
+    }
+}
+
+/// One value per end: `[first, last]` in JSON.
+@derive(Copy, Eq, Show)
+pub struct Ends<T> { pub first: T, pub last: T }
+
+impl<T: std.Json> std.Json for Ends<T> {
+    fn to_json(v: Ends<T>, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(v.first, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(v.last, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Ends<T> fails { std.json.Bad } {
+        let start = at
+        let read: Vec<T> = std.Json.from_json(bytes, mut at)?
+        let last = read.try_pop()
+        let first = read.try_pop()
+        match (first, last, read.len()) {
+            (.Some(first), .Some(last), 0) => Ends { first, last },
+            _ => fail std.json.Bad { at: start, field: .None, expected: "[first, last]", found: .Other },
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Ends<T> fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Ends<T> fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "[first, last]", found: .Missing }
+    }
+}
+
+/// What makes a detail mesh, in its own frame.
+pub trait Generator {
+    /// Shapes itself at `lod`, onto what `s` has shaped so far.
+    fn shape(g: Self, lod: Lod, mut s: Shaper);
+}
+
+/// `g`'s mesh at `lod`, every vertex in `material`.
+pub fn mesh<T: Generator>(g: T, lod: Lod, material: u16) -> Mesh {
+    let s = Shaper { material }
+    Generator.shape(g, lod, mut s)
+    s.mesh
+}
+
+/// `g` at all three levels.
+pub fn lods<T: Generator>(g: T, material: u16) -> Lods {
+    Lods { near: mesh(g, .Near, material), mid: mesh(g, .Mid, material), far: mesh(g, .Far, material) }
+}

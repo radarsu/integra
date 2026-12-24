@@ -1,0 +1,142 @@
+/// What a canvas is filled with, a row of pixels at a time: a plain colour or a plain gradient mixed in 16-bit
+/// integers, anything else in floats (tiny-skia's raster blitter).
+namespace ig.model.vector
+
+struct Brush {
+    dye: Dye
+    blend: Blend = Blend.Over
+    /// Whether nothing shows through it, so that at an edge it is mixed in rather than laid over.
+    is_opaque: bool = false
+    opacity: f32 = 1.0
+    /// Room for a row's colours.
+    colors: Vec<simd<f32, 4>> = []
+}
+
+/// Where a brush takes a pixel's colour from.
+enum Dye {
+    /// One colour, premultiplied, of 255.
+    Color([u32; 4])
+    Shade(Shade)
+    /// A gradient that takes floats.
+    FineShade(Shade)
+    Sampler(Sampler)
+}
+
+/// None where nothing can be drawn with it.
+fn Paint.brush(p: Paint, transform: Affine, blend: Blend) -> Option<Brush> {
+    let dye = match p {
+        .Solid(c) => {
+            let a = if c.w == 1.0 { c } else {
+                rgba(unit_clamp(c.x * c.w), unit_clamp(c.y * c.w), unit_clamp(c.z * c.w), c.w)
+            }
+            Dye.Color([to_eight(a.x), to_eight(a.y), to_eight(a.z), to_eight(a.w)])
+        }
+        .Gradient(g) => {
+            let shade = g.shade(transform) ?? return .None
+            if g.sweep is .Cone(_) { Dye.FineShade(shade) } else { Dye.Shade(shade) }
+        }
+    }
+    .Some(Brush { dye, blend, is_opaque: blend is .Over && p.is_opaque() })
+}
+
+fn Texture.brush(t: Texture, image: Canvas, transform: Affine) -> Option<Brush> {
+    .Some(Brush { dye: .Sampler(t.sampler(image, transform) ?? return .None), opacity: t.opacity })
+}
+
+/// Before the first row: it will be asked for pixels of `area` only.
+fn Brush.prepare(mut b: Brush, area: Cells) {
+    if b.dye is .Sampler(s) { b.dye = .Sampler(s.prepared(area.left.to_u32(), area.right.to_u32())) }
+}
+
+/// `cover` of 255 of each pixel from `(x, y)` on.
+fn Brush.row(mut b: Brush, mut c: Canvas, image: Canvas, x: u32, y: u32, cover: [u8]) {
+    if b.dye is .Color(color) { return b.row_of(mut c, x, y, cover, color) }
+    let first = 0u64
+    let last = cover.len()
+    while first < last && cover[first] == 0 { first += 1 }
+    while last > first && cover[last - 1] == 0 { last -= 1 }
+    if b.dye is .Shade(shade) {
+        for i in first..last {
+            if cover[i] != 0 { b.dab(mut c, x + i.to_u32(), y, cover[i].to_u32(), shade.color(x + i.to_u32(), y)) }
+        }
+        return
+    }
+    b.fetch(image, x + first.to_u32(), y, last - first)
+    let at = (y.to_u64() * c.width.to_u64() + x.to_u64()) * 4
+    for i in first..last {
+        if cover[i] == 0 { continue }
+        let color = b.colors[i - first]
+        // An edge is faint for being an edge alone, and twice then: so tiny-skia has it.
+        let share = if cover[i] == 255 { b.opacity } else {
+            let part = cover[i].to_f32() * BYTE
+            color = color * std.simd.f32x4.splat(part)
+            if b.opacity == 1.0 { 1.0 } else { part }
+        }
+        c.mix(at + i * 4, color * std.simd.f32x4.splat(share))
+    }
+}
+
+/// The colours of `count` pixels from `(x, y)` on.
+priv fn Brush.fetch(mut b: Brush, image: Canvas, x: u32, y: u32, count: u64) {
+    while b.colors.len() < count { b.colors.push(std.simd.f32x4.splat(0.0)) }
+    match b.dye {
+        .FineShade(shade) => for i in 0..count { b.colors[i] = shade.tint(x + i.to_u32(), y) }
+        .Sampler(s) => s.row(image, x, y, mut b.colors.slice_mut(0, count))
+        _ => {}
+    }
+}
+
+/// Lay a colour in floats over the pixel at `at`.
+@inline(always)
+priv fn Canvas.mix(mut c: Canvas, at: u64, color: simd<f32, 4>) {
+    let clear = std.simd.f32x4.splat(1.0 - std.simd.f32x4.lane(color, 3))
+    c.store(at, c.load(at) * clear + color)
+}
+
+/// One pixel of a line a pixel wide, one of a row of equal ones (`is_run`) or not.
+fn Brush.dot(mut b: Brush, mut c: Canvas, image: Canvas, x: u32, y: u32, share: u8, is_run: bool) {
+    match b.dye {
+        .Color(color) => return b.dab(mut c, x, y, share.to_u32(), color)
+        .Shade(shade) => return b.dab(mut c, x, y, share.to_u32(), shade.color(x, y))
+        _ => {}
+    }
+    if is_run { return b.row(mut c, image, x, y, [share]) }
+    b.fetch(image, x, y, 1)
+    let color = b.colors[0] * std.simd.f32x4.splat(b.opacity) * std.simd.f32x4.splat(share.to_f32() / 255.0)
+    c.mix((y.to_u64() * c.width.to_u64() + x.to_u64()) * 4, color)
+}
+
+/// `cover` of 255 of each pixel, all of one colour.
+priv fn Brush.row_of(b: Brush, mut c: Canvas, x: u32, y: u32, cover: [u8], color: [u32; 4]) {
+    let at = (y.to_u64() * c.width.to_u64() + x.to_u64()) * 4
+    for i in 0..cover.len() {
+        if cover[i] != 0 { b.touch(mut c.pixels.slice_mut(at + i * 4, at + i * 4 + 4), cover[i].to_u32(), color) }
+    }
+}
+
+/// `share` of 255 of the pixel covered.
+@inline
+priv fn Brush.dab(b: Brush, mut c: Canvas, x: u32, y: u32, share: u32, color: [u32; 4]) {
+    let at = (y.to_u64() * c.width.to_u64() + x.to_u64()) * 4
+    b.touch(mut c.pixels.slice_mut(at, at + 4), share, color)
+}
+
+@inline(always)
+priv fn Brush.touch(b: Brush, mut pixel: [u8], share: u32, color: [u32; 4]) {
+    if b.blend is .Clear {
+        for i in 0u64..4 { pixel[i] = over255(pixel[i].to_u32() * (255 - share)).to_u8() }
+        return
+    }
+    if b.is_opaque {
+        if share == 255 { for i in 0u64..4 { pixel[i] = color[i].to_u8() } } else {
+            for i in 0u64..4 {
+                pixel[i] = over255(pixel[i].to_u32() * (255 - share) + color[i] * share).to_u8()
+            }
+        }
+        return
+    }
+    let clear = 255 - over255(color[3] * share)
+    for i in 0u64..4 {
+        pixel[i] = (over255(color[i] * share) + over255(pixel[i].to_u32() * clear)).to_u8()
+    }
+}

@@ -1,0 +1,129 @@
+/// What the renderer holds on the GPU, by what it is for.
+///
+/// Every part walks what it owns (`walk`), and every texture (each level, layer and sample) and buffer is added
+/// up once, under the first use it is found for: the most specific owners go first. A browser's GPU process
+/// holds more: the canvas's own images, its staging for writes and the driver's copies are the browser's.
+namespace ig.render
+
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum GpuUse {
+    /// Sized to the output: the scene and its depth, the prepass, ambient occlusion, bloom, the render scale's
+    /// pictures, the water's copies and pyramids, the atmosphere's volume.
+    Targets
+    /// The sun's and the hero shadows' atlases, the shelter map.
+    Shadows
+    /// Baked models: vertices, indices, cloth, strands, decal atlases, surface maps.
+    Models
+    /// Static meshes: vertices, indices, merged placements, retained instances, GPU culling's buffers.
+    Meshes
+    Impostors
+    /// Grass.
+    Blades
+    /// Lookup tables and stand-ins: the atmosphere's, the look's, the probes, burnt grass, the VFX library.
+    Tables
+    /// What every frame rewrites: uniforms, transient instances, particles, guides, cloth, lights, timestamps.
+    Frame
+    /// The interface's glyphs and icons.
+    Interface
+}
+
+priv const USE_NAMES: [str; 9] = [
+    "targets", "shadows", "models", "meshes", "impostors", "blades", "tables", "frame", "interface"
+]
+
+/// Its name in the flight log.
+pub fn GpuUse.name(of: GpuUse) -> str { USE_NAMES[of.index()] }
+
+/// One use's share.
+@derive(Copy, Eq, Show)
+pub struct GpuPart { texture_bytes: u64 = 0, textures: u32 = 0, buffer_bytes: u64 = 0, buffers: u32 = 0 }
+
+pub fn GpuPart.bytes(p: GpuPart) -> u64 { p.texture_bytes + p.buffer_bytes }
+
+/// What is held, per use.
+@derive(Copy, Eq, Show)
+pub struct GpuMemory { priv parts: [GpuPart; 9] = [.{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}] }
+
+pub fn GpuMemory.part(m: GpuMemory, of: GpuUse) -> GpuPart { m.parts[of.index()] }
+
+pub fn GpuMemory.total(m: GpuMemory) -> u64 {
+    let bytes: u64 = 0
+    for part in m.parts { bytes += part.bytes() }
+    bytes
+}
+
+/// A walk over what the renderer owns.
+pub struct MemoryWalk {
+    memory: GpuMemory = .{}
+    priv seen: std.Set<u32>
+    /// The same, in the order they were found.
+    priv found: Vec<u32> = []
+    /// What is made of it: for [[MemoryWalk.let_go]].
+    priv views: Vec<ig.gpu.TextureView> = []
+    priv groups: Vec<ig.gpu.BindGroup> = []
+}
+
+pub fn MemoryWalk.new() -> MemoryWalk { MemoryWalk { seen: std.Set.new() } }
+
+pub fn MemoryWalk.texture(mut walk: MemoryWalk, gpu: ig.gpu.Gpu, of: GpuUse, texture: ig.gpu.Texture) {
+    let info = gpu.texture_info(texture) ?? return
+    if !walk.seen.insert(texture.id) { return }
+    walk.found.push(texture.id)
+    walk.memory.parts[of.index()].texture_bytes += texture_bytes(info)
+    walk.memory.parts[of.index()].textures += 1
+}
+
+/// The texture a view is of.
+pub fn MemoryWalk.view(mut walk: MemoryWalk, gpu: ig.gpu.Gpu, of: GpuUse, view: ig.gpu.TextureView) {
+    if gpu.texture_of(view) is .Some(texture) { walk.texture(gpu, of, texture) }
+}
+
+pub fn MemoryWalk.buffer(mut walk: MemoryWalk, gpu: ig.gpu.Gpu, of: GpuUse, buffer: ig.gpu.Buffer) {
+    if !gpu.is_live(buffer) || !walk.seen.insert(buffer.id) { return }
+    walk.found.push(buffer.id)
+    walk.memory.parts[of.index()].buffer_bytes += gpu.buffer_size(buffer)
+    walk.memory.parts[of.index()].buffers += 1
+}
+
+/// Frees everything walked over, there and then.
+pub fn MemoryWalk.let_go(move walk: MemoryWalk, mut core: Core) {
+    for group in walk.groups { core.gpu.release(group) }
+    for view in walk.views { core.gpu.release(view) }
+    for id in walk.found {
+        core.gpu.destroy_texture(.{ id })
+        core.gpu.destroy_buffer(.{ id })
+    }
+}
+
+/// The bytes a texture takes: every sample, layer and level.
+pub fn texture_bytes(info: ig.gpu.TextureInfo) -> u64 {
+    let bytes: u64 = 0
+    for mip: u32 in 0..info.mips {
+        let row = info.format.row_bytes(std.num.max(info.width >> mip, 1)).to_u64()
+        let rows = info.format.rows(std.num.max(info.height >> mip, 1)).to_u64()
+        let layers = if info.dimension is .D3 { std.num.max(info.layers >> mip, 1) } else { info.layers }
+        bytes += row * rows * layers.to_u64()
+    }
+    bytes * info.samples.to_u64()
+}
+
+/// What the shared stand-ins take.
+pub fn Core.walk(core: Core, mut walk: MemoryWalk) {
+    for view in [core.white, core.flat_normal, core.no_decals] { walk.view(core.gpu, .Tables, view) }
+    for resource in core.standing_in() {
+        match resource {
+            .View(view) => walk.view(core.gpu, .Tables, view)
+            .Buffer { buffer, .. } => walk.buffer(core.gpu, .Tables, buffer)
+            .Sampler(_) => {}
+        }
+    }
+}
+
+pub fn Uniforms.walk(u: Uniforms, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for uniform in [u.views.buffer, u.scene.buffer, u.post.buffer] { walk.buffer(gpu, .Frame, uniform) }
+}
+
+pub fn Geometry.walk(g: Geometry, mut walk: MemoryWalk, gpu: ig.gpu.Gpu, of: GpuUse) {
+    walk.buffer(gpu, of, g.vertices)
+    walk.buffer(gpu, of, g.indices)
+}

@@ -1,0 +1,146 @@
+/// The interface over the finished picture: one instanced draw for every quad, in a pass of its own on the resolved,
+/// single-sampled target (the shader antialiases edges itself, so it needs no multisampling and no depth); and with
+/// [[Settings]]`.layers`, the world as it was before and the interface alone, kept beside the picture.
+namespace ig.render
+
+/// A quad as the shader takes it: as it lies in memory.
+@derive(Copy)
+priv struct QuadRow { quad: ig.ui.Quad }
+
+impl ig.gpu.Packed for QuadRow {
+    @inline fn size() -> u64 { 112 }
+    @inline fn put(row: Self, mut to: [u8], at: u64) -> u64 {
+        let q = row.quad
+        ig.gpu.put_all([
+            vec4(q.rect.x, q.rect.y, q.rect.w, q.rect.h), q.color, q.color_bottom, q.border_color, q.uv, q.shape, q.mode
+        ], mut to, at)
+    }
+}
+
+/// The interface's glyphs and pictures as they were last uploaded.
+priv struct HeldAtlas { texture: ig.gpu.Texture, group: ig.gpu.BindGroup, size: Size, id: u64, revision: u64 }
+
+pub struct Interface {
+    /// The target's size, and whether it encodes sRGB.
+    priv globals: UniformBuffer
+    priv sampler: ig.gpu.Sampler
+    /// None or one.
+    priv atlas: Vec<HeldAtlas> = []
+    priv quads: InstanceBuffer
+    /// What `quads` holds.
+    priv held: Vec<ig.ui.Quad> = []
+}
+
+pub fn Interface.new(mut core: Core) -> Interface {
+    Interface {
+        globals: UniformBuffer.new(mut core, "ui globals", 16)
+        sampler: core.gpu.create_sampler(.{ label: "ui atlas", mag: .Linear, min: .Linear })
+        quads: InstanceBuffer.new<QuadRow>(mut core, "ui quads")
+    }
+}
+
+/// Holds `atlas` as it is now: only what changed since it was last given, when it can say (a picture rewritten in
+/// place, a few new glyphs); everything otherwise.
+pub fn Interface.show(mut i: Interface, mut core: Core, atlas: ig.ui.Atlas) {
+    let size = Size { width: atlas.width, height: atlas.height }
+    let changed: Option<ig.ui.Slot> = .None
+    if !i.atlas.is_empty() && i.atlas[0].size == size {
+        if i.atlas[0].id == atlas.id {
+            if i.atlas[0].revision == atlas.revision { return }
+            changed = atlas.changed_since(i.atlas[0].revision)
+        }
+    } else {
+        i.make_atlas(mut core, size)
+    }
+    let part = changed ?? .{ w: size.width, h: size.height }
+    if part.w > 0 && part.h > 0 {
+        let row = size.width * 4
+        core.write_texture(
+            .{ texture: i.atlas[0].texture, x: part.x, y: part.y }, atlas.pixels
+            .{ offset: ((part.y * size.width + part.x) * 4).to_u64(), bytes_per_row: row, rows_per_image: part.h }
+            .{ width: part.w, height: part.h }
+        )
+    }
+    i.atlas[0].id = atlas.id
+    i.atlas[0].revision = atlas.revision
+}
+
+/// An atlas of `size`, nothing in it, in place of the one held.
+priv fn Interface.make_atlas(mut i: Interface, mut core: Core, size: Size) {
+    for old in i.atlas {
+        core.gpu.release(old.group)
+        core.gpu.destroy_texture(old.texture)
+    }
+    i.atlas.clear()
+    let texture = core.gpu.create_texture(.{
+        label: "ui atlas", width: size.width, height: size.height, format: .Rgba8Unorm
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+    })
+    let group = core.group("ui", .Interface, [
+        buffer_at(0, i.globals.buffer), view_at(1, core.gpu.create_view(texture)), sampler_of(2, i.sampler)
+    ])
+    i.atlas.push(.{ texture, group, size, id: 0, revision: 0 })
+}
+
+/// Draws `quads` over what `target` holds, a picture of `size` in `format`: nothing before an atlas was given.
+pub fn Interface.encode(
+    mut i: Interface, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler
+    target: ig.gpu.TextureView, format: ig.gpu.TextureFormat, size: Size, quads: [ig.ui.Quad],
+) {
+    if quads.is_empty() || i.atlas.is_empty() { return }
+    let encodes: f32 = if format.is_srgb() { 1.0 } else { 0.0 }
+    i.globals.write(mut core, 0, vec4(size.width.to_f32(), size.height.to_f32(), encodes, 0.0))
+    i.hold(mut core, quads)
+    if core.pipelines.output(mut core.gpu, .Interface, format) is .Some(pipeline) {
+        let pass = encoder.render_pass(.{
+            label: "ui", color: [.{ view: target, load: .Load }], timestamps: profiler.pass("ui")
+        })
+        pass.set_pipeline(pipeline)
+        pass.set_bind_group(0, i.atlas[0].group)
+        pass.set_vertex_buffer(0, i.quads.buffer)
+        pass.draw(6, quads.len().to_u32())
+        pass.end(mut encoder)
+        profiler.draw(quads.len() * 2, quads.len())
+    }
+}
+
+/// Uploads the span of `quads` that is not what is held. A shorter list that starts the same needs none.
+priv fn Interface.hold(mut i: Interface, mut core: Core, quads: [ig.ui.Quad]) {
+    let n = quads.len()
+    let from: u64 = 0
+    let both = std.num.min(n, i.held.len())
+    if i.quads.reserve(mut core, n * ig.gpu.Packed.size<QuadRow>()) { both = 0 }
+    while from < both && i.held[from] == quads[from] { from += 1 }
+    let to = n
+    if n == i.held.len() && both == n { while to > from && i.held[to - 1] == quads[to - 1] { to -= 1 } }
+    if from < to {
+        let size = ig.gpu.Packed.size<QuadRow>()
+        let bytes = core.write_in_place(i.quads.buffer, from * size, (to - from) * size)
+        let at: u64 = 0
+        for k in from..to { at = ig.gpu.Packed.put(QuadRow { quad: quads[k] }, mut bytes, at) }
+    }
+    refill(mut i.held, quads)
+}
+
+/// With the layers on: `picture` as it is, the world, copied into the world's layer, and `quads` drawn alone over
+/// nothing into the interface's, premultiplied, in the picture's sRGB encoding. Laid over the world's in linear light
+/// it gives the whole picture again, but for the rounding of 8-bit storage.
+pub fn Interface.encode_layers(
+    mut i: Interface, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets
+    picture: ig.gpu.Texture, quads: [ig.ui.Quad],
+) {
+    if targets.layers is .Some(layers) {
+        let size = targets.output
+        encoder.copy_texture(
+            .{ texture: picture }, .{ texture: layers.world.texture }, .{ width: size.width, height: size.height }
+        )
+        clear_view(mut encoder, "ui layer", layers.interface.view)
+        i.encode(mut core, mut encoder, mut profiler, layers.interface.view, IMAGE_FORMAT, size, quads)
+    }
+}
+
+pub fn Interface.walk(i: Interface, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    walk.buffer(gpu, .Frame, i.globals.buffer)
+    walk.buffer(gpu, .Frame, i.quads.buffer)
+    for atlas in i.atlas { walk.texture(gpu, .Interface, atlas.texture) }
+}

@@ -1,0 +1,669 @@
+/// One end of a QUIC connection (RFC 9000) without its socket: datagrams in, datagrams out and a
+/// clock, for the server's side and the client's.
+///
+/// What is spoken is what WebTransport needs: streams both ways, datagrams (RFC 9221), loss and
+/// congestion (RFC 9002), a larger datagram where the way takes it, new keys, a client that comes to
+/// have another address. What is not: a second hello, 0-RTT, a Retry, marks of congestion (ECN),
+/// versions other than 1.
+///
+/// `quic_hear.blood` reads what came, `quic_say.blood` writes what goes, `quic_way.blood` follows a
+/// client to its new address; this file is what they share, and the clock.
+namespace ig.net
+
+/// Where a connection's life is.
+@derive(Copy, Eq, Show)
+priv enum QuicPhase {
+    /// Until the handshake is done.
+    Greeting
+    Open
+    /// Closed by us: said once, and again to who has not heard it, until its deadline.
+    Closing
+    /// Closed by them, or by silence.
+    Over
+}
+
+/// How a connection ended.
+priv struct QuicEnd { code: u64, is_theirs: bool, is_app: bool, reason: str }
+
+/// The packets under one kind of keys: the first, the handshake's, and all after it.
+priv struct QuicSpace {
+    /// One each, once there are.
+    ours: Vec<QuicKey> = []
+    theirs: Vec<QuicKey> = []
+    log: QuicLog = QuicLog {}
+    /// The numbers heard, which is the highest and when that was.
+    heard: Stretches = stretches_new()
+    highest: u64 = 0
+    highest_at: u64 = 0
+    /// Those below this are not told apart any more, and taken for heard.
+    heard_from: u64 = 0
+    /// How many wait to be acknowledged, and by when they are.
+    unsaid: u64 = 0
+    say_at: u64 = FOREVER
+    /// The handshake's bytes.
+    out: Outflow = Outflow {}
+    come: Inflow = Inflow {}
+    /// How many packets are to go whatever the window says, to find out whether anyone is there.
+    probes: u64 = 0
+}
+
+priv const FIRST_SPACE: u64 = 0
+priv const HANDSHAKE_SPACE: u64 = 1
+priv const DATA_SPACE: u64 = 2
+
+/// A stream, either way. Who wants bytes of it reads `come`; `role` and `wanted` are theirs to use.
+priv struct QuicStream {
+    id: u64
+    out: Outflow = Outflow {}
+    /// How far they let us send.
+    out_most: u64
+    /// Whether nothing follows what is there, whether that was said, and whether it arrived.
+    is_ending: bool = false
+    end_said: bool = false
+    end_heard: bool = false
+    /// Cut off with this code.
+    cut: Option<u64> = .None
+    /// Whether all we said arrived, or the cut did; so too where we have nothing to say.
+    is_said: bool
+    come: Inflow = Inflow {}
+    /// How far they may send, how far they did, and where they end.
+    come_most: u64
+    come_high: u64 = 0
+    come_end: Option<u64> = .None
+    come_cut: Option<u64> = .None
+    /// Whether they said that they do not want the rest, for who is above to see.
+    is_unwanted: bool = false
+    /// We do not want the rest, and why.
+    stop: Option<u64> = .None
+    /// Whether nothing more of it is to be read; so too where they have nothing to say.
+    is_heard: bool
+    is_touched: bool = false
+    /// Of a state that a newer one replaces.
+    is_state: bool = false
+    role: StreamRole = .Fresh
+    wanted: u64 = 0
+}
+
+/// One of the names of an end, the how manyth it was given, and the word by which the other side
+/// knows that whoever had it has forgotten all about it (RFC 9000, section 10.3).
+@derive(Copy, Eq)
+priv struct QuicName { number: u64, id: QuicId, token: [u8; 16] }
+
+priv struct QuicLink {
+    is_client: bool
+    phase: QuicPhase = .Greeting
+    end: Option<QuicEnd> = .None
+    /// Our name in the handshake, theirs now, and the one that a client gave the server to begin with.
+    ours: QuicId
+    theirs: QuicId
+    original: QuicId
+    /// All names of ours that they may use, how many there ever were, and those they gave back that
+    /// whoever keeps them does not know of yet.
+    names: Vec<QuicName>
+    names_given: u64 = 1
+    names_back: Vec<QuicId> = []
+    /// The number of the name of theirs that is used and its token, if it has one; one that may be;
+    /// and the first that they do not want back.
+    their_number: u64 = 0
+    their_token: Option<[u8; 16]> = .None
+    spare: Option<QuicName> = .None
+    names_from: u64 = 0
+    /// The handshake, while there is one.
+    tls: Vec<QuicTls>
+    spaces: Vec<QuicSpace>
+    /// Datagrams that came before the keys to them.
+    early: Vec<std.bytes.Bytes> = []
+    /// Whether the server's side is known to have heard our last word of the handshake, or for a
+    /// server whether it has the client's.
+    is_confirmed: bool = false
+    /// Which keys are used, by the bit in each packet, the first number under them either way (none
+    /// heard while they do not have them yet), whether nothing was said under them, the ones to come,
+    /// and the ones before with when they go.
+    key_bit: bool = false
+    key_from: u64 = 0
+    key_heard_from: Option<u64> = .None
+    key_is_unsaid: bool = false
+    key_next: Vec<QuicKey> = []
+    key_last: Vec<QuicKey> = []
+    key_last_until: u64 = 0
+    /// How many packets did not open.
+    wrong: u64 = 0
+    /// The way to them, how many there were before it, and the one before while it is not known
+    /// whether they are at the end of this one, which has until then.
+    way: QuicWay
+    turns: u32 = 0
+    before: Vec<QuicBefore> = []
+    way_until: u64 = FOREVER
+    /// Where the datagram in hand came from.
+    from: QuicPlace
+    echoes: Vec<QuicEcho> = []
+    /// By what the packets to leave out are drawn, how many were, and which was the last.
+    skip_key: std.crypto.SipKey
+    skips: u64 = 0
+    skipped: Option<u64> = .None
+    terms: QuicTerms
+    their: QuicTerms = QuicTerms {}
+    /// How much may come and did, in all, and what of it was read.
+    come_most: u64
+    come_all: u64 = 0
+    come_used: u64 = 0
+    /// How much may go and did.
+    out_most: u64 = 0
+    out_all: u64 = 0
+    streams: Vec<QuicStream> = []
+    /// The next of the streams that is sent of.
+    turn: u64 = 0
+    /// How many streams we opened and may, both ways and one way; and how many they did and may.
+    opened: [u64; 2] = [0; 2]
+    openable: [u64; 2] = [0; 2]
+    theirs_opened: [u64; 2] = [0; 2]
+    theirs_openable: [u64; 2]
+    owed: Vec<QuicOwed> = []
+    /// Datagrams to go, oldest first, one after the other with the length of each.
+    datagrams: std.bytes.Bytes = std.bytes.Bytes.new()
+    datagrams_gone: u64 = 0
+    datagram_lengths: Vec<u32> = []
+    lengths_gone: u64 = 0
+    /// Datagrams that came, for who is above to take.
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    heard_lengths: Vec<u32> = []
+    /// The streams with something new.
+    touched: Vec<u64> = []
+    has_round_trip: bool = false
+    /// Clocks. Which of them are set is up to `phase`.
+    silence: u64
+    probe: u64
+    until: u64
+    idle_at: u64
+    ping_at: u64
+    wants_ping: bool = false
+    pace_at: u64 = FOREVER
+    says_end: bool = false
+    again_at: u64 = FOREVER
+}
+
+/// Streams that either side may have at once.
+priv const STREAMS_AT_ONCE: u64 = 64
+/// How much of the datagrams to go is kept, and how much of those that came while nobody looked.
+priv const DATAGRAMS_KEPT: u64 = 65_536
+/// Datagrams kept that came before their keys.
+priv const MOST_EARLY: u64 = 8
+priv const MOST_EARLY_BYTES: u64 = 1500
+/// The most names we have at once.
+priv const MOST_NAMES: u64 = 4
+
+priv fn quic_new(
+    is_client: bool, place: QuicPlace, ours: QuicName, theirs: QuicId, original: QuicId, move tls: QuicTls,
+    terms: QuicTerms, limits: NetLimits, now: u64, mut chance: Chance,
+) -> QuicLink {
+    let skip_key: [u8; 16] = [0; 16]
+    chance_fill(mut chance, mut skip_key)
+    let first = QuicSpace {}
+    let (client, server) = quic_first_keys(original)
+    if is_client {
+        first.ours.push(client)
+        first.theirs.push(server)
+    } else {
+        first.ours.push(server)
+        first.theirs.push(client)
+    }
+    QuicLink {
+        is_client, ours: ours.id, names: [ours], theirs, original, tls: [move tls],
+        spaces: [move first, QuicSpace {}, QuicSpace {}], way: QuicWay { place, is_valid: is_client }, from: place,
+        skip_key: std.crypto.SipKey.from_bytes(skip_key), terms, come_most: terms.data,
+        theirs_openable: [terms.streams, terms.streams_one_way], silence: limits.silence, probe: limits.probe,
+        until: now + limits.greeting, idle_at: now + limits.silence, ping_at: now + limits.probe,
+    }
+}
+
+/// What this side says of itself: `window` bytes may come on a stream before they are read.
+priv fn quic_terms(limits: NetLimits, window: u64, ours: QuicName, original: Option<QuicId>) -> QuicTerms {
+    let is_client = original is .None
+    QuicTerms {
+        original, source: .Some(ours.id), reset_token: if is_client { .None } else { .Some(ours.token) },
+        idle: limits.silence / 1_000_000, data: window * 2, data_ours: window, data_theirs: window,
+        data_one_way: window, streams: if is_client { 0 } else { STREAMS_AT_ONCE }, streams_one_way: STREAMS_AT_ONCE,
+        datagram: 65_535, payload: 65_527,
+    }
+}
+
+/// A client's end for the server at `place`, its hello said.
+priv fn quic_dial(
+    place: QuicPlace, host: str, limits: NetLimits, window: u64, now: u64, mut chance: Chance,
+) -> QuicLink {
+    let ours = QuicName { number: 0, id: quic_new_id(mut chance), token: [0; 16] }
+    let original = quic_new_id(mut chance)
+    let half: [u8; 32] = [0; 32]
+    let random: [u8; 32] = [0; 32]
+    chance_fill(mut chance, mut half)
+    chance_fill(mut chance, mut random)
+    let terms = quic_terms(limits, window, ours, .None)
+    let tls = tls_new(true, half, host.clone())
+    let q = quic_new(true, place, ours, original, original, move tls, terms, limits, now, mut chance)
+    tls_say_hello(mut q.tls[0], mut q.spaces[FIRST_SPACE].out.bytes, random, terms)
+    q
+}
+
+/// A server's end, which is called `ours`, for the client at `place` whose first packet has `head`.
+priv fn quic_answer(
+    place: QuicPlace, head: PacketHead, ours: QuicName, limits: NetLimits, window: u64, now: u64, mut chance: Chance,
+) -> QuicLink {
+    let half: [u8; 32] = [0; 32]
+    chance_fill(mut chance, mut half)
+    let terms = quic_terms(limits, window, ours, .Some(head.to))
+    quic_new(false, place, ours, head.from, head.to, tls_new(false, half, ""), terms, limits, now, mut chance)
+}
+
+priv fn quic_new_id(mut chance: Chance) -> QuicId {
+    let bytes: [u8; 8] = [0; 8]
+    chance_fill(mut chance, mut bytes)
+    quic_id(bytes)
+}
+
+/// A new name of a server's, whose token whoever has `key` can tell again from the name alone.
+priv fn quic_new_name(key: [u8; 32], mut chance: Chance) -> QuicName {
+    let id = quic_new_id(mut chance)
+    QuicName { number: 0, id, token: quic_token(key, id) }
+}
+
+priv fn quic_token(key: [u8; 32], id: QuicId) -> [u8; 16] {
+    let whole = std.crypto.hmac_sha256(key, id.bytes[0..id.length.to_u64()])
+    let token: [u8; 16] = [0; 16]
+    for i in 0..16u64 { token[i] = whole[i] }
+    token
+}
+
+/// Whether a client may have another name of ours, by which it goes on from another address without
+/// anyone seeing that it is the same.
+priv fn quic_lacks_name(q: QuicLink) -> bool {
+    !q.is_client && q.is_confirmed && q.phase is .Open && q.names.len() < std.num.min(q.their.names, MOST_NAMES)
+}
+
+/// Gives them another name of ours.
+priv fn quic_give_name(mut q: QuicLink, name: QuicName) {
+    q.names.push(QuicName { number: q.names_given, ..name })
+    quic_owe(mut q, .Name { number: q.names_given })
+    q.names_given += 1
+}
+
+/// Takes the name of theirs that is spare for the one in use, if there is one.
+priv fn quic_take_spare(mut q: QuicLink) {
+    let .Some(spare) = q.spare else { return }
+    q.spare = .None
+    quic_owe(mut q, .Retire { number: q.their_number })
+    q.their_number = spare.number
+    q.theirs = spare.id
+    q.their_token = .Some(spare.token)
+}
+
+/// Whether a datagram ends as only they could end one who have forgotten us.
+priv fn quic_is_forgotten(q: QuicLink, data: [u8]) -> bool {
+    let .Some(token) = q.their_token else { return false }
+    data.len() >= LEAST_RESET && std.crypto.ct_eq(data[data.len() - 16..], token)
+}
+
+/// The least a reset measures: a packet's first byte and what may be a name's and a number's.
+priv const LEAST_RESET: u64 = 21
+
+/// What is said to who speaks to nobody that is here any more, by a datagram of `length`: that it is
+/// so, in one that looks like any other and is shorter than theirs, or two who have both forgotten
+/// would never be done with each other. False where it is too short for that.
+priv fn put_reset(mut out: std.bytes.Bytes, token: [u8; 16], length: u64, mut chance: Chance) -> bool {
+    if length <= LEAST_RESET { return false }
+    let most = std.num.min(length - 1, QUIC_LEAST)
+    // As long as the least packet under any name, where there is room for that.
+    let least = std.num.min(most, 41)
+    let head = Vec.filled<u8>(least + chance_u64(mut chance) % (most - least + 1) - 16, 0)
+    chance_fill(mut chance, mut head)
+    head[0] = 0x40 | (head[0] >> 2)
+    out.push_bytes(head)
+    out.push_bytes(token)
+    true
+}
+
+/// Ends the connection from our side: said to them whenever they say something, and a few times if
+/// not, as nobody tells whether that arrived.
+priv fn quic_close(mut q: QuicLink, code: u64, is_app: bool, reason: str, now: u64) {
+    if q.phase is .Closing || q.phase is .Over { return }
+    q.phase = .Closing
+    q.end = .Some(QuicEnd { code, is_theirs: false, is_app, reason: reason.clone() })
+    q.until = now + 4 * pace_patience(q.way.pace)
+    q.again_at = now + pace_patience(q.way.pace)
+    q.says_end = true
+    quic_let_go(mut q)
+}
+
+/// They ended it, or nobody is there.
+priv fn quic_over(mut q: QuicLink, move end: QuicEnd) {
+    if q.phase is .Over { return }
+    q.phase = .Over
+    if q.end is .None { q.end = .Some(move end) }
+    quic_let_go(mut q)
+}
+
+/// Forgets all that is of no use to a connection that is over.
+priv fn quic_let_go(mut q: QuicLink) {
+    q.streams = []
+    q.datagrams = std.bytes.Bytes.new()
+    q.datagrams_gone = 0
+    q.datagram_lengths = []
+    q.lengths_gone = 0
+    q.owed = []
+    q.early = []
+    q.echoes = []
+    q.before = []
+    q.way_until = FOREVER
+    for i in 0..3u64 { q.spaces[i].log = QuicLog { next: q.spaces[i].log.next } }
+}
+
+/// The keys of a space are not used any more.
+priv fn quic_drop_space(mut q: QuicLink, space: u64) {
+    if q.spaces[space].ours.len() == 0 && q.spaces[space].theirs.len() == 0 { return }
+    q.spaces[space] = QuicSpace {}
+    q.way.pace.tries = 0
+}
+
+/// After how long without a word something is wrong with what was said under the last keys: they
+/// may wait with their acknowledgement.
+priv fn quic_patience(q: QuicLink) -> u64 { pace_patience(q.way.pace) + q.their.ack_delay * 1_000_000 }
+
+/// The number of the packet to leave out next, drawn anew from twice as many each time: whoever
+/// acknowledges what never went, to be sent more than the way takes, is found out by it.
+priv fn quic_skip(q: QuicLink) -> u64 {
+    let least = 1u64 << (q.skips + 5)
+    let drawn = q.skip_key.hash13_le(q.skips, 8)
+    if q.skips == 0 { 1 + drawn % (least * 2 - 1) } else { least + drawn % least }
+}
+
+/// How much is on the way.
+priv fn quic_flying(q: QuicLink) -> u64 {
+    q.spaces[0].log.open_bytes + q.spaces[1].log.open_bytes + q.spaces[2].log.open_bytes
+}
+
+/// How large a datagram that is handed over may be, once they said what they take.
+priv fn quic_datagram_room(q: QuicLink) -> u64 {
+    if q.their.datagram < 4 { return 0 }
+    // The head of the packet, its number and seal; the frame's kind and length.
+    let room = q.way.size.bytes - (1 + q.theirs.length.to_u64() + 4 + QUIC_TAG) - 3
+    std.num.min(room, q.their.datagram - 3)
+}
+
+/// Sends `bytes` once, in place of the oldest that wait when they are too many. False when they
+/// do not fit.
+priv fn quic_datagram(mut q: QuicLink, head: [u8], bytes: [u8]) -> bool {
+    let length = head.len() + bytes.len()
+    if length > quic_datagram_room(q) || !(q.phase is .Open) { return false }
+    while q.datagrams.len() - q.datagrams_gone + length > DATAGRAMS_KEPT {
+        let .Some(oldest) = quic_datagram_next(q) else { break }
+        quic_datagram_gone(mut q, oldest)
+    }
+    q.datagrams.push_bytes(head)
+    q.datagrams.push_bytes(bytes)
+    q.datagram_lengths.push(length.to_u32())
+    true
+}
+
+/// How long the oldest of the datagrams to go is.
+priv fn quic_datagram_next(q: QuicLink) -> Option<u64> {
+    if q.lengths_gone < q.datagram_lengths.len() { .Some(q.datagram_lengths[q.lengths_gone].to_u64()) } else { .None }
+}
+
+/// The oldest of the datagrams to go, `length` bytes long, is gone.
+priv fn quic_datagram_gone(mut q: QuicLink, length: u64) {
+    q.datagrams_gone += length
+    q.lengths_gone += 1
+    if q.lengths_gone == q.datagram_lengths.len() {
+        q.datagrams.clear()
+        q.datagram_lengths.clear()
+        q.datagrams_gone = 0
+        q.lengths_gone = 0
+    } else if q.datagrams_gone * 2 > q.datagrams.len() {
+        q.datagrams.consume(q.datagrams_gone)
+        q.datagram_lengths.drop_front(q.lengths_gone)
+        q.datagrams_gone = 0
+        q.lengths_gone = 0
+    }
+}
+
+/// The place of stream `id`.
+priv fn quic_find(q: QuicLink, id: u64) -> Option<u64> {
+    for i in 0..q.streams.len() { if q.streams[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Opens a stream, if they let us.
+priv fn quic_open_stream(mut q: QuicLink, is_one_way: bool) -> Option<u64> {
+    let kind: u64 = if is_one_way { 1 } else { 0 }
+    if q.opened[kind] >= q.openable[kind] || !(q.phase is .Open) { return .None }
+    let id = q.opened[kind] * 4 + kind * 2 + (if q.is_client { 0 } else { 1 })
+    q.opened[kind] += 1
+    q.streams.push(QuicStream {
+        id, out_most: if is_one_way { q.their.data_one_way } else { q.their.data_theirs }, is_said: false,
+        come_most: if is_one_way { 0 } else { q.terms.data_ours }, is_heard: is_one_way,
+    })
+    .Some(q.streams.len() - 1)
+}
+
+/// Nothing follows on the stream at `i` after what was written.
+priv fn quic_finish(mut q: QuicLink, i: u64) { q.streams[i].is_ending = true }
+
+/// What was written on the stream at `i` and did not arrive does not matter any more.
+priv fn quic_cut(mut q: QuicLink, i: u64, code: u64) {
+    if q.streams[i].is_said || q.streams[i].cut is .Some(_) { return }
+    q.streams[i].cut = .Some(code)
+    q.streams[i].out.bytes = std.bytes.Bytes.new()
+    q.streams[i].out.gone = 0
+    q.streams[i].out.lost = stretches_new()
+    quic_owe(mut q, .Cut { id: q.streams[i].id })
+}
+
+/// We do not want what else comes on the stream at `i`.
+priv fn quic_stop(mut q: QuicLink, i: u64, code: u64) {
+    if q.streams[i].is_heard || q.streams[i].stop is .Some(_) { return }
+    q.streams[i].stop = .Some(code)
+    let ready = inflow_view(q.streams[i].come).len()
+    if ready > 0 { quic_read(mut q, i, ready) }
+    if q.streams[i].come_end is .None { quic_owe(mut q, .Stop { id: q.streams[i].id }) }
+}
+
+/// The first `count` bytes of what is there of the stream at `i` were read: as many more may come.
+priv fn quic_read(mut q: QuicLink, i: u64, count: u64) {
+    inflow_take(mut q.streams[i].come, count)
+    quic_used(mut q, count)
+    quic_give_room(mut q, i)
+    let read = q.streams[i].come.ready - inflow_view(q.streams[i].come).len()
+    if q.streams[i].come_end == .Some(read) { q.streams[i].is_heard = true }
+}
+
+/// Lets them send more on the stream at `i` once little is left of what they may. Who reads whole
+/// messages only leaves what is there of the next: that it can be whole is up to the window.
+priv fn quic_give_room(mut q: QuicLink, i: u64) {
+    if q.streams[i].come_end is .Some(_) || q.streams[i].is_heard { return }
+    let window = quic_stream_window(q, q.streams[i].id)
+    let most = q.streams[i].come.ready - inflow_view(q.streams[i].come).len() + window
+    if most <= q.streams[i].come_most || q.streams[i].come_high + window / 2 < q.streams[i].come_most { return }
+    q.streams[i].come_most = most
+    quic_owe(mut q, .StreamRoom { id: q.streams[i].id })
+}
+
+/// How far ahead of what is read stream `id` may come.
+priv fn quic_stream_window(q: QuicLink, id: u64) -> u64 {
+    if id & 2 != 0 {
+        q.terms.data_one_way
+    } else if (id & 1 == 0) == q.is_client {
+        q.terms.data_ours
+    } else {
+        q.terms.data_theirs
+    }
+}
+
+priv fn quic_used(mut q: QuicLink, count: u64) {
+    q.come_used += count
+    if q.come_most < q.come_used + q.terms.data / 2 {
+        q.come_most = q.come_used + q.terms.data
+        quic_owe(mut q, .Room)
+    }
+}
+
+/// Has `what` said, once.
+priv fn quic_owe(mut q: QuicLink, what: QuicOwed) { if !q.owed.contains(what) { q.owed.push(what) } }
+
+/// Forgets streams that are done with, and lets them open others for theirs. Who is above has let
+/// go of them.
+priv fn quic_sweep(mut q: QuicLink) {
+    let i: u64 = 0
+    while i < q.streams.len() {
+        if !q.streams[i].is_said || !q.streams[i].is_heard { i += 1; continue }
+        let id = q.streams[i].id
+        q.streams.swap(i, q.streams.len() - 1)
+        q.streams.truncate(q.streams.len() - 1)
+        if (id & 1 == 0) != q.is_client {
+            let kind = (id >> 1) & 1
+            q.theirs_openable[kind] += 1
+            quic_owe(mut q, .Streams { is_one_way: kind == 1 })
+        }
+    }
+}
+
+/// When it is to be looked at again ([[quic_tick]]), if nothing comes and nothing is to go.
+priv fn quic_clock(q: QuicLink) -> u64 {
+    if q.phase is .Over { return FOREVER }
+    if q.phase is .Closing { return std.num.min(q.until, q.again_at) }
+    let at = std.num.min(std.num.min(q.idle_at, q.pace_at), q.way_until)
+    at = std.num.min(at, if q.phase is .Greeting { q.until } else { q.ping_at })
+    for i in 0..3u64 {
+        at = std.num.min(at, std.num.min(q.spaces[i].log.lost_at, quic_probe_at(q, i)))
+        if quic_may_say(q, i) { at = std.num.min(at, q.spaces[i].say_at) }
+    }
+    at
+}
+
+/// When it is time to ask whether anyone hears the packets of a space (RFC 9002, section 6.2).
+priv fn quic_probe_at(q: QuicLink, space: u64) -> u64 {
+    if q.spaces[space].ours.len() == 0 { return FOREVER }
+    // The server may wait for the client before it is allowed to send more: the client goes on.
+    let is_stuck = q.is_client && !q.is_confirmed && quic_flying(q) == 0 && space == quic_newest_space(q)
+    if q.spaces[space].log.open == 0 && !is_stuck { return FOREVER }
+    if space == DATA_SPACE && !q.is_confirmed { return FOREVER }
+    // A server that may send nothing more has nothing to ask.
+    if !quic_may_say(q, if q.is_confirmed { space } else { FIRST_SPACE }) { return FOREVER }
+    let patience = if space == DATA_SPACE { quic_patience(q) } else { pace_patience(q.way.pace) }
+    q.spaces[space].log.spoke_at + (patience << std.num.min(q.way.pace.tries, 8).to_u64())
+}
+
+/// The latest space of the handshake that has keys.
+priv fn quic_newest_space(q: QuicLink) -> u64 {
+    if q.spaces[HANDSHAKE_SPACE].ours.len() > 0 { HANDSHAKE_SPACE } else { FIRST_SPACE }
+}
+
+/// It is `now`: what was to be done by then is done.
+priv fn quic_tick(mut q: QuicLink, now: u64) {
+    if q.phase is .Over { return }
+    if q.phase is .Closing {
+        if now >= q.again_at { q.says_end = true; q.again_at = now + pace_patience(q.way.pace) }
+        if now >= q.until { q.phase = .Over }
+        return
+    }
+    if now >= q.idle_at || (q.phase is .Greeting && now >= q.until) {
+        quic_over(mut q, QuicEnd { code: 0, is_theirs: false, is_app: false, reason: "" })
+        return
+    }
+    if now >= q.pace_at { q.pace_at = FOREVER }
+    if q.phase is .Open && now >= q.ping_at { q.wants_ping = true; q.ping_at = now + q.probe }
+    if q.key_last.len() > 0 && now >= q.key_last_until { q.key_last = [] }
+    if now >= q.way_until { quic_turn_back(mut q) }
+    for i in 0..3u64 {
+        if now >= q.spaces[i].log.lost_at { quic_find_lost(mut q, i, now) }
+        if now >= quic_probe_at(q, i) { quic_ask(mut q, i) }
+    }
+}
+
+/// Nothing was heard for too long: what is oldest of a space is said again.
+priv fn quic_ask(mut q: QuicLink, space: u64) {
+    q.way.pace.tries = std.num.min(q.way.pace.tries + 1, 30)
+    q.spaces[space].probes = 2
+    // What the handshake lost of another space goes too: the window may be full of packets that nobody
+    // can read before that arrives.
+    for other in 0..DATA_SPACE {
+        if other != space && outflow_next(q.spaces[other].out, 1, FOREVER) is .Some(_) { q.spaces[other].probes = 2 }
+    }
+    let number = log_first(q.spaces[space].log)
+    let again: u64 = 0
+    while number < q.spaces[space].log.next && again < 2 {
+        if quic_say_again(mut q, space, number) { again += 1 }
+        number += 1
+    }
+}
+
+/// Has what the open packet `number` said go again. False when it said nothing that lasts.
+priv fn quic_say_again(mut q: QuicLink, space: u64, number: u64) -> bool {
+    let packet = log_packet(q.spaces[space].log, number)
+    if !packet.is_open { return false }
+    let said = log_said(q.spaces[space].log, packet)
+    for i in said.from..said.to { let said = q.spaces[space].log.said[i]; quic_unsaid(mut q, space, said) }
+    said.to > said.from
+}
+
+/// `said` did not arrive.
+priv fn quic_unsaid(mut q: QuicLink, space: u64, said: QuicSaid) {
+    match said {
+        .Handshake { part } => outflow_lost(mut q.spaces[space].out, part),
+        .Stream { id, part, is_end } => if quic_find(q, id) is .Some(i) {
+            if q.streams[i].cut is .Some(_) || q.streams[i].is_said { return }
+            outflow_lost(mut q.streams[i].out, part)
+            if is_end { q.streams[i].end_said = false }
+        },
+        .Owed { what } => quic_owe(mut q, what),
+        .Question { data } => if q.way.question == .Some(data) { q.way.is_asking = true },
+        .Heard { .. } => {},
+    }
+}
+
+/// Which open packets of a space are lost, now that later ones arrived (RFC 9002, section 6.1).
+priv fn quic_find_lost(mut q: QuicLink, space: u64, now: u64) {
+    let settled = q.spaces[space].log.settled
+    let late = pace_lateness(q.way.pace)
+    q.spaces[space].log.lost_at = FOREVER
+    let first = log_first(q.spaces[space].log)
+    // From the first to the last lost, with none between that arrived, for how long.
+    let since: Option<u64> = .None
+    let longest: u64 = 0
+    let last: Option<u64> = .None
+    for number in first..settled {
+        let packet = log_packet(q.spaces[space].log, number)
+        if !packet.is_open { if packet.is_counted { since = .None }; continue }
+        if number + 3 > settled - 1 && packet.at + late > now {
+            q.spaces[space].log.lost_at = std.num.min(q.spaces[space].log.lost_at, packet.at + late)
+            continue
+        }
+        log_close(mut q.spaces[space].log, number)
+        let said = log_said(q.spaces[space].log, packet)
+        for i in said.from..said.to { let said = q.spaces[space].log.said[i]; quic_unsaid(mut q, space, said) }
+        // What went another way says nothing about this one, nor does a datagram that may have been too
+        // large for it about how busy it is.
+        if packet.turn != q.way.turn { continue }
+        if space == DATA_SPACE {
+            if size_is_try(q.way.size, number) { size_missed(mut q.way.size); continue }
+            size_lost(mut q.way.size, number, packet.size.to_u64())
+        }
+        last = .Some(packet.at)
+        let began = since ?? packet.at
+        since = .Some(began)
+        longest = std.num.max(longest, packet.at - began)
+    }
+    log_forget(mut q.spaces[space].log)
+    if space == DATA_SPACE && size_shrank(mut q.way.size, now) { pace_resized(mut q.way.pace, q.way.size.bytes) }
+    if last is .Some(at) {
+        let is_long = q.way.pace.least > 0 && longest > 3 * quic_patience(q)
+        pace_lost(mut q.way.pace, at, now, q.way.size.bytes, is_long)
+    }
+}
+
+/// Lets `window` bytes come on a stream before they are read, if that is more than so far.
+priv fn quic_widen(mut q: QuicLink, window: u64) {
+    if window <= q.terms.data_theirs { return }
+    q.terms = QuicTerms { data: window * 2, data_ours: window, data_theirs: window, data_one_way: window, ..q.terms }
+    // Counts as read what was not, so that all are told.
+    quic_used(mut q, 0)
+    for i in 0..q.streams.len() { if !q.streams[i].is_heard { quic_read(mut q, i, 0) } }
+}

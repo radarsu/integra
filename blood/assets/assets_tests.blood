@@ -1,0 +1,247 @@
+namespace ig.assets
+
+/// A stone with a mossy knob, its surface baked into maps.
+priv const PEBBLE: str = """
+{ "name": "pebble", "resolution": 0.02, "detail": { "texel": 0.004 },
+  "bones": [{ "name": "root", "at": [0, 0, 0] }],
+  "materials": { "stone": { "color": "#808080", "roughness": 0.9 }, "moss": { "color": "#46552a" } },
+  "parts": [
+    { "name": "body", "bone": "root", "material": "stone",
+      "shape": { "ellipsoid": { "c": [0, 0.1, 0], "r": [0.12, 0.1, 0.11] } } },
+    { "name": "knob", "bone": "root", "material": "moss", "blend": 0.02,
+      "shape": { "capsule": { "a": [0, 0.15, 0], "b": [0.05, 0.25, 0], "r": 0.03 } } }
+  ] }
+
+"""
+
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+priv fn hash_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    hash_name(ig.math.fnv64(std.sys.Fs.read(path)?))
+}
+
+priv fn packing(as_written: bool, force: bool) -> PackModels {
+    PackModels { recipes: ["/r/pebble.json"], root: "/r", out: "/out", as_written, force }
+}
+
+/// How many of a run's models were baked.
+priv fn baked_in(told: std.json.Value) -> u64 {
+    let .Some(.List { items }) = told.get_view("models") else { return 0 }
+    let count: u64 = 0
+    for i in 0..items.len() { if items.get(i).get_view("baked") is .Some(.Bool { value }) { if value { count += 1 } } }
+    count
+}
+
+/// The files are named by a hash of what is in them: the Rust's names, so the Rust's bytes. The compressed ones hold
+/// this port's own blocks, each as large as the Rust's.
+test "a recipe is packed for every tier and format, the maps of RGBA8 as the Rust packed them" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("/r/pebble.json", std.bytes.of_str(PEBBLE))?
+        assert baked_in(packing(false, false).run()?) == 1
+        let pack = read_json<ModelPack>("/out/manifest.json")
+        let .Some(held) = pack else { fail Unmade { why: "no manifest" } }
+        assert held.version == 17
+        let .Some(pebble) = held.models.lookup("pebble.json") else { fail Unmade { why: "no pebble" } }
+        assert pebble.variants.len() == 3
+        assert pebble.variants[0] == Variant {
+            bytes: 48678, file: "pebble.24ac9beb661e0bb1.imodel", format: "rgba8", gpu: 532356, size: 260
+            tier: .Some(512)
+        }
+        assert [v.format.clone() for v in pebble.variants] == ["rgba8", "bc7", "astc"]
+        for v in pebble.variants[1..] { assert v.gpu == 133872 && v.size == 260 && is_file("/out/${v.file}") }
+        // Nothing changed: nothing is baked, and the manifest is the same.
+        let manifest = hash_of("/out/manifest.json")?
+        assert baked_in(packing(false, false).run()?) == 0
+        assert hash_of("/out/manifest.json")? == manifest
+        assert baked_in(packing(false, true).run()?) == 1
+        // As its files say, once; what was packed of it before is removed.
+        assert baked_in(packing(true, false).run()?) == 1
+        assert is_file("/out/pebble.24ac9beb661e0bb1.imodel") && !is_file("/out/${pebble.variants[1].file}")
+        // A file that is gone is made again.
+        std.sys.Fs.remove("/out/pebble.24ac9beb661e0bb1.imodel")?
+        assert baked_in(packing(true, false).run()?) == 1
+    }
+}
+
+test "a recipe outside the root is refused, and one that cannot be read by its path" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        put("/r/pebble.json", std.bytes.of_str("{ \"name\": \"pebble\", \"texel\": 1 }"))?
+        let outside: Option<Unmade> = match (try PackModels { root: "/s", ..packing(false, false) }.run()) {
+            .Err(bad) => .Some(bad), .Ok(_) => .None,
+        }
+        assert outside is .Some(bad) && bad.why == "/r/pebble.json is not under --root /s"
+        let unread: Option<Unmade> = match (try packing(false, false).run()) { .Err(bad) => .Some(bad), .Ok(_) => .None }
+        assert unread is .Some(bad) && bad.why.starts_with("/r/pebble.json: ") && bad.why.contains("texel")
+    }
+}
+
+/// A mono 16-bit recording at 48 kHz of `samples`.
+priv fn wav(samples: [i16]) -> Vec<u8> {
+    let bytes = samples.len.to_u32() * 2
+    let out: Vec<u8> = std.bytes.of_str("RIFF")
+    out.push_u32_le(36 + bytes)
+    out.push_bytes(std.bytes.of_str("WAVEfmt "))
+    out.push_u32_le(16)
+    for half in [1u16, 1] { out.push_u16_le(half) }
+    for word in [48000u32, 96000] { out.push_u32_le(word) }
+    for half in [2u16, 16] { out.push_u16_le(half) }
+    out.push_bytes(std.bytes.of_str("data"))
+    out.push_u32_le(bytes)
+    for s in samples { out.push_u16_le((s.to_i32() & 0xffff).to_u16()) }
+    out
+}
+
+test "a recording is packed as the Rust packed it, once, and nothing is kept that no master has" {
+    provide { std.sys.MemFs } {
+        let saw: Vec<i16> = [((i * 37) % 2001).to_i16() - 1000 for i in 0..5000]
+        put("/m/scroll/saw.wav", wav(saw))?
+        put("/s/old.0123.flac", [1])?
+        let pack = PackSounds { masters: "/m", out: "/s" }
+        let told = ig.kernel.json_text(pack.run()?)
+        assert told.contains("\"encoded\":1") && told.contains("\"wav_bytes\":10044") && !is_file("/s/old.0123.flac")
+        let pack_read = read_json<ig.audio.Pack>("/s/manifest.json") ?? ig.audio.Pack { version: 0, recordings: Map.new() }
+        let file = pack_read.recordings.get("scroll/saw")?.file
+        assert file.starts_with("scroll-saw.") && ig.audio.Samples.from_flac(read_bytes(std.path.join("/s", file))?)?.data == saw
+        assert ig.kernel.json_text(pack.run()?).contains("\"encoded\":0")
+    }
+}
+
+test "what is packed for the web comes out as it went in, and a sidecar that is right is left alone" {
+    provide { std.sys.MemFs } {
+        let page: Vec<u8> = []
+        for i in 0..400 { page.push_bytes(std.bytes.of_str("<li>scroll $i of the long road north</li>\n")) }
+        put("/web/page.html", page)?
+        put("/web/dot", [7])?
+        put("/web/dot.gz", [1, 2, 3])?
+        let run = Precompress { files: ["/web/page.html", "/web/dot"], quick: false }
+        let _ = run.run()?
+        let (gzip, packed) = (std.sys.Fs.read("/web/page.html.gz")?, std.sys.Fs.read("/web/page.html.br")?)
+        assert std.compress.gzip.decompress(gzip, page.len())? == page && brotli.decompress(packed, page.len())? == page
+        assert packed.len() < gzip.len() && gzip.len() < page.len() / 5
+        // A byte does not get smaller: no sidecars, and an old one gone.
+        assert !is_file("/web/dot.gz") && !is_file("/web/dot.br")
+        // Another setting keeps what holds the page already; one that holds another page is made again.
+        let _ = Precompress { files: ["/web/page.html"], quick: true }.run()?
+        assert std.sys.Fs.read("/web/page.html.gz")? == gzip
+        put("/web/page.html", page[..page.len() - 1])?
+        let _ = Precompress { files: ["/web/page.html"], quick: true }.run()?
+        assert std.compress.gzip.decompress(std.sys.Fs.read("/web/page.html.gz")?, page.len())? == page[..page.len() - 1]
+    }
+}
+
+/// Smooth ramps in every channel, as lightmaps and motion vectors are.
+priv fn ramps(side: u32) -> ig.model.Image {
+    let rgba: Vec<u8> = []
+    for y in 0..side {
+        for x in 0..side { rgba.push_bytes([(x * 4).to_u8(), (y * 4).to_u8(), ((x + y) * 2).to_u8(), (255 - x * 2).to_u8()]) }
+    }
+    ig.model.Image { width: side, height: side, rgba }
+}
+
+test "a layer compresses with its chain, and decodes close to itself" {
+    provide { std.tasks.PoolTasks } {
+        let picture = ramps(64)
+        let layer = Layer.parse(layer_file(picture))?
+        assert layer.side == 64 && [l.len() for l in layer.levels] == [4096, 1024, 256, 64, 16]
+        let decoded = layer.decode()
+        let worst: u8 = 0
+        for i in 0..decoded.rgba.len() {
+            let (a, b) = (picture.rgba[i], decoded.rgba[i])
+            worst = std.num.max(worst, if a > b { a - b } else { b - a })
+        }
+        assert worst <= 6
+    }
+}
+
+/// Levels under a block a side are padded to one.
+test "a layer of four texels, and what is no layer" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let small = Layer.parse(layer_file(ramps(4)))?
+        assert [l.len() for l in small.levels] == [16, 16, 16]
+        let bad: Vec<Vec<u8>> = [[1, 2, 3], [73, 66, 67], []]
+        for b in bad { assert (try Layer.parse(b)) is .Err(_) }
+        let whole = layer_file(ramps(4))
+        assert (try Layer.parse(whole[..whole.len() - 1])) is .Err(_)
+        put("/wide.png", ig.model.encode_png(8, 4, 4, [0u8; 128]))?
+        let run = CompressLayers { files: ["/wide.png"], check: false, decoded: .None }
+        assert (try run.run()) is .Err(why) && why.why == "/wide.png: 8×4: a layer is square, a power of two a side"
+    }
+}
+
+/// The game's own, baked and packed with their maps as they are: the names the Rust program gave these files, so its
+/// bytes (`oracle/assets/compare.sh` packs these and the big ones with both).
+test "the game's models are packed to the Rust's files" {
+    let recipes = ["props/models/debris/splinter.json", "kits/home/apothecary-chest-yagen.model.json", "kits/home/apothecary-chest-yagen.glb"]
+    let data = "../../shinobi-society/data"
+    let texts: Vec<Vec<u8>> = []
+    provide { std.sys.SystemFs } { for r in recipes { texts.push(std.sys.Fs.read(std.path.join(data, r))?) } }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for i in 0..recipes.len() { put("/d/${recipes[i]}", texts[i])? }
+        let _ = PackModels { recipes: ["/d/${r}" for r in recipes[..2]], root: "/d", out: "/out", as_written: false, force: false }.run()?
+        for file in ["splinter.b8da9b2f0dcc15ac.imodel", "apothecary-chest-yagen.model.2b0d327294689c66.imodel"] {
+            assert is_file("/out/$file")
+        }
+    }
+}
+
+test "a manifest names its models in order, whatever was packed first, and a model of one size has no tier" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let recipes: Vec<str> = []
+        for name in ["pebble", "knob", "stone/knob"] {
+            put("/r/$name.json", std.bytes.of_str(PEBBLE))?
+            recipes.push("/r/$name.json")
+        }
+        let told = PackModels { recipes, root: "/r/", ..packing(true, false) }.run()?
+        assert !ig.kernel.json_text(told).contains("tier")
+        let .Some(pack) = read_json<ModelPack>("/out/manifest.json") else { fail Unmade { why: "no manifest" } }
+        assert pack.models.keys() == ["knob.json", "pebble.json", "stone/knob.json"]
+    }
+}
+
+/// What the program prints when asked `words`, what it says beside, and its code.
+priv fn asked(
+    words: Vec<str>
+) -> (str, str, u8) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = answer(words)
+        (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?, code)
+    }
+}
+
+test "the program says what it can do when asked, and what it does not take beside" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for word in ["--help", "help", "-h"] {
+            let (told, beside, code) = asked([word.clone()])?
+            assert code == 0 && beside == ""
+            for name in ["model pack", "sound pack", "vfx compress", "web precompress"] { assert told.contains("\n  $name ") }
+        }
+        let (told, _, code) = asked(["model", "--help"])?
+        assert code == 0 && told.contains("model pack") && !told.contains("sound pack")
+        for words in ["help web precompress", "web precompress --help"] {
+            let (told, _, code) = asked(words.split(" "))?
+            assert code == 0 && told.contains("--quick")
+        }
+        assert asked(["--version"])? == ("integra-assets 0.1.0\n", "", 0u8)
+        for words in ["dance", "model dance", "model", "model pack --dance"] {
+            let (told, beside, code) = asked(words.split(" "))?
+            assert told == "" && beside != "" && code == 2
+        }
+        assert asked([])?.2 == 2 && asked(["model", "dance"])?.1.contains("'dance'")
+        let (told, beside, code) = asked(["model", "pack", "--root", "r", "--out", "o"])?
+        assert told == "" && beside.starts_with("error: give the recipes to pack\n") && code == 2
+        let (told, beside, code) = asked(["model", "pack", "/none.json", "--root", "/", "--out", "/o"])?
+        assert told.starts_with("{\"error\":\"/none.json: ") && beside == "" && code == 1
+    }
+}
+
+test "a path is made whole by its words alone, whatever stands there" {
+    provide { std.sys.MemFs } {
+        // `..` may leave through a link, so only the disk can say where it goes.
+        assert absolute("/a//b/./c/../d.json") == "/a/b/c/../d.json" && absolute("/a/b/") == "/a/b"
+        let here = absolute(".")
+        assert absolute("d.json") == std.path.join(here, "d.json") && absolute("./x/./d.json") == std.path.join(here, "x/d.json")
+    }
+}

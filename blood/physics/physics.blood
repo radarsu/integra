@@ -1,0 +1,227 @@
+/// Deterministic motion through convex solids ([[ig.spatial.Hull]]). Games supply time steps, response
+/// parameters, terrain policies and persistent state; these algorithms do not read a world or a clock.
+///
+/// Beside walking ([[move_character]]) and props ([[move_prop]]), what a character controller needs round
+/// it: climbing a wall's faces ([[climb]]), getting a wedged body out ([[Footholds]]), and not taking the
+/// step of a body at rest ([[Rests]]: a memo the world keeps outside its state, the same world to the bit
+/// with it or without). What falls and turns as one piece, tips over, stacks and comes to rest is a rigid
+/// body ([[Rigids]]).
+///
+/// Here: what bodies are and stand on, and the small rules games ask of them.
+namespace ig.physics
+
+/// A transient box body. The engine owns `GROUNDED` and `JUMPING`; other flag bits belong to callers.
+@derive(Copy, Eq, Default, Show)
+pub struct Body {
+    pub pos: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub vel: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub half: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub flags: u32 = 0
+}
+
+pub const Body.GROUNDED: u32 = 1
+pub const Body.JUMPING: u32 = 4
+
+@inline pub fn Body.aabb(b: Body) -> ig.math.Aabb { ig.math.Aabb.from_center(b.pos, b.half) }
+@inline pub fn Body.grounded(b: Body) -> bool { b.flags & Body.GROUNDED != 0 }
+
+/// Terrain-specific support and movement policy supplied by the caller ([[NoTerrain]] where there is
+/// none).
+pub trait CharacterTerrain {
+    fn height(w: Self, x: f32, z: f32) -> f32
+    fn blocks(w: Self, before: ig.math.Vec3, body: Body) -> bool
+    /// Which way (horizontal, a unit) the terrain under `body` rises too steeply to walk up, where
+    /// `blocks` stops a step up it that may go on along it instead (the foot of a slope, not a step or a
+    /// riser): [[move_character]] slides a step it stops along the slope, square to that way. None where
+    /// it does not.
+    fn rising(w: Self, body: Body) -> Option<ig.math.Vec3>
+    fn constrain(w: Self, mut body: Body)
+    fn stand(w: Self, mut body: Body, was_grounded: bool, gravity: f32)
+}
+
+/// No terrain at all: solids only.
+@derive(Copy)
+pub struct NoTerrain {}
+
+impl CharacterTerrain for NoTerrain {
+    fn height(_w: NoTerrain, _x: f32, _z: f32) -> f32 { std.f32.NEG_INFINITY }
+    fn blocks(_w: NoTerrain, _before: ig.math.Vec3, _body: Body) -> bool { false }
+    fn rising(_w: NoTerrain, _body: Body) -> Option<ig.math.Vec3> { .None }
+    fn constrain(_w: NoTerrain, mut _body: Body) {}
+    fn stand(_w: NoTerrain, mut _body: Body, _was_grounded: bool, _gravity: f32) {}
+}
+
+/// The steepest a face may be for a loose body (a barrel, a crate: [[move_prop]]) to come to rest on it,
+/// as the cosine of its slope (45°): a barrel rolls off a steeper roof.
+pub const RESTING: f32 = 0.70710678118654752440
+
+/// How a body on its feet meets solids ([[ig.spatial.Probe]]): its box against walls and ceilings, the
+/// middle of its soles on ground it can stand on (a face facing up at least `walkable`, the cosine of its
+/// slope: [[CharacterSettings]]).
+@inline
+pub fn walker(half: ig.math.Vec3, walkable: f32) -> ig.spatial.Probe { .Walker { half, walkable } }
+
+/// Whether a body on its feet ([[walker]]) centred at `pos` (box `half`) is in any of `solids`: deeper
+/// than rounding past one of their surfaces.
+pub fn embedded(pos: ig.math.Vec3, half: ig.math.Vec3, walkable: f32, solids: [ig.spatial.Hull]) -> bool {
+    Nearby.all().holds(ig.math.Aabb.from_center(pos, half), pos, walker(half, walkable), solids)
+}
+
+/// Whether a body on its feet fits at `pos`: in none of `solids` ([[embedded]]).
+pub fn fits(pos: ig.math.Vec3, half: ig.math.Vec3, walkable: f32, solids: [ig.spatial.Hull]) -> bool { !embedded(pos, half, walkable, solids) }
+
+/// How far a probe reaches from its centre along each axis.
+@inline
+fn extent(probe: ig.spatial.Probe) -> ig.math.Vec3 {
+    match probe {
+        .Point => ig.math.Vec3.ZERO,
+        .Ball(r) => ig.math.Vec3.splat(r),
+        .Box(half) => half,
+        .Walker { half, .. } => half,
+    }
+}
+
+/// A jump's arc over level ground ([[jump_arc]]).
+@derive(Copy, Eq, Show)
+pub struct JumpArc {
+    /// How high it rises over where it took off, metres.
+    pub apex: f32
+    /// How long it rises, seconds.
+    pub rising: f32
+    /// How long until it is back down at the height it took off from, seconds.
+    pub airborne: f32
+}
+
+/// The arc of a body leaving level ground at `speed` upward (m/s), pulled down by
+/// `gravity(vertical_speed)` (m/s²: it may change over the arc, a heavier fall, a hang at the apex), flown
+/// as [[move_character]] flies it: every `dt`, gravity first, then the motion. A game measures its jump
+/// with it (how high a ledge, how long the time to act in the air) so its world can be built to that
+/// measure; with no gravity pulling it down it never lands (a minute).
+pub fn jump_arc(speed: f32, gravity: f32 -> f32, dt: f32) -> JumpArc {
+    let vy = speed
+    let y: f32 = 0.0
+    let arc = JumpArc { apex: 0.0, rising: 0.0, airborne: 0.0 }
+    while arc.airborne < 60.0 {
+        vy -= gravity(vy) * dt
+        y += vy * dt
+        arc.airborne += dt
+        if y > arc.apex {
+            arc.apex = y
+            arc.rising = arc.airborne
+        }
+        if y <= 0.0 { break }
+    }
+    arc
+}
+
+/// Solve the low ballistic arc, compensated for gravity-before-motion integration. Returns a best-effort
+/// launch, and false when the target is out of range.
+pub fn throw_velocity(from: ig.math.Vec3, to: ig.math.Vec3, speed: f32, gravity: f32, dt: f32) -> (ig.math.Vec3, bool) {
+    let delta = to.sub(from)
+    let flat = delta.horizontal()
+    let x = flat.length()
+    // Straight up or down.
+    let direction = ig.math.Vec3.ZERO
+    let sin: f32 = if delta.y >= 0.0 { 1.0 } else { -1.0 }
+    let cos: f32 = 0.0
+    let reachable = true
+    if !(x < 1e-3) {
+        let v2 = speed * speed
+        let discriminant = v2 * v2 - gravity * (gravity * x * x + 2.0 * delta.y * v2)
+        let tan: f32 = 1.0
+        if gravity <= 0.0 {
+            tan = delta.y / x
+        } else if discriminant >= 0.0 {
+            tan = (v2 - discriminant.sqrt()) / (gravity * x)
+        } else {
+            reachable = false
+        }
+        cos = 1.0 / (1.0 + tan * tan).sqrt()
+        sin = tan * cos
+        direction = flat.scale(1.0 / x)
+    }
+    (direction.scale(speed * cos).add(ig.math.Vec3.UP.scale(speed * sin + gravity * dt * 0.5)), reachable)
+}
+
+/// Constrain a body to planar bounds (`[x0, z0, x1, z1]`), stopping velocity into the boundary.
+pub fn keep_inside(mut body: Body, bounds: [f32; 4]) {
+    for side in 0..2 {
+        let axis = side * 2
+        let low = bounds[side] + body.half.axis(axis)
+        let high = bounds[side + 2] - body.half.axis(axis)
+        let p = body.pos.axis(axis)
+        if p < low || p > high {
+            body.pos = body.pos.with_axis(axis, p.clamp(low, high))
+            body.vel = body.vel.with_axis(axis, 0.0)
+        }
+    }
+}
+
+/// An upright cylindrical obstacle, with the caller's stable item id.
+@derive(Copy, Eq, Show)
+pub struct Cylinder { pub item: u32, pub x: f32, pub y: f32, pub z: f32, pub radius: f32, pub height: f32 }
+
+/// Resolve one cylindrical contact; return whether the body overlapped it.
+pub fn resolve_cylinder(mut body: Body, f: Cylinder, reach: f32, bounce: f32) -> bool {
+    if body.pos.y - body.half.y >= f.y + f.height || body.pos.y + body.half.y <= f.y { return false }
+    let r = f.radius + reach
+    let (dx, dz) = (body.pos.x - f.x, body.pos.z - f.z)
+    let d = (dx * dx + dz * dz).sqrt()
+    if d >= r { return false }
+    let (nx, nz): (f32, f32) = if d > 1e-6 { (dx / d, dz / d) } else { (1.0, 0.0) }
+    body.pos.x = f.x + nx * r
+    body.pos.z = f.z + nz * r
+    let into = body.vel.x * nx + body.vel.z * nz
+    if into < 0.0 {
+        body.vel.x -= into * nx * (1.0 + bounce)
+        body.vel.z -= into * nz * (1.0 + bounce)
+    }
+    true
+}
+
+/// Parameters of the surface selected by the host as support.
+@derive(Copy)
+pub struct Support {
+    pub height: f32
+    /// How much it rises a metre along x and z.
+    pub gradient: (f32, f32)
+    pub max_slope: f32
+    /// Some host-selected surfaces permit standing regardless of slope.
+    pub ignore_slope: bool = false
+    /// Caller-owned flags added when supported by this surface.
+    pub flags: u32 = 0
+}
+
+/// Whether a move encounters a slope too steep to ascend.
+pub fn slope_blocks(body: Body, before: ig.math.Vec3, here: f32, ahead: f32, max_slope: f32, tolerance: f32) -> bool {
+    let feet = body.pos.y - body.half.y
+    !(ahead - feet <= tolerance) && ahead - here > max_slope * body.pos.sub(before).horizontal().length()
+}
+
+/// Snap onto support, or slide on a surface too steep to stand on: down it, and nothing the body does
+/// (steering up it, in the air) takes it up it, so it never hangs there off its feet.
+pub fn stand_on_surface(mut body: Body, was_grounded: bool, support: Support, gravity: f32, dt: f32, snap: f32) {
+    let gap = body.pos.y - body.half.y - support.height
+    let (gx, gz) = support.gradient
+    let steepness = gx * gx + gz * gz
+    let steep = !support.ignore_slope && steepness > support.max_slope * support.max_slope
+    // On a surface too steep to stand on, not rising off it, it is held to it as it slides, as one on its
+    // feet is held to the ground: never hopping down it a tick in the air at a time.
+    if !(gap < 0.0 || ((was_grounded || steep) && body.vel.y <= 0.0 && gap < snap)) { return }
+    body.pos.y = support.height + body.half.y
+    body.flags &= ~Body.JUMPING
+    if body.vel.y < 0.0 { body.vel.y = 0.0 }
+    if !steep {
+        body.flags |= Body.GROUNDED | support.flags
+        return
+    }
+    let g = steepness.sqrt()
+    let (ux, uz) = (gx / g, gz / g)
+    let up_it = body.vel.x * ux + body.vel.z * uz
+    if up_it > 0.0 {
+        body.vel.x -= ux * up_it
+        body.vel.z -= uz * up_it
+    }
+    body.vel.x -= gx * gravity * dt
+    body.vel.z -= gz * gravity * dt
+}

@@ -362,7 +362,7 @@ pub enum ClientMsg<C> {
     /// [`check_password`] allows), and its character goes by `name` too. Answered by
     /// [`ServerMsg::Secured`], which ends the connection (the client signs in again with its
     /// token, as the character it played), or [`ServerMsg::NotSecured`], which does not.
-    Secure { name: String, password: String },
+    Secure { name: String, password: Secret },
 }
 
 /// What a client asks about screenings ([`ClientMsg::Screen`]).
@@ -432,6 +432,18 @@ pub enum Screening {
     Ended { why: String },
     /// Not started, and why (for people).
     Refused { why: String },
+}
+
+/// A password, token or ticket in a message: the text it is on the wire, and never printed
+/// (messages end up in logs).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("…")
+    }
 }
 
 /// Who is connecting.
@@ -530,7 +542,7 @@ pub enum ServerMsg {
         account: String,
         character: u64,
         name: String,
-        token: String,
+        token: Secret,
         /// The partition the client plays in, and its actor is in, until a `Moved`.
         partition: String,
         /// The account is provisional ([`Auth::Provisional`]): its token alone signs it in, until
@@ -544,7 +556,7 @@ pub enum ServerMsg {
     /// choice (that name is taken, that one is in play), empty if nothing did.
     Characters {
         account: String,
-        token: String,
+        token: Secret,
         characters: Vec<Character>,
         max: u32,
         why: String,
@@ -569,9 +581,9 @@ pub enum ServerMsg {
     /// only for a little while.
     Redirect {
         url: String,
-        ticket: String,
+        ticket: Secret,
         partition: String,
-        token: String,
+        token: Secret,
     },
     /// The connection is over; `reason` is for people, `kind` for programs.
     Refused {
@@ -614,7 +626,7 @@ pub enum ServerMsg {
     PlaceNeeded {
         account: String,
         character: u64,
-        token: String,
+        token: Secret,
         why: String,
     },
     /// The episodes there are to watch ([`ScreenAsk::List`]): live ones first, then replays,
@@ -645,7 +657,7 @@ pub enum ServerMsg {
     Secured {
         account: String,
         name: String,
-        token: String,
+        token: Secret,
     },
     /// The account was not secured, and `why` (for people): the name is taken or not allowed,
     /// the password too short, the account is no provisional one. Play goes on.

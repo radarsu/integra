@@ -1,0 +1,246 @@
+/// Brotli's quick way to its commands, qualities 5 to 9 (after Google's encoder, MIT): at each place
+/// the best copy among the last few with the same first bytes, taken unless the next place has one
+/// clearly better.
+namespace ig.codec
+
+/// How hard [[QuickSearch]] looks.
+@derive(Copy)
+priv struct QuickPlan {
+    /// Log2 of how many hashes there are, and of how many places each remembers.
+    bucket_bits: u32
+    block_bits: u32
+    /// How many of the sixteen distances derived from the last four are tried first.
+    recent: u64
+    /// After this many bytes without a copy the search begins to skip.
+    patience: u64
+    /// Whether it scores a copy as quality 9 does, which weighs lengths against distances more finely.
+    fine: bool
+    /// Bytes read to hash the first four, or the first five where the input is so long that four say
+    /// little.
+    reads: u64
+}
+
+priv fn quick_plan(quality: u32, window: u32, size: u64) -> QuickPlan {
+    let long = quality < 9 && size > 1 << 22 && window >= 19
+    QuickPlan {
+        bucket_bits: if quality < 7 && size <= 1 << 20 { 14 } else { 15 }
+        block_bits: quality - 1
+        recent: if quality < 7 { 4 } else if quality < 9 { 10 } else { 16 }
+        patience: if quality < 9 { 64 } else { 512 }
+        fine: quality >= 9
+        reads: if long { 8 } else { 4 }
+    }
+}
+
+/// The places each hash was last seen, and what was found of the dictionary.
+priv struct QuickSearch {
+    plan: QuickPlan
+    many: Vec<u32>
+    places: Vec<u32>
+    words: WordHash
+    lookups: u64 = 0
+    word_hits: u64 = 0
+}
+
+priv fn quick_search(plan: QuickPlan) -> QuickSearch {
+    QuickSearch {
+        plan
+        many: Vec.filled(1 << plan.bucket_bits.to_u64(), 0u32)
+        places: Vec.filled(1 << (plan.bucket_bits + plan.block_bits).to_u64(), 0u32)
+        words: word_hash()
+    }
+}
+
+/// A copy and what it is worth.
+@derive(Copy)
+priv struct QuickCopy { length: u64, coded: u64, distance: u64, score: u64 }
+
+/// What no copy scores less than.
+priv const WORTH_IT: u64 = 2020
+/// How much better the next place's copy must be.
+priv const LAZY_GAIN: u64 = 175
+
+@inline
+priv fn hash_at(plan: QuickPlan, data: [u8], at: u64) -> u64 {
+    if plan.reads == 4 { return hash_4(std.bytes.load_u32_le(data, at), plan.bucket_bits) }
+    (std.bytes.load_u64_le(data, at) << 24).wrapping_mul(0x1fe3_5a7b_d357_9bd3) >> (64 - plan.bucket_bits.to_u64())
+}
+
+@inline
+priv fn remember(mut s: QuickSearch, data: [u8], at: u64) {
+    if at + s.plan.reads > data.len() { return }
+    let bucket = hash_at(s.plan, data, at)
+    let block: u64 = 1 << s.plan.block_bits.to_u64()
+    s.places[(bucket << s.plan.block_bits.to_u64()) + (s.many[bucket].to_u64() & (block - 1))] = at.to_u32()
+    s.many[bucket] += 1
+}
+
+/// What quality 9 takes off for each of the short distances, in quarters.
+priv const FINE_SHORT: [u64; 16] =
+    [7740, 7585, 7563, 7553, 7587, 7587, 7584, 7584, 7581, 7581, 7575, 7575, 7565, 7565, 7555, 7555]
+
+/// The worth of a copy of `length` bytes from one of the short distances.
+@inline
+priv fn score_short(fine: bool, length: u64, short: u64) -> u64 {
+    if fine { return (FINE_SHORT[short] + 540 * length) >> 2 }
+    let score = 135 * length + 1935
+    if short == 0 { score } else { score - 39 - (0x1_ca10 >> (short & 14) & 14) }
+}
+
+@inline
+priv fn score_far(fine: bool, length: u64, distance: u64) -> u64 {
+    let far = 63 - distance.leading_zeros()
+    if fine { (7680 + 540 * length - 120 * far) >> 2 } else { 1920 + 135 * length - 30 * far }
+}
+
+/// The last four distances and the twelve near them, in the order of their symbols.
+priv fn near_distances(last: [u32; 4]) -> [i64; 16] {
+    let a = last[0].to_i64()
+    let b = last[1].to_i64()
+    [
+        a, b, last[2].to_i64(), last[3].to_i64(),
+        a - 1, a + 1, a - 2, a + 2, a - 3, a + 3, b - 1, b + 1, b - 2, b + 2, b - 3, b + 3,
+    ]
+}
+
+/// The best copy for the bytes at `at`, up to `most` of them, that beats `best`. Remembers `at`.
+@inline(never)
+priv fn find_copy(
+    mut s: QuickSearch, data: [u8], near: [i64; 16], at: u64, most: u64, reach: u64, floor: QuickCopy,
+) -> QuickCopy {
+    let best = floor
+    let fine = s.plan.fine
+    let end = at + most
+    let short: u64 = 0
+    while short < s.plan.recent {
+        let distance = near[short].to_u64()
+        let i = short
+        short += 1
+        // A distance of nothing or less is a very large one here.
+        if distance.wrapping_sub(1) >= reach { continue }
+        let from = at - distance
+        if at + best.length >= end || data[at + best.length] != data[from + best.length] { continue }
+        let length = common_length(data, from, at, most)
+        if length >= 3 || length == 2 && i < 2 {
+            let score = score_short(fine, length, i)
+            if score > best.score { best = QuickCopy { length, coded: length, distance, score } }
+        }
+    }
+    let bucket = hash_at(s.plan, data, at)
+    let block: u64 = 1 << s.plan.block_bits.to_u64()
+    let start = bucket * block
+    let many = s.many[bucket].to_u64()
+    let places = s.places.view_of()[start..start + block]
+    let oldest = if many > block { many - block } else { 0 }
+    let i = many
+    while i > oldest {
+        i -= 1
+        let from = places[i & (block - 1)].to_u64()
+        let distance = at - from
+        if distance > reach { break }
+        if at + best.length >= end || data[at + best.length] != data[from + best.length] { continue }
+        let length = common_length(data, from, at, most)
+        if length >= 4 {
+            let score = score_far(fine, length, distance)
+            if score > best.score { best = QuickCopy { length, coded: length, distance, score } }
+        }
+    }
+    s.places[start + (many & (block - 1))] = at.to_u32()
+    s.many[bucket] = (many + 1).to_u32()
+    if best.score == floor.score { find_word(mut s, data, at, most, reach, floor) } else { best }
+}
+
+/// The dictionary word for the bytes at `at` that beats `floor`, whole or with its end off.
+priv fn find_word(mut s: QuickSearch, data: [u8], at: u64, most: u64, reach: u64, floor: QuickCopy) -> QuickCopy {
+    let best = floor
+    // Data that is not text finds no words and need not go on asking.
+    if s.word_hits < s.lookups >> 7 { return best }
+    let hash = hash_4(std.bytes.load_u32_le(data, at), WORD_HASH_BITS) * 2
+    for slot in 0u64..2 {
+        let entry = s.words.slots[hash + slot].to_u64()
+        s.lookups += 1
+        if entry == 0 { continue }
+        let length = entry & 31
+        let index = entry >> 5
+        if length > most { continue }
+        let letters = word_start(length, index)
+        let same: u64 = 0
+        while same < length && WORDS[letters + same] == data[at + same] { same += 1 }
+        if same == 0 || same + 10 <= length { continue }
+        let form = SHORTENED[length - same].to_u64()
+        let distance = reach + 1 + index + (form << WORD_BITS[length].to_u64())
+        let score = score_far(s.plan.fine, same, distance)
+        if score < best.score { continue }
+        s.word_hits += 1
+        best = QuickCopy { length: same, coded: length, distance, score }
+    }
+    best
+}
+
+/// The symbol of a distance where the last ones or their neighbours say it, else the distance and 15.
+priv fn distance_code(distance: u64, last: [u32; 4]) -> u64 {
+    if distance == last[0].to_u64() { return 0 }
+    if distance == last[1].to_u64() { return 1 }
+    let from_first = (distance + 3).wrapping_sub(last[0].to_u64())
+    let from_second = (distance + 3).wrapping_sub(last[1].to_u64())
+    if from_first < 7 { return 0x975_0468 >> (4 * from_first) & 15 }
+    if from_second < 7 { return 0xfdb_1ace >> (4 * from_second) & 15 }
+    if distance == last[2].to_u64() { return 2 }
+    if distance == last[3].to_u64() { return 3 }
+    distance + 15
+}
+
+/// Adds the commands for the `size` bytes of `data` from `start` on to `step`.
+priv fn quick_commands(mut s: QuickSearch, data: [u8], start: u64, size: u64, window: u32, mut step: Commands) {
+    let farthest = (1u64 << window.to_u64()) - WINDOW_GAP
+    let end = start + size
+    // What the hash cannot reach at the end stays literals.
+    let search_end = if data.len() < s.plan.reads { 0 } else { std.num.min(end, data.len() - s.plan.reads + 1) }
+    let patience = s.plan.patience
+    let at = start
+    let literals = step.literals_left
+    let skip_from = at + patience
+    let near = near_distances(step.last)
+    let nothing = QuickCopy { length: 0, coded: 0, distance: 0, score: WORTH_IT }
+    while at + 4 < end && at < search_end {
+        let best = find_copy(mut s, data, near, at, end - at, std.num.min(at, farthest), nothing)
+        if best.score <= WORTH_IT {
+            literals += 1
+            at += 1
+            if at > skip_from {
+                // Data without copies: look at fewer places, and at fewer still later on.
+                let stride: u64 = if at > skip_from + 4 * patience { 4 } else { 2 }
+                let until = std.num.min(at + 4 * stride, if end > 4 { end - 4 } else { 0 })
+                while at < until {
+                    remember(mut s, data, at)
+                    at += stride
+                    literals += stride
+                }
+            }
+            continue
+        }
+        let delays: u64 = 0
+        while delays < 4 && at + 5 < end && at + 1 < search_end {
+            let next = find_copy(mut s, data, near, at + 1, end - at - 1, std.num.min(at + 1, farthest), nothing)
+            if next.score < best.score + LAZY_GAIN { break }
+            at += 1
+            literals += 1
+            delays += 1
+            best = next
+        }
+        skip_from = at + 2 * best.length + patience
+        let code = best.distance + 15
+        if best.distance <= std.num.min(at, farthest) {
+            code = distance_code(best.distance, step.last)
+            if code > 0 {
+                step.last = [best.distance.to_u32(), step.last[0], step.last[1], step.last[2]]
+                near = near_distances(step.last)
+            }
+        }
+        push_command(mut step, literals, best.length, best.coded, code)
+        literals = 0
+        for i in at + 2..std.num.min(at + best.length, search_end) { remember(mut s, data, i) }
+        at += best.length
+    }
+    step.literals_left = literals + end - at
+}

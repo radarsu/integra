@@ -1,0 +1,198 @@
+/// Hair at bake: the scalp fitted around the head, the cards (strand hair: the scalp cap) and the groom, combed, with
+/// their centres of rotation and strand textures.
+namespace ig.model
+
+/// The most cards one model's hair may have before its author hears of it.
+priv const MAX_CARDS: u64 = 6000
+/// How far off the skin roots and the cap sit, and from how far they are drawn onto it (metres).
+priv const SKIN_GAP: f32 = 0.0003
+priv const SKIN_REACH: f32 = 0.05
+/// How far (metres) strand directions are averaged over by [[comb_strands]].
+priv const COMB_RADIUS: f32 = 0.045
+
+/// What baking hair adds to a model's report.
+@derive(Eq, Show, Default)
+pub struct HairStats {
+    pub cards: u64 = 0
+    pub triangles: u64 = 0
+    /// Strands the groom grows (strand hair).
+    pub strands: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+/// Hair baked for a model: cards to append to its vertices (`uv` local to their strand region, 0..1 across it) and the
+/// strand texture regions they sample, which baking places in the model's atlas with its other images.
+pub struct BakedHair {
+    /// Strand hair: the locks to grow strands around (cards then hold only the scalp cap).
+    pub groom: Option<Groom>
+    pub vertices: Vec<Vertex>
+    /// Indices into `vertices`.
+    pub indices: Vec<u32>
+    /// Per vertex, its region in `regions`.
+    pub vertex_regions: Vec<u32>
+    pub regions: Vec<Region>
+    pub stats: HairStats
+}
+
+/// Bake `hair` for a model around `head` (the imported mesh's vertices). `gear` is the signed distance (negative
+/// inside) of what is worn on the hair's bone (a headband, its plate, a mask): strand hair is pressed under it.
+/// `other` is that of what is worn elsewhere (a collar, a scarf): locks rest on it rather than pass through. `hooded`:
+/// what the head wears is a hood over it all, which every lock passes under, whatever its group says (and those wholly
+/// under it are left out: a ponytail under a hood is not grown).
+pub fn bake_hair(
+    asked: Hair,
+    head: [Vertex],
+    gear: (ig.math.Vec3) -> f32,
+    other: (ig.math.Vec3) -> f32,
+    hooded: bool,
+) -> BakedHair {
+    let hair = asked.clone()
+    hair.scalp = fit_scalp(hair, head)
+    let reach = hair.scalp.r.max_element() * 3.0
+    let points: Vec<ig.math.Vec3> = []
+    let normals: Vec<ig.math.Vec3> = []
+    for v in head {
+        if v.position.sub(hair.scalp.c).length() >= reach { continue }
+        points.push(v.position)
+        normals.push(v.normal)
+    }
+    let around = HairHead { scalp: hair.scalp, surface: HeadSurface.new(points, normals, 0.02) }
+    let cards = HairCards {}
+    if hair.cap { add_cap(mut cards, hair, around) }
+    let groom: Option<Groom> = .None
+    if hair.render == .Cards {
+        for g in hair_guides(hair, around) { add_strips(mut cards, hair, g) }
+    } else {
+        let cover = cover_of(hair.scalp, { p => gear(p) }, around.surface)
+        if cover is .Some(c) { around.skull = .Some(cover_shell(c, hair.scalp)) }
+        let guides = hair_guides(hair, around)
+        for g in mut guides {
+            root_on_skin(mut g.points, around.surface)
+            for j in 1..g.points.len() { g.points[j] = rest_on({ p => other(p) }, g.points[j], 0.003) }
+        }
+        // The cap lies on the skull, not on the ellipsoid (well off it at the temples), and is pressed under what
+        // is worn with the rest of the hair.
+        for v in mut cards.vertices {
+            v.position = if around.skull is .Some(shell) {
+                press_hair(shell, onto_skin(shell, v.position, SKIN_GAP), false)
+            } else {
+                around.surface.settle(v.position, SKIN_GAP, SKIN_REACH)
+            }
+        }
+        groom = .Some(groom_of(hair, guides, cover, around.skull, hooded))
+    }
+    let stats = HairStats { cards: cards.cards, triangles: cards.indices.len() / 3 }
+    if groom is .Some(g) { stats.strands = g.strand_count() }
+    if stats.cards > MAX_CARDS {
+        stats.warnings.push("hair: ${stats.cards} cards; more than $MAX_CARDS is costly to draw")
+    }
+    let vertices = cards.vertices
+    comb_strands(mut vertices, COMB_RADIUS)
+    turn_cards(mut vertices, cards.indices)
+    BakedHair {
+        groom,
+        vertices,
+        indices: cards.indices,
+        vertex_regions: cards.regions,
+        // One strand texture region per distinct colour pair.
+        regions: [strand_region(hair, p) for p in hair_palettes(hair)],
+        stats,
+    }
+}
+
+/// Centres of rotation over the cards themselves: a lock whose tip follows a secondary bone bends about where its
+/// blend happens rather than collapsing (linear blending) or bulging.
+priv fn turn_cards(mut vertices: [Vertex], indices: [u32]) {
+    let positions = [v.position for v in vertices]
+    let weights: Vec<Vec<Influence>> = Vec.with_capacity(vertices.len())
+    for v in vertices {
+        let own: Vec<Influence> = []
+        for k in 0u64..4 {
+            if v.weights[k] == 0 { continue }
+            own.push(Influence { bone: v.joints[k].to_u64(), weight: v.weights[k].to_f32() / 255.0 })
+        }
+        weights.push(own)
+    }
+    let triangles: Vec<ig.math.Triangle> = Vec.from_fn(indices.len() / 3, { t =>
+        ig.math.Triangle { a: indices[t * 3], b: indices[t * 3 + 1], c: indices[t * 3 + 2] }
+    })
+    let centres = centres_of_rotation(positions, weights, triangles)
+    for i in 0..vertices.len() { vertices[i].centre = centres[i] }
+}
+
+/// Move a lock's root onto the skin under it, and the start of the lock with it (fading over its first couple of
+/// centimetres): hair grows from the skull, and the scalp's ellipsoid stands well off it at the temples (roots on it
+/// would float, a hard edge in the air).
+priv fn root_on_skin(mut points: [ig.math.Vec3], surface: HeadSurface) {
+    if points.is_empty() { return }
+    let shift = surface.settle(points[0], SKIN_GAP, SKIN_REACH).sub(points[0])
+    if shift.length() < 1e-6 { return }
+    let run = 0.0f32
+    for j in 0..points.len() {
+        if j > 0 { run += points[j].sub(points[j - 1]).length() }
+        points[j] = points[j].add_scaled(shift, 1.0 - ig.math.smoothstep(0.0, 0.025, run))
+    }
+}
+
+/// `p` moved out of the surface `distance` describes (signed, negative inside) until `gap` above it, along its
+/// gradient.
+priv fn rest_on(distance: (ig.math.Vec3) -> f32, p: ig.math.Vec3, gap: f32) -> ig.math.Vec3 {
+    let d = distance(p)
+    if d >= gap { return p }
+    let x = ig.math.Vec3.X.scale(0.001)
+    let y = ig.math.Vec3.UP.scale(0.001)
+    let z = ig.math.Vec3.Z.scale(0.001)
+    let g = ig.math.vec3(
+        distance(p.add(x)) - distance(p.sub(x)),
+        distance(p.add(y)) - distance(p.sub(y)),
+        distance(p.add(z)) - distance(p.sub(z)),
+    )
+    if g.length() < 1e-9 { p } else { p.add_scaled(g.normalize_or_zero(), gap - d) }
+}
+
+/// Comb the strands: every card vertex's strand direction (its tangent) becomes the weighted average of the directions
+/// around it within `radius`. Highlights run across strands, so where neighbouring cards point a little differently each
+/// would catch the light on its own and the hair reads as a patchwork of strips; combed, the highlight runs across the
+/// head as one band, while the strand texture still breaks it into strands. Tails and partings keep their own direction:
+/// only directions within 60° of each other are averaged.
+priv fn comb_strands(mut vertices: [Vertex], radius: f32) {
+    let positions = [v.position for v in vertices]
+    let tangents = [ig.math.vec3(v.tangent.x, v.tangent.y, v.tangent.z) for v in vertices]
+    let grid = cells_of(positions, radius)
+    for i in 0..vertices.len() {
+        let p = positions[i]
+        let own = tangents[i]
+        let sum = ig.math.Vec3.ZERO
+        cells_around(grid, p) { j =>
+            let d = positions[j].sub(p).length()
+            let alike = own.dot(tangents[j])
+            if d < radius && alike > 0.5 {
+                let near = 1.0 - d / radius
+                sum = sum.add_scaled(tangents[j], near * near * alike)
+            }
+        }
+        if sum.length() <= 1e-6 { continue }
+        let t = sum.normalize_or_zero()
+        vertices[i].tangent = ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: vertices[i].tangent.w }
+    }
+}
+
+/// Grow the scalp until the head's surface inside the hairline (vertices skinned to the hair's bone) is inside it, plus
+/// a few millimetres, so cards never cut into the skull.
+priv fn fit_scalp(hair: Hair, head: [Vertex]) -> Scalp {
+    let s = hair.scalp
+    let norms: Vec<f32> = []
+    for v in head {
+        let bound = false
+        for k in 0u64..4 { bound = bound || (v.joints[k].to_u64() == hair.bone && v.weights[k] > 128) }
+        if !bound { continue }
+        let q = v.position.sub(s.c).div(s.r)
+        let d = q.normalize_or_zero()
+        if q.length() < 1e-6 || libm_asin(d.y) < s.hairline_elevation(d) - 0.05 { continue }
+        norms.push(q.length())
+    }
+    // The 98th percentile, not the maximum: ears poking out may show through the hair.
+    norms.sort_by { a, b => a.cmp(b) }
+    let grown = if norms.is_empty() { 1.0 } else { norms[norms.len() * 98 / 100].max(1.0) }
+    Scalp { c: s.c, r: s.r.scale(grown.min(1.35)).add(ig.math.Vec3.splat(0.003)), hairline: s.hairline }
+}

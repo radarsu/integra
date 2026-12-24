@@ -1,0 +1,452 @@
+/// Cloth simulated, one state per drawn instance: small-step XPBD in world space, so walking, turning and
+/// jumping move the pins and the cloth trails behind them. A fixed substep with one constraint pass each
+/// (collisions last, so they win), pins and colliders interpolated across the frame, gravity, drag against
+/// the air across the cloth (so it billows), damping. A teleport (or the first step) puts every particle
+/// where skinning puts it. Presentation only: nothing here touches the simulation of the game.
+namespace ig.model
+
+/// Seconds per substep: 120 a second (two a frame at 60 fps), one constraint pass each.
+pub const CLOTH_SUBSTEP: f32 = 1.0 / 120.0
+/// The most substeps one [[ClothState.step]] takes (a longer frame drops the rest of its time).
+priv const MAX_SUBSTEPS: u32 = 8
+/// Pins moving further than this (metres) in one step are a teleport: the cloth starts over.
+priv const TELEPORT: f32 = 1.5
+/// Fastest a particle may move, m/s.
+priv const MAX_SPEED: f32 = 40.0
+/// Drag per second for drag 1 on 1 kg/m² cloth, per m/s of air across it.
+priv const DRAG: f32 = 2.0
+priv const GRAVITY: f32 = 9.81
+
+/// What a state has done, for profiling.
+@derive(Copy, Eq, Show, Default)
+pub struct ClothStats { pub steps: u64 = 0, pub substeps: u64 = 0, pub resets: u64 = 0 }
+
+/// One drawn instance's cloth, simulated.
+@derive(Eq, Show)
+pub struct ClothState {
+    /// Particles, world space: where they are, how fast they go and where they were a substep ago.
+    x: Vec<ig.math.Vec3>
+    v: Vec<ig.math.Vec3>
+    prev: Vec<ig.math.Vec3>
+    /// Where skinning puts each particle (world), at the last step and at this one.
+    goal_from: Vec<ig.math.Vec3>
+    goal_to: Vec<ig.math.Vec3>
+    normals: Vec<ig.math.Vec3>
+    /// Colliders placed (world), at the last step and at this one, and where they are this substep.
+    placed_from: Vec<Placed>
+    placed_to: Vec<Placed>
+    live: Vec<LiveCollider>
+    /// Per particle, 1 / mass (0 for a pin): apart from the rest of it, so the constraints read little memory.
+    inv_mass: Vec<f32>
+    /// Per particle, the sides it keeps to of the thin boxes in its slots (as [[Particle.sides]]).
+    sides: Vec<u8>
+    /// Model → world at the last step.
+    transform: Rigid = Rigid.IDENTITY
+    /// Per particle, for [[ClothState.write]]: its frame in model space.
+    worn: Vec<WornFrame>
+    /// Time not yet simulated.
+    clock: f32 = 0.0
+    started: bool = false
+    pub stats: ClothStats = ClothStats {}
+}
+
+/// A particle posed, in model space: where it is, its tangent frame, half its piece's thickness.
+@derive(Copy, Eq, Show, Default)
+priv struct WornFrame {
+    at: ig.math.Vec3 = ig.math.Vec3.ZERO
+    x: ig.math.Vec3 = ig.math.Vec3.ZERO
+    y: ig.math.Vec3 = ig.math.Vec3.ZERO
+    z: ig.math.Vec3 = ig.math.Vec3.ZERO
+    half: f32 = 0.0
+}
+
+/// A collider placed in the world: a capsule's ends (`a`, `b`), or a shape's centre (`a`) and rotation.
+@derive(Copy, Eq, Show, Default)
+priv struct Placed {
+    a: ig.math.Vec3 = ig.math.Vec3.ZERO
+    b: ig.math.Vec3 = ig.math.Vec3.ZERO
+    rotation: Quat = Quat.IDENTITY
+}
+
+/// A collider at one substep, ready to push particles out of.
+@derive(Copy, Eq, Show)
+priv enum LiveCollider {
+    /// Start, axis, 1 / axis², radius at the start and its change along the axis.
+    Capsule { a: ig.math.Vec3, ab: ig.math.Vec3, inv: f32, ra: f32, dr: f32 }
+    Box { c: ig.math.Vec3, axes: Axes, core: ig.math.Vec3, round: f32, thin: bool }
+    Ellipsoid { c: ig.math.Vec3, axes: Axes, r: ig.math.Vec3 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Axes { x: ig.math.Vec3, y: ig.math.Vec3, z: ig.math.Vec3 }
+
+@inline
+priv fn Axes.of(q: Quat) -> Axes {
+    Axes { x: q.rotate(ig.math.Vec3.X), y: q.rotate(ig.math.Vec3.UP), z: q.rotate(ig.math.Vec3.Z) }
+}
+
+/// `d` along the axes, and a place given along them.
+@inline priv fn Axes.into(a: Axes, d: ig.math.Vec3) -> ig.math.Vec3 { ig.math.vec3(d.dot(a.x), d.dot(a.y), d.dot(a.z)) }
+@inline
+priv fn Axes.out_of(a: Axes, c: ig.math.Vec3, q: ig.math.Vec3) -> ig.math.Vec3 {
+    c.on(a.x, q.x, a.y, q.y).add_scaled(a.z, q.z)
+}
+
+pub fn ClothState.new(cloth: Cloth) -> ClothState {
+    let still: Vec<ig.math.Vec3> = Vec.filled(cloth.particles.len(), ig.math.Vec3.ZERO)
+    let placed: Vec<Placed> = Vec.filled(cloth.colliders.len(), Placed {})
+    ClothState {
+        x: still.clone(),
+        v: still.clone(),
+        prev: still.clone(),
+        goal_from: still.clone(),
+        goal_to: still,
+        normals: Vec.filled(cloth.particles.len(), ig.math.Vec3.UP),
+        placed_from: placed.clone(),
+        placed_to: placed,
+        live: Vec.filled(cloth.colliders.len(), LiveCollider.Ellipsoid {
+            c: ig.math.Vec3.ZERO, axes: Axes.of(Quat.IDENTITY), r: ig.math.Vec3.ZERO,
+        }),
+        inv_mass: [p.inv_mass for p in cloth.particles],
+        sides: [p.sides for p in cloth.particles],
+        worn: Vec.filled(cloth.particles.len(), WornFrame {}),
+    }
+}
+
+/// Start over at the next step: every particle where skinning puts it, at rest.
+pub fn ClothState.reset(mut s: ClothState) { s.started = false }
+
+/// Particles, world space.
+@inline pub fn ClothState.positions(s: ClothState) -> [ig.math.Vec3] { s.x.view_of() }
+
+/// Advance by `dt` seconds to a new pose: `bones` the per-bone transforms the renderer gets (rest → posed,
+/// model space: [[Pose.skinning_into]]), `transform` the model's placement (model → world), `wind` the air's
+/// velocity (m/s, world).
+pub fn ClothState.step(mut s: ClothState, cloth: Cloth, bones: [Rigid], transform: Rigid, dt: f32, wind: ig.math.Vec3) {
+    if cloth.particles.len() != s.x.len() { s = ClothState.new(cloth) }
+    s.stats.steps += 1
+    s.transform = transform
+    let jumped = s.aim(cloth, bones, transform)
+    if !s.started || jumped || !s.x.all({ p => p.is_finite() }) {
+        let _n = std.slice.copy_from(mut s.x, s.goal_to)
+        let _n = std.slice.copy_from(mut s.prev, s.goal_to)
+        let _n = std.slice.copy_from(mut s.goal_from, s.goal_to)
+        let _n = std.slice.copy_from(mut s.placed_from, s.placed_to)
+        std.slice.fill(mut s.v, ig.math.Vec3.ZERO)
+        for i in 0..s.sides.len() {
+            s.sides[i] = cloth.particles[i].sides
+            s.inv_mass[i] = cloth.particles[i].inv_mass
+        }
+        s.started = true
+        s.clock = 0.0
+        s.stats.resets += 1
+        cloth.normals(s.x, mut s.normals)
+        if dt <= 0.0 { return }
+    }
+    s.clock += dt.max(0.0)
+    let whole = (s.clock / CLOTH_SUBSTEP).floor()
+    let n = if whole > MAX_SUBSTEPS.to_f32() { MAX_SUBSTEPS } else { whole.to_u32() }
+    s.clock = if whole > MAX_SUBSTEPS.to_f32() { 0.0 } else { s.clock - whole * CLOTH_SUBSTEP }
+    for k in 1..=n { s.substep(cloth, k.to_f32() / n.to_f32(), wind) }
+    s.stats.substeps += n.to_u64()
+    if n == 0 { return }
+    let _n = std.slice.copy_from(mut s.goal_from, s.goal_to)
+    let _n = std.slice.copy_from(mut s.placed_from, s.placed_to)
+    cloth.normals(s.x, mut s.normals)
+}
+
+/// Put the goals and colliders where this pose has them; whether a pin jumped there.
+///
+/// Pins are skinned exactly like the body under them; the rest only need a goal for their reach, which their
+/// strongest bone gives well enough (and far more cheaply).
+priv fn ClothState.aim(mut s: ClothState, cloth: Cloth, bones: [Rigid], transform: Rigid) -> bool {
+    let jumped = false
+    for i in 0..cloth.particles.len() {
+        let p = cloth.particles[i]
+        if p.inv_mass != 0.0 {
+            s.goal_to[i] = transform.apply(bone_of(bones, p.joints[0]).apply(p.rest))
+            continue
+        }
+        let goal = transform.apply(skin_point(bones, p.joints, p.weights, p.rest, p.centre, .CentreOfRotation))
+        s.goal_to[i] = goal
+        jumped = jumped || (s.started && s.goal_from[i].sub(goal).length() > TELEPORT)
+    }
+    for i in 0..cloth.colliders.len() {
+        let to_world = transform.then(bone_of(bones, cloth.colliders[i].bone))
+        s.placed_to[i] = match cloth.colliders[i].shape {
+            .Capsule { a, b, .. } => Placed { a: to_world.apply(a), b: to_world.apply(b) }
+            .Box { c, rotation, .. } => Placed { a: to_world.apply(c), rotation: to_world.rotation.mul(rotation) }
+            .Ellipsoid { c, rotation, .. } => Placed { a: to_world.apply(c), rotation: to_world.rotation.mul(rotation) }
+        }
+    }
+    jumped
+}
+
+/// One substep, `along` of the way (0..1] from the last step's pose to this one's.
+priv fn ClothState.substep(mut s: ClothState, cloth: Cloth, along: f32, wind: ig.math.Vec3) {
+    s.predict(cloth, along, wind)
+    hold_together(mut s.x, s.inv_mass, cloth.constraints)
+    s.place(cloth, along)
+    for piece in cloth.pieces {
+        let from = piece.start.to_u64()
+        let to = piece.end.to_u64()
+        let worn = cloth.particles.view_of()[from..to]
+        hold(mut s.x, from, worn, s.goal_from[from..to], s.goal_to[from..to], piece.params, along)
+        meet_live(mut s.x[from..to], mut s.sides[from..to], worn, s.normals[from..to], s.live, piece.params.thickness)
+    }
+    // Velocities from what the step did.
+    for i in 0..s.x.len() {
+        let v = s.x[i].sub(s.prev[i]).over(CLOTH_SUBSTEP)
+        let speed = v.length()
+        s.v[i] = if speed > MAX_SPEED { v.scale(MAX_SPEED / speed) } else { v }
+    }
+}
+
+/// Where the particles go on their own, pushed by the air and pulled down; the pins, where the pose has them.
+priv fn ClothState.predict(mut s: ClothState, cloth: Cloth, along: f32, wind: ig.math.Vec3) {
+    let h = CLOTH_SUBSTEP
+    for piece in cloth.pieces {
+        let p = piece.params
+        let drag = (p.drag * DRAG / p.mass * h).min(1.0)
+        let damping = (1.0 - p.damping * h).max(0.0)
+        let fall = -GRAVITY * (p.gravity * h)
+        for i in piece.start.to_u64()..piece.end.to_u64() {
+            let x = s.x[i]
+            s.prev[i] = x
+            if s.inv_mass[i] == 0.0 {
+                s.x[i] = s.goal_from[i].lerp(s.goal_to[i], along)
+                continue
+            }
+            let n = s.normals[i]
+            // Air pushes on the cloth's face, against its motion through the air.
+            let v = s.v[i]
+            let v = v.sub(n.scale(n.dot(v.sub(wind)) * drag)).scale(damping)
+            s.x[i] = x.add_scaled(ig.math.vec3(v.x + 0.0, v.y + fall, v.z + 0.0), h)
+        }
+    }
+}
+
+/// The constraints, in order from the pins outwards.
+priv fn hold_together(mut x: [ig.math.Vec3], inv_mass: [f32], constraints: [Constraint]) {
+    for c in constraints {
+        let a = c.a.to_u64()
+        let b = c.b.to_u64()
+        let wa = inv_mass[a]
+        let wb = inv_mass[b]
+        let xa = x[a]
+        let xb = x[b]
+        let d = xb.sub(xa)
+        let length = d.length()
+        if length < 1e-9 { continue }
+        let k = (length - c.rest) / length * c.stiffness / (wa + wb)
+        x[a] = xa.add_scaled(d, k * wa)
+        x[b] = xb.add_scaled(d, -k * wb)
+    }
+}
+
+/// Colliders where they are this substep.
+priv fn ClothState.place(mut s: ClothState, cloth: Cloth, along: f32) {
+    for i in 0..cloth.colliders.len() {
+        let from = s.placed_from[i]
+        let to = s.placed_to[i]
+        let c = from.a.lerp(to.a, along)
+        let shape = cloth.colliders[i].shape
+        s.live[i] = match shape {
+            .Capsule { ra, rb, .. } => {
+                let ab = from.b.lerp(to.b, along).sub(c)
+                .Capsule { a: c, ab, inv: 1.0 / ab.dot(ab).max(1e-12), ra, dr: rb - ra }
+            }
+            .Box { core, round, .. } => {
+                .Box { c, axes: Axes.of(from.rotation.nlerp(to.rotation, along)), core, round, thin: shape.thin() }
+            }
+            .Ellipsoid { r, .. } => .Ellipsoid { c, axes: Axes.of(from.rotation.nlerp(to.rotation, along)), r }
+        }
+    }
+}
+
+/// Keep a piece's particles (the first is `first` of `x`) near the pins they hang from and near where skinning alone
+/// would put them.
+priv fn hold(
+    mut x: [ig.math.Vec3],
+    first: u64,
+    particles: [Particle],
+    goal_from: [ig.math.Vec3],
+    goal_to: [ig.math.Vec3],
+    params: Params,
+    along: f32,
+) {
+    // Stretch the long-range attachments allow: none for stiff cloth.
+    let slack = 1.0 + (1.0 - params.stiffness) * 0.15
+    for i in 0..particles.len() {
+        if particles[i].inv_mass == 0.0 { continue }
+        let at = x[first + i]
+        let pin = x[particles[i].anchor.to_u64()]
+        let e = at.sub(pin)
+        let l2 = e.dot(e)
+        let most = particles[i].anchor_length * slack
+        if l2 > most * most { at = pin.add_scaled(e, most / l2.sqrt()) }
+        let reach = particles[i].reach
+        let goal = goal_from[i].lerp(goal_to[i], along)
+        let e = at.sub(goal)
+        let l2 = e.dot(e)
+        if l2 > reach * reach { at = goal.add_scaled(e, reach / l2.sqrt().max(1e-9)) }
+        x[first + i] = at
+    }
+}
+
+/// Push a piece's particles out of what they met. Last: nothing pulls cloth back into it.
+priv fn meet_live(
+    mut x: [ig.math.Vec3],
+    mut sides: [u8],
+    particles: [Particle],
+    normals: [ig.math.Vec3],
+    live: [LiveCollider],
+    thickness: f32,
+) {
+    for i in 0..particles.len() {
+        if particles[i].colliders[0] == NO_COLLIDER { continue }
+        let at = x[i]
+        let kept = sides[i]
+        for slot in 0u64..8 {
+            let k = particles[i].colliders[slot]
+            if k == NO_COLLIDER { break }
+            let bit = 1u8 << slot.to_u8()
+            let negative = kept & bit != 0
+            at = live[k.to_u64()].push(at, thickness, mut negative, normals[i])
+            kept = if negative { kept | bit } else { kept & ~bit }
+        }
+        x[i] = at
+        sides[i] = kept
+    }
+}
+
+/// `x` pushed out of the collider inflated by `t`, along `normal` when nothing better says which way.
+/// `negative`: for a thin box, the side (its −z) the particle keeps to: over the box's outline it is put back
+/// on that side, however far through it went; off the outline (past an edge or the tip) the side becomes the
+/// one it is on.
+@inline(always)
+priv fn LiveCollider.push(
+    l: LiveCollider,
+    x: ig.math.Vec3,
+    t: f32,
+    mut negative: bool,
+    normal: ig.math.Vec3,
+) -> ig.math.Vec3 {
+    match l {
+        .Capsule { a, ab, inv, ra, dr } => {
+            let s = (x.sub(a).dot(ab) * inv).clamp(0.0, 1.0)
+            let q = a.add_scaled(ab, s)
+            let r = ra + dr * s + t
+            let d = x.sub(q)
+            let d2 = d.dot(d)
+            if d2 >= r * r { return x }
+            let length = d2.sqrt()
+            q.add_scaled(if length > 1e-6 { d.over(length) } else { normal }, r)
+        }
+        .Ellipsoid { c, axes, r } => {
+            let q = axes.into(x.sub(c))
+            let r = r.add(ig.math.Vec3.splat(t))
+            let k0 = q.div(r).length()
+            if k0 >= 1.0 { return x }
+            // A step out along the gradient (by the estimated distance), then onto the surface.
+            let g = q.div(r.mul(r))
+            let k1 = g.length()
+            let q = if k1 < 1e-9 { ig.math.vec3(0.0, 0.0, r.z) } else { q.sub(g.scale(k0 * (k0 - 1.0) / (k1 * k1))) }
+            axes.out_of(c, q.over(q.div(r).length().max(1e-9)))
+        }
+        .Box { c, axes, core, round, thin } => {
+            let q = axes.into(x.sub(c))
+            let r = round + t
+            let side: f32 = if negative { -1.0 } else { 1.0 }
+            let over = thin && over_box(q, core, r)
+            let moved = false
+            if over && q.z * side <= 0.0 {
+                // Through it (or onto its plane): back on its side.
+                q.z = side * 1e-6
+                moved = true
+            }
+            let k = q.max(core.neg()).min(core)
+            let e = q.sub(k)
+            let e2 = e.dot(e)
+            if e2 <= 1e-12 {
+                // Inside its core: out through the nearest face (a thin box's: its side's).
+                let gap = core.sub(q.abs())
+                if thin || (gap.z <= gap.x && gap.z <= gap.y) {
+                    q.z = (if thin { side } else { sign(q.z) }) * (core.z + r)
+                } else if gap.y <= gap.x {
+                    q.y = sign(q.y) * (core.y + r)
+                } else {
+                    q.x = sign(q.x) * (core.x + r)
+                }
+                moved = true
+            } else if e2 < r * r {
+                q = k.add_scaled(e, r / e2.sqrt())
+                moved = true
+            }
+            if thin && !over && q.z != 0.0 { negative = q.z < 0.0 }
+            if moved { axes.out_of(c, q) } else { x }
+        }
+    }
+}
+
+/// The tangent of a vertex without texture coordinates.
+priv const UNSET: ig.math.Vec4 = ig.math.Vec4 {}
+
+/// The cloth's render vertices posed (model space, for the model's transform at the last step), from the
+/// model's own (`vertices`, all of them): what the renderer draws in place of those from
+/// [[Cloth.first_vertex]] on.
+pub fn ClothState.write(mut s: ClothState, cloth: Cloth, vertices: [Vertex], mut out: Vec<Vertex>) {
+    let first = std.num.min(cloth.first_vertex.to_u64(), vertices.len())
+    let count = vertices.len() - first
+    let posed = s.started && count >= cloth.render.len()
+    out.clear()
+    out.reserve(if posed { cloth.render.len() } else { count })
+    if !posed {
+        for i in first..vertices.len() { out.push(vertices[i]) }
+        return
+    }
+    let turn = s.transform.rotation.conjugate()
+    let inverse = Rigid {
+        rotation: turn,
+        translation: turn.rotate(s.transform.translation).add(ig.math.Vec3.ZERO).neg(),
+    }
+    for k in 0..s.worn.len() {
+        let p = cloth.particles[k]
+        let (x, y, z) = particle_axes(p, s.x, s.normals, k)
+        s.worn[k] = WornFrame {
+            at: inverse.apply(s.x[k]), x: turn.rotate(x), y: turn.rotate(y), z: turn.rotate(z),
+            half: cloth.pieces[p.piece.to_u64()].params.thickness * 0.5,
+        }
+    }
+    for i in 0..cloth.render.len() {
+        let r = cloth.render[i]
+        let w = s.worn[r.particle.to_u64()]
+        let v = vertices[first + i]
+        v.normal = if r.inner { w.z.neg() } else { w.z }
+        v.position = w.at.add_scaled(v.normal, w.half)
+        if v.tangent != UNSET {
+            let t = w.x.scale(r.tangent.x).add_scaled(w.y, r.tangent.y).add_scaled(w.z, r.tangent.z)
+            v.tangent = ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: v.tangent.w }
+        }
+        v.material |= CLOTH
+        out.push(v)
+    }
+}
+
+/// The particle's frame at `positions`: x towards its frame neighbour (square to the normal), y = z × x, z
+/// the normal.
+@inline
+priv fn particle_axes(
+    p: Particle,
+    positions: [ig.math.Vec3],
+    normals: [ig.math.Vec3],
+    i: u64,
+) -> (ig.math.Vec3, ig.math.Vec3, ig.math.Vec3) {
+    let z = normals[i]
+    let e = positions[p.frame.to_u64()].sub(positions[i]).scale(p.frame_sign)
+    let x = e.sub(z.scale(e.dot(z))).normalize_or_zero()
+    if x == ig.math.Vec3.ZERO {
+        x = z.cross(if z.y.abs() < 0.9 { ig.math.Vec3.UP } else { ig.math.Vec3.X }).normalize_or_zero()
+    }
+    (x, z.cross(x), z)
+}

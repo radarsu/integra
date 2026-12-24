@@ -673,8 +673,9 @@ pub struct MeshInstance {
     pub morphs: Vec<f32>,
     /// Per asset joint, the skeleton bone it binds to.
     pub bones: Vec<usize>,
-    /// Per asset material, the model material it draws with.
-    pub materials: Vec<u8>,
+    /// Per asset material, the model material it draws with; none for one never drawn (`hide`, and
+    /// no other use of it).
+    pub materials: Vec<Option<u8>>,
     /// Per asset material, the colour its texture is tinted to (average), if the recipe set one.
     pub tints: Vec<Option<[f32; 3]>>,
     /// Per asset material, an image replacing its base colour texture.

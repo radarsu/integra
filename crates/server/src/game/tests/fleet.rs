@@ -428,6 +428,29 @@ fn starting_over_erases_every_world() {
     crate::reset::erase(&missing).expect("nothing to erase");
 }
 
+#[test]
+fn starting_over_forgets_which_account_played_whom() {
+    let mut run = Run::new(&[("home", false)], None);
+    run.server.accounts.insert(5, 1);
+    run.fleet.to_sim(FromFleet::Push(ControlPush::Reset));
+    run.tick();
+    assert!(run.server.accounts.is_empty(), "characters are numbered anew: {:?}", run.server.accounts);
+}
+
+#[test]
+fn mail_to_other_nodes_counts_toward_what_a_partition_may_send_in_a_tick() {
+    let mut run = Run::new(&[("home", false), (toy::SINK, false)], None);
+    let mail = |to: &str, n: usize| vec![Message { to: to.into(), body: b"heard 1".to_vec() }; n];
+    // The last there is room for goes to the sink, here; then more than there is, to either.
+    let sent = [mail("elsewhere", Message::MAX_PER_TICK - 1), mail(toy::SINK, 2), mail("elsewhere", 2)].concat();
+    run.server.deliver_from(run.key("home"), sent);
+    let away =
+        std::iter::from_fn(|| run.requests.try_recv().ok()).filter(|r| matches!(r, ToFleet::Mail { .. })).count();
+    assert_eq!(away, Message::MAX_PER_TICK - 1);
+    run.tick();
+    assert_eq!(run.state(toy::SINK).heard, 1, "heard once");
+}
+
 /// Worlds holding a square this build cannot read (a meta of no store format).
 fn unfit_square(name: &str) -> TempDir {
     let worlds = TempDir::new(name);
@@ -478,7 +501,7 @@ fn traveller(name: &str) -> Traveller {
     Traveller {
         account: name.into(),
         account_id: 1,
-        token: "token".into(),
+        token: Secret("token".into()),
         admin: false,
         identity: 5,
         name: name.into(),
@@ -500,7 +523,7 @@ fn a_ticket_is_good_once_and_only_until_it_expires() {
         let (reply, answer) = oneshot::channel();
         run.server.admit(key, traveller(name), reply);
         match answer.blocking_recv() {
-            Ok(PeerReply::Admitted { ticket }) => ticket,
+            Ok(PeerReply::Admitted { ticket }) => ticket.0,
             other => panic!("not admitted: {other:?}"),
         }
     };

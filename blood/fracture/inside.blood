@@ -1,0 +1,407 @@
+/// The inside of a mesh's piece: its cell's faces where they lie inside the mesh, cut exactly to it.
+///
+/// Where a clipped triangle has an edge on a face of the cell (both its ends lie on it), that edge, turned
+/// about, is a stretch of the outline where the face meets the mesh. On each face the stretches are chained
+/// (by their ends, which are bit for bit the same) into closed outlines, or into chains running from one edge
+/// of the face to another. Walking the face's edges round from where a chain ends to where the next begins
+/// closes the outline along the face's own edges, and marks the corners passed inside the mesh, the rest
+/// outside. A face no chain reaches is wholly inside or outside: closed outlines say which (a hole in it means
+/// its edges are inside), else its corners shared with faces already known. The outlines, holes and all, are
+/// cut into triangles (`cap.blood`).
+namespace ig.fracture
+
+/// A stretch of the outline on face `face` of the cell (counted from its first), from `from` to `to`
+/// (counter-clockwise round the inside, seen from outside the cell), with the faces each end lies on, a bit
+/// each.
+@derive(Copy)
+priv struct Stretch { face: u32, from: ig.math.Vec3, to: ig.math.Vec3, from_on: u64, to_on: u64 }
+
+/// The stretch a stretch runs on into ([[NONE]]: none), whether one runs into it, and whether it is in a
+/// chain.
+@derive(Copy)
+priv struct Link { next: u32, led: bool, used: bool }
+
+/// Stretches on one face end to end: their points (`chain_points`), whether they close on themselves, the
+/// faces the first and last point lie on, and whether they are in a ring.
+@derive(Copy)
+priv struct Chain { face: u32, points: Run, closed: bool, first_on: u64, last_on: u64, walked: bool }
+
+/// Where on the edges of its face a chain starts or ends: the edge's index plus how far along it (0..1),
+/// counter-clockwise from the face's first corner.
+@derive(Copy)
+priv struct End { at: f32, starts: bool, chain: u32 }
+
+/// Where something of a cell lies: a face, a corner or the whole of it.
+@derive(Copy, Eq)
+priv enum Side {
+    Unknown
+    Inside
+    Outside
+    /// A face the mesh's outline crosses the edges of.
+    Crossed
+}
+
+/// Points on a face (`ring_points`): an outline round some of the inside, or a hole in it.
+@derive(Copy)
+priv struct Ring { face: u32, points: Run, hole: bool }
+
+/// A hole of the face being cut: its points, how far along +x they reach, and the outline round it.
+@derive(Copy)
+priv struct Hole { points: Run, reach: f32, outline: u32 }
+
+/// The inside of face `face`: its points and its triangles (three indices each into the cell's points).
+@derive(Copy)
+priv struct Cap { face: u32, points: Run, triangles: Run }
+
+/// One cell's inside, and the buffers it is worked out in.
+priv struct Inside {
+    /// What the cell's skin left on its faces.
+    stretches: Vec<Stretch> = []
+    links: Vec<Link> = []
+    chains: Vec<Chain> = []
+    chain_points: Vec<ig.math.Vec3> = []
+    ends: Vec<End> = []
+    rings: Vec<Ring> = []
+    ring_points: Vec<ig.math.Vec3> = []
+    corners: Vec<Side> = []
+    faces: Vec<Side> = []
+    outlines: Vec<Run> = []
+    holes: Vec<Hole> = []
+    ears: Ears = Ears {}
+    /// What comes out: each face's cap, their points (where, and in their face's own coordinates) and their
+    /// triangles.
+    caps: Vec<Cap> = []
+    points: Vec<ig.math.Vec3> = []
+    flat: Vec<ig.math.Vec2> = []
+    triangles: Vec<u32> = []
+    /// What faces the mesh's outline does not cross say of the cells across them: (the cell, inside).
+    facets: Vec<(u32, bool)> = []
+}
+
+/// Work out the inside of `cell` from `n.stretches`; what its faces wholly inside or outside say of the
+/// cells across them is added to `n.facets`.
+priv fn close_up(mut n: Inside, c: Cells, cell: Cell, eps: f32) {
+    n.caps.clear()
+    n.points.clear()
+    n.flat.clear()
+    n.triangles.clear()
+    n.chains.clear()
+    n.chain_points.clear()
+    n.rings.clear()
+    n.ring_points.clear()
+    n.stretches.sort_by({ a, b => std.Ord.cmp(a.face, b.face).then(order_of(a.from, b.from)) })
+    let from: u64 = 0
+    while from < n.stretches.len() {
+        let to = from
+        while to < n.stretches.len() && n.stretches[to].face == n.stretches[from].face { to += 1 }
+        chain_up(mut n, from, to)
+        from = to
+    }
+    sort_sides(mut n, c, cell, eps)
+    for k in cell.faces.from..cell.faces.to {
+        let tag = c.solid.faces[k.to_u64()].tag
+        if tag == OUTSIDE { continue }
+        let side = n.faces[(k - cell.faces.from).to_u64()]
+        if side != .Crossed { n.facets.push((tag, side == .Inside)) }
+    }
+    for k in 0..n.faces.len() { cap(mut n, c, cell, k.to_u32()) }
+}
+
+/// Any order that puts points at the same place, bit for bit, together.
+priv fn order_of(a: ig.math.Vec3, b: ig.math.Vec3) -> Ordering {
+    std.Ord.cmp(edge_key(a.x.to_bits(), a.y.to_bits()), edge_key(b.x.to_bits(), b.y.to_bits()))
+        .then(std.Ord.cmp(a.z.to_bits(), b.z.to_bits()))
+}
+
+/// Chain the stretches `from..to` (one face's, in order of where they begin).
+priv fn chain_up(mut n: Inside, from: u64, to: u64) {
+    n.links.clear()
+    for _ in from..to { n.links.push(Link { next: NONE, led: false, used: false }) }
+    for j in from..to {
+        let end = n.stretches[j].to
+        let after = std.slice.partition_point(n.stretches[from..to], { s => order_of(s.from, end) != .Greater })
+        if after > 0 && order_of(n.stretches[from + after - 1].from, end) == .Equal {
+            n.links[j - from].next = (after - 1).to_u32()
+            n.links[after - 1].led = true
+        }
+    }
+    // Open chains from their first stretch, then the closed ones.
+    for open in [true, false] {
+        for j in 0..to - from {
+            if n.links[j].used || (open && n.links[j].led) { continue }
+            let start = n.chain_points.len().to_u32()
+            let first = n.stretches[from + j]
+            n.chain_points.push(first.from)
+            let at = j
+            let closed = false
+            loop {
+                n.links[at].used = true
+                let next = n.links[at].next
+                closed = next.to_u64() == j
+                if closed { break }
+                n.chain_points.push(n.stretches[from + at].to)
+                if next == NONE || n.links[next.to_u64()].used { break }
+                at = next.to_u64()
+            }
+            let points = Run { from: start, to: n.chain_points.len().to_u32() }
+            n.chains.push(Chain {
+                face: first.face, points, closed,
+                first_on: first.from_on, last_on: n.stretches[from + at].to_on, walked: false,
+            })
+        }
+    }
+}
+
+/// Which faces and corners of the cell are inside the mesh, and the rings of the inside on its faces.
+priv fn sort_sides(mut n: Inside, c: Cells, cell: Cell, eps: f32) {
+    let base = cell.corners.from
+    n.corners.clear()
+    for _ in base..cell.corners.to { n.corners.push(.Unknown) }
+    n.faces.clear()
+    for _ in cell.faces.from..cell.faces.to { n.faces.push(.Unknown) }
+    let from: u64 = 0
+    while from < n.chains.len() {
+        let to = from
+        while to < n.chains.len() && n.chains[to].face == n.chains[from].face { to += 1 }
+        join_chains(mut n, c, cell, from, to, eps)
+        from = to
+    }
+    for k in 0..n.faces.len() {
+        if n.faces[k] == .Crossed { tell_corners(mut n.corners, ring_of(c.solid, face_of(c, cell, k)), base, .Outside) }
+    }
+    // Faces none crosses: as their closed outlines say (a hole: its edges are inside), else as their corners
+    // already known.
+    for r in n.rings {
+        let k = r.face.to_u64()
+        if n.faces[k] == .Unknown || (n.faces[k] == .Outside && r.hole) {
+            n.faces[k] = if r.hole { .Inside } else { .Outside }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for k in 0..n.faces.len() {
+            let ring = ring_of(c.solid, face_of(c, cell, k))
+            let side = n.faces[k]
+            if side == .Unknown {
+                for corner in ring {
+                    let known = n.corners[(corner - base).to_u64()]
+                    if known != .Unknown {
+                        n.faces[k] = known
+                        changed = true
+                        break
+                    }
+                }
+            } else if side != .Crossed && tell_corners(mut n.corners, ring, base, side) { changed = true }
+        }
+    }
+    // Still unknown: the skin closes within the cell, every face outside it.
+    for s in mut n.faces { if s == .Unknown { s = .Outside } }
+}
+
+/// The corners of `ring` not known yet are on `side`; whether there were any.
+priv fn tell_corners(mut corners: Vec<Side>, ring: [u32], base: u32, side: Side) -> bool {
+    let told = false
+    for c in ring {
+        if corners[(c - base).to_u64()] == .Unknown {
+            corners[(c - base).to_u64()] = side
+            told = true
+        }
+    }
+    told
+}
+
+@inline
+priv fn face_of(c: Cells, cell: Cell, k: u64) -> Face { c.solid.faces[cell.faces.from.to_u64() + k] }
+
+/// Where on the edges of face `face` a point of it lies that is on the faces `on` too.
+priv fn place(c: Cells, cell: Cell, face: u32, p: ig.math.Vec3, on: u64) -> Option<f32> {
+    let ring = ring_of(c.solid, face_of(c, cell, face.to_u64()))
+    let m = ring.len()
+    for e in 0..m {
+        let a = ring[e]
+        let b = ring[after(e, m)]
+        // The other face of this edge runs it the other way.
+        let others = on & ~(1u64 << face)
+        let shared = false
+        while others != 0 && !shared {
+            let other = ring_of(c.solid, face_of(c, cell, others.trailing_zeros()))
+            for k in 0..other.len() { shared = shared || (other[k] == b && other[after(k, other.len())] == a) }
+            others &= others - 1
+        }
+        if !shared { continue }
+        let start = c.solid.corners[a.to_u64()]
+        let along = c.solid.corners[b.to_u64()].sub(start)
+        let t = (p.sub(start).dot(along) / along.length_squared().max(1e-30)).clamp(0.0, 1.0)
+        let at = e.to_f32() + t
+        return .Some(if at < m.to_f32() { at } else { 0.0 })
+    }
+    .None
+}
+
+/// The chains `from..to` (one face's) made rings: the open ones joined round the face's edges into outlines
+/// of the inside, marking the corners they pass inside; the closed ones as they are.
+priv fn join_chains(mut n: Inside, c: Cells, cell: Cell, from: u64, to: u64, eps: f32) {
+    let face = n.chains[from].face
+    let f = face_of(c, cell, face.to_u64())
+    n.ends.clear()
+    for k in from..to {
+        let chain = n.chains[k]
+        if chain.closed {
+            close_ring(mut n, chain, f.plane.normal)
+            n.chains[k].walked = true
+            continue
+        }
+        let first = place(c, cell, face, n.chain_points[chain.points.from.to_u64()], chain.first_on)
+        let last = place(c, cell, face, n.chain_points[chain.points.to.to_u64() - 1], chain.last_on)
+        if first is .Some(starts) && last is .Some(ends) {
+            n.ends.push(End { at: starts, starts: true, chain: k.to_u32() })
+            n.ends.push(End { at: ends, starts: false, chain: k.to_u32() })
+        } else {
+            // Its ends not on the face's edges (rounding broke it): closed on itself.
+            n.chains[k].closed = true
+        }
+    }
+    // Those broken so come after those that closed.
+    for k in from..to {
+        let chain = n.chains[k]
+        if chain.closed && !chain.walked { close_ring(mut n, chain, f.plane.normal) }
+    }
+    if n.ends.len() == 0 { return }
+    n.faces[face.to_u64()] = .Crossed
+    n.ends.sort_by({ a, b =>
+        if a.at < b.at || (a.at == b.at && b.starts && !a.starts) { .Less }
+        else if a.at == b.at && a.starts == b.starts { .Equal }
+        else { .Greater }
+    })
+    for e in 0..n.ends.len() {
+        let end = n.ends[e]
+        if end.starts && !n.chains[end.chain.to_u64()].walked { walk_round(mut n, c, cell, f, end.chain, eps) }
+    }
+}
+
+/// The ring that chain `first` of face `f` begins: along it, round the face's edges from where it ends to
+/// where the next chain begins, along that one, and so on till it is back.
+priv fn walk_round(mut n: Inside, c: Cells, cell: Cell, f: Face, first: u32, eps: f32) {
+    let ring = ring_of(c.solid, f)
+    let start = n.ring_points.len()
+    let chain = first
+    loop {
+        n.chains[chain.to_u64()].walked = true
+        let run = n.chains[chain.to_u64()].points
+        for k in run.from..run.to { push_apart(mut n.ring_points, start, n.chain_points[k.to_u64()], eps) }
+        let .Some(here) = n.ends.find_index({ e => !e.starts && e.chain == chain }) else { break }
+        let from = n.ends[here].at
+        let next = n.ends[after(here, n.ends.len())]
+        let gap = onward(from, next.at, ring.len())
+        let j = after(from.floor().to_u64(), ring.len())
+        for _ in 0..ring.len() {
+            let along = onward(from, j.to_f32(), ring.len())
+            if along <= 0.0 || along >= gap { break }
+            n.corners[(ring[j] - cell.corners.from).to_u64()] = .Inside
+            push_apart(mut n.ring_points, start, c.solid.corners[ring[j].to_u64()], eps)
+            j = after(j, ring.len())
+        }
+        if !next.starts || n.chains[next.chain.to_u64()].walked { break }
+        chain = next.chain
+    }
+    if n.ring_points.len() - start >= 3 {
+        let points = Run { from: start.to_u32(), to: n.ring_points.len().to_u32() }
+        n.rings.push(Ring { face: n.chains[first.to_u64()].face, points, hole: false })
+    } else {
+        n.ring_points.truncate(start)
+    }
+}
+
+/// How far it is from `from` on to `to`, round a face of `corners` edges.
+@inline
+priv fn onward(from: f32, to: f32, corners: u64) -> f32 {
+    if to < from { to - from + corners.to_f32() } else { to - from }
+}
+
+/// Push `p` unless it is the last point of the ring that begins at `start` (to within `eps`).
+@inline
+priv fn push_apart(mut points: Vec<ig.math.Vec3>, start: u64, p: ig.math.Vec3, eps: f32) {
+    if points.len() == start || points[points.len() - 1].sub(p).length_squared() > eps * eps { points.push(p) }
+}
+
+/// `chain` (closed, or broken) as a ring of its face: an outline if it runs counter-clockwise seen from
+/// outside the cell, else a hole.
+priv fn close_ring(mut n: Inside, chain: Chain, normal: ig.math.Vec3) {
+    let count = (chain.points.to - chain.points.from).to_u64()
+    if count < 3 { return }
+    let start = n.ring_points.len()
+    // Its turn about the face's normal (Newell's).
+    let turn = ig.math.Vec3.ZERO
+    for k in 0..count {
+        let p = n.chain_points[chain.points.from.to_u64() + k]
+        turn = turn.add(p.cross(n.chain_points[chain.points.from.to_u64() + after(k, count)]))
+        n.ring_points.push(p)
+    }
+    let points = Run { from: start.to_u32(), to: n.ring_points.len().to_u32() }
+    n.rings.push(Ring { face: chain.face, points, hole: turn.dot(normal) < 0.0 })
+}
+
+/// The rings of face `face` (and the face itself, where its edges are inside) cut into triangles.
+priv fn cap(mut n: Inside, c: Cells, cell: Cell, face: u32) {
+    let f = face_of(c, cell, face.to_u64())
+    let whole = n.faces[face.to_u64()] == .Inside
+    if f.tag == OUTSIDE || (!whole && !n.rings.any({ r => r.face == face })) { return }
+    let normal = f.plane.normal
+    let u = (if normal.y.abs() < 0.9 { ig.math.Vec3.UP } else { ig.math.Vec3.X }).cross(normal).normalize_or_zero()
+    let v = normal.cross(u)
+    let points = n.points.len().to_u32()
+    let triangles = n.triangles.len().to_u32()
+    n.outlines.clear()
+    n.holes.clear()
+    if whole {
+        for corner in ring_of(c.solid, f) { lay(mut n.points, mut n.flat, c.solid.corners[corner.to_u64()], u, v) }
+        n.outlines.push(Run { from: points, to: n.points.len().to_u32() })
+    }
+    for r in n.rings {
+        if r.face != face { continue }
+        let from = n.points.len()
+        for k in r.points.from..r.points.to { lay(mut n.points, mut n.flat, n.ring_points[k.to_u64()], u, v) }
+        let run = Run { from: from.to_u32(), to: n.points.len().to_u32() }
+        if r.hole {
+            let flat = n.flat[from..n.flat.len()]
+            n.holes.push(Hole { points: run, reach: flat[rightmost(flat)].x, outline: NONE })
+        } else { n.outlines.push(run) }
+    }
+    // Each hole into the outline round it (the smallest that holds it).
+    for h in mut n.holes {
+        let least = std.f32.INFINITY
+        for o in 0..n.outlines.len() {
+            let ring = n.flat[n.outlines[o].from.to_u64()..n.outlines[o].to.to_u64()]
+            let size = area(ring)
+            if size < least && ig.math.inside_polygon(ring, n.flat[h.points.from.to_u64()]) {
+                least = size
+                h.outline = o.to_u32()
+            }
+        }
+    }
+    if n.holes.len() > 1 {
+        n.holes.sort_by({ a, b => if a.reach == b.reach { .Equal } else if a.reach > b.reach { .Less } else { .Greater } })
+    }
+    for o in 0..n.outlines.len() {
+        outline(mut n.ears, n.flat, n.outlines[o])
+        for h in n.holes { if h.outline.to_u64() == o { bridge(mut n.ears, n.flat, h.points) } }
+        clip_ears(mut n.ears, mut n.triangles)
+    }
+    if n.triangles.len() > triangles.to_u64() {
+        let made = Run { from: triangles, to: n.triangles.len().to_u32() }
+        n.caps.push(Cap { face, points: Run { from: points, to: n.points.len().to_u32() }, triangles: made })
+    } else {
+        n.points.truncate(points.to_u64())
+        n.flat.truncate(points.to_u64())
+    }
+}
+
+/// `p`, and where it is along `u` and `v`.
+@inline
+priv fn lay(
+    mut points: Vec<ig.math.Vec3>, mut flat: Vec<ig.math.Vec2>, p: ig.math.Vec3, u: ig.math.Vec3, v: ig.math.Vec3,
+) {
+    points.push(p)
+    flat.push(ig.math.vec2(p.dot(u), p.dot(v)))
+}

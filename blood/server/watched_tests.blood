@@ -1,0 +1,136 @@
+/// A fight on one node watched from another: live and delayed, then replayed, until it ends or its node is gone.
+namespace ig.server
+
+/// The episodes listed (asked for first), and what its own fight is told of watchers left out.
+fn Dialler.episodes(mut c: Dialler) -> Vec<ig.protocol.Listed> needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    c.screen(.List)?
+    loop {
+        let got = c.next()?
+        if got is .Some(.Episodes { episodes, .. }) { return episodes.clone() }
+        if got is .Some(.Watched { .. }) { continue }
+        fail unexpected("a listing", got)
+    }
+}
+
+/// The next word about what it watches.
+fn Dialler.screening(mut c: Dialler) -> ig.protocol.Screening needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    loop {
+        let got = c.next()?
+        if got is .Some(.Screening(what)) { return what.clone() }
+        if got is .Some(.Watched { .. }) { continue }
+        fail unexpected("a word about what is watched", got)
+    }
+}
+
+/// How many watch its fight, as it is next told.
+fn Dialler.watched(mut c: Dialler) -> u32 needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let got = c.next()?
+    if got is .Some(.Watched { watchers }) { return watchers }
+    fail unexpected("how many watch", got)
+}
+
+/// The arena's episode, going on or not as `live` says, once it is listed as `right` says.
+fn Dialler.fight(mut c: Dialler, live: bool, right: ig.protocol.Listed -> bool) -> ig.protocol.Listed
+    needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    let listed: Vec<ig.protocol.Listed> = []
+    while std.sys.Clock.now() < until {
+        listed = c.episodes()?
+        for e in listed { if e.partition == "arena" && e.live == live && right(e) { return e.clone() } }
+        c.linger(HOLD)?
+    }
+    fail Stuck { what: "the arena's fight in the listing (live: $live, listed: $listed)" }
+}
+
+/// Watches `key`, which starts, though perhaps not at once: whether live, how late, and who takes part.
+fn Dialler.watch(mut c: Dialler, key: u64) -> (bool, u32, Vec<ig.kernel.Participant>) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let until = std.sys.Clock.now() + ENOUGH
+    c.screen(.Watch { key })?
+    let got = c.screening()?
+    while got is .Refused { why } && why == NOT_YET && std.sys.Clock.now() < until {
+        c.linger(HOLD)?
+        c.screen(.Watch { key })?
+        got = c.screening()?
+    }
+    if got is .Started { key: started, partition, live, delay_ms, to, participants, .. } {
+        must(started == key && partition == "arena" && (live || to is .Some(_)), "what was asked for")?
+        return (live, delay_ms, participants.clone())
+    }
+    fail Stuck { what: "what is watched to start (got $got)" }
+}
+
+fn watch_across(t: Trio) needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let d = Desk.open(t)?
+    defer d.shut()
+    let (a, _) = t.both(mut d)?
+
+    // Fay founds the arena on b and starts a fight there; Wes plays in the square on a.
+    let fay = t.caller("b", Greeting { auth: enter("fay"), play: new_one("Fay"), found: .Some("arena") })?
+    defer fay.close()
+    let (_, fay_id, _) = fay.welcome()?
+    let wes = t.caller("a", Greeting { auth: enter("wes"), play: new_one("Wes"), partition: .Some(ig.toy.SQUARE) })?
+    defer wes.close()
+    must(wes.welcome()?.0 == ig.toy.SQUARE, "Wes in the square")?
+    fay.press(ig.toy.FIGHT)?
+
+    // Wes, on a, lists the fight on b and watches it: live, delayed, through Fay's eyes.
+    let fight = wes.fight(true, { _ => true })?
+    must(fight.participants.len() == 1 && fight.participants[0].identity == fay_id, "Fay alone in the fight")?
+    let (live, late, who) = wes.watch(fight.key)?
+    must(live && late.to_u64() == ig.toy.WATCHING.delay * 1000 / HZ, "it live, as late as the game says")?
+    must(who.len() == 1 && who[0].identity == fay_id, "Fay in it")?
+    must(wes.screening()? == .Following { actor: fight.participants[0].actor }, "Fay's eyes")?
+    wes.state()?
+    // Fay, on b, hears Wes watches.
+    while fay.watched()? != 1 {}
+    let _ = wes.fight(true, { e => e.watchers == 1 })?
+
+    // The fight ends: so does the screening, once its tail is shown.
+    fay.press(ig.toy.PEACE)?
+    must(wes.screening()? == .Ended { why: "The battle is over" }, "the end of the battle")?
+    replay(mut wes, fight.key)?
+
+    // Another fight, watched live; b dies: the watch ends with a reason.
+    fay.press(ig.toy.FIGHT)?
+    let again = wes.fight(true, { _ => true })?
+    must(again.key != fight.key, "another fight")?
+    must(wes.watch(again.key)?.0, "it live")?
+    wes.state()?
+    t.b.end(.Crash)?
+    loop {
+        match wes.screening()? {
+            .Ended { why } => {
+                must(why.contains("unreachable"), "a reason (got `$why`)")?
+                break
+            },
+            .Following { .. } | .Followable(_) => {},
+            other => fail Stuck { what: "the watch to end (got $other)" },
+        }
+    }
+    // Wes is back in the square: its own states again. The arena, lost with b, is given to a, fight and all: listed
+    // again, from a this time.
+    wes.state()?
+    let _ = wes.fight(true, { e => e.key >> 32 == a })?
+}
+
+/// The fight kept as `key`, replayed from the other node, held still, and left.
+priv fn replay(mut wes: Dialler, key: u64) needs { ig.net.NetHost } fails { std.sys.IoError, Stuck } {
+    let kept = wes.fight(false, { _ => true })?
+    must(kept.key == key, "it kept under the key it was watched by")?
+    must(!wes.watch(key)?.0, "it replayed")?
+    wes.state()?
+    wes.screen(.Play { speed: 0 })?
+    loop {
+        match wes.screening()? {
+            .Playing { speed: 0, .. } => break,
+            .Playing { .. } | .Following { .. } => {},
+            other => fail Stuck { what: "the replay held still (got $other)" },
+        }
+    }
+    wes.screen(.Stop)?
+    must(wes.screening()? == .Ended { why: "You stopped watching" }, "the end of the replay")?
+}
+
+test "episodes are watched across nodes, live and replayed, until they end or their node is gone" {
+    provide { Living } { assert on_fleet("watching", .Watch)? == "" }
+}

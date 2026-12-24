@@ -1,0 +1,395 @@
+/// PNG, as the engine's assets keep their lossless maps: written row by row with whichever filter
+/// leaves the smallest numbers and [[zlib]]'s best (the same bytes as the `png` crate's `High`), read
+/// back in any colour type, depth and interlacing as RGBA8.
+namespace ig.model
+
+/// What cannot be read, and why.
+@derive(Eq, Show)
+pub struct Unreadable { pub why: str }
+
+priv fn need<T>(move found: Option<T>, why: str) -> T fails { Unreadable } {
+    match move found {
+        .Some(value) => value
+        .None => fail Unreadable { why: why.clone() }
+    }
+}
+
+priv const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+priv fn put_chunk(mut out: Vec<u8>, name: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_str(name)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(name), body))
+}
+
+@inline priv fn size_of(x: i32) -> i32 { if x < 0 { -x } else { x } }
+
+/// The nearest of the left, upper and upper-left bytes to `left + up - corner`.
+@inline
+priv fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let a = left.to_i32()
+    let b = up.to_i32()
+    let c = corner.to_i32()
+    let pa = size_of(b - c)
+    let pb = size_of(a - c)
+    let pc = size_of(a + b - c - c)
+    if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { corner }
+}
+
+/// `row` less what `filter` predicts from the bytes a pixel (`step`) to the left and from the row
+/// `above`, into `out`; how far from 0 the bytes of `out` are in all.
+priv fn filter_row(filter: u8, step: u64, above: [u8], row: [u8], mut out: [u8]) -> u64 {
+    let n = row.len()
+    match filter {
+        1 => {
+            for i in 0..step { out[i] = row[i] }
+            for i in step..n { out[i] = row[i].wrapping_sub(row[i - step]) }
+        }
+        2 => for i in 0..n { out[i] = row[i].wrapping_sub(above[i]) }
+        3 => {
+            for i in 0..step { out[i] = row[i].wrapping_sub(above[i] / 2) }
+            for i in step..n {
+                out[i] = row[i].wrapping_sub((row[i - step] & above[i]) + ((row[i - step] ^ above[i]) >> 1))
+            }
+        }
+        _ => {
+            for i in 0..step { out[i] = row[i].wrapping_sub(above[i]) }
+            for i in step..n { out[i] = row[i].wrapping_sub(paeth(row[i - step], above[i], above[i - step])) }
+        }
+    }
+    let sum = 0u64
+    for b in out { sum += (if b < 128 { b } else { 0u8.wrapping_sub(b) }).to_u64() }
+    sum
+}
+
+/// `width`×`height` pixels of `channels` bytes each (4: RGBA, 1: gray) as a PNG.
+pub fn encode_png(width: u32, height: u32, channels: u64, pixels: [u8]) -> Vec<u8> {
+    png_of(width, height, channels, zlib(filtered_rows(width, height, channels, pixels)))
+}
+
+/// [[encode_png]] for a picture to look at: sooner, and somewhat larger.
+pub fn quick_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    png_of(width, height, 4, std.compress.deflate.deflate_zlib_level(filtered_rows(width, height, 4, rgba), 3))
+}
+
+/// Every row after the filter that suits it.
+priv fn filtered_rows(width: u32, height: u32, channels: u64, pixels: [u8]) -> Vec<u8> {
+    let row_bytes = width.to_u64() * channels
+    assert pixels.len() == row_bytes * height.to_u64()
+    let filtered: Vec<u8> = Vec.with_capacity(pixels.len() + height.to_u64())
+    let above: Vec<u8> = Vec.filled(row_bytes, 0)
+    let trial: Vec<u8> = Vec.filled(row_bytes, 0)
+    let best: Vec<u8> = Vec.filled(row_bytes, 0)
+    for y in 0..height.to_u64() {
+        let row = pixels[y * row_bytes..(y + 1) * row_bytes]
+        let least = std.u64.MAX
+        let chosen = 0u8
+        for filter in [2u8, 1, 3, 4] {
+            let cost = filter_row(filter, channels, above.view_of(), row, mut trial.view_of_mut())
+            if cost > least { continue }
+            least = cost
+            chosen = filter
+            std.mem.swap(mut best, mut trial)
+            if cost == 0 { break }
+        }
+        filtered.push(chosen)
+        filtered.push_bytes(best.view_of())
+        std.slice.copy_from(mut above.view_of_mut(), row)
+    }
+    filtered
+}
+
+priv fn png_of(width: u32, height: u32, channels: u64, packed: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(packed.len() + 64)
+    out.push_bytes(SIGNATURE)
+    let head: Vec<u8> = []
+    head.push_u32_be(width)
+    head.push_u32_be(height)
+    head.push_bytes([8, if channels == 4 { 6 } else { 0 }, 0, 0, 0])
+    put_chunk(mut out, "IHDR", head.view_of())
+    put_chunk(mut out, "IDAT", packed)
+    put_chunk(mut out, "IEND", [])
+    out
+}
+
+/// A PNG's header, palette and transparency.
+priv struct PngHead {
+    width: u32
+    height: u32
+    depth: u32
+    /// Bits of the colour type: palette, colour, alpha.
+    kind: u8
+    channels: u64
+    interlaced: bool
+    palette: Vec<u8> = []
+    /// The palette's alphas, or the one colour that is clear (16 bits a channel).
+    clear: Vec<u8> = []
+}
+
+priv fn PngHead.read(body: [u8]) -> PngHead fails { Unreadable } {
+    if body.len() != 13 { fail Unreadable { why: "PNG: a short header" } }
+    let width = std.bytes.load_u32_be(body, 0)
+    let height = std.bytes.load_u32_be(body, 4)
+    let depth = body[8].to_u32()
+    let kind = body[9]
+    let (channels, fits) = match kind {
+        0 => (1u64, depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16)
+        3 => (1u64, depth == 1 || depth == 2 || depth == 4 || depth == 8)
+        2 => (3u64, depth == 8 || depth == 16)
+        4 => (2u64, depth == 8 || depth == 16)
+        6 => (4u64, depth == 8 || depth == 16)
+        _ => fail Unreadable { why: "PNG: colour type $kind unknown" }
+    }
+    if !fits { fail Unreadable { why: "PNG: colour type $kind at $depth bits" } }
+    if body[10] != 0 || body[11] != 0 || body[12] > 1 { fail Unreadable { why: "PNG: an unknown method" } }
+    let most = 0x7fff_ffffu32
+    if width == 0 || height == 0 || width > most || height > most { fail Unreadable { why: "PNG: a bad size" } }
+    PngHead { width, height, depth, kind, channels, interlaced: body[12] == 1 }
+}
+
+/// Sample `i` of a row, at most 8 bits deep.
+@inline
+priv fn PngHead.packed(h: PngHead, row: [u8], i: u64) -> u8 {
+    if h.depth == 8 { return row[i] }
+    let per = (8 / h.depth).to_u64()
+    let shift = (8 - h.depth) - (i % per).to_u32() * h.depth
+    (row[i / per].to_u32() >> shift & ((1u32 << h.depth) - 1)).to_u8()
+}
+
+/// Pixel `x` of an unfiltered row, as RGBA8.
+priv fn PngHead.pixel(h: PngHead, row: [u8], x: u64) -> [u8; 4] {
+    let at = x * h.channels
+    if h.kind == 3 {
+        let i = h.packed(row, x).to_u64()
+        // An index past the palette is black.
+        if (i + 1) * 3 > h.palette.len() { return [0, 0, 0, 255] }
+        return [
+            h.palette[i * 3], h.palette[i * 3 + 1], h.palette[i * 3 + 2],
+            if i < h.clear.len() { h.clear[i] } else { 255 },
+        ]
+    }
+    let value: [u8; 4] = [0, 0, 0, 255]
+    let is_clear = !h.clear.is_empty()
+    for c in 0..h.channels {
+        let low = 0u8
+        if h.depth == 16 {
+            value[c] = row[(at + c) * 2]
+            low = row[(at + c) * 2 + 1]
+        } else {
+            value[c] = h.packed(row, at + c)
+        }
+        if is_clear {
+            let own = if h.depth == 16 { low } else { value[c] }
+            if own != h.clear[c * 2 + 1] || h.depth == 16 && value[c] != h.clear[c * 2] { is_clear = false }
+        }
+        if h.depth < 8 { value[c] = (value[c].to_u32() * 255 / ((1u32 << h.depth) - 1)).to_u8() }
+    }
+    let alpha: u8 = if is_clear { 0 } else { 255 }
+    match h.channels {
+        1 => [value[0], value[0], value[0], alpha]
+        2 => [value[0], value[0], value[0], value[1]]
+        3 => [value[0], value[1], value[2], alpha]
+        _ => value
+    }
+}
+
+/// Undoes the filter of `row` into `out`, with the row `above` it (zeros over a pass's first). A loop a filter, each
+/// over lists of its own, so the compiler may take many bytes at a time where the filter allows it.
+priv fn unfilter_row(filter: u8, step: u64, row: [u8], above: [u8], mut out: [u8]) fails { Unreadable }
+    requires row.len == out.len && above.len == out.len && step <= out.len {
+    let count = out.len()
+    match filter {
+        0 => for i in 0..count { out[i] = row[i] },
+        1 => {
+            for i in 0..step { out[i] = row[i] }
+            for i in step..count { out[i] = row[i].wrapping_add(out[i - step]) }
+        },
+        2 => for i in 0..count { out[i] = row[i].wrapping_add(above[i]) },
+        3 => {
+            for i in 0..step { out[i] = row[i].wrapping_add(above[i] / 2) }
+            for i in step..count {
+                out[i] = row[i].wrapping_add(((out[i - step].to_u32() + above[i].to_u32()) / 2).to_u8())
+            }
+        },
+        4 => {
+            for i in 0..step { out[i] = row[i].wrapping_add(above[i]) }
+            for i in step..count { out[i] = row[i].wrapping_add(paeth(out[i - step], above[i], above[i - step])) }
+        },
+        _ => fail Unreadable { why: "PNG: filter $filter unknown" },
+    }
+}
+
+/// The pixels of an unfiltered row into `out`, one every `every` from pixel `to` on.
+priv fn PngHead.put_row(h: PngHead, row: [u8], columns: u64, mut out: Vec<u8>, to: u64, every: u64) {
+    if h.depth == 8 && h.clear.is_empty() && every == 1 {
+        if h.kind == 6 {
+            out.copy_from_slice(to * 4, row, 0, columns * 4)
+            return
+        }
+        if h.kind == 2 {
+            let into = out.slice_mut(to * 4, (to + columns) * 4)
+            for x in 0..columns {
+                into[x * 4] = row[x * 3]
+                into[x * 4 + 1] = row[x * 3 + 1]
+                into[x * 4 + 2] = row[x * 3 + 2]
+                into[x * 4 + 3] = 255
+            }
+            return
+        }
+    }
+    for x in 0..columns {
+        let pixel = h.pixel(row, x)
+        for c in 0u64..4 { out[(to + x * every) * 4 + c] = pixel[c] }
+    }
+}
+
+/// Takes the colour, or the palette's alphas, a tRNS chunk names clear; the first of them is the one meant.
+priv fn PngHead.take_clear(mut h: PngHead, body: [u8]) {
+    let least: u64 = match h.kind {
+        0 => 2
+        2 => 6
+        3 => 1
+        _ => return
+    }
+    if !h.clear.is_empty() || body.len() < least || body.len() > 256 { return }
+    if h.kind == 3 && h.palette.is_empty() { return }
+    h.clear = body[0..(if h.kind == 3 { body.len() } else { least })].to_vec()
+}
+
+/// Where the chunk at `from` ends.
+priv fn chunk_end(bytes: [u8], from: u64) -> u64 fails { Unreadable } {
+    if from + 8 > bytes.len() { fail Unreadable { why: "PNG: cut short" } }
+    let end = from + 12 + std.bytes.load_u32_be(bytes, from).to_u64()
+    if end > bytes.len() { fail Unreadable { why: "PNG: cut short" } }
+    end
+}
+
+/// Whether a chunk is as it was written, by the sum after it.
+priv fn chunk_is_whole(bytes: [u8], from: u64, end: u64) -> bool {
+    std.hash.crc32(bytes[from + 4..end - 4]) == std.bytes.load_u32_be(bytes, end - 4)
+}
+
+/// What a PNG says before its rows, and the rows' compressed bytes, added to `packed`. A damaged chunk no picture needs
+/// is passed over; nothing after the rows is looked at.
+priv fn read_chunks(bytes: [u8], mut packed: Vec<u8>) -> PngHead fails { Unreadable } {
+    let end = chunk_end(bytes, 8)?
+    let is_header = std.slice.eq(bytes[12..16], "IHDR") && chunk_is_whole(bytes, 8, end)
+    if !is_header { fail Unreadable { why: "PNG: no header" } }
+    let h = PngHead.read(bytes[16..end - 4])?
+    let has_rows = false
+    loop {
+        let from = end
+        if from + 8 > bytes.len() { fail Unreadable { why: "PNG: cut short" } }
+        let name = bytes[from + 4..from + 8]
+        let is_rows = std.slice.eq(name, "IDAT")
+        if has_rows && !is_rows { break }
+        end = chunk_end(bytes, from)?
+        let is_needed = name[0] & 0x20 == 0
+        if !chunk_is_whole(bytes, from, end) {
+            if is_needed { fail Unreadable { why: "PNG: a damaged chunk" } }
+            continue
+        }
+        let body = bytes[from + 8..end - 4]
+        if is_rows {
+            has_rows = true
+            packed.push_bytes(body)
+        } else if std.slice.eq(name, "PLTE") {
+            let fits = h.palette.is_empty() && body.len() >= 3 && body.len() <= 768
+            if !fits { fail Unreadable { why: "PNG: a bad palette" } }
+            h.palette = body.to_vec()
+        } else if std.slice.eq(name, "tRNS") {
+            h.take_clear(body)
+        } else if is_needed {
+            fail Unreadable { why: "PNG: no rows before ${std.text.from_utf8_lossy(name)}" }
+        }
+    }
+    if h.kind == 3 && h.palette.is_empty() { fail Unreadable { why: "PNG: no palette" } }
+    h
+}
+
+/// The pixels one pass over the image brings: where they start, how far apart they are and how many there are.
+@derive(Copy)
+priv struct Sweep { x: u32, y: u32, dx: u32, dy: u32, columns: u32, lines: u32 }
+
+/// Where an interlaced image's passes start and how far apart their pixels are: (x, y, dx, dy).
+priv const PASSES: [(u32, u32, u32, u32); 7] = [
+    (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+]
+
+priv fn PngHead.sweeps(h: PngHead) -> Vec<Sweep> {
+    if !h.interlaced { return [Sweep { x: 0, y: 0, dx: 1, dy: 1, columns: h.width, lines: h.height }] }
+    let out: Vec<Sweep> = []
+    for (x, y, dx, dy) in PASSES {
+        if x >= h.width || y >= h.height { continue }
+        out.push(Sweep { x, y, dx, dy, columns: (h.width - x + dx - 1) / dx, lines: (h.height - y + dy - 1) / dy })
+    }
+    out
+}
+
+/// The first `count` bytes of the rows. As libpng does, a stream that holds them all is read whatever its end is like.
+priv fn inflate_rows(packed: [u8], count: u64) -> Vec<u8> fails { Unreadable } {
+    if packed.len() < 2 || packed[0] & 15 != 8 || packed[0] > 0x7f || packed[1] & 0x20 != 0
+        || std.bytes.load_u16_be(packed, 0) % 31 != 0 {
+        fail Unreadable { why: "PNG: bad compressed data" }
+    }
+    let body = packed[2..]
+    let options = std.compress.deflate.Options { max_out: count, max_blocks: std.u64.MAX }
+    let rows: Vec<u8> = []
+    try {
+        let _ = std.compress.deflate.inflate_into(body, options, mut rows)?
+    } catch {
+        _ => try {
+            let _ = std.compress.deflate.inflate_prefix_into(body, options, std.compress.deflate.WINDOW, mut rows)?
+        } catch {
+            e => fail Unreadable { why: "PNG: bad compressed data ($e)" }
+        }
+    }
+    if rows.len() < count { fail Unreadable { why: "PNG: too few rows" } }
+    rows
+}
+
+/// A PNG of any kind as RGBA8 (16-bit samples by their high byte).
+pub fn decode_png(bytes: [u8]) -> Image fails { Unreadable } {
+    if !is_png(bytes) { fail Unreadable { why: "not a PNG" } }
+    let packed: Vec<u8> = []
+    let h = read_chunks(bytes, mut packed)?
+    let bits = h.channels * h.depth.to_u64()
+    let step = std.num.max(bits / 8, 1)
+    let sweeps = h.sweeps()
+    let count = 0u64
+    for p in sweeps {
+        let more = ((p.columns.to_u64() * bits + 7) / 8 + 1).to_f64() * p.lines.to_f64()
+        if more > MOST_ROWS { fail Unreadable { why: "PNG: too large" } }
+        count += more.to_u64()
+    }
+    let rows = inflate_rows(packed, count)?
+    let out: Vec<u8> = Vec.filled(h.width.to_u64() * h.height.to_u64() * 4, 0)
+    let at = 0u64
+    for p in sweeps {
+        let row_bytes = (p.columns.to_u64() * bits + 7) / 8
+        let above: Vec<u8> = Vec.filled(row_bytes, 0)
+        let row: Vec<u8> = Vec.filled(row_bytes, 0)
+        for y in 0..p.lines {
+            let from = at + 1
+            unfilter_row(rows[at], step, rows[from..from + row_bytes], above, mut row)?
+            let to = (p.y + y * p.dy).to_u64() * h.width.to_u64() + p.x.to_u64()
+            h.put_row(row, p.columns.to_u64(), mut out, to, p.dx.to_u64())
+            std.mem.swap(mut above, mut row)
+            at = from + row_bytes
+        }
+    }
+    Image { width: h.width, height: h.height, rgba: out }
+}
+
+/// Bytes of rows no picture of the game comes near.
+priv const MOST_ROWS: f64 = 1e12
+
+@inline priv fn is_png(bytes: [u8]) -> bool { bytes.len() >= 8 && std.slice.eq(bytes[0..8], SIGNATURE) }
+
+/// Decode a PNG or JPEG into RGBA8.
+pub fn decode_image(bytes: [u8]) -> Image fails { Unreadable } {
+    if is_png(bytes) { return decode_png(bytes)? }
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8 { return decode_jpeg(bytes)? }
+    fail Unreadable { why: "not a PNG or JPEG" }
+}

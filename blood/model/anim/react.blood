@@ -1,0 +1,339 @@
+/// Hit reactions: a procedural jolt laid over whatever pose a figure is in.
+///
+/// A blow kicks a set of damped springs, one per joint group of the upper body (hips, spine,
+/// chest, neck, head, the shoulders, the upper arms), and their angles are added on top of the
+/// finished pose as rotations about each joint. The body bends along the push (away from where
+/// the blow came from), the upper body more than the hips, the arms lagging; a push from the side
+/// also twists the torso, as a blow landing off its centre line does. Repeated blows add up, held
+/// within [[ReactSpec]]'s `max_angle`. The hips turn but never move, and the legs keep the direction
+/// they had, so planted feet stay planted.
+///
+/// Per figure: [[Reaction.hit]] when a blow lands, [[Reaction.update]] every frame, and
+/// [[Reaction.apply]] after the pose is made ([[Figure.pose_into]]), before skinning. A
+/// [[ChainReaction]] is the same over any rig's chains, on its [[Posture]]. Nothing allocates per frame.
+///
+/// **Model space** is the rig's: +Y up, the figure facing +Z, its left side at +X.
+namespace ig.model.anim
+
+/// The torso's joint groups are its bones, hips to head; then come both shoulders and both upper arms.
+priv const TORSO: [u64; 5] = [HIPS, SPINE, CHEST, NECK, HEAD]
+priv const SHOULDERS: u64 = 5
+priv const UPPER_ARMS: u64 = 6
+priv const REACT_GROUPS: u64 = 7
+
+/// Where each group sits on a standing humanoid, in body heights (0 feet .. 1 the top of the head):
+/// what a blow's height is measured against.
+priv const HEIGHTS: [f32; 7] = [0.53, 0.62, 0.72, 0.84, 0.93, 0.82, 0.8]
+
+/// The longest a frame may be stepped by, seconds (a stalled frame is not a long one).
+priv const LONGEST_STEP: f32 = 0.25
+/// Each update is integrated in substeps no longer than this, seconds.
+priv const SUBSTEP: f32 = 1.0 / 240.0
+/// At rest: every spring's angle below this (radians) and its rate below that (radians per second).
+priv const SETTLED_ANGLE: f32 = 2e-3
+priv const SETTLED_RATE: f32 = 0.1
+/// A jolt has settled once its swing has died down to this share of where it began.
+priv const SETTLE_SHARE: f32 = 0.01
+
+/// How a body takes a blow: its springs, how far it may bend and how the bend is shared out along
+/// the body.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReactSpec {
+    /// How fast the body springs back: the springs' natural frequency, oscillations per second.
+    pub frequency: f32 = 4.0
+    /// The springs' damping ratio: 1 comes back without overshooting, below 1 swings past rest
+    /// and back (a jolt), above 1 creeps back.
+    pub damping: f32 = 0.55
+    /// The angular speed a solid blow (a push of length 1) gives a joint group of weight 1,
+    /// radians per second.
+    pub kick: f32 = 9.0
+    /// The most the torso bends, hips to head together, radians; each joint takes its weight's
+    /// share of it (the arms included, by the torso's total weight).
+    pub max_angle: f32 = 0.6
+    /// Per joint group, how much of the bend it takes (the bend at the head is the torso's
+    /// weights added up). A negative weight turns against the push: arms lagging behind it.
+    pub hips: f32 = 0.12
+    pub spine: f32 = 0.3
+    pub chest: f32 = 0.45
+    pub neck: f32 = 0.25
+    pub head: f32 = 0.4
+    /// Both clavicles (`shoulder.l`, `shoulder.r`).
+    pub shoulders: f32 = 0.25
+    /// Both upper arms.
+    pub upper_arms: f32 = -0.5
+    /// How much of a push from the side twists the body about the vertical (turning its front
+    /// along the push, away from the blow), against how much it bends it.
+    pub twist: f32 = 0.5
+    /// How fast a group's share of a blow falls off with its height from where the blow landed,
+    /// per body height (0: every group takes its full weight, wherever the blow lands).
+    pub height_falloff: f32 = 0.8
+}
+
+priv fn ReactSpec.weights(s: ReactSpec) -> [f32; 7] { [s.hips, s.spine, s.chest, s.neck, s.head, s.shoulders, s.upper_arms] }
+
+/// The most any group's spring may swing, radians: the torso's bend shared out by weight.
+priv fn ReactSpec.reach(s: ReactSpec) -> f32 {
+    let torso: f32 = 0.0
+    for w in [s.hips, s.spine, s.chest, s.neck, s.head] { torso += w.abs() }
+    s.max_angle.max(0.0) / torso.max(1e-4)
+}
+
+/// Seconds for a jolt to die down to rest: the slowest-decaying part of the springs' motion
+/// falls to a small share of where it began.
+pub fn ReactSpec.settle_time(s: ReactSpec) -> f32 {
+    let omega = std.f32.TAU * s.frequency.max(0.01)
+    let zeta = s.damping.max(1e-3)
+    let decay = if zeta < 1.0 { zeta * omega } else { omega * (zeta - (zeta * zeta - 1.0).sqrt()) }
+    ig.math.ln(1.0 / SETTLE_SHARE) / decay
+}
+
+/// Damped springs kicked by blows, one per joint group: what every reaction is made of. Each
+/// group's swing is a rotation vector (model space, radians).
+@derive(Eq, Show, Default)
+pub struct Jolt {
+    pub angles: Vec<ig.math.Vec3> = []
+    /// Radians per second.
+    pub rates: Vec<ig.math.Vec3> = []
+}
+
+/// At rest.
+pub fn Jolt.new(groups: u64) -> Jolt { Jolt { angles: Vec.filled(groups, ig.math.Vec3.ZERO), rates: Vec.filled(groups, ig.math.Vec3.ZERO) } }
+
+/// Kick every group into turning at `kick` (a rotation vector, rad/s) times its `share`.
+pub fn Jolt.hit(mut j: Jolt, kick: ig.math.Vec3, share: u64 -> f32) {
+    for g in 0..j.rates.len() { j.rates[g] = j.rates[g].add(kick.scale(share(g))) }
+}
+
+/// Advance `dt` seconds: springs of `frequency` swings a second and damping ratio `damping`, no group
+/// swinging further than `reach` radians.
+pub fn Jolt.update(mut j: Jolt, dt: f32, frequency: f32, damping: f32, reach: f32) {
+    if !dt.is_finite() || dt <= 0.0 || j.is_settled() { return }
+    let omega = std.f32.TAU * frequency.max(0.01)
+    let stiffness = omega * omega
+    let drag = 2.0 * damping.max(0.0) * omega
+    let time = dt.min(LONGEST_STEP)
+    let steps = (time / SUBSTEP).ceil().max(1.0)
+    let h = time / steps
+    for g in 0..j.angles.len() {
+        let angle = j.angles[g]
+        let rate = j.rates[g]
+        for _ in 0..steps.to_u64() {
+            // Semi-implicit Euler: rate first, then the angle with the new rate.
+            rate = rate.sub(angle.scale(stiffness).add(rate.scale(drag)).scale(h))
+            angle = angle.add(rate.scale(h))
+            let length = angle.length()
+            if length > reach {
+                let out = angle.scale(1.0 / length)
+                angle = out.scale(reach)
+                rate = rate.sub(out.scale(rate.dot(out).max(0.0)))
+            }
+        }
+        j.angles[g] = angle
+        j.rates[g] = rate
+    }
+    if j.is_settled() { j.rest() }
+}
+
+/// At rest: applying it changes nothing that shows.
+pub fn Jolt.is_settled(j: Jolt) -> bool {
+    j.angles.all({ a => a.length() < SETTLED_ANGLE }) && j.rates.all({ r => r.length() < SETTLED_RATE })
+}
+
+pub fn Jolt.rest(mut j: Jolt) {
+    for g in 0..j.angles.len() {
+        j.angles[g] = ig.math.Vec3.ZERO
+        j.rates[g] = ig.math.Vec3.ZERO
+    }
+}
+
+/// Nothing of it turns, not even too little to show.
+priv fn is_unturned(j: Jolt) -> bool {
+    j.angles.all({ a => a == ig.math.Vec3.ZERO }) && j.rates.all({ r => r == ig.math.Vec3.ZERO })
+}
+
+/// The axis a push tips a body about: up × the push's horizontal part, and a twist about the
+/// vertical for its sideways part (a blow landing off the centre line), scaled by `kick`. None for a
+/// blow that is not a number.
+priv fn tip_axis(push: ig.math.Vec3, height: f32, twist: f32, kick: f32) -> Option<ig.math.Vec3> {
+    if push.x.is_finite() && push.z.is_finite() && height.is_finite() { .Some(v3(push.z, twist * push.x, -push.x).scale(kick)) } else { .None }
+}
+
+/// The share of a blow at `height` that is felt at `own`.
+@inline priv fn felt_at(own: f32, height: f32, falloff: f32) -> f32 { (1.0 - falloff.max(0.0) * (height - own).abs()).max(0.0) }
+
+/// One figure's hit reaction: the springs' state.
+@derive(Eq, Show)
+pub struct Reaction { jolt: Jolt = Jolt.new(REACT_GROUPS) }
+
+/// A blow lands. `push` is the way it pushes the body, in the model's space (+X the figure's
+/// left, +Y up, +Z forward: a blow from in front pushes along −Z), its length the blow's
+/// strength (about 1 a solid blow). `height` is where it lands, 0 the feet .. 1 the top of the
+/// head. The body bends along the push's horizontal part; its sideways part also twists it.
+pub fn Reaction.hit(mut r: Reaction, push: ig.math.Vec3, height: f32, spec: ReactSpec) {
+    let .Some(kick) = tip_axis(push, height, spec.twist, spec.kick) else { return }
+    r.jolt.hit(kick, { g => felt_at(HEIGHTS[g], height.clamp(0.0, 1.0), spec.height_falloff) })
+}
+
+pub fn Reaction.update(mut r: Reaction, dt: f32, spec: ReactSpec) { r.jolt.update(dt, spec.frequency, spec.damping, spec.reach()) }
+
+/// At rest: applying it changes nothing that shows.
+pub fn Reaction.is_settled(r: Reaction) -> bool { r.jolt.is_settled() }
+
+/// A skeleton bone and the model-space rotation (a rotation vector) added about its joint.
+@derive(Copy)
+priv struct AddedTurn { bone: u64, axis: ig.math.Vec3, posed: ig.model.Quat = ig.model.Quat.IDENTITY }
+
+/// Add the reaction to `pose` (a skeleton bound as `rig`), on top of what it holds. A torso
+/// bone the rig lacks passes its bend on to the next one up (a missing head's goes to the
+/// highest torso bone there is), missing clavicles theirs to the upper arms.
+pub fn Reaction.apply(r: Reaction, rig: Humanoid, mut pose: ig.model.Pose, spec: ReactSpec) {
+    if is_unturned(r.jolt) { return }
+    let weights = spec.weights()
+    // The torso, both arms' clavicle and upper arm, and the thighs.
+    let turns: [AddedTurn; 11] = [AddedTurn { bone: 0, axis: ig.math.Vec3.ZERO }; 11]
+    let count: u64 = 0
+    let carry = ig.math.Vec3.ZERO
+    for g in 0..TORSO.len() {
+        carry = carry.add(r.jolt.angles[g].scale(weights[g]))
+        let .Some(bone) = rig.bones[TORSO[g]] else { continue }
+        turns[count] = AddedTurn { bone, axis: carry }
+        count += 1
+        carry = ig.math.Vec3.ZERO
+    }
+    if count > 0 { turns[count - 1].axis = turns[count - 1].axis.add(carry) }
+    for (shoulder, arm) in [(SHOULDER_L, UPPER_ARM_L), (SHOULDER_R, UPPER_ARM_R)] {
+        carry = r.jolt.angles[SHOULDERS].scale(weights[SHOULDERS])
+        if rig.bones[shoulder] is .Some(bone) {
+            turns[count] = AddedTurn { bone, axis: carry }
+            count += 1
+            carry = ig.math.Vec3.ZERO
+        }
+        if rig.bones[arm] is .Some(bone) {
+            turns[count] = AddedTurn { bone, axis: carry.add(r.jolt.angles[UPPER_ARMS].scale(weights[UPPER_ARMS])) }
+            count += 1
+        }
+    }
+    // The legs keep their direction under the turning hips: planted feet stay put.
+    if rig.has(HIPS) {
+        let hips = turns[0].axis
+        for thigh in [THIGH_L, THIGH_R] {
+            let .Some(bone) = rig.bones[thigh] else { continue }
+            turns[count] = AddedTurn { bone, axis: hips.neg() }
+            count += 1
+        }
+    }
+    // Every bone's model-space rotation as posed, before any of them is turned.
+    for i in 0..count { turns[i].posed = posed_joint(rig, pose, turns[i].bone).rotation }
+    for i in 0..count { add_turn(mut pose, turns[i].bone, turns[i].posed, ig.model.Quat.from_scaled_axis(turns[i].axis)) }
+}
+
+/// Turn `bone` by `turn` about its joint in model space, where it was turned as `posed`, under parents
+/// already turned by theirs: its local rotation takes W⁻¹ R W on its own side.
+@inline
+priv fn add_turn(mut pose: ig.model.Pose, bone: u64, posed: ig.model.Quat, turn: ig.model.Quat) {
+    pose.rotations[bone] = pose.rotations[bone].mul(posed.conjugate().mul(turn).mul(posed)).normalize()
+}
+
+/// Skeleton bone `b`'s rotation and its joint's place in model space, as `pose` holds it.
+priv fn posed_joint(rig: Humanoid, pose: ig.model.Pose, b: u64) -> ig.model.Rigid {
+    let rotation = pose.rotations[b]
+    let at = ig.math.Vec3.ZERO
+    let bone = b
+    while rig.parents[bone] is .Some(p) {
+        at = pose.rotations[p].rotate(rig.rest[bone].sub(rig.rest[p]).add(at))
+        rotation = pose.rotations[p].mul(rotation)
+        bone = p
+    }
+    ig.model.Rigid { rotation, translation: rig.rest[bone].add(pose.root_offset).add(at) }
+}
+
+/// A hit reaction over any rig's chains, as data: one spring per chain bone it names, each taking
+/// its `weight` of the bend, sharing a blow by how far its `height` (0 the ground .. 1 the top of
+/// the body) is from where the blow lands.
+///
+/// ```json
+/// { "frequency": 3.2, "damping": 0.45, "kick": 7, "max_angle": 0.7,
+///   "groups": [ { "chain": "trunk", "bone": 1, "weight": 0.3, "height": 0.55 },
+///               { "chain": "neck", "bone": 1, "weight": 0.5, "height": 0.9 },
+///               { "chain": "tail", "bone": 0, "weight": -0.4, "height": 0.5 } ] }
+/// ```
+@derive(Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChainReactSpec {
+    pub frequency: f32 = 3.0
+    pub damping: f32 = 0.45
+    pub kick: f32 = 8.0
+    pub max_angle: f32 = 0.7
+    pub twist: f32 = 0.5
+    pub height_falloff: f32 = 0.6
+    pub groups: Vec<ReactGroupSpec> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReactGroupSpec { pub chain: str, pub bone: u64, pub weight: f32, pub height: f32 = 0.5 }
+
+/// A [[ReactGroupSpec]] bound: its turn in a posture, and whether its chain is in model space (so it
+/// carries the bends of the groups before it).
+@derive(Copy)
+priv struct ReactGroup { turn: u64, is_in_model: bool, weight: f32, height: f32 }
+
+/// A [[ChainReactSpec]] bound to a rig.
+pub struct ChainReact {
+    spec: ChainReactSpec
+    groups: Vec<ReactGroup>
+    /// The most any group's spring may swing, radians.
+    reach: f32
+}
+
+pub fn ChainReact.bind(spec: ChainReactSpec, rig: Rig) -> ChainReact fails { Error } {
+    let count = spec.groups.len()
+    if count > MAX_TURNS { fail Error { why: "$count reaction groups, more than $MAX_TURNS" } }
+    let groups: Vec<ReactGroup> = []
+    let total: f32 = 0.0
+    for g in spec.groups {
+        let .Some(chain) = rig.chain(g.chain) else { fail Error { why: "reaction: no chain `${g.chain}`" } }
+        let .Some(turn) = rig.turn(g.chain, g.bone) else { fail Error { why: "reaction: chain `${g.chain}` has no bone ${g.bone}" } }
+        groups.push(ReactGroup { turn, is_in_model: rig.chains[chain].from is .None, weight: g.weight, height: g.height })
+        total += g.weight.abs()
+    }
+    ChainReact { spec: spec.clone(), groups: move groups, reach: spec.max_angle.max(0.0) / total.max(1e-4) }
+}
+
+/// One figure's reaction over its chains (see [[ChainReactSpec]]).
+@derive(Eq, Show)
+pub struct ChainReaction { jolt: Jolt }
+
+/// At rest.
+pub fn ChainReaction.new(react: ChainReact) -> ChainReaction { ChainReaction { jolt: Jolt.new(react.groups.len()) } }
+
+/// A blow lands, pushing along `push` (model space, its length the blow's strength), at
+/// `height` (0 the ground .. 1 the top of the body).
+pub fn ChainReaction.hit(mut r: ChainReaction, push: ig.math.Vec3, height: f32, react: ChainReact) {
+    let .Some(kick) = tip_axis(push, height, react.spec.twist, react.spec.kick) else { return }
+    r.jolt.hit(kick, { g => felt_at(react.groups[g].height, height, react.spec.height_falloff) })
+}
+
+pub fn ChainReaction.update(mut r: ChainReaction, dt: f32, react: ChainReact) {
+    r.jolt.update(dt, react.spec.frequency, react.spec.damping, react.reach)
+}
+
+pub fn ChainReaction.is_settled(r: ChainReaction) -> bool { r.jolt.is_settled() }
+
+/// Its bends added onto `posture`'s turns: a model-space chain bone carries the bends of the
+/// groups before it (as a bone carries its parents'), a chain bending from a bone gets them
+/// from that bone already.
+pub fn ChainReaction.apply(r: ChainReaction, mut posture: Posture, react: ChainReact) {
+    if is_unturned(r.jolt) { return }
+    let carried = ig.model.Quat.IDENTITY
+    for g in 0..react.groups.len() {
+        let group = react.groups[g]
+        let bend = ig.model.Quat.from_scaled_axis(r.jolt.angles[g].scale(group.weight))
+        if group.is_in_model {
+            carried = bend.mul(carried)
+            bend = carried
+        }
+        posture.turns[group.turn] = bend.mul(posture.turns[group.turn]).normalize()
+    }
+}

@@ -1,0 +1,230 @@
+/// A document laid out on one screen, and kept so: its boxes, its texts filled in and measured as their
+/// values change, and only what that moves laid out again.
+namespace ig.ui
+
+/// The layout of the document on one viewport, made again when that changes.
+priv struct Laid {
+    viewport: ig.math.Vec2
+    /// A box to each node, by its number.
+    tree: Tree
+    /// By [[Node]]`.text_ordinal`.
+    texts: Vec<TextBox>
+    /// For nodes with `present`, whether their own condition or leaving keeps them in the layout.
+    staying: Vec<bool>
+    /// Something was marked for layout since the last one (none: the last one stands).
+    dirty: bool = true
+}
+
+/// A text node as it is this frame.
+priv struct TextBox {
+    /// How it is set, among [[Shapes]]`.settings`.
+    setting: u64
+    missing_font: bool
+    text: str = ""
+    /// Its place among [[Shapes]]`.held`, when it has been needed.
+    shaped: Option<u64> = .None
+    /// Filled at least once, and what its holes read then: while they do, its text stays.
+    filled: bool = false
+    inputs: Vec<Value> = []
+    /// Characters the font has no glyph for, of a text that was not shaped.
+    missing: Vec<u32> = []
+}
+
+/// Texts laid out by how they are set, then by what they say: one that comes back (a cooldown's seconds) is
+/// not laid out again.
+@derive(Default)
+priv struct Shapes { settings: Vec<Setting> = [], held: Vec<Shaped> = [] }
+
+priv struct Setting { font: u64, style: ig.font.Style, at: std.Map<str, u64> = std.Map.new<str, u64>() }
+priv struct Shaped { text: ig.font.Layout, missing: Vec<u32> = [] }
+impl Default for Shaped {
+    fn default() -> Shaped {
+        .{ text: .{ glyphs: [], lines: [], width: 0.0, height: 0.0, ascent: 0.0, line_height: 0.0 } }
+    }
+}
+
+/// Texts kept, all settings together, before those no node shows are let go of.
+priv const MAX_SHAPES: u64 = 1024
+
+/// How texts of `font` in `style` are set: its place among the settings.
+priv fn Shapes.setting(mut shapes: Shapes, font: u64, style: ig.font.Style) -> u64 {
+    for i in 0..shapes.settings.len() {
+        let s = shapes.settings[i]
+        let same = s.style.px == style.px && s.style.spacing == style.spacing && s.style.wrap == style.wrap
+        if same && s.font == font { return i }
+    }
+    shapes.settings.push(Setting { font, style })
+    shapes.settings.len() - 1
+}
+
+priv fn Shapes.shaped(mut shapes: Shapes, setting: u64, text: str, fonts: [ig.font.Font]) -> u64 {
+    let at = shapes.settings[setting].at.get(text) ?? shapes.held.len()
+    if at < shapes.held.len() { return at }
+    let font = fonts[shapes.settings[setting].font]
+    shapes.held.push(Shaped { text: font.layout(text, shapes.settings[setting].style), missing: font.missing(text) })
+    shapes.settings[setting].at.insert(text.clone(), at)
+    at
+}
+
+/// Lets go of every text none of `texts` shows, once there are too many.
+priv fn Shapes.trim(mut shapes: Shapes, mut texts: Vec<TextBox>) {
+    if shapes.held.len() <= MAX_SHAPES { return }
+    for i in 0..shapes.settings.len() { shapes.settings[i].at = std.Map.new<str, u64>() }
+    let all = std.mem.take(mut shapes.held)
+    for i in 0..texts.len() {
+        let was = texts[i].shaped ?? continue
+        let at = shapes.settings[texts[i].setting].at.get(texts[i].text) ?? shapes.held.len()
+        if at == shapes.held.len() {
+            shapes.held.push(std.mem.take(mut all[was]))
+            shapes.settings[texts[i].setting].at.insert(texts[i].text.clone(), at)
+        }
+        texts[i].shaped = .Some(at)
+    }
+}
+
+priv fn lay_out(mut k: Kept, s: Scene) {
+    let laid = if std.mem.take(mut k.laid) is .Some(last) && last.viewport == s.viewport {
+        last
+    } else {
+        laid_out(mut k.shapes, s)
+    }
+    restyle(mut laid, mut k.states, s, mut k.report.warnings)
+    update_texts(mut laid, mut k.shapes, k.states, s, mut k.report.warnings)
+    if laid.dirty { laid.tree.lay_out(s.viewport.x, s.viewport.y) }
+    laid.dirty = false
+    k.laid = .Some(laid)
+}
+
+/// The document's boxes on this screen, nothing in its texts yet.
+priv fn laid_out(mut shapes: Shapes, s: Scene) -> Laid {
+    let laid = Laid { viewport: s.viewport, tree: Tree {}, texts: [], staying: Vec.filled(s.doc.nodes.len(), false) }
+    let parents: Vec<u64> = [0]
+    for at in 0..s.doc.nodes.len() {
+        let node = s.doc.nodes[at]
+        while parents.len() > 1 && s.doc.nodes[parents[parents.len() - 1]].end <= at { let _ = parents.try_pop() }
+        let shape = node.spec.style.shape(s.scale)
+        if at == 0 { shape.size = [.Px(s.viewport.x), .Px(s.viewport.y)] }
+        laid.tree.add(parents[parents.len() - 1], shape)
+        parents.push(at)
+        if node.text is .None { continue }
+        let spec = node.spec
+        let font = if spec.font is .Some(name) {
+            s.doc.fonts.find_index({ f => f.name == name })
+        } else {
+            Option.Some(0u64)
+        }
+        let px = (spec.size * s.scale).round().max(1.0)
+        let wrap: Option<f32> = if spec.wrap && spec.wraps_at() is .Some(width) {
+            .Some((width * s.scale).floor().max(1.0))
+        } else {
+            .None
+        }
+        laid.texts.push(TextBox {
+            setting: shapes.setting(font ?? 0, .{ px, spacing: spec.spacing * px, wrap }), missing_font: font is .None,
+        })
+        laid.tree.fill(at, 0.0, 0.0)
+    }
+    laid
+}
+
+/// Restyles what values decide in the layout: takes the nodes whose `present` is false this frame out of it and
+/// puts back those whose `present` is true again, and sizes each node with an `extent` as its values say (only a
+/// change marks the tree for layout again).
+priv fn restyle(mut laid: Laid, mut states: Vec<NodeState>, s: Scene, mut warnings: Vec<str>) {
+    for at in s.doc.restyled {
+        let node = s.doc.nodes[at]
+        let was = laid.tree.shape(at)
+        let shape = was
+        if node.spec.present is .Some(present) {
+            let staying = stays(
+                mut states[node.state], holds_in(present, s, mut warnings), node.spec.leave, s, mut warnings,
+            )
+            laid.staying[at] = staying
+            shape.shown = staying && node.spec.style.display == .Flex
+        }
+        if node.spec.extent is .Some(extent) {
+            let w = number_in(extent.x, s, mut warnings).max(0.0) * s.scale
+            shape.size = [.Px(w), .Px(number_in(extent.y, s, mut warnings).max(0.0) * s.scale)]
+        }
+        if shape.shown != was.shown || shape.size != was.size {
+            laid.tree.reshape(at, shape)
+            laid.dirty = true
+        }
+    }
+}
+
+/// Whether a node with `present` is in the layout this frame: it holds, or the node is leaving and has not gone
+/// yet. Asked once a frame for each (it runs its leaving on).
+priv fn stays(mut state: NodeState, present: bool, leave: Option<Leave>, s: Scene, mut warnings: Vec<str>) -> bool {
+    if present { state.left = 0.0 }
+    state.staying = present || (state.staying && (if leave is .Some(l) {
+        // Whether it leaves at all is decided as `present` turns false.
+        let leaves = state.left > 0.0 || (if l.when is .Some(when) { holds_in(when, s, mut warnings) } else { true })
+        state.left += s.dt
+        leaves && l.gone(state.left) < 1.0
+    } else { false }))
+    state.staying
+}
+
+/// Fills in the texts whose values changed, and lays out those that take part in the layout or are painted.
+priv fn update_texts(mut laid: Laid, mut shapes: Shapes, states: [NodeState], s: Scene, mut warnings: Vec<str>) {
+    let filled = ""
+    // Until this node, what is above the text keeps it out of the layout.
+    let hidden_until: u64 = 0
+    let at: u64 = 0
+    while at < s.doc.nodes.len() {
+        let node = s.doc.nodes[at]
+        if !node.has_text { at = node.end; continue }
+        // Nodes of one key are painted by one state: staying by another's `present` counts too.
+        let shown = node.spec.style.display == .Flex
+            && (node.spec.present is .None || laid.staying[at] || states[node.state].staying)
+        if !shown { hidden_until = std.num.max(hidden_until, node.end) }
+        let .Some(template) = node.text else { at += 1; continue }
+        let i = node.text_ordinal
+        let changed = false
+        if laid.texts[i].missing_font { warnings.push("${node.key}: no font `${node.spec.font ?? ""}`") }
+        // A hole without a value is filled again, to say so.
+        if !laid.texts[i].filled || !template.reads(s.reading, laid.texts[i].inputs) {
+            filled.clear()
+            let missing: Vec<str> = []
+            template.fill(s.reading, mut missing, mut filled)
+            for name in missing { warnings.push("no value for `{$name}` in ${node.key}") }
+            template.keep(s.reading, mut laid.texts[i].inputs)
+            changed = !laid.texts[i].filled || laid.texts[i].text != filled
+            laid.texts[i].filled = true
+            if changed { std.mem.swap(mut laid.texts[i].text, mut filled) }
+        }
+        let setting = laid.texts[i].setting
+        if at >= hidden_until && (changed || laid.texts[i].shaped is .None) {
+            let shaped = shapes.shaped(setting, laid.texts[i].text, s.fonts)
+            let (width, height) = (shapes.held[shaped].text.width, shapes.held[shaped].text.height)
+            // The layout reads a text's width and height only.
+            let same = if laid.texts[i].shaped is .Some(old) {
+                shapes.held[old].text.width == width && shapes.held[old].text.height == height
+            } else { false }
+            if !same {
+                laid.tree.fill(at, width, height)
+                laid.dirty = true
+            }
+            laid.texts[i].shaped = .Some(shaped)
+        } else if changed {
+            // The same is said of a text out of the layout, its glyphs not laid out.
+            laid.texts[i].shaped = .None
+            laid.texts[i].missing = s.fonts[shapes.settings[setting].font].missing(laid.texts[i].text)
+        }
+        let missing: [u32] = if laid.texts[i].shaped is .Some(shaped) {
+            shapes.held[shaped].missing
+        } else {
+            laid.texts[i].missing
+        }
+        for c in missing { warnings.push("${node.key}: the font has no glyph for ${character(c)}") }
+        at = node.end
+    }
+    shapes.trim(mut laid.texts)
+}
+priv fn character(c: u32) -> str {
+    let shown = "'"
+    push_seen(mut shown, c)
+    shown.push("'")
+    shown
+}

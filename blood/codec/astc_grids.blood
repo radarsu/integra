@@ -1,0 +1,130 @@
+/// Weights on grids smaller than a block: a block that changes evenly one way needs fewer weights
+/// that way, and has the bits for finer ones.
+namespace ig.codec
+
+/// The grids that are used, by their places in what follows: 4 by 4, 3 across, 3 down, and 3 by 3.
+priv const GRID_ACROSS: [u32; 4] = [4, 3, 4, 3]
+priv const GRID_DOWN: [u32; 4] = [4, 4, 3, 3]
+
+/// How much each weight of a grid has a share in each texel, in sixteenths.
+priv const GRID_SHARES: [[[f32; 16]; 16]; 4] = grid_shares()
+
+priv fn grid_shares() -> [[[f32; 16]; 16]; 4] {
+    let out: [[[f32; 16]; 16]; 4] = [[[0.0; 16]; 16]; 4]
+    for grid in 0u64..4 {
+        let across = GRID_ACROSS[grid]
+        for i in 0u32..16 {
+            let x = (342 * (i % 4) * (across - 1) + 32) >> 6
+            let y = (342 * (i / 4) * (GRID_DOWN[grid] - 1) + 32) >> 6
+            let right = x & 15
+            let below = y & 15
+            let both = (right * below + 8) >> 4
+            let at = ((y >> 4) * across + (x >> 4)).to_u64()
+            let texel = i.to_u64()
+            out[grid][at][texel] = (16 + both - right - below).to_f32()
+            // What has no share may lie outside the grid.
+            if right > 0 { out[grid][at + 1][texel] = (right - both).to_f32() }
+            if below > 0 { out[grid][at + across.to_u64()][texel] = (below - both).to_f32() }
+            if both > 0 { out[grid][at + across.to_u64() + 1][texel] = both.to_f32() }
+        }
+    }
+    out
+}
+
+/// How much each texel has a say in each weight of the grid that comes closest to all of them.
+priv const GRID_FITS: [[[f32; 16]; 16]; 4] = grid_fits()
+
+/// Three points that come closest to four, each by the four's shares: the inverse, by least squares,
+/// of what the format makes of three points.
+priv const THREE_OF_FOUR: [[f32; 4]; 3] = [
+    [0.955516, 0.1423488, -0.1423488, 0.044484], [-0.2272727, 0.7272727, 0.7272727, -0.2272727],
+    [0.044484, -0.1423488, 0.1423488, 0.955516],
+]
+
+priv fn grid_fits() -> [[[f32; 16]; 16]; 4] {
+    let out: [[[f32; 16]; 16]; 4] = [[[0.0; 16]; 16]; 4]
+    for grid in 0u64..4 {
+        let across = GRID_ACROSS[grid].to_u64()
+        for texel in 0u64..16 {
+            for point in 0..across * GRID_DOWN[grid].to_u64() {
+                out[grid][texel][point] = one_way(across, point % across, texel % 4)
+                    * one_way(GRID_DOWN[grid].to_u64(), point / across, texel / 4)
+            }
+        }
+    }
+    out
+}
+
+/// What `texel` says of `point` where `size` points stand for four texels.
+priv fn one_way(size: u64, point: u64, texel: u64) -> f32 {
+    if size == 3 { return THREE_OF_FOUR[point][texel] }
+    if point == texel { 1.0 } else { 0.0 }
+}
+
+/// The steps of a grid's weights, how far along its line each texel comes to lie by them, and what
+/// that misses.
+@derive(Copy)
+priv struct Placed { index: [simd<f32, 8>; 2], share: [simd<f32, 8>; 2], error: f32 }
+
+/// Places the texels on their lines by the channels `from` to `to` but `apart`.
+@inline
+priv fn placed(
+    t: Texels, s: Subsets, values: [simd<f32, 4>; 6], from: u64, to: u64, apart: u64, steps: Steps, grid: u64,
+) -> Placed {
+    if grid == 0 {
+        let n = nearest_but(t, s, values, from, to, apart, steps)
+        return Placed { index: n.index, share: shares(n.index, steps), error: n.error }
+    }
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let start: [[simd<f32, 8>; 2]; 4] = [lanes(0.0); 4]
+    let way = start
+    let along = lanes(0.0)
+    let length = lanes(1.0e-6)
+    for k in from..to {
+        if k == apart { continue }
+        start[k] = spread_end(values, s, 0, k)
+        let end = spread_end(values, s, 1, k)
+        for v in 0u64..2 {
+            way[k][v] = end[v] - start[k][v]
+            along[v] = along[v] + (t.channel[k][v] - start[k][v]) * way[k][v]
+            length[v] = length[v] + way[k][v] * way[k][v]
+        }
+    }
+    let fitted = lanes(0.0)
+    for v in 0u64..2 {
+        let at = std.simd.f32x8.min(std.simd.f32x8.max(along[v] / length[v], zero), one).to_array()
+        for i in 0u64..8 {
+            let x = std.simd.f32x8.splat(at[i])
+            for w in 0u64..2 {
+                fitted[w] = fitted[w] + x * std.simd.f32x8.load_slice(GRID_FITS[grid][v * 8 + i], w * 8)
+            }
+        }
+    }
+    let out = Placed { index: fitted, share: fitted, error: 0.0 }
+    let last = std.simd.f32x8.splat(steps.last)
+    let sum = lanes(8.0)
+    for w in 0u64..2 {
+        let held = std.simd.f32x8.min(std.simd.f32x8.max(fitted[w], zero), one)
+        out.index[w] = whole(held * last + std.simd.f32x8.splat(0.5))
+        let weights = (index_share(out.index[w], steps) * std.simd.f32x8.splat(64.0)).to_array()
+        for i in 0u64..(if w == 0 { 8 } else { 4 }) {
+            let x = std.simd.f32x8.splat(weights[i])
+            for v in 0u64..2 {
+                sum[v] = sum[v] + x * std.simd.f32x8.load_slice(GRID_SHARES[grid][w * 8 + i], v * 8)
+            }
+        }
+    }
+    let missed = zero
+    for v in 0u64..2 {
+        out.share[v] = whole(sum[v] * std.simd.f32x8.splat(1.0 / 16.0)) * std.simd.f32x8.splat(1.0 / 64.0)
+        for k in from..to {
+            if k == apart { continue }
+            let read = (start[k][v] + way[k][v] * out.share[v]) * std.simd.f32x8.splat(steps.gain)
+            let off = whole(read + std.simd.f32x8.splat(steps.lift)) - t.channel[k][v]
+            missed = missed + off * off
+        }
+    }
+    out.error = missed.reduce_add()
+    out
+}

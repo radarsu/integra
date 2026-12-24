@@ -1,0 +1,577 @@
+/// Effects made of effects. Before a file is read as an effect it is worked out as JSON:
+///
+/// - its params (`"params": { "heat": 1, "ramp": { "default": "fire", "about": "..." } }`) are put where it names
+///   them: `"$ramp"` is the param's value whole (a name, a colour, a curve), and `"=heat * 2"` is arithmetic over
+///   its numbers (`size` and `duration` are the effect's own) wherever a number is written;
+/// - a layer that uses another effect (`{ "use": "fire-burst", "with": { "heat": 1.4 } }`) is replaced by that
+///   effect's layers, with its params set by `with`, started at the layer's `start`, moved by its `offset`, and
+///   fitted to this effect's `size` (or the layer's own `size` in metres, or a plain `scale`): laid in `k` times as
+///   big, exactly as the used effect played `k` times as big would be (each layer's `scale`, and its places: its
+///   `offset`, a ribbon's `to`). The `use`'s `role` caps what its layers are for, and its `roles` says what a layer
+///   of it is for here. A used effect may use others.
+///
+/// What comes out is a plain effect with nothing left to work out, so a part is an effect like any other
+/// (previewed, linted and costed alone) and a new variant of one is a few lines. Every error names what is wrong
+/// and what was meant where a name is close to one there is.
+namespace ig.vfx
+
+/// One of an effect's params: what a `use` may set by `with`.
+@derive(Eq)
+pub struct Param {
+    pub name: str
+    /// What it is when nothing sets it.
+    pub default: Json
+    /// What it is for, as its file says.
+    pub about: str
+    /// Whether the file names it anywhere (`"$name"`, or in an `"=..."`).
+    pub used: bool = false
+}
+
+/// An effect file worked out.
+pub struct Expanded {
+    /// The effect with nothing left to work out: `about`, `duration`, `size`, and `layers` of the kinds the format
+    /// reads.
+    pub flat: Fields
+    /// Whether it is made to be used by other effects (its file's `part`).
+    pub part: bool
+    pub params: Vec<Param>
+    /// The effects it uses, each once, in the order it first names them.
+    pub uses: Vec<str>
+    /// What its player may hand over as it plays: its own and those of the effects it uses, each once, its own first.
+    pub inputs: Vec<Input>
+}
+
+/// The fields an effect file has.
+pub const EFFECT_FIELDS: [str; 10] = [
+    "about", "duration", "size", "part", "params", "inputs", "layers", "beats", "low", "reference",
+]
+
+/// The effects an effect file (as written) may use, each once, in the order it names them: each layer's `use` (one
+/// that is a `"$param"`, by the param's default), and every name a `use` hands on in its `with` (to a used effect
+/// whose own `use` is that param). What a reader that has an effect's file before the files of the effects it uses
+/// fetches next; a name among them that is no effect's is the reader's to leave out, so it is never one too few.
+pub fn uses_of(file: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(.List(layers)) = file.get("layers") else { return out }
+    for layer in layers {
+        let .Some(used) = layer.get_str("use") else { continue }
+        if used.starts_with("$$") {
+            if param_default(file, used[1..used.len()]) is .Some(name) { add_once(mut out, name) }
+        } else {
+            add_once(mut out, used.to_owned())
+        }
+        let .Some(.Object(with)) = layer.get("with") else { continue }
+        for i in 0..with.len() {
+            // Arithmetic, a param of its own and a colour are never an effect's name.
+            let .Text(handed) = with.value(i) else { continue }
+            if handed.starts_with("=") || handed.starts_with("$$") || handed.starts_with("#") { continue }
+            add_once(mut out, handed.clone())
+        }
+    }
+    out
+}
+priv fn param_default(file: Json, name: str) -> Option<str> {
+    let .Some(params) = file.get("params") else { return .None }
+    let .Some(param) = params.get(name) else { return .None }
+    let default = if param.get("default") is .Some(own) { own.to_owned() } else { param.to_owned() }
+    match default { .Text(text) => .Some(text.clone()), _ => .None }
+}
+priv fn add_once(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+/// Effect `name` of `files` (every effect file by name) worked out.
+pub fn expand(name: str, files: Fields) -> Expanded fails { Wrong } {
+    let stack: Vec<str> = []
+    expand_with(name, .None, files, mut stack)?
+}
+
+priv fn expand_with(name: str, with: Option<Fields>, files: Fields, mut stack: Vec<str>) -> Expanded fails { Wrong } {
+    if stack.contains(name) {
+        fail Wrong { because: "it uses itself (${listed(stack, " → ")} → $name)" }
+    }
+    let .Some(file) = files.get(name) else { fail unknown("effect", name, files.names) }
+    let .Object(file) = file else { fail Wrong { because: "an effect file is an object" } }
+    if stranger(file, EFFECT_FIELDS) is .Some(extra) { fail unknown("field", extra, EFFECT_FIELDS) }
+    // Its params: the defaults, then what the `use` sets.
+    let params: Vec<Param> = []
+    let scope = Scope {}
+    if file.get("params") is .Some(declared) {
+        let .Object(declared) = declared else { fail Wrong { because: "`params` is an object: name to default" } }
+        for i in 0..declared.len() {
+            let param = read_param(declared.name(i).to_owned(), declared.value(i))?
+            scope.values.set(param.name, param.default.clone())
+            params.push(param)
+        }
+    }
+    if with is .Some(set) {
+        for i in 0..set.len() {
+            let key = set.name(i).to_owned()
+            if !scope.values.has(key) { fail unknown("param of `$name`", key, scope.values.names) }
+            scope.values.set(key, set.value(i).to_owned())
+        }
+    }
+    // Its inputs: what its player hands over as it plays, kept as they are named.
+    let inputs: Vec<Input> = []
+    if file.get("inputs") is .Some(declared) {
+        let .Object(declared) = declared else { fail Wrong { because: "`inputs` is an object: name to default" } }
+        for i in 0..declared.len() {
+            let key = declared.name(i).to_owned()
+            if scope.values.has(key) {
+                fail Wrong { because: "input `$key` is a param too: a name is one or the other" }
+            }
+            inputs.push(Input.read(key, declared.value(i))?)
+            scope.inputs.push(key.clone())
+        }
+    }
+    // Its own duration and size, which its layers' arithmetic may name.
+    let out = Fields {}
+    if file.get("about") is .Some(about) { out.set("about", about.to_owned()) }
+    for key in ["duration", "size"] {
+        let .Some(value) = file.get(key) else { continue }
+        let value = try { scope.substitute(value)? } catch { wrong => fail within("`$key`", wrong) }
+        if !value.is_number() { fail Wrong { because: "`$key` is a number" } }
+        scope.values.set(key, value.clone())
+        out.set(key, value)
+    }
+    // Its visual target, its own alone (an effect using it does not take it on): its beats, what must still be seen
+    // at `low`, the reference it was matched against.
+    for key in ["beats", "low", "reference"] {
+        let .Some(value) = file.get(key) else { continue }
+        out.set(key, try { scope.substitute(value)? } catch { wrong => fail within("`$key`", wrong) })
+    }
+    let part = match file.get("part") {
+        .None => false,
+        .Some(.Bool(part)) => part,
+        _ => fail Wrong { because: "`part` is true or false" },
+    }
+    if !scope.values.has("size") { scope.values.set("size", .Real(1.0)) }
+    let size: f64 = 1.0
+    if scope.values.get("size") is .Some(v) { size = v.number() ?? 1.0 }
+    let .Some(.List(layers)) = file.get("layers") else { fail Wrong { because: "an effect has `layers`, a list" } }
+    let flat: Vec<Json> = []
+    let uses: Vec<str> = []
+    stack.push(name.clone())
+    for i in 0..layers.len() {
+        // In errors: its name, or the effect it uses, or its place.
+        let said = match layers[i].get_str("name") {
+            .Some(name) => name.to_owned(),
+            .None => match layers[i].get_str("use") { .Some(used) => used.to_owned(), .None => layer_name("", i) },
+        }
+        let layer = try { scope.substitute(layers[i])? } catch { wrong => fail within("layer `$said`", wrong) }
+        let .Object(layer) = layer else { fail Wrong { because: "layer `$said` is an object" } }
+        let .Some(used) = layer.get("use") else { flat.push(.Object(layer)); continue }
+        let .Text(used) = used else { fail Wrong { because: "layer `$said`: `use` names an effect" } }
+        let used = used.clone()
+        let placed = try { Use.read(layer, used)? } catch { wrong => fail within("layer `$said`", wrong) }
+        let part = try { expand_with(used, placed.with, files, mut stack)? } catch {
+            wrong => fail within("layer `$said` uses `$used`", wrong),
+        }
+        try { placed.check_names(used, part.flat)? } catch { wrong => fail within("layer `$said`", wrong) }
+        add_once(mut uses, used)
+        for u in part.uses { add_once(mut uses, u) }
+        // Its inputs are this effect's too, named alike.
+        for input in part.inputs {
+            let .Some(own) = inputs.find_index({ i => i.name == input.name }) else {
+                inputs.push(input.clone())
+                continue
+            }
+            let here = inputs[own].default.kind()
+            let there = input.default.kind()
+            if here != there {
+                fail Wrong {
+                    because: "layer `$said` uses `$used`, whose input `${input.name}` is a $there: here it is a $here",
+                }
+            }
+        }
+        let flat_part = Json.Object(part.flat)
+        // Fitted to this effect's size, unless the layer says how big.
+        let k = placed.scale ?? (placed.size ?? size) / (flat_part.get_number("size") ?? 1.0)
+        if !(k > 0.0) || !std.f64.is_finite(k) {
+            fail Wrong {
+                because: "layer `$said` uses `$used` ${plain_wide(k)} times its size: sizes are above 0",
+            }
+        }
+        let .Some(.List(inner)) = flat_part.get("layers") else { continue }
+        for one in inner {
+            let own = match one { .Object(o) => o.clone(), _ => Fields {} }
+            let drawn = try { placed.place(mut own, k, flat_part.get_number("duration"))? } catch {
+                wrong => fail within("layer `$said` uses `$used`", wrong),
+            }
+            if drawn { flat.push(.Object(own)) }
+        }
+    }
+    stack.truncate(stack.len() - 1)
+    if inputs.len() > MOST_INPUTS {
+        fail Wrong { because: "it has ${inputs.len()} inputs (its own and its parts'): at most $MOST_INPUTS" }
+    }
+    if inputs.len() > 0 {
+        let said = Fields {}
+        for input in inputs { said.set(input.name, input.json()) }
+        out.set("inputs", .Object(said))
+    }
+    out.set("layers", .List(flat))
+    for param in mut params { param.used = scope.used.contains(param.name) }
+    Expanded { flat: out, part, params, uses, inputs }
+}
+
+priv fn read_param(name: str, v: Json) -> Param fails { Wrong } {
+    if is_own(name) {
+        fail Wrong { because: "param `$name`: `size`, `duration` and `pi` are the effect's own" }
+    }
+    let .Some(default) = v.get("default") else { return Param { name: name.clone(), default: v.clone(), about: "" } }
+    let fields = ["default", "about"]
+    if v is .Object(o) && stranger(o, fields) is .Some(extra) {
+        fail within("param `$name`", unknown("field", extra, fields))
+    }
+    let about = match v.get_str("about") { .Some(text) => text.to_owned(), .None => "" }
+    Param { name: name.clone(), default: default.to_owned(), about }
+}
+
+/// What a layer with no name is called in errors: its place among its effect's layers.
+pub fn layer_name(name: str, index: u64) -> str { if name == "" { "#${index + 1}" } else { name.clone() } }
+
+/// An effect's params (and its own `size` and `duration`) by name, the inputs its file declares (named, they are
+/// kept as they are: worked out as it plays), and which of them its file has named.
+priv struct Scope { values: Fields = Fields {}, inputs: Vec<str> = [], used: Vec<str> = [] }
+
+priv fn Scope.get(mut s: Scope, name: str) -> Json fails { Wrong } {
+    add_once(mut s.used, name)
+    if s.values.get(name) is .Some(v) { return v.to_owned() }
+    let names = s.values.names.clone()
+    for input in s.inputs { names.push(input.clone()) }
+    fail unknown(if s.inputs.len() == 0 { "param" } else { "param or input" }, name, names)
+}
+
+/// `v` with every `"$name"` replaced by that param and every `"=..."` worked out.
+priv fn Scope.substitute(mut s: Scope, v: Json) -> Json fails { Wrong } {
+    match v {
+        .Text(text) => {
+            if text.starts_with("$$") {
+                let name = text[1..text.len()].clone()
+                // An input's colour (with a gain, `"$tint*2"`) is had as it plays.
+                let star = name.find("*") ?? name.len()
+                if s.inputs.contains(name[0..star].trim()) { return v.clone() }
+                return s.get(name)?
+            }
+            if text.starts_with("=") { return s.worked(text[1..text.len()].clone())? }
+            v.clone()
+        },
+        .List(items) => {
+            let out: Vec<Json> = []
+            for item in items { out.push(s.substitute(item)?) }
+            .List(out)
+        },
+        .Object(o) => {
+            let out: Vec<Json> = []
+            for i in 0..o.len() { out.push(s.substitute(o.values[i])?) }
+            .Object(Fields { names: o.names.clone(), values: out })
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `source` worked out; one naming an input is kept, its params put in.
+priv fn Scope.worked(mut s: Scope, source: str) -> Json fails { Wrong } {
+    let e = Expr.parse(source)?
+    let names = e.names()
+    let kept = false
+    for name in names {
+        if s.inputs.contains(name) { kept = true; continue }
+        let v = s.get(name)?
+        let .Some(n) = v.number() else { fail Wrong { because: "`$name` is not a number ($v)" } }
+        e = e.put(name, .Number(n))
+    }
+    if kept { return .Text("=$e") }
+    let v = e.value()
+    if !std.f64.is_finite(v) {
+        let what = if std.f64.is_nan(v) { "NaN" } else if v > 0.0 { "inf" } else { "-inf" }
+        fail Wrong { because: "`$source` is not a number ($what)" }
+    }
+    Json.tidy(v)
+}
+
+/// `v` as a file writes it: whole numbers as integers (so a count may be worked out too), the rest without
+/// arithmetic's dust.
+priv fn Json.tidy(v: f64) -> Json {
+    let tidy = tidied(v)
+    if tidy.floor() != tidy || tidy.abs() >= 1e15 { return Json.of(tidy) }
+    if tidy < 0.0 { .Below(tidy.to_i64()) } else { .Whole(tidy.to_u64()) }
+}
+
+/// A curve as a file writes it, every value of it times `k`.
+priv fn curve_times(curve: Json, k: f64) -> Json fails { Wrong } {
+    match curve {
+        .List(values) => {
+            let out: Vec<Json> = []
+            for v in values { out.push(number_times(v, k)?) }
+            return .List(out)
+        },
+        .Object(o) => {
+            if o.get("keys") is .Some(keys) {
+                let .List(keys) = keys else { fail Wrong { because: "`keys` is a list of [t, v]" } }
+                let out: Vec<Json> = []
+                for key in keys {
+                    let .List(pair) = key else { fail Wrong { because: "`keys` is a list of [t, v]" } }
+                    if pair.len() != 2 { fail Wrong { because: "`keys` is a list of [t, v]" } }
+                    out.push(.List([pair[0].clone(), number_times(pair[1], k)?]))
+                }
+                let sized = Fields {}
+                sized.set("keys", .List(out))
+                return .Object(sized)
+            }
+            if o.has("ease") {
+                let sized = o.clone()
+                for end in ["from", "to"] { if o.get(end) is .Some(v) { sized.set(end, number_times(v, k)?) } }
+                return .Object(sized)
+            }
+        },
+        _ => if curve.is_number() { return number_times(curve, k)? },
+    }
+    fail Wrong { because: "$curve is not a curve" }
+}
+priv fn number_times(v: Json, k: f64) -> Json fails { Wrong } {
+    match v.number() { .Some(n) => Json.tidy(n * k), .None => fail Wrong { because: "$v is not a number" } }
+}
+
+/// A `use` layer's own fields: where, when and how big the used effect's layers go.
+priv struct Use {
+    name: str
+    with: Option<Fields>
+    start: f64
+    end: Option<f64>
+    offset: [f64; 3]
+    scale: Option<f64>
+    size: Option<f64>
+    intensity: f64
+    role: Option<Role>
+    /// What layers of the used effect are for here: each by its name there (or the name of a `use` of its own, for
+    /// every layer that brought).
+    roles: Vec<(str, Roles)>
+    /// Layers of the used effect simulated here: each by its name there (or a `use` of its own's), its `simulate`
+    /// (its events' layers named as this effect names them).
+    simulate: Fields
+    at_least: Option<Quality>
+    below: Option<Quality>
+    without: Option<Without>
+}
+
+/// The fields a `use` layer has.
+pub const USE_FIELDS: [str; 15] = [
+    "use", "with", "name", "start", "end", "offset", "scale", "size", "intensity", "role", "roles", "at_least",
+    "below", "without", "simulate",
+]
+
+priv fn quality_in(layer: Fields, key: str) -> Option<Quality> fails { Wrong } {
+    let .Some(v) = layer.get(key) else { return .None }
+    let .Text(name) = v else { fail Wrong { because: "`$key`: `$key` names a quality" } }
+    try { .Some(Quality.named(name)?) } catch { wrong => fail within("`$key`", wrong) }
+}
+priv fn number_in(layer: Fields, key: str) -> Option<f64> fails { Wrong } {
+    let .Some(v) = layer.get(key) else { return .None }
+    match v.number() { .Some(n) => .Some(n), .None => fail Wrong { because: "`$key` is a number" } }
+}
+/// The place `key` of `layer`: none, its origin.
+priv fn place_in(layer: Fields, key: str) -> [f64; 3] fails { Wrong } {
+    let out: [f64; 3] = [0.0; 3]
+    let .Some(v) = layer.get(key) else { return out }
+    let .List(items) = v else { fail within("`$key`", mistyped(v, "an array of length 3")) }
+    for i in 0..3u64 {
+        if i >= items.len() {
+            fail Wrong { because: "`$key`: invalid length ${items.len()}, expected an array of length 3" }
+        }
+        match items[i].number() { .Some(n) => out[i] = n, .None => fail within("`$key`", mistyped(items[i], "f64")) }
+    }
+    if items.len() > 3 {
+        fail Wrong { because: "`$key`: invalid length ${items.len()}, expected fewer elements in array" }
+    }
+    out
+}
+
+priv fn Use.read(layer: Fields, used: str) -> Use fails { Wrong } {
+    if stranger(layer, USE_FIELDS) is .Some(extra) { fail unknown("field of a `use`", extra, USE_FIELDS) }
+    let with: Option<Fields> = match layer.get("with") {
+        .None => .None,
+        .Some(.Object(set)) => .Some(set.clone()),
+        _ => fail Wrong { because: "`with` is an object: param to value" },
+    }
+    if layer.has("scale") && layer.has("size") {
+        fail Wrong { because: "a `use` is fitted by `size` (metres) or by `scale` (a multiple), not both" }
+    }
+    let offset = place_in(layer, "offset")?
+    let role: Option<Role> = match layer.get("role") {
+        .None => .None,
+        .Some(.Text(name)) => .Some(Role.named(name)?),
+        _ => fail Wrong { because: "a `use`'s `role` is one role: the highest its layers may have" },
+    }
+    let roles: Vec<(str, Roles)> = []
+    if layer.get("roles") is .Some(named) {
+        let .Object(named) = named else {
+            fail Wrong { because: "`roles` is an object: a layer of the used effect to what it is for here" }
+        }
+        for i in 0..named.len() {
+            let own = named.name(i).to_owned()
+            let said = try { Roles.read(named.value(i))? } catch { wrong => fail within("`roles`: `$own`", wrong) }
+            roles.push((own, said))
+        }
+    }
+    let without: Option<Without> = match layer.get("without") {
+        .None => .None,
+        .Some(.Text(name)) => .Some(Without.named(name)?),
+        .Some(_) => .Some(Without.named("")?),
+    }
+    let simulate = match layer.get("simulate") {
+        .None => Fields {},
+        .Some(.Object(named)) => named.clone(),
+        _ => fail Wrong { because: "`simulate` is an object: a layer of the used effect to its `simulate`" },
+    }
+    let name = match layer.get("name") { .Some(.Text(own)) => own.clone(), _ => used.clone() }
+    Use {
+        name, with, start: number_in(layer, "start")? ?? 0.0, end: number_in(layer, "end")?, offset,
+        scale: number_in(layer, "scale")?, size: number_in(layer, "size")?,
+        intensity: number_in(layer, "intensity")? ?? 1.0, role, roles, simulate,
+        at_least: quality_in(layer, "at_least")?, below: quality_in(layer, "below")?, without,
+    }
+}
+
+/// Whether `key` names the layer called `name`: that layer itself, or a `use` that brought it (`name` is
+/// `<key>/...`).
+priv fn names_layer(key: str, name: str) -> bool {
+    name.starts_with(key) && (name.len() == key.len() || name.byte(key.len()) == 47)
+}
+
+/// Every name in `roles` and `simulate` is a layer of `used` (worked out: `part`), or a `use` of its own.
+priv fn Use.check_names(u: Use, used: str, part: Fields) fails { Wrong } {
+    let layers: Vec<str> = []
+    if part.get("layers") is .Some(.List(all)) {
+        for layer in all { if layer.get_str("name") is .Some(name) { layers.push(name.to_owned()) } }
+    }
+    for role in u.roles { check_name("roles", role.0, used, layers)? }
+    for key in u.simulate.names { check_name("simulate", key, used, layers)? }
+}
+priv fn check_name(field: str, key: str, used: str, layers: Vec<str>) fails { Wrong } {
+    if layers.any({ name => names_layer(key, name) }) { return }
+    fail within("`$field`", unknown("layer of `$used`", key, layers))
+}
+
+/// `simulate`'s events naming their layers under `used`.
+priv fn renamed_events(simulate: Json, used: str) -> Json {
+    let .Object(o) = simulate else { return simulate.clone() }
+    let out = o.clone()
+    for key in ["on_hit", "on_death"] {
+        let .Some(.Object(event)) = o.get(key) else { continue }
+        let .Some(.Text(name)) = event.get("spawn") else { continue }
+        let moved = event.clone()
+        moved.set("spawn", .Text("$used/$name"))
+        out.set(key, .Object(moved))
+    }
+    .Object(out)
+}
+
+/// One of the used effect's layers as this effect's: named under the `use`, started with it, moved and sized by it
+/// (`k` times), its role what the `use`'s `roles` says or no higher than the `use`'s `role`, drawn only where both
+/// say (false: nowhere, so it is left out).
+priv fn Use.place(u: Use, mut layer: Fields, k: f64, part_duration: Option<f64>) -> bool fails { Wrong } {
+    let own = match layer.get("name") { .Some(.Text(name)) => name.clone(), _ => "" }
+    layer.set("name", .Text(if own == "" { u.name.clone() } else { "${u.name}/$own" }))
+    // A simulation's events name layers as the used effect names them: here, under the `use` as those layers now
+    // are. One this effect sets names them as it does already.
+    if layer.take("simulate") is .Some(simulate) { layer.set("simulate", renamed_events(simulate, u.name)) }
+    let longest: u64 = 0
+    for i in 0..u.simulate.len() {
+        let key = u.simulate.name(i)
+        if !names_layer(key, own) || key.len() < longest { continue }
+        longest = key.len()
+        layer.set("simulate", u.simulate.value(i).to_owned())
+    }
+    let start = u.start + (number_in(layer, "start")? ?? 0.0)
+    if start != 0.0 { layer.set("start", Json.tidy(start)) }
+    let end: Option<f64> = match number_in(layer, "end")? { .Some(end) => .Some(end), .None => part_duration }
+    let end: Option<f64> = match (end, u.end) {
+        (.Some(a), .Some(b)) => .Some((u.start + a).min(b)),
+        (.Some(a), .None) => .Some(u.start + a),
+        (.None, b) => b,
+    }
+    if end is .Some(end) {
+        // The use's `end` before it would start: it is not there.
+        if end <= start { return false }
+        layer.set("end", Json.tidy(end))
+    }
+    let offset = place_in(layer, "offset")?
+    if moved_place(u.offset, offset, k) is .Some(moved) { layer.set("offset", moved) }
+    // Where a line or an arc ends is a place in the effect's frame, as its offset is.
+    if layer.has("to") {
+        let to = place_in(layer, "to")?
+        layer.set("to", moved_place(u.offset, to, k) ?? .List([.Whole(0), .Whole(0), .Whole(0)]))
+    }
+    // A mesh's and a volume's scale and a light's intensity are curves over their windows.
+    let kind = match layer.get("kind") { .Some(.Text(kind)) => kind.clone(), _ => "" }
+    layer_times(mut layer, "scale", k, kind == "mesh" || kind == "volume")?
+    layer_times(mut layer, "intensity", u.intensity, kind == "light")?
+    // A mesh's fitting is in its `scale` curve, which the player cannot tell from its growing: its distortion is
+    // sized with it here, as the player sizes any other.
+    if kind == "mesh" && k != 1.0 {
+        if number_in(layer, "distort")? is .Some(strength) { layer.set("distort", Json.tidy(strength * k * k)) }
+    }
+    // What this effect says it is for (the longest name that names it), else its own role, no higher than the
+    // `use`'s.
+    let said: Option<Roles> = .None
+    let longest: u64 = 0
+    for role in u.roles {
+        if names_layer(role.0, own) && role.0.len() >= longest { longest = role.0.len(); said = .Some(role.1) }
+    }
+    if said is .Some(roles) {
+        layer.set("role", roles.json())
+    } else if u.role is .Some(cap) {
+        let roles = match layer.get("role") {
+            .None => Roles {},
+            .Some(v) => try { Roles.read(v)? } catch { wrong => fail within("`role`", wrong) },
+        }
+        layer.set("role", roles.at_most(cap).json())
+    }
+    let at_least = quality_in(layer, "at_least")?
+    if u.at_least is .Some(q) && (at_least is .None || at_least is .Some(o) && o < q) { at_least = .Some(q) }
+    let below = quality_in(layer, "below")?
+    if u.below is .Some(q) && (below is .None || below is .Some(o) && q < o) { below = .Some(q) }
+    if at_least is .Some(q) { layer.set("at_least", .Text(q.name())) }
+    if below is .Some(q) { layer.set("below", .Text(q.name())) }
+    // A stand-in stands in for one thing: what the part marked is not marked again otherwise.
+    if u.without is .Some(without) {
+        if layer.get("without") is .Some(.Text(already)) && already != without.name() {
+            fail Wrong {
+                because: folded("""
+                    its layer `$own` is drawn `without` $already already: a layer stands in for one thing, so it
+                    cannot be used `without` ${without.name()}
+                """),
+            }
+        }
+        layer.set("without", .Text(without.name()))
+    }
+    match (at_least, below) { (.Some(a), .Some(b)) => a < b, _ => true }
+}
+
+/// `place` sized `k` times and moved by `by`, as a file writes it: nothing where that is the origin.
+priv fn moved_place(by: [f64; 3], place: [f64; 3], k: f64) -> Option<Json> {
+    let out: Vec<Json> = []
+    let anywhere = false
+    for i in 0..3u64 {
+        let v = Json.tidy(by[i] + place[i] * k)
+        if (v.number() ?? 0.0) != 0.0 { anywhere = true }
+        out.push(v)
+    }
+    if anywhere { .Some(.List(out)) } else { .None }
+}
+
+/// `key` of `layer`, a multiple or a `curve` or a formula over the effect's inputs, times `by`.
+priv fn layer_times(mut layer: Fields, key: str, by: f64, curve: bool) fails { Wrong } {
+    if by == 1.0 { return }
+    let value: Json = match layer.get(key) {
+        .None => Json.tidy(by),
+        .Some(v) => if v is .Text(text) && text.starts_with("=") {
+            Json.Text("=(${text[1..text.len()]}) * ${Json.tidy(by)}")
+        } else if curve {
+            try { curve_times(v, by)? } catch { wrong => fail within("`$key`", wrong) }
+        } else {
+            match v.number() { .Some(n) => Json.tidy(n * by), .None => fail Wrong { because: "`$key` is a number" } }
+        },
+    }
+    layer.set(key, value)
+}

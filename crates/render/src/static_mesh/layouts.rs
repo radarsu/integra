@@ -22,14 +22,11 @@ const PACKED_MERGED: [wgpu::VertexAttribute; 4] = [
 /// The transform's four columns, then the tint.
 const INSTANCE: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
-const INSTANCE_BUFFER: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: size_of::<MeshInstance>() as u64,
-    step_mode: wgpu::VertexStepMode::Instance,
-    attributes: &INSTANCE,
-};
+const INSTANCE_BUFFER: wgpu::VertexBufferLayout<'static> =
+    gpu::rows(size_of::<MeshInstance>(), wgpu::VertexStepMode::Instance, &INSTANCE);
 
 const fn vertex_buffer(stride: usize, attributes: &'static [wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'static> {
-    wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes }
+    gpu::rows(stride, wgpu::VertexStepMode::Vertex, attributes)
 }
 
 /// The vertex buffers `vs_mesh` and `vs_mesh_shadow` read: the mesh's vertices and this frame's
@@ -46,14 +43,15 @@ const PACKED_MERGED_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
 // Plain surfaces read position, normal, colour and (occlusion, gloss), with no procedural
 // parameters. Separate tightly packed streams also let depth-only passes fetch positions alone.
 const PLAIN_STRIDES: [usize; 4] = [12, 12, 12, 8];
-const PLAIN_POSITIONS: wgpu::VertexBufferLayout<'static> = vertex_buffer(12, &wgpu::vertex_attr_array![0 => Float32x3]);
+const PLAIN_POSITIONS: wgpu::VertexBufferLayout<'static> =
+    vertex_buffer(PLAIN_STRIDES[0], &wgpu::vertex_attr_array![0 => Float32x3]);
 const PACKED_PLAIN_POSITIONS: wgpu::VertexBufferLayout<'static> =
     vertex_buffer(packed::PLAIN_STRIDES[0], &wgpu::vertex_attr_array![0 => Float32x3]);
 const MERGED_PLAIN_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 4] = [
     Some(PLAIN_POSITIONS),
-    Some(vertex_buffer(12, &wgpu::vertex_attr_array![1 => Float32x3])),
-    Some(vertex_buffer(12, &wgpu::vertex_attr_array![2 => Float32x3])),
-    Some(vertex_buffer(8, &wgpu::vertex_attr_array![3 => Float32x2])),
+    Some(vertex_buffer(PLAIN_STRIDES[1], &wgpu::vertex_attr_array![1 => Float32x3])),
+    Some(vertex_buffer(PLAIN_STRIDES[2], &wgpu::vertex_attr_array![2 => Float32x3])),
+    Some(vertex_buffer(PLAIN_STRIDES[3], &wgpu::vertex_attr_array![3 => Float32x2])),
 ];
 const PACKED_MERGED_PLAIN_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 4] = [
     Some(PACKED_PLAIN_POSITIONS),
@@ -122,11 +120,8 @@ const PACKED_BUILT_VERTEX: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array!
 ];
 const BUILT_INSTANCE: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4];
-const BUILT_INSTANCE_BUFFER: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: size_of::<MeshInstance>() as u64,
-    step_mode: wgpu::VertexStepMode::Instance,
-    attributes: &BUILT_INSTANCE,
-};
+const BUILT_INSTANCE_BUFFER: wgpu::VertexBufferLayout<'static> =
+    gpu::rows(size_of::<MeshInstance>(), wgpu::VertexStepMode::Instance, &BUILT_INSTANCE);
 const BUILT_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] =
     [Some(vertex_buffer(size_of::<BuiltVertex>(), &BUILT_VERTEX)), Some(BUILT_INSTANCE_BUFFER)];
 const PACKED_BUILT_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] =

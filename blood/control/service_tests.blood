@@ -1,0 +1,332 @@
+/// The control plane over its links: nodes that register, are told things, are lost and come back, and passwords
+/// looked at on other threads meanwhile.
+namespace ig.control
+
+priv bundle LiveService = {
+    std.sys.SystemFs, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+}
+
+/// How many passwords wait at most for the hashers of these tests.
+priv const FEW: u64 = 6
+
+/// A control plane over its links, a clock the test moves, and what each node's half was answered and told.
+linear struct Served {
+    service: ControlService
+    links: ig.cluster.Links
+    events: ig.cluster.LinkEvents
+    now: Moment
+    answers: Vec<(ig.cluster.CallId, ig.cluster.ControlReply)>
+    pushes: Vec<(ig.cluster.LinkId, ig.cluster.ControlPush)>
+    /// The calls that failed, and the links that are over.
+    failed: Vec<ig.cluster.CallId>
+    over: Vec<ig.cluster.LinkId>
+}
+
+priv fn served(config: ControlConfig) -> Served
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno } {
+    served_under(ig.cluster.FleetKey.generate()?, config)?
+}
+
+priv fn served_under(key: ig.cluster.FleetKey, config: ControlConfig) -> Served
+    needs { LiveService } fails { OpenError, std.sys.IoError } {
+    let now = Moment { at: 1000 * SECOND, unix: 1_700_000_000 }
+    let links = ig.cluster.Links.open(key)?
+    errdefer links.shut()
+    let service = ControlService.new(Control.open(config, village(), now)?)
+    serve(move service, move links, now)
+}
+
+priv fn served_by_hashers() -> (Served, Hashers)
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno } {
+    let now = Moment { at: 1000 * SECOND, unix: 1_700_000_000 }
+    let links = ig.cluster.Links.open(ig.cluster.FleetKey.generate()?)?
+    errdefer links.shut()
+    let waker = links.waker()?
+    errdefer waker.release()
+    let control = Control.open(village_config(), village(), now)?
+    let (service, hashers) = ControlService.with_hashers(move control, move waker, FEW)
+    (serve(move service, move links, now), hashers)
+}
+
+priv fn serve(move service: ControlService, move links: ig.cluster.Links, now: Moment) -> Served {
+    Served {
+        service, links, events: ig.cluster.LinkEvents.new(), now, answers: [], pushes: [], failed: [], over: [],
+    }
+}
+
+pub fn Served.close(move s: Served) needs { LiveService } {
+    let Served { service, links, .. } = move s
+    service.close(mut links)
+    links.shut()
+}
+
+/// One turn of the loop a server has.
+pub fn Served.turn(mut s: Served) needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno } {
+    s.links.wait(mut s.events, 1_000_000)?
+    for event in s.events.list {
+        match event {
+            .Answer { call, body } => match s.links.read<ig.cluster.ControlReply>(s.events, call.link, body) {
+                .Some(reply) => s.answers.push((call, reply)),
+                .None => {},
+            },
+            .Push { link, body } => if s.links.read<ig.cluster.ControlPush>(s.events, link, body) is .Some(push) {
+                s.pushes.push((link, push))
+            },
+            .Failed { call, .. } => s.failed.push(call),
+            .Closed { link, .. } => s.over.push(link),
+            _ => {},
+        }
+    }
+    s.service.turn(mut s.links, s.events, s.now)?
+}
+
+/// Turns until `call` is answered: what with; an error if it failed.
+pub fn Served.answer(mut s: Served, call: ig.cluster.CallId) -> ig.cluster.ControlReply
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno } {
+    for _ in 0..10_000u64 {
+        for one in s.answers { if one.0 == call { return one.1.clone() } }
+        if s.failed.contains(call) { return .Error("it failed") }
+        s.turn()?
+    }
+    .Error("nothing was answered")
+}
+
+pub fn Served.ask(mut s: Served, link: ig.cluster.LinkId, request: ig.cluster.ControlRequest) -> ig.cluster.ControlReply
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno, ig.cluster.LinkError } {
+    let call = s.links.call(link, request)?
+    s.answer(call)?
+}
+
+/// Registers a node over a link of its own.
+pub fn Served.join(mut s: Served, n: u16, hosting: Vec<(str, ig.kernel.Epoch)> = []) -> ig.cluster.LinkId
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno, ig.cluster.LinkError } {
+    let (link, _) = s.links.pair(ig.cluster.CONTROL_LINK)
+    let reply = s.ask(link, .Register { node: node_info("eu", n), hosting: hosting.clone() })?
+    assert reply is .Registered { .. }
+    link
+}
+
+/// What `link`'s node was told since last asked.
+pub fn Served.told(mut s: Served, link: ig.cluster.LinkId) -> Vec<ig.cluster.ControlPush>
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno } {
+    for _ in 0..4u64 { s.turn()? }
+    let told = [one.1.clone() for one in s.pushes if one.0 == link]
+    s.pushes.retain { one => one.0 != link }
+    told
+}
+
+test "a link is a node once it has registered, and is told what the node is" {
+    provide { LiveService } {
+        let s = served(village_config())?
+        defer s.close()
+        let a = s.join(1)?
+        let given = hosts(s.told(a)?)
+        assert given.len() == 1 && given[0].0 == SQUARE
+        assert s.ask(a, .Hosted { partition: SQUARE, epoch: given[0].1 })? == .Ok
+        // Another link is nobody's until it registers.
+        let (stranger, _) = s.links.pair(ig.cluster.CONTROL_LINK)
+        assert why_not(s.ask(stranger, .Hosted { partition: SQUARE, epoch: given[0].1 })?) == NEEDS_NODE
+        let twice = s.ask(a, .Register { node: node_info("eu", 9), hosting: [] })?
+        assert why_not(twice) == "this node is registered already"
+        // A notice is answered nothing, and a question asked as one is not answered either.
+        let call = s.links.call(a, ig.cluster.ControlRequest.Heartbeat { load: ig.cluster.Load {} })?
+        assert why_not(s.answer(call)?) == "it failed"
+        s.links.notify(a, ig.cluster.ControlRequest.Fleet)?
+        s.links.notify(a, ig.cluster.ControlRequest.Authenticate { auth: .Token("x"), address: from_ip(HERE) })?
+        assert s.told(a)? == [] && s.over.len() == 0
+        // Its link gone, what it is told waits for it: here, that Rowan is forgotten.
+        s.links.close(a)
+        s.turn()?
+        s.turn()?
+        assert s.over.contains(a)
+        let rowan = signed(s.ask(stranger, .Authenticate { auth: register_as("rowan"), address: from_ip(HERE) })?)
+        assert rowan.id == 1
+        let back = s.join(1, given)?
+        assert s.told(back)? == [] && s.service.nodes.len() == 1
+    }
+}
+
+test "a node lost is hung up on, and registers again" {
+    provide { LiveService } {
+        let s = served(village_config())?
+        defer s.close()
+        let (a, b) = (s.join(1)?, s.join(2)?)
+        assert hosts(s.told(a)?).len() == 1 && s.told(b)? == []
+        // B beats, A does not.
+        s.now.at += 40 * SECOND
+        s.links.notify(b, ig.cluster.ControlRequest.Heartbeat { load: ig.cluster.Load {} })?
+        assert s.told(b)? == [] && s.over.len() == 0
+        s.now.at += 40 * SECOND
+        assert hosts(s.told(b)?).len() == 1 && s.over.contains(a) && !s.links.is_up(a) && s.links.is_up(b)
+        let again = s.join(1)?
+        assert s.told(again)? == [] && s.service.nodes.len() == 2
+    }
+}
+
+test "a node lost is hung up on, however much it left unread" {
+    provide { LiveService } {
+        let key = ig.cluster.FleetKey.generate()?
+        let s = served_under(key, village_config())?
+        defer s.close()
+        let node = ig.cluster.Links.open(key)?
+        defer node.shut()
+        let port = s.links.listen(std.sys.SocketAddr.localhost(0), ig.cluster.CONTROL_LINK)?
+        let at = ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(port) }
+        let link = node.dial(at, ig.cluster.CONTROL_LINK)
+        let _ = node.call(link, ig.cluster.ControlRequest.Register { node: node_info("eu", 1), hosting: [] })?
+        let events = ig.cluster.LinkEvents.new()
+        for _ in 0..5_000u64 {
+            if s.service.nodes.len() == 1 { break }
+            node.wait(mut events, 1_000_000)?
+            s.turn()?
+        }
+        assert s.service.nodes.len() == 1
+        // It reads nothing from now on, and more waits for it than its socket holds.
+        let its = s.service.nodes[0].link
+        let flood: ig.cluster.ControlPush = .Heard { to: [], from: "", text: "x".repeat(15_000_000) }
+        for _ in 0..3u64 { s.links.push(its, flood)? }
+        s.turn()?
+        assert s.links.queued(its) > LATE && s.links.is_up(its)
+        s.now.at += 61 * SECOND
+        s.turn()?
+        assert !s.links.is_up(its)
+    }
+}
+
+test "whoever comes with more passwords than may wait is asked back, in the words that go with what they asked" {
+    provide { LiveService } {
+        // Nobody looks at any: those asked first wait.
+        let (s, hashers) = served_by_hashers()?
+        let answers: Option<Vec<ig.cluster.ControlReply>> = try crowded(mut s)
+        s.close()
+        hashers.close()
+        assert answers == .Some([refusal(BUSY_SERVER, .Full), .Error(BUSY_SERVER)])
+    }
+}
+
+/// What one who signs in and one who secures an account are answered while as many wait as may.
+priv fn crowded(mut s: Served) -> Vec<ig.cluster.ControlReply>
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno, ig.cluster.LinkError } {
+    let node = s.join(1)?
+    let guest = signed(s.ask(node, .Authenticate { auth: .Provisional, address: from_ip(HERE) })?)
+    for i in 0..FEW {
+        let auth = register_as("player$i")
+        let _ = s.links.call(node, ig.cluster.ControlRequest.Authenticate { auth, address: from_ip("192.0.2.$i") })?
+    }
+    [
+        s.ask(node, .Authenticate { auth: register_as("rowan"), address: from_ip(HERE) })?,
+        s.ask(node, .Secure { account: guest.name.clone(), name: "Kestrel", password: PASSWORD })?,
+    ]
+}
+
+test "half the processors look at passwords, and one at least" {
+    for (processors, wanted) in [(0u64, 1u64), (1, 1), (2, 1), (3, 2), (24, 12)] {
+        assert Hashers.wanted(processors) == wanted
+    }
+}
+
+test "passwords are looked at by the hashers, and hold up nobody" {
+    provide { LiveService, std.tasks.PoolTasks } {
+        let (s, hashers) = served_by_hashers()?
+        assert by_two(move s, hashers)
+        hashers.close()
+    }
+}
+
+/// Whether [[hashed]] goes to its end with two hashers at work.
+priv fn by_two(move s: Served, hashers: Hashers) -> bool needs { LiveService, std.tasks.Tasks } {
+    scope {
+        let first = fork { hashers.work() }
+        let second = fork { hashers.work() }
+        let passed: Option<()> = try hashed(mut s)
+        s.close()
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        passed is .Some(_)
+    }
+}
+
+/// Signs people in while a node asks for other things.
+priv fn hashed(mut s: Served)
+    needs { LiveService } fails { OpenError, std.sys.IoError, std.os.Errno, ig.cluster.LinkError } {
+    let node = s.join(1)?
+    let calls = [
+        s.links.call(node, ig.cluster.ControlRequest.Authenticate {
+            auth: register_as("player$i"), address: from_ip("192.0.2.$i"),
+        })? for i in 0..6
+    ]
+    // Asked last, answered first.
+    assert s.ask(node, .Listing)? is .Json(_)
+    assert s.answers.len() < 7
+    let ids: Vec<u64> = []
+    for call in calls {
+        let reply = signed(s.answer(call)?)
+        assert reply.token.len() > 20
+        ids.push(reply.id)
+    }
+    ids.sort()
+    assert ids == [1, 2, 3, 4, 5, 6] && s.service.control.count() == 6
+
+    // Whoever comes with more than may wait is asked to come back; the rest are answered.
+    let crowd = [
+        s.links.call(node, ig.cluster.ControlRequest.Authenticate {
+            auth: sign_in_as("player0", "guess $i"), address: from_ip("198.51.100.$i"),
+        })? for i in 0..FEW + 10
+    ]
+    s.turn()?
+    let busy: u64 = 0
+    for i in 0..8 { if s.answer(crowd[FEW + 9 - i])? == refusal(BUSY_SERVER, .Full) { busy += 1 } }
+    assert busy >= 4
+}
+
+test "a link that takes nothing holds up nobody" {
+    provide { LiveService } {
+        let s = served(village_config())?
+        defer s.close()
+        let a = s.join(1)?
+        let _ = s.told(a)?
+        assert signed(s.ask(a, .Authenticate { auth: register_as("rowan"), address: from_ip(HERE) })?).id == 1
+        let rowan = made(s.ask(a, .CreateCharacter {
+            account: "rowan", name: "Rowan", profile: colour(1), record: ig.kernel.Record {},
+        })?)
+        // An answer longer than the link takes is none: the caller hears that it failed.
+        let huge = "x".repeat(ig.cluster.CONTROL_LINK.max_frame)
+        let (called, back) = s.links.pair(ig.cluster.CONTROL_LINK)
+        let call = s.links.call(called, ig.cluster.ControlRequest.Fleet)?
+        s.links.wait(mut s.events, 0)?
+        for event in s.events.list { if event is .Call { call, .. } { say(mut s.links, call, .Json(huge.clone())) } }
+        assert why_not(s.answer(call)?) == "it failed" && s.links.is_up(called) && s.links.is_up(back)
+        assert s.ask(a, .Held { identities: [rowan] })? == .Identity(.None)
+    }
+}
+
+priv bundle SimService = {
+    std.sys.SimFs, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+}
+
+test "a database that breaks is read again, and every node registers with what it kept" {
+    provide { SimDisk() } { provide { SimService } {
+        let s = served(village_config(.Some("/control.db")))?
+        defer s.close()
+        let a = s.join(1)?
+        let given = hosts(s.told(a)?)
+        let enter: ig.cluster.ControlRequest = .Authenticate { auth: register_as("rowan"), address: from_ip(HERE) }
+        assert signed(s.ask(a, enter)?).id == 1
+        // Each operation of a write fails in its turn, until one of them leaves the database unusable.
+        let refused: u64 = 0
+        for eio_at in 1..64u64 {
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+            let reply = s.ask(a, .CreateCharacter {
+                account: "rowan", name: "R${1000 + eio_at}", profile: colour(1), record: ig.kernel.Record {},
+            })?
+            std.sim.Disk.faults(no_faults())
+            if reply is .Error(_) { refused += 1 }
+            if s.told(a)? == [] && !s.links.is_up(a) { break }
+        }
+        assert refused > 0 && !s.links.is_up(a) && s.service.nodes.len() == 0
+        // Back with its lease, it goes on, and so do the people.
+        let back = s.join(1, given)?
+        assert s.told(back)? == [] && s.ask(back, .Hosted { partition: SQUARE, epoch: given[0].1 })? == .Ok
+        assert signed(s.ask(back, .Authenticate { auth: sign_in_as("rowan"), address: from_ip(HERE) })?).id == 1
+    } }
+}

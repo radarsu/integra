@@ -1,0 +1,436 @@
+/// `ig.control`: the **control plane** of a fleet of servers (`ig.cluster`): what no single node can see.
+///
+/// A lone server runs it in its own process, with itself as the one node of one region; a fleet runs it as a process
+/// of its own, every node linked to it ([[ControlService]]). It asks little of the game ([[ControlGame]]), and is a
+/// value that knows nothing of links, clocks or threads: [[Control.ask]] answers one `ig.cluster.ControlRequest` of
+/// a node at a [[Moment]], [[Control.sweep]] is told that time passed, and what it has to tell a node unasked waits
+/// in [[Control.take_pushes]].
+///
+/// ## What it keeps, and why
+///
+/// - **Accounts** (`accounts.blood`): every account, its characters with their profiles and newest records, hashed
+///   session tokens (so a token signs in on any node, and survives restarts), and each account's newest **claim** to
+///   play. An account plays one character at a time, fleet-wide: a [[ControlRequest.Claim]] numbers the session
+///   (`ig.kernel.Epoch`) and ends whichever session of the account played before ([[ControlPush.Kick]] to its node,
+///   or to every node when that is not known after a restart). A record write is kept only if the `(claim, seq)` it
+///   carries is newer than the kept one's, so a node that lost a character can never write over a newer session.
+/// - **The directory** (`directory.blood`): every node and how busy it is; every partition (the game's own, every
+///   place players founded, every instance), the node hosting it and its lease; which identity each place calls home
+///   and what it lists, from the nodes' reports. Routing a signing-in character, the public listing and founding
+///   read it.
+/// - **Words said to a home** (`chat.blood`): nothing, since the claims say who plays where and the directory who
+///   lives where.
+/// - **The database** (`store.blood`): accounts, characters, sessions, every durable partition (never an instance)
+///   and its region, every name a place was founded under, and the counters. Written before any answer that depends
+///   on it goes out. Which node hosts what is not kept: nodes register again and say.
+///
+/// ## Leases
+///
+/// A durable partition is given to one node at a time, each time under a new epoch (one counter for every partition
+/// and every claim, kept, so an epoch is never given twice). A node silent for longer than [[ControlConfig.lease]]
+/// is lost: its durable partitions wait for another node of their region, or for any node after
+/// [[ControlConfig.grace]]; its instances are gone. A node that stops says so sooner: the durable partitions it gives
+/// back ([[ControlRequest.Unhosted]]) go to another node at once, never back to it, and nothing else is given to it
+/// from then on.
+///
+/// ## Where places live
+///
+/// A place lives in the region its people play from. It starts in the region its founder played from. Every
+/// [[ControlRequest.Claim]] says where its player plays from, and the control plane keeps, for each character, the
+/// region it last played from, and for each place, the region most of those it calls home play from. When that is
+/// not the place's own for [[ControlConfig.follow]] (a drift to yet another region starts afresh), the place moves
+/// at a calm moment: when nobody is in it (its reports say how many are). An operator moves one at once
+/// ([[ControlRequest.Move]]).
+///
+/// A move never loses a tick: the holder is told [[ControlPush.Unhost]] with nowhere to send its players (there are
+/// none, or an operator's move signs them out to sign in again), saves the partition, flushes its journal and lets
+/// it go, and says [[ControlRequest.Unhosted]]; only then is the partition given, under a new epoch, to a node of the
+/// new region (which loads it, journal and all), or to any node once it has waited [[ControlConfig.grace]] for one
+/// there. A holder lost mid-move leaves the partition to the new region all the same, and one that comes back with
+/// it still hosted is told to let it go again. Nobody is seated in it meanwhile: a character whose home waits for a
+/// node is asked to come back in a moment.
+///
+/// ## Joining
+///
+/// A node that registers lists what it hosts already: a lease still current is kept, any other partition is told
+/// [[ControlPush.Unhost]] (with where it is hosted now, if anywhere). After the control plane itself restarts,
+/// durable partitions that were leased wait [[ControlConfig.adopt]] for the nodes holding them to register again
+/// before they are given to others. A node registering with the URL of a node already registered replaces it.
+///
+/// Instances are placed on demand ([[ControlRequest.Place]]): where hosted already, else on a node of the region of
+/// the players they are for, the asking node itself when it is in that region and has room. Places are founded the
+/// same way ([[ControlRequest.Found]]) and become durable once their node says [[ControlRequest.Hosted]].
+///
+/// ## Episodes
+///
+/// Every node says what there is to watch on it ([[ControlRequest.Showing]]), and any node asks for all of it
+/// ([[ControlRequest.Episodes]]) to list for its players; a watcher of an episode on another node is served by that
+/// node over the link between them (`ig.cluster.PeerRequest`). A lost node's episodes go with it.
+///
+/// ## Answers and notices
+///
+/// Every request is answered from what the control plane holds: nothing waits on another node. Records, reports,
+/// releases, partitions let go, episodes shown and heartbeats are notices, not answered. Every other request is, with
+/// an [[ControlReply.Error]] when it cannot be done (a request only a node may make, from no node; a database that
+/// cannot be written). Passwords are looked at outside ([[Asked.Password]]), so nobody waits for another's.
+namespace ig.control
+
+/// How many made-up names a provisional account is offered before its making gives up.
+priv const NEWCOMER_TRIES: u64 = 64
+/// How many lines of [[Control.take_log]] are kept for who does not take them.
+priv const MOST_SAID: u64 = 10_000
+
+/// When something is asked: by a clock that only runs forward, in nanoseconds, and in Unix seconds.
+@derive(Copy, Eq, Show)
+pub struct Moment { pub at: u64, pub unix: u64 }
+
+pub fn Moment.now() -> Moment needs { std.sys.Clock } {
+    Moment { at: std.sys.Clock.now(), unix: ig.protocol.unix_now() }
+}
+
+/// What came of a request.
+pub enum Asked {
+    Reply(ig.cluster.ControlReply)
+    /// It was a notice.
+    Nothing
+    /// A password is to be looked at first: [[PasswordWork.run]] it, on any thread, then [[Control.resume]].
+    Password(PasswordWork)
+}
+
+/// What the control plane needs of the system: its database's files, and secrets nobody can guess.
+pub bundle ControlHost = { std.sys.Fs, std.sys.Random }
+
+/// The control plane. One thread owns it.
+pub linear struct Control {
+    priv config: ControlConfig
+    priv game: ControlGame
+    /// The home region's number.
+    priv home: u16
+    priv db: bsqlite.Database
+    priv accounts: Accounts
+    priv wrong_by_name: Tally
+    priv wrong_by_address: Tally
+    priv registered: Tally
+    priv dir: Directory
+    priv next_epoch: u64
+    /// When idle sessions and provisional accounts were last looked for.
+    priv expired: u64
+    priv said: Vec<str>
+}
+
+/// Opens the control plane `config` describes for `game`: its database read (or made), checked against this build
+/// and game, and the game's own partitions in it.
+pub fn Control.open(config: ControlConfig, move game: ControlGame, now: Moment) -> Control
+    needs { ControlHost } fails { OpenError } {
+    let home: Option<u16> = .None
+    for one in config.regions {
+        if one.id == 0 { fail .Failed("region 0 is no region: number them from 1") }
+        if one.name == config.home { home = .Some(one.id) }
+    }
+    let .Some(home) = home else { fail .Failed("the home region `${config.home}` is not one of the fleet's") }
+    let db = connect(config.db) catch { why => fail broken(why) }
+    errdefer db.close()
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail .Failed("no randomness: error $code") }
+    let accounts = Accounts.new(key)
+    let dir = Directory { regions: config.regions.clone(), ranks: std.SecureMap.with_key(key) }
+    let loaded = load(mut db, config, game, home, now, mut accounts, mut dir) catch { why => fail broken(why) }
+    let next_epoch = match loaded { .Ok(next) => next, .Err(why) => fail why }
+    Control {
+        config: config.clone(), game, home, db, accounts,
+        wrong_by_name: Tally.new(FAILURE_WINDOW, key), wrong_by_address: Tally.new(FAILURE_WINDOW, key),
+        registered: Tally.new(REGISTRATION_WINDOW, key), dir, next_epoch, expired: now.at, said: [],
+    }
+}
+
+pub fn Control.close(move control: Control) needs { std.sys.Fs } {
+    let Control { db, .. } = move control
+    db.close()
+}
+
+/// Closes the database and opens it anew, as a restart would: nothing that was not saved is believed.
+pub fn Control.reopen(mut control: Control, now: Moment) needs { ControlHost } fails { OpenError } {
+    // Closed before it is opened again: one of the two would find it locked.
+    let empty = connect(.None) catch { why => fail broken(why) }
+    let old = std.mem.replace(mut control.db, move empty)
+    old.close()
+    let db = connect(control.config.db) catch { why => fail broken(why) }
+    let empty = std.mem.replace(mut control.db, move db)
+    empty.close()
+    control.accounts.clear()
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail .Failed("no randomness: error $code") }
+    control.dir = Directory { regions: control.config.regions.clone(), ranks: std.SecureMap.with_key(key) }
+    let loaded = load(
+        mut control.db, control.config, control.game, control.home, now, mut control.accounts, mut control.dir,
+    ) catch { why => fail broken(why) }
+    match loaded { .Ok(next) => control.next_epoch = next, .Err(why) => fail why }
+    control.say("the database was read again")
+}
+
+priv fn broken(why: bsqlite.Error) -> OpenError { .Failed("the control plane's database: ${bsqlite.error_text(why)}") }
+
+/// Reads everything `db` keeps into `accounts` and `dir`, and settles the game's own partitions in it: the epoch to
+/// give next.
+priv fn load(
+    mut db: bsqlite.Database, config: ControlConfig, game: ControlGame, home: u16, now: Moment,
+    mut accounts: Accounts, mut dir: Directory,
+) -> Result<u64, OpenError> needs { std.sys.Fs } fails { bsqlite.Error } {
+    match identify(mut db, game.name)? {
+        .Empty => lay_out(mut db, game.name)?,
+        .Other(why) => return .Err(.Incompatible(why.clone())),
+        .Ours => {},
+    }
+    accounts.next_account = count_of(mut db, .NextAccount)?
+    accounts.next_character = count_of(mut db, .NextCharacter)?
+    for account in stored_accounts(mut db)? { accounts.insert(account.clone()) }
+    let characters = match stored_characters(mut db)? { .Ok(all) => all, .Err(why) => return .Err(.Incompatible(why)) }
+    for character in characters {
+        if !character.profile.is_none() && game.refuses_profile(character.profile) is .Some(why) {
+            return .Err(.Incompatible("character `${character.name}`: profile: $why"))
+        }
+        if game.refuses_record(character.record) is .Some(why) {
+            return .Err(.Incompatible("character ${character.id}: record: $why"))
+        }
+        if !accounts.add_character(character.clone()) {
+            return .Err(.Failed("character ${character.id} has no account"))
+        }
+    }
+    delete_sessions_before(mut db, now.unix - std.num.min(SESSION_IDLE, now.unix))?
+    for one in stored_sessions(mut db)? { accounts.sessions.insert(one.0.clone(), one.1) }
+    if settle_partitions(mut db, config, game, home, now, mut dir)? is .Some(why) { return .Err(why) }
+    dir.used = stored_names(mut db)?
+    dir.used.sort()
+    .Ok(count_of(mut db, .NextEpoch)?)
+}
+
+/// The game's own partitions as this build and configuration name them, before every place founded: any other of the
+/// game's the database has is not hosted any more.
+priv fn settle_partitions(
+    mut db: bsqlite.Database, config: ControlConfig, game: ControlGame, home: u16, now: Moment, mut dir: Directory,
+) -> Option<OpenError> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = stored_partitions(mut db)?
+    for row in rows {
+        if row.is_founded && place_name_flaw(row.name) is .Some(why) {
+            return .Some(.Incompatible("a founded place: $why"))
+        }
+    }
+    let games: Vec<PartitionRow> = []
+    for own in game_partitions(game, config) {
+        let row = PartitionRow {
+            name: own.0.clone(), is_founded: false, level: own.1.clone(), seed: own.2, r#region: home,
+            epoch: ig.kernel.Epoch {}, order: games.len(),
+        }
+        for old in rows { if old.name == row.name { row.epoch = old.epoch } }
+        games.push(move row)
+    }
+    db.transaction { mut tx =>
+        for old in rows { if !old.is_founded && !is_among(games, old.name) { delete_partition(mut tx, old.name)? } }
+        for row in games { store_partition(mut tx, row)? }
+    }?
+    let hosted = [row.clone() for row in rows if row.is_founded && !is_among(games, row.name)]
+    for row in games { hosted.push(row.clone()) }
+    hosted.sort_by { a, b => a.order.cmp(b.order).then(a.name.cmp(b.name)) }
+    for row in hosted {
+        dir.add(Part {
+            name: row.name.clone(), kind: if row.is_founded { .Founded } else { .Game }, level: row.level.clone(),
+            seed: row.seed, r#region: row.r#region, epoch: row.epoch, order: row.order, waiting: now.at,
+            adopt_until: if row.epoch.raw > 0 { now.at.saturating_add(config.adopt) } else { 0 },
+        })
+    }
+    .None
+}
+
+priv fn is_among(rows: Vec<PartitionRow>, name: str) -> bool {
+    for row in rows { if row.name == name { return true } }
+    false
+}
+
+/// Erases what the database of `config` keeps because it does not fit this build, keeping only `admin`'s login if it
+/// can be read there; the next [[Control.open]] starts the game over. Nothing to do for a database in memory. Says
+/// what it did.
+pub fn start_over(config: ControlConfig, game: ControlGame, admin: Option<str>, now: Moment) -> str
+    needs { ControlHost } fails { OpenError } {
+    let .Some(path) = config.db else { return "nothing is kept: the game starts over anyway" }
+    let login = match admin { .Some(name) => admin_login(path, name), .None => Option<(str, str)>.None }
+    for suffix in ["", "-wal", "-shm"] {
+        std.sys.Fs.remove("$path$suffix") catch {
+            why => if !(why.kind is .NotFound) { fail .Failed("cannot remove $path$suffix: $why") },
+        }
+    }
+    try {
+        let db = connect(.Some(path.clone()))?
+        defer db.close()
+        lay_out(mut db, game.name)?
+        let .Some(login) = login else { return "the game starts over; no accounts kept" }
+        db.transaction { mut tx => erase(mut tx, .Some(admin_account(login.0, login.1, now.unix)))? }?
+        "the game starts over; admin `${login.0}` keeps its login"
+    } catch { why => fail broken(why) }
+}
+
+/// Admin `name` as a fresh database keeps it: account 1, made now.
+priv fn admin_account(name: str, password: str, unix: u64) -> Account {
+    Account { id: 1, name: name.clone(), password: password.clone(), created: unix, is_admin: true }
+}
+
+// ---- what is asked ----
+
+/// Answers `request` from node `from` (none before it registered: a [[ControlRequest.Register]] answers the
+/// `ig.cluster.NodeId` every later request of its link comes from).
+pub fn Control.ask(
+    mut control: Control, from: Option<ig.cluster.NodeId>, request: ig.cluster.ControlRequest, now: Moment,
+) -> Asked needs { ControlHost } fails { std.os.Errno } {
+    match request {
+        // Notices; none of a node that is not registered means anything.
+        .Heartbeat { load } => if from is .Some(from) { control.heartbeat(from, load, now) },
+        .Records { writes } => control.keep_records(writes),
+        .Release { account, claim } => control.release(account, claim),
+        .Report { partitions } => if from is .Some(from) { control.report(from, partitions, now) },
+        .Unhosted { partition, epoch } => if from is .Some(from) { control.unhosted(from, partition, epoch, now) },
+        .Showing { episodes } => if from is .Some(from) && control.dir.node(from) is .Some(i) {
+            control.dir.nodes[i].showing = episodes.clone()
+        },
+        .Authenticate { auth, address } => return control.authenticate(auth, address, now)?,
+        .Secure { account, name, password } => return control.secure(account, name, password)?,
+        _ => return .Reply(control.reply(from, request, now)),
+    }
+    .Nothing
+}
+
+/// Answers as [[Control.ask]] does, looking at a password there and then: for tests, and tools with nobody waiting.
+pub fn Control.answer(
+    mut control: Control, from: Option<ig.cluster.NodeId>, request: ig.cluster.ControlRequest, now: Moment,
+) -> Option<ig.cluster.ControlReply> needs { ControlHost } fails { std.os.Errno } {
+    match control.ask(from, request, now)? {
+        .Reply(reply) => .Some(reply),
+        .Nothing => .None,
+        .Password(work) => .Some(control.resume(work.run(), now)?),
+    }
+}
+
+/// The requests answered at once from what is held.
+pub fn Control.reply(
+    mut control: Control, from: Option<ig.cluster.NodeId>, request: ig.cluster.ControlRequest, now: Moment,
+) -> ig.cluster.ControlReply needs { ControlHost } {
+    match request {
+        .Register { node, hosting } => match from {
+            .Some(_) => .Error("this node is registered already"),
+            .None => control.register(node, hosting, now),
+        },
+        .Characters { account } => .Characters(match control.accounts.find(account) {
+            .Some(account) => control.kept(account),
+            .None => [],
+        }),
+        .CreateCharacter { account, name, profile, record } => control.create_character(
+            account, name, profile, record, now,
+        ),
+        .DeleteCharacter { account, character } => control.delete_character(account, character),
+        .Held { identities } => {
+            for identity in identities { if control.dir.is_held(identity) { return .Identity(.Some(identity)) } }
+            .Identity(.None)
+        },
+        .Claim { account, character, origin } => match from {
+            .Some(from) => control.claim(from, account, character, origin, now),
+            .None => .Error(NEEDS_NODE),
+        },
+        .SayHome { account, text } => match from {
+            .Some(from) => control.say_home(from, account, text),
+            .None => .Error(NEEDS_NODE),
+        },
+        .Route { identity, kin, wanted, found, settle } => {
+            let who = Traveller {
+                identity, kin: kin.clone(), wanted: wanted.clone(), founds: found, is_settled: settle,
+            }
+            control.route(who)
+        },
+        .Locate { partition } => .Located(control.dir.locate(partition)),
+        .Listing => .Json(control.dir.listed(control.can_found(), control.config.max_founded)),
+        .Place { partition, level, seed, keep, origin } => {
+            control.place(from, partition, ig.kernel.Instance { level: level.clone(), seed, keep }, origin, now)
+        },
+        .Found { request, founder, origin } => control.found(from, request, founder, origin, now),
+        .Hosted { partition, epoch } => match from {
+            .Some(from) => control.hosted(from, partition, epoch),
+            .None => .Error(NEEDS_NODE),
+        },
+        .Episodes => .Episodes(control.dir.episodes()),
+        .Fleet => .Json(control.dir.fleet(now.at)),
+        .Reset { operator, args } => control.reset(operator, args, now),
+        .Move { partition, r#region: to } => control.move_to(partition, to, now),
+        // Answered by [[Control.ask]], each its own way.
+        .Heartbeat { .. } | .Records { .. } | .Release { .. } | .Report { .. } | .Unhosted { .. } | .Showing { .. } |
+            .Authenticate { .. } | .Secure { .. } => .Ok,
+    }
+}
+
+priv const NEEDS_NODE: str = "only a registered node asks that"
+
+/// Whether players found places here.
+pub fn Control.can_found(control: Control) -> bool {
+    control.game.charter is .Some(_) && control.config.level is .None && control.game.partitions.len() > 0
+}
+
+/// `account`'s characters as they stand.
+pub fn Control.kept(control: Control, account: Account) -> Vec<ig.cluster.Kept> {
+    control.accounts.kept(account) { id =>
+        match control.dir.home(id) { .Some(i) => .Some(control.dir.parts[i].name.clone()), .None => .None }
+    }
+}
+
+// ---- what it says ----
+
+/// What node `to` is to be told, in order, now that its link takes it; none once the control plane let the node go
+/// (it registers again). Pushes that are never taken wait for the node's link to come back, or for it to be lost.
+pub fn Control.take_pushes(mut control: Control, to: ig.cluster.NodeId) -> Option<Vec<ig.cluster.ControlPush>> {
+    let i = control.dir.node(to)?
+    control.dir.nodes[i].is_attached = true
+    .Some(std.mem.replace(mut control.dir.nodes[i].outbox, []))
+}
+
+/// Whether node `id` is registered still: it was not lost, nor replaced by one that registered with its URL.
+pub fn Control.has_node(control: Control, id: ig.cluster.NodeId) -> bool { control.dir.node(id) is .Some(_) }
+
+/// The link of node `id` is gone: what it is told waits, and words are not kept for it.
+pub fn Control.detach(mut control: Control, id: ig.cluster.NodeId) {
+    if control.dir.node(id) is .Some(i) { control.dir.nodes[i].is_attached = false }
+}
+
+/// What it did since last asked, a line each, for an operator's log.
+pub fn Control.take_log(mut control: Control) -> Vec<str> { std.mem.replace(mut control.said, []) }
+
+pub fn Control.say(mut control: Control, line: str) {
+    if control.said.len() < MOST_SAID { control.said.push(line.clone()) }
+}
+
+/// How many accounts there are.
+pub fn Control.count(control: Control) -> u64 { control.accounts.accounts.len() }
+
+/// The names of the admin accounts, in order.
+pub fn Control.admins(control: Control) -> Vec<str> {
+    let names = [a.name.clone() for a in control.accounts.accounts.values_view() if a.is_admin]
+    names.sort_by { a, b => name_key(a).cmp(name_key(b)) }
+    names
+}
+
+// ---- the database ----
+
+/// Why a write came to nothing, if it did: nothing has changed then. `what` is what could not be done, for the log.
+pub fn Control.unsaved(
+    mut control: Control, done: Result<(), bsqlite.Error>, what: str = "cannot write the database",
+) -> Option<str> {
+    let .Err(why) = done else { return .None }
+    let why = bsqlite.error_text(why)
+    control.say("$what: $why")
+    .Some(why)
+}
+
+/// Whether its database is beyond use: a write failed half done (a disk that is full or failing), so what the file
+/// holds is known only once it is read again. Close it and open it anew: until then nothing more is saved.
+pub fn Control.is_broken(control: Control) -> bool { control.db.is_poisoned() }
+
+priv fn not_saved(why: str) -> ig.cluster.ControlReply { .Error("the control plane could not save: $why") }
+
+/// The next epoch, for a lease or a claim: never given twice once it is saved.
+pub fn Control.epoch(mut control: Control) -> ig.kernel.Epoch {
+    let epoch = ig.kernel.Epoch { raw: control.next_epoch }
+    control.next_epoch += 1
+    epoch
+}

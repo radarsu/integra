@@ -1,0 +1,145 @@
+/// The journal: every tick's input, kept beside a stored world so that a crash loses almost nothing. A world is
+/// deterministic, so what it was at any tick is the last snapshot and the inputs since; a [[Store]] is given the
+/// snapshot every so often, and a journal the inputs in between, about every [[JOURNAL_FLUSH]], as segments under the
+/// holder's epoch. [[Store.load]] replays them onto the snapshot.
+///
+/// Each tick goes into a segment with the state hash of the world after it, so a replay is checked tick by tick: a
+/// build that steps the world differently is found at the first tick it differs, and nothing from there is trusted
+/// ([[Diverged]]).
+///
+/// What a crash loses: the ticks appended since the last flush, and those still on their way to the thread that
+/// writes. A segment is put whole or not at all, so a crash leaves no half segment: one that does not read as one is
+/// damage, and loading stops on it rather than silently starting from the tick before.
+///
+/// ```text
+/// journal/<first tick>-<last tick>.seg     magic "INTJ", format (u32 LE), then for each tick: tick (u64 LE), state
+///                                          hash after it (u64 LE), input length (u32 LE), the input
+///                                          (`ig.kernel.Wire`)
+/// ```
+///
+/// Both ticks in the name are of inputs: the world's tick when each is applied. Ticks in one segment follow each
+/// other, and so do segments; a gap is damage.
+namespace ig.host
+
+/// How long the journal holds ticks before putting them as a segment, in nanoseconds: what a crash loses.
+pub const JOURNAL_FLUSH: u64 = 1_000_000_000
+
+priv const JOURNAL_MAGIC: str = "INTJ"
+priv const JOURNAL_FORMAT: u32 = 3
+priv const SEGMENT_SUFFIX: str = ".seg"
+/// A tick's bytes before its input's.
+priv const TICK_HEAD: u64 = 20
+
+/// One tick for the journal: its input's bytes, and the hash of the world after it.
+@derive(Eq)
+pub struct JournalTick {
+    /// The tick the input is for.
+    tick: u64
+    hash: ig.kernel.StateHash
+    input: Vec<u8>
+}
+
+/// `input` as applied to produce a world whose hash is `hash`.
+pub fn JournalTick.of<C: ig.kernel.Wire>(input: ig.kernel.TickInput<C>, hash: ig.kernel.StateHash) -> JournalTick {
+    JournalTick { tick: input.tick, hash, input: ig.kernel.to_wire(input) }
+}
+
+/// A world's journal under its holder's epoch, kept by the thread that writes: ticks appended as they are stepped,
+/// put as segments, and the saves of the same world, so that what a snapshot covers is not journaled after it.
+pub struct Journal {
+    store: Store
+    priv pending: Vec<JournalTick> = []
+    /// The tick the next input must be for, once one was appended.
+    priv next: Option<u64> = .None
+    /// When the pending ticks began to wait.
+    priv flushed: u64
+}
+
+/// A journal begun at `now` (in nanoseconds, on whatever clock the caller appends by).
+pub fn Journal.new(store: Store, now: u64) -> Journal { Journal { store: store.clone(), flushed: now } }
+
+/// Ticks appended and not yet put.
+pub fn Journal.pending(j: Journal) -> u64 { j.pending.len() }
+
+/// Append a tick (the one after the last appended), and put a segment if [[JOURNAL_FLUSH]] has passed since the last.
+pub fn Journal.append(mut j: Journal, move tick: JournalTick, now: u64) needs { Backend } fails { std.sys.IoError } {
+    let next = j.next ?? tick.tick
+    if tick.tick != next {
+        fail std.sys.IoError {
+            kind: .Invalid,
+            path: "journal of ${j.store.describe()}: tick ${tick.tick} appended where $next was expected"
+        }
+    }
+    j.next = .Some(tick.tick + 1)
+    j.pending.push(tick)
+    if now.saturating_sub(j.flushed) >= JOURNAL_FLUSH { j.flush(now)? }
+}
+
+/// Put every pending tick as one segment (nothing, if none is pending).
+pub fn Journal.flush(mut j: Journal, now: u64) needs { Backend } fails { std.sys.IoError } {
+    j.flushed = now
+    if j.pending.len() == 0 { return }
+    let (first, last) = (j.pending[0].tick, j.pending[j.pending.len() - 1].tick)
+    Backend.put(segment_key(j.store.prefix(), first, last), encode_segment(j.pending))?
+    j.pending.clear()
+}
+
+/// Save a snapshot of the same world ([[Store.save]]): pending ticks it covers are dropped (its retention drops the
+/// segments before it).
+pub fn Journal.save(mut j: Journal, stored: Stored) needs { Backend } fails { std.sys.IoError, BadStore } {
+    j.store.save(stored)?
+    let tick = stored.meta.tick
+    j.pending.retain { t => t.tick >= tick }
+}
+
+priv fn segment_key(prefix: str, first: u64, last: u64) -> str {
+    "${prefix}$JOURNAL${digits(first, 20)}-${digits(last, 20)}$SEGMENT_SUFFIX"
+}
+
+/// The first and last tick a segment's file name says it holds.
+priv fn segment_ticks(name: str) -> Option<(u64, u64)> {
+    let .Some(stem) = (try std.text.strip_suffix(name, SEGMENT_SUFFIX)).ok() else { return .None }
+    let .Some(ends) = (try std.text.split_once(stem, "-")).ok() else { return .None }
+    let first = (try std.text.parse_u64(ends.before)).ok()
+    let last = (try std.text.parse_u64(ends.after)).ok()
+    if first is .Some(first) && last is .Some(last) { .Some((first, last)) } else { .None }
+}
+
+priv fn encode_segment(ticks: Vec<JournalTick>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(JOURNAL_MAGIC))
+    out.push_u32_le(JOURNAL_FORMAT)
+    for t in ticks {
+        out.push_u64_le(t.tick)
+        out.push_u64_le(t.hash.raw)
+        out.push_u32_le(t.input.len().to_u32())
+        out.push_bytes(t.input)
+    }
+    out
+}
+
+/// The ticks the segment at `key` holds, whose name says which: its contents must agree.
+priv fn decode_segment(key: str, bytes: [u8], first: u64, last: u64) -> Vec<JournalTick> fails { BadStore } {
+    if bytes.len() < 8 || !std.bytes.starts_with(bytes, std.bytes.of_str(JOURNAL_MAGIC)) {
+        bad_store("$key: not a journal segment")?
+    }
+    let format = std.bytes.load_u32_le(bytes, 4)
+    if format != JOURNAL_FORMAT { bad_store("$key: journal format $format, this build reads $JOURNAL_FORMAT")? }
+    let ticks: Vec<JournalTick> = []
+    let (at, expected): (u64, u64) = (8, first)
+    while at < bytes.len() {
+        if bytes.len() - at < TICK_HEAD { bad_store("$key: truncated")? }
+        let tick = std.bytes.load_u64_le(bytes, at)
+        let hash = ig.kernel.StateHash { raw: std.bytes.load_u64_le(bytes, at + 8) }
+        let from = at + TICK_HEAD
+        let len = std.bytes.load_u32_le(bytes, at + 16).to_u64()
+        if bytes.len() - from < len { bad_store("$key: truncated")? }
+        if tick != expected { bad_store("$key: holds tick $tick where $expected was expected")? }
+        ticks.push(JournalTick { tick, hash, input: bytes[from..from + len].to_vec() })
+        at = from + len
+        expected += 1
+    }
+    if ticks.len() == 0 { bad_store("$key: holds no tick")? }
+    if expected != last + 1 { bad_store("$key: ends at tick ${expected - 1} where its name says $last")? }
+    ticks
+}

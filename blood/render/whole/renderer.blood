@@ -1,0 +1,387 @@
+/// The renderer: draws a whole [[Frame]] with the parts beside it, into an image or onto a surface.
+///
+/// ```text
+/// let r = Renderer.headless(.{ width: 1280, height: 720 }, .{})?
+/// let mesh = r.meshes.statics.upload(mut r.core, vertices, indices, .Plain)
+/// r.draw(frame)
+/// let picture = r.read_image()?
+/// ```
+///
+/// What a part holds is uploaded to that part (`r.meshes.models`, `r.light.probes`, `r.overlays.decals`), with the
+/// `Core` they all make their things with. Settings change while it runs ([[Renderer.change_settings]]); what needs
+/// other pipelines follows once they are compiled.
+namespace ig.render
+
+pub struct RendererOptions {
+    settings: Settings = Settings {}
+    switches: Switches = Switches {}
+    /// The world's passes are there from the start; without them ([[Renderer.prepare_world]] asks for them) it shows a
+    /// character in front of nothing much, and starts sooner.
+    world: bool = true
+    /// Everything is compiled before it is drawn with, in the background where the GPU's API can.
+    beforehand: bool = false
+    /// Drawn at this tier: what a lesser GPU shows. None: the GPU's own.
+    tier: Option<Tier> = .None
+}
+
+/// Where the picture goes.
+@derive(Copy)
+priv enum Output {
+    Image(Tex)
+    Surface { surface: ig.gpu.Surface, desc: ig.gpu.SurfaceDesc }
+}
+
+/// Why a frame was not drawn, or not read.
+@derive(Show)
+pub enum RenderFault {
+    /// The surface is gone (a window closed, a canvas taken away): another renderer is to be made.
+    SurfaceLost
+    /// The device is gone, and everything on it: [[Renderer.take_over]] brings another one to where this was.
+    DeviceLost { why: str }
+    /// The driver could not say why.
+    Refused { message: str }
+    /// It draws onto the other kind of output than asked for, or the inset is another renderer's.
+    WrongTarget
+    /// What was to be read is kept only with this setting on.
+    Off { setting: str }
+}
+
+/// Who looks at its pictures as they are shown.
+priv struct Looks { glancer: Glancer = Glancer {}, glancing: bool = false, snapper: Snapper = Snapper {} }
+
+pub struct Renderer {
+    core: Core
+    uniforms: Uniforms
+    baked: Baked
+    shapes: Shapes
+    weatherings: Weatherings
+    meshes: Meshes
+    light: Light
+    overlays: Overlays
+    targets: Targets
+    profiler: Profiler
+    priv looks: Looks = Looks {}
+    priv output: Output
+    priv size: Size
+    /// Group 0 of what is drawn into the scene, what it is made of, and that of the passes that draw depth alone.
+    priv group: Option<ig.gpu.BindGroup> = .None
+    priv entries: Vec<ig.gpu.BindEntry> = []
+    priv depth: ig.gpu.BindGroup
+    /// The frame's blocks, the camera's view as it is sampled, what culls, and what `prepare` decided of the passes.
+    priv views: [ViewUniform; 11] = [ViewUniform {}; 11]
+    priv scene: SceneUniform = SceneUniform {}
+    priv post: PostUniform = PostUniform {}
+    priv seen: Seen = Seen {}
+    priv culled_for: Vec<MeshView> = []
+    priv plan: FramePlan = FramePlan {}
+    priv kept: KeptScene = KeptScene {}
+    priv submitted: u64 = 0
+    priv restores: u32 = 0
+    /// What stands behind the picture shows through where nothing is drawn (an inset's).
+    priv transparent: bool = false
+    /// When it was made: which renderer it is, an inset being one's alone.
+    priv made: u64
+    /// Pipelines compiled meanwhile wait to be installed (while the player is busy, say).
+    hold: bool = false
+}
+
+/// What a surface is drawn with, and what of it can be read back.
+priv const DRAWN: u32 = ig.gpu.TextureUsage.RENDER_ATTACHMENT
+
+// Making one -----------------------------------------------------------------------------------------
+
+/// Drawing into an image of `size` without a window, on the GPU a program here may open ([[open_headless]]).
+pub fn Renderer.headless(size: Size, options: RendererOptions) -> Renderer
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    Renderer.on_image(open_headless()?, size, options)
+}
+
+/// Drawing into an image of `size`.
+pub fn Renderer.on_image(move gpu: ig.gpu.Gpu, size: Size, options: RendererOptions) -> Renderer needs { Shaders } {
+    let core = Core.new(move gpu, ShaderLibrary.load(), .{
+        settings: options.settings, switches: options.switches, world: options.world, beforehand: options.beforehand
+        tier: options.tier
+    })
+    let fit = size.within(core.max_dimension)
+    let image = output_image(mut core, fit)
+    Renderer.of(move core, .Image(image), fit, options.beforehand)
+}
+
+/// Drawing onto a window's surface, or a page's canvas, `size` physical pixels large.
+pub fn Renderer.on_surface(
+    move gpu: ig.gpu.Gpu, source: ig.gpu.SurfaceSource, size: Size, present: ig.gpu.PresentMode
+    options: RendererOptions,
+) -> Renderer needs { ig.gpu.Driver, Shaders } fails { ig.gpu.Refused } {
+    let surface = gpu.create_surface(source)
+    let format: Option<ig.gpu.TextureFormat> = .None
+    for shown in gpu.surface_formats(surface) {
+        if format is .None || (shown.is_srgb() && !(format ?? shown).is_srgb()) { format = .Some(shown) }
+    }
+    let .Some(format) = format else {
+        gpu.release_surface(surface)
+        gpu.close()
+        fail ig.gpu.Refused { message: "the GPU cannot show anything on this surface" }
+    }
+    let twin: Option<ig.gpu.TextureFormat> = .None
+    if !format.is_srgb() && format.srgb() != format && gpu.has(.Baseline) { twin = .Some(format.srgb()) }
+    // What is shown can be glanced at where the surface lets it be copied from.
+    let usage = DRAWN | (gpu.surface_usages(surface) & ig.gpu.TextureUsage.COPY_SRC)
+    let core = Core.new(move gpu, ShaderLibrary.load(), .{
+        settings: options.settings, switches: options.switches, format, srgb_view: twin, image: false
+        world: options.world, beforehand: options.beforehand, tier: options.tier
+    })
+    let fit = size.within(core.max_dimension)
+    let desc = ig.gpu.SurfaceDesc { width: fit.width, height: fit.height, format, usage, present }
+    let r = Renderer.of(move core, .Surface { surface, desc }, fit, options.beforehand)
+    r.configure()
+    r
+}
+
+fn Size.within(size: Size, most: u32) -> Size {
+    Size { width: std.num.clamp(size.width, 1, most), height: std.num.clamp(size.height, 1, most) }
+}
+
+priv fn output_image(mut core: Core, size: Size) -> Tex {
+    let texture = core.gpu.create_texture(.{
+        label: "image", width: size.width, height: size.height, format: IMAGE_FORMAT
+        usage: DRAWN | ig.gpu.TextureUsage.COPY_SRC
+    })
+    Tex { texture, view: core.gpu.create_view(texture) }
+}
+
+priv fn Renderer.of(move core: Core, output: Output, size: Size, beforehand: bool) -> Renderer {
+    let uniforms = Uniforms.new(mut core)
+    let targets = Targets.new(mut core, uniforms, size)
+    let baked = Baked.new(mut core, beforehand && core.world)
+    let depth = baked.depth_group(mut core, uniforms)
+    let light = Light.new(mut core)
+    light.resize(mut core, uniforms, targets)
+    let meshes = Meshes.new(mut core)
+    meshes.resize(mut core, targets)
+    let overlays = Overlays.new(mut core, uniforms, targets)
+    let profiler = Profiler.new(mut core, core.settings.gpu_timing)
+    let shapes = Shapes.new(mut core)
+    let weatherings = Weatherings.new(mut core)
+    if beforehand { core.pipelines.warm(mut core.gpu) }
+    Renderer {
+        core, uniforms, baked, shapes, weatherings, meshes, light, overlays, targets, profiler, output, size, depth
+        made: std.perf.now_ns()
+    }
+}
+
+/// Its GPU, everything on it let go.
+pub fn Renderer.close(move r: Renderer) needs { ig.gpu.Driver } {
+    let Renderer { core, .. } = move r
+    let Core { gpu, .. } = move core
+    gpu.close()
+}
+
+/// Lays the surface out for the size and the settings: on the Flat path the scene goes straight into its sRGB view.
+fn Renderer.configure(mut r: Renderer) {
+    let .Surface { surface, desc } = r.output else { return }
+    let shown = SurfaceShown.of(r.core)
+    desc.width = r.size.width
+    desc.height = r.size.height
+    desc.view_format = if shown.view == desc.format { .None } else { .Some(shown.view) }
+    r.output = .Surface { surface, desc }
+    r.core.gpu.configure(surface, desc)
+}
+
+/// The formats a surface is drawn in: the picture's, and the interface's over it.
+@derive(Copy)
+struct SurfaceShown { view: ig.gpu.TextureFormat, own: ig.gpu.TextureFormat }
+
+fn SurfaceShown.of(core: Core) -> SurfaceShown {
+    SurfaceShown { view: core.output_format(core.settings.flat), own: core.format }
+}
+
+// The scene's group ----------------------------------------------------------------------------------
+
+/// The scene's bind group, made if it is not there; with the leaf cards from the first foliage on.
+fn Renderer.bind(mut r: Renderer) -> ig.gpu.BindGroup {
+    if r.meshes.statics.leaves && r.baked.need_leaves(mut r.core) {
+        r.core.gpu.release(r.depth)
+        r.depth = r.baked.depth_group(mut r.core, r.uniforms)
+        r.unbind()
+    }
+    if r.group is .Some(group) { return group }
+    r.entries.clear()
+    r.uniforms.bind(mut r.entries)
+    r.baked.bind(mut r.entries)
+    r.entries.push(view_at(4, r.targets.ao_view))
+    r.entries.push(buffer_at(7, r.weatherings.buffer.buffer))
+    r.overlays.bind(mut r.entries)
+    r.light.bind(r.core, mut r.entries)
+    let group = r.core.scene_group("view and lighting", r.entries)
+    r.group = .Some(group)
+    group
+}
+
+/// Something it binds is another thing now.
+fn Renderer.unbind(mut r: Renderer) {
+    if r.group is .Some(group) { r.core.gpu.release(group) }
+    r.group = .None
+}
+
+// Settings, size -------------------------------------------------------------------------------------
+
+/// The settings asked for: what needs other pipelines is drawn once they are there.
+pub fn Renderer.settings(r: Renderer) -> Settings { r.core.asked() }
+
+/// Draws with `settings` from the next frame on. Multisampling and the Flat path follow a few frames later, when their
+/// pipelines are compiled; nothing waits for them.
+pub fn Renderer.change_settings(mut r: Renderer, settings: Settings) {
+    let switches = r.core.switches
+    r.change(settings, switches)
+}
+
+/// The same, and the switches a tool or a test turns.
+pub fn Renderer.change(mut r: Renderer, settings: Settings, switches: Switches) {
+    let before = r.core.switches
+    let change = r.core.change(settings, switches)
+    r.follow(change, before != r.core.switches)
+}
+
+/// Draws with `settings` from the next frame on, all of it, compiling what it draws with as it does: for tools and
+/// tests, and the start.
+pub fn Renderer.set_settings(mut r: Renderer, settings: Settings) {
+    r.change_settings(settings)
+    r.install()
+}
+
+/// Draws with everything asked for from here on, each pipeline compiled as it is drawn with.
+fn Renderer.install(mut r: Renderer) {
+    let change = r.core.install()
+    r.follow(change, false)
+}
+
+/// Asks for the world's next pipelines: first those its first frame needs, then all of them. False when they are all
+/// asked for. ([[Core.world_ready]] says when the first are there, [[Core.world_whole]] when all are.)
+pub fn Renderer.prepare_world(mut r: Renderer) -> bool { r.core.need_world() }
+
+/// Asks for the pipelines meshes of `shadings` are drawn with, and foliage's leaf cards, and for nothing else: while
+/// loading, so that none is compiled when the first comes into view. [[Renderer.compiling]] says when they are there.
+pub fn Renderer.warm_shadings(mut r: Renderer, shadings: [Shading]) {
+    if shadings.any(|s| s == .Foliage) {
+        r.meshes.statics.leaves = true
+        let _ = r.bind()
+    }
+    r.core.pipelines.warm_meshes(mut r.core.gpu, shadings)
+}
+
+/// How many of the pipelines asked for are not there yet; one drawn with sooner is waited for.
+pub fn Renderer.compiling(mut r: Renderer) -> u64 { r.core.pipelines.unready(r.core.gpu) }
+
+/// Installs what was compiled meanwhile.
+fn Renderer.advance(mut r: Renderer) {
+    if r.hold { return }
+    if r.core.advance() is .Some(change) { r.follow(change, false) }
+}
+
+/// Makes anew what `change` leaves out of date, and no more: another shadow map keeps the history, a light more or less
+/// keeps every target.
+priv fn Renderer.follow(mut r: Renderer, change: Change, switched: bool) {
+    let old = change.old
+    let set = r.core.settings
+    if old == set && !switched && !change.targets && !change.bindings && !change.pipelines { return }
+    r.kept.there = false
+    if old.gpu_timing != set.gpu_timing {
+        r.profiler.release(mut r.core)
+        r.profiler = Profiler.new(mut r.core, set.gpu_timing)
+    } else {
+        r.profiler.invalidate(r.submitted + 1)
+    }
+    if old.flat != set.flat { r.configure() }
+    let anew = r.light.shadows.resize(mut r.core)
+    if r.light.locals.resize(mut r.core) { anew = true }
+    if r.light.shelter.resize(mut r.core) { anew = true }
+    if r.light.probes.resize(mut r.core) { anew = true }
+    if change.targets || change.bindings || anew {
+        r.remake()
+    } else {
+        if old.occlusion_culling != set.occlusion_culling { r.meshes.resize(mut r.core, r.targets) }
+        if change.pipelines { r.light.lens.resize(mut r.core, r.targets, r.light.temporal) }
+    }
+}
+
+/// Everything sized to the output, or reading what is, anew.
+fn Renderer.remake(mut r: Renderer) {
+    r.kept.there = false
+    r.targets.remake(mut r.core, r.uniforms, r.size)
+    r.light.resize(mut r.core, r.uniforms, r.targets)
+    r.overlays.resize(mut r.core, r.uniforms, r.targets)
+    r.meshes.resize(mut r.core, r.targets)
+    r.unbind()
+}
+
+/// The output is `size` physical pixels large from now on.
+pub fn Renderer.resize(mut r: Renderer, size: Size) {
+    let fit = size.within(r.core.max_dimension)
+    if fit == r.size { return }
+    r.size = fit
+    if r.output is .Image(old) {
+        r.core.gpu.destroy_texture(old.texture)
+        r.output = .Image(output_image(mut r.core, fit))
+    }
+    r.configure()
+    r.remake()
+}
+
+/// The output's size.
+pub fn Renderer.size(r: Renderer) -> Size { r.size }
+
+/// The size the scene is drawn at: the output's, unless a render scale says otherwise.
+pub fn Renderer.render_size(r: Renderer) -> Size { r.targets.size }
+
+/// The next frame does not continue the one before it (a cut of the camera's, a jump): nothing of that shows in it.
+pub fn Renderer.cut(mut r: Renderer) { r.light.temporal.cut() }
+
+/// How many frames were drawn.
+pub fn Renderer.frames(r: Renderer) -> u64 { r.submitted }
+
+// What is told of the frames drawn -------------------------------------------------------------------
+
+/// A picture of the whole sky in place of the one drawn, on `High`: `pixels` are shared-exponent words (RGB9E5), a row
+/// from straight up to straight down. What is wrong with them, where something is.
+pub fn Renderer.set_sky(mut r: Renderer, size: Size, pixels: [u32]) -> Result<(), str> {
+    let set = r.light.air.set_panorama(mut r.core, size, pixels)
+    if set is .Ok(_) { r.sky_changed() }
+    set
+}
+
+/// The sky drawn again.
+pub fn Renderer.clear_sky(mut r: Renderer) {
+    if r.light.air.clear_panorama(mut r.core) { r.sky_changed() }
+}
+
+/// Nothing drawn of the sky before is this one's: neither the clouds carried over nor the scene kept.
+priv fn Renderer.sky_changed(mut r: Renderer) {
+    r.light.clouds.forget()
+    r.kept.there = false
+    r.unbind()
+}
+
+/// How long the passes of the newest frame that answered took the GPU: with [[Settings]]`.gpu_timing`, where it can say.
+pub fn Renderer.gpu_times(mut r: Renderer) -> Option<FrameTimes> {
+    r.profiler.collect(mut r.core)
+    r.profiler.gpu_times()
+}
+
+/// How bright the frames shown since the last call were, a few frames late, from the first call on. For noticing a
+/// picture gone wrong.
+pub fn Renderer.glances(mut r: Renderer) -> Vec<Glance> {
+    r.looks.glancing = true
+    r.looks.glancer.collect(mut r.core)
+}
+
+/// Pictures the next frame, about `width` wide; [[Renderer.snaps]] hands it over, tagged `tag`.
+pub fn Renderer.snap(mut r: Renderer, width: u32, tag: u64) { r.looks.snapper.want(width, tag) }
+
+pub fn Renderer.snaps(mut r: Renderer) -> Vec<Snap> { r.looks.snapper.collect(mut r.core) }
+
+/// Bakes `parts`, which stay as they are, into a card that stands for them far away: a mesh like any other. None while
+/// the world's passes are not there.
+pub fn Renderer.bake_impostor(mut r: Renderer, parts: [MeshId]) -> Option<MeshId> {
+    let _ = r.bind()
+    r.meshes.bake_impostor(mut r.core, r.entries, parts)
+}

@@ -1,0 +1,267 @@
+/// The checker's statements: what may be assigned, what conditions and `return`s have to be, and how each
+/// statement can end, from which it follows whether a function always returns its value.
+namespace ig.webgl.shader
+
+// How a statement may end: going on to the next, leaving a loop or `switch`, starting a loop's next
+// round, or returning.
+priv const GOES_ON: u32 = 1
+priv const BREAKS: u32 = 2
+priv const CONTINUES: u32 = 4
+priv const RETURNS: u32 = 8
+
+/// What the statements being checked are inside of, as far as `break` and `continue` care.
+@derive(Copy, Eq)
+priv enum Inside { Nothing, Loop, Switch, SwitchInLoop, Continuing }
+
+/// Checks a function after those it calls, so that what they do is known.
+priv fn check_with_callees(mut c: Checker, number: u32) fails { Fault } {
+    let f = c.m.functions[number]
+    if f.checked != .Waiting { return }
+    c.m.functions[number].checked = .Started
+    for i in f.first_call..f.first_call + f.calls {
+        let bound = c.bound[c.m.calls[i]]
+        if bound != 0 && c.m.decls[bound - 1].kind == .Function {
+            check_with_callees(mut c, c.m.decls[bound - 1].index)?
+        }
+    }
+    c.function = number
+    c.m.functions[number].first_use = c.m.uses.len().to_u32()
+    let scope = open_scope(mut c)
+    for i in f.first..f.first + f.count { bind_local(mut c, i)? }
+    let ways = check_list(mut c, f.body, .Nothing)?
+    close_scope(mut c, scope)
+    if f.ty != VOID && ways & GOES_ON != 0 {
+        fail Fault { at: f.at, message: "${shown_name(c, f.name)} may end without returning ${shown_type(c, f.ty)}" }
+    }
+    c.m.functions[number].uses = c.m.uses.len().to_u32() - c.m.functions[number].first_use
+    c.m.functions[number].checked = .Done
+    c.function = NONE
+}
+
+/// Checks statements one after the other; how they may end.
+priv fn check_list(mut c: Checker, first: u32, inside: Inside) -> u32 fails { Fault } {
+    let ways = GOES_ON
+    let s = first
+    while s != NONE {
+        let own = check_stmt(mut c, s, inside)?
+        if ways & GOES_ON != 0 { ways = ways & ~GOES_ON | own }
+        s = c.m.stmts[s].next
+    }
+    ways
+}
+
+/// The same in a scope of their own.
+priv fn check_block(mut c: Checker, first: u32, inside: Inside) -> u32 fails { Fault } {
+    let scope = open_scope(mut c)
+    let ways = check_list(mut c, first, inside)?
+    close_scope(mut c, scope)
+    ways
+}
+
+priv fn check_condition(mut c: Checker, e: u32) fails { Fault } {
+    if check_value(mut c, e)? != BOOL { mismatch(c, e, "a `bool`")? }
+}
+
+priv fn check_assert(mut c: Checker, e: u32) fails { Fault } {
+    check_condition(mut c, e)?
+    let value = c.m.exprs[e].value
+    if value == NONE { not_constant(c, e, "`const_assert`")? }
+    if c.m.numbers[value] == 0 { fail Fault { at: start_of(c.m, e), message: "this `const_assert` does not hold" } }
+}
+
+priv fn check_stmt(mut c: Checker, s: u32, inside: Inside) -> u32 fails { Fault } {
+    let stmt = c.m.stmts[s]
+    match stmt.kind {
+        .Block => check_block(mut c, stmt.a, inside)?,
+        .Var | .Let | .Const => {
+            declare_local(mut c, stmt)?
+            GOES_ON
+        }
+        .Assign => {
+            if stmt.a == NONE {
+                check_value(mut c, stmt.b)?
+                make_concrete(mut c, stmt.b)?
+            } else {
+                let ty = check_place(mut c, stmt.a)?
+                check_value(mut c, stmt.b)?
+                coerce(mut c, stmt.b, ty)?
+            }
+            GOES_ON
+        }
+        .Compound => {
+            let ty = check_place(mut c, stmt.a)?
+            check_value(mut c, stmt.b)?
+            if operate(mut c, stmt.op, stmt.a, stmt.b, stmt.at)? != ty {
+                bad_operands(c, stmt.op, stmt.a, stmt.b, stmt.at)?
+            }
+            GOES_ON
+        }
+        .Increment | .Decrement => {
+            let ty = check_place(mut c, stmt.a)?
+            if ty != I32 && ty != U32 { mismatch(c, stmt.a, "an `i32` or a `u32`")? }
+            GOES_ON
+        }
+        .Call => {
+            let ty = check(mut c, stmt.a)?
+            let expr = c.m.exprs[stmt.a]
+            let unused = match expr.op {
+                .CallFunction => c.m.functions[expr.a].must_use,
+                .CallBuiltin => ty != VOID && expr.flags & EFFECTS == 0,
+                _ => true,
+            }
+            if unused { fail Fault { at: expr.at, message: "what this gives is not used" } }
+            GOES_ON
+        }
+        .If => {
+            check_condition(mut c, stmt.a)?
+            let ways = check_block(mut c, stmt.b, inside)?
+            ways | if stmt.c == NONE { GOES_ON } else { check_stmt(mut c, stmt.c, inside)? }
+        }
+        .Switch => check_switch(mut c, stmt, inside)?,
+        .Case => GOES_ON,
+        .Loop => check_loop(mut c, s, stmt)?,
+        .For => {
+            let scope = open_scope(mut c)
+            if stmt.a != NONE { check_stmt(mut c, stmt.a, .Nothing)? }
+            if stmt.b != NONE { check_condition(mut c, stmt.b)? }
+            if stmt.c != NONE { check_stmt(mut c, stmt.c, .Nothing)? }
+            let ways = check_block(mut c, stmt.d, .Loop)?
+            close_scope(mut c, scope)
+            after_loop(ways, stmt.b != NONE, stmt.at)?
+        }
+        .While => {
+            check_condition(mut c, stmt.a)?
+            let ways = check_block(mut c, stmt.b, .Loop)?
+            after_loop(ways, true, stmt.at)?
+        }
+        .Return => {
+            let wanted = c.m.functions[c.function].ty
+            if stmt.a == NONE {
+                if wanted != VOID { fail Fault { at: stmt.at, message: "this returns ${shown_type(c, wanted)}" } }
+            } else {
+                check_value(mut c, stmt.a)?
+                if wanted == VOID { fail Fault { at: stmt.at, message: "this function returns nothing" } }
+                coerce(mut c, stmt.a, wanted)?
+            }
+            RETURNS
+        }
+        .Break => {
+            if inside is .Nothing | .Continuing {
+                fail Fault { at: stmt.at, message: "`break` leaves a loop or a `switch`, and this is in neither" }
+            }
+            BREAKS
+        }
+        .Continue => {
+            if !(inside is .Loop | .SwitchInLoop) {
+                fail Fault { at: stmt.at, message: "`continue` is for a loop's body" }
+            }
+            CONTINUES
+        }
+        .Discard => {
+            fragment_only(mut c, stmt.at)
+            GOES_ON
+        }
+        .Assert => {
+            check_assert(mut c, stmt.a)?
+            GOES_ON
+        }
+    }
+}
+
+priv fn declare_local(mut c: Checker, stmt: Stmt) fails { Fault } {
+    let local = c.m.locals[stmt.a]
+    let ty = if stmt.b == NONE { type_of(mut c, stmt.c)? } else { initial(mut c, stmt.c, stmt.b)? }
+    if stmt.kind == .Const {
+        if !is_constant(c, stmt.b) { not_constant(c, stmt.b, "a `const`")? }
+    } else if stmt.b != NONE {
+        ty = make_concrete(mut c, stmt.b)?
+    }
+    let of = c.m.types[ty]
+    if of.leaves == 0 && !(stmt.kind == .Let && of.kind == .Pointer) {
+        fail Fault { at: local.at, message: "${shown_name(c, local.name)} cannot be ${shown_type(c, ty)}" }
+    }
+    c.m.locals[stmt.a].ty = ty
+    bind_local(mut c, stmt.a)?
+}
+
+/// Checks what is assigned to; its type.
+priv fn check_place(mut c: Checker, e: u32) -> u32 fails { Fault } {
+    let ty = check_value(mut c, e)?
+    let expr = c.m.exprs[e]
+    let at = start_of(c.m, e)
+    if expr.flags & PLACE == 0 {
+        let root = root_of(c, e)
+        let why = if expr.op == .Swizzle && expr.b & 7 > 1 {
+            "assign a vector's components one at a time"
+        } else if root.op == .Local && c.m.locals[root.a].kind != .Var {
+            "${shown_name(c, c.m.locals[root.a].name)} is not a `var`: it cannot change"
+        } else {
+            "this is not something in memory: it cannot be assigned to"
+        }
+        fail Fault { at, message: why }
+    }
+    let (_, access) = home_of(c, e)
+    if access == .Read { fail Fault { at, message: "this is read-only" } }
+    let root = root_of(c, e)
+    if !(root.op == .Local && c.m.locals[root.a].kind == .Var) { c.m.functions[c.function].effects = true }
+    ty
+}
+
+/// What a member or an element is, in the end, a part of.
+priv fn root_of(c: Checker, e: u32) -> Expr {
+    let expr = c.m.exprs[e]
+    while expr.op is .Field | .Swizzle | .Index | .Deref { expr = c.m.exprs[expr.a] }
+    expr
+}
+
+/// How a loop may end, given how its body does and whether it has a condition of its own.
+priv fn after_loop(ways: u32, conditional: bool, at: u32) -> u32 fails { Fault } {
+    let after = ways & RETURNS | if conditional || ways & BREAKS != 0 { GOES_ON } else { 0 }
+    if after == 0 { fail Fault { at, message: "this loop never ends" } }
+    after
+}
+
+priv fn check_loop(mut c: Checker, s: u32, stmt: Stmt) -> u32 fails { Fault } {
+    let scope = open_scope(mut c)
+    let ways = check_list(mut c, stmt.a, .Loop)?
+    let inner = open_scope(mut c)
+    if check_list(mut c, stmt.b, .Continuing)? & RETURNS != 0 {
+        fail Fault { at: stmt.at, message: "`continuing` cannot return" }
+    }
+    if stmt.c != NONE { check_condition(mut c, stmt.c)? }
+    close_scope(mut c, inner)
+    close_scope(mut c, scope)
+    if ways & CONTINUES != 0 { c.m.stmts[s].d = 1 }
+    after_loop(ways, stmt.c != NONE, stmt.at)?
+}
+
+priv fn check_switch(mut c: Checker, stmt: Stmt, inside: Inside) -> u32 fails { Fault } {
+    check_value(mut c, stmt.a)?
+    let ty = make_concrete(mut c, stmt.a)?
+    if ty != I32 && ty != U32 { mismatch(c, stmt.a, "an `i32` or a `u32`")? }
+    let within: Inside = if inside is .Loop | .SwitchInLoop { .SwitchInLoop } else { .Switch }
+    let seen: Vec<u64> = []
+    let defaults: u32 = 0
+    let ways: u32 = 0
+    let number = stmt.b
+    while number != NONE {
+        let case = c.m.stmts[number]
+        defaults += case.c
+        let selector = case.a
+        while selector != NONE {
+            check_value(mut c, selector)?
+            coerce(mut c, selector, ty)?
+            if !is_constant(c, selector) { not_constant(c, selector, "a `case`")? }
+            let bits = c.m.numbers[c.m.exprs[selector].value]
+            if seen.contains(bits) {
+                fail Fault { at: start_of(c.m, selector), message: "`${whole_of(bits)}` has a `case` already" }
+            }
+            seen.push(bits)
+            selector = c.m.exprs[selector].next
+        }
+        ways |= check_block(mut c, case.b, within)?
+        number = case.next
+    }
+    if defaults != 1 { fail Fault { at: stmt.at, message: "a `switch` has one `default`" } }
+    if ways & BREAKS != 0 { ways & ~BREAKS | GOES_ON } else { ways }
+}

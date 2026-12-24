@@ -1,0 +1,88 @@
+/// A long body is sent a piece at a time, out of the one copy there is of it, and nothing is left of one whose reader
+/// went away.
+namespace ig.server
+
+/// `n` bytes, not all alike.
+priv fn hiss(n: u64) -> Vec<u8> { [(i.wrapping_mul(2_654_435_761u64) >> 24).to_u8() for i in 0..n] }
+
+/// The pieces `body` comes in, and how much a piece was at most.
+priv fn pieces(mut body: Body) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let (all, most): (Vec<u8>, u64) = ([], 0)
+    loop {
+        let piece = std.bytes.Bytes.new()
+        let is_more = body.next(mut piece)?
+        most = std.num.max(most, piece.len())
+        all.push_bytes(piece.view_of())
+        if !is_more { return (all, most) }
+    }
+}
+
+/// How many hold the bytes of `ready`.
+priv fn holders(ready: std.sync.Shared<Ready>) -> u64 { ready.strong_count() }
+
+test "a long body goes out in pieces, out of the one copy there is" {
+    provide { std.sys.MemFs(), std.tasks.PoolTasks } {
+        let whole = hiss(1_000_000)
+        let ready = std.sync.Shared.new(compressed(whole))
+        defer ready.release()
+        let forms: Vec<Option<Form>> = [.Some(.Brotli), .Some(.Gzip), .None]
+        for form in forms {
+            let body = Body.kept(ready.share(), form)
+            let another = Body.kept(ready.share(), form)
+            assert holders(ready) == 3
+            assert body.size() == match form { .Some(form) => ready.with({ r => r.form(form).len() }), .None => whole.len() }
+            let read: Option<(Vec<u8>, u64)> = try pieces(mut body)
+            body.release()
+            another.release()
+            let .Some((got, most)) = read else { assert false; return }
+            assert most <= PIECE
+            let plain = match form {
+                .Some(.Brotli) => brotli.decompress(got, 1 << 24)?,
+                .Some(.Gzip) => std.compress.gzip.decompress(got, 1 << 24)?,
+                .None => got,
+            }
+            assert plain == whole
+            assert holders(ready) == 1
+        }
+        std.sys.Fs.write("/song.ogg", whole)?
+        let body = Body.file(std.sys.Fs.open("/song.ogg", .Read)?, 100, 500_000)
+        let read: Option<(Vec<u8>, u64)> = try pieces(mut body)
+        body.release()
+        let .Some((got, most)) = read else { assert false; return }
+        assert most <= PIECE && got == whole[100..500_100].to_vec()
+    }
+}
+
+test "a connection is sent one body, and what was left for one that is gone goes" {
+    provide { std.sys.MemFs() } {
+        let ready = std.sync.Shared.new(Ready { whole: 1, brotli: [], gzip: hiss(300_000) })
+        defer ready.release()
+        std.sys.Fs.write("/song.ogg", hiss(100))?
+        let sendings = Sendings.new()
+        let (kim, bob) = (http.ConnId { slot: 1, gen: 1 }, http.ConnId { slot: 2, gen: 1 })
+        for id in [kim, bob] { sendings.start(id, Body.kept(ready.share(), .Some(.Gzip))) }
+        let out = std.bytes.Bytes.new()
+        assert sendings.next(kim, mut out) == .More && out.len() == PIECE
+        // Kim's place is another's by now.
+        let ann = http.ConnId { slot: 1, gen: 2 }
+        assert sendings.next(ann, mut out) == .Abort
+        sendings.start(ann, Body.kept(ready.share(), .Some(.Gzip)))
+        assert sendings.len() == 2 && holders(ready) == 3
+        assert sendings.next(kim, mut out) == .Abort
+        sendings.stop(kim)
+        assert sendings.len() == 2
+        // One goes with its connection, one once it is sent.
+        sendings.stop(ann)
+        assert sendings.len() == 1 && holders(ready) == 2
+        let step: http.PullStep = .More
+        while step == .More { step = sendings.next(bob, mut out) }
+        assert step == .Done && sendings.len() == 0 && holders(ready) == 1
+        // What cannot be read is broken off: its reader must not take a part for the whole.
+        if move (try std.sys.Fs.open("/song.ogg", .Read)) is .Ok(file) { sendings.start(bob, Body.file(move file, 0, 400_000)) }
+        assert sendings.len() == 1
+        assert sendings.next(bob, mut out) == .Abort && sendings.len() == 0
+        sendings.start(bob, Body.kept(ready.share(), .None))
+        sendings.release()
+        assert holders(ready) == 1
+    }
+}

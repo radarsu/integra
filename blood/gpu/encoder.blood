@@ -1,0 +1,323 @@
+/// Recording: encoders, passes and bundles as plain data.
+///
+/// An `Encoder` is a list of words (`stream.blood`), so recording calls nobody, needs no device and
+/// no capability, and may happen on any task. A pass takes the encoder's words for as long as it is
+/// open and gives them back when it ends; it must be ended, which the compiler sees to. A draw is a
+/// few words appended to a list that keeps its memory from frame to frame.
+namespace ig.gpu
+
+/// Commands for one submission. Made by `Gpu.encoder`, spent by `Gpu.submit`.
+pub struct Encoder {
+    priv words: Vec<u32>
+    /// The labels in it.
+    priv text: std.bytes.Bytes
+    priv in_pass: bool
+}
+
+/// Draws into some attachments, or into a bundle to be replayed: code that draws is the same for
+/// both. A bundle has no viewport, scissor or bundles of its own.
+pub linear struct RenderPass {
+    priv words: Vec<u32>
+    priv text: std.bytes.Bytes
+}
+
+pub linear struct ComputePass {
+    priv words: Vec<u32>
+    priv text: std.bytes.Bytes
+}
+
+/// An encoder over buffers that may have been used before.
+priv fn new_encoder(move words: Vec<u32>, move text: std.bytes.Bytes, label: str) -> Encoder {
+    words.clear()
+    text.clear()
+    put_op(mut words, .Encode, 5)
+    words.push(0)
+    words.push(0)
+    put_text(mut words, mut text, label)
+    Encoder { words, text, in_pass: false }
+}
+
+/// Opens a pass that draws into the attachments of `desc`.
+pub fn Encoder.render_pass(mut encoder: Encoder, desc: RenderPassDesc) -> RenderPass {
+    let (words, text) = encoder.open()
+    let at = words.len()
+    put_op(mut words, .RenderPass, 0)
+    put_text(mut words, mut text, desc.label)
+    if desc.depth is .Some(depth) {
+        words.push(depth.view.id)
+        let clear: f32 = if depth.load is .Clear(value) { value } else { 0.0 }
+        words.push(if depth.read_only { 0 } else if depth.load is .Load { 1 } else { 2 })
+        words.push(store_code(depth.store))
+        words.push(clear.to_bits())
+        put_flag(mut words, depth.read_only)
+    } else {
+        for _ in 0..5 { words.push(0) }
+    }
+    put_timestamps(mut words, desc.timestamps)
+    words.push(desc.color.len().to_u32())
+    for color in desc.color {
+        words.push(color.view.id)
+        words.push(if color.resolve is .Some(view) { view.id } else { 0 })
+        words.push(color.slice ?? NO_SLICE)
+        let clear = if color.load is .Clear(value) { value } else { Color {} }
+        words.push(if color.load is .Load { 1 } else { 2 })
+        words.push(store_code(color.store))
+        put_u64(mut words, clear.r.to_bits())
+        put_u64(mut words, clear.g.to_bits())
+        put_u64(mut words, clear.b.to_bits())
+        put_u64(mut words, clear.a.to_bits())
+    }
+    close_op(mut words, at)
+    RenderPass { words, text }
+}
+
+pub fn Encoder.compute_pass(mut encoder: Encoder, desc: ComputePassDesc) -> ComputePass {
+    let (words, text) = encoder.open()
+    put_op(mut words, .ComputePass, 6)
+    put_text(mut words, mut text, desc.label)
+    put_timestamps(mut words, desc.timestamps)
+    ComputePass { words, text }
+}
+
+/// Lends out the lists; one pass at a time holds them.
+priv fn Encoder.open(mut encoder: Encoder) -> (Vec<u32>, std.bytes.Bytes) requires !encoder.in_pass {
+    encoder.in_pass = true
+    (std.mem.take(mut encoder.words), std.mem.take(mut encoder.text))
+}
+
+/// Takes the lists back from the pass that had them.
+priv fn Encoder.close(
+    mut encoder: Encoder, move words: Vec<u32>, move text: std.bytes.Bytes,
+) requires encoder.in_pass {
+    put_op(mut words, .EndPass, 1)
+    encoder.words = move words
+    encoder.text = move text
+    encoder.in_pass = false
+}
+
+priv fn store_code(store: bool) -> u32 { if store { 1 } else { 2 } }
+
+priv fn put_timestamps(mut words: Vec<u32>, writes: Option<TimestampWrites>) {
+    if writes is .Some(at) {
+        words.push(at.set.id)
+        words.push(at.begin ?? NO_QUERY)
+        words.push(at.end ?? NO_QUERY)
+    } else {
+        for _ in 0..3 { words.push(0) }
+    }
+}
+
+/// Ends the pass; `encoder` is the one it was opened on, and may record again.
+pub fn RenderPass.end(move pass: RenderPass, mut encoder: Encoder) {
+    let RenderPass { words, text } = move pass
+    encoder.close(move words, move text)
+}
+
+pub fn ComputePass.end(move pass: ComputePass, mut encoder: Encoder) {
+    let ComputePass { words, text } = move pass
+    encoder.close(move words, move text)
+}
+
+// Drawing -------------------------------------------------------------------------------------------
+
+@inline
+pub fn RenderPass.set_pipeline(mut pass: RenderPass, pipeline: RenderPipeline) {
+    put_op(mut pass.words, .SetPipeline, 2)
+    pass.words.push(pipeline.id)
+}
+
+@inline
+pub fn RenderPass.set_bind_group(mut pass: RenderPass, index: u32, group: BindGroup) {
+    put_op(mut pass.words, .SetBindGroup, 3)
+    pass.words.push(index)
+    pass.words.push(group.id)
+}
+
+/// With one offset for each dynamic binding of the group, in the order of their numbers.
+@inline
+pub fn RenderPass.set_bind_group_at(mut pass: RenderPass, index: u32, group: BindGroup, offsets: [u32]) {
+    put_group_at(mut pass.words, index, group, offsets)
+}
+
+@inline
+priv fn put_group_at(mut words: Vec<u32>, index: u32, group: BindGroup, offsets: [u32]) {
+    put_op(mut words, .SetBindGroup, 3 + offsets.len().to_u32())
+    words.push(index)
+    words.push(group.id)
+    for offset in offsets { words.push(offset) }
+}
+
+/// Vertices from `offset`; `size` 0 is the rest of the buffer.
+@inline
+pub fn RenderPass.set_vertex_buffer(mut pass: RenderPass, slot: u32, buffer: Buffer, offset: u64 = 0, size: u64 = 0) {
+    put_op(mut pass.words, .SetVertexBuffer, 7)
+    pass.words.push(slot)
+    pass.words.push(buffer.id)
+    put_u64(mut pass.words, offset)
+    put_u64(mut pass.words, size)
+}
+
+/// Indices from `offset`; `size` 0 is the rest of the buffer.
+@inline
+pub fn RenderPass.set_index_buffer(
+    mut pass: RenderPass, buffer: Buffer, format: IndexFormat, offset: u64 = 0, size: u64 = 0,
+) {
+    put_op(mut pass.words, .SetIndexBuffer, 7)
+    pass.words.push(code(format))
+    pass.words.push(buffer.id)
+    put_u64(mut pass.words, offset)
+    put_u64(mut pass.words, size)
+}
+
+@inline
+pub fn RenderPass.draw(
+    mut pass: RenderPass, vertices: u32, instances: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0,
+) {
+    put_op(mut pass.words, .Draw, 5)
+    pass.words.push(vertices)
+    pass.words.push(instances)
+    pass.words.push(first_vertex)
+    pass.words.push(first_instance)
+}
+
+@inline
+pub fn RenderPass.draw_indexed(
+    mut pass: RenderPass,
+    indices: u32,
+    instances: u32 = 1,
+    first_index: u32 = 0,
+    base_vertex: i32 = 0,
+    first_instance: u32 = 0,
+) {
+    put_op(mut pass.words, .DrawIndexed, 6)
+    pass.words.push(indices)
+    pass.words.push(instances)
+    pass.words.push(first_index)
+    pass.words.push(base_vertex.to_u32())
+    pass.words.push(first_instance)
+}
+
+/// `draws` indexed draws whose arguments (five `u32`s each) lie one after another in `buffer`: one
+/// command where the device has `.MultiDrawIndirect`, else one each.
+@inline
+pub fn RenderPass.draw_indexed_indirect(mut pass: RenderPass, buffer: Buffer, offset: u64, draws: u32 = 1) {
+    put_op(mut pass.words, .DrawIndexedIndirect, 5)
+    pass.words.push(draws)
+    pass.words.push(buffer.id)
+    put_u64(mut pass.words, offset)
+}
+
+/// Replays bundles; afterwards the pass has no pipeline, groups or buffers set.
+pub fn RenderPass.execute_bundles(mut pass: RenderPass, bundles: [Bundle]) {
+    put_op(mut pass.words, .ExecuteBundles, 1 + bundles.len().to_u32())
+    for bundle in bundles { pass.words.push(bundle.id) }
+}
+
+pub fn RenderPass.set_viewport(
+    mut pass: RenderPass, x: f32, y: f32, width: f32, height: f32, near: f32 = 0.0, far: f32 = 1.0,
+) {
+    put_op(mut pass.words, .Viewport, 7)
+    for value in [x, y, width, height, near, far] { pass.words.push(value.to_bits()) }
+}
+
+pub fn RenderPass.set_scissor(mut pass: RenderPass, x: u32, y: u32, width: u32, height: u32) {
+    put_op(mut pass.words, .Scissor, 5)
+    for value in [x, y, width, height] { pass.words.push(value) }
+}
+
+// Computing -----------------------------------------------------------------------------------------
+
+@inline
+pub fn ComputePass.set_pipeline(mut pass: ComputePass, pipeline: ComputePipeline) {
+    put_op(mut pass.words, .SetPipeline, 2)
+    pass.words.push(pipeline.id)
+}
+
+@inline
+pub fn ComputePass.set_bind_group(mut pass: ComputePass, index: u32, group: BindGroup) {
+    put_op(mut pass.words, .SetBindGroup, 3)
+    pass.words.push(index)
+    pass.words.push(group.id)
+}
+
+/// As `RenderPass.set_bind_group_at`.
+@inline
+pub fn ComputePass.set_bind_group_at(mut pass: ComputePass, index: u32, group: BindGroup, offsets: [u32]) {
+    put_group_at(mut pass.words, index, group, offsets)
+}
+
+/// Runs the pipeline over `x * y * z` workgroups.
+@inline
+pub fn ComputePass.dispatch(mut pass: ComputePass, x: u32, y: u32 = 1, z: u32 = 1) {
+    put_op(mut pass.words, .Dispatch, 4)
+    pass.words.push(x)
+    pass.words.push(y)
+    pass.words.push(z)
+}
+
+// Copies --------------------------------------------------------------------------------------------
+
+/// Bytes from one buffer to another; offsets and `size` are multiples of 4.
+pub fn Encoder.copy_buffer(
+    mut encoder: Encoder, source: Buffer, source_offset: u64, target: Buffer, target_offset: u64, size: u64,
+) requires !encoder.in_pass {
+    put_op(mut encoder.words, .CopyBuffer, 9)
+    encoder.words.push(source.id)
+    put_u64(mut encoder.words, source_offset)
+    encoder.words.push(target.id)
+    put_u64(mut encoder.words, target_offset)
+    put_u64(mut encoder.words, size)
+}
+
+/// Texels into a buffer, in rows of `rows.bytes_per_row` (a multiple of 256).
+pub fn Encoder.copy_texture_to_buffer(
+    mut encoder: Encoder, source: TextureAt, target: Buffer, rows: Rows, extent: Extent,
+) requires !encoder.in_pass {
+    if extent.is_empty() { return }
+    put_op(mut encoder.words, .CopyTextureToBuffer, 15)
+    put_texture_at(mut encoder.words, source)
+    encoder.words.push(target.id)
+    put_u64(mut encoder.words, rows.offset)
+    encoder.words.push(rows.bytes_per_row)
+    encoder.words.push(if rows.rows_per_image == 0 { extent.height } else { rows.rows_per_image })
+    put_extent(mut encoder.words, extent)
+}
+
+pub fn Encoder.copy_texture(
+    mut encoder: Encoder, source: TextureAt, target: TextureAt, extent: Extent,
+) requires !encoder.in_pass {
+    put_op(mut encoder.words, .CopyTexture, 16)
+    put_texture_at(mut encoder.words, source)
+    put_texture_at(mut encoder.words, target)
+    put_extent(mut encoder.words, extent)
+}
+
+/// Zeroes; `size` 0 is the rest of the buffer.
+pub fn Encoder.clear_buffer(
+    mut encoder: Encoder, buffer: Buffer, offset: u64 = 0, size: u64 = 0,
+) requires !encoder.in_pass {
+    put_op(mut encoder.words, .ClearBuffer, 6)
+    encoder.words.push(buffer.id)
+    put_u64(mut encoder.words, offset)
+    put_u64(mut encoder.words, size)
+}
+
+/// Writes `count` query results from `first` as `u64`s: ticks of `Gpu.timestamp_period`.
+pub fn Encoder.resolve_queries(
+    mut encoder: Encoder, set: QuerySet, first: u32, count: u32, target: Buffer, offset: u64 = 0,
+) requires !encoder.in_pass {
+    put_op(mut encoder.words, .ResolveQueries, 7)
+    encoder.words.push(set.id)
+    encoder.words.push(first)
+    encoder.words.push(count)
+    encoder.words.push(target.id)
+    put_u64(mut encoder.words, offset)
+}
+
+priv fn put_texture_at(mut words: Vec<u32>, at: TextureAt) {
+    for value in [at.texture.id, at.mip, at.x, at.y, at.layer, code(at.aspect)] { words.push(value) }
+}
+
+priv fn put_extent(mut words: Vec<u32>, extent: Extent) {
+    for value in [extent.width, extent.height, extent.layers] { words.push(value) }
+}

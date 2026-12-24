@@ -1,0 +1,574 @@
+/// What the CPU decides of meshes is the Rust's to the bit: how sets are stored, what every view sees of them and of a
+/// frame's lists, which level each instance has, how vertices are welded and merged, and every draw of several frames
+/// of a small world whose sets change between them. The hashes are `oracle-render meshes`' (`oracle/render`).
+/// `gpu-run --cpu -- blood test --release render/meshes/mesh_golden_tests.blood`.
+namespace ig.render
+
+/// Items as the GPU reads them.
+priv fn hash_items<T: ig.gpu.Packed>(mut h: ig.math.Fnv64, items: [T]) {
+    let bytes: Vec<u8> = Vec.filled(items.len() * ig.gpu.Packed.size<T>(), 0u8)
+    let _ = ig.gpu.put_all(items, mut bytes, 0)
+    h.write(bytes)
+}
+
+/// Numbers, all that are none as one.
+priv fn hash_floats_of(mut h: ig.math.Fnv64, values: [f32]) {
+    for v in values { h.write_u32(if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() }) }
+}
+
+priv fn hash_sphere(mut h: ig.math.Fnv64, s: ig.math.Vec4) { hash_floats_of(mut h, [s.x, s.y, s.z, s.w]) }
+
+priv fn hash_flag(mut h: ig.math.Fnv64, b: bool) { h.write_u32(if b { 1 } else { 0 }) }
+
+priv fn hash_spans(mut h: ig.math.Fnv64, spans: [Span]) {
+    h.write_u32(spans.len().to_u32())
+    for s in spans {
+        h.write_u32(s.start)
+        h.write_u32(s.end)
+    }
+}
+
+priv fn hash_set(mut h: ig.math.Fnv64, set: InstanceSet) {
+    hash_items(mut h, set.data)
+    for s in set.bounds { hash_sphere(mut h, s) }
+    for c in set.clusters {
+        h.write_u32(c.range.start)
+        h.write_u32(c.range.end)
+        hash_sphere(mut h, c.sphere)
+    }
+    hash_sphere(mut h, set.root)
+    hash_flag(mut h, set.fades.dissolves)
+    hash_flag(mut h, set.fades.gives_way)
+    hash_floats_of(mut h, [set.largest])
+}
+
+/// The hash the oracle printed.
+priv fn is_golden(what: str, h: ig.math.Fnv64, golden: u64) needs { std.r#test.Asserts } {
+    std.r#test.assert_eq_str(what, "${h.hash}", "$golden")
+}
+
+priv const SAMPLE_SPHERE: ig.math.Vec4 = ig.math.Vec4 { x: 0.1, y: 0.6, z: -0.2, w: 0.9 }
+priv const SAMPLE_EYE: ig.math.Vec3 = ig.math.Vec3 { x: 2.0, y: 3.0, z: 40.0 }
+
+test "sets are stored, seen and written as the rust's" {
+    let made = ig.math.Fnv64 {}
+    let seen = ig.math.Fnv64 {}
+    let written = ig.math.Fnv64 {}
+    let r = Lcg { state: 5 }
+    let views = sample_views(SAMPLE_EYE, 9)
+    for n in [0u64, 1, 2, 33, 1000, 5003] {
+        let data = r.placements(n, .{ x: 0.0, y: 0.0, z: -60.0 }, 90.0, .{ dissolved: true, gives_way: true })
+        let set = InstanceSet.new(SAMPLE_SPHERE, data)
+        hash_set(mut made, set)
+        let plans: Vec<ViewPlan> = []
+        let scratch: Vec<MeshInstance> = []
+        for coarse in [false, true] {
+            for view in views {
+                let ranges: Vec<Span> = []
+                set.ranges(view, coarse, mut ranges)
+                hash_spans(mut seen, ranges)
+            }
+            set.plan(views, coarse, n % 2 == 1, mut plans, mut scratch)
+            for plan in plans {
+                hash_spans(mut seen, plan.ranges)
+                hash_flag(mut seen, plan.packed)
+            }
+            hash_items(mut seen, scratch)
+        }
+        let runs: Vec<Span> = []
+        for (first, count) in [(0u64, n / 3), (n / 2, n / 4), (0, n)] {
+            let gives_way = first > 0
+            let new = r.placements(count, .{ x: 30.0, y: 0.0, z: -90.0 }, 60.0, .{ gives_way })
+            for i in 0..count { data[first + i] = new[i] }
+            set.write(first, new, mut runs)
+            hash_spans(mut written, runs)
+            hash_set(mut written, set)
+            assert set.holds(data)
+        }
+    }
+    is_golden("made", made, 0xa7f9_cc63_1c71_59c1)
+    is_golden("seen", seen, 0x264e_d0ef_65bc_fca4)
+    is_golden("written", written, 0xcec8_6526_eb35_968a)
+}
+
+test "lists are culled for every view at once as the rust's" {
+    let h = ig.math.Fnv64 {}
+    let r = Lcg { state: 6 }
+    let cull = ViewCull {}
+    let out: Vec<MeshInstance> = []
+    let buckets: Vec<Bucket> = []
+    for n in [0u64, 1, 3, 4, 7, 66, 3001] {
+        let data = r.placements(n, .{ x: 0.0, y: 0.0, z: -60.0 }, 90.0, .{ gloss: true })
+        for count in [1u64, 2, 5, 9] {
+            let views = sample_views(SAMPLE_EYE, count)
+            out.clear()
+            buckets.clear()
+            let stored = cull.cull(data, views, 0x1fb, mut out, mut buckets, { i => instance_sphere(i, SAMPLE_SPHERE) })
+            h.write_u32(stored.to_u32())
+            for b in buckets {
+                h.write_u32(b.mask.to_u32())
+                h.write_u32(b.range.start)
+                h.write_u32(b.range.end)
+            }
+            for v in 0..count {
+                let ranges: Vec<Span> = []
+                view_ranges(buckets, v.to_u16(), mut out, mut ranges)
+                hash_spans(mut h, ranges)
+            }
+            hash_items(mut h, out)
+        }
+    }
+    is_golden("culled", h, 0xac15_edb0_0cdd_f606)
+}
+
+/// A crown of blade cards, some of them level.
+priv fn blade_cards(mut r: Lcg) -> Triangles {
+    let t = Triangles { vertices: [], indices: [] }
+    for b: u32 in 0..40 {
+        let rx = r.signed()
+        let rz = r.signed()
+        let sx = r.signed() * 0.05
+        let sy: f32 = if b % 5 == 0 { 0.01 } else { 0.0 }
+        let sz = r.signed() * 0.05
+        let base = t.vertices.len().to_u32()
+        for row: u32 in 0..3 {
+            for u in [0.0f32, 1.0] {
+                let v = row.to_f32() * 0.5
+                t.vertices.push(.{
+                    position: .{ x: rx + sx * u + 0.2 * v * v, y: 0.8 * v + sy * u, z: rz + sz * u }
+                    normal: ig.math.Vec3.UP, color: .{ x: 0.2, y: 0.35, z: 0.1 }, sway: v
+                    params: .{ x: u + 3.0 * b.to_f32(), y: v + 7.0, z: if b % 7 == 3 { 1.0 } else { 2.0 } }
+                })
+            }
+        }
+        for row: u32 in 0..2 {
+            let at = base + row * 2
+            for corner in [0u32, 1, 3, 0, 3, 2] { t.indices.push(at + corner) }
+        }
+    }
+    t
+}
+
+test "vertices are welded, told their blades and merged as the rust's" {
+    let welds = ig.math.Fnv64 {}
+    let r = Lcg { state: 8 }
+    for (count, repeats) in [(24u64, true), (60, true), (200, true), (400, false), (10, true)] {
+        let mesh = r.solid(count, false, 1.0)
+        if repeats { mesh = mesh.unshared() }
+        let welded = weld(mesh.vertices, mesh.indices)
+        hash_flag(mut welds, welded.is_some())
+        if welded is .Some(w) {
+            hash_items(mut welds, w.vertices)
+            hash_items(mut welds, w.indices)
+        }
+        hash_sphere(mut welds, bounding_sphere(mesh.vertices, { v => v.position }))
+    }
+    is_golden("welds", welds, 0xb7b3_97e2_cbbb_14e9)
+    let blades = ig.math.Fnv64 {}
+    let cards = blade_cards(mut r)
+    hash_items(mut blades, with_blade_partners(cards.vertices, cards.indices) ?? fail std.NotFound {})
+    is_golden("blades", blades, 0xda3f_f894_cefe_fcab)
+
+    let merged = ig.math.Fnv64 {}
+    let mesh = r.solid(30, false, 1.0)
+    let data = r.placements(50, .{ x: 5.0, y: 0.0, z: 0.0 }, 20.0, .{})
+    for (plain, packed) in [(true, false), (false, false), (true, true), (false, true)] {
+        let source = MergeSource { vertices: mesh.vertices.clone(), indices: mesh.indices.clone(), plain, packed }
+        hash_merged(mut merged, source, data)
+    }
+    is_golden("merged", merged, 0x7a6a_3c94_34ec_2c45)
+}
+
+/// The streams `data` merges into.
+priv fn hash_merged(mut h: ig.math.Fnv64, source: MergeSource, data: [MeshInstance]) {
+    let strides = source.strides()
+    for stream in 0..4 {
+        let bytes: Vec<u8> = Vec.filled(data.len() * source.vertices.len() * strides[stream], 0u8)
+        if !bytes.is_empty() { source.put_stream(stream, data, mut bytes) }
+        h.write(bytes)
+    }
+}
+
+test "levels are picked as the rust picks them" {
+    let h = ig.math.Fnv64 {}
+    let r = Lcg { state: 9 }
+    let lods = sample_levels([MeshId { index: 0 }, MeshId { index: 1 }, MeshId { index: 2 }])
+    let at = MeshInstance { gloss: 1.0 }
+    let state: u32 = 0
+    for i in 0..20_000 {
+        let distance = r.unit() * 220.0
+        let scale = r.unit() * 3.0
+        let share = r.unit()
+        let p = lods.pick(distance, scale, share, if i % 3 == 0 { 0 } else { state })
+        state = p.state
+        h.write_u32(p.level.to_u32())
+        hash_flag(mut h, p.drawn)
+        hash_flag(mut h, p.next)
+        hash_flag(mut h, p.gives_way)
+        h.write_u32(p.state)
+        hash_floats_of(mut h, [p.fade ?? -1.0])
+        hash_items(mut h, [p.dressed(at, false), p.dressed(at, true)])
+    }
+    is_golden("picks", h, 0x8d4d_d217_4263_e353)
+}
+
+// A small world ---------------------------------------------------------------------------------------
+
+/// Every mesh and set of it.
+pub struct SampleWorld { r: Lcg, statics: StaticMeshes, meshes: Vec<MeshId>, sets: Vec<MeshInstancesId> }
+
+priv fn sample_face(near: bool) -> Vec<BuiltVertex> {
+    let built = Built { pattern: .Masonry, unit: 0.6, roughness: 0.7, along_level: true, seed: 7, ground: -1.5 }
+    let list: Vec<BuiltVertex> = []
+    for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let place = OnFace { u: x + 1.0, rise: y + 1.0, height: 2.0, ends: .{ x: 1.0, y: 1.0 } }
+        let v = built.vertex(.{ x, y, z: 0.0 }, ig.math.Vec3.Z, .{ x: 0.4, y: 0.4, z: 0.3 }, place)
+        list.push(if near { v.near() } else { v.stand_in() })
+    }
+    list
+}
+
+pub fn SampleWorld.new(mut core: Core) -> SampleWorld needs { ig.gpu.Driver } {
+    let r = Lcg { state: 2024 }
+    let statics = StaticMeshes.new(mut core)
+    let meshes: Vec<MeshId> = []
+    let kinds: [(Shading, u64, bool, f32); 9] = [
+        (.Plain, 24, false, 1.0), (.Stone, 40, false, 1.5), (.Ground, 30, false, 8.0), (.Bark, 30, true, 2.0)
+        (.Foliage, 24, true, 2.5), (.Water, 16, false, 10.0), (.Fall, 16, false, 4.0), (.Plain, 1100, false, 1.0)
+        (.Stone, 36, true, 1.0)
+    ]
+    for (shading, count, sways, scale) in kinds {
+        let mesh = r.solid(count, sways, scale)
+        meshes.push(statics.upload(mut core, mesh.vertices, mesh.indices, shading))
+    }
+    for near in [true, false] {
+        meshes.push(statics.upload_built(mut core, sample_face(near), [0, 1, 2, 0, 2, 3]))
+    }
+    let cells: Vec<Triangles> = []
+    for k: u64 in 0..5 { cells.push(r.solid(20 + k * 10, false, 6.0).unshared()) }
+    let chunks: Vec<MeshChunk> = [MeshChunk { vertices: c.vertices, indices: c.indices } for c in cells]
+    for id in statics.upload_chunks(mut core, chunks, .Ground) { meshes.push(id) }
+
+    let sets: Vec<MeshInstancesId> = []
+    let ahead = ig.math.Vec3 { x: 0.0, y: 0.0, z: -40.0 }
+    let placed: [(u64, u64, f32, Varied); 19] = [
+        (0, 40, 60.0, .{}), (0, 40, 60.0, .{ gloss: true }), (1, 5, 40.0, .{}), (1, 5, 40.0, .{ dissolved: true })
+        (1, 1, 20.0, .{}), (2, 1, 20.0, .{}), (2, 3, 60.0, .{}), (3, 200, 90.0, .{ share: true }), (3, 10, 60.0, .{})
+        (4, 12, 60.0, .{ gives_way: true }), (4, 9000, 200.0, .{}), (5, 2, 30.0, .{}), (6, 1, 30.0, .{})
+        (7, 12, 60.0, .{ gives_way: true }), (8, 12, 60.0, .{}), (9, 1, 20.0, .{}), (10, 1, 20.0, .{})
+        (3, 1, 20.0, .{}), (11, 3, 60.0, .{})
+    ]
+    for (mesh, count, spread, varied) in placed {
+        let data = r.placements(count, ahead, spread, varied)
+        sets.push(statics.retain(mut core, meshes[mesh], data))
+    }
+    // Five chunks, the first three where one another stand.
+    let at = r.placements(3, .{ x: 0.0, y: 0.0, z: -30.0 }, 10.0, .{})
+    for k: u64 in 0..5 {
+        let one = k.saturating_sub(2)
+        sets.push(statics.retain(mut core, meshes[11 + k], at[one..one + 1]))
+    }
+    let lods = sample_levels([meshes[7], meshes[3], meshes[8]])
+    for (count, spread) in [(60u64, 60.0f32), (100, 120.0), (700, 150.0)] {
+        let data = r.placements(count, ahead, spread, .{ share: true })
+        sets.push(statics.retain_lods(mut core, lods, data))
+    }
+    SampleWorld { r, statics, meshes, sets }
+}
+
+/// A frame's transient batches, their instances after one another.
+pub fn SampleWorld.moving(mut w: SampleWorld, mut placed: Vec<MeshInstance>) -> Vec<MeshBatch> {
+    let list: Vec<MeshBatch> = []
+    let kinds: [(u64, u32, bool); 8] = [
+        (0, 30, false), (3, 70, true), (4, 5, false), (5, 1, false), (9, 2, false), (10, 3, false), (13, 4, false)
+        (2, 6, false)
+    ]
+    placed.clear()
+    for (mesh, count, dissolved) in kinds {
+        let first = placed.len().to_u32()
+        let data = w.r.placements(count.to_u64(), .{ x: 0.0, y: 0.0, z: -30.0 }, 60.0, .{ dissolved })
+        append_items(mut placed, data)
+        list.push(.Transient { mesh: w.meshes[mesh], first, count })
+    }
+    list
+}
+
+/// Which draws every list holds, and of what.
+priv fn hash_lists(mut h: ig.math.Fnv64, s: StaticMeshes) {
+    h.write_u32(s.listed.to_u32())
+    for v in 0..s.listed {
+        h.write_u32(s.draws[v].len().to_u32())
+        for d in s.draws[v] {
+            h.write_u32(d.mesh)
+            hash_flag(mut h, d.solid)
+            let from = d.range.start.to_u64()
+            let to = d.range.end.to_u64()
+            match d.source {
+                .Transient => {
+                    h.write_u32(0)
+                    hash_items(mut h, s.packed[from..to])
+                }
+                .Single(set) => {
+                    hash_words(mut h, [1, set])
+                    hash_items(mut h, s.singles.placements[from..to])
+                }
+                .Retained { set, packed } => {
+                    hash_words(mut h, [2, set, if packed { 1 } else { 0 }, d.range.start, d.range.end])
+                    if !packed { hash_items(mut h, s.retained[set.to_u64()].set.data[from..to]) }
+                }
+                .Culled { set, at, slot, draw } => hash_words(mut h, [3, set, at, slot, draw])
+                .Level { set, level, packed } => {
+                    hash_words(mut h, [4, set, level, if packed { 1 } else { 0 }, d.range.start, d.range.end])
+                    if !packed {
+                        hash_items(mut h, s.retained[set.to_u64()].lods[0].subs[level.to_u64()].set.data[from..to])
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn hash_words(mut h: ig.math.Fnv64, words: [u32]) { for w in words { h.write_u32(w) } }
+
+/// The chunks' runs, commands and boxes.
+priv fn hash_chunks(mut h: ig.math.Fnv64, s: StaticMeshes) {
+    for v in 0..s.listed {
+        h.write_u32(s.chunks.runs[v].len().to_u32())
+        for run in s.chunks.runs[v] {
+            hash_words(mut h, [run.first, run.count])
+            match run.call {
+                .Direct { indices } => hash_words(mut h, [0, indices])
+                .Together { offset, draws } => hash_words(mut h, [1, offset.to_u32(), draws])
+            }
+        }
+    }
+    hash_items(mut h, s.chunks.words)
+    hash_items(mut h, s.chunks.box_words)
+}
+
+/// What the frame's sets are culled by.
+priv fn hash_culled(mut h: ig.math.Fnv64, c: Culling) {
+    hash_words(mut h, [c.sets.len().to_u32(), c.slots])
+    hash_flag(mut h, c.has_prepass)
+    if c.sets.is_empty() { return }
+    h.write(c.params.bytes[0..c.sets.len() * CULL_SET_STRIDE])
+    hash_items(mut h, c.last_template)
+}
+
+/// Per frame: its draws, its chunks, its sets culled.
+priv const FRAMES_GOLDEN: [[u64; 3]; 6] = [
+    [0xd796_add6_2567_90c7, 0x9a18_8bc8_14ea_b6d6, 0xf222_87d4_3ecb_2a91]
+    [0x0104_638c_328d_549a, 0xffc5_3ef9_3670_b2e9, 0x44a8_cafb_e49d_2645]
+    [0xaa8d_2beb_9339_6d73, 0x5443_e60f_82d6_1cd7, 0x4cd6_2ac6_2d62_e941]
+    [0x8b3f_9b15_6c54_f845, 0x41f0_118e_653c_8391, 0x38c1_99ed_68b6_b738]
+    [0x856d_569a_f3bd_121a, 0xbb01_fb29_349a_b111, 0x315e_e191_ae79_fef1]
+    [0x0eac_3a30_03a5_91ee, 0xc420_fe6b_d72d_2d49, 0xd655_fc20_804c_e328]
+]
+
+test "every list of draws of several frames is the rust's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: Settings { shadow_resolution: 64, image_samples: 1 } })?
+        assert core.is_high() && core.switches.packed_vertices && core.gpu.has(.MultiDrawIndirect)
+        let w = SampleWorld.new(mut core)
+        let uploaded = ig.math.Fnv64 {}
+        for mesh in w.statics.meshes {
+            if mesh.source is .Bytes { vertices, indices } {
+                uploaded.write(vertices)
+                hash_items(mut uploaded, indices)
+            }
+        }
+        for mesh in w.statics.meshes { hash_sphere(mut uploaded, mesh.bounds) }
+        is_golden("uploaded", uploaded, 0x5cbe_0d3c_3f60_2bad)
+        let placed: Vec<MeshInstance> = []
+        let counts: [u64; 6] = [1, 7, 7, 9, 1, 5]
+        for frame in 0..6 {
+            let k = frame.to_f32()
+            let eye = ig.math.Vec3 { x: k * 1.5, y: 2.0, z: 20.0 - k * 1.7 }
+            let moving = w.moving(mut placed)
+            let batches: Vec<MeshBatch> = []
+            for i in 0..w.sets.len() {
+                batches.push(.Retained(w.sets[i]))
+                if i < moving.len() { batches.push(moving[i]) }
+            }
+            w.statics.leaving = Leaving {
+                eye, clearing: if frame % 2 == 1 { vec4(eye.x, 1.0, eye.z - 30.0, 2.5) } else { .{} }
+                handover: if frame > 2 { Handover { from: 20.0, to: 45.0 } } else { Handover {} }
+            }
+            let camera = CullCamera {
+                view: ig.math.Mat4.IDENTITY, scale: ig.math.Vec2 { x: 1.0, y: 1.0 }, occlusion: frame % 3 == 1, temporal: true
+                eye, depth_eye: w.statics.lod_anchor(eye)
+            }
+            let views = sample_views(eye, counts[frame])
+            let prepass = w.statics.prepare(mut core, batches, placed, views, frame == 2, camera)
+            let draws = ig.math.Fnv64 {}
+            hash_flag(mut draws, prepass)
+            hash_lists(mut draws, w.statics)
+            is_golden("frame $frame's draws", draws, FRAMES_GOLDEN[frame][0])
+            // (Alone, the camera's packed instances come in another order: where they lie is not the Rust's.)
+            if counts[frame] > 1 {
+                let chunks = ig.math.Fnv64 {}
+                hash_chunks(mut chunks, w.statics)
+                is_golden("frame $frame's chunks", chunks, FRAMES_GOLDEN[frame][1])
+            }
+            let culled = ig.math.Fnv64 {}
+            hash_culled(mut culled, w.statics.culling)
+            is_golden("frame $frame's sets culled", culled, FRAMES_GOLDEN[frame][2])
+
+            let new = w.r.placements(3, .{ x: 0.0, y: 0.0, z: -20.0 }, 30.0, .{})
+            let writes: [(u64, u64, u64); 9] = [
+                (0, frame, 3), (1, frame, 3), (4, 0, 1), (6, 0, 3), (7, frame, 3), (10, frame * 100, 3), (18, 1, 2)
+                (24, frame, 3), (26, frame * 7, 3)
+            ]
+            for (set, first, count) in writes { w.statics.write(mut core, w.sets[set], first, new[0..count]) }
+            let more = w.r.placements(8 + frame * 5, .{ x: 0.0, y: 0.0, z: -30.0 }, 40.0, .{})
+            w.statics.replace(mut core, w.sets[8], more)
+            if frame == 2 {
+                w.statics.remove(mut core, w.meshes[1])
+                w.statics.release(mut core, w.sets[9])
+                w.statics.relevel(mut core, w.sets[25], sample_levels([w.meshes[8], w.meshes[0], w.meshes[3]]))
+            }
+        }
+        // What the merged sets came to: on the GPU, what merging them whole gives.
+        let merged = ig.math.Fnv64 {}
+        let read = ig.math.Fnv64 {}
+        for set in [0u64, 6, 18] {
+            let i = w.sets[set].index.to_u64()
+            let mesh = w.statics.retained[i].mesh.index.to_u64()
+            if w.statics.meshes[mesh].merge is .Some(source) && w.statics.retained[i].merged is .Some(held) {
+                hash_merged(mut merged, source, w.statics.retained[i].set.data)
+                hash_words(mut merged, [held.geometry.count, held.indices_per_instance])
+                read.write(buffer_bytes(mut core, held.geometry.vertices))
+                hash_words(mut read, [held.geometry.count, held.indices_per_instance])
+            }
+        }
+        is_golden("merged", merged, 0x768a_c32f_6bdf_74ef)
+        is_golden("merged on the gpu", read, 0x768a_c32f_6bdf_74ef)
+        close_core(move core)
+    }
+}
+
+// Boxes, blades, impostors ----------------------------------------------------------------------------
+
+priv fn hash_boxes(mut h: ig.math.Fnv64, set: BoxSet, views: u32) {
+    for p in 0..2 {
+        hash_items(mut h, set.parts[p].data)
+        hash_sphere(mut h, set.parts[p].root)
+        hash_flag(mut h, set.parts[p].near)
+        let planned: u32 = if p == 0 { views } else { 1 }
+        h.write_u32(planned)
+        for v in 0..planned.to_u64() { hash_spans(mut h, set.parts[p].views[v]) }
+    }
+}
+
+test "box sets are stored, written, seen and joined as the rust's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let h = ig.math.Fnv64 {}
+        let r = Lcg { state: 41 }
+        for count in [0u64, 1, 40, 700, 6000] {
+            let sets = BoxSets {}
+            let id = sets.add(mut core, r.boxes(count))
+            // (An empty set is drawn by no frame, and so never planned.)
+            sets.prepare([id], sample_views(SAMPLE_EYE, 6), .{})
+            if count > 0 { hash_boxes(mut h, sets.sets[0], 6) } else { hash_no_boxes(mut h, sets.sets[0], 6) }
+            for first in [0u64, count / 2] {
+                let new = r.boxes(count / 5)
+                // (Kept in the parts they are in, but for the first write.)
+                if first > 0 {
+                    for i in 0..new.len() {
+                        if new[i].glass() != sets.sets[0].at(first + i).glass() { new[i] = sets.sets[0].at(first + i) }
+                    }
+                }
+                sets.write(mut core, id, first, new)
+                sets.prepare([id], sample_views(.{ x: 6.0, y: 3.0, z: 30.0 }, 4), .{})
+                if count > 0 { hash_boxes(mut h, sets.sets[0], 4) } else { hash_no_boxes(mut h, sets.sets[0], 4) }
+            }
+            sets.remove(mut core, id)
+        }
+        is_golden("box sets", h, 0x7fc7_0e2b_362e_fe15)
+        let joined = ig.math.Fnv64 {}
+        let gaps: Vec<u32> = []
+        for count in 0..60 {
+            let ranges: Vec<Span> = []
+            let at: u32 = 0
+            for _ in 0..count {
+                let start = at + 1 + (r.next() >> 16) % 5
+                at = start + 1 + (r.next() >> 16) % 4
+                ranges.push(.{ start, end: at })
+            }
+            for most in [1u64, 3, 16] {
+                let some = ranges.clone()
+                join_narrowest(mut some, most, mut gaps)
+                hash_spans(mut joined, some)
+            }
+        }
+        is_golden("joined", joined, 0x6bc3_2611_f3db_129b)
+        close_core(move core)
+    }
+}
+
+/// An empty set: `views` views that draw nothing.
+priv fn hash_no_boxes(mut h: ig.math.Fnv64, set: BoxSet, views: u32) {
+    for p in 0..2 {
+        hash_sphere(mut h, set.parts[p].root)
+        let planned: u32 = if p == 0 { views } else { 1 }
+        hash_words(mut h, [0, planned])
+        for _ in 0..planned { h.write_u32(0) }
+    }
+}
+
+/// A camera at `eye` looking along -z: world to clip, reversed depth.
+priv fn seen_from(eye: ig.math.Vec3) -> ig.math.Mat4 {
+    ig.math.Mat4 {
+        x: vec4(0.9, 0.0, 0.0, 0.0), y: vec4(0.0, 1.6, 0.0, 0.0), z: vec4(0.0, 0.0, 0.0005, -1.0)
+        w: vec4(-0.9 * eye.x, -1.6 * eye.y, 0.1 - 0.0005 * eye.z, eye.z)
+    }
+}
+
+test "blades are packed and drawn as the rust's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let packed = ig.math.Fnv64 {}
+        let r = Lcg { state: 51 }
+        for count in [0u64, 1, 7, 3000] {
+            hash_items(mut packed, thinning_order(count))
+            packed.write(pack_blades(r.blades(count, 0.0, 0.0, 20.0)))
+        }
+        is_golden("packed", packed, 0x2ee2_ec9a_d085_075c)
+        let drawn = ig.math.Fnv64 {}
+        let fields = BladeFields.new(mut core)
+        let ids: Vec<BladesId> = []
+        for k in 0..40 {
+            let x = (k % 8).to_f32() * 12.0 - 40.0
+            let z = (k / 8).to_f32() * -14.0
+            ids.push(fields.add(mut core, r.blades(50 + k * 7, x, z, 5.0)))
+        }
+        for k in 0..12 {
+            let eye = ig.math.Vec3 { x: k.to_f32() * 2.0 - 8.0, y: 1.5, z: 12.0 - k.to_f32() * 3.0 }
+            let planes = frustum_planes(seen_from(eye))
+            fields.prepare(mut core, .{ fields: ids, fade: .{ x: 6.0 + k.to_f32(), y: 50.0 } }, eye, planes)
+            for p in planes { hash_sphere(mut drawn, p) }
+            for d in fields.draws { hash_words(mut drawn, [d.field, d.first, d.first + d.vertices, d.blades]) }
+            drawn.write_u32(fields.drawn)
+        }
+        is_golden("drawn", drawn, 0xf378_ef19_7d13_9b52)
+        close_core(move core)
+    }
+}
+
+test "impostors are baked from the rust's views onto its cards" {
+    let h = ig.math.Fnv64 {}
+    for j in 0..IMPOSTOR_FRAMES {
+        for i in 0..IMPOSTOR_FRAMES {
+            let last = (IMPOSTOR_FRAMES - 1).to_f32()
+            let d = hemi_direction(i.to_f32() / last, j.to_f32() / last)
+            hash_floats_of(mut h, [d.x, d.y, d.z])
+            let (view, projection) = impostor_frame_view(d, 1.7)
+            for m in [view, projection] { for v in [m.x, m.y, m.z, m.w] { hash_sphere(mut h, v) } }
+        }
+    }
+    let card = impostor_card(vec4(1.0, 2.0, 3.0, 1.7))
+    hash_items(mut h, card.vertices)
+    hash_items(mut h, card.indices)
+    is_golden("views and card", h, 0x8618_41a3_c544_7a3b)
+}

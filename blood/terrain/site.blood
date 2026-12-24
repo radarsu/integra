@@ -1,0 +1,314 @@
+/// Finding places on a map, and asking what can be walked to from where.
+///
+/// A game decides what a site is for (a camp, a finish line, a town); the engine finds spots that are open, level and dry
+/// enough, well apart from each other, and checks they connect.
+namespace ig.terrain
+
+/// Keep a site `distance` metres from a point.
+@derive(Copy, Eq, Show)
+pub struct Avoid { pub at: ig.math.Vec2, pub distance: f32 }
+
+/// What a site needs.
+@derive(Eq, Show)
+pub struct SiteQuery {
+    /// Radius of the open, level area, metres.
+    pub radius: f32 = 4.0
+    /// Steepest ground anywhere in it (rise/run).
+    pub max_slope: f32 = 0.3
+    /// Largest height difference across it, metres.
+    pub max_rise: f32 = 1.5
+    /// No water inside it.
+    pub dry: bool = true
+    /// Ground height at its centre, metres.
+    pub height: Option<Range> = .None
+    /// Signed distance from its centre to the waterline (positive on land), metres.
+    pub shore: Option<Range> = .None
+    /// Allowed zones at its centre (indices); empty for any.
+    pub zones: Vec<u64> = []
+    /// Keep it this far from the map's edge, metres.
+    pub edge_margin: f32 = 0.0
+    pub avoid: Vec<Avoid> = []
+    pub pick: Pick = .Spread
+}
+
+/// How sites are chosen among the spots that qualify.
+@derive(Copy, Eq, Show)
+pub enum Pick {
+    /// As far from each other as possible (the first at random). Each after the first is drawn to the rim of the ground
+    /// that qualifies (the farthest point from any set lies on its boundary): for sites meant to be far apart (rival
+    /// camps), not for a scatter over the land.
+    Spread
+    /// At random, only keeping the separation: an even scatter over the ground that qualifies.
+    Random
+    /// The nearest to a point `(x, z)` first (ties in grid order), keeping the separation: a camp in a corner, a site by
+    /// a landmark.
+    Toward(ig.math.Vec2)
+}
+
+/// A chosen site: its centre, and the ground's height there.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Site { pub x: f32, pub z: f32, pub y: f32 }
+
+/// Up to `count` sites matching `query`, each at least `separation` metres from the others (as many as fit; fewer means
+/// the map cannot hold them). Seeded, so the same map gives the same sites.
+pub fn Land.find_sites(land: Land, query: SiteQuery, count: u64, separation: f32, seed: u64) -> Vec<Site> {
+    let spots = query.spots(land)
+    // How far each spot is from the nearest site chosen so far.
+    let room: Vec<f32> = Vec.filled(spots.len(), std.f32.MAX)
+    let rng = ig.math.Rng.seeded(derive(seed, salt("sites")))
+    let chosen: Vec<Site> = []
+    while chosen.len() < count {
+        let open: Vec<u64> = []
+        for k in 0..spots.len() { if chosen.is_empty() || room[k] >= separation { open.push(k) } }
+        if open.is_empty() { break }
+        let best = match query.pick {
+            .Toward(p) => first_most(open, { k => -ig.math.vec2(spots[k].x, spots[k].z).sub(p).length_squared() }),
+            .Spread if !chosen.is_empty() => first_most(open, { k => room[k] }),
+            _ => open[rng.below(open.len().to_u32()).to_u64()],
+        }
+        let site = spots[best]
+        chosen.push(site)
+        for k in 0..spots.len() {
+            let away = ig.math.vec2(spots[k].x - site.x, spots[k].z - site.z).length()
+            room[k] = min(room[k], away)
+        }
+    }
+    chosen
+}
+
+/// The first of `among` whose value is the most.
+priv fn first_most(among: Vec<u64>, value: u64 -> f32) -> u64 {
+    let best = among[0]
+    let most = std.f32.NEG_INFINITY
+    for k in among {
+        let v = value(k)
+        if v > most {
+            most = v
+            best = k
+        }
+    }
+    best
+}
+
+/// Every spot on a grid (half the radius apart) that meets the query, in grid order.
+priv fn SiteQuery.spots(q: SiteQuery, land: Land) -> Vec<Site> {
+    let frame = land.ground.frame
+    let step = max(frame.cell, q.radius * 0.5)
+    let margin = max(q.edge_margin, q.radius)
+    let far = frame.far()
+    let out: Vec<Site> = []
+    let z = frame.origin.y + margin
+    while z <= far.y - margin {
+        let x = frame.origin.x + margin
+        while x <= far.x - margin {
+            if q.meets(land, x, z) { out.push(Site { x, z, y: land.ground.height_at(x, z) }) }
+            x += step
+        }
+        z += step
+    }
+    out
+}
+
+/// Whether a site may be at `(x, z)`.
+priv fn SiteQuery.meets(q: SiteQuery, land: Land, x: f32, z: f32) -> bool {
+    let frame = land.ground.frame
+    let (ci, cj) = frame.nearest(x, z)
+    let centre = land.zones.index(ci, cj)
+    let y = land.ground.height_at(x, z)
+    if q.height is .Some(r) { if !r.holds(y) { return false } }
+    if q.shore is .Some(r) { if !r.holds(land.hydrology.shore.data[centre]) { return false } }
+    if !q.zones.is_empty() && !q.zones.any({ zone => zone == land.zones.data[centre].to_u64() }) { return false }
+    let at = ig.math.vec2(x, z)
+    if q.avoid.any({ a => a.at.sub(at).length_squared() < a.distance * a.distance }) { return false }
+    // Every sample within the radius: level, gentle and (if asked) dry.
+    let reach = (q.radius / frame.cell).ceil().to_i64()
+    let low = y
+    let high = y
+    for dj in -reach..=reach {
+        for di in -reach..=reach {
+            let i = ci.to_i64() + di
+            let j = cj.to_i64() + dj
+            if i < 0 || j < 0 || i >= frame.nx.to_i64() || j >= frame.nz.to_i64() { return false }
+            if frame.position(i.to_u64(), j.to_u64()).sub(at).length_squared() > q.radius * q.radius { continue }
+            let k = land.zones.index(i.to_u64(), j.to_u64())
+            if land.slope.data[k] > q.max_slope || (q.dry && land.hydrology.lake.data[k] != 0) { return false }
+            low = min(low, land.ground.heights.data[k])
+            high = max(high, land.ground.heights.data[k])
+        }
+    }
+    high - low <= q.max_rise
+}
+
+/// How the ground round a point holds a body on its feet ([[Land.footing]]): what share of it can be stood and moved on,
+/// whether that is one even floor (a slope or a ramp included) or ledges and benches one above the other, and how near
+/// the map's edge it lies.
+@derive(Copy, Eq, Show)
+pub struct Footing {
+    /// The share (0..1) of the samples within the radius that are no steeper than the slope asked (water counting as
+    /// level where it is asked to: a walker that runs on it). Samples beyond the map's edge count, as ground nobody
+    /// stands on.
+    pub level: f32
+    /// The plane through the level samples (least squares; a lake's at its surface, or its ground's where that is higher).
+    pub plane: Plane
+    /// How far the level samples stray from that plane at most, metres: small on one floor, however it slopes; as tall as
+    /// the step between them over benches and ledges.
+    pub rough: f32
+    /// How far the point is from the map's nearest edge, metres.
+    pub edge: f32
+    /// The point measured, `(x, z)`.
+    pub at: ig.math.Vec2
+}
+
+/// A plane over the ground: its height at a point, and how much it rises a metre along x and along z.
+@derive(Copy, Eq, Show, Default)
+pub struct Plane { pub height: f32 = 0.0, pub along_x: f32 = 0.0, pub along_z: f32 = 0.0 }
+
+/// Its height `(dx, dz)` metres from its point.
+@inline priv fn Plane.at(p: Plane, dx: f32, dz: f32) -> f32 { p.height + p.along_x * dx + p.along_z * dz }
+
+/// The height of its plane at `(x, z)`.
+pub fn Footing.height(f: Footing, x: f32, z: f32) -> f32 { f.plane.at(x - f.at.x, z - f.at.y) }
+
+/// The footing within `radius` of `(x, z)`: its samples no steeper than `max_slope` (rise over run) count as level, and
+/// so does water if `wet` (its surface, whatever the slope under it). Where a [[SiteQuery]] asks the whole of a site to be
+/// level, this measures how much is and how even, for a game that weighs a spot by it (room to fight in, to build on)
+/// rather than refusing it.
+pub fn Land.footing(land: Land, x: f32, z: f32, radius: f32, max_slope: f32, wet: bool) -> Footing {
+    let frame = land.ground.frame
+    let far = frame.far()
+    let edge = min(min(x - frame.origin.x, far.x - x), min(z - frame.origin.y, far.y - z))
+    let (ci, cj) = frame.nearest(x, z)
+    let reach = (radius / frame.cell).ceil().to_i64()
+    let total: u32 = 0
+    // The level samples: offset from the point and surface height.
+    let level: Vec<ig.math.Vec3> = []
+    for dj in -reach..=reach {
+        for di in -reach..=reach {
+            let dx = di.to_f32() * frame.cell
+            let dz = dj.to_f32() * frame.cell
+            if dx * dx + dz * dz > radius * radius { continue }
+            total += 1
+            let i = ci.to_i64() + di
+            let j = cj.to_i64() + dj
+            if i < 0 || j < 0 || i >= frame.nx.to_i64() || j >= frame.nz.to_i64() { continue }
+            let k = land.zones.index(i.to_u64(), j.to_u64())
+            let lake = land.hydrology.lake.data[k]
+            if if lake == 0 { land.slope.data[k] <= max_slope } else { wet } { level.push(ig.math.vec3(dx, land.top(k), dz)) }
+        }
+    }
+    let plane = fit_plane(level)
+    let rough: f32 = 0.0
+    for p in level { rough = max(rough, (p.y - plane.at(p.x, p.z)).abs()) }
+    let share = if total == 0 { 0.0 } else { level.len().to_f32() / total.to_f32() }
+    Footing { level: share, plane, rough, edge, at: ig.math.vec2(x, z) }
+}
+
+/// The height of what is at a sample: its ground, or the surface of the lake over it where that is higher (a bank may
+/// stand above it).
+@inline
+priv fn Land.top(land: Land, k: u64) -> f32 {
+    let ground = land.ground.heights.data[k]
+    let lake = land.hydrology.lake.data[k].to_u64()
+    if lake == 0 { ground } else { max(ground, land.hydrology.lakes[lake - 1].level) }
+}
+
+/// The least-squares plane through `points` (each `y` high at `(x, z)`), flat at their mean height where they do not span
+/// one (fewer than three, or in a line).
+priv fn fit_plane(points: Vec<ig.math.Vec3>) -> Plane {
+    if points.is_empty() { return Plane {} }
+    let n = points.len().to_f64()
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    for p in points {
+        mx += p.x.to_f64()
+        my += p.y.to_f64()
+        mz += p.z.to_f64()
+    }
+    mx /= n
+    my /= n
+    mz /= n
+    let xx: f64 = 0.0
+    let zz: f64 = 0.0
+    let xz: f64 = 0.0
+    let xh: f64 = 0.0
+    let zh: f64 = 0.0
+    for p in points {
+        let x = p.x.to_f64() - mx
+        let z = p.z.to_f64() - mz
+        let h = p.y.to_f64() - my
+        xx += x * x
+        zz += z * z
+        xz += x * z
+        xh += x * h
+        zh += z * h
+    }
+    let det = xx * zz - xz * xz
+    if det.abs() < 1e-9 { return Plane { height: my.to_f32() } }
+    let b = (xh * zz - zh * xz) / det
+    let c = (zh * xx - xh * xz) / det
+    Plane { height: (my - b * mx - c * mz).to_f32(), along_x: b.to_f32(), along_z: c.to_f32() }
+}
+
+/// How a walker gets around, for [[Land.reachable]].
+@derive(Copy, Eq, Show)
+pub struct Walk {
+    /// Steepest climb or descent between neighbouring samples (rise/run).
+    pub max_slope: f32
+    /// Whether water can be crossed (on its surface); otherwise it is a wall.
+    pub water: bool
+    /// Extra room a walker needs around solid props, metres (its own radius).
+    pub room: f32 = 0.0
+}
+
+/// The samples a walker can reach from a point.
+@derive(Eq, Show, std.Json)
+pub struct Reach {
+    frame: Frame
+    reached: Vec<bool>
+}
+
+/// Whether the sample nearest `(x, z)` can be reached.
+pub fn Reach.contains(r: Reach, x: f32, z: f32) -> bool {
+    let (i, j) = r.frame.nearest(x, z)
+    r.reached[j * r.frame.nx + i]
+}
+
+/// The share of all samples reached, 0..1.
+pub fn Reach.fraction(r: Reach) -> f32 {
+    let count: u64 = 0
+    for on in r.reached { if on { count += 1 } }
+    count.to_f32() / r.reached.len().to_f32()
+}
+
+/// Flood the walkable samples from `from` (8-connected; a step is allowed if both ends are walkable and the surface
+/// between them is no steeper than `walk.max_slope`), round the solid ones of `props` ([[Props]] of none: over open
+/// land).
+pub fn Land.reachable(land: Land, props: Props, from: ig.math.Vec2, walk: Walk) -> Reach {
+    let frame = land.ground.frame
+    // Samples nobody has walked to yet and may.
+    let open = land.hydrology.lake.data.map({ lake => walk.water || lake == 0 })
+    for prop in props.items {
+        if !props.layers[prop.layer.to_u64()].solid { continue }
+        let r = props.radius(prop) + walk.room
+        let middle = ig.math.vec2(prop.x, prop.z)
+        frame.each_near(middle, r, { i, j, p => if p.sub(middle).length_squared() < r * r { open[j * frame.nx + i] = false } })
+    }
+    let reached: Vec<bool> = Vec.filled(open.len(), false)
+    let (si, sj) = frame.nearest(from.x, from.y)
+    let queue: Vec<u64> = []
+    if open[sj * frame.nx + si] {
+        queue.push(sj * frame.nx + si)
+        reached[sj * frame.nx + si] = true
+    }
+    while queue.try_pop() is .Some(k) {
+        let here = land.top(k)
+        land.zones.around8(k, { next, length =>
+            if open[next] && !reached[next] && (land.top(next) - here).abs() / (length * frame.cell) <= walk.max_slope {
+                reached[next] = true
+                queue.push(next)
+            }
+        })
+    }
+    Reach { frame, reached }
+}

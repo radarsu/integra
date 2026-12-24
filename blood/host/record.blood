@@ -1,0 +1,188 @@
+/// Recording a run: what it was started from, every input, the hash of every state and, now and then, a state whole.
+///
+/// ```text
+/// manifest.json
+/// inputs.log             one TickInput a tick (`ig.kernel.Wire`), each after its length (u32 LE)
+/// hashes.log             (tick: u64 LE, state hash: u64 LE) after every tick
+/// index.log              (tick: u64 LE, offset: u64 LE) for every snapshot: where the input of that tick starts
+///                        in inputs.log, so a reader seeks to a snapshot's tick without reading the inputs before it
+///                        ([[Tape]])
+/// snapshots/<tick>.snap  worlds: the start, every `snapshot_every` ticks, and the end
+/// content/<hash>.bin     every content node a snapshot names, written once, before the first snapshot naming it
+///                        ([[encode_node]])
+/// ```
+///
+/// It is made in two halves, so that no file is written where the world is stepped. A [[Capture]] stays there and
+/// copies out of the world what each tick is to be kept by; a [[Recorder]] writes what it is given, in order, on a
+/// thread of its own or on the same one.
+namespace ig.host
+
+/// The recording format. Any change to the layout, or to what a recorded value means, takes a new one.
+priv const RUN_FORMAT: u32 = 13
+
+/// How often a recording keeps a snapshot, in seconds of play: what a replay, a seek or a fork steps from at most
+/// this far.
+pub const SNAPSHOT_SECONDS: u64 = 10
+
+/// [[SNAPSHOT_SECONDS]] in the game's ticks.
+pub fn snapshot_every<S, C>(game: ig.kernel.Game<S, C>) -> u64 { SNAPSHOT_SECONDS * game.tick_hz.to_u64() }
+
+/// `manifest.json`: what a run is, so a reader can refuse one of a different build instead of replaying it into
+/// nonsense.
+@derive(Eq, Show, std.Json)
+pub struct Manifest {
+    format: u32
+    game: str
+    /// The fingerprint of the schema of the build that recorded it, as 16 hex digits.
+    schema: str
+    /// The git commit of that build, and the fingerprint of the data the run was played by, as 16 hex digits
+    /// ([[Build]]).
+    commit: Option<str>
+    data: Option<str>
+    tick_hz: u32
+    /// The seed tick 0 was built from, when the run started there.
+    seed: Option<u64>
+    start_tick: u64
+    snapshot_every: u64
+    /// What produced this run (a server session, a bot match, a fork of another run).
+    note: str
+}
+
+/// A world copied out whole: its snapshot, and the nodes it names that its keeper has not been given ([[Kept]]).
+pub struct Taken { tick: u64, snapshot: Vec<u8>, content: Vec<ig.kernel.Node> }
+
+priv fn Taken.of<S: ig.kernel.Columns + std.Storable>(w: ig.kernel.World<S>, mut kept: Kept) -> Taken {
+    Taken { tick: w.tick, snapshot: w.snapshot(), content: kept.copy_new(w) }
+}
+
+/// What a new run starts from.
+pub struct RunStart { manifest: Manifest, world: Taken }
+
+/// A tick to be recorded.
+pub struct RecordedTick {
+    /// The world's after it.
+    tick: u64
+    /// Its input's bytes.
+    input: Vec<u8>
+    hash: ig.kernel.StateHash
+    world: Option<Taken>
+}
+
+/// The same tick for a stored world's [[Journal]], so that a server that records and journals hashes the world once.
+pub fn RecordedTick.journaled(t: RecordedTick) -> JournalTick {
+    JournalTick { tick: t.tick - 1, hash: t.hash, input: t.input.clone() }
+}
+
+/// The half of a recording that stays with the world.
+pub struct Capture { priv every: u64, priv kept: Kept }
+
+/// Record from `w` on, a snapshot every `every` ticks; `seed` is what tick 0 was built from, when it is tick 0.
+pub fn Capture.start<S: ig.kernel.Columns + std.Storable, C>(
+    game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, build: Build, seed: Option<u64>, every: u64, note: str
+) -> (Capture, RunStart) {
+    let c = Capture { every: std.num.max(every, 1), kept: Kept.new() }
+    let manifest = Manifest {
+        format: RUN_FORMAT, game: game.name.clone(), schema: ig.kernel.hex16(game.layout.fingerprint),
+        commit: build.commit.clone(),
+        data: build.data_hex(), tick_hz: game.tick_hz, seed, start_tick: w.tick, snapshot_every: c.every,
+        note: note.clone(),
+    }
+    let world = Taken.of(w, mut c.kept)
+    (c, RunStart { manifest, world })
+}
+
+/// The tick `input` stepped to `after`, whose hash is `hash` (taken by the caller: a server times it apart).
+pub fn Capture.tick<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire>(
+    mut c: Capture, input: ig.kernel.TickInput<C>, after: ig.kernel.World<S>, hash: ig.kernel.StateHash
+) -> RecordedTick {
+    let world: Option<Taken> = if after.tick % c.every == 0 { .Some(Taken.of(after, mut c.kept)) } else { .None }
+    RecordedTick { tick: after.tick, input: ig.kernel.to_wire(input), hash, world }
+}
+
+/// The world the run ends with.
+pub fn Capture.end<S: ig.kernel.Columns + std.Storable>(mut c: Capture, last: ig.kernel.World<S>) -> Taken {
+    Taken.of(last, mut c.kept)
+}
+
+/// The half of a recording that writes the run's directory. It holds no file open; what it has not written yet goes
+/// as it fills [[RECORD_BUFFER]] or is flushed, so it is to be [[Recorder.finish]]ed, or at least
+/// [[Recorder.flush]]ed.
+pub struct Recorder {
+    dir: str
+    priv inputs: Vec<u8> = []
+    /// Where the next tick's input starts.
+    priv inputs_len: u64 = 0
+    priv hashes: Vec<u8> = []
+    priv index: Vec<u8> = []
+}
+
+/// How much is held before it is written.
+priv const RECORD_BUFFER: u64 = 64 * 1024
+
+/// Start writing a run into the directory `dir`, which holds none yet.
+pub fn Recorder.create(dir: str, start: RunStart) -> Recorder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = std.path.join(dir, "manifest.json")
+    if std.sys.Fs.exists(manifest)? { fail std.sys.IoError { kind: .Exists, path: "$dir already holds a run" } }
+    std.sys.Fs.make_dir_all(std.path.join(dir, "snapshots"))?
+    std.sys.write_text(manifest, std.json.encode_pretty(start.manifest))?
+    for log in ["inputs.log", "hashes.log", "index.log"] { write_plainly(std.path.join(dir, log), [])? }
+    let r = Recorder { dir: dir.clone() }
+    r.keep(start.world)?
+    // Nothing precedes it in the inputs: a reader finds the run's start at once.
+    r.flush()?
+    r
+}
+
+pub fn Recorder.write(mut r: Recorder, t: RecordedTick) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.inputs.push_u32_le(t.input.len().to_u32())
+    r.inputs.push_bytes(t.input)
+    r.inputs_len += 4 + t.input.len()
+    r.hashes.push_u64_le(t.tick)
+    r.hashes.push_u64_le(t.hash.raw)
+    if t.world is .Some(world) { r.keep(world)? }
+    if r.inputs.len() >= RECORD_BUFFER { r.flush()? }
+}
+
+/// Everything given so far to the disk: the inputs before the lines of the index that name them.
+pub fn Recorder.flush(mut r: Recorder) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_file(std.path.join(r.dir, "inputs.log"), mut r.inputs)?
+    append_file(std.path.join(r.dir, "hashes.log"), mut r.hashes)?
+    append_file(std.path.join(r.dir, "index.log"), mut r.index)?
+}
+
+/// The run ends with the world `last`, kept so that a tool can look at the end without replaying.
+pub fn Recorder.finish(mut r: Recorder, last: Taken) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.keep(last)?
+    r.flush()?
+}
+
+/// The nodes a snapshot names, the snapshot, whole, and then its line of the index: a reader that finds the line
+/// finds the rest.
+priv fn Recorder.keep(mut r: Recorder, world: Taken) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_nodes(std.path.join(r.dir, CONTENT_DIR), world.content)?
+    write_whole(snapshot_path(r.dir, world.tick), world.snapshot)?
+    r.index.push_u64_le(world.tick)
+    r.index.push_u64_le(r.inputs_len)
+}
+
+/// Add `bytes` to the file's end, and forget them.
+priv fn append_file(path: str, mut bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bytes.is_empty() { return }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    bytes.clear()
+}
+
+priv fn snapshot_path(dir: str, tick: u64) -> str {
+    std.path.join(std.path.join(dir, "snapshots"), "${digits(tick, 10)}.snap")
+}
+
+/// `n` in at least `width` digits, so that names list in order.
+priv fn digits(n: u64, width: u64) -> str {
+    let text = "$n"
+    let out = ""
+    for _ in 0..width.saturating_sub(text.len()) { out.push("0") }
+    out.push(text)
+    out
+}

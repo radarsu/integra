@@ -1,0 +1,406 @@
+/// Z-fighting: two drawn faces that face the same way, lie in one plane (nearer each other than
+/// [[ig.detail.COPLANAR]]) and overlap. A depth buffer cannot tell which of the two is in front, so which one is seen changes from pixel to pixel
+/// and from frame to frame as the camera moves: a flicker.
+///
+/// - **Found** ([[Settlement.fights]]) on the data a renderer is handed ([[Settlement.boxes]] and [[Settlement.mesh]]:
+///   every piece and every decor shape drawn). Faces only meeting along an edge do not fight, nor do faces back to back
+///   (a face turned away is never drawn), nor an overlap a third solid hides (it lies inside that solid, just in front
+///   of the plane). A tube's round side lies in no plane, so tubes are left out.
+/// - **Settled** (`set_back.blood`) as a town is dressed.
+///
+/// A town's faces are looked at in one order: by the way they face, then by how far out their planes lie. What may
+/// fight is near in it, and a face set back is put in its new place in it, so looking again costs what moved and not
+/// the town.
+namespace ig.settlement
+
+/// How far a point may lie out of a solid, or a box out of a box, and still be in it, metres: rounding, in coordinates
+/// a few hundred metres out (well under [[ig.detail.COPLANAR]]).
+priv const FIGHT_ROUNDING: f32 = 5e-4
+
+/// One of the two things a fight is between: a piece of a building, or a decor shape.
+@derive(Copy, Eq, Show)
+pub struct FightSide {
+    /// The building (an index into the town's).
+    pub building: u32
+    /// The piece it is or goes with (an index into the town's); none: decor of no piece.
+    pub piece: Option<u32>
+    /// The decor it is (an index into [[Dressed]] `decor`); none: the piece itself.
+    pub decor: Option<u32>
+    pub material: u16
+}
+
+/// Two drawn faces that z-fight.
+@derive(Copy, Eq, Show)
+pub struct Fight {
+    pub between: (FightSide, FightSide)
+    /// Their planes, each its face's (outward normal, unit length).
+    pub planes: (ig.spatial.Plane, ig.spatial.Plane)
+    /// The middle of where they overlap.
+    pub at: ig.math.Vec3
+    /// How much of them overlaps, square metres.
+    pub area: f32
+    /// How far apart they are there, metres (less than [[ig.detail.COPLANAR]]).
+    pub gap: f32
+}
+
+/// A convex solid drawn: its box and its faces.
+@derive(Copy)
+priv struct SceneSolid {
+    side: FightSide
+    /// Its hull among those of pieces drawn with a face moved ([[Scene]] `hulls`); [[NONE]]: as `dressed` has it.
+    moved: u32 = NONE
+    faces: Span = Span { start: 0, end: 0 }
+    low: ig.math.Vec3 = ig.math.Vec3.ZERO
+    high: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+/// A face of a solid: its plane and its corners (convex, in order round it).
+@derive(Copy)
+priv struct SceneFace { solid: u32, plane: ig.spatial.Plane, corners: Span }
+
+/// A face where it is in the order they are looked at, with what tells most pairs apart.
+@derive(Copy)
+priv struct Ranked {
+    /// The way it faces, then its plane's offset.
+    key: u64
+    offset: f32
+    face: u32
+    solid: u32
+    low: ig.math.Vec3
+    high: ig.math.Vec3
+}
+
+/// Two faces found to fight, and where they are in the order.
+@derive(Copy)
+priv struct Meeting { a: u32, b: u32, at: ig.math.Vec3, area: f32, gap: f32 }
+
+/// What some dressed buildings draw, as convex solids and their faces.
+priv struct Scene {
+    solids: Vec<SceneSolid> = []
+    faces: Vec<SceneFace> = []
+    corners: Vec<ig.math.Vec3> = []
+    hulls: Vec<ig.spatial.Hull> = []
+    ranked: Vec<Ranked> = []
+    columns: SolidColumns = SolidColumns {}
+    flat: ig.detail.FlatOverlap = ig.detail.FlatOverlap {}
+}
+
+/// Every pair of drawn faces of some dressed buildings that z-fight: their pieces that are drawn themselves and that
+/// `shown` says are there (each with the hull it is drawn with, [[Dressed.hull]]), and the decor of those, as
+/// [[Settlement.boxes]] and [[Settlement.mesh]] draw them. The largest overlaps first.
+pub fn Settlement.fights(town: Settlement, dressed: Dressed, shown: u32 -> bool) -> Vec<Fight> {
+    let scene = drawn_scene(town, dressed, { p => shown(p) })
+    let found: Vec<Meeting> = []
+    find_meetings(mut scene, town, dressed, [], mut found)
+    found.map({ m =>
+        let a = scene.faces[m.a.to_u64()]
+        let b = scene.faces[m.b.to_u64()]
+        Fight {
+            between: (scene.solids[a.solid.to_u64()].side, scene.solids[b.solid.to_u64()].side)
+            planes: (a.plane, b.plane), at: m.at, area: m.area, gap: m.gap
+        }
+    })
+}
+
+/// What `dressed` draws of the pieces `shown` says are there.
+priv fn drawn_scene(town: Settlement, dressed: Dressed, shown: u32 -> bool) -> Scene {
+    let c = Scene {}
+    for own in dressed.buildings {
+        for p in town.buildings[own.building.to_u64()].pieces.start..town.buildings[own.building.to_u64()].pieces.end {
+            let piece = town.pieces[p.to_u64()]
+            if !(piece.drawn is .Faces) || !shown(p) || dressed.covers(p) { continue }
+            c.solids.push(SceneSolid {
+                side: FightSide { building: own.building, piece: .Some(p), decor: .None, material: piece.material }
+            })
+        }
+        for d in own.decor.start..own.decor.end {
+            let decor = dressed.decor[d.to_u64()]
+            if decor.shape is .Tube { .. } || !decor.is_drawn({ p => shown(p) }) { continue }
+            c.solids.push(SceneSolid {
+                side: FightSide {
+                    building: own.building, piece: decor.piece, decor: .Some(d), material: decor.material
+                }
+            })
+        }
+    }
+    c.faces.reserve(c.solids.len() * 6)
+    c.corners.reserve(c.solids.len() * 24)
+    for s in 0..c.solids.len() { shape_solid(mut c, town, dressed, s) }
+    c.rank_all()
+    c.columns = columns_of(c.solids)
+    c
+}
+
+/// Solid `s`'s faces as `dressed` (or its hull with a face moved) draws it now.
+priv fn shape_solid(mut c: Scene, town: Settlement, dressed: Dressed, s: u64) {
+    let from = c.faces.len().to_u32()
+    let first_corner = c.corners.len()
+    let solid = c.solids[s]
+    match solid.side.decor {
+        .None => {
+            let hull = if solid.moved != NONE {
+                c.hulls[solid.moved.to_u64()]
+            } else {
+                dressed.hull(town, solid.side.piece ?? NONE)
+            }
+            if hull.is_box() {
+                c.box_faces(s, hull.bounds.min, hull.bounds.max)
+            } else {
+                hull.each_face { plane, points => c.add_face(s, plane, points) }
+            }
+        }
+        .Some(d) => match dressed.decor[d.to_u64()].shape {
+            .Box { min, max } => c.box_faces(s, min, max),
+            .Beam { a, b, width, height, mitre } => c.corner_faces(s, beam_corners(a, b, width, height, mitre)),
+            .Tube { .. } => {}
+        },
+    }
+    solid.faces = Span { start: from, end: c.faces.len().to_u32() }
+    if c.corners.len() > first_corner {
+        let box = extent_of(c.corners[first_corner..c.corners.len()])
+        solid.low = box.min
+        solid.high = box.max
+    }
+    c.solids[s] = solid
+}
+
+priv fn Scene.add_face(mut c: Scene, s: u64, plane: ig.spatial.Plane, points: [ig.math.Vec3]) {
+    let start = c.corners.len().to_u32()
+    for p in points { c.corners.push(p) }
+    c.faces.push(SceneFace {
+        solid: s.to_u32(), plane, corners: Span { start, end: start + points.len().to_u32() }
+    })
+}
+
+/// A box's faces with any area (what most of a town is).
+priv fn Scene.box_faces(mut c: Scene, s: u64, low: ig.math.Vec3, high: ig.math.Vec3) {
+    for axis in 0..3u64 {
+        let u = (axis + 1) % 3
+        let v = (axis + 2) % 3
+        let u0 = low.axis(u)
+        let u1 = high.axis(u)
+        let v0 = low.axis(v)
+        let v1 = high.axis(v)
+        if u1 - u0 <= 0.0 || v1 - v0 <= 0.0 { continue }
+        for (sign, at) in [(-1.0f32, low.axis(axis)), (1.0, high.axis(axis))] {
+            let on = ig.math.Vec3.ZERO.with_axis(axis, at)
+            let plane = ig.spatial.Plane { normal: ig.math.Vec3.ZERO.with_axis(axis, sign), offset: sign * at }
+            c.add_face(s, plane, [
+                on.with_axis(u, u0).with_axis(v, v0), on.with_axis(u, u1).with_axis(v, v0),
+                on.with_axis(u, u1).with_axis(v, v1), on.with_axis(u, u0).with_axis(v, v1),
+            ])
+        }
+    }
+}
+
+/// The corners of a beam's faces ([[beam_corners]]).
+priv const BEAM_FACES: [[u64; 4]; 6] = [
+    [0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7],
+]
+
+/// The faces of a solid of eight corners: the bottom four in order round it, then the top four above them.
+priv fn Scene.corner_faces(mut c: Scene, s: u64, corners: [ig.math.Vec3; 8]) {
+    let sum = ig.math.Vec3.ZERO
+    for p in corners { sum = sum.add(p) }
+    let centre = sum.scale(0.125)
+    for ring in BEAM_FACES {
+        let points: [ig.math.Vec3; 4] = [corners[ring[0]], corners[ring[1]], corners[ring[2]], corners[ring[3]]]
+        // Newell's normal, turned outward.
+        let n = ig.math.Vec3.ZERO
+        for k in 0..4u64 {
+            let p = points[k]
+            let r = points[(k + 1) % 4]
+            n = n.add(ig.math.vec3(
+                (p.y - r.y) * (p.z + r.z), (p.z - r.z) * (p.x + r.x), (p.x - r.x) * (p.y + r.y),
+            ))
+        }
+        let length = n.length()
+        // A beam with no width or no height: no face here.
+        if length < 1e-8 { continue }
+        n = n.scale(1.0 / length)
+        if n.dot(points[0].sub(centre)) < 0.0 {
+            n = n.scale(-1.0)
+            points = [points[3], points[2], points[1], points[0]]
+        }
+        let offset = (n.dot(points[0]) + n.dot(points[1]) + n.dot(points[2]) + n.dot(points[3])) * 0.25
+        c.add_face(s, ig.spatial.Plane { normal: n, offset }, points)
+    }
+}
+
+@inline
+priv fn extent_of(points: [ig.math.Vec3]) -> ig.math.Aabb {
+    let box = NOWHERE_BOX
+    for p in points { box = ig.math.Aabb { min: box.min.min(p), max: box.max.max(p) } }
+    box
+}
+
+/// A face's place in the order: the way it faces (exactly, for the axes most of a town faces), then its plane's offset.
+@inline
+priv fn rank_key(plane: ig.spatial.Plane) -> u64 {
+    let way: u64 = 0
+    for k in 0..3u64 { way = way << 10 | ((plane.normal.axis(k) * 256.0).round().to_i32() + 256).to_u64() }
+    way << 32 | (ig.spatial.total_order(plane.offset).cast_unsigned() ^ 0x8000_0000).to_u64()
+}
+
+priv fn Scene.ranked_face(c: Scene, face: u32, key: u64) -> Ranked {
+    let f = c.faces[face.to_u64()]
+    let box = extent_of(f.corners.of(c.corners.view_of()))
+    Ranked { key, offset: f.plane.offset, face, solid: f.solid, low: box.min, high: box.max }
+}
+
+/// Every face put in order.
+priv fn Scene.rank_all(mut c: Scene) {
+    let keys: Vec<(u64, u32)> = Vec.from_fn(c.faces.len(), { i => (rank_key(c.faces[i].plane), i.to_u32()) })
+    keys.sort_unstable()
+    let ranked: Vec<Ranked> = Vec.with_capacity(keys.len())
+    for (key, face) in keys { ranked.push(c.ranked_face(face, key)) }
+    c.ranked = move ranked
+}
+
+/// Solids `is_moved` marks reshaped: the faces they had taken out of the order, and those they have now (the ones added
+/// from `from` on) put in.
+priv fn rank_moved(mut c: Scene, is_moved: [bool], from: u64) {
+    let keys: Vec<(u64, u32)> = []
+    for i in from..c.faces.len() { keys.push((rank_key(c.faces[i].plane), i.to_u32())) }
+    keys.sort_unstable()
+    let ranked: Vec<Ranked> = Vec.with_capacity(c.ranked.len())
+    let next: u64 = 0
+    for r in c.ranked {
+        if is_moved[r.solid.to_u64()] { continue }
+        // (A face added is after every one kept, so of one key it comes after.)
+        while next < keys.len() && keys[next].0 < r.key {
+            ranked.push(c.ranked_face(keys[next].1, keys[next].0))
+            next += 1
+        }
+        ranked.push(r)
+    }
+    for k in next..keys.len() { ranked.push(c.ranked_face(keys[k].1, keys[k].0)) }
+    c.ranked = move ranked
+}
+
+/// Whether two faces' boxes meet (grown by [[ig.detail.COPLANAR]]).
+@inline
+priv fn is_met(a: Ranked, b: Ranked) -> bool {
+    let most = ig.detail.COPLANAR
+    a.low.x <= b.high.x + most && b.low.x <= a.high.x + most && a.low.z <= b.high.z + most &&
+        b.low.z <= a.high.z + most && a.low.y <= b.high.y + most && b.low.y <= a.high.y + most
+}
+
+/// The fights among its faces, the largest overlaps first, into `found`; with `focus` (a mark for every solid), only
+/// those of a solid it marks.
+priv fn find_meetings(mut c: Scene, town: Settlement, dressed: Dressed, focus: [bool], mut found: Vec<Meeting>) {
+    let met: Vec<(i32, u32, u32, u32)> = []
+    let unsorted: Vec<Meeting> = []
+    let ranked = std.mem.replace(mut c.ranked, [])
+    for x in 0..ranked.len() {
+        let a = ranked[x]
+        let is_whole = focus.len() == 0 || focus[a.solid.to_u64()]
+        if focus.len() > 0 {
+            if !is_whole { continue }
+            // Of two marked, the pair is the first's.
+            let y = x
+            while y > 0 {
+                y -= 1
+                let b = ranked[y]
+                if b.key >> 32 != a.key >> 32 || a.offset - b.offset > ig.detail.COPLANAR { break }
+                if focus[b.solid.to_u64()] || !is_met(b, a) { continue }
+                if c.meeting(town, dressed, b, a) is .Some(m) {
+                    met.push((std.i32.MAX - ig.spatial.total_order(m.area), y.to_u32(), x.to_u32(), met.len().to_u32()))
+                    unsorted.push(m)
+                }
+            }
+        }
+        for y in x + 1..ranked.len() {
+            let b = ranked[y]
+            if b.key >> 32 != a.key >> 32 || b.offset - a.offset > ig.detail.COPLANAR { break }
+            if a.solid == b.solid || !is_met(a, b) { continue }
+            if c.meeting(town, dressed, a, b) is .Some(m) {
+                met.push((std.i32.MAX - ig.spatial.total_order(m.area), x.to_u32(), y.to_u32(), met.len().to_u32()))
+                unsorted.push(m)
+            }
+        }
+    }
+    c.ranked = move ranked
+    met.sort_unstable()
+    found.clear()
+    for m in met { found.push(unsorted[m.3.to_u64()]) }
+}
+
+/// Whether two faces fight, and how: their overlap on `x`'s plane, where they are within
+/// [[ig.detail.COPLANAR]] of each other and no other solid hides it.
+priv fn Scene.meeting(mut c: Scene, town: Settlement, dressed: Dressed, x: Ranked, y: Ranked) -> Option<Meeting> {
+    let a = c.faces[x.face.to_u64()]
+    let b = c.faces[y.face.to_u64()]
+    let n = a.plane.normal
+    if n.dot(b.plane.normal) < ig.detail.SAME_WAY { return .None }
+    let (t, u) = ig.detail.face_frame(n)
+    let corners = c.corners.view_of()
+    let area = ig.detail.flat_overlap(mut c.flat, t, u, a.corners.of(corners), b.corners.of(corners))
+    if area < ig.detail.LEAST_OVERLAP { return .None }
+    let on_plane = n.scale(a.plane.offset)
+    let gap: f32 = 0.0
+    let sum = ig.math.Vec3.ZERO
+    // Hidden if one solid holds all of it (on its surface counts: what lies flush against a solid, a slab's end against
+    // the next slab along a wall, is as hidden as what lies within it) and lies before it: a convex solid holding a
+    // convex polygon's corners holds the polygon, and one holding a point just in front of its middle lies before it,
+    // not behind it. (Not its corners just in front: where the solid's side meets the plane at a slant, a mitred joint,
+    // they would leave it by the slant.)
+    let lead = (b.plane.offset - a.plane.offset).max(0.0)
+    let front: [ig.math.Vec3; 64] = [ig.math.Vec3.ZERO; 64]
+    let count = c.flat.kept.len()
+    for k in 0..count {
+        let q = c.flat.kept[k]
+        let p = t.scale(q.x).add(u.scale(q.y)).add(on_plane)
+        gap = gap.max((b.plane.normal.dot(p) - b.plane.offset).abs())
+        sum = sum.add(p)
+        front[k] = p.add(n.scale(lead))
+    }
+    if gap >= ig.detail.COPLANAR { return .None }
+    let at = sum.scale(1.0 / count.to_f32())
+    let before = at.add(n.scale(lead + ig.detail.COPLANAR))
+    if c.is_hidden(town, dressed, front[0..count], before, (a.solid, b.solid)) { return .None }
+    .Some(Meeting { a: x.face, b: y.face, at, area, gap })
+}
+
+/// Whether a solid other than the two an overlap is `between` holds all of `front`, and `probe` before it.
+priv fn Scene.is_hidden(
+    c: Scene, town: Settlement, dressed: Dressed, front: [ig.math.Vec3], probe: ig.math.Vec3, between: (u32, u32),
+) -> bool {
+    let box = extent_of(front)
+    let low = box.min
+    let high = box.max
+    for s in solids_near(c.columns, low) {
+        if s == between.0 || s == between.1 { continue }
+        let solid = c.solids[s.to_u64()]
+        let is_boxed = low.x >= solid.low.x - FIGHT_ROUNDING && high.x <= solid.high.x + FIGHT_ROUNDING &&
+            low.z >= solid.low.z - FIGHT_ROUNDING && high.z <= solid.high.z + FIGHT_ROUNDING &&
+            low.y >= solid.low.y - FIGHT_ROUNDING && high.y <= solid.high.y + FIGHT_ROUNDING
+        if is_boxed && is_in_cells(solid, low) && c.is_held(town, dressed, solid, front, probe) { return true }
+    }
+    false
+}
+
+/// Whether every one of `front` and `probe` is inside a solid or on its surface, to rounding: before every plane of its
+/// (a hull's, faces or not).
+priv fn Scene.is_held(
+    c: Scene, town: Settlement, dressed: Dressed, solid: SceneSolid, front: [ig.math.Vec3], probe: ig.math.Vec3,
+) -> bool {
+    if solid.side.decor is .Some(_) {
+        for f in solid.faces.of(c.faces.view_of()) { if !is_behind(f.plane, front, probe) { return false } }
+        return true
+    }
+    let hull = if solid.moved != NONE {
+        c.hulls[solid.moved.to_u64()]
+    } else {
+        dressed.hull(town, solid.side.piece ?? NONE)
+    }
+    for k in 0..hull.planes() { if !is_behind(hull.plane(k), front, probe) { return false } }
+    true
+}
+
+@inline
+priv fn is_behind(plane: ig.spatial.Plane, front: [ig.math.Vec3], probe: ig.math.Vec3) -> bool {
+    if plane.distance(probe) >= FIGHT_ROUNDING { return false }
+    for p in front { if plane.distance(p) >= FIGHT_ROUNDING { return false } }
+    true
+}

@@ -1,0 +1,194 @@
+/// Rigid meshes merged with their placements.
+///
+/// A retained set of a small rigid mesh whose instances share one gloss is transformed on the CPU once and drawn
+/// as one mesh, its instances' tints in the vertex colours, the gloss where a vertex's sway would be. A plain one
+/// is cut into four streams (`PLAIN_STRIDES`), so that a pass that draws depth alone reads positions alone. Its
+/// visibility is by ranges of instances still, and a moved instance rewrites its own vertices.
+namespace ig.render
+
+/// The most a merged set may take.
+pub const MAX_MERGED_BYTES: u64 = 64 * 1024 * 1024
+
+/// The most of a merged set that is made before it is handed over. (All of it at once would stay in a browser's memory.)
+pub const MERGE_CHUNK: u64 = 1024 * 1024
+
+/// What a small rigid mesh keeps on the CPU to merge its sets from.
+pub struct MergeSource {
+    vertices: Vec<MeshVertex>
+    indices: Vec<u32>
+    /// Cut into streams.
+    plain: bool
+    /// Into the packed layouts.
+    packed: bool
+}
+
+/// A set merged into one mesh.
+@derive(Copy)
+pub struct Merged {
+    geometry: Geometry
+    indices_per_instance: u32
+    /// Where a plain set's streams start.
+    streams: Option<[u64; 4]>
+}
+
+/// Bark varies by its instance's anchor, foliage and water move: those keep their transforms, and so does what is
+/// large.
+pub fn MergeSource.of(vertices: [MeshVertex], indices: [u32], shading: Shading, packed: bool) -> Option<MergeSource> {
+    let small = vertices.len() <= 1024 && indices.len() <= 4096
+    if !small || !(shading is .Plain | .Ground | .Stone) || vertices.any({ v => v.sway != 0.0 }) { return .None }
+    .Some(MergeSource {
+        vertices: [v for v in vertices], indices: [i for i in indices], plain: shading == .Plain, packed
+    })
+}
+
+/// The bytes a merged vertex takes in each stream; whole, in the first.
+pub fn MergeSource.strides(s: MergeSource) -> [u64; 4] {
+    if s.plain { return if s.packed { PLAIN_STRIDES } else { WHOLE_PLAIN_STRIDES } }
+    [if s.packed { PACKED_MERGED } else { ig.gpu.Packed.size<MeshVertex>() }, 0, 0, 0]
+}
+
+/// The bytes a merged vertex takes in all of them.
+pub fn MergeSource.vertex_bytes(s: MergeSource) -> u64 {
+    let strides = s.strides()
+    strides[0] + strides[1] + strides[2] + strides[3]
+}
+
+/// Where each stream of `count` vertices starts.
+priv fn MergeSource.offsets(s: MergeSource, count: u64) -> [u64; 4] {
+    let strides = s.strides()
+    let second = count * strides[0]
+    let third = second + count * strides[1]
+    [0, second, third, third + count * strides[2]]
+}
+
+/// `data` merged, where it may be: a merged mesh draws without its instances, so one that dissolves or gives way
+/// keeps its own.
+pub fn MergeSource.merge(s: MergeSource, mut core: Core, data: [MeshInstance]) -> Option<Merged>
+    needs { ig.gpu.Driver } {
+    if data.len() < 2 { return .None }
+    let count = s.vertices.len() * data.len()
+    let size = count * s.vertex_bytes()
+    if size + s.indices.len() * data.len() * 4 > MAX_MERGED_BYTES { return .None }
+    let gloss = data[0].gloss
+    if data.any({ i => i.gloss != gloss || i.dissolved != 0.0 || i.gives_way != 0.0 }) { return .None }
+
+    let label = "merged static placements"
+    // (Read back by tests.)
+    let usage = ig.gpu.BufferUsage.COPY_DST | ig.gpu.BufferUsage.COPY_SRC
+    let index_size = s.indices.len() * data.len() * 4
+    let geometry = Geometry {
+        vertices: core.gpu.create_buffer(.{ label: label.clone(), size, usage: usage | ig.gpu.BufferUsage.VERTEX })
+        indices: core.gpu.create_buffer(.{ label, size: index_size, usage: usage | ig.gpu.BufferUsage.INDEX })
+        format: .Uint32, count: (s.indices.len() * data.len()).to_u32()
+    }
+    let merged = Merged {
+        geometry, indices_per_instance: s.indices.len().to_u32()
+        streams: if s.plain { .Some(s.offsets(count)) } else { .None }
+    }
+    s.write(mut core, geometry.vertices, data.len(), data, 0)
+    for piece in pieces(data.len(), s.indices.len() * 4) {
+        let (from, until) = (piece.start.to_u64(), piece.end.to_u64())
+        let to = core.write_in_place(geometry.indices, from * s.indices.len() * 4, (until - from) * s.indices.len() * 4)
+        let at: u64 = 0
+        for instance in from..until {
+            let offset = (instance * s.vertices.len()).to_u32()
+            for i in s.indices { at = ig.gpu.Packed.put(offset + i, mut to, at) }
+        }
+        core.gpu.flush_past(MERGE_CHUNK)
+    }
+    .Some(merged)
+}
+
+/// `count` instances of `bytes` each, in pieces of `MERGE_CHUNK` or one instance; none of instances that take nothing.
+priv fn pieces(count: u64, bytes: u64) -> Vec<Span> {
+    let list: Vec<Span> = []
+    if bytes == 0 { return list }
+    let each = std.num.max(MERGE_CHUNK / bytes, 1)
+    let from: u64 = 0
+    while from < count {
+        let until = std.num.min(from + each, count)
+        list.push(.{ start: from.to_u32(), end: until.to_u32() })
+        from = until
+    }
+    list
+}
+
+/// Writes `instances`, from instance `first` on of a merged set of `total`, into its `vertices`.
+pub fn MergeSource.write(
+    s: MergeSource, mut core: Core, vertices: ig.gpu.Buffer, total: u64, instances: [MeshInstance], first: u64,
+) needs { ig.gpu.Driver } {
+    let n = s.vertices.len()
+    let offsets = s.offsets(total * n)
+    let strides = s.strides()
+    for piece in pieces(instances.len(), s.vertex_bytes() * n) {
+        let (from, until) = (piece.start.to_u64(), piece.end.to_u64())
+        for stream in 0..4 {
+            let size = (until - from) * n * strides[stream]
+            if size == 0 { continue }
+            let to = core.write_in_place(vertices, offsets[stream] + (first + from) * n * strides[stream], size)
+            s.put_stream(stream, instances[from..until], mut to)
+        }
+        core.gpu.flush_past(MERGE_CHUNK)
+    }
+}
+
+/// A merged vertex of ground or stone, packed (`PACKED_MERGED`).
+@derive(Copy, ig.gpu.Packed)
+priv struct PackedMergedVertex {
+    position: ig.math.Vec3
+    normal: u32
+    color: HalfWords
+    /// Its params, and its gloss.
+    params: HalfWords
+}
+
+/// Four half floats.
+@derive(Copy, ig.gpu.Packed)
+priv struct HalfWords { low: u32, high: u32 }
+
+@inline
+priv fn half_words(a: f32, b: f32, c: f32, d: f32) -> HalfWords { .{ low: half_word(a, b), high: half_word(c, d) } }
+
+/// One stream of `instances`' vertices.
+pub fn MergeSource.put_stream(s: MergeSource, stream: u64, instances: [MeshInstance], mut to: [u8]) {
+    match (s.plain, s.packed, stream) {
+        (true, _, 0) => s.put_each(instances, mut to, { v => v.position })
+        (true, true, 1) => s.put_each(instances, mut to, { v => normal_word(v.normal) })
+        (true, true, 2) => s.put_each(instances, mut to, { v => half_words(v.color.x, v.color.y, v.color.z, 0.0) })
+        (true, true, _) => s.put_each(instances, mut to, { v => half_word(v.occlusion, v.sway) })
+        (true, false, 1) => s.put_each(instances, mut to, { v => v.normal })
+        (true, false, 2) => s.put_each(instances, mut to, { v => v.color })
+        (true, false, _) => s.put_each(instances, mut to, { v => ig.math.Vec2 { x: v.occlusion, y: v.sway } })
+        (false, true, _) => s.put_each(instances, mut to, { v => PackedMergedVertex {
+            position: v.position, normal: normal_word(v.normal)
+            color: half_words(v.color.x, v.color.y, v.color.z, v.occlusion)
+            params: half_words(v.params.x, v.params.y, v.params.z, v.sway)
+        } })
+        (false, false, _) => s.put_each(instances, mut to, { v => v })
+    }
+}
+
+@inline
+priv fn MergeSource.put_each<P: ig.gpu.Packed>(
+    s: MergeSource, instances: [MeshInstance], mut to: [u8], as_put: |MeshVertex| -> P,
+) {
+    let at: u64 = 0
+    for i in instances { for v in s.vertices { at = ig.gpu.Packed.put(as_put(merged_vertex(v, i)), mut to, at) } }
+}
+
+/// A vertex placed by `i` and coloured with its tint, its gloss where the sway was.
+@inline
+pub fn merged_vertex(v: MeshVertex, i: MeshInstance) -> MeshVertex {
+    MeshVertex {
+        position: i.turned(v.position).add(i.at), normal: i.turned(v.normal), color: v.color.mul(i.tint), sway: i.gloss
+        ..v
+    }
+}
+
+/// A direction of the mesh in the world, as long as the instance is large.
+@inline
+priv fn MeshInstance.turned(i: MeshInstance, d: ig.math.Vec3) -> ig.math.Vec3 {
+    i.x.scale(d.x).add(i.y.scale(d.y)).add(i.z.scale(d.z))
+}
+
+pub fn Merged.destroy(m: Merged, mut core: Core) { m.geometry.destroy(mut core) }

@@ -1,0 +1,281 @@
+/// The GPU's side of the simulated particles (`data/sim.blood`): the pool, every layer's record, the counters and
+/// ground grids, the compute passes that step them and turn them into soft particles and flipbook sprites, a slot
+/// each. Made with the first frame that hands over a layer.
+namespace ig.render
+
+/// Bytes from one step's uniforms to the next: (step, seconds, whether there is depth), the depth's view and its
+/// inverse, its size.
+priv const STEP_STRIDE: u64 = 256
+
+/// The depth buffer a frame's steps meet: its view (one sample), what it was drawn through, and its size.
+@derive(Copy)
+priv struct SimDepth { view: ig.gpu.TextureView, view_proj: ig.math.Mat4, size: Size }
+
+pub struct GpuSim {
+    priv steps: UniformBuffer
+    priv layers: ig.gpu.Buffer
+    /// The pool: every layer's range of particles.
+    particles: ig.gpu.Buffer
+    priv heads: ig.gpu.Buffer
+    priv fired: ig.gpu.Buffer
+    priv heights: ig.gpu.Buffer
+    priv blocks: ig.gpu.Buffer
+    priv looks: ig.gpu.Buffer
+    priv rows: ig.gpu.Buffer
+    /// What the draw pass made: a soft particle a slot (none: no size), and a flipbook sprite a slot.
+    drawn: ig.gpu.Buffer
+    sprites: ig.gpu.Buffer
+    /// This frame's births, copied into their slots after the clears.
+    priv staging: ig.gpu.Buffer
+    /// Per slot drawn its layer's depth along the view, the farthest layer first: of the particles, and of the
+    /// sprites.
+    particle_depths: Vec<f32> = []
+    sprite_depths: Vec<f32> = []
+    /// The steps' group, made anew when they meet another depth, and the draw's.
+    priv group: ig.gpu.BindGroup
+    priv meets: ig.gpu.TextureView
+    priv no_depth: ig.gpu.TextureView
+    priv look_group: ig.gpu.BindGroup
+    priv clears: Vec<SimClear> = []
+    priv births: Vec<u32> = []
+    priv order: DepthOrder = DepthOrder {}
+    priv shown: Vec<VfxSimLook> = []
+    /// Steps and workgroups of this frame.
+    priv count: u32 = 0
+    priv dispatched: u32 = 0
+    /// The serial of the frame last stepped.
+    priv stepped: Option<u64> = .None
+    /// This frame's work is still to be encoded: an image renderer encodes a prepared frame several times.
+    priv fresh: bool = false
+}
+
+pub fn GpuSim.new(mut core: Core) -> GpuSim {
+    let usage = ig.gpu.BufferUsage.STORAGE | ig.gpu.BufferUsage.COPY_DST | ig.gpu.BufferUsage.COPY_SRC
+    let vertex = ig.gpu.BufferUsage.VERTEX
+    let pool = SIM_POOL.to_u64()
+    let layers = MAX_SIM_LAYERS.to_u64()
+    let blocks = pool / SIM_BLOCK.to_u64()
+    let particle = ig.gpu.Packed.size<VfxSimParticle>()
+    let steps = UniformBuffer.new(mut core, "vfx sim steps", STEP_STRIDE * MAX_SIM_STEPS)
+    let made = [
+        sim_buffer(mut core, "vfx sim layers", ig.gpu.Packed.size<VfxSimLayer>() * layers, usage)
+        sim_buffer(mut core, "vfx sim pool", particle * pool, usage)
+        sim_buffer(mut core, "vfx sim heads", 4 * blocks, usage)
+        sim_buffer(mut core, "vfx sim fired", 8 * layers, usage)
+        sim_buffer(mut core, "vfx sim ground", 4 * layers * GROUND_CELLS * GROUND_CELLS, usage)
+        sim_buffer(mut core, "vfx sim blocks", 8 * blocks, usage)
+        sim_buffer(mut core, "vfx sim looks", ig.gpu.Packed.size<VfxSimLook>() * layers, usage)
+        sim_buffer(mut core, "vfx sim rows", ig.gpu.Packed.size<VfxRow>() * 2 * layers, usage)
+        sim_buffer(mut core, "vfx sim drawn", ig.gpu.Packed.size<Particle>() * pool, usage | vertex)
+        sim_buffer(mut core, "vfx sim sprites", ig.gpu.Packed.size<VfxSprite>() * pool, usage | vertex)
+        sim_buffer(mut core, "vfx sim births", particle * pool, usage)
+    ]
+    let nothing = core.gpu.create_texture(.{
+        label: "vfx sim no depth", width: 1, format: DEPTH_FORMAT, usage: ig.gpu.TextureUsage.TEXTURE_BINDING
+    })
+    let no_depth = core.gpu.create_view(nothing)
+    let look_group = core.group("vfx sim looks", .VfxSimLooks, [
+        buffer_at(0, made[6]), buffer_at(1, made[7]), buffer_at(2, made[8]), buffer_at(3, made[9])
+    ])
+    let group = sim_group(mut core, steps.buffer, made[0..6], no_depth)
+    GpuSim {
+        steps, layers: made[0], particles: made[1], heads: made[2], fired: made[3], heights: made[4], blocks: made[5]
+        looks: made[6], rows: made[7], drawn: made[8], sprites: made[9], staging: made[10], group, meets: no_depth
+        no_depth, look_group
+    }
+}
+
+priv fn sim_buffer(mut core: Core, label: str, size: u64, usage: u32) -> ig.gpu.Buffer {
+    core.gpu.create_buffer(.{ label: label.clone(), size, usage })
+}
+
+/// The steps' group: `held` is the layers, the pool, the heads, the caps, the ground, the blocks.
+priv fn sim_group(
+    mut core: Core, steps: ig.gpu.Buffer, held: [ig.gpu.Buffer], depth: ig.gpu.TextureView,
+) -> ig.gpu.BindGroup {
+    core.group("vfx sim", .VfxSim, [
+        .{ binding: 0, resource: steps.range(0, STEP_STRIDE) }, buffer_at(1, held[0]), buffer_at(2, held[1])
+        buffer_at(3, held[2]), buffer_at(4, held[3]), buffer_at(5, held[4]), buffer_at(6, held[5]), view_at(7, depth)
+    ])
+}
+
+/// This frame's work, meeting `depth` (the frame before's, as it was seen). Its layers are drawn in the frame's
+/// back-to-front order, each a block of slots at its centre's depth, thinned by `kept` (the fill budget's share).
+/// The same frame again (its serial) is drawn, not stepped, cleared or born again.
+pub fn GpuSim.prepare(
+    mut s: GpuSim, mut core: Core, frame: VfxSimFrame, depth: Option<SimDepth>, view: ig.math.View, kept: f32,
+) {
+    let again = s.stepped == .Some(frame.serial) && !frame.layers.is_empty()
+    s.stepped = .Some(frame.serial)
+    s.fresh = true
+    let layers = frame.layers[0..std.num.min(frame.layers.len(), MAX_SIM_LAYERS.to_u64())]
+    core.write(s.layers, 0, layers)
+    let heights = MAX_SIM_LAYERS.to_u64() * GROUND_CELLS * GROUND_CELLS
+    core.write(s.heights, 0, frame.heights[0..std.num.min(frame.heights.len(), heights)])
+    core.write(s.rows, 0, frame.rows[0..std.num.min(frame.rows.len(), 2 * MAX_SIM_LAYERS.to_u64())])
+    s.place(mut core, layers, frame.looks, view, kept)
+    s.block(mut core, layers)
+
+    s.clears.clear()
+    s.births.clear()
+    s.count = 0
+    if !again {
+        refill(mut s.clears, frame.clears)
+        s.count = std.num.min(frame.steps, MAX_SIM_STEPS.to_u32())
+        let births = frame.births[0..std.num.min(frame.births.len(), SIM_POOL.to_u64())]
+        if births.len() > 0 {
+            let to = core.write_in_place(s.staging, 0, births.len() * ig.gpu.Packed.size<VfxSimParticle>())
+            let at: u64 = 0
+            for birth in births {
+                at = ig.gpu.Packed.put(birth.particle, mut to, at)
+                s.births.push(birth.slot)
+            }
+        }
+    }
+    s.write_steps(mut core, frame.dt, depth)
+    let meets = if depth is .Some(depth) { depth.view } else { s.no_depth }
+    if meets == s.meets { return }
+    s.meets = meets
+    core.gpu.release(s.group)
+    let held = [s.layers, s.particles, s.heads, s.fired, s.heights, s.blocks]
+    s.group = sim_group(mut core, s.steps.buffer, held, meets)
+}
+
+/// Where each layer's slots are drawn: a block at its centre's depth, the farthest first, each kind apart.
+priv fn GpuSim.place(
+    mut s: GpuSim, mut core: Core, layers: [VfxSimLayer], looks: [VfxSimLook], view: ig.math.View, kept: f32,
+) {
+    refill(mut s.shown, looks[0..std.num.min(looks.len(), layers.len())])
+    s.order.clear()
+    for i in 0..s.shown.len() { s.order.push(s.shown[i].centre.sub(view.eye).dot(view.forward), i.to_u32()) }
+    s.order.sort()
+    s.particle_depths.clear()
+    s.sprite_depths.clear()
+    for o in 0..s.order.len() {
+        let i = s.order.index(o).to_u64()
+        let depth = s.order.key(o)
+        let n = layers[i].capacity.to_u64()
+        s.shown[i].keep *= kept.clamp(0.0, 1.0)
+        match s.shown[i].kind {
+            .Particles => s.shown[i].out = repeated(mut s.particle_depths, depth, n)
+            .Sprites => s.shown[i].out = repeated(mut s.sprite_depths, depth, n)
+        }
+    }
+    s.particle_depths.truncate(std.num.min(s.particle_depths.len(), SIM_POOL.to_u64()))
+    s.sprite_depths.truncate(std.num.min(s.sprite_depths.len(), SIM_POOL.to_u64()))
+    core.write(s.looks, 0, s.shown)
+}
+
+/// `n` times `depth` after `depths`: where they start.
+priv fn repeated(mut depths: Vec<f32>, depth: f32, n: u64) -> u32 {
+    let start = depths.len()
+    for _ in 0..n { depths.push(depth) }
+    start.to_u32()
+}
+
+/// Every layer's range cut into the blocks workgroups step: (its layer, its first slot) each.
+priv fn GpuSim.block(mut s: GpuSim, mut core: Core, layers: [VfxSimLayer]) {
+    let count: u64 = 0
+    for l in layers { count += blocks_of(l) }
+    s.dispatched = count.to_u32()
+    if count == 0 { return }
+    assert count <= (SIM_POOL / SIM_BLOCK).to_u64()
+    let to = core.write_in_place(s.blocks, 0, count * 8)
+    let at: u64 = 0
+    for i in 0..layers.len() {
+        for b in 0..blocks_of(layers[i]) {
+            at = ig.gpu.Packed.put(i.to_u32(), mut to, at)
+            at = ig.gpu.Packed.put(layers[i].first + b.to_u32() * SIM_BLOCK, mut to, at)
+        }
+    }
+}
+
+/// How many blocks of the pool a layer's range takes.
+priv fn blocks_of(l: VfxSimLayer) -> u64 {
+    let end = std.num.min(l.first + l.capacity, SIM_POOL)
+    div_up(end.saturating_sub(l.first), SIM_BLOCK).to_u64()
+}
+
+priv fn GpuSim.write_steps(mut s: GpuSim, mut core: Core, dt: f32, depth: Option<SimDepth>) {
+    if s.count == 0 { return }
+    let size = s.count.to_u64() * STEP_STRIDE
+    let to = s.steps.stage(size)
+    let (view_proj, inverse) = if depth is .Some(d) { (d.view_proj, d.view_proj.inverse()) } else { (ig.math.Mat4 {}, ig.math.Mat4 {}) }
+    let texels = if depth is .Some(d) { d.size } else { Size { width: 1, height: 1 } }
+    for k in 0..s.count {
+        let at = ig.gpu.Packed.put(k, mut to, k.to_u64() * STEP_STRIDE)
+        at = ig.gpu.put_all([dt, if depth is .Some(_) { std.f32.from_bits(1) } else { 0.0 }, 0.0], mut to, at)
+        at = ig.gpu.put_all([view_proj, inverse], mut to, at)
+        let _ = ig.gpu.put_all([texels.width.to_f32(), texels.height.to_f32()], mut to, at)
+    }
+    s.steps.send(mut core, 0, size)
+}
+
+/// The frame's work: the ranges started again cleared (their particles and their counts of children), the births
+/// written, each step a pass (the events' caps cleared before every one), then the draw pass. The steps are timed as
+/// one pass, from the first's start to the last's end: there may be more of them than a frame's timestamps hold.
+pub fn GpuSim.encode(mut s: GpuSim, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler) {
+    if !s.fresh { return }
+    s.fresh = false
+    let particle = ig.gpu.Packed.size<VfxSimParticle>()
+    for range in s.clears {
+        if range.count == 0 { continue }
+        encoder.clear_buffer(s.particles, range.first.to_u64() * particle, range.count.to_u64() * particle)
+        encoder.clear_buffer(s.heads, (range.first / SIM_BLOCK).to_u64() * 4, 4)
+    }
+    for k in 0..s.births.len() {
+        let slot = s.births[k]
+        if slot < SIM_POOL {
+            encoder.copy_buffer(s.staging, k * particle, s.particles, slot.to_u64() * particle, particle)
+        }
+    }
+    if s.dispatched == 0 { return }
+    let step = core.kernel(.VfxSimStep)
+    let stamp: Option<ig.gpu.TimestampWrites> = if s.count > 0 { profiler.pass("vfx sim") } else { .None }
+    for k in 0..s.count {
+        encoder.clear_buffer(s.fired)
+        // The first step writes the start, the last the end; one between writes nothing.
+        let timestamps: Option<ig.gpu.TimestampWrites> = .None
+        if stamp is .Some(whole) && (k == 0 || k + 1 == s.count) {
+            timestamps = .Some(.{
+                set: whole.set, begin: if k == 0 { whole.begin } else { .None }
+                end: if k + 1 == s.count { whole.end } else { .None }
+            })
+        }
+        let pass = encoder.compute_pass(.{ label: "vfx sim", timestamps })
+        pass.set_pipeline(step)
+        pass.set_bind_group_at(0, s.group, [(STEP_STRIDE * k.to_u64()).to_u32()])
+        pass.dispatch(s.dispatched)
+        pass.end(mut encoder)
+    }
+    let draw = core.kernel(.VfxSimDraw)
+    let pass = encoder.compute_pass(.{ label: "vfx sim draw", timestamps: profiler.pass("vfx sim draw") })
+    pass.set_pipeline(draw)
+    pass.set_bind_group_at(0, s.group, [0])
+    pass.set_bind_group(1, s.look_group)
+    pass.dispatch(s.dispatched)
+    pass.end(mut encoder)
+}
+
+/// Forgets every particle and every layer's count of children (a new pool).
+pub fn GpuSim.reset(s: GpuSim, mut encoder: ig.gpu.Encoder) {
+    encoder.clear_buffer(s.particles)
+    encoder.clear_buffer(s.heads)
+}
+
+pub fn GpuSim.walk(s: GpuSim, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    walk.buffer(gpu, .Frame, s.steps.buffer)
+    let held = [
+        s.layers, s.particles, s.heads, s.fired, s.heights, s.blocks, s.looks, s.rows, s.drawn, s.sprites, s.staging
+    ]
+    for buffer in held { walk.buffer(gpu, .Frame, buffer) }
+}
+
+/// Whether a frame was ever prepared.
+pub fn GpuSim.started(s: GpuSim) -> bool { s.stepped != .None }
+
+/// Nothing of it is drawn this frame.
+pub fn GpuSim.draw_none(mut s: GpuSim) {
+    s.particle_depths.clear()
+    s.sprite_depths.clear()
+}

@@ -42,6 +42,9 @@ use integra_protocol::{Cut, Head, MAX_SNAPSHOT_BYTES, Screening, ServerMsg};
 use crate::game::{ContentOut, Known, States};
 use crate::net::Control;
 
+#[cfg(test)]
+mod tests;
+
 /// How many ticks of input a live screening may fall behind by before it is given up.
 const INBOX: usize = 1200;
 /// The most ticks a replay steps between two looks at its inbox.
@@ -185,8 +188,8 @@ pub(crate) struct Screen<C> {
 }
 
 /// Start a live screening of a partition from what its history kept: `delay` ticks behind it,
-/// episodes shown on for `tail` ticks after they end, a state to its watchers at most `every`
-/// (the server's state rate).
+/// episodes shown on for `tail` ticks after they end, a state to its watchers at most every
+/// `state_every` ticks (`Config::state_every`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn live<G: Observed>(
     name: &str,
@@ -194,7 +197,7 @@ pub(crate) fn live<G: Observed>(
     inputs: Vec<TickInput<G::Command>>,
     delay: u64,
     tail: u64,
-    every: Duration,
+    state_every: u64,
     report: std::sync::mpsc::Sender<Report>,
 ) -> std::io::Result<Screen<G::Command>> {
     let (tx, rx) = sync_channel(INBOX + inputs.len());
@@ -203,7 +206,7 @@ pub(crate) fn live<G: Observed>(
     }
     thread::Builder::new().name(format!("screening {name}")).spawn(move || {
         let mut watchers = Vec::new();
-        if let Err(why) = run_live::<G>(start, delay, tail, every, &rx, &report, &mut watchers) {
+        if let Err(why) = run_live::<G>(start, delay, tail, state_every, &rx, &report, &mut watchers) {
             eprintln!("integra-server: a live screening stopped: {why}");
             over(&report, &mut watchers, &rx, "The screening was lost");
         }
@@ -256,7 +259,7 @@ fn run_live<G: Observed>(
     start: Snapshot,
     delay: u64,
     tail: u64,
-    every: Duration,
+    state_every: u64,
     rx: &Receiver<ToScreen<G::Command>>,
     report: &std::sync::mpsc::Sender<Report>,
     watchers: &mut Vec<Watcher>,
@@ -267,7 +270,10 @@ fn run_live<G: Observed>(
     let mut newest = partition.tick();
     let mut touched = Instant::now();
     let mut fresh = false;
-    let mut published = Instant::now();
+    // The tick last published: states are due by ticks, not by the clock, since an input comes a
+    // tick after the last one give or take a little, and every one that came early would wait for
+    // the next.
+    let mut shown = partition.tick();
     // The signals of the ticks stepped since the last publish.
     let mut said: Vec<Signals> = Vec::new();
     loop {
@@ -326,10 +332,10 @@ fn run_live<G: Observed>(
         }
         // Never anything newer than `delay` behind: a new watcher of an episode younger than that
         // waits for it.
-        let due = fresh || (stepped && published.elapsed() >= every);
+        let due = fresh || (stepped && partition.tick() >= shown + state_every);
         if due && partition.tick() + delay <= newest {
             fresh = false;
-            published = Instant::now();
+            shown = partition.tick();
             let failed = publish::<G>(partition.world(), &std::mem::take(&mut said), watchers, false);
             let tick = partition.tick();
             watchers.retain(|w| {
@@ -372,7 +378,8 @@ fn run_replay<G: Observed>(
     let mut told = Instant::now();
     let mut touched = Instant::now();
     let mut fresh = true;
-    let mut published = Instant::now();
+    // When the next state is due.
+    let mut due = Instant::now();
     let mut said: Vec<Signals> = Vec::new();
     tell_playing(watchers, partition.tick(), speed);
     if let Some(&actor) = followable.first() {
@@ -387,12 +394,15 @@ fn run_replay<G: Observed>(
                 speed = s.min(MAX_SPEED);
                 if partition.tick() >= to && speed > 0 {
                     partition = seek(&mut tape, from)?;
+                    // The time that took is not the replay's to make up.
+                    (owed, last) = (0.0, Instant::now());
                     fresh = true;
                 }
                 tell_playing(watchers, partition.tick(), speed);
             }
             Ok(ToScreen::Seek(tick)) => {
                 partition = seek(&mut tape, tick.clamp(from, to))?;
+                (owed, last) = (0.0, Instant::now());
                 said.clear();
                 fresh = true;
                 tell_playing(watchers, partition.tick(), speed);
@@ -427,9 +437,9 @@ fn run_replay<G: Observed>(
             tell_playing(watchers, partition.tick(), speed);
         }
         let ended = steps > 0 && partition.tick() >= to;
-        if fresh || ended || (steps > 0 && published.elapsed() >= every) {
+        if fresh || ended || (steps > 0 && now >= due) {
             fresh = false;
-            published = Instant::now();
+            due = next_due(due, now, every);
             if !publish::<G>(partition.world(), &std::mem::take(&mut said), watchers, true).is_empty() {
                 return Err("the watcher's connection could not keep up".into());
             }
@@ -443,6 +453,13 @@ fn run_replay<G: Observed>(
             keep_content::<G>(partition.world(), watchers);
         }
     }
+}
+
+/// When a replay's next state is due, after one that was due at `due` and went at `now`: `every`
+/// after that was due, so that one that went late (a replay looks up about once a tick) does not
+/// put off all those after it.
+fn next_due(due: Instant, now: Instant, every: Duration) -> Instant {
+    (due + every).max(now)
 }
 
 /// The run's world at `tick`: from the snapshot before it, stepped on with the inputs between,

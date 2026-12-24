@@ -579,8 +579,9 @@ pub struct Renderer {
     adapter: wgpu::Adapter,
     /// The picture drawn is an inset's ([`Inset`]): transparent where nothing is drawn, no sky.
     transparent: bool,
-    /// What the HDR image (and its bloom) on the targets shows, while it can be reused.
-    scene_key: Option<SceneKey>,
+    /// What the HDR image (and its bloom) on the targets shows, while it can be reused, and how many
+    /// frames of it were drawn ([`Renderer::keeps`]).
+    scene_key: Option<(SceneKey, u32)>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Frames actually submitted (an occluded or unavailable surface does not count).

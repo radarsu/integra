@@ -1,0 +1,300 @@
+/// Passes, and the framebuffers they draw into.
+///
+/// Targets are stored upside down (the shaders flip what they draw), as WebGPU's textures are: a
+/// viewport or a copy needs no turning over, only what a canvas shows.
+namespace ig.webgl
+
+/// An image a framebuffer can have attached: one mip and layer of a texture, or a renderbuffer. `raw` is 0
+/// for none.
+@derive(Copy, Eq)
+priv struct Image { raw: u32, target: u32, mip: u32, layer: u32 }
+
+priv const NO_IMAGE: Image = Image { raw: 0, target: 0, mip: 0, layer: 0 }
+
+@derive(Copy, Eq)
+priv struct Attachments {
+    count: u32
+    colors: [Image; 8]
+    depth: Image
+    /// Where the depth image goes: with or without a stencil.
+    depth_point: u32
+}
+
+/// A framebuffer and what is attached to it. One serves every set of images that differ only in their
+/// mips: a mip chain drawn level by level sets up one, not one for each.
+@derive(Copy)
+priv struct Framebuffer { raw: u32, holds: Attachments }
+
+/// A framebuffer whose images are gone, its draw buffers still set.
+@derive(Copy)
+priv struct Spare { raw: u32, count: u32 }
+
+/// Spares kept; more are deleted.
+priv const MOST_SPARES: u64 = 4
+
+/// The pass that is open.
+@derive(Copy)
+priv struct Pass {
+    /// Whether the stream is in a pass, and whether that can be drawn into: not if a target is gone.
+    is_in: bool
+    is_open: bool
+    framebuffer: u32
+    width: u32
+    height: u32
+    has_resolves: bool
+    resolves: [Image; 8]
+    /// Colour targets, by bit, and depth that nothing reads afterwards.
+    discards: u32
+    discards_depth: bool
+}
+
+priv fn no_pass() -> Pass {
+    Pass {
+        is_in: false, is_open: false, framebuffer: 0, width: 0, height: 0, has_resolves: false, resolves: [NO_IMAGE; 8]
+        discards: 0, discards_depth: false
+    }
+}
+
+priv fn no_attachments() -> Attachments {
+    Attachments { count: 0, colors: [NO_IMAGE; 8], depth: NO_IMAGE, depth_point: 0 }
+}
+
+/// One image as the only target.
+priv fn single(image: Image) -> Attachments {
+    let attachments = no_attachments()
+    attachments.count = 1
+    attachments.colors[0] = image
+    attachments
+}
+
+priv fn image_of(texture: Texture, mip: u32, layer: u32) -> Image {
+    let has_layers = texture.target != RENDERBUFFER && texture.target != TEXTURE_2D
+    Image { raw: texture.raw, target: texture.target, mip, layer: if has_layers { layer } else { 0 } }
+}
+
+/// What a pass draws into through a view; `slice` is that of a volume.
+priv fn image_of_view(s: Session, view: View, slice: u32) -> Image {
+    let texture = s.textures.items[view.texture.to_u64()]
+    image_of(texture, view.mip, if texture.target == TEXTURE_3D && slice != NONE { slice } else { view.layer })
+}
+
+// Framebuffers --------------------------------------------------------------------------------------
+
+@inline
+priv fn is_same_but_mip(a: Image, b: Image) -> bool { a.raw == b.raw && a.layer == b.layer && a.target == b.target }
+
+priv fn has_shape(framebuffer: Framebuffer, wanted: Attachments) -> bool {
+    let holds = framebuffer.holds
+    if holds.count != wanted.count || !is_same_but_mip(holds.depth, wanted.depth) { return false }
+    for i in 0..holds.count.to_u64() {
+        if !is_same_but_mip(holds.colors[i], wanted.colors[i]) { return false }
+    }
+    true
+}
+
+/// The framebuffer with these images: one that has them, one that has them but for the mips (only those
+/// that differ are attached again), a spare, or a new one. It is bound for drawing if it had to change.
+priv fn framebuffer_of(mut s: Session, wanted: Attachments) -> u32 needs { Gl } {
+    for i in 0..s.framebuffers.len() {
+        if !has_shape(s.framebuffers[i], wanted) { continue }
+        let raw = s.framebuffers[i].raw
+        let holds = s.framebuffers[i].holds
+        if holds != wanted {
+            draw_into(mut s.state, raw)
+            attach_changed(holds, wanted)
+            s.framebuffers[i].holds = wanted
+        }
+        return raw
+    }
+    let spare = s.spares.find_index({ spare => spare.count == wanted.count })
+    let raw = if spare is .Some(i) {
+        let raw = s.spares[i].raw
+        let _ = s.spares.try_remove(i)
+        raw
+    } else {
+        Gl.create(.Framebuffer)
+    }
+    draw_into(mut s.state, raw)
+    attach_changed(no_attachments(), wanted)
+    if spare is .None { Gl.draw_buffers(wanted.count) }
+    s.framebuffers.push(Framebuffer { raw, holds: wanted })
+    raw
+}
+
+/// Attaches the images of `to` that `from` does not have, to the framebuffer bound for drawing.
+priv fn attach_changed(from: Attachments, to: Attachments) needs { Gl } {
+    for i in 0..to.count.to_u64() {
+        if from.colors[i] != to.colors[i] { attach(COLOR_ATTACHMENT0 + i.to_u32(), to.colors[i]) }
+    }
+    if from.depth != to.depth { attach(to.depth_point, to.depth) }
+}
+
+priv fn attach(point: u32, image: Image) needs { Gl } {
+    match image.target {
+        RENDERBUFFER => Gl.attach_renderbuffer(point, image.raw)
+        TEXTURE_2D => Gl.attach_texture(point, TEXTURE_2D, image.raw, image.mip)
+        TEXTURE_CUBE_MAP =>
+            Gl.attach_texture(point, TEXTURE_CUBE_MAP_POSITIVE_X + image.layer, image.raw, image.mip)
+        _ => Gl.attach_layer(point, image.raw, image.mip, image.layer)
+    }
+}
+
+/// Lets go of the framebuffers that have a texture or renderbuffer that is being deleted: emptied and kept
+/// as spares while there is room, which the next model's mip chain takes over, else deleted.
+priv fn forget_framebuffers_of(mut s: Session, raw: u32, is_renderbuffer: bool) needs { Gl } {
+    let kept: u64 = 0
+    for i in 0..s.framebuffers.len() {
+        let framebuffer = s.framebuffers[i]
+        let holds = framebuffer.holds
+        let uses = is_of(holds.depth, raw, is_renderbuffer)
+        for k in 0..holds.count.to_u64() { uses = uses || is_of(holds.colors[k], raw, is_renderbuffer) }
+        if !uses {
+            s.framebuffers[kept] = framebuffer
+            kept += 1
+        } else if s.spares.len() < MOST_SPARES {
+            draw_into(mut s.state, framebuffer.raw)
+            for k in 0..holds.count { detach(COLOR_ATTACHMENT0 + k, holds.colors[k.to_u64()]) }
+            detach(holds.depth_point, holds.depth)
+            s.spares.push(Spare { raw: framebuffer.raw, count: holds.count })
+        } else {
+            forget_framebuffer(mut s.state, framebuffer.raw)
+            Gl.delete(.Framebuffer, framebuffer.raw)
+        }
+    }
+    s.framebuffers.truncate(kept)
+}
+
+priv fn is_of(image: Image, raw: u32, is_renderbuffer: bool) -> bool {
+    image.raw == raw && (image.target == RENDERBUFFER) == is_renderbuffer
+}
+
+priv fn detach(point: u32, image: Image) needs { Gl } {
+    if image.raw == 0 { return }
+    if image.target == RENDERBUFFER {
+        Gl.attach_renderbuffer(point, 0)
+    } else {
+        Gl.attach_texture(point, TEXTURE_2D, 0, 0)
+    }
+}
+
+// Passes --------------------------------------------------------------------------------------------
+
+@inline
+priv fn double(w: [u32], i: u64) -> f64 { f64.from_bits(w[i].to_u64() | w[i + 1].to_u64() << 32) }
+
+/// Opens a pass: binds its framebuffer, sets the viewport to all of it and no scissor, and clears. If
+/// something it names is gone the pass does not open, and what is drawn in it is passed over.
+priv fn begin_pass(mut s: Session, w: [u32]) needs { Gl } {
+    let op = ig.gpu.Op.RenderPass
+    s.pass = no_pass()
+    s.pass.is_in = true
+    s.drawing = nothing_set()
+    let colors = w[11]
+    if colors > MOST_COLORS || colors == 0 && w[3] == 0 {
+        return fault(mut s, op, "$colors colour targets, and no depth: there are from 1 to $MOST_COLORS of either")
+    }
+    if w[8] != 0 { lacks(mut s, op, "timestamps") }
+    let targets = no_attachments()
+    targets.count = colors
+    let texels: [Texel; 8] = [.Float; 8]
+    let pass = no_pass()
+    for i in 0..colors.to_u64() {
+        let at = 12 + i * 13
+        let index = find(mut s, op, w[at], .View)
+        if index == NONE { return }
+        let view = s.views.items[index.to_u64()]
+        let texture = s.textures.items[view.texture.to_u64()]
+        targets.colors[i] = image_of_view(s, view, w[at + 2])
+        texels[i] = texel_of(texture.format)
+        if !fits_pass(mut s, mut pass, texture, view.mip) { return }
+        if w[at + 1] != 0 {
+            let resolve = find(mut s, op, w[at + 1], .View)
+            if resolve == NONE { return }
+            let resolved = s.views.items[resolve.to_u64()]
+            pass.resolves[i] = image_of_view(s, resolved, NONE)
+            pass.has_resolves = true
+        }
+        if w[at + 4] == 2 { pass.discards |= 1 << i.to_u32() }
+    }
+    if w[3] != 0 {
+        let index = find(mut s, op, w[3], .View)
+        if index == NONE { return }
+        let view = s.views.items[index.to_u64()]
+        let texture = s.textures.items[view.texture.to_u64()]
+        targets.depth = image_of_view(s, view, NONE)
+        let has_stencil = texture.format is .Depth24PlusStencil8 || texture.format is .Depth32FloatStencil8
+        targets.depth_point = if has_stencil { DEPTH_STENCIL_ATTACHMENT } else { DEPTH_ATTACHMENT }
+        if !fits_pass(mut s, mut pass, texture, view.mip) { return }
+        pass.discards_depth = w[7] == 0 && w[5] == 2
+    }
+    pass.framebuffer = framebuffer_of(mut s, targets)
+    pass.is_in = true
+    pass.is_open = true
+    draw_into(mut s.state, pass.framebuffer)
+    set_flag(mut s.state, .Scissor, false)
+    set_viewport(mut s.state, [0, 0, pass.width.to_i32(), pass.height.to_i32()], 0.0, 1.0)
+    clear_targets(mut s.state, w, texels)
+    s.pass = pass
+}
+
+/// Takes the pass's size from its first target; false, and a fault, if one is gone or of another size.
+priv fn fits_pass(mut s: Session, mut pass: Pass, texture: Texture, mip: u32) -> bool {
+    let width = side_of(texture.width, mip)
+    let height = side_of(texture.height, mip)
+    if texture.raw == 0 {
+        fault(mut s, .RenderPass, "a target was destroyed")
+        return false
+    }
+    if pass.width != 0 && (pass.width != width || pass.height != height) {
+        fault(mut s, .RenderPass, "targets of ${pass.width}x${pass.height} and ${width}x$height")
+        return false
+    }
+    pass.width = width
+    pass.height = height
+    true
+}
+
+/// Clears what the pass that `w` opens says. Clears go through the masks, so they are opened.
+priv fn clear_targets(mut state: GlState, w: [u32], texels: [Texel; 8]) needs { Gl } {
+    for i in 0..w[11].to_u64() {
+        let at = 12 + i * 13
+        if w[at + 3] != 2 { continue }
+        set_color_mask(mut state, ig.gpu.ColorWrite.ALL)
+        let value: [u32; 4] = [0; 4]
+        for k in 0..4 {
+            let x = double(w, at + 5 + k * 2)
+            value[k] = match texels[i] {
+                .Uint => x.to_u32_sat()
+                .Sint => x.to_i32_sat().to_u32()
+                _ => x.to_f32().to_bits()
+            }
+        }
+        Gl.clear_color(i.to_u32(), texels[i], value[0], value[1], value[2], value[3])
+    }
+    if w[3] != 0 && w[7] == 0 && w[4] == 2 {
+        set_depth_mask(mut state, true)
+        Gl.clear_depth(f32.from_bits(w[6]))
+    }
+}
+
+/// Closes the pass: resolves its targets of several samples a texel, and says which need not be kept.
+priv fn end_pass(mut s: Session) needs { Gl } {
+    let pass = s.pass
+    s.pass = no_pass()
+    if !pass.is_open { return }
+    if pass.has_resolves {
+        set_flag(mut s.state, .Scissor, false)
+        for i in 0..8 {
+            if pass.resolves[i].raw == 0 { continue }
+            let target = framebuffer_of(mut s, single(pass.resolves[i]))
+            read_from(mut s.state, pass.framebuffer)
+            draw_into(mut s.state, target)
+            Gl.read_buffer(COLOR_ATTACHMENT0 + i.to_u32())
+            Gl.blit(pass.width, pass.height, false)
+        }
+    }
+    if pass.discards != 0 || pass.discards_depth {
+        draw_into(mut s.state, pass.framebuffer)
+        Gl.invalidate(pass.discards, pass.discards_depth)
+    }
+}

@@ -1,0 +1,287 @@
+/// What `vfx bench` does with a report it made before: `--fit` holds the cost model's estimates of an `--each` report's
+/// effects beside what they were measured at ([[bench_fit]]), and `--baseline` one report against another
+/// ([[bench_compared]]).
+namespace ig.cli
+
+fn read_bench(path: str) -> ig.vfx.Json needs { std.sys.Fs } fails { Failed } {
+    let text = read_text(path)?
+    ig.vfx.Json.parse(text) catch { why => fail Failed { why: "$path: ${why.because}" } }
+}
+
+/// `v`'s field `name`, null where it has none.
+priv fn field_of(v: ig.vfx.Json, name: str) -> ig.vfx.Json { match v.get(name) { .Some(f) => f.to_owned(), .None => .Null } }
+priv fn says(v: ig.vfx.Json, name: str) -> bool { field_of(v, name) == ig.vfx.Json.Bool(true) }
+priv fn text_of(v: ig.vfx.Json, name: str) -> str { match v.get_str(name) { .Some(t) => t.to_owned(), .None => "" } }
+priv fn items_of(v: ig.vfx.Json, name: str) -> Vec<ig.vfx.Json> {
+    if v.get(name) is .Some(f) && f.list() is .Some(items) { items.to_owned() } else { [] }
+}
+
+// ---- --fit ----
+
+/// The marginal under which an effect is noise on `gpu`: its error is reported, not summed. About twice the timings'
+/// spread: ±0.15 ms on the RTX; on the Intel UHD up to ±0.5 (its median absolute deviations reach 0.2 to 0.7 ms between
+/// batches), and most effects there cost about a millisecond, near what a frame pays once any soft sprite is drawn.
+fn bench_noise(gpu: ig.vfx.Gpu) -> f64 { match gpu { .Rtx3080Laptop => 0.3, .IntelUhd => 1.0 } }
+
+/// Every effect of an `--each` report played again as it was measured (at its densest age, its scale, from the bench
+/// camera, as its run's preset draws it) and its cost estimated by the model of `gpu` (named, or the report's adapter's)
+/// at that run's picture, beside its measured marginal: per run every effect's estimate, measured and error, and the mean
+/// and worst error of those over the GPU's [[bench_noise]]. Beside it, what the client's significance budget charges the
+/// instance whole (`runtime_ms`: its cost curve at its age, looking ahead, at the run's picture) and the spread of its
+/// errors. Each effect carries its measured passes and what its volumes take (`march`), what the model's terms are fitted
+/// through.
+fn bench_fit(
+    report: ig.vfx.Json, gpu: Option<str>, studio: Studio, files: EffectFiles,
+) -> ig.vfx.Json needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let EffectsNamed { library, .. } = files.chosen([])?
+    let named = gpu.clone() ?? text_of(report, "adapter")
+    let gpu = ig.vfx.Gpu.named(named) ?? {
+        let known = "${ig.vfx.Gpu.Rtx3080Laptop.name()}, ${ig.vfx.Gpu.IntelUhd.name()}"
+        fail Failed { why: "no model of the GPU `$named`: name one of $known with --gpu" }
+    }
+    let cast: Vec<StageBody> = []
+    let runs: Vec<ig.vfx.Json> = []
+    for run in items_of(report, "runs") { runs.push(fitted_run(run, gpu, library, studio, mut cast)?) }
+    told([
+        ("mode", told_text("fit")), ("adapter", field_of(report, "adapter")), ("gpu", told_text(gpu.name()))
+        ("heavy_ms", .Real(bench_noise(gpu))), ("runs", .List(runs))
+    ])
+}
+
+/// The size a report's `run` gives as its `name`: of a file, so nothing to do with how the command was asked.
+priv fn size_in(run: ig.vfx.Json, name: str) -> (u32, u32) fails { Failed } {
+    parse_size(text_of(run, name)) catch { bad => fail Failed { why: bad.why } }
+}
+
+priv fn fitted_run(
+    run: ig.vfx.Json, gpu: ig.vfx.Gpu, library: ig.vfx.Library, studio: Studio, mut cast: Vec<StageBody>,
+) -> ig.vfx.Json needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let quality = ig.vfx.Quality.named(text_of(run, "quality")) catch { why => fail Failed { why: why.because.clone() } }
+    let (drawn, size) = (size_in(run, "drawn")?, size_in(run, "size")?)
+    let aspect = size.0.to_f32() / size.1.to_f32()
+    let out = ig.vfx.Fields {}
+    for name in ["size", "drawn", "preset"] { out.set(name, field_of(run, name)) }
+    let .Some(measured_at) = ig.vfx.GpuModel.on(gpu, quality) else {
+        out.set("unmodelled", told_text("${gpu.name()} is not measured at ${quality.name()}"))
+        return .Object(out)
+    }
+    let model = measured_at.at(drawn)
+    let draws = ig.vfx.Renderer {
+        volumes: says(run, "volumes"), fog: says(run, "fog"), decals: says(run, "decals")
+        simulation: if says(run, "simulated") { .OnGpu } else { .Closed }
+    }
+    let effects: Vec<ig.vfx.Json> = []
+    let (heavy, charged): (Vec<(str, f64)>, Vec<(str, f64)>) = ([], [])
+    for e in items_of(run, "effects") {
+        let name = text_of(e, "effect")
+        let .Some(id) = library.id(name) else { continue }
+        let .Some(measured) = e.get_number("ms") else { continue }
+        let stands = bench_body(library, id, studio, mut cast)?
+        let body: [StageBody] = if stands { cast[..] } else { [] }
+        let staged = BenchStaged.new(library, id, (e.get_number("factor") ?? 1.0).to_f32(), stands)
+        let age = (e.get_number("age") ?? 0.0).to_f32()
+        // Played over the densest search's ages in turn, so a simulation steps on as it did when it was measured: the one
+        // nearest its age.
+        let (off, cost) = (std.f32.INFINITY, ig.vfx.Cost {})
+        let costs = staged.costs(library, body, draws, quality, aspect, age + staged.span / BENCH_AGES.to_f32())
+        for (at, then) in costs {
+            if (at - age).abs() < off {
+                off = (at - age).abs()
+                cost = then
+            }
+        }
+        let ms = model.ms(cost)
+        let estimated = ms.total().to_f64()
+        // As near and as big as it is from the bench camera.
+        let grown = ig.vfx.grown(
+            staged.scale, BENCH_CAMERA.eye.sub(staged.origin).length(), ig.math.tan(BENCH_CAMERA.fov_y * 0.5)
+        )
+        let price = match ig.vfx.bake(library, id, quality, draws) {
+            .Some(curve) => curve.at(age, grown, model), .None => ig.vfx.Price {},
+        }
+        let priced = model.ms(price.all())
+        let runtime = priced.total().to_f64()
+        let (error, runtime_error): (Option<f64>, Option<f64>) = (.None, .None)
+        if measured > bench_noise(gpu) {
+            let (off, runtime_off) = (
+                (estimated - measured) / measured * 100.0, (runtime - measured) / measured * 100.0
+            )
+            error = .Some(off)
+            runtime_error = .Some(runtime_off)
+            heavy.push((name.clone(), off))
+            charged.push((name.clone(), runtime_off))
+        }
+        effects.push(told([
+            ("effect", told_text(name)), ("scale", field_of(e, "scale")), ("age", told_finite(age))
+            ("measured_ms", told_round(measured, 3)), ("estimated_ms", told_round(estimated, 3))
+            ("error_percent", told_ms(error, 1)), ("runtime_ms", told_round(runtime, 3))
+            ("runtime_error_percent", told_ms(runtime_error, 1)), ("parts", told_parts(ms))
+            ("march", told_march(model.march(cost))), ("runtime_parts", told_parts(priced)), ("cost", cost.json())
+            ("passes", field_of(e, "passes"))
+        ]))
+    }
+    out.set("model", told_model(model))
+    out.set("heavy", told_count(heavy.len()))
+    out.set("mean_error_percent", told_round(mean_size(heavy), 1))
+    out.set("worst", worst_of(heavy))
+    out.set("errors", bench_spread(heavy))
+    out.set("runtime_errors", bench_spread(charged))
+    out.set("effects", .List(effects))
+    .Object(out)
+}
+
+priv fn told_parts(ms: ig.vfx.Ms) -> ig.vfx.Json {
+    told([
+        ("fill", told_real(ms.fill)), ("surfaces", told_real(ms.surfaces)), ("distortion", told_real(ms.distortion))
+        ("volumes", told_real(ms.volumes)), ("lights", told_real(ms.lights)), ("decals", told_real(ms.decals))
+        ("once", told_real(ms.once))
+    ])
+}
+priv fn told_march(m: ig.vfx.March) -> ig.vfx.Json {
+    told([("pixels", told_real(m.pixels)), ("steps", told_real(m.steps)), ("sun", told_real(m.sun))])
+}
+priv fn told_model(m: ig.vfx.GpuModel) -> ig.vfx.Json {
+    told([
+        ("gpu", told_text(bare_variant("${m.gpu}"))), ("quality", told_text(m.quality.name()))
+        ("drawn", .List([told_count(m.drawn.0.to_u64()), told_count(m.drawn.1.to_u64())]))
+        ("fill", told_real(m.fill)), ("fill_full", told_real(m.fill_full)), ("surfaces", told_real(m.surfaces))
+        ("surfaces_lit", told_real(m.surfaces_lit)), ("distortion", told_real(m.distortion))
+        ("soft_on", told_real(m.soft_on)), ("distortion_on", told_real(m.distortion_on))
+        ("march_on", told_real(m.march_on)), ("march_cut", told_real(m.march_cut))
+        ("march_pixels", told_real(m.march_pixels)), ("march_steps", told_real(m.march_steps))
+        ("march_sun", told_real(m.march_sun)), ("lights", told_real(m.lights)), ("decals", told_real(m.decals))
+        ("decals_on", told_real(m.decals_on))
+    ])
+}
+
+/// The mean of the sizes of signed errors.
+priv fn mean_size(errors: [(str, f64)]) -> f64 {
+    let sum: f64 = 0.0
+    for e in errors { sum += e.1.abs() }
+    sum / std.num.max(errors.len(), 1).to_f64()
+}
+/// The largest error either way (the last of those alike).
+priv fn worst_of(errors: [(str, f64)]) -> ig.vfx.Json {
+    let worst: Option<u64> = .None
+    for i in 0..errors.len() {
+        let beats = match worst { .Some(w) => errors[i].1.abs() >= errors[w].1.abs(), .None => true }
+        if beats { worst = .Some(i) }
+    }
+    match worst {
+        .Some(w) => told([("effect", told_text(errors[w].0)), ("error_percent", told_round(errors[w].1, 1))])
+        .None => .Null
+    }
+}
+
+/// How signed percentage errors (an estimate over a measurement) are spread: how many, the mean of their sizes, the median
+/// and the 10th, 25th, 75th and 90th percentiles of the signed errors, the share within 10, 25 and 50 % either way, and
+/// the worst.
+fn bench_spread(errors: [(str, f64)]) -> ig.vfx.Json {
+    let signed = [e.1 for e in errors]
+    signed.sort_by { a, b => in_order(a, b) }
+    let out = ig.vfx.Fields {}
+    out.set("n", told_count(signed.len()))
+    out.set("mean_abs_percent", told_round(mean_size(errors), 1))
+    for (name, q) in [("p10", 0.1f64), ("p25", 0.25), ("median", 0.5), ("p75", 0.75), ("p90", 0.9)] {
+        if signed.is_empty() {
+            out.set(name, .Null)
+            continue
+        }
+        let x = q * (signed.len() - 1).to_f64()
+        let (low, high) = (signed[x.floor().to_u64()], signed[x.ceil().to_u64()])
+        out.set(name, told_round(low + (high - low) * (x - x.floor()), 1))
+    }
+    for (name, most) in [("within_10", 10.0f64), ("within_25", 25.0), ("within_50", 50.0)] {
+        let n: u64 = 0
+        for e in signed { if e.abs() <= most { n += 1 } }
+        out.set(name, told_round(n.to_f64() / std.num.max(signed.len(), 1).to_f64(), 3))
+    }
+    out.set("worst", worst_of(errors))
+    .Object(out)
+}
+
+// ---- --baseline ----
+
+/// An effect's marginal milliseconds in an `--each` report.
+priv struct Timed { size: str, preset: str, effect: str, scale: str, ms: f64 }
+
+priv fn Timed.cmp(a: Timed, b: Timed) -> std.Ordering {
+    let order = a.size.cmp(b.size)
+    if order == .Equal { order = a.preset.cmp(b.preset) }
+    if order == .Equal { order = a.effect.cmp(b.effect) }
+    if order == .Equal { order = a.scale.cmp(b.scale) }
+    order
+}
+priv fn Timed.name(t: Timed) -> str { "${t.effect} ${t.scale} ${t.size} ${t.preset}" }
+
+/// Every effect's of `report`, in order of size, preset, effect and scale (the last of one named twice).
+priv fn timed_in(report: ig.vfx.Json) -> Vec<Timed> {
+    let found: Vec<Timed> = []
+    for run in items_of(report, "runs") {
+        for e in items_of(run, "effects") {
+            let .Some(ms) = e.get_number("ms") else { continue }
+            let .Some(effect) = e.get_str("effect") else { continue }
+            let scale = match e.get_str("scale") { .Some(s) => s.to_owned(), .None => "authored" }
+            let t = Timed { size: text_of(run, "size"), preset: text_of(run, "preset"), effect: effect.to_owned(), scale, ms }
+            let at = placed_in(found, t)
+            if at < found.len() && found[at].cmp(t) == .Equal { found[at] = t } else { let _ = try found.insert(at, t) }
+        }
+    }
+    found
+}
+/// The first of `sorted` not before `t`.
+priv fn placed_in(sorted: [Timed], t: Timed) -> u64 {
+    let at: u64 = 0
+    while at < sorted.len() && sorted[at].cmp(t) == .Less { at += 1 }
+    at
+}
+
+/// Whether `to` is over `from` by more than `ms`, and by more than `percent` of it where it was something.
+priv fn dearer(from: f64, to: f64, percent: f64, ms: f64) -> bool {
+    to - from > ms && (from <= 0.0 || (to - from) / from * 100.0 > percent)
+}
+
+/// `now` (an `--each` report) against `was`: an effect regressed when its marginal grew by more than `percent` of what it
+/// was **and** by more than `ms` (one that cost nothing or less before by the milliseconds alone), and improved the other
+/// way round. `ok` unless one regressed.
+fn bench_compared(was: ig.vfx.Json, now: ig.vfx.Json, percent: f64, ms: f64) -> ig.vfx.Fields {
+    let (before, after) = (timed_in(was), timed_in(now))
+    let (regressions, improvements): (Vec<ig.vfx.Json>, Vec<ig.vfx.Json>) = ([], [])
+    let (new, compared): (Vec<str>, u64) = ([], 0)
+    for t in after {
+        let at = placed_in(before, t)
+        if at == before.len() || before[at].cmp(t) != .Equal {
+            new.push(t.name())
+            continue
+        }
+        compared += 1
+        let (from, to) = (before[at].ms, t.ms)
+        let line = told([
+            ("size", told_text(t.size)), ("preset", told_text(t.preset)), ("effect", told_text(t.effect))
+            ("scale", told_text(t.scale)), ("was_ms", told_round(from, 4)), ("now_ms", told_round(to, 4))
+            ("delta_ms", told_round(to - from, 4))
+            ("percent", if from > 0.0 { told_round((to - from) / from * 100.0, 1) } else { .Null })
+        ])
+        if dearer(from, to, percent, ms) { regressions.push(line) } else if dearer(to, from, percent, ms) { improvements.push(line) }
+    }
+    let gone: Vec<str> = []
+    for t in before {
+        let at = placed_in(after, t)
+        if at == after.len() || after[at].cmp(t) != .Equal { gone.push(t.name()) }
+    }
+    let notes: Vec<str> = []
+    for name in ["adapter", "backend", "frames", "repeats"] {
+        let (then, here) = (field_of(was, name), field_of(now, name))
+        if then != here { notes.push("$name differs: ${then.write()} then, ${here.write()} now") }
+    }
+    let out = ig.vfx.Fields {}
+    out.set("ok", .Bool(regressions.is_empty()))
+    out.set("threshold", told([("percent", .Real(percent)), ("ms", .Real(ms))]))
+    out.set("compared", told_count(compared))
+    out.set("regressions", .List(regressions))
+    out.set("improvements", .List(improvements))
+    out.set("gone", told_texts(gone))
+    out.set("new", told_texts(new))
+    out.set("notes", told_texts(notes))
+    out
+}

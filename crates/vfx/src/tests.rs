@@ -1619,6 +1619,80 @@ fn debris_is_told_what_is_wrong_with_it() {
     assert!(codes.contains(&"debris-pop"), "{codes:?}");
 }
 
+#[test]
+fn debris_is_thrown_no_way_it_has_no_surface_for_and_the_ways_it_is_are_the_ones_named() {
+    for way in ["normal", "sideways"] {
+        let bad = RUBBLE.replace("\"direction\": \"up\"", &format!("\"direction\": \"{way}\""));
+        let error = Library::parse(&Sources {
+            effects: vec![("rubble", bad.as_bytes())],
+            debris: vec![("rock", PIECE.as_bytes())],
+            ramps: RAMPS.as_bytes(),
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            format!("vfx effect `rubble`: layer `rocks`: no direction `{way}` (outward, random, up, down, forward, back)")
+        );
+    }
+}
+
+/// What is eaten away past the whole of it is gone, and does not come back as the renderer's
+/// threshold turns round: handed over as a record, and (thrown from a box) sprite by sprite.
+#[test]
+fn what_is_eaten_away_past_the_whole_of_it_stays_gone() {
+    for shape in ["{}", r#"{ "kind": "box", "size": [1, 1, 1] }"#] {
+        let library = parse_effect(
+            "it",
+            &format!(
+                r#"{{ "duration": 2, "layers": [ {{ "name": "smoke", "kind": "sprites", "book": "fire_loop", "ramp": "fire",
+                    "spawn": {{ "burst": 3 }}, "life": 2, "size": 0.3, "shape": {shape}, "erosion": [0, 3] }} ] }}"#
+            ),
+        )
+        .unwrap();
+        let out = play_at(&library, "it", 1.5, Quality::High, |_, out| out.compact = true);
+        assert!(out.sprites.len() + out.emitters.len() > 0, "{shape}");
+        assert!(out.sprites.iter().all(|s| s.erosion == 1.0), "{shape}");
+        for row in &out.rows {
+            assert!(row[8][3] > 0.7 && row[31][3] == 1.0, "{row:?}");
+        }
+    }
+}
+
+/// A rate past counting (as the file writes it, or as its formula makes it, dividing by next to
+/// nothing) spawns no more than is ever shown of it, however it is played.
+#[test]
+fn a_rate_past_counting_spawns_no_more_than_is_ever_shown() {
+    let ways = [
+        r#""kind": "sprites", "sprite": "spark", "spawn": { "rate": 1e40 }"#,
+        r#""kind": "sprites", "sprite": "spark", "spawn": { "rate": "=9 / power" }"#,
+        r#""kind": "sprites", "book": "fire_loop", "ramp": "fire", "spawn": { "rate": "=9 / power" }"#,
+        r#""kind": "sprites", "sprite": "spark", "simulate": {}, "spawn": { "rate": "=9 / power" }"#,
+        r#""kind": "debris", "pieces": ["rock"], "spawn": { "rate": 1e40 }"#,
+    ];
+    for way in ways {
+        let effect = format!(
+            r#"{{ "duration": 2, "inputs": {{ "power": {{ "default": 1e-30 }} }},
+                "layers": [ {{ "name": "a", {way}, "life": 1, "size": 0.3 }} ] }}"#
+        );
+        let library = Library::parse(&Sources {
+            textures: vec![("fire_loop", BOOK.as_bytes())],
+            effects: vec![("it", effect.as_bytes())],
+            debris: vec![("rock", PIECE.as_bytes())],
+            ramps: RAMPS.as_bytes(),
+        })
+        .unwrap();
+        let out = play_at(&library, "it", 0.5, Quality::High, |_, out| {
+            out.compact = true;
+            out.simulated = true;
+        });
+        let records: usize = out.emitters.iter().map(|e| e.rates as usize).sum();
+        let drawn = out.particles.len() + out.sprites.len() + out.debris.len() + records;
+        assert!(drawn > 0 && drawn <= 4097, "{way}: {drawn}");
+    }
+}
+
 /// A body: a column of skin a metre tall standing on the origin, its hand a little ball at the top.
 struct Column {
     at: [f32; 3],

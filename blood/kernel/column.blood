@@ -1,0 +1,271 @@
+/// One component of a world: the values entities have of it, in id order.
+///
+/// A world is a struct of columns, and a system is a function of the columns it touches:
+///
+/// ```blood
+/// pub fn fall(mut bodies: Column<Body>, grounded: Column<Grounded>) {
+///     ig.kernel.join_mut(mut bodies, grounded) { id, mut body, on => body.at.y += .. }
+/// }
+/// ```
+///
+/// So what a system reads and writes is in its signature and checked by the compiler, nothing is
+/// looked up by type while the game runs, and two columns are borrowed at once like any two values.
+///
+/// Values are written only through the methods here, each of which marks the column changed
+/// ([[Stamp]]) when it changes it.
+namespace ig.kernel
+
+pub struct Column<T> {
+    priv rows: Rows
+    /// One value a row; a row that is gone keeps a stale one until it is dropped.
+    priv data: Vec<T>
+    priv stamp: Stamp
+}
+
+pub fn Column.new<T>() -> Column<T> { Column<T> { rows: Rows.new(), data: Vec.new<T>(), stamp: Stamp.new() } }
+
+/// How many entities have one.
+@inline(always)
+pub fn Column.len<T>(c: Column<T>) -> u64 { c.rows.len() }
+
+@inline(always)
+pub fn Column.is_empty<T>(c: Column<T>) -> bool { c.rows.len() == 0 }
+
+/// Equal stamps mean equal contents, in any world of the process ([[Stamp]]).
+pub fn Column.stamp<T>(c: Column<T>) -> u64 { c.stamp.get() }
+
+pub fn Column.rows<T>(c: Column<T>) -> view Rows from { c } { c.rows }
+
+/// The ids of every entity with one, in order: to loop over while the world changes.
+pub fn Column.ids<T>(c: Column<T>) -> Vec<EntityId> { c.rows.alive() }
+
+@inline
+pub fn Column.has<T>(c: Column<T>, id: EntityId) -> bool { c.rows.position(id) is .Some(_) }
+
+/// `id`'s value.
+@inline
+pub fn Column.get<T: Pod + Copy>(c: Column<T>, id: EntityId) -> Option<T> {
+    match c.rows.position(id) { .Some(row) => .Some(Pod.own(c.data[row])), .None => .None }
+}
+
+/// `id`'s value where it lies: for a large component of which little is read.
+@inline
+pub fn Column.get_view<T>(c: Column<T>, id: EntityId) -> Option<view T> from { c } {
+    match c.rows.position(id) { .Some(row) => c.data.get_view(row), .None => .None }
+}
+
+/// Give `id` this value. What it had, if anything.
+pub fn Column.insert<T: Pod + Copy>(mut c: Column<T>, id: EntityId, value: T) -> Option<T> {
+    c.stamp.changed()
+    let n = c.rows.ids.len()
+    if c.rows.sorted && (n == 0 || c.rows.ids[n - 1] < id) {
+        c.rows.push(id)
+        c.data.push(Pod.own(value))
+        return .None
+    }
+    let .Some(row) = c.rows.locate(id) else {
+        c.rows.push(id)
+        c.data.push(Pod.own(value))
+        return .None
+    }
+    let had = Pod.own(c.data[row])
+    c.data[row] = Pod.own(value)
+    if c.rows.is_gone(row) {
+        c.rows.revive(row)
+        return .None
+    }
+    .Some(had)
+}
+
+/// Take `id`'s value away: what it had, if anything.
+pub fn Column.remove<T: Pod + Copy>(mut c: Column<T>, id: EntityId) -> Option<T> {
+    let .Some(row) = c.rows.position(id) else { return .None }
+    c.stamp.changed()
+    let had = Pod.own(c.data[row])
+    if row + 1 == c.rows.ids.len() {
+        c.rows.pop()
+        let _ = c.data.try_pop()
+    } else if c.rows.kill(row) {
+        c.settle()
+    }
+    .Some(had)
+}
+
+/// Take the values of `ids` (ascending, each once) away.
+pub fn Column.remove_many<T: Pod + Copy>(mut c: Column<T>, ids: [EntityId]) {
+    let n = c.rows.ids.len()
+    if n == 0 || ids.len() == 0 { return }
+    if c.rows.sorted && (c.rows.ids[n - 1] < ids[0] || c.rows.ids[0] > ids[ids.len() - 1]) { return }
+    // Looking each id up beats passing over more than four rows for it.
+    if !c.rows.sorted || n > ids.len() * 4 {
+        for id in ids { let _ = c.remove(id) }
+        return
+    }
+    let before = c.rows.dead
+    let drop = c.rows.kill_sorted(ids)
+    if c.rows.dead != before && !ig.math.fault("kernel.batch_remove_keeps_stamp") {
+        c.stamp.changed()
+        if drop { c.settle() }
+    }
+}
+
+/// Take every value away.
+pub fn Column.clear<T>(mut c: Column<T>) {
+    if c.rows.stored() == 0 { return }
+    c.stamp.changed()
+    c.rows.reset([])
+    c.data.clear()
+}
+
+/// Change `id`'s value in place, if it has one. Whether it did. The column counts as changed
+/// whatever `change` does: see [[Column.amend]].
+pub fn Column.edit<T>(mut c: Column<T>, id: EntityId, change: (mut T) -> ()) -> bool {
+    let .Some(row) = c.rows.position(id) else { return false }
+    c.stamp.changed()
+    change(mut c.data[row])
+    true
+}
+
+/// Change `id`'s value, if it has one. Whether it is another now, to the bit: only then does the
+/// column count as changed. For a rule that settles a value every tick and mostly settles it
+/// where it was.
+pub fn Column.amend<T: Pod + Copy>(mut c: Column<T>, id: EntityId, change: (mut T) -> ()) -> bool {
+    let .Some(row) = c.rows.position(id) else { return false }
+    let was = Pod.own(c.data[row])
+    change(mut c.data[row])
+    let changed = !Pod.same(was, c.data[row])
+    if changed { c.stamp.changed() }
+    changed
+}
+
+/// Have `id`'s value be `value`: nothing is written where it is that already, to the bit. Whether
+/// anything was.
+pub fn Column.put<T: Pod + Copy>(mut c: Column<T>, id: EntityId, value: T) -> bool {
+    if c.get(id) is .Some(held) && Pod.same(held, value) { return false }
+    let _ = c.insert(id, value)
+    true
+}
+
+/// The values of these rows, one after another.
+priv fn rows_of<T: Pod + Copy>(data: Vec<T>, rows: Vec<u32>) -> Vec<T> {
+    let out = Vec.with_capacity<T>(rows.len())
+    for row in rows { out.push(Pod.own(data[row.to_u64()])) }
+    out
+}
+
+/// Put the rows in id order and drop those gone, so that whole slices can be read. Contents do not
+/// change, nor does the stamp. Every step ends with it ([[settle]]).
+@inline(never)
+pub fn Column.settle<T: Pod + Copy>(mut c: Column<T>) {
+    if c.rows.settled() { return }
+    if c.rows.sorted {
+        c.rows.close_up(mut c.data)
+    } else if c.rows.settle() is .Some(order) {
+        c.data = rows_of(c.data, order)
+    }
+}
+
+/// See every value, in id order.
+@inline
+pub fn Column.each<T>(c: Column<T>, see: (EntityId, T) -> ()) {
+    let settled = c.rows.settled()
+    let order: Vec<u32> = if settled { [] } else { c.rows.ordered() }
+    let n = c.rows.len()
+    let ids = c.rows.ids.view_of()
+    let data = c.data.view_of()
+    for k in 0..n {
+        let row = if settled { k } else { order[k].to_u64() }
+        see(ids[row], data[row])
+    }
+}
+
+/// See the value of each of `ids` that has one, in their order: of many ids, faster than [[Column.get]] of each.
+@inline
+pub fn Column.each_of<T>(c: Column<T>, ids: [EntityId], see: (EntityId, T) -> ()) {
+    let (words, base) = (c.rows.words[..c.rows.near], c.rows.base)
+    let data = c.data.view_of()
+    let whole = c.rows.dead == 0
+    // Where no id is missing between the first and the last, a row is how far its id is from the first.
+    let run = whole && c.rows.sorted && gapless(c.rows.ids)
+    let first = if run { c.rows.ids[0].raw } else { 0 }
+    for id in ids {
+        let at = (id.raw / 64).wrapping_sub(base)
+        let row: u64 = 0
+        if run {
+            row = id.raw.wrapping_sub(first)
+            if row >= data.len() { continue }
+        } else if at < words.len() {
+            let (word, bit): (RowWord, u64) = (words[at], 1 << (id.raw % 64))
+            if word.held & bit == 0 { continue }
+            row = word.row(bit)
+        } else {
+            let .Some(there) = c.rows.locate_beyond(id) else { continue }
+            row = there
+        }
+        if whole || !c.rows.is_gone(row) { see(id, data[row]) }
+    }
+}
+
+/// The first entity, in id order, whose value `is`.
+@inline
+pub fn Column.find<T>(c: Column<T>, is: T -> bool) -> Option<EntityId> {
+    let settled = c.rows.settled()
+    let order: Vec<u32> = if settled { [] } else { c.rows.ordered() }
+    for k in 0..c.rows.len() {
+        let row = if settled { k } else { order[k].to_u64() }
+        if is(c.data[row]) { return .Some(c.rows.ids[row]) }
+    }
+    .None
+}
+
+/// Change every value in place, in id order. The column counts as changed unless it is empty.
+@inline
+pub fn Column.each_mut<T: Pod + Copy>(mut c: Column<T>, change: (EntityId, mut T) -> ()) {
+    c.settle()
+    let n = c.rows.ids.len()
+    // Nor is a borrow of no rows made: see [[join]].
+    if n == 0 || c.data.len() == 0 { return }
+    if n > (if ig.math.fault("kernel.iter_mut_skips_stamp_of_lone_row") { 1 } else { 0 }) { c.stamp.changed() }
+    let ids = c.rows.ids[0..n]
+    let data = c.data.slice_mut(0, n)
+    for i in 0..n {
+        let value = Pod.own(data[i])
+        change(ids[i], mut value)
+        data[i] = value
+    }
+}
+
+/// The same contents, with the same stamp, in storage of its own.
+pub fn Column.replica<T: Pod + Copy>(c: Column<T>) -> Column<T> from {} {
+    if !c.rows.settled() {
+        return Column<T> { rows: Rows.from_sorted(c.rows.alive()), data: rows_of(c.data, c.rows.ordered()), stamp: c.stamp.replica() }
+    }
+    let data = Vec.with_capacity<T>(c.data.len())
+    data.append_copy(c.data)
+    Column<T> { rows: c.rows.replica(), data, stamp: c.stamp.replica() }
+}
+
+/// Hold what `from` does, in the storage already here. Nothing is touched where the stamps are
+/// the same.
+pub fn Column.become<T: Pod + Copy>(mut c: Column<T>, from: Column<T>) {
+    if c.stamp.get() == from.stamp.get() { return }
+    if !from.rows.settled() {
+        c = from.replica()
+        return
+    }
+    if c.rows.layout() != from.rows.layout() { c.rows = from.rows.replica() }
+    c.data.clear()
+    c.data.append_copy(from.data)
+    c.stamp = from.stamp.replica()
+}
+
+/// Make the values of `ids` what `from` has of them: its value, or none where it has none. What is
+/// that already is not touched, nor is the stamp when none changes.
+pub fn Column.adopt<T: Pod + Copy>(mut c: Column<T>, from: Column<T>, ids: [EntityId]) {
+    for id in ids {
+        match from.get(id) {
+            .Some(value) => { let _ = c.put(id, value) },
+            .None => { let _ = c.remove(id) },
+        }
+    }
+}

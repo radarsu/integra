@@ -565,7 +565,7 @@ impl<G: Observed + Hosting + Toolkit> Server<G> {
             return Err("This battle cannot be watched yet: try again in a moment".into());
         };
         let name = &self.hosted[index].name;
-        let every = self.state_interval();
+        let every = self.state_every.max(1) as u64;
         let screen =
             screenings::live::<G>(name, snapshot, inputs, watching.delay, watching.tail, every, self.report.clone())
                 .map_err(|e| format!("The screening could not start: {e}"))?;
@@ -574,7 +574,7 @@ impl<G: Observed + Hosting + Toolkit> Server<G> {
     }
 
     /// How often a client is sent a state (`Config::state_every` ticks), in real time: what a
-    /// screening keeps to as well.
+    /// replay keeps to as well, at any speed.
     pub(crate) fn state_interval(&self) -> Duration {
         Duration::from_secs_f64(self.state_every.max(1) as f64 / G::TICK_HZ.max(1) as f64)
     }

@@ -1,0 +1,370 @@
+/// Chunks: independently culled pieces of one surface that share a page of vertices and indices.
+///
+/// A page is homogeneous by construction, so consecutive visible draws from it share all their bindings without
+/// being sorted, and where the device draws many commands at once (`.MultiDrawIndirect`) they are one call.
+/// Neighbouring index ranges with one identical placement are one draw. Rigid pages also keep their positions
+/// alone, 12 bytes a vertex, for the depth-first draws and the shadow maps (but packed scans, which are as small).
+/// Other devices upload separate meshes.
+///
+/// Where this frame's depth pyramid is built, the camera's commands are tested against it by each chunk's box
+/// (`Culling`, cull.wgsl `cs_chunks`), and those of hidden chunks draw nothing.
+namespace ig.render
+
+/// The most a page takes: it bounds what a single surviving cell can keep alive.
+priv const MAX_PAGE_BYTES: u64 = 16 * 1024 * 1024
+
+/// One chunk: its vertices, and triangles of them.
+@derive(Copy)
+pub struct MeshChunk { vertices: [MeshVertex], indices: [u32] }
+
+/// Whole triangles, each chunk's all of its own vertices.
+priv fn are_triangle_chunks(chunks: [MeshChunk]) -> bool {
+    for c in chunks { if !are_triangles(c.indices, c.vertices.len()) { return false } }
+    true
+}
+
+/// The box round `vertices`, `error` wider every way.
+priv fn chunk_box(vertices: [MeshVertex], error: f32) -> (ig.math.Vec3, ig.math.Vec3) {
+    let e = ig.math.Vec3.splat(error)
+    let low = ig.math.Vec3.splat(std.f32.MAX)
+    let high = ig.math.Vec3.splat(std.f32.MIN)
+    for v in vertices {
+        low = low.min(v.position.sub(e))
+        high = high.max(v.position.add(e))
+    }
+    (low, high)
+}
+
+/// The box in the world round what `i` places inside a box.
+pub fn MeshInstance.placed_box(i: MeshInstance, low: ig.math.Vec3, high: ig.math.Vec3)
+    -> (ig.math.Vec3, ig.math.Vec3) {
+    let sum = low.add(high)
+    let size = high.sub(low)
+    let middle = i.at.add(i.x.scale(sum.x).scale(0.5)).add(i.y.scale(sum.y).scale(0.5)).add(i.z.scale(sum.z).scale(0.5))
+    let half = vec3_abs(i.x).scale(size.x).scale(0.5).add(vec3_abs(i.y).scale(size.y).scale(0.5))
+        .add(vec3_abs(i.z).scale(size.z).scale(0.5))
+    (middle.sub(half), middle.add(half))
+}
+
+@inline
+priv fn vec3_abs(v: ig.math.Vec3) -> ig.math.Vec3 { ig.math.Vec3 { x: v.x.abs(), y: v.y.abs(), z: v.z.abs() } }
+
+/// Uploads chunks of one rigid surface together, in the order they are drawn. Their ids, bounds, placements and
+/// removal stay their own; a page is freed when its last chunk goes. For cells that stream together.
+pub fn StaticMeshes.upload_chunks(
+    mut s: StaticMeshes, mut core: Core, chunks: [MeshChunk], shading: Shading,
+) -> Vec<MeshId>
+    requires shading is .Plain | .Ground | .Stone && are_triangle_chunks(chunks) {
+    s.upload_pages(mut core, chunks, shading, .None)
+}
+
+/// The same for scans of one set of surface maps; none if those were let go of. Packed ones share a page only where
+/// their positions and texture coordinates lie in the same box.
+pub fn StaticMeshes.upload_textured_chunks(
+    mut s: StaticMeshes, mut core: Core, chunks: [MeshChunk], maps: SurfaceMapsId,
+) -> Option<Vec<MeshId>> requires are_triangle_chunks(chunks) {
+    if !s.has_maps(maps) { return .None }
+    .Some(s.upload_pages(mut core, chunks, .Textured, .Some(maps)))
+}
+
+priv fn StaticMeshes.upload_pages(
+    mut s: StaticMeshes, mut core: Core, chunks: [MeshChunk], shading: Shading, maps: Option<SurfaceMapsId>,
+) -> Vec<MeshId> {
+    let together = core.gpu.has(.MultiDrawIndirect)
+    let packed_scan = core.switches.packed_vertices && maps.is_some()
+    let limit = std.num.min(core.gpu.limit(.MaxBufferSize), MAX_PAGE_BYTES)
+    let ids: Vec<MeshId> = []
+    let from: u64 = 0
+    while from < chunks.len() {
+        let decode: Option<TexturedDecode> = if together && packed_scan {
+            .Some(TexturedDecode.of(chunks[from].vertices))
+        } else {
+            .None
+        }
+        let end = from
+        let size: u64 = 0
+        while together && end < chunks.len() {
+            let c = chunks[end]
+            size += c.vertices.len() * ig.gpu.Packed.size<MeshVertex>() + c.indices.len() * 4
+            if size > limit || c.indices.is_empty() { break }
+            if end > from && decode is .Some(d) && TexturedDecode.of(c.vertices) != d { break }
+            end += 1
+        }
+        if end - from < 2 {
+            let c = chunks[from]
+            if maps is .Some(maps) {
+                ids.push(s.upload_textured(mut core, c.vertices, c.indices, maps) ?? NO_MESH)
+            } else {
+                ids.push(s.upload(mut core, c.vertices, c.indices, shading))
+            }
+            from += 1
+        } else {
+            s.upload_page(mut core, chunks[from..end], shading, maps, decode, mut ids)
+            from = end
+        }
+    }
+    ids
+}
+
+/// One page of `chunks`, each a mesh of its own.
+priv fn StaticMeshes.upload_page(
+    mut s: StaticMeshes, mut core: Core, chunks: [MeshChunk], shading: Shading, maps: Option<SurfaceMapsId>,
+    decode: Option<TexturedDecode>, mut ids: Vec<MeshId>,
+) {
+    let packed = core.switches.packed_vertices
+    let scan = maps.is_some()
+    let page: Vec<Triangles> = [
+        weld(c.vertices, c.indices) ?? Triangles { vertices: [v for v in c.vertices], indices: [i for i in c.indices] }
+        for c in chunks
+    ]
+    // A pass that reads positions alone can neither apply the wind nor widen a blade: the whole page keeps the
+    // ordinary shader where any vertex needs it. Packed scans are decoded in the shader, and as small as they are.
+    let rigid = !(scan && packed)
+        && page.all({ c => c.vertices.all({ v => v.sway == 0.0 && (scan || v.params.z <= 1.5) }) })
+    let stride = if decode.is_some() { PACKED_TEXTURED } else if packed { PACKED_VERTEX } else {
+        ig.gpu.Packed.size<MeshVertex>()
+    }
+    let bytes: Vec<u8> = []
+    let elements: Vec<u32> = []
+    let positions: Vec<ig.math.Vec3> = []
+    for c in page {
+        let base = (bytes.len() / stride).to_u32()
+        if rigid { for v in c.vertices { positions.push(v.position) } }
+        if decode is .Some(d) {
+            let own: Vec<u8> = Vec.filled(c.vertices.len() * stride, 0u8)
+            pack_textured(c.vertices, d, [], mut own)
+            bytes.append_copy(own)
+        } else {
+            bytes.append_copy(mesh_bytes(core, c.vertices))
+        }
+        for i in c.indices { elements.push(base + i) }
+    }
+    let geometry = Geometry.new(mut core, "static chunks", bytes, elements)
+    let usage = ig.gpu.BufferUsage.VERTEX
+    s.pages.push(MeshPage {
+        users: page.len().to_u32(), geometry
+        positions: if rigid { .Some(core.buffer_of("rigid chunk positions", usage, positions)) } else { .None }
+    })
+    let shared = s.pages.len().to_u32() - 1
+    let group: Option<u32> = if maps is .Some(id) {
+        .Some(s.scan_group(mut core, shading, decode ?? TexturedDecode {}, [id.index], page.len().to_u32()))
+    } else {
+        .None
+    }
+    let error = if decode is .Some(d) { d.position_error() } else { 0.0 }
+    let first_index: u32 = 0
+    let from: u64 = 0
+    for c in page {
+        let end = from + c.vertices.len() * stride
+        let merge = MergeSource.of(c.vertices, c.indices, shading, packed)
+        let (low, high) = chunk_box(c.vertices, error)
+        let sphere = bounding_sphere(c.vertices, { v => v.position })
+        let count = c.indices.len().to_u32()
+        ids.push(s.add(StaticMesh {
+            live: true, shading, geometry: Geometry { count, ..geometry }, first_index, page: .Some(shared), low, high
+            bounds: extended(xyz(sphere), sphere.w + error), sways: !scan && c.vertices.any({ v => v.sway > 0.0 })
+            // A new device may have each cell on its own: it keeps its own indices.
+            source: if scan { .None } else if merge.is_some() { .Merged } else {
+                .Bytes { vertices: [b for b in bytes[from..end]], indices: c.indices.clone() }
+            }
+            merge, group
+        }))
+        first_index += count
+        from = end
+    }
+    s.chunks.any = true
+}
+
+// Drawing them ---------------------------------------------------------------------------------------
+
+/// One indirect draw.
+@derive(Copy, Eq, Show, ig.gpu.Packed)
+pub struct DrawCommand { indices: u32, instances: u32, first_index: u32, base_vertex: u32 = 0, first_instance: u32 }
+
+/// Draws of a view's list that are issued together: `count` of them from `first`, neighbours joined.
+@derive(Copy, Eq, Show)
+pub struct ChunkRun { first: u32, count: u32, call: ChunkCall }
+
+@derive(Copy, Eq, Show)
+pub enum ChunkCall {
+    Direct { indices: u32 }
+    Together { offset: u64, draws: u32 }
+}
+
+/// Bytes of a [[DrawCommand]].
+pub const COMMAND_BYTES: u64 = 20
+/// Where a chunk's box is never hidden: one round the eye.
+priv const UNHIDDEN: f32 = 1.0e9
+
+/// The chunks' draws of a frame.
+pub struct ChunkDraws {
+    /// There ever was a page.
+    priv any: bool = false
+    /// Per draw list.
+    runs: Vec<Vec<ChunkRun>> = []
+    commands: InstanceBuffer
+    priv words: Vec<DrawCommand> = []
+    /// What the camera's commands are tested against the pyramid by (cull.wgsl `Chunks`): how many, then each one's
+    /// box and instances. Empty where they are not.
+    priv boxes: InstanceBuffer
+    priv box_words: Vec<ig.math.Vec4> = []
+    /// The group that tests them, and what it was made of.
+    priv group: Option<ChunkGroup> = .None
+}
+
+@derive(Copy)
+priv struct ChunkGroup {
+    boxes: ig.gpu.Buffer
+    commands: ig.gpu.Buffer
+    pyramid: ig.gpu.TextureView
+    group: ig.gpu.BindGroup
+}
+
+pub fn ChunkDraws.new(mut core: Core) -> ChunkDraws {
+    let storage = if core.is_high() { ig.gpu.BufferUsage.STORAGE } else { 0 }
+    // (Read back by tests.)
+    let also = storage | ig.gpu.BufferUsage.INDIRECT | ig.gpu.BufferUsage.COPY_SRC
+    ChunkDraws {
+        commands: InstanceBuffer.new<DrawCommand>(mut core, "chunk draws", also)
+        boxes: InstanceBuffer.new<ig.math.Vec4>(mut core, "chunk boxes", storage)
+    }
+}
+
+/// Whether the frame lists chunks: then the camera's are worth testing against the pyramid.
+pub fn StaticMeshes.lists_chunks(s: StaticMeshes, batches: [MeshBatch]) -> bool {
+    if !s.chunks.any { return false }
+    for batch in batches {
+        let mesh = match batch {
+            .Transient { mesh, .. } => mesh
+            .Retained(id) => if s.set_at(id) is .Some(i) { s.retained[i].mesh } else { continue }
+        }
+        if s.mesh(mesh) is .Some(m) { if m.page.is_some() { return true } }
+    }
+    false
+}
+
+/// The page of a draw's mesh, and whether it is of a single retained placement (the static layer's) and not a
+/// transient one; none where it is drawn on its own.
+@inline
+pub fn StaticMeshes.chunk_of(s: StaticMeshes, d: Draw) -> Option<(u32, bool)> {
+    let page = s.meshes[d.mesh.to_u64()].page ?? return .None
+    match d.source {
+        .Transient => .Some((page, false))
+        .Single(_) => if s.meshes[d.mesh.to_u64()].sways { .None } else { .Some((page, true)) }
+        _ => .None
+    }
+}
+
+/// The draw as a command of its page.
+@inline
+priv fn StaticMeshes.command_of(s: StaticMeshes, d: Draw) -> DrawCommand {
+    let i = d.mesh.to_u64()
+    DrawCommand {
+        indices: s.meshes[i].geometry.count, instances: d.range.len(), first_index: s.meshes[i].first_index
+        first_instance: d.range.start
+    }
+}
+
+/// The box of one of the camera's commands, for the pyramid: several instances are never hidden.
+priv fn StaticMeshes.push_box(mut s: StaticMeshes, d: Draw, command: DrawCommand, single: bool) {
+    let i = d.mesh.to_u64()
+    let (low, high) = if command.instances == 1 {
+        let at = command.first_instance.to_u64()
+        let placement = if single { s.singles.placements[at] } else { s.packed[at] }
+        placement.placed_box(s.meshes[i].low, s.meshes[i].high)
+    } else {
+        (ig.math.Vec3.splat(-UNHIDDEN), ig.math.Vec3.splat(UNHIDDEN))
+    }
+    s.chunks.box_words.push(extended(low, std.f32.from_bits(command.instances)))
+    s.chunks.box_words.push(extended(high, 0.0))
+}
+
+/// The chunks' runs in every list of draws. `tested`: the camera's are tested against the pyramid, so each keeps a
+/// command of its own.
+pub fn StaticMeshes.prepare_chunks(mut s: StaticMeshes, mut core: Core, tested: bool) {
+    s.chunks.words.clear()
+    s.chunks.box_words.clear()
+    if !s.chunks.any { return }
+    if tested { s.chunks.box_words.push(ig.math.Vec4 {}) }
+    while s.chunks.runs.len() < s.listed { s.chunks.runs.push([]) }
+    for v in 0..s.listed {
+        s.chunks.runs[v].clear()
+        s.join_chunks(v, tested && v == 0)
+    }
+    let _ = s.chunks.commands.upload(mut core, s.chunks.words)
+    if !tested { return }
+    s.chunks.box_words[0].x = std.f32.from_bits(s.chunks.box_words.len().to_u32() / 2)
+    let _ = s.chunks.boxes.upload(mut core, s.chunks.box_words)
+    let boxes = s.chunks.boxes.buffer
+    let commands = s.chunks.commands.buffer
+    let pyramid = s.culling.pyramid_view() ?? return
+    if s.chunks.group is .Some(g) {
+        if g.boxes == boxes && g.commands == commands && g.pyramid == pyramid { return }
+        core.gpu.release(g.group)
+    }
+    let group = core.group("chunk cull", .CullChunks, [
+        buffer_at(0, s.culling.views.buffer), view_at(3, pyramid), buffer_at(6, boxes), buffer_at(7, commands)
+    ])
+    s.chunks.group = .Some(.{ boxes, commands, pyramid, group })
+}
+
+/// The runs of list `v`.
+priv fn StaticMeshes.join_chunks(mut s: StaticMeshes, v: u64, tested: bool) {
+    let i: u64 = 0
+    while i < s.draws[v].len() {
+        let first = i
+        let draw = s.draws[v][first]
+        i += 1
+        let (page, single) = s.chunk_of(draw) ?? continue
+        let start = s.chunks.words.len()
+        let last = s.command_of(draw)
+        if tested { s.push_box(draw, last, single) }
+        while i < s.draws[v].len() {
+            let next = s.draws[v][i]
+            // (Transient and retained draws belong to different shadow layers.)
+            if s.chunk_of(next) != .Some((page, single)) || next.solid != draw.solid { break }
+            i += 1
+            let command = s.command_of(next)
+            if tested {
+                s.push_box(next, command, single)
+            } else if last.instances == 1 && command.instances == 1 && last.first_index + last.indices
+                == command.first_index && s.same_place(last, command, single) {
+                // One placement covers neighbouring index ranges as one draw. Gaps (culled chunks) and other
+                // transforms stay apart, and so do several instances: joined, their triangles would change order.
+                last.indices += command.indices
+                continue
+            }
+            s.chunks.words.push(last)
+            last = command
+        }
+        if i == first + 1 && !tested { continue }
+        let call: ChunkCall = if s.chunks.words.len() == start && !tested {
+            .Direct { indices: last.indices }
+        } else {
+            s.chunks.words.push(last)
+            .Together { offset: start * COMMAND_BYTES, draws: (s.chunks.words.len() - start).to_u32() }
+        }
+        s.chunks.runs[v].push(.{ first: first.to_u32(), count: (i - first).to_u32(), call })
+    }
+}
+
+@inline
+priv fn StaticMeshes.same_place(s: StaticMeshes, a: DrawCommand, b: DrawCommand, single: bool) -> bool {
+    let i = a.first_instance.to_u64()
+    let j = b.first_instance.to_u64()
+    if single { s.singles.placements[i].same_bits(s.singles.placements[j]) } else {
+        s.packed[i].same_bits(s.packed[j])
+    }
+}
+
+/// What tests the camera's chunks against the pyramid binds, and how many there are; none where nothing does.
+pub fn ChunkDraws.tested(c: ChunkDraws) -> Option<(ig.gpu.BindGroup, u32)> {
+    let count = c.box_words.len().to_u32() / 2
+    let g = c.group ?? return .None
+    if count > 0 { .Some((g.group, count)) } else { .None }
+}
+
+pub fn ChunkDraws.walk(c: ChunkDraws, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    walk.buffer(gpu, .Frame, c.commands.buffer)
+    walk.buffer(gpu, .Frame, c.boxes.buffer)
+}

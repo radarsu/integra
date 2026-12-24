@@ -1,0 +1,157 @@
+/// What a networked actor's commands become: one a tick, collapsed when too many wait, repeated and stalled when none
+/// does, folded when they come late together; and who is seated and heard.
+namespace ig.host
+
+priv struct Table {
+    game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>, a: Authority<ig.toy.Toy, ig.toy.Press>, actor: ig.kernel.ActorId
+}
+
+priv fn table() -> Table fails { ig.kernel.Unordered, ig.kernel.BadStart } {
+    let game = ig.toy.toy()?
+    let a = Authority.new(game, game.start(.None, 0)?)
+    let actor = a.join(ig.kernel.Join {})
+    Table { game, a, actor }
+}
+
+priv fn press(buttons: u32, arg: u32) -> ig.toy.Press { ig.toy.Press { buttons, arg } }
+
+priv fn Table.submit(mut t: Table, seq: u32, press: ig.toy.Press, at: f64) {
+    t.a.submit(t.game, t.actor, seq, ig.kernel.Sent<ig.toy.Press> { command: press }, at)
+}
+
+/// The command the actor has in the next tick.
+priv fn Table.applied(mut t: Table) -> ig.toy.Press { t.a.step(t.game).command(t.actor) ?? press(0xdead, 0) }
+
+priv fn Table.state(t: Table) -> SeatState fails { std.NotFound } {
+    match t.a.state(t.actor) { .Some(s) => s, .None => fail std.NotFound {} }
+}
+
+test "a collapse keeps the newest and carries every dropped press" {
+    let t = table()?
+    let count = MAX_QUEUE.to_u32() + 1
+    for seq in 1u32..count + 1 { t.submit(seq, press(1u32 << seq - 1, seq), 0.0) } // Each presses a button of its own.
+    assert t.state()?.queued.to_u64() == KEEP_AFTER_COLLAPSE
+    let first = count - KEEP_AFTER_COLLAPSE.to_u32() + 1
+    assert t.applied() == press((1u32 << first) - 1, first) // Every dropped press and its own.
+    assert t.state()?.acked == first && t.state()?.counts.dropped == first.to_u64() - 1
+    for seq in first + 1..count + 1 {
+        assert t.applied() == press(1u32 << seq - 1, seq)
+        assert t.state()?.acked == seq
+    }
+}
+
+test "duplicates and stale commands are ignored" {
+    let t = table()?
+    t.submit(2, press(0, 2), 0.0)
+    t.submit(2, press(0, 20), 0.0)
+    t.submit(1, press(0, 1), 0.0)
+    assert t.state()?.queued == 1
+    assert t.applied().arg == 2
+    t.submit(2, press(0, 21), 0.0)
+    assert t.state()?.queued == 0
+}
+
+test "a tick takes one command" {
+    let t = table()?
+    for seq in 1u32..4 { t.submit(seq, press(0, seq), 0.0) }
+    for seq in 1u32..4 {
+        assert t.applied().arg == seq
+        assert t.state()?.queued == (3 - seq).to_u16()
+    }
+}
+
+test "a late command repeats the last, then its link counts as stalled, then it recovers" {
+    let t = table()?
+    let (held, back) = (press(0b101, 7), press(0b10, 8))
+    t.submit(1, held, 1.0)
+    assert t.applied() == held && t.state()?.arrived == .Some(1.0)
+    let stall = (STALL_SECONDS * t.game.tick_hz.to_f64()).ceil().to_u64()
+    for _ in 0..stall {
+        assert t.applied() == held
+        assert t.state()?.arrived is .None
+    }
+    assert t.applied() == t.game.stalled_command(held) && t.applied().buttons == 0
+    t.submit(2, back, 3.0)
+    assert t.applied() == back && t.state()?.acked == 2
+    assert t.applied() == back // Late again: repeated, not stalled.
+    assert t.state()?.counts == SeatCounts { applied: 2, late: stall + 3, stalled: 2 }
+}
+
+test "commands late for repeated ticks fold into the next, which keeps its tick" {
+    let t = table()?
+    t.submit(1, press(2, 1), 0.0)
+    // Commands 2 to 4 are held back by the link: three ticks repeat 1.
+    for _ in 0u32..4 { assert t.applied() == press(2, 1) }
+    // They come at once with 5, which is meant for this tick.
+    for seq in 2u32..6 { t.submit(seq, press(1u32 << seq, seq), 1.0) }
+    assert t.applied() == press(0b111100, 5)
+    assert t.state()?.acked == 5 && t.state()?.queued == 0
+    // One that comes alone is applied as it is: there is nothing to fold it into.
+    assert t.applied() == press(0b111100, 5)
+    for seq in 6u32..8 {
+        t.submit(seq, press(1u32 << seq, seq), 2.0)
+        assert t.applied() == press(1u32 << seq, seq)
+    }
+}
+
+test "a world is idle with nobody seated and nothing queued" {
+    let game = ig.toy.toy()?
+    let a = Authority.new(game, game.start(.None, 0)?)
+    let _ = a.step(game)
+    assert a.is_idle()
+    a.tell(.Time { unix: 1 })
+    assert !a.is_idle()
+    let _ = a.step(game)
+    assert a.is_idle()
+    let actor = a.join(ig.kernel.Join {})
+    let _ = a.step(game)
+    assert !a.is_idle()
+    a.leave(actor)
+    let _ = a.step(game)
+    assert a.is_idle()
+}
+
+test "only a seated actor is heard" {
+    let t = table()?
+    let _ = t.a.step(t.game)
+    t.a.say(t.actor, "kit", "hello")
+    t.a.say(ig.kernel.ActorId { raw: 99 }, "ghost", "boo")
+    assert t.a.step(t.game).events == [ig.kernel.Event.Say { actor: t.actor, name: "kit", text: "hello" }]
+    t.a.leave(t.actor)
+    t.a.say(t.actor, "kit", "still here?")
+    assert t.a.step(t.game).events == [ig.kernel.Event.Leave(t.actor)]
+}
+
+test "an op is reported once its tick has run, the world's own definitions left out" {
+    let t = table()?
+    t.a.op(ig.kernel.Op { actor: .None, tool: "nothing", args: "{}" })
+    let input = t.a.step(t.game)
+    assert input.ops[input.ops.len() - 1].tool == "nothing"
+    assert t.a.reports.len() == 1 && t.a.reports[0].is_err()
+    let _ = t.a.step(t.game)
+    assert t.a.reports.len() == 0
+}
+
+test "the actors of a world taken over leave, and new ones are numbered above them" {
+    let t = table()?
+    let known = t.a.join(ig.kernel.Join { identity: 11 })
+    let _ = t.a.step(t.game)
+    let again = Authority.new(t.game, t.a.world.replica())
+    let next = again.join(ig.kernel.Join {})
+    assert next.raw == known.raw + 1 && again.step(t.game).events[0] == ig.kernel.Event.Leave(known)
+}
+
+test "a bot behind a link plays late, seeded" {
+    let game = ig.toy.toy()?
+    let hashes: Vec<ig.kernel.StateHash> = []
+    for link in [Link {}, Link { latency_ms: 80, jitter_ms: 30 }, Link { latency_ms: 80, jitter_ms: 30 }] {
+        let a = Authority.new(game, game.start(.None, 0)?)
+        let bot = a.join_bot(game, ig.kernel.Join {}, 5, link)
+        assert a.bots() == [bot] && a.actors() == [bot]
+        for _ in 0u64..60 { let _ = a.step(game) }
+        let .Some(s) = a.state(bot) else { assert false; return }
+        assert if link.is_none() { s.counts.applied == 60 } else { s.counts.applied > 40 && s.counts.late > 0 }
+        hashes.push(a.world.hash())
+    }
+    assert hashes[1] == hashes[2]
+}

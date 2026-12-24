@@ -1,0 +1,240 @@
+/// What a client still has to fetch of its data: how soon each lazy file is needed, and which to fetch now.
+namespace ig.data
+
+/// How soon something is needed: what a file is asked for with, and what a client ranks everything it loads by.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Need {
+    /// On screen now (or waited for): fetched and prepared before anything else.
+    Now
+    /// Likely on screen next: fetched and prepared in the background, after what is needed now.
+    Soon
+    /// Possibly needed later in this visit: only fetched into the browser's cache, one at a time and only while
+    /// nothing more urgent is on the way (never on a connection that asks to save data), its bytes dropped once
+    /// there ([[Data.warmed]]): not readable, nor prepared, until it is asked for sooner, when it is fetched again
+    /// from that cache.
+    Later
+}
+
+/// How long a lazy file that could not be had waits before the loader fetches it again, milliseconds of its clock
+/// ([[Data.refused]]): twice as long after each failure in a row, up to [[RETRY_MAX_MS]].
+pub const RETRY_MS: f64 = 500.0
+pub const RETRY_MAX_MS: f64 = 30000.0
+
+/// A lazy file to fetch ([[Data.requests]]).
+@derive(Eq, Show)
+pub struct Request {
+    path: str
+    /// Where it is served, relative to the page ([[Pack.url]]).
+    url: str
+    /// `Now` or `Soon`: fetched and handed over ([[Data.arrive]], [[Data.refused]]). `Later`: only fetched into the
+    /// browser's cache, its bytes dropped ([[Data.warmed]]).
+    need: Need
+}
+
+/// A game's data as a client has it: what is here, and what of the rest was asked for.
+pub struct Data {
+    pack: Pack
+    /// Of each file of the pack, in its order.
+    priv wishes: Vec<Wish>
+    /// Files asked for `Now` or `Soon` and not here yet.
+    priv sooner: Vec<u64>
+    /// Those of them asked for (or sooner than before) since [[Data.requests]] last took them.
+    priv fresh: Vec<u64>
+    /// Those that could not be had, until they are.
+    priv failed: Vec<u64>
+    /// Files asked for only `Later`, in the order asked, from `warm_next` on; one asked for sooner since is
+    /// passed over.
+    priv warm: Vec<u64>
+    priv warm_next: u64
+    /// The one being warmed.
+    priv warming: Option<u64>
+    priv arrived: u64
+}
+
+/// What was asked of one file.
+priv struct Wish {
+    /// How soon it is needed, until it is here or warmed.
+    need: Option<Need> = .None
+    warmed: bool = false
+    /// To be taken once, and by nothing that holds it.
+    once: bool = false
+    /// Arrived, to be taken once.
+    kept: Option<Vec<u8>> = .None
+    /// How many times in a row it could not be had, and when the loader fetches it again (none: it is on its way).
+    failures: u32 = 0
+    again: Option<f64> = .None
+}
+
+/// A client's data over a pack.
+pub fn Data.new(move pack: Pack) -> Data {
+    let wishes = [Wish {} for _ in 0..pack_files(pack)]
+    Data { pack, wishes, sooner: [], fresh: [], failed: [], warm: [], warm_next: 0, warming: .None, arrived: 0 }
+}
+
+/// A client's data from the parts a browser fetched (each one [[Pack.encode]] wrote).
+pub fn Data.install(move parts: Vec<Vec<u8>>) -> Data fails { BadData } {
+    let pack = Pack.new()
+    while parts.try_remove(0) is .Some(part) { pack.merge(Pack.decode(part)?)? }
+    if pack.fingerprint(MAIN) is .None { fail BadData { why: "data pack: part `$MAIN` is missing" } }
+    Data.new(pack)
+}
+
+// ---- Asking ----
+
+/// Have file `path` `need` as soon: a lazy file a browser does not hold yet is fetched (by what takes the
+/// [[Data.requests]]: the client's loader) and, asked for `Now` or `Soon`, held and readable once it has
+/// [[Data.arrive]]d; asked for `Later`, only warmed into the browser's cache ([[Data.warmed]]), never readable until
+/// it is asked for sooner. A file is asked for once, when the need for it appears: the loader sees it through,
+/// fetching it again itself if it cannot be had ([[Data.refused]]). Asking for a file held already, one asked for as
+/// soon already, one warmed already (`Later`), or one the data does not have, does nothing; asking sooner for one
+/// waiting to be fetched again only makes it as urgent when it is.
+pub fn Data.request(mut d: Data, path: str, need: Need) { d.ask(path, need, false) }
+
+/// Have file `path` `need` as soon, as [[Data.request]] does, but not held: once it has arrived its bytes are
+/// handed to the first [[Data.take]] and dropped, never readable otherwise (unless something [[Data.request]]s it
+/// too: then it is held). What a reader that copies a heavy file elsewhere (to the GPU) asks for. Asking for it
+/// again while it waits to be taken does nothing; once taken, it is fetched again.
+pub fn Data.request_once(mut d: Data, path: str, need: Need) { d.ask(path, need, true) }
+
+priv fn Data.ask(mut d: Data, path: str, need: Need, once: bool) {
+    let .Some(at) = pack_place(d.pack, path) else { return }
+    if pack_here_at(d.pack, at) is .Some(_) { return }
+    if !once {
+        d.wishes[at].once = false
+    } else if d.wishes[at].kept is .Some(_) {
+        return
+    } else if d.wishes[at].need is .None {
+        d.wishes[at].once = true
+    }
+    if need == .Later && d.wishes[at].warmed { return }
+    let was = d.wishes[at].need
+    if was is .Some(was) { if was <= need { return } }
+    d.wishes[at].need = .Some(need)
+    if need == .Later {
+        d.warm.push(at)
+        return
+    }
+    if was is .None || was == .Some(.Later) { d.sooner.push(at) }
+    if d.wishes[at].failures == 0 { d.fresh.push(at) }
+}
+
+/// The files to fetch now, `now_ms` on the loader's clock, the most urgent first: those asked for `Now` or `Soon`
+/// since this was last called, and those that could not be had whose wait is over ([[Data.refused]]), each once at
+/// the soonest it was asked for; then, while no file asked for sooner is on its way and none is being warmed, the
+/// next file asked for only `Later` (in the order asked): one at a time, the next once this one is
+/// [[Data.warmed]].
+pub fn Data.requests(mut d: Data, now_ms: f64) -> Vec<Request> {
+    let out: Vec<Request> = []
+    for (at, need) in d.due(now_ms) {
+        if pack_url_at(d.pack, at) is .Some(url) { out.push(Request { path: pack_path(d.pack, at), url, need }) }
+    }
+    out
+}
+
+priv fn Data.due(mut d: Data, now_ms: f64) -> Vec<(u64, Need)> {
+    let due = std.mem.take(mut d.fresh)
+    for at in d.failed {
+        if d.wishes[at].again is .Some(when) && when <= now_ms {
+            d.wishes[at].again = .None
+            due.push(at)
+        }
+    }
+    due.sort()
+    due.dedup()
+    let out: Vec<(u64, Need)> = []
+    for need in [Need.Now, .Soon, .Later] {
+        for at in due { if d.wishes[at].need == .Some(need) { out.push((at, need)) } }
+    }
+    let sooner = d.sooner.any({ at => d.wishes[at].again is .None })
+    while d.warming is .None && !sooner && d.warm_next < d.warm.len() {
+        let at = d.warm[d.warm_next]
+        d.warm_next += 1
+        if d.wishes[at].need == .Some(.Later) {
+            d.warming = .Some(at)
+            out.push((at, .Later))
+        }
+    }
+    if d.warm_next == d.warm.len() {
+        d.warm.clear()
+        d.warm_next = 0
+    }
+    out
+}
+
+// ---- What came of it ----
+
+/// File `path`, fetched ([[Data.requests]]): readable from now on, or, asked for only once
+/// ([[Data.request_once]]), there to be [[Data.take]]n; counted among the [[Data.arrivals]] either way. Refused if
+/// it is no lazy file, or not the version the data names (the server's data changed since this was installed).
+pub fn Data.arrive(mut d: Data, path: str, move bytes: Vec<u8>) fails { BadData } {
+    let at = pack_fetched(d.pack, path, bytes)?
+    if d.wishes[at].once {
+        d.wishes[at].once = false
+        d.wishes[at].kept = .Some(bytes)
+    } else {
+        pack_keep(mut d.pack, at, bytes)
+    }
+    d.wishes[at].need = .None
+    d.wishes[at].failures = 0
+    d.wishes[at].again = .None
+    d.sooner.retain({ other => other != at })
+    d.failed.retain({ other => other != at })
+    if d.warming == .Some(at) { d.warming = .None }
+    d.arrived += 1
+}
+
+/// Lazy file `path`, handed to the loader `Later` ([[Data.requests]]), is in the browser's cache now (or could not
+/// be had: a warm is tried once, or not at all on a connection that saves data): its bytes are not kept, it is not
+/// readable, and asking for it `Later` again fetches nothing; asked for sooner, it is fetched again (from that
+/// cache) and held. The next file asked for `Later` may go out. One asked for sooner while it was being warmed is
+/// still had as asked.
+pub fn Data.warmed(mut d: Data, path: str) {
+    let .Some(at) = pack_place(d.pack, path) else { return }
+    if d.warming == .Some(at) { d.warming = .None }
+    if d.wishes[at].need == .Some(.Later) {
+        d.wishes[at].need = .None
+        d.wishes[at].warmed = true
+    }
+}
+
+/// File `path`, asked for `Now` or `Soon`, could not be had at `now_ms` on the loader's clock (the server not
+/// reached, an error, bytes that are not it; a warm that fails is [[Data.warmed]] instead): it stays wanted, and
+/// the loader fetches it again itself once [[RETRY_MS]] have passed ([[Data.requests]]), twice as long after each
+/// failure in a row, up to [[RETRY_MAX_MS]]. Asking for it meanwhile fetches nothing sooner, so however often its
+/// readers ask, a file that keeps failing is fetched a few times a minute at most.
+pub fn Data.refused(mut d: Data, path: str, now_ms: f64) {
+    let .Some(at) = pack_place(d.pack, path) else { return }
+    if d.wishes[at].need is .None { return }
+    if d.wishes[at].failures == 0 { d.failed.push(at) }
+    d.wishes[at].failures += 1
+    let wait = RETRY_MS
+    for _ in 1..std.num.min(d.wishes[at].failures, 16) { wait *= 2.0 }
+    d.wishes[at].again = .Some(now_ms + std.num.min(wait, RETRY_MAX_MS))
+}
+
+/// The bytes of file `path`, handed over and not kept: those of a file asked for once ([[Data.request_once]]) that
+/// has arrived, once (then they are gone, and asking for it once again fetches it again); a copy of a file held;
+/// else nothing yet.
+pub fn Data.take(mut d: Data, path: str) -> Option<Vec<u8>> {
+    let .Some(at) = pack_place(d.pack, path) else { return .None }
+    if d.wishes[at].kept.take() is .Some(kept) { return .Some(kept) }
+    match pack_here_at(d.pack, at) { .Some(bytes) => .Some(bytes.to_vec()), .None => .None }
+}
+
+/// How many files have arrived so far ([[Data.arrive]], held or there to be taken; never one only warmed): what a
+/// reader waiting on one compares with the count it last saw, to look again only once something has arrived rather
+/// than every frame.
+pub fn Data.arrivals(d: Data) -> u64 { d.arrived }
+
+/// Everything asked for, had from the data directory at once: what fetches for a client that is no browser. What
+/// was asked for `Later` is not read, as a browser does not hold it.
+pub fn Data.fetch(mut d: Data) needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    loop {
+        let due = d.due(std.f64.INFINITY)
+        if due.len() == 0 { return }
+        for (at, need) in due {
+            let path = pack_path(d.pack, at)
+            if need == .Later { d.warmed(path) } else { d.arrive(path, d.pack.load(path)?)? }
+        }
+    }
+}

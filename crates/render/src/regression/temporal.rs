@@ -345,10 +345,7 @@ fn off_it_holds_nothing() {
     draw(&mut renderer, &frame(&models));
     assert!(renderer.temporal.is_none() && renderer.targets.temporal.is_none());
     assert!(renderer.moved.runs.is_empty());
-    assert!(
-        renderer.skin.as_ref().is_none_or(|s| std::ptr::eq(s.vertices()[0], s.vertices()[1])),
-        "one skinned buffer"
-    );
+    assert!(renderer.skin.as_ref().is_none_or(|skin| skin.held().0 == 1), "one skinned buffer");
     let off = renderer.footprint();
     // On, and off again: the same footprint as never on.
     if let Some(build) = renderer.change_settings(Settings { temporal: true, ..base() }) {

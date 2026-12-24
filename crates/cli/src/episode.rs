@@ -131,7 +131,7 @@ fn replay<G: Observed>(args: &EpisodeArgs, id: u64, episode: Option<&Value>) -> 
     let tick_of = |key: &str| episode.and_then(|e| e.get(key)).and_then(Value::as_u64);
     let from = args.from.or_else(|| tick_of("started").map(|t| t.saturating_sub(1))).unwrap_or(start).clamp(start, end);
     let to =
-        args.to.or_else(|| tick_of("ended").map(|t| t + AFTER * G::TICK_HZ as u64)).unwrap_or(end).clamp(from, end);
+        args.to.or_else(|| tick_of("ended").map(|t| t.saturating_add(AFTER * G::TICK_HZ as u64))).unwrap_or(end).clamp(from, end);
     let mut partition = run.state_at(from).map_err(|e| e.to_string())?;
     let mut chronicle = Chronicle::default();
     chronicler.observe(partition.world(), &mut chronicle);

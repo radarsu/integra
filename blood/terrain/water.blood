@@ -1,0 +1,441 @@
+/// Where water goes and where it stays.
+///
+/// **Priority flood** ([[drainage]]; Barnes et al.): starting from the map's edge, where water leaves, the
+/// lowest unvisited sample is always visited next and raised to at least the level of the sample it was
+/// reached from. Every hollow ends up filled to exactly the height where it would spill, and the visiting
+/// order is a drainage order: each sample drains towards the one that reached it, which also routes flow
+/// across flat lakes. From that:
+///
+/// - **flow**: the area each sample drains, which marks valleys and streams;
+/// - **shore**: the signed distance to the nearest waterline.
+///
+/// **Lakes** fill and spill ([[fill_and_spill]]): from every pit (a sample lower than all its neighbours),
+/// water rises sample by sample, always over the lowest edge of what it covers, until the next step would run
+/// downhill (it spills there) or off the map. A lake that rises into another at the same level merges with it.
+/// A lake reaching its share of the map (`max_fraction`) stops rising, the way a closed basin evaporates below
+/// its rim. Lakes too small or shallow to keep water dry out.
+namespace ig.terrain
+
+/// One body of standing water.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Lake {
+    /// Height of the surface, metres.
+    pub level: f32
+    /// Surface area, m².
+    pub area: f32
+    /// Deepest point below the surface, metres.
+    pub depth: f32
+    /// Mean position of its samples, world `(x, z)`.
+    pub centre: ig.math.Vec2
+    pub samples: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Hydrology {
+    /// Per sample: 0 on dry ground, otherwise the lake's index + 1.
+    pub lake: Grid<u16>
+    pub lakes: Vec<Lake>
+    /// Per sample: area drained through it, m².
+    pub flow: Grid<f32>
+    /// Per sample: signed distance to the waterline, metres (positive on land, negative in water; very large on
+    /// a map without water).
+    pub shore: Grid<f32>
+}
+
+/// Distance reported on maps without any water.
+pub const FAR: f32 = 1e6
+/// The most lakes a map may have: they are numbered from 1 in 16 bits.
+priv const MOST_LAKES: u64 = 65534
+
+/// Where water goes and stays on `ground`: its hollows' lakes, its sea, a river's pools and the streams' (each
+/// pool one more lake, taking its samples from any lake filled there).
+pub fn Hydrology.of(ground: Heightfield, water: Water, river: Option<River>, streams: Option<Network>) -> Hydrology {
+    let flow = ground.heights.drainage(ground.frame.cell * ground.frame.cell, .None).flow
+    let lakes = fill_and_spill(ground, water)
+    if water.sea is .Some(level) { lakes.add_sea(ground, level) }
+    if river is .Some(r) { lakes = lakes.with_pools(ground, r.pools, r.levels) }
+    if streams is .Some(s) { lakes = lakes.with_pools(ground, s.pools, s.levels) }
+    let shore = lakes.shore(ground.frame.cell)
+    Hydrology { lake: lakes.at, lakes: lakes.all, flow, shore }
+}
+
+/// Lakes by sample.
+priv struct Lakes {
+    /// Per sample: 0 on dry ground, otherwise the lake's index + 1.
+    at: Grid<u16>
+    all: Vec<Lake>
+    /// Whether each rose to its rim and spills on (false: it stopped at its share of the map, its water
+    /// evaporating).
+    spills: Vec<bool>
+}
+
+/// A lake's extent as its samples are counted in.
+@derive(Copy, Default)
+priv struct Extent {
+    samples: u32 = 0
+    floor: f32 = std.f32.MAX
+    x: f64 = 0.0
+    z: f64 = 0.0
+}
+
+priv fn Extent.take(mut e: Extent, ground: Heightfield, index: u64) {
+    let (i, j) = ground.heights.coords(index)
+    let at = ground.frame.position(i, j)
+    e.samples += 1
+    e.floor = min(e.floor, ground.heights.data[index])
+    e.x += at.x.to_f64()
+    e.z += at.y.to_f64()
+}
+
+/// The lake of this extent, its water at `level`.
+priv fn Extent.lake(e: Extent, level: f32, cell: f32) -> Lake {
+    let n = e.samples.to_f64()
+    Lake {
+        level, area: e.samples.to_f32() * (cell * cell), depth: level - e.floor,
+        centre: ig.math.vec2((e.x / n).to_f32(), (e.z / n).to_f32()), samples: e.samples,
+    }
+}
+
+/// The signed distance to the waterline at every sample.
+priv fn Lakes.shore(l: Lakes, cell: f32) -> Grid<f32> {
+    let nx = l.at.nx
+    let nz = l.at.nz
+    if l.all.is_empty() { return Grid.filled(nx, nz, FAR) }
+    let to_water = distance(nx, nz, l.at.data.map({ id => id != 0 }), cell)
+    let to_land = distance(nx, nz, l.at.data.map({ id => id == 0 }), cell)
+    let half = cell * 0.5
+    let shore = Vec.from_fn(l.at.len(), { k => if l.at.data[k] != 0 { -(to_land[k] - half) } else { to_water[k] - half } })
+    Grid { nx, nz, data: shore }
+}
+
+/// Add the sea at `level`: every dry sample below it reached from the map's edge through samples below it, as
+/// one lake.
+priv fn Lakes.add_sea(mut l: Lakes, ground: Heightfield, level: f32) {
+    let h = ground.heights
+    let id = l.all.len().to_u16() + 1
+    let stack: Vec<u64> = []
+    for index in 0..h.len() {
+        if h.on_edge(index) && l.at.data[index] == 0 && h.data[index] < level {
+            l.at.data[index] = id
+            stack.push(index)
+        }
+    }
+    let samples: u32 = 0
+    let depth: f32 = 0.0
+    let sum = ig.math.Vec2.ZERO
+    while stack.try_pop() is .Some(index) {
+        let (i, j) = h.coords(index)
+        samples += 1
+        depth = max(depth, level - h.data[index])
+        sum = sum.add(ground.frame.position(i, j))
+        h.around4(index, { next =>
+            if l.at.data[next] == 0 && h.data[next] < level {
+                l.at.data[next] = id
+                stack.push(next)
+            }
+        })
+    }
+    if samples > 0 {
+        let cell = ground.frame.cell
+        let n = samples.to_f32()
+        l.all.push(Lake { level, area: n * cell * cell, depth, centre: ig.math.vec2(sum.x / n, sum.y / n), samples })
+    }
+}
+
+/// The lakes with a river's or the streams' pools (`pools`: per sample, 0 or a pool's index + 1 into `levels`)
+/// laid over them: every sample of a pool is that pool's, lakes left with no samples are dropped, and every lake
+/// is measured again.
+priv fn Lakes.with_pools(l: Lakes, ground: Heightfield, pools: Grid<u16>, levels: Vec<f32>) -> Lakes {
+    let known = l.all.len()
+    let label = Vec.from_fn(pools.len(), { k =>
+        if pools.data[k] != 0 { known + pools.data[k].to_u64() } else { l.at.data[k].to_u64() }
+    })
+    let extents: Vec<Extent> = Vec.filled(known + levels.len() + 1, Extent {})
+    for k in 0..label.len() { if label[k] != 0 { extents[label[k]].take(ground, k) } }
+    let number: Vec<u16> = Vec.filled(extents.len(), 0)
+    let all: Vec<Lake> = []
+    for id in 1..extents.len() {
+        if extents[id].samples == 0 || all.len() >= MOST_LAKES { continue }
+        let level = if id <= known { l.all[id - 1].level } else { levels[id - known - 1] }
+        all.push(extents[id].lake(level, ground.frame.cell))
+        number[id] = all.len().to_u16()
+    }
+    Lakes { at: Grid { nx: pools.nx, nz: pools.nz, data: label.map({ id => number[id] }) }, all, spills: [] }
+}
+
+/// Whether a sample lies on the map's border.
+@inline
+pub fn Grid.on_edge<T>(g: Grid<T>, index: u64) -> bool {
+    let (i, j) = g.coords(index)
+    i == 0 || j == 0 || i == g.nx - 1 || j == g.nz - 1
+}
+
+/// Samples waiting to be visited, lowest first (the least index of equals): a binary heap of heights' order keys
+/// over their samples, each pair in one word.
+priv struct Queue { heap: Vec<u64> = [] }
+
+@inline priv fn queue_key(height: f32, index: u64) -> u64 { (order_key(height).to_u64() << 32) | index }
+
+@inline
+priv fn queue_push(mut q: Queue, height: f32, index: u64) {
+    let key = queue_key(height, index)
+    let at = q.heap.len()
+    q.heap.push(key)
+    while at > 0 {
+        let up = (at - 1) / 2
+        if q.heap[up] <= key { break }
+        q.heap[at] = q.heap[up]
+        at = up
+    }
+    q.heap[at] = key
+}
+
+/// The lowest sample waiting.
+@inline
+priv fn queue_pop(mut q: Queue) -> Option<u64> {
+    let .Some(last) = q.heap.try_pop() else { return .None }
+    let n = q.heap.len()
+    if n == 0 { return .Some(last & 0xffff_ffff) }
+    let least = q.heap[0]
+    // The hole left at the top goes down to a leaf by the lesser child, and the last key up from there: it
+    // came from the bottom and nearly always belongs there.
+    let at: u64 = 0
+    let down: u64 = 1
+    while down + 1 < n {
+        if q.heap[down + 1] < q.heap[down] { down += 1 }
+        q.heap[at] = q.heap[down]
+        at = down
+        down = 2 * at + 1
+    }
+    if down < n {
+        q.heap[at] = q.heap[down]
+        at = down
+    }
+    while at > 0 {
+        let up = (at - 1) / 2
+        if q.heap[up] <= last { break }
+        q.heap[at] = q.heap[up]
+        at = up
+    }
+    q.heap[at] = last
+    .Some(least & 0xffff_ffff)
+}
+
+/// No lake.
+priv const NOBODY: u32 = 0xffff_ffff
+/// Levels this close count as one water surface, metres.
+priv const SAME_LEVEL: f32 = 1e-4
+
+/// One growing lake while filling.
+priv struct Filling {
+    level: f32
+    cells: Vec<u64>
+    /// Merged into another (whose index this is), or still its own.
+    merged: Option<u64> = .None
+    /// Whether it rose to its rim and spills on (rather than stopping at its share of the map).
+    spills: bool = false
+}
+
+/// Every lake being filled, and whose each sample is.
+priv struct Fills {
+    all: Vec<Filling> = []
+    owner: Vec<u32>
+    /// The last lake each sample was put on the edge of.
+    queued: Vec<u32>
+}
+
+/// The lake that `id` has merged into, itself if none.
+priv fn Fills.root(f: Fills, id: u64) -> u64 {
+    let at = id
+    while f.all[at].merged is .Some(next) { at = next }
+    at
+}
+
+/// Put the samples round `cell` on the edge of lake `id`, each by the height water must reach to cover it (the
+/// ground, or another lake's surface).
+priv fn Fills.edge(mut f: Fills, id: u64, cell: u64, heights: Grid<f32>, mut edge: Queue) {
+    let own = id.to_u32()
+    heights.around8(cell, { next, _length =>
+        if f.owner[next] != own && f.queued[next] != own {
+            f.queued[next] = own
+            let height = heights.data[next]
+            if f.owner[next] != NOBODY { height = max(height, f.all[f.root(f.owner[next].to_u64())].level) }
+            queue_push(mut edge, height, next)
+        }
+    })
+}
+
+/// Fill the hollow whose lowest sample is `pit`, up to where it spills or to `most` samples.
+priv fn Fills.fill(mut f: Fills, pit: u64, heights: Grid<f32>, most: u64) {
+    let id = f.all.len()
+    f.all.push(Filling { level: heights.data[pit], cells: [pit].to_vec() })
+    f.owner[pit] = id.to_u32()
+    let edge = Queue {}
+    f.edge(id, pit, heights, mut edge)
+    while queue_pop(mut edge) is .Some(next) {
+        let owner = f.owner[next].to_u64()
+        if owner == id { continue }
+        let level = f.all[id].level
+        if owner != NOBODY.to_u64() {
+            // Another lake's water: its surface is the height here.
+            let other = f.root(owner)
+            if f.all[other].level < level - SAME_LEVEL {
+                f.all[id].spills = true
+                return
+            }
+            // Risen to a neighbour's surface: one lake from here on.
+            f.all[id].level = max(level, f.all[other].level)
+            let cells = std.mem.take(mut f.all[other].cells)
+            f.all[other].merged = .Some(id)
+            for c in cells { f.owner[c] = id.to_u32() }
+            for c in cells { f.edge(id, c, heights, mut edge) }
+            f.all[id].cells.append_move(move cells)
+        } else {
+            if heights.on_edge(next) || heights.data[next] < level {
+                f.all[id].spills = true
+                return
+            }
+            f.all[id].level = heights.data[next]
+            f.all[id].cells.push(next)
+            f.owner[next] = id.to_u32()
+            // As large as it may grow, it evaporates as fast as it fills.
+            if f.all[id].cells.len() < most { f.edge(id, next, heights, mut edge) }
+        }
+        if f.all[id].cells.len() >= most { return }
+    }
+}
+
+/// The samples lower than all their neighbours (the least index of equals), lowest first.
+priv fn Grid.pits(heights: Grid<f32>) -> Vec<u64> {
+    let h = heights.data
+    let nx = heights.nx
+    let keys: Vec<u64> = []
+    for j in 1..heights.nz - 1 {
+        for i in 1..nx - 1 {
+            let k = j * nx + i
+            let own = h[k]
+            // The neighbours before it must be higher; those after may be as low.
+            if own < h[k - 1] && own <= h[k + 1] && own < h[k - nx] && own <= h[k + nx] && own < h[k - nx - 1]
+                && own < h[k - nx + 1] && own <= h[k + nx - 1] && own <= h[k + nx + 1] {
+                keys.push(queue_key(own, k))
+            }
+        }
+    }
+    keys.sort_u64()
+    keys.map({ key => key & 0xffff_ffff })
+}
+
+/// Lakes by fill-and-spill from every pit.
+priv fn fill_and_spill(ground: Heightfield, water: Water) -> Lakes {
+    let heights = ground.heights
+    let n = heights.len()
+    let most = std.num.max((water.max_fraction * n.to_f32()).to_u64(), 1)
+    let fills = Fills { owner: Vec.filled(n, NOBODY), queued: Vec.filled(n, NOBODY) }
+    for pit in heights.pits() { if fills.owner[pit] == NOBODY { fills.fill(pit, heights, most) } }
+
+    let lakes = Lakes { at: Grid.filled(heights.nx, heights.nz, 0u16), all: [], spills: [] }
+    for f in fills.all {
+        if f.merged is .Some(_) || lakes.all.len() >= MOST_LAKES { continue }
+        let extent = Extent {}
+        for c in f.cells { if heights.data[c] < f.level { extent.take(ground, c) } }
+        if extent.samples == 0 { continue }
+        let lake = extent.lake(f.level, ground.frame.cell)
+        if lake.area < water.min_area || lake.depth < water.min_depth { continue }
+        lakes.all.push(lake)
+        lakes.spills.push(f.spills)
+        for c in f.cells { if heights.data[c] < f.level { lakes.at.data[c] = lakes.all.len().to_u16() } }
+    }
+    lakes
+}
+
+/// Carry distances on from the samples of `d` where they are known: the least over all ways to each from one of them, by
+/// steps of `side` to the four samples sharing an edge with one and of `diagonal` to those at its corners (a two-pass
+/// chamfer: with √2 between the two, at most about 8% over Euclidean).
+priv fn spread_distance(mut d: [f32], nx: u64, side: f32, diagonal: f32) {
+    let nz = d.len() / nx
+    for j in 0..nz {
+        for i in 0..nx {
+            let k = j * nx + i
+            let v = d[k]
+            if i > 0 { v = min(v, d[k - 1] + side) }
+            if j > 0 {
+                v = min(v, d[k - nx] + side)
+                if i > 0 { v = min(v, d[k - nx - 1] + diagonal) }
+                if i + 1 < nx { v = min(v, d[k - nx + 1] + diagonal) }
+            }
+            d[k] = v
+        }
+    }
+    for b in 1..=nz {
+        let j = nz - b
+        for a in 1..=nx {
+            let i = nx - a
+            let k = j * nx + i
+            let v = d[k]
+            if i + 1 < nx { v = min(v, d[k + 1] + side) }
+            if j + 1 < nz {
+                v = min(v, d[k + nx] + side)
+                if i + 1 < nx { v = min(v, d[k + nx + 1] + diagonal) }
+                if i > 0 && !ig.math.fault("terrain.distance_skips_back_diagonal") { v = min(v, d[k + nx - 1] + diagonal) }
+            }
+            d[k] = v
+        }
+    }
+}
+
+/// Distance from every sample to the nearest source sample, metres ([[spread_distance]]).
+pub fn distance(nx: u64, nz: u64, sources: Vec<bool>, cell: f32) -> Vec<f32> {
+    let d: Vec<f32> = Vec.from_fn(nx * nz, { k => if sources[k] { 0.0 } else { FAR } })
+    spread_distance(mut d, nx, 1.0, SQRT_2)
+    for v in mut d { v = if v >= FAR { FAR } else { v * cell } }
+    d
+}
+
+/// How water drains over a grid of heights: every hollow filled to where it spills.
+pub struct Drainage {
+    /// The visiting order of a priority flood from the edge: every sample after the one its water runs to.
+    pub order: Vec<u32>
+    /// Where each sample's water runs (itself on the edge).
+    pub parent: Vec<u32>
+    /// The heights with every hollow filled to its spill point.
+    pub filled: Vec<f32>
+    /// The area each sample drains, m².
+    pub flow: Grid<f32>
+}
+
+/// **Priority flood** from the edge of `heights` and its `sinks` (samples where water stays: lakes kept below
+/// their spill points), and the area each sample drains (`cell_area` a sample) passed down its order.
+pub fn Grid.drainage(heights: Grid<f32>, cell_area: f32, sinks: Option<Grid<u16>>) -> Drainage {
+    let n = heights.len()
+    let filled = heights.data.clone()
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let parent = Vec.from_fn(n, { k => k.to_u32() })
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let waiting = Queue {}
+    for index in 0..n {
+        if heights.on_edge(index) || (sinks is .Some(s) && s.data[index] != 0) {
+            visited[index] = true
+            queue_push(mut waiting, filled[index], index)
+        }
+    }
+    while queue_pop(mut waiting) is .Some(index) {
+        order.push(index.to_u32())
+        let level = filled[index]
+        heights.around8(index, { next, _length =>
+            if !visited[next] {
+                visited[next] = true
+                let height = max(heights.data[next], level)
+                filled[next] = height
+                parent[next] = index.to_u32()
+                queue_push(mut waiting, height, next)
+            }
+        })
+    }
+    let flow = Grid.filled(heights.nx, heights.nz, cell_area)
+    for k in 1..=n {
+        let index = order[n - k].to_u64()
+        let down = parent[index].to_u64()
+        if down != index { flow.data[down] += flow.data[index] }
+    }
+    Drainage { order, parent, filled, flow }
+}

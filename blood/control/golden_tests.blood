@@ -1,0 +1,328 @@
+/// What the Rust control plane (`oracle/control`) answers and pushes when it is asked the same: thousands of things
+/// in an order that is drawn, of a fleet of a few nodes and players.
+///
+/// The script steers clear of where this one differs on purpose: several partitions waiting at once for more than one
+/// node to take them, and a node that registers again while a place it holds is moving.
+namespace ig.control
+
+priv const PLACES: [str; 10] = [
+    "Leaf", "leaf", "Mist", "Pine", "battle-1", "battle-2", "square", "kept-100", "Oak-2", "../x",
+]
+priv const PLAYERS: [str; 4] = ["rowan", "kaede", "hazel", "sage"]
+
+/// The engine's toy game, as far as a control plane asks: the village, but for its name, its words and the places it
+/// keeps.
+priv fn toy() -> ControlGame {
+    let game = village()
+    game.name = "toy"
+    game.check_profile = .Some(is_toy_look)
+    game.check_record = .Some(is_toy_record)
+    game.instances = [InstanceMaker { make: toy_instance }]
+    game
+}
+
+priv fn is_toy_look(profile: ig.kernel.Profile) -> Result<(), str> {
+    if is_colour(profile).is_ok() { .Ok(()) } else { .Err("a toy look is one of $COLOURS colours and nothing else") }
+}
+
+priv fn is_toy_record(record: ig.kernel.Record) -> Result<(), str> {
+    let n = record.bytes.len()
+    if n == 0 || n == 8 { .Ok(()) } else { .Err("a toy record is a count of 8 bytes, not $n") }
+}
+
+/// Battles below 100, kept places from there on.
+priv fn toy_instance(name: str) -> Option<ig.kernel.Instance> {
+    let keep = name.starts_with("kept-")
+    if !keep && !name.starts_with("battle-") { return .None }
+    let seed = (try std.text.parse_u64(name[(if keep { 5u64 } else { 7 })..])).ok()?
+    if keep == (seed >= 100) { .Some(ig.kernel.Instance { level: LEVEL, seed, keep }) } else { .None }
+}
+
+priv fn toy_config(db: Option<str> = .None) -> ControlConfig {
+    let config = village_config(db)
+    config.build.game = "toy"
+    config.max_characters = 4
+    config.max_founded = 6
+    config.lease = 1_000_000 * SECOND
+    config.grace = 0
+    config.follow = 0
+    config
+}
+
+priv fn toy_node(its_region: str, n: u16) -> ig.cluster.NodeInfo {
+    let info = node_info(its_region, n)
+    info.build.game = "toy"
+    info
+}
+
+priv struct ScriptNode { id: ig.cluster.NodeId, n: u32 }
+priv struct ScriptLease { node: ig.cluster.NodeId, name: str, epoch: ig.kernel.Epoch }
+
+priv linear struct Script {
+    draws: ig.math.Rng
+    realm: Realm
+    nodes: Vec<ScriptNode>
+    leases: Vec<ScriptLease>
+    /// The places told to move and not let go of yet.
+    moving: Vec<str>
+    claims: Vec<(str, ig.kernel.Epoch)>
+    h: ig.math.Fnv64
+}
+
+priv const NOTHING_SAID: [u8; 1] = [0xEE]
+
+pub fn Script.flag(mut s: Script) -> bool { s.draws.below(2) == 1 }
+pub fn Script.pick(mut s: Script, n: u64) -> u64 { s.draws.below(n.to_u32()).to_u64() }
+pub fn Script.place(mut s: Script) -> str { PLACES[s.pick(10)] }
+pub fn Script.account(mut s: Script) -> str { PLAYERS[s.pick(4)] }
+pub fn Script.identity(mut s: Script) -> u64 { 1 + s.pick(14) }
+pub fn Script.origin(mut s: Script) -> ig.kernel.Origin { from_region(s.pick(3).to_u16()) }
+pub fn Script.node(mut s: Script) -> Option<ig.cluster.NodeId> {
+    if s.nodes.len() == 0 { .None } else { .Some(s.nodes[s.pick(s.nodes.len())].id) }
+}
+
+/// `kept` in an order that is not the clock's, and without its times.
+priv fn without_time(kept: Vec<ig.cluster.Kept>) -> Vec<ig.cluster.Kept> {
+    let all = kept.clone()
+    all.sort_by { a, b => a.id.cmp(b.id) }
+    for i in 0..all.len() {
+        all[i].created = std.num.min(all[i].created, 1)
+        all[i].played = std.num.min(all[i].played, 1)
+    }
+    all
+}
+
+pub fn Script.ask(mut s: Script, from: Option<ig.cluster.NodeId>, request: ig.cluster.ControlRequest)
+    -> Option<ig.cluster.ControlReply> needs { ControlHost } fails { std.os.Errno } {
+    let reply = s.realm.control.answer(from, request, s.realm.now)?
+    match reply {
+        .Some(reply) => {
+            let plain: ig.cluster.ControlReply = match reply {
+                .Characters(kept) => .Characters(without_time(kept)),
+                .Character(kept) => .Character(without_time([kept.clone()])[0].clone()),
+                _ => reply.clone(),
+            }
+            s.h.write(ig.protocol.encode(plain))
+        },
+        .None => s.h.write(NOTHING_SAID),
+    }
+    reply
+}
+
+/// Takes what every node was told.
+pub fn Script.heed(mut s: Script, is_registering: bool) {
+    for i in 0..s.nodes.len() {
+        let node = s.nodes[i].id
+        for push in s.realm.pushed(node) {
+            let whose: [u8; 1] = [i.to_u8()]
+            s.h.write(whose)
+            s.h.write(ig.protocol.encode(push))
+            match push {
+                .Host { spec } => s.leases.push(ScriptLease { node, name: spec.name.clone(), epoch: spec.epoch }),
+                .Unhost { partition, .. } => if is_registering {
+                    s.leases.retain { one => one.node != node || one.name != partition }
+                } else {
+                    s.moving.push(partition.clone())
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+pub fn Script.register(mut s: Script) needs { ControlHost } fails { std.os.Errno } {
+    if s.moving.len() > 0 { return }
+    let n = s.draws.below(4)
+    let hosting: Vec<(str, ig.kernel.Epoch)> = []
+    let old: Option<ig.cluster.NodeId> = .None
+    for node in s.nodes { if node.n == n { old = .Some(node.id) } }
+    if old is .Some(old) {
+        s.nodes.retain { node => node.id != old }
+        for one in s.leases { if one.node == old { hosting.push((one.name.clone(), one.epoch)) } }
+        s.leases.retain { one => one.node != old }
+        if hosting.len() > 0 && s.flag() { let _ = (try hosting.remove(s.pick(hosting.len()))) }
+    } else if s.flag() {
+        hosting.push(("battle-9", no_epoch(s.pick(40))))
+    }
+    let info = toy_node(if n < 2 { "eu" } else { "us" }, n.to_u16())
+    let reply = s.ask(.None, .Register { node: info, hosting: hosting.clone() })?
+    let .Some(.Registered { node: id, .. }) = reply else { assert false; return }
+    s.nodes.push(ScriptNode { id, n })
+    for one in hosting { s.leases.push(ScriptLease { node: id, name: one.0.clone(), epoch: one.1 }) }
+    s.heed(true)
+}
+
+pub fn Script.unhost(mut s: Script) needs { ControlHost } fails { std.os.Errno } {
+    if s.leases.len() == 0 { return }
+    let at = s.pick(s.leases.len())
+    if s.moving.len() > 0 {
+        let i = s.leases.len()
+        while i > 0 {
+            i -= 1
+            if s.leases[i].name == s.moving[0] { at = i }
+        }
+    }
+    let (node, name, epoch) = (s.leases[at].node, s.leases[at].name.clone(), s.leases[at].epoch)
+    let _ = (try s.leases.remove(at))
+    s.moving.retain { one => one != name }
+    let _ = s.ask(.Some(node), .Unhosted { partition: name, epoch })?
+}
+
+pub fn Script.report(mut s: Script) needs { ControlHost } fails { std.os.Errno } {
+    let .Some(from) = s.node() else { return }
+    let partitions: Vec<ig.cluster.PartitionReport> = []
+    for i in 0..s.leases.len() {
+        if s.leases[i].node != from { continue }
+        let one = ig.cluster.PartitionReport { name: s.leases[i].name.clone(), epoch: s.leases[i].epoch }
+        if s.flag() { continue }
+        if !s.flag() {
+            let many = s.pick(4)
+            let its = [s.identity() for _ in 0..many]
+            its.sort()
+            its.dedup()
+            one.homes = .Some(its)
+        }
+        if !s.flag() { one.listing = .Some("{\"mark\":${s.pick(9)}}") }
+        if !s.flag() { one.vacancies = .Some(if s.pick(3) == 0 { .None } else { .Some(s.draws.below(4)) }) }
+        if !s.flag() {
+            let some = s.draws.below(3)
+            one.present = .Some(some * s.draws.below(8))
+        }
+        partitions.push(move one)
+    }
+    let _ = s.ask(.Some(from), .Report { partitions })?
+}
+
+pub fn Script.records(mut s: Script) needs { ControlHost } fails { std.os.Errno } {
+    let writes: Vec<ig.cluster.RecordWrite> = []
+    for _ in 0..1 + s.pick(3) {
+        let claim = if s.claims.len() == 0 { no_epoch(1) } else { s.claims[s.pick(s.claims.len())].1 }
+        let look = colour(s.pick(11))
+        let profile: Option<ig.kernel.Profile> = if s.flag() { .Some(look) } else { .None }
+        let seq = s.pick(6)
+        let identity = s.identity()
+        let byte = s.pick(256).to_u8()
+        writes.push(ig.cluster.RecordWrite {
+            identity, claim, seq, record: ig.kernel.Record { bytes: [byte for _ in 0..8] }, profile,
+        })
+    }
+    let from = s.node()
+    let _ = s.ask(from, .Records { writes })?
+}
+
+pub fn Script.step(mut s: Script) needs { ControlHost } fails { std.os.Errno } {
+    let from = s.node()
+    let what = s.pick(32)
+    if what < 2 {
+        s.register()?
+        return
+    }
+    let request: Option<ig.cluster.ControlRequest> = .None
+    match what {
+        2 | 3 => s.unhost()?,
+        4 => if s.leases.len() > 0 {
+            let at = s.pick(s.leases.len())
+            let (node, partition, epoch) = (s.leases[at].node, s.leases[at].name.clone(), s.leases[at].epoch)
+            let _ = s.ask(.Some(node), .Hosted { partition, epoch })?
+        },
+        5 | 6 | 7 | 8 | 9 => s.report()?,
+        10 | 11 | 12 | 13 | 14 => {
+            let identity = s.identity()
+            let kin: Vec<u64> = if s.flag() { [s.identity()] } else { [] }
+            let wanted: Option<str> = if s.flag() { .Some(s.place()) } else { .None }
+            let found = s.flag()
+            request = .Some(.Route { identity, kin, wanted, found, settle: s.pick(4) == 0 })
+        },
+        15 | 16 => {
+            let (place, account) = (s.place(), s.account())
+            let by = ig.cluster.Founder { identity: s.identity(), name: std.text.ascii_upper_str(account), account }
+            request = .Some(.Found { request: place, founder: by, origin: s.origin() })
+        },
+        17 => {
+            let partition = "battle-${s.pick(4)}"
+            let seed = s.pick(9)
+            request = .Some(.Place { partition, level: LEVEL, seed, keep: false, origin: s.origin() })
+        },
+        18 | 19 | 20 => {
+            let account = s.account()
+            let character = s.identity()
+            let reply = s.ask(from, .Claim { account: account.clone(), character, origin: s.origin() })?
+            if reply is .Some(.Claimed(claimed)) { s.claims.push((account, claimed.claim)) }
+        },
+        21 => if s.claims.len() > 0 {
+            let (account, claim) = s.claims[s.pick(s.claims.len())].clone()
+            request = .Some(.Release { account, claim })
+        },
+        22 => s.records()?,
+        23 => if s.pick(3) > 0 {
+            let account = s.account()
+            let name = "${std.text.ascii_upper_str(account)}${s.pick(5)}"
+            request = .Some(.CreateCharacter { account, name, profile: colour(1), record: ig.kernel.Record {} })
+        } else {
+            let account = s.account()
+            request = .Some(.DeleteCharacter { account, character: s.identity() })
+        },
+        24 => {
+            let one = s.identity()
+            request = .Some(.Held { identities: [one, s.identity()] })
+        },
+        25 => request = .Some(.Listing),
+        26 => request = .Some(.Fleet),
+        27 => request = .Some(.SayHome { account: s.account(), text: " hello\tthere " }),
+        28 => {
+            let partition = s.place()
+            let regions: [str; 3] = ["eu", "us", "mars"]
+            request = .Some(.Move { partition, r#region: regions[s.pick(3)].clone() })
+        },
+        29 => request = .Some(.Locate { partition: s.place() }),
+        30 => s.realm.control.sweep(s.realm.now),
+        _ => if s.flag() { request = .Some(.Characters { account: s.account() }) } else {
+            let actor = ig.kernel.ActorId { raw: s.draws.below(9) }
+            let key = s.pick(9)
+            let episode = ig.cluster.Shown {
+                key, partition: "battle-1", live: s.flag(), began: 5, seconds: 6,
+                participants: [ig.kernel.Participant { actor, identity: 3, name: "R", side: 1 }],
+                notable: true, about: "a fight", watchers: 2,
+            }
+            let _ = s.ask(from, .Showing { episodes: [episode] })?
+            request = .Some(.Episodes)
+        },
+    }
+    if request is .Some(request) { let _ = s.ask(from, request)? }
+    s.heed(false)
+}
+
+/// The players have their accounts.
+priv fn Script.enlist(mut s: Script) needs { ControlHost } fails { std.os.Errno } {
+    for name in PLAYERS { assert signed(s.realm.sign(register_as(name))?).id > 0 }
+}
+
+priv fn Script.close(move s: Script) needs { std.sys.Fs } {
+    let Script { realm, .. } = move s
+    realm.close()
+}
+
+/// Asks `steps` things drawn from `seed`: the hash of all that was said, and its last digits after each eighth.
+priv fn scripted(seed: u64, steps: u64) -> str needs { ControlHost } fails { OpenError, std.os.Errno } {
+    let now = Moment { at: 1000 * SECOND, unix: 1_700_000_000 }
+    let realm = Realm { control: Control.open(toy_config(), toy(), now)?, now }
+    let s = Script {
+        draws: ig.math.Rng.seeded(seed), realm, nodes: [], leases: [], moving: [], claims: [], h: ig.math.Fnv64 {},
+    }
+    defer s.close()
+    s.enlist()?
+    let marks = ""
+    for i in 0..steps {
+        s.step()?
+        if i % (steps / 8) == steps / 8 - 1 { marks.push(" ${std.text.fmt_hex_u64(s.h.hash & 0xFFFF, 4)}") }
+    }
+    "${ig.kernel.hex16(s.h.hash)}$marks"
+}
+
+test "whatever a fleet asks, all that is answered and pushed is what the Rust's answers and pushes" {
+    provide { LiveControl } {
+        assert scripted(1, 8_000)? == "f5ea5479d51dc23f 38ee 7f29 48a9 eb95 db0f 24f4 2335 c23f"
+        assert scripted(2, 8_000)? == "0d4714dd8d390bfa a059 fd88 3256 c056 e81a 74ea 28f5 0bfa"
+        assert scripted(3, 8_000)? == "573b13cc1cc3d2e7 2919 2b20 4fa3 3866 249a d0e2 1ab5 d2e7"
+    }
+}

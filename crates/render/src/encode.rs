@@ -59,21 +59,9 @@ impl Renderer {
         self.ensure_composites(format);
         self.profiler.mark("prepare");
         let plan = self.prepare(frame, [0.0, 0.0], !format.is_srgb(), 1.0, format.is_srgb(), false);
-        // An unchanged retained scene is not drawn again: its HDR image is composited as it is.
-        let key = self.scene_key(frame);
-        // (Not on the Flat path: what it drew straight to the output is gone.)
-        // (Nor under temporal anti-aliasing, whose samples move every frame.)
-        let reuse = key.is_some() && self.scene_key == key && !self.pipelines.want.flat && plan.temporal.is_none();
-        self.scene_key = key;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         self.profiler.begin();
-        if reuse {
-            self.encode_composite(&mut encoder, &plan, &view, format, true);
-        } else {
-            self.encode(&mut encoder, &plan, &view, format, true);
-            self.clouds_drawn(&plan);
-            self.temporal_drawn(&plan);
-        }
+        self.encode_frame(&mut encoder, &plan, &view, format);
         self.encode_ui(&mut encoder, &surface_view, self.format, frame.ui.as_ref());
         self.profiler.mark("finish");
         self.finish_profile(&mut encoder, &plan);
@@ -118,9 +106,7 @@ impl Renderer {
         let plan = self.prepare(frame, [0.0, 0.0], false, 1.0, true, false);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("draw") });
         self.profiler.begin();
-        self.encode(&mut encoder, &plan, &view, IMAGE_FORMAT, true);
-        self.clouds_drawn(&plan);
-        self.temporal_drawn(&plan);
+        self.encode_frame(&mut encoder, &plan, &view, IMAGE_FORMAT);
         // The picture's layers (`layers`): the world as it is now, and the UI alone over
         // transparent.
         if let Some(ui) = self.encode_world_layer(&mut encoder, &texture) {
@@ -150,6 +136,24 @@ impl Renderer {
         self.submitted_frames += 1;
         self.profiler.cpu_end(self.submitted_frames);
         Ok(())
+    }
+
+    /// Encode a frame of the picture's own into `target`: its scene drawn, or composited as the last
+    /// frame left it where the plan keeps it.
+    pub(crate) fn encode_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &Plan,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        if plan.kept {
+            self.encode_composite(encoder, plan, target, format, true);
+        } else {
+            self.encode(encoder, plan, target, format, true);
+            self.clouds_drawn(plan);
+            self.temporal_drawn(plan);
+        }
     }
 
     /// The frame `plan` was encoded: the clouds it marched are the next frame's history
@@ -449,7 +453,7 @@ impl Renderer {
         let skinned = self.skinned();
         for &slot in slots {
             let model = self.models[plan.slot_models[slot as usize]].as_ref().expect(UPLOADED);
-            bound.group(pass, 1, self.draw_group(), Some((slot as u64 * DRAW_STRIDE) as u32));
+            bound.group(pass, 1, self.draw_group(slot), Some((slot as u64 * DRAW_STRIDE) as u32));
             bound.group(pass, 2, &model.textures, None);
             bound.vertices(pass, 0, &model.vertices, 0, 0);
             bound.indices(pass, &model.indices, wgpu::IndexFormat::Uint32);
@@ -514,7 +518,7 @@ impl Renderer {
                 pass.set_pipeline(pipeline);
                 bound = true;
             }
-            pass.set_bind_group(1, self.draw_group(), &[(slot as u64 * DRAW_STRIDE) as u32]);
+            pass.set_bind_group(1, self.draw_group(slot), &[(slot as u64 * DRAW_STRIDE) as u32]);
             pass.set_bind_group(2, &model.textures, &[]);
             let share = if shadow { share[1] } else { share[0] };
             let segments = strands.points_for(share).saturating_sub(1) as u64;
@@ -530,11 +534,11 @@ impl Renderer {
         self.pipelines.want.skin && self.skin.is_some()
     }
 
-    /// The model pipelines' group 1: the draw uniform, with the skinned vertices when models are
-    /// skinned in the compute pass.
-    pub(crate) fn draw_group(&self) -> &wgpu::BindGroup {
+    /// The model pipelines' group 1 for draw slot `slot`: the draw uniform, with the skinned vertices
+    /// when models are skinned in the compute pass.
+    pub(crate) fn draw_group(&self, slot: u32) -> &wgpu::BindGroup {
         match &self.skin {
-            Some(skin) if self.pipelines.want.skin => skin.render_group(),
+            Some(skin) if self.pipelines.want.skin => skin.render_group(slot),
             _ => &self.draws.bind_group,
         }
     }

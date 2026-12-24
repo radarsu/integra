@@ -1,0 +1,953 @@
+/// The files an effect is written in, as they are read once [[expand]] has worked out their params and `use`s (a
+/// misspelt field is an error saying what was meant, never a silent default). A [[Library]] finds what they name.
+namespace ig.vfx
+
+/// `name`'s place among `names`, or that it is no such `what`.
+priv fn place_of(what: str, name: str, names: [str]) -> u64 fails { Wrong } {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    fail unknown(what, name, names)
+}
+
+/// How finely effects are drawn: the player's graphics setting (its preset's name: "low", "medium", "high", "max").
+@derive(Copy, Eq, Ord, Show, Form)
+pub enum Quality { Low, Medium, High, Max }
+
+pub const QUALITIES: [Quality; 4] = [.Low, .Medium, .High, .Max]
+priv const QUALITY_NAMES: [str; 4] = ["low", "medium", "high", "max"]
+
+/// Its name, as presets and files write it.
+pub fn Quality.name(q: Quality) -> str { QUALITY_NAMES[q.index()].clone() }
+pub fn Quality.index(q: Quality) -> u64 { match q { .Low => 0, .Medium => 1, .High => 2, .Max => 3 } }
+pub fn Quality.named(name: str) -> Quality fails { Wrong } {
+    QUALITIES[place_of("quality", name, QUALITY_NAMES)?]
+}
+
+/// The share of a layer of `role` drawn at this quality (0: left out; its particles thinned to the rest
+/// standing in for those dropped).
+pub fn Quality.keeps(q: Quality, role: Role) -> f32 {
+    match role {
+        .Gameplay => 1.0,
+        .Identity => match q { .Low => 0.6, .Medium => 0.85, _ => 1.0 },
+        .Cosmetic => match q { .Low => 0.0, .Medium => 0.5, _ => 1.0 },
+    }
+}
+
+/// Whether `decal` layers play at this quality (where the renderer draws decals at all), their stand-ins where
+/// not: from `Medium` up. Once any decal is drawn every pixel of the ground and the buildings near the eye looks
+/// through the decals' grid, which on the weak GPUs `Low` is for costs more than the effect itself (an Intel UHD
+/// at `Low`: 6.7 ms).
+pub fn Quality.draws_decals(q: Quality) -> bool { q != .Low }
+
+/// What a layer is for: what a lower quality may leave out.
+@derive(Copy, Eq, Show, Form)
+pub enum Role {
+    /// Never left out: what a player must see to play (a projectile's core, a burst's flash).
+    Gameplay,
+    /// What makes the effect itself: thinned at the lowest qualities.
+    Identity,
+    /// Richness: halved at medium, left out at the lowest.
+    Cosmetic,
+}
+
+/// From what is never left out to what is left out first.
+pub const ROLES: [Role; 3] = [.Gameplay, .Identity, .Cosmetic]
+priv const ROLE_NAMES: [str; 3] = ["gameplay", "identity", "cosmetic"]
+
+/// Its name, as files write it.
+pub fn Role.name(r: Role) -> str {
+    ROLE_NAMES[match r { .Gameplay => 0u64, .Identity => 1, .Cosmetic => 2 }].clone()
+}
+pub fn Role.named(name: str) -> Role fails { Wrong } { ROLES[place_of("role", name, ROLE_NAMES)?] }
+
+/// What a layer is for, as shares: a layer's `role` is one role (`"identity"`: all of it) or weights
+/// (`{ "gameplay": 1, "identity": 2, "cosmetic": 6 }`: a ninth of what it spawns is for play, two ninths make the
+/// effect itself, the rest is richness). Held so that the three add up to 1.
+///
+/// At a quality, an emitter spawns only the shares of the roles that quality draws at all (a role dropped is not
+/// there, as a layer of it would not be) and thins what it spawns to what those roles keep, the rest standing in
+/// ([[Roles.shares]]). A layer that is drawn whole or not at all (a ribbon, a mesh, a light, fog, a volume) is its
+/// highest role's ([[Roles.highest]]).
+@derive(Copy, Eq, Show)
+pub struct Roles { pub gameplay: f32 = 0.0, pub identity: f32 = 1.0, pub cosmetic: f32 = 0.0 }
+impl Default for Roles { fn default() -> Roles { Roles {} } }
+
+/// All of it `role`'s.
+pub fn Roles.of(role: Role) -> Roles {
+    match role {
+        .Gameplay => Roles { gameplay: 1.0, identity: 0.0 },
+        .Identity => Roles {},
+        .Cosmetic => Roles { identity: 0.0, cosmetic: 1.0 },
+    }
+}
+/// `role`'s share of it, 0..1.
+pub fn Roles.share(r: Roles, role: Role) -> f32 {
+    match role { .Gameplay => r.gameplay, .Identity => r.identity, .Cosmetic => r.cosmetic }
+}
+/// The role it is when it is one role's alone.
+pub fn Roles.single(r: Roles) -> Option<Role> {
+    for role in ROLES { if r.share(role) >= 1.0 - 1e-6 { return .Some(role) } }
+    .None
+}
+/// The highest role with a share of it: what a layer drawn whole or not at all is.
+pub fn Roles.highest(r: Roles) -> Role {
+    if r.gameplay > 0.0 { .Gameplay } else if r.identity > 0.0 || !(r.cosmetic > 0.0) { .Identity } else { .Cosmetic }
+}
+/// These shares with no role above `cap`: what is above it becomes `cap`'s (a `use` marked `cosmetic` demotes
+/// everything in it).
+pub fn Roles.at_most(r: Roles, cap: Role) -> Roles {
+    match cap {
+        .Gameplay => r,
+        .Identity => Roles { gameplay: 0.0, identity: r.gameplay + r.identity, cosmetic: r.cosmetic },
+        .Cosmetic => Roles.of(.Cosmetic),
+    }
+}
+
+/// What of a layer there is at a quality: the share that is there at all, and the share drawn.
+@derive(Copy, Eq, Show)
+pub struct Shares { pub present: f32, pub drawn: f32 }
+
+/// What of it there is at `quality` for an instance kept by `significance` (0..1): the share that is there at all
+/// (the roles the quality draws; with no significance, gameplay's alone), and the share drawn (each role's by what
+/// the quality keeps of it, identity's and cosmetic's by the significance too). An emitter spawns the first and
+/// thins it to the second.
+pub fn Roles.shares(r: Roles, quality: Quality, significance: f32) -> Shares {
+    let s = unit_of(significance)
+    let out = Shares { present: r.gameplay, drawn: r.gameplay }
+    for role in [Role.Identity, Role.Cosmetic] {
+        let keeps = quality.keeps(role)
+        if !(keeps > 0.0 && s > 0.0) { continue }
+        out.present += r.share(role)
+        out.drawn += r.share(role) * keeps * s
+    }
+    out
+}
+
+/// As a file writes it: a role's name, or the shares.
+pub fn Roles.json(r: Roles) -> Json {
+    if r.single() is .Some(role) { return Json.text(role.name()) }
+    let shares = Fields {}
+    for role in ROLES { if r.share(role) > 0.0 { shares.set(role.name(), Json.of(r.share(role).to_f64())) } }
+    .Object(shares)
+}
+
+pub fn Roles.read(v: Json) -> Roles fails { Wrong } {
+    match v {
+        .Text(name) => Roles.of(Role.named(name)?),
+        .Object(weights) => {
+            let r = Roles { identity: 0.0 }
+            for i in 0..weights.len() {
+                let name = weights.name(i)
+                let role = Role.named(name)?
+                let weight = weights.value(i).number() ?? -1.0
+                if !(weight >= 0.0) { fail Wrong { because: "`$name`: a weight, 0 or more" } }
+                match role {
+                    .Gameplay => r.gameplay = weight.to_f32(),
+                    .Identity => r.identity = weight.to_f32(),
+                    .Cosmetic => r.cosmetic = weight.to_f32(),
+                }
+            }
+            let sum = r.gameplay + r.identity + r.cosmetic
+            if !(sum > 0.0) { fail Wrong { because: "its shares add up to nothing" } }
+            Roles { gameplay: r.gameplay / sum, identity: r.identity / sum, cosmetic: r.cosmetic / sum }
+        },
+        _ => fail Wrong {
+            because: "a role (gameplay, identity, cosmetic) or shares ({ \"gameplay\": 1, \"cosmetic\": 3 })",
+        },
+    }
+}
+impl Form for Roles {
+    fn take(mut x: Roles, v: Json, mut trouble: Trouble) {
+        try { x = Roles.read(v)? } catch { wrong => trouble.say("", wrong) }
+    }
+    fn title(_like: Roles) -> str { "Roles" }
+    fn describe(_like: Roles, mut shape: Fields, mut defs: Fields) {
+        described(Role.Identity, mut defs)
+        shape = written_shape(ROLES_SHAPE)
+    }
+    fn written(_like: Roles) -> Option<Json> { .None }
+}
+
+/// What a layer may be drawn only without (`"without": "volumes"`, `"without": "fog"`): what it stands in for.
+@derive(Copy, Eq, Show)
+pub enum Without {
+    /// Where the renderer does not draw volumes: the stand-in for a `volume` layer.
+    Volumes,
+    /// Where the renderer does not draw fog (it has no volumetric light): the stand-in for a `fog` layer.
+    Fog,
+    /// Where the renderer does not simulate: the stand-in for what a simulated layer's events spawn, or for a
+    /// simulation's look.
+    Simulation,
+    /// Where the renderer draws no decals (below WebGPU): the stand-in for a `decal` layer (a disc mesh lying on
+    /// the ground).
+    Decals,
+}
+priv const WITHOUTS: [Without; 4] = [.Volumes, .Fog, .Simulation, .Decals]
+priv const WITHOUT_NAMES: [str; 4] = ["volumes", "fog", "simulation", "decals"]
+
+/// Its name, as files write it.
+pub fn Without.name(w: Without) -> str {
+    WITHOUT_NAMES[match w { .Volumes => 0u64, .Fog => 1, .Simulation => 2, .Decals => 3 }].clone()
+}
+pub fn Without.named(name: str) -> Without fails { Wrong } {
+    WITHOUTS[place_of("thing to be drawn `without`", name, WITHOUT_NAMES)?]
+}
+
+/// The fields every layer has, whatever its kind.
+pub const COMMON_FIELDS: [str; 12] = [
+    "name", "kind", "role", "start", "end", "period", "offset", "scale", "intensity", "at_least", "below", "without",
+]
+
+/// The kinds a layer is one of.
+pub const KINDS: [str; 8] = ["sprites", "ribbon", "mesh", "light", "fog", "volume", "debris", "decal"]
+
+/// One layer: the fields every kind has, and its `kind`'s own.
+pub struct LayerFile {
+    pub name: str
+    pub role: Roles
+    /// When it starts, seconds into the effect.
+    pub start: f32
+    /// When its window ends (emitters stop spawning; what they spawned lives on). Absent: the effect's end.
+    pub end: Option<f32>
+    /// Seconds its window's curves run over, again and again (a ribbon's `fade`, a mesh's `scale` and `alpha`, a
+    /// light's `intensity`, a volume's `glow`), instead of once over the window: how a layer that never ends (an
+    /// aura's) moves. Absent: once over its window, and a window that never ends reads them at 0. Not a `sprites`
+    /// layer's: its curves run over each particle's life.
+    pub period: Option<f32>
+    /// Where it is from the effect's origin, in the effect's frame, metres: x right, y up, z forward. A place, not
+    /// a size: an instance's scale and a `use`'s fitting move it, the layer's own `scale` does not (as a ribbon's
+    /// `to`).
+    pub offset: ig.math.Vec3
+    /// Its size, a multiple, as an instance's scale for this layer alone: every length of it (sizes, radii, widths,
+    /// lengths, wavelengths, speeds, how far it wanders, how far in front of the scene it softens, how far a
+    /// material is drawn out along a ribbon, how far a distortion bends). Not its times and rates (`life`, `drag`,
+    /// `spin_rate`, a path's seconds), not the world's own (`gravity`, the metres of `per_metre`), and not how much
+    /// of it there is (`alpha`, `glow`, a light's `intensity`, a fog's or a volume's `density`): those are
+    /// `intensity`'s. A mesh's or a volume's `scale` is a curve over its window, read by its kind.
+    pub scale: f32
+    /// Its brightness and how much of it there is, a multiple (as an instance's intensity). A light's `intensity`
+    /// is a curve over its window, read by its kind.
+    pub intensity: f32
+    /// Drawn at this quality and finer; only at qualities coarser than this; only where the renderer does not draw
+    /// this.
+    pub at_least: Option<Quality>
+    pub below: Option<Quality>
+    pub without: Option<Without>
+    /// Its `intensity` and its `scale` as formulas over the effect's number inputs (an `"=..."` naming one, kept
+    /// without its `=`; "" for none): worked out as it plays, times its kind's own (a light's `intensity` curve, a
+    /// mesh's or a volume's `scale` curve), which a formula written there stands in for.
+    pub intensity_by: str
+    pub scale_by: str
+    pub what: WhatFile
+}
+
+pub enum WhatFile {
+    Sprites(EmitterFile),
+    Ribbon(RibbonFile),
+    Mesh(MeshFile),
+    Light(LightFile),
+    Fog(FogFile),
+    Volume(VolumeFile),
+    Debris(DebrisFile),
+    Decal(DecalFile),
+}
+
+/// The field `key` of `map`, taken out of it.
+priv fn layer_field<T: Form + Default>(mut map: Fields, key: str) -> Option<T> fails { Wrong } {
+    let .Some(v) = map.take(key) else { return .None }
+    try { .Some(read_form(v)?) } catch { wrong => fail within("`$key`", wrong) }
+}
+priv fn layer_quality(mut map: Fields, key: str) -> Option<Quality> fails { Wrong } {
+    let name: Option<str> = layer_field(mut map, key)?
+    let .Some(name) = name else { return .None }
+    try { .Some(Quality.named(name)?) } catch { wrong => fail within("`$key`", wrong) }
+}
+/// A formula over the effect's inputs, taken out of `map` ("": there is none).
+priv fn layer_formula(mut map: Fields, key: str) -> str {
+    let source = ""
+    if map.get(key) is .Some(.Text(text)) && text.starts_with("=") { source = text[1..text.len()].clone() }
+    if source != "" { map.take(key) }
+    source
+}
+
+/// A layer read from its JSON (nothing left to work out in it). Its errors do not name it: whoever reads it does.
+pub fn LayerFile.read(layer: Fields) -> LayerFile fails { Wrong } {
+    let map = layer.clone()
+    let name: Option<str> = layer_field(mut map, "name")?
+    let kind: Option<str> = layer_field(mut map, "kind")?
+    let kind = kind ?? fail Wrong {
+        because: "it has no `kind` (sprites, ribbon, mesh, light, fog, volume, debris, decal)",
+    }
+    place_of("kind", kind, KINDS)?
+    let role: Option<Roles> = layer_field(mut map, "role")?
+    let start: Option<f32> = layer_field(mut map, "start")?
+    let end: Option<f32> = layer_field(mut map, "end")?
+    let period: Option<f32> = layer_field(mut map, "period")?
+    if period is .Some(p) {
+        if !(p > 0.0) { fail Wrong { because: "its `period` (seconds) must be above 0" } }
+        if kind == "sprites" {
+            fail Wrong {
+                because: folded("""
+                    a `sprites` layer has no `period`: its curves run over each particle's life, not over its window
+                """),
+            }
+        }
+    }
+    let offset: Option<ig.math.Vec3> = layer_field(mut map, "offset")?
+    // Formulas over the effect's inputs, whatever its kind: worked out as it plays (a light's intensity curve, a
+    // mesh's or a volume's scale curve, then 1).
+    let intensity_by = layer_formula(mut map, "intensity")
+    let scale_by = layer_formula(mut map, "scale")
+    if intensity_by != "" && kind == "light" { map.set("intensity", .Real(1.0)) }
+    // A mesh's and a volume's scale and a light's intensity are curves, their kind's own.
+    let scale: Option<f32> = .None
+    if kind != "mesh" && kind != "volume" { scale = layer_field(mut map, "scale")? }
+    let intensity: Option<f32> = .None
+    if kind != "light" { intensity = layer_field(mut map, "intensity")? }
+    if !((scale ?? 1.0) > 0.0) || !((intensity ?? 1.0) >= 0.0) {
+        fail Wrong { because: "its `scale` must be above 0 and its `intensity` 0 or more" }
+    }
+    let at_least = layer_quality(mut map, "at_least")?
+    let below = layer_quality(mut map, "below")?
+    if below is .Some(b) && (b == .Low || (at_least is .Some(a) && b <= a)) {
+        fail Wrong { because: "its `at_least` and `below` leave no quality to draw it at" }
+    }
+    let without: Option<str> = layer_field(mut map, "without")?
+    let without: Option<Without> = match without { .Some(n) => .Some(Without.named(n)?), .None => .None }
+    // A misspelt common field is among the kind's own by now: both are what was meant.
+    let own = map.names.clone()
+    let rest = Json.Object(map)
+    let what = try { WhatFile.read(kind, rest)? } catch {
+        wrong => {
+            let top = own.any { key => wrong.because.contains("unknown field `$key`") }
+            let common: Vec<str> = if top { [f.clone() for f in COMMON_FIELDS] } else { [] }
+            fail said(wrong, common)
+        },
+    }
+    LayerFile {
+        name: name ?? "", role: role ?? Roles {}, start: start ?? 0.0, end, period, offset: offset ?? ig.math.Vec3 {},
+        scale: scale ?? 1.0, intensity: intensity ?? 1.0, at_least, below, without, intensity_by, scale_by, what,
+    }
+}
+priv fn WhatFile.read(kind: str, v: Json) -> WhatFile fails { Wrong } {
+    match kind {
+        "sprites" => .Sprites(read_form(v)?),
+        "ribbon" => .Ribbon(read_form(v)?),
+        "mesh" => .Mesh(read_form(v)?),
+        "light" => .Light(read_form(v)?),
+        "fog" => .Fog(read_form(v)?),
+        "volume" => .Volume(read_form(v)?),
+        "debris" => .Debris(read_form(v)?),
+        _ => .Decal(read_form(v)?),
+    }
+}
+
+priv const GREY: ig.math.Vec3 = ig.math.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+priv const SMOKE: ig.math.Vec3 = ig.math.Vec3 { x: 0.6, y: 0.6, z: 0.6 }
+priv const EMBERS: ig.math.Vec3 = ig.math.Vec3 { x: 1.0, y: 0.32, z: 0.06 }
+
+/// `"kind": "sprites"`: an emitter of flipbook frames or procedural sprites, each moving in closed
+/// form with its size, alpha, colour, glow and erosion over its life.
+@derive(Default, Form)
+pub struct EmitterFile {
+    /// A flipbook by name (`data/vfx/textures/<name>.json`)...
+    pub book: Option<str> = .None
+    /// ...or a procedural sprite: glow, puff, spark, ring, drop, ripple (soft particles), or
+    /// flame, smoke, ember, blaze, bolt, arc, bubble, shard (the elements' effect sprites), or
+    /// none (nothing but its `trail`).
+    pub sprite: Option<str> = .None
+    pub spawn: SpawnFile = SpawnFile {}
+    /// Seconds each lives.
+    pub life: Range
+    pub shape: ShapeFile = ShapeFile {}
+    pub velocity: VelocityFile = VelocityFile {}
+    /// Metres per second squared, in the world (negative y falls). The world's own: no `scale`
+    /// changes it, so what is thrown further by a bigger effect still falls as fast.
+    pub gravity: ig.math.Vec3 = ig.math.Vec3 {}
+    /// How fast its speed dies away, per second: towards the air's, which moves with the wind as
+    /// much as its `wind` says.
+    pub drag: f32 = 0.0
+    /// How much of the wind blowing where it plays (`Instance.wind`) the air it is in moves
+    /// with, 0..1 (absent: none, still air): its `drag` carries it towards that (smoke, dust,
+    /// leaves leaning and drifting downwind). It needs a `drag`: what has none flies through the
+    /// air untouched.
+    pub wind: f32 = 0.0
+    /// A wander: how far (metres) and how fast (per second).
+    pub turbulence: ig.math.Vec2 = ig.math.Vec2 {}
+    /// Curling air: divergence-free eddies `[strength, scale, evolve]`: about `strength` metres a
+    /// second, eddies `scale` metres across, changing `evolve` times a second. In closed form a
+    /// particle rides the eddy it was born in as it turns over, never faster than `strength`
+    /// (smoke that curls at every quality: loops about `scale / 2π` across, so a bigger `scale`
+    /// curls wider); a simulated one rides it as a `curl` flow.
+    pub curl: ig.math.Vec3 = ig.math.Vec3 {}
+    /// Degrees a second it turns about the effect's up through where it was spawned (a vortex).
+    pub orbit: f32 = 0.0
+    /// How fast it is drawn back towards where it was spawned, per second (gathering).
+    pub attract: f32 = 0.0
+    /// Its radius (half width), metres, over its life...
+    pub size: Curve = .Constant(1.0)
+    /// ...times this, picked for each.
+    pub size_random: Range = Range { least: 1.0, most: 1.0 }
+    /// How much of it there is over its life.
+    pub alpha: Curve = .Constant(1.0)
+    /// Its colour over its life: a procedural sprite's colour (any gradient), or a flipbook's
+    /// smoke albedo at its birth and its death (at most two colours: its fire's colours are its
+    /// `ramp`).
+    pub color: Gradient = Gradient.of(GREY)
+    /// The ramp a flipbook's hot gas glows through (`data/vfx/ramps.json`).
+    pub ramp: Option<str> = .None
+    /// How brightly it glows over its life (a flipbook through its ramp; a procedural sprite as its
+    /// own light).
+    pub glow: Curve = .Constant(0.0)
+    /// How much of a flipbook is eaten away over its life.
+    pub erosion: Curve = .Constant(0.0)
+    /// A flipbook's frames: "life" (spread over its life) or a rate (frames a second, from a
+    /// random frame of a looped book).
+    pub frames: FramesFile = .Life
+    /// How lit by the scene its smoke is, 0..1.
+    pub lit: Option<f32> = .None
+    /// How far in front of the scene a flipbook fades in, metres (absent: by its size).
+    pub soft: Option<f32> = .None
+    /// Lying flat on the ground (facing up).
+    pub flat: bool = false
+    /// Degrees it starts turned...
+    pub spin: Range = Range {}
+    /// ...and degrees a second it turns.
+    pub spin_rate: Range = Range {}
+    /// Drawn longer along its velocity, seconds of travel (sparks, streaks).
+    pub stretch: f32 = 0.0
+    /// A procedural sprite's own parameter (its core, how ragged); on a liquid book, how dense the
+    /// liquid is: 0 clear water (the default), 1 one that hides what is behind it (blood, mud).
+    pub param: Option<f32> = .None
+    /// Held by the effect: what it spawned goes when the effect is let go (a shot's heart, gone as
+    /// it strikes) rather than living out its life.
+    pub held: bool = false
+    /// Riding with the effect: its particles are placed from where the effect's origin is now
+    /// rather than from where it was when they were spawned (a shot's heart, an aura's flames).
+    pub attached: bool = false
+    /// A distortion (heat over a fire, a warp): its flipbook's frames show nothing of their own
+    /// but bend what is behind them by their opacity's slopes, this many metres (as seen at their
+    /// depth) for every whole it rises over a metre (`ig.render.VfxSprite.distorting`;
+    /// drawn only where the renderer's distortion is on). Needs a `book`. Sized with the layer:
+    /// one twice as big bends the light twice as far across a rise twice as wide.
+    pub distort: Option<f32> = .None
+    /// A ribbon along each particle's own past path (an explosion's streamers, a firework's
+    /// tails). A procedural sprite's only.
+    pub trail: Option<TrailFile> = .None
+    /// Its particles kept and stepped where the renderer simulates (`ig.vfx.Sim`): colliding,
+    /// resting, carried by flow, spawning other layers' particles where they hit or die. Where it
+    /// does not, it plays in closed form as if it had none. Not a `gameplay` layer's.
+    pub simulate: Option<SimulateFile> = .None
+}
+
+/// How many an emitter spawns, and when.
+@derive(Default, Form)
+pub struct SpawnFile {
+    /// How many at its window's start.
+    pub burst: u32 = 0
+    /// How many a second through its window: a number, or an `"=..."` over the effect's number
+    /// inputs, worked out as it plays (`"=24 * progress"`: thicker as a channel runs).
+    pub rate: AmountFile = .Fixed(0.0)
+    /// How many a metre the effect's origin travels (the world's metres: no `scale` changes it).
+    pub per_metre: f32 = 0.0
+    /// The most alive at once (0: as many as spawned).
+    pub most: u32 = 0
+}
+
+/// Where an emitter's particles are born.
+@derive(Default, Form)
+pub struct ShapeFile {
+    /// point, sphere, disc (flat, facing up), ring (its rim), cone (from its apex), line (along
+    /// forward), box (through a box of `size`: flat, a floor; thin, a sheet), path (along where
+    /// the effect's origin was over the last `length` seconds).
+    pub kind: Option<str> = .None
+    /// Metres.
+    pub radius: f32 = 0.0
+    /// A cone's half angle, degrees.
+    pub angle: f32 = 0.0
+    /// A line's length, metres; a path's, seconds of where the effect's origin was.
+    pub length: f32 = 0.0
+    /// A box's size across (x), up (y) and along (z) the effect's frame, metres, centred on the
+    /// layer's place: `[4, 0, 3]` a floor, `[3, 2, 0]` a sheet facing forward.
+    pub size: ig.math.Vec3 = ig.math.Vec3 {}
+    /// Spawned on its surface rather than through it.
+    pub surface: bool = false
+    /// A `sphere`'s burst laid evenly over it (a golden spiral by each one's place in the burst,
+    /// turned by the instance's seed) rather than at random, without clumps and gaps: a
+    /// firework's stars. Expanded on the CPU.
+    pub even: bool = false
+    /// On the body the effect plays on (`ig.vfx.Surroundings`): `surface` (its whole skin) or `bones` (the
+    /// skin the `bones` named move); `radius` metres out from the skin along its normal. An emitter's
+    /// only; `kind` is then left out.
+    pub body: Option<str> = .None
+    /// The bones a `bones` body shape spawns on (the character's own names: `hand.l`, `forearm.r`).
+    pub bones: Vec<str> = []
+}
+
+/// How an emitter's particles set off.
+@derive(Default, Form)
+pub struct VelocityFile {
+    /// Metres a second.
+    pub speed: Range = Range {}
+    /// outward (from the shape's middle), up, down, forward, back, random, or [x, y, z] in the
+    /// effect's frame.
+    pub direction: Option<Json> = .None
+    /// Degrees it strays from that, at most.
+    pub spread: f32 = 0.0
+    /// How much of the origin's own velocity it carries, 0..1.
+    pub inherit: f32 = 0.0
+}
+
+/// A particle's trail: a ribbon along where it has been over the last `length` seconds (never
+/// before its birth), with a ribbon's material.
+@derive(Default, Form)
+pub struct TrailFile {
+    /// Seconds of its path it trails.
+    pub length: f32
+    /// How many pieces it is drawn in.
+    pub segments: u32 = 8
+    /// Its width from its head (0) to its tail (1), a multiple of the particle's diameter.
+    pub width: Curve = .Even([1.0, 0.0])
+    /// How much of it there is from its head to its tail, times the particle's own alpha.
+    pub alpha: Curve = .Even([1.0, 0.0])
+    /// What its material's light is multiplied by.
+    pub color: PaintFile = PaintFile {}
+    /// Material units a metre along it at the layer's authored size (u is the distance the
+    /// particle has travelled): drawn out with the layer's size, as its width is.
+    pub u_scale: f32 = 1.0
+    pub material: MaterialFile
+}
+
+/// `"kind": "ribbon"`: a strip along where the effect's origin was, or from it to somewhere, with
+/// a scrolling, eroding material.
+@derive(Default, Form)
+pub struct RibbonFile {
+    /// path (where the origin was over the last `length` seconds), wave (that path, swaying side
+    /// to side: a serpent), helix (coiling round it), line (straight from the origin to the
+    /// target), arc (to the target as lightning goes: jagged, re-rolled, forked).
+    pub source: str = "path"
+    /// Seconds of the path it trails; a line's or an arc's length, metres, where there is no
+    /// target and no `to`.
+    pub length: f32 = 0.5
+    /// How many pieces it is drawn in.
+    pub segments: u32 = 24
+    /// A wave's or a helix's reach from the path, metres; an arc's stray from its line, metres.
+    pub amplitude: f32 = 0.0
+    /// A wave's up-and-down reach from the path, metres, at half its side-to-side rate (a serpent
+    /// rising and dipping as it sways). Absent: 0.35 of its `amplitude`.
+    pub rise: Option<f32> = .None
+    /// A wave's or a helix's wavelength, metres along; the metres between an arc's kinks.
+    pub wavelength: f32 = 1.0
+    /// How fast a wave or a helix travels, waves a second; how many times a second an arc is
+    /// re-rolled (0: it keeps its shape).
+    pub speed: f32 = 0.0
+    /// A wave's or a helix's phase (0..1, so ribbons alike sway apart); what an arc's shape is
+    /// rolled from (arcs alike with phases apart differ).
+    pub phase: f32 = 0.0
+    /// How many thinner, dimmer forks leave an arc.
+    pub branches: u32 = 0
+    /// Where a line or an arc ends, metres in the effect's frame from its origin (a bolt from the
+    /// sky: `offset` above, `to` the ground). Absent: the instance's target, or `length` metres
+    /// along forward. A place, as `offset` is: an instance's scale and a `use`'s fitting move it,
+    /// the layer's own `scale` does not.
+    pub to: Option<ig.math.Vec3> = .None
+    /// Width (metres) along it, from its head (0) to its tail (1).
+    pub width: Curve = .Constant(1.0)
+    /// How much of it there is along it, head to tail.
+    pub alpha: Curve = .Constant(1.0)
+    /// How much of it there is over its window.
+    pub fade: Option<Curve> = .None
+    /// What its material's light is multiplied by.
+    pub color: PaintFile = PaintFile {}
+    /// Material units a metre along it at the layer's authored size: drawn out with the layer's
+    /// size, as its width is, so its pattern keeps its shape.
+    pub u_scale: f32 = 1.0
+    /// Lying flat (facing up) rather than facing the eye.
+    pub flat: bool = false
+    pub material: MaterialFile
+    /// A distortion: its material's amount bends what is behind it, this strength (as an
+    /// emitter's `distort`, sized with the layer as that is); its ramp and light are not drawn.
+    pub distort: Option<f32> = .None
+}
+
+/// `"kind": "mesh"`: a parametric shape placed in the effect's frame, growing, spinning and
+/// revealed over its window, with a material.
+@derive(Default, Form)
+pub struct MeshFile {
+    /// sphere, tube, band, dome, spiral, disc, crescent (`ig.render.VfxShape`).
+    pub shape: str
+    /// The shape's own four numbers, as `ig.render.VfxShape` says.
+    pub params: Option<ig.math.Vec4> = .None
+    /// Its size over its window (a multiple of `dimensions`).
+    pub scale: Curve = .Constant(1.0)
+    /// Its size along x, y, z of its own space, metres.
+    pub dimensions: ig.math.Vec3 = WHITE
+    /// Degrees it is turned about x, y, z in the effect's frame (y, then x, then z).
+    pub rotation: ig.math.Vec3 = ig.math.Vec3 {}
+    /// Degrees a second it turns about its own y.
+    pub spin: f32 = 0.0
+    /// Upright in the world (y up) rather than in the effect's frame.
+    pub upright: bool = false
+    /// What its material's light is multiplied by.
+    pub color: PaintFile = PaintFile {}
+    /// How much of it there is over its window.
+    pub alpha: Curve = .Constant(1.0)
+    /// The share of its u drawn over its window: from, to.
+    pub reveal: Option<Reveal> = .None
+    pub material: MaterialFile
+    /// A distortion (a shockwave's front, a portal's ripples): its material's amount bends what
+    /// is behind it, this strength (as an emitter's `distort`, sized with the mesh as that is);
+    /// its ramp and light are not drawn.
+    pub distort: Option<f32> = .None
+}
+
+/// `"kind": "light"`: a point light over its window.
+@derive(Default, Form)
+pub struct LightFile {
+    pub color: PaintFile = PaintFile {}
+    /// Over its window, as a multiple of `color` at 1 m.
+    pub intensity: Curve
+    /// Metres where it has faded, over its window.
+    pub radius: Curve
+    /// How much it flickers, 0..1.
+    pub flicker: f32 = 0.0
+}
+
+/// `"kind": "decal"`: a mark projected onto the ground where the effect meets it, and onto what
+/// stands there (`ig.render.Decal`): a scorch glowing with embers as it cools, fissures,
+/// frost, a wet patch, a splatter. Laid on the ground under its place (the ground whoever plays it says:
+/// `Instance.ground`), round, turned by its seed. Drawn only where the renderer draws decals
+/// (WebGPU): give it a stand-in beside it marked `"without": "decals"`.
+@derive(Default, Form)
+pub struct DecalFile {
+    /// scorch, fissures, frost, wet, splatter (`ig.vfx.MARKS`).
+    pub mark: str
+    /// Metres from its middle to its ragged rim, over its window.
+    pub radius: Curve
+    /// How much of it there is over its window (0..1): how it comes, holds and goes.
+    pub opacity: Curve = .Constant(1.0)
+    /// Its colour: a scorch's char, what fissures' walls or wet ground darken to, frost's ice, a splatter's liquid.
+    /// Absent: its mark's own.
+    pub color: Option<Color> = .None
+    /// How brightly it glows from within over its window (a scorch's embers, light down fissures),
+    /// a multiple of `glow_color`; as it falls the glow draws in to the mark's heart. Frost, a
+    /// wet patch and a splatter give off no light.
+    pub glow: Curve = .Constant(0.0)
+    /// The light it glows with (HDR: a black body's temperature reads as embers).
+    pub glow_color: Color = Color { rgb: EMBERS }
+    /// Degrees it is turned about the up, picked by its seed for each instance.
+    pub rotation: Range = Range { least: 0.0, most: 360.0 }
+    /// How far it reaches through what it lies on, metres either side of the ground under it
+    /// (sized with it). Absent: half its radius, and at least 0.3 m.
+    pub depth: Option<f32> = .None
+    /// Where the ground is, metres up from the effect's origin (negative: below it), where
+    /// whoever plays it gives no ground (as a `debris` layer's).
+    pub ground: f32 = 0.0
+    /// How far under its place the ground may be for it to be laid there, metres (sized with
+    /// it): a burst in the air leaves no mark.
+    pub reach: f32 = 2.0
+}
+
+/// `"kind": "fog"`: a body of fog filling the air over the layer's window
+/// (`ig.render.FogBlob`): a smoke screen, a dust storm, a fire wall's glowing heat. Drawn
+/// only where the renderer's volumetric light is on (the finest qualities): give it a stand-in
+/// beside it marked `"without": "fog"`.
+@derive(Default, Form)
+pub struct FogFile {
+    /// Metres it fills round its place, over its window.
+    pub radius: Curve
+    /// How much light it takes out a metre at its heart, over its window (1: a metre lets a third
+    /// through).
+    pub density: Curve
+    /// What it scatters of the light falling on it.
+    pub albedo: Color = Color { rgb: SMOKE }
+    /// The light it gives off a metre at its heart (HDR)...
+    pub emission: Color = Color { rgb: ig.math.Vec3 {} }
+    /// ...times this, over its window.
+    pub glow: Curve = .Constant(1.0)
+    /// 0..1: how much it is broken up into billows.
+    pub noise: f32 = 0.5
+}
+
+/// `"kind": "volume"`: a body of gas marched through for every pixel it covers
+/// (`ig.render.VfxVolume`): the heart of a burst, a breath of fire, a cloud of smoke. It has
+/// depth: seen rightly from every side and from inside. Drawn only where the renderer draws
+/// volumes (the finest qualities): give it a stand-in beside it marked `"without": "volumes"`.
+@derive(Default, Form)
+pub struct VolumeFile {
+    /// ball (thickest at its heart); column (a pillar along its own y); cone (its apex at the
+    /// layer's `offset`, opening along the effect's forward: a breath of fire); ring (lying flat:
+    /// a shockwave's dust).
+    pub shape: str
+    /// Its half extents along x, y, z of its own space, metres. A cone's: its far end's radius
+    /// across, its far end's radius up, its length.
+    pub dimensions: ig.math.Vec3 = WHITE
+    /// A column's top's radius as a share of its foot's (absent: 1, straight); a cone's apex's
+    /// radius as a share of its far end's (absent: 0.15); a ring's tube's thickness as a share of
+    /// its radius (absent: 0.25). A ball has none.
+    pub taper: Option<f32> = .None
+    /// Its size over its window (a multiple of `dimensions`).
+    pub scale: Curve = .Constant(1.0)
+    /// Degrees it is turned about x, y, z in the effect's frame (y, then x, then z).
+    pub rotation: ig.math.Vec3 = ig.math.Vec3 {}
+    /// Upright in the world (y up) rather than in the effect's frame.
+    pub upright: bool = false
+    /// How much light its smoke takes out a metre at its heart, over its window (1: a metre lets a
+    /// third through; 0: fire only).
+    pub density: Curve = .Constant(1.0)
+    /// What its smoke scatters of the light falling on it.
+    pub albedo: Color = Color { rgb: GREY }
+    /// The ramp its hot gas glows through (needed where it has `glow`).
+    pub ramp: Option<str> = .None
+    /// How brightly its hot gas glows over its window, a multiple of the ramp's light (0: cold
+    /// smoke).
+    pub glow: Curve = .Constant(0.0)
+    /// 0..1 over its window: how much of it is hot (0: only its very heart, 1: out to its skin).
+    pub heat: Curve = .Constant(0.5)
+    pub noise: VolumeNoiseFile = VolumeNoiseFile {}
+    /// 0..1 over its window: how much of it is eaten away (a cloud thinning out as it dies).
+    pub erosion: Curve = .Constant(0.0)
+    /// How its noise drifts through it, units of its own space a second (rising: +y). A cone's:
+    /// across, along it away from its apex (the way its gas travels: the breath leaving the
+    /// mouth), up.
+    pub flow: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 0.3, z: 0.0 }
+    /// Degrees a second its noise turns about its own y (a vortex).
+    pub swirl: f32 = 0.0
+    /// 0..1: how softly it thins towards its skin (0: of a piece to its skin, 1: thinning all the
+    /// way from its heart).
+    pub edge: f32 = 0.6
+    /// 0..1 over its window: how hollow it is (0 solid, 0.8 a thin skin: a blast's front).
+    pub hollow: Curve = .Constant(0.0)
+    /// 0..1 over its window: how much of its heat a column's or a cone's gas has lost by its far
+    /// end, the way its `flow` sends it (0: as hot all along; 1: cold there, dark smoke leaving a
+    /// flame).
+    pub cool: Curve = .Constant(0.0)
+    /// 0..1 over its window: how much a column or a cone breaks up the way its gas travels (0: the
+    /// same all along; 1: of a piece and smooth where it comes from, a jet, its billows growing
+    /// along it, torn into separate tongues by its far end).
+    pub thin: Curve = .Constant(0.0)
+    /// 0..1 over its window: how ragged it is, its surface torn by finer noise and its wisps (a
+    /// low `noise.billow`) drawn into sharp filaments (0: rounded; 1: licking tongues, streaming
+    /// threads of energy).
+    pub ragged: Curve = .Constant(0.0)
+    /// 0..1 over its window: the radius (a share of its own) of a core at its hottest and densest
+    /// whatever its `heat` and however `hollow` it is: an orb's blinding heart, the bright axis of
+    /// a jet where it comes from (0: none).
+    pub core: Curve = .Constant(0.0)
+}
+
+/// The noise that breaks a volume up.
+@derive(Default, Form, Eq)
+pub struct VolumeNoiseFile {
+    /// How many billows lie across its radius.
+    pub scale: f32 = 2.0
+    /// 0..1, their kind: 0 wisps and streaks, 1 rounded billows (a cauliflower).
+    pub billow: f32 = 0.7
+    /// 0..1: how much the noise is turned over on itself.
+    pub warp: f32 = 0.3
+}
+
+/// What a ribbon, a mesh or a trail shows: a channel of a mask texture scrolling over it, turned
+/// into light by a ramp, eroded and distorted by a second channel.
+@derive(Default, Form)
+pub struct MaterialFile {
+    /// A texture by name, and its channel by name (or 0..3).
+    pub texture: str
+    pub channel: Option<Json> = .None
+    /// How fast it scrolls along u and v, a second.
+    pub scroll: ig.math.Vec2 = ig.math.Vec2 {}
+    /// How many times it repeats along u and v.
+    pub tiling: ig.math.Vec2 = ig.math.Vec2 { x: 1.0, y: 1.0 }
+    pub distort: Option<SecondFile> = .None
+    /// The ramp its amount glows through (absent only for a distortion's).
+    pub ramp: Option<str> = .None
+    /// How bright it is, a multiple of the ramp's light.
+    pub intensity: f32 = 1.0
+    /// How much it hides what is behind it (0: light added; 1: an over-composite).
+    pub opacity: f32 = 0.0
+    /// How much of it is eaten away, 0..1.
+    pub erosion: f32 = 0.0
+    /// Softness towards its edges across (0 hard .. 1 from the middle).
+    pub edge: f32 = 0.5
+    /// Fade along u, a power (0: none).
+    pub fade: f32 = 0.0
+    /// Brighter where seen edge on, a power (0: none; negative: where seen face on, thinning to
+    /// nothing at its outline: a distortion's lens).
+    pub rim: f32 = 0.0
+    /// Only its side facing the eye is drawn.
+    pub one_sided: bool = false
+    /// 0..1: how much of it is a body lit by the scene rather than a glow (0, the default: its
+    /// ramp's light alone; 1: its `color` an albedo lit by the sun through its shadows, the sky
+    /// and the local lights, by its normal, its ramp drawing nothing): a rock shell, an ice spike,
+    /// a sheet of water, a mud wave (`ig.render.VfxMaterial.lit`).
+    pub lit: f32 = 0.0
+    /// How far its channel's slopes tilt the normal a `lit` material is shaded by: the share of a
+    /// tile its height rises over a tile for a whole of the channel (0: flat; about 0.05 to 0.2
+    /// gives a surface form). Its hollows are a little darker by as much.
+    pub relief: f32 = 0.0
+}
+
+/// A material's second channel: what bends and eats away its first.
+@derive(Default, Form)
+pub struct SecondFile {
+    pub texture: str
+    pub channel: Option<Json> = .None
+    pub scroll: ig.math.Vec2 = ig.math.Vec2 {}
+    /// How far it pushes the main texture about.
+    pub strength: f32 = 0.0
+    /// How much it eats away, 0..1.
+    pub erode: f32 = 0.0
+}
+
+/// `data/vfx/textures/<name>.json`, as the baker writes it.
+@derive(Default, Form)
+pub struct TextureFile {
+    pub kind: str
+    /// What it is a picture of and what it is for (and what it is not for), as its recipe says:
+    /// what an author picks it by.
+    pub about: str = ""
+    pub cols: u32 = 0
+    pub rows: u32 = 0
+    pub frames: u32 = 0
+    pub fps: f32 = 0.0
+    @ig.vfx.Form(key: "loop")
+    pub looped: bool = false
+    /// Whether a flipbook's frames carry the light of hot gas (absent: they do). One baked
+    /// without (smoke alone) has nothing for a `ramp` to colour or a `glow` to brighten.
+    pub emissive: bool = true
+    pub motion_scale: f32 = 0.0
+    pub pivot: ig.math.Vec2 = ig.math.Vec2 {}
+    /// Whether a mask tiles (the baker's record: read so a texture file is checked whole).
+    pub tile: bool = false
+    pub channels: Vec<str> = []
+    /// The recipe it was baked from (the baker's record).
+    pub recipe: str = ""
+    pub layers: Vec<str>
+}
+
+/// One beat of an effect (its file's `beats`): what must command the picture while it lasts, as
+/// `integra vfx preview` measures it at every quality and over both backdrops (the lead's share of
+/// what is seen against its rivals'), naming the moment, the camera and the frame where it loses.
+@derive(Default, Form)
+pub struct BeatFile {
+    /// What findings call it (`"contact"`, `"flight"`). Absent: `beat <its place>`.
+    pub name: str = ""
+    /// What must dominate: layers, or `use`s for every layer each brought, by name as `explain`
+    /// and the catalog list them (`"fire-burst"` is every `fire-burst/...` layer). Lights are
+    /// never measured: their light on the ground is not the effect's body.
+    pub lead: Vec<str>
+    /// Its window, seconds into the effect.
+    pub start: f32 = 0.0
+    /// Absent: the effect's end.
+    pub end: Option<f32> = .None
+    /// What it must dominate, named as `lead` is. Absent: every other layer of the effect.
+    pub over: Vec<str> = []
+    /// How it dominates: `body` (the default), it visibly makes more of the effect's body than its
+    /// rivals do (the larger thing); `light`, the picture is brighter where it shows than where they
+    /// show (the brighter thing, whatever its size).
+    pub by: Measure = .Body
+}
+
+/// A number as a file writes it where an instance may change it as it plays: a number, or an `"=..."` naming the
+/// effect's number inputs (held here without its `=`), worked out as each instance is played.
+@derive(Eq, Show)
+pub enum AmountFile { Fixed(f32), Formula(str) }
+impl Default for AmountFile { fn default() -> AmountFile { .Fixed(0.0) } }
+impl Form for AmountFile {
+    fn take(mut x: AmountFile, v: Json, mut trouble: Trouble) {
+        if v.number() is .Some(n) { x = .Fixed(n.to_f32()); return }
+        if v is .Text(text) && text.starts_with("=") { x = .Formula(text[1..text.len()].clone()); return }
+        trouble.say("", Wrong { because: "$v: a number, or an \"=...\" naming the effect's inputs" })
+    }
+    fn title(_like: AmountFile) -> str { "Amount" }
+    fn describe(_like: AmountFile, mut shape: Fields, mut _defs: Fields) { shape = written_shape(AMOUNT_SHAPE) }
+    fn written(_like: AmountFile) -> Option<Json> { .None }
+}
+
+/// A flipbook's frames: `"life"`, or frames a second.
+@derive(Eq, Show)
+pub enum FramesFile { Life, Rate(f32), Named(str) }
+impl Default for FramesFile { fn default() -> FramesFile { .Life } }
+impl Form for FramesFile {
+    fn take(mut x: FramesFile, v: Json, mut trouble: Trouble) {
+        match v {
+            .Null => x = .Life,
+            .Text(name) => x = .Named(name.clone()),
+            .Whole(_) | .Below(_) | .Real(_) => x = .Rate((v.number() ?? 0.0).to_f32()),
+            _ => trouble.say("", Wrong { because: "data did not match any variant of untagged enum FramesFile" }),
+        }
+    }
+    fn title(_like: FramesFile) -> str { "" }
+    fn describe(_like: FramesFile, mut shape: Fields, mut _defs: Fields) {
+        shape = written_shape(r#"{ "anyOf": [{ "const": "life" }, { "type": "number" }] }"#)
+    }
+    fn written(_like: FramesFile) -> Option<Json> { .None }
+}
+
+/// The share of a mesh's u drawn over its window: from, to.
+@derive(Eq, Show, Default)
+pub struct Reveal { pub from: Curve = .Constant(0.0), pub to: Curve = .Constant(1.0) }
+impl Form for Reveal {
+    fn take(mut x: Reveal, v: Json, mut trouble: Trouble) {
+        let .List(items) = v else { trouble.say("", mistyped(v, "an array of length 2")); return }
+        if items.len() > 0 { Form.take(mut x.from, items[0], mut trouble) }
+        if items.len() > 1 && trouble.wrong is .None { Form.take(mut x.to, items[1], mut trouble) }
+        if trouble.wrong is .Some(_) || items.len() == 2 { return }
+        let expected = if items.len() < 2 { "an array of length 2" } else { "fewer elements in array" }
+        trouble.say("", Wrong { because: "invalid length ${items.len()}, expected $expected" })
+    }
+    fn title(_like: Reveal) -> str { "" }
+    fn describe(like: Reveal, mut shape: Fields, mut defs: Fields) {
+        typed(mut shape, "array")
+        shape.set("items", .Object(described(like.from, mut defs)))
+        shape.set("minItems", .Whole(2))
+        shape.set("maxItems", .Whole(2))
+    }
+    fn written(_like: Reveal) -> Option<Json> { .None }
+}
+
+/// How a beat's lead is held against its rivals (`BeatFile.by`).
+@derive(Copy, Eq, Show, Form)
+pub enum Measure {
+    /// The pixels of the effect's body each visibly changes (taking it away moves them as far as
+    /// a body differs from the stage): the larger thing on screen.
+    Body,
+    /// How bright the picture is where each shows (the linear luminance the brightest tenth of the
+    /// pixels of the body it visibly changes reaches): the brighter thing on screen, whatever its
+    /// size.
+    Light,
+}
+pub fn Measure.name(m: Measure) -> str { match m { .Body => "body", .Light => "light" } }
+
+/// A ramp of `data/vfx/ramps.json`: its stops, each `[position 0..1, colour]` (linear light, HDR: a colour
+/// written any way a [[Color]] is), or `{ "about": "what it is for", "stops": [...] }`.
+pub struct RampFile {
+    /// What it is for: the fire, the element or the look it colours (nothing where its file says nothing).
+    pub about: str = ""
+    pub stops: Vec<(f32, ig.math.Vec3)> = []
+}
+
+priv const RAMP_FIELDS: [str; 2] = ["about", "stops"]
+
+pub fn RampFile.read(v: Json) -> RampFile fails { Wrong } {
+    let out = RampFile {}
+    let written = v.clone()
+    if v is .Object(o) {
+        if o.get("about") is .Some(about) {
+            let .Text(text) = about else { fail mistyped(about, "a string") }
+            out.about = text.clone()
+        }
+        if stranger(o, RAMP_FIELDS) is .Some(name) { fail unknown("field", name, RAMP_FIELDS) }
+        let .Some(stops) = o.get("stops") else { fail Wrong { because: "missing field `stops`" } }
+        written = stops.to_owned()
+    }
+    let .List(items) = written else { fail mistyped(written, "a sequence") }
+    for item in items {
+        let .List(pair) = item else { fail mistyped(item, "a tuple of size 2") }
+        let pair: Vec<Json> = pair.clone()
+        if pair.len() < 2 { fail Wrong { because: "invalid length ${pair.len()}, expected a tuple of size 2" } }
+        let .Some(at) = pair[0].number() else { fail mistyped(pair[0], "f32") }
+        out.stops.push((at.to_f32(), Color.read(pair[1])?.rgb))
+        if pair.len() > 2 { fail Wrong { because: "invalid length ${pair.len()}, expected fewer elements in array" } }
+    }
+    out
+}

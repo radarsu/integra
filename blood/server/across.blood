@@ -1,0 +1,396 @@
+/// What a node does with the other nodes of its fleet (`ig.cluster.Peers`), on the [[Plane]]'s thread.
+///
+/// **Moves.** A traveller to a partition another node hosts is announced to that node, which keeps it a seat and answers
+/// the ticket its client brings there ([[Outcome.Admitted]]); it may wait for the partition to be built or founded, at
+/// most [[ADMIT_WAIT]]. A bot goes one way.
+///
+/// **Mail** goes one way and may be lost. What is sent to a partition nobody knew the place of waits for that to be
+/// said, in order.
+///
+/// **Screenings.** A session watches an episode another node shows ([[ToPlane.Watch]]): the other node is asked, and what
+/// its screening has for the watcher comes back as calls, each answered, into a [[Sink]] and from there straight to the
+/// watcher's network thread. This node does the same for others: a [[Relay]] for each watcher.
+///
+/// What other nodes ask that the simulation has to answer waits here under a number of its own; what is not answered in
+/// time is refused, and what comes of it after all is undone.
+namespace ig.server
+
+/// How long an admission waits for the simulation (and the partition being built or founded).
+pub const ADMIT_WAIT: u64 = 60 * SECOND
+/// How long after that its asker still waits.
+priv const ADMIT_MARGIN: u64 = 5 * SECOND
+/// How long a watch waits for the simulation to start its screening, and its asker for the answer.
+pub const WATCH_START: u64 = 10 * SECOND
+pub const WATCH_WAIT: u64 = 15 * SECOND
+/// Letters for one partition that wait to hear where it is; more are lost, and counted.
+const MOST_LETTERS: u64 = 1024
+
+/// Who a seat elsewhere is for: whoever asked for it, or the departure `id` to `to`.
+enum Guest { Asker(Ask), Departing { id: u64, to: str } }
+
+/// What another node waits to be answered.
+@derive(Copy)
+priv struct Owed { id: u64, call: ig.cluster.CallId, until: u64, watcher: Option<(ig.cluster.Endpoint, u64)> }
+
+/// What waits to hear where a partition is, in the order it was sent: each from whom, and what. And how many more there
+/// were than may wait ([[MOST_LETTERS]]).
+struct Letters { waiting: Vec<(str, Vec<u8>)> = [], lost: u64 = 0 }
+
+struct Across {
+    peers: ig.cluster.Peers
+    /// Where the other nodes reach this one.
+    priv here: Option<ig.cluster.Endpoint>
+    /// Letters for partitions whose place was asked.
+    priv letters: Map<str, Letters> = Map.new()
+    /// Partitions mail was dropped for, each said once.
+    unknown: std.Set<str> = std.Set.new()
+    priv owed: Vec<Owed> = []
+    priv next: u64 = 1
+    /// Watches of sessions here, and what screenings here relay: few of either.
+    priv sinks: Vec<Sink> = []
+    priv relays: Vec<Relay> = []
+}
+
+fn Across.new(here: Option<ig.cluster.Endpoint>, seed: u64) -> Across {
+    Across { peers: ig.cluster.Peers.new(seed), here }
+}
+
+/// The places of a watch, of the relay for a watcher, and of what is owed under a number.
+priv fn Across.sink(a: Across, watch: u64) -> Option<u64> { a.sinks.find_index({ s => s.watch == watch }) }
+priv fn Across.relay(a: Across, watcher: u64) -> Option<u64> { a.relays.find_index({ r => r.watcher == watcher }) }
+/// What it relays to `watcher` is over: why, or nobody is there to be told.
+priv fn Across.relay_ends(mut a: Across, watcher: u64, move why: Option<str>) {
+    let .Some(i) = a.relay(watcher) else { return }
+    if move why is .Some(text) { a.relays[i].end(text) } else { let _ = a.relays.try_remove(i) }
+}
+priv fn Across.settle(mut a: Across, id: u64) -> Option<Owed> { a.owed.try_remove(a.owed.find_index({ o => o.id == id })?) }
+
+// ---- mail ----
+
+/// A letter for `to` waits to hear where that is: whether it is the first.
+fn Across.wait_for(mut a: Across, to: str, move from: str, move body: Vec<u8>) -> bool {
+    let letters = a.letters.remove(to) ?? Letters {}
+    let is_first = letters.waiting.is_empty()
+    if letters.waiting.len() < MOST_LETTERS { letters.waiting.push((from, body)) } else { letters.lost += 1 }
+    a.letters.insert(to.clone(), letters)
+    is_first
+}
+
+fn Across.waiting_for(mut a: Across, to: str) -> Letters { a.letters.remove(to) ?? Letters {} }
+
+/// The letters that waited for partition `to`, now that it is known where that is; the log says how many could not wait.
+priv fn Plane.letters_for(mut p: Plane, to: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Stdio } {
+    let Letters { waiting, lost } = p.across.waiting_for(to)
+    if lost > 0 { note_trouble("mail for `$to`: $lost dropped, more than $MOST_LETTERS waited to hear where it is") }
+    waiting
+}
+
+/// The letters that wait for partition `to` go to the node at `peer`.
+fn Plane.post_mail(mut p: Plane, to: str, peer: ig.cluster.Endpoint) needs { PlaneHost } {
+    for (from, body) in move p.letters_for(to) {
+        let mail: ig.cluster.PeerRequest = .Mail { from, to: to.clone(), body: ig.protocol.Bytes { raw: body } }
+        if (try p.across.peers.notify(mut p.links, peer, mail)) is .Err(_) { p.forget(to) }
+    }
+}
+
+/// The letters that wait for partition `to` arrive here: this node was given it meanwhile.
+fn Plane.take_mail(mut p: Plane, desks: Desks, to: str) needs { std.sys.Stdio } {
+    for (from, body) in move p.letters_for(to) { let _ = desks.fleet.send(.Mail { from, to: to.clone(), body }) }
+}
+
+// ---- moves ----
+
+/// `d` goes to `location`, another node's.
+fn Plane.send_there(mut p: Plane, desks: Desks, move d: Departing, move location: ig.cluster.Location)
+    needs { PlaneHost } {
+    let Departing { id, to, traveller, arrival, .. } = move d
+    if move traveller is .Some(who) { return p.seat(desks, .Departing { id, to }, location, who) }
+    let sent = try p.across.peers.notify(mut p.links, location.peer, ig.cluster.PeerRequest.Bot { to: to.clone(), arrival })
+    let outcome: Outcome = match sent {
+        .Ok(_) => .Sent,
+        .Err(why) => {
+            p.forget(location.partition)
+            .Stays("${location.node} is unreachable: $why")
+        },
+    }
+    let _ = desks.fleet.send(.Departed { id, to, outcome })
+}
+
+/// Asks the node at `location` to keep `who` a seat, for `guest`.
+fn Plane.seat(
+    mut p: Plane, desks: Desks, move guest: Guest, move location: ig.cluster.Location, move who: ig.cluster.Traveller
+) needs { PlaneHost } {
+    let request: ig.cluster.PeerRequest = .Admit { to: location.partition.clone(), traveller: who }
+    match (try p.across.peers.call(mut p.links, location.peer, request, ADMIT_WAIT + ADMIT_MARGIN)) {
+        .Ok(call) => p.calls.insert(call, .Seat { guest, location }),
+        .Err(why) => p.seated(desks, guest, location, .Err("$why")),
+    }
+}
+
+/// Whether there is a seat at `location`.
+priv fn Plane.seated(
+    mut p: Plane, desks: Desks, move guest: Guest, move location: ig.cluster.Location,
+    move reply: Result<ig.cluster.PeerReply, str>
+) {
+    let ticket: Result<str, str> = match move reply {
+        .Ok(.Admitted { ticket }) => .Ok(ticket),
+        .Ok(.NotAdmitted(why)) => {
+            p.forget(location.partition)
+            .Err(why)
+        },
+        .Ok(_) => .Err("${location.node} answered something else"),
+        .Err(why) => {
+            p.forget(location.partition)
+            .Err("${location.node} is unreachable: $why")
+        },
+    }
+    match move guest {
+        .Asker(ask) => desks.answer(ask, .Admission(ticket)),
+        .Departing { id, to } => {
+            let outcome: Outcome = match move ticket {
+                .Ok(ticket) => .Admitted { url: location.url, ticket },
+                .Err(why) => .Stays(why),
+            }
+            let _ = desks.fleet.send(.Departed { id, to, outcome })
+        },
+    }
+}
+
+// ---- what other nodes ask ----
+
+/// Another node says `request`, and waits for the answer to `call`, if it gave one.
+fn Plane.peer_asks(
+    mut p: Plane, desks: Desks, move request: ig.cluster.PeerRequest, call: Option<ig.cluster.CallId>
+) needs { PlaneHost } {
+    let what: FromPlane = match move request {
+        .Admit { to, traveller } => {
+            let .Some(id) = p.owe(call, ADMIT_WAIT, .None) else { return }
+            .Admit { id, to, traveller }
+        },
+        .Watch { from, watch, key, side } => {
+            let .Some(id) = p.owe(call, WATCH_START, .Some((from, watch))) else { return }
+            .Watch { id, from, watch, key, side }
+        },
+        .Screened { watch, items } => {
+            p.screened(desks, watch, items)
+            if call is .Some(one) { p.reply(one, .Ok) }
+            return
+        },
+        .Mail { from, to, body } => .Mail { from, to, body: body.raw },
+        .Bot { to, arrival } => .Bot { to, arrival },
+        .Screen { from, watch, ask } => .Screen { from, watch, ask },
+        .Unwatch { from, watch } => .Unwatch { from, watch },
+    }
+    if call is .Some(one) && !(what is .Admit { .. } || what is .Watch { .. }) {
+        let _ = try p.links.leave_unanswered(one)
+    }
+    let _ = desks.fleet.send(what)
+}
+
+/// `call` is answered once the simulation has, within `wait`: the number it is asked under. Nobody who asked for no
+/// answer is asked for one.
+priv fn Plane.owe(
+    mut p: Plane, call: Option<ig.cluster.CallId>, wait: u64, watcher: Option<(ig.cluster.Endpoint, u64)>
+) -> Option<u64> needs { std.sys.Clock } {
+    let id = p.across.next
+    p.across.next += 1
+    p.across.owed.push(Owed { id, call: call?, until: std.sys.Clock.now() + wait, watcher })
+    .Some(id)
+}
+
+priv fn Plane.reply(mut p: Plane, call: ig.cluster.CallId, reply: ig.cluster.PeerReply) {
+    // Whoever asked may be gone.
+    let _ = try p.links.reply(call, reply)
+}
+
+/// Nothing more is answered here: every node that still waits is told `why`.
+fn Plane.refuse_all(mut p: Plane, why: str) {
+    for owed in std.mem.take(mut p.across.owed) { p.refuse(owed, why) }
+}
+
+priv fn Plane.refuse(mut p: Plane, owed: Owed, why: str) {
+    p.reply(owed.call, if owed.watcher is .Some(_) { .NotWatching(why.clone()) } else { .NotAdmitted(why.clone()) })
+}
+
+// ---- what the simulation has for them ----
+
+/// What only a node with others beside it is asked.
+fn Plane.asked_across(mut p: Plane, desks: Desks, move what: ToPlane) needs { PlaneHost } {
+    match move what {
+        .Admitted { id, ticket } => if p.across.settle(id) is .Some(owed) {
+            let reply: ig.cluster.PeerReply = match move ticket {
+                .Ok(ticket) => .Admitted { ticket },
+                .Err(why) => .NotAdmitted(why),
+            }
+            p.reply(owed.call, reply)
+        },
+        .Watching { id, result } => p.is_shown(desks, id, result),
+        .Watch { session, watch, peer, key, side } => {
+            p.across.sinks.push(Sink.new(watch, session, peer))
+            let from = p.across.here ?? peer
+            match (try p.across.peers.call(mut p.links, peer, ig.cluster.PeerRequest.Watch { from, watch, key, side }, WATCH_WAIT)) {
+                .Ok(call) => p.calls.insert(call, .Watch { session, watch, peer }),
+                .Err(why) => p.is_watching(desks, session, watch, peer, .Err("$why")),
+            }
+        },
+        .Started { watch } => p.started(desks, watch),
+        .Screen { peer, watch, ask } => {
+            let from = p.across.here ?? peer
+            let _ = try p.across.peers.notify(mut p.links, peer, ig.cluster.PeerRequest.Screen { from, watch, ask })
+        },
+        .Unwatch { peer, watch } => p.unwatch(watch, peer),
+        .Relayed(aired) => p.relay(desks, aired),
+        .RelayOver { watcher, why } => p.across.relay_ends(watcher, why),
+        _ => {},
+    }
+}
+
+/// The session that watches `watch` has its world: it is shown what came before that.
+priv fn Plane.started(mut p: Plane, desks: Desks, watch: u64) {
+    let .Some(i) = p.across.sink(watch) else { return }
+    let early = p.across.sinks[i].start()
+    let session = p.across.sinks[i].session
+    show_all(desks, session, watch, early)
+}
+
+/// A session here watches no more what `peer` shows it.
+priv fn Plane.unwatch(mut p: Plane, watch: u64, peer: ig.cluster.Endpoint) needs { PlaneHost } {
+    if p.across.sink(watch) is .Some(i) { let _ = p.across.sinks.try_remove(i) }
+    let from = p.across.here ?? peer
+    let _ = try p.across.peers.notify(mut p.links, peer, ig.cluster.PeerRequest.Unwatch { from, watch })
+}
+
+// ---- watching ----
+
+/// Whether another node shows `watch` to `session`.
+priv fn Plane.is_watching(
+    mut p: Plane, desks: Desks, session: u64, watch: u64, peer: ig.cluster.Endpoint,
+    move reply: Result<ig.cluster.PeerReply, str>
+) needs { PlaneHost } {
+    let result: Result<ig.protocol.Screening, str> = match move reply {
+        .Ok(.Watching(started)) => match p.across.sink(watch) {
+            .Some(i) => {
+                p.across.sinks[i].runs(std.sys.Clock.now())
+                .Ok(started)
+            },
+            .None => .Err("the watcher is gone"),
+        },
+        .Ok(.NotWatching(why)) => .Err(why),
+        .Ok(_) => .Err("the node answered something else"),
+        .Err(why) => .Err("the node showing it is unreachable: $why"),
+    }
+    if result is .Err(_) { p.unwatch(watch, peer) }
+    let _ = desks.fleet.send(.Watching { session, watch, result })
+}
+
+/// What a screening on another node has for watch `watch`.
+priv fn Plane.screened(mut p: Plane, desks: Desks, watch: u64, move items: Vec<ig.cluster.Screened>)
+    needs { std.sys.Clock } {
+    // It stopped watching, and its node does not know yet.
+    let .Some(i) = p.across.sink(watch) else { return }
+    let out: Vec<Airing> = []
+    let over = p.across.sinks[i].take(items, std.sys.Clock.now(), mut out)
+    let session = p.across.sinks[i].session
+    show_all(desks, session, watch, out)
+    if move over is .Some(why) {
+        let _ = p.across.sinks.try_remove(i)
+        let _ = desks.fleet.send(.ScreenOver { session, watch, why })
+    }
+}
+
+priv fn show_all(desks: Desks, session: u64, watch: u64, move what: Vec<Airing>) {
+    if what.len() == 0 { return }
+    let mail: Vec<ToNet> = []
+    for one in move what { mail.push(.Shown(Aired { session, show: watch, what: one })) }
+    desks.tell(session % desks.doors.len(), mail)
+}
+
+// ---- relaying ----
+
+/// Whether the screening another node asked for as `id` runs, for its watcher.
+priv fn Plane.is_shown(
+    mut p: Plane, desks: Desks, id: u64, move result: Result<(u64, ig.protocol.Screening), str>
+) needs { PlaneHost } {
+    let owed = p.across.settle(id)
+    match move result {
+        .Ok((watcher, started)) => {
+            // Nobody waits for it any more.
+            let .Some(Owed { call, watcher: .Some((from, watch)), .. }) = owed else {
+                let _ = desks.fleet.send(.RelayLost { watcher })
+                return
+            }
+            p.reply(call, .Watching(started))
+            p.across.relays.push(Relay.new(watcher, from, watch, std.sys.Clock.now()))
+        },
+        .Err(why) => if owed is .Some(one) { p.reply(one.call, .NotWatching(why)) },
+    }
+}
+
+/// A screening here has something for a watcher elsewhere.
+priv fn Plane.relay(mut p: Plane, desks: Desks, move aired: Aired) {
+    let Aired { session: watcher, what, .. } = move aired
+    let .Some(i) = p.across.relay(watcher) else { return }
+    if p.across.relays[i].take(what) is .Some(spare) { let _ = desks.shown.try_send(spare) }
+    if p.across.relays[i].is_full() && !p.across.relays[i].is_ending {
+        p.across.relays[i].end("Your connection could not keep up with the screening")
+        let _ = desks.fleet.send(.RelayLost { watcher })
+    }
+}
+
+/// What is due by now: relays that have something to say, watches whose node went silent, answers owed for too long.
+fn Plane.look_across(mut p: Plane, desks: Desks, now: u64) needs { PlaneHost } {
+    let i: u64 = 0
+    while i < p.across.relays.len() {
+        let (watcher, peer) = (p.across.relays[i].watcher, p.across.relays[i].peer)
+        let spare: Option<Outgoing> = .None
+        let is_lost = match p.across.relays[i].next(now, mut spare) {
+            .Some(request) => match (try p.across.peers.call(mut p.links, peer, request)) {
+                .Ok(call) => {
+                    p.calls.insert(call, .Relayed(watcher))
+                    false
+                },
+                .Err(_) => true,
+            },
+            .None => false,
+        }
+        if move spare is .Some(storage) { let _ = desks.shown.try_send(storage) }
+        if is_lost { let _ = desks.fleet.send(.RelayLost { watcher }) }
+        if is_lost || p.across.relays[i].is_done() {
+            let _ = p.across.relays.try_remove(i)
+        } else {
+            if p.across.relays[i].next_due() is .Some(at) { p.links.wake_by(at) }
+            i += 1
+        }
+    }
+    for (watch, session, peer) in [(s.watch, s.session, s.peer) for s in p.across.sinks if s.is_silent(now)] {
+        let _ = desks.fleet.send(.ScreenOver { session, watch, why: "The screening was lost: its node is unreachable" })
+        p.unwatch(watch, peer)
+    }
+    for owed in [o for o in p.across.owed if o.until <= now] {
+        let _ = p.across.settle(owed.id)
+        let why = if owed.watcher is .Some(_) { "the screening did not start in time" } else { "the place was not ready in time" }
+        p.refuse(owed, why)
+    }
+}
+
+// ---- what they answer ----
+
+/// What another node answered.
+fn Plane.peer_answered(
+    mut p: Plane, desks: Desks, move purpose: Purpose, move reply: Result<ig.cluster.PeerReply, str>
+) needs { PlaneHost } {
+    match move purpose {
+        .Seat { guest, location } => p.seated(desks, guest, location, reply),
+        .Watch { session, watch, peer } => p.is_watching(desks, session, watch, peer, reply),
+        .Relayed(watcher) => {
+            // One that is over goes the next time what is due is looked at.
+            let .Some(i) = p.across.relay(watcher) else { return }
+            p.across.relays[i].answered()
+            if !(reply is .Ok(.Ok)) {
+                let _ = p.across.relays.try_remove(i)
+                let _ = desks.fleet.send(.RelayLost { watcher })
+            }
+        },
+        _ => {},
+    }
+}

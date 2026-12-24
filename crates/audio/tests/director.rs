@@ -326,6 +326,17 @@ fn a_sample_let_go_fades_out_its_voices_and_is_missing_until_it_is_made_again() 
 }
 
 #[test]
+fn a_sample_given_since_is_not_missing_any_more() {
+    let mut audio = audio(Settings::default(), 48_000);
+    let shot = audio.bank().sound("shot").unwrap();
+    let sample = audio.bank().get(shot).samples[0];
+    audio.unload(sample);
+    assert!(!audio.play(shot, Emit::flat()));
+    audio.loaded(sample, 48_000, RATE);
+    assert!(audio.take_missing().is_empty());
+}
+
+#[test]
 fn a_sample_made_again_before_the_mixer_was_told_is_not_let_go() {
     let mut audio = audio(Settings::default(), 48_000);
     let sample = audio.bank().get(audio.bank().sound("shot").unwrap()).samples[0];
@@ -364,6 +375,27 @@ fn the_mixer_drops_a_sample_let_go_once_its_last_voice_has_faded() {
     mixer.load(3, pcm);
     mixer.apply(&start.words);
     assert!(heard(&mut mixer, 48_000)[47_999] > 0.1, "playing still, a second on");
+}
+
+#[test]
+fn what_rang_when_the_space_closed_is_not_heard_when_it_opens_again() {
+    let mut mixer = Mixer::new(RATE);
+    mixer.load(0, Pcm { channels: 1, rate: RATE, data: vec![0.5; 4_800] });
+    let space = |mixer: &mut Mixer, wet: f32| {
+        let mut words = command::Commands::default();
+        words.reverb(2.0, 0.3, wet);
+        mixer.apply(&words.words);
+    };
+    space(&mut mixer, 0.5);
+    let mut words = command::Commands::default();
+    words.play(0, 0, 0, 0, 0.0, 0.0, &Params { rate: 1.0, send: 1.0, cutoff: [20_000.0; 2], ..Params::default() });
+    mixer.apply(&words.words);
+    let rings = |heard: &[f32]| heard.iter().any(|s| s.abs() > 1e-4);
+    assert!(rings(&heard(&mut mixer, 9_600)[4_800 + 600..]), "it rings on after the sound");
+    space(&mut mixer, 0.0);
+    heard(&mut mixer, 24_000);
+    space(&mut mixer, 0.5);
+    assert!(!rings(&heard(&mut mixer, 24_000)), "nothing sounded since");
 }
 
 /// A file of a game's libraries added as it comes: what the bank had keeps its ids (a mixer holds

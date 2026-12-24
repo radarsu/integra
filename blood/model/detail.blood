@@ -1,0 +1,731 @@
+/// Baking surface detail: every untextured surface (parts', painted mesh areas) gets UV charts ([[unwrap]]) in
+/// the model's texture atlas, and here their texels: normals (bevels and seams finer than the grid, plus the
+/// relief of the detail layers), occlusion, colour, roughness and metalness.
+///
+/// A texel starts from the point of its triangle, pulled onto the true surface of the field where the triangle is
+/// of parts' surface. What decides it (the part there, or the paint over a mesh) gives the frame its patterns
+/// follow; its material's layers, and those of the part where it shows its own material, then raise it
+/// ([[raised]]) and colour it ([[TexelPlace.look]]). A mesh carries its own curvature and occlusion
+/// ([[mesh_surface]]), which drive wear, grime and moss on it as the field's do on parts.
+namespace ig.model
+
+/// The base colour map of a detailed surface holds `multiplier / COLOR_RANGE`: it multiplies the material's
+/// colour rather than replacing it.
+pub const COLOR_RANGE: f32 = 4.0
+
+/// The surface to bake detail on, per source vertex.
+priv struct DetailSurface {
+    positions: [ig.math.Vec3]
+    normals: [ig.math.Vec3]
+    materials: [u8]
+    /// The first this many vertices are of parts' surface, the rest of imported meshes.
+    of_parts: u64
+    /// What the meshes cast on the vertex (1 open; that of parts' surface comes from the field).
+    occlusion: [f32]
+    /// Unwrapped triangles (source vertex indices), as given to [[unwrap]].
+    triangles: [ig.math.Triangle]
+}
+
+// ---- layers of noise -----------------------------------------------------------------------------
+
+/// Octaves of [[noise3]].
+priv fn fbm3(p: ig.math.Vec3, octaves: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let q = p
+    for i in 0..octaves {
+        sum += amp * noise3(q.add(ig.math.Vec3.splat(i.to_f32() * 31.7)))
+        amp *= 0.5
+        q = q.scale(2.03)
+    }
+    sum
+}
+
+/// [[fbm3]] of a place moved by `by` along every axis.
+@inline priv fn fbm3_at(p: ig.math.Vec3, by: f32, octaves: u32) -> f32 { fbm3(p.add(ig.math.Vec3.splat(by)), octaves) }
+
+@inline priv fn noise2(x: f32, y: f32) -> f32 { noise3(ig.math.vec3(x, y, 0.5)) }
+
+/// Distances to the nearest and second-nearest feature point of a jittered grid (cell 1).
+priv fn cells3(p: ig.math.Vec3) -> (f32, f32) {
+    let cx = p.x.floor().to_i32()
+    let cy = p.y.floor().to_i32()
+    let cz = p.z.floor().to_i32()
+    let first: f32 = 9.0
+    let second: f32 = 9.0
+    for z in cz - 1..=cz + 1 {
+        for y in cy - 1..=cy + 1 {
+            for x in cx - 1..=cx + 1 {
+                let d = p.distance(ig.math.vec3(
+                    x.to_f32() + unit_hash(x, y, z, 1),
+                    y.to_f32() + unit_hash(x, y, z, 2),
+                    z.to_f32() + unit_hash(x, y, z, 3),
+                ))
+                if d < first {
+                    second = first
+                    first = d
+                } else if d < second {
+                    second = d
+                }
+            }
+        }
+    }
+    (first, second)
+}
+
+// ---- a mesh's own curvature and occlusion --------------------------------------------------------
+
+/// How many times a mesh's curvature is smoothed over its neighbours: a dense mesh's millimetre creases would
+/// otherwise wear like edges, where the field's (measured [[CURVATURE_STEP]] apart) sees the form they lie on.
+priv const CURVATURE_SMOOTHING: u32 = 4
+/// How many times the occlusion a mesh casts on itself is smoothed over its neighbours: a few dozen rays a
+/// vertex are noisy, and a mesh's triangles are large enough to show it.
+priv const OCCLUSION_SMOOTHING: u32 = 3
+
+/// Curvature of the imported meshes' unwrapped surface at each of its vertices (1/m, the sum of the principal
+/// curvatures as the field's Laplacian measures it on parts' surface; 0 on those): the normal curvature along
+/// every edge, averaged over the edges meeting at a point (welded, so a seam between charts or materials does not
+/// break it), then smoothed over the neighbours; and the occlusion the meshes cast on it, smoothed the same way.
+priv fn mesh_surface(surface: DetailSurface) -> (Vec<f32>, Vec<f32>) {
+    let n = surface.positions.len()
+    // Each vertex's point: the first vertex there.
+    let point = ig.math.welded(surface.positions)
+    let curvature: Vec<f32> = Vec.filled(n, 0.0)
+    let neighbours: Vec<Vec<u32>> = Vec.from_fn(n, { _ => [] })
+    for t in surface.triangles {
+        let corners: [u64; 3] = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
+        if std.num.min(std.num.min(corners[0], corners[1]), corners[2]) < surface.of_parts { continue }
+        for k in 0u64..3 {
+            let i = corners[k]
+            let j = corners[(k + 1) % 3]
+            let d = surface.positions[i].sub(surface.positions[j])
+            let l2 = d.dot(d)
+            if l2 < 1e-12 { continue }
+            let kappa = surface.normals[i].sub(surface.normals[j]).dot(d) / l2
+            for (a, b) in [(point[i], point[j]), (point[j], point[i])] {
+                curvature[a.to_u64()] += kappa
+                neighbours[a.to_u64()].push(b)
+            }
+        }
+    }
+    for a in 0..n {
+        if !neighbours[a].is_empty() { curvature[a] = 2.0 * curvature[a] / neighbours[a].len().to_f32() }
+    }
+    let occlusion: Vec<f32> = Vec.filled(n, 0.0)
+    let seen: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n {
+        occlusion[point[i].to_u64()] += surface.occlusion[i]
+        seen[point[i].to_u64()] += 1
+    }
+    for i in 0..n { occlusion[i] /= std.num.max(seen[i], 1).to_f32() }
+    curvature = smoothed(move curvature, neighbours, CURVATURE_SMOOTHING)
+    occlusion = smoothed(move occlusion, neighbours, OCCLUSION_SMOOTHING)
+    (
+        Vec.from_fn(n, { i => if i < surface.of_parts { 0.0 } else { curvature[point[i].to_u64()] } }),
+        Vec.from_fn(n, { i => if i < surface.of_parts { 1.0 } else { occlusion[point[i].to_u64()] } }),
+    )
+}
+
+/// `values` moved half way to the mean of their neighbours', `passes` times.
+priv fn smoothed(move values: Vec<f32>, neighbours: [Vec<u32>], passes: u32) -> Vec<f32> {
+    for _ in 0..passes {
+        let next = values.clone()
+        for a in 0..values.len() {
+            if neighbours[a].is_empty() { continue }
+            let around: f32 = 0.0
+            for b in neighbours[a] { around += values[b.to_u64()] }
+            next[a] = 0.5 * values[a] + 0.5 * (around / neighbours[a].len().to_f32())
+        }
+        values = next
+    }
+    values
+}
+
+// ---- layers on a texel ---------------------------------------------------------------------------
+
+/// Everything a texel's layers see.
+@derive(Copy)
+priv struct TexelPlace {
+    p: ig.math.Vec3
+    /// Detailed surface normal before layer heights (field gradient, or the mesh normal).
+    n: ig.math.Vec3
+    of_parts: bool
+    frame: Option<Frame>
+    coords: Coords
+    seam: Option<SeamHit>
+    /// Mean curvature (1/m; positive convex) and ambient occlusion (1 open).
+    curvature: f32
+    ao: f32
+    /// Texel size in metres.
+    texel: f32
+}
+
+/// Colour (linear), roughness and metalness of a texel, as layers change them.
+@derive(Copy)
+priv struct TexelLook { color: ig.math.Vec3, roughness: f32, metalness: f32 }
+
+/// Pattern coordinates turned by `angle`.
+@inline
+priv fn turned(c: ig.math.Vec2, angle: f32) -> ig.math.Vec2 {
+    if angle == 0.0 { return c }
+    let s = libm_sin(angle)
+    let k = libm_cos(angle)
+    ig.math.vec2(c.x * k - c.y * s, c.x * s + c.y * k)
+}
+
+/// How much of a pattern with features `size` metres across survives a texel (fades out below two texels per
+/// feature rather than aliasing).
+@inline priv fn resolvable(size: f32, texel: f32) -> f32 { ig.math.smoothstep(1.2, 2.5, size / texel) }
+
+/// Across a thread, how high it stands.
+@inline
+priv fn thread_height(t: f32) -> f32 {
+    let f = t - t.floor() - 0.5
+    (1.0 - 4.0 * f * f).max(0.0).sqrt()
+}
+/// Along a thread, over and under.
+@inline priv fn thread_lift(s: f32) -> f32 { 0.5 + 0.5 * libm_cos(std.f32.PI * s) }
+
+/// How far a quilted surface is from the nearest line of stitching (one set of lines each way).
+priv fn quilt_line(c: ig.math.Vec2, spacing: f32, angle: f32) -> f32 {
+    let u = turned(c, angle).x / spacing
+    let v = turned(c, -angle).x / spacing
+    ((u - u.round()).abs() * spacing).min((v - v.round()).abs() * spacing)
+}
+
+/// A bell: 1 at 0, falling off over 1.
+@inline priv fn bell(x: f32) -> f32 { libm_exp(-x * x) }
+
+/// How high `layers` raise the surface at `x.p + d` (`d` in the tangent plane, small).
+priv fn raised(layers: [Layer], x: TexelPlace, d: ig.math.Vec3) -> f32 {
+    let c = ig.math.vec2(x.coords.at.x + x.coords.along.dot(d), x.coords.at.y + x.coords.around.dot(d))
+    let h: f32 = 0.0
+    for layer in layers { h += layer.height(x, d, c) }
+    h
+}
+
+/// How high the layer raises the surface at `x.p + d`, `c` in pattern coordinates.
+priv fn Layer.height(layer: Layer, x: TexelPlace, d: ig.math.Vec3, c: ig.math.Vec2) -> f32 {
+    match layer {
+        .Weave { scale, depth, angle, twill } => {
+            let q = turned(c, angle)
+            let u = q.x / scale
+            let v = q.y / scale
+            let shift = if twill { v.floor() } else { 0.0 }
+            let warp = thread_height(v) * thread_lift(u + shift + v.floor())
+            let weft = thread_height(u) * thread_lift(v + shift + u.floor() + 1.0)
+            depth * warp.max(weft) * resolvable(scale, x.texel)
+        }
+        .Knit { scale, depth, angle } => {
+            let q = turned(c, angle)
+            let column = q.y / scale
+            let across = column - column.floor() - 0.5
+            let row = q.x / (scale * 0.75) + across.abs() * 1.4
+            let round = 0.5 + 0.5 * libm_cos(std.f32.TAU * row)
+            let bulge = (1.0 - 4.0 * across * across).max(0.0).sqrt()
+            depth * bulge * (0.55 + 0.45 * round) * resolvable(scale * 0.5, x.texel)
+        }
+        .Grain { scale, depth } => {
+            let (first, second) = cells3(x.p.add(d).over(scale))
+            let crease = ig.math.smoothstep(0.0, 0.18, second - first)
+            let pebble = (1.0 - first).clamp(0.0, 1.0)
+            depth * (crease * 0.7 + pebble * 0.3 - 0.6) * resolvable(scale * 0.5, x.texel)
+        }
+        .Wrinkles { scale, depth, angle } => {
+            let q = turned(c, angle)
+            let ridged = 1.0 - noise2(q.x / (scale * 3.0), q.y / scale).abs()
+            depth * (ridged * ridged - 0.4) * resolvable(scale * 0.3, x.texel)
+        }
+        .Brushed { scale, strength, angle } => {
+            let q = turned(c, angle)
+            0.00004 * strength * noise2(q.x / (scale * 40.0), q.y / scale) * resolvable(scale, x.texel)
+        }
+        .Scratches { scale, strength, width } => -0.00008 * strength * scratch(c, scale, width),
+        .Quilting { spacing, angle, depth, width } => {
+            let line = quilt_line(c, spacing, angle)
+            let puff = ig.math.smoothstep(0.0, spacing * 0.5, line)
+            depth * (puff * 0.6 - bell(line / width))
+        }
+        .Stitches { spacing, inset, width, depth, .. } => {
+            let .Some(s) = x.seam else { return 0.0 }
+            let off = s.distance + s.away.dot(d) - inset
+            stitch(off, s.along + s.tangent.dot(d), spacing, width) * depth * resolvable(width, x.texel).max(0.4)
+        }
+        .Seams { width, depth } => {
+            let .Some(s) = x.seam else { return 0.0 }
+            let k = (s.distance + s.away.dot(d)) / width
+            depth * (0.35 * bell(k - 1.6) - bell(k))
+        }
+        // Folds are real geometry on parts' surface (the field's normal has them already).
+        .Folds(folds) => if x.frame is .Some(f) && !x.of_parts { folds.height(f, x.p.add(d)) } else { 0.0 },
+        // Its cushions, standing off the stone where it grows.
+        .Moss { amount, facing, scale, depth, .. } => {
+            let p = x.p.add(d)
+            let cushion = 0.6 + 0.4 * fbm3(p.over(scale * 0.12), 2)
+            depth * x.moss_cover(p, amount, facing, scale) * cushion * resolvable(scale * 0.12, x.texel).max(0.5)
+        }
+        .Variation { .. } | .EdgeWear { .. } | .Grime { .. } | .Streaks { .. } => 0.0,
+    }
+}
+
+/// 0..1: how much of the surface at `p` (the texel's, or a point beside it) moss covers: where it faces up past
+/// `facing`, in patches `scale` across over `amount` of it, and most where water lies (its hollows, what is
+/// sheltered) and least on its worn edges.
+priv fn TexelPlace.moss_cover(x: TexelPlace, p: ig.math.Vec3, amount: f32, facing: f32, scale: f32) -> f32 {
+    let up = ig.math.smoothstep(facing - 0.25, facing + 0.35, x.n.y)
+    let damp = 0.5 * ig.math.smoothstep(5.0, 40.0, -x.curvature) + 0.35 * ig.math.smoothstep(0.95, 0.6, x.ao)
+    let bare = ig.math.smoothstep(20.0, 80.0, x.curvature)
+    // Broad patches, their edges broken into tufts and speckled with lichen.
+    let patch = fbm3(p.over(scale), 4) + 0.3 * fbm3_at(p.over(scale * 0.25), 9.1, 3)
+    let threshold = 0.4 - 0.9 * amount - 0.45 * damp
+    let grown = ig.math.smoothstep(threshold - 0.05, threshold + 0.3, patch)
+    let speckle = ig.math.smoothstep(0.35, 0.6, fbm3_at(p.over(scale * 0.08), 4.4, 2)) * 0.35
+    ((up.max(damp * 0.6 * up.max(0.3)) * grown).max(speckle * up) * (1.0 - bare)).clamp(0.0, 1.0)
+}
+
+/// 0..1: how dark the runs of rain water are on the texel: on what faces sideways or under, in thin runs `scale`
+/// wide stretched `length` down it, in bands.
+priv fn TexelPlace.streak_cover(x: TexelPlace, scale: f32, length: f32) -> f32 {
+    let p = x.p
+    let sideways = 1.0 - ig.math.smoothstep(0.35, 0.75, x.n.y)
+    // Runs: ridged noise across the fall, smooth along it; their wetness fades and comes back down each run,
+    // and broad bands of the face run more than others.
+    let run = 1.0 - noise3(ig.math.vec3(p.x / scale, p.y / length, p.z / scale)).abs()
+    let thin = ig.math.smoothstep(0.55, 0.92, run * run)
+    let wet = ig.math.vec3(p.x / (scale * 4.0), p.y / (length * 0.35), p.z / (scale * 4.0))
+    let along = 0.55 + 0.45 * noise3(wet.add(ig.math.Vec3.splat(3.3)))
+    let broad = ig.math.vec3(p.x / (scale * 14.0), p.y / (length * 2.0), p.z / (scale * 14.0))
+    let band = ig.math.smoothstep(-0.25, 0.45, fbm3_at(broad, 7.7, 2))
+    (sideways * thin * along * band).clamp(0.0, 1.0)
+}
+
+/// A raised stitch: `off` metres across the stitch line, `along` metres along it.
+priv fn stitch(off: f32, along: f32, spacing: f32, width: f32) -> f32 {
+    let half = 2.0 * off / width
+    let across = 1.0 - half * half
+    if across <= 0.0 { return 0.0 }
+    let f = along / spacing
+    let part = f - f.floor()
+    // A dash over 65% of each stitch, rounded ends.
+    across.sqrt() * (ig.math.smoothstep(0.0, 0.12, part) * (1.0 - ig.math.smoothstep(0.53, 0.65, part)))
+}
+
+/// 0..1: how much of a scratch passes here.
+priv fn scratch(c: ig.math.Vec2, scale: f32, width: f32) -> f32 {
+    let cu = (c.x / scale).floor().to_i32()
+    let cv = (c.y / scale).floor().to_i32()
+    let best: f32 = 0.0
+    for j in cv - 1..=cv + 1 {
+        for i in cu - 1..=cu + 1 {
+            for k in 0i32..2 {
+                if unit_hash(i, j, k, 11) > 0.6 { continue }
+                let pu = c.x - (i.to_f32() + unit_hash(i, j, k, 12)) * scale
+                let pv = c.y - (j.to_f32() + unit_hash(i, j, k, 13)) * scale
+                let a = unit_hash(i, j, k, 14) * std.f32.PI
+                let half = scale * (0.3 + 0.6 * unit_hash(i, j, k, 15))
+                let du = libm_cos(a)
+                let dv = libm_sin(a)
+                let t = (pu * du + pv * dv).clamp(-half, half)
+                let d = ig.math.vec2(pu - du * t, pv - dv * t).length()
+                let taper = 1.0 - (t / half).abs()
+                best = best.max((1.0 - d / width).clamp(0.0, 1.0) * taper)
+            }
+        }
+    }
+    best
+}
+
+/// `color` lightened by `k` and `more`, no brighter than white.
+@inline
+priv fn lightened(color: ig.math.Vec3, k: f32, more: f32) -> ig.math.Vec3 {
+    color.scale(k).add(ig.math.Vec3.splat(more)).min(ig.math.Vec3.ONE)
+}
+
+/// What the colour, roughness and metalness layers do to a texel of `material`.
+priv fn TexelPlace.look(x: TexelPlace, layers: [Layer], material: Material) -> TexelLook {
+    let l = TexelLook { color: material.color, roughness: material.roughness, metalness: material.metalness }
+    let c = x.coords.at
+    for layer in layers {
+        match layer {
+            .Variation { scale, strength, roughness } => {
+                let q = x.p.over(scale)
+                l.color = l.color.scale(1.0 + strength * fbm3(q, 3) * 1.6)
+                l.roughness += roughness * fbm3_at(q, 5.3, 2) * 1.6
+            }
+            .Brushed { scale, strength, angle } => {
+                let q = turned(c, angle)
+                let n = noise2(q.x / (scale * 40.0), q.y / scale) * 0.6 + noise2(q.x / (scale * 90.0), q.y / (scale * 3.0)) * 0.4
+                l.roughness += 0.12 * strength * n
+                l.color = l.color.scale(1.0 + 0.05 * strength * n)
+            }
+            .Scratches { scale, strength, width } => {
+                let s = scratch(c, scale, width.max(x.texel * 0.6)) * (width / x.texel).clamp(0.35, 1.0)
+                if l.metalness > 0.5 {
+                    l.roughness -= 0.2 * strength * s
+                    l.color = l.color.scale(1.0 + 0.25 * strength * s)
+                } else {
+                    l.roughness += 0.25 * strength * s
+                    l.color = l.color.scale(1.0 + 0.5 * strength * s)
+                }
+            }
+            .EdgeWear { radius, strength, color, roughness } => {
+                let edge = ig.math.smoothstep(0.4 / radius, 1.4 / radius, x.curvature)
+                let breakup = ig.math.smoothstep(-0.35, 0.35, fbm3(x.p.over(0.012), 3) + 0.25)
+                let w = (edge * breakup * strength).clamp(0.0, 1.0)
+                l.color = l.color.lerp(color ?? lightened(l.color, 1.9, 0.03), w)
+                l.roughness += roughness * w
+            }
+            .Grime { strength, color, roughness } => {
+                let cavity = ig.math.smoothstep(10.0, 60.0, -x.curvature)
+                let occluded = ig.math.smoothstep(0.92, 0.45, x.ao)
+                let breakup = 0.55 + 0.45 * fbm3(x.p.over(0.03), 3)
+                let w = (cavity.max(occluded) * breakup * strength).clamp(0.0, 1.0)
+                l.color = l.color.lerp(color, w * 0.85)
+                l.roughness += roughness * w
+            }
+            .Stitches { spacing, inset, width, color, .. } => {
+                let .Some(s) = x.seam else { continue }
+                let w = stitch(s.distance - inset, s.along, spacing, width.max(x.texel * 0.8))
+                l.color = l.color.lerp(color ?? lightened(l.color, 1.35, 0.01), w)
+                l.roughness += 0.05 * w
+            }
+            .Seams { width, .. } => {
+                let .Some(s) = x.seam else { continue }
+                l.color = l.color.scale(1.0 - 0.3 * bell(s.distance / width))
+            }
+            .Quilting { spacing, angle, width, .. } => {
+                l.color = l.color.scale(1.0 - 0.2 * bell(quilt_line(c, spacing, angle) / width))
+            }
+            .Weave { scale, depth, .. } | .Knit { scale, depth, .. } => {
+                // Valleys between threads are a little darker.
+                let h = layer.height(x, ig.math.Vec3.ZERO, c)
+                let shade = 0.88 + 0.12 * (h / depth.abs().max(1e-6)).clamp(0.0, 1.0)
+                l.color = l.color.scale(1.0 + (shade - 1.0) * resolvable(scale, x.texel))
+            }
+            .Moss { color, amount, facing, scale, .. } => {
+                let w = x.moss_cover(x.p, amount, facing, scale)
+                // Greener and lighter in its tufts, darker where it is thick and wet.
+                let tuft = 0.8 + 0.4 * fbm3_at(x.p.over(scale * 0.15), 2.2, 2)
+                l.color = l.color.lerp(color.scale(tuft).min(ig.math.Vec3.ONE), w)
+                l.roughness += (0.97 - l.roughness) * w
+                l.metalness *= 1.0 - w
+            }
+            .Streaks { color, strength, scale, length } => {
+                let w = x.streak_cover(scale, length) * strength
+                l.color = l.color.lerp(color, w * 0.8)
+                l.roughness -= 0.1 * w
+            }
+            .Grain { .. } | .Wrinkles { .. } | .Folds(_) => {}
+        }
+    }
+    l.roughness = l.roughness.clamp(0.02, 1.0)
+    l.metalness = l.metalness.clamp(0.0, 1.0)
+    l
+}
+
+// ---- charts --------------------------------------------------------------------------------------
+
+/// A texel's three maps.
+@derive(Copy)
+priv struct TexelMaps { base: [u8; 4], normal: [u8; 4], orm: [u8; 4] }
+
+/// What every chart is baked from.
+priv struct DetailJob {
+    texel: f32
+    ao: f32
+    /// Per part, its frame; the layers where it shows its own material (the material's, then its own); and per
+    /// material, its layers.
+    frames: Vec<Frame>
+    of_part: Vec<Vec<Layer>>
+    of_material: Vec<Vec<Layer>>
+    seams: Seams
+    /// Per source vertex, the meshes' own curvature and occlusion ([[mesh_surface]]).
+    curvature: Vec<f32>
+    occlusion: Vec<f32>
+}
+
+/// Which triangle a texel takes its surface from: the one it is most inside of (`inside`, in texels), and where in
+/// it. None: `triangle` is [[NO_TRIANGLE]].
+@derive(Copy)
+priv struct TexelOwner { inside: f32, triangle: u32, share: [f32; 3] }
+priv const NO_TRIANGLE: u32 = std.u32.MAX
+
+/// Distances at which ambient occlusion probes the field along the normal, and their weights.
+priv const AO_STEPS: [(f32, f32); 5] = [(0.004, 0.3), (0.01, 0.25), (0.02, 0.2), (0.035, 0.15), (0.055, 0.1)]
+/// Step for the curvature estimate.
+priv const CURVATURE_STEP: f32 = 0.003
+
+/// Bake every chart of `flat` at `texel` metres a texel into `textures`, chart `c` at the region `places[c]` of
+/// `layout`. Returns the texels written and the stretches of seam found.
+priv fn bake_detail(
+    model: Model,
+    field: Field,
+    surface: DetailSurface,
+    flat: Unwrap,
+    texel: f32,
+    ao: f32,
+    layout: AtlasLayout,
+    places: [u64],
+    mut textures: Textures,
+) -> (u64, u64) needs { std.tasks.Tasks } {
+    let dominant: Vec<Option<u64>> = Vec.with_capacity(surface.positions.len())
+    for i in 0..surface.positions.len() {
+        let part = if i < surface.of_parts { field.sample(surface.positions[i]).dominant } else { Option<u64>.None }
+        dominant.push(if part is .Some(d) && field.prims[d].part.op == .Add { part } else { .None })
+    }
+    let (curvature, occlusion) = mesh_surface(surface)
+    let of_part: Vec<Vec<Layer>> = []
+    for p in field.prims {
+        let layers: Vec<Layer> = if p.part.material is .Some(m) { model.materials[m.to_u64()].detail.clone() } else { [] }
+        for l in p.part.detail { layers.push(l) }
+        of_part.push(layers)
+    }
+    let job = DetailJob {
+        texel,
+        ao,
+        frames: [Frame.of(p.part, model.skeleton) for p in field.prims],
+        of_part,
+        of_material: [m.detail.clone() for m in model.materials],
+        // Seams over the unwrapped surface (material edges are found where both sides are in it).
+        seams: seams_of(surface.positions, surface.materials, surface.triangles, field, dominant),
+        curvature,
+        occlusion,
+    }
+    let charts: Vec<u64> = Vec.from_fn(flat.charts.len(), { c => c })
+    let baked = std.tasks.par_map_dynamic(charts, 1, { c => job.chart(model, field, surface, flat, c) })
+    let written = 0u64
+    for c in 0..baked.len() {
+        let (left, top) = layout.origin(places[c])
+        let width = (flat.charts[c].size.w + 2 * PADDING).to_u64()
+        for i in 0..baked[c].len() {
+            let .Some(t) = baked[c][i] else { continue }
+            let x = (left - PADDING).to_u64() + i % width
+            let y = (top - PADDING).to_u64() + i / width
+            let at = (y * textures.width.to_u64() + x) * 4
+            for k in 0u64..4 {
+                textures.base_color[at + k] = t.base[k]
+                textures.normal[at + k] = t.normal[k]
+                textures.orm[at + k] = t.orm[k]
+            }
+            written += 1
+        }
+    }
+    (written, job.seams.lines.len())
+}
+
+/// The texels of chart `c`, its padding around it, row by row (none where no surface is near).
+priv fn DetailJob.chart(
+    job: DetailJob,
+    model: Model,
+    field: Field,
+    surface: DetailSurface,
+    flat: Unwrap,
+    c: u64,
+) -> Vec<Option<TexelMaps>> {
+    let pad = PADDING.to_f32()
+    let w = flat.charts[c].size.w + 2 * PADDING
+    let h = flat.charts[c].size.h + 2 * PADDING
+    let owners: Vec<TexelOwner> = Vec.filled(
+        (w * h).to_u64(),
+        TexelOwner { inside: -std.f32.MAX, triangle: NO_TRIANGLE, share: [0.0, 0.0, 0.0] },
+    )
+    let lo = ig.math.Vec3.splat(std.f32.MAX)
+    let hi = lo.neg()
+    for t in flat.charts[c].triangles {
+        let corners: [u64; 3] = [flat.triangles[t].a.to_u64(), flat.triangles[t].b.to_u64(), flat.triangles[t].c.to_u64()]
+        let uv: [ig.math.Vec2; 3] = [ig.math.Vec2.ZERO; 3]
+        for k in 0u64..3 {
+            uv[k] = flat.vertices[corners[k]].uv.add(ig.math.vec2(pad, pad))
+            let p = surface.positions[flat.vertices[corners[k]].source.to_u64()]
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+        own_texels(mut owners, w, h, t.to_u32(), uv, pad)
+    }
+    let candidates = field.candidates(lo.add(hi).scale(0.5), hi.sub(lo).length() * 0.5 + 0.08)
+    let out: Vec<Option<TexelMaps>> = Vec.with_capacity(owners.len())
+    for o in owners {
+        out.push(if o.triangle == NO_TRIANGLE { .None } else { .Some(job.texel(model, field, surface, flat, c, o, candidates)) })
+    }
+    out
+}
+
+/// Gives triangle `t` (at `uv`, texels) the texels it reaches, padding included, that it holds best.
+priv fn own_texels(mut owners: [TexelOwner], w: u32, h: u32, t: u32, uv: [ig.math.Vec2; 3], pad: f32) {
+    let area = (uv[1].x - uv[0].x) * (uv[2].y - uv[0].y) - (uv[2].x - uv[0].x) * (uv[1].y - uv[0].y)
+    if area.abs() < 1e-9 { return }
+    let lo = uv[0].min(uv[1]).min(uv[2])
+    let hi = uv[0].max(uv[1]).max(uv[2])
+    let length: [f32; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3 { length[k] = uv[(k + 2) % 3].sub(uv[(k + 1) % 3]).length().max(1e-9) }
+    for y in (lo.y - pad).floor().max(0.0).to_u32()..std.num.min((hi.y + pad).ceil().to_u32(), h) {
+        let py = y.to_f32() + 0.5
+        for x in (lo.x - pad).floor().max(0.0).to_u32()..std.num.min((hi.x + pad).ceil().to_u32(), w) {
+            let px = x.to_f32() + 0.5
+            // Barycentrics, and the distance (texels) inside the nearest edge.
+            let share: [f32; 3] = [0.0, 0.0, 0.0]
+            let inside = std.f32.MAX
+            for k in 0u64..3 {
+                let a = uv[(k + 1) % 3]
+                let b = uv[(k + 2) % 3]
+                share[k] = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / area
+                inside = inside.min(share[k] * area.abs() / length[k])
+            }
+            if inside < -pad { continue }
+            let at = (y * w + x).to_u64()
+            if inside > owners[at].inside {
+                for s in mut share { s = s.max(0.0) }
+                let sum = (share[0] + share[1] + share[2]).max(1e-9)
+                for s in mut share { s = s / sum }
+                owners[at] = TexelOwner { inside, triangle: t, share }
+            }
+        }
+    }
+}
+
+/// The field's gradient at `q` by four samples `h` along the corners of a tetrahedron.
+priv fn tetrahedral_gradient(field: Field, candidates: [u64], q: ig.math.Vec3, h: f32) -> ig.math.Vec3 {
+    let g = ig.math.Vec3.ZERO
+    for d in [ig.math.vec3(1.0, -1.0, -1.0), ig.math.vec3(-1.0, -1.0, 1.0), ig.math.vec3(-1.0, 1.0, -1.0), ig.math.Vec3.ONE] {
+        g = g.add(d.scale(field.with_candidates(q.add(d.scale(h)), candidates).distance))
+    }
+    g.over(4.0 * h)
+}
+
+/// `v` without what of it is along the unit `n`, unit length.
+@inline
+priv fn in_plane(v: ig.math.Vec3, n: ig.math.Vec3) -> ig.math.Vec3 { v.sub(n.scale(v.dot(n))).normalize_or_zero() }
+
+/// `u` in the plane across `n`, or anything there if it has nothing in it.
+@inline
+priv fn tangent_across(u: ig.math.Vec3, n: ig.math.Vec3) -> ig.math.Vec3 {
+    let t = in_plane(u, n)
+    if t == ig.math.Vec3.ZERO { n.cross(ig.math.Vec3.X).normalize_or_zero() } else { t }
+}
+
+/// One texel of chart `c`.
+priv fn DetailJob.texel(
+    job: DetailJob,
+    model: Model,
+    field: Field,
+    surface: DetailSurface,
+    flat: Unwrap,
+    c: u64,
+    owner: TexelOwner,
+    candidates: [u64],
+) -> TexelMaps {
+    let (u, v) = (flat.charts[c].u, flat.charts[c].v)
+    let t = flat.triangles[owner.triangle.to_u64()]
+    let corners: [u64; 3] = [
+        flat.vertices[t.a.to_u64()].source.to_u64(),
+        flat.vertices[t.b.to_u64()].source.to_u64(),
+        flat.vertices[t.c.to_u64()].source.to_u64(),
+    ]
+    let of_parts = corners[0] < surface.of_parts && corners[1] < surface.of_parts && corners[2] < surface.of_parts
+    let mesh_p = ig.math.Vec3.ZERO
+    let mesh_n = ig.math.Vec3.ZERO
+    let curvature: f32 = 0.0
+    let open: f32 = 0.0
+    for k in 0u64..3 {
+        mesh_p = mesh_p.add(surface.positions[corners[k]].scale(owner.share[k]))
+        mesh_n = mesh_n.add(surface.normals[corners[k]].scale(owner.share[k]))
+        curvature += job.curvature[corners[k]] * owner.share[k]
+        open += job.occlusion[corners[k]] * owner.share[k]
+    }
+    mesh_n = mesh_n.normalize_or(flat.charts[c].normal)
+    let material = surface.materials[corners[0]]
+
+    // The true surface point and its normal.
+    let p = mesh_p
+    let n = mesh_n
+    if of_parts {
+        let fine = (job.texel * 0.5).max(0.0003)
+        for _ in 0..3 {
+            let d = field.with_candidates(p, candidates).distance
+            if d.abs() < 1e-5 { break }
+            let g = tetrahedral_gradient(field, candidates, p, fine)
+            let g2 = g.dot(g)
+            if g2 < 1e-8 { break }
+            p = p.sub(g.scale(d / g2))
+        }
+        if p.distance(mesh_p) > 0.02 { p = mesh_p }
+        n = tetrahedral_gradient(field, candidates, p, fine).normalize_or_zero()
+        if n == ig.math.Vec3.ZERO || n.dot(mesh_n) < 0.0 { n = mesh_n }
+    }
+
+    // Who owns it: the deciding part, or the paint covering the mesh.
+    let here = field.with_candidates(p, candidates)
+    let part: Option<u64> = if of_parts {
+        here.dominant
+    } else if field.paint(p) is .Some((_, painter)) {
+        .Some(painter)
+    } else {
+        .None
+    }
+    let frame: Option<Frame> = if part is .Some(i) { .Some(job.frames[i]) } else { .None }
+    let coords = if frame is .Some(f) { f.coords(p, n) } else { Coords { at: ig.math.vec2(p.dot(u), p.dot(v)), along: u, around: v } }
+    let tangent = tangent_across(u, n)
+    let bitangent = n.cross(tangent)
+
+    if of_parts {
+        let around: f32 = 0.0
+        for axis in [ig.math.Vec3.X, ig.math.Vec3.UP, ig.math.Vec3.Z] {
+            let step = axis.scale(CURVATURE_STEP)
+            around += field.with_candidates(p.add(step), candidates).distance
+                + field.with_candidates(p.sub(step), candidates).distance - 2.0 * here.distance
+        }
+        curvature = around / (CURVATURE_STEP * CURVATURE_STEP)
+    }
+    let ao: f32 = 1.0
+    if job.ao > 0.0 {
+        let base = if of_parts { 0.0 } else { here.distance.max(0.0) }
+        let shut: f32 = 0.0
+        for (step, weight) in AO_STEPS {
+            let d = field.with_candidates(p.add(n.scale(step)), candidates).distance
+            shut += weight * ((step + base - d) / step).max(0.0)
+        }
+        // On a mesh, also what the meshes cast on it.
+        ao = ((1.0 - shut * job.ao) * (if of_parts { 1.0 } else { open })).clamp(0.0, 1.0)
+    }
+
+    let own = part is .Some(i) && field.prims[i].part.material == .Some(material)
+    let layers = if own { job.of_part[part ?? 0].view_of() } else { job.of_material[material.to_u64()].view_of() }
+    let seam: Option<SeamHit> = .None
+    if std.slice.any(layers, { l => l is .Stitches { .. } | .Seams { .. } }) && nearest_seam(job.seams, p, material) is .Some(hit) {
+        // Directions in the tangent plane.
+        hit.away = in_plane(hit.away, n)
+        hit.tangent = in_plane(hit.tangent, n)
+        seam = .Some(hit)
+    }
+    let x = TexelPlace { p, n, of_parts, frame, coords, seam, curvature, ao, texel: job.texel }
+
+    // Detail normal: the layers' height gradient, averaged over four points of the texel.
+    let detailed = n
+    if std.slice.any(layers, { l => !(l is .Variation { .. } | .EdgeWear { .. } | .Grime { .. }) }) {
+        let e = job.texel * 0.3
+        let du: f32 = 0.0
+        let dv: f32 = 0.0
+        for (su, sv) in [(-0.25f32, -0.25f32), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
+            let o = tangent.scale(su * job.texel).add(bitangent.scale(sv * job.texel))
+            du += (raised(layers, x, o.add(tangent.scale(e))) - raised(layers, x, o.sub(tangent.scale(e)))) / (2.0 * e)
+            dv += (raised(layers, x, o.add(bitangent.scale(e))) - raised(layers, x, o.sub(bitangent.scale(e)))) / (2.0 * e)
+        }
+        detailed = n.sub(tangent.scale(du * 0.25)).sub(bitangent.scale(dv * 0.25)).normalize_or_zero()
+    }
+
+    // In the frame the renderer rebuilds: interpolated vertex normal, chart tangent, w = 1.
+    let tn = tangent_across(u, mesh_n)
+    let bn = mesh_n.cross(tn)
+    let local = ig.math.vec3(detailed.dot(tn), detailed.dot(bn), detailed.dot(mesh_n).max(0.05)).normalize_or_zero()
+    let index = material.to_u64()
+    let l = x.look(layers, model.materials[index])
+    let own_color = model.materials[index].color.max(ig.math.Vec3.splat(1e-3))
+    let shown = l.color.div(own_color).to_array()
+    let base: [u8; 4] = [255, 255, 255, 255]
+    for k in 0u64..3 { base[k] = ig.math.linear_to_srgb8(shown[k] / COLOR_RANGE) }
+    TexelMaps {
+        base,
+        normal: [to_unorm8(local.x), to_unorm8(local.y), to_unorm8(local.z), 255],
+        orm: [unorm8(ao), unorm8(l.roughness), unorm8(l.metalness), unorm8(model.materials[index].subsurface)],
+    }
+}

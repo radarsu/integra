@@ -1,0 +1,502 @@
+/// Worlds as canonical bytes, and the hash of a state.
+///
+/// ```text
+/// header       "INTG" format:u32 fingerprint:u64 partition:u16 tick:u64 next_sequence:u64
+/// entities     count:u32 id:u64*
+/// column_count:u32
+/// column*      name_len:u16 name version:u32 value_size:u32 count:u32 id:u64* value*
+/// ```
+///
+/// Everything is little-endian and every list ascends by id, so equal worlds have equal bytes and a
+/// snapshot can be compared, hashed and delta-encoded without knowing the game.
+///
+/// The hash of a state is taken in two levels, so that a world can keep the part of it that has not
+/// changed:
+///
+/// ```text
+/// digest(section) = XXH3-128 of the section's bytes
+/// state hash      = XXH3-64 of  header, digest(entities), column_count, digest(column)*
+/// ```
+///
+/// One definition, two routes to it: [[snapshot_hash]] from bytes, digesting every section, and
+/// [[World.hash]] from a live world, which keeps each section's digest with the stamp of the contents
+/// it was taken of. The digests are 128 bits wide so that the 64-bit result is as good a fingerprint
+/// as a hash of the bytes whole.
+namespace ig.kernel
+
+const MAGIC: u32 = 0x4754_4e49
+const FORMAT: u32 = 1
+/// The bytes every snapshot starts with, up to the list of entities.
+pub const HEADER: u64 = 34
+/// Where the id counter starts in the header, which it ends.
+const SEQUENCE_AT: u64 = 26
+
+/// The fingerprint of a world's state: equal for equal snapshot bytes and, as far as 64 bits tell,
+/// only for them. 16 hex digits, in text and in JSON (where a number would lose precision).
+@derive(Copy, Eq, Ord, Hash, Default)
+pub struct StateHash { raw: u64 = 0 }
+
+impl std.Show for StateHash {
+    fn show(h: StateHash, mut out: str) { out.push(ig.kernel.hex16(h.raw)) }
+}
+
+impl std.Json for StateHash {
+    fn to_json(h: StateHash, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, hex16(h.raw)) }
+    fn from_json(bytes: [u8], mut at: u64) -> StateHash fails { std.json.Bad } {
+        let text = std.json.get_str(bytes, mut at)?
+        let .Some(raw) = parse_hex16(text) else { fail bad_json("a state hash of 16 hex digits") }
+        StateHash { raw }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> StateHash fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> StateHash fails { std.json.Bad } { fail bad_json("a state hash") }
+}
+
+/// 16 hex digits.
+pub fn hex16(x: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(x, 16, .Lower)
+    std.bytes.to_str(out) ?? ""
+}
+
+/// The number the hex digit `c` stands for.
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+        else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+/// What [[hex16]] wrote.
+pub fn parse_hex16(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 16 { return .None }
+    let x: u64 = 0
+    for i in 0..text.len() {
+        let .Some(digit) = hex_digit(text.byte(i)) else { return .None }
+        x = (x << 4) | digit.to_u64()
+    }
+    .Some(x)
+}
+
+/// Why bytes are not a snapshot this build can read.
+@derive(Eq)
+pub enum SnapshotError {
+    BadMagic
+    UnsupportedFormat { format: u32 }
+    /// Written by a build with other rules.
+    SchemaMismatch { expected: u64, found: u64 }
+    Truncated
+    Corrupt { why: str }
+    /// It names content that is neither the world's nor where it was to be had from.
+    Missing { nodes: Vec<ContentHash> }
+}
+
+impl std.Show for SnapshotError {
+    fn show(e: SnapshotError, mut out: str) {
+        match e {
+            .BadMagic => out.push("not an integra snapshot"),
+            .UnsupportedFormat(format) => out.push("unsupported snapshot format $format"),
+            .SchemaMismatch { expected, found } => out.push("schema mismatch: this build is ${hex16(expected)}, the snapshot is ${hex16(found)}"),
+            .Truncated => out.push("snapshot is truncated"),
+            .Corrupt(why) => out.push("snapshot is corrupt: $why"),
+            .Missing(nodes) => out.push(std.text.show(Lacking { nodes: nodes.clone() })),
+        }
+    }
+}
+
+// ---- Writing ----
+
+/// The header of a snapshot of `w`.
+pub fn World.put_header<S>(w: World<S>, mut out: Vec<u8>) {
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(FORMAT)
+    out.push_u64_le(w.layout.fingerprint)
+    out.push_u16_le(w.partition)
+    out.push_u64_le(w.tick)
+    out.push_u64_le(w.next_sequence)
+}
+
+/// The world as canonical bytes.
+pub fn World.snapshot<S: Columns + std.Storable>(w: World<S>) -> Vec<u8> {
+    let bytes = HEADER + 8 + w.entities.rows.len() * 8
+    for i in 0..w.columns() {
+        let info = w.info(i)
+        bytes += 14 + info.name.len() + w.rows(i).len() * (8 + info.size)
+    }
+    let out = Vec.with_capacity<u8>(bytes)
+    w.put_header(mut out)
+    put_ids(w.entities.rows, mut out)
+    out.push_u32_le(w.columns().to_u32())
+    for i in 0..w.columns() { w.put(i, mut out) }
+    out
+}
+
+/// A state hash put together from its parts, in order.
+priv fn state_hash(header: [u8], entities: Digest, columns: Vec<Digest>) -> StateHash {
+    let parts = Vec.with_capacity<u8>(HEADER + 20 + columns.len() * 16)
+    parts.push_bytes(header)
+    parts.push_u64_le(entities.low)
+    parts.push_u64_le(entities.high)
+    parts.push_u32_le(columns.len().to_u32())
+    for d in columns {
+        parts.push_u64_le(d.low)
+        parts.push_u64_le(d.high)
+    }
+    StateHash { raw: ig.codec.xxh3_64(parts) }
+}
+
+/// The hash of this world's state: [[snapshot_hash]] of its snapshot, without building the bytes and
+/// without reading what has not changed since it was last taken. A replica keeps the digests, so a
+/// fork hashes what it changed. Any number of threads may ask at once.
+pub fn World.hash<S: Columns + std.Storable>(w: World<S>) -> StateHash {
+    let scratch: Vec<u8> = []
+    let now = w.entities.stamp.get()
+    let entities = match w.entities.stamp.kept(now) {
+        .Some(kept) => kept,
+        .None => {
+            let digest = ids_digest(w.entities.rows, mut scratch)
+            w.entities.stamp.keep(now, digest)
+            digest
+        },
+    }
+    let columns = Vec.with_capacity<Digest>(w.columns())
+    for i in 0..w.columns() { columns.push(w.digest(i, mut scratch)) }
+    let header = Vec.with_capacity<u8>(HEADER)
+    w.put_header(mut header)
+    state_hash(header, entities, columns)
+}
+
+// ---- Reading ----
+
+/// Reads a snapshot's bytes front to back.
+priv struct Reader { at: u64 }
+
+priv fn Reader.take(mut r: Reader, bytes: [u8], n: u64) -> [u8] from { bytes } fails { SnapshotError } {
+    if n > bytes.len() - r.at { fail .Truncated }
+    r.at += n
+    bytes[r.at - n..r.at]
+}
+
+priv fn Reader.u16(mut r: Reader, bytes: [u8]) -> u16 fails { SnapshotError } { std.bytes.load_u16_le(r.take(bytes, 2)?, 0) }
+priv fn Reader.u32(mut r: Reader, bytes: [u8]) -> u32 fails { SnapshotError } { std.bytes.load_u32_le(r.take(bytes, 4)?, 0) }
+priv fn Reader.u64(mut r: Reader, bytes: [u8]) -> u64 fails { SnapshotError } { std.bytes.load_u64_le(r.take(bytes, 8)?, 0) }
+
+/// Where one column's parts are in a snapshot's bytes.
+@derive(Copy)
+pub struct Section {
+    /// Where the section starts: its name's length.
+    start: u64
+    name: u64
+    name_len: u64
+    version: u32
+    size: u64
+    count: u64
+    ids: u64
+    values: u64
+    end: u64
+}
+
+/// A snapshot taken apart, nothing in it checked against a schema.
+pub struct Parsed {
+    fingerprint: u64
+    partition: u16
+    tick: u64
+    next_sequence: u64
+    /// Where the ids of the entities start, and how many there are.
+    entities: u64
+    population: u64
+    columns: Vec<Section>
+}
+
+/// Take a snapshot apart. Fails on bytes that are not sections laid out as a snapshot's are; what the
+/// sections hold (whose schema, which ids) is not looked at.
+pub fn parse_snapshot(bytes: [u8]) -> Parsed fails { SnapshotError } {
+    let r = Reader { at: 0 }
+    if r.u32(bytes)? != MAGIC { fail .BadMagic }
+    let format = r.u32(bytes)?
+    if format != FORMAT { fail SnapshotError.UnsupportedFormat { format } }
+    let fingerprint = r.u64(bytes)?
+    let partition = r.u16(bytes)?
+    let tick = r.u64(bytes)?
+    let next_sequence = r.u64(bytes)?
+    let population = r.u32(bytes)?.to_u64()
+    let entities = r.at
+    let _ = r.take(bytes, population * 8)?
+    let columns: Vec<Section> = []
+    for _ in 0..r.u32(bytes)? {
+        let start = r.at
+        let name_len = r.u16(bytes)?.to_u64()
+        let name = r.at
+        let _ = r.take(bytes, name_len)?
+        let version = r.u32(bytes)?
+        let size = r.u32(bytes)?.to_u64()
+        let count = r.u32(bytes)?.to_u64()
+        let ids = r.at
+        let _ = r.take(bytes, count * 8)?
+        let values = r.at
+        let _ = r.take(bytes, count * size)?
+        columns.push(Section { start, name, name_len, version, size, count, ids, values, end: r.at })
+    }
+    if r.at != bytes.len() { fail SnapshotError.Corrupt { why: "${bytes.len() - r.at} trailing bytes" } }
+    Parsed { fingerprint, partition, tick, next_sequence, entities, population, columns }
+}
+
+/// The state hash of the world these bytes hold: [[World.hash]] of the world they were taken from,
+/// from the bytes alone.
+pub fn snapshot_hash(bytes: [u8]) -> StateHash fails { SnapshotError } {
+    let parsed = parse_snapshot(bytes)?
+    let columns: Vec<Digest> = []
+    for c in parsed.columns { columns.push(digest_of(bytes[c.start..c.end])) }
+    state_hash(bytes[0..HEADER], digest_of(bytes[HEADER..parsed.entities + parsed.population * 8]), columns)
+}
+
+/// A look into a snapshot without restoring a world: its tick, and every value of one component with
+/// its entity, ascending. Costs a skip over every other column, so a client can read one kind of
+/// thing from every state it is sent, even those it never restores. A snapshot without the column
+/// holds none of it; one of another version or size is refused.
+pub fn snapshot_peek<T: Component + Pod>(bytes: [u8]) -> (u64, Vec<(EntityId, T)>) fails { SnapshotError } {
+    let parsed = parse_snapshot(bytes)?
+    let info = component_info<T>()
+    let found: Vec<(EntityId, T)> = []
+    for c in parsed.columns {
+        if !is_text(bytes[c.name..c.name + c.name_len], info.name) { continue }
+        if c.version != info.version || c.size != info.size {
+            fail SnapshotError.Corrupt {
+                why: "`${info.name}` is v${c.version} (${c.size} bytes), not v${info.version} (${info.size} bytes)"
+            }
+        }
+        for i in 0..c.count {
+            let id = EntityId { raw: std.bytes.load_u64_le(bytes, c.ids + i * 8) }
+            found.push((id, Pod.load(bytes, c.values + i * c.size)))
+        }
+        break
+    }
+    (parsed.tick, found)
+}
+
+priv fn is_text(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() { return false }
+    for i in 0..bytes.len() { if bytes[i] != text.byte(i) { return false } }
+    true
+}
+
+/// Whether the ids from `at` on strictly ascend.
+@overflow(wrap)
+priv fn ascending(bytes: [u8], at: u64, count: u64) -> bool {
+    let from: u64 = 1
+    while from < count {
+        // A block at a time, asked of all of it at once.
+        let n = std.num.min(count - from, 256)
+        let ids = bytes[at + from * 8 - 8..at + (from + n) * 8]
+        let falls: u64 = 0
+        for i in 0..n { falls |= if std.bytes.load_u64_le(ids, i * 8) >= std.bytes.load_u64_le(ids, i * 8 + 8) { 1 } else { 0 } }
+        if falls != 0 { return false }
+        from += n
+    }
+    true
+}
+
+/// Whether every id of a column (ascending) is among the entities (ascending).
+priv fn all_alive(bytes: [u8], parsed: Parsed, c: Section) -> bool {
+    if c.count == 0 { return true }
+    let (entities, population) = (parsed.entities, parsed.population)
+    let at: u64 = 0
+    // The ids of a column that everyone has from one on are the entities' own.
+    let first = std.bytes.load_u64_le(bytes, c.ids)
+    while at < population && std.bytes.load_u64_le(bytes, entities + at * 8) < first { at += 1 }
+    if c.count <= population - at && bytes[c.ids..c.ids + c.count * 8] == bytes[entities + at * 8..entities + (at + c.count) * 8] {
+        return true
+    }
+    for i in 0..c.count {
+        let id = std.bytes.load_u64_le(bytes, c.ids + i * 8)
+        while at < population && std.bytes.load_u64_le(bytes, entities + at * 8) < id { at += 1 }
+        if at == population || std.bytes.load_u64_le(bytes, entities + at * 8) != id { return false }
+        at += 1
+    }
+    true
+}
+
+/// Read and check a snapshot against this world's schema, changing nothing.
+priv fn world_parse<S: Columns + std.Storable>(w: World<S>, bytes: [u8]) -> Parsed fails { SnapshotError } {
+    let parsed = parse_snapshot(bytes)?
+    if parsed.fingerprint != w.layout.fingerprint {
+        fail SnapshotError.SchemaMismatch { expected: w.layout.fingerprint, found: parsed.fingerprint }
+    }
+    if !ascending(bytes, parsed.entities, parsed.population) { fail SnapshotError.Corrupt { why: "ids are not strictly increasing" } }
+    if parsed.population == 0 || std.bytes.load_u64_le(bytes, parsed.entities) != WORLD.raw {
+        fail SnapshotError.Corrupt { why: "the world entity is missing" }
+    }
+    if parsed.columns.len() != w.columns() {
+        fail SnapshotError.Corrupt { why: "${parsed.columns.len()} columns for a schema of ${w.columns()}" }
+    }
+    // What the world holds already is in order and alive.
+    let known = holds_ids(w.entities.rows, bytes[parsed.entities..parsed.entities + parsed.population * 8])
+    for i in 0..parsed.columns.len() {
+        let c = parsed.columns[i]
+        let info = w.info(i)
+        if !is_text(bytes[c.name..c.name + c.name_len], info.name) || c.version != info.version || c.size != info.size {
+            let name = std.text.from_utf8_lossy(bytes[c.name..c.name + c.name_len])
+            fail SnapshotError.Corrupt {
+                why: "column `$name` v${c.version} (${c.size} bytes) where `${info.name}` v${info.version} (${info.size} bytes) was expected"
+            }
+        }
+        if known && w.rows(i).settled() && same_ids(w.rows(i), bytes[c.ids..c.values]) { continue }
+        if !ascending(bytes, c.ids, c.count) { fail SnapshotError.Corrupt { why: "ids are not strictly increasing" } }
+        if !all_alive(bytes, parsed, c) {
+            fail SnapshotError.Corrupt { why: "`${info.name}` belongs to an entity that is not alive" }
+        }
+    }
+    parsed
+}
+
+/// Replace this world's state with a snapshot's. On error the world is left as it was.
+///
+/// Content the snapshot names that the world does not hold is taken from `from`, where a driver keeps what
+/// it received or stored ([[Nodes]]): the world is whole again, or this fails naming what is missing.
+///
+/// In place, and only where it differs: a column that already holds exactly what the snapshot does
+/// is left alone, its stamp too, so whatever kept it knows it is unchanged. Restoring a world from
+/// the next state of the same stream costs what changed, plus a comparison of the rest.
+pub fn World.restore<S: Columns + std.Storable>(
+    mut w: World<S>, bytes: [u8], from: Nodes = Nodes.new()
+) fails { SnapshotError } {
+    let parsed = world_parse(w, bytes)?
+    let named: Vec<ContentHash> = []
+    let tables: Option<ContentHash> = .None
+    for i in 0..parsed.columns.len() {
+        let c = parsed.columns[i]
+        world_section_content(w, i, bytes[c.values..c.end], mut named, mut tables)
+    }
+    world_ready_content(mut w, named, tables, from)?
+    w.partition = parsed.partition
+    w.tick = if ig.math.fault("kernel.restore_keeps_later_tick") { std.num.max(w.tick, parsed.tick) } else { parsed.tick }
+    w.next_sequence = parsed.next_sequence
+    w.signals.begin(parsed.tick)
+    w.notes.cut(w.tick)
+    let ids = bytes[parsed.entities..parsed.entities + parsed.population * 8]
+    if !w.entities.rows.settled() || !same_ids(w.entities.rows, ids) {
+        w.entities.stamp.changed()
+        w.entities.rows.reset(pod_values<EntityId>(ids))
+    }
+    for i in 0..parsed.columns.len() {
+        let c = parsed.columns[i]
+        world_update(mut w, i, bytes[c.ids..c.values], bytes[c.values..c.end])
+    }
+}
+
+/// Go back to a snapshot of this world, one it took earlier, keeping the world's clock: the tick stays
+/// where it is, so time still only runs forward (inputs, recordings and every driver count on that),
+/// and the id counter never goes back, so no id ever means two things.
+///
+/// The entities `keep` picks stay exactly as they are, every component of them, whatever the snapshot
+/// holds of them (it is asked about this world's entities, [[WORLD]] included: keeping that keeps
+/// every resource). Everything else is as the snapshot has it: entities it holds are back as they
+/// were, the others are gone. What the rewound world means (references from what came back to what was
+/// kept, ticks that are now further in the past) is the caller's business.
+///
+/// A snapshot of another partition or schema is refused. Content that is gone since is taken from `from`, as
+/// in [[World.restore]]. On error the world is left as it was.
+pub fn World.rewind<S: Columns + std.Storable>(
+    mut w: World<S>, bytes: [u8], keep: EntityId -> bool, from: Nodes = Nodes.new()
+) fails { SnapshotError } {
+    let parsed = world_parse(w, bytes)?
+    if parsed.partition != w.partition {
+        fail SnapshotError.Corrupt { why: "a snapshot of partition ${parsed.partition} cannot rewind partition ${w.partition}" }
+    }
+    let picked: Vec<EntityId> = []
+    for id in w.living() { if keep(id) { picked.push(id) } }
+    let kept = Rows.from_sorted(picked)
+    let was = pod_values<EntityId>(bytes[parsed.entities..parsed.entities + parsed.population * 8])
+
+    let named: Vec<ContentHash> = []
+    let tables: Option<ContentHash> = .None
+    let columns: Vec<(Vec<u8>, Vec<u8>)> = []
+    for i in 0..parsed.columns.len() {
+        let c = parsed.columns[i]
+        let theirs = pod_values<EntityId>(bytes[c.ids..c.values])
+        let ids: Vec<u8> = []
+        let values: Vec<u8> = []
+        let rows = w.rows(i)
+        let mine: Vec<(EntityId, u64)> = []
+        for at in rows.ordered() {
+            let row = at.to_u64()
+            if kept.position(rows.ids[row]) is .Some(_) { mine.push((rows.ids[row], row)) }
+        }
+        let (a, b): (u64, u64) = (0, 0)
+        while a < theirs.len() || b < mine.len() {
+            if a < theirs.len() && (kept.position(theirs[a]) is .Some(_)) { a += 1; continue }
+            if b == mine.len() || (a < theirs.len() && theirs[a] < mine[b].0) {
+                ids.push_u64_le(theirs[a].raw)
+                values.push_bytes(bytes[c.values + a * c.size..c.values + (a + 1) * c.size])
+                a += 1
+            } else {
+                ids.push_u64_le(mine[b].0.raw)
+                w.put_row(i, mine[b].1, mut values)
+                b += 1
+            }
+        }
+        world_section_content(w, i, values, mut named, mut tables)
+        columns.push((ids, values))
+    }
+    world_ready_content(mut w, named, tables, from)?
+    for i in 0..columns.len() { world_update(mut w, i, columns[i].0, columns[i].1) }
+    w.next_sequence = std.num.max(w.next_sequence, parsed.next_sequence)
+    w.entities.stamp.changed()
+    w.entities.rows.reset(in_either(was, kept.ids))
+}
+
+/// The ids in either of two ascending lists, ascending.
+priv fn in_either(a: [EntityId], b: [EntityId]) -> Vec<EntityId> {
+    let out = Vec.with_capacity<EntityId>(a.len() + b.len())
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i] < b[j]) {
+            out.push(a[i])
+            i += 1
+        } else {
+            if i < a.len() && a[i] == b[j] { i += 1 }
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}
+
+/// The ids in exactly one of two ascending lists, ascending.
+pub fn in_one(a: [EntityId], b: [EntityId]) -> Vec<EntityId> {
+    let out: Vec<EntityId> = []
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            i += 1
+            j += 1
+        } else if j == b.len() || (i < a.len() && a[i] < b[j]) {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}
+
+/// The canonical bytes of what `ids` (in any order, repeats allowed) hold in this world: the tick,
+/// then for each of them in id order whether it lives and its row of every column that has one. Two
+/// worlds' subsets of the same entities are equal exactly when those entities hold the same in both at
+/// the same tick, whatever else differs: what a client in lite prediction compares.
+pub fn World.subset<S: Columns + std.Storable>(w: World<S>, ids: [EntityId]) -> Vec<u8> {
+    let sorted = ids.to_vec()
+    sorted.sort()
+    let out: Vec<u8> = []
+    out.push_u64_le(w.tick)
+    for k in 0..sorted.len() {
+        let id = sorted[k]
+        if k > 0 && sorted[k - 1] == id { continue }
+        out.push_u64_le(id.raw)
+        out.push(if w.lives(id) || ig.math.fault("kernel.subset_calls_every_entity_alive") { 1 } else { 0 })
+        for i in 0..w.columns() {
+            let .Some(row) = w.rows(i).position(id) else { continue }
+            out.push_u32_le(i.to_u32())
+            w.put_row(i, row, mut out)
+        }
+    }
+    out
+}

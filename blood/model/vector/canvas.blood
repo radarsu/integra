@@ -1,0 +1,206 @@
+/// A picture being drawn on: 8-bit colour premultiplied by its alpha (encoded as it is, sRGB and all),
+/// filled and stroked with colours and gradients in 16-bit integers, with textures and layers in floats
+/// (tiny-skia's raster pipelines, `lowp` and `highp`).
+namespace ig.model.vector
+
+pub struct Canvas {
+    pub width: u32
+    pub height: u32
+    /// RGBA, premultiplied.
+    pub pixels: Vec<u8>
+}
+
+/// How a colour meets what is drawn already.
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    Over
+    /// Cut away.
+    Clear
+    /// Each where the other is not. This one and those below are of layers only.
+    Xor
+    /// Where something is drawn already, and nothing else is left.
+    In
+    /// Where nothing is drawn yet, and nothing else is left.
+    Out
+    /// On top of what is drawn already, and nowhere else.
+    Atop
+    /// The sum.
+    Plus
+}
+
+pub fn Canvas.new(width: u32, height: u32) -> Canvas {
+    Canvas { width, height, pixels: Vec.filled(width.to_u64() * height.to_u64() * 4, 0) }
+}
+
+fn Canvas.cells(c: Canvas) -> Cells {
+    Cells { left: 0, top: 0, right: c.width.to_i32(), bottom: c.height.to_i32() }
+}
+
+/// What lies under a pattern that is not of pixels.
+priv fn no_image() -> Canvas { Canvas { width: 0, height: 0, pixels: [] } }
+
+/// The inside of `path`, by its winding or (`even_odd`) by every other crossing.
+pub fn Canvas.fill(mut c: Canvas, path: Outline, paint: Paint, even_odd: bool, transform: Affine, blend: Blend) {
+    c.lay(path.transformed(transform), even_odd, paint.brush(transform, blend) ?? return, no_image())
+}
+
+/// The inside of `path`, with `image`.
+pub fn Canvas.fill_with(
+    mut c: Canvas,
+    path: Outline,
+    texture: Texture,
+    image: Canvas,
+    even_odd: bool,
+    transform: Affine,
+) {
+    c.lay(path.transformed(transform), even_odd, texture.brush(image, transform) ?? return, image)
+}
+
+priv fn Canvas.lay(mut c: Canvas, placed: Outline, even_odd: bool, move brush: Brush, image: Canvas) {
+    if !fills(placed) { return }
+    let around = (placed.bounds() ?? return).cells().within(c.cells()) ?? return
+    brush.prepare(around)
+    scan(placed, even_odd, c.width, c.height, { y, x, cover => brush.row(mut c, image, x, y, cover) })
+}
+
+/// Whether there is an inside worth filling.
+priv fn fills(path: Outline) -> bool {
+    let r = path.bounds() ?? return false
+    let most = std.f32.MAX * 0.25
+    r.width().abs() > NEARLY_ZERO && r.height().abs() > NEARLY_ZERO && r.left >= -most && r.top >= -most
+        && r.right <= most && r.bottom <= most
+}
+
+/// A line along `path`. Thinner than a pixel it is drawn a pixel wide, and fainter.
+pub fn Canvas.stroke(mut c: Canvas, path: Outline, paint: Paint, stroke: Stroke, transform: Affine) {
+    c.draw_line(path, stroke, transform, no_image(), { share =>
+        if share is .Some(by) { paint.faded(by).brush(transform, .Over) } else { paint.brush(transform, .Over) }
+    })
+}
+
+/// A line along `path`, with `image`.
+pub fn Canvas.stroke_with(
+    mut c: Canvas,
+    path: Outline,
+    texture: Texture,
+    image: Canvas,
+    stroke: Stroke,
+    transform: Affine,
+) {
+    c.draw_line(path, stroke, transform, image, { share =>
+        let own = texture
+        if share is .Some(by) { own.opacity *= by.min(1.0).max(0.0) }
+        own.brush(image, transform)
+    })
+}
+
+/// With the brush `made` for how faint the line is, if it is.
+priv fn Canvas.draw_line(
+    mut c: Canvas,
+    path: Outline,
+    stroke: Stroke,
+    transform: Affine,
+    image: Canvas,
+    made: |Option<f32>| -> Option<Brush>,
+) {
+    let (x, y) = transform.scale()
+    let longest = if x.is_finite() && y.is_finite() && x.max(y) > 0.0 { x.max(y) } else { 1.0 }
+    if !stroke.dash.is_empty() {
+        let solid = stroke.clone()
+        solid.dash = []
+        let dashes = path.dashed(stroke.dash, stroke.dash_offset, longest) ?? return
+        return c.draw_line(dashes, solid, transform, image, made)
+    }
+    let across = Affine { sx: transform.sx, ky: transform.ky, kx: transform.kx, sy: transform.sy }
+    let a = reach_of(across.apply(ig.math.vec2(stroke.width, 0.0)))
+    let b = reach_of(across.apply(ig.math.vec2(0.0, stroke.width)))
+    if !(a <= 1.0 && b <= 1.0) {
+        let outline = path.stroked(stroke, longest) ?? return
+        return c.lay(outline.transformed(transform), false, made(.None) ?? return, image)
+    }
+    let share = (a + b) * 0.5
+    let faint: Option<f32> = if share == 1.0 { .None } else {
+        .Some(((255 * (share * 256.0).to_i32()) >> 8).to_f32() / 255.0)
+    }
+    let brush = made(faint) ?? return
+    brush.prepare(c.cells())
+    hairline(path.transformed(transform), stroke.cap, c.width, c.height, { x, y, share, is_run =>
+        brush.dot(mut c, image, x, y, share, is_run)
+    })
+}
+
+/// Skia's quick length.
+priv fn reach_of(v: ig.math.Vec2) -> f32 {
+    let x = v.x.abs()
+    let y = v.y.abs()
+    if x < y { y + x * 0.5 } else { x + y * 0.5 }
+}
+
+/// Lay `layer` on the picture with its corner at `(left, top)`.
+pub fn Canvas.draw(mut c: Canvas, layer: Canvas, left: i32, top: i32, opacity: f32, blend: Blend) {
+    let shown = Cells { left, top, right: left + layer.width.to_i32(), bottom: top + layer.height.to_i32() }
+        .within(c.cells()) ?? return
+    let one = std.simd.f32x4.splat(1.0)
+    let faint = std.simd.f32x4.splat(opacity)
+    let count = (shown.right - shown.left).to_u64()
+    for y in shown.top..shown.bottom {
+        let from = ((y - top).to_u64() * layer.width.to_u64() + (shown.left - left).to_u64()) * 4
+        let to = (y.to_u64() * c.width.to_u64() + shown.left.to_u64()) * 4
+        for i in 0..count {
+            let at = to + i * 4
+            let p = layer.pixels[from + i * 4..from + i * 4 + 4]
+            let alpha = p[3]
+            if (p[0] | p[1] | p[2] | alpha) == 0 && blend is .Over | .Atop | .Xor | .Plus { continue }
+            let s = layer.load(from + i * 4) * faint
+            if blend is .Over && alpha == 255 && opacity == 1.0 {
+                for k in 0u64..4 { c.pixels[at + k] = layer.pixels[from + i * 4 + k] }
+                continue
+            }
+            let d = c.load(at)
+            let clear = one - std.simd.f32x4.splat(std.simd.f32x4.lane(s, 3))
+            let under = std.simd.f32x4.splat(std.simd.f32x4.lane(d, 3))
+            c.store(at, match blend {
+                .Over => d * clear + s
+                .Clear => std.simd.f32x4.splat(0.0)
+                .Xor => s * (one - under) + d * clear
+                .In => s * under
+                .Out => s * (one - under)
+                .Atop => s * under + d * clear
+                .Plus => s + d
+            })
+        }
+    }
+}
+
+/// Keep of each pixel `mask` of 255.
+pub fn Canvas.keep(mut c: Canvas, mask: [u8]) {
+    for i in 0..mask.len() {
+        if mask[i] == 255 { continue }
+        for k in i * 4..i * 4 + 4 { c.pixels[k] = over255(c.pixels[k].to_u32() * mask[i].to_u32()).to_u8() }
+    }
+}
+
+/// How much of each pixel `path` covers.
+pub fn coverage(path: Outline, transform: Affine, width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64(), 0)
+    let placed = path.transformed(transform)
+    if fills(placed) {
+        scan(placed, false, width, height, { y, x, cover =>
+            let at = y.to_u64() * width.to_u64() + x.to_u64()
+            for i in 0..cover.len() { out[at + i] = cover[i] }
+        })
+    }
+    out
+}
+
+/// How light each pixel is, times its alpha.
+pub fn Canvas.luminance(c: Canvas) -> Vec<u8> {
+    Vec.from_fn(c.pixels.len() / 4, { i =>
+        let a = c.pixels[i * 4 + 3].to_f32() / 255.0
+        let by = if a == 0.0 { 1.0 } else { a }
+        let r = c.pixels[i * 4].to_f32() / 255.0 / by
+        let g = c.pixels[i * 4 + 1].to_f32() / 255.0 / by
+        let b = c.pixels[i * 4 + 2].to_f32() / 255.0 / by
+        ((r * 0.2126 + g * 0.7152 + b * 0.0722) * a * 255.0).max(0.0).min(255.0).ceil().to_u8()
+    })
+}

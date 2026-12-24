@@ -1,0 +1,428 @@
+/// What the control plane keeps on disk: one SQLite database (WAL, `synchronous=FULL`), written in a transaction
+/// before any answer that depends on it goes out. It is the file a control plane built in Rust keeps: either opens
+/// what the other wrote.
+///
+/// - `meta`: the format of this database ([[STORE_FORMAT]]), the game it is for, and the counters that never go
+///   back: the next account id, the next character id, the next `ig.kernel.Epoch`.
+/// - `accounts`: name (and its lowercase key), Argon2id PHC string (empty: a provisional account), when made, admin
+///   flag, and the account's newest claim to play (its epoch, and the character it plays while it is in play).
+/// - `characters`: per account, its name (and key), when made and last played, profile, newest record and the
+///   `(claim, seq)` that wrote it.
+/// - `sessions`: a hash of each session token (never the token) and when it was last used.
+/// - `partitions`: every durable partition (the game's own and every place founded for good), with its level, seed,
+///   region, newest lease epoch and its order of hosting.
+/// - `names`: every name a place was ever founded under (never founded over again).
+///
+/// Numbers of 64 bits are kept by their bits (SQLite's are signed). A database of another format or game is
+/// [[OpenError.Incompatible]]: there is no migration, the game starts over.
+namespace ig.control
+
+/// The layout of the database. A database of another is not read: the game starts over.
+pub const STORE_FORMAT: u64 = 2
+
+priv const SCHEMA: str = "
+CREATE TABLE meta (key TEXT PRIMARY KEY, value ANY) STRICT;
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    password TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    admin INTEGER NOT NULL,
+    claim INTEGER NOT NULL,
+    playing INTEGER NOT NULL
+) STRICT;
+CREATE TABLE characters (
+    id INTEGER PRIMARY KEY,
+    account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    played INTEGER NOT NULL,
+    profile BLOB NOT NULL,
+    record BLOB NOT NULL,
+    claim INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    region INTEGER NOT NULL
+) STRICT;
+CREATE TABLE sessions (
+    hash BLOB PRIMARY KEY,
+    account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    used INTEGER NOT NULL
+) STRICT;
+CREATE TABLE partitions (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('game', 'founded')),
+    level TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    region INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    ord INTEGER NOT NULL
+) STRICT;
+CREATE TABLE names (name TEXT PRIMARY KEY) STRICT;
+"
+
+/// A counter that never goes back.
+priv enum Counter { NextAccount, NextCharacter, NextEpoch }
+
+priv fn Counter.key(c: Counter) -> str {
+    match c { .NextAccount => "next_account", .NextCharacter => "next_character", .NextEpoch => "next_epoch" }
+}
+
+/// A durable partition, as kept.
+@derive(Eq, Show)
+priv struct PartitionRow {
+    name: str
+    is_founded: bool
+    level: str
+    seed: u64
+    r#region: u16
+    epoch: ig.kernel.Epoch
+    order: u64
+}
+
+/// What a database is: one of ours of this format for the game asked about, an empty one, or something else (why
+/// it is not ours).
+@derive(Eq, Show)
+priv enum Found { Ours, Empty, Other(str) }
+
+/// The database at `path`, made with the directories above it if there is none; none: one in memory.
+priv fn connect(path: Option<str>) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => fail .Io }
+    if path is .Some(path) {
+        let above = std.path.parent(path) ?? ""
+        if above != "" { std.sys.Fs.make_dir_all(above) catch { std.sys.IoError { .. } => fail .Io } }
+    }
+    let db = match path {
+        .Some(path) => bsqlite.Database.open_rw_with_key(path, key)?,
+        .None => bsqlite.Database.open_memory_rw_with_key(key)?,
+    }
+    errdefer db.close()
+    if path is .Some(_) { let _ = db.exec("PRAGMA journal_mode=WAL")? }
+    let _ = db.exec("PRAGMA synchronous=FULL")?
+    let _ = db.exec("PRAGMA foreign_keys=ON")?
+    db
+}
+
+priv fn identify(mut db: bsqlite.Database, game: str) -> Found needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tables = db.query("SELECT name FROM sqlite_schema WHERE type = 'table'")?
+    if tables.is_empty() { return .Empty }
+    let is_meta = false
+    for i in 0..tables.len() { if text_at(tables, i, 0)? == "meta" { is_meta = true } }
+    if !is_meta { return .Other("it is not a control plane's database") }
+    let format = meta(mut db, "format")?
+    if !(format is .Int(n) && n == STORE_FORMAT.to_i64()) {
+        return .Other("its format is ${value_text(format)}, this build's $STORE_FORMAT")
+    }
+    let stored = meta(mut db, "game")?
+    if !(stored.as_str() is .Some(name) && name == game) {
+        return .Other("it is for game ${value_text(stored)}, not `$game`")
+    }
+    .Ours
+}
+
+/// What `meta` keeps under `key`; null if nothing.
+priv fn meta(mut db: bsqlite.Database, key: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT value FROM meta WHERE key = ?1", [.text(key)])?
+    match rows.cell(0, 0) { .Some(value) => value.to_owned(), .None => .Null }
+}
+
+priv fn value_text(value: bsqlite.OwnedVal) -> str {
+    if value.as_i64() is .Some(n) { return "$n" }
+    if value.as_str() is .Some(text) { return "`$text`" }
+    "none it says"
+}
+
+/// Lay out an empty database for `game`.
+priv fn lay_out(mut db: bsqlite.Database, game: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction { mut tx =>
+        let _ = tx.exec(SCHEMA)?
+        put(mut tx, "INSERT INTO meta (key, value) VALUES ('format', ?1)", [whole(STORE_FORMAT)])?
+        put(mut tx, "INSERT INTO meta (key, value) VALUES ('game', ?1)", [.text(game)])?
+        for counter in [Counter.NextAccount, .NextCharacter, .NextEpoch] {
+            put(mut tx, "INSERT INTO meta (key, value) VALUES (?1, 1)", [.text(counter.key())])?
+        }
+    }?
+}
+
+priv fn count_of(mut db: bsqlite.Database, counter: Counter) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    match meta(mut db, counter.key())? { .Int(n) => n.to_u64(), _ => fail .Mismatch }
+}
+
+priv fn set_counter(mut db: bsqlite.Database, counter: Counter, value: u64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "UPDATE meta SET value = ?2 WHERE key = ?1", [.text(counter.key()), whole(value)])?
+}
+
+/// One statement with its values.
+priv fn put(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(sql, values)?
+}
+
+// ---- values ----
+
+priv fn whole(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+
+/// A number that may be none, kept as 0.
+priv fn whole_or(n: Option<u64>) -> bsqlite.OwnedVal { whole(n ?? 0) }
+
+priv fn whole_at(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 fails { bsqlite.Error } {
+    match rows.cell(row, column) { .Some(.Int(n)) => n.to_u64(), _ => fail .Mismatch }
+}
+
+priv fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { bsqlite.Error } {
+    let .Some(value) = rows.cell(row, column) else { fail .Mismatch }
+    let .Some(text) = value.as_str() else { fail .Mismatch }
+    text.clone()
+}
+
+priv fn bytes_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Vec<u8> fails { bsqlite.Error } {
+    match rows.cell(row, column) { .Some(.Blob(bytes)) => bytes.clone(), _ => fail .Mismatch }
+}
+
+// ---- what is read when it opens ----
+
+priv fn stored_accounts(mut db: bsqlite.Database) -> Vec<Account> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, name, password, created, admin, claim, playing FROM accounts ORDER BY id")?
+    let accounts: Vec<Account> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let playing = whole_at(rows, i, 6)?
+        accounts.push(Account {
+            id: whole_at(rows, i, 0)?,
+            name: text_at(rows, i, 1)?,
+            password: text_at(rows, i, 2)?,
+            created: whole_at(rows, i, 3)?,
+            is_admin: whole_at(rows, i, 4)? != 0,
+            claim: ig.kernel.Epoch { raw: whole_at(rows, i, 5)? },
+            playing: if playing == 0 { .None } else { .Some(playing) },
+        })
+    }
+    accounts
+}
+
+/// Every character, or why one cannot be read by this build (a profile of a size there is none of).
+priv fn stored_characters(mut db: bsqlite.Database) -> Result<Vec<Character>, str>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT id, account, name, created, played, profile, record, claim, seq, region FROM characters ORDER BY id",
+    )?
+    let characters: Vec<Character> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let name = text_at(rows, i, 2)?
+        let (profile, record) = (bytes_at(rows, i, 5)?, bytes_at(rows, i, 6)?)
+        if profile.len() != 16 { return .Err("character `$name`: a profile of ${profile.len()} bytes") }
+        let (low, high) = (std.bytes.load_u64_le(profile, 0), std.bytes.load_u64_le(profile, 8))
+        characters.push(Character {
+            id: whole_at(rows, i, 0)?,
+            owner: whole_at(rows, i, 1)?,
+            name,
+            created: whole_at(rows, i, 3)?,
+            played: whole_at(rows, i, 4)?,
+            profile: ig.kernel.Profile { low, high },
+            record: ig.kernel.Record { bytes: record },
+            written: Written { claim: ig.kernel.Epoch { raw: whole_at(rows, i, 7)? }, seq: whole_at(rows, i, 8)? },
+            r#region: region_at(rows, i, 9)?,
+        })
+    }
+    .Ok(characters)
+}
+
+priv fn region_at(rows: bsqlite.RowSet, row: u64, column: u64) -> u16 fails { bsqlite.Error } {
+    (whole_at(rows, row, column)? & 0xFFFF).to_u16()
+}
+
+/// Every session a token this build hands out could be of.
+priv fn stored_sessions(mut db: bsqlite.Database) -> Vec<(Vec<u8>, Session)>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT hash, account, used FROM sessions")?
+    let sessions: Vec<(Vec<u8>, Session)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let hash = bytes_at(rows, i, 0)?
+        if hash.len() != TOKEN_HASH_LENGTH { continue }
+        sessions.push((move hash, Session { account: whole_at(rows, i, 1)?, used: whole_at(rows, i, 2)? }))
+    }
+    sessions
+}
+
+/// Every durable partition, in hosting order.
+priv fn stored_partitions(mut db: bsqlite.Database) -> Vec<PartitionRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name, kind, level, seed, region, epoch, ord FROM partitions ORDER BY ord, name")?
+    let partitions: Vec<PartitionRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        partitions.push(PartitionRow {
+            name: text_at(rows, i, 0)?,
+            is_founded: text_at(rows, i, 1)? == "founded",
+            level: text_at(rows, i, 2)?,
+            seed: whole_at(rows, i, 3)?,
+            r#region: region_at(rows, i, 4)?,
+            epoch: ig.kernel.Epoch { raw: whole_at(rows, i, 5)? },
+            order: whole_at(rows, i, 6)?,
+        })
+    }
+    partitions
+}
+
+priv fn stored_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name FROM names")?
+    let names: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { names.push(text_at(rows, i, 0)?) }
+    names
+}
+
+// ---- what is written ----
+
+priv fn insert_account(mut db: bsqlite.Database, a: Account) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT INTO accounts (id, key, name, password, created, admin, claim, playing)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    put(mut db, sql, [
+        whole(a.id), .text(name_key(a.name)), .text(a.name), .text(a.password), whole(a.created), .bool(a.is_admin),
+        whole(a.claim.raw), whole_or(a.playing),
+    ])?
+}
+
+/// Account `id` is an admin from now on.
+priv fn store_admin(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "UPDATE accounts SET admin = 1 WHERE id = ?1", [whole(id)])?
+}
+
+/// Account `id` is an admin who signs in with `password` (a PHC string) from now on.
+priv fn store_seed_admin(mut db: bsqlite.Database, id: u64, password: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "UPDATE accounts SET admin = 1, password = ?2 WHERE id = ?1", [whole(id), .text(password)])?
+}
+
+priv fn store_claim(mut db: bsqlite.Database, id: u64, claim: ig.kernel.Epoch, playing: Option<u64>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE accounts SET claim = ?2, playing = ?3 WHERE id = ?1"
+    put(mut db, sql, [whole(id), whole(claim.raw), whole_or(playing)])?
+}
+
+/// Account `id` is called `name` and signs in with `password` (a PHC string) from now on.
+priv fn store_secured(mut db: bsqlite.Database, id: u64, name: str, password: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE accounts SET key = ?2, name = ?3, password = ?4 WHERE id = ?1"
+    put(mut db, sql, [whole(id), .text(name_key(name)), .text(name), .text(password)])?
+}
+
+/// Account `id` is gone, with its characters and sessions.
+priv fn delete_account(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "DELETE FROM accounts WHERE id = ?1", [whole(id)])?
+}
+
+priv fn insert_character(mut db: bsqlite.Database, c: Character) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT INTO characters
+        (id, account, key, name, created, played, profile, record, claim, seq, region)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+    put(mut db, sql, [
+        whole(c.id), whole(c.owner), .text(name_key(c.name)), .text(c.name), whole(c.created), whole(c.played),
+        .blob(profile_bytes(c.profile)), .blob(c.record.bytes), whole(c.written.claim.raw), whole(c.written.seq),
+        whole(c.r#region.to_u64()),
+    ])?
+}
+
+/// A profile's 16 bytes, as every message and file has them.
+priv fn profile_bytes(profile: ig.kernel.Profile) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(16)
+    bytes.push_u64_le(profile.low)
+    bytes.push_u64_le(profile.high)
+    bytes
+}
+
+/// Character `id` is called `name` from now on.
+priv fn store_character_name(mut db: bsqlite.Database, id: u64, name: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE characters SET key = ?2, name = ?3 WHERE id = ?1"
+    put(mut db, sql, [whole(id), .text(name_key(name)), .text(name)])?
+}
+
+/// `c` has another record from now on, and the profile the rules changed with it.
+priv fn store_record(mut db: bsqlite.Database, c: Character) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE characters SET record = ?2, claim = ?3, seq = ?4, profile = ?5 WHERE id = ?1"
+    put(mut db, sql, [
+        whole(c.id), .blob(c.record.bytes), whole(c.written.claim.raw), whole(c.written.seq),
+        .blob(profile_bytes(c.profile)),
+    ])?
+}
+
+/// Character `id` entered play now, from region `from`.
+priv fn store_played(mut db: bsqlite.Database, id: u64, played: u64, from: u16)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE characters SET played = ?2, region = ?3 WHERE id = ?1"
+    put(mut db, sql, [whole(id), whole(played), whole(from.to_u64())])?
+}
+
+priv fn erase_character(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "DELETE FROM characters WHERE id = ?1", [whole(id)])?
+}
+
+/// Keeps a session, or when one was last used.
+priv fn store_session(mut db: bsqlite.Database, hash: Vec<u8>, session: Session)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO sessions (hash, account, used) VALUES (?1, ?2, ?3)"
+    put(mut db, sql, [.blob(hash), whole(session.account), whole(session.used)])?
+}
+
+priv fn delete_session(mut db: bsqlite.Database, hash: Vec<u8>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "DELETE FROM sessions WHERE hash = ?1", [.blob(hash)])?
+}
+
+priv fn delete_sessions_before(mut db: bsqlite.Database, used: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "DELETE FROM sessions WHERE used < ?1", [whole(used)])?
+}
+
+priv fn store_partition(mut db: bsqlite.Database, row: PartitionRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO partitions (name, kind, level, seed, region, epoch, ord)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    put(mut db, sql, [
+        .text(row.name), .text(if row.is_founded { "founded" } else { "game" }), .text(row.level), whole(row.seed),
+        whole(row.r#region.to_u64()), whole(row.epoch.raw), whole(row.order),
+    ])?
+}
+
+priv fn delete_partition(mut db: bsqlite.Database, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "DELETE FROM partitions WHERE name = ?1", [.text(name)])?
+}
+
+priv fn store_region(mut db: bsqlite.Database, name: str, to: u16) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "UPDATE partitions SET region = ?2 WHERE name = ?1", [.text(name), whole(to.to_u64())])?
+}
+
+priv fn store_epoch(mut db: bsqlite.Database, name: str, epoch: ig.kernel.Epoch)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "UPDATE partitions SET epoch = ?2 WHERE name = ?1", [.text(name), whole(epoch.raw)])?
+}
+
+priv fn store_name(mut db: bsqlite.Database, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, "INSERT OR IGNORE INTO names (name) VALUES (?1)", [.text(name)])?
+}
+
+/// Erases everything but the account `keep` (made account 1, with no characters, no claim and no session) and the
+/// game's partitions; every counter starts over, but the epochs'.
+priv fn erase(mut db: bsqlite.Database, keep: Option<Account>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(
+        "DELETE FROM sessions; DELETE FROM characters; DELETE FROM accounts; DELETE FROM names;
+        DELETE FROM partitions WHERE kind = 'founded';",
+    )?
+    if keep is .Some(admin) { insert_account(mut db, admin)? }
+    set_counter(mut db, .NextAccount, if keep is .Some(_) { 2 } else { 1 })?
+    set_counter(mut db, .NextCharacter, 1)?
+}
+
+/// The login (name and PHC string) of admin `name` in the database at `path`, if it can be read at all: what
+/// starting over keeps of a database this build cannot otherwise read.
+priv fn admin_login(path: str, name: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Random } {
+    let read: Result<Option<(str, str)>, bsqlite.Error> = try stored_login(path, name)
+    match read { .Ok(login) => login, .Err(_) => .None }
+}
+
+priv fn stored_login(path: str, name: str) -> Option<(str, str)>
+    needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => fail .Io }
+    let db = bsqlite.Database.open_with_key(path, key)?
+    defer db.close()
+    let sql = "SELECT name, password FROM accounts WHERE key = ?1 AND admin = 1"
+    let rows = db.query_params(sql, [.text(name_key(name))])?
+    if rows.is_empty() { return .None }
+    .Some((text_at(rows, 0, 0)?, text_at(rows, 0, 1)?))
+}

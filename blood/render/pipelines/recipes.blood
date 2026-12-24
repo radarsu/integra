@@ -1,0 +1,647 @@
+/// Every render pipeline there is: which shaders, what they bind and read, and what they are drawn into, each
+/// as one row (`recipe`). A pipeline is asked for by its name (`Pipelines.pass`), so the passes that draw with
+/// it and the table that says what it is made of can be in different parts.
+///
+/// A row is `.None` where what is wanted (`Want`) leaves the pipeline out: a feature that is off, the world's
+/// passes in a character preview, what the tier cannot draw.
+namespace ig.render
+
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum Pipe {
+    // Static meshes, by shading and pass. `Main` is the scene; `Solid` the same for draws that leave out no
+    // fragment, so depth is tested first; `Depth` what is drawn before the scene; `Pre` the half-resolution
+    // prepass; `Shadow` every depth-only view.
+    MeshMain, MeshSolid, MeshClear, MeshPre, MeshShadow
+    MergedMain, MergedClear, MergedPlainPre, MergedPlainShadow
+    MergedGround, MergedGroundDepth, MergedStone, MergedPre, MergedShadow
+    RigidDepth, RigidShadow
+    GroundMain, GroundDepth
+    BarkMain, BarkSolid, StoneMain, StoneSolid
+    FoliageMain, FoliageDepth, FoliagePre, FoliageShadow
+    TexturedMain, TexturedSolid, TexturedDepth, TexturedPre, TexturedShadow
+    LayeredMain, LayeredSolid, LayeredPre, LayeredShadow
+    BuiltMain, BuiltSolid, BuiltPre, BuiltShadow
+    WaterMain, FallMain, WaterTrace, WaterBand, WaterScreen
+    ShatteredPlain, ShatteredStone, ShatteredGround, ShatteredBuilt
+    ShatteredPre, ShatteredBuiltPre, ShatteredShadow, ShatteredBuiltShadow
+    ImpostorMain, ImpostorPre, ImpostorShadow
+    // A prop drawn into an impostor's atlas: what it looks like, then its normals and coverage.
+    BakePlain, BakeGround, BakeBark, BakeStone, BakeFoliage, BakeTextured, BakeLayered
+    BakePlainDetail, BakeGroundDetail, BakeBarkDetail, BakeStoneDetail, BakeFoliageDetail, BakeTexturedDetail
+    BakeLayeredDetail
+    BoxMain, BoxSolid, BoxPre, BoxShadow, GlassMain, SphereMain, SpherePre, SphereShadow
+    BladeMain
+    ModelMain, Outline, ModelPre, ModelShadow
+    HairMain, HairPre, HairShadow, StrandMain, StrandPre, StrandShadow
+    Sky, SkyClear, CloudMarch, Clouds, SkyReused
+    ParticleMain, GuideMain, GuideHidden, PatchMain, EffectParticleMain, RainMain, SnowMain
+    VfxSpriteMain, VfxRibbonMain, VfxMeshMain, VfxVolume
+    DistortSprites, DistortRibbons, DistortMeshes, DistortApply
+    SoftHalfDepth, SoftHalfSprites, SoftHalfComposite
+    TagModels, TagHair, TagGuides
+    Ssao, AoBlur, BloomFirst, BloomDown, BloomUp, Accumulate, Copy, CopyScaled, DepthOfField, Upscale
+    // One for each format a picture ends in (`Pipelines.output`).
+    Composite, CompositeStill, Sharpen, Interface
+    // Made on first use, whatever is wanted.
+    SurfaceMipmaps, ImpostorLevels, LeafCards, TemporalResolve, Velocity, ShadowRestore, ShadowClear
+}
+
+/// Which way a pass's depth test goes: "nearer" is less in a shadow map, and greater in the reversed depth of
+/// everything else.
+@derive(Copy, Eq)
+priv enum DepthTest { Nearer, NearerOrEqual, Farther, Always }
+
+@derive(Eq)
+priv struct Recipe {
+    label: str
+    module: Module
+    groups: Vec<Group>
+    vertex: str
+    /// None for a pass that only writes depth.
+    fragment: Option<str> = .None
+    streams: Streams = .None
+    cull: ig.gpu.Cull = .Back
+    colors: Vec<ig.gpu.TextureFormat>
+    depth: Option<ig.gpu.TextureFormat> = .None
+    samples: u32 = 1
+    /// A shadow map: depth as it is and not reversed, pushed back a little against acne.
+    shadow: bool = false
+    write: bool = true
+    compare: DepthTest = .Nearer
+    blend: Option<ig.gpu.Blend> = .None
+    channels: u32 = 15
+    /// Alpha to coverage, where multisampled.
+    coverage: bool = false
+    strip: bool = false
+    /// The fragment stage's `SOLID` constant: it leaves out no fragment.
+    solid: bool = false
+}
+
+/// What the rows are written for.
+@derive(Copy)
+priv struct Kitchen {
+    want: Want
+    caps: Capabilities
+    /// What the scene is drawn into, with its samples.
+    scene: ig.gpu.TextureFormat
+    samples: u32
+    /// Whether everything is compiled beforehand: then the modules that hold a part of another are not made.
+    ahead: bool
+    /// Chunks of a page drawn with one command.
+    chunks: bool
+}
+
+priv const OVER: ig.gpu.Blend = ig.gpu.Blend.PREMULTIPLIED
+/// Colour as it is, coverage added up: hair over what it covers.
+priv const COVER_OVER: ig.gpu.Blend = ig.gpu.Blend {
+    color: ig.gpu.BlendComponent {}
+    alpha: ig.gpu.BlendComponent { src: .One, dst: .OneMinusSrcAlpha }
+}
+priv const ADD: ig.gpu.Blend = ig.gpu.Blend {
+    color: ig.gpu.BlendComponent { src: .One, dst: .One }
+    alpha: ig.gpu.BlendComponent { src: .One, dst: .One }
+}
+
+/// A draw in the scene pass.
+priv fn Kitchen.lit(k: Kitchen, label: str, module: Module, vertex: str, fragment: str, streams: Streams) -> Recipe {
+    Recipe {
+        label: label.clone(), module, groups: [.Scene], vertex: vertex.clone(), fragment: .Some(fragment.clone())
+        streams, colors: [k.scene], depth: .Some(DEPTH_FORMAT), samples: k.samples
+    }
+}
+
+/// A draw in the scene pass of the static meshes' module.
+priv fn Kitchen.mesh(k: Kitchen, label: str, vertex: str, fragment: str, streams: Streams) -> Recipe {
+    k.lit(label, .StaticMesh, vertex, fragment, streams)
+}
+
+/// A draw in the half-resolution prepass.
+priv fn Kitchen.pre(k: Kitchen, label: str, module: Module, vertex: str, fragment: str, streams: Streams) -> Recipe {
+    let lit = k.lit(label, module, vertex, fragment, streams)
+    Recipe { groups: [.SceneDepth], colors: [k.caps.hdr], samples: 1, ..lit }
+}
+
+/// A draw into a shadow map.
+priv fn cast(label: str, module: Module, vertex: str, fragment: Option<str>, streams: Streams) -> Recipe {
+    Recipe {
+        label: label.clone(), module, groups: [.SceneDepth], vertex: vertex.clone(), fragment: fragment.clone(), streams
+        colors: [], depth: .Some(SHADOW_FORMAT), shadow: true
+    }
+}
+
+/// Blended over the scene, behind nothing and hiding nothing.
+priv fn Kitchen.soft(k: Kitchen, label: str, module: Module, vertex: str, fragment: str, streams: Streams) -> Recipe {
+    Recipe {
+        write: false, compare: .NearerOrEqual, blend: .Some(OVER), cull: .None
+        ..k.lit(label, module, vertex, fragment, streams)
+    }
+}
+
+/// A pass over the whole of a picture.
+priv fn full(module: Module, fragment: str, format: ig.gpu.TextureFormat) -> Recipe {
+    Recipe {
+        label: fragment.clone(), module, groups: [.Post], vertex: "vs_full", fragment: .Some(fragment.clone())
+        colors: [format], cull: .None
+    }
+}
+
+/// The post module's group 1 is the lens, where its variant has one.
+priv fn Kitchen.post(k: Kitchen, fragment: str, format: ig.gpu.TextureFormat) -> Recipe {
+    let recipe = full(.Post, fragment, format)
+    if k.want.variant(k.caps.tier).lens { recipe.groups.push(.Lens) }
+    recipe
+}
+
+/// The still composite's: a module of its own, but where everything is compiled beforehand.
+priv fn Kitchen.still(k: Kitchen, fragment: str, format: ig.gpu.TextureFormat) -> Recipe {
+    Recipe { module: if k.ahead { .Post } else { .PostStill }, ..k.post(fragment, format) }
+}
+
+priv fn solid(move r: Recipe) -> Recipe { Recipe { solid: true, ..r } }
+
+/// Shading drawn over depth that may be there already.
+priv fn over_depth(move r: Recipe) -> Recipe { Recipe { compare: .NearerOrEqual, ..r } }
+
+priv fn depth_first(move r: Recipe) -> Recipe { Recipe { channels: 0, ..r } }
+
+/// A model's draw binds its uniforms and maps after the pass's own group.
+priv fn Kitchen.posed(k: Kitchen, move r: Recipe) -> Recipe {
+    r.groups.push(k.draw_group())
+    r.groups.push(.ModelMaps)
+    r
+}
+
+priv fn Kitchen.draw_group(k: Kitchen) -> Group {
+    if k.want.skin && k.caps.tier.is_high() { .DrawSkinned } else { .Draw }
+}
+
+/// Neither depth pass samples a scan's maps; its packed vertices are decoded by what is in their group.
+priv fn Kitchen.scan(k: Kitchen, maps: Group, move r: Recipe) -> Recipe {
+    if k.want.packed || r.groups[0] == .Scene { r.groups.push(maps) }
+    r
+}
+
+/// A prop drawn into an impostor's atlas.
+priv fn Kitchen.bake(k: Kitchen, fragment: str, format: ig.gpu.TextureFormat) -> Recipe {
+    Recipe { colors: [format], samples: 1, ..k.mesh("impostor bake", "vs_mesh", fragment, .Mesh) }
+}
+
+priv fn Kitchen.bake_scan(k: Kitchen, layered: bool, format: ig.gpu.TextureFormat) -> Recipe {
+    let (label, vertex, fragment) = if layered {
+        ("impostor bake layered", "vs_layered", "fs_layered")
+    } else {
+        ("impostor bake textured", "vs_textured", "fs_textured")
+    }
+    let maps: Group = if layered { .LayeredMaps } else { .ScanMaps }
+    Recipe {
+        groups: [.Scene, maps], colors: [format], samples: 1, ..k.mesh(label, vertex, fragment, .Textured)
+    }
+}
+
+/// `r`, where it is wanted.
+priv fn made(wanted: bool, move r: Recipe) -> Option<Recipe> { if wanted { .Some(move r) } else { .None } }
+
+/// The row of `pipe`; `output` is what the picture ends in, for those made for each such format.
+priv fn recipe_of(k: Kitchen, pipe: Pipe, output: ig.gpu.TextureFormat) -> Option<Recipe> {
+    let w = k.want
+    let high = k.caps.tier.is_high()
+    let world = w.world
+    // What the world's first frame does not need.
+    let rest = world && w.whole
+    let layered = world && w.layered
+    // Over an unchanging sun alone, plain meshes have a shader without the rest.
+    let plain: Module = if k.ahead { .StaticMesh } else if w.directional_only { .MeshDirectional } else { .MeshPlain }
+    let bare = !k.ahead && w.directional_only && !w.flat
+    let clear: Module = if bare { .MeshDirectionalClear } else { plain }
+    let clear_fragment = if bare { "fs_mesh_directional" } else { "fs_mesh_clear" }
+    let water = rest && high && k.caps.float && w.reflections
+    let clouds = high && w.cloud_reuse
+    let distorted = rest && high && w.distortion
+    let multisampled = k.samples > 1
+    let post = if k.caps.float { FLOAT_FORMAT } else { k.caps.hdr }
+    match pipe {
+        .MeshMain => .Some(k.lit("static mesh", plain, "vs_mesh", "fs_mesh", .Mesh))
+        .MeshSolid => .Some(solid(k.lit("static mesh solid", plain, "vs_mesh", "fs_mesh", .Mesh)))
+        .MeshClear => .Some(k.lit(
+            "static mesh clear", clear, if bare { "vs_plain" } else { "vs_mesh" }, clear_fragment, .Mesh,
+        ))
+        .MeshPre => made(w.prepass, k.pre("static mesh prepass", plain, "vs_mesh", "fs_mesh_prepass", .Mesh))
+        .MeshShadow => made(w.shadow, cast("static mesh shadow", plain, "vs_mesh_shadow", .None, .Mesh))
+        // (A set that fades is not merged.)
+        .MergedMain => .Some(solid(k.lit("merged static mesh", plain, "vs_merged_plain", "fs_mesh", .MergedPlain)))
+        .MergedClear => .Some(k.lit(
+            "merged static mesh clear", clear, if bare { "vs_plain_merged" } else { "vs_merged_plain" }, clear_fragment
+            .MergedPlain,
+        ))
+        .MergedPlainPre => made(
+            w.prepass, k.pre("merged plain prepass", plain, "vs_merged_plain", "fs_mesh_prepass", .MergedPlain),
+        )
+        .MergedPlainShadow => made(
+            w.shadow, cast("merged plain shadow", plain, "vs_merged_plain_shadow", .None, .MergedPositions),
+        )
+        .MergedGround => made(world, over_depth(k.mesh("merged ground", "vs_merged", "fs_ground", .Merged)))
+        .MergedGroundDepth => made(
+            world && w.depth_first
+            depth_first(k.mesh("merged ground depth", "vs_merged", "fs_depth_first", .Merged)),
+        )
+        .MergedStone => made(world, solid(k.mesh("merged stone", "vs_merged", "fs_stone", .Merged)))
+        .MergedPre => made(
+            world && w.prepass, k.pre("merged prepass", .StaticMesh, "vs_merged", "fs_mesh_prepass", .Merged),
+        )
+        .MergedShadow => made(world && w.shadow, cast("merged shadow", .StaticMesh, "vs_merged_shadow", .None, .Merged))
+        .RigidDepth => made(
+            k.chunks && world && w.depth_first
+            depth_first(k.mesh("rigid ground depth", "vs_rigid_depth", "fs_depth_first", .Rigid)),
+        )
+        .RigidShadow => made(
+            k.chunks && world && w.shadow, cast("rigid chunk shadow", plain, "vs_rigid_shadow", .None, .Rigid),
+        )
+        // At `High` the ground may read what was baked of it.
+        .GroundMain => {
+            let ground = over_depth(k.mesh("ground", "vs_mesh", if high { "fs_land" } else { "fs_ground" }, .Mesh))
+            if high { ground.groups.push(.Land) }
+            made(world, ground)
+        }
+        .GroundDepth => made(
+            world && w.depth_first, depth_first(k.mesh("ground depth", "vs_mesh", "fs_depth_first", .Mesh)),
+        )
+        .BarkMain => made(world, k.mesh("bark", "vs_mesh", "fs_bark", .Mesh))
+        .BarkSolid => made(world, solid(k.mesh("bark solid", "vs_mesh", "fs_bark", .Mesh)))
+        .StoneMain => made(world, k.mesh("stone", "vs_mesh", "fs_stone", .Mesh))
+        .StoneSolid => made(world, solid(k.mesh("stone solid", "vs_mesh", "fs_stone", .Mesh)))
+        // Over its own depth it writes none: a shader that discards and writes depth is tested late, after it
+        // has run, so every leaf of every crown behind the front one would be lit and then thrown away; one
+        // that writes no depth is tested first, and lights the front leaf alone.
+        .FoliageMain => made(world, over_depth(Recipe {
+            coverage: true, cull: .None, write: !w.depth_first, ..k.mesh("foliage", "vs_mesh", "fs_foliage", .Mesh)
+        }))
+        .FoliageDepth => made(world && w.depth_first, depth_first(Recipe {
+            coverage: true, cull: .None, ..k.mesh("foliage depth", "vs_mesh", "fs_foliage_depth", .Mesh)
+        }))
+        .FoliagePre => made(world && w.prepass, Recipe {
+            cull: .None, ..k.pre("foliage prepass", .StaticMesh, "vs_mesh", "fs_foliage_prepass", .Mesh)
+        })
+        .FoliageShadow => made(world && w.shadow, Recipe {
+            cull: .None
+            ..cast("foliage shadow", .StaticMesh, "vs_foliage_shadow", .Some("fs_foliage_shadow"), .Mesh)
+        })
+        // (Over its own depth: what is solid is drawn first in clear air too.)
+        .TexturedMain => made(world, over_depth(
+            k.scan(.ScanMaps, k.mesh("textured", "vs_textured", "fs_textured", .Textured)),
+        ))
+        .TexturedSolid => made(world, over_depth(solid(
+            k.scan(.ScanMaps, k.mesh("textured solid", "vs_textured", "fs_textured", .Textured))
+        )))
+        .TexturedDepth => {
+            let first = depth_first(k.mesh("textured first", "vs_textured_first", "fs_depth_first", .Textured))
+            if w.packed { first.groups.push(.ScanMaps) }
+            made(world && w.depth_first, first)
+        }
+        .TexturedPre => made(world && w.prepass, k.scan(
+            .ScanMaps, k.pre("textured prepass", .StaticMesh, "vs_textured", "fs_mesh_prepass", .Textured),
+        ))
+        .TexturedShadow => made(world && w.shadow, k.scan(
+            .ScanMaps, cast("textured shadow", .StaticMesh, "vs_textured_shadow", .None, .Textured),
+        ))
+        .LayeredMain => made(
+            layered, k.scan(.LayeredMaps, k.mesh("layered", "vs_layered", "fs_layered", .Textured)),
+        )
+        .LayeredSolid => made(layered, solid(
+            k.scan(.LayeredMaps, k.mesh("layered solid", "vs_layered", "fs_layered", .Textured))
+        ))
+        // Depth needs neither set of maps: a textured mesh's prepass shading, and its vertex decoded as a
+        // layered one's, so the overlay's coordinates never move it as sway would.
+        .LayeredPre => made(layered && w.prepass, k.scan(
+            .LayeredMaps, k.pre("layered prepass", .StaticMesh, "vs_layered_depth", "fs_mesh_prepass", .Textured),
+        ))
+        .LayeredShadow => made(layered && w.shadow, k.scan(
+            .LayeredMaps, cast("layered shadow", .StaticMesh, "vs_layered_shadow", .None, .Textured),
+        ))
+        .BuiltMain => made(world, k.mesh("built", "vs_built", "fs_built", .Built))
+        .BuiltSolid => made(world, solid(k.mesh("built solid", "vs_built", "fs_built", .Built)))
+        .BuiltPre => made(
+            world && w.prepass, k.pre("built prepass", .StaticMesh, "vs_built", "fs_built_prepass", .Built),
+        )
+        .BuiltShadow => made(world && w.shadow, cast("built shadow", .StaticMesh, "vs_built_shadow", .None, .Built))
+        .WaterMain => made(world, Recipe {
+            write: false, blend: .Some(OVER), ..k.mesh("water", "vs_mesh", "fs_water", .Mesh)
+        })
+        .FallMain => made(world, Recipe {
+            write: false, blend: .Some(OVER), cull: .None, ..k.mesh("fall", "vs_mesh", "fs_fall", .Mesh)
+        })
+        // At the reflections' size.
+        .WaterTrace => made(water, Recipe {
+            groups: [.Scene, .Water], colors: [FLOAT_FORMAT], samples: 1
+            ..k.mesh("water trace", "vs_water", "fs_water_trace", .Mesh)
+        })
+        .WaterBand => made(water, Recipe {
+            groups: [.Scene, .Water], write: false, compare: .Always, blend: .Some(OVER)
+            ..k.mesh("water band", "vs_water", "fs_water_band", .Mesh)
+        })
+        .WaterScreen => made(water, Recipe {
+            groups: [.Scene, .Water], write: false, ..k.mesh("water screen", "vs_water", "fs_water_screen", .Mesh)
+        })
+        .ShatteredPlain => made(rest, k.mesh("shattered plain", "vs_shatter", "fs_mesh", .ShatteredMesh))
+        .ShatteredStone => made(rest, k.mesh("shattered stone", "vs_shatter", "fs_shatter_stone", .ShatteredMesh))
+        .ShatteredGround => made(rest, k.mesh("shattered ground", "vs_shatter", "fs_shatter_ground", .ShatteredMesh))
+        .ShatteredBuilt =>
+            made(rest, k.mesh("shattered built", "vs_shatter_built", "fs_shatter_built", .ShatteredBuilt))
+        .ShatteredPre => made(rest && w.prepass, k.pre(
+            "shattered prepass", .StaticMesh, "vs_shatter", "fs_mesh_prepass", .ShatteredMesh,
+        ))
+        .ShatteredBuiltPre => made(rest && w.prepass, k.pre(
+            "shattered built prepass", .StaticMesh, "vs_shatter_built", "fs_shatter_built_prepass", .ShatteredBuilt,
+        ))
+        .ShatteredShadow => made(
+            rest && w.shadow, cast("shattered shadow", .StaticMesh, "vs_shatter_shadow", .None, .ShatteredMesh),
+        )
+        .ShatteredBuiltShadow => made(rest && w.shadow, cast(
+            "shattered built shadow", .StaticMesh, "vs_shatter_built_shadow", .None, .ShatteredBuilt,
+        ))
+        .ImpostorMain => made(world, Recipe {
+            groups: [.Scene, .Impostor], coverage: true, cull: .None
+            ..k.mesh("impostor", "vs_impostor", "fs_impostor", .Mesh)
+        })
+        .ImpostorPre => made(world && w.prepass, Recipe {
+            groups: [.SceneDepth, .Impostor], cull: .None
+            ..k.pre("impostor prepass", .StaticMesh, "vs_impostor", "fs_impostor_prepass", .Mesh)
+        })
+        .ImpostorShadow => made(world && w.shadow, Recipe {
+            groups: [.SceneDepth, .Impostor], cull: .None
+            ..cast("impostor shadow", .StaticMesh, "vs_impostor", .Some("fs_impostor_shadow"), .Mesh)
+        })
+        .BakePlain => made(world, k.bake("fs_mesh", IMPOSTOR_ALBEDO))
+        .BakeGround => made(world, k.bake("fs_ground", IMPOSTOR_ALBEDO))
+        .BakeBark => made(world, k.bake("fs_bark", IMPOSTOR_ALBEDO))
+        .BakeStone => made(world, k.bake("fs_stone", IMPOSTOR_ALBEDO))
+        .BakeFoliage => made(world, Recipe { cull: .None, ..k.bake("fs_foliage", IMPOSTOR_ALBEDO) })
+        .BakeTextured => made(world, k.bake_scan(false, IMPOSTOR_ALBEDO))
+        .BakeLayered => made(layered, k.bake_scan(true, IMPOSTOR_ALBEDO))
+        .BakePlainDetail => made(world, k.bake("fs_mesh", IMPOSTOR_DETAIL))
+        .BakeGroundDetail => made(world, k.bake("fs_ground", IMPOSTOR_DETAIL))
+        .BakeBarkDetail => made(world, k.bake("fs_bark", IMPOSTOR_DETAIL))
+        .BakeStoneDetail => made(world, k.bake("fs_stone", IMPOSTOR_DETAIL))
+        .BakeFoliageDetail => made(world, Recipe { cull: .None, ..k.bake("fs_foliage", IMPOSTOR_DETAIL) })
+        .BakeTexturedDetail => made(world, k.bake_scan(false, IMPOSTOR_DETAIL))
+        .BakeLayeredDetail => made(layered, k.bake_scan(true, IMPOSTOR_DETAIL))
+        .BoxMain => .Some(k.lit("box", .Scene, "vs_box", "fs_scene", .Shapes))
+        .BoxSolid => .Some(solid(k.lit("box solid", .Scene, "vs_box", "fs_scene", .Shapes)))
+        .BoxPre => made(w.prepass, k.pre("box prepass", .Scene, "vs_box", "fs_scene_prepass", .Shapes))
+        .BoxShadow => made(w.shadow, cast("box shadow", .Scene, "vs_box_shadow", .None, .Shapes))
+        .GlassMain => .Some(Recipe {
+            write: false, blend: .Some(OVER), ..k.lit("glass", .Scene, "vs_box", "fs_glass", .Shapes)
+        })
+        // (A sphere has no part in a handover.)
+        .SphereMain => .Some(solid(k.lit("sphere", .Scene, "vs_sphere", "fs_scene", .Shapes)))
+        .SpherePre => made(w.prepass, k.pre("sphere prepass", .Scene, "vs_sphere", "fs_scene_prepass", .Shapes))
+        .SphereShadow => made(w.shadow, cast("sphere shadow", .Scene, "vs_sphere_shadow", .None, .Shapes))
+        .BladeMain => made(world, Recipe {
+            groups: [.Scene, .Blades], coverage: true, strip: true, cull: .None
+            ..k.lit("blades", .Blades, "vs_blade", "fs_blade", .Blades)
+        })
+        // Back faces culled: baked meshes are closed, and imported double-sided materials come with their own
+        // back-face triangles.
+        .ModelMain => .Some(k.posed(k.lit("model", .Model, "vs_model", "fs_model", .Models)))
+        .Outline => .Some(k.posed(Recipe {
+            cull: .Front, ..k.lit("outline", .Model, "vs_outline", "fs_outline", .Models)
+        }))
+        .ModelPre => made(
+            w.prepass, k.posed(k.pre("model prepass", .Model, "vs_model_depth", "fs_model_prepass", .Models)),
+        )
+        .ModelShadow => made(w.shadow, k.posed(
+            cast("model shadow", .Model, "vs_model_depth", .Some("fs_model_shadow"), .Models)
+        ))
+        .HairMain => .Some(k.posed(Recipe {
+            coverage: true, blend: .Some(COVER_OVER), cull: .None
+            ..k.lit("hair", .Model, "vs_model", if multisampled { "fs_hair" } else { "fs_hair_dithered" }, .Models)
+        }))
+        .HairPre => made(w.prepass, k.posed(Recipe {
+            cull: .None, ..k.pre("hair prepass", .Model, "vs_model_depth", "fs_hair_prepass", .Models)
+        }))
+        .HairShadow => made(w.shadow, k.posed(Recipe {
+            cull: .None, ..cast("hair shadow", .Model, "vs_model_depth", .Some("fs_hair_shadow"), .Models)
+        }))
+        .StrandMain => made(w.strands, k.posed(Recipe {
+            coverage: true, blend: .Some(COVER_OVER), cull: .None
+            ..k.lit(
+                "strands", .Model, "vs_strand", if multisampled { "fs_strand" } else { "fs_strand_dithered" }, .Strands,
+            )
+        }))
+        .StrandPre => made(w.prepass && w.strands, k.posed(Recipe {
+            cull: .None, ..k.pre("strands prepass", .Model, "vs_strand", "fs_strand_prepass", .Strands)
+        }))
+        .StrandShadow => made(w.shadow && w.strands, k.posed(Recipe {
+            cull: .None, ..cast("strands shadow", .Model, "vs_strand_shadow", .Some("fs_strand_shadow"), .Strands)
+        }))
+        // The clouds are drawn as the sky module's variant has them.
+        .Sky => made(w.clouds != .Off, Recipe {
+            blend: .None, ..k.soft(if w.clouds == .Flat { "flat sky" } else { "sky" }, .Sky, "vs_sky", "fs_sky", .None)
+        })
+        .SkyClear => .Some(Recipe { blend: .None, ..k.soft("clear sky", .Sky, "vs_sky", "fs_sky_clear", .None) })
+        .CloudMarch => made(clouds, Recipe {
+            groups: [.Scene, .CloudMarch], label: "cloud march", vertex: "vs_clouds"
+            ..full(.Clouds, "fs_cloud_march", FLOAT_FORMAT)
+        })
+        .Clouds => made(clouds, Recipe {
+            groups: [.Scene, .Clouds], label: "clouds", vertex: "vs_clouds", ..full(.Clouds, "fs_clouds", FLOAT_FORMAT)
+        })
+        .SkyReused => made(clouds, Recipe {
+            groups: [.Scene, .Clouds], blend: .None
+            ..k.soft("reused sky", .Clouds, "vs_clouds", "fs_sky_reused", .None)
+        })
+        .ParticleMain => made(rest, Recipe {
+            strip: true, ..k.soft("particles", .Particles, "vs_particle", "fs_particle", .Particles)
+        })
+        .GuideMain => made(rest, k.soft("guides", .Guides, "vs_guide", "fs_guide", .Guides))
+        // Faint and hatched, where the scene hides those seen through.
+        .GuideHidden => made(rest, Recipe {
+            compare: .Farther, ..k.soft("hidden guides", .Guides, "vs_guide_hidden", "fs_guide_hidden", .Guides)
+        })
+        .PatchMain => made(rest, k.soft("patches", .Effects, "vs_patch", "fs_patch", .Patches))
+        .EffectParticleMain => made(
+            rest, k.soft("effect particles", .Effects, "vs_particle", "fs_particle", .EffectParticles),
+        )
+        .RainMain => made(rest && w.weather, k.soft("rain", .Weather, "vs_rain", "fs_rain", .None))
+        .SnowMain => made(rest && w.weather, k.soft("snow", .Weather, "vs_snow", "fs_snow", .None))
+        .VfxSpriteMain => made(rest, Recipe {
+            groups: [.Scene, .Vfx], strip: true, ..k.soft("vfx sprites", .Vfx, "vs_sprite", "fs_sprite", .VfxSprites)
+        })
+        .VfxRibbonMain => made(rest, Recipe {
+            groups: [.Scene, .Vfx], ..k.soft("vfx ribbons", .Vfx, "vs_ribbon", "fs_ribbon", .VfxRibbons)
+        })
+        .VfxMeshMain => made(rest, Recipe {
+            groups: [.Scene, .Vfx], ..k.soft("vfx meshes", .Vfx, "vs_mesh", "fs_mesh", .VfxMeshes)
+        })
+        // Its box's far faces, wherever the depth is: the fragment writes the depth its ray enters at, and
+        // reads the half-resolution target's to stop at (it is marched there).
+        .VfxVolume => made(rest && high && w.volumes, Recipe {
+            groups: [.Scene, .Vfx, .Volumes, .VolumeDepth], samples: 1, cull: .Front
+            ..k.soft("vfx volumes", .VfxVolumes, "vs_volume", "fs_volume", .None)
+        })
+        .DistortSprites => made(
+            distorted, k.distort("vfx distort sprites", "vs_sprite", "fs_distort_sprite", .VfxSprites),
+        )
+        .DistortRibbons => made(
+            distorted, k.distort("vfx distort ribbons", "vs_ribbon", "fs_distort_ribbon", .VfxRibbons),
+        )
+        .DistortMeshes => made(distorted, k.distort("vfx distort meshes", "vs_mesh", "fs_distort_mesh", .VfxMeshes))
+        .DistortApply => made(distorted, Recipe {
+            groups: [.Scene, .Nothing, .DistortApply], compare: .Always
+            ..k.soft("vfx distort apply", k.distortion(), "vs_distort_apply", "fs_distort_apply", .None)
+        })
+        .SoftHalfDepth => made(rest && w.half, Recipe {
+            label: "soft half depth", module: k.soft_half(), vertex: "vs_half", fragment: .Some("fs_half_depth")
+            groups: [if multisampled { .SoftDepthMsaa } else { .SoftDepth }], colors: [], depth: .Some(DEPTH_FORMAT)
+            compare: .Always, cull: .None
+        })
+        .SoftHalfSprites => made(rest && w.half, Recipe {
+            groups: [.Scene, .Vfx], samples: 1, strip: true
+            ..k.soft("vfx sprites half", .Vfx, "vs_sprite", "fs_sprite", .VfxSprites)
+        })
+        .SoftHalfComposite => made(rest && w.half, Recipe {
+            groups: [if multisampled { .SoftCompositeMsaa } else { .SoftComposite }], depth: .None
+            ..k.soft("soft half composite", k.soft_half(), "vs_half", "fs_half_composite", .None)
+        })
+        // No depth buffer: each fragment tests itself against the scene's.
+        .TagModels => made(w.tags && high, k.tag("model tags", "vs_model_depth", "fs_tag_model", .Models))
+        .TagHair => made(w.tags && high, Recipe {
+            cull: .None, ..k.tag("hair tags", "vs_model_depth", "fs_tag_hair", .Models)
+        })
+        .TagGuides => made(rest && w.tags && high, Recipe {
+            groups: [.SceneDepth, .Nothing, .Nothing, if multisampled { .TagsDepthMsaa } else { .TagsDepth }]
+            channels: ig.gpu.ColorWrite.GREEN, cull: .None
+            ..k.tag("guide tags", "vs_tag_guide", "fs_tag_guide", .TaggedGuides)
+        })
+        .Ssao => made(w.ao, k.post("fs_ssao", post))
+        .AoBlur => made(w.ao, k.post("fs_ao_blur", post))
+        .BloomFirst => made(w.bloom, k.post("fs_bloom_first", post))
+        .BloomDown => made(w.bloom, k.post("fs_bloom_down", post))
+        .BloomUp => made(w.bloom, k.post("fs_bloom_up", post))
+        .Accumulate => made(w.image, k.post("fs_accumulate", post))
+        .Copy => made(w.image, k.post("fs_copy", IMAGE_FORMAT))
+        .CopyScaled => made(w.image, k.post("fs_copy", SCALED_FORMAT))
+        .DepthOfField => made(w.image, k.post("fs_dof", k.caps.hdr))
+        .Upscale => made(w.scaled, k.post("fs_upscale", SCALED_FORMAT))
+        .Composite => .Some(k.post("fs_composite", output))
+        .CompositeStill => .Some(k.still("fs_composite_still", output))
+        .Sharpen => made(w.scaled, k.post("fs_sharpen", output))
+        .Interface => .Some(Recipe {
+            label: "ui", groups: [.Interface], vertex: "vs_ui", streams: .Interface, blend: .Some(OVER)
+            ..full(.Ui, "fs_ui", output)
+        })
+        .SurfaceMipmaps => .Some(Recipe {
+            label: "surface mipmaps", groups: [.Mipmaps], vertex: "vs_mip", colors: SURFACE_FORMATS.to_vec()
+            ..full(.Mipmaps, "fs_mip", IMAGE_FORMAT)
+        })
+        .ImpostorLevels => .Some(Recipe {
+            label: "impostor levels", groups: [.ImpostorLevel], vertex: "vs_level"
+            colors: [IMPOSTOR_ALBEDO, IMPOSTOR_DETAIL], ..full(.ImpostorMips, "fs_level", IMAGE_FORMAT)
+        })
+        .LeafCards => .Some(Recipe {
+            label: "leaf cards", groups: [], vertex: "vs_leaf_bake", ..full(.LeafCards, "fs_leaf_bake", BAKED_FORMAT)
+        })
+        .TemporalResolve => made(high && k.caps.float, Recipe {
+            label: "temporal resolve", groups: [.Temporal], vertex: "vs_resolve", colors: [HISTORY_FORMAT, LOCK_FORMAT]
+            ..full(.Temporal, "fs_resolve", HISTORY_FORMAT)
+        })
+        .Velocity => made(high && k.caps.float, Recipe {
+            label: "velocity", groups: [.Velocity], vertex: "vs_velocity", depth: .Some(DEPTH_FORMAT), write: false
+            compare: .NearerOrEqual, ..full(.Velocity, "fs_velocity", VELOCITY_FORMAT)
+        })
+        .ShadowRestore => .Some(Recipe {
+            label: "shadow restore", module: .ShadowCache, groups: [.ShadowCache], vertex: "vs_tile"
+            fragment: .Some("fs_restore"), colors: [], depth: .Some(SHADOW_FORMAT), compare: .Always, cull: .None
+        })
+        .ShadowClear => .Some(Recipe {
+            label: "shadow clear", module: .ShadowCache, groups: [], vertex: "vs_far", colors: []
+            depth: .Some(SHADOW_FORMAT), compare: .Always, cull: .None
+        })
+    }
+}
+
+/// The pushes add up, in a target of their own without depth: each tests the scene's depth itself.
+priv fn Kitchen.distort(k: Kitchen, label: str, vertex: str, fragment: str, streams: Streams) -> Recipe {
+    let depth: Group = if k.samples > 1 { .DistortDepthMsaa } else { .DistortDepth }
+    Recipe {
+        groups: [.Scene, .Vfx, depth], colors: [PUSHES_FORMAT], depth: .None, samples: 1, blend: .Some(ADD)
+        strip: streams == .VfxSprites, ..k.soft(label, k.distortion(), vertex, fragment, streams)
+    }
+}
+
+priv fn Kitchen.distortion(k: Kitchen) -> Module { if k.samples > 1 { .VfxDistortionMsaa } else { .VfxDistortion } }
+
+priv fn Kitchen.soft_half(k: Kitchen) -> Module { if k.samples > 1 { .SoftHalfMsaa } else { .SoftHalf } }
+
+/// A model drawn into the tags image's first channel, the scene's depth in group 3.
+priv fn Kitchen.tag(k: Kitchen, label: str, vertex: str, fragment: str, streams: Streams) -> Recipe {
+    let depth: Group = if k.samples > 1 { .TagsDepthMsaa } else { .TagsDepth }
+    Recipe {
+        label: label.clone(), module: if k.samples > 1 { .TagsMsaa } else { .Tags }
+        groups: [.SceneDepth, k.draw_group(), .ModelMaps, depth], vertex: vertex.clone()
+        fragment: .Some(fragment.clone()), streams, colors: [TAGS_FORMAT], channels: ig.gpu.ColorWrite.RED
+    }
+}
+
+/// How `way` compares, in a shadow map or in reversed depth.
+priv fn compares(way: DepthTest, shadow: bool) -> ig.gpu.Compare {
+    match way {
+        .Nearer => if shadow { .Less } else { .Greater }
+        .NearerOrEqual => if shadow { .LessEqual } else { .GreaterEqual }
+        .Farther => if shadow { .Greater } else { .Less }
+        .Always => .Always
+    }
+}
+
+/// What a compute pass is made of.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum Kernel {
+    /// Models skinned, once a frame.
+    Skin
+    /// Instances tested against the view alone, or the depth pyramid too; the same for sets kept in clusters.
+    CullFrustum, CullFrustumClustered, CullMain, CullMainClustered, CullChunks
+    PyramidFirst, PyramidDown
+    AirTransmittance, AirMultiple, AirSkyView, AirAerial, AirVolume
+    /// The look table baked, a picture's histogram, the eye's step towards it.
+    LensLook, LensHistogram, LensAdapt
+    WaterDepth, WaterDepthMsaa, WaterPyramid
+    LandBake
+    VfxEmit, VfxSimStep, VfxSimDraw
+}
+
+priv struct KernelRecipe { module: Module, groups: Vec<Group>, entry: str, clustered: Option<bool> = .None }
+
+priv fn kernel(module: Module, groups: [Group], entry: str) -> KernelRecipe {
+    KernelRecipe { module, groups: groups.to_vec(), entry: entry.clone() }
+}
+
+priv fn kernel_recipe(name: Kernel) -> KernelRecipe {
+    match name {
+        .Skin => kernel(.Skin, [.Skinning, .SkinnedModel], "cs_skin")
+        .CullFrustum => culling("cs_frustum", false)
+        .CullFrustumClustered => culling("cs_frustum", true)
+        .CullMain => culling("cs_main", false)
+        .CullMainClustered => culling("cs_main", true)
+        .CullChunks => kernel(.Cull, [.CullChunks], "cs_chunks")
+        .PyramidFirst => kernel(.Hiz, [.Pyramid], "cs_hiz_first")
+        .PyramidDown => kernel(.Hiz, [.Pyramid], "cs_hiz_down")
+        .AirTransmittance => kernel(.Air, [.AirScene, .AirFirst], "air_transmittance_lut")
+        .AirMultiple => kernel(.Air, [.AirScene, .AirTables], "air_multiple_lut")
+        .AirSkyView => kernel(.Air, [.AirScene, .AirTables], "air_sky_view_lut")
+        .AirAerial => kernel(.Air, [.AirScene, .AirFrustum], "air_aerial_lut")
+        .AirVolume => kernel(.Air, [.AirScene, .AirFrustum], "air_volume")
+        .LensLook => kernel(.Exposure, [.Meter], "cs_look")
+        .LensHistogram => kernel(.Exposure, [.Meter], "cs_histogram")
+        .LensAdapt => kernel(.Exposure, [.Meter], "cs_adapt")
+        .WaterDepth => kernel(.WaterDepth, [.WaterDepth], "water_depth")
+        .WaterDepthMsaa => kernel(.WaterDepthMsaa, [.WaterDepthMsaa], "water_depth")
+        .WaterPyramid => kernel(.WaterDepth, [.WaterPyramid], "water_hiz")
+        .LandBake => kernel(.LandBake, [.LandLattice, .LandBake], "cs_land")
+        .VfxEmit => kernel(.VfxEmit, [.VfxEmit], "cs_emit")
+        .VfxSimStep => kernel(.VfxSim, [.VfxSim], "cs_step")
+        .VfxSimDraw => kernel(.VfxSim, [.VfxSim, .VfxSimLooks], "cs_draw")
+    }
+}
+
+priv fn culling(entry: str, clustered: bool) -> KernelRecipe {
+    KernelRecipe { clustered: .Some(clustered), ..kernel(.Cull, [.Cull, .CullInput], entry) }
+}

@@ -1,0 +1,342 @@
+/// What every part of the renderer makes its things with: the GPU, what it can do, the settings drawn with,
+/// the pipelines, and the samplers and stand-ins shared by all.
+///
+/// A part's methods take `mut core: Core` first after themselves. It owns nothing a frame draws: those are the
+/// parts' own.
+namespace ig.render
+
+pub struct Core {
+    gpu: ig.gpu.Gpu
+    caps: Capabilities
+    max_dimension: u32
+    /// Drawn with. What needs other pipelines (multisampling, the Flat path) follows once they are installed.
+    settings: Settings
+    switches: Switches
+    /// The multisampling and the Flat path asked for, the world's passes, and whether all of them.
+    priv wanted_msaa: bool
+    priv wanted_flat: bool
+    priv world: bool
+    priv whole: bool
+    /// There is a layered scan to draw (`Core.need_layered`).
+    priv layered: bool = false
+    /// Frames are drawn into an image and not onto a surface.
+    image: bool
+    /// The output's format, and its sRGB view where its own format is not sRGB.
+    format: ig.gpu.TextureFormat
+    srgb_view: Option<ig.gpu.TextureFormat>
+    pipelines: Pipelines
+    samplers: Samplers
+    /// One texel each, for what has no map of its own: white, a normal straight up, a decal atlas without decals.
+    white: ig.gpu.TextureView
+    flat_normal: ig.gpu.TextureView
+    no_decals: ig.gpu.TextureView
+    priv stand_ins: Vec<StandIn>
+    /// Bytes written to the GPU since last taken (`FrameStats.uploaded`): work that should follow change but
+    /// runs every frame shows here first.
+    uploaded: u64 = 0
+}
+
+@derive(Copy)
+pub struct Samplers {
+    /// Compares with a shadow map.
+    shadow: ig.gpu.Sampler
+    /// What a pass over the picture reads its targets with, which have one level. (Not between levels all the
+    /// same: on a software WebGL that costs 0.4 ms more a full-screen pass.)
+    linear: ig.gpu.Sampler
+    /// An atlas: between levels, held at the edges.
+    atlas: ig.gpu.Sampler
+    /// A surface's maps: repeating, sharp at a slant.
+    surface: ig.gpu.Sampler
+}
+
+/// What a binding holds while nobody has anything for it.
+priv struct StandIn { kind: ig.gpu.BindingKind, resource: ig.gpu.Resource }
+
+pub struct CoreOptions {
+    settings: Settings = Settings {}
+    switches: Switches = Switches {}
+    /// The format pictures end in, and its sRGB view where it is not sRGB itself and the surface has one.
+    format: ig.gpu.TextureFormat = IMAGE_FORMAT
+    srgb_view: Option<ig.gpu.TextureFormat> = .None
+    image: bool = true
+    /// The world's passes; a character preview has none until `Core.need_world`.
+    world: bool = true
+    /// Everything is compiled before it is drawn with (`Pipelines.warm`, `Core.advance`).
+    beforehand: bool = false
+    /// Draw at this tier (tests of what a browser without WebGPU shows); none: the GPU's own.
+    tier: Option<Tier> = .None
+}
+
+/// What there is to do after the settings or the pipelines changed.
+@derive(Copy)
+pub struct Change {
+    /// The settings drawn with before.
+    old: Settings
+    /// What is sized to the output is made anew, and with it whatever reads it.
+    targets: bool = false
+    /// The scene's group binds other things.
+    bindings: bool = false
+    /// Other pipelines draw: what was kept of what they drew (a shadow map, a picture) is not reused.
+    pipelines: bool = false
+}
+
+pub fn Core.new(move gpu: ig.gpu.Gpu, move shaders: ShaderLibrary, options: CoreOptions) -> Core {
+    let caps = Capabilities.of(gpu, options.tier ?? Tier.of(gpu))
+    let max_dimension = gpu.limit(.MaxTextureDimension2d).to_u32()
+    let (settings, switches) = options.settings.clamped(options.switches, caps, max_dimension)
+    let want = settings.want(switches, options.world, options.image)
+    let output = if settings.flat { options.srgb_view ?? options.format } else { options.format }
+    let smooth = ig.gpu.SamplerDesc { mag: .Linear, min: .Linear, mip: .Linear }
+    let samplers = Samplers {
+        shadow: gpu.create_sampler(.{ label: "shadow", compare: .Some(.LessEqual), ..smooth })
+        linear: gpu.create_sampler(.{ label: "linear", mip: .Nearest, ..smooth })
+        atlas: gpu.create_sampler(.{ label: "atlas", ..smooth })
+        surface: gpu.create_sampler(.{
+            label: "surface", address_u: .Repeat, address_v: .Repeat, address_w: .Repeat, anisotropy: 8, ..smooth
+        })
+    }
+    Core {
+        white: solid_view(mut gpu, [255, 255, 255, 255], .Rgba8UnormSrgb)
+        flat_normal: solid_view(mut gpu, [128, 128, 255, 255], .Rgba8Unorm)
+        no_decals: solid_view(mut gpu, [0, 0, 0, 0], .Rgba8UnormSrgb)
+        pipelines: Pipelines.new(move shaders, caps, gpu.has(.MultiDrawIndirect), options.beforehand, want, output)
+        gpu, caps, max_dimension, settings, switches, wanted_msaa: settings.msaa, wanted_flat: settings.flat
+        world: options.world, whole: true, image: options.image, format: options.format, srgb_view: options.srgb_view
+        samplers, stand_ins: []
+    }
+}
+
+priv fn solid_view(mut gpu: ig.gpu.Gpu, texel: [u8; 4], format: ig.gpu.TextureFormat) -> ig.gpu.TextureView {
+    let texture = gpu.create_texture(.{
+        label: "solid", width: 1, format, usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+    })
+    gpu.write_texture(.{ texture }, texel, .{}, .{ width: 1, height: 1 })
+    gpu.create_view(texture)
+}
+
+@inline
+pub fn Core.is_high(core: Core) -> bool { core.caps.tier == .High }
+
+/// What the output is drawn as: on the Flat path the surface's sRGB view where it has one, so the scene,
+/// encoded as it is drawn, can go straight to it.
+pub fn Core.output_format(core: Core, flat: bool) -> ig.gpu.TextureFormat {
+    if flat { core.srgb_view ?? core.format } else { core.format }
+}
+
+// Settings ------------------------------------------------------------------------------------------
+
+/// The settings asked for, the multisampling and Flat path still being compiled for included.
+pub fn Core.asked(core: Core) -> Settings {
+    Settings { msaa: core.wanted_msaa, flat: core.wanted_flat, ..core.settings }
+}
+
+priv fn Core.wanted(core: Core) -> Want {
+    let want = core.asked().want(core.switches, core.world, core.image)
+    Want { whole: core.whole, layered: core.world && core.layered, ..want }
+}
+
+/// Lays out other pipelines where the wanted ones are not those drawn with.
+priv fn Core.ask(mut core: Core) {
+    let want = core.wanted()
+    if want == core.pipelines.next_want() { return }
+    let output = core.output_format(want.flat)
+    core.pipelines.change(mut core.gpu, want, output)
+}
+
+/// Draws with `settings` from the next frame on, but for what needs pipelines compiled or dropped: that
+/// follows when `advance` says so. What the adapter cannot do stays off.
+pub fn Core.change(mut core: Core, settings: Settings, switches: Switches) -> Change {
+    let old = core.settings
+    // (Every mesh is uploaded in the vertex format the renderer began with.)
+    let asked = Switches { packed_vertices: core.switches.packed_vertices, ..switches }
+    let (s, w) = settings.clamped(asked, core.caps, core.max_dimension)
+    core.wanted_msaa = s.msaa
+    core.wanted_flat = s.flat
+    let reuse = core.switches.cloud_reuse != w.cloud_reuse
+    core.settings = Settings { msaa: old.msaa, flat: old.flat, ..s }
+    core.switches = w
+    core.ask()
+    Change { old, targets: reuse || TargetKey.of(old) != TargetKey.of(core.settings) }
+}
+
+/// Once a frame while there are pipelines to compile (`Pipelines.step`): what changed when the last of them
+/// was done and they were installed. A page the player is busy in may leave it out for a while.
+pub fn Core.advance(mut core: Core) -> Option<Change> {
+    if !core.pipelines.step(mut core.gpu) || core.pipelines.want() == core.pipelines.next_want() { return .None }
+    .Some(core.install())
+}
+
+/// Installs what `change` asked for without waiting: each pipeline is then compiled when it is drawn with.
+/// For tools and tests.
+pub fn Core.install(mut core: Core) -> Change {
+    let old = core.settings
+    let other = core.pipelines.want() != core.pipelines.next_want()
+    let bindings = core.pipelines.install(mut core.gpu)
+    let want = core.pipelines.want()
+    core.settings.msaa = want.msaa
+    core.settings.flat = want.flat
+    Change { old, targets: bindings || TargetKey.of(old) != TargetKey.of(core.settings), bindings, pipelines: other }
+}
+
+/// Asks for the world's next pipelines: first those its first frame needs, then, once those are installed,
+/// all of them. False when all are asked for.
+pub fn Core.need_world(mut core: Core) -> bool {
+    if !core.world {
+        core.world = true
+        core.whole = false
+    } else if !core.whole && core.pipelines.want().world {
+        core.whole = true
+    } else {
+        return false
+    }
+    core.ask()
+    true
+}
+
+/// Asks for the passes of the layered scans, once there is one.
+pub fn Core.need_layered(mut core: Core) {
+    core.layered = true
+    core.ask()
+}
+
+/// The world can be drawn; nothing of it is left out for a pipeline still being compiled.
+pub fn Core.world_ready(core: Core) -> bool { core.pipelines.want().world }
+pub fn Core.world_whole(core: Core) -> bool {
+    let want = core.pipelines.want()
+    want.world && want.whole && (want.layered || !core.layered)
+}
+
+// Making things --------------------------------------------------------------------------------------
+
+/// The pipeline drawn with, or `.None` where the settings leave the pass out.
+@inline
+pub fn Core.pipe(mut core: Core, pipe: Pipe) -> Option<ig.gpu.RenderPipeline> {
+    core.pipelines.pass(mut core.gpu, pipe)
+}
+
+/// Whether the settings have the pass, its pipeline compiled or not: asking compiles nothing.
+@inline
+pub fn Core.has(core: Core, pipe: Pipe) -> bool { core.pipelines.has(pipe) }
+
+@inline
+pub fn Core.kernel(mut core: Core, kernel: Kernel) -> ig.gpu.ComputePipeline {
+    core.pipelines.kernel(mut core.gpu, kernel)
+}
+
+/// A bind group of a pipeline's group.
+pub fn Core.group(mut core: Core, label: str, group: Group, entries: [ig.gpu.BindEntry]) -> ig.gpu.BindGroup {
+    let layout = core.pipelines.layout(mut core.gpu, group)
+    core.gpu.create_bind_group(.{ label: label.clone(), layout, entries })
+}
+
+/// The scene's group 0 as the pipelines drawn with bind it, from what each part has for it: what a variant
+/// leaves out is left out, and what nobody handed in holds nothing (zeros, a single texel).
+pub fn Core.scene_group(mut core: Core, label: str, entries: [ig.gpu.BindEntry]) -> ig.gpu.BindGroup {
+    let bound: Vec<ig.gpu.BindEntry> = []
+    for wanted in Group.Scene.entries(core.caps.tier, core.pipelines.variant()) {
+        let known: Option<ig.gpu.Resource> = .None
+        for entry in entries { if entry.binding == wanted.binding { known = .Some(entry.resource) } }
+        bound.push(.{ binding: wanted.binding, resource: known ?? core.stand_in(wanted.kind) })
+    }
+    core.group(label, .Scene, bound)
+}
+
+/// The most a uniform block holds, and so enough for any.
+priv const ANY_BLOCK: u64 = 65536
+
+/// Something of `kind` with nothing in it.
+pub fn Core.stand_in(mut core: Core, kind: ig.gpu.BindingKind) -> ig.gpu.Resource {
+    for known in core.stand_ins { if known.kind == kind { return known.resource } }
+    let usage = ig.gpu.TextureUsage.TEXTURE_BINDING
+    let resource: ig.gpu.Resource = match kind {
+        .Uniform { .. } => core.gpu.create_buffer(.{
+            label: "stand-in", size: ANY_BLOCK, usage: ig.gpu.BufferUsage.UNIFORM
+        }).whole()
+        .Storage { .. } => core.gpu.create_buffer(.{
+            label: "stand-in", size: ANY_BLOCK, usage: ig.gpu.BufferUsage.STORAGE
+        }).whole()
+        .Sampler(kind) => .Sampler(match kind {
+            .Comparison => core.samplers.shadow
+            _ => core.samplers.linear
+        })
+        .Texture { sample, dimension, multisampled } => {
+            let format: ig.gpu.TextureFormat = match sample {
+                .Depth => DEPTH_FORMAT
+                .Uint => .R32Uint
+                .Sint => .R32Sint
+                .Float | .UnfilterableFloat => .Rgba8Unorm
+            }
+            let texture = core.gpu.create_texture(.{
+                label: "stand-in", width: 1, dimension: if dimension is .D3 { .D3 } else { .D2 }, format
+                samples: if multisampled { 4 } else { 1 }
+                usage: usage | if multisampled { ig.gpu.TextureUsage.RENDER_ATTACHMENT } else { 0 }
+            })
+            .View(core.gpu.create_view_of(texture, .{ dimension: .Some(dimension) }))
+        }
+        .StorageTexture { format, dimension, .. } => {
+            let texture = core.gpu.create_texture(.{
+                label: "stand-in", width: 1, dimension: if dimension is .D3 { .D3 } else { .D2 }, format
+                usage: ig.gpu.TextureUsage.STORAGE_BINDING
+            })
+            .View(core.gpu.create_view_of(texture, .{ dimension: .Some(dimension) }))
+        }
+    }
+    core.stand_ins.push(.{ kind, resource })
+    resource
+}
+
+/// `Gpu.write_buffer`, counted.
+pub fn Core.write<T: ig.gpu.Packed>(mut core: Core, buffer: ig.gpu.Buffer, offset: u64, items: [T]) {
+    core.uploaded += items.len() * ig.gpu.Packed.size<T>()
+    core.gpu.write_buffer(buffer, offset, items)
+}
+
+/// `Gpu.write_in_place`, counted.
+pub fn Core.write_in_place(mut core: Core, buffer: ig.gpu.Buffer, offset: u64, size: u64) -> [u8] {
+    core.uploaded += size
+    core.gpu.write_in_place(buffer, offset, size)
+}
+
+/// `Gpu.write_texture`, counted.
+pub fn Core.write_texture(
+    mut core: Core,
+    at: ig.gpu.TextureAt,
+    data: [u8],
+    rows: ig.gpu.Rows,
+    extent: ig.gpu.Extent,
+) {
+    core.uploaded += data.len() - rows.offset
+    core.gpu.write_texture(at, data, rows, extent)
+}
+
+/// `Gpu.create_buffer_of`, counted.
+pub fn Core.buffer_of<T: ig.gpu.Packed>(mut core: Core, label: str, usage: u32, items: [T]) -> ig.gpu.Buffer {
+    core.uploaded += items.len() * ig.gpu.Packed.size<T>()
+    core.gpu.create_buffer_of(label, usage, items)
+}
+
+/// The bytes uploaded since the last call.
+pub fn Core.take_uploaded(mut core: Core) -> u64 {
+    let bytes = core.uploaded
+    core.uploaded = 0
+    bytes
+}
+
+/// What went wrong on the GPU since the last call: the shaders the driver could not compile, with the place in the
+/// WGSL, then what it refused, each once with how often (a frame that goes wrong says so sixty times a second).
+pub fn Core.take_errors(mut core: Core) -> Vec<ig.gpu.Fault> {
+    let said: Vec<ig.gpu.Fault> = []
+    let complaints = core.pipelines.complaints(mut core.gpu)
+    for message in move complaints { said.push(.{ kind: .Validation, message, count: 1 }) }
+    let refused = std.mem.take(mut core.gpu.faults)
+    for fault in move refused { said.push(move fault) }
+    said
+}
+
+/// Writes them to standard error, each once with how often it was said.
+pub fn Core.print_errors(mut core: Core) needs { std.sys.Stdio } {
+    for e in core.take_errors() { std.sys.Stdio.eprintln("${e.message} (${e.count} times)") }
+}
+
+/// What stands in for bindings nobody had anything for, for `Core.walk`.
+pub fn Core.standing_in(core: Core) -> Vec<ig.gpu.Resource> { [s.resource for s in core.stand_ins] }

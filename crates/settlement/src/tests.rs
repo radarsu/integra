@@ -386,7 +386,36 @@ fn the_ways_that_serve_nothing_are_taken_up_and_their_land_given_back() {
     assert!(taken > 20.0, "some way served nothing in the test towns ({taken} m taken up)");
 }
 
+/// What is asked of a town nothing is built in yet is answered: no doorway is anywhere.
+#[test]
+fn nothing_stands_in_a_doorway_before_the_first_building() {
+    let (recipe, land) = (town_recipe(), Land::shape(&valley(), 1));
+    let p = crate::planner::Planner::new(&land, &recipe, &Blocks, 1);
+    let everywhere = Aabb { min: Vec3::new(-1e3, -1e3, -1e3), max: Vec3::new(1e3, 1e3, 1e3) };
+    assert!(!p.in_doorway(&everywhere, u32::MAX));
+}
+
 // ---- set dressing --------------------------------------------------------------------------------
+
+/// Furnishings cleared away are not drawn, so they fight nothing either.
+#[test]
+fn what_is_cleared_away_fights_nothing() {
+    let (town, _) = dressed_town();
+    let cushion = |furnishing| crate::Decor {
+        shape: crate::Shape::Box { min: [0.0, 0.0, 0.0], max: [1.0, 0.1, 1.0] },
+        material: 0,
+        piece: crate::Decor::ALWAYS,
+        soft: true,
+        furnishing,
+        cleared: false,
+    };
+    let mut dressed =
+        crate::Dressed { decor: vec![cushion(false), cushion(true)], buildings: vec![(0, 0..2)], ..Default::default() };
+    let fights = |dressed: &crate::Dressed| crate::draw::fights(&town, dressed, &|_| false).len();
+    assert_eq!(fights(&dressed), 6, "a box in another of its size fights it on every side");
+    dressed.clear_furnishings(0);
+    assert_eq!(fights(&dressed), 0);
+}
 
 /// The test town with set-dressing rules in every context a ground thing stands in, and growth.
 fn dressed_town() -> (Settlement, Land) {

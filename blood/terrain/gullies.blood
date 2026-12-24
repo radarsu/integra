@@ -1,0 +1,171 @@
+/// The erosion filter: branching gullies and the ridges between them, carved down every slope as noise rather than
+/// by simulating water. Each sample is worked out on its own from the ground around it, so it costs a few octaves of
+/// noise per sample, splits into chunks (with an apron as wide as the coarsest octave's slope reach, and fixed
+/// `levels`) and runs in any order. It is one of the two ways a recipe's water wears the ground, instead of droplets
+/// ([[Hydraulic]]), and runs after the talus slide.
+///
+/// How a sample is carved, octave by octave, coarse to fine:
+///
+/// - **Stripes down the slope.** Gullies run the way water would flow, down the gradient (measured [[SLOPE_REACH]] of
+///   the octave's spacing each way, so gullies follow the lie of the land at their own scale), so the octave is a wave
+///   across the flow: its phase is the distance across the flow from a cell's centre over the cell's gully spacing
+///   (the octave's, strayed by up to [[SPACING_SPREAD]]), plus the cell's own random phase. The plane is cut into
+///   square cells of a lattice ([[GULLY_CELL]] spacings wide; rotated and shifted from octave to octave so no two
+///   octaves share lines); the four cells around a sample each give the wave turned to the sample's own flow around the
+///   cell's centre, and their (cos, sin) pairs are mixed with quintic weights, so the gullies shift, bend and change
+///   pitch from cell to cell yet stay continuous. Waves out of step partly cancel when mixed; the mixed pair is
+///   normalised back to full strength where it is long enough to keep its direction ([[NORMALISE_ABOVE]]), so gullies
+///   keep their depth across cells without spikes where the waves cancel out.
+/// - **Profile.** The wave's cosine is the height of ridges (1) and gully floors (-1); towards `ridges` the ridges
+///   become knife edges and towards `creases` the floors become V-shaped (both through `sqrt`, from the half-angle of
+///   the phase).
+/// - **Strength by slope.** Where the ground is flat the flow has no direction and stripes would fold chaotically, and
+///   gentle ground (a valley floor) is where sediment settles rather than where gullies cut, so the octave fades in
+///   between the two `slopes` (a smoothstep) and below them gives way to a *target*: for the first octave the sample's
+///   altitude between the two `levels` (valley floors take the gully floors' level, peaks the ridges'), so gullies merge
+///   into V-shaped valleys and ridges run up into crisp peaks; for every later octave, the octave before's result, so
+///   coarse ridges and creases carry through the fine ones.
+/// - **Branching.** The walls an octave cuts add their slope to the gradient the next octave follows (the wave's
+///   derivative across the flow), so finer gullies run diagonally down the walls of coarser ones into them, the
+///   dendritic pattern of eroded slopes; where an octave was not cut in full, finer ones are cut less, by `detail`.
+///
+/// The octaves' offsets are added to the ground: `depth` for the coarsest, each finer one `gain` of the depth and
+/// `lacunarity` of the spacing of the one before. Octaves finer than the samples can hold ([[MIN_SPACING]]) are left
+/// out.
+///
+/// The technique is Rune Skovbo Johansen's *Fast and Gorgeous Erosion Filter* (blog.runevision.com, March 2026), a
+/// refinement of erosion shaders by Clay John (2018) and Fewes (2023): gully stripes turned to the local gradient
+/// around per-cell pivots and blended between cells, octaves steered by the slopes before them, fading towards a target
+/// on flat ground. This module is written from that published description with choices of its own (the four-cell quintic
+/// blend with random phases and pitches, slopes measured at each octave's scale, wall-slope steering, the half-angle
+/// profiles, slope thresholds, the detail mix); none of its MPL-2.0 shader source is used.
+namespace ig.terrain
+
+/// Finest gully spacing an octave may have, in samples: finer stripes alias on the grid.
+pub const MIN_SPACING: f32 = 5.0
+/// How far each way an octave measures the ground's slope, in its gully spacings: gullies follow the lie of the land
+/// at their own scale, not every bump of finer noise.
+pub const SLOPE_REACH: f32 = 0.25
+/// Side of a cell of an octave's lattice, in its gully spacings: larger cells bend gullies more (each cell's stripes
+/// turn around its centre), smaller ones break them into grain.
+pub const GULLY_CELL: f32 = 1.5
+/// How far a cell's gully spacing may stray from its octave's, as a share of it either way.
+pub const SPACING_SPREAD: f32 = 0.3
+/// Length of the mixed (cos, sin) pair from which it is normalised to full strength; shorter pairs (waves nearly
+/// cancelling) are scaled up by the same factor as one this long, so strength stays continuous and nothing spikes.
+pub const NORMALISE_ABOVE: f32 = 0.5
+
+/// One octave: its lattice's seed, its gully spacing and its depth, metres, and the reach of the ground slope it
+/// follows, samples.
+@derive(Copy)
+priv struct GullyOctave { seed: u32, spacing: f32, depth: f32, reach: u64 }
+
+/// Carve a recipe's gullies into the ground.
+pub fn Gullies.carve(g: Gullies, mut field: Heightfield, seed: u64) {
+    let frame = field.frame
+    let levels = g.levels ?? field.range()
+    let octaves: Vec<GullyOctave> = []
+    let spacing = g.spacing
+    let depth = g.depth
+    for k in 0..g.octaves {
+        if spacing < MIN_SPACING * frame.cell { break }
+        let reach = std.num.max((spacing * SLOPE_REACH / frame.cell).to_u64(), 1)
+        octaves.push(GullyOctave { seed: derive(seed, k.to_u64()).to_u32(), spacing, depth, reach })
+        spacing *= g.lacunarity
+        depth *= g.gain
+    }
+    let before = field.clone()
+    for j in 0..frame.nz {
+        for i in 0..frame.nx { field.heights.data[j * frame.nx + i] += g.offset(octaves, levels, before, i, j) }
+    }
+}
+
+/// The height the filter adds at sample `(i, j)` of `ground`.
+priv fn Gullies.offset(g: Gullies, octaves: Vec<GullyOctave>, levels: Range, ground: Heightfield, i: u64, j: u64) -> f32 {
+    let span = levels.high - levels.low
+    // What flat ground becomes, -1 (a gully floor) to 1 (a ridge).
+    let target = if span > 0.0 { clamp(2.0 * (ground.heights.get(i, j) - levels.low) / span - 1.0, -1.0, 1.0) } else { 0.0 }
+    // The walls cut so far, which bend the slope the next octave follows.
+    let wall_x: f32 = 0.0
+    let wall_z: f32 = 0.0
+    // The point in the octave's lattice, and the lattice's rotation from the world.
+    let p = ground.frame.position(i, j)
+    let turned = ig.math.vec2(1.0, 0.0)
+    // How much of its depth the octave may cut.
+    let reach: f32 = 1.0
+    let total: f32 = 0.0
+    for o in octaves {
+        let gradient = ground.gradient_over(i, j, o.reach)
+        let sx = gradient.x + wall_x
+        let sz = gradient.y + wall_z
+        let slope = (sx * sx + sz * sz).sqrt()
+        let cut = ig.math.smoothstep(g.slopes.low, g.slopes.high, slope)
+        // Ground too gentle to cut takes the target and leaves the walls as they are, without working out stripes
+        // it would not use.
+        let value = target
+        if cut > 0.0 {
+            // Across the flow: the gradient turned a quarter.
+            let ax = -sz / slope
+            let az = sx / slope
+            let across = ig.math.vec2(turned.x * ax - turned.y * az, turned.y * ax + turned.x * az)
+            let (c, s) = o.stripes(p, across)
+            // The walls' slope across the flow (the wave's derivative) steers the next octave.
+            let wall = -o.depth * reach * cut * TAU / o.spacing * s
+            wall_x += wall * ax
+            wall_z += wall * az
+            value = lerp(target, g.profile(c, s), cut)
+        }
+        total += o.depth * reach * value
+        target = value
+        reach *= lerp(cut, 1.0, g.detail)
+        // The next lattice: turned by the 3-4-5 angle (exact constants) and shifted.
+        p = ig.math.vec2(0.8 * p.x - 0.6 * p.y + 17.13, 0.6 * p.x + 0.8 * p.y - 31.71)
+        turned = ig.math.vec2(0.8 * turned.x - 0.6 * turned.y, 0.6 * turned.x + 0.8 * turned.y)
+    }
+    total
+}
+
+/// The cross-section at a mixed (cos, sin) pair: the cosine, drawn towards knife-edge ridges and V-shaped floors,
+/// scaled by the pair's length (so it fades where the waves cancel).
+priv fn Gullies.profile(g: Gullies, c: f32, s: f32) -> f32 {
+    let length = (c * c + s * s).sqrt()
+    if length <= 0.0 { return 0.0 }
+    let u = c / length
+    // `|sin|` and `|cos|` of half the phase: kinked at the ridge line and the floor line.
+    let ridge = 1.0 - 2.0 * max(0.0, (1.0 - u) * 0.5).sqrt()
+    let crease = 2.0 * max(0.0, (1.0 + u) * 0.5).sqrt() - 1.0
+    length * (u + g.ridges * (ridge - u) + g.creases * (crease - u))
+}
+
+/// The octave's wave at a lattice point `p` across the unit direction `across` (in the lattice's frame): the four
+/// nearest cells' (cos, sin) pairs, mixed, then normalised.
+priv fn GullyOctave.stripes(o: GullyOctave, p: ig.math.Vec2, across: ig.math.Vec2) -> (f32, f32) {
+    let size = o.spacing * GULLY_CELL
+    // Cell `(i, j)`'s centre is at `((i + ½)·size, (j + ½)·size)`.
+    let u = p.x / size - 0.5
+    let v = p.y / size - 0.5
+    let wu = fade(u - u.floor())
+    let wv = fade(v - v.floor())
+    let c: f32 = 0.0
+    let s: f32 = 0.0
+    for dj in 0..2 {
+        for di in 0..2 {
+            let weight = (if di == 0 { 1.0 - wu } else { wu }) * (if dj == 0 { 1.0 - wv } else { wv })
+            let i = u.floor() + di.to_f32()
+            let j = v.floor() + dj.to_f32()
+            let hash = hash2(o.seed, i.to_i32(), j.to_i32())
+            // The cell's phase (high bits) and its own spacing about the octave's (low bits), so gullies are neither
+            // in step nor evenly spaced from cell to cell.
+            let phase = (hash >> 8).to_f32() * (1.0 / 16777216.0)
+            let spread = (hash & 0xFF).to_f32() * (2.0 / 255.0) - 1.0
+            let spacing = o.spacing * (1.0 + SPACING_SPREAD * spread)
+            let off_x = p.x - (i + 0.5) * size
+            let off_z = p.y - (j + 0.5) * size
+            let (sin, cos) = sin_cos_turns((off_x * across.x + off_z * across.y) / spacing + phase)
+            c += weight * cos
+            s += weight * sin
+        }
+    }
+    let k = 1.0 / max((c * c + s * s).sqrt(), NORMALISE_ABOVE)
+    (c * k, s * k)
+}

@@ -1,0 +1,527 @@
+/// Tools: what an operator (a developer testing the game, an AI agent, a test) may do to a world that
+/// no player command can: put a player somewhere, top up their health, raise a building, change a
+/// rule.
+///
+/// Features register their tools ([[Rules.tool]]): a name, a group, a summary and typed parameters
+/// whose choices come from the game's own content, and the function that does it. Everything else is
+/// derived from that one catalog: the JSON description agents read ([[describe]]), the forms of an
+/// in-game panel, and the checking of every use ([[Tool.check]]), so an interface can never offer what
+/// the game would refuse, nor the game run what no interface described.
+///
+/// A use of a tool is an [[Op]], and it enters a world the way everything does: in a [[TickInput]]. A
+/// step applies a tick's ops to the world as it stands at the start of that tick, before its systems
+/// run ([[Game.apply]]), so ops are recorded, replay bit for bit, fork and inspect like any other
+/// input. A client never sees them: it sees what they did, in the next state, like a hit it could not
+/// predict.
+///
+/// Read as declared. What a tool is handed is its [[Args]]: the arguments checked against its
+/// parameters, every default filled in, read by kind ([[Args.text]], [[Args.whole]], [[Args.list]], or
+/// the whole into a struct of its own with [[Args.parse]]). A default is said once, on its [[Param]],
+/// never again where it is read; a parameter a tool reads but does not declare (or an optional one
+/// left out, read as given) is an error the tool answers, never a guess.
+namespace ig.kernel
+
+/// Why a tool was not used, for whoever asked.
+@derive(Eq, Show)
+pub struct BadUse { pub why: str }
+
+/// A tool a game offers, or its driver.
+@derive(Eq)
+pub struct Tool {
+    /// How it is called: lowercase, `_` between words (`teleport`, `spawn_prop`).
+    pub name: str
+    /// Which part of the game it is about (`places`, `you`, `world`), for interfaces to group by.
+    pub group: str
+    /// What it does, in a sentence.
+    pub summary: str
+    /// Whether it acts on a player (the op's actor): an op without one is refused.
+    pub actor: bool = false
+    pub params: Vec<Param> = []
+}
+
+/// One parameter of a [[Tool]].
+///
+/// ```blood
+/// Param.integer("times", "how often", 1, 9).default(1u64)
+/// ```
+@derive(Eq)
+pub struct Param {
+    pub name: str
+    pub summary: str
+    pub kind: ParamKind
+    pub presence: Presence = .Required
+    /// Where an interface finds values to offer for it.
+    pub suggest: Option<Suggest> = .None
+}
+
+/// Values to offer for a parameter, answered by another tool against the world as it is (what a fixed
+/// [[ParamKind.Choice]] cannot list: the world's own skills, say). An interface runs `tool` with `args`
+/// and, over them, the values its form holds for the parameters `tool` also has, and offers what it
+/// answers: `{ "options": [{ "value": .., "label": .. }] }`. Only offered: the parameter still takes
+/// what its kind does.
+@derive(Eq)
+pub struct Suggest { pub tool: str, pub args: std.json.Value }
+
+/// What a parameter takes.
+@derive(Eq, Show)
+pub enum ParamKind {
+    Bool
+    Number { min: f64, max: f64 }
+    Integer { min: i64, max: i64 }
+    /// One of these (the game's content: blueprints, prop kinds, places).
+    Choice { options: Vec<str> }
+    /// Free text, at most this many bytes.
+    Text { max: u64 }
+    /// An entity of the world, by id.
+    Entity
+    /// Values of the kind it holds, in order: a JSON array, or, of text or choices, one text of them
+    /// separated by commas (what a text field gives), empty ones dropped.
+    List { of: ParamKind }
+}
+
+/// Whether a parameter must be given.
+@derive(Eq)
+pub enum Presence {
+    Required
+    /// Taken as this when not given.
+    Default { value: std.json.Value }
+    /// May be left out; the tool decides what that means (`y`: on the ground).
+    Optional
+}
+
+pub fn Param.flag(name: str, summary: str) -> Param { Param { name: name.clone(), summary: summary.clone(), kind: .Bool } }
+
+pub fn Param.number(name: str, summary: str, min: f64, max: f64) -> Param {
+    Param { name: name.clone(), summary: summary.clone(), kind: .Number { min, max } }
+}
+
+pub fn Param.integer(name: str, summary: str, min: i64, max: i64) -> Param {
+    Param { name: name.clone(), summary: summary.clone(), kind: .Integer { min, max } }
+}
+
+pub fn Param.choice(name: str, summary: str, move options: Vec<str>) -> Param {
+    Param { name: name.clone(), summary: summary.clone(), kind: .Choice { options } }
+}
+
+pub fn Param.text(name: str, summary: str, max: u64) -> Param {
+    Param { name: name.clone(), summary: summary.clone(), kind: .Text { max } }
+}
+
+pub fn Param.entity(name: str, summary: str) -> Param { Param { name: name.clone(), summary: summary.clone(), kind: .Entity } }
+
+/// A list of what it took, in order: say so before its default.
+pub fn Param.list(move p: Param) -> Param requires p.presence is .Required {
+    p.kind = .List { of: p.kind }
+    p
+}
+
+/// May be left out.
+pub fn Param.optional(move p: Param) -> Param {
+    p.presence = .Optional
+    p
+}
+
+/// Taken as `value` when not given. A default the parameter would refuse is a mistake of the rules'.
+pub fn Param.default<T: std.Json>(move p: Param, value: T) -> Param {
+    let given = parse_json(std.json.encode(value)) ?? .Null
+    assert (try p.kind.check(given)) is .Ok(_)
+    p.presence = .Default { value: given }
+    p
+}
+
+/// Values for it are offered by `tool`, run with `args` (a JSON object, as text).
+pub fn Param.suggest(move p: Param, tool: str, args: str) -> Param {
+    let given = parse_json(args) ?? .Null
+    assert given.is_object()
+    p.suggest = .Some(Suggest { tool: tool.clone(), args: given })
+    p
+}
+
+// ---- What a catalog says ----
+
+/// A catalog as JSON, for agents and interfaces: `{"tools": [..]}`, in order.
+pub fn describe(tools: Vec<Tool>) -> str {
+    json_text(json_object([("tools", json_list([t.described() for t in tools]))]))
+}
+
+/// The tool as JSON: its name, group, summary, whether it acts on a player, its parameters in order
+/// (each a JSON Schema fragment with its `name`, `description` and whether it is `required`) and an
+/// example of its arguments.
+pub fn Tool.describe(t: Tool) -> str { json_text(t.described()) }
+
+priv fn Tool.described(t: Tool) -> std.json.Value {
+    let example: Vec<(str, std.json.Value)> = []
+    for p in t.params {
+        match p.presence {
+            .Optional => {},
+            .Default { value } => example.push((p.name.clone(), value.clone())),
+            .Required => example.push((p.name.clone(), p.kind.example())),
+        }
+    }
+    json_object([
+        ("name", json_str(t.name)),
+        ("group", json_str(t.group)),
+        ("summary", json_str(t.summary)),
+        ("actor", .Bool { value: t.actor }),
+        ("params", json_list([p.described() for p in t.params])),
+        ("example", json_object(example)),
+    ])
+}
+
+priv fn Param.described(p: Param) -> std.json.Value {
+    let fields = p.kind.schema()
+    fields.push(("name", json_str(p.name)))
+    fields.push(("description", json_str(p.summary)))
+    fields.push(("required", .Bool { value: p.presence is .Required }))
+    if p.presence is .Default { value } { fields.push(("default", value.clone())) }
+    if p.suggest is .Some(s) {
+        fields.push(("suggest", json_object([("tool", json_str(s.tool)), ("args", s.args.clone())])))
+    }
+    json_object(fields)
+}
+
+/// Its JSON Schema fragment.
+priv fn ParamKind.schema(kind: ParamKind) -> Vec<(str, std.json.Value)> {
+    match kind {
+        .Bool => [("type", json_str("boolean"))],
+        .Number { min, max } => [
+            ("type", json_str("number")), ("minimum", std.json.Value.from_f64(min)), ("maximum", std.json.Value.from_f64(max)),
+        ],
+        .Integer { min, max } => [
+            ("type", json_str("integer")), ("minimum", std.json.Value.from_i64(min)), ("maximum", std.json.Value.from_i64(max)),
+        ],
+        .Choice { options } => [("type", json_str("string")), ("enum", json_list([json_str(o) for o in options]))],
+        .Text { max } => [("type", json_str("string")), ("maxLength", std.json.Value.from_u64(max))],
+        .Entity => [("type", json_str("integer")), ("format", json_str("entity")), ("minimum", std.json.Value.from_u64(1))],
+        .List { of } => [("type", json_str("array")), ("items", json_object(of.schema()))],
+    }
+}
+
+priv fn ParamKind.example(kind: ParamKind) -> std.json.Value {
+    match kind {
+        .Bool => .Bool { value: true },
+        .Number { min, max } => std.json.Value.from_f64(if min <= 0.0 && 0.0 <= max { 0.0 } else { min }),
+        .Integer { min, max } => std.json.Value.from_i64(if min <= 0 && 0 <= max { 0 } else { min }),
+        .Choice { options } => json_str(if options.len() > 0 { options[0].clone() } else { "" }),
+        .Text { .. } => json_str(""),
+        .Entity => std.json.Value.from_u64(1),
+        .List { .. } => json_list([]),
+    }
+}
+
+// ---- What a use may be ----
+
+/// The place in `tools` of the one called `name`.
+pub fn find_tool(tools: Vec<Tool>, name: str) -> u64 fails { BadUse } {
+    for i in 0..tools.len() { if tools[i].name == name { return i } }
+    fail no_tool(name, [t.name.clone() for t in tools])
+}
+
+priv fn no_tool(name: str, names: Vec<str>) -> BadUse {
+    BadUse { why: if names.len() == 0 { "this game has no tools" } else { "no tool `$name` (tools: ${std.text.join(names, ", ")})" } }
+}
+
+/// Check arguments (a JSON object, or null for none) against the parameters: no unknown names, every
+/// value of its kind and within its range or choices, every required one given. The arguments with
+/// defaults filled in, and optional ones left out when not given.
+pub fn Tool.check(t: Tool, args: str) -> Args fails { BadUse } {
+    let given = parse_json(args) catch {
+        std.json.Bad { .. } => fail BadUse { why: "`${t.name}`: arguments are not JSON: ${json_mistake(args)}" },
+    }
+    if !(given.is_null() || given.is_object()) {
+        fail BadUse { why: "`${t.name}` takes an object of arguments, not ${json_text(given)}" }
+    }
+    if given is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let known = false
+            for p in t.params { if p.name == keys.get(i) { known = true } }
+            if known { continue }
+            let names = std.text.join([p.name.clone() for p in t.params], ", ")
+            fail BadUse {
+                why: if t.params.len() == 0 { "`${t.name}` takes no arguments (got `${keys.get(i)}`)" }
+                    else { "`${t.name}` has no parameter `${keys.get(i)}` (parameters: $names)" },
+            }
+        }
+    }
+    let checked = std.json.object()
+    for p in t.params {
+        match given.get_view(p.name) {
+            .Some(value) if !value.is_null() => {
+                let value = p.kind.check(value) catch {
+                    BadUse { why } => fail BadUse { why: "`${t.name}`: `${p.name}` $why" },
+                }
+                checked.push(p.name, value)
+            },
+            _ => match p.presence {
+                .Default { value } => checked.push(p.name, value),
+                .Optional => {},
+                .Required => fail BadUse { why: "`${t.name}` needs `${p.name}`: ${p.summary}" },
+            },
+        }
+    }
+    Args { tool: t.name.clone(), values: checked.finish() }
+}
+
+/// What is wrong with `text` as JSON.
+priv fn json_mistake(text: str) -> str {
+    let read: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    match read { .Err(bad) => bad.format(), .Ok(_) => "a number out of range" }
+}
+
+/// The value, as the tool will see it, or why it is not one of this kind.
+priv fn ParamKind.check(kind: ParamKind, value: std.json.Value) -> std.json.Value fails { BadUse } {
+    let got = json_text(value)
+    match kind {
+        .Bool => {
+            if !value.is_bool() { fail BadUse { why: "is true or false, not $got" } }
+            value.clone()
+        },
+        .Number { min, max } => {
+            if value.as_f64() is .Some(x) && min <= x && x <= max { return std.json.Value.from_f64(x) }
+            fail BadUse { why: "is a number from ${plain_number(min)} to ${plain_number(max)}, not $got" }
+        },
+        .Integer { min, max } => {
+            if value.as_i64() is .Some(x) && min <= x && x <= max { return value.clone() }
+            fail BadUse { why: "is a whole number from $min to $max, not $got" }
+        },
+        .Choice { options } => {
+            for o in options { if value.as_str_view() is .Some(s) && s == o { return value.clone() } }
+            let shown: Vec<str> = [options[i].clone() for i in 0..std.num.min(options.len(), 24)]
+            let more = if options.len() > shown.len() { ", …" } else { "" }
+            fail BadUse { why: "is one of ${std.text.join(shown, ", ")}$more, not $got" }
+        },
+        .Text { max } => {
+            if value.as_str_view() is .Some(s) && s.len() <= max { return value.clone() }
+            fail BadUse { why: "is text of at most $max bytes, not $got" }
+        },
+        .Entity => {
+            if value.as_u64() is .Some(id) && id > 0 { return value.clone() }
+            fail BadUse { why: "is an entity id, not $got" }
+        },
+        .List { of } => {
+            let items: Vec<std.json.Value> = []
+            match value {
+                .List { items: given } => for i in 0..given.len() { items.push(given.get(i).clone()) },
+                .Str { value: text } if of is (.Text { .. } | .Choice { .. }) => {
+                    for part in text.split(",") {
+                        let word = trimmed(part)
+                        if word.len() > 0 { items.push(json_str(word)) }
+                    }
+                },
+                _ => fail BadUse { why: "is a list, not $got" },
+            }
+            for i in 0..items.len() {
+                items[i] = of.check(items[i]) catch { BadUse { why } => fail BadUse { why: "[$i] $why" } }
+            }
+            json_list(items)
+        },
+    }
+}
+
+// ---- What a tool is handed ----
+
+/// A tool's arguments as it is handed them: checked against its parameters ([[Tool.check]]), every one
+/// given or defaulted, by name, each of its parameter's kind. A required parameter or one with a
+/// default is read by the plain reader (`text`, `number`, `whole`, `flag`, `entity`, `list`: an error
+/// if it is not there, which is a tool reading what it did not declare), an optional one by `maybe_..`
+/// (none when left out).
+@derive(Eq)
+pub struct Args { priv tool: str, priv values: std.json.Value }
+
+/// Parameter `name`'s value as checked, if it is there (given, or defaulted).
+pub fn Args.get(a: Args, name: str) -> Option<view std.json.Value> from { a } { a.values.get_view(name) }
+
+/// Whether parameter `name` is there (given, or defaulted).
+pub fn Args.has(a: Args, name: str) -> bool { a.values.get_view(name) is .Some(_) }
+
+/// Why `name` cannot be read as `kind`: it is not there, or is something else.
+priv fn Args.no(a: Args, name: str, kind: str) -> BadUse {
+    BadUse {
+        why: match a.get(name) {
+            .Some(value) => "`${a.tool}`: `$name` is ${json_text(value)}, not $kind",
+            .None => "`${a.tool}`: `$name` was not given",
+        },
+    }
+}
+
+/// A text or a choice.
+pub fn Args.text(a: Args, name: str) -> str fails { BadUse } {
+    match a.maybe_text(name) { .Some(x) => x, .None => fail a.no(name, "text") }
+}
+
+pub fn Args.maybe_text(a: Args, name: str) -> Option<str> { a.get(name)?.as_str() }
+
+/// A number (a whole one too).
+pub fn Args.number(a: Args, name: str) -> f64 fails { BadUse } {
+    match a.maybe_number(name) { .Some(x) => x, .None => fail a.no(name, "a number") }
+}
+
+pub fn Args.maybe_number(a: Args, name: str) -> Option<f64> { a.get(name)?.as_f64() }
+
+/// A whole number (its parameter's range is what makes it fit where it goes).
+pub fn Args.whole(a: Args, name: str) -> i64 fails { BadUse } {
+    match a.maybe_whole(name) { .Some(x) => x, .None => fail a.no(name, "a whole number that fits") }
+}
+
+pub fn Args.maybe_whole(a: Args, name: str) -> Option<i64> { a.get(name)?.as_i64() }
+
+/// True or false.
+pub fn Args.flag(a: Args, name: str) -> bool fails { BadUse } {
+    match a.maybe_flag(name) { .Some(x) => x, .None => fail a.no(name, "true or false") }
+}
+
+pub fn Args.maybe_flag(a: Args, name: str) -> Option<bool> { a.get(name)?.as_bool() }
+
+/// An entity of the world, by id.
+pub fn Args.entity(a: Args, name: str) -> EntityId fails { BadUse } {
+    match a.maybe_entity(name) { .Some(x) => x, .None => fail a.no(name, "an entity") }
+}
+
+pub fn Args.maybe_entity(a: Args, name: str) -> Option<EntityId> {
+    match a.get(name)?.as_u64() { .Some(raw) => .Some(EntityId { raw }), .None => .None }
+}
+
+/// A list of texts or choices, in the order given.
+pub fn Args.list(a: Args, name: str) -> Vec<str> fails { BadUse } {
+    let .Some(value) = a.get(name) else { fail a.no(name, "a list of texts") }
+    let .List { items } = value else { fail a.no(name, "a list of texts") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        match items.get(i).as_str() { .Some(text) => out.push(text), .None => fail a.no(name, "a list of texts") }
+    }
+    out
+}
+
+/// The arguments as a struct of the tool's own (its fields named as its parameters).
+pub fn Args.parse<T: std.Json>(a: Args) -> T fails { BadUse } {
+    std.json.decode<T>(a.values.encode()) catch { bad => fail BadUse { why: "`${a.tool}`: ${bad.format()}" } }
+}
+
+/// The arguments as JSON: an object of every one there, by name.
+pub fn Args.to_json(a: Args) -> str { json_text(a.values) }
+
+// ---- Tools that set numbers of a value ----
+
+/// One number a [[Tool.numbers]] sets: its field's name, what it is, and its bounds.
+pub struct Number { pub field: str, pub what: str, pub min: f64, pub max: f64 }
+
+/// A tool that sets numbers of a value of plain data (a view's own tuning): each of `numbers` an
+/// optional parameter, the field of its name (blank keeps it), and `reset`, every field back to its
+/// default. Add parameters of its own after them; [[Tool.apply_to]] uses it.
+pub fn Tool.numbers(name: str, group: str, summary: str, numbers: Vec<Number>) -> Tool {
+    let params: Vec<Param> = [Param.number(n.field, n.what, n.min, n.max).optional() for n in numbers]
+    params.push(Param.flag("reset", "every one back to its default").default(false))
+    Tool { name: name.clone(), group: group.clone(), summary: summary.clone(), params }
+}
+
+/// Use a [[Tool.numbers]] on `value`: `args` (JSON) checked, `default` taken instead of `value` on
+/// `reset`, and each number given set as the field of its name. The value it makes, and the arguments
+/// checked (for the tool's own parameters).
+pub fn Tool.apply_to<T: std.Json>(t: Tool, value: T, default: T, args: str) -> (T, Args) fails { BadUse } {
+    let args = t.check(args)?
+    let from = if args.flag("reset")? { std.json.encode(default) } else { std.json.encode(value) }
+    let fields = std.json.object()
+    let was = std.json.Value.parse(from) ?? .Null
+    if was is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let set = t.is_number(keys.get(i)) && args.has(keys.get(i))
+            let now = if set { args.values.get(keys.get(i)) ?? .Null } else { values.get(i).clone() }
+            fields.push(keys.get(i).clone(), now)
+        }
+    }
+    let made: T = std.json.decode(fields.finish().encode()) catch {
+        bad => fail BadUse { why: "${t.name}: ${bad.format()}" },
+    }
+    (made, args)
+}
+
+/// The fields of `value` a [[Tool.numbers]] sets, by name: what it answers.
+pub fn Tool.numbers_of<T: std.Json>(t: Tool, value: T) -> str {
+    let held = std.json.Value.parse(std.json.encode(value)) ?? .Null
+    let out = std.json.object()
+    for p in t.params { if p.kind is .Number { .. } { out.push(p.name.clone(), held.get(p.name) ?? .Null) } }
+    json_text(out.finish())
+}
+
+priv fn Tool.is_number(t: Tool, name: str) -> bool {
+    for p in t.params { if p.name == name { return p.kind is .Number { .. } } }
+    false
+}
+
+// ---- Tools in a game ----
+
+/// A tool and what using it does.
+priv struct ToolRule<S, C> { tool: Tool, run: fn(mut World<S>, Option<ActorId>, Args, Game<S, C>) -> Result<str, BadUse> }
+
+/// An operator tool this feature offers, with what using it does: `run` gets the world, the op's actor,
+/// its arguments (checked) and the game (whose `rules.atlas` holds every definition of the game's
+/// data), and answers in JSON. It checks before it changes: a use it refuses leaves the world as it
+/// was.
+///
+/// ```blood
+/// fn heal(mut w: World<Duel>, actor: Option<ActorId>, args: Args, game: Game<Duel, Move>) -> Result<str, BadUse> {
+///     try {
+///         let by = args.number("by")?
+///         ..
+///     }
+/// }
+/// ```
+pub fn Rules.tool<S, C>(
+    mut r: Rules<S, C>, move tool: Tool, run: fn(mut World<S>, Option<ActorId>, Args, Game<S, C>) -> Result<str, BadUse>,
+) {
+    for i in 0..tool.params.len() { for k in 0..i { assert tool.params[k].name != tool.params[i].name } }
+    r.tools.push(ToolRule<S, C> { tool, run })
+}
+
+/// Every tool the game's features offer, in the order registered: a server describes them after its
+/// own.
+pub fn Game.tools<S, C>(game: Game<S, C>) -> Vec<Tool> { [t.tool.clone() for t in game.rules.tools] }
+
+/// The arguments of `op` as its tool will see them, if the game would take it: the tool exists, has the
+/// actor it needs and the arguments fit its parameters. Drivers ask before they queue an op, so a
+/// mistake is answered at once; whatever the game itself refuses (a place this world does not have) is
+/// only known once the op is applied.
+pub fn Game.check<S, C>(game: Game<S, C>, op: Op) -> Args fails { BadUse } {
+    let (_, args) = game.rules.checked(op)?
+    args
+}
+
+/// The place of `op`'s tool among those registered, and its arguments checked.
+priv fn Rules.checked<S, C>(r: Rules<S, C>, op: Op) -> (u64, Args) fails { BadUse } {
+    for i in 0..r.tools.len() {
+        if r.tools[i].tool.name != op.tool { continue }
+        return (i, r.tools[i].tool.takes(op)?)
+    }
+    fail no_tool(op.tool, [t.tool.name.clone() for t in r.tools])
+}
+
+/// `op`'s arguments checked, `op` one of this tool's.
+pub fn Tool.takes(t: Tool, op: Op) -> Args fails { BadUse } {
+    if t.actor && op.actor is .None { fail BadUse { why: "`${t.name}` acts on a player: say whose (an actor or an account)" } }
+    t.check(op.args)?
+}
+
+/// Apply a tick's ops to `w`, in order, and say what became of each: what it answered, in JSON, or why
+/// it was not done. One that fails changes nothing and does not stop the next.
+pub fn Game.apply<S: Columns + std.Storable, C: std.Storable>(game: Game<S, C>, mut w: World<S>, ops: Vec<Op>) -> Vec<Result<str, BadUse>> {
+    let answers: Vec<Result<str, BadUse>> = []
+    if ops.len() == 0 { return answers }
+    let tick = w.tick
+    for op in ops {
+        if op.tool == DEFINITIONS_OP {
+            let done: Result<str, BadDefs> = try w.apply_definitions(op.args)
+            answers.push(match done { .Ok(text) => .Ok(text.clone()), .Err(bad) => .Err(BadUse { why: bad.why.clone() }) })
+            continue
+        }
+        let checked: Result<(u64, Args), BadUse> = try game.rules.checked(op)
+        match checked {
+            .Ok((i, args)) => {
+                let run = game.rules.tools[i].run
+                answers.push(run(mut w, op.actor, args, game).clone())
+            },
+            .Err(bad) => answers.push(.Err(bad.clone())),
+        }
+    }
+    assert w.tick == tick
+    answers
+}

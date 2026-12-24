@@ -1,0 +1,460 @@
+/// Mirrors: a table one partition keeps and others keep a copy of, sent in pages.
+///
+/// One place is the authority over a table (a registry, a map's roads, a board) and other places keep a
+/// copy of it, which it brings up to date by sending it again: whole, in pages, each a range of its rows by
+/// key that replaces the same range of the copy. A kind of table is a [[Mirror]]: its rows as they go (each
+/// with its key, a number that orders them), and what every page carries beside them (its head: the table's
+/// serial, say). It is registered with [[Rules.mirror]], and sent to a place with [[World.sweep]]: one lap,
+/// every row once, from wherever the place's last lap was up to.
+///
+/// - Paged as the outbox has room. A sweep posts nothing: it marks the place as owed a lap (an entity of
+///   its own, a [[Lap]]), and the `mail.pages` step, last in every tick a lap is owed, posts as many pages
+///   as the tick's letters leave room for under [[MAX_MESSAGES]]: none past it, none waiting. So a sweep of
+///   every table to hundreds of places costs a write a place in the tick it is asked for, and a page a
+///   letter of room in each tick after, in the order the laps were asked for, each lap to its end before
+///   the next.
+/// - Cut by what it says. A page holds as many rows from where it starts as fit a message, as they are
+///   encoded, so a table needs no page size tuned to its worst row, and a page of short rows holds many. A
+///   page is a letter of the patient lane, its range all it holds: what it says is written as it goes, the
+///   range's rows as they are then. Rows come encoded from what the world keeps for the stamps of the
+///   columns they are made from ([[Mirror]]): a table that did not change is encoded once for every page to
+///   every place. A range that grew past what fits between the tick its page was cut and the tick it goes
+///   (only where a driver asks late) is cut short, and says so: the copy keeps the rest as it had it, until
+///   the next lap.
+/// - A sweep merges. A place owed a lap that is asked for another is owed one full lap from where its pages
+///   are up to, not two: every row it is sent after that is the newest anyway.
+/// - A copy takes a page whole ([[Page.changes]]): every row in the page's range it held that the page does
+///   not carry is gone, every row it carries is written where it changed; a copy that keeps a newer word of
+///   its own on a row (a place that is where the row changes) says so as it takes each.
+namespace ig.kernel
+
+/// A kind of table one partition keeps and others keep a copy of.
+///
+/// ```blood
+/// rules.mirror(Mirror { name: "duel.Towns", of: ["duel.Town", "duel.Serial"], rows: town_rows })
+///
+/// fn town_rows(w: World<Duel>, mut table: TableRows) {
+///     table.head(w.state.serial.get().n)
+///     w.state.towns.each { _, town => table.add(town.key, (town.key, town.level)) }
+/// }
+/// ```
+pub struct Mirror<S> {
+    /// Its pages' kind on the way, a name like a letter's.
+    pub name: str
+    /// The components the rows and the head are worked out from, by name: its pages are encoded once for
+    /// their stamps (and the epoch), so they must read nothing else.
+    pub of: Vec<str>
+    /// The rows the authority holds and what every page carries beside them, as the world has them now.
+    pub rows: fn(World<S>, mut TableRows) -> ()
+    /// What else the rows are worked out from, if anything: a time, in whole units the rows change by.
+    pub epoch: Option<fn(World<S>) -> u64> = .None
+}
+
+/// A mirrored table's rows as its pages carry them, sorted by key, each encoded once.
+@derive(Default)
+pub struct TableRows {
+    /// What every page carries beside its rows, in JSON.
+    priv head: str = "null"
+    priv keys: Vec<u64> = []
+    /// Where each row's bytes end in `bytes` (each starts where the one before ends).
+    priv ends: Vec<u64> = []
+    priv bytes: Vec<u8> = []
+}
+
+/// What every page carries beside its rows (the table's serial). Left out: nothing.
+pub fn TableRows.head<H: std.Json>(mut t: TableRows, head: H) { t.head = std.json.encode(head) }
+
+/// A row, in any order. Its key orders the rows and is where pages cut them: of two rows with one key the
+/// first stays.
+pub fn TableRows.add<R: std.Json>(mut t: TableRows, key: u64, row: R) {
+    t.bytes.push_str(std.json.encode(row))
+    t.keys.push(key)
+    t.ends.push(t.bytes.len())
+}
+
+/// Put the rows in the order of their keys, each once.
+priv fn sort_rows(mut t: TableRows) {
+    let sorted = true
+    for i in 1..t.keys.len() { if t.keys[i] <= t.keys[i - 1] { sorted = false } }
+    if sorted { return }
+    let order: Vec<u64> = [i for i in 0..t.keys.len()]
+    let keys = t.keys
+    order.sort_by_key { i => keys[i] }
+    let out = TableRows { head: t.head }
+    for i in order {
+        if out.keys.len() > 0 && out.keys[out.keys.len() - 1] == keys[i] { continue }
+        out.bytes.push_bytes(t.bytes[(if i == 0 { 0 } else { t.ends[i - 1] })..t.ends[i]])
+        out.keys.push(keys[i])
+        out.ends.push(out.bytes.len())
+    }
+    t = out
+}
+
+/// How many rows have a key below `key`.
+priv fn rows_below(t: TableRows, key: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, t.keys.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.keys[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn row_start(t: TableRows, i: u64) -> u64 { if i == 0 { 0 } else { t.ends[i - 1] } }
+
+/// How many digits `n` has.
+priv fn digits_of(n: u64) -> u64 {
+    let (left, count): (u64, u64) = (n / 10, 1)
+    while left > 0 {
+        left /= 10
+        count += 1
+    }
+    count
+}
+
+/// The rows a page of the table `name` from `lo` (up to `limit`; none: the end of the keys) carries, from
+/// one to before another, as many as fit a message (one at least, if there is one), and the key it ends at
+/// (none: the end).
+priv fn page_fit(t: TableRows, name: str, lo: u64, limit: Option<u64>) -> (u64, u64, Option<u64>) {
+    let from = rows_below(t, lo)
+    let to = std.num.max(from, match limit { .Some(key) => rows_below(t, key), .None => t.keys.len() })
+    // The page's own bytes: its kind's name, a line break, `[lo,hi,head,[` and `]]`, its `hi` at its
+    // longest.
+    let room = MAX_MESSAGE.saturating_sub(name.len() + digits_of(lo) + 20 + t.head.len() + 8)
+    let (used, end): (u64, u64) = (0, from)
+    while end < to {
+        let size = t.ends[end] - row_start(t, end) + (if end > from { 1 } else { 0 })
+        if end > from && used + size > room { break }
+        used += size
+        end += 1
+    }
+    (from, end, if end < to { .Some(t.keys[end]) } else { limit })
+}
+
+/// The page from `lo` to `hi` carrying the rows from `from` to before `end`, as it goes.
+priv fn page_bytes(t: TableRows, name: str, lo: u64, hi: Option<u64>, from: u64, end: u64) -> Vec<u8> {
+    let rows = if end > from { t.ends[end - 1] - row_start(t, from) } else { 0 }
+    let out = Vec.with_capacity<u8>(name.len() + t.head.len() + rows + end - from + 48)
+    out.push_str(name)
+    out.push_str("\n[")
+    out.push_u64(lo)
+    out.push_str(",")
+    match hi { .Some(key) => out.push_u64(key), .None => out.push_str("null") }
+    out.push_str(",")
+    out.push_str(t.head)
+    out.push_str(",[")
+    for i in from..end {
+        if i > from { out.push(0x2C) }
+        out.push_bytes(t.bytes[row_start(t, i)..t.ends[i]])
+    }
+    out.push_str("]]")
+    out
+}
+
+// ---- In a game ----
+
+/// A table this feature keeps and other partitions keep a copy of, sent with [[World.sweep]]: its pages, a
+/// kind of letter, and the laps owed of it. The first one registered adds the `mail.pages` step.
+pub fn Rules.mirror<S, C>(mut r: Rules<S, C>, move mirror: Mirror<S>) {
+    let channel = name_hash(mirror.name)
+    let kind = LetterKind { name: mirror.name.clone(), channel, size: Pod.size<Span>(), patient: true }
+    r.letters.push(LetterRule<S> { kind, says: .None, mirror: .Some(mirror), columns: [] })
+}
+
+/// Look up the columns every mirror's rows are made of.
+priv fn find_mirrored<S: Columns + std.Storable>(mut letters: Vec<LetterRule<S>>, layout: Layout) fails { Unordered } {
+    for i in 0..letters.len() {
+        let columns: Vec<u64> = []
+        if letters[i].mirror is .Some(mirror) {
+            for name in mirror.of {
+                let .Some(column) = column_named<S>(layout, name) else {
+                    fail Unordered.Unknown { by: mirror.name.clone(), name: name.clone() }
+                }
+                columns.push(column)
+            }
+        }
+        letters[i].columns = columns
+    }
+}
+
+/// A table as the world keeps it encoded: the columns' stamps and the epoch it was made at.
+priv struct KeptTable { channel: u64, stamps: Vec<u64>, epoch: u64, rows: TableRows }
+
+/// The place among what `w` keeps of the table's rows as `w` has them now: encoded again only where its
+/// columns' stamps or its epoch moved since they last were.
+priv fn encoded_table<S: Columns + std.Storable>(l: LetterRule<S>, mirror: Mirror<S>, mut w: World<S>) -> u64 {
+    let stamps: Vec<u64> = [w.stamp(c) for c in l.columns]
+    let epoch: u64 = 0
+    if mirror.epoch is .Some(epoch_of) && !ig.math.fault("kernel.mirror_ignores_epoch") { epoch = epoch_of(w) }
+    let place: u64 = 0
+    while place < w.own.kept.tables.len() && w.own.kept.tables[place].channel != l.kind.channel { place += 1 }
+    if place < w.own.kept.tables.len() && w.own.kept.tables[place].epoch == epoch && w.own.kept.tables[place].stamps == stamps { return place }
+    let rows = TableRows {}
+    let fill = mirror.rows
+    fill(w, mut rows)
+    sort_rows(mut rows)
+    let made = KeptTable { channel: l.kind.channel, stamps, epoch, rows }
+    if place < w.own.kept.tables.len() { w.own.kept.tables[place] = made } else { w.own.kept.tables.push(made) }
+    place
+}
+
+/// A page's range as its letter holds it: rows from key `lo` up to `hi` (0: to the end).
+@derive(Copy, Eq, Pod)
+priv struct Span { lo: u64, hi: u64 }
+
+/// The page over `span` as it goes.
+priv fn page_goes<S: Columns + std.Storable>(l: LetterRule<S>, mirror: Mirror<S>, mut w: World<S>, span: Span) -> Vec<u8> {
+    let place = encoded_table(l, mirror, mut w)
+    let rows = w.own.kept.tables[place].rows
+    let (from, end, hi) = page_fit(rows, l.kind.name, span.lo, if span.hi != 0 { .Some(span.hi) } else { .None })
+    page_bytes(rows, l.kind.name, span.lo, hi, from, end)
+}
+
+/// The laps owed by digest: what a sweep finds the place's lap by, kept up by [[World.sweep]] and made again
+/// from the laps whenever anything else changed them (the pages posted, a restore).
+priv struct LapIndex {
+    /// The stamp of the laps' column it is of (0: none; no stamp is 0).
+    stamp: u64
+    /// Each digest owed a lap: the first lap (by id) with it.
+    by_digest: Map<u64, EntityId>
+}
+
+priv fn no_laps() -> LapIndex { LapIndex { stamp: 0, by_digest: Map.new() } }
+
+/// Send the mirrored table `name` to the partition named `to` (at most [[ADDRESS_LEN]] bytes): one lap, every
+/// row once, in pages that go as the outbox has room, each saying its rows as they are when it goes. One
+/// still owed there becomes a full lap from where its pages are up to. The table must be registered.
+pub fn World.sweep<S>(mut w: World<S>, name: str, to: str) requires w.layout.laps {
+    let (table, to) = (name_hash(name), Address.new(to))
+    let digest = ig.codec.xxh3_64_seeded(to.raw, table)
+    if w.own.kept.laps.stamp != w.own.laps.stamp() {
+        let index = no_laps()
+        w.own.laps.each { id, l => if !index.by_digest.contains(l.digest) { index.by_digest.insert(l.digest, id) } }
+        w.own.kept.laps = index
+    }
+    let owed = w.own.kept.laps.by_digest.get_cloned(digest)
+    if owed is .Some(id) && !(w.own.laps.get_view(id) is .Some(l) && l.table == table && l.to == to) {
+        // Another table and place with the same digest: found the long way.
+        owed = w.own.laps.find { l => l.table == table && l.to == to }
+    }
+    match owed {
+        .Some(id) => { let _ = w.own.laps.amend(id) { mut l =>
+            l.stop = l.next
+            l.turn = 1
+        } },
+        .None => {
+            let id = w.spawn()
+            let _ = w.own.laps.insert(id, Lap { to, table, digest, next: 0, stop: 0, turn: 1 })
+            if !w.own.kept.laps.by_digest.contains(digest) { w.own.kept.laps.by_digest.insert(digest, id) }
+        },
+    }
+    w.own.kept.laps.stamp = w.own.laps.stamp()
+}
+
+/// The places a lap of the table `name` is owed to, in the order they go: for tools and tests.
+pub fn World.sweeping<S>(w: World<S>, name: str) -> Vec<str> {
+    let table = name_hash(name)
+    let out: Vec<str> = []
+    w.own.laps.each { _, l => if l.table == table { out.push(l.to.name()) } }
+    out
+}
+
+/// Every page of one lap of the table `name` from its first key, as `w` would write them now: for tools and
+/// tests.
+pub fn Game.lap<S: Columns + std.Storable, C>(game: Game<S, C>, mut w: World<S>, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for l in game.rules.letters {
+        if l.mirror is .Some(mirror) && l.kind.name == name {
+            let place = encoded_table(l, mirror, mut w)
+            let rows = w.own.kept.tables[place].rows
+            let next: Option<u64> = .Some(0)
+            while next is .Some(lo) {
+                let (from, end, hi) = page_fit(rows, name, lo, .None)
+                out.push(page_bytes(rows, name, lo, hi, from, end))
+                next = hi
+            }
+        }
+    }
+    out
+}
+
+/// The `mail.pages` step, last in every tick a lap is owed: as many pages as the letters that go after this
+/// tick leave room for, from the laps in the order they were asked for, each lap to its end before the next.
+priv fn post_pages<S: Columns + std.Storable>(letters: Vec<LetterRule<S>>, mut w: World<S>) {
+    let room = MAX_MESSAGES.saturating_sub(std.num.min(w.own.prompt.len(), MAX_MESSAGES) + w.own.patient.len())
+    while room > 0 {
+        let first = rows_while(w.own.laps, 1) { _ => true }
+        if first.len() == 0 { return }
+        let id = w.own.laps.rows.ids[first[0]]
+        let lap = Pod.own(w.own.laps.data[first[0]])
+        let place: Option<u64> = .None
+        for l in letters {
+            if l.kind.channel == lap.table && l.mirror is .Some(mirror) { place = .Some(encoded_table(l, mirror, mut w)) }
+        }
+        let .Some(table) = place else {
+            let _ = w.despawn(id)
+            continue
+        }
+        let name = ""
+        for l in letters { if l.kind.channel == lap.table { name = l.kind.name.clone() } }
+        let done = false
+        while !done && room > 0 {
+            let limit: Option<u64> = if lap.turn == 0 { .Some(lap.stop) } else { .None }
+            let (_, _, hi) = page_fit(w.own.kept.tables[table].rows, name, lap.next, limit)
+            let span = Span { lo: lap.next, hi: hi ?? 0 }
+            let _ = post_letter(mut w, lap.to, lap.table, pod_bytes(span), true, true)
+            room -= 1
+            match hi {
+                // Past the end of the keys: from the first again, unless that is where it stops.
+                .None => {
+                    done = lap.stop == 0
+                    lap.next = 0
+                    lap.turn = 0
+                },
+                .Some(key) => {
+                    done = lap.turn == 0 && key == lap.stop
+                    lap.next = key
+                },
+            }
+        }
+        if done { let _ = w.despawn(id) } else { let _ = w.own.laps.insert(id, lap) }
+    }
+}
+
+// ---- The copy ----
+
+/// A page of a mirrored table as it arrived: the rows (each an `R`) from key `lo` up to `hi` (none: to the
+/// end of the keys), every one the authority had there when it was written, and the table's head.
+@derive(Eq)
+pub struct Page<H, R> { pub lo: u64, pub hi: Option<u64>, pub head: H, pub rows: Vec<R> }
+
+/// The page `body` is, if it is one of the table `name`'s and decodes as one.
+pub fn Page.open<H: std.Json, R: std.Json>(name: str, body: [u8]) -> Option<Page<H, R>> {
+    let .Some(json) = unframed(name, body) else { return .None }
+    try {
+        let page = std.json.Cursor.new(json)
+        let rows: Vec<R> = page.index(3)?.decode()?
+        .Some(Page<H, R> { lo: page.index(0)?.as_u64()?, hi: page.index(1)?.decode()?, head: page.index(2)?.decode()?, rows })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The page as it goes: the table's name, a line break, then `[lo, hi, head, rows]` as JSON. For tools and
+/// tests that write a page by hand.
+pub fn Page.frame<H: std.Json, R: std.Json>(page: Page<H, R>, name: str) -> Vec<u8> {
+    let hi = match page.hi { .Some(key) => "$key", .None => "null" }
+    framed(name, "[${page.lo},$hi,${std.json.encode(page.head)},${std.json.encode(page.rows)}]")
+}
+
+/// Whether `key` is in the page's range.
+pub fn Page.holds<H, R>(page: Page<H, R>, key: u64) -> bool {
+    key >= page.lo && match page.hi { .Some(hi) => key < hi || (key == hi && ig.math.fault("kernel.page_holds_hi_key")), .None => true }
+}
+
+/// The pages of the table `name` among the input's messages, in the order they came, each with the partition
+/// that sent it (the driver's word, never the body's). Every other message is passed over without being read.
+pub fn TickInput.pages<C, H: std.Json, R: std.Json>(input: TickInput<C>, name: str) -> Vec<(str, Page<H, R>)> {
+    let out: Vec<(str, Page<H, R>)> = []
+    for event in input.events {
+        if event is .Message { from, body } {
+            match Page.open<H, R>(name, body) { .Some(page) => out.push((from.clone(), page)), .None => {} }
+        }
+    }
+    out
+}
+
+/// What a copy does about one key of a page's range ([[Page.changes]]).
+pub struct PageChange<T> {
+    /// The entity that held it.
+    priv id: Option<EntityId>
+    /// What is held now (none: nothing).
+    priv now: Option<T>
+    /// Whether that is another than was.
+    priv changed: bool
+    /// Whether it is a row of the page's.
+    priv carried: bool
+}
+
+/// What taking the page does to a copy: the rows `held` (an entity each, keyed by `key`) in the page's range
+/// become what it carries (keyed by `row_key`). Each key in the range, carried or held, is given to `merge`
+/// with the row the page carries and the one held (one of them at least): what is held now, or nothing. A
+/// row out of the page's range, or carried twice, is passed over. [[World.take]] carries it out.
+///
+/// ```blood
+/// let changes = page.changes(w.state.towns, town_key, row_key) { row, held => match row { .Some(r) => .Some(town_of(r)), .None => .None } }
+/// w.take(changes) { mut w, id, town => let _ = w.state.towns.insert(id, town) }
+/// ```
+pub fn Page.changes<H, R: std.Clone, T: Pod + Copy + Eq>(
+    page: Page<H, R>, held: Column<T>, key: T -> u64, row_key: R -> u64, merge: (Option<R>, Option<T>) -> Option<T>,
+) -> Vec<PageChange<T>> {
+    // Those held in the range, in the order of their keys.
+    let mine: Vec<(u64, EntityId)> = []
+    held.each { id, value => if page.holds(key(value)) { mine.push((key(value), id)) } }
+    mine.sort()
+    let out: Vec<PageChange<T>> = []
+    let left: Vec<bool> = []
+    for i in 0..mine.len() {
+        let again = i > 0 && mine[i - 1].0 == mine[i].0
+        left.push(!again)
+        if again { out.push(PageChange<T> { id: .Some(mine[i].1), now: .None, changed: true, carried: false }) }
+    }
+    let seen: Set<u64> = Set.new()
+    for row in page.rows {
+        let k = row_key(row)
+        if !page.holds(k) || !seen.insert(k) {
+            out.push(PageChange<T> { id: .None, now: .None, changed: false, carried: true })
+            continue
+        }
+        let at = first_of(mine, k)
+        let id: Option<EntityId> = if at < mine.len() && mine[at].0 == k { .Some(mine[at].1) } else { .None }
+        if id is .Some(_) { left[at] = false }
+        out.push(change_of(held, id, true, merge(.Some(row.clone()), match id { .Some(e) => held.get(e), .None => .None })))
+    }
+    for i in 0..mine.len() {
+        if left[i] { out.push(change_of(held, .Some(mine[i].1), false, merge(.None, held.get(mine[i].1)))) }
+    }
+    out
+}
+
+priv fn change_of<T: Pod + Copy + Eq>(held: Column<T>, id: Option<EntityId>, carried: bool, now: Option<T>) -> PageChange<T> {
+    let was: Option<T> = match id { .Some(e) => held.get(e), .None => .None }
+    let changed = match was { .Some(a) => match now { .Some(b) => a != b, .None => true }, .None => now is .Some(_) }
+    PageChange<T> { id, now, changed, carried }
+}
+
+/// The first of `mine` whose key is not below `key`.
+priv fn first_of(mine: Vec<(u64, EntityId)>, key: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, mine.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if mine[mid].0 < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Carry `changes` out: a row held that is nothing now is despawned, one that is another is given to `write`
+/// with its entity, a new one where none held it. The entity holding each row of the page's now, in the
+/// page's order (none: none).
+pub fn World.take<S: Columns + std.Storable, T>(
+    mut w: World<S>, changes: Vec<PageChange<T>>, write: (mut World<S>, EntityId, T) -> (),
+) -> Vec<Option<EntityId>> {
+    let out: Vec<Option<EntityId>> = []
+    for c in changes {
+        let id = c.id
+        if c.now is .Some(value) {
+            let e = match id { .Some(e) => e, .None => w.spawn() }
+            if c.changed { write(mut w, e, value) }
+            id = .Some(e)
+        } else if id is .Some(e) {
+            let _ = w.despawn(e)
+            id = .None
+        }
+        if c.carried { out.push(id) }
+    }
+    out
+}
+
+/// Whether any of `letters` is a mirrored table's page.
+priv fn has_mirror<S>(letters: Vec<LetterRule<S>>) -> bool {
+    for l in letters { if l.mirror is .Some(_) { return true } }
+    false
+}

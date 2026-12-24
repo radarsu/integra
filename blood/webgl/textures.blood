@@ -1,0 +1,335 @@
+/// Writing, copying and reading back textures and buffers.
+namespace ig.webgl
+
+/// Part of a texture, cut to what the mip has: a copy of whole blocks may reach past it.
+@derive(Copy)
+priv struct Region { texture: u32, mip: u32, x: u32, y: u32, layer: u32, width: u32, height: u32, layers: u32 }
+
+/// Writes larger than this go through a buffer. Writing straight into a texture is slow; filling a buffer
+/// is a plain copy, and the GPU then fills the texture from it. What fits here (a 1024 by 1024 RGBA8 map)
+/// is faster straight.
+///
+/// Textures are filled from their buffers at the next submission, not at once: that makes the GPU's
+/// process read the buffer then and there, which the next large copy would wait for. Copies first and
+/// fills after, three 2048 by 2048 maps take a third of the caller's time.
+priv const STAGE_ABOVE: u64 = 4 << 20
+
+/// Bytes of such buffers kept at most; past it writes go straight.
+priv const STAGE_BUDGET: u32 = 64 << 20
+
+/// The buffers large writes go through, kept while writes keep coming, and the writes that still lie in
+/// one, in order.
+priv struct Staging { buffers: Vec<StagingBuffer>, fills: Vec<Fill> }
+
+@derive(Copy)
+priv struct StagingBuffer { raw: u32, size: u32, is_used: bool }
+
+@derive(Copy)
+priv struct Fill { buffer: u32, area: Region, row_bytes: u32, image_rows: u32 }
+
+/// The region the six words `at` and three words `extent` say; `.None`, and a fault, if there is none.
+priv fn region_of(mut s: Session, op: ig.gpu.Op, at: [u32], extent: [u32]) -> Option<Region> {
+    let index = find(mut s, op, at[0], .Texture)
+    if index == NONE { return .None }
+    let texture = s.textures.items[index.to_u64()]
+    if texture.target == RENDERBUFFER {
+        fault(mut s, op, "the texture is only to be drawn into: it has no usage but RENDER_ATTACHMENT")
+        return .None
+    }
+    let (mip, x, y, layer) = (at[1], at[2], at[3], at[4])
+    let is_volume = texture.target == TEXTURE_3D
+    let width = side_of(texture.width, mip)
+    let height = side_of(texture.height, mip)
+    let depth = if is_volume { side_of(texture.layers, mip) } else { texture.layers }
+    if mip >= texture.mips || x > width || y > height || extent[2] > depth || layer > depth - extent[2] {
+        let layers = "layers $layer to ${layer.to_u64() + extent[2].to_u64()}"
+        fault(mut s, op, "no texel $x, $y of $layers in mip $mip: it has ${width}x${height}x$depth")
+        return .None
+    }
+    if at[5] == 2 {
+        lacks(mut s, op, "way to copy the stencil alone")
+        return .None
+    }
+    .Some(Region {
+        texture: index, mip, x, y, layer, width: std.num.min(extent[0], width - x)
+        height: std.num.min(extent[1], height - y), layers: extent[2]
+    })
+}
+
+/// How long a side is in one of the mips.
+priv fn side_of(side: u32, mip: u32) -> u32 { std.num.max(side >> std.num.min(mip, 31), 1) }
+
+// Writing -------------------------------------------------------------------------------------------
+
+priv fn write_texture(mut s: Session, w: [u32]) needs { Gl } {
+    let op = ig.gpu.Op.WriteTexture
+    let .Some(area) = region_of(mut s, op, w[1..7], w[11..14]) else { return }
+    let format = s.textures.items[area.texture.to_u64()].format
+    let (at, row_bytes, image_rows) = (w[7], w[9], w[10])
+    let needed = bytes_read(format, area.width, area.height, area.layers, row_bytes, image_rows)
+    if needed == 0 { return }
+    if needed > w[8].to_u64() { return fault(mut s, op, "$needed bytes are needed, and ${w[8]} given") }
+    if format.is_compressed() {
+        fill_staged(mut s)
+        set_unpack_buffer(mut s.state, 0)
+        return write_blocks(mut s, area, at, row_bytes, image_rows)
+    }
+    if gl_format(format).external == 0 { return lacks(mut s, op, "way to write ${format.name()}") }
+    if format is .Depth24Plus | .Depth24PlusStencil8 | .Depth32FloatStencil8 {
+        return fault(mut s, op, "${format.name()} has no texels laid out in bytes: it is only drawn into")
+    }
+    if needed > STAGE_ABOVE && row_bytes % format.block().bytes == 0 {
+        let buffer = take_staging(mut s.staging, mut s.state, needed.to_u32())
+        if buffer != 0 {
+            Gl.buffer_write(PIXEL_UNPACK_BUFFER, 0, at, needed.to_u32())
+            use_again(mut s.textures, area.texture)
+            s.staging.fills.push(Fill { buffer, area, row_bytes, image_rows })
+            return
+        }
+    }
+    fill_staged(mut s)
+    set_unpack_buffer(mut s.state, 0)
+    write_texels(mut s, area, at, row_bytes, image_rows, false)
+}
+
+/// Writes texels from `at` of the payload, or of the unpack buffer if they are `staged`.
+priv fn write_texels(
+    mut s: Session, area: Region, at: u32, row_bytes: u32, image_rows: u32, staged: bool,
+) needs { Gl } {
+    let texture = s.textures.items[area.texture.to_u64()]
+    if texture.raw == 0 { return }
+    let size = texture.format.block().bytes
+    if row_bytes % size != 0 {
+        // Rows that are not a whole number of texels apart, which GL cannot be told: one by one.
+        for layer in 0..area.layers {
+            for y in 0..area.height {
+                let line = Region { y: area.y + y, height: 1, layer: area.layer + layer, layers: 1, ..area }
+                let from = at + row_bytes * (image_rows * layer + y)
+                write_texels(mut s, line, from, area.width * size, 1, staged)
+            }
+        }
+        return
+    }
+    let format = gl_format(texture.format)
+    let (target, mip) = (texture.target, area.mip)
+    let bytes = bytes_read(texture.format, area.width, area.height, area.layers, row_bytes, image_rows).to_u32()
+    let (x, y, width, height) = (area.x, area.y, area.width, area.height)
+    let row = row_bytes / size
+    let is_apart = image_rows != height && area.layers > 1 && is_layered(target)
+    set_unpack_rows(mut s.state, if row == width { 0 } else { row }, if is_apart { image_rows } else { 0 })
+    bind_texture(mut s.state, SCRATCH_UNIT, target, texture.raw)
+    if is_layered(target) {
+        Gl.texture_write_layers(
+            target, mip, x, y, area.layer, width, height, area.layers, format.external, format.kind, staged, at, bytes,
+        )
+        return
+    }
+    for i in 0..area.layers {
+        let image = image_target(target, area.layer + i)
+        let skipped = row_bytes * image_rows * i
+        Gl.texture_write(
+            image, mip, x, y, width, height, format.external, format.kind, staged, at + skipped, bytes - skipped,
+        )
+    }
+}
+
+/// A cube's faces are images of their own.
+priv fn image_target(target: u32, layer: u32) -> u32 {
+    if target == TEXTURE_CUBE_MAP { TEXTURE_CUBE_MAP_POSITIVE_X + layer } else { target }
+}
+
+priv fn write_blocks(mut s: Session, area: Region, at: u32, row_bytes: u32, image_rows: u32) needs { Gl } {
+    let texture = s.textures.items[area.texture.to_u64()]
+    if texture.raw == 0 { return }
+    let internal = gl_format(texture.format).internal
+    let (x, mip, width) = (area.x, area.mip, area.width)
+    bind_texture(mut s.state, SCRATCH_UNIT, texture.target, texture.raw)
+    for write in block_writes(texture.format, width, area.height, area.layers, at, row_bytes, image_rows) {
+        let y = area.y + write.y
+        let layer = area.layer + write.layer
+        if is_layered(texture.target) {
+            Gl.blocks_write_layers(
+                texture.target, mip, x, y, layer, width, write.height, write.layers, internal, write.at, write.size,
+            )
+            continue
+        }
+        let size = write.size / write.layers
+        for i in 0..write.layers {
+            let image = image_target(texture.target, layer + i)
+            Gl.blocks_write(image, mip, x, y, width, write.height, internal, write.at + size * i, size)
+        }
+    }
+}
+
+/// A buffer of at least `size` bytes that no write used since the last submission, bound to be unpacked
+/// from; 0 if it would go past the budget.
+priv fn take_staging(mut staging: Staging, mut state: GlState, size: u32) -> u32 needs { Gl } {
+    let best: Option<u64> = .None
+    for i in 0..staging.buffers.len() {
+        let buffer = staging.buffers[i]
+        if buffer.is_used || buffer.size < size { continue }
+        if best is .Some(than) && staging.buffers[than].size <= buffer.size { continue }
+        best = .Some(i)
+    }
+    if best is .Some(i) {
+        staging.buffers[i].is_used = true
+        set_unpack_buffer(mut state, staging.buffers[i].raw)
+        return staging.buffers[i].raw
+    }
+    // Those too small for this write are of no use to the next ones either.
+    delete_unused_staging(mut staging, mut state)
+    let held: u32 = 0
+    for buffer in staging.buffers { held += buffer.size }
+    if size > STAGE_BUDGET - held { return 0 }
+    let raw = Gl.create(.Buffer)
+    set_unpack_buffer(mut state, raw)
+    Gl.buffer_storage(PIXEL_UNPACK_BUFFER, size, STREAM_DRAW)
+    staging.buffers.push(StagingBuffer { raw, size, is_used: true })
+    raw
+}
+
+priv fn delete_unused_staging(mut staging: Staging, mut state: GlState) needs { Gl } {
+    let kept: u64 = 0
+    for i in 0..staging.buffers.len() {
+        let buffer = staging.buffers[i]
+        if buffer.is_used {
+            staging.buffers[kept] = buffer
+            kept += 1
+        } else {
+            forget_buffer(mut state, buffer.raw)
+            Gl.delete(.Buffer, buffer.raw)
+        }
+    }
+    staging.buffers.truncate(kept)
+}
+
+/// Fills textures with the writes that lie in buffers: before the next submission, and before any other
+/// write, so that all land in the order they were made.
+priv fn fill_staged(mut s: Session) needs { Gl } {
+    if s.staging.fills.len() == 0 { return }
+    let fills = std.mem.take(mut s.staging.fills)
+    for fill in fills {
+        set_unpack_buffer(mut s.state, fill.buffer)
+        write_texels(mut s, fill.area, 0, fill.row_bytes, fill.image_rows, true)
+        let_go(mut s, .Texture, fill.area.texture)
+    }
+}
+
+/// After a submission: deletes the buffers no write used since the one before.
+priv fn trim_staging(mut staging: Staging, mut state: GlState) needs { Gl } {
+    if staging.buffers.len() == 0 { return }
+    delete_unused_staging(mut staging, mut state)
+    for buffer in mut staging.buffers { buffer.is_used = false }
+}
+
+// Copying -------------------------------------------------------------------------------------------
+
+/// Whether texels of this format can be copied out of a framebuffer, the only way there is; else a fault.
+priv fn is_copied(mut s: Session, op: ig.gpu.Op, format: ig.gpu.TextureFormat) -> bool {
+    if can_draw_into(s.caps, format) && !format.is_depth() { return true }
+    lacks(mut s, op, "way to copy ${format.name()}")
+    false
+}
+
+/// Binds the framebuffer with one image of a texture to be read from.
+priv fn read_image(mut s: Session, area: Region, layer: u32) needs { Gl } {
+    let texture = s.textures.items[area.texture.to_u64()]
+    let framebuffer = framebuffer_of(mut s, single(image_of(texture, area.mip, area.layer + layer)))
+    read_from(mut s.state, framebuffer)
+}
+
+priv fn copy_texture_to_buffer(mut s: Session, w: [u32]) needs { Gl } {
+    let op = ig.gpu.Op.CopyTextureToBuffer
+    let .Some(area) = region_of(mut s, op, w[1..7], w[12..15]) else { return }
+    let index = find(mut s, op, w[7], .Buffer)
+    if index == NONE { return }
+    let buffer = s.buffers.items[index.to_u64()]
+    let texture = s.textures.items[area.texture.to_u64()]
+    if !is_copied(mut s, op, texture.format) || buffer.raw == 0 || texture.raw == 0 { return }
+    // BGRA has no name in WebGL2: from texture to texture it goes, but its bytes come out for nobody.
+    if gl_format(texture.format).external == 0 { return lacks(mut s, op, "way to read ${texture.format.name()} back") }
+    let (offset, row_bytes, image_rows) = (long(w, 8), w[10], w[11])
+    let needed = bytes_read(texture.format, area.width, area.height, area.layers, row_bytes, image_rows)
+    if buffer.target != ARRAY_BUFFER || offset.to_u64() + needed > buffer.size.to_u64() {
+        return fault(mut s, op, "$needed bytes at $offset do not fit a buffer of ${buffer.size} (none an index buffer)")
+    }
+    let format = gl_format(texture.format)
+    let row = row_bytes / texture.format.block().bytes
+    for i in 0..area.layers {
+        read_image(mut s, area, i)
+        set_pack_buffer(mut s.state, buffer.raw)
+        set_pack_row(mut s.state, if row == area.width { 0 } else { row })
+        let to = offset + row_bytes * image_rows * i
+        Gl.read_pixels(area.x, area.y, area.width, area.height, format.external, format.kind, to)
+    }
+}
+
+priv fn copy_texture(mut s: Session, w: [u32]) needs { Gl } {
+    let op = ig.gpu.Op.CopyTexture
+    let .Some(from) = region_of(mut s, op, w[1..7], w[13..16]) else { return }
+    let .Some(to) = region_of(mut s, op, w[7..13], [from.width, from.height, from.layers]) else { return }
+    let source = s.textures.items[from.texture.to_u64()]
+    let target = s.textures.items[to.texture.to_u64()]
+    if source.format != target.format {
+        return fault(mut s, op, "from ${source.format.name()} to ${target.format.name()}")
+    }
+    if !is_copied(mut s, op, source.format) || source.raw == 0 || target.raw == 0 { return }
+    for i in 0..to.layers {
+        read_image(mut s, from, i)
+        bind_texture(mut s.state, SCRATCH_UNIT, target.target, target.raw)
+        let layer = to.layer + i
+        if is_layered(target.target) {
+            Gl.texture_copy_layer(target.target, to.mip, to.x, to.y, layer, from.x, from.y, to.width, to.height)
+        } else {
+            let image = image_target(target.target, layer)
+            Gl.texture_copy(image, to.mip, to.x, to.y, from.x, from.y, to.width, to.height)
+        }
+    }
+}
+
+// Buffers -------------------------------------------------------------------------------------------
+
+/// The buffer `id` names, if `size` bytes from `offset` lie in it; its raw number is 0, and there is a
+/// fault, if not.
+@inline
+priv fn range_in(mut s: Session, op: ig.gpu.Op, id: u32, offset: u32, size: u32) -> Buffer {
+    let index = find(mut s, op, id, .Buffer)
+    if index == NONE { return Buffer { raw: 0, target: 0, size: 0, room: 0, is_in_array: false } }
+    let buffer = s.buffers.items[index.to_u64()]
+    if offset > buffer.size || size > buffer.size - offset {
+        fault(mut s, op, "$size bytes at $offset do not fit a buffer of ${buffer.size}")
+        return Buffer { raw: 0, ..buffer }
+    }
+    buffer
+}
+
+@inline
+priv fn write_buffer(mut s: Session, w: [u32]) needs { Gl } {
+    let offset = long(w, 2)
+    let buffer = range_in(mut s, .WriteBuffer, w[1], offset, w[5])
+    if buffer.raw == 0 || w[5] == 0 { return }
+    bind_own_target(mut s.state, buffer.target, buffer.raw)
+    Gl.buffer_write(buffer.target, offset, w[4], w[5])
+}
+
+priv fn copy_buffer(mut s: Session, w: [u32]) needs { Gl } {
+    let op = ig.gpu.Op.CopyBuffer
+    let (from, to, size) = (long(w, 2), long(w, 5), long(w, 7))
+    let source = range_in(mut s, op, w[1], from, size)
+    let target = range_in(mut s, op, w[4], to, size)
+    if source.raw == 0 || target.raw == 0 || size == 0 { return }
+    if source.target != target.target { return lacks(mut s, op, "copies between index buffers and others") }
+    Gl.bind_buffer(COPY_READ_BUFFER, source.raw)
+    Gl.bind_buffer(COPY_WRITE_BUFFER, target.raw)
+    Gl.buffer_copy(COPY_READ_BUFFER, COPY_WRITE_BUFFER, from, to, size)
+}
+
+priv fn clear_buffer(mut s: Session, w: [u32]) needs { Gl } {
+    let offset = long(w, 2)
+    let buffer = range_in(mut s, .ClearBuffer, w[1], offset, long(w, 4))
+    if buffer.raw == 0 { return }
+    let size = if long(w, 4) == 0 { buffer.size - offset } else { long(w, 4) }
+    if size == 0 { return }
+    bind_own_target(mut s.state, buffer.target, buffer.raw)
+    Gl.buffer_zero(buffer.target, offset, size)
+}

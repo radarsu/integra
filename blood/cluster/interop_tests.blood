@@ -1,0 +1,303 @@
+/// Live conversations with the Rust crate this package replaces: `oracle/cluster`, which `oracle/cluster/run.sh`
+/// builds, starts and names in `ORACLE_CLUSTER` (its port). Without it each test says that it has nobody to talk to
+/// and checks nothing.
+namespace ig.cluster
+
+priv bundle LiveInterop = {
+    std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+}
+
+priv const KEY: str = "00112233445566778899aabbccddeeff0123456789abcdef0011223344556677"
+priv const OTHER_KEY: str = "10112233445566778899aabbccddeeff0123456789abcdef0011223344556677"
+
+/// The oracle's port, if there is an oracle.
+priv fn oracle_port() -> Option<u16> needs { std.sys.Env } {
+    (try std.num.parse_u16(std.sys.Env.var("ORACLE_CLUSTER")?)).ok()
+}
+
+/// Whether nobody named an oracle, which it says: one named that is no port is a mistake.
+priv fn is_alone() -> bool needs { std.sys.Env } {
+    let _ = dbg("no oracle: run oracle/cluster/run.sh")
+    std.sys.Env.var("ORACLE_CLUSTER") is .None
+}
+
+/// A connection to the oracle, asked for its part in one conversation.
+priv linear struct Talk { fd: std.os.Fd, heard: std.bytes.Bytes }
+
+priv fn talk_open(port: u16, ask: str) -> Talk needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let talk = Talk { fd: move fd, heard: std.bytes.Bytes.new() }
+    errdefer talk.close()
+    std.sys.Net.send(talk.fd, "$ask\n")?
+    std.sys.Net.set_nonblocking(talk.fd, true)?
+    talk
+}
+
+pub fn Talk.close(move talk: Talk) needs { std.sys.Net } {
+    let Talk { fd, .. } = move talk
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The line the oracle says, once it has.
+pub fn Talk.line(mut talk: Talk) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = try { std.sys.Net.recv_upto(talk.fd, mut talk.heard, 4096)? } catch {
+        why => if why.kind is .WouldBlock { 0u64 } else { fail why },
+    }
+    let text = std.text.from_utf8_lossy(talk.heard.view_of())
+    if text.ends_with("\n") { .Some("${text[..text.len() - 1]}") } else { .None }
+}
+
+/// One of the oracle's servers, for as long as `talk` is open: where it is.
+priv fn oracle_server(mut talk: Talk) -> Endpoint needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        if talk.line()? is .Some(line) { return place((try std.num.parse_u16(line)).ok() ?? 0) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+// ---- ours in the client's part ----
+
+/// Our half of a link, and what was heard on it.
+priv linear struct Ours {
+    links: Links
+    link: LinkId
+    events: LinkEvents
+    answers: Map<CallId, ControlReply>
+    failed: Map<CallId, LinkError>
+    pushes: Vec<ControlPush>
+    /// Why it is over, once it is.
+    over: Option<Option<LinkError>>
+}
+
+pub fn Ours.close(move o: Ours) needs { LinkHost } {
+    let Ours { links, .. } = move o
+    links.shut()
+}
+
+priv fn ours(at: Endpoint, key: str) -> Ours needs { LinkHost } fails { std.sys.IoError, KeyError } {
+    let links = Links.open(FleetKey.from_hex(key)?)?
+    let link = links.dial(at, CONTROL_LINK)
+    Ours {
+        links, link, events: LinkEvents.new(), answers: Map.new(), failed: Map.new(), pushes: [], over: .None,
+    }
+}
+
+pub fn Ours.turn(mut o: Ours) needs { LinkHost } fails { std.sys.IoError } {
+    o.links.wait(mut o.events, 5_000_000)?
+    for event in o.events.list {
+        match event {
+            .Answer { call, body } => if o.links.read<ControlReply>(o.events, o.link, body) is .Some(reply) {
+                o.answers.insert(call, reply)
+            },
+            .Push { body, .. } => if o.links.read<ControlPush>(o.events, o.link, body) is .Some(push) {
+                o.pushes.push(push)
+            },
+            .Failed { call, why } => o.failed.insert(call, why.clone()),
+            .Closed { why, .. } => o.over = .Some(why.clone()),
+            _ => {},
+        }
+    }
+}
+
+/// What a call was answered, or why it was not.
+pub fn Ours.answer(mut o: Ours, call: CallId) -> Result<ControlReply, LinkError>
+    needs { LinkHost } fails { std.sys.IoError } {
+    for _ in 0..2_000u64 {
+        if o.answers.get_cloned(call) is .Some(reply) { return .Ok(reply) }
+        if o.failed.get_cloned(call) is .Some(why) { return .Err(why) }
+        o.turn()?
+    }
+    .Err(.Timeout)
+}
+
+pub fn Ours.ask(mut o: Ours, request: ControlRequest) -> Result<ControlReply, LinkError>
+    needs { LinkHost } fails { std.sys.IoError, LinkError } {
+    let call = o.links.call(o.link, request)?
+    o.answer(call)?
+}
+
+priv fn its_node() -> NodeInfo {
+    NodeInfo {
+        r#region: "eu", url: "wss://a", capacity: 5,
+        peer: Endpoint { at: std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_bits(0x0A01_0203)), 99) },
+        build: Build { game: "village", schema: 1, protocol: 2, commit: .None },
+    }
+}
+
+priv fn its_region() -> Region { Region { id: 3, name: "eu", latitude: -5012, longitude: 901 } }
+
+priv fn at_epoch(raw: u64) -> ig.kernel.Epoch { ig.kernel.Epoch { raw } }
+
+test "our node and a control plane in Rust" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let talk = talk_open(oracle, "server control $KEY")?
+        defer talk.close()
+        let o = ours(oracle_server(mut talk)?, KEY)?
+        defer o.close()
+        let reply = o.ask(.Register { node: its_node(), hosting: [("a", at_epoch(5)), ("b", at_epoch(6))] })?
+        assert reply == .Ok(.Registered { node: NodeId { raw: 2 }, r#region: its_region(), regions: [] })
+        assert o.pushes == [.Forget { identity: 7 }, .Kick { account: "wss://a", claim: at_epoch(5) }]
+        assert o.ask(.Heartbeat { load: Load {} })? == .Err(.Unanswered)
+        let record = ig.kernel.Record { bytes: [9u8 for _ in 0..1_000] }
+        let write = RecordWrite { identity: 1, claim: at_epoch(2), seq: 3, record, profile: .None }
+        let writes = [write.clone() for _ in 0..100]
+        for _ in 0..20u64 { o.links.notify(o.link, ControlRequest.Records { writes: writes.clone() })? }
+        assert o.ask(.Fleet)? == .Ok(.Json("2000000"))
+        for length in [5_000_000u64, 0, 1, 65_519, 65_520] {
+            let .Ok(.Json(text)) = o.ask(.Locate { partition: "$length" })? else { assert false; return }
+            assert text.len() == length
+        }
+        let calls = [o.links.call(o.link, ControlRequest.Locate { partition: "$i" })? for i in 0..64]
+        for i in 0..64 { assert o.answer(calls[i])? == .Ok(.Json("x".repeat(i))) }
+        assert o.links.is_up(o.link) && o.over is .None
+    }
+}
+
+test "our key is not theirs: neither side has the other in" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let talk = talk_open(oracle, "server control $KEY")?
+        defer talk.close()
+        let o = ours(oracle_server(mut talk)?, OTHER_KEY)?
+        defer o.close()
+        let call = o.links.call(o.link, ControlRequest.Fleet)?
+        assert o.answer(call)? is .Err(_) && o.answers.len() == 0 && !o.links.is_up(o.link)
+        let there = Links.open(FleetKey.from_hex(KEY)?)?
+        defer there.shut()
+        let port = there.listen(std.sys.SocketAddr.localhost(0), CONTROL_LINK)?
+        assert said_by_client(oracle, "client stranger $port $OTHER_KEY", mut there) == "ok"
+    }
+}
+
+// ---- ours in the server's part ----
+
+/// Answers as the script says until the oracle's client has: what it says of us.
+priv fn said_by_client(oracle: u16, ask: str, mut links: Links) -> str needs { LiveInterop } {
+    let said: Result<str, std.sys.IoError> = try said_by(oracle, ask, mut links)
+    match said { .Ok(line) => line, .Err(why) => "$why" }
+}
+
+priv fn said_by(oracle: u16, ask: str, mut links: Links) -> str needs { LiveInterop } fails { std.sys.IoError } {
+    let talk = talk_open(oracle, ask)?
+    defer talk.close()
+    let events = LinkEvents.new()
+    let heard: u64 = 0
+    for _ in 0..4_000u64 {
+        links.wait(mut events, 5_000_000)?
+        for event in events.list {
+            match event {
+                .Call { call, body } => if ask.starts_with("client peer") {
+                    if links.read<PeerRequest>(events, call.link, body) is .Some(request) {
+                        let _ = (try peer_answer(mut links, call, request, mut heard))
+                    }
+                } else if links.read<ControlRequest>(events, call.link, body) is .Some(request) {
+                    let _ = (try control_answer(mut links, call, request, mut heard))
+                },
+                .Notice { link, body } => if ask.starts_with("client peer") {
+                    if links.read<PeerRequest>(events, link, body) is .Some(.Mail { body, .. }) {
+                        heard += body.raw.len()
+                    }
+                } else if links.read<ControlRequest>(events, link, body) is .Some(.Records { writes }) {
+                    for write in writes { heard += write.record.bytes.len() }
+                },
+                _ => {},
+            }
+        }
+        if talk.line()? is .Some(line) { return line }
+    }
+    "it said nothing"
+}
+
+priv fn control_answer(mut links: Links, call: CallId, request: ControlRequest, mut heard: u64) fails { LinkError } {
+    match request {
+        .Register { node, hosting } => {
+            links.push(call.link, ControlPush.Forget { identity: 7 })?
+            links.push(call.link, ControlPush.Kick { account: node.url.clone(), claim: hosting[0].1 })?
+            let node = NodeId { raw: hosting.len() }
+            links.reply(call, ControlReply.Registered { node, r#region: its_region(), regions: [] })?
+        },
+        .Fleet => links.reply(call, ControlReply.Json("$heard"))?,
+        .Locate { partition } => {
+            let length = (try std.text.parse_u64(partition)).ok() ?? 0
+            links.reply(call, ControlReply.Json("x".repeat(length)))?
+        },
+        _ => links.leave_unanswered(call)?,
+    }
+}
+
+priv fn peer_answer(mut links: Links, call: CallId, request: PeerRequest, mut heard: u64) fails { LinkError } {
+    match request {
+        .Mail { body, .. } => {
+            heard += body.raw.len()
+            links.reply(call, PeerReply.NotAdmitted("${body.raw.len()}"))?
+        },
+        .Bot { arrival, .. } => links.reply(call, PeerReply.Admitted { ticket: "$arrival $heard" })?,
+        _ => links.leave_unanswered(call)?,
+    }
+}
+
+test "a node in Rust and our control plane's links" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let there = Links.open(FleetKey.from_hex(KEY)?)?
+        defer there.shut()
+        let port = there.listen(std.sys.SocketAddr.localhost(0), CONTROL_LINK)?
+        assert said_by_client(oracle, "client control $port $KEY", mut there) == "ok"
+    }
+}
+
+test "a node in Rust and one of ours" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let there = Links.open(FleetKey.from_hex(KEY)?)?
+        defer there.shut()
+        let port = there.listen(std.sys.SocketAddr.localhost(0), PEER_LINK)?
+        assert said_by_client(oracle, "client peer $port $KEY", mut there) == "ok"
+    }
+}
+
+test "our node and one in Rust" {
+    provide { LiveInterop } {
+        let .Some(oracle) = oracle_port() else { assert is_alone(); return }
+        let talk = talk_open(oracle, "server peer $KEY")?
+        defer talk.close()
+        let at = oracle_server(mut talk)?
+        let links = Links.open(FleetKey.from_hex(KEY)?)?
+        defer links.shut()
+        let peers = Peers.new(1)
+        defer peers.close(mut links)
+        let events = LinkEvents.new()
+        let until = std.sys.Clock.now() + 10_000_000_000
+        while !peers.is_up(at) && std.sys.Clock.now() < until {
+            let _ = (try peers.notify(mut links, at, PeerRequest.Unwatch { from: at, watch: 1 }))
+            links.wait(mut events, 1_000_000)?
+            peers.heed(mut links, events)
+        }
+        // One after the other: calls are answered there as each is done, not in the order they came.
+        let _ = peers.call(mut links, at, big_mail(3_000_000), CALL_TIMEOUT)?
+        assert its_answer(mut links, mut peers)? == .Some(.NotAdmitted("3000000"))
+        for _ in 0..10u64 { peers.notify(mut links, at, big_mail(1_000))? }
+        let _ = peers.call(mut links, at, PeerRequest.Bot { to: "b", arrival: 4 }, CALL_TIMEOUT)?
+        assert its_answer(mut links, mut peers)? == .Some(.Admitted { ticket: "4 3010000" })
+    }
+}
+
+/// The next answer to come.
+priv fn its_answer(mut links: Links, mut peers: Peers) -> Option<PeerReply>
+    needs { LinkHost } fails { std.sys.IoError } {
+    let events = LinkEvents.new()
+    let until = std.sys.Clock.now() + CALL_TIMEOUT
+    while std.sys.Clock.now() < until {
+        links.wait(mut events, 1_000_000)?
+        peers.heed(mut links, events)
+        for event in events.list {
+            if event is .Answer { call, body } { return links.read<PeerReply>(events, call.link, body) }
+        }
+    }
+    .None
+}
+
+priv fn big_mail(bytes: u64) -> PeerRequest {
+    .Mail { from: "a", to: "b", body: ig.protocol.Bytes { raw: [5u8 for _ in 0..bytes] } }
+}

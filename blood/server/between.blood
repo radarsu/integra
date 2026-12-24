@@ -1,0 +1,268 @@
+/// What the server's threads say to each other.
+///
+/// Each thread owns what it works on and takes what others have for it from a channel of its own ([[Desks]]); nothing is
+/// locked but [[Guard]]'s counts. A **session** is one client playing, by a number the network thread it is on gave it
+/// (its place among them is the rest of dividing by how many there are): the network side never learns which actor in
+/// which partition it is, since that changes while it plays.
+///
+/// - **To the simulation** ([[ToRealm]]): who is to be seated and who left, operators' asks, how links fare. A client's
+///   commands ([[Input]]) and words ([[Said]]) have queues of their own, each bounded: what does not fit is dropped,
+///   never queued ahead of a join.
+/// - **To the plane** ([[ToPlane]]), which speaks with the control plane and other nodes: requests answered to whoever
+///   asked, notices, moves to partitions this node does not host, mail for them.
+/// - **To a network thread** ([[ToNet]]): what its sessions are to be sent and how they end, and answers.
+///
+/// Whoever wants an answer gives an [[Ask]] with the request; it comes back as an [[Answer]] on the asker's own channel.
+namespace ig.server
+
+/// Who wants an answer, by its place among the [[Desks]] that take them (network threads first, then the rooms blocking
+/// callers wait in), and the asker's own number for it.
+@derive(Copy, Eq, Show)
+pub struct Ask { pub desk: u32, pub id: u64 }
+
+/// What an [[Ask]] is answered.
+pub enum Answer {
+    /// The control plane's, or why there is none (for people).
+    Control(Result<ig.cluster.ControlReply, str>)
+    /// Whether the node a player is on its way to keeps it a seat: the ticket its client brings there, or why not.
+    Admission(Result<str, str>)
+    /// Whom a ticket this node issued admitted, and into which partition; none if it is unknown, used or expired.
+    Redeemed(Option<(ig.cluster.Traveller, str)>)
+    /// For the operator API: an HTTP status and JSON (or, unless it is 200, why not).
+    Json { status: u16, body: str }
+}
+
+/// Who a signed-in client plays.
+pub struct Playing {
+    /// Its account: its name, its number (what never changes about it), its session token, whether it is an admin, and
+    /// whether it is provisional (every join says so).
+    pub account: str
+    pub account_id: u64
+    pub token: str
+    pub admin: bool
+    pub provisional: bool
+    /// Its claim to play, which its records are written under.
+    pub claim: ig.kernel.Epoch
+    /// The character: its name, the identity the game knows it by, and what is kept for it.
+    pub name: str
+    pub identity: u64
+    pub profile: ig.kernel.Profile
+    pub record: ig.kernel.Record
+    /// What its first join hands over: 0 for one signing in.
+    pub arrival: u64
+    /// Where it plays from.
+    pub origin: ig.kernel.Origin
+}
+
+/// The traveller `who` is to another node, handed `arrival` there.
+pub fn Playing.traveller(who: Playing, arrival: u64) -> ig.cluster.Traveller {
+    ig.cluster.Traveller {
+        account: who.account.clone(), account_id: who.account_id, token: who.token.clone(), admin: who.admin,
+        identity: who.identity, name: who.name.clone(), profile: who.profile, record: who.record.clone(), arrival,
+        origin: who.origin, provisional: who.provisional,
+    }
+}
+
+/// A client to seat: `who` in `partition`, or in the place `found` says to make for it.
+pub struct Joining {
+    pub session: u64
+    pub who: Playing
+    pub partition: str
+    pub found: Option<ig.cluster.PartitionSpec>
+    /// The fewest ticks between its states it asked for, and the content it says it holds.
+    pub wanted: u32
+    pub known: Vec<ig.kernel.ContentHash>
+}
+
+/// Why a session ended, for the log and whoever counts them.
+@derive(Copy, Eq, Show)
+pub enum Ended {
+    /// Its connection closed, or was lost without a word.
+    Closed
+    Idle
+    SlowLink
+    Misbehaved
+    /// Its account signed in elsewhere.
+    Replaced
+    /// Its partition is another node's now.
+    Moved
+    /// The game started over.
+    Reset
+    /// It goes on on another node.
+    Redirect
+    /// Its view is larger than a state may be.
+    TooSlow
+    Shutdown
+    /// It secured its account, and signs in anew.
+    Secured
+    /// Its connection ended before it heard that it has a seat.
+    NeverSeated
+    /// Sent away for anything else.
+    Refused
+}
+
+/// What the simulation is asked.
+pub enum ToRealm {
+    Join(Joining)
+    /// The session's connection is over; one not seated yet is not seated any more.
+    Leave { session: u64, why: Ended }
+    Redeem { ticket: str, ask: Ask }
+    /// The JSON view of a partition's world (none: the first hosted).
+    Inspect { partition: Option<str>, filter: ig.kernel.Filter, ask: Ask }
+    Status { ask: Ask }
+    Op { request: OpRequest, ask: Ask }
+    /// An admin client's op, as its own actor, answered to it as an `OpResult`.
+    SessionOp { session: u64, id: u32, tool: str, args: str }
+    /// Changed data files: the `files` of `ig.kernel.LIVE_DATA_TOOL`, as text, for every partition hosted.
+    LiveData { files: str }
+    Screen { session: u64, ask: ig.protocol.ScreenAsk }
+    /// The fewest ticks between states a session wants from now on.
+    Rate { session: u64, interval: u32 }
+    /// How links fared since the last time.
+    Links(Vec<LinkReport>)
+    /// A screening is over for a watcher.
+    ScreenOver(Over)
+}
+
+/// What a network thread measured of a session since it last said.
+pub struct LinkReport { pub session: u64, pub health: LinkHealth, pub measures: Measures }
+
+/// A command off the wire at `arrived`: the simulation looks only once a tick, so it could not tell.
+pub struct Input<C> {
+    pub session: u64
+    /// How often the client had moved when it made it: one made before the last move is for an actor it is no longer.
+    pub epoch: u8
+    pub seq: u32
+    pub sent: ig.kernel.Sent<C>
+    pub arrived: u64
+}
+
+pub struct Said { pub session: u64, pub text: str }
+
+/// What a network thread is told.
+pub enum ToNet {
+    /// The session plays, as `actor` in `partition`, sent a state every `interval` ticks.
+    Seated { session: u64, actor: ig.kernel.ActorId, partition: str, interval: u32 }
+    NotSeated { session: u64, kind: ig.protocol.Refusal, why: str }
+    /// A message for its client, encoded.
+    Say { session: u64, message: Vec<u8> }
+    /// One after which its states are of another world ([[Outbox.leave_world]]): that of the screening its watch numbered
+    /// `show` is of, or (0) the one it plays in.
+    World { session: u64, message: Vec<u8>, show: u64 }
+    /// From a screening: for the session if that watch is the one it is in, else dropped.
+    Shown(Aired)
+    /// The session is over for the simulation: the last its client hears, if anything.
+    End { session: u64, last: Option<Vec<u8>> }
+    /// The session's account signed in again on this server.
+    Replaced { session: u64 }
+    /// Content nodes sessions of this thread will be sent, and those none will be unless they come again.
+    Nodes(Vec<ig.kernel.Node>)
+    Forget(Vec<ig.kernel.ContentHash>)
+    /// Content for the session's states after this.
+    Content { session: u64, content: QueuedContent }
+    /// A tick's states for this thread's sessions. The storage goes back by [[Desks]]' `spares`.
+    States(Vec<Outgoing>)
+    /// This node is in the fleet, or (none) not now.
+    Here(Option<Here>)
+    /// Words said to the home of the character `account` plays under `claim`, as a message, encoded.
+    Heard { account: str, claim: ig.kernel.Epoch, message: Vec<u8> }
+    Answer { id: u64, answer: Answer }
+}
+
+/// This node, as the control plane registered it.
+@derive(Eq, Show)
+pub struct Here { pub node: ig.cluster.NodeId, pub r#region: ig.cluster.Region }
+
+/// What whoever speaks with the fleet is asked.
+pub enum ToPlane {
+    /// Ask the control plane; the [[Answer]] is a [[Answer.Control]].
+    Call { ask: Ask, request: ig.cluster.ControlRequest }
+    /// Tell it. Records and releases wait while it is out of reach; the rest is dropped.
+    Notice(ig.cluster.ControlRequest)
+    /// This node hosts `partition` under `epoch` now.
+    Hosted { partition: str, epoch: ig.kernel.Epoch }
+    /// What this node hosts under a lease, to register with when the link to the control plane comes back.
+    Hosting(Vec<(str, ig.kernel.Epoch)>)
+    /// Move something to a partition this node does not host: [[ToRealm]]'s [[FromPlane.Departed]] says how it went.
+    Depart(Departing)
+    /// Find where the instance `to` is hosted, or have it placed, ahead of travellers: [[FromPlane.Prewarmed]].
+    Prewarm { to: str, instance: ig.kernel.Instance, origin: ig.kernel.Origin }
+    /// Mail for a partition this node does not host.
+    Mail { from: str, to: str, body: Vec<u8> }
+    /// Ask the node at `location` to keep `traveller` a seat: the [[Answer]] is an [[Answer.Admission]].
+    Admit { ask: Ask, location: ig.cluster.Location, traveller: ig.cluster.Traveller }
+    /// How the simulation answered another node's [[FromPlane.Admit]] `id`: a ticket, or why not.
+    Admitted { id: u64, ticket: Result<str, str> }
+    /// What the whole fleet has to watch, for a session: [[FromPlane.Episodes]].
+    Episodes { session: u64 }
+    /// Have the node at `peer` screen its episode `key` for `session`, of `side`, which watches it as `watch`
+    /// ([[FromPlane.Watching]]); its client was told it started, so what came since is for it; what it asks of the
+    /// screening; it stopped watching.
+    Watch { session: u64, watch: u64, peer: ig.cluster.Endpoint, key: u64, side: u64 }
+    Started { watch: u64 }
+    Screen { peer: ig.cluster.Endpoint, watch: u64, ask: ig.protocol.ScreenAsk }
+    Unwatch { peer: ig.cluster.Endpoint, watch: u64 }
+    /// How the simulation answered another node's [[FromPlane.Watch]] `id`: what its watcher is told first, and the
+    /// number the screening knows it by; or why not.
+    Watching { id: u64, result: Result<(u64, ig.protocol.Screening), str> }
+    /// From a screening, for another node's watcher, whose number is the session's; it watches no more, and is told
+    /// why unless it knows.
+    Relayed(Aired)
+    RelayOver { watcher: u64, why: Option<str> }
+}
+
+/// A move to a partition this node does not host.
+pub struct Departing {
+    /// The simulation's own number for it.
+    pub id: u64
+    pub to: str
+    /// The player going, or none for a bot.
+    pub traveller: Option<ig.cluster.Traveller>
+    pub arrival: u64
+    /// How to build `to` if nobody hosts it.
+    pub instance: Option<ig.kernel.Instance>
+    /// Where the one going plays from: an instance is placed in its region.
+    pub origin: ig.kernel.Origin
+    /// Where `to` is hosted, when that is known already.
+    pub location: Option<ig.cluster.Location>
+}
+
+/// How a move turned out.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// The traveller has a seat there: its client connects to `url` with `ticket`.
+    Admitted { url: str, ticket: str }
+    /// The bot went.
+    Sent
+    /// `to` is this node's to host, under `epoch`: build it and move the actor in.
+    Here { epoch: ig.kernel.Epoch }
+    /// It stays where it is, and why.
+    Stays(str)
+}
+
+/// What the simulation hears of the fleet.
+pub enum FromPlane {
+    /// The control plane registered this node (again).
+    Registered(Here)
+    /// Never [[ig.cluster.ControlPush]]'s `Heard`: words go to the sessions, never to a world.
+    Push(ig.cluster.ControlPush)
+    Mail { from: str, to: str, body: Vec<u8> }
+    /// A bot another node's rules sent here.
+    Bot { to: str, arrival: u64 }
+    /// Another node asks to keep a traveller a seat: answered by [[ToPlane.Admitted]].
+    Admit { id: u64, to: str, traveller: ig.cluster.Traveller }
+    Departed { id: u64, to: str, outcome: Outcome }
+    /// Where a [[ToPlane.Prewarm]] is hosted: here, under this lease, or (none) elsewhere or nowhere.
+    Prewarmed { to: str, epoch: Option<ig.kernel.Epoch> }
+    /// What the whole fleet has to watch, or why that cannot be said.
+    Episodes { session: u64, episodes: Result<Vec<ig.cluster.FleetEpisode>, str> }
+    /// Whether `watch` of a session started on another node, with what its client is told first; and that it is over.
+    Watching { session: u64, watch: u64, result: Result<ig.protocol.Screening, str> }
+    ScreenOver { session: u64, watch: u64, why: str }
+    /// Another node asks to have episode `key` screened for a watcher of `side` it knows as `watch`: answered by
+    /// [[ToPlane.Watching]]. What it asks of its screening; it stopped watching, or its node cannot be reached.
+    Watch { id: u64, from: ig.cluster.Endpoint, watch: u64, key: u64, side: u64 }
+    Screen { from: ig.cluster.Endpoint, watch: u64, ask: ig.protocol.ScreenAsk }
+    Unwatch { from: ig.cluster.Endpoint, watch: u64 }
+    RelayLost { watcher: u64 }
+}

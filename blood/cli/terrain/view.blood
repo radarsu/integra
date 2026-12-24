@@ -1,0 +1,219 @@
+/// A map rendered in 3D: ground, water, every prop layer, ground cover near a camera standing on it, and a town.
+namespace ig.cli
+
+/// Eye height, metres.
+priv const EYE_HEIGHT: f32 = 1.7
+/// Side of the squares ground cover is grown and drawn in, metres.
+priv const COVER_SQUARE: u32 = 16
+/// The sun of an aerial view: from the north-east, across the camera's view (the game's sun is behind it), so slopes and
+/// the props' shadows read from above.
+priv const AERIAL_SUN: ig.math.Vec3 = ig.math.Vec3 { x: 0.42, y: 0.62, z: -0.55 }
+
+/// Where a view is seen from.
+@derive(Copy)
+enum ViewFrom {
+    /// From high in the south-east (+X, +Z), the whole map in frame.
+    Aerial
+    /// `eye` metres over `at`, looking at eye height over `toward` (world X, Z).
+    Ground { at: Option<ig.math.Vec2>, toward: Option<ig.math.Vec2>, eye: f32 }
+}
+
+/// What a view draws besides the map, and how.
+struct ViewOptions {
+    /// A town drawn with it, dressed and weathered as a game draws it.
+    town: Option<ig.settlement.Settlement> = .None
+    /// The ground cover's share of the recipe's density, 0..1, and where it is gone, metres.
+    cover: f32 = 1.0
+    cover_reach: f32 = 55.0
+    /// Real-time frames to time after the still.
+    frames: u32 = 0
+    render_scale: f32 = 1.0
+    time: f32 = VIEW_TIME
+    wind: ig.math.Vec2 = WIND
+    /// The air to draw in; none: a fair day with the view's own sun.
+    air: Option<ig.render.Outdoors> = .None
+    volumetrics: Option<ig.render.Volumetrics> = .None
+}
+
+/// A map in 3D, and what is told of it. `dug`: the ground as matter, or none.
+fn terrain_view(
+    t: ig.terrain.Terrain, move models: ModelFiles, from: ViewFrom, width: u32, height: u32, o: ViewOptions
+    mut dug: Vec<Dug>, mut warnings: Vec<str>
+) -> (Image, Vec<(str, std.json.Value)>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    let settings = ig.render.Settings { render_scale: o.render_scale }
+    if o.volumetrics is .Some(v) { settings.volumetrics = v }
+    let r = open_renderer(width, height, settings)?
+    let is_aerial = from is .Aerial
+    let (camera, lighting) = if from is .Ground { at, toward, eye } {
+        ground_camera(mut r, t.land, at, toward, eye)
+    } else { aerial_camera(mut r, t.land, width.to_f32() / height.to_f32()) }
+    if o.air is .Some(air) {
+        // An aerial view keeps its own thinner haze, so the far edge reads.
+        if is_aerial { air.fog.haze = air.fog.haze.min(lighting.fog.haze) }
+        let distance = lighting.shadow_distance
+        lighting = r.light.models.outdoors(air)
+        lighting.shadow_distance = distance
+    }
+
+    let laid = Laid {}
+    let matter_told = std.json.Value.Null
+    let ground: Vec<ig.terrain.Mesh> = []
+    if dug.is_empty() {
+        ground = t.land.ground_meshes(t.props, 64)
+    } else {
+        let (meshes, told) = dug[0].ground(t.land, t.props)
+        ground = meshes
+        matter_told = told
+    }
+    lay_terrain(mut r, t, ground, camera.eye, Furnished { models }, mut laid, mut warnings)
+    let boxes: Vec<ig.render.Instance> = if o.town is .Some(town) { draw_town(town, t.land, mut r, mut laid) } else { [] }
+
+    // Ground cover in the squares within reach of the camera (an aerial view is too far away).
+    let began = std.sys.Clock.now()
+    let fields: Vec<ig.render.BladesId> = []
+    let grown: u64 = 0
+    if !is_aerial && o.cover > 0.0 && o.cover_reach > 0.0 && t.land.grows_cover() {
+        let cover = ig.terrain.Cover.of(t.land)
+        let look = t.land.appearance(t.props)
+        for (x, z) in cover_squares(camera.eye, o.cover_reach, t.land.ground.frame) {
+            let blades = cover.blades(t.land, look, x, z, COVER_SQUARE, o.cover)
+            for d in mut dug { blades = d.without_cover(blades) }
+            if blades.is_empty() { continue }
+            grown += blades.len()
+            let field: Vec<ig.render.Blade> = [ig.render.Blade {
+                position: b.position, facing: b.facing, height: b.height, width: b.width, bend: b.bend, base: b.base,
+                tip: b.tip, occlusion: b.occlusion
+            } for b in blades]
+            fields.push(r.meshes.blades.add(mut r.core, field))
+        }
+    }
+    let cover_ms = milliseconds(began)
+    let frame = ig.render.Frame {
+        boxes, time: o.time, wind: o.wind
+        blades: ig.render.Blades { fields, fade: ig.math.vec2(o.cover_reach * 0.25, o.cover_reach) }
+        ..laid.frame(camera, lighting)
+    }
+    let picture = picture_of(mut r, frame)?
+    let drawn = r.meshes.blades.drawn
+    let told: Vec<(str, std.json.Value)> = [
+        ("adapter", ig.kernel.json_str(adapter_told(r.core.gpu))), ("cover", ig.kernel.json_object([
+            ("blades", json_u64(grown)), ("blade_fields", json_u64(fields.len())), ("blades_drawn", json_u64(drawn.to_u64())),
+            ("cover_ms", json_tenths(cover_ms)), ("matter", matter_told),
+            ("tier", ig.kernel.json_str(tier_of(r))),
+            ("volumetrics", ig.kernel.json_str(variant_name("${r.settings().volumetrics}")))
+        ]))
+    ]
+    if o.frames > 0 { told.push(("frame_ms", time_frames(mut r, frame, o.frames)?)) }
+    r.close()
+    (picture, told)
+}
+
+/// Corners of the ground-cover squares on the land that come within `reach` of `eye` on the ground, nearest first.
+fn cover_squares(eye: ig.math.Vec3, reach: f32, land: ig.terrain.Frame) -> Vec<(i32, i32)> {
+    let size = COVER_SQUARE.to_f32()
+    // The squares from the one `reach` before the eye, or the land's first, to the one as far past it, or the last.
+    let (low, high) = (land.origin, land.far())
+    let (from_x, from_z) = ((eye.x - reach).max(low.x) / size, (eye.z - reach).max(low.y) / size)
+    let (to_x, to_z) = ((eye.x + reach).min(high.x) / size, (eye.z + reach).min(high.y) / size)
+    let out: Vec<(f32, i32, i32)> = []
+    for j in from_z.floor().to_i32()..to_z.floor().to_i32() + 1 {
+        for i in from_x.floor().to_i32()..to_x.floor().to_i32() + 1 {
+            let (x, z) = (i.to_f32() * size, j.to_f32() * size)
+            // From the eye to the nearest point of the square.
+            let dx = (x - eye.x).max(0.0).max(eye.x - x - size)
+            let dz = (z - eye.z).max(0.0).max(eye.z - z - size)
+            let away = (dx * dx + dz * dz).sqrt()
+            if away < reach { out.push((away, i * COVER_SQUARE.to_i32(), j * COVER_SQUARE.to_i32())) }
+        }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    [(x, z) for (_, x, z) in out]
+}
+
+/// Standing on the ground, and the light there. `at`: a third of the way from the centre to the +Z edge; `toward`: the
+/// centre.
+priv fn ground_camera(
+    mut r: ig.render.Renderer, land: ig.terrain.Land, at: Option<ig.math.Vec2>, toward: Option<ig.math.Vec2>, eye: f32
+) -> (ig.render.Camera, ig.render.Lighting) {
+    let frame = land.ground.frame
+    let (low, high) = (frame.origin, frame.far())
+    let centre = low.add(high).scale(0.5)
+    let span = (high.x - low.x).max(high.y - low.y).max(1.0)
+    let a = at ?? ig.math.vec2(centre.x, centre.y + (high.y - centre.y) / 3.0)
+    let b = toward ?? centre
+    // Standing on the point to look at: look north instead.
+    if (b.x - a.x).abs() + (b.y - a.y).abs() < 1e-3 { b.y -= span * 0.25 }
+    // Shadows reach further than the game's: a still has the time.
+    let lighting = r.light.models.daylight(SUN)
+    lighting.shadow_distance = 120.0
+    (ig.render.Camera {
+        eye: ig.math.vec3(a.x, land.surface_at(a.x, a.y).height + eye, a.y)
+        target: ig.math.vec3(b.x, land.surface_at(b.x, b.y).height + EYE_HEIGHT, b.y)
+        fov_y: radians(55.0), near: 0.1, far: span * 2.0
+    }, lighting)
+}
+
+/// From the south-east, 40° above the horizon, as close as keeps the whole map in frame (fitted to a sparse grid of its
+/// surface) and centred on it; and the light.
+priv fn aerial_camera(
+    mut r: ig.render.Renderer, land: ig.terrain.Land, aspect: f32
+) -> (ig.render.Camera, ig.render.Lighting) {
+    let frame = land.ground.frame
+    let size = frame.far().sub(frame.origin)
+    let fov_y = radians(40.0)
+    let (sin, cos) = ig.math.sin_cos(radians(40.0))
+    let bearing = ig.math.vec3(1.0, 0.0, 1.0).normalize_or(ig.math.Vec3.UP)
+    let forward = ig.math.vec3(-bearing.x * cos, -sin, -bearing.z * cos)
+    let right = forward.cross(ig.math.Vec3.UP).normalize_or(ig.math.Vec3.UP)
+    let up = right.cross(forward)
+    let step = std.num.max(std.num.max(frame.nx, frame.nz) / 64, 1)
+    let points: Vec<ig.math.Vec3> = []
+    for j in steps_over(frame.nz, step) {
+        for i in steps_over(frame.nx, step) {
+            let at = frame.position(i, j)
+            points.push(ig.math.vec3(at.x, land.surface_at(at.x, at.y).height, at.y))
+        }
+    }
+    let tan = ig.math.tan(fov_y * 0.5) * 0.95
+    let (side_x, depth_x) = tightest(points, right, forward, tan * aspect)
+    let (side_y, depth_y) = tightest(points, up, forward, tan)
+    let depth = depth_x.min(depth_y)
+    let eye = right.scale(side_x).add(up.scale(side_y)).add(forward.scale(depth))
+    let reach: f32 = 0.0
+    for p in points { reach = reach.max(p.sub(eye).dot(forward)) }
+    // Haze that leaves the far edge about 30% fogged, whatever the map's size, and shadows over all of it.
+    let lighting = r.light.models.daylight(AERIAL_SUN)
+    lighting.fog.haze = (0.2 / reach).min(0.0011)
+    lighting.shadow_distance = reach * 1.25
+    (ig.render.Camera {
+        eye, target: eye.add(forward.scale(reach * 0.5)), fov_y, near: 1.0
+        far: (reach * 1.2).max(size.x.max(size.y).max(1.0) * 3.0)
+    }, lighting)
+}
+
+/// 0, `step`… below `count`, and the last.
+priv fn steps_over(count: u64, step: u64) -> Vec<u64> requires count > 0 && step > 0 {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < count {
+        out.push(at)
+        at += step
+    }
+    out.push(count - 1)
+    out
+}
+
+/// Where along `axis`, and how deep along `forward`, the eye sees all of `points` as closely as it can. In camera axes a
+/// point p is in frame when |side(p) - side(eye)| ≤ tan · (depth(p) - depth(eye)): the tightest eye meets its two extreme
+/// points exactly.
+priv fn tightest(points: [ig.math.Vec3], axis: ig.math.Vec3, forward: ig.math.Vec3, tan: f32) -> (f32, f32) {
+    let (a, b): (f32, f32) = (-std.f32.MAX, -std.f32.MAX)
+    for p in points {
+        let (side, depth) = (p.dot(axis), p.dot(forward))
+        a = a.max(side - tan * depth)
+        b = b.max(-side - tan * depth)
+    }
+    ((a - b) * 0.5, -(a + b) / (2.0 * tan))
+}

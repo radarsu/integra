@@ -1,0 +1,210 @@
+/// People: who comes and goes, how they walk and jump, what their hands do, and how they mend.
+namespace ig.demo
+
+/// Seat who joins in the person they left behind, or a new one; put away who leaves; have what is said heard.
+priv fn people(mut w: ig.kernel.World<Demo>, input: ig.kernel.TickInput<Steer>) {
+    make(mut w)
+    for event in input.events {
+        match event {
+            .Join(join) => seat(mut w, join),
+            .Leave(actor) => if avatar_of(w, actor) is .Some(id) { leave(mut w, id) },
+            .Say { actor, text, .. } => if avatar_of(w, actor) is .Some(id) && text.trim() != "" {
+                w.signals.emit(Said { of: id, text: ig.kernel.Text.new(text.trim()) })
+            },
+            _ => {},
+        }
+    }
+    let told: Vec<(ig.kernel.EntityId, Steer)> = []
+    w.state.people.each { id, p => if input.command(p.actor) is .Some(command) { told.push((id, command.sane())) } }
+    for (id, last) in told { let _ = w.state.steers.put(id, Steering { last }) }
+}
+
+/// As far as anyone may steer: a page may send anything.
+priv fn Steer.sane(s: Steer) -> Steer {
+    let go = ig.math.vec3(s.x, 0.0, s.z)
+    if !go.is_finite() || !s.yaw.is_finite() { return Steer {} }
+    let by = 1.0 / go.length().max(1.0)
+    Steer { x: s.x * by, z: s.z * by, ..s }
+}
+
+priv fn seat(mut w: ig.kernel.World<Demo>, join: ig.kernel.Join) {
+    let villager = join.identity == 0
+    if (w.state.people.find { p => !villager && p.identity == join.identity }) is .Some(id) {
+        let _ = w.state.people.amend(id) { mut p => p.actor = join.actor }
+        return
+    }
+    let id = w.spawn()
+    let name = if villager { VILLAGERS[id.raw % VILLAGERS.len()].clone() } else { join.name.clone() }
+    let health = w.state.tuning.get().health
+    let name = ig.kernel.Text.new<ig.kernel.Bytes24>(name)
+    let _ = w.state.people.insert(id, Person { identity: join.identity, actor: join.actor, health, name, down: 0 })
+    let _ = w.state.bodies.insert(id, spawned(w, id, if villager { 9.0 } else { 1.5 }))
+    let _ = w.state.acts.insert(id, Act {})
+    let _ = w.state.steers.insert(id, Steering {})
+    let _ = w.state.elements.statuses.insert(id, ig.reactions.Statuses {})
+    if villager { let _ = w.state.ways.routes.insert(id, ig.navigation.Route {}) }
+    w.note(id, "people") { "steps onto the island" }
+}
+
+priv const VILLAGERS: [str; 6] = ["Aya", "Botan", "Chiyo", "Daigo", "Emi", "Fumio"]
+
+/// On their feet within `about` metres of the green's edge where people arrive.
+priv fn spawned(w: ig.kernel.World<Demo>, id: ig.kernel.EntityId, about: f32) -> Body {
+    let at = w.state.layout.get().spawn
+    let turn = ig.math.unit(ig.math.mix(id.raw)) * 6.2831855
+    let (x, z) = (at.x + ig.math.sin(turn) * about, at.y + ig.math.cos(turn) * about)
+    let pos = ig.math.vec3(x, w.state.made.height(x, z) + HALF.y, z)
+    Body { pos, vel: ig.math.Vec3.ZERO, yaw: 3.1415927, flags: ig.physics.Body.GROUNDED }
+}
+
+/// A villager goes; a player's person waits for them.
+priv fn leave(mut w: ig.kernel.World<Demo>, id: ig.kernel.EntityId) {
+    let .Some(p) = w.state.people.get(id) else { return }
+    if p.identity == 0 { let _ = w.despawn(id); return }
+    let _ = w.state.people.amend(id) { mut p => p.actor = AWAY }
+    let _ = w.state.steers.put(id, Steering {})
+}
+
+/// A world out of storage has nobody in it.
+priv fn all_away(mut w: ig.kernel.World<Demo>, _level: Option<str>) -> Result<std.json.Value, str> {
+    for id in w.state.people.ids() { leave(mut w, id) }
+    make(mut w)
+    .Ok(.Null)
+}
+
+/// What everyone's hands do this tick: a press begins a move, or waits for the one playing; a blow lands on its tick.
+priv fn moves(mut w: ig.kernel.World<Demo>, _input: ig.kernel.TickInput<Steer>) {
+    let tempo = ig.abilities.Tempo {}
+    for id in w.state.acts.ids() {
+        let (.Some(person), .Some(body)) = (w.state.people.get(id), w.state.bodies.get(id)) else { continue }
+        let .Some(act) = w.state.acts.get(id) else { continue }
+        if !person.here() { continue }
+        let steer = if w.state.steers.get(id) is .Some(s) { s.last } else { Steer {} }
+        let buttons = if person.down > 0 { 0 } else { (steer.buttons & 0xffff).to_u16() }
+        let set = w.state.made.moves
+        let pressed = act.latches.tick(buttons)
+        for (button, input) in [(STRIKE, INPUT_STRIKE), (DODGE, INPUT_DODGE)] {
+            if pressed.to_u32() & button == 0 { continue }
+            let press = act.timeline.press(set, tempo, w.tick)
+            if press is .Begin { act.begin(mut w.signals, set, id, input, w.tick) }
+            else { act.timeline.keep(press, input) }
+        }
+        if act.timeline.take(set, tempo, w.tick) is .Some(input) { act.begin(mut w.signals, set, id, input, w.tick) }
+        let step = act.timeline.advance(set, tempo, w.tick)
+        if act.flame > 0 { act.flame -= 1 }
+        let throws = pressed.to_u32() & FLAME != 0 && act.flame == 0
+        if throws { act.flame = w.state.tuning.get().flame_cooldown.to_u16() }
+        if act.timeline.playing(set) is .Some(m) {
+            for k in 0..set.moves[m].hits.len() {
+                if step.hit(k.to_u32()) { strike(mut w, id, body, m, k, mut act.struck) }
+            }
+        }
+        let _ = w.state.acts.put(id, act)
+        if throws { throw_flame(mut w, id, body) }
+    }
+}
+
+priv fn Act.begin(
+    mut a: Act, mut signals: ig.kernel.Signals, set: ig.abilities.Moveset<Blow>, of: ig.kernel.EntityId, input: u16,
+    now: u64
+) {
+    let .Some(action) = a.timeline.next(set, input.to_u8(), now) else { return }
+    let tempo = ig.abilities.Tempo {}
+    let _ = a.timeline.begin(set, tempo, action, input, now, set.moves[action.to_u64()].length(0, tempo))
+    a.struck.clear()
+    signals.emit(Swung { of, action: action.to_u32() })
+}
+
+/// Hit `k` of move `m` strikes whoever and whatever stands in its shape.
+priv fn strike(
+    mut w: ig.kernel.World<Demo>, by: ig.kernel.EntityId, body: Body, m: u64, k: u64, mut struck: ig.abilities.Struck
+) {
+    let hit = w.state.made.moves.moves[m].hits[k]
+    let (push, harm) = (hit.knock.push, hit.extra.harm)
+    let (group, way) = (hit.group, facing(body.yaw))
+    let .Some(.Sector { reach, spread }) = hit.shape else { return }
+    let shape = ig.spatial.Reach.Sector {
+        apex: body.pos, half: HALF, facing: way, radius: reach, spread, height: 1.4, eye: body.pos,
+    }
+    for id in w.state.people.ids() {
+        let (.Some(p), .Some(b), .Some(act)) = (w.state.people.get(id), w.state.bodies.get(id), w.state.acts.get(id))
+            else { continue }
+        if id == by || !p.here() || p.down > 0 || act.timeline.tagged(UNTOUCHABLE) { continue }
+        if shape.holds(b.pos, HALF) is .None || !struck.first(group, id) { continue }
+        let thrown = way.scale(push).add(ig.math.Vec3.UP.scale(push * 0.3))
+        let _ = w.state.bodies.amend(id) { mut b => b.vel = b.vel.add(thrown) }
+        w.signals.emit(Hurt { of: id, by, at: b.pos.lerp(body.pos, 0.3).add(ig.math.vec3(0.0, 0.35, 0.0)), harm })
+        hurt(mut w, id, harm)
+    }
+    let half = ig.math.Vec3.splat(w.state.tuning.get().crate_half)
+    for id in w.state.crates.ids() {
+        let .Some(c) = w.state.crates.get(id) else { continue }
+        if shape.holds(c.rigid.pos, half) is .None || !struck.first(group, id) { continue }
+        let at = c.rigid.pos.sub(way.scale(half.x))
+        strike_crate(mut w, id, by, at, way.scale(push), harm)
+    }
+}
+
+/// Take `harm` from someone: with none of their health left they go down.
+priv fn hurt(mut w: ig.kernel.World<Demo>, id: ig.kernel.EntityId, harm: f32) {
+    let down = w.tick + (w.state.tuning.get().down_secs * HZ.to_f32()).to_u64()
+    let _ = w.state.people.amend(id) { mut p =>
+        p.health = (p.health - harm).max(0.0)
+        if p.health == 0.0 && p.down == 0 { p.down = down }
+    }
+}
+
+/// Move everyone: as they steer, or as the move they are in carries them.
+priv fn walk(mut w: ig.kernel.World<Demo>, _input: ig.kernel.TickInput<Steer>) {
+    let t = w.state.tuning.get().clone()
+    let settings = ig.physics.CharacterSettings {
+        dt: DT, gravity: t.gravity, terminal_speed: t.fall, step_height: 0.5, skin: 0.01, sink: 0.05, snap: 0.35,
+        terrain_gravity: t.gravity, walkable: 0.7,
+    }
+    let walked = ig.ground.Walk { dt: DT }
+    let crates: Vec<ig.spatial.Hull> = []
+    if w.state.made.crate_form is .Some(form) {
+        w.state.crates.each { _, c => crates.push(ig.spatial.Hull.boxed(form.bounds(c.rigid))) }
+    }
+    for id in w.state.bodies.ids() {
+        let (.Some(person), .Some(body)) = (w.state.people.get(id), w.state.bodies.get(id)) else { continue }
+        let .Some(act) = w.state.acts.get(id) else { continue }
+        if !person.here() { continue }
+        let steer = Steer { yaw: body.yaw }
+        if w.state.steers.get(id) is .Some(s) && person.down == 0 { steer = s.last }
+        let planted = act.timeline.tagged(PLANTED)
+        // Who begins a move turns to where they steer; from then on it carries them.
+        if !planted || act.timeline.started == w.tick { body.yaw = steer.yaw }
+        // Straw is slow going.
+        let pace = if planted { 0.0 } else { t.walk * effects_on(w, id, body.bounds()).move_scale }
+        let wish = ig.math.vec3(steer.x, 0.0, steer.z).scale(pace)
+        // A blow's push and a jump's speed go on for a while; what is steered takes over at the grip's rate.
+        let grip = if body.grounded() { t.ground_grip } else { t.air_grip }
+        let share = ig.math.approach(DT, 1.0 / grip)
+        body.vel.x += (wish.x - body.vel.x) * share
+        body.vel.z += (wish.z - body.vel.z) * share
+        if act.timeline.carried(w.state.made.moves, .{}, w.tick) is .Some(metres) {
+            let way = facing(body.yaw).scale(metres / DT)
+            body.vel = ig.math.vec3(way.x, body.vel.y, way.z)
+        }
+        if steer.buttons & JUMP != 0 && body.grounded() && !planted { body.vel.y = t.jump }
+        let moving = ig.physics.Body { pos: body.pos, vel: body.vel, half: HALF, flags: body.flags }
+        if w.state.made.ground is .Some(ground) { let _ = ground.walk(mut moving, crates, walked, settings) }
+        let _ = w.state.bodies.put(id, Body { pos: moving.pos, vel: moving.vel, yaw: body.yaw, flags: moving.flags })
+    }
+}
+
+/// Everyone up mends; whoever has lain down long enough gets up where people arrive.
+priv fn mend(mut w: ig.kernel.World<Demo>, _input: ig.kernel.TickInput<Steer>) {
+    let (health, by) = (w.state.tuning.get().health, w.state.tuning.get().mend * DT)
+    for id in w.state.people.ids() {
+        let .Some(p) = w.state.people.get(id) else { continue }
+        if p.down > 0 && w.tick >= p.down {
+            let body = spawned(w, id, 1.5)
+            let _ = w.state.bodies.put(id, body)
+            let _ = w.state.people.amend(id) { mut p => { p.down = 0; p.health = health } }
+        } else if p.down == 0 && p.here() && p.health < health {
+            let _ = w.state.people.amend(id) { mut p => p.health = (p.health + by).min(health) }
+        }
+    }
+}

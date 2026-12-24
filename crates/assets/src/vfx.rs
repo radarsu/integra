@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
+use integra_model::tiers::{self, BLOCK};
 use serde_json::{Value, json};
 
 /// The levels a layer's chain has (the renderer's `VFX_MIPS`): the full size and four halvings.
@@ -104,14 +105,15 @@ fn halve(level: &[u8], side: u32) -> Vec<u8> {
     out
 }
 
-/// One level as BC7 blocks, split in strips of block rows over the machine's threads.
+/// One level as BC7 blocks (padded to whole ones), split in strips of block rows over the machine's threads.
 fn bc7(rgba: &[u8], side: u32) -> Vec<u8> {
-    let rows = (side / 4).max(1) as usize;
+    let (texels, side, _) = tiers::padded(rgba, side, side);
+    let rows = (side / BLOCK) as usize;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16).min(rows);
     let per = rows.div_ceil(threads);
     let row_bytes = side as usize * 4 * 4;
     let settings = intel_tex_2::bc7::alpha_slow_settings();
-    let strips: Vec<&[u8]> = rgba.chunks(per * row_bytes).collect();
+    let strips: Vec<&[u8]> = texels.chunks(per * row_bytes).collect();
     std::thread::scope(|scope| {
         let jobs: Vec<_> = strips
             .iter()
@@ -229,5 +231,25 @@ mod tests {
         let decoded = decode_level(read[0], side).unwrap();
         let worst = rgba.iter().zip(&decoded).map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs()).max().unwrap();
         assert!(worst <= 6, "worst channel {worst} steps off");
+    }
+
+    /// A 16-texel layer's last levels are 2 texels and 1, under one block: each is padded to one with its edge texels.
+    #[test]
+    fn levels_smaller_than_a_block_are_padded_to_one() {
+        let side = 16u32;
+        let rgba: Vec<u8> = (0..side * side).flat_map(|i| [(i % side * 16) as u8, (i / side * 16) as u8, 90, 255]).collect();
+        let levels = chain(&rgba, side);
+        assert_eq!(levels.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [16, 8, 4, 2, 1]);
+        for (side, level) in &levels[3..] {
+            let block = bc7(level, *side);
+            assert_eq!(block.len(), 16);
+            let decoded = decode_level(&block, 4).unwrap();
+            for (i, texel) in decoded.chunks(4).enumerate() {
+                let (x, y) = ((i as u32 % 4).min(side - 1), (i as u32 / 4).min(side - 1));
+                let meant = &level[((y * side + x) * 4) as usize..][..4];
+                let off = meant.iter().zip(texel).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(off <= 6, "side {side}, texel {i}: {off} steps off");
+            }
+        }
     }
 }

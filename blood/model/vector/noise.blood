@@ -1,0 +1,166 @@
+/// `feTurbulence`: Perlin's noise, a layer of it for each octave, as the SVG specification writes it down and resvg
+/// does it.
+namespace ig.model.vector
+
+/// What noise: how often it changes each way, how many times over at twice the speed and half the strength.
+@derive(Copy)
+struct Noise {
+    x: f32
+    y: f32
+    octaves: u32
+    seed: i32
+    /// Whether its edges fit each other.
+    is_stitched: bool
+    /// Up and down from the middle, not only up from nothing.
+    is_fractal: bool
+}
+
+priv const SIDE: u64 = 256
+priv const MOST_SEED: i32 = 2_147_483_647
+/// Added to what is asked for, so that it is not below nothing.
+priv const FAR: i32 = 4096
+
+/// The gradients at the corners of a grid, for all four channels at once, and the order they are found in.
+priv struct Lattice {
+    order: Vec<u64>
+    x: Vec<simd<f64, 4>>
+    y: Vec<simd<f64, 4>>
+}
+
+priv fn next_seed(seed: i32) -> i32 {
+    let next = 16_807 * (seed % 127_773) - 2836 * (seed / 127_773)
+    if next <= 0 { next + MOST_SEED } else { next }
+}
+
+priv fn lattice_of(seed: i32) -> Lattice {
+    let at = if seed <= 0 { 0i32.wrapping_sub(seed) % (MOST_SEED - 1) + 1 } else { std.num.min(seed, MOST_SEED - 1) }
+    let xs: Vec<[f64; 4]> = Vec.filled(SIDE, [0.0; 4])
+    let ys: Vec<[f64; 4]> = Vec.filled(SIDE, [0.0; 4])
+    for channel in 0u64..4 {
+        for i in 0..SIDE {
+            at = next_seed(at)
+            let x = (at % 512 - 256).to_f64() / 256.0
+            at = next_seed(at)
+            let y = (at % 512 - 256).to_f64() / 256.0
+            let length = (x * x + y * y).sqrt()
+            xs[i][channel] = x / length
+            ys[i][channel] = y / length
+        }
+    }
+    let order: Vec<u64> = Vec.from_fn(SIDE, { i => i })
+    for n in 1..SIDE {
+        let i = SIDE - n
+        at = next_seed(at)
+        order.swap(i, (at % 256).to_u64())
+    }
+    Lattice {
+        order: Vec.from_fn(SIDE * 2 + 2, { i => order[i % SIDE] }),
+        x: Vec.from_fn(SIDE * 2 + 2, { i => std.simd.f64x4.from_array(xs[i % SIDE]) }),
+        y: Vec.from_fn(SIDE * 2 + 2, { i => std.simd.f64x4.from_array(ys[i % SIDE]) }),
+    }
+}
+
+/// Where the noise begins again, along one axis.
+@derive(Copy)
+priv struct Stitch { period: i32, end: i32 }
+
+/// `often` changed so that a whole number of waves fits in `size`.
+priv fn fitted_to(often: f64, size: f64) -> f64 {
+    if often == 0.0 { return often }
+    let low = (size * often).floor() / size
+    let high = (size * often).ceil() / size
+    if often / low < high / often { low } else { high }
+}
+
+/// `transform` from the picture's units to these pixels.
+fn Canvas.fill_noise(mut c: Canvas, noise: Noise, transform: Affine) {
+    let lattice = lattice_of(noise.seed)
+    let (sx, sy) = transform.scale()
+    let (w, h) = (c.width.to_f64(), c.height.to_f64())
+    let often = (noise.x.to_f64(), noise.y.to_f64())
+    if noise.is_stitched { often = (fitted_to(often.0, w), fitted_to(often.1, h)) }
+    let period = ((w * often.0 + 0.5).to_i32(), (h * often.1 + 0.5).to_i32())
+    let whole = std.simd.f64x4.splat(255.0)
+    for row in 0..c.height {
+        let y = (row.to_f64() + (0.0 - transform.ty.to_f64())) / sy.to_f64() * often.1
+        let end = (row.to_f64() * often.1 + FAR.to_f64() + period.1.to_f64()).to_i32()
+        let down = Stitch { period: period.1, end }
+        for column in 0..c.width {
+            let x = (column.to_f64() + (0.0 - transform.tx.to_f64())) / sx.to_f64() * often.0
+            let across = Stitch {
+                period: period.0,
+                end: (column.to_f64() * often.0 + FAR.to_f64() + period.0.to_f64()).to_i32(),
+            }
+            let sum = lattice.sum(x, y, across, down, noise) * whole
+            if noise.is_fractal { sum = (sum + whole) / std.simd.f64x4.splat(2.0) }
+            let v = std.simd.f64x4.to_array(sum)
+            let at = (row.to_u64() * c.width.to_u64() + column.to_u64()) * 4
+            for k in 0u64..4 {
+                let share = v[k].to_f32()
+                let kept = if share > 255.0 { 255.0 } else if share >= 0.0 { share } else { 0.0 }
+                c.pixels[at + k] = (kept + 0.5).to_u8()
+            }
+            multiply(mut c.pixels.slice_mut(at, at + 4))
+        }
+    }
+}
+
+/// All the octaves at one point.
+priv fn Lattice.sum(l: Lattice, x: f64, y: f64, across: Stitch, down: Stitch, noise: Noise) -> simd<f64, 4> {
+    let sum = std.simd.f64x4.splat(0.0)
+    let (px, py) = (x, y)
+    let (wx, wy) = (across, down)
+    let ratio = 1.0
+    for _ in 0..noise.octaves {
+        let one = l.at(px, py, wx, wy, noise.is_stitched)
+        sum = sum + (if noise.is_fractal { one } else { std.simd.f64x4.abs(one) }) / std.simd.f64x4.splat(ratio)
+        px *= 2.0
+        py *= 2.0
+        ratio *= 2.0
+        wx = wx.doubled()
+        wy = wy.doubled()
+    }
+    sum
+}
+
+priv fn Stitch.doubled(s: Stitch) -> Stitch {
+    Stitch { period: s.period.wrapping_mul(2), end: s.end.wrapping_mul(2).wrapping_sub(FAR) }
+}
+
+/// The two corners of the grid `v` lies between, and how far it is from the first.
+@inline
+priv fn corners(v: f64, wrap: Stitch, is_stitched: bool) -> (u64, u64, f64) {
+    let t = v + FAR.to_f64()
+    let low = t.to_i32()
+    let high = low.wrapping_add(1)
+    if is_stitched {
+        if low >= wrap.end { low = low.wrapping_sub(wrap.period) }
+        if high >= wrap.end { high = high.wrapping_sub(wrap.period) }
+    }
+    ((low & 255).to_u64(), (high & 255).to_u64(), t - t.to_i64().to_f64())
+}
+
+@inline priv fn eased(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+@inline(always)
+priv fn mixed(t: f64, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { a + std.simd.f64x4.splat(t) * (b - a) }
+
+/// How far `(x, y)` from a corner lies along its gradient.
+@inline(always)
+priv fn Lattice.along(l: Lattice, corner: u64, x: f64, y: f64) -> simd<f64, 4> {
+    std.simd.f64x4.splat(x) * l.x[corner] + std.simd.f64x4.splat(y) * l.y[corner]
+}
+
+@inline
+priv fn Lattice.at(l: Lattice, x: f64, y: f64, across: Stitch, down: Stitch, is_stitched: bool) -> simd<f64, 4> {
+    let (left, right, fx) = corners(x, across, is_stitched)
+    let (top, bottom, fy) = corners(y, down, is_stitched)
+    let i = l.order[left]
+    let j = l.order[right]
+    let ease = eased(fx)
+    let above = mixed(ease, l.along(l.order[i + top], fx, fy), l.along(l.order[j + top], fx - 1.0, fy))
+    let below = mixed(
+        ease, l.along(l.order[i + bottom], fx, fy - 1.0), l.along(l.order[j + bottom], fx - 1.0, fy - 1.0),
+    )
+    mixed(eased(fy), above, below)
+}

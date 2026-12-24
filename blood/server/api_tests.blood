@@ -1,0 +1,408 @@
+/// Who may ask the HTTP API what, and what it says: every route against everyone who might try it, and what players'
+/// pages may leave here.
+namespace ig.server
+
+/// An API as one client at `peer` gets it.
+priv layer AnApi(desks: view Desks, api: view Api, peer: std.sys.IpAddr): http.App needs { ApiHost } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..PATHS.len() { if !(PATHS[i].path is .Client) { b.add(PATHS[i].method, PATHS[i].pattern, i.to_u32())? } }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let asked = std.text.from_utf8_lossy(req.path().to_vec())
+        for served in PATHS { if served.pattern == asked { return api.answer(desks, served.path, req, peer) } }
+        http.Response.empty(404)
+    }
+}
+
+/// How the control plane is: as it should be, sending no JSON where it should, or saying nothing.
+@derive(Copy, Eq)
+priv enum Beyond { Fine, Garbled, Silent }
+
+priv const MACHINE: str = "127.0.0.1"
+priv const ELSEWHERE: str = "203.0.113.9"
+
+/// What answers for the simulation and the control plane until the server stops: one player's token is good, `nowhere`
+/// is no partition, and what was asked is said back.
+priv fn play_along(desks: Desks, plane: Beyond) {
+    while !desks.is_stopping() {
+        if desks.asks.recv_timeout(MS) is .Ok(asked) {
+            match move asked {
+                .Status { ask } => desks.answer(ask, .Json { status: 200, body: "{\"me\":null}" }),
+                .Inspect { partition, filter, ask } => {
+                    let of = partition ?? "first"
+                    let ids = std.text.join(["${e.raw}" for e in filter.entities], "+")
+                    let names = std.text.join(filter.components, "+")
+                    desks.answer(ask, if of == "nowhere" {
+                        .Json { status: 404, body: "" }
+                    } else {
+                        .Json { status: 200, body: "\"$of $names $ids\"" }
+                    })
+                },
+                .Op { request, ask } => {
+                    let whom = match request.target {
+                        .Nobody => "nobody",
+                        .Account(name) => "account $name",
+                        .Actor(actor) => "actor ${actor.raw}",
+                    }
+                    let said = "${request.tool} ${request.args} $whom in ${request.partition ?? "first"}"
+                    desks.answer(ask, if request.tool == "bad" {
+                        .Json { status: 422, body: "no \"good\"" }
+                    } else {
+                        .Json { status: 200, body: quoted(said) }
+                    })
+                },
+                _ => {},
+            }
+        }
+        while plane != .Silent && desks.plane.try_recv() is .Ok(.Call { ask, request }) {
+            let reply = replied(request)
+            if plane == .Garbled && reply is .Json(text) { reply = .Json("no JSON: ${text.len()}") }
+            desks.answer(ask, .Control(.Ok(reply)))
+        }
+    }
+}
+
+priv fn replied(request: ig.cluster.ControlRequest) -> ig.cluster.ControlReply {
+    match request {
+        .Authenticate { auth: .Token("good"), .. } => .SignedIn(ig.cluster.SignedIn {
+            id: 7, name: "Zoë/..", token: "good", admin: false, provisional: false, characters: [],
+        }),
+        .Authenticate { auth: .Enter { name: "x", .. }, .. } => .Refused { kind: .BadName, reason: "too short" },
+        .Authenticate { .. } => .Refused { kind: .Unauthorized, reason: "wrong \"password\"" },
+        .Listing => .Json("{\"places\":[]}"),
+        .Fleet => .Json("{\"nodes\":[]}"),
+        .Move { partition: "dojo", .. } => .Ok,
+        .Move { .. } => .Error("no such place"),
+        .Reset { operator, args } => .Json(quoted("$operator $args")),
+        _ => .Error("not here"),
+    }
+}
+
+/// A server that is asked: its admin token, the proxies it trusts, whether it hosts partitions, and an address with all
+/// the connections it may have; and how its control plane is.
+priv struct Asking {
+    token: Option<str> = .None
+    proxies: Proxies = Proxies {}
+    hosts: bool = true
+    crowd: Option<str> = .None
+    plane: Beyond = .Fine
+}
+
+/// Where events go, if any do, and what would write them.
+priv fn analyzed(is_so: bool) -> (ig.analytics.Sink, Option<ig.analytics.Writer>) needs { std.sys.Clock } {
+    if !is_so { return (ig.analytics.Sink.off(), .None) }
+    let (sink, writer) = ig.analytics.Sink.open(ig.analytics.Config { dir: "analytics", node: "a", build: "b" })
+    (sink, .Some(writer))
+}
+
+priv fn unwritten(move writer: Option<ig.analytics.Writer>) { if move writer is .Some(w) { w.close() } }
+
+/// The status and text each of `asks` (from an address) is answered with by such a server, asked in turn.
+priv fn answers_of(of: Asking, asks: Vec<(str, http.TestReq)>) -> Vec<(u16, str)>
+    needs { ApiHost, std.sys.Random, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let (sink, writer) = analyzed(of.plane == .Silent)
+    defer unwritten(move writer)
+    let desks = Desks.new(ig.data.Pack.new(), 0, 8, 4, move sink)?
+    errdefer desks.release()
+    let api = Api.new(of.proxies.clone(), of.hosts, std.crypto.SipKey.random()?)
+    api.admin_token = of.token.clone()
+    api.seed_admin = .Some("root")
+    api.tools = "{\"tools\":[]}"
+    api.kept = .Some("runs/a")
+    if of.crowd is .Some(address) { for _ in 0..4 { let _ = desks.guard.connect(ip_of(address)) } }
+    let out: Vec<(u16, str)> = []
+    scope {
+        let answering = fork { play_along(desks, of.plane) }
+        for (peer, req) in asks {
+            provide { AnApi(desks, api, ip_of(peer)) } {
+                let r = http.call_req(req)
+                out.push((r.status, r.body_text() ?? ""))
+            }
+        }
+        desks.stop()
+        std.tasks.Task.join_ok(move answering)
+    }
+    if api.pinned.load(.Relaxed) > 0 { out.push((0, "pinned")) }
+    api.release()
+    desks.release()
+    out
+}
+
+priv fn posted(path: str, body: str) -> http.TestReq { http.TestReq.post(path).body_json(body) }
+
+/// One request for every operator's route.
+priv fn operators() -> Vec<http.TestReq> {
+    [
+        http.TestReq.get("/api/status"), http.TestReq.get("/api/world"), http.TestReq.get("/api/tools"),
+        http.TestReq.get("/api/fleet"), posted("/api/op", "{\"tool\":\"heal\"}"), posted("/api/op", "{\"tool\":\"$RESET_TOOL\"}"),
+        posted("/api/fleet/move", "{\"partition\":\"dojo\",\"region\":\"b\"}"),
+    ]
+}
+
+/// Whether every answer is `status`, with nothing said.
+priv fn all_refused(answers: Vec<(u16, str)>, status: u16) -> bool {
+    answers.len() > 0 && answers.all({ a => a.0 == status && a.1 == "" })
+}
+
+/// `reqs`, each as sent from `peer`.
+priv fn sent_from(peer: str, move reqs: Vec<http.TestReq>) -> Vec<(str, http.TestReq)> {
+    let out: Vec<(str, http.TestReq)> = []
+    for req in move reqs { out.push((peer.clone(), req)) }
+    out
+}
+
+/// The operators' requests, each with the header `name` too.
+priv fn operators_with(name: str, value: str) -> Vec<http.TestReq> {
+    let out: Vec<http.TestReq> = []
+    for req in move operators() { out.push(req.header(name, value)) }
+    out
+}
+
+/// What those who are no operators send with an operator's request to be taken for one.
+priv fn claims(req: http.TestReq) -> Vec<http.TestReq> {
+    let out = [req.clone(), req.clone().header("X-Forwarded-For", MACHINE).header("X-Client", MACHINE)]
+    for wrong in ["Bearer secre", "Bearer secrets", "Bearer ", "secret", "Basic secret", "bearer secret"] {
+        out.push(req.clone().header("Authorization", wrong))
+    }
+    out
+}
+
+test "an operator's routes answer this machine only, or whoever has the token" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let mine = sent_from(MACHINE, operators())
+        let theirs: Vec<(str, http.TestReq)> = []
+        for req in move operators() { for one in move sent_from(ELSEWHERE, claims(req)) { theirs.push(one) } }
+        assert answers_of(Asking {}, mine)?.all({ a => a.0 == 200 })
+        assert all_refused(answers_of(Asking {}, theirs)?, 403)
+        // With a token it is the token that counts, here too.
+        let guarded = Asking { token: .Some("secret") }
+        assert all_refused(answers_of(guarded, theirs)?, 401) && all_refused(answers_of(guarded, mine)?, 401)
+        assert answers_of(guarded, sent_from(ELSEWHERE, operators_with("Authorization", "Bearer secret")))?.all({ a => a.0 == 200 })
+        // Everybody may see what there is to join.
+        assert answers_of(guarded, [(ELSEWHERE, http.TestReq.get("/partitions"))])? == [(200, "{\"places\":[]}")]
+    }
+}
+
+test "behind a trusted proxy an operator is whom it names, never the proxy" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let .Ok(here) = Network.parse(MACHINE) else { assert false; return }
+        let proxied = Asking { proxies: Proxies { networks: [here], header: "x-client" } }
+        assert answers_of(proxied, sent_from(MACHINE, operators_with("X-Client", MACHINE)))?.all({ a => a.0 == 200 })
+        let others: Vec<(str, http.TestReq)> = []
+        for req in operators() {
+            others.push((MACHINE, req.clone().header("X-Client", ELSEWHERE)))
+            others.push((MACHINE, req.clone().header("X-Client", "$MACHINE, $ELSEWHERE")))
+            others.push((ELSEWHERE, req.clone().header("X-Client", MACHINE)))
+        }
+        assert all_refused(answers_of(proxied, others)?, 403)
+        // A proxy that names nobody is to be set up right.
+        let nameless = answers_of(proxied, sent_from(MACHINE, operators()))?
+        assert nameless.all({ a => a.0 == 400 && a.1.contains("sent no client address") })
+    }
+}
+
+test "a control server answers for the fleet and hosts nothing" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let control = Asking { hosts: false }
+        let hosted = sent_from(MACHINE, [http.TestReq.get(path) for path in ["/api/status", "/api/world", "/api/tools"]])
+        for path in ["/api/op", "/api/flight", "/api/shots", "/api/journal", "/api/events"] {
+            hosted.push((MACHINE, posted(path, "{\"tool\":\"heal\"}")))
+        }
+        assert all_refused(answers_of(control, hosted)?, 404)
+        let fleet = answers_of(control, [
+            (MACHINE, http.TestReq.get("/api/fleet")), (ELSEWHERE, http.TestReq.get("/api/fleet")),
+            (ELSEWHERE, posted("/session", "{\"Token\":\"good\"}")),
+        ])?
+        assert fleet[0] == (200, "{\"nodes\":[]}") && fleet[1].0 == 403 && fleet[2].0 == 200
+    }
+}
+
+/// What each request of `cases` (its answer's status and text beside it) is answered with instead, if not that.
+priv fn unlike(cases: Vec<(http.TestReq, u16, str)>, answers: Vec<(u16, str)>) -> Vec<(u16, str)> {
+    let out: Vec<(u16, str)> = []
+    for i in 0..cases.len() { if answers[i].0 != cases[i].1 || answers[i].1 != cases[i].2 { out.push(answers[i].clone()) } }
+    out
+}
+
+test "what an operator asks for is what is asked, and what cannot be is refused" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let world = "/api/world?partition=dojo&components=a.B,%20c.D,,&entities=12,13"
+        let cases: Vec<(http.TestReq, u16, str)> = [
+            (http.TestReq.get("/api/status"), 200u16, "{\"analytics\":{\"dropped\":0,\"failed\":false,\"queued\":0,\"written\":0},\"me\":null}"),
+            (http.TestReq.get(world), 200, "\"dojo a.B+c.D 12+13\""),
+            (http.TestReq.get("/api/world?partition=nowhere"), 404, ""),
+            (http.TestReq.get("/api/world?entities=x"), 400, ""),
+            (posted("/api/fleet/move", "{\"partition\":\"dojo\",\"region\":\"b\"}"), 200, "{\"ok\":true}"),
+            (posted("/api/fleet/move", "{\"partition\":\"sink\",\"region\":\"b\"}"), 400, "{\"error\":\"no such place\",\"ok\":false}"),
+        ]
+        for (body, status, says) in [
+            ("{\"tool\":\"heal\"}", 200u16, "\"heal {} nobody in first\""),
+            ("{\"tool\":\"heal\",\"args\":{\"b\":1,\"a\":[2]},\"as\":\"pat\"}", 200, "\"heal {\\\"a\\\":[2],\\\"b\\\":1} account pat in first\""),
+            ("{\"tool\":\"heal\",\"args\":null,\"as\":null,\"actor\":3,\"partition\":\"dojo\"}", 200, "\"heal {} actor 3 in dojo\""),
+            ("{\"tool\":\"heal\",\"as\":\"pat\",\"actor\":3}", 400, "{\"error\":\"say `as` (an account) or `actor`, not both\",\"ok\":false}"),
+            ("{\"tool\":\"bad\"}", 422, "{\"error\":\"no \\\"good\\\"\",\"ok\":false}"),
+            ("{\"tool\":\"$RESET_TOOL\",\"args\":{\"confirm\":\"RESET\"}}", 200, "{\"ok\":true,\"result\":\"root {\\\"confirm\\\":\\\"RESET\\\"}\"}"),
+        ] {
+            cases.push((posted("/api/op", body), status, says.clone()))
+        }
+        assert unlike(cases, answers_of(Asking {}, sent_from(MACHINE, [c.0.clone() for c in cases]))?) == []
+        let bad = ["{", "{}", "{\"tool\":3}", "{\"tool\":\"x\",\"actor\":-1}", "{\"tool\":\"x\",\"actor\":4294967296}"]
+        let refused = answers_of(Asking {}, sent_from(MACHINE, [posted("/api/op", body) for body in bad]))?
+        assert [a.0 for a in refused] == [400, 422, 422, 422, 422]
+        assert answers_of(Asking {}, [(MACHINE, http.TestReq.post("/api/op").body_text("{\"tool\":\"x\"}"))])?[0].0 == 415
+        // Where it goes wrong is said, by line and column.
+        let wrong = [
+            ("/api/op", "{\"tool\": \"x\",\n  \"actor\" 3}", 400u16, "at 2:11 "),
+            ("/api/op", "{\"tool\": \"x\",\n  \"actor\": \"y\"}", 422, "field `actor`"), ("/api/op", "{\"tool\": \"x\",\n  \"actor\": \"y\"}", 422, "at 2:12 "),
+            ("/api/op", "{\n  \"args\": {}\n}", 422, "tool"), ("/api/fleet/move", "{\"partition\": \"dojo\",\n \"region\": 7}", 422, "field `region`"),
+            ("/session", "{\"Token\":\n tru}", 400, "at 2:2 "),
+        ]
+        let said = answers_of(Asking {}, sent_from(MACHINE, [posted(w.0, w.1) for w in wrong]))?
+        for i in 0..wrong.len() { assert said[i].0 == wrong[i].2 && said[i].1.contains(wrong[i].3) }
+    }
+}
+
+test "what a control plane says that is no JSON is not passed on as if it were" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let asks: Vec<(str, http.TestReq)> = [
+            (MACHINE, http.TestReq.get("/partitions")), (MACHINE, http.TestReq.get("/api/fleet")),
+            (MACHINE, posted("/api/op", "{\"tool\":\"$RESET_TOOL\"}")),
+        ]
+        let want: Vec<(u16, str)> = [(502u16, ""), (502, ""), (200, "{\"ok\":true,\"result\":\"no JSON: ${quoted("root {}").len()}\"}")]
+        assert answers_of(Asking { plane: .Garbled }, asks)? == want
+    }
+}
+
+test "a page's events wait a moment, no longer, to hear whose they are" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let began = std.sys.Clock.now()
+        let batch = http.TestReq.post("/api/events").body_text("{\"kind\":\"page_open\"}\n").bearer("good")
+        assert answers_of(Asking { plane: .Silent }, [(ELSEWHERE, batch)])? == [(202u16, "")]
+        let took = std.sys.Clock.now() - began
+        assert took >= 2 * SECOND && took < PATIENCE
+    }
+}
+
+test "signing in ahead of the game" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let good = posted("/session", "{\"Token\":\"good\"}")
+        let cases: Vec<(http.TestReq, u16, str)> = [
+            (good.clone(), 200u16, "{\"account\":\"Zoë/..\",\"characters\":0,\"token\":\"good\"}"),
+            (posted("/session", "{\"Token\":\"bad\"}"), 401, "{\"error\":\"wrong \\\"password\\\"\"}"),
+            (posted("/session", "{\"Enter\":{\"name\":\"x\",\"password\":\"long enough\"}}"), 400, "{\"error\":\"too short\"}"),
+            (posted("/session", "\"Provisional\""), 401, "{\"error\":\"wrong \\\"password\\\"\"}"),
+        ]
+        assert unlike(cases, answers_of(Asking {}, sent_from(ELSEWHERE, [c.0.clone() for c in cases]))?) == []
+        let bad = ["3", "{}", "{\"Token\":3}", "{\"Admin\":\"x\"}", "{\"Enter\":{\"name\":\"x\"}}"]
+        let refused = answers_of(Asking {}, sent_from(ELSEWHERE, [posted("/session", body) for body in bad]))?
+        assert [a.0 for a in refused] == [400, 400, 422, 422, 422]
+        // Only so many of one address at once.
+        let crowded = answers_of(Asking { crowd: .Some(ELSEWHERE) }, [(ELSEWHERE, good.clone()), (MACHINE, good)])?
+        assert crowded[0].0 == 429 && crowded[0].1.contains(TOO_MANY_CONNECTIONS) && crowded[1].0 == 200
+    }
+}
+
+test "only a signed-in player leaves flight logs, pictures and journals, and only under its own name" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.Stdio.Null } {
+        let (log, journal) = ("{\"flight\":1}\n{\"stopped\":\"it broke\"}\n", "{\"journal\":1}\n")
+        let shots = "{\"frame\":3,\"t_ms\":10.5,\"bytes\":2}\nab{\"bytes\":1}\nc"
+        let nobodys: Vec<(str, http.TestReq)> = []
+        for (path, body) in [("/api/flight", log.clone()), ("/api/shots?why=mark", shots.clone()), ("/api/journal?page=p-1&offset=0", journal.clone())] {
+            nobodys.push((MACHINE, http.TestReq.post(path).body_text(body)))
+            nobodys.push((MACHINE, http.TestReq.post(path).body_text(body).bearer("bad")))
+        }
+        let turned_away = answers_of(Asking {}, nobodys)?
+        assert turned_away.len() == 6 && turned_away.all({ a => a.0 == 401 }) && !std.sys.Fs.exists("runs/a")?
+
+        let sent: Vec<(str, http.TestReq)> = [
+            (ELSEWHERE, http.TestReq.post("/api/flight").body_text(log).bearer("good")),
+            (ELSEWHERE, http.TestReq.post("/api/flight").body_text("{\"a\":1}\n").bearer("good")),
+            (ELSEWHERE, http.TestReq.post("/api/shots?why=a/../b_1").body_text(shots).bearer("good")),
+            (ELSEWHERE, http.TestReq.post("/api/shots").body_text(shots).bearer("good")),
+        ]
+        let said = answers_of(Asking {}, sent)?
+        assert said[0].0 == 200 && said[0].1.contains("\"path\":\"runs/a/flights/Zo____-") && said[4].1 == "pinned"
+        assert said[1].0 == 400 && said[1].1.contains("not a flight log")
+        assert said[2].0 == 200 && said[2].1.ends_with("\",\"pictures\":2}") && said[3].0 == 400
+        let dirs = std.sys.Fs.list("runs/a/shots")?
+        assert dirs.len() == 1
+        let index = "{\"file\":\"000.jpg\",\"frame\":3,\"t_ms\":10.5,\"why\":\"ab_1\"}\n{\"file\":\"001.jpg\",\"frame\":null,\"t_ms\":null,\"why\":\"ab_1\"}\n"
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("runs/a/shots/${dirs[0].name}/index.jsonl")?) == index
+        assert std.sys.Fs.read("runs/a/shots/${dirs[0].name}/001.jpg")? == [99u8]
+
+        // A journal grows by what comes next only, wherever its page's name might point.
+        let cases: Vec<(http.TestReq, u16, str)> = []
+        for (path, body, status, says) in [
+            ("page=p-1&offset=0", journal.clone(), 200u16, "{\"bytes\":14,\"ok\":true,\"path\":\"runs/a/journals/p-1.journal.jsonl\"}"),
+            ("page=p-1&offset=0", journal.clone(), 409, "{\"bytes\":14,\"error\":\"the journal holds 14 bytes, not 0\",\"ok\":false}"),
+            ("page=p-1&offset=14", "more\n", 200, "{\"bytes\":19,\"ok\":true,\"path\":\"runs/a/journals/p-1.journal.jsonl\"}"),
+            ("page=p-1&offset=99", "more\n", 409, "{\"bytes\":19,\"error\":\"the journal holds 19 bytes, not 99\",\"ok\":false}"),
+            ("page=..%2Fx&offset=0", journal.clone(), 400, "{\"error\":\"a page is named with letters, digits and dashes\",\"ok\":false}"),
+            ("page=&offset=0", journal.clone(), 400, "{\"error\":\"a page is named with letters, digits and dashes\",\"ok\":false}"),
+            ("page=p-2&offset=0", "{}\n", 400, "{\"error\":\"not a journal: its first line is not a header with \\\"journal\\\"\",\"ok\":false}"),
+        ] {
+            cases.push((http.TestReq.post("/api/journal?$path").body_text(body).bearer("good"), status, says.clone()))
+        }
+        assert unlike(cases, answers_of(Asking {}, sent_from(ELSEWHERE, [c.0.clone() for c in cases]))?) == []
+    }
+}
+
+test "only so many of each are kept, the newest" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("logs")?
+        for n in 100u64..130 {
+            std.sys.Fs.write("logs/pat-$n.jsonl", [1u8])?
+            std.sys.Fs.write("logs/quinn-$n.jsonl", [1u8])?
+        }
+        prune("logs", "pat-", FLIGHTS_KEPT)?
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list("logs")? { names.push(entry.name.clone()) }
+        names.sort()
+        assert names.len() == FLIGHTS_KEPT + 30 && names[0] == "pat-110.jsonl"
+        assert (try prune("nowhere", "", 3)) is .Err(_)
+    }
+}
+
+test "an upload of pictures splits into each one" {
+    let body = std.bytes.of_str("{\"frame\":3,\"t_ms\":10.5,\"bytes\":2}\nab{\"frame\":4,\"t_ms\":260.5,\"bytes\":3}\n\ncd")
+    let .Ok(pictures) = split_shots(body) else { assert false; return }
+    assert pictures.len() == 2 && body[pictures[0].from..pictures[0].to] == [97u8, 98]
+    assert body[pictures[1].from..pictures[1].to] == [10u8, 99, 100]
+    for bad in ["{\"bytes\":5}\nab", "", "{\"bytes\":1}", "{\"bytes\":-1}\n", "{\"bytes\":18446744073709551615}\nab", "no\n"] {
+        assert split_shots(std.bytes.of_str(bad)).is_err()
+    }
+}
+
+/// The event a browser's `line` is: its kind, device, page, account and props.
+priv fn read_line(line: str, account: Option<u64>) -> str needs { std.sys.Clock } {
+    let .Some(e) = page_event(std.bytes.of_str(line), account, .Some("PL")) else { return "none" }
+    let props = match e.props { .Json(value) => value.encode(), _ => "" }
+    "${e.kind} ${e.device ?? "-"} ${e.page ?? "-"} ${e.account ?? 0} $props"
+}
+
+test "a browser's line is an event or nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let line = "{\"t\": 12.5, \"kind\": \"load_stage\", \"device\": \"d-1\", \"page\": \"p_2\", \"props\": {\"stage\": \"wasm\", \"ms\": 900}}"
+        assert read_line(line, .Some(7)) == "load_stage d-1 p_2 7 {\"client_t\":12.5,\"ms\":900,\"stage\":\"wasm\"}"
+        // Only a page_open says where from. A whole time is a number with a point too.
+        assert read_line("{\"kind\":\"page_open\",\"t\":3}", .None) == "page_open - - 0 {\"client_t\":3.0,\"country\":\"PL\"}"
+        // An id that is none is left out.
+        assert read_line("{\"kind\":\"x\",\"device\":\"<script>\"}", .None) == "x - - 0 {}"
+        let big = "{\"kind\":\"x\",\"props\":{\"s\":\"${std.text.repeat("a", 4096)}\"}}"
+        for none in ["{\"props\":{}}", "{\"kind\":\"drop table\"}", "{\"kind\":\"\"}", big, "not json"] {
+            assert read_line(none, .None) == "none"
+        }
+    }
+}
+
+test "a page's events are taken at the pace an address may send them, whoever sends them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let pages = PageEvents.new(std.crypto.SipKey.random()?)
+        let (one, admitted): (str, f64) = ("10.0.0.1", 0.0)
+        for _ in 0..100 { if pages.admits(one, 0) { admitted += 1.0 } }
+        assert admitted == BATCHES_AT_ONCE && pages.admits("10.0.0.2", 0)
+        assert !pages.admits(one, SECOND) && pages.admits(one, 3 * SECOND)
+        pages.release()
+    }
+    assert country_of(.Some("pl")) == .Some("PL") && country_of(.Some("p\"")) is .None && country_of(.Some("POL")) is .None
+}

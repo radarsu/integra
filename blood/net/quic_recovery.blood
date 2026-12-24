@@ -1,0 +1,266 @@
+/// What became of the packets that were sent (RFC 9002): which arrived, which are lost, how long
+/// the way is, and how much may be on it.
+namespace ig.net
+
+/// Something to be said again until it is heard, whose value is what it is when it is said.
+@derive(Copy, Eq, Show)
+priv enum QuicOwed {
+    /// How much may come: in all, on a stream, and how many streams.
+    Room
+    StreamRoom { id: u64 }
+    Streams { is_one_way: bool }
+    /// A stream is cut off by us; or is to be, by them.
+    Cut { id: u64 }
+    Stop { id: u64 }
+    /// The handshake is over.
+    Done
+    /// A name of theirs is not used any more.
+    Retire { number: u64 }
+    /// They may use another name of ours.
+    Name { number: u64 }
+}
+
+/// What a packet said, as far as that matters once it arrived or did not.
+@derive(Copy, Eq, Show)
+priv enum QuicSaid {
+    Handshake { part: Stretch }
+    Stream { id: u64, part: Stretch, is_end: bool }
+    Owed { what: QuicOwed }
+    /// That packets below this number were heard.
+    Heard { below: u64 }
+    /// Whether they are where they spoke from.
+    Question { data: u64 }
+}
+
+/// A packet that was sent.
+@derive(Copy)
+priv struct QuicSent {
+    at: u64
+    size: u32
+    /// What it said: so many things, from the `said_from`th on.
+    said: u32
+    /// The way it went ([[QuicWay.turn]]).
+    turn: u32
+    said_from: u64
+    /// Whether it is still not known what became of it, and matters.
+    is_open: bool
+    /// Whether it asks to be acknowledged, and counts as on the way.
+    is_counted: bool
+}
+
+/// The packets sent under one kind of keys, by number, from the first whose fate matters.
+priv struct QuicLog {
+    next: u64 = 0
+    /// The packets `next - (packets.len() - gone)` to `next`, and what each said in turn: the first
+    /// thing in `said` is the `said_from`th ever.
+    packets: Vec<QuicSent> = []
+    gone: u64 = 0
+    said: Vec<QuicSaid> = []
+    said_from: u64 = 0
+    /// The number after the highest that arrived.
+    settled: u64 = 0
+    /// How many are counted and open, the bytes of those that went the way that is gone now, and when
+    /// the last of that kind was sent.
+    open: u64 = 0
+    open_bytes: u64 = 0
+    turn: u32 = 0
+    spoke_at: u64 = 0
+    /// When the next is taken for lost.
+    lost_at: u64 = FOREVER
+}
+
+/// The number of the first packet still in the log.
+priv fn log_first(log: QuicLog) -> u64 { log.next - (log.packets.len() - log.gone) }
+
+/// The packet `log.next` is sent, and said the last `said` things of `log.said`.
+priv fn log_sent(mut log: QuicLog, now: u64, size: u64, said: u64, is_counted: bool) {
+    let said_from = log.said_from + log.said.len() - said
+    log.packets.push(
+        QuicSent {
+            at: now, size: size.to_u32(), said: said.to_u32(), turn: log.turn, said_from, is_open: is_counted,
+            is_counted,
+        },
+    )
+    log.next += 1
+    if is_counted { log.open += 1; log.open_bytes += size; log.spoke_at = now }
+}
+
+/// The packet `log.next` is left out: whoever says that it arrived is guessing.
+priv fn log_skip(mut log: QuicLog) {
+    log.packets.push(QuicSent {
+        at: 0, size: 0, said: 0, turn: log.turn, said_from: log.said_from + log.said.len(), is_open: false,
+        is_counted: false,
+    })
+    log.next += 1
+}
+
+/// The packets go another way from now on, or again one that they went before.
+priv fn log_turn(mut log: QuicLog, turn: u32) {
+    log.turn = turn
+    log.open_bytes = 0
+    for i in log.gone..log.packets.len() {
+        if log.packets[i].is_open && log.packets[i].turn == turn { log.open_bytes += log.packets[i].size.to_u64() }
+    }
+}
+
+/// Packet `number`, which is in the log.
+priv fn log_packet(log: QuicLog, number: u64) -> QuicSent { log.packets[log.gone + number - log_first(log)] }
+
+/// What `packet` said, as places in `log.said`.
+priv fn log_said(log: QuicLog, packet: QuicSent) -> Stretch {
+    let from = packet.said_from - log.said_from
+    Stretch { from, to: from + packet.said.to_u64() }
+}
+
+/// Takes packet `number` out of those that are open.
+priv fn log_close(mut log: QuicLog, number: u64) {
+    let i = log.gone + number - log_first(log)
+    log.packets[i].is_open = false
+    if !log.packets[i].is_counted { return }
+    log.open -= 1
+    if log.packets[i].turn == log.turn { log.open_bytes -= log.packets[i].size.to_u64() }
+}
+
+/// Forgets the packets at the front whose fate is known.
+priv fn log_forget(mut log: QuicLog) {
+    while log.gone < log.packets.len() && !log.packets[log.gone].is_open { log.gone += 1 }
+    if log.gone == log.packets.len() {
+        log.said_from += log.said.len()
+        log.packets.clear()
+        log.said.clear()
+        log.gone = 0
+    }
+    else if log.gone >= 64 && log.gone * 2 > log.packets.len() {
+        let over = log.packets[log.gone].said_from - log.said_from
+        log.packets.drop_front(log.gone)
+        log.said.drop_front(over)
+        log.said_from += over
+        log.gone = 0
+    }
+}
+
+/// How long the way is, and how much may be on it: the estimator of RFC 9002's section 5 and the
+/// controller of its section 7, which is CUBIC (RFC 9438) as the Rust crate `quinn` has it.
+@derive(Copy)
+priv struct QuicPace {
+    /// The last round trip, its running mean and spread, and the shortest.
+    latest: u64 = 0
+    smooth: u64 = FIRST_ROUND_TRIP
+    spread: u64 = 50_000_000
+    least: u64 = 0
+    /// How much may be on the way, and where that stops doubling.
+    window: u64 = 12_000
+    threshold: u64 = FOREVER
+    /// Losses among what was sent before this are one event with those before them; and the window
+    /// grows by how long ago it is.
+    slowed_at: Option<u64> = .None
+    /// The window when something was last lost, in how many seconds it is that large again, and what
+    /// it has grown by since that is no whole datagram yet.
+    peak: f64 = 0.0
+    climb: f64 = 0.0
+    grown: u64 = 0
+    /// How often in a row nothing at all was heard in time.
+    tries: u32 = 0
+    /// What may be sent at once, and since when more is allowed.
+    burst: u64 = 12_000
+    filled_at: u64 = 0
+}
+
+/// The round trip that is taken for granted until one is measured.
+priv const FIRST_ROUND_TRIP: u64 = 100_000_000
+/// The finest step of clocks.
+priv const TICK: u64 = 1_000_000
+
+priv fn pace_measure(mut p: QuicPace, sample: u64, delay: u64) {
+    p.latest = sample
+    if p.least == 0 {
+        p.least = sample
+        p.smooth = sample
+        p.spread = sample / 2
+        return
+    }
+    p.least = std.num.min(p.least, sample)
+    // Their delay counts only as far as it leaves the shortest way possible.
+    let own = if sample >= p.least + delay { sample - delay } else { sample }
+    let apart = if p.smooth > own { p.smooth - own } else { own - p.smooth }
+    p.spread = (p.spread * 3 + apart) / 4
+    p.smooth = (p.smooth * 7 + own) / 8
+}
+
+/// After how long without a word something is wrong (section 6.2.1).
+priv fn pace_patience(p: QuicPace) -> u64 { p.smooth + std.num.max(p.spread * 4, TICK) }
+
+/// After how long a packet is lost, when one sent later arrived (section 6.1.2).
+priv fn pace_lateness(p: QuicPace) -> u64 { std.num.max(std.num.max(p.latest, p.smooth) * 9 / 8, TICK) }
+
+/// How much of the window is left after a loss, and how steeply it climbs back.
+priv const CUBIC_KEPT: f64 = 0.7
+priv const CUBIC_CLIMB: f64 = 0.4
+
+/// `size` bytes sent at `at` arrived, when `is_full` the window was what held more back.
+priv fn pace_arrived(mut p: QuicPace, at: u64, size: u64, is_full: bool, mtu: u64, now: u64) {
+    if !is_full || (p.slowed_at is .Some(slowed) && at <= slowed) { return }
+    if p.window < p.threshold { p.window = std.num.min(p.window + size, MOST_ON_THE_WAY); return }
+    let since = match p.slowed_at {
+        .Some(slowed) => slowed,
+        .None => {
+            p.slowed_at = .Some(now)
+            p.peak = p.window.to_f64()
+            p.climb = 0.0
+            now
+        },
+    }
+    let unit = mtu.to_f64()
+    let time = (now - since).to_f64() / 1e9
+    let round = p.smooth.to_f64() / 1e9
+    let apart = time + round - p.climb
+    let cubic = (CUBIC_CLIMB * apart * apart * apart + p.peak / unit) * unit
+    // What would be there if it grew by a datagram each round trip: no less, on a way that is short.
+    let even = p.peak * CUBIC_KEPT + 3.0 * (1.0 - CUBIC_KEPT) / (1.0 + CUBIC_KEPT) * (time / round) * unit
+    let window = p.window.to_f64()
+    if cubic < even {
+        p.grown += std.num.max(p.window, even.to_u64()) - p.window
+    } else if window < cubic {
+        // After days without a loss the cube is larger than any number: a datagram is the most.
+        p.grown += std.num.min(((cubic - window) / window * unit).to_u64(), mtu)
+    }
+    if p.grown >= mtu { p.window = std.num.min(p.window + mtu, MOST_ON_THE_WAY); p.grown = 0 }
+}
+
+/// The most that is ever on the way.
+priv const MOST_ON_THE_WAY: u64 = 1u64 << 25
+
+/// Something sent at `at` was lost; when `is_long`, and all else for so long that nothing is known of
+/// the way any more (RFC 9002, section 7.6).
+priv fn pace_lost(mut p: QuicPace, at: u64, now: u64, mtu: u64, is_long: bool) {
+    if p.slowed_at is .Some(slowed) { if at <= slowed { return } }
+    p.slowed_at = .Some(now)
+    let window = p.window.to_f64()
+    // Who had less than at the last loss makes room for others.
+    p.peak = if window < p.peak { window * (1.0 + CUBIC_KEPT) / 2.0 } else { window }
+    p.window = std.num.max((window * CUBIC_KEPT).to_u64(), mtu * 2)
+    p.threshold = p.window
+    p.climb = std.f64.cbrt(p.peak / mtu.to_f64() * (1.0 - CUBIC_KEPT) / CUBIC_CLIMB)
+    p.grown = (p.grown.to_f64() * CUBIC_KEPT).to_u64()
+    if !is_long { return }
+    p.slowed_at = .None
+    p.peak = p.window.to_f64()
+    p.threshold = std.num.max((p.peak * CUBIC_KEPT).to_u64(), mtu * 2)
+    p.grown = 0
+    p.window = mtu * 2
+}
+
+/// Datagrams are of another size now.
+priv fn pace_resized(mut p: QuicPace, mtu: u64) { p.window = std.num.max(p.window, mtu * 2) }
+
+/// When `size` bytes may be sent: now, or in how long. The window goes out in a round trip a
+/// quarter faster than evenly, a few packets at once.
+priv fn pace_wait(mut p: QuicPace, now: u64, size: u64, mtu: u64) -> u64 {
+    let most = std.num.max(mtu * 10, std.num.min(p.window / 8, mtu * 128))
+    let rate = p.window * 5 / 4
+    let round = std.num.max(p.smooth, TICK)
+    let since = std.num.min(now - std.num.min(p.filled_at, now), round)
+    let more = rate * since / round
+    if more > 0 { p.burst = std.num.min(most, p.burst + more); p.filled_at = now }
+    if p.burst >= size { 0 } else { std.num.max((size - p.burst) * round / rate, TICK / 10) }
+}

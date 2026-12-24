@@ -9,7 +9,7 @@ use integra_fracture::Fractured;
 
 use super::{Extent, FragmentRecord, ShatterGpu, Shattered, ShatteredId, drawable, records};
 use crate::visibility::MeshView;
-use crate::{BuiltVertex, InstanceBuffer, MeshVertex, Shading, packed, uploads};
+use crate::{BuiltVertex, InstanceBuffer, MeshVertex, Shading, gpu, packed, uploads};
 
 /// What draws shattered meshes in a pass: per shading, or none where that pass draws none.
 pub(crate) struct ShatterPipelines<'a> {
@@ -270,15 +270,15 @@ fn bytes_of_each<T, P: bytemuck::Pod>(items: &[T], f: impl Fn(&T) -> P) -> Vec<u
 
 /// The vertex buffers a shattered mesh's pipelines read after its own vertices: its fragment
 /// records, then the frame's instances.
-pub(crate) const FRAGMENT_BUFFER: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: size_of::<FragmentRecord>() as u64,
-    step_mode: wgpu::VertexStepMode::Vertex,
-    attributes: &wgpu::vertex_attr_array![7 => Float32x4, 8 => Uint32],
-};
-pub(crate) const LAUNCH_BUFFER: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: size_of::<ShatterGpu>() as u64,
-    step_mode: wgpu::VertexStepMode::Instance,
-    attributes: &wgpu::vertex_attr_array![
+pub(crate) const FRAGMENT_BUFFER: wgpu::VertexBufferLayout<'static> = gpu::rows(
+    size_of::<FragmentRecord>(),
+    wgpu::VertexStepMode::Vertex,
+    &wgpu::vertex_attr_array![7 => Float32x4, 8 => Uint32],
+);
+pub(crate) const LAUNCH_BUFFER: wgpu::VertexBufferLayout<'static> = gpu::rows(
+    size_of::<ShatterGpu>(),
+    wgpu::VertexStepMode::Instance,
+    &wgpu::vertex_attr_array![
         9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32x4
     ],
-};
+);

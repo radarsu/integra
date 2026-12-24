@@ -1,0 +1,162 @@
+namespace ig.web
+
+priv const MB: u64 = 1000000
+
+/// A figure's maps: a tail of 268 texels and tiers of 536, 1072 and 2144 (BC7's bytes).
+priv fn figure() -> Vec<Level> {
+    [
+        Level { size: 268, bytes: 290000 }, Level { size: 536, bytes: 1100000 }, Level { size: 1072, bytes: 4390000 },
+        Level { size: 2144, bytes: 17560000 },
+    ]
+}
+
+/// This many figures on the GPU at their tails.
+priv fn figures(count: u32) -> Sharpness<u32> {
+    let s: Sharpness<u32> = Sharpness.new()
+    for key in 0..count { s.insert(key, figure(), 0.0) }
+    s
+}
+
+priv fn at_once() -> SharpnessTuning { SharpnessTuning { changes_per_s: 1000.0, burst: 1000.0, dwell_ms: 0.0 } }
+
+/// Plan at `now_ms` with `needs` (by key; 0 past them), and carry out every change at once. How many there were.
+priv fn sharpen(mut s: Sharpness<u32>, tuning: SharpnessTuning, budget: u64, now_ms: f64, needs: [f32]) -> u64 {
+    let changes = s.plan(tuning, budget, now_ms) { k => if k.to_u64() < needs.len() { needs[k.to_u64()] } else { 0.0 } }
+    for c in changes { s.done(c.key, c.to, now_ms) }
+    changes.len()
+}
+
+priv fn level_of(s: Sharpness<u32>, key: u32) -> u64 { match s.level(key) { .Some(level) => level.0, .None => 99 } }
+
+priv fn frame_ms(frame: u64) -> f64 { frame.to_f64() * 1000.0 / 60.0 }
+
+test "each look holds the smallest level enough for what it needs" {
+    let s = figures(4)
+    // Far (a tail is enough), a little nearer, near, and right in front of the camera.
+    let _ = sharpen(mut s, at_once(), 100 * MB, 0.0, [40.0f32, 500.0, 1000.0, 5000.0])
+    // 500 texels within a quarter level of 536; 1000 of 1072.
+    for k in 0u32..4 { assert level_of(s, k) == k.to_u64() }
+    assert s.stats().held <= 100 * MB && s.stats().looks == 4
+}
+
+test "what is held never passes the budget and goes to who needs it most" {
+    let s = figures(30)
+    // Thirty figures from 2 m to 80 m: who is nearer needs more.
+    let needs: Vec<f32> = []
+    for k in 0u32..30 { needs.push(2400.0 / (1.0 + k.to_f32())) }
+    let budget = 30 * MB
+    for frame in 0u64..10 {
+        let _ = sharpen(mut s, at_once(), budget, frame.to_f64() * 16.0, needs)
+        assert s.stats().committed <= budget && s.stats().peak <= budget
+    }
+    assert level_of(s, 0) == 3
+    for k in 1u32..30 {
+        assert level_of(s, k - 1) >= level_of(s, k)
+        if k >= 10 { assert level_of(s, k) == 0 }
+    }
+}
+
+test "a crowd milling about changes nothing once settled" {
+    let tuning = SharpnessTuning { dwell_ms: 2000.0, ..at_once() }
+    let s = figures(20)
+    let changes: u64 = 0
+    // Everyone shuffles about where they stand, for a minute.
+    for frame in 0u64..3600 {
+        let t = frame.to_f32() / 60.0
+        let needs: Vec<f32> = []
+        for k in 0u32..20 {
+            needs.push(2000.0 / (2.0 + k.to_f32() * 3.0 + 0.3 * std.f32.sin(t * 0.7 + k.to_f32())))
+        }
+        let begun = sharpen(mut s, tuning, 20 * MB, frame_ms(frame), needs)
+        if frame >= 60 { changes += begun }
+    }
+    assert changes == 0
+}
+
+test "a need wavering about a level changes it once" {
+    let tuning = SharpnessTuning { dwell_ms: 2000.0, ..at_once() }
+    let s = figures(1)
+    let changes: u64 = 0
+    // About the size where 1072 stops being enough, a third of a level up and down, for a minute.
+    for frame in 0u64..3600 {
+        let t = frame.to_f32() / 60.0
+        let need: f32 = 1072.0 * ig.math.powf(2.0, 0.25 + 0.33 * std.f32.sin(t * 2.0))
+        changes += sharpen(mut s, tuning, 100 * MB, frame_ms(frame), [need])
+    }
+    assert changes <= 2
+}
+
+test "a level changes hands only for a clearly greater need" {
+    // A tail of 256 and one level of 512 that the budget holds for one look alone.
+    let s: Sharpness<u32> = Sharpness.new()
+    for key in 0u32..2 { s.insert(key, [Level { size: 256, bytes: 0 }, Level { size: 512, bytes: 1000 }], 0.0) }
+    let _ = sharpen(mut s, at_once(), 1000, 0.0, [500.0f32])
+    assert level_of(s, 0) == 1
+    // The other needs a little more now: not enough to take it.
+    let _ = sharpen(mut s, at_once(), 1000, 16.0, [500.0f32, 560.0])
+    assert level_of(s, 0) == 1 && level_of(s, 1) == 0
+    // Four times as much: it is taken (the first gives it up, then the second grows).
+    let _ = sharpen(mut s, at_once(), 1000, 32.0, [500.0f32, 2000.0])
+    let _ = sharpen(mut s, at_once(), 1000, 48.0, [500.0f32, 2000.0])
+    assert level_of(s, 0) == 0 && level_of(s, 1) == 1
+}
+
+/// From 20 m to 1 m at 4 m/s, the need growing as 1 / distance: the need at which 1072 came.
+priv fn need_when_come(tuning: SharpnessTuning) -> f32 {
+    let s = figures(1)
+    for frame in 0u64..300 {
+        let t = frame.to_f32() / 60.0
+        let need: f32 = 2000.0 / std.f32.max(20.0 - 4.0 * t, 1.0)
+        let _ = sharpen(mut s, tuning, 100 * MB, frame_ms(frame), [need])
+        if s.levels(0) is .Some(levels) && levels[level_of(s, 0)].size >= 1072 { return need }
+    }
+    0.0
+}
+
+test "walking up to someone the next level comes before it is needed" {
+    let (ahead, now) = (need_when_come(at_once()), need_when_come(SharpnessTuning { ahead_s: 0.0, ..at_once() }))
+    assert ahead > 0.0 && ahead < now * 0.75
+}
+
+test "changes begin a few a second" {
+    let tuning = SharpnessTuning { changes_per_s: 4.0, burst: 4.0, dwell_ms: 0.0 }
+    let s = figures(30)
+    let begun: u64 = 0
+    // Everybody comes near at once; for one second.
+    for frame in 0u64..=60 { begun += sharpen(mut s, tuning, 1000 * MB, frame_ms(frame), [3000.0f32; 30]) }
+    assert begun <= 4 + 4 + 1 && begun >= 4
+}
+
+test "a change holds its bytes until the level left is gone" {
+    let s = figures(2)
+    let budget: u64 = 4200000
+    let first = s.plan(at_once(), budget, 0.0) { k => if k == 0 { 1000.0 } else { 0.0 } }
+    assert first.len() == 1
+    s.done(0, 2, 0.0)
+    // The second needs it far more now: the first begins to give it up, and the second waits.
+    let changes = s.plan(at_once(), budget, 16.0) { k => if k == 0 { 100.0 } else { 2000.0 } }
+    assert changes == [Change<u32> { key: 0, from: 2, to: 0, size: 268 }]
+    // Nothing grows into bytes not given back yet.
+    let changes = s.plan(at_once(), budget, 32.0) { k => if k == 0 { 100.0 } else { 2000.0 } }
+    assert changes.len() == 0
+    s.done(0, 0, 32.0)
+    let changes = s.plan(at_once(), budget, 48.0) { k => if k == 0 { 100.0 } else { 2000.0 } }
+    assert changes == [Change<u32> { key: 1, from: 0, to: 2, size: 1072 }]
+    assert s.stats().peak <= budget
+    s.abandon(1)
+    assert s.level(1) == .Some((0, .None))
+}
+
+test "a game's data names only what it tunes" {
+    let tuning = std.json.decode<SharpnessTuning>("{\"ahead_s\":1.5,\"budget_mb\":[32,128]}")?
+    assert tuning == SharpnessTuning { ahead_s: 1.5, budget_mb: Within { floor: 32.0, cap: 128.0 } }
+    let bad: Result<SharpnessTuning, std.json.Bad> = try std.json.decode<SharpnessTuning>("{\"sharp\":1}")
+    assert bad is .Err(_)
+}
+
+test "a tuning names what it tunes and may say why" {
+    let tuning: SharpnessTuning = std.json.decode("{\"note\": \"why\", \"coarse\": 0.5, \"budget_mb\": [1.0, 2.0]}")?
+    assert tuning.coarse == 0.5 && tuning.budget_mb == Within { floor: 1.0, cap: 2.0 } && tuning.dwell_ms == 2000.0
+    let unknown: Result<SharpnessTuning, std.json.Bad> = try std.json.decode("{\"coarser\": 0.5}")
+    assert unknown is .Err(_)
+}

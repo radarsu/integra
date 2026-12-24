@@ -2,8 +2,8 @@
 //! commands ([`Mixer::apply`], see [`command`](crate::command)) and renders stereo
 //! ([`Mixer::render`]), [`BLOCK`] frames at a time. A sample is held until it is let go
 //! ([`Mixer::unload`], the `UNLOAD` command): its voices fade out, none starts on it again, and
-//! its PCM is dropped as soon as the last of them has ended (in a browser its memory is then the
-//! next sample's: a WebAssembly memory never shrinks).
+//! once the last of them has ended its PCM is dropped as the next sample is loaded, whose memory
+//! it then is (in a browser: a WebAssembly memory never shrinks).
 //!
 //! 1. **Voices** (up to [`VOICES`]): each reads its sample at its playback rate with cubic
 //!    (Catmull-Rom) interpolation, looping or ending. A voice placed in space then delays each ear
@@ -23,8 +23,8 @@
 //!    [`LOOKAHEAD`] seconds ahead so it turns down smoothly before a peak arrives rather than at
 //!    it, and letting go over about [`RELEASE`]; then the master volume.
 //!
-//! It allocates nothing while it renders: everything is sized when it is made or a sample is
-//! loaded (a sample let go is freed there, once its last voice has faded).
+//! It neither allocates nor frees while it renders and follows commands: everything is sized when
+//! it is made or a sample is loaded, and a sample let go is freed as another is loaded.
 
 use crate::command::{self, Params};
 
@@ -164,7 +164,8 @@ pub struct MixStats {
 pub struct Mixer {
     rate: f32,
     samples: Vec<Option<Pcm>>,
-    /// Samples let go ([`Mixer::unload`]) whose voices are still fading out: dropped once none is.
+    /// Samples let go ([`Mixer::unload`]), each once: dropped as another is loaded and no voice
+    /// reads them any more. It has room for every sample.
     unloading: Vec<u32>,
     voices: Vec<Voice>,
     buses: [Bus; BUSES],
@@ -212,9 +213,11 @@ impl Mixer {
 
     /// Keep `pcm` as sample `id` (any voice playing what was there stops).
     pub fn load(&mut self, id: u32, pcm: Pcm) {
+        self.drop_unloaded();
         let id = id as usize;
         if id >= self.samples.len() {
             self.samples.resize(id + 1, None);
+            self.unloading.reserve(self.samples.len() - self.unloading.len());
         }
         for v in self.voices.iter_mut().filter(|v| v.active && v.sample as usize == id) {
             v.active = false;
@@ -225,8 +228,8 @@ impl Mixer {
 
     /// Let sample `id` go: every voice playing it fades out over `fade` seconds (stops at once for
     /// 0; one fading out already keeps its own fade), none starts on it from now on, and its PCM is
-    /// dropped as soon as no voice reads it (now, if none does). Nothing for a sample it does not
-    /// have; loaded again, it is the new one's.
+    /// dropped as the next sample is loaded, if no voice reads it by then. Nothing for a sample it
+    /// does not have; loaded again, it is the new one's.
     pub fn unload(&mut self, id: u32, fade: f32) {
         if !self.has(id) {
             return;
@@ -236,7 +239,6 @@ impl Mixer {
             fade_out(v, fade, rate);
         }
         self.unloading.push(id);
-        self.drop_unloaded();
     }
 
     /// Drop every sample let go that no voice reads any more.
@@ -254,6 +256,8 @@ impl Mixer {
     /// Room for sample `id`, `frames` long, to be written in place (the audio thread's way in:
     /// [`worklet`](crate::worklet)).
     pub fn reserve(&mut self, id: u32, channels: u8, frames: usize, rate: f32) -> Option<&mut [f32]> {
+        // Before this one's memory is asked for, so it may be theirs.
+        self.drop_unloaded();
         self.load(id, Pcm { channels, rate, data: vec![0.0; frames * channels as usize] });
         self.samples.get_mut(id as usize)?.as_mut().map(|p| p.data.as_mut_slice())
     }
@@ -373,9 +377,6 @@ impl Mixer {
             let len = (n - at).min(BLOCK);
             self.block(&mut left[at..at + len], &mut right[at..at + len]);
             at += len;
-        }
-        if !self.unloading.is_empty() {
-            self.drop_unloaded();
         }
     }
 
@@ -754,6 +755,8 @@ struct Reverb {
     /// The decay and damping the feedback was last worked out for.
     tuned: (f32, f32),
     damping_coef: f32,
+    /// Nothing rings in the lines.
+    silent: bool,
 }
 
 impl Reverb {
@@ -772,6 +775,7 @@ impl Reverb {
             wet: Ramp::at(0.0),
             tuned: (0.0, 0.0),
             damping_coef: 0.0,
+            silent: true,
         };
         r.tune(1.2, 0.4);
         r
@@ -799,9 +803,17 @@ impl Reverb {
         let (damping, _) = self.damping.step(k, n);
         let (mut wet, dwet) = self.wet.step(k, n);
         if wet <= 1e-5 && self.wet.settled() && input.iter().all(|s| *s == 0.0) {
-            // Silent and off: nothing rings on (lines clear by themselves within a decay).
+            // Off, with nothing going in: what still rang is let go at once, or it would be heard,
+            // frozen, when the space opens again.
+            if !self.silent {
+                self.lines.iter_mut().for_each(|line| line.fill(0.0));
+                self.pre.fill(0.0);
+                self.damp = [0.0; 8];
+                self.silent = true;
+            }
             return;
         }
+        self.silent = false;
         if (decay, damping) != self.tuned {
             self.tune(decay, damping);
         }

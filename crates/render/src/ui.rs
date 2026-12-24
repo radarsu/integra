@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use integra_ui::{Paint, Quad};
 
 use crate::tier::{self, Tier};
-use crate::uploads;
+use crate::{gpu, uploads};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -123,11 +123,9 @@ impl UiLayer {
                     module: &shader,
                     entry_point: Some("vs_ui"),
                     compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<Quad>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &ATTRIBUTES,
-                    })],
+                    buffers: &const {
+                        [Some(gpu::rows(size_of::<Quad>(), wgpu::VertexStepMode::Instance, &ATTRIBUTES))]
+                    },
                 },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,

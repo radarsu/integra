@@ -1,0 +1,473 @@
+/// **Simulated emitters**: particles that remember. A sprite emitter with `simulate` keeps its particles between frames
+/// (a pool for each playing instance, [[Sims]]) and steps them at a fixed rate ([[STEP]], `substeps` more for fast
+/// sparks), so they can do what a closed-form particle cannot: meet the ground and bounce, skid, stick or die there,
+/// come to rest and glow out where they lie, ride authored air (curl-noise turbulence, a vortex, a gust, a pull to a
+/// point or a line), and on a hit or at their death spawn particles of another emitter of the same effect (a splash
+/// where a drop lands, a puff where an ember strikes).
+///
+/// **Where it plays.** Simulation is visual richness: only `identity` and `cosmetic` layers may be simulated
+/// (`gameplay` never: a player must see the same thing everywhere), and only where whoever plays says the renderer
+/// simulates ([[Simulation]]), at `high` and `max`.
+///
+/// **Still a function of the instance.** A pool is keyed by its effect and the instance's seed, so a frame's
+/// re-submission continues it; it is stepped from the layer's start (every particle's birth exactly the closed-form
+/// one's, its flight between hits integrated exactly for constant forces, so a free particle is where the closed form
+/// puts it), and a pool asked for an earlier age, or for one further ahead than any of its particles lives, is
+/// started again from where the oldest that could be alive was born. So an instance at an age looks the same however
+/// it was reached (a frame at a time, a replay, a tool's jump), given the same ground. A pool not played for a frame
+/// is dropped.
+///
+/// **Budgets.** At most [[most_in_pool]] particles a pool, [[most_in_frame]] simulated a frame (past which a pool is
+/// not stepped and draws as it was), and each event at most its `most` spawns a step.
+///
+/// **The ground.** Here (what a tool or a renderer without the compute tier uses) particles collide with the ground
+/// [[Surroundings]] knows; its normal is found from it. The renderer's compute pass runs this same step and collides
+/// with the depth buffer too.
+namespace ig.vfx
+
+/// The most particles a pool holds at `high` and below (an emitter's `most` may say fewer): what every effect is
+/// written to fit.
+pub const MOST_IN_POOL: u64 = 2048
+/// The most particles simulated a frame at `high` and below, every pool together.
+pub const MOST_IN_FRAME: u64 = 16384
+
+/// The most particles a pool holds at `quality`: at `max` twice [[MOST_IN_POOL]], so a dense effect's pool fills out
+/// there rather than being cut where `high` cuts it.
+pub fn most_in_pool(quality: Quality) -> u64 { if quality == .Max { 2 * MOST_IN_POOL } else { MOST_IN_POOL } }
+/// The most particles simulated a frame at `quality`: at `max` twice [[MOST_IN_FRAME]]. The GPU's pool
+/// ([[ig.render.SIM_POOL]]) holds that many.
+pub fn most_in_frame(quality: Quality) -> u64 { if quality == .Max { 2 * MOST_IN_FRAME } else { MOST_IN_FRAME } }
+
+/// A simulated particle as it is kept here: the renderer's record, and the ring of its pool's `past` it leaves its
+/// last steps in (its newest, and how many), where it has a trail.
+@derive(Copy)
+priv struct Kept { p: ig.render.VfxSimParticle, ring: u32 = 0xffff_ffff, newest: u32 = 0, steps: u32 = 0 }
+priv const NO_RING: u32 = 0xffff_ffff
+
+/// Where a particle was at a step, and how far it had travelled.
+@derive(Copy)
+priv struct Past { at: ig.math.Vec3 = ig.math.Vec3.ZERO, travelled: f32 = 0.0 }
+
+/// A layer's particles, and rings of `span` places holding where those with a trail were at each of their last steps.
+priv struct SimPool {
+    kept: Vec<Kept> = []
+    past: Vec<Past> = []
+    span: u32 = 0
+    free: Vec<u32> = []
+}
+priv fn SimPool.clear(mut pool: SimPool) {
+    pool.kept.clear()
+    pool.past.clear()
+    pool.free.clear()
+}
+/// Where `k` is now, left in its ring.
+priv fn SimPool.leave(mut pool: SimPool, mut k: Kept) {
+    if k.ring == NO_RING {
+        k.ring = pool.free.try_pop() ?? (pool.past.len() / pool.span.to_u64()).to_u32()
+        while pool.past.len() < ((k.ring + 1) * pool.span).to_u64() { pool.past.push(Past {}) }
+    }
+    k.newest = if k.newest + 1 == pool.span { 0 } else { k.newest + 1 }
+    if k.steps < pool.span { k.steps += 1 }
+    pool.past[(k.ring * pool.span + k.newest).to_u64()] = Past { at: k.p.position, travelled: k.p.travelled }
+}
+/// Where `k` was `ago` steps before its last (none: not kept).
+priv fn SimPool.ago(pool: SimPool, k: Kept, ago: u64) -> Option<Past> {
+    if ago >= k.steps.to_u64() { return .None }
+    .Some(pool.past[(k.ring * pool.span + (k.newest + pool.span - ago.to_u32()) % pool.span).to_u64()])
+}
+
+/// Which instance a simulation is: its effect and its seed.
+@derive(Copy, Eq)
+priv struct RunKey { effect: EffectId = EffectId { index: 0xffff_ffff }, seed: u64 = 0 }
+
+/// `tick` of a run not begun.
+priv const NOT_BEGUN: i64 = std.i64.MIN
+
+/// One instance's simulation: a pool for each of its effect's layers (empty for those not simulated), each layer's
+/// record as it was last stepped, and the steps run: its particles are as they were at `tick * STEP` of the effect's
+/// age.
+priv struct SimRun {
+    key: RunKey = RunKey {}
+    tick: i64 = NOT_BEGUN
+    pools: Vec<SimPool> = []
+    layers: Vec<Option<ig.render.VfxSimLayer>> = []
+    /// Played since the last frame ended.
+    seen: bool = false
+}
+
+/// Every playing instance's simulation, kept between frames.
+pub struct Sims {
+    runs: Vec<SimRun> = []
+    /// Runs let go, whose room the next to begin takes.
+    spare: Vec<SimRun> = []
+    gpu: GpuSims = GpuSims {}
+    /// Which layers of the effect being played are the GPU's.
+    on_gpu: Vec<bool> = []
+    playing: Vec<PlayedSim> = []
+    events: Vec<ig.render.SimEvent> = []
+    children: Vec<SimChild> = []
+    /// Particles stepped this frame, every run together.
+    stepped: u64 = 0
+    /// Events dropped this frame past their caps, and runs not stepped past the frame's budget.
+    pub dropped: u32 = 0
+    pub skipped: u32 = 0
+}
+@derive(Copy)
+priv struct SimChild { layer: u64, event: ig.render.SimEvent, j: u32 }
+
+/// The frame is over: a run not played in it is dropped (played again, it is replayed).
+fn Sims.end_frame(mut sims: Sims) {
+    sims.gpu.end_frame()
+    let i: u64 = 0
+    while i < sims.runs.len() {
+        if sims.runs[i].seen {
+            sims.runs[i].seen = false
+            i += 1
+        } else {
+            sims.spare.push(sims.runs.swap_remove(i) ?? break)
+        }
+    }
+    sims.stepped = 0
+    sims.dropped = 0
+    sims.skipped = 0
+}
+
+/// How many runs are kept, and their particles.
+pub fn Sims.count(sims: Sims) -> (u64, u64) {
+    let particles: u64 = 0
+    for run in sims.runs { for pool in run.pools { particles += pool.kept.len() } }
+    (sims.runs.len(), particles)
+}
+
+/// Whether the layer at `index` of the effect being played is the GPU's.
+fn Sims.is_on_gpu(sims: Sims, index: u64) -> bool { sims.on_gpu[index] }
+
+/// The run `key`, out of the runs kept (a new one, if it is not among them).
+fn Sims.take(mut sims: Sims, key: RunKey) -> SimRun {
+    for i in 0..sims.runs.len() {
+        if sims.runs[i].key == key { return sims.runs.swap_remove(i) ?? SimRun { key } }
+    }
+    let run = sims.spare.try_pop() ?? SimRun {}
+    run.key = key
+    run.tick = NOT_BEGUN
+    run
+}
+/// `run` kept for the next frame.
+fn Sims.keep(mut sims: Sims, move run: SimRun) { sims.runs.push(run) }
+
+/// How long back a run must start to hold every particle that could be alive: the longest a simulated particle lives,
+/// resting included, over a chain of events.
+fn Effect.reach(effect: Effect) -> f32 {
+    let most: f32 = 0.0
+    let chain: f32 = 0.0
+    for layer in effect.layers {
+        let .Sprites(e) = layer.what else { continue }
+        if e.sim is .None { continue }
+        let lives = e.life.most + e.rest()
+        most = most.max(lives)
+        chain += lives
+    }
+    chain.min(most * 2.0) + 0.25
+}
+
+/// A flow placed in the world: its places and directions in the world, its lengths and speeds sized by the layer (`s`),
+/// from the layer's place `origin`.
+priv fn placed_flow(flow: Flow, origin: ig.math.Vec3, basis: Basis, s: f32) -> ig.render.SimFlow {
+    match flow {
+        .Curl(f) => .Curl { strength: f.strength * s, size: f.scale * s, evolve: f.evolve },
+        .Vortex(f) => .Vortex {
+            strength: f.strength * s, at: origin.add(in_world(basis, f.at).scale(s))
+            axis: in_world(basis, f.axis).normalize_or(basis.up), radius: f.radius * s, pull: f.pull * s
+        },
+        .Gust(f) => .Gust {
+            wind: in_world(basis, f.direction).normalize_or(basis.up).scale(f.strength * s), pulse: f.pulse
+        },
+        .Attract(f) => .Attract {
+            strength: f.strength * s, at: origin.add(in_world(basis, f.at).scale(s))
+            to: origin.add(in_world(basis, f.to ?? f.at).scale(s)), radius: f.radius * s
+        },
+    }
+}
+
+/// What an event spawns, as a record says it.
+priv fn events_of(event: Option<Event>) -> ig.render.SimEvents {
+    match event {
+        .Some(e) => ig.render.SimEvents { layer: e.layer.to_u32(), count: e.count, most: e.most, hits: e.hits },
+        .None => ig.render.SimEvents {},
+    }
+}
+priv fn chance_of(event: Option<Event>) -> f32 { match event { .Some(e) => e.chance, .None => 0.0 } }
+
+/// The record of the simulated emitter `e` (its events naming layers by their place in the effect) of a layer `s` times
+/// its size, its place `origin`.
+priv fn sim_record(
+    instance: Instance, basis: Basis, index: u64, e: Emitter, sim: Sim, s: f32, origin: ig.math.Vec3,
+) -> ig.render.VfxSimLayer {
+    let r = ig.render.VfxSimLayer {
+        gravity: pull_on(e, instance.wind), drag: e.drag, scale: s, substeps: sim.substeps
+        on_hit: events_of(sim.on_hit), on_death: events_of(sim.on_death)
+        chance: ig.math.Vec2 { x: chance_of(sim.on_hit), y: chance_of(sim.on_death) }
+        seed: seed_of(instance.seed, salt_of(index))
+        // How a child of it is born where an event spawns it.
+        shape: if e.shape != .Sphere { .Point } else if e.surface { .Surface } else { .Sphere }, radius: e.radius * s
+        speed: ig.math.Vec2 { x: e.speed.least * s, y: e.speed.most * s },
+        life: ig.math.Vec2 { x: e.life.least, y: e.life.most }
+        aim: match e.direction { .Outward => .Outward, .Random => .Random, .Frame(_) => .Frame, .Normal => .Normal }
+        direction: if e.direction is .Frame(d) { in_world(basis, d).normalize_or(basis.up) } else { basis.up }
+        up: basis.up, spread: e.spread, inherit: e.inherit
+    }
+    if sim.collide is .Some(c) {
+        r.hit = match c.hit { .Bounce => .Bounce, .Stick => .Stick, .Die => .Die }
+        r.bounce = c.bounce
+        r.friction = c.friction
+        r.rest = c.rest ?? -1.0
+        r.depth = if c.depth { 1 } else { 0 }
+    }
+    // Its closed-form wander becomes turbulence it rides (eddies its reach across, as fast).
+    if e.turbulence.x > 0.0 {
+        let strength = e.turbulence.x * e.turbulence.y.max(0.01) * std.f32.TAU * 0.5 * s
+        r.add_flow(.Curl { strength, size: (e.turbulence.x * 4.0).max(0.2) * s, evolve: e.turbulence.y * 0.5 })
+    }
+    if e.curl.strength > 0.0 { r.add_flow(placed_flow(.Curl(e.curl), origin, basis, s)) }
+    for flow in sim.flow { r.add_flow(placed_flow(flow, origin, basis, s)) }
+    r
+}
+
+/// A simulated emitter as an instance plays it.
+@derive(Copy)
+priv struct PlayedSim {
+    index: u64
+    start: f32
+    /// When its window closes.
+    end: f32
+    scale: f32
+    intensity: f32
+    offset: ig.math.Vec3
+    /// Its burst and its rate, thinned to what is there at this quality.
+    burst: u32
+    rate: f32
+    record: ig.render.VfxSimLayer
+    most: u64
+}
+
+/// Gathers the simulated emitters of `effect` an instance plays at `quality` into `out`: those of the GPU, or the rest.
+/// (One of which nothing is there is left out.)
+priv fn gather_sims(
+    effect: Effect, instance: Instance, quality: Quality, basis: Basis, values: Values, on_gpu: Vec<bool>, gpu: bool,
+    mut out: Vec<PlayedSim>,
+) {
+    out.clear()
+    for index in 0..effect.layers.len() {
+        let layer = effect.layers[index]
+        if on_gpu[index] != gpu || !layer.drawn_at(quality) { continue }
+        let .Sprites(e) = layer.what else { continue }
+        let .Some(sim) = e.sim else { continue }
+        let present = layer.role.shares(quality, 1.0).present
+        if present <= 0.0 { continue }
+        let placed = placed_layer(instance, layer, basis, values)
+        if driven_out(layer, placed) { continue }
+        let at = Emission {
+            effect: instance.effect, layer: index, start: layer.start, end: 0.0, present, keep: 1.0,
+            salt: salt_of(index)
+        }
+        out.push(PlayedSim {
+            index, start: layer.start, end: layer.end.min(effect.duration).min(instance.until), scale: placed.scale
+            intensity: placed.intensity, offset: placed.offset, burst: at.burst(e.burst)
+            rate: (e.rate * placed.rate + e.per_metre * instance.velocity.length()) * present.min(1.0)
+            record: sim_record(instance, basis, index, e, sim, placed.scale, instance.origin.add(placed.offset))
+            most: if e.most > 0 { less(e.most.to_u64(), most_in_pool(quality)) } else { most_in_pool(quality) }
+        })
+    }
+}
+
+/// Where a run asked for `age` stands: the step it is to reach, and the step it starts again from if it must (asked
+/// for an earlier age, or one further on than anything lives: from where the oldest particle that could be alive was
+/// born).
+priv fn run_span(effect: Effect, age: f32, tick: i64, playing: Vec<PlayedSim>) -> (i64, Option<i64>) {
+    let target = (age / STEP).floor().to_i64()
+    let back = (effect.reach() / STEP).ceil().to_i64()
+    if tick != NOT_BEGUN && tick <= target && target - tick <= back { return (target, .None) }
+    let start = std.f32.INFINITY
+    for p in playing { start = start.min(p.start) }
+    let first = (start / STEP).floor().to_i64()
+    (target, .Some(if first > target - back { first } else { target - back }))
+}
+
+/// An instance's run of `effect`, stepped to its age (taken out of `sims`: [[Sims.keep]] puts it back).
+priv fn advance<S: Surroundings>(
+    effect: Effect, instance: Instance, around: S, quality: Quality, basis: Basis, values: Values, mut sims: Sims,
+) -> SimRun {
+    let run = sims.take(RunKey { effect: instance.effect, seed: instance.seed })
+    run.seen = true
+    gather_sims(effect, instance, quality, basis, values, sims.on_gpu, false, mut sims.playing)
+    while run.pools.len() < effect.layers.len() { run.pools.push(SimPool {}) }
+    run.layers.clear()
+    for _ in 0..effect.layers.len() { run.layers.push(.None) }
+    for p in sims.playing { run.layers[p.index] = .Some(p.record) }
+    if sims.playing.is_empty() { return run }
+    let (target, again) = run_span(effect, instance.age, run.tick, sims.playing)
+    if again is .Some(first) {
+        for pool in mut run.pools { pool.clear() }
+        run.tick = first
+    }
+    while run.tick < target {
+        let alive: u64 = 0
+        for pool in run.pools { alive += pool.kept.len() }
+        if sims.stepped + alive > most_in_frame(quality) {
+            // Over the frame's budget: drawn as it was.
+            sims.skipped += 1
+            break
+        }
+        let t0 = run.tick.to_f32() * STEP
+        sims.step(effect, instance, around, basis, t0, t0 + STEP, mut run)
+        run.tick += 1
+    }
+    run
+}
+
+/// One step of the simulated emitters being played, from the age `t0` to `t1`.
+fn Sims.step<S: Surroundings>(
+    mut sims: Sims, effect: Effect, instance: Instance, around: S, basis: Basis, t0: f32, t1: f32, mut run: SimRun,
+) {
+    sims.children.clear()
+    for i in 0..sims.playing.len() {
+        let p = sims.playing[i]
+        let .Sprites(e) = effect.layers[p.index].what else { continue }
+        spawn_kept(instance, around, basis, e, p, t0, t1, mut run.pools[p.index].kept, mut sims.dropped)
+        sims.events.clear()
+        run.pools[p.index].span = match e.trail {
+            .Some(trail) => less((trail.length / STEP).ceil().to_u64() + 2, 64).to_u32(), .None => 0,
+        }
+        sims.stepped += step_pool(p.record, around, t0, t1, mut run.pools[p.index], mut sims.events)
+        // Its events, each to its cap a step.
+        let hits: u32 = 0
+        let deaths: u32 = 0
+        for event in sims.events {
+            if !p.record.fires(event) { continue }
+            let of = if event.hit { p.record.on_hit } else { p.record.on_death }
+            for j in 0..of.count {
+                if (if event.hit { hits } else { deaths }) >= of.most { sims.dropped += 1; continue }
+                if event.hit { hits += 1 } else { deaths += 1 }
+                sims.children.push(SimChild { layer: of.layer.to_u64(), event, j })
+            }
+        }
+    }
+    // What the events spawned, born at the step's end where they fired.
+    for child in sims.children {
+        let at = sims.playing.find_index({ p => p.index == child.layer }) ?? continue
+        let p = sims.playing[at]
+        if run.pools[child.layer].kept.len() >= p.most { sims.dropped += 1; continue }
+        let born = p.record.child(child.event, child.j, t1, { x, z => Surroundings.height(around, x, z) })
+        run.pools[child.layer].kept.push(Kept { p: born })
+    }
+}
+
+/// Every particle of `pool` stepped from the age `t0` (its own birth, born later) to `t1`, those that died let go; how
+/// many are left.
+priv fn step_pool<S: Surroundings>(
+    layer: ig.render.VfxSimLayer, around: S, t0: f32, t1: f32, mut pool: SimPool, mut events: Vec<ig.render.SimEvent>,
+) -> u64 {
+    let left: u64 = 0
+    for i in 0..pool.kept.len() {
+        let k = pool.kept[i]
+        let from = t0.max(k.p.born)
+        if !layer.step(mut k.p, from, t1, mut events, { x, z => Surroundings.height(around, x, z) }) {
+            if k.ring != NO_RING { pool.free.push(k.ring) }
+            continue
+        }
+        if pool.span > 0 { pool.leave(mut k) }
+        pool.kept[left] = k
+        left += 1
+    }
+    pool.kept.truncate(left)
+    left
+}
+
+/// The particles of `p` born from `t0` until `t1`, as the closed form spawns them (each stepped from its own birth by
+/// the step that follows).
+priv fn spawn_kept<S: Surroundings>(
+    instance: Instance, around: S, basis: Basis, e: Emitter, p: PlayedSim, t0: f32, t1: f32, mut kept: Vec<Kept>,
+    mut dropped: u32,
+) {
+    if p.burst > 0 && p.start >= t0 && p.start < t1 && p.start <= p.end {
+        for i in 0..p.burst.to_u64() { spawn_one(instance, around, basis, e, p, i, p.start, mut kept, mut dropped) }
+    }
+    if !(p.rate > 0.0 && t1 > p.start) { return }
+    let from = spawned(t0 - p.start, p.rate)
+    // As the closed form spawns them: every spawn whose turn came before the window closed (of a rate past counting, as
+    // many as fill any pool).
+    let to = less(less(spawned(t1 - p.start, p.rate), spawned(p.end - p.start, p.rate)), from + 100_000)
+    for k in (if from > 0 { from - 1 } else { 0 })..to + 1 {
+        let born = p.start + (k.to_f32() + hash_of(instance.seed, salt_of(p.index) + 7, k)) / p.rate
+        if born >= t0 && born < t1 {
+            spawn_one(instance, around, basis, e, p, 1_000_000 + k, born, mut kept, mut dropped)
+        }
+    }
+}
+priv fn spawn_one<S: Surroundings>(
+    instance: Instance, around: S, basis: Basis, e: Emitter, p: PlayedSim, id: u64, born: f32, mut kept: Vec<Kept>,
+    mut dropped: u32,
+) {
+    if kept.len() >= p.most { dropped += 1; return }
+    let ago = (instance.age - born).max(0.0)
+    let origin = origin_then(instance, around, ago) ?? return
+    let rolls = Rolls { seed: instance.seed, salt: salt_of(p.index), id, laid: if e.even { p.burst } else { 0 } }
+    let (spot, v0) = born_at(instance, around, e, basis, p.scale, rolls, .None, ago)
+    kept.push(Kept { p: ig.render.VfxSimParticle {
+        id: id.to_u32(), born, life: e.life.pick(rolls.at(1)), position: origin.add(p.offset).add(spot), velocity: v0
+        rolls: [rolls.at(2), rolls.at(17), rolls.at(18), rolls.at(19), rolls.at(20), rolls.at(21)]
+    } })
+}
+
+/// Draws the simulated layer at `index` of `run` as `instance` is at its age: each particle where its last step left
+/// it, carried on to the age as a step would carry it, through the closed form's own drawing (its randomness the
+/// rolls of its birth), thinned to `keep`.
+priv fn draw_run<S: Surroundings>(
+    instance: Instance, around: S, index: u64, e: Emitter, placed: Placed, keep: f32, run: SimRun, mut out: Output,
+) {
+    let .Some(layer) = run.layers[index] else { return }
+    if e.held && instance.age > instance.until { return }
+    let pool = run.pools.get_view(index) ?? return
+    let at = run.tick.to_f32() * STEP
+    let left = (instance.age - at).max(0.0)
+    let grounded = Surroundings.grounded(around)
+    for k in pool.kept {
+        let q = k.p
+        if keep < 1.0 && q.rolls[0] >= keep { continue }
+        let a = instance.age - q.born
+        if a < 0.0 || a > q.ends() { continue }
+        // Carried on from its last step to the age (on a surface, by its velocity alone).
+        let p = q.position
+        let velocity = ig.math.Vec3.ZERO
+        if q.flags.state == .Flying {
+            let (air, pull) = layer.air(q.position, at)
+            let (to, v) = ig.render.flight(q.position, q.velocity, layer.gravity, layer.drag, air, pull, left)
+            p = to
+            velocity = v
+        } else if q.flags.state == .Sliding {
+            p = q.position.add(q.velocity.scale(left))
+            velocity = q.velocity
+        }
+        // Never under the ground.
+        if grounded {
+            let floor = Surroundings.height(around, p.x, p.z)
+            if floor.is_finite() && (p.y < floor || q.flags.state == .Sliding) { p.y = floor }
+        }
+        let seen = Seen {
+            p, velocity, a, u: q.u(a), size: q.rolls[1], spin: q.rolls[2], spin_rate: q.rolls[3], seed: q.rolls[4]
+            frame: q.rolls[5]
+        }
+        draw_particle(e, placed, keep, seen, mut out) { then => kept_path(pool, k, p, at, then) }
+    }
+}
+/// Where `k`, now at `p`, was when it was `then` seconds old, and how far it had travelled: between its last steps,
+/// `at` the age of the last.
+priv fn kept_path(pool: SimPool, k: Kept, p: ig.math.Vec3, at: f32, then: f32) -> Option<(ig.math.Vec3, f32)> {
+    let back = (at - (k.p.born + then)) / STEP
+    if back <= 0.0 { return .Some((p, k.p.travelled)) }
+    let i = back.floor().to_u64()
+    let f = back - i.to_f32()
+    let near = pool.ago(k, i)?
+    let far = pool.ago(k, i + 1) ?? near
+    .Some((near.at.scale(1.0 - f).add(far.at.scale(f)), near.travelled + (far.travelled - near.travelled) * f))
+}

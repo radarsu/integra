@@ -1,0 +1,371 @@
+/// The journal: everything that reached the client from its page, in order, so the very same client can live a
+/// session again, frame by frame, without the browser.
+///
+/// The flight log ([[Flight]]) says what the client saw; the journal says what it was given. A client is a function
+/// of its page: the clock, the controls, what the socket delivered, what the page's own scripts asked of it, what
+/// the workers handed back. Recorded at that boundary, nothing else is needed to run it again: the rules, the
+/// prediction, the camera and everything drawn are the client's own code, run on the same inputs.
+///
+/// **What is in it.** A header line (`"journal"`: [[JOURNAL_VERSION]], then the client's own fields), then lines in
+/// the order things happened, one JSON object each, its keys in order:
+///
+/// - **spans**, each one call into the client ([[Journal.begin]], [[Journal.end]]): `{"span": "new"}`,
+///   `{"span": "frame", "t": <ms>}`, `{"span": "call", "name", "args"}`. A span carries what the client read from the
+///   page while it ran (its *taps*, [[Journal.tap]]), each as `[call index, value]` and only when it differs from the
+///   value before, and, for frames, a `check` ([[Journal.check]]) the replay compares itself against;
+/// - **wire** lines, what a connection delivered: `{"wire": <connection>, "open": true}` ([[Journal.opened]]),
+///   `{"wire": n, "at": <ms>, "b": <base64>}` ([[Journal.delivered]]: its bytes as they came, before any decoding)
+///   and `{"wire": n, "close": <why>}` ([[Journal.closed]]);
+/// - **marks**: `{"mark": <kind>, "frame": n, ...}` ([[Journal.mark]]), the moments worth looking at.
+///
+/// **Where it goes.** To the server every so often, once signed in ([[Journal.take_upload]], [[Journal.uploaded]]):
+/// the page holds what has not gone yet, and stops recording if that grows past [[MAX_UNSENT_BYTES]] (a server that
+/// never takes it). A headless client's driver takes each line as it is written ([[Journal.take_written]]).
+///
+/// **Replaying** ([[Journal.replay]]) runs a fresh client on a page whose clock, controls, sockets and workers answer
+/// from the journal: every span is run again in order ([[Journal.enter]], [[Journal.leave]]), every tap answered with
+/// what the browser answered, every message delivered at the point it was delivered.
+///
+/// The journal is a value its client holds ([[Records]]) and hands to whatever reads the page.
+namespace ig.web
+
+pub const JOURNAL_VERSION: u64 = 1
+
+/// The most a page keeps that the server has not taken yet: past it the journal stops (a replay of a session needs
+/// all of it).
+pub const MAX_UNSENT_BYTES: u64 = 128 << 20
+
+/// The most sent in one upload.
+pub const MAX_UPLOAD_BYTES: u64 = 4 << 20
+
+/// What a client writes down as it runs: what it was given, what it saw, and what the load it is in costs.
+pub struct Records {
+    pub journal: Journal = Journal.new()
+    pub flight: Flight = Flight.new()
+    pub loads: Loads = Loads.new()
+}
+
+/// Where a recorded line goes.
+@derive(Copy, Eq)
+pub enum LinesTo {
+    /// Kept for the server ([[Journal.take_upload]]).
+    Server
+    /// Whoever drives the client takes it ([[Journal.take_written]]).
+    Driver
+}
+
+@derive(Copy, Eq)
+priv enum JournalMode { Off, Record, Replay }
+
+pub struct Journal {
+    priv mode: JournalMode
+    priv to: LinesTo
+    /// Lines the server has not taken, oldest first, and their bytes.
+    priv outbox: std.VecDeque<str>
+    priv outbox_bytes: u64
+    /// The bytes of the first of them on their way to the server, if an upload is.
+    priv in_flight: Option<u64>
+    /// Bytes the server has taken: where the next upload goes in its file.
+    priv sent: u64
+    /// Lines for the driver.
+    priv written: str
+    priv is_open: bool
+    priv kind: str
+    priv fields: std.json.ObjectBuilder
+    priv taps: Vec<Tap>
+    /// A tap's value while it is compared with its last.
+    priv said: std.json.Writer
+    priv frames: u64
+    priv connections: u32
+    /// The page whose journal is replayed.
+    priv page: Option<str>
+    /// The replay's own check of the frame just run.
+    priv checked: Option<std.json.Value>
+}
+
+/// One thing the client reads of its page, by name.
+priv struct Tap {
+    name: str
+    /// How often it was read in this span.
+    calls: u32
+    /// Its last value, as JSON; none before the first.
+    last: Vec<u8>
+    /// Recording: `[call index, value]` of each new value of this span. Replaying: what the span of the journal
+    /// holds.
+    news: Vec<(u32, std.json.Value)>
+}
+
+pub fn Journal.new() -> Journal {
+    Journal {
+        mode: .Off, to: .Server, outbox: std.VecDeque.new(), outbox_bytes: 0, in_flight: .None, sent: 0, written: ""
+        is_open: false, kind: "", fields: std.json.object(), taps: [], said: std.json.Writer.new(), frames: 0
+        connections: 0, page: .None, checked: .None
+    }
+}
+
+/// Records from here on, `header`'s fields in the header line.
+pub fn Journal.record(mut j: Journal, move header: std.json.Value, to: LinesTo) {
+    j = Journal.new()
+    j.mode = .Record
+    j.to = to
+    let line = std.json.object()
+    line.push("journal", count(JOURNAL_VERSION))
+    add_fields(mut line, header)
+    j.write(line_of(line.finish()))
+}
+
+/// Replays the journal of `page` from here on: taps answer from the spans the driver [[Journal.enter]]s.
+pub fn Journal.replay(mut j: Journal, move page: Option<str>) {
+    j = Journal.new()
+    j.mode = .Replay
+    j.page = page
+}
+
+pub fn Journal.is_recording(j: Journal) -> bool { j.mode == .Record }
+
+pub fn Journal.is_replaying(j: Journal) -> bool { j.mode == .Replay }
+
+/// Replaying: the page whose journal it is (the client keeps "its" journal as that page did).
+pub fn Journal.replayed_page(j: Journal) -> Option<view str> from { j } {
+    match j.page { .Some(page) => .Some(page), .None => .None }
+}
+
+priv fn Journal.write(mut j: Journal, move line: str) {
+    if j.to == .Driver {
+        j.written.push(line)
+        j.written.push("\n")
+        return
+    }
+    j.outbox_bytes += line.len() + 1
+    j.outbox.push_back(line)
+}
+
+/// The lines written since this was last called, for whoever drives the client ([[LinesTo.Driver]]).
+pub fn Journal.take_written(mut j: Journal) -> str { std.mem.replace(mut j.written, "") }
+
+// ---- Spans ----
+
+/// While recording, a call into the client is one span (`kind`: `new`, `frame`, `call`; `fields` such as the frame's
+/// time or the call's name and arguments, made only then), written by [[Journal.end]]. Whether this call opened it:
+/// one made while a span is open belongs to that. Replaying, spans are the driver's.
+pub fn Journal.begin(mut j: Journal, kind: str, fields: () -> std.json.Value) -> bool {
+    if j.mode != .Record || j.is_open { return false }
+    j.is_open = true
+    j.kind = kind.clone()
+    j.fields = fields_of(fields())
+    true
+}
+
+/// Writes the span, if `opened` says the caller's [[Journal.begin]] opened it.
+pub fn Journal.end(mut j: Journal, opened: bool) {
+    if !opened || j.mode != .Record || !j.is_open { return }
+    j.is_open = false
+    let line = std.json.object()
+    line.push("span", ig.kernel.json_str(j.kind))
+    if j.kind == "frame" {
+        line.push("f", count(j.frames))
+        j.frames += 1
+    }
+    add_fields(mut line, std.mem.replace(mut j.fields, std.json.object()).finish())
+    let taps = std.json.object()
+    let any = false
+    for i in 0..j.taps.len() {
+        j.taps[i].calls = 0
+        if j.taps[i].news.len() == 0 { continue }
+        any = true
+        let news: Vec<std.json.Value> = []
+        for (at, value) in std.mem.take(mut j.taps[i].news) {
+            news.push(ig.kernel.json_list([count(at.to_u64()), value.clone()]))
+        }
+        taps.push(j.taps[i].name, ig.kernel.json_list(news))
+    }
+    if any { line.push("tap", taps.finish()) }
+    j.write(line_of(line.finish()))
+}
+
+/// What the page answers to the client: `live()` while recording (and written into the open span when it differs
+/// from the last answer), the browser's answer while replaying (or the last one, unchanged since). Outside a span
+/// (between frames) it is only `live()`.
+pub fn Journal.tap<T: std.Json>(mut j: Journal, name: str, live: () -> T) -> T {
+    if !j.is_open || j.mode == .Off { return live() }
+    if j.mode == .Replay {
+        let at = j.tap_named(name)
+        if j.answered(at) {
+            let answer: Result<T, std.json.Bad> = try std.json.decode_bytes<T>(j.taps[at].last)
+            if move answer is .Ok(value) { return value }
+        }
+        return live()
+    }
+    let value = live()
+    j.said.clear()
+    j.said.value(value)
+    let at = j.tap_named(name)
+    j.told(at)
+    value
+}
+
+/// The place of tap `name`, made if there is none.
+priv fn Journal.tap_named(mut j: Journal, name: str) -> u64 {
+    for i in 0..j.taps.len() { if j.taps[i].name == name { return i } }
+    j.taps.push(Tap { name: name.clone(), calls: 0, last: [], news: [] })
+    j.taps.len() - 1
+}
+
+/// Recording: tap `at` said `said`.
+priv fn Journal.told(mut j: Journal, at: u64) {
+    let call = j.taps[at].calls
+    j.taps[at].calls += 1
+    if std.bytes.eq(j.taps[at].last, j.said.view_of()) { return }
+    let read: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(j.said.view_of())
+    let .Ok(value) = move read else { return }
+    j.taps[at].news.push((call, value))
+    j.taps[at].last.clear()
+    j.taps[at].last.push_bytes(j.said.view_of())
+}
+
+/// Replaying: tap `at` is read once more. Whether its `last` is an answer now.
+priv fn Journal.answered(mut j: Journal, at: u64) -> bool {
+    let call = j.taps[at].calls
+    j.taps[at].calls += 1
+    if j.taps[at].news.find_index({ one => one.0 == call }) is .Some(k) {
+        let text = j.taps[at].news[k].1.encode()
+        j.taps[at].last.clear()
+        j.taps[at].last.push_str(text)
+    }
+    j.taps[at].last.len() > 0
+}
+
+/// The frame's check: what the replay compares itself against (the tick, you and the camera).
+pub fn Journal.check(mut j: Journal, move value: std.json.Value) {
+    match j.mode {
+        .Record => if j.is_open { j.fields.push("check", value) },
+        .Replay => j.checked = .Some(value),
+        .Off => (),
+    }
+}
+
+/// Replaying: runs the span of journal line `line` next; its taps answer what the client reads.
+pub fn Journal.enter(mut j: Journal, line: std.json.Value) {
+    if j.mode != .Replay { return }
+    for i in 0..j.taps.len() {
+        j.taps[i].calls = 0
+        j.taps[i].news.clear()
+    }
+    if line.get_view("tap") is .Some(taps) && taps is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let at = j.tap_named(keys.get(i))
+            for k in 0..values.get(i).len() {
+                let .Some(answer) = values.get(i).at_view(k) else { continue }
+                let (.Some(call), .Some(value)) = (answer.at_view(0), answer.at_view(1)) else { continue }
+                let .Some(call) = call.as_u64() else { continue }
+                j.taps[at].news.push((call.to_u32(), value.to_owned()))
+            }
+        }
+    }
+    j.checked = .None
+    j.is_open = true
+}
+
+/// Replaying: the span entered is done; the replay's own check of it, if it was a frame.
+pub fn Journal.leave(mut j: Journal) -> Option<std.json.Value> {
+    if j.mode != .Replay || !j.is_open { return .None }
+    j.is_open = false
+    j.checked.take()
+}
+
+// ---- Connections and marks ----
+
+/// A new connection's number (the same, recording and replaying, as long as the client opens its connections at the
+/// same points).
+pub fn Journal.connection(mut j: Journal) -> u32 {
+    if j.mode == .Off { return 0 }
+    j.connections += 1
+    j.connections - 1
+}
+
+/// Connection `id` opened.
+pub fn Journal.opened(mut j: Journal, id: u32) {
+    if j.mode == .Record { j.write("{\"open\":true,\"wire\":$id}") }
+}
+
+/// Connection `id` delivered `bytes` at `at` (the page's clock, ms).
+pub fn Journal.delivered(mut j: Journal, id: u32, at: f64, bytes: [u8]) {
+    if j.mode != .Record { return }
+    j.write("{\"at\":${line_of(number(at))},\"b\":\"${std.enc.base64_str(bytes, .Standard)}\",\"wire\":$id}")
+}
+
+/// Connection `id` closed.
+pub fn Journal.closed(mut j: Journal, id: u32, why: str) {
+    if j.mode != .Record { return }
+    j.write("{\"close\":${std.json.encode(why)},\"wire\":$id}")
+}
+
+/// A moment worth looking at (`kind`: `mark` for the player's own, an anomaly's name), with `fields`.
+pub fn Journal.mark(mut j: Journal, kind: str, move fields: std.json.Value) {
+    if j.mode != .Record { return }
+    let line = std.json.object()
+    line.push("mark", ig.kernel.json_str(kind))
+    line.push("frame", count(j.frames))
+    add_fields(mut line, fields)
+    j.write(line_of(line.finish()))
+}
+
+// ---- The server ----
+
+/// Lines for the server's file, from byte `offset` of it on.
+@derive(Eq, Show)
+pub struct Upload { offset: u64, text: str }
+
+/// How an upload went.
+@derive(Eq)
+pub enum Uploaded {
+    /// Its lines are dropped.
+    Taken
+    /// Not taken, but worth trying again.
+    Retry
+    /// Refused for good: recording stops.
+    Refused(str)
+}
+
+/// The next upload, if one is due: the lines are at most about [[MAX_UPLOAD_BYTES]]. Nothing while one is on its way.
+pub fn Journal.take_upload(mut j: Journal) -> Option<Upload> {
+    if j.mode != .Record || j.in_flight is .Some(_) || j.outbox.is_empty() { return .None }
+    let text = ""
+    for i in 0..j.outbox.len() {
+        let .Some(line) = j.outbox.get(i) else { break }
+        if text.len() > 0 && text.len() + line.len() > MAX_UPLOAD_BYTES { break }
+        text.push(line)
+        text.push("\n")
+    }
+    j.in_flight = .Some(text.len())
+    .Some(Upload { offset: j.sent, text })
+}
+
+pub fn Journal.uploaded(mut j: Journal, outcome: Uploaded) {
+    if j.mode != .Record { return }
+    if j.in_flight.take() is .Some(bytes) {
+        match outcome {
+            .Taken => {
+                let left = bytes
+                while left > 0 && j.outbox.pop_front() is .Some(line) {
+                    left = left.saturating_sub(line.len() + 1)
+                    j.outbox_bytes -= line.len() + 1
+                }
+                j.sent += bytes
+            },
+            .Retry => (),
+            .Refused(_) => j.stop(),
+        }
+    }
+    let _ = j.overflowed()
+}
+
+/// Recording with nowhere to send it (never signed in, a server that does not take it): stops once it has grown past
+/// [[MAX_UNSENT_BYTES]]. Whether it stopped.
+pub fn Journal.overflowed(mut j: Journal) -> bool {
+    let over = j.mode == .Record && j.outbox_bytes > MAX_UNSENT_BYTES
+    if over { j.stop() }
+    over
+}
+
+priv fn Journal.stop(mut j: Journal) { j = Journal.new() }

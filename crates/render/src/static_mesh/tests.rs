@@ -56,6 +56,42 @@ fn a_merged_set_written_a_chunk_at_a_time_is_the_whole_set() {
     }
 }
 
+/// A set merged into one mesh is taken apart as soon as one of its instances is written that the
+/// merged mesh cannot draw: of another gloss, dissolving, or giving way to the subject. What was
+/// written is what is drawn.
+#[test]
+fn a_merged_set_is_taken_apart_for_an_instance_it_cannot_draw() {
+    let settings = crate::Settings { shadow_resolution: 64, image_samples: 1, ..crate::Settings::default() };
+    let Ok(mut renderer) = pollster::block_on(crate::Renderer::headless(8, 8, settings)) else { return };
+    let vertices: Vec<MeshVertex> = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        .map(|p| MeshVertex::new(p, [0.0, 0.0, 1.0], [0.5; 3]))
+        .into();
+    let mesh = renderer.upload_mesh(&vertices, &[0, 1, 2], Shading::Plain);
+    let at = |x: f32| MeshInstance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]],
+        color: [1.0; 4],
+    };
+    let glossier = MeshInstance { color: [1.0, 1.0, 1.0, 0.25], ..at(1.0) };
+    for (what, written, merged) in [
+        ("moved", at(3.0), true),
+        ("glossier", glossier, false),
+        ("dissolving", at(1.0).dissolved(0.5), false),
+        ("giving way", at(1.0).giving_way(), false),
+    ] {
+        let set = renderer.upload_mesh_instances(mesh, &[at(0.0), at(1.0), at(2.0)]);
+        let retained = |renderer: &crate::Renderer| {
+            let r = renderer.meshes.retained[set.0].as_ref().expect("kept");
+            (r.merged.is_some(), r.set.in_callers_order())
+        };
+        assert!(retained(&renderer).0, "alike, they are one mesh");
+        renderer.write_mesh_instances(set, 1, &[written]);
+        let (is_merged, data) = retained(&renderer);
+        assert_eq!(is_merged, merged, "one of them {what}");
+        assert_eq!(data[1].transform, written.transform, "one of them {what}");
+        renderer.remove_mesh_instances(set);
+    }
+}
+
 use super::*;
 
 /// What merging costs the CPU per vertex, packed and unpacked: [`write_merged`]'s work without

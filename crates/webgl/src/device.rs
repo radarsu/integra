@@ -430,16 +430,13 @@ impl Device {
                 rt.state.created_texture(raw);
                 rt.state.bind_texture(gl, SCRATCH_UNIT, target, raw);
                 unsafe {
-                    // Before the storage is defined: what cannot be filtered starts unfiltered.
-                    if matches!(
+                    // What cannot be filtered starts unfiltered: a texture with a filter it cannot
+                    // have reads as black, even where its texels are only loaded.
+                    if !matches!(
                         desc.format.sample_type(None, Some(shared.caps.features)),
-                        Some(
-                            wgpu::TextureSampleType::Float { filterable: false }
-                                | wgpu::TextureSampleType::Uint
-                                | wgpu::TextureSampleType::Sint
-                        )
+                        Some(wgpu::TextureSampleType::Float { filterable: true })
                     ) {
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+                        gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST_MIPMAP_NEAREST as i32);
                         gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
                     }
                     let levels = desc.mip_level_count as i32;
@@ -509,6 +506,7 @@ impl Device {
             stages.iter().map(|stage| stage.source.translation(stage, &layout)).collect::<Result<Vec<_>, _>>()?;
         let (vertex, instance_mask) = shader::vertex_layout(desc.vertex.buffers)?;
         let raster = shader::raster(desc);
+        shader::can_blend(&raster, shared.caps.downlevel.flags)?;
         let topology = conv::map_primitive_topology(desc.primitive.topology);
         shared.with(|gl, rt| {
             let program = shader::program(gl, rt, shared, translations, &layout)?;
@@ -624,18 +622,11 @@ fn execute_attach(gl: &glow::Context, point: u32, attachment: Attachment) {
             Attachment::Renderbuffer(raw) => {
                 gl.framebuffer_renderbuffer(glow::DRAW_FRAMEBUFFER, point, glow::RENDERBUFFER, Some(raw))
             }
-            Attachment::Texture { raw, target, level, layer } => match (target, layer) {
-                (glow::TEXTURE_CUBE_MAP, Some(face)) => gl.framebuffer_texture_2d(
-                    glow::DRAW_FRAMEBUFFER,
-                    point,
-                    glow::TEXTURE_CUBE_MAP_POSITIVE_X + face,
-                    Some(raw),
-                    level as i32,
-                ),
-                (_, Some(layer)) => {
+            Attachment::Texture { raw, target, level, layer } => match layer {
+                Some(layer) => {
                     gl.framebuffer_texture_layer(glow::DRAW_FRAMEBUFFER, point, Some(raw), level as i32, layer as i32)
                 }
-                (_, None) => gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, point, target, Some(raw), level as i32),
+                None => gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, point, target, Some(raw), level as i32),
             },
         }
     }
@@ -682,14 +673,17 @@ impl wgpu::custom::DeviceInterface for Device {
     ) -> wgpu::custom::DispatchBindGroupLayout {
         let mut entries = desc.entries.to_vec();
         entries.retain(|entry| {
-            let supported = !matches!(
-                entry.ty,
-                wgpu::BindingType::AccelerationStructure { .. } | wgpu::BindingType::ExternalTexture
-            );
-            if !supported {
-                self.0.report(unsupported("acceleration structure and external texture bindings"));
-            }
-            supported
+            let lacks = match entry.ty {
+                wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. }
+                | wgpu::BindingType::StorageTexture { .. } => "storage buffers and textures (WebGL2 has none)",
+                wgpu::BindingType::AccelerationStructure { .. } => "acceleration structures",
+                wgpu::BindingType::ExternalTexture => "external textures",
+                wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, .. }
+                | wgpu::BindingType::Sampler(_)
+                | wgpu::BindingType::Texture { .. } => return true,
+            };
+            self.0.report(format!("binding {}: {}", entry.binding, unsupported(lacks)));
+            false
         });
         entries.sort_by_key(|e| e.binding);
         wgpu::custom::DispatchBindGroupLayout::custom(BindGroupLayout { entries: entries.into() })
@@ -959,6 +953,9 @@ impl wgpu::custom::BufferInterface for Buffer {
 
 impl wgpu::custom::TextureInterface for Texture {
     fn create_view(&self, desc: &wgpu::TextureViewDescriptor<'_>) -> wgpu::custom::DispatchTextureView {
+        if let Some(wgpu::TextureViewDimension::Cube | wgpu::TextureViewDimension::CubeArray) = desc.dimension {
+            self.0.shared.report(unsupported("views of a texture's layers as a cube (they are an array)"));
+        }
         wgpu::custom::DispatchTextureView::custom(resource::create_view(&self.0, desc))
     }
 
@@ -1037,7 +1034,7 @@ impl wgpu::custom::QueueInterface for Queue {
         size: wgpu::Extent3d,
     ) {
         let inner = resource::api_texture(texture.texture);
-        let (raw, target) = match inner.raw_texture() {
+        let (raw, target) = match inner.transferable().and_then(|()| inner.raw_texture()) {
             Ok(texture) => texture,
             Err(error) => return self.0.report(error),
         };
@@ -1049,14 +1046,19 @@ impl wgpu::custom::QueueInterface for Queue {
             format: inner.format,
         };
         let size = crate::command::clamp(inner, texture.mip_level, texture.origin, size);
-        if let Some(blocks) = BlockLayout::new(inner.format, size, layout) {
-            let needed = blocks.offset + blocks.source_len();
-            if (data.len() as u64) < needed {
-                return self.0.report(format!(
-                    "integra-webgl: write_texture: {needed} bytes needed for the copy, {} given",
-                    data.len()
-                ));
-            }
+        let Some(blocks) = BlockLayout::new(inner.format, size, layout) else {
+            return self
+                .0
+                .report(format!("integra-webgl: write_texture into {:?} (no single copy aspect)", inner.format));
+        };
+        let needed = blocks.offset + blocks.source_len();
+        if (data.len() as u64) < needed {
+            return self.0.report(format!(
+                "integra-webgl: write_texture: {needed} bytes needed for the copy, {} given",
+                data.len()
+            ));
+        }
+        if inner.format.is_compressed() {
             let blocks_data = blocks.pack(data);
             return self.0.with(|gl, rt| {
                 rt.staging.fill(gl, &mut rt.state);
@@ -1076,22 +1078,20 @@ impl wgpu::custom::QueueInterface for Queue {
                 );
             });
         }
-        let Some(block) = inner.format.block_copy_size(None) else {
-            return self
-                .0
-                .report(format!("integra-webgl: write_texture into {:?} (no single copy aspect)", inner.format));
+        let block = blocks.block_bytes;
+        let packed;
+        let (bytes, layout) = if blocks.whole_rows() {
+            (&data[blocks.offset as usize..needed as usize], layout)
+        } else {
+            packed = blocks.pack(data);
+            (&packed[..], wgpu::TexelCopyBufferLayout::default())
         };
-        let bytes = &data[layout.offset as usize..];
-        // The bytes the write reads: whole rows and images but the last row's tail.
-        let row = layout.bytes_per_row.unwrap_or(size.width * block) as usize;
-        let rows = layout.rows_per_image.unwrap_or(size.height) as usize;
-        let read = row * (rows * (size.depth_or_array_layers as usize - 1) + size.height as usize - 1)
-            + (size.width * block) as usize;
         self.0.with(|gl, rt| {
-            let staging = (read > STAGE_ABOVE).then(|| rt.staging.take(gl, &mut rt.state, read as u64)).flatten();
+            let staging =
+                (bytes.len() > STAGE_ABOVE).then(|| rt.staging.take(gl, &mut rt.state, bytes.len() as u64)).flatten();
             if let Some(buffer) = staging {
-                // SAFETY: the staging buffer is bound for unpacking and holds `read` bytes.
-                unsafe { gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, &bytes[..read.min(bytes.len())]) };
+                // SAFETY: the staging buffer is bound for unpacking and holds as many bytes.
+                unsafe { gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, bytes) };
                 let desc = inner.desc;
                 rt.staging.fills.push(Fill { buffer, region, size, layout, block, desc });
                 return;

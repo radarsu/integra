@@ -1,0 +1,142 @@
+/// What messages cost and links carry over loopback with the cipher: the same as `../src/load.rs`, over `ig.cluster`.
+namespace cluster_load
+
+priv const KEY: str = "00112233445566778899aabbccddeeff0123456789abcdef0011223344556677"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        try {
+            if !peers_known()? {
+                std.sys.Stdio.write_out("the address of who dials is not known\n")?
+                return 2
+            }
+            messages()?
+            talk()?
+            0
+        } catch { _ => 1 }
+    }
+}
+
+/// Whether a door says who came, over IPv4 and over IPv6. Asked here since only a program with `ffi` in its manifest
+/// may ask.
+priv fn peers_known() -> bool needs { ig.cluster.LinkHost, std.os.Libc }
+    fails { std.sys.IoError, ig.cluster.KeyError } {
+    for door in [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] {
+        let links = ig.cluster.Links.open(ig.cluster.FleetKey.from_hex(KEY)?)?
+        defer links.shut()
+        let port = links.listen(door, ig.cluster.PEER_LINK)?
+        let ours = links.dial(ig.cluster.Endpoint { at: door.with_port(port) }, ig.cluster.PEER_LINK)
+        let events = ig.cluster.LinkEvents.new()
+        let is_known = false
+        for _ in 0..1_000u64 {
+            links.wait(mut events, 5_000_000)?
+            for event in events.list {
+                if event is .Opened { link } && link != ours { is_known = links.peer(link) == .Some(door.ip()) }
+            }
+            if is_known { break }
+        }
+        if !is_known { return false }
+    }
+    true
+}
+
+priv fn say(what: str, began: u64, times: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let each = (std.sys.Clock.now() - began).to_f64() / times.to_f64()
+    std.sys.Stdio.write_out("$what  ${each.round().to_u64()} ns\n")?
+}
+
+priv fn messages() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, ig.protocol.DecodeError } {
+    let record = ig.kernel.Record { bytes: [7u8 for _ in 0..200] }
+    let request: ig.cluster.ControlRequest = .Records {
+        writes: [
+            ig.cluster.RecordWrite {
+                identity: i, claim: ig.kernel.Epoch { raw: i }, seq: i, record: record.clone(), profile: .None,
+            } for i in 0..64u64
+        ],
+    }
+    let seen: u64 = 0
+    let began = std.sys.Clock.now()
+    for _ in 0..20_000u64 { seen += ig.protocol.encode(request).len() }
+    say("encode 64 records", began, 20_000)?
+    let bytes = ig.protocol.encode(request)
+    began = std.sys.Clock.now()
+    for _ in 0..20_000u64 {
+        if ig.protocol.decode<ig.cluster.ControlRequest>(bytes)? is .Records { writes } { seen += writes.len() }
+    }
+    say("decode 64 records", began, 20_000)?
+    if seen == 0 { std.sys.Stdio.write_out("nothing\n")? }
+}
+
+/// The other end of the link, on a thread of its own: answers each bot, takes the mail, until the link is over.
+priv fn echo(at: std.sync.Sink<u16>)
+    needs { ig.cluster.LinkHost } fails { std.sys.IoError, ig.cluster.KeyError, ig.cluster.LinkError } {
+    let links = ig.cluster.Links.open(ig.cluster.FleetKey.from_hex(KEY)?)?
+    defer links.shut()
+    let _ = at.send(links.listen(std.sys.SocketAddr.localhost(0), ig.cluster.PEER_LINK)?)
+    let events = ig.cluster.LinkEvents.new()
+    let taken: u64 = 0
+    loop {
+        links.wait(mut events, 1_000_000_000)?
+        for event in events.list {
+            match event {
+                .Call { call, body } => match links.read<ig.cluster.PeerRequest>(events, call.link, body) {
+                    .Some(.Bot { arrival, .. }) => links.reply(call, ig.cluster.PeerReply.NotAdmitted("$arrival"))?,
+                    _ => links.leave_unanswered(call)?,
+                },
+                .Notice { link, body } => match links.read<ig.cluster.PeerRequest>(events, link, body) {
+                    .Some(.Mail { body, .. }) => taken += body.raw.len(),
+                    _ => {},
+                },
+                .Closed { .. } => return,
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn talk() needs { ig.cluster.LinkHost, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, ig.cluster.KeyError, ig.cluster.LinkError } {
+    let ports: std.sync.Channel<u16> = std.sync.Channel.unbounded()
+    defer ports.release()
+    let at = ports.sink()
+    defer at.release()
+    scope {
+        let task = fork { let _: Option<()> = try echo(at) }
+        let port = (try ports.recv()).ok() ?? 0
+        let told: Option<()> = try tell(port)
+        std.tasks.Task.join_ok(move task)
+        if told is .None { std.sys.Stdio.write_out("the link failed\n")? }
+    }
+}
+
+priv fn ask(mut links: ig.cluster.Links, link: ig.cluster.LinkId, mut events: ig.cluster.LinkEvents)
+    needs { ig.cluster.LinkHost } fails { std.sys.IoError, ig.cluster.LinkError } {
+    let _ = links.call(link, ig.cluster.PeerRequest.Bot { to: "a", arrival: 1 })?
+    loop {
+        links.wait(mut events, 1_000_000_000)?
+        for event in events.list { if event is .Answer { .. } { return } }
+    }
+}
+
+priv fn tell(port: u16) needs { ig.cluster.LinkHost, std.sys.Stdio }
+    fails { std.sys.IoError, ig.cluster.KeyError, ig.cluster.LinkError } {
+    let links = ig.cluster.Links.open(ig.cluster.FleetKey.from_hex(KEY)?)?
+    defer links.shut()
+    let link = links.dial(ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(port) }, ig.cluster.PEER_LINK)
+    let events = ig.cluster.LinkEvents.new()
+    for _ in 0..2_000u64 { ask(mut links, link, mut events)? }
+    let began = std.sys.Clock.now()
+    for _ in 0..20_000u64 { ask(mut links, link, mut events)? }
+    say("a round trip", began, 20_000)?
+    // A tick's mail to a peer: 400 of 1000 bytes, then one answered call.
+    let letter = ig.protocol.Bytes { raw: [5u8 for _ in 0..1_000] }
+    let mail: ig.cluster.PeerRequest = .Mail { from: "a", to: "b", body: letter }
+    began = std.sys.Clock.now()
+    for _ in 0..500u64 {
+        for _ in 0..400u64 { links.notify(link, mail)? }
+        ask(mut links, link, mut events)?
+    }
+    let seconds = (std.sys.Clock.now() - began).to_f64() / 1e9
+    let rate = (500.0 * 400.0 * 1_000.0 / seconds / 1e6).round().to_u64()
+    std.sys.Stdio.write_out("mail  $rate MB/s\n")?
+}

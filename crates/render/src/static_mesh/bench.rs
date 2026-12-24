@@ -186,6 +186,7 @@ fn textured_vertex_gpu_cost() {
                 let Output::Image { texture } = &renderer.output else { unreachable!() };
                 let view = texture.create_view(&Default::default());
                 renderer.ensure_composites(IMAGE_FORMAT);
+                renderer.scene_key = None;
                 let plan = renderer.prepare(&frame, [0.0; 2], false, 1.0, true, false);
                 let mut encoder = renderer.device.create_command_encoder(&Default::default());
                 renderer.profiler.begin();

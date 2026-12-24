@@ -1,0 +1,391 @@
+/// A client on its way in, from its `Hello` to its seat.
+///
+/// Every connection must, in order: say `Hello` in time ([[Entry.greet]]: this protocol, this game, this schema, this
+/// data); sign in; play one of its account's characters (the one it names, one it makes, or the one the server picks:
+/// the one a match still holds, else the only one; where the game needs no look, an account with none gets one named
+/// after it), or be shown them and why its choice would not do; be routed: to a partition this node hosts, or makes for
+/// it, or to another node, which is asked to keep it a seat and its client told to go there; take a seat; and claim its
+/// character, which ends any other session of the account anywhere.
+///
+/// A ticket ([[ig.protocol.Auth.Ticket]]) this node issued says who plays whom in which partition: nothing more is asked.
+///
+/// An [[Entry]] asks nobody by itself: each [[Step]] says what is wanted next, and what came of it is told it. It never
+/// says who it is about to anyone but its client.
+namespace ig.server
+
+/// What a client must agree on with this server.
+@derive(Eq, Show)
+pub struct Terms { pub game: str, pub schema: u64, pub data: u64, pub max_characters: u32 }
+
+/// What the game says of what characters look like: whether each needs a look, and which it takes.
+pub struct Looks { is_required: bool = false, check: Option<fn(ig.kernel.Profile) -> Result<(), str>> = .None }
+
+pub fn Looks.of<S>(hosting: ig.kernel.Hosting<S>) -> Looks {
+    Looks { is_required: hosting.profile_required, check: hosting.check_profile }
+}
+
+/// Why it does not take `profile`.
+priv fn Looks.refuses(l: Looks, profile: ig.kernel.Profile) -> Option<str> {
+    if profile.is_none() {
+        return if l.is_required { .Some("a character needs a look: pick one first") } else { .None }
+    }
+    let .Some(check) = l.check else { return .None }
+    match check(profile) { .Ok(_) => .None, .Err(why) => .Some(why.clone()) }
+}
+
+/// Why a client is turned away, for it to know.
+@derive(Eq, Show)
+pub struct Turned { pub kind: ig.protocol.Refusal, pub reason: str }
+
+/// What a client on its way in needs next: each is answered once ([[Entry.answered]]).
+pub enum Step {
+    Ask(ig.cluster.ControlRequest)
+    Redeem(str)
+    Admit { location: ig.cluster.Location, traveller: ig.cluster.Traveller }
+    /// A free seat, any older session of its account here ended first ([[Entry.seated]]).
+    Sit
+    /// Its place in the simulation: [[Entry.joining]].
+    Join
+    /// It ends here: the last its client hears, and a line for the log.
+    Over { last: ig.protocol.ServerMsg, line: Option<str> }
+}
+
+/// What an [[Entry]] waits for.
+priv enum At {
+    Greeted(ig.protocol.Auth)
+    Admission(ig.cluster.Location)
+    Making
+    Deleting
+    Held
+    /// Its characters, and why its choice among them would not do.
+    Listing(str)
+    Routing
+    Founding
+    Claiming
+    Placed
+}
+
+pub struct Entry {
+    priv at: At
+    priv play: ig.protocol.Play
+    priv wanted: Option<str>
+    /// What it asks to found, and then what is made for it.
+    priv request: Option<str>
+    priv found: Option<ig.cluster.PartitionSpec> = .None
+    priv interval: u32
+    priv known: Vec<ig.kernel.ContentHash>
+    priv here: Here = nowhere()
+    /// Who it is, as far as that is known, and whether its record came with it: that is newer than the one kept.
+    pub who: Playing = nobody()
+    priv has_record: bool = false
+    priv kept: Vec<ig.cluster.Kept> = []
+    pub partition: str = ""
+}
+
+const USED_TICKET: str = "that ticket is used or expired: sign in again"
+priv const NO_SUCH: str = "that character no longer exists"
+priv const STRANGE: str = "the control plane answered something else"
+
+priv fn nowhere() -> Here {
+    Here { node: ig.cluster.NodeId { raw: 0 }, r#region: ig.cluster.Region { id: 0, name: "", latitude: 0, longitude: 0 } }
+}
+
+priv fn nobody() -> Playing {
+    Playing {
+        account: "", account_id: 0, token: "", admin: false, provisional: false, claim: ig.kernel.Epoch {}, name: "",
+        identity: 0, profile: ig.kernel.Profile {}, record: ig.kernel.Record {}, arrival: 0, origin: ig.kernel.Origin {},
+    }
+}
+
+priv fn turned(kind: ig.protocol.Refusal, reason: str) -> Step {
+    .Over { last: .Refused { kind, reason: reason.clone() }, line: .None }
+}
+
+/// The first `bytes` of a connection (`datagram`: said on their own, which a `Hello` never is), if `terms` let it in.
+pub fn Entry.greet<C: ig.kernel.Wire>(bytes: [u8], datagram: bool, terms: Terms) -> Entry fails { Turned } {
+    let ours = ig.protocol.PROTOCOL_VERSION
+    // A Hello of another protocol does not decode as this one's, but says which it speaks.
+    if !datagram && ig.protocol.hello_protocol(bytes) is .Some(theirs) && theirs != ours {
+        fail Turned { kind: .Incompatible, reason: "protocol $theirs, server speaks $ours: reload the page" }
+    }
+    let said: Option<ig.protocol.ClientMsg<C>> =
+        if datagram { .None } else { (try ig.protocol.decode<ig.protocol.ClientMsg<C>>(bytes)).ok() }
+    let .Some(.Hello { game, schema, data, auth, partition, play, found, state_interval, known, .. }) = move said else {
+        fail Turned { kind: .Misbehaved, reason: "expected Hello" }
+    }
+    let old: Option<str> = if game != terms.game {
+        .Some("game `$game`, server runs `${terms.game}`")
+    } else if schema != terms.schema {
+        .Some("client and server builds have different schemas; reload the page")
+    } else if data != terms.data {
+        .Some("the server's game data changed since this page loaded it; reload the page")
+    } else {
+        .None
+    }
+    if old is .Some(reason) { fail Turned { kind: .Incompatible, reason: reason.clone() } }
+    let bad = if (partition ?? "").len() > ig.protocol.PARTITION_NAME_LENGTH {
+        "that is no partition name"
+    } else if (found ?? "").len() > ig.protocol.MAX_FOUND_BYTES {
+        "that founding request is too long"
+    } else if state_interval == 0 || state_interval.to_u32() > ig.protocol.MAX_STATE_INTERVAL {
+        "that is no state interval"
+    } else if known.list.len() > ig.protocol.MAX_KNOWN_CONTENT {
+        "that lists too much content"
+    } else {
+        ""
+    }
+    if bad != "" { fail Turned { kind: .Misbehaved, reason: bad } }
+    Entry {
+        at: .Greeted(auth), play, wanted: partition, request: found, interval: state_interval.to_u32(), known: known.list,
+    }
+}
+
+/// It comes from `address`, to this node, once that is in the fleet.
+pub fn Entry.begin(mut e: Entry, here: Option<Here>, address: std.sys.IpAddr) -> Step {
+    let .Some(me) = here else {
+        return turned(.Full, "this server is still joining its fleet: try again in a moment")
+    }
+    e.here = me.clone()
+    e.who.origin = me.r#region.origin()
+    let .Greeted(auth) = std.mem.replace(mut e.at, .Placed) else { return .Sit }
+    if auth is .Ticket(ticket) { return .Redeem(ticket.clone()) }
+    e.at = .Greeted(.Provisional)
+    .Ask(.Authenticate { auth, address: ig.cluster.Address { of: address } })
+}
+
+/// What came of the last step.
+pub fn Entry.answered(mut e: Entry, move answer: Answer, looks: Looks, terms: Terms) -> Step {
+    match move answer {
+        .Redeemed(found) => match move found {
+            .Some((traveller, partition)) => {
+                e.carry(traveller)
+                e.partition = partition
+                .Sit
+            },
+            .None => turned(.Unauthorized, USED_TICKET),
+        },
+        .Admission(how) => e.admitted(how),
+        .Control(.Ok(reply)) => e.told(reply, looks, terms),
+        // Nobody to ask is as good as an answer that nothing can be done with.
+        .Control(.Err(why)) => e.told(.Error(why), looks, terms),
+        .Json { .. } => turned(.Full, STRANGE),
+    }
+}
+
+/// Nobody answered the last step in time.
+pub fn Entry.unanswered(mut e: Entry, looks: Looks, terms: Terms) -> Step {
+    match e.at {
+        .Admission(_) => e.admitted(.Err("it took too long to answer")),
+        .Placed => turned(.Unauthorized, USED_TICKET),
+        _ => e.told(.Error(TOO_LONG), looks, terms),
+    }
+}
+
+/// It has a seat.
+pub fn Entry.seated(mut e: Entry) -> Step {
+    e.at = .Claiming
+    .Ask(.Claim { account: e.who.account.clone(), character: e.who.identity, origin: e.who.origin })
+}
+
+/// What the simulation is to seat, as `session`. Its record goes along: it is asked for once.
+pub fn Entry.joining(mut e: Entry, session: u64) -> Joining {
+    let record = std.mem.take(mut e.who.record)
+    let who = e.who.clone()
+    who.record = record
+    Joining {
+        session, who, partition: e.partition.clone(), found: std.mem.take(mut e.found), wanted: e.interval,
+        known: std.mem.take(mut e.known),
+    }
+}
+
+/// Whether a place is made for it: it is waited for longer.
+pub fn Entry.founds(e: Entry) -> bool { e.found is .Some(_) }
+
+/// What its client hears first: it plays `actor` in `partition`.
+pub fn Entry.welcome(e: Entry, actor: ig.kernel.ActorId, partition: str, tick_hz: u32) -> ig.protocol.ServerMsg {
+    .Welcome {
+        actor, tick_hz, account: e.who.account.clone(), character: e.who.identity, name: e.who.name.clone(),
+        token: e.who.token.clone(), partition: partition.clone(), provisional: e.who.provisional,
+    }
+}
+
+// ---- what the control plane said ----
+
+priv fn Entry.told(mut e: Entry, move reply: ig.cluster.ControlReply, looks: Looks, terms: Terms) -> Step {
+    match std.mem.replace(mut e.at, .Placed) {
+        .Greeted(_) => match move reply {
+            .SignedIn(who) => {
+                let ig.cluster.SignedIn { id, name, token, admin, provisional, characters } = move who
+                e.who.account = name
+                e.who.account_id = id
+                e.who.token = token
+                e.who.admin = admin
+                e.who.provisional = provisional
+                e.kept = characters
+                e.choose_character(looks)
+            },
+            .Refused { kind, reason } => turned(kind, reason),
+            other => turned(.Unauthorized, said(other)),
+        },
+        .Making => match move reply { .Character(kept) => e.route(kept), other => e.list(said(other)) },
+        .Deleting => match move reply { .Ok => e.list(""), other => e.list(said(other)) },
+        .Held => {
+            let held: Option<u64> = match move reply { .Identity(held) => held, _ => .None }
+            if held is .Some(id) && e.ours(id) is .Some(kept) {
+                e.route(kept)
+            } else if e.kept.len() == 1 {
+                e.route(e.kept[0].clone())
+            } else if e.kept.len() == 0 && !looks.is_required {
+                e.make(e.who.account.clone(), ig.kernel.Profile {}, looks)
+            } else {
+                e.list("")
+            }
+        },
+        .Listing(why) => {
+            let kept: Vec<ig.cluster.Kept> = match move reply { .Characters(kept) => kept, _ => [] }
+            .Over {
+                last: .Characters {
+                    account: e.who.account.clone(), token: e.who.token.clone(), characters: [listed(one) for one in kept],
+                    max: terms.max_characters, why, provisional: e.who.provisional,
+                },
+                line: .None,
+            }
+        },
+        .Routing => match move reply {
+            .Routed(.Seat(location)) => e.place(location),
+            .Routed(.Found) => {
+                e.at = .Founding
+                .Ask(.Found {
+                    request: e.request.clone() ?? "", origin: e.here.r#region.origin(),
+                    founder: ig.cluster.Founder { account: e.who.account.clone(), identity: e.who.identity, name: e.who.name.clone() },
+                })
+            },
+            .Routed(.PlaceNeeded(why)) => e.place_needed(why),
+            .Routed(.Refused { kind, reason }) => turned(kind, reason),
+            other => turned(.Full, said(other)),
+        },
+        .Founding => match move reply {
+            .Chartered { spec, location } => {
+                if location.node == e.here.node { e.found = .Some(spec) }
+                e.place(location)
+            },
+            .PlaceNeeded(why) => e.place_needed(why),
+            other => turned(.Full, said(other)),
+        },
+        .Claiming => match move reply {
+            .Claimed(claimed) => {
+                e.who.claim = claimed.claim
+                if !e.has_record { e.who.record = claimed.record.clone() }
+                .Join
+            },
+            other => turned(.Unauthorized, said(other)),
+        },
+        .Admission(_) | .Placed => turned(.Full, STRANGE),
+    }
+}
+
+/// Why nothing can be done with `reply`.
+priv fn said(move reply: ig.cluster.ControlReply) -> str { match move reply { .Error(why) => why, _ => STRANGE } }
+
+/// Which character it plays: the one its `Hello` names, one it makes, or the one the server picks; else its account's
+/// characters, to choose from.
+priv fn Entry.choose_character(mut e: Entry, looks: Looks) -> Step {
+    match std.mem.replace(mut e.play, .List) {
+        .Character(id) => match e.ours(id) { .Some(kept) => e.route(kept), .None => e.list(NO_SUCH) },
+        .New { name, profile } => e.make(name, profile, looks),
+        .Delete(id) => if e.ours(id) is .Some(_) {
+            e.at = .Deleting
+            .Ask(.DeleteCharacter { account: e.who.account.clone(), character: id })
+        } else {
+            e.list(NO_SUCH)
+        },
+        .List => e.list(""),
+        .Auto => {
+            e.at = .Held
+            .Ask(.Held { identities: [kept.id for kept in e.kept] })
+        },
+    }
+}
+
+priv fn Entry.ours(e: Entry, id: u64) -> Option<ig.cluster.Kept> {
+    for kept in e.kept { if kept.id == id { return .Some(kept.clone()) } }
+    .None
+}
+
+/// Its characters as they stand now, to choose from; `why` its last choice would not do.
+priv fn Entry.list(mut e: Entry, why: str) -> Step {
+    e.at = .Listing(why.clone())
+    .Ask(.Characters { account: e.who.account.clone() })
+}
+
+priv fn listed(one: ig.cluster.Kept) -> ig.protocol.Character {
+    ig.protocol.Character {
+        id: one.id, name: one.name.clone(), profile: one.profile, record: one.record.clone(), home: one.home.clone(),
+        created: one.created, played: one.played,
+    }
+}
+
+/// Make a character called `name` that looks as `profile` says, with an empty record: the game checks the look, the
+/// control plane the name and how many there are.
+priv fn Entry.make(mut e: Entry, move name: str, profile: ig.kernel.Profile, looks: Looks) -> Step {
+    if looks.refuses(profile) is .Some(why) { return e.list(why) }
+    e.at = .Making
+    .Ask(.CreateCharacter { account: e.who.account.clone(), name, profile, record: ig.kernel.Record {} })
+}
+
+/// It plays `kept`: where?
+priv fn Entry.route(mut e: Entry, move kept: ig.cluster.Kept) -> Step {
+    let identity = kept.id
+    e.who.identity = identity
+    e.who.name = kept.name.clone()
+    e.who.profile = kept.profile
+    e.who.record = kept.record.clone()
+    e.at = .Routing
+    // A provisional account's character is seated where the control plane sees fit.
+    .Ask(.Route {
+        identity, kin: [one.id for one in e.kept if one.id != identity], wanted: e.wanted.clone(),
+        found: e.request is .Some(_), settle: e.who.provisional,
+    })
+}
+
+/// It plays at `location`: here, or on the node that keeps it a seat there.
+priv fn Entry.place(mut e: Entry, move location: ig.cluster.Location) -> Step {
+    if location.node == e.here.node {
+        e.partition = location.partition.clone()
+        return .Sit
+    }
+    let traveller = e.who.traveller(0)
+    e.at = .Admission(location.clone())
+    .Admit { location, traveller }
+}
+
+priv fn Entry.admitted(mut e: Entry, move how: Result<str, str>) -> Step {
+    let .Admission(location) = std.mem.replace(mut e.at, .Placed) else { return turned(.Full, STRANGE) }
+    let ig.cluster.Location { partition, node, url, .. } = move location
+    match move how {
+        .Ok(ticket) => {
+            let line = "`${e.who.account}` plays `$partition` on $node: sent there"
+            .Over { last: .Redirect { url, ticket, partition, token: e.who.token.clone() }, line: .Some(line) }
+        },
+        .Err(why) => turned(.Full, "`$partition` cannot take you now: $why"),
+    }
+}
+
+priv fn Entry.place_needed(e: Entry, move why: str) -> Step {
+    .Over {
+        last: .PlaceNeeded { account: e.who.account.clone(), character: e.who.identity, token: e.who.token.clone(), why },
+        line: .None,
+    }
+}
+
+/// It is `traveller`, whom a ticket admitted.
+priv fn Entry.carry(mut e: Entry, move traveller: ig.cluster.Traveller) {
+    let ig.cluster.Traveller {
+        account, account_id, token, admin, identity, name, profile, record, arrival, origin, provisional,
+    } = move traveller
+    e.has_record = true
+    e.who = Playing {
+        account, account_id, token, admin, provisional, claim: ig.kernel.Epoch {}, name, identity, profile, record,
+        arrival, origin,
+    }
+}

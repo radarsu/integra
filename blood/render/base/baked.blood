@@ -1,0 +1,148 @@
+/// What the scene's shaders read rather than work out, in one texture array (group 0, bindings 17 and 18): the
+/// noise lattice every procedural surface is drawn from (noise_baked.wgsl), and every shape a leaf card can
+/// have (leaf_cards.wgsl, leaf_bake.wgsl).
+///
+/// **The lattice** is two layers of 256² hashed values, written from the CPU when the renderer is made: an
+/// octave of noise loads one texel where hashing it took 8 rounds of integer multiplies, a cell pattern nine
+/// where it took 54. Surfaces interpolate between its points as they did, so they are as smooth and as crisp at
+/// any distance; their pattern repeats every 256 cells.
+///
+/// **The leaf cards** are 33 layers more, drawn with one pass a layer and level when the first foliage is
+/// uploaded: `LEAF_VARIANTS` shapes of broad leaves, as many of needles, the one blade; their coverage, shading
+/// and tone. A card's shape is a loop over its leaves, which every pass would otherwise run; the scene still
+/// traces it where a card is drawn larger than the bake, so it stays crisp. Each level is traced at its own
+/// texels' size and not filtered from the one above, which would thin a crown into a haze: far away leaves
+/// swell to close their gaps and needles merge into the spray, as traced ones do. Coverage ramps over a texel
+/// and a half round the edge, so what is read between texels puts the edge where tracing does.
+///
+/// One array and not one texture each: a layered scan's fragment stage already reads the 16 sampled textures
+/// WebGPU promises.
+namespace ig.render
+
+/// A side of every layer, texels, and the lattice's period (`NOISE_PERIOD`, `LEAF_SIZE` in the WGSL).
+pub const BAKED_SIZE: u32 = 256
+/// The lattice's layers, before the leaf cards'.
+pub const LATTICE_LAYERS: u32 = 2
+/// Shapes of each kind of card that has more than one.
+pub const LEAF_VARIANTS: u32 = 16
+/// Broad leaves' shapes, needles', the blade.
+pub const LEAF_LAYERS: u32 = 33
+/// Levels down to one texel.
+pub const LEAF_LEVELS: u32 = 9
+
+pub struct Baked {
+    view: ig.gpu.TextureView
+    sampler: ig.gpu.Sampler
+    /// Whether the leaf cards are there.
+    leaves: bool = false
+    priv held: Held
+}
+
+/// `leaves`: with the leaf cards from the start.
+pub fn Baked.new(mut core: Core, leaves: bool = false) -> Baked {
+    let held = Held {}
+    let view = baked_maps(mut held, mut core, leaves)
+    Baked { view, sampler: core.samplers.atlas, leaves, held }
+}
+
+/// The leaf cards drawn, if they were not: true if the array is another one now, and every group that binds it
+/// is made anew.
+pub fn Baked.need_leaves(mut baked: Baked, mut core: Core) -> bool {
+    if baked.leaves { return false }
+    baked.held.release(mut core)
+    baked.view = baked_maps(mut baked.held, mut core, true)
+    baked.leaves = true
+    true
+}
+
+/// Puts its bindings in a group 0's.
+pub fn Baked.bind(baked: Baked, mut entries: Vec<ig.gpu.BindEntry>) {
+    entries.push(view_at(17, baked.view))
+    entries.push(sampler_of(18, baked.sampler))
+}
+
+/// Group 0 of the passes that draw depth alone.
+pub fn Baked.depth_group(baked: Baked, mut core: Core, uniforms: Uniforms) -> ig.gpu.BindGroup {
+    let entries: Vec<ig.gpu.BindEntry> = []
+    uniforms.bind(mut entries)
+    baked.bind(mut entries)
+    core.group("view", .SceneDepth, entries)
+}
+
+pub fn Baked.walk(baked: Baked, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) { baked.held.walk(mut walk, gpu, .Tables) }
+
+/// The array: the lattice alone, or with the leaf cards after it.
+priv fn baked_maps(mut held: Held, mut core: Core, leaves: bool) -> ig.gpu.TextureView {
+    let maps = held.texture(mut core, .{
+        label: "baked maps", width: BAKED_SIZE, height: BAKED_SIZE
+        layers: LATTICE_LAYERS + if leaves { LEAF_LAYERS } else { 0 }, mips: if leaves { LEAF_LEVELS } else { 1 }
+        format: BAKED_FORMAT
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+            | ig.gpu.TextureUsage.RENDER_ATTACHMENT
+    })
+    core.write_texture(
+        .{ texture: maps.texture }, noise_lattice(), .{}
+        .{ width: BAKED_SIZE, height: BAKED_SIZE, layers: LATTICE_LAYERS },
+    )
+    if leaves { draw_leaf_cards(mut core, maps.texture) }
+    maps.view
+}
+
+priv fn draw_leaf_cards(mut core: Core, maps: ig.gpu.Texture) {
+    let pipeline = core.pipe(.LeafCards) ?? return
+    let encoder = core.gpu.encoder("leaf cards")
+    // (Let go once submitted: a pass names its view until then.)
+    let views: Vec<ig.gpu.TextureView> = []
+    for layer: u32 in 0..LEAF_LAYERS {
+        for level: u32 in 0..LEAF_LEVELS {
+            let view = core.gpu.create_view_of(maps, .{
+                dimension: .Some(.D2), base_mip: level, mips: .Some(1), base_layer: LATTICE_LAYERS + layer
+                layers: .Some(1)
+            })
+            let pass = encoder.render_pass(.{ label: "leaf card level", color: [.{ view, load: .Clear(.{}) }] })
+            pass.set_pipeline(pipeline)
+            // The vertices drawn name the layer and the level (leaf_bake.wgsl).
+            pass.draw(3, 1, 3 * (layer * LEAF_LEVELS + level))
+            pass.end(mut encoder)
+            views.push(view)
+        }
+    }
+    core.gpu.submit(move encoder)
+    for view in views { core.gpu.release(view) }
+}
+
+/// A number well mixed from another (PCG's output, as common.wgsl's).
+@inline
+pub fn pcg(v: u32) -> u32 {
+    let state = v.wrapping_mul(747796405).wrapping_add(2891336453)
+    let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737)
+    (word >> 22) ^ word
+}
+
+/// A lattice point's value (common.wgsl `hash2`), 8 bits of it.
+priv fn lattice_value(x: u32, y: u32) -> u8 { (pcg(x.wrapping_add(pcg(y.wrapping_add(0x9E37_79B9)))) >> 24).to_u8() }
+
+/// The lattice's two layers: at each point the values at it, one along x, one along y and one along both (round
+/// the edges, so it repeats); then a cell's centre and its id (`cell_site`).
+priv fn noise_lattice() -> Vec<u8> {
+    let texels: Vec<u8> = []
+    for y: u32 in 0..BAKED_SIZE {
+        for x: u32 in 0..BAKED_SIZE {
+            let right = (x + 1) % BAKED_SIZE
+            let down = (y + 1) % BAKED_SIZE
+            texels.push(lattice_value(x, y))
+            texels.push(lattice_value(right, y))
+            texels.push(lattice_value(x, down))
+            texels.push(lattice_value(right, down))
+        }
+    }
+    for y: u32 in 0..BAKED_SIZE {
+        for x: u32 in 0..BAKED_SIZE {
+            texels.push(lattice_value(x, y))
+            texels.push(lattice_value(x + 91, y + 37))
+            texels.push(lattice_value(x + 13, y + 71))
+            texels.push(255)
+        }
+    }
+    texels
+}

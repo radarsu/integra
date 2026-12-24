@@ -1,0 +1,643 @@
+/// Dynamic resolution: the scene's resolution per side follows what the frames cost, so a GPU that cannot keep up draws
+/// fewer pixels rather than fewer frames, and one with room draws the preset's own ([[Resolution]]). Pure: no clock, no
+/// I/O, nothing allocated after it is made. The page hands it every frame it shows (when, what the page's thread spent
+/// on it, the GPU time of a frame whose timestamps came back with it), and applies a [[Rescale]] when one comes back.
+///
+/// **What it decides on.** Never one frame: every second ([[SECOND_MS]]) the frames of the second are taken together,
+/// by their median and their 90th percentile, and a frame whose gap was a hitch (more than [[HITCH]] times the median:
+/// a load, a shader compiled) is left out of the pace; a second mostly made of hitches says nothing, and a gap longer
+/// than [[PAUSE_MS]] (a hidden tab, a long load) is no frame at all: the second is dropped and the next one waits a
+/// moment ([[RESUME_MS]]). The figure for the GPU's load is:
+///
+/// - **with timestamps** (WebGPU's `timestamp-query`): the median GPU time, or the 90th percentile eased by [[SPIKE]]
+///   where the heavy frames stand out;
+/// - **without** (WebGL2, an adapter without timestamps): worked out from the frames' gaps. A frame waits for the
+///   slower of the page's thread and the GPU, and for the display. Frames that come no slower than the display's
+///   refresh (within [[LATE]]) say only that the GPU kept up: its load is unknown, and taken as [[ASSUMED]] of the pace
+///   to climb by (at the pace, so no room, where they still miss a beat now and then: a pace over [[TIGHT]] of the
+///   beat). Frames that come late while the page's own work explains less than [[OWN]] of the pace waited for something
+///   else: the GPU, it is taken, at the pace (the mean gap, which a GPU a little over its budget shows where a median
+///   rounds it to the display's beat). Late frames the page's own work explains (its 90th percentile, rounded up to the
+///   display's beat) are the CPU's, and say nothing of the GPU. A step down so decided goes at most [[GAPS_RUNGS]]
+///   rungs unless the frames take over twice their budget, and whether it helped tells the rest (below).
+///
+/// **What a frame may cost** (its budget): the display's period, measured: [[BASE_HZ]]'s until frames come faster, then
+/// the shortest steady gap between frames (the 10th percentile of a second, over every second the page was shown, menus
+/// and loading screens too); slower again only on evidence (frames that had room by the timestamps and still came no
+/// faster, or a step down that changed nothing of frames steadily slower than thought). It is never chased at the cost
+/// of more than [[FAST_RUNGS]] steps of resolution: a display faster than [[BASE_HZ]] whose rate needs more is held to
+/// `BASE_HZ` (a 144 Hz display on a GPU that draws 100 frames keeps the preset's resolution; one that would need two
+/// steps less for its 144 gets them). And never less than the page's own work takes: a slow CPU is no reason to draw
+/// fewer pixels.
+///
+/// **What a scale costs**: a frame's GPU time is a fixed part (shadows, culling, simulations, the upscale and the HUD
+/// at the screen's size) and a part that follows the area drawn, `cost(s) = fixed + area × s²`. Their ratio starts at
+/// [[AREA_PRIOR]] of a frame at the screen's own resolution being the area's and is learned from each step taken (the
+/// figures before and after), within [[AREA_LEAST]] and [[AREA_MOST]], and drifts back towards the prior over
+/// [[DOUBT_S]].
+///
+/// **What it does.** Scales are rungs from the preset's own (the ceiling, never exceeded) down by [[RUNG]] per side to
+/// the renderer's least (never below). Two slow seconds in a row (the figure over [[FULL]] of the budget) go straight
+/// down to the largest rung predicted to cost at most [[GOOD]] of it; where none does, to the largest within the
+/// budget, else within [[NEAR_LEAST]] of what the least would cost; not at all if that saves less than [[WORTH]] of the
+/// frame. The first second after a step judges it. A step down that saved less than [[HELPED]] of what was predicted
+/// did not help (the frames waited for something else) and is undone at once (`NoHelp`); what it showed of the area's
+/// share is taken whole, so it is not tried again until that wears off, four times slower after each. Measured by
+/// timestamps, a step down that went further than it had to comes back up at once to the rung that is enough.
+///
+/// Up after quiet seconds in a row, each with a rung above predicted within [[GOOD]] of the budget, to the largest such
+/// rung (one rung at a time where the load is assumed). How many is the patience: [[PATIENCE]] at first, at least
+/// [[PATIENCE_GROWTH]] times that after a step down. A climb is on trial for [[TRIAL_MS]]: one slow second takes it
+/// back down to where it came from, and the next climb waits [[PATIENCE_GROWTH]] times the longest it has waited (at
+/// most [[MOST_PATIENCE]]); a climb that holds through its trial waits only [[PATIENCE]] again. Where the rung it last
+/// stepped down to is predicted to cost less than [[BETTER]] of what it measured there just after (a hard place left),
+/// all that waiting is forgotten. [[Resolution.restart]] (a changed preset, a manual setting) starts afresh at the
+/// ceiling, the display's refresh kept. So a machine that cannot hold the preset's own settles after a step or two, and
+/// tries again rarely (in the simulations of the tests, at most three changes in ten minutes with timestamps; without
+/// them a few climbs on trial, ever further apart).
+namespace ig.web
+
+/// How long frames are gathered before each decision, ms.
+pub const SECOND_MS: f64 = 1000.0
+/// The most frames a second keeps (a faster display closes its second early).
+priv const MOST_FRAMES: u64 = 512
+/// The fewest frames a second decides on, and measures the display's refresh by.
+priv const LEAST_FRAMES: u64 = 8
+priv const REFRESH_FRAMES: u64 = 20
+/// A gap longer than this is no frame but a pause (a hidden tab, a long load), ms.
+pub const PAUSE_MS: f64 = 250.0
+/// A gap over this many times its second's median is a hitch, left out of the pace...
+pub const HITCH: f32 = 3.0
+/// ...and a second whose hitches took more than this share of it says nothing.
+priv const HITCHED: f32 = 0.25
+/// After a change, frames are not counted for this long (ms) and this many frames: the targets are made anew, and
+/// timestamps of frames drawn before it are still coming back.
+priv const SETTLE_MS: f64 = 300.0
+priv const SETTLE_FRAMES: u32 = 6
+/// After a pause, or when play becomes the page's again, ms.
+pub const RESUME_MS: f64 = 1000.0
+
+/// Over this share of its budget a frame is slow...
+pub const FULL: f32 = 0.90
+/// ...and a change aims at most at this share, or the next heavy moment is too much again.
+pub const GOOD: f32 = 0.80
+/// The 90th percentile of the GPU's times, eased by this, stands for the load where the heavy frames stand out from the
+/// median.
+pub const SPIKE: f32 = 0.85
+/// Slow seconds in a row before a step down: one alone is a moment (something loading), but enough to undo a climb on
+/// trial.
+pub const SLOW_SECONDS: u32 = 2
+/// Quiet seconds (each with room for the climb) before a climb...
+pub const PATIENCE: u32 = 6
+/// ...how many times longer after a step down, and again after each climb that failed (from the longest it waited since
+/// the place was last a better one), at most [[MOST_PATIENCE]].
+pub const PATIENCE_GROWTH: u32 = 4
+pub const MOST_PATIENCE: u32 = 240
+/// A climb followed by a step down within this long failed (ms); one that held so long holds: the next climb waits only
+/// [[PATIENCE]].
+pub const TRIAL_MS: f64 = 20000.0
+/// A place where the rung it stepped down to costs less than this share of what it cost then is a better one:
+/// everything learned of waiting is forgotten.
+pub const BETTER: f32 = 0.5
+/// Each rung's scale per side, as a share of the one above (about 85% of its pixels).
+pub const RUNG: f32 = 0.92
+/// The most rungs.
+priv const RUNGS: u64 = 24
+/// The last rung above the least is at least this much above it (no sliver of a step).
+priv const LAST_RUNG: f32 = 1.04
+/// A step down saving less than this share of the frame is not worth being seen.
+pub const WORTH: f32 = 0.08
+/// Where no rung meets the budget: the largest within this much of what the least would cost.
+pub const NEAR_LEAST: f32 = 1.1
+
+/// The share of a frame's GPU time at the screen's own resolution that follows the area, at first...
+pub const AREA_PRIOR: f32 = 0.65
+/// ...and as learned, at least and at most.
+pub const AREA_LEAST: f32 = 0.15
+pub const AREA_MOST: f32 = 0.95
+/// How far one step's evidence moves what was learned (in the ratio's logarithm).
+priv const LEARN: f32 = 0.5
+/// What was learned drifts back to the prior over this many seconds, four times longer after each step down that did
+/// not help, at most [[MOST_DOUBT_S]].
+pub const DOUBT_S: f32 = 60.0
+priv const DOUBT_GROWTH: f32 = 4.0
+pub const MOST_DOUBT_S: f32 = 600.0
+/// A step down that saved less than this share of what was predicted did not help.
+pub const HELPED: f32 = 1.0 / 3.0
+
+/// Without timestamps: frames slower than the display's refresh by more than this are late...
+pub const LATE: f32 = 1.05
+/// ...unless the page's own work explains them: its 90th percentile taken as this share of the page's frame (the
+/// browser's own work is the rest), rounded up to the display's beat...
+pub const OWN: f32 = 0.85
+/// ...and frames on time leave the GPU's load unknown: taken as this share of their pace, unless they still miss a beat
+/// now and then (their pace over [[TIGHT]] of the display's): then at their pace, which leaves no room to climb.
+pub const ASSUMED: f32 = 0.5
+pub const TIGHT: f32 = 1.02
+/// A step down on a load so worked out goes at most this many rungs, unless the frames take over twice their budget.
+pub const GAPS_RUNGS: u64 = 2
+
+/// The rate held to where the display's own would cost too much resolution, Hz...
+pub const BASE_HZ: f32 = 60.0
+priv const BASE_MS: f32 = 1000.0 / BASE_HZ
+/// ...which is when it needs more than this many rungs below the ceiling (one more to keep it).
+pub const FAST_RUNGS: u64 = 2
+/// The fastest display believed, ms a frame.
+priv const FASTEST_REFRESH_MS: f32 = 2.0
+/// A second whose frames came this much slower than the refresh while they had room...
+priv const SLOWER_DISPLAY: f32 = 1.15
+/// ...this many seconds in a row, and the display is a slower one (timestamps only)...
+priv const RAISE_SECONDS: u32 = 5
+/// ...room being GPU and own work under this share of the gap.
+priv const ROOM: f32 = 0.5
+
+/// Why the scale changed.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RescaleWhy {
+    /// Two slow seconds: the GPU over its budget.
+    Slow
+    /// Quiet seconds with room for a larger picture.
+    Room
+    /// A step down that did not make the frames faster, undone.
+    NoHelp
+}
+
+/// As the flight log says it.
+pub fn RescaleWhy.name(w: RescaleWhy) -> str { match w { .Slow => "slow", .Room => "room", .NoHelp => "no help" } }
+
+/// Where the figure for the GPU's load came from.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LoadClock {
+    /// The GPU's own timestamps.
+    Gpu
+    /// Worked out from the frames' gaps and the page's own work.
+    Gaps
+}
+
+/// A change of scale, and the second it was decided on: what a report shows of why the picture went soft (or sharp
+/// again).
+@derive(Copy, Eq, std.Json)
+pub struct Rescale {
+    from: f32
+    to: f32
+    why: RescaleWhy
+    clock: LoadClock
+    /// The figure for the GPU's load, ms (none: unknown, frames on time without timestamps).
+    gpu_ms: Option<f32>
+    /// The frames' pace (mean gap, hitches left out), and the page's own work (median), ms.
+    frame_ms: f32
+    work_ms: f32
+    /// What a frame may cost, and the display's refresh as measured, ms.
+    budget_ms: f32
+    refresh_ms: f32
+    /// The share of the GPU's time at the ceiling that follows the area, as learned.
+    area: f32
+    /// Quiet seconds a climb waits for now.
+    patience: u32
+}
+
+/// A second's figures.
+@derive(Copy)
+priv struct Figures {
+    /// The shortest steady gap (10th percentile of every frame's).
+    fastest: f32
+    /// The mean gap, hitches left out.
+    pace: f32
+    /// The page's own work: median and 90th percentile.
+    work: f32
+    work_high: f32
+    /// The GPU's times: median and 90th percentile (none without enough of them).
+    gpu: Option<(f32, f32)>
+}
+
+/// The GPU's load in a second: measured or worked out (none: unknown), what to climb by, and where it came from.
+@derive(Copy)
+priv struct GpuLoad { cost: Option<f32>, climb: f32, clock: LoadClock }
+
+/// The frames of the second being gathered. Those that count towards a decision are kept apart from the gaps of all of
+/// them, which say how fast the display is.
+priv struct Second {
+    start_ms: f64 = 0.0
+    gaps: Vec<f32>
+    counted: Vec<f32>
+    work: Vec<f32>
+    /// Those that came back with timestamps.
+    gpu: Vec<f32>
+}
+
+priv fn Second.start(mut w: Second, now_ms: f64) {
+    w.start_ms = now_ms
+    w.gaps.clear()
+    w.counted.clear()
+    w.work.clear()
+    w.gpu.clear()
+}
+
+/// The `q` (0..1) of `sorted`, which is not empty.
+priv fn quantile(sorted: [f32], q: f32) -> f32 { sorted[((sorted.len() - 1).to_f32() * q).round().to_u64()] }
+
+/// The display's shortest steady gap over every frame of the second.
+priv fn Second.fastest(mut w: Second) -> Option<f32> {
+    if w.gaps.len() < REFRESH_FRAMES { return .None }
+    w.gaps.sort_unstable()
+    .Some(quantile(w.gaps, 0.1))
+}
+
+/// The second's figures over its counted frames; none where they say nothing. Its lists are sorted from then on.
+priv fn Second.figures(mut w: Second, fastest: f32) -> Option<Figures> {
+    let counted = w.counted.len()
+    if counted < LEAST_FRAMES { return .None }
+    let all_ms: f32 = 0.0
+    for gap in w.counted { all_ms += gap }
+    w.gaps.clear()
+    for gap in w.counted { w.gaps.push(gap) }
+    w.gaps.sort_unstable()
+    let median = quantile(w.gaps, 0.5)
+    let (kept, kept_ms): (u32, f32) = (0, 0.0)
+    for gap in w.counted {
+        if gap <= HITCH * median {
+            kept += 1
+            kept_ms += gap
+        }
+    }
+    if all_ms - kept_ms > HITCHED * all_ms { return .None }
+    if w.work.is_empty() { return .None }
+    w.work.sort_unstable()
+    let gpu: Option<(f32, f32)> = .None
+    if w.gpu.len() >= LEAST_FRAMES / 2 && w.gpu.len() * 4 >= counted {
+        w.gpu.sort_unstable()
+        gpu = .Some((quantile(w.gpu, 0.5), quantile(w.gpu, 0.9)))
+    }
+    let (work, work_high) = (quantile(w.work, 0.5), quantile(w.work, 0.9))
+    .Some(Figures { fastest, pace: kept_ms / kept.to_f32(), work, work_high, gpu })
+}
+
+/// A step taken, judged by the first second after it.
+@derive(Copy)
+priv struct Tried {
+    from: u64
+    to: u64
+    why: RescaleWhy
+    clock: LoadClock
+    /// The load before it (none: unknown), and what it was predicted to be after.
+    cost: Option<f32>
+    predicted: f32
+    /// The display's shortest gap before it.
+    fastest: f32
+}
+
+/// A climb, until it held or failed.
+@derive(Copy)
+priv struct Climb { at: f64, from: u64 }
+
+/// The scene's resolution under dynamic resolution.
+pub struct Resolution {
+    priv least: f32
+    priv rungs: Vec<f32>
+    priv rung: u64 = 0
+    /// The area's part of a frame over its fixed part, at scale 1 (`cost(s) ∝ 1 + area × s²`).
+    priv area: f32
+    priv doubt_s: f32 = DOUBT_S
+    /// The display's refresh as measured, ms a frame: [[BASE_HZ]]'s until frames come faster, slower only on evidence.
+    refresh_ms: f32 = BASE_MS
+    priv raising: u32 = 0
+    /// Chasing the display's own refresh (above [[BASE_HZ]]).
+    priv is_fast: bool = false
+    priv last_ms: Option<f64> = .None
+    /// The frame whose timestamps came back last.
+    priv timed: Option<u64> = .None
+    priv is_steering: bool = false
+    priv settle_until: f64 = 0.0
+    priv since_change: u32 = 0
+    /// Slow seconds in a row, and quiet ones.
+    priv slow: u32 = 0
+    priv quiet: u32 = 0
+    priv patience: u32 = PATIENCE
+    /// The longest patience since the place was last a better one: what a failed climb grows.
+    priv most: u32 = PATIENCE
+    priv climb: Option<Climb> = .None
+    /// The rung it last stepped down to and what a frame cost there then, measured.
+    priv hard: Option<(u64, f32)> = .None
+    priv step: Option<Tried> = .None
+    priv second: Second
+}
+
+/// Between the renderer's least scale and the preset's own (`ceiling`), at the ceiling.
+pub fn Resolution.new(least: f32, ceiling: f32) -> Resolution {
+    let second = Second {
+        gaps: Vec.with_capacity(MOST_FRAMES), counted: Vec.with_capacity(MOST_FRAMES),
+        work: Vec.with_capacity(MOST_FRAMES), gpu: Vec.with_capacity(MOST_FRAMES),
+    }
+    let sound: f32 = if least.is_finite() && least > 0.0 { least } else { 1.0 }
+    let r = Resolution { least: sound, rungs: Vec.with_capacity(RUNGS), area: area_prior(), second }
+    r.restart(ceiling)
+    r
+}
+
+/// Start afresh at `ceiling` (a changed preset, a manual setting): everything learned of the frames' cost forgotten,
+/// the display's refresh kept.
+pub fn Resolution.restart(mut r: Resolution, ceiling: f32) {
+    let scale = if ceiling.is_finite() && ceiling > r.least { ceiling } else { r.least }
+    r.rungs.clear()
+    while r.rungs.len() < RUNGS - 1 && scale >= r.least * LAST_RUNG {
+        r.rungs.push(scale)
+        scale *= RUNG
+    }
+    r.rungs.push(r.least)
+    r.rung = 0
+    r.area = area_prior()
+    r.doubt_s = DOUBT_S
+    r.is_fast = false
+    r.no_streak()
+    r.patience = PATIENCE
+    r.most = PATIENCE
+    r.climb = .None
+    r.hard = .None
+    r.step = .None
+    r.is_steering = false
+    if r.last_ms is .Some(now) { r.second.start(now) }
+}
+
+/// The scale the scene is drawn at now, per side.
+pub fn Resolution.scale(r: Resolution) -> f32 { r.rungs[r.rung] }
+
+/// A frame the page showed at `now_ms` (its clock; hand none of a hidden page's): what the page's thread spent on it
+/// (`work_ms`), the GPU time of a frame whose timestamps came back with it (`gpu`: its number and ms; the same frame
+/// again counts once), and whether it is one of play the resolution steers by (`is_play`: Auto on, nothing over the
+/// game). A change of scale, when it decides one.
+pub fn Resolution.frame(
+    mut r: Resolution, now_ms: f64, work_ms: f64, gpu: Option<(u64, f64)>, is_play: bool
+) -> Option<Rescale> {
+    let gpu_ms: f32 = 0.0
+    if gpu is .Some(timed) && r.timed != .Some(timed.0) {
+        r.timed = .Some(timed.0)
+        gpu_ms = timed.1.to_f32()
+    }
+    if !now_ms.is_finite() { return .None }
+    let last = std.mem.replace(mut r.last_ms, .Some(now_ms))
+    let .Some(last) = last else {
+        r.second.start(now_ms)
+        return .None
+    }
+    let gap = now_ms - last
+    if gap == 0.0 { return .None }
+    if !(gap >= 0.0 && gap <= PAUSE_MS) {
+        // A pause, or a clock set back: the second gathered says nothing, and the next waits a moment.
+        r.second.start(now_ms)
+        r.calm(now_ms)
+        return .None
+    }
+    if is_play != r.is_steering {
+        r.is_steering = is_play
+        r.calm(now_ms)
+    }
+    r.since_change = r.since_change.saturating_add(1)
+    r.second.gaps.push(gap.to_f32())
+    if is_play && now_ms >= r.settle_until && r.since_change >= SETTLE_FRAMES {
+        r.second.counted.push(gap.to_f32())
+        let work: f32 = if work_ms.is_finite() && work_ms > 0.0 { work_ms.to_f32() } else { 0.0 }
+        if work.is_finite() { r.second.work.push(work) }
+        if gpu_ms.is_finite() && gpu_ms > 0.0 { r.second.gpu.push(gpu_ms) }
+    }
+    let frames = r.second.gaps.len()
+    if (now_ms - r.second.start_ms < SECOND_MS || frames < LEAST_FRAMES) && frames < MOST_FRAMES { return .None }
+    let change = r.close(now_ms)
+    r.second.start(now_ms)
+    change
+}
+
+/// Neither slow seconds in a row nor quiet ones.
+priv fn Resolution.no_streak(mut r: Resolution) {
+    r.slow = 0
+    r.quiet = 0
+}
+
+/// Play stopped or started being what is steered by: nothing gathered so far counts.
+priv fn Resolution.calm(mut r: Resolution, now_ms: f64) {
+    r.no_streak()
+    r.settle_until = now_ms + RESUME_MS
+}
+
+priv fn Resolution.close(mut r: Resolution, now_ms: f64) -> Option<Rescale> {
+    let fastest = r.second.fastest()
+    if fastest is .Some(gap) { r.refresh_ms = std.f32.min(r.refresh_ms, std.f32.max(gap, FASTEST_REFRESH_MS)) }
+    let figures = r.second.figures(fastest ?? r.refresh_ms)
+    let .Some(figures) = figures else {
+        // A second of hitches (something loading): no streak runs through it.
+        if r.is_steering && now_ms >= r.settle_until { r.no_streak() }
+        return .None
+    }
+    r.decide(now_ms, figures)
+}
+
+/// The GPU's load in a second.
+priv fn Resolution.load(r: Resolution, f: Figures) -> GpuLoad {
+    if f.gpu is .Some(gpu) {
+        let load = std.f32.max(gpu.0, gpu.1 * SPIKE)
+        return GpuLoad { cost: .Some(load), climb: load, clock: .Gpu }
+    }
+    let beats = std.f32.max((f.work_high / OWN / r.refresh_ms).ceil(), 1.0)
+    let own = std.f32.max(beats * r.refresh_ms, r.refresh_ms)
+    let climb = if f.pace > TIGHT * own { f.pace } else { ASSUMED * f.pace }
+    GpuLoad { cost: if f.pace > LATE * own { .Some(f.pace) } else { .None }, climb, clock: .Gaps }
+}
+
+priv fn Resolution.decide(mut r: Resolution, now_ms: f64, f: Figures) -> Option<Rescale> {
+    let load = r.load(f)
+    r.relax()
+    if r.step.take() is .Some(step) {
+        if r.judge(step, load, f) is .Some(change) { return .Some(r.change(now_ms, change.0, change.1, load, f)) }
+    }
+    r.raise_refresh(f)
+    let is_trial = false
+    if r.climb is .Some(climb) {
+        is_trial = now_ms - climb.at < TRIAL_MS
+        if !is_trial {
+            // The climb held.
+            r.climb = .None
+            r.patience = PATIENCE
+        }
+    }
+    let budget = r.budget(load.climb, f.work)
+    if !(load.cost is .Some(cost) && cost > FULL * budget) {
+        r.slow = 0
+        return r.climb_up(now_ms, budget, load, f)
+    }
+    r.slow += 1
+    r.quiet = 0
+    // A climb on trial falls back after one slow second; otherwise one is a moment.
+    if r.slow < SLOW_SECONDS && !is_trial { return .None }
+    r.step_down(now_ms, budget, load, f)
+}
+
+/// Two slow seconds: down to the rung predicted to fit.
+priv fn Resolution.step_down(
+    mut r: Resolution, now_ms: f64, budget: f32, load: GpuLoad, f: Figures
+) -> Option<Rescale> {
+    r.slow = 0
+    let to = r.best(load.climb, budget)
+    if load.clock == .Gaps && f.pace <= 2.0 * budget { to = std.num.min(to, r.rung + GAPS_RUNGS) }
+    if r.climb.take() is .Some(climb) {
+        // A climb that failed (one that held is no longer kept): back to where it came from (or less far, as
+        // predicted), and the next waits longer.
+        r.patience = std.num.min(r.most * PATIENCE_GROWTH, MOST_PATIENCE)
+        to = std.num.max(std.num.min(to, climb.from), r.rung + 1)
+    } else {
+        let saved = r.predicted(load.climb, r.rung) - r.predicted(load.climb, to)
+        if to <= r.rung || saved < WORTH * load.climb { return .None }
+        r.patience = std.num.max(r.patience, PATIENCE * PATIENCE_GROWTH)
+    }
+    r.most = std.num.max(r.most, r.patience)
+    .Some(r.take_step(now_ms, to, .Slow, load, f))
+}
+
+/// A second with room: up, after enough of them in a row.
+priv fn Resolution.climb_up(mut r: Resolution, now_ms: f64, budget: f32, load: GpuLoad, f: Figures) -> Option<Rescale> {
+    let is_measured = load.cost is .Some(_)
+    // The largest rung above predicted to fit: only the next one where the load is assumed.
+    let up = if is_measured || r.rung == 0 { 0 } else { r.rung - 1 }
+    while up < r.rung && r.predicted(load.climb, up) > GOOD * budget { up += 1 }
+    if up >= r.rung {
+        r.quiet = 0
+        return .None
+    }
+    if is_measured && r.hard is .Some(hard) && r.predicted(load.climb, hard.0) < BETTER * hard.1 {
+        // A better place than the one that made it step down.
+        r.hard = .None
+        r.patience = PATIENCE
+        r.most = PATIENCE
+    }
+    r.quiet += 1
+    if r.quiet < r.patience { return .None }
+    r.climb = .Some(Climb { at: now_ms, from: r.rung })
+    .Some(r.take_step(now_ms, up, .Room, load, f))
+}
+
+/// Go to rung `to`, to be judged by the next second.
+priv fn Resolution.take_step(
+    mut r: Resolution, now_ms: f64, to: u64, why: RescaleWhy, load: GpuLoad, f: Figures
+) -> Rescale {
+    let predicted = r.predicted(load.climb, to)
+    r.step = .Some(Tried { from: r.rung, to, why, clock: load.clock, cost: load.cost, predicted, fastest: f.fastest })
+    r.change(now_ms, to, why, load, f)
+}
+
+/// The first second after `step`: what it taught of the area's share, and whether a step down helped (if not, the rung
+/// to go back to) or went further than it had to (the rung that was enough).
+priv fn Resolution.judge(mut r: Resolution, step: Tried, load: GpuLoad, f: Figures) -> Option<(u64, RescaleWhy)> {
+    let .Some(before) = step.cost else { return .None }
+    let (from, to) = (r.rungs[step.from], r.rungs[step.to])
+    let .Some(after) = load.cost else {
+        // On time now: the step saved at least what made the frames late.
+        if step.why == .Slow && load.clock == .Gaps {
+            r.area = std.f32.max(r.area, area_from(from, before, to, f.pace))
+        }
+        return .None
+    }
+    if step.clock != load.clock { return .None }
+    if step.why == .Slow && before - after < HELPED * (before - step.predicted) {
+        // It did not help: the frames waited for something else. What it shows of the area's share is taken whole, so
+        // it is not tried again until that wears off, four times slower each time.
+        r.area = area_from(from, before, to, after)
+        r.doubt_s = std.f32.min(r.doubt_s * DOUBT_GROWTH, MOST_DOUBT_S)
+        r.hard = .None
+        r.climb = .None
+        // Frames as steady before as after, slower than the display was thought to be: that is the display's (or the
+        // browser's) beat.
+        let is_steady = (f.fastest - step.fastest).abs() <= 0.05 * step.fastest
+        if load.clock == .Gaps && is_steady && f.fastest > SLOWER_DISPLAY * r.refresh_ms { r.refresh_ms = f.fastest }
+        return .Some((step.from, .NoHelp))
+    }
+    let seen = area_from(from, before, to, after)
+    r.area = ig.math.exp(ig.math.ln(r.area) + LEARN * (ig.math.ln(seen) - ig.math.ln(r.area)))
+    if step.why != .Slow { return .None }
+    let target = GOOD * r.budget(after, f.work)
+    if load.clock != .Gpu { return .None }
+    r.hard = .Some((step.to, after))
+    // Measured, it went further than it had to: back up as far as is enough.
+    for rung in step.from + 1..step.to { if r.predicted(after, rung) <= target { return .Some((rung, .Room)) } }
+    .None
+}
+
+/// What was learned drifts back to the prior, a second's worth.
+priv fn Resolution.relax(mut r: Resolution) {
+    let learned = ig.math.ln(r.area)
+    r.area = ig.math.exp(learned + (ig.math.ln(area_prior()) - learned) / r.doubt_s)
+}
+
+/// Frames came slower than the display was thought to be, with room, for long enough: the display (or the browser's
+/// beat) is slower. Only timestamps can say there was room.
+priv fn Resolution.raise_refresh(mut r: Resolution, f: Figures) {
+    let has_room = f.gpu is .Some(gpu) && gpu.1 < ROOM * f.fastest && f.work_high < ROOM * f.fastest
+    r.raising = if has_room && f.fastest > SLOWER_DISPLAY * r.refresh_ms { r.raising + 1 } else { 0 }
+    if r.raising >= RAISE_SECONDS {
+        r.refresh_ms = f.fastest
+        r.raising = 0
+    }
+}
+
+/// What a frame may cost, ms, for a load of `load` now.
+priv fn Resolution.budget(mut r: Resolution, load: f32, work: f32) -> f32 {
+    if r.refresh_ms >= 0.95 * BASE_MS {
+        r.is_fast = false
+    } else {
+        let reach = r.best(load, std.f32.max(r.refresh_ms, work))
+        r.is_fast = reach <= FAST_RUNGS + if r.is_fast { 1u64 } else { 0 }
+    }
+    r.budget_now(work)
+}
+
+/// The budget as it stands.
+priv fn Resolution.budget_now(r: Resolution, work: f32) -> f32 {
+    let period = if r.is_fast { r.refresh_ms } else { std.f32.max(r.refresh_ms, BASE_MS) }
+    std.f32.max(period, work)
+}
+
+/// The rung whose frame is predicted to fit `budget`.
+priv fn Resolution.best(r: Resolution, load: f32, budget: f32) -> u64 {
+    let last = r.rungs.len() - 1
+    for target in [GOOD * budget, budget, NEAR_LEAST * r.predicted(load, last)] {
+        for rung in 0..=last { if r.predicted(load, rung) <= target { return rung } }
+    }
+    last
+}
+
+/// What a frame costs at rung `rung`, for a load of `load` at the present one.
+@inline
+priv fn Resolution.predicted(r: Resolution, load: f32, rung: u64) -> f32 {
+    let (s, now) = (r.rungs[rung], r.rungs[r.rung])
+    load * (1.0 + r.area * s * s) / (1.0 + r.area * now * now)
+}
+
+priv fn Resolution.change(
+    mut r: Resolution, now_ms: f64, to: u64, why: RescaleWhy, load: GpuLoad, f: Figures
+) -> Rescale {
+    let from = r.scale()
+    r.rung = to
+    r.settle_until = now_ms + SETTLE_MS
+    r.since_change = 0
+    r.no_streak()
+    let area = r.area * (r.rungs[0] * r.rungs[0])
+    Rescale {
+        from, to: r.scale(), why, clock: load.clock, gpu_ms: load.cost, frame_ms: f.pace, work_ms: f.work,
+        budget_ms: r.budget_now(f.work), refresh_ms: r.refresh_ms, area: area / (1.0 + area), patience: r.patience,
+    }
+}
+
+/// The area's part over the fixed part (at scale 1) at the prior's share at scale 1.
+priv fn area_prior() -> f32 { AREA_PRIOR / (1.0 - AREA_PRIOR) }
+
+/// The area's part over the fixed part (at scale 1) that a frame costing `before` at scale `from` and `after` at `to`
+/// shows, within the bounds.
+priv fn area_from(from: f32, before: f32, to: f32, after: f32) -> f32 {
+    let (least, most): (f32, f32) = (AREA_LEAST / (1.0 - AREA_LEAST), AREA_MOST / (1.0 - AREA_MOST))
+    let (a1, a2, ratio) = (from * from, to * to, before / after)
+    if !(ratio.is_finite() && ratio > 0.0) || (a1 - a2).abs() < 1e-6 { return area_prior() }
+    // ratio = (1 + k a1) / (1 + k a2)
+    let k = (ratio - 1.0) / (a1 - ratio * a2)
+    if k.is_finite() && k > 0.0 { return std.f32.min(std.f32.max(k, least), most) }
+    // The cost followed the area more than the area alone could, or not at all.
+    if (ratio - 1.0) * (a1 - a2) > 0.0 { most } else { least }
+}

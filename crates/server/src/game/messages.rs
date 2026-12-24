@@ -97,43 +97,42 @@ impl<G: Observed + Hosting + Toolkit> Server<G> {
             .filter(|(_, messages)| !messages.is_empty())
             .collect();
         for (from, messages) in sent {
-            let sender = self.hosted[from].name.clone();
-            let mut delivered = 0;
-            for message in messages {
-                let why = if delivered == Message::MAX_PER_TICK {
-                    Some((Dropped::TooMany, sender.clone()))
-                } else if message.body.len() > Message::MAX_LEN {
-                    Some((Dropped::TooLong, sender.clone()))
-                } else {
-                    match self.index_of(&message.to) {
-                        Some(to) => {
-                            self.hosted[to].authority.message(&sender, message.body);
-                            delivered += 1;
-                            None
-                        }
-                        None => {
-                            self.mail_away(&sender, message);
-                            None
-                        }
-                    }
-                };
-                let Some(why) = why else { continue };
-                if !self.dropped.insert(why.clone()) {
-                    continue;
+            self.deliver_from(from, messages);
+        }
+    }
+
+    /// Deliver what partition `from`'s last tick sent ([`Server::deliver`]).
+    pub(crate) fn deliver_from(&mut self, from: Key, messages: Vec<Message>) {
+        let sender = self.hosted[from].name.clone();
+        let mut delivered = 0;
+        for message in messages {
+            let why = if delivered == Message::MAX_PER_TICK {
+                (Dropped::TooMany, sender.clone())
+            } else if message.body.len() > Message::MAX_LEN {
+                (Dropped::TooLong, sender.clone())
+            } else {
+                match self.index_of(&message.to) {
+                    Some(to) => self.hosted[to].authority.message(&sender, message.body),
+                    None => self.mail_away(&sender, message),
                 }
-                match why {
-                    // Logged where it went (`mail_away`).
-                    (Dropped::Unhosted, _) => {}
-                    (Dropped::TooLong, _) => eprintln!(
-                        "integra-server: `{sender}` sends messages longer than {} bytes: dropped",
-                        Message::MAX_LEN
-                    ),
-                    (Dropped::TooMany, _) => eprintln!(
-                        "integra-server: `{sender}` sends more than {} messages a tick: the rest \
-                         are dropped",
-                        Message::MAX_PER_TICK
-                    ),
-                }
+                delivered += 1;
+                continue;
+            };
+            if !self.dropped.insert(why.clone()) {
+                continue;
+            }
+            match why {
+                // Logged where it went (`mail_away`).
+                (Dropped::Unhosted, _) => {}
+                (Dropped::TooLong, _) => eprintln!(
+                    "integra-server: `{sender}` sends messages longer than {} bytes: dropped",
+                    Message::MAX_LEN
+                ),
+                (Dropped::TooMany, _) => eprintln!(
+                    "integra-server: `{sender}` sends more than {} messages a tick: the rest \
+                     are dropped",
+                    Message::MAX_PER_TICK
+                ),
             }
         }
     }

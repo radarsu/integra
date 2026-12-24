@@ -1,0 +1,487 @@
+/// GLSL's expressions, with parentheses only where its precedence needs them: how WGSL grouped the
+/// operands of floats is kept, as it decides how they round.
+namespace ig.webgl.shader
+
+// How tightly GLSL's operators bind, tightest first; a place in the code takes what binds at least as
+// tightly as its level.
+priv const POSTFIX: u32 = 1
+priv const UNARY: u32 = 2
+priv const PRODUCT: u32 = 3
+priv const SUM: u32 = 4
+priv const SHIFT: u32 = 5
+priv const RELATION: u32 = 6
+priv const EQUALITY: u32 = 7
+priv const BIT_AND: u32 = 8
+priv const BIT_XOR: u32 = 9
+priv const BIT_OR: u32 = 10
+priv const BOTH: u32 = 11
+priv const EITHER: u32 = 12
+priv const CHOICE: u32 = 13
+priv const ANY: u32 = 14
+
+// ---- constants --------------------------------------------------------------------------------
+
+/// Where the value of an expression starts in the writer's numbers, `NONE` if it has none: known when the
+/// module was checked, or since the pipeline's constants are.
+@inline
+priv fn value_of(mut w: Writer, m: Module, e: u32) -> u32 fails { Fault } {
+    let expr = m.exprs[e]
+    if expr.flags & SETTLES == 0 || expr.value != NONE { return expr.value }
+    if w.settled[e] == UNKNOWN {
+        let value = settle(mut w, m, expr)?
+        w.settled[e] = value
+    }
+    w.settled[e]
+}
+
+priv fn term_in(mut w: Writer, m: Module, e: u32) -> Term fails { Fault } {
+    let value = value_of(mut w, m, e)?
+    Term { value, of: m.types[m.exprs[e].ty] }
+}
+
+/// Works out an expression that may settle, if the rest of it is constant or does not matter.
+priv fn settle(mut w: Writer, m: Module, expr: Expr) -> u32 fails { Fault } {
+    match expr.op {
+        .Override => {
+            if w.overrides[expr.a] == UNKNOWN {
+                let of = m.overrides[expr.a]
+                if of.init == NONE {
+                    fail Fault {
+                        at: expr.at
+                        message: "the pipeline has to set `override ${name_text(m.names, of.name)}`"
+                    }
+                }
+                let value = value_of(mut w, m, of.init)?
+                w.overrides[expr.a] = value
+            }
+            w.overrides[expr.a]
+        }
+        .AndAnd | .OrOr => {
+            let left = value_of(mut w, m, expr.a)?
+            if left == NONE { return NONE }
+            if (w.numbers[left] == 0) == (expr.op == .AndAnd) { left } else { value_of(mut w, m, expr.b)? }
+        }
+        .Negate | .Not | .BitNot => {
+            let of = term_in(mut w, m, expr.a)?
+            if of.value == NONE { NONE } else { evaluate_unary(mut w.numbers, expr.op, of, expr.at)? }
+        }
+        .Construct => settle_construct(mut w, m, expr)?,
+        .CallBuiltin => settle_call(mut w, m, expr)?,
+        .Field => {
+            let base = value_of(mut w, m, expr.a)?
+            if base == NONE { return NONE }
+            let s = m.structs[m.types[m.exprs[expr.a].ty].elem]
+            for i in s.first..s.first + expr.b { base += m.types[m.members[i].ty].leaves }
+            base
+        }
+        .Swizzle => {
+            let base = value_of(mut w, m, expr.a)?
+            if base == NONE { return NONE }
+            let start = w.numbers.len().to_u32()
+            for i in 0..expr.b & 7 { w.numbers.push(w.numbers[base + component(expr.b, i)]) }
+            start
+        }
+        .Index => {
+            let base = term_in(mut w, m, expr.a)?
+            let index = value_of(mut w, m, expr.b)?
+            if base.value == NONE || index == NONE { return NONE }
+            let i = whole_of(w.numbers[index])
+            let leaves = m.types[expr.ty].leaves
+            if i < 0 || i >= (base.of.leaves / leaves).to_i64() {
+                fail Fault { at: expr.at, message: "there is no element $i in `${type_text(m, m.exprs[expr.a].ty)}`" }
+            }
+            base.value + i.to_u32() * leaves
+        }
+        .CallFunction | .AddressOf | .Deref => NONE,
+        _ => {
+            let left = term_in(mut w, m, expr.a)?
+            let right = term_in(mut w, m, expr.b)?
+            if left.value == NONE || right.value == NONE { return NONE }
+            evaluate_binary(mut w.numbers, expr.op, left, right, expr.at)?
+        }
+    }
+}
+
+priv fn settle_construct(mut w: Writer, m: Module, expr: Expr) -> u32 fails { Fault } {
+    let of = m.types[expr.ty]
+    let parts: Vec<Term> = []
+    let argument = expr.b
+    while argument != NONE {
+        let part = term_in(mut w, m, argument)?
+        if part.value == NONE { return NONE }
+        parts.push(part)
+        argument = m.exprs[argument].next
+    }
+    if parts.len() == 1 && parts[0].of.leaves == of.leaves && of.kind is .Scalar | .Vector | .Matrix {
+        let from = parts[0].of.scalar.to_u32()
+        return evaluate_conversion(mut w.numbers, parts[0].value, of.leaves, from, of.scalar.to_u32(), true, expr.at)?
+    }
+    let start = w.numbers.len().to_u32()
+    let times = if parts.len() == 1 && of.kind == .Vector { of.leaves } else { 1 }
+    for _ in 0..times {
+        for part in parts {
+            for i in 0..part.of.leaves { w.numbers.push(w.numbers[part.value + i]) }
+        }
+    }
+    start
+}
+
+priv fn settle_call(mut w: Writer, m: Module, expr: Expr) -> u32 fails { Fault } {
+    let builtin = BUILTINS[expr.a].builtin
+    let terms: [Term; 4] = [Term { value: NONE, of: m.types[VOID] }; 4]
+    let count: u64 = 0
+    let argument = expr.b
+    while argument != NONE {
+        let term = term_in(mut w, m, argument)?
+        if term.value == NONE || count == 4 { return NONE }
+        terms[count] = term
+        count += 1
+        argument = m.exprs[argument].next
+    }
+    if count == 0 { return NONE }
+    let start = w.numbers.len().to_u32()
+    if builtin == .Bitcast {
+        evaluate_bitcast(mut w.numbers, terms[0], m.types[expr.ty].scalar.to_u32(), expr.at)?
+        return start
+    }
+    if evaluate_builtin(mut w.numbers, builtin, terms, count, expr.at)? {
+        w.numbers.len().to_u32() - m.types[expr.ty].leaves
+    } else {
+        NONE
+    }
+}
+
+/// Writes a constant of a type.
+priv fn put_value(mut w: Writer, m: Module, ty: u32, value: u32, at: u32) fails { Fault } {
+    let of = m.types[ty]
+    let scalar = of.scalar.to_u32()
+    if of.kind == .Scalar { return put_scalar(mut w, scalar, w.numbers[value]) }
+    put_type(mut w, m, ty, at)?
+    put(mut w, "(")
+    match of.kind {
+        .Vector | .Matrix => {
+            let same = of.kind == .Vector
+            for i in 1..of.leaves { if w.numbers[value + i] != w.numbers[value] { same = false } }
+            for i in 0..if same { 1 } else { of.leaves } {
+                if i > 0 { put(mut w, ", ") }
+                put_scalar(mut w, scalar, w.numbers[value + i])
+            }
+        }
+        .Array => {
+            let leaves = m.types[of.elem].leaves
+            for i in 0..of.count {
+                if i > 0 { put(mut w, ", ") }
+                put_value(mut w, m, of.elem, value + i * leaves, at)?
+            }
+        }
+        _ => {
+            let s = m.structs[of.elem]
+            let from = value
+            for i in s.first..s.first + s.count {
+                if i > s.first { put(mut w, ", ") }
+                put_value(mut w, m, m.members[i].ty, from, at)?
+                from += m.types[m.members[i].ty].leaves
+            }
+        }
+    }
+    put(mut w, ")")
+}
+
+priv fn put_scalar(mut w: Writer, scalar: u32, bits: u64) {
+    match scalar {
+        BOOL => put(mut w, if bits == 1 { "true" } else { "false" }),
+        U32 => {
+            w.frame.out.push_u64(bits)
+            put(mut w, "u")
+        }
+        I32 => {
+            // GLSL has no literal for the least: its digits alone are too large for an `int`.
+            if whole_of(bits) == -0x8000_0000 {
+                put(mut w, "(-2147483647 - 1)")
+            } else {
+                w.frame.out.push_i64(whole_of(bits))
+            }
+        }
+        _ => {
+            let text = ""
+            text.push_f32_shortest(float_of(bits).to_f32())
+            put(mut w, text)
+        }
+    }
+}
+
+/// Writes what a variable of a type holds before it is given a value.
+priv fn put_zero(mut w: Writer, m: Module, ty: u32, at: u32) fails { Fault } {
+    let value = w.numbers.len()
+    for _ in 0..m.types[ty].leaves { w.numbers.push(0) }
+    put_value(mut w, m, ty, value.to_u32(), at)?
+    w.numbers.truncate(value)
+}
+
+// ---- expressions ------------------------------------------------------------------------------
+
+/// The temporary an expression was written to, or `NONE`.
+@inline
+priv fn temporary_of(w: Writer, e: u32) -> u32 {
+    let i = w.frame.baked.len()
+    while i > 0 {
+        i -= 1
+        if w.frame.baked[i].0 == e { return w.frame.baked[i].1 }
+    }
+    NONE
+}
+
+/// Writes an expression where what binds at `level` can stand.
+priv fn put_expr(mut w: Writer, m: Module, e: u32, level: u32) fails { Fault } {
+    let expr = m.exprs[e]
+    if w.frame.baked.len() > 0 {
+        let temporary = temporary_of(w, e)
+        if temporary != NONE {
+            put(mut w, "_e")
+            return put_number(mut w, temporary)
+        }
+    }
+    let value = value_of(mut w, m, e)?
+    if value != NONE { return put_constant(mut w, m, expr, value, level)? }
+    match expr.op {
+        .Local => {
+            if m.types[expr.ty].kind == .Pointer {
+                for i in 0..w.frame.pointers.len() {
+                    if w.frame.pointers[i].0 == expr.a { return put_expr(mut w, m, w.frame.pointers[i].1, level)? }
+                }
+            }
+            put_local(mut w, m, expr.a)
+        }
+        .Variable => {
+            need_variable(mut w, m, expr.a)?
+            let of = m.variables[expr.a]
+            if of.place == .Private { put_name(mut w, m, of.name) } else { put_resource(mut w, m, expr.a) }
+        }
+        .AddressOf | .Deref => put_expr(mut w, m, expr.a, level)?,
+        .Field => {
+            put_expr(mut w, m, expr.a, POSTFIX)?
+            put(mut w, ".")
+            let base = m.types[m.exprs[expr.a].ty]
+            let of = if base.kind == .Pointer { m.types[base.elem] } else { base }
+            put_name(mut w, m, m.members[m.structs[of.elem].first + expr.b].name)
+        }
+        .Swizzle => {
+            put_expr(mut w, m, expr.a, POSTFIX)?
+            put(mut w, ".")
+            let letters: [u8; 4] = ['x', 'y', 'z', 'w']
+            for i in 0..expr.b & 7 { w.frame.out.push(letters[component(expr.b, i)]) }
+        }
+        .Index => {
+            put_expr(mut w, m, expr.a, POSTFIX)?
+            put(mut w, "[")
+            put_expr(mut w, m, expr.b, ANY)?
+            put(mut w, "]")
+        }
+        .Negate | .BitNot => {
+            open(mut w, UNARY, level)
+            put(mut w, if expr.op == .Negate { "-" } else { "~" })
+            put_expr(mut w, m, expr.a, POSTFIX)?
+            close(mut w, UNARY, level)
+        }
+        .Not => {
+            if m.types[expr.ty].kind == .Vector {
+                put(mut w, "not(")
+                put_expr(mut w, m, expr.a, ANY)?
+                put(mut w, ")")
+            } else {
+                open(mut w, UNARY, level)
+                put(mut w, "!")
+                put_expr(mut w, m, expr.a, UNARY)?
+                close(mut w, UNARY, level)
+            }
+        }
+        .CallFunction => put_call(mut w, m, expr)?,
+        .CallBuiltin => put_builtin(mut w, m, expr, level)?,
+        .Construct => {
+            let single = m.exprs[expr.b].next == NONE
+            if single && m.exprs[expr.b].ty == expr.ty { return put_expr(mut w, m, expr.b, level)? }
+            put_type(mut w, m, expr.ty, expr.at)?
+            put(mut w, "(")
+            put_arguments(mut w, m, expr.b)?
+            put(mut w, ")")
+        }
+        .AndAnd | .OrOr => {
+            // Where the left side is known, the right one is what is left (or this had a value).
+            if value_of(mut w, m, expr.a)? != NONE { return put_expr(mut w, m, expr.b, level)? }
+            put_binary(mut w, m, expr.op, expr.a, expr.b, level)?
+        }
+        .Literal | .Name | .Constant | .Override | .Member | .Call => {
+            fail Fault { at: expr.at, message: "this has no value" }
+        }
+        _ => put_binary(mut w, m, expr.op, expr.a, expr.b, level)?,
+    }
+}
+
+@inline priv fn open(mut w: Writer, own: u32, level: u32) { if own > level { put(mut w, "(") } }
+@inline priv fn close(mut w: Writer, own: u32, level: u32) { if own > level { put(mut w, ")") } }
+
+/// Writes an expression that has a value: the value, or the name of a constant too large to repeat.
+priv fn put_constant(mut w: Writer, m: Module, expr: Expr, value: u32, level: u32) fails { Fault } {
+    let of = m.types[expr.ty]
+    if !is_plain(of) {
+        if expr.op == .Constant {
+            need_constant(mut w, m, expr.a, expr.at)?
+            return put_name(mut w, m, m.constants[expr.a].name)
+        }
+        if expr.op == .Local { return put_local(mut w, m, expr.a) }
+        return put_value(mut w, m, expr.ty, value, expr.at)?
+    }
+    if of.kind == .Vector { return put_value(mut w, m, expr.ty, value, expr.at)? }
+    let scalar = of.scalar.to_u32()
+    if expr.op == .Literal && scalar == F32 && put_digits(mut w, m, expr) { return }
+    let bits = w.numbers[value]
+    let negative = scalar == I32 && whole_of(bits) < 0 || scalar == F32 && bits >> 63 == 1
+    if negative { open(mut w, UNARY, level) }
+    put_scalar(mut w, scalar, bits)
+    if negative { close(mut w, UNARY, level) }
+}
+
+/// Writes a float's literal as WGSL has it, if GLSL reads the same: digits with a point among them.
+@inline
+priv fn put_digits(mut w: Writer, m: Module, expr: Expr) -> bool {
+    let text: [u8] = m.names.text[expr.at..expr.b]
+    if text.len() > 9 || text[text.len() - 1] == '.' || text[0] == '.' { return false }
+    let points: u32 = 0
+    for i in 0..text.len() {
+        if text[i] == '.' { points += 1 } else if text[i] > '9' || text[i] < '0' { return false }
+    }
+    if points != 1 { return false }
+    w.frame.out.push_bytes(text)
+    true
+}
+
+/// Expressions in a list, with commas.
+priv fn put_arguments(mut w: Writer, m: Module, first: u32) fails { Fault } {
+    let argument = first
+    while argument != NONE {
+        if argument != first { put(mut w, ", ") }
+        put_expr(mut w, m, argument, ANY)?
+        argument = m.exprs[argument].next
+    }
+}
+
+priv fn level_of(op: Op) -> u32 {
+    match op {
+        .Multiply | .Divide | .Remainder => PRODUCT,
+        .Add | .Subtract => SUM,
+        .ShiftLeft | .ShiftRight => SHIFT,
+        .Less | .LessEqual | .Greater | .GreaterEqual => RELATION,
+        .Equal | .NotEqual => EQUALITY,
+        .And => BIT_AND,
+        .Xor => BIT_XOR,
+        .Or => BIT_OR,
+        .AndAnd => BOTH,
+        _ => EITHER,
+    }
+}
+
+/// `a op b`
+priv fn put_binary(mut w: Writer, m: Module, op: Op, a: u32, b: u32, level: u32) fails { Fault } {
+    let left = m.types[m.exprs[a].ty]
+    let scalar = left.scalar.to_u32()
+    let vector = left.kind == .Vector
+    if vector && op is .Less | .LessEqual | .Greater | .GreaterEqual | .Equal | .NotEqual {
+        put(mut w, match op {
+            .Less => "lessThan(",
+            .LessEqual => "lessThanEqual(",
+            .Greater => "greaterThan(",
+            .GreaterEqual => "greaterThanEqual(",
+            .Equal => "equal(",
+            _ => "notEqual(",
+        })
+        put_expr(mut w, m, a, ANY)?
+        put(mut w, ", ")
+        put_expr(mut w, m, b, ANY)?
+        return put(mut w, ")")
+    }
+    if op == .Remainder && is_float(scalar) { return put_remainder(mut w, m, a, b)? }
+    let sign = op
+    if scalar == BOOL && op is .And | .Or {
+        if vector { return put_bool_vectors(mut w, m, op, a, b)? }
+        sign = if op == .And { .AndAnd } else { .OrOr }
+    }
+    let own = level_of(sign)
+    open(mut w, own, level)
+    put_expr(mut w, m, a, own)?
+    put(mut w, match sign {
+        .Add => " + ",
+        .Subtract => " - ",
+        .Multiply => " * ",
+        .Divide => " / ",
+        .Remainder => " % ",
+        .ShiftLeft => " << ",
+        .ShiftRight => " >> ",
+        .Less => " < ",
+        .LessEqual => " <= ",
+        .Greater => " > ",
+        .GreaterEqual => " >= ",
+        .Equal => " == ",
+        .NotEqual => " != ",
+        .And => " & ",
+        .Xor => " ^ ",
+        .Or => " | ",
+        .AndAnd => " && ",
+        _ => " || ",
+    })
+    // The same operator again on the right is only the same grouping where it does not matter.
+    put_expr(mut w, m, b, if sign is .AndAnd | .OrOr { own } else { own - 1 })?
+    close(mut w, own, level)
+}
+
+/// `&` and `|` of vectors of `bool`, which GLSL has only for one: component by component.
+priv fn put_bool_vectors(mut w: Writer, m: Module, op: Op, a: u32, b: u32) fails { Fault } {
+    // `min` and `max` of 0 and 1 are "and" and "or".
+    let n = m.types[m.exprs[a].ty].n.to_u32()
+    put(mut w, "bvec$n(${if op == .And { "min" } else { "max" }}(uvec$n(")
+    put_expr(mut w, m, a, ANY)?
+    put(mut w, "), uvec$n(")
+    put_expr(mut w, m, b, ANY)?
+    put(mut w, ")))")
+}
+
+/// `%` of floats, which GLSL's `mod` rounds the other way.
+priv fn put_remainder(mut w: Writer, m: Module, a: u32, b: u32) fails { Fault } {
+    let n = std.num.max(m.types[m.exprs[a].ty].n, m.types[m.exprs[b].ty].n).to_u32()
+    if is_new_helper(mut w, "_remainder$n") {
+        let name = if n == 1 { "float" } else { "vec$n" }
+        w.helpers.push_str("$name _remainder($name a, $name b) { return a - b * trunc(a / b); }\n")
+    }
+    put(mut w, "_remainder(")
+    put_widened(mut w, m, a, n)?
+    put(mut w, ", ")
+    put_widened(mut w, m, b, n)?
+    put(mut w, ")")
+}
+
+/// A scalar or vector of floats as a vector of `n`.
+priv fn put_widened(mut w: Writer, m: Module, e: u32, n: u32) fails { Fault } {
+    if m.types[m.exprs[e].ty].n.to_u32() == n { return put_expr(mut w, m, e, ANY)? }
+    put(mut w, "vec$n(")
+    put_expr(mut w, m, e, ANY)?
+    put(mut w, ")")
+}
+
+/// A call of a function of the module.
+priv fn put_call(mut w: Writer, m: Module, expr: Expr) fails { Fault } {
+    need_function(mut w, m, expr.a)?
+    let f = m.functions[expr.a]
+    put_name(mut w, m, f.name)
+    put(mut w, "(")
+    let first = true
+    let argument = expr.b
+    while argument != NONE {
+        if m.types[m.exprs[argument].ty].kind != .Sampler {
+            if !first { put(mut w, ", ") }
+            first = false
+            put_expr(mut w, m, argument, ANY)?
+        }
+        argument = m.exprs[argument].next
+    }
+    put(mut w, ")")
+    pass_pairs(mut w, m, expr)?
+}

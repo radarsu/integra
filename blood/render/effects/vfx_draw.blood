@@ -1,0 +1,396 @@
+/// A frame's effects made ready and drawn: flipbook sprites culled, sorted and held to the fill budget, ribbons
+/// built, meshes sorted, emitters expanded and particles stepped on the GPU, distortions after each kind's soft
+/// ones.
+namespace ig.render
+
+/// The most sprites a frame bends the picture with, the nearest.
+priv const MAX_DISTORTIONS: u64 = 512
+/// The patches a mesh's shape is drawn in, round it and up it.
+priv const MESH_COLUMNS: u32 = 48
+priv const MESH_ROWS: u32 = 12
+/// Bytes of a ribbon's vertex: (where, width), (the way its line runs, u), colour, (normal, side), material.
+priv const RIBBON_BYTES: u64 = 68
+
+/// An emitter in view: its place in the frame's, and its bounds.
+@derive(Copy)
+priv struct SeenEmitter { emitter: u32, bounds: ig.math.Vec4 }
+
+/// The sprites, ribbons and meshes that bend the picture this frame, each after its kind's soft ones.
+@derive(Copy, Eq, Show)
+priv struct Bending { sprites: u32 = 0, ribbons: u32 = 0, meshes: u32 = 0 }
+
+pub struct VfxDrawn {
+    store: VfxStore
+    /// The sprites drawn, farthest first, then those that bend the picture.
+    priv fill: SoftList<VfxSprite> = SoftList<VfxSprite> {}
+    priv sprites: InstanceBuffer
+    priv ribbons: InstanceBuffer
+    priv meshes: InstanceBuffer
+    priv bending: Bending = Bending {}
+    /// The frame's sprites with those of its emitters, where the CPU expands them.
+    priv joined: Vec<VfxSprite> = []
+    priv keys: DepthOrder = DepthOrder {}
+    priv bent: DepthOrder = DepthOrder {}
+    priv seen: Vec<SeenEmitter> = []
+    /// What the GPU expands, and each sprite slot's emitter's depth.
+    priv emitted: Vec<VfxEmitter> = []
+    priv chunks: Vec<EmitChunk> = []
+    priv emitted_depths: Vec<f32> = []
+    /// The GPU's emitters and simulation, one each once a frame may use them.
+    priv gpu: Vec<GpuEmitters> = []
+    priv sim: Vec<GpuSim> = []
+    /// The depth left by the frame before, and what it was seen through: what this one's particles meet.
+    priv sim_depth: Option<SimDepth> = .None
+    /// Each drawn ribbon's first vertex, and the last's end.
+    priv ribbon_starts: Vec<u32> = []
+    priv ribbon_depths: Vec<f32> = []
+    priv mesh_rows: Vec<VfxMesh> = []
+    priv mesh_depths: Vec<f32> = []
+}
+
+pub fn VfxDrawn.new(mut core: Core) -> VfxDrawn {
+    VfxDrawn {
+        store: VfxStore.new(mut core), sprites: InstanceBuffer.new<VfxSprite>(mut core, "vfx sprites")
+        ribbons: InstanceBuffer.new<u8>(mut core, "vfx ribbons", 0)
+        meshes: InstanceBuffer.new<VfxMesh>(mut core, "vfx meshes")
+    }
+}
+
+/// `to` holds `from` and nothing else.
+priv fn refill<T: std.Copy + std.Storable>(mut to: Vec<T>, from: [T]) {
+    to.clear()
+    for item in from { to.push(item.clone()) }
+}
+
+/// Its rows and its book are there and it draws something: on the CPU, expanded into the sprites.
+priv fn VfxEmitter.is_usable(e: VfxEmitter, rows: u64, books: u32) -> bool {
+    e.curves.to_u64() < rows && (e.path == NO_PATH || e.path.to_u64() < rows) && e.book & 0xffff < books
+        && (e.rates == 0 || e.rate > 0.0) && e.keep > 0.0
+}
+
+/// Makes ready what of `vfx` `view` sees, its flipbooks held to `fill` screens; what bends the picture is left out
+/// unless `bends`. `depth` is what the particles stepped on the GPU meet from the next frame on, seen through
+/// `view_proj`. What the budget did.
+pub fn VfxDrawn.prepare(
+    mut v: VfxDrawn, mut core: Core, vfx: Vfx, view: ig.math.View, view_proj: ig.math.Mat4, sees: |ig.math.Vec3, f32| -> bool
+    fill: f32, bends: bool, depth: Option<(ig.gpu.TextureView, Size)>,
+) -> FillStats {
+    let compute = core.switches.vfx_compute
+    let books = v.store.books()
+    v.joined.clear()
+    if !compute && !vfx.emitters.is_empty() {
+        refill(mut v.joined, vfx.sprites)
+        for e in vfx.emitters { if e.is_usable(vfx.rows.len(), books) { e.expand(vfx.rows, mut v.joined) } }
+    }
+    let extra: f32 = 0.0
+    v.emitted.clear()
+    if compute {
+        extra = v.see_emitters(vfx, view, sees, books)
+        if vfx.sim is .Some(sim) { for look in sim.looks { extra += look.screens(view) } }
+    }
+    let stats = v.prepare_sprites(vfx, view, sees, books, fill, extra, bends, !compute && !vfx.emitters.is_empty())
+    let _ = v.sprites.upload(mut core, v.fill.sprites)
+    v.deal_emitters(mut core, vfx.rows, view, stats.kept, compute)
+    let none = VfxSimFrame { layers: [], looks: [], rows: [], heights: [], births: [], clears: [] }
+    v.step(mut core, vfx.sim ?? none, view, stats.kept, compute, depth)
+    v.sim_depth = if depth is .Some((depth, size)) { .Some(SimDepth { view: depth, view_proj, size }) } else { .None }
+    v.prepare_ribbons(mut core, vfx, view, sees, bends)
+    v.prepare_meshes(mut core, vfx, view, sees, bends)
+    v.store.show(mut core, vfx.materials)
+    stats
+}
+
+/// The emitters in view, farthest first, the nearest while they fit; the screens they fill.
+priv fn VfxDrawn.see_emitters(
+    mut v: VfxDrawn, vfx: Vfx, view: ig.math.View, sees: |ig.math.Vec3, f32| -> bool, books: u32,
+) -> f32 {
+    v.keys.clear()
+    v.seen.clear()
+    for i in 0..vfx.emitters.len() {
+        let e = vfx.emitters[i]
+        if !e.is_usable(vfx.rows.len(), books) || std.num.min(e.candidates(), e.drawn) == 0 { continue }
+        let bounds = e.bounds(vfx.rows)
+        if !sees(xyz(bounds), bounds.w) { continue }
+        v.keys.push(xyz(bounds).sub(view.eye).dot(view.forward), v.seen.len().to_u32())
+        v.seen.push(.{ emitter: i.to_u32(), bounds })
+    }
+    v.keys.sort()
+    let room = MAX_EMITTED
+    let first = v.keys.len()
+    while first > 0 {
+        let n = vfx.emitters[v.seen[v.keys.index(first - 1).to_u64()].emitter.to_u64()].candidates()
+        if n > room { break }
+        room -= n
+        first -= 1
+    }
+    let screens: f32 = 0.0
+    for k in first..v.keys.len() {
+        let seen = v.seen[v.keys.index(k).to_u64()]
+        let e = vfx.emitters[seen.emitter.to_u64()]
+        screens += e.screens(vfx.rows, view, xyz(seen.bounds))
+        v.emitted.push(e)
+    }
+    screens
+}
+
+/// The flipbooks in view, farthest first, fitted to the budget; then those that bend the picture.
+priv fn VfxDrawn.prepare_sprites(
+    mut v: VfxDrawn, vfx: Vfx, view: ig.math.View, sees: |ig.math.Vec3, f32| -> bool, books: u32, fill: f32, extra: f32
+    bends: bool, joined: bool,
+) -> FillStats {
+    let sprites = if joined { v.joined.view_of() } else { vfx.sprites }
+    v.fill.gather(sprites, view, 0xffff_ffff, |s, centre, reach|
+        !s.distorts && s.book < books && sees(centre, reach))
+    v.bent.clear()
+    if bends {
+        for i in 0..sprites.len() {
+            let s = sprites[i]
+            if !s.distorts || !s.drawable() || s.book >= books || !sees(s.position, s.reach()) { continue }
+            v.bent.push(s.position.sub(view.eye).dot(view.forward), i.to_u32())
+        }
+        v.bent.sort()
+    }
+    let stats = v.fill.fit(view, fill, extra)
+    let from = v.bent.len().saturating_sub(MAX_DISTORTIONS)
+    for k in from..v.bent.len() { v.fill.sprites.push(sprites[v.bent.index(k).to_u64()]) }
+    v.bending.sprites = (v.bent.len() - from).to_u32()
+    stats
+}
+
+/// The emitters the GPU expands, thinned with the sprites: each a block of slots at its centre's depth, its
+/// candidates dealt out among chunks of it in turn. (Their buffers are made with the first frame that may expand
+/// any, not with the first emitter: that frame makes nothing.)
+priv fn VfxDrawn.deal_emitters(
+    mut v: VfxDrawn, mut core: Core, rows: [VfxRow], view: ig.math.View, kept: f32, compute: bool,
+) {
+    v.chunks.clear()
+    v.emitted_depths.clear()
+    let slots: u32 = 0
+    let from = v.keys.len() - v.emitted.len()
+    for i in 0..v.emitted.len() {
+        v.emitted[i].keep *= kept
+        let e = v.emitted[i]
+        let depth = v.keys.key(from + i)
+        let n = std.num.min(e.candidates(), e.drawn)
+        let stride = div_up(n, CHUNK)
+        for first in 0..stride {
+            let count = div_up(n - first, stride)
+            v.chunks.push(.{ emitter: i.to_u32(), first, count, base: slots })
+            slots += count
+        }
+        let _ = repeated(mut v.emitted_depths, depth, n.to_u64())
+    }
+    if compute && v.gpu.is_empty() { v.gpu.push(GpuEmitters.new(mut core)) }
+    if !v.gpu.is_empty() { v.gpu[0].prepare(mut core, v.emitted, rows, v.chunks, slots, view) }
+}
+
+/// The particles stepped on the GPU, meeting the depth the last frame left: from the first frame that hands over a
+/// layer.
+priv fn VfxDrawn.step(
+    mut v: VfxDrawn, mut core: Core, frame: VfxSimFrame, view: ig.math.View, kept: f32, compute: bool
+    depth: Option<(ig.gpu.TextureView, Size)>,
+) {
+    if !compute {
+        if !v.sim.is_empty() { v.sim[0].draw_none() }
+        return
+    }
+    if v.sim.is_empty() { v.sim.push(GpuSim.new(mut core)) }
+    if frame.layers.is_empty() && !v.sim[0].started() { return }
+    let meets: Option<SimDepth> = .None
+    if depth is .Some((now, _)) && v.sim_depth is .Some(last) && last.view == now { meets = .Some(last) }
+    v.sim[0].prepare(mut core, frame, meets, view, kept)
+}
+
+/// The ribbons in view, farthest first by their middle point, each its vertices.
+priv fn VfxDrawn.prepare_ribbons(
+    mut v: VfxDrawn, mut core: Core, vfx: Vfx, view: ig.math.View, sees: |ig.math.Vec3, f32| -> bool, bends: bool,
+) {
+    let materials = std.num.min(vfx.materials.len(), MAX_VFX_MATERIALS)
+    v.keys.clear()
+    v.bent.clear()
+    for i in 0..vfx.ribbons.len() {
+        let r = vfx.ribbons[i]
+        if r.count < 2 || r.material.to_u64() >= materials { continue }
+        let bending = vfx.materials[r.material.to_u64()].distorts
+        if bending && !bends { continue }
+        let points = vfx.points[r.first.to_u64()..(r.first + r.count).to_u64()]
+        let middle = points[points.len() / 2].position
+        let far: f32 = 0.0
+        let wide: f32 = 0.0
+        for p in points { far = far.max(p.position.sub(middle).length_squared()); wide = wide.max(p.width) }
+        if !sees(middle, far.sqrt() + wide) { continue }
+        let depth = middle.sub(view.eye).dot(view.forward)
+        if bending { v.bent.push(depth, i.to_u32()) } else { v.keys.push(depth, i.to_u32()) }
+    }
+    v.keys.sort()
+    v.bent.sort()
+    v.bending.ribbons = v.bent.len().to_u32()
+    v.ribbon_starts.clear()
+    v.ribbon_depths.clear()
+    let vertices: u32 = 0
+    for k in 0..v.keys.len() { v.ribbon_depths.push(v.keys.key(k)) }
+    for k in 0..v.keys.len() + v.bent.len() {
+        v.ribbon_starts.push(vertices)
+        vertices += (vfx.ribbons[v.ribbon_at(k)].count - 1) * 6
+    }
+    v.ribbon_starts.push(vertices)
+    if vertices == 0 { return }
+    let size = vertices.to_u64() * RIBBON_BYTES
+    let _ = v.ribbons.reserve(mut core, size)
+    let to = core.write_in_place(v.ribbons.buffer, 0, size)
+    let at: u64 = 0
+    for k in 0..v.keys.len() + v.bent.len() {
+        let r = vfx.ribbons[v.ribbon_at(k)]
+        at = put_ribbon(r, vfx.points[r.first.to_u64()..(r.first + r.count).to_u64()], mut to, at)
+    }
+}
+
+/// Which of the frame's ribbons is drawn `k`th.
+priv fn VfxDrawn.ribbon_at(v: VfxDrawn, k: u64) -> u64 {
+    if k < v.keys.len() { v.keys.index(k).to_u64() } else { v.bent.index(k - v.keys.len()).to_u64() }
+}
+
+/// A ribbon's triangles: two a segment, each vertex its point, its side and the way the line runs there (the shader
+/// turns it about the line to face the eye, or lays it in its plane).
+priv fn put_ribbon(r: VfxRibbon, points: [RibbonPoint], mut to: [u8], at: u64) -> u64 {
+    let next = at
+    for i in 0..points.len() - 1 {
+        next = put_ribbon_vertex(r, points, i, -1.0, mut to, next)
+        next = put_ribbon_vertex(r, points, i, 1.0, mut to, next)
+        next = put_ribbon_vertex(r, points, i + 1, 1.0, mut to, next)
+        next = put_ribbon_vertex(r, points, i, -1.0, mut to, next)
+        next = put_ribbon_vertex(r, points, i + 1, 1.0, mut to, next)
+        next = put_ribbon_vertex(r, points, i + 1, -1.0, mut to, next)
+    }
+    next
+}
+
+@inline
+priv fn put_ribbon_vertex(r: VfxRibbon, points: [RibbonPoint], i: u64, side: f32, mut to: [u8], at: u64) -> u64 {
+    let p = points[i]
+    let runs = points[std.num.min(i + 1, points.len() - 1)].position.sub(points[i.saturating_sub(1)].position)
+    let next = ig.gpu.put_all([
+        extended(p.position, p.width), extended(runs, p.u), p.color, extended(r.normal, side)
+    ], mut to, at)
+    ig.gpu.Packed.put(r.material, mut to, next)
+}
+
+/// The middle of what a mesh's shape fills: the shapes lie about their origin or rise from it to y = 1.
+priv fn VfxMesh.centre(m: VfxMesh) -> ig.math.Vec3 { xyz(m.transform.w).add(xyz(m.transform.y).scale(0.5)) }
+
+/// The meshes in view, farthest first.
+priv fn VfxDrawn.prepare_meshes(
+    mut v: VfxDrawn, mut core: Core, vfx: Vfx, view: ig.math.View, sees: |ig.math.Vec3, f32| -> bool, bends: bool,
+) {
+    let materials = std.num.min(vfx.materials.len(), MAX_VFX_MATERIALS)
+    v.keys.clear()
+    v.bent.clear()
+    for i in 0..vfx.meshes.len() {
+        let m = vfx.meshes[i]
+        let t = m.transform
+        if !t.is_finite() || !m.color.is_finite() || !m.params.is_finite() { continue }
+        if m.material.to_u64() >= materials || m.color.w <= 0.0 { continue }
+        let bending = vfx.materials[m.material.to_u64()].distorts
+        let reach = xyz(t.x).length() + xyz(t.y).length() + xyz(t.z).length()
+        if (bending && !bends) || !sees(m.centre(), reach) { continue }
+        let depth = m.centre().sub(view.eye).dot(view.forward)
+        if bending { v.bent.push(depth, i.to_u32()) } else { v.keys.push(depth, i.to_u32()) }
+    }
+    v.keys.sort()
+    v.bent.sort()
+    v.bending.meshes = v.bent.len().to_u32()
+    v.mesh_rows.clear()
+    v.mesh_depths.clear()
+    for k in 0..v.keys.len() {
+        v.mesh_depths.push(v.keys.key(k))
+        v.mesh_rows.push(vfx.meshes[v.keys.index(k).to_u64()])
+    }
+    for k in 0..v.bent.len() { v.mesh_rows.push(vfx.meshes[v.bent.index(k).to_u64()]) }
+    let _ = v.meshes.upload(mut core, v.mesh_rows)
+}
+
+/// Puts what is drawn, kind by kind in its drawn order, in the frame's shared order.
+pub fn VfxDrawn.order(v: VfxDrawn, mut order: SoftOrder) {
+    for d in v.fill.depths { order.push(.VfxSprites, d) }
+    for d in v.ribbon_depths { order.push(.VfxRibbons, d) }
+    for d in v.mesh_depths { order.push(.VfxMeshes, d) }
+    for d in v.emitted_depths { order.push(.VfxEmitted, d) }
+    for sim in v.sim {
+        for d in sim.particle_depths { order.push(.VfxSimParticles, d) }
+        for d in sim.sprite_depths { order.push(.VfxSimSprites, d) }
+    }
+}
+
+/// Whether particles stepped on the GPU are drawn.
+pub fn VfxDrawn.simulates(v: VfxDrawn) -> bool {
+    !v.sim.is_empty() && !(v.sim[0].particle_depths.is_empty() && v.sim[0].sprite_depths.is_empty())
+}
+
+/// Whether this frame has anything that bends the picture.
+pub fn VfxDrawn.bends(v: VfxDrawn) -> bool { v.bending != Bending {} }
+
+/// The frame's emitters expanded and its particles stepped, before anything draws a sprite.
+pub fn VfxDrawn.encode(mut v: VfxDrawn, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler) {
+    if !v.gpu.is_empty() { v.gpu[0].encode(mut core, mut encoder, mut profiler) }
+    if !v.sim.is_empty() { v.sim[0].encode(mut core, mut encoder, mut profiler) }
+}
+
+/// Draws `run` (one of the VFX's kinds, in its drawn order) with `pipeline`; the triangles drawn.
+pub fn VfxDrawn.draw(
+    v: VfxDrawn, mut pass: ig.gpu.RenderPass, mut bound: Bound, pipeline: ig.gpu.RenderPipeline, run: SoftRun,
+) -> u64 {
+    let buffer = match run.kind {
+        .VfxRibbons => v.ribbons.buffer
+        .VfxMeshes => v.meshes.buffer
+        .VfxEmitted => v.gpu[0].sprites.buffer
+        .VfxSimParticles => v.sim[0].drawn
+        .VfxSimSprites => v.sim[0].sprites
+        _ => v.sprites.buffer
+    }
+    bound.pipeline(mut pass, pipeline)
+    bound.vertices(mut pass, 0, buffer)
+    if run.kind != .VfxSimParticles { bound.group(mut pass, 1, v.store.group) }
+    match run.kind {
+        .VfxRibbons => {
+            let from = v.ribbon_starts[run.start.to_u64()]
+            let to = v.ribbon_starts[(run.start + run.count).to_u64()]
+            pass.draw(to - from, 1, from)
+            ((to - from) / 3).to_u64()
+        }
+        .VfxMeshes => {
+            pass.draw(MESH_COLUMNS * MESH_ROWS * 6, run.count, 0, run.start)
+            (run.count * MESH_COLUMNS * MESH_ROWS * 2).to_u64()
+        }
+        _ => {
+            pass.draw(4, run.count, 0, run.start)
+            run.count.to_u64() * 2
+        }
+    }
+}
+
+/// What bends the picture this frame, after every soft sprite: `depth` is the scene's (group 2). The triangles
+/// drawn; nothing before all three pipelines are there.
+pub fn VfxDrawn.draw_bending(
+    v: VfxDrawn, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, depth: ig.gpu.BindGroup,
+) -> u64 {
+    let b = v.bending
+    let triangles: u64 = 0
+    bound.group(mut pass, 2, depth)
+    let runs: [(Pipe, SoftRun); 3] = [
+        (.DistortSprites, .{ kind: .VfxSprites, start: v.fill.depths.len().to_u32(), count: b.sprites })
+        (.DistortRibbons, .{ kind: .VfxRibbons, start: v.ribbon_depths.len().to_u32(), count: b.ribbons })
+        (.DistortMeshes, .{ kind: .VfxMeshes, start: v.mesh_depths.len().to_u32(), count: b.meshes })
+    ]
+    for (pipe, run) in runs {
+        if run.count == 0 { continue }
+        if core.pipe(pipe) is .Some(pipeline) { triangles += v.draw(mut pass, mut bound, pipeline, run) }
+    }
+    triangles
+}
+
+pub fn VfxDrawn.walk(v: VfxDrawn, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    v.store.walk(mut walk, gpu)
+    for buffer in [v.sprites.buffer, v.ribbons.buffer, v.meshes.buffer] { walk.buffer(gpu, .Frame, buffer) }
+    for emitters in v.gpu { emitters.walk(mut walk, gpu) }
+    for sim in v.sim { sim.walk(mut walk, gpu) }
+}

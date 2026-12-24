@@ -472,6 +472,7 @@ impl Audio {
     pub fn loaded(&mut self, id: u32, frames: usize, rate: f32) {
         if let Some(slot) = self.loaded.get_mut(id as usize) {
             *slot = Some((frames as f64, rate));
+            self.missing.remove(&id);
             self.unloads.retain(|&u| u != id);
         }
     }
@@ -503,8 +504,9 @@ impl Audio {
         self.loaded.get(id as usize).is_some_and(Option::is_some)
     }
 
-    /// The samples sounds asked to start needed and the mixer did not have, each once, since this
-    /// was last called: what a program loading its samples as they are needed makes next.
+    /// The samples sounds asked to start needed and the mixer did not have (and was not given
+    /// since), each once, since this was last called: what a program loading its samples as they are
+    /// needed makes next.
     pub fn take_missing(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.missing).into_iter().collect()
     }

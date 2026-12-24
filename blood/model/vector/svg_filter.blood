@@ -1,0 +1,272 @@
+/// The filters of an SVG as usvg resolves them: where each works, step by step, and on what.
+namespace ig.model.vector
+
+/// What is done to a layer in `area`, one step after another: the last one's result takes its place.
+struct Filter { area: Rect, steps: Vec<Step> }
+
+/// What one step makes, in `area`, on light (`is_linear`) or on its sRGB encoding.
+struct Step { effect: Effect, area: Rect, is_linear: bool, name: str }
+
+/// What a step is done to: the layer, how opaque it is alone (in black), or what a step before it made.
+@derive(Copy, Eq, Show)
+enum Input { Layer, Alpha, Step(u64) }
+
+enum Effect {
+    /// Premultiplied.
+    Flood([u8; 4])
+    Blur { of: Input, x: f32, y: f32 }
+    Offset { of: Input, x: f32, y: f32 }
+    /// `over` on `under`.
+    Composite { over: Input, under: Input, how: Blend }
+    /// `k0 · over · under + k1 · over + k2 · under + k3`.
+    Arithmetic { over: Input, under: Input, k: [f32; 4] }
+    Merge(Vec<Input>)
+    /// Each channel the most (`grows`) or the least around it.
+    Morphology { of: Input, x: f32, y: f32, grows: bool }
+    Matrix { of: Input, by: Matrix }
+    Noise(Noise)
+    /// `of` from where two channels of `map` say.
+    Displacement { of: Input, map: Input, scale: f32, x: u64, y: u64 }
+}
+
+/// Each channel a sum of all four and one, not premultiplied.
+@derive(Copy)
+struct Matrix { rows: [f32; 20], keeps_alpha: bool = false }
+
+priv const SAME: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+]
+
+/// The filters `links` names, for what fills `bounds`; none leaves nothing of it.
+fn Scene.filters(s: Scene, links: str, bounds: Option<Rect>) -> Vec<Filter> fails { BadSvg } {
+    let out: Vec<Filter> = []
+    let rest = links.trim().clone()
+    while !rest.is_empty() {
+        let end = rest.find(")") ?? fail unknown("the filter", links)
+        if !rest.starts_with("url(") { fail unknown("the filter", links) }
+        if s.filter(s.target(rest[..end + 1])?, bounds)? is .Some(f) { out.push(f) }
+        rest = rest[end + 1..].trim().clone()
+    }
+    out
+}
+
+priv fn Scene.filter(s: Scene, i: u64, bounds: Option<Rect>) -> Option<Filter> fails { BadSvg } {
+    let e = s.elements[i]
+    if e.name != "filter" { fail BadSvg { why: "<${e.name}> is no filter here" } }
+    if is_by_box(e.attribute("primitiveUnits"), false)? {
+        fail BadSvg { why: "a <filter> whose `primitiveUnits` are what it is on is not drawn here" }
+    }
+    let by_box = is_by_box(e.attribute("filterUnits"), true)?
+    let edge: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        let name = (["x", "y", "width", "height"])[k]
+        let l = Length { value: if k < 2 { -10.0 } else { 120.0 }, is_percent: true }
+        if e.attribute(name) is .Some(v) { l = read_length(v)? }
+        edge[k] = share_of(l, if by_box { 1.0 } else { s.whole(name) })
+    }
+    let area = Rect.sized(edge[0], edge[1], edge[2], edge[3]) ?? NOWHERE
+    if !area.has_area() { fail BadSvg { why: "a <filter> of no size" } }
+    if by_box { area = area.across(bounds ?? return .None) ?? return .None }
+    let steps: Vec<Step> = []
+    let made = 1u64
+    for c in e.children {
+        let step = s.elements[c]
+        let effect = read_effect(step, s.children_of(c), steps)?
+        let own = Rect.sized(
+            s.length(step, "x", Length { value: area.left.to_f64() })?,
+            s.length(step, "y", Length { value: area.top.to_f64() })?,
+            s.length(step, "width", Length { value: area.width().to_f64() })?,
+            s.length(step, "height", Length { value: area.height().to_f64() })?,
+        ) ?? NOWHERE
+        if !own.has_area() { fail BadSvg { why: "a <${step.name}> of no size" } }
+        let name = step.attribute("result") ?? ""
+        while name == "" || (step.attribute("result") is .None && std.slice.any(steps, { t => t.name == name })) {
+            name = "result$made"
+            made += 1
+        }
+        if step.attribute("result") is .Some(_) { made += 1 }
+        steps.push(Step { effect, area: own, is_linear: s.works_on_light(c)?, name })
+    }
+    if steps.is_empty() { fail BadSvg { why: "a <filter> of nothing" } }
+    .Some(Filter { area, steps })
+}
+
+priv fn Scene.children_of(s: Scene, i: u64) -> Vec<Element> { [s.elements[c].clone() for c in s.elements[i].children] }
+
+/// Whether step `i` works on light, by its own word or that of what it is in.
+priv fn Scene.works_on_light(s: Scene, i: u64) -> bool fails { BadSvg } {
+    let at = i
+    loop {
+        match s.elements[at].attribute("color-interpolation-filters") {
+            .Some("sRGB") => return false
+            .Some("linearRGB") => return true
+            .Some("auto") => return true
+            .Some(v) => fail unknown("the space of colours", v)
+            .None => at = s.elements[at].parent ?? return true
+        }
+    }
+}
+
+priv fn read_effect(e: Element, children: [Element], steps: [Step]) -> Effect fails { BadSvg } {
+    let of = read_input(e, "in", steps)
+    match e.name {
+        "feFlood" => {
+            let c = read_color(e.attribute("flood-color") ?? "black")?
+            let share = read_share(e.attribute("flood-opacity") ?? "1")?
+            let alpha = to_eight(unit_clamp(c[3].to_f32() / 255.0 * share)).to_f32() / 255.0
+            let p = [0u8, 0, 0, to_eight(alpha).to_u8()]
+            for i in 0u64..3 { p[i] = to_eight(unit_clamp(c[i].to_f32() / 255.0 * alpha)).to_u8() }
+            Effect.Flood(p)
+        }
+        "feGaussianBlur" => {
+            let (x, y) = read_pair(e, "stdDeviation", 0.0)?
+            Effect.Blur { of, x: x.max(0.0), y: y.max(0.0) }
+        }
+        "feOffset" => Effect.Offset { of, x: read_number(e, "dx", 0.0)?, y: read_number(e, "dy", 0.0)? }
+        "feComposite" => {
+            let under = read_input(e, "in2", steps)
+            let how = match e.attribute("operator") ?? "over" {
+                "over" => Blend.Over
+                "in" => Blend.In
+                "out" => Blend.Out
+                "atop" => Blend.Atop
+                "xor" => Blend.Xor
+                "lighter" => Blend.Plus
+                "arithmetic" => {
+                    let k: [f32; 4] = [0.0; 4]
+                    for i in 0u64..4 { k[i] = read_number(e, "k${i + 1}", 0.0)? }
+                    return Effect.Arithmetic { over: of, under, k }
+                }
+                v => fail unknown("the operator", v)
+            }
+            Effect.Composite { over: of, under, how }
+        }
+        "feMerge" => Effect.Merge([read_input(c, "in", steps) for c in children])
+        "feMorphology" => {
+            let grows = match e.attribute("operator") ?? "erode" {
+                "erode" => false
+                "dilate" => true
+                v => fail unknown("the operator", v)
+            }
+            let (x, y) = read_pair(e, "radius", 1.0)?
+            // A radius of nothing counts as one, and so do both where one is below nothing.
+            if x == 0.0 { x = 1.0 }
+            if y == 0.0 { y = 1.0 }
+            if x < 0.0 || y < 0.0 { Effect.Morphology { of, x: 1.0, y: 1.0, grows } }
+            else { Effect.Morphology { of, x, y, grows } }
+        }
+        "feColorMatrix" => Effect.Matrix { of, by: read_matrix(e)? }
+        "feTurbulence" => {
+            let (x, y) = read_pair(e, "baseFrequency", 0.0)?
+            let is_fractal = match e.attribute("type") ?? "turbulence" {
+                "turbulence" => false
+                "fractalNoise" => true
+                v => fail unknown("the noise", v)
+            }
+            Effect.Noise(Noise {
+                x: if x < 0.0 || y < 0.0 { 0.0 } else { x },
+                y: if x < 0.0 || y < 0.0 { 0.0 } else { y },
+                octaves: read_number(e, "numOctaves", 1.0)?.round().to_u32(),
+                seed: read_number(e, "seed", 0.0)?.to_i32(),
+                is_stitched: e.attribute("stitchTiles") == .Some("stitch"),
+                is_fractal,
+            })
+        }
+        "feDisplacementMap" => Effect.Displacement {
+            of,
+            map: read_input(e, "in2", steps),
+            scale: read_number(e, "scale", 0.0)?,
+            x: read_channel(e.attribute("xChannelSelector") ?? "A")?,
+            y: read_channel(e.attribute("yChannelSelector") ?? "A")?,
+        }
+        _ => fail BadSvg { why: "<${e.name}> is no filter done here" }
+    }
+}
+
+/// What the attribute `name` says to work on: where it says nothing, or nothing known, what the step before made.
+priv fn read_input(e: Element, name: str, steps: [Step]) -> Input {
+    let last = if steps.is_empty() { Input.Layer } else { Input.Step(steps.len() - 1) }
+    let text = e.attribute(name) ?? return last
+    match text {
+        "SourceGraphic" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint" => return Input.Layer
+        "SourceAlpha" => return Input.Alpha
+        _ => {}
+    }
+    for i in 0..steps.len() {
+        let k = steps.len() - 1 - i
+        if steps[k].name == text { return Input.Step(k) }
+    }
+    last
+}
+
+priv fn read_number(e: Element, name: str, usual: f32) -> f32 fails { BadSvg } {
+    let n = read_numbers(e.attribute(name) ?? return usual)?
+    if n.len() != 1 { fail unknown("the number", e.attribute(name) ?? "") }
+    n[0].to_f32()
+}
+
+/// Two numbers, or one for both.
+priv fn read_pair(e: Element, name: str, usual: f32) -> (f32, f32) fails { BadSvg } {
+    let n = read_numbers(e.attribute(name) ?? return (usual, usual))?
+    match n.len() {
+        1 => (n[0].to_f32(), n[0].to_f32())
+        2 => (n[0].to_f32(), n[1].to_f32())
+        _ => fail unknown("the pair of numbers", e.attribute(name) ?? "")
+    }
+}
+
+priv fn read_channel(name: str) -> u64 fails { BadSvg } {
+    match name {
+        "R" => 0
+        "G" => 1
+        "B" => 2
+        "A" => 3
+        _ => fail unknown("the channel", name)
+    }
+}
+
+priv fn read_matrix(e: Element) -> Matrix fails { BadSvg } {
+    let n = read_numbers(e.attribute("values") ?? "")?
+    let is_told = e.attribute("values") is .Some(_)
+    let out = Matrix { rows: SAME }
+    match e.attribute("type") ?? "matrix" {
+        "matrix" => {
+            if is_told && n.len() != 20 { fail BadSvg { why: "a <feColorMatrix> of ${n.len()} numbers, not 20" } }
+            for i in 0..n.len() { out.rows[i] = n[i].to_f32() }
+        }
+        "saturate" => {
+            if !is_told { return out }
+            let v = if n.is_empty() { 1.0f32 } else { n[0].to_f32().max(0.0).min(1.0) }
+            out.set_colors([
+                0.213 + 0.787 * v, 0.715 - 0.715 * v, 0.072 - 0.072 * v,
+                0.213 - 0.213 * v, 0.715 + 0.285 * v, 0.072 - 0.072 * v,
+                0.213 - 0.213 * v, 0.715 - 0.715 * v, 0.072 + 0.928 * v,
+            ])
+        }
+        "hueRotate" => {
+            if !is_told { return out }
+            let angle = if n.is_empty() { 0.0f32 } else { n[0].to_f32() } * (std.f32.PI / 180.0)
+            let c = angle.cos()
+            let s = angle.sin()
+            out.set_colors([
+                0.213 + 0.787 * c - 0.213 * s, 0.715 - 0.715 * c - 0.715 * s, 0.072 - 0.072 * c + 0.928 * s,
+                0.213 - 0.213 * c + 0.143 * s, 0.715 + 0.285 * c + 0.140 * s, 0.072 - 0.072 * c - 0.283 * s,
+                0.213 - 0.213 * c - 0.787 * s, 0.715 - 0.715 * c + 0.715 * s, 0.072 + 0.928 * c + 0.072 * s,
+            ])
+        }
+        "luminanceToAlpha" => {
+            out.rows = [0.0; 20]
+            out.rows[15] = 0.2125
+            out.rows[16] = 0.7154
+            out.rows[17] = 0.0721
+        }
+        v => fail unknown("the matrix", v)
+    }
+    out
+}
+
+/// Only what the three colours make of each other.
+priv fn Matrix.set_colors(mut m: Matrix, by: [f32; 9]) {
+    m.keeps_alpha = true
+    for i in 0u64..9 { m.rows[i / 3 * 5 + i % 3] = by[i] }
+}

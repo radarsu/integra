@@ -64,7 +64,7 @@ use integra_math::vec::{add, dot, scale, sub};
 use crate::fill::{Fill, FillStats, Screen, Soft};
 use crate::vfx_emit::{CHUNK, Chunk, GpuEmitters, MAX_EMITTED, VfxEmitter, VfxRow};
 use crate::vfx_slots::{Moved, Slots};
-use crate::{InstanceBuffer, uploads};
+use crate::{InstanceBuffer, gpu, uploads};
 
 mod draw;
 mod meshes;
@@ -237,7 +237,9 @@ impl Vfx<'_> {
             && self.fog.is_empty()
             && self.emitters.is_empty()
             && self.volumes.is_empty()
+            && self.sim.layers.is_empty()
             && self.decals.is_empty()
+            && self.shattered.is_empty()
     }
 }
 
@@ -278,29 +280,12 @@ pub(crate) const MESH_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr
     7 => Uint32x2
 ];
 
-pub(crate) fn sprite_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
-    [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<VfxSprite>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &SPRITE_ATTRIBUTES,
-    })]
-}
-
-pub(crate) fn ribbon_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
-    [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<RibbonVertex>() as u64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &RIBBON_ATTRIBUTES,
-    })]
-}
-
-pub(crate) fn mesh_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
-    [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<VfxMesh>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &MESH_ATTRIBUTES,
-    })]
-}
+pub(crate) const SPRITE_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(gpu::rows(size_of::<VfxSprite>(), wgpu::VertexStepMode::Instance, &SPRITE_ATTRIBUTES))];
+pub(crate) const RIBBON_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(gpu::rows(size_of::<RibbonVertex>(), wgpu::VertexStepMode::Vertex, &RIBBON_ATTRIBUTES))];
+pub(crate) const MESH_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(gpu::rows(size_of::<VfxMesh>(), wgpu::VertexStepMode::Instance, &MESH_ATTRIBUTES))];
 
 /// The VFX shader's group 1: the library's layers, their sampler, the ramps, the tables.
 pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -466,6 +451,17 @@ impl crate::Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_with_only_a_simulation_or_a_broken_object_has_something_to_draw() {
+        assert!(Vfx::NONE.is_empty());
+        let layers = [crate::VfxSimLayer::new([0.0; 3], 0.0, 1.0)];
+        let sim = crate::VfxSimFrame { layers: &layers, ..crate::VfxSimFrame::NONE };
+        assert!(!Vfx { sim, ..Vfx::NONE }.is_empty(), "particles simulated on the GPU");
+        let launch = crate::Launch::new([0.0; 3], [0.0; 3], 1.0, 1.0, 0.0);
+        let shattered = [crate::Shattered { mesh: crate::ShatteredId(0), launch, age: 0.5 }];
+        assert!(!Vfx { shattered: &shattered, ..Vfx::NONE }.is_empty(), "an object in pieces");
+    }
 
     #[test]
     fn half_floats_round_trip_what_a_ramp_holds() {

@@ -1,0 +1,191 @@
+/// FLAC recordings: how a game ships its recorded sounds (lossless, about half a WAV's size), decoded in
+/// bounded steps ([[Decoding]]) so a game can spread the work over frames, and encoded from 16-bit samples
+/// ([[Samples.to_flac]], for packing tools).
+///
+/// Decoding gives exactly the samples a WAV of the same recording gives ([[Samples.from_wav]]).
+namespace ig.audio
+
+/// The bytes before a stream's first frame are metadata.
+priv fn flac_audio(file: [u8]) -> u64 fails { Error } {
+    if file.len() < 4 || file[..4] != b"fLaC" { fail Error { why: "not a FLAC file" } }
+    let at: u64 = 4
+    while at + 4 <= file.len() {
+        let last = file[at] >= 0x80
+        at += 4 + ((file[at + 1].to_u64() << 16) | (file[at + 2].to_u64() << 8) | file[at + 3].to_u64())
+        if last && at <= file.len() { return at }
+    }
+    fail Error { why: "FLAC: its metadata runs past the end" }
+}
+
+/// The least bytes a frame takes: its header, a subframe and its checksum.
+priv const LEAST_FRAME: u64 = 9
+
+/// The bytes a stream of one frame starts with: the marker and one block of metadata.
+priv const STREAM_HEAD: u64 = 42
+
+/// The most bytes one frame decodes to: 65535 frames of two 16-bit channels.
+priv const MOST_PCM: u64 = 262_140
+
+/// A FLAC file being decoded, frame by frame.
+///
+/// The decoder takes whole files, so each frame is given to it as a file of its own: the stream's
+/// description, then the frame renumbered as the first.
+pub struct Decoding {
+    priv file: Vec<u8> = []
+    priv at: u64 = 0
+    priv channels: u8 = 1
+    priv rate: f32 = 0.0
+    /// Samples the file says it has in all (0: it does not say).
+    priv total: u64 = 0
+    priv data: Vec<f32> = []
+    /// The file of one frame, and what it decodes to.
+    priv one: Vec<u8> = []
+    priv pcm: Vec<u8> = []
+}
+
+/// The error of the FLAC package, as this one's.
+priv fn broken(e: flac.Error) -> Error { Error { why: "FLAC: $e" } }
+
+priv fn ours<T>(move r: Result<T, flac.Error>) -> T fails { Error } {
+    match move r { .Ok(v) => v, .Err(e) => fail broken(e) }
+}
+
+/// What a file's header says it is; fails on what no mixer plays (samples of another size, more channels than two).
+priv fn playable(file: [u8]) -> flac.Info fails { Error } {
+    if file.len() >= STREAM_HEAD && file[..4] == b"fLaC" {
+        // Its rate's last four bits, three of its channels less one, five of its samples' size less one.
+        let (channels, bits) = (((file[20] >> 1) & 7) + 1, (((file[20] & 1) << 4) | (file[21] >> 4)) + 1)
+        if bits != 16 || channels > 2 {
+            fail Error { why: "FLAC: $bits-bit, $channels channels: only 16-bit, mono or stereo" }
+        }
+    }
+    ours(try flac.probe(file))?
+}
+
+/// Reads the file's header (16-bit, mono or stereo); its samples come with [[Decoding.step]].
+pub fn Decoding.new(move file: Vec<u8>) -> Decoding fails { Error } {
+    let at = flac_audio(file)?
+    let info = playable(file)?
+    let channels = info.format.channels
+    let total = info.samples_per_channel * channels.to_u64()
+    // No more room than the file could fill 64 times over is taken at its word.
+    let data: Vec<f32> = Vec.with_capacity(std.num.min(total, file.len() * 64))
+    // One frame's description is the file's, without its length, its frames' sizes and its hash.
+    let one = file[..STREAM_HEAD].to_vec()
+    one[4] = 0x80
+    one[21] = one[21] & 0xf0
+    for i in 12..STREAM_HEAD { if i < 18 || i > 21 { one[i] = 0 } }
+    Decoding { file: move file, at, channels, rate: info.format.sample_rate.to_f32(), total, data, one }
+}
+
+/// Decodes `frames` more sample frames or a little more (whole FLAC frames), unless the file ends first;
+/// whether it has.
+pub fn Decoding.step(mut d: Decoding, frames: u64) -> bool fails { Error } {
+    let from = d.data.len()
+    while d.at < d.file.len() && (d.data.len() - from) / d.channels.to_u64() <= frames { d.frame()? }
+    d.at == d.file.len()
+}
+
+/// Decodes the next FLAC frame. A stream does not say how long a frame is: it ends where its checksum
+/// comes out and another begins (every frame of a file begins with the same two bytes), or with the file.
+/// Those bytes can occur inside a frame, so a place that does not decode is passed over for the next.
+priv fn Decoding.frame(mut d: Decoding) fails { Error } {
+    let end = d.at
+    let crc: u16 = 0
+    let why = flac.Error.Truncated
+    while end < d.file.len() {
+        crc = crc16_on(crc, d.file[end])
+        end += 1
+        let next = end + 1 < d.file.len() && d.file[end] == d.file[d.at] && d.file[end + 1] == d.file[d.at + 1]
+        if (crc != 0 || !next || end - d.at < LEAST_FRAME) && end != d.file.len() { continue }
+        if !d.single(end) {
+            why = .Malformed
+            continue
+        }
+        let read = try flac.decode_into(d.one, MOST_PCM, mut d.pcm)
+        if read is .Err(e) {
+            why = e
+            continue
+        }
+        for i in 0..d.pcm.len() / 2 { d.data.push(std.bytes.load_u16_le(d.pcm, i * 2).to_i16().to_f32() / 32768.0) }
+        d.at = end
+        return
+    }
+    fail broken(why)
+}
+
+/// Lays the frame ending at `end` down as a file of its own, numbered 0, its checksums made again;
+/// whether it has a frame's header.
+priv fn Decoding.single(mut d: Decoding, end: u64) -> bool {
+    let frame = d.file[d.at..end]
+    if frame.len() < LEAST_FRAME { return false }
+    // Its number is one to seven bytes, as many as the first has leading ones (none: one byte).
+    let digits = std.num.max((255 ^ frame[4]).leading_zeros().to_u64(), 1)
+    let (size, rate) = (frame[2] >> 4, frame[2] & 15)
+    let more: u64 = (if size == 6 { 1 } else if size == 7 { 2 } else { 0 })
+        + (if rate == 12 { 1 } else if rate == 13 || rate == 14 { 2 } else { 0 })
+    let body = 4 + digits + more
+    if digits > 7 || body + 3 > frame.len() { return false }
+    if frame[body] != crc8(frame[..body]) { return false }
+    d.one.truncate(STREAM_HEAD)
+    d.one.push_bytes(frame[..4])
+    d.one.push(0)
+    d.one.push_bytes(frame[4 + digits..body])
+    d.one.push(crc8(d.one[STREAM_HEAD..]))
+    d.one.push_bytes(frame[body + 1..frame.len() - 2])
+    let sum: u16 = 0
+    for b in d.one[STREAM_HEAD..] { sum = crc16_on(sum, b) }
+    d.one.push((sum >> 8).to_u8())
+    d.one.push(sum.to_u8())
+    true
+}
+
+/// A frame header's checksum (the polynomial 0x07, most significant bit first).
+priv fn crc8(bytes: [u8]) -> u8 {
+    let crc: u8 = 0
+    for b in bytes {
+        crc = crc ^ b
+        for _ in 0..8 { crc = if crc >= 0x80 { (crc << 1) ^ 0x07 } else { crc << 1 } }
+    }
+    crc
+}
+
+/// A frame's checksum with one more byte (the polynomial 0x8005, most significant bit first).
+@inline(always)
+priv fn crc16_on(crc: u16, byte: u8) -> u16 { (crc << 8) ^ CRC16[((crc >> 8) ^ byte.to_u16()).to_u64()] }
+
+/// The whole sound (decoding what is left).
+pub fn Decoding.finish(mut d: Decoding) -> Pcm fails { Error } {
+    let _ = d.step(std.u64.MAX)?
+    if d.total != 0 && d.data.len() != d.total { fail Error { why: "FLAC: it ends before the length it gives" } }
+    Pcm { channels: d.channels, rate: d.rate, data: std.mem.take(mut d.data) }
+}
+
+/// A frame's checksum a byte at a time (the polynomial 0x8005, most significant bit first).
+priv const CRC16: [u16; 256] = crc16_table()
+
+priv fn crc16_table() -> [u16; 256] {
+    let table: [u16; 256] = [0; 256]
+    for i in 0..256 {
+        let crc = i.to_u16() << 8
+        for _ in 0..8 { crc = if crc >= 0x8000 { (crc << 1) ^ 0x8005 } else { crc << 1 } }
+        table[i] = crc
+    }
+    table
+}
+
+/// A FLAC file's samples as they were encoded (checked against the hash it carries).
+pub fn Samples.from_flac(file: [u8]) -> Samples fails { Error } {
+    let _ = playable(file)?
+    // No sound is longer than its FLAC claims; one that does not say is held to a gigabyte.
+    let audio = ours(try flac.decode(file, 1 << 30))?
+    Samples { channels: audio.format.channels, rate: audio.format.sample_rate, data: words_of(audio.pcm_le) }
+}
+
+/// These samples as a FLAC file (lossless).
+pub fn Samples.to_flac(s: Samples) -> Vec<u8> fails { Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(s.data.len() * 2)
+    for x in s.data { put_word(mut bytes, x) }
+    let format = flac.Format { sample_rate: s.rate, channels: s.channels, bits_per_sample: 16 }
+    ours(try flac.encode(format, bytes))?
+}

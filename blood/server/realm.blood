@@ -1,0 +1,299 @@
+/// The simulation: every partition this server hosts, stepped in real time, and everything that crosses between them.
+///
+/// One thread runs it, in tick order. Partitions are independent worlds, each stepped exactly as alone (`stepping.blood`);
+/// what crosses between them (mail, departures, records) is collected after they stepped, in hosted order, so seating a
+/// newcomer and moving an actor from one partition to another are atomic with stepping, with no locks. Every decision
+/// that changes a world enters through its authority (a join, a leave, a command, words, what another partition sent, the
+/// time), so each partition's recording replays on its own.
+///
+/// A [[Realm]] does no waiting and no writing of its own: it is told what others have for it and what time it is, and
+/// what it has for them is left in its [[Post]], its [[Saves]] and its partitions' [[Reel]]s. `director.blood` runs one on
+/// real channels; a test runs one by hand.
+///
+/// **One tick**, in order: the time, once a minute; what the fleet said ([[Realm.heard]]); joins, leaves and operators'
+/// asks ([[Realm.asked]]), commands and words ([[Realm.command]], [[Realm.say]]); the step ([[Realm.step]]) and its
+/// journal; records, mail, departures, and partitions made meanwhile ([[Realm.hand_over]]); once a second what nobody
+/// needs is let go, what is soon needed asked for and the fleet told what changed ([[Realm.chores]]); a save now and
+/// then; and every client whose turn it is its state ([[Realm.send_states]]).
+///
+/// **What this node hosts is the control plane's to say** (`leases.blood`), each partition under a lease. A partition the
+/// rules send an actor to that nobody hosts is asked for, and built on another thread (`moves.blood`) while the actor
+/// stays where it is.
+namespace ig.server
+
+pub struct RealmConfig {
+    pub seed: u64 = 0
+    pub bots: u32 = 0
+    /// The link every bot plays through; none puts them in the server's present.
+    pub bot_link: ig.host.Link = ig.host.Link {}
+    /// Where this session's recordings go, one directory a partition; and those of every session, whose episodes there
+    /// are to replay.
+    pub record: Option<str> = .None
+    pub replays: Option<str> = .None
+    /// Whether worlds are kept between runs.
+    pub keeps_worlds: bool = false
+    /// A stored world this build cannot take on starts the whole game over: a standalone server's, whose worlds are its
+    /// own. A node of a fleet refuses to host it instead.
+    pub starts_over: bool = false
+    /// Ticks between saves of every durable partition; 0: only as they are let go.
+    pub save_every: u64 = 0
+    /// Ticks between the states each client is sent at most. The partitions step every tick regardless.
+    pub state_every: u32 = 1
+    /// How many network threads there are: a session is on the one that is the rest of its number.
+    pub nets: u32 = 1
+    pub build: ig.host.Build = ig.host.Build {}
+}
+
+/// A line for the server's log.
+@derive(Eq, Show)
+pub struct Line { pub text: str, pub is_trouble: bool = false }
+
+/// What the simulation has for the other threads.
+pub struct Post {
+    /// For each network thread, in order; and the states of this tick for its sessions.
+    pub nets: Vec<Vec<ToNet>>
+    pub states: Vec<Vec<Outgoing>>
+    /// Storage of states that went, for the next.
+    pub spares: Vec<Outgoing> = []
+    /// For the rooms blocking callers wait in.
+    pub answers: Vec<(Ask, Answer)> = []
+    pub plane: Vec<ToPlane> = []
+    /// Partitions to make, and how each is recorded and made known to the [[Archivist]].
+    pub plans: Vec<Plan> = []
+    pub reels: Vec<Reeling> = []
+    /// For analytics, their time not said yet.
+    pub events: Vec<ig.analytics.Event> = []
+    pub log: Vec<Line> = []
+}
+
+
+/// One signed-in client: who it is, and where it plays now.
+pub struct Session {
+    pub id: u64
+    /// The account's claim, the character's profile and its newest record among it: what every join hands over.
+    pub who: Playing
+    /// Records written under its claim so far.
+    pub seq: u64 = 0
+    pub partition: Key
+    pub actor: ig.kernel.ActorId
+    /// Counts its moves: a command carrying another is for an actor this client no longer is.
+    pub epoch: u8 = 0
+    pub known: Known
+    /// The worst margin (ms) by which its commands beat the ticks that applied them since its last state, negative if a
+    /// tick found none; none before its first was applied, and after a move.
+    pub margin: Option<f32> = .None
+    pub rate: Rate
+    /// What was measured of its link, its commands and its states, since when it was seated.
+    pub peer: Peer
+    pub since: u64
+}
+
+pub struct Realm<S, C, T> {
+    pub title: T
+    pub game: ig.kernel.Game<S, C>
+    pub hosting: ig.kernel.Hosting<S>
+    pub observed: ig.kernel.Observed<S>
+    pub toolkit: ig.kernel.Toolkit<S, C>
+    pub config: RealmConfig
+    priv driver: Vec<ig.kernel.Tool>
+    priv tools: Vec<ig.kernel.Tool>
+    pub hosts: Hosts<S, C> = Hosts<S, C> {}
+    /// By their numbers, ascending.
+    pub sessions: Vec<Session> = []
+    pub post: Post
+    pub saves: Saves = Saves {}
+    pub rules: Rules = Rules {}
+    pub screens: Screens<S, C>
+    /// What it is now: nanoseconds on the server's clock and seconds since 1970, and the ticks so far.
+    pub now: u64 = 0
+    pub unix: u64 = 0
+    pub ticks: u64 = 0
+    /// The minute the partitions were last told the time in.
+    priv last_minute: Option<u64> = .None
+    /// This node, once registered.
+    pub me: Option<Here> = .None
+    /// Partitions being made, and who waits for them; who waits for the control plane to have one hosted here.
+    pub building: Vec<Building> = []
+    pub parked: Vec<Parked> = []
+    /// Admissions issued and not used yet, by ticket.
+    pub tickets: Map<str, Ticket> = Map.new()
+    /// Moves to partitions hosted elsewhere the fleet has not answered yet.
+    pub away: Vec<Away> = []
+    priv next_away: u64 = 1
+    /// Partitions let go for a move, each until its last save (by number) is written.
+    priv handing_back: Vec<(str, ig.kernel.Epoch, u64)> = []
+    /// Records the rules changed since they last went to the control plane, one a character; and sessions that ended,
+    /// whose claims are released once their partition stepped past their leaving.
+    pub records: Vec<ig.cluster.RecordWrite> = []
+    pub leaving: Vec<Leaving> = []
+    /// The write that erased the worlds when the game last started over; whether this server asked for that.
+    priv erased: u64 = 0
+    priv is_starting_over: bool = false
+    /// The last save of each partition let go, until it is written: hosting it again waits for it.
+    priv written: Map<str, u64> = Map.new()
+    /// Instances asked for ahead of travellers, and those let go for being vacant, with the tick of either.
+    pub prewarming: Map<str, u64> = Map.new()
+    pub cooling: Map<str, u64> = Map.new()
+    /// Directory reports not sent yet, one a partition.
+    pub directory: Vec<ig.cluster.PartitionReport> = []
+    /// Bots no place took in yet.
+    pub waiting_bots: u32
+    /// Destinations not hosted, and mail dropped, each told once.
+    priv told: std.Set<str> = std.Set.new()
+    /// What each network thread was given of the content.
+    priv given: Vec<Given>
+    priv stamps: u64 = 0
+    priv next_reel: u64 = 1
+    priv next_build: u64 = 1
+    /// What sessions that ended had measured, and what the ticks took.
+    /// Whether analytics takes events, and the account that played each identity last.
+    pub is_analyzed: bool = false
+    accounts: Map<u64, u64> = Map.new()
+    pub past: Past = Past {}
+    pub totals: Measures = Measures {}
+    pub times: Ticks
+    /// The slowest tick since the last heartbeat (ns), and how many partitions were let go so far.
+    pub slowest: u64 = 0
+    pub released: u64 = 0
+    pub overflows: u64 = 0
+}
+
+/// A simulation hosting nothing yet.
+pub fn Realm.new<S: ig.kernel.Columns + std.Storable, C: std.Storable, T: Title<S, C> + Copy>(
+    title: T, data: ig.data.Pack, move config: RealmConfig
+) -> Realm<S, C, T> fails { BadGame } {
+    let game = rules_of(title, data)?
+    let nets = config.nets.to_u64()
+    let post = Post { nets: [[] for _ in 0..nets], states: [[] for _ in 0..nets] }
+    Realm<S, C, T> {
+        title, driver: driver_tools(game), tools: game.tools(), game, hosting: Title.hosting(title),
+        observed: Title.observed(title), toolkit: Title.toolkit(title), waiting_bots: config.bots, post, given: [Given.new() for _ in 0..nets],
+        times: Ticks.new(), config, screens: Screens.new(),
+    }
+}
+
+// ---- what is left for others ----
+
+pub fn Post.say(mut p: Post, move text: str) { p.log.push(Line { text }) }
+pub fn Post.warn(mut p: Post, move text: str) { p.log.push(Line { text, is_trouble: true }) }
+
+/// `answer`, for whoever asked.
+pub fn Post.answer(mut p: Post, ask: Ask, move answer: Answer) {
+    if ask.desk.to_u64() < p.nets.len() {
+        p.nets[ask.desk.to_u64()].push(.Answer { id: ask.id, answer })
+    } else {
+        p.answers.push((ask, answer))
+    }
+}
+
+/// For the network thread `session` is on.
+fn Post.to(mut p: Post, session: u64, move what: ToNet) { p.nets[session % p.nets.len()].push(what) }
+
+fn Post.tell(mut p: Post, session: u64, message: ig.protocol.ServerMsg) {
+    p.to(session, .Say { session, message: ig.protocol.encode(message) })
+}
+
+/// Session `session` is over, `last` the last its client hears.
+fn Post.end(mut p: Post, session: u64, last: Option<ig.protocol.ServerMsg>) {
+    let coded: Option<Vec<u8>> = match last { .Some(message) => .Some(ig.protocol.encode(message)), .None => .None }
+    p.to(session, .End { session, last: coded })
+}
+
+fn Post.kick(mut p: Post, session: u64, kind: ig.protocol.Refusal, reason: str) {
+    p.end(session, .Some(.Refused { kind, reason: reason.clone() }))
+}
+
+/// A notice for the control plane.
+fn Post.notice(mut p: Post, move request: ig.cluster.ControlRequest) { p.plane.push(.Notice(request)) }
+
+// ---- a tick's beginning ----
+
+/// A tick begins at `now`: every partition is told the time as the minute turns (and one just hosted, on its first
+/// tick).
+pub fn Realm.begin<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, now: u64, unix: u64) {
+    r.now = now
+    r.unix = unix
+    if r.last_minute == .Some(unix / 60) { return }
+    r.last_minute = .Some(unix / 60)
+    for h in mut r.hosts.list { h.authority.tell(.Time { unix }) }
+}
+
+/// The place of session `id`, while it plays.
+pub fn Realm.session<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, id: u64) -> Option<u64> {
+    let (low, high) = (0u64, r.sessions.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if r.sessions[mid].id < id { low = mid + 1 } else { high = mid }
+    }
+    if low < r.sessions.len() && r.sessions[low].id == id { .Some(low) } else { .None }
+}
+
+/// The session playing `actor` in `partition`.
+fn Realm.player<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, partition: Key, actor: ig.kernel.ActorId) -> Option<u64> {
+    for i in 0..r.sessions.len() {
+        if r.sessions[i].partition == partition && r.sessions[i].actor == actor { return .Some(i) }
+    }
+    .None
+}
+
+/// The place of the partition session `i` plays in: always there while it plays.
+fn Realm.home_of<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, i: u64) -> u64 {
+    match r.hosts.place(r.sessions[i].partition) { .Some(at) => at, .None => r.hosts.list.len() }
+}
+
+/// What a network thread or the operators' API asks.
+pub fn Realm.asked<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, move what: ToRealm
+) needs { std.sys.Random } {
+    match what {
+        .Join(joining) => r.join(joining),
+        .Leave { session, why } => r.leave(session, why),
+        .Redeem { ticket, ask } => {
+            let admitted = r.redeem(ticket)
+            r.post.answer(ask, .Redeemed(admitted))
+        },
+        .Inspect { partition, filter, ask } => {
+            let answer = match r.place_for(partition) {
+                .Ok(i) => Answer.Json { status: 200, body: r.hosts.list[i].authority.world.inspect(filter) },
+                .Err(why) => Answer.Json { status: why.status, body: why.why.clone() },
+            }
+            r.post.answer(ask, answer)
+        },
+        .Status { ask } => {
+            let body = ig.kernel.json_text(r.status())
+            r.post.answer(ask, .Json { status: 200, body })
+        },
+        .Op { request, ask } => r.api_op(request, ask),
+        .SessionOp { session, id, tool, args } => r.session_op(session, id, tool, args),
+        .LiveData { files } => for key in r.hosts.keys() {
+            let .Some(i) = r.hosts.place(key) else { continue }
+            let level = match r.hosts.list[i].level { .Some(name) => ig.kernel.json_str(name), .None => std.json.Value.Null }
+            let args = ig.kernel.json_text(ig.kernel.json_object([("files", ig.kernel.json_str(files)), ("level", level)]))
+            r.request_op(key, .None, ig.kernel.LIVE_DATA_TOOL, args, .Log, "live data")
+        },
+        .Screen { session, ask } => r.screen(session, ask),
+        .Rate { session, interval } => if r.session(session) is .Some(i) {
+            r.sessions[i].rate.ask(interval, r.config.state_every)
+        },
+        .ScreenOver(over) => r.screen_ended(over),
+        .Links(reports) => r.heard_links(reports),
+    }
+}
+
+/// A command for the actor its client is, if it knows it is.
+pub fn Realm.command<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable, T>(mut r: Realm<S, C, T>, move input: Input<C>) {
+    let .Some(i) = r.session(input.session) else { return }
+    if r.sessions[i].epoch != input.epoch { return }
+    let at = r.home_of(i)
+    let arrived = input.arrived.to_f64() / 1e9
+    let Input { seq, sent, .. } = move input
+    r.hosts.list[at].authority.submit(r.game, r.sessions[i].actor, seq, sent, arrived)
+}
+
+/// Words are said where the speaker is now (after any move), as its character.
+pub fn Realm.say<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, move said: Said) {
+    let .Some(i) = r.session(said.session) else { return }
+    let at = r.home_of(i)
+    r.hosts.list[at].authority.say(r.sessions[i].actor, r.sessions[i].who.name.clone(), said.text.clone())
+}
+

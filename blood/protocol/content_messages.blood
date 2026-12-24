@@ -1,0 +1,150 @@
+/// Content nodes on the wire: sent before the first state that names them.
+///
+/// A batch is split so that no message is larger than [[MAX_CONTENT_MESSAGE]], unless one node alone is: small
+/// frames, so that a slow link shows progress frame by frame and a client joining is never judged on one long
+/// write. A node is compressed and encoded once for every client that needs it ([[ContentFrames]]).
+namespace ig.protocol
+
+pub const MAX_CONTENT_MESSAGE: u64 = 16 * 1024
+/// The largest node a client takes, inflated, and the most children one may name.
+pub const MAX_CONTENT_NODE: u64 = MAX_SNAPSHOT_BYTES
+pub const MAX_CONTENT_CHILDREN: u64 = 65536
+
+/// One node as sent.
+@derive(Eq)
+pub struct ContentNode {
+    pub hash: ig.kernel.ContentHash
+    /// The nodes it names.
+    pub children: Hashes
+    pub compression: StateCompression
+    pub bytes: Bytes
+}
+
+impl ig.kernel.Wire for ContentNode {
+    fn put_wire(x: ContentNode, mut out: Vec<u8>) {
+        put_hash(mut out, x.hash)
+        ig.kernel.Wire.put_wire(x.children, mut out)
+        ig.kernel.Wire.put_wire(x.compression, mut out)
+        ig.kernel.Wire.put_wire(x.bytes, mut out)
+    }
+    fn get_wire(bytes: [u8], mut at: u64) -> ContentNode fails { ig.kernel.NotWire } {
+        let hash = get_hash(bytes, mut at)?
+        let children: Hashes = ig.kernel.Wire.get_wire(bytes, mut at)?
+        let compression: StateCompression = ig.kernel.Wire.get_wire(bytes, mut at)?
+        ContentNode { hash, children, compression, bytes: ig.kernel.Wire.get_wire(bytes, mut at)? }
+    }
+    fn wire_shape() -> ig.kernel.WireShape {
+        .Tuple { items: [
+            ig.kernel.Wire.wire_shape<(u64, u64)>(), ig.kernel.Wire.wire_shape<Hashes>(),
+            ig.kernel.Wire.wire_shape<StateCompression>(), ig.kernel.Wire.wire_shape<Bytes>(),
+        ] }
+    }
+}
+
+/// `node`, its bytes compressed as `how` asks when that makes them smaller.
+pub fn ContentNode.of(node: ig.kernel.Node, how: StateCompression) -> ContentNode {
+    let packer = Packer {}
+    pack_node(mut packer, node, how)
+}
+
+priv fn pack_node(mut p: Packer, node: ig.kernel.Node, how: StateCompression) -> ContentNode {
+    let (compression, bytes) = match pack(mut p, node.bytes(), how) {
+        .Some(took) => (StateCompression.Lz4, p.packed[..took].to_vec()),
+        .None => (StateCompression.None, node.bytes().to_vec()),
+    }
+    let children = Hashes { list: node.children() }
+    ContentNode { hash: node.hash(), children, compression, bytes: Bytes { raw: bytes } }
+}
+
+/// The node as it was made, if it is within bounds and what its name says.
+pub fn ContentNode.node(n: ContentNode) -> ig.kernel.Node fails { DecodeError } {
+    if n.children.list.len() > MAX_CONTENT_CHILDREN { fail DecodeError { why: "content node names too many children" } }
+    if n.bytes.raw.len() > MAX_CONTENT_NODE { fail DecodeError { why: "content node too large" } }
+    let plain: Vec<u8> = []
+    if n.compression == .Lz4 { inflate(n.bytes.raw, MAX_CONTENT_NODE, "content node", mut plain)? }
+    let bytes: [u8] = if n.compression == .Lz4 { plain } else { n.bytes.raw }
+    let node = ig.kernel.Node.new(n.children.list, bytes)
+    if node.hash() != n.hash { fail DecodeError { why: "content node ${n.hash.hex()} is not what its name says" } }
+    node
+}
+
+/// Keep every node of a content message in `nodes`, so that the states after it can be restored: how many, or
+/// what was wrong with the first refused. The others are kept all the same.
+pub fn receive_content(mut nodes: ig.kernel.Nodes, sent: [ContentNode]) -> u64 fails { DecodeError } {
+    let refused: Option<DecodeError> = .None
+    let kept: u64 = 0
+    for one in sent {
+        match (try one.node()) {
+            .Ok(node) => {
+                nodes.receive(one.hash, node) ?? ()
+                kept += 1
+            },
+            .Err(e) => if refused is .None { refused = .Some(e) },
+        }
+    }
+    if refused is .Some(e) { fail e }
+    kept
+}
+
+/// Content nodes as they go on the wire, each compressed and encoded once and shared by every message that
+/// carries it: a server keeps one for all its sessions. They stay until [[ContentFrames.retain]] lets them go.
+pub struct ContentFrames {
+    /// By name and whether compressed.
+    priv encoded: Map<(ig.kernel.ContentHash, bool), Vec<u8>>
+    priv packer: Packer
+}
+
+pub fn ContentFrames.new() -> ContentFrames { ContentFrames { encoded: Map.new(), packer: Packer {} } }
+
+/// The place of [[ServerMsg.Content]] among [[ServerMsg]]'s variants.
+const CONTENT: u8 = 10
+
+/// `hashes`, in the order given (children before the nodes naming them, as `ig.kernel.Nodes.missing` lists
+/// them), as messages in order. Fails with one that is not in `nodes`.
+pub fn ContentFrames.messages(
+    mut f: ContentFrames, nodes: ig.kernel.Nodes, hashes: [ig.kernel.ContentHash], how: StateCompression,
+) -> Vec<Vec<u8>> fails { ig.kernel.Lacking } {
+    let messages: Vec<Vec<u8>> = []
+    let (batch, count): (Vec<u8>, u64) = ([], 0)
+    for hash in hashes {
+        let at = f.encode(nodes, hash, how)?
+        let node: [u8] = f.encoded.values_view()[at]
+        // The variant's place and a count of at most five bytes come on top.
+        if count > 0 && batch.len() + node.len() + 6 > MAX_CONTENT_MESSAGE {
+            messages.push(content_message(batch, count))
+            batch.clear()
+            count = 0
+        }
+        batch.push_bytes(node)
+        count += 1
+    }
+    if count > 0 { messages.push(content_message(batch, count)) }
+    messages
+}
+
+/// Where the node called `hash` is, encoded.
+priv fn ContentFrames.encode(
+    mut f: ContentFrames, nodes: ig.kernel.Nodes, hash: ig.kernel.ContentHash, how: StateCompression,
+) -> u64 fails { ig.kernel.Lacking } {
+    let key = (hash, how == .Lz4)
+    if f.encoded.index_of_opt(key) is .Some(at) { return at }
+    let .Some(node) = nodes.get(hash) else { fail ig.kernel.Lacking { nodes: [hash] } }
+    f.encoded.put(key, encode(pack_node(mut f.packer, node, how)))
+}
+
+priv fn content_message(nodes: [u8], count: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(nodes.len() + 6)
+    out.push(CONTENT)
+    ig.kernel.put_varint(mut out, count)
+    out.push_bytes(nodes)
+    out
+}
+
+/// Forget every node `keep` says no to: those no world names any more.
+pub fn ContentFrames.retain(mut f: ContentFrames, keep: ig.kernel.ContentHash -> bool) {
+    let old = std.mem.replace(mut f.encoded, Map.new())
+    f.encoded = old.filter { key, _ => keep(key.0) }
+}
+
+/// How many nodes are kept, each once for compressed and once for not.
+pub fn ContentFrames.len(f: ContentFrames) -> u64 { f.encoded.len() }

@@ -7,6 +7,7 @@
 pub mod color;
 pub mod contour;
 pub mod ease;
+pub mod elementary;
 pub mod fault;
 pub mod figures;
 pub mod grid;

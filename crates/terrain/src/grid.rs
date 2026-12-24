@@ -88,7 +88,12 @@ impl<T: Copy> Grid<T> {
 }
 
 /// Where a grid lies in the world.
+///
+/// Laid out as declared: a lookup may subtract the origin and divide by the cell four lanes at a time,
+/// and with the counts beside the origin the lanes nobody reads would divide their bits as subnormal
+/// numbers, tens of times slower.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[repr(C)]
 pub struct Frame {
     /// World `(x, z)` of sample `(0, 0)`.
     pub origin: [f32; 2],

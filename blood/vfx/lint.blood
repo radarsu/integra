@@ -1,0 +1,561 @@
+/// **What an author who cannot see the result gets wrong**, found from the data alone ([[lint]]): the mistakes the
+/// authoring guide lists under "what looks wrong, and why" and "roles and quality", each with what to change. It
+/// reads the effect as it is played (its params put in, the effects it uses laid into it), so a finding in a used
+/// part is named by its layer (`<use>/<layer>`).
+///
+/// Every rule is narrow on purpose: it fires where the data all but proves the fault and is silent where it merely
+/// might be there, since a lint that cries wolf is switched off. A warning is a fault to mend; a note is right for
+/// some effects and wrong for most, to be looked at once.
+namespace ig.vfx
+
+/// How sure a [[Finding]] is.
+@derive(Copy, Eq, Show, Hash)
+pub enum Severity {
+    /// A fault: mend it.
+    Warn
+    /// Right for some effects, wrong for most: look once.
+    Note
+}
+pub fn Severity.name(s: Severity) -> str { match s { .Warn => "warn", .Note => "note" } }
+
+/// One thing [[lint]] found.
+@derive(Eq, Show)
+pub struct Finding {
+    pub severity: Severity
+    /// Which rule (stable: what a tool filters by and the guide explains).
+    pub code: str
+    /// The layer it is about (none: the effect as a whole).
+    pub layer: Option<str>
+    /// What is wrong and what to change.
+    pub message: str
+}
+pub fn Finding.json(f: Finding) -> Json {
+    object_of([
+        ("severity", Json.text(f.severity.name())), ("code", Json.text(f.code))
+        ("layer", match f.layer { .Some(layer) => Json.text(layer), .None => .Null }),
+        ("message", Json.text(f.message)),
+    ])
+}
+
+/// Everything found so far.
+@derive(Default)
+struct Findings { all: Vec<Finding> = [] }
+fn Findings.say(mut f: Findings, severity: Severity, code: str, layer: Option<str>, message: str) {
+    f.all.push(Finding { severity, code: code.clone(), layer: layer.clone(), message: folded(message) })
+}
+fn Findings.warn(mut f: Findings, code: str, layer: Layer, message: str) {
+    f.say(.Warn, code, .Some(layer.name.clone()), message)
+}
+fn Findings.note(mut f: Findings, code: str, layer: Layer, message: str) {
+    f.say(.Note, code, .Some(layer.name.clone()), message)
+}
+fn Findings.warn_whole(mut f: Findings, code: str, message: str) { f.say(.Warn, code, .None, message) }
+
+/// Everything about the effect `id` of `library` that is likely a mistake, the effect's own first, then its layers'
+/// in order.
+pub fn lint(library: Library, id: EffectId) -> Vec<Finding> {
+    let effect = library.get(id) ?? return []
+    let found = Findings {}
+    lint_roles(effect, mut found)
+    lint_light(library, effect, mut found)
+    let on_figure = effect.on_body()
+    for layer in effect.layers {
+        if layer.what is .Sprites(e) { lint_emitter(library, effect, layer, e, on_figure, mut found) }
+    }
+    lint_ribbons(effect, mut found)
+    for i in 0..effect.layers.len() { lint_layer(library, effect, i, mut found) }
+    for layer in effect.layers { lint_drawn_on(effect, layer, mut found) }
+    lint_simulated(effect, mut found)
+    lint_names(effect, mut found)
+    lint_target(effect, mut found)
+    found.all
+}
+
+/// Whether two layers are ever drawn at the same moment.
+priv fn overlap(a: Layer, b: Layer) -> bool { a.start < b.end && b.start < a.end }
+
+/// Whether some layer beside `layer` stands in for it where `lacking` is not drawn.
+priv fn stood_in(effect: Effect, layer: Layer, lacking: Without) -> bool {
+    effect.layers.any { other => other.without == .Some(lacking) && overlap(layer, other) }
+}
+
+// ---- Light ----
+
+/// A ramp's brightest light (its top stop's brightest channel).
+priv fn ramp_peak(library: Library, ramp: u32) -> f32 {
+    let named = library.ramps.get_view(ramp.to_u64()) ?? return 1.0
+    let most: f32 = 0.0
+    for c in named.drawn.colors { most = most.max(c.x).max(c.y).max(c.z) }
+    most
+}
+/// Whether a flipbook emitter's `glow` draws anything through `ramp`: its book's frames carry the light of hot gas,
+/// or (one baked without: smoke alone, read at the ramp's foot everywhere) the ramp's foot is not black.
+priv fn book_glows(library: Library, book: u32, ramp: u32) -> bool {
+    let texture = library.book(book) ?? return true
+    if texture.emissive { return true }
+    let named = library.ramps.get_view(ramp.to_u64()) ?? return false
+    let foot = named.drawn.colors[0]
+    foot.x > 0.0 || foot.y > 0.0 || foot.z > 0.0
+}
+/// How bright an emitter's sprites get: a flipbook's glow through its ramp, a procedural sprite's colour times its
+/// glow.
+priv fn Emitter.brightness(e: Emitter, library: Library) -> f32 {
+    let glow = e.glow.most().max(0.0)
+    match e.look {
+        .Book(b) => if e.distort is .None
+            && book_glows(library, b.book, b.ramp) { glow * ramp_peak(library, b.ramp) } else { 0.0 },
+        .Particle(_) | .Effect(_) => glow * e.color.brightest(),
+        .Trail => 0.0,
+    }
+}
+/// How bright a material's light gets through its ramp (0 for a distortion's).
+priv fn material_brightness(library: Library, m: ig.render.VfxMaterial) -> f32 {
+    if m.distorts { 0.0 } else { m.emissive * ramp_peak(library, m.ramp) }
+}
+priv fn brightest_of(color: ig.math.Vec3) -> f32 { color.x.max(color.y).max(color.z).max(0.0) }
+
+/// Fire with no light of its own.
+priv fn lint_light(library: Library, effect: Effect, mut found: Findings) {
+    if effect.part || effect.layers.any({ l => l.what is .Light(_) }) { return }
+    let brightest: f32 = 0.0
+    for layer in effect.layers {
+        brightest = brightest.max(match layer.what {
+            .Sprites(e) => e.brightness(library),
+            .Ribbon(r) => material_brightness(library, r.material),
+            .Mesh(m) => material_brightness(library, m.material),
+            .Volume(v) => v.glow.most().max(0.0) * ramp_peak(library, v.ramp),
+            .Debris(d) => d.glow.most().max(0.0),
+            .Decal(d) => if d.glows() { d.glow.most().max(0.0) * brightest_of(d.glow_color) } else { 0.0 },
+            .Light(_) | .Fog(_) => 0.0,
+        })
+    }
+    if brightest < 4.0 { return }
+    found.say(.Note, "no-light", .None, """
+        it glows (fire, a flash, hot gas) and has no `light` layer: it will not light the ground or the faces round it,
+        and will look pasted on. Add one (`"kind": "light"`, its `intensity` following the glow), unless it only ever
+        plays with an effect that has one.
+        """)
+}
+
+// ---- Roles ----
+
+/// Something must be for play, and not everything.
+priv fn lint_roles(effect: Effect, mut found: Findings) {
+    if !effect.part && effect.layers.len() > 0 && effect.layers.all({ l => l.role.gameplay <= 0.0 }) {
+        found.warn_whole("no-gameplay", """
+            no layer has a `gameplay` role: at the lowest quality, or when a fight fills the screen, the whole effect
+            may be thinned to nothing. Give what tells the player something (its flash, its core, its light) `"role":
+            "gameplay"`, or a `gameplay` share.
+            """)
+    }
+    if effect.layers.len() >= 3 && effect.layers.all({ l => l.role.single() == .Some(.Gameplay) }) {
+        found.warn_whole("all-gameplay", """
+            every layer is `gameplay`, which is never thinned: nothing of it can be left out at a low quality or in a
+            full fight. Keep `gameplay` for what a player must see; make the rest `identity` (the default) or
+            `cosmetic`, or give a layer shares (`{ "gameplay": 1, "cosmetic": 3 }`).
+            """)
+    }
+    for layer in effect.layers {
+        let .Sprites(e) = layer.what else { continue }
+        let never_thinned = alive_of(effect, layer, e) * layer.role.gameplay
+        if never_thinned <= 40.0 { continue }
+        found.warn("gameplay-heavy", layer, """
+            about ${fixed(never_thinned, 0)} of its sprites are `gameplay`, drawn whatever the quality and however
+            full the fight: keep what is for play small. Give most of it to `identity` or `cosmetic` by shares
+            (`"role": { "gameplay": 1, "identity": 3 }`).
+            """)
+    }
+}
+
+// ---- Emitters ----
+
+/// The mean of a curve over 0..1.
+priv fn mean_of(curve: Curve) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..33 { sum += curve.at(i.to_f32() / 32.0) }
+    sum / 33.0
+}
+
+priv fn lint_emitter(
+    library: Library, effect: Effect, layer: Layer, e: Emitter, on_figure: bool, mut found: Findings,
+) {
+    let size = e.size.most() * e.size_random.most.max(e.size_random.least) * layer.scale
+    let burst_only = e.burst > 0 && e.rate <= 0.0 && e.per_metre <= 0.0
+    let is_book = e.look is .Book(_)
+    let is_looped = e.look is .Book(b) && b.looped
+
+    // A flash: a bright glow sprite thrown once. Brief and no bigger than the fire, or it is haze.
+    if e.look == .Particle(.Glow) && burst_only && !e.attached && e.brightness(library) >= 2.5 {
+        let bright_for = e.life.most * mean_of(e.alpha).clamp(0.0, 1.0)
+        if bright_for > 0.12 {
+            found.warn("haze-ball", layer, """
+                a flash that stays ${fixed(bright_for, 2)} s at full brightness (its `life` times its mean `alpha`):
+                past about 0.12 s a flash reads as a ball of haze, not as light. Two or three frames: `"life": 0.08`,
+                `"alpha": [1, 0]`; what lingers belongs to the `light` layer.
+                """)
+        } else if size > 1.5 * effect.size {
+            found.warn("haze-ball", layer, """
+                a flash ${fixed(size, 2)} m in radius in an effect ${fixed(effect.size, 2)} m big: past about 1.5
+                times the effect's `size` it hides the fire in a ball of haze. A little larger than the fire is enough
+                (`"size"` near ${fixed(1.2 * effect.size, 2)}).
+                """)
+        }
+    }
+
+    // Many alike at once: the same size, the same turn, the same frame.
+    let small = size < 0.05 * effect.size || e.look is .Trail || e.look == .Particle(.Spark)
+    let same_size = e.size_random.least == e.size_random.most
+    let same_turn = e.spin.least == e.spin.most && e.spin_rate.least == e.spin_rate.most
+    let same_frame = !(is_looped && e.frames is .Rate(_))
+    if e.burst >= 8 && !small && same_size && same_turn && same_frame {
+        found.warn("picket-fence", layer, """
+            a burst of ${e.burst} sprites all the same size, turn and frame: they read as a row of copies (a picket
+            fence). Give them `"size_random": [0.75, 1.25]` and, unless they must stand upright, `"spin": [0, 360]`;
+            fewer, larger and more varied is better than many alike.
+            """)
+    }
+
+    // Gone while still there: neither faded, eaten away, shrunk nor played out.
+    let ends_visible = e.alpha.at(1.0) > 0.25 && e.size.at(1.0) > 0.25 * e.size.most()
+    let plays_out = is_book && !is_looped && e.frames == .Life
+    let glows_out = !is_book && e.glow.most() > 0.0 && e.glow.at(1.0) <= 0.0
+    if ends_visible && e.erosion.at(1.0) < 0.5 && !plays_out && !glows_out && e.attract <= 0.0 && !e.held {
+        found.warn("pop-out", layer, """
+            its sprites die at alpha ${fixed(e.alpha.at(1.0), 2)} with nothing eating them away: they pop out of
+            sight. End `alpha` at 0 (`[0, 1, 0.8, 0]`), or erode a flipbook away (`"erosion": [0, 0.2, 0.9]`), or
+            shrink it to nothing.
+            """)
+    }
+    if e.look is .Book(b) && e.distort is .None { lint_smoke(library, layer, e, b, mut found) }
+
+    // A flight's heart left behind where it was spawned. An effect played on a figure (one that spawns on a body) is
+    // no shot: what it leaves where the figure set off is meant to stay there (a dash's afterimage, the dust its
+    // push-off kicked up).
+    let rides = e.attached || e.inherit > 0.0
+    let lives_through = effect.duration.is_finite() && e.life.most >= 0.5 * effect.duration
+    if effect.trails() && burst_only && !rides && !on_figure && lives_through {
+        found.warn("left-behind", layer, """
+            a burst that lives through a flight but stays where it was spawned: the shot flies on without it. What rides
+            with the shot is `"attached": true` (and `"held": true`, so it goes as the shot strikes).
+            """)
+    }
+    // Its particles outliving the effect by far.
+    if effect.duration.is_finite() && !e.held && e.life.most > 3.0 * effect.duration {
+        found.warn("past-duration", layer, """
+            its particles live up to ${fixed(e.life.most, 2)} s in an effect of ${fixed(effect.duration, 2)} s: the
+            effect is kept alive, drawn and budgeted for all of it. Shorten `life`, or lengthen `duration` if the
+            effect really lasts that long.
+            """)
+    }
+    if e.trail is .Some(trail) { lint_trail(effect, layer, e, trail, mut found) }
+}
+
+/// Smoke as dirt, and fire past what its ramp was baked for.
+priv fn lint_smoke(library: Library, layer: Layer, e: Emitter, book: BookLook, mut found: Findings) {
+    let albedo = brightest_of(e.color.at(0.0, [])).max(brightest_of(e.color.at(1.0, [])))
+    // Lit, nearly black, nearly opaque.
+    if e.lit >= 0.5 && albedo < 0.03 && e.alpha.most() >= 0.8 {
+        found.warn("dirt-clumps", layer, """
+            smoke with albedo ${fixed(albedo, 3)} at alpha ${fixed(e.alpha.most(), 2)}: nearly black and nearly
+            opaque, it reads as clumps of dirt. Lighter (`"color"` near [0.07, 0.065, 0.06] or above), thinner
+            (`alpha` peaking near 0.6), bigger, and eaten away late (`erosion` rising in its last third).
+            """)
+    }
+    if book_glows(library, book.book, book.ramp) && e.glow.most() > 4.0 {
+        found.warn("too-bright", layer, """
+            a flipbook glowing at ${fixed(e.glow.most(), 1)} times its ramp: fire this bright washes out to salmon and
+            pink (the ramp is HDR already; a `glow` near 1 is the baked look). Keep its peak under about 3.5, and put
+            a burst's first-frame brightness in a flash and the `light`.
+            """)
+    }
+}
+
+/// Trails are ribbons: many of them are dear. Many coarse ones (a firework's tails, two or three pieces each) are
+/// allowed while they leave a quarter of the ribbon budget to spare; many fine ones are not.
+priv fn lint_trail(effect: Effect, layer: Layer, e: Emitter, trail: Trail, mut found: Findings) {
+    for quality in QUALITIES {
+        if !layer.drawn_at(quality) { continue }
+        let shares = layer.role.shares(quality, 1.0)
+        let count = if shares.drawn > 0.0 {
+            alive_of(effect, layer, e) * shares.present * (shares.drawn / shares.present)
+        } else {
+            0.0
+        }
+        let points = count * (trail.segments + 1).to_f32()
+        let most = Budget.of(quality).points
+        if !((count > 40.0 && trail.segments > 4) || points > most.to_f32() * 0.75) { continue }
+        found.warn("trail-cost", layer, """
+            about ${fixed(count, 0)} particles each with a trail at `${quality.name()}` (${fixed(points, 0)} ribbon
+            points; an effect may have $most): trails are for the few streamers that read, or many coarse ones (a
+            firework's tails) that leave a quarter of that to spare, not for every spark. Split the emitter (a few
+            with a `trail`, the rest without), lower `segments`, or draw the trailed ones only `at_least` a quality.
+            """)
+        return
+    }
+}
+
+// ---- Ribbons ----
+
+/// Additive ribbons over each other add up past their ramp.
+priv fn lint_ribbons(effect: Effect, mut found: Findings) {
+    let adding: Vec<u64> = []
+    for i in 0..effect.layers.len() {
+        if effect.layers[i].what is .Ribbon(r) && r.material.opacity < 0.25 && !r.material.distorts { adding.push(i) }
+    }
+    for i in 0..adding.len() {
+        let layer = effect.layers[adding[i]]
+        let names: Vec<str> = []
+        let summed: f32 = 0.0
+        // Said once, at the first of the stack.
+        let first = true
+        for k in 0..adding.len() {
+            let other = effect.layers[adding[k]]
+            let near = layer.offset.sub(other.offset).length() < 0.25 * effect.size.max(0.1)
+            if !near || !overlap(layer, other) { continue }
+            if k < i { first = false }
+            names.push(other.name.clone())
+            if other.what is .Ribbon(r) { summed += r.material.emissive * brightest_of(r.color.rgb) * other.intensity }
+        }
+        if names.len() < 3 || summed <= 2.5 || !first { continue }
+        found.warn("peach-ribbons", layer, """
+            ${names.len()} additive ribbons over each other (${listed(names, ", ")}), ${fixed(summed, 1)} times their
+            ramps' light together: they add up past orange to peach and white. Tint them (`"color": [1, 0.6, 0.35]`),
+            lower their materials' `intensity` (to about 2.5 together), and give the widest some `opacity` so it
+            covers like a body of flame.
+            """)
+    }
+}
+
+// ---- Layers ----
+
+/// The curves `layer` runs over its window that are not the same all along, by their fields' names (none for an
+/// emitter: its curves run over each particle's life).
+priv fn moving_curves(layer: Layer) -> Vec<str> {
+    let curves: Vec<(str, bool)> = match layer.what {
+        .Sprites(_) | .Debris(_) => [],
+        .Ribbon(r) => [("fade", r.fade.varies())],
+        .Mesh(m) => [
+            ("scale", m.scale.varies()), ("alpha", m.alpha.varies())
+            ("reveal", m.reveal.from.varies() || m.reveal.to.varies()),
+        ],
+        .Light(l) => [("intensity", l.intensity.varies()), ("radius", l.radius.varies())],
+        .Fog(f) => [("radius", f.radius.varies()), ("density", f.density.varies()), ("glow", f.glow.varies())],
+        .Decal(d) => [("radius", d.radius.varies()), ("opacity", d.opacity.varies()), ("glow", d.glow.varies())],
+        .Volume(v) => [
+            ("scale", v.scale.varies()), ("density", v.density.varies()), ("glow", v.glow.varies()),
+            ("heat", v.heat.varies())
+            ("erosion", v.erosion.varies()), ("hollow", v.hollow.varies()), ("cool", v.cool.varies()),
+            ("thin", v.thin.varies())
+            ("ragged", v.ragged.varies()), ("core", v.core.varies()),
+        ],
+    }
+    let names: Vec<str> = []
+    for (name, varies) in curves { if varies { names.push(name.clone()) } }
+    names
+}
+
+priv fn lint_layer(library: Library, effect: Effect, index: u64, mut found: Findings) {
+    let layer = effect.layers[index]
+    let idle = idle_fields(library, effect, index)
+    if idle.len() > 0 {
+        let one = idle.len() == 1
+        found.warn("ignored-field", layer, """
+            it writes ${if one { "a field" } else { "fields" }} that ${if one { "does" } else { "do" }} nothing here:
+            ${listed(idle, "; ")}. Remove ${if one { "it" } else { "them" }}, or change the layer so that it is read.
+            """)
+    }
+    // Curves over a window that never ends, and nothing to run them over.
+    let moving = moving_curves(layer)
+    if !layer.end.min(effect.duration).is_finite() && layer.period is .None && moving.len() > 0 {
+        let named: Vec<str> = ["`$name`" for name in moving]
+        found.warn("frozen-curve", layer, """
+            its window never ends (it has no `end` and the effect no `duration`), so its curves over the window
+            (${listed(named, ", ")}) are read at their first value and never move. Give the layer a `"period"` (the
+            seconds its curves run over, again and again: write them to end where they begin), or write the value that
+            is meant.
+            """)
+    }
+    // A window that the effect's end cuts well short.
+    if effect.duration.is_finite() && layer.end.is_finite() && layer.end > 1.5 * effect.duration {
+        found.warn("past-duration", layer, """
+            its window runs to ${fixed(layer.end, 2)} s in an effect of ${fixed(effect.duration, 2)} s: it is cut off
+            at the effect's end. Lengthen `duration`, or end the layer (or the `use` that brings it: its `end`) within
+            it.
+            """)
+    }
+    if layer.what is .Debris(d) { lint_debris(layer, d, mut found) }
+    let plain_role = layer.role.highest() == .Cosmetic
+    // A volume is drawn only at the finest qualities, and fog where there is volumetric light: something must stand
+    // in for each elsewhere.
+    if layer.what is .Volume(_) && !plain_role && !stood_in(effect, layer, .Volumes) {
+        found.warn("volume-no-stand-in", layer, """
+            a volume is drawn only where the renderer marches volumes (the finest qualities): at `low` and `medium`
+            nothing is drawn in its place. Put a sprite layer beside it over the same window marked
+            `"without": "volumes"` (a few flipbook billows the volume's size), or make the volume `cosmetic` if
+            the effect reads without it.
+            """)
+    }
+    if layer.what is .Fog(_) && !plain_role && !stood_in(effect, layer, .Fog) {
+        found.warn("fog-no-stand-in", layer, """
+            fog is drawn only where the renderer has volumetric light (the finest qualities): at `low` and `medium`
+            nothing is drawn in its place. Put a sprite layer beside it over the same window marked
+            `"without": "fog"` (a few soft, thin flipbook puffs the fog's size), or make the fog `cosmetic` if the
+            effect reads without it.
+            """)
+    }
+}
+
+/// Debris that pops out of being, never lands, or is too small to be seen as a mesh.
+priv fn lint_debris(layer: Layer, d: DebrisLayer, mut found: Findings) {
+    if d.fade <= 0.0 {
+        found.warn("debris-pop", layer, """
+            its pieces vanish at once at the end of their lives: a rock popping out of the ground reads as a toy. Give
+            them a `fade` (half a second or so) to `sink`, `shrink` or `dissolve` over.
+            """)
+    }
+    if d.gravity.y >= 0.0 {
+        found.warn("debris-floats", layer, """
+            its `gravity` never pulls it down: its pieces never land, bounce or come to rest. Leave `gravity` out (the
+            Earth's) for anything thrown.
+            """)
+    }
+    if d.size.most < 0.03 {
+        found.note("debris-unseen", layer, """
+            its largest piece is ${fixed(d.size.most * 1000.0, 0)} mm across: a mesh that small is a few pixels, all
+            the cost of a shadowed mesh for what a `sprites` layer of `shard` or `spark` draws as well.
+            """)
+    }
+}
+
+/// A decal is drawn only where the renderer draws decals: something must stand in for it. And a lit surface added to
+/// what is behind it: the scene's light on it reads as a glow.
+priv fn lint_drawn_on(effect: Effect, layer: Layer, mut found: Findings) {
+    if layer.what is .Decal(_) && layer.role.highest() != .Cosmetic && !stood_in(effect, layer, .Decals) {
+        found.warn("decal-no-stand-in", layer, """
+            a decal is drawn only where the renderer draws decals (WebGPU): on WebGL2 nothing is drawn in its place.
+            Put a layer beside it over the same window marked `"without": "decals"` (a `disc` mesh lying on the
+            ground, the mark's size), or make the decal `cosmetic` if the effect reads without it.
+            """)
+    }
+    let m = match layer.what { .Ribbon(r) => r.material, .Mesh(m) => m.material, _ => return }
+    if m.lit < 0.5 || m.opacity >= 0.25 || m.distorts { return }
+    found.note("lit-additive", layer, """
+        its material is `lit` ${fixed(m.lit, 2)} with `opacity` ${fixed(m.opacity, 2)}: the light it reflects is added
+        to what is behind it, so a body (rock, ice, water, mud) reads as a lit glow, see-through. Give it `opacity`
+        (0.6 to 1) so it hides what is behind it, unless it is meant to be a sheen.
+        """)
+}
+
+// ---- Params, inputs and the visual target ----
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+/// Whether `name` stands in `text` as a word of its own, or after a `$`.
+priv fn names_word(text: str, name: str) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from(name, from) ?? return false
+        let after = at + name.len()
+        let starts = at == 0 || text.byte(at - 1) == '$' || !is_word_byte(text.byte(at - 1))
+        if starts && (after == text.len() || !is_word_byte(text.byte(after))) { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn lint_names(effect: Effect, mut found: Findings) {
+    for param in effect.params {
+        if param.used { continue }
+        found.warn_whole("unused-param", """
+            param `${param.name}` is declared and never used: nothing in the file says `"$$${param.name}"` or names it
+            in an `"=..."`. A `use` setting it changes nothing. Use it or remove it.
+            """)
+    }
+    // An input no layer reads: a player handing it over changes nothing.
+    let written = match effect.flat.get("layers") { .Some(layers) => layers.write(), .None => "" }
+    for input in effect.inputs {
+        let read = match input.default {
+            .Color(_) => written.contains("$$${input.name}"),
+            // In a formula: an `"=..."` string naming it.
+            .Number(_) => written.split("\"").any { part => part.starts_with("=") && names_word(part, input.name) },
+        }
+        if read { continue }
+        found.warn_whole("unused-input", """
+            input `${input.name}` is declared and no layer reads it: nothing says `"$$${input.name}"` (a colour) or
+            names it in an `"=..."` (a number). A player handing it over changes nothing. Use it or remove it.
+            """)
+    }
+}
+
+/// Its visual target (`beats`, `low`): what `integra vfx preview` cannot measure, or proves lost before drawing
+/// anything.
+priv fn lint_target(effect: Effect, mut found: Findings) {
+    for beat in effect.beats {
+        lint_beat_lights(effect, beat.name, "lead", beat.lead, beat.lead_names, mut found)
+        lint_beat_lights(effect, beat.name, "over", beat.over, beat.over_names, mut found)
+        let (from, to) = effect.shows(beat.lead)
+        if to > beat.start && from < beat.end { continue }
+        found.warn_whole("beat-idle", """
+            beat `${beat.name}`: nothing of its lead (${ticked_all(beat.lead_names)}) shows in its window
+            (${fixed(beat.start, 2)} to ${fixed(beat.end.min(effect.duration), 2)} s): it shows from ${fixed(from, 2)}
+            to ${fixed(to, 2)} s (its layers' windows and what they throw living out its `life`), so it cannot
+            dominate there. Move the beat's `start` and `end` to when the lead plays, or name what plays then.
+            """)
+    }
+    for seen in effect.low {
+        if lights_alone(effect, seen.layers) {
+            found.warn_whole("target-lights", """
+                `low` names `${seen.name}`, lights alone: a light's glow on the ground is not the effect's body, so
+                `preview` cannot tell whether it is seen. Name the glowing layers it lights instead.
+                """)
+            continue
+        }
+        if seen.layers.any({ place => left_out_at_low(effect.layers[place]) == "" }) { continue }
+        let why: Vec<str> = [
+            "`${effect.layers[place].name}` ${left_out_at_low(effect.layers[place])}" for place in seen.layers
+        ]
+        found.warn_whole("low-dropped", """
+            `low` says `${seen.name}` must still be seen at `low`, and `low` draws nothing of it:
+            ${listed(why, "; ")}. Give what must survive a `gameplay` or `identity` role, or a stand-in drawn at `low`
+            (`"without": "volumes"`, `"fog"` or `"decals"`), and name that.
+            """)
+    }
+}
+priv fn lights_alone(effect: Effect, places: Vec<u64>) -> bool {
+    places.all { place => effect.layers[place].what is .Light(_) }
+}
+priv fn ticked_all(names: Vec<str>) -> str {
+    let all: Vec<str> = ["`$name`" for name in names]
+    std.text.join(all, ", ")
+}
+priv fn lint_beat_lights(
+    effect: Effect, beat: str, field: str, places: Vec<u64>, names: Vec<str>, mut found: Findings,
+) {
+    if places.is_empty() || names.is_empty() || !lights_alone(effect, places) { return }
+    found.warn_whole("target-lights", """
+        beat `$beat`: its `$field` (${ticked_all(names)}) is lights alone. A light's glow on the ground is not the
+        effect's body, and `preview` keeps every light on while it weighs a beat: name the glowing layers it lights
+        (the flash, the fire) instead.
+        """)
+}
+
+/// Why `low` draws nothing of `layer` (empty: it draws some): its gates, its kind (no volume, fog or decal is drawn
+/// there, no simulation; their stand-ins are), or its role.
+priv fn left_out_at_low(layer: Layer) -> str {
+    if !layer.drawn_at(.Low) { return "is gated above it (`at_least` or `below`)" }
+    let kept = match layer.what {
+        .Volume(_) => return "is a volume, which `low` never draws",
+        .Fog(_) => return "is fog, which `low` never draws",
+        .Decal(_) => return "is a decal, which `low` never draws",
+        .Sprites(e) => {
+            if e.sim is .Some(_) && !e.spawns() {
+                return "is spawned only by a simulation's events, and `low` simulates nothing"
+            }
+            layer.role.shares(.Low, 1.0).drawn
+        },
+        .Debris(_) => layer.role.shares(.Low, 1.0).drawn,
+        _ => Quality.Low.keeps(layer.role.highest()),
+    }
+    if kept <= 0.0 { "is `cosmetic`, which `low` leaves out" } else { "" }
+}
+/// Whether it spawns anything of its own (else only a simulation's events do).
+fn Emitter.spawns(e: Emitter) -> bool { e.burst > 0 || e.rate > 0.0 || e.per_metre > 0.0 }

@@ -1,0 +1,165 @@
+/// Screenings that cross two nodes: every state told against the one before it arrives as it was, whatever comes before
+/// its client is ready; nothing waits without bound; and either side hears when the other is gone.
+namespace ig.server
+
+priv const PEER: ig.cluster.Endpoint = ig.cluster.Endpoint { at: std.sys.SocketAddr.localhost(9) }
+
+/// State `n`: a kilobyte that does not compress, whose first byte says which it is, and one signal of it.
+priv fn numbered(n: u8) -> Outgoing {
+    let snapshot = noise(1, 1024)
+    snapshot[0] = n
+    Outgoing { cut: ig.protocol.Cut.new(snapshot), head: ig.protocol.Head { ack: n.to_u32() }, signals: [n] }
+}
+
+/// The number, acknowledgement and signals of a state handed on.
+priv fn number_of(what: Airing) -> (u8, u32, Vec<u8>) {
+    match what { .State(s) => (s.cut.snapshot()[0], s.head.ack, s.signals.clone()), _ => (0, 0, []) }
+}
+
+/// What `r` sends at `now`, as its peer gets it.
+priv fn Relay.sent(mut r: Relay, now: u64) -> Vec<ig.cluster.Screened> {
+    let spare: Option<Outgoing> = .None
+    match r.next(now, mut spare) { .Some(.Screened { items, .. }) => items.clone(), _ => [] }
+}
+
+test "relayed states survive being replaced before the client is ready, and stop where one is missing" {
+    let r = Relay.new(4, PEER, 1, 0)
+    let s = Sink.new(1, 8, PEER)
+    s.runs(0)
+    let out: Vec<Airing> = []
+    for n in 1u8..=4 {
+        assert r.take(.State(numbered(n))) is .None
+        let items = r.sent(0)
+        // The first is whole, each after it against the one before.
+        assert items.len() == 2 && items[0] == .Signals(ig.protocol.Bytes { raw: [n] })
+        if items[1] is .State(frame) { assert (frame.raw.len() < 100) == (n > 1) }
+        assert s.take(items, 0, mut out) is .None
+        r.answered()
+    }
+    assert out.is_empty()
+    // Told that it started, its client gets the newest, with the signals of all.
+    let early = s.start()
+    assert early.len() == 1 && number_of(early[0]) == (4, 4, [1, 2, 3, 4])
+    let _ = r.take(.State(numbered(5)))
+    assert s.take(r.sent(1), 1, mut out) is .None
+    r.answered()
+    assert out.len() == 1 && number_of(out[0]) == (5, 5, [5])
+    // One that never came: the next says so, and the watch is over.
+    let _ = r.take(.State(numbered(6)))
+    let _ = r.sent(2)
+    r.answered()
+    let _ = r.take(.State(numbered(7)))
+    let .Some(why) = s.take(r.sent(3), 3, mut out) else { assert false; return }
+    assert why.contains("missing delta baseline")
+}
+
+test "a relay says one thing at a time, the newest state for any before it, and that it is still there" {
+    let r = Relay.new(4, PEER, 1, 0)
+    assert r.sent(KEEPALIVE - 1).is_empty() && !r.is_busy && r.next_due() == .Some(KEEPALIVE)
+    let _ = r.take(.State(numbered(1)))
+    let first = r.sent(5)
+    assert first.len() == 2 && r.is_busy && r.next_due() is .None
+    // While that is not answered nothing goes, and the storage of what is replaced is given back.
+    let _ = r.take(.Say(.Following { actor: ig.kernel.ActorId { raw: 2 } }))
+    assert r.take(.State(numbered(2))) is .None && r.take(.State(numbered(3))) is .Some(_)
+    assert r.sent(6 * SECOND).is_empty()
+    r.answered()
+    let next = r.sent(6 * SECOND)
+    assert next.len() == 4 && next[0] == .Message(.Following { actor: ig.kernel.ActorId { raw: 2 } })
+    assert next[1] == .Signals(ig.protocol.Bytes { raw: [2] }) && next[2] == .Signals(ig.protocol.Bytes { raw: [3] })
+    r.answered()
+    // Nothing to say: an empty call after a while.
+    let spare: Option<Outgoing> = .None
+    assert r.next(6 * SECOND + KEEPALIVE - 1, mut spare) is .None
+    assert r.next(6 * SECOND + KEEPALIVE, mut spare) == .Some(.Screened { watch: 1, items: [] })
+    r.answered()
+    // The last state goes before the word that ends it, and then there is no more.
+    let _ = r.take(.State(numbered(4)))
+    r.end("done")
+    let last = r.sent(20 * SECOND)
+    assert last.len() >= 1 && !r.is_done()
+    r.answered()
+    if !(last[last.len() - 1] is .Over(_)) {
+        last = r.sent(20 * SECOND)
+        r.answered()
+    }
+    assert last[last.len() - 1] == .Over("done") && r.is_done()
+}
+
+/// Bytes that do not compress, others for every `n`.
+priv fn noise(n: u64, bytes: u64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    let x = n * 0x9E37_79B9 + 1
+    while raw.len() < bytes {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        raw.push((x >> 20 & 0xff).to_u8())
+    }
+    raw
+}
+
+priv fn block(n: u64, bytes: u64) -> ig.kernel.Node { ig.kernel.Node.new([], noise(n, bytes)) }
+
+test "content crosses in calls of a bounded size, and is what its name says" {
+    let r = Relay.new(4, PEER, 1, 0)
+    let s = Sink.new(1, 8, PEER)
+    let _ = s.start()
+    let nodes: Vec<ig.protocol.ContentNode> = []
+    for n in 0u64..9 { nodes.push(ig.protocol.ContentNode.of(block(n, 300_000), .Lz4)) }
+    let _ = r.take(.Nodes(nodes))
+    let _ = r.take(.State(numbered(1)))
+    let (calls, out): (u64, Vec<Airing>) = (0, [])
+    while !r.is_busy {
+        let items = r.sent(0)
+        if items.is_empty() { break }
+        calls += 1
+        let bytes: u64 = 0
+        for item in items { if item is .Content(batch) { for node in batch { bytes += node.bytes.raw.len() } } }
+        assert bytes <= MAX_RELAY_BYTES
+        assert s.take(items, 0, mut out) is .None
+        r.answered()
+    }
+    assert calls == 3 && number_of(out[out.len() - 1]).0 == 1
+    let count: u64 = 0
+    for what in out {
+        if what is .Messages(list) {
+            for message in list {
+                if (try ig.protocol.decode<ig.protocol.ServerMsg>(message)) is .Ok(.Content(batch)) {
+                    // Nodes longer than a message is go one by one.
+                    assert batch.len() == 1 || message.len() <= ig.protocol.MAX_CONTENT_MESSAGE + 1024
+                    count += batch.len()
+                }
+            }
+        }
+    }
+    assert count == 9
+    // A node under another's name ends the watch.
+    let forged = ig.protocol.ContentNode.of(block(1, 100), .Lz4)
+    forged.hash = nodes_name(2)
+    assert s.take([.Content([forged])], 0, mut out) is .Some(_)
+}
+
+priv fn nodes_name(n: u64) -> ig.kernel.ContentHash { block(n, 100).hash() }
+
+test "what a watching node keeps is bounded, and a hosting node that says nothing is lost" {
+    let r = Relay.new(4, PEER, 1, 0)
+    for n in 0u64..(MAX_RELAY_WAITING >> 20) + 1 {
+        assert !r.is_full()
+        let _ = r.take(.Nodes([ig.protocol.ContentNode.of(block(n, (1 << 20) - 8192), .Lz4)]))
+    }
+    assert r.is_full()
+    let s = Sink.new(1, 8, PEER)
+    let out: Vec<Airing> = []
+    let says: ig.cluster.Screened = .Message(.Playing { tick: 1, speed: 4 })
+    for _ in 0..EARLY_ITEMS { assert s.take([says.clone()], 0, mut out) is .None }
+    assert s.take([says.clone()], 0, mut out) == .Some("The screening could not start in time")
+    // Its silence counts from when it said the screening runs.
+    let late = Sink.new(2, 8, PEER)
+    assert !late.is_silent(100 * SECOND)
+    late.runs(100 * SECOND)
+    let _ = late.take([], 105 * SECOND, mut out)
+    assert !late.is_silent(105 * SECOND + SILENCE - 1) && late.is_silent(105 * SECOND + SILENCE)
+    assert late.take([.Over("it is over")], 106 * SECOND, mut out) == .Some("it is over")
+    assert late.take([.State(ig.protocol.Bytes { raw: [1, 2, 3] })], 106 * SECOND, mut out) is .Some(_)
+}

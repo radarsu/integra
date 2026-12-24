@@ -1,0 +1,165 @@
+/// What is kept of the shadow maps from frame to frame (`Settings.shadow_cache`), and so what each frame draws.
+///
+/// **The sun's cascades.** A cascade's casters are in two layers: the static one (boxes and spheres, retained static
+/// meshes that do not sway in this frame's wind) and the moving one (models with their hair, transient meshes, what
+/// sways). A cascade that begins past `SWAY_SHADOWS` draws what sways as it stands, so there it is static: a wood's far
+/// trees are drawn once, not every frame of wind, and that far off their sway is lost in a texel. The static layer is
+/// drawn into a tile of an atlas of its own only when what it is made of changed; the sun's atlas is then restored
+/// from it (a draw writing the cached depth: WebGPU copies a depth texture only whole) and the moving casters drawn
+/// over it with the same depth test as ever, so the result is what drawing everything would give, bit for bit. Only
+/// the part of the tile the moving casters reached last frame or reach this one is restored; a tile nothing moves in
+/// keeps what it holds, with no draw at all.
+///
+/// What is fresh for one frame only is not worth caching: a cascade whose key changed since the last frame is drawn
+/// whole, straight into the sun's atlas, and cached only once the same key comes round a second time in a row. So a
+/// camera on the move pays nothing for the cache; one standing still or only turning a little draws its static casters
+/// once.
+///
+/// **Hero shadows**: a lamp's tile is drawn again only when its view or its casters changed, or something moving was in
+/// it this frame or the last one.
+///
+/// Stills draw every tile whole, so they never depend on what earlier frames drew.
+namespace ig.render
+
+/// Texels round a moving caster's bounds restored with it: the depth bias's and the rasteriser's reach past its
+/// sphere.
+priv const MOVING_MARGIN: f32 = 4.0
+
+/// What a frame does with one tile of the sun's shadow atlas.
+@derive(Copy, Eq, Show)
+pub enum TileWork {
+    /// Every caster drawn into it, over a cleared tile.
+    Direct
+    /// The static layer drawn into the cache's tile first; the whole tile restored from it, then the moving casters
+    /// drawn.
+    Refill
+    /// The cached static layer is current: this much of it restored, then the moving casters drawn.
+    Reuse(Option<TexelRect>)
+}
+
+/// What one cascade's tiles hold, by the key of its static layer (a fingerprint of what it is made of).
+@derive(Copy, Eq)
+pub struct CascadeTile {
+    /// The key the cache's tile was drawn for, and the key of the frame before.
+    cached: Option<u64> = .None
+    last: Option<u64> = .None
+    /// The sun's own tile: the cached layer of this key and the moving casters drawn over it within this rectangle;
+    /// none: not known.
+    drawn: Option<(u64, Option<TexelRect>)> = .None
+}
+
+/// This frame's work for a cascade whose static layer is `key`, with moving casters within `moving` of a tile that is
+/// `whole`.
+pub fn CascadeTile.decide(mut t: CascadeTile, key: u64, moving: Option<TexelRect>, whole: TexelRect) -> TileWork {
+    let last = t.last
+    t.last = .Some(key)
+    if t.cached == .Some(key) {
+        let restored: Option<TexelRect> = .Some(whole)
+        if t.drawn is .Some((held, before)) { if held == key { restored = joined_rects(before, moving) } }
+        t.drawn = .Some((key, moving))
+        return .Reuse(restored)
+    }
+    if last == .Some(key) {
+        t.cached = .Some(key)
+        t.drawn = .Some((key, moving))
+        return .Refill
+    }
+    t.drawn = .None
+    .Direct
+}
+
+/// The sun's own tile was drawn whole (a still): what it holds is no longer known.
+pub fn CascadeTile.drawn_whole(mut t: CascadeTile) {
+    t.drawn = .None
+    t.last = .None
+}
+
+/// What one hero tile holds: the key it was drawn for, and whether something moving was in it.
+@derive(Copy, Eq)
+pub struct HeroTile { drawn: Option<(u64, bool)> = .None }
+
+/// Whether the tile is drawn this frame.
+pub fn HeroTile.decide(mut t: HeroTile, key: u64, moving: bool) -> bool {
+    let draw = moving || t.drawn != .Some((key, false))
+    t.drawn = .Some((key, moving))
+    draw
+}
+
+/// A frame's shadow work: per cascade, per hero shadow.
+@derive(Copy)
+pub struct ShadowWork {
+    cascades: [TileWork; 4] = [.Direct; 4]
+    /// Whether its tile is drawn this frame (else it keeps what it holds).
+    heroes: [bool; 4] = [true; 4]
+}
+
+/// Whether the sun's atlas keeps what one of its first `count` tiles held, so tiles drawn whole are cleared one by one
+/// rather than the atlas at once.
+pub fn ShadowWork.sun_kept(w: ShadowWork, count: u64) -> bool {
+    for i in 0..count { if w.cascades[i] != .Direct { return true } }
+    false
+}
+
+/// How many of the first `count` hero tiles are drawn.
+pub fn ShadowWork.heroes_drawn(w: ShadowWork, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count { if w.heroes[i] { n += 1 } }
+    n
+}
+
+/// What every tile holds.
+pub struct ShadowTiles {
+    priv cascades: [CascadeTile; 4] = [CascadeTile {}; 4]
+    priv heroes: [HeroTile; 4] = [HeroTile {}; 4]
+}
+
+/// Forgets it: after the atlases were made anew or other pipelines draw into them.
+pub fn ShadowTiles.forget(mut t: ShadowTiles) { t = ShadowTiles {} }
+
+/// What a frame's shadow passes draw of each tile. `moving` is what of each cascade's tile the models and shattered
+/// objects reach. `layer` writes what a view's static layer is made of into its key (whether the wind sorts what sways
+/// into the other layer, its boxes, its spheres, its static meshes) and says whether anything moves in it that `moving`
+/// does not tell of: a static mesh, or in a lamp's view a shattered object.
+pub fn ShadowTiles.plan(
+    mut t: ShadowTiles,
+    cascades: Cascades,
+    tile: u32,
+    moving: [Option<TexelRect>; 4],
+    heroes: [HeroShadow],
+    still: bool,
+    layer: |u64, mut ig.math.Fnv64| -> bool,
+) -> ShadowWork {
+    let work = ShadowWork {}
+    if still {
+        for i in 0..4 { t.cascades[i].drawn_whole() }
+        t.heroes = [HeroTile {}; 4]
+        return work
+    }
+    for i in 0..4 {
+        if i >= cascades.count {
+            t.cascades[i] = CascadeTile {}
+            continue
+        }
+        let key = projection_key(cascades.of[i].view_proj)
+        let whole = TexelRect.whole(tile)
+        let reached: Option<TexelRect> = if layer(CASCADE_SLOT + i, mut key) { .Some(whole) } else { moving[i] }
+        work.cascades[i] = t.cascades[i].decide(key.hash, reached, whole)
+    }
+    for i in 0..4 {
+        if i >= heroes.len() {
+            t.heroes[i] = HeroTile {}
+            continue
+        }
+        let key = projection_key(heroes[i].view_proj)
+        key.write_f32(heroes[i].scale)
+        let moves = layer(HERO_SLOT + i, mut key)
+        work.heroes[i] = t.heroes[i].decide(key.hash, moves)
+    }
+    work
+}
+
+priv fn projection_key(m: ig.math.Mat4) -> ig.math.Fnv64 {
+    let key = ig.math.Fnv64 {}
+    for v in [m.x, m.y, m.z, m.w] { for f in [v.x, v.y, v.z, v.w] { key.write_f32(f) } }
+    key
+}

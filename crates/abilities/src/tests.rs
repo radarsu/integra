@@ -50,6 +50,52 @@ fn set() -> Moveset<Extra> {
     Moveset::parse(&file, &WORDS).expect("a moveset")
 }
 
+#[test]
+fn a_file_past_what_a_move_or_a_step_tells_apart_is_refused_by_name() {
+    let still = |name: String| json!({ "name": name, "phases": [{ "name": "p", "ticks": 1 }] });
+    // The 300th move is itself, not the 44th.
+    let moves: Vec<_> = (0..300).map(|i| still(format!("m{i}"))).collect();
+    let many = Moveset::<Extra>::parse(&json!({ "openers": { "primary": "m299" }, "moves": moves }), &WORDS).unwrap();
+    assert_eq!(many.opener(0), Some(299));
+    let bad = |with: serde_json::Value| {
+        let mut one = still("x".into());
+        one.as_object_mut().unwrap().extend(with.as_object().unwrap().clone());
+        Moveset::<Extra>::parse(&json!({ "moves": [one] }), &WORDS).err()
+    };
+    let hits = |n: usize| json!({ "hits": vec![json!({ "at": { "phase": "p" } }); n] });
+    let cues = |n: usize| json!({ "cues": vec![json!({ "at": { "phase": "p" }, "name": "c" }); n] });
+    assert_eq!((bad(hits(32)), bad(cues(32))), (None, None));
+    assert!(bad(hits(33)).unwrap().contains("32 hits") && bad(cues(33)).unwrap().contains("32 cues"));
+    let phases = |n: usize| json!({ "phases": (0..n).map(|i| json!({ "name": format!("p{i}"), "ticks": 1 })).collect::<Vec<_>>() });
+    assert_eq!(bad(phases(255)), None);
+    assert!(bad(phases(256)).unwrap().contains("255 phases"));
+    let pace = |to: f32| json!({ "carry": { "travel": 1.0, "pace": [[0.0, 1.0], [1.0, 1.0], [to, 1.0]] } });
+    assert_eq!(bad(pace(1.0)), None);
+    assert!(bad(pace(0.5)).unwrap().contains("back in time"));
+}
+
+/// A timeline keeps its move plus one, so the last move a set may have is the 65,535th: it begins as
+/// any other does, and a set of one more is refused.
+#[test]
+fn a_set_has_no_more_moves_than_a_timeline_keeps() {
+    let one = set().moves[0].clone();
+    let mut most = Moveset { moves: vec![one.clone(); 65_535], ..Moveset::default() };
+    assert_eq!(most.check(), Ok(()));
+    let mut t = Timeline::default();
+    t.begin(&most, &AS_WRITTEN, 65_534, 0, 1, 1);
+    assert_eq!(t.current(), Some(65_534));
+    most.moves.push(one);
+    assert!(most.check().unwrap_err().contains("more than the 65535 there can be"));
+}
+
+#[test]
+fn a_tempo_and_a_cooldown_hold_at_the_most_they_count() {
+    assert_eq!(moves::rate(u32::MAX, u32::MAX, u32::MAX), u32::MAX);
+    assert_eq!(moves::rate(u32::MAX, u32::MAX, 1), u32::MAX);
+    assert_eq!((moves::rate(3, 1, 2), moves::rate(5, 1, 4)), (2, 1), "halves round up");
+    assert_eq!((cooldown_step(65535.5, 2), cooldown_step(1e9, 7)), (u16::MAX, u16::MAX));
+}
+
 /// Every channel as written.
 const AS_WRITTEN: () = ();
 

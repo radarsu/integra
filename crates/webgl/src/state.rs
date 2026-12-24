@@ -282,7 +282,7 @@ const FLAGS: [u32; 7] = [
 ];
 
 /// The texture targets a unit tracks, by index.
-const TEXTURE_TARGETS: [u32; 4] = [glow::TEXTURE_2D, glow::TEXTURE_2D_ARRAY, glow::TEXTURE_CUBE_MAP, glow::TEXTURE_3D];
+const TEXTURE_TARGETS: [u32; 3] = [glow::TEXTURE_2D, glow::TEXTURE_2D_ARRAY, glow::TEXTURE_3D];
 
 fn target_index(target: u32) -> usize {
     TEXTURE_TARGETS.iter().position(|&t| t == target).expect("a texture target the state cache tracks")
@@ -302,7 +302,7 @@ pub(crate) struct GlState {
     pack_buffer: Tracked<Option<glow::Buffer>>,
     unpack_buffer: Tracked<Option<glow::Buffer>>,
     active_unit: Tracked<u32>,
-    textures: [[Tracked<Option<glow::Texture>>; 4]; MAX_TEXTURE_SLOTS + 1],
+    textures: [[Tracked<Option<glow::Texture>>; TEXTURE_TARGETS.len()]; MAX_TEXTURE_SLOTS + 1],
     samplers: [Tracked<Option<glow::Sampler>>; MAX_TEXTURE_SLOTS],
     uniforms: [Tracked<(glow::Buffer, i32, i32)>; MAX_UNIFORM_SLOTS],
     draw_framebuffer: Tracked<Option<glow::Framebuffer>>,

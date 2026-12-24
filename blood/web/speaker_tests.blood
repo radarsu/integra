@@ -1,0 +1,129 @@
+namespace ig.web
+
+priv fn heard_by(mut s: Speaker, kind: EventKind, step: u32 = 0, about: Thing = WINDOW, words: str = "") needs { Page } {
+    s.hear(.{ ear: .{ who: .Speaker, number: step, kind }, about, words: words.clone() })
+}
+
+/// A page with everything a mixer is opened with.
+priv fn sounding_page() -> FakePage {
+    let page = FakePage.new("")
+    let promise = Js.Thing(page.object([]))
+    for name in ["audioWorklet.addModule", "fetch", "arrayBuffer", "WebAssembly.compile"] { page.answer(name, promise) }
+    let port = page.object([])
+    page.answer("new AudioWorkletNode", .Thing(page.object([("port", .Thing(port))])))
+    page.answer("documentElement.getAttribute", .Words("mixer.wasm"))
+    page.give(GIVEN, "base", .Words("/client/"))
+    page
+}
+
+test "the first press opens the mixer, and what was sent before it runs goes to it in order" {
+    let page = sounding_page()
+    provide { Page.Fake(page.share()) } {
+        let s = Speaker.open()
+        s.load(4, .{ channels: 1, rate: 48_000.0, data: [0.5, -0.5] })
+        s.send([7u32])
+        s.send([])
+        assert page.asked().is_empty() && !s.is_running()
+        heard_by(mut s, .Pointerdown)
+        assert page.asked() == [
+            "new AudioContext({latencyHint: \"interactive\", sampleRate: 48000})"
+            "audioWorklet.addModule(\"/client/speaker.js\")", "then(speaker 0 done, speaker 0 failed)", "resume()"
+        ]
+        heard_by(mut s, .Done, 0)
+        heard_by(mut s, .Done, 1, page.object([("ok", .Truth(true))]))
+        heard_by(mut s, .Done, 2)
+        let _ = page.asked()
+        heard_by(mut s, .Done, 3)
+        let asked = page.asked()
+        assert asked.len() == 3 && asked[0].starts_with("postMessage({module: ")
+        // Moved to the audio thread, not copied there.
+        assert asked[1] == "postMessage({sample: 4, channels: 1, rate: 48000, data: 8 bytes}, their buffers)"
+        assert asked[2] == "postMessage({commands: 4 bytes}, their buffers)"
+        heard_by(mut s, .Message, 0, page.object([("data.ready", .Truth(true))]))
+        // Ready, but heard only once the context runs.
+        assert !s.is_running()
+        page.give(s.context ?? WINDOW, "state", .Words("running"))
+        assert s.is_running()
+        let figures = page.object([("data.stats.0", .Number(3.0)), ("data.stats.1", .Number(0.5)), ("data.stats.2", .Number(0.75))])
+        heard_by(mut s, .Message, 0, figures)
+        assert s.stats() == .Some(.{ voices: 3, peak: 0.5, limited: 0.75 })
+        s.send([7u32])
+        assert page.asked().contains("postMessage({commands: 4 bytes}, their buffers)")
+    }
+    page.close()
+}
+
+test "a hidden or muted page suspends the sound, and resumes it once it is neither" {
+    let page = sounding_page()
+    provide { Page.Fake(page.share()) } {
+        let s = Speaker.open()
+        s.set_muted(true)
+        // Muted, no press opens it.
+        heard_by(mut s, .Keydown)
+        assert page.asked().is_empty()
+        s.set_muted(false)
+        heard_by(mut s, .Keydown)
+        heard_by(mut s, .Message, 0, page.object([("data.ready", .Truth(true))]))
+        let _ = page.asked()
+        page.give(DOCUMENT, "hidden", .Truth(true))
+        heard_by(mut s, .Visibilitychange)
+        s.set_muted(true)
+        page.give(DOCUMENT, "hidden", .Truth(false))
+        heard_by(mut s, .Visibilitychange)
+        assert page.asked() == ["suspend()", "suspend()", "suspend()"]
+        s.set_muted(false)
+        assert page.asked() == ["resume()"]
+    }
+    page.close()
+}
+
+test "whatever fails leaves the game silent and says why once" {
+    // No context, no worklet, no mixer, one the audio thread is not given, a mixer that stops.
+    for case in 0..5 {
+        let page = sounding_page()
+        provide { Page.Fake(page.share()) } {
+            let s = Speaker.open()
+            if case == 0 { page.answer("new AudioContext", .Threw("NotSupportedError: no")) }
+            if case == 3 { page.answer("postMessage", .Threw("DataCloneError: no")) }
+            heard_by(mut s, .Pointerdown)
+            let missing = page.object([("ok", .Truth(false)), ("status", .Number(404.0))])
+            match case {
+                0 => (),
+                1 => heard_by(mut s, .Failed, 0, WINDOW, "AbortError: gone"),
+                2 => {
+                    heard_by(mut s, .Done, 0)
+                    heard_by(mut s, .Done, 1, missing)
+                },
+                3 => for step in [0u32, 3] { heard_by(mut s, .Done, step) },
+                _ => heard_by(mut s, .Message, 0, page.object([("data.error", .Words("trap"))])),
+            }
+            let why = [
+                "no Web Audio: NotSupportedError: no", "/client/speaker.js: AbortError: gone", "mixer.wasm: HTTP 404"
+                "DataCloneError: no", "the mixer stopped: trap"
+            ][case]
+            assert s.failed() == .Some(why.clone())
+            assert page.asked().contains("console.warn(\"integra: no sound: $why\")")
+            heard_by(mut s, .Pointerdown)
+            heard_by(mut s, .Processorerror)
+            s.send([1u32])
+            assert page.asked().is_empty() && s.failed() == .Some(why.clone())
+            // What context there is rests while the page is hidden, and is not woken for silence.
+            page.give(DOCUMENT, "hidden", .Truth(true))
+            heard_by(mut s, .Visibilitychange)
+            assert page.asked() == (if case == 0 { [] } else { ["suspend()"] })
+            page.give(DOCUMENT, "hidden", .Truth(false))
+            heard_by(mut s, .Visibilitychange)
+            assert page.asked().is_empty()
+        }
+        page.close()
+    }
+}
+
+test "speakers not enabled hear nothing" {
+    let page = sounding_page()
+    provide { Page.Fake(page.share()) } {
+        let _ = Speaker.open(false)
+        assert page.happen(.Pointerdown, WINDOW).is_empty()
+    }
+    page.close()
+}

@@ -32,7 +32,7 @@
 //! Natively the same WebGL2 shaders run (desktop GL 4.3+ and ES 3.0+ both take ES 3.00), so the
 //! tests exercise what runs in the browser.
 
-use crate::caps::{Caps, MAX_TEXTURE_SLOTS, MAX_VERTEX_BUFFERS};
+use crate::caps::{Caps, MAX_TEXTURE_SLOTS, MAX_VERTEX_BUFFERS, MAX_VERTEX_STRIDE};
 use crate::conv::{self, VertexFormatDesc};
 use crate::device::{Runtime, Shared};
 use crate::resource::{Garbage, GroupSlots, Layout};
@@ -170,6 +170,7 @@ pub(crate) struct Translation {
     samplers: Vec<(u8, u8)>,
     /// Attributes (vertex) or outputs (fragment) to bind by name, and their locations.
     varyings: Vec<(String, u32)>,
+    reads_vertex_index: bool,
 }
 
 impl Source {
@@ -293,7 +294,8 @@ fn translate(
         }
     }
     let varyings = reflection.varying.into_iter().map(|(name, location)| (name, location.location)).collect();
-    Ok(Translation { stage: stage.stage, glsl: glsl.into(), names, samplers, varyings })
+    let reads_vertex_index = glsl.contains("gl_VertexID");
+    Ok(Translation { stage: stage.stage, glsl: glsl.into(), names, samplers, varyings, reads_vertex_index })
 }
 
 /// What a program is made of: its stages' GLSL and the slots its bindings go to.
@@ -311,8 +313,11 @@ pub(crate) type ProgramCache = HashMap<ProgramKey, Weak<Program>>;
 pub(crate) struct Program {
     shared: Arc<Shared>,
     pub(crate) raw: glow::Program,
-    /// For each texture unit, the sampler slot of the layout it is sampled with.
-    pub(crate) sampler_map: [Option<u8>; MAX_TEXTURE_SLOTS],
+    /// Each texture unit it reads, and the sampler slot of the layout it is sampled with: none
+    /// where texels are only loaded.
+    pub(crate) units: Vec<(u8, Option<u8>)>,
+    /// Whether its vertex shader asks for the vertex index, which no `base_vertex` reaches.
+    pub(crate) reads_vertex_index: bool,
     /// The link, until it is checked and the program set up.
     pending: Lock<Option<Pending>>,
     /// Once linked and set up: the `first_instance` uniform, if the program reads it.
@@ -413,7 +418,7 @@ fn link(gl: &glow::Context, shared: &Arc<Shared>, translations: Vec<Arc<Translat
     // SAFETY (all `unsafe` here): objects are created on, and used with, this context.
     let raw = unsafe { gl.create_program() }?;
     let mut names = Vec::new();
-    let mut sampler_map = [None; MAX_TEXTURE_SLOTS];
+    let mut units = [None; MAX_TEXTURE_SLOTS];
     let mut sources: Vec<(u32, &str)> = Vec::new();
     for translation in &translations {
         let kind = match translation.stage {
@@ -427,8 +432,13 @@ fn link(gl: &glow::Context, shared: &Arc<Shared>, translations: Vec<Arc<Translat
             }
         }
         names.extend(translation.names.iter().cloned());
+        for (_, register, unit) in &translation.names {
+            if *register == Register::Texture {
+                units[*unit as usize].get_or_insert(None);
+            }
+        }
         for &(unit, sampler) in &translation.samplers {
-            sampler_map[unit as usize] = Some(sampler);
+            units[unit as usize] = Some(Some(sampler));
         }
         sources.push((kind, &translation.glsl));
     }
@@ -460,7 +470,8 @@ fn link(gl: &glow::Context, shared: &Arc<Shared>, translations: Vec<Arc<Translat
     Ok(Program {
         shared: shared.clone(),
         raw,
-        sampler_map,
+        units: (0..).zip(units).filter_map(|(unit, sampler)| Some((unit, sampler?))).collect(),
+        reads_vertex_index: translations.iter().any(|t| t.reads_vertex_index),
         pending: Lock::new(Some(Pending { shaders, names, vertex })),
         linked: OnceLock::new(),
         first_instance: AtomicU32::new(0),
@@ -579,6 +590,12 @@ pub(crate) fn vertex_layout(buffers: &[Option<wgpu::VertexBufferLayout<'_>>]) ->
             layout.buffers.push(None);
             continue;
         };
+        if buffer.array_stride > u64::from(MAX_VERTEX_STRIDE) {
+            return Err(format!(
+                "integra-webgl: vertex buffer {index}: {} bytes a vertex, of at most {MAX_VERTEX_STRIDE} (WebGL's)",
+                buffer.array_stride
+            ));
+        }
         let instance = buffer.step_mode == wgpu::VertexStepMode::Instance;
         if instance {
             instance_mask |= 1 << index;
@@ -594,6 +611,15 @@ pub(crate) fn vertex_layout(buffers: &[Option<wgpu::VertexBufferLayout<'_>>]) ->
         layout.buffers.push(Some(VertexBuffer { stride: buffer.array_stride as u32, instance }));
     }
     Ok((layout, instance_mask))
+}
+
+/// An error for colour targets that differ in their blending or write mask where the context blends
+/// them all alike: WebGL2, but for an extension glow has no calls of.
+pub(crate) fn can_blend(raster: &Raster, flags: wgpu::DownlevelFlags) -> Result<(), String> {
+    if matches!(raster.targets, Targets::Each(_)) && !flags.contains(wgpu::DownlevelFlags::INDEPENDENT_BLEND) {
+        return Err(crate::device::unsupported("colour targets that blend or mask differently"));
+    }
+    Ok(())
 }
 
 /// A pipeline's fixed-function state, as wgpu's GL backend sets it.
@@ -652,5 +678,21 @@ pub(crate) fn raster(desc: &wgpu::RenderPipelineDescriptor<'_>) -> Raster {
         stencil,
         alpha_to_coverage: desc.multisample.alpha_to_coverage_enabled,
         targets,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_that_blend_differently_are_refused_where_they_blend_alike() {
+        let blended =
+            ColorTarget { blend: Some(conv::map_blend(&wgpu::BlendState::ALPHA_BLENDING)), ..ColorTarget::DEFAULT };
+        let alike = Raster { targets: Targets::All(blended), ..Raster::unused() };
+        let apart = Raster { targets: Targets::Each(vec![blended, ColorTarget::DEFAULT]), ..Raster::unused() };
+        let (webgl, more) = (wgpu::DownlevelFlags::empty(), wgpu::DownlevelFlags::INDEPENDENT_BLEND);
+        assert_eq!((can_blend(&alike, webgl), can_blend(&apart, more)), (Ok(()), Ok(())));
+        assert!(can_blend(&apart, webgl).unwrap_err().contains("blend or mask differently"));
     }
 }

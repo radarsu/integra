@@ -1,0 +1,174 @@
+/// The core: where the town picks its plaza, the plaza itself, the landmarks standing at it, and the nodes roads
+/// leave it from.
+namespace ig.settlement
+
+/// How far past the land kept round the plaza the map reaches at least for the core's landmarks to be sited, metres.
+priv const KEEP_MARGIN: f32 = 4.0
+/// How many nodes farther out along the plaza's axis a core landmark is sought where it fits the ground on no side at
+/// the plaza's edge.
+priv const HEAD_SLIDES: u64 = 8
+
+/// Put the plaza at `core` (or where the town would best have it): a square along the axes, levelled, claimed and
+/// painted, and the land kept round it (`keep` from its middle) claimed.
+priv fn place_core(mut p: Planner, core: Option<ig.math.Vec2>) {
+    let at = match core { .Some(c) => c, .None => pick_core(p) }
+    let plaza = p.recipe.core.plaza
+    let square = Rect.round(at, ig.math.vec2(plaza, plaza))
+    let height = p.ground_under(square).mean
+    p.grade_rect(square, height, p.recipe.grading.blend * 2.0)
+    p.claim_rect(square, .Plaza)
+    p.claim_disc(at, p.recipe.core.keep, .Keep)
+    let zone = p.zone_named(p.recipe.paint.plaza)
+    p.samples_in(square).each({ i, j => p.paint_sample(i, j, zone) })
+    p.core = ig.math.vec3(at.x, height, at.y)
+}
+
+/// The best place for a core: level and dry over the plaza, well inside the map, near water but not on it, sheltered
+/// by higher ground round it.
+priv fn pick_core(p: Planner) -> ig.math.Vec2 {
+    let map = bounds_of(p.land.ground.frame)
+    let centre = map.centre()
+    let half = ig.terrain.min(map.x1 - map.x0, map.z1 - map.z0) * 0.5
+    let margin = ig.terrain.min(p.recipe.extent * 0.4, half * 0.6)
+    let r = p.recipe.core.plaza
+    let step = std.num.max((8.0 / p.nodes.cell).to_u64(), 1)
+    let best: Option<(u32, u32)> = .None
+    let b: u64 = 0
+    while b < p.nodes.nz {
+        let a: u64 = 0
+        while a < p.nodes.nx {
+            let n = p.nodes.node(a, b)
+            a += step
+            if !is_within_map(p, n, margin) { continue }
+            let at = p.pos(n)
+            let square = Rect.round(at, ig.math.vec2(r, r))
+            let under = p.ground_under(square)
+            if under.wet > 0.0 || under.high - under.low > p.recipe.core.max_rise { continue }
+            let is_gentle = p.samples_in(square).all({ i, j => !(p.land.slope.get(i, j) > p.recipe.core.max_slope) })
+            if !is_gentle { continue }
+            let (i, j) = p.land.ground.frame.nearest(at.x, at.y)
+            let shore = p.land.hydrology.shore.get(i, j)
+            let water = if shore >= r + 4.0 && shore <= r + 90.0 { 25.0 * (1.0 - (shore - r) / 90.0) } else { 0.0 }
+            let shelter = ig.terrain.clamp(ground_round(p, at) - under.mean, 0.0, 30.0)
+            let off_centre = at.distance(centre)
+            let score = water + shelter * 0.8 - off_centre * 0.3 - (under.high - under.low) * 4.0
+            let own = (ig.terrain.order_key(-score), n)
+            if best is .Some(least) && !(own < least) { continue }
+            best = .Some(own)
+        }
+        b += step
+    }
+    match best { .Some(found) => p.pos(found.1), .None => centre }
+}
+
+/// How high the ground is 50 to 90 m out from a point, on average.
+priv fn ground_round(p: Planner, at: ig.math.Vec2) -> f32 {
+    let ways = [
+        ig.math.vec2(1.0, 0.0), ig.math.vec2(-1.0, 0.0), ig.math.vec2(0.0, 1.0), ig.math.vec2(0.0, -1.0),
+        ig.math.vec2(0.7, 0.7), ig.math.vec2(-0.7, 0.7), ig.math.vec2(0.7, -0.7), ig.math.vec2(-0.7, -0.7),
+    ]
+    let ring: f32 = 0.0
+    for way in ways {
+        for d in [50.0f32, 70.0, 90.0] { ring += p.land.ground.height_at(at.x + way.x * d, at.y + way.y * d) }
+    }
+    ring / 24.0
+}
+
+/// The most rise under an archetype's footprint one of its foundations takes up.
+priv fn rise_taken(p: Planner, archetype: u64) -> f32 {
+    let is_stilted = p.recipe.archetypes[archetype].foundations.contains(.Stilts)
+    if is_stilted { p.recipe.grading.stilts } else { p.recipe.grading.terrace }
+}
+
+/// Sites for the landmarks at the core: on the plaza's edge, on its highest side, facing it; claimed before any road,
+/// so the roads go round them. And the ground held for the buildings framing the plaza.
+priv fn core_sites(mut p: Planner) {
+    let centre = on_ground(p.core)
+    // Only where the land kept round the plaza is on the map: a core against the map's border (a game's own site) has
+    // no room for the town's heart, and its landmarks are not sited (a game asking for them looks elsewhere).
+    let keep = p.recipe.core.keep + KEEP_MARGIN
+    let kept = Rect.round(centre, ig.math.vec2(keep, keep))
+    let map = bounds_of(p.land.ground.frame)
+    let is_on_map = !(kept.x0 < map.x0 || kept.z0 < map.z0 || kept.x1 > map.x1 || kept.z1 > map.z1)
+    if is_on_map {
+        for l in 0..p.recipe.landmarks.len() {
+            if !(p.recipe.landmarks[l].at is .Core) { continue }
+            for _ in 0..p.recipe.landmarks[l].count { site_at_plaza(mut p, l, centre) }
+        }
+    }
+    hold_frame(mut p)
+}
+
+/// Site one of landmark `l` at the middle of a side of the plaza, on its axis, facing it: at its edge where it fits
+/// the ground on some side, else a little farther out along the axis.
+priv fn site_at_plaza(mut p: Planner, l: u64, centre: ig.math.Vec2) {
+    let archetype = must(p.recipe.archetype(p.recipe.landmarks[l].archetype))
+    let width = p.recipe.archetypes[archetype].width.high
+    let depth = p.recipe.archetypes[archetype].depth.high
+    let most_rise = rise_taken(p, archetype)
+    for slide in 0..=HEAD_SLIDES {
+        let best: Option<(u32, LandmarkSite, Rect)> = .None
+        for side in 0..4u64 {
+            let way = ROUND[side * 4]
+            let facing = facing_towards(way.neg())
+            let half = world_half(width, depth, facing)
+            let reach = if facing & 1 == 0 { half.y } else { half.x }
+            let at = centre.add(way.scale(p.recipe.core.plaza + reach + 1.5 + slide.to_f32() * p.nodes.cell))
+            let ground = rect(at.x - half.x - 1.0, at.y - half.y - 1.0, at.x + half.x + 1.0, at.y + half.y + 1.0)
+            let under = p.ground_under(ground)
+            if under.wet > 0.0 || under.high - under.low > most_rise { continue }
+            if !p.rect_free(ground, [Claim.Keep, Claim.Plaza], false) { continue }
+            let across = ig.terrain.max(width, depth) * 0.5
+            if !is_clear_of_sites(p, at, across, p.recipe.landmarks[l].clear) { continue }
+            let key = ig.terrain.order_key(-under.mean)
+            if best is .Some(b) && b.0 <= key { continue }
+            best = .Some((key, LandmarkSite { landmark: l, at, facing }, ground))
+        }
+        if best is .Some(b) {
+            p.claim_rect(b.2, .Building)
+            p.landmark_sites.push(b.1)
+            // The first stands at the plaza's head.
+            if p.head is .None { p.head = .Some((b.1.facing + 2) & 3) }
+            return
+        }
+    }
+}
+
+/// The nodes just off the plaza's edge roads start from: in its mouths, the middle of every side but its head's, where
+/// it has mouths; else all round it. Only by the sides `pick` takes (quarter turns as [[forward]]).
+@inline
+priv fn mouth_nodes(p: Planner, pick: u8 -> bool) -> Vec<u32> {
+    let plaza = p.plaza()
+    let band = p.nodes.cell
+    let sides: [bool; 4] = [false; 4]
+    for s in 0..4u8 { sides[s.to_u64()] = plaza.is_mouth(s) && pick(s) }
+    let nodes: Vec<u32> = []
+    for n in 0..p.nodes.len().to_u32() {
+        let d = p.pos(n).sub(plaza.centre)
+        // Just off its edge, where it is open to roads.
+        let out = ig.terrain.max(d.x.abs(), d.y.abs())
+        if out <= plaza.half || out > plaza.half + band || p.wet(n) || p.claim_of(n) is .Plaza { continue }
+        if plaza.mouth is .Some(mouth) {
+            // How far either way of a side's middle a road may start: inside its mouth by a margin.
+            let lateral = ig.terrain.max(mouth * 0.5 - 2.0, band)
+            let is_open = false
+            for s in 0..4u8 {
+                let f = forward(s)
+                let is_in = d.x * f.x + d.y * f.y > plaza.half && (d.x * f.y - d.y * f.x).abs() <= lateral
+                is_open = is_open || (sides[s.to_u64()] && is_in)
+            }
+            if !is_open { continue }
+        }
+        nodes.push(n)
+    }
+    nodes
+}
+
+/// Where a search for a new road starts from: the roads, else the plaza's edge.
+priv fn network_nodes(p: Planner) -> Vec<u32> {
+    let nodes = road_nodes(p)
+    nodes.append_move(mouth_nodes(p, { _s => true }))
+    nodes.sort()
+    nodes.dedup()
+    nodes
+}

@@ -1,0 +1,647 @@
+/// Builds by what they answer: work a client would otherwise do again and again (a map made, a town's chunk dressed
+/// and lit, a square of the ground grown), each a pure function of its question ([[Recipe]]'s order) and of the build
+/// of the client that does it, so its answer is named by both (its content key: [[content_key]], 128 bits of XXH3 over
+/// the client's [[identity]] and the question) and had from wherever it is nearest:
+///
+/// ```text
+/// memory   the answers this page had lately (the least recently used out past MEMORY_CAP)   at once
+/// store    the page's store, kept between visits (Store)                                    off the page's thread
+/// server   built ahead for everyone by the game's builder (/built/<build>/<key>, each group's list
+///          of them first: <listing>.keys)                                                   one request
+/// worker   built on the page's workers (Workers)                                            as long as it takes
+/// page     built here, where no worker can be had (and a headless client)                   on the page's thread
+/// ```
+///
+/// **Coalescing.** Asked under several keys (two scenes, a key asked again in another round), the same question is
+/// answered once: every asker waiting on it is handed the answer.
+///
+/// **The race with patience.** A lookup in the store answers off the page's thread, mostly in milliseconds; building
+/// takes from milliseconds to seconds. A build waiting for its lookup is held back from the workers only a little (the
+/// recipe's patience, a share of what building it takes): past that it is handed to a worker anyway, and whichever
+/// answer comes first is taken (the other cancelled, or dropped when it comes). What the server lists is fetched,
+/// never built, once the store has missed it; a group's list holds its builds back at most [[LISTING_PATIENCE]] while
+/// it comes, and one that listed nothing is asked again after [[UNLISTED_MS]].
+///
+/// **Building on another's answer.** A build may build on a worker's state that another build's answer makes quickly
+/// ([[After]]: a town's chunk on its map, made from the map's start): while that build is asked and not answered, it
+/// waits for it; a worker not holding that state yet is handed the answer to start from. The last such answer is kept
+/// for that, and looked up in the store when it is not at hand.
+///
+/// **Kept.** What a worker built or the server sent is kept in the store, if the recipe says (not what is quicker to
+/// build than to look up), within the store's cap ([[Index.room]]). The store's keys name the build, so nothing an
+/// older build kept is ever read.
+///
+/// **What each build cost** goes to the open load ([[Loads.job]]): its kind and where it came from.
+///
+/// **Replays.** Whether an answer is had is tapped where it is taken ([[Builds.take]], under the [[Config]]'s tap): a
+/// headless client replaying a browser's journal builds it there and then, as the browser had it, so the replay stays
+/// deterministic. A headless client ([[Builds.here]]) keeps no store and asks no server: it builds when it takes
+/// ([[Builds.serve]] stands in for a server's answers in a benchmark).
+///
+/// The policy ([[Cache]]) is plain data, the same everywhere and tested natively: it says what to do as [[Effect]]s,
+/// which [[Builds]] has the browser do.
+namespace ig.web
+
+/// The most the memory layer keeps, bytes.
+pub const MEMORY_CAP: u64 = 32 << 20
+
+/// How long builds of a group wait for its list of what the server built, ms: one small request, once per group.
+pub const LISTING_PATIENCE: f64 = 300.0
+
+/// How long a group the server listed nothing for is taken to have nothing there, ms: its builder may have built it
+/// since, so it is asked again.
+pub const UNLISTED_MS: f64 = 60_000.0
+
+/// The identity of a client's build, for the keys its answers are named by: its code (`code`, the content-hashed file
+/// name of its module, which changes with any change to it and is the same wherever the page is served from, so a
+/// server's builder names it alike) and its data (each part installed, with its fingerprint: `ig.data.Pack.parts`).
+/// Two builds share it only if they would build alike.
+pub fn identity(code: str, parts: [(str, u64)]) -> str {
+    let order: Vec<u64> = [i for i in 0..parts.len]
+    order.sort_by { a, b => match parts[a].0.cmp(parts[b].0) {
+        .Equal => parts[a].1.cmp(parts[b].1),
+        other => other,
+    } }
+    let out = "$code "
+    for k in 0..order.len() {
+        if k > 0 { out.push(" ") }
+        out.push("${parts[order[k]].0}:${hex16(parts[order[k]].1)}")
+    }
+    out
+}
+
+/// The key the answer to `order` is named by, for the build `identity`: in memory, in the store and on the server.
+pub fn content_key(identity: str, order: [u8]) -> str { store_key(identity, order) }
+
+/// The name of the folder a server keeps what its builder built for the build `identity` in (`/built/<name>/`): 16
+/// hex digits of its key.
+pub fn build_name(identity: str) -> str {
+    let key = store_key(identity, [])
+    "${key[..16]}"
+}
+
+/// The name of the list of what the server's builder built for the group `group`, for the build `identity`
+/// (`/built/<build>/<name>.keys`: a content key a line), written once every build of the group is.
+pub fn listing_key(identity: str, group: [u8]) -> str {
+    let question: Vec<u8> = []
+    question.push_str("listing\0")
+    question.push_bytes(group)
+    content_key(identity, question)
+}
+
+/// A build asked of a [[Builds]]: what it is, and how its answer is had.
+pub struct Recipe {
+    /// What kind of build it is, as a load's record counts builds ([[Loads.job]]).
+    kind: str
+    /// Its question, encoded: what a worker is handed and what its answer is named by.
+    order: Vec<u8>
+    /// The longest a lookup in the store may hold it back from a free worker, ms.
+    patience: f64 = 0.0
+    /// Whether its answer is kept in the store between visits.
+    is_kept: bool = true
+    /// The group a server's builder lists it in (a world's map, encoded), if it builds such.
+    group: Option<Vec<u8>> = .None
+    after: Option<After> = .None
+}
+
+/// What a build's worker builds on (its affinity), and the order of the build whose answer makes that quickly.
+pub struct After { affinity: u64, order: Vec<u8> }
+
+/// A build asked of the policy ([[Cache.ask]]): its recipe worked out.
+pub struct Wanted {
+    kind: str
+    /// Its content key.
+    content: str
+    /// Its order, as a worker is handed it.
+    input: Vec<u8>
+    patience: f64 = 0.0
+    /// Kept in the store (if there is one).
+    is_kept: bool = true
+    /// Its group's listing key, if a server may have built it.
+    group: Option<str> = .None
+    /// What it builds on, and the content key of the build making that.
+    after: Option<(u64, str)> = .None
+    priority: f64 = 0.0
+}
+
+/// What the policy asks its glue to do.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Look the answer named by this content key up in the store.
+    Look { content: str }
+    /// Look up a build's answer that workers start from (for this affinity), for them to have.
+    Peek { affinity: u64, content: str }
+    /// Fetch the server's list for this group listing key.
+    List { group: str }
+    /// Fetch this answer from the server.
+    Fetch { content: str }
+    /// Build it on a worker: [[Cache.input]] and [[Cache.start]] are what it is handed.
+    Compute { content: str, priority: f64, affinity: Option<u64> }
+    /// No longer build it (it was had otherwise, or nobody waits).
+    Cancel { content: str }
+    /// Build it at this priority.
+    Prioritise { content: str, priority: f64 }
+}
+
+@derive(Copy, Eq)
+priv enum Lookup { No, Pending, Missed }
+
+@derive(Copy, Eq)
+priv enum Served { No, Asking, Listed, Fetching }
+
+@derive(Copy, Eq)
+priv enum Building {
+    /// Not yet.
+    No
+    /// Handed to the workers.
+    Worker
+    /// No worker can: built on the page when it is taken.
+    Page
+}
+
+priv struct Build {
+    wanted: Wanted
+    /// Who waits for it, at what priority each.
+    waiters: Sorted<str, f64>
+    lookup: Lookup
+    /// When its lookup, and its group's list, were asked for.
+    looked_at: f64
+    served: Served
+    listed_at: f64
+    building: Building
+    /// The content key of the answer its worker starts from.
+    start: Option<str>
+}
+
+pub fn Build.priority(b: Build) -> f64 {
+    let least: f64 = std.f64.INFINITY
+    for p in b.waiters.rows { least = least.min(p) }
+    least
+}
+
+/// Whether the store and the server leave it to be built at `now`.
+priv fn Build.is_buildable(b: Build, now: f64) -> bool {
+    let is_looked = b.lookup != .Pending || now - b.looked_at >= b.wanted.patience
+    let is_listed = b.served == .No || (b.served == .Asking && now - b.listed_at >= LISTING_PATIENCE)
+    is_looked && is_listed
+}
+
+/// An answer had, once for all who want it: those who asked and have not taken it, the workers' start, the builds
+/// starting from it, and the memory, which lets the least recently used go.
+priv struct Had { bytes: Vec<u8>, holders: u32, in_memory: bool, used: u64 }
+
+/// Who asked and has not taken: what, and whether it is had.
+priv struct Asker { content: str, is_had: bool, why: Option<str> }
+
+@derive(Copy, Eq)
+priv enum ListingState { Asking, Has, Not }
+
+priv struct Listing { state: ListingState, at: f64, keys: std.Set<str> }
+
+/// A build to be done on the page now ([[Cache.due]]): its content key, its input, and what it starts from (empty:
+/// nothing).
+@derive(Eq, Show)
+pub struct Due { content: str, input: Vec<u8>, start: Vec<u8> }
+
+/// The policy of a cache of builds: who asked what, where each answer is being had from, and what was had. It reads
+/// no clock (times are handed in) and does nothing itself: what is to be done is taken as [[Effect]]s.
+pub struct Cache {
+    priv builds: Sorted<str, Build>
+    priv askers: Sorted<str, Asker>
+    priv had: Sorted<str, Had>
+    /// The memory's cap, its bytes, and how often it was used.
+    priv memory_cap: u64
+    priv memory: u64
+    priv uses: u64
+    priv listings: Sorted<str, Listing>
+    /// The last answer workers start from ([[After]]): its affinity and content key.
+    priv start: Option<(u64, str)>
+    /// The content keys whose answers workers start from, and for which affinity.
+    priv starters: Sorted<str, u64>
+    priv peeked: Vec<u64>
+    /// Whether there is a store to look in.
+    priv has_store: bool
+    /// The latest time handed in.
+    priv now: f64
+    priv effects: Vec<Effect>
+}
+
+/// A cache with a store to look in (`has_store`), memory within `memory_cap` bytes: an answer larger than a quarter
+/// of that is not kept in memory.
+pub fn Cache.new(has_store: bool, memory_cap: u64) -> Cache {
+    Cache {
+        builds: Sorted.new(), askers: Sorted.new(), had: Sorted.new(), memory_cap, memory: 0, uses: 0
+        listings: Sorted.new(), start: .None, starters: Sorted.new(), peeked: [], has_store, now: 0.0, effects: []
+    }
+}
+
+/// What is to be done now, each once.
+pub fn Cache.effects(mut c: Cache) -> Vec<Effect> { std.mem.take(mut c.effects) }
+
+/// There is a store from now on.
+pub fn Cache.have_store(mut c: Cache) { c.has_store = true }
+
+/// The store is gone (it failed): lookups waiting miss.
+pub fn Cache.lose_store(mut c: Cache) {
+    c.has_store = false
+    for at in 0..c.builds.len() { if c.builds.rows[at].lookup == .Pending { c.missed_at(at, c.now) } }
+}
+
+/// Asks for `wanted` under `asker` at `now`: whether it is newly asked (an asker asking the same again only changes
+/// its priority; asking another, it lets go of what it asked before).
+pub fn Cache.ask(mut c: Cache, asker: str, move wanted: Wanted, now: f64, mut loads: Loads) -> bool {
+    c.now = c.now.max(now)
+    if c.askers.find(asker) is .Some(at) {
+        if c.askers.rows[at].content == wanted.content {
+            c.prioritise(asker, wanted.priority)
+            return false
+        }
+        c.let_go(asker)
+    }
+    if wanted.after is .Some(after) {
+        let _ = c.starters.put(after.1.clone(), after.0)
+        if c.has_store && !c.has_start(after.0) && !c.builds.has(after.1) && !c.peeked.contains(after.0) {
+            c.peeked.push(after.0)
+            c.effects.push(.Peek { affinity: after.0, content: after.1.clone() })
+        }
+    }
+    let content = wanted.content.clone()
+    c.uses += 1
+    if c.had.find(content) is .Some(at) && c.had.rows[at].in_memory {
+        c.had.rows[at].used = c.uses
+        c.had.rows[at].holders += 1
+        loads.job(wanted.kind, .Memory, 0.0)
+        let _ = c.askers.put(asker.clone(), Asker { content, is_had: true, why: .None })
+        return true
+    }
+    let _ = c.askers.put(asker.clone(), Asker { content: content.clone(), is_had: false, why: .None })
+    if c.builds.find(content) is .Some(at) {
+        let before = c.builds.rows[at].priority()
+        let _ = c.builds.rows[at].waiters.put(asker.clone(), wanted.priority)
+        c.moved(at, before)
+        return true
+    }
+    let build = Build {
+        wanted, waiters: Sorted.new(), lookup: .No, looked_at: now, served: .No, listed_at: now, building: .No
+        start: .None
+    }
+    let _ = build.waiters.put(asker.clone(), build.wanted.priority)
+    if build.wanted.is_kept && c.has_store {
+        c.effects.push(.Look { content: content.clone() })
+        build.lookup = .Pending
+    }
+    if build.wanted.group is .Some(group) {
+        let (served, since) = c.served(group, content, now)
+        build.served = served
+        build.listed_at = since
+    }
+    if build.served == .Listed && build.lookup == .No {
+        build.served = .Fetching
+        c.effects.push(.Fetch { content: content.clone() })
+    }
+    let _ = c.builds.put(content.clone(), build)
+    c.advance(content, now)
+    true
+}
+
+/// Where an answer of `group` named `content` stands with the server at `now`, and since when: the group's list asked
+/// for if it is not known (or listed nothing a while ago).
+priv fn Cache.served(mut c: Cache, group: str, content: str, now: f64) -> (Served, f64) {
+    if c.listings.find(group) is .Some(at) {
+        let since = c.listings.rows[at].at
+        match c.listings.rows[at].state {
+            .Asking => return (.Asking, since),
+            .Has => return (if c.listings.rows[at].keys.contains(content) { .Listed } else { .No }, now),
+            .Not => if now - since < UNLISTED_MS { return (.No, now) },
+        }
+    }
+    let _ = c.listings.put(group.clone(), Listing { state: .Asking, at: now, keys: std.Set.new() })
+    c.effects.push(.List { group: group.clone() })
+    (.Asking, now)
+}
+
+/// Whether the server built the answer of `group` named `content`: none while its list is not known.
+pub fn Cache.on_server(c: Cache, group: str, content: str) -> Option<bool> {
+    let at = c.listings.find(group)?
+    match c.listings.rows[at].state {
+        .Asking => .None,
+        .Has => .Some(c.listings.rows[at].keys.contains(content)),
+        .Not => .Some(false),
+    }
+}
+
+/// Whether the answer workers start from for `affinity` is at hand.
+priv fn Cache.has_start(c: Cache, affinity: u64) -> bool { c.start is .Some(start) && start.0 == affinity }
+
+/// The answer workers start from for `affinity`, if it is at hand.
+pub fn Cache.start_of(c: Cache, affinity: u64) -> Option<view Vec<u8>> from { c } {
+    let .Some(start) = c.start else { return .None }
+    if start.0 != affinity { return .None }
+    match c.had.find(start.1) { .Some(at) => .Some(c.had.rows[at].bytes), .None => .None }
+}
+
+/// What the worker building `content` is handed.
+pub fn Cache.input(c: Cache, content: str) -> Option<view Vec<u8>> from { c } {
+    match c.builds.find(content) { .Some(at) => .Some(c.builds.rows[at].wanted.input), .None => .None }
+}
+
+/// What it starts from, if it does not hold that yet and it was at hand when the workers were handed `content`.
+pub fn Cache.start(c: Cache, content: str) -> Option<view Vec<u8>> from { c } {
+    let .Some(at) = c.builds.find(content) else { return .None }
+    let .Some(start) = c.builds.rows[at].start else { return .None }
+    match c.had.find(start) { .Some(at) => .Some(c.had.rows[at].bytes), .None => .None }
+}
+
+/// Hands `content` to the workers if it may be built at `now`.
+priv fn Cache.advance(mut c: Cache, content: str, now: f64) {
+    if c.builds.find(content) is .Some(at) { c.advance_at(at, now) }
+}
+
+priv fn Cache.advance_at(mut c: Cache, at: u64, now: f64) {
+    if c.builds.rows[at].building != .No || !c.builds.rows[at].is_buildable(now) { return }
+    let content = c.builds.keys()[at].clone()
+    let affinity: Option<u64> = .None
+    if c.builds.rows[at].wanted.after is .Some(after) {
+        affinity = .Some(after.0)
+        if !c.has_start(after.0) && after.1 != content && c.builds.has(after.1) { return }
+    }
+    if affinity is .Some(tag) && c.has_start(tag) && c.start is .Some(start) {
+        let key = start.1.clone()
+        c.hold(key)
+        c.builds.rows[at].start = .Some(key)
+    }
+    c.builds.rows[at].building = .Worker
+    let priority = c.builds.rows[at].priority()
+    c.effects.push(.Compute { content, priority, affinity })
+}
+
+/// Patience runs out: what may be built by `now` is handed to the workers. Every frame.
+pub fn Cache.tick(mut c: Cache, now: f64) {
+    c.now = c.now.max(now)
+    for at in 0..c.builds.len() { c.advance_at(at, now) }
+}
+
+/// Moves `asker`'s build to `priority`.
+pub fn Cache.prioritise(mut c: Cache, asker: str, priority: f64) {
+    let .Some(from) = c.askers.find(asker) else { return }
+    let .Some(at) = c.builds.find(c.askers.rows[from].content) else { return }
+    let before = c.builds.rows[at].priority()
+    if c.builds.rows[at].waiters.find(asker) is .Some(waiter) { c.builds.rows[at].waiters.rows[waiter] = priority }
+    c.moved(at, before)
+}
+
+/// The build at `at`, of priority `before`, has another now.
+priv fn Cache.moved(mut c: Cache, at: u64, before: f64) {
+    let priority = c.builds.rows[at].priority()
+    if priority != before && c.builds.rows[at].building == .Worker {
+        c.effects.push(.Prioritise { content: c.builds.keys()[at].clone(), priority })
+    }
+}
+
+/// The answer named `content` was had from the store or the server (`from`).
+pub fn Cache.found(mut c: Cache, content: str, move bytes: Vec<u8>, from: Source, mut loads: Loads) {
+    c.bring(content, bytes)
+    if c.starters.find(content) is .Some(at) {
+        let tag = c.starters.rows[at]
+        if !c.has_start(tag) { c.start_from(tag, content) }
+    }
+    if c.let_build_go(content) is .Some(build) {
+        if build.building == .Worker { c.effects.push(.Cancel { content: content.clone() }) }
+        loads.job(build.wanted.kind, from, 0.0)
+        c.answer(content, build)
+        c.free_waiting(content)
+    }
+    c.tidy(content)
+}
+
+/// The store has no answer named `content` (at `now`): fetched from the server if listed there, else free to be built.
+pub fn Cache.missed(mut c: Cache, content: str, now: f64) {
+    c.now = c.now.max(now)
+    if c.builds.find(content) is .Some(at) { c.missed_at(at, now) }
+}
+
+priv fn Cache.missed_at(mut c: Cache, at: u64, now: f64) {
+    c.builds.rows[at].lookup = .Missed
+    if c.builds.rows[at].served == .Listed {
+        c.builds.rows[at].served = .Fetching
+        c.effects.push(.Fetch { content: c.builds.keys()[at].clone() })
+    }
+    c.advance_at(at, now)
+}
+
+/// Built (or failed) `from` a worker or the page in `ms`.
+pub fn Cache.built(
+    mut c: Cache, content: str, move built: Result<Vec<u8>, str>, from: Source, ms: f64, mut loads: Loads,
+) {
+    let .Some(build) = c.let_build_go(content) else { return }
+    loads.job(build.wanted.kind, from, ms)
+    match move built {
+        .Ok(bytes) => {
+            c.bring(content, bytes)
+            if c.starters.find(content) is .Some(at) { c.start_from(c.starters.rows[at], content) }
+            c.answer(content, build)
+        },
+        .Err(why) => for asker in build.waiters.keys() {
+            if c.askers.find(asker) is .Some(at) {
+                c.askers.rows[at].is_had = true
+                c.askers.rows[at].why = .Some(why.clone())
+            }
+        },
+    }
+    c.free_waiting(content)
+    c.tidy(content)
+}
+
+/// `content` answered: what waited for it to start from is free to be built.
+priv fn Cache.free_waiting(mut c: Cache, content: str) {
+    let .Some(starter) = c.starters.find(content) else { return }
+    let tag = c.starters.rows[starter]
+    for at in 0..c.builds.len() {
+        let is_waiting = c.builds.rows[at].wanted.after is .Some(after) && after.0 == tag
+        if is_waiting { c.advance_at(at, c.now) }
+    }
+}
+
+/// Everyone waiting for `build` has the answer named `content`, and so has the memory.
+priv fn Cache.answer(mut c: Cache, content: str, build: Build) {
+    c.remember(content)
+    for asker in build.waiters.keys() {
+        if c.askers.find(asker) is .Some(at) {
+            c.askers.rows[at].is_had = true
+            c.hold(content)
+        }
+    }
+}
+
+// ---- The answers had ----
+
+/// `bytes` answer `content`: here from now on, for as long as anyone wants them ([[Cache.tidy]] after).
+priv fn Cache.bring(mut c: Cache, content: str, move bytes: Vec<u8>) {
+    if !c.had.has(content) {
+        let _ = c.had.put(content.clone(), Had { bytes, holders: 0, in_memory: false, used: 0 })
+    }
+}
+
+priv fn Cache.hold(mut c: Cache, content: str) { if c.had.find(content) is .Some(at) { c.had.rows[at].holders += 1 } }
+
+/// One who held `content` lets it go.
+priv fn Cache.release(mut c: Cache, content: str) {
+    if c.had.find(content) is .Some(at) { c.had.rows[at].holders -= 1 }
+    c.tidy(content)
+}
+
+/// Drops the answer to `content` if nobody wants it.
+priv fn Cache.tidy(mut c: Cache, content: str) {
+    let .Some(at) = c.had.find(content) else { return }
+    if c.had.rows[at].holders == 0 && !c.had.rows[at].in_memory { let _ = c.had.remove_at(at) }
+}
+
+/// Keeps `content` in memory, unless it is too big or there already: the least recently used go to make room.
+priv fn Cache.remember(mut c: Cache, content: str) {
+    let .Some(at) = c.had.find(content) else { return }
+    let size = c.had.rows[at].bytes.len()
+    if size > c.memory_cap / 4 || c.had.rows[at].in_memory { return }
+    while c.memory + size > c.memory_cap {
+        let (oldest, used): (Option<u64>, u64) = (.None, std.u64.MAX)
+        for i in 0..c.had.len() {
+            if c.had.rows[i].in_memory && c.had.rows[i].used < used {
+                oldest = .Some(i)
+                used = c.had.rows[i].used
+            }
+        }
+        let .Some(oldest) = oldest else { break }
+        c.memory -= c.had.rows[oldest].bytes.len()
+        c.had.rows[oldest].in_memory = false
+        let gone = c.had.keys()[oldest].clone()
+        c.tidy(gone)
+    }
+    c.uses += 1
+    c.memory += size
+    if c.had.find(content) is .Some(at) {
+        c.had.rows[at].in_memory = true
+        c.had.rows[at].used = c.uses
+    }
+}
+
+/// Workers start from `content` for `affinity` from now on.
+priv fn Cache.start_from(mut c: Cache, affinity: u64, content: str) {
+    c.hold(content)
+    let was = c.start.take()
+    c.start = .Some((affinity, content.clone()))
+    if was is .Some(was) { c.release(was.1) }
+}
+
+/// Takes the build of `content` out, and lets go of what it was to start from.
+priv fn Cache.let_build_go(mut c: Cache, content: str) -> Option<Build> {
+    let build = c.builds.remove(content)?
+    if build.start is .Some(start) { c.release(start) }
+    .Some(build)
+}
+
+/// No worker can build `content`: it is built on the page when taken ([[Cache.due]]).
+pub fn Cache.lost(mut c: Cache, content: str) {
+    if c.builds.find(content) is .Some(at) { c.builds.rows[at].building = .Page }
+}
+
+/// The list of what the server built for `group` came (`keys`; none: nothing there) at `now`.
+pub fn Cache.listed(mut c: Cache, group: str, move keys: Option<std.Set<str>>, now: f64) {
+    c.now = c.now.max(now)
+    let listing = match move keys {
+        .Some(keys) => Listing { state: .Has, at: now, keys },
+        .None => Listing { state: .Not, at: now, keys: std.Set.new() },
+    }
+    let changed: Vec<u64> = []
+    for at in 0..c.builds.len() {
+        let is_of = c.builds.rows[at].wanted.group is .Some(of) && of == group
+        if !is_of || c.builds.rows[at].served != .Asking { continue }
+        changed.push(at)
+        c.builds.rows[at].served = .No
+        if !listing.keys.contains(c.builds.keys()[at]) { continue }
+        c.builds.rows[at].served = .Listed
+        if c.builds.rows[at].lookup == .Pending { continue }
+        c.builds.rows[at].served = .Fetching
+        c.effects.push(.Fetch { content: c.builds.keys()[at].clone() })
+    }
+    let _ = c.listings.put(group.clone(), listing)
+    for at in changed { c.advance_at(at, now) }
+}
+
+/// The server could not hand over `content` after all: it is built.
+pub fn Cache.unserved(mut c: Cache, content: str, now: f64) {
+    c.now = c.now.max(now)
+    let .Some(at) = c.builds.find(content) else { return }
+    c.builds.rows[at].served = .No
+    c.advance_at(at, now)
+}
+
+/// The build `asker` waits for, to be built on the page now, if no worker can build it and the store and server leave
+/// it to be built.
+pub fn Cache.due(c: Cache, asker: str, now: f64) -> Option<Due> {
+    let from = c.askers.find(asker)?
+    let at = c.builds.find(c.askers.rows[from].content)?
+    if c.builds.rows[at].building != .Page || !c.builds.rows[at].is_buildable(now) { return .None }
+    let start: Vec<u8> = []
+    if c.builds.rows[at].wanted.after is .Some(after) && c.start_of(after.0) is .Some(bytes) {
+        start = bytes.to_owned()
+    }
+    .Some(Due { content: c.builds.keys()[at].clone(), input: c.builds.rows[at].wanted.input.clone(), start })
+}
+
+/// Whether `asker`'s answer is had.
+pub fn Cache.is_ready(c: Cache, asker: str) -> bool { c.askers.find(asker) is .Some(at) && c.askers.rows[at].is_had }
+
+/// `asker`'s answer, once had (handed over once).
+pub fn Cache.take(mut c: Cache, asker: str) -> Option<Result<Vec<u8>, str>> {
+    if !c.is_ready(asker) { return .None }
+    let taken = c.askers.remove(asker)?
+    if taken.why is .Some(why) { return .Some(.Err(why)) }
+    let at = c.had.find(taken.content)?
+    if c.had.rows[at].holders == 1 && !c.had.rows[at].in_memory {
+        // The last who wanted it: handed over as it is.
+        let had = c.had.remove_at(at)?
+        return .Some(.Ok(had.bytes))
+    }
+    c.had.rows[at].holders -= 1
+    .Some(.Ok(c.had.rows[at].bytes.clone()))
+}
+
+/// Whether `asker` asked and has not taken.
+pub fn Cache.is_asked(c: Cache, asker: str) -> bool { c.askers.has(asker) }
+
+/// The content key `asker` waits for.
+pub fn Cache.content_of(c: Cache, asker: str) -> Option<view str> from { c } {
+    match c.askers.find(asker) { .Some(at) => .Some(c.askers.rows[at].content), .None => .None }
+}
+
+/// Whether the answer named `content` is to be kept in the store.
+pub fn Cache.is_kept(c: Cache, content: str) -> bool {
+    c.builds.find(content) is .Some(at) && c.builds.rows[at].wanted.is_kept
+}
+
+/// Whether anyone waits for `content`.
+pub fn Cache.is_wanted(c: Cache, content: str) -> bool { c.builds.has(content) }
+
+/// `asker` no longer waits: a build nobody waits for is let go.
+priv fn Cache.let_go(mut c: Cache, asker: str) {
+    let .Some(was) = c.askers.remove(asker) else { return }
+    if was.is_had {
+        if was.why is .None { c.release(was.content) }
+        return
+    }
+    let .Some(at) = c.builds.find(was.content) else { return }
+    let _ = c.builds.rows[at].waiters.remove(asker)
+    if c.builds.rows[at].waiters.len() > 0 { return }
+    if c.let_build_go(was.content) is .Some(build) && build.building == .Worker {
+        c.effects.push(.Cancel { content: was.content })
+    }
+}
+
+/// Forgets everything asked under keys starting with `prefix`: what waits is let go (not built if nobody else waits
+/// for it), what was had is dropped.
+pub fn Cache.forget(mut c: Cache, prefix: str) {
+    let at = c.askers.seek(prefix)
+    while at < c.askers.len() && c.askers.keys()[at].starts_with(prefix) {
+        let asker = c.askers.keys()[at].clone()
+        c.let_go(asker)
+    }
+}

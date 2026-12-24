@@ -1,0 +1,176 @@
+/// What the light of whole frames carries over from one to the next, against a renderer that carries nothing: the
+/// Rust's regressions of the clouds and the shadows, with everything a frame can hold.
+/// `gpu-run --cpu -- blood test render/light/carried_tests.blood --timeout 240`.
+namespace ig.render
+
+/// How far the reused clouds may be from the full-resolution march, in levels of 255: the mean over the sky, the most
+/// anywhere, and the share of its pixels off by more than `CLOUD_NEAR`. Half resolution blurs the clouds' crisp edges
+/// against the blue, which are a large share of a small picture.
+priv const CLOUD_MEAN: f32 = 2.5
+priv const CLOUD_MOST: u8 = 128
+priv const CLOUD_MISSED: f32 = 0.04
+priv const CLOUD_NEAR: u8 = 12
+
+priv const SKY_WIDE: u64 = 128
+priv const SKY_HIGH: u64 = 96
+
+/// A renderer of the clouds alone. (Bloom and the eye adapting spread the sky's light over what stands before it, the
+/// light shafts its shadow over the sky.)
+priv fn sky_renderer(tier: Tier, cloud_reuse: bool) -> Renderer
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let settings = Settings { bloom: false, auto_exposure: false, volumetrics: .Off, ..small_settings() }
+    let size = Size { width: SKY_WIDE.to_u32(), height: SKY_HIGH.to_u32() }
+    Renderer.headless(size, .{ settings, switches: .{ cloud_reuse }, tier: .Some(tier) })?
+}
+
+/// A cloudy sky looked up into, `yaw` to the right, a box standing in front of it or not.
+priv fn cloudy(yaw: f32, time: f32, block: bool) -> SceneFrame {
+    let (across, ahead) = yaw.sin_cos()
+    let eye = ig.math.vec3(0.0, 2.0, 0.0)
+    let shown = facing([])
+    shown.camera = Camera {
+        eye, target: eye.add(ig.math.vec3(across, 0.55, -ahead)), fov_y: 1.1, near: 0.1, far: 200.0
+    }
+    shown.lighting.sky.clouds.coverage = 0.6
+    shown.look.time = time
+    if block {
+        let half = ig.math.Vec3.splat(0.7)
+        shown.boxes = [Instance.new(ig.math.vec3(0.6, 3.2, -6.0), half, ig.math.vec3(0.75, 0.3, 0.2))]
+    }
+    shown
+}
+
+/// Which pixels of `with` differ from `without` (what the box covers), less one round them (their edges are resolved
+/// with the sky behind them).
+priv fn changed_pixels(with: [u8], without: [u8]) -> Vec<bool> requires with.len() == without.len() {
+    let differs = Vec.from_fn(with.len() / 4, { i => !same_picture(with[i * 4..i * 4 + 4], without[i * 4..i * 4 + 4]) })
+    Vec.from_fn(differs.len(), { i =>
+        let (x, y) = (i % SKY_WIDE, i / SKY_WIDE)
+        let inside = x > 0 && y > 0 && x + 1 < SKY_WIDE && y + 1 < SKY_HIGH
+        if inside {
+            for v in y - 1..y + 2 { for u in x - 1..x + 2 { inside = inside && differs[v * SKY_WIDE + u] } }
+        }
+        inside
+    })
+}
+
+/// Fails unless `a` is `b` where `mask` covers it, and about `b` in the sky round it.
+priv fn assert_same_sky(what: str, a: [u8], b: [u8], mask: [bool]) needs { std.r#test.Asserts } {
+    let sum: u64 = 0
+    let most: u8 = 0
+    let (missed, sky, smeared) = (0u64, 0u64, 0u64)
+    for i in 0..mask.len() {
+        if mask[i] {
+            if !same_picture(a[i * 4..i * 4 + 4], b[i * 4..i * 4 + 4]) { smeared += 1 }
+            continue
+        }
+        let off: u8 = 0
+        for c in 0..3 {
+            let d = gap_of(a[i * 4 + c], b[i * 4 + c])
+            off = std.num.max(off, d)
+            sum += d.to_u64()
+        }
+        most = std.num.max(most, off)
+        if off > CLOUD_NEAR { missed += 1 }
+        sky += 1
+    }
+    let mean = sum.to_f32() / (sky * 3).to_f32()
+    let share = missed.to_f32() / sky.to_f32()
+    if mean >= CLOUD_MEAN || most > CLOUD_MOST || share >= CLOUD_MISSED {
+        std.r#test.fail_msg("${what}: the sky is ${mean} off, at most ${most}, ${share} of it missed")
+    }
+    if smeared > 0 { std.r#test.fail_msg("${what}: the sky smears over ${smeared} of the box's pixels") }
+}
+
+/// A still camera's sky, from its first frame on, is the full march's to within half resolution's blur and never
+/// changes; a turning camera's stays as close, and what stands before the sky is drawn exactly as without reuse.
+/// Standing again, the sky is what marching every pixel at once draws, and a cut marches every pixel at once. Stills
+/// are the same with and without reuse, whatever came before them.
+test "reused clouds draw what the full march draws" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        // Standing still, every pixel marched and more; then turning, the clouds drifting.
+        let stood = CLOUD_CYCLE.to_u64() + 2
+        let views: Vec<(f32, f32)> = Vec.filled(stood, (0.0f32, 0.0f32))
+        for k in 1..11 { views.push((k.to_f32() * 0.03, k.to_f32() / 60.0)) }
+        let (yaw, time) = views[views.len() - 1]
+        let last = cloudy(yaw, time, true)
+        let away = cloudy(yaw + 3.0, time, true)
+
+        let off = sky_renderer(.High, false)?
+        assert off.light.clouds.targets is .None && !off.core.has(.CloudMarch) && !off.core.has(.SkyReused)
+        let marched: Vec<(Vec<u8>, Vec<bool>)> = []
+        for k in 0..views.len() {
+            let (yaw, time) = views[k]
+            // (Standing still the full march draws the same each time.)
+            if k > 0 && k < stood {
+                marched.push(marched[0].clone())
+                continue
+            }
+            let drawn = off.pictured(cloudy(yaw, time, true))?
+            assert pass_named(off.profiler.frame_stats(), "clouds").is_none()
+            let mask = changed_pixels(drawn, off.pictured(cloudy(yaw, time, false))?)
+            if k == 0 { assert mask.fold(0u64, |n, m| if m { n + 1 } else { n }) > 100 }
+            marched.push((move drawn, move mask))
+        }
+        let marched_still = off.render_image(last.frame([]))?
+        assert !off.core.pipelines.shader_bytes().any(|m| m.0 == Module.Clouds.label())
+        close_small(move off)
+
+        let fresh = sky_renderer(.High, true)?
+        let at_once = fresh.pictured(last)?
+        let away_at_once = fresh.pictured(away)?
+        close_small(move fresh)
+
+        let on = sky_renderer(.High, true)?
+        assert on.light.clouds.targets is .Some(_) && on.core.has(.CloudMarch) && on.core.has(.SkyReused)
+        let first: Vec<u8> = []
+        for k in 0..views.len() {
+            let (yaw, time) = views[k]
+            let drawn = on.pictured(cloudy(yaw, time, true))?
+            assert_same_sky("frame ${k}", drawn, marched[k].0, marched[k].1)
+            assert pass_named(on.profiler.frame_stats(), "clouds").is_some()
+            if k == 0 { first = drawn.clone() }
+            if k < stood && !same_picture(drawn, first) { std.r#test.fail_msg("frame ${k} of a still sky changes") }
+        }
+        let settled: Vec<u8> = []
+        for _ in 0..CLOUD_CYCLE { settled = on.pictured(last)? }
+        assert same_picture(settled, at_once)
+        assert same_picture(on.pictured(away)?, away_at_once)
+        assert same_picture(on.render_image(last.frame([]))?, marched_still)
+        // What a still leaves for the frames after it is what was there: the view before the still is not a cut now.
+        let _ = on.pictured(away)?
+        assert on.light.clouds.work is .Some(work) && !work.all
+        assert same_picture(on.render_image(last.frame([]))?, marched_still)
+        close_small(move on)
+    }
+}
+
+test "clouds are not reused below High" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = sky_renderer(.Fallback, true)?
+        assert !r.core.switches.cloud_reuse && !r.core.has(.CloudMarch) && !r.core.has(.SkyReused)
+        let _ = r.pictured(cloudy(0.0, 0.0, false))?
+        assert r.light.clouds.targets is .None && pass_named(r.profiler.frame_stats(), "clouds").is_none()
+        close_small(move r)
+    }
+}
+
+/// The clouds are lit by the sky round them: under another one they are marched anew, all at once.
+test "clouds under another sky take nothing over from the last" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = sky_renderer(.High, true)?
+        let shown = cloudy(0.0, 0.0, false)
+        for _ in 0..2 { let _ = r.pictured(shown)? }
+        let blue: u32 = (16 << 27) | (256 << 18)
+        assert r.set_sky(.{ width: 0, height: 0 }, []) is .Err(_)
+        let before = r.pictured(shown)?
+        assert r.light.clouds.work is .Some(work) && !work.all
+        assert r.set_sky(.{ width: 1, height: 1 }, [blue]) is .Ok(_)
+        let first = r.pictured(shown)?
+        assert !same_picture(first, before)
+        for _ in 0..CLOUD_CYCLE { assert same_picture(r.pictured(shown)?, first) }
+        r.clear_sky()
+        assert same_picture(r.pictured(shown)?, before)
+        close_small(move r)
+    }
+}

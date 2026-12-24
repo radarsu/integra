@@ -36,6 +36,8 @@
 //!
 //! Presentation only: a function of the pose and of the offset it held, nothing the game reads.
 
+use std::collections::hash_map::{Entry, HashMap};
+
 use crate::anim::humanoid::{self, bone};
 use crate::bake::{HAIR, Vertex};
 use crate::cloth::{CLOTH, ColliderShape};
@@ -235,7 +237,8 @@ pub(crate) fn build(model: &Model, surface: &[Vertex]) -> Result<Built, String> 
         let reach = gear.iter().map(|g| g.bound()).map(|(c, r)| (c - pivot).length() + r).fold(0.0f32, f32::max);
         let mut sling = Sling::new(slung as u8, gear, 3.0 / reach.max(0.05).powi(2), Vec::new());
         // The surface near it, one point per cell: the cell's nearest to the gear.
-        let mut cells: std::collections::HashMap<[i32; 4], (f32, Sentinel)> = std::collections::HashMap::new();
+        let mut cells: HashMap<[i32; 4], usize> = HashMap::new();
+        let mut sentinels: Vec<Sentinel> = Vec::new();
         for v in surface {
             if v.material & (HAIR | CLOTH) != 0 {
                 continue;
@@ -258,15 +261,20 @@ pub(crate) fn build(model: &Model, surface: &[Vertex]) -> Result<Built, String> 
             let key = [x, y, z, far];
             let sentinel =
                 Sentinel { rest: p, joints: v.joints, weights: v.weights, centre: V3::from(v.centre), clearance: d };
-            match cells.get_mut(&key) {
-                Some(kept) if kept.0 <= d => {}
-                Some(kept) => *kept = (d, sentinel),
-                None => {
-                    cells.insert(key, (d, sentinel));
+            match cells.entry(key) {
+                Entry::Occupied(cell) => {
+                    let kept = &mut sentinels[*cell.get()];
+                    if d < kept.clearance {
+                        *kept = sentinel;
+                    }
+                }
+                Entry::Vacant(cell) => {
+                    cell.insert(sentinels.len());
+                    sentinels.push(sentinel);
                 }
             }
         }
-        let mut sentinels: Vec<Sentinel> = cells.into_values().map(|(_, s)| s).collect();
+        // Those as near and as high stay as the surface has them.
         sentinels.sort_by(|a, b| a.clearance.total_cmp(&b.clearance).then(a.rest.y.total_cmp(&b.rest.y)));
         sentinels.truncate(MAX_SENTINELS);
         if sentinels.is_empty() {

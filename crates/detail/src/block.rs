@@ -25,7 +25,9 @@ impl Generator for Block {
         let mut s = Shaper { mesh: &mut mesh, material };
         let (lo, hi) = (self.min, self.max);
         let size = [0, 1, 2].map(|k| hi[k] - lo[k]);
-        let bevel = self.bevel.min(size.iter().copied().fold(f32::MAX, f32::min) * 0.45);
+        // A bevel is cut twice from each side in plan, at the edge and again at the top: past a
+        // quarter of it the top would fold over.
+        let bevel = self.bevel.min(size[0].min(size[2]) * 0.2).min(size[1] * 0.45);
         if lod != Lod::Near || bevel <= 1e-4 {
             s.block(lo, hi, None);
             return mesh;

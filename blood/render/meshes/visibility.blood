@@ -1,0 +1,532 @@
+/// What each view of a frame sees, decided on the CPU before anything is uploaded, with the scratch kept from
+/// frame to frame.
+///
+/// - **Views** ([[MeshView]]): convex volumes of up to six planes (the camera's frustum, a cascade's caster
+///   prism, the shelter map's column), a local light's also bounded by its reach.
+/// - **Every view at once, stored once** ([[ViewCull]]).
+/// - **Spatially compact clusters** ([[InstanceSet]]): a retained set is ordered along a Morton curve over its
+///   bounds and cut into clusters of [[CLUSTER_SIZE]], as linear BVHs order their leaves (Karras, *Maximizing
+///   Parallelism in the Construction of BVHs*, 2012). A view takes or leaves a whole cluster at once and tests
+///   one by one only the instances of clusters across its edge, against only the planes the cluster crosses
+///   (Assarsson and Möller, *Optimized View Frustum Culling Algorithms*, 2000).
+///
+/// A sphere is a `Vec4`: its centre, and its radius in `w`.
+namespace ig.render
+
+/// Views one culling pass serves at most (one bit each of a view mask).
+pub const MAX_VIEWS: u64 = 16
+/// Runs a view draws one list in at most before it gets a contiguous copy of its own.
+pub const MAX_RUNS: u64 = 8
+/// Instances per cluster of an [[InstanceSet]].
+pub const CLUSTER_SIZE: u64 = 32
+/// Ranges of an [[InstanceSet]] a view draws directly at most; past them it draws a compacted copy
+/// ([[InstanceSet.plan]]).
+pub const MAX_DIRECT_RANGES: u64 = 16
+/// Metres the wind may move a vertex out of its instance's own sphere.
+pub const SWAY_MARGIN: f32 = 0.6
+
+/// Transforms a sphere conservatively, nonuniform scale, reflections and shear included. The largest absolute
+/// row sum of AᵀA bounds its largest eigenvalue (the squared stretch); for orthogonal columns that is the
+/// largest squared column length.
+pub fn transform_sphere(m: ig.math.Mat4, center: ig.math.Vec3, radius: f32) -> ig.math.Vec4 {
+    let x = xyz(m.x)
+    let y = xyz(m.y)
+    let z = xyz(m.z)
+    let xy = x.dot(y).abs()
+    let xz = x.dot(z).abs()
+    let yz = y.dot(z).abs()
+    let stretch = (x.dot(x) + xy + xz).max(y.dot(y) + xy + yz).max(z.dot(z) + xz + yz)
+    ig.math.Vec4 {
+        x: x.x * center.x + y.x * center.y + z.x * center.z + m.w.x
+        y: x.y * center.x + y.y * center.y + z.y * center.z + m.w.y
+        z: x.z * center.x + y.z * center.y + z.z * center.z + m.w.z
+        w: radius * stretch.sqrt()
+    }
+}
+
+/// A static mesh instance's world bounds: its mesh's sphere (`bounds`, in mesh space) moved and scaled by the
+/// instance (rotation, translation, uniform scale), widened by [[SWAY_MARGIN]] for what the wind moves.
+@inline
+pub fn instance_sphere(i: MeshInstance, bounds: ig.math.Vec4) -> ig.math.Vec4 {
+    let scale = (i.x.x * i.x.x + i.x.y * i.x.y + i.x.z * i.x.z).sqrt()
+    ig.math.Vec4 {
+        x: i.x.x * bounds.x + i.y.x * bounds.y + i.z.x * bounds.z + i.at.x
+        y: i.x.y * bounds.x + i.y.y * bounds.y + i.z.y * bounds.z + i.at.y
+        z: i.x.z * bounds.x + i.y.z * bounds.y + i.z.z * bounds.z + i.at.z
+        w: bounds.w * scale + SWAY_MARGIN
+    }
+}
+
+/// A convex view volume: the camera's frustum, a cascade's caster prism, the shelter map's column (four planes,
+/// the other two zero: a zero plane holds everything). A local light's view (a hero shadow) also keeps only what
+/// its light reaches and what is large enough, seen from it, to cast a shadow there; the ground and impostors are
+/// never drawn into it ([[MeshView.draws]]).
+@derive(Copy)
+pub struct MeshView {
+    frustum: Frustum
+    /// A local light's position and its reach (w, metres); w 0: not a local light's view.
+    light: ig.math.Vec4 = ig.math.Vec4 {}
+}
+
+/// Inside where `x·a + y·b + z·c + w >= 0` for every plane (unit normals).
+pub fn MeshView.new(planes: [ig.math.Vec4; 6]) -> MeshView { MeshView { frustum: Frustum.new(planes) } }
+
+/// The view of a local light at `light`'s xyz reaching its w, inside `planes`.
+pub fn MeshView.local(planes: [ig.math.Vec4; 6], light: ig.math.Vec4) -> MeshView {
+    MeshView { frustum: Frustum.new(planes), light }
+}
+
+@inline
+pub fn MeshView.is_local(v: MeshView) -> bool { v.light.w > 0.0 }
+
+/// Whether a mesh of `shading` is drawn into this view at all.
+@inline
+pub fn MeshView.draws(v: MeshView, shading: Shading) -> bool { !(v.is_local() && shading is .Ground | .Impostor) }
+
+/// Whether a static mesh instance's culling sphere ([[instance_sphere]]) is drawn into this view.
+@inline
+pub fn MeshView.sees(v: MeshView, s: ig.math.Vec4) -> bool { v.sees_carrying(s, SWAY_MARGIN) }
+
+/// Whether a sphere whose radius carries `margin` over its item's own (the sway a static mesh instance's has;
+/// none for a box's) is drawn into this view: inside every plane and, in a local light's, within its reach and
+/// not too small seen from it by its own radius.
+@inline
+pub fn MeshView.sees_carrying(v: MeshView, s: ig.math.Vec4, margin: f32) -> bool {
+    v.frustum.sees(xyz(s), s.w) && (!v.is_local() || v.reaches(s, margin))
+}
+
+/// Within a local light's reach and not too small seen from it: cull.wgsl's `in_view` for a local light's view,
+/// term for term.
+@inline
+pub fn MeshView.reaches(v: MeshView, s: ig.math.Vec4, margin: f32) -> bool {
+    let d = xyz(s).sub(xyz(v.light)).length()
+    !(d - s.w > v.light.w || s.w - margin < HERO_LEAST * d)
+}
+
+/// Adds `bit` to the masks of all the spheres this view sees.
+pub fn MeshView.mark(v: MeshView, spheres: [ig.math.Vec4], mut masks: [u16], bit: u16, margin: f32)
+    requires masks.len() >= spheres.len() {
+    if !v.is_local() { return v.frustum.mark(spheres, mut masks, bit) }
+    for i in 0..spheres.len() { if v.sees_carrying(spheres[i], margin) { masks[i] |= bit } }
+}
+
+/// Where a sphere holding others lies: none wholly outside; else the planes it crosses (a bit each; zero planes
+/// never), with [[LOCAL]] when what it holds is still to be told by its light's reach and size. 0: wholly
+/// inside, so is everything it holds.
+pub fn MeshView.classify(v: MeshView, s: ig.math.Vec4) -> Option<u32> {
+    let crossed: u32 = 0
+    if v.is_local() {
+        let to = xyz(s).sub(xyz(v.light))
+        let reach = v.light.w + s.w
+        if to.dot(to) > reach * reach { return .None }
+        crossed = LOCAL
+    }
+    for i: u32 in 0..6 {
+        let p = v.frustum.planes[i.to_u64()]
+        if p.x == 0.0 && p.y == 0.0 && p.z == 0.0 { continue }
+        let d = p.x * s.x + p.y * s.y + p.z * s.z + p.w
+        if d < -s.w { return .None }
+        if d < s.w { crossed |= 1 << i }
+    }
+    .Some(crossed)
+}
+
+/// [[MeshView.classify]]'s flag for a local light's view.
+pub const LOCAL: u32 = 64
+
+/// A frame's views, and a number that changes when they do: what was planned for the views of this number holds.
+pub struct FrameViews { list: Vec<MeshView> = [], stamp: u64 = 0 }
+
+/// They are `views` now.
+pub fn FrameViews.set(mut f: FrameViews, views: [MeshView]) {
+    let same = f.stamp > 0 && views.len() == f.list.len()
+    for i in 0..views.len() { if same && !views[i].is(f.list[i]) { same = false } }
+    if same { return }
+    f.list.clear()
+    for view in views { f.list.push(view) }
+    f.stamp += 1
+}
+
+/// The same volume.
+pub fn MeshView.is(a: MeshView, b: MeshView) -> bool {
+    for i in 0..6 { if a.frustum.planes[i] != b.frustum.planes[i] { return false } }
+    a.light == b.light
+}
+
+/// What one view draws of an [[InstanceSet]] ([[InstanceSet.plan]]).
+pub struct ViewPlan {
+    /// Ranges of the set's stored instances, or of the compacted copy.
+    ranges: Vec<Span> = []
+    /// Whether `ranges` are of the compacted copy.
+    packed: bool = false
+}
+
+/// A run of an [[InstanceSet]]'s instances and the sphere round all of them.
+@derive(Copy)
+pub struct Cluster { range: Span, sphere: ig.math.Vec4 }
+
+/// The box round spheres as they come, and the sphere round that.
+@derive(Copy)
+pub struct Enclosing {
+    priv lo: ig.math.Vec3 = ig.math.Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+    priv hi: ig.math.Vec3 = ig.math.Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY }
+    priv any: bool = false
+}
+
+@inline
+pub fn Enclosing.add(mut e: Enclosing, s: ig.math.Vec4) {
+    e.any = true
+    e.lo = lowest(e.lo, .{ x: s.x - s.w, y: s.y - s.w, z: s.z - s.w })
+    e.hi = highest(e.hi, .{ x: s.x + s.w, y: s.y + s.w, z: s.z + s.w })
+}
+
+/// The lesser of each; what is no number is passed over.
+@inline
+priv fn lowest(a: ig.math.Vec3, b: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.Vec3 {
+        x: if b.x < a.x { b.x } else { a.x }, y: if b.y < a.y { b.y } else { a.y }
+        z: if b.z < a.z { b.z } else { a.z }
+    }
+}
+
+@inline
+priv fn highest(a: ig.math.Vec3, b: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.Vec3 {
+        x: if b.x > a.x { b.x } else { a.x }, y: if b.y > a.y { b.y } else { a.y }
+        z: if b.z > a.z { b.z } else { a.z }
+    }
+}
+
+pub fn Enclosing.sphere(e: Enclosing) -> ig.math.Vec4 {
+    if !e.any { return ig.math.Vec4 {} }
+    let c = e.lo.add(e.hi).scale(0.5)
+    let r = e.hi.sub(e.lo).scale(0.5).length()
+    // Aggregates enclose their children despite the rounding of large world coordinates.
+    let margin = (r.max(c.x.abs()).max(c.y.abs()).max(c.z.abs()) * std.f32.EPSILON * 8.0).max(0.0001)
+    extended(c, r + margin)
+}
+
+/// A sphere round every one of `spheres`.
+pub fn enclosing(spheres: [ig.math.Vec4]) -> ig.math.Vec4 {
+    let e = Enclosing {}
+    for s in spheres { e.add(s) }
+    e.sphere()
+}
+
+priv fn enclosing_clusters(clusters: [Cluster]) -> ig.math.Vec4 {
+    let e = Enclosing {}
+    for c in clusters { e.add(c.sphere) }
+    e.sphere()
+}
+
+/// One more range, joined to the last where they meet.
+@inline
+pub fn append_range(mut out: Vec<Span>, range: Span) {
+    let n = out.len()
+    if n > 0 && out[n - 1].end == range.start { out[n - 1].end = range.end } else { out.push(range) }
+}
+
+/// Spreads the low 10 bits of `v` two bits apart (a 3D Morton code's axis).
+@inline
+priv fn spread_bits(v: u32) -> u32 {
+    let x = v & 0x3ff
+    x = (x | x << 16) & 0x0300_00ff
+    x = (x | x << 8) & 0x0300_f00f
+    x = (x | x << 4) & 0x030c_30c3
+    (x | x << 2) & 0x0924_9249
+}
+
+/// The order a set of items whose spheres are `spheres` (the caller's order) is stored in: along a Morton curve
+/// over their centres' bounds, one scale for every axis, so a flat set spends its code's bits on its breadth.
+/// Each stored item's caller's index, in the low half of its key.
+pub fn morton_keys(spheres: [ig.math.Vec4], mut keys: Vec<u64>) {
+    let e = Enclosing {}
+    for s in spheres { e.add(extended(xyz(s), 0.0)) }
+    let extent = (e.hi.x - e.lo.x).max(0.0).max(e.hi.y - e.lo.y).max(e.hi.z - e.lo.z)
+    let scale = if extent > 0.0 && extent.is_finite() { 1023.0 / extent } else { 0.0 }
+    keys.clear()
+    keys.reserve(spheres.len())
+    for i in 0..spheres.len() {
+        let s = spheres[i]
+        let code = morton_cell(s.x, e.lo.x, scale) | morton_cell(s.y, e.lo.y, scale) << 1
+            | morton_cell(s.z, e.lo.z, scale) << 2
+        keys.push(code.to_u64() << 32 | i)
+    }
+    keys.sort_unstable()
+}
+
+@inline
+priv fn morton_cell(v: f32, lo: f32, scale: f32) -> u32 {
+    let q = (v - lo) * scale
+    if q.is_finite() { spread_bits(q.clamp(0.0, 1023.0).to_u32()) } else { 0 }
+}
+
+/// The caller's index in one of [[morton_keys]].
+@inline
+pub fn callers_index(key: u64) -> u64 { key & 0xffff_ffff }
+
+/// Stored items' spheres cut into clusters of [[CLUSTER_SIZE]].
+pub fn clusters_of(bounds: [ig.math.Vec4], mut clusters: Vec<Cluster>) {
+    clusters.clear()
+    let start: u64 = 0
+    while start < bounds.len() {
+        let end = std.num.min(start + CLUSTER_SIZE, bounds.len())
+        clusters.push(.{ range: .{ start: start.to_u32(), end: end.to_u32() }, sphere: enclosing(bounds[start..end]) })
+        start = end
+    }
+}
+
+/// Fits again the clusters holding the stored items `changed` (sorted) to their spheres: the sphere round them
+/// all.
+pub fn refit(mut clusters: [Cluster], bounds: [ig.math.Vec4], changed: [u32]) -> ig.math.Vec4 {
+    let last = 0xffff_ffffu64
+    for at in changed {
+        let cluster = at.to_u64() / CLUSTER_SIZE
+        if cluster == last { continue }
+        let range = clusters[cluster].range
+        clusters[cluster].sphere = enclosing(bounds[range.start.to_u64()..range.end.to_u64()])
+        last = cluster
+    }
+    enclosing_clusters(clusters)
+}
+
+/// Appends to `out` the stored ranges `view` draws of items clustered as `clusters` (their spheres `bounds`, the
+/// sphere round them all `root`), each item's sphere carrying `margin` over its own radius. `coarse`: a cluster
+/// across the view's edge is drawn whole rather than told item by item.
+pub fn cluster_ranges(
+    view: MeshView, root: ig.math.Vec4, clusters: [Cluster], bounds: [ig.math.Vec4], coarse: bool, margin: f32,
+    mut out: Vec<Span>,
+) {
+    if bounds.is_empty() { return }
+    let whole = view.classify(root) ?? return
+    if whole == 0 { return append_range(mut out, .{ start: 0, end: bounds.len().to_u32() }) }
+    for cluster in clusters {
+        let .Some(crossed) = view.classify(cluster.sphere) else { continue }
+        if crossed == 0 || coarse {
+            append_range(mut out, cluster.range)
+            continue
+        }
+        // Only the planes the cluster crosses: it is wholly inside the others, and so is every item in it.
+        let planes: [ig.math.Vec4; 6] = [ig.math.Vec4 {}; 6]
+        let k: u64 = 0
+        for i: u32 in 0..6 {
+            if (crossed >> i) & 1 != 0 {
+                planes[k] = view.frustum.planes[i.to_u64()]
+                k += 1
+            }
+        }
+        let first = cluster.range.start
+        let held = bounds[first.to_u64()..cluster.range.end.to_u64()]
+        let inside = inside_all(held, planes[0..k])
+        if crossed & LOCAL != 0 {
+            for i in 0..held.len() {
+                if !view.reaches(held[i], margin) { inside &= (1u32 << i.to_u32()) ^ 0xffff_ffff }
+            }
+        }
+        // A run of ones at a time.
+        while inside != 0 {
+            let from = inside.trailing_zeros()
+            let to = from + ((inside >> from) ^ 0xffff_ffff).trailing_zeros()
+            append_range(mut out, .{ start: first + from, end: first + to })
+            inside = if to >= 32 { 0 } else { inside & (0xffff_ffff << to) }
+        }
+    }
+}
+
+/// Which of a cluster's `spheres` reach inside every one of `planes`, a bit each; four at a time.
+priv fn inside_all(spheres: [ig.math.Vec4], planes: [ig.math.Vec4]) -> u32
+    requires !spheres.is_empty() && spheres.len() <= CLUSTER_SIZE {
+    let last = spheres.len() - 1
+    let inside: u32 = 0
+    let at: u64 = 0
+    while at <= last {
+        // (Past the last one it is asked again, and masked below.)
+        let a = spheres[at]
+        let b = spheres[std.num.min(at + 1, last)]
+        let c = spheres[std.num.min(at + 2, last)]
+        let d = spheres[std.num.min(at + 3, last)]
+        let x = std.simd.f32x4.from_array([a.x, b.x, c.x, d.x])
+        let y = std.simd.f32x4.from_array([a.y, b.y, c.y, d.y])
+        let z = std.simd.f32x4.from_array([a.z, b.z, c.z, d.z])
+        let least = std.simd.f32x4.from_array([-a.w, -b.w, -c.w, -d.w])
+        let four: u32 = 15
+        for p in planes {
+            let away = x * std.simd.f32x4.splat(p.x) + y * std.simd.f32x4.splat(p.y) + z * std.simd.f32x4.splat(p.z)
+                + std.simd.f32x4.splat(p.w)
+            four &= (away >= least).bitmask()
+        }
+        inside |= four << at.to_u32()
+        at += 4
+    }
+    inside & (0xffff_ffff >> (31 - last.to_u32()))
+}
+
+/// Plans what each of `views` draws of a clustered set whose stored items are `data` (`ranges` gives a view's
+/// stored ranges, coarse or not): its stored ranges, or, past `most` of them, one range of `scratch`
+/// holding a copy of its items (a coarse set draws whole instead: tiny geometry is cheaper to clip than
+/// to submit dozens of extra draws). `water`: only the first view draws it.
+pub fn plan_views<T: std.Copy + std.Storable>(
+    data: [T], views: [MeshView], coarse: bool, water: bool, most: u64, mut plans: Vec<ViewPlan>, mut scratch: Vec<T>,
+    ranges: |MeshView, bool, mut Vec<Span>| -> (),
+) {
+    plans.truncate(views.len())
+    while plans.len() < views.len() { plans.push(.{}) }
+    scratch.clear()
+    for v in 0..views.len() {
+        plans[v].packed = false
+        plans[v].ranges.clear()
+        if water && v > 0 { continue }
+        ranges(views[v], coarse, mut plans[v].ranges)
+        if plans[v].ranges.len() <= most { continue }
+        let one = Span { start: 0, end: data.len().to_u32() }
+        if !coarse {
+            one.start = scratch.len().to_u32()
+            for r in plans[v].ranges { append_items(mut scratch, data[r.start.to_u64()..r.end.to_u64()]) }
+            one.end = scratch.len().to_u32()
+            plans[v].packed = true
+        }
+        plans[v].ranges.clear()
+        plans[v].ranges.push(one)
+    }
+}
+
+/// A placement set's instances as culling keeps them: in Morton order over the set's bounds, cut into clusters,
+/// addressed by the caller's indices.
+pub struct InstanceSet {
+    /// The instances, in stored (Morton) order.
+    data: Vec<MeshInstance> = []
+    /// Per caller's index, where it is stored.
+    priv slot: Vec<u32> = []
+    /// The mesh's sphere, in mesh space.
+    local_bounds: ig.math.Vec4
+    /// Per stored instance, its own.
+    bounds: Vec<ig.math.Vec4> = []
+    root: ig.math.Vec4 = ig.math.Vec4 {}
+    clusters: Vec<Cluster> = []
+    /// Whether any of them is dissolved, or gives way to the subject.
+    fades: Fades = Fades {}
+    /// The greatest radius an instance's sphere has had since they were all replaced, metres.
+    largest: f32 = 0.0
+}
+
+/// The set of `data` (the caller's order) of a mesh whose sphere is `local_bounds`.
+pub fn InstanceSet.new(local_bounds: ig.math.Vec4, data: [MeshInstance]) -> InstanceSet {
+    let set = InstanceSet { local_bounds }
+    set.replace(data)
+    set
+}
+
+@inline
+pub fn InstanceSet.len(s: InstanceSet) -> u64 { s.data.len() }
+
+/// The exact world sphere of a lone instance: the cluster and the root round it are both looser.
+@inline
+pub fn InstanceSet.single(s: InstanceSet) -> Option<ig.math.Vec4> {
+    if s.bounds.len() == 1 { .Some(s.bounds[0]) } else { .None }
+}
+
+/// Takes `data` (the caller's order) in place of every instance.
+pub fn InstanceSet.replace(mut s: InstanceSet, data: [MeshInstance]) {
+    let keys: Vec<u64> = []
+    s.store(data, mut keys)
+}
+
+/// [[InstanceSet.replace]], with `keys` to sort in.
+pub fn InstanceSet.store(mut s: InstanceSet, data: [MeshInstance], mut keys: Vec<u64>) {
+    s.bounds.clear()
+    for i in data { s.bounds.push(instance_sphere(i, s.local_bounds)) }
+    morton_keys(s.bounds, mut keys)
+    s.slot.truncate(data.len())
+    while s.slot.len() < data.len() { s.slot.push(0) }
+    s.data.clear()
+    s.bounds.clear()
+    s.largest = 0.0
+    for key in keys {
+        let i = data[callers_index(key)]
+        s.slot[callers_index(key)] = s.data.len().to_u32()
+        s.data.push(i)
+        s.put_bounds(i)
+    }
+    s.fades = Fades.of(data)
+    clusters_of(s.bounds, mut s.clusters)
+    s.root = enclosing_clusters(s.clusters)
+}
+
+@inline
+priv fn InstanceSet.put_bounds(mut s: InstanceSet, i: MeshInstance) {
+    let sphere = instance_sphere(i, s.local_bounds)
+    s.bounds.push(sphere)
+    if sphere.w > s.largest { s.largest = sphere.w }
+}
+
+/// Its instances in the caller's order.
+pub fn InstanceSet.in_callers_order(s: InstanceSet) -> Vec<MeshInstance> { [s.data[at.to_u64()] for at in s.slot] }
+
+/// Whether `data` (the caller's order) is what the set holds, bit for bit.
+pub fn InstanceSet.holds(s: InstanceSet, data: [MeshInstance]) -> bool {
+    if data.len() != s.data.len() { return false }
+    for i in 0..data.len() { if !data[i].same_bits(s.data[s.slot[i].to_u64()]) { return false } }
+    true
+}
+
+/// Bit for bit: -0 is not 0, and what is no number is itself.
+pub fn MeshInstance.same_bits(a: MeshInstance, b: MeshInstance) -> bool {
+    differing_bits(a.x, a.dissolved, b.x, b.dissolved) | differing_bits(a.y, a.gives_way, b.y, b.gives_way)
+        | differing_bits(a.z, a.glow, b.z, b.glow) | differing_bits(a.at, a.share, b.at, b.share)
+        | differing_bits(a.tint, a.gloss, b.tint, b.gloss) == 0
+}
+
+@inline
+priv fn differing_bits(a: ig.math.Vec3, aw: f32, b: ig.math.Vec3, bw: f32) -> u32 {
+    (a.x.to_bits() ^ b.x.to_bits()) | (a.y.to_bits() ^ b.y.to_bits()) | (a.z.to_bits() ^ b.z.to_bits())
+        | (aw.to_bits() ^ bw.to_bits())
+}
+
+/// Writes `data` over the caller's instances from `first` on; `runs` is given the stored ranges that changed
+/// (sorted, adjacent ones joined). A write of all of them sorts nothing.
+pub fn InstanceSet.write(mut s: InstanceSet, first: u64, data: [MeshInstance], mut runs: Vec<Span>)
+    requires first + data.len() <= s.slot.len() {
+    runs.clear()
+    for i in 0..data.len() {
+        let at = s.slot[first + i].to_u64()
+        s.data[at] = data[i]
+        s.bounds[at] = instance_sphere(data[i], s.local_bounds)
+        if s.bounds[at].w > s.largest { s.largest = s.bounds[at].w }
+    }
+    if first == 0 && data.len() == s.data.len() {
+        if data.len() > 0 { runs.push(.{ start: 0, end: data.len().to_u32() }) }
+        for c in mut s.clusters { c.sphere = enclosing(s.bounds[c.range.start.to_u64()..c.range.end.to_u64()]) }
+        s.root = enclosing_clusters(s.clusters)
+        s.fades = Fades.of(data)
+        return
+    }
+    let changed: Vec<u32> = Vec.with_capacity(data.len())
+    append_items(mut changed, s.slot[first..first + data.len()])
+    changed.sort_unstable()
+    for at in changed { append_range(mut runs, .{ start: at, end: at + 1 }) }
+    s.root = refit(mut s.clusters, s.bounds, changed)
+    // (What faded before may be what was written over.)
+    s.fades = if !s.fades.any() { Fades.of(data) } else { Fades.of(s.data) }
+}
+
+/// Plans what each of `views` draws of the set (the CPU's path: `Fallback`, and sets merged or too small for GPU
+/// culling), as [[plan_views]] has it.
+pub fn InstanceSet.plan(
+    s: InstanceSet, views: [MeshView], coarse: bool, water: bool, mut plans: Vec<ViewPlan>,
+    mut scratch: Vec<MeshInstance>,
+) {
+    plan_views(s.data, views, coarse, water, MAX_DIRECT_RANGES, mut plans, mut scratch, { view, whole, out =>
+        s.ranges(view, whole, mut out)
+    })
+}
+
+/// Appends to `out` the stored ranges `view` draws. `coarse`: a cluster across the view's edge is drawn whole.
+pub fn InstanceSet.ranges(s: InstanceSet, view: MeshView, coarse: bool, mut out: Vec<Span>) {
+    cluster_ranges(view, s.root, s.clusters, s.bounds, coarse, SWAY_MARGIN, mut out)
+}
+
+/// `items` after what `out` holds, in one copy. (`Vec.append_copy` takes a whole `Vec`.)
+pub fn append_items<T: std.Copy + std.Storable>(mut out: Vec<T>, items: [T]) {
+    out.reserve(items.len())
+    out.items.copy_from_slice(out.len(), items, 0, items.len())
+}

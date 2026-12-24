@@ -1,0 +1,1104 @@
+/// The director: the game's side of audio ([[Audio]]). Each frame the game says who hears
+/// ([[Audio.listen]]), starts one-shots ([[Audio.play]]), names the loops that should be sounding
+/// ([[Audio.hold]]), and calls [[Audio.update]], which works out what the mixer should do and writes it
+/// as commands ([[Audio.take_commands]]) for the audio thread.
+///
+/// **Samples** are the program's to make and load into the mixer, telling the director
+/// ([[Audio.loaded]]); a sound none of whose samples is loaded is silent, and those it lacked are
+/// reported ([[Audio.take_missing]]) for the program to make. One let go ([[Audio.unload]]) is no longer
+/// loaded: its voices fade out, the mixer drops it, and it is reported missing again when a sound needs
+/// it.
+///
+/// **Voices** are everything playing, mixed or not. Every frame each is heard where it is ([[hear]]),
+/// its loudness as heard times its volume and its bus's; those under [[Settings]]' `threshold` are
+/// inaudible. The audible are ranked (priority first, then loudness) and the first `voices` are mixed;
+/// any other is *virtual*: followed silently, its place in its sound advancing, given back to the mixer
+/// (fading in where it would be) when it ranks again. A one-shot that was virtual through most of its
+/// attack is dropped rather than heard from its middle, unless what is left of it is long (an
+/// explosion's tail).
+///
+/// **Events** ([[Audio.play_event]]) start every layer the data gives them ([[Layer]]): each its own
+/// sound, after its own delay, at its own volume and pitch, if its chance is drawn, as loud as its
+/// `within` and `beyond` say at the listener's distance from the emit when the event starts, and only if
+/// the emit involves the listener ([[Emit]]'s `mine`) as its `who` asks; one of no layers is silent on
+/// purpose. [[Audio.play_event_toward]] aims at a moment that is still to come: each layer is placed so
+/// that its sound's `peak` lands its delay after that moment (a swing heard to meet the blow, a breath
+/// drawn in to end on the blast); when that would have been already, it starts that far into its sound.
+/// Its wait running out within a frame starts it as far into its sound as the frame ran past, so its
+/// peak lands on time; any other wait (a layer's delay, travel) keeps its attack and starts in the frame
+/// it falls due, up to a frame late. [[Audio.play_event_within]] plays one that cannot start yet (its
+/// samples not loaded, its cooldown holding it) as soon as it can within a while, tried again each
+/// update (at most [[WITHIN]] waiting at once).
+///
+/// **Starting** a sound draws a variant (never the one before), a pitch and a volume from its data. Its
+/// `cooldown` refuses a start too soon after the last; its `max` refuses one more than that many at
+/// once, unless the new one would be louder than the quietest playing, whose place it takes. The same
+/// sound started twice in one frame within [[MERGE]] metres is one sound, a little louder (a volley of
+/// arrows striking together). A sound placed in space that `travels` waits to be heard as long as sound
+/// takes to cross the distance. At the tracked-voice limit, a more important audible sound replaces the
+/// least important voice, including an inaudible loop. A new request starts at its attack, independent
+/// of the preceding frame's time.
+///
+/// **Loops** are held: the game names each by a key every frame it should sound (a fire, a projectile's
+/// whistle, the wind about you), where it is now; one not named in a frame is let go and fades out over
+/// `release`.
+///
+/// **The way to each voice** ([[Way]]: straight, through walls, past an edge, round corners) is worked
+/// out over what the game knows ([[Surroundings]]). An update asks about at most `occlusion_per_frame`
+/// voices, new voices first, then by priority and loudness: each one's straight line, then, with what is
+/// left of `occlusion_lines`, a way round for those behind something that are worth it (as loud as
+/// `worth` in the open). New spatial voices wait silently for their first answer, which is heard at once
+/// (and a sound that travels waits as much longer as its way is); later answers are due after
+/// `occlusion_every` seconds, and every voice eases towards its new way (how muffled, how long, where it
+/// seems to come from) over `occlusion_glide`, so passing a corner never jumps. While a voice worth it is
+/// behind something no way round was found for, the space is not open and the listener is in no room a
+/// plan knows, a ring of rays round the listener looks for openings (`ring_rays` a frame). The space
+/// round the listener is probed ([[Probe]], `probe_rays` a frame) and becomes the reverb.
+///
+/// **The world's time** ([[Audio.set_pace]]) plays everything on a bus in the world at its pace: slowed
+/// time is lower and slower. The world's filter ([[Audio.set_world]]) and the space's reverb are passed on
+/// as they change; a [[Muffle]] closes the world's filter for a moment and lets it open again (a blast
+/// close by: shell shock). Several at once: the most closed and the quietest win, over what `set_world`
+/// says.
+///
+/// **Ducking.** A sound with a `duck` turns the buses it names down from the moment it is first heard
+/// (after its travel), by their depth times how loud it is heard, rising over its attack, held, recovering
+/// over its release. Several at once: on each bus the deepest wins.
+namespace ig.audio
+
+/// How open the space must be ([[Probe]]'s `open`) for no ring to be cast round the listener: out in the
+/// open, what stands in the way has its edges in the open too.
+pub const OPEN_SPACE: f32 = 0.7
+/// The sounds no way round was found for that the ring's edges are ranked towards, at most.
+priv const LOST: u64 = 4
+/// Metres within which two starts of the same sound in one frame are one sound.
+pub const MERGE: f32 = 1.5
+/// The master volume's share the mix is played at: room for a few loud sounds close by to sum before the
+/// limiter has to turn them down.
+pub const HEADROOM: f32 = 0.8
+/// The most events kept trying to start at once: past it, one that cannot start now is dropped.
+pub const WITHIN: u64 = 64
+/// Duckers and muffles ringing at once, at most (a new one takes the oldest's place).
+priv const DUCKERS: u64 = 16
+priv const MUFFLES: u64 = 8
+
+/// How the director spends the mixer.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    /// Voices mixed at once at most (at most [[VOICES]]).
+    pub voices: u64 = 40
+    /// Voices followed at once at most, mixed or not.
+    pub most: u64 = 256
+    /// Loudness (a gain) below which a voice is not mixed (0.002 is -54 dB).
+    pub threshold: f32 = 0.002
+    /// Seconds between asks about one voice's way, and voices asked a frame at most.
+    pub occlusion_every: f32 = 0.15
+    pub occlusion_per_frame: u64 = 6
+    /// Line tests a frame at most: each voice asked takes one (its straight line), what is left finds ways
+    /// round for those behind something.
+    pub occlusion_lines: u64 = 24
+    /// How loud a voice behind something must be heard in the open to be worth a way round.
+    pub worth: f32 = 0.02
+    /// Seconds a voice takes to ease most of the way to a new way.
+    pub occlusion_glide: f32 = 0.12
+    /// Rays a frame cast round the listener for openings no plan knows (while one is wanted), and rays of
+    /// the space's probe.
+    pub ring_rays: u64 = 4
+    pub probe_rays: u64 = 2
+    /// Seconds a voice taken off the mixer fades out over; a held loop let go; and a voice given back to
+    /// the mixer fades in over.
+    pub fade: f32 = 0.04
+    pub release: f32 = 0.3
+    pub fade_in: f32 = 0.06
+}
+
+/// Where and how a sound is emitted. By default heard the same anywhere: `Emit { at: .Some(p) }` is at a
+/// point in the world.
+@derive(Copy, Eq, Show)
+pub struct Emit {
+    /// Where it is (none: heard the same anywhere).
+    pub at: Option<ig.math.Vec3> = .None
+    pub velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Times the sound's own volume and pitch.
+    pub volume: f32 = 1.0
+    pub pitch: f32 = 1.0
+    /// The listener is involved (struck, or striking): layers that are only for them, or only for everyone
+    /// else, are chosen by it.
+    pub mine: bool = false
+}
+
+/// The world's filter closing for a moment: its cutoff falls towards `cutoff_hz` and its gain towards
+/// `gain` over `attack` seconds, held for `hold`, and open again over `release`.
+@derive(Copy, Eq, Show)
+pub struct Muffle { pub cutoff_hz: f32, pub gain: f32, pub attack: f32, pub hold: f32, pub release: f32 }
+
+/// Its cutoff and gain `t` seconds in.
+priv fn Muffle.at(m: Muffle, t: f32) -> (f32, f32) {
+    let e = swell(t, m.attack, m.hold, m.release)
+    (OPEN * ig.math.powf(m.cutoff_hz / OPEN, e), 1.0 + (m.gain - 1.0) * e)
+}
+
+/// A muffle or a duck ringing: how long since it began, and (a duck) how loud its sound was heard.
+@derive(Copy)
+priv struct Muffling { muffle: Muffle, age: f32 = 0.0 }
+
+@derive(Copy)
+priv struct Ducker { duck: Duck, scale: f32, age: f32 = 0.0 }
+
+/// Where a start's sound begins: after a delay (seconds) from its start, or placed so its `peak` lands
+/// that many seconds from now.
+@derive(Copy, Eq)
+priv enum Begin { After(f32), PeakAt(f32) }
+
+/// What the director is doing, for a stats panel.
+@derive(Copy, Eq, Default, Show)
+pub struct Stats {
+    /// Voices mixed, followed silently, and waiting for travel or their first occlusion check.
+    pub mixed: u64 = 0
+    pub silent: u64 = 0
+    pub waiting: u64 = 0
+    /// Command words the last update wrote.
+    pub words: u64 = 0
+    /// Starts refused (cooldown, `max`, too many voices), merged, and voices replaced by a more valuable
+    /// request, since the session began.
+    pub refused: u64 = 0
+    pub merged: u64 = 0
+    pub stolen: u64 = 0
+    /// Voices asked about their way, line tests made, rays cast (the probe's and the ring's) and openings
+    /// asked for, in the last update.
+    pub asked: u64 = 0
+    pub lines: u64 = 0
+    pub rays: u64 = 0
+    pub gathers: u64 = 0
+}
+
+/// How a start went: the voice, another it was merged into, or not at all.
+@derive(Copy)
+priv enum Start { Voice(u64), Merged, No }
+
+/// A mixer voice, as the director knows it: free, playing, or fading out until a time.
+@derive(Copy)
+priv enum Slot { Free, Busy, Releasing(f64) }
+
+@derive(Copy)
+priv struct Voice {
+    /// Whether this place is taken at all.
+    live: bool = true
+    sound: SoundId
+    sample: u32
+    key: Option<u64>
+    emit: Emit
+    /// Its emitter's volume times what follows: the sound's volume and the variation drawn at its start.
+    volume: f32
+    volume_scale: f32
+    /// The variation drawn at its start.
+    pitch: f32
+    /// Of its sound: loops; placed in space (and it was emitted somewhere); on a bus in the world; bus.
+    looping: bool
+    placed: bool
+    world: bool
+    priority: u8
+    bus: u64
+    /// Its sample's length and rate.
+    frames: f64
+    sample_rate: f32
+    /// Frames of its sample played (mixed or not), and where in it it started.
+    played: f64
+    offset: f64
+    /// Started at once from its start (one that may merge with a twin).
+    plain: bool
+    /// Its duck has begun.
+    ducked: bool = false
+    /// Seconds until it is heard (sound on its way).
+    wait: f32
+    /// Placed so its peak lands at a moment: a wait running out within a frame starts it that far into
+    /// its sound.
+    aimed: bool
+    /// The mixer's voice playing it.
+    slot: Option<u64> = .None
+    /// Its way as heard now, eased towards the last answer (`aim`); worth a way round, but none was found;
+    /// heard again this frame.
+    way: Way = Way.OPEN
+    aim: Way = Way.OPEN
+    lost: bool = false
+    rehear: bool = false
+    /// Whether its way was ever asked about, and when it is next.
+    asked: bool = false
+    due: f64 = 0.0
+    /// The frame a held loop was last named in, and the one it was requested in (it has not played during
+    /// that frame's elapsed time).
+    held: u64
+    born: u64
+    heard: Heard = Heard.FLAT
+    audible: f32 = 0.0
+    sent: Params = Params {}
+    /// A held one-shot that has played out: kept (silent) while it is held, so it does not start again.
+    spent: bool = false
+}
+
+/// Whether it is to be heard now, were it loud enough.
+@inline priv fn Voice.sounding(v: Voice) -> bool { v.live && !v.spent && v.wait <= 0.0 }
+
+/// Whether it keeps silent, though loud enough, until its way is first known.
+@inline priv fn Voice.unasked(v: Voice, threshold: f32) -> bool { !v.asked && v.placed && v.audible >= threshold }
+
+/// A sample as the director knows it: how long and at what rate once the mixer has it, and whether a
+/// sound asked to start needed it when the mixer did not.
+@derive(Copy)
+priv struct Known { here: bool = false, frames: f64 = 0.0, rate: f32 = 0.0, missing: bool = false }
+
+/// A sound's last start (the clock) and variant.
+@derive(Copy)
+priv struct Last { at: f64 = std.f64.NEG_INFINITY, variant: u64 = std.u64.MAX }
+
+/// A voice behind something this frame: where its way is found from, what stands in its line, whether it
+/// is new, and the way it was last told.
+@derive(Copy)
+priv struct Behind { voice: u64, at: ig.math.Vec3, blocked: f32, first: bool, before: Way }
+
+/// An event waiting to start, as it was emitted, and the seconds it may still start in.
+@derive(Copy)
+priv struct Waiting { event: EventId, emit: Emit, late: f32 }
+
+/// The director.
+pub struct Audio {
+    /// The game's sounds.
+    pub bank: Bank
+    priv settings: Settings
+    /// Frames a second its mixer renders.
+    pub rate: f32
+    priv listener: Listener = Listener {}
+    priv voices: Vec<Voice>
+    priv free: Vec<u64>
+    /// The voices held by a key.
+    priv held: Map<u64, u64> = Map.new()
+    priv slots: [Slot; 64] = [Slot.Free; 64]
+    priv samples: Vec<Known>
+    /// Samples let go since the commands were last taken: told to the mixer as they are taken, after
+    /// anything loaded meanwhile.
+    priv unloads: Vec<u32> = []
+    priv last: Vec<Last>
+    /// The commands being written, and those last taken.
+    priv out: Commands = Commands {}
+    priv taken: Commands = Commands {}
+    priv clock: f64 = 0.0
+    priv frame: u64 = 1
+    priv dice: ig.math.Rng = ig.math.Rng.seeded(0x5EED)
+    /// The player's volume for each bus, what each is played at now, and what was last sent of it.
+    priv volumes: [f32; 8] = [1.0; 8]
+    priv gains: [f32; 8] = [0.0; 8]
+    priv sent_gains: [f32; 8] = [std.f32.NAN; 8]
+    priv master: f32 = 1.0
+    priv sent_master: f32 = std.f32.NAN
+    priv duckers: Vec<Ducker> = Vec.with_capacity(DUCKERS)
+    priv ducks: [f32; 8] = [0.0; 8]
+    priv muffles: Vec<Muffling> = Vec.with_capacity(MUFFLES)
+    priv muffled: bool = false
+    priv pace: f32 = 1.0
+    /// The world's filter (cutoff and gain), as set, and as last sent.
+    priv world: (f32, f32)
+    priv sent_world: (f32, f32)
+    priv sent_space: Option<Space> = .None
+    /// The space round the listener as its probe hears it (the reverb's), and how open it is.
+    pub probe: Probe = Probe {}
+    /// What is known of the ways round: the openings near the listener, the edges its ring found.
+    pub ways: Ways = Ways {}
+    /// What the last update did.
+    pub stats: Stats = Stats {}
+    priv behind: Vec<Behind>
+    /// The voices to ask about, then those to mix, each a rank ([[rank]]).
+    priv order: Vec<u64>
+    priv keep: Vec<bool>
+    priv within: Vec<Waiting> = Vec.with_capacity(WITHIN)
+}
+
+/// A director for `bank`'s sounds, for a mixer rendering at `rate`.
+pub fn Audio.new(move bank: Bank, rate: f32, settings: Settings) -> Audio {
+    let set = settings.checked()
+    let a = Audio {
+        rate,
+        settings: set,
+        world: (OPEN, 1.0),
+        sent_world: (std.f32.NAN, std.f32.NAN),
+        voices: Vec.with_capacity(set.most),
+        free: Vec.with_capacity(set.most),
+        samples: Vec.filled(bank.samples.len(), Known {}),
+        last: Vec.filled(bank.sounds.len(), Last {}),
+        behind: Vec.with_capacity(set.occlusion_per_frame),
+        order: Vec.with_capacity(set.most),
+        keep: Vec.with_capacity(set.most),
+        bank: move bank,
+    }
+    a.tell_buses()
+    a
+}
+
+priv fn Settings.checked(s: Settings) -> Settings {
+    let out = s
+    out.voices = std.num.max(std.num.min(s.voices, VOICES), 1)
+    out
+}
+
+/// `library`'s sounds and events added to the bank ([[Bank.add]]: a file of the game's libraries come):
+/// what it adds plays once its samples are loaded, and nothing playing is touched.
+pub fn Audio.add(mut a: Audio, move library: Library) fails { Error } {
+    a.bank.add(move library)?
+    while a.samples.len() < a.bank.samples.len() { a.samples.push(Known {}) }
+    while a.last.len() < a.bank.sounds.len() { a.last.push(Last {}) }
+}
+
+/// The events and sounds `library` defines taken out of the bank ([[Bank.remove]]: the file let go). A
+/// voice playing one of them plays out; its samples are the game's to let go ([[Audio.unload]]).
+pub fn Audio.remove(mut a: Audio, library: Library) { a.bank.remove(library) }
+
+/// A recipe's sample prepared for this director's mixer (a recording is prepared from its file:
+/// [[Preparation.recording]]).
+pub fn Audio.prepare_sample(a: Audio, id: u32) -> Option<Preparation> { a.bank.prepare(id, a.rate) }
+
+/// The mixer has sample `id`, `frames` long at `rate`: sounds made of it may play. One let go since the
+/// commands were last taken is not let go after all: the mixer has the new one.
+pub fn Audio.loaded(mut a: Audio, id: u32, frames: u64, rate: f32) {
+    if id >= a.samples.len() { return }
+    a.samples[id.to_u64()] = Known { here: true, frames: frames.to_f64(), rate }
+    a.unloads.retain({ u => u != id })
+}
+
+/// Lets sample `id` go (it is not needed for a while, and its PCM is large): every voice playing it is let
+/// go, fading out over [[Settings]]' `fade`, and the mixer drops it once they have (told as the commands
+/// are next taken, so a sample the program loads meanwhile is not dropped instead). From now on it is not
+/// loaded: a sound that needs it is reported missing ([[Audio.take_missing]]) and the program makes it
+/// again. Nothing for a sample not loaded.
+pub fn Audio.unload(mut a: Audio, id: u32) {
+    if !a.has(id) { return }
+    a.samples[id.to_u64()].here = false
+    for i in 0..a.voices.len() {
+        if a.voices[i].live && a.voices[i].sample == id { a.release(i, a.settings.fade) }
+    }
+    a.unloads.push(id)
+}
+
+/// Whether every sample is loaded.
+pub fn Audio.ready(a: Audio) -> bool { a.samples.all({ s => s.here }) }
+
+/// Whether the mixer has sample `id`.
+pub fn Audio.has(a: Audio, id: u32) -> bool { id < a.samples.len() && a.samples[id.to_u64()].here }
+
+/// The samples sounds asked to start needed and the mixer did not have (and has not been given since),
+/// each once, in order, since this was last called: what a program loading its samples as they are needed
+/// makes next.
+pub fn Audio.take_missing(mut a: Audio) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for i in 0..a.samples.len() {
+        if !a.samples[i].missing { continue }
+        a.samples[i].missing = false
+        ids.push(i.to_u32())
+    }
+    ids
+}
+
+/// Who hears, from now on.
+pub fn Audio.listen(mut a: Audio, listener: Listener) { a.listener = listener }
+
+/// The player's volume for bus `name` (0..1, or more).
+pub fn Audio.set_volume(mut a: Audio, bus: str, volume: f32) {
+    if a.bank.bus(bus) is .Some(b) {
+        a.volumes[b.to_u64()] = volume.max(0.0)
+        a.tell_buses()
+    }
+}
+
+/// Spends the mixer as `settings` say from now on (voices playing beyond the new cap are taken off the
+/// mixer at the next update, as any voice that loses its place is); how many are followed stays.
+pub fn Audio.set_settings(mut a: Audio, settings: Settings) {
+    let most = a.settings.most
+    a.settings = settings.checked()
+    a.settings.most = most
+}
+
+pub fn Audio.set_master(mut a: Audio, volume: f32) { a.master = volume.max(0.0) }
+
+/// The world's time runs at `pace` (1: as normal): sounds in the world play at it.
+pub fn Audio.set_pace(mut a: Audio, pace: f32) { a.pace = pace.clamp(0.05, 4.0) }
+
+/// The world's mix passes a low-pass at `cutoff` Hz, at `gain`.
+pub fn Audio.set_world(mut a: Audio, cutoff: f32, gain: f32) { a.world = (cutoff.clamp(40.0, OPEN), gain.max(0.0)) }
+
+/// Closes the world's filter for a moment (see [[Muffle]]).
+pub fn Audio.muffle(mut a: Audio, m: Muffle) {
+    let muffle = Muffle {
+        cutoff_hz: if m.cutoff_hz.is_finite() { m.cutoff_hz.clamp(40.0, OPEN) } else { OPEN },
+        gain: if m.gain.is_finite() { m.gain.clamp(0.0, 1.0) } else { 1.0 },
+        attack: bounded(m.attack),
+        hold: bounded(m.hold),
+        release: bounded(m.release),
+    }
+    if a.muffles.len() == MUFFLES {
+        let oldest: u64 = 0
+        for i in 1..MUFFLES { if a.muffles[i].age >= a.muffles[oldest].age { oldest = i } }
+        drop_at(mut a.muffles, oldest)
+    }
+    a.muffles.push(Muffling { muffle })
+}
+
+/// Seconds a muffle may ask for.
+priv fn bounded(s: f32) -> f32 { if s.is_finite() { s.clamp(0.0, 30.0) } else { 0.0 } }
+
+/// Takes item `i` out, the last in its place.
+priv fn drop_at<T>(mut v: Vec<T>, i: u64) {
+    let last = v.len() - 1
+    v.swap(i, last)
+    v.truncate(last)
+}
+
+/// Another place (a warp, another world): the space round the listener is probed afresh and the ways round
+/// looked for anew.
+pub fn Audio.relocate(mut a: Audio) {
+    a.probe = Probe {}
+    a.ways.reset()
+}
+
+/// The way the loop held by `key` is heard now ([[Audio.hold]]), if it is followed.
+pub fn Audio.way(a: Audio, key: u64) -> Option<Way> {
+    if a.held.get_cloned(key) is .Some(i) { .Some(a.voices[i].way) } else { .None }
+}
+
+/// Starts `sound` as `emit` says. Whether it will be heard (started, or merged into one that just started);
+/// not if it is refused (see above) or not loaded yet.
+pub fn Audio.play(mut a: Audio, sound: SoundId, emit: Emit) -> bool {
+    !(a.start(sound, emit, .None, .After(0.0)) is .No)
+}
+
+/// Starts event `key`'s layers now (see above). Whether any will be heard.
+pub fn Audio.play_event<K: EventKey>(mut a: Audio, key: K, emit: Emit) -> bool {
+    if EventKey.id(key, a.bank) is .Some(id) { a.play_layers(id, emit, .None) } else { false }
+}
+
+/// Starts event `key`'s layers now, or, if none could start (its samples not loaded yet, its sound's
+/// cooldown holding it after the one before), as soon as one can within `late` seconds
+/// ([[Audio.update]] tries again each frame); later, it is dropped. Whether any will be heard now.
+pub fn Audio.play_event_within<K: EventKey>(mut a: Audio, key: K, emit: Emit, late: f32) -> bool {
+    let .Some(event) = EventKey.id(key, a.bank) else { return false }
+    let started = a.play_layers(event, emit, .None)
+    if !started && late > 0.0 && a.within.len() < WITHIN { a.within.push(Waiting { event, emit, late }) }
+    started
+}
+
+/// Starts event `key`'s layers aimed at a moment `seconds` from now: each sound's `peak` lands its layer's
+/// delay after it (see above). Whether any will be heard.
+pub fn Audio.play_event_toward<K: EventKey>(mut a: Audio, key: K, emit: Emit, seconds: f32) -> bool {
+    let .Some(id) = EventKey.id(key, a.bank) else { return false }
+    a.play_layers(id, emit, .Some(if seconds.is_finite() { seconds.clamp(-10.0, 10.0) } else { 0.0 }))
+}
+
+/// How long before its moment event `key` must be started ([[Audio.play_event_toward]]) for every layer to
+/// be heard from its start, its `peak` landing on time: at the world's pace and the slowest pitch it may
+/// draw; seconds, 0 at least.
+pub fn Audio.lead<K: EventKey>(a: Audio, key: K) -> f32 {
+    let lead: f32 = 0.0
+    for layer in a.bank.layers(key) {
+        for id in layer.sounds {
+            let sound = a.bank.get(id)
+            let speed = (layer.pitch.from * sound.def.pitch.from * a.pace_of(sound.world)).max(1e-3)
+            lead = lead.max(sound.def.peak / speed - layer.delay)
+        }
+    }
+    lead
+}
+
+/// How fast time runs for a bus in the world, or not.
+@inline priv fn Audio.pace_of(a: Audio, world: bool) -> f32 { if world { a.pace } else { 1.0 } }
+
+priv fn Audio.play_layers(mut a: Audio, event: EventId, emit: Emit, toward: Option<f32>) -> bool {
+    let distance = if emit.at is .Some(at) { at.distance(a.listener.position) } else { 0.0 }
+    let heard = false
+    for n in 0..a.bank.layers(event).len() {
+        if a.draw(event, n, emit, distance, toward) is .Some((sound, own, begin)) {
+            if !(a.start(sound, own, .None, begin) is .No) { heard = true }
+        }
+    }
+    heard
+}
+
+/// What layer `n` of `event` plays this time, if anything.
+priv fn Audio.draw(mut a: Audio, event: EventId, n: u64, emit: Emit, distance: f32, toward: Option<f32>)
+    -> Option<(SoundId, Emit, Begin)> {
+    let layer = a.bank.layers(event)[n]
+    if !layer.who.hears(emit.mine) || a.dice.unit() >= layer.chance { return .None }
+    let reach = layer.reach(distance)
+    if reach <= 0.0 { return .None }
+    let sound = layer.sounds[a.dice.below(layer.sounds.len().to_u32()).to_u64()]
+    let own = emit
+    own.volume = emit.volume * layer.volume * reach
+    own.pitch = emit.pitch * a.dice.range(layer.pitch.from, layer.pitch.to)
+    let begin = if toward is .Some(seconds) { Begin.PeakAt(seconds + layer.delay) } else { Begin.After(layer.delay) }
+    .Some((sound, own, begin))
+}
+
+/// Keeps the loop `key` sounding `sound` as `emit` says, this frame (see above).
+pub fn Audio.hold(mut a: Audio, key: u64, sound: SoundId, emit: Emit) {
+    if a.held.get_cloned(key) is .Some(i) {
+        if a.voices[i].sound == sound {
+            a.voices[i].emit = emit
+            a.voices[i].placed = emit.at is .Some(_) && a.bank.get(sound).def.spatial
+            a.voices[i].volume = emit.volume * a.voices[i].volume_scale
+            a.voices[i].held = a.frame
+            return
+        }
+        a.release(i, a.settings.fade)
+    }
+    if a.start(sound, emit, .Some(key), .After(0.0)) is .Voice(i) { a.held.insert(key, i) }
+}
+
+/// Holds the first sound event `event` names as the loop `key` (see [[Audio.hold]]); an event the bank does
+/// not name, or one of no layers, holds nothing.
+pub fn Audio.hold_event<K: EventKey>(mut a: Audio, key: u64, event: K, emit: Emit) {
+    let sounds = a.bank.event(event)
+    if sounds.is_empty() { return }
+    let first = sounds[0]
+    a.hold(key, first, emit)
+}
+
+/// Stops everything, fading out over `fade` seconds (another world, signing out).
+pub fn Audio.hush(mut a: Audio, fade: f32) {
+    a.voices.clear()
+    a.free.clear()
+    a.held.clear()
+    a.within.clear()
+    a.slots = [Slot.Releasing(a.clock + fade.to_f64() + 0.05); 64]
+    a.out.hush(fade)
+}
+
+priv fn Audio.start(mut a: Audio, id: SoundId, emit: Emit, key: Option<u64>, begin: Begin) -> Start {
+    let s = id.index.to_u64()
+    let sound = a.bank.sounds[s]
+    let def = sound.def
+    // Its variants the mixer has, never the last one twice running.
+    let last = a.last[s]
+    let ready: u64 = 0
+    let others: u64 = 0
+    for v in 0..sound.samples.len() {
+        let k = sound.samples[v].to_u64()
+        if a.samples[k].here {
+            ready += 1
+            if v != last.variant { others += 1 }
+        } else {
+            a.samples[k].missing = true
+        }
+    }
+    if ready == 0 { return .No }
+    let placed = def.spatial && emit.at is .Some(_)
+    let plain = begin == Begin.After(0.0)
+    let loose = key is .None
+    // Started in the same place this frame: one sound, louder.
+    if loose && plain && placed && a.twin(id, emit, emit.volume * def.volume) { return .Merged }
+    if loose && def.cooldown > 0.0 && a.clock - last.at < def.cooldown.to_f64() {
+        a.stats.refused += 1
+        return .No
+    }
+    let worth = a.importance(id, emit, emit.volume * def.volume)
+    let victim: Option<u64> = .None
+    // At most `max` at once: a louder one takes the quietest's place.
+    if def.max > 0 {
+        let count: u32 = 0
+        let quietest = std.f32.INFINITY
+        for i in 0..a.voices.len() {
+            let v = a.voices[i]
+            if !v.live || v.spent || v.sound != id { continue }
+            count += 1
+            let loud = a.importance(id, v.emit, v.volume).1
+            if victim is .None || loud < quietest {
+                quietest = loud
+                victim = .Some(i)
+            }
+        }
+        if count < def.max {
+            victim = .None
+        } else if !(worth.1 > quietest) {
+            a.stats.refused += 1
+            return .No
+        }
+    }
+    if victim is .None && a.voices.len() - a.free.len() >= a.settings.most {
+        let least: (u8, f32) = (255, std.f32.INFINITY)
+        for i in 0..a.voices.len() {
+            let v = a.voices[i]
+            if !v.live { continue }
+            let value: (u8, f32) = if v.spent { (0, 0.0) } else { a.importance(v.sound, v.emit, v.volume) }
+            if victim is .None || less(value, least) {
+                least = value
+                victim = .Some(i)
+            }
+        }
+        if !less(least, worth) {
+            a.stats.refused += 1
+            return .No
+        }
+    }
+    let nth = a.dice.below((if ready == 1 { 1 } else { others }).to_u32()).to_u64()
+    let variant: u64 = 0
+    for v in 0..sound.samples.len() {
+        if !a.samples[sound.samples[v].to_u64()].here || (ready > 1 && v == last.variant) { continue }
+        variant = v
+        if nth == 0 { break }
+        nth -= 1
+    }
+    let sample = sound.samples[variant]
+    let known = a.samples[sample.to_u64()]
+    let pitch = a.dice.range(def.pitch.from, def.pitch.to)
+    let volume_scale = def.volume * (1.0 - def.vary * a.dice.unit())
+    // How long it waits before it starts, and where in its sample it starts.
+    let (wait, offset, aimed): (f32, f64, bool) = match begin {
+        .After(delay) => (delay.max(0.0), 0.0, false),
+        .PeakAt(moment) => {
+            let speed = (emit.pitch * pitch * a.pace_of(sound.world)).max(1e-3)
+            let lead = moment - def.peak / speed
+            if lead >= 0.0 { (lead, 0.0, true) } else { (0.0, -lead.to_f64() * (speed * known.rate).to_f64(), true) }
+        },
+    }
+    if !def.looping && offset >= known.frames { return .No }
+    if placed && def.travels && emit.at is .Some(at) { wait += at.distance(a.listener.position) / SPEED_OF_SOUND }
+    let voice = Voice {
+        sound: id,
+        sample,
+        key,
+        emit,
+        volume: emit.volume * volume_scale,
+        volume_scale,
+        pitch,
+        looping: def.looping,
+        placed,
+        world: sound.world,
+        priority: def.priority,
+        bus: sound.bus.to_u64(),
+        frames: known.frames,
+        sample_rate: known.rate,
+        played: offset % known.frames.max(1.0),
+        offset: offset % known.frames.max(1.0),
+        plain,
+        wait,
+        aimed,
+        held: a.frame,
+        born: a.frame,
+    }
+    if victim is .Some(i) {
+        a.release(i, a.settings.fade)
+        a.stats.stolen += 1
+    }
+    a.last[s] = Last { at: a.clock, variant }
+    if a.free.try_pop() is .Some(i) {
+        a.voices[i] = voice
+        return .Voice(i)
+    }
+    a.voices.push(voice)
+    .Voice(a.voices.len() - 1)
+}
+
+/// Whether the same sound was started within [[MERGE]] metres this frame: that one is louder instead.
+priv fn Audio.twin(mut a: Audio, id: SoundId, emit: Emit, volume: f32) -> bool {
+    let .Some(at) = emit.at else { return false }
+    for v in mut a.voices {
+        if !v.live || v.born != a.frame || v.sound != id || !v.plain || v.key is .Some(_) { continue }
+        if v.emit.at is .Some(p) && p.distance(at) < MERGE {
+            v.volume = (v.volume.max(volume) * 1.12).min(v.volume + volume)
+            a.stats.merged += 1
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `a` matters less than `b` (their priority, then their loudness).
+priv fn less(a: (u8, f32), b: (u8, f32)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+/// What a sound is worth at the start of another: its priority and loudness where it is now, without
+/// spending an occlusion ray. What is not heard has no priority over what is, whatever the data gives it.
+priv fn Audio.importance(a: Audio, id: SoundId, emit: Emit, volume: f32) -> (u8, f32) {
+    let sound = a.bank.get(id)
+    let loud: f32 = 1.0
+    if sound.def.spatial && emit.at is .Some(at) {
+        loud = hear(a.listener, at, emit.velocity, sound.shape, Way.OPEN).loudness()
+    }
+    let audible = loud * volume * a.gains[sound.bus.to_u64()]
+    (if audible >= a.settings.threshold { sound.def.priority } else { 0 }, audible)
+}
+
+/// Lets voice `i` go, fading out over `fade`.
+priv fn Audio.release(mut a: Audio, i: u64, fade: f32) {
+    if a.voices[i].slot is .Some(s) { a.stop(s, fade) }
+    a.vacate(i)
+}
+
+/// Stops the mixer's voice `s`, which is not free again until it has faded out.
+priv fn Audio.stop(mut a: Audio, s: u64, fade: f32) {
+    a.out.stop(s.to_u32(), fade)
+    a.slots[s] = .Releasing(a.clock + fade.to_f64() + 0.02)
+}
+
+/// Voice `i`'s place is free.
+priv fn Audio.vacate(mut a: Audio, i: u64) {
+    if a.voices[i].key is .Some(key) { let _ = a.held.remove(key) }
+    a.voices[i].live = false
+    a.voices[i].slot = .None
+    a.free.push(i)
+}
+
+/// Retires voice `i` without a word to the mixer (it has played out there, or never started).
+priv fn Audio.retire(mut a: Audio, i: u64, linger: f64) {
+    if a.voices[i].slot is .Some(s) { a.slots[s] = .Releasing(a.clock + linger) }
+    a.voices[i].slot = .None
+    if a.voices[i].key is .Some(_) {
+        a.voices[i].spent = true
+        a.voices[i].audible = 0.0
+    } else {
+        a.vacate(i)
+    }
+}
+
+/// Works out each bus's gain now: its own volume, the player's, and the deepest duck on it.
+priv fn Audio.tell_buses(mut a: Audio) {
+    a.ducks = [0.0; 8]
+    for d in a.duckers {
+        let level = d.scale * swell(d.age, d.duck.attack, d.duck.hold, d.duck.release)
+        for b in 0..BUSES { a.ducks[b] = a.ducks[b].max(d.duck.depth[b] * level) }
+    }
+    for b in 0..a.bank.buses.len() {
+        a.gains[b] = a.bank.buses[b].1.volume * a.volumes[b] * (1.0 - a.ducks[b].min(1.0))
+    }
+}
+
+/// The world's filter now: what [[Audio.set_world]] says, closed further by any muffle.
+priv fn Audio.world_now(a: Audio) -> (f32, f32) {
+    let cutoff = OPEN
+    let gain: f32 = 1.0
+    for m in a.muffles {
+        let (c, g) = m.muffle.at(m.age)
+        cutoff = cutoff.min(c)
+        gain = gain.min(g)
+    }
+    (a.world.0.min(cutoff), a.world.1 * gain)
+}
+
+/// Hears voice `i` where it is, by its way as it is now.
+@inline
+priv fn Audio.hear_voice(mut a: Audio, i: u64) {
+    let v = a.voices[i]
+    let heard = Heard.FLAT
+    if v.placed && v.emit.at is .Some(at) {
+        heard = hear(a.listener, at, v.emit.velocity, a.bank.sounds[v.sound.index.to_u64()].shape, v.way)
+    }
+    a.voices[i].heard = heard
+    a.voices[i].audible = heard.loudness() * v.volume * a.gains[v.bus]
+}
+
+/// What a voice should play as now.
+priv fn Audio.params(a: Audio, v: Voice) -> Params {
+    let h = v.heard
+    let send: f32 = 0.0
+    if v.world {
+        send = a.bank.get(v.sound).def.reverb * h.attenuation.sqrt() * v.volume * (1.0 - 0.5 * v.way.muffle)
+    }
+    Params {
+        rate: v.emit.pitch * v.pitch * h.pitch * a.pace_of(v.world) * v.sample_rate / a.rate,
+        gain: [h.gain[0] * v.volume, h.gain[1] * v.volume],
+        delay: h.delay,
+        cutoff: h.cutoff,
+        send,
+    }
+}
+
+/// One frame on, `dt` seconds after the last (see above), in `world`: what stands between the listener and
+/// its sounds, and the openings round it.
+pub fn Audio.update<W: Surroundings>(mut a: Audio, dt: f32, mut world: W) {
+    let step = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 }
+    a.clock += step.to_f64()
+    a.ways.rays = 0
+    a.ways.lines = 0
+    a.ways.gathers = 0
+    // The space round the listener.
+    let ear = a.listener.position
+    a.probe.update(mut world, ear, step, a.settings.probe_rays)
+    a.retry(step)
+    a.age(step)
+    a.advance(step)
+    // Hear every voice, ask about the walls in front of the loudest due, hear them again.
+    for i in 0..a.voices.len() { if a.voices[i].sounding() { a.hear_voice(i) } }
+    let asked = a.ask(mut world, ear)
+    let ease = 1.0 - ig.math.exp(-step / a.settings.occlusion_glide.max(1e-3))
+    for i in 0..a.voices.len() {
+        let v = a.voices[i]
+        if !v.sounding() || (v.way == v.aim && !v.rehear) { continue }
+        a.voices[i].rehear = false
+        if v.emit.at is .Some(at) { a.voices[i].way.ease(v.aim, at, ear, ease, TURN * step) }
+        a.hear_voice(i)
+    }
+    a.mix()
+    a.tell()
+    let stats = Stats {
+        refused: a.stats.refused,
+        merged: a.stats.merged,
+        stolen: a.stats.stolen,
+        asked,
+        lines: a.ways.lines,
+        rays: std.num.min(a.settings.probe_rays, FAN) + a.ways.rays,
+        gathers: a.ways.gathers,
+        words: a.out.words.len(),
+    }
+    for v in a.voices {
+        if !v.live || v.spent { continue }
+        if v.wait > 0.0 || v.unasked(a.settings.threshold) {
+            stats.waiting += 1
+        } else if v.slot is .Some(_) {
+            stats.mixed += 1
+        } else {
+            stats.silent += 1
+        }
+    }
+    a.stats = stats
+    a.frame += 1
+}
+
+/// Tries again what could not start yet ([[Audio.play_event_within]]), until it starts or is too late.
+priv fn Audio.retry(mut a: Audio, dt: f32) {
+    let kept: u64 = 0
+    for i in 0..a.within.len() {
+        let w = a.within[i]
+        w.late -= dt
+        if w.late > 0.0 && !a.play_layers(w.event, w.emit, .None) {
+            a.within[kept] = w
+            kept += 1
+        }
+    }
+    a.within.truncate(kept)
+}
+
+/// Ages the duckers and muffles, dropping those over, and frees the mixer's voices that have faded out.
+priv fn Audio.age(mut a: Audio, dt: f32) {
+    for d in mut a.duckers { d.age += dt }
+    a.duckers.retain({ d => d.age < d.duck.attack + d.duck.hold + d.duck.release })
+    for m in mut a.muffles { m.age += dt }
+    a.muffles.retain({ m => m.age < m.muffle.attack + m.muffle.hold + m.muffle.release })
+    a.tell_buses()
+    for s in 0..VOICES { if a.slots[s] is .Releasing(until) && until <= a.clock { a.slots[s] = .Free } }
+}
+
+/// Lets go the loops not named this frame, moves every voice on in its sound and retires what has played
+/// out.
+priv fn Audio.advance(mut a: Audio, dt: f32) {
+    for i in 0..a.voices.len() {
+        if a.voices[i].live && a.voices[i].key is .Some(_) && a.voices[i].held < a.frame {
+            a.release(i, a.settings.release)
+        }
+    }
+    for i in 0..a.voices.len() {
+        let v = a.voices[i]
+        // A new audible spatial voice keeps its attack while waiting for the ray budget.
+        if !v.live || v.spent || v.born == a.frame || v.unasked(a.settings.threshold) { continue }
+        let elapsed = dt
+        if v.wait > 0.0 {
+            // A wait that runs out within this frame's time ran out that far before its end: an aimed
+            // voice starts that far into its sound, so its peak lands on time.
+            let left = v.wait - dt
+            a.voices[i].wait = left.max(0.0)
+            if left > 0.0 { continue }
+            elapsed = if v.aimed { -left } else { 0.0 }
+        }
+        let speed = v.sample_rate * v.emit.pitch * v.pitch * v.heard.pitch * a.pace_of(v.world)
+        let played = v.played + elapsed.to_f64() * speed.to_f64()
+        a.voices[i].played = if v.looping { played % v.frames.max(1.0) } else { played }
+        // The mixer ends it by itself; its slot waits a moment in case it is a little behind.
+        if !v.looping && played >= v.frames { a.retire(i, 0.1) }
+    }
+}
+
+/// Where a voice stands among others: `first` before the rest, then by its priority, its loudness and its
+/// place, the greatest first.
+@inline
+priv fn rank(first: bool, v: Voice, i: u64) -> u64 {
+    let ahead: u64 = if first { 1 << 63 } else { 0 }
+    ahead | (v.priority.to_u64() << 55) | (v.audible.to_bits().to_u64() << 23) | (PLACES - i)
+}
+
+/// The most places a [[rank]] tells apart (less one).
+priv const PLACES: u64 = 0x7f_ffff
+
+/// Asks `world` about the ways to the voices due, as many as the frame may; how many.
+priv fn Audio.ask<W: Surroundings>(mut a: Audio, mut world: W, ear: ig.math.Vec3) -> u64 {
+    a.order.clear()
+    for i in 0..a.voices.len() {
+        let v = a.voices[i]
+        if v.placed && v.sounding() && v.audible >= a.settings.threshold && (!v.asked || v.due <= a.clock) {
+            // First checks precede refreshes. Within each group, important sounds come first.
+            a.order.push(rank(!v.asked, v, i))
+        }
+    }
+    a.order.sort_unstable()
+    let asked = std.num.min(a.order.len(), a.settings.occlusion_per_frame)
+    // Each voice asked: its straight line.
+    a.behind.clear()
+    for n in 1..=asked {
+        let i = PLACES - (a.order[a.order.len() - n] & PLACES)
+        let .Some(placed) = a.voices[i].emit.at else { continue }
+        let at = world.source(placed)
+        let answer = world.line(ear, at)
+        let blocked = if answer.is_finite() { answer.clamp(0.0, 1.0) } else { 0.0 }
+        let (first, before) = (!a.voices[i].asked, a.voices[i].aim)
+        let aim = if blocked > 0.0 { Way { muffle: blocked * a.bank.hearing.wall } } else { Way.OPEN }
+        a.voices[i].aim = aim
+        if first { a.voices[i].way = aim }
+        a.voices[i].lost = false
+        a.voices[i].rehear = true
+        a.voices[i].asked = true
+        a.voices[i].due = a.clock + a.settings.occlusion_every.to_f64()
+        if blocked > 0.0 && a.is_worth(i, placed) { a.behind.push(Behind { voice: i, at, blocked, first, before }) }
+    }
+    a.ways.lines += asked
+    let lines = std.num.max(a.settings.occlusion_lines, asked) - asked
+    // Those behind something, worth it, the most important first: a way round.
+    if !a.behind.is_empty() { a.ways.gather(mut world, ear, a.clock) }
+    for n in 0..a.behind.len() {
+        let b = a.behind[n]
+        let i = b.voice
+        if lines == 0 {
+            // No lines left this frame: the way round it had stands, and it is asked again next frame.
+            if b.before.via is .Some(_) { a.voices[i].aim = b.before }
+            if b.first { a.voices[i].way = a.voices[i].aim }
+            a.voices[i].due = a.clock
+            continue
+        }
+        let aim = a.ways.round(mut world, a.bank.hearing, ear, b.at, b.blocked, b.before, mut lines)
+        a.voices[i].aim = aim
+        a.voices[i].lost = aim.via is .None
+        if !b.first { continue }
+        a.voices[i].way = aim
+        // Sound that travels takes as much longer as its way is.
+        if aim.longer > 0.0 && a.bank.get(a.voices[i].sound).def.travels {
+            a.voices[i].wait = aim.longer / SPEED_OF_SOUND
+        }
+    }
+    // A ring round the listener for openings no plan knows: while a voice worth it is behind something no
+    // way was found round, out of the open and of any room a plan knows.
+    let lost: [ig.math.Vec3; 4] = [ig.math.Vec3.ZERO; 4]
+    let n: u64 = 0
+    for v in a.voices {
+        if n < LOST && v.lost && v.sounding() && v.emit.at is .Some(at) {
+            lost[n] = at
+            n += 1
+        }
+    }
+    if n > 0 && a.probe.open < OPEN_SPACE && a.ways.room_of(ear) is .None {
+        a.ways.look(mut world, ear, a.clock, a.settings.ring_rays, lost[..n])
+    }
+    asked
+}
+
+/// Whether voice `i`, at `at`, would be loud enough in the open to be worth a way round.
+priv fn Audio.is_worth(a: Audio, i: u64, at: ig.math.Vec3) -> bool {
+    let v = a.voices[i]
+    let open = a.bank.get(v.sound).shape.attenuation(at.distance(a.listener.position))
+    open * v.volume * a.gains[v.bus] >= a.settings.worth
+}
+
+/// Ranks the audible: the first are mixed, any other is taken off the mixer.
+priv fn Audio.mix(mut a: Audio) {
+    a.order.clear()
+    a.keep.clear()
+    for i in 0..a.voices.len() {
+        let v = a.voices[i]
+        a.keep.push(false)
+        if v.sounding() && v.audible >= a.settings.threshold && (!v.placed || v.asked) {
+            a.order.push(rank(false, v, i))
+        }
+    }
+    a.order.sort_unstable()
+    let total = a.order.len()
+    let chosen = std.num.min(total, a.settings.voices)
+    for n in 1..=chosen { a.keep[PLACES - (a.order[total - n] & PLACES)] = true }
+    for i in 0..a.voices.len() {
+        if !a.keep[i] && a.voices[i].slot is .Some(s) {
+            a.voices[i].slot = .None
+            a.stop(s, a.settings.fade)
+        }
+    }
+    let next: u64 = 0
+    for n in 1..=chosen {
+        let i = PLACES - (a.order[total - n] & PLACES)
+        let v = a.voices[i]
+        let params = a.params(v)
+        if v.slot is .Some(s) {
+            if params.differs(v.sent) {
+                a.out.set(s.to_u32(), params)
+                a.voices[i].sent = params
+            }
+            continue
+        }
+        // Onto the mixer, where it would be by now.
+        let rate = v.sample_rate.to_f64()
+        let seconds_in = (v.played - v.offset) / rate
+        let fresh = seconds_in >= 0.0 && seconds_in <= 0.03
+        if !v.looping && !fresh && (v.frames - v.played) / rate < 0.25 {
+            a.retire(i, 0.0)
+            continue
+        }
+        while next < VOICES && !(a.slots[next] is .Free) { next += 1 }
+        if next == VOICES { continue }
+        let flags: u32 = (if v.looping { Commands.LOOP } else { 0 }) | (if v.placed { Commands.SPATIAL } else { 0 })
+        // One started into its sound on purpose has a touch of fade, so it does not click.
+        let started = if v.looping { 0.02 } else if v.played > 0.0 { 0.003 } else { 0.0 }
+        let fade_in = if fresh { started } else { a.settings.fade_in }
+        a.out.play(next.to_u32(), v.sample, v.bus.to_u32(), flags, v.played.to_f32(), fade_in, params)
+        if fresh && !v.ducked && a.bank.get(v.sound).duck is .Some(duck) {
+            if a.duckers.len() == DUCKERS {
+                let oldest: u64 = 0
+                for d in 1..DUCKERS { if a.duckers[d].age >= a.duckers[oldest].age { oldest = d } }
+                drop_at(mut a.duckers, oldest)
+            }
+            a.duckers.push(Ducker { duck, scale: (v.audible * 2.0).min(1.0) })
+            a.voices[i].ducked = true
+        }
+        a.slots[next] = .Busy
+        a.voices[i].slot = .Some(next)
+        a.voices[i].sent = params
+    }
+}
+
+/// Tells the mixer the buses, the world, the space and the master, where they changed.
+priv fn Audio.tell(mut a: Audio) {
+    a.tell_buses()
+    for b in 0..a.bank.buses.len() {
+        let (gain, sent) = (a.gains[b], a.sent_gains[b])
+        // A duck that has let go is sent exactly, whatever the dead band.
+        if sent.is_nan() || (gain - sent).abs() > 0.002 || (a.ducks[b] == 0.0 && gain != sent) {
+            a.out.bus(b.to_u32(), gain, a.bank.buses[b].1.world)
+            a.sent_gains[b] = gain
+        }
+    }
+    let (cutoff, gain) = a.world_now()
+    let (sent_cutoff, sent_gain) = a.sent_world
+    // A muffle that has just ended is sent exactly, whatever the dead band.
+    let ended = a.muffled && a.muffles.is_empty()
+    a.muffled = !a.muffles.is_empty()
+    if sent_cutoff.is_nan() || (cutoff / sent_cutoff - 1.0).abs() > 0.01 || (gain - sent_gain).abs() > 0.005 || ended {
+        a.out.world(cutoff, gain)
+        a.sent_world = (cutoff, gain)
+    }
+    let space = a.probe.space
+    let told = if a.sent_space is .Some(s) { !s.differs(space) } else { false }
+    if !told {
+        a.out.reverb(space)
+        a.sent_space = .Some(space)
+    }
+    if a.sent_master.is_nan() || (a.master - a.sent_master).abs() > 0.002 {
+        a.out.master(a.master * HEADROOM)
+        a.sent_master = a.master
+    }
+}
+
+/// The commands written since last taken, the samples let go since ([[Audio.unload]]) last of all. The two
+/// buffers of commands are reused across frames.
+pub fn Audio.take_commands(mut a: Audio) -> [u32] {
+    for i in 0..a.unloads.len() { a.out.unload(a.unloads[i], a.settings.fade) }
+    a.unloads.clear()
+    std.mem.swap(mut a.taken, mut a.out)
+    a.out.clear()
+    a.taken.words
+}

@@ -1,0 +1,609 @@
+/// Authored key poses compiled to the same quantised clips as motion capture.
+///
+/// Coordinates are canonical: +Y up, +Z forward, +X left. `rotations` are local
+/// [pitch X, yaw Y, roll Z] in degrees, applied X then Y then Z. `directions` aim
+/// limbs in model space (independent of torso bend), with optional axial `twist` in degrees.
+/// A key is a complete pose: omitted rotations are identity, not inherited from the last key.
+/// Root offsets are in leg lengths. Loop endpoints must match.
+///
+/// A key may also say what it means instead of every angle (`reach`,
+/// `weight`, `look`): `"reach": { "hand.r": { "at": [-0.15, 1.5, 0.55] },
+/// "foot.l": { "at": [0.2, 0.093, 0.25] }, "foot.r": { "at": [-0.2, 0.093, -0.3] } }` puts a wrist
+/// and both ankles at points and solves the limbs, `"weight": 0.2` carries the hips until the
+/// body's weight is a fifth of the way from the left foot to the right, `"look": [0, 1.6, 3]`
+/// turns the head and neck to a point. Points are in leg lengths from the ground under the hips
+/// at rest, on the reference [[Body]].
+///
+/// A file whose motion carries a weapon says how it sits in the fist once ([[Blade]]: `"blade":
+/// { "grip": [-0.076, -0.03, 0], "point": [-0.34, 0, 0.94], "edge": [-1, 0, 0] }`, the game's own
+/// seat for it), and a key then says where the blade is, not how two hands are turned
+/// (`hold`): `"hold": { "at": [-0.2, 1.2, 0.4], "point": [0.3, 0.9, 0.3], "edge": [0, 0,
+/// 1] }` puts the right fist's grip at a point with the blade pointing one way and its edge facing
+/// another, closes the left fist on the hilt behind it and solves both arms. Between such keys the
+/// left hand is put back on the hilt in every frame, wherever the right carries it.
+///
+/// The keys are a motion's extremes and passing poses; how a body gets from one to the next is
+/// the compiler's work, not the author's ([[KeyframeFile.track]]):
+///
+/// 0. **Grip** (`blade`): between keys that `hold` a blade in both hands, the
+///    left fist is closed on the hilt again in every frame, where the right hand has it.
+/// 1. **Anatomy** ([[Body.hinges]]): in every frame, once the passes below have moved the
+///    bones, every upper arm and thigh is rolled about its own length until its elbow or knee
+///    bends about its hinge. Forearms, shins, hands and feet keep their model-space rotations, so
+///    nothing an author aimed moves: an upper arm's or thigh's `twist` simply no longer matters.
+/// 2. **Flow** ([[KeyCurve]]): each joint takes its own curve through its keys, passing at
+///    speed where it carries on and resting only where it turns back; a pose is held only by
+///    repeating it or by `hold`. A key's `easing` shapes its segment (`smooth`: from rest and to
+///    rest at the motion's ends; `in`: gathering speed, landing a blow at speed; `out`: shedding
+///    speed, snapping into a recoil; `linear`: an even pace; `hold`: a jump).
+/// 3. **Order** ([[KeyCurve.overlapped]]): the hips lead, the hands follow, and all meet again at the
+///    motion's ends and at its `key`, `charged` and `release` events, whose poses are exact.
+/// 4. **Mass** ([[inertia]]): the upper body drags, carries on past a stop and settles.
+/// 5. **Balance** ([[balance]]): held nearly still, the weight is brought back over
+///    what the body stands on (the hips move, the feet stay).
+/// 6. **Ground** ([[plant]]): a foot in contact at two keys running stays put between.
+/// 7. **Air** ([[fly]]): off the ground the centre of mass keeps its path and the body
+///    its angular momentum.
+///
+/// `"motion": { "anatomy": 1, "overlap": 1, "inertia": 1, "balance": 1, "plant": 1, "flight": 1 }`
+/// ([[Tuning]]) scales each pass for one file (0: off); left out, each is 1.
+namespace ig.model.anim
+
+/// How much of each of the compiler's passes a file's motion gets: 1 as tuned, 0 none.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tuning {
+    /// Upper arms and thighs rolled so that elbows and knees bend about their hinges
+    /// ([[Body.hinges]], in every frame).
+    pub anatomy: f32 = 1.0
+    /// The hips leading and the hands following ([[KeyCurve.overlapped]]).
+    pub overlap: f32 = 1.0
+    /// Dragging, carrying on past a stop and settling ([[inertia]]).
+    pub inertia: f32 = 1.0
+    /// A held pose's weight brought back over what it stands on ([[balance]]).
+    pub balance: f32 = 1.0
+    /// Planted feet held in place ([[plant]]).
+    pub plant: f32 = 1.0
+    /// In the air: the centre of mass on its path, the angular momentum kept ([[fly]]).
+    pub flight: f32 = 1.0
+}
+
+/// No pass at all: the keys as authored, joined by [[KeyCurve]] and nothing more.
+pub const Tuning.NONE: Tuning = Tuning { anatomy: 0.0, overlap: 0.0, inertia: 0.0, balance: 0.0, plant: 0.0, flight: 0.0 }
+
+/// Two wrists nearer than this hold one thing; further than [[GRIP_FAR]] they do not (metres on
+/// the reference body, whose shoulders are narrower than most characters').
+priv const GRIP_NEAR: f32 = 0.16
+priv const GRIP_FAR: f32 = 0.26
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct KeyframeFile {
+    pub name: str
+    pub note: str = ""
+    pub looping: bool = false
+    pub fps: f32 = 60.0
+    pub events: Named<f32> = Named { names: [], items: [] }
+    pub motion: Tuning = Tuning {}
+    /// The weapon its keys `hold`, as it sits in the right fist.
+    pub blade: Option<Blade> = .None
+    pub keys: Vec<Keyframe>
+}
+
+/// A weapon in the fist: how it sits in the canonical right hand (in the T-pose the palm faces
+/// down, the thumb forward, the fingers out along −X), as the game that draws it seats it. A
+/// second hand closes on the hilt behind the first, mirrored: palms facing each other across it.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Blade {
+    /// The middle of the right fist, from the hand's joint (metres, the hand's own frame).
+    pub grip: ig.math.Vec3
+    /// Which way the blade points out of the fist, and which way its edge faces (the hand's frame).
+    pub point: ig.math.Vec3
+    pub edge: ig.math.Vec3
+    /// How far behind the right fist, along the hilt, the left fist closes on it (metres).
+    pub apart: f32 = 0.09
+}
+
+/// Where a key holds the file's [[Blade]]: the middle of the right fist `at` a point (model
+/// space, leg lengths), the blade pointing along `point` with its edge facing `edge` (model
+/// space; left out, the fist is rolled round the hilt to where its wrist bends least). Both hands
+/// hold it unless `hands` is 1 (the left arm is then the key's own). `bend` and `off_bend` say
+/// which way the right and the left elbow point, as a [[ReachPoint]]'s does.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hold {
+    pub at: ig.math.Vec3
+    pub point: ig.math.Vec3
+    pub edge: Option<ig.math.Vec3> = .None
+    pub hands: u8 = 2
+    pub bend: Option<ig.math.Vec3> = .None
+    pub off_bend: Option<ig.math.Vec3> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Keyframe {
+    pub time: f32
+    pub easing: Easing = .Smooth
+    pub rotations: Named<ig.math.Vec3> = Named { names: [], items: [] }
+    pub directions: Named<Direction> = Named { names: [], items: [] }
+    pub root: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Which feet are down: the left, the right.
+    pub contact: Vec<bool> = [true, true]
+    /// Hands and feet put at points instead of aimed bone by bone: per `hand.l`, `hand.r`,
+    /// `foot.l`, `foot.r`, where its wrist or ankle goes. The limb's two bones are
+    /// solved to get it there; the hand or foot itself keeps the turn its own entry gives it.
+    pub reach: Named<ReachPoint> = Named { names: [], items: [] }
+    /// Where the body's weight is between two feet placed with `reach`: 0 over the left ankle,
+    /// 1 over the right, 0.5 midway. The hips are moved over the ground (the `root`'s x and z
+    /// are then theirs to find, and must be left 0) until the centre of mass is there.
+    pub weight: Option<f32> = .None
+    /// A point the head looks at (model space, leg lengths), the neck sharing the turn.
+    pub look: Option<ig.math.Vec3> = .None
+    /// Where the file's [[Blade]] is held: the arms that hold it are solved.
+    pub hold: Option<Hold> = .None
+}
+
+/// Where a hand or a foot goes: its wrist or ankle `at` a point in model space (leg lengths; the
+/// origin is the ground under the hips at rest, so a standing body's ankles are at y = 0.09, its
+/// hips at 1.15, its shoulders at 1.68 and its eyes near 1.9), and optionally the direction its
+/// elbow or knee points (`bend`, model space). Solved on the reference [[Body]]; a point out of
+/// reach is reached towards.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReachPoint { pub at: ig.math.Vec3, pub bend: Option<ig.math.Vec3> = .None }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Direction { pub toward: ig.math.Vec3, pub twist: f32 = 0.0 }
+
+/// A limb `reach` solves: its name, its upper bone (the lower one and its end are the next two), and
+/// where its middle joint points when nothing says (elbows down and back, knees ahead).
+priv struct Reaching { name: str, upper: u64, bend: ig.math.Vec3 }
+
+priv const REACHING: [Reaching; 4] = [
+    Reaching { name: "hand.l", upper: UPPER_ARM_L, bend: ig.math.Vec3 { x: 0.3, y: -1.0, z: -0.5 } },
+    Reaching { name: "hand.r", upper: UPPER_ARM_R, bend: ig.math.Vec3 { x: -0.3, y: -1.0, z: -0.5 } },
+    Reaching { name: "foot.l", upper: THIGH_L, bend: ig.math.Vec3 { x: 0.0, y: 0.0, z: 1.0 } },
+    Reaching { name: "foot.r", upper: THIGH_R, bend: ig.math.Vec3 { x: 0.0, y: 0.0, z: 1.0 } },
+]
+/// Of the turn towards what it looks at, the neck's share.
+priv const NECK_SHARE: f32 = 0.4
+
+/// How far either way a fist is rolled round the hilt in search of an easy wrist (radians), and
+/// in how many steps.
+priv const ROLL: f32 = 2.2
+priv const ROLLS: i32 = 36
+
+@inline priv fn radians(degrees: f32) -> f32 { degrees * (std.f32.PI / 180.0) }
+
+pub fn KeyframeFile.parse(text: str) -> KeyframeFile fails { std.json.Bad } { std.json.decode(text)? }
+
+pub fn KeyframeFile.compile(k: KeyframeFile) -> ClipFile fails { Error } { k.track()?.file(k.name, k.note) }
+
+pub fn KeyframeFile.clip(k: KeyframeFile) -> Clip fails { Error } { Clip.from_file(k.compile()?)? }
+
+/// The motion, compiled as the file's own [[Tuning]] says.
+pub fn KeyframeFile.track(k: KeyframeFile) -> Track fails { Error } { k.track_as(k.motion)? }
+
+priv fn KeyframeFile.why(k: KeyframeFile, why: str) -> Error { Error { why: "keyframes `${k.name}`: $why" } }
+
+/// The motion with the compiler's passes scaled by `tuning` instead of the file's own.
+pub fn KeyframeFile.track_as(k: KeyframeFile, tuning: Tuning) -> Track fails { Error } {
+    if !(k.fps >= 1.0 && k.fps <= 240.0) { fail k.why("fps must be 1..240") }
+    let ordered = k.keys.len() >= 2 && k.keys[0].time == 0.0
+    for i in 1..k.keys.len() { ordered = ordered && k.keys[i].time.is_finite() && k.keys[i].time > k.keys[i - 1].time }
+    if !ordered { fail k.why("need increasing key times starting at zero") }
+    let duration = k.keys[k.keys.len() - 1].time
+    if duration > 60.0 { fail k.why("duration exceeds 60 seconds") }
+    if k.events.items.any({ t => !(t >= 0.0 && t <= duration) }) { fail k.why("event outside clip") }
+    for v in [tuning.anatomy, tuning.overlap, tuning.inertia, tuning.balance, tuning.plant, tuning.flight] {
+        if !(v >= 0.0 && v <= 2.0) { fail k.why("`motion` values must be 0..2") }
+    }
+    let body = Body.standard()
+    let keys: Vec<CurveKey> = Vec.with_capacity(k.keys.len())
+    for key in k.keys { keys.push(CurveKey { time: key.time, easing: key.easing, pose: key.sample(body, k.blade)? }) }
+    if k.looping && !meets(keys[0].pose, keys[keys.len() - 1].pose) { fail k.why("loop endpoints must match") }
+    let curve = KeyCurve.through(move keys, k.looping)
+    let intervals = (duration * k.fps).ceil().max(1.0).to_u64()
+    let fps = intervals.to_f32() / duration
+    let count = if k.looping { intervals } else { intervals + 1 }
+    // The motion as authored, on time: what the passes are measured against.
+    let plain = Track {
+        fps, looping: k.looping, frames: Vec.from_fn(count, { f => curve.at(f.to_f32() / fps) }), events: k.events.clone(),
+    }
+    let posed: Vec<Posed> = [body.pose(s) for s in plain.frames]
+    let grip: Vec<f32> = [1.0 - ig.math.smoothstep(GRIP_NEAR, GRIP_FAR, p.joints[HAND_L].distance(p.joints[HAND_R]) * body.leg)
+        for p in posed]
+    let fixed: Vec<Anchor> = if k.looping { [] } else { anchors(duration, k.events) }
+    let frames: Vec<Sample> = Vec.from_fn(count, { f => curve.overlapped(f.to_f32() / fps, grip[f], fixed, tuning.overlap) })
+    let met: Vec<f32> = [a.time for a in fixed]
+    inertia(mut frames, fps, k.looping, met, grip, tuning.inertia)
+    k.regrip(body, curve, mut frames, fps)
+    // Bones that each took their own curve, lagged and overshot no longer bend on their hinges.
+    body.hinges(mut frames, k.looping, tuning.anatomy)
+    let air = body.airborne(plain, posed)
+    balance(mut frames, body, plain, air, tuning.balance)
+    if tuning.plant > 0.0 { plant(mut frames, body, plants(curve, body, posed, fps, tuning.plant)) }
+    fly(mut frames, body, air, fps, k.looping, k.events.find("takeoff") is .None, tuning.flight)
+    plain.frames = move frames
+    plain
+}
+
+/// Whether a loop may end on `b` having begun on `a`.
+priv fn meets(a: Sample, b: Sample) -> bool {
+    if a.root.distance(b.root) > 1e-4 || a.contact[0] != b.contact[0] || a.contact[1] != b.contact[1] { return false }
+    for i in 0..BONE_COUNT { if a.rotations[i].dot(b.rotations[i]).abs() < 0.9999 { return false } }
+    true
+}
+
+/// Between keys that hold the file's blade in both hands, close the left fist on the hilt
+/// again in every frame: each arm took its own curve from key to key (and lagged, and carried
+/// on), so the hilt the right hand carries is no longer where the left hand went. The right
+/// hand, and with it the blade, stays as it is; the left elbow keeps pointing where it did.
+priv fn KeyframeFile.regrip(k: KeyframeFile, body: Body, curve: KeyCurve, mut frames: Vec<Sample>, fps: f32) {
+    let .Some(blade) = k.blade else { return }
+    for f in 0..frames.len() {
+        let (at, u) = curve.segment(f.to_f32() / fps)
+        let before = k.keys[at].is_two_handed()
+        let after = k.keys[at + 1].is_two_handed()
+        if !before && !after { continue }
+        let eased = ig.math.smoothstep(0.0, 1.0, u)
+        let weight = if before && after { 1.0 } else if before { 1.0 - eased } else { eased }
+        let posed = body.pose(frames[f])
+        let bend = posed.joints[FOREARM_L].sub(posed.joints[UPPER_ARM_L])
+        let arm = Solved.of(body, posed, frames[f], UPPER_ARM_L)
+        let _ = arm.grasp(blade, body.leg, blade.seat(body.leg, posed.joints[HAND_R], posed.globals[HAND_R]).behind(blade, body.leg), bend, ROLL)
+        for i in 0u64..3 {
+            let b = UPPER_ARM_L + i
+            frames[f].rotations[b] = frames[f].rotations[b].nlerp(arm.turns[i], weight)
+        }
+    }
+}
+
+priv fn Keyframe.is_two_handed(k: Keyframe) -> bool { k.hold is .Some(h) && h.hands == 2 }
+
+/// A blade as a hand holds it: the middle of the fist (leg lengths), where the blade points and
+/// where its edge faces.
+@derive(Copy, Eq, Show)
+pub struct Hilt { pub fist: ig.math.Vec3, pub point: ig.math.Vec3, pub edge: ig.math.Vec3 }
+
+/// The blade as the right hand of `s` holds it, its edge square to where it points.
+pub fn Blade.hilt(b: Blade, body: Body, s: Sample) -> Hilt {
+    let posed = body.pose(s)
+    b.seat(body.leg, posed.joints[HAND_R], posed.globals[HAND_R])
+}
+
+/// The blade in a right hand turned so with its wrist there, on a body with legs `leg` long.
+priv fn Blade.seat(b: Blade, leg: f32, wrist: ig.math.Vec3, turn: ig.model.Quat) -> Hilt {
+    let point = turn.rotate(b.point).normalize_or_zero()
+    let edge = turn.rotate(b.edge)
+    Hilt {
+        fist: wrist.add(turn.rotate(b.grip).scale(1.0 / leg)),
+        point,
+        edge: edge.sub(point.scale(edge.dot(point))).normalize_or_zero(),
+    }
+}
+
+/// Where the second hand closes on the hilt.
+priv fn Hilt.behind(h: Hilt, b: Blade, leg: f32) -> Hilt { Hilt { fist: h.fist.sub(h.point.scale(b.apart / leg)), ..h } }
+
+/// Where each frame's planted feet are held: between two keys that both mark a foot in contact,
+/// its ankle on the straight line from the one key's place to the other's (the same place: it
+/// does not move), turned as the on-time motion (`posed`, at `fps`) turns it.
+priv fn plants(curve: KeyCurve, body: Body, posed: [Posed], fps: f32, strength: f32) -> Vec<[Plant; 2]> {
+    let keyed: Vec<Posed> = [body.pose(k.pose) for k in curve.keys]
+    let n = posed.len()
+    let held: Vec<[Plant; 2]> = Vec.with_capacity(n)
+    let raw: Vec<[f32; 2]> = Vec.with_capacity(n)
+    for f in 0..n {
+        let (k, s) = curve.segment(f.to_f32() / fps)
+        let u = ig.math.smoothstep(0.0, 1.0, s)
+        let feet: [Plant; 2] = [Plant.FREE; 2]
+        let down: [f32; 2] = [0.0; 2]
+        for i in 0u64..2 {
+            let foot = FEET[i]
+            let is_planted = curve.keys[k].pose.contact[i] >= 0.5 && curve.keys[k + 1].pose.contact[i] >= 0.5
+                && curve.keys[k + 1].easing != .Hold
+            let ankle = if is_planted { keyed[k].joints[foot].lerp(keyed[k + 1].joints[foot], u) } else { posed[f].joints[foot] }
+            feet[i] = Plant { ankle, rotation: posed[f].globals[foot], weight: 0.0 }
+            down[i] = if is_planted { 1.0 } else { 0.0 }
+        }
+        held.push(feet)
+        raw.push(down)
+    }
+    // Take hold and let go over a frame either side, so a foot is never snatched.
+    for f in 0..n {
+        let before = if f > 0 { f - 1 } else if curve.looping { n - 1 } else { 0 }
+        let after = if f + 1 < n { f + 1 } else if curve.looping { 0 } else { f }
+        for i in 0u64..2 { held[f][i].weight = (raw[before][i] + 2.0 * raw[f][i] + raw[after][i]) * 0.25 * strength.min(1.0) }
+    }
+    held
+}
+
+/// The key as a pose on `body`, holding `blade` if it holds one.
+pub fn Keyframe.sample(k: Keyframe, body: Body, blade: Option<Blade>) -> Sample fails { Error } {
+    if k.contact.len() != 2 { fail Error { why: "`contact` is two: the left foot and the right" } }
+    let s = Sample.humanoid()
+    s.root = k.root
+    s.contact = [if k.contact[0] { 1.0 } else { 0.0 }, if k.contact[1] { 1.0 } else { 0.0 }]
+    if !k.root.is_finite() { fail Error { why: "non-finite root" } }
+    for i in 0..k.rotations.len() {
+        let name = k.rotations.names[i]
+        let angles = k.rotations.items[i]
+        let .Some(b) = bone(name) else { fail Error { why: "unknown bone `$name`" } }
+        if !angles.is_finite() { fail Error { why: "$name: non-finite angle" } }
+        s.rotations[b] = turn_z(radians(angles.z)).mul(turn_y(radians(angles.y))).mul(turn_x(radians(angles.x)))
+    }
+    for name in k.directions.names {
+        if bone(name) is .None { fail Error { why: "unknown bone `$name`" } }
+        if k.rotations.find(name) is .Some(_) { fail Error { why: "$name: both rotation and direction" } }
+    }
+    let globals: [ig.model.Quat; 25] = [ig.model.Quat.IDENTITY; 25]
+    for i in 0..BONE_COUNT {
+        let parent = if i == 0 { ig.model.Quat.IDENTITY } else { globals[PARENTS[i]] }
+        let .Some(at) = k.directions.find(BONES[i]) else {
+            globals[i] = parent.mul(s.rotations[i])
+            continue
+        }
+        let d = k.directions.items[at]
+        if !d.toward.is_finite() || d.toward.length() < 1e-4 || !d.twist.is_finite() {
+            fail Error { why: "${BONES[i]}: invalid direction" }
+        }
+        if CHAIN[i].child == NO_BONE { fail Error { why: "${BONES[i]}: no aim axis" } }
+        let axis = CHAIN[i].way.normalize_or_zero()
+        globals[i] = ig.model.Quat.from_rotation_arc(axis, d.toward).mul(turn_about(axis, radians(d.twist)))
+        s.rotations[i] = parent.conjugate().mul(globals[i])
+    }
+    k.intend(body, blade, mut s)?
+    s
+}
+
+/// Whether the key turns bone `b` itself.
+priv fn Keyframe.poses(k: Keyframe, b: u64) -> bool {
+    k.rotations.find(BONES[b]) is .Some(_) || k.directions.find(BONES[b]) is .Some(_)
+}
+
+/// Whether `v` is a direction: finite, and long enough to point somewhere.
+priv fn points(v: Option<ig.math.Vec3>) -> bool {
+    match v { .Some(v) => v.is_finite() && v.length() >= 1e-4, .None => true }
+}
+
+priv fn Keyframe.check_hold(k: Keyframe, h: Hold, blade: Option<Blade>) fails { Error } {
+    if blade is .None { fail Error { why: "`hold` needs the file's `blade`" } }
+    let fine = h.at.is_finite() && points(.Some(h.point)) && points(h.edge) && points(h.bend) && points(h.off_bend)
+    if !fine || h.hands < 1 || h.hands > 2 { fail Error { why: "`hold`: invalid point, direction or hands" } }
+    for i in 0u64..2 {
+        // The left hand is the key's own where one hand holds it.
+        if i == 0 && h.hands < 2 { continue }
+        let arm = REACHING[i]
+        let is_posed = k.poses(arm.upper) || k.poses(arm.upper + 1) || k.poses(arm.upper + 2)
+        if k.reach.find(arm.name) is .Some(_) || is_posed { fail Error { why: "${arm.name}: both holding the blade and posed" } }
+    }
+}
+
+/// What the key says by intent (`reach`, `hold`, `weight`, `look`), solved onto `s`.
+priv fn Keyframe.intend(k: Keyframe, body: Body, blade: Option<Blade>, mut s: Sample) fails { Error } {
+    if k.hold is .Some(hold) { k.check_hold(hold, blade)? }
+    for i in 0..k.reach.len() {
+        let name = k.reach.names[i]
+        let to = k.reach.items[i]
+        let .Some(limb) = std.slice.find_index(REACHING, { r => r.name == name }) else {
+            fail Error { why: "reach `$name`: not a hand or a foot" }
+        }
+        if !to.at.is_finite() || !points(to.bend) { fail Error { why: "reach `$name`: invalid point" } }
+        for b in REACHING[limb].upper..REACHING[limb].upper + 2 {
+            if k.poses(b) { fail Error { why: "${BONES[b]}: both reached for and aimed" } }
+        }
+    }
+    k.solve_limbs(body, blade, mut s)
+    if k.weight is .Some(weight) {
+        let left = k.reach.find("foot.l")
+        let right = k.reach.find("foot.r")
+        let over = ig.math.Vec3.ZERO
+        if left is .Some(l) && right is .Some(r) { over = k.reach.items[l].at.lerp(k.reach.items[r].at, weight) } else {
+            fail Error { why: "`weight` needs both feet placed with `reach`" }
+        }
+        if !(weight >= 0.0 && weight <= 1.0) || k.root.x != 0.0 || k.root.z != 0.0 {
+            fail Error { why: "`weight` is 0..1 and finds the root's x and z itself: leave them 0" }
+        }
+        for _ in 0u64..6 {
+            let com = body.pose(s).com
+            s.root = s.root.add(ig.math.vec3(over.x - com.x, 0.0, over.z - com.z))
+            k.solve_limbs(body, blade, mut s)
+        }
+    }
+    if k.look is .Some(at) {
+        if !at.is_finite() { fail Error { why: "`look`: invalid point" } }
+        for b in [NECK, HEAD] {
+            let posed = body.pose(s)
+            // The eyes sit above and ahead of the head's joint; aim from there.
+            let head = posed.globals[HEAD]
+            let eyes = posed.joints[HEAD].add(head.rotate(body.centre[HEAD]))
+            let turn = ig.model.Quat.from_rotation_arc(head.rotate(ig.math.Vec3.Z), at.sub(eyes).normalize_or(ig.math.Vec3.Z))
+            let share: f32 = if b == NECK { NECK_SHARE } else { 1.0 }
+            s.rotations[b] = posed.globals[PARENTS[b]].conjugate().mul(turn.scale(share)).mul(posed.globals[b]).normalize()
+        }
+    }
+}
+
+/// Every limb the key reaches with put where it goes, and the arms that hold the blade.
+priv fn Keyframe.solve_limbs(k: Keyframe, body: Body, blade: Option<Blade>, mut s: Sample) {
+    for i in 0..k.reach.len() {
+        for r in REACHING {
+            if r.name != k.reach.names[i] { continue }
+            let limb = Solved.of(body, body.pose(s), s, r.upper)
+            limb.reach(k.reach.items[i].at, k.reach.items[i].bend ?? r.bend)
+            limb.lay(mut s)
+        }
+    }
+    if k.hold is .Some(hold) && blade is .Some(blade) {
+        let posed = body.pose(s)
+        let arms = Arms {
+            left: Solved.of(body, posed, s, UPPER_ARM_L), right: Solved.of(body, posed, s, UPPER_ARM_R), blade, hold, leg: body.leg,
+        }
+        let point = hold.point.normalize_or_zero()
+        let edge = match hold.edge {
+            .Some(edge) => edge,
+            .None => {
+                // No edge said: the blade rolled to where the wrists that hold it bend least.
+                let across = point.cross(if point.y.abs() < 0.9 { ig.math.Vec3.UP } else { ig.math.Vec3.Z }).normalize_or_zero()
+                let by = easiest(std.f32.PI, 0.0, { by => arms.closed(turn_about(point, by).rotate(across)).1 })
+                turn_about(point, by).rotate(across)
+            }
+        }
+        let closed = arms.closed(edge).0
+        closed.right.lay(mut s)
+        if hold.hands == 2 { closed.left.lay(mut s) }
+    }
+}
+
+/// Two arms about to close on a blade.
+@derive(Copy)
+priv struct Arms { left: Solved, right: Solved, blade: Blade, hold: Hold, leg: f32 }
+
+/// The fists closed on it with its edge facing `edge`, and how far the wrists then bend, radians.
+priv fn Arms.closed(a: Arms, edge: ig.math.Vec3) -> (Arms, f32) {
+    let out = a
+    let hilt = Hilt { fist: a.hold.at, point: a.hold.point.normalize_or_zero(), edge }
+    let bent = out.right.grasp(a.blade, a.leg, hilt, a.hold.bend ?? REACHING[1].bend, 0.0)
+    if a.hold.hands == 2 {
+        let held = a.blade.seat(a.leg, out.right.joints().1, out.right.globals()[2]).behind(a.blade, a.leg)
+        bent += out.left.grasp(a.blade, a.leg, held, a.hold.off_bend ?? REACHING[0].bend, ROLL)
+    }
+    (out, bent)
+}
+
+/// A limb of a posed body being solved: its upper bone, how that bone's parent is turned and where
+/// its root joint is, its three bones' rotations (each relative to its parent) and where the middle
+/// joint and the end hang from the ones before.
+@derive(Copy)
+priv struct Solved {
+    upper: u64
+    base: ig.model.Quat
+    root: ig.math.Vec3
+    turns: [ig.model.Quat; 3]
+    to_middle: ig.math.Vec3
+    to_end: ig.math.Vec3
+}
+
+priv fn Solved.of(body: Body, posed: Posed, s: Sample, upper: u64) -> Solved {
+    Solved {
+        upper, base: posed.globals[PARENTS[upper]], root: posed.joints[upper],
+        turns: [s.rotations[upper], s.rotations[upper + 1], s.rotations[upper + 2]],
+        to_middle: body.offsets[upper + 1], to_end: body.offsets[upper + 2],
+    }
+}
+
+priv fn Solved.lay(l: Solved, mut s: Sample) { for i in 0u64..3 { s.rotations[l.upper + i] = l.turns[i] } }
+
+/// Its bones' model-space rotations.
+@inline
+priv fn Solved.globals(l: Solved) -> [ig.model.Quat; 3] {
+    let up = l.base.mul(l.turns[0])
+    let low = up.mul(l.turns[1])
+    [up, low, low.mul(l.turns[2])]
+}
+
+/// Its middle joint and its end, model space.
+@inline
+priv fn Solved.joints(l: Solved) -> (ig.math.Vec3, ig.math.Vec3) {
+    let g = l.globals()
+    let middle = l.root.add(g[0].rotate(l.to_middle))
+    (middle, middle.add(g[1].rotate(l.to_end)))
+}
+
+/// Put its end's joint `at` a point, its middle joint pointing along `bend`; the end keeps its
+/// model-space rotation.
+priv fn Solved.reach(mut l: Solved, at: ig.math.Vec3, bend: ig.math.Vec3) {
+    let a = l.root
+    let g = l.globals()
+    let (b, c) = l.joints()
+    let (turn_upper, turn_lower) = two_bone(a, b, c, at, bend)
+    let up = turn_upper.mul(g[0])
+    let low = turn_lower.mul(g[1])
+    // Swing the middle joint round the line from the limb's root to its end until it points
+    // along `bend`.
+    let knee = a.add(up.rotate(l.to_middle))
+    let tip = knee.add(low.rotate(l.to_end))
+    let line = tip.sub(a).normalize_or_zero()
+    let out = knee.sub(a)
+    let now = out.sub(line.scale(out.dot(line)))
+    let want = bend.sub(line.scale(bend.dot(line)))
+    if line.length() > 0.5 && now.length() > 1e-4 && want.length() > 1e-4 {
+        let swing = turn_about(line, ig.math.atan2(now.cross(want).dot(line), now.dot(want)))
+        up = swing.mul(up)
+        low = swing.mul(low)
+    }
+    l.turns = [
+        l.base.conjugate().mul(up).normalize(), up.conjugate().mul(low).normalize(), low.conjugate().mul(g[2]).normalize(),
+    ]
+}
+
+/// Close the hand at its end (the right, or the left, whose seat is the right's mirrored) on `blade`,
+/// held as `hilt` says (`point` unit), the elbow pointing along `bend`. The fist is rolled round the
+/// hilt, up to `roll` radians either way from where the edge puts it, to where its wrist bends least
+/// (a second hand's roll is its own, the edge being the first's). Returns how far the wrist then
+/// bends, radians.
+priv fn Solved.grasp(mut l: Solved, blade: Blade, leg: f32, hilt: Hilt, bend: ig.math.Vec3, roll: f32) -> f32 {
+    let is_left = l.upper == UPPER_ARM_L
+    let grip = (if is_left { blade.grip.mirror_x() } else { blade.grip }).scale(1.0 / leg)
+    let point = (if is_left { blade.point.mirror_x() } else { blade.point }).normalize_or_zero()
+    let edge = if is_left { blade.edge.mirror_x() } else { blade.edge }
+    // The hand's turn with the blade along the hilt, then rolled about it until the edge faces its way.
+    let aimed = ig.model.Quat.from_rotation_arc(point, hilt.point)
+    let from = square_to(hilt.point, aimed.rotate(edge), ig.math.Vec3.UP)
+    let to = square_to(hilt.point, hilt.edge, ig.math.Vec3.UP)
+    let turned = turn_about(hilt.point, ig.math.atan2(from.cross(to).dot(hilt.point), from.dot(to))).mul(aimed)
+    let seat = Seat { turned, grip, hilt, bend, along: if is_left { LEFT } else { RIGHT } }
+    let arm = l
+    let by: f32 = if roll > 0.0 {
+        easiest(roll, 0.02, { by =>
+            let tried = arm
+            tried.place(seat, by)
+        })
+    } else { 0.0 }
+    l.place(seat, by)
+}
+
+/// How a hand sits on a hilt: its turn with the edge as asked, the middle of its fist from its
+/// joint, the way its elbow goes, and the way it points itself.
+@derive(Copy)
+priv struct Seat { turned: ig.model.Quat, grip: ig.math.Vec3, hilt: Hilt, bend: ig.math.Vec3, along: ig.math.Vec3 }
+
+/// The hand turned so and rolled `by`, its wrist where that puts it, the arm solved to it: how far
+/// the wrist bends.
+priv fn Solved.place(mut l: Solved, seat: Seat, by: f32) -> f32 {
+    let turn = turn_about(seat.hilt.point, by).mul(seat.turned)
+    l.turns[2] = l.globals()[1].conjugate().mul(turn).normalize()
+    l.reach(seat.hilt.fist.sub(turn.rotate(seat.grip)), seat.bend)
+    let (elbow, wrist) = l.joints()
+    let forearm = wrist.sub(elbow).normalize_or_zero()
+    ig.math.acos(forearm.dot(l.globals()[2].rotate(seat.along)).clamp(-1.0, 1.0))
+}
+
+/// The roll within `span` radians either way that `cost` likes best, a roll of `by` costing
+/// `near` times `by` more (of two as good, the smaller): the best of [[ROLLS]] steps each way,
+/// then the bottom of that dip, so that it moves smoothly from frame to frame.
+priv fn easiest(span: f32, near: f32, cost: f32 -> f32) -> f32 {
+    let step = span / ROLLS.to_f32()
+    let best: f32 = 0.0
+    let least = std.f32.INFINITY
+    for i in -ROLLS..=ROLLS {
+        let by = step * i.to_f32()
+        let c = cost(by) + near * by.abs()
+        if c < least {
+            best = by
+            least = c
+        }
+    }
+    let low = (best - step).max(-span)
+    let high = (best + step).min(span)
+    for _ in 0u64..12 {
+        let a = low + (high - low) / 3.0
+        let b = high - (high - low) / 3.0
+        if cost(a) + near * a.abs() < cost(b) + near * b.abs() { high = b } else { low = a }
+    }
+    0.5 * (low + high)
+}

@@ -1,0 +1,142 @@
+/// Every client's view of a state tick, built over cores: what `ig.kernel.Replication` cuts, on as many threads of
+/// the pool as the work warrants.
+///
+/// The pool is `std.tasks.PoolTasks`, which a server provides once around everything it runs. Its threads are made
+/// once and parked between batches, the thread that builds works through every batch with them, and tasks are claimed
+/// one at a time, so a thread the machine does not run holds back at most the task it claimed. What is decided here
+/// is how many of them a build wakes: none for a village's few views, all of them for a battle's, by what this
+/// world's views have been costing ([[Views]], measured on every build).
+///
+/// The bytes never depend on it: a view is cut from its world, its viewer and what was kept for that viewer, whoever
+/// cuts it.
+namespace ig.host
+
+/// The work a step must be expected to leave for others (all of it but its longest task, which the building thread may
+/// as well run) for each thread woken to help with it (ns).
+///
+/// Waking a sleeping thread is not free, and neither is the work it then takes. Measured on a 16-core virtual
+/// machine, a batch every tick: a wake took the caller about 20 µs, the thread came to the batch 60 µs after it (90
+/// µs one time in ten), and the pair cost about 30 µs of CPU; and work spread over cores woken for it cost more CPU
+/// than the same work on one. A server with 4.5 ms of work a tick took 36 % of a core and a 4.9 ms tick on one
+/// thread; with a grain of 3 ms, 38 % and 3.0 ms; of 2 ms, 42 % and 2.7 ms; of 1.5 ms, 44 % and 2.3 ms; of 1 ms, 51 %
+/// and 2.0 ms; of 0.5 ms, 60 % and 2.0 ms still. So a millisecond: the largest share that cost the tick nothing.
+pub const GRAIN: u64 = 1_000_000
+
+/// What one step's tasks have been costing (ns): moving averages of the time one took, and of the longest of a build. 0
+/// until a build was measured, which so runs on its caller.
+@derive(Copy, Default, Eq, Show)
+priv struct Site { cost: u64 = 0, longest: u64 = 0 }
+
+/// What one world's views have been costing, step by step: what says how many threads each step of the next build is
+/// worth waking.
+@derive(Copy, Default, Eq, Show)
+pub struct Views {
+    priv shared: Site = Site {}
+    priv views: Site = Site {}
+}
+
+/// What one [[Views.build]] took (ns). `prepare`, `shared` and `views` are its steps from their start to their end,
+/// which the calling thread waits for: the world brought up, what each side sees worked out, every viewer's snapshot
+/// cut and its signals picked.
+@derive(Eq, Show)
+pub struct Built {
+    prepare: u64
+    shared: u64
+    views: u64
+    /// What the sides and what the viewers cost all threads together: what one would have taken.
+    shared_work: u64
+    work: u64
+    /// The longest a viewer waited for a thread to take it up, once the sides were done.
+    wait: u64
+    /// The threads woken to help the calling one with the viewers.
+    helpers: u64
+    /// How long each thread was on the build: the calling one first, then those that came to its help, by their
+    /// number. One nobody woke, or that found nothing left, is not named.
+    threads: Vec<Busy>
+}
+
+/// The thread of number `thread` (`std.perf.thread_id`: the same from build to build) was on a build for `took` ns.
+@derive(Copy, Eq, Show)
+pub struct Busy { thread: u64, took: u64 }
+
+/// How many of a pool's `width` threads, the calling one among them, to wake for `n` tasks: one for every [[GRAIN]]
+/// expected beside the longest task, and at most one a task beyond the calling thread's.
+priv fn helpers_for(s: Site, n: u64, width: u64) -> u64 {
+    if n < 2 || width < 2 { return 0 }
+    std.num.min(std.num.min(n, width) - 1, s.cost.saturating_mul(n).saturating_sub(s.longest) / GRAIN)
+}
+
+/// `n` tasks cost `work` together, and `longest` the longest of them.
+priv fn measure(mut s: Site, n: u64, work: u64, longest: u64) {
+    if n == 0 { return }
+    s.cost = toward(s.cost, work / n)
+    s.longest = toward(s.longest, longest)
+}
+
+/// A quarter of the way from `was` to a new measure: steady over a noisy tick, and following a load that changed
+/// within a few builds.
+priv fn toward(was: u64, sample: u64) -> u64 {
+    std.num.max(if was == 0 { sample } else { was - was / 4 + sample / 4 }, 1)
+}
+
+/// `ig.kernel.Replication.build` with as many threads as each of its steps warrants: every viewer that is due made its
+/// snapshot of `w`, and its signals out of `batches`.
+pub fn Views.build<
+    V: ig.kernel.Viewing<S> + std.Storable + std.Shareable, S: ig.kernel.Columns + std.Storable + std.Shareable,
+    C: std.Storable
+>(
+    mut v: Views, game: ig.kernel.Game<S, C>, mut r: ig.kernel.Replication, viewing: V, mut w: ig.kernel.World<S>,
+    mut viewers: [ig.kernel.Viewer], batches: [ig.kernel.Signals],
+) -> Built needs { std.tasks.Tasks, std.sys.Clock } {
+    let width = std.tasks.Tasks.width()
+    let due: u64 = 0
+    for viewer in viewers { if viewer.due { due += 1 } }
+
+    let began = std.sys.Clock.now()
+    let sides = r.prepare(game, viewing, mut w, mut viewers)
+    let prepared = std.sys.Clock.now()
+    provide { Helped(helpers_for(v.shared, sides, width) + 1) } { r.look(viewing, w) }
+    let looked = std.sys.Clock.now()
+    let helpers = helpers_for(v.views, due, width)
+    provide { Helped(helpers + 1) } { r.see(viewing, w, mut viewers, batches) }
+    let ended = std.sys.Clock.now()
+
+    let built = Built {
+        prepare: prepared - began, shared: looked - prepared, views: ended - looked, shared_work: 0, work: 0, wait: 0,
+        helpers, threads: [Busy { thread: std.perf.thread_id(), took: prepared - began }],
+    }
+    let (longest_side, longest_view): (u64, u64) = (0, 0)
+    for side in r.sides() {
+        built.shared_work += side.spent.took
+        longest_side = std.num.max(longest_side, side.spent.took)
+        built.busy(side.spent)
+    }
+    for viewer in viewers {
+        if !viewer.due { continue }
+        built.work += viewer.spent.took
+        longest_view = std.num.max(longest_view, viewer.spent.took)
+        built.wait = std.num.max(built.wait, viewer.spent.from.saturating_sub(looked))
+        built.busy(viewer.spent)
+    }
+    measure(mut v.shared, sides, built.shared_work, longest_side)
+    measure(mut v.views, due, built.work, longest_view)
+    built
+}
+
+/// A task of the build was `spent`.
+priv fn Built.busy(mut b: Built, spent: ig.kernel.Spent) {
+    if spent.took == 0 { return }
+    let at: u64 = 0
+    while at < b.threads.len() && b.threads[at].thread != spent.thread
+        && (at == 0 || b.threads[at].thread < spent.thread) { at += 1 }
+    if at == b.threads.len() || b.threads[at].thread != spent.thread {
+        let _ = try b.threads.insert(at, Busy { thread: spent.thread, took: 0 })
+    }
+    b.threads[at].took += spent.took
+}
+
+/// The pool, each batch given at most `most` of its threads.
+priv layer Helped(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { most }
+    ..
+}

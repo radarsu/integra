@@ -1,0 +1,185 @@
+/// Everything whose bits end up in a baked asset or in the simulation, against the Rust engine it
+/// was ported from: one hash per part, over the same inputs. `oracle/model` prints them.
+namespace ig.model
+
+/// Hashed as the oracle hashes them: every number's bits, every NaN alike.
+priv trait Hashed {
+    fn f(mut h: Self, x: f32)
+    fn v(mut h: Self, v: ig.math.Vec3)
+    fn q(mut h: Self, q: Quat)
+}
+
+impl Hashed for ig.math.Fnv64 {
+    fn f(mut h: ig.math.Fnv64, x: f32) { h.write_u64(if x.is_nan() { 0x7fc0_0000 } else { x.to_bits().to_u64() }) }
+    fn v(mut h: ig.math.Fnv64, v: ig.math.Vec3) { for x in v.to_array() { h.f(x) } }
+    fn q(mut h: ig.math.Fnv64, q: Quat) { for x in [q.x, q.y, q.z, q.w] { h.f(x) } }
+}
+
+priv fn vector(mut r: ig.math.Rng) -> ig.math.Vec3 {
+    let x = r.range(-1.0, 1.0)
+    let y = r.range(-1.0, 1.0)
+    ig.math.vec3(x, y, r.range(-1.0, 1.0))
+}
+
+priv fn quat(mut r: ig.math.Rng) -> Quat {
+    let p = vector(mut r)
+    Quat { x: p.x, y: p.y, z: p.z, w: r.range(-1.0, 1.0) }
+}
+
+test "rotations and rigid transforms" {
+    let h = ig.math.Fnv64 {}
+    let r = ig.math.Rng.seeded(5)
+    let scales: [f32; 5] = [1.0, 1e-3, 1e-7, 40.0, 1e19]
+    for i in 0u64..60_000 {
+        let scale = scales[i % 5]
+        let raw = quat(mut r)
+        let a = raw.normalize()
+        let b = match i % 4 {
+            0 => Quat { x: -a.x, y: -a.y, z: -a.z, w: -a.w },
+            1 => a.nlerp(quat(mut r).normalize(), 0.01),
+            _ => quat(mut r).normalize(),
+        }
+        // Angles past 2^29 are the C library's own (and mean nothing).
+        let turn = scale.min(1000.0)
+        let angle = r.range(-9.0, 9.0) * turn
+        let p = vector(mut r).scale(scale)
+        let axis = vector(mut r).normalize_or(ig.math.Vec3.UP)
+        let t = r.range(-2.5, 2.5)
+        let small = p.scale(turn / scale)
+        let aim = vector(mut r)
+        let near = vector(mut r)
+        for x in [
+            a,
+            Quat.from_axis_angle(axis, angle),
+            Quat.from_euler(angle, t, small.x),
+            a.mul(b),
+            raw.mul(b),
+            a.nlerp(b, t),
+            a.slerp(b, t.abs() * 0.4),
+            a.scale(t),
+            a.nlerp(Quat.IDENTITY, 0.999).scale(t),
+            a.twist(axis),
+            Quat.from_scaled_axis(small),
+            Quat.from_rotation_arc(p, aim),
+            Quat.from_rotation_arc(p, p.neg().add(near.scale(scale * 1e-4)).scale(0.7)),
+            Quat.from_rotation_arc(p, p.neg()),
+        ] { h.q(x) }
+        h.f(a.angle())
+        h.v(a.to_scaled_axis())
+        h.v(raw.to_scaled_axis())
+        h.v(a.rotate(p))
+        let rigid = Rigid { rotation: a, translation: p }
+        for x in rigid.inverse().to_array() { h.f(x) }
+        for x in rigid.then(Rigid { rotation: b, translation: axis }).to_array() { h.f(x) }
+        let m = rigid.to_mat4()
+        for c in [m.x, m.y, m.z, m.w] { h.q(Quat { x: c.x, y: c.y, z: c.z, w: c.w }) }
+        let s = SoaQuat {}
+        let o = SoaQuat {}
+        let ends = [(a, b), (b, a), (raw, a), (Quat { w: 0.0 }, b)]
+        for lane in 0u64..4 {
+            s.set(lane, ends[lane].0)
+            o.set(lane, ends[lane].1)
+        }
+        let blend = s.nlerp(o, if i % 7 == 0 { 0.0 } else { t })
+        for lane in 0u64..4 { h.q(blend.get(lane)) }
+    }
+    for i in 0u64..60_000 {
+        let word = r.next_u64()
+        let k = i % 3
+        let from = ig.math.Vec3.ZERO.with_axis(k, spread(word, i))
+        let to = ig.math.Vec3.ZERO.with_axis(k, -spread(word >> 32, i))
+        h.q(Quat.from_rotation_arc(from, to.with_axis((k + 1 + (word >> 63)) % 3, spread(r.next_u64(), i) * 1e-18)))
+    }
+    assert h.hash == 0xc1f8_c2ef_359c_87ab
+}
+
+/// A positive float over the whole range of magnitudes.
+priv fn spread(word: u64, i: u64) -> f32 {
+    std.f32.from_bits((word & 0x3fff_ffff).to_u32() + 0x2000_0000 - (i % 3).to_u32() * 0x0800_0000)
+}
+
+/// `width`×`height` RGBA8: ramps, noise by areas, and flat stretches.
+priv fn picture(mut r: ig.math.Rng, width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..height {
+        for x in 0..width {
+            let noisy = (x / 16 + y / 16) % 3 == 0
+            for c in 0u32..4 {
+                let ramp = (x * (c + 1) + y * 3) / 2 % 256
+                let noise = if noisy { r.below(24 + c * 40) } else { 0 }
+                out.push(if (x / 32) % 4 == 3 { (40 * c).to_u8() } else { (ramp + noise).to_u8() })
+            }
+        }
+    }
+    out
+}
+
+priv const SIZES: [(u32, u32); 6] = [(1, 1), (3, 5), (8, 8), (37, 21), (200, 130), (300, 257)]
+
+test "deflate writes miniz's bytes" {
+    let r = ig.math.Rng.seeded(11)
+    let h = ig.math.Fnv64 {}
+    let kinds: [(u64, u32); 10] = [
+        (0, 1), (1, 9), (40, 3), (47, 2), (300, 4), (5000, 256), (120_000, 256), (200_000, 3), (300_000, 40),
+        (70_000, 1),
+    ]
+    for (n, range) in kinds {
+        let bytes: Vec<u8> = []
+        while bytes.len() < n {
+            if bytes.len() > 500 && r.below(60) == 0 {
+                let length = 3 + r.below(400).to_u64()
+                let from = r.below((bytes.len() - 450).to_u32()).to_u64()
+                for k in 0..std.num.min(length, n - bytes.len()) { bytes.push(bytes[from + k]) }
+            } else {
+                bytes.push(r.below(range).to_u8())
+            }
+        }
+        let small = deflate(bytes.view_of())
+        assert inflate(small.view_of())? == bytes
+        h.write_u64(ig.math.fnv64(bytes.view_of()))
+        h.write_u64(ig.math.fnv64(small.view_of()))
+    }
+    assert h.hash == 0xd204_e3e4_4b92_c942
+}
+
+test "PNGs are the png crate's bytes, and read back" {
+    let r = ig.math.Rng.seeded(12)
+    let h = ig.math.Fnv64 {}
+    for (width, height) in SIZES {
+        let p = picture(mut r, width, height)
+        let gray: Vec<u8> = Vec.from_fn((width * height).to_u64(), { i => p[i * 4 + 3] })
+        let colour = encode_png(width, height, 4, p.view_of())
+        let single = encode_png(width, height, 1, gray.view_of())
+        assert decode_image(colour.view_of())? == Image { width, height, rgba: p }
+        let back = decode_image(single.view_of())?
+        for i in 0..gray.len() { assert back.rgba[i * 4 + 1] == gray[i] && back.rgba[i * 4 + 3] == 255 }
+        h.write_u64(ig.math.fnv64(colour.view_of()))
+        h.write_u64(ig.math.fnv64(single.view_of()))
+    }
+    assert h.hash == 0xc2bb_c34e_3796_96ef
+}
+
+test "JPEGs are jpeg-encoder's bytes, and decode to jpeg-decoder's" {
+    let r = ig.math.Rng.seeded(13)
+    let h = ig.math.Fnv64 {}
+    for (width, height) in SIZES {
+        let p = picture(mut r, width, height)
+        for quality in [30u32, 92, 95] {
+            let bytes = encode_jpeg(width, height, p.view_of(), quality)
+            h.write_u64(ig.math.fnv64(bytes.view_of()))
+            h.write_u64(ig.math.fnv64(decode_image(bytes.view_of())?.rgba.view_of()))
+        }
+    }
+    assert h.hash == 0x757a_c8af_8876_e06a
+}
+
+test "JPEGs of every sampling, baseline and progressive, decode to jpeg-decoder's" {
+    provide { std.sys.SystemFs } {
+        let h = ig.math.Fnv64 {}
+        for name in ["420", "422-progressive", "440", "411-progressive"] {
+            let bytes = std.sys.Fs.read("model/fixtures/$name.jpg")?
+            h.write_u64(ig.math.fnv64(decode_image(bytes)?.rgba.view_of()))
+        }
+        assert h.hash == 0x49f0_652d_8cef_1852
+    }
+}

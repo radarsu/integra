@@ -1,0 +1,290 @@
+/// Recording: every tick of a partition goes into a run (`ig.host.Recorder`), written on a thread of its own.
+///
+/// What is on its way there is bounded at [[RECORDING_QUEUE]] of play. A disk further behind than that ends the run
+/// where it got to, and the next one starts, once everything handed over is written, from the state at that tick: a run
+/// never has missing ticks, and play never waits for the disk. A disk that fails stops the recording for good.
+///
+/// A partition's first run goes to its own directory; each later one of the session beside it as `<name>@<tick>`
+/// (resumed after the disk fell behind, or hosted again after it was let go), numbered on (`<name>@<tick>-2`...) should
+/// one already start there. Beside a run's own files, `accounts.jsonl` says whose each actor is.
+namespace ig.server
+
+/// How much play may be on its way to the disk, in seconds.
+pub const RECORDING_QUEUE: u64 = 10
+priv const NOTE: str = "integra-server session"
+/// The kept episodes of a run, one JSON a line, and what happened in each (`<id>.jsonl`, as its chronicler wrote it).
+pub const EPISODES_FILE: str = "episodes.jsonl"
+pub const CHRONICLES_DIR: str = "episodes"
+
+/// Something on its way to the [[Archivist]], of the recording numbered so.
+pub enum Reeling {
+    /// A run begins, of the partition recorded at `base`; `accounts` are the lines so far.
+    Begin { reel: u64, base: str, start: ig.host.RunStart, accounts: Vec<str> }
+    Tick { reel: u64, tick: ig.host.RecordedTick }
+    Account { reel: u64, line: str }
+    /// A line of the run's kept episodes, after the ticks it replays from, and what happened in it.
+    Episode { reel: u64, id: u64, line: str, chronicle: Vec<str> }
+    /// The run ends where it got to, or at `last`.
+    End { reel: u64, last: Option<ig.host.Taken> }
+}
+
+/// How it gets on.
+pub enum Reeled {
+    /// The run being written is in `dir`.
+    Began { reel: u64, dir: str }
+    Wrote { reel: u64, ticks: u64 }
+    Ended { reel: u64 }
+    Failed { reel: u64, why: str }
+}
+
+/// A partition being recorded, as the simulation sees it.
+pub struct Reel {
+    pub id: u64
+    priv base: str
+    priv capture: ig.host.Capture
+    priv state: ReelState = .Writing
+    /// Ticks handed over and not written, and how many may be.
+    priv waiting: u64 = 0
+    priv most: u64
+    /// The last tick handed over.
+    priv last: u64
+    /// Every account line so far, so that each run says who played whom.
+    priv accounts: Vec<str> = []
+    /// The run being written, once it is.
+    pub dir: Option<str> = .None
+    /// The ticks before it that were not recorded, until its place is known and they are said.
+    priv missed: Option<(u64, u64)> = .None
+    /// Taken, not handed over yet.
+    pub out: Vec<Reeling> = []
+    pub log: Vec<str> = []
+}
+
+priv enum ReelState {
+    Writing
+    /// The disk fell behind: what was handed over is still being written, or it no longer is.
+    Behind
+    Drained
+    Stopped
+}
+
+/// Record `w` from now on as a run of the partition recorded at `base`.
+pub fn Reel.start<S: ig.kernel.Columns + std.Storable, C>(
+    id: u64, base: str, game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, build: ig.host.Build, seed: u64
+) -> Reel {
+    let every = ig.host.snapshot_every(game)
+    let (capture, start) = ig.host.Capture.start(
+        game, w, build, if w.tick == 0 { .Some(seed) } else { .None }, every, NOTE
+    )
+    Reel {
+        id, base: base.clone(), capture, last: w.tick, most: RECORDING_QUEUE * game.tick_hz.to_u64(),
+        out: [.Begin { reel: id, base: base.clone(), start, accounts: [] }],
+    }
+}
+
+/// Whether the tick that just made `w` is to be recorded ([[Reel.record]]). While no run is being written, the next
+/// one begins at `w` once the last has ended.
+pub fn Reel.is_ready<S: ig.kernel.Columns + std.Storable, C>(
+    mut r: Reel, game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, build: ig.host.Build
+) -> bool {
+    match r.state {
+        .Writing => true,
+        .Drained => {
+            let (capture, start) = ig.host.Capture.start(game, w, build, .None, ig.host.snapshot_every(game), NOTE)
+            r.missed = .Some((r.last + 1, w.tick))
+            r.capture = capture
+            r.out.push(.Begin { reel: r.id, base: r.base.clone(), start, accounts: r.accounts.clone() })
+            r.state = .Writing
+            r.last = w.tick
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The tick `input` stepped to `after`, whose hash is `hash`, into the run being written. With `journal`, the same tick
+/// for a stored world's journal: its bytes are made once.
+pub fn Reel.record<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire>(
+    mut r: Reel, input: ig.kernel.TickInput<C>, after: ig.kernel.World<S>, hash: ig.kernel.StateHash, journal: bool
+) -> Option<ig.host.JournalTick> {
+    let tick = r.capture.tick(input, after, hash)
+    let journaled = if journal { .Some(tick.journaled()) } else { .None }
+    if r.waiting >= r.most {
+        r.log.push(
+            "recording of `${name_at(r.base)}` paused after tick ${r.last}: the disk fell $RECORDING_QUEUE s behind (${r.dir ?? r.base} ends there); a new run starts once it catches up"
+        )
+        r.out.push(.End { reel: r.id, last: .None })
+        r.state = .Behind
+        return journaled
+    }
+    r.waiting += 1
+    r.last = after.tick
+    r.out.push(.Tick { reel: r.id, tick })
+    journaled
+}
+
+/// Where the run being written is, as JSON.
+fn Reel.said_dir(r: Reel) -> std.json.Value { match r.dir { .Some(dir) => ig.kernel.json_str(dir), .None => .Null } }
+
+/// The run being written, if one is: where it is, or [[unplaced]] as long as the disk has not said.
+pub fn Reel.run(r: Reel) -> Option<str> {
+    if !r.is_writing() { return .None }
+    .Some(match r.dir { .Some(dir) => dir.clone(), .None => unplaced(r.id) })
+}
+
+/// What stands for the place of reel `reel`'s run until it is known; and whether `run` is that.
+pub fn unplaced(reel: u64) -> str { "$REEL$reel" }
+pub fn is_unplaced(run: str) -> bool { run.starts_with(REEL) }
+priv const REEL: str = "reel "
+
+/// Whether a run is being written.
+pub fn Reel.is_writing(r: Reel) -> bool { r.state is .Writing }
+
+/// `actor` is `account`'s from `tick` on, playing its character `character`.
+pub fn Reel.account(mut r: Reel, tick: u64, actor: ig.kernel.ActorId, account: str, character: str) {
+    let line = ig.kernel.json_text(ig.kernel.json_object([
+        ("tick", std.json.Value.from_u64(tick)), ("actor", std.json.Value.from_u64(actor.raw.to_u64())),
+        ("account", ig.kernel.json_str(account)), ("character", ig.kernel.json_str(character)),
+    ]))
+    r.accounts.push(line.clone())
+    if r.is_writing() { r.out.push(.Account { reel: r.id, line }) }
+}
+
+/// Keep episode `id` with the run being written: its line, and what happened in it. False if none is.
+pub fn Reel.episode(mut r: Reel, id: u64, move line: str, move chronicle: Vec<str>) -> bool {
+    if !r.is_writing() { return false }
+    r.out.push(.Episode { reel: r.id, id, line, chronicle })
+    true
+}
+
+/// The recording is over, `w` its last state.
+pub fn Reel.finish<S: ig.kernel.Columns + std.Storable>(mut r: Reel, w: ig.kernel.World<S>) {
+    if r.is_writing() { r.out.push(.End { reel: r.id, last: .Some(r.capture.end(w)) }) }
+    r.state = .Stopped
+}
+
+pub fn Reel.heard(mut r: Reel, said: Reeled) {
+    match said {
+        .Began { dir, .. } => {
+            r.dir = .Some(dir.clone())
+            if std.mem.take(mut r.missed) is .Some((from, to)) {
+                r.log.push("recording of `${name_at(r.base)}` resumed in $dir (ticks $from..=$to were not recorded)")
+            }
+        },
+        .Wrote { ticks, .. } => r.waiting -= std.num.min(ticks, r.waiting),
+        .Ended { .. } => if r.state is .Behind {
+            r.state = .Drained
+            r.waiting = 0
+            r.dir = .None
+        },
+        .Failed { .. } => {
+            r.state = .Stopped
+            r.dir = .None
+        },
+    }
+}
+
+/// The last part of a path.
+fn name_at(path: str) -> str {
+    match (try std.text.rsplit_once(path, "/")) { .Ok(at) => at.after.clone(), .Err(_) => path.clone() }
+}
+
+/// Writes every partition's run.
+pub struct Archivist { priv runs: Vec<Shooting> = [] }
+
+pub fn Archivist.new() -> Archivist { Archivist {} }
+
+priv struct Shooting { reel: u64, tick_hz: u32, recorder: ig.host.Recorder, accounts: str, ticks: u64 }
+
+/// Write `what`, and say how it went: a run that failed is let go of, what comes of it after dropped.
+pub fn Archivist.write(mut a: Archivist, move what: Reeling) -> Option<Reeled> needs { std.sys.Fs } {
+    let reel = match what {
+        .Begin { reel, .. } | .Tick { reel, .. } | .Account { reel, .. } | .Episode { reel, .. } | .End { reel, .. } => reel,
+    }
+    match (try a.put(what)) {
+        .Ok(said) => said,
+        .Err(why) => {
+            a.runs.retain { run => run.reel != reel }
+            .Some(.Failed { reel, why: "$why" })
+        },
+    }
+}
+
+priv fn Archivist.put(mut a: Archivist, move what: Reeling) -> Option<Reeled> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if what is .Begin { reel, base, start, accounts } {
+        let dir = run_dir(base, start.manifest.start_tick)?
+        let run = Shooting {
+            reel, tick_hz: start.manifest.tick_hz, recorder: ig.host.Recorder.create(dir, start)?, accounts: "", ticks: 0
+        }
+        for line in accounts { run.accounts.push("$line\n") }
+        run.put_accounts()?
+        a.runs.push(run)
+        return .Some(.Began { reel, dir })
+    }
+    match what {
+        .Tick { reel, tick } => {
+            let .Some(i) = a.run_of(reel) else { return .None }
+            a.runs[i].recorder.write(tick)?
+            a.runs[i].ticks += 1
+            if a.runs[i].ticks % a.runs[i].tick_hz.to_u64() == 0 {
+                a.runs[i].recorder.flush()?
+                a.runs[i].put_accounts()?
+            }
+            .Some(.Wrote { reel, ticks: 1 })
+        },
+        .Account { reel, line } => {
+            if a.run_of(reel) is .Some(i) { a.runs[i].accounts.push("$line\n") }
+            .None
+        },
+        .Episode { reel, id, line, chronicle } => {
+            let .Some(i) = a.run_of(reel) else { return .None }
+            // What it replays from and what happened in it first, so whoever finds it finds them.
+            a.runs[i].recorder.flush()?
+            let dir = a.runs[i].recorder.dir.clone()
+            if chronicle.len() > 0 {
+                let lines = std.path.join(dir, CHRONICLES_DIR)
+                std.sys.Fs.make_dir_all(lines)?
+                let text: str = ""
+                for one in chronicle { text.push("$one\n") }
+                overwrite(std.path.join(lines, "$id.jsonl"), std.bytes.of_str(text))?
+            }
+            append(std.path.join(dir, EPISODES_FILE), std.bytes.of_str("$line\n"))?
+            .None
+        },
+        .End { reel, last } => {
+            let .Some(i) = a.run_of(reel) else { return .Some(.Ended { reel }) }
+            a.runs[i].put_accounts()?
+            match last { .Some(at) => a.runs[i].recorder.finish(at)?, .None => a.runs[i].recorder.flush()? }
+            a.runs.retain { run => run.reel != reel }
+            .Some(.Ended { reel })
+        },
+        .Begin { .. } => .None,
+    }
+}
+
+priv fn Archivist.run_of(a: Archivist, reel: u64) -> Option<u64> {
+    for i in 0..a.runs.len() { if a.runs[i].reel == reel { return .Some(i) } }
+    .None
+}
+
+/// Everything there is is on its way to the disk.
+pub fn Archivist.flush(mut a: Archivist) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..a.runs.len() {
+        a.runs[i].recorder.flush()?
+        a.runs[i].put_accounts()?
+    }
+}
+
+priv fn Shooting.put_accounts(mut run: Shooting) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append(std.path.join(run.recorder.dir, "accounts.jsonl"), std.bytes.of_str(run.accounts))?
+    run.accounts.clear()
+}
+
+/// Where a run that starts at `tick` of the partition recorded at `base` goes.
+priv fn run_dir(base: str, tick: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(base)? { return base.clone() }
+    let first = "$base@$tick"
+    if !std.sys.Fs.exists(first)? { return first }
+    let n: u64 = 2
+    while std.sys.Fs.exists("$first-$n")? { n += 1 }
+    "$first-$n"
+}

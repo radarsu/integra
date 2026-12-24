@@ -1,0 +1,439 @@
+/// Every link of a member of the fleet with its socket, in one loop: those it dials, those that come in, and the
+/// two halves of one within the process.
+///
+/// One thread owns a [[Links]] and turns it round:
+///
+/// ```text
+/// let links = Links.open(key)?
+/// let port = links.listen(at, PEER_LINK)?
+/// let plane = links.dial(control, CONTROL_LINK)
+/// let heard = LinkEvents.new()
+/// loop {
+///     links.wait(mut heard, 10_000_000)?                                  // at most 10 ms
+///     if heard.shut_out is .Some(why) { note("cannot accept a connection now: $why") }
+///     for event in heard.list {
+///         match event {
+///             .Call { call, body } => {
+///                 let .Some(request): Option<PeerRequest> = links.read(heard, call.link, body) else { continue }
+///                 links.reply(call, answer(request)) catch { why => note(why) }
+///             },
+///             .Closed { link, why } => forget(link, why),
+///             ...
+///         }
+///     }
+/// }
+/// ```
+///
+/// - **What is said waits** in the link until the next [[Links.wait]] (or [[Links.flush]]) hands it to the system,
+///   all of a turn at once, so nothing is written a frame at a time and nothing is held back by a timer either.
+/// - **Other threads** wake a waiting one by its [[Links.waker]].
+/// - **A stranger** costs a socket and at most 130 bytes for [[HANDSHAKE_TIMEOUT]], and is answered nothing;
+///   [[STRANGERS]] may stand there at once. A system without a descriptor left for who comes closes the door for a
+///   second and opens it again, and that is said ([[LinkEvents.shut_out]]).
+/// - **A body that cannot be read** as what it should be ends its link ([[Links.read]]): the other side is another
+///   build.
+namespace ig.cluster
+
+/// How many connections may be greeting at once; one past them is hung up on.
+pub const STRANGERS: u64 = 1024
+/// How long a link that is over may take to hand on what was queued, and the other side to hang up.
+priv const LINGER: u64 = 10_000_000_000
+/// How long a door stays shut when the system has no descriptor left for who stands before it.
+priv const DOOR_REST: u64 = 1_000_000_000
+/// How many connections are taken from a door before the links have their turn.
+priv const ACCEPT_AT_ONCE: u64 = 64
+/// The poller's tokens above every link's: the doors', and the waker's.
+priv const DOOR: u64 = 1_099_511_627_776
+priv const WAKER: u64 = 2_199_023_255_552
+
+/// A listener, and what kind of link comes in by it. While it rests it is not listened to.
+priv struct Door { fd: i32, kind: LinkKind, rests_until: Option<u64> = .None }
+
+/// A link's place: its socket (-1: none, or none any more), or the place of its other half in this process.
+priv struct Slot {
+    link: Link
+    turn: u32
+    fd: i32 = -1
+    twin: Option<u64> = .None
+    is_taken: bool = true
+    /// Whether the poller says when the socket takes more.
+    is_watching_writes: bool = false
+    /// Our end was said, and by when the other side must have hung up; before that, by when it must be said.
+    has_ended: bool = false
+    gone_by: u64 = FOREVER
+}
+
+/// The links, their sockets and what they wait for.
+pub linear struct Links {
+    priv key: FleetKey
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv doors: Vec<Door>
+    priv slots: Vec<Slot>
+    /// The places in `slots` nobody has.
+    priv vacant: Vec<u64>
+    /// When the caller wants to be back at the latest ([[Links.wake_by]]).
+    priv alarm: u64
+    priv now: u64
+}
+
+/// The services [[Links]] stands on.
+pub bundle LinkHost = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+
+/// None yet: [[Links.listen]], [[Links.dial]] and [[Links.pair]] make them, all under `key`.
+pub fn Links.open(key: FleetKey) -> Links needs { LinkHost } fails { std.sys.IoError } {
+    Links {
+        key: key.clone(), poller: std.sys.Poll.open()?, ready: [], doors: [], slots: [], vacant: [], alarm: FOREVER,
+        now: std.sys.Clock.now(),
+    }
+}
+
+/// Hands on what it can at once, then hangs up on everyone and closes the doors.
+pub fn Links.shut(move links: Links) needs { LinkHost } {
+    links.flush()
+    let Links { key, poller, doors, slots, .. } = move links
+    for door in doors { fd_close(door.fd) }
+    for slot in mut slots {
+        slot.link.wipe()
+        if slot.fd >= 0 { fd_close(slot.fd) }
+    }
+    std.mem.volatile_zero(mut key.bytes)
+    std.sys.Poll.close(mut poller) ?? {}
+}
+
+/// Wakes the thread in [[Links.wait]], from any other.
+pub fn Links.waker(mut links: Links) -> std.sys.Waker fails { std.sys.IoError } {
+    links.poller.waker(std.sys.Token { raw: WAKER })?
+}
+
+/// Has the next [[Links.wait]] return by `at`, whatever its patience.
+pub fn Links.wake_by(mut links: Links, at: u64) { links.alarm = std.num.min(links.alarm, at) }
+
+/// When the last [[Links.wait]] returned, by `std.sys.Clock.now`.
+pub fn Links.now(links: Links) -> u64 { links.now }
+
+/// Takes links of `kind` at `at` (port 0: one the system chooses) from now on, and says at which port.
+pub fn Links.listen(mut links: Links, at: std.sys.SocketAddr, kind: LinkKind) -> u16
+    needs { LinkHost } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    let token = std.sys.Token { raw: DOOR + links.doors.len() }
+    std.sys.Poll.register_fd(mut links.poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    links.doors.push(Door { fd: std.os.into_raw(move fd), kind })
+    port
+}
+
+/// Dials the member at `to`. It can be asked and told at once: that goes out as soon as the link is up
+/// ([[LinkEvent.Opened]]), or fails with it ([[LinkEvent.Closed]]).
+pub fn Links.dial(mut links: Links, to: Endpoint, kind: LinkKind) -> LinkId needs { LinkHost } {
+    links.now = std.sys.Clock.now()
+    let id = links.vacancy()
+    let link = Link.dialing(id, links.key, kind, links.now)
+    let (fd, is_connected) = try {
+        match std.sys.Net.connect_start(to.at)? {
+            .Connected { fd } => (std.os.into_raw(move fd), true),
+            .InProgress { fd } => (std.os.into_raw(move fd), false),
+        }
+    } catch { e => { link.lost(.Some(io_text(e))); (-1i32, false) } }
+    if fd >= 0 && !links.watch(fd, id.slot.to_u64(), !is_connected) {
+        fd_close(fd)
+        fd = -1
+        link.lost(.Some("the poller takes no more sockets"))
+    }
+    links.seat(Slot { link: move link, turn: id.turn, fd, is_watching_writes: !is_connected }, id)
+    if fd >= 0 && is_connected { links.greet(id.slot.to_u64()) }
+    id
+}
+
+/// Two halves of a link in this process, the client's first: a lone server's node and its control plane. The same
+/// frames within the same bounds, with no socket and no cipher.
+pub fn Links.pair(mut links: Links, kind: LinkKind) -> (LinkId, LinkId) {
+    let client = links.vacancy()
+    links.seat(Slot { link: Link.local(client, kind, .Client), turn: client.turn }, client)
+    let server = links.vacancy()
+    let half = Link.local(server, kind, .Server)
+    links.seat(Slot { link: move half, turn: server.turn, twin: .Some(client.slot.to_u64()) }, server)
+    links.slots[client.slot.to_u64()].twin = .Some(server.slot.to_u64())
+    (client, server)
+}
+
+// ---- what is said ----
+
+/// Asks, and waits for the answer at most `within` nanoseconds ([[CALL_TIMEOUT]] unless it is known to take
+/// longer): [[LinkEvent.Answer]] or [[LinkEvent.Failed]] says what came of it. Full, or longer than the link's bound:
+/// nothing was sent.
+pub fn Links.call<T: ig.kernel.Wire>(
+    mut links: Links, id: LinkId, request: T, within: u64 = CALL_TIMEOUT,
+) -> CallId needs { std.sys.Clock } fails { LinkError } {
+    let slot = links.find(id)?
+    links.slots[slot].link.call(request, within, std.sys.Clock.now())?
+}
+
+/// Says, after all that was said before, and expects no answer.
+pub fn Links.notify<T: ig.kernel.Wire>(mut links: Links, id: LinkId, request: T) fails { LinkError } {
+    let slot = links.find(id)?
+    links.slots[slot].link.notify(request)?
+}
+
+/// Tells the client of a link something unasked.
+pub fn Links.push<T: ig.kernel.Wire>(mut links: Links, id: LinkId, push: T) fails { LinkError } {
+    let slot = links.find(id)?
+    links.slots[slot].link.push(push)?
+}
+
+/// Answers a call.
+pub fn Links.reply<T: ig.kernel.Wire>(mut links: Links, call: CallId, reply: T) fails { LinkError } {
+    let slot = links.find(call.link)?
+    links.slots[slot].link.reply(call, reply)?
+}
+
+/// Answers a call with nothing: it fails on the other side.
+pub fn Links.leave_unanswered(mut links: Links, call: CallId) fails { LinkError } {
+    let slot = links.find(call.link)?
+    links.slots[slot].link.leave_unanswered(call)?
+}
+
+/// Ends a link: what is queued still goes, nothing more is taken, and every call in flight fails.
+/// [[LinkEvent.Closed]] still comes.
+pub fn Links.close(mut links: Links, id: LinkId) {
+    if (try links.find(id)).ok() is .Some(slot) { links.slots[slot].link.close() }
+}
+
+/// Whether it still takes anything.
+pub fn Links.is_up(links: Links, id: LinkId) -> bool { (try links.find(id)).is_ok() }
+
+/// How many bytes wait to be handed to the system for this one, 0 if it is over.
+pub fn Links.queued(links: Links, id: LinkId) -> u64 {
+    match (try links.find(id)) { .Ok(slot) => links.slots[slot].link.queued(), .Err(_) => 0 }
+}
+
+/// How many there are, those still greeting or leaving too.
+pub fn Links.count(links: Links) -> u64 { links.slots.len() - links.vacant.len() }
+
+/// What a body heard on `id` is. None, and the link is over, if it is nothing a `T` can be; none too for what comes
+/// after that on the same link.
+pub fn Links.read<T: ig.kernel.Wire>(mut links: Links, events: LinkEvents, id: LinkId, body: Body) -> Option<T> {
+    let slot = (try links.find(id)).ok()?
+    try { .Some(ig.protocol.decode<T>(events.view(body))?) } catch {
+        ig.protocol.DecodeError { why } => {
+            links.slots[slot].link.garbled(why)
+            .None
+        },
+    }
+}
+
+/// The place of `id`, unless it is over.
+priv fn Links.find(links: Links, id: LinkId) -> u64 fails { LinkError } {
+    let slot = id.slot.to_u64()
+    if slot >= links.slots.len() || links.slots[slot].turn != id.turn || !links.slots[slot].is_taken { fail .Closed }
+    if links.slots[slot].link.stage is .Over { fail .Closed }
+    slot
+}
+
+// ---- the turn ----
+
+/// Hands on what was said, then waits until something is heard, at most for `patience` nanoseconds, and puts all of
+/// it into `events` in place of what they held.
+pub fn Links.wait(mut links: Links, mut events: LinkEvents, patience: u64)
+    needs { LinkHost } fails { std.sys.IoError } {
+    events.clear()
+    links.now = std.sys.Clock.now()
+    links.carry(mut events)
+    links.flush()
+    let next = links.look_at_clocks(mut events)
+    let still = if events.list.len() > 0 { 0 } else { std.num.min(patience, next - std.num.min(links.now, next)) }
+    links.ready.clear()
+    let _ = std.sys.Poll.wait(mut links.poller, mut links.ready, .Some(still))?
+    links.now = std.sys.Clock.now()
+    links.alarm = FOREVER
+    for i in 0..links.ready.len() {
+        let ready = links.ready[i]
+        let whose = ready.token.raw
+        if whose >= WAKER { continue }
+        if whose >= DOOR { links.open_door(whose - DOOR, mut events); continue }
+        if whose < links.slots.len() && links.slots[whose].fd >= 0 { links.attend(whose, ready, mut events) }
+    }
+    let _ = links.look_at_clocks(mut events)
+}
+
+/// Hands on what was said without waiting for the next [[Links.wait]].
+pub fn Links.flush(mut links: Links) needs { LinkHost } {
+    for slot in 0..links.slots.len() { if links.slots[slot].fd >= 0 { links.write(slot) } }
+}
+
+/// Hands each half of a pair what the other said.
+priv fn Links.carry(mut links: Links, mut events: LinkEvents) needs { std.sys.Random } {
+    for slot in 0..links.slots.len() {
+        let .Some(twin) = links.slots[slot].twin else { continue }
+        if links.slots[slot].link.fill() {
+            let said = std.mem.replace(mut links.slots[slot].link.out, std.bytes.Bytes.new())
+            links.slots[twin].link.hear(said, mut events)
+        }
+        if links.slots[slot].link.is_spent() { links.slots[twin].link.lost(.None) }
+    }
+}
+
+/// The next place to give away, its last tenant's turn over: [[Links.seat]] gives it.
+priv fn Links.vacancy(links: Links) -> LinkId {
+    if links.vacant.len() == 0 { return LinkId { slot: links.slots.len().to_u32(), turn: 1 } }
+    let slot = links.vacant[links.vacant.len() - 1]
+    LinkId { slot: slot.to_u32(), turn: links.slots[slot].turn.wrapping_add(1) }
+}
+
+priv fn Links.seat(mut links: Links, move slot: Slot, id: LinkId) {
+    let place = id.slot.to_u64()
+    if place == links.slots.len() { links.slots.push(move slot); return }
+    let _ = links.vacant.pop() ?? 0
+    links.slots[place] = move slot
+}
+
+/// Closes a link's socket and gives its place away.
+priv fn Links.unseat(mut links: Links, slot: u64) needs { LinkHost } {
+    links.hang_up(slot)
+    links.slots[slot].link.wipe()
+    let turn = links.slots[slot].turn
+    let nobody = Link.local(LinkId { slot: slot.to_u32(), turn }, links.slots[slot].link.kind, .Client)
+    links.slots[slot] = Slot { link: move nobody, turn, is_taken: false }
+    links.vacant.push(slot)
+}
+
+priv fn Links.hang_up(mut links: Links, slot: u64) needs { LinkHost } {
+    let fd = links.slots[slot].fd
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut links.poller, fd) ?? {}
+    fd_close(fd)
+    links.slots[slot].fd = -1
+}
+
+priv fn Links.watch(mut links: Links, fd: i32, slot: u64, writes: bool) -> bool needs { LinkHost } {
+    let interest = std.sys.Interest.of(.Readable)
+    let interest = if writes { interest.with(.Writable) } else { interest }
+    (try std.sys.Poll.register(mut links.poller, fd, std.sys.Token { raw: slot }, interest)).is_ok()
+}
+
+/// A socket we dialled is connected.
+priv fn Links.greet(mut links: Links, slot: u64) needs { LinkHost } {
+    links.slots[slot].link.connected(links.now) catch {
+        std.os.Errno { code } => links.slots[slot].link.lost(.Some("no randomness: error $code")),
+    }
+    links.write(slot)
+}
+
+/// Takes who stands before a door.
+priv fn Links.open_door(mut links: Links, which: u64, mut events: LinkEvents) needs { LinkHost } {
+    let strangers: u64 = 0
+    for slot in links.slots { if slot.is_taken && slot.link.stage is .Greeting { strangers += 1 } }
+    for _ in 0..ACCEPT_AT_ONCE {
+        match fd_accept(links.doors[which].fd) {
+            .Came { fd } => {
+                if strangers >= STRANGERS { fd_close(fd); continue }
+                let id = links.vacancy()
+                if !links.watch(fd, id.slot.to_u64(), false) { fd_close(fd); continue }
+                let link = Link.accepted(id, links.key, links.doors[which].kind, links.now)
+                links.seat(Slot { link: move link, turn: id.turn, fd }, id)
+                strangers += 1
+            },
+            .Nobody => return,
+            // The door stays ready while they stand there: it rests, or this would spin.
+            .Refused { why } => {
+                events.shut_out = .Some(why)
+                std.sys.Poll.deregister(mut links.poller, links.doors[which].fd) ?? {}
+                links.doors[which].rests_until = .Some(links.now + DOOR_REST)
+                return
+            },
+        }
+    }
+}
+
+/// Moves the bytes of a link whose socket is ready.
+priv fn Links.attend(
+    mut links: Links, slot: u64, ready: std.sys.PollEvent, mut events: LinkEvents,
+) needs { LinkHost } {
+    let fd = links.slots[slot].fd
+    if links.slots[slot].link.stage is .Dialing {
+        if !ready.writable && !ready.hangup && !ready.error { return }
+        match fd_connected(fd) {
+            .None => links.greet(slot),
+            .Some(how) => { links.slots[slot].link.lost(.Some(how)); links.hang_up(slot) },
+        }
+        return
+    }
+    if ready.readable || ready.hangup || ready.error {
+        let most = links.slots[slot].link.wants()
+        match fd_read(fd, mut links.slots[slot].link.raw, most) {
+            .Moved => links.slots[slot].link.digest(mut events),
+            .Blocked => {},
+            .Ended { how } => { links.slots[slot].link.lost(how); links.hang_up(slot); return },
+        }
+    }
+    links.write(slot)
+}
+
+/// Sends what the system takes of what waits.
+priv fn Links.write(mut links: Links, slot: u64) needs { LinkHost } {
+    let fd = links.slots[slot].fd
+    if fd < 0 || links.slots[slot].link.stage is .Dialing { return }
+    let is_full = false
+    while !is_full && links.slots[slot].link.fill() {
+        let went: u64 = 0
+        match fd_write(fd, links.slots[slot].link.out, links.slots[slot].link.sent, mut went) {
+            .Moved => links.slots[slot].link.went(went),
+            .Blocked => is_full = true,
+            .Ended { how } => { links.slots[slot].link.lost(how); links.hang_up(slot); return },
+        }
+    }
+    if links.slots[slot].is_watching_writes == is_full { return }
+    links.slots[slot].is_watching_writes = is_full
+    let interest = std.sys.Interest.of(.Readable)
+    let interest = if is_full { interest.with(.Writable) } else { interest }
+    std.sys.Poll.modify(mut links.poller, fd, std.sys.Token { raw: slot }, interest) ?? {}
+}
+
+/// Ends what took too long, tells who is over, and lets go of who has nothing left to be told: when to look again.
+priv fn Links.look_at_clocks(mut links: Links, mut events: LinkEvents) -> u64 needs { LinkHost } {
+    let next = links.alarm
+    for slot in 0..links.slots.len() {
+        if !links.slots[slot].is_taken { continue }
+        links.slots[slot].link.tick(links.now, mut events)
+        if links.slots[slot].link.stage is .Over && links.leave(slot) { continue }
+        next = std.num.min(next, std.num.min(links.slots[slot].link.next_due(), links.slots[slot].gone_by))
+    }
+    for which in 0..links.doors.len() {
+        let .Some(until) = links.doors[which].rests_until else { continue }
+        let token = std.sys.Token { raw: DOOR + which }
+        let interest = std.sys.Interest.of(.Readable)
+        let is_due = until <= links.now
+        if is_due && (try std.sys.Poll.register(mut links.poller, links.doors[which].fd, token, interest)).is_ok() {
+            links.doors[which].rests_until = .None
+        } else {
+            next = std.num.min(next, if is_due { links.now + DOOR_REST } else { until })
+        }
+    }
+    next
+}
+
+/// Sees to a link that is over: what was queued goes, then our end, then the other side hangs up; whether its place
+/// is free again.
+priv fn Links.leave(mut links: Links, slot: u64) -> bool needs { LinkHost } {
+    let is_spent = links.slots[slot].link.is_spent()
+    if links.slots[slot].twin is .Some(twin) {
+        // The other half hears of it in the next turn.
+        if !is_spent || !(links.slots[twin].link.stage is .Over) { return false }
+        links.unseat(slot)
+        links.slots[twin].twin = .None
+        return true
+    }
+    let is_member = links.slots[slot].link.has_opened
+    if links.slots[slot].fd < 0 || !is_member || links.now >= links.slots[slot].gone_by {
+        links.unseat(slot)
+        return true
+    }
+    if links.slots[slot].gone_by == FOREVER { links.slots[slot].gone_by = links.now + LINGER }
+    if is_spent && !links.slots[slot].has_ended {
+        links.slots[slot].has_ended = true
+        fd_end(links.slots[slot].fd)
+    }
+    false
+}

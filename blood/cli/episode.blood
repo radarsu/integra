@@ -1,0 +1,160 @@
+/// `integra episode` (also `integra battle`): what happened in a recorded episode, a fight say, as the game's
+/// chronicler (`ig.kernel.Chronicler`) tells it.
+///
+/// A server keeps every episode it keeps with its run: a line of `episodes.jsonl` (who, when, what it was) and its
+/// chronicle, `episodes/<id>.jsonl`, a line for each thing that happened in it. Without an id this lists a run's
+/// episodes; with one it reads that chronicle and prints what the chronicler sums it up to, and every line too with
+/// `--events`.
+///
+/// A chronicle the run does not hold (an episode the server did not keep, a run recorded before chronicles, or
+/// `--replay` to see what this build makes of it) is made again: the recording is replayed from the tick before the
+/// episode began to [[AFTER]] past its last blow (or over `--from`/`--to`) through the chronicler, which reads only
+/// what the simulation made, so the lines are the ones the server would have written with this build's rules.
+namespace ig.cli
+
+/// How far past an episode's last moment a replay goes, in seconds: long enough for everyone in it to have left it.
+priv const AFTER: u64 = 20
+/// The file of a run's kept episodes, and the directory of their chronicles (as the server writes them).
+priv const EPISODES_FILE: str = "episodes.jsonl"
+priv const CHRONICLES_DIR: str = "episodes"
+
+/// What happened in a recorded episode (a battle), told by the game's chronicler; without an id, the run's episodes.
+///
+/// The chronicle the server kept with it (`episodes/<id>.jsonl`), or made again by replaying the recording, summed up
+/// by the game (harm by source, into combos and into health; charges and what they came to; reads won and lost; melee
+/// stacks earned, spent and lost, and the combo skills played on them; and whatever else the game's own rules count,
+/// such as the biggest combos, knock-outs, resources gained and lost, and what ended each phase of a round; pace);
+/// `--events` adds every line.
+@derive(cli.Command)
+pub struct EpisodeArgs {
+    /// A server's recording of one partition (`runs/session-<t>/<partition>`).
+    @cli.Command(positional: true)
+    run: str
+    /// The episode (its `id` in `episodes.jsonl`); without one, the run's episodes are listed.
+    @cli.Command(positional: true)
+    id: Option<u64>
+    /// Every line of the chronicle too, not only the summary.
+    events: bool
+    /// Make the chronicle again by replaying the recording, even where the run holds one.
+    replay: bool
+    /// Replay from this tick (default: the tick before the episode began).
+    from: Option<u64>
+    /// Replay to this tick (default: 20 seconds past the episode's last moment).
+    to: Option<u64>
+}
+
+pub fn episode<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire, K: std.Storable>(
+    mut p: Program, d: Driven<S, C>, chronicler: Option<ig.kernel.Chronicler<S, K>>
+) needs { std.sys.Stdio, std.sys.Fs } {
+    p.offer<EpisodeArgs>("episode") { a => try d.tell(chronicler, a) }
+    p.alias<EpisodeArgs>("battle") { a => try d.tell(chronicler, a) }
+}
+
+priv fn chronicle_path(run: str, id: u64) -> str {
+    std.path.join(std.path.join(run, CHRONICLES_DIR), "$id.jsonl")
+}
+
+/// The lines of the file at `path` that are JSON, none where there is no file.
+priv fn json_lines(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let out: Vec<std.json.Value> = []
+    for line in text.split("\n") {
+        let read: Option<std.json.Value> = try ig.kernel.parse_json(line)
+        if read is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn Driven.tell<S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire, K: std.Storable>(
+    d: Driven<S, C>, chronicler: Option<ig.kernel.Chronicler<S, K>>, a: EpisodeArgs
+) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let episodes = json_lines(std.path.join(a.run, EPISODES_FILE))
+    let .Some(id) = a.id else {
+        let rows: Vec<std.json.Value> = []
+        for e in episodes { rows.push(listed_episode(a.run, d.game.tick_hz.to_f64(), e)) }
+        return ig.kernel.json_object([
+            ("ok", json_bool(true)), ("run", ig.kernel.json_str(a.run)), ("episodes", ig.kernel.json_list(rows))
+        ])
+    }
+    let .Some(c) = chronicler else { fail Failed { why: "${d.game.name} has no chronicler" } }
+    let episode: std.json.Value = .Null
+    for e in episodes { if episode is .Null && field(e, "id").as_u64() == .Some(id) { episode = e.clone() } }
+
+    let path = chronicle_path(a.run, id)
+    let kept = !a.replay && a.from is .None && a.to is .None && (std.sys.Fs.exists(path) ?? false)
+    let (start, summarize) = (c.start, c.summarize)
+    let (source, lines): (std.json.Value, Vec<std.json.Value>) = (ig.kernel.json_str(path), [])
+    if kept {
+        let text = read_text(path)?
+        for line in text.lines() {
+            lines.push(ig.kernel.parse_json(line) catch { why => fail Failed { why: "$path: ${why.format()}" } })
+        }
+    } else {
+        let (from, to) = d.chronicle_again(c, a, id, episode, mut lines)?
+        let ticks = ig.kernel.json_object([
+            ("from", std.json.Value.from_u64(from)), ("to", std.json.Value.from_u64(to))
+        ])
+        source = ig.kernel.json_object([("replayed", ticks)])
+    }
+    if lines.is_empty() {
+        fail Failed { why: "episode $id: nothing happened in it over the ticks read (see --from/--to)" }
+    }
+    let out: Vec<(str, std.json.Value)> = [
+        ("ok", json_bool(true)), ("run", ig.kernel.json_str(a.run)), ("episode", episode), ("chronicle", source),
+        ("lines", std.json.Value.from_u64(lines.len())), ("summary", summarize(start(), lines).clone())
+    ]
+    if a.events { out.push(("events", ig.kernel.json_list(lines))) }
+    ig.kernel.json_object(out)
+}
+
+/// A line of `episodes.jsonl` as the list tells it.
+priv fn listed_episode(run: str, hz: f64, e: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let id = field(e, "id").as_u64() ?? 0
+    let started = field(e, "started").as_u64() ?? 0
+    let ticks = (field(e, "ended").as_u64() ?? started).saturating_sub(started)
+    let about: Option<std.json.Value> = try ig.kernel.parse_json(field(e, "about").as_str() ?? "")
+    let names: Vec<std.json.Value> = []
+    if field(e, "participants") is .List { items } {
+        for i in 0..items.len() {
+            if field(items.get(i), "name").as_str() is .Some(name) { names.push(ig.kernel.json_str(name)) }
+        }
+    }
+    ig.kernel.json_object([
+        ("id", std.json.Value.from_u64(id)), ("started", field(e, "started")), ("ended", field(e, "ended")),
+        ("seconds", std.json.Value.from_f64((ticks.to_f64() / hz * 10.0).round() / 10.0)),
+        ("participants", ig.kernel.json_list(names)), ("about", about ?? std.json.Value.Null),
+        ("chronicle", json_bool(std.sys.Fs.exists(chronicle_path(run, id)) ?? false))
+    ])
+}
+
+/// Episode `id`'s chronicle, made again from the recording into `lines`: the ticks replayed.
+priv fn Driven.chronicle_again<
+    S: ig.kernel.Columns + std.Storable, C: std.Storable + ig.kernel.Wire, K: std.Storable
+>(
+    d: Driven<S, C>, c: ig.kernel.Chronicler<S, K>, a: EpisodeArgs, id: u64, episode: std.json.Value,
+    mut lines: Vec<std.json.Value>
+) -> (u64, u64) needs { std.sys.Fs } fails { Failed } {
+    let run = d.run(a.run)?
+    let (start, end) = (run.start_tick(), run.end_tick())
+    let began: Option<u64> = match field(episode, "started").as_u64() {
+        .Some(t) => .Some(t.saturating_sub(1)),
+        .None => .None,
+    }
+    let over: Option<u64> = match field(episode, "ended").as_u64() {
+        .Some(t) => .Some(t.saturating_add(AFTER * d.game.tick_hz.to_u64())),
+        .None => .None,
+    }
+    let from = std.num.clamp(a.from ?? began ?? start, start, end)
+    let to = std.num.clamp(a.to ?? over ?? end, from, end)
+    let w = d.state_at(run, from)?
+    let chronicle = ig.kernel.Chronicle.new()
+    let (began_with, observe) = (c.start, c.observe)
+    let teller = began_with()
+    observe(mut teller, w, mut chronicle)
+    while w.tick < to {
+        let _ = d.game.step(mut w, run.input(w.tick))
+        observe(mut teller, w, mut chronicle)
+    }
+    for line in chronicle.take(id) { lines.push(read_value(line)?) }
+    (from, to)
+}

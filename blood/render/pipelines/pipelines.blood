@@ -1,0 +1,614 @@
+/// The pipelines the settings ask for, made from their recipes (`recipes.blood`) when first drawn with, or
+/// beforehand.
+///
+/// **By name.** `Pipelines.pass(.MeshMain)` is the pipeline, or `.None` where the settings leave it out, and
+/// the pass then draws nothing. A pipeline takes 10 ms to 100 ms to compile, so what draws little (a tool, a
+/// test) makes only what it draws, and a game calls `warm` while it loads.
+///
+/// **Changing settings.** `change` lays out the set the new settings want beside the one being drawn with,
+/// taking over every pipeline that is made of the same: only what differs is compiled. A browser compiles it
+/// beside the frames (`step`, once a frame, until it says that all is made); `install` then draws with it and
+/// releases what only the old set used.
+///
+/// **Essential first.** The world's passes take a browser seconds, and its first frame needs only some
+/// (`Want.whole` is what the rest waits for): the renderer changes to those, installs them and draws, and
+/// then changes to the rest.
+///
+/// **Side by side in a browser.** Chromium compiles a pipeline asked for with `ahead` on worker threads,
+/// which also keeps the whole browser drawing meanwhile. At most `Pipelines.at_once`, for each holds a thread
+/// and the shader compiler's memory; and one whose fragment stage is being compiled already waits for that
+/// one, because the compiled stage is then taken from it, but two under way at once both compile it.
+namespace ig.render
+
+/// The pipelines made once for each format a picture ends in, in the order of `Pipe`.
+priv const OUTPUTS: [Pipe; 4] = [.Composite, .CompositeStill, .Sharpen, .Interface]
+
+/// One pipeline: what it is made of, and it once made.
+priv struct Slot {
+    /// None: left out.
+    recipe: Option<Recipe>
+    /// Made beforehand, and not only when first drawn with.
+    wanted: bool = false
+    /// What the module's variant and the scene group's layout come to.
+    variant: Variant = .{}
+    bindings: u64 = 0
+    made: Option<ig.gpu.RenderPipeline> = .None
+}
+
+/// One compute pipeline: any may be made, `wanted` are those made beforehand.
+priv struct KernelSlot { wanted: bool, variant: Variant, made: Option<ig.gpu.ComputePipeline> = .None }
+
+/// The pipelines of one `Want`: by `Pipe`, then `OUTPUTS` for each format after the first.
+priv struct Set {
+    want: Want
+    formats: Vec<ig.gpu.TextureFormat>
+    slots: Vec<Slot>
+    kernels: Vec<KernelSlot>
+}
+
+/// How long one pipeline took to compile, for the flight log, and when it was asked for: nanoseconds of
+/// `std.perf.now_ns`, in a browser the page's clock.
+@derive(Show)
+pub struct Compile { label: str, module: str, vertex: str, fragment: str, asked: u64, micros: u32 }
+
+/// A pipeline being compiled beside the frames.
+priv struct Compiling { pipeline: PipelineId, module: Module, variant: Variant, report: Compile }
+
+@derive(Copy)
+priv enum PipelineId { Render(ig.gpu.RenderPipeline), Compute(ig.gpu.ComputePipeline) }
+
+priv struct MadeModule { module: Module, variant: Variant, shader: ig.gpu.Shader, bytes: u64 }
+
+/// A module's compile, watched until the driver answers.
+priv struct ShaderCheck { module: Module, variant: Variant, scope: ig.gpu.Scope }
+
+pub struct Pipelines {
+    library: ShaderLibrary
+    caps: Capabilities
+    chunks: bool
+    /// Everything is compiled before it is drawn with: fewer modules then, each whole, instead of small ones
+    /// holding a part of another.
+    beforehand: bool
+    /// The most compiled beside the frames at once: a page may be opened with another number, to measure what the
+    /// browser runs at once.
+    at_once: u64
+    /// The one drawn with; then the one `change` asked for, until it is installed.
+    priv sets: Vec<Set>
+    priv compiling: Vec<Compiling>
+    /// Compiled beside the frames since last taken.
+    compiles: Vec<Compile>
+    priv modules: Vec<MadeModule>
+    priv checks: Vec<ShaderCheck>
+    /// The layouts, by group; the scene's, by what it binds.
+    priv layouts: Vec<Option<ig.gpu.BindGroupLayout>>
+    priv scenes: Vec<Option<ig.gpu.BindGroupLayout>>
+    /// By their groups, a byte each and the scene's bindings above.
+    priv pipeline_layouts: Map<u64, ig.gpu.PipelineLayout>
+}
+
+/// None made yet. `output` is the format a picture ends in, `chunks` whether one command draws several
+/// chunks of a page (`.MultiDrawIndirect`).
+pub fn Pipelines.new(
+    move library: ShaderLibrary,
+    caps: Capabilities,
+    chunks: bool,
+    beforehand: bool,
+    want: Want,
+    output: ig.gpu.TextureFormat,
+) -> Pipelines {
+    let bare = Set { want, formats: [output], slots: [], kernels: [] }
+    let kitchen = Kitchen.of(want, caps, chunks, beforehand, output)
+    Pipelines {
+        library, caps, chunks, beforehand, at_once: 8, sets: [set_of(kitchen, [output], bare)]
+        compiling: [], compiles: [], modules: [], checks: []
+        layouts: Vec.filled(std.Variants.values<Group>().len(), .None), scenes: Vec.filled(8, .None)
+        pipeline_layouts: Map.new()
+    }
+}
+
+/// What rows are written for, the scene drawn for a picture that ends in `output`.
+priv fn Kitchen.of(
+    want: Want,
+    caps: Capabilities,
+    chunks: bool,
+    beforehand: bool,
+    output: ig.gpu.TextureFormat,
+) -> Kitchen {
+    Kitchen {
+        want, caps, scene: scene_format(want.flat, output, caps.hdr)
+        samples: if want.msaa && caps.msaa4 { 4 } else { 1 }, chunks, ahead: beforehand
+    }
+}
+
+/// The set of `k`'s want, with every pipeline of `old` that is made of the same.
+priv fn set_of(k: Kitchen, formats: [ig.gpu.TextureFormat], old: Set) -> Set {
+    let set = Set { want: k.want, formats: formats.to_vec(), slots: [], kernels: [] }
+    for pipe in std.Variants.values<Pipe>() {
+        let slot = slot_of(k, pipe, formats[0])
+        if set.slots.len() < old.slots.len() { slot.take(old.slots[set.slots.len()]) }
+        set.slots.push(slot)
+    }
+    for i in 1..formats.len() {
+        for pipe in OUTPUTS {
+            let slot = slot_of(k, pipe, formats[i])
+            if set.slots.len() < old.slots.len() { slot.take(old.slots[set.slots.len()]) }
+            set.slots.push(slot)
+        }
+    }
+    let variant = k.want.variant(k.caps.tier)
+    for kernel in std.Variants.values<Kernel>() {
+        let slot = KernelSlot {
+            wanted: wants_kernel(k, kernel), variant: kernel_recipe(kernel).module.variant(k.caps.tier, variant)
+        }
+        let i = set.kernels.len()
+        if slot.wanted && i < old.kernels.len() && old.kernels[i].variant == slot.variant {
+            slot.made = old.kernels[i].made
+        }
+        set.kernels.push(slot)
+    }
+    set
+}
+
+priv fn slot_of(k: Kitchen, pipe: Pipe, output: ig.gpu.TextureFormat) -> Slot {
+    let recipe = recipe_of(k, pipe, output) ?? return Slot { recipe: .None }
+    let variant = k.want.variant(k.caps.tier)
+    let bindings = if recipe.groups.contains(.Scene) { variant.bindings() } else { 0 }
+    let wanted = k.want.temporal || !(pipe is .TemporalResolve | .Velocity)
+    Slot { variant: recipe.module.variant(k.caps.tier, variant), bindings, wanted, recipe: .Some(move recipe) }
+}
+
+/// `old`'s pipeline, if this one is made of the same.
+priv fn Slot.take(mut slot: Slot, old: Slot) {
+    let same = slot.variant == old.variant && slot.bindings == old.bindings && slot.recipe == old.recipe
+    if same { slot.made = old.made }
+}
+
+/// Which compute pipelines are made beforehand: those the settings use.
+priv fn wants_kernel(k: Kitchen, kernel: Kernel) -> bool {
+    let w = k.want
+    if !k.caps.tier.is_high() { return false }
+    match kernel {
+        .Skin => w.skin
+        .CullFrustum | .CullFrustumClustered | .CullMain | .CullMainClustered | .PyramidFirst | .PyramidDown => w.world
+        .CullChunks => w.world && k.chunks
+        .AirTransmittance | .AirMultiple | .AirSkyView | .AirAerial | .AirVolume => k.caps.float
+        .LensLook | .LensHistogram | .LensAdapt => w.lens
+        .WaterDepth => w.world && w.whole && w.reflections && k.samples == 1
+        .WaterDepthMsaa => w.world && w.whole && w.reflections && k.samples > 1
+        .WaterPyramid => w.world && w.whole && w.reflections
+        .LandBake => w.world && w.whole
+        .VfxEmit | .VfxSimStep | .VfxSimDraw => w.world && w.whole && w.vfx_compute
+    }
+}
+
+/// What is drawn with, and what `change` asked for since (or still the same).
+pub fn Pipelines.want(p: Pipelines) -> Want { p.sets[0].want }
+pub fn Pipelines.next_want(p: Pipelines) -> Want { p.sets[p.sets.len() - 1].want }
+
+/// The shader variant drawn with.
+pub fn Pipelines.variant(p: Pipelines) -> Variant { p.sets[0].want.variant(p.caps.tier) }
+
+/// What the scene is drawn into.
+pub fn Pipelines.scene_format(p: Pipelines) -> ig.gpu.TextureFormat {
+    ig.render.scene_format(p.sets[0].want.flat, p.sets[0].formats[0], p.caps.hdr)
+}
+
+/// How many samples a pixel the scene is drawn with.
+pub fn Pipelines.samples(p: Pipelines) -> u32 { if p.sets[0].want.msaa && p.caps.msaa4 { 4 } else { 1 } }
+
+/// The pipeline, made now if it was not yet; `.None` where the settings leave it out.
+pub fn Pipelines.pass(mut p: Pipelines, mut gpu: ig.gpu.Gpu, pipe: Pipe) -> Option<ig.gpu.RenderPipeline> {
+    let i = pipe.index()
+    if p.sets[0].slots[i].made is .Some(made) { return .Some(made) }
+    p.render(mut gpu, 0, i, false)
+}
+
+/// Whether the settings have the pipeline, made or not.
+pub fn Pipelines.has(p: Pipelines, pipe: Pipe) -> bool { p.sets[0].slots[pipe.index()].recipe is .Some }
+
+/// The pipeline that ends a picture in `format`: `.Composite`, `.CompositeStill`, `.Sharpen` or `.Interface`.
+pub fn Pipelines.output(
+    mut p: Pipelines,
+    mut gpu: ig.gpu.Gpu,
+    pipe: Pipe,
+    format: ig.gpu.TextureFormat,
+) -> Option<ig.gpu.RenderPipeline> {
+    let known = p.sets[0].formats.index_of(format) ?? p.add_output(format)
+    if known == 0 { return p.pass(mut gpu, pipe) }
+    let i = std.Variants.values<Pipe>().len() + (known - 1) * OUTPUTS.len() + (pipe.index() - Pipe.Composite.index())
+    if p.sets[0].slots[i].made is .Some(made) { return .Some(made) }
+    p.render(mut gpu, 0, i, false)
+}
+
+/// Pictures end in `format` too, from now on.
+priv fn Pipelines.add_output(mut p: Pipelines, format: ig.gpu.TextureFormat) -> u64 {
+    for s in 0..p.sets.len() {
+        let kitchen = p.kitchen(p.sets[s].want, p.sets[s].formats[0])
+        for pipe in OUTPUTS { p.sets[s].slots.push(slot_of(kitchen, pipe, format)) }
+        p.sets[s].formats.push(format)
+    }
+    p.sets[0].formats.len() - 1
+}
+
+priv fn Pipelines.kitchen(p: Pipelines, want: Want, output: ig.gpu.TextureFormat) -> Kitchen {
+    Kitchen.of(want, p.caps, p.chunks, p.beforehand, output)
+}
+
+/// The compute pipeline, made now if it was not yet. Only at `High`.
+pub fn Pipelines.kernel(mut p: Pipelines, mut gpu: ig.gpu.Gpu, kernel: Kernel) -> ig.gpu.ComputePipeline {
+    let i = kernel.index()
+    if p.sets[0].kernels[i].made is .Some(made) { return made }
+    let made = p.compute(mut gpu, kernel, p.sets[0].kernels[i].variant, false)
+    p.sets[0].kernels[i].made = .Some(made)
+    made
+}
+
+/// Everything the settings use, made now: a renderer that must not wait for a pipeline while it draws.
+pub fn Pipelines.warm(mut p: Pipelines, mut gpu: ig.gpu.Gpu) {
+    for i in 0..p.sets[0].slots.len() {
+        if p.sets[0].slots[i].made is .None && p.sets[0].slots[i].wanted { let _ = p.render(mut gpu, 0, i, false) }
+    }
+    for kernel in std.Variants.values<Kernel>() {
+        if p.sets[0].kernels[kernel.index()].wanted { let _ = p.kernel(mut gpu, kernel) }
+    }
+}
+
+/// Asks for all that draws meshes of `shadings`, merged ones too, and nothing else.
+pub fn Pipelines.warm_meshes(mut p: Pipelines, mut gpu: ig.gpu.Gpu, shadings: [Shading]) {
+    for pass in std.Variants.values<MeshPass>() {
+        for shading in shadings {
+            for (merged, solid) in [(false, true), (false, false), (true, true)] {
+                let i = (mesh_pipe(pass, shading, merged, solid) ?? continue).index()
+                if p.sets[0].slots[i].made is .None { let _ = p.render(mut gpu, 0, i, true) }
+            }
+        }
+    }
+}
+
+/// Lays out the pipelines `want` needs, to be made by `step` and drawn with after `install`; pictures end in
+/// `output` first. What was asked for before and not installed is given up.
+pub fn Pipelines.change(mut p: Pipelines, mut gpu: ig.gpu.Gpu, want: Want, output: ig.gpu.TextureFormat) {
+    let formats = p.sets[0].formats.clone()
+    formats[0] = output
+    let set = set_of(p.kitchen(want, output), formats, p.sets[0])
+    let given_up = p.sets.len() > 1
+    // What was made for it is kept where this one wants it too.
+    if given_up {
+        for i in 0..set.slots.len() { if set.slots[i].made is .None { set.slots[i].take(p.sets[1].slots[i]) } }
+    }
+    p.sets.push(move set)
+    if given_up {
+        p.sets.swap(1, 2)
+        p.release_last(mut gpu)
+    }
+}
+
+/// How many are still being compiled of those asked for; the times of the others go to `compiles`.
+pub fn Pipelines.unready(mut p: Pipelines, gpu: ig.gpu.Gpu) -> u64 {
+    let left: Vec<Compiling> = []
+    let compiling = std.mem.take(mut p.compiling)
+    for c in move compiling {
+        let ready = match c.pipeline {
+            .Render(made) => gpu.pipeline_ready(made)
+            .Compute(made) => gpu.pipeline_ready(made)
+        }
+        if ready is .Some(micros) { p.compiles.push(Compile { micros, ..c.report }) } else { left.push(move c) }
+    }
+    p.compiling = left
+    p.compiling.len()
+}
+
+/// Asks for the next of what `change` wants. True once all of it is made: then `install` it.
+pub fn Pipelines.step(mut p: Pipelines, mut gpu: ig.gpu.Gpu) -> bool {
+    let _ = p.unready(gpu)
+    if p.sets.len() < 2 { return true }
+    let whole = true
+    for i in 0..p.sets[1].slots.len() {
+        if p.sets[1].slots[i].made is .Some || !p.sets[1].slots[i].wanted { continue }
+        whole = false
+        if p.compiling.len() >= p.at_once { return false }
+        if !p.is_compiled_by_twin(i) { let _ = p.render(mut gpu, 1, i, true) }
+    }
+    for kernel in std.Variants.values<Kernel>() {
+        let i = kernel.index()
+        if p.sets[1].kernels[i].made is .Some || !p.sets[1].kernels[i].wanted { continue }
+        whole = false
+        if p.compiling.len() >= p.at_once { return false }
+        p.sets[1].kernels[i].made = .Some(p.compute(mut gpu, kernel, p.sets[1].kernels[i].variant, true))
+    }
+    whole && p.compiling.is_empty()
+}
+
+/// Whether the fragment stage of the next set's slot `i` is being compiled for another pipeline.
+priv fn Pipelines.is_compiled_by_twin(p: Pipelines, i: u64) -> bool {
+    let recipe = p.sets[1].slots[i].recipe ?? return false
+    let fragment = recipe.fragment ?? return false
+    for c in p.compiling {
+        if c.module == recipe.module && c.variant == p.sets[1].slots[i].variant && c.report.fragment == fragment {
+            return true
+        }
+    }
+    false
+}
+
+/// Draws with what `change` asked for, from the next pass on; what it has not made yet is made when drawn
+/// with. True if it changed what the scene is drawn into, its samples or what its group binds: targets and
+/// groups made for the old set are of no use then.
+pub fn Pipelines.install(mut p: Pipelines, mut gpu: ig.gpu.Gpu) -> bool {
+    if p.sets.len() < 2 { return false }
+    let before = (p.scene_format(), p.samples(), p.variant().bindings())
+    p.sets.swap(0, 1)
+    p.release_last(mut gpu)
+    before != (p.scene_format(), p.samples(), p.variant().bindings())
+}
+
+/// Drops the last set, releases its pipelines that no other has, then the modules nothing is made of.
+priv fn Pipelines.release_last(mut p: Pipelines, mut gpu: ig.gpu.Gpu) {
+    let .Some(old) = p.sets.try_pop() else { return }
+    for i in 0..old.slots.len() {
+        let made = old.slots[i].made ?? continue
+        if !p.sets.any(|set| set.slots[i].made == .Some(made)) { gpu.release(made) }
+    }
+    for i in 0..old.kernels.len() {
+        let made = old.kernels[i].made ?? continue
+        if !p.sets.any(|set| set.kernels[i].made == .Some(made)) { gpu.release(made) }
+    }
+    let modules: Vec<MadeModule> = []
+    let made_before = std.mem.take(mut p.modules)
+    for made in move made_before {
+        let used = p.sets.any(|set| set.uses(made.module, made.variant))
+        if used { modules.push(move made) } else { gpu.release(made.shader) }
+    }
+    p.modules = modules
+}
+
+/// Whether a pipeline of the set is made of the module.
+priv fn Set.uses(set: Set, module: Module, variant: Variant) -> bool {
+    for slot in set.slots {
+        if slot.made is .None || slot.variant != variant { continue }
+        if slot.recipe is .Some(recipe) && recipe.module == module { return true }
+    }
+    for kernel in std.Variants.values<Kernel>() {
+        let slot = set.kernels[kernel.index()]
+        if slot.made is .Some && slot.variant == variant && kernel_recipe(kernel).module == module { return true }
+    }
+    false
+}
+
+/// Makes slot `i` of a set, at once or beside the frames.
+priv fn Pipelines.render(
+    mut p: Pipelines,
+    mut gpu: ig.gpu.Gpu,
+    set: u64,
+    i: u64,
+    ahead: bool,
+) -> Option<ig.gpu.RenderPipeline> {
+    let slot = p.sets[set].slots[i].clone()
+    let r = slot.recipe?
+    let shader = shader_of(mut p, mut gpu, r.module, slot.variant)
+    let layout = p.pipeline_layout(mut gpu, r.groups, slot.bindings)
+    let depth: Option<ig.gpu.DepthState> = if r.depth is .Some(format) {
+        let state = ig.gpu.DepthState { format, write: r.write, compare: compares(r.compare, r.shadow) }
+        if r.shadow { state.bias = 2; state.bias_slope = 1.5 }
+        .Some(state)
+    } else {
+        .None
+    }
+    let asked = if ahead { std.perf.now_ns() } else { 0 }
+    let made = gpu.create_render_pipeline(.{
+        label: r.label.clone(), layout, vertex: .{ shader, name: r.vertex.clone() }
+        fragment: if r.fragment is .Some(name) {
+            .Some(.{
+                shader, name: name.clone(), constants: if r.solid { [.{ name: "SOLID", value: 1.0 }] } else { [] }
+            })
+        } else {
+            .None
+        }
+        buffers: r.streams.layouts(slot.variant.packed)
+        targets: [.{ format, blend: r.blend, write: r.channels } for format in r.colors]
+        depth, topology: if r.strip { .TriangleStrip } else { .TriangleList }, cull: r.cull, samples: r.samples
+        alpha_to_coverage: r.coverage && r.samples > 1, ahead
+    })
+    if ahead {
+        p.compiling.push(.{ pipeline: .Render(made), module: r.module, variant: slot.variant, report: .{
+            label: r.label.clone(), module: r.module.label(), vertex: r.vertex.clone(), fragment: r.fragment ?? ""
+            asked, micros: 0
+        } })
+    }
+    p.sets[set].slots[i].made = .Some(made)
+    .Some(made)
+}
+
+priv fn Pipelines.compute(
+    mut p: Pipelines,
+    mut gpu: ig.gpu.Gpu,
+    kernel: Kernel,
+    variant: Variant,
+    ahead: bool,
+) -> ig.gpu.ComputePipeline {
+    let r = kernel_recipe(kernel)
+    let shader = shader_of(mut p, mut gpu, r.module, variant)
+    let layout = p.pipeline_layout(mut gpu, r.groups, 0)
+    let constants: Vec<ig.gpu.Constant> = if r.clustered is .Some(clustered) {
+        [.{ name: "clustered", value: if clustered { 1.0 } else { 0.0 } }]
+    } else {
+        []
+    }
+    let asked = if ahead { std.perf.now_ns() } else { 0 }
+    let made = gpu.create_compute_pipeline(.{
+        label: r.entry.clone(), layout, entry: .{ shader, name: r.entry.clone(), constants }, ahead
+    })
+    if ahead {
+        p.compiling.push(.{ pipeline: .Compute(made), module: r.module, variant, report: .{
+            label: r.entry.clone(), module: r.module.label(), vertex: r.entry.clone(), fragment: "", asked, micros: 0
+        } })
+    }
+    made
+}
+
+/// The module's shader in `variant`, assembled and handed to the driver the first time.
+priv fn shader_of(mut p: Pipelines, mut gpu: ig.gpu.Gpu, module: Module, variant: Variant) -> ig.gpu.Shader {
+    for made in p.modules { if made.module == module && made.variant == variant { return made.shader } }
+    let wgsl = p.library.assemble(module, p.caps.tier, variant).code
+    let bytes = wgsl.len()
+    gpu.push_error_scope()
+    let shader = gpu.create_shader(.{ label: module.label(), wgsl })
+    p.checks.push(.{ module, variant, scope: gpu.pop_error_scope() })
+    p.modules.push(.{ module, variant, shader, bytes })
+    shader
+}
+
+/// What the driver has said against the shaders since last asked, with the WGSL file and line of each place.
+pub fn Pipelines.complaints(mut p: Pipelines, mut gpu: ig.gpu.Gpu) -> Vec<str> {
+    let said: Vec<str> = []
+    let left: Vec<ShaderCheck> = []
+    let checks = std.mem.take(mut p.checks)
+    for check in move checks {
+        match gpu.scope_state(check.scope) {
+            .Waiting => left.push(move check)
+            .Ready => gpu.release(check.scope)
+            .Failed => {
+                said.push(p.library.explain(check.module, p.caps.tier, check.variant, gpu.scope_message(check.scope)))
+                gpu.release(check.scope)
+            }
+        }
+    }
+    p.checks = left
+    said
+}
+
+/// The modules made and the bytes of WGSL each was assembled into, by name.
+pub fn Pipelines.shader_bytes(p: Pipelines) -> Vec<(str, u64)> {
+    let bytes: Vec<(str, u64)> = [(made.module.label(), made.bytes) for made in p.modules]
+    bytes.sort()
+    bytes
+}
+
+/// How many pipelines are made, of how many the settings use.
+pub fn Pipelines.count(p: Pipelines) -> (u64, u64) {
+    let made: u64 = 0
+    let wanted: u64 = 0
+    for slot in p.sets[0].slots {
+        if slot.wanted { wanted += 1 }
+        if slot.made is .Some { made += 1 }
+    }
+    (made, wanted)
+}
+
+/// What a bind group of `group` is made with; the scene's is the set's that is drawn with.
+pub fn Pipelines.layout(mut p: Pipelines, mut gpu: ig.gpu.Gpu, group: Group) -> ig.gpu.BindGroupLayout {
+    let bindings = p.variant().bindings()
+    p.layout_with(mut gpu, group, bindings)
+}
+
+priv fn Pipelines.layout_with(
+    mut p: Pipelines,
+    mut gpu: ig.gpu.Gpu,
+    group: Group,
+    bindings: u64,
+) -> ig.gpu.BindGroupLayout {
+    let known = if group == .Scene { p.scenes[bindings] } else { p.layouts[group.index()] }
+    if known is .Some(layout) { return layout }
+    // (No other group's entries depend on the variant, and the scene's on these three alone.)
+    let variant = Variant { shadows: bindings & 1 != 0, ao: bindings & 2 != 0, shelter: bindings & 4 != 0 }
+    let layout = gpu.create_bind_group_layout(.{
+        label: group.name(), entries: group.entries(p.caps.tier, variant)
+    })
+    if group == .Scene { p.scenes[bindings] = .Some(layout) } else { p.layouts[group.index()] = .Some(layout) }
+    layout
+}
+
+priv fn Pipelines.pipeline_layout(
+    mut p: Pipelines,
+    mut gpu: ig.gpu.Gpu,
+    groups: [Group],
+    bindings: u64,
+) -> ig.gpu.PipelineLayout {
+    let key = bindings
+    for group in groups { key = key << 8 | (group.index() + 1) }
+    if p.pipeline_layouts.lookup(key) is .Some(layout) { return layout }
+    let layouts: Vec<ig.gpu.BindGroupLayout> = [p.layout_with(mut gpu, group, bindings) for group in groups]
+    let layout = gpu.create_pipeline_layout(.{ label: "", groups: layouts })
+    p.pipeline_layouts.insert(key, layout)
+    layout
+}
+
+/// The pass that draws static meshes, as far as it decides the pipeline.
+@derive(Copy, Eq, Hash, Show, std.Enum)
+pub enum MeshPass {
+    Shadow
+    Prepass
+    /// What the scene pass draws first, its depth alone (`Switches.depth_first`).
+    DepthFirst
+    /// The scene pass; `Clear` where nothing dims the clear air (`SceneUniform.clear_surface`).
+    Opaque, OpaqueClear
+    Blended
+}
+
+/// What `pass` draws a mesh of `shading` with: `merged` with others into one mesh, or leaving out no fragment
+/// (`solid`). `.None` where that pass does not draw it.
+pub fn mesh_pipe(pass: MeshPass, shading: Shading, merged: bool, solid: bool) -> Option<Pipe> {
+    let opaque = pass is .Opaque | .OpaqueClear
+    if merged {
+        return match (pass, shading) {
+            (.Opaque, .Plain) => .Some(.MergedMain)
+            (.OpaqueClear, .Plain) => .Some(.MergedClear)
+            (.Opaque | .OpaqueClear, .Ground) => .Some(.MergedGround)
+            (.Opaque | .OpaqueClear, .Stone) => .Some(.MergedStone)
+            (.Prepass, .Plain) => .Some(.MergedPlainPre)
+            (.Prepass, .Ground | .Stone) => .Some(.MergedPre)
+            (.Shadow, .Plain) => .Some(.MergedPlainShadow)
+            (.Shadow, .Ground | .Stone) => .Some(.MergedShadow)
+            (.DepthFirst, .Ground) => .Some(.MergedGroundDepth)
+            _ => .None
+        }
+    }
+    match pass {
+        .Opaque | .OpaqueClear => {
+            let whole = solid && pass == .Opaque
+            match shading {
+                .Plain => .Some(
+                    if whole { .MeshSolid } else if opaque && pass == .OpaqueClear { .MeshClear } else { .MeshMain },
+                )
+                .Ground => .Some(.GroundMain)
+                .Bark => .Some(if whole { .BarkSolid } else { .BarkMain })
+                .Stone => .Some(if whole { .StoneSolid } else { .StoneMain })
+                .Foliage => .Some(.FoliageMain)
+                .Textured => .Some(if whole { .TexturedSolid } else { .TexturedMain })
+                .Layered => .Some(if whole { .LayeredSolid } else { .LayeredMain })
+                .Built => .Some(if whole { .BuiltSolid } else { .BuiltMain })
+                .Impostor => .Some(.ImpostorMain)
+                .Water | .Fall => .None
+            }
+        }
+        .Prepass => match shading {
+            .Plain | .Ground | .Bark | .Stone => .Some(.MeshPre)
+            .Foliage => .Some(.FoliagePre)
+            .Textured => .Some(.TexturedPre)
+            .Layered => .Some(.LayeredPre)
+            .Built => .Some(.BuiltPre)
+            .Impostor => .Some(.ImpostorPre)
+            .Water | .Fall => .None
+        }
+        .Shadow => match shading {
+            .Plain | .Ground | .Bark | .Stone => .Some(.MeshShadow)
+            .Foliage => .Some(.FoliageShadow)
+            .Textured => .Some(.TexturedShadow)
+            .Layered => .Some(.LayeredShadow)
+            .Built => .Some(.BuiltShadow)
+            .Impostor => .Some(.ImpostorShadow)
+            .Water | .Fall => .None
+        }
+        .DepthFirst => match shading {
+            .Ground => .Some(.GroundDepth)
+            .Foliage => .Some(.FoliageDepth)
+            .Textured => if solid { .Some(.TexturedDepth) } else { .None }
+            _ => .None
+        }
+        .Blended => match shading {
+            .Water => .Some(.WaterMain)
+            .Fall => .Some(.FallMain)
+            _ => .None
+        }
+    }
+}

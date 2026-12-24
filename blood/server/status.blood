@@ -1,0 +1,127 @@
+/// What operators do on this node: the ops of its partitions, the game's and the server's own.
+namespace ig.server
+
+/// The partition called `name`, or the first hosted.
+fn Realm.place_for<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, name: Option<str>) -> Result<u64, NotDone> {
+    if name is .Some(called) {
+        return match r.hosts.named(called) {
+            .Some(i) => .Ok(i),
+            .None => .Err(NotDone { status: 404, why: "no partition `$called`" }),
+        }
+    }
+    if r.hosts.list.len() > 0 { .Ok(0) } else { .Err(NotDone { status: 404, why: "no partition is hosted" }) }
+}
+
+/// An op from the API: find whom and where it is for, and do it.
+fn Realm.api_op<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, request: OpRequest, ask: Ask
+) {
+    let (by, actor): (str, Option<ig.kernel.ActorId>) = ("the API", .None)
+    let found: Result<u64, NotDone> = match request.target {
+        .Nobody => r.place_for(request.partition),
+        .Actor(one) => {
+            actor = .Some(one)
+            r.place_for(request.partition)
+        },
+        .Account(name) => {
+            by = "the API, as `$name`,"
+            match r.sessions.find_index({ s => s.who.account.eq_ignore_ascii_case(name) }) {
+                .Some(s) => {
+                    actor = .Some(r.sessions[s].actor)
+                    .Ok(r.home_of(s))
+                },
+                .None => .Err(NotDone { status: 404, why: "`$name` is not playing" }),
+            }
+        },
+    }
+    match found {
+        .Ok(i) => r.request_op(r.hosts.list[i].key, actor, request.tool, request.args, .Api(ask), by),
+        .Err(why) => r.post.answer(ask, .Json { status: why.status, body: why.why.clone() }),
+    }
+}
+
+/// An admin client's op, for its own actor where it plays now.
+fn Realm.session_op<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, session: u64, id: u32, tool: str, args: str
+) {
+    let .Some(s) = r.session(session) else { return }
+    let (key, actor, by) = (r.sessions[s].partition, r.sessions[s].actor, "`${r.sessions[s].who.account}`")
+    r.request_op(key, .Some(actor), tool, args, .Session { session, id }, by)
+}
+
+/// The longest arguments shown in the log: those of a reload's files are not worth a line.
+priv const SHOWN_ARGS: u64 = 400
+
+/// Do one of the server's tools now, or check one of the game's and queue it for the next tick of partition `key`.
+fn Realm.request_op<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, key: Key, actor: Option<ig.kernel.ActorId>, name: str, args: str, move asker: Asker, by: str
+) {
+    let .Some(i) = r.hosts.place(key) else { return }
+    let (place, tick) = (r.hosts.list[i].name.clone(), r.hosts.list[i].now())
+    if (try ig.kernel.find_tool(r.driver, name)) is .Ok(at) {
+        r.post.say("$by used `$name` in `$place`")
+        let checked = r.driver[at].check(args) catch {
+            bad => {
+                r.answer(asker, i, tick, .Err(NotDone { status: 400, why: bad.why.clone() }))
+                return
+            },
+        }
+        if name == VISIT {
+            r.visit(i, actor, checked, asker)
+        } else {
+            let done = r.driver_op(i, name, checked)
+            r.answer(asker, i, tick, done)
+        }
+        return
+    }
+    let op = ig.kernel.Op { actor, tool: name.clone(), args: args.clone() }
+    let checked = r.game.check(op) catch {
+        bad => {
+            r.answer(asker, i, tick, .Err(NotDone { status: 400, why: bad.why.clone() }))
+            return
+        },
+    }
+    let shown = if args.len() > SHOWN_ARGS { "{…}" } else { checked.to_json() }
+    r.post.say("$by uses `$name` in `$place` $shown")
+    r.hosts.list[i].authority.op(op)
+    r.hosts.list[i].asked.push(asker)
+}
+
+/// The server's own tools that act on a partition.
+priv fn Realm.driver_op<S: ig.kernel.Columns + std.Storable, C: Copy + std.Default + std.Storable, T>(
+    mut r: Realm<S, C, T>, i: u64, name: str, args: ig.kernel.Args
+) -> Result<str, NotDone> {
+    if name != "bots" { return .Err(NotDone { status: 400, why: "no server tool `$name`" }) }
+    let want = args.maybe_whole("count") ?? 0
+    let bots = r.hosts.list[i].authority.bots()
+    for k in want.to_u64()..bots.len() { r.hosts.list[i].authority.leave(bots[k]) }
+    let base = r.config.seed ^ ig.control.name_hash(r.hosts.list[i].name) ^ (r.hosts.list[i].now() << 20)
+    for k in bots.len()..want.to_u64() {
+        let _ = r.hosts.list[i].authority.join_bot(r.game, ig.kernel.Join {}, base ^ k, r.config.bot_link)
+    }
+    .Ok("{\"bots\":$want,\"were\":${bots.len()}}")
+}
+
+/// Tell whoever asked what became of their op, done (its answer is JSON) or refused at `tick` of partition `i`.
+fn Realm.answer<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, move asker: Asker, i: u64, tick: u64, answer: Result<str, NotDone>) {
+    let place = r.hosts.list[i].name.clone()
+    match asker {
+        .Api(ask) => match answer {
+            .Ok(result) => {
+                let named = ig.kernel.json_text(ig.kernel.json_str(place))
+                let body = "{\"ok\":true,\"partition\":$named,\"result\":$result,\"tick\":$tick}"
+                r.post.answer(ask, .Json { status: 200, body })
+            },
+            .Err(no) => r.post.answer(ask, .Json { status: no.status, body: no.why.clone() }),
+        },
+        .Session { session, id } => {
+            if r.session(session) is .None { return }
+            let (ok, result) = match answer { .Ok(said) => (true, said.clone()), .Err(no) => (false, no.why.clone()) }
+            r.post.tell(session, .OpResult { id, ok, tick, result })
+        },
+        .Log => match answer {
+            .Ok(result) => r.post.say("applied in `$place` at tick $tick: $result"),
+            .Err(no) => r.post.warn("refused in `$place` at tick $tick: ${no.why}"),
+        },
+    }
+}

@@ -1,0 +1,129 @@
+/// What the simulation tells analytics (`ig.analytics`, `docs/architecture/analytics.md`): the facts the rules emitted in
+/// each step, where the players are every [[WHERE_SECONDS]], how each session ended, moves between partitions, and how
+/// analytics itself is doing once a minute.
+///
+/// Each is an event left in the [[Post]], offered to the sink once the tick is over ([[Realm.hand_on]]), which never
+/// waits. What this costs a tick is reading the signals of the partitions that stepped and making an event of each fact,
+/// which is none on most ticks. With analytics off (or its writer failed) none of it runs ([[Realm.is_analyzed]]).
+namespace ig.server
+
+/// How often where every player is goes to analytics, and how often that hears how it is doing itself, in seconds.
+const WHERE_SECONDS: u64 = 5
+const HEALTH_SECONDS: u64 = 60
+
+/// Why a session ended, as analytics names it (`session_end`'s `reason`).
+pub fn Ended.name(e: Ended) -> str {
+    match e {
+        .Closed => "closed",
+        .Idle => "idle",
+        .SlowLink => "slow_link",
+        .Misbehaved => "misbehaved",
+        .Replaced => "replaced",
+        .Moved => "moved",
+        .Reset => "reset",
+        .Redirect => "redirect",
+        .TooSlow => "too_slow",
+        .Shutdown => "shutdown",
+        .Secured => "secured",
+        .NeverSeated => "never_seated",
+        .Refused => "refused",
+    }
+}
+
+/// One of the server's own; when it happened is said as it is handed on.
+priv fn happened(kind: str, move props: Vec<(str, std.json.Value)>) -> ig.analytics.Event {
+    ig.analytics.Event { t: 0, src: .Server, kind: kind.clone(), props: .Json(ig.kernel.json_object(props)) }
+}
+
+/// The account that plays `identity`, or last did.
+priv fn Realm.account_of<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>, identity: u64) -> Option<u64> {
+    r.accounts.get_cloned(identity)
+}
+
+/// The facts the rules emitted in the partitions that stepped this tick, each as the event of its kind
+/// (`ig.kernel.Observed.facts`), the account playing its identity joined to it.
+pub fn Realm.facts<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    if !r.is_analyzed || r.observed.facts.len() == 0 { return }
+    for i in 0..r.hosts.list.len() {
+        if !r.hosts.list[i].stepped || r.hosts.list[i].authority.world.signals.is_empty() { continue }
+        for fact in r.hosts.list[i].authority.world.signals.all<ig.kernel.Fact>() {
+            let .Some(k) = r.observed.facts.find_index({ kind => kind.id == fact.kind }) else { continue }
+            let kind: view ig.kernel.FactKind = r.observed.facts[k]
+            r.post.events.push(ig.analytics.Event {
+                t: 0, src: .Rules, kind: kind.name.clone(), account: r.account_of(fact.identity),
+                character: .Some(fact.identity), partition: .Some(r.hosts.list[i].name.clone()),
+                props: .Named { names: kind.fields.clone(), values: fact.values },
+            })
+        }
+    }
+}
+
+/// Every [[WHERE_SECONDS]]: where each player is, in each partition anyone plays in (`ig.kernel.Observed.whereabouts`).
+pub fn Realm.whereabouts<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    let .Some(find) = r.observed.whereabouts else { return }
+    if !r.is_analyzed || r.ticks % (WHERE_SECONDS * std.num.max(r.game.tick_hz, 1).to_u64()) != 0 { return }
+    for i in 0..r.hosts.list.len() {
+        if r.hosts.list[i].seated.len() == 0 { continue }
+        for w in find(r.hosts.list[i].authority.world) {
+            let event = happened("where", [
+                ("x", real(w.position.x.to_f64())), ("y", real(w.position.y.to_f64())), ("z", real(w.position.z.to_f64())),
+                ("doing", count(w.doing.to_u64())), ("away", std.json.Value.from_i64(w.away.to_i64())),
+            ])
+            event.account = r.account_of(w.identity)
+            event.character = .Some(w.identity)
+            event.partition = .Some(r.hosts.list[i].name.clone())
+            r.post.events.push(event)
+        }
+    }
+}
+
+/// Session `s` ended.
+fn Realm.session_ended<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, s: Session, why: Ended) {
+    if !r.is_analyzed { return }
+    let event = happened("session_end", [
+        ("reason", ig.kernel.json_str(why.name())), ("seconds", count((r.now - s.since) / SECOND)),
+    ])
+    event.account = .Some(s.who.account_id)
+    event.character = .Some(s.who.identity)
+    if r.hosts.place(s.partition) is .Some(i) { event.partition = .Some(r.hosts.list[i].name.clone()) }
+    r.post.events.push(event)
+}
+
+/// `who` went from partition `from` to `to`, here or on another node.
+fn Realm.travelled<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, account: u64, identity: u64, from: str, to: str
+) {
+    if !r.is_analyzed { return }
+    let event = happened("travel", [("from", ig.kernel.json_str(from)), ("to", ig.kernel.json_str(to))])
+    event.account = .Some(account)
+    event.character = .Some(identity)
+    event.partition = .Some(from.clone())
+    r.post.events.push(event)
+}
+
+/// The game started over.
+fn Realm.reset_told<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>) {
+    r.accounts.clear()
+    if r.is_analyzed { r.post.events.push(ig.analytics.Event { t: 0, src: .Server, kind: "game_reset" }) }
+}
+
+/// The tick's events go to analytics, and once a minute how that is doing; whether it takes any more.
+pub fn Realm.tell_analytics<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, sink: ig.analytics.Sink
+) needs { std.sys.Clock } {
+    r.is_analyzed = sink.on()
+    if !r.is_analyzed {
+        r.post.events.clear()
+        return
+    }
+    if r.ticks % (HEALTH_SECONDS * std.num.max(r.game.tick_hz, 1).to_u64()) == 0 {
+        let stats = sink.stats()
+        r.post.events.push(happened("analytics", [
+            ("queued", count(stats.queued)), ("written", count(stats.written)), ("dropped", count(stats.dropped)),
+            ("failed", flag(stats.failed)),
+        ]))
+    }
+    if r.post.events.len() == 0 { return }
+    let now = ig.analytics.now_ms()
+    for event in move std.mem.take(mut r.post.events) { sink.offer(ig.analytics.Event { t: now, ..event }) }
+}

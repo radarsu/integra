@@ -1,0 +1,220 @@
+/// A game made of features that register themselves.
+///
+/// A feature is a function that adds to a [[Rules]] what it owns: its systems, the signals it emits,
+/// its edges, tools, tables, letters and asks. (Its components are in its state struct, [[Columns]].)
+/// A game calls each of its features once and makes its [[Game]] of the whole, so adding a feature
+/// adds a module, a field of the state and one call. What makes a game of them is in `game.blood`, what runs
+/// a tick of it in `schedule.blood`.
+///
+/// Where a system runs is said by the system, not by its place in a list: it names those it runs after
+/// or before ([[When]]). The schedule is the one order that keeps every such constraint; where they
+/// leave a choice, systems registered earlier run first. So the order is total and the same in every
+/// build that registers the same features, which is what determinism needs. A constraint naming a
+/// system nobody registered, or a cycle, is a mistake that stops the game from starting.
+namespace ig.kernel
+
+/// When in a tick a system runs, and on which ticks.
+pub struct When {
+    /// Systems, by name, that run before this one in the same tick.
+    pub after: Vec<str> = []
+    /// Systems that run after it.
+    pub before: Vec<str> = []
+    /// Components, by name: it runs only while some entity has one of them, and is skipped otherwise.
+    /// For a system that does nothing at all without them, so a mechanism nobody in the world uses
+    /// costs a row count a tick. Not for one that also acts otherwise (spawns from a level, ticks a
+    /// clock, reads events for something else): it would stop doing that. None named: every tick.
+    pub any: Vec<str> = []
+}
+
+/// One thing a tick does, in its place.
+pub struct Step {
+    name: str
+    run: Run
+    /// The columns, by number, any of which having a row lets it run (none: it always does).
+    guard: Vec<u64>
+}
+
+/// What a step runs.
+@derive(Copy, Eq, Show)
+pub enum Run {
+    /// A system of the game, by its place among those registered.
+    System { system: u64 }
+    /// Keep what the edges watch as it is at the start of the step.
+    KeepEdges
+    /// Emit what the edges say of what changed since.
+    Edges
+    /// Take the letters that went after the last tick out of the outbox.
+    LettersWent
+    /// Post the pages of mirrored tables the tick's letters leave room for.
+    PostPages
+}
+
+/// The moments a component changes, emitted as signals by the rules themselves.
+///
+/// What a client shows happening (someone jumped, landed, was knocked out, came to) is often no single
+/// rule's doing but the edge of some state. A client that found those by comparing the frames it draws
+/// would have nothing to tell its own predicted edge from the server's, nor to withdraw one the
+/// prediction got wrong. So the rules emit them, and presentation only listens.
+///
+/// An edge watches columns: `keep` copies them to a `derived` field of the state before the first
+/// system of a tick, and `emit` compares after the last ([[changes]]). What an edge emits is thus a
+/// function of the world the step began from and its input, as every signal is. What ops changed before
+/// the systems ran is no edge.
+pub struct Edge<S> {
+    name: str
+    keep: fn(mut World<S>) -> ()
+    emit: fn(mut World<S>) -> ()
+}
+
+/// Everything a game's features registered.
+pub struct Rules<S, C> {
+    /// Every definition and setting of the game's data, put here by the features that own them
+    /// (`rules.atlas.put_defs(..)`, `rules.atlas.set_setting(..)`): a world that is never stepped, which the
+    /// game's own worlds take what they need from ([[Needs]]). Its other columns are nobody's.
+    atlas: World<S>
+    priv systems: Vec<System<S, C>>
+    priv signals: Vec<SignalInfo>
+    priv edges: Vec<Edge<S>>
+    /// What components name definitions, and what a record does.
+    priv naming: Vec<Naming<S>>
+    priv arrivals: Vec<Arrival>
+    priv tools: Vec<ToolRule<S, C>>
+    priv asks: Vec<AskInfo>
+    priv letters: Vec<LetterRule<S>>
+    priv restores: Vec<Restore<S>>
+    priv builders: Vec<Builder>
+}
+
+/// A system: a plain function from a world and this tick's input to a changed world. It is a named
+/// function, so it has nowhere to keep state of its own: all of it stays in the world where snapshots
+/// can see it.
+priv struct System<S, C> { name: str, run: fn(mut World<S>, TickInput<C>) -> (), when: When }
+
+pub fn Rules.new<S: Columns + std.Storable, C>() -> Rules<S, C> {
+    Rules<S, C> {
+        atlas: World.new(Layout { tables: Columns.tables<S>() > 0 }),
+        systems: [],
+        signals: [],
+        edges: [],
+        naming: [],
+        arrivals: [],
+        tools: [],
+        asks: [],
+        letters: [],
+        restores: [],
+        builders: [],
+    }
+}
+
+/// A system this feature runs, named as the schedule and tools know it.
+pub fn Rules.system<S, C>(
+    mut r: Rules<S, C>, move name: str, run: fn(mut World<S>, TickInput<C>) -> (), move when: When = When {}
+) {
+    r.systems.push(System<S, C> { name, run, when })
+}
+
+/// A kind of signal this feature emits.
+pub fn Rules.signal<S, C>(mut r: Rules<S, C>, move info: SignalInfo) {
+    r.signals.push(info)
+}
+
+/// An edge this feature reads.
+pub fn Rules.edge<S, C>(mut r: Rules<S, C>, move edge: Edge<S>) { r.edges.push(edge) }
+
+/// What the values of component `component` name: definitions a world holding them must hold too
+/// ([[Needs]]). `names` goes over the column (`needs.of(w.state.wands) { wand, mut needs => .. }`).
+pub fn Rules.needs<S, C>(mut r: Rules<S, C>, move component: str, names: fn(World<S>, mut Needs) -> ()) {
+    r.naming.push(Naming<S> { component, column: 0, names })
+}
+
+/// What an identity's [[Record]] names: the definitions a world must hold when it joins.
+pub fn Rules.arrival_needs<S, C>(mut r: Rules<S, C>, names: fn(Record, mut Needs) -> ()) {
+    r.arrivals.push(Arrival { names })
+}
+
+/// The hash of everything registered that two builds must agree on to read each other's worlds, and
+/// which of the engine's own columns those worlds have.
+pub fn Rules.layout<S: Columns + std.Storable, C: std.Storable>(r: Rules<S, C>) -> Layout {
+    let layout = Layout { tables: Columns.tables<S>() > 0, mail: r.letters.len() > 0, laps: has_mirror(r.letters) }
+    let hash = ig.math.Fnv64 {}
+    for i in 0..column_count<S>(layout) {
+        let info = column_info<S>(layout, i)
+        hash.write(std.bytes.of_str(info.name))
+        hash.write_u32(if ig.math.fault("kernel.fingerprint_skips_version") { 0 } else { info.version })
+        hash.write_u64(info.size)
+    }
+    hash.write_u64(tables_fingerprint<S>())
+    for s in r.signals {
+        hash.write(std.bytes.of_str("signal${s.name}"))
+        hash.write_u32(s.version)
+        hash.write_u64(s.size)
+    }
+    fold_letters(r.letters, mut hash)
+    fold_asks(r.asks, mut hash)
+    layout.fingerprint = hash.hash
+    layout
+}
+
+/// Every name a game registers goes by itself: what a snapshot, the wire and an operator's log call it.
+pub fn Rules.check_names<S: Columns + std.Storable, C: std.Storable>(
+    r: Rules<S, C>, layout: Layout
+) fails { Unordered } {
+    let tables = tables_of<S>()
+    let columns = [column_info<S>(layout, i) for i in 0..column_count<S>(layout)]
+    let held: Vec<(str, u64)> = [(c.name.clone(), name_hash(c.name)) for c in columns]
+    for t in tables { held.push((t.name.clone(), t.kind)) }
+    each_once("component or table", held)?
+    each_once("system", [(s.name.clone(), name_hash(s.name)) for s in r.systems])?
+    each_once("signal", [(s.name.clone(), s.kind.to_u64()) for s in r.signals])?
+    each_once("letter", [(l.kind.name.clone(), l.kind.channel) for l in r.letters])?
+    each_once("ask", [(a.name.clone(), a.kind.to_u64()) for a in r.asks])?
+    each_once("tool", [(t.tool.name.clone(), name_hash(t.tool.name)) for t in r.tools])?
+    each_once("restore", [(one.name.clone(), name_hash(one.name)) for one in r.restores])?
+}
+
+priv fn each_once(what: str, named: Vec<(str, u64)>) fails { Unordered } {
+    let seen: Set<u64> = Set.new()
+    for (name, number) in named {
+        if !seen.insert(number) { fail Unordered.Twice { what: what.clone(), name: name.clone() } }
+    }
+}
+
+/// The columns called `names`, by number: what a step of `by` waits for.
+priv fn guard_of<S: Columns + std.Storable>(layout: Layout, by: str, names: [str]) -> Vec<u64> fails { Unordered } {
+    let guard: Vec<u64> = []
+    for name in names {
+        let .Some(column) = column_named<S>(layout, name) else {
+            fail Unordered.Unknown { by: by.clone(), name: name.clone() }
+        }
+        guard.push(column)
+    }
+    guard
+}
+
+/// The tick's steps in the one order they always run, with what they wait for looked up.
+pub fn Rules.steps<S: Columns + std.Storable, C: std.Storable>(
+    r: Rules<S, C>
+) -> Vec<Step> from {} fails { Unordered } {
+    let layout = r.layout()
+    let placings: Vec<Placing> = []
+    for s in r.systems {
+        placings.push(Placing { name: s.name.clone(), after: s.when.after.clone(), before: s.when.before.clone() })
+    }
+    let steps: Vec<Step> = []
+    if r.edges.len() > 0 { steps.push(Step { name: "edges.before", run: .KeepEdges, guard: [] }) }
+    if layout.mail {
+        let guard = guard_of<S>(layout, "mail", ["integra.MailPrompt", "integra.MailPatient"])?
+        steps.push(Step { name: "mail", run: .LettersWent, guard })
+    }
+    for i in order(placings)? {
+        let name = r.systems[i].name.clone()
+        let guard = guard_of<S>(layout, name, r.systems[i].when.any)?
+        steps.push(Step { name, run: .System { system: i }, guard })
+    }
+    if layout.laps {
+        let guard = guard_of<S>(layout, "mail.pages", ["integra.MailLap"])?
+        steps.push(Step { name: "mail.pages", run: .PostPages, guard })
+    }
+    if r.edges.len() > 0 { steps.push(Step { name: "edges", run: .Edges, guard: [] }) }
+    steps
+}

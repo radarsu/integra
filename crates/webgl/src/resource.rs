@@ -133,6 +133,18 @@ impl Drop for TextureInner {
 }
 
 impl TextureInner {
+    /// An error if WebGL2 has no way to write this texture's texels, or to read them back: a BGRA
+    /// one's, whose order it has no name for (what is drawn into it and read by shaders is right).
+    pub(crate) fn transferable(&self) -> Result<(), String> {
+        if self.desc.external == 0 {
+            return Err(crate::device::unsupported(&format!(
+                "writing or reading back the texels of {:?} (WebGL2 has only RGBA ones)",
+                self.format
+            )));
+        }
+        Ok(())
+    }
+
     /// The texture object and its target; an error for a render-only texture (a renderbuffer),
     /// which cannot be copied, written or sampled.
     pub(crate) fn raw_texture(&self) -> Result<(glow::Texture, u32), String> {
@@ -160,7 +172,7 @@ pub(crate) fn api_texture(texture: &wgpu::Texture) -> &Arc<TextureInner> {
 /// One image of a texture a framebuffer can attach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Attachment {
-    /// `layer` is `None` for a plain 2D texture, else the layer (or cube face index) attached.
+    /// `layer` is `None` for a plain 2D texture, else the layer attached.
     Texture {
         raw: glow::Texture,
         target: u32,
@@ -315,7 +327,7 @@ pub(crate) fn assign_slots(
     groups: &[Option<&[wgpu::BindGroupLayoutEntry]>],
 ) -> (Vec<Option<GroupSlots>>, naga::back::glsl::BindingMap) {
     let mut binding_map = naga::back::glsl::BindingMap::default();
-    let (mut samplers, mut textures, mut images, mut uniforms, mut storage) = (0u8, 0u8, 0u8, 0u8, 0u8);
+    let (mut samplers, mut textures, mut uniforms) = (0u8, 0u8, 0u8);
     let slots = groups
         .iter()
         .enumerate()
@@ -327,13 +339,9 @@ pub(crate) fn assign_slots(
                 let counter = match entry.ty {
                     wgpu::BindingType::Sampler(_) => &mut samplers,
                     wgpu::BindingType::Texture { .. } => &mut textures,
-                    wgpu::BindingType::StorageTexture { .. } => &mut images,
                     wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, .. } => &mut uniforms,
-                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. } => &mut storage,
-                    // Left out of the bind group layout when it is made (and reported).
-                    wgpu::BindingType::AccelerationStructure { .. } | wgpu::BindingType::ExternalTexture => {
-                        unreachable!("bind group layouts keep no such entries")
-                    }
+                    // Left out of the bind group layout when it is made, and reported.
+                    other => unreachable!("bind group layouts keep no {other:?}"),
                 };
                 slots[entry.binding as usize] = *counter;
                 binding_map.insert(naga::ResourceBinding { group: group as u32, binding: entry.binding }, *counter);

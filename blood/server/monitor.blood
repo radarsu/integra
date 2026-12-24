@@ -1,0 +1,154 @@
+/// The screen of the machine the server runs on, recorded (`--record-screen <monitor>`): for a server run beside its
+/// player, what the player saw, every layer of it (the game's picture as their GPU drew it, the page's panels, the
+/// browser), kept beside the session's recording so a moment named in a journal or a flight log can be watched as it was.
+///
+/// ffmpeg (`--ffmpeg`) captures the monitor (Windows' desktop duplication, `ddagrab`) and writes it in short Matroska
+/// segments into `<recording>/screen/`. Every frame is stamped with the wall clock it was captured at, and [[LIST]] says
+/// each finished segment with its first and last of them (Unix seconds; the first segment's start reads zero), so a
+/// journal's moment is found in a segment to the frame.
+///
+/// Segments older than `--screen-minutes` are deleted, except those around a flight log's arrival ([[Api.pinned]]: a
+/// mark or an anomaly sends one), which are kept with the session. ffmpeg runs in a job of the server's on Windows, so
+/// it ends with the server however the server ends.
+namespace ig.server
+
+/// How long each segment is, in seconds: what a moment costs to fetch, how finely old ones go, and how often.
+priv const SEGMENT: u64 = 10
+/// Frames captured a second.
+priv const FRAMES: u64 = 30
+/// The tallest the recording is: a taller monitor is scaled down to it.
+priv const TALLEST: u64 = 1080
+/// What is kept around a flight log's arrival (seconds before and after): the browser's flight log covers the frames
+/// before it was sent, and an anomaly's goes a moment after the anomaly.
+const PIN_BEFORE: f64 = 120.0
+const PIN_AFTER: f64 = 30.0
+/// How long ffmpeg may take to finish its segment once asked to stop.
+priv const FINISHING: u64 = 5 * SECOND
+/// The segment list ffmpeg writes beside the segments.
+pub const LIST: str = "screen.csv"
+
+/// What is recorded: `monitor` (0 is the first) by `ffmpeg` into `dir`, where segments nobody pinned are kept for `keep`
+/// seconds.
+pub struct Monitor { pub monitor: u32, pub ffmpeg: str, pub dir: str, pub keep: u64 }
+
+/// The monitor `o` asks to record beside the session's recording `record`, if it does.
+fn Monitor.asked(o: Options, record: Option<str>) -> Option<Monitor> fails { CannotServe } {
+    let monitor = o.record_screen?
+    let .Some(dir) = record else {
+        fail CannotServe { why: "--record-screen keeps the screen beside the session's recording: not with --no-record" }
+    }
+    if std.os.target() != .Windows {
+        fail CannotServe { why: "--record-screen records a Windows desktop (ffmpeg's ddagrab); this is not Windows" }
+    }
+    .Some(Monitor { monitor, ffmpeg: o.ffmpeg.clone(), dir: std.path.join(dir, "screen"), keep: o.screen_minutes * 60 })
+}
+
+/// How ffmpeg records it: on the CPU, away from the GPU whose frames the game times; a keyframe each second, so a moment
+/// is reached without decoding far. Nothing is held back (no lookahead, a cluster each second, written as it is made): a
+/// server ended by force loses about a second.
+fn Monitor.command(m: Monitor) -> std.sys.Command {
+    let words: Vec<str> = [
+        "-hide_banner", "-loglevel", "error", "-use_wallclock_as_timestamps", "1", "-f", "lavfi", "-i",
+        "ddagrab=output_idx=${m.monitor}:framerate=$FRAMES",
+        "-vf", "hwdownload,format=bgra,scale=-2:'min(ih,$TALLEST)',format=yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "26", "-g", "$FRAMES",
+        "-copyts", "-f", "segment", "-segment_atclocktime", "1", "-segment_time", "$SEGMENT",
+        "-segment_format", "matroska", "-segment_format_options", "flush_packets=1:cluster_time_limit=1000",
+        "-segment_list", LIST, "-segment_list_type", "csv", "-strftime", "1", "%Y%m%d-%H%M%S.mkv",
+    ]
+    let command = std.sys.command(m.ffmpeg)
+    command.args = words
+    command.cwd = m.dir.clone()
+    command.stdout = .Null
+    command.stderr = .Inherit
+    command
+}
+
+/// Records until the server stops, pruning as it goes: `pinned` is when a flight log last came, in Unix milliseconds.
+pub fn Monitor.record(m: Monitor, desks: Desks, pinned: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { CannotServe } {
+
+    std.sys.Fs.make_dir_all(m.dir) catch { why => fail CannotServe { why: "--record-screen: ${m.dir}: ${why.kind}" } }
+    let ffmpeg = std.sys.spawn_io(m.command(), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }) catch { why =>
+        fail CannotServe {
+            why: "--record-screen: cannot start ${m.ffmpeg} (${why.kind}): install ffmpeg (`winget install Gyan.FFmpeg`) and name it with --ffmpeg",
+        }
+    }
+    let kept = Pins {}
+    let next = std.sys.Clock.now() + SEGMENT * SECOND
+    while !desks.is_stopping() {
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK.to_i64() })
+        kept.pin(pinned.load(.Relaxed))
+        if std.sys.Clock.now() < next { continue }
+        next += SEGMENT * SECOND
+        match (try ffmpeg.try_wait()) {
+            .Ok(.None) => {},
+            .Ok(.Some(status)) => {
+                note_trouble("the screen recording stopped by itself ($status)")
+                break
+            },
+            .Err(why) => {
+                note_trouble("the screen recording cannot be watched: ${why.kind}")
+                break
+            },
+        }
+        for why in m.prune(kept, unix_seconds()) { note_trouble(why) }
+    }
+    // Asked to finish its segment, and ended if it does not.
+    let _ = try ffmpeg.write_all(std.bytes.of_str("q"))
+    if (try ffmpeg.wait_within(FINISHING)) is .Ok(.Some(_)) { let _ = try ffmpeg.close() } else { ffmpeg.abort() }
+}
+
+priv fn unix_seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1e9 }
+
+/// The spans of wall-clock time (Unix seconds) whose segments are kept with the session.
+@derive(Default)
+struct Pins { spans: Vec<(f64, f64)> = [], last: u64 = 0 }
+
+/// A flight log came at `at`, in Unix milliseconds: known already, if it is the last.
+fn Pins.pin(mut k: Pins, at: u64) {
+    if at == k.last { return }
+    k.last = at
+    k.spans.push((at.to_f64() / 1000.0 - PIN_BEFORE, at.to_f64() / 1000.0 + PIN_AFTER))
+}
+
+fn Pins.holds(k: Pins, start: f64, end: f64) -> bool {
+    k.spans.any({ span => start <= span.1 && end >= span.0 })
+}
+
+/// Deletes the finished segments that ended longer than the monitor's `keep` before `now` and that nothing pinned; what
+/// could not be, in words.
+fn Monitor.prune(m: Monitor, kept: Pins, now: f64) -> Vec<str> needs { std.sys.Fs } {
+    let troubles: Vec<str> = []
+    let .Ok(list) = (try std.sys.Fs.read(std.path.join(m.dir, LIST))) else { return troubles }
+    let before: Option<f64> = .None
+    for (name, said, end) in segments(std.text.from_utf8_lossy(list)) {
+        // The first segment's start reads zero: it starts where the one before it ended, or a segment's length before
+        // its end.
+        let start = if said > 0.0 { said } else { before ?? end - SEGMENT.to_f64() }
+        before = .Some(end)
+        if end >= now - m.keep.to_f64() || kept.holds(start, end) { continue }
+        let path = std.path.join(m.dir, name)
+        let gone = try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+        if gone is .Err(why) { troubles.push("cannot prune the screen recording's $path: ${why.kind}") }
+    }
+    troubles
+}
+
+/// The finished segments of a segment list: each one's file, and its first and last frame's wall-clock time (Unix
+/// seconds). Only a segment's own name is one: the list is read from the recording's directory.
+pub fn segments(list: str) -> Vec<(str, f64, f64)> {
+    let found: Vec<(str, f64, f64)> = []
+    for line in std.text.lines(list) {
+        let read: Option<(str, f64, f64)> = try {
+            let end = std.text.rsplit_once(line, ",")?
+            let start = std.text.rsplit_once(end.before, ",")?
+            (std.text.trim(start.before).clone(), std.num.parse_f64(std.text.trim(start.after))?, std.num.parse_f64(std.text.trim(end.after))?)
+        }
+        let .Some((name, from, to)) = read else { continue }
+        if name != "" && name != ".." && !std.text.contains(name, "/") && !std.text.contains(name, "\\") { found.push((name, from, to)) }
+    }
+    found
+}

@@ -1,0 +1,139 @@
+/// States as they come: each made whole again of the ones held.
+namespace ig.protocol
+
+/// Decodes what a [[StateEncoder]] wrote. It keeps the last [[BASELINES]] states it decoded, and the newest a
+/// delta referenced, for deltas to reference.
+@derive(Default)
+pub struct StateDecoder {
+    /// The states a delta may reference, the oldest first.
+    priv kept: Vec<HeldState> = []
+    /// The newest state decoded (0: none that counts).
+    priv id: u64 = 0
+    /// The newest a delta referenced: the encoder's baseline, kept until a newer one is.
+    priv pinned: u64 = 0
+    /// A delta inflated.
+    priv inflated: Vec<u8> = []
+}
+
+priv struct HeldState { id: u64, snapshot: Vec<u8> }
+
+/// `message` with a state made whole, over a transport that keeps order: a state older than one decoded
+/// already is an error. See [[StateDecoder.accept]].
+pub fn StateDecoder.decode(
+    mut d: StateDecoder, move message: ServerMsg, mut nodes: ig.kernel.Nodes,
+) -> ServerMsg fails { DecodeError } {
+    match d.accept(message, mut nodes)? { .Some(message) => message, .None => fail DecodeError { why: "stale state" } }
+}
+
+/// `message` with a state made whole. None: a state that came too late, one newer being decoded already. Its
+/// signals are not lost: those after it carry them again until it is acknowledged.
+///
+/// Content is kept in `nodes` here, in the order it came, so whatever restores a later state finds what it
+/// names. A state that cannot be made is refused, and every state after it until a whole one comes.
+pub fn StateDecoder.accept(
+    mut d: StateDecoder, move message: ServerMsg, mut nodes: ig.kernel.Nodes,
+) -> Option<ServerMsg> fails { DecodeError } {
+    match message {
+        .Update(update) => {
+            if update.id <= d.id { return .None }
+            match (try make_state(mut d, update)) {
+                .Ok(state) => .Some(.State(state)),
+                .Err(e) => {
+                    d.kept.clear()
+                    d.id = 0
+                    fail e
+                },
+            }
+        },
+        .Content(sent) => {
+            let _ = receive_content(mut nodes, sent)?
+            .Some(.Content(sent))
+        },
+        other => .Some(other),
+    }
+}
+
+/// The newest state decoded, which a client acknowledges ([[ClientMsg.Ack]]).
+pub fn StateDecoder.newest(d: StateDecoder) -> Option<u64> { if d.id == 0 { .None } else { .Some(d.id) } }
+
+priv fn make_state(mut d: StateDecoder, move update: StateUpdate) -> StateMsg fails { DecodeError } {
+    let reference: Option<u64> = .None
+    if update.base is .Some(base) {
+        for i in 0..d.kept.len() { if d.kept[i].id == base { reference = .Some(i) } }
+        if reference is .None { fail DecodeError { why: "missing delta baseline" } }
+    }
+    let said: u64 = 0
+    for part in update.signals { said += part.bytes.raw.len() }
+    if said > MAX_SNAPSHOT_BYTES { fail DecodeError { why: "signals too large" } }
+    let limit = if reference is .None { MAX_SNAPSHOT_BYTES } else { MAX_DELTA_BYTES }
+    if update.payload.raw.len() > limit { fail DecodeError { why: "state payload too large" } }
+    let snapshot: Vec<u8> = []
+    d.inflated.clear()
+    if update.compression == .Lz4 { inflate(update.payload.raw, limit, "state payload", mut d.inflated)? }
+    let payload: [u8] = if update.compression == .Lz4 { d.inflated } else { update.payload.raw }
+    match reference {
+        .Some(at) => apply_delta(d.kept[at].snapshot, payload, mut snapshot)?,
+        .None => snapshot.push_bytes(payload),
+    }
+    if d.inflated.len() > SCRATCH { d.inflated = [] }
+
+    // What the states decoded before carried is not handed on again.
+    let after: u64 = if ig.math.fault("protocol.signals_handed_on_twice") { 0 } else { d.id }
+    let signals = Vec.with_capacity<u8>(said)
+    for part in update.signals { if part.state > after { signals.push_bytes(part.bytes.raw) } }
+    d.keep(update.id, update.base, snapshot)
+    StateMsg {
+        ack: update.ack, asked: update.asked, queued: update.queued, buffered_ms: update.buffered_ms,
+        travel: update.travel,
+        snapshot, signals,
+    }
+}
+
+/// Hold a state just made. Those before the one it was made of are never referenced again (an encoder's
+/// baseline only moves forward), nor are those past the most kept.
+priv fn StateDecoder.keep(mut d: StateDecoder, id: u64, base: Option<u64>, snapshot: [u8]) {
+    if base is .Some(base) { d.pinned = std.num.max(d.pinned, base) }
+    let held = HeldState { id: 0, snapshot: [] }
+    while d.kept.len() > 0 && base is .Some(_) && d.kept[0].id < d.pinned { held = d.kept.try_remove(0) ?? held }
+    if d.kept.len() > BASELINES {
+        let oldest: u64 = if d.kept[0].id == d.pinned { 1 } else { 0 }
+        held = d.kept.try_remove(oldest) ?? held
+    }
+    held.id = id
+    held.snapshot.clear()
+    held.snapshot.push_bytes(snapshot)
+    d.kept.push(held)
+    d.id = id
+}
+
+/// What a client does with each message off the wire before its frame sees it: decoded, and when that fails, a
+/// whole state asked for once, not again until a state decodes, which after a failure is a whole one. So a
+/// burst of deltas that cannot be applied costs the server one whole state.
+@derive(Default)
+pub struct Inbound { priv decoder: StateDecoder = StateDecoder {}, priv resync_pending: bool = false }
+
+/// What became of a message.
+@derive(Eq)
+pub enum Taken {
+    /// Decoded: a state, or anything else as it is.
+    Message(ServerMsg)
+    /// A state older than one decoded already.
+    Stale
+    /// It could not be decoded. `resync`: ask for a whole state ([[ClientMsg.Resync]]).
+    Failed { error: DecodeError, resync: bool }
+}
+
+/// Take in a message off the wire. `nodes` are the client's, which content goes into.
+pub fn Inbound.take(mut i: Inbound, bytes: [u8], mut nodes: ig.kernel.Nodes) -> Taken {
+    try {
+        let message = i.decoder.accept(decode<ServerMsg>(bytes)?, mut nodes)?
+        let .Some(message) = message else { return .Stale }
+        if message is .State(_) { i.resync_pending = ig.math.fault("protocol.resync_asked_only_once") }
+        .Message(message)
+    } catch {
+        error => .Failed { error, resync: !std.mem.replace(mut i.resync_pending, true) },
+    }
+}
+
+/// The newest state decoded, which a client acknowledges.
+pub fn Inbound.newest(i: Inbound) -> Option<u64> { i.decoder.newest() }

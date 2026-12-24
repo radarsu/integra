@@ -29,7 +29,7 @@
 //!   default, last). A state without `when` is entered only by a transition. Entering the state it
 //!   is in already does nothing, unless its `restart` trigger fired: then it starts over.
 //! - **Conditions** map params to a value (equal), or to `{"gt": x}`, `{"lt": x}`, `{"ge": x}`,
-//!   `{"le": x}`, `{"in": [...]}` or `{"not": v}`; all must hold.
+//!   `{"le": x}`, `{"in": [...]}` or `{"not": v}`, or several of these at once; all must hold.
 //! - **Blends.** A change of state is inertialized over the first of the layer's `blends` whose
 //!   `from` and `to` (names, with `*` matching any run of characters, or lists of them; either
 //!   left out matches anything) match, else over its `blend`; a transition may say its own.
@@ -664,48 +664,47 @@ impl Graph {
     }
 
     fn conditions(&self, conds: &BTreeMap<String, CondSpec>) -> Result<Vec<Cond>, String> {
-        conds
-            .iter()
-            .map(|(name, c)| {
-                let param = self.param(name).ok_or_else(|| format!("no param `{name}`"))?;
-                let (_, kind, names) = &self.params[param];
-                let value = |c: &CondSpec| -> Result<f32, String> {
-                    match c {
-                        CondSpec::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-                        CondSpec::Number(x) => Ok(*x),
-                        CondSpec::Name(n) => names
-                            .iter()
-                            .position(|v| v == n)
-                            .map(|i| i as f32)
-                            .ok_or_else(|| format!("param `{name}` has no value `{n}`")),
-                        CondSpec::Op(_) => Err(format!("param `{name}`: a value, not a test")),
+        let mut all = Vec::new();
+        for (name, c) in conds {
+            let param = self.param(name).ok_or_else(|| format!("no param `{name}`"))?;
+            let (_, kind, names) = &self.params[param];
+            let value = |c: &CondSpec| -> Result<f32, String> {
+                match c {
+                    CondSpec::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+                    CondSpec::Number(x) => Ok(*x),
+                    CondSpec::Name(n) => names
+                        .iter()
+                        .position(|v| v == n)
+                        .map(|i| i as f32)
+                        .ok_or_else(|| format!("param `{name}` has no value `{n}`")),
+                    CondSpec::Op(_) => Err(format!("param `{name}`: a value, not a test")),
+                }
+            };
+            let tests = match (kind, c) {
+                (ParamKind::Trigger, CondSpec::Bool(b)) => vec![Test::Fired(*b)],
+                (ParamKind::Trigger, _) => return Err(format!("trigger `{name}`: true or false")),
+                (_, CondSpec::Op(op)) => {
+                    let mut tests: Vec<Test> =
+                        [op.gt.map(Test::Gt), op.lt.map(Test::Lt), op.ge.map(Test::Ge), op.le.map(Test::Le)]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    if let Some(xs) = &op.r#in {
+                        tests.push(Test::In(xs.iter().map(value).collect::<Result<_, _>>()?));
                     }
-                };
-                let test = match (kind, c) {
-                    (ParamKind::Trigger, CondSpec::Bool(b)) => Test::Fired(*b),
-                    (ParamKind::Trigger, _) => return Err(format!("trigger `{name}`: true or false")),
-                    (_, CondSpec::Op(op)) => {
-                        if let Some(x) = op.gt {
-                            Test::Gt(x)
-                        } else if let Some(x) = op.lt {
-                            Test::Lt(x)
-                        } else if let Some(x) = op.ge {
-                            Test::Ge(x)
-                        } else if let Some(x) = op.le {
-                            Test::Le(x)
-                        } else if let Some(xs) = &op.r#in {
-                            Test::In(xs.iter().map(value).collect::<Result<_, _>>()?)
-                        } else if let Some(x) = &op.not {
-                            Test::Ne(value(x)?)
-                        } else {
-                            return Err(format!("param `{name}`: an empty test"));
-                        }
+                    if let Some(x) = &op.not {
+                        tests.push(Test::Ne(value(x)?));
                     }
-                    (_, c) => Test::Eq(value(c)?),
-                };
-                Ok(Cond { param, test })
-            })
-            .collect()
+                    if tests.is_empty() {
+                        return Err(format!("param `{name}`: an empty test"));
+                    }
+                    tests
+                }
+                (_, c) => vec![Test::Eq(value(c)?)],
+            };
+            all.extend(tests.into_iter().map(|test| Cond { param, test }));
+        }
+        Ok(all)
     }
 
     fn node(&mut self, spec: &NodeSpec) -> Result<Node, String> {
@@ -1057,6 +1056,18 @@ mod tests {
         assert_eq!((g.state(&m, 0).name.as_str(), m.layers[0].changed.unwrap().1), ("down", 0.8));
         g.step(&mut m, &mut p, 0.016);
         assert!(m.layers[0].changed.is_none() && (m.layers[0].since - 0.016).abs() < 1e-6);
+    }
+
+    #[test]
+    fn several_tests_of_one_param_must_all_hold() {
+        let g = graph();
+        let within = serde_json::from_str(r#"{ "speed": { "gt": 1, "lt": 3, "not": 2 } }"#).unwrap();
+        let within = g.conditions(&within).unwrap();
+        let mut p = g.params();
+        for (speed, holds) in [(0.5, false), (1.5, true), (2.0, false), (2.5, true), (3.5, false)] {
+            p.set(g.param("speed").unwrap(), speed);
+            assert_eq!(p.all(&within), holds, "{speed}");
+        }
     }
 
     #[test]

@@ -1,0 +1,208 @@
+/// An ASTC encoder ([[astc_encode]]) for phones' textures: blocks of 4 by 4 texels without the
+/// format's high dynamic range. The format lets a block share its bits out between the ends of its
+/// lines and the places on them, and what it leaves open is tried: from fine ends and coarse weights
+/// to the reverse, ends that only differ in how bright they are, a channel with weights of its own,
+/// fewer weights than texels, and a block in two parts. Each is refined as in [[bc7_encode]].
+namespace ig.codec
+
+/// The ASTC blocks of an RGBA8 image, 16 bytes for each 4 by 4 texels, row by row.
+pub fn astc_encode(rgba: [u8], width: u32, height: u32, space: AstcSpace) -> Vec<u8> needs { std.tasks.Tasks }
+    requires width % 4 == 0 && height % 4 == 0 && rgba.len() == width.to_u64() * height.to_u64() * 4
+{
+    let across = width.to_u64() / 4
+    let out: Vec<u8> = Vec.filled(rgba.len() / 4, 0u8)
+    if out.is_empty() { return out }
+    let blocks = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut blocks, across * BLOCK_BYTES) { y, mut row =>
+        for x in 0..across {
+            let bits = encoded_astc(load_texels(rgba, across * 4, x, y), space)
+            std.bytes.store_u64_le_slice(mut row, x * BLOCK_BYTES, bits.low)
+            std.bytes.store_u64_le_slice(mut row, x * BLOCK_BYTES + 8, bits.high)
+        }
+    }
+    out
+}
+
+/// What a way to write a block starts from: the lines and what their ends say, the grid of weights and
+/// their range, and the channel that has its own, or 4 for none.
+@derive(Copy)
+priv struct AstcPlan { subsets: Subsets, seed: u32 = 0, kind: u32, grid: u64 = 0, range: u64 = 0, apart: u64 = 4 }
+
+/// A way to write a block. `ends` has what is written of each line: both colours, or, where one is
+/// told from the other, its share of 256 in place of its red.
+@derive(Copy)
+priv struct AstcChoice {
+    error: f32
+    kind: u32 = 0
+    grid: u64 = 0
+    range: u64 = 0
+    planes: u64 = 1
+    /// The channel with weights of its own.
+    apart: u64 = 0
+    seed: u32 = 0
+    subsets: Subsets
+    ends: [simd<f32, 4>; 6]
+    /// The lines whose red and green are to be drawn halfway to blue.
+    drawn: [bool; 3] = [false; 3]
+    index: [simd<f32, 8>; 2]
+    second: [simd<f32, 8>; 2]
+}
+
+/// What stays the same while the ways to write a block are tried.
+@derive(Copy)
+priv struct AstcBlock { t: Texels, space: AstcSpace, channels: u64 }
+
+/// The error of a block that needs no better: a quarter of a step for each of its bytes, squared.
+priv const UNSEEN: f32 = 16.0
+
+/// How often a line is laid.
+priv const ASTC_ROUNDS: u64 = 2
+
+/// Lays the lines of a plan from `start` on and keeps what is better than `best`.
+priv fn try_plan(b: AstcBlock, plan: AstcPlan, start: [simd<f32, 4>; 6], mut best: AstcChoice) {
+    let s = plan.subsets
+    let planes: u64 = if plan.apart < 4 { 2 } else { 1 }
+    let range = END_RANGES[plan.grid][planes - 1][s.many - 1][plan.range][(numbers_of(plan.kind) / 2).to_u64()].to_u64()
+    if range == 0 { return }
+    let steps = steps_of(plan.range, b.space)
+    let ends = unsolved(start)
+    let least: f32 = 1.0e30
+    for round in 0..ASTC_ROUNDS {
+        let r = said_ends(ends, s.many, plan.kind, range)
+        let first = placed(b.t, s, r.values, 0, b.channels, plan.apart, steps, plan.grid)
+        let second = first
+        let error = first.error
+        if planes == 2 {
+            if error >= best.error * 1.2 { return }
+            second = placed(b.t, s, r.values, plan.apart, plan.apart + 1, 4, steps, plan.grid)
+            error += second.error
+        }
+        if error < best.error {
+            best = AstcChoice {
+                error, kind: r.kind, grid: plan.grid, range: plan.range, planes, apart: plan.apart, seed: plan.seed
+                subsets: s, ends: r.codes, drawn: r.drawn, index: first.index, second: second.index
+            }
+        }
+        // What is far off after one round does not become the best.
+        if error >= least || round + 1 == ASTC_ROUNDS || error > best.error * 1.2 { return }
+        least = error
+        let old = Solved { ends: r.values, pull: ends.pull }
+        ends = solved_ends(b.t, s, first.share, old)
+        if planes == 2 { ends = with_channel(ends, solved_ends(b.t, s, second.share, old), plan.apart) }
+    }
+}
+
+/// One line's `ends` but for one channel, which is another's.
+priv fn with_channel(ends: Solved, other: Solved, channel: u64) -> Solved {
+    let mark: [i32; 4] = [0; 4]
+    mark[channel] = 1
+    let there = std.simd.i32x4.from_array(mark) == std.simd.i32x4.splat(1)
+    let out = ends
+    for e in 0u64..2 { out.ends[e] = std.simd.f32x4.select(there, other.ends[e], ends.ends[e]) }
+    for i in 0u64..3 { out.pull[0][i] = std.simd.f32x4.select(there, other.pull[0][i], ends.pull[0][i]) }
+    out
+}
+
+/// A plan's grid and the range of its weights.
+@derive(Copy)
+priv struct Weights { grid: u64, range: u64 }
+
+/// What is tried where one channel has weights of its own: a weight for every texel in 3 to 5 steps,
+/// or fewer and finer ones.
+priv const APART_WEIGHTS: [Weights; 8] = [
+    Weights { grid: 0, range: 2 }, Weights { grid: 0, range: 3 }, Weights { grid: 0, range: 1 },
+    Weights { grid: 1, range: 5 }, Weights { grid: 2, range: 5 }, Weights { grid: 1, range: 6 },
+    Weights { grid: 2, range: 6 }, Weights { grid: 3, range: 8 },
+]
+
+/// Tries each channel with weights of its own.
+priv fn try_planes(b: AstcBlock, table: MomentTable, mut best: AstcChoice) {
+    let s = one_subset()
+    let all = moments_of(table, EVERY)
+    for apart in 0..b.channels {
+        // No ends come closer than the best line does.
+        if fitted_line(moments_without(all, apart), 3).rest >= best.error { continue }
+        let ends = laid_ends(b.t, s, table, apart)
+        let least = std.simd.f32x8.min(b.t.channel[apart][0], b.t.channel[apart][1]).reduce_min()
+        let most = std.simd.f32x8.max(b.t.channel[apart][0], b.t.channel[apart][1]).reduce_max()
+        ends[0] = with_lane(ends[0], apart, least)
+        ends[1] = with_lane(ends[1], apart, most)
+        for w in APART_WEIGHTS {
+            let plan = AstcPlan { subsets: s, kind: COLORS, grid: w.grid, range: w.range, apart }
+            if b.channels == 4 { plan.kind = COLORS_ALPHA }
+            try_plan(b, plan, ends, mut best)
+            if apart == 3 {
+                plan.kind = SCALED_ALPHA
+                try_plan(b, plan, ends, mut best)
+            }
+        }
+    }
+}
+
+@inline
+priv fn with_lane(x: simd<f32, 4>, k: u64, value: f32) -> simd<f32, 4> {
+    let out = x.to_array()
+    out[k] = value
+    std.simd.f32x4.from_array(out)
+}
+
+/// Tries lines with weights for every texel in each of `ranges`.
+priv fn try_ranges(
+    b: AstcBlock, s: Subsets, seed: u32, start: [simd<f32, 4>; 6], kind: u32, ranges: [u64], mut best: AstcChoice,
+) {
+    for range in ranges { try_plan(b, AstcPlan { subsets: s, seed, kind, range }, start, mut best) }
+}
+
+/// A block's bits.
+priv fn encoded_astc(t: Texels, space: AstcSpace) -> BlockBits {
+    let least: [f32; 4] = [0.0; 4]
+    let most: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        least[k] = std.simd.f32x8.min(t.channel[k][0], t.channel[k][1]).reduce_min()
+        most[k] = std.simd.f32x8.max(t.channel[k][0], t.channel[k][1]).reduce_max()
+    }
+    if least == most { return even_astc(least) }
+    written_astc(best_astc(t, space, least[3] < 255.0))
+}
+
+/// The best way to write a block that is not all one color; `clear` where some of it is not opaque.
+priv fn best_astc(t: Texels, space: AstcSpace, clear: bool) -> AstcChoice {
+    let one = one_subset()
+    let b = AstcBlock { t, space, channels: if clear { 4 } else { 3 } }
+    let table = moment_table(t, b.channels)
+    let ends = fitted_ends(t, one, table)
+    let best = AstcChoice { error: 1.0e30, subsets: one, ends, index: lanes(0.0), second: lanes(0.0) }
+    if clear {
+        try_ranges(b, one, 0, ends, COLORS_ALPHA, [6, 7, 8], mut best)
+        try_ranges(b, one, 0, ends, SCALED_ALPHA, [8, 10], mut best)
+        try_ranges(b, one, 0, ends, GRAYS_ALPHA, [11], mut best)
+    } else {
+        try_ranges(b, one, 0, ends, COLORS, [7, 8, 9, 10], mut best)
+        try_ranges(b, one, 0, ends, SCALED, [11], mut best)
+        try_ranges(b, one, 0, ends, GRAYS, [11], mut best)
+    }
+    for grid in 1u64..3 {
+        let plan = AstcPlan { subsets: one, kind: if clear { COLORS_ALPHA } else { COLORS }, grid, range: 11 }
+        try_plan(b, plan, ends, mut best)
+    }
+    if best.error <= UNSEEN { return best }
+    let list = likely_halves(t, table)
+    for _ in 0..HALVES_TRIED {
+        let at: u64 = 0
+        for i in 1..list.many { if list.rest[i] < list.rest[at] { at = i } }
+        if list.rest[at] >= best.error { break }
+        list.rest[at] = 1.0e30
+        let half = SEEDED[list.place[at].to_u64()]
+        let s = two_subsets(half[0])
+        let laid = fitted_ends(t, s, table)
+        if clear {
+            try_ranges(b, s, half[1], laid, COLORS_ALPHA, [1, 2], mut best)
+            try_ranges(b, s, half[1], laid, SCALED_ALPHA, [2, 3], mut best)
+        } else {
+            try_ranges(b, s, half[1], laid, COLORS, [2, 3, 4], mut best)
+            try_ranges(b, s, half[1], laid, SCALED, [4, 5], mut best)
+        }
+    }
+    try_planes(b, table, mut best)
+    best
+}

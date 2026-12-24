@@ -1,0 +1,367 @@
+/// `shatter`: break something into pieces of itself and draw the break over time as a game does: a sheet with a row
+/// for each number of pieces and a column for each moment after the blow, and what the fracture made and cost.
+///
+/// What is broken is a prop recipe's rock (what a boulder's break draws), a model recipe (a prop kind's, as the game
+/// breaks it), or a block a metre across (a structure's piece). The blow lands high on the side facing the camera and
+/// pushes away from it. The look-dev loop of breaking things: change the fracture or the motion, draw, look, repeat.
+namespace ig.cli
+
+/// Break a rock, a model or a block into pieces of itself and render the break over time, a row per fragment count.
+@derive(cli.Command)
+priv struct ShatterArgs {
+    /// A prop recipe whose rock is broken; without one (and no `--model`), a block a metre across.
+    @cli.Command(positional: true, value_name: "RECIPE")
+    recipe: Option<str>
+    /// A model recipe to break instead: baked, its vertex colours its materials', drawn plain.
+    @cli.Command(value_name: "RECIPE")
+    model: Option<str>
+    /// The half extents to fit `--model` to, X,Y,Z (a prop kind's `half`, as the game draws it).
+    half: Option<str>
+    /// The colour of a `--model`'s inside, linear R,G,B (default: pale wood).
+    inside: Option<str>
+    /// Where to write the PNG.
+    @cli.Command(value_name: "PNG")
+    out: str
+    /// The recipe's variant, and the fracture's seed.
+    seed: u64 = 1
+    /// How many pieces, one row each.
+    fragments: str = "6,14,32,64"
+    /// Seconds after the blow, one column each.
+    times: str = "0,0.1,0.25,0.5,1,2,3.9"
+    /// Size of each picture, WIDTHxHEIGHT.
+    size: str = "400x300"
+    /// How fast the blow throws what it strikes, m/s.
+    speed: f32 = 6.0
+    /// Where the camera stands round it, degrees (0: in front, on +Z).
+    yaw: f32 = 30.0
+    /// Time it instead, on a GPU with timestamp queries.
+    ///
+    /// Each row's load (`--objects` of the break at its `--fragments` count, mid-flight, casting shadows as
+    /// `--shadows` says) drawn against the stage alone: the marginal GPU milliseconds of a frame, the median over
+    /// `--repeats` interleaved pairs of batches of `--frames` frames. No picture is written.
+    bench: bool
+    /// How many objects broken at once, a row each.
+    objects: str = "2,4,8,16"
+    /// Whether their pieces cast shadows, a row each.
+    shadows: str = "false,false,true,true"
+    /// Interleaved pairs of batches (with the load, without) each row's median is taken over.
+    repeats: u64 = 5
+    /// Frames a batch.
+    frames: u64 = 30
+}
+
+pub fn shatter(mut p: Program)
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders
+    } {
+    p.offer<ShatterArgs>("shatter") { a => try a.run() }
+}
+
+/// Fresh-broken stone inside a rock: paler than its weathered face, no moss.
+priv const FRESH_STONE: ig.math.Vec3 = ig.math.Vec3 { x: 0.30, y: 0.29, z: 0.27 }
+/// A block's weathered face.
+priv const OLD_STONE: ig.math.Vec3 = ig.math.Vec3 { x: 0.2, y: 0.19, z: 0.18 }
+priv const PALE_WOOD: ig.math.Vec3 = ig.math.Vec3 { x: 0.52, y: 0.36, z: 0.2 }
+
+/// What is broken.
+priv struct Whole {
+    name: str
+    vertices: Vec<ig.render.MeshVertex> = []
+    /// None: a block, its hull all there is of it.
+    indices: Vec<u32> = []
+    shading: ig.render.Shading = .Stone
+    inside: ig.math.Vec3 = FRESH_STONE
+}
+
+/// `vertices` fitted to the box of half extents `half` standing on the origin, as a prop's model is fitted to its body.
+priv fn fit_to(mut vertices: Vec<ig.render.MeshVertex>, half: ig.math.Vec3) {
+    let (low, high) = (ig.math.Vec3.splat(std.f32.MAX), ig.math.Vec3.splat(-std.f32.MAX))
+    for v in vertices {
+        low = low.min(v.position)
+        high = high.max(v.position)
+    }
+    let scale = half.scale(2.0).div(high.sub(low).max(ig.math.Vec3.splat(1e-6)))
+    let middle = low.add(high).scale(0.5)
+    for v in mut vertices {
+        v.position = v.position.sub(middle).mul(scale).add(ig.math.vec3(0.0, half.y, 0.0))
+        let n = v.normal.div(scale)
+        v.normal = n.over(n.length().max(1e-6))
+    }
+}
+
+priv fn ShatterArgs.whole(a: ShatterArgs) -> Whole needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    if a.model is .Some(path) {
+        let baked = bake(path)?
+        let vertices = ig.render.baked_mesh(baked)
+        if a.half is .Some(text) { fit_to(mut vertices, parse_xyz(text)?) }
+        let inside = if a.inside is .Some(text) { parse_xyz(text)? } else { PALE_WOOD }
+        return Whole { name: path.clone(), vertices, indices: baked.indices, shading: .Plain, inside }
+    }
+    let .Some(path) = a.recipe else { return Whole { name: "a block" } }
+    let text = read_text(path)?
+    let recipe = ig.props.Recipe.from_json(text) catch { why => fail Failed { why: "$path: ${why.why}" } }
+    let made = ig.props.build(recipe, a.seed, .Full)
+    for part in made.parts {
+        if part.shading is .Stone {
+            let vertices = prop_vertices(part.vertices)
+            for v in mut vertices { v.sway = 0.0 }
+            return Whole { name: recipe.name.clone(), vertices, indices: part.indices.clone() }
+        }
+    }
+    fail Failed { why: "`${recipe.name}` has no stone to break" }
+}
+
+/// It in pieces about `sites`.
+priv fn Whole.broken(
+    w: Whole, mut f: ig.fracture.Fracturer, whole: ig.fracture.Region, sites: ig.fracture.Sites
+) -> ig.fracture.Fractured<ig.render.MeshVertex> {
+    if w.indices.is_empty() {
+        return f.hull(whole, sites, { p => ig.render.MeshVertex {
+            position: p.position, normal: p.normal, color: if p.broken { FRESH_STONE } else { OLD_STONE }
+        } })
+    }
+    let color = w.inside
+    f.mesh(sites, w.vertices, w.indices, { p =>
+        ig.render.MeshVertex { position: p.position, normal: p.normal, color, occlusion: 0.85 }
+    })
+}
+
+/// How the blow lands on it.
+@derive(Copy)
+priv struct Blow { impact: ig.math.Vec3, push: ig.math.Vec3, radius: f32 }
+
+priv fn ShatterArgs.run(
+    a: ShatterArgs
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ig.gpu.Driver, ig.render.Shaders }
+    fails { Failed } {
+    let (width, height) = parse_size(a.size)?
+    let counts = parse_counts(a.fragments)?
+    let times = parse_floats(a.times)?
+    let whole = a.whole()?
+    let began = std.sys.Clock.now()
+    let shape = if whole.indices.is_empty() {
+        ig.fracture.Region.of_box(ig.math.Aabb { min: ig.math.vec3(-0.5, 0.0, -0.5), max: ig.math.vec3(0.5, 1.0, 0.5) })
+    } else {
+        ig.fracture.Region.hull_of(whole.vertices)
+    }
+    let region_us = milliseconds(began) * 1000.0
+    let bounds = shape.bounds
+    let (centre, size) = (bounds.center(), bounds.max.sub(bounds.min))
+    let radius = size.length() * 0.5
+
+    // The camera stands at `yaw` round it, a little above, with room for the pieces to fly.
+    let (sin, cos) = ig.math.sin_cos(radians(a.yaw))
+    let toward = ig.math.vec3(sin, 0.0, cos)
+    let distance = radius * 6.0 + 2.0
+    let target = ig.math.vec3(centre.x, centre.y * 0.6, centre.z)
+    let eye = target.add(ig.math.vec3(sin * distance, distance * 0.45, cos * distance))
+    let camera = ig.render.Camera { eye, target, fov_y: radians(40.0), near: 0.05, far: 2000.0 }
+    let blow = Blow {
+        impact: ig.math.vec3(
+            centre.x + sin * size.x * 0.4, bounds.min.y + size.y * 0.75, centre.z + cos * size.z * 0.4
+        )
+        push: toward.scale(-0.45), radius
+    }
+
+    let began = std.sys.Clock.now()
+    let r = open_renderer(width, height, if a.bench {
+        ig.render.Settings { gpu_timing: true, auto_exposure: false }
+    } else { ig.render.Settings {} })?
+    let (vertices, indices) = ground_patch(distance * if a.bench { 8.0 } else { 4.0 }, 120)
+    let laid = Laid {}
+    laid.put(r.meshes.statics.upload(mut r.core, vertices, indices, .Ground), ig.render.MeshInstance {})
+    let lighting = r.light.models.daylight(SUN)
+    lighting.shadow_distance = distance * 3.0
+    let stage = laid.frame(camera, lighting)
+    if a.bench {
+        let told = a.time(mut r, whole, shape, blow, counts, stage)?
+        r.close()
+        return told
+    }
+
+    let fracturer = ig.fracture.Fracturer.new()
+    let pictures: Vec<Image> = []
+    let rows: Vec<std.json.Value> = []
+    for count in counts {
+        let breaking = std.sys.Clock.now()
+        let sites = ig.fracture.Sites.scatter(shape, count, a.seed, .Some(blow.impact))
+        let broken = whole.broken(mut fracturer, shape, sites)
+        let fracture_us = milliseconds(breaking) * 1000.0
+        let mesh = r.overlays.shatter.upload(mut r.core, broken, whole.shading)
+        let launch = ig.render.Launch {
+            at: ig.math.Vec3.ZERO, impact: blow.impact, speed: a.speed, push: blow.push, reach: radius, floor: 0.0
+            seed: a.seed.to_u32()
+        }
+        let draws: u64 = 0
+        let nothing = NoEffects {}
+        for age in times {
+            let shattered = [ig.render.Shattered { mesh, launch, age }]
+            pictures.push(picture_of(mut r, ig.render.Frame { vfx: .Some(nothing.with(shattered)), ..stage })?)
+            draws = std.num.max(draws, r.overlays.shatter.draw_count(0))
+        }
+        r.overlays.shatter.remove(mut r.core, mesh)
+        rows.push(ig.kernel.json_object([
+            ("asked", json_u64(count)), ("fragments", json_u64(broken.fragments.len())),
+            ("triangles", json_u64(broken.triangles())), ("vertices", json_u64(broken.vertices.len())),
+            ("fracture_us", json_f64(fracture_us.round())), ("draws_per_pass", json_u64(draws)),
+            ("smallest", json_f32(broken.fragments.fold(std.f32.MAX, { least, f => least.min(f.volume) }))),
+            ("largest", json_f32(broken.fragments.fold(0.0f32, { most, f => most.max(f.volume) })))
+        ]))
+    }
+    tiled(pictures, times.len().to_u32()).save(a.out)?
+    let told = ig.kernel.json_object([
+        ("broken", ig.kernel.json_str(whole.name)), ("region_us", json_f64(region_us.round())),
+        ("rows", ig.kernel.json_list(rows)), ("times", json_f32s(times)), ("out", ig.kernel.json_str(a.out)),
+        ("adapter", ig.kernel.json_str(adapter_told(r.core.gpu))), ("render_ms", json_f64(milliseconds(began).round()))
+    ])
+    r.close()
+    told
+}
+
+// ---- timing ----
+
+/// `true` or `false`, with commas between them.
+fn parse_flags(text: str) -> Vec<bool> fails { Failed } {
+    [match part.trim() {
+        "true" => true, "false" => false, _ => fail misused("`$text`: expected true or false, with commas between them")
+    } for part in text.split(",")]
+}
+
+/// The one in the middle; none of none.
+priv fn median_of(mut xs: Vec<f64>) -> Option<f64> {
+    if xs.is_empty() { return .None }
+    std.slice.sort_f64(mut xs)
+    .Some(xs[xs.len() / 2])
+}
+
+/// `count` frames timed after two to settle: their GPU totals, each told by its frame (a few more are drawn while the
+/// last timings come back).
+priv fn timed_batch(
+    mut r: ig.render.Renderer, frame: ig.render.Frame, count: u64
+) -> Vec<f64> needs { ig.gpu.Driver } {
+    let from = r.frames() + 2
+    let to = from + count
+    let newest: u64 = 0
+    let out: Vec<f64> = []
+    for k in 0..count + 2 + 16 {
+        r.draw(frame)
+        r.core.gpu.wait()
+        if r.gpu_times() is .Some(t) {
+            if t.frame > newest {
+                newest = t.frame
+                if t.frame > from && t.frame <= to { out.push(t.total_ms.to_f64()) }
+            }
+        }
+        if k + 1 >= count + 2 && newest >= to { break }
+    }
+    out
+}
+
+priv fn json_ms(ms: Option<f64>) -> std.json.Value { json_or_null(ms, { v => json_rounded(v, 1000.0) }) }
+
+/// What `with` costs a frame over `base`: pairs of batches, their order turned each pair; the median, least and most of
+/// the pairs' differences, and the base's median.
+priv fn marginal(
+    mut r: ig.render.Renderer, base: ig.render.Frame, with: ig.render.Frame, repeats: u64, frames: u64
+) -> std.json.Value needs { ig.gpu.Driver } {
+    for _ in 0..10 {
+        r.draw(with)
+        r.core.gpu.wait()
+        let _ = r.gpu_times()
+    }
+    let (deltas, bases): (Vec<f64>, Vec<f64>) = ([], [])
+    let (least, most) = (std.f64.MAX, -std.f64.MAX)
+    for k in 0..std.num.max(repeats, 1) {
+        let first = timed_batch(mut r, if k % 2 == 0 { base } else { with }, frames)
+        let second = timed_batch(mut r, if k % 2 == 0 { with } else { base }, frames)
+        let (a, b) = (median_of(mut first) ?? continue, median_of(mut second) ?? continue)
+        let (alone, loaded) = if k % 2 == 0 { (a, b) } else { (b, a) }
+        deltas.push(loaded - alone)
+        bases.push(alone)
+        least = least.min(loaded - alone)
+        most = most.max(loaded - alone)
+    }
+    ig.kernel.json_object([
+        ("marginal_ms", json_ms(median_of(mut deltas))), ("least_ms", json_rounded(least, 1000.0)),
+        ("most_ms", json_rounded(most, 1000.0)), ("stage_ms", json_ms(median_of(mut bases)))
+    ])
+}
+
+/// `--bench`: each row's load drawn against the stage alone, timed on the GPU.
+priv fn ShatterArgs.time(
+    a: ShatterArgs, mut r: ig.render.Renderer, whole: Whole, shape: ig.fracture.Region, blow: Blow, counts: [u64]
+    stage: ig.render.Frame
+) -> std.json.Value needs { ig.gpu.Driver } fails { Failed } {
+    if !r.core.gpu.has(.TimestampQuery) {
+        fail Failed {
+            why: "${adapter_told(r.core.gpu)}: no timestamp queries (tier ${tier_of(r)}), nothing can be timed"
+        }
+    }
+    let objects = parse_counts(a.objects)?
+    let shadows = parse_flags(a.shadows)?
+    // A grid four across, the objects a little apart; seen whole from `--yaw`, a little above.
+    let step = blow.radius * 2.6
+    let (sin, cos) = ig.math.sin_cos(radians(a.yaw))
+    let target = ig.math.vec3(0.0, blow.radius * 0.5, -1.5 * step)
+    let d = step * 5.0 + blow.radius * 4.0
+    let camera = ig.render.Camera { eye: target.add(ig.math.vec3(sin * d, d * 0.45, cos * d)), target, ..stage.camera }
+    let base = ig.render.Frame { camera, ..stage }
+    let nothing = NoEffects {}
+    let fracturer = ig.fracture.Fracturer.new()
+    let rows: Vec<std.json.Value> = []
+    for k in 0..counts.len() {
+        let many = if k < objects.len() { objects[k] } else { 1 }
+        let casts = if k < shadows.len() { shadows[k] } else { true }
+        let sites = ig.fracture.Sites.scatter(shape, counts[k], a.seed, .Some(blow.impact))
+        let broken = whole.broken(mut fracturer, shape, sites)
+        let mesh = r.overlays.shatter.upload(mut r.core, broken, whole.shading)
+        // Each in flight, at a moment of its own.
+        let shattered: Vec<ig.render.Shattered> = []
+        for o in 0..many {
+            let at = ig.math.vec3(((o % 4).to_f32() - 1.5) * step, 0.0, -(o / 4).to_f32() * step)
+            let launch = ig.render.Launch {
+                at, impact: at.add(blow.impact), speed: a.speed, push: blow.push, reach: blow.radius, floor: 0.0
+                seed: a.seed.to_u32().wrapping_add(o.to_u32()), shadows: casts
+            }
+            shattered.push(ig.render.Shattered { mesh, launch, age: 0.3 + 0.15 * (o % 6).to_f32() })
+        }
+        let with = ig.render.Frame { vfx: .Some(nothing.with(shattered)), ..base }
+        let gpu = marginal(mut r, base, with, a.repeats, a.frames)
+        rows.push(ig.kernel.json_object([
+            ("objects", json_u64(many)), ("fragments", json_u64(broken.fragments.len())),
+            ("triangles", json_u64(broken.triangles() * many)), ("shadows", json_bool(casts)),
+            ("draws_in_the_scene", json_u64(r.overlays.shatter.draw_count(0))), ("gpu", gpu)
+        ]))
+        r.overlays.shatter.remove(mut r.core, mesh)
+    }
+    let size = r.size()
+    ig.kernel.json_object([
+        ("broken", ig.kernel.json_str(whole.name)), ("bench", ig.kernel.json_list(rows)),
+        ("size", json_u32s([size.width, size.height])), ("adapter", ig.kernel.json_str(adapter_told(r.core.gpu)))
+    ])
+}
+
+
+/// The lists of effects that are nothing but broken objects ([[Unlisted]]).
+priv struct NoEffects {
+    sprites: Vec<ig.render.VfxSprite> = []
+    ribbons: Vec<ig.render.VfxRibbon> = []
+    points: Vec<ig.render.RibbonPoint> = []
+    meshes: Vec<ig.render.VfxMesh> = []
+    materials: Vec<ig.render.VfxMaterial> = []
+    fog: Vec<ig.render.FogBlob> = []
+    emitters: Vec<ig.render.VfxEmitter> = []
+    rows: Vec<ig.render.VfxRow> = []
+    volumes: Vec<ig.render.VfxVolume> = []
+    decals: Vec<ig.render.Decal> = []
+}
+
+/// `shattered`, and no other effect.
+priv fn NoEffects.with(no: NoEffects, shattered: [ig.render.Shattered]) -> ig.render.Vfx from { no, shattered } {
+    ig.render.Vfx {
+        sprites: no.sprites[..], ribbons: no.ribbons[..], points: no.points[..], meshes: no.meshes[..]
+        materials: no.materials[..], fog: no.fog[..], emitters: no.emitters[..], rows: no.rows[..]
+        volumes: no.volumes[..], decals: no.decals[..], shattered
+    }
+}

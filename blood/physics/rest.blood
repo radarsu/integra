@@ -1,0 +1,229 @@
+/// A body at rest costs nothing to move: the step that would change nothing is not taken.
+///
+/// Most bodies, most ticks, stand where they stood (asleep, waiting, reading, dead until the round ends). Their step asks
+/// the ground under them and the walls round them only to put them back where they were.
+///
+/// A step is a pure function of what it is given: everything but the solids (the body, the settings, all of what the ground
+/// is: its [[Stance]], which whoever steps a kind of body says) and, of the solids, those it is given or looks at within a
+/// box ([[Among]]: [[Moved.looked]], or the reach it gathers them in). So a step that was once taken and changed nothing
+/// changes nothing whenever all of that is the same again to the bit, and is skipped: [[Rests.known]] finds the stance and
+/// compares the solids near that box (a step that looked everywhere, as that of a body stuck in a solid does, is kept with
+/// the whole set of solids, [[Among.whole]], and holds while that is the same). Nothing is assumed about what a body is
+/// doing: a wish, a shove, a blow, ground changed anywhere, a solid appearing or going within what the step looked at all make
+/// a stance never seen before, and that step is taken.
+///
+/// What is kept is a memo, not state: a world has its [[Rests]] among its derived columns (`@ig.kernel.Columns(derived: true)`),
+/// so no snapshot, hash or recording knows of it, a replica starts with none, and a world stepped with it, with none, or with
+/// half of one is the same world to the bit: every stance says all of what its step was worked out from. [[Rests.set]] has a
+/// world's rules take every step anyway, or take the steps they would skip and check that they change nothing.
+///
+/// Nothing allocates once its places have held what a world keeps in them.
+namespace ig.physics
+
+/// What the rules do about a step known to change nothing.
+@derive(Copy, Eq, Show)
+pub enum Resting {
+    /// It is not taken: how a game runs.
+    Skipped,
+    /// Every step is taken, and none is remembered: the rules without this memo.
+    Stepped,
+    /// It is taken all the same, and must change nothing (the rules assert it).
+    Checked,
+}
+
+/// Everything a kind of body's step is worked out from but the solids, as plain words: equal stances among equal solids (those
+/// the step looks at, [[Among]]) step alike. Equality is of bits, never of numbers (a zero is not its negative, and what is not
+/// a number is itself). One is made once and started over for every body ([[Stance.of]]).
+@derive(Default)
+pub struct Stance { words: Vec<u32> = [] }
+
+/// `body` about to step with `settings`, the ground being what the keys `ground` say (none: no ground).
+pub fn Stance.of(mut s: Stance, body: Body, settings: CharacterSettings, ground: [u64]) {
+    s.words.clear()
+    s.words.push(ground.len().to_u32())
+    for key in ground { s.wide(key) }
+    for w in bits(body) { s.words.push(w) }
+    for x in [settings.dt, settings.gravity, settings.terminal_speed, settings.min_vertical_speed ?? 0.0, settings.step_height, settings.skin, settings.sink, settings.snap, settings.terrain_gravity, settings.walkable] {
+        s.words.push(x.to_bits())
+    }
+    s.words.push(if settings.min_vertical_speed.is_some() { 1 } else { 0 })
+    s.words.push(settings.clear_flags)
+}
+
+/// With one word more, or two.
+@inline pub fn Stance.with(mut s: Stance, word: u32) { s.words.push(word) }
+@inline
+pub fn Stance.wide(mut s: Stance, word: u64) {
+    s.words.push((word & 0xffff_ffff).to_u32())
+    s.words.push((word >> 32).to_u32())
+}
+
+/// `body` to the bit: what a step that changed nothing leaves as it was.
+pub fn bits(body: Body) -> [u32; 10] {
+    let (p, v, h) = (body.pos, body.vel, body.half)
+    [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), h.x.to_bits(), h.y.to_bits(), h.z.to_bits(), body.flags]
+}
+
+/// The solids a step is taken among, as the step is given them.
+pub trait Among {
+    /// What names the whole set of solids: another whenever any of it is (a column's stamp): what a step that looked everywhere
+    /// is kept with.
+    fn whole(w: Self) -> u64
+    /// Those of the whole set a step that looks at no solid outside `looked` meets, in the order it meets them. Never asked
+    /// about [[EVERYWHERE]].
+    fn blocks_in(w: Self, looked: ig.math.Aabb, each: ig.spatial.Hull -> ())
+    /// The solids after those such a step meets (every one of them for [[EVERYWHERE]]), in order.
+    fn others_in(w: Self, looked: ig.math.Aabb, each: ig.spatial.Hull -> ())
+}
+
+/// A step that changed nothing.
+@derive(Default)
+priv struct Rest {
+    /// Of what stance (none kept here yet: no words).
+    stance: Vec<u32> = []
+    /// The box outside which it looked at no solid.
+    looked: ig.math.Aabb = ig.math.Aabb {}
+    /// The solids it met ([[Among]]), in order, to the bit; of a step that looked everywhere, those after the whole set.
+    solids: Vec<u32> = []
+}
+
+/// Places a world keeps steps in (a power of two), and how many in a row a stance may be in.
+priv const SLOTS: u64 = 1024
+priv const SLOTS_IN_ROW: u64 = 4
+
+/// A world's steps of one kind of body known to change nothing, and what its rules do about them.
+@derive(Default)
+pub struct Rests {
+    mode: Resting = .Skipped
+    /// How many steps were known to change nothing (and skipped, or checked) so far.
+    pub rested: u64 = 0
+    /// [[SLOTS]] places once a step is kept, none before: a world with no such body keeps nothing.
+    steps: Vec<Rest> = []
+    /// The whole set the kept steps that looked everywhere were taken among ([[Rests.keep]]).
+    whole: Option<u64> = .None
+}
+
+pub fn Rests.mode(r: Rests) -> Resting { r.mode }
+
+/// Have a world's rules do `mode` about steps known to change nothing, from now on, knowing none yet (a test's switch).
+pub fn Rests.set(mut r: Rests, mode: Resting) {
+    r.mode = mode
+    r.steps.clear()
+    r.whole = .None
+}
+
+/// Where `stance` is looked for first, and which of the places after that one it takes from another when all are taken.
+priv fn place(stance: [u32]) -> (u64, u64) {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for w in stance {
+        h = (h ^ w.to_u64()).wrapping_mul(0x0000_0100_0000_01b3)
+        h ^= h >> 32
+    }
+    (h & (SLOTS - 1), (h >> 40) % SLOTS_IN_ROW)
+}
+
+/// A solid to the bit: its box, how many planes cut it, and those.
+priv fn write_hull(hull: ig.spatial.Hull, mut to: Vec<u32>) {
+    let (lo, hi) = (hull.bounds.min, hull.bounds.max)
+    for x in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] { to.push(x.to_bits()) }
+    let cuts = hull.cuts()
+    to.push(cuts.len().to_u32())
+    for cut in cuts {
+        for x in [cut.normal.x, cut.normal.y, cut.normal.z, cut.offset] { to.push(x.to_bits()) }
+    }
+}
+
+/// Whether the words at `at` of `kept` are those of `hull`; `at` then is past them.
+priv fn same_hull(hull: ig.spatial.Hull, kept: [u32], mut at: u64) -> bool {
+    let (lo, hi) = (hull.bounds.min, hull.bounds.max)
+    let cuts = hull.cuts()
+    let from = at
+    at += 7 + cuts.len() * 4
+    if at > kept.len() || kept[from + 6] != cuts.len().to_u32() { return false }
+    let same = true
+    let k = from
+    for x in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] {
+        same = same && kept[k] == x.to_bits()
+        k += 1
+    }
+    k += 1
+    for cut in cuts {
+        for x in [cut.normal.x, cut.normal.y, cut.normal.z, cut.offset] {
+            same = same && kept[k] == x.to_bits()
+            k += 1
+        }
+    }
+    same
+}
+
+priv fn same_words(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() {
+        if a[k] != b[k] { return false }
+    }
+    true
+}
+
+/// Whether the step from `stance` among `among` is known to change nothing: it was taken from this stance before, changed
+/// nothing, and the solids it would meet are the same ones in the same order. One that is counts ([[Rests.rested]]).
+pub fn Rests.known<A: Among>(mut r: Rests, stance: Stance, among: A) -> bool {
+    if r.steps.len() == 0 { return false }
+    let (first, _) = place(stance.words)
+    for n in 0..SLOTS_IN_ROW {
+        let k = (first + n) & (SLOTS - 1)
+        if !same_words(r.steps[k].stance, stance.words) { continue }
+        let looked = r.steps[k].looked
+        let at: u64 = 0
+        let same = true
+        if looked != EVERYWHERE {
+            Among.blocks_in(among, looked) { hull => same = same && same_hull(hull, r.steps[k].solids, mut at) }
+        } else if r.whole != .Some(Among.whole(among)) {
+            return false
+        }
+        Among.others_in(among, looked) { hull => same = same && same_hull(hull, r.steps[k].solids, mut at) }
+        if !same || at != r.steps[k].solids.len() { return false }
+        r.rested += 1
+        return true
+    }
+    false
+}
+
+/// Keep that the step from `stance` among `among`, which looked at none of its solids outside `looked`, changed nothing. One
+/// that looked everywhere (a body in a solid, taken out of it and put back: every tick, where it is stuck) is kept with the
+/// whole set itself, and only those of the whole set last kept so.
+pub fn Rests.keep<A: Among>(mut r: Rests, stance: Stance, looked: ig.math.Aabb, among: A) {
+    if r.steps.len() == 0 {
+        for _ in 0..SLOTS { r.steps.push(Rest {}) }
+    }
+    let everywhere = looked == EVERYWHERE
+    let whole = Among.whole(among)
+    if everywhere && r.whole != .Some(whole) {
+        for k in 0..SLOTS {
+            if r.steps[k].looked == EVERYWHERE { r.steps[k].stance.clear() }
+        }
+        r.whole = .Some(whole)
+    }
+    // Where this stance is already (with other solids round it), else a free place, else another's.
+    let (first, taken) = place(stance.words)
+    let at = (first + taken) & (SLOTS - 1)
+    let free = false
+    for n in 0..SLOTS_IN_ROW {
+        let k = (first + n) & (SLOTS - 1)
+        if same_words(r.steps[k].stance, stance.words) {
+            at = k
+            break
+        }
+        if !free && r.steps[k].stance.len() == 0 {
+            at = k
+            free = true
+        }
+    }
+    r.steps[at].looked = looked
+    r.steps[at].stance.clear()
+    for w in stance.words { r.steps[at].stance.push(w) }
+    r.steps[at].solids.clear()
+    if !everywhere {
+        Among.blocks_in(among, looked) { hull => write_hull(hull, mut r.steps[at].solids) }
+    }
+    Among.others_in(among, looked) { hull => write_hull(hull, mut r.steps[at].solids) }
+}

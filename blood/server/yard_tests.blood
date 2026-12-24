@@ -1,0 +1,203 @@
+/// A server stepping its partitions as the simulation's thread does, by hand and without the network: its keeper,
+/// archivist and builder work between two ticks, on this thread, and the fleet is played here, which answers every move
+/// out as the control plane would for an instance it places on this node (under a new epoch each time).
+namespace ig.server
+
+/// The toy, as a server takes it.
+@derive(Copy)
+pub struct ToyTitle {}
+
+impl Title<ig.toy.Toy, ig.toy.Press> for ToyTitle {
+    fn game(t: ToyTitle, data: ig.data.Pack) -> ig.kernel.Game<ig.toy.Toy, ig.toy.Press>
+        fails { ig.kernel.Unordered, ig.kernel.BadDefs } { ig.toy.toy()? }
+    fn hosting(t: ToyTitle) -> ig.kernel.Hosting<ig.toy.Toy> { ig.toy.hosting() }
+    fn observed(t: ToyTitle) -> ig.kernel.Observed<ig.toy.Toy> { ig.toy.observed() }
+    fn toolkit(t: ToyTitle) -> ig.kernel.Toolkit<ig.toy.Toy, ig.toy.Press> { ig.toy.toolkit() }
+}
+
+impl ig.kernel.Viewing<ig.toy.Toy> for ToyTitle {}
+
+/// The ticks a second of the toy.
+const HZ: u64 = 10
+/// The ticks a partition has to be vacant for before it is let go, and a check more.
+const GRACE: u64 = (LET_GO_AFTER + 1) * HZ
+const TICK: u64 = SECOND / HZ
+
+/// What stands under a rig.
+bundle YardHost = { ig.host.Backend, std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+struct Yard {
+    realm: Realm<ig.toy.Toy, ig.toy.Press, ToyTitle>
+    keeper: Keeper
+    archivist: Archivist
+    made: Vec<Made<ig.toy.Toy>>
+    now: u64
+    /// The last epoch handed out as the control plane.
+    epoch: u64
+    /// Every prewarm asked of the fleet, in order; and an instance it places on another node.
+    prewarms: Vec<str>
+    elsewhere: str
+    /// How many times the server asked the control plane to start the game over.
+    resets: u32
+    /// What it said to the control plane besides, and to other nodes, kept for the test.
+    notices: Vec<ig.cluster.ControlRequest>
+    admitted: Vec<Result<str, str>>
+}
+
+fn Yard.new(places: Vec<(str, bool)>, move config: RealmConfig = RealmConfig {}) -> Yard
+    fails { BadGame, ig.kernel.BadStart } {
+    let data: ig.data.Pack = ig.data.Pack.new()
+    let realm = Realm.new<ig.toy.Toy, ig.toy.Press, ToyTitle>(ToyTitle {}, data, config)?
+    let at: u64 = 0
+    for (name, on_demand) in places {
+        realm.host_level(name, at, on_demand)?
+        at += 1
+    }
+    Yard {
+        realm, keeper: Keeper.new(), archivist: Archivist.new(), made: [],
+        now: 100 * SECOND, epoch: 0, prewarms: [], elsewhere: "", resets: 0, notices: [], admitted: [],
+    }
+}
+
+/// Hosts a world of the toy's level, never saved.
+fn Realm.host_level(
+    mut r: Realm<ig.toy.Toy, ig.toy.Press, ToyTitle>, name: str, seed: u64, on_demand: bool
+) -> Key fails { ig.kernel.BadStart } {
+    let world = r.game.start(.Some(ig.toy.LEVEL), seed)?
+    let hosted = Hosted.new(r.game, name, .Some(ig.toy.LEVEL), world, r.config.state_every, on_demand)
+    hosted.table = r.rules.table(r.game, .Some(ig.toy.LEVEL))
+    r.hosts.push(hosted)
+}
+
+/// Stopped as the server does: a last save of everything, every journal flushed. (One let go without it is one whose
+/// process died.)
+fn Yard.stop(move r: Yard) needs { YardHost } fails { SaveFailed, std.sys.IoError } {
+    r.realm.stop()
+    r.work()?
+    r.keeper.finish()?
+    r.archivist.flush()?
+}
+
+/// One step of its partitions, on this thread alone.
+fn Yard.step(mut r: Yard) needs { std.sys.Clock } {
+    let crew = Crew.new<ig.toy.Toy, ig.toy.Press>(0)
+    r.realm.step(crew)
+    crew.release()
+}
+
+/// One tick, as [[Realm.tick]] takes it (without clients).
+fn Yard.tick(mut r: Yard) needs { YardHost } fails { SaveFailed } {
+    r.answer()
+    r.now += TICK
+    r.realm.begin(r.now, 0)
+    r.realm.unpark()
+    r.step()
+    r.realm.journal()?
+    r.realm.hand_over()
+    for made in move std.mem.take(mut r.made) { r.realm.made(made) }
+    r.realm.start_builds()
+    r.realm.take_reels()
+    r.realm.ticks += 1
+    if r.realm.ticks % HZ == 0 { r.realm.chores() }
+    r.work()?
+}
+
+fn Yard.ticks(mut r: Yard, n: u64) needs { YardHost } fails { SaveFailed } { for _ in 0..n { r.tick()? } }
+
+/// What the keeper, the archivist and the builder were handed, done.
+priv fn Yard.work(mut r: Yard) needs { YardHost } fails { SaveFailed } {
+    for save in move std.mem.take(mut r.realm.saves.out) {
+        let kept = r.keeper.write(save)?
+        r.realm.saves.heard(kept)
+    }
+    for what in move std.mem.take(mut r.realm.post.reels) {
+        if r.archivist.write(what) is .Some(said) { r.realm.reeled(said) }
+    }
+    for plan in move std.mem.take(mut r.realm.post.plans) {
+        r.made.push(make_world(r.realm.game, r.realm.hosting, plan))
+    }
+    r.realm.post.log.clear()
+}
+
+/// What the fleet was asked, answered as a control plane that places every instance on this node would.
+priv fn Yard.answer(mut r: Yard) needs { std.sys.Random } {
+    for what in move std.mem.take(mut r.realm.post.plane) {
+        match what {
+            .Depart(Departing { id, to, .. }) => {
+                r.epoch += 1
+                r.realm.heard(.Departed { id, to, outcome: .Here { epoch: ig.kernel.Epoch { raw: r.epoch } } })
+            },
+            .Prewarm { to, .. } => {
+                r.prewarms.push(to.clone())
+                r.epoch += 1
+                let epoch: Option<ig.kernel.Epoch> =
+                    if to == r.elsewhere { .None } else { .Some(ig.kernel.Epoch { raw: r.epoch }) }
+                r.realm.heard(.Prewarmed { to, epoch })
+            },
+            .Notice(.Reset { .. }) => r.resets += 1,
+            .Notice(request) => r.notices.push(request),
+            .Admitted { ticket, .. } => r.admitted.push(ticket),
+            _ => {},
+        }
+    }
+}
+
+/// Ticks until `done` holds; whether it ever did.
+fn Yard.until(mut r: Yard, done: Realm<ig.toy.Toy, ig.toy.Press, ToyTitle> -> bool) -> bool
+    needs { YardHost } fails { SaveFailed } {
+    for _ in 0..4000 {
+        if done(r.realm) { return true }
+        r.tick()?
+    }
+    false
+}
+
+/// The control plane's word to host `name` of `level` under `epoch`.
+fn Yard.host(mut r: Yard, name: str, level: str, epoch: u64) needs { std.sys.Random } {
+    let spec = ig.cluster.PartitionSpec {
+        name: name.clone(), level: level.clone(), seed: 0, kind: .Game, epoch: ig.kernel.Epoch { raw: epoch },
+    }
+    r.realm.heard(.Push(.Host { spec }))
+}
+
+fn Yard.is_hosted(r: Yard, name: str) -> bool { r.realm.hosts.named(name) is .Some(_) }
+
+/// The place of partition `name`, which is hosted.
+fn Yard.place(r: Yard, name: str) -> u64 { r.realm.hosts.named(name) ?? 999 }
+fn Yard.key(r: Yard, name: str) -> Key { r.realm.hosts.list[r.place(name)].key }
+
+/// Words for partition `name`'s rules, in its next tick.
+fn Yard.tell(mut r: Yard, name: str, words: str) {
+    let i = r.place(name)
+    r.realm.hosts.list[i].authority.tell(.Message { from: "test", body: std.bytes.of_str(words) })
+}
+
+fn Yard.state(r: Yard, name: str) -> ig.toy.State { r.realm.hosts.list[r.place(name)].authority.world.state.state.get() }
+fn Yard.bots(r: Yard, name: str) -> Vec<ig.kernel.ActorId> { r.realm.hosts.list[r.place(name)].authority.bots() }
+fn Yard.now_of(r: Yard, name: str) -> u64 { r.realm.hosts.list[r.place(name)].now() }
+
+/// A bot in partition `name`.
+fn Yard.seat_bot(mut r: Yard, name: str, seed: u64) {
+    let i = r.place(name)
+    let _ = r.realm.hosts.list[i].authority.join_bot(r.realm.game, ig.kernel.Join {}, seed, ig.host.Link {})
+}
+
+/// A bot seated in `from` goes to instance `n`, built (or loaded) for it: whether it got there.
+fn Yard.send_bot(mut r: Yard, from: str, n: u64) -> bool needs { YardHost } fails { SaveFailed } {
+    r.seat_bot(from, n)
+    r.tick()?
+    r.tell(from, "go $n")
+    let name = ig.toy.instance_name(n)
+    let is_there = r.until({ realm =>
+        match realm.hosts.named(name) { .Some(i) => realm.hosts.list[i].authority.bots().len() > 0, .None => false }
+    })?
+    is_there && r.bots(from).len() == 0
+}
+
+/// Everyone in `name` leaves.
+fn Yard.empty(mut r: Yard, name: str) {
+    let i = r.place(name)
+    for bot in r.bots(name) { r.realm.hosts.list[i].authority.leave(bot) }
+}
+
+fn Yard.hash_of(r: Yard, name: str) -> ig.kernel.StateHash { r.realm.hosts.list[r.place(name)].authority.world.hash() }

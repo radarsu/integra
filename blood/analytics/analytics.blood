@@ -1,0 +1,337 @@
+/// Player analytics, written beside the play and never in its way (`docs/architecture/analytics.md`).
+///
+/// A driver (the game server) makes one [[Sink]] and hands it every [[Event]] with [[Sink.offer]]: a try at a
+/// bounded queue, and nothing else. A full queue drops the event and counts it ([[Stats.dropped]]); nothing
+/// waits, nothing is retried. One task of the sink's own ([[Writer.run]]) takes the events, turns each into a
+/// JSON line and appends it to the file of its UTC day:
+///
+/// ```text
+/// <dir>/raw/<YYYY-MM-DD>/<node>-<started ms>.jsonl
+/// ```
+///
+/// A line reaches its file as soon as nothing more waits behind it, or [[BATCH]] bytes of them do. A write that
+/// fails (a full disk, a permission) is said once on stderr and ends the writer: the sink is [[Stats.failed]] from
+/// then on, every later event is dropped, and the driver goes on as if nothing happened. That is the one place an
+/// error is swallowed on purpose: analytics is never worth a player's game.
+///
+/// What the simulation pays per event is the [[Event]] itself: a rule's fact ([[Event.fact]]) keeps its numbers and
+/// the names its kind gives them ([[Props.Named]]) and becomes JSON on the writer.
+namespace ig.analytics
+
+/// How many events wait for the writer before more are dropped.
+pub const QUEUE: u64 = 32_768
+
+/// How many bytes of lines the writer gathers, at most, before writing them.
+priv const BATCH: u64 = 65_536
+
+priv const DAY_MS: u64 = 86_400_000
+
+/// Who said it.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// The server itself: sessions, travel, whereabouts.
+    Server
+    /// The game's rules: a fact.
+    Rules
+    /// A player's browser.
+    Client
+    /// The recordings, replayed afterwards by a game's analytics program.
+    Mined
+}
+
+pub fn Source.name(s: Source) -> str {
+    match s {
+        .Server => "server",
+        .Rules => "rules",
+        .Client => "client",
+        .Mined => "mined",
+    }
+}
+
+/// An event's own fields.
+@derive(Eq)
+pub enum Props {
+    Nothing
+    /// Numbers, under the names their kind gives them (a fact's), as many as there are names.
+    Named { names: Vec<str>, values: ig.kernel.FactValues }
+    /// A JSON object.
+    Json(std.json.Value)
+}
+
+/// One thing that happened (see `docs/architecture/analytics.md`, *An event*):
+/// `Event { account: .Some(7), ..Event.new(.Server, "travel") }`.
+@derive(Eq)
+pub struct Event {
+    /// When, Unix milliseconds.
+    pub t: u64
+    pub src: Source
+    pub kind: str
+    pub account: Option<u64> = .None
+    pub character: Option<u64> = .None
+    pub partition: Option<str> = .None
+    /// A browser's random id, and its page load's.
+    pub device: Option<str> = .None
+    pub page: Option<str> = .None
+    pub props: Props = Props.Nothing
+}
+
+/// `kind` from `src`, now, about nobody yet.
+pub fn Event.new(src: Source, move kind: str) -> Event needs { std.sys.Clock } { Event { t: now_ms(), src, kind } }
+
+/// `fact`, of the game's catalog's `kind`, now, about the character it is about. Its driver adds what only it
+/// knows: `Event { account, partition, ..Event.fact(kind, fact) }`.
+pub fn Event.fact(kind: ig.kernel.FactKind, fact: ig.kernel.Fact) -> Event needs { std.sys.Clock } requires fact.kind == kind.id {
+    let props = Props.Named { names: kind.fields.clone(), values: fact.values }
+    Event { character: .Some(fact.identity), props, ..Event.new(.Rules, kind.name.clone()) }
+}
+
+/// Its line: the JSON object `docs/architecture/analytics.md` describes, `build` and `node` the writer's.
+pub fn Event.line(e: Event, build: str, node: str) -> str {
+    let out = std.bytes.Bytes.new()
+    e.write(build, node, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn Event.write(e: Event, build: str, node: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"account\":")
+    push_number(mut out, e.account)
+    push_field(mut out, "build", build)
+    out.push_str(",\"character\":")
+    push_number(mut out, e.character)
+    push_field(mut out, "day", day(e.t))
+    push_optional(mut out, "device", e.device)
+    push_field(mut out, "kind", e.kind)
+    push_field(mut out, "node", node)
+    push_optional(mut out, "page", e.page)
+    push_optional(mut out, "partition", e.partition)
+    out.push_str(",\"props\":")
+    match e.props {
+        .Nothing => out.push_str("{}"),
+        .Named { names, values } => {
+            out.push_byte('{')
+            for i in 0..std.num.min(names.len(), 6) {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, names[i])
+                out.push_byte(':')
+                out.push_i64(values.raw[i])
+            }
+            out.push_byte('}')
+        },
+        .Json(value) => out.push_str(value.encode()),
+    }
+    push_field(mut out, "src", e.src.name())
+    out.push_str(",\"t\":")
+    out.push_u64(e.t)
+    out.push_byte('}')
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, n: Option<u64>) {
+    if n is .Some(x) { out.push_u64(x) } else { out.push_str("null") }
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+}
+
+priv fn push_optional(mut out: std.bytes.Bytes, name: str, value: Option<str>) {
+    if value is .Some(text) {
+        push_field(mut out, name, text)
+    } else {
+        out.push_str(",\"")
+        out.push_str(name)
+        out.push_str("\":null")
+    }
+}
+
+/// How the sink is doing (the server's `/api/status`, and a line of its own every minute).
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stats {
+    /// Taken and not written yet.
+    pub queued: u64
+    pub written: u64
+    /// Dropped: the queue was full, the writer had failed, or analytics is off.
+    pub dropped: u64
+    /// Whether the writer stopped on an error: every event is dropped from then on.
+    pub failed: bool
+}
+
+priv struct Counters {
+    offered: std.sync.Atomic<u64>
+    written: std.sync.Atomic<u64>
+    dropped: std.sync.Atomic<u64>
+    failed: std.sync.Atomic<bool>
+}
+
+/// Where events go. Each task that offers has a handle of its own ([[Sink.share]]); the writer ends once every
+/// handle is released.
+pub struct Sink {
+    priv queue: Option<std.sync.Sink<Event>>
+    priv counters: std.sync.Shared<Counters>
+}
+
+/// What a sink writes as.
+pub struct Config {
+    /// The analytics directory: events go under its `raw/`.
+    pub dir: str
+    /// The server writing (its files are its own: several write the same days).
+    pub node: str
+    /// The build (its commit).
+    pub build: str
+    /// How many events may wait.
+    pub queue: u64 = QUEUE
+}
+
+priv fn counting() -> std.sync.Shared<Counters> {
+    std.sync.Shared.new(Counters {
+        offered: std.sync.Atomic.new(0u64),
+        written: std.sync.Atomic.new(0u64),
+        dropped: std.sync.Atomic.new(0u64),
+        failed: std.sync.Atomic.new(false),
+    })
+}
+
+/// Analytics off: every event is dropped.
+pub fn Sink.off() -> Sink { Sink { queue: .None, counters: counting() } }
+
+/// Writing as `config` says, once its writer runs: `fork { writer.run() }` in a scope of the driver's,
+/// which closes it after ([[Writer.close]]).
+pub fn Sink.open(move config: Config) -> (Sink, Writer) needs { std.sys.Clock } {
+    let events = std.sync.Channel.new<Event>(config.queue)
+    let counters = counting()
+    let sink = Sink { queue: .Some(events.sink()), counters: counters.share() }
+    let raw = std.path.join(config.dir, "raw")
+    let file = "${safe(config.node)}-${now_ms()}.jsonl"
+    let (build, node) = (config.build, config.node)
+    let writer = Writer { events: move events, counters: move counters, raw, file, build, node }
+    (move sink, move writer)
+}
+
+/// Another handle on the same sink, for another task.
+pub fn Sink.share(s: Sink) -> Sink {
+    let queue: Option<std.sync.Sink<Event>> = match s.queue {
+        .Some(q) => .Some(q.share()),
+        .None => .None,
+    }
+    Sink { queue: move queue, counters: s.counters.share() }
+}
+
+/// Lets go of this handle: once the last is, the writer writes what still waits and ends.
+pub fn Sink.release(move s: Sink) {
+    let Sink { queue, counters } = move s
+    match move queue {
+        .Some(q) => std.sync.Sink.release(move q),
+        .None => {},
+    }
+    std.sync.Shared.release(move counters)
+}
+
+/// Hand `event` to the writer, or drop it: never waits.
+pub fn Sink.offer(s: Sink, move event: Event) {
+    s.counters.with { c => count(c.offered, 1) }
+    let taken = if s.queue is .Some(q) { q.try_send(move event).is_ok() } else { false }
+    if !taken { s.counters.with { c => count(c.dropped, 1) } }
+}
+
+/// Whether events are written at all (on, and the writer has not failed): what a caller may ask before making one
+/// that costs anything to make.
+pub fn Sink.on(s: Sink) -> bool { s.queue.is_some() && !s.stats().failed }
+
+pub fn Sink.stats(s: Sink) -> Stats {
+    s.counters.with { c =>
+        let failed = c.failed.load(.Relaxed)
+        let written = c.written.load(.Relaxed)
+        let refused = c.dropped.load(.Relaxed)
+        let left = c.offered.load(.Relaxed).saturating_sub(written)
+        // Failed, all it did not write is lost: what it had taken, what still waited, what came after.
+        let dropped = if failed { left } else { refused }
+        Stats { queued: left.saturating_sub(dropped), written, dropped, failed }
+    }
+}
+
+priv fn count(counter: std.sync.Atomic<u64>, n: u64) { let _ = counter.fetch_add(n, .Relaxed) }
+
+/// The one task that writes a sink's events.
+pub struct Writer {
+    priv events: std.sync.Channel<Event>
+    priv counters: std.sync.Shared<Counters>
+    priv raw: str
+    priv file: str
+    priv build: str
+    priv node: str
+}
+
+/// Writes every event as it comes, until every handle on the sink is released or a write fails.
+pub fn Writer.run(w: Writer) needs { std.sys.Fs, std.sys.Stdio } {
+    let outcome = try w.serve()
+    if outcome is .Err(e) {
+        w.counters.with { c => c.failed.store(true, .Relaxed) }
+        std.sys.Stdio.eprintln("ig.analytics: stopped, every later event is dropped: $e")
+        // Nothing takes what still waits, nor what comes.
+        w.events.close()
+        let waiting: Vec<Event> = []
+        let _ = w.events.drain(mut waiting)
+    }
+}
+
+/// Lets go of the queue, once [[Writer.run]] has returned.
+pub fn Writer.close(move w: Writer) {
+    let Writer { events, counters, .. } = move w
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release(move counters)
+}
+
+/// The next event, waited for; none once every handle on the sink is released.
+priv fn Writer.next(w: Writer) -> Option<Event> { (try w.events.recv()).ok() }
+
+priv fn Writer.serve(w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = std.bytes.Bytes.new()
+    let next = w.next()
+    while next is .Some(first) {
+        let t = first.t
+        lines.clear()
+        first.write(w.build, w.node, mut lines)
+        lines.push_byte('\n')
+        // Take what else waits of the same day before writing once for all of it.
+        let batch: u64 = 1
+        next = .None
+        while lines.len() < BATCH && w.events.try_recv() is .Ok(event) {
+            if event.t / DAY_MS != t / DAY_MS {
+                next = .Some(event)
+                break
+            }
+            event.write(w.build, w.node, mut lines)
+            lines.push_byte('\n')
+            batch += 1
+        }
+        append(std.path.join(w.raw, day(t)), w.file, lines)?
+        w.counters.with { c => count(c.written, batch) }
+        if next.is_none() { next = w.next() }
+    }
+}
+
+/// Adds `lines` to the end of `file` in `dir`, either made if missing.
+priv fn append(dir: str, file: str, lines: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open(std.path.join(dir, file), .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, lines)?
+}
+
+/// Now, Unix milliseconds.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// The UTC day of Unix milliseconds `t`, `YYYY-MM-DD`.
+pub fn day(t: u64) -> str { std.time.format_date(std.time.civil_from_days((t / DAY_MS).to_i64())) }
+
+/// `name` as a file name may hold it.
+priv fn safe(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+        out.push_byte(if plain { c.to_u8() } else { '_' })
+    }
+    out.to_str() ?? ""
+}

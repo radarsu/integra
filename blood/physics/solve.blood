@@ -1,0 +1,259 @@
+/// The pushes that keep solids out of each other: soft contacts over small steps (the method Box2D v3
+/// published). In each small step everything is pushed until nothing moves into anything and overlaps
+/// ease out, then it moves, then what only eased an overlap is taken out of the speeds again, so it adds
+/// none.
+namespace ig.physics
+
+/// Small steps in a tick.
+const STEPS: u32 = 4
+/// Overlaps ease out no faster than this, m/s: nothing left in something explodes out of it.
+priv const EASE: f32 = 3.0
+/// Two that meet slower than this do not bounce, m/s, or nothing would ever lie still.
+priv const BOUNCES: f32 = 1.0
+/// How stiff a contact between two bodies is, swings a second, and how damped. Stiffer than this and
+/// towers sway; softer and they sag. One with what never gives way is twice as stiff.
+priv const SWINGS: f32 = 30.0
+priv const DAMPING: f32 = 5.0
+
+/// A symmetric matrix, by its rows.
+@derive(Copy)
+struct Rows { x: ig.math.Vec3 = ig.math.Vec3.ZERO, y: ig.math.Vec3 = ig.math.Vec3.ZERO, z: ig.math.Vec3 = ig.math.Vec3.ZERO }
+
+/// `along` each axis of a body turned by `turn`.
+fn Rows.turned(along: ig.math.Vec3, turn: Turn) -> Rows {
+    let x = turn.of(ig.math.Vec3.X)
+    let y = turn.of(ig.math.Vec3.UP)
+    let z = turn.of(ig.math.Vec3.Z)
+    Rows {
+        x: x.scale(along.x * x.x).add(y.scale(along.y * y.x)).add(z.scale(along.z * z.x)),
+        y: x.scale(along.x * x.y).add(y.scale(along.y * y.y)).add(z.scale(along.z * z.y)),
+        z: x.scale(along.x * x.z).add(y.scale(along.y * y.z)).add(z.scale(along.z * z.z)),
+    }
+}
+
+@inline
+fn Rows.of(m: Rows, v: ig.math.Vec3) -> ig.math.Vec3 { ig.math.vec3(m.x.dot(v), m.y.dot(v), m.z.dot(v)) }
+
+/// A body while its tick is solved. The first of them is what never moves (as made here with nothing
+/// said), and so is one asleep.
+@derive(Copy)
+struct Mover {
+    vel: ig.math.Vec3 = ig.math.Vec3.ZERO
+    spin: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// One over its mass, and over how hard it is to turn; none of either for what never moves.
+    light: f32 = 0.0
+    loose: Rows = Rows {}
+    /// What gravity adds to its speed in a small step, and the share of both it keeps.
+    pull: ig.math.Vec3 = ig.math.Vec3.ZERO
+    keeps: f32 = 1.0
+    /// How far it has come this tick, and turned (an axis times radians, all its small turns).
+    moved: ig.math.Vec3 = ig.math.Vec3.ZERO
+    swept: ig.math.Vec3 = ig.math.Vec3.ZERO
+    turned: Turn = Turn.NONE
+}
+
+/// A direction in which a contact pushes at one of its points: how the push turns each body, and how
+/// hard it is to move the two apart that way.
+@derive(Copy)
+priv struct Row {
+    arm_a: ig.math.Vec3 = ig.math.Vec3.ZERO
+    arm_b: ig.math.Vec3 = ig.math.Vec3.ZERO
+    turns_a: ig.math.Vec3 = ig.math.Vec3.ZERO
+    turns_b: ig.math.Vec3 = ig.math.Vec3.ZERO
+    mass: f32 = 0.0
+    /// What it has pushed so far: started from the last tick's.
+    push: f32 = 0.0
+}
+
+priv fn Row.new(way: ig.math.Vec3, out_a: ig.math.Vec3, out_b: ig.math.Vec3, a: Mover, b: Mover, push: f32) -> Row {
+    let (arm_a, arm_b) = (out_a.cross(way), out_b.cross(way))
+    let (turns_a, turns_b) = (a.loose.of(arm_a), b.loose.of(arm_b))
+    let gives = a.light + b.light + turns_a.dot(arm_a) + turns_b.dot(arm_b)
+    Row { arm_a, arm_b, turns_a, turns_b, mass: if gives > 1e-12 { 1.0 / gives } else { 0.0 }, push }
+}
+
+/// How fast the first comes away from the second along `way`.
+@inline(always)
+priv fn Row.speed(row: Row, way: ig.math.Vec3, a: Mover, b: Mover) -> f32 {
+    way.dot(a.vel.sub(b.vel)) + row.arm_a.dot(a.spin) - row.arm_b.dot(b.spin)
+}
+
+@inline(always)
+priv fn Row.apply(row: Row, way: ig.math.Vec3, mut a: Mover, mut b: Mover, push: f32) {
+    a.vel = a.vel.add(way.scale(push * a.light))
+    a.spin = a.spin.add(row.turns_a.scale(push))
+    b.vel = b.vel.sub(way.scale(push * b.light))
+    b.spin = b.spin.sub(row.turns_b.scale(push))
+}
+
+/// One point of a contact.
+@derive(Copy)
+struct Point {
+    /// From the middle of the first body, as the tick began.
+    arm: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The normal's row, then those of the two ways along the surface.
+    out: Row = Row {}
+    first: Row = Row {}
+    second: Row = Row {}
+    apart: f32 = 0.0
+    /// How fast the two met there (negative: closing), and the most it pushed in a small step.
+    met: f32 = 0.0
+    given: f32 = 0.0
+}
+
+/// Two that touch, by their places among the movers.
+@derive(Copy)
+struct Contact {
+    a: u64
+    b: u64
+    /// From `b` towards `a`, and the two ways along the surface.
+    normal: ig.math.Vec3
+    first: ig.math.Vec3
+    second: ig.math.Vec3
+    friction: f32
+    bounce: f32
+    points: [Point; 4] = [Point {}; 4]
+    count: u64 = 0
+}
+
+fn Contact.new(a: u64, b: u64, normal: ig.math.Vec3, friction: f32, bounce: f32) -> Contact {
+    // The same two ways along the surface for the same normal.
+    let side = if normal.x.abs() < 0.7 { ig.math.Vec3.X } else { ig.math.Vec3.UP }
+    let first = normal.cross(side).normalize_or(ig.math.Vec3.Z)
+    Contact { a, b, normal, first, second: normal.cross(first), friction, bounce }
+}
+
+/// The push a point of it ended the tick with.
+fn Contact.push(c: Contact, p: Point) -> ig.math.Vec3 {
+    c.normal.scale(p.out.push).add(c.first.scale(p.first.push)).add(c.second.scale(p.second.push))
+}
+
+/// Adds a point: from the middle of each body, how far apart they are there, and the push it starts from.
+fn Contact.hold(mut c: Contact, movers: [Mover], arm_a: ig.math.Vec3, arm_b: ig.math.Vec3, apart: f32, push: ig.math.Vec3) {
+    if c.count == 4 { return }
+    let (a, b) = (movers[c.a], movers[c.b])
+    let start = push.dot(c.normal)
+    let out = Row.new(c.normal, arm_a, arm_b, a, b, if start > 0.0 { start } else { 0.0 })
+    c.points[c.count] = Point {
+        arm: arm_a,
+        out,
+        first: Row.new(c.first, arm_a, arm_b, a, b, push.dot(c.first)),
+        second: Row.new(c.second, arm_a, arm_b, a, b, push.dot(c.second)),
+        apart,
+        met: out.speed(c.normal, a, b),
+    }
+    c.count += 1
+}
+
+/// How a contact gives: a spring worked out for one length of step.
+@derive(Copy)
+priv struct Soft { bias: f32, mass: f32, keep: f32 }
+
+priv const HARD: Soft = Soft { bias: 0.0, mass: 1.0, keep: 0.0 }
+
+priv fn Soft.spring(swings: f32, dt: f32) -> Soft {
+    let omega = std.f32.TAU * swings
+    let a = 2.0 * DAMPING + dt * omega
+    let b = dt * omega * a
+    let c = 1.0 / (1.0 + b)
+    Soft { bias: omega / a, mass: b * c, keep: c }
+}
+
+priv fn Contact.start(c: Contact, mut movers: [Mover]) {
+    let (a, b) = (movers[c.a], movers[c.b])
+    for k in 0..c.count {
+        c.points[k].out.apply(c.normal, mut a, mut b, c.points[k].out.push)
+        c.points[k].first.apply(c.first, mut a, mut b, c.points[k].first.push)
+        c.points[k].second.apply(c.second, mut a, mut b, c.points[k].second.push)
+    }
+    movers[c.a] = a
+    movers[c.b] = b
+}
+
+priv fn Contact.solve(mut c: Contact, mut movers: [Mover], dt: f32, soft: Soft) {
+    let (a, b) = (movers[c.a], movers[c.b])
+    let (n, u, v) = (c.normal, c.first, c.second)
+    let moved = n.dot(a.moved.sub(b.moved))
+    for k in 0..c.count {
+        let row = c.points[k].out
+        let apart = c.points[k].apart + moved + row.arm_a.dot(a.swept) - row.arm_b.dot(b.swept)
+        // Not touching yet: it may come just so far in this step.
+        let (give, bias) = if apart > 0.0 {
+            (HARD, apart / dt)
+        } else {
+            let eased = soft.bias * apart
+            (soft, if eased > -EASE { eased } else { -EASE })
+        }
+        let push = row.push - row.mass * give.mass * (row.speed(n, a, b) + bias) - give.keep * row.push
+        if !(push > 0.0) { push = 0.0 }
+        c.points[k].out.push = push
+        row.apply(n, mut a, mut b, push - row.push)
+    }
+    for k in 0..c.count {
+        let most = if ig.math.fault("physics.friction_has_no_limit") { std.f32.MAX } else { c.friction * c.points[k].out.push }
+        let (first, second) = (c.points[k].first, c.points[k].second)
+        let along = first.push - first.mass * first.speed(u, a, b)
+        let across = second.push - second.mass * second.speed(v, a, b)
+        let square = along * along + across * across
+        if square > most * most {
+            let share = most / square.sqrt()
+            along *= share
+            across *= share
+        }
+        c.points[k].first.push = along
+        c.points[k].second.push = across
+        first.apply(u, mut a, mut b, along - first.push)
+        second.apply(v, mut a, mut b, across - second.push)
+    }
+    movers[c.a] = a
+    movers[c.b] = b
+}
+
+priv fn Contact.rebound(mut c: Contact, mut movers: [Mover]) {
+    if c.bounce <= 0.0 { return }
+    let (a, b) = (movers[c.a], movers[c.b])
+    for k in 0..c.count {
+        let point = c.points[k]
+        if point.met > -BOUNCES || point.given == 0.0 { continue }
+        let row = point.out
+        let push = row.push - row.mass * (row.speed(c.normal, a, b) + c.bounce * point.met)
+        if !(push > 0.0) { push = 0.0 }
+        c.points[k].out.push = push
+        row.apply(c.normal, mut a, mut b, push - row.push)
+    }
+    movers[c.a] = a
+    movers[c.b] = b
+}
+
+/// Moves `movers` by `tick` seconds, held apart by `contacts` (those between two bodies first: what
+/// never gives way has the last word).
+fn solve(mut movers: [Mover], mut contacts: [Contact], tick: f32) {
+    let dt = tick / STEPS.to_f32()
+    let (between, against) = (Soft.spring(SWINGS, dt), Soft.spring(SWINGS * 2.0, dt))
+    for _ in 0..STEPS {
+        for k in 1..movers.len() {
+            movers[k].vel = movers[k].vel.add(movers[k].pull).scale(movers[k].keeps)
+            movers[k].spin = movers[k].spin.scale(movers[k].keeps)
+        }
+        for k in 0..contacts.len() { contacts[k].start(mut movers) }
+        for k in 0..contacts.len() {
+            let fixed = movers[contacts[k].a].light == 0.0 || movers[contacts[k].b].light == 0.0
+            contacts[k].solve(mut movers, dt, if fixed { against } else { between })
+        }
+        for k in 1..movers.len() {
+            let m = movers[k]
+            if !(m.light > 0.0) { continue }
+            movers[k].moved = m.moved.add_scaled(m.vel, dt)
+            movers[k].swept = m.swept.add_scaled(m.spin, dt)
+            movers[k].turned = m.turned.spun(m.spin, dt)
+        }
+        for k in 0..contacts.len() {
+            contacts[k].solve(mut movers, dt, HARD)
+            for p in 0..contacts[k].count {
+                let push = contacts[k].points[p].out.push
+                if push > contacts[k].points[p].given { contacts[k].points[p].given = push }
+            }
+        }
+    }
+    for k in 0..contacts.len() { contacts[k].rebound(mut movers) }
+}

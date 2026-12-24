@@ -1,0 +1,460 @@
+/// The control plane's side of the fleet: nodes that join, beat and are lost, partitions given to them, places that
+/// move, instances placed and places founded.
+namespace ig.control
+
+// ---- nodes ----
+
+pub fn Control.register(
+    mut control: Control, info: ig.cluster.NodeInfo, hosting: Vec<(str, ig.kernel.Epoch)>, now: Moment,
+) -> ig.cluster.ControlReply needs { ControlHost } {
+    if info.build != control.config.build {
+        return .Error("this fleet runs ${build_text(control.config.build)}, not ${build_text(info.build)}")
+    }
+    let its_region: Option<ig.cluster.Region> = .None
+    for one in control.config.regions { if one.name == info.r#region { its_region = .Some(one.clone()) } }
+    let .Some(its_region) = its_region else {
+        let names = std.text.join([one.name.clone() for one in control.config.regions], ", ")
+        return .Error("there is no region `${info.r#region}` in this fleet ($names)")
+    }
+    for old in [node.id for node in control.dir.nodes if node.info.url == info.url] {
+        control.say("$old (${info.url}) registers again")
+        control.lose(old, now)
+    }
+    let id = ig.cluster.NodeId { raw: control.dir.next_node }
+    control.dir.next_node += 1
+    control.say("$id joins in `${its_region.name}` at ${info.url} hosting ${hosting.len()} partitions")
+    control.dir.nodes.push(Node { id, info: info.clone(), r#region: its_region.id, beat: now.at })
+    for one in hosting {
+        if control.is_kept(id, its_region.id, one.0, one.1, now) { continue }
+        control.dir.push(id, .Unhost { partition: one.0.clone(), to: control.dir.locate(one.0) })
+    }
+    control.assign(now)
+    .Registered { node: id, r#region: its_region, regions: control.config.regions.clone() }
+}
+
+priv fn build_text(build: ig.cluster.Build) -> str {
+    let schema = std.text.fmt_hex_u64(build.schema, 16)
+    "`${build.game}` (schema $schema, protocol ${build.protocol}, commit ${build.commit ?? "unknown"})"
+}
+
+/// Whether node `id`, which registers hosting partition `name` under `epoch`, keeps it.
+pub fn Control.is_kept(
+    mut control: Control, id: ig.cluster.NodeId, its_region: u16, name: str, epoch: ig.kernel.Epoch, now: Moment,
+) -> bool {
+    if epoch.raw == 0 { return false }
+    if control.dir.part(name) is .Some(i) {
+        if control.dir.parts[i].epoch != epoch || control.dir.parts[i].node is .Some(_) { return false }
+        control.dir.parts[i].node = .Some(id)
+        control.dir.parts[i].is_hosted = true
+        control.dir.parts[i].adopt_until = 0
+        // It left mid-move and is back with the place: it lets it go still.
+        if control.dir.parts[i].moving is .Some(_) {
+            control.dir.push(id, .Unhost { partition: name.clone(), to: .None })
+        }
+        return true
+    }
+    // An instance the control plane does not know (it restarted): adopted as it is.
+    if epoch.raw >= control.next_epoch { return false }
+    let .Some(instance) = control.game.instance(name) else { return false }
+    control.dir.add(Part {
+        name: name.clone(), kind: .Instance { keep: instance.keep }, level: instance.level, seed: instance.seed,
+        r#region: its_region, epoch, node: .Some(id), is_hosted: true, order: control.dir.next_order, waiting: now.at,
+    })
+    true
+}
+
+pub fn Control.heartbeat(mut control: Control, from: ig.cluster.NodeId, load: ig.cluster.Load, now: Moment) {
+    let .Some(i) = control.dir.node(from) else { return }
+    control.dir.nodes[i].load = load
+    control.dir.nodes[i].beat = now.at
+}
+
+/// Node `id` is gone: its durable partitions wait for another node, its instances and the places it was founding are
+/// forgotten.
+pub fn Control.lose(mut control: Control, id: ig.cluster.NodeId, now: Moment) needs { ControlHost } {
+    let .Some(i) = control.dir.node(id) else { return }
+    let _ = control.dir.nodes.remove(i) catch { std.NotFound => return }
+    let moved: Vec<(str, u16)> = []
+    let at = control.dir.parts.len()
+    while at > 0 {
+        at -= 1
+        if control.dir.parts[at].node != .Some(id) { continue }
+        if !control.dir.parts[at].is_place() { control.dir.remove(at); continue }
+        control.dir.parts[at].let_go(now.at)
+        // Lost mid-move: it is in its new region all the same, and still moving should the node come back with it.
+        if control.dir.parts[at].moving is .Some(to) {
+            control.dir.parts[at].r#region = to
+            control.dir.parts[at].drift = .None
+            moved.push((control.dir.parts[at].name.clone(), to))
+        }
+    }
+    if moved.len() > 0 {
+        let done = try { control.db.transaction { mut tx =>
+            for one in moved { store_region(mut tx, one.0, one.1)? }
+        }? }
+        let _ = control.unsaved(done, "cannot keep moved partitions' regions")
+    }
+    for i in 0..control.accounts.accounts.len() {
+        control.accounts.accounts.with_value_mut(i, |mut account: Account| {
+            if account.claim_node == .Some(id) { account.claim_node = .None }
+        })
+    }
+}
+
+/// Loses the nodes silent past their lease, has the places follow their people that can now, gives every durable
+/// partition waiting for a node one, and lets go of what was left idle: every [[SWEEP]] or so.
+pub fn Control.sweep(mut control: Control, now: Moment) needs { ControlHost } {
+    let lease = control.config.lease
+    for id in [node.id for node in control.dir.nodes if now.at - std.num.min(node.beat, now.at) > lease] {
+        control.say("$id is lost (silent past its lease)")
+        control.lose(id, now)
+    }
+    // Places whose people have played from elsewhere for long enough move there, now that nobody is in them.
+    for i in control.dir.by_name() {
+        let part = control.dir.parts[i]
+        if !part.is_place() || !part.is_hosted || part.moving is .Some(_) || part.present > 0 || part.routed > 0 {
+            continue
+        }
+        let .Some(drift) = part.drift else { continue }
+        if now.at - std.num.min(drift.since, now.at) < control.config.follow { continue }
+        control.say("`${part.name}`'s people play from region ${drift.r#region}: it follows them")
+        control.start_move(i, drift.r#region, now)
+    }
+    control.assign(now)
+    if now.at - std.num.min(control.expired, now.at) >= EXPIRY_EVERY {
+        control.expired = now.at
+        control.expire(now)
+    }
+}
+
+// ---- moving ----
+
+/// Moves the durable partition at `index` to region `to`: its holder lets it go first; one waiting for a node goes to
+/// the new region's at once.
+pub fn Control.start_move(mut control: Control, index: u64, to: u16, now: Moment) needs { ControlHost } {
+    control.dir.parts[index].moving = .Some(to)
+    match control.dir.parts[index].node {
+        // Hosted, or given to a node that has not hosted it yet: either way the node lets it go and says so, and the
+        // partition goes on then.
+        .Some(node) => control.dir.push(node, .Unhost { partition: control.dir.parts[index].name.clone(), to: .None }),
+        .None => control.moved(index, now),
+    }
+}
+
+/// The partition at `index`, let go by its holder mid-move, is in its new region from now on, waiting for a node
+/// there.
+pub fn Control.moved(mut control: Control, index: u64, now: Moment) needs { ControlHost } {
+    let .Some(to) = control.dir.parts[index].moving else { return }
+    control.dir.parts[index].let_go(now.at)
+    control.dir.parts[index].moving = .None
+    control.dir.parts[index].r#region = to
+    control.dir.parts[index].drift = .None
+    let name = control.dir.parts[index].name.clone()
+    let done = try { control.db.transaction { mut tx => store_region(mut tx, name, to)? }? }
+    let _ = control.unsaved(done, "cannot keep `$name`'s region")
+    control.say("`$name` is in region $to now")
+}
+
+pub fn Control.move_to(mut control: Control, name: str, to: str, now: Moment) -> ig.cluster.ControlReply
+    needs { ControlHost } {
+    let its_region: Option<u16> = .None
+    for one in control.config.regions { if one.name == to { its_region = .Some(one.id) } }
+    let .Some(its_region) = its_region else { return .Error("`$to` is not a region of the fleet") }
+    let .Some(i) = control.dir.part(name) else { return .Error("there is no partition `$name`") }
+    let part = control.dir.parts[i]
+    if !part.is_place() { return .Error("`$name` is not a place that moves (an instance, or being founded)") }
+    if part.moving is .Some(_) && part.node is .Some(_) { return .Error("`$name` is moving already") }
+    if part.r#region == its_region { return .Ok }
+    control.say("`$name` moves to region $its_region (an operator's word)")
+    control.start_move(i, its_region, now)
+    control.assign(now)
+    .Ok
+}
+
+/// Keeps whether the place at `index` is where its people play from.
+pub fn Control.note_drift(mut control: Control, index: u64, now: Moment) {
+    let regions = [control.played_from(identity) for identity in control.dir.parts[index].homes]
+    control.dir.note_drift(index, regions, now.at)
+}
+
+/// The region character `id` last played from; 0 if it never did, or there is none.
+pub fn Control.played_from(control: Control, id: u64) -> u16 {
+    match control.accounts.characters.get_view(id) { .Some(c) => c.r#region, .None => 0 }
+}
+
+// ---- leases ----
+
+/// Gives every durable partition waiting for a node one, under a new epoch, and tells it.
+pub fn Control.assign(mut control: Control, now: Moment) needs { ControlHost } {
+    let given: Vec<(str, ig.cluster.NodeId, ig.kernel.Epoch)> = []
+    let indices: Vec<u64> = []
+    for i in control.dir.by_name() {
+        let part = control.dir.parts[i]
+        if !part.is_place() || part.node is .Some(_) || now.at < part.adopt_until { continue }
+        let node = control.dir.pick(.Some(part.r#region), .None)
+        if node is .None && now.at - std.num.min(part.waiting, now.at) >= control.config.grace {
+            node = control.dir.pick(.None, .None)
+        }
+        let .Some(node) = node else { continue }
+        // Given at once, so the next is weighed against it; taken back below should it not be saved.
+        control.dir.parts[i].node = .Some(node)
+        given.push((control.dir.parts[i].name.clone(), node, control.epoch()))
+        indices.push(i)
+    }
+    if given.len() == 0 { return }
+    let next = control.next_epoch - (if ig.math.fault("control.epoch_counter_saved_behind") { 1 } else { 0 })
+    let done = try { control.db.transaction { mut tx =>
+        for one in given { store_epoch(mut tx, one.0, one.2)? }
+        set_counter(mut tx, .NextEpoch, next)?
+    }? }
+    let why = control.unsaved(done, "cannot give partitions to nodes")
+    for k in 0..given.len() {
+        let i = indices[k]
+        if why is .Some(_) { control.dir.parts[i].node = .None; continue }
+        let (name, node, epoch) = given[k]
+        control.dir.parts[i].epoch = epoch
+        control.dir.parts[i].is_hosted = false
+        control.dir.parts[i].adopt_until = 0
+        control.dir.parts[i].moving = .None
+        control.say("`$name` goes to $node (epoch ${epoch.raw})")
+        control.dir.push(node, .Host { spec: control.dir.parts[i].spec() })
+    }
+}
+
+/// The place in the directory of partition `name`, if `from` holds it under `epoch`.
+pub fn Control.held_by(control: Control, from: ig.cluster.NodeId, name: str, epoch: ig.kernel.Epoch) -> Option<u64> {
+    let i = control.dir.part(name)?
+    if control.dir.parts[i].node == .Some(from) && control.dir.parts[i].epoch == epoch { .Some(i) } else { .None }
+}
+
+pub fn Control.report(
+    mut control: Control, from: ig.cluster.NodeId, reports: Vec<ig.cluster.PartitionReport>, now: Moment,
+) {
+    for report in reports {
+        let .Some(i) = control.held_by(from, report.name, report.epoch) else { continue }
+        control.dir.parts[i].routed = 0
+        if report.listing is .Some(text) {
+            control.dir.parts[i].listing = (try ig.kernel.parse_json(text)).ok() ?? .Null
+        }
+        if report.vacancies is .Some(vacancies) { control.dir.parts[i].vacancies = .Some(vacancies) }
+        if report.present is .Some(present) { control.dir.parts[i].present = present }
+        if report.homes is .Some(homes) { control.dir.set_homes(i, homes.clone()) }
+        control.note_drift(i, now)
+    }
+}
+
+pub fn Control.hosted(mut control: Control, from: ig.cluster.NodeId, name: str, epoch: ig.kernel.Epoch)
+    -> ig.cluster.ControlReply needs { ControlHost } {
+    let .Some(i) = control.held_by(from, name, epoch) else {
+        return .Error("`$name` is not this node's under epoch ${epoch.raw}")
+    }
+    control.dir.parts[i].is_hosted = true
+    let .Some(founding) = control.dir.parts[i].founding.clone() else { return .Ok }
+    let part = control.dir.parts[i]
+    let row = PartitionRow {
+        name: name.clone(), is_founded: true, level: part.level.clone(), seed: part.seed, r#region: part.r#region,
+        epoch,
+        order: part.order,
+    }
+    let done = try { control.db.transaction { mut tx => store_partition(mut tx, row)? }? }
+    if control.unsaved(done) is .Some(why) { return not_saved(why) }
+    control.dir.parts[i].founding = .None
+    let (count, most) = (control.dir.founded(), control.config.max_founded)
+    control.say("founded `$name` for `${founding.founder.name}` ($count of $most founded)")
+    .Ok
+}
+
+pub fn Control.unhosted(mut control: Control, from: ig.cluster.NodeId, name: str, epoch: ig.kernel.Epoch, now: Moment)
+    needs { ControlHost } {
+    let .Some(i) = control.held_by(from, name, epoch) else { return }
+    if control.dir.parts[i].moving is .Some(_) {
+        // Let go as asked, for a move: it goes to its new region now.
+        control.moved(i, now)
+        control.assign(now)
+    } else if control.dir.parts[i].is_place() {
+        // Otherwise only a node that stops gives a durable partition back: it is given nothing more, and the
+        // partition goes to another node now, not once the node's lease runs out.
+        control.dir.parts[i].let_go(now.at)
+        if control.dir.node(from) is .Some(n) { control.dir.nodes[n].is_leaving = true }
+        control.assign(now)
+    } else {
+        control.dir.remove(i)
+    }
+}
+
+// ---- placement ----
+
+/// The region a partition for players from `origin` lives in: theirs if it is one of the fleet's, else the asking
+/// node's, else the home region.
+pub fn Control.region_for(control: Control, origin: ig.kernel.Origin, from: Option<ig.cluster.NodeId>) -> u16 {
+    for one in control.config.regions { if one.id == origin.r#region { return origin.r#region } }
+    if from is .Some(id) && control.dir.node(id) is .Some(i) { return control.dir.nodes[i].r#region }
+    control.home
+}
+
+/// A node of region `within` for something new, else any; the asking one if it will do.
+pub fn Control.node_for(control: Control, within: u16, from: Option<ig.cluster.NodeId>) -> Option<ig.cluster.NodeId> {
+    match control.dir.pick(.Some(within), from) { .Some(id) => .Some(id), .None => control.dir.pick(.None, from) }
+}
+
+pub fn Control.place(
+    mut control: Control, from: Option<ig.cluster.NodeId>, name: str, what: ig.kernel.Instance,
+    origin: ig.kernel.Origin,
+    now: Moment,
+) -> ig.cluster.ControlReply needs { ControlHost } {
+    if control.dir.part(name) is .Some(i) { return .Located(control.dir.location(i)) }
+    let its_region = control.region_for(origin, from)
+    let .Some(node) = control.node_for(its_region, from) else { return .Located(.None) }
+    let epoch = control.epoch()
+    let next = control.next_epoch
+    let done = try { control.db.transaction { mut tx => set_counter(mut tx, .NextEpoch, next)? }? }
+    if control.unsaved(done) is .Some(why) { return not_saved(why) }
+    control.dir.add(Part {
+        name: name.clone(), kind: .Instance { keep: what.keep }, level: what.level.clone(), seed: what.seed,
+        r#region: its_region, epoch, node: .Some(node), order: control.dir.next_order, waiting: now.at,
+    })
+    let i = control.dir.parts.len() - 1
+    if from != .Some(node) { control.dir.push(node, .Host { spec: control.dir.parts[i].spec() }) }
+    .Located(control.dir.location(i))
+}
+
+/// Founds the place `request` asks for: refused, with why, past `max_founded`, while the same account founds
+/// another, when the game will not charter it (shown every place of the fleet, those being founded and every name
+/// ever founded under), or when the partition it names is taken (by any partition, one being founded, a level, or a
+/// name ever used).
+pub fn Control.found(
+    mut control: Control, from: Option<ig.cluster.NodeId>, request: str, founder: ig.cluster.Founder,
+    origin: ig.kernel.Origin, now: Moment,
+) -> ig.cluster.ControlReply needs { ControlHost } {
+    if !control.can_found() { return .PlaceNeeded("places are not founded here") }
+    let .Some(charter) = control.game.charter else { return .PlaceNeeded("places are not founded here") }
+    let most = control.config.max_founded
+    if control.dir.founded() + control.dir.founding() >= most {
+        return .PlaceNeeded("no more places can be founded here (this server keeps at most $most)")
+    }
+    for part in control.dir.parts {
+        if part.founding is .Some(other) && name_key(other.founder.account) == name_key(founder.account) {
+            return .PlaceNeeded("you are founding `${part.name}` already")
+        }
+    }
+    let places = control.dir.places()
+    let request = request.clone()
+    if request == "" {
+        // The game's spare, for a newcomer seated where there is room.
+        let spare: Option<str> = match control.game.spare { .Some(spare) => spare(places).clone(), .None => .None }
+        let .Some(spare) = spare else { return .PlaceNeeded("every place is full") }
+        request = spare
+    }
+    let charter = match charter(request, places) {
+        .Ok(charter) => charter.clone(),
+        .Err(why) => return .PlaceNeeded(why.clone()),
+    }
+    let name = charter.partition.clone()
+    if place_name_flaw(name) is .Some(why) {
+        control.say("the game chartered a place no node can keep: $why")
+        return .PlaceNeeded(why)
+    }
+    if control.dir.part(name) is .Some(_) || control.game.levels.contains(name) || control.dir.is_used(name) {
+        return .PlaceNeeded("there is a place called `$name` already")
+    }
+    let its_region = control.region_for(origin, from)
+    let .Some(node) = control.node_for(its_region, from) else {
+        return .PlaceNeeded("no server can found a place now: try again later")
+    }
+    let epoch = control.epoch()
+    let next = control.next_epoch
+    let done = try { control.db.transaction { mut tx =>
+        store_name(mut tx, name)?
+        set_counter(mut tx, .NextEpoch, next)?
+    }? }
+    let why = control.unsaved(done)
+    if why is .Some(why) { return not_saved(why) }
+    control.dir.use_name(name)
+    control.dir.add(Part {
+        name: name.clone(), kind: .Founded, level: charter.level.clone(), seed: charter.seed,
+        r#region: its_region, epoch,
+        node: .Some(node), founding: .Some(ig.cluster.Founding { request, founder: founder.clone() }),
+        charter_listing: charter.listing.clone(), order: control.dir.next_order, waiting: now.at,
+    })
+    control.say("`${founder.name}` founds `$name` on $node (level `${charter.level}`, seed ${charter.seed})")
+    let i = control.dir.parts.len() - 1
+    let spec = control.dir.parts[i].spec()
+    if from != .Some(node) { control.dir.push(node, .Host { spec: spec.clone() }) }
+    match control.dir.location(i) { .Some(location) => .Chartered { spec, location }, .None => .Located(.None) }
+}
+
+/// The places as a charter is shown them: those there are, those being founded, and the names used up.
+pub fn Directory.places(dir: Directory) -> Vec<ig.kernel.Listed> {
+    let places = [
+        ig.kernel.Listed { name: p.name.clone(), listing: p.listing.clone() } for p in dir.parts if p.is_place()
+    ]
+    for p in dir.parts {
+        if p.founding is .Some(_) {
+            places.push(ig.kernel.Listed { name: p.name.clone(), listing: p.charter_listing.clone() })
+        }
+    }
+    for name in dir.used {
+        if dir.part(name) is .None { places.push(ig.kernel.Listed { name: name.clone(), listing: .Null }) }
+    }
+    places
+}
+
+// ---- operators ----
+
+/// Starts the whole game over: every node lets its partitions go and erases them, the accounts are erased but the
+/// admin's login (the seed admin's, else the operator's, if an admin; none kept otherwise: a standalone server
+/// starting over by itself), every place founded and every name used is forgotten, and the game's own partitions are
+/// given to nodes again under new epochs.
+pub fn Control.reset(mut control: Control, operator: str, args: str, now: Moment) -> ig.cluster.ControlReply
+    needs { ControlHost } {
+    if !is_confirmed(args) { return .Error("Type RESET in confirm to erase all worlds and accounts") }
+    let admin = control.config.seed_admin.clone() ?? operator.clone()
+    let kept: Option<Account> = match control.accounts.find(admin) {
+        .Some(account) => if account.is_admin {
+            .Some(admin_account(account.name, account.password, now.unix))
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    let done = try { control.db.transaction { mut tx => erase(mut tx, kept)? }? }
+    if control.unsaved(done) is .Some(why) { return not_saved(why) }
+    control.accounts.clear()
+    let name: Option<str> = match kept { .Some(account) => .Some(account.name.clone()), .None => .None }
+    if kept is .Some(account) { control.accounts.insert(account) }
+    control.dir.push_all(.Reset)
+    let i = control.dir.parts.len()
+    while i > 0 {
+        i -= 1
+        if control.dir.parts[i].kind != Kind.Game { control.dir.remove(i); continue }
+        control.dir.set_homes(i, [])
+        let old = control.dir.parts[i]
+        control.dir.parts[i] = Part {
+            name: old.name.clone(), kind: .Game, level: old.level.clone(), seed: old.seed, r#region: old.r#region,
+            order: old.order, rank: old.rank, waiting: now.at,
+        }
+    }
+    control.dir.used = []
+    control.assign(now)
+    let message = match name {
+        .Some(name) => {
+            control.say("game reset by `$operator`; re-seeded admin `$name` (same login, fresh character)")
+            "Reload and sign in with the same admin login. Create a new character."
+        },
+        .None => {
+            control.say("game reset by `$operator`; no admin to keep, every account erased")
+            "Reload and make a new account."
+        },
+    }
+    .Json(ig.kernel.json_object([
+        ("admin", match name { .Some(name) => ig.kernel.json_str(name), .None => .Null }),
+        ("message", ig.kernel.json_str(message)), ("restarting", .Bool { value: true }),
+    ]).encode())
+}
+
+/// Whether an operator's `args` say it is meant.
+priv fn is_confirmed(args: str) -> bool {
+    let .Ok(args) = (try ig.kernel.parse_json(args)) else { return false }
+    let .Some(confirm) = args.get_view("confirm") else { return false }
+    confirm.as_str() == .Some("RESET")
+}

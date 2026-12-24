@@ -1,0 +1,531 @@
+/// Work off the page's thread: a pool of workers, each running the page's own client, that do jobs of the kinds the
+/// client knows ([[Kinds]]) and hand back their answers, moved rather than copied.
+///
+/// **One worker script.** Every pool runs the same module worker (`worker.js`, beside `browser.js`). The page hands
+/// each worker the module it runs, compiled, and the data parts it installed (by URL), so the two never differ; the
+/// worker loads them and says it is ready. A job is a kind of work and its input: bytes moved over, or a URL the
+/// worker fetches itself (so the bytes never cross the page), and, for a worker that does not hold what a job builds
+/// on yet, bytes it starts from (its affinity: a tag naming what is held, a map made whole, say). The answer comes
+/// back as parts (moved), with how long the work took there.
+///
+/// **The policy** ([[Pool]]) is plain data, the same everywhere and tested natively:
+///
+/// - **Sized for the device** ([[Bounds.size]]): half the cores, no more than the device's memory has a share for per
+///   worker (each holds a whole client of its own), at least one.
+/// - **Workers come and go**: started only for work no running worker is free to take (up to the bound), or kept warm
+///   ([[Pool.to_start]]); let go once idle a while with nothing waiting, giving their memory back ([[Pool.idle]]), but
+///   those kept warm. In an eager pool, with none idle, a job goes to a worker still starting, which fetches its
+///   input while it loads the client.
+/// - **Priorities**: the next job is the one of least priority, then the one asked first; a job waiting can be moved
+///   ([[Pool.prioritise]]: by its distance to the camera as it moves) or cancelled ([[Pool.cancel]]; one running
+///   finishes, and its answer is dropped).
+/// - **Affinity**: a job goes to a worker holding what it builds on if one is free, and one handed to a worker that
+///   does not is said to be `fresh`: it is handed what the job starts from.
+/// - **Crashes**: a worker that dies (an error it did not answer, a trap in the module) is let go and started again;
+///   the job it had is tried again once on another, then answered as failed. After [[CRASHES]] in a row with nothing
+///   done between, the pool gives up: what is left is handed back to be done on the page ([[Pool.disband]]).
+///
+/// **Replays.** A pool decides only *when* an answer is had, never what it is. Whoever takes answers taps the journal
+/// there ([[Journal.tap]]: whether it is had), so a headless client replaying a browser's journal takes each where the
+/// browser did, doing the work itself.
+///
+/// [[Workers]] is a [[Pool]] of the browser's real workers: a page where none can be had says so once and turns the
+/// pool off, and callers do the work themselves.
+namespace ig.web
+
+/// The memory taken for a browser that does not say how much the device has, GB.
+pub const UNSAID_GB: f64 = 4.0
+
+/// Crashes in a row (no job done between) after which a pool gives up on workers.
+pub const CRASHES: u32 = 3
+
+/// How often a job is handed to a worker before a crash is taken as its own fault.
+pub const TRIES: u32 = 2
+
+/// How many workers a pool runs at most.
+@derive(Copy, Eq)
+pub struct Bounds {
+    /// However much the device has.
+    most: u64
+    /// GB of the device's memory each worker takes a share of: each holds a whole client, so a device with little
+    /// memory runs fewer.
+    gb_each: f64
+}
+
+/// How many workers to run on a device with `cores` cores and `memory` GB (if the browser says; [[UNSAID_GB]] if
+/// not): half the cores, leaving the page and the browser theirs, no more than the memory has a share for, at least
+/// one, at most `most`.
+pub fn Bounds.size(b: Bounds, cores: f64, memory: Option<f64>) -> u64 {
+    let gb = memory ?? 0.0
+    let by_cores = whole(cores / 2.0)
+    let by_memory = whole((if gb > 0.0 { gb } else { UNSAID_GB }) / b.gb_each.max(1e-3))
+    std.num.min(std.num.max(std.num.min(by_cores, by_memory), 1), std.num.max(b.most, 1))
+}
+
+/// The whole number at most `x`: nothing below nothing, and of what is no number.
+priv fn whole(x: f64) -> u64 { if x >= 1.0 { x.min(1e15).to_u64() } else { 0 } }
+
+/// A job asked of a pool: its key (what it is done with is its asker's to know by it), and where it stands in line.
+@derive(Eq, Show)
+pub struct Task {
+    key: str
+    priority: f64
+    /// When it was asked (or last moved): the order among jobs of the same priority.
+    order: u64
+    affinity: Option<u64>
+    tries: u32
+    /// Cancelled while running: its answer is dropped.
+    is_cancelled: bool
+}
+
+/// A worker starts once, then alternates between waiting and one job.
+@derive(Copy, Eq)
+priv enum HandState { Starting, Idle, Busy }
+
+priv struct Hand {
+    id: u32
+    state: HandState
+    /// Idle since when.
+    since: f64
+    /// The job it is busy with.
+    task: Option<Task>
+    /// What it last built on.
+    affinity: Option<u64>
+}
+
+/// A job handed to a worker ([[Pool.assign]]): `is_fresh` when the worker does not hold what the job builds on, so it
+/// is handed what the job starts from.
+@derive(Eq, Show)
+pub struct Assigned { worker: u32, key: str, is_fresh: bool }
+
+/// What became of a worker that died ([[Pool.crashed]]).
+pub struct Crash {
+    /// Whether there was such a worker.
+    is_known: bool = false
+    /// The job it had, if it was tried [[TRIES]] times: answered as failed. (One tried fewer is back in line.)
+    failed: Option<Task> = .None
+    /// The pool gave up on workers ([[CRASHES]] in a row): [[Pool.disband]] it.
+    is_off: bool = false
+}
+
+/// The jobs asked and the workers doing them, each by the number it is known by.
+pub struct Pool {
+    priv queue: Vec<Task>
+    /// The workers, the oldest first.
+    priv hands: Vec<Hand>
+    priv asked: u64
+    priv started: u32
+    priv crashes: u32
+    /// Whether a worker still starting takes a job when none is idle.
+    priv is_eager: bool
+}
+
+/// A pool of none yet. An eager one's workers take a job while still starting when none is idle: for jobs whose input
+/// the worker fetches itself, which it then does while it loads the client. (In any other a job waits for the first
+/// worker ready, which may not be the one started for it.)
+pub fn Pool.new(is_eager: bool) -> Pool { Pool { queue: [], hands: [], asked: 0, started: 0, crashes: 0, is_eager } }
+
+/// Whether `key` waits or runs (and is not cancelled).
+pub fn Pool.has(p: Pool, key: str) -> bool {
+    p.queue.any({ task => task.key == key })
+        || p.hands.any({ hand => hand.task is .Some(task) && task.key == key && !task.is_cancelled })
+}
+
+/// Asks for the job `key`, at `priority` (less goes first; ties in the order asked), building on `affinity`: whether
+/// it is new (a key waiting or running is not asked twice).
+pub fn Pool.ask(mut p: Pool, key: str, priority: f64, affinity: Option<u64>) -> bool {
+    if p.has(key) { return false }
+    p.asked += 1
+    p.queue.push(Task { key: key.clone(), priority, order: p.asked, affinity, tries: 0, is_cancelled: false })
+    true
+}
+
+/// Moves `key`, if it waits, to `priority`: in line behind those of that priority waiting. Whether it waits.
+pub fn Pool.prioritise(mut p: Pool, key: str, priority: f64) -> bool {
+    let .Some(at) = p.queue.find_index({ task => task.key == key }) else { return false }
+    if p.queue[at].priority != priority {
+        p.asked += 1
+        p.queue[at].priority = priority
+        p.queue[at].order = p.asked
+    }
+    true
+}
+
+/// Cancels `key`: waiting, it is taken out of line (and handed back); running, it finishes and its answer is dropped.
+pub fn Pool.cancel(mut p: Pool, key: str) -> Option<Task> {
+    let gone = p.cancel_where({ one => one == key })
+    gone.try_remove(0)
+}
+
+/// Cancels every job whose key `which` says ([[Pool.cancel]]): those taken out of line.
+pub fn Pool.cancel_where(mut p: Pool, which: str -> bool) -> Vec<Task> {
+    for i in 0..p.hands.len() {
+        if p.hands[i].task.take() is .Some(task) {
+            let is_cancelled = task.is_cancelled || which(task.key)
+            p.hands[i].task = .Some(Task { is_cancelled, ..task })
+        }
+    }
+    let gone: Vec<Task> = []
+    let i: u64 = 0
+    while i < p.queue.len() {
+        if which(p.queue[i].key) { if p.queue.try_remove(i) is .Some(task) { gone.push(task) } } else { i += 1 }
+    }
+    gone
+}
+
+/// How many wait.
+pub fn Pool.waiting(p: Pool) -> u64 { p.queue.len() }
+
+/// How many run.
+pub fn Pool.busy(p: Pool) -> u64 { p.count(.Busy) }
+
+/// How many workers there are (starting, idle or busy).
+pub fn Pool.workers(p: Pool) -> u64 { p.hands.len() }
+
+priv fn Pool.count(p: Pool, state: HandState) -> u64 {
+    let n: u64 = 0
+    for hand in p.hands { if hand.state == state { n += 1 } }
+    n
+}
+
+/// Ready workers with nothing to do once what waits is handed out: what a caller feeding the pool only when there is
+/// room may hand it now.
+pub fn Pool.free(p: Pool) -> u64 { p.count(.Idle).saturating_sub(p.queue.len()) }
+
+/// How many more workers to start, with at most `bound` running and `warm` kept however long they idle: as many as
+/// there is work waiting that no worker (running or starting) is free to take, and the warm ones.
+pub fn Pool.to_start(p: Pool, bound: u64, warm: u64) -> u64 {
+    let free = p.hands.len() - p.busy()
+    let wanted = std.num.max(p.queue.len().saturating_sub(free), warm.saturating_sub(p.hands.len()))
+    std.num.min(wanted, bound.saturating_sub(p.hands.len()))
+}
+
+/// A worker is started: the number it is known by from now on.
+pub fn Pool.hire(mut p: Pool) -> u32 {
+    p.started += 1
+    p.hands.push(Hand { id: p.started, state: .Starting, since: 0.0, task: .None, affinity: .None })
+    p.started
+}
+
+priv fn Pool.hand(p: Pool, id: u32) -> Option<u64> { p.hands.find_index({ hand => hand.id == id }) }
+
+/// Worker `id` takes work from `now` (page clock, ms).
+pub fn Pool.ready(mut p: Pool, id: u32, now: f64) {
+    let .Some(at) = p.hand(id) else { return }
+    if p.hands[at].state != .Starting { return }
+    p.hands[at].state = .Idle
+    p.hands[at].since = now
+}
+
+/// Hands out what waits, at most `room` jobs: the least priority first (then the first asked), each to an idle worker
+/// holding what it builds on if there is one, else to the oldest idle one; with none idle, in an eager pool, to a
+/// worker still starting (it takes the job on once it has loaded the client, its input fetched meanwhile). What each
+/// worker was handed is to be posted to it now.
+pub fn Pool.assign(mut p: Pool, room: u64) -> Vec<Assigned> {
+    let handed: Vec<Assigned> = []
+    while handed.len() < room && p.queue.len() > 0 {
+        let free: HandState = if p.is_eager && p.count(.Idle) == 0 { .Starting } else { .Idle }
+        let next: u64 = 0
+        for i in 1..p.queue.len() { if p.queue[i].is_before(p.queue[next]) { next = i } }
+        let affinity = p.queue[next].affinity
+        // The one holding what it builds on, else the oldest.
+        let at = p.hands.find_index({ hand => hand.state == free })
+        if affinity is .Some(_) {
+            let holding = p.hands.find_index({ hand => hand.state == free && hand.affinity == affinity })
+            if holding is .Some(_) { at = holding }
+        }
+        let .Some(at) = at else { break }
+        let .Some(task) = p.queue.try_remove(next) else { break }
+        let is_fresh = affinity is .Some(_) && p.hands[at].affinity != affinity
+        if affinity is .Some(_) { p.hands[at].affinity = affinity }
+        handed.push(Assigned { worker: p.hands[at].id, key: task.key.clone(), is_fresh })
+        p.hands[at].state = .Busy
+        p.hands[at].task = .Some(Task { tries: task.tries + 1, ..task })
+    }
+    handed
+}
+
+/// Whether it goes before `other`.
+priv fn Task.is_before(t: Task, other: Task) -> bool {
+    match by_number(t.priority, other.priority) { .Less => true, .Greater => false, .Equal => t.order < other.order }
+}
+
+/// Worker `id` answered at `now`: the job it did, if it had one (its answer dropped if it was cancelled). A job done
+/// ends a run of crashes.
+pub fn Pool.finished(mut p: Pool, id: u32, now: f64) -> Option<Task> {
+    let at = p.hand(id)?
+    let task = p.hands[at].task.take()?
+    p.hands[at].state = .Idle
+    p.hands[at].since = now
+    p.crashes = 0
+    .Some(task)
+}
+
+/// Worker `id` died: it is let go, and the job it had is tried again on another, unless it has been tried [[TRIES]]
+/// times.
+pub fn Pool.crashed(mut p: Pool, id: u32) -> Crash {
+    let .Some(at) = p.hand(id) else { return Crash {} }
+    let .Some(hand) = p.hands.try_remove(at) else { return Crash {} }
+    p.crashes += 1
+    let crash = Crash { is_known: true, is_off: p.crashes >= CRASHES }
+    if hand.task is .Some(task) {
+        if task.tries >= TRIES || task.is_cancelled { crash.failed = .Some(task) } else { p.queue.push(task) }
+    }
+    crash
+}
+
+/// The workers idle for over `idle_ms` at `now` with nothing waiting, taken out of the pool (to be let go), but
+/// `warm` of them, which are kept however long they idle (the youngest).
+pub fn Pool.idle(mut p: Pool, now: f64, idle_ms: f64, warm: u64) -> Vec<u32> {
+    let gone: Vec<u32> = []
+    if p.queue.len() > 0 { return gone }
+    let left: u64 = 0
+    for hand in p.hands { if is_idle_long(hand, now, idle_ms) { left += 1 } }
+    left = std.num.min(left, p.hands.len().saturating_sub(warm))
+    let at: u64 = 0
+    while left > 0 {
+        if is_idle_long(p.hands[at], now, idle_ms) {
+            if p.hands.try_remove(at) is .Some(hand) { gone.push(hand.id) }
+            left -= 1
+        } else { at += 1 }
+    }
+    gone
+}
+
+priv fn is_idle_long(hand: Hand, now: f64, idle_ms: f64) -> bool { hand.state == .Idle && now - hand.since > idle_ms }
+
+/// Every worker taken out (to be let go), and every job, running or waiting, handed back in the order it would have
+/// gone (to be done elsewhere: the page).
+pub fn Pool.disband(mut p: Pool) -> (Vec<u32>, Vec<Task>) {
+    let tasks = std.mem.take(mut p.queue)
+    let workers: Vec<u32> = []
+    while p.hands.try_remove(0) is .Some(hand) {
+        workers.push(hand.id)
+        if hand.task is .Some(task) && !task.is_cancelled { tasks.push(task) }
+    }
+    tasks.sort_by { a, b => if a.is_before(b) { .Less } else { .Greater } }
+    (workers, tasks)
+}
+
+// ---- What a worker does ----
+
+/// The kinds of work a client's workers do, each by the function doing it: handed what the worker holds (`S`: the
+/// game's data, a map made whole), the job's input and what it starts from (empty for a worker that holds what it
+/// builds on), it fills a [[Reply]].
+///
+/// ```blood
+/// let kinds = Kinds.new<Held>()
+/// kinds.add("chunk", build_chunk)
+/// ```
+pub struct Kinds<S> { priv kinds: Vec<Kind<S>> }
+
+priv struct Kind<S> { name: str, work: fn(mut S, [u8], [u8], mut Reply) -> () }
+
+/// What a job answers: its parts, moved to the page, or why it failed.
+pub struct Reply { parts: Vec<Vec<u8>> = [], why: Option<str> = .None }
+
+pub fn Kinds.new<S>() -> Kinds<S> { Kinds<S> { kinds: [] } }
+
+/// `work` does what is asked as `name`, in place of any before it.
+pub fn Kinds.add<S>(mut k: Kinds<S>, name: str, work: fn(mut S, [u8], [u8], mut Reply) -> ()) {
+    k.kinds.retain({ kind => kind.name != name })
+    k.kinds.push(Kind<S> { name: name.clone(), work })
+}
+
+/// Does the work of kind `name` here and now: what a worker does, and a page or a headless client doing it itself.
+pub fn Kinds.work<S>(k: Kinds<S>, name: str, mut held: S, input: [u8], start: [u8]) -> Reply {
+    let reply = Reply { why: .Some("no work of kind `$name` is registered") }
+    for kind in k.kinds {
+        if kind.name != name { continue }
+        let work = kind.work
+        reply.why = .None
+        work(mut held, input, start, mut reply)
+    }
+    reply
+}
+
+// ---- The browser's workers ----
+
+/// What became of a job.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// Done: its parts, and how long it took the worker, ms.
+    Done { parts: Vec<Vec<u8>>, ms: f64 }
+    /// It failed there (or its worker died on it).
+    Failed { why: str }
+    /// Its URL could not be fetched (`answered`: the server said why; else it was not reached).
+    Unfetched { why: str, answered: bool }
+    /// No worker can do it (none can be had): to be done on the page.
+    Lost
+}
+
+/// The pages workers run in one pool of, for jobs its owner knows by their keys.
+///
+/// Its owner asks, then in the same breath posts what [[Workers.pump]] hands out, and each time the program runs
+/// takes what [[Workers.next]] says became of the jobs:
+///
+/// ```blood
+/// for one in workers.pump() { workers.post(one, job_of(one.key, one.is_fresh)) }
+/// while workers.next() is .Some(done) { .. }
+/// ```
+pub struct Workers {
+    priv name: str
+    priv pool: Pool
+    priv bounds: Bounds
+    priv bound: Option<u64>
+    priv idle_ms: f64
+    priv warm: u64
+    /// Keeps every worker however long it idles.
+    priv is_held: bool
+    /// No worker can be had: said once, and callers do the work themselves.
+    priv is_off: bool
+    priv running: Vec<u32>
+    priv said: Vec<(str, Outcome)>
+}
+
+/// A pool named `name` (in what it says), as many workers as `bounds` gives this device, each let go once idle
+/// `idle_ms` with nothing waiting. Eager ones ([[Pool.new]]) are for work whose input its workers fetch themselves.
+pub fn Workers.new(name: str, bounds: Bounds, idle_ms: f64, is_eager: bool) -> Workers {
+    Workers {
+        name: name.clone(), pool: Pool.new(is_eager), bounds, bound: .None, idle_ms, warm: 0, is_held: false
+        is_off: false, running: [], said: []
+    }
+}
+
+/// How many workers this device runs ([[Bounds.size]]).
+pub fn Workers.bound(mut w: Workers) -> u64 needs { Browser } {
+    if w.bound is .Some(bound) { return bound }
+    let device = Browser.device()
+    let bound = w.bounds.size(device.cores, device.memory_gb)
+    w.bound = .Some(bound)
+    bound
+}
+
+/// How many jobs to have out at once: a couple per worker, so none waits for the page between jobs, and few enough
+/// that what is asked next still follows the camera.
+pub fn Workers.in_flight(mut w: Workers) -> u64 needs { Browser } { 2 * w.bound() }
+
+/// Whether workers cannot be had: callers do the work themselves.
+pub fn Workers.is_off(w: Workers) -> bool { w.is_off }
+
+/// Ready workers with nothing to do ([[Pool.free]]).
+pub fn Workers.free(w: Workers) -> u64 { w.pool.free() }
+
+/// Keeps `warm` workers however long they idle (started at the next [[Workers.pump]] if fewer run).
+pub fn Workers.keep_warm(mut w: Workers, warm: u64) { w.warm = warm }
+
+/// Keeps the workers running however long they idle (more is likely to be asked any moment), without starting any; or
+/// lets them go once idle again.
+pub fn Workers.hold(mut w: Workers, is_held: bool) { w.is_held = is_held }
+
+/// Asks for the job `key` at `priority`, building on `affinity`. A key waiting or running is not asked twice. With
+/// workers off, it is said to be lost.
+pub fn Workers.ask(mut w: Workers, key: str, priority: f64, affinity: Option<u64>) {
+    if w.is_off { w.said.push((key.clone(), .Lost)) } else { let _ = w.pool.ask(key, priority, affinity) }
+}
+
+/// Moves `key`, if it waits, to `priority`.
+pub fn Workers.prioritise(mut w: Workers, key: str, priority: f64) { let _ = w.pool.prioritise(key, priority) }
+
+/// Cancels `key` ([[Pool.cancel]]): nothing more is said of it.
+pub fn Workers.cancel(mut w: Workers, key: str) {
+    let _ = w.pool.cancel(key)
+    w.said.retain({ one => one.0 != key })
+}
+
+/// Starts workers for what waits, lets go the idle, and hands out what may start, each to be posted now
+/// ([[Workers.post]]): after any change, and every frame.
+pub fn Workers.pump(mut w: Workers) -> Vec<Assigned> needs { Browser } {
+    if w.is_off { return [] }
+    let bound = w.bound()
+    let kept = if w.is_held { std.u64.MAX } else { w.warm }
+    for id in w.pool.idle(Browser.now(), w.idle_ms, kept) { w.dismiss(id) }
+    for _ in 0..w.pool.to_start(bound, w.warm) {
+        let id = w.pool.hire()
+        w.running.push(id)
+        if Browser.hire(id) is .Some(why) {
+            w.give_up(why)
+            return []
+        }
+    }
+    w.pool.assign(std.u64.MAX)
+}
+
+/// Posts the job a worker was handed.
+pub fn Workers.post(mut w: Workers, to: Assigned, job: Job) needs { Browser } {
+    if w.is_off { return }
+    if Browser.post(to.worker, job) is .Some(why) { w.give_up(why) }
+}
+
+/// What became of a job, the next not said yet.
+pub fn Workers.next(mut w: Workers) -> Option<(str, Outcome)> needs { Browser } {
+    if w.said.try_remove(0) is .Some(said) { return .Some(said) }
+    let i: u64 = 0
+    while i < w.running.len() {
+        let id = w.running[i]
+        let .Some(said) = Browser.heard(id) else {
+            i += 1
+            continue
+        }
+        if w.answered(id, said) is .Some(done) { return .Some(done) }
+        if w.said.try_remove(0) is .Some(lost) { return .Some(lost) }
+    }
+    .None
+}
+
+/// Worker `id` said something: it is ready (or cannot be), or what became of its job.
+priv fn Workers.answered(mut w: Workers, id: u32, move said: Said) -> Option<(str, Outcome)> needs { Browser } {
+    let now = Browser.now()
+    match move said {
+        .Ready => {
+            w.pool.ready(id, now)
+            .None
+        },
+        .Done { parts, ms } => w.done(id, now, .Done { parts, ms }),
+        .Failed { why } => w.done(id, now, .Failed { why }),
+        .Unfetched { why, answered } => w.done(id, now, .Unfetched { why, answered }),
+        .Trapped { why } => {
+            // Its instance is not to be trusted again. The job is not tried again (it trapped once), but the worker
+            // is started anew.
+            let done = w.done(id, now, .Failed { why: why.clone() })
+            w.crashed(id, why)
+            done
+        },
+        .Died { why } => {
+            w.crashed(id, why)
+            .None
+        },
+    }
+}
+
+priv fn Workers.done(mut w: Workers, id: u32, now: f64, move outcome: Outcome) -> Option<(str, Outcome)> {
+    let task = w.pool.finished(id, now)?
+    if task.is_cancelled { .None } else { .Some((task.key, outcome)) }
+}
+
+/// Worker `id` died: started again, its job tried again once; too many in a row and the pool gives up.
+priv fn Workers.crashed(mut w: Workers, id: u32, why: str) needs { Browser } {
+    let crash = w.pool.crashed(id)
+    if !crash.is_known { return }
+    w.dismiss(id)
+    Browser.say("integra: a ${w.name} worker stopped ($why): starting another", true)
+    if crash.failed is .Some(task) && !task.is_cancelled {
+        w.said.push((task.key.clone(), .Failed { why: "its worker stopped ($why)" }))
+    }
+    if crash.is_off { w.give_up(why) }
+}
+
+priv fn Workers.dismiss(mut w: Workers, id: u32) needs { Browser } {
+    w.running.retain({ one => one != id })
+    Browser.dismiss(id)
+}
+
+/// No worker can be had: said once; every job left is lost.
+priv fn Workers.give_up(mut w: Workers, why: str) needs { Browser } {
+    if w.is_off { return }
+    w.is_off = true
+    Browser.say("integra: no ${w.name} workers, the page does their work ($why)", true)
+    let (workers, tasks) = w.pool.disband()
+    for id in workers { w.dismiss(id) }
+    for task in tasks { w.said.push((task.key.clone(), .Lost)) }
+}

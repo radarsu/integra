@@ -1,0 +1,148 @@
+/// `@derive(ig.kernel.Wire)`: a struct's bytes are its fields' in order, an enum's its variant's place
+/// and then that variant's fields.
+namespace ig.kernel
+
+/// How a field lies on the wire: `count` values of `item` (an array), or one.
+priv fn wire_item(s: std.meta.Schema, f: std.meta.Field) -> (std.meta.Ty, Option<u32>) fails { std.meta.Refused } {
+    if f.refined is .Some(_) {
+        fail std.meta.Refused { field: f.name.clone(), reason: "a refined field would take any bits off the wire: make it its base type" }
+    }
+    match std.meta.ty_node(s, f.ty) { std.meta.TyNode.Array { elem, len } => (elem, .Some(len)), _ => (f.ty, .None) }
+}
+
+priv fn wire_puts(
+    mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.Operand>, fields: Vec<std.meta.Field>, mut into: Vec<std.meta.Expr>,
+) fails { std.meta.Refused } {
+    let all = std.meta.declared_use(s, "ig.kernel.wire_put_all")?
+    let out = std.meta.param(mut b, 1)
+    for i in 0..fields.len() {
+        let value = std.meta.read_op(mut b, ops[i])
+        let (item, count) = wire_item(s, fields[i])?
+        into.push(match count {
+            .Some(_) => quote { $all::<$item>($value, mut $out) },
+            .None => quote { $(s.trait_def).put_wire::<$item>($value, mut $out) },
+        })
+    }
+}
+
+/// Read each field in order, then make the struct (`variant` is none) or the variant of them.
+priv fn wire_gets(
+    mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, variant: Option<str>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let (item, count) = wire_item(s, fields[i])?
+        let value = match count {
+            .Some(n) => {
+                let one = quote { $(s.trait_def).get_wire::<$item>($bytes, mut $at)? }
+                let items: Vec<std.meta.Expr> = Vec.filled(n.to_u64(), one)
+                quote { [..$items] }
+            },
+            .None => quote { $(s.trait_def).get_wire::<$item>($bytes, mut $at)? },
+        }
+        let name = std.meta.numbered("value_", i)
+        steps.push(std.meta.Step.Let { name: name.clone(), ty: fields[i].ty, value })
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, name) })
+    }
+    let made = match variant {
+        .None => quote { $(s.target) { ..$inits } },
+        .Some(v) => if std.meta.is_positional(fields) {
+            std.meta.positional_variant(mut b, s.target, v, inits)
+        } else {
+            quote { $(s.target).$v { ..$inits } }
+        },
+    }
+    std.meta.seq(mut b, steps, made)
+}
+
+/// The list of what `fields` are.
+priv fn wire_fields(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (field, shape) = (std.meta.declared_use(s, "ig.kernel.WireField")?, std.meta.declared_use(s, "ig.kernel.WireShape")?)
+    let out: Vec<std.meta.Expr> = []
+    for f in fields {
+        let (item, count) = wire_item(s, f)?
+        let one = quote { $(s.trait_def).wire_shape::<$item>() }
+        let is = match count {
+            .Some(n) => {
+                let count = std.meta.u64_lit(mut b, n.to_u64())
+                quote { $shape.Array { of: $one, count: $count } }
+            },
+            .None => one,
+        }
+        let name = std.meta.str_lit(mut b, f.name)
+        out.push(quote { $field { name: $name, shape: $is } })
+    }
+    quote { [..$out] }
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_wire(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b = std.meta.builder(s)
+        let shape = std.meta.declared_use(s, "ig.kernel.WireShape")?
+        let info = std.meta.def_info(s, s.target)
+        let called = std.meta.str_lit(mut b, info.name)
+        let (put, get, is) = match info.shape {
+            std.meta.DefShape.Struct { fields, .. } => {
+                let puts: Vec<std.meta.Expr> = []
+                wire_puts(mut b, s, std.meta.struct_ops(0, fields), fields, mut puts)?
+                let list = wire_fields(mut b, s, fields)?
+                (
+                    std.meta.block_stmts(mut b, puts),
+                    wire_gets(mut b, s, fields, .None)?,
+                    quote { $shape.Struct { name: $called, fields: $list } },
+                )
+            },
+            std.meta.DefShape.Enum { variants, .. } => {
+                let (variant, bad) = (std.meta.declared_use(s, "ig.kernel.WireVariant")?, std.meta.declared_use(s, "ig.kernel.NotWire")?)
+                let (x, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+                let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+                let arms: Vec<std.meta.MatchArm> = []
+                let list: Vec<std.meta.Expr> = []
+                let tag = std.meta.local(mut b, "tag")
+                let word = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U32 })
+                let read = quote { $(s.trait_def).get_wire::<u32>($bytes, mut $at)? }
+                let get = quote { fail $bad { at: $at } }
+                for back in 0..variants.len() {
+                    let i = variants.len() - 1 - back
+                    let v = variants[i]
+                    let place = std.meta.uint_lit(mut b, i)
+                    let record = wire_gets(mut b, s, v.fields, .Some(v.name.clone()))?
+                    get = quote { if $tag == $place { $record } else { $get } }
+                }
+                for i in 0..variants.len() {
+                    let v = variants[i]
+                    let place = std.meta.uint_lit(mut b, i)
+                    let puts: Vec<std.meta.Expr> = [quote { $(s.trait_def).put_wire::<u32>($place, mut $out) }]
+                    wire_puts(mut b, s, std.meta.local_ops("f_", v.fields), v.fields, mut puts)?
+                    let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "f_", v.fields)
+                    let body = std.meta.block_stmts(mut b, puts)
+                    arms.push(std.meta.arm(mut b, pat, body))
+                    let (name, fields) = (std.meta.str_lit(mut b, v.name), wire_fields(mut b, s, v.fields)?)
+                    let positional = std.meta.bool_lit(mut b, std.meta.is_positional(v.fields))
+                    list.push(quote { $variant { name: $name, fields: $fields, positional: $positional } })
+                }
+                (
+                    quote { match $x { ..$arms } },
+                    std.meta.let_expr(mut b, "tag", word, read, get),
+                    quote { $shape.Enum { name: $called, variants: [..$list] } },
+                )
+            },
+            _ => fail std.meta.Refused { field: "", reason: "what goes on the wire is a struct or an enum" },
+        }
+        let (each, none) = (std.meta.declared_use(s, "ig.kernel.wire_put_each")?, std.meta.declared_use(s, "ig.kernel.wire_none_whole")?)
+        let (xs, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "put_wire", overflow: .Default, body: put },
+            std.meta.ImplFn { name: "get_wire", overflow: .Default, body: get },
+            std.meta.ImplFn { name: "put_wires", overflow: .Default, body: quote { $each($xs, mut $out) } },
+            std.meta.ImplFn { name: "get_whole", overflow: .Default, body: quote { $none() } },
+            std.meta.ImplFn { name: "wire_shape", overflow: .Default, body: is },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

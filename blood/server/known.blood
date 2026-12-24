@@ -1,0 +1,161 @@
+/// What content each client holds, and each network thread was given, as far as the simulation can tell.
+///
+/// Content nodes are never view-filtered: before a client's next state goes every node its partition names and it was
+/// not sent yet. A node goes to a network thread once, however many of its sessions are to be sent it ([[Given]]); to a
+/// session goes only which ones ([[Known]]). Both follow the worlds' own collections, about one a second, in which a
+/// world lets go of what it no longer names: what a client was sent and its world stopped naming is forgotten well
+/// before the client could have dropped it, and sent again if it is named again.
+namespace ig.server
+
+/// How many collections a node a connection was sent may go unnamed before it is forgotten as sent: half of what a
+/// client keeps an unnamed node for.
+pub const FORGET_COLLECTIONS: u64 = ig.kernel.RETAIN_EPOCHS / 2
+/// How many collections a network thread keeps a node no world names: it is given it again if one does.
+pub const SHELF_COLLECTIONS: u64 = 10
+
+/// Everything one world names, found again only when its roots change.
+@derive(Default)
+pub struct Reach {
+    priv roots: Vec<ig.kernel.ContentHash> = []
+    priv named: std.Set<ig.kernel.ContentHash> = std.Set.new()
+    /// Another number whenever what is named changes; never 0 once found.
+    priv stamp: u64 = 0
+}
+
+pub fn Reach.contains(r: Reach, hash: ig.kernel.ContentHash) -> bool { r.named.contains(hash) }
+
+/// `roots` are what the world names now; `stamps` numbers every change of every world.
+pub fn Reach.follow(mut r: Reach, nodes: ig.kernel.Nodes, roots: [ig.kernel.ContentHash], mut stamps: u64) {
+    if r.stamp != 0 && same(r.roots, roots) { return }
+    stamps += 1
+    r.stamp = stamps
+    r.roots = roots.to_vec()
+    r.named.clear()
+    for hash in nodes.reachable(roots) { r.named.insert(hash) }
+}
+
+priv fn same(a: [ig.kernel.ContentHash], b: [ig.kernel.ContentHash]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The nodes a connection was sent, or said it holds.
+@derive(Default)
+pub struct Known {
+    /// Each with the last collection that named it.
+    priv sent: Map<ig.kernel.ContentHash, u64>
+    /// Collections so far, and the last in which everything sent was named (each node was named in it at least), by
+    /// the world that is `whole` ([[Reach]]'s stamp).
+    priv collection: u64 = 0
+    priv all_named: u64 = 0
+    priv whole: u64 = 0
+    /// The roots of the last state it was sent content for: while they stay the same, nothing can be missing.
+    priv named: Vec<ig.kernel.ContentHash> = []
+}
+
+/// A connection that says it holds `roots` and everything under them, as far as `nodes` can tell. A false claim leaves
+/// only the client itself unable to read its states.
+pub fn Known.holding(nodes: ig.kernel.Nodes, roots: [ig.kernel.ContentHash]) -> Known {
+    let k = Known { sent: Map.new() }
+    for hash in roots { k.sent.insert(hash, 0) }
+    for hash in nodes.reachable(roots) { k.sent.insert(hash, 0) }
+    k
+}
+
+/// The same of the same connection, for whoever shows it another world meanwhile: aged by that world from here on.
+pub fn Known.fork(k: Known) -> Known {
+    let other = k.clone()
+    other.whole = 0
+    other.named.clear()
+    other
+}
+
+pub fn Known.len(k: Known) -> u64 { k.sent.len() }
+
+/// It is shown another world from now on: the next roots are checked whole.
+pub fn Known.recheck(mut k: Known) { k.named.clear() }
+
+/// The nodes `roots` name that the connection lacks, children first, known as sent from now on. One known to hold a
+/// parent is taken to hold what is under it, so what is known of a parent goes no later than what is of any child.
+pub fn Known.missing(mut k: Known, nodes: ig.kernel.Nodes, roots: [ig.kernel.ContentHash]) -> Vec<ig.kernel.ContentHash> {
+    if same(k.named, roots) { return [] }
+    let missing = nodes.missing(roots, { hash => k.sent.contains(hash) })
+    for hash in missing {
+        let least = k.collection
+        if nodes.get(hash) is .Some(node) {
+            for i in 0..node.fanout() {
+                if k.sent.get_cloned(node.child(i)) is .Some(at) {
+                    least = std.num.min(least, std.num.max(at, k.all_named))
+                }
+            }
+        }
+        k.sent.insert(hash, least)
+    }
+    if missing.len() > 0 { k.whole = 0 }
+    k.named = roots.to_vec()
+    missing
+}
+
+/// One collection of the world it is shown: what that names is named now, and what went unnamed for too long is
+/// forgotten.
+pub fn Known.collect(mut k: Known, world: Reach) {
+    k.collection += 1
+    // Nothing changed since all of it was named.
+    if k.whole == world.stamp && k.whole != 0 {
+        k.all_named = k.collection
+        return
+    }
+    let (now, floor) = (k.collection, k.all_named)
+    let (before, unnamed) = (k.sent.len(), 0u64)
+    k.sent.for_each_mut { hash, mut at =>
+        if world.named.contains(hash) {
+            at = now
+        } else {
+            at = std.num.max(at, floor)
+            unnamed += 1
+        }
+    }
+    k.all_named = 0
+    if unnamed == 0 {
+        k.all_named = now
+        k.whole = world.stamp
+        return
+    }
+    k.whole = 0
+    k.sent.retain { _, at => at + FORGET_COLLECTIONS > now }
+    if k.sent.len() != before { k.named.clear() }
+}
+
+/// The nodes a network thread was given.
+@derive(Default)
+pub struct Given { priv nodes: Map<ig.kernel.ContentHash, u64>, priv collection: u64 = 0 }
+
+pub fn Given.new() -> Given { Given { nodes: Map.new() } }
+
+/// Copies of those of `hashes` it was not given, which now it is, into `out`; and what `hashes` come to on the way to
+/// a client.
+pub fn Given.lend(
+    mut g: Given, nodes: ig.kernel.Nodes, hashes: [ig.kernel.ContentHash], mut out: Vec<ig.kernel.Node>
+) -> u64 {
+    let size: u64 = 0
+    for hash in hashes {
+        let .Some(node) = nodes.get(hash) else { continue }
+        size += node.size() + NODE_COST
+        if !g.nodes.contains(hash) { out.push(node.replica()) }
+        g.nodes.insert(hash, g.collection)
+    }
+    size
+}
+
+/// One collection: what is to go, no world of `worlds` having named it for a while.
+pub fn Given.collect(mut g: Given, is_named: ig.kernel.ContentHash -> bool) -> Vec<ig.kernel.ContentHash> {
+    g.collection += 1
+    let now = g.collection
+    let gone: Vec<ig.kernel.ContentHash> = []
+    g.nodes.for_each_mut { hash, mut at =>
+        if at + SHELF_COLLECTIONS <= now { if is_named(hash) { at = now } else { gone.push(hash) } }
+    }
+    for hash in gone { let _ = g.nodes.remove(hash) }
+    gone
+}

@@ -1,0 +1,218 @@
+/// The control plane served over control links (`ig.cluster.Links`): in a standalone server's own process, over the
+/// two halves of a `ig.cluster.Links.pair`, or by a control server to every node that comes in.
+///
+/// ```text
+/// let control = Control.open(config, move game, Moment.now())?
+/// let (service, hashers) = ControlService.with_hashers(move control, links.waker()?)
+/// scope {                                         // over `std.tasks.PoolTasks`
+///     let task = fork { hashers.work() }          // [[Hashers.wanted]] of them
+///     while is_running() {
+///         links.wait(mut events, SWEEP)?
+///         service.turn(mut links, events, Moment.now())?
+///         for line in service.control.take_log() { note(line) }
+///     }
+///     service.close(mut links)                    // so the hashers return
+///     Task.join_ok(move task)
+/// }
+/// hashers.close()
+/// ```
+///
+/// - **A link is a node** once it has registered: what is asked over it is that `ig.cluster.NodeId`'s, and what the
+///   control plane has to tell the node goes down it, in order. When the control plane loses the node (it stopped
+///   beating), the link is closed: the node connects and registers again. A link that is over detaches its node,
+///   whose pushes wait for it to come back or be lost.
+/// - **Passwords** are looked at by [[Hashers]], on as many threads as they are given, so many
+///   waiting at most: nobody who signs in, and no crowd guessing, holds up what the nodes ask meanwhile. A service
+///   without ([[ControlService.new]]) looks at them there and then.
+/// - **A database that failed half-way through a write** is read again, as after a restart: every node registers
+///   anew with what it kept running.
+namespace ig.control
+
+/// How many passwords may wait to be looked at: whoever comes with one more is asked to come back. A few seconds'
+/// worth, less than a call waits for its answer.
+pub const MOST_HASHING: u64 = 128
+/// What may wait in a link before what else its node is to be told waits with the control plane, where words are
+/// dropped rather than kept ([[ROOM_FOR_WORDS]]).
+priv const LATE: u64 = 262_144
+priv const BUSY_SERVER: str = "the server is busy: try again in a moment"
+
+/// A node's link, once it registered.
+priv struct NodeLink { link: ig.cluster.LinkId, node: ig.cluster.NodeId }
+
+priv struct Hashing { call: ig.cluster.CallId, work: PasswordWork }
+priv struct Hashed { call: ig.cluster.CallId, done: PasswordDone }
+
+pub linear struct ControlService {
+    pub control: Control
+    priv nodes: Vec<NodeLink>
+    priv swept: u64
+    /// Where passwords go to be looked at, if there are hashers, and come back from.
+    priv asked: Option<std.sync.Sink<Hashing>>
+    priv done: std.sync.Channel<Hashed>
+}
+
+/// One that looks at passwords itself, everyone waiting meanwhile: for a test, or a server of one player.
+pub fn ControlService.new(move control: Control) -> ControlService {
+    ControlService { control, nodes: [], swept: 0, asked: .None, done: std.sync.Channel.new(1) }
+}
+
+/// One that has passwords looked at by the hashers it comes with, `most` waiting for them at most, which wake its
+/// links by `waker` when they have.
+pub fn ControlService.with_hashers(
+    move control: Control, move waker: std.sys.Waker, most: u64 = MOST_HASHING,
+) -> (ControlService, Hashers) {
+    let asked: std.sync.Channel<Hashing> = std.sync.Channel.new(most)
+    let done: std.sync.Channel<Hashed> = std.sync.Channel.unbounded()
+    let service = ControlService {
+        control, nodes: [], swept: 0, asked: .Some(asked.sink()), done,
+    }
+    let hashers = Hashers { asked, done: service.done.sink(), waker }
+    (service, hashers)
+}
+
+/// Closes the control plane and every node's link, and has the hashers return.
+pub fn ControlService.close(move service: ControlService, mut links: ig.cluster.Links) needs { std.sys.Fs } {
+    let ControlService { control, nodes, asked, done, .. } = move service
+    for one in nodes { links.close(one.link) }
+    if move asked is .Some(sink) {
+        sink.close()
+        sink.release()
+    }
+    done.close()
+    done.release()
+    control.close()
+}
+
+// ---- passwords ----
+
+/// Looks at the passwords of a [[ControlService]], on every thread that runs [[Hashers.work]].
+pub struct Hashers {
+    priv asked: std.sync.Channel<Hashing>
+    priv done: std.sync.Sink<Hashed>
+    priv waker: std.sys.Waker
+}
+
+/// How many threads a machine of so many processors gives to it: half of them. Each has 19 MiB in use meanwhile, and
+/// the rest go on with what the fleet asks.
+pub fn Hashers.wanted(processors: u64) -> u64 { std.num.max(1, processors / 2 + processors % 2) }
+
+/// Works until the service is closed: whoever still waits then is not waited for.
+pub fn Hashers.work(hashers: Hashers) {
+    while (try hashers.asked.recv()).ok() is .Some(Hashing { call, work }) {
+        if hashers.asked.is_closed() { return }
+        // It is only refused once the service is closed.
+        let _ = hashers.done.send(Hashed { call, done: work.run() })
+        hashers.waker.wake()
+    }
+}
+
+/// Lets go of them, once every [[Hashers.work]] has returned.
+pub fn Hashers.close(move hashers: Hashers) {
+    let Hashers { asked, done, waker } = move hashers
+    asked.release()
+    done.release()
+    waker.release()
+}
+
+// ---- turns ----
+
+/// Answers what `events` ask, tells every node what it is to be told, and sees to the fleet every [[SWEEP]]. Every
+/// call and notice there is the control plane's: other links than its own live in other `ig.cluster.Links`.
+pub fn ControlService.turn(
+    mut service: ControlService, mut links: ig.cluster.Links, events: ig.cluster.LinkEvents, now: Moment,
+)
+    needs { ControlHost } fails { OpenError, std.os.Errno } {
+    if events.shut_out is .Some(why) { service.control.say("cannot accept a connection now: $why") }
+    for event in events.list {
+        match event {
+            .Call { call, body } => match links.read<ig.cluster.ControlRequest>(events, call.link, body) {
+                .Some(request) => service.answer(mut links, call, request, now)?,
+                .None => {},
+            },
+            .Notice { link, body } => if links.read<ig.cluster.ControlRequest>(events, link, body) is .Some(request) {
+                // What wants an answer and was asked for none gets none.
+                let _ = service.control.ask(service.node_of(link), request, now)?
+            },
+            .Closed { link, .. } => service.forget(link),
+            _ => {},
+        }
+    }
+    while service.done.try_recv() is .Ok(Hashed { call, done }) {
+        say(mut links, call, service.control.resume(move done, now)?)
+    }
+    if now.at >= service.swept + SWEEP {
+        service.swept = now.at
+        service.control.sweep(now)
+    }
+    if service.control.is_broken() { service.start_again(mut links, now)? }
+    service.push_all(mut links)
+}
+
+priv fn ControlService.answer(
+    mut service: ControlService, mut links: ig.cluster.Links, call: ig.cluster.CallId,
+    request: ig.cluster.ControlRequest, now: Moment,
+) needs { ControlHost } fails { std.os.Errno } {
+    match service.control.ask(service.node_of(call.link), request, now)? {
+        .Reply(reply) => {
+            if request is .Register { .. } && reply is .Registered { node, .. } {
+                service.nodes.push(NodeLink { link: call.link, node })
+            }
+            say(mut links, call, reply)
+        },
+        .Nothing => leave(mut links, call),
+        .Password(work) => match service.asked {
+            .Some(sink) => if sink.try_send(Hashing { call, work }) is .Err(_) {
+                // Who secures an account is told in the words that go with that.
+                let is_securing = request is .Secure { .. }
+                say(mut links, call, if is_securing { .Error(BUSY_SERVER) } else { refusal(BUSY_SERVER, .Full) })
+            },
+            .None => say(mut links, call, service.control.resume(work.run(), now)?),
+        },
+    }
+}
+
+/// Answers a call, if whoever asked is still there. An answer too long to send is none: it is told so.
+priv fn say(mut links: ig.cluster.Links, call: ig.cluster.CallId, reply: ig.cluster.ControlReply) {
+    if (try links.reply(call, reply)) is .Err(.Oversize { .. }) { leave(mut links, call) }
+}
+
+/// Leaves a call unanswered, if whoever asked is still there.
+priv fn leave(mut links: ig.cluster.Links, call: ig.cluster.CallId) { let _ = (try links.leave_unanswered(call)) }
+
+/// The node a link is; none if it has not registered.
+priv fn ControlService.node_of(service: ControlService, link: ig.cluster.LinkId) -> Option<ig.cluster.NodeId> {
+    for one in service.nodes { if one.link == link { return .Some(one.node) } }
+    .None
+}
+
+priv fn ControlService.forget(mut service: ControlService, link: ig.cluster.LinkId) {
+    if service.node_of(link) is .Some(node) { service.control.detach(node) }
+    service.nodes.retain { one => one.link != link }
+}
+
+/// Tells every node what it is to be told, but for those whose links are behind; closes the link of each the
+/// control plane let go, and of each that takes no more.
+priv fn ControlService.push_all(mut service: ControlService, mut links: ig.cluster.Links) {
+    for one in service.nodes {
+        // One that is lost is hung up on however far behind it is: it may have stopped reading for good.
+        if links.queued(one.link) > LATE && service.control.has_node(one.node) { continue }
+        let .Some(pushes) = service.control.take_pushes(one.node) else {
+            links.close(one.link)
+            continue
+        }
+        for push in pushes {
+            if (try links.push(one.link, push)).is_err() {
+                links.close(one.link)
+                break
+            }
+        }
+    }
+}
+
+/// Reads the database again, and has every node register with what it kept running.
+priv fn ControlService.start_again(mut service: ControlService, mut links: ig.cluster.Links, now: Moment)
+    needs { ControlHost } fails { OpenError } {
+    service.control.reopen(now)?
+    for one in service.nodes { links.close(one.link) }
+    service.nodes.clear()
+}

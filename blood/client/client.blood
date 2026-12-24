@@ -1,0 +1,537 @@
+/// Prediction on a client's side, with no network and no clock of its own, so that the same code runs in a browser, in
+/// load tests and in tests.
+///
+/// **Two worlds.** The *confirmed* one is the latest the server said; the *predicted* one is that with every local
+/// command the server has not applied yet. Each local tick appends a command, steps the predicted world and keeps its
+/// snapshot with the command. Each state replaces the confirmed world and acknowledges the commands it applied. The
+/// client runs the very rules the server does, so the player's own movement is predicted exactly; only others, taken
+/// to go on as they last did, can be wrong, and the next state corrects them.
+///
+/// **What a state does** ([[Predictor.on_state]]) is judged cheapest first, by comparing it with what the prediction
+/// had for its tick: the snapshot kept with the command it acknowledges. Both are the same encoding of a world, and
+/// the client predicts from views and never sees anything else, so equal bytes mean the state *is* the prediction's
+/// world then.
+///
+/// 1. The same: replaying the commands still in flight on it would only compute the prediction again, bit for bit, so
+///    it stands ([[Reconciled.Confirmed]]). In lite prediction ([[Prediction.Lite]], for weak devices) also when what
+///    is the player's own is the same and the rest is not due a refresh.
+/// 2. Different only in rows of entities the client does not predict (`ig.kernel.Play.extrapolated`: others it only
+///    guesses at and draws from the states): their rows are taken from the state as they are and nothing is replayed
+///    ([[Reconciled.Adopted]]). They are a few ticks behind the prediction's present, so after every local tick the
+///    predictor asks again, and rebuilds the prediction the moment one of them is within reach of what the client
+///    predicts.
+/// 3. Anything else (another reached what the client predicts, the view showed or hid something, the server repeated
+///    a command because one of ours was late, the state acknowledges no new command): the prediction is rebuilt from
+///    it, every command in flight applied again ([[Reconciled.Replaced]]).
+///
+/// **It costs what changed.** Every column of a world carries a stamp that any change to it replaces and a copy
+/// keeps. The snapshots of the ticks in flight are kept in pieces, one a column, shared from tick to tick where the
+/// stamp is the same (`ig.kernel.Sections`); a state is restored in place, so the columns that hold what it does keep
+/// their stamps; comparing skips every piece whose stamp is the confirmed column's; and a replay copies the confirmed
+/// world into the storage of the prediction before the last, only the columns whose stamps differ. A replay costs
+/// what the prediction changed since and the rules it runs again, not a world made anew.
+///
+/// **It holds when the link stalls**: never more than [[Predictor.max_ahead]] commands in flight, so a stall costs a
+/// pause, not a jump. How fast the local ticks run, so that commands reach the server just in time, is [[Pace]]'s.
+///
+/// **A replay has a budget** ([[Settings.budget]]): one that would take longer, by the clock as it goes, replays what
+/// fits and drops the rest of the commands from the prediction (they are on their way to the server, and a later
+/// state acknowledges them), rather than stall the frame and start a spiral of late frames, late commands and more
+/// replays. Budget and lite prediction trade exactness on screen for CPU, so both are off until a driver asks.
+///
+/// **What happened** ([[Feed]]) is no state, so it is never compared: a prediction right on the world and wrong on a
+/// signal stands. **What was asked once** ([[Asks]]) goes with the commands until the server took it.
+///
+/// The game is not kept here: its driver has it, and hands it to what steps a world. Nor are the content nodes states
+/// name: they are the decoder's (`ig.protocol.Inbound`), which [[Predictor.collect_content]] keeps from growing.
+namespace ig.client
+
+/// In lite prediction, the longest the world outside what is the player's own may go without a replay bringing it up
+/// to date, in seconds.
+pub const LITE_REFRESH_SECONDS: f64 = 0.5
+/// How much a new replay's cost per tick counts in the running estimate.
+priv const COST_GAIN: f64 = 0.2
+/// How often content is collected, in seconds.
+priv const COLLECT_EVERY: f64 = 1.0
+
+/// How a state is compared with the prediction.
+@derive(Copy, Eq, Show)
+pub enum Prediction {
+    /// Every byte of the world: anything that differs is replayed.
+    Full
+    /// What is the player's own (`ig.kernel.Play.scope`: its body, what it threw or holds); the rest is replayed at
+    /// most every [[LITE_REFRESH_SECONDS]]. For devices a replay per misprediction is too dear for. A replay is the
+    /// same in both, so what is the player's own is predicted exactly either way.
+    Lite
+}
+
+/// How a predictor is set up beyond its world, and what it measured: what a move carries over to the next one, the
+/// link and the device being the same.
+@derive(Copy)
+pub struct Settings {
+    pub prediction: Prediction = .Full
+    /// The longest a replay may take, in seconds.
+    pub budget: Option<f64> = .None
+    /// The round trip as measured ([[observe_rtt]]).
+    pub rtt: Option<Rtt> = .None
+    /// Ticks between the server's states, as it said last.
+    pub interval: u32 = 1
+    pub cost: ReplayCost = ReplayCost {}
+}
+
+/// What replays cost, by the clock given with each state and local tick.
+@derive(Copy, Eq, Show)
+pub struct ReplayCost {
+    /// Replays measured, and those that would have taken longer than the budget, cut short.
+    pub replays: u64 = 0
+    pub cut: u64 = 0
+    /// The last one, in seconds, and a running estimate of one replayed tick.
+    pub last: f64 = 0.0
+    pub per_tick: f64 = 0.0
+}
+
+/// What a state did to the prediction.
+@derive(Eq, Show)
+pub enum Reconciled {
+    /// The first: there was no prediction yet.
+    Started
+    /// The prediction stands as it was: nothing was replayed and nothing moved.
+    Confirmed
+    /// It stands but for the rows of `others`, which the client does not predict, taken from the state: nothing was
+    /// replayed, and nothing the client predicts moved.
+    Adopted { others: Vec<ig.kernel.EntityId> }
+    /// It was rebuilt from the state. The one before it is [[Predictor.replaced]] until the next replay.
+    Replaced { miss: Miss }
+}
+
+/// Why a state was replayed.
+@derive(Eq, Show)
+pub enum Miss {
+    /// It acknowledges no command in flight: there was nothing to compare it with.
+    Unacknowledged
+    /// It is not what the prediction had for its tick ([[Predictor.missed]]), and where: the tick, when the server
+    /// repeated a command of ours that came late; else the entities and columns another actor, a view or an op
+    /// changed.
+    Differs { differences: ig.kernel.Differences }
+}
+
+/// A local command the server has not applied yet.
+priv struct Pending<C> {
+    seq: u32
+    command: C
+    /// What was asked with it.
+    asks: Vec<ig.kernel.Asked>
+    /// In lite prediction, what of the world after it is the player's own.
+    scope: Option<Vec<u8>>
+}
+
+/// What there is to show yet.
+priv enum Stage {
+    /// No state came.
+    Waiting
+    /// A prediction that was never replayed, so that none was replaced.
+    Started
+    Replayed
+}
+
+pub struct Predictor<S, C> {
+    /// Free to set ([[Settings]]).
+    pub settings: Settings
+    /// What was asked, and what became of it.
+    pub asks: Asks
+    priv actor: ig.kernel.ActorId
+    /// Sent with every input: which of the client's successive actors the commands are for.
+    priv epoch: u8
+    priv hz: u32
+    priv stage: Stage
+    priv confirmed: ig.kernel.World<S>
+    priv predicted: ig.kernel.World<S>
+    /// The prediction the last replay replaced: the storage the next one is made in.
+    priv replaced: ig.kernel.World<S>
+    priv pending: Vec<Pending<C>>
+    /// The predicted world right after each command in flight, those of `pending` in order, after the first `lead`.
+    priv after: ig.kernel.Sections
+    /// 1 while the world the last state was compared with is still kept, before the others.
+    priv lead: u64
+    /// How many ticks were replayed in all.
+    priv replayed: u64
+    /// The entities whose rows were taken from a state since the prediction was last rebuilt, ascending.
+    priv taken: Vec<ig.kernel.EntityId>
+    priv next_seq: u32
+    priv acked: u32
+    priv pace: Pace
+    /// The confirmed tick the last replay started from: in lite prediction, how stale the rest of the world may be.
+    priv replayed_at: u64
+    priv kinds: ig.kernel.SignalKinds
+    priv feed: Feed
+    /// When content was last collected.
+    priv collected: Option<f64>
+    /// A tick's input and its signals, their storage kept.
+    priv input: ig.kernel.TickInput<C>
+    priv signals: ig.kernel.Signals
+}
+
+/// A client just welcomed as `actor`, or, with another `epoch` and the last one's `settings`, just moved: it is
+/// `actor` now, in a world whose entities have nothing to do with the last one's, and its inputs carry `epoch` so
+/// that the server can tell them from ones meant for the actor it was.
+pub fn Predictor.new<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    game: ig.kernel.Game<S, C>, actor: ig.kernel.ActorId, epoch: u8 = 0, settings: Settings = Settings {}
+) -> Predictor<S, C> from {} {
+    Predictor<S, C> {
+        settings, asks: Asks {}, actor, epoch, hz: game.tick_hz, stage: .Waiting,
+        confirmed: game.empty(), predicted: game.empty(), replaced: game.empty(),
+        pending: [], after: ig.kernel.Sections.new(), lead: 0, replayed: 0, taken: [], next_seq: 1, acked: 0,
+        pace: Pace {},
+        replayed_at: 0, kinds: game.rules.signal_kinds(), feed: Feed.new(), collected: .None,
+        input: ig.kernel.TickInput.new(0), signals: ig.kernel.Signals.new(0),
+    }
+}
+
+/// Ask `ask` of the rules, once: it goes with the next local tick's command. Its number, as [[Answer]] says it.
+pub fn Predictor.ask<S, C, T: ig.kernel.Ask + ig.kernel.Wire>(mut p: Predictor<S, C>, ask: T) -> u32 { p.asks.ask(ask) }
+
+/// A round trip to the server was measured.
+pub fn Predictor.observe_rtt<S, C>(mut p: Predictor<S, C>, rtt_ms: f64) {
+    p.settings.rtt = .Some(ig.client.observe_rtt(p.settings.rtt, rtt_ms))
+}
+
+/// The furthest the prediction runs ahead of what the server has confirmed, in local ticks, on the link as measured.
+pub fn Predictor.max_ahead<S, C>(p: Predictor<S, C>) -> u64 {
+    ig.client.max_ahead(p.settings.rtt, p.hz, p.settings.interval)
+}
+
+/// Commands sent that the server has not applied yet (some may have been dropped from the prediction by a replay cut
+/// short: they are still on their way).
+pub fn Predictor.in_flight<S, C>(p: Predictor<S, C>) -> u64 { (p.next_seq - 1).saturating_sub(p.acked).to_u64() }
+
+/// Those the prediction has applied.
+pub fn Predictor.pending<S, C>(p: Predictor<S, C>) -> u64 { p.pending.len() }
+
+pub fn Predictor.acked<S, C>(p: Predictor<S, C>) -> u32 { p.acked }
+
+pub fn Predictor.actor<S, C>(p: Predictor<S, C>) -> ig.kernel.ActorId { p.actor }
+
+pub fn Predictor.epoch<S, C>(p: Predictor<S, C>) -> u8 { p.epoch }
+
+/// The world the player should see: the server's state plus the commands in flight. None before the first state.
+pub fn Predictor.predicted<S, C>(p: Predictor<S, C>) -> Option<view ig.kernel.World<S>> from { p } {
+    if p.stage is .Waiting { .None } else { .Some(p.predicted) }
+}
+
+/// The latest the server said. None before the first state.
+pub fn Predictor.confirmed<S, C>(p: Predictor<S, C>) -> Option<view ig.kernel.World<S>> from { p } {
+    if p.stage is .Waiting { .None } else { .Some(p.confirmed) }
+}
+
+/// The prediction the last replay replaced, as it was: what a correction is measured and smoothed by.
+pub fn Predictor.replaced<S, C>(p: Predictor<S, C>) -> Option<view ig.kernel.World<S>> from { p } {
+    if p.stage is .Replayed { .Some(p.replaced) } else { .None }
+}
+
+/// How many ticks reconciliation has replayed in all. A confirmed prediction replays none.
+pub fn Predictor.replayed<S, C>(p: Predictor<S, C>) -> u64 { p.replayed }
+
+/// Append the snapshot of what the prediction had for the tick of the last state, if that acknowledged a command in
+/// flight: what a [[Miss.Differs]] is about. Whether it did.
+pub fn Predictor.missed<S, C>(p: Predictor<S, C>, mut out: Vec<u8>) -> bool {
+    if p.lead == 1 { p.after.snapshot(0, mut out) }
+    p.lead == 1
+}
+
+/// The signals to show since the last call, each once: the player's own as soon as they are predicted, everything
+/// else as the server's states carry it.
+pub fn Predictor.take_signals<S, C>(mut p: Predictor<S, C>) -> Vec<Shown> { p.feed.take() }
+
+/// The player's own predicted signals the server's states have since said never happened, each once.
+pub fn Predictor.take_withdrawn<S, C>(mut p: Predictor<S, C>) -> Vec<ig.kernel.SignalKey> { p.feed.take_withdrawn() }
+
+/// The worst margin by which recent commands beat the server's deadline, in ms; negative if one was late. None before
+/// the server has applied any.
+pub fn Predictor.server_buffer_ms<S, C>(p: Predictor<S, C>) -> Option<f64> { p.pace.worst_ms() }
+
+/// How many states reported a server tick that found none of this client's commands waiting (each such tick repeats
+/// the last one, so the prediction of the player itself is off). Several late ticks between two states count once.
+pub fn Predictor.late_ticks<S, C>(p: Predictor<S, C>) -> u32 { p.pace.late() }
+
+/// How much faster (> 1) or slower (< 1) than nominal the local tick should run ([[Pace.scale]]), its driver running
+/// it every `frame` seconds.
+pub fn Predictor.tick_rate_scale<S, C>(p: Predictor<S, C>, frame: f64) -> f64 {
+    p.pace.scale(frame, p.hz, p.settings.interval)
+}
+
+/// Whether the link has stalled: [[Predictor.max_ahead]] commands are in flight with no state acknowledging them.
+/// Local ticks are held until one does (callers keep any press for then).
+pub fn Predictor.stalled<S, C>(p: Predictor<S, C>) -> bool {
+    p.in_flight() >= p.max_ahead() + (if ig.math.fault("client.stall_one_command_late") { 1 } else { 0 })
+}
+
+/// Apply a state, the content it names taken from `nodes`. If it cannot be read, nothing is changed. A replay is
+/// measured, and held to its budget, by `clock` (seconds, any origin; one that stands still measures nothing).
+pub fn Predictor.on_state<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, state: ig.protocol.StateMsg, nodes: ig.kernel.Nodes,
+    clock: () -> f64,
+) -> Reconciled fails { ig.kernel.SnapshotError } {
+    let said = read_signals(p.kinds, state)?
+    p.confirmed.restore(state.snapshot, nodes)?
+    // What the prediction had for the state's tick: the world after the command it acknowledges, if that one was in
+    // flight.
+    let done: u64 = 0
+    while done < p.pending.len() && p.pending[done].seq <= state.ack { done += 1 }
+    p.after.drop_first(p.lead)
+    p.lead = if done > 0 && p.pending[done - 1].seq == state.ack { 1 } else { 0 }
+    let scope: Option<Vec<u8>> = if p.lead == 1 { std.mem.take(mut p.pending[done - 1].scope) } else { .None }
+    p.after.drop_first(done - p.lead)
+    p.pending.drop_front(done)
+    p.pace.report(if state.ack > 0 { .Some(state.buffered_ms) } else { .None }, state.queued, p.hz, p.settings.interval)
+    p.acked = state.ack
+    p.hear(game, said)
+    p.asks.taken(state.asked, state.ack)
+    let tick = p.confirmed.tick
+    // What was predicted before this state and not said by it or the states before never happened.
+    p.feed.settle(tick)
+    p.feed.forget_before(tick.saturating_sub(2 * AHEAD_CEILING))
+    if p.stage is .Waiting {
+        p.replay(game, clock)
+        return .Started
+    }
+    if p.lead == 0 {
+        p.replay(game, clock)
+        return .Replaced { miss: .Unacknowledged }
+    }
+    // One pass says whether and where it differs. Lite prediction asks only whether first, which stops at the first
+    // difference, and where only if the player's own differs too.
+    let differences = ig.kernel.Differences {}
+    if p.settings.prediction == .Full { differences = p.confirmed.differences(p.after, 0) }
+    let is_hit = if p.settings.prediction == .Full { differences.is_empty() } else { p.confirmed.holds(p.after, 0) }
+    if is_hit {
+        // The whole world is as predicted: nothing outside the scope is stale either.
+        p.replayed_at = tick
+        return .Confirmed
+    }
+    if p.settings.prediction == .Lite {
+        let is_fresh = tick.saturating_sub(p.replayed_at).to_f64() < LITE_REFRESH_SECONDS * p.hz.to_f64()
+        if is_fresh && scope is .Some(own) && own_part(game, p.confirmed, p.actor) == .Some(own) { return .Confirmed }
+        differences = p.confirmed.differences(p.after, 0)
+    }
+    if only_extrapolated(game, differences, p.confirmed, p.predicted, p.actor) is .Some(others) {
+        p.predicted.adopt(p.confirmed, others)
+        p.taken.append_copy(others)
+        p.taken.sort()
+        p.taken.dedup()
+        // All but what was taken is as predicted, and that is the state's now.
+        p.replayed_at = tick
+        return .Adopted { others }
+    }
+    p.replay(game, clock)
+    .Replaced { miss: .Differs { differences } }
+}
+
+/// What a state says that is not applied, a newer one that came with it being applied instead: its signals are shown
+/// as [[Predictor.on_state]] would show them, so none is lost to a frame that brought several states. Before the
+/// first state, nothing.
+pub fn Predictor.skip_state<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, state: ig.protocol.StateMsg
+) fails { ig.kernel.SnapshotError } {
+    if p.stage is .Waiting { return }
+    p.hear(game, read_signals(p.kinds, state)?)
+}
+
+priv fn read_signals(
+    kinds: ig.kernel.SignalKinds, state: ig.protocol.StateMsg
+) -> Vec<ig.kernel.Signals> fails { ig.kernel.SnapshotError } {
+    ig.kernel.Signals.decode(kinds, state.signals) catch {
+        ig.kernel.BadSignals { why } => fail ig.kernel.SnapshotError.Corrupt { why }
+    }
+}
+
+/// What a state said happened, tick by tick: shown, unless it is the player's own and was shown.
+priv fn Predictor.hear<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, said: Vec<ig.kernel.Signals>
+) {
+    if said.all({ signals => signals.is_empty() }) { return }
+    let scope = own_scope(game, p.confirmed, p.actor)
+    for signals in said {
+        p.asks.said(signals)
+        confirm(mut p.feed, game, p.confirmed, p.actor, scope, signals)
+    }
+}
+
+/// Predict one local tick with `command`, and the message that sends it. None until the first state has arrived
+/// (there is nothing to predict from yet), and while the link is stalled: then nothing is predicted or sent. If the
+/// tick leaves an entity taken from a state no longer one the client only guesses at (it came near, the command named
+/// it), the prediction is rebuilt from the confirmed world, as a state that differed in it would have had it: a
+/// replay as [[Predictor.on_state]]'s, by `clock`.
+pub fn Predictor.local_tick<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, command: C, clock: () -> f64,
+) -> Option<ig.protocol.ClientMsg<C>> {
+    if p.stage is .Waiting || p.stalled() { return .None }
+    let seq = p.next_seq
+    p.next_seq += 1
+    let asks = p.asks.go(seq)
+    p.pending.push(Pending<C> { seq, command: command.clone(), asks: asks.clone(), scope: .None })
+    p.step(game, p.pending.len() - 1)
+    if p.taken.len() > 0 {
+        let engaged = match game.play.extrapolated {
+            .Some(of) => {
+                let guessed = of(p.confirmed, p.predicted, p.actor)
+                p.taken.any({ id => (try guessed.binary_search(id)).is_err() })
+            },
+            .None => true,
+        }
+        if engaged { p.replay(game, clock) }
+    }
+    .Some(.Input { epoch: p.epoch, seq, command: ig.kernel.Sent<C> { command: command.clone(), asks } })
+}
+
+/// Rebuild the prediction from the confirmed world: every command in flight applied again, each one's world kept
+/// anew, nothing taken from a state left in it. Cut short, the rest dropped, when it runs over the budget.
+priv fn Predictor.replay<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, clock: () -> f64,
+) {
+    p.stage = if p.stage is .Waiting { .Started } else { .Replayed }
+    std.mem.swap(mut p.predicted, mut p.replaced)
+    p.predicted.become(p.confirmed)
+    p.replayed_at = p.confirmed.tick
+    if !ig.math.fault("client.replay_keeps_taken") { p.taken.clear() }
+    let started = clock()
+    // Judged by the clock as it goes: one slow replay (the thread descheduled, a page in the background) must not
+    // make every later one look too dear to start.
+    let done: u64 = 0
+    while done < p.pending.len() {
+        p.step(game, done)
+        done += 1
+        if p.settings.budget is .Some(budget) && clock() - started > budget { break }
+    }
+    p.replayed += done
+    if done < p.pending.len() {
+        p.pending.truncate(done)
+        p.after.truncate(p.lead + done)
+        p.settings.cost.cut += 1
+    }
+    let took = clock() - started
+    p.settings.cost.replays += 1
+    p.settings.cost.last = took
+    if done == 0 { return }
+    let (per_tick, was) = (took / done.to_f64(), p.settings.cost.per_tick)
+    p.settings.cost.per_tick = if was == 0.0 { per_tick } else { was + COST_GAIN * (per_tick - was) }
+}
+
+/// Step the prediction with command `i` of those in flight, and keep what it became. Its input is what the client
+/// best knows of the tick: its own command, and every other actor going on as it last did (as far as the game says is
+/// safe to guess).
+priv fn Predictor.step<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, i: u64
+) {
+    let last = known(game, p.predicted)
+    p.input.tick = p.predicted.tick
+    extrapolate(game, last, mut p.input)
+    p.input.set_command(p.actor, p.pending[i].command)
+    for ask in p.pending[i].asks { p.input.add_ask(p.actor, ask) }
+    let _ = game.step(mut p.predicted, p.input)
+    p.asks.predicted(p.predicted.signals, p.pending[i].asks)
+    if !p.predicted.signals.is_empty() {
+        p.signals.become(p.predicted.signals)
+        p.signals.without_private(p.kinds)
+        predict(mut p.feed, game, p.predicted, p.actor, p.signals)
+    }
+    p.after.keep(p.lead + i, p.predicted)
+    if p.settings.prediction == .Lite { p.pending[i].scope = own_part(game, p.predicted, p.actor) }
+}
+
+/// The last command of every actor, as `w` keeps them.
+priv fn known<S: std.Storable, C: std.Copy + std.Storable>(
+    game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>
+) -> Vec<ig.kernel.ActorCommand<C>> from {} {
+    let last_commands = game.play.last_commands
+    // Copied: Blood takes values of a type parameter that a stored function gives for borrowed from its arguments.
+    let all: Vec<ig.kernel.ActorCommand<C>> = []
+    all.append_copy(last_commands(w))
+    all
+}
+
+/// `input` for a tick in which every actor goes on from its `last` command, and nothing is asked.
+priv fn extrapolate<S, C: std.Copy + std.Storable>(
+    game: ig.kernel.Game<S, C>, last: Vec<ig.kernel.ActorCommand<C>>, mut input: ig.kernel.TickInput<C>
+) {
+    input.commands.clear()
+    input.asks.clear()
+    for one in last { input.set_command(one.actor, game.extrapolated_command(one.command.clone())) }
+}
+
+priv fn confirm<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut feed: Feed, game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, actor: ig.kernel.ActorId,
+    scope: Option<Vec<ig.kernel.EntityId>>, signals: ig.kernel.Signals,
+) {
+    feed.confirmed(signals) { i => game.owns_signal(w, actor, scope, signals, i) }
+}
+
+priv fn predict<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
+    mut feed: Feed, game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, actor: ig.kernel.ActorId,
+    signals: ig.kernel.Signals
+) {
+    let scope = own_scope(game, w, actor)
+    feed.predicted(signals) { i => game.owns_signal(w, actor, scope, signals, i) }
+}
+
+/// What the prediction of `actor` answers for in `w`. None: the whole of it.
+priv fn own_scope<S, C>(
+    game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, actor: ig.kernel.ActorId
+) -> Option<Vec<ig.kernel.EntityId>> {
+    match game.play.scope { .Some(of) => .Some(of(w, actor).clone()), .None => .None }
+}
+
+/// That part of `w`, as lite prediction compares it.
+priv fn own_part<S: ig.kernel.Columns + std.Storable, C>(
+    game: ig.kernel.Game<S, C>, w: ig.kernel.World<S>, actor: ig.kernel.ActorId
+) -> Option<Vec<u8>> {
+    match own_scope(game, w, actor) { .Some(ids) => .Some(w.subset(ids)), .None => .None }
+}
+
+/// The entities `differences` (between a state and what the prediction had for its tick) lie in, if they are all ones
+/// the client does not predict and are alive in the prediction now: then the state is the prediction's world but for
+/// them. None if anything else differs: the tick (a late command), the id counter or the list of entities (a spawn, a
+/// view), or a row of anything it predicts.
+priv fn only_extrapolated<S: ig.kernel.Columns + std.Storable, C>(
+    game: ig.kernel.Game<S, C>, differences: ig.kernel.Differences, state: ig.kernel.World<S>,
+    predicted: ig.kernel.World<S>,
+    actor: ig.kernel.ActorId,
+) -> Option<Vec<ig.kernel.EntityId>> {
+    let .Some(of) = game.play.extrapolated else { return .None }
+    if differences.tick || differences.sequence || differences.entities.len() > 0 { return .None }
+    let guessed = of(state, predicted, actor)
+    let others: Vec<ig.kernel.EntityId> = []
+    for (_, ids) in differences.columns {
+        for id in ids {
+            if (try guessed.binary_search(id)).is_err() || !predicted.lives(id) { return .None }
+            others.push(id)
+        }
+    }
+    others.sort()
+    others.dedup()
+    .Some(others)
+}
+
+/// The roots of the content the confirmed and the predicted worlds name.
+pub fn Predictor.content<S: ig.kernel.Columns + std.Storable, C>(p: Predictor<S, C>) -> Vec<ig.kernel.ContentHash> {
+    let roots = p.confirmed.roots()
+    roots.append_copy(p.predicted.roots())
+    roots
+}
+
+/// About once a second (`now` in seconds), have the worlds here and `nodes`, the decoder's, let go of the content
+/// nothing has named for long. `also`: the roots of the other worlds the caller keeps and may still restore or draw
+/// (a timeline's states). Whether it was time to.
+pub fn Predictor.collect_content<S: ig.kernel.Columns + std.Storable, C>(
+    mut p: Predictor<S, C>, now: f64, mut nodes: ig.kernel.Nodes, also: () -> Vec<ig.kernel.ContentHash>,
+) -> bool {
+    let early = match p.collected { .Some(at) => now - at < COLLECT_EVERY && now >= at, .None => false }
+    if early { return false }
+    p.collected = .Some(now)
+    let roots = p.content()
+    roots.append_copy(also())
+    let _ = nodes.collect(roots)
+    let _ = p.confirmed.collect()
+    let _ = p.predicted.collect()
+    let _ = p.replaced.collect()
+    true
+}

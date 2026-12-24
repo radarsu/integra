@@ -1,0 +1,368 @@
+/// Finding a way ([[Mesh.path]]), at once or a slice at a time ([[Search]]): the straight line, a way inside
+/// one tile, else over the entrances from tile to tile (HPA*), worked out into columns and pulled into
+/// corners.
+namespace ig.navigation
+
+/// How far a path is searched and how much of it is worked out.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The most entrances the search expands before it settles for as near as it got.
+    pub nodes: u32 = 4096
+    /// How far along the way (metres, about) its columns are worked out and pulled into corners; past that
+    /// the last column worked out is its last corner. Infinite: all of it.
+    pub refine: f32 = std.f32.INFINITY
+    /// The most corners wanted.
+    pub corners: u64 = std.u64.MAX
+    /// How far from where it starts, and from the goal, a floor it stands on is looked for when there is
+    /// none right there (pressed against a wall, a goal in a corner), metres.
+    pub snap: f32 = 2.0
+    /// How far round the box of the start and the goal the search looks, metres: a goal there is no way to
+    /// is given up on within it, not looked for over the whole world.
+    pub room: f32 = 48.0
+}
+
+/// A path search that can be advanced a slice at a time and finished when it is done or out of time; kept
+/// by whoever runs it, and used again for the next. Between slices it keeps what it found inside the tiles
+/// at its two ends: should the world there change, it sets out afresh (with what it has expanded already
+/// spent).
+pub struct Search {
+    profile: Profile = Profile {}
+    from: ig.math.Vec3 = ig.math.Vec3.ZERO
+    to: ig.math.Vec3 = ig.math.Vec3.ZERO
+    limits: Limits = Limits {}
+    start: Spot = Spot { i: 0, k: 0, n: 0 }
+    goal: Spot = Spot { i: 0, k: 0, n: 0 }
+    expanded: u32 = 0
+    /// Whether `path` is the answer already.
+    ready: bool = true
+    path: Path = Path {}
+    /// Whether there is nothing left to look at, and whether that is as the goal was found.
+    finished: bool = true
+    found: bool = false
+    /// The ways inside the tiles at the two ends, from the start and to the goal.
+    start_field: Field = Field {}
+    goal_field: Field = Field {}
+    board: Board = Board {}
+    /// The entrance nearest the goal expanded so far, by estimate then key ([[NOWHERE]]: none), and its
+    /// estimate.
+    best: u32 = NOWHERE
+    nearest: u32 = 0
+}
+
+/// Whether it is done (found, or nothing left to look at).
+pub fn Search.done(s: Search) -> bool { s.ready || s.finished }
+/// How many entrances it has expanded.
+pub fn Search.expanded(s: Search) -> u32 { s.expanded }
+
+/// The path from `from` to `to` (both an agent's feet), searched as far as `limits` say, into `path`.
+pub fn Mesh.path<S: Source>(mut m: Mesh, source: S, profile: Profile, from: ig.math.Vec3, to: ig.math.Vec3, limits: Limits, mut path: Path) {
+    let v = enter(mut m, Source.epoch(source), profile)
+    let s = std.mem.replace(mut m.search, Search {})
+    s.aim(profile, from, to, limits)
+    set_off(mut m, source, v, mut s)
+    go_on(mut m, source, v, mut s, limits.nodes)
+    wrap_up(mut m, source, v, mut s, mut path)
+    m.search = s
+}
+
+/// Begin a search from `from` to `to` (an agent's feet and its goal) in `s`. The straight line and a way
+/// inside one tile are tried at once; anything further is left to [[Mesh.advance]].
+pub fn Mesh.begin<S: Source>(mut m: Mesh, source: S, profile: Profile, from: ig.math.Vec3, to: ig.math.Vec3, limits: Limits, mut s: Search) {
+    let v = enter(mut m, Source.epoch(source), profile)
+    s.aim(profile, from, to, limits)
+    set_off(mut m, source, v, mut s)
+}
+
+/// Expand up to `budget` more entrances (nothing past [[Limits.nodes]] in all).
+pub fn Mesh.advance<S: Source>(mut m: Mesh, source: S, mut s: Search, budget: u32) {
+    let v = enter(mut m, Source.epoch(source), s.profile)
+    keep_footing(mut m, source, v, mut s)
+    go_on(mut m, source, v, mut s, budget)
+}
+
+/// The path as far as it got, into `path`: to the goal if it was found, else to the entrance nearest it
+/// (or, with none reached, the floor of the start's tile nearest it), refined and pulled.
+pub fn Mesh.finish<S: Source>(mut m: Mesh, source: S, mut s: Search, mut path: Path) {
+    let v = enter(mut m, Source.epoch(source), s.profile)
+    keep_footing(mut m, source, v, mut s)
+    wrap_up(mut m, source, v, mut s, mut path)
+}
+
+priv fn Search.aim(mut s: Search, profile: Profile, from: ig.math.Vec3, to: ig.math.Vec3, limits: Limits) {
+    s.profile = profile
+    s.from = from
+    s.to = to
+    s.limits = limits
+    s.expanded = 0
+}
+
+/// Set out afresh if any tile `s` has looked in is not the one it was.
+priv fn keep_footing<S: Source>(mut m: Mesh, source: S, v: u64, mut s: Search) {
+    if !s.ready && !stands(mut m, source, v, s.board) { set_off(mut m, source, v, mut s) }
+}
+
+/// Whether every tile on `b` is the same tile now.
+priv fn stands<S: Source>(mut m: Mesh, source: S, v: u64, b: Board) -> bool {
+    for p in b.patches {
+        let t = tile_at(mut m, source, m.views[v].epoch, p.coord).to_u64()
+        m.tiles[t].used = m.clock
+        if m.tiles[t].id != p.id { return false }
+    }
+    true
+}
+
+/// Find the two ends of `s`, and its whole path if that is a straight line or inside one tile; else the ways
+/// inside the tiles at its ends, and the start's entrances to look at first.
+priv fn set_off<S: Source>(mut m: Mesh, source: S, v: u64, mut s: Search) {
+    s.ready = true
+    s.finished = false
+    s.found = false
+    s.path.whole = false
+    s.path.corners.clear()
+    let .Some(start) = locate(mut m, source, v, s.from, s.limits.snap) else { return }
+    let .Some(goal) = locate(mut m, source, v, s.to, s.limits.snap) else { return }
+    s.start = start
+    s.goal = goal
+    if start == goal || walkable(mut m, source, v, start, goal) {
+        s.path.corners.push(Corner { at: goal_point(mut m, source, v, goal, s.to), link: .Walk })
+        s.path.whole = true
+        return
+    }
+    let a = layer_at(mut m, source, v, start.i, start.k)
+    let b = layer_at(mut m, source, v, goal.i, goal.k)
+    let t = m.layers[a].tile.to_u64()
+    let u = m.layers[b].tile.to_u64()
+    let from = floor_in(m.tiles[t], start)
+    let to = floor_in(m.tiles[u], goal)
+    if a == b && route(mut m, a, from, to) {
+        let cells = std.mem.replace(mut m.cells, [])
+        cells.clear()
+        cells.push(Cell { spot: start, link: .Walk })
+        trace(m.walk.field, m.tiles[t], to, mut cells)
+        pulled(mut m, source, v, cells, s.limits.corners, goal, s.to, true, true, mut s.path)
+        m.cells = cells
+        return
+    }
+    s.ready = false
+    reset(mut m.walk, m.tiles[t].floors.len())
+    set_out(mut m.walk, m.layers[a], from, 0)
+    let _ = forth(mut m.walk, m.layers[a], m.tiles[t], NOWHERE)
+    std.mem.swap(mut m.walk.field, mut s.start_field)
+    turn_round(mut m.layers[b], m.tiles[u], m.config.cell)
+    reset(mut m.walk, m.tiles[u].floors.len())
+    set_out(mut m.walk, m.layers[b], to, 0)
+    back(mut m.walk, m.layers[b], false)
+    std.mem.swap(mut m.walk.field, mut s.goal_field)
+    wipe(mut s.board, start, goal, (s.limits.room / m.config.cell).ceil().to_i32())
+    s.board.aim = .Some(goal)
+    s.best = NOWHERE
+    // The goal's tile is looked in as well: the ways to the goal are of it.
+    let _ = first_mark(mut s.board, m.layers[b], m.tiles[u])
+    let first = first_mark(mut s.board, m.layers[a], m.tiles[t])
+    for e in 0..m.layers[a].nodes.len() {
+        let d = s.start_field.dist[m.layers[a].nodes[e].to_u64()]
+        if d != NOWHERE { relax(mut s.board, first + e.to_u32(), d, NOWHERE, .Inside) }
+    }
+}
+
+/// The cheapest way inside the core of layer `l` from floor `from` to `to`, into `m.walk`: whether there is
+/// one.
+priv fn route(mut m: Mesh, l: u64, from: u32, to: u32) -> bool {
+    let t = m.layers[l].tile.to_u64()
+    if !passable(m.layers[l], from.to_u64()) || !passable(m.layers[l], to.to_u64()) { return false }
+    reset(mut m.walk, m.tiles[t].floors.len())
+    m.walk.field.dist[from.to_u64()] = 0
+    see(mut m.walk, ahead(m.tiles[t].floors[from.to_u64()], m.tiles[t].floors[to.to_u64()]), from)
+    forth(mut m.walk, m.layers[l], m.tiles[t], to)
+}
+
+/// The floors of `t` from where `field` set out to window floor `f`, each after the first with how it is
+/// reached, onto `cells`.
+priv fn trace(field: Field, t: Tile, f: u32, mut cells: Vec<Cell>) {
+    let first = cells.len()
+    let at = f.to_u64()
+    while field.how[at] != NOWHERE {
+        cells.push(Cell { spot: spot_in(t, at), link: .of(link_of(field.how[at])) })
+        at = floor_of(field.how[at])
+    }
+    let last = cells.len()
+    for i in 0..(last - first) / 2 { cells.swap(first + i, last - 1 - i) }
+}
+
+/// Expand up to `budget` more entrances of `s`.
+priv fn go_on<S: Source>(mut m: Mesh, source: S, v: u64, mut s: Search, budget: u32) {
+    if s.ready { return }
+    let until = s.expanded.saturating_add(budget)
+    if until > s.limits.nodes { until = s.limits.nodes }
+    while !s.finished && s.expanded < until {
+        let .Some(next) = s.board.open.pop() else {
+            s.finished = true
+            break
+        }
+        let i = next.mark
+        let mark = s.board.marks[i.to_u64()]
+        if mark.closed { continue }
+        if i == 0 {
+            s.board.marks[0].closed = true
+            s.found = true
+            s.finished = true
+            break
+        }
+        let spot = spot_of(mark.key)
+        let estimate = octile(spot.i - s.goal.i, spot.k - s.goal.k)
+        if score_of(next) > mark.cost.saturating_add(estimate) { continue }
+        s.board.marks[i.to_u64()].closed = true
+        s.expanded += 1
+        if s.best == NOWHERE || estimate < s.nearest || (estimate == s.nearest && mark.key < s.board.marks[s.best.to_u64()].key) {
+            s.best = i
+            s.nearest = estimate
+        }
+        if s.board.strays.contains(i) { continue }
+        let l = layer_at(mut m, source, v, spot.i, spot.k)
+        expand(mut m, source, v, l, i, mark.cost, mut s)
+    }
+    if s.expanded >= s.limits.nodes { s.finished = true }
+}
+
+/// Every way on from mark `i` of `s` (reached for `cost`), an entrance of layer `l`: to the others of its tile,
+/// across its side, and to the goal, if that is in it.
+@inline
+priv fn expand<S: Source>(mut m: Mesh, source: S, v: u64, l: u64, i: u32, cost: u32, mut s: Search) {
+    let first = first_mark(mut s.board, m.layers[l], m.tiles[m.layers[l].tile.to_u64()])
+    let e = (i - first).to_u64()
+    know_out(mut m, l, e)
+    let n = m.layers[l].nodes.len()
+    for j in 0..n {
+        let c = m.layers[l].out[e * n + j]
+        if c != NOWHERE { relax(mut s.board, first + j.to_u32(), cost.saturating_add(c), i, .Inside) }
+    }
+    for c in m.layers[l].cross_start[e].to_u64()..m.layers[l].cross_start[e + 1].to_u64() {
+        let cross = m.layers[l].crosses[c]
+        let floor = spot_of(cross.key)
+        if !looks_at(s.board, floor) { continue }
+        let beside = layer_at(mut m, source, v, floor.i, floor.k)
+        let b = entrance(m.layers[beside], m.tiles[m.layers[beside].tile.to_u64()], floor)
+        let to = if b == NOWHERE { stray_mark(mut s.board, cross.key) } else { first_mark(mut s.board, m.layers[beside], m.tiles[m.layers[beside].tile.to_u64()]) + b }
+        relax(mut s.board, to, cost.saturating_add(cross.cost), i, .Across(cross.link))
+    }
+    if m.tiles[m.layers[l].tile.to_u64()].coord == tile_of(m.config, s.goal.i, s.goal.k) {
+        let d = s.goal_field.dist[m.layers[l].nodes[e].to_u64()]
+        if d != NOWHERE { relax(mut s.board, 0, cost.saturating_add(d), i, .Goal) }
+    }
+}
+
+/// Which entrance of its layer `spot` is, [[NOWHERE]] if none.
+@inline
+priv fn entrance(l: Layer, t: Tile, spot: Spot) -> u32 {
+    let f = floor_in(t, spot)
+    if f == NOWHERE { return NOWHERE }
+    let r = l.row[f.to_u64()]
+    if r == NOWHERE { NOWHERE } else { l.rows[r.to_u64()].node }
+}
+
+/// What `s` found, into `path`.
+priv fn wrap_up<S: Source>(mut m: Mesh, source: S, v: u64, mut s: Search, mut path: Path) {
+    path.expanded = s.expanded
+    if s.ready {
+        path.whole = s.path.whole
+        path.corners.clear()
+        for c in s.path.corners { path.corners.push(c) }
+        return
+    }
+    let cells = std.mem.replace(mut m.cells, [])
+    cells.clear()
+    cells.push(Cell { spot: s.start, link: .Walk })
+    let end: u32 = if s.found { 0 } else { s.best }
+    let as_asked = false
+    let whole = true
+    if end == NOWHERE { towards(mut m, source, v, s, mut cells) } else {
+        let chain = std.mem.replace(mut m.chain, [])
+        chain.clear()
+        while end != NOWHERE {
+            chain.push(end)
+            end = s.board.marks[end.to_u64()].from
+        }
+        let ask = asked_at(s.limits.refine, m.config.cell)
+        let prev = NOWHERE.to_u64()
+        for i in 0..chain.len() {
+            as_asked = enough(mut m, source, v, cells, s.limits.corners, mut ask, mut path)
+            if as_asked { break }
+            let next = chain[chain.len() - 1 - i].to_u64()
+            whole = work_out(mut m, source, v, s, prev, next, mut cells)
+            if !whole { break }
+            prev = next
+        }
+        m.chain = chain
+    }
+    if as_asked { path.whole = s.found } else {
+        pulled(mut m, source, v, cells, s.limits.corners, s.goal, s.to, s.found && whole, s.found, mut path)
+    }
+    m.cells = cells
+}
+
+/// Nothing beyond the start's tile reached: the way to its floor nearest the goal, onto `cells`.
+priv fn towards<S: Source>(mut m: Mesh, source: S, v: u64, s: Search, mut cells: Vec<Cell>) {
+    let l = layer_at(mut m, source, v, s.start.i, s.start.k)
+    let t = m.tiles[m.layers[l].tile.to_u64()]
+    let near = NOWHERE
+    let best: u32 = 0
+    for f in 0..t.floors.len() {
+        if s.start_field.dist[f] == NOWHERE { continue }
+        let at = spot_in(t, f)
+        let d = octile(at.i - s.goal.i, at.k - s.goal.k)
+        if near == NOWHERE || d < best {
+            near = f.to_u32()
+            best = d
+        }
+    }
+    if near != NOWHERE { trace(s.start_field, t, near, mut cells) }
+}
+
+/// Work out the columns from mark `prev` of `s` ([[NOWHERE]]: the start) to `next`, onto `cells`: whether
+/// they were all found.
+priv fn work_out<S: Source>(mut m: Mesh, source: S, v: u64, s: Search, prev: u64, next: u64, mut cells: Vec<Cell>) -> bool {
+    let to = s.board.marks[next].key
+    match s.board.marks[next].via {
+        .Across(link) => {
+            cells.push(Cell { spot: spot_of(to), link })
+            true
+        }
+        .Inside => {
+            let b = spot_of(to)
+            let a = if prev == NOWHERE.to_u64() { s.start } else { spot_of(s.board.marks[prev].key) }
+            let l = layer_at(mut m, source, v, a.i, a.k)
+            let t = m.layers[l].tile.to_u64()
+            let from = floor_in(m.tiles[t], a)
+            let end = floor_in(m.tiles[t], b)
+            if from == NOWHERE || end == NOWHERE { return false }
+            if prev == NOWHERE.to_u64() {
+                trace(s.start_field, m.tiles[t], end, mut cells)
+                return true
+            }
+            if !route(mut m, l, from, end) { return false }
+            trace(m.walk.field, m.tiles[t], end, mut cells)
+            true
+        }
+        .Goal => {
+            let l = layer_at(mut m, source, v, s.goal.i, s.goal.k)
+            let t = m.tiles[m.layers[l].tile.to_u64()]
+            let f = floor_in(t, spot_of(s.board.marks[prev].key))
+            if f == NOWHERE { return false }
+            follow(s.goal_field, t, f, NOWHERE, mut cells) == floor_in(t, s.goal)
+        }
+    }
+}
+
+/// From window floor `f` of `t` on towards what `field` leads to, each floor with how it is reached, onto
+/// `cells`, at most `most` of them: the floor it ends on.
+priv fn follow(field: Field, t: Tile, f: u32, most: u32, mut cells: Vec<Cell>) -> u32 {
+    let at = f
+    let n: u32 = 0
+    while n < most && field.how[at.to_u64()] != NOWHERE {
+        let how = field.how[at.to_u64()]
+        at = floor_of(how).to_u32()
+        cells.push(Cell { spot: spot_in(t, at.to_u64()), link: .of(link_of(how)) })
+        n += 1
+    }
+    at
+}

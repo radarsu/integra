@@ -1,0 +1,305 @@
+/// What ASTC blocks of 4 by 4 texels are made of: numbers in ranges that are not all powers of two,
+/// the colours and weights those stand for, and the ways to divide a block. From the Khronos Data
+/// Format Specification, chapter 23.
+namespace ig.codec
+
+/// A range of numbers as ASTC packs them: `bits` for each, and above those a digit of base three
+/// (five of which share 8 bits) or five (three share 7), where `base` says so.
+@derive(Copy)
+priv struct AstcRange { count: u32, bits: u32, base: u32 = 2 }
+
+/// All ranges, the smallest first. Colors use those from `LEAST_COLOR_RANGE` on, weights those below
+/// `WEIGHT_RANGES`.
+priv const ASTC_RANGES: [AstcRange; 21] = [
+    AstcRange { count: 2, bits: 1 }, AstcRange { count: 3, bits: 0, base: 3 }, AstcRange { count: 4, bits: 2 },
+    AstcRange { count: 5, bits: 0, base: 5 }, AstcRange { count: 6, bits: 1, base: 3 },
+    AstcRange { count: 8, bits: 3 }, AstcRange { count: 10, bits: 1, base: 5 },
+    AstcRange { count: 12, bits: 2, base: 3 }, AstcRange { count: 16, bits: 4 },
+    AstcRange { count: 20, bits: 2, base: 5 }, AstcRange { count: 24, bits: 3, base: 3 },
+    AstcRange { count: 32, bits: 5 }, AstcRange { count: 40, bits: 3, base: 5 },
+    AstcRange { count: 48, bits: 4, base: 3 }, AstcRange { count: 64, bits: 6 },
+    AstcRange { count: 80, bits: 4, base: 5 }, AstcRange { count: 96, bits: 5, base: 3 },
+    AstcRange { count: 128, bits: 7 }, AstcRange { count: 160, bits: 5, base: 5 },
+    AstcRange { count: 192, bits: 6, base: 3 }, AstcRange { count: 256, bits: 8 },
+]
+
+priv const LEAST_COLOR_RANGE: u64 = 4
+priv const WEIGHT_RANGES: u64 = 12
+
+/// The bits `n` numbers of a range take.
+priv fn packed_size(n: u32, range: u64) -> u32 {
+    let r = ASTC_RANGES[range]
+    let digits: u32 = if r.base == 3 { (8 * n + 4) / 5 } else if r.base == 5 { (7 * n + 2) / 3 } else { 0 }
+    n * r.bits + digits
+}
+
+/// The finest range in which `n` colors fit in `bits` bits, or `.None` where even the coarsest does not.
+priv fn color_range(n: u32, bits: u32) -> Option<u64> {
+    let range = ASTC_RANGES.len()
+    while range > LEAST_COLOR_RANGE {
+        range -= 1
+        if packed_size(n, range) <= bits { return .Some(range) }
+    }
+    .None
+}
+
+/// The five digits of base three in 8 bits, two bits for each.
+priv const THREES: [u16; 256] = all_threes()
+
+priv fn all_threes() -> [u16; 256] {
+    let out: [u16; 256] = [0; 256]
+    for t in 0u32..256 {
+        let d: [u32; 5] = [0; 5]
+        let c = t & 31
+        if t >> 2 & 7 == 7 {
+            c = (t >> 5) << 2 | t & 3
+            d[3] = 2
+            d[4] = 2
+        } else if t >> 5 & 3 == 3 {
+            d[4] = 2
+            d[3] = t >> 7
+        } else {
+            d[4] = t >> 7
+            d[3] = t >> 5 & 3
+        }
+        if c & 3 == 3 {
+            d[2] = 2
+            d[1] = c >> 4
+            d[0] = (c >> 3 & 1) << 1 | (c >> 2 & 1) & (1 - (c >> 3 & 1))
+        } else if c >> 2 & 3 == 3 {
+            d[2] = 2
+            d[1] = 2
+            d[0] = c & 3
+        } else {
+            d[2] = c >> 4
+            d[1] = c >> 2 & 3
+            d[0] = (c >> 1 & 1) << 1 | (c & 1) & (1 - (c >> 1 & 1))
+        }
+        out[t.to_u64()] = (d[0] | d[1] << 2 | d[2] << 4 | d[3] << 6 | d[4] << 8).to_u16()
+    }
+    out
+}
+
+/// The three digits of base five in 7 bits, three bits for each.
+priv const FIVES: [u16; 128] = all_fives()
+
+priv fn all_fives() -> [u16; 128] {
+    let out: [u16; 128] = [0; 128]
+    for q in 0u32..128 {
+        let d: [u32; 3] = [0; 3]
+        if q >> 1 & 3 == 3 && q >> 5 == 0 {
+            let low = q & 1
+            d = [4, 4, low << 2 | (q >> 4 & 1 & (1 - low)) << 1 | q >> 3 & 1 & (1 - low)]
+        } else {
+            let c = q & 31
+            if q >> 1 & 3 == 3 {
+                d[2] = 4
+                c = (q >> 3 & 3) << 3 | (3 - (q >> 5)) << 1 | q & 1
+            } else {
+                d[2] = q >> 5
+            }
+            if c & 7 == 5 {
+                d[1] = 4
+                d[0] = c >> 3
+            } else {
+                d[1] = c >> 3
+                d[0] = c & 7
+            }
+        }
+        out[q.to_u64()] = (d[0] | d[1] << 3 | d[2] << 6).to_u16()
+    }
+    out
+}
+
+/// Reads the next `n` numbers of a range; what lies past the last is zero.
+priv fn read_packed(mut bits: BlockBits, n: u64, range: u64) -> [u8; 64] {
+    let r = ASTC_RANGES[range]
+    let out: [u8; 64] = [0; 64]
+    if r.base == 2 {
+        for i in 0..n { out[i] = read_bits(mut bits, r.bits).to_u8() }
+        return out
+    }
+    let group: u64 = if r.base == 3 { 5 } else { 3 }
+    let start: u64 = 0
+    while start < n {
+        let digits: u32 = 0
+        let filled: u32 = 0
+        for i in 0..group {
+            if start + i >= n { break }
+            out[start + i] = read_bits(mut bits, r.bits).to_u8()
+            let size = digit_bits(r.base, i)
+            digits = digits | read_bits(mut bits, size) << filled
+            filled += size
+        }
+        for i in 0..group {
+            if start + i >= n { break }
+            let digit = digit_of(r.base, digits, i.to_u32())
+            out[start + i] = (out[start + i].to_u32() | digit << r.bits).to_u8()
+        }
+        start += group
+    }
+    out
+}
+
+/// How many bits of a group's digits follow its `i`th number.
+@inline
+priv fn digit_bits(base: u32, i: u64) -> u32 {
+    if base == 3 { if i == 2 || i == 4 { 1 } else { 2 } } else if i == 0 { 3 } else { 2 }
+}
+
+@inline
+priv fn digit_of(base: u32, digits: u32, i: u32) -> u32 {
+    if base == 3 { THREES[digits.to_u64()].to_u32() >> (2 * i) & 3 } else { FIVES[digits.to_u64()].to_u32() >> (3 * i) & 7 }
+}
+
+/// The low `from` bits of `x` repeated down from the highest of `to` bits.
+priv fn repeated(x: u32, from: u32, to: u32) -> u32 {
+    let out: u32 = 0
+    let at = to.to_i32()
+    while at > 0 {
+        at -= from.to_i32()
+        out = out | (if at >= 0 { x << at.to_u32() } else { x >> (-at).to_u32() })
+    }
+    out
+}
+
+/// What a number of a range with digits stands for: the digit times `step` and the bits above the
+/// lowest spread out by `spread`, in `size` bits, all turned over where the lowest bit is set.
+priv fn unpacked(code: u32, r: AstcRange, step: u32, spread: u32, size: u32) -> u32 {
+    let turn = if code & 1 == 1 { (1u32 << (size + 1)) - 1 } else { 0 }
+    let value = ((code >> r.bits) * step + spread) ^ turn
+    turn & 1 << (size - 1) | value >> 2
+}
+
+/// The color, 0 to 255, of each number of each range.
+priv const COLOR_VALUES: [[u8; 256]; 21] = color_values()
+
+priv fn color_values() -> [[u8; 256]; 21] {
+    let out: [[u8; 256]; 21] = [[0; 256]; 21]
+    for i in LEAST_COLOR_RANGE..21 {
+        let r = ASTC_RANGES[i]
+        for code in 0..r.count {
+            let high = (code & (1 << r.bits) - 1) >> 1
+            let value = if r.base == 2 { repeated(code, r.bits, 8) } else {
+                // Steps and spreads as the specification's table of colour ranges gives them.
+                let (step, spread): (u32, u32) = match r.count {
+                    6 => (204, 0)
+                    10 => (113, 0)
+                    12 => (93, high * 0b100010110)
+                    20 => (54, high * 0b100001100)
+                    24 => (44, high << 7 | high << 2 | high)
+                    40 => (26, high << 7 | high << 1 | high >> 1)
+                    48 => (22, high << 6 | high)
+                    80 => (13, high << 6 | high >> 1)
+                    96 => (11, high << 5 | high >> 2)
+                    160 => (6, high << 5 | high >> 3)
+                    _ => (5, high << 4 | high >> 4)
+                }
+                unpacked(code, r, step, spread, 8)
+            }
+            out[i][code.to_u64()] = value.to_u8()
+        }
+    }
+    out
+}
+
+/// The weight, 0 to 64, of each number of each range.
+priv const WEIGHT_VALUES: [[u8; 32]; 12] = weight_values()
+
+priv fn weight_values() -> [[u8; 32]; 12] {
+    let out: [[u8; 32]; 12] = [[0; 32]; 12]
+    for i in 0..WEIGHT_RANGES {
+        let r = ASTC_RANGES[i]
+        for code in 0..r.count {
+            let high = (code & (1 << r.bits) - 1) >> 1
+            let value = if r.base == 2 { repeated(code, r.bits, 6) } else {
+                match r.count {
+                    3 => [0u32, 32, 63][code.to_u64()]
+                    5 => [0u32, 16, 32, 47, 63][code.to_u64()]
+                    6 => unpacked(code, r, 50, 0, 6)
+                    10 => unpacked(code, r, 28, 0, 6)
+                    12 => unpacked(code, r, 23, high * 0b1000101, 6)
+                    20 => unpacked(code, r, 13, high * 0b1000010, 6)
+                    _ => unpacked(code, r, 11, high << 5 | high, 6)
+                }
+            }
+            out[i][code.to_u64()] = (if value > 32 { value + 1 } else { value }).to_u8()
+        }
+    }
+    out
+}
+
+/// A grid of weights and their range, as a block's first eleven bits name them.
+@derive(Copy)
+priv struct AstcGrid { across: u32, down: u32, planes: u32, range: u64 }
+
+/// The grid that `code` names, or `.None` where it names none that fits a block of 4 by 4.
+priv fn astc_grid(code: u32) -> Option<AstcGrid> {
+    let a = code >> 5 & 3
+    let b = code >> 7 & 3
+    let fine = code >> 9 & 1
+    let planes = (code >> 10 & 1) + 1
+    let range = code >> 4 & 1
+    let across: u32 = 0
+    let down: u32 = 0
+    if code & 3 != 0 {
+        range = range | (code & 3) << 1
+        match code >> 2 & 3 {
+            0 => { across = b + 4; down = a + 2 }
+            1 => { across = b + 8; down = a + 2 }
+            2 => { across = a + 2; down = b + 8 }
+            _ => {
+                if b < 2 { across = a + 2; down = b + 6 } else { across = b; down = a + 2 }
+            }
+        }
+    } else {
+        // Every grid named this way is wider or higher than 4.
+        return .None
+    }
+    if across > 4 || down > 4 || range < 2 { return .None }
+    let grid = AstcGrid { across, down, planes, range: (range - 2 + 6 * fine).to_u64() }
+    let size = packed_size(across * down * planes, grid.range)
+    if size < 24 || size > 96 { .None } else { .Some(grid) }
+}
+
+/// The part of each texel of a block divided in 2, 3 or 4 by each of 1024 seeds, two bits for each.
+priv fn astc_parts(seed: u32, many: u32) -> u32 {
+    let mixed = mixed_seed(seed + (many - 1) * 1024)
+    let s: [u32; 8] = [0; 8]
+    let odd: u32 = if many == 3 { 6 } else { 5 }
+    let even: u32 = if seed & 2 != 0 { 4 } else { 5 }
+    let shifts = if seed & 1 != 0 { [even, odd] } else { [odd, even] }
+    for i in 0u64..8 {
+        let x = mixed >> (4 * i.to_u32()) & 15
+        s[i] = x * x >> shifts[i % 2]
+    }
+    let out: u32 = 0
+    for i in 0u32..16 {
+        // Blocks this small are divided as if they were twice as large.
+        let x = i % 4 * 2
+        let y = i / 4 * 2
+        let best: u32 = 0
+        let most: u32 = 0
+        for part in 0..many {
+            let p = part.to_u64() * 2
+            let height = s[p] * x + s[p + 1] * y + (mixed >> (14 - 4 * part)) & 63
+            if part == 0 || height > most {
+                most = height
+                best = part
+            }
+        }
+        out = out | best << (2 * i)
+    }
+    out
+}
+
+priv fn mixed_seed(seed: u32) -> u32 {
+    let x = seed ^ seed >> 15
+    x = x.wrapping_mul(0xeede_0891)
+    x = x ^ x >> 5
+    x = x.wrapping_add(x << 16)
+    x = x ^ x >> 7
+    x = x ^ x >> 3
+    x = x ^ x << 6
+    x ^ x >> 17
+}

@@ -131,7 +131,7 @@ const LEAST_SHARE: f64 = 0.001;
 /// checks every tick and says what diverged).
 pub fn costs<G: Game>(run_dir: &Path, until: Option<u64>, table: bool) -> Result<Value, String> {
     let run = Run::<G>::open(run_dir).map_err(|e| e.to_string())?;
-    let to_tick = until.unwrap_or(run.end_tick()).min(run.end_tick());
+    let to_tick = until.unwrap_or(run.end_tick()).clamp(run.start_tick(), run.end_tick());
     let mut partition = run.state_at(run.start_tick()).map_err(|e| e.to_string())?;
     let mut costs = Costs::new(partition.schedule(), &[]);
     let mut step = StepCosts::default();
@@ -186,7 +186,7 @@ type RuleWrites<'a> = (&'a str, u64, Vec<(&'a str, Written)>);
 /// person. Checked against the recording as [`costs`] is.
 pub fn writes<G: Game>(run_dir: &Path, until: Option<u64>, table: bool) -> Result<Value, String> {
     let run = Run::<G>::open(run_dir).map_err(|e| e.to_string())?;
-    let to_tick = until.unwrap_or(run.end_tick()).min(run.end_tick());
+    let to_tick = until.unwrap_or(run.end_tick()).clamp(run.start_tick(), run.end_tick());
     let mut partition = run.state_at(run.start_tick()).map_err(|e| e.to_string())?;
     let columns: Vec<&'static str> = partition.world().schema().components().iter().map(|c| c.name).collect();
     // The rules, as the audit numbers them: the ops first, then the schedule's systems in order.
@@ -549,6 +549,29 @@ mod tests {
         let report = writes::<Counted>(&dir, Some(10), false).expect("watched");
         assert_eq!((report["ticks"].as_u64(), report["matches_recording"].as_bool()), (Some(10), Some(true)));
         assert_eq!(writes::<Counted>(&dir, None, true), Ok(Value::Null));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--until` before a recording's first tick replays nothing of it, and says so.
+    #[test]
+    fn what_ends_before_a_recording_begins_is_nothing() {
+        let dir = std::env::temp_dir().join(format!("integra-cli-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut partition = Partition::<Costed>::new(3);
+        for _ in 0..5 {
+            partition.step(&TickInput::new(partition.tick()));
+        }
+        let mut recorder = Recorder::create(&dir, &partition, Some(3), 16, "a test").expect("a run");
+        for _ in 0..10 {
+            let input = TickInput::new(partition.tick());
+            partition.step(&input);
+            recorder.record(&input, &partition).expect("recorded");
+        }
+        recorder.finish(&partition).expect("finished");
+        for report in [writes::<Costed>(&dir, Some(2), false), costs::<Costed>(&dir, Some(2), false)] {
+            let report = report.expect("replayed");
+            assert_eq!((report["to_tick"].as_u64(), report["ticks"].as_u64()), (Some(5), Some(0)), "{report}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

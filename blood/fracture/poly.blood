@@ -1,0 +1,320 @@
+/// A convex solid clipped plane by plane.
+///
+/// It is its corners and its faces (loops of corners, counter-clockwise seen from outside). A clip is done
+/// in place: the corners are sorted by side once; a face wholly behind the plane is left as it is, one
+/// wholly in front dropped, and only the faces it crosses are written again, each crossing edge cut at one
+/// new corner (found again by the face on its other side); the cut is closed by chaining each crossed
+/// face's crossing into one loop. Corners cut away are only marked (NaN: on neither side of any plane), and
+/// the buffers squeezed when they hold more dead than live.
+namespace ig.fracture
+
+/// What a face of a cell is: a face of the region (the object's own outside); any other tag is the site
+/// across it (a break through the object).
+priv const OUTSIDE: u32 = std.u32.MAX
+/// No corner, site, cell or stretch.
+priv const NONE: u32 = std.u32.MAX
+
+/// A corner cut away.
+priv const GONE: ig.math.Vec3 = ig.math.Vec3 { x: std.f32.NAN, y: std.f32.NAN, z: std.f32.NAN }
+/// The box round nothing yet.
+priv const NOWHERE: ig.math.Aabb = ig.math.Aabb {
+    min: ig.math.Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX },
+    max: ig.math.Vec3 { x: -std.f32.MAX, y: -std.f32.MAX, z: -std.f32.MAX },
+}
+
+/// One face: its corners (`loops[start..start + len]` of its solid), its plane and what it is (the site
+/// across it, or [[OUTSIDE]]).
+@derive(Copy)
+priv struct Face { start: u32, len: u32, plane: ig.spatial.Plane, tag: u32 }
+
+/// Convex solids as their corners and faces.
+priv struct Solid {
+    corners: Vec<ig.math.Vec3> = []
+    loops: Vec<u32> = []
+    faces: Vec<Face> = []
+}
+
+/// Face `f`'s corners in order, as indices into its solid's.
+@inline
+priv fn ring_of(s: Solid, f: Face) -> [u32] { s.loops.view_of()[f.start.to_u64()..(f.start + f.len).to_u64()] }
+
+/// The box round `b` and `p`.
+@inline
+priv fn stretched(b: ig.math.Aabb, p: ig.math.Vec3) -> ig.math.Aabb {
+    ig.math.Aabb { min: b.min.min(p), max: b.max.max(p) }
+}
+
+/// The solid being clipped, with the clip's buffers.
+priv struct Poly {
+    solid: Solid = Solid {}
+    /// Corners not cut away, and loop entries still some face's.
+    live: u64 = 0
+    used: u64 = 0
+    /// How far each corner lies in front of the plane.
+    ahead: Vec<f32> = []
+    cuts: Vec<EdgeCut> = []
+    /// The cut's own face, edge by edge (from, to).
+    seams: Vec<(u32, u32)> = []
+    ring: Vec<u32> = []
+    numbers: Vec<u32> = []
+    spare: Solid = Solid {}
+}
+
+/// An edge cut (its lesser corner and its greater, as one key) and the corner it was cut at.
+@derive(Copy)
+priv struct EdgeCut { edge: u64, at: u32 }
+
+/// What a clip did.
+@derive(Copy, Eq)
+priv enum Clipped { Unchanged, Changed, Empty }
+
+/// Start again from `solid`.
+priv fn load(mut p: Poly, solid: Solid) {
+    p.solid.corners.clear()
+    p.solid.corners.append_copy(solid.corners)
+    p.solid.loops.clear()
+    p.solid.loops.append_copy(solid.loops)
+    p.solid.faces.clear()
+    p.solid.faces.append_copy(solid.faces)
+    p.live = solid.corners.len()
+    p.used = solid.loops.len()
+}
+
+/// Corner `k` of a box: high along x, y and z where bits 0, 1 and 2 of `k` are set. Each of its faces as
+/// [[ig.spatial.BOX_NORMALS]] lists them, counter-clockwise seen from outside.
+priv const BOX_LOOPS: [u32; 24] = [0, 4, 6, 2, 1, 3, 7, 5, 0, 1, 5, 4, 2, 6, 7, 3, 0, 2, 3, 1, 4, 5, 7, 6]
+
+/// Start again from the box `b`, its faces [[OUTSIDE]].
+priv fn load_box(mut p: Poly, b: ig.math.Aabb) {
+    empty(mut p)
+    for k in 0u32..8 {
+        p.solid.corners.push(ig.math.vec3(
+            if k & 1 != 0 { b.max.x } else { b.min.x },
+            if k & 2 != 0 { b.max.y } else { b.min.y },
+            if k & 4 != 0 { b.max.z } else { b.min.z },
+        ))
+    }
+    for c in BOX_LOOPS { p.solid.loops.push(c) }
+    let offsets: [f32; 6] = [-b.min.x, b.max.x, -b.min.y, b.max.y, -b.min.z, b.max.z]
+    for k in 0u64..6 {
+        let plane = ig.spatial.Plane { normal: ig.spatial.BOX_NORMALS[k], offset: offsets[k] }
+        p.solid.faces.push(Face { start: k.to_u32() * 4, len: 4, plane, tag: OUTSIDE })
+    }
+    p.live = 8
+    p.used = 24
+}
+
+priv fn empty(mut p: Poly) {
+    p.solid.corners.clear()
+    p.solid.loops.clear()
+    p.solid.faces.clear()
+    p.live = 0
+    p.used = 0
+}
+
+/// The box round its corners.
+priv fn box_of(p: Poly) -> ig.math.Aabb {
+    let b = NOWHERE
+    for c in p.solid.corners { b = stretched(b, c) }
+    b
+}
+
+/// The farthest any corner lies from `from`, squared.
+priv fn reach_squared(p: Poly, from: ig.math.Vec3) -> f32 {
+    let r: f32 = 0.0
+    for c in p.solid.corners {
+        let d = c.sub(from).length_squared()
+        if d > r { r = d }
+    }
+    r
+}
+
+/// Keep what lies behind `plane` (to within `eps`), the cut closed by a face tagged `tag`.
+priv fn clip(mut p: Poly, plane: ig.spatial.Plane, tag: u32, eps: f32) -> Clipped {
+    p.ahead.clear()
+    let front = false
+    let back = false
+    for c in p.solid.corners {
+        let d = plane.distance(c)
+        front = front || d > eps
+        back = back || d < -eps
+        p.ahead.push(d)
+    }
+    if !front { return .Unchanged }
+    if !back {
+        empty(mut p)
+        return .Empty
+    }
+    p.cuts.clear()
+    p.seams.clear()
+    let old = p.solid.corners.len()
+    let f: u64 = 0
+    while f < p.solid.faces.len() {
+        let face = p.solid.faces[f]
+        let gone: u32 = 0
+        for c in ring_of(p.solid, face) { if p.ahead[c.to_u64()] > eps { gone += 1 } }
+        if gone == 0 {
+            f += 1
+            continue
+        }
+        p.ring.clear()
+        if gone < face.len { cut_ring(mut p, face, eps) }
+        p.used -= face.len.to_u64()
+        if p.ring.len() >= 3 {
+            p.solid.faces[f] = Face { start: keep_ring(mut p), len: p.ring.len().to_u32(), ..face }
+            f += 1
+        } else {
+            let last = p.solid.faces.len() - 1
+            p.solid.faces[f] = p.solid.faces[last]
+            p.solid.faces.truncate(last)
+        }
+    }
+    for c in 0..old {
+        if p.ahead[c] > eps {
+            p.solid.corners[c] = GONE
+            p.live -= 1
+        }
+    }
+    if chain_seams(p.seams, mut p.ring) {
+        let start = keep_ring(mut p)
+        p.solid.faces.push(Face { start, len: p.ring.len().to_u32(), plane, tag })
+    }
+    if p.solid.faces.len() < 4 {
+        empty(mut p)
+        return .Empty
+    }
+    if p.solid.corners.len() > 2 * p.live + 16 || p.solid.loops.len() > 2 * p.used + 32 {
+        p.spare.corners.clear()
+        p.spare.loops.clear()
+        p.spare.faces.clear()
+        squeeze(p.solid, mut p.numbers, mut p.spare)
+        std.mem.swap(mut p.solid, mut p.spare)
+        p.live = p.solid.corners.len()
+        p.used = p.solid.loops.len()
+    }
+    .Changed
+}
+
+/// `p.ring` as a loop of its own; where it starts.
+@inline
+priv fn keep_ring(mut p: Poly) -> u32 {
+    let start = p.solid.loops.len().to_u32()
+    p.solid.loops.append_copy(p.ring)
+    p.used += p.ring.len()
+    start
+}
+
+/// What is left of `face`, which the plane crosses, into `p.ring`; and where its loop came back to the kept
+/// side and where it left it, as an edge of the cut (which runs it the other way about).
+priv fn cut_ring(mut p: Poly, face: Face, eps: f32) {
+    let start = face.start.to_u64()
+    let n = face.len.to_u64()
+    let exit = NONE
+    let entry = NONE
+    let a = p.solid.loops[start]
+    let da = p.ahead[a.to_u64()]
+    for k in 1..=n {
+        let b = p.solid.loops[if k < n { start + k } else { start }]
+        let db = p.ahead[b.to_u64()]
+        let kept = da <= eps
+        if kept { p.ring.push(a) }
+        if kept != (db <= eps) {
+            // Crossing the plane, or leaving or reaching it at a corner on it.
+            let at = if kept { a } else { b }
+            if (da < -eps && db > eps) || (da > eps && db < -eps) {
+                at = crossing(mut p, a, b, da, db)
+                p.ring.push(at)
+            }
+            if kept { exit = at } else { entry = at }
+        }
+        a = b
+        da = db
+    }
+    if exit != entry && exit != NONE && entry != NONE { p.seams.push((entry, exit)) }
+}
+
+/// The corner where the plane cuts the edge from `a` to `b`: one for both its faces.
+@inline
+priv fn crossing(mut p: Poly, a: u32, b: u32, da: f32, db: f32) -> u32 {
+    let edge = if a < b { edge_key(a, b) } else { edge_key(b, a) }
+    for c in p.cuts { if c.edge == edge { return c.at } }
+    let at = p.solid.corners.len().to_u32()
+    p.solid.corners.push(cut(p.solid.corners[a.to_u64()], p.solid.corners[b.to_u64()], da, db))
+    p.ahead.push(0.0)
+    p.live += 1
+    p.cuts.push(EdgeCut { edge, at })
+    at
+}
+
+@inline priv fn edge_key(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+/// The cut's edges chained into one loop; whether they close.
+priv fn chain_seams(seams: Vec<(u32, u32)>, mut ring: Vec<u32>) -> bool {
+    ring.clear()
+    if seams.len() == 0 { return false }
+    let (first, at) = seams[0]
+    ring.push(first)
+    while at != first && ring.len() <= seams.len() {
+        ring.push(at)
+        let next = NONE
+        for s in seams {
+            if s.0 == at {
+                next = s.1
+                break
+            }
+        }
+        if next == NONE { return false }
+        at = next
+    }
+    at == first && ring.len() >= 3
+}
+
+/// The faces of `solid` and the corners they use, numbered anew, added to `out`.
+priv fn squeeze(solid: Solid, mut numbers: Vec<u32>, mut out: Solid) {
+    numbers.clear()
+    for _ in 0..solid.corners.len() { numbers.push(NONE) }
+    for face in solid.faces {
+        let start = out.loops.len().to_u32()
+        for c in ring_of(solid, face) {
+            if numbers[c.to_u64()] == NONE {
+                numbers[c.to_u64()] = out.corners.len().to_u32()
+                out.corners.push(solid.corners[c.to_u64()])
+            }
+            out.loops.push(numbers[c.to_u64()])
+        }
+        out.faces.push(Face { start, ..face })
+    }
+}
+
+/// The volume and centroid of the closed surface that the faces `faces` of `s` make, from tetrahedra on
+/// the corner `origin`.
+priv fn measure(s: Solid, origin: ig.math.Vec3, faces: Run) -> (f32, ig.math.Vec3) {
+    let volume: f32 = 0.0
+    let moment = ig.math.Vec3.ZERO
+    for f in faces.from..faces.to {
+        let ring = ring_of(s, s.faces[f.to_u64()])
+        let a = s.corners[ring[0].to_u64()].sub(origin)
+        let b = s.corners[ring[1].to_u64()].sub(origin)
+        for k in 2..ring.len() {
+            let c = s.corners[ring[k].to_u64()].sub(origin)
+            let v = a.dot(b.cross(c)) / 6.0
+            volume += v
+            moment = moment.add_scaled(a.add(b).add(c), v * 0.25)
+            b = c
+        }
+    }
+    if volume > 0.0 { (volume, origin.add_scaled(moment, 1.0 / volume)) } else { (0.0, origin) }
+}
+
+/// Where the edge from `a` to `b` meets a plane `da` and `db` from it: worked out from the lesser end (by
+/// its coordinates), so an edge two faces share is cut at the very same point by both.
+@inline
+priv fn cut(a: ig.math.Vec3, b: ig.math.Vec3, da: f32, db: f32) -> ig.math.Vec3 {
+    if lesser(a, b) { a.add_scaled(b.sub(a), da / (da - db)) } else { b.add_scaled(a.sub(b), db / (db - da)) }
+}
+
+/// Whether `a` comes no later than `b` by x, then y, then z.
+@inline
+priv fn lesser(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
+    a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z <= b.z)))
+}

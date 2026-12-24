@@ -53,9 +53,11 @@ impl FleetKey {
         if text.len() != Self::LEN * 2 {
             return Err(KeyError::Length(text.len()));
         }
+        // Digit by digit: a number parser takes signs, and a slice of text may cut a letter in two.
+        let digit = |c: u8| char::from(c).to_digit(16).ok_or(KeyError::NotHex);
         let mut bytes = [0u8; Self::LEN];
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| KeyError::NotHex)?;
+        for (byte, [high, low]) in bytes.iter_mut().zip(text.as_bytes().as_chunks().0) {
+            *byte = (digit(*high)? << 4 | digit(*low)?) as u8;
         }
         Ok(Self(bytes))
     }
@@ -136,6 +138,14 @@ mod tests {
         assert_eq!(FleetKey::from_hex(&format!("  {}\n", text.to_uppercase())).unwrap(), key);
         assert!(matches!(FleetKey::from_hex("abc"), Err(KeyError::Length(3))));
         assert!(matches!(FleetKey::from_hex(&"zz".repeat(FleetKey::LEN)), Err(KeyError::NotHex)));
+    }
+
+    #[test]
+    fn a_sign_and_a_letter_of_several_bytes_are_no_hex() {
+        // As many bytes as a key has digits, the letters each across two pairs of them.
+        for text in ["+f".repeat(FleetKey::LEN), format!("a{}b", "é".repeat(FleetKey::LEN - 1))] {
+            assert!(matches!(FleetKey::from_hex(&text), Err(KeyError::NotHex)), "{text}");
+        }
     }
 
     #[test]

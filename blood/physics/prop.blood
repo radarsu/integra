@@ -1,0 +1,146 @@
+/// Free bodies that do not turn (a barrel, a crate, what is thrown): boxes that fly, bounce, land and slide.
+namespace ig.physics
+
+/// Contacts from one free-body step.
+@derive(Copy, Eq, Default, Show)
+pub struct Touch {
+    /// The last solid hit, by its place in the solids the step was given.
+    pub solid: Option<u32> = .None
+    /// The map's ground or water.
+    pub ground: bool = false
+    /// A solid feature of the map (a tree, a boulder), by item.
+    pub feature: Option<u32> = .None
+}
+
+pub fn Touch.any(t: Touch) -> bool { t.solid.is_some() || t.ground || t.feature.is_some() }
+
+/// The surfaces and static features a free body may collide with ([[NoTerrain]] where there are none).
+pub trait PropTerrain {
+    fn inside(w: Self, x: f32, z: f32) -> bool
+    fn height(w: Self, x: f32, z: f32) -> f32
+    /// Each solid feature within `reach` of a point, in an order that depends on the map alone.
+    fn solids_near(w: Self, x: f32, z: f32, reach: f32, each: Cylinder -> ())
+}
+
+impl PropTerrain for NoTerrain {
+    fn inside(_w: NoTerrain, _x: f32, _z: f32) -> bool { false }
+    fn height(_w: NoTerrain, _x: f32, _z: f32) -> f32 { std.f32.NEG_INFINITY }
+    fn solids_near(_w: NoTerrain, _x: f32, _z: f32, _reach: f32, _each: Cylinder -> ()) {}
+}
+
+/// Free-body response parameters. A special impact response is opt-in, independent of its cause.
+@derive(Copy)
+pub struct PropSettings {
+    pub dt: f32
+    pub gravity: f32
+    pub terminal_speed: f32
+    pub bounce: f32
+    pub friction: f32
+    pub skin: f32
+    pub bounce_min_speed: f32
+    pub impact_speed: f32
+    pub impact_keep: f32
+    pub contact_keep: Option<f32> = .None
+}
+
+/// How much farther than its move [[prop_reach]] looks, as a share of the move and in metres: room for rounding (a
+/// slide's motion is never longer than the one before it, to within that).
+priv const REACH_SLACK: f32 = 1e-3
+priv const REACH_MARGIN: f32 = 1e-3
+
+/// Where every solid [[move_prop]] can meet `body` (as it is before the step) lies: a solid whose box does not overlap
+/// this one, a step that does not start inside a solid ([[prop_embedded]]) never touches. Each slide goes at most what
+/// is left of the motion (a share of it, then that along a face, never longer), so all of them together go no farther
+/// than the motion itself (the velocity after gravity, times the step), and every slide looks the probe's box and
+/// twice the skin round where it goes. A caller with many solids gives a step only those overlapping it, in their
+/// order, and every answer is the same.
+pub fn prop_reach(body: Body, settings: PropSettings) -> ig.math.Aabb {
+    let speed = body.vel.length() + settings.gravity.abs() * settings.dt
+    let travel = speed * settings.dt
+    let reach = travel * (1.0 + REACH_SLACK) + 2.0 * settings.skin + REACH_MARGIN
+    ig.math.Aabb.from_center(body.pos, body.half.add(ig.math.Vec3.splat(reach)))
+}
+
+/// Whether `body` starts its [[move_prop]] inside one of `solids` (it is then taken out the shortest clear way, which
+/// may look anywhere: [[unstick_probe]]).
+pub fn prop_embedded(body: Body, solids: [ig.spatial.Hull], settings: PropSettings) -> bool {
+    let probe: ig.spatial.Probe = .Box(body.half)
+    Nearby.all().holds(held_in(body.pos, probe, settings.skin), body.pos, probe, solids)
+}
+
+/// Lands, as fast as its vertical speed says; whether that was an impact.
+priv fn Body.land(mut body: Body, speed: f32, settings: PropSettings) -> bool {
+    body.flags |= Body.GROUNDED
+    body.vel.y = if -speed > settings.bounce_min_speed { -speed * settings.bounce } else { 0.0 }
+    -speed > settings.impact_speed
+}
+
+/// Advance a free body (a box), returning contacts for the caller to interpret. Like [[move_character]] its motion is
+/// swept through the solids, so however fast it flies it passes through none of them; it bounces off what it meets (a
+/// roof's slope as it faces, so a barrel rolls off a roof), lands on what it can rest on, and a body inside a solid
+/// leaves it the shortest clear way ([[unstick_probe]]): a solid that appears round a body never throws it to the
+/// solid's far side.
+pub fn move_prop<G: PropTerrain>(mut body: Body, solids: [ig.spatial.Hull], ground: G, settings: PropSettings) -> Touch {
+    body.vel.y = (body.vel.y - settings.gravity * settings.dt).max(-settings.terminal_speed)
+    body.flags &= ~Body.GROUNDED
+    let probe: ig.spatial.Probe = .Box(body.half)
+    let _was_in = unstick_probe(mut body, solids, probe, settings.skin, .None)
+    let nearby = Nearby.pick(prop_reach(body, settings), solids)
+    let touched = Touch {}
+    let impact = false
+    let rest = body.vel.scale(settings.dt)
+    for _ in 0..SLIDES {
+        if rest.length_squared() <= 1e-14 { break }
+        let .Some(hit) = nearby.first(swept(body.pos, rest, probe, settings.skin), body.pos, rest, solids, probe, settings.skin) else {
+            body.pos = body.pos.add(rest)
+            break
+        }
+        body.pos = body.pos.add_scaled(rest, hit.t)
+        rest = rest.scale(1.0 - hit.t)
+        touched.solid = .Some(hit.solid.to_u32())
+        let n = hit.normal
+        let into = body.vel.dot(n)
+        if n.y > 0.9999 {
+            // Flat on it: it lands.
+            impact = body.land(body.vel.y, settings) || impact
+        } else if into < 0.0 {
+            // Off what it meets, as that faces: what goes along it goes on, what goes into it comes back as much as it
+            // bounces (or stops, under the bounce's least speed, on ground it can rest on).
+            let bounce = if n.y >= RESTING && -into <= settings.bounce_min_speed { 0.0 } else { settings.bounce }
+            impact = impact || (n.y >= RESTING && -into > settings.impact_speed)
+            body.vel = body.vel.sub(n.scale(into * (1.0 + bounce)))
+            if n.y >= RESTING { body.flags |= Body.GROUNDED }
+        }
+        let r = rest.dot(n)
+        if r < 0.0 { rest = rest.sub(n.scale(r)) }
+    }
+    if PropTerrain.inside(ground, body.pos.x, body.pos.z) {
+        // The ground (and lakes: props float on the surface like everything else).
+        let surface = PropTerrain.height(ground, body.pos.x, body.pos.z)
+        if body.pos.y - body.half.y < surface {
+            body.pos.y = surface + body.half.y
+            touched.ground = true
+            impact = body.land(body.vel.y.min(0.0), settings) || impact
+        }
+        // Trees and boulders: upright cylinders it glances off.
+        let reach = body.half.x.max(body.half.z)
+        let (x, z) = (body.pos.x, body.pos.z)
+        PropTerrain.solids_near(ground, x, z, reach) { f =>
+            if resolve_cylinder(mut body, f, reach, settings.bounce) { touched.feature = .Some(f.item) }
+        }
+    }
+    if impact || (settings.contact_keep.is_some() && touched.any()) {
+        // After the whole move: the tick it lands on, it still flies the arc to the ground.
+        let keep = settings.contact_keep ?? settings.impact_keep
+        body.vel.x *= keep
+        body.vel.z *= keep
+    }
+    if body.grounded() {
+        let speed = body.vel.horizontal().length()
+        let slowed = speed - settings.friction * settings.dt
+        let scale = if slowed > 0.0 { slowed / speed } else { 0.0 }
+        body.vel.x *= scale
+        body.vel.z *= scale
+    }
+    touched
+}

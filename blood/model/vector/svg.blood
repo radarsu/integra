@@ -1,0 +1,293 @@
+/// Pictures from SVG: what decals and icons are written with, and refused by name what is not drawn here.
+///
+/// Shapes and paths; groups, `use` and transforms; plain colours, gradients and patterns; strokes and their dashes;
+/// opacity, clip paths, masks and filters; images in the text itself; `style` attributes. No text, markers, style
+/// sheets, or pictures from elsewhere. What is read is resolved as usvg does, down to which groups are drawn apart and
+/// where their layers begin, so a picture comes out with the bits resvg gives it.
+namespace ig.model.vector
+
+/// A picture made of paths and images, `width` by `height` of its own units.
+pub struct Picture {
+    pub width: f32
+    pub height: f32
+    priv root: Group
+}
+
+struct Group {
+    transform: Affine = Affine {}
+    opacity: f32 = 1.0
+    /// None or one.
+    clip: Vec<Clip> = []
+    mask: Vec<Mask> = []
+    /// Done one after another.
+    filters: Vec<Filter> = []
+    nodes: Vec<Node> = []
+    /// What it takes up, where that is not what the nodes do.
+    bounds: Option<Rect> = Option.None
+}
+
+enum Node { Group(Group), Shape(Shape), Image(Image) }
+
+/// What a group is cut to: the inside of `root`, cut in turn to `within`.
+struct Clip { transform: Affine, within: Vec<Clip>, root: Group }
+
+/// What a group shows through: how light `root` is inside `area`, or how opaque.
+struct Mask { area: Rect, by_alpha: bool, within: Vec<Mask>, root: Group }
+
+struct Shape {
+    path: Outline
+    /// What the path takes up.
+    box: Rect
+    is_hidden: bool
+    fill: Option<Ink>
+    even_odd: bool
+    /// A line takes its room whether or not it has an ink.
+    stroke: Option<Stroke>
+    stroke_ink: Option<Ink>
+}
+
+/// An image a unit to a pixel.
+struct Image { pixels: Canvas, quality: Quality, is_hidden: bool }
+
+/// What a shape is drawn with.
+enum Ink { Paint(Paint), Pattern(Pattern) }
+
+/// `root` in `area`, over and over.
+struct Pattern { area: Rect, transform: Affine, opacity: f32, root: Group }
+
+/// What only shows once drawn, so that a picture asking for it must not pass for drawn.
+priv const REFUSED: [str; 14] = [
+    "marker", "marker-start", "marker-mid", "marker-end", "paint-order", "shape-rendering", "transform-origin",
+    "mix-blend-mode", "isolation", "vector-effect", "background-color", "requiredExtensions", "requiredFeatures",
+    "systemLanguage",
+]
+
+/// Deeper than this, an element is inside itself.
+priv const DEEPEST: u64 = 64
+
+priv fn unknown(what: str, value: str) -> BadSvg { BadSvg { why: "$what `$value` is not known here" } }
+
+struct Scene {
+    elements: Vec<Element>
+    /// What percentages are of.
+    width: f32
+    height: f32
+}
+
+pub fn read_svg(text: str) -> Picture fails { BadSvg } {
+    let elements = read_xml(text)?
+    for e in elements {
+        for a in e.attributes {
+            let is_idle = a.1 == "none" || a.1 == "auto" || a.1 == "normal"
+            if !is_idle && std.slice.any(REFUSED, { r => r == a.0 }) { fail unknown(a.0, a.1) }
+        }
+    }
+    let e = elements[0].clone()
+    if e.name != "svg" { fail BadSvg { why: "<${e.name}> is no picture" } }
+    let view: Option<Rect> = match e.attribute("viewBox") {
+        .Some(v) => .Some(read_view_box(v)?)
+        .None => .None
+    }
+    let across = e.attribute("width")
+    let down = e.attribute("height")
+    let size: (f32, f32) = match view {
+        .Some(v) => match (across, down) {
+            (.None, .None) => (v.width(), v.height())
+            (.Some(w), .None) => {
+                let w = share_of(read_length(w)?, v.width())
+                (w, v.height() * w / v.width())
+            }
+            (.None, .Some(h)) => {
+                let h = share_of(read_length(h)?, v.height())
+                (v.width() * h / v.height(), h)
+            }
+            (.Some(w), .Some(h)) => (share_of(read_length(w)?, v.width()), share_of(read_length(h)?, v.height()))
+        }
+        .None => match (across, down) {
+            (.Some(w), .Some(h)) => (share_of(read_length(w)?, 0.0), share_of(read_length(h)?, 0.0))
+            _ => fail BadSvg { why: "no size: a viewBox, or a width and a height" }
+        }
+    }
+    let (width, height) = size
+    if !is_length(width) || !is_length(height) { fail BadSvg { why: "the picture is empty" } }
+    let out = Picture { width, height, root: Group {} }
+    let seen = view ?? Rect { left: 0.0, top: 0.0, right: width, bottom: height }
+    let scene = Scene { elements, width: seen.width(), height: seen.height() }
+    out.root.transform = seen.fitted(width, height, e.attribute("preserveAspectRatio") ?? "xMidYMid")?
+    // The picture's own transform moves it as it is seen, in its view box already, about its middle.
+    if e.attribute("transform") is .Some(t) {
+        let moved = read_transform(t)?
+        if !moved.is_valid() { return out }
+        let (x, y) = (width / 2.0, height / 2.0)
+        out.root.transform = Affine.translation(x, y)
+            .then_after(moved)
+            .then_after(Affine.translation(-x, -y))
+            .then_after(out.root.transform)
+    }
+    scene.add(0, Style {}, false, 0, mut out.root)?
+    out
+}
+
+priv fn read_view_box(text: str) -> Rect fails { BadSvg } {
+    let n = read_numbers(text)?
+    if n.len() == 4 {
+        let area = Rect.sized(n[0].to_f32(), n[1].to_f32(), n[2].to_f32(), n[3].to_f32())
+        if area is .Some(a) && a.has_area() { return a }
+    }
+    fail BadSvg { why: "the viewBox `$text` is empty" }
+}
+
+/// How a picture goes into room of another shape.
+@derive(Copy)
+priv struct Aspect {
+    /// By another scale each way, to fill it.
+    stretches: bool = false
+    /// Covering all of it (`slice`), not all within it (`meet`).
+    covers: bool = false
+    /// How much of the room left over goes before it, and above it.
+    before: f32 = 0.5
+    above: f32 = 0.5
+}
+
+priv fn read_aspect(text: str) -> Aspect fails { BadSvg } {
+    let words = [w.clone() for w in std.text.split_whitespace(text) if w != "defer"]
+    let place = words.get_cloned(0) ?? ""
+    let covers = match words.get_cloned(1) ?? "meet" {
+        "meet" => false
+        "slice" => true
+        _ => fail unknown("the aspect", text)
+    }
+    if place == "none" { return Aspect { stretches: true, covers } }
+    for (x, before) in [("xMin", 0.0f32), ("xMid", 0.5), ("xMax", 1.0)] {
+        for (y, above) in [("YMin", 0.0f32), ("YMid", 0.5), ("YMax", 1.0)] {
+            if place == "$x$y" { return Aspect { covers, before, above } }
+        }
+    }
+    fail unknown("the aspect", text)
+}
+
+/// Where what is `seen` goes in a picture of `width` by `height`, by its `preserveAspectRatio`.
+fn Rect.fitted(seen: Rect, width: f32, height: f32, aspect: str) -> Affine fails { BadSvg } {
+    let a = read_aspect(aspect)?
+    let sx = width / seen.width()
+    let sy = height / seen.height()
+    if a.stretches { return Affine { sx, sy, tx: -seen.left * sx, ty: -seen.top * sy } }
+    let by = if a.covers { sx.max(sy) } else { sx.min(sy) }
+    Affine {
+        sx: by,
+        sy: by,
+        tx: -seen.left * by + (width - seen.width() * by) * a.before,
+        ty: -seen.top * by + (height - seen.height() * by) * a.above,
+    }
+}
+
+priv fn is_length(x: f32) -> bool { x > 0.0 && x.is_finite() }
+
+/// As good as the same number: at most four floats apart.
+priv fn is_nearly(a: f32, b: f32) -> bool {
+    a == b || (a.to_bits() >> 31 == b.to_bits() >> 31 && (a.to_bits().to_i64() - b.to_bits().to_i64()).abs() <= 4)
+}
+
+/// The element `value` (`#name` or `url(#name)`) points at.
+fn Scene.target(s: Scene, value: str) -> u64 fails { BadSvg } {
+    let from = value.find("#") ?? 0
+    let to = value.find(")") ?? value.len()
+    if from < to {
+        let name = value[from + 1..to].trim_bytes({ c => c == '\'' || c == '"' || is_blank(c) })
+        for i in 0..s.elements.len() {
+            if s.elements[i].attribute("id") is .Some(id) && id == name { return i }
+        }
+    }
+    fail unknown("the link", value)
+}
+
+/// What element `i` hands on where it stands.
+fn Scene.style_at(s: Scene, i: u64) -> Style fails { BadSvg } {
+    let outer = match s.elements[i].parent {
+        .Some(p) => s.style_at(p)?
+        .None => Style {}
+    }
+    outer.within(s.elements[i])?
+}
+
+/// A length of an element, a percentage of the picture's width, height or (neither) diagonal.
+fn Scene.length(s: Scene, e: Element, name: str, given: Length) -> f32 fails { BadSvg } {
+    let l = match e.attribute(name) {
+        .Some(v) => read_length(v)?
+        .None => given
+    }
+    share_of(l, s.whole(name))
+}
+
+fn Scene.whole(s: Scene, name: str) -> f32 {
+    match name {
+        "x" | "x1" | "x2" | "cx" | "fx" | "rx" | "width" => s.width
+        "y" | "y1" | "y2" | "cy" | "fy" | "ry" | "height" => s.height
+        _ => ((s.width * s.width + s.height * s.height) / 2.0).sqrt()
+    }
+}
+
+/// Element `i` and what is in it, into `into`. In a clip path (`clipping`) only the shapes count.
+fn Scene.add(
+    s: Scene,
+    i: u64,
+    outer: Style,
+    clipping: bool,
+    depth: u64,
+    mut into: Group,
+) fails { BadSvg } {
+    let e = s.elements[i]
+    if depth > DEEPEST { fail BadSvg { why: "<${e.name}> is inside itself" } }
+    match e.name {
+        "defs" | "title" | "desc" | "metadata" | "clipPath" | "mask" | "filter" | "pattern" | "linearGradient"
+            | "radialGradient" => return
+        "svg" if i == 0 => {}
+        "g" | "use" | "image" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {}
+        _ => {
+            // An editor's own notes.
+            if e.name.contains(":") { return }
+            fail BadSvg { why: "<${e.name}> is not drawn here" }
+        }
+    }
+    let style = outer.within(e)?
+    let g = Group {}
+    if i > 0 && e.attribute("transform") is .Some(t) { g.transform = read_transform(t)? }
+    if e.attribute("display") == .Some("none") || !g.transform.is_valid() { return }
+    if !clipping && e.attribute("opacity") is .Some(o) { g.opacity = read_share(o)? }
+    let is_group = e.name == "g" || e.name == "use"
+    if clipping && (e.name == "g" || e.name == "image") {
+        fail BadSvg { why: "a clip path is made of shapes, not of <${e.name}>" }
+    }
+    if e.name == "use" {
+        let by = ig.math.vec2(s.length(e, "x", Length {})?, s.length(e, "y", Length {})?)
+        g.transform = g.transform.then_after(Affine.translation(by.x, by.y))
+        let link = e.attribute("href") ?? e.attribute("xlink:href") ?? ""
+        s.add(s.target(link)?, style, clipping, depth + 1, mut g)?
+    } else if is_group || i == 0 {
+        for c in e.children { s.add(c, style, false, depth + 1, mut g)? }
+    } else if e.name == "image" {
+        g.nodes.push(s.image(e, style)?)
+    } else if s.outline(e)? is .Some(path) {
+        g.nodes.push(Node.Shape(s.shape(path, style, clipping, depth)?))
+    }
+    if e.attribute("clip-path") is .Some(link) && link != "none" {
+        let clip = s.clip(s.target(link)?, bounds_of(g), depth + 1)?
+        // Cut to nothing.
+        if clip.is_empty() { return }
+        g.clip = clip
+    }
+    if !clipping && e.attribute("mask") is .Some(link) && link != "none" {
+        let mask = s.mask(s.target(link)?, bounds_of(g), depth + 1)?
+        if mask.is_empty() { return }
+        g.mask = mask
+    }
+    if !clipping && e.attribute("filter") is .Some(links) && links != "none" {
+        g.filters = s.filters(links, bounds_of(g))?
+        if g.filters.is_empty() { return }
+    }
+    let is_plain = is_nearly(g.opacity, 1.0) && g.clip.is_empty() && g.mask.is_empty() && g.filters.is_empty()
+    if is_group || !g.transform.is_identity() || !is_plain {
+        into.nodes.push(Node.Group(g))
+    } else { into.nodes.append_move(std.mem.take(mut g.nodes)) }
+}
+

@@ -1,0 +1,495 @@
+/// Emitters in closed form: where each particle of one is, worked out from the instance's seed, its index and the
+/// age, and how a particle is drawn wherever it came from (here, or a simulation).
+namespace ig.vfx
+
+/// What moves an emitter's particles once they are on their way.
+@derive(Copy)
+priv struct Course {
+    /// Gravity, and the wind its drag carries them with.
+    gravity: ig.math.Vec3
+    drag: f32
+    /// Where drag against gravity takes their speed in the end.
+    terminal: ig.math.Vec3
+    attract: f32
+    orbit: f32
+    /// A wander's reach, metres, and how fast it goes round, radians a second.
+    wander: f32
+    wander_rate: f32
+    /// Eddies: their strength and their size, and how often a second they change.
+    curl: ig.math.Vec2
+    evolve: f32
+    up: ig.math.Vec3
+}
+/// What pulls `e`'s particles in a wind of `wind` (m/s): its gravity, and the drag carrying them towards the share of
+/// the wind its air moves with. Drag towards an air moving at `w` is gravity of `drag * w` more: the closed form, a
+/// record and a simulation all carry it exactly so.
+priv fn pull_on(e: Emitter, wind: ig.math.Vec3) -> ig.math.Vec3 {
+    if e.wind > 0.0 && e.drag > 1e-4 { e.gravity.add(wind.scale(e.drag * e.wind)) } else { e.gravity }
+}
+priv fn course_of(e: Emitter, wind: ig.math.Vec3, up: ig.math.Vec3, s: f32) -> Course {
+    let gravity = pull_on(e, wind)
+    Course {
+        gravity, drag: e.drag, terminal: if e.drag > 1e-4 { gravity.scale(1.0 / e.drag) } else { ig.math.Vec3.ZERO }
+        attract: e.attract, orbit: e.orbit, wander: e.turbulence.x * s, wander_rate: e.turbulence.y.max(0.01)
+        curl: ig.math.Vec2 { x: e.curl.strength * s, y: e.curl.scale * s }, evolve: e.curl.evolve, up
+    }
+}
+
+/// How one particle set off: how long it lives, where it was born from its emitter's origin, the velocity it set off
+/// with, its wander's phases, and when it was born (the effect's age). Its place at any age of its life is a function
+/// of these and its emitter's course alone, which is what lets a trail be laid along where it has been.
+@derive(Copy)
+priv struct Launch {
+    life: f32
+    spot: ig.math.Vec3
+    v0: ig.math.Vec3
+    phases: [f32; 6]
+    born: f32
+}
+
+/// How it moves `a` seconds old, before its emitter's pull, vortex and wander.
+priv fn Course.velocity(c: Course, of: Launch, a: f32) -> ig.math.Vec3 {
+    if c.drag > 1e-4 {
+        c.terminal.add(of.v0.sub(c.terminal).scale(ig.math.exp(-c.drag * a)))
+    } else {
+        of.v0.add(c.gravity.scale(a))
+    }
+}
+
+/// Where it is from its emitter's origin `a` seconds old, and how it moves then: drag towards where gravity carries
+/// it, in closed form, then the pull back, the vortex and the wander.
+priv fn Course.place(c: Course, of: Launch, a: f32) -> (ig.math.Vec3, ig.math.Vec3) {
+    let velocity = of.v0
+    let moved = ig.math.Vec3.ZERO
+    if c.drag > 1e-4 {
+        let decay = ig.math.exp(-c.drag * a)
+        let over = of.v0.sub(c.terminal)
+        moved = c.terminal.scale(a).add(over.scale((1.0 - decay) / c.drag))
+        velocity = c.terminal.add(over.scale(decay))
+    } else {
+        moved = of.v0.scale(a).add(c.gravity.scale(0.5 * a * a))
+        velocity = of.v0.add(c.gravity.scale(a))
+    }
+    let p = of.spot.add(moved)
+    if c.attract > 0.0 { p = p.scale(ig.math.exp(-c.attract * a)) }
+    if c.orbit != 0.0 { p = turned_about(p, c.up, c.orbit * a) }
+    if c.wander > 0.0 { p = p.add(c.strayed(of, a)) }
+    if c.curl.x > 0.0 { p = p.add(ig.render.curled(of.spot, c.curl, c.evolve, of.born, a)) }
+    (p, velocity)
+}
+
+/// Where it has wandered to, `a` seconds old, from where it would be.
+priv fn Course.strayed(c: Course, of: Launch, a: f32) -> ig.math.Vec3 {
+    let u = unit_of(a / of.life)
+    let w = c.wander_rate * a * std.f32.TAU
+    let h = of.phases
+    ig.math.Vec3 {
+        x: wave(w, h[0]) + 0.5 * wave(w * 2.3, h[1])
+        y: wave(w * 0.9, h[2]) + 0.5 * wave(w * 1.7, h[3])
+        z: wave(w * 1.1, h[4]) + 0.5 * wave(w * 2.1, h[5])
+    }.scale(c.wander * 0.67 * u.sqrt())
+}
+@inline priv fn wave(w: f32, phase: f32) -> f32 { ig.math.sin(w + phase * std.f32.TAU) }
+
+/// Four points over 0..1 and their weights (Gauss-Legendre).
+priv const SPEED_POINTS: [(f32, f32); 4] = [
+    (0.069_431_84, 0.173_927_42), (0.330_009_48, 0.326_072_58), (0.669_990_52, 0.326_072_58),
+    (0.930_568_16, 0.173_927_42)
+]
+/// How far it has travelled by `a` seconds old, metres: its speed summed over its life so far (a function of `a`
+/// alone, so a point of its path keeps its distance as it ages).
+priv fn Course.travelled(c: Course, of: Launch, a: f32) -> f32 {
+    let sum: f32 = 0.0
+    for point in SPEED_POINTS { sum += point.1 * c.velocity(of, point.0 * a).length() }
+    a * sum
+}
+
+/// The particles of an emitter alive at an age, newest first: its rate's, numbered back from `newest`, then its
+/// burst's.
+@derive(Copy)
+priv struct Alive { rate: f32, newest: u64, rates: u64, bursts: u32 }
+/// How many `rate` a second has spawned in `seconds`: past what is counted (a formula divided by next to nothing) no
+/// more, all of them just born.
+priv fn spawned(seconds: f32, rate: f32) -> u64 { (seconds * rate).floor().max(0.0).min(4e9).to_u64() }
+/// (No more of its rate's than a frame could ever show of it.)
+priv fn alive_at(e: Emitter, at: Emission, age: f32, rate: f32, burst: u32, most: u64) -> Alive {
+    let first_alive = (age - e.life.most).max(at.start)
+    let alive = Alive { rate, newest: 0, rates: 0, bursts: 0 }
+    if burst > 0 && at.start >= first_alive - 1e-6 && at.start <= age { alive.bursts = burst }
+    let until = age.min(at.end)
+    if rate > 0.0 && until > at.start {
+        let from = spawned(first_alive - at.start, rate)
+        let to = spawned(until - at.start, rate)
+        if to > most && from < to - most { from = to - most }
+        // (None alive when it stopped spawning before the oldest that could still be.)
+        if from <= to {
+            alive.newest = to
+            alive.rates = to - from + 1
+        }
+    }
+    alive
+}
+
+/// Plays the emitter `e` in closed form.
+priv fn emit<S: Surroundings>(
+    instance: Instance, around: S, e: Emitter, basis: Basis, placed: Placed, at: Emission, mut out: Output,
+) {
+    let age = instance.age
+    let end = at.end.min(instance.until)
+    if age < at.start || (e.held && age > instance.until) { return }
+    // The share of it that is there at this quality: the first of its burst, its rate thinner.
+    let burst = at.burst(e.burst)
+    let rate = (e.rate * placed.rate + e.per_metre * instance.velocity.length()) * at.present.min(1.0)
+    let alive = alive_at(e, Emission { end, ..at }, age, rate, burst, 4096)
+    if e.look is .Book(book) && e.on_record() {
+        let record = record_of(instance, around, e, book, basis, placed, at, alive, mut out)
+        if out.renderer.expands { out.emitters.push(record) } else { record.expand(out.rows, mut out.sprites) }
+        return
+    }
+    let of_bones = false
+    if e.body is .Some(body) {
+        // The bones named on the body it spawns on, as it stands this frame.
+        out.bones.clear()
+        for name in body.bones { if Surroundings.bone(around, name) is .Some(bone) { out.bones.push(bone) } }
+        of_bones = body.bones.len() > 0
+        if of_bones && out.bones.is_empty() { return }
+    }
+    let course = course_of(e, instance.wind, basis.up, placed.scale)
+    let drawn: u32 = 0
+    for j in 0..alive.rates + alive.bursts.to_u64() {
+        if e.most > 0 && drawn >= e.most { break }
+        let rolls = Rolls { seed: instance.seed, salt: at.salt, id: 0, laid: if e.even { burst } else { 0 } }
+        let born = at.start
+        if j < alive.rates {
+            let k = alive.newest - j
+            born = at.start + (k.to_f32() + hash_of(instance.seed, at.salt + 7, k)) / rate
+            if born > age { continue }
+            rolls.id = 1_000_000 + k
+        } else {
+            rolls.id = alive.bursts.to_u64() - 1 - (j - alive.rates)
+        }
+        let life = e.life.pick(rolls.at(1))
+        let a = age - born
+        if a > life { continue }
+        // Thinned to the share kept, the rest standing in (by a rank even over those alike).
+        if at.keep < 1.0 && rolls.at(2) >= at.keep { continue }
+        drawn += 1
+        // Where its emitter's origin is for it: where the effect's was when it was born, or (riding with the effect)
+        // where the effect's is now.
+        let origin = if e.attached { instance.origin } else { origin_then(instance, around, a) ?? continue }
+        origin = origin.add(placed.offset)
+        // On a body: from its skin as it stands now, moved back by how far the origin has come since it was born where
+        // it is left behind.
+        let normal: Option<ig.math.Vec3> = .None
+        if e.shape == .Body {
+            let pick = ig.math.Vec3 { x: rolls.at(3), y: rolls.at(4), z: rolls.at(5) }
+            let (skin, outward) = Surroundings.surface(
+                around, pick, out.bones[0..if of_bones { out.bones.len() } else { 0 }],
+            ) ?? continue
+            origin = skin.add(origin.sub(instance.origin.add(placed.offset)))
+            normal = .Some(outward)
+        }
+        let (spot, v0) = born_at(instance, around, e, basis, placed.scale, rolls, normal, a)
+        let phases: [f32; 6] = [0.0; 6]
+        if course.wander > 0.0 { for k in 0..6 { phases[k] = rolls.at(11 + k) } }
+        let launch = Launch { life, spot, v0, phases, born }
+        let (from_origin, velocity) = course.place(launch, a)
+        let seen = Seen {
+            p: origin.add(from_origin), velocity, a, u: unit_of(a / life), size: rolls.at(17), spin: rolls.at(18)
+            spin_rate: rolls.at(19), seed: rolls.at(20), frame: rolls.at(21)
+        }
+        draw_particle(e, placed, at.keep, seen, mut out) { then =>
+            // Where its origin was when it was `then` seconds old.
+            let was: Option<ig.math.Vec3> = .Some(origin)
+            if e.attached { was = origin_then(instance, around, a - then) }
+            match was {
+                .Some(o) => {
+                    let from = if e.attached { o.add(placed.offset) } else { o }
+                    .Some((from.add(course.place(launch, then).0), course.travelled(launch, then)))
+                },
+                .None => .None,
+            }
+        }
+    }
+}
+
+/// Where a particle of `e` is born from its emitter's origin and how it sets off (`rolls` its own randomness, `s` the
+/// layer's size): the closed form's, and a simulated particle's. `normal`: the skin it is born on. `ago`: seconds
+/// since it was born (where a `path` shape lays it: along where the origin was before then).
+priv fn born_at<S: Surroundings>(
+    instance: Instance, around: S, e: Emitter, basis: Basis, s: f32, rolls: Rolls, normal: Option<ig.math.Vec3>,
+    ago: f32,
+) -> (ig.math.Vec3, ig.math.Vec3) {
+    let r = e.radius * s
+    let spot = ig.math.Vec3.ZERO
+    let outward = basis.up
+    match e.shape {
+        .Point => outward = ig.render.sphere_at(rolls.at(3), rolls.at(4)),
+        .Sphere => {
+            outward = ig.render.sphere_at(rolls.at(3), rolls.at(4))
+            spot = outward.scale(if e.surface { r } else { r * cube_root(rolls.at(5)) })
+        },
+        .Disc | .Ring => {
+            outward = around_disc(basis, rolls.at(3))
+            spot = outward.scale(if e.surface || e.shape == .Ring { r } else { r * rolls.at(5).sqrt() })
+        },
+        .Cone => outward = ig.render.stray(basis.forward, e.angle, rolls.at(3), rolls.at(4)),
+        .Line => {
+            spot = basis.forward.scale(e.length * s * rolls.at(3))
+            outward = ig.render.sphere_at(rolls.at(4), rolls.at(5))
+        },
+        .Box => {
+            spot = in_world(basis, in_box(e, s, rolls))
+            outward = spot.normalize_or(basis.up)
+        },
+        .Path => {
+            // Where the origin was some of `length` seconds before it was born (no further back than it was there),
+            // from where it was then.
+            let then = origin_then(instance, around, ago) ?? instance.origin
+            let back = (ago + e.length * rolls.at(3)).min(instance.age.max(ago))
+            spot = (origin_then(instance, around, back) ?? then).sub(then)
+            outward = ig.render.sphere_at(rolls.at(4), rolls.at(5))
+        },
+        // Off its skin along its normal there.
+        .Body => {
+            outward = normal ?? basis.up
+            spot = outward.scale(r)
+        },
+    }
+    let direction = match e.direction {
+        .Outward => outward,
+        .Random => ig.render.sphere_at(rolls.at(6), rolls.at(7)),
+        .Frame(d) => in_world(basis, d).normalize_or(basis.up),
+        .Normal => normal ?? basis.up,
+    }
+    let direction = ig.render.stray(direction, e.spread, rolls.at(8), rolls.at(9))
+    (spot, direction.scale(e.speed.pick(rolls.at(10)) * s).add(instance.velocity.scale(e.inherit)))
+}
+@inline priv fn cube_root(x: f32) -> f32 { ig.math.powf(x, 1.0 / 3.0) }
+/// The way out from the middle of the frame's floor, `turn` (0..1) of the way round.
+priv fn around_disc(basis: Basis, turn: f32) -> ig.math.Vec3 {
+    let (sin, cos) = ig.math.sin_cos(turn * std.f32.TAU)
+    in_world(basis, ig.math.Vec3 { x: cos, y: 0.0, z: sin })
+}
+/// A place in `e`'s box (or on its faces), from its middle, in the effect's frame.
+priv fn in_box(e: Emitter, s: f32, rolls: Rolls) -> ig.math.Vec3 {
+    let half = e.box.scale(0.5 * s)
+    let local = ig.math.Vec3 {
+        x: (rolls.at(3) * 2.0 - 1.0) * half.x, y: (rolls.at(4) * 2.0 - 1.0) * half.y,
+        z: (rolls.at(5) * 2.0 - 1.0) * half.z
+    }
+    if !e.surface { return local }
+    // Onto a face, picked by its area: each pair of faces, then one of the two.
+    let areas = ig.math.Vec3 { x: half.y * half.z, y: half.x * half.z, z: half.x * half.y }
+    let total = areas.x + areas.y + areas.z
+    if !(total > 0.0) { return local }
+    let pick = rolls.at(6) * total
+    let axis: u64 = if pick < areas.x { 0 } else if pick < areas.x + areas.y { 1 } else { 2 }
+    local.with_axis(axis, if rolls.at(7) < 0.5 { -half.axis(axis) } else { half.axis(axis) })
+}
+
+/// A particle where it is drawn: its place and velocity, `a` seconds into its life, and its own randomness (each 0..1:
+/// its size's multiple, its spin and its spin a second, its seed, its first frame).
+@derive(Copy)
+priv struct Seen {
+    p: ig.math.Vec3
+    velocity: ig.math.Vec3
+    a: f32
+    /// Where its curves are read (0..1): `a / life`, or where a settled particle's rest has them.
+    u: f32
+    size: f32
+    spin: f32
+    spin_rate: f32
+    seed: f32
+    frame: f32
+}
+
+/// How strongly water bends what is behind it when its layer says nothing (`distort`): metres, as seen at its depth,
+/// for every whole its height rises over a metre, at the layer's authored size.
+pub const WATER_BEND: f32 = 0.04
+
+/// Draws one particle of `e` as `seen`: its size, alpha, colour, glow and erosion over its life, thickened and
+/// brightened for those thinned away (`keep`), with its trail (`path`: where it was when it was younger, and how far it
+/// had travelled; none where that is not known). The closed form's particles and simulated ones alike.
+priv fn draw_particle(
+    e: Emitter, placed: Placed, keep: f32, seen: Seen, mut out: Output, path: |f32| -> Option<(ig.math.Vec3, f32)>,
+) {
+    let s = placed.scale
+    let u = seen.u
+    let size = e.size.at(u) * e.size_random.pick(seen.size) * s
+    let alpha = unit_of(e.alpha.at(u) * placed.intensity)
+    if size <= 0.0 || alpha <= 0.0 { return }
+    let color = e.color.at(u, placed.values.colors)
+    let spin = e.spin.pick(seen.spin) + e.spin_rate.pick(seen.spin_rate) * seen.a
+    let stretch = seen.velocity.scale(e.stretch)
+    let seed = 0.001 + 0.998 * seen.seed
+    // Standing in for those thinned away: thicker and brighter by as much.
+    if keep < 1.0 { alpha = 1.0 - ig.math.powf(1.0 - alpha, 1.0 / keep) }
+    let bright = 1.0 / keep
+    let glow = e.glow.at(u) * placed.intensity
+    if e.trail is .Some(trail) {
+        lay_trail(trail, s, seen, size, alpha, trail.color.of(placed.values.colors).scale(bright), mut out, path)
+    }
+    match e.look {
+        .Trail => {},
+        .Book(book) => {
+            let frames = book.frames.to_f32()
+            let frame = match e.frames {
+                .Life => u * (if book.looped { frames } else { frames - 1.0 }),
+                .Rate(fps) => seen.frame * (if book.looped { frames } else { 0.0 }) + seen.a * fps,
+            }
+            let new = ig.render.VfxSprite.new(book.book, seen.p, size)
+            let sprite = ig.render.VfxSprite {
+                frame, tint: color, alpha, spin, ramp: book.ramp, emissive: glow * bright, erosion: e.eaten(u),
+                seed
+                lit: e.lit, soft: if e.soft is .Some(soft) { soft * s } else { new.soft }, flat: e.flat
+                axis: if e.flat { ig.math.Vec3.UP } else if e.stretch > 0.0 { stretch } else { ig.math.Vec3.ZERO },
+                ..new
+            }
+            // A distortion is sized with the layer, as a material's is. Water bends what is behind it as well as
+            // showing itself: its refraction is a distorting copy of each sprite (its `distort`, if written, how
+            // strongly), drawn where the renderer draws distortions. A dense liquid hides what it would bend: as much
+            // less of it, and none under an opaque one.
+            let bends = e.distort ?? 0.0
+            if book.liquid {
+                let density = e.param ?? 0.0
+                out.sprites.push(sprite.with_density(density))
+                if density >= 1.0 { return }
+                bends = (e.distort ?? WATER_BEND) * (1.0 - density)
+            }
+            if book.liquid || e.distort is .Some(_) {
+                sprite.distorts = true
+                sprite.emissive = bends * s * s
+                sprite.lit = 0.0
+            }
+            out.sprites.push(sprite)
+        },
+        .Particle(kind) => {
+            let light = if glow > 0.0 { color.scale(glow * bright) } else { color }
+            let new = ig.render.Particle.new(seen.p, size, light, alpha, kind)
+            out.particles.push(ig.render.Particle {
+                spin, seed, emits: if glow > 0.0 || !(kind is .Puff | .Drop) { 1.0 } else { 0.0 }
+                stretch: if kind is .Spark | .Drop { stretch } else { new.stretch }
+                normal: if e.flat { ig.math.Vec3.UP } else { new.normal }, param: e.param ?? new.param, ..new
+            })
+        },
+        .Effect(sprite) => out.effects.push(ig.render.EffectParticle {
+            position: seen.p, size, color, alpha, spin, sprite, flat: e.flat, emissive: glow * bright, seed, age: u
+            axis: if sprite == .Flame { ig.math.Vec3.UP.scale(size * 2.5) } else { stretch }
+        }),
+    }
+}
+
+// ---- Emitters as records ----
+
+/// Whether it is drawn as a record ([[ig.render.VfxEmitter]], whose own expansion its particles are): a flipbook's
+/// (not a distortion's, nor water, drawn sprite by sprite with its refraction beside each) spawning through a shape a
+/// record holds (one through a box, along the origin's path, laid evenly or on a body is expanded here).
+fn Emitter.on_record(e: Emitter) -> bool {
+    e.look is .Book(book) && !book.liquid && e.distort is .None && !e.even && !(e.shape is .Box | .Path | .Body)
+}
+
+/// How much of a particle is eaten away at `u` of its life: never more than all of it (past that a shader would show
+/// it whole again).
+priv fn Emitter.eaten(e: Emitter, u: f32) -> f32 { unit_of(e.erosion.at(u)) }
+
+/// A row of its curves: at each sample of a life, its size, alpha, glow and erosion.
+priv fn curves_row(e: Emitter) -> ig.render.VfxRow {
+    let row = ig.render.VfxRow { samples: [ig.math.Vec4 {}; 32] }
+    for i in 0..ig.render.ROW {
+        let u = i.to_f32() / (ig.render.ROW - 1).to_f32()
+        row.samples[i] = ig.math.Vec4 { x: e.size.at(u), y: e.alpha.at(u), z: e.glow.at(u), w: e.eaten(u) }
+    }
+    row
+}
+
+/// The record of a flipbook emitter as an instance plays it. Its curves' row is shared by every instance of it this
+/// frame; a path is a row of its own.
+priv fn record_of<S: Surroundings>(
+    instance: Instance, around: S, e: Emitter, book: BookLook, basis: Basis, placed: Placed, at: Emission,
+    alive: Alive, mut out: Output,
+) -> ig.render.VfxEmitter {
+    let s = placed.scale
+    let curves: Option<u32> = .None
+    for held in out.curve_rows {
+        if held.layer == at.layer.to_u32() && held.effect == at.effect { curves = .Some(held.row); break }
+    }
+    if curves is .None {
+        out.rows.push(curves_row(e))
+        let row = out.rows.len().to_u32() - 1
+        out.curve_rows.push(CurveRow { effect: at.effect, layer: at.layer.to_u32(), row })
+        curves = .Some(row)
+    }
+    let path = ig.render.NO_PATH
+    let path_span: f32 = 0.0
+    if Surroundings.follows(around) && !e.attached {
+        path_span = instance.age.min(e.life.most).max(1e-3)
+        let row = ig.render.VfxRow { samples: [ig.math.Vec4 {}; 32] }
+        for i in 0..ig.render.ROW {
+            let ago = path_span * i.to_f32() / (ig.render.ROW - 1).to_f32()
+            if origin_then(instance, around, ago) is .Some(p) {
+                row.samples[i] = ig.render.extended(p.add(placed.offset), 1.0)
+            }
+        }
+        out.rows.push(row)
+        path = out.rows.len().to_u32() - 1
+    }
+    let shape: ig.render.EmitterShape = match e.shape {
+        .Sphere => .Sphere, .Disc => .Disc, .Ring => .Ring, .Cone => .Cone, .Line => .Line, _ => .Point,
+    }
+    let aim: ig.render.EmitterAim = match e.direction { .Outward => .Outward, .Random => .Random, _ => .Frame }
+    let direction = match e.direction {
+        .Frame(d) => in_world(basis, d).normalize_or(basis.up),
+        // Off a surface only where an event spawns it (simulated): up otherwise.
+        .Normal => basis.up,
+        _ => ig.math.Vec3.ZERO,
+    }
+    let frames = book.frames.to_f32()
+    let (fps, frame_span): (f32, f32) = match e.frames {
+        .Life => (-1.0, if book.looped { frames } else { frames - 1.0 }),
+        .Rate(fps) => (fps, if book.looped { frames } else { 0.0 }),
+    }
+    // Its smoke's albedo at its birth and its death (a flipbook's colour is no more).
+    let colors = placed.values.colors
+    let (color, color_end) = e.color.linear(colors) ?? (e.color.at(0.0, colors), e.color.at(1.0, colors))
+    let record = ig.render.VfxEmitter {
+        origin: instance.origin.add(placed.offset), age: instance.age, velocity: instance.velocity
+        still: (instance.age - instance.until).max(0.0), right: basis.right, up: basis.up, forward: basis.forward
+        scale: s, intensity: placed.intensity, keep: at.keep, start: at.start, rate: alive.rate,
+        newest: alive.newest.to_u32()
+        rates: alive.rates.to_u32(), bursts: alive.bursts, seed: seed_of(instance.seed, at.salt)
+        kind: ig.render.EmitterKind { shape, aim, surface: e.surface, attached: e.attached, flat: e.flat }
+        life: e.life.pair(), speed: e.speed.pair(), radius: e.radius * s, angle: e.angle, length: e.length * s
+        spread: e.spread, direction, inherit: e.inherit, gravity: pull_on(e, instance.wind), drag: e.drag
+        attract: e.attract, orbit: e.orbit, turbulence: e.turbulence, size_random: e.size_random.pair()
+        spin: e.spin.pair(), spin_rate: e.spin_rate.pair(), stretch: e.stretch, lit: e.lit, color, color_end
+        soft: if e.soft is .Some(soft) { soft * s } else { -1.0 }, book: book.book, ramp: book.ramp.to_f32(), fps,
+        frame_span
+        curves: curves ?? 0, path, path_span, curl: ig.math.Vec2 { x: e.curl.strength * s, y: e.curl.scale * s }
+        curl_evolve: e.curl.evolve
+    }
+    if e.most > 0 { record.drawn = drawn_of(record, e.life, e.most) }
+    record
+}
+@inline fn Range.pair(r: Range) -> ig.math.Vec2 { ig.math.Vec2 { x: r.least, y: r.most } }
+
+/// At most `most` of `record` drawn, the newest: the cut past the candidate drawing the last of them.
+priv fn drawn_of(record: ig.render.VfxEmitter, life: Range, most: u32) -> u32 {
+    let drawn: u32 = 0
+    for j: u32 in 0..record.candidates() {
+        let id = 0u32
+        let born = record.start
+        if j < record.rates {
+            let k = record.newest - j
+            id = 1_000_000 + k
+            born = record.start + (k.to_f32() + ig.render.emit_hash(record.seed, 7, k)) / record.rate
+        } else {
+            id = record.bursts - 1 - (j - record.rates)
+        }
+        if born > record.age || record.age - born > life.pick(ig.render.emit_hash(record.seed, 1, id)) { continue }
+        if record.keep < 1.0 && ig.render.emit_hash(record.seed, 2, id) >= record.keep { continue }
+        drawn += 1
+        if drawn == most { return j + 1 }
+    }
+    std.u32.MAX
+}

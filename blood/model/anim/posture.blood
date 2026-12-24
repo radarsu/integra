@@ -1,0 +1,507 @@
+/// Postures: a body's pose said as intent over a [[Rig]], and solved into bone rotations.
+///
+/// A [[Posture]] is where the rig's root joint is, how each chain bone turns, where each limb's end
+/// should be (and which way its middle joint points, how its end lies, its girdle's share of the
+/// swing), and whether the whole figure lies over about its root. Postures blend channel by
+/// channel (positions linearly, turns by slerp), so any two of them mix into a third that is still
+/// a posture: what the [[Graph]]'s transitions and blend nodes rely on.
+/// Solving ([[Solver.solve]]) turns one into a pose: the chains as given, every limb reaching
+/// by two-bone IK (a girdle swung with it, a three-bone leg's last bone along the posture's line),
+/// the bones nobody turns keeping their parent's turn. Fixed-size channels and a solver's kept
+/// buffers: nothing allocates per frame.
+///
+/// **Model space** is the rig's: +Y up, the figure facing +Z, its left at +X, its feet at y 0.
+/// Positions are in the postures' units (metres on a rig of scale 1; see [[Rig]]).
+///
+/// **Key poses** are postures as data ([[KeyPose]], resolved by [[resolve_poses]]): a pose may build on
+/// another (`base`), names chain turns as Euler degrees (`[x, y, z]`, turned about X, then Y, then
+/// Z), limb reaches by limb name, and a right limb may be its left one mirrored:
+///
+/// ```json
+/// { "stance": { "root": [0, 0.84, -0.36],
+///               "turns": { "trunk": [[26, 0, 0], [46, 0, 0], [56, 0, 0]] },
+///               "reach": { "arm.l": { "at": [0.64, 0.31, 0.46], "pole": [0.45, 0, -1], "aim": [0, -1, 0], "plant": 1 },
+///                          "arm.r": "mirror" } },
+///   "watch": { "base": "stance", "root": [0, 0.9, -0.3] } }
+/// ```
+namespace ig.model.anim
+
+/// Where one limb reaches and how (see the top of this file).
+@derive(Copy, Eq, Show)
+pub struct Reach {
+    /// Where its end joint goes (model space, postures' units).
+    pub at: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Which way its middle joint points: model space, or in the frame of the rig's `pole` bone.
+    pub pole: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Its end's rotation (model space), where the end is not aimed.
+    pub end: ig.model.Quat = ig.model.Quat.IDENTITY
+    /// Its digits' turn from the end.
+    pub digits: ig.model.Quat = ig.model.Quat.IDENTITY
+    /// Where an aimed end points, and how much (0: along the bone before it).
+    pub aim: ig.math.Vec3 = DOWN
+    pub plant: f32 = 0.0
+    /// A three-bone limb's last bone: which way it runs from its joint to the end (unit).
+    pub meta: ig.math.Vec3 = DOWN
+    /// The girdle's share of its declared swing (1: as declared).
+    pub swing: f32 = 1.0
+}
+
+pub fn Reach.blend(r: Reach, o: Reach, t: f32) -> Reach {
+    Reach {
+        at: r.at.lerp(o.at, t),
+        pole: r.pole.lerp(o.pole, t),
+        end: r.end.slerp(o.end, t),
+        digits: r.digits.slerp(o.digits, t),
+        aim: r.aim.lerp(o.aim, t),
+        plant: r.plant + (o.plant - r.plant) * t,
+        meta: r.meta.lerp(o.meta, t).normalize_or(r.meta),
+        swing: r.swing + (o.swing - r.swing) * t,
+    }
+}
+
+/// This reach on the other side of the body (mirrored across X = 0).
+pub fn Reach.mirrored(r: Reach) -> Reach {
+    Reach {
+        at: r.at.mirror_x(), pole: r.pole.mirror_x(), end: mirror_rotation(r.end), digits: mirror_rotation(r.digits),
+        aim: r.aim.mirror_x(), meta: r.meta.mirror_x(), ..r
+    }
+}
+
+/// A posture (see the top of this file). `turns` and `reaches` are indexed as the rig lays them out
+/// ([[Rig.turn]], [[Rig.limb]]).
+@derive(Copy, Eq)
+pub struct Posture {
+    /// Where the root joint is.
+    pub root: ig.math.Vec3
+    pub turns: [ig.model.Quat; 48]
+    pub reaches: [Reach; 6]
+    /// Lying: the whole figure turned about its root by `over`, its root brought `lie` of the way
+    /// to `settle` (postures' units).
+    pub over: ig.model.Quat
+    pub settle: ig.math.Vec3
+    pub lie: f32
+    /// How many of `turns` and `reaches` its rig uses: what blending works on.
+    pub used_turns: u64
+    pub used_reaches: u64
+}
+
+/// The rig as it rests: every limb reaching where its end rests, bending as it bends at rest.
+pub fn Posture.rest(rig: Rig) -> Posture {
+    let root = rig.rest_at(rig.root)
+    let p = Posture {
+        root, turns: [ig.model.Quat.IDENTITY; 48], reaches: [Reach {}; 6], over: ig.model.Quat.IDENTITY, settle: root, lie: 0.0,
+        used_turns: rig.turns(), used_reaches: rig.limbs.len(),
+    }
+    for i in 0..rig.limbs.len() {
+        let limb = rig.limbs[i]
+        let from = rig.rest[limb.bones[0]]
+        let end = rig.rest[limb.end]
+        let to_middle = rig.rest[limb.bones[1]].sub(from)
+        let line = end.sub(from).normalize_or(DOWN)
+        let meta = end.sub(rig.rest[limb.bones[limb.bones.len() - 1]]).normalize_or(DOWN)
+        p.reaches[i] = Reach {
+            at: rig.rest_at(limb.end), pole: to_middle.sub(line.scale(to_middle.dot(line))).normalize_or(ig.math.Vec3.Z), meta, aim: meta,
+        }
+    }
+    p
+}
+
+/// Towards `o` by `t` (0: as it is, 1: `o`), channel by channel.
+pub fn Posture.blend(p: Posture, o: Posture, towards: f32) -> Posture {
+    let t = towards.clamp(0.0, 1.0)
+    let out = p
+    out.used_turns = std.num.max(p.used_turns, o.used_turns)
+    out.used_reaches = std.num.max(p.used_reaches, o.used_reaches)
+    for i in 0..out.used_turns { out.turns[i] = p.turns[i].slerp(o.turns[i], t) }
+    for i in 0..out.used_reaches { out.reaches[i] = p.reaches[i].blend(o.reaches[i], t) }
+    out.root = p.root.lerp(o.root, t)
+    out.over = p.over.slerp(o.over, t)
+    // Where it settles is the lying one's: weighted by how far each lies.
+    let a = p.lie.abs() * (1.0 - t)
+    let b = o.lie.abs() * t
+    out.settle = if a + b > 1e-6 {
+        p.settle.scale(a / (a + b)).add(o.settle.scale(b / (a + b)))
+    } else {
+        p.settle.lerp(o.settle, t)
+    }
+    out.lie = p.lie + (o.lie - p.lie) * t
+    out
+}
+
+/// How it lies (model space → its standing frame): turned over about its root, its root
+/// brought `lie` of the way to where it settles; the identity standing.
+pub fn Posture.lying(p: Posture, rig: Rig) -> ig.model.Rigid {
+    let pivot = p.root.scale(rig.scale)
+    let to = pivot.lerp(p.settle.scale(rig.scale), p.lie)
+    ig.model.Rigid { rotation: p.over, translation: to.sub(p.over.rotate(pivot)) }
+}
+
+/// Where it stands in the world (model space → world): lying as it lies, its feet at `feet`,
+/// turned `yaw` about +Y.
+pub fn Posture.placement(p: Posture, rig: Rig, feet: ig.math.Vec3, yaw: f32) -> ig.model.Rigid {
+    ig.model.Rigid { rotation: turn_y(yaw), translation: feet }.then(p.lying(rig))
+}
+
+/// The rotation turning `rotation`'s image of `rest` onto `to`, after `rotation`: a bone along
+/// `to`, twisted as little as possible from its parent.
+pub fn aim(rotation: ig.model.Quat, rest: ig.math.Vec3, to: ig.math.Vec3) -> ig.model.Quat {
+    if to.length() < 1e-6 || rest.length() < 1e-6 { return rotation }
+    ig.model.Quat.from_rotation_arc(rotation.rotate(rest), to).mul(rotation).normalize()
+}
+
+@inline priv fn degrees(radians: f32) -> f32 { radians * 57.295_779_513_082_32 }
+
+/// Turns by Euler degrees: about X, then Y, then Z.
+pub fn euler(d: ig.math.Vec3) -> ig.model.Quat { turn_x(radians(d.x)).mul(turn_y(radians(d.y))).mul(turn_z(radians(d.z))) }
+
+/// `q` as Euler degrees about X, then Y, then Z (what [[euler]] turns back into `q`).
+pub fn to_euler(q: ig.model.Quat) -> ig.math.Vec3 {
+    let n = q.normalize()
+    // The rotation matrix's first row and last column.
+    let m00 = 1.0 - 2.0 * (n.y * n.y + n.z * n.z)
+    let m01 = 2.0 * (n.x * n.y - n.z * n.w)
+    let m02 = 2.0 * (n.x * n.z + n.y * n.w)
+    let m12 = 2.0 * (n.y * n.z - n.x * n.w)
+    let m22 = 1.0 - 2.0 * (n.x * n.x + n.y * n.y)
+    ig.math.vec3(
+        degrees(ig.math.atan2(-m12, m22)),
+        degrees(ig.math.asin(m02.clamp(-1.0, 1.0))),
+        degrees(ig.math.atan2(-m01, m00)),
+    )
+}
+
+/// Solves postures into poses, keeping its buffers from frame to frame.
+@derive(Default)
+pub struct Solver {
+    model: Vec<Option<ig.model.Quat>> = []
+    world: Vec<ig.model.Quat> = []
+    at: Vec<ig.math.Vec3> = []
+    scratch: Vec<ig.model.Quat> = []
+}
+
+/// How far a girdle's angle turns (degrees) for a target `rel` from it, its limb's end resting at
+/// `rest` from it (both in its parent's frame).
+@inline
+priv fn follow_angle(f: Option<Follow>, rel: ig.math.Vec3, rest: ig.math.Vec3, scale: f32, side: f32, swing: f32) -> f32 {
+    let .Some(f) = f else { return 0.0 }
+    let along = f.from.of(rel) - (if f.rest { f.from.of(rest) } else { 0.0 })
+    (along / (f.per * scale)).clamp(f.range.x, f.range.y) * f.degrees * (if f.mirror { side } else { 1.0 }) * swing
+}
+
+/// `posture` on `rig`, into `pose` (its rotations sized to the rig's skeleton).
+pub fn Solver.solve(mut s: Solver, rig: Rig, posture: Posture, mut pose: ig.model.Pose) {
+    let n = rig.rest.len()
+    let scale = rig.scale
+    s.model.clear()
+    for _ in 0..n { s.model.push(.None) }
+    // Chains in model space, then those bending from a bone, each once that bone is turned.
+    for c in rig.order {
+        let chain = rig.chains[c]
+        let turn = match chain.from { .Some(from) => s.inherited(rig, from), .None => ig.model.Quat.IDENTITY }
+        for k in 0..chain.bones.len() {
+            let own = posture.turns[chain.first + k]
+            turn = if chain.from is .Some(_) { turn.mul(own) } else { own }
+            if chain.bones[k] is .Some(b) { s.model[b] = .Some(turn.normalize()) }
+        }
+    }
+    // Every bone's turn and joint so far (forward kinematics from the root's place).
+    let offset = posture.root.scale(scale).sub(rig.rest[rig.root])
+    s.forward(rig, offset)
+    for l in 0..rig.limbs.len() { s.solve_limb(rig, rig.limbs[l], posture.reaches[l]) }
+    if pose.rotations.len() > n { pose.rotations.truncate(n) }
+    while pose.rotations.len() < n { pose.rotations.push(ig.model.Quat.IDENTITY) }
+    pose.set_model_space(rig.parents, s.model, mut s.scratch)
+    pose.root_offset = offset
+}
+
+/// Bone `b`'s parent's turn (the identity for a root's).
+@inline
+priv fn Solver.above(s: Solver, rig: Rig, b: u64) -> ig.model.Quat {
+    match rig.parents[b] { .Some(p) => s.world[p], .None => ig.model.Quat.IDENTITY }
+}
+
+/// `limb`'s bones turned to where it reaches.
+priv fn Solver.solve_limb(mut s: Solver, rig: Rig, limb: Limb, reach: Reach) {
+    let scale = rig.scale
+    let target = reach.at.scale(scale)
+    let upper = limb.bones[0]
+    let lower = limb.bones[1]
+    let base = s.above(rig, limb.girdle ?? upper)
+    let root = s.at[upper]
+    if limb.girdle is .Some(girdle) {
+        let from = s.at[girdle]
+        let rel = base.conjugate().rotate(target.sub(from))
+        let rest = rig.rest[limb.end].sub(rig.rest[girdle])
+        let pitch = follow_angle(limb.swing.pitch, rel, rest, scale, limb.side, reach.swing)
+        let yaw = follow_angle(limb.swing.yaw, rel, rest, scale, limb.side, reach.swing)
+        let roll = follow_angle(limb.swing.roll, rel, rest, scale, limb.side, reach.swing)
+        base = base.mul(turn_y(radians(yaw))).mul(turn_z(radians(roll))).mul(turn_x(radians(pitch)))
+        s.model[girdle] = .Some(base.normalize())
+        root = from.add(base.rotate(rig.rest[upper].sub(rig.rest[girdle])))
+    }
+    let pole = match limb.pole { .Some(frame) => s.world[frame].rotate(reach.pole), .None => reach.pole }
+    let is_three = limb.bones.len() == 3
+    let reach_to = if is_three { target.sub(reach.meta.scale(limb.lengths[2])) } else { target }
+    let (middle, joint) = two_bone_joints(root, reach_to, limb.lengths[0], limb.lengths[1], pole)
+    let next = if is_three { limb.bones[2] } else { limb.end }
+    let upper_turn = aim(base, rig.rest[lower].sub(rig.rest[upper]), middle.sub(root))
+    let last = aim(upper_turn, rig.rest[next].sub(rig.rest[lower]), joint.sub(middle))
+    s.model[upper] = .Some(upper_turn)
+    s.model[lower] = .Some(last)
+    if is_three {
+        last = aim(last, rig.rest[limb.end].sub(rig.rest[next]), target.sub(joint))
+        s.model[next] = .Some(last)
+    }
+    let end = if limb.aim {
+        let rest = match limb.digits {
+            .Some(d) => rig.rest[d].sub(rig.rest[limb.end]),
+            .None => rig.rest[limb.end].sub(rig.rest[limb.bones[limb.bones.len() - 1]]),
+        }
+        let along = last.rotate(rest).normalize_or_zero()
+        let dir = along.lerp(reach.aim, reach.plant.clamp(0.0, 1.0))
+        aim(last, rest, if dir.length() > 1e-3 { dir } else { along })
+    } else {
+        reach.end
+    }
+    s.model[limb.end] = .Some(end.normalize())
+    if limb.digits is .Some(d) { s.model[d] = .Some(end.mul(reach.digits).normalize()) }
+}
+
+/// Bone `bone`'s turn as posed so far: its own, or the nearest turned ancestor's.
+priv fn Solver.inherited(s: Solver, rig: Rig, bone: u64) -> ig.model.Quat {
+    let at: Option<u64> = .Some(bone)
+    while at is .Some(b) {
+        if s.model[b] is .Some(q) { return q }
+        at = rig.parents[b]
+    }
+    ig.model.Quat.IDENTITY
+}
+
+/// Every bone's model-space turn (its own, else its parent's) and joint, the skeleton's roots
+/// moved by `offset`.
+priv fn Solver.forward(mut s: Solver, rig: Rig, offset: ig.math.Vec3) {
+    s.world.clear()
+    s.at.clear()
+    for i in 0..rig.parents.len() {
+        let (turn, at) = match rig.parents[i] {
+            .Some(p) => (s.world[p], s.at[p].add(s.world[p].rotate(rig.rest[i].sub(rig.rest[p])))),
+            .None => (ig.model.Quat.IDENTITY, rig.rest[i].add(offset)),
+        }
+        s.world.push(s.model[i] ?? turn)
+        s.at.push(at)
+    }
+}
+
+/// Joint `bone` where the last [[Solver.solve]] put it before its limbs reached (model space,
+/// metres): a chain bone's or a girdle's parent's.
+@inline pub fn Solver.joint(s: Solver, bone: u64) -> ig.math.Vec3 { s.at[bone] }
+
+/// A key pose as data (see the top of this file).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct KeyPose {
+    /// The pose it builds on (none: the rig at rest).
+    pub base: Option<str> = .None
+    pub root: Option<ig.math.Vec3> = .None
+    /// Per chain, each bone's Euler degrees (`[x, y, z]`; a chain may name fewer than it has).
+    pub turns: Named<Vec<ig.math.Vec3>> = Named { names: [], items: [] }
+    /// Per limb, how it reaches, or `"mirror"`: its other side's (`.l` for `.r`) mirrored.
+    pub reach: Named<ReachSpec> = Named { names: [], items: [] }
+    pub lie: Option<LieSpec> = .None
+}
+
+@derive(Eq, Show)
+pub enum ReachSpec { Mirror, Reach(ReachKey) }
+
+/// A limb's reach as data: what it names replaces its base's.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReachKey {
+    pub at: Option<ig.math.Vec3> = .None
+    pub pole: Option<ig.math.Vec3> = .None
+    /// Euler degrees.
+    pub end: Option<ig.math.Vec3> = .None
+    pub digits: Option<ig.math.Vec3> = .None
+    pub aim: Option<ig.math.Vec3> = .None
+    pub plant: Option<f32> = .None
+    /// A three-bone limb's last bone.
+    pub meta: Option<Meta> = .None
+    pub swing: Option<f32> = .None
+}
+
+/// Which way a three-bone limb's last bone runs: a number, degrees from straight down (positive: its
+/// end ahead of its joint), or a direction.
+@derive(Copy, Eq, Show)
+pub struct Meta { pub way: ig.math.Vec3 }
+
+/// Lying over (see [[Posture]]'s `over`).
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LieSpec {
+    /// Euler degrees.
+    pub over: ig.math.Vec3
+    pub settle: ig.math.Vec3
+    pub amount: f32 = 1.0
+}
+
+impl std.Json for ReachSpec {
+    fn to_json(r: ReachSpec, mut out: [u8], mut at: u64) {
+        match r { .Mirror => std.json.put_str(mut out, mut at, "mirror"), .Reach(key) => std.Json.to_json(key, mut out, mut at) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ReachSpec fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReachSpec fails { std.json.Bad } {
+        if first_byte(bytes, at) != '"' { return .Reach(std.Json.from_json_at(bytes, mut at, depth)?) }
+        let start = at
+        let word: str = std.Json.from_json_at(bytes, mut at, depth)?
+        if word != "mirror" { fail std.json.Bad { at: start, field: .None, expected: "`mirror`, or how it reaches", found: .Str } }
+        .Mirror
+    }
+    fn absent() -> ReachSpec fails { std.json.Bad } { fail missing("`mirror`, or how it reaches") }
+}
+
+impl std.Json for Meta {
+    fn to_json(m: Meta, mut out: [u8], mut at: u64) { std.Json.to_json(m.way, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Meta fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Meta fails { std.json.Bad } {
+        if first_byte(bytes, at) == '[' {
+            let way: ig.math.Vec3 = std.Json.from_json_at(bytes, mut at, depth)?
+            return Meta { way: way.normalize_or_zero() }
+        }
+        let angle = radians(std.Json.from_json_at(bytes, mut at, depth)?)
+        Meta { way: ig.math.vec3(0.0, -ig.math.cos(angle), ig.math.sin(angle)) }
+    }
+    fn absent() -> Meta fails { std.json.Bad } { fail missing("degrees or a direction") }
+}
+
+@inline priv fn rounded(v: f32, k: f32) -> f32 { (v * k).round() / k + 0.0 }
+priv fn rounded_point(v: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.vec3(rounded(v.x, 1e4), rounded(v.y, 1e4), rounded(v.z, 1e4))
+}
+priv fn rounded_euler(q: ig.model.Quat) -> ig.math.Vec3 {
+    let d = to_euler(q)
+    ig.math.vec3(rounded(d.x, 1e3), rounded(d.y, 1e3), rounded(d.z, 1e3))
+}
+priv fn same_point(a: ig.math.Vec3, b: ig.math.Vec3) -> bool { a.sub(b).length() < 5e-5 }
+priv fn same_turn(a: ig.model.Quat, b: ig.model.Quat) -> bool { 1.0 - a.dot(b).abs() < 2e-7 }
+
+priv fn Reach.is_like(r: Reach, o: Reach) -> bool {
+    same_point(r.at, o.at) && same_point(r.pole, o.pole) && same_turn(r.end, o.end) && same_turn(r.digits, o.digits)
+        && same_point(r.aim, o.aim) && same_point(r.meta, o.meta) && (r.plant - o.plant).abs() < 1e-5
+        && (r.swing - o.swing).abs() < 1e-5
+}
+
+/// `posture` on `rig` as a key pose building on `base` (none: the rig at rest), naming only
+/// what differs from it (a right limb that is its left one mirrored as `"mirror"`), rounded to
+/// a tenth of a millimetre and a thousandth of a degree: how a posture made in code becomes data.
+pub fn KeyPose.capture(rig: Rig, posture: Posture, base: Option<str>, under: Posture) -> KeyPose {
+    let key = KeyPose { base: base.clone() }
+    if !same_point(posture.root, under.root) { key.root = .Some(rounded_point(posture.root)) }
+    for chain in rig.chains {
+        let n = chain.bones.len()
+        while n > 0 && same_turn(posture.turns[chain.first + n - 1], under.turns[chain.first + n - 1]) { n -= 1 }
+        if n > 0 { key.turns.put(chain.name, Vec.from_fn(n, { k => rounded_euler(posture.turns[chain.first + k]) })) }
+    }
+    for l in 0..rig.limbs.len() {
+        let name = rig.limbs[l].name
+        let p = posture.reaches[l]
+        let b = under.reaches[l]
+        if name.ends_with(".r") && rig.limb(other_side(name) ?? "") is .Some(other) {
+            if posture.reaches[other].mirrored().is_like(p) && p != b {
+                key.reach.put(name, .Mirror)
+                continue
+            }
+        }
+        let spec = ReachKey {}
+        if !same_point(p.at, b.at) { spec.at = .Some(rounded_point(p.at)) }
+        if !same_point(p.pole, b.pole) { spec.pole = .Some(rounded_point(p.pole)) }
+        if !same_turn(p.end, b.end) { spec.end = .Some(rounded_euler(p.end)) }
+        if !same_turn(p.digits, b.digits) { spec.digits = .Some(rounded_euler(p.digits)) }
+        if !same_point(p.aim, b.aim) { spec.aim = .Some(rounded_point(p.aim)) }
+        if (p.plant - b.plant).abs() > 1e-5 { spec.plant = .Some(rounded(p.plant, 1e4)) }
+        if !same_point(p.meta, b.meta) { spec.meta = .Some(Meta { way: rounded_point(p.meta) }) }
+        if (p.swing - b.swing).abs() > 1e-5 { spec.swing = .Some(rounded(p.swing, 1e4)) }
+        if spec != (ReachKey {}) { key.reach.put(name, .Reach(spec)) }
+    }
+    let is_settled = posture.lie > 1e-5 && !same_point(posture.settle, under.settle)
+    if !same_turn(posture.over, under.over) || is_settled || (posture.lie - under.lie).abs() > 1e-5 {
+        key.lie = .Some(LieSpec {
+            over: rounded_euler(posture.over), settle: rounded_point(posture.settle), amount: rounded(posture.lie, 1e4),
+        })
+    }
+    key
+}
+
+/// A library of key poses resolved on `rig`: a pose naming a base, a chain or a limb it does not have
+/// is an error, as is a base that leads back to itself.
+pub fn resolve_poses(poses: Named<KeyPose>, rig: Rig) -> Named<Posture> fails { Error } {
+    let out: Named<Posture> = Named { names: [], items: [] }
+    for i in 0..poses.len() { let _ = resolve_pose(poses, i, rig, 0, mut out)? }
+    out
+}
+
+/// Pose `i` of `poses`, `deep` poses building on it already.
+priv fn resolve_pose(poses: Named<KeyPose>, i: u64, rig: Rig, deep: u64, mut out: Named<Posture>) -> Posture fails { Error } {
+    let name = poses.names[i]
+    let key = poses.items[i]
+    if out.find(name) is .Some(done) { return out.items[done] }
+    if deep >= poses.len() { fail Error { why: "pose `$name` builds on itself" } }
+    let p = match key.base {
+        .Some(base) => match poses.find(base) {
+            .Some(b) => resolve_pose(poses, b, rig, deep + 1, mut out)?,
+            .None => fail Error { why: "no pose `$base`" },
+        },
+        .None => Posture.rest(rig),
+    }
+    if key.root is .Some(root) {
+        p.root = root
+        if p.lie == 0.0 { p.settle = root }
+    }
+    for c in 0..key.turns.len() {
+        let .Some(chain) = rig.chain(key.turns.names[c]) else { fail Error { why: "pose `$name`: no chain `${key.turns.names[c]}`" } }
+        let turns = key.turns.items[c]
+        if turns.len() > rig.chains[chain].bones.len() {
+            fail Error { why: "pose `$name`: ${turns.len()} turns for chain `${key.turns.names[c]}` of ${rig.chains[chain].bones.len()}" }
+        }
+        for k in 0..turns.len() { p.turns[rig.chains[chain].first + k] = euler(turns[k]) }
+    }
+    for l in 0..key.reach.len() {
+        let .Some(limb) = rig.limb(key.reach.names[l]) else { fail Error { why: "pose `$name`: no limb `${key.reach.names[l]}`" } }
+        if key.reach.items[l] is .Reach(r) { p.reaches[limb] = p.reaches[limb].with(r) }
+    }
+    // Mirrored ones last, in name order: of what their other sides have come to.
+    for l in 0..key.reach.len() {
+        if key.reach.items[l] is .Reach(_) { continue }
+        let limb = key.reach.names[l]
+        let .Some(other) = other_side(limb) else { fail Error { why: "pose `$name`: `$limb` has no other side to mirror" } }
+        let .Some(o) = rig.limb(other) else { fail Error { why: "pose `$name`: no limb `$other` to mirror" } }
+        if rig.limb(limb) is .Some(at) { p.reaches[at] = p.reaches[o].mirrored() }
+    }
+    if key.lie is .Some(lie) {
+        p.over = euler(lie.over)
+        p.settle = lie.settle
+        p.lie = lie.amount
+    }
+    out.put(name, p)
+    p
+}
+
+/// This reach with what `key` names replaced.
+priv fn Reach.with(r: Reach, key: ReachKey) -> Reach {
+    Reach {
+        at: key.at ?? r.at,
+        pole: key.pole ?? r.pole,
+        end: match key.end { .Some(v) => euler(v), .None => r.end },
+        digits: match key.digits { .Some(v) => euler(v), .None => r.digits },
+        aim: key.aim ?? r.aim,
+        plant: key.plant ?? r.plant,
+        meta: match key.meta { .Some(m) => m.way, .None => r.meta },
+        swing: key.swing ?? r.swing,
+    }
+}
+
+/// `name`'s other side: `.l` for `.r` and back.
+pub fn other_side(name: str) -> Option<str> {
+    if name.ends_with(".l") { return .Some("${name.strip_suffix(".l") ?? ""}.r") }
+    if name.ends_with(".r") { return .Some("${name.strip_suffix(".r") ?? ""}.l") }
+    .None
+}

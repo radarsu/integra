@@ -602,6 +602,8 @@ struct Site<'a> {
     doors: Vec<([f32; 2], [f32; 2], f32)>,
     /// What this pass has placed about the building: where (xz) and how far it keeps others.
     placed: Vec<([f32; 2], f32)>,
+    /// Its outside wall faces ([`faces`]), once a rule has asked for them.
+    faces: Option<Vec<Spot>>,
 }
 
 fn xz(p: [f32; 3]) -> [f32; 2] {
@@ -646,7 +648,7 @@ pub(crate) fn dress(d: &mut Dresser) {
         let width = (half.x * o.z.abs() + half.z * o.x.abs()) * 0.5;
         doors.push((xz(face.into_array()), xz((face + o * rules.clear.door).into_array()), width + 0.2));
     }
-    let mut site = Site { land: d.land, ways, doors, placed: Vec::new() };
+    let mut site = Site { land: d.land, ways, doors, placed: Vec::new(), faces: None };
     let mut order: Vec<usize> = (0..rules.rules.len()).collect();
     order.sort_by_key(|&i| rules.rules[i].layer);
     let mut moss = growth::Patches::default();
@@ -657,7 +659,7 @@ pub(crate) fn dress(d: &mut Dresser) {
             continue;
         }
         let mut rng = d.random(&rule.name);
-        let mut spots = spots(d, rule, &mut rng);
+        let mut spots = spots(d, &mut site, rule, &mut rng);
         if rule.at == At::Plaza {
             spots.sort_by_key(|s| pair_key(&town.plaza, s.at));
         }
@@ -717,7 +719,7 @@ fn pair_roll(town: &crate::Settlement, rule: &str, key: u32) -> f32 {
 }
 /// Whether point `p` is outside every room of building `building`.
 fn outside(d: &Dresser, building: u32, p: Vec3) -> bool {
-    !d.town.storeys.iter().filter(|s| s.building == building).any(|s| {
+    !d.town.buildings[building as usize].storeys(d.town).iter().any(|s| {
         let r = &s.room;
         p.x >= r.min.x && p.x <= r.max.x && p.y >= r.min.y && p.y <= r.max.y && p.z >= r.min.z && p.z <= r.max.z
     })
@@ -804,7 +806,7 @@ fn ground(d: &Dresser, land: &Land, x: f32, z: f32, near: f32) -> Result<(f32, u
 }
 
 /// The spots of `rule`'s context about `d`'s building.
-fn spots(d: &Dresser, rule: &Rule, rng: &mut Random) -> Vec<Spot> {
+fn spots(d: &Dresser, site: &mut Site, rule: &Rule, rng: &mut Random) -> Vec<Spot> {
     let town = d.town;
     let b = &town.buildings[d.building as usize];
     let every = rule.every.max(0.3);
@@ -814,19 +816,19 @@ fn spots(d: &Dresser, rule: &Rule, rng: &mut Random) -> Vec<Spot> {
             Vec::new()
         }
         At::WallBase | At::Wall => {
-            let faces = faces(d);
+            let faces = site.faces.get_or_insert_with(|| faces(d));
             if rule.at == At::Wall {
-                return faces;
+                return faces.clone();
             }
             let mut out = Vec::new();
-            for f in &faces {
+            for f in faces.iter() {
                 along(f, every, rng, &mut out);
             }
             out
         }
         At::Doorway => {
             let mut out = Vec::new();
-            for door in town.doors.iter().filter(|o| o.building == d.building) {
+            for door in b.doors(town) {
                 let c = door.opening.center();
                 if !outside(d, d.building, c + door.out * 0.6) || door.opening.min.y > floor + 1.0 {
                     continue;
@@ -853,9 +855,9 @@ fn spots(d: &Dresser, rule: &Rule, rng: &mut Random) -> Vec<Spot> {
         }
         At::Eaves => {
             let mut out = Vec::new();
-            for f in faces(d) {
+            for f in site.faces.get_or_insert_with(|| faces(d)).iter() {
                 let mut line = Vec::new();
-                along(&f, every, rng, &mut line);
+                along(f, every, rng, &mut line);
                 for s in line {
                     // Under the roof's edge just out from the face, if a roof is over it there.
                     let o = Placement::at([0.0; 3]).turned(s.yaw).dir([0.0, 0.0, 1.0]);
@@ -942,7 +944,7 @@ fn spots(d: &Dresser, rule: &Rule, rng: &mut Random) -> Vec<Spot> {
         }
         At::Sill => {
             let mut out = Vec::new();
-            for w in town.windows.iter().filter(|w| town.pieces[w.piece as usize].building == d.building) {
+            for w in b.windows(town) {
                 let o = w.out;
                 if o.y.abs() > 0.5 {
                     continue;
@@ -1243,8 +1245,20 @@ fn faces(d: &Dresser) -> Vec<Spot> {
     let town = d.town;
     let b = &town.buildings[d.building as usize];
     let Some(plot) = b.plot.as_ref() else { return Vec::new() };
+    if !town.planned(d.building) {
+        return Vec::new();
+    }
     let floor = b.origin[1];
-    let probe_y = floor + 1.2;
+    // What of it stands at waist height.
+    let waist = floor + 1.2;
+    let walls: Vec<u32> = b
+        .pieces
+        .clone()
+        .filter(|&p| {
+            let piece = &town.pieces[p as usize];
+            !piece.hidden && piece.hull.bounds.min.y < waist && piece.hull.bounds.max.y > waist
+        })
+        .collect();
     let (hw, hd) = (plot.width * 0.5, plot.depth * 0.5);
     let step = 0.5;
     let mut out = Vec::new();
@@ -1255,7 +1269,6 @@ fn faces(d: &Dresser) -> Vec<Spot> {
         ([hw, 0.0], [0.0, -1.0], hd),
         ([-hw, 0.0], [0.0, 1.0], hd),
     ];
-    let mine = |p: u32| town.pieces[p as usize].building == d.building;
     for (mid, dir, half) in sides {
         // The way out of the footprint across this side (its `dir` turned a quarter clockwise
         // seen from above): +z for the side at +z, +x for the side at +x.
@@ -1271,9 +1284,12 @@ fn faces(d: &Dresser) -> Vec<Spot> {
             let mut k = 1.0;
             let mut last: Option<(f32, u32)> = None;
             while k > -1.2 {
-                let w = d.frame.point([base[0] + outward[0] * k, probe_y, base[1] + outward[1] * k]);
-                if let Some((p, _, _)) = columns(d, w[0], w[2], probe_y, probe_y).into_iter().find(|&(p, _, _)| mine(p))
-                {
+                let w = d.frame.point([base[0] + outward[0] * k, waist, base[1] + outward[1] * k]);
+                let over = |p: &u32| {
+                    let column = town.pieces[*p as usize].hull.column(w[0], w[2]);
+                    column.is_some_and(|(lo, hi)| hi >= waist && lo <= waist)
+                };
+                if let Some(&p) = walls.iter().find(|p| over(p)) {
                     last = Some((k, p));
                     break;
                 }

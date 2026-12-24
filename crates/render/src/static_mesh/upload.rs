@@ -559,7 +559,7 @@ impl StaticMeshes {
             lods.written(&r.set);
         }
         if let Some(merged) = &r.merged {
-            if r.set.data.iter().any(|i| i.color[3] != r.set.data[0].color[3]) {
+            if !mergeable(&r.set.data) {
                 let data = r.set.in_callers_order();
                 let remade = Retained::new(
                     device,
@@ -627,12 +627,26 @@ impl StaticMeshes {
     /// each made again on this device under its own id from what was kept of it; a textured mesh
     /// is lost with its maps, and so is every set placing it. The impostors are returned, to be
     /// baked again (`keep.rs`): they draw nothing until then. Only on meshes that hold nothing
-    /// yet, uploaded in the same format.
+    /// yet, with the lost one's settings: in the other vertex format (*Vertex formats*), only the
+    /// small rigid meshes, kept as they were given, are made again.
     pub(crate) fn take_over(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lost: StaticMeshes) -> Vec<MeshId> {
         let empty = self.meshes.is_empty() && self.retained.is_empty();
         assert!(empty, "meshes are taken over by a renderer that holds none");
-        // The same settings, so the same format: kept vertices go back as they were.
+        // In the same format, kept vertices go back as they were.
         let same_format = self.packed_vertices == lost.packed_vertices;
+        let packed = self.packed_vertices;
+        let merge_sources: Vec<_> = lost
+            .merge_sources
+            .into_iter()
+            .map(|source| match source {
+                // What is merged from now on is laid out in this one's format.
+                Some(mut merge) if !same_format => {
+                    Arc::make_mut(&mut merge).packed = packed;
+                    Some(merge)
+                }
+                source => source,
+            })
+            .collect();
         let mut impostors = Vec::new();
         self.meshes = Vec::with_capacity(lost.meshes.len());
         self.sources = Vec::with_capacity(lost.sources.len());
@@ -642,7 +656,7 @@ impl StaticMeshes {
                 (Some(MeshSource::Bytes { label, vertices, indices }), Some(shading)) if same_format => {
                     Some((Mesh::new(device, queue, label, vertices.as_slice(), indices.as_slice()), shading))
                 }
-                (Some(MeshSource::Merged), Some(shading)) => lost.merge_sources[k]
+                (Some(MeshSource::Merged), Some(shading)) => merge_sources[k]
                     .as_ref()
                     .map(|m| (self.mesh(device, queue, "static mesh", &m.vertices, &m.indices), shading)),
                 (Some(MeshSource::Impostor(_)), Some(_)) => {
@@ -655,7 +669,7 @@ impl StaticMeshes {
             self.meshes.push(made);
             self.sources.push(source.filter(|_| kept));
         }
-        (self.sways, self.bounds, self.merge_sources) = (lost.sways, lost.bounds, lost.merge_sources);
+        (self.sways, self.bounds, self.merge_sources) = (lost.sways, lost.bounds, merge_sources);
         self.handed = lost.handed;
         // Surface maps are not kept: every one is lost, its id never handed out again.
         self.maps = (0..lost.maps.len()).map(|_| None).collect();
@@ -664,7 +678,12 @@ impl StaticMeshes {
             .retained
             .into_iter()
             .map(|r| {
-                r.filter(|r| r.lods.is_some() || self.sources[r.mesh.0].is_some()).map(|r| r.on(device, queue, storage))
+                r.filter(|r| r.lods.is_some() || self.sources[r.mesh.0].is_some()).map(|mut r| {
+                    if r.source.is_some() {
+                        r.source = self.merge_sources[r.mesh.0].clone();
+                    }
+                    r.on(device, queue, storage)
+                })
             })
             .collect();
         self.revision = self.revision.wrapping_add(1);

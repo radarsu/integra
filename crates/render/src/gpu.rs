@@ -331,6 +331,24 @@ impl Mesh {
     }
 }
 
+/// A vertex buffer of rows `stride` bytes long as `attributes` read them: from end to end, each where
+/// the one before it ends and no byte over, so that what is uploaded a row at a time is read a row at
+/// a time. Checked where this is compiled: call it in a constant.
+pub(crate) const fn rows(
+    stride: usize,
+    step_mode: wgpu::VertexStepMode,
+    attributes: &'static [wgpu::VertexAttribute],
+) -> wgpu::VertexBufferLayout<'static> {
+    let (mut end, mut i) = (0, 0);
+    while i < attributes.len() {
+        assert!(attributes[i].offset == end, "a vertex attribute starts where the one before it ends");
+        end += attributes[i].format.size();
+        i += 1;
+    }
+    assert!(end == stride as u64, "a row is as long as the vertex attributes that read it");
+    wgpu::VertexBufferLayout { array_stride: end, step_mode, attributes }
+}
+
 /// A vertex buffer of instances that grows (to the next power of two) when a frame needs more.
 pub(crate) struct InstanceBuffer<T> {
     pub(crate) label: &'static str,
@@ -884,11 +902,45 @@ pub(crate) mod software {
     }
 }
 
+/// A test's device as an adapter with little to give would open it: what a storage binding may
+/// hold, cut for the devices this thread opens while [`tight::Storage`] is held.
+#[cfg(test)]
+pub(crate) mod tight {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STORAGE: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+
+    pub(crate) struct Storage(());
+
+    impl Storage {
+        /// No more than `bytes` a storage binding.
+        pub(crate) fn of(bytes: u64) -> Storage {
+            STORAGE.set(bytes);
+            Storage(())
+        }
+    }
+
+    impl Drop for Storage {
+        fn drop(&mut self) {
+            STORAGE.set(u64::MAX);
+        }
+    }
+
+    pub(crate) fn limits(limits: wgpu::Limits) -> wgpu::Limits {
+        let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(STORAGE.get());
+        wgpu::Limits { max_storage_buffer_binding_size, ..limits }
+    }
+}
+
 pub(crate) async fn open_device(
     adapter: &wgpu::Adapter,
 ) -> Result<(wgpu::Device, wgpu::Queue, Option<wgpu::PipelineCache>, u32), RenderError> {
     // The adapter's real limits: bigger shadow maps and targets where the GPU allows them.
     let limits = adapter.limits();
+    #[cfg(test)]
+    let limits = tight::limits(limits);
     #[cfg(not(target_arch = "wasm32"))]
     let cache_feature = wgpu::Features::PIPELINE_CACHE;
     #[cfg(target_arch = "wasm32")]

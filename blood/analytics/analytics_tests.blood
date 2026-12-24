@@ -1,0 +1,132 @@
+namespace ig.analytics
+
+priv fn config(dir: str, queue: u64) -> Config { Config { dir: dir.clone(), node: "node a", build: "abc", queue } }
+
+priv fn lines_of(dir: str, day: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let folder = "$dir/raw/$day"
+    let files = std.sys.Fs.list(folder)?
+    assert files.len() == 1 && files[0].name.starts_with("node_a-") && files[0].name.ends_with(".jsonl")
+    std.sys.Fs.read_text("$folder/${files[0].name}")?.lines()
+}
+
+test "days are UTC calendar days" {
+    assert day(0) == "1970-01-01"
+    assert day(951_782_400_000) == "2000-02-29"
+    assert day(1_794_700_799_999) == "2026-11-14" && day(1_794_700_800_000) == "2026-11-15"
+}
+
+test "a full queue drops and never waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        // Its writer takes nothing yet: the queue fills, then every offer is dropped at once.
+        let (sink, writer) = Sink.open(config("a", 2))
+        for _ in 0..10_000 { sink.offer(Event.new(.Server, "where")) }
+        assert sink.stats() == Stats { queued: 2, written: 0, dropped: 9_998, failed: false }
+        let watch = sink.share()
+        Sink.release(move sink)
+        let done = watch.stats()
+        Sink.release(move watch)
+        writer.run()
+        Writer.close(move writer)
+        assert done.queued == 2 && lines_of("a", "1970-01-01")?.len() == 2
+    }
+}
+
+test "off, every event is dropped" {
+    provide { std.sys.Clock.Fixed } {
+        let sink = Sink.off()
+        sink.offer(Event.new(.Server, "session_start"))
+        assert !sink.on() && sink.stats().dropped == 1 && sink.stats().queued == 0
+        Sink.release(move sink)
+    }
+}
+
+test "events are lines of their day" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let to = std.json.Value.parse("{\"to\":\"territory-1-2\"}")?
+        let (sink, writer) = Sink.open(config("a", QUEUE))
+        assert sink.on()
+        let kind = ig.kernel.FactKind { id: 3, name: "welcome_step", fields: ["coins", "step", "xp"] }
+        let fact = Event {
+            t: 1_794_700_799_000,
+            account: .Some(7),
+            partition: .Some("village-1"),
+            ..Event.fact(kind, ig.kernel.Fact.new(3, 9, ig.kernel.EntityId.new(0, 5), [30, 2, 40]))
+        }
+        sink.offer(fact.clone())
+        sink.offer(Event { t: 1_794_700_801_000, props: .Json(to), ..Event.new(.Server, "travel") })
+        // A late one goes back to its own day's file.
+        sink.offer(fact)
+        Sink.release(move sink)
+        writer.run()
+        Writer.close(move writer)
+        let first = lines_of("a", "2026-11-14")?
+        assert first.len() == 2 && first[0] == first[1]
+        assert first[0] == "{\"account\":7,\"build\":\"abc\",\"character\":9,\"day\":\"2026-11-14\",\"device\":null,\"kind\":\"welcome_step\",\"node\":\"node a\",\"page\":null,\"partition\":\"village-1\",\"props\":{\"coins\":30,\"step\":2,\"xp\":40},\"src\":\"rules\",\"t\":1794700799000}"
+        let second = lines_of("a", "2026-11-15")?
+        assert second.len() == 1 && second[0].contains("\"account\":null")
+        assert second[0].contains("\"props\":{\"to\":\"territory-1-2\"}")
+    }
+}
+
+test "several tasks offer while the writer writes beside them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("analytics")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (sink, writer) = Sink.open(config(dir.path(), QUEUE))
+        let stats = scope {
+            let written = fork { writer.run() }
+            let others: Vec<u64> = [1, 2, 3]
+            std.tasks.par_for(others, { _ =>
+                for _ in 0..1000 { sink.offer(Event { t: 0, ..Event.new(.Client, "perf") }) }
+            })
+            let watch = sink.share()
+            // Held by nobody but the watch: the writer catches up while it still runs.
+            Sink.release(move sink)
+            while watch.stats().queued > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let s = watch.stats()
+            Sink.release(move watch)
+            std.tasks.Task.join_ok(move written)
+            s
+        }
+        Writer.close(move writer)
+        let lines = lines_of(dir.path(), "1970-01-01")?.len()
+        assert stats == Stats { queued: 0, written: 3000, dropped: 0, failed: false } && lines == 3000
+    }
+}
+
+test "a writer that fails stops analytics, counts what it lost, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        // A file where the directory should be.
+        std.sys.write_text("a", "taken")?
+        let (sink, writer) = Sink.open(config("a", QUEUE))
+        for t in 0..5 { sink.offer(Event { t: t * DAY_MS, ..Event.new(.Server, "where") }) }
+        writer.run()
+        Writer.close(move writer)
+        assert sink.stats() == Stats { queued: 0, written: 0, dropped: 5, failed: true } && !sink.on()
+        for _ in 0..1000 { sink.offer(Event.new(.Server, "where")) }
+        let after = sink.stats()
+        Sink.release(move sink)
+        assert after.dropped == 1005 && after.queued == 0
+    }
+}
+
+/// A full disk: what a write of the writer's refuses was not written.
+test "events count as written once they are in their file" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("analytics")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let day = "${dir.path()}/raw/1970-01-01"
+        std.sys.Fs.make_dir_all(day)?
+        std.sys.Fs.symlink("/dev/full", "$day/node_a-0.jsonl")?
+        let (sink, writer) = Sink.open(config(dir.path(), QUEUE))
+        for _ in 0..3 { sink.offer(Event.new(.Server, "where")) }
+        writer.run()
+        Writer.close(move writer)
+        let stats = sink.stats()
+        Sink.release(move sink)
+        assert stats == Stats { queued: 0, written: 0, dropped: 3, failed: true }
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.lines().len() == 1 && said.starts_with("ig.analytics: stopped, every later event is dropped: ")
+        assert std.json.encode(stats) == "{\"queued\":0,\"written\":0,\"dropped\":3,\"failed\":true}"
+    } }
+}

@@ -1,0 +1,303 @@
+/// The outside of QUIC (RFC 9000, sections 16 and 17): numbers of varying length, the heads of
+/// packets, and what each side says of itself in the handshake.
+///
+/// Whatever is read here may have been written by anyone: every read is held against the end of
+/// what came, and what does not fit is a [[QuicFault]] rather than a trap.
+namespace ig.net
+
+/// What ends a connection: a transport error (RFC 9000, section 20.1), as it is told to the other
+/// side.
+@derive(Copy, Eq, Show)
+priv struct QuicFault { code: u64 }
+
+priv const INTERNAL_ERROR: u64 = 0x1
+priv const FLOW_CONTROL_ERROR: u64 = 0x3
+priv const STREAM_LIMIT_ERROR: u64 = 0x4
+priv const STREAM_STATE_ERROR: u64 = 0x5
+priv const FINAL_SIZE_ERROR: u64 = 0x6
+priv const FRAME_ENCODING_ERROR: u64 = 0x7
+priv const TRANSPORT_PARAMETER_ERROR: u64 = 0x8
+priv const CONNECTION_ID_LIMIT_ERROR: u64 = 0x9
+priv const PROTOCOL_VIOLATION: u64 = 0xA
+priv const APPLICATION_ERROR: u64 = 0xC
+priv const CRYPTO_BUFFER_EXCEEDED: u64 = 0xD
+priv const KEY_UPDATE_ERROR: u64 = 0xE
+priv const AEAD_LIMIT_REACHED: u64 = 0xF
+/// TLS's alerts are errors from here on.
+priv const CRYPTO_ERROR: u64 = 0x100
+
+/// The largest number that can be written.
+priv const VARINT_MAX: u64 = 0x3FFF_FFFF_FFFF_FFFF
+
+/// The number at `at`, which moves past it.
+priv fn take_varint(data: [u8], mut at: u64) -> u64 fails { QuicFault } {
+    if at >= data.len() { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+    let first = data[at]
+    let length = 1u64 << (first >> 6).to_u64()
+    if data.len() - at < length { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+    let value = (first & 0x3F).to_u64()
+    for i in 1..length { value = (value << 8) | data[at + i].to_u64() }
+    at += length
+    value
+}
+
+/// The next `length` bytes.
+priv fn take_bytes(data: [u8], mut at: u64, length: u64) -> [u8] from { data } fails { QuicFault } {
+    if at > data.len() || data.len() - at < length { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+    let from = at
+    at += length
+    data[from..from + length]
+}
+
+/// `width` bytes, the highest first.
+priv fn take_uint(data: [u8], mut at: u64, width: u64) -> u64 fails { QuicFault } {
+    let value: u64 = 0
+    for byte in take_bytes(data, mut at, width)? { value = (value << 8) | byte.to_u64() }
+    value
+}
+
+/// How many bytes [[put_varint]] writes of `value`.
+priv fn varint_length(value: u64) -> u64 {
+    if value < 0x40 { 1 } else if value < 0x4000 { 2 } else if value < 0x4000_0000 { 4 } else { 8 }
+}
+
+/// Writes `value`, which is at most [[VARINT_MAX]], as short as it goes.
+priv fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0x40 { out.push_byte(value.to_u8()) }
+    else if value < 0x4000 { out.push_u16_be((value | 0x4000).to_u16()) }
+    else if value < 0x4000_0000 { out.push_u32_be((value | 0x8000_0000).to_u32()) }
+    else { out.push_u64_be(value | 0xC000_0000_0000_0000) }
+}
+
+/// QUIC's name for one end of a connection.
+@derive(Copy, Eq, Hash, Show)
+priv struct QuicId { bytes: [u8; 20], length: u8 }
+
+priv fn quic_id(from: [u8]) -> QuicId {
+    let id = QuicId { bytes: [0; 20], length: from.len().to_u8() }
+    for i in 0..from.len() { id.bytes[i] = from[i] }
+    id
+}
+
+priv fn put_quic_id(mut out: std.bytes.Bytes, id: QuicId) { out.push_bytes(id.bytes[0..id.length.to_u64()]) }
+
+/// The length of the names given out here.
+priv const QUIC_ID: u64 = 8
+/// QUIC's only version here, RFC 9000's.
+priv const QUIC_VERSION: u32 = 1
+/// The least a datagram that opens a connection measures, and the most one ever may before the way
+/// is known to take more.
+priv const QUIC_LEAST: u64 = 1200
+
+@derive(Copy, Eq, Show)
+priv enum PacketKind { Initial, EarlyData, Handshake, Retry, Short, Negotiation }
+
+/// The head of a packet up to its number, which is hidden still.
+@derive(Copy)
+priv struct PacketHead {
+    kind: PacketKind
+    version: u32
+    to: QuicId
+    from: QuicId
+    /// Where the number starts, and where the packet ends.
+    number_at: u64
+    end: u64
+}
+
+/// The head of the packet that starts at `start` of a datagram. Fails when this is none, or one that
+/// is cut.
+priv fn packet_head(data: [u8], start: u64) -> PacketHead fails { QuicFault } {
+    let at = start
+    let first = take_uint(data, mut at, 1)?
+    if first & 0x80 == 0 {
+        if first & 0x40 == 0 { fail QuicFault { code: PROTOCOL_VIOLATION } }
+        let to = quic_id(take_bytes(data, mut at, QUIC_ID)?)
+        return PacketHead { kind: .Short, version: QUIC_VERSION, to, from: to, number_at: at, end: data.len() }
+    }
+    let version = take_uint(data, mut at, 4)?.to_u32()
+    let to = take_quic_id(data, mut at)?
+    let from = take_quic_id(data, mut at)?
+    if version == 0 { return PacketHead { kind: .Negotiation, version, to, from, number_at: at, end: data.len() } }
+    // Of another version only this much is known.
+    if version != QUIC_VERSION {
+        return PacketHead { kind: .Initial, version, to, from, number_at: at, end: data.len() }
+    }
+    if first & 0x40 == 0 { fail QuicFault { code: PROTOCOL_VIOLATION } }
+    let kind: PacketKind = match (first >> 4) & 3 { 0 => .Initial, 1 => .EarlyData, 2 => .Handshake, _ => .Retry }
+    if kind is .Retry { return PacketHead { kind, version, to, from, number_at: at, end: data.len() } }
+    if kind is .Initial {
+        let token = take_varint(data, mut at)?
+        let _ = take_bytes(data, mut at, token)?
+    }
+    let length = take_varint(data, mut at)?
+    let number_at = at
+    let _ = take_bytes(data, mut at, length)?
+    PacketHead { kind, version, to, from, number_at, end: at }
+}
+
+priv fn take_quic_id(data: [u8], mut at: u64) -> QuicId fails { QuicFault } {
+    let length = take_uint(data, mut at, 1)?
+    if length > 20 { fail QuicFault { code: PROTOCOL_VIOLATION } }
+    quic_id(take_bytes(data, mut at, length)?)
+}
+
+/// The answer to a packet of a version that is not spoken here: the one that is.
+priv fn put_negotiation(mut out: std.bytes.Bytes, head: PacketHead) {
+    out.push_byte(0xC0)
+    out.push_u32_be(0)
+    out.push_byte(head.from.length)
+    put_quic_id(mut out, head.from)
+    out.push_byte(head.to.length)
+    put_quic_id(mut out, head.to)
+    out.push_u32_be(QUIC_VERSION)
+}
+
+/// What one side says of itself in the handshake: transport parameters (RFC 9000, section 18.2, and
+/// RFC 9221), with the values of those left out.
+@derive(Copy)
+priv struct QuicTerms {
+    /// Which connection this is, so that nobody between can swap it.
+    original: Option<QuicId> = .None
+    source: Option<QuicId> = .None
+    retried: Option<QuicId> = .None
+    reset_token: Option<[u8; 16]> = .None
+    /// Milliseconds; 0 for never.
+    idle: u64 = 0
+    /// The largest datagram taken.
+    payload: u64 = 65_527
+    /// How much may be sent, in all and on a stream, before it is allowed more.
+    data: u64 = 0
+    data_ours: u64 = 0
+    data_theirs: u64 = 0
+    data_one_way: u64 = 0
+    streams: u64 = 0
+    streams_one_way: u64 = 0
+    /// Acknowledgements count time in units of 2 to this many microseconds, and come at most so many
+    /// milliseconds late.
+    ack_exponent: u64 = 3
+    ack_delay: u64 = 25
+    /// The largest DATAGRAM frame taken; 0 for none.
+    datagram: u64 = 0
+    /// How many of the other side's names are kept at once.
+    names: u64 = 2
+}
+
+priv const TERM_ORIGINAL: u64 = 0x00
+priv const TERM_IDLE: u64 = 0x01
+priv const TERM_RESET_TOKEN: u64 = 0x02
+priv const TERM_PAYLOAD: u64 = 0x03
+priv const TERM_DATA: u64 = 0x04
+priv const TERM_DATA_OURS: u64 = 0x05
+priv const TERM_DATA_THEIRS: u64 = 0x06
+priv const TERM_DATA_ONE_WAY: u64 = 0x07
+priv const TERM_STREAMS: u64 = 0x08
+priv const TERM_STREAMS_ONE_WAY: u64 = 0x09
+priv const TERM_ACK_EXPONENT: u64 = 0x0A
+priv const TERM_ACK_DELAY: u64 = 0x0B
+priv const TERM_STAYS: u64 = 0x0C
+priv const TERM_PREFERRED: u64 = 0x0D
+priv const TERM_IDS: u64 = 0x0E
+priv const TERM_SOURCE: u64 = 0x0F
+priv const TERM_RETRIED: u64 = 0x10
+priv const TERM_DATAGRAM: u64 = 0x20
+
+priv fn put_terms(mut out: std.bytes.Bytes, terms: QuicTerms) {
+    let numbers = [
+        (TERM_IDLE, terms.idle), (TERM_PAYLOAD, terms.payload), (TERM_DATA, terms.data),
+        (TERM_DATA_OURS, terms.data_ours), (TERM_DATA_THEIRS, terms.data_theirs),
+        (TERM_DATA_ONE_WAY, terms.data_one_way), (TERM_STREAMS, terms.streams),
+        (TERM_STREAMS_ONE_WAY, terms.streams_one_way), (TERM_ACK_EXPONENT, terms.ack_exponent),
+        (TERM_ACK_DELAY, terms.ack_delay), (TERM_DATAGRAM, terms.datagram),
+        (TERM_IDS, terms.names),
+    ]
+    for (name, value) in numbers {
+        put_varint(mut out, name)
+        put_varint(mut out, varint_length(value))
+        put_varint(mut out, value)
+    }
+    for (name, id) in [(TERM_ORIGINAL, terms.original), (TERM_SOURCE, terms.source), (TERM_RETRIED, terms.retried)] {
+        if id is .Some(id) {
+            put_varint(mut out, name)
+            put_varint(mut out, id.length.to_u64())
+            put_quic_id(mut out, id)
+        }
+    }
+    if terms.reset_token is .Some(token) {
+        put_varint(mut out, TERM_RESET_TOKEN)
+        put_varint(mut out, 16)
+        out.push_bytes(token)
+    }
+}
+
+/// What the other side says of itself. Some of it only a server may say.
+priv fn take_terms(data: [u8], is_from_client: bool) -> QuicTerms fails { QuicFault } {
+    try { take_terms_loosely(data, is_from_client)? } catch {
+        QuicFault { .. } => fail QuicFault { code: TRANSPORT_PARAMETER_ERROR },
+    }
+}
+
+priv fn take_terms_loosely(data: [u8], is_from_client: bool) -> QuicTerms fails { QuicFault } {
+    let terms = QuicTerms {}
+    let wrong = QuicFault { code: TRANSPORT_PARAMETER_ERROR }
+    // Said twice is wrong; those that are not known are only counted.
+    let said: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let name = take_varint(data, mut at)?
+        let length = take_varint(data, mut at)?
+        let value = take_bytes(data, mut at, length)?
+        if name < 0x40 {
+            if said >> name & 1 == 1 { fail wrong }
+            said = said | (1u64 << name)
+        }
+        match name {
+            TERM_ORIGINAL | TERM_RETRIED | TERM_RESET_TOKEN | TERM_PREFERRED if is_from_client => fail wrong,
+            TERM_ORIGINAL | TERM_RETRIED | TERM_SOURCE => {
+                if value.len() > 20 { fail wrong }
+                let id: Option<QuicId> = .Some(quic_id(value))
+                if name == TERM_ORIGINAL {
+                    terms.original = id
+                } else if name == TERM_SOURCE {
+                    terms.source = id
+                } else {
+                    terms.retried = id
+                }
+            },
+            TERM_RESET_TOKEN => {
+                if value.len() != 16 { fail wrong }
+                let token: [u8; 16] = [0; 16]
+                for i in 0..16u64 { token[i] = value[i] }
+                terms.reset_token = .Some(token)
+            },
+            TERM_STAYS => if value.len() != 0 { fail wrong },
+            TERM_IDLE => terms.idle = take_term(value)?,
+            TERM_PAYLOAD => { terms.payload = take_term(value)?; if terms.payload < QUIC_LEAST { fail wrong } },
+            TERM_DATA => terms.data = take_term(value)?,
+            TERM_DATA_OURS => terms.data_ours = take_term(value)?,
+            TERM_DATA_THEIRS => terms.data_theirs = take_term(value)?,
+            TERM_DATA_ONE_WAY => terms.data_one_way = take_term(value)?,
+            TERM_STREAMS => { terms.streams = take_term(value)?; if terms.streams > MOST_STREAMS { fail wrong } },
+            TERM_STREAMS_ONE_WAY => {
+                terms.streams_one_way = take_term(value)?
+                if terms.streams_one_way > MOST_STREAMS { fail wrong }
+            },
+            TERM_ACK_EXPONENT => { terms.ack_exponent = take_term(value)?; if terms.ack_exponent > 20 { fail wrong } },
+            TERM_ACK_DELAY => { terms.ack_delay = take_term(value)?; if terms.ack_delay >= 16_384 { fail wrong } },
+            TERM_IDS => { terms.names = take_term(value)?; if terms.names < 2 { fail wrong } },
+            TERM_DATAGRAM => terms.datagram = take_term(value)?,
+            _ => {},
+        }
+    }
+    terms
+}
+
+/// No stream has a number past this.
+priv const MOST_STREAMS: u64 = 1u64 << 60
+
+/// A parameter that is one number and nothing after it.
+priv fn take_term(value: [u8]) -> u64 fails { QuicFault } {
+    let at: u64 = 0
+    let number = take_varint(value, mut at)?
+    if at != value.len() { fail QuicFault { code: TRANSPORT_PARAMETER_ERROR } }
+    number
+}

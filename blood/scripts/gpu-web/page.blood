@@ -1,0 +1,258 @@
+/// The check of `ig.gpu` in a browser: carries out one of everything, reads it back, and draws a
+/// frame at a time to a canvas. `build.sh` makes the page of it.
+namespace page
+
+/// What `frame` has found to work so far, as bits.
+const COMPUTED: u32 = 1
+const DRAWN: u32 = 2
+const SCOPED: u32 = 4
+const COMPILED: u32 = 8
+const SHOWN: u32 = 16
+const TIMED: u32 = 32
+
+const WGSL: str = """
+@group(0) @binding(0) var<storage, read_write> values: array<u32>;
+@group(0) @binding(1) var<uniform> plus: vec4u;
+@compute @workgroup_size(4)
+fn double(@builtin(global_invocation_id) id: vec3u) { values[id.x] = values[id.x] * 2u + plus.x; }
+
+struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f }
+@vertex
+fn vertex(@location(0) corner: vec2f, @location(1) offset: vec2f, @location(2) color: vec4f) -> Out {
+    return Out(vec4f(corner + offset, 0.5, 1.0), color);
+}
+@fragment
+fn flat_color(in: Out) -> @location(0) vec4f { return in.color; }
+
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var picture_sampler: sampler;
+@vertex
+fn cover(@builtin(vertex_index) i: u32) -> Out {
+    let at = vec2f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0);
+    return Out(vec4f(at, 0.0, 1.0), vec4f(at * vec2f(0.5, -0.5) + 0.5, 0.0, 1.0));
+}
+@fragment
+fn sampled(in: Out) -> @location(0) vec4f { return textureSample(picture, picture_sampler, in.color.xy); }
+"""
+
+@derive(Copy, ig.gpu.Packed)
+struct Tile { offset: ig.math.Vec2, color: [u8; 4] }
+
+struct State {
+    gpu: ig.gpu.Gpu
+    surface: ig.gpu.Surface
+    show: ig.gpu.RenderPipeline
+    shown: ig.gpu.BindGroup
+    numbers: ig.gpu.Readback
+    pixels: ig.gpu.Readback
+    times: Option<ig.gpu.Readback>
+    broken: ig.gpu.Scope
+    works: u32
+}
+
+/// Opens the device and asks for everything; 0 if there is no device.
+@export("open_page")
+pub fn open_page(width: u32, height: u32) -> u64 {
+    provide { ig.gpu.Driver } {
+        let instance = ig.gpu.start(.{}) ?? { return 0 }
+        let adapter = instance.best() ?? { return 0 }
+        let gpu = instance.open(adapter) ?? { return 0 }
+        std.hot.box_new<State>(prepare(move gpu, width, height))
+    }
+}
+
+/// Draws a frame and returns what works.
+@export("draw_page")
+pub fn draw_page(handle: u64) -> u32 {
+    let .Some(state) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move state) }
+    provide { ig.gpu.Driver } { draw(mut state) }
+    state.works
+}
+
+/// What went wrong so far, and on what: UTF-8 into `out`, whose length it returns.
+@export("read_page")
+pub fn read_page(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(state) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move state) }
+    let said = "${state.gpu.info.name} (${state.gpu.info.driver})"
+    for feature in std.Variants.values<ig.gpu.Feature>() {
+        if state.gpu.has(feature) { said = "$said ${feature.name()}" }
+    }
+    for fault in state.gpu.faults { said = "$said\n${fault.count}x ${fault.message}" }
+    if state.gpu.lost is .Some(why) { said = "$said\nlost: $why" }
+    let bytes: [u8] = said
+    let count = std.num.min(bytes.len(), out.len())
+    for i in 0..count { out[i] = bytes[i] }
+    count.to_u32()
+}
+
+fn prepare(move gpu: ig.gpu.Gpu, width: u32, height: u32) -> State needs { ig.gpu.Driver } {
+    let surface = gpu.create_surface(.Canvas { name: "screen" })
+    let format = gpu.surface_formats(surface)[0]
+    gpu.configure(surface, .{ width, height, format })
+    let shader = gpu.create_shader(.{ label: "page", wgsl: WGSL })
+
+    // Numbers, doubled by a compute shader, plus an offset taken at the second of two uniforms.
+    let usage = ig.gpu.BufferUsage.STORAGE | ig.gpu.BufferUsage.COPY_SRC
+    let numbers = gpu.create_buffer_of("numbers", usage, [1u32, 2, 3, 4])
+    let plus = gpu.create_buffer(.{ size: 512, usage: ig.gpu.BufferUsage.UNIFORM | ig.gpu.BufferUsage.COPY_DST })
+    gpu.write_buffer(plus, 256, [10u32, 0, 0, 0])
+    let compute_layout = gpu.create_bind_group_layout(.{ entries: [
+        .{ binding: 0, stages: ig.gpu.ShaderStage.COMPUTE, kind: ig.gpu.BindingKind.STORAGE }
+        .{ binding: 1, stages: ig.gpu.ShaderStage.COMPUTE, kind: ig.gpu.BindingKind.UNIFORM_DYNAMIC }
+    ] })
+    let double = gpu.create_compute_pipeline(.{
+        layout: gpu.create_pipeline_layout(.{ groups: [compute_layout] }), entry: .{ shader, name: "double" }
+    })
+    let doubled = gpu.create_bind_group(.{ layout: compute_layout, entries: [
+        .{ binding: 0, resource: numbers.whole() }
+        .{ binding: 1, resource: plus.range(0, 16) }
+    ] })
+
+    // Two of the four quarters of a picture, multisampled, from a bundle and an indirect draw.
+    let picture = gpu.create_texture(.{
+        width: 64, height: 64, format: .Rgba8Unorm
+        usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | ig.gpu.TextureUsage.TEXTURE_BINDING
+            | ig.gpu.TextureUsage.COPY_SRC
+    })
+    let picture_view = gpu.create_view(picture)
+    let samples = gpu.create_texture(.{
+        width: 64, height: 64, samples: 4, format: .Rgba8Unorm
+        usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | ig.gpu.TextureUsage.TRANSIENT_ATTACHMENT
+    })
+    let depth = gpu.create_texture(.{
+        width: 64, height: 64, samples: 4, format: .Depth32Float, usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT
+    })
+    let tiles = gpu.create_render_pipeline(.{
+        layout: gpu.create_pipeline_layout(.{ groups: [] })
+        vertex: .{ shader, name: "vertex" }
+        fragment: .Some(.{ shader, name: "flat_color" })
+        buffers: [
+            ig.gpu.VertexLayout.packed(.Vertex, 0, [.Float32x2])
+            ig.gpu.VertexLayout.packed(.Instance, 1, [.Float32x2, .Unorm8x4])
+        ]
+        targets: [.{ format: .Rgba8Unorm, blend: .Some(ig.gpu.Blend.PREMULTIPLIED) }]
+        depth: .Some(.{ format: .Depth32Float, compare: .Less })
+        samples: 4
+        cull: .Back
+    })
+    let square = [-1.0f32, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0]
+    let corners = gpu.create_buffer_of("corners", ig.gpu.BufferUsage.VERTEX, square)
+    let indices = gpu.create_buffer_of("indices", ig.gpu.BufferUsage.INDEX, [0u16, 1, 2, 0, 2, 3])
+    let places = gpu.create_buffer_of("places", ig.gpu.BufferUsage.VERTEX, [
+        Tile { offset: .{}, color: [255, 0, 0, 255] }, Tile { offset: .{ x: 1.0, y: 1.0 }, color: [0, 0, 255, 255] }
+    ])
+    let arguments = gpu.create_buffer_of("arguments", ig.gpu.BufferUsage.INDIRECT, [6u32, 1, 0, 0, 0])
+    let bundled = gpu.begin_bundle(.{ color: [.Rgba8Unorm], depth: .Some(.Depth32Float), samples: 4 })
+    bundled.set_pipeline(tiles)
+    bundled.set_vertex_buffer(0, corners)
+    bundled.set_vertex_buffer(1, places, 12)
+    bundled.set_index_buffer(indices, .Uint16)
+    bundled.draw_indexed(6)
+    let bundle = gpu.end_bundle(move bundled)
+
+    let usage = ig.gpu.BufferUsage.MAP_READ | ig.gpu.BufferUsage.COPY_DST
+    let numbers_back = gpu.create_buffer(.{ size: 16, usage })
+    let times_back = gpu.create_buffer(.{ size: 16, usage })
+    let pixels_back = gpu.create_buffer(.{ size: 256 * 64, usage })
+    let clock: Option<ig.gpu.QuerySet> = .None
+    if gpu.has(.TimestampQuery) { clock = .Some(gpu.create_query_set("clock", 2)) }
+    let encoder = gpu.encoder("once")
+    let computing = encoder.compute_pass(.{ label: "double" })
+    computing.set_pipeline(double)
+    computing.set_bind_group_at(0, doubled, [256])
+    computing.dispatch(1)
+    computing.end(mut encoder)
+    encoder.copy_buffer(numbers, 0, numbers_back, 0, 16)
+    let drawing = encoder.render_pass(.{
+        label: "tiles"
+        color: [.{
+            view: gpu.create_view(samples), resolve: .Some(picture_view)
+            load: .Clear(.{ g: 1.0, a: 1.0 }), store: false
+        }]
+        depth: .Some(.{ view: gpu.create_view(depth), store: false })
+        timestamps: if clock is .Some(set) { .Some(.{ set, begin: .Some(0), end: .Some(1) }) } else { .None }
+    })
+    drawing.execute_bundles([bundle])
+    drawing.set_pipeline(tiles)
+    drawing.set_vertex_buffer(0, corners)
+    drawing.set_vertex_buffer(1, places)
+    drawing.set_index_buffer(indices, .Uint16)
+    drawing.draw_indexed_indirect(arguments, 0)
+    drawing.end(mut encoder)
+    encoder.copy_texture_to_buffer(
+        .{ texture: picture }, pixels_back, .{ bytes_per_row: 256 }, .{ width: 64, height: 64 },
+    )
+    let usage = ig.gpu.BufferUsage.QUERY_RESOLVE | ig.gpu.BufferUsage.COPY_SRC
+    let resolved = gpu.create_buffer(.{ size: 16, usage })
+    if clock is .Some(set) {
+        encoder.resolve_queries(set, 0, 2, resolved)
+        encoder.copy_buffer(resolved, 0, times_back, 0, 16)
+    }
+    gpu.submit(move encoder)
+
+    // The picture on the canvas, with a pipeline that compiles beside the frames.
+    let show_layout = gpu.create_bind_group_layout(.{ entries: [
+        .{ binding: 0, stages: ig.gpu.ShaderStage.FRAGMENT, kind: ig.gpu.BindingKind.texture(.Float, .D2) }
+        .{ binding: 1, stages: ig.gpu.ShaderStage.FRAGMENT, kind: .Sampler(.Filtering) }
+    ] })
+    let show = gpu.create_render_pipeline(.{
+        label: "show"
+        layout: gpu.create_pipeline_layout(.{ groups: [show_layout] })
+        vertex: .{ shader, name: "cover" }
+        fragment: .Some(.{ shader, name: "sampled" })
+        targets: [.{ format }]
+        ahead: true
+    })
+    let sampler = gpu.create_sampler(.{ mag: .Linear, min: .Linear })
+    let shown = gpu.create_bind_group(.{ layout: show_layout, entries: [
+        .{ binding: 0, resource: .View(picture_view) }, .{ binding: 1, resource: .Sampler(sampler) }
+    ] })
+
+    gpu.push_error_scope()
+    let _ = gpu.create_shader(.{ label: "broken", wgsl: "fn broken() { let a: u32 = 1.5; }" })
+    let broken = gpu.pop_error_scope()
+    let times: Option<ig.gpu.Readback> = .None
+    if clock is .Some(_) { times = .Some(gpu.read_buffer(times_back, 0, 16)) }
+    let numbers = gpu.read_buffer(numbers_back, 0, 16)
+    let pixels = gpu.read_buffer(pixels_back, 0, 256 * 64)
+    State { gpu, surface, show, shown, numbers, pixels, times, broken, works: 0 }
+}
+
+fn draw(mut state: State) needs { ig.gpu.Driver } {
+    if state.gpu.acquire(state.surface) is .Ready {
+        let view = state.gpu.surface_view(state.surface)
+        let encoder = state.gpu.encoder("frame")
+        let pass = encoder.render_pass(.{ label: "show", color: [.{ view }] })
+        pass.set_pipeline(state.show)
+        pass.set_bind_group(0, state.shown)
+        pass.draw(3)
+        pass.end(mut encoder)
+        state.gpu.submit(move encoder)
+        state.gpu.present(state.surface)
+        state.works |= SHOWN
+    }
+    state.gpu.flush()
+    if state.gpu.pipeline_ready(state.show) is .Some(_) { state.works |= COMPILED }
+    if state.gpu.scope_state(state.broken) is .Failed { state.works |= SCOPED }
+    if state.gpu.read_state(state.numbers) is .Ready {
+        let bytes = state.gpu.read_bytes(state.numbers)
+        // Twice 1, 2, 3 and 4, and ten more.
+        if bytes[0] == 12 && bytes[4] == 14 && bytes[8] == 16 && bytes[12] == 18 { state.works |= COMPUTED }
+    }
+    if state.gpu.read_state(state.pixels) is .Ready {
+        // Red below on the left, blue above on the right, the rest as it was cleared.
+        let bytes = state.gpu.read_bytes(state.pixels)
+        let red = at(bytes, 16, 48) == [255u8, 0, 0, 255]
+        let blue = at(bytes, 48, 16) == [0u8, 0, 255, 255]
+        let green = at(bytes, 16, 16) == [0u8, 255, 0, 255] && at(bytes, 48, 48) == [0u8, 255, 0, 255]
+        if red && blue && green { state.works |= DRAWN }
+    }
+    if state.times is .Some(times) && state.gpu.read_state(times) is .Ready { state.works |= TIMED }
+}
+
+fn at(pixels: [u8], x: u64, y: u64) -> [u8; 4] {
+    let i = y * 256 + x * 4
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}

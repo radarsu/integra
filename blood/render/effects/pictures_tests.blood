@@ -1,0 +1,502 @@
+/// Every pass of the effects and overlays over a small stage is what the Rust draws, and what the frame decided on
+/// the CPU for it is what the Rust decides.
+///
+/// `golden/effects_<name>.bin` is a count of sections, then each its size and bytes (`oracle/render`,
+/// `probe/effects.rs`): the views, the scene's block, the picture's, the decals', the soft sprites' runs, every
+/// kind's depths, what the fill budget did, and the 80x60 picture. What is shown is `made_tests.blood`'s. Run on the
+/// software renderer: `gpu-run --cpu -- blood test render/effects/pictures_tests.blood`.
+namespace ig.render
+
+priv const STAGE_SIZE: Size = Size { width: 80, height: 60 }
+
+/// A golden file's sections, in order.
+priv struct Shot { name: str, bytes: Vec<u8>, starts: Vec<u64> }
+
+priv fn shot(name: str) -> Shot needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("render/golden/effects_${name}.bin") ?? []
+    let starts: Vec<u64> = []
+    let at: u64 = 4
+    for _ in 0..std.bytes.load_u32_le(bytes, 0) {
+        starts.push(at)
+        at += 4 + std.bytes.load_u32_le(bytes, at).to_u64()
+    }
+    Shot { name: name.clone(), bytes, starts }
+}
+
+pub fn Shot.section(s: Shot, i: u64) -> [u8] {
+    let at = s.starts[i]
+    s.bytes[at + 4..at + 4 + std.bytes.load_u32_le(s.bytes, at).to_u64()]
+}
+
+/// The renderer's part under a stage: its blocks, its targets, one mesh to draw.
+pub struct OverlayStage {
+    core: Core
+    uniforms: Uniforms
+    baked: Baked
+    weatherings: Weatherings
+    targets: Targets
+    held: Held = Held {}
+    picture: Tex
+    overlays: Overlays
+    profiler: Profiler
+    mesh: Geometry
+    instance: InstanceBuffer
+}
+
+priv fn overlay_stage(settings: Settings, switches: Switches = Switches {}) -> OverlayStage
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let core = test_core(.{ settings, switches })?
+    let uniforms = Uniforms.new(mut core)
+    let baked = Baked.new(mut core)
+    let weatherings = Weatherings.new(mut core)
+    let targets = Targets.new(mut core, uniforms, STAGE_SIZE)
+    let held = Held {}
+    let copied = ig.gpu.TextureUsage.COPY_SRC
+    let picture = held.target(mut core, "picture", STAGE_SIZE, IMAGE_FORMAT, copied)
+    let overlays = Overlays.new(mut core, uniforms, targets)
+    let library = made_library()
+    overlays.vfx.store.upload(mut core, .{
+        size: 32, layers: .Rgba8(library.layers), books: library.books, ramps: library.ramps
+    })
+    let (vertices, indices) = made_stage()
+    let packed: Vec<u8> = Vec.filled(vertices.len() * PACKED_VERTEX, 0u8)
+    pack_vertices(vertices, mut packed)
+    let mesh = Geometry.new(mut core, "stage", packed, indices)
+    let instance = InstanceBuffer.new<MeshInstance>(mut core, "instances")
+    let _ = instance.upload(mut core, [MeshInstance {
+        tint: ig.math.Vec3.ONE, gloss: 0.2
+    }])
+    let profiler = Profiler.new(mut core, false)
+    OverlayStage { core, uniforms, baked, weatherings, targets, held, picture, overlays, profiler, mesh, instance }
+}
+
+/// Prepares `frame` for the camera of the golden's views.
+pub fn OverlayStage.prepare(
+    mut s: OverlayStage, frame: Frame, tags: [u32], golden: Shot, mut scene: SceneUniform
+) -> FillStats {
+    let view_proj = mat4_from(golden.section(0))
+    let view = frame.camera.view(STAGE_SIZE.width.to_f32() / STAGE_SIZE.height.to_f32())
+    let frustum = Frustum.of(view_proj)
+    if frame.vfx is .Some(vfx) {
+        s.overlays.shatter.prepare(mut s.core, vfx.shattered, 1, |_, at, radius| frustum.sees(at, radius))
+    }
+    s.overlays.prepare(
+        mut s.core, s.targets, frame, tags, view, view_proj, |at, radius| frustum.sees(at, radius), .None, mut scene
+    )
+}
+
+priv fn mat4_from(bytes: [u8]) -> ig.math.Mat4 {
+    let v: [ig.math.Vec4; 4] = [ig.math.Vec4 {}; 4]
+    for k in 0..4 {
+        let f: [f32; 4] = [0.0; 4]
+        for i in 0..4 { f[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, k * 16 + i * 4)) }
+        v[k] = vec4(f[0], f[1], f[2], f[3])
+    }
+    ig.math.Mat4 { x: v[0], y: v[1], z: v[2], w: v[3] }
+}
+
+/// What the frame decided on the CPU is what the golden says: the block's veil, the decals' block, the half-size view,
+/// the runs, the depths and what the fill budget did.
+pub fn OverlayStage.check(s: OverlayStage, golden: Shot, scene: SceneUniform, fill: FillStats)
+    needs { std.r#test.Asserts } {
+    // What of the block this part fills in, by the bytes that move with it.
+    let marked = SceneUniform { veil: vec4(1.0, 1.0, 1.0, 1.0), caster_info: vec4(1.0, 1.0, 1.0, 1.0) }
+    let got = block_bytes(scene)
+    let plain = block_bytes(SceneUniform {})
+    let ours = block_bytes(marked)
+    let of_scene = golden.section(1)
+    let wrong: u64 = 0
+    for i in 0..got.len() { if ours[i] != plain[i] && got[i] != of_scene[i] { wrong += 1 } }
+    assert wrong == 0
+    let decals = golden.section(3)
+    if decals.len() > 0 { assert s.overlays.decals.block.bytes == decals }
+
+    let runs: Vec<u32> = []
+    for run in s.overlays.order.runs {
+        runs.push(run.kind.index().to_u32())
+        runs.push(run.start)
+        runs.push(run.count)
+    }
+    std.r#test.assert_eq_str("runs", "${words_of(golden.section(4))}", "${runs}")
+    let depths: Vec<u32> = []
+    for list in s.overlays.order.depths {
+        depths.push(list.len().to_u32())
+        for d in list { depths.push(d.to_bits()) }
+    }
+    assert words_of(golden.section(5)) == depths
+    let whole = [fill.whole, fill.screens, fill.drawn, fill.kept]
+    let want = words_of(golden.section(6))
+    let counts = [fill.sprites, fill.hidden, fill.thinned]
+    for k in 0..3 { assert std.f32.from_bits(want[k]) == counts[k].to_f32() }
+    for k in 0..4 { assert want[3 + k] == whole[k].to_bits() }
+}
+
+priv fn block_bytes<T: ig.gpu.Packed>(value: T) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(ig.gpu.Packed.size<T>(), 0u8)
+    let _ = ig.gpu.Packed.put(value, mut bytes, 0)
+    bytes
+}
+
+priv fn words_of(bytes: [u8]) -> Vec<u32> { [std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4] }
+
+/// The picture of what was prepared, drawn from the emitters to the interface's `quads`.
+pub fn OverlayStage.picture_of(mut s: OverlayStage, golden: Shot, quads: [ig.ui.Quad]) -> Vec<u8>
+    needs { ig.gpu.Driver } {
+    let views = golden.section(0)
+    s.uniforms.views.write_all(mut s.core, 0, views)
+    s.uniforms.scene.write_all(mut s.core, 0, golden.section(1))
+    s.uniforms.post.write_all(mut s.core, 0, golden.section(2))
+    let clear = golden.name != "soft" && golden.name != "tight"
+    let entries: Vec<ig.gpu.BindEntry> = []
+    s.uniforms.bind(mut entries)
+    s.baked.bind(mut entries)
+    entries.push(buffer_at(7, s.weatherings.buffer.buffer))
+    s.overlays.bind(mut entries)
+    let scene = s.core.scene_group("scene", entries)
+    let encoder = s.core.gpu.encoder("frame")
+    s.overlays.encode_emitters(mut s.core, mut encoder, mut s.profiler)
+    let plan = s.overlays.plan
+    let more = plan.half != .None || plan.distort
+    let color = s.targets.scene_color(.Clear(.{ a: 1.0 }))
+    color.store = color.store || more
+    let depth = s.targets.depth.view
+    let pass = encoder.render_pass(.{
+        label: "scene", color: [color], depth: .Some(.{ view: depth, load: .Clear(DEPTH_CLEAR) })
+    })
+    pass.set_bind_group_at(0, scene, [view_offset(0)])
+    let bound = Bound {}
+    if s.core.pipe(if clear { .MeshClear } else { .MeshMain }) is .Some(pipeline) { bound.pipeline(mut pass, pipeline) }
+    s.mesh.bind(mut pass)
+    bound.vertices(mut pass, 1, s.instance.buffer)
+    pass.draw_indexed(s.mesh.count)
+    bound = Bound {}
+    s.overlays.shatter.draw(mut s.core, mut pass, mut bound, mut s.profiler, .Scene, 0)
+    if s.core.pipe(.SkyClear) is .Some(pipeline) { bound.pipeline(mut pass, pipeline) }
+    pass.draw(3)
+    s.overlays.draw_patches(mut s.core, mut pass, mut bound, mut s.profiler)
+    s.overlays.draw_soft(mut s.core, mut pass, mut bound, mut s.profiler)
+    if plan.half == .None { s.overlays.draw_guides(mut s.core, mut pass, mut bound, mut s.profiler) }
+    pass.end(mut encoder)
+    if plan.half != .None {
+        s.overlays.encode_half(mut s.core, mut encoder, mut s.profiler, s.targets, scene, s.targets.hdr.view)
+        let after = s.targets.scene_color(.Load)
+        after.store = after.store || plan.distort
+        let over = encoder.render_pass(.{
+            label: "soft after", color: [after], depth: .Some(.{ view: depth, load: .Load })
+        })
+        over.set_bind_group_at(0, scene, [view_offset(0)])
+        let bound = Bound {}
+        s.overlays.draw_soft_after(mut s.core, mut over, mut bound, mut s.profiler)
+        s.overlays.draw_guides(mut s.core, mut over, mut bound, mut s.profiler)
+        over.end(mut encoder)
+    }
+    s.overlays.encode_distortion(mut s.core, mut encoder, mut s.profiler, s.targets, scene, true)
+    if plan.tags && s.overlays.targets.tags is .Some(tags) {
+        let bare: Vec<ig.gpu.BindEntry> = []
+        s.uniforms.bind(mut bare)
+        s.baked.bind(mut bare)
+        let bare_group = s.core.group("scene depth", .SceneDepth, depth_entries(bare))
+        let pass = tags.open(mut encoder, mut s.profiler, bare_group)
+        let bound = Bound {}
+        s.overlays.guides.draw_tags(mut s.core, mut pass, mut bound, mut s.profiler)
+        pass.end(mut encoder)
+    }
+    let composite = s.core.pipelines.output(mut s.core.gpu, .CompositeStill, IMAGE_FORMAT)
+    full_screen(mut encoder, "composite", s.picture.view, composite, s.targets.composite, .None, .None)
+    s.overlays.interface.encode_layers(
+        mut s.core, mut encoder, mut s.profiler, s.targets, s.picture.texture, quads
+    )
+    s.overlays.interface.encode(
+        mut s.core, mut encoder, mut s.profiler, s.picture.view, IMAGE_FORMAT, STAGE_SIZE, quads
+    )
+    s.core.gpu.submit(move encoder)
+    s.core.texels_of(s.picture.texture)
+}
+
+/// `drawn` is the golden's picture, to within a step of 255.
+priv fn check_picture(golden: Shot, drawn: [u8]) needs { std.r#test.Asserts } {
+    let want = golden.section(7)
+    assert drawn.len() == want.len()
+    let worst: u64 = 0
+    let apart: u64 = 0
+    for i in 0..drawn.len() {
+        let off = drawn[i].to_i32() - want[i].to_i32()
+        worst = std.num.max(worst, std.num.max(off, -off).to_u64())
+        if std.num.max(off, -off) > 1 { apart += 1 }
+    }
+    let far = ""
+    if worst > 1 { far = "${apart} of ${drawn.len()} values lie more than 1 apart, by ${worst} at most" }
+    std.r#test.assert_eq_str(golden.name, far, "")
+}
+
+/// Those a depth-only pass binds.
+priv fn depth_entries(all: [ig.gpu.BindEntry]) -> Vec<ig.gpu.BindEntry> {
+    let out: Vec<ig.gpu.BindEntry> = []
+    for wanted in Group.SceneDepth.entries(.High, .{}) {
+        for entry in all { if entry.binding == wanted.binding { out.push(entry) } }
+    }
+    out
+}
+
+/// What a picture shows over the stage in the studio's light, at 1.5 seconds.
+@derive(Copy)
+priv struct StageShow {
+    particles: [Particle]
+    effects: Option<Effects>
+    vfx: Option<Vfx>
+    guides: Guides
+    tags: [u32]
+    quads: [ig.ui.Quad]
+}
+
+/// It prepared as the golden is and drawn: held to what the golden's frame decided on the CPU where `held`.
+pub fn OverlayStage.look(mut s: OverlayStage, golden: Shot, shown: StageShow, held: bool = false) -> Vec<u8>
+    needs { ig.gpu.Driver, std.r#test.Asserts } {
+    let scene = SceneUniform {}
+    let frame = Frame {
+        camera: MADE_CAMERA, lighting: Lighting.studio(), time: 1.5, meshes: [], instances: [], blades: .{ fields: [] }
+        boxes: [], box_sets: [], spheres: [], models: [], particles: shown.particles, guides: shown.guides
+        effects: shown.effects, vfx: shown.vfx, ui: [], model_tags: [], guide_tags: []
+    }
+    let fill = s.prepare(frame, shown.tags, golden, mut scene)
+    if held { s.check(golden, scene, fill) }
+    s.picture_of(golden, shown.quads)
+}
+
+/// `vfx` alone, prepared and drawn so.
+pub fn OverlayStage.look_vfx(mut s: OverlayStage, golden: Shot, vfx: Vfx, held: bool = false) -> Vec<u8>
+    needs { ig.gpu.Driver, std.r#test.Asserts } {
+    s.look(golden, .{
+        particles: [], effects: .None, vfx: .Some(vfx), guides: .{ vertices: [], indices: [] }, tags: [], quads: []
+    }, held)
+}
+
+/// It prepared and drawn, against the golden `name`.
+pub fn OverlayStage.shoot(mut s: OverlayStage, name: str, shown: StageShow)
+    needs { ig.gpu.Driver, std.sys.Fs, std.r#test.Asserts } {
+    let golden = shot(name)
+    check_picture(golden, s.look(golden, shown, true))
+}
+
+/// What every picture is made of: drawn from the one generator, in the oracle's order.
+priv struct Made {
+    particles: Vec<Particle>
+    effects: Vec<EffectParticle>
+    patches: Vec<Patch>
+    sprites: Vec<VfxSprite>
+    ribbons: Vec<VfxRibbon>
+    points: Vec<RibbonPoint>
+    meshes: Vec<VfxMesh>
+    rows: Vec<VfxRow>
+    emitters: Vec<VfxEmitter>
+    volumes: Vec<VfxVolume>
+    kept: Vec<Decal>
+    decals: Vec<Decal>
+}
+
+priv fn all_made() -> Made {
+    let r = Lcg { state: 31 }
+    let particles = made_particles(mut r)
+    let effects = made_effect_particles(mut r)
+    let patches = made_patches(mut r)
+    let sprites = made_sprites(mut r)
+    let (ribbons, points) = made_ribbons(mut r)
+    let meshes = made_meshes(mut r)
+    let rows = made_rows(mut r)
+    let emitters = made_emitters(mut r)
+    let volumes = made_volumes(mut r)
+    let kept = made_decals(mut r, 14)
+    let decals = made_decals(mut r, 22)
+    Made { particles, effects, patches, sprites, ribbons, points, meshes, rows, emitters, volumes, kept, decals }
+}
+
+pub fn OverlayStage.close(move s: OverlayStage) needs { ig.gpu.Driver, std.r#test.Asserts } {
+    let OverlayStage { core, .. } = move s
+    close_core(move core)
+}
+
+/// `vfx` alone over the stage.
+pub fn OverlayStage.shoot_vfx(mut s: OverlayStage, name: str, vfx: Vfx)
+    needs { ig.gpu.Driver, std.sys.Fs, std.r#test.Asserts } {
+    let golden = shot(name)
+    check_picture(golden, s.look_vfx(golden, vfx, true))
+}
+
+test "the soft sprites, the flipbooks, the ribbons and the decals are drawn as the rust draws them" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let m = all_made()
+        let s = overlay_stage(plain_settings())?
+        let veil = Veil { color: .{ x: 0.3, y: 0.35, z: 0.4 }, density: 0.03 }
+        let effects = Effects {
+            particles: m.effects, patches: m.patches, lights: [], lamps: [], veil: .Some(veil), burns: .None
+        }
+        s.shoot("soft", .{
+            particles: m.particles, effects: .Some(effects), vfx: .None, guides: .{ vertices: [], indices: [] }
+            tags: [], quads: []
+        })
+        s.shoot_vfx("vfx", .{
+            sprites: m.sprites, ribbons: m.ribbons, points: m.points, meshes: m.meshes
+            materials: made_materials(false), fog: [], emitters: [], rows: [], volumes: [], decals: [], shattered: []
+        })
+        s.shoot_vfx("emitters", .{
+            sprites: m.sprites[0..9], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: m.emitters
+            rows: m.rows, volumes: [], decals: [], shattered: []
+        })
+        // On a slab of ground, whole: the plain stage shows none.
+        let _ = s.overlays.decals.add(m.kept)
+        let slab = made_broken(.{ x: -3.0, y: -0.3, z: -2.4 }, .{ x: 3.0, y: 0.02, z: 2.4 }, 5, 3)
+        let mesh = s.overlays.shatter.upload(mut s.core, slab, .Ground)
+        let still = Launch {
+            at: ig.math.Vec3.ZERO, impact: ig.math.Vec3.ZERO, speed: 0.0, reach: 1.0, floor: 0.0, hold: 100.0
+        }
+        s.shoot_vfx("decals", .{
+            sprites: [], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: [], rows: []
+            volumes: [], decals: m.decals, shattered: [.{ mesh, launch: still, age: 0.0 }]
+        })
+        s.close()
+    }
+}
+
+test "emitters expanded on the cpu are the gpu's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let m = all_made()
+        let s = overlay_stage(plain_settings(), Switches { vfx_compute: false })?
+        let golden = shot("emitters")
+        let drawn = s.look_vfx(golden, .{
+            sprites: m.sprites[0..9], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: m.emitters
+            rows: m.rows, volumes: [], decals: [], shattered: []
+        })
+        let want = golden.section(7)
+        let apart: u64 = 0
+        for i in 0..want.len() { apart += (drawn[i].to_i32() - want[i].to_i32()).abs().to_u64() }
+        assert apart.to_f32() < 1.5 * want.len().to_f32()
+        assert s.overlays.order.runs.any(|run| run.kind == .VfxSprites && run.count > 9)
+        s.close()
+    }
+}
+
+test "what does not fit the fill budget is thinned as the rust thins it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let m = all_made()
+        let s = overlay_stage(
+            Settings { fill: 0.6, particles: 40, msaa: false, ..plain_settings() }, Switches { vfx_compute: false }
+        )?
+        let veil = Veil { color: .{ x: 0.3, y: 0.35, z: 0.4 }, density: 0.03 }
+        let effects = Effects {
+            particles: m.effects, patches: m.patches, lights: [], lamps: [], veil: .Some(veil), burns: .None
+        }
+        let vfx = Vfx {
+            sprites: m.sprites, ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: m.emitters
+            rows: m.rows, volumes: [], decals: [], shattered: []
+        }
+        s.shoot("tight", .{
+            particles: m.particles, effects: .Some(effects), vfx: .Some(vfx), guides: .{ vertices: [], indices: [] }
+            tags: [], quads: []
+        })
+        s.close()
+    }
+}
+
+test "particles stepped on the gpu fly as the rust's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = overlay_stage(plain_settings())?
+        let made = made_simulated()
+        let sim_shot = shot("sim")
+        for k: u32 in 0..12 {
+            for layer in mut made.layers { layer.start = k.to_f32() / 60.0; layer.steps = 1 }
+            for look in mut made.looks { look.age = (k + 1).to_f32() / 60.0 }
+            let sim = VfxSimFrame {
+                layers: made.layers, looks: made.looks, rows: made.rows, heights: []
+                births: made.births[0..if k == 0 { made.births.len() } else { 0 }], clears: [], steps: 1
+                serial: k.to_u64() + 1
+            }
+            let vfx = Vfx {
+                sprites: [], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: [], rows: []
+                volumes: [], sim: .Some(sim), decals: [], shattered: []
+            }
+            if k == 11 { s.shoot_vfx("sim", vfx) } else { let _ = s.look_vfx(sim_shot, vfx) }
+        }
+        s.close()
+    }
+}
+
+test "volumes are marched as the rust marches them" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let m = all_made()
+        let s = overlay_stage(Settings { vfx_volumes: .Full, msaa: false, ..plain_settings() })?
+        s.shoot_vfx("volumes", .{
+            sprites: [], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: [], rows: []
+            volumes: m.volumes, decals: [], shattered: []
+        })
+        s.close()
+    }
+}
+
+test "what is drawn at half resolution and what bends the picture are the rust's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let m = all_made()
+        let s = overlay_stage(
+            Settings { vfx_volumes: .Lean, vfx_resolution: .Half, distortion: true, ..plain_settings() }
+        )?
+        let vfx = Vfx {
+            sprites: m.sprites, ribbons: m.ribbons, points: m.points, meshes: [], materials: made_materials(false)
+            fog: [], emitters: [], rows: [], volumes: m.volumes[0..2], decals: [], shattered: []
+        }
+        s.shoot("half", .{
+            particles: m.particles, effects: .None, vfx: .Some(vfx), guides: .{ vertices: [], indices: [] }, tags: []
+            quads: []
+        })
+        for i in 0..m.sprites.len() {
+            if i % 3 == 0 {
+                m.sprites[i].distorts = true
+                m.sprites[i].emissive = 0.5
+                m.sprites[i].lit = 0.0
+            }
+        }
+        let bending = Vfx {
+            sprites: m.sprites, ribbons: m.ribbons, points: m.points, meshes: m.meshes, materials: made_materials(true)
+            fog: [], emitters: [], rows: [], volumes: [], decals: [], shattered: []
+        }
+        let lines = made_guides()
+        s.shoot("distortion", .{
+            particles: [], effects: .None, vfx: .Some(bending), guides: lines.guides(), tags: [], quads: []
+        })
+        s.close()
+    }
+}
+
+test "the guides, their tags and the interface are the rust's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = overlay_stage(Settings { tags: true, ..plain_settings() })?
+        let lines = made_guides()
+        let (atlas, quads) = made_interface()
+        s.overlays.interface.show(mut s.core, atlas)
+        let tags: Vec<u32> = [i / 200 % 4 for i in 0..lines.vertices.len().to_u32()]
+        s.shoot("guides", .{ particles: [], effects: .None, vfx: .None, guides: lines.guides(), tags, quads })
+        let over: Vec<u32> = []
+        if s.overlays.targets.tags is .Some(tags) {
+            let image = tags.read(mut s.core, STAGE_SIZE)?
+            assert image.stands.all(|tag| tag == 0)
+            over = image.over
+        }
+        assert over == words_of(std.sys.Fs.read("render/golden/effects_tags.bin")?)
+        s.close()
+    }
+}
+
+test "shattered objects fly apart as the rust's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = overlay_stage(plain_settings())?
+        let whole = made_crate()
+        let ids: Vec<ShatteredId> = []
+        for shading in [Shading.Plain, .Stone, .Ground] {
+            ids.push(s.overlays.shatter.upload(mut s.core, whole, shading))
+        }
+        ids.push(s.overlays.shatter.upload_built(mut s.core, made_built()))
+        s.shoot_vfx("shatter", .{
+            sprites: [], ribbons: [], points: [], meshes: [], materials: [], fog: [], emitters: [], rows: []
+            volumes: [], decals: [], shattered: made_shattered(ids)
+        })
+        s.close()
+    }
+}

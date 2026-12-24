@@ -1,0 +1,504 @@
+/// Soft sprites, a frame's of one kind: those worth drawing, farthest first, and what they cost the GPU kept
+/// within a budget, so an effect that fills the air (a volley of falling stars, a wall of dust, a column of
+/// smoke) never costs a frame more than its share, however near the camera stands.
+///
+/// A sprite costs the GPU for every pixel of its quad, however little of it shows, and a layer of smoke over the
+/// whole picture costs about as much as the picture's own surfaces. What sprites cost is therefore their
+/// **fill**: the screens' worth of quads blended, each weighted by how dear its sprite is to shade. A burst is
+/// cheap seen from afar and dear seen from inside, so no count of sprites bounds it; fill does ([[SoftList.fit]]):
+///
+/// 1. What cannot be seen is not drawn. A sprite drawn as nothing from where the eye is ([[Soft.gone]]) is
+///    dropped: it would cost its whole quad. And the picture is cut into a coarse grid of tiles, each keeping how
+///    much of what is behind still shows through the sprites laid in front of it; a sprite every tile of whose
+///    quad shows less than [[HIDDEN]] is dropped.
+/// 2. What is left is thinned to the budget: sprites that are one of many alike (those with a seed) evenly, by
+///    their seed, those kept standing in for those dropped, thicker and brighter by as much, so a cloud keeps its
+///    density and loses only some of its billows. The same are kept frame after frame ([[thinning_weight]]), one
+///    near the cut fades rather than pops, and never fewer than [[LEAST_KEPT]].
+///
+/// The budget is the safety net, not the design: an effect that knows its puffs overlap draws a share of them
+/// itself ([[Particle.kept]]), so its fill follows the volume of smoke seen rather than the number of puffs.
+namespace ig.render
+
+/// The grid's columns across the picture (its rows follow the picture's aspect).
+priv const COLUMNS: u64 = 32
+/// A tile showing less than this share of what is behind it shows nothing more.
+pub const HIDDEN: f32 = 0.03
+/// The share of a sprite's radius its dense heart reaches: what is behind is hidden by it only there.
+pub const HEART: f32 = 0.4
+/// The share of the seeds over which a sprite at the cut fades out.
+pub const FADE: f32 = 0.1
+/// The least share of the sprites alike that thinning keeps, however far over the budget.
+pub const LEAST_KEPT: f32 = 0.25
+/// The least share of the budget the effect particles keep, whatever the particles drew before them.
+pub const EFFECTS_FILL: f32 = 0.25
+
+/// A soft sprite as its list and the budget see it.
+pub trait Soft {
+    /// Of some size, and every number in it finite: a NaN would reach the scene target and spread from there.
+    fn drawable(s: Self) -> bool;
+    /// Its centre, and how far its quad reaches from it, metres.
+    fn centre(s: Self) -> ig.math.Vec3;
+    fn reach(s: Self) -> f32;
+    /// The radius round its centre that holds all of it, seen from `away` metres.
+    fn encloses(s: Self, away: f32) -> f32;
+    /// Whether it is ordered by its distance from the eye (each turns to face it) rather than along the view.
+    fn radial(s: Self) -> bool;
+    /// Whether its quad lies in a plane of its own or is stretched (rather than a square facing the eye): it may
+    /// reach nearer the eye than its centre.
+    fn turned(s: Self) -> bool;
+    /// What a pixel of its quad costs to shade and blend, as a share of a lit puff of smoke's.
+    fn cost(s: Self) -> f32;
+    /// How much of what is behind its heart it hides at least, 0..1.
+    fn hides(s: Self) -> f32;
+    /// Whether nothing of it is drawn with its centre `depth` metres before the eye (along the view; negative
+    /// behind it).
+    fn gone(s: Self, depth: f32) -> bool;
+    /// Its seed, 0..1; 0 for none (never thinned).
+    fn seed(s: Self) -> f32;
+    /// Standing in for `1 / kept` of its kind (thicker and brighter by as much), drawn `weight` of the way (0 not
+    /// at all .. 1 whole).
+    fn standing_in(s: Self, kept: f32, weight: f32) -> Self;
+}
+
+/// What the budget did to a frame's sprites.
+@derive(Copy, Eq, Show)
+pub struct FillStats {
+    /// Sprites handed to it, those dropped as hidden, and those thinned away (whole or fading).
+    sprites: u32 = 0
+    hidden: u32 = 0
+    thinned: u32 = 0
+    /// The screens' worth of weighted quads handed to it, left once the hidden were dropped, and drawn.
+    whole: f32 = 0.0
+    screens: f32 = 0.0
+    drawn: f32 = 0.0
+    /// The share of the sprites alike kept (1: none thinned).
+    kept: f32 = 1.0
+}
+
+/// These and `other`, a frame's two kinds of sprite together.
+pub fn FillStats.and(a: FillStats, b: FillStats) -> FillStats {
+    FillStats {
+        sprites: a.sprites + b.sprites, hidden: a.hidden + b.hidden, thinned: a.thinned + b.thinned
+        whole: a.whole + b.whole, screens: a.screens + b.screens, drawn: a.drawn + b.drawn, kept: a.kept.min(b.kept)
+    }
+}
+
+/// Where one sprite lies on the picture (-1..1 each way): its quad's middle and half extents as it is drawn, and
+/// as near as it may come.
+@derive(Copy)
+priv struct Placed {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    half: ig.math.Vec2 = ig.math.Vec2.ZERO
+    near: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// Whether it reaches behind the eye or into it: everywhere on the picture.
+    everywhere: bool = false
+    /// Whether nothing of it is drawn from where the eye is.
+    gone: bool
+}
+
+/// The sprites a frame draws of one kind, farthest first, and the scratch they are sorted and fitted in: warm, it
+/// allocates nothing.
+pub struct SoftList<T> {
+    sprites: Vec<T> = []
+    /// Each one's depth along the view.
+    depths: Vec<f32> = []
+    priv order: DepthOrder = DepthOrder {}
+    priv grid: TileGrid = TileGrid {}
+    priv placed: Vec<Placed> = []
+}
+
+/// An empty list.
+pub fn SoftList.new<T>() -> SoftList<T> { SoftList<T> {} }
+
+/// How much of what is behind each tile of the picture is still seen.
+priv struct TileGrid { columns: u64 = 0, rows: u64 = 0, seen: Vec<f32> = [] }
+
+/// How much of a sprite of seed `seed` is drawn when `kept` of the sprites alike it is one of are (0 none .. 1
+/// whole): those whose seed ranks below the cut whole, those just above it fading, the rest not at all; the same
+/// ones frame after frame. A sprite with no seed is always drawn whole.
+pub fn thinning_weight(seed: f32, kept: f32) -> f32 {
+    if seed == 0.0 { 1.0 } else { thinning_weight_at(thinning_rank(seed), kept) }
+}
+
+/// How much of a sprite ranked `rank` (0..1) among those alike is drawn when `kept` of them are.
+pub fn thinning_weight_at(rank: f32, kept: f32) -> f32 {
+    if kept >= 1.0 { 1.0 } else { ((kept + FADE * 0.5 - rank) / FADE).clamp(0.0, 1.0) }
+}
+
+/// A seed's place in the order sprites are thinned in (lowbias32 of its bits).
+priv fn thinning_rank(seed: f32) -> f32 { emit_hash(seed.to_bits() ^ 0x9e37_79b9, 0, 0) }
+
+/// How thick `1 / kept` layers of opacity `o` are.
+@inline
+priv fn thickened(o: f32, kept: f32) -> f32 { 1.0 - ig.math.powf(1.0 - o.clamp(0.0, 1.0), 1.0 / kept) }
+
+/// `sprites` as they are drawn from `view`, farthest first, equal ones in their order: the drawable ones `visible`
+/// keeps, given each one's centre and the radius that holds it; the `most` nearest of them. What it held before
+/// is gone.
+pub fn SoftList.gather<T: Soft + std.Copy + std.Storable>(
+    mut l: SoftList<T>, sprites: [T], view: ig.math.View, most: u64, visible: |T, ig.math.Vec3, f32| -> bool,
+) {
+    l.order.clear()
+    for i in 0..sprites.len() {
+        let s = sprites[i]
+        if !s.drawable() { continue }
+        let centre = s.centre()
+        let d = centre.sub(view.eye)
+        let away = d.length_squared()
+        if !visible(s, centre, s.encloses(away.sqrt())) { continue }
+        l.order.push(if s.radial() { away } else { d.dot(view.forward) }, i.to_u32())
+    }
+    l.order.sort()
+    l.sprites.clear()
+    let n = l.order.len()
+    for i in n.saturating_sub(most)..n { l.sprites.push(sprites[l.order.index(i).to_u64()].clone()) }
+    l.measure(view)
+}
+
+priv fn SoftList.measure<T: Soft + std.Copy + std.Storable>(mut l: SoftList<T>, view: ig.math.View) {
+    l.depths.clear()
+    for s in l.sprites { l.depths.push(s.centre().sub(view.eye).dot(view.forward)) }
+}
+
+/// Its sprites fitted to `budget` screens of weighted fill as `view` sees them: the hidden dropped, the rest
+/// thinned; they stay farthest first. `extra` screens of fill alike are drawn besides (what the GPU expands from
+/// emitters): counted with the sprites, and to be thinned by the share kept (`FillStats.kept`) as they are.
+pub fn SoftList.fit<T: Soft + std.Copy + std.Storable>(
+    mut l: SoftList<T>, view: ig.math.View, budget: f32, extra: f32 = 0.0,
+) -> FillStats {
+    let n = l.sprites.len()
+    let stats = FillStats { sprites: n.to_u32() }
+    if n == 0 && extra <= 0.0 { return stats }
+    l.grid.open(aspect_of(view))
+    l.placed.clear()
+    for s in l.sprites { l.placed.push(placed_on(s, view)) }
+    // Nearest first: what is hidden behind what was laid before it.
+    let whole = extra
+    let screens = extra
+    let alike = extra
+    let i = n
+    while i > 0 {
+        i -= 1
+        let p = l.placed[i]
+        let s = l.sprites[i]
+        let fill = p.screens() * s.cost()
+        whole += fill
+        if p.gone || l.grid.hides(p) {
+            l.placed[i].gone = true
+            stats.hidden += 1
+            continue
+        }
+        screens += fill
+        if s.seed() != 0.0 { alike += fill }
+        l.grid.cover(p, s.hides())
+    }
+    // Thinned to the budget: the sprites alike kept by their seed's rank, standing in for the rest.
+    let over = screens - budget.max(0.0)
+    let kept = if over > 0.0 && alike > 0.0 { (1.0 - over / alike).clamp(LEAST_KEPT, 1.0) } else { 1.0 }
+    let drawn: f32 = 0.0
+    let to: u64 = 0
+    for i in 0..n {
+        if l.placed[i].gone { continue }
+        let s = l.sprites[i].clone()
+        let fill = l.placed[i].screens() * s.cost()
+        if kept < 1.0 && s.seed() != 0.0 {
+            let weight = thinning_weight(s.seed(), kept)
+            if weight < 1.0 { stats.thinned += 1 }
+            if weight <= 0.0 { continue }
+            s = s.standing_in(kept, weight)
+        }
+        drawn += fill
+        l.sprites[to] = move s
+        l.depths[to] = l.depths[i]
+        to += 1
+    }
+    l.sprites.truncate(to)
+    l.depths.truncate(to)
+    FillStats { whole, screens, kept, drawn: drawn + extra * kept, ..stats }
+}
+
+/// How wide the picture is for its height.
+@inline
+priv fn aspect_of(view: ig.math.View) -> f32 { -view.scale.y / view.scale.x }
+
+/// Where `s` lies on `view`'s picture.
+priv fn placed_on<T: Soft + std.Copy + std.Storable>(s: T, view: ig.math.View) -> Placed {
+    let d = s.centre().sub(view.eye)
+    let reach = s.reach().max(0.0)
+    let depth = d.dot(view.forward)
+    let gone = s.gone(depth)
+    // Drawn pulled a little towards the eye (particles.wgsl); turned or stretched, it may reach as near as its
+    // whole reach.
+    let nearest = depth - reach * (if s.turned() { 1.0 } else { 0.35 })
+    if nearest <= 1e-3 { return Placed { everywhere: true, gone } }
+    let aspect = aspect_of(view).max(1e-3)
+    let per_y = 1.0 / (depth * view.half_tan)
+    let near_y = 1.0 / (nearest * view.half_tan)
+    Placed {
+        x: d.dot(view.right) * (per_y / aspect), y: d.dot(view.up) * per_y
+        half: .{ x: reach * (per_y / aspect), y: reach * per_y }
+        near: .{ x: reach * (near_y / aspect), y: reach * near_y }, gone
+    }
+}
+
+/// The screens' worth of its quad on the picture.
+priv fn Placed.screens(p: Placed) -> f32 {
+    if p.everywhere { return 1.0 }
+    let across = (p.x + p.half.x).min(1.0) - (p.x - p.half.x).max(-1.0)
+    let down = (p.y + p.half.y).min(1.0) - (p.y - p.half.y).max(-1.0)
+    (across.max(0.0) * 0.5) * (down.max(0.0) * 0.5)
+}
+
+/// The tiles a box touches: from the first of each to before the last.
+@derive(Copy)
+priv struct Tiles { x0: u64, x1: u64, y0: u64, y1: u64 }
+
+priv fn TileGrid.open(mut g: TileGrid, aspect: f32) {
+    g.columns = COLUMNS
+    g.rows = std.num.clamp((COLUMNS.to_f32() / aspect.max(1e-3)).round().to_u64(), 8, COLUMNS)
+    g.seen.clear()
+    for _ in 0..g.columns * g.rows { g.seen.push(1.0) }
+}
+
+/// Those a box of half extents `half` round `(x, y)` touches.
+priv fn TileGrid.tiles(g: TileGrid, x: f32, y: f32, half: ig.math.Vec2) -> Tiles {
+    Tiles {
+        x0: tile_at(x - half.x, g.columns).floor().to_u64(), x1: tile_at(x + half.x, g.columns).ceil().to_u64()
+        y0: tile_at(y - half.y, g.rows).floor().to_u64(), y1: tile_at(y + half.y, g.rows).ceil().to_u64()
+    }
+}
+
+@inline
+priv fn tile_at(v: f32, n: u64) -> f32 { ((v * 0.5 + 0.5) * n.to_f32()).clamp(0.0, n.to_f32()) }
+
+/// Whether every tile `p` touches already hides what is behind it.
+priv fn TileGrid.hides(g: TileGrid, p: Placed) -> bool {
+    let t = if p.everywhere { Tiles { x0: 0, x1: g.columns, y0: 0, y1: g.rows } } else { g.tiles(p.x, p.y, p.near) }
+    if t.x0 >= t.x1 || t.y0 >= t.y1 { return false }
+    for y in t.y0..t.y1 {
+        for x in t.x0..t.x1 { if !(g.seen[y * g.columns + x] < HIDDEN) { return false } }
+    }
+    true
+}
+
+/// `p`'s heart laid over the tiles it covers whole, hiding `hides` of what is behind.
+priv fn TileGrid.cover(mut g: TileGrid, p: Placed, hides: f32) {
+    if p.everywhere || hides <= 0.0 { return }
+    let heart = ig.math.Vec2 { x: p.half.x * HEART, y: p.half.y * HEART }
+    let tw = 2.0 / g.columns.to_f32()
+    let th = 2.0 / g.rows.to_f32()
+    if heart.x < tw * 0.5 || heart.y < th * 0.5 { return }
+    let t = g.tiles(p.x, p.y, heart)
+    let keep = 1.0 - hides.clamp(0.0, 1.0)
+    for ty in t.y0..t.y1 {
+        for tx in t.x0..t.x1 {
+            // The tile's corner farthest from the heart's middle, inside the heart's ellipse.
+            let left = tx.to_f32() * tw - 1.0
+            let bottom = ty.to_f32() * th - 1.0
+            let fx = (left - p.x).abs().max((left + tw - p.x).abs()) / heart.x
+            let fy = (bottom - p.y).abs().max((bottom + th - p.y).abs()) / heart.y
+            if fx * fx + fy * fy <= 1.0 { g.seen[ty * g.columns + tx] *= keep }
+        }
+    }
+}
+
+// The kinds -------------------------------------------------------------------------------------------
+
+/// A particle whose centre is nearer the eye than this share of its radius is drawn as nothing (it thins out as
+/// the eye comes into it: particles.wgsl's `near`).
+priv const NEAR_GONE: f32 = 0.3
+
+impl Soft for Particle {
+    fn drawable(p: Self) -> bool {
+        p.size > 0.0 && p.center.is_finite() && p.color.is_finite() && p.stretch.is_finite() && p.normal.is_finite()
+            && (p.size + p.opacity + p.spin + p.seed + p.param + p.emits).is_finite()
+    }
+    fn centre(p: Self) -> ig.math.Vec3 { p.center }
+    fn reach(p: Self) -> f32 { p.size.max(0.0) + 0.5 * p.stretch.length() }
+    fn encloses(p: Self, away: f32) -> f32 { p.reach() * 1.5 }
+    fn radial(p: Self) -> bool { true }
+    fn turned(p: Self) -> bool { p.normal != ig.math.Vec3.ZERO || p.stretch != ig.math.Vec3.ZERO }
+    fn cost(p: Self) -> f32 {
+        match p.sprite { .Puff => 1.0, .Ripple => 0.7, .Drop => 0.5, .Glow => 0.45, .Spark | .Ring => 0.2 }
+    }
+    /// (A puff's heart is covered at least this much, however ragged: particles.wgsl.)
+    fn hides(p: Self) -> f32 { if p.sprite == .Puff { 0.6 * p.opacity.clamp(0.0, 1.0) } else { 0.0 } }
+    fn gone(p: Self, depth: f32) -> bool {
+        depth <= NEAR_GONE * p.size || (p.opacity <= 0.0 && p.color.x.max(p.color.y).max(p.color.z) <= 0.0)
+    }
+    /// (A ripple's look is the water's: never thinned.)
+    fn seed(p: Self) -> f32 { if p.sprite == .Ripple { 0.0 } else { p.seed } }
+    fn standing_in(p: Self, kept: f32, weight: f32) -> Self {
+        let kept = kept.clamp(1e-3, 1.0)
+        let emits = p.emits.clamp(0.0, 1.0)
+        // What it gives off is brighter by as much (and fades by its weight); what it reflects is there as much as
+        // it is (its opacity).
+        let light = (1.0 + emits * (1.0 / kept - 1.0)) * (1.0 + emits * (weight - 1.0))
+        Particle { opacity: thickened(p.opacity, kept) * weight, color: p.color.scale(light), ..p }
+    }
+}
+
+/// One of a family of sprites alike (a dust wall's puffs, a column's billows) drawn at `keep` share of them
+/// (0..1), chosen by its seed as the fill budget chooses: not drawn, or standing in for those that are not. How an
+/// effect draws fewer puffs where they overlap and keeps the cloud they make. One with no seed is always drawn as
+/// it is.
+pub fn Particle.kept(p: Particle, keep: f32) -> Option<Particle> {
+    if p.seed == 0.0 { .Some(p) } else { p.kept_by(thinning_rank(p.seed), keep) }
+}
+
+/// As [[Particle.kept]], chosen by its `rank` among those alike (0..1) instead of its seed: ranks spread evenly
+/// over a family (its index's place in a low-discrepancy sequence) keep a share of a trail or a ring evenly
+/// spaced, with no gap where chance drops several neighbours.
+pub fn Particle.kept_by(p: Particle, rank: f32, keep: f32) -> Option<Particle> {
+    if keep >= 1.0 { return .Some(p) }
+    let share = keep.max(1e-3)
+    let weight = thinning_weight_at(rank, share)
+    if weight > 0.0 { .Some(p.standing_in(share, weight)) } else { .None }
+}
+
+/// `particles` from `from` on, each drawn as [[Particle.kept]] draws it: those not kept dropped, the rest in their
+/// order. How a cheaper presentation draws fewer of what a frame makes and keeps its look.
+pub fn Particle.keep(mut particles: Vec<Particle>, from: u64, keep: f32) {
+    if keep < 1.0 { keep_some(mut particles, from, |p| p.kept(keep)) }
+}
+
+priv fn keep_some<T: std.Copy>(mut list: Vec<T>, from: u64, each: |T| -> Option<T>) {
+    let to = from
+    for i in from..list.len() { if each(list[i]) is .Some(kept) { list[to] = kept; to += 1 } }
+    list.truncate(to)
+}
+
+/// Whether its quad runs along its `axis`.
+priv fn stretches(p: EffectParticle) -> bool { p.sprite is .Flame | .Ember | .Arc | .Drop | .Bolt | .Blaze }
+
+impl Soft for EffectParticle {
+    fn drawable(p: Self) -> bool {
+        p.alpha > 0.0 && p.size > 0.0 && p.position.is_finite() && p.axis.is_finite() && p.color.is_finite()
+            && (p.size + p.alpha + p.spin + p.emissive + p.seed + p.age).is_finite()
+    }
+    /// (A stretched one's middle.)
+    fn centre(p: Self) -> ig.math.Vec3 { if stretches(p) { p.position.add(p.axis.scale(0.5)) } else { p.position } }
+    fn reach(p: Self) -> f32 {
+        let axis = if stretches(p) { p.axis.length() * 0.5 } else { 0.0 }
+        axis + p.size.max(0.0) * (if p.sprite == .Bolt { 36.0 } else { 1.0 })
+    }
+    /// The entire quad, with round caps and the flat sprite's depth pull; a bolt's branches and glow (`BOLT_REACH`
+    /// in effects.wgsl).
+    fn encloses(p: Self, away: f32) -> f32 {
+        let axis = if stretches(p) { p.axis.length() * 0.5 } else { 0.0 }
+        let reach = axis + p.size * (if p.sprite == .Bolt { 36.0 } else { SQRT_2 }) + 0.04
+        if p.flat || p.sprite == .Ring { reach + 0.01 + (away + reach) * 0.0015 } else { reach }
+    }
+    /// (Screen-aligned smoke quads have constant view depth, even off-axis: by distance a nearer puff could come
+    /// behind a farther one where they overlap.)
+    fn radial(p: Self) -> bool { false }
+    fn turned(p: Self) -> bool { p.flat || p.sprite is .Flame | .Ember | .Arc | .Drop | .Ring | .Bolt }
+    fn cost(p: Self) -> f32 {
+        match p.sprite {
+            .Smoke | .Blaze => 1.0
+            .Bolt => 0.8
+            .Flame => 0.7
+            .Arc => 0.6
+            .Shard => 0.4
+            .Drop | .Bubble => 0.3
+            .Ember | .Glow | .Ring => 0.2
+        }
+    }
+    /// (A billow's heart is dense, effects.wgsl `shade_smoke`; a round billow of fire's too, until it breaks up,
+    /// `shade_blaze`: one drawn out has its heart at one end.)
+    fn hides(p: Self) -> f32 {
+        let alpha = p.alpha.clamp(0.0, 1.0)
+        match p.sprite {
+            .Smoke => 0.6 * alpha
+            .Blaze => if p.axis == ig.math.Vec3.ZERO && p.age < 0.6 { 0.8 * alpha } else { 0.0 }
+            _ => 0.0
+        }
+    }
+    /// (Discarded wherever it is this faint: effects.wgsl.)
+    fn gone(p: Self, depth: f32) -> bool { p.alpha <= 0.002 }
+    /// (A bolt is one of its own: never thinned.)
+    fn seed(p: Self) -> f32 { if p.sprite == .Bolt { 0.0 } else { p.seed } }
+    fn standing_in(p: Self, kept: f32, weight: f32) -> Self {
+        EffectParticle { alpha: thickened(p.alpha, kept) * weight, ..p }
+    }
+}
+
+/// As [[Particle.kept]]; a bolt is always drawn as it is.
+pub fn EffectParticle.kept(p: EffectParticle, keep: f32) -> Option<EffectParticle> {
+    if keep >= 1.0 || p.sprite == .Bolt { return .Some(p) }
+    let share = keep.max(1e-3)
+    let weight = thinning_weight(p.seed, share)
+    if p.seed == 0.0 { .Some(p) } else if weight > 0.0 { .Some(p.standing_in(share, weight)) } else { .None }
+}
+
+/// As [[Particle.keep]].
+pub fn EffectParticle.keep(mut particles: Vec<EffectParticle>, from: u64, keep: f32) {
+    if keep < 1.0 { keep_some(mut particles, from, |p| p.kept(keep)) }
+}
+
+impl Soft for VfxSprite {
+    fn drawable(s: Self) -> bool {
+        s.size > 0.0 && s.alpha > 0.0 && s.position.is_finite() && s.tint.is_finite() && s.axis.is_finite()
+            && (s.size + s.alpha + s.spin + s.frame + s.emissive + s.erosion + s.soft).is_finite()
+    }
+    fn centre(s: Self) -> ig.math.Vec3 { s.position }
+    /// (A frame's pivot may lie at its edge: the quad reaches its whole width from it.)
+    fn reach(s: Self) -> f32 {
+        s.size.max(0.0) * 2.0 * SQRT_2 + (if s.flat { 0.0 } else { s.axis.length() })
+    }
+    fn encloses(s: Self, away: f32) -> f32 { s.reach() }
+    fn radial(s: Self) -> bool { false }
+    fn turned(s: Self) -> bool { s.flat || s.axis != ig.math.Vec3.ZERO }
+    /// (Six texture reads and the six-way light: dearer than a spark, cheaper than a lit puff.)
+    fn cost(s: Self) -> f32 { if s.lit > 0.0 { 0.8 } else { 0.55 } }
+    /// (A flipbook's heart is mostly gas; what it hides is the smoke's.)
+    fn hides(s: Self) -> f32 { if s.lit > 0.0 { 0.5 * s.alpha.clamp(0.0, 1.0) } else { 0.0 } }
+    fn gone(s: Self, depth: f32) -> bool { depth <= 0.25 * s.size || s.alpha <= 0.0 }
+    fn seed(s: Self) -> f32 { s.seed }
+    fn standing_in(s: Self, kept: f32, weight: f32) -> Self {
+        let kept = kept.clamp(1e-3, 1.0)
+        VfxSprite { alpha: thickened(s.alpha, kept) * weight, emissive: s.emissive / kept * weight, ..s }
+    }
+}
+
+/// The screens' worth of picture `count` sprites of half width `size` cover at `centre`'s distance at most, before
+/// what their shading weighs: how what the GPU expands is counted.
+priv fn screens_of(centre: ig.math.Vec3, size: f32, count: f32, view: ig.math.View) -> f32 {
+    let depth = centre.sub(view.eye).dot(view.forward).max(size.max(0.1))
+    let share = 2.0 * size / (2.0 * depth * view.half_tan.max(1e-3))
+    (share * share / aspect_of(view).max(1e-3)).min(4.0) * count
+}
+
+/// The weighted screens it covers at most from `view`, as the fill budget counts them: its candidates at their
+/// mean size (over a life) at its centre's distance.
+pub fn VfxEmitter.screens(e: VfxEmitter, rows: [VfxRow], view: ig.math.View, centre: ig.math.Vec3) -> f32 {
+    let shown: f32 = 0.0
+    let sum: f32 = 0.0
+    for c in rows[e.curves.to_u64()].samples { if c.y > 0.0 { shown += 1.0; sum += c.x } }
+    let size = sum / shown.max(1.0) * 0.5 * (e.size_random.x + e.size_random.y) * e.scale
+    let alive = std.num.min(e.candidates(), e.drawn).to_f32() * e.keep.clamp(0.0, 1.0)
+    screens_of(centre, size, alive, view) * (if e.lit > 0.0 { 0.8 } else { 0.55 })
+}
+
+/// The weighted screens its particles cover from `view`: `count` of them at their mean size at their centre's
+/// distance.
+pub fn VfxSimLook.screens(k: VfxSimLook, view: ig.math.View) -> f32 {
+    let cost: f32 = if k.kind == .Sprites { 0.8 } else { 0.55 }
+    screens_of(k.centre, k.size_mean, k.count * k.keep.clamp(0.0, 1.0), view) * cost
+}
+
+/// `particles` as the renderer draws them for `camera` on a picture `aspect` wide for its height: those in view,
+/// farthest first, fitted to `budget` screens of weighted fill; and what the budget did. For tools and tests that
+/// judge what an effect costs without a GPU.
+pub fn Camera.fit<T: Soft + std.Copy + std.Storable>(
+    c: Camera, particles: [T], aspect: f32, budget: f32,
+) -> (Vec<T>, FillStats) {
+    let list = SoftList<T> {}
+    let view = c.view(aspect)
+    let frustum = Frustum.of(c.view_proj(aspect))
+    list.gather(particles, view, 0xffff_ffff, |_, centre, reach| frustum.sees(centre, reach))
+    let stats = list.fit(view, budget)
+    (std.mem.take(mut list.sprites), stats)
+}

@@ -1,0 +1,298 @@
+/// Retained box sets: boxes a caller keeps on the GPU from frame to frame (a town's walls, floors, roofs and windows
+/// as they stand), drawn with the frame's own boxes in every pass and view they are, but neither handed over, culled
+/// box by box nor uploaded again each frame.
+///
+/// A set is kept in two parts: its opaque boxes, drawn in every pass and view, and its glass, drawn in the camera's
+/// glass pass only, so a pane neither casts a shadow nor darkens the ambient occlusion. Each part is in Morton order,
+/// cut into clusters, and addressed by the caller's indices whatever part and order a box is stored in. Each view
+/// takes or leaves a cluster whole (what it does not see of one the GPU clips: a box is a dozen triangles) and draws
+/// what it keeps straight from the part's own buffer, as at most [[MAX_DIRECT_RANGES]] runs, joined across their
+/// narrowest gaps where it keeps more. So nothing is uploaded while a set stands, however the views move, and a view
+/// is planned again only when it moved or the set changed.
+namespace ig.render
+
+/// The parts of a set.
+priv const BOX_OPAQUE: u64 = 0
+priv const BOX_GLASS: u64 = 1
+
+@inline
+priv fn box_part_of(i: Instance) -> u64 { if i.glass() { BOX_GLASS } else { BOX_OPAQUE } }
+
+/// One part: its boxes in stored order, clustered, on the GPU, and the runs of it each view it was last planned for
+/// draws.
+priv struct BoxPart {
+    data: Vec<Instance> = []
+    bounds: Vec<ig.math.Vec4> = []
+    clusters: Vec<Cluster> = []
+    root: ig.math.Vec4 = ig.math.Vec4 {}
+    /// Any of them is drawn near only.
+    near: bool = false
+    buffer: ig.gpu.Buffer = NO_BUFFER
+    views: Vec<Vec<Span>> = []
+}
+
+/// Where a box is stored.
+@derive(Copy)
+priv struct BoxSlot { part: u32 = 0, at: u32 = 0 }
+
+/// Two parts and where each of the caller's boxes is in them.
+pub struct BoxSet {
+    live: bool = true
+    parts: [BoxPart; 2] = [.{}, .{}]
+    slot: Vec<BoxSlot> = []
+    /// The views it was last planned for ([[FrameViews]]'s stamp); 0: plan again.
+    planned: u64 = 0
+    /// Counts the changes to what it holds.
+    revision: u64 = 0
+}
+
+/// Every retained box set, and those the frame draws.
+pub struct BoxSets {
+    priv sets: Vec<BoxSet> = []
+    /// The sets this frame draws, in its order, and whether none of a set's boxes is in the frame's handover.
+    priv frame: Vec<(u64, bool)> = []
+    /// Counts the changes to any set.
+    revision: u64 = 0
+    priv views: FrameViews = FrameViews {}
+    priv gaps: Vec<u32> = []
+}
+
+/// Stores `boxes`, whose place in the order given each of `keys` holds from now on ([[callers_index]]).
+priv fn BoxPart.new(mut core: Core, label: str, boxes: [Instance], mut keys: Vec<u64>) -> BoxPart {
+    let spheres: Vec<ig.math.Vec4> = [box_sphere(i) for i in boxes]
+    morton_keys(spheres, mut keys)
+    let part = BoxPart { data: [boxes[callers_index(k)] for k in keys], near: boxes.any({ i => i.near }) }
+    part.bounds = [box_sphere(i) for i in part.data]
+    clusters_of(part.bounds, mut part.clusters)
+    part.root = enclosing_clusters(part.clusters)
+    part.upload(mut core, label)
+    part
+}
+
+priv fn BoxPart.upload(mut p: BoxPart, mut core: Core, label: str) {
+    let size = std.num.max(p.data.len(), 1) * ig.gpu.Packed.size<Instance>()
+    p.buffer = core.gpu.create_buffer(.{
+        label: label.clone(), size, usage: ig.gpu.BufferUsage.VERTEX | ig.gpu.BufferUsage.COPY_DST
+    })
+    if !p.data.is_empty() { core.write(p.buffer, 0, p.data) }
+}
+
+priv fn box_label(part: u64) -> str { if part == BOX_GLASS { "retained glass" } else { "retained boxes" } }
+
+/// Sends `changed` (stored indices, their boxes already in `data`) in the runs they land in.
+priv fn BoxPart.send(mut p: BoxPart, mut core: Core, mut changed: Vec<u32>) {
+    if changed.is_empty() { return }
+    changed.sort_unstable()
+    p.root = refit(mut p.clusters, p.bounds, changed)
+    p.near = p.data.any({ i => i.near })
+    let runs: Vec<Span> = []
+    for at in changed { append_range(mut runs, .{ start: at, end: at + 1 }) }
+    let size = ig.gpu.Packed.size<Instance>()
+    coalesce(mut runs, size, 1)
+    for run in runs {
+        core.write(p.buffer, run.start.to_u64() * size, p.data[run.start.to_u64()..run.end.to_u64()])
+    }
+}
+
+/// Plans what each of `views` draws of it.
+priv fn BoxPart.plan(mut p: BoxPart, views: [MeshView], mut gaps: Vec<u32>) {
+    while p.views.len() < views.len() { p.views.push([]) }
+    for v in 0..p.views.len() {
+        p.views[v].clear()
+        if v >= views.len() { continue }
+        cluster_ranges(views[v], p.root, p.clusters, p.bounds, true, 0.0, mut p.views[v])
+        join_narrowest(mut p.views[v], MAX_DIRECT_RANGES, mut gaps)
+    }
+}
+
+/// Joins `ranges` (sorted, apart) across their narrowest gaps until at most `most` are left: the few boxes between
+/// them that the view does not need cost the GPU less than more draws do.
+priv fn join_narrowest(mut ranges: Vec<Span>, most: u64, mut gaps: Vec<u32>) requires most > 0 {
+    if ranges.len() <= most { return }
+    gaps.clear()
+    for i in 1..ranges.len() { gaps.push(ranges[i].start - ranges[i - 1].end) }
+    gaps.sort_unstable()
+    // Every gap narrower than the widest one closed, and as many as wide as it as are still due.
+    let join = ranges.len() - most
+    let widest = gaps[join - 1]
+    let due: u64 = 0
+    for gap in gaps[0..join] { if gap == widest { due += 1 } }
+    let kept: u64 = 0
+    for i in 1..ranges.len() {
+        let next = ranges[i]
+        let gap = next.start - ranges[kept].end
+        if gap < widest || (gap == widest && due > 0) {
+            if gap == widest { due -= 1 }
+            ranges[kept].end = next.end
+        } else {
+            kept += 1
+            ranges[kept] = next
+        }
+    }
+    ranges.truncate(kept + 1)
+}
+
+/// `boxes` (the caller's order) stored in their parts.
+priv fn BoxSet.of(mut core: Core, boxes: [Instance]) -> BoxSet {
+    let set = BoxSet { slot: Vec.filled(boxes.len(), BoxSlot {}) }
+    let keys: Vec<u64> = []
+    for p in 0..2 {
+        let callers: Vec<u32> = []
+        for k in 0..boxes.len() { if box_part_of(boxes[k]) == p { callers.push(k.to_u32()) } }
+        let held: Vec<Instance> = [boxes[k.to_u64()] for k in callers]
+        let part = BoxPart.new(mut core, box_label(p), held, mut keys)
+        for at in 0..keys.len() {
+            set.slot[callers[callers_index(keys[at])].to_u64()] = .{ part: p.to_u32(), at: at.to_u32() }
+        }
+        set.parts[p] = part
+    }
+    set
+}
+
+/// The caller's box `k`.
+@inline
+pub fn BoxSet.at(s: BoxSet, k: u64) -> Instance { s.parts[s.slot[k].part.to_u64()].data[s.slot[k].at.to_u64()] }
+
+pub fn BoxSet.holds(s: BoxSet, boxes: [Instance]) -> bool {
+    if boxes.len() != s.slot.len() { return false }
+    for k in 0..boxes.len() { if boxes[k] != s.at(k) { return false } }
+    true
+}
+
+priv fn BoxSet.destroy(s: BoxSet, mut core: Core) { for part in s.parts { core.gpu.destroy_buffer(part.buffer) } }
+
+/// Takes `boxes` in place of every box.
+priv fn BoxSet.replace(mut s: BoxSet, mut core: Core, boxes: [Instance]) {
+    s.destroy(mut core)
+    let revision = s.revision + 1
+    s = BoxSet { revision, ..BoxSet.of(mut core, boxes) }
+}
+
+/// Writes `boxes` over the caller's from `first` on, those that differ; one written into the other part stores the
+/// set again.
+priv fn BoxSet.write(mut s: BoxSet, mut core: Core, first: u64, boxes: [Instance]) {
+    for i in 0..boxes.len() {
+        if box_part_of(boxes[i]) != s.slot[first + i].part.to_u64() {
+            let all: Vec<Instance> = [s.at(k) for k in 0..s.slot.len()]
+            for j in 0..boxes.len() { all[first + j] = boxes[j] }
+            s.replace(mut core, all)
+            return
+        }
+    }
+    let changed: [Vec<u32>; 2] = [[], []]
+    for i in 0..boxes.len() {
+        if boxes[i] == s.at(first + i) { continue }
+        let slot = s.slot[first + i]
+        let p = slot.part.to_u64()
+        s.parts[p].data[slot.at.to_u64()] = boxes[i]
+        s.parts[p].bounds[slot.at.to_u64()] = box_sphere(boxes[i])
+        changed[p].push(slot.at)
+    }
+    if changed[0].is_empty() && changed[1].is_empty() { return }
+    for p in 0..2 { s.parts[p].send(mut core, mut changed[p]) }
+    s.planned = 0
+    s.revision += 1
+}
+
+/// The set `id`, if it is held.
+priv fn BoxSets.at(s: BoxSets, id: BoxSetId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < s.sets.len() && s.sets[i].live { .Some(i) } else { .None }
+}
+
+/// Keeps `boxes` on the GPU as a set drawn by the frames that list it, until it is removed.
+pub fn BoxSets.add(mut s: BoxSets, mut core: Core, boxes: [Instance]) -> BoxSetId {
+    s.sets.push(BoxSet.of(mut core, boxes))
+    s.revision += 1
+    BoxSetId { index: s.sets.len().to_u32() - 1 }
+}
+
+/// Makes set `id` hold `boxes`, unless it does already.
+pub fn BoxSets.set(mut s: BoxSets, mut core: Core, id: BoxSetId, boxes: [Instance]) {
+    let i = s.at(id) ?? return
+    if s.sets[i].holds(boxes) { return }
+    s.sets[i].replace(mut core, boxes)
+    s.revision += 1
+}
+
+/// Writes `boxes` over set `id`'s from the caller's index `first` on: only what differs is sent. A box drawn as
+/// nothing (`half` zero) keeps its place.
+pub fn BoxSets.write(mut s: BoxSets, mut core: Core, id: BoxSetId, first: u64, boxes: [Instance])
+    requires first + boxes.len() <= s.count(id) || s.count(id) == 0 {
+    let i = s.at(id) ?? return
+    let before = s.sets[i].revision
+    s.sets[i].write(mut core, first, boxes)
+    if s.sets[i].revision != before { s.revision += 1 }
+}
+
+/// Lets set `id` go, its buffers at once.
+pub fn BoxSets.remove(mut s: BoxSets, mut core: Core, id: BoxSetId) {
+    let i = s.at(id) ?? return
+    s.sets[i].destroy(mut core)
+    s.sets[i] = BoxSet { live: false }
+    s.revision += 1
+}
+
+/// How many boxes set `id` holds.
+pub fn BoxSets.count(s: BoxSets, id: BoxSetId) -> u64 { if s.at(id) is .Some(i) { s.sets[i].slot.len() } else { 0 } }
+
+/// Takes over the sets of `lost`, whose device is gone, each made again under its own id.
+pub fn BoxSets.take_over(mut s: BoxSets, mut core: Core, move lost: BoxSets) requires s.sets.is_empty() {
+    s.revision = lost.revision + 1
+    let BoxSets { sets, .. } = move lost
+    s.sets = sets
+    for set in mut s.sets {
+        if !set.live { continue }
+        set.planned = 0
+        for p in 0..2 { set.parts[p].upload(mut core, box_label(p)) }
+    }
+}
+
+/// Plans what each of `views` draws of the sets `ids`: of their glass, only the first, the camera's.
+pub fn BoxSets.prepare(mut s: BoxSets, ids: [BoxSetId], views: [MeshView], leaving: Leaving) {
+    s.views.set(views)
+    s.frame.clear()
+    for id in ids {
+        let i = s.at(id) ?? continue
+        if s.sets[i].slot.is_empty() { continue }
+        if s.sets[i].planned != s.views.stamp {
+            s.sets[i].planned = s.views.stamp
+            s.sets[i].parts[BOX_OPAQUE].plan(views, mut s.gaps)
+            s.sets[i].parts[BOX_GLASS].plan(views[0..std.num.min(views.len(), 1)], mut s.gaps)
+        }
+        let boxes: view BoxPart = s.sets[i].parts[BOX_OPAQUE]
+        s.frame.push((i, !(boxes.near && leaving.hands_over(true, false, boxes.root))))
+    }
+}
+
+/// What view `view` sees of a part of the frame's sets, with `ordinary`, or `solid` for the sets that leave out no
+/// fragment.
+pub fn BoxSets.draw(
+    s: BoxSets, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, ordinary: Pipe,
+    solid: Pipe, cube: Geometry, part: u64, view: u64,
+) {
+    for (i, whole) in s.frame {
+        if view >= s.sets[i].parts[part].views.len() { continue }
+        let used = if whole { solid } else { ordinary }
+        let ranges: [Span] = s.sets[i].parts[part].views[view]
+        draw_shape_runs(mut core, mut pass, mut bound, mut profiler, used, cube, s.sets[i].parts[part].buffer, ranges)
+    }
+}
+
+/// Fingerprints what a depth view `view` draws of the frame's sets.
+pub fn BoxSets.view_key(s: BoxSets, view: u64, mut key: ig.math.Fnv64) {
+    for (i, _) in s.frame {
+        key.write_u64(i)
+        key.write_u64(s.sets[i].revision)
+        if view >= s.sets[i].parts[BOX_OPAQUE].views.len() { continue }
+        for range in s.sets[i].parts[BOX_OPAQUE].views[view] {
+            key.write_u32(range.start)
+            key.write_u32(range.end)
+        }
+    }
+    key.write_u32(0xffff_ffff)
+}
+
+pub fn BoxSets.walk(s: BoxSets, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for set in s.sets { for part in set.parts { walk.buffer(gpu, .Meshes, part.buffer) } }
+}

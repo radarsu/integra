@@ -1,0 +1,594 @@
+/// Sounds made from recipes: layers of a source (noise of a colour, a tone gliding in pitch with FM,
+/// crackles, bubbles) shaped by filters that sweep, an envelope, repeats, a slow random wobble and
+/// drive, mixed and normalized. A recipe is data (JSON, as the game writes it):
+///
+/// ```json
+/// { "length": 0.6, "layers": [
+///   { "source": { "noise": "brown" }, "filter": { "lowpass": [2400, 300] },
+///     "envelope": { "attack": 0.002, "decay": 0.5, "curve": 3 } },
+///   { "source": { "tone": { "wave": "sine", "freq": [110, 40] } },
+///     "envelope": { "decay": 0.35, "curve": 2 }, "gain": 0.8 } ] }
+/// ```
+///
+/// [[Recipe.render]] makes one variant of it (a seed: other noise, other crackles, its pitch moved by
+/// up to `vary`) at a sample rate; [[Render]] makes the same in bounded steps. A looping recipe
+/// (`loop`: seconds) is made that much longer and its tail folded over its head, so it repeats without
+/// a seam.
+namespace ig.audio
+
+/// A sound to make.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Recipe {
+    /// What it is, for whoever edits it.
+    pub note: str = ""
+    /// Seconds.
+    pub length: f32
+    /// Two channels, their noise apart (beds of ambience heard all around), rather than one (a sound
+    /// placed somewhere).
+    pub stereo: bool = false
+    /// Seconds of its end folded over its start, so it loops without a seam (0: it does not loop).
+    @std.Json(rename: "loop") pub seamless: f32 = 0.0
+    /// The peak it is normalized to (0..1).
+    pub peak: f32 = 0.9
+    /// How far each variant's pitch is moved, either way (a share: 0.05 is 5%).
+    pub vary: f32 = 0.05
+    pub layers: Vec<Part>
+}
+
+/// One part of a synthesized sound.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Part {
+    pub source: Source
+    pub filter: Filter = Filter {}
+    pub envelope: Envelope = Envelope {}
+    pub gain: f32 = 1.0
+    /// Seconds into the sound it starts, and how long it lasts (to the end if not given; with
+    /// `repeat`, each time).
+    pub start: f32 = 0.0
+    pub length: Option<f32> = .None
+    pub repeat: Option<Repeat> = .None
+    pub wobble: Option<Wobble> = .None
+    /// Saturation: 0 clean, more is grittier (any offset it leaves is taken out after).
+    pub drive: f32 = 0.0
+    /// Where it sits between the channels of a stereo sound (-1 left, 1 right).
+    pub pan: f32 = 0.0
+}
+
+/// What sounds: `{ "noise": "pink" }`, `{ "tone": { .. } }`.
+@derive(Copy)
+pub enum Source {
+    Noise(Colour)
+    Tone(Tone)
+    /// Pops at random (fire, gravel, rain, sparks).
+    Crackle(Crackle)
+    /// Bubbles at random: short tones rising as they burst (water).
+    Bubbles(Bubbles)
+}
+
+/// A source's written form: one of these.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Written {
+    @std.Json(omit_empty: true) noise: Option<Colour> = .None
+    @std.Json(omit_empty: true) tone: Option<Tone> = .None
+    @std.Json(omit_empty: true) crackle: Option<Crackle> = .None
+    @std.Json(omit_empty: true) bubbles: Option<Bubbles> = .None
+}
+
+impl std.Json for Source {
+    fn to_json(s: Source, mut out: [u8], mut at: u64) {
+        let written = match s {
+            .Noise(n) => Written { noise: .Some(n) },
+            .Tone(t) => Written { tone: .Some(t) },
+            .Crackle(c) => Written { crackle: .Some(c) },
+            .Bubbles(b) => Written { bubbles: .Some(b) },
+        }
+        std.Json.to_json(written, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Source fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Source fails { std.json.Bad } {
+        let start = at
+        let s: Written = std.Json.from_json_at(bytes, mut at, depth)?
+        match (s.noise, s.tone, s.crackle, s.bubbles) {
+            (.Some(n), .None, .None, .None) => .Noise(n),
+            (.None, .Some(t), .None, .None) => .Tone(t),
+            (.None, .None, .Some(c), .None) => .Crackle(c),
+            (.None, .None, .None, .Some(b)) => .Bubbles(b),
+            _ => {
+                fail std.json.Bad { at: start, field: .None, expected: "noise, tone, crackle or bubbles", found: .Open }
+            },
+        }
+    }
+    fn absent() -> Source fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a source", found: .Missing }
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Colour {
+    /// Every frequency alike: hiss.
+    White
+    /// Less towards the top, as much per octave: rain, wind, surf.
+    Pink
+    /// Much less towards the top: rumble.
+    Brown
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tone {
+    pub wave: Wave
+    /// Hz.
+    pub freq: Span
+    pub fm: Option<Fm> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Wave { Sine, Triangle, Square, Saw }
+
+/// Frequency modulation: a sine at `ratio` times the tone's frequency moving its phase by `index`
+/// radians (bells, zaps, metal).
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fm { pub ratio: f32, pub index: Span }
+
+/// Pops a second, on average, and the seconds each takes to die away.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Crackle { pub rate: f32, pub decay: f32 = 0.004 }
+
+/// Bubbles a second, on average, the range of their pitch (Hz), and the seconds each rings.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Bubbles { pub rate: f32, pub freq: Span, pub decay: f32 = 0.04 }
+
+/// Filters, each optional: a low-pass, a high-pass and a band-pass (of width `q`), any of them
+/// sweeping.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Filter {
+    pub lowpass: Option<Span> = .None
+    pub highpass: Option<Span> = .None
+    pub bandpass: Option<Span> = .None
+    pub q: f32 = 0.707_106_77
+}
+
+/// How loud over time: up over `attack` (shaped by `rise`: 1 a straight line, higher starts slowly and
+/// swells at the end, as a sound played backwards does), held for `hold`, then down to nothing over
+/// `decay` (shaped by `curve`: 1 a straight line, higher drops away faster at first, like a ring
+/// dying). With no decay it stays up to its end.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Envelope {
+    pub attack: f32 = 0.0
+    pub rise: f32 = 1.0
+    pub hold: f32 = 0.0
+    pub decay: f32 = 0.0
+    pub curve: f32 = 2.0
+}
+
+/// Its level `t` seconds in.
+pub fn Envelope.at(e: Envelope, t: f32) -> f32 {
+    if t < e.attack { return ig.math.powf(t / e.attack, e.rise) }
+    let falling = t - e.attack - e.hold
+    if falling <= 0.0 || e.decay <= 0.0 { return 1.0 }
+    ig.math.powf((1.0 - falling / e.decay).max(0.0), e.curve)
+}
+
+/// The layer again and again: every `every` seconds (moved by up to `jitter` of that either way),
+/// `count` times (0: until the sound ends), each `fade` times as loud as the one before, its pitch
+/// moved by up to `vary` either way.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Repeat {
+    pub every: f32
+    pub count: u32 = 0
+    pub jitter: f32 = 0.0
+    pub fade: f32 = 1.0
+    pub vary: f32 = 0.0
+}
+
+/// A slow random wander `rate` times a second: of the gain (down by up to `depth`), the pitch (by up
+/// to `depth` octaves either way) or the filters' cutoffs (by up to twice `depth` octaves).
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Wobble { pub rate: f32, pub depth: f32, pub to: Target = .Gain }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Target { Gain, Pitch, Cutoff }
+
+/// Fails with what is wrong with it, if anything.
+pub fn Recipe.check(r: Recipe) fails { Error } {
+    if !(r.length > 0.0 && r.length <= 30.0) { fail Error { why: "length ${r.length} is not within 0..30 seconds" } }
+    if !(r.seamless >= 0.0 && r.seamless <= r.length * 0.5) {
+        fail Error { why: "`loop` must be at most half its length" }
+    }
+    if r.layers.is_empty() { fail Error { why: "no layers" } }
+    for i in 0..r.layers.len() {
+        let p = r.layers[i]
+        let wrong: Option<str> = if !(p.start >= 0.0 && p.start < r.length) {
+            .Some("starts outside the sound")
+        } else if p.repeat is .Some(again) && !(again.every > 0.001) {
+            .Some("repeats too often")
+        } else {
+            match p.source {
+                .Tone(t) if !(t.freq.at(0.0) > 0.0 && t.freq.at(1.0) > 0.0) => .Some("a tone needs a pitch"),
+                .Crackle(c) if !(c.rate > 0.0 && c.decay > 0.0) => .Some("crackle needs a rate and a decay"),
+                .Bubbles(b) if !(b.rate > 0.0 && b.freq.from > 0.0 && b.freq.to >= b.freq.from) =>
+                    .Some("bubbles need a rate and a rising range of pitch"),
+                _ => .None,
+            }
+        }
+        if wrong is .Some(why) { fail Error { why: "layer $i: $why" } }
+    }
+}
+
+/// Whether it is made to loop.
+pub fn Recipe.loops(r: Recipe) -> bool { r.seamless > 0.0 }
+
+/// Makes variant `seed` of it at `rate` samples a second.
+pub fn Recipe.render(r: Recipe, seed: u64, rate: f32) -> Pcm {
+    let render = Render.new(r, seed, rate)
+    render.finish()
+}
+
+/// How a render goes on: its layers sounded, its tail folded over its head, its peak found, all of it
+/// brought to that peak.
+@derive(Copy, Eq)
+priv enum Stage { Sound, Fold, Peak, Scale, Done }
+
+/// One layer sounding once: where and how long (samples), at what pitch, from what seed, how loud in
+/// each channel (a channel at 0 is left alone).
+@derive(Copy)
+priv struct Job { part: u64, offset: u64, len: u64, pitch: f32, seed: u64, gain: [f32; 2] }
+
+/// An incremental render. Each [[Render.step]] synthesizes or finishes at most that many sample
+/// frames; the caller can do other work between steps.
+pub struct Render {
+    priv parts: Vec<Part> = []
+    priv target: f32 = 0.0
+    priv rate: f32 = 1.0
+    priv jobs: Vec<Job> = []
+    priv job: u64 = 0
+    priv sounding: Sounding = Sounding {}
+    priv channels: u64 = 1
+    /// Interleaved, its tail still to fold at the end.
+    priv out: Vec<f32> = []
+    priv stage: Stage = .Sound
+    priv at: u64 = 0
+    /// Frames folded, and frames kept.
+    priv fold: u64 = 0
+    priv keep: u64 = 0
+    priv peak: f32 = 0.0
+}
+
+/// Repeats of a layer at most.
+priv const REPEATS: u64 = 10_000
+
+pub fn Render.new(recipe: Recipe, seed: u64, rate: f32) -> Render {
+    let dice = ig.math.Rng.seeded(seed)
+    let pitch = 1.0 + recipe.vary * dice.signed()
+    let folded = recipe.seamless.clamp(0.0, recipe.length * 0.5)
+    let total = std.num.max(((recipe.length + folded) * rate).ceil().to_u64(), 1)
+    let fold = if folded > 0.0 { std.num.max(std.num.min((folded * rate).to_u64(), total / 2), 1) } else { 0 }
+    let channels: u64 = if recipe.stereo { 2 } else { 1 }
+    let r = Render { parts: recipe.layers.clone(), target: recipe.peak.clamp(0.0, 1.0), rate, channels,
+        out: Vec.filled(total * channels, 0.0), fold, keep: total - fold }
+    for i in 0..r.parts.len() {
+        let layer_seed = dice.next_u64() ^ ig.math.fnv64("$i")
+        r.lay(i, total, layer_seed, pitch)
+    }
+    r
+}
+
+/// Lays down layer `i` each time it sounds.
+@overflow(wrap)
+priv fn Render.lay(mut r: Render, i: u64, total: u64, seed: u64, pitch: f32) {
+    let p = r.parts[i]
+    let rate = r.rate
+    if (p.start * rate).to_u64() >= total { return }
+    let dice = ig.math.Rng.seeded(seed)
+    let (sin, cos) = ig.math.sin_cos((p.pan.clamp(-1.0, 1.0) + 1.0) * QUARTER_PI)
+    let sides: [f32; 2] = if r.channels == 2 { [cos * SQRT_2, sin * SQRT_2] } else { [1.0, 0.0] }
+    // Two channels of noise, crackle or bubbles are each their own; a tone is one, panned.
+    let apart = r.channels == 2 && !(p.source is .Tone(_))
+    let times: u64 = if p.repeat is .Some(again) {
+        if again.count == 0 { REPEATS } else { again.count.to_u64() }
+    } else {
+        1
+    }
+    let each = p.length ?? (if p.repeat is .Some(again) { again.every } else { std.f32.INFINITY })
+    let (at, loud) = (p.start, 1.0f32)
+    for n in 0..std.num.min(times, REPEATS) {
+        let offset = (at.max(0.0) * rate).to_u64()
+        if offset >= total { break }
+        let turn = pitch
+        if p.repeat is .Some(again) { turn = pitch * (1.0 + again.vary * dice.signed()) }
+        let len = std.num.min((each * rate).to_u64(), total - offset)
+        if len > 0 {
+            let gain = loud * p.gain
+            let job = Job { part: i, offset, len, pitch: turn, seed: seed + n * 0x632B_E59B_D9B4_E019,
+                gain: [gain * sides[0], if apart { 0.0 } else { gain * sides[1] }] }
+            r.jobs.push(job)
+            if apart { r.jobs.push(Job { seed: job.seed ^ 0xA5A5_5A5A, gain: [0.0, gain * sides[1]], ..job }) }
+        }
+        if p.repeat is .Some(again) {
+            at += again.every * (1.0 + again.jitter * dice.signed())
+            loud *= again.fade
+        }
+    }
+}
+
+/// Goes on for `frames` sample frames; whether the sound is complete. A zero budget does no work.
+pub fn Render.step(mut r: Render, frames: u64) -> bool {
+    let left = frames
+    while left > 0 && r.stage != .Done {
+        let count = match r.stage {
+            .Sound => if r.job < r.jobs.len() { r.jobs[r.job].len } else { 0 },
+            .Fold => r.fold,
+            _ => r.keep,
+        }
+        let end = r.at + std.num.min(left, count - r.at)
+        match r.stage {
+            .Sound => if r.job < r.jobs.len() { r.sound(end) },
+            .Fold => r.fold_to(end),
+            .Peak => for x in r.out[r.at * r.channels..end * r.channels] { r.peak = r.peak.max(x.abs()) },
+            _ => {
+                let scale = if r.peak > 1e-9 { r.target / r.peak } else { 0.0 }
+                for i in r.at * r.channels..end * r.channels { r.out[i] = r.out[i] * scale }
+            },
+        }
+        left -= end - r.at
+        r.at = end
+        if end < count { break }
+        r.at = 0
+        if r.stage == .Sound && r.job < r.jobs.len() {
+            r.job += 1
+        } else {
+            r.stage = match r.stage { .Sound => .Fold, .Fold => .Peak, .Peak => .Scale, _ => .Done }
+        }
+    }
+    r.stage == .Done
+}
+
+/// Sounds the job being done up to its sample `end`.
+priv fn Render.sound(mut r: Render, end: u64) {
+    let job = r.jobs[r.job]
+    let part = r.parts[job.part]
+    if r.at == 0 { r.sounding = sounding(part, job, r.rate) }
+    for i in r.at..end {
+        let x = r.sounding.sample(part, i)
+        let at = (job.offset + i) * r.channels
+        for c in 0..r.channels { if job.gain[c] != 0.0 { r.out[at + c] = r.out[at + c] + x * job.gain[c] } }
+    }
+}
+
+/// Folds its tail over its head up to frame `end`: one fades in as the other fades out, at equal power.
+priv fn Render.fold_to(mut r: Render, end: u64) {
+    for i in r.at..end {
+        let (sin, cos) = ig.math.sin_cos((i.to_f32() + 0.5) / r.fold.to_f32() * std.f32.HALF_PI)
+        for c in 0..r.channels {
+            let at = i * r.channels + c
+            r.out[at] = r.out[at] * sin + r.out[r.keep * r.channels + at] * cos
+        }
+    }
+}
+
+/// The sound, what is left of it made now.
+pub fn Render.finish(mut r: Render) -> Pcm {
+    let _ = r.step(std.u64.MAX)
+    r.out.truncate(r.keep * r.channels)
+    let (channels, rate) = (r.channels.to_u8(), r.rate)
+    Pcm { channels, rate, data: std.mem.take(mut r.out) }
+}
+
+/// A bubble ringing: how loud, how much of that it keeps a sample, its pitch and how fast that rises.
+@derive(Copy)
+priv struct Bubble { level: f32 = 0.0, keep: f32 = 0.0, freq: f32 = 0.0, rise: f32 = 0.0, phase: f32 = 0.0 }
+
+/// A pop dying away.
+@derive(Copy)
+priv struct Pop { level: f32 = 0.0, keep: f32 = 0.0 }
+
+/// A pop or a bubble quieter than this has ended.
+priv const ENDED: f32 = 1e-3
+
+/// One layer as it sounds: everything its next sample depends on.
+priv struct Sounding {
+    dice: ig.math.Rng = ig.math.Rng {}
+    noise: Noise = Noise {}
+    wander: u64 = 0
+    osc: f32 = 0.0
+    modulator: f32 = 0.0
+    pops: [Pop; 12] = [Pop {}; 12]
+    bubbles: [Bubble; 8] = [Bubble {}; 8]
+    lowpass: Svf = Svf {}
+    highpass: Svf = Svf {}
+    bandpass: Svf = Svf {}
+    rate: f32 = 1.0
+    len: u64 = 1
+    pitch: f32 = 1.0
+    /// Samples it fades out over at its end.
+    fade: u64 = 1
+    drive: f32 = 0.0
+    drive_norm: f32 = 1.0
+    /// A slow high-pass that takes out the offset drive leaves.
+    block: f32 = 0.0
+    dc_in: f32 = 0.0
+    dc_out: f32 = 0.0
+    nyquist: f32 = 0.0
+}
+
+priv fn sounding(p: Part, job: Job, rate: f32) -> Sounding {
+    let dice = ig.math.Rng.seeded(job.seed)
+    let wander = dice.next_u64()
+    let drive = p.drive.max(0.0)
+    Sounding {
+        dice,
+        wander,
+        rate,
+        len: job.len,
+        pitch: job.pitch,
+        fade: std.num.min(std.num.max((0.003 * rate).to_u64(), 1), job.len),
+        drive,
+        drive_norm: if drive > 0.0 { 1.0 / (1.0 + drive).tanh() } else { 1.0 },
+        block: 1.0 - std.f32.TAU * 10.0 / rate,
+        nyquist: rate * 0.45,
+    }
+}
+
+/// Its sample `i`, asked in turn.
+priv fn Sounding.sample(mut s: Sounding, p: Part, i: u64) -> f32 {
+    let t = i.to_f32() / s.rate
+    let u = i.to_f32() / s.len.to_f32()
+    let (gain_mod, pitch_mod, cutoff_mod) = (1.0f32, 1.0f32, 1.0f32)
+    if p.wobble is .Some(w) {
+        let x = wander(s.wander, t * w.rate)
+        match w.to {
+            .Gain => { gain_mod = 1.0 - w.depth * (0.5 + 0.5 * x) },
+            .Pitch => { pitch_mod = exp2(w.depth * x) },
+            .Cutoff => { cutoff_mod = exp2(2.0 * w.depth * x) },
+        }
+    }
+    let x = match p.source {
+        .Noise(colour) => s.noise.next(colour, mut s.dice),
+        .Tone(tone) => s.tone(tone, u, pitch_mod),
+        .Crackle(c) => s.crackle(c),
+        .Bubbles(b) => s.bubble(b),
+    }
+    if i % 16 == 0 {
+        let q = p.filter.q.max(0.05)
+        if p.filter.lowpass is .Some(f) { tune(mut s.lowpass, f.at(u) * cutoff_mod, 10.0, q, s.rate) }
+        if p.filter.highpass is .Some(f) { tune(mut s.highpass, f.at(u) * cutoff_mod, 10.0, q, s.rate) }
+        if p.filter.bandpass is .Some(f) { tune(mut s.bandpass, f.at(u) * cutoff_mod, 10.0, q, s.rate) }
+    }
+    if p.filter.highpass is .Some(_) { x = filtered(mut s.highpass, x).2 }
+    if p.filter.lowpass is .Some(_) { x = filtered(mut s.lowpass, x).0 }
+    if p.filter.bandpass is .Some(_) { x = filtered(mut s.bandpass, x).1 * s.bandpass.k }
+    if s.drive > 0.0 {
+        let driven = (x * (1.0 + s.drive)).tanh() * s.drive_norm
+        s.dc_out = driven - s.dc_in + s.block * s.dc_out
+        s.dc_in = driven
+        x = s.dc_out
+    }
+    let edge = if i + s.fade > s.len { (s.len - i).to_f32() / s.fade.to_f32() } else { 1.0 }
+    x * p.envelope.at(t) * gain_mod * edge
+}
+
+priv fn Sounding.tone(mut s: Sounding, tone: Tone, u: f32, bend: f32) -> f32 {
+    let dt = (tone.freq.at(u) * s.pitch * bend).min(s.nyquist) / s.rate
+    let phase = s.osc
+    if tone.fm is .Some(fm) {
+        s.modulator = (s.modulator + dt * fm.ratio).fract()
+        let push = fm.index.at(u) * ig.math.sin(s.modulator * std.f32.TAU) / std.f32.TAU
+        phase = (s.osc + push).rem_euclid(1.0)
+    }
+    s.osc = (s.osc + dt).fract()
+    wave(tone.wave, phase, dt)
+}
+
+priv fn Sounding.crackle(mut s: Sounding, c: Crackle) -> f32 {
+    if s.dice.unit() < c.rate / s.rate {
+        for p in mut s.pops {
+            if p.level >= ENDED { continue }
+            let decay = c.decay * (0.5 + s.dice.unit())
+            let x = s.dice.unit()
+            p = Pop { level: x * x * x * 0.9 + 0.1, keep: ig.math.exp(-1.0 / (decay * s.rate)) }
+            break
+        }
+    }
+    let level: f32 = 0.0
+    for p in mut s.pops {
+        level += p.level
+        p.level *= p.keep
+    }
+    s.dice.signed() * level
+}
+
+priv fn Sounding.bubble(mut s: Sounding, b: Bubbles) -> f32 {
+    if s.dice.unit() < b.rate / s.rate {
+        for p in mut s.bubbles {
+            if p.level >= ENDED { continue }
+            let ring = b.decay * (0.5 + s.dice.unit()) * s.rate
+            let level = 0.3 + 0.7 * s.dice.unit()
+            let freq = s.dice.range(b.freq.from, b.freq.to) * s.pitch
+            p = Bubble { level, keep: ig.math.exp(-1.0 / ring), freq, rise: 1.0 + 2.5 / ring }
+            break
+        }
+    }
+    let v: f32 = 0.0
+    for p in mut s.bubbles {
+        if p.level >= ENDED {
+            v += p.level * ig.math.sin(p.phase * std.f32.TAU)
+            p.phase = (p.phase + p.freq.min(s.nyquist) / s.rate).fract()
+            p.freq *= p.rise
+            p.level *= p.keep
+        }
+    }
+    v
+}
+
+/// A band-limited oscillator at `phase` (0..1) stepping `dt` a sample.
+priv fn wave(wave: Wave, phase: f32, dt: f32) -> f32 {
+    match wave {
+        .Sine => ig.math.sin(phase * std.f32.TAU),
+        .Triangle => 4.0 * (phase - 0.5).abs() - 1.0,
+        .Saw => 2.0 * phase - 1.0 - blep(phase, dt),
+        .Square => (if phase < 0.5 { 1.0 } else { -1.0 }) + blep(phase, dt) - blep((phase + 0.5).fract(), dt),
+    }
+}
+
+/// The polynomial correction that keeps a jump in a waveform from aliasing.
+priv fn blep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0 { return 0.0 }
+    if t < dt {
+        let x = t / dt
+        return x + x - x * x - 1.0
+    }
+    if t > 1.0 - dt {
+        let x = (t - 1.0) / dt
+        return x * x + x + x + 1.0
+    }
+    0.0
+}
+
+/// Noise of every colour, about equally loud.
+@derive(Copy)
+priv struct Noise { pink: [f32; 3] = [0.0; 3], brown: f32 = 0.0 }
+
+priv fn Noise.next(mut n: Noise, colour: Colour, mut dice: ig.math.Rng) -> f32 {
+    let white = dice.signed()
+    match colour {
+        .White => white,
+        .Pink => {
+            // Paul Kellet's economy filter.
+            n.pink[0] = 0.99765 * n.pink[0] + white * 0.099_046
+            n.pink[1] = 0.96300 * n.pink[1] + white * 0.296_516_4
+            n.pink[2] = 0.57000 * n.pink[2] + white * 1.052_691_3
+            (n.pink[0] + n.pink[1] + n.pink[2] + white * 0.1848) * 0.3
+        },
+        .Brown => {
+            n.brown = (n.brown + 0.02 * white) / 1.02
+            n.brown * 6.0
+        },
+    }
+}
+
+/// Smooth random values of `seed` (-1..1), one a unit of `x`, eased between.
+priv fn wander(seed: u64, x: f32) -> f32 {
+    let k = x.floor()
+    let f = x - k
+    let s = f * f * (3.0 - 2.0 * f)
+    let i = k.to_i64()
+    wandered(seed, i) * (1.0 - s) + wandered(seed, i + 1) * s
+}
+
+priv fn wandered(seed: u64, i: i64) -> f32 {
+    let dice = ig.math.Rng.seeded(seed ^ i.to_u64().wrapping_mul(ig.math.GOLDEN))
+    dice.signed()
+}

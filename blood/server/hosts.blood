@@ -1,0 +1,257 @@
+/// The partitions this server hosts.
+///
+/// Each has a [[Key]] for as long as it is hosted: one higher than the last, never reused while the process runs, so a
+/// partition let go never leaves anything that named it (a session's place, an actor waiting for a level being built)
+/// pointing at another. They are kept in key order, which is *hosted order*: the order messages are delivered in,
+/// departures carried out and partitions told the time.
+namespace ig.server
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Key { pub raw: u64 }
+
+impl std.Show for Key { fn show(k: Key, mut out: str) { out.push("#${k.raw}") } }
+
+/// How many ticks of signals a partition keeps for its sessions' next states: more than the most ticks between two.
+pub const KEPT_SIGNAL_TICKS: u64 = 2 * ig.protocol.MAX_STATE_INTERVAL.to_u64()
+
+/// A partition and everything the simulation keeps with it.
+pub struct Hosted<S, C> {
+    pub key: Key
+    pub name: str
+    pub authority: ig.host.Authority<S, C>
+    /// The level it was built from (what the game is told after a load).
+    pub level: Option<str>
+    /// Its recording, if this server records.
+    pub reel: Option<Reel>
+    /// Where it is stored under its lease's epoch, if it is: the game's own partitions and founded places, and an
+    /// instance the game keeps; and which content its store has.
+    pub store: Option<ig.host.Store>
+    priv kept: ig.host.Kept
+    /// The tick of the last state handed to the [[Keeper]].
+    pub last_saved: Option<u64> = .None
+    /// The ticks it stepped since they last went there, and whether it stepped since its journal was last flushed.
+    pub journal: Vec<ig.host.JournalTick> = []
+    pub is_unflushed: bool = false
+    /// Records written under its lease's epoch so far: those of characters nobody plays here.
+    pub record_seq: u64 = 0
+    /// Newcomers sent here since its last step: they count against its vacancies until the world took them in.
+    pub routed: u32 = 0
+    /// Who asked for each op queued for its next step, in order.
+    pub asked: Vec<Asker> = []
+    /// Hosted because an operator visited it, or as an instance the rules sent someone to: nobody is routed here at
+    /// sign-in, and once nobody needs it, it is let go.
+    pub on_demand: bool
+    /// A place a player founded.
+    pub founded: bool = false
+    /// The lease it is hosted under; none for a visit's level, known to this node only.
+    pub epoch: Option<ig.kernel.Epoch> = .None
+    /// Being let go at the control plane's word: its players are on their way out until then.
+    pub unhosting: Option<u64> = .None
+    /// Whether it stepped this tick: only then is it asked what it sends.
+    pub stepped: bool = false
+    /// Since when (in the server's ticks) it could be let go, if it could.
+    pub vacant_since: Option<u64> = .None
+    /// What its last directory report said, and whether it stepped since.
+    pub reported: Option<Reported> = .None
+    pub is_unreported: bool = true
+    /// The signals of its last few ticks, oldest first, without what no client may ever be sent.
+    pub signals: Vec<ig.kernel.Signals> = []
+    priv kinds: ig.kernel.SignalKinds
+    pub costs: TickCosts
+    /// Its level's table of costs.
+    pub table: u64 = 0
+    /// The sessions in it, and what each is shown it by, in the same order.
+    pub seated: Vec<u64> = []
+    pub viewers: Vec<ig.kernel.Viewer> = []
+    pub replication: ig.kernel.Replication
+    pub views: ig.host.Views
+    /// The content it names.
+    pub reach: Reach = Reach {}
+    /// Whether someone watches it live, or could (an episode is going on): what a screening starts from is kept then,
+    /// for one `delay` ticks behind, and the input of the last tick.
+    is_watched: bool = false
+    delay: u64 = 0
+    history: History<S, C>
+    input: Option<ig.kernel.TickInput<C>> = .None
+    /// What happens in its episodes, while it is recorded, and what the game's chronicler remembers.
+    chronicle: ig.kernel.Chronicle = ig.kernel.Chronicle.new()
+    priv memory: Vec<u8> = []
+}
+
+pub fn Hosted.new<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    game: ig.kernel.Game<S, C>, name: str, level: Option<str>, move world: ig.kernel.World<S>, state_every: u32,
+    on_demand: bool
+) -> Hosted<S, C> {
+    let authority = ig.host.Authority.new(game, world)
+    authority.state_every = state_every
+    Hosted<S, C> {
+        key: Key { raw: 0 }, name: name.clone(), authority, level: level.clone(), reel: .None, store: .None,
+        kept: ig.host.Kept.new(), on_demand, kinds: game.rules.signal_kinds(),
+        replication: ig.kernel.Replication.new(game), costs: TickCosts.new(), views: std.Default.default(),
+        history: History.new(),
+    }
+}
+
+/// The tick its world is at.
+pub fn Hosted.now<S: std.Storable, C: std.Storable>(h: Hosted<S, C>) -> u64 { h.authority.world.tick }
+
+/// One tick: decide the input, step, take it for the recording and the journal (the world's hash once for both), keep
+/// its signals for the sessions' next states and what screenings start from. Every part is timed.
+pub fn Hosted.tick<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable + ig.kernel.Wire, T: Title<S, C>>(
+    mut h: Hosted<S, C>, game: ig.kernel.Game<S, C>, title: T, build: ig.host.Build
+) needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let input = h.authority.step_metered(game, mut h.costs.step, { => std.sys.Clock.now() - began })
+    h.costs.stepped()
+    h.routed = 0
+    let is_kept = h.store is .Some(_)
+    let is_recorded = false
+    if h.reel is .Some(_) { is_recorded = h.reel_ready(game, build) }
+    if is_kept || is_recorded {
+        let hash = h.authority.world.hash()
+        h.costs.lap(HASH, std.sys.Clock.now() - began)
+        let journaled: Option<ig.host.JournalTick> = .None
+        if is_recorded {
+            journaled = h.reel_tick(input, hash, is_kept)
+            h.costs.lap(RECORD, std.sys.Clock.now() - began)
+        }
+        if is_kept {
+            if journaled is .None { journaled = .Some(ig.host.JournalTick.of(input, hash)) }
+            if journaled is .Some(tick) { h.journal.push(tick.clone()) }
+            h.costs.lap(JOURNAL, std.sys.Clock.now() - began)
+        }
+    }
+    if h.reel is .Some(_) && Title.chronicles(title) {
+        Title.chronicle(title, mut h.memory, h.authority.world, mut h.chronicle)
+        h.costs.lap(CHRONICLE, std.sys.Clock.now() - began)
+    }
+    h.history.record(input, h.authority.world, h.is_watched, h.delay)
+    h.input = if h.is_watched { .Some(input) } else { .None }
+    h.keep_signals()
+    h.costs.lap(HISTORY, std.sys.Clock.now() - began)
+    h.costs.is_full = h.costs.batch.tick(h.costs.step, h.costs.parts)
+    h.costs.parts[METERING] = std.sys.Clock.now() - began - h.costs.last
+}
+
+priv fn Hosted.reel_ready<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut h: Hosted<S, C>, game: ig.kernel.Game<S, C>, build: ig.host.Build
+) -> bool {
+    let .Some(reel) = std.mem.take(mut h.reel) else { return false }
+    let is_ready = reel.is_ready(game, h.authority.world, build)
+    h.reel = .Some(reel)
+    is_ready
+}
+
+priv fn Hosted.reel_tick<S: ig.kernel.Columns + std.Storable, C: ig.kernel.Wire>(
+    mut h: Hosted<S, C>, input: ig.kernel.TickInput<C>, hash: ig.kernel.StateHash, journal: bool
+) -> Option<ig.host.JournalTick> {
+    let .Some(reel) = std.mem.take(mut h.reel) else { return .None }
+    let journaled = reel.record(input, h.authority.world, hash, journal)
+    h.reel = .Some(reel)
+    journaled
+}
+
+/// The world's signals of the tick it just made, for its sessions, and those too old let go.
+priv fn Hosted.keep_signals<S: std.Storable, C: std.Storable>(mut h: Hosted<S, C>) {
+    let tick = h.authority.world.tick
+    let spare: Option<ig.kernel.Signals> = .None
+    while h.signals.len() > 0 && h.signals[0].tick() + KEPT_SIGNAL_TICKS < tick { spare = h.signals.try_remove(0) }
+    if h.authority.world.signals.is_empty() { return }
+    let kept = spare ?? ig.kernel.Signals.new(0)
+    kept.become(h.authority.world.signals)
+    kept.without_private(h.kinds)
+    h.signals.push(kept)
+}
+
+/// How many more newcomers it takes now, by its own account less those already sent here; none if it takes none.
+pub fn Hosted.room<S: std.Storable, C: std.Storable>(h: Hosted<S, C>, hosting: ig.kernel.Hosting<S>) -> Option<u32> {
+    match hosting.admit(h.authority.world, 0) {
+        .Open { vacancies: std.u32.MAX } => .Some(std.u32.MAX),
+        .Open { vacancies } if vacancies > h.routed => .Some(vacancies - h.routed),
+        _ => .None,
+    }
+}
+
+/// What it holds now, to be saved.
+pub fn Hosted.stored<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut h: Hosted<S, C>, game: ig.kernel.Game<S, C>, build: ig.host.Build, epoch: ig.kernel.Epoch, unix: u64
+) -> ig.host.Stored {
+    h.last_saved = .Some(h.now())
+    ig.host.Stored.of(game, h.authority.world, build, h.level, epoch, mut h.kept, unix)
+}
+
+/// It is stored as `store` from now on: nothing of its content is there yet.
+pub fn Hosted.store_as<S: std.Storable, C: std.Storable>(mut h: Hosted<S, C>, store: Option<ig.host.Store>) {
+    h.store = store.clone()
+    h.kept = ig.host.Kept.new()
+    h.journal.clear()
+}
+
+/// Whose `actor` is, for its recording.
+pub fn Hosted.note_account<S: std.Storable, C: std.Storable>(mut h: Hosted<S, C>, actor: ig.kernel.ActorId, account: str, character: str) {
+    let tick = h.now()
+    let .Some(reel) = std.mem.take(mut h.reel) else { return }
+    reel.account(tick, actor, account, character)
+    h.reel = .Some(reel)
+}
+
+/// The place of `session` among those in it.
+priv fn Hosted.seat_of<S: std.Storable, C: std.Storable>(h: Hosted<S, C>, session: u64) -> Option<u64> {
+    for i in 0..h.seated.len() { if h.seated[i] == session { return .Some(i) } }
+    .None
+}
+
+/// `session` plays `actor` here: its next state is of this world, with the signals from now on.
+pub fn Hosted.show_to<S: std.Storable, C: std.Storable>(mut h: Hosted<S, C>, session: u64, actor: ig.kernel.ActorId) {
+    let viewer = ig.kernel.Viewer.new(actor)
+    viewer.since = h.now()
+    h.seated.push(session)
+    h.viewers.push(viewer)
+}
+
+/// `session` was shown something else until now: its next state has the signals from here on.
+fn Hosted.skip<S: std.Storable, C: std.Storable>(mut h: Hosted<S, C>, session: u64) {
+    if h.seat_of(session) is .Some(i) { h.viewers[i].since = h.now() }
+}
+
+/// `session` is shown it no longer.
+pub fn Hosted.hide_from<S: std.Storable, C: std.Storable>(mut h: Hosted<S, C>, session: u64) {
+    let .Some(i) = h.seat_of(session) else { return }
+    let _ = h.seated.try_remove(i)
+    let _ = h.viewers.try_remove(i)
+}
+
+/// The hosted partitions, in key order.
+pub struct Hosts<S, C> { pub list: Vec<Hosted<S, C>> = [], priv next: u64 = 0 }
+
+/// Host `hosted`, last in hosted order, under a new key.
+pub fn Hosts.push<S: std.Storable, C: std.Storable>(mut all: Hosts<S, C>, move hosted: Hosted<S, C>) -> Key {
+    let key = Key { raw: all.next }
+    all.next += 1
+    hosted.key = key
+    all.list.push(hosted)
+    key
+}
+
+/// Where partition `key` is in hosted order, while it is hosted.
+pub fn Hosts.place<S: std.Storable, C: std.Storable>(all: Hosts<S, C>, key: Key) -> Option<u64> {
+    let (low, high) = (0u64, all.list.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if all.list[mid].key.raw < key.raw { low = mid + 1 } else { high = mid }
+    }
+    if low < all.list.len() && all.list[low].key == key { .Some(low) } else { .None }
+}
+
+/// The partition hosted as `name`.
+pub fn Hosts.named<S: std.Storable, C: std.Storable>(all: Hosts<S, C>, name: str) -> Option<u64> {
+    for i in 0..all.list.len() { if all.list[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Hosts.keys<S: std.Storable, C: std.Storable>(all: Hosts<S, C>) -> Vec<Key> { [all.list[i].key for i in 0..all.list.len()] }
+
+/// Let partition `key` go, and hand it back.
+pub fn Hosts.remove<S: std.Storable, C: std.Storable>(mut all: Hosts<S, C>, key: Key) -> Option<Hosted<S, C>> {
+    match all.place(key) { .Some(i) => all.list.try_remove(i), .None => .None }
+}

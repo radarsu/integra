@@ -1,0 +1,179 @@
+/// A frame's list tested against every view at once and each item stored once.
+///
+/// The list is tested view by view, each test setting one bit of each item's view mask, and each item seen by any
+/// view is stored once, grouped by its mask. Instanced draws read a contiguous run of instances, so the groups
+/// are laid out in the Gray-code order of their masks with the first view (the camera) as the highest bit: in
+/// that order the masks having any one bit fall into few runs (the highest two bits into one run each, the next
+/// into at most two, ...), so each view draws its items as a few runs ([[view_ranges]]) and an instance seen by
+/// the camera and by a shadow cascade is copied and uploaded once, not once per view. A view whose items fall
+/// into more than [[MAX_RUNS]] runs gets a contiguous copy of its own instead.
+namespace ig.render
+
+/// The items one set of views sees: their view mask (bit `v`: view `v` sees them) and their range of the packed
+/// list.
+@derive(Copy, Eq, Show)
+pub struct Bucket { mask: u16, range: Span }
+
+@derive(Copy)
+priv struct MaskGroup { rank: u32, mask: u16, count: u32 }
+
+/// The scratch of [[ViewCull.cull]], kept from frame to frame.
+pub struct ViewCull {
+    /// What its items' spheres carry over their own radius: [[SWAY_MARGIN]] for static mesh instances, nothing
+    /// for boxes and spheres, which do not sway.
+    margin: f32 = SWAY_MARGIN
+    priv spheres: Vec<ig.math.Vec4> = []
+    priv masks: Vec<u16> = []
+    /// Per view mask: how many items have it (none between lists), then where its group's next one goes.
+    priv slot: Vec<u32> = []
+    priv groups: Vec<MaskGroup> = []
+    /// Per item stored, which it is.
+    priv order: Vec<u32> = []
+}
+
+/// A cull whose items' spheres carry `margin` over their own radius.
+pub fn ViewCull.new(margin: f32 = SWAY_MARGIN) -> ViewCull { ViewCull { margin } }
+
+/// Tests `items` (each one's sphere by `sphere`) against every view of `views` whose bit `allowed` has, appends
+/// each seen by any of them to `out` once, grouped by the views that see it, and appends the groups to `buckets`.
+/// Answers how many were appended. Where only one view is asked nothing is grouped: what it sees is copied as it
+/// is told ([[MeshView.copy_seen]]). (Inlined, and `sphere` with it.)
+@inline(always)
+pub fn ViewCull.cull<T: std.Copy + std.Storable>(
+    mut c: ViewCull, items: [T], views: [MeshView], allowed: u16, mut out: Vec<T>, mut buckets: Vec<Bucket>,
+    sphere: |T| -> ig.math.Vec4,
+) -> u64 requires views.len() <= MAX_VIEWS {
+    if items.is_empty() || views.is_empty() { return 0 }
+    let asked = allowed.to_u32() & ((1u32 << views.len().to_u32()) - 1)
+    if asked == 0 { return 0 }
+    c.spheres.clear()
+    c.spheres.reserve(items.len())
+    for i in items { c.spheres.push(sphere(i)) }
+    if asked & (asked - 1) == 0 {
+        let start = out.len().to_u32()
+        let seen = views[asked.trailing_zeros().to_u64()].copy_seen(items, c.spheres, c.margin, mut out)
+        if seen > 0 { buckets.push(.{ mask: asked.to_u16(), range: .{ start, end: out.len().to_u32() } }) }
+        return seen
+    }
+    let total = c.sort_seen(views, allowed, out.len().to_u32(), mut buckets)
+    out.reserve(total)
+    for i in c.order { out.items.copy_from_slice(out.len(), items, i.to_u64(), 1) }
+    total
+}
+
+/// Appends to `out` those of `items`, whose spheres are `spheres`, that this view sees, in their order, and answers
+/// how many. Each is written where the next one seen goes and kept by moving past it: a scattered scene has no pattern
+/// to predict a branch by. Four at a time, all copied at once where all are seen and none where none is.
+priv fn MeshView.copy_seen<T: std.Copy + std.Storable>(
+    v: MeshView, items: [T], spheres: [ig.math.Vec4], margin: f32, mut out: Vec<T>,
+) -> u64 requires spheres.len() == items.len() {
+    let n = items.len()
+    let start = out.len()
+    let end = start
+    out.reserve(n)
+    let at: u64 = 0
+    while !v.is_local() && n - at >= 4 {
+        let seen = v.frustum.sees4(spheres, at)
+        if seen == 15 {
+            out.items.copy_from_slice(end, items, at, 4)
+            end += 4
+        } else if seen != 0 {
+            for lane: u32 in 0..4 {
+                out.items.copy_from_slice(end, items, at + lane.to_u64(), 1)
+                end += ((seen >> lane) & 1).to_u64()
+            }
+        }
+        at += 4
+    }
+    while at < n {
+        out.items.copy_from_slice(end, items, at, 1)
+        if v.sees_carrying(spheres[at], margin) { end += 1 }
+        at += 1
+    }
+    out.truncate(end)
+    end - start
+}
+
+/// `order` made the items seen, by group, from the spheres.
+priv fn ViewCull.sort_seen(
+    mut c: ViewCull, views: [MeshView], allowed: u16, base: u32, mut buckets: Vec<Bucket>,
+) -> u64 {
+    let n = c.spheres.len()
+    c.masks.truncate(n)
+    for m in mut c.masks { m = 0 }
+    while c.masks.len() < n { c.masks.push(0) }
+    for v: u16 in 0..views.len().to_u16() {
+        if (allowed >> v) & 1 != 0 { views[v.to_u64()].mark(c.spheres, mut c.masks, 1 << v, c.margin) }
+    }
+
+    // The masks that occur, and how many items have each.
+    let size = 1u64 << views.len()
+    while c.slot.len() < size { c.slot.push(0) }
+    c.groups.clear()
+    for mask in c.masks {
+        let m = mask.to_u64()
+        let count = c.slot[m]
+        if count == 0 && m != 0 { c.groups.push(.{ rank: gray_rank(m.to_u32(), views.len().to_u32()), mask, count }) }
+        c.slot[m] = count + 1
+    }
+    for g in mut c.groups { g.count = c.slot[g.mask.to_u64()] }
+    c.groups.sort_unstable_by { a, b => a.rank.cmp(b.rank) }
+
+    // Each group's place, then each item seen into its group's.
+    let total: u32 = 0
+    for g in c.groups {
+        c.slot[g.mask.to_u64()] = total
+        buckets.push(.{ mask: g.mask, range: .{ start: base + total, end: base + total + g.count } })
+        total += g.count
+    }
+    while c.order.len() < total.to_u64() { c.order.push(0) }
+    c.order.truncate(total.to_u64())
+    let i: u32 = 0
+    for mask in c.masks {
+        if mask != 0 {
+            let at = c.slot[mask.to_u64()]
+            c.order[at.to_u64()] = i
+            c.slot[mask.to_u64()] = at + 1
+        }
+        i += 1
+    }
+    c.slot[0] = 0
+    for g in c.groups { c.slot[g.mask.to_u64()] = 0 }
+    total.to_u64()
+}
+
+/// The rank of view mask `mask` (of `views` views) in Gray-code order with view 0 as the highest bit: groups
+/// sorted by it keep the masks having any one view's bit in few runs.
+priv fn gray_rank(mask: u32, views: u32) -> u32 {
+    let key = mask.reverse_bits() >> (32 - views)
+    let rank = key
+    let shifted = key >> 1
+    while shifted != 0 {
+        rank ^= shifted
+        shifted = shifted >> 1
+    }
+    rank
+}
+
+/// Appends to `out` the ranges of `items` that view `v` draws of a list [[ViewCull.cull]] grouped into `buckets`:
+/// its groups' runs, or, past [[MAX_RUNS]] of them, one range of a copy of its items appended to `items`.
+pub fn view_ranges<T: std.Copy + std.Storable>(buckets: [Bucket], v: u16, mut items: Vec<T>, mut out: Vec<Span>) {
+    let first = out.len()
+    for b in buckets {
+        if (b.mask >> v) & 1 == 0 { continue }
+        if out.len() > first && out[out.len() - 1].end == b.range.start {
+            out[out.len() - 1].end = b.range.end
+        } else {
+            out.push(b.range)
+        }
+    }
+    if out.len() - first <= MAX_RUNS { return }
+    let start = items.len().to_u32()
+    for r in first..out.len() {
+        let n = out[r].len().to_u64()
+        items.reserve(n)
+        items.items.copy_within(items.len(), out[r].start.to_u64(), n)
+    }
+    out.truncate(first)
+    out.push(.{ start, end: items.len().to_u32() })
+}

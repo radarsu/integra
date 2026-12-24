@@ -131,7 +131,8 @@ pub fn run(command: ImageCommand) -> Result<Value, String> {
             let picture = Image::load(&image)?;
             let (rect, name) = locate(&picture, &image, rect, region.as_deref(), regions.as_deref())?;
             let [x, y, w, h] = rect;
-            let rect = picture.clip([x.saturating_sub(pad), y.saturating_sub(pad), w + 2 * pad, h + 2 * pad])?;
+            let wider = |side: u32| side.saturating_add(pad.saturating_mul(2));
+            let rect = picture.clip([x.saturating_sub(pad), y.saturating_sub(pad), wider(w), wider(h)])?;
             let tag = name.as_deref().map_or("crop".to_string(), |n| n.replace(['/', ' '], "-"));
             let out = out.unwrap_or_else(|| derived(&image, &tag));
             let cut = picture.crop(rect).scaled(scale_factor(scale)?, smooth);

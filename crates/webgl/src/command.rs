@@ -2,18 +2,18 @@
 //! [`Command`]s that `Queue::submit` carries out (`execute.rs`). Recording keeps wgpu's ordering
 //! (a `write_buffer` before a submit is seen by it) and does the work that does not need the
 //! context: bind groups are resolved to the binding slots of the pipeline's layout, `first_instance`
-//! is folded into the per-instance vertex buffer offsets, and a draw's vertex input becomes the key
-//! of a cached vertex array. Commands carry raw GL names; what must outlive them is held by the
-//! bind groups and bundles they came from (see `resource.rs`).
+//! and `base_vertex` are folded into the vertex buffer offsets, and a draw's vertex input becomes
+//! the key of a cached vertex array. Commands carry raw GL names; what must outlive them is held by
+//! the bind groups and bundles they came from (see `resource.rs`).
 
-use crate::caps::{MAX_BIND_GROUPS, MAX_COLOR_ATTACHMENTS, MAX_TEXTURE_SLOTS};
+use crate::caps::{MAX_BIND_GROUPS, MAX_COLOR_ATTACHMENTS, MAX_TEXTURE_SLOTS, MAX_VERTEX_BUFFERS};
 use crate::device::{Shared, unsupported};
 use crate::resource::{
     self, Aspect, Attachment, BindGroup, BindGroupData, BufferInner, Resource, TextureBinding, TextureInner,
 };
 use crate::shader::{Pipeline, RenderPipeline};
 use crate::sync::Lock;
-use crate::vertex::{KEY_BUFFERS, VertexKey};
+use crate::vertex::VertexKey;
 use std::sync::Arc;
 
 /// Dynamic offsets one bind group may take.
@@ -60,7 +60,6 @@ pub(crate) enum Command {
         index_type: u32,
         count: u32,
         offset: u32,
-        base_vertex: i32,
         first_instance: u32,
         instances: u32,
     },
@@ -343,7 +342,7 @@ impl wgpu::custom::CommandEncoderInterface for CommandEncoder {
         copy_size: wgpu::Extent3d,
     ) {
         let texture = resource::api_texture(destination.texture);
-        match region(texture, &destination) {
+        match texture.transferable().and_then(|()| region(texture, &destination)) {
             Ok(dst) => self.copy(Copy::BufferToTexture {
                 src: resource::api_buffer(source.buffer).raw,
                 layout: source.layout,
@@ -361,7 +360,8 @@ impl wgpu::custom::CommandEncoderInterface for CommandEncoder {
         copy_size: wgpu::Extent3d,
     ) {
         let texture = resource::api_texture(source.texture);
-        match readable(texture).and_then(|()| region(texture, &source)) {
+        let readable = readable(texture).and_then(|()| texture.transferable());
+        match readable.and_then(|()| region(texture, &source)) {
             Ok(src) => self.copy(Copy::TextureToBuffer {
                 src,
                 dst: resource::api_buffer(destination.buffer).raw,
@@ -604,11 +604,11 @@ struct Recorder {
     /// Per texture unit, the sampler last bound (`None`: not known).
     unit_samplers: [Option<Option<glow::Sampler>>; MAX_TEXTURE_SLOTS],
     samplers_dirty: bool,
-    vertex: [Option<(glow::Buffer, u64)>; KEY_BUFFERS],
+    vertex: [Option<(glow::Buffer, u64)>; MAX_VERTEX_BUFFERS],
     index: Option<(glow::Buffer, u64, wgpu::IndexFormat)>,
     vertex_dirty: bool,
-    /// The first instance the last vertex array was made for.
-    vertex_first_instance: u32,
+    /// The first instance and base vertex the last vertex array was made for.
+    vertex_from: (u32, i32),
     last_vertex: Option<VertexKey>,
 }
 
@@ -651,7 +651,10 @@ impl Recorder {
     }
 
     fn set_vertex_buffer(&mut self, slot: u32, buffer: Option<&BufferInner>, offset: u64) {
-        assert!((slot as usize) < KEY_BUFFERS, "integra-webgl: at most {KEY_BUFFERS} vertex buffer slots");
+        assert!(
+            (slot as usize) < MAX_VERTEX_BUFFERS,
+            "integra-webgl: at most {MAX_VERTEX_BUFFERS} vertex buffer slots"
+        );
         self.vertex[slot as usize] = buffer.map(|b| (b.raw, offset));
         self.vertex_dirty = true;
     }
@@ -661,10 +664,13 @@ impl Recorder {
         self.vertex_dirty = true;
     }
 
-    /// Emit what the next draw needs; `None` if it cannot draw (no valid pipeline).
-    fn flush(&mut self, list: &mut CommandList, first_instance: u32) -> Option<()> {
-        let pipeline = self.pipeline.clone()?;
-        let program = pipeline.program.as_ref()?;
+    /// Emit what the next draw needs; false if it cannot draw (no valid pipeline).
+    fn flush(&mut self, list: &mut CommandList, first_instance: u32, base_vertex: i32) -> Result<bool, String> {
+        let Some(pipeline) = self.pipeline.clone() else { return Ok(false) };
+        let Some(program) = pipeline.program.as_ref() else { return Ok(false) };
+        if base_vertex != 0 && program.reads_vertex_index {
+            return Err(unsupported("a base vertex for a shader that asks for the vertex index"));
+        }
         if self.dirty_groups != 0 {
             for group in 0..MAX_BIND_GROUPS {
                 if self.dirty_groups & (1 << group) == 0 {
@@ -702,29 +708,34 @@ impl Recorder {
             self.samplers_dirty = true;
         }
         if self.samplers_dirty {
-            for (unit, slot) in program.sampler_map.iter().enumerate() {
-                let Some(slot) = slot else { continue };
-                let sampler = self.sampler_slots[*slot as usize];
-                if self.unit_samplers[unit] != Some(sampler) {
-                    self.unit_samplers[unit] = Some(sampler);
-                    list.commands.push(Command::Sampler { unit: unit as u8, sampler });
+            for &(unit, slot) in &program.units {
+                // A texture whose texels are only loaded takes no sampler: one left on its unit,
+                // filtering what cannot be filtered, would have it read as black.
+                let sampler = slot.and_then(|slot| self.sampler_slots[slot as usize]);
+                if self.unit_samplers[unit as usize] != Some(sampler) {
+                    self.unit_samplers[unit as usize] = Some(sampler);
+                    list.commands.push(Command::Sampler { unit, sampler });
                 }
             }
             self.samplers_dirty = false;
         }
         let instanced = pipeline.instance_mask != 0;
-        if self.vertex_dirty || (instanced && first_instance != self.vertex_first_instance) {
+        let (made_instance, made_vertex) = self.vertex_from;
+        if self.vertex_dirty || (instanced && first_instance != made_instance) || base_vertex != made_vertex {
             let mut key = VertexKey {
                 layout: pipeline.vertex_id,
-                len: pipeline.vertex.buffers.len().min(KEY_BUFFERS) as u8,
-                buffers: [None; KEY_BUFFERS],
+                len: pipeline.vertex.buffers.len() as u8,
+                buffers: [None; MAX_VERTEX_BUFFERS],
                 index: self.index.map(|i| i.0),
             };
-            for (slot, layout) in pipeline.vertex.buffers.iter().enumerate().take(KEY_BUFFERS) {
+            for (slot, layout) in pipeline.vertex.buffers.iter().enumerate() {
                 if let (Some(layout), Some((buffer, offset))) = (layout, self.vertex[slot]) {
-                    let instance_offset =
-                        if layout.instance { first_instance as u64 * layout.stride as u64 } else { 0 };
-                    key.buffers[slot] = Some((buffer, (offset + instance_offset) as u32));
+                    let from = if layout.instance { i64::from(first_instance) } else { i64::from(base_vertex) };
+                    let start = offset as i64 + from * i64::from(layout.stride);
+                    if !(0..=i64::from(i32::MAX)).contains(&start) {
+                        return Err(format!("integra-webgl: vertex buffer {slot} is read from byte {start} on"));
+                    }
+                    key.buffers[slot] = Some((buffer, start as u32));
                 }
             }
             if self.last_vertex != Some(key) {
@@ -733,13 +744,18 @@ impl Recorder {
                 self.last_vertex = Some(key);
             }
             self.vertex_dirty = false;
-            self.vertex_first_instance = first_instance;
+            self.vertex_from = (first_instance, base_vertex);
         }
-        Some(())
+        Ok(true)
     }
 
-    fn draw(&mut self, list: &mut CommandList, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
-        if self.flush(list, instances.start).is_some() {
+    fn draw(
+        &mut self,
+        list: &mut CommandList,
+        vertices: std::ops::Range<u32>,
+        instances: std::ops::Range<u32>,
+    ) -> Result<(), String> {
+        if self.flush(list, instances.start, 0)? {
             list.commands.push(Command::Draw {
                 first_vertex: vertices.start,
                 count: vertices.end - vertices.start,
@@ -747,6 +763,7 @@ impl Recorder {
                 instances: instances.end - instances.start,
             });
         }
+        Ok(())
     }
 
     fn draw_indexed(
@@ -759,7 +776,7 @@ impl Recorder {
         let Some((_, offset, format)) = self.index else {
             return Err("integra-webgl: an indexed draw without an index buffer".into());
         };
-        if self.flush(list, instances.start).is_some() {
+        if self.flush(list, instances.start, base_vertex)? {
             let (size, index_type) = match format {
                 wgpu::IndexFormat::Uint16 => (2, glow::UNSIGNED_SHORT),
                 wgpu::IndexFormat::Uint32 => (4, glow::UNSIGNED_INT),
@@ -768,7 +785,6 @@ impl Recorder {
                 index_type,
                 count: indices.end - indices.start,
                 offset: (offset + size * indices.start as u64) as u32,
-                base_vertex,
                 first_instance: instances.start,
                 instances: instances.end - instances.start,
             });
@@ -859,7 +875,9 @@ impl wgpu::custom::RenderPassInterface for RenderPass {
     }
 
     fn draw(&mut self, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
-        self.recorder.draw(&mut self.list, vertices, instances);
+        if let Err(error) = self.recorder.draw(&mut self.list, vertices, instances) {
+            self.shared.report(error);
+        }
     }
 
     fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>) {
@@ -1060,7 +1078,9 @@ impl wgpu::custom::RenderBundleEncoderInterface for RenderBundleEncoder {
     }
 
     fn draw(&mut self, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
-        self.recorder.draw(&mut self.list, vertices, instances);
+        if let Err(error) = self.recorder.draw(&mut self.list, vertices, instances) {
+            self.shared.report(error);
+        }
     }
 
     fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>) {

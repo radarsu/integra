@@ -1,0 +1,351 @@
+/// Servers and clients of [[Connections]] on loopback.
+namespace ig.net
+
+/// What [[Connections]] stands on, live.
+priv layer LiveNet = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+/// Turns `net` round once: lets in who asks for `/ws`, says back whatever it hears, or goodbye when
+/// told `close`. Returns what happened.
+priv fn echo_once(
+    mut net: Connections, mut events: NetEvents,
+) -> str needs { NetHost, std.test.Asserts } fails { std.sys.IoError } {
+    net.wait(mut events, 1_000_000)?
+    for event in events.list {
+        match event {
+            .Asked { id, path, .. } => if path == "/ws" || path == "/wt" {
+                net.accept(id)
+            } else {
+                net.refuse(id, 404)
+            },
+            .Message { id, bytes } => if std.bytes.eq(events.view(bytes), "close") {
+                net.close(id, 4001, "as asked")
+            } else {
+                assert_taken(net.send(id, events.view(bytes)))
+            },
+            .Datagram { id, bytes } => assert_taken(net.send_newest(id, events.view(bytes))),
+            _ => {},
+        }
+    }
+    told(events)
+}
+
+priv fn assert_taken(sent: Sent) needs { std.test.Asserts } { assert sent is .Taken }
+
+/// A server and a client that are connected, the server's id for the client and the client's own.
+priv fn meet(mut server: Connections, mut client: Connections) -> (ConnectionId, ConnectionId)
+    needs { NetHost, std.test.Asserts } fails { std.sys.IoError } {
+    let port = server.listen(std.sys.SocketAddr.localhost(0))?
+    let mine = client.dial(std.sys.SocketAddr.localhost(port), "localhost", "/ws")?
+    let events = NetEvents.new()
+    let theirs = mine
+    for _ in 0..1000u64 {
+        server.wait(mut events, 1_000_000)?
+        for event in events.list { if event is .Asked { id, .. } { server.accept(id); theirs = id } }
+        client.wait(mut events, 1_000_000)?
+        for event in events.list { if event is .Opened { .. } { return (theirs, mine) } }
+    }
+    assert false
+    (theirs, mine)
+}
+
+/// The next thing `net` has to tell, both turned until then.
+priv fn next_told(mut net: Connections, mut other: Connections) -> str needs { NetHost } fails { std.sys.IoError } {
+    let events = NetEvents.new()
+    for _ in 0..3000u64 {
+        other.wait(mut events, 100_000)?
+        net.wait(mut events, 1_000_000)?
+        let said = told(events)
+        if said.len() > 0 { return said }
+    }
+    "nothing"
+}
+
+/// Pings so seldom that no test sees one.
+priv const QUIET: NetLimits = NetLimits { probe: 1_000_000_000_000 }
+
+test "messages of any length go there and back in order" {
+    provide { LiveNet } {
+        let server = Connections.open(NetLimits { message: 3_000_000, ..QUIET })?
+        defer server.shut()
+        let client = Connections.open(NetLimits { message: 3_000_000, ..QUIET })?
+        defer client.shut()
+        let (_, mine) = meet(mut server, mut client)?
+        let lengths = [0u64, 1, 125, 126, 65_535, 65_536, 65_537, 2_500_000, 3]
+        for i in 0..lengths.len() {
+            let message = Vec.filled<u8>(lengths[i], i.to_u8())
+            assert client.send(mine, message) is .Taken
+        }
+        let events = NetEvents.new()
+        let back: u64 = 0
+        for _ in 0..3000u64 {
+            let _ = echo_once(mut server, mut events)?
+            client.wait(mut events, 1_000_000)?
+            for event in events.list {
+                let .Message { bytes, .. } = event else { continue }
+                let view = events.view(bytes)
+                assert view.len() == lengths[back]
+                assert view.len() == 0 || (view[0] == back.to_u8() && view[view.len() - 1] == back.to_u8())
+                back += 1
+            }
+            if back == lengths.len() { break }
+        }
+        assert back == lengths.len()
+        assert client.queued(mine) == 0
+    }
+}
+
+test "another path is refused, and the id is over" {
+    provide { LiveNet } {
+        let server = Connections.open(QUIET)?
+        defer server.shut()
+        let client = Connections.open(QUIET)?
+        defer client.shut()
+        let port = server.listen(std.sys.SocketAddr.localhost(0))?
+        let mine = client.dial(std.sys.SocketAddr.localhost(port), "localhost", "/nowhere")?
+        let events = NetEvents.new()
+        let heard: str = ""
+        for _ in 0..1000u64 {
+            let _ = echo_once(mut server, mut events)?
+            client.wait(mut events, 1_000_000)?
+            heard.push(told(events))
+            if heard.len() > 0 { break }
+        }
+        assert heard == "refused:404"
+        assert client.send(mine, "x") is .Gone
+    }
+}
+
+test "a goodbye comes after what was said before it" {
+    provide { LiveNet } {
+        let server = Connections.open(QUIET)?
+        defer server.shut()
+        let client = Connections.open(QUIET)?
+        defer client.shut()
+        let (theirs, _) = meet(mut server, mut client)?
+        assert server.send(theirs, "last") is .Taken
+        server.close(theirs, 4001, "enough")
+        assert server.send(theirs, "too late") is .Gone
+        let said = next_told(mut client, mut server)?
+        assert said == "m:last closed:4001:enough" || said == "m:last"
+        for _ in 0..50u64 {
+            let _ = echo_once(mut client, mut NetEvents.new())?
+            let _ = echo_once(mut server, mut NetEvents.new())?
+        }
+        assert server.count() == 0 && client.count() == 0
+    }
+}
+
+test "who hangs up is lost, and the place is given to another under another name" {
+    provide { LiveNet } {
+        let server = Connections.open(QUIET)?
+        defer server.shut()
+        let theirs = {
+            let first = Connections.open(QUIET)?
+            defer first.shut()
+            meet(mut server, mut first)?.0
+        }
+        let second = Connections.open(QUIET)?
+        defer second.shut()
+        assert next_told(mut server, mut second)? == "lost"
+        let (again, _) = meet(mut server, mut second)?
+        assert again.slot == theirs.slot && again != theirs
+        assert server.send(theirs, "x") is .Gone
+        server.close(theirs, 1000, "")
+        assert server.send(again, "x") is .Taken
+    }
+}
+
+test "past the most there may be, one is hung up on" {
+    provide { LiveNet } {
+        let server = Connections.open(NetLimits { connections: 1, ..QUIET })?
+        defer server.shut()
+        let client = Connections.open(QUIET)?
+        defer client.shut()
+        let (_, _) = meet(mut server, mut client)?
+        let port = server.listen(std.sys.SocketAddr.localhost(0))?
+        let _ = client.dial(std.sys.SocketAddr.localhost(port), "localhost", "/ws")?
+        assert next_told(mut client, mut server)? == "lost"
+        assert server.count() == 1
+    }
+}
+
+test "who does not read fills their queue, and no more than it" {
+    provide { LiveNet } {
+        let server = Connections.open(NetLimits { queued: 1_000_000, ..QUIET })?
+        defer server.shut()
+        let client = Connections.open(QUIET)?
+        defer client.shut()
+        let (theirs, _) = meet(mut server, mut client)?
+        let events = NetEvents.new()
+        let message = Vec.filled<u8>(60_000, 1)
+        let taken: u64 = 0
+        while server.send(theirs, message) is .Taken {
+            taken += 1
+            server.wait(mut events, 0)?
+            assert taken < 10_000
+        }
+        assert server.queued(theirs) > 900_000 && server.queued(theirs) <= 1_000_000
+        // Once they read, all of it arrives.
+        let back: u64 = 0
+        for _ in 0..20_000u64 {
+            server.wait(mut events, 0)?
+            client.wait(mut events, 100_000)?
+            for event in events.list { if event is .Message { .. } { back += 1 } }
+            if back == taken { break }
+        }
+        assert back == taken
+        assert server.send(theirs, message) is .Taken
+    }
+}
+
+test "the way there and back is measured, and who says nothing at all is over" {
+    provide { LiveNet } {
+        let server = Connections.open(NetLimits { probe: 5_000_000, silence: 200_000_000 })?
+        defer server.shut()
+        let client = Connections.open(QUIET)?
+        defer client.shut()
+        let (theirs, _) = meet(mut server, mut client)?
+        let first = next_told(mut server, mut client)?
+        assert first.starts_with("r:")
+        assert server.round_trip(theirs) > 0 && server.round_trip(theirs) < 1_000_000_000
+        // The client's thread is busy elsewhere.
+        let events = NetEvents.new()
+        let ended = false
+        for _ in 0..1000u64 {
+            server.wait(mut events, 5_000_000)?
+            if told(events).ends_with("silent") { ended = true; break }
+        }
+        assert ended && server.count() == 0
+    }
+}
+
+test "who does not say what they want is hung up on" {
+    provide { LiveNet } {
+        let server = Connections.open(NetLimits { greeting: 50_000_000, ..QUIET })?
+        defer server.shut()
+        let port = server.listen(std.sys.SocketAddr.localhost(0))?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET /ws HTTP/1.1\r\n")?
+        let events = NetEvents.new()
+        for _ in 0..200u64 {
+            server.wait(mut events, 5_000_000)?
+            assert events.list.len() == 0
+            if server.count() == 0 && std.sys.Clock.now() > 0 { break }
+        }
+        let rest = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(fd, mut rest, 100)? == 0
+    }
+}
+
+test "another thread wakes the one that waits" {
+    provide { LiveNet, std.tasks.PoolTasks } {
+        let server = Connections.open(QUIET)?
+        defer server.shut()
+        let waker = server.waker()?
+        defer waker.release()
+        let started = std.sys.Clock.now()
+        scope {
+            let waking = fork {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+                waker.wake()
+            }
+            let events = NetEvents.new()
+            let waited = try {
+                server.wait(mut events, 30_000_000_000)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            std.tasks.Task.join_ok(move waking)
+            assert waited
+        }
+        assert std.sys.Clock.now() - started < 10_000_000_000
+    }
+}
+
+test "a socket whose upgrade was answered elsewhere is taken over with what it said already" {
+    provide { LiveNet } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = Connections.open(QUIET)?
+        defer client.shut()
+        let mine = client.dial(std.sys.SocketAddr.localhost(port), "localhost", "/ws")?
+        let events = NetEvents.new()
+        client.wait(mut events, 1_000_000)?
+        let raw = std.os.into_raw(std.sys.Net.accept(listener)?)
+        client.wait(mut events, 1_000_000)?
+        client.wait(mut events, 1_000_000)?
+        // The HTTP server's part.
+        let head = std.bytes.Bytes.new()
+        while !std.bytes.ends_with(head, "\r\n\r\n") { assert fd_read(raw, mut head, 4096) is .Moved }
+        let scanned: u64 = 0
+        let .Whole { head: asked, .. } = http.next_head(head, mut scanned) else { assert false; return }
+        let accept = http.websocket_accept_key(socket_header(head, asked, "sec-websocket-key") ?? "")
+        let yes = std.bytes.Bytes.new()
+        yes.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+        yes.push_str("Sec-WebSocket-Accept: ${accept}\r\n\r\n")
+        let sent: u64 = 0
+        assert fd_write(raw, yes, mut sent) is .Moved
+        let server = Connections.open(QUIET)?
+        defer server.shut()
+        let id = server.adopt(std.os.from_raw(raw), client_frame(true, http.WS_OPCODE_BINARY, "already"))?
+        assert echo_once(mut server, mut events)? == "m:already"
+        assert next_told(mut client, mut server)?.starts_with("opened")
+        assert client.send(mine, "and now") is .Taken
+        assert next_told(mut server, mut client)? == "m:and now"
+        assert server.queued(id) == 0
+    }
+}
+
+/// The network of a process with as many files open as it may have.
+priv layer NoneLeft: std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.EMFILE }, "")
+    }
+    ..
+}
+
+test "a door that could take nobody says so, rests, and takes who stood there after" {
+    provide { std.sys.Host } {
+        let server = Connections.open(NetLimits {})?
+        defer server.shut()
+        let client = Connections.open(NetLimits {})?
+        defer client.shut()
+        let port = server.listen(std.sys.SocketAddr.localhost(0))?
+        let mine = client.dial(std.sys.SocketAddr.localhost(port), "localhost", "/ws")?
+        let events = NetEvents.new()
+        let turns: u64 = 0
+        provide { NoneLeft } {
+            while events.shut_out is .None && turns < 1000 {
+                client.wait(mut events, 1_000_000)?
+                server.wait(mut events, 1_000_000)?
+                turns += 1
+            }
+        }
+        assert events.shut_out == .Some("Too many open files")
+        let since = std.sys.Clock.now()
+        // While it rests nobody is taken, and nothing keeps the thread from waiting.
+        server.wait(mut events, DOOR_REST / 2)?
+        assert events.shut_out is .None && server.count() == 0
+        assert std.sys.Clock.now() - since >= DOOR_REST / 2 - 1_000_000
+        let is_in = false
+        while !is_in && turns < 3000 {
+            client.wait(mut events, 1_000_000)?
+            server.wait(mut events, 1_000_000)?
+            is_in = server.count() == 1
+            turns += 1
+        }
+        assert is_in && std.sys.Clock.now() - since >= DOOR_REST && client.queued(mine) == 0
+    }
+}
+
+test "an IPv4 address written as IPv6 is the IPv4 one, and any other what it is" {
+    for (written, plain) in [
+        ("::ffff:203.0.113.7", "203.0.113.7"), ("203.0.113.7", "203.0.113.7"), ("2001:db8::7", "2001:db8::7")
+        ("::1", "::1"), ("::203.0.113.7", "::203.0.113.7"), ("1::ffff:203.0.113.7", "1::ffff:203.0.113.7"),
+    ] {
+        assert plain_ip(std.sys.IpAddr.parse(written)?) == std.sys.IpAddr.parse(plain)?
+    }
+}

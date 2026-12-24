@@ -1,0 +1,117 @@
+/// Sockets by their number, as [[Connections]] keeps them: each of these lends the number to the
+/// system for one call.
+namespace ig.net
+
+/// What a read or a write came to.
+@derive(Copy)
+priv enum Step { Moved, Blocked, Ended }
+
+/// Reads once, at most `most` bytes, onto the end of `into`.
+priv fn fd_read(raw: i32, mut into: std.bytes.Bytes, most: u64) -> Step needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { if std.sys.Net.recv_upto(fd, mut into, most)? == 0 { .Ended } else { .Moved } } catch { e => step_of(e) }
+}
+
+/// Writes once from `out[sent..]`, and moves `sent` past what went.
+priv fn fd_write(raw: i32, out: std.bytes.Bytes, mut sent: u64) -> Step needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        let n = std.sys.Net.send_from(fd, out, sent)?
+        sent += n
+        if n == 0 { .Ended } else { .Moved }
+    } catch { e => step_of(e) }
+}
+
+priv fn step_of(e: std.sys.IoError) -> Step {
+    let code = http.errno_of(e)
+    if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Ended }
+}
+
+/// Whether a connection begun before is made.
+priv fn fd_connected(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Lets the other side read an end after what was sent.
+priv fn fd_end(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.shutdown_write(fd) ?? {}
+}
+
+priv fn fd_close(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+/// The address at the other end.
+priv fn fd_peer(raw: i32) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    peer_of(fd)
+}
+
+/// The address at the other end of `socket`, if it still has one: an IPv4 one that came to a door of IPv6 is the IPv4
+/// one it is ([[plain_ip]]). Windows tells `std.os` of IPv4 only: whoever comes over IPv6 has none there.
+pub fn peer_of(socket: std.os.Fd) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    try {
+        if std.os.target() is .Windows { return .Some(.V4(std.sys.Ipv4Addr.from_bits(std.os.peer_addr(socket)?))) }
+        // Room for an address of either family.
+        let (address, _) = std.os.sockaddr_encode(std.sys.SocketAddr.localhost(0))
+        let length = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getpeername(socket.borrow().raw_fd(), mut address, mut length)?
+        .Some(plain_ip(std.os.sockaddr_decode(address, length.len)?.ip()))
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Who stood before a door, or why the system let nobody in (it has no descriptor or memory left for them).
+priv enum Came { Came { fd: i32 }, Nobody, Refused { why: str } }
+
+/// The next connection of a listener. One that broke off before it was taken is passed over.
+priv fn fd_accept(raw: i32) -> Came needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let why = ""
+    for _ in 0..64u64 {
+        try { return .Came { fd: std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?) } } catch {
+            e => {
+                let code = http.errno_of(e)
+                if code == std.os.EAGAIN { return .Nobody }
+                why = std.os.Errno { code }.message()
+                if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM {
+                    return .Refused { why }
+                }
+            }
+        }
+    }
+    .Refused { why }
+}
+
+/// Takes the next datagram of a UDP socket into `into`, and says who sent it; none when there is
+/// none now.
+priv fn fd_hear(raw: i32, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.recv_from(fd, mut into, READ_AT_ONCE)?.addr) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Sends a datagram. False when the system takes none now; one that it never will is lost, as it may
+/// be on the way.
+priv fn fd_say(raw: i32, to: std.sys.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { let _ = std.sys.Net.send_to(fd, to, bytes)?; true } catch {
+        e => { let code = http.errno_of(e); code != std.os.EAGAIN && code != std.os.ENOBUFS }
+    }
+}
+
+/// `ip`, or the IPv4 address it stands for: how a socket for IPv6 writes who came to it over IPv4.
+pub fn plain_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V6(of) if of.hi == 0 && of.lo >> 32 == 0xFFFF => .V4(std.sys.Ipv4Addr.from_bits((of.lo & 0xFFFF_FFFF).to_u32())),
+        _ => ip,
+    }
+}

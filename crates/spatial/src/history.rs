@@ -96,7 +96,7 @@ impl History {
         let at = [millimetres(pos.x), millimetres(pos.y), millimetres(pos.z)];
         if self.len == 1 {
             self.anchor = at;
-        } else if (0..3).any(|i| i16::try_from(at[i] - self.anchor[i]).is_err()) {
+        } else if (0..3).any(|i| i16::try_from(i64::from(at[i]) - i64::from(self.anchor[i])).is_err()) {
             self.rebase(at);
         }
         self.centre[(tick % Self::CAPACITY as u64) as usize] = [0, 1, 2].map(|i| (at[i] - self.anchor[i]) as i16);
@@ -105,11 +105,11 @@ impl History {
     /// Measure every centre kept before the newest from `anchor` instead, newest first: exactly,
     /// as far back as each still fits an `i16` from there; the ring ends after the last that does.
     fn rebase(&mut self, anchor: [i32; 3]) {
-        let shift = [0, 1, 2].map(|i| anchor[i] - self.anchor[i]);
+        let shift = [0, 1, 2].map(|i| i64::from(anchor[i]) - i64::from(self.anchor[i]));
         let mut kept = 1;
         while kept < self.len {
             let slot = &mut self.centre[((self.newest - kept as u64) % Self::CAPACITY as u64) as usize];
-            let moved = [0, 1, 2].map(|i| i16::try_from(slot[i] as i32 - shift[i]));
+            let moved = [0, 1, 2].map(|i| i16::try_from(i64::from(slot[i]) - shift[i]));
             let [Ok(x), Ok(y), Ok(z)] = moved else { break };
             *slot = [x, y, z];
             kept += 1;
@@ -164,6 +164,19 @@ mod tests {
         assert_eq!(h.len, 1);
         h.keep(402, at(400) + Vec3::new(0.0, 0.0, 20.0), half, depth);
         assert_eq!(h.len, 2);
+    }
+
+    #[test]
+    fn a_body_from_one_end_of_the_axes_to_the_other_starts_a_new_ring() {
+        let half = Vec3::new(0.3, 0.9, 0.3);
+        let mut h = History::default();
+        for t in 1..8u64 {
+            // Further than whole millimetres reach, so both are held to the ends of an i32.
+            let x = if t % 2 == 0 { -3e6 } else { 3e6 };
+            h.keep(t, Vec3::new(x, 0.0, 0.0), half, 8);
+            assert_eq!((h.len, h.anchor[0]), (1, millimetres(x)));
+            assert_eq!(h.centre(t).x, millimetres(x) as f32 / MM);
+        }
     }
 
     #[test]

@@ -1,0 +1,404 @@
+/// Content-addressed state: immutable nodes of bytes a world refers to by hash.
+///
+/// Some state is large and changes a little at a time (a destructible volume of thousands of voxel
+/// bricks), and some is large and hardly changes at all ([[Defs]]). In components, every snapshot,
+/// hash and keyframe would carry all of it, every tick. Kept as nodes instead, a world's rows hold only
+/// the [[ContentHash]]es of the nodes it means, and the bytes lie beside them in the world's [[Nodes]].
+///
+/// **Still all in the world.** A node is immutable and named by the hash of its bytes and of the names
+/// of the nodes it names, its children. So a world's hash, which covers the names it holds, covers the
+/// content too, and a snapshot means exactly what the world it was taken of did, wherever the nodes it
+/// names are had from. That is the drivers' part: a server sends a client every node a state names before
+/// the state ([[Nodes.missing]]), and a recording or a stored world keeps the nodes beside its snapshots.
+/// A driver keeps what it received in [[Nodes]] of its own and restores from them ([[World.restore]]). A
+/// world always holds whole what its rows name: every way into it brings the nodes or fails.
+///
+/// **Kept while named.** Nodes nothing names any more are dropped by [[Nodes.collect]], called now and
+/// then with the roots still meant ([[World.collect]]), once they have gone unnamed for
+/// [[RETAIN_EPOCHS]] collections: what is named again soon (a snapshot gone back to, a value set back)
+/// is still there.
+namespace ig.kernel
+
+/// A node: its children and bytes, in one run of exactly the bytes its name is the hash of.
+pub struct Node {
+    priv hash: ContentHash
+    /// The epoch it was last made, received or named in, where it is kept.
+    priv seen: u64
+    priv all: Vec<u8>
+}
+
+/// How many children, how many bytes.
+const NODE_HEAD: u64 = 16
+const HASH_SIZE: u64 = 16
+
+pub fn Node.new(children: [ContentHash], bytes: [u8]) -> Node {
+    let all = Vec.with_capacity<u8>(NODE_HEAD + children.len() * HASH_SIZE + bytes.len())
+    all.push_u64_le(children.len())
+    all.push_u64_le(bytes.len())
+    pod_append(children, mut all)
+    all.push_bytes(bytes)
+    let hash = ig.codec.xxh3_128(all)
+    // None names no content, so nothing may hash to it.
+    let low = if hash.low == 0 && hash.high == 0 { 1 } else { hash.low }
+    let hash = ContentHash { low, high: hash.high }
+    Node { hash, seen: 0, all }
+}
+
+/// What it is named by: XXH3-128 of how many children and bytes it has, its children's names, then its
+/// bytes. Not cryptographic: content is what the rules made, not what anyone chose.
+pub fn Node.hash(n: Node) -> ContentHash { n.hash }
+
+/// How many nodes it names.
+pub fn Node.fanout(n: Node) -> u64 { std.bytes.load_u64_le(n.all, 0) }
+
+pub fn Node.child(n: Node, i: u64) -> ContentHash { Pod.load<ContentHash>(n.all, NODE_HEAD + i * HASH_SIZE) }
+
+pub fn Node.children(n: Node) -> Vec<ContentHash> {
+    pod_values<ContentHash>(n.all[NODE_HEAD..NODE_HEAD + n.fanout() * HASH_SIZE])
+}
+
+pub fn Node.bytes(n: Node) -> [u8] from { n } { n.all[NODE_HEAD + n.fanout() * HASH_SIZE..] }
+
+/// What it takes, its children's names counted.
+pub fn Node.size(n: Node) -> u64 { n.all.len() - NODE_HEAD }
+
+pub fn Node.replica(n: Node) -> Node from {} { Node { hash: n.hash, seen: n.seen, all: n.all[..].to_vec() } }
+
+/// How many [[Nodes.collect]]s a node nothing names survives.
+pub const RETAIN_EPOCHS: u64 = 240
+
+/// Nodes by name. A replica holds copies of its own; [[Nodes.become]] copies only what differs.
+pub struct Nodes {
+    /// By the top bits of their names, so that what changes touches one short list; none until there
+    /// is a node.
+    priv shelves: Vec<Shelf>
+    priv epoch: u64
+    priv size: u64
+    /// The last collection, while nothing has been made, received or touched since.
+    priv last: Option<Collected>
+    /// Marks all of it but the epoch.
+    priv mark: Mark
+}
+
+const SHELVES: u64 = 64
+
+/// Nodes in the order of their names.
+priv struct Shelf { kept: Vec<Node>, mark: Mark }
+
+/// What a collection found: its roots as given, the epoch it named what they reach in, and the epoch
+/// the longest unnamed of the other nodes was last seen in (the greatest number: none).
+///
+/// While nothing is made, received or touched, the same roots reach the same nodes, so a collection
+/// with them again would name those again and drop only what has gone unnamed too long: until something
+/// has, it just counts the epoch, and leaves the nodes it would name `seen` where the last one left them.
+/// [[Nodes.settle]] brings them up to date before anything reads or changes when nodes were seen.
+priv struct Collected { roots: Vec<ContentHash>, named: u64, oldest: u64 }
+
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+/// A node's place: its shelf and where on it, until nodes come or go.
+@derive(Copy)
+priv struct Spot { shelf: u64, at: u64 }
+
+/// Nodes that are not where they were asked for.
+@derive(Eq)
+pub struct Lacking { nodes: Vec<ContentHash> }
+
+impl std.Show for Lacking {
+    fn show(l: Lacking, mut out: str) {
+        out.push("${l.nodes.len()} content nodes are not here:")
+        for i in 0..std.num.min(l.nodes.len(), 4) { out.push(" ${l.nodes[i]}") }
+    }
+}
+
+/// A node that came under a name that is not its hash.
+@derive(Eq)
+pub struct NotItsHash { named: ContentHash, is: ContentHash }
+
+impl std.Show for NotItsHash {
+    fn show(e: NotItsHash, mut out: str) { out.push("content ${e.named} arrived with the bytes of ${e.is}") }
+}
+
+pub fn Nodes.new() -> Nodes { Nodes { shelves: [], epoch: 0, size: 0, last: .None, mark: Mark.new() } }
+
+pub fn Nodes.replica(n: Nodes) -> Nodes from {} {
+    let copy = Nodes.new()
+    copy.become(n)
+    copy
+}
+
+/// Hold what `from` does: costs what differs, and nothing where nothing does.
+pub fn Nodes.become(mut n: Nodes, from: Nodes) {
+    n.epoch = from.epoch
+    if n.mark.get() == from.mark.get() { return }
+    n.mark = from.mark.replica()
+    n.size = from.size
+    n.last = match from.last { .Some(last) => .Some(last.replica()), .None => .None }
+    if from.shelves.len() == 0 { n.shelves.clear() } else { n.shelve() }
+    for i in 0..from.shelves.len() {
+        if n.shelves[i].mark.get() != from.shelves[i].mark.get() { n.shelves[i].become(from.shelves[i]) }
+    }
+}
+
+priv fn Collected.replica(c: Collected) -> Collected from {} {
+    Collected { roots: c.roots[..].to_vec(), named: c.named, oldest: c.oldest }
+}
+
+priv fn Shelf.become(mut s: Shelf, from: Shelf) {
+    s.mark = from.mark.replica()
+    for i in 0..from.kept.len() {
+        let theirs = from.kept[i].hash
+        while i < s.kept.len() && s.kept[i].hash < theirs { let _ = s.kept.remove(i) ?? continue }
+        if i < s.kept.len() && s.kept[i].hash == theirs {
+            s.kept[i].seen = from.kept[i].seen
+        } else {
+            s.put(i, from.kept[i].replica())
+        }
+    }
+    s.kept.truncate(from.kept.len())
+}
+
+priv fn Shelf.put(mut s: Shelf, at: u64, move node: Node) {
+    if at == s.kept.len() { s.kept.push(node) } else { s.kept.insert(at, node) ?? {} }
+}
+
+/// Have the shelves there are.
+priv fn Nodes.shelve(mut n: Nodes) {
+    while n.shelves.len() < SHELVES { n.shelves.push(Shelf { kept: [], mark: Mark.new() }) }
+}
+
+@inline
+priv fn shelf_of(hash: ContentHash) -> u64 { hash.low >> 58 }
+
+/// Where on its shelf `hash` is, or would be.
+priv fn Shelf.place(s: Shelf, hash: ContentHash) -> u64 {
+    let (from, to): (u64, u64) = (0, s.kept.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if s.kept[mid].hash < hash { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+priv fn Nodes.find(n: Nodes, hash: ContentHash) -> Option<Spot> {
+    if n.shelves.len() == 0 { return .None }
+    let shelf = shelf_of(hash)
+    let at = n.shelves[shelf].place(hash)
+    let here = at < n.shelves[shelf].kept.len() && n.shelves[shelf].kept[at].hash == hash
+    if here { .Some(Spot { shelf, at }) } else { .None }
+}
+
+/// The node named `hash`.
+pub fn Nodes.get(n: Nodes, hash: ContentHash) -> Option<view Node> from { n } {
+    match n.find(hash) { .Some(spot) => n.shelves[spot.shelf].kept.get_view(spot.at), .None => .None }
+}
+
+pub fn Nodes.contains(n: Nodes, hash: ContentHash) -> bool { n.find(hash) is .Some(_) }
+
+/// How many nodes there are, and how many bytes they hold.
+pub fn Nodes.usage(n: Nodes) -> (u64, u64) {
+    let count: u64 = 0
+    for i in 0..n.shelves.len() { count += n.shelves[i].kept.len() }
+    (count, n.size)
+}
+
+/// Keep a node made here: its name. Its children are kept already.
+pub fn Nodes.put(mut n: Nodes, children: [ContentHash], bytes: [u8]) -> ContentHash {
+    let node = Node.new(children, bytes)
+    let hash = node.hash()
+    nodes_keep(mut n, node)
+    hash
+}
+
+/// Keep a node that arrived from elsewhere (a server, a file) under the name it came with, unless that is
+/// not its hash.
+pub fn Nodes.receive(mut n: Nodes, hash: ContentHash, move node: Node) fails { NotItsHash } {
+    if node.hash != hash { fail NotItsHash { named: hash, is: node.hash } }
+    nodes_keep(mut n, node)
+}
+
+priv fn nodes_keep(mut n: Nodes, move node: Node) {
+    let hash = node.hash
+    // Made again: it, and everything it names, is as fresh as if it were new.
+    if n.touch(hash) { return }
+    n.shelve()
+    n.size += node.size()
+    node.seen = n.epoch
+    let shelf = shelf_of(hash)
+    let at = n.shelves[shelf].place(hash)
+    n.shelves[shelf].put(at, node)
+    n.shelves[shelf].mark.changed()
+}
+
+/// Name a kept node again, and everything it names: it is kept as long as if it were new. Whether it is
+/// kept.
+pub fn Nodes.touch(mut n: Nodes, hash: ContentHash) -> bool {
+    n.mark.changed()
+    n.settle()
+    let held = n.contains(hash)
+    if held { n.name([hash]) }
+    held
+}
+
+/// Name `roots` and everything under them in this epoch.
+priv fn Nodes.name(mut n: Nodes, roots: [ContentHash]) {
+    let stack = roots.to_vec()
+    while stack.try_pop() is .Some(hash) {
+        let .Some(spot) = n.find(hash) else { continue }
+        if n.shelves[spot.shelf].kept[spot.at].seen == n.epoch { continue }
+        n.shelves[spot.shelf].kept[spot.at].seen = n.epoch
+        n.shelves[spot.shelf].mark.changed()
+        let node = n.shelves[spot.shelf].kept[spot.at]
+        for i in 0..node.fanout() { stack.push(node.child(i)) }
+    }
+}
+
+/// Name in this epoch what the last collection named, if collections since found the same roots and
+/// left it as it was ([[Collected]]), and forget that collection: the nodes are about to change.
+priv fn Nodes.settle(mut n: Nodes) {
+    let named = match n.last { .Some(last) => last.named, .None => n.epoch }
+    n.last = .None
+    let epoch = n.epoch
+    if named == epoch { return }
+    for s in mut n.shelves {
+        s.mark.changed()
+        for k in mut s.kept { if k.seen == named { k.seen = epoch } }
+    }
+}
+
+/// A collection: everything reachable from `roots` (in any order, repeats allowed) is named now, and
+/// nodes nothing has named or made for [[RETAIN_EPOCHS]] collections are dropped. How many were. One
+/// that names what the last did, nothing having been made, received or touched since, and has nothing
+/// old enough to drop, only counts: what it leaves is the same.
+pub fn Nodes.collect(mut n: Nodes, roots: [ContentHash]) -> u64 {
+    if n.last is .Some(last)
+        && (last.oldest == NEVER || last.oldest + RETAIN_EPOCHS > n.epoch) && same_hashes(last.roots, roots)
+    {
+        n.epoch += 1
+        return 0
+    }
+    n.sweep(roots, RETAIN_EPOCHS)
+}
+
+/// Drop everything `roots` do not reach, at once. How many nodes that was.
+pub fn Nodes.prune(mut n: Nodes, roots: [ContentHash]) -> u64 { n.sweep(roots, 0) }
+
+priv fn same_hashes(a: [ContentHash], b: [ContentHash]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn Nodes.sweep(mut n: Nodes, roots: [ContentHash], retain: u64) -> u64 {
+    n.mark.changed()
+    n.settle()
+    n.epoch += 1
+    n.name(roots)
+    let epoch = n.epoch
+    let (dropped, oldest): (u64, u64) = (0, NEVER)
+    for i in 0..n.shelves.len() {
+        let (stale, unnamed) = n.shelves[i].stale(epoch, retain)
+        oldest = std.num.min(oldest, unnamed)
+        if stale == 0 { continue }
+        dropped += stale
+        n.size -= n.shelves[i].drop_stale(epoch, retain)
+    }
+    n.last = .Some(Collected { roots: roots.to_vec(), named: n.epoch, oldest })
+    dropped
+}
+
+/// How many nodes have gone unnamed too long, and the epoch the longest unnamed of the others was seen in.
+priv fn Shelf.stale(s: Shelf, epoch: u64, retain: u64) -> (u64, u64) from {} {
+    let (stale, oldest): (u64, u64) = (0, NEVER)
+    for k in s.kept {
+        if k.seen + retain < epoch { stale += 1 } else if k.seen != epoch { oldest = std.num.min(oldest, k.seen) }
+    }
+    (stale, oldest)
+}
+
+/// Drop those. What they took.
+priv fn Shelf.drop_stale(mut s: Shelf, epoch: u64, retain: u64) -> u64 {
+    let freed: u64 = 0
+    s.mark.changed()
+    let was = std.mem.replace(mut s.kept, [])
+    for k in move was { if k.seen + retain < epoch { freed += k.size() } else { s.kept.push(k) } }
+    freed
+}
+
+/// Every node reachable from `roots` that `known` does not already have, children before the nodes
+/// naming them: the order to send them in. A known node is taken to have its children known too. Nodes
+/// not held here are skipped.
+pub fn Nodes.missing(n: Nodes, roots: [ContentHash], known: ContentHash -> bool) -> Vec<ContentHash> {
+    n.walk(roots, known).0
+}
+
+/// Every node reachable from `roots`, each once, children first.
+pub fn Nodes.reachable(n: Nodes, roots: [ContentHash]) -> Vec<ContentHash> { n.walk(roots) { _ => false }.0 }
+
+/// Whether `root` and every node under it are held: what a client may tell a server it need not send
+/// again.
+pub fn Nodes.held_whole(n: Nodes, root: ContentHash) -> bool {
+    !root.is_none() && n.walk([root]) { _ => false }.1.len() == 0
+}
+
+/// A node under way in [[Nodes.walk]]: which of its children is next.
+priv struct Visit { spot: Spot, next: u64 }
+
+/// The nodes `roots` reach that are not `known`, children first, and the names among them of nodes that
+/// are not here.
+priv fn Nodes.walk(n: Nodes, roots: [ContentHash], known: ContentHash -> bool) -> (Vec<ContentHash>, Vec<ContentHash>) {
+    let found: Vec<ContentHash> = []
+    let lacking: Vec<ContentHash> = []
+    // A mark a node, shelf after shelf.
+    let starts: Vec<u64> = []
+    let count: u64 = 0
+    for i in 0..n.shelves.len() {
+        starts.push(count)
+        count += n.shelves[i].kept.len()
+    }
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let path: Vec<Visit> = []
+    for root in roots {
+        let next = root
+        loop {
+            // Down to `next`, unless there is nothing to do there.
+            if !next.is_none() {
+                match n.find(next) {
+                    .Some(spot) => if !seen[starts[spot.shelf] + spot.at] {
+                        seen[starts[spot.shelf] + spot.at] = true
+                        if !known(next) { path.push(Visit { spot, next: 0 }) }
+                    },
+                    .None => if !known(next) && !lacking.contains(next) { lacking.push(next) },
+                }
+            }
+            // On to the next child of the node under way, or up from it.
+            next = NO_CONTENT
+            if path.len() == 0 { break }
+            let top = path.len() - 1
+            let spot = path[top].spot
+            let node = n.shelves[spot.shelf].kept[spot.at]
+            if path[top].next < node.fanout() {
+                next = node.child(path[top].next)
+                path[top].next += 1
+            } else {
+                found.push(node.hash)
+                let _ = path.try_pop()
+            }
+        }
+    }
+    (found, lacking)
+}
+
+/// Hold `roots` whole, taking what is not here from `from`. Fails with the names of what neither has,
+/// nothing changed. A node held here is taken to be held whole.
+pub fn Nodes.bring(mut n: Nodes, roots: [ContentHash], from: Nodes) fails { Lacking } {
+    let wanted: Vec<ContentHash> = []
+    for root in roots { if !root.is_none() && !n.contains(root) { wanted.push(root) } }
+    if wanted.len() == 0 { return }
+    let (found, lacking) = from.walk(wanted) { hash => n.contains(hash) }
+    if lacking.len() > 0 { fail Lacking { nodes: lacking } }
+    for hash in found {
+        let .Some(node) = from.get(hash) else { continue }
+        nodes_keep(mut n, node.replica())
+    }
+}

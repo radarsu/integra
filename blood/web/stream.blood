@@ -1,0 +1,276 @@
+/// Streaming cells round a focus: what a scene builds as the camera moves (squares of the ground's cover and details, a
+/// town's chunks), asked of the [[Builds]] the nearest first, taken as they come, and let go once left behind.
+///
+/// - **Where the cells are** is a [[CellLayout]]: a [[Grid]] of squares from the origin, or [[Points]] (a town's
+///   chunks, each by its centre).
+/// - **Reach with hysteresis** ([[Reach]]): cells are asked within `load` of the focus and let go only past `drop`,
+///   further, so a camera walking to and fro along an edge does not ask and drop the same cells again and again.
+/// - **The nearest first, and kept so**: each cell is asked at its distance as its priority, and what is asked and not
+///   had yet is moved as the focus moves, so the workers always take what is now nearest; what falls past `drop` before
+///   it is had is forgotten (its build called off if nobody else waits).
+/// - **Budgets** ([[StreamBudget]]): at most `out` cells asked and not had at once (a couple per worker:
+///   [[Builds.in_flight]]), so what is asked next still follows the camera, and at most `installs` taken a frame, so
+///   what comes at once is installed over frames rather than in one long frame.
+///
+/// What a cell holds once taken is the caller's ([[StreamStep]]: what to free, what to install); the streamer keeps
+/// only which cells are asked and which held. It reads no clock: the same focus and the same answers taken (the
+/// journal's taps, replaying) make the same steps.
+namespace ig.web
+
+/// Where a streamer's cells are, each named by a `C`.
+pub trait CellLayout<C> {
+    /// The cells within `radius` of `focus` on the ground, each with its distance, the nearest first, into `out`.
+    fn cells(l: Self, focus: ig.math.Vec3, radius: f32, mut out: Vec<(C, f32)>)
+    /// The distance on the ground from `focus` to `cell`.
+    fn distance(l: Self, cell: C, focus: ig.math.Vec3) -> f32
+    /// How `cell` is named in its key.
+    fn name(l: Self, cell: C) -> str
+}
+
+/// A square of a [[Grid]], by its corner, metres.
+@derive(Copy, Eq, Ord, Show)
+pub struct Corner { x: i32, z: i32 }
+
+/// Squares `size` metres a side, on a grid from the origin, each by its corner.
+@derive(Copy, Eq)
+pub struct Grid { size: u32 }
+
+/// The distance on the ground from `eye` to the nearest point of the square at `corner`.
+pub fn Grid.distance_to(g: Grid, corner: Corner, eye: ig.math.Vec3) -> f32 {
+    let size = g.size.to_f32()
+    let (x0, z0) = (corner.x.to_f32(), corner.z.to_f32())
+    let dx = (x0 - eye.x).max(0.0).max(eye.x - x0 - size)
+    let dz = (z0 - eye.z).max(0.0).max(eye.z - z0 - size)
+    (dx * dx + dz * dz).sqrt()
+}
+
+/// The corners of the squares coming within `reach` of `eye`, the nearest first.
+pub fn Grid.corners(g: Grid, eye: ig.math.Vec3, reach: f32) -> Vec<Corner> {
+    let near: Vec<(Corner, f32)> = []
+    g.cells(eye, reach, mut near)
+    [one.0 for one in near]
+}
+
+impl CellLayout<Corner> for Grid {
+    fn cells(g: Grid, eye: ig.math.Vec3, reach: f32, mut out: Vec<(Corner, f32)>) {
+        let (side, size) = (g.size.to_i32(), g.size.to_f32())
+        let (cx, cz) = ((eye.x / size).floor().to_i32(), (eye.z / size).floor().to_i32())
+        let span = (reach / size).ceil().to_i32() + 1
+        out.clear()
+        for j in cz - span..cz + span + 1 {
+            for i in cx - span..cx + span + 1 {
+                let corner = Corner { x: i * side, z: j * side }
+                let d = g.distance_to(corner, eye)
+                if d < reach { out.push((corner, d)) }
+            }
+        }
+        out.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else if a.1 < b.1 { .Less } else { .Greater } }
+    }
+    fn distance(g: Grid, corner: Corner, eye: ig.math.Vec3) -> f32 { g.distance_to(corner, eye) }
+    fn name(_g: Grid, corner: Corner) -> str { "${corner.x}:${corner.z}" }
+}
+
+/// Cells at points on the ground (x and z), each by its index, counted as reaching `margin` metres round its point (a
+/// chunk's half side, say).
+pub struct Points { points: Vec<ig.math.Vec2>, margin: f32 }
+
+impl CellLayout<u64> for Points {
+    fn cells(p: Points, focus: ig.math.Vec3, radius: f32, mut out: Vec<(u64, f32)>) {
+        out.clear()
+        for i in nearest(p.points, focus) {
+            let d = CellLayout.distance(p, i, focus)
+            if d < radius { out.push((i, d)) }
+        }
+    }
+    fn distance(p: Points, i: u64, focus: ig.math.Vec3) -> f32 { (off(p.points[i], focus) - p.margin).max(0.0) }
+    fn name(_p: Points, i: u64) -> str { "$i" }
+}
+
+/// How far `point` is from `focus` on the ground.
+priv fn off(point: ig.math.Vec2, focus: ig.math.Vec3) -> f32 { ig.math.hypot(point.x - focus.x, point.y - focus.z) }
+
+/// The places of `points` (on the ground, x and z) in the order of their distance from `focus`, the nearest first
+/// (ties in the order given).
+pub fn nearest(points: [ig.math.Vec2], focus: ig.math.Vec3) -> Vec<u64> {
+    let away: Vec<f32> = [off(point, focus) for point in points]
+    let order: Vec<u64> = [i for i in 0..points.len]
+    order.sort_by { a, b => by_number(away[a].to_f64(), away[b].to_f64()) }
+    order
+}
+
+/// How far round the focus cells are asked (`load`) and kept (`drop`, at least `load`).
+@derive(Copy, Eq)
+pub struct Reach { load: f32, drop: f32 }
+
+/// Asked within `load`, kept `keep` metres further.
+pub fn Reach.new(load: f32, keep: f32) -> Reach { Reach { load, drop: load + keep.max(0.0) } }
+
+/// What a streamer may do a frame.
+@derive(Copy, Eq)
+pub struct StreamBudget {
+    /// Cells asked and not had at most.
+    out: u64
+    /// Cells taken (installed) at most.
+    installs: u64
+}
+
+/// What a step of streaming did: the cells let go (to free), and those that came, each with its answer (to install;
+/// one that could not be built is the caller's to draw bare or not).
+@derive(Eq)
+pub struct StreamStep<C> { dropped: Vec<C>, arrived: Vec<(C, Result<Vec<u8>, str>)> }
+
+/// A priority moved only when the distance changed by more than this, metres: what a camera standing still does not
+/// keep sending.
+priv const MOVED: f32 = 0.5
+
+/// A cell asked and not had: its key and the priority it was last given.
+priv struct Out { key: str, given: f32 }
+
+/// Cells streamed round a focus.
+pub struct Streamer<L, C> {
+    pub layout: L
+    /// What its keys start with: its own, then the round (a round ends when what a cell is asked with changes: what was
+    /// asked before is forgotten).
+    priv prefix: str
+    priv round: u32
+    priv asked: Sorted<C, Out>
+    priv held: Sorted<C, bool>
+    /// The cells of the last search, kept for the next.
+    priv near: Vec<(C, f32)>
+}
+
+/// A streamer over `layout`, its keys starting with `prefix` (its own: no other's may start with it).
+pub fn Streamer.new<L, C>(prefix: str, move layout: L) -> Streamer<L, C> {
+    Streamer<L, C> { layout, prefix: prefix.clone(), round: 0, asked: Sorted.new(), held: Sorted.new(), near: [] }
+}
+
+/// What its keys start with: what else is asked under it is forgotten with them ([[Streamer.release]]).
+pub fn Streamer.prefix<L, C>(s: Streamer<L, C>) -> str { s.prefix.clone() }
+
+/// A frame's streaming round `focus`: lets go what is past `reach.drop` (held: `dropped`; asked: forgotten), takes what
+/// came (the nearest first, at most `budget.installs`), moves what is asked to its distance now, and asks the nearest
+/// missing within `reach.load` (at most `budget.out` out), each as `job` builds it (none: not now). `build` builds what
+/// no worker can ([[Builds.take]]).
+pub fn Streamer.update<L: CellLayout<C>, C: std.Ord + std.Eq + std.Copy + std.Clone + std.Storable>(
+    mut s: Streamer<L, C>, mut builds: Builds, mut records: Records, focus: ig.math.Vec3, reach: Reach,
+    budget: StreamBudget, build: ([u8], [u8]) -> Result<Vec<u8>, str>, job: C -> Option<Recipe>,
+) -> StreamStep<C> needs { Browser } {
+    let step = StreamStep<C> { dropped: [], arrived: [] }
+    let at: u64 = 0
+    while at < s.held.len() {
+        let cell = s.held.key(at)
+        if s.layout.distance(cell, focus) > reach.drop {
+            step.dropped.push(cell)
+            let _ = s.held.remove_at(at)
+        } else { at += 1 }
+    }
+    let near = std.mem.take(mut s.near)
+    near.clear()
+    at = 0
+    while at < s.asked.len() {
+        let cell = s.asked.key(at)
+        let distance = s.layout.distance(cell, focus)
+        if distance > reach.drop {
+            if s.asked.remove_at(at) is .Some(gone) { builds.forget(gone.key) }
+            continue
+        }
+        near.push((cell, distance))
+        at += 1
+    }
+    nearest_first(mut near)
+    for i in 0..near.len() {
+        let (cell, distance) = (cell_at(near, i), near[i].1)
+        let .Some(at) = s.asked.find(cell) else { continue }
+        if step.arrived.len() < budget.installs {
+            if builds.take(s.asked.rows[at].key, mut records, build) is .Some(built) {
+                step.arrived.push((cell, built))
+                let _ = s.asked.remove_at(at)
+                let _ = s.held.put(cell, true)
+                continue
+            }
+        }
+        if !builds.is_asked(s.asked.rows[at].key) {
+            // Lost on the way (a worker that could not be kept): asked again below.
+            let _ = s.asked.remove_at(at)
+        } else if (distance - s.asked.rows[at].given).abs() > MOVED {
+            s.asked.rows[at].given = distance
+            builds.prioritise(s.asked.rows[at].key, distance.to_f64())
+        }
+    }
+    // Enumerating and sorting the neighbourhood is only useful if a cell can be asked.
+    if s.asked.len() < budget.out { s.layout.cells(focus, reach.load, mut near) }
+    for i in 0..near.len() {
+        if s.asked.len() >= budget.out { break }
+        let (cell, distance) = (cell_at(near, i), near[i].1)
+        if s.held.has(cell) || s.asked.has(cell) { continue }
+        let .Some(recipe) = job(cell) else { continue }
+        let key = "${s.prefix}${s.round}:${CellLayout.name(s.layout, cell)};"
+        builds.ask(key, recipe, distance.to_f64(), mut records.loads)
+        let _ = s.asked.put(cell, Out { key, given: distance })
+    }
+    s.near = near
+    step
+}
+
+/// A cell of its own, the one at `i`.
+priv fn cell_at<C: std.Clone + std.Storable>(near: Vec<(C, f32)>, i: u64) -> C { near[i].0.clone() }
+
+priv fn nearest_first<C: std.Ord + std.Copy>(mut near: Vec<(C, f32)>) {
+    near.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else if a.1 < b.1 { .Less } else { .Greater } }
+}
+
+/// Whether `cell` is held.
+pub fn Streamer.is_held<L, C: std.Ord + std.Eq>(s: Streamer<L, C>, cell: C) -> bool { s.held.has(cell) }
+
+/// The cells held, in order.
+pub fn Streamer.holding<L, C>(s: Streamer<L, C>) -> [C] from { s } { s.held.keys() }
+
+/// Whether `cell` is asked and not had.
+pub fn Streamer.is_asked<L, C: std.Ord + std.Eq>(s: Streamer<L, C>, cell: C) -> bool { s.asked.has(cell) }
+
+/// How many cells are asked and not had.
+pub fn Streamer.out<L, C>(s: Streamer<L, C>) -> u64 { s.asked.len() }
+
+/// Whether every cell within `radius` of `focus` is held.
+pub fn Streamer.is_ready<L: CellLayout<C>, C: std.Ord + std.Eq>(
+    s: Streamer<L, C>, focus: ig.math.Vec3, radius: f32
+) -> bool {
+    let near: Vec<(C, f32)> = []
+    s.layout.cells(focus, radius, mut near)
+    near.all({ one => s.held.has(one.0) })
+}
+
+/// Lets `cell` go (held or asked), to be asked again as it then is.
+pub fn Streamer.forget<L, C: std.Ord + std.Eq>(mut s: Streamer<L, C>, mut builds: Builds, cell: C) {
+    let _ = s.held.remove(cell)
+    if s.asked.remove(cell) is .Some(gone) { builds.forget(gone.key) }
+}
+
+/// Lets go of the held cells `which` says (none asked changes): those let go.
+pub fn Streamer.drop_where<L, C: std.Ord + std.Eq + std.Copy + std.Clone + std.Storable>(
+    mut s: Streamer<L, C>, which: C -> bool
+) -> Vec<C> {
+    let gone: Vec<C> = []
+    let at: u64 = 0
+    while at < s.held.len() {
+        let cell = s.held.key(at)
+        if which(cell) {
+            gone.push(cell)
+            let _ = s.held.remove_at(at)
+        } else { at += 1 }
+    }
+    gone
+}
+
+/// Lets every cell go, for a new round (what they are asked with changed): those held.
+pub fn Streamer.clear<L, C: std.Ord + std.Eq + std.Copy + std.Clone + std.Storable>(
+    mut s: Streamer<L, C>, mut builds: Builds
+) -> Vec<C> {
+    builds.forget("${s.prefix}${s.round}:")
+    s.asked.clear()
+    s.round += 1
+    s.drop_where({ _ => true })
+}
+
+/// Forgets everything asked under its prefix, for good (its scene is let go).
+pub fn Streamer.release<L, C>(s: Streamer<L, C>, mut builds: Builds) { builds.forget(s.prefix) }

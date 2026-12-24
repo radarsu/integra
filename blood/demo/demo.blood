@@ -1,0 +1,219 @@
+/// A small game whole: people on an island who walk, jump, dodge and strike, crates that break and fall, a field that
+/// burns, villagers who walk about. This file is what the game is; read on from here.
+///
+/// - **The state** ([[Demo]]) is columns of components, one row an entity: a person is a [[Person]], a [[Body]] and an
+///   [[Act]]; a crate a [[Crate]]. Nothing else is kept between ticks but what is `derived` ([[Made]], `island.blood`):
+///   the island, made again from its recipe by whoever holds the world.
+/// - **The rules** ([[game]]) are systems, plain functions of the world and the tick's input, run in this order:
+///   `people` (who comes and goes, and says what), `bots` (where villagers head), `moves` (strikes and dodges),
+///   `walk`, `crates`, `field`, `mend`. The server steps them, and every page steps them too, ahead of the server.
+/// - **What happens** is told by signals ([[Swung]], [[Hurt]], [[Broke]], [[Said]]...): a page shows and sounds them.
+/// - **The definitions** are the JSON files of `data/`, each a [[ig.kernel.Setting]] (`island.blood`), so an edited
+///   file reaches a running world (`serve --live-data`).
+namespace ig.demo
+
+pub const HZ: u32 = 30
+pub const DT: f32 = 1.0 / 30.0
+
+/// The game's data directory, from the workspace's.
+pub const ROOT: str = "demo/data"
+
+/// What a player holds down: which way to go (over the ground, at most 1 long), which way to face, and the buttons.
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod, ig.kernel.Wire)
+pub struct Steer { pub x: f32 = 0.0, pub z: f32 = 0.0, pub yaw: f32 = 0.0, pub buttons: u32 = 0 }
+
+pub const JUMP: u32 = 1
+pub const DODGE: u32 = 2
+pub const STRIKE: u32 = 4
+/// Throw a flame at the ground ahead.
+pub const FLAME: u32 = 8
+
+@derive(ig.kernel.Columns)
+pub struct Demo {
+    pub people: ig.kernel.Column<Person>
+    pub bodies: ig.kernel.Column<Body>
+    pub acts: ig.kernel.Column<Act>
+    pub steers: ig.kernel.Column<Steering>
+    pub crates: ig.kernel.Column<Crate>
+    /// Where villagers head.
+    pub ways: ig.navigation.State
+    /// What lies on the ground and burns.
+    pub elements: ig.reactions.State
+    pub island: ig.kernel.Setting<Island>
+    pub town: ig.kernel.Setting<Town>
+    pub layout: ig.kernel.Setting<Layout>
+    pub tuning: ig.kernel.Setting<Tuning>
+    pub moves: ig.kernel.Setting<Moves>
+    pub burning: ig.kernel.Setting<Burning>
+    @ig.kernel.Columns(derived: true)
+    pub made: Made
+}
+
+/// Someone. A player's person stays in the world while they are away, out of everyone's sight.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "demo.Person", view: "always")
+pub struct Person {
+    /// The player's character, 0 for a villager.
+    pub identity: u64
+    /// Who steers them ([[AWAY]]: nobody).
+    pub actor: ig.kernel.ActorId
+    pub health: f32
+    pub name: ig.kernel.Text<ig.kernel.Bytes24>
+    /// Down until this tick (0: on their feet).
+    pub down: u64
+}
+
+pub const AWAY: ig.kernel.ActorId = ig.kernel.ActorId { raw: 0xffff_ffff }
+
+@inline pub fn Person.here(p: Person) -> bool { p.actor != AWAY }
+
+/// Where someone is and how they move (`pos` is their middle), and which way they face.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "demo.Body", view: "always")
+pub struct Body { pub pos: ig.math.Vec3, pub vel: ig.math.Vec3, pub yaw: f32, pub flags: u32 }
+
+/// Half of someone's box.
+pub const HALF: ig.math.Vec3 = ig.math.Vec3 { x: 0.35, y: 0.9, z: 0.35 }
+
+@inline pub fn Body.feet(b: Body) -> ig.math.Vec3 { ig.math.vec3(b.pos.x, b.pos.y - HALF.y, b.pos.z) }
+@inline pub fn Body.bounds(b: Body) -> ig.math.Aabb { ig.math.Aabb.from_center(b.pos, HALF) }
+@inline pub fn Body.grounded(b: Body) -> bool { b.flags & ig.physics.Body.GROUNDED != 0 }
+/// The way `yaw` faces.
+@inline pub fn facing(yaw: f32) -> ig.math.Vec3 { ig.math.vec3(ig.math.sin(yaw), 0.0, ig.math.cos(yaw)) }
+
+/// The move someone is in ([[Moves]]), whom its blow has struck, and what waits for their hands.
+@derive(Copy, Eq, Default, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "demo.Act", view: "always")
+pub struct Act {
+    pub timeline: ig.abilities.Timeline = ig.abilities.Timeline {}
+    pub struck: ig.abilities.Struck = ig.abilities.Struck {}
+    pub latches: ig.abilities.Latches = ig.abilities.Latches {}
+    pub flame: u16 = 0
+    pub spare: u16 = 0
+}
+
+/// The last command someone was steered by.
+@derive(Copy, Eq, Default, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "demo.Steering", view: "always")
+pub struct Steering { pub last: Steer = Steer {} }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "demo.Crate", view: "always")
+pub struct Crate {
+    pub rigid: ig.physics.Rigid
+    pub grips: ig.physics.Grips
+    /// How much more it takes.
+    pub left: f32
+}
+
+/// Someone began move `action` ([[Moves]]).
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "demo.Swung", parties: "of")
+pub struct Swung { pub of: ig.kernel.EntityId, pub action: u32, pub spare: u32 = 0 }
+
+/// Someone was struck.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "demo.Hurt", parties: "by of")
+pub struct Hurt { pub of: ig.kernel.EntityId, pub by: ig.kernel.EntityId, pub at: ig.math.Vec3, pub harm: f32 }
+
+/// A crate broke, struck or fallen at `at`.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "demo.Broke", parties: "by of")
+pub struct Broke {
+    pub of: ig.kernel.EntityId, pub by: ig.kernel.EntityId, pub at: ig.math.Vec3, pub spare: u32 = 0
+    pub rigid: ig.physics.Rigid
+}
+
+/// Someone threw a flame.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "demo.Flamed", parties: "of")
+pub struct Flamed { pub of: ig.kernel.EntityId, pub at: ig.math.Vec3, pub spare: u32 = 0 }
+
+/// Someone said something, heard all over the island.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "demo.Said", parties: "of")
+pub struct Said { pub of: ig.kernel.EntityId, pub text: ig.kernel.Text<ig.kernel.Bytes64> }
+
+/// The game, playing by the files of `data`.
+pub fn game(data: ig.data.Pack) -> ig.kernel.Game<Demo, Steer> fails { ig.kernel.Unordered, ig.kernel.BadDefs } {
+    let rules = rules()
+    ig.data.fill_atlas(mut rules.atlas, data)?
+    // Files that read, and yet make no island: said here, where there is no other to go on with.
+    make(mut rules.atlas)
+    if rules.atlas.state.made.wrong != "" { fail ig.kernel.BadDefs { why: rules.atlas.state.made.wrong.clone() } }
+    rules.game("demo", HZ, play())?
+}
+
+/// The game `shelved` was: a page keeps it so between its events.
+pub fn game_again(move shelved: ig.kernel.Shelved<Demo>) -> ig.kernel.Game<Demo, Steer> {
+    rules().game_again(move shelved, play())
+}
+
+/// Everything registered but the data.
+priv fn rules() -> ig.kernel.Rules<Demo, Steer> {
+    let rules: ig.kernel.Rules<Demo, Steer> = ig.kernel.Rules.new()
+    rules.system("people", people)
+    rules.system("bots", bots, ig.kernel.When { after: ["people"], any: ["navigation.Route"] })
+    rules.system("moves", moves, ig.kernel.When { after: ["bots"] })
+    rules.system("walk", walk, ig.kernel.When { after: ["moves"] })
+    rules.system("crates", crates, ig.kernel.When { after: ["walk"], any: ["demo.Crate"] })
+    rules.system("field", field, ig.kernel.When { after: ["crates"] })
+    rules.system("mend", mend, ig.kernel.When { after: ["field"] })
+    rules.signal(ig.kernel.signal_told<Swung>())
+    rules.signal(ig.kernel.signal_told<Hurt>())
+    rules.signal(ig.kernel.signal_told<Broke>())
+    rules.signal(ig.kernel.signal_told<Flamed>())
+    rules.signal(ig.kernel.signal_told<Said>())
+    rules.restored("people", all_away)
+    ig.data.follow_live(mut rules)
+    rules
+}
+
+priv fn play() -> ig.kernel.Play<Demo, Steer> {
+    ig.kernel.Play<Demo, Steer> {
+        init: start, last_commands, think, stalled: .Some(let_go), coalesce: .Some(press_both), avatar: .Some(avatar_of)
+    }
+}
+
+/// What a server asks besides: one world, its data followed while it runs.
+pub fn hosting() -> ig.kernel.Hosting<Demo> { ig.kernel.Hosting<Demo> { live_data: [""] } }
+
+/// Tick 0: the field sown, the crates stacked. The people come later.
+priv fn start(mut w: ig.kernel.World<Demo>, _atlas: ig.kernel.World<Demo>, _seed: u64) {
+    make(mut w)
+    let layout = w.state.layout.get()
+    let half = w.state.tuning.get().crate_half
+    let stacked: Vec<ig.math.Vec3> = []
+    for s in layout.crates {
+        let foot = w.state.made.height(s.at.x, s.at.y)
+        for k in 0..s.high { stacked.push(ig.math.vec3(s.at.x, foot + half * (2.0 * k.to_f32() + 1.0), s.at.y)) }
+    }
+    let left = w.state.tuning.get().crate_left
+    for at in stacked {
+        let id = w.spawn()
+        let _ = w.state.crates.insert(id, Crate { rigid: ig.physics.Rigid.at(at), grips: ig.physics.Grips {}, left })
+    }
+    sow(mut w)
+}
+
+priv fn last_commands(w: ig.kernel.World<Demo>) -> Vec<ig.kernel.ActorCommand<Steer>> {
+    let out: Vec<ig.kernel.ActorCommand<Steer>> = []
+    w.state.people.each { id, p =>
+        if p.here() && w.state.steers.get(id) is .Some(s) {
+            out.push(ig.kernel.ActorCommand<Steer> { actor: p.actor, command: s.last })
+        }
+    }
+    out
+}
+
+/// A player cut off comes to rest.
+priv fn let_go(move last: Steer) -> Steer { Steer { yaw: last.yaw } }
+
+/// Both presses, going where the later one goes.
+priv fn press_both(move first: Steer, move last: Steer) -> Steer {
+    Steer { buttons: first.buttons | last.buttons, ..last }
+}
+
+pub fn avatar_of(w: ig.kernel.World<Demo>, actor: ig.kernel.ActorId) -> Option<ig.kernel.EntityId> {
+    w.state.people.find { p => p.actor == actor }
+}

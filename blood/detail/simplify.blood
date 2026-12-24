@@ -1,0 +1,635 @@
+/// Coarser levels of a mesh nobody generated level by level (a baked model's): edges
+/// collapsed in order of the error they cause, measured by quadrics (Garland and Heckbert): each
+/// vertex sums the squared distances to the planes of its triangles, so collapsing it onto a
+/// neighbour costs how far that neighbour lies off its surface. The normals are weighed the same
+/// way (Hoppe's attribute quadrics), so a crease is kept before a flat stretch.
+/// [[simplify]] follows meshoptimizer's simplifier (Kapoulkine):
+///
+/// - **Vertex-restricted.** A vertex collapses onto a neighbour, never onto a new point: every
+///   vertex of a coarser level is one of the mesh's own, normal and pattern coordinates included.
+/// - **Kinds.** Vertices are classified by their open edges. One no open edge touches can go
+///   anywhere; one on a border (an open edge loop: the rim of an open surface) only slides along
+///   its border, and border edges weigh `BORDER_WEIGHT` extra, so an outline holds; one on a
+///   seam (two vertices at one point, e.g. where materials meet or normals split) only slides
+///   along its seam, both sides together; any other vertex (where loops meet, where materials
+///   meet on one vertex, where more than two vertices share a point) stays.
+/// - **No flips.** A collapse that would turn one of the triangles left round the vertex further
+///   than `FLIP` from its facing is not made.
+/// - **Passes.** Each pass ranks every collapsible edge, then makes the cheapest ones that touch
+///   no vertex already moved in the pass, until the pass has removed its share of triangles or
+///   the errors climb well past the pass's typical one; then the next pass ranks again.
+///
+/// Positions are measured in the mesh's extent (its largest side is 1), so errors are shares of
+/// its size. Index-based, sorted with ties broken by vertex, only basic float operations and
+/// square roots: the same mesh on every target.
+namespace ig.detail
+
+/// How much a change in normal costs against a change in position (a unit change in a normal
+/// across an edge costs as much as moving by that edge's length, at 1).
+priv const NORMAL_WEIGHT: f32 = 0.5
+
+/// How much more a border edge's plane weighs than a triangle's: a border is an outline.
+priv const BORDER_WEIGHT: f32 = 10.0
+
+/// How much a seam edge's plane weighs (applied from both sides of the seam).
+priv const SEAM_WEIGHT: f32 = 0.5
+
+/// A vertex's pull towards where it is, as a share of its quadric's weight: keeps the quadrics
+/// solvable on flat stretches without moving the error.
+priv const REGULARISE: f32 = 1e-7
+
+/// The least cosine between a triangle's facing before and after a collapse (one turning it
+/// further counts as a flip, so no series of steep turns flips it by steps).
+priv const FLIP: f32 = 0.25
+
+/// How far past its typical error (the error of the collapse its count of collapses would end
+/// at) a pass goes on making collapses before it ranks again.
+priv const SLACK: f32 = 1.5
+
+/// About how many collapses each collapse made blocks for the rest of its pass (they share a
+/// vertex): a pass makes at least its goal's share by this before it may stop at `SLACK`.
+priv const BLOCKED: u64 = 6
+
+priv const NO_VERTEX: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+priv enum Kind { Manifold, Border, Seam, Locked }
+
+/// Whether a vertex of kind `k` may collapse onto one of `to`'s (the target keeps its kind).
+@inline
+priv fn onto(k: Kind, to: Kind) -> bool { k == .Manifold || (k != .Locked && (to == k || to == .Locked)) }
+
+/// On an open edge that is followed round.
+@inline
+priv fn on_loop(k: Kind) -> bool { k == .Border || k == .Seam }
+
+/// A quadric: `a00 x² + a11 y² + a22 z² + 2 a10 xy + 2 a20 xz + 2 a21 yz + 2 b·p + c`, and the
+/// weight it gathered.
+@derive(Copy)
+priv struct Quadric {
+    a00: f32 = 0.0, a11: f32 = 0.0, a22: f32 = 0.0, a10: f32 = 0.0, a20: f32 = 0.0, a21: f32 = 0.0
+    b: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    c: f32 = 0.0, w: f32 = 0.0
+}
+
+/// An attribute's gradient over a triangle, weighted: `g·p + w`; one for each of the normal's coordinates.
+@derive(Copy)
+priv struct Grad { g: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, w: f32 = 0.0 }
+
+@inline
+priv fn join_quadric(mut q: Quadric, r: Quadric) {
+    q.a00 += r.a00
+    q.a11 += r.a11
+    q.a22 += r.a22
+    q.a10 += r.a10
+    q.a20 += r.a20
+    q.a21 += r.a21
+    q.b = q.b.add(r.b)
+    q.c += r.c
+    q.w += r.w
+}
+
+@inline
+priv fn join_grads(mut g: [Grad; 3], r: [Grad; 3]) {
+    for k in 0..3 { g[k] = Grad { g: g[k].g.add(r[k].g), w: g[k].w + r[k].w } }
+}
+
+/// `v` one long (as it is if zero), and its length before. Not the shared rule
+/// (`normalize_or`): what is normalised here is a triangle's doubled area or an
+/// edge's cube in the mesh's own scale, so any length short of zero still has its direction.
+priv fn normalised(v: ig.math.Vec3) -> (ig.math.Vec3, f32) {
+    let l = v.length()
+    if l > 0.0 { (ig.math.vec3(v.x / l, v.y / l, v.z / l), l) } else { (v, l) }
+}
+
+/// The plane through `p` with normal `n`.
+priv fn plane_quadric(n: ig.math.Vec3, p: ig.math.Vec3, w: f32) -> Quadric {
+    let d = -n.dot(p)
+    let y = n.y * w
+    let z = n.z * w
+    let dw = d * w
+    Quadric {
+        a00: n.x * (n.x * w), a11: n.y * y, a22: n.z * z, a10: n.x * y, a20: n.x * z, a21: n.y * z
+        b: ig.math.vec3(n.x * dw, n.y * dw, n.z * dw), c: d * dw, w
+    }
+}
+
+/// The plane of a triangle, weighted by the square root of its area (error then grows
+/// linearly with size, which keeps silhouettes).
+priv fn triangle_quadric(a: ig.math.Vec3, b: ig.math.Vec3, c: ig.math.Vec3, weight: f32) -> Quadric {
+    let (n, area) = normalised(b.sub(a).cross(c.sub(a)))
+    plane_quadric(n, a, area.sqrt() * weight)
+}
+
+/// The plane through edge `a b` square to triangle `a b c`, weighted by the edge's
+/// length: keeps a border's edge where it is.
+priv fn edge_quadric(a: ig.math.Vec3, b: ig.math.Vec3, c: ig.math.Vec3, weight: f32) -> Quadric {
+    let ab = b.sub(a)
+    let squared = ab.dot(ab)
+    let ac = c.sub(a)
+    let (square, _) = normalised(ac.scale(squared).sub(ab.scale(ac.dot(ab))))
+    plane_quadric(square, a, squared.sqrt() * weight)
+}
+
+@inline
+priv fn evaluate(q: Quadric, v: ig.math.Vec3) -> f32 {
+    let rx = (q.b.x + q.a10 * v.y) * 2.0 + q.a00 * v.x
+    let ry = (q.b.y + q.a21 * v.z) * 2.0 + q.a11 * v.y
+    let rz = (q.b.z + q.a20 * v.x) * 2.0 + q.a22 * v.z
+    q.c + rx * v.x + ry * v.y + rz * v.z
+}
+
+/// The squared distance error at `v` (normalised by weight).
+@inline
+priv fn distance_error(q: Quadric, v: ig.math.Vec3) -> f32 {
+    evaluate(q, v).abs() * (if q.w == 0.0 { 0.0 } else { 1.0 / q.w })
+}
+
+/// The attribute error at `v` with normal `n`, gradients `g` (area-weighted, not
+/// normalised: a change of an attribute over a distance costs as a move by that distance).
+@inline
+priv fn normal_error(q: Quadric, g: [Grad; 3], v: ig.math.Vec3, n: ig.math.Vec3) -> f32 {
+    let r = evaluate(q, v)
+    r += n.x * (n.x * q.w - 2.0 * (v.dot(g[0].g) + g[0].w))
+    r += n.y * (n.y * q.w - 2.0 * (v.dot(g[1].g) + g[1].w))
+    r += n.z * (n.z * q.w - 2.0 * (v.dot(g[2].g) + g[2].w))
+    r.abs()
+}
+
+/// `(eval(p) - attribute)²` over a triangle, for each of the normal's coordinates, as one quadric and the
+/// attributes' gradients.
+priv fn normals_quadric(p: [ig.math.Vec3; 3], n: [ig.math.Vec3; 3]) -> (Quadric, [Grad; 3]) {
+    let v0 = p[1].sub(p[0])
+    let v1 = p[2].sub(p[0])
+    let w = v0.cross(v1).length() * 0.5
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d11 = v1.dot(v1)
+    let denom = d00 * d11 - d01 * d01
+    let inverse = if denom == 0.0 { 0.0 } else { 1.0 / denom }
+    let g1 = v0.scale(d11).sub(v1.scale(d01)).scale(inverse)
+    let g2 = v1.scale(d00).sub(v0.scale(d01)).scale(inverse)
+    let q = Quadric { w }
+    let grads = [Grad {}; 3]
+    for k in 0..3 {
+        let a0 = coordinate(n[0], k)
+        let g = g1.scale(coordinate(n[1], k) - a0).add(g2.scale(coordinate(n[2], k) - a0))
+        let gw = a0 - p[0].x * g.x - p[0].y * g.y - p[0].z * g.z
+        q.a00 += w * (g.x * g.x)
+        q.a11 += w * (g.y * g.y)
+        q.a22 += w * (g.z * g.z)
+        q.a10 += w * (g.y * g.x)
+        q.a20 += w * (g.z * g.x)
+        q.a21 += w * (g.z * g.y)
+        q.b.x += w * (g.x * gw)
+        q.b.y += w * (g.y * gw)
+        q.b.z += w * (g.z * gw)
+        q.c += w * (gw * gw)
+        grads[k] = Grad { g: g.scale(w), w: w * gw }
+    }
+    (q, grads)
+}
+
+@inline
+priv fn coordinate(v: ig.math.Vec3, k: u64) -> f32 { if k == 0 { v.x } else if k == 1 { v.y } else { v.z } }
+
+/// Half-edges by their start vertex: each with the triangle's next and previous vertex.
+priv struct Rounds { offsets: Vec<u32> = [], next: Vec<u32> = [], prev: Vec<u32> = [], fill: Vec<u32> = [] }
+
+/// Gathers `indices`' half-edges among `n` vertices, each vertex taken through `remap` (by position).
+priv fn gather(mut r: Rounds, indices: [u32], n: u64, remap: [u32]) {
+    refill(mut r.offsets, n + 1, 0)
+    for i in indices { r.offsets[remap[i.to_u64()].to_u64() + 1] += 1 }
+    for v in 0..n { r.offsets[v + 1] += r.offsets[v] }
+    r.fill.clear()
+    r.fill.append_copy(r.offsets)
+    refill(mut r.next, indices.len(), 0)
+    refill(mut r.prev, indices.len(), 0)
+    for t in 0..indices.len() / 3 {
+        let a = remap[indices[t * 3].to_u64()]
+        let b = remap[indices[t * 3 + 1].to_u64()]
+        let c = remap[indices[t * 3 + 2].to_u64()]
+        for (v, next, prev) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let at = r.fill[v.to_u64()]
+            r.next[at.to_u64()] = next
+            r.prev[at.to_u64()] = prev
+            r.fill[v.to_u64()] = at + 1
+        }
+    }
+}
+
+/// The edges out of `v`.
+@inline
+priv fn edges_of(r: Rounds, v: u32) -> std.Range { r.offsets[v.to_u64()].to_u64()..r.offsets[v.to_u64() + 1].to_u64() }
+
+priv fn has_edge(r: Rounds, a: u32, b: u32) -> bool {
+    for e in edges_of(r, a) { if r.next[e] == b { return true } }
+    false
+}
+
+/// Each vertex's first vertex at the same position and the next one there, round in a
+/// ring.
+priv fn positions_shared(vertices: [MeshVertex]) -> (Vec<u32>, Vec<u32>) {
+    // Visited in index order, so a ring runs as its vertices do. A slot holds the ring's last vertex
+    // plus one, whose next is the first.
+    let buckets: u64 = 1
+    while buckets < vertices.len() * 2 { buckets *= 2 }
+    let lasts: Vec<u32> = []
+    refill(mut lasts, buckets, 0)
+    let first: Vec<u32> = []
+    let ring: Vec<u32> = []
+    for i in 0..vertices.len() {
+        let p = vertices[i].position
+        let key = p.x.to_bits().to_u64() ^ (p.y.to_bits().to_u64() << 21) ^ p.z.to_bits().to_u64().rotate_left(42)
+        let slot = ig.math.mix(key) & (buckets - 1)
+        let step: u64 = 1
+        let head = i.to_u32()
+        while lasts[slot] != 0 {
+            let last = lasts[slot].to_u64() - 1
+            if same_bits(vertices[last].position, p) {
+                head = ring[last]
+                ring[last] = i.to_u32()
+                break
+            }
+            // Triangular steps visit every slot of a power-of-two table.
+            slot = (slot + step) & (buckets - 1)
+            step += 1
+        }
+        lasts[slot] = i.to_u32() + 1
+        first.push(head)
+        ring.push(head)
+    }
+    (first, ring)
+}
+
+@inline
+priv fn same_bits(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+/// What `simplify` knows of its mesh's vertices: each one's first at the same position (`remap`) and the next one
+/// there (`ring`), its kind and, for border and seam vertices, the next (`forward`) and previous (`back`)
+/// vertex along its open edge.
+priv struct Topology { remap: Vec<u32>, ring: Vec<u32>, kind: Vec<Kind>, forward: Vec<u32>, back: Vec<u32> }
+
+priv fn classify(mesh: Mesh) -> Topology {
+    let n = mesh.vertices.len()
+    let (remap, ring) = positions_shared(mesh.vertices)
+    let own: Vec<u32> = Vec.from_fn(n, { k => k.to_u32() })
+    let rounds = Rounds {}
+    gather(mut rounds, mesh.indices, n, own)
+    // Open half-edges into and out of each vertex: none, one, or the vertex itself if several.
+    let into: Vec<u32> = []
+    let out: Vec<u32> = []
+    refill(mut into, n, NO_VERTEX)
+    refill(mut out, n, NO_VERTEX)
+    for v in own {
+        for e in edges_of(rounds, v) {
+            let next = rounds.next[e]
+            if next == v {
+                // A degenerate triangle's self edge would close an open edge: count it as several.
+                into[v.to_u64()] = v
+                out[v.to_u64()] = v
+            } else if !has_edge(rounds, next, v) {
+                into[next.to_u64()] = if into[next.to_u64()] == NO_VERTEX { v } else { next }
+                out[v.to_u64()] = if out[v.to_u64()] == NO_VERTEX { next } else { v }
+            }
+        }
+    }
+    let kind: Vec<Kind> = []
+    for i in 0..n {
+        kind.push(if remap[i] != own[i] { kind[remap[i].to_u64()] } else { kind_of(own[i], remap, ring, into, out) })
+    }
+    // Where materials meet on one vertex: stays (a collapse would move the boundary).
+    let locked: Vec<bool> = []
+    refill(mut locked, n, false)
+    for t in 0..mesh.indices.len() / 3 {
+        let corners = mesh.indices[t * 3..t * 3 + 3]
+        let m = mesh.vertices[corners[0].to_u64()].material
+        if mesh.vertices[corners[1].to_u64()].material != m || mesh.vertices[corners[2].to_u64()].material != m {
+            for i in corners { locked[remap[i.to_u64()].to_u64()] = true }
+        }
+    }
+    for i in 0..n { if locked[remap[i].to_u64()] { kind[i] = .Locked } }
+    Topology { remap, ring, kind, forward: out, back: into }
+}
+
+/// The kind of `v`, the first vertex at its position.
+priv fn kind_of(v: u32, remap: [u32], ring: [u32], into: [u32], out: [u32]) -> Kind {
+    let a = into[v.to_u64()]
+    let b = out[v.to_u64()]
+    let w = ring[v.to_u64()]
+    if w == v {
+        if a == NO_VERTEX && b == NO_VERTEX { return .Manifold }
+        // Half a seam (one vertex against a seam's two) has no pair to slide with.
+        let half = a != NO_VERTEX && b != NO_VERTEX && remap[a.to_u64()] == remap[b.to_u64()]
+        return if !half && a != v && b != v { .Border } else { .Locked }
+    }
+    if ring[w.to_u64()] != v { return .Locked }
+    let c = into[w.to_u64()]
+    let d = out[w.to_u64()]
+    if a == NO_VERTEX || a == v || b == NO_VERTEX || b == v { return .Locked }
+    if c == NO_VERTEX || c == w || d == NO_VERTEX || d == w { return .Locked }
+    let from = remap[a.to_u64()]
+    let to = remap[b.to_u64()]
+    if from == remap[d.to_u64()] && to == remap[c.to_u64()] && from != to { .Seam } else { .Locked }
+}
+
+@derive(Copy)
+priv struct Collapse { from: u32, to: u32, both: bool, error: f32 }
+
+/// The seam pair moving with a seam collapse: `from`'s other vertex and the target's.
+priv fn seam_pair(t: Topology, from: u32, to: u32) -> Option<(u32, u32)> {
+    let s0 = t.ring[from.to_u64()]
+    let s1 = if t.forward[from.to_u64()] == to { t.back[s0.to_u64()] } else { t.forward[s0.to_u64()] }
+    if s1 != NO_VERTEX && t.remap[s1.to_u64()] == t.remap[to.to_u64()] { .Some((s0, s1)) } else { .None }
+}
+
+/// The errors gathered so far: by position, and of the normals by vertex.
+priv struct Errors {
+    positions: Vec<ig.math.Vec3>, normals: Vec<ig.math.Vec3>, distance: Vec<Quadric>, turned: Vec<Quadric>
+    grads: Vec<[Grad; 3]>
+}
+
+/// What collapsing `from` onto `to` costs.
+priv fn collapse_cost(e: Errors, t: Topology, from: u32, to: u32) -> f32 {
+    let f = from.to_u64()
+    let at = to.to_u64()
+    let cost = distance_error(e.distance[t.remap[f].to_u64()], e.positions[at])
+        + normal_error(e.turned[f], e.grads[f], e.positions[at], e.normals[at])
+    if t.kind[f] == .Seam {
+        if seam_pair(t, from, to) is .Some(pair) {
+            let s = pair.0.to_u64()
+            let on = pair.1.to_u64()
+            cost += normal_error(e.turned[s], e.grads[s], e.positions[on], e.normals[on])
+        } else {
+            return std.f32.INFINITY
+        }
+    }
+    cost
+}
+
+/// The errors of a mesh as it stands: every triangle's plane, and the lines its borders and seams hold.
+priv fn measure(mesh: Mesh, t: Topology) -> Errors {
+    let n = mesh.vertices.len()
+    let box = mesh.bounds()
+    let size = box.max.sub(box.min)
+    let extent = size.x.max(size.y).max(size.z).max(0.0)
+    let scale = if extent == 0.0 { 0.0 } else { 1.0 / extent }
+    let e = Errors {
+        positions: Vec.from_fn(n, { i => mesh.vertices[i].position.sub(box.min).scale(scale) })
+        normals: Vec.from_fn(n, { i => mesh.vertices[i].normal.scale(NORMAL_WEIGHT) })
+        distance: [], turned: [], grads: []
+    }
+    refill(mut e.distance, n, Quadric {})
+    refill(mut e.turned, n, Quadric {})
+    refill(mut e.grads, n, [Grad {}; 3])
+    for k in 0..mesh.indices.len() / 3 {
+        let a = mesh.indices[k * 3].to_u64()
+        let b = mesh.indices[k * 3 + 1].to_u64()
+        let c = mesh.indices[k * 3 + 2].to_u64()
+        let p = [e.positions[a], e.positions[b], e.positions[c]]
+        let q = triangle_quadric(p[0], p[1], p[2], 1.0)
+        let (turned, grads) = normals_quadric(p, [e.normals[a], e.normals[b], e.normals[c]])
+        for i in [a, b, c] {
+            join_quadric(mut e.distance[t.remap[i].to_u64()], q)
+            join_quadric(mut e.turned[i], turned)
+            join_grads(mut e.grads[i], grads)
+        }
+    }
+    for i in 0..n {
+        if t.remap[i] == i.to_u32() {
+            let p = e.positions[i]
+            let w = e.distance[i].w * REGULARISE
+            let b = ig.math.vec3(-p.x * w, -p.y * w, -p.z * w)
+            join_quadric(mut e.distance[i], Quadric { a00: w, a11: w, a22: w, b, c: p.dot(p) * w, w })
+        }
+    }
+    for k in 0..mesh.indices.len() {
+        let i0 = mesh.indices[k]
+        let i1 = mesh.indices[if k % 3 == 2 { k - 2 } else { k + 1 }]
+        let i2 = mesh.indices[if k % 3 == 0 { k + 2 } else { k - 1 }]
+        let k0 = t.kind[i0.to_u64()]
+        let k1 = t.kind[i1.to_u64()]
+        if k0 == .Manifold || k1 == .Manifold || (k0 == .Locked && k1 == .Locked) { continue }
+        if (on_loop(k0) && t.forward[i0.to_u64()] != i1) || (on_loop(k1) && t.back[i1.to_u64()] != i0) { continue }
+        let weight = if k0 == .Seam || k1 == .Seam { SEAM_WEIGHT } else { BORDER_WEIGHT }
+        let p0 = e.positions[i0.to_u64()]
+        let p1 = e.positions[i1.to_u64()]
+        let p2 = e.positions[i2.to_u64()]
+        let q = edge_quadric(p0, p1, p2, weight)
+        join_quadric(mut q, Quadric { w: 0.0, ..triangle_quadric(p0, p1, p2, weight) })
+        join_quadric(mut e.distance[t.remap[i0.to_u64()].to_u64()], q)
+        join_quadric(mut e.distance[t.remap[i1.to_u64()].to_u64()], q)
+    }
+    e
+}
+
+/// Coarser versions of `mesh`, one per `levels` entry `(triangles, error)`: at most that many
+/// triangles, as far as its borders, seams and materials allow and no collapse costs more than
+/// `error` (a distance, the normals' change counted in, as a share of the mesh's largest side).
+/// Each level goes on from the one before (its triangle count no higher), so the quadrics are
+/// gathered once. Each comes with the error it reached (the distance alone, the same share);
+/// unused vertices are dropped, the rest kept in order.
+pub fn simplify(mesh: Mesh, levels: [(u64, f32)]) -> Vec<(Mesh, f32)> {
+    let out: Vec<(Mesh, f32)> = []
+    let n = mesh.vertices.len()
+    if n == 0 {
+        for _ in levels { out.push((mesh.clone(), 0.0)) }
+        return out
+    }
+    let t = classify(mesh)
+    let e = measure(mesh, t)
+    let indices = mesh.indices.clone()
+    let rounds = Rounds {}
+    let collapses: Vec<Collapse> = []
+    let moves: Vec<u32> = []
+    let moved: Vec<bool> = []
+    let reached: f32 = 0.0
+    let off: f32 = 0.0
+    for (triangles, error) in levels {
+        let target = triangles * 3
+        while indices.len() > target {
+            pick(indices, t, mut collapses)
+            if collapses.len() == 0 { break }
+            for k in 0..collapses.len() {
+                let c = collapses[k]
+                let there = collapse_cost(e, t, c.from, c.to)
+                let back = if c.both { collapse_cost(e, t, c.to, c.from) } else { std.f32.INFINITY }
+                let (from, to) = if back < there { (c.to, c.from) } else { (c.from, c.to) }
+                collapses[k] = Collapse { from, to, both: c.both, error: there.min(back) }
+            }
+            // Errors are never negative, so their bits run as they do; ties name the same edge both ways.
+            collapses.sort_unstable_by({ a, b => cheaper(a, b) })
+            gather(mut rounds, indices, n, t.remap)
+            moves.clear()
+            for i in 0..n { moves.push(i.to_u32()) }
+            refill(mut moved, n, false)
+            let goal = (indices.len() - target) / 3
+            let limit = error * error
+            if !collapse_some(collapses, goal, limit, rounds, e, t, mut moves, mut moved, mut reached) { break }
+            off = off.max(carry(mut e, t, moves))
+            reroute(mut t.forward, moves)
+            reroute(mut t.back, moves)
+            weld(mut indices, moves, t.remap)
+        }
+        out.push((compact(mesh, indices), off.sqrt()))
+    }
+    out
+}
+
+@inline
+priv fn cheaper(a: Collapse, b: Collapse) -> std.Ordering {
+    let ka = a.error.to_bits().to_u64() << 32 | a.from.to_u64()
+    let kb = b.error.to_bits().to_u64() << 32 | b.from.to_u64()
+    if ka != kb { return if ka < kb { .Less } else { .Greater } }
+    if a.to < b.to { .Less } else if a.to > b.to { .Greater } else { .Equal }
+}
+
+/// One pass: makes the cheapest of `collapses`, up to `goal` triangles' worth and the cost `limit`, noting in
+/// `moves` where each vertex goes. Whether it made any; `reached` is the most any has cost.
+priv fn collapse_some(
+    collapses: [Collapse], goal: u64, limit: f32, rounds: Rounds, e: Errors, t: Topology, mut moves: Vec<u32>,
+    mut moved: Vec<bool>, mut reached: f32,
+) -> bool {
+    let typical_at = goal / 2
+    let removed: u64 = 0
+    let made = false
+    for c in collapses {
+        if c.error > limit || removed >= goal || !c.error.is_finite() { break }
+        // Many collapses are blocked by ones made before them in the pass: allow somewhat
+        // more than the pass's typical error, then rank again.
+        let typical = if typical_at < collapses.len() { collapses[typical_at].error * SLACK } else { std.f32.INFINITY }
+        if c.error > typical && c.error > reached && removed > goal / BLOCKED { break }
+        let r0 = t.remap[c.from.to_u64()]
+        let r1 = t.remap[c.to.to_u64()]
+        if moved[r0.to_u64()] || moved[r1.to_u64()] { continue }
+        if flips(rounds, e.positions, moves, t.remap, r0, r1) {
+            typical_at += 1
+            continue
+        }
+        let kind = t.kind[c.from.to_u64()]
+        if kind == .Seam {
+            if seam_pair(t, c.from, c.to) is .Some(pair) { moves[pair.0.to_u64()] = pair.1 } else { continue }
+        }
+        moves[c.from.to_u64()] = c.to
+        moved[r0.to_u64()] = true
+        moved[r1.to_u64()] = true
+        removed += if kind == .Border { 1 } else { 2 }
+        made = true
+        reached = reached.max(c.error)
+    }
+    made
+}
+
+/// The moved vertices' errors join their targets'. The furthest any moved off its surface, squared.
+priv fn carry(mut e: Errors, t: Topology, moves: [u32]) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..moves.len() {
+        let to = moves[i].to_u64()
+        if to == i { continue }
+        if t.remap[i] == i.to_u32() {
+            let on = t.remap[to].to_u64()
+            let q = e.distance[i]
+            join_quadric(mut e.distance[on], q)
+            most = most.max(distance_error(q, e.positions[on]))
+        }
+        let q = e.turned[i]
+        join_quadric(mut e.turned[to], q)
+        let g = e.grads[i]
+        join_grads(mut e.grads[to], g)
+    }
+    most
+}
+
+/// An open edge's vertices, each led to where the next one went.
+priv fn reroute(mut list: Vec<u32>, moves: [u32]) {
+    for i in 0..list.len() {
+        let l = list[i]
+        if l == NO_VERTEX { continue }
+        let r = moves[l.to_u64()]
+        // The edge collapsed towards this vertex: it now runs to the one after.
+        if r == i.to_u32() {
+            let after = list[l.to_u64()]
+            r = if after != NO_VERTEX { moves[after.to_u64()] } else { NO_VERTEX }
+        }
+        list[i] = r
+    }
+}
+
+/// Every triangle's corners where they went; those gone flat dropped.
+priv fn weld(mut indices: Vec<u32>, moves: [u32], remap: [u32]) {
+    let kept: u64 = 0
+    for k in 0..indices.len() / 3 {
+        let a = moves[indices[k * 3].to_u64()]
+        let b = moves[indices[k * 3 + 1].to_u64()]
+        let c = moves[indices[k * 3 + 2].to_u64()]
+        let ra = remap[a.to_u64()]
+        let rb = remap[b.to_u64()]
+        let rc = remap[c.to_u64()]
+        if ra == rb || rb == rc || ra == rc { continue }
+        indices[kept] = a
+        indices[kept + 1] = b
+        indices[kept + 2] = c
+        kept += 3
+    }
+    indices.truncate(kept)
+}
+
+/// `indices` over `mesh`'s vertices as a mesh of the vertices they use, in order.
+priv fn compact(mesh: Mesh, indices: [u32]) -> Mesh {
+    let place: Vec<u32> = []
+    refill(mut place, mesh.vertices.len(), NO_VERTEX)
+    for i in indices { place[i.to_u64()] = 0 }
+    let vertices: Vec<MeshVertex> = []
+    for i in 0..place.len() {
+        if place[i] == 0 {
+            place[i] = vertices.len().to_u32()
+            vertices.push(mesh.vertices[i])
+        }
+    }
+    Mesh { vertices, indices: Vec.from_fn(indices.len(), { k => place[indices[k].to_u64()] }) }
+}
+
+/// Every edge that may collapse in some direction (once per edge where it has an opposite), onto
+/// `collapses`.
+priv fn pick(indices: [u32], t: Topology, mut collapses: Vec<Collapse>) {
+    collapses.clear()
+    for k in 0..indices.len() {
+        let i0 = indices[k]
+        let i1 = indices[if k % 3 == 2 { k - 2 } else { k + 1 }]
+        let r0 = t.remap[i0.to_u64()]
+        let r1 = t.remap[i1.to_u64()]
+        if r0 == r1 { continue }
+        let k0 = t.kind[i0.to_u64()]
+        let k1 = t.kind[i1.to_u64()]
+        let there = onto(k0, k1)
+        let back = onto(k1, k0)
+        if !there && !back { continue }
+        // A manifold or a seam edge comes with its opposite half-edge, if only by position.
+        let paired = k0 == .Manifold || k0 == .Seam || k1 == .Manifold || k1 == .Seam
+        if paired && r1 > r0 { continue }
+        // Border or seam vertices on different loops.
+        if on_loop(k0) && k1 != .Manifold && t.forward[i0.to_u64()] != i1 { continue }
+        if on_loop(k1) && k0 != .Manifold && t.back[i1.to_u64()] != i0 { continue }
+        let (from, to) = if there { (i0, i1) } else { (i1, i0) }
+        collapses.push(Collapse { from, to, both: there && back, error: 0.0 })
+    }
+}
+
+/// Whether moving `r0` onto `r1` (both by position) turns any triangle left round `r0` too far.
+priv fn flips(rounds: Rounds, positions: [ig.math.Vec3], moves: [u32], remap: [u32], r0: u32, r1: u32) -> bool {
+    let v0 = positions[r0.to_u64()]
+    let v1 = positions[r1.to_u64()]
+    for e in edges_of(rounds, r0) {
+        let a = moves[rounds.next[e].to_u64()].to_u64()
+        let b = moves[rounds.prev[e].to_u64()].to_u64()
+        if remap[a] == r1 || remap[b] == r1 || remap[a] == remap[b] { continue }
+        let pa = positions[a]
+        let side = positions[b].sub(pa)
+        let before = side.cross(v0.sub(pa))
+        let after = side.cross(v1.sub(pa))
+        if before.dot(after) <= FLIP * (before.dot(before) * after.dot(after)).sqrt() { return true }
+    }
+    false
+}

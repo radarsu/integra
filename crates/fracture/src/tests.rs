@@ -275,6 +275,33 @@ fn pieces_made_elsewhere_are_measured() {
     assert!(f.indices[g.indices.start as usize..].iter().all(|i| (24..48).contains(i)));
 }
 
+/// How many of a fragment's edges have no triangle on their other side.
+fn open_edges(f: &Fractured<V>, k: usize) -> usize {
+    let mut sides = std::collections::HashMap::new();
+    let r = &f.fragments[k].indices;
+    for t in f.indices[r.start as usize..r.end as usize].as_chunks::<3>().0 {
+        let p = t.map(|i| f.vertices[i as usize].p.map(|x| (x + 0.0).to_bits()));
+        for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+            *sides.entry((a, b)).or_insert(0i32) += 1;
+            *sides.entry((b, a)).or_insert(0i32) -= 1;
+        }
+    }
+    sides.values().filter(|&&n| n > 0).count()
+}
+
+#[test]
+fn two_halves_of_a_fine_mesh_are_closed_to_the_last_corner() {
+    // Each cut runs round some two hundred triangles.
+    let (points, indices) = icosphere(1.0, 4);
+    let mesh = mesh_of(&points);
+    let sites = Sites::scatter(&Region::hull_of_mesh(&mesh), 2, 1, None);
+    let f = Fracturer::new().mesh(&sites, &mesh, &indices, broken);
+    assert_eq!(f.fragments.len(), 2);
+    for k in 0..2 {
+        assert_eq!(open_edges(&f, k), 0, "piece {k}");
+    }
+}
+
 /// Whether a fragment's surface is closed: the volume it encloses is the same seen from two
 /// places either side of it.
 fn closed(f: &Fractured<V>, k: usize) -> bool {

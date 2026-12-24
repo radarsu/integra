@@ -1,0 +1,360 @@
+/// Anomalies: the moments a player would call a bug, noticed by the client itself as they happen, so nobody has to
+/// remember to mark the moment in time.
+///
+/// Every frame the client hands [[Anomalies.observe]] what the frame was (how long it took, where the camera and your
+/// figure were drawn, what happened during it); it answers with what looks wrong:
+///
+/// - `long_frame`: a frame that took over [[FROZEN_MS]] (the page froze), and `stutter`: at least [[STUTTER_FRAMES]]
+///   frames over [[SLOW_FRAME_MS]] within [[JUDGED_MS]];
+/// - `camera_jump`: the camera moved over [[CAMERA_JUMP_M]] in one frame while you did not (a teleport, a travel, a
+///   respawn: not counted); `camera_flicker`: it went back and forth at least [[FLICKER_REVERSALS]] times in
+///   [[FLICKER_FRAMES]] frames (pulled in and out by a wall, fighting the soft lock), by steps over
+///   [[FLICKER_STEP_M]];
+/// - `correction_storm`: at least [[STORM_CORRECTIONS]] of your own position's corrections within [[JUDGED_MS]]
+///   (rubber-banding);
+/// - `loop`: the same thing happening at least [[LOOP_EVENTS]] times within [[LOOP_MS]] (reconnecting, travelling,
+///   refusals: a client caught in a loop);
+/// - `stall`: prediction stalled for over [[STALL_MS]] (the server stopped answering);
+/// - `error`: the app's or the GPU's;
+/// - `blank_frame`: at most [[BLANK_FRAMES]] frames in a row whose picture was nearly all dark or all bright (over
+///   [[BLANK_SHARE]] of its pixels) between ordinary ones: a frame drawn black or white (a fade lasts longer and is
+///   not one); `picture_flicker`: the picture's brightness went up and down at least [[PICTURE_REVERSALS]] times within
+///   [[PICTURE_FRAMES]] frames, by steps over [[PICTURE_STEP]]. Both judge the renderer's glances at the presented
+///   pictures ([[Glance]]), which come back a few frames late and skip a frame now and then; only frames in a row are
+///   compared.
+///
+/// Frames right after the page was hidden, lost the focus or changed size are not judged (the browser pauses a hidden
+/// page's frames), nor anything behind the loading veil.
+///
+/// Each kind is said at most once every [[SAID_AGAIN_MS]]. What is said goes into the flight log (an `anomaly` event)
+/// and the journal (a mark, which a replay takes a picture of); on a page that keeps a journal the flight log is also
+/// sent to the server by itself a moment later, with what followed ([[Reports]]).
+///
+/// What a client calls the happenings among a frame's events is its own ([[Vocabulary]]): which are routine (never a
+/// loop), which a travel (the camera may jump with it) and which an error. A correction of the player's own position is
+/// the engine's ([[CORRECTION]]).
+namespace ig.web
+
+pub const FROZEN_MS: f64 = 150.0
+pub const SLOW_FRAME_MS: f64 = 50.0
+pub const STUTTER_FRAMES: u64 = 10
+pub const JUDGED_MS: f64 = 2_000.0
+pub const CAMERA_JUMP_M: f32 = 3.0
+pub const FLICKER_FRAMES: u64 = 60
+pub const FLICKER_REVERSALS: u64 = 8
+pub const FLICKER_STEP_M: f32 = 0.02
+pub const STORM_CORRECTIONS: u64 = 5
+pub const LOOP_EVENTS: u64 = 10
+pub const LOOP_MS: f64 = 5_000.0
+pub const STALL_MS: f64 = 1_000.0
+pub const SAID_AGAIN_MS: f64 = 30_000.0
+pub const BLANK_SHARE: f32 = 0.97
+pub const BLANK_FRAMES: u64 = 3
+pub const PICTURE_STEP: f32 = 0.12
+pub const PICTURE_FRAMES: u64 = 30
+pub const PICTURE_REVERSALS: u64 = 6
+
+/// Frames remembered.
+priv const KEPT_FRAMES: u64 = 240
+
+/// What one frame was, as the app saw it.
+@derive(Copy)
+pub struct Facts {
+    now_ms: f64
+    /// The gap since the frame before.
+    dt_ms: f64
+    /// In the world, the veil down: frames worth judging for speed and the camera.
+    is_playing: bool = true
+    /// The page was hidden or shown, lost or got the focus, or changed size since the last frame.
+    is_disturbed: bool = false
+    eye: Option<ig.math.Vec3> = .None
+    target: Option<ig.math.Vec3> = .None
+    /// Your figure, as drawn.
+    own: Option<ig.math.Vec3> = .None
+    /// Prediction is stalled (waiting for the server).
+    is_stalled: bool = false
+}
+
+/// What looks wrong: its kind, and what shows it.
+pub struct Anomaly { kind: str, shown: std.json.Value }
+
+/// One frame remembered.
+@derive(Copy)
+priv struct Seen {
+    t: f64
+    dt: f64
+    eye: Option<ig.math.Vec3>
+    /// The camera's distance from what it looks at.
+    reach: Option<f32>
+}
+
+/// What a client calls the happenings the anomalies read among a frame's events (their `kind`).
+@derive(Default)
+pub struct Vocabulary {
+    /// Part of every frame's life, never a loop (states arriving, ops answered), besides the recorder's own.
+    routine: Vec<str> = []
+    /// The player went somewhere on purpose (a travel, a welcome, entering a world): the camera jumping with it is no
+    /// anomaly.
+    travels: Vec<str> = []
+    /// Something failed (its `message` says what): each is an `error` anomaly.
+    errors: Vec<str> = []
+}
+
+/// The recorder's own events, part of every frame's life, never a loop.
+priv fn is_routine(kind: str) -> bool {
+    kind == CORRECTION || kind == "sent" || kind == "anomaly" || kind == "cue" || kind == "withdrawn"
+}
+
+pub struct Anomalies {
+    priv frames: std.VecDeque<Seen>
+    priv corrections: std.VecDeque<f64>
+    /// Lifecycle events by kind, when they happened.
+    priv happened: Sorted<str, std.VecDeque<f64>>
+    priv stalled_since: Option<f64>
+    priv last_own: Option<ig.math.Vec3>
+    /// Frames since the page was last disturbed (none judged until some have passed).
+    priv calm: u32
+    priv said: Sorted<str, f64>
+    /// The latest glances judged, frames in a row (a gap starts them again).
+    priv pictures: std.VecDeque<Glance>
+    priv vocabulary: Vocabulary
+}
+
+/// None noticed yet, reading a frame's events as `vocabulary` names them.
+pub fn Anomalies.new(move vocabulary: Vocabulary) -> Anomalies {
+    Anomalies {
+        frames: std.VecDeque.new(), corrections: std.VecDeque.new(), happened: Sorted.new(), stalled_since: .None
+        last_own: .None, calm: 0, said: Sorted.new(), pictures: std.VecDeque.new(), vocabulary
+    }
+}
+
+/// Judges one frame, of what happened during it (`events`: the flight log's) and the glances at presented pictures
+/// that came back during it, oldest first: what looks wrong, each with what shows it.
+pub fn Anomalies.observe(mut a: Anomalies, facts: Facts, events: [std.json.Value], glances: [Glance]) -> Vec<Anomaly> {
+    let found: Vec<Anomaly> = []
+    a.calm = if facts.is_disturbed { 0 } else { a.calm.saturating_add(1) }
+    let is_judged = facts.is_playing && a.calm >= 2
+    a.judge_frame(facts, is_judged, events, mut found)
+    a.last_own = facts.own
+    for glance in glances { a.judge_picture(glance, is_judged, mut found) }
+    a.judge_events(facts, events, mut found)
+    // Each kind once in a while.
+    let now = facts.now_ms
+    let i: u64 = 0
+    while i < found.len() {
+        if a.said.find(found[i].kind) is .Some(at) && now - a.said.rows[at] < SAID_AGAIN_MS {
+            let _ = found.try_remove(i)
+            continue
+        }
+        let _ = a.said.put(found[i].kind.clone(), now)
+        i += 1
+    }
+    found
+}
+
+/// The frame's speed and the camera.
+priv fn Anomalies.judge_frame(
+    mut a: Anomalies, facts: Facts, is_judged: bool, events: [std.json.Value], mut found: Vec<Anomaly>
+) {
+    let now = facts.now_ms
+    if is_judged && facts.dt_ms > FROZEN_MS { found.push(anomaly("long_frame", [("dt_ms", milli(facts.dt_ms))])) }
+    let reach: Option<f32> = .None
+    if facts.eye is .Some(eye) && facts.target is .Some(target) { reach = .Some(eye.distance(target)) }
+    a.frames.push_back(Seen { t: now, dt: if is_judged { facts.dt_ms } else { 0.0 }, eye: facts.eye, reach })
+    while a.frames.len() > KEPT_FRAMES { let _ = a.frames.pop_front() }
+    if !is_judged { return }
+    let (slow, worst): (u64, f64) = (0, 0.0)
+    for i in 0..a.frames.len() {
+        let .Some(one) = a.frames.get(i) else { break }
+        if now - one.t <= JUDGED_MS && one.dt > SLOW_FRAME_MS {
+            slow += 1
+            worst = worst.max(one.dt)
+        }
+    }
+    if slow >= STUTTER_FRAMES {
+        found.push(anomaly("stutter", [("slow_frames", count(slow)), ("worst_ms", milli(worst))]))
+    }
+
+    let n = a.frames.len()
+    if n >= 2 && !events.any({ event => a.is_travel(event) }) {
+        let own_step: f32 = 0.0
+        if facts.own is .Some(own) && a.last_own is .Some(last) { own_step = own.distance(last) }
+        let before: Option<ig.math.Vec3> = if a.frames.get(n - 2) is .Some(one) { one.eye } else { .None }
+        if before is .Some(from) && facts.eye is .Some(to) {
+            let step = from.distance(to)
+            if step > CAMERA_JUMP_M && own_step < 1.0 {
+                found.push(anomaly("camera_jump", [
+                    ("step_m", milli(step.to_f64())), ("own_step_m", milli(own_step.to_f64()))
+                ]))
+            }
+        }
+    }
+    if n >= FLICKER_FRAMES {
+        let (pulled, shaken) = a.reversals(n - FLICKER_FRAMES)
+        if pulled >= FLICKER_REVERSALS || shaken >= FLICKER_REVERSALS {
+            found.push(anomaly("camera_flicker", [
+                ("frames", count(FLICKER_FRAMES)), ("reach_reversals", count(pulled)), ("eye_reversals", count(shaken))
+            ]))
+        }
+    }
+}
+
+priv fn Anomalies.is_travel(a: Anomalies, event: std.json.Value) -> bool {
+    kind_of_event(event) is .Some(kind) && a.vocabulary.travels.contains(kind)
+}
+
+priv fn kind_of_event(event: std.json.Value) -> Option<str> {
+    let .Some(kind) = event.get_view("kind") else { return .None }
+    let .Some(kind) = kind.as_str() else { return .None }
+    .Some(kind.clone())
+}
+
+/// How many times what the camera is drawn at turned back since frame `from`: its distance from what it looks at,
+/// and its eye on its path (a step against the one before), counting only steps over [[FLICKER_STEP_M]].
+priv fn Anomalies.reversals(a: Anomalies, from: u64) -> (u64, u64) {
+    let (pull, shaken) = (Turns {}, 0u64)
+    let (reach, eye): (Option<f32>, Option<ig.math.Vec3>) = (.None, .None)
+    let last: Option<ig.math.Vec3> = .None
+    for i in from..a.frames.len() {
+        let .Some(one) = a.frames.get(i) else { break }
+        if one.reach is .Some(now) {
+            if reach is .Some(before) { pull.step(now - before, FLICKER_STEP_M) }
+            reach = .Some(now)
+        }
+        let .Some(now) = one.eye else { continue }
+        if eye is .Some(before) {
+            let step = now.sub(before)
+            if step.length() > FLICKER_STEP_M {
+                if last is .Some(old) && old.dot(step) / (old.length() * step.length()) < -0.5 { shaken += 1 }
+                last = .Some(step)
+            }
+        }
+        eye = .Some(now)
+    }
+    (pull.turns, shaken)
+}
+
+/// How many times a series of steps turned back.
+@derive(Copy)
+priv struct Turns { last: f32 = 0.0, turns: u64 = 0 }
+
+/// The next step, counted if it is over `least`.
+priv fn Turns.step(mut t: Turns, step: f32, least: f32) {
+    if step.abs() <= least || step != step { return }
+    if t.last != 0.0 && (step < 0.0) != (t.last < 0.0) { t.turns += 1 }
+    t.last = step
+}
+
+/// A picture come back.
+priv fn Anomalies.judge_picture(mut a: Anomalies, glance: Glance, is_judged: bool, mut found: Vec<Anomaly>) {
+    if !is_judged {
+        a.pictures.clear()
+        return
+    }
+    if a.pictures.back() is .Some(last) && last.frame + 1 != glance.frame { a.pictures.clear() }
+    a.pictures.push_back(glance)
+    while a.pictures.front() is .Some(first) && glance.frame - first.frame >= PICTURE_FRAMES {
+        let _ = a.pictures.pop_front()
+    }
+    if a.blank_run() is .Some(blank) { found.push(blank) }
+    let turns = Turns {}
+    for i in 1..a.pictures.len() {
+        if a.pictures.get(i - 1) is .Some(before) && a.pictures.get(i) is .Some(now) {
+            turns.step(now.mean - before.mean, PICTURE_STEP)
+        }
+    }
+    if turns.turns < PICTURE_REVERSALS { return }
+    let means: Vec<std.json.Value> = []
+    for i in 0..a.pictures.len() { if a.pictures.get(i) is .Some(one) { means.push(milli(one.mean.to_f64())) } }
+    found.push(anomaly("picture_flicker", [
+        ("frame", count(glance.frame)), ("reversals", count(turns.turns)), ("means", ig.kernel.json_list(means))
+    ]))
+}
+
+priv fn Glance.is_blank(g: Glance) -> bool { g.dark > BLANK_SHARE || g.bright > BLANK_SHARE }
+
+/// Whether the newest picture (of frames in a row) ends a short run of blank ones between ordinary pictures: what it
+/// was, if so.
+priv fn Anomalies.blank_run(a: Anomalies) -> Option<Anomaly> {
+    let n = a.pictures.len()
+    let run: u64 = 0
+    let first: Option<Glance> = .None
+    for back in 0..n {
+        let .Some(one) = a.pictures.get(n - 1 - back) else { return .None }
+        if back == 0 {
+            if one.is_blank() { return .None }
+            continue
+        }
+        if one.is_blank() {
+            run += 1
+            first = .Some(one.to_owned())
+            if run > BLANK_FRAMES { return .None }
+            continue
+        }
+        // The ordinary picture before the run.
+        let .Some(first) = first else { return .None }
+        let picture = if first.dark > BLANK_SHARE { "black" } else { "white" }
+        return .Some(anomaly("blank_frame", [
+            ("frame", count(first.frame)), ("frames", count(run)), ("picture", ig.kernel.json_str(picture))
+            ("mean_before", milli(one.mean.to_f64()))
+        ]))
+    }
+    .None
+}
+
+/// The link and the rules.
+priv fn Anomalies.judge_events(mut a: Anomalies, facts: Facts, events: [std.json.Value], mut found: Vec<Anomaly>) {
+    let now = facts.now_ms
+    for event in events {
+        let .Some(kind) = kind_of_event(event) else { continue }
+        if kind == CORRECTION && event.get_view("cause") is .Some(cause) && cause.as_str() is .Some(cause)
+            && cause == cause_name(.Misprediction) { a.corrections.push_back(now) }
+        if a.vocabulary.errors.contains(kind) {
+            let message: std.json.Value = if event.get_view("message") is .Some(said) { said.to_owned() } else { .Null }
+            found.push(anomaly("error", [("message", message)]))
+        }
+        if is_routine(kind) || a.vocabulary.routine.contains(kind) { continue }
+        let at = a.happened.find(kind)
+        if at is .None {
+            let _ = a.happened.put(kind.clone(), std.VecDeque.new())
+            at = a.happened.find(kind)
+        }
+        if at is .Some(at) { a.happened.rows[at].push_back(now) }
+    }
+    forget_before(mut a.corrections, now - JUDGED_MS)
+    if a.corrections.len() >= STORM_CORRECTIONS {
+        found.push(anomaly("correction_storm", [
+            ("corrections", count(a.corrections.len())), ("within_ms", number(JUDGED_MS))
+        ]))
+    }
+    let at: u64 = 0
+    while at < a.happened.len() {
+        forget_before(mut a.happened.rows[at], now - LOOP_MS)
+        let times = a.happened.rows[at].len()
+        if times == 0 {
+            let _ = a.happened.remove_at(at)
+            continue
+        }
+        if times >= LOOP_EVENTS {
+            found.push(anomaly("loop", [
+                ("event", ig.kernel.json_str(a.happened.keys()[at])), ("times", count(times))
+                ("within_ms", number(LOOP_MS))
+            ]))
+        }
+        at += 1
+    }
+    a.stalled_since = if facts.is_stalled { .Some(a.stalled_since ?? now) } else { .None }
+    if a.stalled_since is .Some(since) && now - since > STALL_MS {
+        found.push(anomaly("stall", [("for_ms", milli(now - since))]))
+    }
+}
+
+priv fn forget_before(mut times: std.VecDeque<f64>, from: f64) {
+    while times.front() is .Some(oldest) && oldest < from { let _ = times.pop_front() }
+}
+
+priv fn anomaly(kind: str, move fields: Vec<(str, std.json.Value)>) -> Anomaly {
+    Anomaly { kind: kind.clone(), shown: ig.kernel.json_object(fields) }
+}
+
+priv fn milli(value: f64) -> std.json.Value { number(round(value, 3)) }

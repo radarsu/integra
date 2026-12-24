@@ -1,0 +1,438 @@
+/// Breaking a closed mesh ([[Fracturer.mesh]]): each cell's piece is the mesh's skin within the cell, closed
+/// by the cell's faces where they lie inside the mesh (`inside.blood`).
+///
+/// **The skin.** A triangle whose three corners lie in one cell (behind or on each of its bisectors: convex,
+/// so all of it does) goes to that cell whole. Every other triangle is clipped against each cell whose box it
+/// meets, plane by plane in the cell's order, on exact signs (in front: farther than 0); every corner it gains
+/// records the cell's faces it lies on. An edge two triangles share is cut at the very same point from either
+/// side. A mesh in several parts (overlapping shells, as a modelled prop often is) is outlined part by part, a
+/// part being the triangles joined by corners at the same place.
+///
+/// **Cells with no skin** lie wholly inside the mesh or wholly outside: as the faces they share with cells that
+/// have skin say, or as their neighbours with no skin, or (none of them knowing) as the mesh winds round the
+/// cell's centroid. Inside, each is a piece of its own, all inside.
+namespace ig.fracture
+
+/// A corner of a triangle being clipped: where, which vertex (below the mesh's count one of the mesh's, above
+/// it one made by clipping), and the cell's faces it lies on (a bit each; faces past the 64th are not
+/// recorded, and have no inside made).
+@derive(Copy)
+priv struct Corner { at: ig.math.Vec3, vertex: u64, on: u64 }
+
+/// The mesh's buffers, kept from break to break.
+priv struct Skins {
+    /// Each vertex's cell ([[NONE]]: not shown behind every bisector of any).
+    owner: Vec<u32> = []
+    /// Each triangle's part, and each part's box.
+    part: Vec<u32> = []
+    boxes: Vec<ig.math.Aabb> = []
+    parent: Vec<u32> = []
+    table: Vec<u32> = []
+    /// The triangles whole in a cell, and those to clip to one, as [[piece_key]]s in order.
+    whole: Vec<u64> = []
+    across: Vec<u64> = []
+    /// Where each vertex of the mesh was last staged, plus one.
+    staged: Vec<u32> = []
+    polygon: Vec<Corner> = []
+    next: Vec<Corner> = []
+    ring: Vec<u32> = []
+    /// Cells with skin of the part, and where those without lie.
+    skinned: Vec<bool> = []
+    known: Vec<Side> = []
+}
+
+/// What was made of each cell (part by part), before it is put in the order of the cells.
+priv struct Stage<V> { vertices: Vec<V> = [], indices: Vec<u32> = [], runs: Vec<StagedRun> = [] }
+
+@derive(Copy)
+priv struct StagedRun { cell: u32, vertices: Run, indices: Run }
+
+/// A key that orders triangles by part, then by cell (`cell` counts on through the parts), then as they come.
+@inline priv fn piece_key(cell: u64, triangle: u64) -> u64 { cell << 32 | triangle }
+
+/// The closed mesh of `vertices` and `indices` (triangles counter-clockwise from outside) broken round
+/// `sites`: each piece the mesh's skin in its cell, closed by the cell's faces cut exactly to the mesh, whose
+/// vertices `vertex` makes (every [[Point]] `broken`). A cell holding none of the mesh makes no piece. Pieces
+/// in the order of their sites.
+pub fn Fracturer.mesh<V: Attributes + std.Copy + std.Storable>(
+    mut f: Fracturer, sites: Sites, vertices: [V], indices: [u32], vertex: Point -> V,
+) -> Fractured<V> {
+    if vertices.len() == 0 || indices.len() < 3 || sites.points.len() == 0 { return Fractured {} }
+    // The cells, within a box a little bigger than the mesh: the mesh never meets its faces.
+    let bounds = NOWHERE
+    for v in vertices { bounds = stretched(bounds, Attributes.position(v)) }
+    let margin = ig.math.Vec3.splat(bounds.max.sub(bounds.min).length() * 0.01 + 1e-4)
+    let whole = Region.of_box(ig.math.Aabb { min: bounds.min.sub(margin), max: bounds.max.add(margin) })
+    let eps = nearness(whole.bounds)
+    build_cells(mut f.cells, whole, sites.points)
+    let cells = f.cells.cells.len()
+    let parts = tell_parts(mut f.skins, vertices, indices)
+    share_out(mut f.skins, f.cells, parts, vertices, indices, eps)
+
+    let stage: Stage<V> = Stage {}
+    let made: Vec<V> = []
+    f.skins.staged.clear()
+    for _ in vertices { f.skins.staged.push(0) }
+    let w: u64 = 0
+    let a: u64 = 0
+    for part in 0..parts {
+        f.inside.facets.clear()
+        f.skins.skinned.clear()
+        for _ in 0..cells { f.skins.skinned.push(false) }
+        loop {
+            // The next cell holding this part's skin.
+            let key = std.u64.MAX
+            if w < f.skins.whole.len() { key = f.skins.whole[w] }
+            if a < f.skins.across.len() && f.skins.across[a] < key { key = f.skins.across[a] }
+            let group = key >> 32
+            if group >= (part + 1) * cells { break }
+            let i = group - part * cells
+            let cell = f.cells.cells[i]
+            let v0 = stage.vertices.len().to_u32()
+            let i0 = stage.indices.len().to_u32()
+            // Its skin: whole triangles, their corners shared, and those across cells cut to it, each edge one
+            // gains on a face a stretch of that face's outline.
+            while w < f.skins.whole.len() && f.skins.whole[w] >> 32 == group {
+                let t = (f.skins.whole[w] & 0xffff_ffff) * 3
+                for k in t..t + 3 {
+                    stage.indices.push(stage_vertex(mut f.skins.staged, mut stage.vertices, vertices, indices[k].to_u64(), v0))
+                }
+                w += 1
+            }
+            f.inside.stretches.clear()
+            while a < f.skins.across.len() && f.skins.across[a] >> 32 == group {
+                let t = (f.skins.across[a] & 0xffff_ffff) * 3
+                if cut_skin(mut f.skins, f.cells, cell, vertices, indices[t..t + 3], mut made) {
+                    outline_skin(f.skins.polygon, mut f.inside.stretches)
+                    stage_skin(mut f.skins, mut stage, vertices, made, v0)
+                }
+                a += 1
+            }
+            if stage.indices.len().to_u32() == i0 { continue }
+            f.skins.skinned[i] = true
+            close_up(mut f.inside, f.cells, cell, eps)
+            for cap in f.inside.caps {
+                let normal = face_of(f.cells, cell, cap.face.to_u64()).plane.normal
+                let base = stage.vertices.len().to_u32()
+                for k in cap.points.from..cap.points.to {
+                    stage.vertices.push(vertex(Point { position: f.inside.points[k.to_u64()], normal, broken: true }))
+                }
+                for k in cap.triangles.from..cap.triangles.to {
+                    stage.indices.push(base + f.inside.triangles[k.to_u64()] - cap.points.from)
+                }
+            }
+            end_run(mut stage, i, v0, i0)
+        }
+        tell_hollows(mut f.skins, f.cells, f.inside.facets, part, vertices, indices, eps)
+        for i in 0..cells {
+            if f.skins.known[i] != .Inside { continue }
+            let v0 = stage.vertices.len().to_u32()
+            let i0 = stage.indices.len().to_u32()
+            let cell = f.cells.cells[i]
+            for k in cell.faces.from.to_u64()..cell.faces.to.to_u64() {
+                if f.cells.solid.faces[k].tag != OUTSIDE {
+                    flat_face(f.cells, k, mut stage.vertices, mut stage.indices, { p => vertex(p) })
+                }
+            }
+            end_run(mut stage, i, v0, i0)
+        }
+    }
+    gather(mut stage, f.cells)
+}
+
+@inline
+priv fn end_run<V>(mut stage: Stage<V>, cell: u64, v0: u32, i0: u32) {
+    let vertices = Run { from: v0, to: stage.vertices.len().to_u32() }
+    let indices = Run { from: i0, to: stage.indices.len().to_u32() }
+    stage.runs.push(StagedRun { cell: cell.to_u32(), vertices, indices })
+}
+
+/// Each cell's runs, every part's, as one piece.
+priv fn gather<V: Attributes + std.Copy + std.Storable>(mut stage: Stage<V>, c: Cells) -> Fractured<V> {
+    stage.runs.sort_by({ a, b => std.Ord.cmp(a.cell, b.cell) })
+    let out: Fractured<V> = Fractured {
+        vertices: Vec.with_capacity(stage.vertices.len()),
+        indices: Vec.with_capacity(stage.indices.len()),
+    }
+    let r: u64 = 0
+    while r < stage.runs.len() {
+        let cell = stage.runs[r].cell
+        let v0 = out.vertices.len()
+        let i0 = out.indices.len()
+        while r < stage.runs.len() && stage.runs[r].cell == cell {
+            let run = stage.runs[r]
+            let base = out.vertices.len().to_u32()
+            for k in run.vertices.from..run.vertices.to { out.vertices.push(stage.vertices[k.to_u64()].clone()) }
+            for k in run.indices.from..run.indices.to {
+                out.indices.push(base + stage.indices[k.to_u64()] - run.vertices.from)
+            }
+            r += 1
+        }
+        let whole = c.cells[cell.to_u64()]
+        close(mut out, v0, i0, .Some((whole.volume, whole.centroid)))
+    }
+    out
+}
+
+/// Each triangle's part into `s.part`, numbered from 0 in the order their first triangle comes: triangles
+/// joined by a corner at the same place are one. How many parts.
+priv fn tell_parts<V: Attributes>(mut s: Skins, vertices: [V], indices: [u32]) -> u64 {
+    // Corners at one place are one (a mesh splits its vertices along creases and seams): each vertex under the
+    // first at its place.
+    let bits = 65 - vertices.len().leading_zeros()
+    s.table.clear()
+    for _ in 0..1u64 << bits { s.table.push(NONE) }
+    s.parent.clear()
+    for i in 0..vertices.len() {
+        let p = Attributes.position(vertices[i])
+        let h = edge_key(p.x.to_bits(), p.y.to_bits()).wrapping_mul(ig.math.GOLDEN) ^ p.z.to_bits().to_u64()
+        let slot = h.wrapping_mul(ig.math.GOLDEN) >> (64 - bits)
+        while s.table[slot] != NONE && order_of(Attributes.position(vertices[s.table[slot].to_u64()]), p) != .Equal {
+            slot = after(slot, s.table.len())
+        }
+        if s.table[slot] == NONE { s.table[slot] = i.to_u32() }
+        s.parent.push(s.table[slot])
+    }
+    let t: u64 = 0
+    while t + 2 < indices.len() {
+        for k in t + 1..t + 3 {
+            let a = root(mut s.parent, indices[t])
+            let b = root(mut s.parent, indices[k])
+            s.parent[std.num.max(a, b).to_u64()] = std.num.min(a, b)
+        }
+        t += 3
+    }
+    // A part's number, by its root.
+    let parts: u32 = 0
+    s.staged.clear()
+    for _ in vertices { s.staged.push(NONE) }
+    s.part.clear()
+    t = 0
+    while t + 2 < indices.len() {
+        let r = root(mut s.parent, indices[t]).to_u64()
+        if s.staged[r] == NONE {
+            s.staged[r] = parts
+            parts += 1
+        }
+        s.part.push(s.staged[r])
+        t += 3
+    }
+    parts.to_u64()
+}
+
+priv fn root(mut parent: Vec<u32>, of: u32) -> u32 {
+    let x = of
+    while parent[x.to_u64()] != x {
+        parent[x.to_u64()] = parent[parent[x.to_u64()].to_u64()]
+        x = parent[x.to_u64()]
+    }
+    x
+}
+
+/// Each part's box, and its triangles by cell: whole in one, or across those whose boxes they meet.
+priv fn share_out<V: Attributes>(mut s: Skins, c: Cells, parts: u64, vertices: [V], indices: [u32], eps: f32) {
+    // Each vertex's cell: walked to from the last vertex's.
+    s.owner.clear()
+    let hint = NONE
+    for v in vertices {
+        let found = walk_to(c, hint, Attributes.position(v))
+        s.owner.push(found)
+        if found != NONE { hint = found }
+    }
+    s.boxes.clear()
+    for _ in 0..parts { s.boxes.push(NOWHERE) }
+    s.whole.clear()
+    s.across.clear()
+    for t in 0..s.part.len() {
+        let round = NOWHERE
+        for k in 3 * t..3 * t + 3 { round = stretched(round, Attributes.position(vertices[indices[k].to_u64()])) }
+        let part = s.part[t].to_u64()
+        s.boxes[part] = s.boxes[part].union(round)
+        let cell = s.owner[indices[3 * t].to_u64()]
+        let same = cell == s.owner[indices[3 * t + 1].to_u64()] && cell == s.owner[indices[3 * t + 2].to_u64()]
+        if cell != NONE && same {
+            s.whole.push(piece_key(part * c.cells.len() + cell.to_u64(), t))
+            continue
+        }
+        for k in 0..c.cells.len() {
+            if !is_empty(c.cells[k]) && boxes_meet(round, c.cells[k].bounds, eps) {
+                s.across.push(piece_key(part * c.cells.len() + k, t))
+            }
+        }
+    }
+    s.whole.sort_u64()
+    s.across.sort_u64()
+}
+
+/// Where vertex `k` of the mesh is staged, put there if it is not yet among those from `v0` on (its piece's).
+@inline
+priv fn stage_vertex<V: std.Copy + std.Storable>(
+    mut staged: Vec<u32>, mut out: Vec<V>, vertices: [V], k: u64, v0: u32,
+) -> u32 {
+    if staged[k] <= v0 {
+        out.push(vertices[k].clone())
+        staged[k] = out.len().to_u32()
+    }
+    staged[k] - 1
+}
+
+/// The triangle `corners` cut to `cell`, into `s.polygon`, the vertices it gains into `made`; false if nothing
+/// is left.
+priv fn cut_skin<V: Attributes + std.Copy + std.Storable>(
+    mut s: Skins, c: Cells, cell: Cell, vertices: [V], corners: [u32], mut made: Vec<V>,
+) -> bool {
+    s.polygon.clear()
+    made.clear()
+    for k in corners {
+        s.polygon.push(Corner { at: Attributes.position(vertices[k.to_u64()]), vertex: k.to_u64(), on: 0 })
+    }
+    for k in cell.faces.from..cell.faces.to {
+        let f = c.solid.faces[k.to_u64()]
+        if f.tag == OUTSIDE { continue }
+        let front = false
+        let kept = false
+        for corner in s.polygon { if f.plane.distance(corner.at) > 0.0 { front = true } else { kept = true } }
+        if !front { continue }
+        if !kept { return false }
+        let face = k - cell.faces.from
+        cut_polygon(mut s, vertices, f.plane, if face < 64 { 1u64 << face } else { 0 }, mut made)
+        if s.polygon.len() < 3 { return false }
+    }
+    true
+}
+
+/// Keep what of `s.polygon` lies behind or on `plane` (the cell's face `face`, as its bit). A corner it gains
+/// lies on that face and on those both ends of its edge lie on; its attributes are interpolated from the lesser
+/// end of its edge, so an edge two triangles share is cut alike from both.
+priv fn cut_polygon<V: Attributes + std.Copy + std.Storable>(
+    mut s: Skins, vertices: [V], plane: ig.spatial.Plane, face: u64, mut made: Vec<V>,
+) {
+    s.next.clear()
+    let n = s.polygon.len()
+    let a = s.polygon[0]
+    let da = plane.distance(a.at)
+    for k in 1..=n {
+        let b = s.polygon[if k < n { k } else { 0 }]
+        let db = plane.distance(b.at)
+        if da <= 0.0 { s.next.push(a) }
+        if (da <= 0.0) != (db <= 0.0) {
+            let mid = if lesser(a.at, b.at) {
+                between(vertices, made, a.vertex, b.vertex, da / (da - db))
+            } else {
+                between(vertices, made, b.vertex, a.vertex, db / (db - da))
+            }
+            let on = (a.on & b.on) | face
+            s.next.push(Corner { at: cut(a.at, b.at, da, db), vertex: vertices.len() + made.len(), on })
+            made.push(mid)
+        }
+        a = b
+        da = db
+    }
+    std.mem.swap(mut s.polygon, mut s.next)
+}
+
+/// The vertex `t` of the way from vertex `a` to vertex `b`, each the mesh's or made.
+@inline
+priv fn between<V: Attributes + std.Copy + std.Storable>(vertices: [V], made: [V], a: u64, b: u64, t: f32) -> V {
+    let n = vertices.len()
+    if a < n {
+        if b < n { Attributes.lerp(vertices[a], vertices[b], t) } else { Attributes.lerp(vertices[a], made[b - n], t) }
+    } else if b < n {
+        Attributes.lerp(made[a - n], vertices[b], t)
+    } else {
+        Attributes.lerp(made[a - n], made[b - n], t)
+    }
+}
+
+/// The edges of `polygon` that lie on the cell's faces, turned about.
+priv fn outline_skin(polygon: Vec<Corner>, mut stretches: Vec<Stretch>) {
+    for k in 0..polygon.len() {
+        let a = polygon[k]
+        let b = polygon[after(k, polygon.len())]
+        let common = a.on & b.on
+        if common == 0 || a.at == b.at { continue }
+        while common != 0 {
+            let face = common.trailing_zeros().to_u32()
+            stretches.push(Stretch { face, from: b.at, to: a.at, from_on: b.on, to_on: a.on })
+            common &= common - 1
+        }
+    }
+}
+
+/// `s.polygon` staged as a fan.
+priv fn stage_skin<V: std.Copy + std.Storable>(mut s: Skins, mut stage: Stage<V>, vertices: [V], made: [V], v0: u32) {
+    s.ring.clear()
+    for corner in s.polygon {
+        if corner.vertex < vertices.len() {
+            s.ring.push(stage_vertex(mut s.staged, mut stage.vertices, vertices, corner.vertex, v0))
+        } else {
+            s.ring.push(stage.vertices.len().to_u32())
+            stage.vertices.push(made[corner.vertex - vertices.len()].clone())
+        }
+    }
+    for k in 2..s.ring.len() {
+        stage.indices.push(s.ring[0])
+        stage.indices.push(s.ring[k - 1])
+        stage.indices.push(s.ring[k])
+    }
+}
+
+/// Which cells with no skin of part `part` lie inside it, into `s.known`: out of its reach none, else as
+/// `facets` say, as their neighbours know, else as the part winds round them.
+priv fn tell_hollows<V: Attributes>(
+    mut s: Skins, c: Cells, facets: Vec<(u32, bool)>, part: u64, vertices: [V], indices: [u32], eps: f32,
+) {
+    s.known.clear()
+    for _ in c.cells { s.known.push(.Unknown) }
+    for (j, inside) in facets {
+        if s.known[j.to_u64()] != .Inside { s.known[j.to_u64()] = if inside { .Inside } else { .Outside } }
+    }
+    let reach = s.boxes[part]
+    for i in 0..c.cells.len() {
+        if s.skinned[i] || is_empty(c.cells[i]) {
+            s.known[i] = .Crossed
+        } else if !boxes_meet(reach, c.cells[i].bounds, eps) {
+            s.known[i] = .Outside
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..c.cells.len() {
+            if s.known[i] != .Unknown { continue }
+            for k in c.cells[i].faces.from..c.cells[i].faces.to {
+                let tag = c.solid.faces[k.to_u64()].tag
+                if tag == OUTSIDE { continue }
+                let told = s.known[tag.to_u64()]
+                if told == .Inside || told == .Outside {
+                    s.known[i] = told
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    for i in 0..c.cells.len() {
+        if s.known[i] == .Unknown {
+            let wound = winding(vertices, indices, s.part, part.to_u32(), c.cells[i].centroid)
+            s.known[i] = if wound >= 0.5 { .Inside } else { .Outside }
+        }
+    }
+}
+
+/// How many times the mesh's triangles of part `part` wind round `p` (1 inside a closed mesh, 0 outside;
+/// between for an open one): their solid angles seen from `p` over 4π (Van Oosterom and Strackee).
+priv fn winding<V: Attributes>(vertices: [V], indices: [u32], parts: [u32], part: u32, p: ig.math.Vec3) -> f32 {
+    let total: f32 = 0.0
+    for t in 0..parts.len() {
+        if parts[t] != part { continue }
+        let a = Attributes.position(vertices[indices[3 * t].to_u64()]).sub(p)
+        let b = Attributes.position(vertices[indices[3 * t + 1].to_u64()]).sub(p)
+        let c = Attributes.position(vertices[indices[3 * t + 2].to_u64()]).sub(p)
+        let la = a.length()
+        let lb = b.length()
+        let lc = c.length()
+        total += 2.0 * ig.math.atan2(a.dot(b.cross(c)), la * lb * lc + a.dot(b) * lc + a.dot(c) * lb + b.dot(c) * la)
+    }
+    total / (4.0 * std.f32.PI)
+}

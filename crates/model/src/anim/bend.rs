@@ -195,7 +195,7 @@ pub struct Feet {
     feet: [Foot; MAX_LEGS],
     /// The foot that stepped last: the next is another.
     last: Option<usize>,
-    /// How many steps it has taken, and where the last one came down since asked ([`Feet::landed`]).
+    /// The leg whose step came down last, since asked ([`Feet::landed`]).
     landed: Option<usize>,
 }
 
@@ -242,7 +242,7 @@ impl Feet {
         let height = |l: &Leg| animated[l.bones[l.count - 1]].translation.y.min(animated[l.digits].translation.y);
         let lowest = parts.legs.iter().map(height).fold(f32::MAX, f32::min);
         let mut stepping = 0;
-        for (f, l) in self.feet.iter_mut().zip(&parts.legs) {
+        for (i, (f, l)) in self.feet.iter_mut().zip(&parts.legs).enumerate() {
             let down = standing && height(l) - lowest < spec.raised * s;
             f.planted = (f.planted + if down { dt } else { -dt } / PLANT_SECONDS).clamp(0.0, 1.0);
             if let Some((from, to, t)) = &mut f.step {
@@ -253,7 +253,7 @@ impl Feet {
                 if *t >= 1.0 {
                     f.step = None;
                     f.lift = 0.0;
-                    self.landed = Some(self.last.unwrap_or(0));
+                    self.landed = Some(i);
                 } else {
                     stepping += 1;
                 }
@@ -608,6 +608,17 @@ pub(crate) mod tests {
             assert!(a.dot(*b).abs() > 0.99999, "{a:?} {b:?}");
         }
         assert!((pose.root_offset - was.root_offset).length() < 1e-4);
+    }
+
+    #[test]
+    fn a_step_that_comes_down_says_which_leg_took_it_whichever_stepped_last() {
+        let (skeleton, parts) = parts();
+        let mut bent = Bent::default();
+        parts.joints(&Pose::rest(&skeleton), &mut bent.animated);
+        let mut feet = Feet { last: Some(3), ..Feet::default() };
+        feet.feet[1].step = Some((V3::ZERO, V3::ZERO, 0.99));
+        feet.update(1.0 / 60.0, V3::ZERO, V3::ZERO, true, &parts, &bent.animated, &StepSpec::default());
+        assert_eq!((feet.landed(), feet.landed()), (Some(1), None));
     }
 
     /// The body shoved and tipped over its feet, its feet stay where they stand; shoved further than

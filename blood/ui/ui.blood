@@ -1,0 +1,256 @@
+/// The interface as data. A document (JSON: [[Document]]) describes a tree of nodes with CSS-like flexbox
+/// styles; each frame the game hands over its [[Values]] (health, cooldowns, labels), and [[Ui.frame]] lays
+/// the tree out, animates it (eased bars, trails that chase a drop and rises that climb lit, fades, flashes as
+/// a value turns true or a number rises or falls, pulses, entrances that slide and grow in, leavings that
+/// slide away before a node gives up its place) and paints it into a [[Paint]]: a flat list of [[Quad]]s and
+/// the sounds they start, with the glyph and icon [[Atlas]] they sample. Any renderer that can draw those
+/// quads draws the interface; [[raster]] draws them on the CPU, for tools that must not touch a GPU.
+///
+/// No GPU, no clock, no files: they come through the caller's closure, time through `dt`. So the same
+/// document lays out identically in a browser, in the native client and in a headless tool.
+///
+/// Each frame also makes a [[Report]]: every node with an `id` and where it landed, plus warnings for
+/// bindings with no value, text that overflows its box, nodes off screen, glyphs the font lacks, and anything
+/// painted inside a `keep_clear` zone by a node that does not name that zone in `may_cover`.
+///
+/// An icon that is not there when the document loads is not an error: it is drawn as nothing until the program
+/// hands it over ([[Ui.add_icon]]), and a frame that would have drawn it says so ([[Ui.wanted_icons]]), so a
+/// program that fetches its files as they are needed fetches those first.
+namespace ig.ui
+
+/// A loaded document and everything it keeps between frames.
+pub struct Ui {
+    pub doc: Document
+    priv fonts: Vec<ig.font.Font>
+    /// Where what it binds is among the values, kept while their names stay.
+    priv resolved: Resolved = .{}
+    priv kept: Kept
+}
+
+/// What a document keeps from one frame to the next.
+priv struct Kept {
+    atlas: Atlas
+    glyphs: std.Map<GlyphKey, Option<Inked>> = std.Map.new<GlyphKey, Option<Inked>>()
+    /// Every icon the document names, and where each is by its path.
+    icons: Vec<Icon> = []
+    icon_at: std.Map<str, u64> = std.Map.new<str, u64>()
+    pictures: std.Map<str, Picture> = std.Map.new<str, Picture>()
+    /// Animation state, one per distinct node key ([[Node]]`.state`).
+    states: Vec<NodeState> = []
+    laid: Option<Laid> = .None
+    shapes: Shapes = .{}
+    labels: Labels = .{}
+    paint: Paint = .{}
+    report: Report = .{}
+    /// How many of the report's nodes are this frame's: the rest are the last one's, to be written over.
+    reported: u64 = 0
+    /// The keep-clear zones on this screen.
+    zones: Vec<Rect> = []
+    clock: f32 = 0.0
+    /// Frames painted, this one included.
+    frames: u64 = 0
+    /// A text node's glyphs as they are drawn, and their outline's.
+    glyph_quads: Vec<Cut> = []
+    stroke_quads: Vec<Cut> = []
+}
+
+/// What a frame is made from.
+@derive(Copy)
+priv struct Scene {
+    doc: view Document
+    fonts: [ig.font.Font]
+    reading: Reading
+    dt: f32
+    /// Real pixels to a reference one.
+    scale: f32
+    viewport: ig.math.Vec2
+}
+
+/// An icon of a document: its picture, once it is had, and where it is in the atlas at each size it was drawn.
+priv struct Icon {
+    src: str
+    picture: Option<ig.model.vector.Picture> = .None
+    /// A frame would have drawn it, and it was not there.
+    wanted: bool = false
+    /// What was handed over for it was no picture.
+    refused: bool = false
+    drawn: Vec<Drawn> = []
+}
+/// None: it does not fit in the atlas.
+@derive(Copy)
+priv struct Drawn { w: u32, h: u32, inked: bool, slot: Option<Slot> }
+
+/// A picture handed over: premultiplied RGBA8, and where it is in the atlas (none until it is first drawn, and
+/// again once let go of).
+priv struct Picture { w: u32, h: u32, pixels: Vec<u8>, slot: Option<Slot> = .None }
+
+priv const ATLAS_SIZE: u32 = 1024
+
+/// Loads the document at `path` and the fonts and icons it names (paths relative to the document), each file
+/// through `read`.
+pub fn Ui.load(path: str, read: str -> Option<Vec<u8>>) -> Ui fails { Invalid } {
+    let kept = Kept { atlas: Atlas.new(ATLAS_SIZE) }
+    let fonts: Vec<ig.font.Font> = []
+    let doc = try {
+        let doc = Document.load(path, { file => read(file) })?
+        for font in doc.fonts {
+            let bytes = read(beside(path, font.src)) ?? fail Invalid { because: "font ${font.src} not found" }
+            fonts.push(
+                try { ig.font.Font.load(bytes)? } catch { e => fail Invalid { because: "font ${font.src}: $e" } },
+            )
+        }
+        if fonts.is_empty() && doc.nodes[0].has_text {
+            fail Invalid { because: "text needs a font: name one in `fonts`" }
+        }
+        for src in doc.icons { kept.name_icon(src) }
+        for node in doc.nodes { if node.spec.src is .Some(.Path(at)) { kept.name_icon(at) } }
+        for i in 0..kept.icons.len() {
+            if read(beside(path, kept.icons[i].src)) is .Some(bytes) {
+                kept.icons[i].picture = .Some(icon(kept.icons[i].src, bytes)?)
+            }
+        }
+        doc
+    } catch { e => fail Invalid { because: "$path: ${e.because}" } }
+    kept.states = Vec.filled(doc.states, NodeState {})
+    kept.labels.at = Vec.filled(doc.labels, LabelSpot {})
+    .{ doc, fonts, kept }
+}
+priv fn Kept.name_icon(mut k: Kept, src: str) {
+    if src.len() == 0 || k.icon_at.contains_str(src) { return }
+    k.icon_at.insert(src.clone(), k.icons.len())
+    k.icons.push(Icon { src: src.clone() })
+}
+priv fn icon(src: str, bytes: [u8]) -> ig.model.vector.Picture fails { Invalid } {
+    try { ig.model.vector.read_svg(std.text.from_utf8_lossy(bytes))? } catch {
+        ig.model.vector.BadSvg { why } => fail Invalid { because: "icon $src: $why" }
+    }
+}
+
+/// Lays out, animates and paints one frame on a `width` by `height` pixel screen, `dt` seconds after the last:
+/// what to draw, with [[Ui.atlas]], and to hear (the same again from [[Ui.paint]]).
+pub fn Ui.frame(mut ui: Ui, width: f32, height: f32, values: Values, dt: f32) -> view Paint {
+    let viewport = ig.math.vec2(width.max(1.0), height.max(1.0))
+    let scale = viewport.y / ui.doc.reference_height
+    if ui.doc.min_width > 0.0 { scale = scale.min(viewport.x / ui.doc.min_width) }
+    ui.resolved.resolve(ui.doc.bindings.names, values)
+    let scene = Scene {
+        doc: ui.doc, fonts: ui.fonts, reading: .{ values, at: ui.resolved.at }, dt: dt.clamp(0.0, 0.25), scale,
+        viewport,
+    }
+    begin(mut ui.kept, scene)
+    lay_out(mut ui.kept, scene)
+    place_labels(mut ui.kept, scene)
+    paint(mut ui.kept, scene, 0, .{})
+    finish(mut ui.kept, scene)
+    ui.kept.paint
+}
+
+priv fn begin(mut k: Kept, s: Scene) {
+    k.clock = (k.clock + s.dt) % 3600.0
+    k.frames += 1
+    k.atlas.frame = k.frames
+    k.report.viewport = s.viewport
+    k.report.scale = s.scale
+    k.report.warnings.clear()
+    k.report.atlas = .{}
+    k.paint.quads.clear()
+    k.paint.sounds.clear()
+    k.reported = 0
+    k.zones.clear()
+    for z in s.doc.keep_clear {
+        let (x, y) = (z.left.resolve(s.viewport.x, s.scale), z.top.resolve(s.viewport.y, s.scale))
+        let (right, bottom) = (
+            s.viewport.x - z.right.resolve(s.viewport.x, s.scale),
+            s.viewport.y - z.bottom.resolve(s.viewport.y, s.scale),
+        )
+        k.zones.push(rect(x, y, right - x, bottom - y))
+    }
+}
+priv fn finish(mut k: Kept, _s: Scene) {
+    k.report.nodes.truncate(k.reported)
+    let warnings = std.mem.take(mut k.report.warnings)
+    warnings.sort()
+    for i in 0..warnings.len() {
+        if i == 0 || warnings[i] != warnings[i - 1] { k.report.warnings.push(warnings[i].clone()) }
+    }
+}
+
+/// The value `bound` names this frame; a warning when there is none.
+priv fn read_in(bound: Bound, s: Scene, mut warnings: Vec<str>) -> Option<view Value> {
+    let value = s.reading.get(bound)
+    if value is .None { warnings.push("no value for `$$${bound.name}`") }
+    value
+}
+priv fn number_in(n: Num, s: Scene, mut warnings: Vec<str>) -> f32 {
+    match n {
+        .Const(of) => of,
+        .Bind(to) => if read_in(to, s, mut warnings) is .Some(v) { v.number().to_f32() } else { 0.0 },
+    }
+}
+priv fn holds_in(c: Cond, s: Scene, mut warnings: Vec<str>) -> bool { c.holds(read_in(c.bound, s, mut warnings)) }
+
+/// Hands over (or replaces) the picture `image` nodes naming `name` show: `w` by `h` sRGB RGBA8 pixels with
+/// straight alpha, rows top to bottom. Call it when the picture changes, not every frame: an identical picture
+/// costs a comparison, a changed one of the same size is rewritten in place in the atlas.
+pub fn Ui.set_image(mut ui: Ui, name: str, w: u32, h: u32, rgba: [u8]) requires rgba.len() == (w * h * 4).to_u64() {
+    if ui.kept.pictures.get_view_str(name) is .Some(held) && held.w == w && held.h == h {
+        let picture = ui.kept.pictures.remove(name) ?? return
+        // The rows that changed: only they are written into the atlas (and uploaded again).
+        let row = (w * 4).to_u64()
+        let (from, to) = (h, 0u32)
+        for y in 0..h {
+            let at = y.to_u64() * row
+            if premultiply(rgba[at..at + row], mut picture.pixels[at..at + row]) {
+                from = std.num.min(from, y)
+                to = y + 1
+            }
+        }
+        if picture.slot is .Some(slot) { ui.kept.atlas.write_rows(slot, from, to, picture.pixels) }
+        ui.kept.pictures.insert(name.clone(), picture)
+        return
+    }
+    // New, or another size: placed in the atlas when next drawn (the old slot is let go of once it is the
+    // least lately drawn).
+    let pixels: Vec<u8> = Vec.filled(rgba.len(), 0)
+    let _ = premultiply(rgba, mut pixels[..])
+    ui.kept.pictures.insert(name.clone(), Picture { w, h, pixels })
+}
+/// Writes `rgba` with its colours times its alpha to `out`, and says whether that changed anything.
+priv fn premultiply(rgba: [u8], mut out: [u8]) -> bool {
+    let changed = false
+    for i in 0..rgba.len() {
+        let a = rgba[i | 3].to_u32()
+        let byte = if i & 3 == 3 { rgba[i] } else { ((rgba[i].to_u32() * a + 127) / 255).to_u8() }
+        changed = changed || out[i] != byte
+        out[i] = byte
+    }
+    changed
+}
+
+/// The icons the document names that it does not have yet (they were not there when it loaded), each as the
+/// document names it.
+pub fn Ui.missing_icons(ui: Ui) -> Vec<str> {
+    [i.src.clone() for i in ui.kept.icons if i.picture is .None && !i.refused]
+}
+
+/// Of [[Ui.missing_icons]], those a frame would have drawn: what to have first.
+pub fn Ui.wanted_icons(ui: Ui) -> Vec<str> { [i.src.clone() for i in ui.kept.icons if i.wanted] }
+
+/// Hands over icon `src` (as the document names it, one of [[Ui.missing_icons]]) now that it is had: drawn from
+/// the next frame on. Refused if it is not one of those, or not an SVG (then it is waited for no more).
+pub fn Ui.add_icon(mut ui: Ui, src: str, bytes: [u8]) fails { Invalid } {
+    let at = ui.kept.icon_at.get(src) ?? ui.kept.icons.len()
+    if at == ui.kept.icons.len() || ui.kept.icons[at].picture is .Some(_) || ui.kept.icons[at].refused {
+        fail Invalid { because: "icon $src: not one the document waits for" }
+    }
+    ui.kept.icons[at].wanted = false
+    ui.kept.icons[at].refused = true
+    ui.kept.icons[at].picture = .Some(icon(src, bytes)?)
+    ui.kept.icons[at].refused = false
+}
+
+/// What the last frame drew, to read beside [[Ui.atlas]].
+pub fn Ui.paint(ui: Ui) -> view Paint { ui.kept.paint }
+/// The last frame's layout and warnings.
+pub fn Ui.report(ui: Ui) -> view Report { ui.kept.report }
+pub fn Ui.atlas(ui: Ui) -> view Atlas { ui.kept.atlas }

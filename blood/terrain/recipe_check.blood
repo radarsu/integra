@@ -1,0 +1,581 @@
+/// Whether a recipe makes sense: every number where the generator can use it, every name a layer refers to
+/// there. A recipe is checked once, when it is read, so no stage checks its own.
+namespace ig.terrain
+
+/// Most samples a map may have (2049² ≈ a 2 km map at 1 m).
+pub const MAX_SAMPLES: u64 = 2049 * 2049
+/// Most zones (zone ids are bytes).
+pub const MAX_ZONES: u64 = 255
+
+/// A recipe the generator cannot use, and why.
+@derive(Eq, Show)
+pub struct BadRecipe { pub message: str }
+
+/// A place in a recipe, for the message of what is wrong there.
+priv struct Place { recipe: str, path: str }
+
+priv fn Place.within(p: Place, field: str) -> Place {
+    Place { recipe: p.recipe.clone(), path: if p.path == "" { field.clone() } else { "${p.path}.$field" } }
+}
+
+/// The element of a list, by its name.
+priv fn Place.named(p: Place, list: str, name: str) -> Place { p.within("$list `$name`") }
+
+priv fn Place.require(p: Place, ok: bool, field: str, must: str) fails { BadRecipe } {
+    if !ok { fail BadRecipe { message: "`${p.recipe}`: ${p.within(field).path} $must" } }
+}
+
+priv fn Place.finite(p: Place, field: str, x: f32) fails { BadRecipe } {
+    p.require(x.is_finite(), field, "must be a finite number")?
+}
+
+priv fn Place.positive(p: Place, field: str, x: f32) fails { BadRecipe } {
+    if !(x.is_finite() && x > 0.0) { p.require(false, field, "must be positive, is $x")? }
+}
+
+/// Finite, and 0 or more.
+priv fn Place.amount(p: Place, field: str, x: f32) fails { BadRecipe } {
+    if !(x.is_finite() && x >= 0.0) { p.require(false, field, "must be 0 or more, is $x")? }
+}
+
+/// Within `low..=high`.
+priv fn Place.inside(p: Place, field: str, x: f32, low: f32, high: f32) fails { BadRecipe } {
+    if !(x >= low && x <= high) { p.require(false, field, "must be within $low..$high, is $x")? }
+}
+
+priv fn Place.fraction(p: Place, field: str, x: f32) fails { BadRecipe } { p.inside(field, x, 0.0, 1.0)? }
+
+priv fn Place.ordered(p: Place, field: str, r: Range) fails { BadRecipe } {
+    if !(r.low.is_finite() && r.high.is_finite() && r.low <= r.high) {
+        p.require(false, field, "must be [low, high] with low <= high, is [${r.low}, ${r.high}]")?
+    }
+}
+
+/// An ordered range whose low end is above 0.
+priv fn Place.spans(p: Place, field: str, r: Range) fails { BadRecipe } {
+    p.ordered(field, r)?
+    p.positive("$field[0]", r.low)?
+}
+
+priv fn Place.band(p: Place, field: str, b: Option<Band>) fails { BadRecipe } {
+    if b is .Some(b) && !b.is_ordered() {
+        p.require(false, field, "must be [from, full, until, to] in order, is [${b.from}, ${b.full}, ${b.until}, ${b.to}]")?
+    }
+}
+
+priv fn Place.count(p: Place, field: str, c: Count, most: u32) fails { BadRecipe } {
+    p.require(c.least <= c.most && c.most <= most, field, "must be [low, high], high <= $most")?
+}
+
+priv fn Place.noise(p: Place, field: str, n: Option<NoiseAmount>) fails { BadRecipe } {
+    let .Some(n) = n else { return }
+    p.positive("$field.scale", n.scale)?
+    p.finite("$field.amount", n.amount)?
+}
+
+priv fn Place.octaves(p: Place, field: str, n: u32) fails { BadRecipe } {
+    p.require(n >= 1 && n <= 12, field, "must be 1..=12")?
+}
+
+priv fn Place.warp(p: Place, w: Option<WarpSpec>) fails { BadRecipe } {
+    let .Some(w) = w else { return }
+    p.positive("warp.scale", w.scale)?
+    p.finite("warp.amount", w.amount)?
+    p.octaves("warp.octaves", w.octaves)?
+}
+
+/// A layer's weights where the ramp is 0 and where it is 1.
+priv fn Place.weights(p: Place, w: Option<Range>) fails { BadRecipe } {
+    let .Some(w) = w else { return }
+    p.amount("ramp[0]", w.low)?
+    p.amount("ramp[1]", w.high)?
+}
+
+priv fn Place.colors(p: Place, field: str, colors: [str], least: u64) fails { BadRecipe } {
+    p.require(colors.len() >= least && colors.len() <= 2, field, "must be ${if least == 2 { "two" } else { "one or two" }} colours")?
+    for c in colors { p.color(field, c)? }
+}
+
+priv fn Place.color(p: Place, field: str, color: str) fails { BadRecipe } {
+    let _ = try { ig.math.hex_rgb(color)? } catch { e => return p.require(false, field, "`$color` is not a colour: $e")? }
+}
+
+/// A share or density by zone: zones the recipe has, each up to `most`.
+priv fn Place.by_zone(p: Place, field: str, r: Recipe, shares: std.Map<str, f32>, most: f32) fails { BadRecipe } {
+    let zones = shares.keys_view()
+    let values = shares.values_view()
+    for i in 0..zones.len() {
+        p.require(r.zone(zones[i]) is .Some(_), field, "names zone `${zones[i]}`, which no zone rule has")?
+        p.inside("$field.${zones[i]}", values[i], 0.0, most)?
+    }
+}
+
+/// No two elements of a list share a name.
+priv fn Place.distinct(p: Place, list: str, names: Vec<str>) fails { BadRecipe } {
+    for i in 0..names.len() {
+        for j in 0..i { p.require(names[i] != names[j], list, "has two named `${names[i]}`")? }
+    }
+}
+
+/// Fails with what is wrong with the recipe, if anything is.
+pub fn Recipe.check(r: Recipe) fails { BadRecipe } {
+    let at = Place { recipe: r.name.clone(), path: "" }
+    at.positive("size[0]", r.size.x)?
+    at.positive("size[1]", r.size.y)?
+    at.positive("cell", r.cell)?
+    let wide = r.size.x / r.cell
+    let deep = r.size.y / r.cell
+    let samples = (wide.round() + 1.0) * (deep.round() + 1.0)
+    at.require(samples <= MAX_SAMPLES.to_f32() && wide >= 4.0 && deep >= 4.0, "size / cell",
+        "must give 4 to 2048 cells per side")?
+    r.shape.check(at.within("shape"))?
+    if r.evolve is .Some(v) { v.check(at.within("evolve"), r.shape.course is .Some(_))? }
+    if r.climate is .Some(c) { c.check(at.within("climate"))? }
+    if r.streams is .Some(s) { s.check(at.within("streams"))? }
+    r.erosion.check(at.within("erosion"))?
+    at.fraction("water.max_fraction", r.water.max_fraction)?
+    at.colors("water.colors", r.water.colors, 2)?
+    at.positive("moisture.noise.scale", r.moisture.noise.scale)?
+    at.positive("moisture.flow.reach", r.moisture.flow.reach)?
+    at.positive("moisture.water.reach", r.moisture.water.reach)?
+    r.zones.check(at.within("zones"), r.shape.path is .Some(_))?
+    if r.ramp is .Some(ramp) {
+        at.ordered("ramp [from, to]", range(ramp.from, ramp.to))?
+        at.noise("ramp.noise", ramp.noise)?
+        at.inside("ramp.smooth", ramp.smooth, 0.0, 200.0)?
+    }
+
+    at.require(r.scatter.len() <= std.u16.MAX.to_u64(), "scatter", "has too many layers")?
+    at.distinct("scatter", r.scatter.map({ l => l.name.clone() }))?
+    for l in r.scatter { l.check(at.named("scatter", l.name), r)? }
+    at.distinct("cover", r.cover.map({ l => l.name.clone() }))?
+    for l in r.cover { l.check(at.named("cover", l.name), r)? }
+    at.distinct("details", r.details.map({ l => l.name.clone() }))?
+    for l in r.details { l.check(at.named("details", l.name), r)? }
+    at.distinct("pigments", r.pigments.map({ l => l.name.clone() }))?
+    for l in r.pigments { l.check(at.named("pigments", l.name), r)? }
+}
+
+priv fn Shape.check(s: Shape, at: Place) fails { BadRecipe } {
+    at.finite("base", s.base)?
+    let names: Vec<str> = []
+    for l in s.layers {
+        l.check(at.named("layers", l.name), s)?
+        names.push(l.name.clone())
+    }
+    for l in s.late {
+        l.check(at.named("late", l.name), s)?
+        names.push(l.name.clone())
+    }
+    at.distinct("layers and late", names)?
+    if s.course is .Some(c) { c.check(at.within("course"))? }
+    at.distinct("terraces", s.terraces.map({ t => t.name.clone() }))?
+    for t in s.terraces { t.check(at.named("terraces", t.name), s)? }
+    let course = s.course is .Some(_)
+    at.require(course || s.path is .None, "path", "follows the course: it needs `shape.course`")?
+    at.require(course || s.river is .None, "river", "follows the course: it needs `shape.course`")?
+    at.require(course || s.pond is .None, "pond", "lies in the course's floor: it needs `shape.course`")?
+    if s.path is .Some(p) { p.check(at.within("path"))? }
+    if s.river is .Some(r) { r.check(at.within("river"))? }
+    if s.pond is .Some(p) { p.check(at.within("pond"))? }
+    if s.edges is .Some(e) {
+        at.positive("edges.width", e.width)?
+        at.finite("edges.height", e.height)?
+        if e.wobble is .Some(w) {
+            at.positive("edges.wobble.scale", w.scale)?
+            at.fraction("edges.wobble.amount", w.amount)?
+        }
+        for side in [e.sides.x, e.sides.y, e.sides.z, e.sides.w] { at.fraction("edges.sides", side)? }
+    }
+    if s.basins is .Some(b) {
+        at.count("basins.count", b.count, 64)?
+        at.spans("basins.radius", b.radius)?
+        at.ordered("basins.depth", b.depth)?
+        if b.lobes is .Some(l) {
+            at.count("basins.lobes.count", l.count, 8)?
+            at.inside("basins.lobes.spread", l.spread, 0.0, 2.0)?
+            at.fraction("basins.lobes.warp", l.warp)?
+        }
+    }
+}
+
+priv fn Layer.check(l: Layer, at: Place, s: Shape) fails { BadRecipe } {
+    at.positive("scale", l.scale)?
+    at.finite("amplitude", l.amplitude)?
+    at.finite("bias", l.bias)?
+    at.positive("lacunarity", l.lacunarity)?
+    at.finite("gain", l.gain)?
+    at.octaves("octaves", l.octaves)?
+    at.warp(l.warp)?
+    if l.mask is .Some(m) { m.check(at.within("mask"), s)? }
+}
+
+priv fn Mask.check(m: Mask, at: Place, s: Shape) fails { BadRecipe } {
+    if m.scale is .Some(scale) { at.positive("scale", scale)? }
+    at.octaves("octaves", m.octaves)?
+    at.band("height", m.height)?
+    at.warp(m.warp)?
+    at.require(m.warp is .None || m.scale is .Some(_), "warp", "bends the region noise: it needs a `scale`")?
+    at.finite("edge", m.edge)?
+    at.require(m.edge <= 0.0 || s.edges is .Some(_), "edge", "needs `shape.edges` (for its width)")?
+    if m.centre is .Some(c) {
+        at.finite("centre", c.x)?
+        at.positive("centre reach", c.y)?
+    }
+    if m.outline is .Some(o) {
+        at.finite("outline.weight", o.weight)?
+        at.positive("outline.reach", o.reach)?
+        at.require(o.radii.len() >= 3, "outline", "needs at least three radii")?
+        for radius in o.radii { at.positive("outline.radii", radius)? }
+    }
+    let placed = m.centre is .Some(_) || m.outline is .Some(_)
+    if m.at is .Some(p) {
+        at.finite("at", p.x)?
+        at.finite("at", p.y)?
+        at.require(placed, "at", "needs a `centre` or an `outline` to measure from it")?
+    }
+    if m.line is .Some(l) {
+        at.finite("line", l.x)?
+        at.positive("line reach", l.y)?
+        at.require(s.course is .Some(_), "line", "needs `shape.course`")?
+    }
+    if m.scale is .None && m.edge == 0.0 && !placed && m.line is .None {
+        fail BadRecipe {
+            message: "`${at.recipe}`: ${at.path} needs a `scale`, an `edge`, a `centre`, an `outline` or a `line` weight"
+        }
+    }
+}
+
+priv fn CourseSpec.check(c: CourseSpec, at: Place) fails { BadRecipe } {
+    at.count("bends", c.bends, 16)?
+    at.fraction("sway", c.sway)?
+    at.amount("margin", c.margin)?
+    at.spans("width", c.width)?
+    at.positive("width_scale", c.width_scale)?
+    let last: f32 = 0.0
+    for p in c.profile {
+        at.require(p.x >= last && p.x <= 1.0, "profile", "points are [along, low, high], along 0..1 in order")?
+        at.ordered("profile height", range(p.y, p.z))?
+        last = p.x
+    }
+    if c.ends is .Some(ends) {
+        at.finite("ends rise", ends.x)?
+        at.positive("ends length", ends.y)?
+    }
+    if c.steps is .Some(s) {
+        at.count("steps.count", s.count, 16)?
+        at.ordered("steps.height", s.height)?
+        at.positive("steps.sharp", s.sharp)?
+        at.amount("steps.skew", s.skew)?
+    }
+    if c.pockets is .Some(p) {
+        at.count("pockets.count", p.count, 8)?
+        at.spans("pockets.length", p.length)?
+        at.spans("pockets.width", p.width)?
+    }
+}
+
+priv fn Terraces.check(t: Terraces, at: Place, s: Shape) fails { BadRecipe } {
+    at.positive("step", t.step)?
+    at.require(t.riser > 0.0 && t.riser <= 1.0, "riser", "must be above 0, at most 1")?
+    at.require(t.lip >= 0.0 && t.lip < t.step, "lip", "must be 0 or more, below the step")?
+    at.positive("lip_width", t.lip_width)?
+    if t.height is .Some(h) { at.ordered("height", h)? }
+    if t.mask is .Some(m) { m.check(at.within("mask"), s)? }
+    if t.tread is .Some(tread) {
+        at.spans("tread", tread)?
+        at.require(tread.high <= 64.0, "tread", "reads the slope across at most 64 m")?
+    }
+    at.band("above", t.above)?
+}
+
+priv fn PathSpec.check(p: PathSpec, at: Place) fails { BadRecipe } {
+    at.finite("offset", p.offset)?
+    at.noise("meander", p.meander)?
+    at.positive("width", p.width)?
+    at.positive("shoulder", p.shoulder)?
+    at.finite("cut", p.cut)?
+    at.positive("smooth", p.smooth)?
+    at.positive("grade", p.grade)?
+    for landing in p.landings {
+        at.fraction("landings along", landing.x)?
+        at.positive("landings radius", landing.y)?
+    }
+}
+
+priv fn RiverSpec.check(r: RiverSpec, at: Place) fails { BadRecipe } {
+    at.finite("offset", r.offset)?
+    at.noise("meander", r.meander)?
+    at.spans("width", r.width)?
+    at.positive("depth", r.depth)?
+    at.amount("sunk", r.sunk)?
+    at.positive("step", r.step)?
+    at.positive("bank", r.bank)?
+    if r.incision is .Some(cut) { at.positive("incision", cut)? }
+    at.inside("pits", r.pits, 0.0, 200.0)?
+}
+
+priv fn PondSpec.check(p: PondSpec, at: Place) fails { BadRecipe } {
+    at.spans("radius", p.radius)?
+    at.positive("depth", p.depth)?
+    at.ordered("along", p.along)?
+    at.fraction("along[0]", p.along.low)?
+    at.fraction("along[1]", p.along.high)?
+    at.finite("inside", p.inside)?
+    at.positive("clear", p.clear)?
+    at.positive("max_slope", p.max_slope)?
+    at.positive("bank", p.bank)?
+}
+
+priv fn Evolve.check(v: Evolve, at: Place, course: bool) fails { BadRecipe } {
+    at.require(v.coarse >= 1, "coarse", "must be at least 1")?
+    if v.floor is .Some(f) {
+        at.positive("floor", f)?
+        at.require(course, "floor", "keeps a course's floor: it needs `shape.course`")?
+    }
+    at.require(v.steps >= 1 && v.steps <= 2000, "steps", "must be 1..=2000")?
+    at.fraction("start", v.start)?
+    at.fraction("detail", v.detail)?
+    at.amount("erodibility", v.erodibility)?
+    at.amount("diffusion", v.diffusion)?
+    if v.strata is .Some(s) {
+        at.positive("strata.spacing", s.spacing)?
+        at.fraction("strata.hard", s.hard)?
+        at.fraction("strata.contrast", s.contrast)?
+        at.finite("strata.warp[0]", s.warp.x)?
+        at.positive("strata.warp[1]", s.warp.y)?
+        at.finite("strata.dip[0]", s.dip.x)?
+        at.finite("strata.dip[1]", s.dip.y)?
+    }
+    if v.ice is .Some(ice) {
+        at.fraction("ice.snowline", ice.snowline)?
+        at.positive("ice.melt", ice.melt)?
+        at.positive("ice.thickness", ice.thickness)?
+        at.positive("ice.width", ice.width)?
+        at.amount("ice.scour", ice.scour)?
+    }
+}
+
+priv fn Climate.check(c: Climate, at: Place) fails { BadRecipe } {
+    let strength = c.wind.length_squared()
+    if !(strength.is_finite() && strength > 0.0) {
+        at.require(false, "wind", "must be a finite non-zero direction, is [${c.wind.x}, ${c.wind.y}]")?
+    }
+    at.positive("rise", c.rise)?
+    at.positive("reach", c.reach)?
+    at.positive("fall", c.fall)?
+    at.positive("recover", c.recover)?
+    at.positive("cell", c.cell)?
+    at.fraction("moisture", c.moisture)?
+}
+
+priv fn Streams.check(s: Streams, at: Place) fails { BadRecipe } {
+    at.positive("source", s.source)?
+    at.spans("width", s.width)?
+    at.spans("depth", s.depth)?
+    at.positive("step", s.step)?
+    at.positive("bank", s.bank)?
+    at.positive("pond", s.pond)?
+    at.amount("sunk", s.sunk)?
+    at.amount("shortest", s.shortest)?
+    if s.smooth > 16 { at.require(false, "smooth", "must be at most 16, is ${s.smooth}")? }
+    if s.meander is .Some(m) {
+        at.positive("meander scale", m.x)?
+        at.amount("meander amount", m.y)?
+    }
+}
+
+priv fn Erosion.check(e: Erosion, at: Place) fails { BadRecipe } {
+    at.fraction("talus_rate", e.talus_rate)?
+    at.require(e.talus_passes <= 200, "talus_passes", "must be at most 200")?
+    match e.hydraulic {
+        .None => {}
+        .Some(.Droplets(d)) => {
+            let at = at.within("hydraulic.droplets")
+            at.require(d.per_sample > 0.0 && d.per_sample <= 50.0, "per_sample", "must be above 0, at most 50")?
+            at.fraction("inertia", d.inertia)?
+            at.fraction("erode", d.erode)?
+            at.fraction("deposit", d.deposit)?
+            at.fraction("evaporate", d.evaporate)?
+            at.amount("max_cut", d.max_cut)?
+            at.require(d.radius <= 8, "radius", "must be at most 8")?
+            at.require(d.lifetime <= 500, "lifetime", "must be at most 500")?
+        }
+        .Some(.Gullies(g)) => {
+            let at = at.within("hydraulic.gullies")
+            at.positive("spacing", g.spacing)?
+            at.finite("depth", g.depth)?
+            at.ordered("slopes", g.slopes)?
+            at.require(g.slopes.low >= 0.0 && g.slopes.high > 0.0, "slopes", "must be rise/run, >= 0, the second > 0")?
+            if !(g.lacunarity > 0.0 && g.lacunarity < 1.0) {
+                at.require(false, "lacunarity", "must be between 0 and 1, is ${g.lacunarity}")?
+            }
+            at.fraction("gain", g.gain)?
+            at.fraction("detail", g.detail)?
+            at.fraction("ridges", g.ridges)?
+            at.fraction("creases", g.creases)?
+            at.octaves("octaves", g.octaves)?
+            if g.levels is .Some(levels) { at.ordered("levels", levels)? }
+        }
+    }
+}
+
+priv fn Zones.check(z: Zones, at: Place, path: bool) fails { BadRecipe } {
+    at.require(z.rules.len() >= 1 && z.rules.len() <= MAX_ZONES, "rules", "needs 1 to $MAX_ZONES zones")?
+    at.require(z.rules.any({ zone => !zone.painted }), "rules", "needs a zone that is not painted")?
+    at.positive("patches", z.patches)?
+    if z.jitter is .Some(j) { at.positive("jitter.scale", j.scale)? }
+    at.distinct("rules", z.rules.map({ zone => zone.name.clone() }))?
+    for zone in z.rules { zone.check(at.named("rules", zone.name), path)? }
+}
+
+priv fn Zone.check(z: Zone, at: Place, path: bool) fails { BadRecipe } {
+    let m = z.material
+    at.amount("material.rock", m.rock)?
+    at.amount("material.soil", m.soil)?
+    at.amount("material.grass", m.grass)?
+    at.amount("material.paving", m.paving)?
+    at.require(m.rock + m.soil + m.grass + m.paving <= 1.0 + 1e-4, "material", "weights must sum to at most 1")?
+    at.require(m.rock == 0.0 || m.paving == 0.0, "material", "is bare rock or paved, not both")?
+    at.colors("colors", z.colors, 1)?
+    if z.far is .Some(far) { at.colors("far", far, 1)? }
+    at.require(path || z.path is .None, "path", "asks for a distance to a path the recipe has none of")?
+    if z.height is .Some(r) { at.ordered("height", r)? }
+    if z.slope is .Some(r) { at.ordered("slope", r)? }
+    if z.moisture is .Some(r) { at.ordered("moisture", r)? }
+    if z.shore is .Some(r) { at.ordered("shore", r)? }
+    if z.path is .Some(r) { at.ordered("path", r)? }
+}
+
+priv fn ScatterLayer.check(l: ScatterLayer, at: Place, r: Recipe) fails { BadRecipe } {
+    at.positive("spacing", l.spacing)?
+    at.positive("radius", l.radius)?
+    at.positive("height", l.height)?
+    at.spans("scale", l.scale)?
+    if l.shore is .Some(shore) { at.ordered("shore", shore)? }
+    if l.clumping is .Some(c) {
+        at.positive("clumping.scale", c.scale)?
+        at.fraction("clumping.amount", c.amount)?
+    }
+    at.by_zone("density", r, l.density, 10.0)?
+    at.weights(l.ramp)?
+    at.amount("settled", l.settled)?
+    at.require(l.variants >= 1 && l.variants <= 8, "variants", "must be 1..=8")?
+    at.require(l.detail > 0.0 && l.detail <= 2.0, "detail", "must be over 0, at most 2")?
+    if l.fall is .Some(f) {
+        at.positive("fall.from", f.from)?
+        at.positive("fall.repose", f.repose)?
+        at.positive("fall.runout", f.runout)?
+        at.positive("fall.full", f.full)?
+        if f.beds is .Some(beds) { at.spans("fall.beds", beds)? }
+        at.fraction("fall.stray", f.stray)?
+        at.fraction("fall.sort", f.sort)?
+    }
+    if l.niche is .Some(n) {
+        at.band("niche.moisture", n.moisture)?
+        at.band("niche.slope", n.slope)?
+        at.band("niche.height", n.height)?
+        at.band("niche.above", n.above)?
+        at.band("niche.shore", n.shore)?
+        at.band("niche.drained", n.drained)?
+    }
+    if l.groves is .Some(g) {
+        at.positive("groves.spacing", g.spacing)?
+        at.spans("groves.radius", g.radius)?
+        at.fraction("groves.chance", g.chance)?
+        at.fraction("groves.open", g.open)?
+        at.require(g.radius.high <= 4.0 * g.spacing, "groves.radius", "must be at most 4 × groves.spacing")?
+    }
+    if l.edge is .Some(e) {
+        at.band("edge.trees", .Some(e.trees))?
+        if !(e.boost.is_finite() && e.boost >= 1.0) {
+            at.require(false, "edge.boost", "must be at least 1, is ${e.boost}")?
+        }
+        at.positive("edge.tall", e.tall)?
+        at.require(e.trees.to <= 64.0, "edge.trees", "reaches at most 64 m")?
+    }
+}
+
+priv fn CoverLayer.check(l: CoverLayer, at: Place, r: Recipe) fails { BadRecipe } {
+    at.ordered("grass", l.grass)?
+    at.spans("height", l.height)?
+    at.spans("width", l.width)?
+    at.ordered("bend", l.bend)?
+    at.require(l.height.high <= 4.0 && l.width.high <= 0.25, "blades", "are at most 4 m long and 0.25 m wide")?
+    at.fraction("bend[0]", l.bend.low)?
+    at.fraction("bend[1]", l.bend.high)?
+    at.fraction("variation", l.variation)?
+    at.positive("max_slope", l.max_slope)?
+    for c in [l.base.x, l.base.y, l.base.z] { at.amount("base", c)? }
+    for c in [l.tip.x, l.tip.y, l.tip.z] { at.amount("tip", c)? }
+    if l.tufts is .Some(t) {
+        at.require(t.blades.least >= 1, "tufts.blades", "must be at least 1")?
+        at.count("tufts.blades", t.blades, 64)?
+        at.finite("tufts.radius", t.radius)?
+    }
+    if l.patches is .Some(p) {
+        at.positive("patches.scale", p.scale)?
+        at.fraction("patches.density", p.density)?
+        at.fraction("patches.height", p.height)?
+    }
+    if l.tint is .Some(t) {
+        at.color("tint.color", t.color)?
+        at.ordered("tint.amount", t.amount)?
+    }
+    if l.shore is .Some(shore) { at.ordered("shore", shore)? }
+    at.by_zone("density", r, l.density, 400.0)?
+    at.weights(l.ramp)?
+}
+
+priv fn Ecology.check(e: Ecology, at: Place) fails { BadRecipe } {
+    at.band("moisture", e.moisture)?
+    at.band("slope", e.slope)?
+    at.band("sun", e.sun)?
+    at.band("shore", e.shore)?
+    at.band("trees", e.trees)?
+    at.band("canopy", e.canopy)?
+    at.band("height", e.height)?
+}
+
+priv fn DetailLayer.check(l: DetailLayer, at: Place, r: Recipe) fails { BadRecipe } {
+    at.spans("scale", l.scale)?
+    at.finite("sink", l.sink)?
+    at.fraction("pigment", l.pigment)?
+    at.fraction("variation", l.variation)?
+    at.positive("height", l.height)?
+    at.positive("range", l.range)?
+    at.require(l.variants >= 1 && l.variants <= 8, "variants", "must be 1..=8")?
+    l.ecology.check(at.within("ecology"))?
+    if l.clumps is .Some(c) {
+        at.fraction("clumps.amount", c.amount)?
+        if c.scale is .Some(scale) { at.positive("clumps.scale", scale)? }
+        at.inside("clumps.seeds", c.seeds, 0.0, 0.05)?
+        at.spans("clumps.radius", c.radius)?
+        at.require(c.radius.high <= SEED_CELL, "clumps.radius", "must be at most $SEED_CELL m")?
+        at.require(c.scale is .Some(_) || c.seeds > 0.0, "clumps", "needs a scale or seeds")?
+    }
+    if l.compete is .Some(c) {
+        at.positive("compete.scale", c.scale)?
+        at.require(c.group != "", "compete.group", "must be named")?
+    }
+    if l.taper is .Some(t) { at.ordered("taper", t)? }
+    at.by_zone("density", r, l.density, 20.0)?
+    at.weights(l.ramp)?
+}
+
+priv fn Pigment.check(p: Pigment, at: Place, r: Recipe) fails { BadRecipe } {
+    at.color("color", p.color)?
+    at.fraction("amount", p.amount)?
+    at.fraction("value", p.value)?
+    at.by_zone("zones", r, p.zones, 1.0)?
+    if p.materials is .Some(m) { for w in [m.x, m.y, m.z] { at.fraction("materials", w)? } }
+    p.ecology.check(at.within("ecology"))?
+    at.require(p.ecology.sun is .None, "ecology.sun", "cannot be asked: pigments are painted before any sun is known")?
+    if p.patches is .Some(patches) {
+        at.positive("patches.scale", patches.scale)?
+        at.ordered("patches.cover", patches.cover)?
+        at.require(patches.stretch.is_finite() && patches.stretch >= 1.0, "patches.stretch", "must be at least 1")?
+        at.finite("patches.angle", patches.angle)?
+    }
+    at.weights(p.ramp)?
+}

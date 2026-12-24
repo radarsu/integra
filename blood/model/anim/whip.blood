@@ -1,0 +1,315 @@
+/// A blow running through a body: every part of it on a spring, coupled to its neighbours.
+///
+/// The part struck snaps away at once; the shock runs out from it along the body, each part dragging
+/// the next, so the head lags the chest and whips after it, the arms trail the shoulders, a tail
+/// cracks last; the whole is shoved off its place, sinks into its knees and springs back, passing
+/// where it stood and settling. Nothing of the animation underneath stops: what the figure was doing
+/// goes on, thrown about, so a telegraph still reads through a run of blows, and each blow adds to
+/// what the last left (a mashed string rocks a body further and further, until its muscles hold it:
+/// a [[PartSpec]]'s `reach`, a [[WhipSpec]]'s `most`).
+///
+/// **The dynamics.** Each part ([[Parts]]) turns off its pose by a rotation vector, pulled back by
+/// its own muscles (`frequency`, `damping`), pulled along by the parts it is joined to (`couple`,
+/// the lighter by the heavier), and **lashed**: when the joint it hangs from is jerked, its own
+/// weight stays behind and it turns about that joint (`lash`: 1, exactly as a loose rod would). The
+/// root is a spring of its own: along the ground, and down into the knees.
+///
+/// Per figure: [[Whip.hit]] as a blow lands, [[Whip.update]] every frame, then its [[Whip.bend]] laid
+/// over the finished pose ([[Parts.lay]]). Nothing allocates after [[Whip.new]].
+namespace ig.model.anim
+
+/// Each update is integrated in substeps no longer than this, and no longer a frame than this
+/// (seconds).
+priv const WHIP_SUBSTEP: f32 = 1.0 / 240.0
+priv const LONGEST_WHIP: f32 = 0.1
+/// The fastest a part turns (radians a second).
+priv const FASTEST_TURN: f32 = 40.0
+/// At rest: every part and the root closer to its pose, and slower, than these.
+priv const STILL: f32 = 2e-3
+priv const STILL_RATE: f32 = 0.03
+
+/// How a blow runs through a body. Lengths are of a body at its parts' `scale`.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WhipSpec {
+    /// How fast a full blow turns the part it lands on, radians a second.
+    pub kick: f32 = 13.0
+    /// How far from where it lands it is still felt (metres), and the least share any part takes.
+    pub spread: f32 = 0.34
+    pub floor: f32 = 0.12
+    /// How much a blow off a part's middle turns it about its own length.
+    pub twist: f32 = 0.8
+    /// How hard neighbours pull each other along (swings a second), and how that is damped.
+    pub couple: f32 = 2.6
+    pub couple_damping: f32 = 0.5
+    /// How much of its weight a part leaves behind as its joint is jerked.
+    pub lash: f32 = 0.55
+    /// How fast a full blow shoves the whole along (m/s) and down into its knees (m/s).
+    pub shove: f32 = 1.5
+    pub sink: f32 = 0.7
+    /// The root's spring along the ground and up and down: swings a second, damping.
+    pub root: ig.math.Vec2 = ig.math.Vec2 { x: 1.5, y: 0.8 }
+    pub knees: ig.math.Vec2 = ig.math.Vec2 { x: 3.4, y: 0.6 }
+    /// How far the whole is ever shoved (metres).
+    pub most: f32 = 0.55
+    /// Seconds of its motion a blow plays at once, so the frame it lands on shows it.
+    pub snap: f32 = 0.025
+    /// Seconds a blow takes to come through the part it struck to the whole.
+    pub through: f32 = 0.035
+}
+
+/// A blow as a body takes it (model space).
+@derive(Copy, Eq, Show, Default)
+pub struct Shock {
+    /// Where it lands, and which way it goes (unit).
+    pub at: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub way: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// How hard: 1 a full blow, on what it strikes; and how far it moves the whole (a giant is
+    /// shoved less than its struck limb is).
+    pub power: f32 = 0.0
+    pub shove: f32 = 0.0
+    /// How low it lands on the whole (0: high, its top goes first and its hips after it; 1: at the
+    /// hips or under, they go out from under it and its top folds over the blow).
+    pub low: f32 = 0.0
+}
+
+/// A part off its pose: its turn, how fast it turns, and its joint's own velocity last substep, from
+/// its pose's.
+@derive(Copy, Eq, Show, Default)
+priv struct Swung {
+    turn: ig.math.Vec3 = ig.math.Vec3.ZERO
+    rate: ig.math.Vec3 = ig.math.Vec3.ZERO
+    jerked: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+/// A part as posed this frame (model space): its joint, its middle from it and its end.
+@derive(Copy, Default)
+priv struct PosedPart {
+    joint: ig.math.Vec3 = ig.math.Vec3.ZERO
+    middle: ig.math.Vec3 = ig.math.Vec3.ZERO
+    end: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Its hinge's axis, and how far it is folded (radians).
+    hinge: Option<PosedHinge> = .None
+    /// How far the blow being taken lands from it.
+    gap: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct PosedHinge { axis: ig.math.Vec3, folded: f32 }
+
+/// One figure's whip.
+@derive(Default)
+pub struct Whip {
+    swung: Vec<Swung> = []
+    posed: Vec<PosedPart> = []
+    shift: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// How fast the whole moves.
+    pub velocity: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// What of the blows' shove has yet to come through to the whole (m/s), how low they landed, and
+    /// what of the root's speed came of blows that carried its top along with it (nothing it leaves
+    /// behind).
+    coming: ig.math.Vec3 = ig.math.Vec3.ZERO
+    low: f32 = 0.0
+    led: ig.math.Vec3 = ig.math.Vec3.ZERO
+}
+
+pub fn Whip.new(parts: Parts) -> Whip {
+    Whip { swung: Vec.filled(parts.parts.len(), Swung {}), posed: Vec.filled(parts.parts.len(), PosedPart {}) }
+}
+
+/// How far off its pose it is, into `out`.
+pub fn Whip.bend(w: Whip, mut out: Bend) {
+    out.turns.clear()
+    for s in w.swung { out.turns.push(s.turn) }
+    out.shift = w.shift
+}
+
+/// It is where its pose has it.
+pub fn Whip.is_settled(w: Whip) -> bool {
+    w.shift.length() < STILL && w.velocity.length() < STILL_RATE && w.coming.length() < STILL_RATE
+        && w.swung.all({ s => s.turn.length() < STILL && s.rate.length() < STILL_RATE * 4.0 })
+}
+
+/// Where the parts are posed this frame (`animated`: every joint, model space).
+priv fn Whip.read(mut w: Whip, parts: Parts, animated: [ig.model.Rigid]) {
+    for i in 0..parts.parts.len() {
+        let p = parts.parts[i]
+        let joint = animated[p.bone]
+        w.posed[i].joint = joint.translation
+        w.posed[i].middle = joint.rotation.rotate(p.middle)
+        w.posed[i].end = joint.rotation.rotate(p.end)
+        if p.hinge is .Some(h) {
+            let above = match p.parent { .Some(q) => animated[parts.parts[q].bone].rotation, .None => joint.rotation }
+            let axis = above.rotate(h.axis)
+            let rest = above.rotate(h.across)
+            let now = joint.rotation.rotate(h.across)
+            now = now.sub(axis.scale(now.dot(axis))).normalize_or(rest)
+            w.posed[i].hinge = .Some(PosedHinge { axis, folded: ig.math.atan2(rest.cross(now).dot(axis), rest.dot(now)) })
+        }
+    }
+}
+
+/// How fast part `i`'s joint goes, as what it hangs from throws it.
+@inline
+priv fn Whip.jerk(w: Whip, i: u64, parent: Option<u64>) -> ig.math.Vec3 {
+    match parent {
+        .Some(p) => w.swung[p].jerked.add(w.swung[p].rate.cross(w.posed[i].joint.sub(w.posed[p].joint))),
+        .None => w.velocity.sub(w.led),
+    }
+}
+
+/// A blow lands, the figure posed as `animated` (model space).
+pub fn Whip.hit(mut w: Whip, shock: Shock, parts: Parts, animated: [ig.model.Rigid], spec: WhipSpec) {
+    w.read(parts, animated)
+    let s = parts.scale
+    let way = shock.way.normalize_or_zero()
+    // A cut coming down (or up) tips a body as far as a level one does.
+    let level = way.horizontal().normalize_or(way)
+    let tipping = way.lerp(level, 0.7).normalize_or(way)
+    let spread = (spec.spread * s).max(0.02)
+    let nearest = std.f32.MAX
+    for i in 0..w.posed.len() {
+        let end = w.posed[i].end
+        let to = shock.at.sub(w.posed[i].joint).sub(w.shift)
+        let along = (to.dot(end) / end.dot(end).max(1e-6)).clamp(0.0, 1.0)
+        w.posed[i].gap = to.sub(end.scale(along)).length()
+        nearest = nearest.min(w.posed[i].gap)
+    }
+    for i in 0..w.posed.len() {
+        let p = parts.parts[i]
+        // From the nearest part out: a blow lands on something wherever its point is put.
+        let gap = w.posed[i].gap - nearest
+        let share = spec.floor + (1.0 - spec.floor) * ig.math.exp(-gap * gap / (2.0 * spread * spread))
+        let along = w.posed[i].end.normalize_or(ig.math.Vec3.UP)
+        let to = shock.at.sub(w.posed[i].joint).sub(w.shift)
+        // Off its middle line, it turns about its own length too.
+        let off = to.sub(along.scale(to.dot(along)))
+        let turn = (off.cross(way).dot(along) / (0.16 * s)).clamp(-1.0, 1.0)
+        let kick = along.cross(tipping).add(along.scale(turn * spec.twist)).scale(spec.kick * shock.power * share * p.spec.weight)
+        w.swung[i].rate = w.swung[i].rate.add(kick)
+        // What it struck goes with the blow; only what is further off is jerked by it.
+        w.swung[i].jerked = w.swung[i].jerked.lerp(w.jerk(i, p.parent), share)
+    }
+    w.low = shock.low.clamp(0.0, 1.0)
+    w.coming = w.coming.add(level.scale(spec.shove * s * shock.shove))
+    // Up it lifts it, down it drives it into its knees.
+    let up = way.y * (if way.y > 0.0 { 1.4 * spec.shove } else { 1.6 * spec.sink }) - spec.sink
+    // (Lying along the ground it has no knees to sink into.)
+    w.coming.y += (if parts.legs.is_empty() { up.max(0.0) } else { up }) * s * shock.shove
+    w.run(spec.snap, ig.math.Vec3.ZERO, parts, spec)
+}
+
+/// `dt` seconds on, the figure posed as `animated`, pulled along by `pull` (m/s², model space: a
+/// wire drawn tight on it).
+pub fn Whip.update(mut w: Whip, dt: f32, pull: ig.math.Vec3, parts: Parts, animated: [ig.model.Rigid], spec: WhipSpec) {
+    if pull == ig.math.Vec3.ZERO && w.is_settled() { return w.rest() }
+    w.read(parts, animated)
+    w.run(dt.clamp(0.0, LONGEST_WHIP), pull, parts, spec)
+}
+
+/// Back in its pose at once.
+pub fn Whip.rest(mut w: Whip) {
+    for i in 0..w.swung.len() { w.swung[i] = Swung {} }
+    w.shift = ig.math.Vec3.ZERO
+    w.velocity = ig.math.Vec3.ZERO
+    w.coming = ig.math.Vec3.ZERO
+    w.led = ig.math.Vec3.ZERO
+}
+
+priv fn Whip.run(mut w: Whip, dt: f32, pull: ig.math.Vec3, parts: Parts, spec: WhipSpec) {
+    if dt <= 0.0 { return }
+    let steps = (dt / WHIP_SUBSTEP).ceil().max(1.0)
+    let h = dt / steps
+    let through = ig.math.approach(h, spec.through)
+    for _ in 0..steps.to_u64() {
+        w.shove_whole(h, pull, through, parts.scale, spec)
+        w.couple(h, parts, spec)
+        for i in 0..w.swung.len() { w.swing(i, h, parts, spec) }
+    }
+}
+
+/// `v` after `h` seconds of a spring of `spring` (swings a second, damping) at `x`.
+@inline
+priv fn sprung(x: f32, v: f32, spring: ig.math.Vec2, h: f32) -> f32 {
+    let w = std.f32.TAU * spring.x
+    v - (x * w * w + v * 2.0 * spring.y * w) * h
+}
+
+/// The whole, off its place, the blow coming through to it.
+priv fn Whip.shove_whole(mut w: Whip, h: f32, pull: ig.math.Vec3, share: f32, s: f32, spec: WhipSpec) {
+    let through = w.coming.scale(share)
+    w.coming = w.coming.sub(through)
+    w.led = w.led.add(through.scale(1.0 - w.low))
+    let v = w.velocity.add(through)
+    w.velocity = v3(
+        sprung(w.shift.x, v.x, spec.root, h) + pull.x * h,
+        sprung(w.shift.y, v.y, spec.knees, h) + pull.y * h,
+        sprung(w.shift.z, v.z, spec.root, h) + pull.z * h,
+    )
+    w.shift = w.shift.add(w.velocity.scale(h))
+    let across = w.shift.horizontal()
+    let most = spec.most * s
+    if across.length() > most {
+        let out = across.normalize_or_zero()
+        w.shift = out.scale(most).add(v3(0.0, w.shift.y, 0.0))
+        w.velocity = w.velocity.sub(out.scale(w.velocity.dot(out).max(0.0)))
+    }
+    // Never more than a deep bend of the knees.
+    let deep = -0.24 * s
+    if w.shift.y < deep {
+        w.shift.y = deep
+        w.velocity.y = w.velocity.y.max(0.0)
+    }
+}
+
+/// Neighbours pulling each other along.
+priv fn Whip.couple(mut w: Whip, h: f32, parts: Parts, spec: WhipSpec) {
+    let c = std.f32.TAU * spec.couple
+    let stiffness = c * c
+    let damping = 2.0 * spec.couple_damping * c
+    for i in 0..w.swung.len() {
+        let .Some(p) = parts.parts[i].parent else { continue }
+        let own = parts.parts[i].spec.mass.max(1e-3)
+        let other = parts.parts[p].spec.mass.max(1e-3)
+        let force = w.swung[p].turn.sub(w.swung[i].turn).scale(stiffness).add(w.swung[p].rate.sub(w.swung[i].rate).scale(damping))
+        w.swung[i].rate = w.swung[i].rate.add(force.scale(h * other / (own + other)))
+        w.swung[p].rate = w.swung[p].rate.add(force.scale(-h * own / (own + other)))
+    }
+}
+
+/// Part `i` after `h` seconds: its muscles, its weight left behind as its joint is jerked from under it,
+/// and what holds it to what it hangs from.
+priv fn Whip.swing(mut w: Whip, i: u64, h: f32, parts: Parts, spec: WhipSpec) {
+    let part = parts.parts[i]
+    let own = part.spec
+    let was = w.swung[i]
+    let muscle = std.f32.TAU * own.frequency
+    let rate = was.rate.sub(was.turn.scale(muscle * muscle).add(was.rate.scale(2.0 * own.damping * muscle)).scale(h))
+    let jerked = w.jerk(i, part.parent)
+    let m = w.posed[i].middle
+    rate = rate.sub(m.cross(jerked.sub(was.jerked)).scale(spec.lash * own.lash / m.dot(m).max(1e-4)))
+    let fast = rate.length()
+    if fast > FASTEST_TURN { rate = rate.scale(FASTEST_TURN / fast) }
+    let turn = was.turn.add(rate.scale(h))
+    let base = match part.parent { .Some(p) => w.swung[p], .None => Swung {} }
+    let off = turn.sub(base.turn)
+    if w.posed[i].hinge is .Some(at) && part.hinge is .Some(hinge) {
+        // A hinge folds; anything else of it goes with what it hangs from.
+        let fold = off.dot(at.axis)
+        let held = fold.clamp((hinge.least - at.folded).min(0.0), (hinge.most - at.folded).max(0.0))
+        off = at.axis.scale(held).add(off.sub(at.axis.scale(fold)).scale(0.2))
+        let r = rate.sub(base.rate)
+        let folding = r.dot(at.axis)
+        let kept = if fold == held { folding } else { 0.0 }
+        rate = base.rate.add(at.axis.scale(kept)).add(r.sub(at.axis.scale(folding)).scale(0.2))
+        turn = base.turn.add(off)
+    }
+    let reach = radians(own.reach)
+    let far = off.length()
+    if far > reach {
+        let out = off.scale(1.0 / far)
+        turn = base.turn.add(out.scale(reach))
+        rate = rate.sub(out.scale(rate.sub(base.rate).dot(out).max(0.0)))
+    }
+    w.swung[i] = Swung { turn, rate, jerked }
+}

@@ -1,0 +1,270 @@
+/// The town's edge ([[TownEdge]]), the first of its structure: a closed line round the core, one point on each of the
+/// edge's rays out from it, all chosen together as the cheapest closed path round (a shortest path over rays and
+/// distances, closed on itself): near where the recipe would rather have it, along the contours (as a wall or a terrace
+/// runs), turning gently, and onto the land's own edges where it may (a lake's shore, a cliff), which close the town
+/// there with no wall. Where the wall is to stand it keeps a band of ground ([[Claim.Wall]]) no lot stands on and no
+/// road crosses but through a gate; where the land closes the town it keeps nothing.
+namespace ig.settlement
+
+/// A wall shorter than this between the land's own edges is left out, metres: the land closes the town there too.
+priv const SHORTEST_WALL: f32 = 12.0
+/// A stretch of the land's own edge shorter than this between walls is walled, metres.
+priv const SHORTEST_GAP: f32 = 8.0
+/// Rounds of corner cutting the edge's line is smoothed by.
+priv const SMOOTH: u64 = 2
+/// How far off the map's border the edge's band keeps, metres.
+priv const EDGE_ROOM: f32 = 4.0
+/// How far past that the edge would rather keep off the border, metres (room outside its gates for the ways out and
+/// what stands along them), and how many times its `pull` a metre nearer costs.
+priv const BORDER_ROOM: f32 = 18.0
+priv const BORDER_PULL: f32 = 4.0
+/// How many points of the edge's line either way the rise a wall would climb is judged over.
+priv const CLIMB_SPAN: u64 = 3
+priv const TAU: f32 = 6.283_185_5
+/// No place on the ray before.
+priv const NOWHERE: u16 = std.u16.MAX
+
+/// Where the edge may run: `m` places out along each ray, `step` metres apart, and what each is (`ray * m + place`).
+priv struct Rays {
+    m: u64
+    step: f32
+    /// What running there costs by itself (infinite: it may not).
+    cost: Vec<f32>
+    /// The height there (the water's over water).
+    height: Vec<f32>
+    /// Whether the land is the town's edge there.
+    natural: Vec<bool>
+    /// Per ray: how far out the map's border closes the town, where the edge has nowhere to run before it.
+    border: Vec<Option<f32>>
+}
+
+/// Plan the town's edge round its core: its line, which of it the land closes, its band claimed and every node told
+/// whether it is inside. Nothing where the recipe has no structure, or where no closed line fits the land.
+priv fn draw_edge(mut p: Planner) {
+    let .Some(structure) = p.recipe.structure else { return }
+    let e = structure.edge.clone()
+    let climb = structure.climb
+    let count = e.rays.to_u64()
+    let centre = on_ground(p.core)
+    let ways = Vec.from_fn(count, { k => way_round(k.to_f32(), e.rays) })
+    let rays = rays_of(p, e, ways)
+    let .Some(at) = shortest_round(rays, e, count) else { return }
+    let line = Vec.from_fn(count, { k =>
+        centre.add(ways[k].scale(rays.border[k] ?? (e.radius.low + at[k].to_f32() * rays.step)))
+    })
+    // Cut its corners, each new point keeping the flag of the old point nearer it (corner cutting makes points `2k` and
+    // `2k + 1` on the stretch from point `k`).
+    let flags = Vec.from_fn(count, { k => rays.natural[k * rays.m + at[k]] })
+    for _ in 0..SMOOTH {
+        let n = flags.len()
+        flags = Vec.from_fn(n * 2, { k => flags[(k + 1) / 2 % n] })
+    }
+    let points = ig.math.chaikin(line, true, SMOOTH)
+    if climb is .Some(steepest) { close_climbs(p, points, steepest, mut flags) }
+    tidy(points, mut flags)
+    let walled = flags.map({ f => !f })
+    let boundary = Boundary { points: move points, natural: move flags, walled: move walled, gates: [] }
+    claim_band(mut p, boundary, e.band)
+    for n in 0..p.nodes.len().to_u32() {
+        let q = p.pos(n)
+        p.inside[n.to_u64()] = boundary.contains(q.x, q.y)
+    }
+    p.boundary = .Some(move boundary)
+}
+
+/// What each place out along each ray costs and is.
+priv fn rays_of(p: Planner, e: TownEdge, ways: Vec<ig.math.Vec2>) -> Rays {
+    let step = p.nodes.cell
+    let low = e.radius.low
+    let m = ((e.radius.high - low) / step).floor().to_u64() + 1
+    let prefer = ig.terrain.lerp(low, e.radius.high, e.prefer)
+    let centre = on_ground(p.core)
+    let frame = p.land.ground.frame
+    let map = bounds_of(frame)
+    // Off the map's border by its band and room outside for the way out and what stands along it past a gate.
+    let margin = e.band + EDGE_ROOM
+    let count = ways.len()
+    let rays = Rays {
+        m, step, cost: Vec.filled(count * m, std.f32.INFINITY), height: Vec.filled(count * m, 0.0),
+        natural: Vec.filled(count * m, false), border: Vec.filled(count, .None),
+    }
+    for k in 0..count {
+        let is_open = false
+        for i in 0..m {
+            let r = low + i.to_f32() * step
+            let q = centre.add(ways[k].scale(r))
+            if q.x < map.x0 + margin || q.y < map.z0 + margin || q.x > map.x1 - margin || q.y > map.z1 - margin {
+                continue
+            }
+            let (si, sj) = frame.nearest(q.x, q.y)
+            if !(p.claim.get(si, sj) is .Free | .Road) { continue }
+            let lake = p.land.hydrology.lake.get(si, sj)
+            let at = k * m + i
+            let is_natural = lake != 0 || p.land.slope.get(si, sj) >= e.natural
+            rays.natural[at] = is_natural
+            rays.height[at] = if lake != 0 {
+                p.land.hydrology.lakes[lake.to_u64() - 1].level
+            } else {
+                p.land.ground.heights.get(si, sj)
+            }
+            // Kept off the map's border where it may: room outside its gates for the ways out.
+            let across = ig.terrain.min(q.x - map.x0, map.x1 - q.x)
+            let border = ig.terrain.min(across, ig.terrain.min(q.y - map.z0, map.z1 - q.y)) - margin
+            let crowded = ig.terrain.max(BORDER_ROOM - border, 0.0) * e.pull * BORDER_PULL
+            rays.cost[at] = e.pull * (r - prefer).abs() + crowded - (if is_natural { e.lean } else { 0.0 })
+            is_open = is_open || rays.cost[at].is_finite()
+        }
+        // A ray with nowhere to run before the map's border (past what is held round the core) has the border close the
+        // town there: the land's own edge at its nearest point.
+        let r = ig.terrain.min(
+            to_border(centre.x, ways[k].x, map.x0 + margin, map.x1 - margin),
+            to_border(centre.y, ways[k].y, map.z0 + margin, map.z1 - margin),
+        )
+        if !is_open && r > p.recipe.core.plaza && r <= e.radius.high {
+            let at = k * m + std.num.min(((r - low) / step).round().max(0.0).to_u64(), m - 1)
+            rays.border[k] = .Some(r)
+            rays.natural[at] = true
+            rays.height[at] = p.land.ground.height_at(centre.x + ways[k].x * r, centre.y + ways[k].y * r)
+            rays.cost[at] = e.pull * (r - prefer).abs() - e.lean
+        }
+    }
+    rays
+}
+
+/// How far along `way` from `at` either side of a band is met.
+priv fn to_border(at: f32, way: f32, low: f32, high: f32) -> f32 {
+    if way > 0.0 { (high - at) / way } else if way < 0.0 { (low - at) / way } else { std.f32.MAX }
+}
+
+/// What the line pays from place `i` of one ray to place `j` of the next.
+@inline
+priv fn pair_cost(rays: Rays, e: TownEdge, a: u64, i: u64, b: u64, j: u64) -> f32 {
+    let c = e.bend * (i.to_f32() - j.to_f32()).abs() * rays.step
+    let from = a * rays.m + i
+    let to = b * rays.m + j
+    if rays.natural[from] || rays.natural[to] { return c }
+    c + e.contour * (rays.height[from] - rays.height[to]).abs()
+}
+
+/// The cheapest closed line round the core: its place on each ray.
+priv fn shortest_round(rays: Rays, e: TownEdge, count: u64) -> Option<Vec<u64>> {
+    // How many places the line may move between neighbouring rays: about four fifths of the way between them, so it
+    // never turns back on itself.
+    let prefer = ig.terrain.lerp(e.radius.low, e.radius.high, e.prefer)
+    let reach = ig.terrain.max((TAU * prefer / count.to_f32() * 0.8 / rays.step).floor(), 1.0).to_u64()
+    let from: Vec<u16> = Vec.filled(count * rays.m, NOWHERE)
+    let least = std.f32.INFINITY
+    let start: u64 = 0
+    for s in 0..rays.m {
+        if !rays.cost[s].is_finite() { continue }
+        let c = round_from(rays, e, count, reach, s, mut from).0
+        if c < least {
+            least = c
+            start = s
+        }
+    }
+    if !least.is_finite() { return .None }
+    let at: Vec<u64> = Vec.filled(count, 0)
+    at[count - 1] = round_from(rays, e, count, reach, start, mut from).1
+    for back in 1..count {
+        let k = count - back
+        at[k - 1] = from[k * rays.m + at[k]].to_u64()
+    }
+    // The line closes where it began.
+    assert at[0] == start
+    .Some(at)
+}
+
+/// The cheapest line from place `start` of the first ray round to it again: what it costs and its place on the last
+/// ray; `from` is told each place's place on the ray before.
+priv fn round_from(rays: Rays, e: TownEdge, count: u64, reach: u64, start: u64, mut from: Vec<u16>) -> (f32, u64) {
+    let m = rays.m
+    for place in mut from { place = NOWHERE }
+    let cost: Vec<f32> = Vec.filled(m, std.f32.INFINITY)
+    let next: Vec<f32> = Vec.filled(m, std.f32.INFINITY)
+    cost[start] = rays.cost[start]
+    for k in 1..count {
+        for i in 0..m {
+            next[i] = std.f32.INFINITY
+            let own = rays.cost[k * m + i]
+            if !own.is_finite() { continue }
+            let (c, j) = cheapest_before(rays, e, cost, k - 1, k, i, reach)
+            if c.is_finite() {
+                next[i] = c + own
+                from[k * m + i] = j.to_u16()
+            }
+        }
+        std.mem.swap(mut cost, mut next)
+    }
+    cheapest_before(rays, e, cost, count - 1, 0, start, reach)
+}
+
+/// The cheapest place on ray `before` (each costing `cost` to reach) to come to place `i` of ray `k` from.
+@inline
+priv fn cheapest_before(
+    rays: Rays, e: TownEdge, cost: Vec<f32>, before: u64, k: u64, i: u64, reach: u64,
+) -> (f32, u64) {
+    let least = std.f32.INFINITY
+    let at: u64 = 0
+    for j in (if i > reach { i - reach } else { 0 })..=std.num.min(i + reach, rays.m - 1) {
+        if !cost[j].is_finite() { continue }
+        let c = cost[j] + pair_cost(rays, e, before, j, k, i)
+        if c < least {
+            least = c
+            at = j
+        }
+    }
+    (least, at)
+}
+
+/// Where a wall would climb ground steeper than `steepest` along the line, over a few points either way, the land
+/// closes the town too.
+priv fn close_climbs(p: Planner, points: Vec<ig.math.Vec2>, steepest: f32, mut natural: Vec<bool>) {
+    let n = points.len()
+    for k in 0..n {
+        let first = k + n - CLIMB_SPAN
+        let a = points[first % n]
+        let c = points[(k + 1 + CLIMB_SPAN) % n]
+        let run: f32 = 0.0
+        for j in 0..=2 * CLIMB_SPAN { run += points[(first + j) % n].distance(points[(first + j + 1) % n]) }
+        let rise = p.land.ground.height_at(c.x, c.y) - p.land.ground.height_at(a.x, a.y)
+        if rise.abs() > steepest * run { natural[k] = true }
+    }
+}
+
+/// Settle which stretches of a closed line are `open` (the land's own): a wall too short to stand alone between two of
+/// them is left out; a gap in a wall too short to be the land's is walled.
+priv fn tidy(points: Vec<ig.math.Vec2>, mut open: Vec<bool>) {
+    let n = points.len()
+    for (flag, shortest) in [(true, SHORTEST_GAP), (false, SHORTEST_WALL)] {
+        // Runs of `flag` shorter than `shortest`, between runs of the other.
+        let .Some(begin) = open.find_index({ f => f != flag }) else { continue }
+        let k: u64 = 0
+        while k < n {
+            let first = k
+            let length: f32 = 0.0
+            while k < n && open[(begin + k) % n] == flag {
+                length += stretch_length(points, (begin + k) % n)
+                k += 1
+            }
+            if k > first && length < shortest { for q in first..k { open[(begin + q) % n] = !flag } }
+            if k == first { k += 1 }
+        }
+    }
+}
+
+/// Claim the band the edge keeps where its wall is to stand: the free ground within `band` of its line.
+priv fn claim_band(mut p: Planner, b: Boundary, band: f32) {
+    let n = b.points.len()
+    let frame = p.land.ground.frame
+    for k in 0..n {
+        if b.natural[k] { continue }
+        let a = b.points[k]
+        let c = b.points[(k + 1) % n]
+        p.samples_in(round_segment(a, c, band)).each({ i, j =>
+            if p.claim.get(i, j) is .Free && ig.math.segment_distance2(frame.position(i, j), a, c) <= band {
+                p.claim.set(i, j, .Wall)
+            }
+        })
+    }
+}

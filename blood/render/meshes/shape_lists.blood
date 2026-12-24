@@ -1,0 +1,166 @@
+/// A frame's own boxes and spheres (level geometry, props, projectiles): culled for every view at once and each
+/// uploaded once (`view_cull.blood`), the panes of glass among them apart, which only the camera draws and only in
+/// its glass pass. With them the retained sets of boxes (`box_sets.blood`), drawn wherever these are.
+namespace ig.render
+
+/// Boxes or spheres culled for a frame's views.
+pub struct ShapeList {
+    buffer: InstanceBuffer
+    priv spherical: bool
+    /// Boxes and spheres do not sway: their spheres are their own.
+    priv cull: ViewCull = ViewCull { margin: 0.0 }
+    priv buckets: Vec<Bucket> = []
+    packed: Vec<Instance> = []
+    /// Per view, the ranges of the uploaded list it draws.
+    ranges: Vec<Vec<Span>> = []
+    /// None of them is in the handover this frame ([[Leaving.hands_over]]).
+    solid: bool = false
+}
+
+pub fn ShapeList.new(mut core: Core, label: str, spherical: bool) -> ShapeList {
+    ShapeList { buffer: InstanceBuffer.new<Instance>(mut core, label), spherical }
+}
+
+/// The sphere round a box's corners.
+@inline
+priv fn box_sphere(i: Instance) -> ig.math.Vec4 { extended(i.center, i.half.dot(i.half).sqrt()) }
+
+@inline
+priv fn shape_sphere(i: Instance, spherical: bool) -> ig.math.Vec4 {
+    if spherical { extended(i.center, i.half.x.abs()) } else { box_sphere(i) }
+}
+
+pub fn ShapeList.prepare(
+    mut s: ShapeList, mut core: Core, instances: [Instance], views: [MeshView], leaving: Leaving,
+) {
+    s.packed.clear()
+    s.buckets.clear()
+    let spherical = s.spherical
+    let _ = s.cull.cull(instances, views, 0xffff, mut s.packed, mut s.buckets, { i => shape_sphere(i, spherical) })
+    s.solid = leaving.handover.to <= 0.0
+        || !instances.any({ i => i.near && leaving.hands_over(true, false, shape_sphere(i, spherical)) })
+    while s.ranges.len() < views.len() { s.ranges.push([]) }
+    for ranges in mut s.ranges { ranges.clear() }
+    for v in 0..views.len() { view_ranges(s.buckets, v.to_u16(), mut s.packed, mut s.ranges[v]) }
+    let _ = s.buffer.upload(mut core, s.packed)
+}
+
+/// Fingerprints where the shapes view `view` draws are: what a depth view of them depends on.
+pub fn ShapeList.view_key(s: ShapeList, view: u64, mut key: ig.math.Fnv64) {
+    if view < s.ranges.len() {
+        for range in s.ranges[view] {
+            for i in s.packed[range.start.to_u64()..range.end.to_u64()] {
+                for x in [i.center.x, i.center.y, i.center.z, i.half.x, i.half.y, i.half.z] { key.write_f32(x) }
+            }
+        }
+    }
+    key.write_u32(0xffff_ffff)
+}
+
+/// What view `view` sees of them, each a `mesh`, with `pipe`.
+priv fn ShapeList.draw(
+    s: ShapeList, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, pipe: Pipe,
+    mesh: Geometry, view: u64,
+) {
+    if view < s.ranges.len() {
+        draw_shape_runs(mut core, mut pass, mut bound, mut profiler, pipe, mesh, s.buffer.buffer, s.ranges[view])
+    }
+}
+
+/// Draws `ranges` of `instances`, each instance a `mesh`.
+priv fn draw_shape_runs(
+    mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, pipe: Pipe, mesh: Geometry,
+    instances: ig.gpu.Buffer, ranges: [Span],
+) {
+    if ranges.is_empty() { return }
+    bound.pipeline(mut pass, core.pipe(pipe) ?? return)
+    bound.vertices(mut pass, 0, mesh.vertices)
+    bound.vertices(mut pass, 1, instances)
+    bound.indices(mut pass, mesh.indices, mesh.format)
+    for range in ranges {
+        let count = range.len().to_u64()
+        profiler.draw((mesh.count / 3).to_u64() * count, count)
+        pass.draw_indexed(mesh.count, range.len(), 0, 0, range.start)
+    }
+}
+
+/// Which pass boxes and spheres are drawn in.
+@derive(Copy, Eq, Show, std.Enum)
+pub enum ShapePass { Scene, Prepass, Shadow }
+
+/// Everything a frame draws of boxes and spheres.
+pub struct ShapeDraws {
+    boxes: ShapeList
+    glass: ShapeList
+    spheres: ShapeList
+    sets: BoxSets = BoxSets {}
+    /// The frame's boxes parted, where there is glass among them.
+    priv opaque: Vec<Instance> = []
+    priv panes: Vec<Instance> = []
+}
+
+pub fn ShapeDraws.new(mut core: Core) -> ShapeDraws {
+    ShapeDraws {
+        boxes: ShapeList.new(mut core, "box instances", false), glass: ShapeList.new(mut core, "glass instances", false)
+        spheres: ShapeList.new(mut core, "sphere instances", true)
+    }
+}
+
+/// Culls the frame's boxes, spheres and box sets for `views`, the camera's first.
+pub fn ShapeDraws.prepare(
+    mut s: ShapeDraws, mut core: Core, boxes: [Instance], spheres: [Instance], sets: [BoxSetId], views: [MeshView],
+    leaving: Leaving,
+) requires views.len() > 0 {
+    s.panes.clear()
+    if boxes.any({ i => i.glass() }) {
+        s.opaque.clear()
+        for i in boxes { if i.glass() { s.panes.push(i) } else { s.opaque.push(i) } }
+        s.boxes.prepare(mut core, s.opaque, views, leaving)
+    } else {
+        s.boxes.prepare(mut core, boxes, views, leaving)
+    }
+    s.glass.prepare(mut core, s.panes, views[0..1], leaving)
+    s.sets.prepare(sets, views, leaving)
+    s.spheres.prepare(mut core, spheres, views, leaving)
+}
+
+/// What view `view` sees of the frame's boxes, spheres and box sets.
+pub fn ShapeDraws.draw(
+    s: ShapeDraws, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    shapes: Shapes, of: ShapePass, view: u64,
+) {
+    let (box_pipe, sphere_pipe): (Pipe, Pipe) = match of {
+        .Scene => (.BoxMain, .SphereMain)
+        .Prepass => (.BoxPre, .SpherePre)
+        .Shadow => (.BoxShadow, .SphereShadow)
+    }
+    let solid = if of == .Scene && core.has(.BoxSolid) { Pipe.BoxSolid } else { box_pipe }
+    let boxes = if s.boxes.solid { solid } else { box_pipe }
+    s.boxes.draw(mut core, mut pass, mut bound, mut profiler, boxes, shapes.cube, view)
+    s.spheres.draw(mut core, mut pass, mut bound, mut profiler, sphere_pipe, shapes.sphere, view)
+    s.sets.draw(mut core, mut pass, mut bound, mut profiler, box_pipe, solid, shapes.cube, BOX_OPAQUE, view)
+}
+
+/// The camera's panes of glass, blended over what is drawn. They write no depth, so what is drawn after them shows
+/// through.
+pub fn ShapeDraws.draw_glass(
+    s: ShapeDraws, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler,
+    shapes: Shapes,
+) {
+    s.glass.draw(mut core, mut pass, mut bound, mut profiler, .GlassMain, shapes.cube, 0)
+    s.sets.draw(mut core, mut pass, mut bound, mut profiler, .GlassMain, .GlassMain, shapes.cube, BOX_GLASS, 0)
+}
+
+/// Fingerprints what view `view` draws of them all, but for the sets' own changes ([[BoxSets.view_key]]).
+pub fn ShapeDraws.view_key(s: ShapeDraws, view: u64, mut key: ig.math.Fnv64) {
+    s.boxes.view_key(view, mut key)
+    s.spheres.view_key(view, mut key)
+    s.sets.view_key(view, mut key)
+}
+
+pub fn ShapeDraws.walk(s: ShapeDraws, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    for list in [s.boxes.buffer.buffer, s.glass.buffer.buffer, s.spheres.buffer.buffer] {
+        walk.buffer(gpu, .Frame, list)
+    }
+    s.sets.walk(mut walk, gpu)
+}

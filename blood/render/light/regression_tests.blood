@@ -1,0 +1,214 @@
+/// What light and air keep from frame to frame draws what working it out again draws: the Rust's regressions of the
+/// shadow cache, the baked ground and temporal anti-aliasing, on the stage of `stage_tests.blood`. Those of whole
+/// frames are in `kept_shadows_tests.blood`, `carried_tests.blood` and `temporal_tests.blood`.
+namespace ig.render
+
+priv fn gap_of(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+/// The mean difference of two pictures, in levels of 255.
+priv fn mean_apart(a: [u8], b: [u8]) -> f32 requires a.len() == b.len() {
+    let sum: u64 = 0
+    for i in 0..a.len() { sum += gap_of(a[i], b[i]).to_u64() }
+    sum.to_f32() / a.len().to_f32()
+}
+
+priv fn same_picture(a: [u8], b: [u8]) -> bool { a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len() }
+
+/// A frame drawn and read back.
+priv fn staged(mut g: Stage, s: LightShot, look: ShotLook) -> Vec<u8>
+    needs { ig.gpu.Driver } fails { std.NotFound } {
+    draw_stage(mut g, s, look)?
+    stage_picture(mut g)
+}
+
+priv fn shadow_shot(tile: u32, reach: f32) -> LightShot {
+    let s = light_shot("yard")
+    s.settings = Settings { shadows: true, shadow_resolution: tile, cascades: 4, ..shot_settings() }
+    s.lighting.shadow_distance = reach
+    s
+}
+
+/// The camera turns a little and stands again: the near cascades follow and are cached again, the far ones hold,
+/// while the crate moves where a held one covers.
+test "a held cascade keeps its cache while another refills" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = shadow_shot(128, 40.0)
+        let runs: Vec<Vec<Vec<u8>>> = []
+        let both: u64 = 0
+        for shadow_cache in [false, true] {
+            let g = open_stage(s, Switches { shadow_cache }, SHOT_SIZE)?
+            let pictures: Vec<Vec<u8>> = []
+            for k in 0..9 {
+                let look = ShotLook { eye: s.eye, to: s.to, time: 3.0 }
+                if k >= 3 { look.to.x += 0.03 }
+                look.crate = .Some(ig.math.vec3(k.to_f32() * 0.3 - 1.5, 0.25, -2.0))
+                pictures.push(staged(mut g, s, look)?)
+                let refills = false
+                let kept = false
+                for c in 0..4 {
+                    refills = refills || g.light.shadows.work.cascades[c] == .Refill
+                    kept = kept || g.light.shadows.work.cascades[c] is .Reuse(.Some(_))
+                }
+                if refills && kept { both += 1 }
+            }
+            close_stage(move g)
+            runs.push(pictures)
+        }
+        for k in 0..9 {
+            if !same_picture(runs[0][k], runs[1][k]) { std.r#test.fail_msg("frame ${k} with the shadows kept") }
+        }
+        assert both > 0
+    }
+}
+
+/// A cascade whose slice begins past `SWAY_SHADOWS` draws what sways as it stands, so it is kept; the nearest sway,
+/// and are drawn every frame.
+test "far cascades keep what sways in the wind" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = shadow_shot(64, 150.0)
+        s.settings.shadow_distance = 150.0
+        let g = open_stage(s, Switches { shadow_stagger: false }, SHOT_SIZE)?
+        for k in 0..5 {
+            draw_stage(mut g, s, .{ eye: s.eye, to: s.to, time: 3.0 + k.to_f32() * 0.1, sways: true })?
+            let rigid = g.light.shadows.rigid
+            assert rigid != 0 && rigid & 2 == 0
+            for c in 0..4 {
+                let still = rigid >> (CASCADE_SLOT + c).to_u32() & 1 != 0
+                assert g.views[CASCADE_SLOT + c].wind.x == (if still { 0.0f32 } else { 1.0 })
+                let work = g.light.shadows.work.cascades[c]
+                // (A cascade nothing moves in is drawn, then drawn into the cache, then left alone.)
+                if still && k > 1 { assert work == .Reuse(.None) } else { assert work != .Reuse(.None) }
+            }
+        }
+        close_stage(move g)
+    }
+}
+
+/// How crisp a square picture is at two pixels' scale, relative to its light.
+priv fn fine_detail(picture: [u8], side: u64) -> f32 {
+    let half = side / 2
+    let edges: f32 = 0.0
+    let light: f32 = 0.0
+    for y in half / 8..half - half / 8 {
+        for x in half / 8..half - half / 8 {
+            let c = pair_luma(picture, side, x, y)
+            let round = pair_luma(picture, side, x - 1, y) + pair_luma(picture, side, x + 1, y)
+            let above = pair_luma(picture, side, x, y - 1) + pair_luma(picture, side, x, y + 1)
+            edges += (4.0 * c - round - above).abs()
+            light += c
+        }
+    }
+    edges / light.max(1.0)
+}
+
+priv fn pair_luma(picture: [u8], side: u64, x: u64, y: u64) -> f32 {
+    let sum: f32 = 0.0
+    for (dx, dy) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] {
+        let i = ((y * 2 + dy) * side + x * 2 + dx) * 4
+        let (r, g, b) = (picture[i].to_f32(), picture[i + 1].to_f32(), picture[i + 2].to_f32())
+        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    sum * 0.25
+}
+
+/// The ground read from its bake is the ground worked out: the same colours and as crisp, once its windows have
+/// filled, after a walk and after a cut; and close to the eye, where it is worked out still, the very same pixels.
+test "ground read from its bake is the ground worked out" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = light_shot("land")
+        s.settings = Settings { msaa: false, ..s.settings }
+        let size = Size { width: 192, height: 192 }
+        let baked = open_stage(s, Switches {}, size)?
+        let plain = open_stage(s, Switches { ground_cache: false }, size)?
+        let down = ig.math.vec3(0.0, -0.35, -1.0)
+        let looks: Vec<(ig.math.Vec3, ig.math.Vec3, u64)> = [
+            (ig.math.vec3(0.0, 4.0, 12.0), down, 16)
+            (ig.math.vec3(-6.0, 16.0, -6.0), ig.math.vec3(0.0, -1.0, -0.1), 12)
+        ]
+        for step in 1..21 { looks.push((ig.math.vec3(0.0, 4.0, 12.0 - step.to_f32()), down, 1)) }
+        looks.push((ig.math.vec3(14.0, 5.0, -2.0), down, 1))
+        looks.push((ig.math.vec3(14.0, 5.0, -2.0), down, 14))
+        for i in 0..looks.len() {
+            let (eye, to, frames) = looks[i]
+            let look = ShotLook { eye, to, time: 3.0 }
+            for _ in 1..frames { draw_stage(mut baked, s, look)? }
+            let a = staged(mut baked, s, look)?
+            let b = staged(mut plain, s, look)?
+            let apart = mean_apart(a, b)
+            let crisp = fine_detail(a, 192) / fine_detail(b, 192)
+            if apart >= 2.0 || crisp < 0.8 || crisp > 1.25 {
+                std.r#test.fail_msg("look ${i}: ${apart} apart, ${crisp} of its detail")
+            }
+        }
+        // Your own feet.
+        let look = ShotLook { eye: ig.math.vec3(0.0, 1.7, 4.0), to: ig.math.vec3(0.0, -1.7, -0.6), time: 3.0 }
+        for _ in 0..14 { draw_stage(mut baked, s, look)? }
+        let own = staged(mut baked, s, look)?
+        let worked_out = staged(mut plain, s, look)?
+        assert same_picture(own, worked_out)
+        close_stage(move baked)
+        close_stage(move plain)
+    }
+}
+
+/// A cut (a jump of the camera, or one its caller announces) takes nothing from the frames before; a step does, and
+/// so does a frame of another render scale.
+test "a cut drops the history" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = light_shot("yard")
+        s.settings = Settings { temporal: true, ..s.settings }
+        let at = ShotLook { eye: s.eye, to: s.to, time: 3.0 }
+        let far = ShotLook { eye: s.eye.add(ig.math.vec3(40.0, 0.0, 30.0)), ..at }
+        let jump = ShotLook { eye: s.eye.add(ig.math.vec3(CUT_STEP_TEMPORAL + 1.0, 0.0, 0.0)), ..at }
+        let near = ShotLook { eye: s.eye.add(ig.math.vec3(0.4, 0.0, 0.0)), ..at }
+        let fresh = after_frames(s, far, at, false, 1.0)?
+        assert same_picture(after_frames(s, jump, at, false, 1.0)?, fresh)
+        assert same_picture(after_frames(s, near, at, true, 1.0)?, fresh)
+        assert !same_picture(after_frames(s, near, at, false, 1.0)?, fresh)
+        let fresh_scaled = after_frames(s, far, at, false, 0.8)?
+        assert !same_picture(after_frames(s, near, at, false, 0.8)?, fresh_scaled)
+    }
+}
+
+/// `at` after six frames of `before`, a cut announced or not, and drawn at another render scale.
+priv fn after_frames(s: LightShot, before: ShotLook, at: ShotLook, announced: bool, scale: f32) -> Vec<u8>
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs, std.r#test.Asserts } fails {
+    ig.gpu.Refused, std.NotFound
+} {
+    let g = open_stage(s, Switches {}, SHOT_SIZE)?
+    for _ in 0..6 { draw_stage(mut g, s, before)? }
+    if announced { g.light.temporal.cut() }
+    if scale != 1.0 { change_stage(mut g, Settings { render_scale: scale, ..s.settings }) }
+    let drawn = staged(mut g, s, at)?
+    close_stage(move g)
+    drawn
+}
+
+/// Off, nothing of temporal anti-aliasing is held; on and off again, no more is than before.
+test "off, temporal anti-aliasing holds nothing" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = light_shot("yard")
+        let g = open_stage(s, Switches {}, SHOT_SIZE)?
+        let look = ShotLook { eye: s.eye, to: s.to, time: 3.0 }
+        draw_stage(mut g, s, look)?
+        assert g.light.temporal.histories() is .None && g.light.temporal.work is .None
+        let off = light_footprint(g)
+        change_stage(mut g, Settings { temporal: true, ..s.settings })
+        draw_stage(mut g, s, look)?
+        assert g.light.temporal.histories() is .Some(_) && light_footprint(g) > off
+        change_stage(mut g, s.settings)
+        draw_stage(mut g, s, look)?
+        assert g.light.temporal.histories() is .None
+        assert light_footprint(g) == off
+        close_stage(move g)
+    }
+}
+
+/// The bytes light and air hold on the GPU.
+priv fn light_footprint(g: Stage) -> u64 {
+    let walk = MemoryWalk.new()
+    g.light.walk(mut walk, g.core.gpu)
+    let bytes: u64 = 0
+    for part in walk.memory.parts { bytes += part.texture_bytes + part.buffer_bytes }
+    bytes
+}

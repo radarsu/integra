@@ -1,0 +1,216 @@
+/// Water over a copy of the scene (`High`, `Settings.reflections`; water_high.wgsl, water_depth.wgsl): what is under
+/// the surface refracted and dimmed by its depth, what is over it traced in the scene's own picture.
+///
+/// The scene's pass ends before the water. Its colours are copied and its depths made into a pyramid of the nearest
+/// (`water depth`), the reflections are traced through that at half resolution or full (`water reflections`), and the
+/// scene's pass goes on with the wet band along the shore, the water and what is over it (`water`). The meshes are
+/// whoever's draws them: `encode` asks for each step's.
+namespace ig.render
+
+/// Levels of the depth pyramid, at most.
+priv const HIZ_LEVELS: u32 = 7
+/// Steps a ray takes at most, traced at half resolution or full; how far it goes and how thick what it meets is taken
+/// to be, metres.
+priv const TRACE_STEPS_HALF: f32 = 48.0
+priv const TRACE_STEPS_FULL: f32 = 72.0
+priv const TRACE_DISTANCE: f32 = 300.0
+priv const TRACE_THICKNESS: f32 = 0.6
+/// How far up the shore the wet band is drawn, metres.
+priv const BAND_REACH: f32 = 6.0
+
+/// `Water` in water_high.wgsl.
+@derive(Copy, ig.gpu.Packed)
+priv struct WaterUniform {
+    absorption: ig.math.Vec4
+    scattering: ig.math.Vec4
+    waves: ig.math.Vec4
+    shore: ig.math.Vec4
+    trace: ig.math.Vec4
+    size: ig.math.Vec4
+}
+
+/// What of the water a pass asks for.
+@derive(Copy, Eq, Show)
+pub enum WaterStep {
+    /// The surface, each pixel tracing its reflection.
+    Trace
+    /// The wet band along the shore, blended; the surface; the falls that pour into it.
+    Band, Surface, Falls
+    /// What is over it: glass, soft things, what falls.
+    Over
+}
+
+pub struct Water {
+    /// This frame has water over its copy: the scene's pass ends before it.
+    drawn: bool = false
+    priv block: UniformBuffer
+    priv targets: Option<WaterTargets> = .None
+    /// Makes the pyramid's levels but the first, each from the one before.
+    priv levels: Vec<(ig.gpu.BindGroup, Size)> = []
+    priv held: Held = Held {}
+}
+
+@derive(Copy)
+priv struct WaterTargets {
+    size: Size
+    /// Of the reflections.
+    traced: Size
+    copy: Tex
+    reflections: Tex
+    depth: Tex
+    multisampled: bool
+    first: ig.gpu.BindGroup
+    /// The water's group 1 while its reflections are traced, and once they are.
+    tracing: ig.gpu.BindGroup
+    shading: ig.gpu.BindGroup
+}
+
+pub fn Water.new(mut core: Core) -> Water {
+    Water { block: UniformBuffer.new(mut core, "water", ig.gpu.Packed.size<WaterUniform>()) }
+}
+
+/// Makes what it draws into for the scene's targets, where the settings trace reflections.
+pub fn Water.resize(mut w: Water, mut core: Core, uniforms: Uniforms, targets: Targets) {
+    w.held.release(mut core)
+    w.levels.clear()
+    w.targets = .None
+    w.drawn = false
+    let s = core.settings
+    if !core.is_high() || s.reflections == .Off { return }
+    let size = Size { width: std.num.max(targets.size.width, 1), height: std.num.max(targets.size.height, 1) }
+    let count = std.num.min(HIZ_LEVELS, level_count(size))
+    let pyramid_usage = ig.gpu.TextureUsage.STORAGE_BINDING | ig.gpu.TextureUsage.TEXTURE_BINDING
+    let pyramid = w.held.texture(mut core, .{
+        label: "water depth pyramid", width: size.width, height: size.height, mips: count, format: PYRAMID_FORMAT
+        usage: pyramid_usage
+    })
+    let above = pyramid_level(mut w.held, mut core, pyramid.texture, 0)
+    let entries: Vec<ig.gpu.BindEntry> = []
+    entries.push(.{ binding: 0, resource: uniforms.views.buffer.range(0, ig.gpu.Packed.size<ViewUniform>()) })
+    entries.push(targets.depth.at(1))
+    entries.push(view_at(2, above))
+    // Over a multisampled scene, each pixel's farthest sample too.
+    let multisampled = targets.samples > 1
+    let farthest = above
+    if multisampled {
+        farthest = w.held.texture(mut core, .{
+            label: "water depth farthest", width: size.width, height: size.height, format: PYRAMID_FORMAT
+            usage: pyramid_usage
+        }).view
+        entries.push(view_at(5, farthest))
+    }
+    let first = w.held.group(mut core, "water depth", if multisampled { .WaterDepthMsaa } else { .WaterDepth }, entries)
+    for i in 1..count {
+        let below = pyramid_level(mut w.held, mut core, pyramid.texture, i)
+        let group = w.held.group(mut core, "water depth pyramid", .WaterPyramid, [view_at(3, above), view_at(4, below)])
+        w.levels.push((group, Size {
+            width: std.num.max(size.width >> i, 1), height: std.num.max(size.height >> i, 1)
+        }))
+        above = below
+    }
+    let copy = w.held.texture(mut core, .{
+        label: "water scene copy", width: size.width, height: size.height, format: core.caps.hdr
+        usage: ig.gpu.TextureUsage.COPY_DST | ig.gpu.TextureUsage.TEXTURE_BINDING
+    })
+    let traced = if s.reflections == .Full { size } else { size.half() }
+    let reflections = w.held.target(mut core, "water reflections", traced, FLOAT_FORMAT)
+    let depth = w.held.texture(mut core, .{
+        label: "water reflections depth", width: traced.width, height: traced.height, format: DEPTH_FORMAT
+        usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT
+    })
+    // (What traces them cannot read them.)
+    let nothing = w.held.texture(mut core, .{
+        label: "water reflections stand-in", width: 1, format: FLOAT_FORMAT, usage: ig.gpu.TextureUsage.TEXTURE_BINDING
+    })
+    let read = [
+        buffer_at(0, w.block.buffer), pyramid.at(1), copy.at(2), sampler_of(4, core.samplers.linear)
+        view_at(5, farthest)
+    ]
+    w.targets = .Some(WaterTargets {
+        size, traced, copy, reflections, depth, multisampled, first
+        tracing: w.held.group(mut core, "water", .Water, [read[0], read[1], read[2], nothing.at(3), read[3], read[4]])
+        shading: w.held.group(mut core, "water", .Water, [
+            read[0], read[1], read[2], reflections.at(3), read[3], read[4]
+        ])
+    })
+}
+
+priv fn pyramid_level(mut held: Held, mut core: Core, pyramid: ig.gpu.Texture, base_mip: u32) -> ig.gpu.TextureView {
+    held.view(mut core, pyramid, .{ base_mip, mips: .Some(1) })
+}
+
+/// Decides whether a frame draws its water over the scene's copy: `seen` says there is some in view.
+pub fn Water.prepare(mut w: Water, mut core: Core, optics: WaterOptics, seen: bool) {
+    w.drawn = false
+    let t = w.targets ?? return
+    if !seen { return }
+    for pipe in [Pipe.WaterTrace, Pipe.WaterBand, Pipe.WaterScreen] { if !core.has(pipe) { return } }
+    w.drawn = true
+    let o = optics
+    let steps = if core.settings.reflections == .Full { TRACE_STEPS_FULL } else { TRACE_STEPS_HALF }
+    w.block.write(mut core, 0, WaterUniform {
+        absorption: extended(o.absorption.max(ig.math.Vec3.ZERO), o.refraction.max(0.0))
+        scattering: extended(o.scattering.max(ig.math.Vec3.ZERO), o.caustics.max(0.0))
+        waves: vec4(o.swell.max(0.0), o.swell_length.max(0.5), o.ripples.max(0.0), o.foam.clamp(0.0, 1.0))
+        shore: vec4(o.wet_height.max(0.0), o.wet_darkening.clamp(0.0, 1.0), BAND_REACH, o.foam_reach.max(0.0))
+        trace: vec4(w.levels.len().to_f32(), steps, TRACE_DISTANCE, TRACE_THICKNESS)
+        size: vec4(t.size.width.to_f32(), t.size.height.to_f32(), t.traced.width.to_f32(), t.traced.height.to_f32())
+    })
+}
+
+/// Draws it over what the scene's pass drew. `scene` is group 0; `draw` draws the meshes of a step, with the water's
+/// group 1 set, and what is over the water. `later`: what comes after reads the scene's samples and its depth.
+pub fn Water.encode(
+    w: Water, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
+    scene: ig.gpu.BindGroup, later: WaterLater,
+    draw: |mut Core, mut Profiler, mut ig.gpu.RenderPass, WaterStep| -> (),
+) {
+    let t = w.targets ?? return
+    if !w.drawn { return }
+    encoder.copy_texture(.{ texture: targets.hdr.texture }, .{ texture: t.copy.texture }, .{
+        width: t.size.width, height: t.size.height
+    })
+    let make_first = core.kernel(if t.multisampled { .WaterDepthMsaa } else { .WaterDepth })
+    let make_level = core.kernel(.WaterPyramid)
+    let depths = encoder.compute_pass(.{ label: "water depth", timestamps: profiler.pass("water depth") })
+    depths.set_pipeline(make_first)
+    depths.set_bind_group(0, t.first)
+    depths.dispatch(div_up(t.size.width, 8), div_up(t.size.height, 8))
+    depths.set_pipeline(make_level)
+    for (group, size) in w.levels {
+        depths.set_bind_group(0, group)
+        depths.dispatch(div_up(size.width, 8), div_up(size.height, 8))
+    }
+    depths.end(mut encoder)
+
+    let trace = encoder.render_pass(.{
+        label: "water reflections", timestamps: profiler.pass("water reflections")
+        // (Its alpha says how sure a trace is: below 0, there was none.)
+        color: [.{ view: t.reflections.view, load: .Clear(.{ a: -1.0 }) }]
+        depth: .Some(.{ view: t.depth.view, load: .Clear(DEPTH_CLEAR), store: false })
+    })
+    trace.set_bind_group_at(0, scene, [view_offset(0)])
+    trace.set_bind_group(1, t.tracing)
+    draw(mut core, mut profiler, mut trace, .Trace)
+    trace.end(mut encoder)
+
+    let pass = encoder.render_pass(.{
+        label: "water", color: [targets.scene_color(.Load, later.samples)], timestamps: profiler.pass("water")
+        depth: .Some(.{ view: targets.depth.view, load: .Load, store: later.depth })
+    })
+    pass.set_bind_group_at(0, scene, [view_offset(0)])
+    pass.set_bind_group(1, t.shading)
+    for step in [WaterStep.Band, WaterStep.Surface, WaterStep.Falls, WaterStep.Over] {
+        draw(mut core, mut profiler, mut pass, step)
+    }
+    pass.end(mut encoder)
+}
+
+/// What of the scene is read after its last pass: a multisampled picture's samples, and the depth.
+@derive(Copy)
+pub struct WaterLater { samples: bool = false, depth: bool = false }
+
+pub fn Water.walk(w: Water, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    w.held.walk(mut walk, gpu, .Targets)
+    walk.buffer(gpu, .Frame, w.block.buffer)
+}

@@ -1,0 +1,112 @@
+/// What the simulation counts of its writes, and what the keeper does with them.
+namespace ig.server
+
+priv fn a_tick() -> Vec<(str, ig.host.JournalTick)> { [("square", ig.host.JournalTick.of(ig.kernel.TickInput.new<ig.toy.Press>(1), ig.kernel.StateHash {}))] }
+
+test "offered writes wait for room, and none is counted twice" {
+    let s = Saves {}
+    for _ in 0..SAVE_QUEUE {
+        assert s.has_room()
+        s.send(.Flush { name: "square" })
+    }
+    assert !s.has_room()
+    // The journal goes all the same.
+    s.journal(a_tick(), 0)?
+    assert s.taken == SAVE_QUEUE + 1
+    s.heard(.Wrote(1))
+    assert s.has_room() && s.written == 1
+    s.heard(.Trouble { up_to: SAVE_QUEUE + 1, said: "one line is lost" })
+    assert s.written == s.taken && s.failed is .None
+    s.heard(.Failed("the disk is gone"))
+    assert s.failed == .Some("the disk is gone")
+}
+
+test "a journal that falls too far behind stops the server" {
+    let s = Saves {}
+    s.journal(a_tick(), 0)?
+    s.journal(a_tick(), JOURNAL_BACKLOG - 1)?
+    assert (try s.journal(a_tick(), JOURNAL_BACKLOG)) is .Err(_)
+    // Nothing to write is never late.
+    s.journal([], JOURNAL_BACKLOG * 2)?
+    // Once the oldest is written the next one's age counts.
+    s.heard(.Wrote(1))
+    s.journal(a_tick(), JOURNAL_BACKLOG)?
+    assert (try s.journal(a_tick(), JOURNAL_BACKLOG * 2)) is .Err(_)
+}
+
+test "what the keeper is handed for a partition nobody began ends it, and a line it cannot write does not" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        provide { ig.host.Backend.Local("/worlds") } {
+            let k = Keeper.new()
+            assert (try k.write(.Ticks(a_tick()))) is .Err(_)
+            assert k.write(.Append { path: "/no/such/place/x.jsonl", line: "{}" })? is .Trouble { up_to: 1, .. }
+            std.sys.Fs.make_dir_all("/runs")?
+            assert k.write(.Append { path: "/runs/x.jsonl", line: "{\"a\":1}" })? is .Wrote(2)
+            assert k.write(.Append { path: "/runs/x.jsonl", line: "{\"a\":2}" })? is .Wrote(3)
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("/runs/x.jsonl")?) == "{\"a\":1}\n{\"a\":2}\n"
+        }
+    }
+}
+
+/// `game`'s world as it starts, saved in the backend as partition `name` under epoch `epoch`.
+priv fn save_one(game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>, name: str, epoch: u64)
+    needs { ig.host.Backend, std.sys.Fs, std.sys.Clock } fails { SaveFailed, ig.kernel.BadStart } {
+    let w = game.start(.Some(ig.toy.LEVEL), 1)?
+    let under = ig.kernel.Epoch { raw: epoch }
+    let kept = ig.host.Kept.new()
+    let stored = ig.host.Stored.of(game, w, ig.host.Build {}, .Some(ig.toy.LEVEL), under, mut kept, 0)
+    let k = Keeper.new()
+    let _ = k.write(.Begin { name: name.clone(), store: ig.host.Store.new(name, under), stored })?
+}
+
+test "worlds another game, schema or layout of the store saved are found before any is loaded" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            let game = ig.toy.toy()?
+            let schema = game.layout.fingerprint
+            assert unfit_world(game.name, schema) is .None
+            save_one(game, "square", 3)?
+            save_one(game, "dojo", 7)?
+            assert unfit_world(game.name, schema) is .None
+            assert unfit_world("village", schema) == .Some("`dojo` is a world of `${game.name}`")
+            assert unfit_world(game.name, schema + 1) == .Some("`dojo` was saved with another schema")
+            // Another build of the store.
+            let meta = [key.clone() for key in ig.host.Backend.list("square/")? if key.ends_with("meta.json")]
+            assert meta.len() == 1
+            let text = std.text.from_utf8_lossy(ig.host.Backend.get(meta[0])? ?? [])
+            ig.host.Backend.put(meta[0], std.bytes.of_str(std.text.replace(text, "\"format\": ", "\"format\": 9")))?
+            let why = unfit_world(game.name, schema) ?? ""
+            assert why.starts_with("`square`: ") && why.contains("store format 93, this build reads 3")
+            // One saved before there were epochs; and once everything is erased nothing is in the way.
+            ig.host.Backend.put(meta[0], std.bytes.of_str(text))?
+            ig.host.Backend.put("attic/meta.json", std.bytes.of_str(text))?
+            assert unfit_world(game.name, schema) == .Some("`attic` is stored in a layout this build does not read")
+            // A first save that was cut short is none.
+            ig.host.Backend.delete("attic/meta.json")?
+            assert unfit_world(game.name, schema) is .None
+            erase_worlds()?
+            assert unfit_world("village", schema) is .None
+        }
+    }
+}
+
+test "a session's lines are kept from the first, though nothing is hosted yet" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { ig.host.Backend.Local("worlds") } {
+            make_record_dir("runs/session-1")?
+            let r = Yard.new([], RealmConfig { record: .Some("runs/session-1") })?
+            r.realm.note_telemetry()
+            r.realm.note_telemetry()
+            for save in move std.mem.take(mut r.realm.saves.out) { assert r.keeper.write(save)? is .Wrote(_) }
+            for file in [RULES_FILE, TELEMETRY_FILE] {
+                let text = std.text.from_utf8_lossy(std.sys.Fs.read("runs/session-1/$file")?)
+                assert std.text.ends_with(text, "}\n") && [line.clone() for line in text.split("\n")].len() == 3
+            }
+            r.stop()?
+            // Nowhere to write is said at the start, not every window.
+            std.sys.Fs.write("in-the-way", [1u8])?
+            let refused = try make_record_dir("in-the-way/session-2")
+            assert refused is .Err(why) && why.why.starts_with("cannot record to in-the-way/session-2: ")
+        }
+    }
+}

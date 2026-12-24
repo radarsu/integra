@@ -1,0 +1,145 @@
+namespace ig.protocol
+
+/// A drawn world, and the states a server makes of it.
+priv struct Story { r: ig.math.Rng, toy: Toy, encoder: StateEncoder, snapshots: Vec<Vec<u8>> }
+
+priv fn story_new(seed: u64, move encoder: StateEncoder) -> Story {
+    let r = ig.math.Rng.seeded(seed)
+    let toy = toy_new(mut r, 40)
+    Story { r, toy, encoder, snapshots: [] }
+}
+
+/// The next state's message.
+priv fn story_next(mut s: Story) -> Vec<u8> {
+    toy_step(mut s.toy, mut s.r)
+    s.snapshots.push(toy_snapshot(s.toy).0.clone())
+    let i = s.snapshots.len()
+    let (cut, out) = (Cut.new(s.snapshots[i - 1].clone()), Vec.new<u8>())
+    s.encoder.encode_cut(mut cut, Head { ack: i.to_u32() }, [i.to_u8()], mut out)
+    out
+}
+
+priv fn base_of(bytes: [u8]) -> Option<u64> fails { DecodeError } {
+    let .Update(update) = decode<ServerMsg>(bytes)? else { fail DecodeError { why: "no state" } }
+    update.base
+}
+
+test "only the first state and the one after a reset go whole" {
+    let s = story_new(3, StateEncoder.new(.Sent, .None))
+    for i in 0..400 {
+        if i == 300 { s.encoder.reset() }
+        assert base_of(story_next(mut s))? is .None == (i == 0 || i == 300)
+    }
+}
+
+test "an acknowledged baseline outlives the states sent after it" {
+    let (decoder, nodes) = (StateDecoder {}, ig.kernel.Nodes.new())
+    let s = story_new(8, StateEncoder.new(.Acknowledged, .None))
+    for i in 0..3 * BASELINES {
+        let bytes = story_next(mut s)
+        assert base_of(bytes)? == (if i == 0 { .None } else { .Some(1) })
+        let came = decoder.accept(decode<ServerMsg>(bytes)?, mut nodes)?
+        assert came is .Some(.State(state)) && state.snapshot == s.snapshots[i]
+        if i == 0 { s.encoder.acknowledge(1) }
+    }
+    // Of a state no longer kept, or never encoded, it comes too late or means nothing.
+    s.encoder.acknowledge(2)
+    s.encoder.acknowledge(10_000)
+    assert s.encoder.acknowledged_id() == 1
+    s.encoder.acknowledge(3 * BASELINES)
+    let bytes = story_next(mut s)
+    assert base_of(bytes)? == .Some(3 * BASELINES) && s.encoder.next_id() == 3 * BASELINES + 2
+    assert decoder.accept(decode<ServerMsg>(bytes)?, mut nodes)? is .Some(.State(_))
+}
+
+test "each signal is handed on once and in order, whatever states carried it" {
+    let (s, decoder, nodes) = (story_new(5, StateEncoder.new(.Acknowledged)), StateDecoder {}, ig.kernel.Nodes.new())
+    let heard: Vec<u8> = []
+    for i in 1..200u64 {
+        let bytes = story_next(mut s)
+        if s.r.below(3) == 0 && i < 199 { continue }
+        let .Some(.State(state)) = decoder.accept(decode<ServerMsg>(bytes)?, mut nodes)? else { assert false; return }
+        heard.push_bytes(state.signals)
+        if s.r.below(3) > 0 { s.encoder.acknowledge(i) }
+    }
+    assert heard == [i.to_u8() for i in 1..200]
+}
+
+test "a state is written from its parts as the message it is" {
+    let (encoder, expected): (StateEncoder, Vec<Said>) = (StateEncoder.new(.Acknowledged, .None), [])
+    for tick in 0u32..5 {
+        let snapshot = Vec.filled(20 + tick.to_u64(), tick.to_u8())
+        let signals = Vec.filled(tick.to_u64() % 3, tick.to_u8())
+        let head = Head { ack: tick, queued: 7, buffered_ms: 2.5, travel: Travel { held_ms: 0.25, link_ms: 9.0 } }
+        let (cut, bytes, id) = (Cut.new(snapshot.clone()), Vec.new<u8>(), tick.to_u64() + 1)
+        encoder.encode_cut(mut cut, head, signals, mut bytes)
+        if signals.len() > 0 { expected.push(Said { state: id, bytes: Bytes { raw: signals } }) }
+        let update = StateUpdate {
+            id, base: .None, ack: tick, asked: 0, queued: 7, buffered_ms: 2.5, travel: head.travel, compression: .None,
+            payload: Bytes { raw: snapshot }, signals: expected.clone(),
+        }
+        assert bytes == encode(ServerMsg.Update(update))
+    }
+}
+
+test "weights say which column and entity the bytes are for" {
+    let r = ig.math.Rng.seeded(1)
+    let (toy, encoder, weights) = (toy_new(mut r, 50), StateEncoder.new(.Sent, .None), Weights { by_entity: true })
+    let (cut, bytes) = (Cut.new(move toy_snapshot(toy).0), Vec.new<u8>())
+    assert cut.column_names() == ["a", "toy.Placed", "toy.Pose", "toy.Mark"]
+    encoder.encode_weighed(mut cut, Head {}, [], mut bytes, mut weights)
+    assert weights.full && weights.literal() == weights.snapshot && weights.wire == bytes.len()
+
+    let (row, changed) = (7u64, toy.columns[1].ids[7])
+    toy.columns[1].values[row * 24 + 3] = toy.columns[1].values[row * 24 + 3].wrapping_add(1)
+    let cut = Cut.new(move toy_snapshot(toy).0)
+    encoder.encode_weighed(mut cut, Head {}, [], mut bytes, mut weights)
+    assert !weights.full && weights.payload < weights.snapshot
+    assert weights.columns[1].literal == 1 && weights.columns[0].literal + weights.columns[2].literal == 0
+    assert weights.entities == [(ig.kernel.EntityId { raw: changed }, 1u64)]
+}
+
+test "marks that do not fit their snapshot are let go" {
+    let r = ig.math.Rng.seeded(2)
+    let (snapshot, marks) = toy_snapshot(toy_new(mut r, 9))
+    let names = Cut.new(snapshot.clone()).column_names()
+    let (short, past, unordered) = (marks.clone(), marks.clone(), marks.clone())
+    let _ = short.try_pop()
+    past[4].end += 1
+    unordered[1].end = unordered[0].end
+    for wrong in [marks.clone(), [], short, past, unordered] {
+        let cut = Cut.marked(snapshot.clone(), wrong.clone())
+        assert cut.columns() == 4 && cut.column_names() == names && cut.schema() == 0x1234_5678_9ABC_DEF0
+        assert (cut.marks == marks) == (wrong == marks)
+    }
+    let none = Cut.marked(std.bytes.of_str("not a snapshot"), marks)
+    assert none.columns() == 0 && none.schema() == 0 && none.snapshot() == std.bytes.of_str("not a snapshot")
+}
+
+/// Encoding once warm, in storage kept.
+@budget(max_heap_allocs: 0)
+priv fn encode_warm(mut e: StateEncoder, mut cut: Cut, mut out: Vec<u8>) {
+    out.clear()
+    e.encode_cut(mut cut, Head {}, [1, 2, 3], mut out)
+}
+
+test "a state costs a warm encoder no allocation" {
+    let r = ig.math.Rng.seeded(9)
+    let (toy, encoder, cut, out) = (toy_new(mut r, 500), StateEncoder.new(.Acknowledged), Cut {}, Vec.new<u8>())
+    for i in 0..60u64 {
+        toy_touch(mut toy, mut r, 1, 4)
+        let (snapshot, marks) = toy_snapshot(toy)
+        if cut.snapshot.cap() < snapshot.len() { cut.snapshot.reserve(snapshot.len() * 2) }
+        cut.snapshot.push_bytes(snapshot)
+        cut.marks.clear()
+        for m in marks { cut.marks.push(m) }
+        if i < 40 {
+            out.clear()
+            encoder.encode_cut(mut cut, Head {}, [1, 2, 3], mut out)
+        } else {
+            encode_warm(mut encoder, mut cut, mut out)
+        }
+        assert out.len() > 0
+        encoder.acknowledge(encoder.next_id() - 1)
+    }
+}

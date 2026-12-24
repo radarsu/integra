@@ -1,0 +1,601 @@
+/// The rig: the camera fitted into the room around the figure it follows, eased over the frames.
+/// `camera.blood` says what it does and why.
+namespace ig.camera
+
+/// The look point's height over the figure's centre when it is cramped: about its eyes (the shoulder
+/// offset keeps its head off the crosshair), so with the camera close behind it, the figure is in the
+/// picture down to its waist.
+pub const CLOSE_LOOK_HEIGHT: f32 = 0.75
+/// How far the look point moves out over a shoulder when it is cramped, metres...
+pub const SHOULDER: f32 = 0.65
+/// ...at most: with the camera close behind the figure, no further than puts it this share of the way from
+/// the picture's middle to its edge.
+priv const SHOULDER_IN_PICTURE: f32 = 0.45
+/// The lowest the look point comes, over the figure's centre: its shoulders (looking down in a room whose
+/// ceiling leaves the boom no room to rise).
+pub const LOWEST_LOOK_HEIGHT: f32 = 0.45
+/// How far below the figure's centre to look for room, in metres. Under an eave on a climb the boom also
+/// needs clearance for the near plane and its rise towards the eye.
+priv const UNDER: f32 = 0.6
+/// The figure's chest, over its centre, and how far down the picture (a share of its half height) it may
+/// be, at most, with the camera close behind it.
+priv const CHEST: f32 = 0.3
+priv const CHEST_IN_PICTURE: f32 = 0.8
+/// How long the boom may be behind the figure, at most, before it counts as cramped (fully at the first,
+/// not at all at the second), metres.
+priv const CRAMPED: f32 = 1.4
+priv const ROOMY: f32 = 4.0
+/// How much lower than in the open the ceiling holds the look point before that counts as cramped (not at
+/// all at the first, fully at the second), metres.
+priv const HIGH_ENOUGH: f32 = 0.1
+priv const TOO_LOW: f32 = 0.6
+/// A boom at least this share of the longest a look point could have, less the second (metres; none of them
+/// is long: it keeps the height it would rather have) is as good.
+priv const AS_LONG: f32 = 0.85
+priv const AS_LONG_LESS: f32 = 0.05
+
+/// How far ahead (seconds of the figure's motion) the look point watches for a ceiling.
+priv const CEILING_AHEAD: f32 = 0.3
+/// How far ahead (seconds of the figure's motion and of the view's turning) the boom watches for walls.
+priv const BOOM_AHEAD: f32 = 0.15
+/// How far ahead (seconds of the figure's motion) the look point lines the boom up with a doorway, so it has
+/// moved over before the figure is in it.
+priv const DOOR_AHEAD: f32 = 0.25
+/// After closing in, how long the boom holds before it opens out again, and how long opening out takes,
+/// seconds (the easing times: critically damped, about the time to settle most of the way)...
+priv const HOLD: f32 = 0.12
+priv const OPEN_OUT: f32 = 0.22
+/// ...and those of a boom shorter than [[CRAMPED]].
+priv const CLOSE_HOLD: f32 = 0.05
+priv const CLOSE_OPEN_OUT: f32 = 0.15
+priv const CLOSE_IN: f32 = 0.08
+priv const DUCK_DOWN: f32 = 0.1
+priv const DUCK_UP: f32 = 0.2
+priv const SHOULDER_EASE: f32 = 0.15
+/// Changes smaller than this do not start another collision recovery, metres.
+priv const RECOVER_EPS: f32 = 0.01
+/// How quickly the motion and the turning the rig watches are smoothed, seconds.
+priv const WATCH: f32 = 0.06
+/// An eased value this near its goal (metres, or a share for the indoor framing) and moving slower than the
+/// second (per second) is put on it: a spring's tail settles at once rather than creeping on unseen, so
+/// letting go of the controls leaves a still view.
+priv const SETTLED: f32 = 1e-3
+priv const SETTLED_RATE: f32 = 0.01
+/// A focus that moved further than this in a frame was put somewhere (a teleport, a respawn, a new map): the
+/// camera is placed there at once, not eased over, metres.
+priv const JUMP: f32 = 4.0
+/// A camera nearer the figure's surface than this sees little but the figure (its shoulders fill the
+/// picture's width there): the figure is left out, metres...
+pub const TOO_CLOSE: f32 = 0.35
+/// ...and drawn again only once the camera is this much further off, so it does not blink in and out as the
+/// camera hovers at the edge, metres.
+priv const TOO_CLOSE_EASE: f32 = 0.1
+/// A figure covering this share of the picture or more fills it (its dark clothes and hair, a black screen):
+/// it is left out ([[Figure.coverage]])...
+pub const FILLED: f32 = 0.3
+/// ...and drawn again only once it covers less than this, so it does not blink in and out.
+pub const STILL_FILLED: f32 = 0.22
+/// The nearest the look point ever is to the eye, metres: a camera looking at its own eye has no direction
+/// (the picture is drawn through a view that collapses everything: one black frame), and one looking at a
+/// point a hair away gets its direction from the rounding of coordinates a hundred metres out (the view
+/// shakes).
+pub const LOOK_APART: f32 = 0.1
+
+/// How far indoors takes the look point towards the cramped framing (0 none, 1 all of it): lower and over a
+/// shoulder, the way an indoor camera frames a figure.
+priv const INDOOR_FRAMING: f32 = 0.6
+/// Easing times of the indoor framing, going in and coming out, seconds.
+priv const INDOOR_IN: f32 = 0.2
+priv const INDOOR_OUT: f32 = 0.6
+
+/// How a frame comes to what it aims for.
+@derive(Copy)
+priv enum Pace {
+    /// Between frames: as the rig stands.
+    Held
+    /// Placed afresh.
+    AtOnce
+    /// Eased over a frame of `dt` seconds.
+    Over { dt: f32 }
+}
+
+/// `change` over the frame, per second; none for one placed afresh or that took no time.
+priv fn per_second(change: ig.math.Vec3, pace: Pace) -> ig.math.Vec3 {
+    match pace {
+        .Over(dt) if dt > 1e-4 => change.scale(1.0 / dt),
+        _ => ig.math.Vec3.ZERO,
+    }
+}
+
+/// A value eased towards a goal, critically damped (`ig.math.Spring`): it never passes the goal, and once
+/// within [[SETTLED]] of it it is put on it, so a view whose goals stopped moving is still.
+@derive(Copy, Eq, Default, Show)
+struct Eased { value: f32 = 0.0, rate: f32 = 0.0 }
+
+/// `dt` seconds towards `goal`, settling in about `time`: a critically damped spring of `2 / time` radians a
+/// second, its displacement the distance to the goal.
+priv fn Eased.toward(mut e: Eased, goal: f32, time: f32, dt: f32) {
+    if dt <= 0.0 { return }
+    let spring = ig.math.Spring.new(2.0 / (time.max(1e-3) * std.f32.TAU), 1.0).moving(e.value - goal, e.rate)
+    spring.update(dt)
+    let value = goal + spring.value
+    let passed = (goal > e.value) == (value > goal)
+    let settled = (value - goal).abs() < SETTLED && spring.velocity.abs() < SETTLED_RATE
+    e = if passed || settled { Eased { value: goal } } else { Eased { value, rate: spring.velocity } }
+}
+
+/// The value this frame, on its way to `goal` in `rising` going up and `falling` going down.
+priv fn Eased.follow(mut e: Eased, goal: f32, rising: f32, falling: f32, pace: Pace) -> f32 {
+    match pace {
+        .Held => {},
+        .AtOnce => { e = Eased { value: goal } },
+        .Over(dt) => e.toward(goal, if goal > e.value { rising } else { falling }, dt),
+    }
+    e.value
+}
+
+/// The camera a game places for open air: where it stands, and the look point.
+@derive(Copy, Eq, Show)
+pub struct Ideal { pub eye: ig.math.Vec3, pub target: ig.math.Vec3 }
+
+/// Where the camera stands and what it looks through.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub eye: ig.math.Vec3
+    /// The look point: the eye looks along the line to it, as the open-air camera did. Never nearer the eye
+    /// than [[LOOK_APART]] (with no room for the boom, it is ahead of the eye).
+    pub target: ig.math.Vec3
+    /// The eye is in or against the figure it follows: draw the picture without it.
+    pub hide_body: bool = false
+}
+
+/// The camera fitted into the room around the figure it follows, eased over the frames. One per view;
+/// [[Rig.update]] once a frame places the drawn camera, [[Rig.place]] places it for any other aim (a target
+/// lock's search, a shot aimed between frames) as things stand. A fresh `Rig {}` places its first frame at
+/// once.
+@derive(Copy, Eq, Default, Show)
+pub struct Rig {
+    priv primed: bool = false
+    /// The eased boom distance before this frame's collision limit, metres. Independent of changes to the
+    /// outdoor distance.
+    priv distance: Eased = Eased {}
+    /// The requested outdoor distance last frame, to follow its shaping freely in open air.
+    priv last_length: f32 = 0.0
+    /// How cramped it is around the figure: 0 open, 1 tight.
+    priv cramped: f32 = 0.0
+    /// How far indoors the figure is: 0 in the open, 1 in a room (between, before a doorway).
+    priv indoor: Eased = Eased {}
+    /// The boom indoors in the room the figure is in or was last before, metres.
+    priv room_boom: f32 = 0.0
+    /// Share of the forward framing eased back over the figure on an outside wall.
+    priv wall_pull: Eased = Eased {}
+    /// How far below its open-air height the look point is, metres.
+    priv duck: Eased = Eased {}
+    /// The look point's offset to the right of the view, metres (negative: to the left).
+    priv shoulder: Eased = Eased {}
+    /// Which shoulder: 1 the right, -1 the left.
+    priv side: f32 = 1.0
+    /// Seconds of sustained room to open the boom.
+    priv clear_for: f32 = 0.0
+    priv last_focus: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The open-air boom last frame: from the look point to the eye.
+    priv last_boom: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The figure's motion, and the view's turning (the change of the open-air boom, its direction and its
+    /// length), per second.
+    priv motion: ig.math.Vec3 = ig.math.Vec3.ZERO
+    priv turning: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The way the figure stood last frame.
+    priv up: ig.math.Vec3 = ig.math.Vec3.UP
+    /// Whether the figure was left out last frame.
+    priv hidden: bool = false
+}
+
+/// The camera for a figure centred at `focus` (standing as it stood at the last [[Rig.update]]), whose
+/// open-air camera would be `ideal`, as the rig stands (nothing eased): what a target lock and shots aimed
+/// between frames use.
+pub fn Rig.place<S: Surroundings>(rig: Rig, space: S, focus: ig.math.Vec3, ideal: Ideal, lens: Lens) -> Placement {
+    let aside = rig
+    aside.solve(space, focus, rig.up, ideal, lens, .None)
+}
+
+/// One frame of `dt` seconds for a figure centred at `focus` standing `up` (a unit vector: upright, or out of
+/// the wall it walks on; zero, as for a figure not yet standing, is upright): ease towards what the room allows
+/// now, and place the camera.
+pub fn Rig.update<S: Surroundings>(
+    mut rig: Rig,
+    dt: f32,
+    space: S,
+    focus: ig.math.Vec3,
+    up: ig.math.Vec3,
+    ideal: Ideal,
+    lens: Lens,
+) -> Placement {
+    rig.solve(space, focus, if up == ig.math.Vec3.ZERO { ig.math.Vec3.UP } else { up }, ideal, lens, .Some(dt))
+}
+
+/// The figure as this frame frames it.
+@derive(Copy)
+priv struct Shot {
+    lens: Lens
+    figure: Figure
+    focus: ig.math.Vec3
+    up: ig.math.Vec3
+    /// The look point's foot: where the open camera puts it, level with where the chain starts.
+    foot: ig.math.Vec3
+    line: Line
+}
+
+/// The look point at `height` over its foot: under it (negative) only as far as there is room.
+priv fn Shot.at<S: Surroundings>(s: Shot, space: S, height: f32) -> ig.math.Vec3 {
+    let down = ig.math.Vec3.UP.neg()
+    let rise = if height >= 0.0 { height } else { -space.sweep(s.foot, down, -height, s.line.radius, true) }
+    s.foot.add_scaled(ig.math.Vec3.UP, rise)
+}
+
+/// A height over the figure's centre as one over the look point's foot, from there up to `most`.
+priv fn Shot.over_foot(s: Shot, height: f32, most: f32) -> f32 { (height - (s.foot.y - s.focus.y)).clamp(0.0, most) }
+
+/// How cramped a way with `free` metres of room for the boom is.
+priv fn Shot.cramp(s: Shot, free: f32) -> f32 {
+    if free < s.line.length - 0.05 { 1.0 - ig.math.smoothstep(CRAMPED, ROOMY, free) } else { 0.0 }
+}
+
+/// How far down the picture the figure's chest is with the look point at `height` and the boom it has from
+/// there.
+priv fn Shot.chest_down<S: Surroundings>(s: Shot, space: S, height: f32) -> f32 {
+    let pivot = s.foot.add_scaled(ig.math.Vec3.UP, height)
+    s.chest_from(pivot.add_scaled(s.line.back, boom(space, pivot, s.line)))
+}
+
+priv fn Shot.chest_from(s: Shot, eye: ig.math.Vec3) -> f32 {
+    down_picture(s.lens, eye, s.line.back.neg(), s.focus.add_scaled(s.up, CHEST))
+}
+
+/// How high the look point may be, at most `ceiling`, looking up. The boom comes down behind the figure, and
+/// what it meets there (a wall's top, the ground rising behind it) cuts it short with the look point still
+/// high over the figure, which sinks out of the foot of the picture. That holds the look point down as a
+/// ceiling does: no higher than leaves the figure's chest as far up the picture as the open-air camera has it,
+/// or [[CHEST_IN_PICTURE]] of the way down if that is further, with the boom it has from there (the lower, the
+/// shorter it may be, into the face of what it met). The highest such, as near as a few halvings find; where
+/// none is, as low as the look point comes.
+priv fn Shot.held_down<S: Surroundings>(s: Shot, space: S, ceiling: f32, open_eye: ig.math.Vec3) -> f32 {
+    let deepest = CHEST_IN_PICTURE.max(s.chest_from(open_eye))
+    if !(s.chest_down(space, ceiling) > deepest) { return ceiling }
+    let low = s.over_foot(LOWEST_LOOK_HEIGHT, ceiling)
+    if s.chest_down(space, low) > deepest { return low }
+    let high = ceiling
+    for _ in 0..8 {
+        let mid = (low + high) * 0.5
+        if s.chest_down(space, mid) > deepest { high = mid } else { low = mid }
+    }
+    low
+}
+
+/// Another height than `wanted` whose boom has room, where that one's has none: lower, as far down as the
+/// figure's middle (on a wall under a balcony or an eave, looking down at it, the boom rises into what is over
+/// it) and `under` it (climbed up against the eave, its body pressed to its underside), or higher, up to `top`
+/// (up a stair through a stairwell, or onto a ledge, the floor's edge is behind its back). The first of these
+/// whose boom is about as long as the longest of them, and of those, the first whose eye stands clear of the
+/// figure ([[TOO_CLOSE]]) if any does (in a tunnel facing its side, a boom about as long from a lower look point
+/// clears its head).
+priv fn Shot.roomier<S: Surroundings>(s: Shot, space: S, wanted: f32, top: f32, under: f32) -> Option<f32> {
+    if boom(space, s.at(space, wanted), s.line) >= CRAMPED { return .None }
+    let heights: [f32; 7] = [wanted, top, (wanted + top) * 0.5, wanted * 0.5, 0.0, -under * 0.5, -under]
+    let booms: [f32; 7] = [0.0; 7]
+    let best: f32 = 0.0
+    for i in 0..7 {
+        booms[i] = boom(space, s.at(space, heights[i]), s.line)
+        best = best.max(booms[i])
+    }
+    let first: Option<f32> = .None
+    for i in 0..7 {
+        if booms[i] < best * AS_LONG - AS_LONG_LESS { continue }
+        let eye = s.at(space, heights[i]).add_scaled(s.line.back, booms[i])
+        if s.figure.distance(s.focus, s.up, eye) >= TOO_CLOSE { return .Some(heights[i]) }
+        if first.is_none() { first = .Some(heights[i]) }
+    }
+    first
+}
+
+/// How far out over the shoulder from `column`, towards `goal`, leaves the boom its room (in a round tunnel the
+/// ceiling is lower at the sides): the farthest out of a few whose boom is nearly the longest of them; and, the
+/// camera close behind the figure, only as far as keeps it in the picture.
+priv fn Shot.shoulder<S: Surroundings>(s: Shot, space: S, column: ig.math.Vec3, right: ig.math.Vec3, goal: f32) -> f32 {
+    let outs: [f32; 3] = [goal, goal * 0.5, 0.0]
+    let booms: [f32; 3] = [0.0; 3]
+    let best: f32 = 0.0
+    for i in 0..3 {
+        booms[i] = boom(space, column.add_scaled(right, outs[i]), s.line)
+        best = best.max(booms[i])
+    }
+    for i in 0..3 {
+        if booms[i] >= best * 0.85 - 1e-3 {
+            // The picture's edge at the figure, off the line of sight.
+            let most = SHOULDER_IN_PICTURE * (booms[i] * half_tan(s.lens) * s.lens.aspect)
+            return outs[i].clamp(-most, most)
+        }
+    }
+    goal
+}
+
+/// How much room `column` has over each shoulder: to the right, and to the left.
+priv fn Shot.sides<S: Surroundings>(s: Shot, space: S, column: ig.math.Vec3, right: ig.math.Vec3) -> (f32, f32) {
+    (
+        space.sweep(column, right, SHOULDER, s.line.radius, true),
+        space.sweep(column, right.neg(), SHOULDER, s.line.radius, true),
+    )
+}
+
+/// The camera for a frame of `dt` seconds, or (`dt` none) as the rig stands between frames, when what it keeps
+/// is of no use after.
+priv fn Rig.solve<S: Surroundings>(
+    mut rig: Rig,
+    space: S,
+    focus: ig.math.Vec3,
+    up: ig.math.Vec3,
+    ideal: Ideal,
+    lens: Lens,
+    dt: Option<f32>,
+) -> Placement {
+    let boom_open = ideal.eye.sub(ideal.target)
+    let open = boom_open.length()
+    let started: Option<ig.math.Vec3> = if open > 1e-3 { start(space, focus) } else { .None }
+    let .Some(from) = started else {
+        rig.primed = false
+        return Placement { eye: ideal.eye, target: ideal.target }
+    }
+    let watching = dt.is_some()
+    let was = rig
+    // Easing only from a frame placed before, near here: else everything is placed at once.
+    let primed = was.primed && focus.sub(was.last_focus).length() < JUMP
+    let pace: Pace = if !primed { .AtOnce } else if dt is .Some(s) { .Over(s) } else { .Held }
+    let back = boom_open.scale(1.0 / open)
+    let radius = lens.clearance()
+    // How the rig's watching is smoothed this frame.
+    let k: f32 = if pace is .Over(s) { 1.0 - ig.math.exp(-s / WATCH) } else { 1.0 }
+    if watching {
+        rig.motion = was.motion.lerp(per_second(focus.sub(was.last_focus), pace), k)
+        rig.last_focus = focus
+        rig.up = up
+        rig.primed = true
+    }
+
+    // Indoors, or before a doorway: the boom no longer than the room frames the figure from (and its doorway
+    // lets through), eased in and out.
+    let indoors: Option<Threshold> = .None
+    if !(pace is .Held) {
+        indoors = threshold_ahead(space, from, from.add_scaled(rig.motion.horizontal(), INDOOR_IN), back, radius)
+    }
+    let indoor_goal: f32 = 0.0
+    let doors: Vec<Doorway> = []
+    if indoors is .Some(t) {
+        indoor_goal = t.weight
+        rig.room_boom = t.boom
+        doors = t.doors.clone()
+    }
+    let indoor = rig.indoor.follow(indoor_goal, INDOOR_IN, INDOOR_OUT, pace)
+    let length = open + (open.min(rig.room_boom) - open) * indoor
+    let boom_now = back.scale(length)
+
+    // A look point ahead of the runner stays under the eave after the runner has cleared it. Ease it back over
+    // the runner while facing an outside wall. A room or a fully engaged doorway already has its own framing.
+    let wall = watching && up.y < 0.5 && up.horizontal().dot(back) > 0.5 && indoor_goal < 1.0
+    if watching {
+        rig.turning = was.turning.lerp(per_second(boom_now.sub(was.last_boom), pace), k)
+        rig.last_boom = boom_now
+        let _ = rig.wall_pull.follow(if wall { 1.0 } else { 0.0 }, DUCK_DOWN, DUCK_UP, pace)
+    }
+    // The look point's foot: where the open camera puts it, level with the start (looking up, set back behind
+    // the figure), as far as there is room.
+    let setback = ideal.target.sub(from).horizontal()
+    if rig.wall_pull.value > 0.0 && setback.dot(back) < 0.0 { setback = setback.scale(1.0 - rig.wall_pull.value) }
+    let set_back = setback.length()
+    let foot = from
+    if set_back > 1e-3 {
+        let way = setback.scale(1.0 / set_back)
+        foot = from.add_scaled(way, space.sweep(from, way, set_back, radius, true))
+    }
+    // The figure's head, as the eye must see it (where the chain starts, for a figure sunk in the ground, or
+    // under a ceiling at the crown of its head).
+    let figure = space.figure()
+    let crown = focus.add_scaled(up, figure.sight)
+    let sight = if from != focus || space.blocked(crown, 0.02) { from } else { crown }
+    let shot = Shot { lens, figure, focus, up, foot, line: Line { back, length, radius, sight } }
+
+    // The look point: as high over its foot as in the open, if the ceiling lets it. Watch far enough up to duck
+    // before the lip. Allow for the boom rising over a body length on the way out, even when the runner's climb
+    // slows to a stop as they turn out under the tiles.
+    let climb = (ideal.target.y - foot.y).max(0.0)
+    let rise = back.y.max(0.0) * figure.reach
+    let reserve: f32 = if wall { (rig.motion.y * BOOM_AHEAD).max(figure.reach) + 2.0 * rise } else { 0.0 }
+    let watch_above = climb + reserve
+    let gap = space.sweep(foot, ig.math.Vec3.UP, watch_above, radius, true)
+    let eave = reserve > 0.0 && gap < watch_above
+    let headroom = gap.min(climb)
+    let ceiling = headroom
+    // How low the ceiling over a rising boom is (looking down in a low room): the look point comes down further,
+    // to the figure's shoulders, to leave the boom room to rise.
+    let overhead: f32 = 0.0
+    let room_behind = length
+    // Where the figure will be shortly, if it can get there: what is coming (a lintel, a door's jamb) is eased
+    // into before it arrives.
+    let soon: Option<ig.math.Vec3> = .None
+    if watching {
+        let ahead = rig.motion.horizontal().scale(CEILING_AHEAD)
+        let reach = ahead.length()
+        if reach > 0.05 {
+            let way = ahead.scale(1.0 / reach)
+            let there = foot.add_scaled(way, space.sweep(foot, way, reach, radius, true))
+            ceiling = ceiling.min(space.sweep(there, ig.math.Vec3.UP, climb, radius, true))
+            soon = .Some(there)
+        }
+        if back.y < -0.05 { ceiling = shot.held_down(space, ceiling, ideal.eye) }
+        // How cramped: how much room there is behind the figure, level (the ground under a camera looking up is
+        // no room's wall); how much there is up along the boom when it rises (looking down, into a ceiling); and
+        // how low the ceiling is.
+        let high = foot.add_scaled(ig.math.Vec3.UP, ceiling)
+        let level = back.horizontal().normalize_or_zero()
+        if level != ig.math.Vec3.ZERO { room_behind = space.sweep(high, level, length, radius, false) }
+        if back.y > 0.05 { overhead = shot.cramp(space.sweep(high, back, length, radius, false)) }
+        let low = ig.math.smoothstep(HIGH_ENOUGH, TOO_LOW, climb - ceiling)
+        // Solve framing from the room, then ease its axes in parallel. Easing crampedness here would make height,
+        // shoulder and boom chase one another long after stopping.
+        rig.cramped = shot.cramp(room_behind).max(overhead).max(low).max(indoor * INDOOR_FRAMING)
+    }
+    let cramped = rig.cramped
+
+    // Cramped, the look point comes down to about the figure's eyes; lower with the camera very close behind it,
+    // so its chest stays in the picture; and lower still, to its shoulders, under a ceiling that leaves a rising
+    // boom no room.
+    let framed = CHEST + CHEST_IN_PICTURE * half_tan(lens) * room_behind
+    let eyes = CLOSE_LOOK_HEIGHT.min(framed).max(LOWEST_LOOK_HEIGHT)
+    let close_climb = shot.over_foot(eyes + (LOWEST_LOOK_HEIGHT - eyes) * overhead, climb)
+    // How far the look point ducks: down towards the shoulders when cramped, under the ceiling always (at once if
+    // it is already there).
+    let lowest = climb - headroom
+    let under = if eave { UNDER + radius + rise } else { UNDER }
+    let duck_goal = (climb - (climb + (close_climb - climb) * cramped).min(ceiling)).max(0.0)
+    if eave { duck_goal = duck_goal.max((watch_above - gap).min(climb + under)) }
+    if watching {
+        let wanted = climb - duck_goal.max(lowest)
+        if shot.roomier(space, wanted, ceiling.min(climb).max(wanted), under) is .Some(height) {
+            duck_goal = (climb - height).max(lowest)
+        }
+    }
+    let forward = back.horizontal().neg().normalize_or_zero()
+    let right = if forward == ig.math.Vec3.ZERO { ig.math.Vec3.X } else { forward.cross(ig.math.Vec3.UP) }
+    // Through a doorway: the look point over to where the boom passes through the middle of its opening (below),
+    // and down, as far as the shoulders, so it passes under its lintel.
+    let threaded: Option<Thread> = .None
+    if watching && doors.len() > 0 {
+        let height = climb - duck_goal.max(lowest)
+        let column = shot.at(space, height)
+        let soon = column.add_scaled(rig.motion.horizontal(), DOOR_AHEAD)
+        threaded = thread_ahead(doors, column, soon, right, back, length, radius)
+        if threaded is .Some(t) && t.down > 0.0 {
+            let least = shot.over_foot(LOWEST_LOOK_HEIGHT, climb).min(height)
+            duck_goal = duck_goal.max(climb - (height - t.down).max(least))
+        }
+    }
+    // Under a sloping eave the edge can be lower than the ceiling above the runner. Follow the climb as quickly as
+    // we track it.
+    let duck = rig.duck.follow(duck_goal, if eave { WATCH } else { DUCK_DOWN }, DUCK_UP, pace).max(lowest)
+    rig.duck.value = duck
+    // Goals use the final height; collision limits use the height drawn this frame.
+    let column = shot.at(space, climb - duck)
+    let goal_column = if watching { shot.at(space, climb - duck_goal.max(lowest)) } else { column }
+
+    // Over a shoulder: the side with more room; going through a doorway, the side and as far as passes the boom
+    // through the middle of its opening.
+    let over: f32 = if threaded is .Some(t) { t.over } else { 0.0 }
+    let want = (SHOULDER * cramped).max(over.abs())
+    let held: f32 = if primed { was.shoulder.value } else { 0.0 }
+    let aside = want > 0.01 || held.abs() > 0.01
+    let (room_right, room_left) = if aside { shot.sides(space, goal_column, right) } else { (0.0f32, 0.0f32) }
+    if watching && want > 0.05 {
+        let (mine, other) = if rig.side > 0.0 { (room_right, room_left) } else { (room_left, room_right) }
+        if mine < want * 0.7 && other > mine + 0.2 { rig.side = -rig.side }
+    }
+    if over.abs() > 0.05 { rig.side = over.signum() }
+    let side = rig.side
+    let room = if side > 0.0 { room_right } else { room_left }
+    if soon is .Some(there) && want > 0.01 {
+        room = room.min(space.sweep(there.add(goal_column.sub(foot)), right.scale(side), SHOULDER, radius, true))
+    }
+    let shoulder_goal = side * (if threaded.is_some() { over.abs() } else { want }).min(room)
+    if watching && shoulder_goal.abs() > 0.05 {
+        shoulder_goal = shot.shoulder(space, goal_column, right, shoulder_goal)
+    }
+    if aside && goal_column != column {
+        let (r, l) = shot.sides(space, column, right)
+        room_right = r
+        room_left = l
+    }
+    let shoulder = rig.shoulder.follow(shoulder_goal, SHOULDER_EASE, SHOULDER_EASE, pace).clamp(-room_left, room_right)
+    rig.shoulder.value = shoulder
+    let pivot = column.add_scaled(right, shoulder)
+
+    // The boom: back along the view, short of what is in the way.
+    let free = boom(space, pivot, shot.line)
+    let distance = match pace {
+        .Over(s) => {
+            // The speed/focus camera already eases the outdoor distance. Follow that directly when unconstrained,
+            // while retaining an indoor distance as-is.
+            if was.distance.value >= was.last_length - 1e-3 { rig.distance = Eased { value: length } }
+            let goal_pivot = goal_column.add_scaled(right, shoulder_goal)
+            let goal_free = if goal_pivot == pivot { free } else { boom(space, goal_pivot, shot.line) }
+            let goal = goal_free.min(rig.boom_ahead(space, goal_pivot, goal_free, shot.line, eave))
+            rig.recover(goal, was.distance.rate > 0.0, s)
+            rig.distance.value
+        },
+        .AtOnce => {
+            rig.distance = Eased { value: free }
+            rig.clear_for = 0.0
+            free
+        },
+        .Held => if was.distance.value < was.last_length - 1e-3 { was.distance.value } else { free },
+    }
+    // Safety is immediate, including throughout a framing transition. Remember the actual distance even for a
+    // one-frame obstruction, so clearing it cannot reveal a stale, long spring distance and snap back out. The
+    // framing's own limits do not rearm the hold.
+    let limited = distance.min(free).max(0.0)
+    // Eased, the eye may be where a trunk is now (the view turned it across the boom, held short): in front of it
+    // instead, opening out again from there.
+    let reach = before_thin(space, pivot, shot.line, limited)
+    if reach < distance {
+        rig.distance = Eased { value: reach }
+        if reach < limited { rig.clear_for = 0.0 }
+    }
+    rig.last_length = length
+    // Off whatever is nearer the eye than its clearance (standing in the figure's head, a wall beside it), the look
+    // point with it.
+    let end = pivot.add_scaled(back, reach)
+    let look = pivot.add(stand_off(space, end, radius).sub(end))
+    let eye = look.add_scaled(back, reach)
+    // No room behind the look point at all (on a wall, looking away from it: the camera stands in the figure's
+    // head): the look point goes on ahead of the eye along the view, so the two never meet.
+    let target = if reach < LOOK_APART { eye.sub(back.scale(LOOK_APART)) } else { look }
+    let was_hidden = primed && was.hidden
+    let close = radius.max(TOO_CLOSE) + (if was_hidden { TOO_CLOSE_EASE } else { 0.0 })
+    let filling = if was_hidden { STILL_FILLED } else { FILLED }
+    rig.hidden = figure.distance(focus, up, eye) < close || figure.coverage(eye, look, lens, focus, up) >= filling
+    Placement { eye, target, hide_body: rig.hidden }
+}
+
+/// How long the boom may be a moment from now: from where `pivot` is heading, where the view is turning, and as
+/// long as the open-air boom will be by then. `free` is what it may be from `pivot` now.
+priv fn Rig.boom_ahead<S: Surroundings>(
+    rig: Rig,
+    space: S,
+    pivot: ig.math.Vec3,
+    free: f32,
+    l: Line,
+    eave: bool,
+) -> f32 {
+    let moving = rig.motion.scale(BOOM_AHEAD)
+    // The duck under an eave already accounts for the climb. Keep predicting lateral travel and turns.
+    if eave { moving.y = moving.y.min(0.0) }
+    let reach = moving.length()
+    let soon = pivot
+    if reach > 0.02 {
+        let way = moving.scale(1.0 / reach)
+        soon = pivot.add_scaled(way, space.sweep(pivot, way, reach, l.radius, false))
+    }
+    if soon == pivot && rig.turning.length() <= 1e-4 { return free }
+    let ahead = l.back.scale(l.length).add_scaled(rig.turning, BOOM_AHEAD)
+    let length = ahead.length()
+    boom(space, soon, if length > 1e-3 { Line { back: ahead.scale(1.0 / length), length, ..l } } else { l })
+}
+
+/// The boom's distance `dt` seconds on towards `goal`: closing in at once, opening out after a moment's hold
+/// unless it was `opening` already.
+priv fn Rig.recover(mut rig: Rig, goal: f32, opening: bool, dt: f32) {
+    if goal <= rig.distance.value + RECOVER_EPS {
+        rig.distance.toward(goal, CLOSE_IN, dt)
+        rig.clear_for = 0.0
+        return
+    }
+    let (hold, open) = if rig.distance.value < CRAMPED { (CLOSE_HOLD, CLOSE_OPEN_OUT) } else { (HOLD, OPEN_OUT) }
+    rig.clear_for += dt
+    if rig.clear_for > hold || opening { rig.distance.toward(goal, open, dt) } else { rig.distance.rate = 0.0 }
+}

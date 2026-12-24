@@ -1,0 +1,272 @@
+/// `image`: looking at renders the way an author needs to, without writing a script. Cut out a region (by pixels, or
+/// by a name from the regions file a render writes next to its PNG) and blow it up, lay pictures out in a labelled
+/// grid, measure what changed between two (and where), put a before and an after side by side with their difference,
+/// and count the pixels that betray bugs. It only reads and writes PNGs, and answers the paths it wrote.
+namespace ig.cli
+
+/// Cut a rect or a named region out of a PNG and scale it.
+///
+/// Nearest neighbour, so pixels stay pixels; `--smooth` for bilinear.
+@derive(cli.Command)
+priv struct CropArgs {
+    @cli.Command(positional: true, value_name: "PNG")
+    image: str
+    /// x,y,w,h in pixels.
+    @cli.Command(conflicts: "region")
+    rect: Option<str>
+    /// A region from the render's `<name>.regions.json`: a cell (`front`, `side/3`), a region in a cell
+    /// (`three-quarter/face`, `side/3/feet`), or on a one-cell sheet a region alone.
+    r#region: Option<str>
+    /// The regions file to use instead of the one next to the image.
+    @cli.Command(value_name: "FILE")
+    regions: Option<str>
+    /// Pixels of context to add around the rect.
+    pad: u32 = 0
+    scale: f32 = 1.0
+    smooth: bool
+    /// Default: next to the image, `<name>.<region>.png` (or `<name>.crop.png`).
+    @cli.Command(value_name: "PNG")
+    out: Option<str>
+}
+
+/// Lay PNGs out in a labelled grid; pictures of different sizes are centred in equal cells.
+@derive(cli.Command)
+priv struct MontageArgs {
+    @cli.Command(positional: true, value_name: "PNG")
+    images: Vec<str>
+    /// Columns (default: as square a grid as fits).
+    cols: Option<u32>
+    /// Labels, comma-separated (default: the file names).
+    @cli.Command(delimiter: ",")
+    labels: Vec<str>
+    /// The same named region cut from each image first (each by its own regions file).
+    r#region: Option<str>
+    scale: f32 = 1.0
+    smooth: bool
+    /// Default: next to the first image, `<name>.montage.png`.
+    @cli.Command(value_name: "PNG")
+    out: Option<str>
+}
+
+/// What changed between two PNGs: how much, where, and a heat map.
+///
+/// The share of pixels changed, the mean and largest change of a channel, PSNR, the bounds of the change and of its
+/// separate areas; and a picture of the changes over a dimmed copy of the first image, yellow to red by size.
+@derive(cli.Command)
+priv struct DiffArgs {
+    @cli.Command(positional: true, value_name: "PNG")
+    a: str
+    @cli.Command(positional: true, value_name: "PNG")
+    b: str
+    /// A pixel has changed when one of its channels differs by more than this (0..255).
+    threshold: u8 = 0
+    /// Scale the second image to the first's size instead of failing when they differ.
+    resize: bool
+    /// The heat map (default: next to the first image, `<name>.diff.png`).
+    @cli.Command(value_name: "PNG")
+    out: Option<str>
+}
+
+/// A before/after sheet: the images with labels, and a heat map of what changed.
+///
+/// Side by side (or stacked, when wider than tall), with a panel of what changed from the first to each other one,
+/// whose numbers are reported too.
+@derive(cli.Command)
+priv struct CompareArgs {
+    @cli.Command(positional: true, value_name: "PNG")
+    images: Vec<str>
+    /// Labels, comma-separated (default: before,after for two; else the file names).
+    @cli.Command(delimiter: ",")
+    labels: Vec<str>
+    /// The same named region cut from each image first (each by its own regions file).
+    r#region: Option<str>
+    threshold: u8 = 0
+    cols: Option<u32>
+    scale: f32 = 1.0
+    /// Default: next to the first image, `<name>.compare.png`.
+    @cli.Command(value_name: "PNG")
+    out: Option<str>
+}
+
+/// Numbers about a PNG (or a rect or region of it).
+///
+/// Per channel the mean, least and most, a histogram of its light, the counts and bounds of pixels that are pure
+/// black, pure white, transparent or a missing texture's magenta (255,0,255), and the bounds of what is not
+/// background.
+@derive(cli.Command)
+priv struct StatsArgs {
+    @cli.Command(positional: true, value_name: "PNG")
+    image: str
+    /// x,y,w,h in pixels.
+    @cli.Command(conflicts: "region")
+    rect: Option<str>
+    r#region: Option<str>
+    @cli.Command(value_name: "FILE")
+    regions: Option<str>
+}
+
+/// `image crop`, `montage`, `diff`, `compare` and `stats`.
+pub fn image(mut p: Program) needs { std.sys.Stdio, std.sys.Fs } {
+    p.offer<CropArgs>("image crop") { a => try a.crop() }
+    p.offer<MontageArgs>("image montage") { a => try a.montage() }
+    p.offer<DiffArgs>("image diff") { a => try a.diff() }
+    p.offer<CompareArgs>("image compare") { a => try a.compare() }
+    p.offer<StatsArgs>("image stats") { a => try a.stats() }
+}
+
+priv fn parse_rect(text: str) -> [u32; 4] fails { Failed } {
+    let sides: Vec<u32> = []
+    for part in text.split(",") {
+        sides.push(std.num.parse_u32(part.trim()) catch { _ => fail misused("rect `$text` is not x,y,w,h (w and h above 0)") })
+    }
+    if sides.len() != 4 || sides[2] == 0 || sides[3] == 0 {
+        fail misused("rect `$text` is not x,y,w,h (w and h above 0)")
+    }
+    [sides[0], sides[1], sides[2], sides[3]]
+}
+
+priv fn scale_factor(scale: f32) -> f32 fails { Failed } {
+    if !(scale >= 0.05 && scale <= 32.0) { fail Failed { why: "--scale $scale: 0.05 to 32" } }
+    scale
+}
+
+/// `path` with another name.
+fn beside(path: str, name: str) -> str {
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() { name.clone() } else { std.path.join(folder, name) }
+}
+
+/// `<folder>/<stem>.<tag>.png` beside `path`.
+fn derived(path: str, tag: str) -> str { beside(path, "${file_stem(path)}.$tag.png") }
+
+/// The rect of the region `name` of the picture at `path`, by its regions file (or `regions`).
+priv fn located(
+    picture: Image, path: str, name: str, regions: Option<str>
+) -> [u32; 4] needs { std.sys.Fs } fails { Failed } {
+    let file = regions ?? sidecar(path)
+    if !(std.sys.Fs.exists(file) ?? false) {
+        fail Failed {
+            why: "$path has no regions file ($file): renders by `model turnaround` and `model scene` write one; or give --rect x,y,w,h"
+        }
+    }
+    let sheet = Sheet.read(file)?
+    if sheet.size[0] != picture.width || sheet.size[1] != picture.height {
+        fail Failed {
+            why: "$file describes a ${sheet.size[0]}x${sheet.size[1]} image but $path is ${picture.width}x${picture.height}"
+        }
+    }
+    sheet.find(name)?
+}
+
+/// An image, or the named region of it.
+priv fn part(path: str, r#region: Option<str>) -> Image needs { std.sys.Fs } fails { Failed } {
+    let picture = Image.load(path)?
+    match r#region { .Some(name) => picture.crop(located(picture, path, name, .None)?), .None => picture }
+}
+
+priv fn CropArgs.crop(a: CropArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let picture = Image.load(a.image)?
+    let (rect, tag) = match a.rect {
+        .Some(text) => (picture.clip(parse_rect(text)?)?, "crop"),
+        .None => {
+            let .Some(name) = a.r#region else { fail misused("give --rect x,y,w,h or --region NAME") }
+            (located(picture, a.image, name, a.regions)?, name.replace("/", "-").replace(" ", "-"))
+        },
+    }
+    let around = a.pad.saturating_mul(2)
+    let rect = picture.clip([
+        rect[0].saturating_sub(a.pad), rect[1].saturating_sub(a.pad), rect[2].saturating_add(around), rect[3].saturating_add(around)
+    ])?
+    let out = a.out ?? derived(a.image, tag)
+    let cut = picture.crop(rect).scaled(scale_factor(a.scale)?, a.smooth)
+    cut.save(out)?
+    ig.kernel.json_object([
+        ("out", ig.kernel.json_str(out)), ("image", ig.kernel.json_str(a.image)), ("region", json_text_or_null(a.r#region)),
+        ("rect", json_u32s(rect)), ("scale", json_f32(a.scale)), ("size", json_u32s([cut.width, cut.height]))
+    ])
+}
+
+priv fn MontageArgs.montage(a: MontageArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    if a.images.is_empty() { fail misused("give the images to lay out") }
+    let factor = scale_factor(a.scale)?
+    let pictures: Vec<Image> = []
+    for path in a.images { pictures.push(part(path, a.r#region)?.scaled(factor, a.smooth)) }
+    let labels = if a.labels.is_empty() { [file_stem(path) for path in a.images] } else { a.labels.clone() }
+    let columns = a.cols ?? pictures.len().to_f32().sqrt().ceil().to_u32()
+    let sheet = grid(pictures, labels, columns)
+    let out = a.out ?? derived(a.images[0], "montage")
+    sheet.save(out)?
+    ig.kernel.json_object([
+        ("out", ig.kernel.json_str(out)), ("size", json_u32s([sheet.width, sheet.height])),
+        ("images", json_strs(a.images)), ("labels", json_strs(labels)),
+        ("cols", json_u32(std.num.clamp(columns, 1, pictures.len().to_u32())))
+    ])
+}
+
+priv fn DiffArgs.diff(a: DiffArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let first = Image.load(a.a)?
+    let second = Image.load(a.b)?
+    let is_resized = second.width != first.width || second.height != first.height
+    if is_resized && !a.resize {
+        fail Failed {
+            why: "sizes differ: ${a.a} is ${first.width}x${first.height}, ${a.b} is ${second.width}x${second.height} (--resize scales the second to the first)"
+        }
+    }
+    let (found, heat) = first.diff(second.resized(first.width, first.height, true), a.threshold)
+    let out = a.out.clone() ?? derived(a.a, "diff")
+    heat.save(out)?
+    let told = found.told()
+    for (name, value) in [("out", out.clone()), ("a", a.a.clone()), ("b", a.b.clone())] { told.push((name.clone(), ig.kernel.json_str(value))) }
+    let size = json_u32s([first.width, first.height])
+    if is_resized { told.push(("resized", size.clone())) }
+    told.push(("size", size))
+    ig.kernel.json_object(told)
+}
+
+priv fn CompareArgs.compare(a: CompareArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    if a.images.len() < 2 { fail misused("give two images or more to compare") }
+    let factor = scale_factor(a.scale)?
+    let names = a.labels.clone()
+    if names.is_empty() && a.images.len() == 2 { names = ["before", "after"] }
+    for i in names.len()..a.images.len() { names.push(file_stem(a.images[i])) }
+    names.truncate(a.images.len())
+    let pictures: Vec<Image> = []
+    for path in a.images { pictures.push(part(path, a.r#region)?) }
+    let (wide, high) = (pictures[0].width, pictures[0].height)
+    let panels = [p.scaled(factor, false) for p in pictures]
+    let diffs: Vec<std.json.Value> = []
+    for i in 1..pictures.len() {
+        let (found, heat) = pictures[0].diff(pictures[i].resized(wide, high, true), a.threshold)
+        let told = found.told()
+        told.push(("from", ig.kernel.json_str(names[0])))
+        told.push(("to", ig.kernel.json_str(names[i])))
+        if pictures[i].width != wide || pictures[i].height != high { told.push(("resized", json_bool(true))) }
+        diffs.push(ig.kernel.json_object(told))
+        panels.push(heat.scaled(factor, false))
+        names.push("diff ${names[0]} -> ${names[i]}")
+    }
+    let sheet = grid(panels, names, a.cols ?? if wide > high { 1 } else { panels.len().to_u32() })
+    let out = a.out ?? derived(a.images[0], "compare")
+    sheet.save(out)?
+    ig.kernel.json_object([
+        ("out", ig.kernel.json_str(out)), ("size", json_u32s([sheet.width, sheet.height])),
+        ("images", json_strs(a.images)), ("labels", json_strs(names)), ("diffs", ig.kernel.json_list(diffs))
+    ])
+}
+
+priv fn StatsArgs.stats(a: StatsArgs) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let picture = Image.load(a.image)?
+    let rect: [u32; 4] = match a.rect {
+        .Some(text) => parse_rect(text)?,
+        .None => match a.r#region {
+            .Some(name) => located(picture, a.image, name, a.regions)?,
+            .None => [0, 0, picture.width, picture.height],
+        },
+    }
+    let rect = picture.clip(rect)?
+    let told = picture.crop(rect).stats([rect[0], rect[1]])
+    told.push(("image", ig.kernel.json_str(a.image)))
+    told.push(("region", json_text_or_null(a.r#region)))
+    told.push(("rect", json_u32s(rect)))
+    ig.kernel.json_object(told)
+}

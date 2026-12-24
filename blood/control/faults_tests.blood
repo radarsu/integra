@@ -1,0 +1,132 @@
+/// A disk that fails, fills up or loses its power: what was answered is kept, what was refused is not, whichever
+/// operation it was.
+namespace ig.control
+
+/// A disk in memory whose faults the test chooses, counted from when it chooses them.
+priv layer SimDisk(): std.sim.Disk {
+    let fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> =
+        std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(no_faults()))
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(.Invalid, ""))
+        fs.with_mutex { mut m => got = try std.sim.sim_fs_run(mut m, op) }
+        got?
+    }
+    fn crash(seed: u64) { fs.with_mutex { mut m => std.sim.sim_fs_crash(mut m, seed) } }
+    fn crash_from(mut t: std.Tape) { fs.with_mutex { mut m => std.sim.sim_fs_crash_from(mut m, mut t) } }
+    fn faults(f: std.sim.SimFsFaults) {
+        fs.with_mutex { mut m =>
+            m.faults = std.sim.SimFsFaults { eio_at: if f.eio_at == 0 { 0 } else { m.ops + f.eio_at }, space: f.space }
+        }
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        fs.with_mutex { mut m => m.faults = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space) }
+    }
+}
+
+priv bundle OnSimDisk = { std.sys.SimFs, std.sys.Random.Live }
+
+priv fn no_faults() -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: 0, space: 0 } }
+
+/// The names of `rowan`'s characters, sorted.
+pub fn Realm.names(mut r: Realm) -> Vec<str> needs { ControlHost } fails { std.os.Errno } {
+    let names = [kept.name.clone() for kept in r.characters("rowan")?]
+    names.sort_by { a, b => a.cmp(b) }
+    names
+}
+
+/// Whether a line of a log starts with `words`.
+priv fn is_said(log: Vec<str>, words: str) -> bool {
+    for line in log { if line.starts_with(words) { return true } }
+    false
+}
+
+test "a lease that is not saved is nobody's, and given again once it can be" {
+    provide { SimDisk() } { provide { OnSimDisk } {
+        let r = realm(village_config(.Some("/control.db")))?
+        defer r.close()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+        let node = r.join(node_info("eu", 1))?
+        std.sim.Disk.faults(no_faults())
+        assert r.pushed(node) == [] && r.host_of(SQUARE)? == 0
+        assert is_said(r.control.take_log(), "cannot give partitions to nodes: ")
+        if r.control.is_broken() {
+            r.control.reopen(r.now)?
+            node = r.join(node_info("eu", 1))?
+        } else { r.control.sweep(r.now) }
+        assert r.given(node).len() == 1 && r.host_of(SQUARE)? == node.raw
+    } }
+}
+
+test "whichever write fails, what was answered is kept and what was refused is not" {
+    provide { SimDisk() } { provide { OnSimDisk } {
+        let config = village_config(.Some("/control.db"))
+        config.max_characters = 1_000
+        let r = realm(config)?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        let (kept, refused, undecided): (Vec<str>, u64, u64) = ([], 0, 0)
+        // Every operation a write makes fails in its turn, until one makes fewer than that.
+        for eio_at in 1..64u64 {
+            let name = "R${1000 + eio_at}"
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+            let reply = r.make("rowan", name)?
+            std.sim.Disk.faults(no_faults())
+            if reply is .Character(_) { kept.push(name.clone()) } else {
+                assert why_not(reply) == "the server could not save your character"
+                assert is_said(r.control.take_log(), "cannot save accounts: ")
+                refused += 1
+            }
+            assert r.names()? == kept
+            // Read again as after a restart, whether it had to be or not: the same. Only of a write that broke the
+            // database is nobody to say whether it got there, and what the disk says then is what is so.
+            let was_broken = r.control.is_broken()
+            r.control.reopen(r.now)?
+            assert !r.control.is_broken()
+            if was_broken && r.names()?.len() == kept.len() + 1 {
+                undecided += 1
+                kept.push(name)
+            }
+            assert r.names()? == kept
+        }
+        assert refused >= 2 && undecided < refused
+        assert kept.len() > 30
+        // Nothing given out twice, and it goes on.
+        assert made(r.make("rowan", "Last")?) > kept.len() && signed(r.sign(sign_in_as("rowan"))?).id == 1
+    } }
+}
+
+test "a disk that is full refuses, and takes more once there is room" {
+    provide { SimDisk() } { provide { OnSimDisk } {
+        let r = realm(village_config(.Some("/control.db")))?
+        defer r.close()
+        let _ = r.enter("rowan")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 4096 })
+        assert made(r.make("rowan", "Rowan")?) == 0
+        std.sim.Disk.faults(no_faults())
+        if r.control.is_broken() { r.control.reopen(r.now)? }
+        assert r.names()? == [] && made(r.make("rowan", "Rowan")?) == 1
+    } }
+}
+
+test "what was answered outlives the power going, whatever the disk had not yet written" {
+    for seed in 1..9u64 {
+        provide { SimDisk() } { provide { OnSimDisk } {
+            let config = village_config(.Some("/control.db"))
+            let (token, epoch) = {
+                let r = realm(config)?
+                defer r.close()
+                let token = r.enter("rowan")?.token
+                assert made(r.make("rowan", "Rowan")?) == 1
+                let node = r.join(node_info("eu", 1))?
+                std.sim.Disk.crash(seed)
+                (token, r.given(node)[0].1)
+            }
+            let r = realm(config)?
+            defer r.close()
+            let rowan = signed(r.sign(.Token(token))?)
+            assert rowan.id == 1 && rowan.characters.len() == 1
+            let node = r.join(node_info("eu", 1))?
+            assert r.given(node)[0].1 > epoch
+        } }
+    }
+}

@@ -1,0 +1,168 @@
+/// What a layer places whole over its window: a mesh, a light, fog, a volume, a mark on the ground.
+namespace ig.vfx
+
+/// `axes` of a layer in the effect's frame, turned by `rotation` (radians about x, y, z: z, then x, then y) and
+/// `about_y` more about y.
+priv fn turned_axes(axes: Basis, rotation: ig.math.Vec3, about_y: f32) -> Basis {
+    let out = axes
+    let turns = [(ig.math.Vec3.Z, rotation.z), (ig.math.Vec3.X, rotation.x), (ig.math.Vec3.UP, rotation.y + about_y)]
+    for turn in turns {
+        if turn.1 == 0.0 { continue }
+        out = Basis {
+            right: turned_about(out.right, turn.0, turn.1), up: turned_about(out.up, turn.0, turn.1)
+            forward: turned_about(out.forward, turn.0, turn.1)
+        }
+    }
+    out
+}
+/// `axes` of `frame` and `half` as long, at `at`.
+priv fn placed_box(frame: Basis, axes: Basis, half: ig.math.Vec3, at: ig.math.Vec3) -> ig.math.Mat4 {
+    ig.math.Mat4 {
+        x: ig.render.extended(in_world(frame, axes.right).scale(half.x), 0.0)
+        y: ig.render.extended(in_world(frame, axes.up).scale(half.y), 0.0)
+        z: ig.render.extended(in_world(frame, axes.forward).scale(half.z), 0.0)
+        w: ig.render.extended(at, 1.0)
+    }
+}
+
+priv fn draw_mesh(instance: Instance, m: MeshLayer, basis: Basis, placed: Placed, shown: Shown, mut out: Output) {
+    let alpha = m.alpha.at(shown.share) * placed.intensity
+    if alpha <= 0.0 { return }
+    let material = material_slot(mut out.materials, sized(m.material, placed.scale)) ?? return
+    // Turned in its frame, then about its own y as it spins.
+    let axes = turned_axes(Basis {}, m.rotation, m.spin * shown.t)
+    let size = m.dimensions.scale(placed.scale * m.scale.at(shown.share))
+    let share_of_a_turn = if m.shape is .Band | .Crescent { unit_of(m.params.x) } else { m.params.x }
+    out.meshes.push(ig.render.VfxMesh {
+        shape: m.shape, material, color: ig.render.extended(m.color.of(placed.values.colors), alpha.min(1.0))
+        transform: placed_box(standing(basis, m.upright), axes, size, instance.origin.add(placed.offset))
+        params: ig.math.Vec3 { x: share_of_a_turn, y: m.params.y, z: m.params.z }
+        reveal: ig.math.Vec2 { x: m.reveal.from.at(shown.share), y: m.reveal.to.at(shown.share) }
+        time: hash_of(instance.seed, 31, 0) * 10.0
+    })
+}
+
+/// Seconds of a light's life its "Reduce flashing" light is the average of ([[Output]]'s `reduce_flashing`): a third of
+/// a second, so what flashes more than three times a second (the most a flashing light should) is held near its
+/// average, and a light lit steadily is as it was.
+pub const STEADY: f32 = 1.0 / 3.0
+/// The samples of that window averaged.
+priv const STEADY_SAMPLES: u64 = 9
+
+/// A light layer's light at its place over its window, its flicker in (and with "Reduce flashing", held that share as
+/// far from its average over [[STEADY]] seconds round it: its bursts and flicker softened, its steady light as it was).
+priv fn draw_light(instance: Instance, l: LightLayer, placed: Placed, shown: Shown, mut out: Output) {
+    let seed = hash_of(instance.seed, 41, 0)
+    let lit = light_at(l, seed, shown.t, shown.share)
+    if out.reduce_flashing is .Some(left) {
+        let sum: f32 = 0.0
+        for k in 0..STEADY_SAMPLES {
+            let at = shown.t + STEADY * (k.to_f32() / (STEADY_SAMPLES - 1).to_f32() - 0.5)
+            let into = at * shown.rate
+            // Before it is lit, and past its end, it is dark.
+            if at < 0.0 || (into > 1.0 && !shown.repeats) { continue }
+            sum += light_at(l, seed, at, if shown.repeats { fraction(into) } else { into })
+        }
+        let average = sum / STEADY_SAMPLES.to_f32()
+        lit = average + (lit - average) * left
+    }
+    let intensity = lit * placed.intensity
+    if intensity <= 0.0 { return }
+    out.lights.push(ig.render.PointLight {
+        position: instance.origin.add(placed.offset), radius: l.radius.at(shown.share) * placed.scale
+        color: l.color.of(placed.values.colors), intensity
+    })
+}
+/// A light layer's light `t` seconds into its window, `share` of the way through it: its curve, flickering by its
+/// `flicker` (`seed`: its instance's own).
+priv fn light_at(l: LightLayer, seed: f32, t: f32, share: f32) -> f32 {
+    let lit = l.intensity.at(share)
+    if !(l.flicker > 0.0) { return lit }
+    let w = t * 13.0 + seed * 10.0
+    lit * (1.0 - l.flicker * unit_of(0.5 + 0.3 * ig.math.sin(w) + 0.2 * ig.math.sin(w * 2.7)))
+}
+
+/// A layer's fog over its window: at its place in the effect's frame, its radius, density and glow by their curves,
+/// scaled by the instance (its size; its intensity thickens it).
+priv fn draw_fog(instance: Instance, f: FogLayer, placed: Placed, shown: Shown, mut out: Output) {
+    let radius = f.radius.at(shown.share) * placed.scale
+    let density = f.density.at(shown.share) * placed.intensity
+    let glow = f.glow.at(shown.share) * placed.intensity
+    if radius <= 0.0 || (density <= 0.0 && glow <= 0.0) { return }
+    out.fog.push(ig.render.FogBlob {
+        centre: instance.origin.add(placed.offset), radius, density: density.max(0.0), albedo: f.albedo
+        emission: f.emission.scale(glow.max(0.0)), noise: f.noise
+    })
+}
+
+/// A cone's own axes: a column lying back along forward, its foot (the far end) ahead, its top (the apex) at the
+/// layer's place.
+priv const CONE: Basis = Basis {
+    right: ig.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, up: ig.math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    forward: ig.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+}
+
+/// A layer's volume over its window: its box placed in the effect's frame, sized by its curve and the instance, its
+/// density, glow, heat, erosion and hollow by their curves; the layer's and the instance's intensity thicken its smoke
+/// and brighten its fire; the instance's claim on the march its rank, and how much of its volumes is drawn against
+/// their stand-ins its opacity.
+priv fn draw_volume(
+    instance: Instance, v: VolumeLayer, basis: Basis, placed: Placed, shown: Shown, salt: u64, mut out: Output,
+) {
+    let share = shown.share
+    let density = v.density.at(share).max(0.0) * placed.intensity
+    let glow = v.glow.at(share).max(0.0) * placed.intensity
+    let erosion = unit_of(v.erosion.at(share))
+    let s = placed.scale * v.scale.at(share)
+    if s <= 0.0 || erosion >= 1.0 || (density <= 0.0 && glow <= 0.0) { return }
+    let half = v.dimensions
+    if v.cone { half = ig.math.Vec3 { x: v.dimensions.x, y: v.dimensions.z * 0.5, z: v.dimensions.y } }
+    let axes = turned_axes(if v.cone { CONE } else { Basis {} }, v.rotation, 0.0)
+    let transform = placed_box(standing(basis, v.upright), axes, half.scale(s), instance.origin.add(placed.offset))
+    // A cone's middle is half its length on from its apex.
+    if v.cone { transform.w = ig.render.extended(ig.render.xyz(transform.w).sub(ig.render.xyz(transform.y)), 1.0) }
+    out.volumes.push(ig.render.VfxVolume {
+        shape: v.shape, transform, density, albedo: v.albedo, ramp: v.ramp, emissive: glow,
+        heat: unit_of(v.heat.at(share))
+        time: hash_of(instance.seed, 33, salt) * 10.0, billows: v.noise.scale, rounded: v.noise.billow, erosion
+        warp: v.noise.warp
+        // A cone's gas leaves its apex: its own y runs back from its far end, so what a file writes along it is against
+        // that (a column's gas travels the way its noise drifts).
+        drift: if v.cone { ig.math.Vec3 { y: -v.flow.y, ..v.flow } } else { v.flow }, swirl: v.swirl
+        edge: v.edge, hollow: unit_of(v.hollow.at(share)), param: v.taper, cooling: unit_of(v.cool.at(share))
+        thinning: unit_of(v.thin.at(share)), ragged: unit_of(v.ragged.at(share)), core: unit_of(v.core.at(share))
+        rank: instance.rank, opacity: unit_of(instance.volumes)
+    })
+}
+
+/// A layer's mark over its window: laid on the ground under its place (whoever plays it says where that is; else its
+/// `ground`), when that is within its `reach` below; its radius, opacity and glow by their curves, sized by the
+/// instance (its intensity thickens it and brightens its glow), turned about the up by its seed from the effect's
+/// forward.
+priv fn draw_decal<S: Surroundings>(
+    instance: Instance, around: S, d: DecalLayer, basis: Basis, placed: Placed, shown: Shown, salt: u64,
+    mut out: Output,
+) {
+    let s = placed.scale
+    let radius = d.radius.at(shown.share) * s
+    let opacity = unit_of(d.opacity.at(shown.share) * placed.intensity)
+    if !(radius > 0.0) || opacity <= 0.0 { return }
+    let place = instance.origin.add(placed.offset)
+    let ground = Surroundings.height(around, place.x, place.z)
+    if !ground.is_finite() { ground = instance.origin.y + d.ground * instance.scale }
+    if place.y - ground > d.reach * s { return }
+    let level = standing(basis, true)
+    let (sin, cos) = ig.math.sin_cos(d.rotation.pick(hash_of(instance.seed, 37, salt)))
+    let right = level.right.scale(cos).add(level.forward.scale(sin))
+    let glow = if d.glows() {
+        d.glow_color.scale(d.glow.at(shown.share).max(0.0) * placed.intensity)
+    } else {
+        ig.math.Vec3.ZERO
+    }
+    out.decals.push(ig.render.Decal {
+        kind: d.kind, center: ig.math.Vec3 { x: place.x, y: ground, z: place.z }, right: right.scale(radius)
+        up: ig.math.Vec3.UP.cross(right).scale(radius)
+        depth: if d.depth is .Some(depth) { depth * s } else { (radius * 0.5).max(0.3) }
+        color: d.color, opacity, seed: seed_of(instance.seed, salt), glow
+    })
+}

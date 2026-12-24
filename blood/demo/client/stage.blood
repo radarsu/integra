@@ -1,0 +1,201 @@
+/// The picture: the renderer, the island as `ig.scenery` draws it (raised when the world names another), the straw as
+/// it burns, the light of the day, and the camera behind the player.
+namespace ig.demo.client
+
+pub struct Stage {
+    pub renderer: ig.render.Renderer
+    pub view: View = View {}
+    pub pack: ig.data.Pack
+    pub ground: Option<ig.ground.Ground> = .None
+    scenery: ig.scenery.Scenery = ig.scenery.Scenery.new()
+    /// The settings the scenery was made of, and what lay on the field when the straw was last drawn.
+    raised: Vec<ig.kernel.ContentHash> = []
+    lying: Vec<(ig.math.Coord, u8)> = []
+    straw: Option<ig.render.BladesId> = .None
+    crate: ig.render.ModelId
+    light: ig.render.Lighting
+    quality: Quality
+    width: f32
+    height: f32
+}
+
+/// How finely it is drawn: `look/<quality>.json`.
+@derive(std.Json)
+struct Quality {
+    note: str = ""
+    renderer: ig.render.Settings
+    /// The renderer's ways of drawing to switch, as `ig.render.Switches.read` takes them.
+    switches: str = ""
+    island: ig.scenery.Detail = ig.scenery.Detail {}
+    /// How far grass is drawn: all of it to the first, none beyond the second, metres.
+    grass: ig.math.Vec2
+}
+
+/// Where the camera is and looks.
+pub struct View {
+    pub yaw: f32 = std.f32.PI
+    pub pitch: f32 = -0.22
+    /// What it looks at, easing after the player.
+    pub at: ig.math.Vec3 = ig.math.Vec3 { x: 0.0, y: 6.0, z: 0.0 }
+    is_set: bool = false
+}
+
+const FOV: f32 = 0.95
+const BOOM: f32 = 5.6
+/// How far round the line from the camera to whoever is followed trunks and branches give way, metres.
+const CLEAR: f32 = 1.0
+
+fn View.turn(mut v: View, by: f32, up: f32) {
+    v.yaw += by
+    v.pitch = (v.pitch - up).clamp(-1.2, 0.5)
+}
+/// The way over the ground that is `ahead` and to the `right` as the camera looks, at most 1 long.
+fn View.way(v: View, ahead: f32, right: f32) -> ig.math.Vec3 {
+    let f = ig.demo.facing(v.yaw)
+    f.scale(ahead).add(ig.math.vec3(-f.z, 0.0, f.x).scale(right)).normalize_or(ig.math.Vec3.ZERO)
+}
+fn View.forward(v: View) -> ig.math.Vec3 {
+    let (s, c) = ig.math.sin_cos(v.pitch)
+    let f = ig.demo.facing(v.yaw)
+    ig.math.vec3(f.x * c, s, f.z * c)
+}
+
+/// Opens the renderer on the page's canvas, drawn as `look/<quality>.json` says.
+fn Stage.open(pack: ig.data.Pack, quality: str, size: (u32, u32)) -> Stage
+    needs { ig.gpu.Driver, ig.render.Shaders } fails { ig.gpu.Refused, Unshown } {
+    let text = words(pack, "look/$quality.json")?
+    let quality = std.json.decode<Quality>(text) catch {
+        bad => fail Unshown { why: "look/$quality.json: ${bad.format()}" }
+    }
+    let shown = ig.render.Size { width: size.0, height: size.1 }
+    let r = ig.render.Renderer.on_surface(ig.render.open_gpu()?, .Canvas("game"), shown, .Vsync, .{
+        settings: quality.renderer, switches: ig.render.Switches {}.read(quality.switches)
+    })?
+    let day = ig.render.Daytime.sun_at(.{ elevation: 34.0, azimuth: 128.0 })
+    let light = r.light.models.outdoors(ig.render.Outdoors.fair(day))
+    let baked = model_of(pack, "crate")?
+    let crate = r.meshes.models.upload(mut r.core, baked)
+    Stage {
+        renderer: r, pack: ig.data.Pack.new(), crate, light, quality, width: size.0.to_f32(), height: size.1.to_f32()
+    }
+}
+
+fn Stage.resize(mut s: Stage, width: u32, height: u32) {
+    s.renderer.resize(.{ width, height })
+    s.width = width.to_f32()
+    s.height = height.to_f32()
+}
+
+fn Stage.height(s: Stage, x: f32, z: f32) -> f32 { if s.ground is .Some(g) { g.height(x, z) } else { 0.0 } }
+
+/// Has the picture be of the island `w` is on, and the straw as it now lies.
+fn Stage.raise(mut s: Stage, w: ig.demo.Demo) needs { ig.gpu.Driver } {
+    let .Some(ground) = w.made.ground else { return }
+    let of = [w.island.node(), w.town.node(), w.layout.node()]
+    if s.raised[..] != of[..] {
+        if w.made.town is .Some(town) { s.raise_island(ground, town) }
+        s.raised = of.to_vec()
+        s.lying = []
+    }
+    let lying: Vec<(ig.math.Coord, u8)> = []
+    w.elements.field.each { at, cell => if cell.ground > 0 { lying.push((at, cell.ground)) } }
+    if lying == s.lying { return }
+    if s.straw is .Some(old) { s.renderer.meshes.blades.remove(mut s.renderer.core, old) }
+    let straw = grown(w, ground, lying)
+    s.straw = if straw.is_empty() { .None } else { .Some(s.renderer.meshes.blades.add(mut s.renderer.core, straw)) }
+    s.lying = lying
+}
+
+/// The island and what stands on it, in place of what was there.
+fn Stage.raise_island(mut s: Stage, ground: ig.ground.Ground, town: ig.settlement.Settlement) needs { ig.gpu.Driver } {
+    s.scenery.clear(mut s.renderer)
+    s.scenery.town(mut s.renderer, town, ig.demo.cottages(), ground.land)
+    s.scenery.land(mut s.renderer, ground.land, ground.props, s.quality.island)
+    let pack = std.mem.replace(mut s.pack, ig.data.Pack.new())
+    s.scenery.props(mut s.renderer, ground.props, s.quality.island, { name => recipe(pack, name) })
+    s.pack = pack
+    s.ground = .Some(ground.clone())
+}
+
+fn recipe(pack: ig.data.Pack, name: str) -> Option<ig.props.Recipe> {
+    let text = pack.text("look/props/$name.json")?
+    (try ig.props.Recipe.from_json(text)).ok()
+}
+
+/// The field's stalks: golden straw, low and black where it burnt.
+fn grown(w: ig.demo.Demo, ground: ig.ground.Ground, lying: [(ig.math.Coord, u8)]) -> Vec<ig.render.Blade> {
+    let straw = if w.made.burning is .Some(rules) { rules.material("straw") ?? 0 } else { 0 }
+    let blades: Vec<ig.render.Blade> = []
+    for (at, is) in lying {
+        let whole = is.to_u64() == straw + 1
+        let (x, z) = w.elements.field.centre(at)
+        let rng = ig.math.Rng.seeded((at.i + 4096).to_u64() * 7919 + (at.j + 4096).to_u64())
+        for _ in 0..(if whole { 46u64 } else { 16u64 }) {
+            let (px, pz) = (x + rng.unit() - 0.5, z + rng.unit() - 0.5)
+            let shade = 0.75 + 0.5 * rng.unit()
+            let (base, tip) = if whole { (ig.math.vec3(0.30, 0.19, 0.05), ig.math.vec3(0.62, 0.44, 0.13)) }
+                else { (ig.math.vec3(0.012, 0.01, 0.009), ig.math.vec3(0.03, 0.025, 0.02)) }
+            blades.push(.{
+                position: ig.math.vec3(px, ground.height(px, pz), pz), facing: rng.unit() * std.f32.TAU
+                height: (if whole { 0.75 } else { 0.16 }) * shade, width: 0.022, bend: 0.15 + 0.3 * rng.unit()
+                base: base.scale(shade), tip: tip.scale(shade), occlusion: 0.7
+            })
+        }
+    }
+    blades
+}
+
+/// The camera a frame on, behind `who`.
+fn Stage.follow(mut s: Stage, troupe: Troupe, who: Option<ig.kernel.EntityId>, dt: f32) {
+    let .Some(id) = who else { return }
+    let .Some(me) = troupe.walkers.get(id) else { return }
+    let at = me.feet.add(ig.math.vec3(0.0, 1.45, 0.0))
+    let near = s.view.is_set && at.sub(s.view.at).length() < 6.0
+    s.view.at = if near { s.view.at.lerp(at, 1.0 - ig.math.exp(-14.0 * dt)) } else { at }
+    s.view.is_set = true
+}
+
+fn Stage.camera(s: Stage) -> ig.render.Camera {
+    let back = s.view.forward().scale(-1.0)
+    let far = if s.ground is .Some(g) { (g.raycast(s.view.at, back, BOOM + 0.4) - 0.4).max(0.6) } else { BOOM }
+    .{ eye: s.view.at.add(back.scale(far)), target: s.view.at, fov_y: FOV, near: 0.08, far: 600.0 }
+}
+
+/// Where on the picture a point is, in fractions of it, if it is before the camera.
+fn Stage.seen(s: Stage, at: ig.math.Vec3) -> Option<ig.math.Vec2> {
+    let (on, _) = s.camera().project(at, s.width / s.height)?
+    if on.x > -0.1 && on.x < 1.1 && on.y > -0.1 && on.y < 1.1 { .Some(on) } else { .None }
+}
+
+fn Stage.draw(mut s: Stage, frame: ig.client.Frame<ig.demo.Demo>, troupe: Troupe, shows: Shows, hud: Hud)
+    needs { ig.gpu.Driver } fails { ig.render.RenderFault } {
+    let bare = ig.render.Bare.new()
+    let models: Vec<ig.render.ModelInstance> = []
+    for w in troupe.walkers.rows {
+        models.push(ig.render.ModelInstance {
+            bones: w.bones, flash: .{ x: 1.0, y: 0.85, z: 0.6, w: w.flash }, ..bare.model(troupe.kit.model, w.place)
+        })
+    }
+    let half = frame.present.state.tuning.get().crate_half
+    for id in frame.present.state.crates.ids() {
+        let .Some(c) = frame.present.state.crates.get(id) else { continue }
+        let q = c.rigid.turn
+        let turn = ig.model.Quat { x: q.x, y: q.y, z: q.z, w: q.w }
+        // The model stands on its foot, the rigid body is told by its middle.
+        let at = (frame.position(id) ?? c.rigid.pos).sub(turn.rotate(ig.math.vec3(0.0, half, 0.0)))
+        let transform = ig.model.Rigid { rotation: turn, translation: at }.to_mat4()
+        models.push(bare.model(s.crate, transform))
+    }
+    let fields = s.scenery.cover(s.quality.grass).fields.to_vec()
+    if s.straw is .Some(straw) { fields.push(straw) }
+    s.renderer.overlays.interface.show(mut s.renderer.core, hud.ui.atlas())
+    let picture = ig.render.Frame {
+        camera: s.camera(), lighting: s.light, meshes: s.scenery.batches, box_sets: s.scenery.boxes
+        clearing: .{ toward: s.view.at, radius: CLEAR }
+        blades: .{ fields, fade: s.quality.grass }, models, particles: shows.out.particles, vfx: .Some(shows.out.vfx())
+        effects: .Some(.{ particles: shows.out.effects, lights: shows.out.lights, lamps: s.scenery.lamps, patches: [] })
+        time: shows.clock, wind: ig.math.vec2(2.2, 1.0), ui: hud.ui.paint().quads
+        guides: .{ vertices: [], indices: [] }, instances: [], boxes: [], spheres: [], model_tags: [], guide_tags: []
+    }
+    s.renderer.render(picture)?
+}

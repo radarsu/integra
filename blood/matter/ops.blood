@@ -1,0 +1,368 @@
+/// What changes matter: digging ([[Op.Carve]]), filling ([[Op.Fill]]), taking voxels out ([[remove]]) and growing
+/// back ([[heal]]). Each makes new bricks and pages among the world's nodes, and has its rows name them.
+namespace ig.matter
+
+/// Something done to matter.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    /// Dig out what `shape` covers wherever `strength` beats the matter's resistance. Strength falls off towards
+    /// the shape's edge, so harder matter gives way over less of it: a material of resistance `r` goes within the
+    /// shape shrunk to `1 - r / strength` of its size.
+    Carve { shape: Shape, strength: f32 }
+    /// Fill what `shape` covers with `material` where it is empty (a heap, a wall of earth).
+    Fill { shape: Shape, material: u8 }
+}
+
+/// What was done.
+@derive(Eq, Show)
+pub struct Outcome {
+    /// Cubic metres dug out, by material.
+    removed: [f32; 16]
+    /// Cubic metres filled in, by material.
+    added: [f32; 16]
+    /// Which bricks changed, in the order of their coordinates.
+    changed: Vec<Coord>
+}
+
+/// Everything dug out, cubic metres.
+pub fn Outcome.removed_total(o: Outcome) -> f32 {
+    let sum: f32 = 0.0
+    for m in o.removed { sum += m }
+    sum
+}
+
+/// What came out and went in, and bricks as they are to be listed (no content: the base's own again).
+priv struct Change { total: Outcome, bricks: std.BTreeMap<Coord, Entry> }
+
+priv fn Change.new() -> Change {
+    Change { total: Outcome { removed: [0.0; 16], added: [0.0; 16], changed: [] }, bricks: std.BTreeMap.new() }
+}
+
+/// Brick `c` was `was` and is, from `tick` on, what `done` says.
+priv fn Change.note(mut h: Change, c: Coord, was: ig.kernel.ContentHash, done: Done, tick: u64) {
+    if done.to == was { return }
+    for m in 0..MATERIALS {
+        h.total.removed[m] += done.removed[m].to_f32()
+        h.total.added[m] += done.added[m].to_f32()
+    }
+    h.bricks.insert(c, Entry { at: c, name: done.to, edited: tick })
+}
+
+/// Carry out `ops`, in order, on `w`'s matter: new bricks and pages are made, its [[Page]]s changed to name them.
+/// `tick` is when (healing waits from it). What came out and went in is returned.
+pub fn apply<S: ig.kernel.Columns + std.Storable + HasMatter>(
+    mut w: ig.kernel.World<S>, base: Base, ops: [Op], tick: u64,
+) -> Outcome {
+    on_matter(mut w) { mut s, mut nodes, mut rows =>
+        kept_follow(mut s.kept, s.pages, nodes, base)
+        let change = Change.new()
+        for op in ops {
+            let key = op.key(base)
+            op.each_brick(base) { c =>
+                let found = brick_name(s.kept, base, c)
+                let was = match change.bricks.get_view(c) { .Some(e) => e.name, .None => found }
+                let from = if ig.math.fault("matter.ops_read_stale_brick") { found } else { was }
+                let done = work_on(mut s.kept.memo, mut nodes, base, Work { at: c, from, op: key }) { mut voxels, _, mut done =>
+                    match op {
+                        .Carve { shape, strength } => carve(base, c, mut voxels, shape, strength, mut done.removed),
+                        .Fill { shape, material } => fill_shape(base, c, mut voxels, shape, material, mut done.added),
+                    }
+                }
+                change.note(c, was, done, tick)
+            }
+        }
+        finish(mut s, mut nodes, mut rows, base, change)
+    }
+}
+
+/// Remove exactly the voxels `voxels` (any order; empty ones and bedrock are left as they are) from `w`'s matter:
+/// what a collapse takes away to drop it elsewhere ([[settle]]), or a hand takes out of a heap. Like [[apply]], new
+/// bricks and pages are made and what came out is returned.
+pub fn remove<S: ig.kernel.Columns + std.Storable + HasMatter>(
+    mut w: ig.kernel.World<S>, base: Base, voxels: [Coord], tick: u64,
+) -> Outcome {
+    let inside: Vec<Coord> = Vec.with_capacity(voxels.len())
+    for v in voxels { if base.extent.contains(v) { inside.push(v) } }
+    // Brick after brick, and each brick's voxels as they lie in it.
+    inside.sort_unstable_by { a, b => a.brick().cmp(b.brick()).then(a.place().cmp(b.place())) }
+    inside.dedup()
+    on_matter(mut w) { mut s, mut nodes, mut rows =>
+        kept_follow(mut s.kept, s.pages, nodes, base)
+        let change = Change.new()
+        let from: u64 = 0
+        while from < inside.len() {
+            let c = inside[from].brick()
+            let to = from
+            let key = ig.math.Fnv64 {}
+            key.write("remove")
+            key.write_u64(base.fingerprint)
+            while to < inside.len() && inside[to].brick() == c {
+                key.write_u64(inside[to].place())
+                to += 1
+            }
+            let was = brick_name(s.kept, base, c)
+            let done = work_on(mut s.kept.memo, mut nodes, base, Work { at: c, from: was, op: key.hash }) { mut voxels, _, mut done =>
+                for v in inside[from..to] {
+                    let old = voxels[v.place()]
+                    if fill(old) == 0 || material(old) == BEDROCK { continue }
+                    done.removed[material(old).to_u64()] += fill(old).to_u32()
+                    voxels[v.place()] = 0
+                }
+            }
+            change.note(c, was, done, tick)
+            from = to
+        }
+        finish(mut s, mut nodes, mut rows, base, change)
+    }
+}
+
+/// One healing pass over `w`'s matter: up to `budget` bricks last dug or filled at least `after` ticks before
+/// `tick`, in the order of their pages and then their coordinates from where the last pass stopped, each take a
+/// step of `step` back towards the base (and are dropped once they are the base again). A brick `occupied` says a
+/// body is in is left for a later pass. The bricks it was worked on. Call it every so often (the config's
+/// `every_secs`); healing is as deterministic as digging.
+pub fn heal<S: ig.kernel.Columns + std.Storable + HasMatter>(
+    mut w: ig.kernel.World<S>, base: Base, tick: u64, after: u64, step: u8, budget: u64, occupied: ig.math.Aabb -> bool,
+) -> Vec<Coord> {
+    on_matter(mut w) { mut s, mut nodes, mut rows =>
+        kept_follow(mut s.kept, s.pages, nodes, base)
+        let due: Vec<Entry> = []
+        for p in s.kept.pages {
+            let .Some(page) = nodes.get(p.name) else { continue }
+            for i in 0..p.bricks {
+                let e = page_entry(page, i)
+                if tick.saturating_sub(e.edited) >= after { due.push(e) }
+            }
+        }
+        let change = Change.new()
+        if due.len() > 0 {
+            let cursor = if s.head.is_set() { s.head.get().heal_cursor } else { 0 }
+            let start: u64 = 0
+            for i in 0..due.len() {
+                if pack(due[i].at) > cursor {
+                    start = i
+                    break
+                }
+            }
+            let key = ig.math.Fnv64 {}
+            key.write("heal")
+            key.write([step])
+            key.write_u64(base.fingerprint)
+            for n in 0..std.num.min(due.len(), budget) {
+                let e = due[(start + n) % due.len()]
+                cursor = pack(e.at)
+                if occupied(base.brick_bounds(e.at)) { continue }
+                let done = work_on(mut s.kept.memo, mut nodes, base, Work { at: e.at, from: e.name, op: key.hash }) {
+                    mut voxels, ground, mut _done => heal_brick(mut voxels, ground, step)
+                }
+                change.bricks.insert(e.at, Entry { at: e.at, name: done.to, edited: e.edited })
+            }
+            if s.head.is_set() { s.head.edit { mut h => h.heal_cursor = cursor } }
+        }
+        finish(mut s, mut nodes, mut rows, base, change)
+    }.changed
+}
+
+/// What the brick at `c` is named, if it is edited.
+@inline
+priv fn brick_name(k: Kept, base: Base, c: Coord) -> ig.kernel.ContentHash {
+    match brick_in(kept_column(k, base, c.x, c.z).bricks, c.y) { .Some(b) => b.name, .None => ig.kernel.NO_CONTENT }
+}
+
+/// What `work` makes of a brick, from what is remembered or by `run`: given its voxels to change, the base's brick
+/// there, and where to count what it takes out and puts in.
+priv fn work_on(
+    mut memo: Memo, mut nodes: ig.kernel.Nodes, base: Base, work: Work, run: (mut [u8], [u8], mut Done) -> (),
+) -> Done {
+    if memo_get(mut memo, work) is .Some(done) && (done.to.is_none() || nodes.touch(done.to)) { return done }
+    let ground: [u8; 4096] = [0; 4096]
+    base.brick(work.at, mut ground)
+    let voxels = ground
+    if nodes.get(work.from) is .Some(brick) { let _ = std.slice.copy_from(mut voxels, brick.bytes()) }
+    let done = Done { to: ig.kernel.NO_CONTENT, removed: [0; 16], added: [0; 16] }
+    run(mut voxels, ground, mut done)
+    if voxels[..] != ground[..] { done.to = nodes.put([], voxels) }
+    memo_put(mut memo, work, done)
+    done
+}
+
+/// Write the bricks of `change` into their pages, those into `s`, and sum it up.
+priv fn finish(
+    mut s: State, mut nodes: ig.kernel.Nodes, mut rows: Rows, base: Base, move change: Change,
+) -> Outcome {
+    let Change { total, bricks } = move change
+    let s3 = base.config.voxel * base.config.voxel * base.config.voxel / 15.0
+    for m in 0..MATERIALS {
+        total.removed[m] *= s3
+        total.added[m] *= s3
+    }
+    if bricks.is_empty() { return total }
+    // Page after page, and each page's bricks in their order.
+    let made: Vec<Entry> = Vec.with_capacity(bricks.len())
+    bricks.for_each { at, e =>
+        total.changed.push(at)
+        made.push(e)
+    }
+    made.sort_by { a, b => page_of(a.at.x).cmp(page_of(b.at.x)).then(page_of(a.at.z).cmp(page_of(b.at.z))) }
+    let from: u64 = 0
+    while from < made.len() {
+        let (x, z) = (page_of(made[from].at.x), page_of(made[from].at.z))
+        let to = from
+        while to < made.len() && page_of(made[to].at.x) == x && page_of(made[to].at.z) == z { to += 1 }
+        let id = s.pages.find { p => p.x == x && p.z == z }
+        let old = match id { .Some(e) => match s.pages.get(e) { .Some(p) => p.hash, .None => ig.kernel.NO_CONTENT }, .None => ig.kernel.NO_CONTENT }
+        let entries = page_changed(nodes, old, made[from..to])
+        from = to
+        if entries.len() == 0 {
+            if id is .Some(e) { rows.gone.push(e) }
+            continue
+        }
+        let page = Page { x, z, hash: page_put(mut nodes, entries), bricks: entries.len() }
+        match id { .Some(e) => { let _ = s.pages.insert(e, page) }, .None => rows.pages.push(page) }
+    }
+    if s.head.is_set() {
+        s.head.edit { mut h =>
+            h.revision += 1
+            h.changed += made.len()
+        }
+    }
+    total
+}
+
+/// What the page named `old` lists once the bricks of `made` are as they say (no content: the base's own, which
+/// no page lists).
+priv fn page_changed(nodes: ig.kernel.Nodes, old: ig.kernel.ContentHash, made: [Entry]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let next: u64 = 0
+    if nodes.get(old) is .Some(page) {
+        for i in 0..page.fanout() {
+            let e = page_entry(page, i)
+            while next < made.len() && made[next].at < e.at {
+                if !made[next].name.is_none() { out.push(made[next]) }
+                next += 1
+            }
+            if next < made.len() && made[next].at == e.at { continue }
+            out.push(e)
+        }
+    }
+    for e in made[next..] { if !e.name.is_none() { out.push(e) } }
+    out
+}
+
+/// A number the same operation always has, and no other.
+priv fn Op.key(op: Op, base: Base) -> u64 {
+    let h = ig.math.Fnv64 {}
+    h.write_u64(base.fingerprint)
+    match op {
+        .Carve { shape, strength } => {
+            h.write([1])
+            shape_hash(shape, mut h)
+            h.write_f32(strength)
+        },
+        .Fill { shape, material } => {
+            h.write([2, material])
+            shape_hash(shape, mut h)
+        },
+    }
+    h.hash
+}
+
+/// The bricks it may touch, within the base's extent, in the order of their coordinates.
+priv fn Op.each_brick(op: Op, base: Base, visit: Coord -> ()) {
+    let s = base.config.voxel
+    let box = match op { .Carve { shape, strength: _ } => shape.bounds(), .Fill { shape, material: _ } => shape.bounds() }
+    let (low, high) = (base.extent.low, base.extent.high)
+    for x in op_first(box.min.x / s, low.x)..=op_last(box.max.x / s, high.x) {
+        for y in op_first(box.min.y / s, low.y)..=op_last(box.max.y / s, high.y) {
+            for z in op_first(box.min.z / s, low.z)..=op_last(box.max.z / s, high.z) { visit(Coord { x, y, z }) }
+        }
+    }
+}
+
+@inline priv fn op_first(v: f32, low: i32) -> i32 { brick_of(std.num.max(floor(v), low)) }
+@inline priv fn op_last(v: f32, high: i32) -> i32 { brick_of(std.num.min(floor(v), high - 1)) }
+
+priv fn carve(base: Base, c: Coord, mut voxels: [u8], shape: Shape, strength: f32, mut removed: [u32; 16]) {
+    let s = base.config.voxel
+    let o = c.corner()
+    for lz in 0..BRICK {
+        for lx in 0..BRICK {
+            let start = index(lx.to_u64(), 0, lz.to_u64())
+            // Each material's interval on this column, once.
+            let known: u32 = 0
+            let intervals: [Option<Span>; 16] = [.None; 16]
+            for ly in 0..BRICK {
+                let at = start + ly.to_u64()
+                let v = voxels[at]
+                let f = fill(v)
+                let m = material(v).to_u64()
+                if f == 0 || m == 0 || m >= base.config.materials.len() { continue }
+                let resistance = base.config.materials[m].resistance
+                if !(strength > resistance) { continue }
+                if known & (1 << m.to_u32()) == 0 {
+                    known |= 1 << m.to_u32()
+                    intervals[m] = shape.interval(base.middle(o.x + lx), base.middle(o.z + lz), 1.0 - resistance / strength)
+                }
+                let .Some(on) = intervals[m] else { continue }
+                let y0 = (o.y + ly).to_f32() * s
+                let top = y0 + f.to_f32() * s / 15.0
+                if on.high <= y0 || on.low >= top { continue }
+                // A voxel is filled from its bottom, so only what is left under the carve can stay as it is. What is
+                // left over it (a cut from below, or through the middle) would float, and is not shifted down: the
+                // voxel keeps its bottom part when that loses less than the carve takes, and is left whole
+                // otherwise. A tunnel's roof lands on the nearest voxel boundary; a dug floor stays as smooth as it
+                // was.
+                let below = if on.low > y0 { on.low - y0 } else { 0.0 }
+                let over = if on.high < top { top - on.high } else { 0.0 }
+                let taken = (top - y0) - below - over
+                let left = if over <= 0.0 || over <= taken { std.num.min(quantize(below / s), f) } else { f }
+                removed[m] += (f - left).to_u32()
+                voxels[at] = voxel(m.to_u8(), left)
+            }
+        }
+    }
+}
+
+priv fn fill_shape(base: Base, c: Coord, mut voxels: [u8], shape: Shape, with: u8, mut added: [u32; 16]) {
+    let s = base.config.voxel
+    let o = c.corner()
+    for lz in 0..BRICK {
+        for lx in 0..BRICK {
+            let .Some(on) = shape.interval(base.middle(o.x + lx), base.middle(o.z + lz), 1.0) else { continue }
+            let start = index(lx.to_u64(), 0, lz.to_u64())
+            for ly in 0..BRICK {
+                let y0 = (o.y + ly).to_f32() * s
+                if on.high <= y0 || on.low >= y0 + s { continue }
+                let at = start + ly.to_u64()
+                let f = fill(voxels[at])
+                let solid = f.to_f32() * s / 15.0
+                let from = if on.low > y0 { on.low - y0 } else { 0.0 }
+                let to = if on.high < y0 + s { on.high - y0 } else { s }
+                // Matter only grows up from what holds it: the voxel's own solid part, or its floor.
+                if from > solid + 1e-4 && from >= s * 0.5 { continue }
+                let target = quantize(to / s)
+                if target <= f { continue }
+                let m = if f > 0 && !ig.math.fault("matter.top_up_recolours") { material(voxels[at]) } else { with }
+                added[with.to_u64()] += (target - f).to_u32()
+                voxels[at] = voxel(m, target)
+            }
+        }
+    }
+}
+
+/// One step of a brick growing back towards `ground` (its base): each voxel's fill moves `step` towards the
+/// base's, and takes the base's material wherever the base has any.
+priv fn heal_brick(mut voxels: [u8], ground: [u8], step: u8) {
+    for i in 0..voxels.len() {
+        let (v, g) = (voxels[i], ground[i])
+        if v == g { continue }
+        let (f, gf) = (fill(v), fill(g))
+        let near = if f < gf { if gf - f > step { f + step } else { gf } } else if f - gf > step { f - step } else { gf }
+        voxels[i] = voxel(if gf > 0 { material(g) } else { material(v) }, near)
+    }
+}
+
+/// Pack a brick coordinate into a number (21 bits each, offset).
+pub fn pack(c: Coord) -> u64 { (pack_axis(c.x) << 42) | (pack_axis(c.y) << 21) | pack_axis(c.z) }
+
+@inline priv fn pack_axis(v: i32) -> u64 { (v + 0x10_0000).to_u64() & 0x1f_ffff }

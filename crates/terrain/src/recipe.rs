@@ -1387,6 +1387,9 @@ impl Recipe {
         let fraction = |what: &str, x: f32| {
             if (0.0..=1.0).contains(&x) { Ok(()) } else { Err(format!("`{n}`: {what} must be within 0..1, is {x}")) }
         };
+        let octaves = |what: &str, count: u32| {
+            if (1..=12).contains(&count) { Ok(()) } else { Err(format!("`{n}`: {what} must be 1..=12")) }
+        };
         positive("size[0]", self.size[0])?;
         positive("size[1]", self.size[1])?;
         positive("cell", self.cell)?;
@@ -1400,6 +1403,7 @@ impl Recipe {
             if let Some(scale) = mask.scale {
                 positive(&what("mask.scale"), scale)?;
             }
+            octaves(&what("mask.octaves"), mask.octaves)?;
             if let Some(b) = mask.height
                 && !(b.iter().all(|v| v.is_finite()) && b[0] <= b[1] && b[1] <= b[2] && b[2] <= b[3])
             {
@@ -1408,11 +1412,15 @@ impl Recipe {
             if let Some(warp) = &mask.warp {
                 positive(&what("mask.warp.scale"), warp.scale)?;
                 finite(&what("mask.warp.amount"), warp.amount)?;
+                octaves(&what("mask.warp.octaves"), warp.octaves)?;
                 if mask.scale.is_none() {
                     return Err(format!("`{n}`: {} bends the region noise: it needs a `scale`", what("mask.warp")));
                 }
             }
             finite(&what("mask.edge"), mask.edge)?;
+            if mask.edge > 0.0 && self.shape.edges.is_none() {
+                return Err(format!("`{n}`: {} needs `shape.edges` (for its width)", what("mask.edge")));
+            }
             if let Some([weight, reach]) = mask.centre {
                 finite(&what("mask.centre"), weight)?;
                 positive(&what("mask.centre reach"), reach)?;
@@ -1454,12 +1462,11 @@ impl Recipe {
                 finite(&what("bias"), layer.bias)?;
                 positive(&what("lacunarity"), layer.lacunarity)?;
                 finite(&what("gain"), layer.gain)?;
-                if layer.octaves == 0 || layer.octaves > 12 {
-                    return Err(format!("`{n}`: {} must be 1..=12", what("octaves")));
-                }
+                octaves(&what("octaves"), layer.octaves)?;
                 if let Some(warp) = &layer.warp {
                     positive(&what("warp.scale"), warp.scale)?;
                     finite(&what("warp.amount"), warp.amount)?;
+                    octaves(&what("warp.octaves"), warp.octaves)?;
                 }
                 if let Some(mask) = &layer.mask {
                     check_mask(&what, mask)?;
@@ -1638,10 +1645,6 @@ impl Recipe {
                 fraction("shape.edges.sides", side)?;
             }
         }
-        if self.shape.layers.iter().any(|l| l.mask.as_ref().is_some_and(|m| m.edge > 0.0)) && self.shape.edges.is_none()
-        {
-            return Err(format!("`{n}`: a mask with an `edge` weight needs `shape.edges` (for its width)"));
-        }
         if let Some(b) = &self.shape.basins {
             if b.count[0] > b.count[1] || b.count[1] > 64 {
                 return Err(format!("`{n}`: shape.basins.count must be [low, high], high <= 64"));
@@ -1737,9 +1740,7 @@ impl Recipe {
                 {
                     fraction(&what(field), x)?;
                 }
-                if g.octaves == 0 || g.octaves > 12 {
-                    return Err(format!("`{n}`: {} must be 1..=12", what("octaves")));
-                }
+                octaves(&what("octaves"), g.octaves)?;
                 if let Some(levels) = g.levels {
                     ordered(&what("levels"), levels)?;
                 }

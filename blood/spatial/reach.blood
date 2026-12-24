@@ -1,0 +1,352 @@
+/// Hit queries: which bodies a strike's shape reaches ([[Targets.reach]]), in a fixed order.
+///
+/// A strike is a [[Reach]]: a sector in front of its striker, an arc it sweeps between two facings over
+/// a tick (a blade's swing, from where it pointed the tick before to where it points now: nothing passes
+/// between two ticks' sectors unstruck), a disc round a point on the ground, a ball round a point, a
+/// ball in front of a striker that never reaches behind it (a swipe), a lane along a line, a strip along
+/// a segment over the ground, or a capsule round a segment. A path of several lanes, or a shape and
+/// another, is a union ([[lanes]], [[Targets.reach]] takes any number). What may be struck is the
+/// caller's ([[Candidate]]: a key it orders by, its body's box and the point a line of sight must
+/// reach); who among those a shape holds may be struck at all is the caller's too, asked only of them
+/// (`keep`), and so is what blocks sight (`sight`: its solids, its smoke), so no world policy lives
+/// here.
+///
+/// **Over the ground, and up.** A flat shape (a disc, a strip) measures how far a body stands over the
+/// ground ([[Side]]: to its side as a round body's, its half width from its middle, as a sector's reach
+/// is; or to its box's nearest point), and holds it at the heights its [[Band]] says (its feet within a
+/// band, a jump clearing it; or any of its box in a band).
+///
+/// **Broadphase first, then exact.** [[Targets]] buckets its candidates in a [[BodyIndex]]; a query asks
+/// it for those the shapes' bounding boxes meet ([[Reach.bounds]]), tests each exactly, asks the caller
+/// whether it may be struck, then asks for sight of the ones that pass, so sight is only traced to
+/// bodies a shape holds and the caller keeps.
+///
+/// **Deterministic.** Every answer is sorted by candidate key, and every test is plain IEEE arithmetic
+/// and the kit's own elementary functions: a client predicting its own blow strikes whom the server
+/// does.
+namespace ig.spatial
+
+/// How far over the ground a flat shape measures a body to be.
+@derive(Copy, Eq, Show)
+pub enum Side {
+    /// To its side as a round body's: from its middle, less its half width (`half.x`).
+    Round
+    /// To its box's nearest point.
+    Box
+}
+
+/// At which heights a flat shape holds a body, over the shape's own height.
+@derive(Copy, Eq, Show)
+pub enum Band {
+    /// Its feet (the bottom of its box) between `low` and `high`: a jump that lifts them over `high`
+    /// clears it.
+    Feet { low: f32, high: f32 }
+    /// Some of its box between `low` and `high`.
+    Meets { low: f32, high: f32 }
+}
+
+/// Any height at all.
+pub const Band.ANY: Band = .Meets { low: std.f32.NEG_INFINITY, high: std.f32.INFINITY }
+
+/// Its feet within `height` above or below.
+@inline pub fn Band.feet(height: f32) -> Band { .Feet { low: -height, high: height } }
+
+/// Whether it holds a body at `centre`, `half` either way, over a shape at height `base`.
+pub fn Band.holds(band: Band, base: f32, centre: ig.math.Vec3, half: ig.math.Vec3) -> bool {
+    let feet = centre.y - half.y
+    let head = centre.y + half.y
+    match band {
+        .Feet { low, high } => feet >= base + low && feet <= base + high,
+        .Meets { low, high } => feet <= base + high && head >= base + low,
+    }
+}
+
+/// The heights every box it holds over `base` meets (some of them unbounded).
+@inline
+priv fn Band.span(band: Band, base: f32) -> (f32, f32) {
+    match band {
+        .Feet { low, high } | .Meets { low, high } => (base + low, base + high),
+    }
+}
+
+/// What a strike's shape is, in the world. `height` is how far above or below a body may stand (centre
+/// to centre), more for one taller than the reference (`half` of a sector or an arc: its striker's half
+/// extents; `tall` of a lane); every sight line ends at the candidate's [[Candidate.aim]].
+@derive(Copy, Eq, Show)
+pub enum Reach {
+    /// Bodies within `radius` over the ground of `apex` (to the nearest of one wider than `half`),
+    /// within `spread` radians either side of `facing` (flat, unit), seen from `eye`.
+    Sector { apex: ig.math.Vec3, half: ig.math.Vec3, facing: ig.math.Vec3, radius: f32, spread: f32, height: f32, eye: ig.math.Vec3 }
+    /// A sector swept from facing `from` to facing `to` (flat, unit) the short way round: every body
+    /// some sector between them, `spread` either side, reaches.
+    Arc { apex: ig.math.Vec3, half: ig.math.Vec3, from: ig.math.Vec3, to: ig.math.Vec3, radius: f32, spread: f32, height: f32, eye: ig.math.Vec3 }
+    /// Bodies within `radius` over the ground of `centre` (measured as `side` says) at the heights
+    /// `band` holds over it, seen from `eye`.
+    Disc { centre: ig.math.Vec3, radius: f32, band: Band, side: Side, eye: ig.math.Vec3 }
+    /// Bodies whose box is within `radius` of `centre`, seen from `eye`.
+    Ball { centre: ig.math.Vec3, radius: f32, eye: ig.math.Vec3 }
+    /// A ball in front of a striker at `from` facing `facing` (flat, unit) that reaches nobody behind
+    /// it: bodies whose box is within `radius` of `centre` and whose middle is less than `back` behind
+    /// `from` along `facing` (over the ground), seen from `eye`.
+    Swipe { centre: ig.math.Vec3, radius: f32, from: ig.math.Vec3, facing: ig.math.Vec3, back: f32, eye: ig.math.Vec3 }
+    /// Bodies a line from `from` along `way` (flat, unit), `length` long, passes within `half` of, seen
+    /// from the nearest point of the line.
+    Lane { from: ig.math.Vec3, way: ig.math.Vec3, length: f32, half: f32, height: f32, tall: f32 }
+    /// Bodies within `radius` over the ground (measured as `side` says, from the point of the segment
+    /// nearest their middle over the ground, round at its ends) of the segment from `from` to `to`, at
+    /// the heights `band` holds over that point, seen from it.
+    Strip { from: ig.math.Vec3, to: ig.math.Vec3, radius: f32, band: Band, side: Side }
+    /// Bodies whose box is within `radius` of the segment from `from` to `to`, seen from the nearest
+    /// point of the segment.
+    Capsule { from: ig.math.Vec3, to: ig.math.Vec3, radius: f32 }
+}
+
+/// What may be struck: the caller's `key` (answers are sorted by it), its body's centre and half
+/// extents, and the point a sight line must reach to strike it (its chest, say).
+@derive(Copy, Eq, Show)
+pub struct Candidate<K> {
+    pub key: K
+    pub centre: ig.math.Vec3
+    pub half: ig.math.Vec3
+    pub aim: ig.math.Vec3
+}
+
+/// `v` kept at 0 or more.
+@inline priv fn some(v: f32) -> f32 { if v > 0.0 { v } else { 0.0 } }
+
+/// How far over the ground a body at `centre`, `half` wide, stands from a striker at `apex`, `own` wide:
+/// to its nearest where it is wider, centre to centre where it is not.
+pub fn gap(apex: ig.math.Vec3, own: ig.math.Vec3, centre: ig.math.Vec3, half: ig.math.Vec3) -> f32 {
+    some(centre.sub(apex).horizontal().length() - some(half.x - own.x))
+}
+
+/// How far over the ground a body at `centre`, `half` either way, stands from `at`, as `side` measures
+/// (0 over it).
+pub fn flat(side: Side, at: ig.math.Vec3, centre: ig.math.Vec3, half: ig.math.Vec3) -> f32 {
+    match side {
+        .Round => some(centre.sub(at).horizontal().length() - half.x),
+        .Box => ig.math.Aabb.from_center(centre, half).closest_point(at).sub(at).horizontal().length(),
+    }
+}
+
+/// Whether bearing `to` (flat, not normalised) lies within `spread` either side of `facing`, or right on
+/// the apex.
+priv fn faces(to: ig.math.Vec3, facing: ig.math.Vec3, spread: f32) -> bool {
+    let along = to.length()
+    along < 1e-3 || to.dot(facing) / along >= ig.math.cos(spread.min(std.f32.PI))
+}
+
+/// `a` within half a turn either way of 0, for one within two turns.
+priv fn wrap(a: f32) -> f32 {
+    let r = a % std.f32.TAU
+    if r > std.f32.PI { r - std.f32.TAU } else if r < -std.f32.PI { r + std.f32.TAU } else { r }
+}
+
+/// Whether bearing `to` (flat) lies on the arc swept from `from` to `until` the short way round, `spread`
+/// either side.
+priv fn swept(to: ig.math.Vec3, from: ig.math.Vec3, until: ig.math.Vec3, spread: f32) -> bool {
+    if to.length() < 1e-3 || faces(to, from, spread) || faces(to, until, spread) { return true }
+    let start = ig.math.atan2(from.x, from.z)
+    let sweep = wrap(ig.math.atan2(until.x, until.z) - start)
+    let at = wrap(ig.math.atan2(to.x, to.z) - start)
+    if sweep >= 0.0 { at >= 0.0 && at <= sweep } else { at >= sweep && at <= 0.0 }
+}
+
+/// The nearest point to `p` of the segment `a`..`b`.
+priv fn nearest(a: ig.math.Vec3, b: ig.math.Vec3, p: ig.math.Vec3) -> ig.math.Vec3 {
+    let ab = b.sub(a)
+    let len = ab.length_squared()
+    if len <= 0.0 { a } else { a.add_scaled(ab, (p.sub(a).dot(ab) / len).clamp(0.0, 1.0)) }
+}
+
+/// How far along the segment `a`..`b` (0 to 1) the point nearest `p` over the ground is.
+priv fn along_flat(a: ig.math.Vec3, b: ig.math.Vec3, p: ig.math.Vec3) -> f32 {
+    let ab = b.sub(a).horizontal()
+    let len = ab.length_squared()
+    if len < 1e-8 { 0.0 } else { (p.sub(a).horizontal().dot(ab) / len).clamp(0.0, 1.0) }
+}
+
+/// How far the box `bounds` is from the point `p` (0 inside).
+@inline priv fn to_box(bounds: ig.math.Aabb, p: ig.math.Vec3) -> f32 { p.max(bounds.min).min(bounds.max).sub(p).length() }
+
+/// The point of segment `a`..`b` nearest the box `bounds` (its distance to it is convex along the
+/// segment: found by a fixed number of halvings, the same everywhere).
+priv fn nearest_to_box(a: ig.math.Vec3, b: ig.math.Vec3, bounds: ig.math.Aabb) -> ig.math.Vec3 {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..40 {
+        let third = (hi - lo) / 3.0
+        let m1 = lo + third
+        let m2 = hi - third
+        if to_box(bounds, a.lerp(b, m1)) <= to_box(bounds, a.lerp(b, m2)) { hi = m2 } else { lo = m1 }
+    }
+    a.lerp(b, (lo + hi) * 0.5)
+}
+
+/// The lanes along `path` (points in order, flat or not), `half` either side, `height` above or below
+/// (more for a body taller than `tall`), appended to `out`: one per stretch of it longer than a tenth of
+/// a millimetre over the ground, each from its first point along its way over the ground. What a path
+/// strikes is what any of them does.
+pub fn lanes(path: [ig.math.Vec3], half: f32, height: f32, tall: f32, mut out: Vec<Reach>) {
+    for k in 1..path.len() {
+        let run = path[k].sub(path[k - 1]).horizontal()
+        let length = run.length()
+        if length >= 1e-4 { out.push(.Lane { from: path[k - 1], way: run.normalize_or_zero(), length, half, height, tall }) }
+    }
+}
+
+/// The box `r` round `a` and `b` over the ground, from `low` to `high`.
+@inline
+priv fn round(a: ig.math.Vec3, b: ig.math.Vec3, r: f32, low: f32, high: f32) -> ig.math.Aabb {
+    ig.math.Aabb {
+        min: ig.math.vec3(a.x.min(b.x) - r, low, a.z.min(b.z) - r),
+        max: ig.math.vec3(a.x.max(b.x) + r, high, a.z.max(b.z) + r),
+    }
+}
+
+/// A box every body it holds meets, for bodies no wider one way across than the other (see [[Targets]]
+/// for those that are), grown by what rounding may leave out (a millimetre).
+pub fn Reach.bounds(reach: Reach) -> ig.math.Aabb {
+    let b = match reach {
+        .Sector { apex, radius, height, .. } | .Arc { apex, radius, height, .. } => round(apex, apex, radius, apex.y - height, apex.y + height),
+        .Disc { centre, radius, band, .. } => {
+            let (low, high) = band.span(centre.y)
+            round(centre, centre, radius, low, high)
+        }
+        .Ball { centre, radius, .. } | .Swipe { centre, radius, .. } => ig.math.Aabb.from_center(centre, ig.math.Vec3.splat(radius)),
+        .Lane { from, way, length, half, height, .. } => round(from, from.add_scaled(way, length), half, from.y - height, from.y + height),
+        .Strip { from, to, radius, band, .. } => {
+            let (low, high) = band.span(from.y)
+            let (last_low, last_high) = band.span(to.y)
+            round(from, to, radius, low.min(last_low), high.max(last_high))
+        }
+        .Capsule { from, to, radius } => grown(ig.math.Aabb { min: from.min(to), max: from.max(to) }, ig.math.Vec3.splat(radius)),
+    }
+    // A millimetre more, and more far from the origin, past any rounding; an unbounded band's heights
+    // kept finite.
+    let min = b.min.max(ig.math.Vec3.splat(-1e9))
+    let max = b.max.min(ig.math.Vec3.splat(1e9))
+    grown(ig.math.Aabb { min, max }, ig.math.Vec3.splat(1e-3 + far(min, max) * 1e-6))
+}
+
+/// Whether it holds a body at `centre`, `half` either way, and from where sight to it is traced if so;
+/// with how far it stands from the shape's origin (over the ground for a sector, an arc, a disc and a
+/// lane; along it for a strip and a capsule, from `from`; to its box for a ball and a swipe).
+pub fn Reach.holds(reach: Reach, centre: ig.math.Vec3, half: ig.math.Vec3) -> Option<(ig.math.Vec3, f32)> {
+    match reach {
+        .Sector { apex, half: own, facing, radius, spread, height, eye } => {
+            let d = gap(apex, own, centre, half)
+            let level = (centre.y - apex.y).abs() <= height + some(half.y - own.y)
+            if d <= radius && level && faces(centre.sub(apex).horizontal(), facing, spread) { .Some((eye, d)) } else { .None }
+        }
+        .Arc { apex, half: own, from, to, radius, spread, height, eye } => {
+            let d = gap(apex, own, centre, half)
+            let level = (centre.y - apex.y).abs() <= height + some(half.y - own.y)
+            if d <= radius && level && swept(centre.sub(apex).horizontal(), from, to, spread) { .Some((eye, d)) } else { .None }
+        }
+        .Disc { centre: at, radius, band, side, eye } => {
+            let d = flat(side, at, centre, half)
+            if d <= radius && band.holds(at.y, centre, half) { .Some((eye, d)) } else { .None }
+        }
+        .Ball { centre: at, radius, eye } => {
+            let d = ig.math.Aabb.from_center(centre, half).distance_to(at)
+            if d <= radius && !(ig.math.fault("spatial.ball_drops_rim") && d == radius) { .Some((eye, d)) } else { .None }
+        }
+        .Swipe { centre: at, radius, from, facing, back, eye } => {
+            let d = ig.math.Aabb.from_center(centre, half).distance_to(at)
+            if d <= radius && centre.sub(from).horizontal().dot(facing) > -back { .Some((eye, d)) } else { .None }
+        }
+        .Lane { from, way, length, half: wide, height, tall } => {
+            let to = centre.sub(from).horizontal()
+            let along = to.dot(way)
+            let across = to.sub(way.scale(along)).length() - half.x
+            let past = if ig.math.fault("spatial.lane_end_short") { 0.0 } else { half.x }
+            let level = (centre.y - from.y).abs() <= height + some(half.y - tall)
+            if along >= -half.x && along <= length + past && across <= wide && level {
+                .Some((from.add_scaled(way, along.clamp(0.0, length)), some(along)))
+            } else {
+                .None
+            }
+        }
+        .Strip { from, to, radius, band, side } => {
+            let at = from.lerp(to, along_flat(from, to, centre))
+            if flat(side, at, centre, half) <= radius && band.holds(at.y, centre, half) { .Some((at, at.sub(from).length())) } else { .None }
+        }
+        .Capsule { from, to, radius } => {
+            let bounds = ig.math.Aabb.from_center(centre, half)
+            let near = nearest_to_box(from, to, bounds)
+            if to_box(bounds, near) <= radius { .Some((near, nearest(from, to, centre).sub(from).length())) } else { .None }
+        }
+    }
+}
+
+/// Bodies that may be struck, indexed for [[Targets.reach]]. Made once for a set of bodies as they stand
+/// (a tick's), it answers every shape asked of them.
+pub struct Targets<K> {
+    /// Every candidate, in the order given.
+    pub items: Vec<Candidate<K>> = []
+    index: BodyIndex = BodyIndex { cell: 4.0 }
+    /// How much wider one way across than the other its widest body is (`half.x` over `half.z`, or the
+    /// other way): what a shape's [[Reach.bounds]] grow by to meet it.
+    slack: f32 = 0.0
+}
+
+/// What a query of [[Targets]] works in, kept by whoever asks so that asking again allocates nothing.
+pub struct Struck {
+    slots: Vec<u32> = []
+    regions: Vec<ig.math.Aabb> = []
+}
+
+/// Hold these bodies instead, keeping the storage.
+pub fn Targets.set<K: std.Copy>(mut t: Targets<K>, items: [Candidate<K>]) {
+    t.items.clear()
+    t.index.clear()
+    t.slack = 0.0
+    for c in items {
+        t.items.push(c.clone())
+        t.index.push(ig.math.Aabb.from_center(c.centre, c.half))
+        t.slack = t.slack.max((c.half.x - c.half.z).abs())
+    }
+}
+
+/// Every candidate one of `shapes` holds ([[Reach.holds]]), `keep` keeps (asked once of each, only of
+/// those a shape holds: who may be struck at all) and `sight` sees from where that shape traces to (its
+/// first argument, the candidate's aim its second), with the least of how far it stands from the origin
+/// of each that holds and sees it, into `out` (emptied first), sorted by key.
+pub fn Targets.reach<K: Ord + std.Copy>(
+    t: Targets<K>,
+    shapes: [Reach],
+    keep: Candidate<K> -> bool,
+    sight: (ig.math.Vec3, ig.math.Vec3) -> bool,
+    mut work: Struck,
+    mut out: Vec<(K, f32)>,
+) {
+    out.clear()
+    let regions = std.mem.take(mut work.regions)
+    regions.clear()
+    let within = NOTHING
+    let grow = ig.math.vec3(t.slack, 0.0, t.slack)
+    for shape in shapes {
+        let b = grown(shape.bounds(), grow)
+        regions.push(b)
+        within = within.union(b)
+    }
+    t.index.candidates(within, mut work.slots, { slot =>
+        let c = t.items[slot.to_u64()].clone()
+        let body = t.index.get(slot)
+        let least: Option<f32> = .None
+        let kept: Option<bool> = .None
+        for i in 0..shapes.len() {
+            if !meets(body, regions[i]) { continue }
+            let .Some((from, d)) = shapes[i].holds(c.centre, c.half) else { continue }
+            if least is .Some(l) && (l <= d || ig.math.fault("spatial.union_keeps_first_gap")) { continue }
+            let may = kept ?? keep(c)
+            kept = .Some(may)
+            if !may { break }
+            if sight(from, c.aim) { least = .Some(d) }
+        }
+        if least is .Some(d) { out.push((c.key, d)) }
+    })
+    work.regions = regions
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+}

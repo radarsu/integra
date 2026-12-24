@@ -46,7 +46,8 @@ impl Newest {
         // Counted wide: the client picks the numbers, the top one included.
         let first = (u64::from(seq) + 1 - count as u64).max(u64::from(self.seq) + 1);
         self.seq = self.seq.max(seq);
-        u32::try_from(first).map_or(1..=0, |first| first..=seq)
+        // None: from past the last (`u32::MAX + 1` numbers were never sent).
+        u32::try_from(first).map_or(std::ops::RangeInclusive::new(1, 0), |first| first..=seq)
     }
 }
 

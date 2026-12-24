@@ -106,9 +106,12 @@ pub fn send_flight(log: String, token: String) {
 
 /// Send the flight log of a client that has stopped ([`crate::flight::dump_stopped`]) to the
 /// server, from its panic hook: the request is started at once and not awaited, since nothing of
-/// the client runs after the hook, and `keepalive` lets it finish while the page reloads.
+/// the client runs after the hook, and `keepalive` lets it finish while the page reloads, where the
+/// browser would take a log so long ([`crate::flight::outlives_page`]); a longer one finishes while
+/// the page stands, saying that its client stopped.
 pub fn send_stopped(log: String, token: &str) {
     let Some(window) = web_sys::window() else { return };
+    let keepalive = crate::flight::outlives_page(&log);
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
     init.set_body(&log.into());
@@ -116,7 +119,7 @@ pub fn send_stopped(log: String, token: &str) {
     let _ = js_sys::Reflect::set(&headers, &"authorization".into(), &format!("Bearer {token}").into());
     let _ = js_sys::Reflect::set(&headers, &"content-type".into(), &"application/x-ndjson".into());
     let _ = js_sys::Reflect::set(&init, &"headers".into(), &headers);
-    let _ = js_sys::Reflect::set(&init, &"keepalive".into(), &true.into());
+    let _ = js_sys::Reflect::set(&init, &"keepalive".into(), &keepalive.into());
     let _ = window.fetch_with_str_and_init("/api/flight", &init);
 }
 

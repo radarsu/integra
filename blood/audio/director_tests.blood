@@ -1,0 +1,353 @@
+/// The director: which voices start, are followed, mixed and let go, and what it tells the mixer.
+namespace ig.audio
+
+test "a new short sound keeps its attack at every frame rate" {
+    let steps: [f32; 4] = [1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0, 0.25]
+    for dt in steps {
+        let a = stage(Settings {}, 480)?
+        let shot = named(a, "shot")
+        assert a.play(shot, Emit {})
+        let commands = frame(mut a, dt)
+        let started = plays(commands)
+        assert started.len() == 1 && started[0].offset == 0.0
+        let mixer = Mixer.new(HZ)
+        let pcm = steady(0.0, 480)
+        pcm.data[0] = 0.5
+        mixer.load(a.bank.get(shot).samples[0], move pcm)
+        mixer.apply(commands)
+        // The mix comes out as late as the limiter looks ahead.
+        assert heard(mut mixer, 512)[Limiter.new(HZ, CEILING).delay()] > 0.0
+        assert plays(frame(mut a, 0.02)).is_empty()
+        assert a.stats.mixed == 0
+    }
+}
+
+test "a voice followed silently comes back where it would be" {
+    let a = stage(Settings {}, 48_000)?
+    let _ = a.play(named(a, "shot"), put(1000.0, 0.0, 0.0))
+    assert plays(frame(mut a, 0.02)).is_empty()
+    a.listen(standing(1000.0, 0.0, 0.0))
+    let started = plays(frame(mut a, 0.02))
+    assert started.len() == 1 && (started[0].offset - 960.0).abs() < 0.01
+}
+
+test "holding changes the pitch and keeps the variation drawn" {
+    let a = stage(Settings {}, 48_000)?
+    let sound = named(a, "varied")
+    a.hold(1, sound, Emit {})
+    let first = plays(frame(mut a, 0.02))
+    for _ in 0..3 {
+        a.hold(1, sound, Emit {})
+        assert frame(mut a, 0.02).is_empty()
+    }
+    a.hold(1, sound, Emit { pitch: 1.5, volume: 0.5 })
+    let commands = told(frame(mut a, 0.02))
+    assert commands[0].op == Commands.SET && commands[0].w[0] == first[0].slot
+    let p = read_params(commands[0].w[1..])
+    assert (p.rate / first[0].params.rate - 1.5).abs() < 1e-5
+    assert (p.gain[0] / first[0].params.gain[0] - 0.5).abs() < 1e-5
+}
+
+test "a critical sound takes the place of a loop nobody hears" {
+    let a = stage(Settings { most: 4 }, 48_000)?
+    let sound = named(a, "loop")
+    for key in 0..4 { a.hold(key, sound, put(1000.0, 0.0, 0.0)) }
+    let _ = frame(mut a, 0.02)
+    assert a.play(named(a, "shot"), Emit {})
+    assert a.stats.stolen == 1
+    assert plays(frame(mut a, 0.02)).len() == 1
+}
+
+test "what is heard keeps its place from what matters less" {
+    let a = stage(Settings { most: 1 }, 48_000)?
+    assert a.play(named(a, "shot"), Emit { volume: 0.1 })
+    assert !a.play(named(a, "quiet"), Emit { volume: 10.0 })
+    assert a.stats.refused == 1 && a.stats.stolen == 0
+}
+
+test "what is heard is judged from where the listener is now" {
+    let a = stage(Settings { most: 1 }, 48_000)?
+    assert a.play(named(a, "shot"), put(0.0, 0.0, 0.0))
+    a.listen(standing(1000.0, 0.0, 0.0))
+    assert a.play(named(a, "quiet"), Emit {})
+}
+
+test "twins of one frame merge whatever the cooldown and the room" {
+    let a = stage(Settings { most: 1 }, 48_000)?
+    let sound = named(a, "merge")
+    assert a.play(sound, put(0.0, 0.0, -2.0)) && a.play(sound, put(0.0, 0.0, -2.0))
+    assert a.stats.merged == 1
+    assert plays(frame(mut a, 0.02)).len() == 1
+    assert !a.play(sound, put(0.0, 0.0, -2.0))
+}
+
+test "of a sound played too often the louder is heard" {
+    let a = stage(Settings { most: 1 }, 48_000)?
+    let sound = named(a, "capped")
+    assert a.play(sound, Emit {})
+    assert !a.play(sound, Emit { volume: 0.5 })
+    assert a.play(sound, Emit { volume: 2.0 })
+    assert plays(frame(mut a, 0.02)).len() == 1
+}
+
+/// A world that is all wall, or none, and what was asked of it.
+priv struct Fog { thick: f32, asked: Vec<ig.math.Vec3> = [] }
+
+impl Surroundings for Fog {
+    fn line(mut w: Fog, _from: ig.math.Vec3, to: ig.math.Vec3) -> f32 {
+        w.asked.push(to)
+        w.thick
+    }
+}
+
+test "first asks keep to the budget, and those waiting keep their attack" {
+    let a = stage(Settings { occlusion_per_frame: 2 }, 1920)?
+    let sound = named(a, "shot")
+    let starts: u64 = 0
+    for _ in 0..4 {
+        // Held by keys of their own, so they do not merge; short all the same.
+        for key in 0..7 { a.hold(key, sound, put(0.0, 0.0, -2.0)) }
+        let fog = Fog { thick: 1.0 }
+        a.update(1.0 / 30.0, mut fog)
+        assert a.stats.asked <= 2 && a.stats.lines == fog.asked.len() && a.stats.lines <= Settings {}.occlusion_lines
+        for p in plays(a.take_commands()) {
+            assert p.offset == 0.0
+            // Never clear through a wall at first.
+            assert p.params.cutoff[0] < 5000.0
+            starts += 1
+        }
+    }
+    assert starts == 7
+}
+
+test "the most important sound is asked about first" {
+    let a = stage(Settings { occlusion_per_frame: 1 }, 48_000)?
+    a.hold(1, named(a, "quiet"), put(-2.0, 0.0, 0.0))
+    let _ = a.play(named(a, "shot"), put(2.0, 0.0, 0.0))
+    let fog = Fog { thick: 0.0 }
+    a.update(0.02, mut fog)
+    assert fog.asked.len() == 1 && fog.asked[0] == ig.math.vec3(2.0, 0.0, 0.0)
+    assert a.stats.mixed == 1 && a.stats.waiting == 1
+}
+
+test "sound takes its time to arrive, and arrives whole" {
+    let a = stage(Settings {}, 48_000)?
+    let _ = a.play(named(a, "travel"), put(0.0, 0.0, -34.3))
+    assert plays(frame(mut a, 0.25)).is_empty()
+    assert plays(frame(mut a, 0.05)).is_empty()
+    let started = plays(frame(mut a, 0.06))
+    assert started.len() == 1 && started[0].offset == 0.0
+}
+
+test "commands are taken once" {
+    let a = stage(Settings {}, 48_000)?
+    let _ = a.play(named(a, "shot"), Emit {})
+    assert plays(frame(mut a, 0.02)).len() == 1
+    assert a.take_commands().is_empty()
+    assert frame(mut a, 0.02).is_empty()
+    a.hush(0.0)
+    assert a.take_commands()[0] == Commands.HUSH
+    assert a.take_commands().is_empty()
+}
+
+/// The samples `words` let go, in order.
+priv fn unloads(words: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in told(words) { if c.op == Commands.UNLOAD { out.push(c.w[0]) } }
+    out
+}
+
+test "a sample let go fades its voices out and is missing until it is made again" {
+    let a = stage(Settings {}, 48_000)?
+    let shot = named(a, "shot")
+    let sample = a.bank.get(shot).samples[0]
+    let mixer = Mixer.new(HZ)
+    mixer.load(sample, steady(0.5, 48_000))
+    assert a.play(shot, Emit {})
+    mixer.apply(frame(mut a, 1.0 / 60.0))
+    let last = heard(mut mixer, 2048)[2047]
+    assert last > 0.1
+
+    a.unload(sample)
+    assert !a.has(sample) && !a.ready()
+    let commands = frame(mut a, 1.0 / 60.0)
+    assert unloads(commands) == [sample]
+    assert frame(mut a, 1.0 / 60.0).is_empty()
+    mixer.apply(commands)
+    assert !mixer.has(sample)
+    let after = heard(mut mixer, 9600)
+    let (jump, tail): (f32, f32) = (0.0, 0.0)
+    for i in 0..9600 {
+        jump = jump.max((after[i] - last).abs())
+        last = after[i]
+        if i >= 9120 { tail = tail.max(after[i].abs()) }
+    }
+    // No click, not cut at once, silent once faded.
+    assert jump < 0.01 && after[600] > 0.05 && tail < 1e-6
+    assert mixer.take_stats().voices == 0
+
+    // A sound that needs it is silent and says so; made again, it plays again.
+    assert !a.play(shot, Emit {})
+    assert a.take_missing() == [sample]
+    a.loaded(sample, 48_000, HZ)
+    mixer.load(sample, steady(0.5, 48_000))
+    assert a.has(sample) && mixer.has(sample) && a.play(shot, Emit {})
+    let again = frame(mut a, 1.0 / 60.0)
+    assert plays(again).len() == 1
+    mixer.apply(again)
+    assert heard(mut mixer, 2048)[2047] > 0.1
+}
+
+test "a sample given since is not missing any more" {
+    let a = stage(Settings {}, 48_000)?
+    let sample = a.bank.get(named(a, "shot")).samples[0]
+    a.unload(sample)
+    assert !a.play(named(a, "shot"), Emit {})
+    a.loaded(sample, 48_000, HZ)
+    assert a.take_missing().is_empty()
+}
+
+test "a sample made again before the mixer was told is not let go" {
+    let a = stage(Settings {}, 48_000)?
+    let sample = a.bank.get(named(a, "shot")).samples[0]
+    a.unload(sample)
+    a.loaded(sample, 48_000, HZ)
+    assert unloads(frame(mut a, 1.0 / 60.0)).is_empty() && a.has(sample)
+    a.unload(sample)
+    a.unload(sample)
+    assert unloads(a.take_commands()) == [sample]
+}
+
+priv const OWLS: str = r#"{
+    "sounds": { "owl": {"recipe": "hoot", "bus": "effects", "variants": 2, "travels": false} },
+    "recipes": { "hoot": {"length": 0.5, "layers": [{"source": {"noise": "pink"}}]} },
+    "events": { "owl.call": "owl", "owl.both": ["owl", "shot"] }
+}"#
+
+/// Why `library` cannot be added, if it cannot.
+priv fn Audio.refused(mut a: Audio, text: str) -> str fails { std.json.Bad } {
+    let library = Library.parse(text)?
+    let added = try a.add(move library)
+    if added is .Err(e) { e.why.clone() } else { "" }
+}
+
+test "a file added as it comes keeps what was there and comes back to its own" {
+    let a = stage(Settings {}, 4800)?
+    let (sounds, samples, shot) = (a.bank.sounds.len(), a.bank.samples.len(), named(a, "shot"))
+    assert a.bank.event("owl.call").is_empty()
+    a.add(Library.parse(OWLS)?)?
+    assert named(a, "shot") == shot
+    assert a.bank.sounds.len() == sounds + 1 && a.bank.samples.len() == samples + 2
+    let owl = named(a, "owl")
+    assert a.bank.event("owl.both") == [owl, shot]
+    // Not loaded yet: silent, and its samples asked for.
+    assert !a.play_event("owl.call", Emit {}) && a.take_missing().len() == 2
+    for id in samples..a.bank.samples.len() { a.loaded(id.to_u32(), 4800, HZ) }
+    assert a.play_event("owl.call", Emit {})
+    assert a.refused(OWLS)?.contains("`hoot` is defined twice")
+    assert a.refused(r#"{"events": {"bat.call": "bat", "bat.ok": "shot"}}"#)?.contains("no sound `bat`")
+    // Nothing is added unless all of it is.
+    assert a.bank.event("bat.ok").is_empty()
+
+    a.remove(Library.parse(OWLS)?)
+    assert a.bank.event("owl.call").is_empty() && a.bank.sound("owl") is .None
+    a.add(Library.parse(OWLS)?)?
+    assert named(a, "owl") == owl && a.bank.samples.len() == samples + 2
+}
+
+priv fn is_awaited(name: str) -> bool { name.starts_with("shot.fireball.") }
+
+test "a chain comes to the most particular event named, or waits for its file" {
+    let a = stage(Settings {}, 4800)?
+    a.add(Library.parse(r#"{"events": {"step.soil": "shot", "step.hush": {"layers": []}}}"#)?)?
+    let file = r#"{"events": {"shot.fireball.fly": "loop"}}"#
+    let soil = a.bank.key("step.soil") ?? EventId { index: 99 }
+    let step = Chain.of(["step", "grass"]).or(["step", "soil"])
+    assert a.bank.resolve(step, is_awaited) == Resolved.Named { event: soil, name: 1 }
+    // Silent on purpose stops the chain.
+    assert a.bank.resolve(Chain.of(["step", "hush"]).or(["step", "soil"]), is_awaited).event() == a.bank.key("step.hush")
+    let fly = Chain.of(["shot", "fireball", "fly"]).or(["shot", "fire", "fly"]).or(["step", "soil"])
+    assert a.bank.resolve(fly, is_awaited) == Resolved.Pending
+    assert a.bank.resolve(Chain.of(["nothing"]), is_awaited) == Resolved.Unnamed
+    assert !a.play_event(Resolved.Pending, Emit {})
+
+    a.add(Library.parse(file)?)?
+    let flies = a.bank.key("shot.fireball.fly") ?? EventId { index: 99 }
+    assert a.bank.resolve(fly, is_awaited) == Resolved.Named { event: flies, name: 0 }
+    assert a.play_event(flies, Emit {})
+    a.remove(Library.parse(file)?)
+    assert a.bank.resolve(fly, is_awaited) == Resolved.Pending
+    assert !a.bank.names(flies) && a.bank.key("shot.fireball.fly") is .None
+    a.add(Library.parse(file)?)?
+    assert a.bank.key("shot.fireball.fly") == Option.Some(flies)
+    assert a.bank.events() == ["shot.fireball.fly", "step.hush", "step.soil"]
+}
+
+test "an event played within a while starts once it can, or is dropped" {
+    let bank = bank_of(r#"{
+        "buses": {"interface": {"world": false}},
+        "sounds": { "tick": {"recipe": "r", "bus": "interface", "spatial": false} },
+        "recipes": {"r": {"length": 0.5, "layers": [{"source": {"noise": "white"}}]}},
+        "events": { "ui.tick": "tick" }
+    }"#)?
+    let a = Audio.new(move bank, HZ, Settings {})
+    assert !a.play_event_within("ui.tick", Emit {}, 0.5)
+    assert plays(frame(mut a, 0.1)).is_empty()
+    a.loaded(0, 4800, HZ)
+    assert plays(frame(mut a, 0.1)).len() == 1
+    let _ = frame(mut a, 1.0)
+    a.unload(0)
+    assert !a.play_event_within("ui.tick", Emit {}, 0.3)
+    for _ in 0..5 { let _ = frame(mut a, 0.1) }
+    a.loaded(0, 4800, HZ)
+    assert plays(frame(mut a, 0.1)).is_empty()
+}
+
+priv const LOOPS: str = r#"{
+    "buses": {"effects": {}},
+    "sounds": {"a": {"recipe": "r", "bus": "effects", "loop": true, "travels": false}},
+    "recipes": {"r": {"length": 1, "loop": 0.2, "layers": [{"source": {"noise": "white"}}]}}
+}"#
+
+/// A hundred frames of 300 fights round a listener walking in `world`.
+priv fn hundred_frames<W: Surroundings>(mut a: Audio, mut world: W, mut clock: f32) {
+    for _ in 0..100 {
+        clock += 0.02
+        a.listen(standing(ig.math.sin(clock * 0.3) * 8.0, 0.0, 1.0))
+        for key in 0..300 {
+            let turn = key.to_f32() * 0.618
+            a.hold(key, SoundId { index: 0 }, put(ig.math.cos(turn) * 15.0, 0.0, -18.0 + (key % 40).to_f32()))
+        }
+        a.update(0.02, mut world)
+        let _ = a.take_commands().len().black_box()
+    }
+}
+
+/// The same, without touching the heap.
+@budget(max_heap_allocs: 0)
+priv fn hundred_warm<W: Surroundings>(mut a: Audio, mut world: W, mut clock: f32) { hundred_frames(mut a, mut world, mut clock) }
+
+test "a warm director allocates nothing" {
+    let a = director_of(LOOPS, Settings { most: 300, voices: 48 }, 48_000)?
+    let clear = Clear {}
+    let clock: f32 = 0.0
+    hundred_frames(mut a, mut clear, mut clock)
+    hundred_warm(mut a, mut clear, mut clock)
+}
+
+test "a warm director finding ways round allocates nothing" {
+    // A roofed street of walls, each with a doorway, 300 fights on both sides of them: lines, edges past
+    // them, ways round through the doorways, the ring cast round the listener.
+    let world = Blocks { boxes: [box_of(ig.math.vec3(-40.0, 2.0, -40.0), ig.math.vec3(40.0, 3.0, 40.0))] }
+    for k in 0..8 {
+        let z = -20.0 + k.to_f32() * 5.0
+        world.boxes.push(box_of(ig.math.vec3(-40.0, -2.0, z), ig.math.vec3(-1.0, 2.0, z + 0.4)))
+        world.boxes.push(box_of(ig.math.vec3(1.0, -2.0, z), ig.math.vec3(40.0, 2.0, z + 0.4)))
+        world.doors.push(Opening { hole: box_of(ig.math.vec3(-1.0, -2.0, z), ig.math.vec3(1.0, 2.0, z + 0.4)) })
+    }
+    let a = director_of(LOOPS, Settings { most: 300, voices: 48 }, 48_000)?
+    let clock: f32 = 0.0
+    for _ in 0..2 { hundred_frames(mut a, mut world, mut clock) }
+    hundred_warm(mut a, mut world, mut clock)
+    assert world.lines > 0 && world.rays > 300 * Settings {}.probe_rays && a.ways.openings.len() > 0
+}

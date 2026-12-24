@@ -1,0 +1,174 @@
+/// What an agent is doing about getting somewhere, as world state ([[Route]]: plain data, a few dozen
+/// bytes), when it plans again ([[Replan]]), and how much planning a tick may do ([[Budget]]).
+///
+/// The navigation itself is never state: it is worked out from the world, the same everywhere. What an agent
+/// found, though, it keeps from one tick to the next (a path is not searched every tick), and that is the
+/// host's state like any other: in its snapshots, hashed, sent where the host says, predicted by its clients.
+/// So a route holds only what following it needs: the goal it was planned to, the next two corners and how
+/// each is reached, and the tick it was planned on.
+namespace ig.navigation
+
+/// An agent's way somewhere, as far as it keeps it: a component as it is, in a game's state beside its agents
+/// ([[State]]).
+@repr(C)
+@derive(Copy, Eq, Show, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "navigation.Route", view: "in_sight")
+pub struct Route {
+    /// Where it was planned to.
+    pub goal: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// The next corners, nearest first; `count` of them.
+    pub corners: [ig.math.Vec3; 2] = [ig.math.Vec3.ZERO, ig.math.Vec3.ZERO]
+    /// How each corner is reached ([[Link.code]]).
+    pub links: [u8; 2] = [0, 0]
+    pub count: u8 = 0
+    /// [[Route.WHOLE]], [[Route.PLANNED]], [[Route.MORE]].
+    pub flags: u8 = 0
+    /// The tick it was planned on (its low 32 bits).
+    pub planned: u32 = 0
+}
+impl Default for Route {
+    fn default() -> Route { Route {} }
+}
+
+@derive(std.Json)
+priv struct RouteFile {
+    goal: ig.math.Vec3
+    corners: Vec<ig.math.Vec3>
+    links: Vec<u8>
+    count: u8
+    flags: u8
+    planned: u32
+}
+
+impl std.Json for Route {
+    fn to_json(r: Route, mut out: [u8], mut at: u64) {
+        let (corners, links) = (r.corners.to_vec(), r.links.to_vec())
+        let file = RouteFile { goal: r.goal, corners, links, count: r.count, flags: r.flags, planned: r.planned }
+        std.Json.to_json(file, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Route fails { std.json.Bad } {
+        let start = at
+        let file: RouteFile = std.Json.from_json(bytes, mut at)?
+        if file.corners.len() != 2 || file.links.len() != 2 || file.count > 2 { fail not_a_route(start, .Other) }
+        Route {
+            goal: file.goal,
+            corners: [file.corners[0], file.corners[1]],
+            links: [file.links[0], file.links[1]],
+            count: file.count,
+            flags: file.flags,
+            planned: file.planned,
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Route fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Route fails { std.json.Bad } { fail not_a_route(0, .Missing) }
+}
+
+priv fn not_a_route(at: u64, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: "a route: its goal, two corners and their links", found }
+}
+
+/// What a world keeps of where its agents are going, nested in a game's state: `ways: ig.navigation.State`,
+/// then `world.state.ways.routes`.
+@derive(ig.kernel.Columns)
+pub struct State { pub routes: ig.kernel.Column<Route> }
+
+/// The path reached its goal (else it leads as near as there was a way).
+pub const Route.WHOLE: u8 = 1
+/// It has been planned at all.
+pub const Route.PLANNED: u8 = 2
+/// The path had more corners than it keeps: once past them it plans again at once.
+pub const Route.MORE: u8 = 4
+
+/// The corner it heads for now, and how it gets there.
+@inline pub fn Route.next(r: Route) -> Option<Corner> { r.kept(0) }
+/// The corner after that one, if it keeps one.
+@inline pub fn Route.after(r: Route) -> Option<Corner> { r.kept(1) }
+@inline
+priv fn Route.kept(r: Route, i: u64) -> Option<Corner> {
+    if r.count.to_u64() > i { .Some(Corner { at: r.corners[i], link: .of(r.links[i].to_u32()) }) } else { Option.None }
+}
+
+/// Whether the last plan reached its goal.
+@inline pub fn Route.whole(r: Route) -> bool { r.flags & Route.WHOLE != 0 }
+
+/// Keep `path`, planned at `tick` to `goal`.
+pub fn Route.set(mut r: Route, tick: u64, goal: ig.math.Vec3, path: Path) {
+    let n = path.corners.len()
+    r = Route {
+        goal,
+        planned: (tick & 0xffff_ffff).to_u32(),
+        flags: Route.PLANNED | (if path.whole { Route.WHOLE } else { 0 }) | (if n > 2 { Route.MORE } else { 0 }),
+        count: std.num.min(n, 2).to_u8(),
+    }
+    for i in 0..std.num.min(n, 2) {
+        r.corners[i] = path.corners[i].at
+        r.links[i] = path.corners[i].link.code().to_u8()
+    }
+}
+
+/// Past the corner it heads for, once `feet` are within `reach` of it across and within `rise` of its height:
+/// the next one is headed for (and one it no longer keeps is due to be planned: [[Replan.due]]).
+pub fn Route.advance(mut r: Route, feet: ig.math.Vec3, reach: f32, rise: f32) {
+    while r.count > 0 {
+        let off = r.corners[0].sub(feet)
+        if off.horizontal().length() > reach || off.y.abs() > rise { break }
+        r.corners[0] = r.corners[1]
+        r.links[0] = r.links[if ig.math.fault("navigation.advance_keeps_old_link") { 0u64 } else { 1 }]
+        r.corners[1] = ig.math.Vec3.ZERO
+        r.links[1] = 0
+        r.count -= 1
+    }
+}
+
+/// Forget it (nowhere to go).
+pub fn Route.clear(mut r: Route) { r = Route {} }
+
+/// When an agent plans its route again.
+@derive(Copy, Eq, Show)
+pub struct Replan {
+    /// Every this many ticks whatever happened (so a wall wrecked or a hole dug since is seen).
+    pub every: u32
+    /// Once the goal is further than this from where it was planned to, metres...
+    pub moved: f32
+    /// ...and than this share of the way left to it.
+    pub share: f32
+}
+
+/// Whether an agent at `feet` with `route` plans again at `tick` towards `goal`: never planned; past the
+/// corners it kept of a longer path; its goal elsewhere ([[Replan.moved]], [[Replan.share]]); out of corners
+/// of a path that did not reach its goal, a quarter of [[Replan.every]] after it planned (a goal there is no
+/// way to is not searched for every tick); or due ([[Replan.every]]). A crowd that planned together and so
+/// falls due together is spread over ticks by the [[Budget]].
+pub fn Replan.due(p: Replan, route: Route, tick: u64, feet: ig.math.Vec3, goal: ig.math.Vec3) -> bool {
+    if route.flags & Route.PLANNED == 0 || (route.count == 0 && route.flags & Route.MORE != 0) { return true }
+    let since = (tick & 0xffff_ffff).to_u32().wrapping_sub(route.planned)
+    if route.count == 0 && !route.whole() && since >= p.every / 4 { return true }
+    let shift = goal.sub(route.goal).length()
+    if shift > p.moved && shift > goal.sub(feet).length() * p.share { return true }
+    since > p.every || (since == p.every && !ig.math.fault("navigation.replan_a_tick_late"))
+}
+
+/// How many entrances the searches of one tick may expand together, handed out in the order they are asked
+/// for (a host asks for its agents in entity order): a search that does not fit waits for a later tick, its
+/// agent following the route it has. The cost of a search is known once it is run (what it expanded), so the
+/// one that crosses the budget still finishes; nothing after it begins.
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    /// What is left this tick.
+    pub left: u32
+    /// The most one search may expand.
+    pub each: u32
+}
+
+/// What a search costs of a budget besides the entrances it expands, in entrances: the work every search does
+/// (its fields at both ends, refining its first stretch, pulling it straight) is about what expanding this
+/// many costs.
+pub const Budget.SEARCH: u32 = 48
+
+/// Whether a search may begin now.
+@inline pub fn Budget.open(b: Budget) -> bool { b.left > 0 }
+
+/// Count what a search expanded, and what every search costs whatever it expands.
+@inline pub fn Budget.spend(mut b: Budget, expanded: u32) { b.left = b.left.saturating_sub(expanded + Budget.SEARCH) }

@@ -1,0 +1,437 @@
+/// A world as JSON, for agents, tools and debugging.
+///
+/// Components are named as the schema names them, so a tool needs none of a game's types to read or edit
+/// a world: `{"game.Body":{..},"id":7}` is the same entity whether it came from a live server, a replay
+/// or a fork.
+///
+/// One world has one text: an object's keys in the order of their bytes, and a 32-bit float written as
+/// the 64-bit one it is equal to (`0.10000000149011612`), so that nothing about it is guessed at.
+namespace ig.kernel
+
+/// Which part of a world to show. Empty lists mean all of it.
+@derive(Default, std.Json)
+pub struct Filter {
+    /// Only these components and tables, by name; entities with none of them are left out.
+    components: Vec<str> = []
+    /// Only these entities.
+    entities: Vec<EntityId> = []
+}
+
+/// Why a world has no such value.
+@derive(Eq)
+pub enum BadEdit {
+    NoComponent { name: str }
+    NotHeld { id: EntityId, name: str }
+    NotAlive { id: EntityId }
+    NoField { path: str }
+    /// The value is not one of the component's.
+    Json { why: std.json.Bad }
+}
+
+impl std.Show for BadEdit {
+    fn show(b: BadEdit, mut out: str) {
+        match b {
+            .NoComponent(name) => out.push("no component `$name`"),
+            .NotHeld { id, name } => out.push("entity $id has no `$name`"),
+            .NotAlive(id) => out.push("entity $id is not alive"),
+            .NoField(path) => out.push("no field `$path`"),
+            .Json(why) => out.push(why.format()),
+        }
+    }
+}
+
+/// The world as `{"entities":[{"<component>":{..},"id":n}],"hash":"..","resources":{..},"tables":{..},
+/// "tick":n}`, the definition tables under the names a filter's components may give too.
+pub fn World.inspect<S: Columns + std.Storable>(w: World<S>, filter: Filter) -> str {
+    // The columns to show, by name, with `id` among them.
+    let shown: Vec<(str, Option<u64>)> = [("id", .None)]
+    for i in 0..w.columns() {
+        let name = w.info(i).name
+        if filter.wants(name) { shown.push((name.clone(), .Some(i))) }
+    }
+    shown.sort_by { a, b => a.0.cmp(b.0) }
+    let singles: Vec<Vec<u64>> = []
+    for _ in 0..w.columns() { singles.push([]) }
+    let (entities, resources): (str, str) = ("", "{}")
+    let object: str = ""
+    for id in w.living() {
+        if filter.entities.len() > 0 && !filter.entities.contains(id) { continue }
+        object.clear()
+        let any = false
+        for column in shown {
+            let .Some(i) = column.1 else {
+                if id != WORLD { object.push(",\"id\":${id.raw}") }
+                continue
+            }
+            let .Some(row) = w.rows(i).position(id) else { continue }
+            any = true
+            object.push(",${std.json.encode(column.0)}:")
+            w.put_plain_json(i, row, mut singles[i], mut object)
+        }
+        if !any { continue }
+        if id == WORLD {
+            resources = "{${object[1..]}}"
+        } else {
+            entities.push("${if entities.len() == 0 { "" } else { "," }}{${object[1..]}}")
+        }
+    }
+    let whole = filter.entities.len() == 0 || filter.entities.contains(WORLD)
+    let tables = w.tables_json { name => whole && filter.wants(name) }
+    "{\"entities\":[$entities],\"hash\":${std.json.encode(w.hash())},\"resources\":$resources,\"tables\":$tables,\"tick\":${w.tick}}"
+}
+
+/// Whether the component or table called `name` is to be shown.
+pub fn Filter.wants(f: Filter, name: str) -> bool { f.components.len() == 0 || f.components.contains(name) }
+
+/// The number of the component called `name`.
+priv fn World.named<S: Columns + std.Storable>(w: World<S>, name: str) -> u64 fails { BadEdit } {
+    let .Some(i) = column_named<S>(w.layout, name) else { fail BadEdit.NoComponent { name: name.clone() } }
+    i
+}
+
+/// One component of an entity as JSON, as [[World.inspect]] writes it.
+pub fn World.json_value<S: Columns + std.Storable>(w: World<S>, id: EntityId, name: str) -> str fails { BadEdit } {
+    let learnt: Vec<u64> = []
+    let .Some(text) = w.json_at(id, w.named(name)?, mut learnt) else { fail BadEdit.NotHeld { id, name: name.clone() } }
+    text
+}
+
+/// [[World.json_value]] by the component's number ([[column_named]]), for a tool that reads the same few
+/// tick after tick. `learnt` is what the column's values told of themselves so far: one empty list a column, kept
+/// from call to call.
+pub fn World.json_at<S: Columns + std.Storable>(
+    w: World<S>, id: EntityId, i: u64, mut learnt: Vec<u64>
+) -> Option<str> {
+    let .Some(row) = w.rows(i).position(id) else { return .None }
+    let out: str = ""
+    w.put_plain_json(i, row, mut learnt, mut out)
+    .Some(out)
+}
+
+/// Append component `i` of an entity as a snapshot holds it, and say whether it has one: the same bytes are the
+/// same value, and much sooner told than its JSON.
+pub fn World.put_value<S: Columns + std.Storable>(w: World<S>, id: EntityId, i: u64, mut out: Vec<u8>) -> bool {
+    let .Some(row) = w.rows(i).position(id) else { return false }
+    w.put_row(i, row, mut out)
+    true
+}
+
+/// Set one component of an entity from JSON. This is how tools and agents edit a world between ticks;
+/// inside a tick, only systems change it.
+pub fn World.set_value<S: Columns + std.Storable>(
+    mut w: World<S>, id: EntityId, name: str, value: str
+) fails { BadEdit } {
+    if !w.lives(id) { fail BadEdit.NotAlive { id } }
+    let i = w.named(name)?
+    try { w.set_json(i, id, value)? } catch {
+        std.json.Bad { at, field, expected, found } => fail BadEdit.Json { why: std.json.Bad { at, field, expected, found } },
+    }
+}
+
+/// Set the value at a dotted `path` inside `whole`, and say what it was and what it is now: how tools edit
+/// a component, a resource or a definition's row (`pos.y`; a key into a list is its index,
+/// `attacks.11.max_range`; an empty path is `whole` itself). A number set where a whole one was is rounded
+/// to one, so a tool may say `12.5` of a count.
+pub fn set_at(
+    mut whole: std.json.Value, path: str, move to: std.json.Value
+) -> (std.json.Value, std.json.Value) fails { BadEdit } {
+    let keys: Vec<str> = []
+    if path.len() > 0 { for key in path.split(".") { keys.push(key.clone()) } }
+    let was: std.json.Value = .Null
+    let .Some(now) = with_set(whole, keys, 0, mut to, mut was) else { fail BadEdit.NoField { path: path.clone() } }
+    whole = now
+    (was, to)
+}
+
+/// `v` with `to`, rounded if need be, where the keys from the `k`th on lead; `was` is what was there.
+priv fn with_set(
+    v: std.json.Value, keys: Vec<str>, k: u64, mut to: std.json.Value, mut was: std.json.Value
+) -> Option<std.json.Value> {
+    if k == keys.len() {
+        if is_whole_json(v) && !is_whole_json(to) && to.as_f64() is .Some(x) { to = std.json.Value.from_i64(x.round().to_i64()) }
+        was = v.clone()
+        return .Some(to.clone())
+    }
+    match v {
+        .List(items) => {
+            let i = std.json.decode<u64>(keys[k]) ?? items.len()
+            if i >= items.len() { return .None }
+            let .Some(now) = with_set(items.get(i), keys, k + 1, mut to, mut was) else { return .None }
+            let out: buf<std.json.Value> = std.buf.new()
+            for j in 0..items.len() { out.push(if i == j { now.clone() } else { items.get(j).clone() }) }
+            .Some(.List { items: out })
+        },
+        .Object { keys: names, values } => {
+            let (out, found) = (std.json.object(), false)
+            for i in 0..names.len() {
+                if found || names.get(i) != keys[k] {
+                    out.push(names.get(i), values.get(i).clone())
+                    continue
+                }
+                let .Some(now) = with_set(values.get(i), keys, k + 1, mut to, mut was) else { return .None }
+                out.push(names.get(i), now)
+                found = true
+            }
+            if found { .Some(out.finish()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_whole_json(v: std.json.Value) -> bool { v.as_i64() is .Some(_) || v.as_u64() is .Some(_) }
+
+/// What a world of the game's is made of, for agents and tools: of each component its name, version, size and
+/// who is sent it, and an all-zero value, which names its fields.
+pub fn Game.describe_components<S: Columns + std.Storable, C: std.Storable>(game: Game<S, C>) -> str {
+    let out: str = "["
+    for i in 0..column_count<S>(game.layout) {
+        let info = column_info<S>(game.layout, i)
+        let zero: Vec<u8> = Vec.filled(info.size, 0)
+        let example = match place<S>(game.layout, i) {
+            .Own(k) => Columns.json_of<Own>(k, zero),
+            .State(k) => Columns.json_of<S>(k, zero),
+        }
+        if i > 0 { out.push(",") }
+        out.push("{\"example\":$example,\"name\":${std.json.encode(info.name)},\"size\":${info.size},")
+        out.push("\"version\":${info.version},\"view\":\"${info.view.name()}\"}")
+    }
+    out.push("]")
+    out
+}
+
+/// Every signal, in the order emitted, as `[{"kind":"..","ordinal":n,"parties":[id,id],"value":{..}}]`.
+pub fn Signals.json(s: Signals, kinds: [SignalInfo]) -> str {
+    let out: str = "["
+    for i in 0..s.len() {
+        let key = s.key(i)
+        for info in kinds {
+            if info.kind != key.kind { continue }
+            let singles: Vec<u64> = []
+            let json = info.json
+            out.push(if i == 0 { "" } else { "," })
+            let parties = "${std.json.encode(key.parties.first)},${std.json.encode(key.parties.second)}"
+            let kind = std.json.encode(info.name)
+            out.push("{\"kind\":$kind,\"ordinal\":${key.ordinal},\"parties\":[$parties],\"value\":")
+            put_plain(s.bytes(i), mut singles, mut out) { bytes => json(bytes).clone() }
+            out.push("}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+// ---- The one text of a value ----
+
+/// The definition tables whose names `picked` says, as an object by name, each as [[World.table_json]] has it
+/// in the one text.
+///
+/// Their values are not all plain data, so how wide a float is is asked otherwise than of a component
+/// ([[put_plain]]): each is given more digits than a 32-bit one holds, and is one where they are gone once
+/// the table was read and written again.
+pub fn World.tables_json<S: Columns + std.Storable>(w: World<S>, picked: str -> bool) -> str {
+    let names: Vec<str> = [t.name.clone() for t in tables_of<S>() if picked(t.name)]
+    if names.len() == 0 { return "{}" }
+    names.sort()
+    let other = w.replica()
+    let out: str = "{"
+    for k in 0..names.len() {
+        out.push("${if k > 0 { "," } else { "" }}${std.json.encode(names[k])}:")
+        let text = w.table_json(names[k]) ?? "null"
+        let scalars = scalars_of(text)
+        let wide: Vec<str> = [widened(s) for s in scalars]
+        let marked = with_mark(text, wide)
+        let back = scalars_of(if marked == text { "" } else { other.table_again(names[k], marked) ?? marked })
+        for i in 0..std.num.min(back.len(), wide.len()) { if back[i] == LONG_MARK { wide[i].clear() } }
+        let r = PlainReader { at: 0, scalar: 0 }
+        put_sorted(text, wide, mut r, mut out)
+    }
+    out.push("}")
+    out
+}
+
+/// Digits only a 64-bit float holds.
+priv const LONG_MARK: str = "0.747058812345678"
+
+/// A table given `text`, as it then writes itself.
+priv fn World.table_again<S: Columns + std.Storable>(mut w: World<S>, name: str, text: str) -> str fails { BadDefs } {
+    w.set_table_json(name, text)?
+    w.table_json(name)?
+}
+
+/// `json` with [[LONG_MARK]] for each of its scalars that `wide` has another text for.
+priv fn with_mark(json: str, wide: [str]) -> str {
+    let out: str = ""
+    let text = std.bytes.of_str(json)
+    let (at, scalar): (u64, u64) = (0, 0)
+    while at < text.len() {
+        let from = at
+        let marked = false
+        if text[at] == '"' {
+            at = string_end(text, at)
+        } else if is_mark(text[at]) {
+            at += 1
+        } else {
+            at = scalar_end(text, at)
+            marked = wide[scalar].len() > 0
+            scalar += 1
+        }
+        out.push(if marked { LONG_MARK } else { json[from..at] })
+    }
+    out
+}
+
+/// Append the value in `row` of column `i`. `singles` is what [[put_plain]] learnt of the column.
+priv fn World.put_plain_json<S: Columns + std.Storable>(
+    w: World<S>, i: u64, row: u64, mut singles: Vec<u64>, mut out: str
+) {
+    let bytes: Vec<u8> = []
+    w.put_row(i, row, mut bytes)
+    match place<S>(w.layout, i) {
+        .Own(k) => put_plain(bytes, mut singles, mut out) { bytes => Columns.json_of<Own>(k, bytes) },
+        .State(k) => put_plain(bytes, mut singles, mut out) { bytes => Columns.json_of<S>(k, bytes) },
+    }
+}
+
+/// Append the one text of the value held as `bytes`, which `json` writes with 32-bit floats as short as
+/// they can be told from each other and keys in the order of the fields.
+///
+/// Text alone does not say how wide a float is, so it is asked of the value: the text of a 32-bit float
+/// is another once its four bytes are. `singles` is where such floats were found in the values of this
+/// type so far, so most values are asked once.
+priv fn put_plain(bytes: [u8], mut singles: Vec<u64>, mut out: str, json: [u8] -> str) {
+    let text = json(bytes)
+    let scalars = scalars_of(text)
+    let wide: Vec<str> = []
+    let open: u64 = 0
+    for s in scalars {
+        wide.push(widened(s))
+        if wide[wide.len() - 1].len() > 0 { open += 1 }
+    }
+    if open > 0 {
+        let known: Vec<bool> = Vec.filled(scalars.len(), false)
+        // A float none of these is.
+        let mark: f32 = 0.7470588
+        while scalars.contains(std.json.encode(mark)) { mark += 1.0 }
+        ask_marked(bytes, singles, mark, mut known, json)
+        for i in 0..scalars.len() {
+            if wide[i].len() == 0 || known[i] { continue }
+            let single: f32 = std.json.decode(scalars[i]) ?? 0.0
+            let bits = single.to_bits()
+            for at in 0..bytes.len().saturating_sub(3) {
+                if std.bytes.load_u32_le(bytes, at) != bits || singles.contains(at) { continue }
+                let before = known.clone()
+                ask_marked(bytes, [at], mark, mut known, json)
+                if known != before { singles.push(at) }
+            }
+            if !known[i] { wide[i].clear() }
+        }
+    }
+    let r = PlainReader { at: 0, scalar: 0 }
+    put_sorted(text, wide, mut r, mut out)
+}
+
+/// Which numbers of the value are 32-bit floats: those that read `mark` once the four bytes at one of
+/// `places` are its.
+priv fn ask_marked(bytes: [u8], places: [u64], mark: f32, mut known: Vec<bool>, json: [u8] -> str) {
+    let marked = bytes.to_vec()
+    for at in places { std.bytes.store_u32_le_slice(mut marked, at, mark.to_bits()) }
+    let scalars = scalars_of(json(marked))
+    let text = std.json.encode(mark)
+    for i in 0..std.num.min(scalars.len(), known.len()) { if scalars[i] == text { known[i] = true } }
+}
+
+/// The 64-bit float equal to the 32-bit one `number` says, where that reads otherwise; else nothing.
+priv fn widened(number: str) -> str {
+    if !number.contains(".") && !number.contains("e") { return "" }
+    let single: f32 = std.json.decode(number) ?? 0.0
+    let wide = std.json.encode(single.to_f64())
+    if wide == number { "" } else { wide }
+}
+
+/// Every number, truth and `null` of a JSON text, in order.
+priv fn scalars_of(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = std.bytes.of_str(json)
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        if text[at] == '"' {
+            at = string_end(text, at)
+        } else if is_mark(text[at]) {
+            at += 1
+        } else {
+            at = scalar_end(text, at)
+            out.push(json[from..at].clone())
+        }
+    }
+    out
+}
+
+priv fn is_mark(c: u8) -> bool { c == '{' || c == '}' || c == '[' || c == ']' || c == ',' || c == ':' }
+
+priv fn scalar_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && !is_mark(text[at]) { at += 1 }
+    at
+}
+
+/// Just past the string that starts at `from`.
+priv fn string_end(text: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while text[at] != '"' { at += if text[at] == '\\' { 2 } else { 1 } }
+    at + 1
+}
+
+/// Where [[put_sorted]] is in a text, and how many of [[scalars_of]] it has passed.
+priv struct PlainReader { at: u64, scalar: u64 }
+
+/// Append the value the reader is at, its objects' keys in the order of their bytes and its numbers as
+/// `wide` has them where it has them.
+priv fn put_sorted(json: str, wide: [str], mut r: PlainReader, mut out: str) {
+    let text = std.bytes.of_str(json)
+    let from = r.at
+    let c = text[from]
+    if c == '"' {
+        r.at = string_end(text, from)
+        out.push(json[from..r.at])
+    } else if c == '[' {
+        out.push("[")
+        r.at += 1
+        while text[r.at] != ']' {
+            if text[r.at] == ',' {
+                out.push(",")
+                r.at += 1
+            }
+            put_sorted(json, wide, mut r, mut out)
+        }
+        out.push("]")
+        r.at += 1
+    } else if c == '{' {
+        let fields: Vec<(str, str)> = []
+        r.at += 1
+        while text[r.at] != '}' {
+            if text[r.at] == ',' { r.at += 1 }
+            let key = r.at
+            r.at = string_end(text, key)
+            let name = json[key..r.at].clone()
+            r.at += 1
+            let value: str = ""
+            put_sorted(json, wide, mut r, mut value)
+            fields.push((name, value))
+        }
+        r.at += 1
+        fields.sort_by { a, b => a.0.cmp(b.0) }
+        out.push("{")
+        for i in 0..fields.len() {
+            if i > 0 { out.push(",") }
+            out.push(fields[i].0)
+            out.push(":")
+            out.push(fields[i].1)
+        }
+        out.push("}")
+    } else {
+        r.at = scalar_end(text, from)
+        out.push(if r.scalar < wide.len() && wide[r.scalar].len() > 0 { wide[r.scalar] } else { json[from..r.at] })
+        r.scalar += 1
+    }
+}

@@ -1,0 +1,388 @@
+/// What the GPU culls is what each instance's own sphere says, whatever it is told by first: clusters, the depth
+/// pyramid, last frame's depth, levels of detail. `gpu-run --cpu -- blood test render/meshes/cull_tests.blood`.
+namespace ig.render
+
+/// The whole of a set in one mesh of `indices`.
+priv fn one_mesh(count: u64) -> CullLevels { CullLevels { bounds: [count.to_u32(), 0, 0, 0] } }
+
+priv const ONE_DRAW: [CullDraw; 1] = [CullDraw { level: 0, indices: 3 }]
+
+/// Every plane holds everything.
+priv const OPEN: [ig.math.Vec4; 6] = [ig.math.Vec4 {}; 6]
+
+priv const FACING: CullCamera = CullCamera {
+    view: ig.math.Mat4.IDENTITY, scale: ig.math.Vec2 { x: 1.0, y: 1.0 }, occlusion: false, temporal: false
+    eye: ig.math.Vec3.ZERO, depth_eye: ig.math.Vec3.ZERO
+}
+
+/// What the culling of tests runs on.
+pub struct CullStage { core: Core, culling: Culling, profiler: Profiler }
+
+pub fn CullStage.new() -> CullStage
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let core = test_core(.{ settings: plain_settings() })?
+    CullStage { culling: Culling.new(mut core), profiler: Profiler.new(mut core, false), core }
+}
+
+pub fn CullStage.close(move s: CullStage) needs { ig.gpu.Driver, std.r#test.Asserts } {
+    let CullStage { core, .. } = move s
+    close_core(move core)
+}
+
+/// Encodes and runs what was added; how many instances each command draws.
+pub fn CullStage.run(mut s: CullStage, occlusion: bool) -> Vec<u32> needs { ig.gpu.Driver } {
+    let encoder = s.core.gpu.encoder("cull")
+    s.culling.encode_frustum(mut s.core, mut encoder, mut s.profiler)
+    s.culling.encode_main(mut s.core, mut encoder, mut s.profiler, occlusion, .None)
+    s.culling.encode_complete(mut s.core, mut encoder, mut s.profiler)
+    s.core.gpu.submit(move encoder)
+    s.culling.submitted(mut s.core)
+    let words = buffer_bytes(mut s.core, s.culling.commands)
+    [std.bytes.load_u32_le(words, i.to_u64() * COMMAND_BYTES + 4) for i in 0..s.culling.commands_used]
+}
+
+/// A set's instances on the GPU, and its clusters' spheres where it is large.
+pub fn CullStage.send(mut s: CullStage, set: InstanceSet) -> (ig.gpu.Buffer, Option<ig.gpu.Buffer>) {
+    let usage = ig.gpu.BufferUsage.STORAGE
+    let instances = s.core.buffer_of("instances", usage, set.data)
+    if set.len() < MIN_CLUSTERED_INSTANCES { return (instances, .None) }
+    let spheres: Vec<ig.math.Vec4> = [c.sphere for c in set.clusters]
+    (instances, .Some(s.core.buffer_of("clusters", usage, spheres)))
+}
+
+priv fn counted(move words: Vec<u32>, slots: u32, has_prepass: bool, temporal: bool, frame: u64) -> CullCounts {
+    CullCounts { words, sets: [], draws: [], slots, has_prepass, temporal, frame }
+}
+
+test "counts are read per slot" {
+    // Two sets of three slots: the camera's, one cascade's, the prepass's.
+    let c = counted([
+        30, 4, 0, 0, 0, 30, 9, 0, 0, 0, 30, 6, 0, 0, 0, 12, 0, 0, 0, 0, 12, 2, 0, 0, 0, 12, 99, 0, 0, 0
+    ], 3, true, false, 4)
+    c.sets = [
+        CullLaid { retained: 7, args: 0, count: 10, first_draw: 0, draws: 1 }
+        CullLaid { retained: 9, args: 3, count: 5, first_draw: 1, draws: 1 }
+    ]
+    c.draws = [LaidDraw { indices: 30, leads: true }, LaidDraw { indices: 12, leads: true }]
+    let (stats, hidden) = c.tally()
+    assert hidden == 40
+    assert c.drew(c.sets[0], 0, 0) == .Some(4)
+    // Never more than the set holds.
+    assert c.drew(c.sets[1], 0, 2) == .Some(5)
+    // Found wherever the set is among the sets of a later frame; nothing of a draw or a set that was not there.
+    for at: u32 in 0..3 {
+        assert c.drawn(7, at, 0, 0) == .Some(4) && c.drawn(9, at, 0, 2) == .Some(5)
+        assert c.drawn(7, at, 1, 0) is .None && c.drawn(8, at, 0, 0) is .None
+    }
+    assert CullCounts {}.drawn(7, 0, 0, 0) is .None
+    assert stats == CullStats {
+        frame: 4, sets: 2, instances: 15, in_frustum: 11, prepassed: 11, retried: 0, drawn: 4, casters: 11
+    }
+}
+
+test "what was predicted, what was retried and what was in view are counted apart" {
+    // The camera's slot, a cascade's, the prepass's, the retry's; then how many were in the frustum.
+    let c = counted([30, 7, 0, 0, 0, 30, 9, 0, 0, 0, 30, 2, 0, 0, 0, 30, 5, 0, 0, 0, 10], 3, true, true, 8)
+    c.sets = [CullLaid { retained: 7, args: 0, count: 10, first_draw: 0, draws: 1 }]
+    c.draws = [LaidDraw { indices: 30, leads: true }]
+    let (stats, hidden) = c.tally()
+    assert c.drew(c.sets[0], 0, 2) == .Some(2) && c.drew(c.sets[0], 0, 3) == .Some(5)
+    assert stats.in_frustum == 10 && stats.prepassed == 2 && stats.retried == 5 && stats.drawn == 7
+    assert stats.casters == 9 && hidden == 30
+}
+
+test "a set's levels are counted once each and its draws apart" {
+    // Two slots; one mesh at level 0, two at level 1, the second counting the same instances again.
+    let c = counted([
+        12, 3, 0, 0, 0, 12, 1, 0, 0, 0, 30, 4, 0, 0, 0, 30, 2, 0, 0, 0, 6, 4, 0, 0, 0, 6, 2, 0, 0, 0
+    ], 2, true, false, 1)
+    c.sets = [CullLaid { retained: 5, args: 0, count: 10, first_draw: 0, draws: 3 }]
+    c.draws = [
+        LaidDraw { indices: 12, leads: true }, LaidDraw { indices: 30, leads: true }
+        LaidDraw { indices: 6, leads: false }
+    ]
+    let (stats, _) = c.tally()
+    assert c.drew(c.sets[0], 1, 0) == .Some(4) && c.drew(c.sets[0], 2, 0) == .Some(4)
+    assert c.drew(c.sets[0], 0, 1) == .Some(1)
+    assert stats.drawn == 7 && stats.prepassed == 3 && stats.in_frustum == 3
+}
+
+test "clusters cull what single spheres do, in planes and by a lamp's reach, as instances move" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = CullStage.new()?
+        let views = [
+            MeshView.new(OPEN)
+            MeshView.new([vec4(1.0, 0.0, 0.0, 2.0), vec4(-1.0, 0.0, 0.0, 4.0), .{}, .{}, .{}, .{}])
+            MeshView.local(OPEN, vec4(0.0, 0.0, -10.0, 8.0))
+        ]
+        for count in [16u64, 31, 32, 33, 63, 65, 257, 4097, 8192, 8193] {
+            let data: Vec<MeshInstance> = [
+                standing(
+                    .{ x: (i % 17).to_f32() - 8.0, y: (i % 5).to_f32(), z: -10.0 - (i % 13).to_f32() },
+                    [0.001f32, 0.1, 1.0, 4.0][i % 4],
+                ) for i in 0..count
+            ]
+            let set = InstanceSet.new(vec4(0.3, 0.1, 0.0, 0.5), data)
+            let (instances, clusters) = s.send(set)
+            let first: Option<CullInput> = .None
+            for moved in [false, true] {
+                if moved {
+                    // Far out of the clusters they were in: only what that changes is written, into what is bound.
+                    let runs: Vec<Span> = []
+                    let some: Vec<MeshInstance> = [data[i] for i in 0..std.num.min(count, 33)]
+                    for i in mut some { i.at.x += 1000.0 }
+                    set.write(0, some, mut runs)
+                    for run in runs {
+                        let written: [MeshInstance] = set.data[run.start.to_u64()..run.end.to_u64()]
+                        s.core.write(instances, run.start.to_u64() * INSTANCE_BYTES, written)
+                    }
+                    if clusters is .Some(b) { set.write_clusters(mut s.core, b, runs) }
+                }
+                s.culling.begin(3, false, FACING)
+                let at = s.culling.add(mut s.core, 0, instances, clusters, .None, set, one_mesh(count), ONE_DRAW)
+                assert at.is_some()
+                s.culling.finish(mut s.core, views, SWAY_MARGIN)
+                let drawn = s.run(false)
+                for v in 0..3 {
+                    let kept: u32 = 0
+                    for i in set.data { if views[v].sees(instance_sphere(i, set.local_bounds)) { kept += 1 } }
+                    assert drawn[v] == kept
+                }
+                if !moved { first = s.culling.inputs[0] }
+                assert first.is_some() && s.culling.inputs[0] == first
+            }
+            // (The buffers' ids come round again: what was bound of them must not.)
+            s.culling.forget(mut s.core, 0)
+            assert s.culling.inputs.all({ i => i.is_none() })
+            s.core.gpu.destroy_buffer(instances)
+            if clusters is .Some(b) { s.core.gpu.destroy_buffer(b) }
+        }
+        s.close()
+    }
+}
+
+/// A prepass of `side` texels whose view depth is `depth` of each.
+priv fn CullStage.prepass(mut s: CullStage, texture: ig.gpu.Texture, side: u32, depth: |u32, u32| -> f32) {
+    let bytes: Vec<u8> = Vec.filled((side * side * 16).to_u64(), 0u8)
+    for y in 0..side {
+        for x in 0..side {
+            let _ = ig.gpu.Packed.put(vec4(0.0, 0.0, 1.0, depth(x, y)), mut bytes, ((y * side + x) * 16).to_u64())
+        }
+    }
+    s.core.write_texture(.{ texture }, bytes, .{ bytes_per_row: side * 16 }, .{ width: side, height: side })
+}
+
+priv fn CullStage.depth_target(mut s: CullStage, mut held: Held, side: u32) -> Tex {
+    held.texture(mut s.core, .{
+        label: "view depth", width: side, height: side, format: .Rgba32Float
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+    })
+}
+
+test "the pyramid hides from clusters only what it hides from each instance" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = CullStage.new()?
+        let held = Held {}
+        let depth = s.depth_target(mut held, 64)
+        let data: Vec<MeshInstance> = []
+        for i in 0..8193 {
+            let z = 0.2 + (i * 17 % 127).to_f32() * 0.5
+            let x = ((i % 97).to_f32() / 48.0 - 1.0) * z
+            data.push(standing(.{ x, y: ((i * 13 % 89).to_f32() / 44.0 - 1.0) * z, z: -z }, [0.01f32, 0.5, 2.0][i % 3]))
+        }
+        let ball = vec4(0.0, 0.0, 0.0, 0.2)
+        // As one set told by its clusters first, and as two too small for that.
+        let whole = InstanceSet.new(ball, data)
+        let halves = [InstanceSet.new(ball, data[0..4096]), InstanceSet.new(ball, data[4096..8193])]
+        let (instances, clusters) = s.send(whole)
+        let (first, _) = s.send(halves[0])
+        let (second, _) = s.send(halves[1])
+        let views = [MeshView.new(OPEN), MeshView.new(OPEN)]
+        s.culling.resize(mut s.core, .Some(depth.view), .{ width: 64, height: 64 })
+        let camera = CullCamera { scale: .{ x: 1.0, y: 1.5 }, occlusion: true, ..FACING }
+        for pattern in 0..4 {
+            s.prepass(depth.texture, 64, { x, y =>
+                let far = match pattern {
+                    0 => false
+                    1 => x == 31 || y == 33
+                    2 => (x / 3 + y / 5) % 2 == 0
+                    _ => true
+                }
+                if far { 1000.0 } else if pattern == 2 { 10.0 } else { 5.0 }
+            })
+            s.culling.begin(2, true, camera)
+            let _ = s.culling.add(mut s.core, 0, instances, clusters, .None, whole, one_mesh(8193), ONE_DRAW)
+            let _ = s.culling.add(mut s.core, 1, first, .None, .None, halves[0], one_mesh(4096), ONE_DRAW)
+            let _ = s.culling.add(mut s.core, 2, second, .None, .None, halves[1], one_mesh(4097), ONE_DRAW)
+            s.culling.finish(mut s.core, views, SWAY_MARGIN)
+            let drawn = s.run(true)
+            assert drawn[0] == drawn[2] + drawn[4]
+            if pattern == 0 { assert drawn[0] < 8193 }
+            if pattern == 3 { assert drawn[0] == 8193 }
+        }
+        held.release(mut s.core)
+        s.close()
+    }
+}
+
+test "what last frame's depth predicts hidden is tried again under this frame's" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = CullStage.new()?
+        let held = Held {}
+        let depth = s.depth_target(mut held, 64)
+        s.culling.resize(mut s.core, .Some(depth.view), .{ width: 64, height: 64 })
+        let camera = CullCamera { occlusion: true, temporal: true, ..FACING }
+        let views = [MeshView.new(OPEN), MeshView.new(OPEN)]
+        for count in [64u32, 8193] {
+            s.culling.forget_history()
+            s.culling.forget(mut s.core, 0)
+            // Every other one before what the first depth shows, the rest behind it.
+            let data: Vec<MeshInstance> = [
+                standing(.{ x: 0.0, y: 0.0, z: if i % 2 == 0 { -4.0 } else { -20.0 } }, 1.0) for i in 0..count
+            ]
+            let set = InstanceSet.new(vec4(0.0, 0.0, 0.0, 0.2), data)
+            let (instances, clusters) = s.send(set)
+            let visible = (count + 1) / 2
+            for (step, seen, wanted) in [
+                (0u32, 5.0f32, [visible, count, 0]), (1, 1000.0, [count, visible, count - visible])
+                (2, 1000.0, [count, count, 0])
+            ] {
+                s.prepass(depth.texture, 64, { _, _ => seen })
+                // (No triangles are drawn here to make a second phase worth its while.)
+                if step > 0 { s.culling.hidden_triangles = MIN_HIDDEN_TRIANGLES }
+                s.culling.begin(2, true, camera)
+                let _ = s.culling.add(
+                    mut s.core, 0, instances, clusters, .None, set, one_mesh(count.to_u64()), ONE_DRAW,
+                )
+                s.culling.finish(mut s.core, views, SWAY_MARGIN)
+                assert s.culling.is_two_phase() == (step > 0)
+                let drawn = s.run(true)
+                for slot in 0..drawn.len() { assert drawn[slot] == wanted[slot] }
+                s.culling.collect(mut s.core)
+                assert s.culling.history.is_some()
+                if step == 1 {
+                    let stats = s.culling.stats
+                    assert stats.in_frustum == count.to_u64() && stats.prepassed == visible.to_u64()
+                    assert stats.retried == (count - visible).to_u64()
+                }
+            }
+            s.culling.hidden_triangles = MIN_HIDDEN_TRIANGLES
+            let cut = camera
+            cut.view.w.x = -100.0
+            s.culling.begin(2, true, cut)
+            assert !s.culling.is_two_phase()
+        }
+        // Another prepass, and nothing is known of the last frame's.
+        let other = s.depth_target(mut held, 64)
+        s.culling.resize(mut s.core, .Some(other.view), .{ width: 64, height: 64 })
+        assert s.culling.history.is_none()
+        held.release(mut s.core)
+        s.close()
+    }
+}
+
+/// The instances the camera's run of the first set's `level` holds.
+priv fn CullStage.run_of(mut s: CullStage, level: u64, count: u32) -> Vec<MeshInstance> needs { ig.gpu.Driver } {
+    let bytes = buffer_bytes(mut s.core, s.culling.out)
+    let start = (s.culling.sets[0].uniform.out + s.culling.sets[0].uniform.runs[level][0]).to_u64()
+    [
+        MeshInstance {
+            dissolved: f32.from_bits(std.bytes.load_u32_le(bytes, (start + i.to_u64()) * INSTANCE_BYTES + 12))
+            gives_way: f32.from_bits(std.bytes.load_u32_le(bytes, (start + i.to_u64()) * INSTANCE_BYTES + 28))
+        } for i in 0..count
+    ]
+}
+
+test "levels picked on the gpu are the cpu's" {
+    let lods = Lods {
+        levels: [
+            Level { meshes: [MeshId { index: 0 }], until: 20.0 }
+            Level { meshes: [MeshId { index: 1 }, MeshId { index: 2 }], until: 50.0, fade: 0.2 }
+            // The last draws nothing: what is there is counted in no draw.
+            Level { meshes: [MeshId { index: 3 }], until: 100.0, within: 90.0 }, Level { meshes: [], until: 125.0 }
+        ]
+        size: SizeLaw { growth: 0.5, least: 0.4, most: 1.0 }, reach: 110.0, gives_way: 3.0
+    }
+    let draws = [
+        CullDraw { level: 0, indices: 3 }, CullDraw { level: 1, indices: 6 }, CullDraw { level: 1, indices: 9 }
+        CullDraw { level: 2, indices: 12 }
+    ]
+    let open = MeshView.new(OPEN)
+    let outside = MeshView.new([vec4(1.0, 0.0, 0.0, -1000.0); 6])
+    let depth_eye = ig.math.Vec3 { x: 8.0, y: 0.0, z: -4.0 }
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = CullStage.new()?
+        for count in [100u64, MIN_CLUSTERED_INSTANCES + 1] {
+            let data: Vec<MeshInstance> = []
+            for i in 0..count {
+                let r = (i * 7919 % 1300).to_f32() * 0.1
+                let (sin, cos) = ig.math.sin_cos(i.to_f32() * 2.399)
+                let one = standing(.{ x: r * cos, y: (i % 3).to_f32(), z: r * sin }, [0.5f32, 1.0, 2.0, 3.0][i % 4])
+                data.push(MeshInstance { share: if i % 2 == 0 { 1.0 } else { 0.7 }, ..one })
+            }
+            let set = InstanceSet.new(vec4(0.0, 0.5, 0.0, 1.0), data)
+            let (instances, clusters) = s.send(set)
+            let lod = LodSet.new(mut s.core, lods, set, true)
+            let memory: Vec<u32> = Vec.filled(count, UNPICKED)
+            s.culling.forget(mut s.core, 0)
+            // From an eye, from a little further on (some keep their level by the band), and there again with less room
+            // than comes. The first cascade is skipped; in the second frame only the prepass's view is left of the
+            // depth views; the third has no prepass, and its last cascade is picked from the depth's eye all the same.
+            for step in 0..3 {
+                let eye: ig.math.Vec3 = if step == 0 {
+                    .{ x: 0.3, y: 1.0, z: 0.2 }
+                } else {
+                    .{ x: 1.6, y: 1.0, z: -0.5 }
+                }
+                let cascade = if step == 1 { outside } else { open }
+                let slots: u64 = if step == 2 { 4 } else { 5 }
+                let views = [open, outside, cascade, cascade, open]
+                let bounds = lod.bounds(set, [eye, depth_eye])
+                if step == 2 { for l in 0..4 { bounds[l] = bounds[l] / 3 } }
+                s.culling.begin(slots, step != 2, CullCamera { eye, depth_eye, ..FACING })
+                let levels = lods.told_as(bounds)
+                assert s.culling.add(mut s.core, 0, instances, clusters, lod.state, set, levels, draws).is_some()
+                s.culling.finish(mut s.core, views[0..slots], SWAY_MARGIN)
+                let drawn = s.run(false)
+                let near = [0u32; 5]
+                let deep = [0u32; 5]
+                let give_way: u64 = 0
+                for i in 0..count {
+                    let one = set.data[i]
+                    let p = lods.pick(one.at.sub(eye).length(), one.scale(), one.share, memory[i])
+                    memory[i] = p.state
+                    if p.drawn { near[p.level] += 1 }
+                    if p.next { near[p.level + 1] += 1 }
+                    if p.gives_way && p.drawn && p.level == 0 { give_way += 1 }
+                    let q = lods.pick(one.at.sub(depth_eye).length(), one.scale(), one.share, UNPICKED)
+                    if q.drawn { deep[q.level] += 1 }
+                    if q.next { deep[q.level + 1] += 1 }
+                }
+                for d in 0..4 {
+                    let level = draws[d].level.to_u64()
+                    if step < 2 { assert bounds[level] >= std.num.max(near[level], deep[level]) }
+                    let want = std.num.min(near[level], bounds[level])
+                    let below = if step == 1 { 0 } else { std.num.min(deep[level], bounds[level]) }
+                    let wanted = [want, 0, below, below, want]
+                    for slot in 0..slots { assert drawn[d * slots + slot] == wanted[slot] }
+                }
+                let ahead = s.run_of(0, drawn[0])
+                let giving: u64 = 0
+                for i in ahead { if i.gives_way == 1.0 { giving += 1 } }
+                assert giving == std.num.min(give_way, ahead.len())
+                if step > 0 { continue }
+                // Each one inside the fade is dissolved by t at level 1 and by 1 - t at level 2.
+                let sum: f32 = 0.0
+                let coming: f32 = 0.0
+                for i in s.run_of(1, drawn[slots]) { sum += i.dissolved }
+                for i in s.run_of(2, drawn[3 * slots]) {
+                    sum += i.dissolved
+                    if i.dissolved > 0.0 { coming += 1.0 }
+                }
+                assert coming > 0.0 && (sum - coming).abs() < 1.0e-3 * coming
+            }
+            lod.destroy(mut s.core)
+        }
+        s.close()
+    }
+}

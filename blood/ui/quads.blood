@@ -1,0 +1,151 @@
+/// What the interface is drawn with: quads, and the arithmetic of boxes they are placed by.
+namespace ig.ui
+
+/// A box on the screen, in real pixels: its top left (y down) and its size.
+@derive(Copy, Eq, Show, Default)
+@repr(C)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@inline pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { .{ x, y, w, h } }
+@inline pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+@inline pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+@inline pub fn Rect.middle(r: Rect) -> ig.math.Vec2 { ig.math.vec2(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// Whether the point `at` is on it, its edges too.
+pub fn Rect.contains(r: Rect, at: ig.math.Vec2) -> bool {
+    at.x >= r.x && at.x <= r.x + r.w && at.y >= r.y && at.y <= r.y + r.h
+}
+
+/// Grown `k` times about its middle.
+pub fn Rect.grown(r: Rect, k: f32) -> Rect {
+    if k == 1.0 { return r }
+    let (w, h) = (r.w * k, r.h * k)
+    rect(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h)
+}
+
+/// Grown `k` times about `about`.
+@inline
+pub fn Rect.grown_about(r: Rect, about: ig.math.Vec2, k: f32) -> Rect {
+    if k == 1.0 { return r }
+    rect(about.x + (r.x - about.x) * k, about.y + (r.y - about.y) * k, r.w * k, r.h * k)
+}
+
+/// Out by `by` on every side.
+pub fn Rect.outset(r: Rect, by: f32) -> Rect { rect(r.x - by, r.y - by, r.w + by * 2.0, r.h + by * 2.0) }
+
+/// What `ui.wgsl` draws a quad as: `Quad.mode.x`.
+pub const RECT: f32 = 0.0
+pub const RING: f32 = 1.0
+pub const GLYPH: f32 = 2.0
+pub const IMAGE: f32 = 3.0
+
+/// One quad, as the shader takes it from memory. Colours are sRGB, not premultiplied, alpha last.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Quad {
+    pub rect: Rect
+    pub color: ig.math.Vec4
+    /// The colour at its bottom: it runs down from `color`.
+    pub color_bottom: ig.math.Vec4 = .{}
+    pub border_color: ig.math.Vec4 = .{}
+    /// Glyphs and pictures: its corners in the atlas, left, top, right and bottom.
+    pub uv: ig.math.Vec4 = .{}
+    /// Its corners' radius, its border's width, a ring's thickness, how softly its edge fades.
+    pub shape: ig.math.Vec4 = .{}
+    /// What it is ([[RECT]]..), where its sweep starts (radians) and how much of a turn it is, and how far a
+    /// picture is turned (radians).
+    pub mode: ig.math.Vec4 = .{}
+}
+
+/// The part of a turn a quad shows: from `start` (radians clockwise from straight up), how much of one, and
+/// counter-clockwise when that is negative.
+@derive(Copy, Eq, Show)
+priv struct Sweep { start: f32 = 0.0, turn: f32 = 1.0 }
+
+/// A border: how wide, and its colour.
+@derive(Copy)
+priv struct Border { width: f32 = 0.0, color: ig.math.Vec4 = .{} }
+
+priv fn rect_quad(
+    rect: Rect, top: ig.math.Vec4, bottom: ig.math.Vec4, radius: f32, border: Border, feather: f32, sweep: Sweep,
+) -> Quad {
+    Quad {
+        rect, color: top, color_bottom: bottom, border_color: border.color,
+        shape: vec4(radius, border.width, 0.0, feather),
+        mode: vec4(RECT, sweep.start, sweep.turn, 0.0),
+    }
+}
+
+priv fn ring_quad(rect: Rect, color: ig.math.Vec4, thickness: f32, feather: f32, sweep: Sweep) -> Quad {
+    Quad {
+        rect, color, color_bottom: color,
+        shape: vec4(0.0, 0.0, thickness, feather),
+        mode: vec4(RING, sweep.start, sweep.turn, 0.0),
+    }
+}
+
+/// The box around all of `quads`.
+priv fn bounds(quads: [Quad]) -> Rect {
+    if quads.len() == 0 { return .{} }
+    let first = quads[0].rect
+    let (x0, y0, x1, y1) = (first.x, first.y, first.right(), first.bottom())
+    for q in quads {
+        x0 = x0.min(q.rect.x)
+        y0 = y0.min(q.rect.y)
+        x1 = x1.max(q.rect.right())
+        y1 = y1.max(q.rect.bottom())
+    }
+    rect(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The two end bands `a` and `b` of a picture `whole` texels long, smaller where they would leave none
+/// for between them.
+priv fn fit_bands(a: f32, b: f32, whole: f32) -> (f32, f32) {
+    let room = (whole - 1.0).max(0.0)
+    if a + b <= room || a + b == 0.0 { return (a, b) }
+    let k = room / (a + b)
+    ((a * k).floor(), (b * k).floor())
+}
+
+/// `a` and `b` in proportion where `span` does not hold both, meeting on a whole pixel.
+priv fn squeeze(a: f32, b: f32, span: f32) -> (f32, f32) {
+    if a + b <= span { return (a, b) }
+    let first = (a * span / (a + b)).round()
+    (first, span - first)
+}
+
+/// A part of a span: where it starts, how long it is, and how much of what fills it that shows.
+@derive(Copy, Eq, Show)
+priv struct Part { at: f32, len: f32, of: f32 }
+
+/// How many parts `part` long fill `span`: one stretched to it, or repeated, the last cut.
+priv fn part_count(span: f32, part: f32, repeat: bool) -> u64 { if repeat { (span / part).ceil().to_u64() } else { 1 } }
+priv fn part_of(i: u64, span: f32, part: f32, repeat: bool) -> Part {
+    if !repeat { return .{ at: 0.0, len: span, of: part } }
+    let at = i.to_f32() * part
+    let len = part.min(span - at)
+    .{ at, len, of: len }
+}
+
+@inline priv fn vec4(x: f32, y: f32, z: f32, w: f32) -> ig.math.Vec4 { .{ x, y, z, w } }
+
+/// Written `[x, y, w, h]`.
+impl std.Json for Rect {
+    fn to_json(r: Rect, mut out: [u8], mut at: u64) { ig.math.put_floats([r.x, r.y, r.w, r.h], mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Rect fails { std.json.Bad } {
+        let xs: [f32; 4] = [0.0; 4]
+        ig.math.get_floats(bytes, mut at, mut xs)?
+        rect(xs[0], xs[1], xs[2], xs[3])
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Rect fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Rect fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "[x, y, w, h]", found: .Missing }
+    }
+}

@@ -1,0 +1,192 @@
+/// The pictures a frame draws from the atlas: icons by their source, sliced pictures, images handed over by the
+/// program, glyphs, and the room they take in the atlas.
+namespace ig.ui
+
+/// A glyph as rasterised: its font, its id, its pixel size and the width it is grown by (0: the glyph itself;
+/// more: its outline).
+@derive(Copy, Eq, Hash)
+priv struct GlyphKey { font: u32, glyph: u32, px: u32, stroke: u32 }
+
+/// A glyph in the atlas, and where its top left is from the pen.
+@derive(Copy)
+priv struct Inked { slot: Slot, offset: ig.math.Vec2 }
+
+/// Glyph `glyph` of `font` at `px`, grown by `stroke` pixels (0: as it is), in the atlas; none for one that
+/// draws nothing (a space).
+priv fn glyph_in(mut k: Kept, fonts: [ig.font.Font], font: u64, glyph: u16, px: f32, stroke: f32) -> Option<Inked> {
+    let key = GlyphKey { font: font.to_u32(), glyph: glyph.to_u32(), px: px.to_bits(), stroke: stroke.to_bits() }
+    if k.glyphs.get_view(key) is .Some(held) {
+        if held is .Some(inked) { k.atlas.touch(inked.slot) }
+        return held.to_owned()
+    }
+    k.report.atlas.rasterized += 1
+    let inked: Option<Inked> = .None
+    if fonts[font].rasterize(glyph, px, .{}) is .Some(plain) {
+        let c = if stroke > 0.0 { plain.dilated(stroke) } else { plain }
+        // White, its coverage in alpha, premultiplied.
+        let pixels: Vec<u8> = Vec.filled(c.alpha.len() * 4, 0)
+        for i in 0..pixels.len() { pixels[i] = c.alpha[i / 4] }
+        let (w, h) = (c.width.to_u32(), c.height.to_u32())
+        if into_atlas(mut k, w, h, pixels) is .Some(slot) {
+            inked = .Some(.{ slot, offset: ig.math.vec2(c.left.to_f32(), c.top.to_f32()) })
+        } else if k.atlas.holds(w, h) {
+            // No room this frame (all of it drawn in it): tried again next frame.
+            return .None
+        }
+    }
+    k.glyphs.insert(key, inked)
+    inked
+}
+
+/// The icon `node` shows this frame, by its place among the document's: its `src`, or the one the value it binds
+/// names (a warning if there is no such value, or it names an icon the document did not name). None for one not
+/// had yet, which is noted as wanted.
+priv fn icon_of(mut k: Kept, s: Scene, node: Node) -> Option<u64> {
+    let path = match node.spec.src? {
+        .Path(at) => at.clone(),
+        .Bind(to) => {
+            let path = ""
+            read_in(to, s, mut k.report.warnings)?.format(.None, mut path)
+            path
+        }
+    }
+    if path.len() == 0 { return .None }
+    let i = k.icon_at.get(path) ?? k.icons.len()
+    if i == k.icons.len() || k.icons[i].refused {
+        k.report.warnings.push("${node.key}: icon ${std.json.encode(path)} is not one of the document's `icons`")
+        return .None
+    }
+    if k.icons[i].picture is .None { k.icons[i].wanted = true; return .None }
+    .Some(i)
+}
+
+/// Icon `i` rasterised `w` by `h`, in the atlas: its picture, or (`inked`) its ink alone, as coverage, for the
+/// node's `ink` to colour.
+priv fn drawn_icon(mut k: Kept, i: u64, w: u32, h: u32, inked: bool) -> Option<Slot> {
+    if w == 0 || h == 0 { return .None }
+    for d in k.icons[i].drawn {
+        if d.w == w && d.h == h && d.inked == inked {
+            if d.slot is .Some(slot) { k.atlas.touch(slot) }
+            return d.slot
+        }
+    }
+    let pixels = if k.icons[i].picture is .Some(of) {
+        of.draw(w, h, ig.model.vector.Affine.scaling(w.to_f32() / of.width, h.to_f32() / of.height)).pixels
+    } else { return .None }
+    if inked { for p in 0..pixels.len() / 4 { ink_alone(mut pixels[p * 4..p * 4 + 4]) } }
+    k.report.atlas.rasterized += 1
+    let slot = into_atlas(mut k, w, h, pixels)
+    // No room this frame (all of it drawn in it): tried again next frame.
+    if slot is .Some(_) || !k.atlas.holds(w, h) { k.icons[i].drawn.push(.{ w, h, inked, slot }) }
+    slot
+}
+
+/// The luma of the ink pictures are drawn in (sumi), under which a pixel is all ink.
+priv const INK: f32 = 0.14
+
+/// How much ink a premultiplied sRGB pixel of a picture holds, as coverage: its alpha by how dark it is, the
+/// darkest ink a picture is drawn in counting as whole.
+priv fn ink_alone(mut pixel: [u8]) {
+    let light = (0.2126 * pixel[0].to_f32() + 0.7152 * pixel[1].to_f32() + 0.0722 * pixel[2].to_f32()) / 255.0
+    let alpha = pixel[3].to_f32() / 255.0
+    // Premultiplied: `alpha - light` is the alpha times how dark the colour is.
+    let dark = ((alpha - light) / (1.0 - INK)).clamp(0.0, alpha)
+    std.slice.fill(mut pixel, (dark * 255.0 + 0.5).to_u8())
+}
+
+/// The picture handed over as `name`, in the atlas.
+priv fn drawn_picture(mut k: Kept, key: str, name: str) -> Option<Slot> {
+    let held = k.pictures.get_view_str(name) ?? {
+        k.report.warnings.push("$key: no image `$name` (the program hands it over)")
+        return .None
+    }
+    if held.slot is .Some(slot) {
+        k.atlas.touch(slot)
+        return .Some(slot)
+    }
+    let picture = k.pictures.remove(name) ?? return .None
+    picture.slot = into_atlas(mut k, picture.w, picture.h, picture.pixels)
+    let slot = picture.slot
+    k.pictures.insert(name.clone(), picture)
+    slot
+}
+
+/// Copies a premultiplied `w` by `h` picture into the atlas, drawn this frame. A full atlas makes room (what was
+/// drawn least lately goes) and what went is forgotten here, drawn again if it comes back. None when no room can
+/// be made this frame.
+priv fn into_atlas(mut k: Kept, w: u32, h: u32, rgba: [u8]) -> Option<Slot> {
+    if k.atlas.insert(w, h, rgba) is .Some(slot) { return .Some(slot) }
+    let gone = k.atlas.evict_for(w, h)?
+    let lost: Vec<GlyphKey> = []
+    k.glyphs.for_each { key, held => if held is .Some(inked) && is_on(gone, .Some(inked.slot)) { lost.push(key) } }
+    for key in lost { let _ = k.glyphs.remove(key) ?? .None }
+    k.report.atlas.evicted += lost.len().to_u32()
+    for i in 0..k.icons.len() {
+        let drawn = std.mem.take(mut k.icons[i].drawn)
+        for d in drawn { if is_on(gone, d.slot) { k.report.atlas.evicted += 1 } else { k.icons[i].drawn.push(d) } }
+    }
+    let unplaced: Vec<str> = []
+    k.pictures.for_each { name, picture => if is_on(gone, picture.slot) { unplaced.push(name.clone()) } }
+    for name in unplaced {
+        let picture = k.pictures.remove(name) ?? continue
+        picture.slot = .None
+        k.pictures.insert(name.clone(), picture)
+        k.report.atlas.evicted += 1
+    }
+    k.atlas.insert(w, h, rgba)
+}
+priv fn is_on(gone: [Rows], slot: Option<Slot>) -> bool {
+    let .Some(s) = slot else { return false }
+    gone.any { r => s.y >= r.top && s.y < r.bottom }
+}
+
+/// The icon `i` drawn at its own size times the screen's scale, laid over `r` in nine parts by its `bands`
+/// (`[top, right, bottom, left]` in its own units): corners as they are, edges and middle repeated, the last
+/// repeat cut short. Every part lands on whole pixels at one texel a pixel, so the bilinear sampler reads each
+/// texel as it is and no part bleeds into its neighbour. A node smaller than its corners squeezes them.
+priv fn sliced(mut k: Kept, s: Scene, i: u64, r: Rect, bands: [f32; 4], tint: ig.math.Vec4) {
+    let size = if k.icons[i].picture is .Some(of) { ig.math.vec2(of.width, of.height) } else { return }
+    let (pw, ph) = ((size.x * s.scale).round().max(1.0), (size.y * s.scale).round().max(1.0))
+    let slot = drawn_icon(mut k, i, pw.to_u32(), ph.to_u32(), false) ?? return
+    let (x, y) = (r.x.round(), r.y.round())
+    let columns = cuts(texels(bands[3], size.x, pw), texels(bands[1], size.x, pw), pw, r.right().round() - x)
+    let rows = cuts(texels(bands[0], size.y, ph), texels(bands[2], size.y, ph), ph, r.bottom().round() - y)
+    let (tw, th) = (k.atlas.width.to_f32(), k.atlas.height.to_f32())
+    for row in rows {
+        for column in columns {
+            if row.len <= 0.0 || column.len <= 0.0 || row.of <= 0.0 || column.of <= 0.0 { continue }
+            for down in 0..part_count(row.len, row.of, row.repeats) {
+                let v = part_of(down, row.len, row.of, row.repeats)
+                for across in 0..part_count(column.len, column.of, column.repeats) {
+                    let u = part_of(across, column.len, column.of, column.repeats)
+                    let (u0, v0) = (slot.x.to_f32() + column.from, slot.y.to_f32() + row.from)
+                    k.paint.quads.push(Quad {
+                        rect: rect(x + column.at + u.at, y + row.at + v.at, u.len, v.len),
+                        color: tint, color_bottom: tint,
+                        uv: vec4(u0 / tw, v0 / th, (u0 + u.of) / tw, (v0 + v.of) / th),
+                        mode: vec4(IMAGE, 0.0, 1.0, 0.0),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// A band `b` of a picture `of` units long, in the texels it is drawn on, kept inside it.
+priv fn texels(b: f32, of: f32, whole: f32) -> f32 { (b / of * whole).round().clamp(0.0, whole) }
+
+/// A span of one axis of a sliced picture: where on the node and how long, where in the picture and how long.
+@derive(Copy)
+priv struct SliceSpan { at: f32, len: f32, from: f32, of: f32, repeats: bool }
+
+/// One axis of a picture `whole` texels long in three spans over a node `length` pixels long: a corner band, the
+/// middle, the other corner band; the corners squeezed alike where the node is smaller than both.
+priv fn cuts(first: f32, last: f32, whole: f32, length: f32) -> [SliceSpan; 3] {
+    let (a, b) = fit_bands(first, last, whole)
+    let (da, db) = squeeze(a, b, length)
+    [
+        .{ at: 0.0, len: da, from: 0.0, of: a, repeats: false },
+        .{ at: da, len: length - da - db, from: a, of: whole - a - b, repeats: true },
+        .{ at: length - db, len: db, from: whole - b, of: b, repeats: false },
+    ]
+}

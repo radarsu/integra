@@ -116,9 +116,8 @@ impl Triangulator {
     /// Clip ears off the ring until a triangle is left.
     fn clip(&mut self, points: &[[f32; 2]], out: &mut Vec<u32>) {
         let p = |i: u32| points[i as usize];
-        let mut guard = 0;
-        while self.ring.len() > 3 && guard < 4 * self.ring.len() * self.ring.len() + 16 {
-            guard += 1;
+        // Every round takes one corner off.
+        while self.ring.len() > 3 {
             let n = self.ring.len();
             let mut clipped = false;
             for k in 0..n {

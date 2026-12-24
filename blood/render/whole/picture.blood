@@ -1,0 +1,102 @@
+/// What the composite is told of a frame: the grade is `write_grade`'s, and here is what the game lays over the finished
+/// picture, how the picture goes out, and what the ambient occlusion and the contact shadows look for.
+namespace ig.render
+
+/// How far a contact shadow is looked for, metres; the view depths it fades out between; how thick what is in the depth
+/// is taken to be.
+priv const CONTACT_LENGTH: f32 = 0.6
+priv const CONTACT_FADE: ig.math.Vec2 = ig.math.Vec2 { x: 25.0, y: 45.0 }
+priv const CONTACT_THICKNESS: f32 = 0.35
+
+/// How a picture is drawn: for an image or a surface, once or as one of a still's samples.
+@derive(Copy)
+priv struct Drawing {
+    /// The composite's target does not encode sRGB itself, and whether what the picture ends on does.
+    encodes: bool = false
+    ends_srgb: bool = true
+    /// The share of a still's sum one sample is.
+    weight: f32 = 1.0
+    still: bool = false
+    /// The scene drawn last may be kept where the frame is the same ([[KeptScene]]).
+    keeps: bool = false
+}
+
+@inline
+priv fn on_or_off(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+
+@inline
+priv fn share(x: f32) -> f32 { x.clamp(0.0, 1.0) }
+
+/// A colour of light, never negative.
+@inline
+priv fn lit(c: ig.math.Vec3, w: f32) -> ig.math.Vec4 { extended(c.max(ig.math.Vec3.ZERO), w) }
+
+/// Fills in what `write_grade` leaves of the composite's block. `scaled`: the picture is upscaled after the composite;
+/// `accumulating`: it is one of a still's samples.
+priv fn write_picture(
+    mut post: PostUniform, frame: Frame, how: Drawing, seen: Seen, scaled: bool, accumulating: bool, sharpen: f32
+    transparent: bool,
+) {
+    // Under a render scale the composite goes into the display-encoded picture that is upscaled; jittered samples of a
+    // still add up in linear light, and their copy goes there.
+    let encodes = (scaled && !accumulating) || how.encodes
+    post.output = vec4(on_or_off(scaled), on_or_off(how.ends_srgb), sharpen, on_or_off(transparent))
+    post.a.z = on_or_off(encodes)
+    post.a.w = how.weight
+    post.ao = vec4(seen.projection.x.x, seen.projection.y.y, frame.lighting.occlusion_radius.max(0.01), 2.5)
+    let (speed, engulf, slow) = (frame.speed, frame.engulf, frame.slow)
+    post.speed = vec4(share(speed.amount), speed.focus.x, speed.focus.y, share(speed.lines))
+    post.rush = vec4(share(speed.flash), frame.time, speed.keep.x, speed.keep.y)
+    post.tint = extended(speed.tint, 0.0)
+    post.engulf = lit(engulf.tint, share(engulf.amount))
+    post.engulf2 = vec4(share(engulf.release), share(engulf.ripple), 0.0, 0.0)
+    post.slow = vec4(share(slow.amount), share(slow.ripple), share(slow.ripple_strength), 0.0)
+    post.slow_tint = lit(slow.tint, 0.0)
+    let chroma: [f32; 2] = [0.0; 2]
+    for i in 0..2 {
+        let (place, look, split) = frame.impacts[i].rows()
+        post.impacts[i * 2] = place
+        post.impacts[i * 2 + 1] = look
+        chroma[i] = split
+    }
+    post.impact_chroma = vec4(chroma[0], chroma[1], 0.0, 0.0)
+    let (edge, tint) = frame.edge.rows()
+    post.edge = edge
+    post.edge_tint = tint
+}
+
+/// What the ambient occlusion's pass draws of the two: `sun` towards the sun, for the contact shadows.
+priv fn write_contact(mut post: PostUniform, shape: CameraShape, sun: ig.math.Vec3, contact: bool, occlusion: bool) {
+    if contact {
+        post.contact = vec4(sun.dot(shape.right), sun.dot(shape.up), -sun.dot(shape.forward), CONTACT_LENGTH)
+    }
+    post.contact_fade = vec4(CONTACT_FADE.x, CONTACT_FADE.y, CONTACT_THICKNESS, on_or_off(occlusion))
+}
+
+/// A blow's two rows and its split of the colours: nothing where it is off or any of it is no number.
+priv fn ImpactPulse.rows(p: ImpactPulse) -> (ig.math.Vec4, ig.math.Vec4, f32) {
+    let known = p.at.is_finite() && p.radius.is_finite() && p.amount.is_finite() && p.tint.is_finite()
+        && p.ring.is_finite() && p.chroma.is_finite()
+    if !known || p.amount <= 0.0 || p.radius <= 0.0 { return (vec4(0.5, 0.5, 0.0, 0.0), .{}, 0.0) }
+    (vec4(p.at.x, p.at.y, p.radius, p.amount.min(1.0)), lit(p.tint, share(p.ring)), share(p.chroma))
+}
+
+/// The arc's direction, one long, and its amount; then its tint.
+priv fn EdgePulse.rows(p: EdgePulse) -> (ig.math.Vec4, ig.math.Vec4) {
+    let length = p.direction.length()
+    let known = length.is_finite() && p.amount.is_finite() && p.tint.is_finite()
+    if !known || length <= 1e-6 || p.amount <= 0.0 { return (.{}, .{}) }
+    (vec4(p.direction.x / length, p.direction.y / length, p.amount.min(1.0), 0.0), lit(p.tint, 0.0))
+}
+
+/// What stands for the sky where it is one colour all over: the scene's pass is cleared to it and none is drawn, as
+/// the scene's picture holds it (`common.wgsl`, `encode_hdr`).
+priv fn plain_sky(sky: Sky, scene: SceneUniform) -> Option<ig.gpu.Color> {
+    let c = sky.zenith
+    let plain = scene.air[0].x == 0.0 && sky.air is .None && !sky.sun_disc && sky.haze == 0.0 && c == sky.horizon
+        && c == sky.ground && scene.clouds.x == 0.0 && !sky.clouds.storm.drawn() && scene.weather2.x == 0.0
+        && scene.deck.w == 0.0 && scene.veil.w == 0.0
+    if !plain || !c.is_finite() || c.x < 0.0 || c.y < 0.0 || c.z < 0.0 { return .None }
+    let scale = 1.0 + c.x.max(c.y).max(c.z)
+    .Some(.{ r: (c.x / scale).to_f64(), g: (c.y / scale).to_f64(), b: (c.z / scale).to_f64(), a: 1.0 })
+}

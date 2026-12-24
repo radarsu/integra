@@ -1,0 +1,218 @@
+/// The simulation's thread: a [[Realm]] in real time, on the [[Desks]].
+///
+/// A tick begins every `1 / tick_hz` seconds. What has come by then goes in, in a fixed order and bounded (what waits
+/// longer waits for the next tick), and what the tick made goes out once it is over, all at once: each network thread is
+/// woken once a tick. One that fell more than [[STALL]] ticks behind goes on from now rather than running a burst of
+/// ticks to catch up, and says once it is over how long the simulation stood still.
+///
+/// A tick longer than [[SLOW_TICK]] is said, with the parts of it that took longest.
+///
+/// **It stops** when asked to ([[Desks.stop]]) or when the stored worlds' writer fails or falls too far behind (then with
+/// that error): every partition is saved and every recording finished, every session ended, the last records and claims
+/// sent; once all of it is written, every partition hosted under a lease is handed back.
+namespace ig.server
+
+pub const FLEET_PER_TICK: u64 = 256
+pub const CONTROLS_PER_TICK: u64 = 64
+pub const INPUTS_PER_TICK: u64 = 2048
+pub const SAYS_PER_TICK: u64 = 64
+/// A tick longer than this is said.
+pub const SLOW_TICK: u64 = 250 * MS
+/// How many ticks behind it may fall before the rest are let go.
+priv const STALL: u64 = 5
+/// How many parts of a slow tick are named.
+const NAMED_PARTS: u64 = 4
+
+/// How long each part of a tick took.
+struct Laps { began: u64, last: u64, parts: Vec<(str, u64)> = [] }
+
+fn Laps.lap(mut l: Laps, part: str, now: u64) {
+    l.parts.push((part.clone(), now.saturating_sub(l.last)))
+    l.last = now
+}
+
+/// The line for a slow tick, if it was one; `slowest` says more of its step.
+fn Laps.slow(l: Laps, tick: u64, slowest: () -> str) -> Option<str> {
+    let whole = l.last.saturating_sub(l.began)
+    if whole <= SLOW_TICK { return .None }
+    let parts = l.parts.clone()
+    parts.sort_by { a, b => b.1.cmp(a.1) }
+    let line = "tick $tick of the simulation took ${whole / MS} ms:"
+    for i in 0..std.num.min(parts.len(), NAMED_PARTS) {
+        line.push("${if i == 0 { " " } else { ", " }}${parts[i].0} ${parts[i].1 / MS} ms")
+    }
+    if parts[0].0 == "step" { line.push("; ${slowest()}") }
+    .Some(line)
+}
+
+/// The costliest partition of the last tick, for a slow tick's line.
+priv fn Realm.slowest_step<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(r: Realm<S, C, T>) -> str {
+    let (at, most): (Option<u64>, u64) = (.None, 0)
+    for i in 0..r.hosts.list.len() {
+        let h: view Hosted<S, C> = r.hosts.list[i]
+        if h.stepped && h.costs.whole() >= most {
+            at = .Some(i)
+            most = h.costs.whole()
+        }
+    }
+    let .Some(i) = at else { return "no partition stepped" }
+    let h: view Hosted<S, C> = r.hosts.list[i]
+    r.rules.slowest(h.table, h.name, h.costs)
+}
+
+/// What the simulation has for the other threads goes to them, and its lines to the log.
+pub fn Realm.hand_on<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(
+    mut r: Realm<S, C, T>, desks: Desks, works: Works<S, C>
+) needs { std.sys.Stdio, std.sys.Clock } {
+    r.tell_analytics(desks.analytics)
+    for n in 0..works.shows.len() { if works.shows[n].len() > r.screens.patience(n) { r.lose_projector(n) } }
+    for n in 0..r.post.nets.len() {
+        let mail = std.mem.take(mut r.post.nets[n])
+        let states = std.mem.take(mut r.post.states[n])
+        // After the content they name, which is in the mail.
+        if states.len() > 0 { mail.push(.States(states)) }
+        if mail.len() > 0 { desks.tell(n, mail) }
+    }
+    for (ask, answer) in move std.mem.take(mut r.post.answers) { desks.answer(ask, answer) }
+    for what in move std.mem.take(mut r.post.plane) { desks.tell_plane(what) }
+    // After the network threads heard that it starts.
+    for (n, id, what) in move std.mem.take(mut r.screens.out) { let _ = works.shows[n].send((id, what)) }
+    for plan in move std.mem.take(mut r.post.plans) { let _ = desks.plans.send(plan) }
+    for save in move std.mem.take(mut r.saves.out) { let _ = desks.saves.send(save) }
+    for reel in move std.mem.take(mut r.post.reels) { let _ = desks.reels.send(reel) }
+    for line in move std.mem.take(mut r.post.log) { if line.is_trouble { note_trouble(line.text) } else { note(line.text) } }
+}
+
+/// What the keeper and the archivist say.
+priv fn Realm.hear_writers<S: ig.kernel.Columns + std.Storable, C: std.Storable, T>(mut r: Realm<S, C, T>, desks: Desks) fails { SaveFailed } {
+    while desks.kept.try_recv() is .Ok(kept) {
+        if kept is .Trouble { said, .. } { r.post.warn(said.clone()) }
+        r.saves.heard(kept)
+    }
+    if r.saves.failed.clone() is .Some(why) { fail SaveFailed { why } }
+    while desks.reeled.try_recv() is .Ok(said) { r.reeled(said) }
+}
+
+/// One tick, begun at `began`, with what waits for it on `desks`; what it has for others is left in it.
+pub fn Realm.tick<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut r: Realm<S, C, T>, desks: Desks, works: Works<S, C>, crew: Crew<S, C>, began: u64)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { SaveFailed } {
+    let laps = Laps { began, last: began }
+    r.begin(began, std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64())
+    for n in 0..desks.doors.len() {
+        while desks.doors[n].spares.try_recv() is .Ok(spares) { r.post.spares.append_move(spares) }
+    }
+    r.hear_writers(desks)?
+    for _ in 0..FLEET_PER_TICK { if desks.fleet.try_recv() is .Ok(what) { r.heard(what) } else { break } }
+    r.unpark()
+    laps.lap("fleet", std.sys.Clock.now())
+
+    while desks.seats.try_recv() is .Ok(what) { r.asked(what) }
+    for _ in 0..CONTROLS_PER_TICK { if desks.asks.try_recv() is .Ok(what) { r.asked(what) } else { break } }
+    for _ in 0..INPUTS_PER_TICK { if works.inputs.try_recv() is .Ok(input) { r.command(input) } else { break } }
+    for _ in 0..SAYS_PER_TICK { if desks.says.try_recv() is .Ok(said) { r.say(said) } else { break } }
+    laps.lap("controls", std.sys.Clock.now())
+
+    let stepped_at = std.sys.Clock.now()
+    r.step(crew)
+    laps.lap("step", std.sys.Clock.now())
+    r.facts()
+    r.journal()?
+    laps.lap("journal", std.sys.Clock.now())
+    r.hand_over()
+    while works.made.try_recv() is .Ok(made) { r.made(made) }
+    r.start_builds()
+    laps.lap("handovers", std.sys.Clock.now())
+
+    let is_second = (r.ticks + 1) % std.num.max(r.game.tick_hz, 1).to_u64() == 0
+    r.episodes()
+    if is_second { r.check_spectators() }
+    r.take_reels()
+    laps.lap("episodes", std.sys.Clock.now())
+
+    r.ticks += 1
+    if is_second {
+        r.overflows = desks.overflows.load(.Relaxed)
+        r.chores()
+    }
+    r.whereabouts()
+    laps.lap("chores", std.sys.Clock.now())
+    if r.config.save_every > 0 && r.ticks % r.config.save_every == 0 { r.save_all(false) }
+    laps.lap("save", std.sys.Clock.now())
+
+    let simulated = std.sys.Clock.now() - began
+    r.margins(stepped_at)
+    if is_second { r.settle_rates() }
+    let replicating = std.sys.Clock.now()
+    let sent = r.send_states(began)
+    let over = std.sys.Clock.now()
+    r.times.note(began, simulated, replicating, over, sent)
+    r.slowest = std.num.max(r.slowest, over - began)
+    laps.lap("states", over)
+    if laps.slow(r.ticks, { => r.slowest_step() }) is .Some(line) { r.post.warn(line) }
+    if r.ticks % (TELEMETRY_EVERY * std.num.max(r.game.tick_hz, 1).to_u64()) == 0 { r.note_telemetry() }
+}
+
+/// Runs the simulation until it is asked to stop.
+pub fn run_realm<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(desks: Desks, works: Works<S, C>, crew: Crew<S, C>, title: T, move config: RealmConfig)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { SaveFailed, BadGame } {
+    let r = Realm.new<S, C, T>(title, desks.data, config)?
+    if r.config.replays is .Some(dir) {
+        let (catalogue, troubles) = Catalogue.load(r.game, r.config.build, dir)
+        for why in troubles { note_trouble(why) }
+        r.screens.catalogue = catalogue
+    }
+    let failed = try play(mut r, desks, works, crew)
+    if desks.is_crashing() { return }
+    // What was failed for is written no more.
+    r.stop()
+    r.take_reels()
+    r.hand_on(desks, works)
+    for shows in works.shows { shows.close() }
+    desks.saves.close()
+    desks.plans.close()
+    desks.reels.close()
+    // The keeper says how it went, then ends.
+    while (try desks.kept.recv()).ok() is .Some(kept) { r.saves.heard(kept) }
+    failed?
+    if r.saves.failed is .Some(why) { fail SaveFailed { why: why.clone() } }
+    r.hand_back()
+    r.hand_on(desks, works)
+}
+
+priv fn play<
+    S: ig.kernel.Columns + std.Storable + std.Shareable, C: Copy + std.Default + std.Storable + ig.kernel.Wire,
+    T: Title<S, C> + ig.kernel.Viewing<S> + Copy + std.Storable + std.Shareable
+>(mut r: Realm<S, C, T>, desks: Desks, works: Works<S, C>, crew: Crew<S, C>)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SaveFailed } {
+    let period = SECOND / std.num.max(r.game.tick_hz, 1).to_u64()
+    let next = std.sys.Clock.now()
+    // While it runs behind: since when, and how many ticks it has not run.
+    let stalled: Option<(u64, u64)> = .None
+    while !desks.is_stopping() {
+        let began = std.sys.Clock.now()
+        r.tick(desks, works, crew, began)?
+        r.hand_on(desks, works)
+        next += period
+        let now = std.sys.Clock.now()
+        if next > now {
+            if std.mem.take(mut stalled) is .Some((since, skipped)) {
+                let tenths = (now - since) / (SECOND / 10)
+                note_trouble(
+                    "the simulation stalled for ${tenths / 10}.${tenths % 10} s ($skipped ticks not run): the machine could not keep up (CPU or memory starved?)"
+                )
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: (next - now).to_i64() })
+        } else if now - next > STALL * period {
+            let (since, skipped) = stalled ?? (began, 0)
+            stalled = .Some((since, skipped + (now - next) / period))
+            next = now
+        }
+    }
+}

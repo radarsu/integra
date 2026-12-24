@@ -1,0 +1,159 @@
+/// The contract of a backend held by a bucket, over the live network: what this package adds to `ig.net.S3` (whose own
+/// tests hold it to the protocol) is the prefix, and saves larger than one round of puts.
+namespace ig.objects
+
+/// As much of a bucket called `worlds` as the contract asks of one; it checks no signature, but keeps the first line and
+/// what says who asks of the last request that put something.
+priv struct Bucket {
+    of: Map<str, Vec<u8>>
+    puts: u64 = 0
+    is_stopped: bool = false
+    asked: str = ""
+    signed: str = ""
+    session: Option<str> = .None
+}
+
+impl http.Handler for Bucket {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        if req.head.method == .Put {
+            h.asked = "PUT ${http.path(rx, req.head)}"
+            h.signed = http.request_header(req, rx, "authorization") ?? ""
+            h.session = http.request_header(req, rx, "x-amz-security-token")
+        }
+        let body = rx[req.body.off.to_u64()..req.body.off.to_u64() + req.body.len.to_u64()]
+        let (status, answer) = bucket_answer(mut h, req.head.method, http.path(rx, req.head), http.query_text(
+            rx, req.head
+        ), body)
+        let writer = http.begin_response(mut tx, status, date)
+        if close { tx.push_str("Connection: close\r\n") }
+        if status != 204 { tx.push_str("Content-Length: ${answer.len()}\r\n") }
+        http.finish_headers(mut tx, move writer)
+        tx.push_bytes(answer)
+    }
+}
+
+priv fn bucket_answer(mut h: Bucket, method: http.Method, path: str, query: str, body: [u8]) -> (u16, Vec<u8>) {
+    if path == "/stop" { h.is_stopped = true; return (204, []) }
+    let key = path[std.num.min("/worlds/".len(), path.len())..].clone()
+    match method {
+        .Get if key.is_empty() => (200, std.bytes.of_str(bucket_listing(h, query))),
+        .Get => match h.of.get_cloned(key) { .Some(bytes) => (200, bytes), .None => (404, []) },
+        .Put => { h.puts += 1; h.of.insert(key, body.to_vec()); (200, []) },
+        .Delete => { let _ = h.of.remove(key); (204, []) },
+        _ => (405, []),
+    }
+}
+
+priv fn bucket_listing(h: Bucket, query: str) -> str {
+    let prefix: str = ""
+    for part in std.text.split(query, "&") {
+        if part.starts_with("prefix=") { std.enc.push_percent_decode_form(mut prefix, part[7..]) ?? () }
+    }
+    let keys = h.of.keys()
+    keys.retain { key => key.starts_with(prefix) }
+    let out = "<ListBucketResult><IsTruncated>false</IsTruncated>"
+    for key in keys { out.push("<Contents><Key>$key</Key></Contents>") }
+    out.push("</ListBucketResult>")
+    out
+}
+
+/// Serve `bucket` on `listener` until someone asks for `/stop`; what is in it then.
+priv fn serve_bucket(listener: std.os.Fd, move bucket: Bucket) -> Bucket needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(http.Config {}, raw, 64)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let ms = std.sys.Clock.now() / 1_000_000
+    while !bucket.is_stopped {
+        reactor.wait(ms)?
+        let now = date.now()
+        reactor.dispatch_with_sockets(sockets, mut bucket, now)?
+        ms = now.ms
+    }
+    bucket
+}
+
+/// The contract, then a save of forty nodes.
+priv fn keep_in_bucket() needs { ig.host.Backend } fails { std.sys.IoError } {
+    assert_contract()?
+    let many: Vec<(str, Vec<u8>)> = [("nodes/$i", std.bytes.of_str("node $i")) for i in 0u64..40]
+    ig.host.Backend.put_all(many)?
+    let (kept, last) = (ig.host.Backend.list("nodes/")?, ig.host.Backend.get("nodes/39")?)
+    assert kept.len() == 40
+    assert text(last) == "node 39"
+}
+
+/// `keep_in_bucket`, or (`is_one`) one put; then the bucket at `port` is told to stop.
+priv fn use_bucket(place: Place, port: u16, is_one: bool) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client
+} fails { std.sys.IoError } {
+    provide { ig.host.Backend.Kept(place.clone()) } {
+        if is_one { ig.host.Backend.put("realm/manifest", std.bytes.of_str("one"))? } else { keep_in_bucket()? }
+    }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut answer, 4096)?
+}
+
+priv layer Networked = {
+    std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.LiteralLookup,
+    std.tasks.PoolTasks, std.sys.MemFs
+}
+
+/// What is in a bucket, and what it was last asked, after [[use_bucket]] at `spec` as `variables` say.
+priv fn bucket_after(spec: str, variables: Vec<(str, str)>, is_one: bool) -> Bucket needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.sys.Fs
+} fails { std.sys.IoError, BadPlace, std.Malformed, std.NotFound } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let said = variables.clone()
+    said.push(("AWS_ENDPOINT_URL", "http://127.0.0.1:$port"))
+    said.push(("AWS_ALLOW_HTTP", "true"))
+    let place = Place.open(spec, std.sys.EnvMap.from(said)?)?
+    provide { http.Client.Reactor(place.client_config()) } {
+        let (used, served) = scope {
+            let asking = fork { use_bucket(place, port, is_one)? }
+            let served = try serve_bucket(listener, Bucket { of: Map.new() })
+            (std.tasks.Task.join(move asking), served)
+        }
+        used.value()?
+        served.value()?
+    }
+}
+
+test "a bucket keeps the contract under its prefix" {
+    provide { Networked } {
+        let bucket = bucket_after("s3://worlds/season/one", [("AWS_ACCESS_KEY_ID", "id"), ("AWS_SECRET_ACCESS_KEY", "secret")], false)?
+        assert bucket.puts == 47
+        assert bucket.of.keys().all { key => key.starts_with("season/one/") }
+    }
+}
+
+test "a bucket is asked where and as whom the AWS variables say" {
+    provide { Networked } {
+        let bucket = bucket_after("s3://worlds/under/a/prefix", [
+            ("AWS_ACCESS_KEY_ID", "someone"), ("AWS_SECRET_ACCESS_KEY", "a secret"), ("AWS_DEFAULT_REGION", "auto"),
+            // Set to nothing, as a compose file passes on what it was not given: not set.
+            ("AWS_SESSION_TOKEN", ""),
+        ], true)?
+        assert bucket.asked == "PUT /worlds/under/a/prefix/realm/manifest"
+        assert bucket.signed.contains("Credential=someone/") && bucket.signed.contains("/auto/s3/aws4_request")
+        assert bucket.session is .None && bucket.puts == 1
+        // Set to something, it goes along.
+        let bucket = bucket_after("s3://worlds", [
+            ("AWS_ACCESS_KEY_ID", "someone"), ("AWS_SECRET_ACCESS_KEY", "a secret"), ("AWS_REGION", "eu-west-1"),
+            ("AWS_SESSION_TOKEN", "for now"),
+        ], true)?
+        assert bucket.asked == "PUT /worlds/realm/manifest" && bucket.session == .Some("for now")
+        assert bucket.signed.contains("/eu-west-1/s3/aws4_request")
+    }
+}

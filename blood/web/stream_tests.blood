@@ -1,0 +1,207 @@
+namespace ig.web
+
+/// A page whose workers answer each cell with its order, [[finish_all]] once asked to.
+priv fn ground() -> Config {
+    Config { name: "ground", tap: "cover", work: "cover", bounds: Bounds { most: 1, gb_each: 1.0 }, idle_ms: 1e9 }
+}
+
+priv fn no_build(_order: [u8], _start: [u8]) -> Result<Vec<u8>, str> { .Err("built on the page") }
+
+priv const BIG: StreamBudget = StreamBudget { out: 1_000_000, installs: 1_000_000 }
+
+priv fn grid_of(size: u32) -> Streamer<Grid, Corner> { Streamer.new("t:", Grid { size }) }
+
+priv fn step_at(
+    mut s: Streamer<Grid, Corner>, mut b: Builds, mut records: Records, x: f32, reach: Reach, budget: StreamBudget,
+) -> StreamStep<Corner> needs { Browser } {
+    let step = s.update(mut b, mut records, ig.math.vec3(x, 0.0, 0.5), reach, budget, { o, st => no_build(o, st) }) { cell =>
+        .Some(Recipe { kind: "square", order: std.bytes.of_str("${cell.x}:${cell.z}") })
+    }
+    b.settle(mut records.loads)
+    step
+}
+
+/// The workers do everything they are asked.
+priv fn finish_all(
+    page: std.sync.Shared<std.sync.Mutex<FakeState>>, mut b: Builds, mut records: Records
+) needs { Browser } {
+    for _ in 0..200 {
+        page.with_mutex { mut fake =>
+            if fake.hired.len() > 0 && fake.posted.len() == 0 { fake.saying.push((fake.hired[0], .Ready)) }
+            for one in std.mem.take(mut fake.posted) {
+                fake.saying.push((one.0, .Done { parts: [one.1.input.clone()], ms: 1.0 }))
+            }
+        }
+        b.settle(mut records.loads)
+    }
+}
+
+/// The priority the cell of `key` is asked at, by the one that waits for it.
+priv fn priority_of(b: Builds, key: str) -> Option<f64> {
+    let content = b.cache.content_of(key)?
+    let at = b.cache.builds.find(content.to_owned())?
+    .Some(b.cache.builds.rows[at].waiters.rows[0])
+}
+
+test "a full queue skips the search until an install frees a slot" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records, s) = (Builds.new(ground()), Records {}, grid_of(10))
+        let (budget, reach) = (StreamBudget { out: 1, installs: 1 }, Reach.new(25.0, 10.0))
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, budget)
+        assert s.out() == 1
+        assert priority_of(b, "t:0:0:0;") == .Some(0.0)
+        // Full: what waits is moved to its distance now, and nothing is searched for.
+        let waiting = step_at(mut s, mut b, mut records, 15.0, reach, budget)
+        assert waiting.arrived.len() == 0 && s.near.len() == 1
+        assert priority_of(b, "t:0:0:0;") == .Some(5.0)
+        finish_all(page, mut b, mut records)
+        let next = step_at(mut s, mut b, mut records, 15.0, reach, budget)
+        assert next.arrived.len() == 1 && s.near.len() > 1
+        assert s.out() == 1
+        assert s.is_asked(Corner { x: 10, z: 0 })
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "a grid lists its squares nearest first" {
+    let grid = Grid { size: 16 }
+    let eye = ig.math.vec3(8.0, 0.0, 8.0)
+    let cells: Vec<(Corner, f32)> = []
+    grid.cells(eye, 20.0, mut cells)
+    // The square under the eye.
+    assert cells[0] == (Corner { x: 0, z: 0 }, 0.0)
+    for i in 1..cells.len() { assert cells[i - 1].1 <= cells[i].1 }
+    for one in cells { assert one.1 < 20.0 && grid.distance(one.0, eye) == one.1 }
+    // The eight round it come within 20 m; the next ring does not.
+    assert cells.len() == 9
+    assert grid.corners(eye, 20.0).len() == 9
+}
+
+test "the nearest are asked first, up to the budget" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records, s) = (Builds.new(ground()), Records {}, grid_of(10))
+        let step = step_at(mut s, mut b, mut records, 5.0, Reach.new(25.0, 10.0), StreamBudget { out: 3, installs: 8 })
+        assert step.arrived.len() == 0 && step.dropped.len() == 0
+        assert s.out() == 3
+        // The square under the focus, at its distance; only the nearest.
+        assert priority_of(b, "t:0:0:0;") == .Some(0.0)
+        for build in b.cache.builds.rows { assert build.waiters.rows[0] <= 5.0 }
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+// Cells are asked within the load radius and let go only past the drop radius: walking to and fro across the edge
+// neither drops nor asks again.
+test "hysteresis keeps cells at the edge" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records, s) = (Builds.new(ground()), Records {}, grid_of(10))
+        let reach = Reach.new(15.0, 10.0)
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        finish_all(page, mut b, mut records)
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        assert s.is_held(Corner { x: -10, z: 0 }) && s.is_held(Corner { x: 10, z: 0 }) && !s.is_held(Corner { x: 20, z: 0 })
+        for at in [8.0f32, 2.0, 9.0, 1.0] {
+            let step = step_at(mut s, mut b, mut records, at, reach, BIG)
+            // Within the drop radius.
+            assert step.dropped.len() == 0
+        }
+        finish_all(page, mut b, mut records)
+        let step = step_at(mut s, mut b, mut records, 30.0, reach, BIG)
+        assert step.dropped.contains(Corner { x: -10, z: 0 })
+        // 20 m off: kept.
+        assert !step.dropped.contains(Corner { x: 0, z: 0 })
+        assert s.is_ready(ig.math.vec3(30.0, 0.0, 0.5), 0.0)
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+// As the focus moves, what is asked and not had is moved to its distance now; what falls past the drop radius is
+// forgotten.
+test "what is asked is reprioritised and forgotten as the focus moves" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records, s) = (Builds.new(ground()), Records {}, grid_of(10))
+        let reach = Reach.new(25.0, 5.0)
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        assert priority_of(b, "t:0:20:0;") == .Some(15.0)
+        let _ = step_at(mut s, mut b, mut records, 25.0, reach, StreamBudget { out: 0, installs: 0 })
+        assert priority_of(b, "t:0:20:0;") == .Some(0.0)
+        // 35 m off, past the drop.
+        assert !b.is_asked("t:0:-20:0;") && !s.is_asked(Corner { x: -20, z: 0 })
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "installs are spread over frames" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records, s) = (Builds.new(ground()), Records {}, grid_of(10))
+        let (reach, slow) = (Reach.new(25.0, 5.0), StreamBudget { out: 1_000_000, installs: 2 })
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        let asked = s.out()
+        finish_all(page, mut b, mut records)
+        let first = step_at(mut s, mut b, mut records, 5.0, reach, slow)
+        assert first.arrived.len() == 2 && first.arrived[0].0 == Corner { x: 0, z: 0 }
+        let taken: u64 = 2
+        while taken < asked {
+            let next = step_at(mut s, mut b, mut records, 5.0, reach, slow)
+            assert next.arrived.len() <= 2 && next.arrived.len() > 0
+            taken += next.arrived.len()
+        }
+        assert s.is_ready(ig.math.vec3(5.0, 0.0, 0.5), 25.0)
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "a cell lost on the way is asked again" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records, s) = (Builds.new(ground()), Records {}, grid_of(10))
+        let reach = Reach.new(5.0, 5.0)
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        b.forget("t:0:0:0;")
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, StreamBudget { out: 0, installs: 1 })
+        assert !s.is_asked(Corner { x: 0, z: 0 })
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        assert s.is_asked(Corner { x: 0, z: 0 })
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "a gate holds a cell back, and a new round asks everything again" {
+    let page = fake_browser()
+    provide { Browser.Fake(page.share()) } {
+        let (b, records, s) = (Builds.new(ground()), Records {}, grid_of(10))
+        let (reach, here) = (Reach.new(5.0, 5.0), Corner { x: 0, z: 0 })
+        let _ = s.update(mut b, mut records, ig.math.vec3(5.0, 0.0, 5.0), reach, BIG, { o, st => no_build(o, st) }) { _ => .None }
+        // The gate said not now.
+        assert s.out() == 0
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        finish_all(page, mut b, mut records)
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        assert s.is_held(here)
+        assert s.clear(mut b).contains(here)
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        assert b.is_asked("t:1:0:0;")
+        // It was had once: the same question is answered from memory.
+        let _ = step_at(mut s, mut b, mut records, 5.0, reach, BIG)
+        assert s.is_held(here)
+        s.forget(mut b, here)
+        assert !s.is_held(here)
+        s.release(mut b)
+        assert !b.is_asked("t:1:-10:0;")
+    }
+    std.sync.Shared.release_mutex(move page)
+}
+
+test "points are streamed by their distance less their margin" {
+    let points = Points { points: [ig.math.vec2(100.0, 0.0), ig.math.vec2(0.0, 0.0), ig.math.vec2(30.0, 0.0)], margin: 8.0 }
+    let cells: Vec<(u64, f32)> = []
+    points.cells(ig.math.vec3(0.0, 0.0, 0.0), 25.0, mut cells)
+    assert cells == [(1, 0.0), (2, 22.0)]
+    assert points.distance(0u64, ig.math.vec3(0.0, 0.0, 0.0)) == 92.0
+    assert nearest([ig.math.vec2(3.0, 4.0), ig.math.vec2(1.0, 0.0)], ig.math.vec3(0.0, 0.0, 0.0)) == [1, 0]
+}

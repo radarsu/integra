@@ -1,0 +1,124 @@
+/// Analytics from players' browsers: `POST /api/events` (`docs/architecture/analytics.md`).
+///
+/// Anyone may send: lines of `{"t","kind","device","page","props"}`, at most [[MOST_EVENTS]] of them, with the page's
+/// session token when it has one, which says whose they are. Each line goes to analytics as it is offered there, never
+/// waited for; one that is no event is skipped. The answer is 202 and empty whatever became of them: nothing a page does
+/// waits on analytics. An address sending faster than [[BATCHES_PER_SECOND]], past a burst, has the rest dropped.
+namespace ig.server
+
+/// The largest batch taken, and the most events of one.
+pub const MOST_EVENT_BYTES: u64 = 64 * 1024
+pub const MOST_EVENTS: u64 = 300
+/// Batches an address may send a second, after a burst.
+pub const BATCHES_PER_SECOND: f64 = 0.5
+pub const BATCHES_AT_ONCE: f64 = 10.0
+/// How long the account a session token names is remembered for its events.
+priv const ACCOUNT_KEPT: u64 = 3600 * SECOND
+/// How long a batch waits to hear whose it is, no longer than its page does for an answer: it is nobody's then.
+priv const ACCOUNT_WAIT: u64 = 2 * SECOND
+/// Addresses and tokens remembered at most: past it they are all forgotten.
+priv const MOST_REMEMBERED: u64 = 20_000
+/// The longest a kind, a device's or a page's id may be, and an event's props once written.
+priv const LONGEST_KIND: u64 = 48
+priv const LONGEST_ID: u64 = 64
+priv const MOST_PROPS: u64 = 4096
+/// The longest a session token is.
+priv const LONGEST_TOKEN: u64 = 256
+
+/// What is remembered of who sends: how fast each address does, and the account each token signs in as, by the token's
+/// hash.
+pub struct PageEvents { priv key: std.crypto.SipKey, priv known: std.sync.Mutex<Senders> }
+
+priv struct Senders { sending: std.SecureMap<str, Bucket>, accounts: Map<u64, Holder> = Map.new() }
+
+@derive(Copy)
+priv struct Holder { account: Option<u64>, at: u64 }
+
+pub fn PageEvents.new(key: std.crypto.SipKey) -> PageEvents {
+    PageEvents { key, known: std.sync.Mutex.new(Senders { sending: std.SecureMap.with_key(key) }) }
+}
+
+fn PageEvents.release(move e: PageEvents) {
+    let PageEvents { known, .. } = move e
+    let _ = known.into_inner()
+}
+
+/// Whether `client` may send a batch at `now`.
+fn PageEvents.admits(e: PageEvents, client: str, now: u64) -> bool {
+    e.known.with { mut known =>
+        if known.sending.len() > MOST_REMEMBERED { known.sending.clear() }
+        let bucket = known.sending.remove(client) ?? Bucket.new(BATCHES_AT_ONCE, BATCHES_PER_SECOND, now)
+        let is_admitted = bucket.take(now)
+        known.sending.insert(client.clone(), bucket)
+        is_admitted
+    }
+}
+
+fn Api.page_events(a: Api, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> http.Response needs { std.sys.Clock } {
+    let body = request.body_bytes()
+    if !desks.analytics.on() || !a.pages.admits("$client", std.sys.Clock.now()) { return http.Response.empty(202) }
+    let account = a.pages.account(desks, request, client)
+    let country = country_of(request.header("cf-ipcountry"))
+    let (at, taken): (u64, u64) = (0, 0)
+    while at < body.len() && taken < MOST_EVENTS {
+        let end = line_end(body, at)
+        if end > at {
+            taken += 1
+            if page_event(body[at..end], account, country) is .Some(event) { desks.analytics.offer(event) }
+        }
+        at = end + 1
+    }
+    http.Response.empty(202)
+}
+
+/// The account the request's session token signs in as, if it carries one that does: remembered, so a page's batches ask
+/// the control plane once an hour.
+priv fn PageEvents.account(e: PageEvents, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> Option<u64>
+    needs { std.sys.Clock } {
+    let token = bearer(request)?
+    if token.len() == 0 || token.len() > LONGEST_TOKEN { return .None }
+    let (name, now) = (e.key.hash24(std.bytes.of_str(token)), std.sys.Clock.now())
+    let known = e.known.with { mut known => known.accounts.get_cloned(name) }
+    if known is .Some(holder) && now < holder.at + ACCOUNT_KEPT { return holder.account }
+    let reply = desks.call(.Authenticate { auth: .Token(token), address: ig.cluster.Address { of: client } }, ACCOUNT_WAIT)
+    let account: Option<u64> = match reply { .Ok(.SignedIn(who)) => .Some(who.id), _ => .None }
+    e.known.with { mut known =>
+        if known.accounts.len() > MOST_REMEMBERED { known.accounts.clear() }
+        known.accounts.insert(name, Holder { account, at: now })
+    }
+    account
+}
+
+/// Where a request came from, as the proxy before this server says: two letters or digits.
+fn country_of(named: Option<str>) -> Option<str> {
+    let country = named?
+    if country.len() != 2 || !is_made_of(country, "") { return .None }
+    .Some(std.text.ascii_upper_str(country))
+}
+
+priv fn is_name(text: str, most: u64) -> bool { text.len() <= most && is_made_of(text, "-_") }
+
+/// What `line` has at `name`, if that is an id.
+priv fn id_at(line: std.json.Value, name: str) -> Option<str> {
+    let text = line.get_view(name)?.as_str()?
+    if is_name(text, LONGEST_ID) { .Some(text) } else { .None }
+}
+
+/// One line of a browser's batch as the event it is, or none if it is no event.
+fn page_event(line: [u8], account: Option<u64>, country: Option<str>) -> Option<ig.analytics.Event> needs { std.sys.Clock } {
+    let line = (try std.json.Value.parse_bytes(line)).ok()?
+    let kind = line.get_view("kind")?.as_str()?
+    if kind == "" || !is_name(kind, LONGEST_KIND) { return .None }
+    let fields = std.json.object()
+    if line.get_view("props") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { fields.push(keys.get(i).clone(), values.get(i).clone()) }
+    }
+    if line.get_view("t") is .Some(t) && t.as_f64() is .Some(when) { fields.push("client_t", std.json.Value.from_f64(when)) }
+    if kind == "page_open" && country is .Some(from) { fields.push("country", ig.kernel.json_str(from)) }
+    let props = ig.kernel.json_canonical(fields.finish())
+    if props.encode().len() > MOST_PROPS { return .None }
+    .Some(ig.analytics.Event {
+        account, device: id_at(line, "device"), page: id_at(line, "page"), props: .Json(props),
+        ..ig.analytics.Event.new(.Client, kind)
+    })
+}

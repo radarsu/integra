@@ -1,0 +1,157 @@
+/// What would be drawn as a jump, eased out: corrections of what the player drives ([[Smoother]]), and the steps the
+/// rules move everyone else in ([[Steps]]).
+namespace ig.client
+
+/// How fast what is eased out fades, per second: about 125 ms to fade by two thirds.
+pub const FADE: f64 = 8.0
+
+/// Draws one predicted thing (the player's own avatar) smoothly.
+///
+/// It is drawn between its positions at the last two local ticks (frames come faster than ticks), and when a server's
+/// state changes where the prediction puts it, the difference becomes an offset that fades out, so the picture glides
+/// to the corrected place instead of jumping. Real teleports (respawns) snap.
+@derive(Copy, Default, Eq, Show)
+pub struct Smoother {
+    priv previous: Option<ig.math.Vec3> = .None
+    priv current: Option<ig.math.Vec3> = .None
+    priv offset: ig.math.Vec3 = ig.math.Vec3 {}
+}
+
+/// A local tick moved the thing to `position`.
+pub fn Smoother.step(mut s: Smoother, position: ig.math.Vec3) {
+    s.previous = .Some(s.current ?? position)
+    s.current = .Some(position)
+}
+
+/// A server's state moved the prediction of the thing to `position`, without it moving.
+pub fn Smoother.correct(mut s: Smoother, position: ig.math.Vec3) {
+    let .Some(current) = s.current else {
+        s.step(position)
+        return
+    }
+    let error = current.sub(position)
+    s.current = .Some(position)
+    if error.length() > ig.math.TELEPORT_DISTANCE {
+        s.offset = ig.math.Vec3 {}
+        s.previous = .Some(position)
+        return
+    }
+    // Both ends are shifted, and the difference shown as the fading offset.
+    s.offset = s.offset.add(if ig.math.fault("client.correction_offset_negated") { error.neg() } else { error })
+    if s.previous is .Some(previous) { s.previous = .Some(previous.sub(error)) }
+}
+
+/// The correction still being eased out: how far from the prediction it is drawn.
+pub fn Smoother.offset(s: Smoother) -> ig.math.Vec3 { s.offset }
+
+/// Fade the rest of it over `dt` seconds.
+pub fn Smoother.update(mut s: Smoother, dt: f64) {
+    s.offset = s.offset.scale((-FADE * dt).exp().to_f32())
+    if s.offset.length() < 1e-4 { s.offset = ig.math.Vec3 {} }
+}
+
+/// Where to draw it, `alpha` (0 to 1) of the way from the previous local tick to the current.
+pub fn Smoother.position(s: Smoother, alpha: f32) -> Option<ig.math.Vec3> {
+    let .Some(current) = s.current else { return .None }
+    let previous = s.previous ?? current
+    let far = current.sub(previous).length() > ig.math.TELEPORT_DISTANCE
+    .Some((if far { current } else { previous.lerp(current, alpha) }).add(s.offset))
+}
+
+/// A thing the timeline eases the steps of: where it is and how fast it moves.
+@derive(Copy, Eq, Show)
+pub struct Moving { id: ig.kernel.EntityId, at: ig.math.Vec3, velocity: ig.math.Vec3 }
+
+/// What a step may be beyond what its velocity explains before it is eased (metres): less is rounding, a body coming to
+/// rest on what it stands on.
+priv const SLACK: f32 = 0.02
+/// Once a step has faded to this share of itself it is forgotten.
+priv const FORGOTTEN: f64 = 0.001
+
+/// Steps in what a [[Timeline]] plays back, eased out instead of drawn as jumps.
+///
+/// Rules move a body in steps as well as strides: a ledge low enough is stepped up onto in one tick, a floor a little
+/// below is settled onto, a box that rises round a body puts it out of the way at once. Played back as they are,
+/// those are pops: a beast running over rubble bobs up and down by the rubble's height from one tick to the next.
+/// Each step is what a body moved in a tick beyond what its velocity took it (and what it could have been slowed or
+/// turned by), and is drawn as a [[Smoother]] draws a correction: over its tick the body moves only as its velocity
+/// took it, and from then on the step comes in as an offset that fades. Real teleports are left to snap.
+///
+/// Every step is kept with the tick it ended at and read against the timeline's clock, so how it is drawn depends on
+/// nothing but the states and the clock: not on the frame rate, nor on which frames happened to fall inside its tick.
+pub struct Steps {
+    /// Each thing's recent steps, the oldest first.
+    priv steps: EntityMap<Vec<Step>>
+    /// The newest state stepped through.
+    priv seen: Option<u64>
+}
+
+/// Taken over `span` ticks up to `tick`.
+@derive(Copy)
+priv struct Step { tick: u64, span: u64, jump: ig.math.Vec3 }
+
+pub fn Steps.new() -> Steps { Steps { steps: EntityMap.new(), seen: .None } }
+
+/// Read the steps of the timeline's newest state, from the one before it: of every thing `things` lists in both. Call
+/// after each state is taken in; one already read is not read again.
+pub fn Steps.observe<S>(mut s: Steps, t: Timeline<S>, things: ig.kernel.World<S> -> Vec<Moving>) {
+    let (.Some(from), .Some(to)) = (t.before_newest(), t.newest()) else { return }
+    let read = match s.seen { .Some(seen) => to.tick <= seen, .None => false }
+    if read { return }
+    s.seen = .Some(to.tick)
+    let before = things(from)
+    let now = things(to)
+    if before.len() == 0 && now.len() == 0 && s.steps.len() == 0 { return }
+    before.sort_by_key { thing => thing.id }
+    now.sort_by_key { thing => thing.id }
+    // Forget what has faded, and what is gone.
+    let (clock, period) = (to.tick.to_f64(), 1.0 / t.hz.to_f64())
+    s.steps.retain { id, mut steps => is_unfaded(mut steps, clock, period) && moving_of(now, id) is .Some(_) }
+    let span = std.num.max(to.tick - from.tick, 1)
+    let dt = span.to_f32() / t.hz.to_f32()
+    for thing in now {
+        let .Some(was) = moving_of(before, thing.id) else { continue }
+        let moved = thing.at.sub(was.at)
+        if moved.length() > ig.math.TELEPORT_DISTANCE { continue }
+        // What its velocity took it, and what being slowed, stopped or turned could leave either way of that (as much
+        // again as it was going).
+        let unexplained = moved.sub(thing.velocity.scale(dt))
+        let explained = was.velocity.length().max(thing.velocity.length()) * dt + SLACK
+        let excess = unexplained.length() - explained
+        if excess <= 0.0 { continue }
+        let at = s.steps.entry(thing.id) { [] }
+        s.steps.rows[at].push(Step { tick: to.tick, span, jump: unexplained.scale(excess / unexplained.length()) })
+    }
+}
+
+/// Forget the steps faded by `clock`. Whether any is left.
+priv fn is_unfaded(mut steps: Vec<Step>, clock: f64, period: f64) -> bool {
+    steps.retain { step => step.held_back(clock, period) > FORGOTTEN }
+    steps.len() > 0
+}
+
+/// `id` among `things`, which are in the order of ids.
+priv fn moving_of(things: [Moving], id: ig.kernel.EntityId) -> Option<Moving> {
+    let at = things.partition_point { thing => thing.id < id }
+    if at < things.len() && things[at].id == id { .Some(things[at]) } else { .None }
+}
+
+/// How far `id` is drawn short of where the timeline has it at `clock` (fractional ticks): subtract it from the
+/// position between its states.
+pub fn Steps.offset(s: Steps, id: ig.kernel.EntityId, clock: f64, hz: u32) -> ig.math.Vec3 {
+    let sum = ig.math.Vec3 {}
+    if s.steps.place(id) is .Some(at) {
+        for step in s.steps.rows[at] {
+            sum = sum.add(step.jump.scale(step.held_back(clock, 1.0 / hz.to_f64()).to_f32()))
+        }
+    }
+    sum
+}
+
+/// How much of the step is still held back at `clock`: none before its tick began, growing through its tick (the body
+/// moves only as its velocity took it), then fading.
+priv fn Step.held_back(s: Step, clock: f64, period: f64) -> f64 {
+    let (start, end) = ((s.tick - s.span).to_f64(), s.tick.to_f64())
+    if clock <= start { return 0.0 }
+    if clock < end { (clock - start) / s.span.to_f64() } else { (-FADE * (clock - end) * period).exp() }
+}

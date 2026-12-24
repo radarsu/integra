@@ -462,6 +462,11 @@ impl GroundCache {
         self.windows.write(queue, 0, bytemuck::cast_slice(&readable));
     }
 
+    /// This frame bakes nothing: all that is in reach is baked, and was before it.
+    pub(crate) fn settled(&self) -> bool {
+        self.work.is_empty()
+    }
+
     pub(crate) fn textures(&self) -> impl Iterator<Item = &wgpu::Texture> {
         self.layers.iter().flat_map(|l| [&l.base, &l.form])
     }

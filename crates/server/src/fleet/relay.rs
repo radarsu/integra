@@ -15,12 +15,14 @@
 //!
 //! On the watching node, each watch has a [`Sink`]: the session's state slot, content queue and
 //! control queue, and the gate the simulation thread closes before it fills the slot itself again
-//! (checked under its lock before every state, as a screening does). `Screening::Started` goes
+//! (checked under its lock before everything it is given). `Screening::Started` goes
 //! to the client first, from here, when the hosting node answers that the screening runs; what
 //! the relay sends before that answer arrives (the screening may publish first) waits for it,
-//! the newest state replacing the one before, at most [`EARLY`] of it. A sink that hears nothing
-//! for [`SILENCE`] is taken to be lost with its node, and the watch ends
-//! ([`FromFleet::ScreenOver`]).
+//! the newest state replacing the one before, at most [`EARLY`] of it. The gate is checked for
+//! `Started` too: a client that stopped watching meanwhile has heard `Ended`, or that another
+//! screening started, and must hear no `Started` after it. A started sink that hears nothing for
+//! [`SILENCE`] is taken to be lost with its node, and the watch ends ([`FromFleet::ScreenOver`]);
+//! until then the hosting node has [`WATCH_WAIT`] to answer.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -109,9 +111,13 @@ impl Sink {
         None
     }
 
-    /// Put an item into the session: why the watch is over, if the item says so or
-    /// the session cannot take it.
+    /// Put an item into the session, unless the client stopped watching (its gate is held while it is put there): why
+    /// the watch is over, if the item says so or the session cannot take it.
     fn deliver(&mut self, item: Screened<StateMsg>) -> Option<String> {
+        let open = self.gate.lock().unwrap();
+        if !*open && !matches!(item, Screened::Over(_)) {
+            return None;
+        }
         let failed = match item {
             Screened::Content(nodes) => {
                 let batch: Result<Vec<_>, _> = nodes.iter().map(|n| n.node().map(|node| (n.hash, node))).collect();
@@ -122,10 +128,7 @@ impl Sink {
             }
             Screened::Signals(signals) => self.content.send_signals(signals).is_err(),
             Screened::State(state) => {
-                let open = self.gate.lock().unwrap();
-                if *open {
-                    self.states.send_message(state, Instant::now());
-                }
+                self.states.send_message(state, Instant::now());
                 false
             }
             Screened::Message(screening) => {
@@ -157,13 +160,20 @@ impl Sinks {
 
     /// The screening of `watch` runs: its client's states are the episode's from now on
     /// (`Screening::Started`, as a move starts a fresh baseline), then what arrived early. False
-    /// if the sink is gone or its client cannot be told (or the watch is over already).
+    /// if the sink is gone, its gate closed or its client cannot be told (or the watch is over
+    /// already).
     pub fn start(&self, watch: u64, started: Screening) -> bool {
         let mut sinks = self.sinks.lock().unwrap();
         let Some(sink) = sinks.get_mut(&watch) else { return false };
-        sink.states.clear();
-        if sink.controls.try_send(Control::World(ServerMsg::Screening(started))).is_err() {
-            return false;
+        {
+            let open = sink.gate.lock().unwrap();
+            if !*open {
+                return false;
+            }
+            sink.states.clear();
+            if sink.controls.try_send(Control::World(ServerMsg::Screening(started))).is_err() {
+                return false;
+            }
         }
         sink.started = true;
         sink.heard = Instant::now();
@@ -203,11 +213,11 @@ impl Sinks {
         Some((session, why))
     }
 
-    /// The watches that heard nothing for [`SILENCE`]: their sessions, removed.
+    /// The started watches that heard nothing for [`SILENCE`]: their sessions, removed.
     pub fn silent(&self) -> Vec<(u64, u64)> {
         let mut sinks = self.sinks.lock().unwrap();
         let lost: Vec<u64> =
-            sinks.iter().filter(|(_, s)| s.heard.elapsed() >= SILENCE).map(|(watch, _)| *watch).collect();
+            sinks.iter().filter(|(_, s)| s.started && s.heard.elapsed() >= SILENCE).map(|(watch, _)| *watch).collect();
         lost.into_iter().map(|watch| (watch, sinks.remove(&watch).expect("listed above").session)).collect()
     }
 }
@@ -323,27 +333,83 @@ mod tests {
     use super::*;
     use integra_protocol::{Cut, Head};
 
+    /// What a watching session's connection is sent, and its watch's gate.
+    struct Session {
+        slot: Arc<States>,
+        states: watch::Receiver<Option<Outgoing>>,
+        _nodes: mpsc::Receiver<QueuedContent>,
+        signals: mpsc::Receiver<Vec<u8>>,
+        messages: mpsc::Receiver<Control>,
+        gate: Arc<Mutex<bool>>,
+    }
+
+    /// Session 8 asks another node for a screening, as watch 1.
+    fn watching() -> (Sinks, Session) {
+        let (slot, states) = States::channel();
+        let slot = Arc::new(slot);
+        let (content, _nodes, signals) = ContentOut::channel();
+        let (controls, messages) = mpsc::channel(8);
+        let gate = Arc::new(Mutex::new(true));
+        let sink = Sink {
+            session: 8,
+            states: slot.clone(),
+            content,
+            controls,
+            gate: gate.clone(),
+            started: false,
+            early: Vec::new(),
+            decoder: Default::default(),
+            heard: Instant::now(),
+        };
+        let sinks = Sinks::default();
+        sinks.insert(1, sink);
+        (sinks, Session { slot, states, _nodes, signals, messages, gate })
+    }
+
+    /// What the hosting node answers once the screening runs.
+    fn started() -> Screening {
+        Screening::Started {
+            key: 1,
+            partition: "square".into(),
+            live: true,
+            delay_ms: 0,
+            from: 0,
+            to: None,
+            participants: vec![],
+            followable: vec![],
+        }
+    }
+
+    #[test]
+    fn a_watch_stopped_before_it_started_is_never_said_to_start() {
+        let (sinks, mut session) = watching();
+        // As the simulation stops it: the gate closed, then its own world's states again.
+        *session.gate.lock().unwrap() = false;
+        session.slot.send(Head::default(), Arc::new(Cut::new(vec![7])), Instant::now());
+        assert!(!sinks.start(1, started()));
+        assert!(session.messages.try_recv().is_err(), "it heard `Ended` already");
+        assert!(session.states.borrow().is_some(), "its own world's state stays");
+    }
+
+    #[test]
+    fn a_watch_is_lost_to_silence_only_once_it_started() {
+        let (sinks, _session) = watching();
+        let silent_for = |time: Duration| {
+            sinks.sinks.lock().unwrap().get_mut(&1).unwrap().heard = Instant::now() - time;
+            sinks.silent()
+        };
+        // Asked, and not answered yet: the call to the hosting node says when it is too late.
+        const { assert!(WATCH_WAIT.as_secs() > SILENCE.as_secs()) };
+        assert_eq!(silent_for(WATCH_WAIT), []);
+        assert!(sinks.start(1, started()));
+        assert_eq!(sinks.silent(), []);
+        assert_eq!(silent_for(SILENCE), [(1, 8)]);
+    }
+
     #[test]
     fn relayed_deltas_survive_startup_coalescing_and_stop_on_a_missing_baseline() {
-        let sinks = Sinks::default();
-        let (states, received) = States::channel();
-        let (content, _nodes, mut signals) = ContentOut::channel();
-        let (controls, mut messages) = mpsc::channel(8);
-        let gate = Arc::new(Mutex::new(true));
-        sinks.insert(
-            1,
-            Sink {
-                session: 8,
-                states: Arc::new(states),
-                content,
-                controls,
-                gate: gate.clone(),
-                started: false,
-                early: Vec::new(),
-                decoder: Default::default(),
-                heard: Instant::now(),
-            },
-        );
+        let (sinks, session) = watching();
+        let Session { states: received, mut signals, mut messages, gate, .. } = session;
         let mut encoder = StateEncoder::default();
         let mut snapshot = vec![0; 1024];
         let mut send_state = |n: u8| {
@@ -359,18 +425,8 @@ mod tests {
             assert!(sinks.screened(1, vec![Screened::Signals(vec![n]), send_state(n)]).is_none());
         }
         assert!(received.borrow().is_none());
-        let started = Screening::Started {
-            key: 1,
-            partition: "square".into(),
-            live: true,
-            delay_ms: 0,
-            from: 0,
-            to: None,
-            participants: vec![],
-            followable: vec![],
-        };
-        assert!(sinks.start(1, started.clone()));
-        assert!(matches!(messages.try_recv(), Ok(Control::World(ServerMsg::Screening(msg))) if msg == started));
+        assert!(sinks.start(1, started()));
+        assert!(matches!(messages.try_recv(), Ok(Control::World(ServerMsg::Screening(msg))) if msg == started()));
         for n in 1..=4 {
             assert_eq!(signals.try_recv().unwrap(), vec![n]);
         }
@@ -384,8 +440,9 @@ mod tests {
         assert!(sinks.screened(1, vec![send_state(5)]).is_none());
         check(5);
         *gate.lock().unwrap() = false;
-        assert!(sinks.screened(1, vec![send_state(6)]).is_none());
+        assert!(sinks.screened(1, vec![Screened::Signals(vec![6]), Screened::Message(started()), send_state(6)]).is_none());
         check(5);
+        assert!(signals.try_recv().is_err() && messages.try_recv().is_err(), "it watches no more");
         let _lost = send_state(7);
         let (session, why) = sinks.screened(1, vec![send_state(8)]).unwrap();
         assert_eq!(session, 8);

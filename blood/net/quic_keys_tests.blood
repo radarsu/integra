@@ -1,0 +1,101 @@
+/// The packets of RFC 9001's appendix, byte for byte, and packets that were tampered with.
+namespace ig.net
+
+priv fn id_of(hex: str) -> QuicId { quic_id(unhex(hex)) }
+
+test "a client's first keys, and a server's" {
+    let (client, server) = quic_first_keys(id_of("8394c8f03e515708"))
+    assert std.enc.hex_str(client.iv) == "fa044b2f42a3fd3b46fb255c"
+    assert std.enc.hex_str(server.iv) == "0ac1493ca1905853b0bba03e"
+    assert std.enc.hex_str(client.secret) == "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea"
+    assert std.enc.hex_str(server.secret) == "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b"
+}
+
+/// The client's first packet of appendix A.2: its head, and the CRYPTO frame it carries.
+priv const FIRST_HEAD: str = "c300000001088394c8f03e5157080000449e00000002"
+priv const FIRST_FRAME: [str; 8] = [
+    "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e868",
+    "04fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578",
+    "616d706c652e636f6dff01000100000a00080006001d00170018001000070005",
+    "04616c706e000500050100000000003300260024001d00209370b2c9caa47fba",
+    "baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400",
+    "0d0010000e0403050306030203080408050806002d00020101001c0002400100",
+    "3900320408ffffffffffffffff05048000ffff07048000ffff08011001048000",
+    "75300901100f088394c8f03e51570806048000ffff",
+]
+
+test "the client's first packet of the appendix, sealed and opened" {
+    let (client, _) = quic_first_keys(id_of("8394c8f03e515708"))
+    let plain = std.bytes.Bytes.new()
+    for line in FIRST_FRAME { plain.push_bytes(unhex(line)) }
+    while plain.len() < 1162 { plain.push_byte(0) }
+    let wire = std.bytes.Bytes.new()
+    quic_seal(client, mut wire, unhex(FIRST_HEAD), 4, 2, plain)
+    assert wire.len() == 1200
+    let start = std.enc.hex_str(wire.view_range(0, 42))
+    assert start == "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9bd8bab936"
+    assert std.enc.hex_str(wire.view_range(1184, 1200)) == "e221af44860018ab0856972e194cd934"
+    let head = packet_head(wire, 0)?
+    assert head.kind is .Initial && head.number_at == 18 && head.end == 1200
+    let plain_head = std.bytes.Bytes.new()
+    assert quic_unmask(client, wire, 0, head, mut plain_head)? == (2, 4)
+    let back = std.bytes.Bytes.new()
+    assert quic_open(client, 2, plain_head, wire.view_range(22, 1200), mut back)
+    assert std.bytes.eq(back, plain)
+}
+
+test "the ChaCha20 packet of the appendix" {
+    let secret: [u8; 32] = [0; 32]
+    let said = unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+    for i in 0..32u64 { secret[i] = said.view_of()[i] }
+    let key = quic_key(.ChaCha, secret)
+    assert std.enc.hex_str(key.key) == "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"
+    let next = std.enc.hex_str(quic_next_key(key).secret)
+    assert next == "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9"
+    let wire = std.bytes.Bytes.new()
+    quic_seal(key, mut wire, unhex("4200bff4"), 3, 654_360_564, unhex("01"))
+    assert std.enc.hex_str(wire) == "4cfe4189655e5cd55c41f69080575d7999c25a5bfb"
+}
+
+test "nothing changed opens, on either suite" (seed: u64) {
+    for suite in QUIC_SUITES {
+        let key = quic_key(suite, [seed.to_u8(); 32])
+        let id = quic_id("whatever")
+        let head = std.bytes.Bytes.new()
+        head.push_byte(0x41)
+        put_quic_id(mut head, id)
+        head.push_u16_be(777)
+        let wire = std.bytes.Bytes.new()
+        quic_seal(key, mut wire, head, 2, 777, "a frame or two")
+        for bit in 0..wire.len() * 8 {
+            let bad = wire.clone()
+            bad.set(bit / 8, bad.view_of()[bit / 8] ^ (1u8 << (bit % 8).to_u8()))
+            let plain_head = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            let is_open = try {
+                let where = packet_head(bad, 0)?
+                let (number, width) = quic_unmask(key, bad, 0, where, mut plain_head)?
+                quic_open(key, number, plain_head, bad.view_range(where.number_at + width, where.end), mut plain)
+            } catch { QuicFault { .. } => false }
+            assert !is_open
+        }
+        let next = quic_next_key(key)
+        assert !quic_open(next, 777, head, wire.view_range(11, wire.len()), mut std.bytes.Bytes.new())
+    }
+}
+
+test "numbers are said short and heard whole" {
+    // Appendix A.3's example, then every width around where the other side is.
+    assert quic_whole_number(0xa82f30ea + 1, 0x9b32, 2) == 0xa82f9b32
+    for settled in [0u64, 1, 250, 65_530, 1 << 24, 1 << 40] {
+        for ahead in [0u64, 1, 100, 127, 128, 30_000, 40_000, 5_000_000] {
+            let number = settled + ahead
+            let width = quic_number_width(number, settled)
+            let said = number % (1u64 << (width * 8))
+            assert quic_whole_number(settled, said, width) == number
+            assert quic_whole_number(number, said, width) == number
+        }
+    }
+    assert quic_whole_number(VARINT_MAX, 0xFFFF_FFFF, 4) == VARINT_MAX
+    assert quic_whole_number(0, 0xFFFF_FFFF, 4) == 0xFFFF_FFFF
+}

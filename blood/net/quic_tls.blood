@@ -1,0 +1,536 @@
+/// The handshake of TLS 1.3 (RFC 8446) as QUIC carries it (RFC 9001, section 4): its messages
+/// without TLS's records, on Blood's `tls` package and `std.crypto`.
+///
+/// Spoken here: X25519, and on a server P-256 as well; the suites of `quic_keys.blood`; a
+/// server's certificate, which is all that is checked of anyone. No resumption, and so no 0-RTT;
+/// no second hello, which nobody needs who offers one of the two curves.
+namespace ig.net
+
+/// Whom a client believes to be the server it wants.
+pub enum NetTrust {
+    /// Who shows a certificate with one of these SHA-256 hashes ([[NetIdentity.hashes]]) whose key is
+    /// on P-256 and that is valid now, and for fourteen days at most, as a browser has it.
+    Hashes { sha256: Vec<str> }
+    /// Who shows one for the host's name that these vouch for.
+    Roots { roots: tls.TrustStore }
+}
+
+/// What is awaited.
+@derive(Copy, Eq, Show)
+priv enum TlsStep { ClientHello, ServerHello, Terms, Chain, Proof, Finished, Done }
+
+priv struct QuicTls {
+    is_client: bool
+    step: TlsStep
+    /// All messages so far.
+    messages: std.crypto.Sha256
+    /// Our half of the exchange, until it is done.
+    half: [u8; 32]
+    suite: QuicSuite = .ChaCha
+    /// The secret that the next ones come from.
+    root: [u8; 32] = [0; 32]
+    /// Of the handshake, then of all after it.
+    client: [u8; 32] = [0; 32]
+    server: [u8; 32] = [0; 32]
+    client_traffic: [u8; 32] = [0; 32]
+    server_traffic: [u8; 32] = [0; 32]
+    has_handshake: bool = false
+    has_traffic: bool = false
+    /// The server's certificate.
+    leaf: Vec<u8> = []
+    host: str
+    /// What the other side says of itself.
+    terms: QuicTerms = QuicTerms {}
+}
+
+priv const ALERT_UNEXPECTED: u64 = CRYPTO_ERROR + 10
+priv const ALERT_HANDSHAKE: u64 = CRYPTO_ERROR + 40
+priv const ALERT_CERTIFICATE: u64 = CRYPTO_ERROR + 42
+priv const ALERT_ILLEGAL: u64 = CRYPTO_ERROR + 47
+priv const ALERT_DECODE: u64 = CRYPTO_ERROR + 50
+priv const ALERT_DECRYPT: u64 = CRYPTO_ERROR + 51
+priv const ALERT_VERSION: u64 = CRYPTO_ERROR + 70
+priv const ALERT_MISSING: u64 = CRYPTO_ERROR + 109
+priv const ALERT_PROTOCOL: u64 = CRYPTO_ERROR + 120
+
+priv const CLIENT_HELLO: u8 = 1
+priv const SERVER_HELLO: u8 = 2
+priv const NEW_TICKET: u8 = 4
+priv const ENCRYPTED_EXTENSIONS: u8 = 8
+priv const CERTIFICATE: u8 = 11
+priv const CERTIFICATE_VERIFY: u8 = 15
+priv const FINISHED: u8 = 20
+
+priv const SERVER_NAME: u64 = 0
+priv const GROUPS: u64 = 10
+priv const SIGNATURES: u64 = 13
+priv const PROTOCOLS: u64 = 16
+priv const VERSIONS: u64 = 43
+priv const KEY_SHARES: u64 = 51
+priv const QUIC_TERMS: u64 = 57
+
+priv const TLS_1_3: u64 = 0x0304
+priv const X25519: u64 = 0x001D
+priv const P256: u64 = 0x0017
+/// HTTP/3, the one protocol spoken inside.
+priv const HTTP3: str = "h3"
+
+priv fn tls_new(is_client: bool, half: [u8; 32], move host: str) -> QuicTls {
+    QuicTls {
+        is_client, step: if is_client { .ServerHello } else { .ClientHello }, messages: std.crypto.Sha256.new(), half,
+        host: move host,
+    }
+}
+
+/// One message onto `out`, and into the count of all.
+priv fn tls_say(mut t: QuicTls, mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    let start = out.len()
+    out.push_byte(kind)
+    out.push_byte((body.len() >> 16).to_u8())
+    out.push_u16_be((body.len() & 0xFFFF).to_u16())
+    out.push_bytes(body)
+    t.messages.update(out.view_range(start, out.len()))
+}
+
+priv fn put_extension(mut out: std.bytes.Bytes, code: u64, body: [u8]) {
+    out.push_u16_be(code.to_u16())
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+}
+
+priv fn tls_hash(t: QuicTls) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    t.messages.finish_into(mut hash)
+    hash
+}
+
+/// `tls13 finished` over what was said until now, by who has `secret`.
+priv fn tls_finish(secret: [u8; 32], hash: [u8; 32]) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    quic_expand(secret, "finished", mut key)
+    std.crypto.hmac_sha256(key, hash)
+}
+
+priv fn tls_secret(root: [u8; 32], label: str, hash: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(.Sha256, root, label, hash, mut out)
+    out
+}
+
+/// The key schedule's step from one secret to the next (section 7.1).
+priv fn tls_next_root(root: [u8; 32], mixed: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    tls.hkdf_extract(.Sha256, tls_secret(root, "derived", std.crypto.sha256("")), mixed, mut out)
+    out
+}
+
+/// Both sides have `shared`, and the hellos are said.
+priv fn tls_enter_handshake(mut t: QuicTls, shared: [u8; 32]) {
+    let zero: [u8; 32] = [0; 32]
+    let early: [u8; 32] = [0; 32]
+    tls.hkdf_extract(.Sha256, zero, zero, mut early)
+    t.root = tls_next_root(early, shared)
+    let hash = tls_hash(t)
+    t.client = tls_secret(t.root, "c hs traffic", hash)
+    t.server = tls_secret(t.root, "s hs traffic", hash)
+    t.half = zero
+    t.has_handshake = true
+}
+
+/// The server's `Finished` is said.
+priv fn tls_enter_traffic(mut t: QuicTls) {
+    t.root = tls_next_root(t.root, [0; 32])
+    let hash = tls_hash(t)
+    t.client_traffic = tls_secret(t.root, "c ap traffic", hash)
+    t.server_traffic = tls_secret(t.root, "s ap traffic", hash)
+    t.root = [0; 32]
+    t.has_traffic = true
+}
+
+/// A client's first message.
+priv fn tls_say_hello(mut t: QuicTls, mut out: std.bytes.Bytes, chance: [u8; 32], terms: QuicTerms) {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303)
+    body.push_bytes(chance)
+    body.push_byte(0)
+    body.push_u16_be(QUIC_SUITES.len().to_u16() * 2)
+    for suite in QUIC_SUITES { body.push_u16_be(suite_code(suite)) }
+    body.push_bytes([1u8, 0])
+
+    let extensions = std.bytes.Bytes.new()
+    let one = std.bytes.Bytes.new()
+    // A name; an address is none.
+    if (try tls.ServerName.parse(t.host)) is .Ok(.Dns { name }) {
+        one.push_u16_be(name.len().to_u16() + 3)
+        one.push_byte(0)
+        one.push_u16_be(name.len().to_u16())
+        one.push_str(name)
+        put_extension(mut extensions, SERVER_NAME, one)
+    }
+    put_extension(mut extensions, GROUPS, [0u8, 2, 0, 0x1D])
+    one.clear()
+    one.push_u16_be(tls.SIG_SCHEMES.len().to_u16() * 2)
+    for scheme in tls.SIG_SCHEMES { one.push_u16_be(scheme.code()) }
+    put_extension(mut extensions, SIGNATURES, one)
+    put_extension(mut extensions, PROTOCOLS, [0u8, 3, 2, 'h', '3'])
+    put_extension(mut extensions, VERSIONS, [2u8, 3, 4])
+    one.clear()
+    one.push_bytes([0u8, 36, 0, 0x1D, 0, 32])
+    one.push_bytes(std.crypto.x25519_public(t.half))
+    put_extension(mut extensions, KEY_SHARES, one)
+    one.clear()
+    put_terms(mut one, terms)
+    put_extension(mut extensions, QUIC_TERMS, one)
+    body.push_u16_be(extensions.len().to_u16())
+    body.push_bytes(extensions)
+    tls_say(mut t, mut out, CLIENT_HELLO, body)
+}
+
+/// Hears one whole message, its head included, which came where `is_first` says: among the first
+/// packets, or those after them. What is to be said goes to `first` and `after` likewise. A server has
+/// one identity, a client none.
+priv fn tls_hear(
+    mut t: QuicTls, message: [u8], is_first: bool, identities: Vec<NetIdentity>, trust: NetTrust, ours: QuicTerms,
+    now: std.time.Timestamp, mut chance: Chance, mut first: std.bytes.Bytes, mut after: std.bytes.Bytes,
+) fails { QuicFault } {
+    let kind = message[0]
+    let body = message[4..]
+    let is_expected = match t.step {
+        .ClientHello => kind == CLIENT_HELLO && is_first,
+        .ServerHello => kind == SERVER_HELLO && is_first,
+        .Terms => kind == ENCRYPTED_EXTENSIONS && !is_first,
+        .Chain => kind == CERTIFICATE && !is_first,
+        .Proof => kind == CERTIFICATE_VERIFY && !is_first,
+        .Finished => kind == FINISHED && !is_first,
+        .Done => kind == NEW_TICKET && !is_first && t.is_client,
+    }
+    if !is_expected { fail QuicFault { code: ALERT_UNEXPECTED } }
+    try {
+        match t.step {
+            .ClientHello => {
+                if identities.len() == 0 { fail QuicFault { code: INTERNAL_ERROR } }
+                tls_answer(mut t, message, identities[0], ours, mut chance, mut first, mut after)?
+            },
+            .ServerHello => tls_hear_answer(mut t, message)?,
+            .Terms => { tls_hear_terms(mut t, body)?; t.messages.update(message); t.step = .Chain },
+            .Chain => { tls_hear_chain(mut t, body, trust, now)?; t.messages.update(message); t.step = .Proof },
+            .Proof => { tls_hear_proof(t, body)?; t.messages.update(message); t.step = .Finished },
+            .Finished => tls_hear_finished(mut t, message, mut after)?,
+            .Done => {},
+        }
+    } catch {
+        QuicFault { code } => fail QuicFault { code: if code == FRAME_ENCODING_ERROR { ALERT_DECODE } else { code } },
+    }
+}
+
+/// The part of a message with a length of `width` bytes before it.
+priv fn take_part(data: [u8], mut at: u64, width: u64) -> [u8] from { data } fails { QuicFault } {
+    let length = take_uint(data, mut at, width)?
+    take_bytes(data, mut at, length)?
+}
+
+/// Whether `list`, a list of numbers of two bytes behind its length of `width`, has `wanted`.
+priv fn has_code(list: [u8], width: u64, wanted: u64) -> bool fails { QuicFault } {
+    let at: u64 = 0
+    let codes = take_part(list, mut at, width)?
+    let next: u64 = 0
+    while next < codes.len() { if take_uint(codes, mut next, 2)? == wanted { return true } }
+    false
+}
+
+/// What a client's hello offers of what is spoken here.
+priv struct TlsOffer {
+    session: std.bytes.Bytes = std.bytes.Bytes.new()
+    suite: Option<QuicSuite> = .None
+    has_version: bool = false
+    has_scheme: bool = false
+    has_protocol: bool = false
+    group: u64 = 0
+    share: std.bytes.Bytes = std.bytes.Bytes.new()
+    terms: Option<QuicTerms> = .None
+}
+
+priv fn tls_offer(body: [u8], scheme: u64) -> TlsOffer fails { QuicFault } {
+    let offer = TlsOffer {}
+    let at: u64 = 0
+    let _ = take_bytes(body, mut at, 34)?
+    offer.session.push_bytes(take_part(body, mut at, 1)?)
+    let suites = at
+    let _ = take_part(body, mut at, 2)?
+    for suite in QUIC_SUITES {
+        if offer.suite is .None && has_code(body[suites..at], 2, suite_code(suite).to_u64())? {
+            offer.suite = .Some(suite)
+        }
+    }
+    let _ = take_part(body, mut at, 1)?
+    let extensions = take_part(body, mut at, 2)?
+    if at != body.len() { fail QuicFault { code: ALERT_DECODE } }
+    let next: u64 = 0
+    while next < extensions.len() {
+        let code = take_uint(extensions, mut next, 2)?
+        let one = take_part(extensions, mut next, 2)?
+        match code {
+            VERSIONS => offer.has_version = has_code(one, 1, TLS_1_3)?,
+            SIGNATURES => offer.has_scheme = has_code(one, 2, scheme)?,
+            PROTOCOLS => {
+                let from: u64 = 0
+                let names = take_part(one, mut from, 2)?
+                let name: u64 = 0
+                while name < names.len() {
+                    if std.bytes.eq(take_part(names, mut name, 1)?, HTTP3) { offer.has_protocol = true }
+                }
+            },
+            KEY_SHARES => {
+                let from: u64 = 0
+                let shares = take_part(one, mut from, 2)?
+                let share: u64 = 0
+                while share < shares.len() {
+                    let group = take_uint(shares, mut share, 2)?
+                    let half = take_part(shares, mut share, 2)?
+                    let is_whole = (group == X25519 && half.len() == 32) || (group == P256 && half.len() == 65)
+                    if !is_whole || offer.group == X25519 { continue }
+                    offer.group = group
+                    offer.share.clear()
+                    offer.share.push_bytes(half)
+                }
+            },
+            QUIC_TERMS => offer.terms = .Some(take_terms(one, true)?),
+            _ => {},
+        }
+    }
+    offer
+}
+
+/// The server's half and what both have then, for a client's half on the curve `group`.
+priv fn tls_exchange(
+    group: u64, half: [u8; 32], theirs: [u8], mut public: std.bytes.Bytes,
+) -> [u8; 32] fails { QuicFault } {
+    if group == X25519 {
+        public.push_bytes(std.crypto.x25519_public(half))
+        return std.crypto.x25519_shared(half, array32(theirs)) catch { _ => fail QuicFault { code: ALERT_ILLEGAL } }
+    }
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(half, mut point)
+    public.push_bytes(point)
+    let shared = tls.p256_shared(half, theirs) catch {
+        tls.BadKeyShare { .. } => fail QuicFault { code: ALERT_ILLEGAL },
+    }
+    let bytes = shared.expose()
+    shared.wipe()
+    bytes
+}
+
+/// A server's whole part of the handshake, in answer to a client's hello.
+priv fn tls_answer(
+    mut t: QuicTls, hello: [u8], identity: NetIdentity, ours: QuicTerms, mut chance: Chance, mut first: std.bytes.Bytes,
+    mut after: std.bytes.Bytes,
+) fails { QuicFault } {
+    let scheme = identity.scheme.code()
+    let offer = tls_offer(hello[4..], scheme.to_u64())?
+    if !offer.has_version { fail QuicFault { code: ALERT_VERSION } }
+    let .Some(suite) = offer.suite else { fail QuicFault { code: ALERT_HANDSHAKE } }
+    if !offer.has_scheme || offer.group == 0 { fail QuicFault { code: ALERT_HANDSHAKE } }
+    if !offer.has_protocol { fail QuicFault { code: ALERT_PROTOCOL } }
+    let .Some(terms) = offer.terms else { fail QuicFault { code: ALERT_MISSING } }
+    t.suite = suite
+    t.terms = terms
+    t.messages.update(hello)
+
+    let public = std.bytes.Bytes.new()
+    let shared = tls_exchange(offer.group, t.half, offer.share, mut public)?
+    let random: [u8; 32] = [0; 32]
+    chance_fill(mut chance, mut random)
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303)
+    body.push_bytes(random)
+    body.push_byte(offer.session.len().to_u8())
+    body.push_bytes(offer.session)
+    body.push_u16_be(suite_code(suite))
+    body.push_byte(0)
+    let extensions = std.bytes.Bytes.new()
+    put_extension(mut extensions, VERSIONS, [3u8, 4])
+    let one = std.bytes.Bytes.new()
+    one.push_u16_be(offer.group.to_u16())
+    one.push_u16_be(public.len().to_u16())
+    one.push_bytes(public)
+    put_extension(mut extensions, KEY_SHARES, one)
+    body.push_u16_be(extensions.len().to_u16())
+    body.push_bytes(extensions)
+    tls_say(mut t, mut first, SERVER_HELLO, body)
+    tls_enter_handshake(mut t, shared)
+
+    extensions.clear()
+    put_extension(mut extensions, PROTOCOLS, [0u8, 3, 2, 'h', '3'])
+    one.clear()
+    put_terms(mut one, ours)
+    put_extension(mut extensions, QUIC_TERMS, one)
+    body.clear()
+    body.push_u16_be(extensions.len().to_u16())
+    body.push_bytes(extensions)
+    tls_say(mut t, mut after, ENCRYPTED_EXTENSIONS, body)
+
+    let chain = std.bytes.Bytes.new()
+    for certificate in identity.chain {
+        put_length3(mut chain, certificate.len())
+        chain.push_bytes(certificate)
+        chain.push_u16_be(0)
+    }
+    body.clear()
+    body.push_byte(0)
+    put_length3(mut body, chain.len())
+    body.push_bytes(chain)
+    tls_say(mut t, mut after, CERTIFICATE, body)
+
+    let seed: [u8; 32] = [0; 32]
+    chance_fill(mut chance, mut seed)
+    let signature = identity_sign(identity, tls_proof(tls_hash(t)), seed)?
+    body.clear()
+    body.push_u16_be(scheme)
+    body.push_u16_be(signature.len().to_u16())
+    body.push_bytes(signature)
+    tls_say(mut t, mut after, CERTIFICATE_VERIFY, body)
+    let finish = tls_finish(t.server, tls_hash(t))
+    tls_say(mut t, mut after, FINISHED, finish)
+    tls_enter_traffic(mut t)
+    t.step = .Finished
+}
+
+priv fn put_length3(mut out: std.bytes.Bytes, length: u64) {
+    out.push_byte((length >> 16).to_u8())
+    out.push_u16_be((length & 0xFFFF).to_u16())
+}
+
+/// What the server signs (section 4.4.3).
+priv fn tls_proof(hash: [u8; 32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..64u64 { out.push_byte(' ') }
+    out.push_str("TLS 1.3, server CertificateVerify")
+    out.push_byte(0)
+    out.push_bytes(hash)
+    out
+}
+
+/// The server's hello.
+priv fn tls_hear_answer(mut t: QuicTls, message: [u8]) fails { QuicFault } {
+    let body = message[4..]
+    let at: u64 = 34
+    if take_part(body, mut at, 1)?.len() != 0 { fail QuicFault { code: ALERT_ILLEGAL } }
+    let code = take_uint(body, mut at, 2)?
+    let suite: Option<QuicSuite> = .None
+    for one in QUIC_SUITES { if suite_code(one).to_u64() == code { suite = .Some(one) } }
+    let .Some(suite) = suite else { fail QuicFault { code: ALERT_ILLEGAL } }
+    t.suite = suite
+    if take_uint(body, mut at, 1)? != 0 { fail QuicFault { code: ALERT_ILLEGAL } }
+    let extensions = take_part(body, mut at, 2)?
+    let has_version = false
+    let shared: Option<[u8; 32]> = .None
+    let next: u64 = 0
+    while next < extensions.len() {
+        let name = take_uint(extensions, mut next, 2)?
+        let one = take_part(extensions, mut next, 2)?
+        let from: u64 = 0
+        if name == VERSIONS { has_version = take_uint(one, mut from, 2)? == TLS_1_3 }
+        if name == KEY_SHARES {
+            // A request for another hello says a group only; the one group offered is what it gets.
+            let group = take_uint(one, mut from, 2)?
+            if group != X25519 || from == one.len() { fail QuicFault { code: ALERT_HANDSHAKE } }
+            let theirs = take_part(one, mut from, 2)?
+            if theirs.len() != 32 { fail QuicFault { code: ALERT_ILLEGAL } }
+            shared = .Some(
+                std.crypto.x25519_shared(t.half, array32(theirs)) catch { _ => fail QuicFault { code: ALERT_ILLEGAL } },
+            )
+        }
+    }
+    if !has_version { fail QuicFault { code: ALERT_VERSION } }
+    let .Some(shared) = shared else { fail QuicFault { code: ALERT_MISSING } }
+    t.messages.update(message)
+    tls_enter_handshake(mut t, shared)
+    t.step = .Terms
+}
+
+/// The server's extensions: the protocol, and what it says of itself.
+priv fn tls_hear_terms(mut t: QuicTls, body: [u8]) fails { QuicFault } {
+    let at: u64 = 0
+    let extensions = take_part(body, mut at, 2)?
+    let has_protocol = false
+    let terms: Option<QuicTerms> = .None
+    let next: u64 = 0
+    while next < extensions.len() {
+        let name = take_uint(extensions, mut next, 2)?
+        let one = take_part(extensions, mut next, 2)?
+        if name == PROTOCOLS { has_protocol = std.bytes.eq(one, [0u8, 3, 2, 'h', '3']) }
+        if name == QUIC_TERMS { terms = .Some(take_terms(one, false)?) }
+    }
+    if !has_protocol { fail QuicFault { code: ALERT_PROTOCOL } }
+    let .Some(terms) = terms else { fail QuicFault { code: ALERT_MISSING } }
+    t.terms = terms
+}
+
+/// The server's certificate and those that vouch for it.
+priv fn tls_hear_chain(mut t: QuicTls, body: [u8], trust: NetTrust, now: std.time.Timestamp) fails { QuicFault } {
+    let at: u64 = 0
+    // A context is for certificates that are asked for.
+    if take_part(body, mut at, 1)?.len() != 0 { fail QuicFault { code: ALERT_ILLEGAL } }
+    let list = take_part(body, mut at, 3)?
+    let spans: Vec<std.bytes.Span> = []
+    let next: u64 = 0
+    while next < list.len() {
+        let one = take_part(list, mut next, 3)?
+        if spans.len() == 0 { t.leaf = std.slice.to_vec(one) }
+        spans.push(std.bytes.Span { off: (next - one.len()).to_u32(), len: one.len().to_u32() })
+        let _ = take_part(list, mut next, 2)?
+    }
+    if spans.len() == 0 { fail QuicFault { code: ALERT_DECODE } }
+    let is_trusted = match trust {
+        .Hashes { sha256 } => {
+            let leaf = tls.Cert.parse(t.leaf) catch {
+                tls.CertRejected { .. } => fail QuicFault { code: ALERT_CERTIFICATE },
+            }
+            let seconds = now.ns / 1_000_000_000
+            let hash = std.enc.hex_32(std.crypto.sha256(t.leaf))
+            let is_known = false
+            for one in sha256 { if one == hash { is_known = true } }
+            is_known && leaf.key is .P256 { .. } && leaf.not_before <= seconds && seconds <= leaf.not_after
+                && leaf.not_after - leaf.not_before <= HASHED_DAYS.to_i64() * 86_400
+        },
+        .Roots { roots } => {
+            let name = tls.ServerName.parse(t.host) catch {
+                tls.BadServerName { .. } => fail QuicFault { code: ALERT_CERTIFICATE },
+            }
+            try {
+                let _ = tls.verify_server_chain(roots, list, spans, name, now)?
+                true
+            } catch {
+                tls.CertRejected { .. } => false,
+            }
+        },
+    }
+    if !is_trusted { fail QuicFault { code: ALERT_CERTIFICATE } }
+}
+
+/// The server has the key of its certificate.
+priv fn tls_hear_proof(t: QuicTls, body: [u8]) fails { QuicFault } {
+    let at: u64 = 0
+    let code = take_uint(body, mut at, 2)?
+    let signature = take_part(body, mut at, 2)?
+    let .Some(scheme) = tls.SigScheme.from_code(code.to_u16()) else { fail QuicFault { code: ALERT_ILLEGAL } }
+    let leaf = tls.Cert.parse(t.leaf) catch { tls.CertRejected { .. } => fail QuicFault { code: ALERT_CERTIFICATE } }
+    if !scheme.takes(leaf.key) { fail QuicFault { code: ALERT_ILLEGAL } }
+    tls.verify_signature(scheme.alg(), leaf.key, t.leaf, tls_proof(tls_hash(t)), signature) catch {
+        tls.BadSignature { .. } => fail QuicFault { code: ALERT_DECRYPT },
+    }
+}
+
+/// The other side's last message. A client answers it with its own.
+priv fn tls_hear_finished(mut t: QuicTls, message: [u8], mut after: std.bytes.Bytes) fails { QuicFault } {
+    let wanted = tls_finish(if t.is_client { t.server } else { t.client }, tls_hash(t))
+    if !std.crypto.ct_eq(wanted, message[4..]) { fail QuicFault { code: ALERT_DECRYPT } }
+    t.messages.update(message)
+    if t.is_client {
+        tls_enter_traffic(mut t)
+        let ours = tls_finish(t.client, tls_hash(t))
+        tls_say(mut t, mut after, FINISHED, ours)
+        t.leaf = []
+    }
+    t.step = .Done
+}

@@ -1,0 +1,381 @@
+/// The authoritative side of a world: it turns whatever arrived since the last tick into the tick's input, steps the
+/// world, and hands the input back for recording.
+///
+/// Decisions made here (which command a late client gets, when a join takes effect) are exactly the ones that would
+/// make a replay diverge if they were not logged, which is why the result of every decision ends up in the returned
+/// input.
+namespace ig.host
+
+/// The most commands queued for an actor: a client this far ahead is adding latency for nothing (its rate control
+/// should prevent it, but a link that stalled and recovered delivers its whole backlog at once). Past it the queue
+/// collapses to its newest [[KEEP_AFTER_COLLAPSE]].
+priv const MAX_QUEUE: u64 = 16
+
+/// How many of the newest commands a queue that grew past [[MAX_QUEUE]] keeps: every older one is folded into the
+/// first kept (`ig.kernel.Play.coalesce`), so the backlog's latency goes at once and no press in it is lost.
+priv const KEEP_AFTER_COLLAPSE: u64 = 4
+
+/// How long, in seconds, a networked actor's last command is repeated while none arrive: past it the link has
+/// stalled, and the actor gets what `ig.kernel.Play.stalled` makes of it instead (a player cut off comes to rest
+/// rather than running on for as long as the stall lasts). Far longer than any late command on a working link, and no
+/// longer than a client runs its prediction ahead before it holds (`ig.client.max_ahead`), so a held client and the
+/// server both stand still.
+priv const STALL_SECONDS: f64 = 0.25
+
+/// How long, in seconds, a definition the world stopped needing is kept before it is taken away
+/// (`ig.kernel.Curator`): long enough that a player stepping out and back in, or a monster that dies and respawns,
+/// costs nothing.
+pub const DEFINITIONS_GRACE_SECONDS: u64 = 10
+
+/// A world and whoever plays in it. It is owned by the thread that steps it; everything reaches it there.
+pub struct Authority<S, C> {
+    world: ig.kernel.World<S>
+    /// Ascending, as actors are numbered.
+    priv seats: Vec<Seat<C>>
+    priv events: Vec<ig.kernel.Event>
+    /// Operator tools to use on the next tick, in order.
+    priv ops: Vec<ig.kernel.Op>
+    /// What became of the last step's ops, in the order they were queued.
+    reports: Vec<Result<str, ig.kernel.BadUse>>
+    priv next_actor: u32
+    /// Ticks between the states the driver sends clients: bots joining behind a link from now on see as far behind as
+    /// a client's timeline at that rate draws ([[Link.seen_behind]]).
+    state_every: u32 = 1
+    /// Keeps the world's definitions to what it needs, with an op ahead of each tick's others.
+    priv curator: ig.kernel.Curator
+}
+
+/// One actor's place in a world.
+priv struct Seat<C> {
+    actor: ig.kernel.ActorId
+    plays: Plays
+    /// The game's bot's, where that plays it, and the link it plays through, if any: a list of none or one, so that
+    /// it is run where it lies.
+    mind: ig.kernel.Mind = ig.kernel.Mind {}
+    link: Vec<Cable<C>> = []
+    /// Its commands that arrived, the oldest first.
+    queue: std.VecDeque<Queued<C>>
+    /// The command of its last tick, which a tick that finds none waiting repeats.
+    last: C
+    last_queued: u32 = 0
+    acked: u32 = 0
+    /// The last of its asks handed to a tick.
+    asked: u32 = 0
+    /// When the command applied in the last step arrived; `None` if none had (it was repeated).
+    arrived: Option<f64> = .None
+    /// Steps in a row with no command of its own to apply.
+    missed: u32 = 0
+    counts: SeatCounts = SeatCounts {}
+}
+
+/// Who plays a seat.
+@derive(Copy, Eq)
+priv enum Plays {
+    /// Someone on the network.
+    Someone
+    /// The game's bot: with no link its commands are applied the tick it thinks them, on the present.
+    Bot
+}
+
+priv struct Queued<C> { seq: u32, sent: ig.kernel.Sent<C>, arrived: f64 }
+
+/// What became of a networked actor's commands since it was seated.
+@derive(Copy, Eq, Show, Default)
+pub struct SeatCounts {
+    /// Steps that applied a command of its own.
+    pub applied: u64 = 0
+    /// Steps that found none waiting and repeated its last command (it came late, or not at all)...
+    pub late: u64 = 0
+    /// ...of which past [[STALL_SECONDS]] in a row, with the game's stalled command instead: its link had stalled.
+    pub stalled: u64 = 0
+    /// Commands not applied as their own, folded into the first one kept: the oldest of a queue that grew past
+    /// [[MAX_QUEUE]], and those that came late for ticks that repeated the last one ([[Seat.repay]]).
+    pub dropped: u64 = 0
+}
+
+/// Take a world over. Nobody is seated yet: actors it still has players for (one restored from storage, say) are
+/// gone, so they leave on the first tick, and new actors are numbered above them so no id ever means two people.
+pub fn Authority.new<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    game: ig.kernel.Game<S, C>, move world: ig.kernel.World<S>
+) -> Authority<S, C> {
+    let (events, next_actor): (Vec<ig.kernel.Event>, u32) = ([], 1)
+    let last = game.play.last_commands
+    for gone in last(world) {
+        events.push(.Leave(gone.actor))
+        next_actor = std.num.max(next_actor, gone.actor.raw + 1)
+    }
+    let curator = ig.kernel.Curator.new(DEFINITIONS_GRACE_SECONDS * game.tick_hz.to_u64())
+    Authority<S, C> { world, seats: [], events, ops: [], reports: [], next_actor, curator }
+}
+
+/// Add a networked actor, `who` saying who it is and what is kept for it (its `actor` is given here); its player
+/// appears on the next tick.
+pub fn Authority.join<S, C: Copy + std.Default>(mut a: Authority<S, C>, move who: ig.kernel.Join) -> ig.kernel.ActorId {
+    a.seat(who, .Someone, ig.kernel.Mind {}, [])
+}
+
+/// Add an actor driven by the game's bot, as [[Authority.join]] would (a bot that followed a gate from another world).
+///
+/// With no link ([[Link.is_none]]) the bot thinks on the present and its command is applied the same tick. Behind
+/// one, it plays as a networked player would: it sees everyone else [[Link.seen_behind]] in the past
+/// (`ig.kernel.Mind.behind`), its commands take the trip (with its jitter) to get here, a late one is repeated and
+/// stalled like a client's, the states that say how they fared take the trip back, and it steers its own rate by them
+/// to land its commands just in time, and holds when its link stalls, as a real client does. All of it seeded: the
+/// same seed and link make the same commands.
+pub fn Authority.join_bot<S, C: Copy + std.Default>(
+    mut a: Authority<S, C>, game: ig.kernel.Game<S, C>, move who: ig.kernel.Join, seed: u64, link: Link
+) -> ig.kernel.ActorId {
+    let mind = ig.kernel.Mind { seed }
+    if link.is_none() { return a.seat(who, .Bot, mind, []) }
+    mind.behind = link.seen_behind(game.tick_hz, a.state_every)
+    let end: Cable<C> = Cable.new<C>(link, seed ^ a.next_actor.to_u64(), game.tick_hz)
+    a.seat(who, .Bot, mind, [end])
+}
+
+priv fn Authority.seat<S, C: Copy + std.Default>(
+    mut a: Authority<S, C>, move who: ig.kernel.Join, plays: Plays, move mind: ig.kernel.Mind, move link: Vec<Cable<C>>
+) -> ig.kernel.ActorId {
+    let actor = ig.kernel.ActorId { raw: a.next_actor }
+    a.next_actor += 1
+    a.seats.push(Seat<C> { actor, plays, mind, link, queue: std.VecDeque.new(), last: std.Default.default() })
+    who.actor = actor
+    a.events.push(.Join(who))
+    actor
+}
+
+/// Where `actor` sits, or would.
+priv fn Authority.place<S, C>(a: Authority<S, C>, actor: ig.kernel.ActorId) -> u64 {
+    std.slice.partition_point(a.seats, { seat => seat.actor < actor })
+}
+
+priv fn Authority.seat_of<S, C>(a: Authority<S, C>, actor: ig.kernel.ActorId) -> Option<u64> {
+    let i = a.place(actor)
+    if i < a.seats.len() && a.seats[i].actor == actor { .Some(i) } else { .None }
+}
+
+pub fn Authority.leave<S, C>(mut a: Authority<S, C>, actor: ig.kernel.ActorId) {
+    let .Some(i) = a.seat_of(actor) else { return }
+    let _ = a.seats.try_remove(i)
+    a.events.push(.Leave(actor))
+}
+
+/// Use an operator tool on the next tick: it goes into that tick's input, after the ops queued before it, and what it
+/// did is in [[Authority.reports]] once the tick has run. Check it first (`ig.kernel.Game.check`): one the game
+/// refuses is still recorded, and only reported as refused.
+pub fn Authority.op<S, C>(mut a: Authority<S, C>, move op: ig.kernel.Op) { a.ops.push(op) }
+
+/// `event` (the time, a message of another world, an identity gone for good) enters the next tick's input, after
+/// whatever was queued before it. The driver bounds a message, not this.
+pub fn Authority.tell<S, C>(mut a: Authority<S, C>, move event: ig.kernel.Event) { a.events.push(event) }
+
+/// `actor` says `text`, as `name`: it enters the next tick's input. Words of an actor that is not seated here are
+/// dropped.
+pub fn Authority.say<S, C>(mut a: Authority<S, C>, actor: ig.kernel.ActorId, move name: str, move text: str) {
+    if a.seat_of(actor) is .None && !ig.math.fault("host.say_from_unseated_actor") { return }
+    a.events.push(.Say { actor, name, text })
+}
+
+/// Whoever is seated, and those of them the game's bot plays.
+pub fn Authority.actors<S, C>(a: Authority<S, C>) -> Vec<ig.kernel.ActorId> { [seat.actor for seat in a.seats] }
+pub fn Authority.bots<S, C>(a: Authority<S, C>) -> Vec<ig.kernel.ActorId> {
+    [seat.actor for seat in a.seats if seat.plays == .Bot]
+}
+
+/// Queue a networked command that arrived at time `arrived` (seconds, on whatever clock the caller steps by; only
+/// differences matter). Duplicates and stale sequence numbers are ignored. A queue that grows past [[MAX_QUEUE]]
+/// collapses to its newest [[KEEP_AFTER_COLLAPSE]]: the presses of the older carry over into the first kept and their
+/// asks go on with it, and the acked sequence number jumps past them.
+pub fn Authority.submit<S, C: Copy>(
+    mut a: Authority<S, C>, game: ig.kernel.Game<S, C>, actor: ig.kernel.ActorId, seq: u32,
+    move sent: ig.kernel.Sent<C>, arrived: f64
+) {
+    let .Some(i) = a.seat_of(actor) else { return }
+    if seq <= a.seats[i].last_queued.saturating_sub(
+        if ig.math.fault("host.duplicate_command_queued") { 1 } else { 0 }
+    ) { return }
+    a.seats[i].last_queued = seq
+    a.seats[i].queue.push_back(Queued<C> { seq, sent, arrived })
+    let waiting = a.seats[i].queue.len()
+    if waiting > MAX_QUEUE { a.seats[i].fold(game, waiting - KEEP_AFTER_COLLAPSE) }
+}
+
+/// How an actor's commands fare, as its client is told and its host shows.
+@derive(Copy, Eq, Show)
+pub struct SeatState {
+    counts: SeatCounts
+    /// The last of its commands that has been applied.
+    acked: u32
+    /// The last of its asks a tick was handed: every one numbered up to it was carried out, or came to nothing. One
+    /// that came with an earlier one missing (lost with its command) was not taken.
+    asked: u32
+    /// How many of its commands are waiting.
+    queued: u16
+    /// When the command applied in the last step arrived, on the clock it was submitted by; `None` if it had not in
+    /// time and the last one was repeated. Clients steer their tick rate on how long it had waited: the least over a
+    /// while is the margin by which they beat the deadline.
+    arrived: Option<f64>
+}
+
+/// `actor`'s seat, if it has one.
+pub fn Authority.state<S, C>(a: Authority<S, C>, actor: ig.kernel.ActorId) -> Option<SeatState> {
+    let .Some(i) = a.seat_of(actor) else { return .None }
+    let s = a.seats[i]
+    .Some(SeatState {
+        counts: s.counts, acked: s.acked, asked: s.asked, queued: s.queue.len().to_u16(), arrived: s.arrived
+    })
+}
+
+/// Whether this world has nothing to do: nobody seated (players or bots), and no events or ops waiting for the next
+/// tick. A driver may leave it unstepped.
+pub fn Authority.is_idle<S, C>(a: Authority<S, C>) -> bool {
+    a.seats.len() == 0 && a.events.len() == 0 && a.ops.len() == 0
+}
+
+/// Decide this tick's input, step the world with it, and return it. Its first op is the one that brings the world's
+/// definitions to what it and this tick's arrivals need, when anything changes; [[Authority.reports]] leaves it out.
+pub fn Authority.step<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable>(
+    mut a: Authority<S, C>, game: ig.kernel.Game<S, C>
+) -> ig.kernel.TickInput<C> {
+    let input: ig.kernel.TickInput<C> = ig.kernel.TickInput.new(a.world.tick)
+    let curated = a.decide(game, mut input)
+    a.reports = game.step(mut a.world, input)
+    a.reported(curated)
+    input
+}
+
+/// [[Authority.step]], the world's step metered by `clock`: what came before `costs.began` on the same clock is
+/// deciding the input (the bots think there).
+pub fn Authority.step_metered<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable>(
+    mut a: Authority<S, C>, game: ig.kernel.Game<S, C>, mut costs: ig.kernel.StepCosts, clock: () -> u64
+) -> ig.kernel.TickInput<C> {
+    let input: ig.kernel.TickInput<C> = ig.kernel.TickInput.new(a.world.tick)
+    let curated = a.decide(game, mut input)
+    a.reports = game.step_metered(mut a.world, input, mut costs, clock)
+    a.reported(curated)
+    input
+}
+
+/// The step's reports are in: that of the world's definitions is not one of them.
+priv fn Authority.reported<S, C>(mut a: Authority<S, C>, curated: bool) {
+    if !curated { return }
+    assert a.reports[0] is .Ok(_)
+    let _ = a.reports.try_remove(0)
+}
+
+/// Fill in this tick's `input`; whether its first op is the world's definitions'.
+priv fn Authority.decide<S: ig.kernel.Columns + std.Storable, C: Copy + std.Storable>(
+    mut a: Authority<S, C>, game: ig.kernel.Game<S, C>, mut input: ig.kernel.TickInput<C>
+) -> bool {
+    input.events = std.mem.take(mut a.events)
+    let arrivals: Vec<ig.kernel.Record> = []
+    for event in input.events { if event is .Join(who) { arrivals.push(who.record.clone()) } }
+    let definitions = a.curator.op(game, a.world, arrivals)
+    let curated = definitions is .Some(_)
+    if definitions is .Some(op) { input.ops.push(op.clone()) }
+    input.ops.append_move(std.mem.take(mut a.ops))
+    let period = 1.0 / game.tick_hz.to_f64()
+    let stall = (STALL_SECONDS * game.tick_hz.to_f64()).ceil().to_u32()
+    // The tick clock: what a bot's link runs on.
+    let now = nanoseconds_of(a.world.tick.to_f64() * period)
+    let (state_every, think) = (a.state_every, game.play.think)
+    // The bots', through a list: what a function held in a field answers counts as keeping what it was asked with, a
+    // copy out of one does not.
+    let thoughts: Vec<C> = []
+    for seat in mut a.seats {
+        for _ in 0..seat.thinks(now, period, state_every) {
+            thoughts.append_copy([think(a.world, seat.actor, mut seat.mind)])
+            seat.gives(thoughts[thoughts.len() - 1], now)
+        }
+        seat.next(game, mut input, now, state_every, stall)
+        input.set_command(seat.actor, seat.last)
+    }
+    curated
+}
+
+/// How many commands the seat's bot thinks in this tick: one, or as many as its link's local clock runs ticks; none
+/// for a player's.
+priv fn Seat.thinks<C: std.Storable>(mut s: Seat<C>, now: u64, period: f64, state_every: u32) -> u32 {
+    if s.plays == .Someone { return 0 }
+    if s.link.is_empty() { 1 } else { s.link[0].ticks_due(now, period, state_every) }
+}
+
+/// The seat's command for this tick, left in its `last`, with its asks put into `input`.
+priv fn Seat.next<S, C: Copy + std.Storable>(
+    mut s: Seat<C>, game: ig.kernel.Game<S, C>, mut input: ig.kernel.TickInput<C>, now: u64, state_every: u32,
+    stall: u32
+) {
+    let came = if s.plays == .Someone { s.take(game, mut input) } else { s.lands(now, state_every) }
+    if came {
+        if !ig.math.fault("host.missed_never_resets") { s.missed = 0 }
+        s.counts.applied += 1
+        return
+    }
+    // Late: repeat its last command, the best guess of its intent (and the same guess its own prediction of other
+    // players makes); once that has gone on too long for lateness, its link has stalled and it comes to rest.
+    s.arrived = .None
+    s.missed = s.missed.saturating_add(1)
+    s.counts.late += 1
+    if s.missed + (if ig.math.fault("host.stall_one_tick_early") { 1 } else { 0 }) <= stall { return }
+    s.counts.stalled += 1
+    s.last = game.stalled_command(s.last.clone())
+}
+
+/// `command`, which the seat's bot thought, given to its link; with none it is the seat's `last`.
+priv fn Seat.gives<C: Copy + std.Storable>(mut s: Seat<C>, command: C, now: u64) {
+    if s.link.is_empty() { s.last = command } else { s.link[0].send(command, now) }
+}
+
+/// What comes out of the bot's link in this tick taken as the seat's `last`: whether anything does. With no link it
+/// thought it just now.
+priv fn Seat.lands<C: std.Storable>(mut s: Seat<C>, now: u64, state_every: u32) -> bool {
+    if s.link.is_empty() { return true }
+    let .Some(command) = s.link[0].take(now, state_every) else { return false }
+    s.last = command
+    true
+}
+
+/// The oldest command waiting taken as the seat's `last`, if any is: whether one is.
+priv fn Seat.take<S, C: Copy>(mut s: Seat<C>, game: ig.kernel.Game<S, C>, mut input: ig.kernel.TickInput<C>) -> bool {
+    s.repay(game)
+    let .Some(one) = s.queue.pop_front() else { return false }
+    s.acked = one.seq
+    s.arrived = .Some(one.arrived)
+    // Each ask once, however many commands carried it, and only the one after the last taken: the client sends one
+    // past a gap again, behind what is missing.
+    for ask in one.sent.asks {
+        if ask.serial != s.asked + 1 { continue }
+        s.asked = ask.serial
+        input.add_ask(s.actor, ask)
+    }
+    s.last = one.sent.command
+    true
+}
+
+/// After ticks that found nothing waiting and repeated the last command (`missed` of them in a row), the commands
+/// meant for them come late, together (a link that held them back hands them over at once; over datagrams, the next
+/// carries the one lost again): applied one a tick as they are, every command after them would land those ticks later
+/// than its client predicted it, for as long as its rate control takes to drain the queue by running slower. So the
+/// oldest of them, as many as were repeated, are folded into the next (no press in them is lost): that one goes on
+/// the tick the client predicted it for, the queue is as deep as before, and what the late ones would have done
+/// differently from the repeats is one correction. One command waiting is applied as it is: commands that come later
+/// and keep coming one at a time (a link that grew slower) are the rate control's to catch up, not stale.
+priv fn Seat.repay<S, C: Copy>(mut s: Seat<C>, game: ig.kernel.Game<S, C>) {
+    s.fold(game, std.num.min(s.missed.to_u64(), s.queue.len().saturating_sub(1)))
+}
+
+/// The oldest `stale` commands waiting folded into the one after them, oldest first: their presses carry over, and
+/// their asks go with it.
+priv fn Seat.fold<S, C: Copy>(mut s: Seat<C>, game: ig.kernel.Game<S, C>, stale: u64) {
+    if stale == 0 { return }
+    s.counts.dropped += stale
+    let carried = s.queue.pop_front()
+    for _ in 0..stale {
+        match (move carried, s.queue.pop_front()) {
+            (.Some(old), .Some(next)) => carried = .Some(Queued<C> {
+                sent: game.coalesced_sent(old.sent, next.sent), seq: next.seq, arrived: next.arrived
+            }),
+            (left, _) => carried = left,
+        }
+    }
+    if move carried is .Some(kept) { s.queue.push_front(kept) }
+}

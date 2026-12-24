@@ -1,0 +1,242 @@
+/// `surface`: one material (its pattern, module, colour and roughness, and how it weathers) as the renderer draws it,
+/// from arm's length to a quarter kilometre: a wall as a box, the same wall as a building's mesh, and a box's top as
+/// ground, each from every distance asked for, side by side on one sheet; with how long each picture took to draw (on
+/// a software renderer, a fair measure of what the material costs a pixel against `plain`).
+namespace ig.cli
+
+/// Look at one material the way the renderer draws it, near and far.
+@derive(cli.Command)
+priv struct SurfaceArgs {
+    /// The pattern (`plaster`, `rubble`, `kawara`…), unless `--recipe` names the material.
+    pattern: str = "plain"
+    /// The pattern's module, metres.
+    unit: f32 = 0.5
+    /// `#rrggbb`.
+    color: str = "#9a948a"
+    roughness: f32 = 0.8
+    /// How it has aged, as JSON: `{"wear": 0.4, "growth": 0.6}`.
+    @cli.Command(value_name: "JSON")
+    weathering: Option<str>
+    /// A settlement recipe to take the material from, as the town draws it: with `--material`.
+    @cli.Command(value_name: "FILE")
+    recipe: Option<str>
+    material: Option<str>
+    /// Distances to look from, metres.
+    distances: str = "1.5,6,50,120,250"
+    /// One picture's side, pixels.
+    size: u32 = 320
+    /// Put a decal of each kind on the wall.
+    decals: bool
+    @cli.Command(value_name: "PNG")
+    out: str
+}
+
+pub fn surface(mut p: Program)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ig.gpu.Driver, ig.render.Shaders } {
+    p.offer<SurfaceArgs>("surface") { a => try a.run() }
+}
+
+/// A material as the renderer takes it.
+@derive(Copy)
+struct Dressing {
+    pattern: ig.surface.Pattern
+    unit: f32
+    color: ig.math.Vec3
+    roughness: f32
+    emissive: f32 = 0.0
+    weathering: ig.surface.Weathering = ig.surface.Weathering {}
+}
+
+/// The settlement recipe at `path`.
+fn town_recipe(path: str) -> ig.settlement.Recipe needs { std.sys.Fs } fails { Failed } {
+    let text = read_text(path)?
+    ig.settlement.Recipe.from_json(text) catch {
+        ig.terrain.BadRecipe { message } => fail Failed { why: "$path: $message" },
+        why => fail Failed { why: "$path: ${why.format_in(std.bytes.of_str(text))}" },
+    }
+}
+
+/// A material of `town` as the town draws it; `missing` where its colour is none.
+fn town_dressing(town: ig.settlement.Recipe, m: ig.settlement.Material, missing: ig.math.Vec3) -> Dressing {
+    Dressing {
+        pattern: m.pattern, unit: m.scale, color: ig.math.hex_linear(m.color) ?? missing, roughness: m.roughness,
+        emissive: m.emissive, weathering: town.weathering_of(m)
+    }
+}
+
+priv fn SurfaceArgs.dressing(a: SurfaceArgs) -> Dressing needs { std.sys.Fs } fails { Failed } {
+    if a.recipe is .Some(path) {
+        let .Some(name) = a.material else { fail Failed { why: "--recipe needs --material" } }
+        let town = town_recipe(path)?
+        let .Some(m) = town.materials.get_view(name) else { fail Failed { why: "$path: no material `$name`" } }
+        return town_dressing(town, m, ig.math.MISSING)
+    }
+    let .Some(pattern) = ig.surface.Pattern.named(a.pattern) else {
+        fail Failed { why: "`${a.pattern}` is not a pattern" }
+    }
+    let weathering = ig.surface.Weathering {}
+    if a.weathering is .Some(text) {
+        weathering = std.json.decode<ig.surface.Weathering>(text) catch { why =>
+            fail Failed { why: "--weathering: ${why.format()}" }
+        }
+    }
+    weathering.check() catch { why => fail Failed { why: "--weathering: ${why.what}" } }
+    let color = ig.math.hex_linear(a.color) catch { why => fail Failed { why: "--color ${a.color}: $why" } }
+    Dressing { pattern, unit: a.unit, color, roughness: a.roughness, weathering }
+}
+
+/// A box as a building's mesh: each face's corners with where they are on it and its height and how far from its
+/// ends (all arrises).
+priv fn built_box(b: ig.math.Aabb, dressed: ig.render.Built, color: ig.math.Vec3) -> (Vec<ig.render.BuiltVertex>, Vec<u32>) {
+    // Each face counter-clockwise seen from outside: which side of the box its corners are on, and its normal.
+    let faces: [([[u64; 3]; 4], ig.math.Vec3); 6] = [
+        ([[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], ig.math.vec3(0.0, 0.0, 1.0)),
+        ([[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], ig.math.vec3(0.0, 0.0, -1.0)),
+        ([[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], ig.math.vec3(1.0, 0.0, 0.0)),
+        ([[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], ig.math.vec3(-1.0, 0.0, 0.0)),
+        ([[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]], ig.math.vec3(0.0, 1.0, 0.0)),
+        ([[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], ig.math.vec3(0.0, -1.0, 0.0))
+    ]
+    let ends = [b.min, b.max]
+    let (vertices, indices): (Vec<ig.render.BuiltVertex>, Vec<u32>) = ([], [])
+    for (corners, n) in faces {
+        // The face's frame as the renderer takes it from the normal: `t` level, `b` down.
+        let t = ig.math.vec3(n.z, 0.0, -n.x).normalize_or(ig.math.Vec3.X)
+        let down = t.cross(n)
+        let points = [ig.math.vec3(ends[c[0]].x, ends[c[1]].y, ends[c[2]].z) for c in corners]
+        let low = ig.math.vec2(std.f32.MAX, std.f32.MAX)
+        let high = low.neg()
+        for p in points {
+            let at = ig.math.vec2(p.dot(t), -p.dot(down))
+            low = low.min(at)
+            high = high.max(at)
+        }
+        let first = vertices.len().to_u32()
+        for p in points {
+            let at = ig.math.vec2(p.dot(t), -p.dot(down))
+            vertices.push(dressed.vertex(p, n, color, ig.render.OnFace {
+                u: at.x, rise: at.y - low.y, height: high.y - low.y, ends: ig.math.vec2(at.x - low.x, high.x - at.x)
+            }))
+        }
+        for k in [0u32, 1, 2, 0, 2, 3] { indices.push(first + k) }
+    }
+    (vertices, indices)
+}
+
+/// A decal of every kind along the wall's face (z = 0), from `x0`.
+priv fn sample_decals(x0: f32) -> Vec<ig.render.Decal> {
+    let kinds: [(ig.render.DecalKind, [f32; 4], [f32; 3], f32, u32); 10] = [
+        (.Poster, [0.6, 1.4, 0.45, 0.6], [0.78, 0.72, 0.58], 1.0, 3),
+        (.Ofuda, [1.1, 1.5, 0.09, 0.36], [0.9, 0.86, 0.75], 1.0, 5),
+        (.Crest, [1.6, 1.6, 0.4, 0.4], [0.08, 0.08, 0.1], 1.0, 2),
+        (.Sign, [2.3, 1.6, 0.5, 0.8], [0.12, 0.2, 0.35], 1.0, 9),
+        (.Stain, [0.9, 0.7, 0.8, 0.6], [0.45, 0.4, 0.33], 1.0, 1),
+        (.Crack, [1.9, 0.9, 0.9, 0.25], [1.0, 1.0, 1.0], 1.0, 4),
+        (.Wear, [2.7, 0.5, 0.6, 0.5], [1.0, 1.0, 1.0], 1.0, 6),
+        (.Dirt, [1.5, 0.3, 3.0, 0.6], [0.3, 0.26, 0.2], 0.8, 7),
+        (.Soot, [3.2, 1.9, 0.6, 0.9], [0.2, 0.18, 0.17], 1.0, 8),
+        (.Shore, [0.0, 0.25, 8.0, 0.5], [0.5, 0.5, 0.5], 0.0, 10)
+    ]
+    let out: Vec<ig.render.Decal> = []
+    for (kind, at, color, opacity, seed) in kinds {
+        let on = ig.render.Decal.on(kind, ig.math.vec3(x0 + at[0], at[1], 0.0), ig.math.Vec3.Z, at[2], at[3])
+        out.push(ig.render.Decal { color: ig.math.Vec3.from_array(color), opacity, seed, ..on })
+    }
+    out
+}
+
+/// What a row of the sheet shows the material on.
+@derive(Copy, Eq)
+priv enum SurfaceRow { BoxWall, BuiltWall, BoxTop }
+
+priv const SURFACE_ROWS: [(SurfaceRow, str); 3] = [
+    (.BoxWall, "box wall"), (.BuiltWall, "built wall"), (.BoxTop, "box top")
+]
+
+priv const SURFACE_SEED: u32 = 0x0003_0005
+
+/// The camera `d` metres from a wall `w` by `h`, or over the ground.
+priv fn surface_camera(what: SurfaceRow, d: f32, w: f32, h: f32) -> ig.render.Camera {
+    let (eye, target) = if what is .BoxTop {
+        (ig.math.vec3(0.0, d * 0.7 + 0.3, d * 0.75), ig.math.Vec3.ZERO)
+    } else if d < 3.0 {
+        // Up close: the wall's corner and foot, where its arrises and its dirt are.
+        (ig.math.vec3(-w * 0.5 + 1.0, 1.0, d), ig.math.vec3(-w * 0.5 + 0.45, 0.6, 0.0))
+    } else {
+        (ig.math.vec3(0.0, h * 0.35 + 1.6, d), ig.math.vec3(0.0, h * 0.4, 0.0))
+    }
+    ig.render.Camera { eye, target, fov_y: SURFACE_FOV, near: 0.05, far: 4000.0 }
+}
+
+priv const SURFACE_FOV: f32 = 0.7
+
+priv fn SurfaceArgs.run(
+    a: SurfaceArgs
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ig.gpu.Driver, ig.render.Shaders } fails { Failed } {
+    let m = a.dressing()?
+    let distances = parse_floats(a.distances)?
+    let side = std.num.clamp(a.size, 64, 2048)
+    let r = open_renderer(side, side, ig.render.Settings {})?
+    let weathering = r.weatherings.intern(m.weathering)
+    let lighting = r.light.models.daylight(SUN)
+    let ground = ig.render.Instance {
+        roughness: 0.95
+        ..ig.render.Instance.new(ig.math.vec3(0.0, -0.25, 0.0), ig.math.vec3(2000.0, 0.25, 2000.0), ig.math.vec3(0.18, 0.16, 0.13))
+    }
+    let pictures: Vec<Image> = []
+    let tiles: Vec<std.json.Value> = []
+    for (what, name) in SURFACE_ROWS {
+        for d in distances {
+            // The surface fills the view at every distance (a wall far off is a long wall).
+            let reach = (d * ig.math.tan(SURFACE_FOV * 0.5) * 2.4).max(6.0)
+            let (w, h) = (reach, (reach * 0.6).max(3.0))
+            let (center, half) = if what is .BoxTop {
+                (ig.math.Vec3.ZERO, ig.math.vec3(reach * 1.5 * 0.5, 0.15, reach * 1.5))
+            } else {
+                (ig.math.vec3(0.0, h * 0.5, -0.25), ig.math.vec3(w * 0.5, h * 0.5, 0.25))
+            }
+            let boxes: Vec<ig.render.Instance> = [ground]
+            let laid = Laid {}
+            if what is .BuiltWall {
+                let dressed = ig.render.Built {
+                    pattern: m.pattern, unit: m.unit, roughness: m.roughness, emissive: m.emissive, weathering
+                    along_level: true, seed: SURFACE_SEED, ground: 0.0
+                }
+                let wall = ig.math.Aabb { min: ig.math.vec3(-w * 0.5, 0.0, -0.5), max: ig.math.vec3(w * 0.5, h, 0.0) }
+                let (vertices, indices) = built_box(wall, dressed, m.color)
+                laid.put(r.meshes.statics.upload_built(mut r.core, vertices, indices), ig.render.MeshInstance {})
+            } else {
+                boxes.push(ig.render.Instance {
+                    center, half, color: m.color, roughness: m.roughness, emissive: m.emissive, pattern: m.pattern
+                    scale: m.unit, wear: 0.0, weathering, seed: SURFACE_SEED, ground: 0.0
+                })
+            }
+            let put: Vec<ig.render.DecalsId> = []
+            if a.decals && !(what is .BoxTop) { put.push(r.overlays.decals.add(sample_decals(-w * 0.5))) }
+            let frame = ig.render.Frame {
+                boxes, ..laid.frame(surface_camera(what, d, w, h), lighting)
+            }
+            // Once to settle what is cached, then timed.
+            let _ = picture_of(mut r, frame)?
+            let began = std.sys.Clock.now()
+            pictures.push(picture_of(mut r, frame)?)
+            tiles.push(ig.kernel.json_object([
+                ("row", ig.kernel.json_str(name)), ("distance_m", json_f32(d)), ("ms", json_tenths(milliseconds(began)))
+            ]))
+            for b in laid.meshes { if b is .Transient { mesh, .. } { r.meshes.statics.remove(mut r.core, mesh) } }
+            for id in put { r.overlays.decals.remove(id) }
+        }
+    }
+    tiled(pictures, distances.len().to_u32()).save(a.out)?
+    let told: Vec<(str, std.json.Value)> = [("out", ig.kernel.json_str(a.out))]
+    told.append_move(drawn_by(r))
+    let more: Vec<(str, std.json.Value)> = [
+        ("pattern", ig.kernel.json_str(m.pattern.name())), ("unit", json_f32(m.unit)),
+        ("rows", ig.kernel.json_list([ig.kernel.json_str(name) for (_, name) in SURFACE_ROWS])),
+        ("distances_m", json_f32s(distances)), ("tiles", ig.kernel.json_list(tiles))
+    ]
+    told.append_move(move more)
+    r.close()
+    ig.kernel.json_object(told)
+}

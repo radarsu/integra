@@ -117,3 +117,21 @@ fn ground_read_from_its_bake_is_the_ground_worked_out() {
     let feet = looking([0.0, stood + 1.7, 10.0], [0.0, stood, 9.0]);
     assert_eq!(picture("your feet", feet, 24).3, 0.0, "worked out as ever close by");
 }
+
+/// The ground's bake takes some frames, and a scene that stands still is not kept (`Renderer::keeps`)
+/// before it is done: no frame bakes nothing of what it counts as baked.
+#[test]
+fn a_scene_is_kept_once_its_ground_is_baked() {
+    let Some((mut renderer, set)) = land_renderer(true) else { return };
+    let meshes = [MeshBatch::Retained(set)];
+    let still = Frame { camera: looking([0.0, 4.0, 20.0], [0.0, 0.0, 0.0]), meshes: &meshes, ..frame(&[]) };
+    let (mut baking, mut kept) = (0, 0);
+    for _ in 0..24 {
+        let plan = renderer.prepare(&still, [0.0; 2], false, 1.0, true, false);
+        let settled = renderer.ground_cache.as_ref().unwrap().settled();
+        assert!(settled || !plan.kept, "kept with ground to bake");
+        (baking, kept) = (baking + !settled as u32, kept + plan.kept as u32);
+        renderer.meshes.submitted();
+    }
+    assert!(baking > 1 && kept > 0, "{baking} frames baked, {kept} kept");
+}

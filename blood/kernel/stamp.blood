@@ -1,0 +1,94 @@
+/// Which contents a column holds, as a number: equal stamps mean equal contents, in any world of
+/// this process and on any thread.
+///
+/// Every change to what is stored clears the stamp, and the next read takes a number never handed
+/// out before. A replica keeps its source's stamp: it holds the same contents until either side
+/// changes. So a stamp can be kept (a server's cached view of a column, a client's prediction of
+/// one) and compared later: still equal, nothing has changed. The converse does not hold: a value
+/// written back unchanged changes the stamp, which costs a recomputation, never a wrong answer.
+/// The writes that compare first ([[Column.amend]], [[Column.put]]) leave it alone.
+///
+/// Stamps are not state: no snapshot, hash or document holds one, and two runs of the same input
+/// give different ones.
+namespace ig.kernel
+
+/// 128 bits of a hash: what a section of a snapshot digests to.
+@derive(Copy, Eq, Hash, Show)
+pub struct Digest { low: u64, high: u64 }
+
+/// One such number, taken when first read after a change.
+pub struct Mark { priv now: Atomic<u64> }
+
+pub fn Mark.new() -> Mark { Mark { now: Atomic.new(0) } }
+
+/// What it marks is about to change.
+@inline(always)
+pub fn Mark.changed(mut m: Mark) { m.now.store(0, .Relaxed) }
+
+/// The number of what it marks as it is, never 0.
+@inline
+pub fn Mark.get(m: Mark) -> u64 {
+    let now = m.now.load(.Relaxed)
+    if now != 0 { return now }
+    mark_fresh(m)
+}
+
+@inline(never)
+priv fn mark_fresh(m: Mark) -> u64 {
+    let fresh = std.sync.next_unique_id() + 1
+    // Two readers on two threads at once: one number wins and both report it.
+    let (won, ok) = m.now.compare_exchange(0, fresh, .Relaxed, .Relaxed)
+    if ok { fresh } else { won }
+}
+
+pub fn Mark.replica(m: Mark) -> Mark { Mark { now: Atomic.new(m.get()) } }
+
+/// A [[Mark]] and, once one was taken, the digest of the contents it stands for: what a state hash
+/// is made of, so that it costs the columns changed since the last one rather than the world. The
+/// digest is kept with the number it was taken at and is the contents' only while the number is
+/// still that one, so nothing has to forget it when they change.
+///
+/// Read on many threads at once: a digest is a function of the contents, which cannot change while
+/// anything reads them, so readers racing to take one all write the same value.
+pub struct Stamp {
+    priv now: Mark
+    /// The number the digest was taken at (0: none taken). Written after it, read before it.
+    priv digest_at: Atomic<u64>
+    priv low: Atomic<u64>
+    priv high: Atomic<u64>
+}
+
+pub fn Stamp.new() -> Stamp {
+    Stamp { now: Mark.new(), digest_at: Atomic.new(0), low: Atomic.new(0), high: Atomic.new(0) }
+}
+
+/// The contents are about to change.
+@inline(always)
+pub fn Stamp.changed(mut s: Stamp) { s.now.changed() }
+
+/// The number of the contents as they are, never 0.
+@inline
+pub fn Stamp.get(s: Stamp) -> u64 { s.now.get() }
+
+/// The digest taken of the contents when their stamp was `now`, if one was.
+pub fn Stamp.kept(s: Stamp, now: u64) -> Option<Digest> {
+    if s.digest_at.load(.Acquire) != now { return .None }
+    .Some(Digest { low: s.low.load(.Relaxed), high: s.high.load(.Relaxed) })
+}
+
+/// Keep `digest`, taken of the contents while their stamp is `now`.
+pub fn Stamp.keep(s: Stamp, now: u64, digest: Digest) {
+    s.low.store(digest.low, .Relaxed)
+    s.high.store(digest.high, .Relaxed)
+    s.digest_at.store(now, .Release)
+}
+
+/// The same stamp, and the digest if one was taken at it.
+pub fn Stamp.replica(s: Stamp) -> Stamp {
+    let now = s.get()
+    let (at, digest) = match s.kept(now) {
+        .Some(digest) => (now, digest),
+        .None => (if ig.math.fault("kernel.clone_takes_digest_never_taken") { now } else { 0 }, Digest { low: 0, high: 0 }),
+    }
+    Stamp { now: s.now.replica(), digest_at: Atomic.new(at), low: Atomic.new(digest.low), high: Atomic.new(digest.high) }
+}

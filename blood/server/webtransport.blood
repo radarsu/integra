@@ -1,0 +1,76 @@
+/// WebTransport beside the HTTP server, on UDP, for browsers that have it (a page falls back to its WebSocket
+/// otherwise): `ig.net` carries it, the first network thread takes it.
+///
+/// The server's identity is a real certificate and key, or, for development, one it signs itself, valid for
+/// [[SELF_SIGNED_DAYS]] (browsers take a certificate by its hash only if it is valid for at most two weeks) and made
+/// again every [[RENEW_SELF_SIGNED]]. A page asks for what it needs at `GET /webtransport` ([[Offer]]).
+namespace ig.server
+
+/// Where a session is opened.
+pub const WT_PATH: str = "/wt"
+pub const SELF_SIGNED_DAYS: u64 = 13
+pub const RENEW_SELF_SIGNED: u64 = 7 * 24 * 3600 * SECOND
+
+/// Where WebTransport is served, and the files of its certificate and key (none: one signed here).
+pub struct QuicOptions { pub at: std.sys.SocketAddr, pub cert: Option<str> = .None, pub key: Option<str> = .None }
+
+/// What a page is told: the port, the path, and the SHA-256 hashes (hex) of a certificate signed here, for
+/// `serverCertificateHashes` (none of a real one, which the browser checks as any other).
+pub struct Offer { pub port: u16, pub hashes: Vec<str> }
+
+pub fn Offer.json(o: Offer) -> str {
+    ig.kernel.json_text(ig.kernel.json_object([
+        ("port", .Number { value: std.json.Number { text: "${o.port}" } }), ("path", ig.kernel.json_str(WT_PATH)),
+        ("hashes", ig.kernel.json_list([ig.kernel.json_str(hash) for hash in o.hashes])),
+    ]))
+}
+
+/// Why it is not served.
+@derive(Eq, Show)
+pub struct NotServed { pub why: str }
+
+priv fn sign() -> ig.net.NetIdentity needs { std.sys.Clock, std.sys.Random } fails { ig.net.NetIdentityError } {
+    ig.net.NetIdentity.self_signed(["localhost", "127.0.0.1", "::1"], SELF_SIGNED_DAYS)?
+}
+
+/// Takes WebTransport from now on, as `options` say: the port it is on.
+pub fn Porch.listen_quic<C: std.Storable>(mut p: Porch<C>, desks: Desks, options: QuicOptions) -> u16
+    needs { ig.net.NetHost, std.sys.Random, std.sys.Fs } fails { NotServed } {
+    let is_own = options.cert is .None
+    let identity = if options.cert is .Some(cert) && options.key is .Some(key) {
+        read_identity(cert, key)?
+    } else if is_own && options.key is .None {
+        sign() catch { why => fail NotServed { why: "a certificate of its own: $why" } }
+    } else {
+        fail NotServed { why: "--webtransport-cert and --webtransport-key go together" }
+    }
+    let hashes: Vec<str> = if is_own { identity.hashes() } else { [] }
+    let port = p.net.listen_webtransport(options.at, identity) catch { why =>
+        fail NotServed { why: "WebTransport on UDP port ${options.at.port()}: $why" }
+    }
+    p.quic_port = port
+    if is_own { p.renew_at = std.sys.Clock.now() + RENEW_SELF_SIGNED }
+    desks.offer(Offer { port, hashes })
+    port
+}
+
+priv fn read_identity(cert: str, key: str) -> ig.net.NetIdentity needs { std.sys.Fs } fails { NotServed } {
+    let chain = std.sys.Fs.read(cert) catch { why => fail NotServed { why: "--webtransport-cert $cert: $why" } }
+    let secret = std.sys.Fs.read(key) catch { why => fail NotServed { why: "--webtransport-key $key: $why" } }
+    ig.net.NetIdentity.from_pem(chain, secret) catch { why => fail NotServed { why: "--webtransport-cert $cert: $why" } }
+}
+
+/// Signs a certificate again once the one it shows gets old. Connections open keep the one they were made with.
+fn Porch.renew<C: std.Storable>(mut p: Porch<C>, desks: Desks, now: u64)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if now < p.renew_at { return }
+    p.renew_at = now + RENEW_SELF_SIGNED
+    match (try sign()) {
+        .Ok(identity) => {
+            let hashes = identity.hashes()
+            p.net.renew(identity)
+            desks.offer(Offer { port: p.quic_port, hashes })
+        },
+        .Err(why) => note_trouble("WebTransport kept its certificate: $why"),
+    }
+}

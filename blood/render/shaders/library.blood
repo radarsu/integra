@@ -1,0 +1,290 @@
+/// Shader modules put together from the WGSL: every file is taken apart once into its declarations, and a
+/// module is then the declarations its entry points reach, of the files its tier and variant include.
+///
+/// What a variant cannot run is not in the program, though a compiler keeps code a false constant switches
+/// off. A declaration names another wherever that one's identifier appears in it, so what is kept is a
+/// superset of what is used (a field or local spelt like a function keeps that function), never less. WGSL
+/// declarations may come in any order, so dropping one moves nothing.
+namespace ig.render
+
+priv const NO_WORD: u32 = 0xFFFF_FFFF
+
+/// Whether a module begins with a declaration whoever else names it.
+@derive(Copy, Eq)
+priv enum Root { No, Entry, Always }
+
+/// One module-scope declaration, without its comments and blank lines.
+priv struct Declaration {
+    /// The identifier it declares, as a number of the library's `words`.
+    name: u32
+    root: Root
+    text: str
+    /// The line of the file each line of `text` is.
+    lines: Vec<u32>
+    /// The names of declarations that appear in it.
+    words: Vec<u32>
+}
+
+/// A directive (`enable f16;`), which WGSL wants above everything else.
+priv struct Directive { text: str, line: u32 }
+
+priv struct ShaderFile { name: str, directives: Vec<Directive>, declarations: Vec<Declaration> }
+
+/// All the WGSL, taken apart.
+pub struct ShaderLibrary { priv files: Vec<ShaderFile>, priv words: Map<str, bool> }
+
+/// Where a line of an assembled module came from; `file` past the end for a line the assembling wrote.
+@derive(Copy, Eq)
+priv struct Origin { file: u32, line: u32 }
+
+/// A module's WGSL and, for every line of it, where it came from.
+pub struct Assembled { pub code: str, priv origins: Vec<Origin> }
+
+/// The shaders this program was built with.
+pub fn ShaderLibrary.load() -> ShaderLibrary needs { Shaders } {
+    let none: Vec<u8> = []
+    let bytes: Vec<u8> = Vec.filled(Shaders.read(mut none), 0u8)
+    let _ = Shaders.read(mut bytes)
+    let library = ShaderLibrary { files: [], words: Map.new() }
+    let start: u64 = 0
+    for name in SHADER_FILES {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), 0)
+        library.add(name, bytes[start..end])
+        start = end + 1
+    }
+    library.link()
+    library
+}
+
+/// Keeps of each declaration's words those that name a declaration.
+priv fn ShaderLibrary.link(mut library: ShaderLibrary) {
+    let declared: Vec<bool> = Vec.filled(library.words.len(), false)
+    for file in library.files {
+        for item in file.declarations { if item.name != NO_WORD { declared[item.name.to_u64()] = true } }
+    }
+    for f in 0..library.files.len() {
+        for i in 0..library.files[f].declarations.len() {
+            let words: Vec<u32> = [w for w in library.files[f].declarations[i].words if declared[w.to_u64()]]
+            library.files[f].declarations[i].words = words
+        }
+    }
+}
+
+@inline
+priv fn is_word(c: u8) -> bool { is_letter(c) || (c >= '0' && c <= '9') }
+
+@inline
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+/// The end of `line[at..]`'s run of word characters.
+priv fn word_end(line: [u8], at: u64) -> u64 {
+    let end = at
+    while end < line.len() && is_word(line[end]) { end += 1 }
+    end
+}
+
+/// How long a line is without its comment (WGSL has no string literals, so `//` always starts one) and the
+/// blanks before that.
+priv fn code_length(line: [u8]) -> u64 {
+    let end = line.len()
+    for i in 1..line.len() { if line[i] == '/' && line[i - 1] == '/' { end = i - 1; break } }
+    while end > 0 && is_space(line[end - 1]) { end -= 1 }
+    end
+}
+
+/// Takes a file's text apart.
+priv fn ShaderLibrary.add(mut library: ShaderLibrary, name: str, text: [u8]) {
+    let file = ShaderFile { name: name.clone(), directives: [], declarations: [] }
+    let open = std.bytes.Bytes.new()
+    let lines: Vec<u32> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let number: u32 = 0
+    while start < text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        let line = text[start..end]
+        start = end + 1
+        number += 1
+        let code = line[0..code_length(line)]
+        if code.len() == 0 { continue }
+        if is_directive(code) {
+            file.directives.push(.{ text: std.text.from_utf8_lossy(std.bytes.trim_ascii(code)), line: number })
+            continue
+        }
+        open.push_bytes(code)
+        open.push_byte('\n')
+        lines.push(number)
+        for c in code { if c == '{' { depth += 1 } else if c == '}' { depth -= 1 } }
+        let last = code[code.len() - 1]
+        if depth == 0 && (last == ';' || last == '}') {
+            file.declarations.push(library.declaration(std.text.from_utf8_lossy(open), lines))
+            open.clear()
+            lines.clear()
+        }
+    }
+    if !open.is_empty() { declaration_left_open() }
+    library.files.push(move file)
+}
+
+priv fn is_directive(code: [u8]) -> bool {
+    let at: u64 = 0
+    while at < code.len() && is_space(code[at]) { at += 1 }
+    let rest = code[at..code.len()]
+    rest.starts_with("enable ") || rest.starts_with("requires ") || rest.starts_with("diagnostic(")
+}
+
+/// The declaration `text` is, its words numbered.
+priv fn ShaderLibrary.declaration(mut library: ShaderLibrary, code: str, lines: [u32]) -> Declaration {
+    let text: [u8] = code
+    let words: Vec<u32> = []
+    let name = NO_WORD
+    // Words still to pass before the declared name: `var<uniform>`'s address space comes between.
+    let skip: Option<u32> = .None
+    let entry = false
+    let constant_assert = false
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        if !is_word(c) { at += 1; continue }
+        let end = word_end(text, at)
+        let word = code[at..end]
+        if is_letter(c) {
+            if words.is_empty() { constant_assert = word == "const_assert" }
+            if at > 0 && text[at - 1] == '@' && (word == "vertex" || word == "fragment" || word == "compute") {
+                entry = true
+            }
+            let id = library.words.ensure_str(word, false).to_u32()
+            if skip is .Some(left) {
+                if name == NO_WORD { if left == 0 { name = id } else { skip = .Some(left - 1) } }
+            } else if word == "fn" || word == "struct" || word == "const" || word == "var" || word == "alias"
+                || word == "override" {
+                skip = .Some(if end < text.len() && text[end] == '<' { words_until(text, end, '>') } else { 0 })
+            }
+            words.push(id)
+        }
+        at = end
+    }
+    words.sort()
+    words.dedup()
+    Declaration {
+        name, root: if constant_assert { .Always } else if entry { .Entry } else { .No }
+        text: code.clone(), lines: lines.to_vec(), words
+    }
+}
+
+/// How many words there are from `at` to the next `stop`.
+priv fn words_until(text: [u8], from: u64, stop: u8) -> u32 {
+    let at = from
+    let count: u32 = 0
+    while at < text.len() && text[at] != stop {
+        if !is_word(text[at]) { at += 1; continue }
+        if is_letter(text[at]) { count += 1 }
+        at = word_end(text, at)
+    }
+    count
+}
+
+/// A module's WGSL for `tier` and `variant`: every used file's directives (once each, in order), the tier's
+/// constants, then what its entry points reach of the used files, in order.
+pub fn ShaderLibrary.assemble(library: ShaderLibrary, module: Module, tier: Tier, variant: Variant) -> Assembled {
+    let held = held_at(variant, tier)
+    let used: Vec<u64> = []
+    for source in sources_of(module) {
+        if is_used(source, tier, held) { used.push(source.file) }
+    }
+    let out = Assembled { code: "", origins: [] }
+    let directives: Vec<str> = []
+    for f in used {
+        for d in library.files[f].directives {
+            if directives.contains(d.text) { continue }
+            directives.push(d.text.clone())
+            out.code.push(d.text)
+            out.code.push("\n")
+            out.origins.push(.{ file: f.to_u32(), line: d.line })
+        }
+    }
+    let level = tier.index()
+    out.code.push("const TIER_FALLBACK: u32 = 0u;\nconst TIER_HIGH: u32 = 1u;\nconst TIER: u32 = ${level}u;\n")
+    out.code.push("const FLAT: bool = ${variant.flat};\n")
+    for _ in 0..4 { out.origins.push(.{ file: NO_WORD, line: 0 }) }
+
+    // Every declaration of the used files, a later one of the same name standing for both.
+    let items: Vec<(u32, u32)> = []
+    let by_name: Vec<u32> = Vec.filled(library.words.len(), NO_WORD)
+    for f in used {
+        for i in 0..library.files[f].declarations.len() {
+            let item = library.files[f].declarations[i]
+            if item.name != NO_WORD { by_name[item.name.to_u64()] = items.len().to_u32() }
+            items.push((f.to_u32(), i.to_u32()))
+        }
+    }
+    let entries: Vec<u64> = [
+        library.words.index_of_str(name) ?? NO_WORD.to_u64() for name in entries_of(module)
+    ]
+    let kept: Vec<bool> = Vec.filled(items.len(), false)
+    let stack: Vec<u32> = []
+    for i in 0..items.len() {
+        let item = library.files[items[i].0.to_u64()].declarations[items[i].1.to_u64()]
+        let begins = match item.root {
+            .No => false
+            .Always => true
+            .Entry => entries.is_empty() || entries.contains(item.name.to_u64())
+        }
+        if begins { stack.push(i.to_u32()) }
+    }
+    while stack.try_pop() is .Some(next) {
+        let i = next.to_u64()
+        if kept[i] { continue }
+        kept[i] = true
+        for word in library.files[items[i].0.to_u64()].declarations[items[i].1.to_u64()].words {
+            let named = by_name[word.to_u64()]
+            if named != NO_WORD && !kept[named.to_u64()] { stack.push(named) }
+        }
+    }
+    for i in 0..items.len() {
+        if !kept[i] { continue }
+        let item = library.files[items[i].0.to_u64()].declarations[items[i].1.to_u64()]
+        out.code.push(item.text)
+        for line in item.lines { out.origins.push(.{ file: items[i].0, line }) }
+    }
+    out
+}
+
+/// What the driver said against a module, readable: which module, tier and variant, its own report, and
+/// every place that names in the assembled module (`wgsl:LINE:COLUMN`) as the file and line it came from.
+pub fn ShaderLibrary.explain(
+    library: ShaderLibrary,
+    module: Module,
+    tier: Tier,
+    variant: Variant,
+    error: str,
+) -> str {
+    let assembled = library.assemble(module, tier, variant)
+    let lines = assembled.code.split("\n")
+    let places: Vec<str> = []
+    let at: u64 = 0
+    let bytes: [u8] = error
+    loop {
+        let found = std.text.find_from(error, "wgsl:", at) ?? break
+        let digits = found + 5
+        let end = word_end(bytes, digits)
+        at = end
+        let line = std.num.parse_u64(error[digits..end]) ?? 0
+        if line == 0 || line > assembled.origins.len() { continue }
+        let origin = assembled.origins[line - 1]
+        if origin.file == NO_WORD { continue }
+        let column = if end < bytes.len() && bytes[end] == ':' { error[end..word_end(bytes, end + 1)] } else { "" }
+        let file = library.files[origin.file.to_u64()].name.clone()
+        let place = "  $file.wgsl:${origin.line}$column: ${lines[line - 1].trim()}"
+        if !places.contains(place) { places.push(place) }
+    }
+    let message = "WGSL module `${module.label()}` ($tier, $variant) does not compile:\n${error.trim_end()}"
+    if !places.is_empty() { message.push("\nin crates/render/src/shaders:\n${std.text.join(places, "\n")}") }
+    message
+}
+
+/// A module-scope declaration of a file is not closed by its end.
+priv fn declaration_left_open() requires false {}

@@ -1,0 +1,152 @@
+/// What the flight log says of the link and the netcode every second (a `net` event), so a round trip and a state's
+/// age can be told apart into the link, the server and this client, and the corrections and replays put down to what
+/// caused them.
+///
+/// Each state is counted as it is taken by a frame ([[Network.state]]): its bytes on the wire and decoded, how long it
+/// waited between reaching the page and the frame that took it, and how it travelled as the server measured it
+/// (`ig.protocol.Travel`: how long it held the state, and the link's own round trip, which the browser answers off the
+/// page's thread). With the game's own ping (`rtt_ms`, which the page times when its callback runs) and how long the
+/// server held that ping (`pong_held_ms`), the rest of the round trip is the page's: `page_ms`, the time the pong
+/// waited for the page's thread (a long frame). Every reconciliation ([[Network.reconciled]]) says how many ticks it
+/// replayed, what that cost, and why (what in the state was not what the prediction had, by kind: [[miss]]); every
+/// correction of your own position its cause. The corrections and misses of the last minute are counted by cause.
+namespace ig.web
+
+/// How often a `net` event is written, ms; and how far back its counts by cause reach.
+priv const EVERY_MS: f64 = 1000.0
+priv const MINUTE_MS: f64 = 60_000.0
+
+/// What is being counted for the next `net` event, and the causes of the last minute.
+pub struct Network {
+    priv since_ms: Option<f64> = .None
+    priv states: u32 = 0
+    priv wire: u64 = 0
+    priv decoded: u64 = 0
+    priv waits: Vec<f64> = []
+    priv held: Vec<f64> = []
+    priv link_ms: Option<f64> = .None
+    priv replays: u32 = 0
+    priv replayed: u64 = 0
+    priv replay_ms: Vec<f64> = []
+    /// The corrections and misses of the last minute, oldest first.
+    priv minute: std.VecDeque<Caused> = std.VecDeque.new()
+}
+
+pub fn Network.new() -> Network { Network {} }
+
+priv struct Caused { at: f64, is_miss: bool, cause: str }
+
+/// A frame (at `now_ms`) took a state that arrived as `arrival`, decoded to `decoded` bytes.
+pub fn Network.state(
+    mut n: Network, now_ms: f64, arrival: ig.protocol.Arrival, travel: ig.protocol.Travel, decoded: u64,
+) {
+    n.states += 1
+    n.wire += arrival.wire
+    n.decoded += decoded
+    n.waits.push(now_ms - arrival.at)
+    n.held.push(travel.held_ms.to_f64())
+    if travel.link_ms >= 0.0 { n.link_ms = .Some(travel.link_ms.to_f64()) }
+}
+
+/// A state reconciled at `now_ms`: the ticks it replayed and what that took (ms), and why it was replayed (empty: it
+/// was not).
+pub fn Network.reconciled(mut n: Network, now_ms: f64, replayed: u64, ms: Option<f64>, why: [str]) {
+    if replayed > 0 {
+        n.replays += 1
+        n.replayed += replayed
+    }
+    if ms is .Some(ms) { n.replay_ms.push(ms) }
+    for cause in why { n.minute.push_back(Caused { at: now_ms, is_miss: true, cause: cause.clone() }) }
+}
+
+/// Your own position was corrected.
+pub fn Network.corrected(mut n: Network, now_ms: f64, cause: ig.client.Cause) {
+    n.minute.push_back(Caused { at: now_ms, is_miss: false, cause: cause_name(cause) })
+}
+
+/// Every second, the `net` event: what that while held, with the latest round trip (`rtt_ms`) and how long the server
+/// held its ping (`pong_held_ms`).
+pub fn Network.report(mut n: Network, mut flight: Flight, now_ms: f64, rtt_ms: Option<f64>, pong_held_ms: Option<f64>) {
+    let since = n.since_ms ?? now_ms
+    n.since_ms = .Some(since)
+    if now_ms - since < EVERY_MS { return }
+    while n.minute.front() is .Some(oldest) && now_ms - oldest.at > MINUTE_MS { let _ = n.minute.pop_front() }
+    if flight.is_recording() {
+        let page_ms: Option<f64> = .None
+        if rtt_ms is .Some(rtt) && n.link_ms is .Some(link) && pong_held_ms is .Some(held) {
+            page_ms = .Some(rtt - link - held)
+        }
+        flight.event("net", ig.kernel.json_object([
+            ("seconds", number(round((now_ms - since) / 1000.0, 2)))
+            ("states", count(n.states.to_u64())), ("wire_bytes", count(n.wire)), ("decoded_bytes", count(n.decoded))
+            ("wait_ms", spread(mut n.waits)), ("server_held_ms", spread(mut n.held))
+            ("link_ms", tenths(n.link_ms)), ("rtt_ms", tenths(rtt_ms)), ("pong_held_ms", tenths(pong_held_ms))
+            ("page_ms", tenths(page_ms))
+            ("replays", count(n.replays.to_u64())), ("replayed_ticks", count(n.replayed))
+            ("replay_ms", spread(mut n.replay_ms))
+            ("last_minute", ig.kernel.json_object([
+                ("corrections", n.by_cause(false)), ("misses", n.by_cause(true))
+            ]))
+        ]))
+    }
+    n.since_ms = .Some(now_ms)
+    n.states = 0
+    n.wire = 0
+    n.decoded = 0
+    n.waits.clear()
+    n.held.clear()
+    n.replays = 0
+    n.replayed = 0
+    n.replay_ms.clear()
+}
+
+/// How many of the last minute's misses (or corrections) each cause had.
+priv fn Network.by_cause(n: Network, is_miss: bool) -> std.json.Value {
+    let counts = Sorted.new<str, u64>()
+    for i in 0..n.minute.len() {
+        let .Some(one) = n.minute.get(i) else { break }
+        if one.is_miss != is_miss { continue }
+        match counts.find(one.cause) {
+            .Some(at) => counts.rows[at] += 1,
+            .None => { let _ = counts.put(one.cause.clone(), 1) },
+        }
+    }
+    let out = std.json.object()
+    for i in 0..counts.len() { out.push(counts.keys()[i], count(counts.rows[i])) }
+    out.finish()
+}
+
+priv fn tenths(ms: Option<f64>) -> std.json.Value { if ms is .Some(ms) { number(round(ms, 1)) } else { .Null } }
+
+/// `{p50, max}` of `values`, rounded; null if there are none.
+priv fn spread(mut values: Vec<f64>) -> std.json.Value {
+    if values.len() == 0 { return .Null }
+    values.sort_by { a, b => by_number(a, b) }
+    ig.kernel.json_object([
+        ("p50", number(round(values[values.len() / 2], 2))), ("max", number(round(values[values.len() - 1], 2)))
+    ])
+}
+
+/// Why a state was not what the prediction had (`differences` of the prediction for its tick and the state, `world`):
+/// the tick, when the server repeated a command of yours that came late; else the kinds of what differed, the first
+/// of each: `world`, `you` (`me`, your own body), `predicted only` (in the prediction alone), else what the game calls
+/// it (`kind_of`: its players, its monsters; none, `other`); `spawned` when only what was spawned differed.
+pub fn miss<S>(
+    differences: ig.kernel.Differences, world: ig.kernel.World<S>, me: ig.kernel.EntityId,
+    kind_of: (ig.kernel.World<S>, ig.kernel.EntityId) -> Option<str>,
+) -> Vec<str> {
+    if differences.tick { return ["late"] }
+    let kinds: Vec<str> = []
+    let say = differences.columns.len()
+    for i in 0..say + 1 {
+        for e in (if i < say { differences.columns[i].1[..] } else { differences.entities[..] }) {
+            let kind = if e == ig.kernel.WORLD { "world" }
+                else if e == me { "you" }
+                else if !world.lives(e) { "predicted only" }
+                else { kind_of(world, e) ?? "other" }
+            if !kinds.contains(kind) { kinds.push(kind) }
+        }
+    }
+    if kinds.len() == 0 && differences.sequence { kinds.push("spawned") }
+    kinds
+}

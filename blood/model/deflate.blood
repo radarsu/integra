@@ -1,0 +1,493 @@
+/// Deflate as miniz's level 9 writes it, so a packed asset is the same bytes whichever engine packed
+/// it: hash chains of three bytes over a 32 KiB window with lazy matching, and a block closed once it
+/// holds 64 KiB of codes or stops paying. (Ported from miniz_oxide, MIT.) [[std.compress.deflate]]
+/// reads it back.
+namespace ig.model
+
+priv const WINDOW: u64 = 32_768
+priv const MASK: u64 = WINDOW - 1
+priv const LONGEST: u64 = 258
+/// Candidates tried for a match, and once a good one is at hand.
+priv const PROBES: u32 = 257
+priv const FEWER_PROBES: u32 = 65
+/// A match this long is taken without looking for a better one a byte on.
+priv const GOOD: u64 = 128
+/// miniz's buffer of a block's codes, whose filling ends the block.
+priv const CODE_BUFFER: u64 = 65_536
+
+priv const END: u64 = 256
+priv const LENGTHS_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The symbol of a match length less 3 (`length_symbols`) or of a distance less 1, and its extra bits.
+@derive(Copy)
+priv struct Symbol { symbol: u16 = 0, extra: u8 = 0 }
+
+priv fn length_symbols() -> [Symbol; 256] {
+    let out: [Symbol; 256] = [Symbol {}; 256]
+    let at = 0u64
+    for s in 0u64..28 {
+        let extra = if s < 8 { 0u64 } else { s / 4 - 1 }
+        for _ in 0u64..1 << extra {
+            if at < 255 { out[at] = Symbol { symbol: (257 + s).to_u16(), extra: extra.to_u8() } }
+            at += 1
+        }
+    }
+    out[255] = Symbol { symbol: 285, extra: 0 }
+    out
+}
+
+priv const LENGTH_SYMBOLS: [Symbol; 256] = length_symbols()
+
+/// `distance` is one less than the distance: 0..32767.
+@inline
+priv fn distance_symbol(distance: u32) -> Symbol {
+    if distance < 4 { return Symbol { symbol: distance.to_u16(), extra: 0 } }
+    let top = 31 - distance.leading_zeros()
+    Symbol { symbol: (2 * top + (distance >> (top - 1) & 1)).to_u16(), extra: (top - 1).to_u8() }
+}
+
+/// One Huffman table: how often each symbol comes, its code (bits reversed, as deflate writes them)
+/// and the code's length.
+priv struct Codes { count: Vec<u32>, code: Vec<u32>, size: Vec<u8> }
+
+priv fn Codes.of(symbols: u64) -> Codes {
+    Codes { count: Vec.filled(symbols, 0), code: Vec.filled(symbols, 0), size: Vec.filled(symbols, 0) }
+}
+
+/// Codes no longer than `limit` for the symbols counted.
+priv fn Codes.build(mut c: Codes, limit: u64) {
+    // Symbols by how often they come, rarest first.
+    let used: Vec<u64> = [s for s in 0..c.count.len() if c.count[s] != 0]
+    used.sort_by { a, b => c.count[a].cmp(c.count[b]).then(a.cmp(b)) }
+    let depths: Vec<u64> = [c.count[s].to_u64() for s in used]
+    code_lengths(mut depths)
+    let of_length: [u64; 34] = [0; 34]
+    for d in depths { of_length[d] += 1 }
+    if used.len() > 1 { limit_lengths(mut of_length, limit) }
+    for s in mut c.size { s = 0 }
+    let last = used.len()
+    for length in 1..=limit {
+        let first = last - of_length[length]
+        for i in first..last { c.size[used[i]] = length.to_u8() }
+        last = first
+    }
+    c.number()
+}
+
+/// Canonical codes for the lengths in `size`.
+priv fn Codes.number(mut c: Codes) {
+    let of_length: [u32; 16] = [0; 16]
+    for s in c.size { of_length[s.to_u64()] += 1 }
+    let next: [u32; 16] = [0; 16]
+    for i in 2u64..16 { next[i] = (next[i - 1] + of_length[i - 1]) << 1 }
+    for s in 0..c.size.len() {
+        let length = c.size[s].to_u64()
+        if length == 0 {
+            c.code[s] = 0
+            continue
+        }
+        let code = next[length]
+        next[length] += 1
+        c.code[s] = code.reverse_bits() >> (32 - length.to_u32())
+    }
+}
+
+/// Turns ascending counts into Huffman code lengths, in place (Moffat and Katajainen's method).
+priv fn code_lengths(mut keys: Vec<u64>) {
+    let n = keys.len()
+    if n == 0 { return }
+    if n == 1 {
+        keys[0] = 1
+        return
+    }
+    keys[0] += keys[1]
+    let root = 0u64
+    let leaf = 2u64
+    for next in 1..n - 1 {
+        if leaf >= n || keys[root] < keys[leaf] {
+            keys[next] = keys[root]
+            keys[root] = next
+            root += 1
+        } else {
+            keys[next] = keys[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && keys[root] < keys[leaf]) {
+            keys[next] += keys[root]
+            keys[root] = next
+            root += 1
+        } else {
+            keys[next] += keys[leaf]
+            leaf += 1
+        }
+    }
+    keys[n - 2] = 0
+    for i in 2..n {
+        let next = n - 1 - i
+        keys[next] = keys[keys[next]] + 1
+    }
+    // Inner nodes' depths to leaves': `inner` and `at` count those still to place.
+    let available = 1u64
+    let depth = 0u64
+    let inner = n - 1
+    let at = n
+    while available > 0 {
+        let used = 0u64
+        while inner > 0 && keys[inner - 1] == depth {
+            used += 1
+            inner -= 1
+        }
+        while available > used {
+            at -= 1
+            keys[at] = depth
+            available -= 1
+        }
+        available = 2 * used
+        depth += 1
+    }
+}
+
+/// Moves codes longer than `limit` up to it, and shorter ones down until they all fit.
+priv fn limit_lengths(mut of_length: [u64; 34], limit: u64) {
+    for i in limit + 1..34 {
+        of_length[limit] += of_length[i]
+        of_length[i] = 0
+    }
+    let total = 0u64
+    for i in 1..=limit { total += of_length[i] << (limit - i) }
+    for _ in 1 << limit..total {
+        of_length[limit] -= 1
+        for back in 1..limit {
+            let i = limit - back
+            if of_length[i] != 0 {
+                of_length[i] -= 1
+                of_length[i + 1] += 2
+                break
+            }
+        }
+    }
+}
+
+/// A block being gathered and the stream written so far.
+priv struct Deflater {
+    out: Vec<u8> = []
+    /// Bits not yet a whole byte of `out`.
+    bits: u64 = 0
+    held: u32 = 0
+    /// The block's codes: a literal, or `1 << 31 | length - 3 << 16 | distance - 1`.
+    codes: Vec<u32> = []
+    literals: Codes
+    distances: Codes
+    /// Bytes of input the block covers, and where they start.
+    covers: u64 = 0
+    start: u64 = 0
+    /// How full miniz's code buffer would be.
+    filled: u64 = 1
+}
+
+@inline
+priv fn Deflater.put(mut d: Deflater, bits: u32, count: u32) {
+    d.bits |= bits.to_u64() << d.held
+    d.held += count
+    if d.held >= 32 {
+        d.out.push_u32_le(d.bits.to_u32())
+        d.bits >>= 32
+        d.held -= 32
+    }
+}
+
+/// Whole bytes held go to `out`; fewer than eight bits stay.
+priv fn Deflater.settle(mut d: Deflater) {
+    while d.held >= 8 {
+        d.out.push_byte(d.bits.to_u8())
+        d.bits >>= 8
+        d.held -= 8
+    }
+}
+
+priv fn Deflater.pad(mut d: Deflater) {
+    if d.held % 8 != 0 { d.put(0, 8 - d.held % 8) }
+    d.settle()
+}
+
+@inline
+priv fn Deflater.took(mut d: Deflater, code: u32, bytes: u64, stored: u64) {
+    d.codes.push(code)
+    d.covers += bytes
+    // Every eighth code starts another byte of flags.
+    d.filled += stored + (if d.codes.len() % 8 == 0 { 1 } else { 0 })
+}
+
+@inline
+priv fn Deflater.literal(mut d: Deflater, byte: u8) {
+    d.literals.count[byte.to_u64()] += 1
+    d.took(byte.to_u32(), 1, 1)
+}
+
+@inline
+priv fn Deflater.match_of(mut d: Deflater, length: u64, distance: u64) {
+    let shorter = length.to_u32() - 3
+    let nearer = distance.to_u32() - 1
+    d.literals.count[LENGTH_SYMBOLS[shorter.to_u64()].symbol.to_u64()] += 1
+    d.distances.count[distance_symbol(nearer).symbol.to_u64()] += 1
+    d.took(1 << 31 | shorter << 16 | nearer, length, 3)
+}
+
+priv fn Deflater.put_symbol(mut d: Deflater, symbol: u64) {
+    d.put(d.literals.code[symbol], d.literals.size[symbol].to_u32())
+}
+
+/// Ends the block: writes it with codes of its own (or the fixed ones when it is tiny), or its bytes
+/// as they are (`reach` says how far back they may lie) if that is no longer.
+priv fn Deflater.end_block(mut d: Deflater, input: [u8], back: u64, reach: u64, last: bool) {
+    d.put(if last { 1 } else { 0 }, 1)
+    d.settle()
+    let mark = d.out.len()
+    let bits = d.bits
+    let held = d.held
+    if d.covers < 48 { d.fixed_codes() } else { d.own_codes() }
+    for code in d.codes {
+        if code >> 31 == 0 {
+            d.put_symbol(code.to_u64())
+            continue
+        }
+        let shorter = code >> 16 & 0xff
+        let length = LENGTH_SYMBOLS[shorter.to_u64()]
+        d.put_symbol(length.symbol.to_u64())
+        d.put(shorter & ((1u32 << length.extra.to_u32()) - 1), length.extra.to_u32())
+        let nearer = code & 0xffff
+        let distance = distance_symbol(nearer)
+        let s = distance.symbol.to_u64()
+        d.put(d.distances.code[s], d.distances.size[s].to_u32())
+        d.put(nearer & ((1u32 << distance.extra.to_u32()) - 1), distance.extra.to_u32())
+    }
+    d.put_symbol(END)
+    d.settle()
+    if d.covers > 32 && d.out.len() - mark + 1 >= d.covers && back - d.start <= reach {
+        d.out.truncate(mark)
+        d.bits = bits
+        d.held = held
+        d.put(0, 2)
+        d.pad()
+        d.out.push_u16_le(d.covers.to_u16())
+        d.out.push_u16_le(0xffff - d.covers.to_u16())
+        d.out.push_bytes(input[d.start..d.start + d.covers])
+    }
+    for n in mut d.literals.count { n = 0 }
+    for n in mut d.distances.count { n = 0 }
+    d.codes.clear()
+    d.start += d.covers
+    d.covers = 0
+    d.filled = 1
+}
+
+priv fn Deflater.fixed_codes(mut d: Deflater) {
+    for s in 0u64..288 {
+        d.literals.size[s] = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 }
+    }
+    for s in mut d.distances.size { s = 5 }
+    d.literals.number()
+    d.distances.number()
+    d.put(1, 2)
+}
+
+/// Codes for what the block holds, and the tables that say them.
+priv fn Deflater.own_codes(mut d: Deflater) {
+    d.literals.count[END] = 1
+    d.literals.build(15)
+    d.distances.build(15)
+    let literals = 286u64
+    while literals > 257 && d.literals.size[literals - 1] == 0 { literals -= 1 }
+    let distances = 30u64
+    while distances > 1 && d.distances.size[distances - 1] == 0 { distances -= 1 }
+    let sizes: Vec<u8> = d.literals.size.view_of()[0..literals].to_vec()
+    for s in d.distances.size.view_of()[0..distances] { sizes.push(s) }
+    // The lengths, runs of them shortened: (symbol, what follows it, in how many bits).
+    let runs: Vec<(u64, u32, u32)> = []
+    let i = 0u64
+    let before = 0xffu8
+    while i < sizes.len() {
+        let size = sizes[i]
+        let longest: u64 = if size == 0 { 138 } else { 6 }
+        // A length is said once before it can be repeated; none needs no saying.
+        if size != 0 && size != before {
+            runs.push((size.to_u64(), 0, 0))
+            before = size
+            i += 1
+            continue
+        }
+        let run = 1u64
+        while run < longest && i + run < sizes.len() && sizes[i + run] == size { run += 1 }
+        if run < 3 {
+            for _ in 0..run { runs.push((size.to_u64(), 0, 0)) }
+        } else if size != 0 {
+            runs.push((16, run.to_u32() - 3, 2))
+        } else if run <= 10 {
+            runs.push((17, run.to_u32() - 3, 3))
+        } else {
+            runs.push((18, run.to_u32() - 11, 7))
+        }
+        before = size
+        i += run
+    }
+    let lengths = Codes.of(19)
+    for r in runs { lengths.count[r.0] += 1 }
+    lengths.build(7)
+    let said = 19u64
+    while said > 4 && lengths.size[LENGTHS_ORDER[said - 1].to_u64()] == 0 { said -= 1 }
+    d.put(2, 2)
+    d.put(literals.to_u32() - 257, 5)
+    d.put(distances.to_u32() - 1, 5)
+    d.put(said.to_u32() - 4, 4)
+    for k in 0..said { d.put(lengths.size[LENGTHS_ORDER[k].to_u64()].to_u32(), 3) }
+    for (symbol, value, bits) in runs {
+        d.put(lengths.code[symbol], lengths.size[symbol].to_u32())
+        d.put(value, bits)
+    }
+}
+
+/// Where three-byte strings were last seen: per hash the latest place, per place the one before it
+/// with the same hash, all modulo 65536 (so place 0, and every 65536th, is never found).
+priv struct Chains { latest: Vec<u16>, before: Vec<u16> }
+
+/// How long `input` at `a` and at `b` are the same, up to `most` bytes.
+@inline
+priv fn same_length(input: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let n = 0u64
+    while n + 8 <= most {
+        let differ = std.bytes.load_u64_le(input, a + n) ^ std.bytes.load_u64_le(input, b + n)
+        if differ != 0 { return n + (differ.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while n < most && input[a + n] == input[b + n] { n += 1 }
+    n
+}
+
+/// The longest match for `at` over `least` bytes, up to `most` long and `reach` back: its distance
+/// (0: none) and length.
+priv fn Chains.find(c: Chains, input: [u8], at: u64, reach: u64, most: u64, least: u64) -> (u64, u64) {
+    let length = least
+    let distance = 0u64
+    if most <= length { return (distance, length) }
+    let probes = if length < 32 { PROBES } else { FEWER_PROBES }
+    let place = at & MASK
+    // What a longer match must hold: the bytes that would end it.
+    let wanted = std.bytes.load_u16_le(input, at + length - 1)
+    let first = std.bytes.load_u16_le(input, at)
+    // Until a probe is counted: one in three is.
+    let uncounted = 0u32
+    loop {
+        let back = 0u64
+        let from = 0u64
+        loop {
+            if uncounted == 0 {
+                probes -= 1
+                if probes == 0 { return (distance, length) }
+                uncounted = 3
+            }
+            uncounted -= 1
+            let next = c.before[place].to_u64()
+            back = at.wrapping_sub(next) & 0xffff
+            if next == 0 || back > reach { return (distance, length) }
+            place = next & MASK
+            from = at - back
+            if std.bytes.load_u16_le(input, from + length - 1) == wanted { break }
+        }
+        // A find starts the count of three again.
+        uncounted = 0
+        if back == 0 { return (distance, length) }
+        if std.bytes.load_u16_le(input, from) != first { continue }
+        let found = same_length(input, at, from, most)
+        if found > length {
+            distance = back
+            length = found
+            if length >= most { return (distance, length) }
+            wanted = std.bytes.load_u16_le(input, at + length - 1)
+        }
+    }
+}
+
+priv fn Deflater.run(mut d: Deflater, input: [u8]) {
+    let chains = Chains { latest: Vec.filled(WINDOW, 0), before: Vec.filled(WINDOW, 0) }
+    let at = 0u64
+    // Bytes the chains know of, and how far back a match may reach.
+    let known = 0u64
+    let reach = 0u64
+    // A match put off by a byte to see whether the next is longer.
+    let kept_length = 0u64
+    let kept_distance = 0u64
+    while at < input.len() {
+        let ahead = std.num.min(at + LONGEST, input.len())
+        for i in std.num.max(known, 2)..ahead {
+            let from = i - 2
+            let hash = (input[from].to_u64() << 10 ^ input[from + 1].to_u64() << 5 ^ input[i].to_u64()) & MASK
+            chains.before[from & MASK] = chains.latest[hash]
+            chains.latest[hash] = from.to_u16()
+        }
+        known = ahead
+        let most = ahead - at
+        reach = std.num.min(WINDOW - most, reach)
+        let (distance, length) = chains.find(input, at, reach, most, if kept_length != 0 { kept_length } else { 2 })
+        if (length == 3 && distance >= 8192) || (at & MASK) == distance {
+            distance = 0
+            length = 0
+        }
+        let moved = 1u64
+        if kept_length != 0 && length <= kept_length {
+            d.match_of(kept_length, kept_distance)
+            moved = kept_length - 1
+            kept_length = 0
+        } else {
+            if kept_length != 0 { d.literal(input[at - 1]) }
+            if distance == 0 {
+                d.literal(input[at])
+                kept_length = 0
+            } else if length >= GOOD {
+                d.match_of(length, distance)
+                moved = length
+                kept_length = 0
+            } else {
+                kept_length = length
+                kept_distance = distance
+            }
+        }
+        at += moved
+        reach = std.num.min(reach + moved, WINDOW)
+        let fat = d.covers > 31 * 1024 && d.filled * 115 >> 7 >= d.covers
+        if d.filled > CODE_BUFFER - 8 || fat { d.end_block(input, at, reach, false) }
+    }
+    d.end_block(input, at, reach, true)
+    d.pad()
+}
+
+priv fn Deflater.new() -> Deflater { Deflater { literals: Codes.of(288), distances: Codes.of(32) } }
+
+/// `bytes` deflated.
+pub fn deflate(bytes: [u8]) -> Vec<u8> {
+    let d = Deflater.new()
+    d.run(bytes)
+    d.out
+}
+
+/// `bytes` deflated in a zlib wrapper, as PNG keeps them.
+pub fn zlib(bytes: [u8]) -> Vec<u8> {
+    let d = Deflater.new()
+    d.out.push_byte(0x78)
+    d.out.push_byte(0xda)
+    d.run(bytes)
+    d.out.push_u32_be(std.compress.deflate.adler32(bytes))
+    d.out
+}
+
+/// Inflating takes whatever comes out.
+priv const ANY_SIZE: std.compress.deflate.Options =
+    std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX }
+
+/// What [[deflate]] made its bytes from.
+pub fn inflate(bytes: [u8]) -> Vec<u8> fails { Unreadable } {
+    try {
+        std.compress.deflate.inflate(bytes, ANY_SIZE)?
+    } catch {
+        e => fail Unreadable { why: "bad compressed data ($e)" }
+    }
+}

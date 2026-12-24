@@ -1,0 +1,197 @@
+/// What audio costs, the work of `crates/audio/benches/mix.rs`: the mixer (48 voices placed in space, every
+/// one moving, the reverb and the world filter on), the director (300 voices, 48 mixed: with lines only, and
+/// in a roofed street of walls where the ways round are found), making sounds, and naming events.
+namespace ig.audio
+
+priv const MADE: str = r#"{ "length": 1.0, "loop": 0.2, "layers": [
+    { "source": { "noise": "pink" }, "filter": { "lowpass": 3000 } },
+    { "source": { "crackle": { "rate": 40 } }, "filter": { "highpass": 900 } },
+    { "source": { "tone": { "wave": "saw", "freq": [90, 140] } }, "filter": { "lowpass": 800 }, "gain": 0.3 },
+    { "source": { "bubbles": { "rate": 10, "freq": [300, 900] } }, "gain": 0.4 } ] }"#
+
+priv const PLAYED: str = r#"{ "buses": { "effects": {} },
+    "sounds": { "a": { "recipe": "r", "bus": "effects", "far": 80, "variants": 4, "loop": true } },
+    "recipes": { "r": { "length": 1.0, "loop": 0.2, "layers": [ { "source": { "noise": "white" } } ] } } }"#
+
+priv fn made() -> Recipe fails { std.json.Bad } { std.json.decode(MADE)? }
+
+/// A second of a four-layer recipe.
+pub fn bench_synth(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(recipe) = try made() else { return 0 }
+    let seed: u64 = 0
+    while b.step() {
+        seed += 1
+        let _ = recipe.render(seed, 48_000.0).data.len().black_box()
+    }
+    seed
+}
+
+priv fn moving(i: u32, t: f32) -> Params {
+    let a = t * 0.7 + i.to_f32()
+    let (s, c) = ig.math.sin_cos(a)
+    Params {
+        rate: 0.9 + 0.2 * (ig.math.sin(i.to_f32() * 0.37 + t) * 0.5 + 0.5),
+        gain: [0.05 + 0.05 * c.abs(), 0.05 + 0.05 * s.abs()],
+        delay: [0.0003 * (1.0 + c), 0.0003 * (1.0 + s)],
+        cutoff: [3_000.0 + 2_000.0 * c, 3_000.0 + 2_000.0 * s],
+        send: 0.3,
+    }
+}
+
+/// A sixtieth of a second of the mixer (16.7 ms of sound).
+pub fn bench_mixer(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(recipe) = try made() else { return 0 }
+    let mixer = Mixer.new(48_000.0)
+    for id in 0..8 { mixer.load(id.to_u32(), recipe.render(id, 48_000.0)) }
+    let c = Commands {}
+    c.reverb(Space { decay: 1.6, damping: 0.4, wet: 0.3 })
+    c.world(6_000.0, 1.0)
+    for i in 0..48 {
+        let (slot, flags, offset) = (i.to_u32(), Commands.LOOP | Commands.SPATIAL, (i * 997 % 48_000).to_f32())
+        c.play(slot, slot % 8, 0, flags, offset, 0.0, moving(slot, 0.0))
+    }
+    mixer.apply(c.words)
+    let (left, right) = (Vec.filled(800, 0.0f32), Vec.filled(800, 0.0f32))
+    let frames: u64 = 0
+    while b.step() {
+        c.clear()
+        for i in 0..48 { c.set(i.to_u32(), moving(i.to_u32(), frames.to_f32() / 60.0)) }
+        mixer.apply(c.words)
+        mixer.render(mut left, mut right)
+        let _ = left[0].black_box()
+        frames += 1
+    }
+    frames
+}
+
+priv fn banked(text: str) -> Bank fails { std.json.Bad, Error } { Bank.new(Library.parse(text)?, Map.new())? }
+
+priv fn followed() -> Audio fails { std.json.Bad, Error } {
+    let a = Audio.new(banked(PLAYED)?, 48_000.0, Settings { voices: 48, most: 300 })
+    for id in 0..4 { a.loaded(id.to_u32(), 48_000, 48_000.0) }
+    a
+}
+
+/// Walls between what is far apart along x.
+priv struct Far {}
+
+impl Surroundings for Far {
+    fn line(mut _w: Far, a: ig.math.Vec3, b: ig.math.Vec3) -> f32 { if (a.x - b.x).abs() > 30.0 { 1.0 } else { 0.0 } }
+}
+
+/// A frame of the director holding 300 voices.
+pub fn bench_director(mut b: std.perf.Bencher) -> u64 {
+    let director: Option<Audio> = try followed()
+    let .Some(a) = move director else { return 0 }
+    let walls = Far {}
+    let frames: u64 = 0
+    while b.step() {
+        let t = frames.to_f32() / 60.0
+        a.listen(Listener { position: ig.math.vec3(ig.math.sin(t) * 10.0, 1.7, ig.math.cos(t) * 10.0) })
+        for k in 0..300 {
+            let (s, c) = ig.math.sin_cos(k.to_f32() * 0.618 + t * 0.2)
+            let out = 5.0 + k.to_f32() * 0.25
+            let at = ig.math.vec3(c * out, 1.0, s * out)
+            a.hold(k, SoundId { index: 0 }, Emit { at: .Some(at), velocity: ig.math.vec3(s, 0.0, -c) })
+        }
+        a.update(1.0 / 60.0, mut walls)
+        let _ = a.take_commands().len().black_box()
+        frames += 1
+    }
+    frames
+}
+
+/// A roofed street of walls across it, each with a doorway: boxes.
+priv struct Street { boxes: Vec<ig.math.Aabb> = [], doors: Vec<Opening> = [] }
+
+priv fn span(x: f32, y: f32, z: f32, x1: f32, y1: f32, z1: f32) -> ig.math.Aabb {
+    ig.math.Aabb { min: ig.math.vec3(x, y, z), max: ig.math.vec3(x1, y1, z1) }
+}
+
+/// Where along `o + t·d` (`t` in `near..far`) the ray first enters `b`.
+priv fn crosses(b: ig.math.Aabb, o: ig.math.Vec3, d: ig.math.Vec3, near: f32, far: f32) -> Option<f32> {
+    let (low, high) = (near, far)
+    let from: [f32; 3] = [o.x, o.y, o.z]
+    let along: [f32; 3] = [d.x, d.y, d.z]
+    let least: [f32; 3] = [b.min.x, b.min.y, b.min.z]
+    let most: [f32; 3] = [b.max.x, b.max.y, b.max.z]
+    for k in 0..3 {
+        if along[k].abs() < 1e-9 {
+            if from[k] < least[k] || from[k] > most[k] { return .None }
+            continue
+        }
+        let p = (least[k] - from[k]) / along[k]
+        let q = (most[k] - from[k]) / along[k]
+        low = low.max(p.min(q))
+        high = high.min(p.max(q))
+        if low > high { return .None }
+    }
+    .Some(low)
+}
+
+impl Surroundings for Street {
+    fn line(mut w: Street, from: ig.math.Vec3, to: ig.math.Vec3) -> f32 {
+        let d = to.sub(from)
+        for b in w.boxes { if crosses(b, from, d, 1e-3, 1.0 - 1e-3) is .Some(_) { return 1.0 } }
+        0.0
+    }
+    fn ray(mut w: Street, from: ig.math.Vec3, direction: ig.math.Vec3, reach: f32) -> Option<f32> {
+        let nearest: f32 = std.f32.INFINITY
+        for b in w.boxes { if crosses(b, from, direction, 0.0, reach) is .Some(t) { nearest = nearest.min(t) } }
+        if nearest < std.f32.INFINITY { .Some(nearest) } else { .None }
+    }
+    fn openings(mut w: Street, _around: ig.math.Vec3, _reach: f32, each: Opening -> ()) { for o in w.doors { each(o) } }
+}
+
+/// A frame of the director holding 300 voices on both sides of a street's walls, the listener walking along
+/// it.
+pub fn bench_ways(mut b: std.perf.Bencher) -> u64 {
+    let w = Street { boxes: [span(-60.0, 2.0, -60.0, 60.0, 3.0, 60.0)] }
+    for k in 0..10 {
+        let z = -30.0 + k.to_f32() * 6.0
+        w.boxes.push(span(-60.0, -2.0, z, -1.0, 2.0, z + 0.4))
+        w.boxes.push(span(1.0, -2.0, z, 60.0, 2.0, z + 0.4))
+        w.doors.push(Opening { hole: span(-1.0, -2.0, z, 1.0, 2.0, z + 0.4) })
+    }
+    let director: Option<Audio> = try followed()
+    let .Some(a) = move director else { return 0 }
+    let frames: u64 = 0
+    while b.step() {
+        let t = frames.to_f32() / 60.0
+        a.listen(Listener { position: ig.math.vec3(ig.math.sin(t * 0.4) * 6.0, 0.0, ig.math.sin(t * 0.25) * 20.0) })
+        for k in 0..300 {
+            let at = ig.math.vec3(ig.math.cos(k.to_f32() * 0.618 + t * 0.1) * 25.0, 0.0, -28.0 + (k % 56).to_f32())
+            a.hold(k, SoundId { index: 0 }, Emit { at: .Some(at) })
+        }
+        a.update(1.0 / 60.0, mut w)
+        let _ = a.take_commands().len().black_box()
+        frames += 1
+    }
+    frames
+}
+
+priv fn never(_name: str) -> bool { false }
+
+/// A frame of 200 shots in the air each naming its flight by a chain of names, in a bank of 900 events.
+pub fn bench_naming(mut b: std.perf.Bencher) -> u64 {
+    let events = ""
+    for s in 0..300 {
+        events.push("\"shot.skill-$s.launch\": \"a\", \"shot.skill-$s.hit\": \"a\", ")
+        if s % 3 == 0 { events.push("\"shot.skill-$s.fly\": \"a\", ") }
+    }
+    events.push("\"shot.fire.fly\": \"a\", \"shot.water.fly\": \"a\"")
+    let library = PLAYED.replace("\"sounds\"", "\"events\": {$events}, \"sounds\"")
+    let made: Option<Bank> = try banked(library)
+    let .Some(bank) = move made else { return 0 }
+    let skills = Vec.from_fn(200) { k => "skill-${k * 7 % 300}" }
+    let elements: [view str; 3] = ["fire", "water", "stone"]
+    let found: u64 = 0
+    while b.step() {
+        for k in 0..200 {
+            let chain = Chain.of(["shot", skills[k], "fly"])
+            if k % 5 == 0 { chain = chain.or(["shot", "wolf", "fly"]) }
+            if bank.resolve(chain.or(["shot", elements[k % 3], "fly"]), never).event() is .Some(_) { found += 1 }
+        }
+    }
+    found
+}

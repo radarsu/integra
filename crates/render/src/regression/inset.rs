@@ -117,3 +117,41 @@ fn an_inset_is_transparent_round_what_it_draws_and_changes_nothing_else() {
     with.release_inset(inset);
     assert!(with.take_errors().is_empty(), "{:?}", with.take_errors());
 }
+
+/// An inset is lit by what its frame asks: a panorama the renderer's own picture is under
+/// ([`Renderer::set_sky_panorama`]), put up, changed or taken down between two of the inset's
+/// frames, changes nothing it draws, and the inset nothing of the panorama's picture.
+#[test]
+fn an_inset_is_not_lit_by_the_panorama_of_the_renderers_picture() {
+    let Some(mut renderer) = renderer(32) else { return };
+    if renderer.tier() < Tier::High {
+        return;
+    }
+    renderer.capture_errors();
+    let red = (16 << 27) | 256;
+    let blue = (16 << 27) | (256 << 18);
+    let subject = boxes();
+    let scene = Frame { boxes: &subject, lighting: Lighting::studio(), ..frame(&[]) };
+    let mut inset = renderer.inset_image(32, 32);
+    let drawn = |renderer: &mut Renderer, inset: &mut Inset| {
+        renderer.render_inset(inset, &scene).expect("the inset draws");
+        renderer.read_inset(inset).expect("the inset reads back")
+    };
+    let alone = drawn(&mut renderer, &mut inset);
+    renderer.set_sky_panorama(1, 1, &[red]).expect("a panorama");
+    let under_red = drawn(&mut renderer, &mut inset);
+    write_images("INTEGRA_INSET_IMAGES", &[("alone", &alone), ("under_red", &under_red)], 32, 32);
+    assert!(under_red == alone, "lit by the panorama: {}", mean_difference(&under_red, &alone));
+    // One made under it, too; and the renderer's own picture keeps its panorama.
+    let world = renderer.render_image(&scene).expect("draws");
+    let mut later = renderer.inset_image(32, 32);
+    assert!(drawn(&mut renderer, &mut later) == alone, "made under a panorama, lit by it");
+    assert!(renderer.render_image(&scene).expect("draws") == world, "the panorama is the renderer's still");
+    renderer.set_sky_panorama(1, 1, &[blue]).expect("another");
+    assert!(drawn(&mut renderer, &mut inset) == alone, "lit by the panorama put in its place");
+    renderer.clear_sky_panorama();
+    assert!(drawn(&mut renderer, &mut inset) == alone && drawn(&mut renderer, &mut later) == alone);
+    renderer.release_inset(inset);
+    renderer.release_inset(later);
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}

@@ -1,0 +1,152 @@
+/// Pictures as something to fill with: images, tiles and layers, looked up in floats between their pixels
+/// (tiny-skia's `highp` pipeline, a pixel's four channels at a time).
+namespace ig.model.vector
+
+/// What a point between pixels takes its colour from.
+@derive(Copy, Eq, Show)
+pub enum Quality {
+    /// The pixel it lies in.
+    Nearest
+    /// The four around it.
+    Bilinear
+    /// The sixteen around it (Mitchell's cubic).
+    Bicubic
+}
+
+/// How a canvas is filled with.
+@derive(Copy)
+pub struct Texture {
+    pub quality: Quality = Quality.Bicubic
+    /// Over and over; otherwise its edge pixels go on beyond it.
+    pub repeats: bool = false
+    pub opacity: f32 = 1.0
+    /// From its pixels to where the path is given.
+    pub transform: Affine = Affine {}
+}
+
+/// A texture ready to be asked for its colours.
+struct Sampler {
+    /// From the picture's pixels to its own.
+    back: Affine
+    quality: Quality
+    repeats: bool
+    width: u32
+    height: u32
+    /// Where it is upright: what the columns from `first` on are made of.
+    columns: Vec<Taps> = []
+    first: u32 = 0
+}
+
+/// The pixels along one axis that a point is mixed from, and how much of each.
+@derive(Copy)
+struct Taps { at: [u32; 4] = [0; 4], by: [f32; 4] = [0.0; 4] }
+
+priv const BYTE: f32 = 1.0 / 255.0
+
+/// `transform` from where the path is given to the picture; none where it has no way back.
+fn Texture.sampler(t: Texture, image: Canvas, transform: Affine) -> Option<Sampler> {
+    let back = transform.then_after(t.transform).inverse() ?? return .None
+    let quality = if back.is_identity() || back.is_translation() { Quality.Nearest } else { t.quality }
+    .Some(Sampler { back, quality, repeats: t.repeats, width: image.width, height: image.height })
+}
+
+/// With the columns `first` to `last` worked out once for all rows, where they are the same in each.
+fn Sampler.prepared(s: Sampler, first: u32, last: u32) -> Sampler {
+    let out = s.clone()
+    if s.back.skews() { return out }
+    out.first = first
+    out.columns = Vec.from_fn((last - first).to_u64(), { i =>
+        s.taps(((first + i.to_u32()).to_f32() + 0.5) * s.back.sx + s.back.tx, s.width)
+    })
+    out
+}
+
+@inline
+priv fn Sampler.count(s: Sampler) -> u64 {
+    match s.quality { .Nearest => 1, .Bilinear => 2, .Bicubic => 4 }
+}
+
+/// What the point `v` on an axis of `size` pixels is mixed from.
+priv fn Sampler.taps(s: Sampler, v: f32, size: u32) -> Taps {
+    let out = Taps {}
+    let at = v
+    if s.quality is .Nearest { out.by[0] = 1.0 } else {
+        let half = v + 0.5
+        let part = half - half.floor()
+        if s.quality is .Bilinear {
+            out.by = [1.0 - part, part, 0.0, 0.0]
+            at = v + -0.5
+        } else {
+            out.by = [far_share(1.0 - part), near_share(1.0 - part), near_share(part), far_share(part)]
+            at = v + -1.5
+        }
+    }
+    let limit = size.to_f32()
+    let per = 1.0 / limit
+    let most = std.f32.from_bits(limit.to_bits() - 1)
+    for i in 0..s.count() {
+        let tiled = if s.repeats { at - (at * per).floor() * limit } else { at }
+        out.at[i] = (if tiled > 0.0 { if tiled < most { tiled } else { most } } else { 0.0 }).to_u32()
+        at += 1.0
+    }
+    out
+}
+
+@inline
+priv fn near_share(t: f32) -> f32 {
+    t * (t * ((-21.0f32 / 18.0) * t + 27.0f32 / 18.0) + 9.0f32 / 18.0) + 1.0f32 / 18.0
+}
+
+@inline priv fn far_share(t: f32) -> f32 { (t * t) * ((7.0f32 / 18.0) * t + -6.0f32 / 18.0) }
+
+/// The colours of `out.len()` pixels from `(x, y)` on, premultiplied, 0 to 1.
+fn Sampler.row(s: Sampler, image: Canvas, x: u32, y: u32, mut out: [simd<f32, 4>]) {
+    let m = s.back
+    let py = y.to_f32() + 0.5
+    if !m.skews() {
+        let down = s.taps(py * m.sy + m.ty, s.height)
+        let from = (x - s.first).to_u64()
+        for i in 0..out.len() { out[i] = s.mixed(image, s.columns[from + i], down) }
+        return
+    }
+    for i in 0..out.len() {
+        let px = (x + i.to_u32()).to_f32() + 0.5
+        let across = s.taps(px * m.sx + (py * m.kx + m.tx), s.width)
+        out[i] = s.mixed(image, across, s.taps(px * m.ky + (py * m.sy + m.ty), s.height))
+    }
+}
+
+@inline(always)
+priv fn Sampler.mixed(s: Sampler, image: Canvas, across: Taps, down: Taps) -> simd<f32, 4> {
+    let n = s.count()
+    let sum = std.simd.f32x4.splat(0.0)
+    for j in 0..n {
+        let line = down.at[j].to_u64() * s.width.to_u64()
+        for i in 0..n {
+            let by = std.simd.f32x4.splat(across.by[i] * down.by[j])
+            sum = by * image.load((line + across.at[i].to_u64()) * 4) + sum
+        }
+    }
+    if !(s.quality is .Bicubic) { return sum }
+    std.simd.f32x4.min(std.simd.f32x4.max(sum, std.simd.f32x4.splat(0.0)), std.simd.f32x4.splat(1.0))
+}
+
+/// The pixel whose bytes start at `at`, 0 to 1.
+@inline(always)
+fn Canvas.load(c: Canvas, at: u64) -> simd<f32, 4> {
+    let p = c.pixels[at..at + 4]
+    std.simd.f32x4.from_array([p[0].to_f32(), p[1].to_f32(), p[2].to_f32(), p[3].to_f32()]) * std.simd.f32x4.splat(BYTE)
+}
+
+/// To the nearest of 255 steps, a half to the even one.
+@inline(always)
+fn Canvas.store(mut c: Canvas, at: u64, color: simd<f32, 4>) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let kept = std.simd.f32x4.min(std.simd.f32x4.max(color, zero), one)
+    // Added to this, a number has no bits left for its fraction.
+    let whole = std.simd.f32x4.splat(12_582_912.0)
+    let v = std.simd.f32x4.to_array(kept * std.simd.f32x4.splat(255.0) + whole - whole)
+    let p = c.pixels.slice_mut(at, at + 4)
+    for i in 0u64..4 { p[i] = v[i].to_u8() }
+}

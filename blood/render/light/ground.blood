@@ -1,0 +1,359 @@
+/// The map's ground worked out once (`High`, `Settings.ground_cache`; land_bake.wgsl, land.wgsl): its colours, its
+/// relief and its normals, which cost a lattice of noise a pixel, are baked into tiles of texels round the camera, and
+/// the scene reads them.
+///
+/// The tiles are levels, each twice as coarse as the one before. Each holds the texels of a window that follows the
+/// eye, wrapped round its texture, so a step bakes only the strips it uncovers. A frame bakes no more than `BUDGET`
+/// texels, the coarsest level first: until a texel is there the scene reads a coarser one, or works it out itself.
+namespace ig.render
+
+/// The finest level's texel, metres. Must match land.wgsl, as the next four.
+priv const LAND_TEXEL: f32 = 0.01
+priv const NEAR_LEVELS: u64 = 3
+priv const LAND_LEVELS: u64 = 9
+/// Texels a side of the windows, of the near levels and of the far ones.
+priv const NEAR_SIDE: i32 = 2048
+priv const FAR_SIDE: i32 = 1024
+/// A window moves by so many of its texels at once.
+priv const LAND_STEP: i32 = 32
+/// The most texels a frame bakes.
+priv const LAND_BUDGET: i64 = 1048576
+/// A level's window grows on four sides at most.
+priv const LAND_RECTS: u64 = 36
+priv const LAND_STRIDE: u64 = 256
+
+/// A map's ground as a grid of samples, for `GroundCache.upload`.
+pub struct Land {
+    /// The first sample's place (world x, z), and how far apart they are, metres.
+    origin: ig.math.Vec2
+    cell: f32
+    /// Samples along x and z, and them, a row along x after another.
+    across: u32
+    deep: u32
+    samples: Vec<LandSample>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LandId { priv index: u64 }
+
+/// The ground at a grid point.
+@derive(Copy, Eq, ig.gpu.Packed)
+pub struct LandSample {
+    height: f32
+    /// Octahedral.
+    priv normal: u32
+    priv color: u32
+    /// Three values of -2..2, ten bits each.
+    priv params: u32
+}
+
+/// `params` are what the ground's shader takes for the surface there (land.wgsl).
+pub fn LandSample.new(height: f32, normal: ig.math.Vec3, color: ig.math.Vec3, params: ig.math.Vec3) -> LandSample {
+    let n = octahedral_snorm(normal)
+    LandSample {
+        height, normal: n[0].to_u32() | n[1].to_u32() << 16
+        color: nearest_code(color.x) | nearest_code(color.y) << 8 | nearest_code(color.z) << 16
+        params: land_code(params.x) | land_code(params.y) << 10 | land_code(params.z) << 20
+    }
+}
+
+priv fn land_code(v: f32) -> u32 { ((v.clamp(-2.0, 2.0) + 2.0) * 255.75).round().to_u32() }
+
+/// Texels of a level, from the first up to the second.
+@derive(Copy, Eq, Show)
+pub struct LandRect { x0: i32 = 0, z0: i32 = 0, x1: i32 = 0, z1: i32 = 0 }
+
+pub fn LandRect.width(r: LandRect) -> i32 { r.x1 - r.x0 }
+pub fn LandRect.depth(r: LandRect) -> i32 { r.z1 - r.z0 }
+pub fn LandRect.is_empty(r: LandRect) -> bool { r.width() <= 0 || r.depth() <= 0 }
+pub fn LandRect.meet(a: LandRect, b: LandRect) -> LandRect {
+    LandRect {
+        x0: std.num.max(a.x0, b.x0), z0: std.num.max(a.z0, b.z0), x1: std.num.min(a.x1, b.x1)
+        z1: std.num.min(a.z1, b.z1)
+    }
+}
+
+/// The window of `side` texels round `x`, `z` (in texels).
+pub fn land_window(x: f32, z: f32, side: i32) -> LandRect {
+    let step = LAND_STEP.to_f32()
+    let x0 = (x / step).round().to_i32() * LAND_STEP - side / 2
+    let z0 = (z / step).round().to_i32() * LAND_STEP - side / 2
+    LandRect { x0, z0, x1: x0 + side, z1: z0 + side }
+}
+
+/// Texels of `level` to bake.
+@derive(Copy, Eq, Show)
+pub struct LandWork { level: u64, rect: LandRect }
+
+/// Takes what is `baked` of a level towards `window`: what has left it is dropped, and strips are added on each side,
+/// as many lines as `budget` texels allow, into `work`.
+pub fn advance_land(
+    mut baked: LandRect, window: LandRect, mut budget: i64, level: u64, mut work: Vec<LandWork>,
+) {
+    baked = baked.meet(window)
+    if baked.is_empty() {
+        let middle = (window.x0 + window.x1) / 2
+        baked = LandRect { x0: middle, x1: middle, ..window }
+    }
+    let north = lines_within(baked.z0 - window.z0, baked.width(), mut budget)
+    if north > 0 {
+        baked.z0 -= north
+        work.push(.{ level, rect: LandRect { z1: baked.z0 + north, ..baked } })
+    }
+    let south = lines_within(window.z1 - baked.z1, baked.width(), mut budget)
+    if south > 0 {
+        baked.z1 += south
+        work.push(.{ level, rect: LandRect { z0: baked.z1 - south, ..baked } })
+    }
+    let west = lines_within(baked.x0 - window.x0, baked.depth(), mut budget)
+    if west > 0 {
+        baked.x0 -= west
+        work.push(.{ level, rect: LandRect { x1: baked.x0 + west, ..baked } })
+    }
+    let east = lines_within(window.x1 - baked.x1, baked.depth(), mut budget)
+    if east > 0 {
+        baked.x1 += east
+        work.push(.{ level, rect: LandRect { x0: baked.x1 - east, ..baked } })
+    }
+}
+
+/// How many of the `missing` lines of `across` texels the budget pays for, taken from it.
+priv fn lines_within(missing: i32, across: i32, mut budget: i64) -> i32 {
+    if missing <= 0 || across <= 0 { return 0 }
+    let lines = std.num.min(missing.to_i64(), budget / across.to_i64())
+    budget -= lines * across.to_i64()
+    lines.to_i32()
+}
+
+priv fn land_side(level: u64) -> i32 { if level < NEAR_LEVELS { NEAR_SIDE } else { FAR_SIDE } }
+priv fn land_texel(level: u64) -> f32 { LAND_TEXEL * (1u32 << level.to_u32()).to_f32() }
+
+/// One rectangle's bake (`Bake` in land_bake.wgsl).
+@derive(Copy, ig.gpu.Packed)
+priv struct LandBake {
+    origin: ig.math.Vec2
+    per_cell: f32
+    texel: f32
+    samples: [u32; 2]
+    first: [i32; 2]
+    size: [u32; 2]
+    layer: u32
+    mask: i32
+}
+
+pub struct GroundCache {
+    /// Group 1 of what draws the ground, at `High`.
+    group: Option<ig.gpu.BindGroup> = .None
+    priv lands: Vec<Option<HeldLand>> = []
+    /// Where what is read of each level lies in the world.
+    priv windows: UniformBuffer
+    priv rects: UniformBuffer
+    priv sampler: ig.gpu.Sampler
+    priv drawn: Option<LandId> = .None
+    /// While a land is baked; what is read is a texel each otherwise.
+    priv baker: Option<LandBaker> = .None
+    priv baked: [LandRect; 9] = [LandRect {}; 9]
+    priv work: Vec<LandWork> = []
+    priv held: Held = Held {}
+}
+
+/// Its samples stay on the CPU's side: they are sent again when it is drawn again, or on another device.
+priv struct HeldLand { land: Land }
+
+@derive(Copy)
+priv struct LandBaker {
+    origin: ig.math.Vec2
+    cell: f32
+    across: u32
+    deep: u32
+    /// Bakes the near levels, and the far.
+    groups: [ig.gpu.BindGroup; 2]
+    /// The lattice the noise is made from, and the view it is of.
+    lattice: Option<(ig.gpu.TextureView, ig.gpu.BindGroup)> = .None
+}
+
+pub fn GroundCache.new(mut core: Core) -> GroundCache {
+    let windows = UniformBuffer.new(mut core, "land", LAND_LEVELS * 16)
+    let rects = UniformBuffer.new(mut core, "land bakes", LAND_STRIDE * LAND_RECTS)
+    let sampler = core.gpu.create_sampler(.{
+        label: "land", address_u: .Repeat, address_v: .Repeat, mag: .Linear, min: .Linear
+    })
+    let g = GroundCache { windows, rects, sampler }
+    if core.is_high() { let _ = g.make_layers(mut core, [1, 1], [2, 2]) }
+    g
+}
+
+/// The levels' textures, `sides` texels a side and `layers` levels, near and far, and what reads them; their views.
+priv fn GroundCache.make_layers(
+    mut g: GroundCache, mut core: Core, sides: [u32; 2], layers: [u32; 2],
+) -> [ig.gpu.TextureView; 4] {
+    let views: Vec<ig.gpu.TextureView> = []
+    let entries: Vec<ig.gpu.BindEntry> = [buffer_at(0, g.windows.buffer)]
+    for i: u64 in 0..4 {
+        let texture = core.gpu.create_texture(.{
+            label: if i % 2 == 0 { "land base" } else { "land form" }, width: sides[i / 2], height: sides[i / 2]
+            layers: layers[i / 2], format: BAKED_FORMAT
+            usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.STORAGE_BINDING
+        })
+        g.held.textures.push(texture)
+        views.push(g.held.view(mut core, texture, .{ dimension: .Some(.D2Array) }))
+        entries.push(view_at(1 + i.to_u32(), views[i]))
+    }
+    entries.push(sampler_of(5, g.sampler))
+    g.group = .Some(g.held.group(mut core, "land", .Land, entries))
+    [views[0], views[1], views[2], views[3]]
+}
+
+/// Keeps `land`, to be drawn by `draw`; none below `High`.
+pub fn GroundCache.upload(mut g: GroundCache, move land: Land) -> Option<LandId>
+    requires land.samples.len() == land.across.to_u64() * land.deep.to_u64() && land.across > 1 && land.deep > 1
+        && land.cell > 0.0 {
+    if g.group is .None { return .None }
+    g.lands.push(.Some(HeldLand { land }))
+    .Some(LandId { index: g.lands.len() - 1 })
+}
+
+/// The land the frames from now on are over.
+pub fn GroundCache.draw(mut g: GroundCache, mut core: Core, land: Option<LandId>) {
+    if g.group is .None || g.drawn == land { return }
+    g.let_go(mut core)
+    g.drawn = land
+}
+
+pub fn GroundCache.remove(mut g: GroundCache, mut core: Core, land: LandId) {
+    if land.index >= g.lands.len() { return }
+    if g.drawn == .Some(land) { g.draw(mut core, .None) }
+    g.lands[land.index] = .None
+}
+
+/// Takes the lands of `lost`, whose device is gone, and what was drawn of them.
+pub fn GroundCache.take_over(mut g: GroundCache, move lost: GroundCache) requires g.lands.is_empty() {
+    if g.group is .None { return }
+    g.drawn = lost.drawn
+    std.mem.swap(mut g.lands, mut lost.lands)
+}
+
+/// Frees what a baked land takes.
+priv fn GroundCache.let_go(mut g: GroundCache, mut core: Core) {
+    g.baked = [LandRect {}; 9]
+    if g.baker is .None { return }
+    g.baker = .None
+    g.held.release(mut core)
+    let _ = g.make_layers(mut core, [1, 1], [2, 2])
+}
+
+/// Sends the drawn land's samples and makes room for its levels.
+priv fn GroundCache.start(mut g: GroundCache, mut core: Core, id: LandId) {
+    g.held.release(mut core)
+    let far = (LAND_LEVELS - NEAR_LEVELS).to_u32()
+    let views = g.make_layers(
+        mut core, [NEAR_SIDE.to_u32(), FAR_SIDE.to_u32()], [NEAR_LEVELS.to_u32(), far]
+    )
+    if g.lands[id.index] is .Some(held) {
+        let land = held.land
+        let samples = core.buffer_of("land samples", ig.gpu.BufferUsage.STORAGE, land.samples)
+        let rect: ig.gpu.BindEntry = .{
+            binding: 0, resource: g.rects.buffer.range(0, ig.gpu.Packed.size<LandBake>())
+        }
+        let _ = g.held.buffer(samples)
+        g.baker = .Some(LandBaker {
+            origin: land.origin, cell: land.cell, across: land.across, deep: land.deep
+            groups: [
+                g.held.group(mut core, "land bake", .LandBake, [
+                    rect, buffer_at(1, samples), view_at(2, views[0]), view_at(3, views[1])
+                ])
+                g.held.group(mut core, "land bake", .LandBake, [
+                    rect, buffer_at(1, samples), view_at(2, views[2]), view_at(3, views[3])
+                ])
+            ]
+        })
+    }
+}
+
+/// Decides what is baked for a frame seen from `eye`, and what may be read of it: nothing for a `still`, which must
+/// not depend on the frames before it. Whether `group` is another one now.
+pub fn GroundCache.prepare(mut g: GroundCache, mut core: Core, eye: ig.math.Vec3, still: bool) -> bool {
+    let before = g.group ?? return false
+    g.work.clear()
+    let shown: Option<LandId> = .None
+    if core.switches.ground_cache && g.drawn is .Some(id) {
+        if id.index < g.lands.len() && g.lands[id.index] is .Some(_) { shown = .Some(id) }
+    }
+    if shown is .Some(id) && g.baker is .None && !still { g.start(mut core, id) }
+    if shown is .None { g.let_go(mut core) }
+    let readable: [ig.math.Vec4; 9] = [vec4(1.0, 1.0, 0.0, 0.0); 9]
+    if g.baker is .Some(baker) && !still {
+        let budget = LAND_BUDGET
+        for back in 0..LAND_LEVELS {
+            let level = LAND_LEVELS - 1 - back
+            let t = land_texel(level)
+            let window = land_window(eye.x / t, eye.z / t, land_side(level))
+            advance_land(mut g.baked[level], window, mut budget, level, mut g.work)
+        }
+        g.send_work(mut core, baker)
+        let width = (baker.across - 1).to_f32() * baker.cell
+        let depth = (baker.deep - 1).to_f32() * baker.cell
+        for level in 0..LAND_LEVELS {
+            let b = g.baked[level]
+            let t = land_texel(level)
+            // A texel short of what is baked, and of the land: sampling takes in its neighbours.
+            if !b.is_empty() {
+                readable[level] = vec4(
+                    ((b.x0 + 1).to_f32() * t).max(baker.origin.x + t), ((b.z0 + 1).to_f32() * t).max(baker.origin.y + t)
+                    ((b.x1 - 1).to_f32() * t).min(baker.origin.x + width - t)
+                    ((b.z1 - 1).to_f32() * t).min(baker.origin.y + depth - t)
+                )
+            }
+        }
+    }
+    g.windows.write_all(mut core, 0, readable)
+    g.group != .Some(before)
+}
+
+/// This frame bakes nothing: all that is in reach is baked, and was before it.
+pub fn GroundCache.settled(g: GroundCache) -> bool { g.work.is_empty() }
+
+priv fn GroundCache.send_work(mut g: GroundCache, mut core: Core, baker: LandBaker) {
+    if g.work.is_empty() { return }
+    let size = LAND_STRIDE * g.work.len()
+    let to = g.rects.stage(size)
+    for i in 0..g.work.len() {
+        let r = g.work[i].rect
+        let level = g.work[i].level
+        let _ = ig.gpu.Packed.put(LandBake {
+            origin: baker.origin, per_cell: 1.0 / baker.cell, texel: land_texel(level)
+            samples: [baker.across, baker.deep], first: [r.x0, r.z0], size: [r.width().to_u32(), r.depth().to_u32()]
+            layer: (if level < NEAR_LEVELS { level } else { level - NEAR_LEVELS }).to_u32(), mask: land_side(level) - 1
+        }, mut to, i * LAND_STRIDE)
+    }
+    g.rects.send(mut core, 0, size)
+}
+
+/// Bakes it.
+pub fn GroundCache.encode(
+    mut g: GroundCache, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, baked: Baked,
+) {
+    let baker = g.baker ?? return
+    if g.work.is_empty() { return }
+    let known: Option<ig.gpu.BindGroup> = .None
+    if baker.lattice is .Some((view, group)) { if view == baked.view { known = .Some(group) } }
+    let lattice = known ?? g.held.group(mut core, "land lattice", .LandLattice, [view_at(17, baked.view)])
+    g.baker = .Some(LandBaker { lattice: .Some((baked.view, lattice)), ..baker })
+    let kernel = core.kernel(.LandBake)
+    let pass = encoder.compute_pass(.{ label: "ground", timestamps: profiler.pass("ground") })
+    pass.set_pipeline(kernel)
+    pass.set_bind_group(0, lattice)
+    for i in 0..g.work.len() {
+        let w = g.work[i]
+        let group = if w.level < NEAR_LEVELS { baker.groups[0] } else { baker.groups[1] }
+        pass.set_bind_group_at(1, group, [(i * LAND_STRIDE).to_u32()])
+        pass.dispatch(div_up(w.rect.width().to_u32(), 8), div_up(w.rect.depth().to_u32(), 8))
+    }
+    pass.end(mut encoder)
+}
+
+pub fn GroundCache.walk(g: GroundCache, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    g.held.walk(mut walk, gpu, .Tables)
+    walk.buffer(gpu, .Frame, g.windows.buffer)
+    walk.buffer(gpu, .Frame, g.rects.buffer)
+}

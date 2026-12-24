@@ -1,0 +1,100 @@
+/// Views built on as many threads as they warrant: how many, by what they have been costing, what each step of a build
+/// took, and the same bytes from however many.
+namespace ig.host
+
+/// A step whose builds have been measured so: `cost` a task, `longest` the longest of one.
+priv fn costing(cost: u64, longest: u64) -> Site { Site { cost, longest } }
+
+test "a thread is woken for every grain of work beside the longest task" {
+    // Even tasks of a grain each: a thread a task, never more than the pool has.
+    let even = costing(GRAIN, GRAIN)
+    assert helpers_for(even, 4, 8) == 3 && helpers_for(even, 2, 8) == 1 && helpers_for(even, 100, 8) == 7
+    // A tenth of a grain each: a thread for every ten beside the caller's.
+    let light = costing(GRAIN / 10, GRAIN / 10)
+    assert helpers_for(light, 10, 8) == 0 && helpers_for(light, 11, 8) == 1 && helpers_for(light, 45, 8) == 4
+    // One long task beside light ones: the caller runs it in the time anyone would, and the rest is worth less.
+    assert helpers_for(costing(GRAIN * 2, GRAIN * 6), 4, 8) == 2 && helpers_for(costing(GRAIN, GRAIN * 3), 4, 8) == 1
+        && helpers_for(costing(GRAIN, GRAIN * 4), 4, 8) == 0
+    // One task, a pool of one thread, or tasks not measured yet: nobody.
+    assert helpers_for(costing(GRAIN * 9, GRAIN * 9), 1, 8) == 0 && helpers_for(even, 64, 1) == 0
+        && helpers_for(Site {}, 64, 8) == 0
+}
+
+test "what tasks cost is followed up and down" {
+    let s = Site {}
+    measure(mut s, 4, GRAIN * 14, GRAIN * 8)
+    assert s == costing(GRAIN * 14 / 4, GRAIN * 8) && helpers_for(s, 4, 8) == 3
+    for _ in 0u32..40 { measure(mut s, 4, GRAIN / 25, GRAIN / 100) }
+    assert helpers_for(s, 64, 8) == 0 && s.cost < GRAIN / 10
+    for _ in 0u32..20 { measure(mut s, 4, GRAIN * 64, GRAIN * 16) }
+    assert helpers_for(s, 4, 8) == 3
+    let was = s
+    measure(mut s, 0, 0, 0) // A build nobody was due in says nothing.
+    assert s == was
+}
+
+/// The toy's world, each player shown it by a side of its own of two, however little there is to hide.
+priv struct Halves {}
+
+impl ig.kernel.Viewing<ig.toy.Toy> for Halves {
+    fn side(v: Halves, w: ig.kernel.World<ig.toy.Toy>, actor: ig.kernel.ActorId) -> u64 { (actor.raw % 2).to_u64() }
+}
+
+/// What 24 viewers are sent of a few ticks of a world with two givers in it, `cost` being what a view is thought to
+/// cost, each build's account of itself checked.
+priv fn sent(cost: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Clock } fails {
+    ig.kernel.Unordered, ig.kernel.BadStart
+} {
+    let p = pair()?
+    let (v, r) = (Views { views: costing(cost, cost) }, ig.kernel.Replication.new(p.game))
+    let viewers = [ig.kernel.Viewer.new(ig.kernel.ActorId { raw: 1 + i }) for i in 0u32..24]
+    let out: Vec<u8> = []
+    for tick in 1u32..6 {
+        p.submit(tick, [gift(tick, p.taker, 1)])
+        let _ = p.step()
+        let batch = p.a.world.signals.clone()
+        let began = std.sys.Clock.now()
+        let b = v.build(p.game, mut r, Halves {}, mut p.a.world, mut viewers, [batch])
+        let took = std.sys.Clock.now() - began
+        assert tick > 1 || b.helpers == std.num.min(cost * 23 / GRAIN, std.tasks.Tasks.width() - 1)
+        assert b.prepare + b.shared + b.views <= took && b.wait <= b.views
+        // What its threads were on it is what its steps' tasks took, the building one first and nobody twice.
+        let busy: u64 = 0
+        for t in b.threads { busy += t.took }
+        assert busy == b.prepare + b.shared_work + b.work && b.work > 0 && b.shared_work > 0
+        assert b.threads[0].thread == std.perf.thread_id() && b.threads.len() <= std.tasks.Tasks.width()
+        for i in 2..b.threads.len() { assert b.threads[i - 1].thread < b.threads[i].thread }
+        for t in b.threads[1..] { assert t.thread != b.threads[0].thread }
+        for viewer in viewers {
+            out.push_bytes(viewer.snapshot)
+            out.push_bytes(viewer.signals)
+        }
+    }
+    out
+}
+
+test "the bytes are the same whoever cuts them, and every step is accounted for" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let alone = sent(1)?
+        assert alone.len() > 24 * 5 * 100 && sent(GRAIN)? == alone
+    }
+}
+
+test "a viewer not due is no work of a build" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = pair()?
+        let _ = p.step()
+        let (v, r) = (Views {}, ig.kernel.Replication.new(p.game))
+        let viewers = [ig.kernel.Viewer.new(p.giver), ig.kernel.Viewer.new(p.taker)]
+        let _ = v.build(p.game, mut r, Halves {}, mut p.a.world, mut viewers, [])
+        assert viewers[0].spent.took > 0 && viewers[1].spent.took > 0
+        viewers[1].due = false
+        let one = v.build(p.game, mut r, Halves {}, mut p.a.world, mut viewers, [])
+        assert viewers[1].spent == ig.kernel.Spent {} && one.work == viewers[0].spent.took
+        viewers[0].due = false
+        let (none, was) = (v.build(p.game, mut r, Halves {}, mut p.a.world, mut viewers, []), v)
+        assert (none.work, none.shared_work, none.wait, none.helpers) == (0, 0, 0, 0) && none.threads.len() == 1
+        let _ = v.build(p.game, mut r, Halves {}, mut p.a.world, mut viewers, [])
+        assert v == was
+    }
+}

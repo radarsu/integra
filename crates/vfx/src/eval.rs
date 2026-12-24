@@ -654,8 +654,8 @@ fn emit(
         spawned.extend((0..burst as u64).map(|i| (i, layer.start)));
     }
     if !record && rate > 0.0 && spawning_until > layer.start {
-        let from = ((first_alive - layer.start) * rate).floor().max(0.0) as u64;
-        let to = ((spawning_until - layer.start) * rate).floor() as u64;
+        let from = spawned_in(first_alive - layer.start, rate);
+        let to = spawned_in(spawning_until - layer.start, rate);
         // A ceiling on the work: no more than a frame could ever show of it.
         let from = from.max(to.saturating_sub(4096));
         for k in from..=to {
@@ -668,8 +668,8 @@ fn emit(
     }
     if record && let Look::Book { book, frames, looped, ramp, .. } = e.look {
         let rates = if rate > 0.0 && spawning_until > layer.start {
-            let from = ((first_alive - layer.start) * rate).floor().max(0.0) as u64;
-            let to = ((spawning_until - layer.start) * rate).floor() as u64;
+            let from = spawned_in(first_alive - layer.start, rate);
+            let to = spawned_in(spawning_until - layer.start, rate);
             let from = from.max(to.saturating_sub(4096));
             // None alive when it stopped spawning before the oldest that could still be.
             (from <= to).then(|| (to as u32, (to - from + 1) as u32))
@@ -883,7 +883,7 @@ pub(crate) fn draw(e: &Emitter, placed: &Placed, keep: f32, h: &dyn Fn(u64) -> f
                 .with_alpha(thick(alpha))
                 .with_spin(spin)
                 .with_glow(ramp, glow * bright)
-                .with_erosion(e.erosion.at(u))
+                .with_erosion(e.eaten(u))
                 .with_seed(seed)
                 .with_lit(e.lit);
             if let Some(soft) = e.soft {
@@ -1006,6 +1006,12 @@ struct Book {
     ramp: u32,
 }
 
+/// How many `rate` a second has spawned in `seconds`: past what is counted (a formula divided by
+/// next to nothing) no more, all of them just born.
+pub(crate) fn spawned_in(seconds: f32, rate: f32) -> u64 {
+    (seconds * rate).floor().clamp(0.0, 4e9) as u64
+}
+
 /// A number from a seed and a salt, 32 bits of it: an emitter record's own randomness.
 pub(crate) fn seed32(seed: u64, salt: u64) -> u32 {
     let mut x = seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
@@ -1043,7 +1049,7 @@ fn emitter(
         None => {
             let row = std::array::from_fn(|i| {
                 let u = i as f32 / (VFX_ROW - 1) as f32;
-                [e.size.at(u), e.alpha.at(u), e.glow.at(u), e.erosion.at(u)]
+                [e.size.at(u), e.alpha.at(u), e.glow.at(u), e.eaten(u)]
             });
             out.rows.push(row);
             let at = out.rows.len() as u32 - 1;

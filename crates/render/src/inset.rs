@@ -7,8 +7,8 @@
 //! the renderer's own picture is drawn. What a picture keeps from one frame to the next is its
 //! own: an inset has its own targets at its own size, its own sun's shadow atlas (one small
 //! cascade: it shows one figure up close), and its own empty sets of what only the world has
-//! (static meshes and retained box sets, local lights, probes, decals) with their histories
-//! (culling, held cascades, the eye's adaptation, the scene kept for reuse). While an inset is
+//! (static meshes and retained box sets, local lights, probes, decals, a sky panorama) with their
+//! histories (culling, held cascades, the eye's adaptation, the scene kept for reuse). While an inset is
 //! drawn, those are exchanged with the renderer's ([`Renderer::render_inset`]), so drawing it
 //! between two of the renderer's own frames changes nothing the next of them draws.
 //!
@@ -53,7 +53,7 @@ struct Own {
     width: u32,
     height: u32,
     settings: Settings,
-    scene_key: Option<SceneKey>,
+    scene_key: Option<(SceneKey, u32)>,
     shadow_atlas: Tex,
     shadow_cache: Option<shadow_cache::ShadowCache>,
     held_cascades: shadow::Held,
@@ -64,6 +64,8 @@ struct Own {
     decals: decals::Decals,
     decal_buffer: Option<UniformBuffer>,
     sky_harmonics: lighting::SkyHarmonics,
+    /// The world's sky ([`Renderer::set_sky_panorama`]) is no light of an inset's: it has none.
+    panorama: Option<panorama::Panorama>,
     lens: Option<post::LensGpu>,
     profiler: timing::Profiler,
     glancer: Option<glance::Glancer>,
@@ -167,6 +169,7 @@ impl Renderer {
             decals: decals::Decals::new(),
             decal_buffer: high.then(|| UniformBuffer::new(&self.device, "inset decals", decals::BLOCK_BYTES)),
             sky_harmonics: lighting::SkyHarmonics::default(),
+            panorama: None,
             lens: None,
             profiler: timing::Profiler::new(&self.device, &self.queue, self.caps.tier, false),
             glancer: None,
@@ -293,6 +296,9 @@ impl Renderer {
         swap(&mut self.decals, &mut own.decals);
         swap(&mut self.decal_buffer, &mut own.decal_buffer);
         swap(&mut self.sky_harmonics, &mut own.sky_harmonics);
+        if let Some(tables) = &mut self.air {
+            swap(&mut tables.panorama, &mut own.panorama);
+        }
         swap(&mut self.lens, &mut own.lens);
         swap(&mut self.profiler, &mut own.profiler);
         swap(&mut self.glancer, &mut own.glancer);

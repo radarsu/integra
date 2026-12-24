@@ -447,7 +447,9 @@ impl LodSet {
     }
 
     /// It on a new device (keep.rs): its levels' sets made again from what they hold, its GPU
-    /// memory of the picks forgotten.
+    /// memory of the picks forgotten. The CPU's is kept (an instance resting on a boundary stays at
+    /// its level), but it is picked anew: the new renderer's anchor is its own, its moves counted
+    /// from none.
     pub(super) fn on(self, device: &wgpu::Device, queue: &wgpu::Queue, set: &InstanceSet, storage: bool) -> LodSet {
         let subs = self
             .subs
@@ -459,7 +461,7 @@ impl LodSet {
                 made
             })
             .collect();
-        LodSet { state: storage.then(|| state_buffer(device, set.len())), subs, ..self }
+        LodSet { state: storage.then(|| state_buffer(device, set.len())), subs, picked_from: None, ..self }
     }
 
     /// Per level, at most how many of `set`'s instances a pick from any of `eyes` may put there
@@ -582,12 +584,16 @@ impl LodSet {
                     }
                 }
             }
-            self.subs.truncate(n);
+            for sub in self.subs.drain(n.min(self.subs.len())..) {
+                sub.destroy();
+            }
             while self.subs.len() < n {
                 self.subs.push(Sub::new(device, set.local_bounds));
             }
             for (sub, list) in self.subs.iter_mut().zip(&lists) {
-                if !sub.set.holds(list) {
+                // (Other levels may have brought other meshes: culled with their sphere then.)
+                if sub.set.local_bounds != set.local_bounds || !sub.set.holds(list) {
+                    sub.set.local_bounds = set.local_bounds;
                     sub.replace(device, queue, list);
                     written = true;
                 }

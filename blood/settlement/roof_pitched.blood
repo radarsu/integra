@@ -1,0 +1,419 @@
+/// A pitched roof, raised: its slabs, stretch by stretch of its sides' sections and bay by bay, the walls up under them
+/// where it has no slope, and the caps along its ridge and down its hips.
+namespace ig.settlement
+
+/// A ridge's or a hip's cap: how wide it is, how far it stands over the line it covers and reaches into the slabs.
+@derive(Copy)
+priv struct Cap { width: f32, up: f32, down: f32 }
+
+priv const CAP: Cap = Cap { width: 0.36, up: 0.16, down: 0.12 }
+
+/// The corners of a rectangle as the pairs of sides that meet there.
+priv const CORNERS: [(u64, u64); 4] = [(0, 1), (1, 2), (2, 3), (3, 0)]
+
+/// A pitched roof as it is raised: how far up its run its hips stop (past any run where they do not), and which way its
+/// ridge and its bays run.
+@derive(Copy)
+priv struct Raising {
+    b: Builder, wing: RoofWing, shape: RoofShape, materials: RoofMaterials, line: Rect, gable: f32, is_ridge_x: bool,
+    is_bays_x: bool,
+}
+
+/// The slabs laid so far, each with how far it reaches along the bays' axis.
+priv struct LaidSlabs { slabs: Vec<u16>, reach: Vec<(f32, f32)>, is_whole: bool }
+
+/// What something from `low` to `high` along the bays' axis lies on: the slabs it lies over (all of them, for a roof in
+/// one bay).
+priv fn LaidSlabs.under(l: LaidSlabs, low: f32, high: f32) -> Vec<u16> {
+    if l.is_whole { return l.slabs.clone() }
+    let out: Vec<u16> = []
+    for k in 0..l.slabs.len() {
+        let (from, to) = l.reach[k]
+        if ig.terrain.min(high, to) - ig.terrain.max(low, from) > 1e-3 { out.push(l.slabs[k]) }
+    }
+    if out.len() == 0 { l.slabs.clone() } else { out }
+}
+
+/// How far a box reaches along the axis the bays follow.
+@inline
+priv fn Raising.along_bays(r: Raising, low: ig.math.Vec3, high: ig.math.Vec3) -> (f32, f32) {
+    if r.is_bays_x { (low.x, high.x) } else { (low.z, high.z) }
+}
+
+/// The sides at the two ends of side `k` (lower along its axis first).
+@inline priv fn end_sides(k: u64) -> (u64, u64) { if is_x_side(k) { (3, 1) } else { (2, 0) } }
+
+/// Which side of a sloping plane is kept.
+priv enum Keep { Under, Over }
+
+/// A cut through `(e, y)` of side `k` of `line`, its plane rising inward at `grade`.
+priv fn slope_cut(line: Rect, k: u64, e: f32, y: f32, grade: f32, keep: Keep) -> Cut {
+    let o = SIDES[k]
+    let n = ig.math.vec3(o.x * grade, 1.0, o.y * grade)
+    Cut { point: at_height(line.on_side(k, e, 0.0), y), out: match keep { .Under => n, .Over => n.neg() } }
+}
+
+/// The box over side `k` of `line` from `e0` to `e1` inward, `u` along it, `y` up.
+priv fn band_box(
+    line: Rect, k: u64, e0: f32, e1: f32, u: (f32, f32), y: (f32, f32),
+) -> (ig.math.Vec3, ig.math.Vec3) {
+    let a = line.on_side(k, e0, u.0)
+    let c = line.on_side(k, e1, u.1)
+    (
+        ig.math.vec3(ig.terrain.min(a.x, c.x), y.0, ig.terrain.min(a.y, c.y)),
+        ig.math.vec3(ig.terrain.max(a.x, c.x), y.1, ig.terrain.max(a.y, c.y)),
+    )
+}
+
+/// The furthest any side of a roof runs to its ridge.
+priv fn longest_run(sides: [Option<Section>; 4]) -> f32 {
+    let longest: f32 = 0.0
+    for k in 0..4u64 { if sides[k] is .Some(s) { longest = longest.max(s.run()) } }
+    longest
+}
+
+/// The wing's extent along side `k`'s axis, with its eaves or joins either end.
+priv fn extent(w: RoofWing, shape: RoofShape, k: u64, sections: Vec<[Option<Section>; 4]>) -> (f32, f32) {
+    let past: [f32; 2] = [0.0; 2]
+    let (low_side, high_side) = end_sides(k)
+    let ends = [low_side, high_side]
+    for i in 0..2u64 {
+        past[i] = match w.ends[ends[i]] {
+            .Open => w.eaves[ends[i]],
+            .Abut(by) => by,
+            .Valley(into) => shape.rim + longest_run(sections[into]),
+        }
+    }
+    let (low, high) = w.rect.along_side(k)
+    (low - past[0], high + past[1])
+}
+
+/// The valley cut keeping what lies over wing `into`'s slope on its side `k` (the one facing the joining wing), sunk a
+/// little into it, near the height `at` over its walls' top.
+priv fn valley_cut(into: RoofWing, section: Section, shape: RoofShape, k: u64, at: f32) -> Cut {
+    // The stretch that rise falls in; its own plane where the section steepens inward (it passes under the rest), else
+    // its chord from the wall line.
+    let band = section.stretch(section.stretches() - 1)
+    for i in 0..section.stretches() {
+        if section.stretch(i).to.y >= at {
+            band = section.stretch(i)
+            break
+        }
+    }
+    if !section.is_steepening() { band.from = ig.math.vec2(0.0, section.rise(0.0)) }
+    slope_cut(into.line(shape), k, band.from.x, into.top + band.from.y + shape.thick - 0.05, band.grade(), .Over)
+}
+
+/// The cuts where the ends of side `k`, whose slope climbs `height`, run into another wing's roof.
+priv fn valleys_of(
+    r: Raising, wings: [RoofWing], sections: Vec<[Option<Section>; 4]>, k: u64, height: f32,
+) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    let (low_side, high_side) = end_sides(k)
+    for end in [low_side, high_side] {
+        let .Valley(into) = r.wing.ends[end] else { continue }
+        let facing = (end + 2) % 4
+        if sections[into][facing] is .Some(s) { cuts.push(valley_cut(wings[into], s, r.shape, facing, height)) }
+    }
+    cuts
+}
+
+/// The roof of `wings`' last raised wing (each of `sections` a wing's, that one's the last).
+priv fn raise_pitched(
+    mut p: Planner, b: Builder, wings: [RoofWing], sections: Vec<[Option<Section>; 4]>, shape: RoofShape,
+    materials: RoofMaterials, rests: Rests,
+) -> BuiltRoof {
+    let i = sections.len() - 1
+    let w = wings[i]
+    let own = sections[i].clone()
+    let r = Raising {
+        b, wing: w, shape, materials, line: w.line(shape),
+        gable: if w.kind is .HipGable { longest_run(own) * shape.gable_at } else { std.f32.MAX },
+        is_ridge_x: w.is_ridge_x(), is_bays_x: w.is_bays_x(),
+    }
+    let built = BuiltRoof {}
+    let laid = LaidSlabs { slabs: [], reach: [], is_whole: rests.count() == 1 }
+    let none: Option<SurfaceSide> = .None
+    let surface = RoofSurface {
+        line: r.line, top: w.top, kind: w.kind, thick: shape.thick, joints: rests.joints.clone()
+        frame: materials.frame,
+        sides: [none.clone(), none.clone(), none.clone(), none], reach: [(0.0, 0.0); 4],
+    }
+    for k in 0..4u64 {
+        let .Some(section) = own[k] else { continue }
+        let reach = extent(w, shape, k, sections)
+        // What its presentation follows: its own extent, not where it runs on into a valley.
+        let (low_side, high_side) = end_sides(k)
+        let (low, high) = w.rect.along_side(k)
+        surface.reach[k] = (
+            if w.ends[low_side] is .Valley(_) { low + 0.3 } else { reach.0 },
+            if w.ends[high_side] is .Valley(_) { high - 0.3 } else { reach.1 },
+        )
+        let valleys = valleys_of(r, wings, sections, k, section.height())
+        let slabs: Vec<Vec<Option<u16>>> = []
+        for n in 0..section.stretches() {
+            slabs.push(lay_stretch(mut p, r, own, section.stretch(n), k, reach, valleys, rests, mut laid))
+        }
+        for row in slabs {
+            for slab in row { if slab is .Some(s) { built.slabs.push(RoofSlab { piece: s, side: k.to_u8() }) } }
+        }
+        surface.sides[k] = .Some(SurfaceSide { section: section.clone(), slabs })
+    }
+    if laid.slabs.len() == 0 { return built }
+    raise_ends(mut p, r, own, rests, mut built)
+    let first: u64 = 0
+    while first < 3 && own[first] is .None { first += 1 }
+    let .Some(section) = own[first] else { return built }
+    if !(w.kind is .Shed) { cap_ridge(mut p, r, section, rests.joints, laid, mut built) }
+    if w.kind.is_hipped() {
+        cap_hips(mut p, r, section, laid, mut built)
+        if shape.lift > 0.0 { lift_corners(mut p, r, section, laid, mut built) }
+    }
+    b.hook(mut p, .Roof(move surface))
+    built
+}
+
+/// A stretch of side `k`'s slope: one slab, or along the bays' axis one to a bay, each joined to the one before it
+/// (none where nothing is left of it). Returns them in order.
+priv fn lay_stretch(
+    mut p: Planner, r: Raising, sides: [Option<Section>; 4], s: Slope, k: u64, reach: (f32, f32), valleys: Vec<Cut>,
+    rests: Rests, mut laid: LaidSlabs,
+) -> Vec<Option<u16>> {
+    let w = r.wing
+    let grade = s.grade()
+    let cuts: Vec<Cut> = [
+        slope_cut(r.line, k, s.from.x, w.top + s.from.y + r.shape.thick, grade, .Under),
+        slope_cut(r.line, k, s.from.x, w.top + s.from.y, grade, .Over),
+    ]
+    // Where a hipped roof's long side climbs past its gable, it runs between the verges with no hips.
+    let is_over_gable = s.from.x >= r.gable - 1e-4
+    let u = reach
+    if is_over_gable {
+        if is_x_side(k) != r.is_ridge_x { return [Option<u16>.None] }
+        // The gables stand where the hips stop, the verges past them.
+        let (low, high) = r.line.along_side(k)
+        u = (low + r.gable - r.shape.verge, high - r.gable + r.shape.verge)
+    } else if w.kind.is_hipped() {
+        let (low_side, high_side) = end_sides(k)
+        for end in [low_side, high_side] {
+            if w.ends[end] is .Open && sides[end] is .Some(_) { cuts.push(hip(r.line.corner(k, end), k, end)) }
+        }
+    }
+    cuts.append_copy(valleys)
+    let y = (
+        w.top + ig.terrain.min(s.from.y, s.to.y) - 0.05,
+        w.top + ig.terrain.max(s.from.y, s.to.y) + r.shape.thick + 0.05,
+    )
+    // A side along the bays' axis is cut across into them, each slab of it on its bay's supports; another (a hip's end)
+    // rests on those of every bay it reaches.
+    let is_cut = rests.count() > 1 && is_x_side(k) == r.is_bays_x
+    let row: Vec<Option<u16>> = []
+    let joins = false
+    for bay in 0..(if is_cut { rests.count() } else { 1 }) {
+        let across_bay = u
+        if is_cut {
+            let (from, to) = bay_span(rests, bay)
+            across_bay = (ig.terrain.max(u.0, from), ig.terrain.min(u.1, to))
+        }
+        let (low, high) = band_box(r.line, k, s.from.x, s.to.x, across_bay, y)
+        let is_there = across_bay.1 - across_bay.0 > 1e-3
+        let hull = if is_there { r.b.hull(low, high, cuts) } else { Option<ig.spatial.Hull>.None }
+        let .Some(solid) = hull else {
+            row.push(.None)
+            joins = false
+            continue
+        }
+        let along_it = r.along_bays(low, high)
+        let on = if is_cut { rests.on[bay].clone() } else { supports_over(rests, along_it.0, along_it.1) }
+        let finish = Finish { material: r.materials.cover, trim: r.materials.under }
+        let slab = r.b.solid(mut p, solid, finish, .Roof, on)
+        if joins { r.b.join(mut p, slab) }
+        joins = true
+        laid.slabs.push(slab)
+        laid.reach.push(along_it)
+        row.push(.Some(slab))
+    }
+    row
+}
+
+/// The walls under a roof's slopes where it has no slope: a gable's or a vault's ends, a shed's sides and high wall, a
+/// hip-and-gable's gables (set in where its hips stop). Each a strip per stretch of the slope over it, cut by that
+/// stretch's underside, on the supports of the bays it stands in (a shed's high wall bay by bay, as its slope is).
+priv fn raise_ends(
+    mut p: Planner, r: Raising, sides: [Option<Section>; 4], rests: Rests, mut built: BuiltRoof,
+) {
+    let w = r.wing
+    let is_set_in = w.kind is .HipGable
+    for k in 0..4u64 {
+        if !(w.ends[k] is .Open) { continue }
+        if is_set_in && is_x_side(k) == r.is_ridge_x { continue }
+        if !is_set_in && (sides[k] is .Some(_) || (!r.shape.gables && !(w.kind is .Shed))) { continue }
+        // The wall across this side, from its outside face in (a gable's where its hips stop).
+        let o = SIDES[k].x + SIDES[k].y
+        let at = if is_set_in { r.line.side_line(k) - o * r.gable } else { w.rect.side_line(k) }
+        let inside = at - o * r.shape.rim
+        let wall = (ig.terrain.min(at, inside), ig.terrain.max(at, inside))
+        for j in [(k + 1) % 4, (k + 3) % 4] {
+            if sides[j] is .Some(s) { raise_gable(mut p, r, s, k, j, wall, rests, mut built) }
+        }
+        if w.kind is .Shed && sides[(k + 2) % 4] is .Some(s) { raise_high_wall(mut p, r, s, k, wall, rests, mut built) }
+    }
+}
+
+/// The half of a gable across side `k` under the slope of side `j`, `wall` through.
+priv fn raise_gable(
+    mut p: Planner, r: Raising, s: Section, k: u64, j: u64, wall: (f32, f32), rests: Rests, mut built: BuiltRoof,
+) {
+    let w = r.wing
+    let is_set_in = w.kind is .HipGable
+    for i in 0..s.stretches() {
+        let band = s.stretch(i)
+        let from = ig.terrain.max(band.from.x, if is_set_in { r.gable } else { 0.0 })
+        if band.to.x - from < 1e-3 { continue }
+        let y0 = w.top + if is_set_in { s.rise(r.gable) + r.shape.thick - 0.05 } else { 0.0 }
+        let y1 = w.top + ig.terrain.max(band.from.y, band.to.y) + 0.01
+        let a = r.line.on_side(j, from, 0.0)
+        let c = r.line.on_side(j, band.to.x, 0.0)
+        let low = ig.math.vec3(ig.terrain.min(a.x, c.x), y0, wall.0)
+        let high = ig.math.vec3(ig.terrain.max(a.x, c.x), y1, wall.1)
+        if !is_x_side(k) {
+            low = ig.math.vec3(wall.0, y0, ig.terrain.min(a.y, c.y))
+            high = ig.math.vec3(wall.1, y1, ig.terrain.max(a.y, c.y))
+        }
+        let under = slope_cut(r.line, j, band.from.x, w.top + band.from.y, band.grade(), .Under)
+        let .Some(hull) = r.b.hull(low, high, [under]) else { continue }
+        let along_it = r.along_bays(low, high)
+        built.walls.push(r.b.add(mut p, hull, r.materials.wall, .Wall, supports_over(rests, along_it.0, along_it.1)))
+    }
+}
+
+/// A shed's high wall across side `k`, up to the top of its slope `s`, bay by bay.
+priv fn raise_high_wall(
+    mut p: Planner, r: Raising, s: Section, k: u64, wall: (f32, f32), rests: Rests, mut built: BuiltRoof,
+) {
+    let w = r.wing
+    let last = s.stretch(s.stretches() - 1)
+    let y1 = w.top + s.height() + r.shape.thick
+    let over = slope_cut(
+        r.line, (k + 2) % 4, last.from.x, w.top + last.from.y + r.shape.thick, last.grade(), .Under,
+    )
+    let (from, to) = w.rect.along_side(k)
+    let joins = false
+    for bay in 0..rests.count() {
+        let (start, stop) = bay_span(rests, bay)
+        let u0 = ig.terrain.max(from, start)
+        let u1 = ig.terrain.min(to, stop)
+        let low = if is_x_side(k) { ig.math.vec3(u0, w.top, wall.0) } else { ig.math.vec3(wall.0, w.top, u0) }
+        let high = if is_x_side(k) { ig.math.vec3(u1, y1, wall.1) } else { ig.math.vec3(wall.1, y1, u1) }
+        let hull = if u1 - u0 > 1e-3 { r.b.hull(low, high, [over]) } else { Option<ig.spatial.Hull>.None }
+        let .Some(solid) = hull else {
+            joins = false
+            continue
+        }
+        let piece = r.b.add(mut p, solid, r.materials.wall, .Wall, rests.on[bay])
+        if joins { r.b.join(mut p, piece) }
+        joins = true
+        built.walls.push(piece)
+    }
+}
+
+/// Where the ridge's cap stops at the end of side `k`, whose line is at `at`, `inward` the way in along it.
+priv fn ridge_end(r: Raising, k: u64, at: f32, inward: f32, run: f32) -> f32 {
+    match r.wing.ends[k] {
+        .Open => match r.wing.kind {
+            .Hip => at + inward * run,
+            .HipGable => at + inward * (r.gable - r.shape.verge),
+            _ => at - inward * (r.wing.eaves[k] + r.shape.rim),
+        },
+        .Abut(by) => at - inward * (by + r.shape.rim),
+        .Valley(_) => at - inward * r.shape.rim,
+    }
+}
+
+/// The cap along the ridge (a gable's from verge to verge), cut where the bays meet at `joints` along it, each bay's on
+/// that bay's slabs.
+priv fn cap_ridge(mut p: Planner, r: Raising, s: Section, joints: Vec<f32>, laid: LaidSlabs, mut built: BuiltRoof) {
+    let ridge = r.wing.top + s.height() + r.shape.thick
+    let middle = ig.math.vec2((r.line.x0 + r.line.x1) * 0.5, (r.line.z0 + r.line.z1) * 0.5)
+    // Its ridge runs along its front if along x at all.
+    let k: u64 = if r.is_ridge_x { 0 } else { 1 }
+    let (low_side, high_side) = end_sides(k)
+    let (low_line, high_line) = r.line.along_side(k)
+    let from = ridge_end(r, low_side, low_line, 1.0, s.run())
+    let to = ridge_end(r, high_side, high_line, -1.0, s.run())
+    if to - from <= 0.1 { return }
+    let ends: Vec<f32> = [from]
+    for j in joints { if j > from + 1e-3 && j < to - 1e-3 { ends.push(j) } }
+    ends.push(to)
+    let half = CAP.width * 0.5
+    let joins = false
+    for i in 1..ends.len() {
+        let y0 = ridge - CAP.down
+        let y1 = ridge + CAP.up
+        let low = ig.math.vec3(ends[i - 1], y0, middle.y - half)
+        let high = ig.math.vec3(ends[i], y1, middle.y + half)
+        if !r.is_ridge_x {
+            low = ig.math.vec3(middle.x - half, y0, ends[i - 1])
+            high = ig.math.vec3(middle.x + half, y1, ends[i])
+        }
+        let .Some(hull) = r.b.hull(low, high, []) else {
+            joins = false
+            continue
+        }
+        let along_it = r.along_bays(low, high)
+        let cap = r.b.add(mut p, hull, r.materials.cover, .Roof, laid.under(along_it.0, along_it.1))
+        if joins { r.b.join(mut p, cap) }
+        joins = true
+        built.caps.push(cap)
+    }
+}
+
+/// A cap from `foot` to `head` over a hip, on the slabs it lies over.
+priv fn cap_hip(
+    mut p: Planner, r: Raising, foot: ig.math.Vec3, head: ig.math.Vec3, cap: Cap, laid: LaidSlabs, mut built: BuiltRoof,
+) {
+    let .Some(hull) = r.b.hip_cap(foot, head, cap.width, cap.up, cap.down) else { return }
+    let (a, c) = r.along_bays(foot, head)
+    let on = laid.under(ig.terrain.min(a, c), ig.terrain.max(a, c))
+    built.caps.push(r.b.add(mut p, hull, r.materials.cover, .Roof, on))
+}
+
+/// The corner of the line rectangle between sides `k` and `j`, the way out along the hip from it, and how far the eaves
+/// reach that way; none where either side is joined to something.
+priv fn hip_from(r: Raising, k: u64, j: u64) -> Option<(ig.math.Vec2, ig.math.Vec2, f32)> {
+    if !(r.wing.ends[k] is .Open) || !(r.wing.ends[j] is .Open) { return .None }
+    let reach = ig.terrain.min(r.wing.eaves[k], r.wing.eaves[j]) + r.shape.rim
+    .Some((r.line.corner(k, j), SIDES[k].add(SIDES[j]), reach))
+}
+
+/// Caps down each hip: over the diagonal from each corner of the line rectangle, a stretch of the section at a time
+/// (the hips of a hip-and-gable stop at its gables).
+priv fn cap_hips(mut p: Planner, r: Raising, s: Section, laid: LaidSlabs, mut built: BuiltRoof) {
+    let stop = if r.wing.kind is .HipGable { r.gable } else { s.run() }
+    for (k, j) in CORNERS {
+        let .Some((corner, out, reach)) = hip_from(r, k, j) else { continue }
+        for i in 0..s.stretches() {
+            let band = s.stretch(i)
+            let e0 = ig.terrain.max(band.from.x, -reach)
+            let e1 = ig.terrain.min(band.to.x, stop)
+            if e1 - e0 < 0.2 { continue }
+            let foot = at_height(corner.sub(out.scale(e0)), r.wing.top + s.rise(e0) + r.shape.thick)
+            let head = at_height(corner.sub(out.scale(e1)), r.wing.top + s.rise(e1) + r.shape.thick)
+            cap_hip(mut p, r, foot, head, CAP, laid, mut built)
+        }
+    }
+}
+
+/// A hipped roof's eave corners swept up: a bar over each corner's hip, from the wall line out past the eaves' corner
+/// by its `tip`, rising its `lift` over the eaves there.
+priv fn lift_corners(mut p: Planner, r: Raising, s: Section, laid: LaidSlabs, mut built: BuiltRoof) {
+    let thick = r.shape.thick
+    for (k, j) in CORNERS {
+        let .Some((corner, out, reach)) = hip_from(r, k, j) else { continue }
+        let foot = at_height(corner, r.wing.top + s.rise(0.0) + thick)
+        let tip = at_height(
+            corner.add(out.scale(reach + r.shape.tip)), r.wing.top + s.rise(-reach) + thick + r.shape.lift,
+        )
+        cap_hip(mut p, r, tip, foot, Cap { width: 0.42, up: 0.22, down: thick + 0.1 }, laid, mut built)
+    }
+}

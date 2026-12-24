@@ -1,0 +1,226 @@
+/// What players' pages send to be kept beside this session's recordings: flight logs, pictures and journals.
+///
+/// - `POST /api/flight`: a client's flight log (JSON lines, the first a header with `"flight"`), kept as
+///   `flights/<account>-<ms>.flight.jsonl`. One is sent for a moment worth looking at, so what the screen showed then is
+///   kept too ([[Api.pinned]]).
+/// - `POST /api/shots?why=…`: pictures of a player's last moments, sent with a flight log: each a JSON line with `bytes`,
+///   then that many bytes. Kept as `shots/<account>-<ms>/<n>.jpg`, `index.jsonl` saying each one's file, frame and page
+///   time (`t_ms`) and why they came.
+/// - `POST /api/journal?page=…&offset=…`: the journal a page keeps of its play, growing as it plays: what comes goes to
+///   the end of `journals/<page>.journal.jsonl`, which must hold `offset` bytes so far; else 409 with how many it holds.
+///
+/// Each is taken from a signed-in player only, by the session token the request carries, and only so many of each are
+/// kept: the oldest go.
+namespace ig.server
+
+/// The largest flight log taken (a minute of frames is a few megabytes), and how many are kept an account.
+pub const MOST_FLIGHT: u64 = 32 * MIB
+pub const FLIGHTS_KEPT: u64 = 20
+/// The largest upload of pictures taken, and how many are kept an account.
+pub const MOST_SHOTS: u64 = 32 * MIB
+pub const SHOTS_KEPT: u64 = 20
+/// The largest part of a journal taken at once, the longest one grows, and how many are kept.
+pub const MOST_JOURNAL_PART: u64 = 16 * MIB
+pub const LONGEST_JOURNAL: u64 = 4096 * MIB
+pub const JOURNALS_KEPT: u64 = 20
+priv const MIB: u64 = 1024 * 1024
+priv const LINE_END: u8 = 10
+
+/// The signed-in player a request's session token names, made safe for a file name.
+priv fn player(desks: Desks, request: http.Request, client: std.sys.IpAddr) -> Option<str> needs { std.sys.Clock } {
+    let auth = ig.protocol.Auth.Token(bearer(request) ?? "")
+    let reply = desks.call(.Authenticate { auth, address: ig.cluster.Address { of: client } })
+    let .Ok(.SignedIn(account)) = reply else { return .None }
+    let name = ""
+    for c in account.name.chars() {
+        if c < 128 && is_plain(c.to_u8(), "-") { name.push_char(std.text.Char(c)) } else { name.push("_") }
+    }
+    .Some(name)
+}
+
+/// Whether `c` is an ASCII letter or digit, or one of `also`.
+priv fn is_plain(c: u8, also: str) -> bool { std.text.is_ascii_alnum(c) || std.bytes.of_str(also).contains(c) }
+
+/// Whether `text` is nothing but ASCII letters and digits, and what `also` has.
+fn is_made_of(text: str, also: str) -> bool {
+    for i in 0..text.len() { if !is_plain(text.byte(i), also) { return false } }
+    true
+}
+
+/// The JSON of a log's first line, if it is a header with `name`.
+priv fn has_header(body: [u8], name: str) -> bool {
+    let first = body[0..line_end(body, 0)]
+    match (try std.json.Value.parse_bytes(first)) { .Ok(line) => line.get_view(name) is .Some(_), .Err(_) => false }
+}
+
+/// Where the line that begins at `from` ends.
+fn line_end(body: [u8], from: u64) -> u64 {
+    let at = from
+    while at < body.len() && body[at] != LINE_END { at += 1 }
+    at
+}
+
+fn Api.flight(a: Api, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> http.Response needs { ApiHost } {
+    let body = request.body_bytes()
+    let .Some(account) = player(desks, request, client) else {
+        return failed(401, "sign in first: the flight log is kept for a signed-in player")
+    }
+    let .Some(kept) = a.kept else {
+        return failed(503, "this server keeps no recordings (--no-record), so no flight logs")
+    }
+    if !has_header(body, "flight") {
+        return failed(400, "not a flight log: its first line is not a header with \"flight\"")
+    }
+    let (dir, now) = (std.path.join(kept, "flights"), ig.analytics.now_ms())
+    let path = std.path.join(dir, "$account-$now.flight.jsonl")
+    // A client's last words (its log ends with why it stopped): said where the server is watched, since the player's page
+    // can only show them to the player.
+    if last_words(body) is .Some(why) {
+        note_trouble("the client of `$account` stopped (flight log: $path): $why")
+    }
+    let written = try keep_file(dir, path, body, "$account-", FLIGHTS_KEPT)
+    a.pinned.store(now, .Relaxed)
+    match written {
+        .Ok(_) => json(200, "{\"ok\":true,\"path\":${quoted(path)}}"),
+        .Err(why) => failed(500, "cannot keep the flight log: $why"),
+    }
+}
+
+fn quoted(text: str) -> str { ig.kernel.json_text(ig.kernel.json_str(text)) }
+
+/// Why a client stopped, if its log's last line says so.
+priv fn last_words(body: [u8]) -> Option<str> {
+    let end = body.len()
+    while end > 0 && body[end - 1] == LINE_END { end -= 1 }
+    let from = end
+    while from > 0 && body[from - 1] != LINE_END { from -= 1 }
+    let line = (try std.json.Value.parse_bytes(body[from..end])).ok()?
+    line.get_view("stopped")?.as_str()
+}
+
+priv fn keep_file(dir: str, path: str, body: [u8], prefix: str, most: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    overwrite(path, body)?
+    prune(dir, prefix, most)?
+}
+
+/// Keeps the newest `most` entries of `dir` whose names start with `prefix`. They are named by when they came, so by name
+/// is oldest first.
+fn prune(dir: str, prefix: str, most: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { if entry.name.starts_with(prefix) { names.push(entry.name.clone()) } }
+    names.sort()
+    for i in 0..names.len().saturating_sub(most) { std.sys.Fs.remove_tree(std.path.join(dir, names[i]))? }
+}
+
+// ---- pictures ----
+
+/// A picture of an upload: its line, and where in the upload its bytes are.
+pub struct Picture { pub line: std.json.Value, pub from: u64, pub to: u64 }
+
+/// The pictures of an upload, or why it is none.
+pub fn split_shots(body: [u8]) -> Result<Vec<Picture>, str> {
+    let pictures: Vec<Picture> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let end = line_end(body, at)
+        if end == body.len() { return .Err("a picture's line has no end") }
+        let line = std.json.Value.parse_bytes(body[at..end]) catch { bad => return .Err("a picture's line: ${bad.format()}") }
+        let size: Option<u64> = match line.get_view("bytes") { .Some(n) => n.as_u64(), .None => .None }
+        let .Some(size) = size else { return .Err("a picture's line says no `bytes`") }
+        if body.len() - end - 1 < size { return .Err("a picture is cut short") }
+        pictures.push(Picture { line, from: end + 1, to: end + 1 + size })
+        at = end + 1 + size
+    }
+    if pictures.len() == 0 { .Err("no pictures") } else { .Ok(pictures) }
+}
+
+fn Api.shots(a: Api, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> http.Response needs { ApiHost } {
+    let pairs = match query(request) { .Ok(pairs) => pairs, .Err(refusal) => return refusal }
+    let .Some(given) = param(pairs, "why") else { return no_param("why") }
+    let body = request.body_bytes()
+    let .Some(account) = player(desks, request, client) else {
+        return failed(401, "sign in first: pictures are kept for a signed-in player")
+    }
+    let .Some(kept) = a.kept else { return failed(503, "this server keeps no recordings (--no-record), so no pictures") }
+    let pictures = match split_shots(body) { .Ok(pictures) => pictures, .Err(why) => return failed(400, why) }
+    let why = ""
+    for i in 0..given.len() { if is_plain(given.byte(i), "_") && why.len() < 32 { why.push(given[i..i + 1]) } }
+    let dir = std.path.join(kept, "shots")
+    let set = std.path.join(dir, "$account-${ig.analytics.now_ms()}")
+    match (try keep_shots(dir, set, body, pictures, why, "$account-")) {
+        .Ok(_) => json(200, "{\"ok\":true,\"path\":${quoted(set)},\"pictures\":${pictures.len()}}"),
+        .Err(bad) => failed(500, "cannot keep the pictures: $bad"),
+    }
+}
+
+priv fn keep_shots(dir: str, set: str, body: [u8], pictures: Vec<Picture>, why: str, prefix: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(set)?
+    let index = ""
+    let n: u64 = 0
+    for picture in pictures {
+        let file = "${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n.jpg"
+        n += 1
+        overwrite(std.path.join(set, file), body[picture.from..picture.to])?
+        index.push(ig.kernel.json_text(ig.kernel.json_object([
+            ("file", ig.kernel.json_str(file)), ("frame", at_or_null(picture.line, "frame")),
+            ("t_ms", at_or_null(picture.line, "t_ms")), ("why", ig.kernel.json_str(why)),
+        ])))
+        index.push("\n")
+    }
+    overwrite(std.path.join(set, "index.jsonl"), std.bytes.of_str(index))?
+    prune(dir, prefix, SHOTS_KEPT)?
+}
+
+fn at_or_null(value: std.json.Value, name: str) -> std.json.Value {
+    if value.get_view(name) is .Some(one) { return one.to_owned() }
+    .Null
+}
+
+// ---- journals ----
+
+/// What became of a part of a journal: how long the journal is now, or the status, why and how long it is still.
+pub enum Journaled { Kept { bytes: u64 }, Refused { status: u16, why: str, bytes: u64 } }
+
+fn Api.journal(a: Api, desks: Desks, request: http.Request, client: std.sys.IpAddr) -> http.Response needs { ApiHost } {
+    let pairs = match query(request) { .Ok(pairs) => pairs, .Err(refusal) => return refusal }
+    let .Some(page) = param(pairs, "page") else { return no_param("page") }
+    let .Some(written) = param(pairs, "offset") else { return no_param("offset") }
+    let .Some(offset) = (try std.num.parse_u64(written)).ok() else {
+        return plain_text(400, "Failed to deserialize query string: offset: invalid digit found in string")
+    }
+    let body = request.body_bytes()
+    if player(desks, request, client) is .None {
+        return failed(401, "sign in first: a journal is kept for a signed-in player's page")
+    }
+    let .Some(kept) = a.kept else { return failed(503, "this server keeps no recordings (--no-record), so no journals") }
+    if page.len() == 0 || page.len() > 64 || !is_made_of(page, "-") {
+        return failed(400, "a page is named with letters, digits and dashes")
+    }
+    if offset == 0 && !has_header(body, "journal") {
+        return failed(400, "not a journal: its first line is not a header with \"journal\"")
+    }
+    let dir = std.path.join(kept, "journals")
+    let path = std.path.join(dir, "$page.journal.jsonl")
+    match (try lengthen(dir, path, offset, body)) {
+        .Ok(.Kept { bytes }) => json(200, "{\"bytes\":$bytes,\"ok\":true,\"path\":${quoted(path)}}"),
+        .Ok(.Refused { status, why, bytes }) => json(status, "{\"bytes\":$bytes,\"error\":${quoted(why)},\"ok\":false}"),
+        .Err(why) => failed(500, "cannot keep the journal: $why"),
+    }
+}
+
+/// `body` goes to the end of the journal at `path`, which holds `offset` bytes.
+fn lengthen(dir: str, path: str, offset: u64, body: [u8]) -> Journaled needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let has = if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.len } else { 0 }
+    if has != offset { return .Refused { status: 409, why: "the journal holds $has bytes, not $offset", bytes: has } }
+    if has + body.len() > LONGEST_JOURNAL {
+        return .Refused { status: 413, why: "a journal is kept up to $LONGEST_JOURNAL bytes", bytes: has }
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, body)?
+    if offset == 0 { prune(dir, "", JOURNALS_KEPT)? }
+    .Kept { bytes: has + body.len() }
+}

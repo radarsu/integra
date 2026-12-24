@@ -1,0 +1,268 @@
+/// The driver: `ig.gpu`'s four functions, carrying command streams out over WebGL2.
+///
+/// It is a wasm module of its own (`main.blood`), beside the game's. `web.js` is between the two: it
+/// copies a stream's words here and answers back, and reads what is uploaded where the game left it.
+///
+/// A command the context or WebGL2 will not take is a fault that says so, and the rest go on, as WebGPU
+/// has it. When the browser takes the context away everything made on it is gone: that is said once, and
+/// from then on only what somebody waits for is answered.
+namespace ig.webgl
+
+/// A device to be, on the context if it is free. `wanted` is 0 for any backend or `Backend.WebGl` + 1.
+priv fn start(wanted: u32) -> Session needs { Gl } {
+    let s = new_session()
+    if (wanted == 0 || wanted == WEBGL + 1) && Gl.is_free() {
+        let (name, kind) = describe_adapter()
+        answer(mut s, .Adapter, WEBGL, kind.index().to_u32(), name)
+    }
+    s
+}
+
+/// `ig.gpu.Backend.WebGl.index()`.
+priv const WEBGL: u32 = 5
+
+/// Carries out a stream, and returns how many bytes of answers there are. With `wait` it first waits for
+/// all the GPU was given.
+priv fn flush(mut s: Session, words: [u32], wait: bool) -> u32 needs { Gl } {
+    if s.claim != 0 && !s.is_lost && !Gl.holds(s.claim) { lose(mut s) }
+    s.base = 0
+    let at: u64 = 0
+    while at < words.len() {
+        let length = (words[at] >> 8).to_u64()
+        let op: ig.gpu.Op = std.arena.Ordinal.of((words[at] & 0xFF).to_u64())
+        let w = words[at..at + length]
+        at += length
+        if op == .Open {
+            open(mut s)
+        } else if s.claim == 0 || s.is_lost {
+            answer_only(mut s, op, w)
+        } else {
+            step(mut s, op, w, words[at..])
+            if s.is_checked { check(mut s, op) }
+        }
+    }
+    if s.claim != 0 && !s.is_lost {
+        settle_linked(mut s)
+        settle_waiting(mut s, wait)
+    }
+    s.answers.len().to_u32()
+}
+
+/// Moves the answers `flush` counted into `out`.
+priv fn take(mut s: Session, mut out: [u8]) {
+    out.copy_from(s.answers.view_of())
+    s.answers.clear()
+}
+
+priv fn stop(mut s: Session) needs { Gl } { if s.claim != 0 { Gl.give_back(s.claim) } }
+
+/// Takes the context, finds out what it can do and sets what stays the same for good.
+priv fn open(mut s: Session) needs { Gl } {
+    s.claim = Gl.claim()
+    if s.claim == 0 {
+        let why = "the browser's WebGL2 context is taken or gone, and another is not here yet"
+        return answer(mut s, .Refused, 0, 0, why)
+    }
+    s.is_checked = Gl.is_checked()
+    s.caps = find_caps()
+    Gl.pixel_store(UNPACK_ALIGNMENT, 1)
+    Gl.pixel_store(PACK_ALIGNMENT, 1)
+    s.state.empty_array = Gl.create(.VertexArray)
+    let limits = std.bytes.Bytes.new()
+    for value in s.caps.limits.values { limits.push_u64_le(value) }
+    answer(mut s, .Opened, s.caps.features.bits, 1.0f32.to_bits(), limits.view_of())
+}
+
+/// Carries out one command; `rest` is what follows it.
+@inline
+priv fn step(mut s: Session, op: ig.gpu.Op, w: [u32], rest: [u32]) needs { Gl } {
+    if s.pass.is_in {
+        if op == .EndPass {
+            end_pass(mut s)
+        } else if s.pass.is_open {
+            carry_out_named(mut s, op, w)
+        }
+        return
+    }
+    if s.recording.is_open {
+        if op == .EndBundle { end_bundle(mut s) } else { record(mut s, op, w) }
+        return
+    }
+    match op {
+        .WriteBuffer => write_buffer(mut s, w)
+        .RenderPass => begin_pass(mut s, w)
+        .Encode => {
+            s.base = w[1]
+            fill_staged(mut s)
+        }
+        .Submit => {
+            s.base = 0
+            trim_staging(mut s.staging, mut s.state)
+        }
+        .CopyBuffer => copy_buffer(mut s, w)
+        .CopyTextureToBuffer => copy_texture_to_buffer(mut s, w)
+        .CopyTexture => copy_texture(mut s, w)
+        .ClearBuffer => clear_buffer(mut s, w)
+        .WriteTexture => write_texture(mut s, w)
+        .Acquire => acquire(mut s, w)
+        .Present => present(mut s, w)
+        .Release => release(mut s, w[1])
+        .Destroy => destroy(mut s, w[1])
+        .Buffer => make_buffer(mut s, w)
+        .Texture => make_texture(mut s, w, rest)
+        .View => make_view(mut s, w)
+        .Sampler => make_sampler(mut s, w)
+        .BindGroupLayout => make_group_layout(mut s, w)
+        .BindGroup => make_group(mut s, w)
+        .PipelineLayout => make_pipeline_layout(mut s, w)
+        .Shader => make_shader(mut s, w)
+        .RenderPipeline => make_pipeline(mut s, w)
+        .Bundle => begin_bundle(mut s, w)
+        .Surface => make_surface(mut s, w)
+        .Configure => configure(mut s, w)
+        .Read => read(mut s, w)
+        .WorkMark => s.waiting.push(Waiting { fence: 0, answer: .Work { mark: w[1] } })
+        .PushScope => s.scopes.push("")
+        .PopScope => pop_scope(mut s, w[1])
+        .ComputePipeline => {
+            lacks(mut s, op, "compute shaders")
+            answer(mut s, .Compiled, w[1], 0, "")
+        }
+        .ComputePass => {
+            lacks(mut s, op, "compute shaders")
+            s.pass = no_pass()
+            s.pass.is_in = true
+        }
+        .QuerySet | .ResolveQueries => lacks(mut s, op, "timestamps")
+        _ => fault(mut s, op, "outside of a pass")
+    }
+}
+
+priv fn pop_scope(mut s: Session, id: u32) {
+    let message = s.scopes.try_pop() ?? ""
+    answer(mut s, .Scope, id, 0, message)
+}
+
+/// With `openWebGl({ check: true })`: asks what the command left behind.
+@cold
+priv fn check(mut s: Session, op: ig.gpu.Op) needs { Gl } {
+    let error = Gl.error()
+    if error != 0 { answer(mut s, .Fault, INTERNAL, 0, "${op.name()}: WebGL error ${name_of(error)}") }
+}
+
+priv const OUT_OF_MEMORY: u32 = 1
+priv const INTERNAL: u32 = 2
+
+priv fn name_of(error: u32) -> str {
+    match error {
+        0x500 => "INVALID_ENUM"
+        0x501 => "INVALID_VALUE"
+        0x502 => "INVALID_OPERATION"
+        0x505 => "OUT_OF_MEMORY"
+        0x506 => "INVALID_FRAMEBUFFER_OPERATION"
+        0x9242 => "CONTEXT_LOST_WEBGL"
+        _ => "$error"
+    }
+}
+
+// Waiting -------------------------------------------------------------------------------------------
+
+/// Asks for bytes of a buffer: they are there once the GPU has passed all it was given before.
+priv fn read(mut s: Session, w: [u32]) {
+    let (offset, size) = (long(w, 3), long(w, 5))
+    let buffer = range_in(mut s, .Read, w[2], offset, size)
+    if buffer.raw == 0 { return answer(mut s, .Read, w[1], 0, "") }
+    let index = find(mut s, .Read, w[2], .Buffer)
+    use_again(mut s.buffers, index)
+    s.waiting.push(Waiting { fence: 0, answer: .Read { id: w[1], buffer: index, offset, size } })
+}
+
+/// Answers whatever waited for a fence that is passed, or everything after waiting for all of them.
+priv fn settle_waiting(mut s: Session, wait: bool) needs { Gl } {
+    if wait {
+        Gl.finish()
+        if !Gl.holds(s.claim) { return lose(mut s) }
+        let error = Gl.error()
+        if error != 0 {
+            let kind = if error == 0x505 { OUT_OF_MEMORY } else { INTERNAL }
+            answer(mut s, .Fault, kind, 0, "WebGL error ${name_of(error)}")
+        }
+    }
+    if s.waiting.len() == 0 { return }
+    let past: u64 = 0
+    while past < s.waiting.len() && s.waiting[past].fence != 0 {
+        let fence = s.waiting[past].fence
+        if !wait && !Gl.is_past(fence) { break }
+        while past < s.waiting.len() && s.waiting[past].fence == fence { past += 1 }
+        Gl.delete(.Fence, fence)
+    }
+    if wait { past = s.waiting.len() }
+    let waiting = std.mem.take(mut s.waiting)
+    let fence: u32 = 0
+    for i in 0..waiting.len() {
+        let one = waiting[i]
+        if i < past {
+            give_awaited(mut s, one.answer)
+            continue
+        }
+        // One fence for all this stream asked for.
+        if one.fence == 0 {
+            if fence == 0 { fence = Gl.fence() }
+            one.fence = fence
+        }
+        s.waiting.push(one)
+    }
+}
+
+priv fn give_awaited(mut s: Session, awaited: Awaited) needs { Gl } {
+    match awaited {
+        .Work { mark } => answer(mut s, .WorkDone, mark, 0, "")
+        .Read { id, buffer, offset, size } => {
+            let of = s.buffers.items[buffer.to_u64()]
+            if of.raw == 0 {
+                answer(mut s, .Read, id, 0, "")
+            } else {
+                bind_own_target(mut s.state, of.target, of.raw)
+                for word in [ig.gpu.Event.Read.index().to_u32(), id, 1, size] { s.answers.push_u32_le(word) }
+                let from = s.answers.len()
+                s.answers.resize(from + (size.to_u64() + 3) / 4 * 4, 0)
+                Gl.buffer_read(of.target, offset, mut s.answers.slice_mut(from, from + size.to_u64()))
+            }
+            let_go(mut s, .Buffer, buffer)
+        }
+    }
+}
+
+// Losing the context --------------------------------------------------------------------------------
+
+/// Says the context is gone, and answers what waited for it.
+priv fn lose(mut s: Session) {
+    s.is_lost = true
+    s.pass = no_pass()
+    s.recording.is_open = false
+    answer(mut s, .Lost, 0, 0, "the browser took the WebGL2 context away")
+    for index in std.mem.take(mut s.linking) {
+        let id = s.pipelines.items[index.to_u64()].id
+        if !s.pipelines.items[index.to_u64()].is_answered { answer(mut s, .Compiled, id, 0, "") }
+    }
+    for one in std.mem.take(mut s.waiting) {
+        match one.answer {
+            .Work { mark } => answer(mut s, .WorkDone, mark, 0, "")
+            .Read { id, .. } => answer(mut s, .Read, id, 0, "")
+        }
+    }
+}
+
+/// Answers a command that somebody waits for, where there is no context to carry it out.
+priv fn answer_only(mut s: Session, op: ig.gpu.Op, w: [u32]) {
+    match op {
+        .Read => answer(mut s, .Read, w[1], 0, "")
+        .WorkMark => answer(mut s, .WorkDone, w[1], 0, "")
+        .RenderPipeline | .ComputePipeline => answer(mut s, .Compiled, w[1], 0, "")
+        .Acquire => answer(mut s, .Acquired, w[1], ig.gpu.Acquired.Lost.index().to_u32(), "")
+        .Surface => answer(mut s, .Surface, w[1], 0, "")
+        .PushScope => s.scopes.push("")
+        .PopScope => pop_scope(mut s, w[1])
+        _ => {}
+    }
+}

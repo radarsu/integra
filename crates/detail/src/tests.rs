@@ -96,6 +96,7 @@ fn all() -> Vec<(&'static str, Box<dyn Generator>)> {
         ),
         ("stairs", Box::new(Stairs { note: None, steps: 6, rise: 0.18, going: 0.28, width: 1.6, tread: 0.05, nosing: 0.03, string: 0.06 })),
         ("block", Box::new(Block { note: None, min: [-0.3, 0.0, -0.2], max: [0.3, 0.5, 0.2], bevel: 0.03 })),
+        ("block thin", Box::new(Block { note: None, min: [-0.3, 0.0, -0.01], max: [0.3, 0.5, 0.01], bevel: 0.03 })),
         (
             "cloth",
             Box::new(Cloth { note: None, width: 1.2, height: 0.9, panels: 3, gap: 0.03, sag: 0.0, billow: 0.05, folds: 2, fold: 0.02, level: false }),
@@ -170,6 +171,30 @@ fn every_generator_makes_every_level_facing_out_and_coarser_away() {
         let (a, b) = (near.bounds(), far.bounds());
         for k in 0..3 {
             assert!((a.0[k] - b.0[k]).abs() < 0.12 && (a.1[k] - b.1[k]).abs() < 0.12, "{name}: far {b:?} near {a:?}");
+        }
+    }
+}
+
+#[test]
+fn a_thin_blocks_top_is_flat_and_faces_up_however_wide_its_bevel() {
+    // Thin across, thin along, thin through, and none of them.
+    for size in [[0.02, 1.0, 0.6], [0.6, 1.0, 0.02], [0.6, 0.02, 0.6], [0.6, 0.5, 0.6]] {
+        for bevel in [0.004, 0.02, 0.3] {
+            let block = Block { note: None, min: [0.0; 3], max: size, bevel };
+            let mesh = block.mesh(Lod::Near, 0);
+            let mut top = 0.0;
+            for t in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize].position);
+                if a[1] == size[1] && b[1] == size[1] && c[1] == size[1] {
+                    let up = cross(sub(b, a), sub(c, a))[1] * 0.5;
+                    assert!(up > 0.0, "{block:?}: a triangle of its top faces down");
+                    top += up;
+                }
+            }
+            // The most it can be cut is a fifth of its plan's narrow side, twice from either side.
+            let narrow = size[0].min(size[2]);
+            assert!(top > narrow * 0.15 * (size[0].max(size[2]) - narrow), "{block:?}: {top} m² of top");
+            assert!(agreeing(&mesh) == 1.0, "{block:?}");
         }
     }
 }

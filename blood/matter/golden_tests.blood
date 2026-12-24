@@ -1,0 +1,635 @@
+/// Random digs, fills, blasts, healing and collapses over the test valley and the game's own maps, and what is then
+/// asked of the matter, drawn of it and poured into it, against the Rust engine this was ported from: one hash a stage,
+/// in `testdata/golden.txt`, as `oracle/matter` prints them.
+namespace ig.matter
+
+/// A digest of whole words, floats by their bits.
+@derive(Copy)
+priv struct Digest { h: u64 = 0xcbf2_9ce4_8422_2325 }
+
+@inline priv fn Digest.word(mut d: Digest, x: u64) { d.h = (d.h ^ x).wrapping_mul(0x100_0000_01b3) }
+@inline priv fn Digest.int(mut d: Digest, x: i32) { d.word(x.to_u32().to_u64()) }
+@inline priv fn Digest.flag(mut d: Digest, x: bool) { d.word(if x { 1 } else { 0 }) }
+@inline priv fn Digest.f(mut d: Digest, x: f32) { d.word(if x.is_nan() { 0x7fc0_0000 } else { x.to_bits().to_u64() }) }
+priv fn Digest.ints(mut d: Digest, xs: [i32]) { for x in xs { d.int(x) } }
+priv fn Digest.fs(mut d: Digest, xs: [f32]) { for x in xs { d.f(x) } }
+priv fn Digest.at(mut d: Digest, c: Coord) { d.ints([c.x, c.y, c.z]) }
+priv fn Digest.cell(mut d: Digest, c: Cell) { d.ints([c.i, c.k]) }
+priv fn Digest.vec(mut d: Digest, v: ig.math.Vec3) { d.fs([v.x, v.y, v.z]) }
+priv fn Digest.maybe(mut d: Digest, x: Option<f32>) {
+    d.flag(x is .Some(_))
+    d.f(x ?? 0.0)
+}
+priv fn Digest.boxed(mut d: Digest, b: ig.math.Aabb) {
+    d.vec(b.min)
+    d.vec(b.max)
+}
+priv fn Digest.bytes(mut d: Digest, bytes: [u8]) {
+    d.word(bytes.len())
+    let at: u64 = 0
+    while at + 8 <= bytes.len() {
+        d.word(std.bytes.load_u64_le(bytes, at))
+        at += 8
+    }
+    if at == bytes.len() { return }
+    let last: u64 = 0
+    for n in at..bytes.len() { last |= bytes[n].to_u64() << ((n - at) * 8) }
+    d.word(last)
+}
+
+priv fn hex(x: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(x, 16, .Lower)
+    b.into_str() ?? ""
+}
+
+/// The hashes a case comes to, a line each as the golden file has them.
+priv struct Lines { of: str, all: Vec<str> = [] }
+
+priv fn Lines.push(mut l: Lines, stage: str, hash: u64) { l.all.push("${l.of} ${stage} ${hex(hash)}") }
+
+/// The case's lines against the golden file's: the first that differs is shown, and all after it follow from it.
+priv fn compare(l: Lines) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let golden: Vec<str> = []
+    let all = std.sys.Fs.read_text("${HERE}/golden.txt")?
+    for line in all.split("\n") { if line.starts_with("${l.of} ") { golden.push(line.clone()) } }
+    for k in 0..std.num.min(golden.len(), l.all.len()) { assert l.all[k] == golden[k] }
+    assert l.all.len() == golden.len() && golden.len() > 0
+}
+
+/// The test valley's matter, stamped or not, in voxels of `voxel` metres.
+priv fn valley_of(voxel: str, is_stamped: bool) -> Ground needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BadConfig, ig.terrain.BadRecipe }
+{
+    let config = read("${HERE}/matter.json")?
+    if is_stamped { config = ig.terrain.patch(config, read("${HERE}/stamps.json")?) }
+    ground_of(read("${HERE}/valley.json")?, 3, ig.terrain.patch(config, std.json.Value.parse("{\"voxel\": ${voxel}}")?))?
+}
+
+/// The ground of one of the game's levels.
+priv fn level(name: str, seed: u64) -> Ground needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound, BadConfig, ig.terrain.BadRecipe }
+{
+    let terrain = read("${GAME}/levels/${name}.json")?.get("terrain")?
+    let biome = terrain.get("biome")?
+    let recipe = ig.terrain.patch(read("${GAME}/terrain/${biome.as_str_view() ?? ""}.json")?, terrain.get("patch")?)
+    ground_of(recipe, seed, ig.terrain.patch(read("${GAME}/terrain/matter/default.json")?, terrain.get("matter")?))?
+}
+
+/// The matter as it is generated: its extent, ceilings, stamps, and columns and bricks here and there.
+priv fn generated(g: Ground, mut out: Lines) {
+    let base: view Base = g.base
+    let (whole, stamps, columns) = (Digest {}, Digest {}, Digest {})
+    whole.word(base.config.fingerprint())
+    whole.word(base.fingerprint)
+    whole.at(base.extent.low)
+    whole.at(base.extent.high)
+    let none = Kept.none()
+    let r = none.over(base).report()
+    for x in [r.pages, r.bricks, r.bytes, r.stamped, r.width.to_u64(), r.depth.to_u64()] { whole.word(x) }
+    let (bx, bz) = (brick_of(base.extent.low.x), brick_of(base.extent.low.z))
+    for dz in 0..r.depth { for dx in 0..r.width { whole.f(base.ground_ceiling(bx + dx, bz + dz)) } }
+    for s in base.stamped() {
+        stamps.ints([s.x, s.z])
+        for b in s.bricks {
+            stamps.int(b.y)
+            stamps.bytes(b.voxels)
+        }
+    }
+    let rng = ig.math.Rng.seeded(17)
+    let (low, high) = (base.extent.low, base.extent.high)
+    let voxels: Vec<u8> = []
+    for _ in 0..1500 {
+        let i = place_in(mut rng, low.x, high.x)
+        let k = place_in(mut rng, low.z, high.z)
+        let column = base.column(i, k)
+        columns.fs([column.height, column.bedrock, column.soil])
+        columns.ints([column.top.to_i32(), column.deep.to_i32(), base.ground_top(column)])
+        voxels = Vec.filled(1 + rng.below(90).to_u64(), 0)
+        let j = floor(column.height / base.config.voxel) - rng.below(80).to_i32()
+        base.ground_voxels(column, j, mut voxels)
+        columns.bytes(voxels)
+    }
+    voxels = Vec.filled(BRICK_VOXELS, 0)
+    for _ in 0..60 {
+        let x = place_in(mut rng, low.x, high.x) >> 4
+        let y = place_in(mut rng, low.y, high.y) >> 4
+        let c = Coord { x, y, z: place_in(mut rng, low.z, high.z) >> 4 }
+        base.brick(c, mut voxels)
+        columns.bytes(voxels)
+        let b = base.brick_bounds(c)
+        columns.boxed(b)
+        columns.f(built_top(g.land, base.config.stamps, b.min.x, b.max.z))
+    }
+    out.push("base", whole.h)
+    out.push("stamps", stamps.h)
+    out.push("columns", columns.h)
+}
+
+priv fn place_in(mut rng: ig.math.Rng, low: i32, high: i32) -> i32 { low - 9 + rng.below((high - low + 18).to_u32()).to_i32() }
+
+/// Three numbers of `size` metres or so.
+priv fn some(mut r: ig.math.Rng, size: f32) -> ig.math.Vec3 {
+    let x = size * r.range(0.3, 1.0)
+    let y = size * r.range(0.3, 1.0)
+    ig.math.vec3(x, y, size * r.range(0.3, 1.0))
+}
+
+/// A shape of any kind about `at`, `size` metres or so.
+priv fn any_shape(mut r: ig.math.Rng, at: ig.math.Vec3, size: f32) -> Shape {
+    match r.below(9) {
+        0 | 1 | 2 | 3 => .Sphere { center: at, radius: size * r.range(0.4, 1.0) },
+        4 | 5 => {
+            let half = some(mut r, size)
+            .Box { min: at.sub(half), max: at.add(half) }
+        },
+        6 => {
+            let radius = size * r.range(0.3, 0.8)
+            .Cylinder { base: at, radius, height: size * r.range(0.5, 2.0) }
+        },
+        7 => {
+            let to = some(mut r, size)
+            .Capsule { a: at.sub(to), b: at.add(to), radius: size * r.range(0.2, 0.7) }
+        },
+        _ => {
+            let to = some(mut r, size)
+            let bottom = at.y - to.y - size * r.range(0.1, 1.0)
+            .Slab { a: at.sub(to), b: at.add(to), radius: size * r.range(0.2, 0.7), bottom }
+        },
+    }
+}
+
+test "shapes are the reference's" {
+    provide { std.sys.Host } {
+        let rng = ig.math.Rng.seeded(23)
+        let d = Digest {}
+        for _ in 0..6000 {
+            let x = rng.range(-30.0, 30.0)
+            let y = rng.range(-9.0, 9.0)
+            let at = ig.math.vec3(x, y, rng.range(-30.0, 30.0))
+            let size = rng.range(0.2, 6.0)
+            let s = any_shape(mut rng, at, size)
+            d.boxed(s.bounds())
+            d.vec(s.center())
+            d.flag(s.is_solid())
+            for _ in 0..6 {
+                let px = at.x + size * rng.signed()
+                let py = at.y + size * rng.signed()
+                let p = ig.math.vec3(px, py, at.z + size * rng.signed())
+                let on = s.interval(p.x, p.z, rng.range(0.1, 1.0))
+                d.maybe(if on is .Some(i) { .Some(i.low) } else { .None })
+                d.maybe(if on is .Some(i) { .Some(i.high) } else { .None })
+                d.flag(s.contains(p))
+            }
+        }
+        let l = Lines { of: "shapes" }
+        l.push("all", d.h)
+        compare(l)?
+    }
+}
+
+/// What digs, fills and heals a case, and what is asked of it.
+priv struct Sweep {
+    g: view Ground
+    world: ig.kernel.World<Yard>
+    rng: ig.math.Rng
+    /// Where the steps are about.
+    x: f32
+    z: f32
+    /// Where a pillar stands whose foot is dug away next.
+    pillar: ig.math.Vec3
+    look: ig.terrain.GroundLook
+    edit: Digest
+    fall: Digest
+    pieces: Digest
+    ask: Digest
+    lines: Digest
+    mesh: Digest
+    water: Digest
+}
+
+priv fn rows(mut d: Digest, w: ig.kernel.World<Yard>) {
+    let h = w.state.matter.head.get()
+    for x in [h.base, h.revision, h.heal_cursor, h.changed] { d.word(x) }
+    w.state.matter.pages.each { id, p =>
+        d.word(id.raw)
+        d.ints([p.x, p.z, p.bricks.to_i32()])
+        d.word(p.hash.low)
+        d.word(p.hash.high)
+    }
+    w.state.matter.unsettled.each { id, u =>
+        d.word(id.raw)
+        d.at(u.brick)
+    }
+}
+
+priv fn Digest.outcome(mut d: Digest, o: Outcome) {
+    d.fs(o.removed)
+    d.fs(o.added)
+    d.f(o.removed_total())
+    for c in o.changed { d.at(c) }
+}
+
+priv fn Digest.vertex(mut d: Digest, v: ig.terrain.Vertex) {
+    d.vec(v.position)
+    d.vec(v.normal)
+    d.vec(v.color)
+    d.fs([v.occlusion, v.sway])
+    d.vec(v.params)
+}
+
+priv fn Digest.mesh(mut d: Digest, m: ig.terrain.Mesh) {
+    for v in m.vertices { d.vertex(v) }
+    for i in m.indices { d.word(i.to_u64()) }
+    if m.vertices.len() > 0 {
+        d.vec(m.low)
+        d.vec(m.high)
+    }
+}
+
+/// A vertex of the tests' pieces: the ground's own.
+@derive(Copy, Eq, Show)
+priv struct Shard { v: ig.terrain.Vertex }
+
+impl ig.fracture.Attributes for Shard {
+    fn position(s: Shard) -> ig.math.Vec3 { s.v.position }
+    fn lerp(a: Shard, _b: Shard, _t: f32) -> Shard { a }
+}
+
+priv fn Digest.wet(mut d: Digest, w: Wet) {
+    d.f(w.level)
+    d.cell(w.low)
+    d.ints([w.width, w.depth])
+    d.word(w.count())
+    d.f(w.area())
+    w.each { c => d.cell(c) }
+}
+
+priv fn Digest.poured(mut d: Digest, p: Option<Poured>) {
+    d.flag(p is .Some(_))
+    if p is .Some(p) {
+        d.cell(p.pit)
+        d.wet(p.wet)
+        d.fs([p.held, p.excess])
+        d.flag(p.spill is .Some(_))
+        d.cell(p.spill ?? Cell { i: 0, k: 0 })
+    }
+}
+
+priv fn sweep_of(g: Ground) -> Sweep from { g } {
+    Sweep {
+        g, world: yard(g.base), rng: ig.math.Rng.seeded(101), x: 0.0, z: 0.0, pillar: ig.math.Vec3.ZERO,
+        look: ig.terrain.GroundLook.of(g.land, ig.terrain.Props {}, 64), edit: Digest {}, fall: Digest {}, pieces: Digest {}, ask: Digest {},
+        lines: Digest {}, mesh: Digest {}, water: Digest {},
+    }
+}
+
+/// Somewhere else: near a stamp, or anywhere.
+priv fn Sweep.wander(mut s: Sweep) {
+    let stamps = s.g.base.config.stamps.len()
+    let (low, high) = (s.g.land.ground.frame.origin, s.g.land.ground.frame.far())
+    if stamps > 0 && s.rng.below(4) > 0 {
+        let on = s.g.base.config.stamps[s.rng.below(stamps.to_u32()).to_u64()].shape.center()
+        s.x = on.x + s.rng.signed()
+        s.z = on.z + s.rng.signed()
+    } else {
+        s.x = s.rng.range(low.x + 6.0, high.x - 6.0)
+        s.z = s.rng.range(low.y + 6.0, high.y - 6.0)
+    }
+}
+
+/// Something done near where it is: a shape dug or filled at, over or under the surface.
+priv fn Sweep.op(mut s: Sweep) -> Op {
+    let x = s.x + 3.0 * s.rng.signed()
+    let z = s.z + 3.0 * s.rng.signed()
+    let top = s.world.state.matter.over(s.world.nodes, s.g.base).top(x, z) ?? height_in(s.g, x, z)
+    let at = ig.math.vec3(x, top + s.rng.range(-2.2, 1.4), z)
+    let size = s.rng.range(0.5, 2.6)
+    if s.rng.below(4) == 0 {
+        let material = 1 + s.rng.below(s.g.base.config.materials.len().to_u32() - 1).to_u8()
+        return .Fill { shape: any_shape(mut s.rng, at, size), material }
+    }
+    let strengths: [f32; 5] = [0.3, 1.0, 2.0, 20.0, 5000.0]
+    let strength = strengths[s.rng.below(5).to_u64()]
+    .Carve { shape: any_shape(mut s.rng, at, size), strength }
+}
+
+/// A pillar of anything.
+priv fn Sweep.stand(mut s: Sweep) -> Op {
+    let (x, z) = (s.x, s.z)
+    let top = s.world.state.matter.over(s.world.nodes, s.g.base).top(x, z) ?? height_in(s.g, x, z)
+    s.pillar = ig.math.vec3(x, top, z)
+    let half = s.rng.range(0.6, 1.5)
+    let high = s.rng.range(2.0, 7.0)
+    let material = 1 + s.rng.below(s.g.base.config.materials.len().to_u32() - 1).to_u8()
+    .Fill { shape: block(x - half, top - 0.6, z - half, x + half, top + high, z + half), material }
+}
+
+/// The pillar's foot dug away.
+priv fn Sweep.fell(mut s: Sweep) -> Op {
+    let p = s.pillar
+    let rise = s.rng.range(0.9, 1.6)
+    .Carve { shape: block(p.x - 2.0, p.y - 0.4, p.z - 2.0, p.x + 2.0, p.y + rise, p.z + 2.0), strength: 9000.0 }
+}
+
+priv fn Sweep.step(mut s: Sweep, tick: u64) {
+    if tick % 3 == 0 { s.wander() }
+    let ops: Vec<Op> = []
+    match tick % 4 {
+        1 => ops.push(s.stand()),
+        2 => ops.push(s.fell()),
+        _ => { for _ in 0..1 + s.rng.below(3) { ops.push(s.op()) } },
+    }
+    let done = apply(mut s.world, s.g.base, ops, tick)
+    s.edit.outcome(done)
+    rows(mut s.edit, s.world)
+    let changed = done.changed.clone()
+    if tick % 4 == 3 {
+        // A handful of voxels taken out of the first op's middle.
+        let at = match ops[0] { .Carve { shape, .. } => shape.center(), .Fill { shape, .. } => shape.center() }
+        let size = s.g.base.config.voxel
+        let v = Coord { x: floor(at.x / size), y: floor(at.y / size), z: floor(at.z / size) }
+        let voxels: Vec<Coord> = []
+        for _ in 0..90 {
+            let x = v.x + s.rng.below(9).to_i32() - 4
+            let y = v.y + s.rng.below(13).to_i32() - 9
+            voxels.push(Coord { x, y, z: v.z + s.rng.below(9).to_i32() - 4 })
+        }
+        let out = remove(mut s.world, s.g.base, voxels, tick)
+        s.edit.outcome(out)
+        rows(mut s.edit, s.world)
+        changed.append_copy(out.changed)
+    }
+    if tick % 5 == 4 {
+        let from = s.x
+        let by = 1 + s.rng.below(5).to_u8()
+        let healed = heal(mut s.world, s.g.base, tick, 3, by, 12) { b => b.min.x > from }
+        for c in healed { s.edit.at(c) }
+        rows(mut s.edit, s.world)
+    }
+    s.falls(changed, tick)
+    s.asks(tick)
+    s.draws(changed, tick)
+    if tick % 5 == 0 { s.pours(tick) }
+}
+
+priv fn Sweep.falls(mut s: Sweep, changed: [Coord], tick: u64) {
+    unsettle(mut s.world, changed)
+    let budget = if tick % 2 == 0 { Budget {} } else { Budget { per_tick: 3_000, island: 1_500 } }
+    let settled = settle(mut s.world, s.g.base, budget, tick)
+    for x in [settled.visited, settled.bricks, settled.left, settled.islands.len()] { s.fall.word(x) }
+    rows(mut s.fall, s.world)
+    for n in 0..settled.islands.len() {
+        let i: view Island = settled.islands[n]
+        for v in i.voxels { s.fall.at(v) }
+        s.fall.bytes(i.values)
+        s.fall.at(i.low)
+        s.fall.at(i.high)
+        s.fall.boxed(i.bounds)
+        s.fall.fs(i.volume)
+        s.fall.vec(i.center)
+        s.fall.f(i.total())
+        s.fall.word(i.material().to_u64())
+        let lump = i.lump()
+        s.fall.flag(lump is .Some(_))
+        let .Some(l) = lump else { continue }
+        s.fall.bytes(l.encode())
+        s.fall.flag(Lump.decode(l.encode()) == .Some(l.clone()))
+        if n < 3 {
+            let pieces = 1 + s.rng.below(14).to_u64()
+            let seed = s.rng.next_u64()
+            s.breaks(l, pieces, seed, tick)
+            let coarse = l.coarser()
+            s.breaks(coarse, pieces, seed, tick)
+            s.fall.bytes(coarse.coarser().voxels)
+        }
+    }
+}
+
+priv fn Sweep.breaks(mut s: Sweep, l: Lump, count: u64, seed: u64, tick: u64) {
+    let voxel = s.g.base.config.voxel
+    let b = l.bounds(voxel)
+    s.pieces.at(l.low)
+    s.pieces.at(l.size)
+    s.pieces.word(l.count())
+    s.pieces.bytes(l.voxels)
+    s.pieces.boxed(b)
+    let labels = l.cells(voxel, count, seed)
+    for x in labels { s.pieces.word(x.to_u64()) }
+    let look: Option<view ig.terrain.GroundLook> = if tick % 2 == 0 { .Some(s.look) } else { .None }
+    let origin = ig.math.vec3((b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5, (b.min.z + b.max.z) * 0.5)
+    let f = l.pieces(labels, s.g.base, look, origin) { v => Shard { v } }
+    for v in f.vertices { s.pieces.vertex(v.v) }
+    for i in f.indices { s.pieces.word(i.to_u64()) }
+    for p in f.fragments {
+        s.pieces.vec(p.centroid)
+        s.pieces.fs([p.volume, p.radius])
+        for x in [p.vertices.from, p.vertices.to, p.indices.from, p.indices.to] { s.pieces.word(x.to_u64()) }
+    }
+}
+
+/// A point within `reach` of where it is, over or under the ground.
+priv fn Sweep.point(s: Sweep, mut r: ig.math.Rng, reach: f32) -> ig.math.Vec3 {
+    let x = s.x + reach * r.signed()
+    let z = s.z + reach * r.signed()
+    ig.math.vec3(x, height_in(s.g, x, z) + r.range(-3.0, 5.0), z)
+}
+
+priv fn Sweep.asks(mut s: Sweep, tick: u64) {
+    let size = s.g.base.config.voxel
+    let r = ig.math.Rng.seeded(1000 + tick)
+    // Every question before a digest is written to: the matter is the world's to look at.
+    let (d, l) = (s.ask, s.lines)
+    let points: Vec<ig.math.Vec3> = []
+    for _ in 0..120 { points.push(s.point(mut r, 7.0)) }
+    let ends: Vec<ig.math.Vec3> = []
+    for _ in 0..240 { ends.push(s.point(mut r, 9.0)) }
+    let matter = s.world.state.matter.over(s.world.nodes, s.g.base)
+    let walls = Walls {}
+    let floors: Vec<f32> = []
+    for n in 0..120 {
+        let p = points[n]
+        d.maybe(matter.floor_under(p.x, p.z, p.y))
+        d.maybe(matter.top(p.x, p.z))
+        d.flag(matter.solid_at(p))
+        let body = ig.math.Aabb.from_center(p, ig.math.vec3(0.4, 0.9, 0.4))
+        match matter.hit(body) { .None => d.word(2), .Some(is_hit) => d.flag(is_hit) }
+        d.flag(matter.slow_within(body))
+        d.flag(matter.tops_over(body, p.y))
+        d.column(matter.column_at(p.x, p.z), p.y, size)
+        let leasts: [f32; 4] = [p.y, p.y, -std.f32.INFINITY, std.f32.NAN]
+        let least = leasts[n % 4]
+        if n % 2 == 0 {
+            matter.walls(body, least, mut walls) { x, z => p.y + ((x - p.x).abs() + (z - p.z).abs()) * 0.5 }
+        } else {
+            matter.walls_with_land(body, least, mut walls) { x, z => p.y + ((x - p.x).abs() + (z - p.z).abs()) * 0.5 }
+        }
+        for w in walls.found { d.boxed(w) }
+        if n % 10 == 0 {
+            let (i, k) = (floor(p.x / size), floor(p.z / size))
+            matter.floors(Patch { i0: i - 5, i1: i + 6, k0: k - 4, k1: k + 7 }, p.y, mut floors)
+            d.fs(floors)
+            d.word(matter.column_key(i >> 4, k >> 4))
+        }
+    }
+    let margins: [f32; 3] = [0.0, 0.1, 1.0]
+    for n in 0..120 {
+        let (a, b) = (ends[n * 2], ends[n * 2 + 1])
+        if n % 3 == 0 { b.y = a.y }
+        l.flag(matter.blocks_line(a, b, margins[n % 3]))
+        if n % 4 == 0 { l.maybe(matter.raycast(a, b.sub(a).normalize_or_zero(), 14.0)) }
+    }
+    let report = matter.report()
+    for x in [report.pages, report.bricks, report.bytes] { d.word(x) }
+    s.ask = d
+    s.lines = l
+}
+
+priv fn Digest.column(mut d: Digest, column: Column, y: f32, size: f32) {
+    let c = column
+    d.flag(c.is_slow())
+    d.maybe(c.changed_from())
+    match c.under(y) {
+        .Floor { top } => {
+            d.word(0)
+            d.f(top)
+        },
+        .Inside { top } => {
+            d.word(1)
+            d.f(top)
+        },
+    }
+    let runs: Vec<Span> = []
+    c.runs(y - 2.0, y + 2.5, mut runs)
+    for r in runs { d.fs([r.low, r.high]) }
+    d.flag(c.solid_at(y))
+    d.word(match c.material_at(y) { .Some(m) => m.to_u64(), .None => 99 })
+    let j = floor(y / size)
+    let out: [u8; 40] = [0; 40]
+    c.voxels(j - 20, mut out)
+    d.bytes(out)
+    d.word(c.at(j).to_u64())
+}
+
+priv fn Sweep.draws(mut s: Sweep, changed: [Coord], tick: u64) {
+    let d = s.mesh
+    let columns: Vec<(i32, i32)> = []
+    for c in changed { columns.push((c.x, c.z)) }
+    columns.sort()
+    columns.dedup()
+    let matter = s.world.state.matter.over(s.world.nodes, s.g.base)
+    for n in 0..std.num.min(columns.len(), 3) {
+        let (x, z) = columns[n]
+        let look: Option<view ig.terrain.GroundLook> = if (n + tick) % 3 != 0 { .Some(s.look) } else { .None }
+        d.mesh(matter.mesh(x, z, look))
+        d.mesh(matter.mesh(x + 1, z, look))
+    }
+    for (x, z) in matter.slow_columns() { d.ints([x, z]) }
+    s.mesh = d
+}
+
+/// The ground water runs over: what is there now, the map's edge, and a lake over its lowest tenth.
+@derive(Copy)
+priv struct Shores { matter: Matter, ground: view ig.terrain.Heightfield, low: ig.math.Vec2, high: ig.math.Vec2, lake: f32 }
+
+priv fn Shores.bed(s: Shores, c: Cell) -> Bed {
+    let p = c.middle()
+    let land = s.ground.height_at(p.x, p.y)
+    if p.x < s.low.x || p.y < s.low.y || p.x > s.high.x || p.y > s.high.y { return .Drain(land - 1.0) }
+    if land < s.lake { .Drain(s.lake) } else { .Ground(s.matter.top(p.x, p.y) ?? land) }
+}
+
+priv fn Sweep.pours(mut s: Sweep, tick: u64) {
+    let matter = s.world.state.matter.over(s.world.nodes, s.g.base)
+    let d = pour_over(matter, s.g.land.ground, s.x, s.z, tick, s.water)
+    s.water = d
+}
+
+priv fn pour_over(matter: Matter, ground: ig.terrain.Heightfield, near_x: f32, near_z: f32, tick: u64, water: Digest) -> Digest {
+    let heights = ground.range()
+    let shores = Shores {
+        matter, ground, low: ground.frame.origin, high: ground.frame.far(),
+        lake: heights.low + (heights.high - heights.low) * 0.1,
+    }
+    let d = water
+    let r = ig.math.Rng.seeded(5000 + tick)
+    let volumes: [f32; 3] = [2.0, 60.0, std.f32.INFINITY]
+    let wets: Vec<Wet> = []
+    for n in 0..3 {
+        let x = near_x + 4.0 * r.signed()
+        let at = Cell.of(x, near_z + 4.0 * r.signed())
+        let pit = descend(at) { c => shores.bed(c) }
+        d.flag(pit is .Some(_))
+        d.cell(pit ?? Cell { i: 0, k: 0 })
+        let p = pour(at, volumes[n]) { c => shores.bed(c) }
+        d.poured(p)
+        let level = shores.bed(at).height() + r.range(0.1, 1.2)
+        let stood = stand(at, level) { c => shores.bed(c) }
+        d.poured(stood)
+        d.poured(stand_volume(at, level, r.range(0.5, 20.0)) { c => shores.bed(c) })
+        for q in [p, stood] {
+            let .Some(q) = q else { continue }
+            d.flag(is_joined(q.wet) { c => shores.bed(c) })
+            d.flag(wet(q.pit, q.wet.level) { c => shores.bed(c) } == q.wet)
+            wets.push(q.wet.clone())
+        }
+    }
+    for a in wets {
+        for b in wets { d.flag(a.overlaps(b)) }
+        for _ in 0..20 {
+            let x = near_x + 8.0 * r.signed()
+            let z = near_z + 8.0 * r.signed()
+            let is_near = a.reaches(ig.math.vec2(x, z), ig.math.vec2(x + 1.0, z + 2.0))
+            d.word((if a.covers(x, z) { 2 } else { 0 }) + (if is_near { 1 } else { 0 }))
+        }
+    }
+    d
+}
+
+/// The case `name` swept in `steps` steps, against the golden file.
+priv fn check_case(name: str, g: Ground, steps: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let l = Lines { of: name.clone() }
+    generated(g, mut l)
+    let s = sweep_of(g)
+    for tick in 0..steps {
+        s.step(tick)
+        if tick % 5 != 4 { continue }
+        l.push("$tick-edit", s.edit.h)
+        l.push("$tick-fall", s.fall.h)
+        l.push("$tick-pieces", s.pieces.h)
+        l.push("$tick-ask", s.ask.h)
+        l.push("$tick-lines", s.lines.h)
+        l.push("$tick-mesh", s.mesh.h)
+        l.push("$tick-water", s.water.h)
+    }
+    compare(l)?
+}
+
+test "digging the valley is the reference's" {
+    provide { std.sys.Host } { check_case("valley", valley_of("0.25", false)?, 40)? }
+}
+
+test "digging what is stamped in the valley is the reference's" {
+    provide { std.sys.Host } { check_case("stamped", valley_of("0.25", true)?, 60)? }
+}
+
+test "voxels of other sizes are the reference's" {
+    provide { std.sys.Host } {
+        check_case("fine", valley_of("0.125", true)?, 10)?
+        check_case("odd", valley_of("0.3", true)?, 20)?
+        check_case("coarse", valley_of("0.7", true)?, 20)?
+    }
+}
+
+test "a map of the game is the reference's" {
+    provide { std.sys.Host } {
+        let matter = read("${GAME}/terrain/matter/default.json")?
+        check_case("wood-valley", ground_of(read("${GAME}/terrain/wood-valley.json")?, 7, matter)?, 20)?
+    }
+}
+
+test "the prologue's matter is the reference's" { provide { std.sys.Host } { check_case("prologue", level("prologue", 7)?, 20)? } }
+
+test "the walled pass's matter is the reference's" { provide { std.sys.Host } { check_case("walled-pass", level("walled-pass", 11)?, 20)? } }
+
+test "the ruins' matter is the reference's" { provide { std.sys.Host } { check_case("seiryo-ruins", level("seiryo-ruins", 31)?, 20)? } }

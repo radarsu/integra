@@ -1,0 +1,96 @@
+/// What a client's frame costs (`blood bench client`), as `oracle/client bench` times the Rust's: a state in, the
+/// world it says compared with what was predicted, the six ticks since played again, and one more.
+namespace ig.client
+
+/// How many bodies share the arena with the client's, and how many states are made before the first frame.
+priv const CROWD: u32 = 64
+priv const FRAMES: u64 = 2048
+priv const BENCH_LEAD: u32 = 6
+
+priv fn own_push(seq: u32) -> Push { Push { dx: (seq / 20 % 3).to_i32() - 1, fire: if seq % 31 == 0 { 1 } else { 0 } } }
+
+/// The states of a play whose wind changes every tick, so that none is as the client predicted it; the last of its
+/// commands each acknowledges is [[BENCH_LEAD]] behind the client's own next.
+priv fn bench_states(game: ig.kernel.Game<Arena, Push>) -> Vec<Vec<u8>> fails { ig.kernel.BadStart } {
+    let (w, encoder, kinds) = (
+        game.start(.None, 1)?, ig.protocol.StateEncoder.new(.Acknowledged), game.rules.signal_kinds()
+    )
+    let out: Vec<Vec<u8>> = []
+    for t in 0..FRAMES {
+        let input: ig.kernel.TickInput<Push> = ig.kernel.TickInput.new(t)
+        if t == 0 {
+            for n in 1u32..CROWD + 2 {
+                input.events.push(.Join(ig.kernel.Join { actor: ig.kernel.ActorId { raw: n }, identity: n.to_u64() }))
+            }
+        }
+        input.events.push(.Time { unix: t % 5 })
+        let ack = t.to_u32().saturating_sub(BENCH_LEAD)
+        input.set_command(ig.kernel.ActorId { raw: 1 }, own_push(ack))
+        for n in 2u32..CROWD + 2 {
+            let push = Push {
+                dx: ((t.to_u32() / 37 + n) % 3).to_i32() - 1, fire: if (t.to_u32() + n) % 29 == 0 { 1 } else { 0 }
+            }
+            input.set_command(ig.kernel.ActorId { raw: n }, push)
+        }
+        let _ = game.step(mut w, input)
+        let (told, signals): (ig.kernel.Signals, Vec<u8>) = (w.signals.clone(), [])
+        told.without_private(kinds)
+        told.encode(kinds, mut signals)
+        let bytes = encoder.encode(ig.protocol.StateMsg {
+            ack, queued: 1, buffered_ms: 8.0, snapshot: w.snapshot(), signals
+        })
+        // Every state is on the one before it: the client has it by the time the next is made.
+        encoder.acknowledge(encoder.next_id() - 1)
+        out.push(bytes)
+    }
+    out
+}
+
+/// A client from its first state on.
+priv struct Bench { p: Predictor<Arena, Push>, inbound: ig.protocol.Inbound, nodes: ig.kernel.Nodes }
+
+priv fn Bench.new(game: ig.kernel.Game<Arena, Push>) -> Bench {
+    let p = Predictor.new(game, ig.kernel.ActorId { raw: 1 })
+    p.observe_rtt(100.0)
+    Bench { p, inbound: std.Default.default(), nodes: ig.kernel.Nodes.new() }
+}
+
+priv fn Bench.frame(
+    mut b: Bench, game: ig.kernel.Game<Arena, Push>, state: [u8]
+) -> u64 fails { ig.kernel.SnapshotError } {
+    if b.inbound.take(state, mut b.nodes) is .Message(message) && message is .State(state) {
+        let _ = b.p.on_state(game, state, b.nodes, still)?
+    }
+    let _ = b.p.local_tick(game, own_push(b.p.acked() + b.p.pending().to_u32() + 1), still)
+    b.p.take_signals().len()
+}
+
+pub fn bench_frame(mut b: std.perf.Bencher) -> u64 {
+    let sum: Option<u64> = try framed(mut b)
+    sum ?? 0
+}
+
+priv fn framed(
+    mut b: std.perf.Bencher
+) -> u64 fails { ig.kernel.Unordered, ig.kernel.BadStart, ig.kernel.SnapshotError } {
+    let game = arena()?
+    let (states, client, at, sum) = (bench_states(game)?, Bench.new(game), 0u64, 0u64)
+    while b.step() {
+        sum += client.frame(game, states[at])?
+        at += 1
+        if at == FRAMES {
+            client = Bench.new(game)
+            at = 0
+        }
+    }
+    sum
+}
+
+test "a benched frame replays its six ticks" {
+    let game = arena()?
+    let (states, client) = (bench_states(game)?, Bench.new(game))
+    for state in states { let _ = client.frame(game, state)? }
+    assert client.p.pending() == BENCH_LEAD.to_u64() + 1 && client.p.settings.cost.replays == FRAMES
+        && client.p.replayed() == 12_267
+    assert client.p.predicted() is .Some(w) && ig.kernel.hex16(w.hash().raw) == "aede9894edaa39b0" // As the Rust's.
+}

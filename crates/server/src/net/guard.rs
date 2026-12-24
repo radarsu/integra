@@ -2,6 +2,8 @@
 
 use super::*;
 
+use integra_control::accounts::household;
+
 /// Connection and seat limits shared by every session.
 pub struct Guard {
     pub(crate) per_ip: usize,
@@ -23,8 +25,10 @@ impl Guard {
         })
     }
 
-    /// Count a connection from `ip`, unless it has too many already.
+    /// Count a connection from `ip`, unless its household has too many already ([`household`]: of IPv6 it is given
+    /// more addresses than any count would hold it to).
     pub(crate) fn connect(self: &Arc<Self>, ip: IpAddr) -> Option<Slot> {
+        let ip = household(ip);
         let mut open = self.open.lock().unwrap();
         let count = open.entry(ip).or_default();
         if *count >= self.per_ip {
@@ -73,5 +77,22 @@ impl Drop for Slot {
                 open.remove(&self.ip);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_household_has_so_many_connections_whichever_of_its_addresses_they_come_from() {
+        let guard = Guard::new(8, 2);
+        let from = |address: &str| guard.connect(address.parse().unwrap());
+        let (first, second) = (from("2001:db8:1:2::1"), from("2001:db8:1:2:3:4:5:6"));
+        assert!(first.is_some() && second.is_some());
+        assert!(from("2001:db8:1:2::9").is_none());
+        assert!(from("2001:db8:1:3::1").is_some());
+        drop(first);
+        assert!(from("2001:db8:1:2::9").is_some());
     }
 }

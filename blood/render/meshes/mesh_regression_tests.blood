@@ -1,0 +1,684 @@
+/// What meshes look like against each other: culled or not, packed or not, one mesh or its stand-in, in chunks or
+/// apart. Every picture here is drawn by this renderer, under what a frame of the Rust's had in its uniform blocks
+/// (`picture_tests.blood`). `gpu-run --cpu -- blood test render/meshes/mesh_regression_tests.blood`.
+namespace ig.render
+
+/// Where the scene's block has its wind.
+priv const WIND_AT: u64 = 704
+/// And the band of its handover.
+priv const HANDOVER_AT: u64 = 1288
+
+/// The camera of the blocks these pictures are drawn under, `eye_after(0.0)`, looks at (0, 0.7, -2). In the middle of
+/// its picture, as deep as the origin:
+priv const AHEAD: ig.math.Vec3 = ig.math.Vec3 { x: 0.3, y: 1.075, z: 0.0 }
+
+/// A stage under a frame's blocks.
+priv fn looking(settings: Settings, switches: Switches = Switches { ground_cache: false }) -> MeshStage
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused, std.sys.IoError } {
+    let s = MeshStage.new(11, PICTURE_SIZE, settings, switches)?
+    let _ = s.hold(std.sys.Fs.read("render/golden/meshes-solid.bin")?)
+    s
+}
+
+/// The prepass, for what it hides and what it occludes.
+priv fn hiding() -> Settings { Settings { ambient_occlusion: true, occlusion_culling: true, ..scene_alone() } }
+
+/// A unit cube, its texture coordinates across each face.
+priv fn cube_of(color: ig.math.Vec3) -> Triangles {
+    let (corners, indices) = cube()
+    let vertices: Vec<MeshVertex> = []
+    for c in corners {
+        let (a, b) = if c.normal.x != 0.0 { (c.position.y, c.position.z) } else if c.normal.y != 0.0 {
+            (c.position.x, c.position.z)
+        } else {
+            (c.position.x, c.position.y)
+        }
+        vertices.push(MeshVertex {
+            position: c.position.scale(0.5), normal: c.normal, color
+            params: .{ x: a * 0.5 + 0.5, y: 0.5 - b * 0.5, z: 0.0 }
+        })
+    }
+    Triangles { vertices, indices }
+}
+
+pub fn MeshStage.cube(mut s: MeshStage, shading: Shading, color: ig.math.Vec3 = ig.math.Vec3.splat(0.5)) -> MeshId {
+    s.mesh(cube_of(color), shading)
+}
+
+/// What is drawn of `instances` of `mesh` for this frame alone.
+pub fn MeshStage.once(mut s: MeshStage, mesh: MeshId, instances: [MeshInstance]) -> Vec<u8> needs { ig.gpu.Driver } {
+    let count = instances.len().to_u32()
+    s.draw(Shown {
+        eye: eye_after(0.0), meshes: [.Transient { mesh, first: 0, count }], instances: [i for i in instances]
+    }, [])
+}
+
+/// What the stage's sets look like.
+pub fn MeshStage.sets_alone(mut s: MeshStage) -> Vec<u8> needs { ig.gpu.Driver } {
+    s.draw(Shown { eye: eye_after(0.0) }, [])
+}
+
+/// Bakes the stand-in of `parts` drawn together.
+pub fn MeshStage.stand_in(mut s: MeshStage, parts: [MeshId]) -> MeshId fails { std.NotFound } {
+    let entries: Vec<ig.gpu.BindEntry> = []
+    s.uniforms.bind(mut entries)
+    s.baked.bind(mut entries)
+    s.meshes.bake_impostor(mut s.core, entries, parts) ?? fail std.NotFound {}
+}
+
+/// Pixels of `a` further than `within` from `b`'s in any channel, and the pictures' mean difference.
+priv fn pixels_apart(a: [u8], b: [u8], within: u32) -> (u64, f32) requires a.len() == b.len() {
+    let pixels: u64 = 0
+    let sum: u64 = 0
+    for i in 0..a.len() / 4 {
+        let most: u32 = 0
+        for c in 0..4 {
+            let d = std.num.max(a[i * 4 + c], b[i * 4 + c]) - std.num.min(a[i * 4 + c], b[i * 4 + c])
+            most = std.num.max(most, d.to_u32())
+            sum += d.to_u64()
+        }
+        if most > within { pixels += 1 }
+    }
+    (pixels, sum.to_f32() / a.len().to_f32())
+}
+
+/// The mean colour of what `a` has that `b` has not.
+priv fn colour_of(a: [u8], b: [u8]) -> ig.math.Vec3 {
+    let sum = ig.math.Vec3.ZERO
+    let count: f32 = 0.0
+    for i in 0..a.len() / 4 {
+        if a[i * 4..i * 4 + 3] == b[i * 4..i * 4 + 3] { continue }
+        sum = sum.add(.{ x: a[i * 4].to_f32(), y: a[i * 4 + 1].to_f32(), z: a[i * 4 + 2].to_f32() })
+        count += 1.0
+    }
+    sum.scale(1.0 / count.max(1.0))
+}
+
+priv fn texel(picture: [u8], x: u64, y: u64) -> [f32; 3] {
+    let at = (y * PICTURE_SIZE.to_u64() + x) * 4
+    [picture[at].to_f32(), picture[at + 1].to_f32(), picture[at + 2].to_f32()]
+}
+
+/// The GPU's counts of the stage's sets, once they come back.
+pub fn MeshStage.counted(mut s: MeshStage, shown: Shown) -> CullStats needs { ig.gpu.Driver } {
+    for _ in 0..2 { let _ = s.draw(shown, []) }
+    s.meshes.statics.culling.collect(mut s.core)
+    s.meshes.statics.culling.stats
+}
+
+test "the gpu culls what the camera cannot see, as sets are written and change size" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(hiding())?
+        // (A plain cube would be merged, which the CPU culls.)
+        let mesh = s.cube(.Bark)
+        let grid: Vec<MeshInstance> = []
+        for i in 0..10 {
+            for j in 0..10 {
+                let x = i.to_f32() * 0.6 - 2.7
+                let y = j.to_f32() * 0.6 - 0.7
+                for z in [-6.0f32, 12.0] { grid.push(standing(.{ x, y, z }, 1.0)) }
+            }
+        }
+        s.place(mesh, grid)
+        let open = Shown { eye: eye_after(0.0) }
+        let wall: Vec<Instance> = [
+            Instance.new(.{ x: 0.0, y: 1.0, z: -2.0 }, .{ x: 20.0, y: 20.0, z: 0.2 }, ig.math.Vec3.splat(0.4))
+        ]
+        let walled = Shown { eye: eye_after(0.0), boxes: wall }
+        let seen = s.counted(open)
+        assert seen.sets == 1 && seen.instances == 200
+        // Half of it is behind the camera; nothing hides the rest.
+        assert seen.in_frustum == 100 && seen.drawn == 100
+        let hidden = s.counted(walled)
+        assert hidden.in_frustum == 100 && hidden.drawn == 0
+        let culled = s.draw(walled, [])
+        let sets = std.mem.take(mut s.sets)
+        assert pixels_apart(culled, s.draw(walled, []), 0).0 == 0
+        s.sets = sets
+        // Written across the clusters they were in: their spheres follow, wider and narrower.
+        let set = s.sets[0]
+        let ahead = standing(.{ x: 0.0, y: 1.0, z: -6.0 }, 1.0)
+        let aside = standing(.{ x: 1000.0, y: 1.0, z: -6.0 }, 1.0)
+        let moved: Vec<MeshInstance> = Vec.filled(65, ahead)
+        let gone: Vec<MeshInstance> = Vec.filled(65, aside)
+        s.meshes.statics.write(mut s.core, set, 0, moved)
+        assert s.counted(open).drawn == 132
+        s.meshes.statics.write(mut s.core, set, 0, gone)
+        assert s.counted(open).drawn == 67
+        for count in [8193u64, 33, 1, 65] {
+            let all: Vec<MeshInstance> = Vec.filled(count, ahead)
+            s.meshes.statics.replace(mut s.core, set, all)
+            let stats = s.counted(open)
+            if count < MIN_GPU_INSTANCES { continue }
+            assert stats.drawn == count
+            if count < MIN_CLUSTERED_INSTANCES { continue }
+            s.meshes.statics.write(mut s.core, set, 0, gone)
+            assert s.counted(open).drawn == count - 65
+            s.meshes.statics.write(mut s.core, set, 0, moved)
+            assert s.counted(open).drawn == count
+        }
+        s.close()
+    }
+}
+
+/// Draws a frame, and what its culling counted of it.
+priv fn MeshStage.drawn_and_counted(mut s: MeshStage, shown: Shown) -> (Vec<u8>, CullStats)
+    needs { ig.gpu.Driver } {
+    let picture = s.draw(shown, [])
+    s.meshes.statics.culling.collect(mut s.core)
+    (picture, s.meshes.statics.culling.stats)
+}
+
+test "what the last frame's depth hid is whole in the first frame that shows it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(hiding())?
+        let still = std.sys.Fs.read("render/golden/meshes-solid.bin")?
+        // The same frame seen from a little to the side.
+        let aside = still.clone()
+        let views = STAGE_VIEWS * ig.gpu.Packed.size<ViewUniform>()
+        aside.copy_from_slice(0, std.sys.Fs.read("render/golden/meshes-shapes.bin")?, 0, views)
+        let maps = s.r.maps(32)
+        let surface = s.meshes.statics.add_maps(mut s.core, maps) ?? fail std.NotFound {}
+        // Dear enough that a second phase is worth its while.
+        let t = s.r.prop(32, 0.02, 0.3, false)
+        assert t.indices.len() / 3 * 64 > MIN_HIDDEN_TRIANGLES
+        let scan = s.meshes.statics.upload_textured(mut s.core, t.vertices, t.indices, surface) ?? fail std.NotFound {}
+        let grid: Vec<MeshInstance> = []
+        for i in 0..64 {
+            grid.push(standing(.{ x: (i % 8).to_f32() * 0.7 - 2.6, y: 0.8, z: -3.0 - (i / 8).to_f32() * 0.8 }, 1.0))
+        }
+        s.place(scan, grid)
+        let wall: Vec<Instance> = [
+            Instance.new(.{ x: 0.0, y: 1.0, z: -1.0 }, .{ x: 20.0, y: 20.0, z: 0.2 }, ig.math.Vec3.splat(0.4))
+        ]
+        let covered = Shown { eye: eye_after(0.0), boxes: wall }
+        let open = Shown { eye: eye_after(0.2) }
+        for frame in 0..4 {
+            let engaged = !s.meshes.statics.culling.is_two_phase()
+            let (_, stats) = s.drawn_and_counted(covered)
+            assert stats.in_frustum == 64 && stats.drawn == 0
+            if frame == 0 {
+                assert !s.meshes.statics.culling.is_two_phase() && stats.prepassed == 64
+            } else if engaged && s.meshes.statics.culling.is_two_phase() {
+                // Its retry is not read back yet: nothing is counted as drawn there, not all it may draw.
+                assert s.drew("prepass retry") == (1, 0)
+            }
+        }
+        assert s.meshes.statics.culling.is_two_phase() && s.meshes.statics.culling.stats.prepassed == 0
+        // The camera moves as the wall goes: the very first picture is the one a whole prepass comes to.
+        let _ = s.hold(aside)
+        let (shown, stats) = s.drawn_and_counted(open)
+        assert s.meshes.statics.culling.is_two_phase()
+        assert stats.in_frustum == 64 && stats.drawn == 64 && stats.prepassed == 0 && stats.retried == 64
+        s.meshes.statics.culling.forget_history()
+        let (whole, stats) = s.drawn_and_counted(open)
+        assert !s.meshes.statics.culling.is_two_phase() && stats.prepassed == 64
+        assert pixels_apart(shown, whole, 0).1 < 0.02
+        // And there is something to see, occluded by its own.
+        assert pixels_apart(whole, s.draw(covered, []), 8).0 > 1000
+        // What is written in front of the wall is looked for where it is now.
+        let _ = s.hold(still)
+        for _ in 0..4 { let _ = s.drawn_and_counted(covered) }
+        assert s.meshes.statics.culling.is_two_phase()
+        let ahead: Vec<MeshInstance> = Vec.filled(4, standing(.{ x: 0.3, y: 1.0, z: 1.0 }, 1.0))
+        s.meshes.statics.write(mut s.core, s.sets[0], 0, ahead)
+        let (_, stats) = s.drawn_and_counted(covered)
+        assert s.meshes.statics.culling.is_two_phase() && stats.drawn == 4 && stats.prepassed == 4
+        // A picture that stands alone is predicted by nothing.
+        s.temporal = false
+        let _ = s.drawn_and_counted(covered)
+        assert !s.meshes.statics.culling.is_two_phase()
+        s.temporal = true
+        let _ = s.drawn_and_counted(covered)
+        assert s.meshes.statics.culling.is_two_phase()
+        // Nor is one of another size.
+        s.meshes.resize(mut s.core, s.targets)
+        let _ = s.drawn_and_counted(covered)
+        assert s.meshes.statics.culling.is_two_phase()
+        let other = Targets.new(mut s.core, s.uniforms, Size { width: 80, height: 48 })
+        s.meshes.resize(mut s.core, other)
+        let _ = s.drawn_and_counted(covered)
+        assert !s.meshes.statics.culling.is_two_phase()
+        s.close()
+    }
+}
+
+test "depth is drawn first only for sets the gpu is to cull by it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(Settings { occlusion_culling: true, ..scene_alone() })?
+        let mesh = s.cube(.Bark)
+        let at = standing(AHEAD, 1.0)
+        let lods = Lods { levels: [Level { meshes: [mesh], until: 50.0 }] }
+        let plain = s.meshes.statics.retain(mut s.core, mesh, [at])
+        let levelled = s.meshes.statics.retain_lods(mut s.core, lods, [at])
+        for (id, least) in [(plain, MIN_GPU_INSTANCES), (levelled, LOD_GPU_MIN)] {
+            s.sets = [id]
+            for count in [least - 1, least, 0, least, 1] {
+                let all: Vec<MeshInstance> = Vec.filled(count, at)
+                s.meshes.statics.replace(mut s.core, id, all)
+                let _ = s.sets_alone()
+                assert s.prepassed == (count >= least)
+                assert !s.meshes.statics.culling.is_two_phase()
+            }
+        }
+        s.close()
+        // Or where something else of the frame asks for it, whatever is drawn.
+        let occluded = looking(Settings { ambient_occlusion: true, occlusion_culling: true, ..scene_alone() })?
+        let _ = occluded.sets_alone()
+        assert occluded.prepassed
+        occluded.close()
+    }
+}
+
+test "an impostor stands in for its prop, and shares the hand-over's pixels with it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(scene_alone())?
+        let prop = s.cube(.Stone)
+        assert s.meshes.impostors.views.is_none()
+        let card = s.stand_in([prop])?
+        assert s.meshes.statics.impostor_stats() == ImpostorStats { impostors: 1, bytes: IMPOSTOR_BYTES }
+        let at = standing(AHEAD, 1.0)
+        let sky = s.sets_alone()
+        let meshed = s.once(prop, [at])
+        let carded = s.once(card, [at])
+        let covered = pixels_apart(meshed, sky, 8).0.to_f32()
+        let ratio = pixels_apart(carded, sky, 8).0.to_f32() / covered
+        assert covered > 100.0 && ratio > 0.8 && ratio < 1.25
+        assert pixels_apart(meshed, carded, 0).1 < 12.0
+        // Each pixel is one or the other, so the prop is whole.
+        let half = MeshInstance { dissolved: 0.5, ..at }
+        let both = s.draw(Shown {
+            eye: eye_after(0.0), instances: [half]
+            meshes: [.Transient { mesh: prop, first: 0, count: 1 }, .Transient { mesh: card, first: 0, count: 1 }]
+        }, [])
+        assert (pixels_apart(both, sky, 8).0.to_f32() / covered - 1.0).abs() < 0.2
+        s.meshes.statics.remove(mut s.core, card)
+        assert s.meshes.statics.impostor_stats().impostors == 0
+        s.close()
+    }
+}
+
+/// Placements half a metre apart.
+priv fn row_of(count: u64) -> Vec<MeshInstance> {
+    [standing(.{ x: i.to_f32() * 0.5 - 2.0, y: 1.0, z: -2.0 }, 1.0) for i in 0..count]
+}
+
+test "frames draw on without what was let go of" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(scene_alone())?
+        let worn = wardrobe(mut s)?
+        let bark = s.cube(.Bark)
+        let stone = s.cube(.Stone)
+        // The one drawn from its instances, which outgrow their buffer; the other merged, and merged anew.
+        s.place(bark, row_of(2))
+        s.place(stone, row_of(3))
+        let shown = Shown { eye: eye_after(0.0) }
+        let _ = s.draw(shown, figures(worn))
+        s.meshes.statics.replace(mut s.core, s.sets[0], row_of(200))
+        s.meshes.statics.replace(mut s.core, s.sets[1], row_of(5))
+        for _ in 0..2 { let _ = s.draw(shown, figures(worn)) }
+        let card = s.stand_in([stone])?
+        let _ = s.once(card, [standing(AHEAD, 1.0)])
+        s.meshes.statics.remove(mut s.core, card)
+        s.meshes.statics.release(mut s.core, s.sets[1])
+        let _ = s.draw(shown, figures(worn))
+        s.meshes.models.release(mut s.core, worn.model)
+        s.meshes.statics.remove(mut s.core, bark)
+        let left = s.sets_alone()
+        s.sets.clear()
+        assert left == s.sets_alone()
+        s.meshes.statics.remove(mut s.core, stone)
+        assert left == s.once(stone, [standing(AHEAD, 1.0)])
+        s.close()
+    }
+}
+
+/// Maps of `side` texels, `top` in the image's upper half and `bottom` in its lower.
+priv fn halved_maps(side: u32, top: [u8; 4], bottom: [u8; 4]) -> Prepared {
+    let maps = plain_maps(side, 0, 0, 0)
+    let base_color: Vec<u8> = []
+    for i in 0..side * side { for v in if i < side * side / 2 { top } else { bottom } { base_color.push(v) } }
+    if maps.surface is .Some(t) {
+        maps.surface = .Some(ig.model.Textures { base_color, normal: t.normal.clone(), orm: t.orm.clone(), ..t })
+    }
+    maps
+}
+
+priv const RED: [u8; 4] = [220, 30, 30, 255]
+priv const GREEN: [u8; 4] = [30, 220, 30, 255]
+
+test "a scan is drawn in its maps, the right way up, and baked with them" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(scene_alone())?
+        let maps = s.meshes.statics.add_maps(mut s.core, halved_maps(64, RED, GREEN)) ?? fail std.NotFound {}
+        let quad = s.meshes.statics.upload_textured(mut s.core, scan_quad(), QUAD_INDICES, maps) ?? fail std.NotFound {}
+        let at = standing(AHEAD, 1.0)
+        let picture = s.once(quad, [at])
+        // The image's first row is where `v` is 0: along the quad's top.
+        let above = texel(picture, 48, 38)
+        let below = texel(picture, 48, 58)
+        assert above[0] > above[1] + 40.0 && below[1] > below[0] + 40.0
+        let sky = s.sets_alone()
+        // Each of two in its own maps, and their stand-ins in theirs.
+        for (r, g) in [(200u8, 40u8), (40, 200)] {
+            let maps = s.meshes.statics.add_maps(mut s.core, plain_maps(64, r, g, 30)) ?? fail std.NotFound {}
+            let t = cube_of(ig.math.Vec3.splat(1.0))
+            let block = s.meshes.statics.upload_textured(mut s.core, t.vertices, t.indices, maps)
+                ?? fail std.NotFound {}
+            let card = s.stand_in([block])?
+            let meshed = s.once(block, [at])
+            let carded = s.once(card, [at])
+            let ratio = pixels_apart(carded, sky, 8).0.to_f32() / pixels_apart(meshed, sky, 8).0.to_f32()
+            assert ratio > 0.8 && ratio < 1.25
+            for picture in [meshed, carded] {
+                let c = colour_of(picture, sky)
+                assert if r > g { c.x > c.y + 40.0 } else { c.y > c.x + 40.0 }
+            }
+        }
+        s.close()
+    }
+}
+
+test "an overlay lies over its scan at coordinates of its own, outlives its maps and moves in no wind" {
+    for packed_vertices in [true, false] {
+        provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+            let s = looking(scene_alone(), Switches { ground_cache: false, packed_vertices })?
+            let base = s.meshes.statics.add_maps(mut s.core, plain_maps(32, 220, 30, 30)) ?? fail std.NotFound {}
+            // Nothing in its upper half, green in its lower.
+            let over = s.meshes.statics.add_maps(mut s.core, halved_maps(32, [30, 220, 30, 0], GREEN))
+                ?? fail std.NotFound {}
+            let quad = scan_quad()
+            let at = standing(AHEAD, 1.0)
+            let scan = s.meshes.statics.upload_textured(mut s.core, quad, QUAD_INDICES, base) ?? fail std.NotFound {}
+            let before = s.once(scan, [at])
+            let (_, wanted) = s.core.pipelines.count()
+            // Upside down over the scan: what shows is at the quad's top.
+            let layer: Vec<ig.math.Vec2> = [.{ x: v.params.x, y: 1.0 - v.params.y } for v in quad]
+            let mesh = s.meshes.statics.upload_layered(mut s.core, quad, QUAD_INDICES, base, over, layer)
+                ?? fail std.NotFound {}
+            let _ = s.core.install()
+            assert s.core.pipelines.count().1 > wanted
+            // The scans without an overlay are drawn as they were.
+            assert s.once(scan, [at]) == before
+            s.meshes.statics.remove_maps(mut s.core, over)
+            s.meshes.statics.remove_maps(mut s.core, base)
+            let card = s.stand_in([mesh])?
+            for (id, more) in [(mesh, 40.0f32), (card, 0.0)] {
+                let picture = s.once(id, [at])
+                let above = texel(picture, 48, 38)
+                let below = texel(picture, 48, 58)
+                assert above[1] > above[0] + more && below[0] > below[1] + more
+            }
+            // Where sway is kept elsewhere it has coordinates: forty across would throw it metres.
+            let base = s.meshes.statics.add_maps(mut s.core, plain_maps(32, 220, 30, 30)) ?? fail std.NotFound {}
+            let far: Vec<ig.math.Vec2> = [.{ x: v.params.x * 40.0, y: v.params.y * 40.0 + 1.0 } for v in quad]
+            let still = s.meshes.statics.upload_layered(mut s.core, quad, QUAD_INDICES, base, base, far)
+                ?? fail std.NotFound {}
+            let golden = std.sys.Fs.read("render/golden/meshes-solid.bin")?
+            let blown = s.once(still, [at])
+            let wind = STAGE_VIEWS * ig.gpu.Packed.size<ViewUniform>() + WIND_AT
+            assert f32.from_bits(std.bytes.load_u32_le(golden, wind)).abs() > 1.0
+            for i in 0..16 { golden[wind + i] = 0 }
+            let _ = s.hold(golden)
+            assert s.once(still, [at]) == blown
+            s.close()
+        }
+    }
+}
+
+/// The columns of `picture` right of its middle.
+priv fn right_half(picture: [u8]) -> Vec<u8> {
+    let row = PICTURE_SIZE.to_u64() * 4
+    let half: Vec<u8> = []
+    for y in 0..PICTURE_SIZE.to_u64() { append_items(mut half, picture[y * row + row / 2 + 16..(y + 1) * row]) }
+    half
+}
+
+test "a scan with an overlay moves in no wind in any pass, and leaves the others as they were" {
+    for packed_vertices in [true, false] {
+        provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+            let s = looking(every_pass(), Switches { ground_cache: false, packed_vertices })?
+            // (Under what a frame with shadows had in its blocks.)
+            let blocks = std.sys.Fs.read("render/golden/meshes-deep.bin")?
+            let _ = s.hold(blocks)
+            s.floor()
+            let base = s.meshes.statics.add_maps(mut s.core, plain_maps(32, 150, 120, 90)) ?? fail std.NotFound {}
+            let t = cube_of(ig.math.Vec3.splat(1.0))
+            let scan = s.meshes.statics.upload_textured(mut s.core, t.vertices, t.indices, base) ?? fail std.NotFound {}
+            let right = standing(AHEAD.add(.{ x: 1.3, y: 0.0, z: 0.0 }), 1.0)
+            let alone = s.once(scan, [right])
+            let made = s.core.pipelines.count().1
+            // Forty across the quad: read as sway, it would throw it metres.
+            let quad = scan_quad()
+            let far: Vec<ig.math.Vec2> = [.{ x: v.params.x * 40.0, y: v.params.y * 40.0 + 1.0 } for v in quad]
+            let mesh = s.meshes.statics.upload_layered(mut s.core, quad, QUAD_INDICES, base, base, far)
+                ?? fail std.NotFound {}
+            let _ = s.core.install()
+            // The scene's two, the prepass's, the shadow maps' and the stand-ins' bakes' two: those alone are made.
+            std.r#test.assert_eq_str("made", "${s.core.pipelines.count().1 - made}", "6")
+            assert s.once(scan, [right]) == alone
+            let left = standing(AHEAD.sub(.{ x: 1.1, y: 0.0, z: 0.0 }), 0.7)
+            let beside = s.draw(Shown {
+                eye: eye_after(0.0), instances: [right, left]
+                meshes: [.Transient { mesh: scan, first: 0, count: 1 }, .Transient { mesh, first: 1, count: 1 }]
+            }, [])
+            assert beside != alone && right_half(beside) == right_half(alone)
+            // In still air and in wind: for a frame alone, retained alone, and among enough for the GPU to cull them.
+            let bare = s.sets_alone()
+            let shadows = s.drew("shadows").1
+            let ahead = s.drew("prepass").1
+            let still = blocks.clone()
+            let wind = STAGE_VIEWS * ig.gpu.Packed.size<ViewUniform>() + WIND_AT
+            assert f32.from_bits(std.bytes.load_u32_le(blocks, wind)).abs() > 1.0
+            for i in 0..16 { still[wind + i] = 0 }
+            for count in [0u64, 1, 20] {
+                let sets = s.sets.clone()
+                if count > 0 { s.place(mesh, Vec.filled(count, left)) }
+                let pictures: Vec<Vec<u8>> = []
+                for block in [still.clone(), blocks.clone()] {
+                    let _ = s.hold(block)
+                    pictures.push(if count == 0 { s.once(mesh, [left]) } else { s.sets_alone() })
+                    assert s.drew("shadows").1 >= shadows + 2 && s.drew("prepass").1 >= ahead + 2
+                }
+                assert pictures[0] != bare && pictures[0] == pictures[1]
+                s.sets = sets
+            }
+            s.close()
+        }
+    }
+}
+
+test "what the camera's draws are recorded as is recorded again where a level's run grows in its place" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(scene_alone())?
+        let mesh = s.cube(.Bark)
+        let away: Vec<MeshInstance> = [
+            standing(.{ x: (i % 5).to_f32() - 2.0, y: 0.6 + (i % 3).to_f32(), z: 2.0 - i.to_f32() * 0.1 }, 0.5)
+            for i in 0..LOD_GPU_MIN + 100
+        ]
+        let lods = Lods { levels: [Level { meshes: [mesh], until: 9.0 }] }
+        s.sets = [s.meshes.statics.retain_lods(mut s.core, lods, away)]
+        // From the near end of them, then from their middle: the one level's run starts where it did, and holds more.
+        for _ in 0..3 { let _ = s.sets_alone() }
+        assert s.meshes.statics.main_bundle.made.is_some()
+        let before = s.meshes.statics.culling.draw_parts(0, 0, 0)
+        let key = s.meshes.statics.main_bundle.key
+        let middle = Shown { eye: .{ x: 0.0, y: 2.0, z: -15.0 } }
+        let picture = s.draw(middle, [])
+        let after = s.meshes.statics.culling.draw_parts(0, 0, 0)
+        assert after.start == before.start && after.command == before.command && after.size > before.size
+        assert s.meshes.statics.main_bundle.key != key
+        for _ in 0..2 { assert s.draw(middle, []) == picture }
+        assert s.meshes.statics.main_bundle.made.is_some()
+        s.close()
+    }
+}
+
+test "a new device draws levels as the lost one had them, what rests on a boundary among them" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let lost = looking(scene_alone())?
+        let near = lost.cube(.Bark, .{ x: 0.8, y: 0.2, z: 0.1 })
+        let far = lost.cube(.Bark, .{ x: 0.1, y: 0.3, z: 0.8 })
+        // 6.2 m from the first eye and 6.8 from the second: past the boundary, but not by enough to change its level.
+        let lods = Lods { levels: [Level { meshes: [near], until: 6.6 }, Level { meshes: [far], until: 27.0 }] }
+        let set = lost.meshes.statics.retain_lods(mut lost.core, lods, [standing(AHEAD, 1.0)])
+        lost.sets = [set]
+        let _ = lost.sets_alone()
+        let aside = Shown { eye: eye_after(2.1) }
+        let picture = lost.draw(aside, [])
+        assert (AHEAD.sub(aside.eye).length() / 6.6 - 1.0025).abs() < 0.047
+        let made = looking(scene_alone())?
+        let MeshStage { core, meshes, .. } = move lost
+        made.meshes.take_over(mut made.core, move meshes)
+        made.sets = [set]
+        assert made.draw(aside, []) == picture
+        // One seen from there first is at the farther.
+        made.sets = [made.meshes.statics.retain_lods(mut made.core, lods, [standing(AHEAD, 1.0)])]
+        assert made.draw(aside, []) != picture
+        close_core(move core)
+        made.close()
+    }
+}
+
+/// Where instance `i` stands of rows of `wide`, `step` from one another, none with a face in another's plane: the GPU
+/// lists what it culls in any order, and the first drawn of two faces in one plane is the one seen.
+priv fn apart(i: u64, wide: u64, step: ig.math.Vec3) -> ig.math.Vec3 {
+    let along = (i % wide).to_f32()
+    let back = (i / wide).to_f32()
+    .{
+        x: along * step.x + back * 0.0037, y: back * step.y + along * 0.0041 + back * 0.00037
+        z: back * step.z - along * 0.0043 - back * 0.0007
+    }
+}
+
+test "a new device picks levels from where it is looked from, not as the lost one had them" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        for count in [2u64, LOD_GPU_MIN + 40] {
+            let lost = looking(scene_alone())?
+            let near = lost.cube(.Bark, .{ x: 0.8, y: 0.2, z: 0.1 })
+            let far = lost.cube(.Bark, .{ x: 0.1, y: 0.3, z: 0.8 })
+            let lods = Lods { levels: [Level { meshes: [near], until: 12.0 }, Level { meshes: [far], until: 90.0 }] }
+            let row: Vec<MeshInstance> = [
+                standing(AHEAD.add(apart(i, 8, .{ x: 0.1, y: 0.03, z: 0.0 })), 1.0) for i in 0..count
+            ]
+            let set = lost.meshes.statics.retain_lods(mut lost.core, lods, row)
+            lost.sets = [set]
+            // Far off, at the far level; then near, on the new device.
+            for _ in 0..3 { let _ = lost.draw(Shown { eye: eye_after(0.0).add(.{ x: 0.0, y: 0.0, z: 30.0 }) }, []) }
+            let made = looking(scene_alone())?
+            let MeshStage { core, meshes, .. } = move lost
+            made.meshes.take_over(mut made.core, move meshes)
+            made.sets = [set]
+            let taken_over = made.sets_alone()
+            made.sets = [made.meshes.statics.retain(mut made.core, near, row)]
+            assert pixels_apart(taken_over, made.sets_alone(), 0).0 == 0
+            made.sets = [made.meshes.statics.retain(mut made.core, far, row)]
+            assert pixels_apart(taken_over, made.sets_alone(), 8).0 > 200
+            close_core(move core)
+            made.close()
+        }
+    }
+}
+
+test "an lod set is culled with its new levels' meshes" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(scene_alone())?
+        // The same cube, round its instance's origin and thirty metres to its side.
+        let round = s.cube(.Bark)
+        let beside = cube_of(ig.math.Vec3.splat(0.5))
+        for v in mut beside.vertices { v.position.x += 30.0 }
+        let aside = s.mesh(beside, .Bark)
+        for count in [4u64, LOD_GPU_MIN + 40] {
+            // Their origins out of view, the cubes aside in the middle of the picture.
+            let row: Vec<MeshInstance> = [
+                standing(AHEAD.add(apart(i, 4, .{ x: 0.4, y: 0.0, z: -0.2 })).add(.{ x: -30.6, y: 0.0, z: 0.0 }), 1.0)
+                for i in 0..count
+            ]
+            let levels = Lods { levels: [Level { meshes: [round], until: 90.0 }] }
+            let set = s.meshes.statics.retain_lods(mut s.core, levels, row)
+            s.sets = [set]
+            let nothing = s.sets_alone()
+            let changed = Lods { levels: [Level { meshes: [aside], until: 90.0 }] }
+            s.meshes.statics.relevel(mut s.core, set, changed)
+            let relevelled = s.sets_alone()
+            s.sets = [s.meshes.statics.retain_lods(mut s.core, changed, row)]
+            let made = s.sets_alone()
+            assert pixels_apart(made, nothing, 8).0 > 200
+            assert pixels_apart(made, relevelled, 0).0 == 0
+        }
+        s.close()
+    }
+}
+
+test "an lod set draws what sets sorted by hand draw" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = looking(scene_alone())?
+        let near = s.cube(.Bark, .{ x: 0.8, y: 0.2, z: 0.1 })
+        let far = s.cube(.Bark, .{ x: 0.1, y: 0.3, z: 0.8 })
+        let lods = Lods { levels: [Level { meshes: [near], until: 11.5 }, Level { meshes: [far], until: 27.0 }] }
+        // Picked on the CPU, then on the GPU; each from where it was seen first, then from further on.
+        for count in [8u64, LOD_GPU_MIN + 40] {
+            let column: Vec<MeshInstance> = [
+                standing(.{
+                    x: (i % 4).to_f32() * 0.8 - 1.2, y: 0.6 + (i % 3).to_f32() * 0.5
+                    z: 2.6 - i.to_f32() * (34.0 / count.to_f32())
+                }, 1.0) for i in 0..count
+            ]
+            let set = s.meshes.statics.retain_lods(mut s.core, lods, column)
+            let memory: Vec<u32> = Vec.filled(count, UNPICKED)
+            for eye in [eye_after(0.0), ig.math.Vec3 { x: 1.6, y: 2.2, z: 3.6 }] {
+                let sorted: [Vec<MeshInstance>; 2] = [[], []]
+                for i in 0..count {
+                    let p = lods.pick(column[i].at.sub(eye).length(), 1.0, 1.0, memory[i])
+                    memory[i] = p.state
+                    if p.drawn { sorted[p.level].push(column[i]) }
+                }
+                assert !sorted[0].is_empty() && !sorted[1].is_empty() && sorted[0].len() + sorted[1].len() < count
+                s.sets = [set]
+                for _ in 0..2 { let _ = s.draw(Shown { eye }, []) }
+                let picked = s.draw(Shown { eye }, [])
+                let by_hand = [
+                    s.meshes.statics.retain(mut s.core, near, sorted[0])
+                    s.meshes.statics.retain(mut s.core, far, sorted[1])
+                ]
+                s.sets = [by_hand[0], by_hand[1]]
+                let wanted = s.draw(Shown { eye }, [])
+                assert pixels_apart(picked, wanted, 0).1 < 0.25
+                for id in by_hand { s.meshes.statics.release(mut s.core, id) }
+            }
+            s.meshes.statics.release(mut s.core, set)
+        }
+        s.close()
+    }
+}
+
+test "what reaches in past the picture's edge is not taken for hidden" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        // Half of it is 127 texels a side, odd over and over: the coarsest levels of the pyramid lose a quarter of it.
+        let pictures: Vec<Vec<u8>> = []
+        for occlusion_culling in [true, false] {
+            let s = MeshStage.new(11, 254, Settings { occlusion_culling, ..hiding() })?
+            let _ = s.hold(std.sys.Fs.read("render/golden/meshes-solid.bin")?)
+            let ball = s.mesh(s.r.prop(6, 0.0, 1.0, false), .Bark)
+            let eye = eye_after(0.0)
+            let ahead = ig.math.Vec3 { x: 0.0, y: 0.7, z: -2.0 }.sub(eye).normalize_or_zero()
+            let right = ahead.cross(ig.math.Vec3.UP).normalize_or_zero()
+            let up = right.cross(ahead)
+            let edge = 21.0 * (0.45f32).tan() + 2.4
+            // A ball past the right edge, then one past the bottom, each among enough for the GPU to cull them.
+            for aside in [right.scale(edge), up.scale(-edge)] {
+                let balls: Vec<MeshInstance> = Vec.filled(16, standing(.{ x: 0.0, y: 1.0, z: 40.0 }, 4.0))
+                balls[0].at = eye.add(ahead.scale(21.0)).add(aside)
+                s.sets.clear()
+                let bare = s.sets_alone()
+                s.place(ball, balls)
+                let _ = s.sets_alone()
+                let picture = s.sets_alone()
+                assert pixels_apart(picture, bare, 0).0 > 200
+                pictures.push(picture)
+            }
+            s.close()
+        }
+        assert pictures[0] == pictures[2] && pictures[1] == pictures[3]
+    }
+}

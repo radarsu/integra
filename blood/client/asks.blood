@@ -1,0 +1,173 @@
+/// What a client asked of the rules once (`ig.kernel.Ask`): sent until the server took it, predicted, and what became
+/// of it.
+///
+/// [[Predictor.ask]] numbers an ask and lets it wait for the next local tick's command, which carries it (at most
+/// `ig.kernel.MAX_ASKS` a command, the rest waiting their turn). From there on the caller has nothing to do:
+///
+/// - **It is predicted** with that command, by the rules the server runs, and again whenever the command is replayed.
+/// - **It arrives.** A state says the last ask the server took. One whose command the server passed over without it
+///   (lost past what commands are sent again, dropped at a full inbox) goes with the next command, in its order; the
+///   server takes only the number after the last it took, so none is carried out twice, before an earlier one or
+///   without it.
+/// - **It is answered.** [[Asks.last]] is what became of the newest ask of a kind: at once what the prediction made
+///   of it, and once a state says it, what the server did. So a panel shows why an order was refused, or that it is
+///   on its way, from here, and the world keeps no last refusal for it.
+///
+/// A move to another place starts over: what was asked of the world left is nothing to the next.
+namespace ig.client
+
+/// What became of an ask.
+@derive(Copy, Eq, Show)
+pub enum Outcome<R> {
+    /// Not known yet: it waits for its command.
+    Unknown
+    Done
+    /// Refused, and why.
+    Refused(R)
+    /// It came to nothing: there was nobody to carry it out for.
+    Void
+}
+
+/// What became of an ask, as far as the client knows.
+@derive(Copy, Eq, Show)
+pub struct Answer<R> {
+    /// The ask's number ([[Predictor.ask]] gave it).
+    serial: u32
+    outcome: Outcome<R>
+    /// Whether the server said so: until then `outcome` is what the client's prediction made of it.
+    settled: bool
+}
+
+/// The newest ask of one kind.
+@derive(Copy)
+priv struct Newest {
+    kind: u32
+    serial: u32
+    /// Its answer, as last predicted or as a state said it.
+    answer: Option<ig.kernel.Answered>
+    /// Whether it was carried by a command yet.
+    gone: bool
+    settled: bool
+}
+
+/// An ask a command carried that no state said was taken: the command's number, and the ask.
+priv struct Carried { seq: u32, ask: ig.kernel.Asked }
+
+@derive(Default)
+pub struct Asks {
+    /// The number of the last ask made.
+    priv last: u32 = 0
+    /// Those no command carried yet, or none that arrived, the oldest first.
+    priv waiting: Vec<ig.kernel.Asked> = []
+    priv carried: Vec<Carried> = []
+    /// The newest of each kind.
+    priv newest: Vec<Newest> = []
+}
+
+/// Where the newest ask of `kind` is, if it is the one numbered `serial`.
+priv fn Asks.place(a: Asks, kind: u32, serial: Option<u32>) -> Option<u64> {
+    a.newest.find_index({ n => n.kind == kind && (serial ?? n.serial) == n.serial })
+}
+
+/// What became of the newest ask of kind `T`, refused with an `R`; none before the first ([[Asks.forget]]).
+pub fn Asks.last<T: ig.kernel.Ask, R: ig.kernel.Wire>(a: Asks) -> Option<Answer<R>> {
+    let .Some(at) = a.place(ig.kernel.Ask.kind<T>(), .None) else { return .None }
+    let n = a.newest[at]
+    let said: Option<Result<(), R>> = match n.answer { .Some(answer) => answer.of<T, R>(), .None => .None }
+    let outcome: Outcome<R> = match move said {
+        .Some(.Ok(_)) => .Done,
+        .Some(.Err(why)) => .Refused(why),
+        .None => if n.gone { .Void } else { .Unknown },
+    }
+    .Some(Answer<R> { serial: n.serial, outcome, settled: n.settled })
+}
+
+/// Whether the newest ask of kind `T` is still on its way: no state said what became of it.
+pub fn Asks.is_pending<T: ig.kernel.Ask>(a: Asks) -> bool {
+    match a.place(ig.kernel.Ask.kind<T>(), .None) { .Some(at) => !a.newest[at].settled, .None => false }
+}
+
+/// Why the newest ask of kind `T` was refused, if it was, once the server said so.
+pub fn Asks.refused<T: ig.kernel.Ask, R: ig.kernel.Wire>(a: Asks) -> Option<R> {
+    let last: Option<Answer<R>> = a.last<T, R>()
+    match move last { .Some(answer) => if answer.settled { answer.why() } else { .None }, .None => .None }
+}
+
+priv fn Answer.why<R>(move a: Answer<R>) -> Option<R> {
+    match move a.outcome { .Refused(why) => .Some(why), _ => .None }
+}
+
+/// What became of the newest ask of kind `T` is of no more use (the panel that asked is shut): [[Asks.last]] knows of
+/// none until the next. The ask itself goes on.
+pub fn Asks.forget<T: ig.kernel.Ask>(mut a: Asks) {
+    let kind = ig.kernel.Ask.kind<T>()
+    a.newest.retain { n => n.kind != kind }
+}
+
+/// Those not said to be taken yet, whether a command carried them or not.
+pub fn Asks.unsettled(a: Asks) -> u64 { a.waiting.len() + a.carried.len() }
+
+/// Ask `ask` with the next command: its number.
+pub fn Asks.ask<T: ig.kernel.Ask + ig.kernel.Wire>(mut a: Asks, ask: T) -> u32 {
+    a.last += 1
+    a.waiting.push(ig.kernel.Asked.new(a.last, ask))
+    a.forget<T>()
+    a.newest.push(Newest { kind: ig.kernel.Ask.kind<T>(), serial: a.last, answer: .None, gone: false, settled: false })
+    a.last
+}
+
+/// Those the command numbered `seq` carries.
+pub fn Asks.go(mut a: Asks, seq: u32) -> Vec<ig.kernel.Asked> {
+    let n = std.num.min(a.waiting.len(), ig.kernel.MAX_ASKS)
+    let asks = [a.waiting[i].clone() for i in 0..n]
+    a.waiting.drop_front(n)
+    for ask in asks {
+        a.carried.push(Carried { seq, ask: ask.clone() })
+        if a.place(ask.kind, .Some(ask.serial)) is .Some(at) { a.newest[at].gone = true }
+    }
+    asks
+}
+
+/// The tick that emitted `signals` carried out `asks`, as the client predicts it.
+pub fn Asks.predicted(mut a: Asks, signals: ig.kernel.Signals, asks: Vec<ig.kernel.Asked>) {
+    for ask in asks {
+        let .Some(at) = a.place(ask.kind, .Some(ask.serial)) else { continue }
+        if a.newest[at].settled { continue }
+        a.newest[at].answer = .None
+        for i in 0..signals.len() {
+            let .Some(answer) = signals.get<ig.kernel.Answered>(i) else { continue }
+            if answer.kind != ask.kind || answer.serial != ask.serial { continue }
+            a.newest[at].answer = .Some(answer)
+            break
+        }
+    }
+}
+
+/// What a state said of one tick: the answers among it.
+pub fn Asks.said(mut a: Asks, signals: ig.kernel.Signals) {
+    if a.newest.len() == 0 { return }
+    for i in 0..signals.len() {
+        let .Some(answer) = signals.get<ig.kernel.Answered>(i) else { continue }
+        let .Some(at) = a.place(answer.kind, .Some(answer.serial)) else { continue }
+        a.newest[at].answer = .Some(answer)
+        a.newest[at].settled = true
+    }
+}
+
+/// A state came, its answers told ([[Asks.said]]): the server took the asks up to `taken` and applied the commands up
+/// to `acked`. One it took and said nothing of came to nothing; one whose command it applied without it goes with the
+/// next.
+pub fn Asks.taken(mut a: Asks, taken: u32, acked: u32) {
+    for n in mut a.newest {
+        if n.settled || n.serial > taken { continue }
+        n.answer = .None
+        n.settled = true
+    }
+    a.carried.retain { c => c.ask.serial > taken }
+    while a.carried.len() > 0 && a.carried[0].seq <= acked {
+        let .Some(back) = a.carried.try_remove(0) else { return }
+        let at: u64 = 0
+        while at < a.waiting.len() && a.waiting[at].serial < back.ask.serial { at += 1 }
+        a.waiting.insert(at, back.ask) ?? ()
+    }
+}

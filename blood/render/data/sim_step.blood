@@ -1,0 +1,267 @@
+/// How a simulated particle moves, hits, settles and spawns: vfx_sim.wgsl's rules on the CPU, for what plays an
+/// effect without a GPU (a tier without compute, an editor's timeline, a test).
+///
+/// `ground` is the height at (x, z), not finite where there is none.
+namespace ig.render
+
+/// Below this speed into a surface (m/s, at the layer's authored size) a particle no longer bounces: it slides.
+pub const SETTLE_SPEED: f32 = 0.35
+/// Below this speed along a surface a sliding particle comes to rest.
+pub const REST_SPEED: f32 = 0.06
+/// How thick a surface seen in the depth buffer is taken to be, metres at the layer's authored size: a particle
+/// further behind it than this has passed behind it, not into it.
+pub const DEPTH_THICKNESS: f32 = 0.35
+/// The pool: the most steps a frame runs, a range's granularity, its slots, and the layers playing at once.
+pub const MAX_SIM_STEPS: u64 = 240
+pub const SIM_BLOCK: u32 = 64
+pub const SIM_POOL: u32 = 32768
+pub const MAX_SIM_LAYERS: u32 = 512
+
+/// Something that happened to a particle in a step.
+@derive(Copy, Eq, Show)
+pub struct SimEvent {
+    /// A hit (else a death).
+    hit: bool
+    position: ig.math.Vec3
+    /// The surface's normal (a death's: the effect's up).
+    normal: ig.math.Vec3
+    /// The particle's velocity then (after the hit).
+    velocity: ig.math.Vec3
+    /// The particle's id, and which of its events it is (a hit's: its count of hits).
+    id: u32
+    serial: u32
+}
+
+/// The age it dies at: its life's end, or its rest's once it settled.
+@inline
+pub fn VfxSimParticle.ends(p: VfxSimParticle) -> f32 {
+    if p.settled.x >= 0.0 { p.settled.x + p.settled.z } else { p.life }
+}
+
+/// Where its curves are read at `a` seconds old (0..1): through its life, or from where they were when it settled
+/// to their end over its rest, held for the first half of it.
+pub fn VfxSimParticle.u(p: VfxSimParticle, a: f32) -> f32 {
+    if p.settled.x < 0.0 { return (a / p.life).clamp(0.0, 1.0) }
+    if p.settled.z <= 0.0 { return 1.0 }
+    (p.settled.y + (1.0 - p.settled.y) * ((a - p.settled.x) / p.settled.z * 2.0 - 1.0).max(0.0)).clamp(0.0, 1.0)
+}
+
+/// Settled `a` seconds old, to lie `rest` seconds (negative: it lives out its life).
+priv fn VfxSimParticle.settle(mut p: VfxSimParticle, a: f32, rest: f32) {
+    if p.settled.x < 0.0 && rest >= 0.0 { p.settled = .{ x: a, y: (a / p.life).min(1.0), z: rest } }
+}
+
+/// The air's velocity at `p` at the effect's age `t`, and the pull on what is there.
+pub fn VfxSimLayer.air(layer: VfxSimLayer, p: ig.math.Vec3, t: f32) -> (ig.math.Vec3, ig.math.Vec3) {
+    let u = ig.math.Vec3.ZERO
+    let pull = ig.math.Vec3.ZERO
+    for k in 0..std.num.min(layer.flows.to_u64(), MAX_FLOWS) {
+        match layer.flow[k] {
+            .Still => {}
+            .Curl { strength, size, evolve } => {
+                u = u.add(curl_at(p.scale(1.0 / size.max(1e-4)), t * evolve * std.f32.TAU).scale(strength))
+            }
+            .Vortex { strength, at, axis, radius, pull: inward } => {
+                let r = p.sub(at)
+                let across = r.sub(axis.scale(r.dot(axis)))
+                let d = across.length()
+                if d <= 1e-5 { continue }
+                let reach = radius.max(1e-4)
+                let falloff = if d < reach { d / reach } else { reach / d }
+                u = u.add(axis.cross(across).scale(strength * falloff / d)).add(across.scale(-inward * falloff / d))
+            }
+            .Gust { wind, pulse } => {
+                u = u.add(wind.scale(if pulse > 0.0 { 0.7 + 0.3 * ig.math.sin(t * pulse * std.f32.TAU) } else { 1.0 }))
+            }
+            .Attract { strength, at, to, radius } => {
+                let line = to.sub(at)
+                let along = line.dot(line)
+                let f = if along > 1e-8 { (p.sub(at).dot(line) / along).clamp(0.0, 1.0) } else { 0.0 }
+                let toward = at.add(line.scale(f)).sub(p)
+                let d = toward.length()
+                if d > 1e-5 { pull = pull.add(toward.scale(strength * (d / radius.max(1e-4)).min(1.0) / d)) }
+            }
+        }
+    }
+    (u, pull)
+}
+
+/// One particle moved `h` seconds under gravity `g`, `drag` (towards the air's velocity `u`) and a pull `acc`,
+/// exactly for forces constant over `h`: where it is, and its velocity.
+pub fn flight(
+    p: ig.math.Vec3, v: ig.math.Vec3, g: ig.math.Vec3, drag: f32, u: ig.math.Vec3, acc: ig.math.Vec3, h: f32,
+) -> (ig.math.Vec3, ig.math.Vec3) {
+    let force = g.add(acc)
+    if drag > 1e-4 {
+        let terminal = force.scale(1.0 / drag).add(u)
+        let decay = ig.math.exp(-drag * h)
+        let over = v.sub(terminal)
+        return (p.add(terminal.scale(h).add(over.scale((1.0 - decay) / drag))), terminal.add(over.scale(decay)))
+    }
+    (p.add(v.scale(h).add(force.scale(0.5 * h * h)).add(u.scale(h))), v.add(force.scale(h)))
+}
+
+/// The surface's normal under `p` by the ground's slopes there.
+pub fn ground_normal(p: ig.math.Vec3, ground: |f32, f32| -> f32) -> ig.math.Vec3 {
+    let e: f32 = 0.08
+    let dx = ground(p.x + e, p.z) - ground(p.x - e, p.z)
+    let dz = ground(p.x, p.z + e) - ground(p.x, p.z - e)
+    if !dx.is_finite() || !dz.is_finite() { return ig.math.Vec3.UP }
+    ig.math.Vec3 { x: -dx, y: 2.0 * e, z: -dz }.normalize_or(ig.math.Vec3.UP)
+}
+
+/// Steps `p` from the effect's age `t0` to `t1` (it was born by `t0`), adding what happens to it to `events`.
+/// False: it died.
+pub fn VfxSimLayer.step(
+    layer: VfxSimLayer, mut p: VfxSimParticle, t0: f32, t1: f32, mut events: Vec<SimEvent>, ground: |f32, f32| -> f32,
+) -> bool {
+    let n = std.num.max(layer.substeps, 1)
+    let h = (t1 - t0) / n.to_f32()
+    if h <= 0.0 || !p.flags.alive { return p.flags.alive }
+    for k in 0..n {
+        let ta = t0 + h * k.to_f32()
+        let a = ta + h - p.born
+        if a > p.ends() {
+            events.push(.{
+                hit: false, position: p.position, normal: layer.up, velocity: p.velocity, id: p.id, serial: 0
+            })
+            p.flags.alive = false
+            return false
+        }
+        if p.flags.state is .Resting | .Stuck { continue }
+        let (u, pull) = layer.air(p.position, ta)
+        let (q, v) = flight(p.position, p.velocity, layer.gravity, layer.drag, u, pull, h)
+        if layer.hit != .NoHit {
+            let floor = ground(q.x, q.z)
+            if p.flags.state == .Sliding {
+                if floor.is_finite() {
+                    let normal = ground_normal(q, ground)
+                    let into = v.dot(normal)
+                    if into < 0.0 { v = v.sub(normal.scale(into)) }
+                    q.y = floor
+                    v = v.scale(ig.math.exp(-layer.friction * 8.0 * h))
+                    if v.length() < REST_SPEED * layer.scale {
+                        p.flags.state = .Resting
+                        v = ig.math.Vec3.ZERO
+                    }
+                } else {
+                    // Slid off the edge of anything there is: flying again.
+                    p.flags.state = .Flying
+                }
+            } else if floor.is_finite() && q.y < floor {
+                let normal = ground_normal(q, ground)
+                q.y = floor
+                let into = v.dot(normal)
+                if into < 0.0 {
+                    let after = layer.respond(mut p, v, normal, into, a)
+                    let event = SimEvent {
+                        hit: true, position: q, normal, velocity: after, id: p.id, serial: p.flags.hits.to_u32()
+                    }
+                    events.push(event)
+                    p.travelled += q.sub(p.position).length()
+                    p.position = q
+                    p.velocity = after
+                    if layer.hit == .Die {
+                        events.push(SimEvent { hit: false, serial: 0, ..event })
+                        p.flags.alive = false
+                        return false
+                    }
+                    continue
+                }
+            }
+        }
+        p.travelled += q.sub(p.position).length()
+        p.position = q
+        p.velocity = v
+    }
+    true
+}
+
+/// How `p` moves after a hit on a surface of normal `n`, moving at `v`, `into` of it into the surface, `a` seconds
+/// old.
+priv fn VfxSimLayer.respond(
+    layer: VfxSimLayer, mut p: VfxSimParticle, v: ig.math.Vec3, n: ig.math.Vec3, into: f32, a: f32,
+) -> ig.math.Vec3 {
+    if p.flags.hits < 255 { p.flags.hits += 1 }
+    if layer.hit == .Die { return v }
+    if layer.hit == .Stick {
+        p.flags.state = .Stuck
+        p.settle(a, layer.rest)
+        return ig.math.Vec3.ZERO
+    }
+    let along = v.sub(n.scale(into)).scale(1.0 - layer.friction)
+    let back = -into * layer.bounce
+    if back >= SETTLE_SPEED * layer.scale { return along.add(n.scale(back)) }
+    p.flags.state = .Sliding
+    p.settle(a, layer.rest)
+    along
+}
+
+/// A child's id: from its parent's, which of its parent's events it is (`serial`, a hit's count; a death's 0,
+/// `hit` apart) and which of that event's spawns.
+pub fn child_id(parent: u32, hit: bool, serial: u32, j: u32) -> u32 {
+    let x = emit_hash(parent, 0x51D0 + serial * 2 + (if hit { 1 } else { 0 }), j)
+    SIM_CHILD | ((x * 16_777_216.0).to_u32() & 0x3FFF_FFC0) | (j & 63)
+}
+
+/// Whether `event` of a particle of this layer fires (its chance rolled).
+pub fn VfxSimLayer.fires(parent: VfxSimLayer, event: SimEvent) -> bool {
+    let spec = if event.hit { parent.on_hit } else { parent.on_death }
+    if spec.layer == NO_LAYER || (event.hit && event.serial > spec.hits) { return false }
+    let salt = event.id.wrapping_mul(16).wrapping_add(event.serial)
+    if event.hit {
+        emit_hash(parent.seed, 41, salt) < parent.chance.x
+    } else {
+        emit_hash(parent.seed, 40, salt) < parent.chance.y
+    }
+}
+
+/// The `j`th child of this layer an event spawns, born at `born` where the event was (lifted onto the ground if
+/// born under it).
+pub fn VfxSimLayer.child(
+    layer: VfxSimLayer, event: SimEvent, j: u32, born: f32, ground: |f32, f32| -> f32,
+) -> VfxSimParticle {
+    let id = child_id(event.id, event.hit, event.serial, j)
+    let seed = layer.seed
+    let outward = sphere_at(emit_hash(seed, 3, id), emit_hash(seed, 4, id))
+    let reach = match layer.shape {
+        .Point => 0.0
+        .Surface => layer.radius
+        .Sphere => layer.radius * ig.math.powf(emit_hash(seed, 5, id), 1.0 / 3.0)
+    }
+    let aimed = match layer.aim {
+        .Outward => outward
+        .Random => sphere_at(emit_hash(seed, 6, id), emit_hash(seed, 7, id))
+        .Normal => event.normal
+        .Frame => layer.direction
+    }
+    let direction = stray(aimed, layer.spread, emit_hash(seed, 8, id), emit_hash(seed, 9, id))
+    let thrown = direction.scale(between(layer.speed, emit_hash(seed, 10, id)))
+    let velocity = thrown.add(event.velocity.scale(layer.inherit))
+    let at = event.position.add(outward.scale(reach))
+    let floor = ground(at.x, at.z)
+    if floor.is_finite() { at.y = at.y.max(floor + 1e-3) }
+    VfxSimParticle {
+        id, born, life: between(layer.life, emit_hash(seed, 1, id)), position: at, velocity
+        rolls: [
+            emit_hash(seed, 2, id), emit_hash(seed, 17, id), emit_hash(seed, 18, id), emit_hash(seed, 19, id)
+            emit_hash(seed, 20, id), emit_hash(seed, 21, id)
+        ]
+    }
+}
+
+/// The ground of the layer's grid (`layer.ground`, its heights from `heights`) at (x, z): between its cells, held
+/// at its edges, none where it has no grid. A step given this as its ground steps as the GPU does.
+pub fn VfxSimLayer.grid_height(layer: VfxSimLayer, heights: [f32], x: f32, z: f32) -> f32 {
+    let n = layer.ground.w.to_u64()
+    if n < 2 { return -std.f32.INFINITY }
+    let fx = ((x - layer.ground.x) / layer.ground.z).clamp(0.0, (n - 1).to_f32())
+    let fz = ((z - layer.ground.y) / layer.ground.z).clamp(0.0, (n - 1).to_f32())
+    let ix = std.num.min(fx.to_u64(), n - 2)
+    let iz = std.num.min(fz.to_u64(), n - 2)
+    let tx = fx - ix.to_f32()
+    let at = layer.ground_at.to_u64() + iz * n + ix
+    let near = heights[at] + (heights[at + 1] - heights[at]) * tx
+    let far = heights[at + n] + (heights[at + n + 1] - heights[at + n]) * tx
+    near + (far - near) * (fz - iz.to_f32())
+}

@@ -1,0 +1,184 @@
+/// The block encoders against the decoders: that what is written is what was meant, and close.
+namespace ig.codec
+
+/// A block of an image that changes from flat to noisy and from opaque to clear by its number.
+fn sample_block(n: u64) -> [u8; 64] {
+    let texels = noise(64 * (n + 1))
+    let out: [u8; 64] = [0; 64]
+    for i in 0u64..16 {
+        for k in 0u64..4 {
+            let shade = 40 + 20 * k + (i % 4) * (n % 7) * 4 + (i / 4) * (n % 5) * 6
+            let edge: u64 = if n % 3 == 0 && i % 4 + i / 4 > 3 { 90 } else { 0 }
+            let grain = texels[64 * n + i * 4 + k].to_u64() % (n % 11 * 6 + 1)
+            out[i * 4 + k] = std.num.min(shade + edge + grain, 255).to_u8()
+        }
+        if n % 2 == 0 { out[i * 4 + 3] = 255 }
+    }
+    out
+}
+
+fn missed(texels: [u8; 64], read: [u32; 16]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..16 {
+        for k in 0u64..4 {
+            let off = texels[i * 4 + k].to_f32() - (read[i] >> (8 * k.to_u32()) & 255).to_f32()
+            sum += off * off
+        }
+    }
+    sum
+}
+
+fn bytes_of(bits: BlockBits) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut out, 0, bits.low)
+    std.bytes.store_u64_le_slice(mut out, 8, bits.high)
+    out
+}
+
+test "ASTC blocks are read as they were meant" {
+    for n in 0u64..300 {
+        let texels = sample_block(n)
+        for space in [AstcSpace.Color, .Linear] {
+            let best = best_astc(load_texels(texels, 4, 0, 0), space, n % 2 == 1)
+            let read = missed(texels, astc_block(bytes_of(written_astc(best)), space is .Color))
+            let way = "block ${n} kind ${best.kind} weights ${best.range} planes ${best.planes} missed "
+            assert "${way}${read}" == "${way}${best.error}"
+        }
+    }
+}
+
+test "BC7 blocks are read as they were meant" {
+    for n in 0u64..300 {
+        let texels = sample_block(n)
+        for search in [BASIC_SEARCH, SLOW_SEARCH] {
+            let best = best_bc7(load_texels(texels, 4, 0, 0), search, n % 2 == 1)
+            let read = missed(texels, bc7_block(bytes_of(written_bc7(best))))
+            assert "block ${n} mode ${best.mode} missed ${read}" == "block ${n} mode ${best.mode} missed ${best.error}"
+        }
+    }
+}
+
+/// An image of whole blocks from [[sample_block]].
+fn sample_image(across: u64, down: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(across * down * 64, 0u8)
+    for n in 0..across * down {
+        let block = sample_block(n % 60)
+        for row in 0u64..4 {
+            let at = ((n / across * 4 + row) * across + n % across) * 16
+            for i in 0u64..16 { out[at + i] = block[row * 16 + i] }
+        }
+    }
+    out
+}
+
+/// The mean of the squares of what an image misses.
+fn missed_mean(a: Vec<u8>, b: Vec<u8>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() {
+        let off = a[i].to_f64() - b[i].to_f64()
+        sum += off * off
+    }
+    sum / a.len().to_f64()
+}
+
+test "images come back close through BC7 and ASTC" {
+    provide { std.tasks.PoolTasks } {
+        let image = sample_image(12, 7)
+        let basic = missed_mean(image, bc7_decode(bc7_encode(image, 48, 28, .Basic), 48, 28))
+        let slow = missed_mean(image, bc7_decode(bc7_encode(image, 48, 28, .Slow), 48, 28))
+        assert slow <= basic && basic < 45.0
+        for space in [AstcSpace.Color, .Linear] {
+            assert missed_mean(image, astc_decode(astc_encode(image, 48, 28, space), 48, 28, space)) < 45.0
+        }
+        assert bc7_encode([], 0, 0, .Basic).is_empty() && astc_encode([], 0, 0, .Color).is_empty()
+    }
+}
+
+test "blocks of one color come back exactly" {
+    provide { std.tasks.PoolTasks } {
+        // Each block all of one color, every byte in each channel somewhere.
+        let image: Vec<u8> = Vec.from_fn(256 * 64, { i => (i / 64 * [1u64, 3, 5, 7][i % 4] % 256).to_u8() })
+        assert bc7_decode(bc7_encode(image, 4, 1024, .Basic), 4, 1024) == image
+        assert astc_decode(astc_encode(image, 4, 1024, .Linear), 4, 1024, .Linear) == image
+        assert astc_decode(astc_encode(image, 4, 1024, .Color), 4, 1024, .Color) == image
+    }
+}
+
+test "blocks that say nothing are nothing" {
+    assert bc7_block([0u8; 16]) == [0u32; 16]
+    assert astc_block([0u8; 16], true) == [MAGENTA; 16]
+}
+
+/// Blocks nobody would think of: noise, two colours far apart or next to each other, one texel unlike the
+/// others, and slopes, by `n` and `bits`.
+fn odd_block(n: u64, bits: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0u64..64 {
+        let x = bits[i]
+        let slope = (i / 4 % 4 * (bits[70] % 80).to_u64() + i / 16 * (bits[71] % 5).to_u64()).to_u8()
+        out[i] = match n % 8 {
+            0 => x
+            1 => if x > 127 { 255 } else { 0 }
+            2 => bits[64 + i % 4] / 2 + x % 2
+            3 => if i / 4 == (bits[70] % 16).to_u64() { x } else { bits[64 + i % 4] }
+            4 => slope
+            5 => if bits[i / 4] > 127 { bits[64 + i % 4] } else { bits[68 + i % 4] }
+            6 => if i % 4 == 3 { x } else { bits[64 + i % 4] }
+            _ => 255 - x % 3
+        }
+        if n % 16 > 7 && i % 4 == 3 { out[i] = 255 }
+    }
+    out
+}
+
+test "blocks of any texels at all are read as they were meant" {
+    let bits = noise(1600 * 72)
+    for n in 0u64..1600 {
+        let texels = odd_block(n, bits.view_of()[n * 72..n * 72 + 72])
+        let t = load_texels(texels, 4, 0, 0)
+        let clear = std.simd.f32x8.min(t.channel[3][0], t.channel[3][1]).reduce_min() < 255.0
+        for space in [AstcSpace.Color, .Linear] {
+            let written = bytes_of(encoded_astc(t, space))
+            let read = missed(texels, astc_block(written, space is .Color))
+            let best = best_astc(t, space, clear)
+            let meant = if texels_vary(texels) { best.error } else { 0.0 }
+            // Where a line of fewer weights than texels is turned over, those between them may come out a
+            // 64th of it further.
+            if best.grid > 0 && (read - meant).abs() <= 2.0 + meant / 8.0 { continue }
+            assert "ASTC ${n} missed ${read}" == "ASTC ${n} missed ${meant}"
+        }
+        for search in [BASIC_SEARCH, SLOW_SEARCH] {
+            let read = missed(texels, bc7_block(bytes_of(encoded_bc7(t, search))))
+            let meant = if texels_vary(texels) { best_bc7(t, search, clear).error } else { 0.0 }
+            assert "BC7 ${n} missed ${read}" == "BC7 ${n} missed ${meant}"
+        }
+    }
+}
+
+fn texels_vary(texels: [u8; 64]) -> bool {
+    for i in 4u64..64 { if texels[i] != texels[i - 4] { return true } }
+    false
+}
+
+test "any sixteen bytes are read as a block, or as none" {
+    let bits = noise(40_000 * 16)
+    let none: u64 = 0
+    for n in 0u64..40_000 {
+        let block: [u8; 16] = [0; 16]
+        for i in 0u64..16 { block[i] = bits[n * 16 + i] }
+        // Every other one is a block of ours but for a bit.
+        if n % 2 == 0 {
+            block = bytes_of(encoded_astc(load_texels(sample_block(n % 64), 4, 0, 0), .Color))
+            let at = (bits[n * 16] % 128).to_u64()
+            block[at / 8] = block[at / 8] ^ 1u8 << (at % 8).to_u8()
+        }
+        let color = astc_block(block, true)
+        // What is no block in one space is none in the other.
+        if color == [MAGENTA; 16] { none += 1; assert astc_block(block, false) == color }
+        let _ = astc_block(block, false)
+        let opaque = bc7_block(block)
+        // The modes that say no alpha come out without a hole.
+        if block[0].trailing_zeros() < 4 { for x in opaque { assert x >> 24 == 255 } }
+    }
+    assert none > 5000 && none < 35_000
+}

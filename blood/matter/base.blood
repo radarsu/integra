@@ -1,0 +1,340 @@
+/// The matter a world starts with, regenerated, never stored: the land's ground as voxels (its zone's
+/// material on top, `deep` under it, bedrock from `depth` under the surface down) and the level's stamps
+/// over it. A world's edits are bricks that differ from this.
+namespace ig.matter
+
+/// What a column of untouched ground is: its surface, where bedrock begins, its materials.
+@derive(Copy, Eq, Show)
+pub struct BaseColumn {
+    /// The land's surface over the column's middle.
+    height: f32
+    /// Bedrock's top: `height - depth`.
+    bedrock: f32
+    /// Where the top material gives way to `deep`.
+    soil: f32
+    top: u8
+    deep: u8
+}
+
+/// The voxels a world's matter is kept in, `low..high` on each axis.
+@derive(Copy, Eq, Show)
+pub struct Extent { low: Coord, high: Coord }
+
+pub fn Extent.contains(e: Extent, v: Coord) -> bool {
+    v.x >= e.low.x && v.x < e.high.x && v.y >= e.low.y && v.y < e.high.y && v.z >= e.low.z && v.z < e.high.z
+}
+
+/// The brick columns, or the pages of them, an extent covers: `width` by `depth` of them from `(x, z)`,
+/// numbered row by row.
+@derive(Copy, Eq, Show)
+priv struct Footprint { x: i32, z: i32, width: i32, depth: i32 }
+
+/// The number of column `(x, z)`, if it is one of them.
+@inline
+priv fn cell_of(f: Footprint, x: i32, z: i32) -> Option<u64> {
+    let (dx, dz) = (x.wrapping_sub(f.x).to_u32(), z.wrapping_sub(f.z).to_u32())
+    if dx < f.width.to_u32() && dz < f.depth.to_u32() { .Some((dz * f.width.to_u32() + dx).to_u64()) } else { .None }
+}
+
+/// See the module docs.
+pub struct Base {
+    config: Config
+    extent: Extent
+    /// The land's heightfield this matter was made from, and its zone at every sample of it.
+    ground: ig.terrain.Heightfield
+    priv zones: ig.terrain.Grid<u8>
+    /// An empty stack, then what the stamps changed by brick column: by `x`, then `z`.
+    priv stacks: Vec<Stack>
+    /// Where each brick column of the extent is in `stacks` (0: no stamp changed it): what every query asks
+    /// first, a read.
+    priv stamped_at: Vec<u32>
+    /// A hash of everything this matter is generated from.
+    fingerprint: u64
+    priv columns: Footprint
+    priv pages: Footprint
+    /// [[Base.ground_ceiling]] of every brick column of the extent.
+    priv ceilings: Vec<f32>
+    priv tops: TopsPool
+}
+
+/// The matter of `land` under `config`.
+pub fn Base.new(move config: Config, land: ig.terrain.Land) -> Base {
+    let s = config.voxel
+    let (near, far) = (land.ground.frame.origin, land.ground.frame.far())
+    let heights = land.ground.range()
+    let top = heights.high
+    for stamp in config.stamps { if stamp.material is .Some(_) { top = upper(top, stamp.shape.bounds().max.y) } }
+    // Room above everything for heaps and walls the rules raise.
+    let headroom: f32 = 8.0
+    let extent = Extent {
+        low: Coord { x: floor(near.x / s), y: floor((heights.low - config.depth) / s) - 1, z: floor(near.y / s) },
+        high: Coord { x: floor(far.x / s) + 1, y: floor((top + headroom) / s) + 1, z: floor(far.y / s) + 1 },
+    }
+    let h = ig.math.Fnv64 {}
+    h.write_u64(config.fingerprint())
+    h.write_u64(land.fingerprint())
+    let (bx, bz) = (brick_of(extent.low.x), brick_of(extent.low.z))
+    let columns = Footprint {
+        x: bx, z: bz, width: brick_of(extent.high.x - 1) - bx + 1, depth: brick_of(extent.high.z - 1) - bz + 1,
+    }
+    let (px, pz) = (page_of(bx), page_of(bz))
+    let pages = Footprint {
+        x: px, z: pz, width: page_of(bx + columns.width - 1) - px + 1, depth: page_of(bz + columns.depth - 1) - pz + 1,
+    }
+    let count = (columns.width * columns.depth).to_u64()
+    let base = Base {
+        config, extent, ground: land.ground.clone(), zones: land.zones.clone(), stacks: [Stack { x: 0, z: 0, bricks: [] }],
+        stamped_at: Vec.filled(count, 0), fingerprint: h.hash, columns, pages, ceilings: Vec.with_capacity(count),
+        tops: tops_pool(count),
+    }
+    base.stamp()
+    for dz in 0..columns.depth { for dx in 0..columns.width { base.ceilings.push(base.ceiling_of(bx + dx, bz + dz)) } }
+    base
+}
+
+/// The page a brick coordinate is in.
+@inline(always) priv fn page_of(brick: i32) -> i32 { brick >> 3 }
+
+/// The untouched column whose middle is over voxel column `(i, k)`.
+pub fn Base.column(b: Base, i: i32, k: i32) -> BaseColumn {
+    let height = b.height(i, k)
+    let (si, sj) = b.ground.frame.nearest(b.middle(i), b.middle(k))
+    let zone = b.zones.get(si, sj).to_u64()
+    BaseColumn {
+        height, bedrock: height - b.config.depth, soil: height - b.config.soil_depth,
+        top: if zone < b.config.zones.len() { b.config.zones[zone] } else { b.config.default }, deep: b.config.deep,
+    }
+}
+
+/// Where the middle of voxel `i` is, along any axis.
+@inline(always) pub fn Base.middle(b: Base, i: i32) -> f32 { (i.to_f32() + 0.5) * b.config.voxel }
+
+/// The land's surface over the middle of voxel column `(i, k)`.
+@inline pub fn Base.height(b: Base, i: i32, k: i32) -> f32 { b.ground.height_at(b.middle(i), b.middle(k)) }
+
+/// Where in the world a voxel's bottom corner is.
+@inline
+pub fn Base.corner(b: Base, v: Coord) -> ig.math.Vec3 {
+    let s = b.config.voxel
+    ig.math.vec3(v.x.to_f32() * s, v.y.to_f32() * s, v.z.to_f32() * s)
+}
+
+/// How full untouched ground `height` high leaves voxel `j` of its column (stamps aside).
+@inline
+pub fn Base.ground_fill(b: Base, height: f32, j: i32) -> u8 {
+    let s = b.config.voxel
+    let y0 = j.to_f32() * s
+    if y0 >= height { 0 } else if y0 + s <= height { FULL } else { quantize((height - y0) / s) }
+}
+
+/// Untouched ground's voxel `j` of a column (stamps aside).
+@inline
+pub fn Base.ground_voxel(b: Base, column: BaseColumn, j: i32) -> u8 {
+    let fill = b.ground_fill(column.height, j)
+    if fill == 0 { return 0 }
+    let s = b.config.voxel
+    let middle = j.to_f32() * s + s * 0.5
+    let material = if middle < column.bedrock || j < b.extent.low.y + 1 {
+        BEDROCK
+    } else if middle < column.soil {
+        column.deep
+    } else {
+        column.top
+    }
+    voxel(material, fill)
+}
+
+/// [[Base.ground_voxel]] of voxels `j0..j0 + out.len()` of a column, into `out`. Going up, the ground ends,
+/// its voxels stop being full, and its material changes from bedrock to `deep` to `top`, each at one voxel:
+/// those are found (with the comparisons `ground_voxel` makes) rather than every voxel worked out.
+pub fn Base.ground_voxels(b: Base, column: BaseColumn, j0: i32, mut out: [u8]) {
+    let s = b.config.voxel
+    let j1 = j0 + out.len().to_i32()
+    let ground = first_past(j0, j1, s, 0.0, column.height, false)
+    let full = std.num.min(first_past(j0, j1, s, s, column.height, true), ground)
+    let floor = std.num.max(first_past(j0, j1, s, s * 0.5, column.bedrock, false), b.extent.low.y + 1)
+    let rock = std.num.min(std.num.max(floor, j0), full)
+    let deep = std.num.max(std.num.min(first_past(j0, j1, s, s * 0.5, column.soil, false), full), rock)
+    let (rock_end, deep_end, full_end) = ((rock - j0).to_u64(), (deep - j0).to_u64(), (full - j0).to_u64())
+    std.slice.fill(mut out[..rock_end], voxel(BEDROCK, FULL))
+    std.slice.fill(mut out[rock_end..deep_end], voxel(column.deep, FULL))
+    std.slice.fill(mut out[deep_end..full_end], voxel(column.top, FULL))
+    for j in full..ground { out[(j - j0).to_u64()] = b.ground_voxel(column, j) }
+    std.slice.fill(mut out[(ground - j0).to_u64()..], 0)
+}
+
+/// The lowest voxel of `j0..j1` (`j1` if none) whose height plus `up` is past `limit`: not under it, nor at it
+/// where that `meets`. No height falls as `j` rises, so from a guess it is a step or two away.
+@inline(always)
+priv fn first_past(j0: i32, j1: i32, s: f32, up: f32, limit: f32, meets: bool) -> i32 {
+    let j = std.num.min(std.num.max(floor((limit - up) / s), j0), j1)
+    while j < j1 && is_short(j, s, up, limit, meets) { j += 1 }
+    while j > j0 && !is_short(j - 1, s, up, limit, meets) { j -= 1 }
+    j
+}
+
+@inline(always)
+priv fn is_short(j: i32, s: f32, up: f32, limit: f32, meets: bool) -> bool {
+    let y = j.to_f32() * s + up
+    if meets { y <= limit } else { y < limit }
+}
+
+/// The highest voxel of untouched ground in a column with anything in it.
+pub fn Base.ground_top(b: Base, column: BaseColumn) -> i32 {
+    let s = b.config.voxel
+    let j = floor(column.height / s)
+    if j.to_f32() * s >= column.height { j - 1 } else { j }
+}
+
+/// No column of brick column `(bx, bz)` has untouched ground as high as this: the highest heightfield sample
+/// its surface is interpolated from, plus a voxel (the land's triangles never rise over their corners; the
+/// voxel covers a fill's rounding up).
+pub fn Base.ground_ceiling(b: Base, bx: i32, bz: i32) -> f32 {
+    match cell_of(b.columns, bx, bz) { .Some(cell) => b.ceilings[cell], .None => b.ceiling_of(bx, bz) }
+}
+
+priv fn Base.ceiling_of(b: Base, bx: i32, bz: i32) -> f32 {
+    let e = b.config.voxel * 16.0
+    let near = b.ground.frame.cell_at(bx.to_f32() * e, bz.to_f32() * e)
+    let far = b.ground.frame.cell_at((bx + 1).to_f32() * e, (bz + 1).to_f32() * e)
+    let top = -std.f32.INFINITY
+    for j in near.j..=far.j + 1 {
+        for i in near.i..=far.i + 1 { top = upper(top, b.ground.heights.get(i, j)) }
+    }
+    top + b.config.voxel
+}
+
+/// The stamped bricks of brick column `(bx, bz)`, bottom up (every one is in the extent).
+@inline
+pub fn Base.stamped_bricks(b: Base, bx: i32, bz: i32) -> [Brick] from { b } {
+    let at = match cell_of(b.columns, bx, bz) { .Some(cell) => b.stamped_at[cell].to_u64(), .None => 0 }
+    b.stacks[at].bricks
+}
+
+/// Whether any stamp changed brick column `(bx, bz)`.
+@inline
+pub fn Base.is_stamped(b: Base, bx: i32, bz: i32) -> bool {
+    match cell_of(b.columns, bx, bz) { .Some(cell) => b.stamped_at[cell] != 0, .None => false }
+}
+
+/// The brick at `c` as the world starts, into `out`.
+pub fn Base.brick(b: Base, c: Coord, mut out: [u8]) requires out.len() == BRICK_VOXELS {
+    match brick_in(b.stamped_bricks(c.x, c.z), c.y) {
+        .Some(brick) => { let _ = std.slice.copy_from(mut out, brick.voxels) },
+        .None => b.ground_brick(c, mut out),
+    }
+}
+
+/// The brick at `c` of untouched ground (stamps aside).
+priv fn Base.ground_brick(b: Base, c: Coord, mut out: [u8]) {
+    let o = c.corner()
+    for lz in 0..BRICK {
+        for lx in 0..BRICK {
+            let at = index(lx.to_u64(), 0, lz.to_u64())
+            b.ground_voxels(b.column(o.x + lx, o.z + lz), o.y, mut out[at..at + 16])
+        }
+    }
+}
+
+/// The world box of brick `c`.
+pub fn Base.brick_bounds(b: Base, c: Coord) -> ig.math.Aabb {
+    let e = b.config.voxel * 16.0
+    let min = ig.math.vec3(c.x.to_f32() * e, c.y.to_f32() * e, c.z.to_f32() * e)
+    ig.math.Aabb { min, max: min.add(ig.math.Vec3.splat(e)) }
+}
+
+/// Bake the config's stamps, in order, into the bricks they touch.
+priv fn Base.stamp(mut b: Base) {
+    let s = b.config.voxel
+    let bricks: Map<Coord, Vec<u8>> = Map.new()
+    let covered: Vec<Option<Span>> = Vec.filled(256, .None)
+    for stamp in b.config.stamps {
+        let box = stamp.shape.bounds()
+        let low = Coord { x: floor(box.min.x / s), y: floor(box.min.y / s), z: floor(box.min.z / s) }.brick()
+        let high = Coord { x: floor(box.max.x / s), y: floor(box.max.y / s), z: floor(box.max.z / s) }.brick()
+        for bx in low.x..=high.x {
+            for bz in low.z..=high.z {
+                // What it covers of each voxel column, the same for every brick over another.
+                let is_known = false
+                for by in low.y..=high.y {
+                    let c = Coord { x: bx, y: by, z: bz }
+                    let far = c.corner().add(Coord { x: 15, y: 15, z: 15 })
+                    if !b.extent.contains(c.corner()) && !b.extent.contains(far) { continue }
+                    if !is_known {
+                        is_known = true
+                        for lz in 0..BRICK {
+                            for lx in 0..BRICK {
+                                covered[(lz * BRICK + lx).to_u64()] =
+                                    stamp.shape.interval(b.middle(bx * BRICK + lx), b.middle(bz * BRICK + lz), 1.0)
+                            }
+                        }
+                    }
+                    if !bricks.contains(c) {
+                        let ground: Vec<u8> = Vec.filled(BRICK_VOXELS, 0)
+                        b.ground_brick(c, mut ground)
+                        bricks.insert(c, ground)
+                    }
+                    let _ = bricks.modify(c) { mut brick => stamp_brick(mut brick, by, stamp.material, s, covered) }
+                }
+            }
+        }
+    }
+    let ground: [u8; 4096] = [0; 4096]
+    let changed: Vec<Coord> = []
+    for c in bricks.keys_view() {
+        b.ground_brick(c, mut ground)
+        if bricks.get_view(c) is .Some(voxels) && voxels[..] != ground[..] { changed.push(c) }
+    }
+    changed.sort_by { a, c => a.x.cmp(c.x).then(a.z.cmp(c.z)).then(a.y.cmp(c.y)) }
+    for c in changed {
+        let .Some(voxels) = bricks.remove(c) else { continue }
+        let last = b.stacks.len() - 1
+        if last == 0 || b.stacks[last].x != c.x || b.stacks[last].z != c.z {
+            last += 1
+            b.stacks.push(Stack { x: c.x, z: c.z, bricks: [] })
+            if cell_of(b.columns, c.x, c.z) is .Some(cell) { b.stamped_at[cell] = last.to_u32() }
+        }
+        let occupied = occupancy(voxels)
+        b.stacks[last].bricks.push(Brick { y: c.y, name: ig.kernel.NO_CONTENT, edited: 0, occupied, voxels })
+    }
+}
+
+/// Stamp a shape into a brick, given what it covers of each voxel column: voxels whose middle it covers become
+/// `with` (whole, or up to the shape's top where that falls inside the voxel), or empty for a cut. Bedrock
+/// stays.
+priv fn stamp_brick(mut brick: [u8], by: i32, with: Option<u8>, s: f32, covered: [Option<Span>]) {
+    for column in 0..256 {
+        let .Some(on) = covered[column] else { continue }
+        for ly in 0..BRICK {
+            let y0 = (by * BRICK + ly).to_f32() * s
+            let (middle, y1) = (y0 + s * 0.5, y0 + s)
+            let at = column * 16 + ly.to_u64()
+            let old = brick[at]
+            if material(old) == BEDROCK && fill(old) > 0 { continue }
+            let is_middle_in = middle >= on.low && middle <= on.high
+            if with is .Some(m) {
+                if is_middle_in {
+                    brick[at] = voxel(m, FULL)
+                } else if on.low <= y0 && on.high > y0 && on.high < y1 {
+                    let f = quantize((on.high - y0) / s)
+                    if f > fill(old) { brick[at] = voxel(m, f) }
+                }
+            } else if is_middle_in {
+                brick[at] = 0
+            }
+        }
+    }
+}
+
+/// Whether any stamp changed anything.
+pub fn Base.has_stamps(b: Base) -> bool { b.stacks.len() > 1 }
+
+/// What the stamps changed, by brick column: by `x`, then `z`.
+pub fn Base.stamped(b: Base) -> [Stack] from { b } { b.stacks[1..] }
+
+/// What is kept of the tops of brick column `(bx, bz)` as the world starts (no edit in it); none where that is
+/// not.
+@inline
+priv fn base_tops(b: Base, bx: i32, bz: i32) -> [Atomic<u32>] from { b } {
+    match cell_of(b.columns, bx, bz) { .Some(cell) => tops_of(b.tops, cell), .None => tops_none(b.tops) }
+}

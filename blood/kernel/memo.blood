@@ -1,0 +1,256 @@
+/// Values that are a pure function of a key, kept by key ([[Memo]]), and entities found by a key worked
+/// out from one of their components ([[Index]]). Neither is state: no snapshot, hash or view holds
+/// one, and rules that never kept anything compute exactly what rules that did do.
+///
+/// There are two places to keep one. What is worked out from one world and read by its rules is a
+/// `derived` field of the world's state ([[Columns]]), keyed by the stamps of the columns it was made
+/// from: equal stamps, equal contents. A replica starts with a new one, and makes again what it is asked
+/// for. What is the same for every world asking with one key (a generated map, for its seed) and is asked
+/// for between ticks belongs to a driver, which steps many worlds and keeps one memo for them all
+/// ([[Memo.of]]).
+///
+/// So a key must name everything its value was made from. Naming a column's stamp and leaving out
+/// another it read is the one mistake to make here.
+namespace ig.kernel
+
+/// How many more values than its capacity a memo grows to keep, at most, while it thrashes.
+pub const MAX_GROWTH: u64 = 60
+
+/// The last `capacity` values by key, and more while that is too few.
+///
+/// A server steps every partition it hosts each tick, each asking for its own: with more keys in use
+/// than it keeps, a plain LRU drops each one just before it is asked for again, and makes every value
+/// again every tick. So a memo remembers the keys it dropped lately (as many as it could grow to keep),
+/// and one asked for again among them is the sign that it keeps too few: it keeps one more.
+pub struct Memo<K, V> {
+    capacity: u64
+    /// How many more than `capacity` it keeps now.
+    priv grown: u64
+    /// Most recently used last.
+    priv entries: Vec<Remembered<K, V>>
+    /// Keys dropped lately, oldest first.
+    priv dropped: Vec<K>
+    /// The key of the last value each partition was handed ([[Memo.of]]).
+    priv held: Vec<(u16, K)>
+    /// The last value made that is not to be kept, if any.
+    priv fleeting: Vec<V>
+}
+
+priv struct Remembered<K, V> { key: K, value: V }
+
+/// A memo keeping the last `capacity` values (at least one).
+pub fn Memo.new<K, V>(capacity: u64) -> Memo<K, V> {
+    Memo<K, V> { capacity: std.num.max(capacity, 1), grown: 0, entries: [], dropped: [], held: [], fleeting: [] }
+}
+
+/// The last value alone: what a `derived` field starts as.
+impl<K, V> std.Default for Memo<K, V> {
+    fn default() -> Memo<K, V> { Memo.new(1) }
+}
+
+/// How many values it keeps now, those partitions hold aside.
+pub fn Memo.kept<K, V>(m: Memo<K, V>) -> u64 { m.capacity + m.grown }
+
+priv fn Memo.place<K: Eq, V>(m: Memo<K, V>, key: K) -> Option<u64> {
+    let i = m.entries.len()
+    while i > 0 {
+        i -= 1
+        if m.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the value for `key` is kept. Asking does not count as a use.
+pub fn Memo.holds<K: Eq, V>(m: Memo<K, V>, key: K) -> bool { m.place(key) is .Some(_) }
+
+/// The value for `key` if it is kept: for one question in a tick that may have changed what it is made
+/// from, cheaper asked of the world itself than of a value made for it. Asking does not count as a use.
+pub fn Memo.peek<K: Eq, V>(m: Memo<K, V>, key: K) -> Option<view V> from { m } {
+    match m.place(key) { .Some(i) => .Some(m.entries[i].value), .None => .None }
+}
+
+/// The value for `key`, made by `make` (a pure function of it) if it is not kept.
+pub fn Memo.get<K: Eq + std.Clone, V>(mut m: Memo<K, V>, move key: K, make: () -> V from {}) -> view V from { m, key } {
+    match m.place(key) {
+        .Some(i) => m.use(i),
+        .None => m.keep(key, make()),
+    }
+    m.entries[m.entries.len() - 1].value
+}
+
+/// [[Memo.get]], keeping a value made now only if `lasting` says so: one made from something that may
+/// change with nothing in its key saying so (a page still on its way) is handed over and made again for
+/// whoever asks next.
+pub fn Memo.get_keeping<K: Eq + std.Clone, V>(
+    mut m: Memo<K, V>, move key: K, make: () -> V from {}, lasting: V -> bool
+) -> view V from { m, key } {
+    if m.place(key) is .Some(i) { m.use(i) } else {
+        let value = make()
+        if !lasting(value) {
+            m.fleeting = [value]
+            return m.fleeting[0]
+        }
+        m.keep(key, value)
+    }
+    m.entries[m.entries.len() - 1].value
+}
+
+/// Keep `value` for `key` in place of whatever is kept for it: one equal to it for every use but one it
+/// cannot serve (a map without what only its maker has, replaced by one made whole).
+pub fn Memo.replace<K: Eq + std.Clone, V>(mut m: Memo<K, V>, move key: K, move value: V) {
+    if m.place(key) is .Some(i) {
+        if m.is_held(key) && ig.math.fault("kernel.memo_replace_keeps_world_values") { return }
+        let _ = try m.entries.remove(i)
+    }
+    m.keep(key, value)
+}
+
+/// The newest of the last `newest` values that `serves`: one made for another key that serves this one
+/// as well (what a changed column was made into is what it was before), found before making it anew.
+pub fn Memo.find<K, V>(m: Memo<K, V>, newest: u64, serves: V -> bool) -> Option<view V> from { m } {
+    let n = m.entries.len()
+    for back in 0..std.num.min(newest, n) {
+        if serves(m.entries[n - 1 - back].value) { return .Some(m.entries[n - 1 - back].value) }
+    }
+    .None
+}
+
+/// [[Memo.get]] for something worked out from `w`, in a memo many worlds ask. The last value each
+/// partition was handed is held for it: other partitions' keys do not push it out while it asks for the
+/// same one, however many of them a driver steps.
+pub fn Memo.of<S, K: Eq + std.Clone, V>(
+    mut m: Memo<K, V>, w: World<S>, move key: K, make: () -> V from {}
+) -> view V from { m, key } {
+    m.of_keeping(w, key, make, { _ => true })
+}
+
+/// [[Memo.of]], keeping a value made now, in the memo and for the partition, only if `lasting` says so
+/// ([[Memo.get_keeping]]).
+pub fn Memo.of_keeping<S, K: Eq + std.Clone, V>(
+    mut m: Memo<K, V>, w: World<S>, move key: K, make: () -> V from {}, lasting: V -> bool
+) -> view V from { m, key } {
+    let at = m.holder(w.partition)
+    if m.place(key) is .Some(i) {
+        if at is .Some(at) && m.held[at].1 == key { return m.entries[i].value }
+        m.hold(w.partition, key.clone())
+        m.use(i)
+        return m.entries[m.entries.len() - 1].value
+    }
+    let value = make()
+    if !lasting(value) {
+        m.fleeting = [value]
+        return m.fleeting[0]
+    }
+    m.hold(w.partition, key.clone())
+    m.keep(key, value)
+    m.entries[m.entries.len() - 1].value
+}
+
+/// Have `key`'s value be what `partition` was last handed.
+priv fn Memo.hold<K, V>(mut m: Memo<K, V>, partition: u16, move key: K) {
+    match m.holder(partition) { .Some(at) => m.held[at].1 = key, .None => m.held.push((partition, key)) }
+}
+
+/// The value `w`'s partition was last handed through [[Memo.of]], whatever its key: what one made anew
+/// for it may be made from, or be (an index whose columns changed but not what it indexes).
+pub fn Memo.last_of<S, K: Eq, V>(m: Memo<K, V>, w: World<S>) -> Option<view V> from { m } {
+    match m.holder(w.partition) { .Some(at) => m.peek(m.held[at].1), .None => .None }
+}
+
+/// Forget what `partition` held: it is no longer stepped here.
+pub fn Memo.release<K, V>(mut m: Memo<K, V>, partition: u16) { m.held.retain { h => h.0 != partition } }
+
+priv fn Memo.holder<K, V>(m: Memo<K, V>, partition: u16) -> Option<u64> {
+    for i in 0..m.held.len() { if m.held[i].0 == partition { return .Some(i) } }
+    .None
+}
+
+priv fn Memo.is_held<K: Eq, V>(m: Memo<K, V>, key: K) -> bool {
+    for h in m.held { if h.1 == key { return true } }
+    false
+}
+
+/// Make entry `i` the most recently used.
+priv fn Memo.use<K, V>(mut m: Memo<K, V>, i: u64) {
+    for k in i + 1..m.entries.len() { m.entries.swap(k - 1, k) }
+}
+
+/// Keep a new value as the most recently used, letting the least recently used go beyond what it keeps.
+priv fn Memo.keep<K: Eq + std.Clone, V>(mut m: Memo<K, V>, move key: K, move value: V) {
+    for i in 0..m.dropped.len() {
+        if m.dropped[i] != key { continue }
+        let _ = try m.dropped.remove(i)
+        m.grown = std.num.min(m.grown + 1, MAX_GROWTH)
+        break
+    }
+    let most = m.kept() + (if ig.math.fault("kernel.memo_keeps_one_too_many") { 1 } else { 0 })
+    let free: u64 = 0
+    for e in m.entries { if !m.is_held(e.key) { free += 1 } }
+    let i: u64 = 0
+    while free >= most {
+        if m.is_held(m.entries[i].key) { i += 1; continue }
+        m.dropped.push(m.entries[i].key.clone())
+        let _ = try m.entries.remove(i)
+        free -= 1
+    }
+    // As many as it could grow to keep: a key coming round again among that many is one it would hold,
+    // had it room.
+    let room = m.capacity + MAX_GROWTH
+    if m.dropped.len() > room { m.dropped.drop_front(m.dropped.len() - room) }
+    m.entries.push(Remembered<K, V> { key, value })
+}
+
+/// Entities by a key worked out from one component: a player by the account they are played on, a car by
+/// its plate. A `derived` field of the state, one for each such key:
+///
+/// ```blood
+/// @ig.kernel.Columns(derived: true)
+/// by_account: ig.kernel.Index<u64>
+/// ..
+/// w.state.by_account.find(w.state.players, account) { p => p.account }
+/// ```
+@derive(Default)
+pub struct Index<K> {
+    /// The stamp of the column it was made from (0: none yet).
+    priv stamp: u64 = 0
+    /// Every row's entity and key, in id order.
+    priv rows: Vec<(EntityId, K)> = []
+    /// Each key with the first entity (in id order) that has it, by key.
+    priv sorted: Vec<(K, EntityId)> = []
+}
+
+pub fn Index.new<K>() -> Index<K> { Index<K> {} }
+
+/// The first entity, in id order, whose value in `c` has key `key`: what a scan finds, in a binary search.
+/// The index is checked against the column once its stamp moved (each row's id and key compared, nothing
+/// allocated) and made again only where they changed.
+pub fn Index.find<K: Eq + Ord + Copy + std.Storable, T: std.Storable>(
+    mut x: Index<K>, c: Column<T>, key: K, of: T -> K from {}
+) -> Option<EntityId> {
+    if x.stamp != c.stamp() {
+        let rows = c.len() + (if ig.math.fault("kernel.find_by_keeps_removed_tail") { 1 } else { 0 })
+        let (same, i): (bool, u64) = (rows == x.rows.len(), 0)
+        if same {
+            c.each { id, value =>
+                if same && !(x.rows[i].0 == id && x.rows[i].1 == of(value)) { same = false }
+                i += 1
+            }
+        }
+        if !same {
+            x.rows.clear()
+            c.each { id, value => x.rows.push((id, of(value))) }
+            x.sorted.clear()
+            for (id, k) in x.rows { x.sorted.push((k, id)) }
+            // Of the rows of one key the first in id order comes first, and is the one kept.
+            x.sorted.sort_unstable()
+            x.sorted.dedup_by { a, b => a.0 == b.0 }
+        }
+        x.stamp = c.stamp()
+    }
+    let (lo, hi): (u64, u64) = (0, x.sorted.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if x.sorted[mid].0 < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < x.sorted.len() && x.sorted[lo].0 == key { .Some(x.sorted[lo].1) } else { .None }
+}

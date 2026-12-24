@@ -1,0 +1,536 @@
+/// Guides to cards: every group becomes guide curves (centrelines of locks), every guide one or more textured
+/// strips along it, in layers (an inner volume layer under the visible locks, and a scalp cap so no skin shows
+/// between them).
+///
+/// A card's vertices carry the flag HAIR and reuse the decal fields, which hair never needs: `decal_uv` is
+/// (along, depth): 0 at the root .. 1 at the tip, 0 against the scalp .. 1 for the outermost locks; `decal_fade`
+/// a random value per lock.
+namespace ig.model
+
+/// Segments along one generated lock, and the fewest along a hand-placed one.
+priv const LOCK_SEGMENTS: u64 = 10
+/// The most segments along a hand-placed lock: one drawn finer than [[LOCK_SEGMENTS]] (a bend, an end turned
+/// under) keeps its own points up to this many.
+priv const MAX_LOCK_SEGMENTS: u64 = 32
+priv const GOLDEN_ANGLE: f32 = 2.399_963
+
+/// Generated hair: vertices with `uv` local to their strand region, triangles, and counts.
+pub struct HairCards {
+    pub vertices: Vec<Vertex> = []
+    /// Strand texture region (palette) of each vertex.
+    pub regions: Vec<u32> = []
+    pub indices: Vec<u32> = []
+    pub cards: u64 = 0
+}
+
+/// The stream hair grows from for `seed`: small seeds scattered over the whole state and salted with hair's own
+/// constant, so nothing else seeded alike draws the same numbers.
+priv fn hair_rng(seed: u64) -> ig.math.Rng {
+    ig.math.Rng.seeded(seed.wrapping_mul(ig.math.GOLDEN) ^ 0x4f82_338b_aed8_9116)
+}
+
+/// The colours a group is strand-textured in, linear RGB at the root and at the tip.
+@derive(Copy, Eq, Show)
+priv struct HairPalette { root: ig.math.Vec3, tip: ig.math.Vec3 }
+
+/// The distinct palettes: the hair's own first, then the groups' overrides. Each gets a strand texture region.
+priv fn hair_palettes(hair: Hair) -> Vec<HairPalette> {
+    let out: Vec<HairPalette> = [HairPalette { root: hair.root, tip: hair.tip }]
+    for g in hair.groups {
+        let own = HairPalette { root: g.root, tip: g.tip }
+        if !out.contains(own) { out.push(own) }
+    }
+    out
+}
+
+/// A lock's centreline and what its strips (or strands) need.
+priv struct HairGuide {
+    points: Vec<ig.math.Vec3>
+    /// Per point, the direction out of the hair's volume (where bent normals lean); empty: the strip's own
+    /// normal.
+    radial: Vec<ig.math.Vec3>
+    /// Per point, the strip's across direction when the generator decides it (else empty).
+    across: Vec<ig.math.Vec3> = []
+    width: f32
+    taper: f32
+    column: HairColumn
+    /// 0 against the scalp .. 1 outermost.
+    depth: f32
+    cards: u32 = 1
+    random: f32
+    twist: f32 = 0.0
+    palette: u32 = 0
+    /// Its group in [[Hair.groups]]: colours, waves, clumping and the bone of its tip.
+    group: u64 = 0
+}
+
+/// Per point, the strip's across direction (unit, square to the lock), kept from flipping between neighbours.
+priv fn guide_across(g: HairGuide, points: [ig.math.Vec3], dirs: [ig.math.Vec3]) -> Vec<ig.math.Vec3> {
+    let out: Vec<ig.math.Vec3> = Vec.with_capacity(points.len())
+    for j in 0..points.len() {
+        let a = if !g.across.is_empty() {
+            g.across[j]
+        } else {
+            dirs[j].cross(if g.radial.is_empty() { ig.math.Vec3.UP } else { g.radial[j] })
+        }
+        if a.length() < 1e-4 {
+            a = if j == 0 { across_axis(dirs[j]).0 } else { out[j - 1] }
+        } else {
+            a = a.normalize_or_zero()
+        }
+        if j > 0 && out[j - 1].dot(a) < 0.0 { a = a.neg() }
+        out.push(tangential(a, dirs[j]).normalize_or_zero())
+    }
+    out
+}
+
+@inline priv fn tangential(v: ig.math.Vec3, n: ig.math.Vec3) -> ig.math.Vec3 { v.sub(n.scale(v.dot(n))) }
+
+/// Two unit directions square to `axis` and to each other.
+priv fn across_axis(axis: ig.math.Vec3) -> (ig.math.Vec3, ig.math.Vec3) {
+    let e1 = axis.cross(if axis.y.abs() < 0.9 { ig.math.Vec3.UP } else { ig.math.Vec3.X }).normalize_or_zero()
+    (e1, axis.cross(e1).normalize_or_zero())
+}
+
+/// `x` along `a` and `y` along `b`.
+@inline
+priv fn turned_between(a: ig.math.Vec3, x: f32, b: ig.math.Vec3, y: f32) -> ig.math.Vec3 { a.scale(x).add_scaled(b, y) }
+
+/// What locks grow around: the scalp's ellipsoid, the body, and the skull under the ellipsoid, when known:
+/// hand-placed locks may lie closer than the ellipsoid.
+priv struct HairHead { scalp: Scalp, surface: HeadSurface, skull: Option<CoverShell> = .None }
+
+priv fn HairHead.push_out(h: HairHead, p: ig.math.Vec3, shell: f32) -> ig.math.Vec3 {
+    h.surface.push_out(h.scalp.push_out(p, shell), ((shell - 1.0) * h.scalp.r.max_element()).max(0.0) + 0.002)
+}
+
+/// A hand-placed lock's point kept out of the head: off the skull where it is known, else off the scalp's
+/// ellipsoid; and off the body.
+priv fn HairHead.keep_out(h: HairHead, p: ig.math.Vec3) -> ig.math.Vec3 {
+    if h.skull is .Some(skull) { h.surface.push_out(tamed(skull, p, .Free), 0.0015) } else { h.push_out(p, 1.0) }
+}
+
+/// Every group's locks as guides, kept outside the head: what cards are cut along and strands are grown around.
+priv fn hair_guides(hair: Hair, head: HairHead) -> Vec<HairGuide> {
+    let palettes = hair_palettes(hair)
+    let out: Vec<HairGuide> = []
+    for k in 0..hair.groups.len() {
+        let g = hair.groups[k]
+        let palette = palettes.find_index({ p => p.root == g.root && p.tip == g.tip }) ?? 0
+        let base = g.name[0..g.name.len()]
+        while base.ends_with(" (mirrored)") { base = base[0..base.len() - " (mirrored)".len()] }
+        let rng = hair_rng(ig.math.fnv64(std.bytes.of_str(base)) ^ g.seed.to_u64() * 7919)
+        let guides = match g.kind {
+            .Patch { at, radius, flow, lift, length } => {
+                let patch = HairPatch { at, radius, flow, lift, length, mirrored: base.len() != g.name.len() }
+                patch.guides(head, g, mut rng)
+            }
+            .Tail { along, thickness } => tail_guides(g, along, thickness, mut rng)
+            .Locks(locks) => {
+                [placed_guide(head, g, lock, mut rng) for lock in locks]
+            }
+        }
+        for guide in mut guides {
+            guide.palette = palette.to_u32()
+            guide.group = k
+        }
+        out.append_move(guides)
+    }
+    out
+}
+
+/// A hand-placed lock.
+priv fn placed_guide(head: HairHead, g: HairGroup, lock: [ig.math.Vec3], mut rng: ig.math.Rng) -> HairGuide {
+    let drawn = resample_curve(lock, std.num.clamp(lock.len() - 1, LOCK_SEGMENTS, MAX_LOCK_SEGMENTS))
+    let points = [head.keep_out(p) for p in drawn]
+    HairGuide {
+        radial: [volume_normal(head.scalp, p) for p in points],
+        points,
+        width: g.width,
+        taper: g.taper,
+        column: g.column(mut rng),
+        depth: 0.9,
+        cards: g.cards,
+        random: rng.unit(),
+    }
+}
+
+/// The kind of card for one of the group's locks.
+priv fn HairGroup.column(g: HairGroup, mut rng: ig.math.Rng) -> HairColumn {
+    let c = (g.clump + rng.signed() * 0.2).clamp(0.0, 1.0)
+    if g.curl > 0.3 { return if c < 0.45 { .WavyLoose } else { .WavyClumped } }
+    if c < 0.33 { .Loose } else if c < 0.7 { .Clumped } else { .Spike }
+}
+
+/// A patch of the scalp locks grow from. A mirrored one replays its original's random choices, mirrored, so the
+/// pair is symmetric.
+@derive(Copy)
+priv struct HairPatch {
+    at: ig.math.Vec3
+    radius: f32
+    flow: Option<ig.math.Vec3>
+    lift: f32
+    length: HairRange
+    mirrored: bool
+}
+
+@inline
+priv fn HairPatch.side(p: HairPatch, v: ig.math.Vec3) -> ig.math.Vec3 { if p.mirrored { v.mirror_x() } else { v } }
+
+priv fn HairPatch.guides(patch: HairPatch, head: HairHead, g: HairGroup, mut rng: ig.math.Rng) -> Vec<HairGuide> {
+    let scalp = head.scalp
+    let down = ig.math.Vec3.UP.neg()
+    let size = scalp.r.max_element()
+    let middle = patch.side(patch.at)
+    let (e1, e2) = across_axis(middle)
+    let guides: Vec<HairGuide> = []
+    let flyaways = if g.messy >= 0.25 { (g.count + 4) / 5 } else { 0 }
+    for i in 0..g.count + flyaways {
+        let flyaway = i >= g.count
+        let u = ((i % g.count).to_f32() + rng.range(0.15, 0.85)) / g.count.to_f32()
+        let theta = patch.radius * u.sqrt()
+        let phi = i.to_f32() * GOLDEN_ANGLE + rng.signed() * 0.3
+        let around = turned_between(e1, libm_cos(phi), e2, libm_sin(phi))
+        let d = patch.side(turned_between(middle, libm_cos(theta), around, libm_sin(theta)).normalize_or_zero())
+        let floor = scalp.hairline_elevation(d) - 0.01
+        if libm_asin(d.y) < floor {
+            let h = d.horizontal()
+            h = if h.length() < 1e-4 { ig.math.Vec3.Z } else { h.normalize_or_zero() }
+            d = turned_between(h, libm_cos(floor), ig.math.Vec3.UP, libm_sin(floor))
+        }
+        let root = head.push_out(scalp.c.add_scaled(scalp.point(d).sub(scalp.c), 0.97), 0.97)
+        let n0 = scalp.normal(root)
+        let fan = tangential(d.sub(patch.at), n0)
+        let ft = tangential(patch.flow ?? n0, n0)
+        if ft.length() < 0.15 { ft = tangential(down, n0) }
+        if ft.length() < 0.15 { ft = fan }
+        // Fan out a little from the patch centre.
+        ft = ft.normalize_or_zero().add_scaled(fan, 0.15 + 0.8 * g.messy).normalize_or_zero()
+        let messy = if flyaway { (g.messy * 1.6).min(1.0) } else { g.messy }
+        let lift = (patch.lift * (std.f32.PI / 2.0) + rng.signed() * messy * 0.3).clamp(0.0, 1.5)
+        let stray = patch.side(rng.direction()).scale(messy).scale(0.2)
+        let dir = turned_between(ft, libm_cos(lift), n0, libm_sin(lift)).add(stray).normalize_or_zero()
+        let length = rng.range(patch.length.least, patch.length.most) * (1.0 + rng.signed() * messy * 0.2)
+            * if flyaway { 1.1 } else { 1.0 }
+        let width = g.width * (1.0 + rng.signed() * messy * 0.3) * if flyaway { 0.6 } else { 1.0 }
+        let growth = HairGrowth {
+            root, dir, length, lift: patch.lift, messy, shell: 1.0 + (0.004 + 0.01 * patch.lift) / size,
+            mirrored: patch.mirrored,
+        }
+        let points = growth.points(head, g, mut rng)
+        guides.push(HairGuide {
+            radial: [volume_normal(scalp, p) for p in points],
+            points,
+            width,
+            taper: g.taper,
+            column: if flyaway { .Flyaway } else { g.column(mut rng) },
+            depth: if flyaway { 1.0 } else { rng.range(0.7, 1.0) },
+            cards: if flyaway { 1 } else { g.cards },
+            random: rng.unit(),
+            twist: rng.signed() * 0.25,
+        })
+        if !g.volume || flyaway { continue }
+        growth = HairGrowth {
+            root, dir: turned_between(ft, libm_cos(lift * 0.5), n0, libm_sin(lift * 0.5)).normalize_or_zero(),
+            length: length * 0.8, lift: patch.lift * 0.5, messy: messy * 0.5, shell: 1.0 + 0.002 / size,
+            mirrored: patch.mirrored,
+        }
+        let points = growth.points(head, g, mut rng)
+        guides.push(HairGuide {
+            radial: [volume_normal(scalp, p) for p in points],
+            points,
+            width: width * 1.6,
+            taper: g.taper * 0.7,
+            column: .Dense,
+            depth: 0.3,
+            random: rng.unit(),
+        })
+    }
+    guides
+}
+
+/// How a lock grows: from `root` along `dir`, wandering by `messy`, hugging the scalp when it lies flat (`lift`
+/// low), never inside `shell` × the scalp.
+@derive(Copy)
+priv struct HairGrowth {
+    root: ig.math.Vec3
+    dir: ig.math.Vec3
+    length: f32
+    lift: f32
+    messy: f32
+    shell: f32
+    mirrored: bool
+}
+
+priv fn HairGrowth.points(h: HairGrowth, head: HairHead, g: HairGroup, mut rng: ig.math.Rng) -> Vec<ig.math.Vec3> {
+    let scalp = head.scalp
+    let step = h.length / LOCK_SEGMENTS.to_f32()
+    let points: Vec<ig.math.Vec3> = [h.root]
+    let p = h.root
+    let dir = h.dir
+    // Only locks that lie down hug the scalp: standing ones (spikes) stay straight.
+    let hug = 0.6 * (1.0 - ig.math.smoothstep(0.1, 0.4, h.lift))
+    let droop = ig.math.Vec3.UP.scale(g.gravity * 0.32)
+    for _ in 0..LOCK_SEGMENTS {
+        let wander = rng.direction()
+        if h.mirrored { wander = wander.mirror_x() }
+        dir = dir.sub(droop).add_scaled(wander, h.messy * 0.1).normalize_or_zero()
+        let next = p.add_scaled(dir, step)
+        let q = next.sub(scalp.c).div(scalp.r)
+        let n = q.length()
+        // Lie along the scalp while above its lower part; hang free below it.
+        let k = hug * ig.math.smoothstep(-0.75, -0.3, q.y / n.max(1e-6))
+        if n > h.shell && k > 0.0 { next = next.lerp(scalp.c.add_scaled(next.sub(scalp.c), h.shell / n), k) }
+        next = head.push_out(next, h.shell)
+        dir = next.sub(p).normalize_or_zero()
+        p = next
+        points.push(p)
+    }
+    if g.curl <= 0.0 { return points }
+    let phase = rng.range(0.0, std.f32.TAU)
+    let frequency = rng.range(1.1, 1.6)
+    let dirs = directions_along(points)
+    for k in 0..points.len() {
+        let t = k.to_f32() / LOCK_SEGMENTS.to_f32()
+        let side = dirs[k].cross(scalp.normal(points[k]))
+        if side.length() <= 1e-4 { continue }
+        let wave = libm_sin(t * std.f32.TAU * frequency + phase) * g.curl * g.width * 0.7
+        points[k] = points[k].add_scaled(side.normalize_or_zero(), wave * ig.math.smoothstep(0.0, 0.25, t))
+    }
+    points
+}
+
+/// Of a tail's `thickness`, how much is left where it leaves its tie (its root).
+priv const TAIL_TIED: f32 = 0.3
+/// How far along a tail it flares from its tie to its full thickness.
+priv const TAIL_FLARE: f32 = 0.2
+
+/// A ponytail-like bundle around a curve: gathered into its tie at the root, flaring out to `thickness` past it.
+priv fn tail_guides(g: HairGroup, along: [ig.math.Vec3], thickness: f32, mut rng: ig.math.Rng) -> Vec<HairGuide> {
+    let centre = resample_curve(along, LOCK_SEGMENTS)
+    let dirs = directions_along(centre)
+    // A frame carried along the curve without twisting.
+    let e1 = across_axis(dirs[0]).0
+    let ones: Vec<ig.math.Vec3> = []
+    let twos: Vec<ig.math.Vec3> = []
+    for t in dirs {
+        e1 = tangential(e1, t).normalize_or_zero()
+        ones.push(e1)
+        twos.push(t.cross(e1).normalize_or_zero())
+    }
+    let guides: Vec<HairGuide> = []
+    for i in 0..g.count {
+        let phi = std.f32.TAU * i.to_f32() / g.count.to_f32() + rng.signed() * 0.4
+        let (s, c) = (libm_sin(phi), libm_cos(phi))
+        let r = thickness * rng.range(0.4, 1.0)
+        let drift = rng.direction().scale(g.messy * thickness)
+        let points: Vec<ig.math.Vec3> = []
+        let radial: Vec<ig.math.Vec3> = []
+        let across: Vec<ig.math.Vec3> = []
+        for j in 0..centre.len() {
+            let t = j.to_f32() / LOCK_SEGMENTS.to_f32()
+            let out = turned_between(ones[j], c, twos[j], s)
+            let flare = TAIL_TIED + (1.0 - TAIL_TIED) * ig.math.smoothstep(0.0, TAIL_FLARE, t)
+            let shrink = 1.0 - g.taper * 0.75 * libm_powf(t, 1.3) - g.clump * 0.2 * t
+            points.push(centre[j].add_scaled(out, r * flare * shrink.max(0.05)).add_scaled(drift, t))
+            radial.push(out)
+            across.push(twos[j].scale(c).sub(ones[j].scale(s)))
+        }
+        guides.push(HairGuide {
+            points,
+            radial,
+            across,
+            width: g.width * rng.range(0.85, 1.15),
+            taper: g.taper,
+            column: g.column(mut rng),
+            depth: 0.55 + 0.45 * r / thickness.max(1e-6),
+            cards: g.cards,
+            random: rng.unit(),
+            twist: rng.signed() * 0.3,
+        })
+    }
+    if !g.volume { return guides }
+    // The inner layer is as wide as the whole bundle: it starts inside it, past the tie.
+    let past_tie = (LOCK_SEGMENTS.to_f32() * TAIL_FLARE * 0.5).round().to_u64()
+    for k in 0u32..3 {
+        let angle = k.to_f32() * std.f32.PI / 3.0
+        let (s, c) = (libm_sin(angle), libm_cos(angle))
+        guides.push(HairGuide {
+            points: centre.slice(past_tie, centre.len()),
+            radial: [],
+            across: [turned_between(ones[j], c, twos[j], s) for j in past_tie..centre.len()],
+            width: thickness * 2.0,
+            taper: g.taper,
+            column: .Dense,
+            depth: 0.3,
+            random: rng.unit(),
+        })
+    }
+    guides
+}
+
+/// Unit directions along a polyline (central differences).
+priv fn directions_along(points: [ig.math.Vec3]) -> Vec<ig.math.Vec3> {
+    let last = points.len() - 1
+    Vec.from_fn(points.len(), { j =>
+        let d = points[std.num.min(j + 1, last)].sub(points[if j == 0 { 0 } else { j - 1 }])
+        if d.length() < 1e-9 { ig.math.Vec3.UP } else { d.normalize_or_zero() }
+    })
+}
+
+/// Catmull-Rom through `points` from point `i` to the next, `t` (0..1) of the way.
+@inline
+priv fn curve_at(points: [ig.math.Vec3], i: u64, t: f32) -> ig.math.Vec3 {
+    let last = points.len() - 1
+    let p0 = points[if i == 0 { 0 } else { i - 1 }]
+    let p1 = points[i]
+    let p2 = points[std.num.min(i + 1, last)]
+    let p3 = points[std.num.min(i + 2, last)]
+    let square = p0.scale(2.0).sub(p1.scale(5.0)).add_scaled(p2, 4.0).sub(p3)
+    let cube = p1.scale(3.0).sub(p0).sub(p2.scale(3.0)).add(p3)
+    p1.scale(2.0).add_scaled(p2.sub(p0), t).add_scaled(square, t * t).add_scaled(cube, t * t * t).scale(0.5)
+}
+
+/// `segments + 1` points evenly spaced (by length) along the Catmull-Rom curve through `points`.
+priv fn resample_curve(points: [ig.math.Vec3], segments: u64) -> Vec<ig.math.Vec3> {
+    let dense: Vec<ig.math.Vec3> = []
+    for i in 0..points.len() - 1 {
+        for s in 0u32..16 { dense.push(curve_at(points, i, s.to_f32() / 16.0)) }
+    }
+    dense.push(points[points.len() - 1])
+    let lengths: Vec<f32> = [0.0]
+    for k in 1..dense.len() { lengths.push(lengths[k - 1] + dense[k].sub(dense[k - 1]).length()) }
+    let total = lengths[lengths.len() - 1]
+    let k = 0u64
+    let out: Vec<ig.math.Vec3> = Vec.with_capacity(segments + 1)
+    for s in 0..=segments {
+        let target = total * s.to_f32() / segments.to_f32()
+        while k + 2 < lengths.len() && lengths[k + 1] < target { k += 1 }
+        let span = (lengths[k + 1] - lengths[k]).max(1e-9)
+        out.push(dense[k].lerp(dense[k + 1], ((target - lengths[k]) / span).clamp(0.0, 1.0)))
+    }
+    out
+}
+
+/// Where a kind of card's texture is across its region.
+priv fn column_span(c: HairColumn) -> (f32, f32) {
+    let k = c.index().to_f32()
+    let pad: f32 = 0.03
+    ((k + pad) / 8.0, (k + 1.0 - pad) / 8.0)
+}
+
+/// A card's vertex (its centre of rotation still its own place).
+priv fn hair_vertex(
+    hair: Hair,
+    position: ig.math.Vec3,
+    normal: ig.math.Vec3,
+    tangent: ig.math.Vec4,
+    uv: ig.math.Vec2,
+    shade: ig.math.Vec2,
+    random: f32,
+    tip_bone: u64,
+) -> Vertex {
+    let w = if tip_bone == hair.bone { 0.0 } else { ig.math.smoothstep(0.1, 1.0, shade.x) }
+    let stay = Influence { bone: hair.bone, weight: 1.0 - w }
+    let follow = Influence { bone: tip_bone, weight: w }
+    let (joints, weights) = quantise_weights(if w > 1.0 - w { [follow, stay] } else { [stay, follow] })
+    Vertex {
+        position,
+        normal,
+        tangent,
+        uv,
+        joints,
+        weights,
+        decal_uv: shade,
+        decal_fade: random,
+        material: hair.material.to_u32() | NO_DECAL.to_u32() << 8 | TEXTURED | HAIR,
+        centre: position,
+    }
+}
+
+/// The strips of one guide.
+priv fn add_strips(mut out: HairCards, hair: Hair, g: HairGuide) {
+    let n = g.points.len()
+    let dirs = directions_along(g.points)
+    let base = guide_across(g, g.points, dirs)
+    let (u0, u1) = column_span(g.column)
+    for c in 0..g.cards {
+        let spread = (c.to_f32() - (g.cards - 1).to_f32() * 0.5) * std.f32.PI / (g.cards.to_f32() + 1.0)
+        let angle = spread + g.twist
+        let first = out.vertices.len().to_u32()
+        for j in 0..n {
+            let t = j.to_f32() / (n - 1).to_f32()
+            let a = Quat.from_axis_angle(dirs[j], angle).rotate(base[j])
+            let normal = a.cross(dirs[j]).normalize_or_zero()
+            // The texture's across axis (u) runs along -a, which is the shader's bitangent (normal × tangent) for
+            // the unflipped normal: flipping it flips the sign.
+            let side = 1.0f32
+            if !g.radial.is_empty() {
+                if normal.dot(g.radial[j]) < 0.0 {
+                    normal = normal.neg()
+                    side = -1.0
+                }
+                // Mostly the volume's normal: neighbouring cards shade alike, so the hair reads as one mass with a
+                // continuous highlight, not a patchwork of strips.
+                normal = turned_between(g.radial[j], 0.88, normal, 0.12).normalize_or_zero()
+            }
+            let width = g.width * (1.0 - g.taper * libm_powf(t, 1.3)).max(0.06)
+            let half = a.scale(width * 0.5)
+            let v = STRAND_MARGIN + (1.0 - 2.0 * STRAND_MARGIN) * t
+            let tangent = ig.math.Vec4 { x: dirs[j].x, y: dirs[j].y, z: dirs[j].z, w: side }
+            for (p, u) in [(g.points[j].add(half), u0), (g.points[j].sub(half), u1)] {
+                let shade = ig.math.vec2(t, g.depth)
+                out.vertices.push(
+                    hair_vertex(hair, p, normal, tangent, ig.math.vec2(u, v), shade, g.random, hair.groups[g.group].bone),
+                )
+                out.regions.push(g.palette)
+            }
+        }
+        for j in 0..n.to_u32() - 1 {
+            let a = first + 2 * j
+            for k in [a, a + 1, a + 3, a, a + 3, a + 2] { out.indices.push(k) }
+        }
+    }
+    out.cards += g.cards.to_u64()
+}
+
+/// The scalp cap: a dense short-hair layer over the scalp inside the hairline, streaks running from the crown
+/// down to the hairline, fading out along it. All strand hair keeps of the cards.
+priv fn add_cap(mut out: HairCards, hair: Hair, head: HairHead) {
+    let around = 40u32
+    let down = 12u32
+    let scalp = hair.scalp
+    let (u0, u1) = column_span(.Scalp)
+    let top = std.f32.PI / 2.0
+    for a in 0..around {
+        let first = out.vertices.len().to_u32()
+        for (line, u) in [(a, u0), (a + 1, u1)] {
+            let az = line.to_f32() / around.to_f32() * std.f32.TAU
+            let bottom = scalp.hairline_elevation(sky(az, 0.0)) - 0.03
+            for k in 0..=down {
+                let t = k.to_f32() / down.to_f32()
+                let el = top - (top - bottom) * t
+                let p = head.push_out(scalp.point(sky(az, el)), 1.0)
+                let along = scalp.point(sky(az, el - 0.02)).sub(p).normalize_or_zero()
+                let uv = ig.math.vec2(u, STRAND_MARGIN + (1.0 - 2.0 * STRAND_MARGIN) * t)
+                let tangent = ig.math.Vec4 { x: along.x, y: along.y, z: along.z, w: 1.0 }
+                out.vertices.push(
+                    hair_vertex(hair, p, scalp.normal(p), tangent, uv, ig.math.vec2(t, 0.0), 0.5, hair.bone),
+                )
+                out.regions.push(0)
+            }
+        }
+        for k in first..first + down {
+            let b = k + down + 1
+            for i in [k, k + 1, b + 1, k, b + 1, b] { out.indices.push(i) }
+        }
+    }
+    out.cards += around.to_u64()
+}
+
+/// The unit direction at an azimuth (0 forward, a quarter turn to the left side) and an elevation.
+@inline
+priv fn sky(az: f32, el: f32) -> ig.math.Vec3 {
+    let level = libm_cos(el)
+    ig.math.vec3(libm_sin(az) * level, libm_sin(el), libm_cos(az) * level)
+}

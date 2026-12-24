@@ -1,0 +1,506 @@
+/// A move as it plays: one actor's [[Timeline]], plain data a host keeps in its own state, and the pure steps that run it
+/// ([[Timeline.begin]], [[Timeline.advance]], [[Timeline.press]]).
+///
+/// **Facts, not countdowns.** A timeline stores which move it plays, which phase it is in, the tick the move began and the tick the
+/// phase did, and the phase's length as it was resolved when it began: whoever reads it (a client drawing the blow, a test) knows
+/// where the move is from those, and from nothing it would have to work out again. Ticks are the host's clock (one that stands still
+/// when its world does), passed in as `now`.
+///
+/// **One tick, one step.** The host calls [[Timeline.advance]] once a tick, as its own system runs. A phase of `n` ticks entered on
+/// tick `e` lasts ticks `e..e + n`: on its last tick (`e + n - 1`) what lies at its end fires and the next phase is entered on the
+/// tick after. A phase of no ticks passes as it is entered, what is in it firing then. A held phase (a [[Charge]]) lasts while its
+/// input is held ([[Timeline.hold]]), counting its charge, and is let go once it is no longer held and has charged its least, or has
+/// been held its longest. Whatever began a move this tick (a press, before the host's system runs) has its first tick counted by that
+/// tick's step.
+///
+/// **Input.** A press while the actor is busy ([[Timeline.press]]) is begun at once when its move is over or its cancel has come
+/// (`Begin`), kept for when it has (`Kept`, taken by [[Timeline.take]]), not kept (`Lost`), or not kept and none kept after it until
+/// the actor is free (`Forfeit`), as the move's [[Buffer]] says. A string goes on past a move's landing for the moveset's `link`: a
+/// press in that time follows the move ([[Timeline.next]]), a press after it opens a new one.
+///
+/// **A host's own phases.** A host whose phases end when it decides (a creature's attack in the air until it lands, a string of beats)
+/// keeps the same timeline as their clock: it restarts it as each phase begins, from wherever that comes ([[Timeline.restart]]: its
+/// own step, a blow struck before or after it), its step counts it ([[Timeline.count_from]]), and whoever reads it knows how far in the
+/// phase is from the stored facts ([[Timeline.ran]]); one that is over stands still ([[Timeline.halt]]).
+///
+/// **Hits.** What a step reports ([[Step]]) names the hit windows open on its tick (each victim is struck once a window's group:
+/// [[Struck]]) and the cues that fell on it; what they do is the host's.
+namespace ig.abilities
+
+/// One actor's move as it plays (see the file's docs). As made with nothing said: nothing played yet.
+@repr(C)
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Timeline {
+    /// The tick its move began.
+    pub started: u64 = 0
+    /// The tick its phase began.
+    pub entered: u64 = 0
+    /// The tick its string lapses on: until then a press follows its move ([[Timeline.next]]); 0, none going.
+    pub link: u64 = 0
+    /// No move begins before this tick (held back: a recoil).
+    pub until: u64 = 0
+    /// Its phase's length in ticks, as resolved when it began (0 for a held one).
+    pub length: u32 = 0
+    /// Ticks its held phase has charged (what the host began it with counted in); a host's phase standing still: what it had run
+    /// ([[Timeline.halt]]).
+    pub charge: u32 = 0
+    /// Every beginning, counted (wrapping): a move begun, switched into, or a charge let go. A new count is a new beginning, for whoever
+    /// shows it.
+    pub count: u32 = 0
+    /// Its move plus one (0: none ever).
+    pub action: u16 = 0
+    /// Its phase; its move's phase count once the move is over.
+    pub phase: u8 = 0
+    /// `HELD`, `FORFEIT`, `OVER`, `PENDING`, `RUNNING`.
+    pub flags: u8 = 0
+    /// A press kept for when the next move may begin: the host's input, plus one (0: none).
+    pub buffered: u16 = 0
+    /// The moveset's input that began its move, plus one.
+    pub input: u16 = 0
+    /// The tags it carries now: its move's and its phase's while one plays (none once it is over), so whoever reads it knows them
+    /// without the moveset.
+    pub tags: u32 = 0
+}
+
+/// Its input is still held (cleared once let go: a hold, a charge).
+pub const Timeline.HELD: u8 = 1
+/// A press came too soon and is forfeit: nothing is kept until it is free.
+pub const Timeline.FORFEIT: u8 = 2
+/// Its move is over (or was broken off).
+pub const Timeline.OVER: u8 = 4
+/// Its phase was restarted by its host ([[Timeline.restart]]) and counts from the host's next step on ([[Timeline.count_from]]).
+pub const Timeline.PENDING: u8 = 8
+/// Its host's phase is counting, from `entered` ([[Timeline.ran]]); without it, it stands still at `charge`.
+pub const Timeline.RUNNING: u8 = 16
+
+/// What a press comes to while the actor is busy ([[Timeline.press]]).
+@derive(Copy, Eq, Show)
+pub enum Press {
+    /// Its move may begin now.
+    Begin,
+    /// Kept, to begin the moment its move may ([[Timeline.take]]).
+    Kept,
+    /// Not kept, and nothing lost by it.
+    Lost,
+    /// Not kept, and nothing kept until the actor is free.
+    Forfeit,
+}
+
+/// What one step of a timeline did ([[Timeline.advance]], [[Timeline.begin]]).
+@derive(Copy, Eq, Default, Show)
+pub struct Step {
+    /// The hit windows open on this tick, bit `i` for its move's hit `i`.
+    pub hits: u32 = 0
+    /// The hit windows whose last tick this is.
+    pub closed: u32 = 0
+    /// The cues that fell on this tick, bit `i` for its move's cue `i`.
+    pub cues: u32 = 0
+    /// The phase entered, if one was (the last entered, if several passed).
+    pub entered: Option<u8> = .None
+    /// Its charge was let go: whether charged full.
+    pub released: Option<bool> = .None
+    /// Its move is over.
+    pub ended: bool = false
+}
+
+/// Whether hit `i` of its move is open on this tick.
+pub fn Step.hit(s: Step, i: u32) -> bool { s.hits & (1 << i) != 0 }
+
+/// `a - b`, or none where that is less than none; as a `u32`, at most the most one holds.
+@inline
+priv fn since(a: u64, b: u64) -> u32 {
+    if a <= b { return 0 }
+    let ticks = a - b
+    if ticks > std.u32.MAX.to_u64() { std.u32.MAX } else { ticks.to_u32() }
+}
+
+/// The move it plays or last played.
+pub fn Timeline.current(t: Timeline) -> Option<u16> { if t.action == 0 { .None } else { .Some(t.action - 1) } }
+
+/// The place of its move in `set`, if it has it.
+@inline
+priv fn Timeline.known<E>(t: Timeline, set: Moveset<E>) -> Option<u64> {
+    if t.action == 0 || t.action.to_u64() > set.moves.len() { .None } else { .Some(t.action.to_u64() - 1) }
+}
+
+/// The place in `set` of the move that plays (not over); its phase is [[Timeline.phase]].
+@inline
+pub fn Timeline.playing<E>(t: Timeline, set: Moveset<E>) -> Option<u64> {
+    let m = t.known(set)?
+    if t.phase.to_u64() < set.moves[m].phases.len() { .Some(m) } else { .None }
+}
+
+/// Whether a move plays (begun and not over).
+pub fn Timeline.busy(t: Timeline) -> bool { t.action != 0 && t.flags & Timeline.OVER == 0 }
+
+/// Whether a move may begin on tick `now`: none plays, and it is not held back.
+pub fn Timeline.free(t: Timeline, now: u64) -> bool { !t.busy() && now >= t.until }
+
+/// Whether its string goes on at `now` ([[Timeline.link]]).
+pub fn Timeline.linked(t: Timeline, now: u64) -> bool { now < t.link || (ig.math.fault("abilities.string_lasts_extra_tick") && now == t.link) }
+
+/// Whether it carries any of `tags` now.
+pub fn Timeline.tagged(t: Timeline, tags: u32) -> bool { t.tags & tags != 0 }
+
+/// Ticks left of its phase on tick `now` (none for a held one, or once it is over).
+pub fn Timeline.left(t: Timeline, now: u64) -> u32 { if t.busy() { since(t.entered + t.length.to_u64(), now) } else { 0 } }
+
+/// Ticks since its move began, on tick `now` (the tick it began: 0).
+pub fn Timeline.elapsed(t: Timeline, now: u64) -> u32 { since(now, t.started) }
+
+/// How far its move's carry takes it on tick `now`, metres along its way: none for a move that has no carry.
+pub fn Timeline.carried<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> Option<f32> {
+    let m = t.playing(set)?
+    let carry = set.moves[m].carry?
+    let (first, second) = (set.moves[m].length(0, tempo), set.moves[m].length(1, tempo))
+    let gone = t.elapsed(now).to_f32()
+    .Some((carry.share(first, second, gone + 1.0) - carry.share(first, second, gone)) * carry.travel)
+}
+
+/// Ticks since its phase began, on tick `now`.
+pub fn Timeline.in_phase(t: Timeline, now: u64) -> u32 { since(now, t.entered) }
+
+/// How far through its phase it is on tick `now` (0..1; a held phase: its charge of `full`).
+pub fn Timeline.progress(t: Timeline, now: u64, full: u32) -> f32 {
+    let (done, of) = if t.length == 0 { (t.charge, full) } else { (t.in_phase(now), t.length) }
+    if of == 0 { 1.0 } else { (done.to_f32() / of.to_f32()).min(1.0) }
+}
+
+/// Ticks until its move is over, on tick `now`: what is left of its phase and every phase after it as `tempo` plays them (a held phase
+/// left as none).
+pub fn Timeline.remaining<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> u32 {
+    let .Some(m) = t.playing(set) else { return 0 }
+    let sum = since(t.entered + t.length.to_u64(), now)
+    for p in t.phase + 1..set.moves[m].phases.len().to_u8() { sum += set.moves[m].length(p, tempo) }
+    sum
+}
+
+/// The tick, from tick `now` on, its move first carries none of `tags` (its own and its phases': [[Move.tags_in]]), as `tempo` plays the
+/// phases still to come: `now` if it carries none now or plays none, the tick it is over at the latest ([[Timeline.over_at]]). A held
+/// phase is reckoned held until its charge is full ([[Charge.full]]) and let go then, as far as anyone can know before it is let go. What
+/// a host tells whoever shows a move (the tick its blow lands, the tick its actor is free) without working its phases out again.
+pub fn Timeline.rid_of<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64, tags: u32) -> u64 { t.reckon(set, tempo, now, .Some(tags)) }
+
+/// The tick, from tick `now` on, its move is over (`now` if none plays), reckoned as [[Timeline.rid_of]] reckons it.
+pub fn Timeline.over_at<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> u64 { t.reckon(set, tempo, now, .None) }
+
+/// The tick its first phase from the one it is in on that carries none of `tags` begins, its move's end at the latest.
+priv fn Timeline.reckon<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64, tags: Option<u32>) -> u64 {
+    let .Some(m) = t.playing(set) else { return now }
+    let at = now
+    for p in t.phase..set.moves[m].phases.len().to_u8() {
+        if tags is .Some(tags) && set.moves[m].tags_in(p) & tags == 0 { return at }
+        let here = p == t.phase
+        if set.moves[m].charge is .Some(c) && c.phase == p {
+            let full = c.full.of(tempo)
+            at += (if !here { full } else if full > t.charge { full - t.charge } else { 0 }).to_u64()
+        } else if here {
+            at += since(t.entered + t.length.to_u64(), now).to_u64()
+        } else {
+            at += set.moves[m].length(p, tempo).to_u64()
+        }
+    }
+    at
+}
+
+/// The tick `anchor` of its move `m` falls on, if it is in its phase or one before it (one before it: on or before now).
+priv fn Timeline.tick_of<E>(t: Timeline, m: Move<E>, anchor: Anchor, tempo: Tempo) -> Option<u64> {
+    if anchor.phase > t.phase { return .None }
+    if anchor.phase < t.phase { return .Some(0) }
+    let length = if t.length == 0 { m.length(t.phase, tempo) } else { t.length }
+    .Some(t.entered + anchor.offset(length, tempo).to_u64())
+}
+
+/// Begin move `id` of `set` on tick `now`, pressed by the host's `input`, its first phase `length` ticks long (as the host resolves it:
+/// usually [[Move.length]]; ignored for a held one). Whatever its first phases of no ticks hold fires now, in the step returned.
+pub fn Timeline.begin<E>(mut t: Timeline, set: Moveset<E>, tempo: Tempo, id: u16, input: u16, now: u64, length: u32) -> Step {
+    t = Timeline {
+        started: now,
+        entered: now,
+        until: t.until,
+        count: t.count.wrapping_add(1),
+        action: id + 1,
+        flags: Timeline.HELD,
+        input: input.wrapping_add(1),
+    }
+    let step = Step {}
+    t.enter(set, tempo, 0, now, .Some(length), mut step)
+    step
+}
+
+/// Turn into move `id` of `set` on tick `now` (a hold: [[Timeline.holding]]), its first phase held or as long as `tempo` plays it, charged
+/// `charge` already; its input still held.
+pub fn Timeline.switch<E>(mut t: Timeline, set: Moveset<E>, tempo: Tempo, id: u16, now: u64, charge: u32) -> Step {
+    let length = if id.to_u64() < set.moves.len() { set.moves[id.to_u64()].length(0, tempo) } else { 0 }
+    let step = t.begin(set, tempo, id, t.input.wrapping_sub(1), now, length)
+    t.charge = charge
+    step
+}
+
+/// Enter phase `phase` of its move on tick `at` (`length` the host's for it, else as `tempo` plays it), passing phases of no ticks as they
+/// are entered.
+priv fn Timeline.enter<E>(mut t: Timeline, set: Moveset<E>, tempo: Tempo, phase: u8, at: u64, length: Option<u32>, mut step: Step) {
+    let .Some(m) = t.known(set) else { return }
+    t.entered = at
+    for p in phase..set.moves[m].phases.len().to_u8() {
+        t.phase = p
+        step.entered = .Some(p)
+        t.tags = set.moves[m].tags_in(p)
+        if set.moves[m].phases[p.to_u64()].held {
+            t.length = 0
+            return
+        }
+        t.length = if length is .Some(given) && p == phase { given } else { set.moves[m].length(p, tempo) }
+        if t.length > 0 { return }
+        // A phase of no ticks: what is in it fires as it is entered.
+        t.fire(set.moves[m], set.link, tempo, at, mut step)
+    }
+    t.phase = set.moves[m].phases.len().to_u8()
+    step.entered = .Some(t.phase)
+    t.length = 0
+    t.tags = 0
+    t.flags = (t.flags & ~Timeline.FORFEIT) | Timeline.OVER
+    step.ended = true
+}
+
+/// Where in its move an anchor is, its phase first: only in the phase it is in does its offset tell.
+@inline
+priv fn Timeline.moment(t: Timeline, a: Anchor, tempo: Tempo) -> u64 {
+    a.phase.to_u64() << 32 | (if a.phase == t.phase { a.offset(t.length, tempo) } else { 0 }).to_u64()
+}
+
+/// Fire what falls on tick `now` in its phase into `step`: the hit windows open on it (and those whose last tick it is), the cues on it. A
+/// phase of no ticks has everything in it on the tick it is entered.
+priv fn Timeline.fire<E>(mut t: Timeline, m: Move<E>, link: Duration, tempo: Tempo, now: u64, mut step: Step) {
+    let here = t.phase.to_u64() << 32 | t.in_phase(now).to_u64()
+    let bit: u32 = 1
+    for i in 0..m.hits.len() {
+        let from = t.moment(m.hits[i].at, tempo)
+        let to = if m.hits[i].until is .Some(until) { t.moment(until, tempo) } else { from }
+        if from <= here && here <= to {
+            step.hits |= bit << i.to_u32()
+            if to == here {
+                step.closed |= bit << i.to_u32()
+                // A string goes on past its move's landing for its link.
+                if !m.ends() { t.link = now + 1 + link.of(tempo).to_u64() }
+            }
+        }
+    }
+    for i in 0..m.cues.len() {
+        if t.moment(m.cues[i].at, tempo) == here { step.cues |= bit << i.to_u32() }
+    }
+}
+
+/// Whether the input that began its move is still `held` (once let go, it stays let go).
+pub fn Timeline.hold(mut t: Timeline, held: bool) { if !held { t.flags &= ~Timeline.HELD } }
+
+/// Whether its input is still held.
+pub fn Timeline.held(t: Timeline) -> bool { t.flags & Timeline.HELD != 0 }
+
+/// The move its move turns into on tick `now`, held ([[Hold]]): its input still held, in the hold's phase (one written for none:
+/// whichever, and once its move is over too, nothing begun since), `after` ticks since it began (this tick counted).
+pub fn Timeline.holding<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> Option<u16> {
+    let m = t.known(set)?
+    if !t.held() || t.input == 0 { return .None }
+    let over = t.phase.to_u64() >= set.moves[m].phases.len()
+    for h in set.moves[m].holds {
+        let here = if h.phase is .Some(p) { !over && p == t.phase } else { true }
+        if h.input.to_u16() == t.input - 1 && here && t.elapsed(now).to_u64() + 1 >= h.after.of(tempo).to_u64() { return .Some(h.to) }
+    }
+    .None
+}
+
+/// One tick of its move, tick `now` (see the file's docs): what fired, what it entered.
+pub fn Timeline.advance<E>(mut t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> Step {
+    let step = Step {}
+    let .Some(m) = t.playing(set) else { return step }
+    if set.moves[m].charge is .Some(c) && c.phase == t.phase {
+        if t.charge < std.u32.MAX { t.charge += 1 }
+        let full = c.full.of(tempo)
+        if (!t.held() && t.charge >= c.least.of(tempo)) || t.charge.to_u64() >= full.to_u64() + c.keep.of(tempo).to_u64() {
+            step.released = .Some(t.charge >= full)
+            t.count = t.count.wrapping_add(1)
+            t.enter(set, tempo, t.phase + 1, now + 1, .None, mut step)
+        }
+        return step
+    }
+    t.fire(set.moves[m], set.link, tempo, now, mut step)
+    if now + 1 >= t.entered + t.length.to_u64() { t.enter(set, tempo, t.phase + 1, now + 1, .None, mut step) }
+    step
+}
+
+/// Whether its string's next move may begin on tick `now`, before its move is over: past its move's cancel, its string going on.
+pub fn Timeline.cancellable<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> bool {
+    let .Some(m) = t.playing(set) else { return false }
+    if set.moves[m].ends() || !t.linked(now) { return false }
+    let .Some(cancel) = set.moves[m].cancel else { return false }
+    t.tick_of(set.moves[m], cancel, tempo) is .Some(at) && now >= at
+}
+
+/// The move input `input` swings on tick `now`: its move's next while its string goes on, else the input's opener.
+pub fn Timeline.next<E>(t: Timeline, set: Moveset<E>, input: u8, now: u64) -> Option<u16> {
+    if t.linked(now) && t.known(set) is .Some(m) && set.moves[m].next(input) is .Some(to) { return .Some(to) }
+    set.opener(input)
+}
+
+/// What a press on tick `now` comes to (see [[Press]] and [[Buffer]]).
+pub fn Timeline.press<E>(t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> Press {
+    if t.free(now) || t.cancellable(set, tempo, now) { return .Begin }
+    let buffer = if t.known(set) is .Some(m) { set.moves[m].buffer } else { Buffer {} }
+    let (near, going) = (false, false)
+    if t.playing(set) is .Some(m) {
+        let last = t.phase.to_u64() + 1 == set.moves[m].phases.len() && !set.moves[m].phases[t.phase.to_u64()].held
+        near = last && t.remaining(set, tempo, now) <= buffer.near
+        going = !set.moves[m].ends() && buffer.from is .Some(from) && t.tick_of(set.moves[m], from, tempo) is .Some(at) && now >= at
+    } else {
+        // Held back, its move over: near once the hold-off nearly has.
+        near = t.until <= now + buffer.near.to_u64()
+    }
+    if buffer.forfeit { return if near && t.flags & Timeline.FORFEIT == 0 { .Kept } else { .Forfeit } }
+    if going || near { .Kept } else { .Lost }
+}
+
+/// Keep `input` (the host's) for when its next move may begin, or forfeit as `press` says.
+pub fn Timeline.keep(mut t: Timeline, press: Press, input: u16) {
+    match press {
+        .Kept => t.buffered = input.wrapping_add(1),
+        .Forfeit => {
+            t.buffered = 0
+            t.flags |= Timeline.FORFEIT
+        }
+        .Begin | .Lost => {}
+    }
+}
+
+/// Whether a press is kept.
+pub fn Timeline.keeping(t: Timeline) -> bool { t.buffered != 0 }
+
+/// The press kept, now that its move may begin on tick `now`, given up as it is taken.
+pub fn Timeline.take<E>(mut t: Timeline, set: Moveset<E>, tempo: Tempo, now: u64) -> Option<u16> {
+    if t.buffered == 0 || !(t.free(now) || t.cancellable(set, tempo, now)) { return .None }
+    let input = t.buffered - 1
+    t.buffered = 0
+    .Some(input)
+}
+
+/// Restart its phase, `length` ticks long, counted from its host's next step ([[Timeline.count_from]]): for a host that runs its own phases
+/// and ends them when it decides (a creature's attack in the air until it lands, a string of beats), wherever the restart comes from (its
+/// own step, a blow struck by someone else before or after it).
+pub fn Timeline.restart(mut t: Timeline, length: u32) {
+    t.length = length
+    t.charge = 0
+    t.flags = (t.flags & ~Timeline.RUNNING) | Timeline.PENDING
+}
+
+/// Its host's step on tick `now`: a phase restarted since counts this tick as its first.
+pub fn Timeline.count_from(mut t: Timeline, now: u64) {
+    if t.flags & Timeline.PENDING != 0 {
+        t.flags = (t.flags & ~Timeline.PENDING) | Timeline.RUNNING
+        t.entered = now
+    }
+}
+
+/// Ticks its host's steps have run of its phase as of tick `now`, between steps: none while a restart waits for its first
+/// ([[Timeline.count_from]]), what it had run while it stands still ([[Timeline.halt]]; never run: none). Within its host's step on tick `t`,
+/// once counted, it has run `ran(t + 1)`.
+pub fn Timeline.ran(t: Timeline, now: u64) -> u32 { if t.flags & Timeline.RUNNING == 0 { t.charge } else { since(now, t.entered) } }
+
+/// Set what it has run of its phase as of tick `now` (between steps) to `ran`, running on from there: a host holding its phase back (a stun
+/// keeping a stagger from running out).
+pub fn Timeline.set_ran(mut t: Timeline, now: u64, ran: u32) {
+    t.flags = (t.flags & ~Timeline.PENDING) | Timeline.RUNNING
+    t.entered = if now > ran.to_u64() { now - ran.to_u64() } else { 0 }
+}
+
+/// Stand still from tick `now` on at what it had run by then (its host's phase is over, or does not run), until it is restarted.
+pub fn Timeline.halt(mut t: Timeline, now: u64) {
+    t.charge = t.ran(now)
+    t.flags &= ~(Timeline.RUNNING | Timeline.PENDING)
+}
+
+/// Break it off on tick `now`: its move falls to nothing (over, its string too, nothing kept) and nothing begins for `hold_off` ticks more.
+pub fn Timeline.stop<E>(mut t: Timeline, set: Moveset<E>, now: u64, hold_off: u32) {
+    t.phase = if t.known(set) is .Some(m) { set.moves[m].phases.len().to_u8() } else { 0 }
+    t.entered = now
+    t.length = 0
+    if !ig.math.fault("abilities.stop_keeps_string") { t.link = 0 }
+    t.buffered = 0
+    t.tags = 0
+    t.flags = Timeline.OVER
+    t.until = if hold_off > 0 { now + 1 + hold_off.to_u64() } else { 0 }
+}
+
+/// Who a move's hits have struck: each victim once per hit group, for as long as the move plays (a sweeping blade open for several ticks strikes
+/// each body once). Plain data, kept beside a [[Timeline]]; [[Struck.clear]] it as a move begins.
+@repr(C)
+@derive(Copy, Eq, Default, Show, ig.kernel.Pod)
+pub struct Struck {
+    pub ids: [ig.kernel.EntityId; 8] = [ig.kernel.WORLD; 8]
+    /// Each victim's hit group, as a bit.
+    pub groups: [u8; 8] = [0; 8]
+    pub len: u64 = 0
+}
+
+/// The most victims kept: past it, nobody more is struck by the move.
+pub const Struck.CAPACITY: u64 = 8
+
+@derive(std.Json)
+priv struct StruckFile { ids: Vec<ig.kernel.EntityId>, groups: Vec<u8> }
+
+/// Written as those struck, no more.
+impl std.Json for Struck {
+    fn to_json(s: Struck, mut out: [u8], mut at: u64) {
+        let file = StruckFile { ids: [], groups: [] }
+        for k in 0..s.len {
+            file.ids.push(s.ids[k])
+            file.groups.push(s.groups[k])
+        }
+        std.Json.to_json(file, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Struck fails { std.json.Bad } {
+        let start = at
+        let file: StruckFile = std.Json.from_json(bytes, mut at)?
+        if file.ids.len() > Struck.CAPACITY || file.groups.len() != file.ids.len() {
+            fail std.json.Bad { at: start, field: .None, expected: "at most ${Struck.CAPACITY} victims and a group for each", found: .Other }
+        }
+        let s = Struck { len: file.ids.len() }
+        for k in 0..s.len {
+            s.ids[k] = file.ids[k]
+            s.groups[k] = file.groups[k]
+        }
+        s
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Struck fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Struck fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "who was struck", found: .Missing } }
+}
+
+pub fn Struck.clear(mut s: Struck) { s = Struck {} }
+
+/// The place `victim` is kept in.
+priv fn Struck.place(s: Struck, victim: ig.kernel.EntityId) -> Option<u64> {
+    for k in 0..s.len {
+        if s.ids[k] == victim { return .Some(k) }
+    }
+    .None
+}
+
+/// Whether `victim` may be struck by hit group `group` (0..8) now, noting that it is: false if it already was, or there is no room left to
+/// remember it.
+pub fn Struck.first(mut s: Struck, group: u8, victim: ig.kernel.EntityId) -> bool {
+    let bit: u8 = 1 << (group & 7)
+    if s.place(victim) is .Some(k) {
+        if s.groups[k] & bit != 0 || ig.math.fault("abilities.struck_once_across_groups") { return false }
+        s.groups[k] |= bit
+        return true
+    }
+    if s.len >= Struck.CAPACITY { return false }
+    s.ids[s.len] = victim
+    s.groups[s.len] = bit
+    s.len += 1
+    true
+}
+
+/// Whether `victim` has been struck by hit group `group`.
+pub fn Struck.has(s: Struck, group: u8, victim: ig.kernel.EntityId) -> bool {
+    s.place(victim) is .Some(k) && s.groups[k] & (1 << (group & 7)) != 0
+}

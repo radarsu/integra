@@ -1,0 +1,99 @@
+/// What becomes of a node's places when it stops, and when it dies: another has them, every tick that was kept with
+/// them, and nothing the old one writes later is ever read.
+namespace ig.server
+
+fn hand_over(t: Trio) needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let d = Desk.open(t)?
+    defer d.shut()
+    let (a, b) = t.both(mut d)?
+    let before = d.hosted_on(ig.toy.SQUARE, a)?
+    let (seen, _) = t.a.world(ig.toy.SQUARE, { s => number_at(s, "counter") > 0 })?
+    let stopped = std.sys.Clock.now()
+    t.a.end()?
+    let after = d.hosted_on(ig.toy.SQUARE, b)?
+    must(std.sys.Clock.now() - stopped < 15 * SECOND, "a hand-over well within the lease")?
+    must(after.epoch.raw > before.epoch.raw, "the square under a newer epoch")?
+    let (on_b, _) = t.b.world(ig.toy.SQUARE, { _ => true })?
+    must(number_at(on_b, "counter") >= number_at(seen, "counter"), "what a saved last")?
+}
+
+test "a node that stops hands its partitions to another well within its lease" {
+    provide { Living } { assert on_fleet("handed", .HandOver)? == "" }
+}
+
+/// The last tick journaled under `epoch` for partition `name`, if any.
+priv fn journaled(t: Trio, name: str, epoch: ig.kernel.Epoch) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last: Option<u64> = .None
+    let under = ""
+    std.text.push_u64_pad_start(mut under, epoch.raw, 20, std.text.Char('0'))
+    provide { ig.host.Backend.Local("${t.dir}/worlds") } {
+        for key in ig.host.Backend.list("$name/$under/journal/")? {
+            // `<first>-<last>.seg`: under any other name it is one on its way there.
+            if !key.ends_with(".seg") { continue }
+            let named: Option<std.text.Pair> = (try key.rsplit_once("-")).ok()
+            let .Some(range) = named else { continue }
+            let last_in = (try std.text.parse_u64(range.after.replace(".seg", ""))).ok() ?? 0
+            last = .Some(std.num.max(last ?? 0, last_in))
+        }
+    }
+    last
+}
+
+fn crash_and_come_back(t: Trio) needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let d = Desk.open(t)?
+    defer d.shut()
+    let (a, b) = t.both(mut d)?
+    let held = d.hosted_on(ig.toy.SQUARE, a)?
+    let tal = credit_tal(t)?
+
+    // What a counted at some tick, once its journal has put that tick; then a dies.
+    let (seen, tick) = t.a.world(ig.toy.SQUARE, { _ => true })?
+    let count = number_at(seen, "counter")
+    let until = std.sys.Clock.now() + ENOUGH
+    while (journaled(t, ig.toy.SQUARE, held.epoch)? ?? 0) < tick {
+        must(std.sys.Clock.now() < until, "tick $tick in a's journal")?
+        rest(50 * MS)
+    }
+    t.a.end(.Crash)?
+    let last = journaled(t, ig.toy.SQUARE, held.epoch)? ?? 0
+    provide { ig.host.Backend.Local("${t.dir}/worlds") } {
+        let newest = ig.host.Store.new(ig.toy.SQUARE, held.epoch).newest() catch {
+            std.sys.IoError { kind, .. } => fail Stuck { what: "a readable store ($kind)" },
+            why => fail Stuck { what: "a readable store ($why)" },
+        }
+        must(newest is .Some(meta) && meta.tick < tick, "a snapshot older than the ticks journaled")?
+    }
+
+    // Its lease runs out: b has the square under a newer epoch, as of a's last tick journaled (and at most the tick it
+    // was told the time in, and one the minute turned in, since).
+    let after = d.hosted_on(ig.toy.SQUARE, b)?
+    must(after.epoch.raw > held.epoch.raw, "the square under a newer epoch")?
+    let (on_b, at) = t.b.world(ig.toy.SQUARE, { _ => true })?
+    let has = number_at(on_b, "counter")
+    must(has >= count, "the $count counted at tick $tick, which the journal put, on b (it has $has at $at, a journaled $last)")?
+    must(at > last && at <= last + 3, "tick $at on b right after a's last journaled, $last")?
+
+    // The records the replay earned reach the control plane under b's lease.
+    let _ = d.character("tal", { c => c.id == tal && c.record.bytes.len() == 8 && std.bytes.load_u64_le(c.record.bytes, 0) >= count })?
+
+    // A comes back to life believing it still holds the square: what it writes under its old epoch (a save marking the
+    // world) is never what anyone loads.
+    write_stale(t, ig.toy.SQUARE, ig.toy.SQUARE, held.epoch)?
+    t.b.end()?
+    must(load_fresh(t, ig.toy.SQUARE, ig.toy.SQUARE, held.epoch)? >= number_at(on_b, "counter"), "every tick counted on b")?
+}
+
+/// Tal has the square credit its count to them, and leaves: from then on it is credited with nobody of Tal's playing on
+/// a. Tal's character.
+priv fn credit_tal(t: Trio) -> u64 needs { ServerHost } fails { std.sys.IoError, Stuck } {
+    let c = t.caller("a", Greeting { auth: enter("tal"), play: new_one("Tal"), partition: .Some(ig.toy.SQUARE) })?
+    defer c.close()
+    let (_, tal, _) = c.welcome()?
+    c.press(ig.toy.TALLY)?
+    let _ = t.a.world(ig.toy.SQUARE, { s => number_at(s, "tally") == tal })?
+    tal
+}
+
+test "a crashed node's place comes back with every tick journaled and no stale write" {
+    provide { Living } { assert on_fleet("crashed", .Crash)? == "" }
+}

@@ -1,0 +1,245 @@
+/// The local lights as the GPU holds them: at `High` the list, the clusters' lists and the hero shadows' atlas, in
+/// bindings 19 to 22 of the scene's group and of the volumetric light's; at `Fallback` the scene's own block.
+namespace ig.render
+
+/// The cluster grid's uniform (lights_high.wgsl `ClusterGrid`).
+@derive(Copy, ig.gpu.Packed)
+priv struct LightGridUniform {
+    /// Clusters across, up and deep; lights listed.
+    size: ig.math.Vec4 = ig.math.Vec4 {}
+    /// `ClusterCamera.depth`.
+    depth: ig.math.Vec4 = ig.math.Vec4 {}
+    heroes: [ig.math.Mat4; 4] = [ig.math.Mat4 {}; 4]
+    /// x: hero shadows drawn; y: 1 / atlas size, texels.
+    hero_info: ig.math.Vec4 = ig.math.Vec4 {}
+    hero_scale: [f32; 4] = [0.0; 4]
+}
+
+/// What a frame's lights are decided from.
+@derive(Copy)
+pub struct LightFrame {
+    camera: ClusterCamera
+    time: f32
+    /// A picture on its own: `Fallback`'s fades settle at once.
+    still: bool
+    /// `Settings.lamp_distance`.
+    reach: f32
+    /// Hero shadows asked for.
+    heroes: u64
+    /// The most lights shaded (`Settings.lights`).
+    most: u64
+}
+
+/// A frame's local lights, kept from frame to frame.
+pub struct LocalLights {
+    gathered: Gathered = Gathered {}
+    clusters: Clusters
+    steady: Steady = Steady {}
+    /// This frame's hero shadows.
+    heroes: Vec<HeroShadow> = []
+    /// How many of `gathered.lights` a `High` frame shades with.
+    listed: u64 = 0
+    stats: ClusterStats = ClusterStats {}
+    priv order: DepthOrder = DepthOrder {}
+    /// Without lights the shader skips the clusters: only the change to that is sent.
+    priv dark: bool = true
+    /// None at `Fallback`.
+    priv gpu: Option<LightBuffers> = .None
+    priv grid: UniformBuffer
+    priv held: Held = Held {}
+}
+
+/// `High` only.
+@derive(Copy)
+priv struct LightBuffers {
+    lights: ig.gpu.Buffer
+    words: ig.gpu.Buffer
+    atlas: Tex
+    /// Texels per side of the atlas (1: no hero shadows).
+    atlas_size: u32
+}
+
+pub fn LocalLights.new(mut core: Core) -> LocalLights {
+    let grid = UniformBuffer.new(mut core, "light grid", ig.gpu.Packed.size<LightGridUniform>())
+    let lights = LocalLights { clusters: Clusters.new(), grid }
+    if core.is_high() {
+        let usage = ig.gpu.BufferUsage.STORAGE | ig.gpu.BufferUsage.COPY_DST
+        let size = MAX_CLUSTERED * ig.gpu.Packed.size<GpuLight>()
+        let list = core.gpu.create_buffer(.{ label: "lights", size, usage })
+        let words = core.gpu.create_buffer(.{
+            label: "light clusters", size: (CLUSTER_COUNT + CLUSTER_INDICES) * 4, usage
+        })
+        let (atlas, atlas_size) = hero_atlas(mut lights.held, mut core)
+        lights.gpu = .Some(.{ lights: list, words, atlas, atlas_size })
+    }
+    lights
+}
+
+/// Full size when there are hero shadows, a stand-in texel when not.
+priv fn hero_atlas(mut held: Held, mut core: Core) -> (Tex, u32) {
+    let size: u32 = if hero_shadows_asked(core.settings) > 0 { HERO_TILE * 2 } else { 1 }
+    (held.target(mut core, "hero shadows", .{ width: size, height: size }, .Depth32Float), size)
+}
+
+priv fn hero_shadows_asked(s: Settings) -> u64 { if s.shadows { s.hero_shadows.to_u64() } else { 0 } }
+
+/// Makes the atlas anew where the settings ask for hero shadows and there was none, or the other way round; whether
+/// it did, so that what binds it must be made again.
+pub fn LocalLights.resize(mut l: LocalLights, mut core: Core) -> bool {
+    let gpu = l.gpu ?? return false
+    if (gpu.atlas_size > 1) == (hero_shadows_asked(core.settings) > 0) { return false }
+    l.held.release(mut core)
+    let (atlas, atlas_size) = hero_atlas(mut l.held, mut core)
+    l.gpu = .Some(.{ atlas, atlas_size, ..gpu })
+    true
+}
+
+/// Bindings 19 to 22.
+pub fn LocalLights.bind(l: LocalLights, mut entries: Vec<ig.gpu.BindEntry>) {
+    if l.gpu is .Some(gpu) {
+        entries.push(buffer_at(19, l.grid.buffer))
+        entries.push(buffer_at(20, gpu.lights))
+        entries.push(buffer_at(21, gpu.words))
+        entries.push(gpu.atlas.at(22))
+    }
+}
+
+/// The views of this frame's hero shadows.
+pub fn LocalLights.see(l: LocalLights, mut views: [ViewUniform]) {
+    for i in 0..l.heroes.len() {
+        let hero = l.heroes[i]
+        let side = HERO_TILE.to_f32() * hero.scale
+        views[HERO_SLOT + i] = .{
+            view_proj: hero.view_proj, inv_view_proj: ig.math.Mat4.IDENTITY, view: ig.math.Mat4.IDENTITY
+            eye: extended(hero.position, 1.0), viewport: vec4(side, side, 0.0, 1.0), wind: .{ x: 1.0 }
+        }
+    }
+}
+
+/// Draws the hero shadows, a tile of the atlas each: what stands round each lamp, seen from it. A tile whose lamp and
+/// casters stand still keeps what it holds.
+pub fn LocalLights.encode_shadows(
+    l: LocalLights, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, depth: ig.gpu.BindGroup,
+    work: ShadowWork, draw: |mut Core, mut Profiler, mut ig.gpu.RenderPass, Casters| -> (),
+) {
+    let atlas = l.atlas() ?? return
+    let count = l.heroes.len()
+    let drawn = work.heroes_drawn(count)
+    if drawn == 0 { return }
+    let kept = drawn < count
+    let pass = depth_pass(mut encoder, mut profiler, "hero shadows", atlas.view, kept)
+    for i in 0..count {
+        if !work.heroes[i] { continue }
+        let x = (i % 2).to_u32() * HERO_TILE
+        let y = (i / 2).to_u32() * HERO_TILE
+        if kept {
+            into_square(mut pass, x, y, HERO_TILE)
+            draw_tile(mut pass, core.pipe(.ShadowClear), .None)
+        }
+        // From the tile's corner, as much of it as the lamp's distance calls for.
+        into_square(mut pass, x, y, (HERO_TILE.to_f32() * l.heroes[i].scale).to_u32())
+        pass.set_bind_group_at(0, depth, [view_offset(HERO_SLOT + i)])
+        draw(mut core, mut profiler, mut pass, .{ slot: HERO_SLOT + i })
+    }
+    pass.end(mut encoder)
+}
+
+priv fn into_square(mut pass: ig.gpu.RenderPass, x: u32, y: u32, side: u32) {
+    pass.set_viewport(x.to_f32(), y.to_f32(), side.to_f32(), side.to_f32(), 0.0, 1.0)
+    pass.set_scissor(x, y, side, side)
+}
+
+/// What this frame's hero shadows are drawn into; none at `Fallback`.
+pub fn LocalLights.atlas(l: LocalLights) -> Option<Tex> { if l.gpu is .Some(gpu) { .Some(gpu.atlas) } else { .None } }
+
+/// What the frame shades with.
+pub fn LocalLights.shaded(l: LocalLights) -> [GpuLight] {
+    if l.gpu is .None { return l.steady.lights.view_of() }
+    l.gathered.lights[0..l.listed]
+}
+
+/// Decides this frame's lights, those reaching into `visible`: at `High` written to the GPU, at `Fallback` into
+/// `scene`.
+pub fn LocalLights.prepare(
+    mut l: LocalLights,
+    mut core: Core,
+    points: [PointLight],
+    lamps: [Lamp],
+    frame: LightFrame,
+    visible: |ig.math.Vec3, f32| -> bool,
+    mut scene: SceneUniform,
+) {
+    l.gathered.gather(points, lamps, .{ eye: frame.camera.eye, time: frame.time, reach: frame.reach }, visible)
+    if l.gpu is .Some(gpu) {
+        let heroes = if gpu.atlas_size > 1 { frame.heroes } else { 0 }
+        choose_heroes(mut l.heroes, mut l.gathered, heroes, frame.camera.eye, mut l.order)
+        l.listed = std.num.min(std.num.min(l.gathered.lights.len(), MAX_CLUSTERED), frame.most)
+        let dark = l.listed == 0 && l.heroes.is_empty()
+        if dark {
+            l.stats = ClusterStats {}
+            if l.dark { return }
+        } else {
+            l.clusters.bin(l.gathered.lights[0..l.listed], frame.camera)
+            l.stats = l.clusters.stats
+            if l.listed > 0 { core.write(gpu.lights, 0, l.gathered.lights[0..l.listed]) }
+            core.write(gpu.words, 0, l.clusters.words[0..l.clusters.used])
+        }
+        l.dark = dark
+        l.grid.write(mut core, 0, grid_uniform(frame.camera, l.listed, l.heroes, gpu.atlas_size))
+        return
+    }
+    l.steady.pick(l.gathered, frame.time, frame.still, frame.most)
+    let shown = l.steady.lights.len()
+    for i in 0..shown { scene.points[i] = l.steady.lights[i] }
+    scene.point_info.x = shown.to_f32()
+    l.stats = ClusterStats { lights: shown.to_u32() }
+}
+
+priv fn grid_uniform(camera: ClusterCamera, listed: u64, heroes: [HeroShadow], atlas: u32) -> LightGridUniform {
+    let u = LightGridUniform {
+        size: vec4(CLUSTERS_ACROSS.to_f32(), CLUSTERS_UP.to_f32(), CLUSTER_SLICES.to_f32(), listed.to_f32())
+        depth: camera.depth(), hero_info: .{ x: heroes.len().to_f32(), y: 1.0 / atlas.to_f32() }
+    }
+    for i in 0..heroes.len() {
+        u.heroes[i] = heroes[i].view_proj
+        u.hero_scale[i] = heroes[i].scale
+    }
+    u
+}
+
+pub fn LocalLights.walk(l: LocalLights, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    l.held.walk(mut walk, gpu, .Shadows)
+    walk.buffer(gpu, .Frame, l.grid.buffer)
+    if l.gpu is .Some(b) { for buffer in [b.lights, b.words] { walk.buffer(gpu, .Frame, buffer) } }
+}
+
+/// Bytes the light list takes on the GPU at `High`, but for the hero shadows' atlas.
+pub fn light_list_bytes() -> u64 {
+    MAX_CLUSTERED * ig.gpu.Packed.size<GpuLight>() + (CLUSTER_COUNT + CLUSTER_INDICES) * 4
+        + ig.gpu.Packed.size<LightGridUniform>()
+}
+
+/// A frame's lights assigned to the clusters over a camera as the renderer does it at `High`, without the uploads:
+/// what clustered lighting costs a frame on the CPU, for tools and the bench.
+pub struct LightGrid {
+    camera: ClusterCamera
+    gathered: Gathered = Gathered {}
+    clusters: Clusters
+    priv frustum: Frustum
+    priv reach: f32
+}
+
+pub fn LightGrid.new(camera: Camera, aspect: f32, reach: f32) -> LightGrid {
+    LightGrid {
+        camera: ClusterCamera.of(camera, aspect, reach), clusters: Clusters.new()
+        frustum: Frustum.of(camera.view_proj(aspect)), reach
+    }
+}
+
+/// Assigns a frame's lights at `time`; how many reach into the view.
+pub fn LightGrid.assign(mut g: LightGrid, points: [PointLight], lamps: [Lamp], time: f32) -> u64 {
+    let frustum = g.frustum
+    g.gathered.gather(points, lamps, .{ eye: g.camera.eye, time, reach: g.reach }, |c, r| frustum.sees(c, r))
+    g.clusters.bin(g.gathered.lights, g.camera)
+    g.gathered.lights.len()
+}

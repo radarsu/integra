@@ -244,13 +244,9 @@ impl Reaction {
         let mut turns: [Option<(usize, V3)>; TURNED] = [None; TURNED];
         let mut count = 0;
         let mut carry = V3::ZERO;
-        let mut hips = None;
         for (canonical, g) in TORSO {
             carry += turn(g);
             if let Some(b) = rig.bones[canonical] {
-                if canonical == bone::HIPS {
-                    hips = Some(carry);
-                }
                 turns[count] = Some((b, carry));
                 count += 1;
                 carry = V3::ZERO;
@@ -261,6 +257,8 @@ impl Reaction {
         {
             turns[count - 1] = Some((b, last + carry));
         }
+        // The torso's first, with what they carry of the bones above them the rig lacks.
+        let hips = rig.bones[bone::HIPS].and(turns[0]).map(|(_, turn)| turn);
         for (shoulder, arm) in [(bone::SHOULDER_L, bone::UPPER_ARM_L), (bone::SHOULDER_R, bone::UPPER_ARM_R)] {
             let mut carry = turn(SHOULDERS);
             if let Some(b) = rig.bones[shoulder] {
@@ -640,6 +638,25 @@ mod tests {
         assert!((a - b).length() < 1e-3, "the head ends up the same: {a:?} against {b:?}");
         let arm = |s: &Skeleton| of(&posed(&reaction, s, &spec), s, "upper_arm.l").rotation.rotate(V3::X);
         assert!((arm(&whole) - arm(&sparse)).length() < 1e-3, "the arms too");
+    }
+
+    /// Hips that are all the torso a rig has take the whole of its bend, and the legs keep their
+    /// direction under that too: its feet stay planted.
+    #[test]
+    fn a_rig_whose_torso_is_its_hips_keeps_its_feet_planted() {
+        let spec = ReactSpec::default();
+        let reaction = struck([0.0, 0.0, -1.0], &spec);
+        let missing = [bone::SPINE, bone::CHEST, bone::NECK, bone::HEAD, bone::SHOULDER_L, bone::SHOULDER_R];
+        let (whole, sparse) = (skeleton(&[]), skeleton(&missing));
+        let bones = posed(&reaction, &sparse, &spec);
+        let bend = |bones: &[Rigid], s: &Skeleton, name: &str| of(bones, s, name).rotation.rotate(V3::Y);
+        let head = bend(&posed(&reaction, &whole, &spec), &whole, "head");
+        assert!((bend(&bones, &sparse, "hips") - head).length() < 1e-3, "the hips bend as far as a head would");
+        for foot in ["foot.l", "foot.r", "toe.l"] {
+            let at = of(&bones, &sparse, foot).translation;
+            let rest = sparse.bones[sparse.find(foot).unwrap()].at;
+            assert!((at - rest).length() < 0.02, "{foot} stays planted: {at:?} against {rest:?}");
+        }
     }
 
     #[test]

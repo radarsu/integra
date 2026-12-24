@@ -1,0 +1,431 @@
+/// Temporal anti-aliasing (`High`, `Settings.temporal`; temporal.wgsl, velocity.wgsl): one sample a pixel, moved within
+/// its pixel from frame to frame, resolved into a history at the output's size, which a smaller scene is thereby
+/// scaled up to.
+///
+/// What stands still is found in the last frame by its depth and the two views (`reproject`); the skinned models, which
+/// move of themselves, are drawn once more with where they were (`MovedModels`). What is drawn over the opaque scene
+/// (soft things) has no depth of its own: the scene without it is kept, and where the two differ the history gives way.
+namespace ig.render
+
+/// What makes a frame another picture than the last: a turn of the camera (radians), a step (metres).
+priv const CUT_TURN_TEMPORAL: f32 = 1.0
+priv const CUT_STEP_TEMPORAL: f32 = 3.0
+/// A model that moved farther in a frame is not the same one, metres.
+priv const MOST_MOVE: f32 = 3.0
+/// Samples in a cycle of the jitter: at the output's own size, and at most.
+priv const LEAST_PHASES: f32 = 8.0
+priv const MOST_PHASES: u32 = 32
+/// Pairs of buffers the velocity pass keeps its group for.
+priv const MOST_DRAWINGS: u64 = 32
+/// The area of the resolve's kernel, output pixels.
+priv const RESOLVE_KERNEL: f32 = 4.5
+/// The velocity target is cleared to this: nothing moved here.
+priv const NO_VELOCITY: f64 = 4096.0
+
+/// Samples in a cycle: enough that every pixel of the output is met about eight times.
+pub fn jitter_phases(render: Size, output: Size) -> u32 {
+    let ratio = output.height.to_f32() / std.num.max(render.height, 1).to_f32()
+    std.num.clamp((LEAST_PHASES * ratio * ratio).ceil().to_u32(), LEAST_PHASES.to_u32(), MOST_PHASES)
+}
+
+/// `Temporal` in temporal.wgsl.
+@derive(Copy, ig.gpu.Packed)
+priv struct TemporalUniform {
+    /// Takes a place in this picture to where the last had it.
+    reproject: ig.math.Mat4
+    jittered: ig.math.Mat4
+    view_proj: ig.math.Mat4
+    previous: ig.math.Mat4
+    render: ig.math.Vec4
+    output: ig.math.Vec4
+    /// The sample's place in its pixel; 1: there is a history; 1: models moved.
+    jitter: ig.math.Vec4
+    /// As `ViewUniform.wind`'s y and z; how many of the kernel's samples a pixel of the output has.
+    depth: ig.math.Vec4
+}
+
+/// What a frame was drawn for.
+@derive(Copy)
+pub struct TemporalSeen {
+    /// Without the jitter.
+    view_proj: ig.math.Mat4
+    eye: ig.math.Vec3
+    forward: ig.math.Vec3
+    settings: Settings
+    switches: Switches
+}
+
+/// Whether nothing of what was drawn for `s` is of use for `next`. (A render scale changes nothing of it.)
+pub fn TemporalSeen.cut(s: TemporalSeen, next: TemporalSeen) -> bool {
+    s.forward.dot(next.forward) < ig.math.cos(CUT_TURN_TEMPORAL)
+        || next.eye.sub(s.eye).length_squared() > CUT_STEP_TEMPORAL * CUT_STEP_TEMPORAL || s.switches != next.switches
+        || Settings { render_scale: next.settings.render_scale, ..s.settings } != next.settings
+}
+
+@derive(Copy)
+pub struct TemporalWork {
+    /// The history written into.
+    into: u64
+    velocities: bool
+    priv seen: TemporalSeen
+}
+
+pub struct Temporal {
+    /// This frame's; none where the scene is not resolved into a history.
+    work: Option<TemporalWork> = .None
+    moved: MovedModels
+    priv block: UniformBuffer
+    priv history: Option<TemporalHistory> = .None
+    priv targets: Option<TemporalTargets> = .None
+    /// The history last written, for what, and how many frames were.
+    priv written: u64 = 1
+    priv last: Option<TemporalSeen> = .None
+    priv asked_cut: bool = false
+    priv frame: u32 = 0
+    /// What the velocity pass reads, by the skinned vertices it is of.
+    priv drawing: Vec<(ig.gpu.Buffer, [ig.gpu.Buffer; 2], ig.gpu.BindGroup)> = []
+    priv kept: Held = Held {}
+    priv sized: Held = Held {}
+}
+
+/// As large as the output: it outlives a change of render scale.
+@derive(Copy)
+priv struct TemporalHistory { size: Size, pictures: [Tex; 2], locks: [Tex; 2] }
+
+@derive(Copy)
+priv struct TemporalTargets {
+    velocity: Tex
+    opaque: Tex
+    /// Resolves into history `i`; what reads it then: bloom's first level, the composite.
+    resolving: [ig.gpu.BindGroup; 2]
+    bloom: [ig.gpu.BindGroup; 2]
+    composite: [ig.gpu.BindGroup; 2]
+}
+
+pub fn Temporal.new(mut core: Core) -> Temporal {
+    Temporal {
+        block: UniformBuffer.new(mut core, "temporal", ig.gpu.Packed.size<TemporalUniform>())
+        moved: MovedModels.new(mut core)
+    }
+}
+
+/// Makes what it resolves into for `targets`; what was resolved stays where the output is as large as it was.
+pub fn Temporal.resize(mut t: Temporal, mut core: Core, uniforms: Uniforms, targets: Targets) {
+    t.sized.release(mut core)
+    t.targets = .None
+    t.work = .None
+    if !targets.temporal {
+        t.kept.release(mut core)
+        t.history = .None
+        return
+    }
+    let same = if t.history is .Some(old) { old.size == targets.output } else { false }
+    if !same { t.make_history(mut core, targets.output) }
+    let h = t.history ?? return
+    let velocity = t.sized.target(mut core, "velocity", targets.size, VELOCITY_FORMAT)
+    let opaque = t.sized.target(
+        mut core, "opaque scene", targets.size, targets.format, ig.gpu.TextureUsage.COPY_DST
+    )
+    let resolving: Vec<ig.gpu.BindGroup> = []
+    let bloom: Vec<ig.gpu.BindGroup> = []
+    let composite: Vec<ig.gpu.BindGroup> = []
+    for i: u64 in 0..2 {
+        resolving.push(t.sized.group(mut core, "temporal", .Temporal, [
+            targets.hdr.at(0), targets.depth.at(1), velocity.at(2), opaque.at(3), h.pictures[1 - i].at(4)
+            sampler_of(5, core.samplers.linear), buffer_at(6, t.block.buffer), h.locks[1 - i].at(7)
+        ]))
+        let read = h.pictures[i].view
+        bloom.push(post_group(mut t.sized, mut core, uniforms, read, read))
+        composite.push(post_group(mut t.sized, mut core, uniforms, read, targets.bloom_view))
+    }
+    t.targets = .Some(TemporalTargets {
+        velocity, opaque, resolving: [resolving[0], resolving[1]], bloom: [bloom[0], bloom[1]]
+        composite: [composite[0], composite[1]]
+    })
+}
+
+priv fn Temporal.make_history(mut t: Temporal, mut core: Core, size: Size) {
+    t.kept.release(mut core)
+    t.history = .Some(TemporalHistory {
+        size
+        pictures: [
+            t.kept.target(mut core, "temporal history", size, HISTORY_FORMAT)
+            t.kept.target(mut core, "temporal history", size, HISTORY_FORMAT)
+        ]
+        locks: [
+            t.kept.target(mut core, "temporal lock", size, LOCK_FORMAT)
+            t.kept.target(mut core, "temporal lock", size, LOCK_FORMAT)
+        ]
+    })
+    t.written = 1
+    t.last = .None
+    t.asked_cut = false
+    t.frame = 0
+}
+
+/// The histories, for what reads the resolved picture.
+pub fn Temporal.histories(t: Temporal) -> Option<[Tex; 2]> {
+    if t.history is .Some(h) { .Some(h.pictures) } else { .None }
+}
+
+/// The next frame takes nothing over: the caller knows it shows something else.
+pub fn Temporal.cut(mut t: Temporal) { t.asked_cut = true }
+
+/// Where in its pixel the next frame samples, -0.5..0.5 each way: for the projection it is drawn with.
+pub fn Temporal.jitter(t: Temporal, targets: Targets) -> ig.math.Vec2 {
+    pixel_jitter(t.frame % jitter_phases(targets.size, targets.output))
+}
+
+/// How a frame is drawn, for `Temporal.prepare`.
+@derive(Copy)
+pub struct TemporalView {
+    jitter: ig.math.Vec2
+    /// The view's projection with the jitter in it.
+    jittered: ig.math.Mat4
+    /// `ViewUniform.wind`'s y and z.
+    depth: ig.math.Vec2
+}
+
+/// Decides what a frame takes over of the last. (`moved` is filled in by then.) A still takes nothing and leaves
+/// nothing.
+pub fn Temporal.prepare(
+    mut t: Temporal, mut core: Core, targets: Targets, seen: TemporalSeen, view: TemporalView, still: bool,
+) {
+    t.work = .None
+    if still || t.targets is .None { return }
+    let velocities = t.moved.send(mut core)
+    let previous = seen.view_proj
+    let known = false
+    if !t.asked_cut && t.last is .Some(last) {
+        if !last.cut(seen) {
+            previous = last.view_proj
+            known = true
+        }
+    }
+    t.asked_cut = false
+    let r = pixels_of(targets.size)
+    let o = pixels_of(targets.output)
+    let density = r.x * r.y / (o.x * o.y) * std.f32.PI / RESOLVE_KERNEL
+    t.block.write(mut core, 0, TemporalUniform {
+        reproject: if previous == seen.view_proj { ig.math.Mat4.IDENTITY } else { reprojection(previous, seen.view_proj) }
+        jittered: view.jittered, view_proj: seen.view_proj, previous, render: r, output: o
+        jitter: vec4(view.jitter.x, view.jitter.y, if known { 1.0 } else { 0.0 }, if velocities { 1.0 } else { 0.0 })
+        depth: vec4(view.depth.x, view.depth.y, density, 0.0)
+    })
+    t.work = .Some(TemporalWork { into: 1 - t.written, velocities, seen })
+}
+
+/// A size, then 1 / it.
+priv fn pixels_of(size: Size) -> ig.math.Vec4 {
+    let w = size.width.to_f32()
+    let h = size.height.to_f32()
+    vec4(w, h, 1.0 / w, 1.0 / h)
+}
+
+/// Keeps the opaque scene as it is and goes on with its pass: `draw` draws what has no depth of its own.
+pub fn Temporal.encode_over(
+    t: Temporal, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
+    scene: ig.gpu.BindGroup, draw: |mut Core, mut Profiler, mut ig.gpu.RenderPass| -> (),
+) {
+    let made = t.targets ?? return
+    if t.work is .None { return }
+    encoder.copy_texture(.{ texture: targets.hdr.texture }, .{ texture: made.opaque.texture }, .{
+        width: targets.size.width, height: targets.size.height
+    })
+    let pass = encoder.render_pass(.{
+        label: "over", color: [.{ view: targets.hdr.view, load: .Load }], timestamps: profiler.pass("over")
+        depth: .Some(.{ view: targets.depth.view, load: .Load })
+    })
+    pass.set_bind_group_at(0, scene, [view_offset(0)])
+    draw(mut core, mut profiler, mut pass)
+    pass.end(mut encoder)
+}
+
+/// Resolves the frame. `skinning` has this frame's skinned vertices and the last one's, and `draw` draws the triangles
+/// of a run's model, instance `i` (its index among the runs).
+pub fn Temporal.encode(
+    mut t: Temporal, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
+    skinning: Skinning, draw: |mut Core, mut Profiler, mut ig.gpu.RenderPass, MovedRun, u32| -> (),
+) {
+    let made = t.targets ?? return
+    let history = t.history ?? return
+    let work = t.work ?? return
+    let resolve = core.pipe(.TemporalResolve) ?? return
+    if work.velocities && core.pipe(.Velocity) is .Some(velocity) {
+        let pass = encoder.render_pass(.{
+            label: "velocity", timestamps: profiler.pass("velocity")
+            color: [.{ view: made.velocity.view, load: .Clear(.{ r: NO_VELOCITY, g: NO_VELOCITY }) }]
+            depth: .Some(.{ view: targets.depth.view, load: .Load })
+        })
+        pass.set_pipeline(velocity)
+        // The buffers bound: a crowd's vertices may be in several ([[Skinning]]).
+        let bound: Option<[ig.gpu.Buffer; 2]> = .None
+        for i in 0..t.moved.runs.len() {
+            let run = t.moved.runs[i]
+            let vertices = skinning.vertices(run.now, run.before)
+            if bound != .Some(vertices) {
+                pass.set_bind_group(0, t.velocity_group(mut core, vertices))
+                bound = .Some(vertices)
+            }
+            draw(mut core, mut profiler, mut pass, run, i.to_u32())
+        }
+        pass.end(mut encoder)
+    }
+    let pass = encoder.render_pass(.{
+        label: "temporal", timestamps: profiler.pass("temporal")
+        color: [
+            .{ view: history.pictures[work.into].view, load: .Clear(.{ a: 1.0 }) }
+            .{ view: history.locks[work.into].view, load: .Clear(.{ a: 1.0 }) }
+        ]
+    })
+    pass.set_pipeline(resolve)
+    pass.set_bind_group(0, made.resolving[work.into])
+    pass.draw(3)
+    profiler.draw(1, 1)
+    pass.end(mut encoder)
+    t.written = work.into
+    t.last = .Some(work.seen)
+    t.frame = t.frame.wrapping_add(1)
+}
+
+/// What the composite reads of a resolved frame, and what bloom's first level does.
+pub fn Temporal.reads(t: Temporal) -> Option<(ig.gpu.BindGroup, ig.gpu.BindGroup)> {
+    let made = t.targets ?? return .None
+    let work = t.work ?? return .None
+    .Some((made.composite[work.into], made.bloom[work.into]))
+}
+
+/// (The last frame's vertices and this one's change places every frame: there are two of these for a pair of buffers
+/// models are in, until one grows. Then those of the buffers before it are let go with the rest.)
+priv fn Temporal.velocity_group(mut t: Temporal, mut core: Core, skinned: [ig.gpu.Buffer; 2]) -> ig.gpu.BindGroup {
+    let runs = t.moved.instances.buffer
+    for (of, vertices, group) in t.drawing { if of == runs && vertices == skinned { return group } }
+    if t.drawing.len() >= MOST_DRAWINGS {
+        for (_, _, group) in t.drawing { core.gpu.release(group) }
+        t.drawing.clear()
+    }
+    let group = core.group("velocity", .Velocity, [
+        buffer_at(0, t.block.buffer), buffer_at(1, runs), buffer_at(2, skinned[0]), buffer_at(3, skinned[1])
+    ])
+    t.drawing.push((runs, skinned, group))
+    group
+}
+
+pub fn Temporal.walk(t: Temporal, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    t.kept.walk(mut walk, gpu, .Targets)
+    t.sized.walk(mut walk, gpu, .Targets)
+    walk.buffer(gpu, .Frame, t.block.buffer)
+    walk.buffer(gpu, .Frame, t.moved.instances.buffer)
+}
+
+/// The matrix from a place in `current`'s picture to `previous`' (clip space both), in double precision: in single,
+/// the far end of the world would drift.
+pub fn reprojection(previous: ig.math.Mat4, current: ig.math.Mat4) -> ig.math.Mat4 {
+    let p = columns_of(previous)
+    let inverse = inverted(columns_of(current))
+    let out: [ig.math.Vec4; 4] = [ig.math.Vec4 {}; 4]
+    for c in 0..4 {
+        let v: [f32; 4] = [0.0; 4]
+        for r in 0..4 {
+            v[r] = (p[0][r] * inverse[c][0] + p[1][r] * inverse[c][1] + p[2][r] * inverse[c][2]
+                + p[3][r] * inverse[c][3]).to_f32()
+        }
+        out[c] = vec4(v[0], v[1], v[2], v[3])
+    }
+    ig.math.Mat4 { x: out[0], y: out[1], z: out[2], w: out[3] }
+}
+
+priv fn columns_of(m: ig.math.Mat4) -> [[f64; 4]; 4] {
+    [in_double(m.x), in_double(m.y), in_double(m.z), in_double(m.w)]
+}
+
+priv fn in_double(v: ig.math.Vec4) -> [f64; 4] { [v.x.to_f64(), v.y.to_f64(), v.z.to_f64(), v.w.to_f64()] }
+
+/// By elimination, the largest pivot first; columns, as it is given.
+priv fn inverted(m: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let a: [[f64; 8]; 4] = [[0.0; 8]; 4]
+    for r in 0..4 {
+        for c in 0..4 { a[r][c] = m[c][r] }
+        a[r][4 + r] = 1.0
+    }
+    for column in 0..4 {
+        let pivot = column
+        for r in column + 1..4 { if a[r][column].abs() >= a[pivot][column].abs() { pivot = r } }
+        let row = a[pivot]
+        a[pivot] = a[column]
+        let p = row[column]
+        a[column] = row
+        if p.abs() < std.f64.MIN_POSITIVE { continue }
+        for c in 0..8 { row[c] /= p }
+        a[column] = row
+        for r in 0..4 {
+            let f = a[r][column]
+            if r == column || f == 0.0 { continue }
+            for c in 0..8 { a[r][c] -= f * row[c] }
+        }
+    }
+    let out: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    for r in 0..4 { for c in 0..4 { out[c][r] = a[r][4 + c] } }
+    out
+}
+
+/// The skinned models drawn this frame and the last, so that each can be drawn with where it was.
+pub struct MovedModels {
+    /// The models to draw, those of the last frame that are there still and move.
+    runs: Vec<MovedRun> = []
+    priv now: std.Map<MovedKey, MovedSpan>
+    priv before: std.Map<MovedKey, MovedSpan>
+    priv instances: InstanceBuffer
+    priv rows: Vec<[u32; 4]> = []
+}
+
+/// A model, and which of the frame's instances of it.
+@derive(Copy, Eq, Hash)
+pub struct MovedKey { model: u64, nth: u32 }
+
+/// Its skinned vertices, where they are and how many, and where it stands.
+@derive(Copy)
+pub struct MovedSpan { place: SkinPlace, count: u32, at: ig.math.Vec3 }
+
+/// The frame's `slot`th model: its skinned vertices now and in the last frame.
+@derive(Copy, Eq, Show)
+pub struct MovedRun { slot: u32, now: SkinPlace, before: SkinPlace }
+
+pub fn MovedModels.new(mut core: Core) -> MovedModels {
+    MovedModels {
+        now: std.Map.new(), before: std.Map.new()
+        instances: InstanceBuffer.new<[u32; 4]>(mut core, "moved models", ig.gpu.BufferUsage.STORAGE)
+    }
+}
+
+/// Before a frame's models are named.
+pub fn MovedModels.begin(mut m: MovedModels) {
+    std.mem.swap(mut m.before, mut m.now)
+    m.now.clear()
+    m.runs.clear()
+}
+
+/// Nothing of the last frame is there any more.
+pub fn MovedModels.forget(mut m: MovedModels) {
+    m.before.clear()
+    m.now.clear()
+    m.runs.clear()
+}
+
+/// The frame's `slot`th model is skinned; `moves`: it is solid, and drawn where its vertices are.
+pub fn MovedModels.skinned(mut m: MovedModels, key: MovedKey, slot: u32, span: MovedSpan, moves: bool) {
+    m.now.insert(key, span)
+    let was = m.before.get_cloned(key) ?? return
+    if moves && was.count == span.count && span.at.sub(was.at).length_squared() <= MOST_MOVE * MOST_MOVE {
+        m.runs.push(.{ slot, now: span.place, before: was.place })
+    }
+}
+
+/// Whether any moved.
+priv fn MovedModels.send(mut m: MovedModels, mut core: Core) -> bool {
+    if m.runs.is_empty() { return false }
+    m.rows.clear()
+    for run in m.runs { m.rows.push([run.now.first, run.before.first, 0, 0]) }
+    let _ = m.instances.upload(mut core, m.rows)
+    true
+}

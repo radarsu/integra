@@ -1,0 +1,137 @@
+/// What the client asks of its page besides the document: its query string, what its scripts said of it, its
+/// memory; and what the client sends the server of itself as the signed-in account: its flight log
+/// (`POST /api/flight`) and its journal (`POST /api/journal`), each followed until it is answered ([[Uploads]]).
+namespace ig.web
+
+/// The page's query string (`?hud=demo&grass=0.5`), empty when there is none.
+pub fn query() -> str needs { Page } { Page.get(WINDOW, "location.search").words() ?? "" }
+
+/// What the page's scripts said of it before the client ran, as `data-<key>` on its root (say `build`, the commit
+/// the client was built from, or `gpu`, every name the browser gives the GPU, where the renderer's own adapter name
+/// is empty under WebGPU).
+pub fn page_data(key: str) -> Option<str> needs { Page } {
+    Page.call(DOCUMENT, "documentElement.getAttribute", [.Words("data-$key")]).words()
+}
+
+/// How much memory the page holds (MB): the client's own (its WebAssembly memory) and, where the browser says
+/// (Chrome), the page's JavaScript heap.
+pub fn memory() -> std.json.Value needs { Page } {
+    ig.kernel.json_object([
+        ("js_heap_mb", page_megabytes(WINDOW, "performance.memory.usedJSHeapSize")), ("wasm_mb", page_megabytes(GIVEN, "memory.buffer.byteLength"))
+    ])
+}
+
+/// The bytes `at` has at `path`, in MB; null if it says none.
+priv fn page_megabytes(at: Thing, path: str) -> std.json.Value needs { Page } {
+    if Page.get(at, path) is .Number(bytes) { json_tenths(bytes / 1e6) } else { .Null }
+}
+
+/// Whether a page at `host` with that query string keeps its journal: one served from this machine does, or one
+/// asked to (`?journal=1`), never one asked not to (`?journal=0`).
+pub fn keeps_journal(query: str, host: str) -> bool {
+    for pair in (query.strip_prefix("?") ?? query.clone()).split("&") {
+        if pair == "journal" { return true }
+        if pair.starts_with("journal=") { return pair != "journal=0" }
+    }
+    host == "localhost" || host.starts_with("127.") || host == "[::1]" || host == "::1"
+}
+
+/// The longest request a browser finishes once its page is gone, in bytes: a longer one asked to outlive it is refused
+/// (`keepalive`, in the Fetch standard).
+priv const MAX_OUTLIVING: u64 = 64 << 10
+
+/// What the page is sending the server, until it is answered.
+pub struct Uploads {
+    /// The flight logs on their way.
+    priv flights: Vec<Ticket> = []
+    /// The journal's page (its name on the server), if it is kept, and the upload on its way: where it ends.
+    priv page: Option<str> = .None
+    priv upload: Option<(Ticket, u64)> = .None
+}
+
+pub fn Uploads.new() -> Uploads { .{} }
+
+/// Starts this page's journal if it is kept ([[keeps_journal]]), `header` its first line. Its name on the server, if
+/// it is.
+pub fn Uploads.start_journal(mut r: Uploads, mut journal: Journal, header: [(str, std.json.Value)]) -> Option<str>
+    needs { Page, Browser }
+{
+    if !keeps_journal(query(), Page.get(WINDOW, "location.hostname").words() ?? "") { return .None }
+    let now = Browser.date()
+    let page = "${now.to_u64()}-"
+    std.text.push_pad_start(mut page, "${(Browser.random() * 1e6).to_u64()}", 6, std.text.Char(0x30))
+    let lines = header.to_vec()
+    lines.push(("page", ig.kernel.json_str(page)))
+    lines.push(("started_unix_ms", std.json.Value.from_f64(now)))
+    // When the page's clock (every `t` and clock reading in the journal) read zero, on the wall's.
+    if Page.get(WINDOW, "performance.timeOrigin") is .Number(origin) {
+        lines.push(("time_origin_unix_ms", std.json.Value.from_f64(origin)))
+    }
+    journal.record(ig.kernel.json_object(lines), .Server)
+    info("integra: keeping this page's journal ($page); `integra replay-client` plays it again")
+    r.page = .Some(page.clone())
+    .Some(page)
+}
+
+/// Sends the flight log to the server, as the account `token` signs in; the console says where it was kept. A client
+/// that `stopped` for good ([[Page]]'s `page_stopped`) sends it so that it goes on while the page reloads, if it is
+/// short enough for that ([[MAX_OUTLIVING]]), and hears no answer.
+pub fn Uploads.send_flight(mut r: Uploads, log: str, token: str, stopped: bool = false) needs { Browser } {
+    r.flights.push(Browser.fetch(report("/api/flight", log, token, stopped)))
+}
+
+/// Sends the journal's next lines, if it is kept, has any and none are on their way.
+pub fn Uploads.send_journal(mut r: Uploads, mut journal: Journal, token: str) needs { Browser } {
+    let page = r.page.clone() ?? return
+    if r.upload is .Some(_) { return }
+    let upload = journal.take_upload() ?? return
+    let url = "/api/journal?page=$page&offset=${upload.offset}"
+    r.upload = .Some((Browser.fetch(report(url, upload.text, token, false)), upload.offset + upload.text.len()))
+}
+
+priv fn report(url: str, lines: str, token: str, stopped: bool) -> Fetch {
+    .{
+        url: url.clone(), method: "POST", token: token.clone(), kind: "application/x-ndjson"
+        body: std.bytes.of_str(lines), keepalive: stopped && lines.len() <= MAX_OUTLIVING
+    }
+}
+
+/// Takes the answers that came: once a frame, or as the page wakes the program.
+pub fn Uploads.follow(mut r: Uploads, mut journal: Journal) needs { Page, Browser } {
+    let waiting: Vec<Ticket> = []
+    for ticket in std.mem.take(mut r.flights) {
+        let .Some(came) = Browser.take(ticket) else {
+            waiting.push(ticket)
+            continue
+        }
+        match (came.status, came.text()) {
+            (200, answer) => info("integra: flight log sent: $answer"),
+            (0, _) => warn("integra: flight log not sent: the server is out of reach"),
+            (status, "") => warn("integra: flight log not sent: refused ($status)"),
+            (_, answer) => warn("integra: flight log not sent: $answer"),
+        }
+    }
+    r.flights = waiting
+    let (ticket, end) = r.upload ?? return
+    let came = Browser.take(ticket) ?? return
+    r.upload = .None
+    let outcome = upload_outcome(came.status, came.text(), end)
+    if outcome is .Refused(why) { warn("integra: the journal stopped: the server did not take it: $why") }
+    journal.uploaded(outcome)
+}
+
+/// What the server's answer says of the lines sent up to byte `end` of its file.
+priv fn upload_outcome(status: u32, answer: str, end: u64) -> Uploaded {
+    match status {
+        200 => .Taken,
+        // It has more than we think: this upload's answer was lost after it was taken.
+        409 => {
+            let said = (try std.json.Value.parse(answer)).ok() ?? std.json.Value.Null
+            let has = (try said.get("bytes")).ok()
+            if has == .Some(std.json.Value.from_u64(end)) { .Taken } else { .Refused(answer.clone()) }
+        },
+        // Not signed in yet (a token from before, not taken again yet), or out of reach: later.
+        401 | 0 => .Retry,
+        _ => .Refused(if answer.is_empty() { "refused ($status)" } else { answer.clone() }),
+    }
+}

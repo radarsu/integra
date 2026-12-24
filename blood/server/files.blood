@@ -1,0 +1,235 @@
+/// The browser client's files (`--www`), with how long a browser may keep each.
+///
+/// A file whose name carries its content's hash (`<name>.<16 hex digits>.<ext>`) never changes under that name, so a
+/// browser keeps it for good and never asks again: what a page fetched ahead of need is still there when it is needed.
+/// Everything else (the page, its scripts, the client entry point, the asset manifest) keeps its name across builds, so
+/// a browser asks every time whether it changed (a cheap `304 Not Modified` when not): a rebuilt client is never run
+/// from a stale cache. Either is sent brotli- or gzip-encoded where a sidecar was made for it (`<file>.br`, `<file>.gz`)
+/// and the browser takes it.
+///
+/// What a builder made for the browser client (`--built`) is served the same way under `/built/`: each answer at
+/// `/built/<build>/<key>`, its key naming exactly what it answers for which build, so a browser keeps it for good; each
+/// world's list of them (`<name>.keys`) checked before every use, as it appears once a world is built. What is not there
+/// (not built yet, or never) is not kept at all, so a page asks again on its next visit.
+namespace ig.server
+
+/// Kept for a year without asking: the name changes when the content does.
+pub const IMMUTABLE: str = "public, max-age=31536000, immutable"
+/// Kept, but checked with the server before every use.
+pub const REVALIDATE: str = "no-cache"
+/// Not kept at all: what is not built yet may be by the next visit.
+pub const NOT_KEPT: str = "no-store"
+
+/// How long a browser may keep what a folder answers.
+@derive(Copy, Eq)
+priv enum Keeping { Client, Built }
+
+/// A directory served as it is.
+pub struct Folder { priv root: str, priv keeping: Keeping }
+
+/// The browser client's files, under `root`.
+pub fn Folder.www(root: str) -> Folder { Folder { root: root.clone(), keeping: .Client } }
+
+/// What a builder made for it, under `root`.
+pub fn Folder.built(root: str) -> Folder { Folder { root: root.clone(), keeping: .Built } }
+
+/// The answer to a request for `path` (percent-encoded, below the folder, without the slash before it).
+pub fn Folder.answer(f: Folder, path: str, req: http.Request) -> Handed from {} needs { std.sys.Fs } {
+    let found = f.find(path, req)
+    let is_found = found.head.status < 300 || found.head.status == 304
+    let policy = match f.keeping {
+        .Client => if !is_found { return found } else if is_content_hashed(path) { IMMUTABLE } else { REVALIDATE },
+        .Built => if !is_found { NOT_KEPT } else if std.text.ends_with(path, ".keys") { REVALIDATE } else { IMMUTABLE },
+    }
+    let kept = found.with_header("Cache-Control", policy)
+    // Compressed, plain and unchanged answers alike must tell encodings apart.
+    if is_found { kept.with_header("Vary", "accept-encoding") } else { kept }
+}
+
+priv fn Folder.find(f: Folder, path: str, req: http.Request) -> Handed from {} needs { std.sys.Fs } {
+    if !(req.method() is .Get) && !(req.method() is .Head) {
+        return Handed.of(http.Response.wrong_method("GET, HEAD"))
+    }
+    let .Some(inside) = inside(path) else { return Handed.of(http.Response.empty(404)) }
+    let whole = if inside == "" { f.root.clone() } else { "${f.root}/$inside" }
+    let .Ok(there) = (try std.sys.Fs.stat(whole)) else { return Handed.of(http.Response.empty(404)) }
+    if there.kind is .Dir {
+        if path != "" && !std.text.ends_with(path, "/") {
+            return Handed.of(http.Response.empty(307).with_header("Location", "${file_name(path)}/"))
+        }
+        whole.push("/index.html")
+    } else if std.text.ends_with(path, "/") {
+        return Handed.of(http.Response.empty(404))
+    }
+    for (encoding, sidecar) in [("br", ".br"), ("gzip", ".gz")] {
+        if takes(req, encoding) && send_file("$whole$sidecar", whole, req) is .Some(sent) {
+            return if sent.head.status < 300 { sent.with_header("Content-Encoding", encoding) } else { move sent }
+        }
+    }
+    if send_file(whole, whole, req) is .Some(sent) { move sent } else { Handed.of(http.Response.empty(404)) }
+}
+
+/// The file at `path`, sent as what `named` is; none if there is none.
+priv fn send_file(path: str, named: str, req: http.Request) -> Option<Handed> needs { std.sys.Fs } {
+    let .Ok(stat) = (try std.sys.Fs.stat(path)) else { return .None }
+    if !(stat.kind is .File) { return .None }
+    let changed = std.time.Timestamp { ns: stat.modified.ns / 1_000_000_000 * 1_000_000_000 }
+    if req.header("If-Unmodified-Since") is .Some(said) && http.parse_date(said) is .Some(since) && changed.ns > since.ns {
+        return .Some(Handed.of(http.Response.empty(412)))
+    }
+    if req.header("If-Modified-Since") is .Some(said) && http.parse_date(said) is .Some(since) && changed.ns <= since.ns {
+        return .Some(Handed.of(http.Response.empty(304).with_header("Last-Modified", http_date(changed))))
+    }
+    let (from, len, status): (u64, u64, u16) = match req.header("Range") {
+        .None => (0, stat.len, 200),
+        .Some(said) => match range_of(said, stat.len) {
+            .Whole => (0, stat.len, 200),
+            .Part { from, len } => (from, len, 206),
+            .Outside => {
+                return .Some(Handed.of(http.Response.empty(416).with_header("Content-Range", "bytes */${stat.len}")))
+            },
+        },
+    }
+    let .Ok(file) = (try std.sys.Fs.open(path, .Read)) else { return .None }
+    let plain = http.Response.empty(status).with_content_type(media_type(named))
+        .with_header("Accept-Ranges", "bytes").with_header("Last-Modified", http_date(changed))
+    let head = if status == 206 { plain.with_header("Content-Range", "bytes $from-${from + len - 1}/${stat.len}") } else { plain }
+    .Some(Handed { head, body: .Some(Body.file(move file, from, len)) })
+}
+
+/// The path that `path` names inside a folder, decoded; none for one that would leave it.
+priv fn inside(path: str) -> Option<str> {
+    let .Ok(bytes) = (try std.enc.percent_decode_bytes(std.bytes.of_str(path))) else { return .None }
+    let .Ok(text) = (try std.bytes.to_str(bytes)) else { return .None }
+    let out = ""
+    for part in std.text.split(text, "/") {
+        if part == "" || part == "." { continue }
+        if part == ".." || std.text.contains(part, "\\") || std.text.contains(part, ":") || std.text.contains(part, "\0") {
+            return .None
+        }
+        if out != "" { out.push("/") }
+        out.push(part)
+    }
+    .Some(out)
+}
+
+priv fn file_name(path: str) -> str {
+    match (try std.text.rsplit_once(path, "/")) { .Ok(at) => at.after.clone(), .Err(_) => path.clone() }
+}
+
+/// Whether the file name has a content hash before its extension: `<stem>.<16 hex>.<ext>`.
+fn is_content_hashed(path: str) -> bool {
+    let name = file_name(path)
+    let parts = std.text.split(name, ".")
+    let n = parts.len()
+    if n < 3 || (n == 3 && parts[0] == "") || parts[n - 2].len() != 16 { return false }
+    for b in std.bytes.of_str(parts[n - 2]) {
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102 || b >= 65 && b <= 70) { return false }
+    }
+    true
+}
+
+// ---- what browsers say ----
+
+/// Whether the browser takes content encoded as `encoding` (`Accept-Encoding`, not at `q=0`).
+fn takes(req: http.Request, encoding: str) -> bool {
+    let .Some(accepted) = req.header("Accept-Encoding") else { return false }
+    for item in std.text.split(accepted, ",") {
+        let is_it = false
+        let is_refused = false
+        let is_first = true
+        for field in std.text.split(item, ";") {
+            let said = std.text.trim(field)
+            if is_first {
+                is_it = std.text.ascii_lower_str(said) == encoding
+                is_first = false
+            } else if std.text.starts_with(said, "q=") {
+                if (try std.num.parse_f64(std.text.trim(said[2..]))) is .Ok(q) && q == 0.0 { is_refused = true }
+            }
+        }
+        if is_it && !is_refused { return true }
+    }
+    false
+}
+
+/// Whether the browser holds the version `etag` names already (`If-None-Match`).
+fn holds(req: http.Request, etag: str) -> bool {
+    let .Some(held) = req.header("If-None-Match") else { return false }
+    for item in std.text.split(held, ",") {
+        let tag = std.text.trim(item)
+        if tag == "*" || tag == etag || tag == "W/$etag" { return true }
+    }
+    false
+}
+
+/// What a `Range` asks of a file.
+@derive(Copy, Eq, Show)
+priv enum Ranged { Whole, Part { from: u64, len: u64 }, Outside }
+
+/// One range of bytes of a file of `whole` (several at once are answered with the whole file, as allowed).
+priv fn range_of(said: str, whole: u64) -> Ranged {
+    let .Ok(of) = (try std.text.split_once(said, "=")) else { return .Whole }
+    if std.text.trim(of.before) != "bytes" || std.text.contains(of.after, ",") { return .Whole }
+    let .Ok(ends) = (try std.text.split_once(std.text.trim(of.after), "-")) else { return .Whole }
+    let (first, last) = (ends.before.clone(), ends.after.clone())
+    let (from, to): (Option<u64>, Option<u64>) = (try std.text.parse_u64(first), try std.text.parse_u64(last))
+    match (from, to) {
+        (.Some(from), .Some(to)) => {
+            if to < from { return .Whole }
+            if from >= whole { return .Outside }
+            .Part { from, len: std.num.min(to, whole - 1) - from + 1 }
+        },
+        (.Some(from), .None) => if last != "" { .Whole } else if from >= whole { .Outside } else { .Part { from, len: whole - from } },
+        (.None, .Some(most)) => if first != "" { .Whole } else if most == 0 || whole == 0 { .Outside } else {
+            let len = std.num.min(most, whole)
+            .Part { from: whole - len, len }
+        },
+        (.None, .None) => .Whole,
+    }
+}
+
+/// `at` as HTTP writes it.
+fn http_date(at: std.time.Timestamp) -> str {
+    let dates = http.DateCache.new()
+    let line = dates.header(at)
+    (try std.bytes.to_str(line[6..35])).ok() ?? ""
+}
+
+/// What a file is sent as, by its extension.
+fn media_type(path: str) -> str {
+    let end = match (try std.text.rsplit_once(file_name(path), ".")) {
+        .Ok(at) => std.text.ascii_lower_str(at.after),
+        .Err(_) => "",
+    }
+    match end {
+        "html" | "htm" => "text/html",
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        "txt" | "keys" => "text/plain",
+        "md" => "text/markdown",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "wasm" => "application/wasm",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "ktx2" => "image/ktx2",
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => "application/octet-stream",
+    }
+}

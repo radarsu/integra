@@ -1,0 +1,142 @@
+/// The bytes of a stream on their way (RFC 9000, section 2.2), out and in: a stream's and the
+/// handshake's alike, which come in packets that may be lost, late, twice or in another order.
+namespace ig.net
+
+/// Bytes that are to arrive at the other side.
+priv struct Outflow {
+    /// What is not known to have arrived, after `gone` bytes that are.
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    gone: u64 = 0
+    /// The place in the stream of the first of them, and of the first that was never sent.
+    from: u64 = 0
+    next: u64 = 0
+    /// Which arrived beyond `from`, and which were lost on the way.
+    arrived: Stretches = stretches_new()
+    lost: Stretches = stretches_new()
+}
+
+/// The place after the last byte there is.
+priv fn outflow_end(o: Outflow) -> u64 { o.from + o.bytes.len() - o.gone }
+
+/// The bytes at `s`, which have not arrived all.
+priv fn outflow_view(o: Outflow, s: Stretch) -> [u8] from { o } {
+    o.bytes.view_range(o.gone + s.from - o.from, o.gone + s.to - o.from)
+}
+
+/// What is best sent next, at most `room` bytes, before `most`: what was lost, then what is new.
+priv fn outflow_next(o: Outflow, room: u64, most: u64) -> Option<Stretch> {
+    if room == 0 { return .None }
+    if o.lost.list.len() > 0 {
+        let first = o.lost.list[0]
+        return .Some(Stretch { from: first.from, to: std.num.min(first.to, first.from + room) })
+    }
+    let to = std.num.min(std.num.min(outflow_end(o), most), o.next + room)
+    if to > o.next { .Some(Stretch { from: o.next, to }) } else { .None }
+}
+
+priv fn outflow_sent(mut o: Outflow, s: Stretch) {
+    stretches_remove(mut o.lost, s.from, s.to)
+    o.next = std.num.max(o.next, s.to)
+}
+
+priv fn outflow_arrived(mut o: Outflow, s: Stretch) {
+    stretches_remove(mut o.lost, s.from, s.to)
+    if s.to <= o.from { return }
+    let _ = stretches_add(mut o.arrived, std.num.max(s.from, o.from), s.to)
+    let first = o.arrived.list[0]
+    if first.from > o.from { return }
+    stretches_cut(mut o.arrived, 0, 1)
+    o.gone += first.to - o.from
+    o.from = first.to
+    // Moved together only when it is worth it.
+    if o.gone == o.bytes.len() { o.bytes.clear(); o.gone = 0 }
+    else if o.gone * 2 > o.bytes.len() { o.bytes.consume(o.gone); o.gone = 0 }
+}
+
+/// `s` was in a packet that is lost: all of it that did not arrive otherwise goes again.
+priv fn outflow_lost(mut o: Outflow, s: Stretch) {
+    let at = std.num.max(s.from, o.from)
+    if at >= s.to { return }
+    let _ = stretches_add(mut o.lost, at, s.to)
+    for i in 0..o.arrived.list.len() {
+        let there = o.arrived.list[i]
+        stretches_remove(mut o.lost, there.from, there.to)
+    }
+}
+
+/// Bytes that came before those they follow.
+priv struct Later { from: u64, bytes: std.bytes.Bytes }
+
+/// Bytes that arrive.
+priv struct Inflow {
+    /// What is there in order and was not taken yet, after `gone` bytes that were.
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    gone: u64 = 0
+    /// The place in the stream after the last of them.
+    ready: u64 = 0
+    /// What came too early, in order.
+    later: Vec<Later> = []
+}
+
+/// The most pieces kept that came too early: more are no accident.
+priv const MOST_LATER: u64 = 1024
+
+/// `data` came for the place `from`.
+priv fn inflow_put(mut f: Inflow, from: u64, data: [u8]) fails { QuicFault } {
+    let to = from + data.len()
+    if to <= f.ready { return }
+    if from > f.ready { inflow_keep(mut f, from, data)?; return }
+    f.bytes.push_bytes(data[f.ready - from..])
+    f.ready = to
+    // What was waiting for this.
+    let used: u64 = 0
+    while used < f.later.len() && f.later[used].from <= f.ready {
+        let start = f.later[used].from
+        let end = start + f.later[used].bytes.len()
+        if end > f.ready {
+            f.bytes.push_bytes(f.later[used].bytes.view_range(f.ready - start, end - start))
+            f.ready = end
+        }
+        used += 1
+    }
+    if used == f.later.len() { f.later.clear() } else if used > 0 { f.later.drop_front(used) }
+}
+
+priv fn inflow_keep(mut f: Inflow, from: u64, data: [u8]) fails { QuicFault } {
+    let at = f.later.len()
+    while at > 0 && f.later[at - 1].from > from { at -= 1 }
+    let start = from
+    let to = from + data.len()
+    if at > 0 {
+        let before = f.later[at - 1].from + f.later[at - 1].bytes.len()
+        if before >= to { return }
+        start = std.num.max(start, before)
+        // The usual: the next piece of what follows the same gap.
+        if before == start && (at == f.later.len() || f.later[at].from >= to) {
+            f.later[at - 1].bytes.push_bytes(data[start - from..])
+            return
+        }
+    }
+    if at < f.later.len() && f.later[at].from < to && f.later[at].from + f.later[at].bytes.len() >= to {
+        to = f.later[at].from
+        if to <= start { return }
+    }
+    if f.later.len() == MOST_LATER { fail QuicFault { code: INTERNAL_ERROR } }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(data[start - from..to - from])
+    f.later.push(Later { from: start, bytes })
+    let i = f.later.len() - 1
+    while i > at { f.later.swap(i, i - 1); i -= 1 }
+}
+
+/// What is there, in order.
+priv fn inflow_view(f: Inflow) -> [u8] from { f } { f.bytes.view_range(f.gone, f.bytes.len()) }
+
+/// The first `count` bytes of it are dealt with.
+priv fn inflow_take(mut f: Inflow, count: u64) {
+    f.gone += count
+    if f.gone == f.bytes.len() {
+        if f.bytes.cap() > KEPT_BUFFER { f.bytes = std.bytes.Bytes.new() } else { f.bytes.clear() }
+        f.gone = 0
+    } else if f.gone * 2 > f.bytes.len() { f.bytes.consume(f.gone); f.gone = 0 }
+}

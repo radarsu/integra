@@ -1,0 +1,131 @@
+/// Which GPU a program opens, for a window ([[open_gpu]]) and without one ([[open_headless]]), and what the opened one
+/// draws with.
+///
+/// On WSL (where `/dev/dxg` exists) the host's GPU is the owner's display GPU, shared with Windows through
+/// Direct3D 12: a GPU hang there freezes the whole computer. So what draws without a window opens only a
+/// software renderer there, and refuses anything else before a device is made; `INTEGRA_GPU=host` opens the
+/// GPU instead (`scripts/render.sh` sets it, under the sandbox's `gpu-run`). Elsewhere the strongest GPU is
+/// taken, or the one `INTEGRA_ADAPTER` names. The drivers are pointed at their software renderers as well
+/// ([[ig.gpu.StartOptions]]), but the environment is read from the start of a process, so CPU renders are started
+/// through `gpu-run --cpu`; this is what turns a mistake into an error instead of a frame on the GPU.
+namespace ig.render
+
+/// Where adapters may come from.
+@derive(Copy, Eq, Show)
+pub enum AdapterPolicy {
+    /// Any, strongest first.
+    Any
+    /// Software renderers only (WSL without `INTEGRA_GPU=host`).
+    CpuOnly
+    /// WSL with `INTEGRA_GPU=host`: any, strongest first, Mesa's Vulkan over Direct3D 12 (which does not
+    /// fully conform, and is the only Vulkan driver for the GPU there) included.
+    HostGpu
+}
+
+/// The policy for a machine with (`wsl`) or without `/dev/dxg`, given `INTEGRA_GPU`.
+pub fn AdapterPolicy.of(wsl: bool, integra_gpu: str) -> AdapterPolicy {
+    if !wsl { .Any } else if integra_gpu == "host" { .HostGpu } else { .CpuOnly }
+}
+
+/// The policy for this process.
+pub fn AdapterPolicy.here() -> AdapterPolicy needs { std.sys.Env, std.sys.Fs } {
+    let wsl = std.sys.Fs.exists("/dev/dxg") ?? false
+    AdapterPolicy.of(wsl, std.sys.Env.var("INTEGRA_GPU") ?? "")
+}
+
+/// Which of `adapters` to open: the strongest allowed, or one whose name or API contains `wanted` (lower
+/// case; empty: none) before it.
+pub fn choose_adapter(
+    adapters: [ig.gpu.AdapterInfo],
+    policy: AdapterPolicy,
+    wanted: str,
+) -> u64 fails { ig.gpu.Refused } {
+    let best: Option<u64> = .None
+    let most: u32 = 0
+    for i in 0..adapters.len() {
+        let a = adapters[i]
+        if policy == .CpuOnly && a.kind != .Cpu { continue }
+        let named = wanted.len() > 0
+            && (std.text.lower(a.name).contains(wanted) || std.text.lower(a.backend.name()).contains(wanted))
+        let kind: u32 = match a.kind { .Discrete => 4, .Integrated => 3, .Other => 2, .Cpu => 1 }
+        // Between equals, an API that reaches `Tier.High` before OpenGL.
+        let score = (if named { 16 } else { 0 }) + kind * 2 + if a.backend is .Gl { 0 } else { 1 }
+        if score > most {
+            most = score
+            best = .Some(i)
+        }
+    }
+    if best is .Some(chosen) { return chosen }
+    if adapters.is_empty() { fail ig.gpu.Refused { message: "no adapter at all (no Vulkan or OpenGL driver?)" } }
+    let seen = std.text.join([a.name.clone() for a in adapters], ", ")
+    fail ig.gpu.Refused { message: std.text.join([
+        "refusing to render on a GPU under WSL (/dev/dxg exists): only a software renderer (lavapipe, llvmpipe)"
+        "may be opened here, and none was found among: $seen. Start the program through `gpu-run --cpu --`, or for"
+        "the GPU through scripts/render.sh (INTEGRA_GPU=host, under gpu-run)"
+    ], " ") }
+}
+
+/// The GPU a program without a window draws with. Called before other threads are started: where only software
+/// renderers may be opened, it says so in the environment.
+pub fn open_headless() -> ig.gpu.Gpu
+    needs { ig.gpu.Driver, std.sys.Env, std.sys.Fs }
+    fails { ig.gpu.Refused } {
+    if !draws_here(std.sys.Env.var("INTEGRA_BACKEND") ?? "") {
+        fail ig.gpu.Refused { message: "INTEGRA_BACKEND=webgl: ig.webgl draws in a browser only (oracle/webgl)" }
+    }
+    let policy = AdapterPolicy.here()
+    let instance = ig.gpu.start(.{ noncompliant: policy == .HostGpu, software: policy == .CpuOnly })?
+    let wanted = std.text.lower(std.sys.Env.var("INTEGRA_ADAPTER") ?? "")
+    let refusal = ""
+    let chosen: Option<u64> = .None
+    try { chosen = .Some(choose_adapter(instance.adapters, policy, wanted)?) } catch {
+        ig.gpu.Refused { message } => { refusal = message.clone() }
+    }
+    let .Some(adapter) = chosen else {
+        instance.close()
+        fail ig.gpu.Refused { message: refusal }
+    }
+    instance.open(adapter)?
+}
+
+/// Whether a program without a window can draw as `INTEGRA_BACKEND` asks: over WebGL2 it cannot here, and a picture of
+/// the other tier than was asked for would mislead.
+priv fn draws_here(integra_backend: str) -> bool { integra_backend != "webgl" }
+
+/// The strongest GPU here, for a window: one that can show on `shows_on`, where that is given.
+pub fn open_gpu(shows_on: Option<ig.gpu.SurfaceSource> = .None) -> ig.gpu.Gpu
+    needs { ig.gpu.Driver } fails { ig.gpu.Refused } {
+    if std.os.target() is .Windows && discrete_vulkan(shows_on) is .Some((instance, adapter)) {
+        return instance.open(adapter)?
+    }
+    let instance = ig.gpu.start(.{ shows_on: shows_on.clone() })?
+    let .Some(best) = instance.best() else {
+        instance.close()
+        fail ig.gpu.Refused { message: "no GPU can be drawn with (no Vulkan, Metal, Direct3D or OpenGL driver?)" }
+    }
+    instance.open(best)?
+}
+
+/// What is looked for first on Windows, which can spend hundreds of milliseconds opening every API's drivers: Vulkan
+/// alone. It is kept only where it finds a discrete GPU that can show on the window: a computer with two GPUs may offer
+/// the stronger by another API.
+priv fn discrete_vulkan(shows_on: Option<ig.gpu.SurfaceSource>) -> Option<(ig.gpu.Instance, u64)>
+    needs { ig.gpu.Driver } {
+    let started: Option<ig.gpu.Instance> = try {
+        .Some(ig.gpu.start(.{ backend: .Some(.Vulkan), shows_on: shows_on.clone() })?)
+    } catch { ig.gpu.Refused { .. } => .None }
+    let .Some(instance) = started else { return .None }
+    if instance.best() is .Some(best) && instance.adapters[best].kind is .Discrete { return .Some((instance, best)) }
+    instance.close()
+    .None
+}
+
+/// What `gpu` draws with, at its own tier or, for a comparison, a lower one.
+pub fn Capabilities.of(gpu: ig.gpu.Gpu, tier: Tier) -> Capabilities {
+    let float = gpu.format_caps(FLOAT_FORMAT)
+    let hdr: ig.gpu.TextureFormat = if float.renderable && float.filterable { FLOAT_FORMAT } else { .Rgba8Unorm }
+    Capabilities {
+        tier, hdr, float: hdr == FLOAT_FORMAT
+        msaa4: gpu.format_caps(hdr).multisampled && gpu.format_caps(DEPTH_FORMAT).multisampled
+    }
+}

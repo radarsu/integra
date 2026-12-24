@@ -1,0 +1,632 @@
+/// What a QUIC connection makes of the datagrams that come: packets opened, frames read (RFC 9000,
+/// sections 12 and 19), acknowledgements worked off.
+namespace ig.net
+
+/// Buffers that every connection of a loop uses in turn.
+priv struct QuicDesk {
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+    plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    heads: [u64; 3] = [0; 3]
+}
+
+/// What the handshake needs that all connections share. A server has an identity, a client trust.
+priv struct QuicFaith { identities: Vec<NetIdentity>, trust: NetTrust }
+
+/// Hears one datagram, which came from `from`. Whatever is not from the other side, or not to be
+/// understood, is passed over without a word.
+priv fn quic_hear(
+    mut q: QuicLink, data: [u8], from: QuicPlace, faith: QuicFaith, now: u64, wall: std.time.Timestamp,
+    mut chance: Chance, mut desk: QuicDesk,
+) {
+    if q.phase is .Over { return }
+    // A server stays where it is, and a client where the handshake found it until that is over.
+    if from != q.way.place && (q.is_client || !q.is_confirmed) { return }
+    q.from = from
+    let start: u64 = 0
+    while start < data.len() {
+        let head = packet_head(data, start) catch { QuicFault { .. } => break }
+        quic_hear_packet(mut q, data, start, head, faith, now, wall, mut chance, mut desk)
+        start = head.end
+    }
+    if q.early.len() > 0 && q.spaces[DATA_SPACE].theirs.len() > 0 {
+        let early = std.mem.replace(mut q.early, [])
+        for one in early {
+            let head = packet_head(one, 0) catch { QuicFault { .. } => continue }
+            quic_hear_packet(mut q, one, 0, head, faith, now, wall, mut chance, mut desk)
+        }
+    }
+    // It may have led the way there.
+    if from == q.way.place { q.way.came += data.len() }
+}
+
+priv fn quic_hear_packet(
+    mut q: QuicLink, data: [u8], start: u64, head: PacketHead, faith: QuicFaith, now: u64, wall: std.time.Timestamp,
+    mut chance: Chance, mut desk: QuicDesk,
+) {
+    // A client's first packets come under the name it made up.
+    if !quic_is_ours(q, head.to) && (q.is_client || head.to != q.original) { return }
+    let space = match head.kind {
+        .Initial => FIRST_SPACE,
+        .Handshake => HANDSHAKE_SPACE,
+        .Short => DATA_SPACE,
+        .Negotiation => {
+            // Said by who does not speak version 1, unless something else was heard already.
+            if q.is_client && q.spaces[FIRST_SPACE].heard.list.len() == 0 {
+                quic_over(mut q, QuicEnd { code: 0, is_theirs: true, is_app: false, reason: "no common version" })
+            }
+            return
+        },
+        .EarlyData | .Retry => return,
+    }
+    if head.version != QUIC_VERSION { return }
+    if q.spaces[space].theirs.len() == 0 {
+        let is_early = space > FIRST_SPACE && q.phase is .Greeting && q.early.len() < MOST_EARLY
+            && head.end - start <= MOST_EARLY_BYTES
+        if is_early {
+            let kept = std.bytes.Bytes.new()
+            kept.push_bytes(data[start..head.end])
+            q.early.push(move kept)
+        }
+        return
+    }
+    let (said, width) = quic_unmask(q.spaces[space].theirs[0], data, start, head, mut desk.head) catch {
+        QuicFault { .. } => return,
+    }
+    let number = quic_whole_number(q.spaces[space].highest + 1, said, width)
+    let sealed = data[head.number_at + width..head.end]
+    desk.plain.clear()
+    let is_open = quic_unseal(mut q, space, number, desk.head, sealed, now, mut desk.plain) catch {
+        QuicFault { code } => { quic_close(mut q, code, false, "", now); return },
+    }
+    if !is_open { quic_count_wrong(mut q, space); return }
+    // The bits that must be 0 are looked at only under the seal.
+    let reserved: u8 = if space == DATA_SPACE { 0x18 } else { 0x0C }
+    if desk.head.view_of()[0] & reserved != 0 { quic_close(mut q, PROTOCOL_VIOLATION, false, "", now); return }
+    if q.phase is .Closing { q.says_end = true; return }
+    if number < q.spaces[space].heard_from || stretches_has(q.spaces[space].heard, number) { return }
+
+    // Now it is theirs for sure.
+    q.idle_at = now + quic_silence(q)
+    if q.is_client && space == FIRST_SPACE && q.theirs != head.from && q.spaces[FIRST_SPACE].heard.list.len() == 0 {
+        q.theirs = head.from
+    }
+    if space == HANDSHAKE_SPACE && !q.is_client {
+        q.way.is_valid = true
+        quic_drop_space(mut q, FIRST_SPACE)
+    }
+    let heard = quic_hear_frames(mut q, space, desk.plain, faith, now, wall, mut chance) catch {
+        QuicFault { code } => { quic_close(mut q, code, false, "", now); return },
+    }
+    if q.spaces[space].theirs.len() == 0 { return }
+    quic_heard(mut q, space, number, heard.is_counted, now)
+    // The newest that was said, and more than a look around: they are there now.
+    if q.from != q.way.place && !heard.is_probing && number == q.spaces[space].highest && q.phase is .Open {
+        quic_follow(mut q, q.from, now, mut chance)
+    }
+}
+
+/// Whether `id` is one of the names they may use for us.
+priv fn quic_is_ours(q: QuicLink, id: QuicId) -> bool {
+    for name in q.names { if name.id == id { return true } }
+    false
+}
+
+/// A packet did not open. Who tries often enough finds one that does (RFC 9001, section 6.6): long
+/// before that these keys are given up, and the connection with them.
+priv fn quic_count_wrong(mut q: QuicLink, space: u64) {
+    q.wrong += 1
+    if q.wrong <= suite_wrong_most(q.spaces[space].theirs[0].suite) { return }
+    quic_over(mut q, QuicEnd { code: AEAD_LIMIT_REACHED, is_theirs: false, is_app: false, reason: "" })
+}
+
+/// How long silence is let be: both sides' say, and never so short that three words could not go
+/// there and back.
+priv fn quic_silence(q: QuicLink) -> u64 {
+    // Theirs may be as good as never.
+    let ours = q.silence / 1_000_000
+    let least = if q.their.idle > 0 && q.their.idle < ours { q.their.idle * 1_000_000 } else { q.silence }
+    std.num.max(least, 3 * pace_patience(q.way.pace))
+}
+
+/// Opens a packet with the keys it was sealed with, which may be the next ones or the last. False
+/// when it was sealed with none of them.
+priv fn quic_unseal(
+    mut q: QuicLink, space: u64, number: u64, head: [u8], sealed: [u8], now: u64, mut plain: std.bytes.Bytes,
+) -> bool fails { QuicFault } {
+    let bit = head[0] & 0x04 != 0
+    if space != DATA_SPACE || bit == q.key_bit {
+        if !quic_open(q.spaces[space].theirs[0], number, head, sealed, mut plain) { return false }
+        // The first under the keys that we turned to: they have them too, and leave the last behind.
+        if q.key_last.len() > 0 && q.key_heard_from is .None { quic_keys_heard(mut q, number, now) }
+        return true
+    }
+    // As long as nothing came under new keys, what comes is under the last.
+    let is_last = q.key_heard_from is .None || q.key_heard_from is .Some(from) && number < from
+    if q.key_last.len() > 0 && is_last { return quic_open(q.key_last[0], number, head, sealed, mut plain) }
+    // Before the handshake is over nobody has new keys.
+    if !q.is_confirmed || q.key_next.len() == 0 || !quic_open(q.key_next[0], number, head, sealed, mut plain) {
+        return false
+    }
+    // Not back in time, and not again before we could have said that we know of the last.
+    if number <= q.spaces[DATA_SPACE].highest || q.key_is_unsaid { fail QuicFault { code: KEY_UPDATE_ERROR } }
+    quic_turn_keys(mut q)
+    q.key_is_unsaid = true
+    quic_keys_heard(mut q, number, now)
+    true
+}
+
+/// Packet `number` is the first that came under the keys in use. The last open what is late yet.
+priv fn quic_keys_heard(mut q: QuicLink, number: u64, now: u64) {
+    q.key_heard_from = .Some(number)
+    q.key_last_until = now + 3 * quic_patience(q)
+}
+
+/// Both directions go on with their next keys; the last stay until something came under these.
+priv fn quic_turn_keys(mut q: QuicLink) {
+    q.key_heard_from = .None
+    q.key_last = std.mem.replace(mut q.spaces[DATA_SPACE].theirs, [])
+    q.key_last_until = FOREVER
+    q.spaces[DATA_SPACE].theirs = std.mem.replace(mut q.key_next, [])
+    q.key_next.push(quic_next_key(q.spaces[DATA_SPACE].theirs[0]))
+    let ours = quic_next_key(q.spaces[DATA_SPACE].ours[0])
+    q.spaces[DATA_SPACE].ours[0] = move ours
+    q.key_bit = !q.key_bit
+    q.key_from = q.spaces[DATA_SPACE].log.next
+}
+
+/// Packet `number` was heard, and is to be acknowledged when it `is_counted`.
+priv fn quic_heard(mut q: QuicLink, space: u64, number: u64, is_counted: bool, now: u64) {
+    let is_next = q.spaces[space].heard.list.len() == 0 || number == q.spaces[space].highest + 1
+    let _ = stretches_add(mut q.spaces[space].heard, number, number + 1)
+    // Numbers of long ago are not told any more.
+    if q.spaces[space].heard.list.len() > MOST_HEARD {
+        quic_forget_heard(mut q, space, q.spaces[space].heard.list[0].to)
+    }
+    if number >= q.spaces[space].highest { q.spaces[space].highest = number; q.spaces[space].highest_at = now }
+    if !is_counted { return }
+    q.spaces[space].unsaid += 1
+    // At once in the handshake, for every second one, and where one is missing.
+    let is_urgent = space != DATA_SPACE || q.spaces[space].unsaid >= 2 || !is_next
+    let at = if is_urgent { now } else { now + q.terms.ack_delay * 1_000_000 }
+    q.spaces[space].say_at = std.num.min(q.spaces[space].say_at, at)
+}
+
+/// The packets below `below` count as heard, and are not told of any more.
+priv fn quic_forget_heard(mut q: QuicLink, space: u64, below: u64) {
+    stretches_remove(mut q.spaces[space].heard, 0, below)
+    q.spaces[space].heard_from = std.num.max(q.spaces[space].heard_from, below)
+}
+
+/// The most stretches of numbers that are remembered.
+priv const MOST_HEARD: u64 = 64
+
+/// What a packet was for: whether it asks to be acknowledged, and whether it only finds out about a
+/// way and says nothing else.
+@derive(Copy)
+priv struct QuicHeard { is_counted: bool, is_probing: bool }
+
+/// Reads the frames of a packet.
+priv fn quic_hear_frames(
+    mut q: QuicLink, space: u64, data: [u8], faith: QuicFaith, now: u64, wall: std.time.Timestamp, mut chance: Chance,
+) -> QuicHeard fails { QuicFault } {
+    if data.len() == 0 { fail QuicFault { code: PROTOCOL_VIOLATION } }
+    let is_counted = false
+    let is_probing = true
+    let at: u64 = 0
+    while at < data.len() {
+        let kind = take_varint(data, mut at)?
+        if kind == 0 { continue }
+        let is_ack = kind == 0x02 || kind == 0x03
+        // What the handshake's packets may hold.
+        if space != DATA_SPACE && !is_ack && kind != 0x01 && kind != 0x06 && kind != 0x1C {
+            fail QuicFault { code: PROTOCOL_VIOLATION }
+        }
+        if !is_ack && kind != 0x1C && kind != 0x1D { is_counted = true }
+        if kind != 0x18 && kind != 0x1A && kind != 0x1B { is_probing = false }
+        match kind {
+            0x01 => {},
+            0x02 | 0x03 => quic_hear_ack(mut q, space, data, mut at, kind == 0x03, now)?,
+            0x04 => {
+                let id = take_varint(data, mut at)?
+                let code = take_varint(data, mut at)?
+                let size = take_varint(data, mut at)?
+                quic_hear_cut(mut q, id, code, size)?
+            },
+            0x05 => {
+                let id = take_varint(data, mut at)?
+                let code = take_varint(data, mut at)?
+                if quic_heard_stream(mut q, id, true)? is .Some(i) {
+                    q.streams[i].is_unwanted = true
+                    quic_cut(mut q, i, code)
+                    quic_touch(mut q, i)
+                }
+            },
+            0x06 => {
+                let from = take_varint(data, mut at)?
+                let length = take_varint(data, mut at)?
+                let bytes = take_bytes(data, mut at, length)?
+                if from + length > q.spaces[space].come.ready + MOST_HANDSHAKE {
+                    fail QuicFault { code: CRYPTO_BUFFER_EXCEEDED }
+                }
+                inflow_put(mut q.spaces[space].come, from, bytes)?
+                quic_hear_handshake(mut q, space, faith, now, wall, mut chance)?
+                // That was its last word, and nothing under these keys matters any more.
+                if q.spaces[space].theirs.len() == 0 { return QuicHeard { is_counted: true, is_probing: false } }
+            },
+            0x07 => {
+                if !q.is_client { fail QuicFault { code: PROTOCOL_VIOLATION } }
+                let length = take_varint(data, mut at)?
+                if take_bytes(data, mut at, length)?.len() == 0 { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+            },
+            _ if kind >= 0x08 && kind <= 0x0F => {
+                let id = take_varint(data, mut at)?
+                let from = if kind & 4 != 0 { take_varint(data, mut at)? } else { 0 }
+                let length = if kind & 2 != 0 { take_varint(data, mut at)? } else { data.len() - at }
+                let bytes = take_bytes(data, mut at, length)?
+                quic_hear_stream(mut q, id, from, bytes, kind & 1 != 0)?
+            },
+            0x10 => q.out_most = std.num.max(q.out_most, take_varint(data, mut at)?),
+            0x11 => {
+                let id = take_varint(data, mut at)?
+                let most = take_varint(data, mut at)?
+                if quic_heard_stream(mut q, id, true)? is .Some(i) {
+                    q.streams[i].out_most = std.num.max(q.streams[i].out_most, most)
+                }
+            },
+            0x12 | 0x13 => {
+                let most = take_varint(data, mut at)?
+                if most > MOST_STREAMS { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+                let which = kind - 0x12
+                q.openable[which] = std.num.max(q.openable[which], most)
+            },
+            // They would send more if they were let: they will be, once what came is read.
+            0x14 => { let _ = take_varint(data, mut at)? },
+            0x15 => {
+                let id = take_varint(data, mut at)?
+                let _ = take_varint(data, mut at)?
+                let _ = quic_heard_stream(mut q, id, false)?
+            },
+            0x16 | 0x17 => if take_varint(data, mut at)? > MOST_STREAMS {
+                fail QuicFault { code: FRAME_ENCODING_ERROR }
+            },
+            0x18 => {
+                let number = take_varint(data, mut at)?
+                let before = take_varint(data, mut at)?
+                let length = take_uint(data, mut at, 1)?
+                if before > number || length == 0 || length > 20 { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+                let id = quic_id(take_bytes(data, mut at, length)?)
+                let token: [u8; 16] = [0; 16]
+                let said = take_bytes(data, mut at, 16)?
+                for i in 0..16u64 { token[i] = said[i] }
+                quic_hear_name(mut q, before, QuicName { number, id, token })?
+            },
+            0x19 => { let number = take_varint(data, mut at)?; quic_hear_name_back(mut q, number)? },
+            0x1A => { let question = take_uint(data, mut at, 8)?; quic_hear_question(mut q, question, data.len()) },
+            0x1B => { let answer = take_uint(data, mut at, 8)?; quic_hear_answer(mut q, answer, mut chance) },
+            0x1C | 0x1D => {
+                let code = take_varint(data, mut at)?
+                if kind == 0x1C { let _ = take_varint(data, mut at)? }
+                let length = take_varint(data, mut at)?
+                let reason = std.text.from_utf8_lossy(take_bytes(data, mut at, length)?)
+                quic_over(mut q, QuicEnd { code, is_theirs: true, is_app: kind == 0x1D, reason: move reason })
+                return QuicHeard { is_counted: false, is_probing: false }
+            },
+            0x1E => {
+                if !q.is_client { fail QuicFault { code: PROTOCOL_VIOLATION } }
+                quic_confirm(mut q)
+            },
+            0x30 | 0x31 => {
+                let length = if kind == 0x31 { take_varint(data, mut at)? } else { data.len() - at }
+                let bytes = take_bytes(data, mut at, length)?
+                // Nobody looks before the connection is open, and what is too much is lost.
+                if q.heard.len() + length <= DATAGRAMS_KEPT {
+                    q.heard.push_bytes(bytes)
+                    q.heard_lengths.push(length.to_u32())
+                }
+            },
+            _ => fail QuicFault { code: FRAME_ENCODING_ERROR },
+        }
+    }
+    QuicHeard { is_counted, is_probing }
+}
+
+/// They have another name, and want those numbered below `before` back. One is kept beside the one in
+/// use, for when that is.
+priv fn quic_hear_name(mut q: QuicLink, before: u64, name: QuicName) fails { QuicFault } {
+    q.names_from = std.num.max(q.names_from, before)
+    if name.number < q.names_from { quic_give_back(mut q, name.number)?; return }
+    if name.number == q.their_number { return }
+    if q.spare is .Some(spare) {
+        if spare.number == name.number { return }
+        if spare.number >= q.names_from && q.their_number >= q.names_from {
+            fail QuicFault { code: CONNECTION_ID_LIMIT_ERROR }
+        }
+        if spare.number < q.names_from { quic_give_back(mut q, spare.number)?; q.spare = .None }
+    }
+    if q.their_number >= q.names_from { q.spare = .Some(name); return }
+    quic_give_back(mut q, q.their_number)?
+    q.their_number = name.number
+    q.theirs = name.id
+    q.their_token = .Some(name.token)
+}
+
+/// They do not use our name `number` any more.
+priv fn quic_hear_name_back(mut q: QuicLink, number: u64) fails { QuicFault } {
+    if number >= q.names_given { fail QuicFault { code: PROTOCOL_VIOLATION } }
+    for i in 0..q.names.len() {
+        if q.names[i].number != number { continue }
+        // The one by which they called us just now.
+        if q.names.len() == 1 { fail QuicFault { code: PROTOCOL_VIOLATION } }
+        q.names_back.push(q.names[i].id)
+        let _ = q.names.swap_remove(i) ?? q.names[0]
+        return
+    }
+}
+
+priv fn quic_give_back(mut q: QuicLink, number: u64) fails { QuicFault } {
+    if q.owed.len() >= MOST_OWED { fail QuicFault { code: CONNECTION_ID_LIMIT_ERROR } }
+    quic_owe(mut q, .Retire { number })
+}
+
+/// The most of the handshake that is kept while it is not whole.
+priv const MOST_HANDSHAKE: u64 = 65_536
+/// The most names of theirs that we owe them back: those are given without end.
+priv const MOST_OWED: u64 = 256
+
+/// The handshake is over for both, and its keys go.
+priv fn quic_confirm(mut q: QuicLink) {
+    if q.is_confirmed { return }
+    q.is_confirmed = true
+    q.tls = []
+    quic_drop_space(mut q, FIRST_SPACE)
+    quic_drop_space(mut q, HANDSHAKE_SPACE)
+}
+
+/// Hears the whole messages of the handshake that are there, and takes the keys they lead to.
+priv fn quic_hear_handshake(
+    mut q: QuicLink, space: u64, faith: QuicFaith, now: u64, wall: std.time.Timestamp, mut chance: Chance,
+) fails { QuicFault } {
+    loop {
+        let ready = inflow_view(q.spaces[space].come)
+        if ready.len() < 4 { return }
+        let length = 4 + ((ready[1].to_u64() << 16) | (ready[2].to_u64() << 8) | ready[3].to_u64())
+        if length > MOST_HANDSHAKE { fail QuicFault { code: CRYPTO_BUFFER_EXCEEDED } }
+        if ready.len() < length { return }
+        let message = std.bytes.Bytes.new()
+        message.push_bytes(ready[0..length])
+        inflow_take(mut q.spaces[space].come, length)
+        // After the handshake a server may offer tickets, which are not used; nothing else is said.
+        if q.tls.len() == 0 {
+            if message.view_of()[0] != NEW_TICKET || !q.is_client { fail QuicFault { code: ALERT_UNEXPECTED } }
+            continue
+        }
+        let first = std.bytes.Bytes.new()
+        let after = std.bytes.Bytes.new()
+        tls_hear(
+            mut q.tls[0], message, space == FIRST_SPACE, faith.identities, faith.trust, q.terms, wall, mut chance,
+            mut first, mut after,
+        )?
+        q.spaces[FIRST_SPACE].out.bytes.push_bytes(first)
+        q.spaces[HANDSHAKE_SPACE].out.bytes.push_bytes(after)
+        quic_take_keys(mut q, now)?
+    }
+}
+
+/// Takes up the keys the handshake has come to.
+priv fn quic_take_keys(mut q: QuicLink, now: u64) fails { QuicFault } {
+    let suite = q.tls[0].suite
+    if q.tls[0].has_handshake && q.spaces[HANDSHAKE_SPACE].ours.len() == 0 {
+        let client = quic_key(suite, q.tls[0].client)
+        let server = quic_key(suite, q.tls[0].server)
+        if q.is_client { q.spaces[HANDSHAKE_SPACE].ours.push(client); q.spaces[HANDSHAKE_SPACE].theirs.push(server) }
+        else { q.spaces[HANDSHAKE_SPACE].ours.push(server); q.spaces[HANDSHAKE_SPACE].theirs.push(client) }
+        q.spaces[HANDSHAKE_SPACE].log.spoke_at = now
+    }
+    if q.tls[0].has_traffic && q.spaces[DATA_SPACE].ours.len() == 0 {
+        // The names in the terms are those in the packets, or somebody between has swapped them.
+        let their = q.tls[0].terms
+        if their.source != .Some(q.theirs) || (q.is_client && their.original != .Some(q.original))
+            || their.retried is .Some(_) {
+            fail QuicFault { code: TRANSPORT_PARAMETER_ERROR }
+        }
+        q.their = their
+        q.their_token = their.reset_token
+        q.out_most = their.data
+        q.openable = [their.streams, their.streams_one_way]
+        let client = quic_key(suite, q.tls[0].client_traffic)
+        let server = quic_key(suite, q.tls[0].server_traffic)
+        q.key_next = [quic_next_key(if q.is_client { server } else { client })]
+        if q.is_client { q.spaces[DATA_SPACE].ours.push(client); q.spaces[DATA_SPACE].theirs.push(server) }
+        else {
+            q.spaces[DATA_SPACE].ours.push(server)
+            // The client's may not be opened before it is known to be the client.
+            q.key_last = [move client]
+            q.key_last_until = FOREVER
+        }
+    }
+    if q.tls[0].step is .Done && q.phase is .Greeting {
+        q.phase = .Open
+        q.ping_at = now + q.probe
+        if !q.is_client {
+            q.spaces[DATA_SPACE].theirs = std.mem.replace(mut q.key_last, [])
+            quic_owe(mut q, .Done)
+            quic_confirm(mut q)
+        }
+    }
+}
+
+/// An acknowledgement (RFC 9000, section 19.3).
+priv fn quic_hear_ack(
+    mut q: QuicLink, space: u64, data: [u8], mut at: u64, has_marks: bool, now: u64,
+) fails { QuicFault } {
+    let highest = take_varint(data, mut at)?
+    let delay = take_varint(data, mut at)?
+    let count = take_varint(data, mut at)?
+    if highest >= q.spaces[space].log.next { fail QuicFault { code: PROTOCOL_VIOLATION } }
+    let before = q.spaces[space].log.settled
+    let to = highest
+    let arrived_at: Option<u64> = .None
+    let is_counted = false
+    let is_guess = false
+    for i in 0..count + 1 {
+        if i > 0 {
+            let gap = take_varint(data, mut at)?
+            if gap + 2 > to { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+            to -= gap + 2
+        }
+        let length = take_varint(data, mut at)?
+        if length > to { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+        let from = to - length
+        if space == DATA_SPACE && q.skipped is .Some(skipped) && from <= skipped && skipped <= to { is_guess = true }
+        // Only those whose fate is open: a stretch may be longer than anything ever sent.
+        let first = log_first(q.spaces[space].log)
+        for number in std.num.max(from, first)..std.num.max(to + 1, first) {
+            let packet = log_packet(q.spaces[space].log, number)
+            if number == highest { arrived_at = .Some(packet.at) }
+            if packet.is_open { is_counted = true; quic_arrived(mut q, space, number, now) }
+        }
+        to = from
+    }
+    if is_guess { fail QuicFault { code: PROTOCOL_VIOLATION } }
+    if has_marks { for _ in 0..3u64 { let _ = take_varint(data, mut at)? } }
+    if highest >= before { q.spaces[space].log.settled = highest + 1 }
+    if arrived_at is .Some(sent_at) && highest >= before && is_counted {
+        let units = std.num.min(delay, 1u64 << 24) << q.their.ack_exponent
+        let late = if space == DATA_SPACE { std.num.min(units * 1000, q.their.ack_delay * 1_000_000) } else { 0 }
+        pace_measure(mut q.way.pace, std.num.max(now - std.num.min(sent_at, now), 1), late)
+        q.has_round_trip = true
+    }
+    // A client does not take it that a server has room until that has a word of the handshake.
+    if is_counted && (!q.is_client || q.is_confirmed || space != FIRST_SPACE) { q.way.pace.tries = 0 }
+    if space == DATA_SPACE && q.is_client && is_counted { quic_confirm(mut q) }
+    if q.spaces[space].ours.len() > 0 { quic_find_lost(mut q, space, now) }
+}
+
+/// The open packet `number` arrived.
+priv fn quic_arrived(mut q: QuicLink, space: u64, number: u64, now: u64) {
+    let is_full = quic_flying(q) + q.way.size.bytes * 2 >= q.way.pace.window
+    let packet = log_packet(q.spaces[space].log, number)
+    log_close(mut q.spaces[space].log, number)
+    if packet.turn == q.way.turn {
+        let size = q.way.size.bytes
+        if space == DATA_SPACE { size_arrived(mut q.way.size, number, packet.size.to_u64()) }
+        if q.way.size.bytes > size { pace_resized(mut q.way.pace, q.way.size.bytes) }
+        // Until they are known to be there the window stays as it is: they may be at the end of none.
+        if q.way.is_valid {
+            pace_arrived(mut q.way.pace, packet.at, packet.size.to_u64(), is_full, q.way.size.bytes, now)
+        }
+    }
+    let said = log_said(q.spaces[space].log, packet)
+    for i in said.from..said.to {
+        match q.spaces[space].log.said[i] {
+            .Handshake { part } => outflow_arrived(mut q.spaces[space].out, part),
+            .Stream { id, part, is_end } => if quic_find(q, id) is .Some(k) {
+                if part.to > part.from && q.streams[k].cut is .None { outflow_arrived(mut q.streams[k].out, part) }
+                let is_all = q.streams[k].out.from == outflow_end(q.streams[k].out)
+                if is_end { q.streams[k].end_heard = true }
+                if q.streams[k].end_heard && is_all && q.streams[k].cut is .None { q.streams[k].is_said = true }
+            },
+            .Owed { what } => {
+                if what is .Cut { id } { if quic_find(q, id) is .Some(k) { q.streams[k].is_said = true } }
+                // Said again without need before it was known to have arrived.
+                if what is .Cut { .. } | .Stop { .. } | .Done | .Retire { .. } | .Name { .. } {
+                    quic_forget_owed(mut q, what)
+                }
+            },
+            // They know of those; the last few stay, for one that comes late yet.
+            .Heard { below } => quic_forget_heard(mut q, space, below - std.num.min(below, MOST_HEARD)),
+            // That it got there does not say that it came from there: the answer does.
+            .Question { .. } => {},
+        }
+    }
+}
+
+priv fn quic_forget_owed(mut q: QuicLink, what: QuicOwed) {
+    let i: u64 = 0
+    while i < q.owed.len() { if q.owed[i] == what { let _ = q.owed.swap_remove(i) ?? what } else { i += 1 } }
+}
+
+/// The place of stream `id`, which they spoke of, opened by that if need be; none if it is done with.
+/// `is_ours_to_say` tells whether they spoke of what we say on it, or of what they do.
+priv fn quic_heard_stream(mut q: QuicLink, id: u64, is_ours_to_say: bool) -> Option<u64> fails { QuicFault } {
+    let is_ours = (id & 1 == 0) == q.is_client
+    let is_one_way = id & 2 != 0
+    if is_one_way && is_ours != is_ours_to_say { fail QuicFault { code: STREAM_STATE_ERROR } }
+    let kind: u64 = if is_one_way { 1 } else { 0 }
+    let count = id / 4
+    if is_ours {
+        if count >= q.opened[kind] { fail QuicFault { code: STREAM_STATE_ERROR } }
+        return quic_find(q, id)
+    }
+    if count >= q.theirs_openable[kind] { fail QuicFault { code: STREAM_LIMIT_ERROR } }
+    // One opens all before it.
+    while q.theirs_opened[kind] <= count {
+        q.streams.push(QuicStream {
+            id: q.theirs_opened[kind] * 4 + (id & 3), out_most: if is_one_way { 0 } else { q.their.data_ours },
+            is_said: is_one_way,
+            come_most: if is_one_way { q.terms.data_one_way } else { q.terms.data_theirs }, is_heard: false,
+        })
+        q.theirs_opened[kind] += 1
+    }
+    quic_find(q, id)
+}
+
+/// Tells who is above of the stream at `i`.
+priv fn quic_touch(mut q: QuicLink, i: u64) {
+    if q.streams[i].is_touched { return }
+    q.streams[i].is_touched = true
+    q.touched.push(q.streams[i].id)
+}
+
+/// They sent as far as `to` on the stream at `i`: no further than they may, on it and in all.
+priv fn quic_come_as_far(mut q: QuicLink, i: u64, to: u64) fails { QuicFault } {
+    if to <= q.streams[i].come_high { return }
+    let more = to - q.streams[i].come_high
+    if to > q.streams[i].come_most || q.come_all + more > q.come_most { fail QuicFault { code: FLOW_CONTROL_ERROR } }
+    q.streams[i].come_high = to
+    q.come_all += more
+}
+
+/// The stream at `i` ends at `at`.
+priv fn quic_come_to_end(mut q: QuicLink, i: u64, at: u64) fails { QuicFault } {
+    let is_other = q.streams[i].come_end is .Some(end) && end != at
+    if is_other || at < q.streams[i].come_high { fail QuicFault { code: FINAL_SIZE_ERROR } }
+    q.streams[i].come_end = .Some(at)
+}
+
+priv fn quic_hear_stream(mut q: QuicLink, id: u64, from: u64, bytes: [u8], is_end: bool) fails { QuicFault } {
+    let to = from + bytes.len()
+    if to > VARINT_MAX { fail QuicFault { code: FRAME_ENCODING_ERROR } }
+    let .Some(i) = quic_heard_stream(mut q, id, false)? else { return }
+    if q.streams[i].come_end is .Some(end) && to > end { fail QuicFault { code: FINAL_SIZE_ERROR } }
+    quic_come_as_far(mut q, i, to)?
+    if is_end { quic_come_to_end(mut q, i, to)? }
+    if q.streams[i].is_heard { return }
+    if q.streams[i].stop is .Some(_) { quic_pass_over(mut q, i); return }
+    let ready = q.streams[i].come.ready
+    inflow_put(mut q.streams[i].come, from, bytes)?
+    quic_give_room(mut q, i)
+    if q.streams[i].come.ready > ready || q.streams[i].come_end == .Some(q.streams[i].come.ready) {
+        quic_touch(mut q, i)
+    }
+}
+
+/// Counts all that came of a stream nobody wants as read.
+priv fn quic_pass_over(mut q: QuicLink, i: u64) {
+    let read = q.streams[i].come.ready - inflow_view(q.streams[i].come).len()
+    quic_used(mut q, q.streams[i].come_high - read)
+    q.streams[i].come = Inflow { ready: q.streams[i].come_high }
+    if q.streams[i].come_end == .Some(q.streams[i].come_high) { q.streams[i].is_heard = true }
+}
+
+/// They cut a stream off, `size` bytes long.
+priv fn quic_hear_cut(mut q: QuicLink, id: u64, code: u64, size: u64) fails { QuicFault } {
+    let .Some(i) = quic_heard_stream(mut q, id, false)? else { return }
+    quic_come_as_far(mut q, i, size)?
+    quic_come_to_end(mut q, i, size)?
+    if q.streams[i].is_heard || q.streams[i].come_cut is .Some(_) { return }
+    quic_pass_over(mut q, i)
+    q.streams[i].is_heard = true
+    q.streams[i].come_cut = .Some(code)
+    quic_touch(mut q, i)
+}

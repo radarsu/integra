@@ -1,0 +1,110 @@
+namespace ig.web
+
+priv fn kept(build: str, bytes: u64, used: f64) -> Kept { Kept { build: build.clone(), bytes, used } }
+
+priv fn key(build: str, question: str) -> str { store_key(build, std.bytes.of_str(question)) }
+
+test "a key names the build and the question" {
+    let here = key("wasm-a data-1", "order")
+    assert here == key("wasm-a data-1", "order")
+    assert here.len() == 32
+    assert here != key("wasm-b data-1", "order")
+    assert here != key("wasm-a data-2", "order")
+    assert here != key("wasm-a data-1", "orders")
+    // The build is length-prefixed: moving bytes between the two never collides.
+    assert key("ab", "c") != key("a", "bc")
+}
+
+test "the cap is a share of a small quota" {
+    assert cap_of(.None) == CAP
+    assert cap_of(.Some(100e9)) == CAP
+    assert cap_of(.Some(400e6)) == 100_000_000
+    assert cap_of(.Some(std.f64.NAN)) == CAP
+    assert cap_of(.Some(0.0)) == 0
+}
+
+test "room is made from other builds first, then the least recently used" {
+    let index = Index.new()
+    index.insert("old-recent", kept("old", 30, 900.0))
+    index.insert("new-stale", kept("new", 30, 100.0))
+    index.insert("new-fresh", kept("new", 30, 800.0))
+    index.insert("old-stale", kept("old", 30, 200.0))
+    assert index.total() == 120
+    assert index.room("new", 200, 50).get()? == []
+    assert index.room("new", 150, 50).get()? == ["old-stale"]
+    assert index.room("new", 120, 50).get()? == ["old-stale", "old-recent"]
+    assert index.room("new", 90, 50).get()? == ["old-stale", "old-recent", "new-stale"]
+    assert index.room("new", 49, 50) is .None
+    assert index.room("new", 50, 50).get()?.len() == 4
+}
+
+test "a use makes an entry recent" {
+    let index = Index.new()
+    index.insert("a", kept("b", 10, 1.0))
+    index.insert("b", kept("b", 10, 2.0))
+    index.touch("a", 3.0)
+    assert index.room("b", 25, 10).get()? == ["b"]
+    index.touch("a", 0.5)
+    assert index.get("a").get()?.used == 3.0
+}
+
+test "the total follows what is kept" {
+    let index = Index.new()
+    index.insert("a", kept("b", 10, 1.0))
+    index.insert("a", kept("b", 15, 2.0))
+    index.insert("c", kept("b", 5, 2.0))
+    assert index.total() == 20
+    index.remove("a")
+    index.remove("missing")
+    assert index.total() == 5
+    assert index.holds("c") && !index.holds("a")
+}
+
+test "a store keeps answers between visits, and makes room for more" {
+    let page = fake_browser()
+    page.with_mutex { mut b =>
+        b.date_ms = 1000.0
+        b.quota = .Some(400.0)
+    }
+    provide { Browser.Fake(page.share()) } {
+        let store = Store.new("builds")
+        store.look("early")
+        assert store.settle() == [.Missed { key: "early" }]
+        store.open("one")
+        store.look("a")
+        store.keep("a", [1, 2, 3], false)
+        assert !store.is_closed()
+        // Opened: what was asked before is looked up and kept now.
+        assert store.settle() == [.Missed { key: "a" }]
+        store.look("a")
+        assert store.settle() == [.Found { key: "a", bytes: [1, 2, 3] }]
+        store.keep("b", std.Vec.zeroed_u8(90), false)
+        // Over a quarter of what the browser grants: not kept at all.
+        store.keep("c", std.Vec.zeroed_u8(101), false)
+        let _ = store.settle()
+        page.with_mutex { mut b =>
+            assert b.answers.keys().len() == 2 && b.answers.has("a") && b.answers.has("b")
+            b.date_ms = 2000.0
+        }
+        // Another visit, of another build: the first's are dropped as room is needed, the one used longest ago first.
+        let next = Store.new("builds")
+        next.open("two")
+        let _ = next.settle()
+        next.look("a")
+        assert next.settle().len() == 1
+        next.keep("d", std.Vec.zeroed_u8(50), false)
+        let _ = next.settle()
+        page.with_mutex { mut b =>
+            assert b.answers.has("a") && b.answers.has("d") && !b.answers.has("b")
+            assert b.records.rows[1] == KeptRecord { key: "d", build: "two", bytes: 50, used: 2000.0 }
+        }
+        // It fails: said once, and done without.
+        page.with_mutex { mut b => b.no_store = .Some("full") }
+        next.keep("e", [1], false)
+        next.keep("f", [1], false)
+        assert next.settle() == [.Failed { why: "full" }]
+        next.look("a")
+        assert next.settle() == [.Missed { key: "a" }]
+    }
+    std.sync.Shared.release_mutex(move page)
+}

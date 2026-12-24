@@ -1,0 +1,420 @@
+/// Two ends of WebTransport over a way that is not good.
+namespace ig.net
+
+/// What a client and a server heard, and what the server answers.
+priv struct WebPair {
+    ends: Vec<WebLink>
+    faiths: Vec<QuicFaith>
+    air: Air
+    desk: QuicDesk = QuicDesk {}
+    limits: NetLimits
+    /// Each end's events, in words, and the bytes of the last.
+    heard: Vec<Vec<str>> = [[], []]
+    last: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    /// 200 lets everyone in, 0 says nothing.
+    answer: u16 = 200
+}
+
+priv const SOMEONE: ConnectionId = ConnectionId { slot: 1, turn: 1 }
+
+priv fn web_pair(seed: u64, move way: Way) -> WebPair fails { NetIdentityError } {
+    let identity = local_identity()?
+    let air = air_new(seed, move way)
+    let limits = NetLimits {
+        probe: SECOND, silence: 30 * SECOND, greeting: 20 * SECOND, message: 300_000, queued: 1_000_000,
+    }
+    let quic = quic_dial(at_port(2), "localhost", limits, 300_004, SECOND, mut air.chance)
+    let hashes = identity.hashes()
+    let client = web_new(move quic, 1, "localhost:1", "/wt?a=b", limits, SECOND)
+    WebPair {
+        ends: [move client], air: move air, limits,
+        faiths: [
+            QuicFaith { identities: [], trust: .Hashes { sha256: move hashes } },
+            QuicFaith { identities: [move identity], trust: .Hashes { sha256: [] } },
+        ],
+    }
+}
+
+/// Notes the events of an end, and answers who asks.
+priv fn web_note(mut p: WebPair, end: u64, events: NetEvents) {
+    for event in events.list {
+        let said = match event {
+            .Asked { path, headers, .. } => {
+                if p.answer == 200 { web_accept(mut p.ends[end]) }
+                else if p.answer > 0 { web_refuse(mut p.ends[end], p.answer, p.air.now) }
+                "asked ${path} of ${headers[0].value}"
+            },
+            .Opened { .. } => "opened",
+            .Message { bytes, .. } => { p.last[end] = copied(events.view(bytes)); "message ${bytes.length}" },
+            .Datagram { bytes, .. } => { p.last[end] = copied(events.view(bytes)); "datagram ${bytes.length}" },
+            .RoundTrip { .. } => continue,
+            .Over { why, .. } => match why {
+                .Closed { code, reason } => "closed ${code} ${reason}",
+                .Refused { status } => "refused ${status}",
+                .Lost => "lost", .Silent => "silent", .Garbled => "garbled",
+            },
+        }
+        p.heard[end].push(said)
+    }
+}
+
+/// Lets time go by to the next thing that happens. False when nothing will.
+priv fn web_step(mut p: WebPair) -> bool needs { std.test.Asserts } {
+    let next = FOREVER
+    for from in 0..p.ends.len() {
+        web_go(mut p.ends[from], p.air.now)
+        for _ in 0..200u64 {
+            let out = std.bytes.Bytes.new()
+            if quic_say(mut p.ends[from].quic, p.air.now, mut p.desk, mut out) is .None { break }
+            air_send(mut p.air, 1 - from, at_port((from + 1).to_u16()), out)
+        }
+        next = std.num.min(next, web_clock(p.ends[from]))
+    }
+    if next == FOREVER && p.air.flights.len() == 0 { return false }
+    let events = NetEvents.new()
+    let .Some(flight) = air_next(mut p.air, next) else {
+        for k in 0..p.ends.len() {
+            events.clear()
+            web_tick(mut p.ends[k], SOMEONE, p.air.now, mut events)
+            web_note(mut p, k, events)
+        }
+        return true
+    }
+    let Flight { to, from, bytes, .. } = move flight
+    if to == SERVER && p.ends.len() == 1 {
+        assert bytes.len() == QUIC_LEAST
+        let head = packet_head(bytes, 0) catch { QuicFault { .. } => return true }
+        let name = quic_new_name(TOKEN_KEY, mut p.air.chance)
+        let quic = quic_answer(from, head, name, p.limits, 300_004, p.air.now, mut p.air.chance)
+        p.ends.push(web_new(move quic, 1, "", "", p.limits, p.air.now))
+    }
+    quic_hear(mut p.ends[to].quic, bytes, from, p.faiths[to], p.air.now, day(1), mut p.air.chance, mut p.desk)
+    web_work(mut p.ends[to], SOMEONE, p.air.now, mut events)
+    web_note(mut p, to, events)
+    true
+}
+
+/// Steps until an end has heard `said`. False when it does not come to that.
+priv fn web_until(mut p: WebPair, end: u64, said: str) -> bool needs { std.test.Asserts } {
+    for _ in 0..50_000u64 {
+        for one in p.heard[end] { if one == said { return true } }
+        if !web_step(mut p) { return false }
+    }
+    false
+}
+
+priv fn copied(bytes: [u8]) -> std.bytes.Bytes {
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    copy
+}
+
+priv fn some_bytes(length: u64) -> std.bytes.Bytes {
+    let some = std.bytes.Bytes.new()
+    for i in 0..length { some.push_byte((i * 31 + (i >> 8)).to_u8()) }
+    some
+}
+
+/// Shows both when they are not the same.
+priv fn same<T: Eq + Show>(is: T, wanted: T) needs { std.test.Asserts } {
+    if is != wanted { std.test.fail_msg("${is}, not ${wanted}") }
+}
+
+/// Has every kind of thing said both ways, and says how it went.
+priv fn web_talk(mut p: WebPair) -> str needs { std.test.Asserts } {
+    // Before the session is there: it goes when it is.
+    for size in [0u64, 1, 1000] {
+        if web_send(mut p.ends[CLIENT], some_bytes(size), 1_000_000) != .Taken { return "full" }
+    }
+    if !web_until(mut p, SERVER, "message 1000") { return "client's messages: ${p.heard}" }
+    if p.heard[SERVER] != ["asked /wt?a=b of localhost:1", "message 0", "message 1", "message 1000"] {
+        return "server heard ${p.heard[SERVER]}"
+    }
+    for size in [0u64, 7, 200_000] {
+        if web_send(mut p.ends[SERVER], some_bytes(size), 1_000_000) != .Taken { return "full" }
+    }
+    if !web_until(mut p, CLIENT, "message 200000") { return "server's messages: ${p.heard}" }
+    if p.heard[CLIENT] != ["opened", "message 0", "message 7", "message 200000"] {
+        return "client heard ${p.heard[CLIENT]}"
+    }
+    if !std.bytes.eq(p.last[CLIENT], some_bytes(200_000)) { return "came wrong" }
+    // One after the other, each as long as is allowed or nearly: there is always room for the next.
+    for size in [70_000u64, 299_999, 150_000, 300_000] {
+        if web_send(mut p.ends[CLIENT], some_bytes(size), 1_000_000) != .Taken { return "full" }
+    }
+    if !web_until(mut p, SERVER, "message 300000") { return "client's long messages: ${p.heard}" }
+    // Too large for a datagram: each is cut off when the next one goes.
+    for size in [40_000u64, 50_000, 60_000] {
+        if web_send_newest(mut p.ends[SERVER], some_bytes(size)) != .Taken { return "full" }
+    }
+    if !web_until(mut p, CLIENT, "datagram 60000") { return "states: ${p.heard}" }
+    if !std.bytes.eq(p.last[CLIENT], some_bytes(60_000)) { return "state came wrong" }
+    for end in 0..2u64 {
+        for size in 0..30u64 {
+            if web_send_newest(mut p.ends[end], some_bytes(size + 1)) != .Taken { return "full" }
+            for _ in 0..3u64 { let _ = web_step(mut p) }
+        }
+        let came: u64 = 0
+        for said in p.heard[1 - end] { if said.starts_with("datagram ") { came += 1 } }
+        if came < 15 { return "only ${came} datagrams" }
+    }
+    // Nothing is left behind but the three streams that stay, and HTTP/3's.
+    for _ in 0..300u64 { let _ = web_step(mut p) }
+    for end in p.ends { if end.quic.streams.len() != 4 { return "${end.quic.streams.len()} streams stay" } }
+    "ok"
+}
+
+test "a session: messages, states and datagrams both ways" {
+    let p = web_pair(1, Way {})?
+    same(web_talk(mut p), "ok")
+    web_leave(mut p.ends[SERVER], 4001, "as asked", p.air.now)
+    while web_step(mut p) {}
+    let last = p.heard[CLIENT].len() - 1
+    same(p.heard[CLIENT][last], "closed 4001 as asked")
+    assert p.ends[CLIENT].quic.phase is .Over && p.ends[SERVER].quic.phase is .Over
+}
+
+test "a session over a way that loses, swaps and doubles" (seed: u64) {
+    let p = web_pair(seed, Way { lost: 50, late: 200, twice: 30 })?
+    same(web_talk(mut p), "ok")
+    web_send(mut p.ends[CLIENT], some_bytes(70_000), 1_000_000)
+    web_leave(mut p.ends[CLIENT], 1000, "done", p.air.now)
+    // All of it, then the goodbye.
+    assert web_until(mut p, SERVER, "message 70000")
+    assert web_until(mut p, SERVER, "closed 1000 done")
+}
+
+/// Has the server want no more messages, which the client knows once this returns.
+priv fn web_deafen(mut p: WebPair) -> u64 needs { std.test.Asserts } {
+    let theirs = web_messages(p.ends[SERVER]) ?? 0
+    quic_stop(mut p.ends[SERVER].quic, theirs, 0)
+    for _ in 0..50_000u64 {
+        if web_messages(p.ends[CLIENT]) is .Some(ours) && p.ends[CLIENT].quic.streams[ours].cut is .Some(_) {
+            return theirs
+        }
+        if !web_step(mut p) { break }
+    }
+    std.test.fail_msg("the client never knew")
+    theirs
+}
+
+test "the last words of a server that listens no more are heard" (seed: u64) {
+    let p = web_pair(seed + 90, Way { lost: if seed < 4 { 0 } else { 100 }, late: 100 })?
+    same(web_talk(mut p), "ok")
+    let theirs = web_deafen(mut p)
+    same(web_send(mut p.ends[SERVER], some_bytes(500), 1_000_000), .Taken)
+    quic_finish(mut p.ends[SERVER].quic, theirs)
+    assert web_until(mut p, CLIENT, "message 500") && web_until(mut p, CLIENT, "closed 0 ")
+    same(p.heard[CLIENT][p.heard[CLIENT].len() - 2], "message 500")
+}
+
+test "a client leaves a server that listens no more" {
+    let p = web_pair(7, Way {})?
+    same(web_talk(mut p), "ok")
+    let _ = web_deafen(mut p)
+    web_leave(mut p.ends[CLIENT], 1000, "done", p.air.now)
+    while web_step(mut p) {}
+    same(p.heard[SERVER][p.heard[SERVER].len() - 1], "closed 1000 done")
+    assert p.ends[CLIENT].quic.phase is .Over && p.ends[SERVER].quic.phase is .Over
+}
+
+test "a browser hears the session's own goodbye, and the connection ends after it" (seed: u64) {
+    let p = web_pair(seed + 60, Way { lost: if seed < 4 { 0 } else { 100 }, late: 100 })?
+    same(web_talk(mut p), "ok")
+    p.ends[SERVER].is_browser = true
+    web_leave(mut p.ends[SERVER], 4001, "enough", p.air.now)
+    while web_step(mut p) {}
+    same(p.heard[CLIENT][p.heard[CLIENT].len() - 1], "closed 4001 enough")
+    assert p.ends[SERVER].quic.phase is .Over && p.ends[CLIENT].quic.phase is .Over
+}
+
+test "whom the server refuses hears its status" (seed: u64) {
+    let p = web_pair(seed + 30, Way { lost: if seed < 4 { 0 } else { 200 } })?
+    p.answer = 404
+    while web_step(mut p) {}
+    same(p.heard[SERVER], ["asked /wt?a=b of localhost:1"])
+    same(p.heard[CLIENT], ["refused 404"])
+}
+
+test "who is not answered hears of silence, on both sides" {
+    let p = web_pair(3, Way {})?
+    p.answer = 0
+    while web_step(mut p) {}
+    same(p.heard[SERVER], ["asked /wt?a=b of localhost:1", "lost"])
+    same(p.heard[CLIENT], ["silent"])
+}
+
+test "a server whose certificate is not the one expected is not talked to" {
+    let p = web_pair(4, Way {})?
+    p.faiths[CLIENT].trust = .Hashes { sha256: ["00"] }
+    while web_step(mut p) {}
+    same(p.heard[CLIENT], ["garbled"])
+    assert p.heard[SERVER].len() == 0
+}
+
+test "nobody there is silence" {
+    let p = web_pair(5, Way { lost: 1000 })?
+    while web_step(mut p) {}
+    same(p.heard[CLIENT], ["silent"])
+    assert p.air.now < 22 * SECOND
+}
+
+test "a message longer than allowed ends it" {
+    let p = web_pair(6, Way {})?
+    assert web_until(mut p, CLIENT, "opened")
+    p.ends[SERVER].longest = 100
+    web_send(mut p.ends[CLIENT], some_bytes(100), 1_000_000)
+    assert web_until(mut p, SERVER, "message 100")
+    web_send(mut p.ends[CLIENT], some_bytes(101), 1_000_000)
+    assert web_until(mut p, SERVER, "garbled") && web_until(mut p, CLIENT, "lost")
+}
+
+/// Some of what may be said on a stream of a session, whole or not, or something else.
+priv fn some_words(mut chance: Chance) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let some = Vec.filled<u8>((chance_u32(mut chance) % 40).to_u64(), 0)
+    chance_fill(mut chance, mut some)
+    let kinds = [
+        H3_DATA, H3_HEADERS, H3_SETTINGS, WEB_BOTH_WAYS, WEB_ONE_WAY, CLOSE_SESSION, 0x02, 0x03, 0x07, 0x21,
+        VARINT_MAX,
+    ]
+    match chance_u32(mut chance) % 10 {
+        // A request, or an answer.
+        0 => {
+            let fields = std.bytes.Bytes.new()
+            let is_ours = chance_u32(mut chance) % 2 == 0
+            put_fields(mut fields, [
+                NetHeader { name: ":method", value: "CONNECT" }, NetHeader { name: ":scheme", value: "https" },
+                NetHeader { name: ":path", value: "/wt" },
+                NetHeader { name: ":protocol", value: if is_ours { "webtransport" } else { "x" } },
+                NetHeader { name: ":status", value: if is_ours { "200" } else { "103" } },
+            ])
+            put_frame(mut out, H3_HEADERS, fields)
+        },
+        // The session's data: a goodbye, or no whole capsule.
+        1 => {
+            let capsule = std.bytes.Bytes.new()
+            put_varint(mut capsule, if chance_u32(mut chance) % 3 == 0 { CLOSE_SESSION } else { 0x78AE })
+            put_varint(mut capsule, some.len() + (chance_u32(mut chance) % 3).to_u64())
+            capsule.push_bytes(some)
+            put_frame(mut out, H3_DATA, capsule)
+        },
+        2 => {
+            put_varint(mut out, if chance_u32(mut chance) % 2 == 0 { WEB_BOTH_WAYS } else { WEB_ONE_WAY })
+            put_varint(mut out, (chance_u32(mut chance) % 3 * 4).to_u64())
+            out.push_u32_le(some.len().to_u32())
+            out.push_bytes(some)
+        },
+        // Messages, one longer than allowed now and then.
+        3 | 4 => {
+            out.push_u32_le(if chance_u32(mut chance) % 50 == 0 { 400_000 } else { some.len().to_u32() })
+            out.push_bytes(some)
+        },
+        5 => { put_frame(mut out, H3_SETTINGS, "\x08\x01") },
+        6 => out.push_bytes(some),
+        _ => {
+            put_varint(mut out, kinds[(chance_u32(mut chance) % 11).to_u64()])
+            put_varint(mut out, if chance_u32(mut chance) % 20 == 0 { VARINT_MAX } else { some.len() })
+            out.push_bytes(some)
+        },
+    }
+    out
+}
+
+test "words so short that millions of them come at once are read in one go" {
+    // Were each to move or copy those that follow it, this would take minutes.
+    let none = Vec.filled<u8>(4_000_000, 0)
+    let p = web_pair(7, Way {})?
+    assert web_until(mut p, CLIENT, "opened")
+    let events = NetEvents.new()
+    // Capsules of a kind nobody knows, with nothing in them.
+    p.ends[SERVER].capsules.push_bytes(none)
+    web_hear_capsules(mut p.ends[SERVER], SOMEONE, p.air.now, mut events)?
+    assert p.ends[SERVER].capsules.len() == 0
+    // The session's data in frames of no bytes.
+    let i = quic_find(p.ends[SERVER].quic, p.ends[SERVER].session ?? 1) ?? { assert false; return }
+    let ready = p.ends[SERVER].quic.streams[i].come.ready
+    inflow_put(mut p.ends[SERVER].quic.streams[i].come, ready, none)?
+    quic_touch(mut p.ends[SERVER].quic, i)
+    web_work(mut p.ends[SERVER], SOMEONE, p.air.now, mut events)
+    assert inflow_view(p.ends[SERVER].quic.streams[i].come).len() == 0 && events.list.len() == 0
+    assert p.ends[SERVER].quic.phase is .Open
+}
+
+/// A pair as far as the test wants it.
+priv fn pair_at(seed: u64, stage: u64) -> WebPair needs { std.test.Asserts } fails { NetIdentityError } {
+    let p = web_pair(seed, Way {})?
+    match stage {
+        // Neither has said a word of HTTP/3; or who asked waits for the answer; or it is open.
+        0 => for _ in 0..2000u64 { if p.ends.len() == 2 && p.ends[SERVER].quic.phase is .Open
+            && p.ends[CLIENT].quic.phase is .Open { break }; let _ = web_step(mut p) },
+        1 => { p.answer = 0; assert web_until(mut p, SERVER, "asked /wt?a=b of localhost:1") },
+        _ => assert web_until(mut p, CLIENT, "opened"),
+    }
+    p
+}
+
+test "whatever a stranger says on whichever stream, a session goes on or ends" (seed: u64) {
+    let chance = chance_of([seed.to_u8() ^ 0xA5; 32])
+    let faith = QuicFaith { identities: [], trust: .Hashes { sha256: [] } }
+    let events = NetEvents.new()
+    for round in 0..60u64 {
+        let p = pair_at(seed * 64 + round, round % 3)?
+        let end = (round / 3) % 2
+        // Now and then one that said goodbye already, as to a browser: nobody is told of it any more.
+        let is_left = round % 4 == 3 && p.ends[end].is_known
+        if is_left {
+            p.ends[end].is_browser = true
+            web_leave(mut p.ends[end], 4001, "", p.air.now)
+            p.heard[end].clear()
+        }
+        for _ in 0..200u64 {
+            if !(p.ends[end].quic.phase is .Open) { break }
+            // The next bytes of one of their streams, new or not, or of one of ours both ways.
+            let id = (chance_u32(mut chance) % 6 * 4 + chance_u32(mut chance) % 4).to_u64()
+            let from = match quic_find(p.ends[end].quic, id) {
+                .Some(i) => p.ends[end].quic.streams[i].come_high,
+                .None => 0,
+            }
+            let words = some_words(mut chance)
+            let frame = std.bytes.Bytes.new()
+            frame.push_byte(if chance_u32(mut chance) % 20 == 0 { 0x0F } else { 0x0E })
+            put_varint(mut frame, id)
+            put_varint(mut frame, from)
+            put_varint(mut frame, words.len())
+            frame.push_bytes(words)
+            if chance_u32(mut chance) % 8 == 0 {
+                frame.push_byte(0x31)
+                put_varint(mut frame, words.len())
+                frame.push_bytes(words)
+            }
+            if chance_u32(mut chance) % 30 == 0 { frame.push_byte(0x05); put_varint(mut frame, id); frame.push_byte(1) }
+            let is_fine = try {
+                let _ = quic_hear_frames(mut p.ends[end].quic, DATA_SPACE, frame, faith, p.air.now, day(1), mut chance)?
+                true
+            } catch {
+                QuicFault { .. } => false,
+            }
+            // Not a stream they may speak on: nobody heard it.
+            if !is_fine { continue }
+            events.clear()
+            web_work(mut p.ends[end], SOMEONE, p.air.now, mut events)
+            web_note(mut p, end, events)
+            p.air.now += 1_000_000
+            let out = std.bytes.Bytes.new()
+            web_go(mut p.ends[end], p.air.now)
+            while quic_say(mut p.ends[end].quic, p.air.now, mut p.desk, mut out) is .Some(_) { out.clear() }
+            assert quic_kept(p.ends[end].quic) + p.ends[end].capsules.len() < 1_500_000
+        }
+        assert !is_left || p.heard[end].len() == 0
+        // It is told once that it is over, and nothing after that.
+        let over: u64 = 0
+        for said in p.heard[end] {
+            assert over == 0
+            if said == "garbled" || said == "lost" || said == "silent" || said.starts_with("closed")
+                || said.starts_with("refused") {
+                over += 1
+            }
+        }
+    }
+}

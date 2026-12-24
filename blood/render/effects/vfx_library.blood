@@ -1,0 +1,346 @@
+/// The VFX library on the GPU: its layers in one texture array, its colour ramps, and the tables that say what a
+/// book is and what this frame's materials show, all bound as group 1 of every VFX pipeline.
+///
+/// The tables name the slots of the array layers are in rather than the layers (`vfx_slots.blood`), so a layer
+/// written in or let go rewrites them and nothing else. A layer that is not in draws clear.
+namespace ig.render
+
+/// Rows a book takes in the tables: (cols, rows, frames, motion scale), (pivot, A's slot, flags: 1 looped,
+/// 2 liquid), (B's slot, unused).
+priv const BOOK_BYTES: u64 = 48
+priv const TABLES_BOOKS: u64 = 1536
+priv const MATERIAL_BYTES: u64 = 96
+priv const TABLES_BYTES: u64 = 7680
+/// What a layer that is not in is in the tables.
+priv const NO_SLOT: f32 = -1.0
+
+/// How a library's layers are held: the side they are given at, the levels dropped above those kept (a weak
+/// device keeps the smaller ones), the levels kept, and whether as BC7.
+@derive(Copy, Eq, Show)
+priv struct LayerForm { size: u32 = 1, skip: u32 = 0, mips: u32 = 1, bc7: bool = false }
+
+/// RGBA8 layers of `size` texels a side: cut down to `most` and mipmapped as each is written.
+priv fn rgba8_form(size: u32, most: u32) -> LayerForm {
+    let skip: u32 = 0
+    while size >> skip > std.num.max(most, 64) { skip += 1 }
+    LayerForm { size, skip, mips: std.num.min(VFX_MIPS, (size >> skip).trailing_zeros() + 1) }
+}
+
+/// BC7 layers of `size` texels a side, each a chain of `levels`: those above `most` texels a side dropped (at least
+/// one kept), the rest written as they are.
+priv fn bc7_form(size: u32, levels: u32, most: u32) -> LayerForm {
+    let levels = std.num.clamp(levels, 1, VFX_MIPS)
+    let skip: u32 = 0
+    while skip + 1 < levels && size >> skip > std.num.max(most, 64) { skip += 1 }
+    LayerForm { size, skip, mips: levels - skip, bc7: true }
+}
+
+/// Bytes the BC7 level `level` of a layer `size` texels a side takes.
+priv fn bc7_level_bytes(size: u32, level: u32) -> u64 {
+    let blocks = div_up(size >> level, 4).to_u64()
+    blocks * blocks * 16
+}
+
+/// What a library is uploaded again from on a new device: all but its layers.
+priv struct KeptLibrary {
+    size: u32 = 1
+    count: u32 = 0
+    /// Its layers' levels where they are held as BC7.
+    levels: Option<u32> = .None
+    books: Vec<VfxBook> = []
+    ramps: Vec<Ramp> = []
+}
+
+/// The library as it is drawn from.
+pub struct VfxStore {
+    /// Group 1 of the VFX pipelines.
+    group: ig.gpu.BindGroup
+    /// Which slot of the array each layer is in.
+    slots: LayerSlots = LayerSlots {}
+    priv kept: KeptLibrary = KeptLibrary {}
+    priv form: LayerForm = LayerForm {}
+    priv layers: Tex
+    priv ramps: Tex
+    priv sampler: ig.gpu.Sampler
+    priv tables: UniformBuffer
+    /// The frame's materials, naming layers.
+    priv materials: Vec<VfxMaterial> = []
+}
+
+/// Nothing in it: one clear layer, one black ramp, no book.
+pub fn VfxStore.new(mut core: Core) -> VfxStore {
+    let layers = layer_array(mut core, LayerForm {}, 1)
+    core.write_texture(.{ texture: layers.texture }, [0, 0, 0, 0], .{}, .{ width: 1 })
+    let ramps = ramp_texture(mut core, [])
+    let sampler = core.gpu.create_sampler(.{
+        label: "vfx", address_u: .Repeat, address_v: .Repeat, mag: .Linear, min: .Linear, mip: .Linear
+    })
+    let tables = UniformBuffer.new(mut core, "vfx tables", TABLES_BYTES)
+    VfxStore { group: vfx_group(mut core, layers, ramps, sampler, tables), layers, ramps, sampler, tables }
+}
+
+/// How many books it has: a sprite naming another is left out.
+pub fn VfxStore.books(v: VfxStore) -> u32 { v.kept.books.len().to_u32() }
+
+/// Replaces the library: its layers, all written (cut down to the settings' size, mipmapped) or none yet, its books
+/// and its ramps. What was written in before is forgotten. A library that does not hold together (layers of another
+/// size, a book reaching past them) is the caller's data, wrong before it got here.
+pub fn VfxStore.upload(mut v: VfxStore, mut core: Core, library: VfxLibrary) {
+    let size = library.size
+    let most = std.num.min(core.settings.texture_size, core.settings.vfx_texture_size)
+    let layer_bytes = size.to_u64() * size.to_u64() * 4
+    assert size.popcount() == 1 && library.books.len() <= MAX_BOOKS
+    let (form, slots, levels): (LayerForm, LayerSlots, Option<u32>) = match library.layers {
+        .Rgba8(texels) => {
+            assert texels.len() % layer_bytes == 0
+            (rgba8_form(size, most), LayerSlots.whole((texels.len() / layer_bytes).to_u32()), .None)
+        }
+        .Bc7 { chains, levels } => {
+            let chain = bc7_chain_bytes(size, levels)
+            assert chains.len() % chain == 0
+            (bc7_form(size, levels, most), LayerSlots.whole((chains.len() / chain).to_u32()), .Some(levels))
+        }
+        .Resident { count, bc7: .None } => (rgba8_form(size, most), LayerSlots.empty(count, true), .None)
+        // (A compressed array cannot be copied where WebGL2 reads texels only through a framebuffer.)
+        .Resident { count, bc7: .Some(levels) } =>
+            (bc7_form(size, levels, most), LayerSlots.empty(count, core.is_high()), .Some(levels))
+    }
+    for book in library.books {
+        assert book.layer + 1 < slots.count() && book.frames >= 1 && book.frames <= book.cols * book.rows
+    }
+    assert !form.bc7 || core.gpu.has(.TextureCompressionBc)
+    core.gpu.destroy_texture(v.layers.texture)
+    core.gpu.destroy_texture(v.ramps.texture)
+    v.form = form
+    v.layers = layer_array(mut core, form, slots.capacity())
+    v.ramps = ramp_texture(mut core, library.ramps)
+    v.kept = KeptLibrary {
+        size, count: slots.count(), levels, books: library.books.to_vec(), ramps: library.ramps.to_vec()
+    }
+    match library.layers {
+        .Rgba8(texels) => for i in 0..slots.count() {
+            v.write_rgba8(mut core, i, texels[i.to_u64() * layer_bytes..(i + 1).to_u64() * layer_bytes])
+        }
+        .Bc7 { chains, levels } => {
+            let chain = bc7_chain_bytes(size, levels)
+            for i in 0..slots.count() {
+                v.write_bc7(mut core, i, chains[i.to_u64() * chain..(i + 1).to_u64() * chain])
+            }
+        }
+        .Resident { .. } => {}
+    }
+    v.slots = slots
+    v.write_tables(mut core)
+    v.bind_again(mut core)
+}
+
+priv fn bc7_chain_bytes(size: u32, levels: u32) -> u64 {
+    let bytes: u64 = 0
+    for level in 0..levels { bytes += bc7_level_bytes(size, level) }
+    bytes
+}
+
+/// Uploads the library a renderer whose device is gone held, none of its layers in: they were not kept, and are
+/// written in again as they are wanted, as BC7 where this device decodes it too.
+pub fn VfxStore.take_over(mut v: VfxStore, mut core: Core, lost: VfxStore) {
+    let kept = lost.kept
+    if kept.count == 0 && kept.ramps.is_empty() { return }
+    let bc7: Option<u32> = if core.gpu.has(.TextureCompressionBc) { kept.levels } else { .None }
+    v.upload(mut core, VfxLibrary {
+        size: kept.size, layers: .Resident { count: kept.count, bc7 }, books: kept.books, ramps: kept.ramps
+    })
+}
+
+/// Writes `layer` in, in the form the library was uploaded in: into the slot it has, else the lowest free one, the
+/// array grown first when none is free. What draws from it shows from the next frame.
+pub fn VfxStore.write_layer(mut v: VfxStore, mut core: Core, layer: u32, data: VfxLayer) {
+    let was_in = v.slots.slot(layer) != .None
+    let (slot, moved) = v.slots.place(layer)
+    if moved is .Some(moved) { v.move_layers(mut core, moved) }
+    match data {
+        .Rgba8(texels) => v.write_rgba8(mut core, slot, texels)
+        .Bc7(chain) => v.write_bc7(mut core, slot, chain)
+    }
+    if !was_in { v.write_tables(mut core) }
+}
+
+/// Lets go of `layer` (nothing if it is not in): what draws from it draws clear, its slot is the next layer's, and
+/// the array shrinks when two thirds of it stand empty.
+pub fn VfxStore.release_layer(mut v: VfxStore, mut core: Core, layer: u32) {
+    if v.slots.slot(layer) == .None { return }
+    if v.slots.release(layer) is .Some(moved) { v.move_layers(mut core, moved) }
+    v.write_tables(mut core)
+}
+
+/// Shows `materials` this frame, the first `MAX_VFX_MATERIALS` of them: written only when they changed.
+pub fn VfxStore.show(mut v: VfxStore, mut core: Core, materials: [VfxMaterial]) {
+    let shown = materials[0..std.num.min(materials.len(), MAX_VFX_MATERIALS)]
+    if shown.len() == 0 || v.materials[0..std.num.min(v.materials.len(), shown.len())] == shown { return }
+    v.materials.clear()
+    for m in shown { v.materials.push(m) }
+    v.write_tables(mut core)
+}
+
+/// An RGBA8 layer into `slot`, cut down and mipmapped here.
+priv fn VfxStore.write_rgba8(v: VfxStore, mut core: Core, slot: u32, layer: [u8]) {
+    let form = v.form
+    assert !form.bc7 && layer.len() == form.size.to_u64() * form.size.to_u64() * 4
+    let level: Vec<u8> = []
+    for step in 0..form.skip + form.mips {
+        let side = form.size >> step
+        if step == 1 { level = layer.to_vec() }
+        if step > 0 { halve(mut level, side * 2) }
+        if step >= form.skip {
+            let at: ig.gpu.TextureAt = .{ texture: v.layers.texture, mip: step - form.skip, layer: slot }
+            core.write_texture(at, if step == 0 { layer } else { level.view_of() }, .{}, .{ width: side, height: side })
+        }
+    }
+}
+
+/// A BC7 layer's mip chain into `slot`, level 0 first.
+priv fn VfxStore.write_bc7(v: VfxStore, mut core: Core, slot: u32, chain: [u8]) {
+    let form = v.form
+    assert form.bc7 && chain.len() == bc7_chain_bytes(form.size, v.kept.levels ?? 0)
+    let at = bc7_chain_bytes(form.size, form.skip)
+    for mip in 0..form.mips {
+        let side = form.size >> (form.skip + mip)
+        let end = at + bc7_level_bytes(form.size, form.skip + mip)
+        let to: ig.gpu.TextureAt = .{ texture: v.layers.texture, mip, layer: slot }
+        core.write_texture(to, chain[at..end], .{}, .{ width: side, height: side })
+        at = end
+    }
+}
+
+/// The array made anew as `moved` says: the slots it keeps are copied over on the GPU and the old one destroyed once
+/// the copies have run. (What was written to the old array before is part of what is copied.)
+priv fn VfxStore.move_layers(mut v: VfxStore, mut core: Core, moved: SlotsMoved) {
+    let layers = layer_array(mut core, v.form, moved.capacity)
+    let encoder = core.gpu.encoder("vfx layers moved")
+    for run in moved.runs {
+        for mip in 0..v.form.mips {
+            let side = v.form.size >> (v.form.skip + mip)
+            let whole = if v.form.bc7 { div_up(side, 4) * 4 } else { side }
+            encoder.copy_texture(
+                .{ texture: v.layers.texture, mip, layer: run.from }, .{ texture: layers.texture, mip, layer: run.to }
+                .{ width: whole, height: whole, layers: run.count }
+            )
+        }
+    }
+    core.gpu.submit(move encoder)
+    core.gpu.destroy_texture(v.layers.texture)
+    v.layers = layers
+    v.bind_again(mut core)
+}
+
+/// The tables made to name the slots the layers are in now, sent where they changed.
+priv fn VfxStore.write_tables(mut v: VfxStore, mut core: Core) {
+    let to = v.tables.stage(TABLES_BYTES)
+    for i in 0..v.kept.books.len() {
+        let b = v.kept.books[i]
+        let flags: f32 = (if b.looped { 1.0 } else { 0.0 }) + (if b.liquid { 2.0 } else { 0.0 })
+        let _ = ig.gpu.put_all([
+            vec4(b.cols.to_f32(), b.rows.to_f32(), b.frames.to_f32(), b.motion_scale)
+            vec4(b.pivot.x, b.pivot.y, slot_named(v.slots, b.layer), flags)
+            vec4(slot_named(v.slots, b.layer + 1), 0.0, 0.0, 0.0)
+        ], mut to, i * BOOK_BYTES)
+    }
+    for i in 0..v.materials.len() {
+        let m = v.materials[i]
+        let at = TABLES_BOOKS + i * MATERIAL_BYTES
+        let _ = ig.gpu.Packed.put(m, mut to, at)
+        let second = if m.second is .Some(second) { second.layer } else { m.layer }
+        let _ = ig.gpu.Packed.put(slot_named(v.slots, m.layer), mut to, at)
+        let _ = ig.gpu.Packed.put(slot_named(v.slots, second), mut to, at + 24)
+    }
+    v.tables.send(mut core, 0, TABLES_BYTES)
+}
+
+/// `layer`'s slot as the tables name it.
+priv fn slot_named(slots: LayerSlots, layer: u32) -> f32 {
+    if slots.slot(layer) is .Some(slot) { slot.to_f32() } else { NO_SLOT }
+}
+
+priv fn VfxStore.bind_again(mut v: VfxStore, mut core: Core) {
+    core.gpu.release(v.group)
+    v.group = vfx_group(mut core, v.layers, v.ramps, v.sampler, v.tables)
+}
+
+pub fn VfxStore.walk(v: VfxStore, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    walk.texture(gpu, .Tables, v.layers.texture)
+    walk.texture(gpu, .Tables, v.ramps.texture)
+    walk.buffer(gpu, .Tables, v.tables.buffer)
+}
+
+priv fn vfx_group(
+    mut core: Core, layers: Tex, ramps: Tex, sampler: ig.gpu.Sampler, tables: UniformBuffer,
+) -> ig.gpu.BindGroup {
+    core.group("vfx", .Vfx, [layers.at(0), sampler_of(1, sampler), ramps.at(2), buffer_at(3, tables.buffer)])
+}
+
+/// An array of `slots` layers held as `form`.
+priv fn layer_array(mut core: Core, form: LayerForm, slots: u32) -> Tex {
+    let side = form.size >> form.skip
+    let texture = core.gpu.create_texture(.{
+        label: "vfx layers", width: side, height: side, layers: std.num.max(slots, 1), mips: form.mips
+        format: if form.bc7 { .Bc7RgbaUnorm } else { .Rgba8Unorm }
+        // Copied out of when the array grows or shrinks.
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST | ig.gpu.TextureUsage.COPY_SRC
+    })
+    Tex { texture, view: core.gpu.create_view_of(texture, .{ dimension: .Some(.D2Array) }) }
+}
+
+/// `ramps` as rows of a texture; without any, one of no light.
+priv fn ramp_texture(mut core: Core, ramps: [Ramp]) -> Tex {
+    let rows = std.num.max(ramps.len(), 1)
+    let width = RAMP_WIDTH.to_u32()
+    let texture = core.gpu.create_texture(.{
+        label: "vfx ramps", width, height: rows.to_u32(), format: .Rgba16Float
+        usage: ig.gpu.TextureUsage.TEXTURE_BINDING | ig.gpu.TextureUsage.COPY_DST
+    })
+    let halves: Vec<u8> = Vec.with_capacity(rows * RAMP_WIDTH * 8)
+    for ramp in ramps {
+        for c in ramp.colors { for value in [c.x, c.y, c.z, c.w] { halves.push_u16_le(ramp_half(value)) } }
+    }
+    halves.resize_u8(rows * RAMP_WIDTH * 8, 0)
+    core.write_texture(.{ texture }, halves, .{}, .{ width, height: rows.to_u32() })
+    Tex { texture, view: core.gpu.create_view(texture) }
+}
+
+/// `value` as a half float: held to the finite ones, to the nearest, ties away from zero.
+priv fn ramp_half(value: f32) -> u16 {
+    let bits = value.clamp(-65504.0, 65504.0).to_bits()
+    let sign = bits >> 16 & 0x8000
+    let magnitude = bits & 0x7fff_ffff
+    let half = if magnitude >= 0x3880_0000 {
+        (magnitude - 0x3800_0000 + 0x1000) >> 13
+    } else if magnitude < 0x3300_0000 {
+        0
+    } else {
+        (((magnitude & 0x7f_ffff | 0x80_0000) >> (113 - (magnitude >> 23))) + 0x1000) >> 13
+    }
+    (sign | half).to_u16()
+}
+
+/// Every channel of an RGBA8 texel, two by two in a word.
+priv const EVEN_BYTES: u32 = 0x00ff_00ff
+
+/// An RGBA8 square of side `side` halved in place: each texel the mean of four, rounded.
+priv fn halve(mut level: Vec<u8>, side: u32) {
+    let row = side.to_u64() * 4
+    let to: u64 = 0
+    for y in 0..side.to_u64() / 2 {
+        for x in 0..side.to_u64() / 2 {
+            let at = y * 2 * row + x * 8
+            let even: u32 = 0x0002_0002
+            let odd: u32 = 0x0002_0002
+            for from in [at, at + 4, at + row, at + row + 4] {
+                let texel = std.bytes.load_u32_le(level, from)
+                even += texel & EVEN_BYTES
+                odd += texel >> 8 & EVEN_BYTES
+            }
+            level.put_u32_le(to, even >> 2 & EVEN_BYTES | (odd >> 2 & EVEN_BYTES) << 8)
+            to += 4
+        }
+    }
+    level.truncate(to)
+}

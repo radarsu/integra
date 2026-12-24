@@ -1,0 +1,208 @@
+/// Deterministic spatial queries over plain geometry. No game components or visibility policy.
+///
+/// Solids that stand ([[HullIndex]]: hulls, lines through them, what a region reaches), boxes that
+/// move ([[BodyIndex]]: what a region, a radius or a swept box reaches, kept as they move), planar
+/// candidate buckets ([[Grid]]), what a strike's shape reaches ([[Targets]]), lines of sight
+/// ([[Sight]]) and where a body was ([[History]]). Every query answers in a fixed order (ascending
+/// slots, keys or insertion order), the same on every target, and allocates nothing once the
+/// caller's lists are warm.
+///
+/// Here: a straight line as the clear-line tests take it ([[Segment]]), and boxes, cylinders and
+/// rays meeting one another.
+namespace ig.spatial
+
+/// A straight line from one point to another: set up once, then asked of any number of hulls
+/// ([[Segment.crosses]], [[HullIndex.clear]]). Every line through solids (sight, a blow's reach, a
+/// climber's way round a corner) is this one test; two rules, each the caller's to choose, say what
+/// counts:
+///
+/// - **Its ends** (`margin`, metres): what it passes through within `margin` of either end does not
+///   count, so an eye or a target touching a surface is not behind it. A segment no longer than its
+///   two margins passes through nothing.
+/// - **Grazing** (`graze`, metres): a hull it passes through for less than `graze` of its length it
+///   only grazes (it touches an edge or a corner, or clips it by a hair), and that does not count
+///   either. At 0 every crossing counts, even one that only touches an edge.
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub from: ig.math.Vec3
+    pub to: ig.math.Vec3
+    /// From `from` towards `to`, unit length (zero when `empty`).
+    dir: ig.math.Vec3
+    /// What counts lies between these distances from `from` along `dir`.
+    start: f32
+    end: f32
+    graze: f32
+    /// Its box, grown so that rounding never leaves out a hull it crosses: no hull whose box does
+    /// not overlap it is ever crossed, so an index asked for what overlaps it misses nothing.
+    pub reach: ig.math.Aabb
+    /// No longer than its two margins: it crosses nothing.
+    empty: bool
+}
+
+/// The furthest any coordinate of two points is from 0: what rounding margins scale with.
+@inline
+priv fn far(a: ig.math.Vec3, b: ig.math.Vec3) -> f32 {
+    a.x.abs().max(a.y.abs()).max(a.z.abs()).max(b.x.abs()).max(b.y.abs()).max(b.z.abs())
+}
+
+/// The line from `from` to `to`, its ends' `margin` and its `graze` not counting (see [[Segment]]).
+pub fn Segment.new(from: ig.math.Vec3, to: ig.math.Vec3, margin: f32, graze: f32) -> Segment {
+    let delta = to.sub(from)
+    let length = delta.length()
+    let empty = length <= 2.0 * margin.max(0.0)
+    let dir = if empty { ig.math.Vec3.ZERO } else { delta.scale(1.0 / length) }
+    // Rounding moves where a point of the line is computed by a few units in the last place of its
+    // largest coordinate: the box is grown by many times that.
+    let pad = ig.math.Vec3.splat(1e-4 + far(from, to) * 1e-6)
+    let reach = ig.math.Aabb { min: from.min(to).sub(pad), max: from.max(to).add(pad) }
+    Segment { from, to, dir, start: margin, end: length - margin, graze: graze.max(0.0), reach, empty }
+}
+
+/// Whether it passes through `hull`, as its ends and grazing say.
+@inline
+pub fn Segment.crosses(line: Segment, hull: Hull) -> bool {
+    if line.empty || !hull.bounds.overlaps(line.reach) { return false }
+    let interval = if hull.is_box() { hull.bounds.ray(line.from, line.dir) } else { hull.ray(line.from, line.dir) }
+    let .Some((enter, exit)) = interval else { return false }
+    enter < line.end && exit > line.start && exit - enter >= line.graze
+}
+
+/// Whether it passes through none of `hulls` (each tested: [[HullIndex.clear]] asks an index).
+pub fn Segment.clear_of(line: Segment, hulls: [Hull]) -> bool {
+    for h in hulls {
+        if line.crosses(h) { return false }
+    }
+    true
+}
+
+/// `b` grown by `half` either way.
+@inline
+priv fn grown(b: ig.math.Aabb, half: ig.math.Vec3) -> ig.math.Aabb {
+    ig.math.Aabb { min: b.min.sub(half), max: b.max.add(half) }
+}
+
+/// Whether two boxes meet: touching counts, where [[ig.math.Aabb.overlaps]] wants more.
+@inline
+pub fn meets(a: ig.math.Aabb, b: ig.math.Aabb) -> bool {
+    (a.min.x <= b.max.x) && (a.max.x >= b.min.x) && (a.min.y <= b.max.y) && (a.max.y >= b.min.y) && (a.min.z <= b.max.z) && (a.max.z >= b.min.z)
+}
+
+/// First contact fraction of a moving box with another box moving by `other_motion`. The fraction
+/// is within this step, 0..=1; an initial overlap returns zero.
+@inline
+pub fn sweep(
+    from: ig.math.Vec3,
+    to: ig.math.Vec3,
+    half: ig.math.Vec3,
+    bounds: ig.math.Aabb,
+    other_motion: ig.math.Vec3,
+) -> Option<f32> {
+    grown(bounds, half).ray_step(from, to.sub(from).sub(other_motion))
+}
+
+/// Contact point on a box and its outward face normal, for a box moving along a segment.
+@inline
+pub fn entry_face(
+    b: ig.math.Aabb,
+    from: ig.math.Vec3,
+    to: ig.math.Vec3,
+    half: ig.math.Vec3,
+) -> Option<(ig.math.Vec3, ig.math.Vec3)> {
+    let box = grown(b, half)
+    let dir = to.sub(from)
+    if (dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0) || step_outside(box, from, dir) { return .None }
+    let t = box.ray_step(from, dir)?
+    // Face selection uses f32 plane times even though the hit interval uses f64. The comparisons
+    // keep the first axis on a tie and ignore parallel and NaN lanes.
+    let x = plane_time(box.min.x, box.max.x, from.x, dir.x)
+    let y = plane_time(box.min.y, box.max.y, from.y, dir.y)
+    let z = plane_time(box.min.z, box.max.z, from.z, dir.z)
+    let axis: u64 = if z > x.max(y) { 2 } else if y > x { 1 } else { 0 }
+    let normal = ig.math.Vec3.ZERO.with_axis(axis, if dir.axis(axis) > 0.0 { -1.0 } else { 1.0 })
+    // On the box itself: the shot's centre less its half size along the normal.
+    let at = b.closest_point(from.add_scaled(dir, t).sub(normal.scale(half.axis(axis))))
+    .Some((at, normal))
+}
+
+/// When a ray enters one slab, `-∞` along it.
+@inline
+priv fn plane_time(min: f32, max: f32, origin: f32, d: f32) -> f32 {
+    if d == 0.0 { return std.f32.NEG_INFINITY }
+    ((if d > 0.0 { min } else { max } - origin) / d).max(std.f32.NEG_INFINITY)
+}
+
+/// Whether one axis alone keeps a step off the box: a cheap miss before the exact interval. The step
+/// is taken twice as long, so strict comparisons against representable planes are conservative even
+/// when the extended end rounds; both ends are tested against both planes, so reversed bounds still
+/// follow the precise interval's rules.
+@inline
+priv fn step_outside(b: ig.math.Aabb, from: ig.math.Vec3, dir: ig.math.Vec3) -> bool {
+    let origin = across4(from)
+    let d = across4(dir)
+    let min = across4(b.min)
+    let max = across4(b.max)
+    let extended = origin + (d + d)
+    let lo = std.simd.f32x4.min(origin, extended)
+    let hi = std.simd.f32x4.max(origin, extended)
+    // Off by an infinite way, or by what is no number, is left to the interval.
+    let finite = std.simd.f32x4.abs(d) < std.simd.f32x4.splat(std.f32.INFINITY)
+    ((((lo > min) & (lo > max)) | ((hi < min) & (hi < max))) & finite).bitmask() & 7 != 0
+}
+@inline(always) priv fn across4(v: ig.math.Vec3) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, 0.0]) }
+
+/// `p` kept to `lo..hi`; reversed or NaN bounds answer something defined, and a NaN `p` fails what
+/// it is compared in.
+@inline
+priv fn held(p: f32, lo: f32, hi: f32) -> f32 {
+    let q = if p > lo { p } else { lo }
+    if q < hi { q } else { hi }
+}
+
+/// Whether a vertical cylinder overlaps a box. Touching faces do not overlap.
+@inline
+pub fn cylinder_overlaps(b: ig.math.Aabb, x: f32, z: f32, radius: f32, bottom: f32, top: f32) -> bool {
+    if top <= b.min.y || bottom >= b.max.y { return false }
+    let dx = held(x, b.min.x, b.max.x) - x
+    let dz = held(z, b.min.z, b.max.z) - z
+    dx * dx + dz * dz < radius * radius
+}
+
+/// Where the ray `from + t·dir` first enters an upright cylinder of `radius` and `height` standing at
+/// `base` (its foot's centre), `t` not negative: `t` and the outward normal there (out of its round
+/// side, its top or its foot). None if it misses, or starts inside it (it passes out of one it starts
+/// in).
+pub fn ray_cylinder(
+    from: ig.math.Vec3,
+    dir: ig.math.Vec3,
+    base: ig.math.Vec3,
+    radius: f32,
+    height: f32,
+) -> Option<(f32, ig.math.Vec3)> {
+    let ox = from.x - base.x
+    let oz = from.z - base.z
+    let top = base.y + height
+    if ox * ox + oz * oz <= radius * radius && from.y >= base.y && from.y <= top { return .None }
+    let first: Option<(f32, ig.math.Vec3)> = .None
+    // Through its round side.
+    let a = dir.x * dir.x + dir.z * dir.z
+    let b = ox * dir.x + oz * dir.z
+    let disc = b * b - a * (ox * ox + oz * oz - radius * radius)
+    if a > 1e-8 && disc >= 0.0 {
+        let t = (-b - disc.sqrt()) / a
+        let y = from.y + dir.y * t
+        if t >= 0.0 && base.y <= y && y <= top {
+            let out = from.add_scaled(dir, t).sub(base).horizontal()
+            first = .Some((t, out.normalize_or_zero()))
+        }
+    }
+    // Through its top (or its foot, from under it).
+    if dir.y.abs() > 1e-6 {
+        let down = dir.y < 0.0
+        let t = (if down { top } else { base.y } - from.y) / dir.y
+        let p = from.add_scaled(dir, t).sub(base)
+        if t >= 0.0 && p.x * p.x + p.z * p.z <= radius * radius && !(first is .Some((side, _)) && side <= t) {
+            first = .Some((t, if down { ig.math.Vec3.UP } else { ig.math.Vec3.UP.neg() }))
+        }
+    }
+    first
+}

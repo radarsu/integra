@@ -288,6 +288,33 @@ fn a_textured_mesh_is_drawn_in_its_maps_and_baked_with_them() {
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
 
+/// A scan in clear air (no shadow, fog, cloud or weather: `SceneUniform::clear_surface`) is drawn
+/// over its own depth where that is drawn first (`Settings::depth_first`), not hidden by it: the
+/// picture is the one drawn without.
+#[test]
+fn a_scan_in_clear_air_is_drawn_over_its_own_depth() {
+    for packed_vertices in [false, true] {
+        let [first, plain] = [true, false].map(|depth_first| {
+            let settings =
+                Settings { image_samples: 1, depth_first, packed_vertices, ..all_off(Settings::default()) };
+            let Ok(mut renderer) = pollster::block_on(Renderer::headless(64, 64, settings)) else { return None };
+            renderer.capture_errors();
+            let (mesh, _) = textured_cube(&mut renderer, [200, 120, 90]);
+            let set = renderer.upload_mesh_instances(mesh, &[placed(0.0, 1.0, 0.0), placed(1.2, 1.0, -0.4)]);
+            let batches = [MeshBatch::Retained(set)];
+            let scene = Frame { meshes: &batches, lighting: Lighting::studio(), ..frame(&[]) };
+            let image = renderer.render_image(&scene).expect("draws");
+            assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+            let empty = renderer.render_image(&Frame { meshes: &[], ..scene }).expect("draws");
+            Some((image, empty))
+        });
+        let (Some((first, empty)), Some((plain, _))) = (first, plain) else { return eprintln!("skipped: no adapter") };
+        assert!(mean_difference(&plain, &empty) > 5.0, "the scans are in the picture");
+        let most = first.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(most <= Some(1), "packed {packed_vertices}: drawn depth first, the scans differ by up to {most:?}");
+    }
+}
+
 /// A textured mesh samples its maps as glTF lays them out: texture coordinate `v` 0 at the
 /// image's first row (a scan drawn upside down in its maps reads as noise).
 #[test]
@@ -393,6 +420,46 @@ fn an_lod_set_draws_what_sets_sorted_by_hand_draw() {
             }
         }
         renderer.remove_mesh_instances(set);
+    }
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// An LOD set given other levels (`Renderer::set_lods`) is culled with its new meshes' sphere, on
+/// the CPU and on the GPU: what a set made with them draws.
+#[test]
+fn an_lod_set_is_culled_with_its_new_levels_meshes() {
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    // The same cube, round its instance's origin and thirty metres to its side.
+    let mut cube = |x: f32| {
+        let data = mesh::cube();
+        let vertices: Vec<MeshVertex> = data
+            .vertices
+            .iter()
+            .map(|v| MeshVertex::new([v.position[0] + x, v.position[1], v.position[2]], v.normal, [0.8, 0.3, 0.1]))
+            .collect();
+        let indices: Vec<u32> = data.indices.iter().map(|&i| i as u32).collect();
+        renderer.upload_mesh(&vertices, &indices, Shading::Bark)
+    };
+    let (round, aside) = (cube(0.0), cube(30.0));
+    let levels = |mesh| Lods::new(vec![Level::new(vec![mesh], 60.0)]);
+    for count in [4usize, crate::static_mesh::lods::LOD_GPU_MIN + 40] {
+        // Their origins out of view to the left, the aside cubes in the middle of the picture.
+        let instances: Vec<MeshInstance> =
+            (0..count).map(|i| placed(-30.6 + (i % 4) as f32 * 0.4, 1.0, -((i / 4) as f32) * 0.2)).collect();
+        let picture = |renderer: &mut Renderer, set| {
+            renderer.render_image(&Frame { meshes: &[MeshBatch::Retained(set)], ..frame(&[]) }).expect("draws")
+        };
+        let set = renderer.upload_lod_instances(&levels(round), &instances);
+        let nothing = picture(renderer, set);
+        renderer.set_lods(set, &levels(aside));
+        let changed = picture(renderer, set);
+        let made = renderer.upload_lod_instances(&levels(aside), &instances);
+        let made = picture(renderer, made);
+        assert!(mean_difference(&made, &nothing) > 1.0, "{count}: the cubes are in the picture");
+        let differ = mean_difference(&changed, &made);
+        assert!(differ < 0.05, "{count}: culled with the sphere of the levels it had: {differ}");
     }
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }

@@ -17,6 +17,11 @@ pub(crate) struct Gl {
 #[cfg(target_arch = "wasm32")]
 impl Gl {
     pub(crate) fn new(webgl: web_sys::WebGl2RenderingContext) -> Self {
+        // An extension does nothing until it is asked for. glow asks for the ones it has calls of;
+        // these, which `caps` reports formats from, it only lists.
+        for name in ["EXT_texture_norm16", "EXT_render_snorm"] {
+            let _ = webgl.get_extension(name);
+        }
         Self { context: glow::Context::from_webgl2_context(webgl) }
     }
 

@@ -1,0 +1,287 @@
+/// What the passes draw into that is sized to the output and read by several parts, made only for the features
+/// that are on. What one part alone draws into (the water's copies, the history, the clouds) is that part's own,
+/// made when these are.
+namespace ig.render
+
+/// Levels of bloom, each half the size of the one before.
+pub const BLOOM_LEVELS: u64 = 6
+/// The prepass clears its view depth to this, metres: "nothing here" for ambient occlusion (past any far plane a
+/// camera is given, and within a half float's range).
+pub const FAR_DEPTH: f64 = 60000.0
+
+/// The half-resolution prepass: normals with the view depth, and its own depth.
+@derive(Copy)
+pub struct Prepass { color: Tex, depth: Tex }
+
+/// Ambient occlusion (and contact shadows) as sampled, then blurred, and what each pass reads.
+@derive(Copy)
+pub struct AoTargets { raw: Tex, blurred: Tex, sampling: ig.gpu.BindGroup, blurring: ig.gpu.BindGroup }
+
+/// A level of bloom on the way down, and what its pass reads.
+@derive(Copy)
+pub struct BloomLevel { target: Tex, size: Size, reads: ig.gpu.BindGroup }
+
+/// A still image's frames added up: this frame's display colour, and the sum, written from one to the other.
+@derive(Copy)
+pub struct Accumulation {
+    frame: Tex
+    sums: [Tex; 2]
+    /// Reads the frame and sum `i`, to write the other; reads sum `i`, to copy it out.
+    adding: [ig.gpu.BindGroup; 2]
+    copying: [ig.gpu.BindGroup; 2]
+}
+
+/// Depth of field's result, what makes it, and the composite that reads it.
+@derive(Copy)
+pub struct FocusTargets { target: Tex, reads: ig.gpu.BindGroup, composite: ig.gpu.BindGroup }
+
+/// The pictures a render scale goes through, display-encoded: the composite at the scene's size with its
+/// upscale's group, and the upscaled one with the sharpening's.
+@derive(Copy)
+pub struct Scaled { low: Tex, low_reads: ig.gpu.BindGroup, full: Tex, full_reads: ig.gpu.BindGroup }
+
+/// The world as it was before the interface went on, and the interface alone over nothing.
+@derive(Copy)
+pub struct Layers { world: Tex, interface: Tex }
+
+pub struct Targets {
+    /// The scene's size, and the output's: they differ under a render scale.
+    size: Size
+    output: Size
+    samples: u32
+    /// What the scene is drawn in.
+    format: ig.gpu.TextureFormat
+    msaa: Option<Tex> = .None
+    depth: Tex
+    hdr: Tex
+    prepass: Option<Prepass> = .None
+    ao: Option<AoTargets> = .None
+    bloom_down: Vec<BloomLevel>
+    bloom_up: Vec<BloomLevel>
+    accumulation: Option<Accumulation> = .None
+    focus: Option<FocusTargets> = .None
+    scaled: Option<Scaled> = .None
+    layers: Option<Layers> = .None
+    /// What the scene samples as ambient occlusion: a black texel nothing samples while there is none.
+    ao_view: ig.gpu.TextureView
+    /// Bloom as the composite adds it: the same texel while there is none.
+    bloom_view: ig.gpu.TextureView
+    composite: ig.gpu.BindGroup
+    /// The history resolves the scene (`temporal`): what follows reads that and not `hdr`.
+    temporal: bool
+    held: Held
+}
+
+/// The size a scene is drawn at for an output of `size`, under a render scale.
+pub fn render_size(size: Size, scale: f32, max_dimension: u32) -> Size {
+    if scale == 1.0 { return size }
+    let width = scaled_side(size.width, scale, max_dimension)
+    Size { width, height: scaled_side(size.height, scale, max_dimension) }
+}
+
+priv fn scaled_side(n: u32, scale: f32, max_dimension: u32) -> u32 {
+    std.num.clamp((n.to_f32() * scale).round().to_u32(), 1, max_dimension)
+}
+
+/// Group 0 of a pass of the post module: two pictures, the sampler, the block.
+pub fn post_group(
+    mut held: Held,
+    mut core: Core,
+    uniforms: Uniforms,
+    a: ig.gpu.TextureView,
+    b: ig.gpu.TextureView,
+) -> ig.gpu.BindGroup {
+    let sampler = sampler_of(2, core.samplers.linear)
+    held.group(mut core, "post", .Post, [view_at(0, a), view_at(1, b), sampler, buffer_at(3, uniforms.post.buffer)])
+}
+
+pub fn Targets.new(mut core: Core, uniforms: Uniforms, output: Size) -> Targets {
+    let held = Held {}
+    let s = core.settings
+    let high = core.is_high()
+    let samples = core.pipelines.samples()
+    let format = core.pipelines.scene_format()
+    let post: ig.gpu.TextureFormat = if core.caps.float { FLOAT_FORMAT } else { core.caps.hdr }
+    let size = render_size(output, s.render_scale, core.max_dimension)
+    let still = core.image && !s.flat
+    // Until a change of settings has built the single-sampled pipelines, the multisampling there is is drawn.
+    let temporal = s.temporal && samples == 1 && high && core.caps.float
+    let copied = (high && s.reflections != .Off) || s.distortion || temporal
+    // The water, the distortions, the soft sprites at half resolution, the volumes, the tags pass and the
+    // temporal resolve read the scene's depth.
+    let read = copied || s.halves() || s.vfx_volumes != .Off || s.tags
+    let copy = ig.gpu.TextureUsage.COPY_SRC
+
+    let msaa: Option<Tex> = if samples > 1 {
+        .Some(held.target(mut core, "msaa colour", size, format, 0, samples))
+    } else {
+        .None
+    }
+    let depth = held.texture(mut core, .{
+        label: "depth", width: std.num.max(size.width, 1), height: std.num.max(size.height, 1), samples
+        format: DEPTH_FORMAT
+        usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | if read { ig.gpu.TextureUsage.TEXTURE_BINDING } else { 0 }
+    })
+    let hdr = held.target(mut core, "hdr", size, format, if copied { copy } else { 0 })
+    let half = size.half()
+    let nothing = held.target(mut core, "stand-in", Size { width: 1, height: 1 }, .Rgba8Unorm)
+    let key = TargetKey.of(s)
+
+    let prepass: Option<Prepass> = if key.prepass || still {
+        .Some(Prepass {
+            color: held.target(mut core, "prepass", half, post)
+            depth: held.target(mut core, "prepass depth", half, DEPTH_FORMAT)
+        })
+    } else {
+        .None
+    }
+    let ao: Option<AoTargets> = .None
+    if key.ao && prepass is .Some(pre) {
+        let raw = held.target(mut core, "ao raw", half, post)
+        let blurred = held.target(mut core, "ao", half, post)
+        ao = .Some(AoTargets {
+            raw, blurred, sampling: post_group(mut held, mut core, uniforms, pre.color.view, pre.color.view)
+            blurring: post_group(mut held, mut core, uniforms, raw.view, raw.view)
+        })
+    }
+
+    // Under temporal anti-aliasing bloom spreads the resolved picture, at the output's size.
+    let bloom_down: Vec<BloomLevel> = []
+    let level = if temporal { output.half() } else { half }
+    while key.bloom && bloom_down.len() < BLOOM_LEVELS {
+        let source = if bloom_down.is_empty() { hdr } else { bloom_down[bloom_down.len() - 1].target }
+        bloom_down.push(.{
+            target: held.target(mut core, "bloom down", level, post), size: level
+            reads: post_group(mut held, mut core, uniforms, source.view, source.view)
+        })
+        if level.width < 8 || level.height < 8 { break }
+        level = level.half()
+    }
+    // Back up, each level laid over the one below it: made from the smallest, kept largest first.
+    let bloom_up: Vec<BloomLevel> = []
+    for back in 1..bloom_down.len() {
+        let i = bloom_down.len() - 1 - back
+        let coarser = if back == 1 { bloom_down[i + 1].target } else { bloom_up[back - 2].target }
+        bloom_up.push(.{
+            target: held.target(mut core, "bloom up", bloom_down[i].size, post), size: bloom_down[i].size
+            reads: post_group(mut held, mut core, uniforms, coarser.view, bloom_down[i].target.view)
+        })
+    }
+    bloom_up.reverse()
+    let bloom = if !bloom_up.is_empty() { bloom_up[0].target } else if !bloom_down.is_empty() {
+        bloom_down[0].target
+    } else {
+        nothing
+    }
+
+    // (Not on the Flat path, which has no float target: its stills are one sample.)
+    let accumulation: Option<Accumulation> = .None
+    if still && core.caps.float {
+        let frame = held.target(mut core, "image frame", size, FLOAT_FORMAT)
+        let one = held.target(mut core, "image sum", size, FLOAT_FORMAT)
+        let two = held.target(mut core, "image sum", size, FLOAT_FORMAT)
+        accumulation = .Some(Accumulation {
+            frame, sums: [one, two]
+            adding: [
+                post_group(mut held, mut core, uniforms, frame.view, one.view)
+                post_group(mut held, mut core, uniforms, frame.view, two.view)
+            ]
+            copying: [
+                post_group(mut held, mut core, uniforms, one.view, one.view)
+                post_group(mut held, mut core, uniforms, two.view, two.view)
+            ]
+        })
+    }
+    // Depth of field reads the prepass's depths.
+    let focus: Option<FocusTargets> = .None
+    if core.image && prepass is .Some(pre) {
+        let target = held.target(mut core, "depth of field", size, core.caps.hdr)
+        focus = .Some(FocusTargets {
+            target, reads: post_group(mut held, mut core, uniforms, hdr.view, pre.color.view)
+            composite: post_group(mut held, mut core, uniforms, target.view, bloom.view)
+        })
+    }
+    let scaled: Option<Scaled> = .None
+    if output != size && ((s.sharpen > 0.0 && !temporal) || still) {
+        let low = held.target(mut core, "scaled composite", size, SCALED_FORMAT)
+        let full = held.target(mut core, "upscaled", output, SCALED_FORMAT)
+        scaled = .Some(Scaled {
+            low, low_reads: post_group(mut held, mut core, uniforms, low.view, low.view)
+            full, full_reads: post_group(mut held, mut core, uniforms, full.view, full.view)
+        })
+    }
+    let layers: Option<Layers> = if core.image && s.layers {
+        let to = ig.gpu.TextureUsage.COPY_DST
+        .Some(Layers {
+            world: held.target(mut core, "world layer", output, IMAGE_FORMAT, copy | to)
+            interface: held.target(mut core, "ui layer", output, IMAGE_FORMAT, copy)
+        })
+    } else {
+        .None
+    }
+    Targets {
+        size, output, samples, format, msaa, depth, hdr, prepass, ao, bloom_down, bloom_up, accumulation, focus, scaled
+        layers, ao_view: if ao is .Some(ao) { ao.blurred.view } else { nothing.view }, bloom_view: bloom.view
+        composite: post_group(mut held, mut core, uniforms, hdr.view, bloom.view), temporal, held
+    }
+}
+
+/// Makes them anew for `output` and the settings and pipelines drawn with.
+pub fn Targets.remake(mut t: Targets, mut core: Core, uniforms: Uniforms, output: Size) {
+    t.held.release(mut core)
+    t = Targets.new(mut core, uniforms, output)
+}
+
+/// What the scene pass draws into, and what that is resolved to: `load` says what is there before, `keep` whether
+/// a later pass carries on from its samples.
+pub fn Targets.scene_color(
+    t: Targets, load: ig.gpu.Load, keep: bool = false, onto: Option<ig.gpu.TextureView> = .None,
+) -> ig.gpu.ColorAttachment {
+    let whole = onto ?? t.hdr.view
+    if t.msaa is .Some(msaa) {
+        .{ view: msaa.view, resolve: .Some(whole), load, store: keep }
+    } else {
+        .{ view: whole, load }
+    }
+}
+
+/// What the targets are made for: a change of any of it makes them anew. (`Switches.cloud_reuse` does too.)
+@derive(Copy, Eq)
+pub struct TargetKey {
+    flat: bool
+    msaa: bool
+    volumetrics: Volumetrics
+    reflections: Reflections
+    render_scale: f32
+    scaled: bool
+    prepass: bool
+    ao: bool
+    bloom: bool
+    shadows: bool
+    temporal: bool
+    distortion: bool
+    vfx_resolution: VfxResolution
+    volumes: bool
+    tags: bool
+    layers: bool
+}
+
+pub fn TargetKey.of(s: Settings) -> TargetKey {
+    TargetKey {
+        flat: s.flat, msaa: s.msaa, volumetrics: s.volumetrics, reflections: s.reflections, render_scale: s.render_scale
+        scaled: s.sharpen > 0.0 && !s.temporal
+        prepass: s.ambient_occlusion || s.contact_shadows || s.occlusion_culling
+        ao: s.ambient_occlusion || s.contact_shadows, bloom: s.bloom, shadows: s.shadows, temporal: s.temporal
+        distortion: s.distortion, vfx_resolution: s.vfx_resolution, volumes: s.vfx_volumes != .Off, tags: s.tags
+        layers: s.layers
+    }
+}
+
+/// A side of one cascade's tile in the sun's shadow atlas: a single texel while shadows are off.
+pub fn shadow_atlas_tile(s: Settings) -> u32 { if s.shadows { s.shadow_resolution } else { 1 } }
+
+/// A side of the shelter map: a single texel while the settings draw no weather, or until a frame's weather first
+/// needed it (`Weather.sheltered`), so a game that never sees rain never holds one. `lean`: WebGL2 in a browser.
+pub fn shelter_size(s: Settings, lean: bool, max_dimension: u32, needed: bool) -> u32 {
+    if s.weather > 0.0 && needed { std.num.min(if lean { 512 } else { 1024 }, max_dimension) } else { 1 }
+}

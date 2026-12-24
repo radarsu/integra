@@ -1,0 +1,330 @@
+/// Settings turned while a renderer runs: what each costs, what it leaves alone, what is compiled for it and when.
+/// `gpu-run --cpu -- blood test render/whole/settings_tests.blood`.
+namespace ig.render
+
+/// A renderer at `tier` with every optional feature off.
+priv fn bare(tier: Tier) -> Renderer
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs } fails { ig.gpu.Refused } {
+    let settings = Settings { lights: 0, ..all_off(small_settings()) }
+    Renderer.headless(.{ width: 64, height: 64 }, .{ settings, tier: .Some(tier) })?
+}
+
+/// Everything there is a setting for, on.
+priv fn rich() -> Settings {
+    Settings { weather: 1.0, hero_shadows: 1, tags: true, layers: true, ..small_settings() }
+}
+
+/// Nothing is held of what is off: no pipeline, no module and no text in one, nothing the scene binds, no target.
+priv fn holds_none_of_it(r: Renderer) needs { Shaders, std.r#test.Asserts } {
+    let off: [Pipe; 26] = [
+        .BoxShadow, .MeshShadow, .ModelShadow, .Ssao, .AoBlur, .BloomFirst, .BloomDown, .BloomUp, .StrandMain
+        .StrandShadow, .RainMain, .SnowMain, .WaterTrace, .CloudMarch, .Clouds, .SkyReused, .DistortSprites
+        .DistortApply, .SoftHalfDepth, .SoftHalfSprites, .SoftHalfComposite, .VfxVolume, .TagModels, .TagHair
+        .TagGuides, .Sharpen
+    ]
+    for pipe in off { std.r#test.assert_eq("$pipe while it is off", r.core.has(pipe), pipe is .Sharpen) }
+    let tier = r.core.caps.tier
+    let bound = Group.Scene.entries(tier, r.core.pipelines.variant())
+    // The sun's shadow maps, ambient occlusion, what shelters from the weather.
+    assert !bound.any(|e| e.binding == 2 || e.binding == 4 || e.binding == 6)
+    for made in r.core.pipelines.modules {
+        assert !(made.module is .Weather | .Clouds | .Tags | .TagsMsaa | .VfxDistortion | .VfxDistortionMsaa
+            | .VfxVolumes | .Skin)
+        // (The atmosphere's is made whole whatever is on: what needs the shadow maps is not in its groups.)
+        if made.module is .Air { continue }
+        let code = r.core.pipelines.library.assemble(made.module, tier, made.variant).code
+        for name in ["shadow_map", "ao_map", "shelter_map", "cloud_near", "look_table"] {
+            std.r#test.assert_eq("${made.module} has $name while it is off", code.contains(name), false)
+        }
+    }
+    let t = r.targets
+    assert t.msaa is .None && t.ao is .None && t.scaled is .None && t.layers is .None && !t.temporal
+    assert t.bloom_down.is_empty() && t.bloom_up.is_empty()
+    let l = r.light
+    assert l.water.targets is .None && l.clouds.targets is .None && l.lens.maps is .None && l.lens.group is .None
+    assert l.shadows.tile == 1 && l.shelter.size == 1 && l.probes.stats().volume_bytes == 0
+    if l.air.view is .Some(view) { assert view.making is .None }
+    let soft = r.overlays.targets
+    assert soft.half is .None && soft.bent is .None && soft.tags is .None && r.overlays.volumes.held.is_empty()
+    assert r.meshes.models.skinning.held() == (0, 0)
+    assert !r.profiler.timed()
+}
+
+/// Every feature on and off again leaves what was there before.
+priv fn off_costs_nothing(tier: Tier)
+    needs { ig.gpu.Driver, Shaders, std.sys.Env, std.sys.Fs, std.r#test.Asserts } fails { ig.gpu.Refused } {
+    let r = bare(tier)?
+    holds_none_of_it(r)
+    let shown = facing([])
+    let frame = shown.frame([])
+    r.draw(frame)
+    // (The first frame bakes the look table, once per grade.)
+    r.draw(frame)
+    let off = r.footprint()
+    assert pass_names(r.profiler.frame_stats()) == "scene composite"
+    let bare_settings = r.settings()
+    r.set_settings(rich())
+    r.draw(frame)
+    let on = r.footprint()
+    assert on.target_bytes > off.target_bytes && on.targets > off.targets && on.bindings > off.bindings
+    assert on.pipelines > off.pipelines && on.shader_bytes > off.shader_bytes
+    assert r.core.has(.Ssao) && r.core.has(.BoxShadow) && r.core.has(.RainMain)
+    assert r.targets.ao is .Some && !r.targets.bloom_down.is_empty() && r.targets.layers is .Some
+    let high = tier.is_high()
+    for (what, made) in [
+        ("the lens", r.light.lens.maps.is_some()), ("the probe volume", r.light.probes.stats().volume_bytes > 0)
+        ("distortion", r.core.has(.DistortSprites) && r.overlays.targets.bent.is_some())
+        ("volumes", r.core.has(.VfxVolume)), ("the tags", r.core.has(.TagModels) && r.overlays.targets.tags.is_some())
+    ] { std.r#test.assert_eq("$what at $tier", made, high) }
+    r.set_settings(bare_settings)
+    r.draw(frame)
+    let after = r.footprint()
+    std.r#test.assert_eq_str("what is held once all is off again", "$after", "$off")
+    holds_none_of_it(r)
+    assert pass_names(r.profiler.frame_stats()) == "scene composite"
+    close_small(move r)
+}
+
+test "features switched off cost nothing at High" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { off_costs_nothing(.High)? }
+}
+
+test "features switched off cost nothing at Fallback" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } { off_costs_nothing(.Fallback)? }
+}
+
+test "the number of cascades and how far lamps reach keep every target" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = small_with(32, small_settings())?
+        let first = r.settings()
+        let (scene, shadow) = (r.targets.hdr.texture, r.light.shadows.atlas.texture)
+        for settings in [Settings { cascades: 1, ..first }, Settings { lamp_distance: 30.0, ..first }, first] {
+            r.change_settings(settings)
+            assert r.compiling() == 0 && r.core.world_whole()
+            assert r.targets.hdr.texture == scene && r.light.shadows.atlas.texture == shadow
+        }
+        close_small(move r)
+    }
+}
+
+test "the flat path draws straight to the output" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = bare(.Fallback)?
+        let shown = facing(two_boxes())
+        let frame = shown.frame([])
+        r.draw(frame)
+        let full = r.read_image()?
+        r.set_settings(Settings { flat: true, ..r.settings() })
+        r.draw(frame)
+        assert pass_names(r.profiler.frame_stats()) == "scene"
+        assert mean_apart(r.read_image()?, full) < 12.0
+        // In the display's format, and nothing in floats.
+        assert r.targets.format == IMAGE_FORMAT
+        for texture in r.targets.held.textures {
+            let info = r.core.gpu.texture_info(texture) ?? continue
+            assert info.format != .Rgba16Float && info.format != .Rg11b10Ufloat
+        }
+        assert mean_apart(r.render_image(frame)?, full) < 12.0
+        r.set_settings(Settings { flat: false, ..r.settings() })
+        assert r.targets.format == r.core.caps.hdr
+        r.draw(frame)
+        assert same_picture(r.read_image()?, full)
+        close_small(move r)
+    }
+}
+
+test "the shelter map is made when rain first falls" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let settings = Settings { weather: 1.0, ..all_off(small_settings()) }
+        let r = Renderer.headless(.{ width: 32, height: 32 }, .{ settings, tier: .Some(.Fallback) })?
+        let shown = facing(two_boxes())
+        let clear = shown.frame([])
+        let held = r.gpu_memory().part(.Shadows)
+        r.draw(clear)
+        assert r.gpu_memory().part(.Shadows) == held
+        r.draw(Frame { weather: .{ rain: 0.6 }, ..clear })
+        assert pass_named(r.profiler.frame_stats(), "shelter").is_some()
+        let rained = r.gpu_memory().part(.Shadows)
+        assert rained.texture_bytes == held.texture_bytes + 1024 * 1024 * 4 - 4
+        r.draw(clear)
+        assert r.gpu_memory().part(.Shadows) == rained
+        r.set_settings(Settings { weather: 0.0, ..settings })
+        assert r.gpu_memory().part(.Shadows) == held
+        // Drawn again: at its size at once, some frame's weather having needed it.
+        r.set_settings(settings)
+        assert r.gpu_memory().part(.Shadows) == rained
+        r.draw(Frame { weather: .{ rain: 0.6 }, ..clear })
+        assert pass_named(r.profiler.frame_stats(), "shelter").is_some()
+        close_small(move r)
+    }
+}
+
+test "a mesh is counted while it is uploaded, and nothing of it after" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = bare(.High)?
+        let before = r.gpu_memory()
+        for of in std.Variants.values<GpuUse>() { assert "gpuuse.${of.name()}" == std.text.lower("$of") }
+        assert before.part(.Targets).texture_bytes > 0 && before.part(.Frame).buffer_bytes > 0
+        let (normal, color) = (ig.math.Vec3.UP, ig.math.Vec3.ONE)
+        let corners = [MeshVertex { position: .{ x, y: 0.0, z: x * x }, normal, color } for x in [0.0f32, 1.0, 2.0]]
+        let mesh = r.meshes.statics.upload(mut r.core, corners, [0, 1, 2], .Stone)
+        // (Three 16-bit indices, padded to a whole word.)
+        let held = r.gpu_memory()
+        std.r#test.assert_eq(
+            "the mesh's bytes", held.part(.Meshes).buffer_bytes - before.part(.Meshes).buffer_bytes, 3 * PACKED_VERTEX + 8
+        )
+        r.meshes.statics.remove(mut r.core, mesh)
+        assert r.gpu_memory() == before
+        close_small(move r)
+    }
+}
+
+test "a first frame compiles only what it draws with" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = bare(.High)?
+        assert r.footprint().pipelines == 0 && r.footprint().shader_modules == 0
+        let block = cube_of(ig.math.Vec3.splat(0.5))
+        let mesh = r.meshes.statics.upload(mut r.core, block.vertices, block.indices, .Plain)
+        let blue = ig.math.vec3(0.25, 0.5, 1.0)
+        let shown = SceneFrame { lighting: Lighting.studio(), ..facing([]) }
+        shown.lighting.sky = Sky { zenith: blue, horizon: blue, ground: blue, ..shown.lighting.sky }
+        shown.instances = [standing(ig.math.vec3(0.0, 1.0, 0.0), 1.0)]
+        shown.meshes = [.Transient { mesh, first: 0, count: 1 }]
+        let scene = shown.frame([])
+        r.draw(scene)
+        let first = r.footprint()
+        assert (first.pipelines, first.shader_modules) == (2, 2)
+        let plain = r.read_image()?
+        // A sky of more than one colour takes one pipeline more.
+        let red = Frame { ..scene }
+        red.lighting.sky.zenith = ig.math.vec3(1.0, 0.0, 0.0)
+        r.draw(red)
+        assert r.footprint().pipelines == first.pipelines + 1
+        assert !same_picture(r.read_image()?, plain)
+        r.draw(scene)
+        assert same_picture(r.read_image()?, plain)
+        close_small(move r)
+    }
+}
+
+test "what lights and clears a scene is the same once lamps may shine in it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = bare(.High)?
+        let shown = SceneFrame { lighting: Lighting.studio(), ..facing(two_boxes()) }
+        let block = cube_of(ig.math.Vec3.splat(0.5))
+        let mesh = r.meshes.statics.upload(mut r.core, block.vertices, block.indices, .Plain)
+        shown.instances = [standing(ig.math.vec3(1.4, 1.0, 0.0), 1.0)]
+        shown.meshes = [.Transient { mesh, first: 0, count: 1 }]
+        shown.lights = [.{
+            position: ig.math.vec3(0.0, 1.0, 2.0), radius: 5.0, color: ig.math.vec3(1.0, 0.1, 0.0), intensity: 10.0
+        }]
+        let lit = shown.frame([])
+        let unlit = Frame { effects: .None, ..lit }
+        r.draw(unlit)
+        let before = r.read_image()?
+        r.set_settings(Settings { lights: 4, ..r.settings() })
+        let glow: Vec<u8> = []
+        for _ in 0..2 {
+            r.draw(unlit)
+            assert same_picture(r.read_image()?, before)
+            r.draw(lit)
+            let picture = r.read_image()?
+            assert !same_picture(picture, before)
+            assert glow.is_empty() || same_picture(picture, glow)
+            glow = picture
+        }
+        close_small(move r)
+    }
+}
+
+test "a scene without lamps nor shadows is lit the same once either may be in it" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = bare(.High)?
+        let block = cube_of(ig.math.Vec3.splat(0.5))
+        let mesh = r.meshes.statics.upload(mut r.core, block.vertices, block.indices, .Plain)
+        let glossy = [MeshInstance { gloss: 0.9, ..standing(ig.math.vec3(x, 1.0, 0.0), 1.0) } for x in [-1.5f32, 1.5, 0.0]]
+        let set = r.meshes.statics.retain(mut r.core, mesh, glossy[0..2])
+        let shown = SceneFrame { lighting: Lighting.studio(), ..facing([]) }
+        shown.instances = [glossy[2]]
+        shown.meshes = [.Retained(set), .Transient { mesh, first: 0, count: 1 }]
+        // The fills light it and the sky is mirrored in it; the sun, whose shadow maps come and go, is out.
+        shown.lighting.sun.intensity = 0.0
+        let frame = shown.frame([])
+        r.draw(frame)
+        let before = r.read_image()?
+        let settings = r.settings()
+        let pipes: Vec<(Option<ig.gpu.RenderPipeline>, Option<ig.gpu.RenderPipeline>)> = []
+        for asked in [settings, Settings { shadows: true, ..settings }, Settings { lights: 4, ..settings }] {
+            r.set_settings(asked)
+            r.draw(frame)
+            assert same_picture(r.read_image()?, before)
+            let made = (r.core.pipe(.MeshClear), r.core.pipe(.MergedClear))
+            assert made.0 is .Some && made.1 is .Some && !pipes.any(|p| p.0 == made.0 || p.1 == made.1)
+            pipes.push(made)
+        }
+        close_small(move r)
+    }
+}
+
+test "a preview becomes the world while it goes on drawing" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let settings = Settings { weather: 1.0, ..all_off(small_settings()) }
+        let r = Renderer.headless(.{ width: 32, height: 32 }, .{ settings, world: false })?
+        let shown = facing(two_boxes())
+        let frame = shown.frame([])
+        let figure = r.core.pipe(.ModelMain)
+        let hair = r.core.pipe(.HairMain)
+        assert figure is .Some && hair is .Some
+        r.draw(frame)
+        assert !r.core.world_ready() && r.bake_impostor([]).is_none()
+        assert !r.core.has(.BuiltMain) && !r.core.has(.RainMain) && !r.core.has(.GuideMain)
+        assert r.prepare_world()
+        r.draw(frame)
+        // First the passes a first frame takes, then the rest, asked for once.
+        r.install()
+        assert r.core.world_ready() && !r.core.world_whole()
+        assert r.core.has(.BuiltMain) && !r.core.has(.RainMain) && !r.core.has(.GuideMain)
+        assert r.core.pipe(.ModelMain) == figure && r.core.pipe(.HairMain) == hair
+        r.draw(frame)
+        let built = r.core.pipe(.BuiltMain)
+        assert r.prepare_world() && !r.prepare_world()
+        r.install()
+        assert r.core.world_whole() && !r.prepare_world()
+        assert r.core.has(.RainMain) && r.core.has(.GuideMain)
+        assert r.core.pipe(.BuiltMain) == built && r.core.pipe(.ModelMain) == figure
+        r.draw(frame)
+        r.set_settings(Settings { msaa: true, ..settings })
+        r.set_settings(settings)
+        assert r.core.world_whole() && !r.prepare_world()
+        r.draw(frame)
+        close_small(move r)
+    }
+}
+
+test "shadings warmed while loading compile nothing when they come into view" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let r = bare(.High)?
+        let shown = facing([])
+        r.draw(shown.frame([]))
+        let empty = r.read_image()?
+        let before = r.footprint()
+        r.warm_shadings([])
+        assert r.footprint() == before
+        r.warm_shadings([.Bark, .Bark])
+        let warm = r.footprint()
+        assert warm.pipelines > before.pipelines && !r.baked.leaves
+        let block = cube_of(ig.math.Vec3.splat(0.5))
+        let mesh = r.meshes.statics.upload(mut r.core, block.vertices, block.indices, .Bark)
+        shown.instances = [standing(ig.math.vec3(0.0, 1.0, 0.0), 1.0)]
+        shown.meshes = [.Transient { mesh, first: 0, count: 1 }]
+        r.draw(shown.frame([]))
+        assert !same_picture(r.read_image()?, empty)
+        assert r.footprint() == warm && r.compiling() == 0
+        r.warm_shadings([.Bark])
+        assert r.footprint() == warm
+        // Foliage's leaf cards are drawn with it.
+        r.warm_shadings([.Foliage])
+        assert r.baked.leaves
+        close_small(move r)
+    }
+}

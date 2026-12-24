@@ -1,0 +1,281 @@
+/// Deterministic 2D noise: gradient noise on an integer-hashed lattice, and the fractal sums terrain is
+/// made of (fBm for rolling ground, ridged for mountain crests, billow for dunes and hummocks), with
+/// optional domain warping. Every field reads one point ([[Fractal.sample]]) or a row of them
+/// ([[Fractal.sample_many]]), eight at a time, to the same bits.
+namespace ig.terrain
+
+/// Which fractal sum a layer uses.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum NoiseKind {
+    /// Fractional Brownian motion: rolling hills, roughly -1..1.
+    Fbm
+    /// Ridged multifractal: sharp crests and valleys between them, 0..1.
+    Ridged
+    /// Folded fBm: rounded bumps, 0..1.
+    Billow
+}
+
+/// The diagonal unit gradients' coordinates.
+priv const D: f32 = 0.707106781186547524400844362104849039
+/// Eight unit gradients.
+priv const GRADIENTS: [ig.math.Vec2; 8] = [
+    ig.math.Vec2 { x: 1.0, y: 0.0 }, ig.math.Vec2 { x: -1.0, y: 0.0 },
+    ig.math.Vec2 { x: 0.0, y: 1.0 }, ig.math.Vec2 { x: 0.0, y: -1.0 },
+    ig.math.Vec2 { x: D, y: D }, ig.math.Vec2 { x: -D, y: D },
+    ig.math.Vec2 { x: D, y: -D }, ig.math.Vec2 { x: -D, y: -D },
+]
+
+@inline
+priv fn corner(hash: u32, dx: f32, dy: f32) -> f32 {
+    let g = GRADIENTS[(hash & 7).to_u64()]
+    g.x * dx + g.y * dy
+}
+
+/// Gradient noise of `seed` at a point: roughly in -1..1, smooth, and 0 on lattice points.
+@inline @overflow(wrap)
+pub fn gradient_noise(seed: u32, x: f32, y: f32) -> f32 {
+    let x0 = x.floor()
+    let y0 = y.floor()
+    let ix = x0.to_i32()
+    let iy = y0.to_i32()
+    let fx = x - x0
+    let fy = y - y0
+    let h0 = hash2_x(seed, ix)
+    let h1 = hash2_x(seed, ix + 1)
+    let n00 = corner(hash2_y(h0, iy), fx, fy)
+    let n10 = corner(hash2_y(h1, iy), fx - 1.0, fy)
+    let n01 = corner(hash2_y(h0, iy + 1), fx, fy - 1.0)
+    let n11 = corner(hash2_y(h1, iy + 1), fx - 1.0, fy - 1.0)
+    let u = fade(fx)
+    // Unit gradients peak at √½; scale so the range is about -1..1.
+    lerp(lerp(n00, n10, u), lerp(n01, n11, u), fade(fy)) * SQRT_2
+}
+
+/// Coordinates under this convert to integers and back exactly; past it, points go one by one.
+priv const LANES_LIMIT: f32 = 4194304.0
+
+@inline(always) priv fn bits(x: u32) -> simd<i32, 8> { std.simd.i32x8.splat(x.to_i32()) }
+
+/// [[hash2_x]] of eight lattice columns (arithmetic shifts, their sign bits masked off).
+@inline(always) @overflow(wrap)
+priv fn hash2_x8(seed: u32, x: simd<i32, 8>) -> simd<i32, 8> {
+    let h = (bits(seed + 0x9E37_79B9) ^ x) * bits(0x85EB_CA6B)
+    h ^ ((h >> 13) & bits(0x7_FFFF))
+}
+
+@inline(always) @overflow(wrap)
+priv fn hash2_y8(hx: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let h = (hx ^ y) * bits(0xC2B2_AE35)
+    let k = (h ^ ((h >> 16) & bits(0xFFFF))) * bits(0x27D4_EB2F)
+    k ^ ((k >> 15) & bits(0x1_FFFF))
+}
+
+/// The bits of eight floats.
+@inline(always)
+priv fn bits_of8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let bytes: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut bytes, 0)
+    std.simd.i32x8.load(bytes, 0)
+}
+
+/// `yes` in the lanes where bit `n` of `hash` is set (moved to the sign, which is what a blend reads), else `no`.
+@inline(always)
+priv fn pick8(hash: simd<i32, 8>, n: i32, yes: simd<f32, 8>, no: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select((hash << (31 - n)) < std.simd.i32x8.splat(0), yes, no)
+}
+
+/// [[corner]] of eight points, the gradients picked by blends: (±1, 0), (0, ±1) for a hash whose bit 2 is clear,
+/// (±D, ±D) above. `sx` and `sy` are `dx` and `dy` by D. (A zero may come out with the other sign, which the octaves'
+/// sum does not see.)
+@inline(always)
+priv fn corner8(
+    hash: simd<i32, 8>, dx: simd<f32, 8>, dy: simd<f32, 8>, sx: simd<f32, 8>, sy: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let slant = sx + pick8(hash ^ (hash << 1), 1, -sy, sy)
+    let way = pick8(hash, 2, slant, pick8(hash, 1, dy, dx))
+    pick8(hash, 0, -way, way)
+}
+
+/// The lattice cell of eight coordinates, and how far into it each lies. Adding 1.5·2²³ rounds to a whole number, which
+/// can then be read off the sum's bits; one down where that rounded up.
+@inline(always) @overflow(wrap)
+priv fn cell8(x: simd<f32, 8>) -> (simd<i32, 8>, simd<f32, 8>) {
+    let shift = all(12582912.0)
+    let nearest = (x + shift) - shift
+    let floor = nearest - std.simd.f32x8.select(nearest > x, all(1.0), all(0.0))
+    (bits_of8(floor + shift) - bits(0x4B40_0000), x - floor)
+}
+
+/// [[gradient_noise]] at eight points within [[LANES_LIMIT]].
+@inline(always) @overflow(wrap)
+priv fn gradient_noise8(seed: u32, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (ix, fx) = cell8(x)
+    let (iy, fy) = cell8(y)
+    let h0 = hash2_x8(seed, ix)
+    let h1 = hash2_x8(seed, ix + bits(1))
+    let iy1 = iy + bits(1)
+    let gx = fx - all(1.0)
+    let gy = fy - all(1.0)
+    let sx = fx * all(D)
+    let sy = fy * all(D)
+    let tx = gx * all(D)
+    let ty = gy * all(D)
+    let n00 = corner8(hash2_y8(h0, iy), fx, fy, sx, sy)
+    let n10 = corner8(hash2_y8(h1, iy), gx, fy, tx, sy)
+    let n01 = corner8(hash2_y8(h0, iy1), fx, gy, sx, ty)
+    let n11 = corner8(hash2_y8(h1, iy1), gx, gy, tx, ty)
+    let u = fade8(fx)
+    lerp8(lerp8(n00, n10, u), lerp8(n01, n11, u), fade8(fy)) * all(SQRT_2)
+}
+
+/// A fractal noise field: one [[NoiseKind]] summed over octaves, each octave with its own seed,
+/// rotated and offset so lattice artefacts of one octave do not line up with the next.
+@derive(Copy, Eq, Show)
+pub struct Fractal {
+    pub seed: u32
+    pub kind: NoiseKind = .Fbm
+    pub octaves: u32 = 5
+    /// Frequency multiplier per octave.
+    pub lacunarity: f32 = 2.0
+    /// Amplitude multiplier per octave.
+    pub gain: f32 = 0.5
+}
+
+pub fn Fractal.fbm(seed: u32, octaves: u32) -> Fractal { Fractal { seed, octaves } }
+
+/// Octaves summed: at least one, whatever the recipe says.
+@inline priv fn Fractal.count(f: Fractal) -> u32 { if f.octaves == 0 { 1 } else { f.octaves } }
+
+@inline priv fn Fractal.octave_seed(f: Fractal, octave: u32) -> u32 {
+    f.seed.wrapping_add(octave.wrapping_mul(0x9E37_79B9))
+}
+
+/// The field at `(x, y)` in noise units (one unit is the largest feature size).
+pub fn Fractal.sample(f: Fractal, x: f32, y: f32) -> f32 {
+    let px = x
+    let py = y
+    let amplitude: f32 = 1.0
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    // Ridged: each octave is weighted by the previous one, so detail gathers on the crests.
+    let weight: f32 = 1.0
+    for octave in 0..f.count() {
+        let n = gradient_noise(f.octave_seed(octave), px, py)
+        match f.kind {
+            .Fbm => sum += n * amplitude,
+            .Billow => sum += (n.abs() * 2.0 - 1.0) * amplitude,
+            .Ridged => {
+                let crest = 1.0 - n.abs()
+                let ridge = crest * crest * weight
+                weight = clamp01(ridge * 2.0)
+                sum += ridge * amplitude
+            }
+        }
+        norm += amplitude
+        amplitude *= f.gain
+        // Rotate by a fixed angle (≈36.87°, exact 3-4-5 constants), scale, and shift.
+        let rx = 0.8 * px - 0.6 * py
+        let ry = 0.6 * px + 0.8 * py
+        px = rx * f.lacunarity + 17.13
+        py = ry * f.lacunarity - 31.71
+    }
+    let value = sum / norm
+    if f.kind == .Billow { value * 0.5 + 0.5 } else { value }
+}
+
+/// [[Fractal.sample]] at eight points, and whether every octave stayed within [[LANES_LIMIT]] (if not, it is nothing).
+@inline
+priv fn Fractal.sample8(f: Fractal, x: simd<f32, 8>, y: simd<f32, 8>) -> (simd<f32, 8>, bool) {
+    let px = x
+    let py = y
+    let amplitude: f32 = 1.0
+    let norm: f32 = 0.0
+    let sum = all(0.0)
+    let weight = all(1.0)
+    for octave in 0..f.count() {
+        let near = (std.simd.f32x8.abs(px) < all(LANES_LIMIT)) & (std.simd.f32x8.abs(py) < all(LANES_LIMIT))
+        if !std.simd.boolx8.all(near) { return (sum, false) }
+        let n = gradient_noise8(f.octave_seed(octave), px, py)
+        let loud = all(amplitude)
+        match f.kind {
+            .Fbm => sum = sum + n * loud,
+            .Billow => sum = sum + (std.simd.f32x8.abs(n) * all(2.0) - all(1.0)) * loud,
+            .Ridged => {
+                let crest = all(1.0) - std.simd.f32x8.abs(n)
+                let ridge = crest * crest * weight
+                weight = min8(ridge * all(2.0), all(1.0))
+                sum = sum + ridge * loud
+            }
+        }
+        norm += amplitude
+        amplitude *= f.gain
+        let rx = all(0.8) * px - all(0.6) * py
+        let ry = all(0.6) * px + all(0.8) * py
+        px = rx * all(f.lacunarity) + all(17.13)
+        py = ry * all(f.lacunarity) - all(31.71)
+    }
+    let value = sum / all(norm)
+    (if f.kind == .Billow { value * all(0.5) + all(0.5) } else { value }, true)
+}
+
+/// [[Fractal.sample]] at every `(xs[k], ys[k])` into `out[k]`.
+pub fn Fractal.sample_many(f: Fractal, xs: [f32], ys: [f32], mut out: [f32]) {
+    let n = out.len()
+    let k: u64 = 0
+    while k + LANES <= n {
+        let (value, near) = f.sample8(load8(xs, k), load8(ys, k))
+        if !near { break }
+        store8(value, mut out, k)
+        k += LANES
+    }
+    while k < n {
+        out[k] = f.sample(xs[k], ys[k])
+        k += 1
+    }
+}
+
+/// Domain warp: displaces sample positions by two fBm fields, bending straight noise features into the
+/// meandering shapes of real ridges and shorelines.
+@derive(Copy, Eq, Show)
+pub struct Warp {
+    x: Fractal
+    y: Fractal
+    /// Feature size of the displacement, metres.
+    scale: f32
+    /// Largest displacement, metres.
+    amount: f32
+}
+
+pub fn Warp.new(seed: u32, octaves: u32, scale: f32, amount: f32) -> Warp {
+    Warp { x: Fractal.fbm(seed, octaves), y: Fractal.fbm(seed ^ 0x5BD1_E995, octaves), scale, amount }
+}
+
+/// `(x, z)` in metres, displaced.
+pub fn Warp.apply(w: Warp, x: f32, z: f32) -> (f32, f32) {
+    let u = x / w.scale
+    let v = z / w.scale
+    (x + w.x.sample(u, v) * w.amount, z + w.y.sample(u + 5.2, v + 1.3) * w.amount)
+}
+
+/// [[Warp.apply]] at every `(xs[k], zs[k])`, in place.
+pub fn Warp.apply_many(w: Warp, mut xs: [f32], mut zs: [f32]) {
+    let n = xs.len()
+    let k: u64 = 0
+    while k + LANES <= n {
+        let u = load8(xs, k) / all(w.scale)
+        let v = load8(zs, k) / all(w.scale)
+        let (dx, near_x) = w.x.sample8(u, v)
+        let (dz, near_z) = w.y.sample8(u + all(5.2), v + all(1.3))
+        if !near_x || !near_z { break }
+        store8(load8(xs, k) + dx * all(w.amount), mut xs, k)
+        store8(load8(zs, k) + dz * all(w.amount), mut zs, k)
+        k += LANES
+    }
+    while k < n {
+        let (x, z) = w.apply(xs[k], zs[k])
+        xs[k] = x
+        zs[k] = z
+        k += 1
+    }
+}

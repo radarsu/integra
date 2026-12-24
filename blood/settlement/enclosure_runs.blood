@@ -1,0 +1,281 @@
+/// Enclosure: what closes a town's frontage where no building does. A district with an [[Enclosure]] closes the
+/// open frontage between its buildings with a wall, a fence or a hedge along the road's edge, broken by gates at a
+/// cadence, at junctions and before every door.
+namespace ig.settlement
+
+/// Room kept between a run and the road's way (its claimed shoulder), metres.
+priv const VERGE: f32 = 0.8
+/// The most points of frontage (a metre apart) that are not open a run is run on across.
+priv const ACROSS: u64 = 3
+
+/// A point of a road's frontage a run may stand on, and the district there.
+@derive(Copy)
+priv struct FrontPoint { at: ig.math.Vec2, district: u64 }
+
+/// A stretch along a road, metres from its start.
+@derive(Copy)
+priv struct Stretch { from: f32, to: f32 }
+
+/// Close the plots of every enclosing district to the street: along both sides of every road (on the ground), where
+/// the district at the frontage has an enclosure and the frontage is that of a group of buildings fronting the road
+/// on that side (each no more than `between` from the next: their front yards and the alleys between them), with
+/// nothing in the way, a run of its barrier along the road's edge; a gap at every junction and before every door,
+/// and a gate every `every` metres. Runs shorter than a gate are left open (the mouths of alleys). Frontage nothing
+/// is built on, and past the last building of a group, is left open: a barrier encloses something.
+priv fn enclose(mut p: Planner) {
+    let any = false
+    for d in p.recipe.districts { any = any || d.enclosure is .Some(_) }
+    if !any { return }
+    for r in roads_by_kind(p) {
+        let road = p.roads[r].clone()
+        let arc = road.arc()
+        for side in [1.0f32, -1.0] {
+            let fronts = fronts_on(p, road, arc, r.to_u32(), side)
+            let doors = doors_on(p, road, arc, r.to_u32())
+            // The run so far, and points past it that are not open. A stretch of frontage only a few points long
+            // that is not open (a building's corner within a metre behind it, a front yard's edge) is run on across
+            // where the run goes on past it, so a run is not broken into fragments; a junction, a door's gate or the
+            // end of the frontage always ends it.
+            let run: Vec<FrontPoint> = []
+            let skipped: Vec<FrontPoint> = []
+            for k in 0..road.ways.len() {
+                let point = front_point(p, road, arc, k, side, fronts, doors)
+                if point is .Some(q) {
+                    let is_same = run.len() > 0 && run[run.len() - 1].district == q.0.district
+                    if q.1 && (run.len() == 0 || is_same) {
+                        run.append_copy(skipped)
+                        skipped.truncate(0)
+                        run.push(q.0)
+                        continue
+                    }
+                    if !q.1 && is_same && skipped.len() < ACROSS {
+                        skipped.push(q.0)
+                        continue
+                    }
+                }
+                build_run(mut p, r.to_u32(), run)
+                run.truncate(0)
+                skipped.truncate(0)
+                if point is .Some(q) && q.1 { run.push(q.0) }
+            }
+            build_run(mut p, r.to_u32(), run)
+        }
+    }
+}
+
+/// The roads' indices, the most important kinds first.
+priv fn roads_by_kind(p: Planner) -> Vec<u64> {
+    let order: Vec<u64> = Vec.from_fn(p.roads.len(), { i => i })
+    order.sort_by({ a, b => std.Ord.cmp(p.roads[a].kind, p.roads[b].kind) })
+    order
+}
+
+/// How far along a road each of its points is, metres.
+pub fn Road.arc(road: Road) -> Vec<f32> {
+    let arc: Vec<f32> = [0.0]
+    for k in 1..road.points.len() { arc.push(arc[k - 1] + across(road.points[k - 1], road.points[k])) }
+    arc
+}
+
+/// The point of the frontage on a side of a road at the end of its `k`-th stretch and whether a run may stand on it;
+/// none where no run ever does (no enclosing district, no building of its own to close, a door's way in).
+priv fn front_point(
+    p: Planner, road: Road, arc: Vec<f32>, k: u64, side: f32, fronts: Vec<Stretch>, doors: Vec<f32>,
+) -> Option<(FrontPoint, bool)> {
+    let a = road.points[k]
+    let c = road.points[k + 1]
+    let len = across(a, c)
+    if !(road.ways[k] is .Ground) || len <= 1e-3 { return .None }
+    let t = ig.math.vec2((c.x - a.x) / len, (c.z - a.z) / len)
+    let n = ig.math.vec2(-t.y * side, t.x * side)
+    let half = road.width * 0.5
+    let district = district_at(p, on_ground(c).add(n.scale(half + 5.0)), road.kind)?
+    let .Some(spec) = p.recipe.districts[district].enclosure else { return .None }
+    // Only before the buildings of this frontage: what it closes is theirs.
+    let s = arc[k + 1]
+    if !is_fronted(fronts, spec.between, s) { return .None }
+    // A gate before every door it closes: the way in from the street.
+    for d in doors { if (s - d).abs() <= spec.gate * 0.5 { return .None } }
+    let at = on_ground(c).add(n.scale(half + 0.75 + VERGE + spec.thickness * 0.5))
+    .Some((FrontPoint { at, district }, is_open_frontage(p, at, n, spec)))
+}
+
+/// The frontage of each building fronting road `r` (whose arc length at each point is `arc`) on its `side`, in order
+/// along the road.
+priv fn fronts_on(p: Planner, road: Road, arc: Vec<f32>, r: u32, side: f32) -> Vec<Stretch> {
+    let last = road.points.len() - 1
+    let spans: Vec<Stretch> = []
+    for lot in p.lots {
+        if lot.road != r { continue }
+        let (a, b) = lot.frontage()
+        let (from, to) = road.along(a, b)
+        let k = (from + to) / 2
+        let u = road.points[if k > 0 { k - 1 } else { 0 }]
+        let v = road.points[std.num.min(k + 1, last)]
+        let len = across(u, v).max(1e-4)
+        let t = ig.math.vec2((v.x - u.x) / len, (v.z - u.z) / len)
+        let c = road.points[k]
+        // On this side: its frontage off the road the way the side's normal points (a gate across the road is on
+        // neither).
+        let mid = ig.math.vec2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+        let off = (mid.x - c.x) * (-t.y * side) + (mid.y - c.z) * (t.x * side)
+        if off > road.width * 0.5 { spans.push(Stretch { from: arc[from], to: arc[to] }) }
+    }
+    spans.sort_by({ a, b => std.Ord.cmp(ig.spatial.total_order(a.from), ig.spatial.total_order(b.from)) })
+    spans
+}
+
+/// Where along road `r` the doors of the buildings fronting it open towards it, metres along it.
+priv fn doors_on(p: Planner, road: Road, arc: Vec<f32>, r: u32) -> Vec<f32> {
+    let along: Vec<f32> = []
+    for lot in p.lots {
+        if lot.road != r || lot.building.to_u64() >= p.buildings.len() { continue }
+        for d in p.buildings[lot.building.to_u64()].doors.of(p.doors) {
+            let c = d.opening.min.add(d.opening.max).scale(0.5)
+            let k = nearest_point(road.points, on_ground(c), 0, road.points.len() - 1)
+            let q = road.points[k]
+            if d.out.dot(ig.math.vec3(q.x - c.x, 0.0, q.z - c.z).normalize_or_zero()) > 0.3 { along.push(arc[k]) }
+        }
+    }
+    along
+}
+
+/// Whether `s` metres along a road is before a group of buildings: their frontages (in order along the road) joined
+/// wherever the gap between neighbours is no wider than `between`.
+priv fn is_fronted(fronts: Vec<Stretch>, between: f32, s: f32) -> bool {
+    let k: u64 = 0
+    while k < fronts.len() {
+        let group = fronts[k]
+        k += 1
+        while k < fronts.len() && fronts[k].from - group.to <= between {
+            group.to = group.to.max(fronts[k].to)
+            k += 1
+        }
+        if s >= group.from && s <= group.to { return true }
+    }
+    false
+}
+
+/// Whether the frontage at `q` (on the line of a run, `n` pointing away from the road) is open: free (or a yard, a
+/// front yard, a view or the land kept round the plaza), dry ground for the barrier, off any plot kept for a building
+/// to come, and neither a building's ground nor anything built within the enclosure's `depth` behind it (a run closes
+/// a yard, a garden or the gap between two buildings; it never stands before a building's face, closing a slot
+/// between the two).
+priv fn is_open_frontage(p: Planner, q: ig.math.Vec2, n: ig.math.Vec2, spec: Enclosure) -> bool {
+    let h = spec.thickness * 0.5 + 0.1
+    // A plot kept for a building to come (a resource's levelled yard) stays open to its edge.
+    for site in p.sites {
+        let r = site.radius + h + 0.5
+        if p.recipe.resources[site.resource.to_u64()].grade && on_ground(site.at).sub(q).length_squared() <= r * r {
+            return false
+        }
+    }
+    if !p.rect_free(Rect.round(q, ig.math.vec2(h, h)), [Claim.Yard, Claim.Front, Claim.Keep, Claim.View], false) {
+        return false
+    }
+    let near = spec.thickness * 0.5
+    let far = spec.thickness * 0.5 + spec.depth
+    for k in 1..=divide(far, 0.5, .Up) {
+        let at = q.add(n.scale(k.to_f32() * 0.5))
+        let (i, j) = p.land.ground.frame.nearest(at.x, at.y)
+        if p.claim.get(i, j) is .Building { return false }
+    }
+    // What reaches past a plot's footprint (a terrace's retaining walls, a deck, posts, a fixture, another barrier)
+    // is in the way too: the band behind the line, a metre wide, up to the barrier's height, clear of every piece
+    // built.
+    let a = q.add(n.scale(near))
+    let b = q.add(n.scale(far))
+    let side = ig.math.vec2(-n.y * 0.5, n.x * 0.5)
+    let low = a.add(side).min(a.sub(side)).min(b.add(side)).min(b.sub(side))
+    let high = a.add(side).max(a.sub(side)).max(b.add(side)).max(b.sub(side))
+    let ground = p.land.ground.height_at(q.x, q.y)
+    !p.hits_built(ig.math.Aabb {
+        min: ig.math.vec3(low.x, ground, low.y), max: ig.math.vec3(high.x, ground + spec.height, high.y),
+    })
+}
+
+/// Build one run of a district's barrier through `points` (consecutive, a metre or so apart), as a building of its
+/// own: gates every `every` metres, nothing where it would stand in a way.
+priv fn build_run(mut p: Planner, road: u32, points: Vec<FrontPoint>) {
+    if points.len() == 0 { return }
+    let .Some(own) = p.recipe.districts[points[0].district].enclosure else { return }
+    let spec = own.clone()
+    let length: f32 = 0.0
+    for k in 1..points.len() { length += points[k - 1].at.distance(points[k].at) }
+    if length < spec.gate { return }
+    // Gates: as many as `every` asks, evenly along the run, none at its ends.
+    let count = divide(length, spec.every, .Down)
+    let gate_at: Vec<f32> = Vec.from_fn(count, { g => length * (g + 1).to_f32() / (count + 1).to_f32() })
+    let mid = points[points.len() / 2].at
+    let origin = ig.math.vec3(mid.x, p.land.ground.height_at(mid.x, mid.y), mid.y)
+    let b = p.build(.Enclosure(road), NONE, Frame { origin, facing: 0 })
+    // First where it stands: each chunk fitted as a square-ended slab, as clear of the pieces before it as the run
+    // asks, cut back to what it meets where only part of it may stand.
+    let s: f32 = 0.0
+    let kept: Vec<Fitted> = []
+    // Where the run's stretches end: its ends (and either side of a step too short to build), and either side of
+    // every gate.
+    let ends: Vec<ig.math.Vec2> = [points[0].at, points[points.len() - 1].at]
+    let gates: Vec<ig.math.Vec2> = []
+    for k in 1..points.len() {
+        let a = points[k - 1].at
+        let c = points[k].at
+        let len = a.distance(c)
+        let is_in_gate = false
+        for g in gate_at { is_in_gate = is_in_gate || (s + len > g - spec.gate * 0.5 && s < g + spec.gate * 0.5) }
+        s += len
+        if is_in_gate {
+            gates.append_copy([a, c])
+        } else if len < 0.05 {
+            ends.append_copy([a, c])
+        } else {
+            fit_run(p, spec, a, c, mut kept)
+        }
+    }
+    mark_cuts(mut kept, ends, gates)
+    raise_barrier(mut p, spec, without_fragments(kept, spec.gate), b.building, 0)
+    if b.finish(mut p) is .Some(built) {
+        let pieces = p.buildings[built.to_u64()].pieces
+        for i in pieces.start.to_u64()..pieces.end.to_u64() {
+            p.claim_rect(rect_under(p.pieces[i].hull.bounds), .Building)
+        }
+    }
+}
+
+/// Fit the stretch of a run from `a` to `c` past what of it is `kept` already.
+priv fn fit_run(p: Planner, spec: Enclosure, a: ig.math.Vec2, c: ig.math.Vec2, mut kept: Vec<Fitted>) {
+    // A joined run's last piece shares this one's end (along a bend their boxes overlap though the slabs only meet),
+    // so it is not in the way; any earlier one is.
+    let before = if spec.joined && kept.len() > 0 { kept.len() - 1 } else { kept.len() }
+    let slack = spec.thickness * 0.5 + 0.02
+    let fitted: Vec<Fitted> = []
+    each_chunk(p, spec.height, a, c, { chunk =>
+        fit(chunk, spec.thickness, mut fitted, { hull =>
+            is_clear(p, hull) && is_clear_of_run(kept, before, hull, slack)
+        })
+    })
+    kept.append_move(move fitted)
+}
+
+/// Whether a barrier's piece may stand: clear of every building's pieces and doorways, off the roads, the plaza and
+/// the water.
+priv fn is_clear(p: Planner, hull: ig.spatial.Hull) -> bool {
+    !p.hull_hits_built(hull) && !p.in_doorway(hull.bounds, NONE)
+        && p.samples_in(rect_under(hull.bounds)).all({ i, j =>
+            !(p.claim.get(i, j) is .Road | .Plaza) && p.land.hydrology.lake.get(i, j) == 0
+        })
+}
+
+/// Whether a slab stands apart from the first `count` of its run, or crosses them by no more than `slack` (where a
+/// run bends, its slabs meet in a wedge). Their bounds alone are no test: a slab along a diagonal road fills only a
+/// sliver of its box.
+priv fn is_clear_of_run(kept: Vec<Fitted>, count: u64, hull: ig.spatial.Hull, slack: f32) -> bool {
+    let e = ig.math.Vec3.splat(0.02)
+    let shrunk = ig.math.Aabb { min: hull.bounds.min.add(e), max: hull.bounds.max.sub(e) }
+    for k in 0..count {
+        let own = kept[k].hull
+        if !own.bounds.overlaps(shrunk) { continue }
+        if beyond_a_face(own, hull.corners()) < -slack && beyond_a_face(hull, own.corners()) < -slack { return false }
+    }
+    true
+}

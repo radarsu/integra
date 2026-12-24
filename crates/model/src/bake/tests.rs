@@ -1,4 +1,6 @@
 use super::order;
+use crate::math::{Quat, V3};
+use crate::pose::Pose;
 
 #[test]
 fn a_bake_leaves_its_mesh_in_drawing_order() {
@@ -57,4 +59,87 @@ fn a_scaled_recipe_bakes_bigger_with_its_skeleton() {
         "shape": { "tube": { "a": [0, 0, 0], "b": [0, -0.3, 0], "r": 0.15 } } }]"#;
     let refused = bake(recipe(r#""scale": 2.5,"#, cloth)).err().expect("refused");
     assert!(refused.contains("cloth"), "{refused}");
+}
+
+/// A part far too big for its grid is refused, however many samples it asks for: more than an integer
+/// holds too.
+#[test]
+fn a_part_too_big_for_its_grid_is_refused() {
+    for half in ["40", "1e9", "1e30"] {
+        let text = format!(
+            r##"{{ "name": "boulder", "resolution": 0.002, "bones": [{{ "name": "root", "at": [0, 0, 0] }}],
+              "materials": {{ "stone": {{ "color": "#808080" }} }},
+              "parts": [{{ "name": "body", "bone": "root", "material": "stone",
+                "shape": {{ "ellipsoid": {{ "c": [0, 0.2, 0], "r": [{half}, {half}, {half}] }} }} }}] }}"##
+        );
+        let files =
+            crate::FileSet { text: |p: &str| (p == "boulder.json").then(|| text.clone()), bytes: |_: &str| None };
+        let refused = crate::bake_file("boulder.json", &files).expect_err(half);
+        assert!(refused.contains("is too many; use a coarser resolution"), "{refused}");
+    }
+}
+
+/// A torso with an arm either side and a pack slung flat behind it.
+fn wearer() -> super::Baked {
+    let text = r##"{ "name": "wearer", "resolution": 0.02,
+      "bones": [
+        { "name": "hips", "at": [0, 0.9, 0] }, { "name": "spine", "parent": "hips", "at": [0, 1.0, 0] },
+        { "name": "chest", "parent": "spine", "at": [0, 1.2, 0] },
+        { "name": "upper_arm.l", "parent": "chest", "at": [-0.22, 1.35, 0] },
+        { "name": "upper_arm.r", "parent": "chest", "at": [0.22, 1.35, 0] },
+        { "name": "pack", "parent": "chest", "at": [0, 1.4, -0.12], "slung": true }],
+      "materials": { "cloth": { "color": "#808080" } },
+      "parts": [
+        { "name": "torso", "bone": "chest", "material": "cloth",
+          "shape": { "box": { "c": [0, 0, 0], "half": [0.2, 0.3, 0.1], "round": 0.02 } } },
+        { "name": "arm.l", "bone": "upper_arm.l", "material": "cloth", "blend": 0.03,
+          "shape": { "capsule": { "a": [0, 0, 0], "b": [-0.28, -0.05, 0.05], "r": 0.05 } } },
+        { "name": "arm.r", "bone": "upper_arm.r", "material": "cloth", "blend": 0.03,
+          "shape": { "capsule": { "a": [0, 0, 0], "b": [0.33, 0.05, 0], "r": 0.06 } } },
+        { "name": "pack", "bone": "pack", "material": "cloth", "collider": true,
+          "shape": { "box": { "c": [0, -0.2, -0.03], "half": [0.15, 0.2, 0.03], "round": 0.01 } } }
+      ] }"##;
+    let files = crate::FileSet { text: |p: &str| (p == "wearer.json").then(|| text.to_string()), bytes: |_: &str| None };
+    crate::bake_file("wearer.json", &files).expect("baked")
+}
+
+/// What a slung bone's gear keeps clear of comes in one order, the equally near among it too: the
+/// same recipe bakes the same bytes every time.
+#[test]
+fn a_slung_bones_sentinels_come_in_the_same_order_every_time() {
+    let sentinels = || {
+        let slings = wearer().slings;
+        assert_eq!(slings.len(), 1);
+        slings[0].sentinels.iter().map(|s| (s.clearance.to_bits(), [s.rest.x, s.rest.y, s.rest.z].map(f32::to_bits))).collect::<Vec<_>>()
+    };
+    let first = sentinels();
+    assert!(first.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1[1] == w[1].1[1]), "some are as near and as high");
+    for _ in 0..3 {
+        assert!(sentinels() == first, "another order");
+    }
+}
+
+/// The two sides' volumes are added up in one order: a measure is the same to the bit every time, past
+/// what adds up exactly (a share of a volume near all of it is few bits).
+#[test]
+fn a_deformation_measures_the_same_every_time() {
+    let baked = wearer();
+    let poses: Vec<Pose> = (1..48)
+        .map(|i| {
+            let mut pose = Pose { rotations: vec![Quat::IDENTITY; baked.skeleton.bones.len()], root_offset: V3::ZERO };
+            for (arm, turn) in [("upper_arm.l", 0.05), ("upper_arm.r", -0.06)] {
+                pose.rotations[baked.skeleton.find(arm).unwrap()] = Quat::from_axis_angle(V3::Z, turn * i as f32);
+            }
+            pose
+        })
+        .collect();
+    let measure = || {
+        let joints = crate::deform::measure_poses(&baked, &poses, crate::deform::Skinning::Linear, |_| true).joints;
+        joints.into_iter().map(|j| (j.joint, j.volume_loss.to_bits())).collect::<Vec<_>>()
+    };
+    let first = measure();
+    assert!(first.iter().any(|(joint, loss)| joint == "shoulder" && f32::from_bits(*loss) * 47.0 > 1.0), "{first:?}");
+    for _ in 0..16 {
+        assert_eq!(measure(), first);
+    }
 }

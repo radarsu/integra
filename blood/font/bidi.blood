@@ -1,0 +1,319 @@
+/// Which way each character of a text runs: the Unicode Bidirectional Algorithm (UAX 9,
+/// https://www.unicode.org/reports/tr9/), so a Hebrew name in an English line reads as it should.
+/// The rules' own names (X1, W4, N0…) are kept, to be read beside the standard.
+namespace ig.font
+
+/// Every character's embedding level (odd ones run right to left) and the text's own.
+priv struct Levels { of: Vec<u8>, base: u8 }
+
+/// The bidirectional classes, a bit each, in the order `unicode_tables.blood` numbers them.
+@derive(Copy)
+priv struct Bidi {}
+priv const Bidi.L: u32 = 1 << 0
+priv const Bidi.R: u32 = 1 << 1
+priv const Bidi.EN: u32 = 1 << 2
+priv const Bidi.ES: u32 = 1 << 3
+priv const Bidi.ET: u32 = 1 << 4
+priv const Bidi.AN: u32 = 1 << 5
+priv const Bidi.CS: u32 = 1 << 6
+priv const Bidi.B: u32 = 1 << 7
+priv const Bidi.S: u32 = 1 << 8
+priv const Bidi.WS: u32 = 1 << 9
+priv const Bidi.ON: u32 = 1 << 10
+priv const Bidi.LRE: u32 = 1 << 11
+priv const Bidi.LRO: u32 = 1 << 12
+priv const Bidi.AL: u32 = 1 << 13
+priv const Bidi.RLE: u32 = 1 << 14
+priv const Bidi.RLO: u32 = 1 << 15
+priv const Bidi.PDF: u32 = 1 << 16
+priv const Bidi.NSM: u32 = 1 << 17
+priv const Bidi.BN: u32 = 1 << 18
+priv const Bidi.FSI: u32 = 1 << 19
+priv const Bidi.LRI: u32 = 1 << 20
+priv const Bidi.RLI: u32 = 1 << 21
+priv const Bidi.PDI: u32 = 1 << 22
+
+priv const Bidi.EMBEDS: u32 = Bidi.LRE | Bidi.LRO | Bidi.RLE | Bidi.RLO
+priv const Bidi.ISOLATES: u32 = Bidi.FSI | Bidi.LRI | Bidi.RLI
+priv const Bidi.STRONG: u32 = Bidi.L | Bidi.R | Bidi.AL
+/// What rule X9 takes out before the rest look.
+priv const Bidi.REMOVED: u32 = Bidi.EMBEDS | Bidi.PDF | Bidi.BN
+/// What takes its direction from what is around it.
+priv const Bidi.NEUTRAL: u32 = Bidi.B | Bidi.S | Bidi.WS | Bidi.ON | Bidi.ISOLATES | Bidi.PDI
+/// Numbers read as right-to-left text to the neutrals beside them.
+priv const Bidi.RIGHTWARD: u32 = Bidi.R | Bidi.EN | Bidi.AN | Bidi.AL
+/// Text with none of these runs left to right throughout.
+priv const Bidi.NEEDED: u32 = Bidi.EMBEDS | Bidi.ISOLATES | Bidi.R | Bidi.AL | Bidi.AN
+
+priv const MAX_LEVEL: u8 = 125
+/// Brackets open at once before the rest are taken for plain characters (BD16).
+priv const MAX_OPEN: u64 = 63
+
+@inline priv fn bidi_bit(kind: u32) -> u32 { 1 << bidi_class(kind) }
+
+/// The levels of a text of these characters, of these [[kind_of]]s; the direction of the whole is
+/// that of its first letter.
+priv fn bidi_levels(chars: [u32], kinds: [u32]) -> Levels {
+    let seen: u32 = 0
+    for k in kinds { seen = seen | bidi_bit(k) }
+    if seen & Bidi.NEEDED == 0 { return .{ of: Vec.filled(chars.len(), 0), base: 0 } }
+    let classes = [bidi_bit(k) for k in kinds]
+    let base = first_strong(classes, 0, .WholeText)
+    let types = classes.clone()
+    let levels = explicit_levels(classes, mut types, base)
+
+    // X9 and X10: what is left, cut where the level changes; a run ending where an isolate starts
+    // goes on in the one its end begins.
+    let kept: Vec<u64> = [i for i in 0..chars.len() if classes[i] & Bidi.REMOVED == 0]
+    let runs: Vec<LevelRun> = []
+    for k in 0..kept.len() {
+        if k == 0 || levels[kept[k]] != levels[kept[k - 1]] { runs.push(.{ from: k, to: k }) }
+        runs[runs.len() - 1].to = k + 1
+    }
+    let resolved = levels.clone()
+    for r in 0..runs.len() {
+        if runs[r].continues { continue }
+        let level = levels[kept[runs[r].from]]
+        let sequence: Vec<u64> = []
+        let last = r
+        loop {
+            for k in runs[last].from..runs[last].to { sequence.push(kept[k]) }
+            if classes[sequence[sequence.len() - 1]] & Bidi.ISOLATES == 0 { break }
+            let next = last + 1
+            while next < runs.len() && !(levels[kept[runs[next].from]] == level
+                && classes[kept[runs[next].from]] == Bidi.PDI) { next += 1 }
+            if next == runs.len() { break }
+            runs[next].continues = true
+            last = next
+        }
+        let start = runs[r].from
+        let before = direction(std.num.max(level, if start == 0 { base } else { levels[kept[start - 1]] }))
+        let open = classes[sequence[sequence.len() - 1]] & Bidi.ISOLATES != 0
+        let end = runs[last].to
+        let after = direction(std.num.max(level, if open || end == kept.len() { base } else { levels[kept[end]] }))
+        let own = [types[i] for i in sequence]
+        resolve_weak(mut own, before, after)
+        resolve_brackets(chars, classes, sequence, mut own, level, before)
+        resolve_neutral(mut own, level, before, after)
+        // I1 and I2.
+        for k in 0..sequence.len() {
+            let up = if level % 2 == 1 { if own[k] == Bidi.R { 0 } else { 1 } }
+                else if own[k] == Bidi.L { 0 } else if own[k] == Bidi.R { 1 } else { 2 }
+            resolved[sequence[k]] = level + up
+        }
+    }
+
+    // L1: separators, and the space before them, run as the text does. What X9 took out goes with
+    // the character before it.
+    for i in 0..chars.len() {
+        if classes[i] & (Bidi.S | Bidi.B) != 0 {
+            resolved[i] = base
+            let j = i
+            while j > 0 && classes[j - 1] & (Bidi.WS | Bidi.ISOLATES | Bidi.PDI | Bidi.REMOVED) != 0 {
+                j -= 1
+                if classes[j] & Bidi.REMOVED == 0 { resolved[j] = base }
+            }
+        } else if classes[i] & Bidi.REMOVED != 0 {
+            resolved[i] = if i == 0 { base } else { resolved[i - 1] }
+        }
+    }
+    .{ of: resolved, base }
+}
+
+/// Characters at one level, `from..to` of those kept; `continues` one that an isolate interrupted.
+@derive(Copy)
+priv struct LevelRun { from: u64, to: u64, continues: bool = false }
+
+@inline priv fn direction(level: u8) -> u32 { if level % 2 == 0 { Bidi.L } else { Bidi.R } }
+
+@derive(Copy, Eq)
+priv enum Extent { WholeText, Isolate }
+
+/// P2 and P3: 1 when the first letter from `from`, isolates skipped, runs right to left, else 0.
+priv fn first_strong(classes: [u32], from: u64, extent: Extent) -> u8 {
+    let depth: u64 = 0
+    for i in from..classes.len() {
+        let c = classes[i]
+        if c & Bidi.ISOLATES != 0 { depth += 1 }
+        else if c == Bidi.PDI && depth > 0 { depth -= 1 }
+        else if c == Bidi.PDI && extent == .Isolate { return 0 }
+        else if c & Bidi.STRONG != 0 && depth == 0 { return if c == Bidi.L { 0 } else { 1 } }
+    }
+    0
+}
+
+/// An embedding, override or isolate that is open.
+@derive(Copy)
+priv struct Embedding { level: u8, forced: Option<u32> = .None, isolate: bool = false }
+
+/// X1 to X8: the level each character is put at by the marks around it, and the class an override
+/// gives it.
+priv fn explicit_levels(classes: [u32], mut types: Vec<u32>, base: u8) -> Vec<u8> {
+    let levels: Vec<u8> = Vec.filled(classes.len(), base)
+    let open: Vec<Embedding> = [.{ level: base }]
+    // Those too deep to count, so that their ends are not taken for others'.
+    let lost_isolates: u64 = 0
+    let lost_embeddings: u64 = 0
+    for i in 0..classes.len() {
+        let c = classes[i]
+        if c == Bidi.B {
+            open.truncate(1)
+            lost_isolates = 0
+            lost_embeddings = 0
+            continue
+        }
+        if c == Bidi.PDI {
+            if lost_isolates > 0 {
+                lost_isolates -= 1
+            } else if open.any({ e => e.isolate }) {
+                lost_embeddings = 0
+                while open.try_pop() is .Some(e) && !e.isolate {}
+            }
+        } else if c == Bidi.PDF && lost_isolates == 0 {
+            if lost_embeddings > 0 { lost_embeddings -= 1 }
+            else if open.len() > 1 && !open[open.len() - 1].isolate { let _ = open.try_pop() }
+        }
+        let top = open[open.len() - 1]
+        levels[i] = top.level
+        if c & Bidi.REMOVED == 0 && top.forced is .Some(t) { types[i] = t }
+        if c & (Bidi.EMBEDS | Bidi.ISOLATES) == 0 { continue }
+        let isolate = c & Bidi.ISOLATES != 0
+        let rightward = if c == Bidi.FSI { first_strong(classes, i + 1, .Isolate) == 1 }
+            else { c & (Bidi.RLE | Bidi.RLO | Bidi.RLI) != 0 }
+        // The next odd level, or the next even one.
+        let level = if rightward { (top.level + 1) | 1 } else { (top.level + 2) & 0xfe }
+        if level <= MAX_LEVEL && lost_isolates == 0 && lost_embeddings == 0 {
+            let forced: Option<u32> = if c == Bidi.LRO { .Some(Bidi.L) }
+                else if c == Bidi.RLO { .Some(Bidi.R) } else { .None }
+            open.push(.{ level, forced, isolate })
+        } else if isolate {
+            lost_isolates += 1
+        } else if lost_isolates == 0 {
+            lost_embeddings += 1
+        }
+    }
+    levels
+}
+
+/// W1 to W7: marks go with what they are on, numbers with the letters before them, and signs with
+/// their numbers.
+priv fn resolve_weak(mut types: Vec<u32>, before: u32, after: u32) {
+    let n = types.len()
+    let last = before
+    let letter = before
+    for i in 0..n {
+        let t = types[i]
+        if t == Bidi.NSM {
+            t = last
+        } else if t & (Bidi.ISOLATES | Bidi.PDI) != 0 {
+            last = Bidi.ON
+            continue
+        } else if t == Bidi.EN && letter == Bidi.AL {
+            t = Bidi.AN
+        } else if t & Bidi.STRONG != 0 {
+            letter = t
+            if t == Bidi.AL { t = Bidi.R }
+        } else if t & (Bidi.ES | Bidi.CS) != 0 && i + 1 < n {
+            // One separator between two numbers of a kind is part of them.
+            let next = if types[i + 1] == Bidi.EN && letter == Bidi.AL { Bidi.AN } else { types[i + 1] }
+            if last == next && (next == Bidi.EN || (next == Bidi.AN && t == Bidi.CS)) { t = next }
+        }
+        types[i] = t
+        last = t
+    }
+    // W5: signs beside a number, whatever their count, are part of it.
+    let i: u64 = 0
+    while i < n {
+        let end = i
+        while end < n && types[end] == Bidi.ET { end += 1 }
+        let left = if i == 0 { before } else { types[i - 1] }
+        let right = if end == n { after } else { types[end] }
+        if left == Bidi.EN || right == Bidi.EN { for j in i..end { types[j] = Bidi.EN } }
+        i = end + 1
+    }
+    letter = before
+    for i in 0..n {
+        let t = types[i]
+        if t & (Bidi.ES | Bidi.ET | Bidi.CS) != 0 { types[i] = Bidi.ON }
+        else if t == Bidi.EN && letter == Bidi.L { types[i] = Bidi.L }
+        else if t & (Bidi.L | Bidi.R) != 0 { letter = t }
+    }
+}
+
+/// N0: a pair of brackets runs one way, that of what is in it.
+priv fn resolve_brackets(
+    chars: [u32], classes: [u32], sequence: [u64], mut types: Vec<u32>, level: u8, before: u32,
+) {
+    let open: Vec<(u64, u32)> = []
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..types.len() {
+        if types[i] != Bidi.ON { continue }
+        let .Some(other) = mirror(chars[sequence[i]]) else { continue }
+        match other.kind {
+            .Opens => {
+                if open.len() == MAX_OPEN { break }
+                open.push((i, same_bracket(other.to)))
+            }
+            .Closes => {
+                let closer = same_bracket(chars[sequence[i]])
+                let k = open.len()
+                while k > 0 && open[k - 1].1 != closer { k -= 1 }
+                if k > 0 {
+                    pairs.push((open[k - 1].0, i))
+                    open.truncate(k - 1)
+                }
+            }
+            .Plain => {}
+        }
+    }
+    std.slice.sort_by_key(mut pairs, { p => p.0 })
+    let along = direction(level)
+    for (from, to) in pairs {
+        let inside: u32 = 0
+        for i in from + 1..to { inside = inside | leaning(types[i]) }
+        if inside == 0 { continue }
+        let set = along
+        if inside & along == 0 {
+            // Only the other way inside: so too outside, when what comes before is.
+            set = before
+            for i in 0..from {
+                let w = leaning(types[i])
+                if w != 0 { set = w }
+            }
+        }
+        for end in [from, to] {
+            types[end] = set
+            let i = end + 1
+            while i < types.len() && i != to && classes[sequence[i]] == Bidi.NSM {
+                types[i] = set
+                i += 1
+            }
+        }
+    }
+}
+
+/// The way a character pulls the brackets around it, 0 for none: numbers count as right to left.
+priv fn leaning(t: u32) -> u32 { if t == Bidi.L { t } else if t & Bidi.RIGHTWARD != 0 { Bidi.R } else { 0 } }
+
+/// The angle brackets that are the same character twice over.
+priv fn same_bracket(c: u32) -> u32 { if c == 0x3009 { 0x232a } else { c } }
+
+/// The way a character pulls the neutrals beside it.
+priv fn beside(t: u32) -> u32 { if t & (Bidi.AN | Bidi.EN) != 0 { Bidi.R } else { t } }
+
+/// N1 and N2: what has no direction takes that of its two sides when they agree, else the level's.
+priv fn resolve_neutral(mut types: Vec<u32>, level: u8, before: u32, after: u32) {
+    let n = types.len()
+    let i: u64 = 0
+    while i < n {
+        let end = i
+        while end < n && types[end] & Bidi.NEUTRAL != 0 { end += 1 }
+        if end > i {
+            let left = if i == 0 { before } else { beside(types[i - 1]) }
+            let right = if end == n { after } else { beside(types[end]) }
+            let set = if left == right { left } else { direction(level) }
+            for j in i..end { types[j] = set }
+        }
+        i = end + 1
+    }
+}

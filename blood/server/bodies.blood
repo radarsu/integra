@@ -1,0 +1,182 @@
+/// How an answer's body reaches who asked for it: a short one whole, a long one ([[LONG]]) a piece at a time as its
+/// reader takes it, out of the one copy there is of it. Whoever reads slowly, or not at all, costs a few pieces and
+/// never the whole: a game's data is tens of megabytes, and many fetch it at once.
+///
+/// The HTTP server says how long an answer is only where it has all of it, so a long one goes in chunks and its
+/// connection ends with it.
+namespace ig.server
+
+/// A body longer than this is sent in pieces.
+pub const LONG: u64 = 256 << 10
+/// The most of a body read, or inflated, for its reader at once.
+priv const PIECE: u64 = 64 << 10
+
+/// The forms a [[Ready]] is kept in.
+@derive(Copy, Eq)
+enum Form { Brotli, Gzip }
+
+/// Where the bytes of a body are.
+linear enum Source { Kept(std.sync.Shared<Ready>, Form), File(std.os.Fd) }
+
+/// What is still to be sent of a body: its source's bytes from `at` to `end`, `inflating` them if that is asked for.
+linear struct Body { of: Source, at: u64, end: u64, inflating: Option<std.compress.gzip.Decoder> = .None }
+
+/// The body `ready` is for who takes `form`; for who takes none, the thing itself, inflated as it goes.
+fn Body.kept(move ready: std.sync.Shared<Ready>, form: Option<Form>) -> Body {
+    let kept = form ?? .Gzip
+    let (end, whole) = ready.with({ r => (r.form(kept).len(), r.whole) })
+    let inflating: Option<std.compress.gzip.Decoder> = if form is .None {
+        .Some(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: whole }))
+    } else { .None }
+    Body { of: .Kept(move ready, kept), at: 0, end, inflating }
+}
+
+/// The `len` bytes of `file` from `from` on.
+fn Body.file(move file: std.os.Fd, from: u64, len: u64) -> Body { Body { of: .File(move file), at: from, end: from + len } }
+
+/// How many bytes its reader is sent, before any was.
+fn Body.size(b: Body) -> u64 {
+    match b.of { .Kept(ready, _) if b.inflating is .Some(_) => ready.with({ r => r.whole }), _ => b.end - b.at }
+}
+
+fn Body.release(move b: Body) needs { std.sys.Fs } {
+    let Body { of, .. } = move b
+    match move of { .Kept(ready, _) => ready.release(), .File(file) => std.sys.Fs.close_quiet(move file) }
+}
+
+/// Writes the next piece of it to `out`: whether there is more to come.
+fn Body.next(mut b: Body, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let upto = std.num.min(b.at + PIECE, b.end)
+    match b.of {
+        .File(file) => {
+            out.push_bytes(std.sys.Fs.read_exact_at(file, b.at, upto - b.at)?)
+            b.at = upto
+        },
+        .Kept(ready, form) => match b.inflating {
+            .None => {
+                let at = b.at
+                ready.with({ r => out.push_bytes(r.form(form)[at..upto]) })
+                b.at = upto
+            },
+            .Some(_) => return b.inflate(upto, mut out)?,
+        },
+    }
+    b.at < b.end
+}
+
+/// [[Body.next]] of a body kept packed, for who takes it only as it is.
+priv fn Body.inflate(mut b: Body, upto: u64, mut out: std.bytes.Bytes) -> bool fails { std.compress.gzip.Error } {
+    let at = b.at
+    let bytes: Vec<u8> = []
+    let decoder = std.mem.replace<Option<std.compress.gzip.Decoder>>(mut b.inflating, .None) ?? std.compress.gzip.Decoder.new()
+    let done: Result<(u64, u64), std.compress.gzip.Error> = match b.of {
+        .Kept(ready, form) => ready.with({ r => try decoder.push_bounded(r.form(form)[at..upto], PIECE, mut bytes) }),
+        .File(_) => .Ok((upto - at, 0)),
+    }
+    let (taken, made) = done?
+    b.at += taken
+    let is_over = b.at == b.end && made == 0
+    if is_over { let _ = decoder.finish(mut bytes)? }
+    b.inflating = .Some(decoder)
+    out.push_bytes(bytes)
+    !is_over
+}
+
+/// An answer: its head, and the body that follows if it is not in there.
+pub linear struct Handed { head: http.Response, body: Option<Body> = .None }
+
+fn Handed.of(move head: http.Response) -> Handed from {} { Handed { head, body: .None } }
+
+/// It says `name: value` as well.
+fn Handed.with_header(move a: Handed, name: str, value: str) -> Handed from {} {
+    let Handed { head, body } = move a
+    Handed { head: head.with_header(name, value), body: move body }
+}
+
+fn Handed.with_content_type(move a: Handed, value: str) -> Handed from {} {
+    let Handed { head, body } = move a
+    Handed { head: head.with_content_type(value), body: move body }
+}
+
+/// Whether it is better sent in pieces.
+fn Handed.is_long(a: Handed) -> bool { match a.body { .Some(body) => body.size() > LONG, .None => false } }
+
+/// All of it at once; a server's error where its body cannot be read.
+fn Handed.whole(move a: Handed) -> http.Response from {} needs { std.sys.Fs } {
+    let Handed { head, body } = move a
+    let .Some(rest) = move body else { return head }
+    let bytes = std.bytes.Bytes.new()
+    let read: Option<()> = try { while rest.next(mut bytes)? {} }
+    rest.release()
+    if read is .None { return http.Response.empty(500) }
+    let http.Response { status, content_type, headers, .. } = move head
+    http.Response { status, content_type, headers, body: .Bytes(bytes.into_vec()) }
+}
+
+/// The head of `answer`, for a body that follows it.
+priv fn head_of(answer: http.Response) -> http.ResponseHead {
+    let head = http.ResponseHead.new(answer.status)
+    head.headers.set("Content-Type", answer.content_type) ?? ()
+    for line in std.text.split(answer.headers, "\r\n") {
+        if (try std.text.split_once(line, ": ")) is .Ok(at) { head.headers.append(at.before, at.after) ?? () }
+    }
+    head
+}
+
+// ---- long bodies on their way ----
+
+priv linear struct Going { id: http.ConnId, body: Body }
+
+/// The bodies being sent in pieces, by the connection each goes to: at most one, as a connection ends with it.
+struct Sendings { going: std.sync.Mutex<Vec<Going>> }
+
+fn Sendings.new() -> Sendings { Sendings { going: std.sync.Mutex.new(Vec.new_linear<Going>()) } }
+
+fn Sendings.release(move s: Sendings) needs { std.sys.Fs } {
+    let Sendings { going } = move s
+    going.into_inner().drain_with({ move one => one.release() })
+}
+
+priv fn Going.release(move g: Going) needs { std.sys.Fs } {
+    let Going { body, .. } = move g
+    body.release()
+}
+
+/// How many are being sent.
+fn Sendings.len(s: Sendings) -> u64 { s.going.with({ mut going => going.len() }) }
+
+/// `body` goes to connection `id`. What was left for one that had its place and is gone, goes.
+fn Sendings.start(s: Sendings, id: http.ConnId, move body: Body) needs { std.sys.Fs } {
+    s.forget_place(id.slot)
+    s.going.with({ mut going => going.push_linear(Going { id, body: move body }) })
+}
+
+/// Nothing more goes to connection `id`.
+fn Sendings.stop(s: Sendings, id: http.ConnId) needs { std.sys.Fs } {
+    if s.going.with({ mut going => going_to(going, id) }) is .Some(_) { s.forget_place(id.slot) }
+}
+
+priv fn Sendings.forget_place(s: Sendings, slot: u32) needs { std.sys.Fs } {
+    let gone: Option<Going> = s.going.with { mut going =>
+        for i in 0..going.len() { if going[i].id.slot == slot { return (try going.swap_remove(i)).ok() } }
+        .None
+    }
+    if move gone is .Some(one) { one.release() }
+}
+
+priv fn going_to(going: Vec<Going>, id: http.ConnId) -> Option<u64> {
+    for i in 0..going.len() { if going[i].id.slot == id.slot && going[i].id.gen == id.gen { return .Some(i) } }
+    .None
+}
+
+/// The next piece for connection `id`, written to `out`.
+fn Sendings.next(s: Sendings, id: http.ConnId, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    let step: http.PullStep = s.going.with { mut going =>
+        let .Some(i) = going_to(going, id) else { return .Abort }
+        let is_more: Option<bool> = try going[i].body.next(mut out)
+        match is_more { .Some(true) => .More, .Some(false) => .Done, .None => .Abort }
+    }
+    if step != .More { s.stop(id) }
+    step
+}

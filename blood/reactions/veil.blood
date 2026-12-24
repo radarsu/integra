@@ -1,0 +1,229 @@
+/// Sight through clouds: whether a line passes through enough of the clouds with some tags (smoke, for sight), asked
+/// of the field for one line ([[Field.blocks_line]]), or of the clouds gathered once for every line of a tick
+/// ([[Veil]]).
+namespace ig.reactions
+
+/// The most cells a [[Veil]] lays out densely (a quarter of a square kilometre of metre cells).
+priv const DENSE_VEIL: u64 = 262_144
+
+/// A line of sight, and what hides along it: at least `depth` metres of cloud, leaving out `margin` metres at both
+/// ends. Two bodies touching inside a cloud still see each other, and a wisp or the edge of a cloud grazed does not
+/// hide what is past it.
+@derive(Copy, Eq, Show)
+pub struct Sight { pub from: ig.math.Vec3, pub to: ig.math.Vec3, pub margin: f32, pub depth: f32 }
+
+/// The points a line is asked at: every half cell, each in a cloud counting for the stretch of line between two.
+@derive(Copy)
+priv struct Samples {
+    from: ig.math.Vec3
+    delta: ig.math.Vec3
+    length: f32
+    margin: f32
+    span: f32
+    steps: u32
+    step: f32
+    depth: f32
+}
+
+/// None where nothing is left of the line between its margins.
+priv fn samples_of(s: Sight, cell: f32) -> Option<Samples> {
+    let delta = s.to.sub(s.from)
+    let length = delta.length()
+    if length <= 2.0 * s.margin { return .None }
+    let span = length - 2.0 * s.margin
+    let steps = (span / (cell * 0.5)).floor().to_u32() + 1
+    let step = span / steps.to_f32()
+    .Some(Samples { from: s.from, delta, length, margin: s.margin, span, steps, step, depth: s.depth })
+}
+
+/// How far along `delta` sample `k` is.
+@inline
+priv fn Samples.along(s: Samples, k: u32) -> f32 { (s.margin + s.span * (k.to_f32() / s.steps.to_f32())) / s.length }
+@inline
+priv fn Samples.point(s: Samples, k: u32) -> ig.math.Vec3 { s.from.add_scaled(s.delta, s.along(k)) }
+/// Whether `count` samples are as much cloud as hides.
+@inline
+priv fn Samples.deep(s: Samples, count: u32) -> bool { count.to_f32() * s.step >= s.depth }
+
+/// When `cell`'s cloud, if it has any of `tags`, stops hiding: the [[Clock]] reading halfway through its fade-out
+/// ([[fade_ticks]]; 0: it hides until changed). None: no such cloud.
+priv fn thins(defs: Defs, tags: u32, cell: Cell) -> Option<u32> {
+    if cell.air == 0 || defs.material_tags(cell.cloud()) & tags == 0 { return .None }
+    if cell.air_until == 0 { return .Some(0) }
+    let fading = fade_ticks(defs.material_duration(cell.cloud())) / 2
+    .Some(std.num.max(cell.air_until.saturating_sub(fading), 1))
+}
+
+/// Whether a cloud that stops hiding at `until` still hides at `now`.
+@inline
+priv fn hides(until: u32, now: u32) -> bool { until == 0 || now < until }
+
+/// Whether any cloud with one of `tags` exists at all (a fast test before line queries).
+pub fn Field.any_cloud_tagged(f: Field, defs: Defs, tags: u32) -> bool {
+    let found = false
+    f.each { _, cell => found = found || defs.material_tags(cell.cloud()) & tags != 0 }
+    found
+}
+
+/// Whether clouds with any of `tags` hide the end of the line from its start. A cloud past the first half of its
+/// fade-out ([[fade_ticks]]) counts for nothing.
+pub fn Field.blocks_line(f: Field, defs: Defs, tags: u32, sight: Sight) -> bool {
+    if tags == 0 { return false }
+    let .Some(s) = samples_of(sight, f.settings.cell) else { return false }
+    let count: u32 = 0
+    for k in 0..=s.steps {
+        if f.air_at(s.point(k)) is .Some(cell) && thins(defs, tags, cell) is .Some(until) && hides(until, f.clock) {
+            count += 1
+            if s.deep(count) { return true }
+        }
+    }
+    false
+}
+
+/// Where a cloud that hides is: the height of the surface under it (not a number: no cloud), and when it stops hiding.
+@derive(Copy)
+priv struct Hiding { level: f32, until: u32 }
+
+/// The clouds of a field with some tags, gathered once ([[Field.veil]]): answers [[Field.blocks_line]] for those tags
+/// exactly (the same samples, the same test), without looking a cell up for samples that lie outside every such cloud.
+pub struct Veil {
+    priv cell: f32
+    priv cloud_height: f32
+    /// The clouds. Over the cells' bounds, row by row, or, if that is too many cells, only those there are, each in
+    /// its slot of `sparse`.
+    priv clouds: Vec<Hiding>
+    priv sparse: Option<ig.math.Grid>
+    /// Their cell bounds, and the heights they span.
+    priv min: ig.math.Coord
+    priv max: ig.math.Coord
+    priv low: f32
+    priv high: f32
+}
+
+/// The clouds with any of `tags`, gathered once for many [[Veil.blocks_line]] queries (every sight line of a tick);
+/// none when there are none.
+pub fn Field.veil(f: Field, defs: Defs, tags: u32) -> Option<Veil> {
+    if tags == 0 { return .None }
+    let at: Vec<ig.math.Coord> = []
+    let v = Veil {
+        cell: f.settings.cell, cloud_height: f.settings.cloud_height, clouds: [], sparse: .None,
+        min: ig.math.Coord { i: std.i32.MAX, j: std.i32.MAX }, max: ig.math.Coord { i: std.i32.MIN, j: std.i32.MIN },
+        low: std.f32.INFINITY, high: -std.f32.INFINITY,
+    }
+    f.each { where, cell =>
+        if thins(defs, tags, cell) is .Some(until) {
+            let level = cell.level()
+            at.push(where)
+            v.clouds.push(Hiding { level, until })
+            v.min = ig.math.Coord { i: std.num.min(v.min.i, where.i), j: std.num.min(v.min.j, where.j) }
+            v.max = ig.math.Coord { i: std.num.max(v.max.i, where.i), j: std.num.max(v.max.j, where.j) }
+            v.low = v.low.min(level)
+            v.high = v.high.max(level + v.cloud_height)
+        }
+    }
+    if at.len() == 0 { return .None }
+    let (w, h) = ((v.max.i - v.min.i).to_u64() + 1, (v.max.j - v.min.j).to_u64() + 1)
+    if w * h <= DENSE_VEIL {
+        let dense: Vec<Hiding> = Vec.filled(w * h, Hiding { level: std.f32.NAN, until: 0 })
+        for k in 0..at.len() { dense[(at[k].j - v.min.j).to_u64() * w + (at[k].i - v.min.i).to_u64()] = v.clouds[k] }
+        v.clouds = dense
+    } else {
+        let grid = ig.math.Grid {}
+        for k in 0..at.len() { grid.insert(at[k], k.to_u32()) }
+        v.sparse = .Some(grid)
+    }
+    .Some(v)
+}
+
+@inline
+priv fn floor_cell(x: f32) -> i32 { x.floor().to_i32() }
+
+/// [[Field.blocks_line]] for the veil's tags, at the field's [[Clock]] reading `now`.
+pub fn Veil.blocks_line(v: Veil, sight: Sight, now: u32) -> bool {
+    let .Some(s) = samples_of(sight, v.cell) else { return false }
+    // Samples lie on the segment (to rounding): one well clear of the clouds has none in them.
+    let (a, b) = (sight.from, sight.to)
+    if floor_cell(most(a.x, b.x) / v.cell) + 1 < v.min.i || floor_cell(least(a.x, b.x) / v.cell) - 1 > v.max.i
+        || floor_cell(most(a.z, b.z) / v.cell) + 1 < v.min.j || floor_cell(least(a.z, b.z) / v.cell) - 1 > v.max.j
+        || most(a.y, b.y) + 0.01 < v.low || least(a.y, b.y) - 0.01 > v.high {
+        return false
+    }
+    let count: u32 = 0
+    if v.hides_at(s.point(0), now) {
+        count = 1
+        if s.deep(count) { return true }
+    }
+    let .Some(range) = v.clipped(s) else { return false }
+    for k in range.0..=range.1 {
+        if v.hides_at(s.point(k), now) {
+            count += 1
+            if s.deep(count) { return true }
+        }
+    }
+    false
+}
+
+@inline priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Whether the point is in a cloud that hides at `now`.
+@inline
+priv fn Veil.hides_at(v: Veil, p: ig.math.Vec3, now: u32) -> bool {
+    let (i, j) = (floor_cell(p.x / v.cell), floor_cell(p.z / v.cell))
+    if i < v.min.i || i > v.max.i || j < v.min.j || j > v.max.j { return false }
+    let k = match v.sparse {
+        .None => (j - v.min.j).to_u64() * ((v.max.i - v.min.i).to_u64() + 1) + (i - v.min.i).to_u64(),
+        .Some(grid) => {
+            let slot = grid.slot(ig.math.Coord { i, j })
+            if slot == ig.math.Grid.NONE { return false }
+            slot.to_u64()
+        },
+    }
+    let cloud = v.clouds[k]
+    // No level is a number's worth of cloud where there is none.
+    p.y >= cloud.level && p.y <= cloud.level + v.cloud_height && hides(cloud.until, now)
+}
+
+/// The samples after the first that lie within the clouds' bounds, first and last. Each axis of the sampled line is
+/// monotone, so the ends are found by halving, and exactly: clipping the line itself would round differently at the
+/// edges of cells.
+priv fn Veil.clipped(v: Veil, s: Samples) -> Option<(u32, u32)> {
+    let (first, last): (u32, u32) = (1, s.steps)
+    for axis in 0..3 {
+        let rising = s.delta.axis(axis) > 0.0
+        if s.delta.axis(axis) == 0.0 {
+            if v.outside(s, axis, first, false) || v.outside(s, axis, first, true) { return .None }
+            continue
+        }
+        // Before the bounds is below them on a line that rises, above on one that falls; after is the other.
+        if v.outside(s, axis, first, rising) || v.outside(s, axis, last, !rising) { return .None }
+        if v.outside(s, axis, first, !rising) {
+            let (lo, hi) = (first, last)
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if v.outside(s, axis, mid, !rising) { lo = mid + 1 } else { hi = mid }
+            }
+            first = lo
+        }
+        if v.outside(s, axis, last, rising) {
+            let (lo, hi) = (first, last)
+            while lo < hi {
+                let mid = hi - (hi - lo) / 2
+                if v.outside(s, axis, mid, rising) { hi = mid - 1 } else { lo = mid }
+            }
+            last = lo
+        }
+    }
+    .Some((first, last))
+}
+
+/// Whether sample `k` lies above the clouds' bounds along `axis` (`over`), or below them.
+@inline
+priv fn Veil.outside(v: Veil, s: Samples, axis: u64, k: u32, over: bool) -> bool {
+    let value = s.from.axis(axis) + s.delta.axis(axis) * s.along(k)
+    match axis {
+        0 => if over { floor_cell(value / v.cell) > v.max.i } else { floor_cell(value / v.cell) < v.min.i },
+        1 => if over { value > v.high } else { value < v.low },
+        _ => if over { floor_cell(value / v.cell) > v.max.j } else { floor_cell(value / v.cell) < v.min.j },
+    }
+}

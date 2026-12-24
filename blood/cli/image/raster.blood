@@ -1,0 +1,221 @@
+/// RGBA8 pictures in memory: read PNGs and JPEGs, write PNGs, cut, scale, paste and label them.
+namespace ig.cli
+
+/// Rows top to bottom, 4 bytes a pixel.
+@derive(Eq, Show)
+pub struct Image { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
+
+/// `rgba` as a PNG at `path`, in a folder made for it.
+fn write_png(path: str, width: u32, height: u32, rgba: [u8]) needs { std.sys.Fs } fails { Failed } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() {
+        std.sys.Fs.make_dir_all(folder) catch { why => fail Failed { why: "$folder: ${why.kind}" } }
+    }
+    let png = ig.model.quick_png(width, height, rgba)
+    std.sys.Fs.write(path, png) catch { why => fail Failed { why: "$path: ${why.kind}" } }
+}
+
+pub fn Image.filled(width: u32, height: u32, rgba: [u8; 4]) -> Image {
+    let bytes = width.to_u64() * height.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(bytes)
+    for _ in 0..bytes / 4 { pixels.push_bytes(rgba) }
+    Image { width, height, pixels }
+}
+
+/// The PNG or JPEG at `path`.
+pub fn Image.load(path: str) -> Image needs { std.sys.Fs } fails { Failed } {
+    let bytes = std.sys.Fs.read(path) catch { why => fail Failed { why: "$path: ${why.kind}" } }
+    let read = ig.model.decode_image(bytes) catch { why => fail Failed { why: "$path: ${why.why}" } }
+    Image { width: read.width, height: read.height, pixels: read.rgba }
+}
+
+pub fn Image.save(i: Image, path: str) needs { std.sys.Fs } fails { Failed } {
+    write_png(path, i.width, i.height, i.pixels)?
+}
+
+@inline priv fn Image.at(i: Image, x: u32, y: u32) -> u64 { (y.to_u64() * i.width.to_u64() + x.to_u64()) * 4 }
+
+pub fn Image.get(i: Image, x: u32, y: u32) -> [u8; 4] {
+    let at = i.at(x, y)
+    [i.pixels[at], i.pixels[at + 1], i.pixels[at + 2], i.pixels[at + 3]]
+}
+
+/// Nothing outside the picture.
+pub fn Image.put(mut i: Image, x: u32, y: u32, rgba: [u8; 4]) {
+    if x >= i.width || y >= i.height { return }
+    let at = i.at(x, y)
+    for c in 0u64..4 { i.pixels[at + c] = rgba[c] }
+}
+
+/// `rect` (left, top, width, height) clipped to the picture; a failure if nothing of it is left.
+pub fn Image.clip(i: Image, rect: [u32; 4]) -> [u32; 4] fails { Failed } {
+    let right = std.num.min(rect[0].saturating_add(rect[2]), i.width)
+    let bottom = std.num.min(rect[1].saturating_add(rect[3]), i.height)
+    if rect[0] >= right || rect[1] >= bottom {
+        let said = std.text.join(["$side" for side in rect], ", ")
+        fail Failed { why: "rect [$said] lies outside the ${i.width}x${i.height} image" }
+    }
+    [rect[0], rect[1], right - rect[0], bottom - rect[1]]
+}
+
+/// What of it lies in `rect`, which lies inside it.
+pub fn Image.crop(i: Image, rect: [u32; 4]) -> Image {
+    let row = rect[2].to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(row * rect[3].to_u64())
+    for y in rect[1]..rect[1] + rect[3] {
+        let from = i.at(rect[0], y)
+        pixels.push_bytes(i.pixels[from..from + row])
+    }
+    Image { width: rect[2], height: rect[3], pixels }
+}
+
+/// Scaled by `factor`: nearest neighbour (every source pixel a crisp block, for inspecting pixels) or, `smooth`,
+/// bilinear.
+pub fn Image.scaled(i: Image, factor: f32, smooth: bool) -> Image {
+    i.resized(fitted_side(i.width, factor, 0xFFFF_FFFF), fitted_side(i.height, factor, 0xFFFF_FFFF), smooth)
+}
+
+pub fn Image.resized(i: Image, width: u32, height: u32, smooth: bool) -> Image {
+    if width == i.width && height == i.height { return i.clone() }
+    let step_x = i.width.to_f32() / width.to_f32()
+    let step_y = i.height.to_f32() / height.to_f32()
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height {
+        if smooth {
+            let (y0, y1, down) = between(y, step_y, i.height)
+            for x in 0..width {
+                let (x0, x1, along) = between(x, step_x, i.width)
+                let four = [i.at(x0, y0), i.at(x1, y0), i.at(x0, y1), i.at(x1, y1)]
+                for c in 0u64..4 {
+                    let top = i.shown(four[0] + c) * (1.0 - along) + i.shown(four[1] + c) * along
+                    let bottom = i.shown(four[2] + c) * (1.0 - along) + i.shown(four[3] + c) * along
+                    pixels.push((top * (1.0 - down) + bottom * down).round().to_u8())
+                }
+            }
+        } else {
+            let from = std.num.min((y.to_f32() * step_y).to_u32(), i.height - 1)
+            for x in 0..width {
+                pixels.push_bytes(i.get(std.num.min((x.to_f32() * step_x).to_u32(), i.width - 1), from))
+            }
+        }
+    }
+    Image { width, height, pixels }
+}
+
+@inline priv fn Image.shown(i: Image, at: u64) -> f32 { i.pixels[at].to_f32() }
+
+/// The two of `side` pixels that pixel `k` of a scaled picture falls between, and how far past the first.
+@inline priv fn between(k: u32, step: f32, side: u32) -> (u32, u32, f32) {
+    let at = ((k.to_f32() + 0.5) * step - 0.5).clamp(0.0, (side - 1).to_f32())
+    let first = at.to_u32()
+    (first, std.num.min(first + 1, side - 1), at - first.to_f32())
+}
+
+/// Scaled to fit inside `width` by `height`, its shape kept. One much bigger is halved (each pixel the mean of four)
+/// until it is near, so nothing of it is skipped over.
+pub fn Image.fitted(i: Image, width: u32, height: u32) -> Image {
+    let factor = (width.to_f32() / i.width.to_f32()).min(height.to_f32() / i.height.to_f32())
+    let wide = fitted_side(i.width, factor, width)
+    let high = fitted_side(i.height, factor, height)
+    let image = i.clone()
+    let left = factor
+    while left <= 0.5 && image.width >= 2 && image.height >= 2 {
+        image = image.halved()
+        left *= 2.0
+    }
+    image.resized(wide, high, true)
+}
+
+priv fn fitted_side(side: u32, factor: f32, most: u32) -> u32 {
+    std.num.clamp((side.to_f32() * factor).round().to_u32(), 1, most)
+}
+
+priv fn Image.halved(i: Image) -> Image {
+    let half = Image { width: i.width / 2, height: i.height / 2, pixels: [] }
+    half.pixels.reserve(half.width.to_u64() * half.height.to_u64() * 4)
+    for y in 0..half.height {
+        for x in 0..half.width {
+            let above = i.at(2 * x, 2 * y)
+            let below = i.at(2 * x, 2 * y + 1)
+            for c in 0u64..4 {
+                let sum: u32 = 2
+                for at in [above, above + 4, below, below + 4] { sum += i.pixels[at + c].to_u32() }
+                half.pixels.push((sum / 4).to_u8())
+            }
+        }
+    }
+    half
+}
+
+/// Paste `other` with its top-left corner at (`x`, `y`), clipped.
+pub fn Image.blit(mut i: Image, other: Image, x: u32, y: u32) {
+    let row = std.num.min(other.width, i.width.saturating_sub(x)).to_u64() * 4
+    for down in 0..std.num.min(other.height, i.height.saturating_sub(y)) {
+        let from = other.at(0, down)
+        let to = i.at(x, y + down)
+        i.pixels.copy_from_slice(to, other.pixels, from, row)
+    }
+}
+
+/// `rect` (left, top, width, height), clipped, in one colour.
+pub fn Image.fill(mut i: Image, rect: [u32; 4], rgba: [u8; 4]) {
+    for y in rect[1]..std.num.min(rect[1] + rect[3], i.height) {
+        for x in rect[0]..std.num.min(rect[0] + rect[2], i.width) { i.put(x, y, rgba) }
+    }
+}
+
+/// Draw `text` with the embedded font, each font pixel `scale` pixels square.
+pub fn Image.text(mut i: Image, x: u32, y: u32, text: str, scale: u32, rgba: [u8; 4]) {
+    each_pixel(text) { right, down => i.fill([x + right * scale, y + down * scale, scale, scale], rgba) }
+}
+
+/// The font's scale and the height of the strip a label is in, over a cell `width` pixels wide.
+pub fn label_metrics(width: u32) -> (u32, u32) {
+    let scale = std.num.max(std.num.clamp(width / 320, 1, 4), if width >= 200 { 2 } else { 1 })
+    (scale, GLYPH_HEIGHT * scale + 6)
+}
+
+priv const GRID_BACKGROUND: [u8; 4] = [24, 24, 28, 255]
+priv const GRID_LABEL: [u8; 4] = [235, 235, 235, 255]
+priv const GRID_GAP: u32 = 4
+
+/// Pictures in a grid of `columns`, each cell as big as the largest picture (smaller ones centred in theirs), each
+/// with its label in a strip above it (none if `labels` is empty).
+pub fn grid(images: [Image], labels: [str], columns: u32) -> Image {
+    let count = images.len().to_u32()
+    let columns = std.num.clamp(columns, 1, std.num.max(count, 1))
+    let rows = (count + columns - 1) / columns
+    let wide: u32 = if count == 0 { 1 } else { 0 }
+    let high = wide
+    for image in images {
+        wide = std.num.max(wide, image.width)
+        high = std.num.max(high, image.height)
+    }
+    let (scale, strip) = if labels.is_empty() { (1u32, 0u32) } else { label_metrics(wide) }
+    let pitch_x = wide + GRID_GAP
+    let pitch_y = high + strip + GRID_GAP
+    let out = Image.filled(columns * pitch_x - GRID_GAP, rows * pitch_y - GRID_GAP, GRID_BACKGROUND)
+    for i in 0..count {
+        let left = i % columns * pitch_x
+        let top = i / columns * pitch_y
+        if i < labels.len() {
+            // What fits the cell of it: the font is of one width.
+            let fits = wide.saturating_sub(8) / (GLYPH_ADVANCE * scale)
+            out.text(left + 4, top + 3, first_chars(labels[i.to_u64()], fits.to_u64()), scale, GRID_LABEL)
+        }
+        let image = images[i.to_u64()]
+        out.blit(image, left + (wide - image.width) / 2, top + strip + (high - image.height) / 2)
+    }
+    out
+}
+
+priv fn first_chars(text: str, most: u64) -> str {
+    let kept = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most { break }
+        kept.push_char(c)
+        n += 1
+    }
+    kept
+}

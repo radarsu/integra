@@ -1,0 +1,149 @@
+/// A node's links to the other nodes, made as they are used and kept up from then on, each known by where that node
+/// listens ([[NodeInfo.peer]], as the directory names it).
+///
+/// A peer is dialled the first time it is used. When its link breaks it is dialled again, [[RECONNECT_MIN]] later
+/// and twice as long after each failure up to [[RECONNECT_MAX]] (a [[Backoff]]). Nothing waits on a peer that is
+/// down: a call fails at once with [[LinkError.Down]], and a notice is dropped and counted ([[Peers.dropped]]), as is
+/// one that does not fit the link's queue (mail may be lost, by contract). While the first connection is being made
+/// calls and notices queue into it and go out the moment it is up, in order; if it fails, they fail. Notices to one
+/// peer go out in the order they were given, which keeps the mail between two partitions in order; each peer has a
+/// link of its own, so a slow one holds up no other.
+///
+/// Whoever turns the [[Links]] round shows the pool what each turn heard ([[Peers.heed]]).
+namespace ig.cluster
+
+/// The wait before the first reconnection to a peer whose link broke, in nanoseconds.
+pub const RECONNECT_MIN: u64 = 250_000_000
+/// The longest wait between reconnections, reached by doubling.
+pub const RECONNECT_MAX: u64 = 10_000_000_000
+
+priv enum PeerState {
+    /// Connected, or being connected the first time.
+    Up { link: LinkId }
+    /// Its link broke, or never came up, and it is dialled again at `again`.
+    Down { again: u64 }
+    /// It is being dialled again, and down until that comes up.
+    Trying { link: LinkId }
+}
+
+priv struct Peer { at: Endpoint, state: PeerState, backoff: Backoff }
+
+pub struct Peers {
+    priv kind: LinkKind
+    priv peers: Vec<Peer> = []
+    /// Where in `peers` each is, by its address, and by its link while it has one.
+    priv by_place: Map<Endpoint, u64> = Map.new()
+    priv by_link: Map<LinkId, u64> = Map.new()
+    priv dropped: u64 = 0
+    priv chance: ig.math.Rng
+}
+
+/// No peers yet; `seed` draws the waits before they are dialled again.
+pub fn Peers.new(seed: u64, kind: LinkKind = PEER_LINK) -> Peers { Peers { kind, chance: ig.math.Rng.seeded(seed) } }
+
+/// Asks the node at `at`; [[LinkError.Down]] at once while it is down.
+pub fn Peers.call<T: ig.kernel.Wire>(
+    mut peers: Peers, mut links: Links, at: Endpoint, request: T, within: u64 = CALL_TIMEOUT,
+) -> CallId needs { LinkHost } fails { LinkError } {
+    links.call(peers.link_to(mut links, at)?, request, within)?
+}
+
+/// Tells the node at `at`: queued in order behind what it was told before, or dropped and counted when it is down
+/// or its queue is full.
+pub fn Peers.notify<T: ig.kernel.Wire>(mut peers: Peers, mut links: Links, at: Endpoint, request: T)
+    needs { LinkHost } fails { LinkError } {
+    errdefer peers.count_dropped()
+    links.notify(peers.link_to(mut links, at)?, request)?
+}
+
+priv fn Peers.count_dropped(mut peers: Peers) { peers.dropped += 1 }
+
+/// How many notices were dropped so far.
+pub fn Peers.dropped(peers: Peers) -> u64 { peers.dropped }
+
+/// Whether the node at `at` is connected, or being connected the first time.
+pub fn Peers.is_up(peers: Peers, at: Endpoint) -> bool {
+    let .Some(i) = peers.by_place.get_cloned(at) else { return false }
+    peers.peers[i].state is .Up { .. }
+}
+
+/// Which node a link goes to, if it is one of the pool's.
+pub fn Peers.whose(peers: Peers, link: LinkId) -> Option<Endpoint> {
+    let i = peers.by_link.get_cloned(link)?
+    .Some(peers.peers[i].at)
+}
+
+/// Takes in what a turn of `links` heard of the peers' links, and dials those whose wait is over.
+pub fn Peers.heed(mut peers: Peers, mut links: Links, events: LinkEvents) needs { LinkHost } {
+    for event in events.list {
+        match event {
+            .Opened { link } => peers.opened(link),
+            .Closed { link, .. } => peers.lost(link, links.now()),
+            _ => {},
+        }
+    }
+    while peers.due(links.now()) is .Some(at) { peers.dialled(at, links.dial(at, peers.kind)) }
+    links.wake_by(peers.next_try())
+}
+
+/// Closes every link and forgets every peer.
+pub fn Peers.close(mut peers: Peers, mut links: Links) {
+    for peer in peers.peers {
+        match peer.state { .Up { link } | .Trying { link } => links.close(link), .Down { .. } => {} }
+    }
+    peers.peers = []
+    peers.by_place = Map.new()
+    peers.by_link = Map.new()
+}
+
+/// The link to `at`, dialled the first time it is asked for.
+priv fn Peers.link_to(mut peers: Peers, mut links: Links, at: Endpoint) -> LinkId
+    needs { LinkHost } fails { LinkError } {
+    match peers.by_place.get_cloned(at) {
+        .Some(i) => match peers.peers[i].state { .Up { link } => link, _ => fail .Down },
+        .None => {
+            let link = links.dial(at, peers.kind)
+            peers.dialled(at, link)
+            link
+        },
+    }
+}
+
+// ---- how each stands ----
+
+/// `at` is being dialled over `link`: the first time it counts as up meanwhile.
+pub fn Peers.dialled(mut peers: Peers, at: Endpoint, link: LinkId) {
+    let i = peers.by_place.get_cloned(at) ?? peers.peers.len()
+    if i == peers.peers.len() {
+        let backoff = Backoff.new(RECONNECT_MIN, RECONNECT_MAX, peers.chance.next_u64())
+        peers.peers.push(Peer { at, state: .Up { link }, backoff })
+        peers.by_place.insert(at, i)
+    } else {
+        peers.peers[i].state = .Trying { link }
+    }
+    peers.by_link.insert(link, i)
+}
+
+pub fn Peers.opened(mut peers: Peers, link: LinkId) {
+    let .Some(i) = peers.by_link.get_cloned(link) else { return }
+    peers.peers[i].backoff.reset()
+    if !ig.math.fault("cluster.reconnected_peer_stays_down") { peers.peers[i].state = .Up { link } }
+}
+
+pub fn Peers.lost(mut peers: Peers, link: LinkId, now: u64) {
+    let .Some(i) = peers.by_link.remove(link) else { return }
+    peers.peers[i].state = .Down { again: now + peers.peers[i].backoff.wait() }
+}
+
+/// A peer whose wait is over by `now`.
+pub fn Peers.due(peers: Peers, now: u64) -> Option<Endpoint> {
+    for peer in peers.peers { if peer.state is .Down { again } && again <= now { return .Some(peer.at) } }
+    .None
+}
+
+/// When the first of those down is dialled again.
+pub fn Peers.next_try(peers: Peers) -> u64 {
+    let next = FOREVER
+    for peer in peers.peers { if peer.state is .Down { again } { next = std.num.min(next, again) } }
+    next
+}

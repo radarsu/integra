@@ -1,0 +1,494 @@
+/// BVH → [[ClipFile]]: offline, reproducible clip conversion.
+///
+/// 1. **Retarget** onto the canonical humanoid ([[Humanoid]]): each mapped joint's
+///    model-space rotation, composed with the alignment from the file's own zero pose (every
+///    channel 0) to the canonical T-pose. Bone directions are all that is matched, so the file's
+///    rest pose and proportions do not matter.
+/// 2. **Feet**: ground contacts where an ankle or toe is near its lowest height and nearly still.
+/// 3. **Trim**: a cycle starts on a left-foot strike and runs a whole number of gait cycles, the
+///    end chosen where the pose (and its motion) best matches the start; the small remaining
+///    difference is spread over the loop so it joins seamlessly. Idle loops (no steps) pick the
+///    best-matching pair of frames within a duration range.
+/// 4. **Root motion**: the heading is turned so travel is along +Z; the average forward motion
+///    becomes `speed`, what is left (sway, surge, bob) stays in the root offset.
+/// 5. **Resample** to the output rate (30 fps), quantise.
+///
+/// The report warns of what an import cannot fix and a person must look at: a loop whose ends
+/// differ a lot, and **capture dropouts** inside the frames used, where the file repeats one frame
+/// (every channel identical) while the markers were lost; played back that is a freeze and then
+/// a jump. CMU's optical takes have them (93_05, 93_08); pick a range around them.
+namespace ig.model.anim
+
+/// One clip to import, as written in a manifest.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ClipSpec {
+    /// Output name (the file is `<name>.json` next to the manifest).
+    pub name: str
+    /// BVH file name, looked up in the directory given to the importer.
+    pub bvh: str
+    /// Provenance, copied into the clip (dataset, subject/trial, licence).
+    pub source: str = ""
+    /// `true`: a loop (a gait cycle, or an idle); `false`: plays once.
+    pub looping: bool
+    /// Source frames to use, the first and the one past the last (default: all but frame 0, which
+    /// conversions often use for a T-pose).
+    pub range: Option<Vec<u64>> = .None
+    /// Gait cycles (left strike to left strike) per loop; 0 for an idle (loops where the pose
+    /// best repeats within `idle_seconds`).
+    pub cycles: u64 = 1
+    /// The capture's real frame rate, when the file's `Frame Time` is wrong.
+    pub source_fps: Option<f32> = .None
+    /// Heading correction in degrees; one-shots otherwise face their initial hips.
+    pub heading: Option<f32> = .None
+    /// Flatten horizontal root sway for actions driven by game movement.
+    pub in_place: bool = false
+    /// Reflect the motion across X (swap left/right, including foot contacts).
+    pub mirror: bool = false
+    /// Named seconds in the OUTPUT clip (e.g. release).
+    pub events: Named<f32> = Named { names: [], items: [] }
+    /// For loops without steps (idles): shortest and longest loop, seconds.
+    pub idle_seconds: ig.math.Vec2 = ig.math.Vec2 { x: 2.0, y: 6.0 }
+    /// Make a gait cycle left-right symmetric: average it with its own mirror image half a
+    /// cycle later (evens out a limp or a favoured side).
+    pub symmetric: bool = false
+    pub note: str = ""
+}
+
+/// A set of clips to import and how the source names its joints.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Manifest {
+    pub note: str = ""
+    /// Output frames per second.
+    pub fps: f32 = 30.0
+    /// Canonical bone → source joint name (default: the MotionBuilder names).
+    pub joints: Named<str> = Named { names: [], items: [] }
+    pub clips: Vec<ClipSpec>
+}
+
+/// The source's joint for each of [[BONES]]: the MotionBuilder names, but where the manifest says.
+pub fn Manifest.joint_names(m: Manifest) -> Vec<str> fails { Error } {
+    let names = named_all(MOTIONBUILDER_NAMES)
+    for i in 0..m.joints.len() {
+        let .Some(b) = bone(m.joints.names[i]) else {
+            fail Error { why: "`${m.joints.names[i]}` is not a humanoid bone" }
+        }
+        names[b] = m.joints.items[i].clone()
+    }
+    names
+}
+
+/// What the importer found, for the person (or agent) running it.
+@derive(Eq, Show, std.Json)
+pub struct ImportReport {
+    pub name: str
+    pub source_fps: f32
+    pub source_frames: u64
+    /// Source frames used, the first and the one past the last.
+    pub used: ig.math.Vec2
+    pub frames: u64
+    pub seconds: f32
+    /// Leg length in source units.
+    pub source_leg: f32
+    /// Leg lengths per second.
+    pub speed: f32
+    /// Largest per-bone rotation jump across the loop seam before it was spread out, degrees.
+    pub seam_degrees: f32
+    /// Fraction of frames each foot is on the ground: the left, the right.
+    pub contact: ig.math.Vec2
+    pub events: Named<f32>
+    pub warnings: Vec<str>
+}
+
+/// One source frame, retargeted.
+@derive(Copy)
+priv struct Captured {
+    /// Canonical model-space rotations.
+    global: [ig.model.Quat; 25]
+    /// The same, each relative to its parent, turned to face +Z (so poses compare whatever way they
+    /// face).
+    local: [ig.model.Quat; 25]
+    hips: ig.math.Vec3
+    ankle: [ig.math.Vec3; 2]
+    toe: [ig.math.Vec3; 2]
+    contact: [bool; 2]
+}
+
+/// The frames of a capture used, on the canonical humanoid.
+priv struct Capture {
+    frames: Vec<Captured>
+    /// A second of them.
+    fps: f32
+    /// Leg length in source units.
+    leg: f32
+}
+
+/// The shortest run of repeated frames [[Bvh.dropouts]] reports: real captures never hold every
+/// channel exactly still for three frames.
+pub const DROPOUT_FRAMES: u64 = 3
+
+/// Frames a capture's markers were lost for: runs of at least [[DROPOUT_FRAMES]] frames in
+/// `from..=to` that repeat the frame before them exactly (every channel), as (first, length).
+pub fn Bvh.dropouts(b: Bvh, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    let end = std.num.min(to + 1, b.frames())
+    let f = std.num.max(from, 1)
+    while f < end {
+        let start = f
+        while f < end && b.repeats(f, start - 1) { f += 1 }
+        if f - start >= DROPOUT_FRAMES { runs.push((start, f - start)) }
+        f = std.num.max(f, start + 1)
+    }
+    runs
+}
+
+priv fn Bvh.repeats(b: Bvh, f: u64, other: u64) -> bool {
+    let n = b.channel_count
+    for k in 0..n { if b.values[f * n + k] != b.values[other * n + k] { return false } }
+    true
+}
+
+priv fn round4(v: f32) -> f32 { (v * 10000.0).round() / 10000.0 }
+
+priv fn round_point(v: ig.math.Vec3) -> ig.math.Vec3 { ig.math.vec3(round4(v.x), round4(v.y), round4(v.z)) }
+
+priv fn locals_of(global: [ig.model.Quat]) -> [ig.model.Quat; 25] {
+    let out: [ig.model.Quat; 25] = [global[0]; 25]
+    for i in 1..BONE_COUNT { out[i] = global[PARENTS[i]].conjugate().mul(global[i]) }
+    out
+}
+
+priv fn turned_all(by: ig.model.Quat, global: [ig.model.Quat]) -> [ig.model.Quat; 25] {
+    let out: [ig.model.Quat; 25] = [ig.model.Quat.IDENTITY; 25]
+    for i in 0..BONE_COUNT { out[i] = by.mul(global[i]) }
+    out
+}
+
+/// Mirror a local rotation through the YZ plane (left ↔ right).
+@inline
+pub fn mirror_rotation(q: ig.model.Quat) -> ig.model.Quat { ig.model.Quat { x: q.x, y: -q.y, z: -q.z, w: q.w } }
+
+/// Which way a facing points, radians from +Z towards +X.
+@inline priv fn yaw_of(z: ig.math.Vec3) -> f32 { ig.math.atan2(z.x, z.z) }
+
+/// The clip `spec` asks of `bvh`, whose joint for each of [[BONES]] is named in `joints`, at `fps`
+/// frames a second; and what was found.
+pub fn import_clip(bvh: Bvh, spec: ClipSpec, joints: [str], fps: f32) -> (ClipFile, ImportReport) fails { Error } {
+    let map: [Option<u64>; 25] = [.None; 25]
+    for i in 0..BONE_COUNT { map[i] = bvh.find(joints[i]) }
+    for required in [HIPS, THIGH_L, SHIN_L, FOOT_L, THIGH_R, SHIN_R, FOOT_R] {
+        if map[required] is .None { fail Error { why: "${spec.bvh}: no joint for `${BONES[required]}`" } }
+    }
+    let zero = bvh.zero_pose()
+    let positions: [Option<ig.math.Vec3>; 25] = [.None; 25]
+    for i in 0..BONE_COUNT { if map[i] is .Some(j) { positions[i] = .Some(zero[j].translation) } }
+    let leg = leg_of(positions, THIGH_L)
+    // Hips above the hip joints, in the zero pose (canonical rest: legs straight below those).
+    let pelvis_drop = height_of(positions[HIPS]) - 0.5 * (height_of(positions[THIGH_L]) + height_of(positions[THIGH_R]))
+
+    let total = bvh.frames()
+    let first: u64 = if total > 1 { 1 } else { 0 }
+    let end = total
+    if spec.range is .Some(range) {
+        if range.len() != 2 { fail Error { why: "${spec.name}: `range` is a first frame and an end" } }
+        first = range[0]
+        end = std.num.min(range[1], total)
+    }
+    if end < first + 8 { fail Error { why: "${spec.bvh}: range [$first, $end) is too short" } }
+    let source_fps = spec.source_fps ?? 1.0 / bvh.frame_time
+    let align = alignment(positions)
+    let capture = Capture { frames: Vec.from_fn(end - first, { f => captured(bvh, first + f, map, align) }), fps: source_fps, leg }
+    let n = capture.frames.len()
+    let ankle_floor: [f32; 2] = [capture.find_contacts(0), capture.find_contacts(1)]
+
+    // ---- trim ---------------------------------------------------------------------------------
+    let warnings: Vec<str> = []
+    let (a, b) = if spec.looping { capture.find_loop(spec)? } else { (0u64, n - 1) }
+    let from = capture.frames[a]
+    let to = capture.frames[b]
+    let seam: f32 = 0.0
+    if spec.looping {
+        for i in 0..BONE_COUNT { seam = seam.max(from.local[i].conjugate().mul(to.local[i]).angle()) }
+        seam = seam * 57.295_779_513_082_32
+        if seam > 15.0 {
+            warnings.push("the loop's ends differ by up to ${std.text.fmt_f32_fixed_ties_even(seam, 0)}° (spread over the loop)")
+        }
+    }
+    for (start, length) in bvh.dropouts(first + a, first + b) {
+        warnings.push("source frames $start-${start + length - 1} repeat frame ${start - 1} (a capture dropout: it plays as a freeze, then a jump)")
+    }
+
+    // ---- heading and root motion --------------------------------------------------------------
+    let travel = to.hips.sub(from.hips).horizontal()
+    let span_seconds = (b - a).to_f32() / source_fps
+    let yaw = if spec.heading is .Some(degrees) {
+        radians(degrees)
+    } else if !spec.looping {
+        yaw_of(from.global[HIPS].rotate(ig.math.Vec3.Z))
+    } else if travel.length() > 0.4 * leg {
+        yaw_of(travel)
+    } else {
+        // Standing: face where the hips face, on average.
+        let facing = ig.math.Vec3.ZERO
+        for f in a..=b { facing = facing.add(capture.frames[f].global[HIPS].rotate(ig.math.Vec3.Z).horizontal()) }
+        yaw_of(facing)
+    }
+    let heading = turn_y(-yaw)
+    let velocity = heading.rotate(travel).over(span_seconds)
+    let standing_hips = 0.5 * (ankle_floor[0] + ankle_floor[1]) + leg + pelvis_drop
+
+    // ---- resample -----------------------------------------------------------------------------
+    let span = (b - a).to_f32()
+    let count = std.num.max((span / source_fps * fps).round().to_u64(), 2)
+    let step = if spec.looping { span / count.to_f32() } else { span / (count - 1).to_f32() }
+    let start_hips = capture.at(a.to_f32(), heading).1
+    let rotations: Vec<[ig.model.Quat; 25]> = Vec.with_capacity(count)
+    let root: Vec<ig.math.Vec3> = Vec.with_capacity(count)
+    let contacts: Vec<[bool; 2]> = Vec.with_capacity(count)
+    for k in 0..count {
+        let x = a.to_f32() + k.to_f32() * step
+        let (local, hips) = capture.at(x, heading)
+        let moved = hips.sub(start_hips).sub(velocity.scale((x - a.to_f32()) / source_fps))
+        rotations.push(local)
+        root.push(ig.math.vec3(moved.x / leg, (hips.y - standing_hips) / leg, moved.z / leg))
+        contacts.push(capture.frames[std.num.min(x.round().to_u64(), n - 1)].contact)
+    }
+    // The start, or for a loop the middle, stays where the body stood.
+    let origin = root[0]
+    if spec.looping {
+        // Spread the seam: the frame after the last (source frame b) must equal the first.
+        let (end_local, end_hips) = capture.at(b.to_f32(), heading)
+        let moved = end_hips.sub(start_hips).sub(velocity.scale(span_seconds))
+        let gap = root[0].sub(ig.math.vec3(moved.x / leg, (end_hips.y - standing_hips) / leg, moved.z / leg))
+        let was = rotations[0]
+        for k in 0..count {
+            let u = k.to_f32() / count.to_f32()
+            root[k] = root[k].add(gap.scale(u))
+            for i in 0..BONE_COUNT { rotations[k][i] = was[i].mul(end_local[i].conjugate()).scale(u).mul(rotations[k][i]) }
+        }
+        origin = ig.math.Vec3.ZERO
+        for r in root { origin = origin.add(r) }
+        origin = origin.over(count.to_f32())
+    }
+    for k in 0..count {
+        root[k].x -= origin.x
+        root[k].z -= origin.z
+    }
+    if spec.mirror {
+        for k in 0..count {
+            let was = rotations[k]
+            for i in 0..BONE_COUNT { rotations[k][i] = mirror_rotation(was[MIRROR[i]]) }
+            root[k].x = -root[k].x
+            contacts[k] = [contacts[k][1], contacts[k][0]]
+        }
+    }
+    if spec.symmetric && spec.looping { symmetrise(mut rotations, mut root) }
+
+    // ---- events -------------------------------------------------------------------------------
+    let events: Named<f32> = Named { names: [], items: [] }
+    if !spec.looping {
+        let (up, down) = longest_flight(contacts)
+        if down > up {
+            events.put("takeoff", up.to_f32() / fps)
+            events.put("touchdown", down.to_f32() / fps)
+        }
+    }
+    if spec.in_place { for k in 0..count { root[k] = ig.math.vec3(0.0, root[k].y, 0.0) } }
+    let duration = (count - 1).to_f32() / fps
+    for i in 0..spec.events.len() {
+        let t = spec.events.items[i]
+        if !(t >= 0.0 && t <= duration) { fail Error { why: "${spec.name}: event ${spec.events.names[i]} outside clip" } }
+        events.put(spec.events.names[i], t)
+    }
+    let file = ClipFile {
+        name: spec.name.clone(), source: spec.source.clone(), fps, looping: spec.looping,
+        speed: round4(if spec.looping { velocity.z.max(0.0) / leg } else { (velocity.z / leg).max(0.0) }),
+        bones: named_all(BONES), root: [round_point(r) for r in root], rotations: Vec.with_capacity(count * BONE_COUNT * 3),
+        contacts: [], events: events.clone(),
+    }
+    for frame in rotations { for q in frame { for c in quantise(q) { file.rotations.push(c) } } }
+    let share: [f32; 2] = [0.0; 2]
+    for foot in 0u64..2 {
+        let marks: Vec<u8> = [if c[foot] { '#' } else { '.' } for c in contacts]
+        share[foot] = marks.count({ m => m == '#' }).to_f32() / count.to_f32()
+        file.contacts.push(move marks.into_str() ?? "")
+    }
+    let report = ImportReport {
+        name: spec.name.clone(), source_fps, source_frames: total, used: ig.math.vec2((first + a).to_f32(), (first + b).to_f32()),
+        frames: count, seconds: count.to_f32() / fps, source_leg: leg, speed: file.speed, seam_degrees: seam,
+        contact: ig.math.vec2(share[0], share[1]), events, warnings,
+    }
+    (file, report)
+}
+
+/// Frame `f` of `bvh` retargeted: canonical bone `i` its joint `map[i]`.
+priv fn captured(bvh: Bvh, f: u64, map: [Option<u64>], align: [ig.model.Quat]) -> Captured {
+    let world = bvh.global(f)
+    let global: [ig.model.Quat; 25] = [ig.model.Quat.IDENTITY; 25]
+    for i in 0..BONE_COUNT {
+        if map[i] is .Some(j) { global[i] = world[j].rotation.mul(align[i].conjugate()) } else if i > 0 { global[i] = global[PARENTS[i]] }
+    }
+    let ankle = [place_of(world, map, FOOT_L, FOOT_L), place_of(world, map, FOOT_R, FOOT_R)]
+    let free = turn_y(-yaw_of(global[HIPS].rotate(ig.math.Vec3.Z)))
+    Captured {
+        global, local: locals_of(turned_all(free, global)), hips: place_of(world, map, HIPS, HIPS), ankle,
+        toe: [place_of(world, map, TOE_L, FOOT_L), place_of(world, map, TOE_R, FOOT_R)], contact: [false, false],
+    }
+}
+
+/// Where bone `b` is, or `other` where the capture lacks it.
+priv fn place_of(world: [ig.model.Rigid], map: [Option<u64>], b: u64, other: u64) -> ig.math.Vec3 {
+    world[map[b] ?? map[other] ?? 0].translation
+}
+
+/// Mark where foot `foot` is on the ground; how low its ankle gets.
+priv fn Capture.find_contacts(mut c: Capture, foot: u64) -> f32 {
+    let n = c.frames.len()
+    let ankle_low = low_of([f.ankle[foot].y for f in c.frames])
+    let toe_low = low_of([f.toe[foot].y for f in c.frames])
+    for f in 0..n {
+        let before = c.frames[if f > 2 { f - 2 } else { 0 }]
+        let after = c.frames[std.num.min(f + 2, n - 1)]
+        let steps = std.num.min(f + 2, n - 1) - (if f > 2 { f - 2 } else { 0 })
+        let ankle_speed = after.ankle[foot].sub(before.ankle[foot]).horizontal().length() * c.fps / std.num.max(steps, 1).to_f32()
+        let toe_speed = after.toe[foot].sub(before.toe[foot]).horizontal().length() * c.fps / std.num.max(steps, 1).to_f32()
+        let is_ankle_down = c.frames[f].ankle[foot].y - ankle_low < 0.06 * c.leg && ankle_speed < 0.8 * c.leg
+        let is_toe_down = c.frames[f].toe[foot].y - toe_low < 0.05 * c.leg && toe_speed < 0.8 * c.leg
+        c.frames[f].contact[foot] = is_ankle_down || is_toe_down
+    }
+    // Clean flicker: fill short gaps, then drop short touches (about 40 ms).
+    let short = std.num.max((0.04 * c.fps).round().to_u64(), 1)
+    c.clean(foot, true, short)
+    c.clean(foot, false, short)
+    ankle_low
+}
+
+/// The height a thirtieth of `heights` are below.
+priv fn low_of(move heights: Vec<f32>) -> f32 {
+    std.slice.sort_f32(mut heights)
+    heights[((heights.len() - 1).to_f32() * 0.03).to_u64()]
+}
+
+/// Fill gaps (`fill`) or drop touches (not `fill`) shorter than `short` frames in one foot's contacts.
+priv fn Capture.clean(mut c: Capture, foot: u64, fill: bool, short: u64) {
+    let n = c.frames.len()
+    let f: u64 = 0
+    while f < n {
+        if c.frames[f].contact[foot] == fill { f += 1; continue }
+        let start = f
+        while f < n && c.frames[f].contact[foot] != fill { f += 1 }
+        // A run of the other value: flip it if short and bounded on both sides.
+        if f - start < short && start > 0 && f < n { for k in start..f { c.frames[k].contact[foot] = fill } }
+    }
+}
+
+/// How unlike frames `a` and `b` (and the two either side of each) are.
+priv fn Capture.distance(c: Capture, a: u64, b: u64) -> f32 {
+    let sum: f32 = 0.0
+    let last = c.frames.len().to_i64() - 1
+    for k in -2i64..=2 {
+        let from = std.num.clamp(a.to_i64() + k, 0, last).to_u64()
+        let to = std.num.clamp(b.to_i64() + k, 0, last).to_u64()
+        for i in 0..BONE_COUNT { sum += 1.0 - c.frames[from].local[i].dot(c.frames[to].local[i]).abs().min(1.0) }
+    }
+    sum
+}
+
+/// The best pair of frames found to loop between, and how unlike they are.
+@derive(Copy)
+priv struct Loop { d: f32, a: u64, b: u64 }
+
+priv fn Loop.offer(mut l: Loop, c: Capture, a: u64, b: u64) {
+    let d = c.distance(a, b)
+    if d < l.d { l = Loop { d, a, b } }
+}
+
+/// The frames a loop runs between.
+priv fn Capture.find_loop(c: Capture, spec: ClipSpec) -> (u64, u64) fails { Error } {
+    let n = c.frames.len()
+    let strikes: Vec<u64> = []
+    for f in 1..n { if c.frames[f].contact[0] && !c.frames[f - 1].contact[0] { strikes.push(f) } }
+    let best = Loop { d: std.f32.MAX, a: 0, b: 0 }
+    if spec.cycles > 0 && strikes.len() > spec.cycles {
+        let window = (0.06 * c.fps).to_i64()
+        for k in 0..strikes.len() - spec.cycles {
+            for da in -window..=window {
+                for db in -window..=window {
+                    let a = strikes[k].to_i64() + da
+                    let b = strikes[k + spec.cycles].to_i64() + db
+                    if a >= 2 && b <= n.to_i64() - 3 && b - a >= 8 { best.offer(c, a.to_u64(), b.to_u64()) }
+                }
+            }
+        }
+        if best.d == std.f32.MAX { fail Error { why: "${spec.bvh}: no complete cycle inside the range" } }
+        return (best.a, best.b)
+    }
+    // Too few left strikes for the strike search: find the loop by pose period instead.
+    // With steps, a gait cycle is 0.4-1.6 s; without, an idle's range applies.
+    let cycles = spec.cycles.to_f32()
+    let seconds = if spec.cycles > 0 { ig.math.vec2(0.4 * cycles, 1.6 * cycles) } else { spec.idle_seconds }
+    let shortest = (seconds.x * c.fps).to_u64()
+    let longest = (seconds.y * c.fps).to_u64()
+    let step = std.num.max((c.fps / 30.0).to_u64(), 1)
+    let a: u64 = 2
+    while a + shortest + 3 < n {
+        let b = a + shortest
+        while b <= std.num.min(a + longest, n - 3) {
+            best.offer(c, a, b)
+            b += step
+        }
+        a += step
+    }
+    if best.d == std.f32.MAX { fail Error { why: "${spec.bvh}: range shorter than the shortest idle loop" } }
+    // Refine at full rate.
+    let rough = best
+    for a in std.num.max(if rough.a > step { rough.a - step } else { 0 }, 2)..=std.num.min(rough.a + step, n - 3) {
+        for b in (if rough.b > step { rough.b - step } else { 0 })..=std.num.min(rough.b + step, n - 3) {
+            if b > a + 8 { best.offer(c, a, b) }
+        }
+    }
+    (best.a, best.b)
+}
+
+/// The pose at source frame `x` turned by `heading` (its bones' local rotations), and where the hips
+/// are.
+priv fn Capture.at(c: Capture, x: f32, heading: ig.model.Quat) -> ([ig.model.Quat; 25], ig.math.Vec3) {
+    let n = c.frames.len()
+    let within = x.clamp(0.0, (n - 1).to_f32())
+    let i = std.num.min(within.to_u64(), n - 2)
+    let t = within - i.to_f32()
+    let global: [ig.model.Quat; 25] = [ig.model.Quat.IDENTITY; 25]
+    for k in 0..BONE_COUNT { global[k] = heading.mul(c.frames[i].global[k].nlerp(c.frames[i + 1].global[k], t)) }
+    (locals_of(global), heading.rotate(c.frames[i].hips.lerp(c.frames[i + 1].hips, t)))
+}
+
+/// The longest stretch with neither foot down (the jump), its first frame and the one after its last.
+priv fn longest_flight(contacts: [[bool; 2]]) -> (u64, u64) {
+    let best: (u64, u64) = (0, 0)
+    let start: u64 = 0
+    for k in 0..contacts.len() {
+        if contacts[k][0] || contacts[k][1] { start = k + 1; continue }
+        if k + 1 - start > best.1 - best.0 { best = (start, k + 1) }
+    }
+    best
+}
+
+/// Average a gait cycle with its mirror image half a cycle on.
+priv fn symmetrise(mut rotations: Vec<[ig.model.Quat; 25]>, mut root: Vec<ig.math.Vec3>) {
+    let n = rotations.len()
+    let original = rotations.clone()
+    let was = root.clone()
+    for k in 0..n {
+        // Half a cycle on, between frames when the count is odd.
+        let x = k.to_f32() + n.to_f32() / 2.0
+        let i = x.to_u64() % n
+        let j = (i + 1) % n
+        let t = x - x.floor()
+        for b in 0..BONE_COUNT {
+            let other = original[i][MIRROR[b]].nlerp(original[j][MIRROR[b]], t)
+            rotations[k][b] = original[k][b].nlerp(mirror_rotation(other), 0.5)
+        }
+        root[k] = was[k].add(was[i].lerp(was[j], t).mirror_x()).scale(0.5)
+    }
+}

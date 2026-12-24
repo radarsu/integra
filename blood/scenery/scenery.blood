@@ -1,0 +1,237 @@
+/// What stands still in a generated world, given to the renderer: a land's ground, its water and its ground cover
+/// ([[Scenery.land]]), the props scattered over it ([[Scenery.props]]) and a town's buildings with their lamps
+/// ([[Scenery.town]]).
+///
+/// The generators (`ig.terrain`, `ig.props`, `ig.settlement`) know no renderer, and `ig.render` knows none of them:
+/// this is where the vertices, surfaces and levels of the one become those of the other, the same for every game.
+/// Everything is uploaded once and stays on the GPU; a frame draws it by naming it:
+///
+///     let scenery = ig.scenery.Scenery.new()
+///     scenery.land(mut renderer, land, props, .{})
+///     scenery.props(mut renderer, props, .{}, { name => recipes.lookup(name) })
+///     scenery.town(mut renderer, town, style, land)
+///     ... each frame:
+///     Frame { meshes: scenery.batches, blades: scenery.cover(reach), box_sets: scenery.boxes, .. }
+///
+/// A world raised anew (its recipe changed while it runs) is another [[Scenery]], once [[Scenery.clear]] let go of
+/// this one.
+namespace ig.scenery
+
+pub struct Scenery {
+    /// For `Frame.meshes` and `Frame.box_sets`.
+    pub batches: Vec<ig.render.MeshBatch> = []
+    pub boxes: Vec<ig.render.BoxSetId> = []
+    /// What glows in and round its buildings: for `Effects.lamps`.
+    pub lamps: Vec<ig.render.Lamp> = []
+    priv blades: Vec<ig.render.BladesId> = []
+    priv meshes: Vec<ig.render.MeshId> = []
+    priv ground: Option<ig.render.LandId> = .None
+}
+
+/// Nothing raised yet.
+pub fn Scenery.new() -> Scenery { Scenery {} }
+
+/// How finely a world is drawn: a game's setting, told from a file.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Detail {
+    /// Cells along a chunk of ground, which is culled as one.
+    pub chunk: u64 = 32
+    /// Cells along a square of ground cover, and how much of what grows there is drawn (0..1: 0 for none).
+    pub cover_chunk: u32 = 16
+    pub cover: f32 = 1.0
+    /// How far every level of a prop is drawn before a plainer one is, against as far as it should be.
+    pub reach: f32 = 1.0
+}
+
+/// How near a trunk or a branch may stand in the way of whoever the picture is of (`Frame.clearing`), metres.
+priv const GIVES_WAY: f32 = 14.0
+
+@inline
+priv fn ground_vertex(v: ig.terrain.Vertex) -> ig.render.MeshVertex {
+    .{ position: v.position, normal: v.normal, color: v.color, occlusion: v.occlusion, sway: v.sway, params: v.params }
+}
+
+/// `land`'s ground, shaded under the crowns of `props`, its water, and what covers it.
+pub fn Scenery.land(
+    mut s: Scenery, mut r: ig.render.Renderer, land: ig.terrain.Land, props: ig.terrain.Props, detail: Detail
+) needs { ig.gpu.Driver } {
+    let ground = ig.terrain.GroundLook.of(land, props, detail.chunk)
+    s.ground = r.light.ground.upload(samples_of(land, ground))
+    r.light.ground.draw(mut r.core, s.ground)
+    for index in 0..ground.chunk_count() {
+        let chunk = ground.chunk_mesh(land, index, { _x, _z => false })
+        s.surface(mut r, chunk, .Ground, .{ glow: ig.render.OF_LAND })
+    }
+    for water in land.water_meshes() { s.surface(mut r, water, .Water, .{ gloss: 1.0 }) }
+    if detail.cover <= 0.0 || !land.grows_cover() { return }
+    let cover = ig.terrain.Cover.of(land)
+    let (low, high) = (land.ground.frame.origin, land.ground.frame.far())
+    let side = std.num.max(detail.cover_chunk, 1)
+    let step = side.to_f32() * ig.terrain.COVER_CELL
+    for j in (low.y / step).floor().to_i32()..(high.y / step).ceil().to_i32() {
+        for i in (low.x / step).floor().to_i32()..(high.x / step).ceil().to_i32() {
+            let (x, z) = (i * side.to_i32(), j * side.to_i32())
+            let grown = cover.blades(land, ground.appearance, x, z, side, detail.cover)
+            if grown.is_empty() { continue }
+            s.blades.push(r.meshes.blades.add(mut r.core, grown.map({ b => ig.render.Blade {
+                position: b.position, facing: b.facing, height: b.height, width: b.width, bend: b.bend, base: b.base
+                tip: b.tip, occlusion: b.occlusion
+            } })))
+        }
+    }
+}
+
+/// The ground as the renderer bakes it.
+priv fn samples_of(land: ig.terrain.Land, look: ig.terrain.GroundLook) -> ig.render.Land {
+    let f = look.frame
+    let samples: Vec<ig.render.LandSample> = Vec.with_capacity(f.nx * f.nz)
+    for j in 0..f.nz {
+        for i in 0..f.nx {
+            let v = look.vertex(land, i, j)
+            samples.push(ig.render.LandSample.new(v.position.y, v.normal, v.color, v.params))
+        }
+    }
+    ig.render.Land { origin: f.origin, cell: f.cell, across: f.nx.to_u32(), deep: f.nz.to_u32(), samples }
+}
+
+/// One mesh of a land, where it was made.
+priv fn Scenery.surface(
+    mut s: Scenery, mut r: ig.render.Renderer, mesh: ig.terrain.Mesh, shading: ig.render.Shading, placed: ig.render.MeshInstance
+) needs { ig.gpu.Driver } {
+    if mesh.indices.is_empty() { return }
+    let id = r.meshes.statics.upload(mut r.core, mesh.vertices.map({ v => ground_vertex(v) }), mesh.indices, shading)
+    s.place(mut r, id, placed)
+}
+
+priv fn Scenery.place(mut s: Scenery, mut r: ig.render.Renderer, mesh: ig.render.MeshId, placed: ig.render.MeshInstance)
+    needs { ig.gpu.Driver } {
+    s.meshes.push(mesh)
+    s.batches.push(.Retained(r.meshes.statics.retain(mut r.core, mesh, [placed])))
+}
+
+/// How a prop's surface is drawn.
+priv fn shading_of(s: ig.props.Shading) -> ig.render.Shading {
+    match s { .Plain => .Plain, .Ground => .Ground, .Stone => .Stone, .Bark => .Bark, .Foliage => .Foliage }
+}
+
+/// Every prop of `props` whose layer has a model `recipe_of` knows, grown from it in the layer's number of ways, each
+/// drawn as finely as it is near.
+pub fn Scenery.props(
+    mut s: Scenery, mut r: ig.render.Renderer, props: ig.terrain.Props, detail: Detail
+    recipe_of: |str| -> Option<ig.props.Recipe>
+) needs { ig.gpu.Driver } {
+    for layer in 0..props.layers.len() {
+        let model = props.layers[layer].model ?? continue
+        let recipe = recipe_of(model) ?? continue
+        let variants = props.layers[layer].variants.to_u64()
+        for variant in 0..variants {
+            let placed: Vec<ig.render.MeshInstance> = []
+            for i in 0..props.items.len() {
+                let p = props.items[i]
+                if p.layer.to_u64() != layer || ig.props.variant(i, variants) != variant { continue }
+                let t = p.transform()
+                placed.push(ig.render.MeshInstance {}.placed(ig.math.Mat4 { x: t.x, y: t.y, z: t.z, w: t.at }))
+            }
+            if placed.is_empty() { continue }
+            let set = s.levels(mut r, recipe, variant + 1, props.layers[layer], detail.reach)
+            s.batches.push(.Retained(r.meshes.statics.retain_lods(mut r.core, set, placed)))
+        }
+    }
+}
+
+/// `recipe` grown from `seed` at every level near enough to draw as geometry, as `layer` has it drawn.
+priv fn Scenery.levels(
+    mut s: Scenery, mut r: ig.render.Renderer, recipe: ig.props.Recipe, seed: u64, layer: ig.terrain.PropLayer
+    reach: f32,
+) -> ig.render.Lods {
+    let levels: Vec<ig.render.Level> = []
+    for k in 0..ig.props.Detail.RANGES.len() {
+        let meshes: Vec<ig.render.MeshId> = []
+        for part in ig.props.build(recipe, seed, ig.props.Detail.ALL[k]).parts {
+            let vertices = part.vertices.map({ v => ig.render.MeshVertex {
+                position: v.position, normal: v.normal, color: v.color, occlusion: v.occlusion, sway: v.sway, params: v.params
+            } })
+            let id = r.meshes.statics.upload(mut r.core, vertices, part.indices, shading_of(part.shading))
+            s.meshes.push(id)
+            meshes.push(id)
+        }
+        // (The coarsest reaches as far whatever the layer says of the near ones.)
+        let near = if k + 1 < ig.props.Detail.RANGES.len() { layer.detail } else { 1.0 }
+        levels.push(ig.render.Level { meshes, until: ig.props.Detail.RANGES[k] * near * reach })
+    }
+    let law = ig.props.Detail.size_law(layer.height)
+    ig.render.Lods {
+        levels, size: .{ growth: law.x, least: law.y, most: law.z }, gives_way: GIVES_WAY, casts: layer.shadows
+    }
+}
+
+/// How brightly a lamp of a town's shines (its irradiance a metre away), and how far.
+priv const LAMP_LIGHT: f32 = 2.2
+priv const LAMP_REACH: f32 = 9.0
+/// The colour of a flame behind paper.
+priv const LAMP_COLOR: ig.math.Vec3 = ig.math.Vec3 { x: 1.0, y: 0.62, z: 0.3 }
+
+/// `town`'s buildings dressed in `style` on `land`, whole: a building's boxes a set, its other shapes a mesh. (Kits
+/// need models of the game's: a town whose dressing places some draws them itself, from [[ig.settlement.Dressed]].)
+pub fn Scenery.town(
+    mut s: Scenery, mut r: ig.render.Renderer, town: ig.settlement.Settlement, style: ig.settlement.Style
+    land: ig.terrain.Land,
+) needs { ig.gpu.Driver } {
+    let looks = town.looks()
+    let aged = looks.map({ l => r.weatherings.intern(l.weathering) })
+    for b in 0..town.buildings.len() {
+        let dressed = town.dress(style, land, [b.to_u32()])
+        let boxes = town.boxes(dressed, { _p => true })
+        if !boxes.is_empty() {
+            let drawn = boxes.map({ d => box_drawn(d, looks[d.material.to_u64()], aged[d.material.to_u64()]) })
+            s.boxes.push(r.meshes.shapes.sets.add(mut r.core, drawn))
+        }
+        let mesh = town.mesh(dressed, looks, { _p => true })
+        for detail in dressed.details { mesh.append(detail.lods.near) }
+        if !mesh.is_empty() {
+            let vertices = mesh.vertices.map({ v => built_drawn(v, looks[v.material.to_u64()], aged[v.material.to_u64()]) })
+            let id = r.meshes.statics.upload_built(mut r.core, vertices, mesh.indices)
+            s.place(mut r, id, .{})
+        }
+        for glow in town.lamps(dressed, looks, { _p => true }) {
+            let light = ig.render.PointLight { position: glow.at, radius: LAMP_REACH, color: LAMP_COLOR, intensity: LAMP_LIGHT }
+            s.lamps.push(ig.render.Lamp { light, shape: .Paper, seed: s.lamps.len().to_u32() })
+        }
+    }
+}
+
+/// A box of a town's in its material's look; a lamp in a room is lit at every hour.
+pub fn box_drawn(d: ig.settlement.DrawBox, look: ig.settlement.Look, aged: ig.render.WeatheringId) -> ig.render.Instance {
+    let half = d.bounds.max.sub(d.bounds.min).scale(0.5).max(ig.math.Vec3.splat(0.005))
+    ig.render.Instance {
+        center: d.bounds.center(), half, color: look.color.scale(d.shade), roughness: look.roughness
+        emissive: look.emissive * d.shade, pattern: look.pattern, scale: look.scale, wear: 0.0, weathering: aged
+        seed: d.seed, ground: d.ground, always_lit: look.is_lamp() && d.indoors
+    }
+}
+
+/// A vertex of a town's meshes in its material's look.
+pub fn built_drawn(
+    v: ig.detail.MeshVertex, look: ig.settlement.Look, aged: ig.render.WeatheringId
+) -> ig.render.BuiltVertex {
+    let dressing = ig.render.Built {
+        pattern: look.pattern, unit: look.scale, roughness: look.roughness, emissive: look.emissive, weathering: aged
+        along_level: v.along_level, seed: v.seed, ground: v.ground
+    }
+    let place = ig.render.OnFace { u: v.u, rise: v.rise, height: v.height, ends: v.ends }
+    let vertex = dressing.vertex(v.position, v.normal, v.color, place)
+    if look.is_lamp() && v.indoors { vertex.always_lit() } else { vertex }
+}
+
+/// The ground cover, all of it standing within `fade.x` metres of the eye and none beyond `fade.y`: for `Frame.blades`.
+pub fn Scenery.cover(s: Scenery, fade: ig.math.Vec2) -> ig.render.Blades { .{ fields: s.blades[..], fade } }
+
+/// Lets go of everything it put on the GPU.
+pub fn Scenery.clear(mut s: Scenery, mut r: ig.render.Renderer) {
+    // (A set of placements goes with its meshes.)
+    for id in s.meshes { r.meshes.statics.remove(mut r.core, id) }
+    for id in s.blades { r.meshes.blades.remove(mut r.core, id) }
+    for id in s.boxes { r.meshes.shapes.sets.remove(mut r.core, id) }
+    if s.ground is .Some(id) { r.light.ground.remove(mut r.core, id) }
+    s = Scenery {}
+}

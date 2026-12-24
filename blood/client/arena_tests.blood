@@ -1,0 +1,237 @@
+/// A small arena, played over bad links ([[golden_tests]]): bodies that run, shoot and are struck, a wind only the
+/// server knows of, and coins to mend with. As `oracle/client` has it, rule for rule.
+namespace ig.client
+
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+priv struct Push { dx: i32 = 0, fire: u32 = 0 }
+
+@derive(Copy, Eq, Default, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "arena.Body", view: "always")
+priv struct Body { actor: u32 = 0, x: i32 = 0, v: i32 = 0, hp: i32 = 0, hits: u32 = 0, dx: i32 = 0, fire: u32 = 0 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "arena.Shot", view: "always")
+priv struct Shot { by: ig.kernel.EntityId, x: i32, left: i32 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "arena.Purse", view: "always")
+priv struct Purse { coins: u32 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "arena.Wind", view: "always")
+priv struct Wind { force: i32 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "arena.Struck", parties: "who by")
+priv struct Struck { who: ig.kernel.EntityId, by: ig.kernel.EntityId, hp: i64 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "arena.Fired", parties: "by")
+priv struct Fired { by: ig.kernel.EntityId, x: i64 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "arena.Gust")
+priv struct Gust { force: i64 }
+
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Signal)
+@ig.kernel.Signal(name: "arena.Logged", parties: "who", private: true)
+priv struct Logged { who: ig.kernel.EntityId }
+
+/// Mend for coins.
+@derive(Copy, Eq, std.Json, ig.kernel.Wire, ig.kernel.Ask)
+@ig.kernel.Ask(name: "arena.Mend", size: 4)
+priv struct Mend { hp: u32 }
+
+@derive(Copy, Eq, ig.kernel.Wire)
+priv enum Dear { Coins { has: u32 } }
+
+@derive(ig.kernel.Columns)
+priv struct Arena {
+    bodies: ig.kernel.Column<Body>
+    shots: ig.kernel.Column<Shot>
+    purses: ig.kernel.Column<Purse>
+    wind: ig.kernel.One<Wind>
+}
+
+priv const ARENA_HZ: u32 = 60
+/// How near another must be for a client to predict it.
+priv const REACH: i32 = 24
+
+priv fn no_json(_bytes: [u8]) -> str { "null" }
+
+priv fn body_of(w: ig.kernel.World<Arena>, actor: ig.kernel.ActorId) -> Option<ig.kernel.EntityId> {
+    w.state.bodies.find({ b => b.actor == actor.raw })
+}
+
+priv fn enter(mut w: ig.kernel.World<Arena>, input: ig.kernel.TickInput<Push>) {
+    for event in input.events {
+        match event {
+            .Join(join) => {
+                let (id, actor) = (w.spawn(), join.actor.raw)
+                let _ = w.state.bodies.insert(id, Body { actor, x: actor.to_i32() * 30, hp: 100 })
+                let _ = w.state.purses.insert(id, Purse { coins: 5 })
+            },
+            .Leave(actor) => if body_of(w, actor) is .Some(id) { let _ = w.despawn(id) },
+            .Time { unix } => {
+                w.state.wind.set(Wind { force: unix.to_i32() })
+                w.signals.emit(Gust { force: unix.to_i64() })
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn push(mut w: ig.kernel.World<Arena>, input: ig.kernel.TickInput<Push>) {
+    let (wind, tick) = (w.state.wind.get().force, w.tick)
+    for id in w.state.bodies.ids() {
+        let .Some(body) = w.state.bodies.get(id) else { continue }
+        let .Some(push) = input.command(ig.kernel.ActorId { raw: body.actor }) else { continue }
+        let was = body.fire
+        body.v = std.num.clamp(body.v + push.dx, -3, 3)
+        body.x += body.v
+        if tick % 16 == 0 { body.x += wind }
+        if body.x.abs() > 150 { body.x = if body.x > 0 { -140 } else { 140 } }
+        body.dx = push.dx
+        body.fire = push.fire
+        let _ = w.state.bodies.put(id, body)
+        if push.fire != 0 && was == 0 {
+            let shot = w.spawn()
+            let _ = w.state.shots.insert(shot, Shot { by: id, x: body.x, left: 12 })
+            w.signals.emit(Fired { by: id, x: body.x.to_i64() })
+            w.signals.emit(Logged { who: id })
+        }
+        if tick % 90 == 0 { let _ = w.state.purses.amend(id) { mut purse => purse.coins += 1 } }
+    }
+}
+
+priv fn fly(mut w: ig.kernel.World<Arena>, _input: ig.kernel.TickInput<Push>) {
+    for id in w.state.shots.ids() {
+        let .Some(shot) = w.state.shots.get(id) else { continue }
+        shot.x += 4
+        shot.left -= 1
+        let struck: Option<ig.kernel.EntityId> = .None
+        w.state.bodies.each { who, b =>
+            if struck is .None && who != shot.by && (b.x - shot.x).abs() <= 3 { struck = .Some(who) }
+        }
+        if struck is .Some(who) {
+            let _ = w.state.bodies.amend(who) { mut b =>
+                b.hp -= 7
+                b.hits += 1
+                b.v = 3
+            }
+            let hp = match w.state.bodies.get(who) { .Some(b) => b.hp.to_i64(), .None => 0 }
+            w.signals.emit(Struck { who, by: shot.by, hp })
+        }
+        if struck is .Some(_) || shot.left == 0 { let _ = w.despawn(id) } else { let _ = w.state.shots.put(id, shot) }
+    }
+}
+
+priv fn mend(mut w: ig.kernel.World<Arena>, input: ig.kernel.TickInput<Push>) {
+    ig.kernel.carry_out(mut w, input, { w, actor => body_of(w, actor) }) {
+        mut w, who, move ask: Mend => mended(mut w, who, ask)
+    }
+}
+
+priv fn mended(mut w: ig.kernel.World<Arena>, who: ig.kernel.EntityId, ask: Mend) -> Result<(), Dear> {
+    let has = match w.state.purses.get(who) { .Some(purse) => purse.coins, .None => 0 }
+    if has < ask.hp { return .Err(.Coins { has }) }
+    let _ = w.state.purses.amend(who) { mut purse => purse.coins -= ask.hp }
+    let _ = w.state.bodies.amend(who) { mut body => body.hp += ask.hp.to_i32() }
+    .Ok(())
+}
+
+priv fn arena_starts(mut w: ig.kernel.World<Arena>, _atlas: ig.kernel.World<Arena>, _seed: u64) {
+    w.state.wind.set(Wind { force: 0 })
+}
+
+priv fn arena_last(w: ig.kernel.World<Arena>) -> Vec<ig.kernel.ActorCommand<Push>> {
+    let out: Vec<ig.kernel.ActorCommand<Push>> = []
+    w.state.bodies.each { _, b =>
+        out.push(ig.kernel.ActorCommand<Push> {
+            actor: ig.kernel.ActorId { raw: b.actor }, command: Push { dx: b.dx, fire: b.fire }
+        })
+    }
+    out
+}
+
+priv fn arena_think(
+    _w: ig.kernel.World<Arena>, _actor: ig.kernel.ActorId, mut _mind: ig.kernel.Mind
+) -> Push { Push {} }
+
+priv fn hold_fire(move last: Push) -> Push { Push { dx: last.dx, fire: 0 } }
+
+priv fn hits_on(w: ig.kernel.World<Arena>, actor: ig.kernel.ActorId) -> u64 {
+    match body_of(w, actor) {
+        .Some(id) => match w.state.bodies.get(id) { .Some(b) => b.hits.to_u64(), .None => 0 },
+        .None => 0,
+    }
+}
+
+/// The body, and the shots it fired.
+priv fn arena_scope(w: ig.kernel.World<Arena>, actor: ig.kernel.ActorId) -> Vec<ig.kernel.EntityId> {
+    let .Some(me) = body_of(w, actor) else { return [] }
+    let own = [me]
+    w.state.shots.each { id, shot => if shot.by == me { own.push(id) } }
+    own.sort()
+    own
+}
+
+/// The bodies out of reach.
+priv fn far_off(
+    _state: ig.kernel.World<Arena>, predicted: ig.kernel.World<Arena>, actor: ig.kernel.ActorId
+) -> Vec<ig.kernel.EntityId> {
+    let .Some(id) = body_of(predicted, actor) else { return [] }
+    let .Some(me) = predicted.state.bodies.get(id) else { return [] }
+    let out: Vec<ig.kernel.EntityId> = []
+    predicted.state.bodies.each { other, b =>
+        if b.actor != actor.raw && (b.x - me.x).abs() > REACH { out.push(other) }
+    }
+    out
+}
+
+priv fn arena() -> ig.kernel.Game<Arena, Push> fails { ig.kernel.Unordered } {
+    let rules: ig.kernel.Rules<Arena, Push> = ig.kernel.Rules.new()
+    rules.signal(ig.kernel.signal_info<Struck>(no_json))
+    rules.signal(ig.kernel.signal_info<Fired>(no_json))
+    rules.signal(ig.kernel.signal_info<Gust>(no_json))
+    rules.signal(ig.kernel.signal_info<Logged>(no_json))
+    rules.system("enter", enter)
+    rules.system("push", push, ig.kernel.When { after: ["enter"] })
+    rules.system("fly", fly, ig.kernel.When { after: ["push"] })
+    rules.ask(ig.kernel.ask_info<Mend, Dear>(), mend, ig.kernel.When { after: ["fly"] })
+    rules.game("arena", ARENA_HZ, ig.kernel.Play<Arena, Push> {
+        init: arena_starts, last_commands: arena_last, think: arena_think, extrapolate: .Some(hold_fire),
+        scope: .Some(arena_scope),
+        extrapolated: .Some(far_off), avatar: .Some(body_of), disturbance: .Some(hits_on),
+    })?
+}
+
+priv fn arena_motion(w: ig.kernel.World<Arena>, id: ig.kernel.EntityId) -> Option<Motion> {
+    let hz = ARENA_HZ.to_f32()
+    if w.state.bodies.get(id) is .Some(b) {
+        return .Some(Motion { at: spot(b.x.to_f32() / 16.0, 0.0), velocity: spot(b.v.to_f32() * hz / 16.0, 0.0) })
+    }
+    .Some(Motion { at: spot((w.state.shots.get(id)?).x.to_f32() / 16.0, 1.0), velocity: spot(4.0 * hz / 16.0, 0.0) })
+}
+
+priv fn spot(x: f32, y: f32) -> ig.math.Vec3 { ig.math.Vec3 { x, y, z: 0.0 } }
+
+priv fn is_body(w: ig.kernel.World<Arena>, id: ig.kernel.EntityId) -> bool { w.state.bodies.has(id) }
+
+priv fn arena_stepped(w: ig.kernel.World<Arena>) -> Vec<Moving> {
+    let out: Vec<Moving> = []
+    for id in w.state.bodies.ids() {
+        if arena_motion(w, id) is .Some(now) { out.push(Moving { id, at: now.at, velocity: now.velocity }) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct ArenaDrawn {}
+impl Presents<Arena> for ArenaDrawn { fn drawn(_d: Self) -> Present<Arena> { arena_drawn() } }
+priv fn arena_drawn() -> Present<Arena> {
+    Present<Arena> {
+        fastest: 12.0, motion: arena_motion, interpolated: is_body, avatar: .Some(body_of),
+        stepped: .Some(arena_stepped),
+    }
+}

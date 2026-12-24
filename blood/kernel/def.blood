@@ -1,0 +1,608 @@
+/// Keyed definitions: a definition table whose rows are each their own content node, named by a stable
+/// id, so a world holds exactly the definitions it needs and changes them one at a time.
+///
+/// A game's content grows without bound (skills, monster kinds, props, places): a world must not hold,
+/// nor a client be sent, every one of them. A [[Defs]] field is held as one node naming one child per
+/// [[Definition]], ordered by [[DefId]]; each child carries its key (the file id it was written as), its
+/// row (the plain bytes the rules read) and its source (the text it was written in, which whatever
+/// presents it parses). Adding or taking away a definition makes one node and a new table node; a client
+/// already holding the others is sent only that one ([[Nodes.missing]]).
+///
+/// **Stable ids.** A definition is named everywhere (components, records, other definitions) by the
+/// [[DefId]] of its key, the same on every build and in every world, never by a position. Two keys of one
+/// table whose ids are equal are refused where they meet.
+///
+/// **Where it came from** ([[Provenance]]): the game's data, which the game can give again whenever a world
+/// needs the definition back, or the world itself (made there by a tool), which only the world has.
+///
+/// **What a world holds** is worked out, not listed: see [[Needs]].
+///
+/// **An absent id is no error.** A lookup of an id the world does not hold is none, and a rule meeting
+/// one does nothing. Each such lookup is counted ([[World.take_misses]]), so a test can say no rule ever
+/// met one.
+namespace ig.kernel
+
+/// The stable name of a definition: the low 32 bits of the FNV-1a hash of its key.
+@derive(Copy, Eq, Ord, Hash, Default, Pod)
+pub struct DefId { raw: u32 = 0 }
+
+/// No definition.
+pub const NO_DEF: DefId = DefId { raw: 0 }
+
+/// The id of the definition keyed `key`: never [[NO_DEF]].
+pub fn DefId.of(key: str) -> DefId {
+    let low = (ig.math.fnv64(std.bytes.of_str(key)) & 0xffff_ffff).to_u32()
+    DefId { raw: if low == 0 { 1 } else { low } }
+}
+
+@inline
+pub fn DefId.is_none(id: DefId) -> bool { id.raw == 0 }
+
+impl std.Show for DefId {
+    fn show(id: DefId, mut out: str) {
+        out.push("def:")
+        out.push(hex16(id.raw.to_u64())[8..])
+    }
+}
+
+/// Its number.
+impl std.Json for DefId {
+    fn to_json(id: DefId, mut out: [u8], mut at: u64) { std.Json.to_json(id.raw, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> DefId fails { std.json.Bad } {
+        DefId { raw: std.Json.from_json(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DefId fails { std.json.Bad } {
+        DefId { raw: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> DefId fails { std.json.Bad } { fail bad_json("the number of a definition") }
+}
+
+/// A row type held as keyed definitions, beside being a [[Component]]'s kind of data. Everything has a
+/// default: `impl ig.kernel.Def for Spell {}`.
+pub trait Def {
+    /// The definitions this one names, of its own table or another's: what a world holding it must hold
+    /// too ([[Needs]]).
+    fn needs(row: Self, id: DefId, mut needs: Needs) {}
+    /// The directory its definitions are data files in (`<dir>/<key>.json`, only those directly in it),
+    /// relative to the game's data. Empty: they are not.
+    fn dir() -> str { "" }
+    /// The row the text of its file makes: what lets a running world follow the files as they change
+    /// ([[Game.read_files]]).
+    fn read(key: str, text: str) -> Self fails { BadDefs } { fail BadDefs { why: "`$key` is no file" } }
+}
+
+/// Where a definition came from.
+@derive(Copy, Eq, Show)
+pub enum Provenance {
+    /// The game's data: the game can give it again.
+    Data
+    /// Made in the world (a tool): only the world has it.
+    World
+}
+
+/// One definition of a world, without its row.
+pub struct Definition {
+    id: DefId
+    key: str
+    provenance: Provenance
+    /// The node it is: equal nodes are equal definitions. What reads more of a definition than its row (a
+    /// name, a model, a sound) keeps what it makes of it by this.
+    node: ContentHash
+    /// Where in the node's bytes its row starts, and its source.
+    priv row_at: u64
+    priv source_at: u64
+}
+
+/// The definitions of a keyed table, ascending by id, without their rows.
+pub struct Catalog { priv ids: Vec<DefId>, priv entries: Vec<Definition> }
+
+/// What a definition is made from ([[World.put_defs]]).
+pub struct Draft<T> { key: str, row: T, source: str = "", provenance: Provenance = .Data }
+
+/// A draft whose row is plain bytes: what moves a definition into a world without naming its type.
+@derive(Eq, Show)
+pub struct RawDraft { key: str, row: Vec<u8>, source: str = "", provenance: Provenance = .Data }
+
+/// The longest a key may be, bytes.
+pub const MAX_KEY: u64 = 255
+
+/// A table of definitions, read by id. Rows are a component's kind of data ([[Table]]).
+pub struct Defs<T> {
+    priv node: ContentHash
+    priv catalog: Catalog
+    priv rows: Vec<T>
+    /// Lookups that found nothing since they were last asked for: the id of the first, and above it how
+    /// many.
+    priv missed: Atomic<u64>
+}
+
+/// Lookups of definitions a world does not hold ([[World.take_misses]]).
+@derive(Eq, Show)
+pub struct Misses { table: str, first: DefId, times: u32 }
+
+// ---- Reading ----
+
+/// Where `id` is among the definitions.
+@inline
+pub fn Catalog.position(c: Catalog, id: DefId) -> Option<u64> {
+    let ids = c.ids.view_of()
+    let (at, left): (u64, u64) = (0, ids.len())
+    if left == 0 { return .None }
+    while left > 1 {
+        let half = left / 2
+        // Which half is a coin toss, so no branch is taken on it: the borrow is all ones where `id` lies below.
+        let below = id.raw.to_u64().wrapping_sub(ids[at + half].raw.to_u64()) >> 32
+        at += half - (half & below)
+        left -= half
+    }
+    if ids[at].raw == id.raw { .Some(at) } else { .None }
+}
+
+/// The definition at `i`, in the order of ids.
+pub fn Catalog.at(c: Catalog, i: u64) -> view Definition from { c } { c.entries[i] }
+
+pub fn Catalog.len(c: Catalog) -> u64 { c.ids.len() }
+
+/// The row of definition `id`. That there is none is noted: ask [[Defs.held]] where that is expected.
+@inline
+pub fn Defs.get<T: Pod + Copy>(d: Defs<T>, id: DefId) -> Option<T> {
+    match d.catalog.position(id) {
+        .Some(i) => .Some(Pod.own(d.rows[i])),
+        .None => {
+            d.miss(id)
+            .None
+        },
+    }
+}
+
+/// Its row where it lies: for a large one of which little is read.
+@inline
+pub fn Defs.get_view<T>(d: Defs<T>, id: DefId) -> Option<view T> from { d } {
+    match d.catalog.position(id) {
+        .Some(i) => d.rows.get_view(i),
+        .None => {
+            d.miss(id)
+            .None
+        },
+    }
+}
+
+@inline(never)
+priv fn Defs.miss<T>(d: Defs<T>, id: DefId) {
+    if id.is_none() { return }
+    let was = d.missed.load(.Relaxed)
+    loop {
+        let first = if was == 0 { id.raw.to_u64() } else { was & 0xffff_ffff }
+        let (seen, ok) = d.missed.compare_exchange(was, ((was >> 32) + 1) << 32 | first, .Relaxed, .Relaxed)
+        if ok { break }
+        was = seen
+    }
+}
+
+/// The row of definition `id`, if it is held: a question, noted by nobody.
+pub fn Defs.held<T: Pod + Copy>(d: Defs<T>, id: DefId) -> Option<T> {
+    match d.catalog.position(id) { .Some(i) => .Some(Pod.own(d.rows[i])), .None => .None }
+}
+
+pub fn Defs.contains<T>(d: Defs<T>, id: DefId) -> bool { d.catalog.position(id) is .Some(_) }
+
+/// Definition `id`: its key, provenance and node. That there is none is noted, as [[Defs.get]] notes it.
+pub fn Defs.definition<T>(d: Defs<T>, id: DefId) -> Option<view Definition> from { d } {
+    match d.catalog.position(id) {
+        .Some(i) => d.catalog.entries.get_view(i),
+        .None => {
+            d.miss(id)
+            .None
+        },
+    }
+}
+
+/// The definition keyed `key`: its id and row.
+pub fn Defs.by_key<T: Pod + Copy>(d: Defs<T>, key: str) -> Option<(DefId, T)> {
+    let id = DefId.of(key)
+    let .Some(i) = d.catalog.position(id) else { return .None }
+    if d.catalog.entries[i].key == key { .Some((id, Pod.own(d.rows[i]))) } else { .None }
+}
+
+@inline
+pub fn Defs.len<T>(d: Defs<T>) -> u64 { d.rows.len() }
+
+/// Every id, ascending.
+pub fn Defs.ids<T>(d: Defs<T>) -> [DefId] from { d } { d.catalog.ids.view_of() }
+
+/// Every row, in the order of ids.
+pub fn Defs.rows<T>(d: Defs<T>) -> [T] from { d } { d.rows.view_of() }
+
+/// Every definition with its row, in the order of ids.
+pub fn Defs.each<T>(d: Defs<T>, see: (Definition, T) -> ()) {
+    for i in 0..d.rows.len() { see(d.catalog.entries[i], d.rows[i]) }
+}
+
+/// These definitions with every row what `change` makes of it (a game's effective view of them).
+pub fn Defs.map<T: Pod + Copy>(d: Defs<T>, change: T -> T) -> Defs<T> from {} {
+    let rows: Vec<T> = []
+    for row in d.rows { rows.push(Pod.own(change(row))) }
+    Defs<T> { node: d.node, catalog: d.catalog.replica(), rows, missed: Atomic.new(0) }
+}
+
+/// The node the table is: equal nodes are equal tables. For what is worked out from one and kept.
+pub fn Defs.node<T>(d: Defs<T>) -> ContentHash { d.node }
+
+/// The text it was written in.
+pub fn Definition.source(d: Definition, nodes: Nodes) -> str {
+    match nodes.get(d.node) { .Some(node) => std.bytes.to_str(node.bytes()[d.source_at..]) ?? "", .None => "" }
+}
+
+/// The lookups of absent definitions since this was last asked, by table: a rule meeting one does
+/// nothing, so a test asks this to say that no rule did. Only of this world: a replica starts with none.
+pub fn World.take_misses<S: Columns + std.Storable>(w: World<S>) -> Vec<Misses> {
+    let out: Vec<Misses> = []
+    for i in 0..Columns.tables<S>() {
+        let missed = Columns.take_missed(w.state, i)
+        if missed == 0 { continue }
+        let first = DefId { raw: (missed & 0xffff_ffff).to_u32() }
+        out.push(Misses { table: Columns.table<S>(i).name.clone(), first, times: (missed >> 32).to_u32() })
+    }
+    out
+}
+
+impl<T: Component + Def + Pod + Copy + std.Json> Columns for Defs<T> {
+    fn count() -> u64 { 0 }
+    fn fresh() -> Defs<T> {
+        Defs<T> { node: NO_CONTENT, catalog: Catalog { ids: [], entries: [] }, rows: [], missed: Atomic.new(0) }
+    }
+    fn replica(s: Defs<T>) -> Defs<T> {
+        Defs<T> { node: s.node, catalog: s.catalog.replica(), rows: own_rows(s.rows), missed: Atomic.new(0) }
+    }
+    fn become(mut s: Defs<T>, from: Defs<T>) {
+        if s.node != from.node {
+            s.node = from.node
+            s.catalog = from.catalog.replica()
+            s.rows = own_rows(from.rows)
+        }
+    }
+    fn settle(mut s: Defs<T>) {}
+    fn forget(mut s: Defs<T>, id: EntityId) {}
+    fn forget_many(mut s: Defs<T>, ids: [EntityId]) {}
+    fn adopt(mut s: Defs<T>, from: Defs<T>, ids: [EntityId]) {}
+    fn tables() -> u64 { 1 }
+    fn table(i: u64) -> TableInfo { table_info<T>(.Keyed, Def.dir<T>()) }
+    fn table_node(s: Defs<T>, i: u64) -> ContentHash { s.node }
+    fn table_read(mut s: Defs<T>, i: u64, node: ContentHash, nodes: Nodes) -> bool { defs_read(mut s, node, nodes) }
+    fn catalog(s: Defs<T>, i: u64) -> view Catalog { s.catalog }
+    fn def_needs(s: Defs<T>, i: u64, at: u64, mut needs: Needs) { Def.needs(s.rows[at], s.catalog.ids[at], mut needs) }
+    fn take_missed(s: Defs<T>, i: u64) -> u64 { s.missed.swap(0, .Relaxed) }
+    fn table_json(s: Defs<T>, i: u64) -> str {
+        let order: Vec<(str, u64)> = []
+        for k in 0..s.rows.len() { order.push((s.catalog.entries[k].key.clone(), k)) }
+        order.sort()
+        let out: str = "{"
+        for k in 0..order.len() {
+            if k > 0 { out.push(",") }
+            out.push("${std.json.encode(order[k].0)}:${std.json.encode(s.rows[order[k].1])}")
+        }
+        out.push("}")
+        out
+    }
+    fn table_zero(i: u64) -> str { std.json.encode(Pod.zeroed<T>()) }
+    fn table_parse(i: u64, text: str) -> Vec<u8> fails { std.json.Bad } {
+        let row: T = std.json.decode(text)?
+        pod_bytes(row)
+    }
+    fn table_file(i: u64, key: str, text: str) -> Vec<u8> fails { BadDefs } {
+        let row: T = Def.read(key, text)?
+        pod_bytes(row)
+    }
+}
+
+priv fn Catalog.replica(c: Catalog) -> Catalog from {} {
+    let entries = Vec.with_capacity<Definition>(c.entries.len())
+    for d in c.entries { entries.push(d.replica()) }
+    Catalog { ids: c.ids[..].to_vec(), entries }
+}
+
+priv fn Definition.replica(d: Definition) -> Definition from {} {
+    Definition {
+        id: d.id, key: d.key.clone(), provenance: d.provenance, node: d.node,
+        row_at: d.row_at, source_at: d.source_at,
+    }
+}
+
+/// Read `d` from its table node, keeping the rows of the definitions it already has. False, and nothing
+/// changed, if that is not a table of such definitions.
+priv fn defs_read<T: Component + Pod + Copy>(mut d: Defs<T>, node: ContentHash, nodes: Nodes) -> bool {
+    let ids: Vec<DefId> = []
+    let entries: Vec<Definition> = []
+    let rows: Vec<T> = []
+    if !node.is_none() {
+        let t = table_info<T>(.Keyed, "")
+        let .Some(table) = nodes.get(node) else { return false }
+        if !node_is(table, table_tag(t)) || table.bytes().len() != TAG { return false }
+        // Both the old and the new ascend by id: `at` is the old one to come.
+        let at: u64 = 0
+        for k in 0..table.fanout() {
+            let child = table.child(k)
+            let fresh: Option<Definition> = .None
+            if at == d.rows.len() || d.catalog.entries[at].node != child {
+                let .Some(held) = nodes.get(child) else { return false }
+                fresh = definition_of(held, t)
+                let .Some(found) = fresh else { return false }
+                while at < d.rows.len() && d.catalog.ids[at] < found.id { at += 1 }
+            }
+            if at < d.rows.len() && d.catalog.entries[at].node == child {
+                ids.push(d.catalog.ids[at])
+                entries.push(d.catalog.entries[at].replica())
+                rows.push(Pod.own(d.rows[at]))
+                at += 1
+            } else if fresh is .Some(found) && nodes.get(child) is .Some(held) {
+                ids.push(found.id)
+                entries.push(found.replica())
+                rows.push(Pod.load<T>(held.bytes(), found.row_at))
+            }
+            if k > 0 && !(ids[k - 1] < ids[k]) { return false }
+        }
+    }
+    d.node = node
+    d.catalog = Catalog { ids, entries }
+    d.rows = rows
+    true
+}
+
+// ---- Definitions as nodes ----
+
+/// The bytes of a definition's node: a tag, its provenance, its key's length and its key, its row, its
+/// source.
+priv fn definition_node(t: TableInfo, draft: RawDraft) -> Node {
+    let bytes = Vec.with_capacity<u8>(TAG + 2 + draft.key.len() + draft.row.len() + draft.source.len())
+    bytes.push_u64_le(table_hash(t, "def "))
+    bytes.push(match draft.provenance { .Data => 0, .World => 1 })
+    bytes.push(draft.key.len().to_u8())
+    bytes.push_str(draft.key)
+    bytes.push_bytes(draft.row)
+    bytes.push_str(draft.source)
+    Node.new([], bytes)
+}
+
+/// The definition of table `t` a node is, if it is one.
+priv fn definition_of(node: Node, t: TableInfo) -> Option<Definition> {
+    let bytes = node.bytes()
+    if !node_is(node, table_hash(t, "def ")) || node.fanout() > 0 || bytes.len() < TAG + 2 { return .None }
+    let provenance: Provenance = match bytes[TAG] { 0 => .Data, 1 => .World, _ => return .None }
+    let row_at = TAG + 2 + bytes[TAG + 1].to_u64()
+    let source_at = row_at + t.size
+    if bytes.len() < source_at || text_of(bytes[source_at..]) is .None { return .None }
+    let .Some(key) = text_of(bytes[TAG + 2..row_at]) else { return .None }
+    .Some(Definition { id: DefId.of(key), key, provenance, node: node.hash(), row_at, source_at })
+}
+
+/// Its text, if it is text.
+priv fn text_of(bytes: [u8]) -> Option<str> {
+    let read: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    match read { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+/// What puts definition `d` in another world as it is here.
+priv fn definition_draft(d: Definition, nodes: Nodes) -> RawDraft {
+    let row: Vec<u8> = match nodes.get(d.node) {
+        .Some(node) => node.bytes()[d.row_at..d.source_at].to_vec(),
+        .None => [],
+    }
+    RawDraft { key: d.key.clone(), row, source: d.source(nodes), provenance: d.provenance }
+}
+
+/// The draft as plain bytes.
+pub fn Draft.raw<T: Pod>(d: Draft<T>) -> RawDraft {
+    RawDraft { key: d.key.clone(), row: pod_bytes(d.row), source: d.source.clone(), provenance: d.provenance }
+}
+
+/// The node this draft makes as a definition: what its [[Definition]]'s is once it is put in a world.
+pub fn Draft.node<T: Component + Pod>(d: Draft<T>) -> ContentHash {
+    definition_node(table_info<T>(.Keyed, ""), d.raw()).hash()
+}
+
+// ---- Changing ----
+
+/// Put `drafts` among the world's definitions of `T`, each in place of one of the same key: their ids.
+/// Refused, changing nothing, if a key is too long or its id is another key's.
+pub fn World.put_defs<S: Columns + std.Storable, T: Component + Def + Pod>(
+    mut w: World<S>, drafts: Vec<Draft<T>>
+) -> Vec<DefId> fails { BadDefs } {
+    let raw: Vec<RawDraft> = []
+    for d in drafts { raw.push(d.raw()) }
+    w.put_raw(table_of_kind<S>(Component.kind<T>()), raw)?
+}
+
+/// [[World.put_defs]] of a table by its number.
+pub fn World.put_raw<S: Columns + std.Storable>(
+    mut w: World<S>, i: u64, drafts: Vec<RawDraft>
+) -> Vec<DefId> fails { BadDefs } {
+    let t = Columns.table<S>(i)
+    // The definitions to be, by id, and which draft made each (none: it was here).
+    let places: Vec<(DefId, ContentHash, Option<u64>)> = []
+    let catalog = Columns.catalog(w.state, i)
+    for d in catalog.entries { places.push((d.id, d.node, .None)) }
+    let ids: Vec<DefId> = []
+    let nodes: Vec<Node> = []
+    for k in 0..drafts.len() {
+        let draft = drafts[k]
+        if draft.key.len() == 0 || draft.key.len() > MAX_KEY {
+            fail BadDefs { why: "${t.name}: a key is 1 to $MAX_KEY bytes, not `${draft.key}`" }
+        }
+        if draft.row.len() != t.size {
+            fail BadDefs { why: "${t.name} `${draft.key}`: a row is ${t.size} bytes, not ${draft.row.len()}" }
+        }
+        let id = DefId.of(draft.key)
+        let node = definition_node(t, draft)
+        let (at, end): (u64, u64) = (0, places.len())
+        while at < end {
+            let mid = (at + end) / 2
+            if places[mid].0 < id { at = mid + 1 } else { end = mid }
+        }
+        let place: (DefId, ContentHash, Option<u64>) = (id, node.hash(), .Some(k))
+        if at < places.len() && places[at].0 == id {
+            let key: str = match places[at].2 {
+                .Some(other) => drafts[other].key.clone(),
+                .None => match catalog.position(id) { .Some(held) => catalog.entries[held].key.clone(), .None => "" },
+            }
+            if key != draft.key {
+                fail BadDefs { why: "${t.name}: `$key` and `${draft.key}` have the same id $id: rename one" }
+            }
+            places[at] = place
+        } else if at == places.len() {
+            places.push(place)
+        } else {
+            places.insert(at, place) ?? {}
+        }
+        nodes.push(node)
+        ids.push(id)
+    }
+    let children: Vec<ContentHash> = []
+    for p in places { children.push(p.1) }
+    for node in move nodes { nodes_keep(mut w.nodes, node) }
+    world_set_children(mut w, i, children)
+    ids
+}
+
+/// Have keyed table `i` hold the definitions `children`, in the order of ids.
+priv fn world_set_children<S: Columns + std.Storable>(mut w: World<S>, i: u64, children: [ContentHash]) {
+    let node = w.nodes.put(children, tagged(table_tag(Columns.table<S>(i)), []))
+    world_set_table_node(mut w, i, node)
+}
+
+/// Take definitions `ids` of `T` away from the world, those it has.
+pub fn World.remove_defs<S: Columns + std.Storable, T: Component + Def>(mut w: World<S>, ids: [DefId]) {
+    w.remove_raw(table_of_kind<S>(Component.kind<T>()), ids)
+}
+
+/// [[World.remove_defs]] of a table by its number.
+pub fn World.remove_raw<S: Columns + std.Storable>(mut w: World<S>, i: u64, ids: [DefId]) {
+    let children: Vec<ContentHash> = []
+    let catalog = Columns.catalog(w.state, i)
+    let before = catalog.len()
+    for d in catalog.entries { if !lists_id(ids, d.id) { children.push(d.node) } }
+    if children.len() != before { world_set_children(mut w, i, children) }
+}
+
+/// Whether `id` is among `ids`, in any order.
+priv fn lists_id(ids: [DefId], id: DefId) -> bool {
+    for one in ids { if one == id { return true } }
+    false
+}
+
+/// Where `id` is in an ascending list, or would be.
+priv fn id_place(ids: Vec<DefId>, id: DefId) -> u64 {
+    let (at, end): (u64, u64) = (0, ids.len())
+    while at < end {
+        let mid = (at + end) / 2
+        if ids[mid] < id { at = mid + 1 } else { end = mid }
+    }
+    at
+}
+
+/// Whether `id` is in an ascending list.
+priv fn has_id(ids: Vec<DefId>, id: DefId) -> bool {
+    let at = id_place(ids, id)
+    at < ids.len() && ids[at] == id
+}
+
+/// Change the rows of the world's definitions of `T` by `edit`: keys, provenance and sources stay, and a
+/// row left as it was makes no new node.
+pub fn World.edit_defs<S: Columns + std.Storable, T: Component + Def + Pod + Copy>(
+    mut w: World<S>, edit: (Definition, mut T) -> ()
+) {
+    let i = table_of_kind<S>(Component.kind<T>())
+    let t = Columns.table<S>(i)
+    let children: Vec<ContentHash> = []
+    let changed: Vec<Node> = []
+    let catalog = Columns.catalog(w.state, i)
+    for d in catalog.entries {
+        let draft = definition_draft(d, w.nodes)
+        let was = Pod.load<T>(draft.row, 0)
+        let row = Pod.own(was)
+        edit(d, mut row)
+        if Pod.same(was, row) {
+            children.push(d.node)
+            continue
+        }
+        draft.row = pod_bytes(row)
+        let node = definition_node(t, draft)
+        children.push(node.hash())
+        changed.push(node)
+    }
+    if changed.len() == 0 { return }
+    for node in move changed { nodes_keep(mut w.nodes, node) }
+    world_set_children(mut w, i, children)
+}
+
+/// Set rows of keyed table `i` from an object of rows by key ([[World.set_table_json]]).
+priv fn world_set_rows_json<S: Columns + std.Storable>(mut w: World<S>, i: u64, text: str) fails { BadDefs } {
+    let t = Columns.table<S>(i)
+    let drafts: Vec<RawDraft> = []
+    let read: Result<(), std.json.Bad> = try {
+        let rows = std.json.Cursor.new(text)
+        while rows.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            let row = Columns.table_parse<S>(i, std.text.from_utf8_lossy(field.value.raw()?))?
+            drafts.push(RawDraft { key, row })
+        }
+    }
+    if read is .Err(why) { fail BadDefs { why: "${t.name}: ${why.format()}" } }
+    let catalog = Columns.catalog(w.state, i)
+    for draft in mut drafts {
+        let at = match catalog.position(DefId.of(draft.key)) { .Some(at) => at, .None => catalog.len() }
+        if at == catalog.len() || catalog.entries[at].key != draft.key {
+            fail BadDefs { why: "${t.name} has no `${draft.key}`" }
+        }
+        draft.source = catalog.entries[at].source(w.nodes)
+        draft.provenance = catalog.entries[at].provenance
+    }
+    let _ = w.put_raw(i, drafts)?
+}
+
+/// Keyed table `i` brought to `build` (what a game's data makes of its definitions now): each the world
+/// holds from the data, as `build` has it; those `build` no longer has, taken away; and those keyed
+/// `added` the world does not hold, put in from `build`. One the world made ([[Provenance]]) is kept,
+/// unless `build_wins` and `build` has one of its key, which takes its place. Refused, changing nothing,
+/// if a key of `build` has the id of another key the world holds. The keys of those that changed, sorted.
+pub fn World.follow_build<S: Columns + std.Storable>(
+    mut w: World<S>, i: u64, build: Vec<RawDraft>, added: Vec<str>, build_wins: bool,
+) -> Vec<str> fails { BadDefs } {
+    let t = Columns.table<S>(i)
+    let before = w.tables_root()
+    let gone: Vec<DefId> = []
+    let drafts: Vec<RawDraft> = []
+    let changed: Vec<str> = []
+    let catalog = Columns.catalog(w.state, i)
+    for d in catalog.entries {
+        match draft_of(build, d.id) {
+            .None => if d.provenance == .Data {
+                gone.push(d.id)
+                changed.push(d.key.clone())
+            },
+            .Some(k) => {
+                let follows = d.provenance == .Data || build_wins
+                if follows && definition_node(t, build[k]).hash() != d.node { drafts.push(build[k].clone()) }
+            },
+        }
+    }
+    for key in added {
+        let id = DefId.of(key)
+        if catalog.position(id) is .Some(_) { continue }
+        if draft_of(build, id) is .Some(k) && build[k].key == key { drafts.push(build[k].clone()) }
+    }
+    for d in drafts { changed.push(d.key.clone()) }
+    w.remove_raw(i, gone)
+    let put: Result<Vec<DefId>, BadDefs> = try w.put_raw(i, drafts)
+    if put is .Err(why) {
+        let _ = world_point_tables(mut w, before)
+        fail BadDefs { why: why.why.clone() }
+    }
+    changed.sort()
+    changed
+}
+
+/// Which of `drafts` has the id `id`.
+priv fn draft_of(drafts: Vec<RawDraft>, id: DefId) -> Option<u64> {
+    for k in 0..drafts.len() { if DefId.of(drafts[k].key) == id { return .Some(k) } }
+    .None
+}

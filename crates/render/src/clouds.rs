@@ -41,7 +41,8 @@
 //! when the clouds themselves change (their altitude or size at all, their coverage by more than
 //! [`CUT_COVER`]), the sun moves by more than [`CUT_SUN`], or a lightning flash brightens or
 //! fades; after a frame drawn without the clouds (a clear sky). A frame whose retained scene is
-//! reused as it is (`encode.rs`, `render`) marches nothing and moves no history on.
+//! kept as it is (`prepare.rs`, `keeps`) marches nothing and moves no history on; a scene is kept
+//! only once it was drawn for a whole cycle.
 //!
 //! **Stills** ([`Renderer::render_image`](crate::Renderer::render_image)) march every pixel at
 //! full resolution with the sky's own pipeline, as without reuse: they never depend on the frames

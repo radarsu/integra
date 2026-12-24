@@ -3,7 +3,8 @@
 //! shows; and the decisions made from it alone (where a signing-in character goes, which node a
 //! partition goes to, which region a place should be in).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use integra_cluster::{
@@ -25,10 +26,11 @@ pub(crate) struct Node {
     pub region: u16,
     pub load: Load,
     pub beat: Instant,
-    /// Where its pushes go, once the link layer attached it; until then (and while it is
-    /// detached) they wait in `queued`, in order.
+    /// Where its pushes go, once the link layer attached it ([`Node::attach`]).
     pub sender: Option<Sender<ControlPush>>,
-    pub queued: Vec<ControlPush>,
+    /// The pushes that wait, in order: until it is attached (and while it is detached), and while
+    /// its link has no room. A task takes those to the link as it has ([`Node::push`]).
+    pub queued: Arc<Mutex<VecDeque<ControlPush>>>,
     /// It is stopping: it gave a durable partition back (`ControlRequest::Unhosted`), and is
     /// given nothing more ([`Directory::pick`] passes it over) for as long as it is registered.
     pub leaving: bool,
@@ -41,23 +43,46 @@ impl Node {
         self.load.players < self.info.capacity
     }
 
+    /// Its pushes go down `sender` from now on, those that wait first.
+    pub fn attach(&mut self, sender: Sender<ControlPush>) {
+        self.sender = Some(sender);
+        // A queue of its own: a task still at the one before finds nothing left to take.
+        let queued = std::mem::take(&mut self.queued);
+        for push in std::mem::take(&mut *lock(&queued)) {
+            self.push(push);
+        }
+    }
+
+    /// Tell it `push`, after everything it was told before.
     pub fn push(&mut self, push: ControlPush) {
-        let Some(sender) = &self.sender else {
-            self.queued.push(push);
+        let mut queued = lock(&self.queued);
+        let Some(sender) = self.sender.as_ref().filter(|_| queued.is_empty()) else {
+            queued.push_back(push);
             return;
         };
         match sender.try_send(push) {
             Ok(()) => {}
-            // A full link is not waited for here: the push follows as soon as there is room.
+            // A full link is not waited for here: the push follows as soon as there is room, and
+            // those after it behind it.
             Err(TrySendError::Full(push)) => {
-                let sender = sender.clone();
+                queued.push_back(push);
+                let (sender, queued) = (sender.clone(), self.queued.clone());
                 tokio::runtime::Handle::current().spawn(async move {
-                    let _ = sender.send(push).await;
+                    while let Ok(room) = sender.reserve().await {
+                        let mut queued = lock(&queued);
+                        if let Some(push) = queued.pop_front() {
+                            room.send(push);
+                        }
+                        if queued.is_empty() {
+                            break;
+                        }
+                    }
                 });
             }
             Err(TrySendError::Closed(push)) => {
+                queued.push_back(push);
+                drop(queued);
                 self.sender = None;
-                self.queued.push(push);
             }
         }
     }
@@ -65,7 +90,7 @@ impl Node {
     /// Push `push` only if its link has room for it now: what may be lost (words) never waits,
     /// so it never holds up what may not ([`Node::push`]). False: it was dropped.
     pub fn offer(&mut self, push: ControlPush) -> bool {
-        let Some(sender) = &self.sender else { return false };
+        let Some(sender) = self.sender.as_ref().filter(|_| lock(&self.queued).is_empty()) else { return false };
         match sender.try_send(push) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => false,
@@ -75,6 +100,10 @@ impl Node {
             }
         }
     }
+}
+
+fn lock(queued: &Mutex<VecDeque<ControlPush>>) -> MutexGuard<'_, VecDeque<ControlPush>> {
+    queued.lock().expect("a node's pushes")
 }
 
 /// What a partition of the directory is.
@@ -118,7 +147,8 @@ pub(crate) struct Part {
     /// when it has been so ([`Directory::drift`]).
     pub drift: Option<(u16, Instant)>,
     /// The region it is moving to: its holder was told to let it go, and it goes to a node there
-    /// once it has (`ControlRequest::Unhosted`), or once its holder is lost.
+    /// once it has (`ControlRequest::Unhosted`), or once its holder is lost. Kept until it is given
+    /// to a node, so a holder that comes back with it is told again.
     pub moving: Option<u16>,
     /// Since when it has waited for a node, and until when it waits for the node that held its
     /// lease before the control plane started to register again.

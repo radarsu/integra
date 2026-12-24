@@ -1,0 +1,184 @@
+/// Recordings: written in two halves, read whole ([[Run]]) and as they are written ([[Tape]]), refused under other
+/// builds and data, their damage told; a replay checked against every hash, what diverged told, and a run forked.
+namespace ig.host
+
+priv const DIR: str = "runs/one"
+
+/// Record `ticks` ticks from tick `start` on, actor 1 pressing a button with a new argument each, a snapshot every
+/// `every`: the run's inputs.
+priv fn recorded(
+    game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>, start: u64, ticks: u64, every: u64
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, ig.kernel.BadStart } {
+    let w = game.start(.None, 0)?
+    while w.tick < start { let _ = game.step(mut w, ig.kernel.TickInput.new(w.tick)) }
+    let seed: Option<u64> = if start == 0 { .Some(0) } else { .None }
+    let (capture, first) = Capture.start(game, w, Build { data: .Some(7) }, seed, every, "test")
+    let r = Recorder.create(DIR, first)?
+    for i in 0..ticks {
+        let input: ig.kernel.TickInput<ig.toy.Press> = ig.kernel.TickInput.new(w.tick)
+        input.set_command(ig.kernel.ActorId { raw: 1 }, ig.toy.Press { buttons: 1, arg: i.to_u32() })
+        let _ = game.step(mut w, input)
+        r.write(capture.tick(input, w, w.hash()))?
+    }
+    r.finish(capture.end(w))?
+    std.sys.Fs.read("$DIR/inputs.log")?
+}
+
+priv fn opened(
+    game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>, build: Build
+) -> Run<ig.toy.Press> needs { std.sys.Fs } fails { std.sys.IoError, RunError, BadContent } {
+    Run.open(game, build, DIR)?
+}
+
+/// Why the run is refused.
+priv fn why_not(
+    game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>, build: Build
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let _ = opened(game, build) catch {
+        RunError.WrongBuild { why } => return why.clone(),
+        RunError.Malformed { why } => return why.clone(),
+        RunError.OutOfRange { why } => return why.clone(),
+        why => fail why,
+    }
+    ""
+}
+
+test "a run is replayed only by the build and the data it was played by" {
+    provide { std.sys.MemFs() } {
+        let game = ig.toy.toy()?
+        let _ = recorded(game, 0, 12, 5)?
+        let r = opened(game, Build { data: .Some(7) })?
+        assert r.manifest.data == .Some("0000000000000007") && r.manifest.seed == .Some(0) && r.manifest.note == "test"
+        assert why_not(game, Build { data: .Some(1) })?.contains("data")
+        assert why_not(game, Build {})? == "" // A process without data.
+        assert why_not(game, Build { commit: .Some("abc"), data: .Some(7) })?.contains("recorded by commit unknown")
+        game.layout.fingerprint += 1
+        assert why_not(game, Build { data: .Some(7) })?.contains("schema")
+    }
+}
+
+test "a truncated tail is an error in a run, and not there yet on a tape" {
+    provide { std.sys.MemFs() } {
+        let (game, build) = (ig.toy.toy()?, Build {})
+        let whole = recorded(game, 0, 12, 5)?
+        let r = opened(game, build)?
+        assert r.end_tick() == 12 && r.snapshots == [0u64, 5, 10, 12] // The index's, each once.
+        for entry in std.sys.Fs.list("$DIR/snapshots")? { assert entry.name.ends_with(".snap") } // None half written.
+        std.sys.Fs.write("$DIR/inputs.log", whole[..whole.len() - 2].to_vec())?
+        assert why_not(game, build)?.contains("truncated")
+        let tape = Tape.open(game, build, DIR)?
+        assert tape.seek(game, 0)?.tick == 0
+        for tick in 0u64..11 { assert tape.next_input()? is .Some(input) && input.tick == tick }
+        for _ in 0u32..2 { assert tape.next_input()? is .None } // Half written: not there yet, and still not.
+        std.sys.Fs.write("$DIR/inputs.log", whole)?
+        assert tape.next_input()? is .Some(input) && input.tick == 11
+        assert tape.next_input()? is .None
+    }
+}
+
+test "a frame longer than any input is refused, whole and live" {
+    provide { std.sys.MemFs() } {
+        let (game, build) = (ig.toy.toy()?, Build {})
+        let bytes = recorded(game, 0, 3, 5)?
+        bytes.push_u32_le(0xffff_ffff)
+        bytes.push_u64_le(0)
+        std.sys.Fs.write("$DIR/inputs.log", bytes)?
+        assert why_not(game, build)?.contains("more than any input")
+        let tape = Tape.open(game, build, DIR)?
+        for _ in 0u32..3 { assert tape.next_input()? is .Some(_) }
+        let caught = false
+        let _ = tape.next_input() catch {
+            RunError.Malformed { why } => {
+                caught = why.contains("more than any input")
+                .None
+            },
+            why => fail why,
+        }
+        assert caught // Corrupt, not unwritten.
+    }
+}
+
+/// Whether a failure is that of a tick outside the run.
+priv fn is_outside(e: RunError) -> bool { e is .OutOfRange { .. } }
+
+test "a tape seeks within its run alone, from the snapshot before" {
+    provide { std.sys.MemFs() } {
+        let (game, build) = (ig.toy.toy()?, Build {})
+        let _ = recorded(game, 4, 12, 5)?
+        let tape = Tape.open(game, build, DIR)?
+        let refused: u32 = 0
+        let _ = tape.seek(game, 3) catch {
+            RunError.OutOfRange { .. } => {
+                refused += 1
+                game.start(.None, 0)?
+            },
+            why => fail why,
+        }
+        assert tape.seek(game, 4)?.tick == 4
+        assert tape.seek(game, 13)?.tick == 10 && tape.tick() == 10
+        assert tape.next_input()? is .Some(input) && input.tick == 10
+        let r = opened(game, build)?
+        let _ = r.state_at(game, 3) catch {
+            RunError.OutOfRange { .. } => {
+                refused += 1
+                game.start(.None, 0)?
+            },
+            why => fail why,
+        }
+        assert refused == 2 && r.state_at(game, 13)?.tick == 13
+    }
+}
+
+test "a replay reaches every recorded hash, and one that does not says what differs" {
+    provide { std.sys.MemFs() } {
+        let (game, build) = (ig.toy.toy()?, Build {})
+        let whole = recorded(game, 0, 12, 5)?
+        let good = opened(game, build)?.verify(game, .None)?
+        assert good.ok && good.ticks_checked == 12 && good.first_divergence is .None && good.divergence is .None
+        // Tick 6's command changed on the way: the world after it is another, as the snapshot at 10 shows.
+        let changed = opened(game, build)?
+        changed.inputs[6].set_command(ig.kernel.ActorId { raw: 1 }, ig.toy.Press { buttons: 1, arg: 99 })
+        let bad = changed.verify(game, .None)?
+        assert !bad.ok && bad.first_divergence == .Some(7) && bad.ticks_checked == 7
+        let .Some(d) = bad.divergence else { assert false; return }
+        assert d.compared_at == .Some(10) && d.diff.entities == 1 && d.note is .None
+        let told = std.json.encode(bad.json())
+        assert told.contains("\"compared_at\":10") && told.contains("toy.State") && told.contains("\"stir\"")
+        // No snapshot after it to compare with.
+        changed.snapshots = [0]
+        let late = changed.verify(game, .None)?
+        assert late.divergence is .Some(d) && d.compared_at is .None && d.note is .Some(note)
+            && note.contains("no snapshot at or after tick 7")
+        assert whole.len() > 0
+    }
+}
+
+test "a fork goes on with bots in every seat" {
+    provide { std.sys.MemFs() } {
+        let game = ig.toy.toy()?
+        let a = Authority.new(game, game.start(.None, 0)?)
+        for identity in 1u64..3 { let _ = a.join(ig.kernel.Join { identity }) }
+        let _ = a.step(game)
+        let hashes: Vec<ig.kernel.StateHash> = []
+        for _ in 0u32..2 {
+            let w = a.world.replica()
+            let bots = Bots.of(game, w, 9)
+            for _ in 0u32..20 {
+                let input = bots.input(game, w)
+                assert input.commands.len() == 2
+                let _ = game.step(mut w, input)
+            }
+            hashes.push(w.hash())
+        }
+        assert hashes[0] == hashes[1]
+    }
+}
+
+test "a node's file naming too many children is refused" {
+    let file = encode_node(ig.kernel.Node.new([], [1, 2, 3]))
+    assert decode_node("a", file)?.bytes() == [1u8, 2, 3]
+    let more = (ig.protocol.MAX_CONTENT_CHILDREN + 1).to_u32()
+    for i in 0u64..4 { file[8 + i] = (more >> 8 * i.to_u32() & 0xff).to_u8() }
+    let read: Result<ig.kernel.Node, BadContent> = try decode_node("a", file)
+    assert read is .Err(why) && why.why.contains("more than a node may name")
+}

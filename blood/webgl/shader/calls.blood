@@ -1,0 +1,615 @@
+/// The checker's calls: of the module's functions, of a type to make a value, and of WGSL's own functions.
+namespace ig.webgl.shader
+
+/// The arguments of a call of a predeclared function.
+@derive(Copy)
+priv struct Arguments { list: [u32; 8] = [NONE; 8], count: u32 = 0 }
+
+priv fn call_expr(mut c: Checker, e: u32, expr: Expr) -> u32 fails { Fault } {
+    let callee = c.m.exprs[expr.a]
+    let name = callee.a
+    let bound = c.bound[name]
+    if bound == 0 {
+        if name >= FIRST_BUILTIN && name < FIRST_BUILTIN + BUILTIN_COUNT {
+            return builtin_expr(mut c, e, expr, callee)?
+        }
+        if callee.b == NONE && name >= FIRST_TYPE && name < FIRST_BUILTIN {
+            let written = TYPE_WORDS[name - FIRST_TYPE]
+            if written.form is .Vector | .Matrix | .Array {
+                let ty = inferred_type(mut c, expr, written)?
+                return construct(mut c, e, expr, ty)?
+            }
+        }
+    } else if bound & LOCAL == 0 && c.m.decls[bound - 1].kind == .Function {
+        return function_expr(mut c, e, expr, c.m.decls[bound - 1].index)?
+    }
+    let ty = type_of(mut c, expr.a)?
+    let argument = expr.b
+    while argument != NONE {
+        check_value(mut c, argument)?
+        argument = c.m.exprs[argument].next
+    }
+    construct(mut c, e, expr, ty)?
+}
+
+priv fn function_expr(mut c: Checker, e: u32, expr: Expr, number: u32) -> u32 fails { Fault } {
+    let f = c.m.functions[number]
+    if c.function == NONE { fail Fault { at: expr.at, message: "a call of a module's function is not constant" } }
+    if f.stage is .Some(_) {
+        fail Fault { at: expr.at, message: "${shown_name(c, f.name)} is an entry point: nothing calls it" }
+    }
+    if f.checked != .Done {
+        fail Fault { at: expr.at, message: "${shown_name(c, f.name)} calls itself: WGSL has no recursion" }
+    }
+    let flags: u8 = if f.effects { EFFECTS } else { 0 }
+    if f.fragment_at != NONE { flags |= DERIVES }
+    let count: u32 = 0
+    let argument = expr.b
+    while argument != NONE {
+        check_value(mut c, argument)?
+        if count < f.count { coerce(mut c, argument, c.m.locals[f.first + count].ty)? }
+        flags |= carried(c, argument)
+        argument = c.m.exprs[argument].next
+        count += 1
+    }
+    if count != f.count {
+        fail Fault { at: expr.at, message: "${shown_name(c, f.name)} takes ${counted(f.count)}, not $count" }
+    }
+    for i in f.first_use..f.first_use + f.uses { use_variable(mut c, c.m.uses[i]) }
+    let caller = c.m.functions[c.function]
+    if f.effects { caller.effects = true }
+    if caller.fragment_at == NONE { caller.fragment_at = f.fragment_at }
+    if caller.compute_at == NONE { caller.compute_at = f.compute_at }
+    c.m.functions[c.function] = caller
+    finish(mut c, e, Expr { op: .CallFunction, a: number, ty: f.ty, flags, ..expr })
+}
+
+priv fn counted(count: u32) -> str { if count == 1 { "1 argument" } else { "$count arguments" } }
+
+// ---- making values ----------------------------------------------------------------------------
+
+/// The type `vec3(…)`, `mat2x2(…)` or `array(…)` makes of its arguments, which it checks.
+priv fn inferred_type(mut c: Checker, expr: Expr, written: TypeWord) -> u32 fails { Fault } {
+    let scalar = VOID
+    let argument = expr.b
+    let count: u32 = 0
+    while argument != NONE {
+        let ty = check_value(mut c, argument)?
+        let own = c.m.types[ty].scalar.to_u32()
+        if scalar == VOID || (own != scalar && is_abstract_scalar(scalar) && converts(scalar, own)) {
+            scalar = own
+        } else if own != scalar && !(is_abstract_scalar(own) && converts(own, scalar)) {
+            fail Fault {
+                at: start_of(c.m, argument)
+                message: "this makes ${shown_type(c, scalar)} and ${shown_type(c, own)} one type"
+            }
+        }
+        argument = c.m.exprs[argument].next
+        count += 1
+    }
+    if written.form == .Array {
+        if count == 0 { fail Fault { at: expr.at, message: "`array()` needs a type, as `array<f32, 4>()`" } }
+        let elem = c.m.exprs[expr.b].ty
+        if scalar != VOID { elem = with_scalar(mut c.m.types, elem, scalar) }
+        return array_of(mut c.m.types, elem, count)
+    }
+    if written.form == .Vector { return vector_of(if scalar == VOID { ABSTRACT_INT } else { scalar }, written.which) }
+    if scalar == ABSTRACT_INT || scalar == VOID { scalar = ABSTRACT_FLOAT }
+    if !is_float(scalar) {
+        fail Fault { at: expr.at, message: "a matrix is of floats, not of ${shown_type(c, scalar)}" }
+    }
+    matrix_of(scalar, 2, 2) + written.which
+}
+
+/// Checks that the arguments (checked already) make one of `ty`, and works its value out if they are
+/// constant.
+priv fn construct(mut c: Checker, e: u32, expr: Expr, ty: u32) -> u32 fails { Fault } {
+    let of = c.m.types[ty]
+    if of.leaves == 0 { fail Fault { at: expr.at, message: "${shown_type(c, ty)} is not made from values" } }
+    let first = expr.b
+    if first == NONE {
+        let value = c.m.numbers.len().to_u32()
+        for _ in 0..of.leaves { c.m.numbers.push(0) }
+        return finish(mut c, e, Expr { op: .Construct, a: NONE, ty, value, ..expr })
+    }
+    let given = c.m.types[c.m.exprs[first].ty]
+    let scalar = of.scalar.to_u32()
+    if c.m.exprs[first].next == NONE && of.kind is .Scalar | .Vector | .Matrix {
+        // One argument: a value of the same shape, whose numbers are cast, or a vector's every component.
+        let cast_shape = given.kind == of.kind && given.n == of.n && given.rows == of.rows
+        if !cast_shape && !(of.kind == .Vector && given.kind == .Scalar) { bad_arguments(c, expr, ty)? }
+        let source = c.m.exprs[first]
+        let flags = source.flags & CARRIED
+        if !cast_shape { coerce(mut c, first, scalar)? }
+        let value = c.m.exprs[first].value
+        if cast_shape && value != NONE {
+            let from = given.scalar.to_u32()
+            value = evaluate_conversion(mut c.m.numbers, value, of.leaves, from, scalar, true, expr.at)?
+        } else if value != NONE {
+            let bits = c.m.numbers[value]
+            value = c.m.numbers.len().to_u32()
+            for _ in 0..of.leaves { c.m.numbers.push(bits) }
+        } else if cast_shape {
+            make_concrete(mut c, first)?
+        }
+        return finish(mut c, e, Expr { op: .Construct, a: NONE, ty, value, flags, ..expr })
+    }
+    let constant = true
+    let flags: u8 = 0
+    let filled: u32 = 0
+    let argument = first
+    while argument != NONE {
+        let own = c.m.types[c.m.exprs[argument].ty]
+        let wanted = VOID
+        match of.kind {
+            .Vector => {
+                if own.kind is .Scalar | .Vector { wanted = shaped(scalar, own.n.to_u32()) }
+                filled += own.n.to_u32()
+            }
+            .Matrix => {
+                wanted = if own.kind == .Vector { of.elem } else { scalar }
+                filled += if own.kind == .Vector { of.rows.to_u32() } else { 1 }
+            }
+            .Array => {
+                wanted = of.elem
+                filled += 1
+            }
+            .Struct => {
+                let s = c.m.structs[of.elem]
+                if filled < s.count { wanted = c.m.members[s.first + filled].ty }
+                filled += 1
+            }
+            _ => {}
+        }
+        if wanted == VOID { bad_arguments(c, expr, ty)? }
+        coerce(mut c, argument, wanted)?
+        constant = constant && is_constant(c, argument)
+        flags |= carried(c, argument)
+        argument = c.m.exprs[argument].next
+    }
+    let full = match of.kind {
+        .Vector => of.n.to_u32(),
+        .Matrix => of.leaves,
+        .Array => of.count,
+        .Struct => c.m.structs[of.elem].count,
+        _ => 0,
+    }
+    if filled != full { bad_arguments(c, expr, ty)? }
+    let value = NONE
+    if constant {
+        value = c.m.numbers.len().to_u32()
+        argument = first
+        while argument != NONE {
+            let term = term_of(c, argument)
+            for i in 0..term.of.leaves { c.m.numbers.push(c.m.numbers[term.value + i]) }
+            argument = c.m.exprs[argument].next
+        }
+    }
+    finish(mut c, e, Expr { op: .Construct, a: NONE, ty, value, flags, ..expr })
+}
+
+@cold
+priv fn bad_arguments(c: Checker, expr: Expr, ty: u32) fails { Fault } {
+    let given: Vec<str> = []
+    let argument = expr.b
+    while argument != NONE {
+        given.push(shown_type(c, c.m.exprs[argument].ty))
+        argument = c.m.exprs[argument].next
+    }
+    fail Fault { at: expr.at, message: "${shown_type(c, ty)} is not made of ${std.text.join(given, ", ")}" }
+}
+
+// ---- WGSL's functions -------------------------------------------------------------------------
+
+priv fn builtin_expr(mut c: Checker, e: u32, expr: Expr, callee: Expr) -> u32 fails { Fault } {
+    let number = callee.a - FIRST_BUILTIN
+    let row = BUILTINS[number]
+    let arguments = Arguments {}
+    let flags: u8 = 0
+    let constant = true
+    let argument = expr.b
+    while argument != NONE {
+        check_value(mut c, argument)?
+        if arguments.count < 8 { arguments.list[arguments.count] = argument }
+        arguments.count += 1
+        flags |= carried(c, argument)
+        constant = constant && is_constant(c, argument)
+        argument = c.m.exprs[argument].next
+    }
+    let count = arguments.count
+    let name = shown_name(c, callee.a)
+    if row.shape == .Refused { fail Fault { at: expr.at, message: "$name is not supported" } }
+    if count < row.least || count > row.most {
+        let wanted = if row.least == row.most { counted(row.most) } else { "${row.least} to ${row.most} arguments" }
+        fail Fault { at: expr.at, message: "$name takes $wanted, not $count" }
+    }
+    if callee.b != NONE && row.builtin != .Bitcast { fail Fault { at: expr.at, message: "$name takes no `<…>`" } }
+    let first = arguments.list[0]
+    let ty = match row.shape {
+        .Floats | .Numbers | .Signed | .Integers | .Vectors | .Measures => {
+            regular(mut c, row, arguments, expr.at)?
+        }
+        .Derivative => {
+            fragment_only(mut c, expr.at)
+            make_concrete(mut c, first)?
+            if c.m.exprs[first].ty == I32 { coerce(mut c, first, F32)? }
+            let ty = c.m.exprs[first].ty
+            if ty != F32 && !(c.m.types[ty].kind == .Vector && c.m.types[ty].scalar.to_u32() == F32) {
+                mismatch(c, first, "`f32` or a vector of it")?
+            }
+            ty
+        }
+        .Packs => {
+            coerce(mut c, first, row.ty)?
+            U32
+        }
+        .Unpacks => {
+            coerce(mut c, first, U32)?
+            row.ty
+        }
+        _ => {
+            if row.builtin == .Bitcast {
+                bitcast(mut c, arguments.list[0], callee)?
+            } else if row.builtin is .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub | .AtomicMax | .AtomicMin
+                | .AtomicAnd | .AtomicOr | .AtomicXor | .AtomicExchange | .ArrayLength | .StorageBarrier
+                | .TextureBarrier | .WorkgroupBarrier | .WorkgroupUniformLoad {
+                if !(row.builtin is .AtomicLoad | .ArrayLength) { flags |= EFFECTS }
+                shared_memory(mut c, row.builtin, arguments, expr.at)?
+            } else if number >= FIRST_TEXTURE {
+                texture_call(mut c, row.builtin, arguments, expr.at)?
+            } else {
+                particular(mut c, row.builtin, arguments, expr.at)?
+            }
+        }
+    }
+    if row.shape == .Derivative || row.builtin is .TextureSample | .TextureSampleBias | .TextureSampleCompare {
+        flags |= DERIVES
+    }
+    let value = NONE
+    if constant && count > 0 {
+        let terms: [Term; 4] = [term_of(c, first); 4]
+        for i in 1..std.num.min(count, 4) { terms[i] = term_of(c, arguments.list[i]) }
+        let start = c.m.numbers.len().to_u32()
+        if row.builtin == .Bitcast {
+            evaluate_bitcast(mut c.m.numbers, terms[0], c.m.types[ty].scalar.to_u32(), expr.at)?
+            value = start
+        } else if evaluate_builtin(mut c.m.numbers, row.builtin, terms, count.to_u64(), expr.at)? {
+            value = c.m.numbers.len().to_u32() - c.m.types[ty].leaves
+        }
+    }
+    if value == NONE && c.m.types[ty].leaves > 0 && is_abstract(c.m.types, ty) {
+        for i in 0..count { make_concrete(mut c, arguments.list[i])? }
+        ty = concrete_type(mut c.m.types, ty)
+    }
+    finish(mut c, e, Expr { op: .CallBuiltin, a: number, ty, value, flags, ..expr })
+}
+
+/// Makes the scalars of all the arguments the same; which, or `VOID`.
+priv fn unify_all(mut c: Checker, arguments: Arguments, count: u32) -> u32 fails { Fault } {
+    let first = arguments.list[0]
+    let before = c.m.types[c.m.exprs[first].ty].scalar.to_u32()
+    let scalar = before
+    for i in 1..count {
+        scalar = unify(mut c, first, arguments.list[i])?
+        if scalar == VOID { return VOID }
+    }
+    if scalar != before {
+        // The first arguments were compared with what the first had been.
+        for i in 1..count { unify(mut c, first, arguments.list[i])? }
+    }
+    scalar
+}
+
+@cold
+priv fn bad_call(c: Checker, builtin: Builtin, arguments: Arguments, at: u32) fails { Fault } {
+    let given: Vec<str> = []
+    for i in 0..arguments.count { given.push(shown_type(c, c.m.exprs[arguments.list[i]].ty)) }
+    let name = name_text(c.m.names, number_of(builtin) + FIRST_BUILTIN)
+    fail Fault { at, message: "`$name` does not take ${std.text.join(given, ", ")}" }
+}
+
+@cold
+priv fn number_of(builtin: Builtin) -> u32 {
+    for i in 0..BUILTIN_COUNT {
+        if BUILTINS[i].builtin == builtin { return i }
+    }
+    0
+}
+
+/// Functions whose arguments all are of one type.
+priv fn regular(mut c: Checker, row: Row, arguments: Arguments, at: u32) -> u32 fails { Fault } {
+    let first = arguments.list[0]
+    let scalar = unify_all(mut c, arguments, arguments.count)?
+    if scalar == ABSTRACT_INT && !(row.shape is .Numbers | .Signed | .Integers) {
+        for i in 0..arguments.count {
+            let e = arguments.list[i]
+            coerce(mut c, e, with_scalar(mut c.m.types, c.m.exprs[e].ty, ABSTRACT_FLOAT))?
+        }
+        scalar = ABSTRACT_FLOAT
+    }
+    if scalar == ABSTRACT_INT && row.shape == .Integers {
+        scalar = c.m.types[make_concrete(mut c, first)?].scalar.to_u32()
+    }
+    let ty = c.m.exprs[first].ty
+    let of = c.m.types[ty]
+    let good = match row.shape {
+        .Numbers => scalar != BOOL && scalar != VOID,
+        .Signed => scalar != BOOL && scalar != U32 && scalar != VOID,
+        .Integers => is_integer(scalar),
+        .Vectors => is_float(scalar) && of.kind == .Vector,
+        _ => is_float(scalar),
+    }
+    if !good || !(of.kind is .Scalar | .Vector) { bad_call(c, row.builtin, arguments, at)? }
+    for i in 1..arguments.count {
+        if c.m.exprs[arguments.list[i]].ty != ty { bad_call(c, row.builtin, arguments, at)? }
+    }
+    if row.shape == .Measures { scalar } else { ty }
+}
+
+/// The functions that take more than one type.
+priv fn particular(mut c: Checker, builtin: Builtin, arguments: Arguments, at: u32) -> u32 fails { Fault } {
+    let a = arguments.list[0]
+    let b = arguments.list[1]
+    let d = arguments.list[2]
+    match builtin {
+        .All | .Any => {
+            let of = c.m.types[c.m.exprs[a].ty]
+            if of.scalar.to_u32() == BOOL && of.kind is .Scalar | .Vector { return BOOL }
+        }
+        .Select => {
+            unify(mut c, a, b)?
+            if !is_constant(c, d) {
+                make_concrete(mut c, a)?
+                make_concrete(mut c, b)?
+            }
+            let ty = c.m.exprs[a].ty
+            let of = c.m.types[ty]
+            let chooser = c.m.exprs[d].ty
+            if c.m.exprs[b].ty == ty && of.kind is .Scalar | .Vector
+                && (chooser == BOOL || (of.kind == .Vector && chooser == vector_of(BOOL, of.n.to_u32()))) {
+                return ty
+            }
+        }
+        .Cross | .Dot => {
+            let scalar = unify(mut c, a, b)?
+            let ty = c.m.exprs[a].ty
+            let of = c.m.types[ty]
+            if ty == c.m.exprs[b].ty && of.kind == .Vector && scalar != BOOL {
+                if builtin == .Dot { return scalar }
+                if of.n == 3 && is_float(scalar) { return ty }
+            }
+        }
+        .Determinant => {
+            let of = c.m.types[c.m.exprs[a].ty]
+            if of.kind == .Matrix && of.n == of.rows { return of.scalar.to_u32() }
+        }
+        .Transpose => {
+            let of = c.m.types[c.m.exprs[a].ty]
+            if of.kind == .Matrix { return matrix_of(of.scalar.to_u32(), of.rows.to_u32(), of.n.to_u32()) }
+        }
+        .ExtractBits | .InsertBits => {
+            let from: u32 = if builtin == .ExtractBits { 1 } else { 2 }
+            if from == 2 { unify(mut c, a, b)? }
+            let ty = make_concrete(mut c, a)?
+            if from == 2 { make_concrete(mut c, b)? }
+            let of = c.m.types[ty]
+            let whole = is_integer(of.scalar.to_u32()) && of.kind is .Scalar | .Vector
+            let good = whole && (from == 1 || c.m.exprs[b].ty == ty)
+            if good {
+                coerce(mut c, arguments.list[from], U32)?
+                coerce(mut c, arguments.list[from + 1], U32)?
+                return ty
+            }
+        }
+        .Ldexp => {
+            let ty = make_concrete(mut c, a)?
+            let of = c.m.types[ty]
+            let floating = is_float(of.scalar.to_u32()) && of.kind is .Scalar | .Vector
+            if floating && convert(mut c, b, shaped(I32, of.n.to_u32()))? {
+                return ty
+            }
+        }
+        .Mix => {
+            let scalar = unify_all(mut c, arguments, 3)?
+            if scalar == ABSTRACT_INT { for i in 0u32..3 {
+                let e = arguments.list[i]
+                coerce(mut c, e, with_scalar(mut c.m.types, c.m.exprs[e].ty, ABSTRACT_FLOAT))?
+            } }
+            let ty = c.m.exprs[a].ty
+            let of = c.m.types[ty]
+            let by = c.m.exprs[d].ty
+            if c.m.exprs[b].ty == ty && of.kind is .Scalar | .Vector && is_float(of.scalar.to_u32())
+                && (by == ty || by == of.scalar.to_u32()) {
+                return ty
+            }
+        }
+        .Refract => {
+            let scalar = unify_all(mut c, arguments, 3)?
+            let ty = c.m.exprs[a].ty
+            if c.m.exprs[b].ty == ty && c.m.types[ty].kind == .Vector && is_float(scalar) && c.m.exprs[d].ty == scalar {
+                return ty
+            }
+        }
+        _ => {}
+    }
+    bad_call(c, builtin, arguments, at)?
+    VOID
+}
+
+priv fn bitcast(mut c: Checker, e: u32, callee: Expr) -> u32 fails { Fault } {
+    if callee.b == NONE {
+        fail Fault { at: callee.at, message: "`bitcast` needs the type to give, as `bitcast<u32>(…)`" }
+    }
+    let ty = type_of(mut c, callee.b)?
+    let from = c.m.types[make_concrete(mut c, e)?]
+    let to = c.m.types[ty]
+    let good = from.kind is .Scalar | .Vector && to.kind == from.kind && to.n == from.n
+        && from.scalar.to_u32() is I32 | U32 | F32 && to.scalar.to_u32() is I32 | U32 | F32
+    if !good {
+        fail Fault {
+            at: callee.at
+            message: "`bitcast` does not make ${shown_type(c, ty)} of ${shown_type(c, c.m.exprs[e].ty)}"
+        }
+    }
+    ty
+}
+
+/// Notes that the function being checked does what only a fragment shader may, or only a compute shader.
+priv fn fragment_only(mut c: Checker, at: u32) {
+    if c.function != NONE && c.m.functions[c.function].fragment_at == NONE {
+        c.m.functions[c.function].fragment_at = at
+    }
+}
+priv fn compute_only(mut c: Checker, at: u32) {
+    if c.function != NONE && c.m.functions[c.function].compute_at == NONE { c.m.functions[c.function].compute_at = at }
+}
+
+/// Atomics, barriers and the length of a buffer's array: what a pointer to shared memory is given to.
+priv fn shared_memory(mut c: Checker, builtin: Builtin, arguments: Arguments, at: u32) -> u32 fails { Fault } {
+    if c.function == NONE { fail Fault { at, message: "this is not constant" } }
+    if !(builtin is .AtomicLoad | .ArrayLength) { c.m.functions[c.function].effects = true }
+    if arguments.count == 0 {
+        compute_only(mut c, at)
+        return VOID
+    }
+    let pointer = c.m.types[c.m.exprs[arguments.list[0]].ty]
+    let of = c.m.types[pointer.elem]
+    if pointer.kind == .Pointer {
+        if builtin == .ArrayLength {
+            if of.kind == .Array && of.count == 0 { return U32 }
+        } else if builtin == .WorkgroupUniformLoad {
+            compute_only(mut c, at)
+            if space_named(pointer.count) == .Workgroup {
+                if of.kind == .Atomic { return of.elem }
+                if of.leaves > 0 { return pointer.elem }
+            }
+        } else if of.kind == .Atomic {
+            if access_named(pointer.rows) != .ReadWrite {
+                fail Fault { at, message: "an atomic in a buffer needs `var<storage, read_write>`" }
+            }
+            if arguments.count == 2 { coerce(mut c, arguments.list[1], of.elem)? }
+            return if builtin == .AtomicStore { VOID } else { of.elem }
+        }
+    }
+    bad_call(c, builtin, arguments, at)?
+    VOID
+}
+
+// ---- textures ---------------------------------------------------------------------------------
+
+/// Makes an argument `n` whole numbers, `i32` or `u32`.
+priv fn whole_argument(mut c: Checker, e: u32, n: u32) -> bool fails { Fault } {
+    let ty = make_concrete(mut c, e)?
+    ty == shaped(I32, n) || ty == shaped(U32, n)
+}
+
+priv fn texture_call(mut c: Checker, builtin: Builtin, arguments: Arguments, at: u32) -> u32 fails { Fault } {
+    let all = arguments.list
+    let count = arguments.count
+    // `textureGather` of a colour starts with which of its components to take.
+    let next: u32 = 0
+    if builtin == .TextureGather && c.m.types[c.m.exprs[all[0]].ty].kind != .Texture {
+        coerce(mut c, all[0], I32)?
+        next = 1
+    }
+    let texture = c.m.types[c.m.exprs[all[next]].ty]
+    next += 1
+    let arrayed = texture.rows & ARRAYED != 0
+    let depth = texture.rows & DEPTH != 0
+    let many = texture.rows & MULTISAMPLED != 0
+    let scalar = texture.scalar.to_u32()
+    let n = coordinates_of(texture)
+    if texture.kind == .StorageTexture {
+        if !(builtin is .TextureDimensions | .TextureLoad | .TextureStore | .TextureNumLayers) {
+            bad_call(c, builtin, arguments, at)?
+        }
+    } else if texture.kind != .Texture || builtin == .TextureStore {
+        bad_call(c, builtin, arguments, at)?
+    }
+    match builtin {
+        .TextureDimensions => {
+            if count == 2 && (many || texture.kind == .StorageTexture || !whole_argument(mut c, all[1], 1)?) {
+                bad_call(c, builtin, arguments, at)?
+            }
+            return shaped(U32, std.num.min(texture.n.to_u32(), if texture.n == 4 { 2 } else { 3 }))
+        }
+        .TextureNumLayers => if arrayed { return U32 },
+        .TextureNumLevels => if texture.kind == .Texture && !many { return U32 },
+        .TextureNumSamples => if many { return U32 },
+        .TextureLoad | .TextureStore => {
+            let level = texture.kind == .Texture
+            let store = builtin == .TextureStore
+            let wanted = 2 + truth(arrayed).to_u32() + truth(level || store).to_u32()
+            let good = count == wanted && texture.n < 4 && whole_argument(mut c, all[1], n)?
+            if good && arrayed { good = whole_argument(mut c, all[2], 1)? }
+            if good && level { good = whole_argument(mut c, all[count - 1], 1)? }
+            if !good { bad_call(c, builtin, arguments, at)? }
+            if texture.kind == .StorageTexture {
+                let needed = if store { WRITABLE } else { READABLE }
+                if texture.rows & needed == 0 {
+                    fail Fault {
+                        at
+                        message: "this storage texture is not for ${if store { "writing" } else { "reading" }}"
+                    }
+                }
+            }
+            if store {
+                coerce(mut c, all[count - 1], vector_of(scalar, 4))?
+                if c.function != NONE { c.m.functions[c.function].effects = true }
+                return VOID
+            }
+            return if depth { F32 } else { vector_of(scalar, 4) }
+        }
+        _ => {}
+    }
+    // What is left samples: a sampler, coordinates, the layer, what the function asks for, an offset.
+    let compares = builtin is .TextureSampleCompare | .TextureSampleCompareLevel | .TextureGatherCompare
+    let gathers = builtin is .TextureGather | .TextureGatherCompare
+    let extra: u32 = match builtin {
+        .TextureSample | .TextureGather => 0,
+        .TextureSampleGrad => 2,
+        _ => 1,
+    }
+    let needed = next + 2 + truth(arrayed).to_u32() + extra
+    if many || (compares && !depth) || (!gathers && scalar != F32) || count < needed || count > needed + 1
+        || (depth && builtin is .TextureSampleBias | .TextureSampleGrad) {
+        bad_call(c, builtin, arguments, at)?
+    }
+    let sampler = c.m.types[c.m.exprs[all[next]].ty]
+    if sampler.kind != .Sampler { bad_call(c, builtin, arguments, at)? }
+    if (sampler.rows == 1) != compares {
+        let wanted = if compares { "`sampler_comparison`" } else { "`sampler`" }
+        fail Fault { at, message: "this needs a $wanted" }
+    }
+    coerce(mut c, all[next + 1], shaped(F32, n))?
+    next += 2
+    if arrayed {
+        if !whole_argument(mut c, all[next], 1)? { mismatch(c, all[next], "a layer's number")? }
+        next += 1
+    }
+    match builtin {
+        .TextureSample | .TextureGather => {}
+        .TextureSampleGrad => {
+            coerce(mut c, all[next], shaped(F32, n))?
+            coerce(mut c, all[next + 1], shaped(F32, n))?
+        }
+        .TextureSampleLevel if depth => {
+            if !whole_argument(mut c, all[next], 1)? { mismatch(c, all[next], "a level's number")? }
+        }
+        _ => coerce(mut c, all[next], F32)?,
+    }
+    if count > needed {
+        let offset = all[needed]
+        if texture.n == 4 { fail Fault { at: start_of(c.m, offset), message: "a cube texture takes no offset" } }
+        coerce(mut c, offset, shaped(I32, n))?
+        if !is_constant(c, offset) { not_constant(c, offset, "an offset")? }
+        for i in 0..n {
+            let by = whole_of(c.m.numbers[c.m.exprs[offset].value + i])
+            if by < -8 || by > 7 {
+                fail Fault { at: start_of(c.m, offset), message: "an offset is -8 to 7 texels, not $by" }
+            }
+        }
+    }
+    if builtin is .TextureSample | .TextureSampleBias | .TextureSampleCompare { fragment_only(mut c, at) }
+    if gathers { vector_of(scalar, 4) } else if depth { F32 } else { VEC4F }
+}

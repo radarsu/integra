@@ -1,0 +1,317 @@
+/// A world's snapshots of several moments, kept at the cost of what changed between them.
+///
+/// Each moment holds its snapshot in pieces, the list of entities and one for each column, and a
+/// piece whose source has the stamp it had the moment before is the same piece. So keeping a world's
+/// snapshot tick after tick costs the columns that changed, and asking whether a world is what it was
+/// at a moment ([[World.holds]], [[World.differences]]) costs a look at the columns whose stamps say it
+/// may not be. A client keeps what it predicted of every tick a server has not confirmed; a server
+/// keeps its world as it is now, for every view to be cut from ([[ViewCache]]).
+///
+/// The storage of a piece nobody holds any more is written over by the next, so a trail as long as the
+/// ones before it allocates nothing.
+namespace ig.kernel
+
+pub struct Sections {
+    /// Whose snapshots these are ([[Layout]]). A trail holds one kind of world.
+    priv fingerprint: u64
+    priv slots: Vec<Slot>
+    priv pieces: Vec<Piece>
+    /// The pieces no moment holds.
+    priv idle: Vec<u32>
+    priv moments: Vec<Moment>
+    /// The storage of moments let go.
+    priv gone: Vec<Moment>
+    priv stamps: Vec<u64>
+}
+
+/// What a view needs to know of a column without knowing the game.
+priv struct Slot {
+    name: str
+    /// [[component_kind]] of its name.
+    kind: u32
+    view: View
+    size: u64
+    /// How many bytes its section starts with before the count: its name, version and value size.
+    head: u64
+}
+
+/// One section of a snapshot's bytes.
+priv struct Piece {
+    /// The stamp of what it was made from.
+    stamp: u64
+    /// A number no other section written in this process has ([[SectionMark]]).
+    token: u64
+    /// How many moments hold it.
+    uses: u64
+    bytes: Vec<u8>
+}
+
+/// A snapshot: its header, and the places of its pieces, the entities' first.
+priv struct Moment { header: Vec<u8>, pieces: Vec<u32> }
+
+pub fn Sections.new() -> Sections {
+    Sections { fingerprint: 0, slots: [], pieces: [], idle: [], moments: [], gone: [], stamps: [] }
+}
+
+/// How many moments are kept.
+pub fn Sections.len(s: Sections) -> u64 { s.moments.len() }
+
+/// Keep `w` as it is as moment `k`, in place of the one there or after the last. What it has in common
+/// with the moment it replaces and the one before it is shared.
+pub fn Sections.keep<S: Columns + std.Storable>(mut s: Sections, k: u64, w: World<S>) requires k <= s.len() {
+    if s.fingerprint != w.layout.fingerprint || s.slots.len() != w.columns() {
+        s = Sections.new()
+        s.fingerprint = w.layout.fingerprint
+        for i in 0..w.columns() {
+            let info = w.info(i)
+            s.slots.push(Slot {
+                kind: component_kind(info.name), size: info.size, head: 10 + info.name.len(), name: info.name.clone(), view: info.view.clone(),
+            })
+        }
+        while s.moments.len() < k { s.fresh_moment() }
+    }
+    if k == s.moments.len() { s.fresh_moment() }
+    s.moments[k].header.clear()
+    w.put_header(mut s.moments[k].header)
+    s.stamps.clear()
+    w.put_stamps(mut s.stamps)
+    for i in 0..s.stamps.len() {
+        let stamp = s.stamps[i]
+        let there = if i < s.moments[k].pieces.len() { s.moments[k].pieces[i].to_u64() } else { NO_PIECE }
+        if there != NO_PIECE && s.pieces[there].stamp == stamp { continue }
+        if k > 0 && i < s.moments[k - 1].pieces.len() {
+            let before = s.moments[k - 1].pieces[i].to_u64()
+            if s.pieces[before].stamp == stamp {
+                s.pieces[before].uses += 1
+                s.set_piece(k, i, before)
+                continue
+            }
+        }
+        let at = if there != NO_PIECE && s.pieces[there].uses == 1 { there } else { s.fresh_piece() }
+        s.pieces[at].bytes.clear()
+        if i == 0 { put_ids(w.entities.rows, mut s.pieces[at].bytes) } else { w.put(i - 1, mut s.pieces[at].bytes) }
+        s.pieces[at].stamp = stamp
+        s.pieces[at].token = fresh_token()
+        if at != there { s.set_piece(k, i, at) }
+    }
+}
+
+priv const NO_PIECE: u64 = 0xffff_ffff
+
+/// A number never handed out before, and never 0.
+priv fn fresh_token() -> u64 { std.sync.next_unique_id() + 1 }
+
+/// Have one moment more, holding nothing yet.
+priv fn Sections.fresh_moment(mut s: Sections) {
+    match s.gone.try_pop() {
+        .Some(old) => s.moments.push(move old),
+        .None => s.moments.push(Moment { header: [], pieces: [] }),
+    }
+}
+
+/// Let moment `k` go of its pieces and its storage: it is taken out of the trail next.
+priv fn Sections.empty(mut s: Sections, k: u64) {
+    for i in 0..s.moments[k].pieces.len() { s.let_go(s.moments[k].pieces[i].to_u64()) }
+    let old = Moment { header: [], pieces: [] }
+    std.mem.swap(mut old, mut s.moments[k])
+    old.header.clear()
+    old.pieces.clear()
+    s.gone.push(move old)
+}
+
+/// A piece of storage for one moment.
+priv fn Sections.fresh_piece(mut s: Sections) -> u64 {
+    if s.idle.try_pop() is .Some(at) {
+        s.pieces[at.to_u64()].uses = 1
+        return at.to_u64()
+    }
+    s.pieces.push(Piece { stamp: 0, token: 0, uses: 1, bytes: [] })
+    s.pieces.len() - 1
+}
+
+/// Have moment `k` hold piece `at`, which counts it already, in place `i`.
+priv fn Sections.set_piece(mut s: Sections, k: u64, i: u64, at: u64) {
+    if i == s.moments[k].pieces.len() {
+        s.moments[k].pieces.push(at.to_u32())
+        return
+    }
+    s.let_go(s.moments[k].pieces[i].to_u64())
+    s.moments[k].pieces[i] = at.to_u32()
+}
+
+priv fn Sections.let_go(mut s: Sections, at: u64) {
+    s.pieces[at].uses -= 1
+    if s.pieces[at].uses == 0 { s.idle.push(at.to_u32()) }
+}
+
+/// Keep `w` as the last moment.
+pub fn Sections.push<S: Columns + std.Storable>(mut s: Sections, w: World<S>) {
+    let k = s.len()
+    s.keep(k, w)
+}
+
+/// Let the first `n` moments go: those after them are numbered from 0 on.
+pub fn Sections.drop_first(mut s: Sections, n: u64) requires n <= s.len() {
+    for k in 0..n { s.empty(k) }
+    s.moments.drop_front(n)
+}
+
+/// Keep only the first `n` moments.
+pub fn Sections.truncate(mut s: Sections, n: u64) {
+    for k in n..s.len() { s.empty(k) }
+    s.moments.truncate(n)
+}
+
+/// The bytes of piece `i` of moment `k`.
+priv fn piece_of(s: Sections, k: u64, i: u64) -> view Piece from { s } { s.pieces[s.moments[k].pieces[i].to_u64()] }
+
+priv fn slot_of(s: Sections, i: u64) -> view Slot from { s } { s.slots[i] }
+
+/// Append moment `k`'s snapshot: [[World.snapshot]] of the world then.
+pub fn Sections.snapshot(s: Sections, k: u64, mut out: Vec<u8>) requires k < s.len() {
+    let size = HEADER + 4
+    for at in s.moments[k].pieces { size += s.pieces[at.to_u64()].bytes.len() }
+    out.reserve(size)
+    out.push_bytes(s.moments[k].header)
+    out.push_bytes(piece_of(s, k, 0).bytes)
+    out.push_u32_le(s.slots.len().to_u32())
+    for i in 0..s.slots.len() { out.push_bytes(piece_of(s, k, i + 1).bytes) }
+}
+
+/// Have `marks` be the sections of moment `k`'s snapshot.
+pub fn Sections.marks(s: Sections, k: u64, mut marks: Vec<SectionMark>) requires k < s.len() {
+    marks.clear()
+    let end = HEADER
+    for i in 0..s.moments[k].pieces.len() {
+        let piece = piece_of(s, k, i)
+        end += piece.bytes.len()
+        marks.push(SectionMark { end, token: piece.token })
+        if i == 0 { end += 4 }
+    }
+}
+
+// ---- Comparing ----
+
+/// Where a world is not what one was at a moment.
+@derive(Default, Eq, Show)
+pub struct Differences {
+    /// The tick, the partition or the schema.
+    pub tick: bool = false
+    /// The id counter: one world handed out ids the other did not.
+    pub sequence: bool = false
+    /// Entities in one list of entities and not the other, ascending.
+    pub entities: Vec<EntityId> = []
+    /// Each column that differs, in the order of a snapshot, with the entities whose rows differ (in one
+    /// and not the other, or other bytes), ascending.
+    pub columns: Vec<(str, Vec<EntityId>)> = []
+}
+
+pub fn Differences.is_empty(d: Differences) -> bool {
+    !d.tick && !d.sequence && d.entities.len() == 0 && d.columns.len() == 0
+}
+
+/// Whether this world's snapshot is exactly moment `k`'s. A piece made from what has the same stamp here
+/// is not looked at: it holds what this world does.
+pub fn World.holds<S: Columns + std.Storable>(w: World<S>, s: Sections, k: u64) -> bool requires k < s.len() {
+    let header: Vec<u8> = []
+    w.put_header(mut header)
+    if s.moments[k].header != header || s.slots.len() != w.columns() { return false }
+    let entities = piece_of(s, k, 0)
+    let unlike: Vec<EntityId> = []
+    if entities.stamp != w.entities.stamp.get() && !holds_ids(w.entities.rows, entities.bytes[4..]) { return false }
+    for i in 0..s.slots.len() {
+        let piece = piece_of(s, k, i + 1)
+        if piece.stamp == w.stamp(i) { continue }
+        world_differing(w, i, piece.bytes[s.slots[i].head..], 1, mut unlike)
+        if unlike.len() > 0 { return false }
+    }
+    true
+}
+
+/// Where this world's snapshot is not moment `k`'s: empty exactly when [[World.holds]] is true. What a
+/// client reads to say whether, and why, a state was not its prediction.
+pub fn World.differences<S: Columns + std.Storable>(w: World<S>, s: Sections, k: u64) -> Differences requires k < s.len() {
+    let header: Vec<u8> = []
+    w.put_header(mut header)
+    let (mine, theirs): ([u8], [u8]) = (header, s.moments[k].header)
+    let d = Differences { tick: mine[..SEQUENCE_AT] != theirs[..SEQUENCE_AT], sequence: mine[SEQUENCE_AT..] != theirs[SEQUENCE_AT..] }
+    if s.slots.len() != w.columns() {
+        d.tick = true
+        return d
+    }
+    let entities = piece_of(s, k, 0)
+    if entities.stamp != w.entities.stamp.get() && !holds_ids(w.entities.rows, entities.bytes[4..]) {
+        d.entities = in_one(pod_values<EntityId>(entities.bytes[4..]), w.living())
+    }
+    for i in 0..s.slots.len() {
+        let piece = piece_of(s, k, i + 1)
+        if piece.stamp == w.stamp(i) { continue }
+        let unlike: Vec<EntityId> = []
+        world_differing(w, i, piece.bytes[s.slots[i].head..], std.u64.MAX, mut unlike)
+        if unlike.len() > 0 { d.columns.push((s.slots[i].name.clone(), unlike)) }
+    }
+    d
+}
+
+/// What of this world has the stamp a piece of moment `k` was made with but not its bytes: a change
+/// that did not replace the stamp, which would make a cached view or a kept prediction wrong. Names the
+/// columns (and `"entities"`); empty when every stamp told the truth. For tests: keep a moment, change
+/// the world, and ask.
+pub fn World.untracked<S: Columns + std.Storable>(w: World<S>, s: Sections, k: u64) -> Vec<str> requires k < s.len() {
+    let wrong: Vec<str> = []
+    let entities = piece_of(s, k, 0)
+    if entities.stamp == w.entities.stamp.get() && !holds_ids(w.entities.rows, entities.bytes[4..]) { wrong.push("entities") }
+    for i in 0..s.slots.len() {
+        let piece = piece_of(s, k, i + 1)
+        let unlike: Vec<EntityId> = []
+        if piece.stamp != w.stamp(i) { continue }
+        world_differing(w, i, piece.bytes[s.slots[i].head..], 1, mut unlike)
+        if unlike.len() > 0 { wrong.push(s.slots[i].name.clone()) }
+    }
+    wrong
+}
+
+/// Whether rows not gone hold exactly `ids`, given as bytes.
+priv fn holds_ids(rows: Rows, ids: [u8]) -> bool {
+    if rows.settled() { return same_ids(rows, ids) }
+    pod_values<EntityId>(ids) == rows.alive()
+}
+
+/// The entities whose row of `c` is not what a section says (from its count on), ascending, until
+/// `enough` are found.
+priv fn column_differing<T: Pod + Copy>(c: Column<T>, section: [u8], enough: u64, mut out: Vec<EntityId>) {
+    let n = std.bytes.load_u32_le(section, 0).to_u64()
+    let ids = section[4..4 + n * 8]
+    let values = section[4 + n * 8..]
+    let size = Pod.size<T>()
+    if c.rows.settled() && same_ids(c.rows, ids) {
+        if size == 0 { return }
+        // Most values are the same: compared a block at a time, and one by one only where a block is not.
+        let block: [u8; 2048] = [0; 2048]
+        let from: u64 = 0
+        while from < n && out.len() < enough {
+            let same = if size <= BLOCK { pod_same_block(c.data, from, values, mut block) } else { 0 }
+            if same > 0 {
+                from += same
+                continue
+            }
+            let to = std.num.min(from + std.num.max(BLOCK / size, 1), n)
+            for i in from..to { if !Pod.same(c.data[i], Pod.load<T>(values, i * size)) { out.push(c.rows.ids[i]) } }
+            from = to
+        }
+        return
+    }
+    let order = c.rows.ordered()
+    let (i, j): (u64, u64) = (0, 0)
+    while (i < order.len() || j < n) && out.len() < enough {
+        let mine = if i < order.len() { c.rows.ids[order[i].to_u64()].raw } else { std.u64.MAX }
+        let theirs = if j < n { std.bytes.load_u64_le(ids, j * 8) } else { std.u64.MAX }
+        if mine != theirs {
+            out.push(EntityId { raw: std.num.min(mine, theirs) })
+        } else if !Pod.same(c.data[order[i].to_u64()], Pod.load<T>(values, j * size)) {
+            out.push(EntityId { raw: mine })
+        }
+        if mine <= theirs { i += 1 }
+        if theirs <= mine { j += 1 }
+    }
+}

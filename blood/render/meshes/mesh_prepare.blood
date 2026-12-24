@@ -1,0 +1,408 @@
+/// What each view draws of the frame's static meshes.
+///
+/// A frame lists batches: retained sets, and placements for this frame alone. Each gets a plan first: which of its
+/// instances are worth telling the GPU to cull, which are culled here, once for all views (`Singles`, `ViewCull`,
+/// `InstanceSet.plan`, `LodSet`). Then every view's list of draws is made from the plans, the camera's and the
+/// prepass's solid, cheaply shaded occluders first and the ground last, the depth-only views' by pipeline and mesh,
+/// so that draws of one mesh follow each other and share what they bind.
+namespace ig.render
+
+/// One draw of a view.
+@derive(Copy, Eq, Show)
+pub struct Draw {
+    mesh: u32
+    source: DrawSource
+    /// Its instances, in the buffer its source says (of a merged set: which instances' indices).
+    range: Span
+    /// It leaves out no fragment in the camera's view.
+    solid: bool
+}
+
+/// Where a draw's instances are.
+@derive(Copy, Eq, Show)
+pub enum DrawSource {
+    /// Packed for this frame.
+    Transient
+    /// A retained set's one placement, in the buffer those share.
+    Single(u32)
+    /// A retained set's stored instances (or merged vertices), or those compacted for the view.
+    Retained { set: u32, packed: bool }
+    /// Culled on the GPU: the retained set, its place among the frame's, the slot, and which of its draws.
+    Culled { set: u32, at: u32, slot: u32, draw: u32 }
+    /// A level of an LOD set as the CPU picked it.
+    Level { set: u32, level: u32, packed: bool }
+}
+
+/// How a batch's draws are found.
+@derive(Copy)
+priv enum BatchPlan {
+    /// By the set's own plans.
+    Own
+    /// These groups of the packed instances.
+    Buckets(Span)
+    /// This one of the frame's sets culled on the GPU.
+    Gpu(u32)
+    /// This one of the single placements.
+    Single(u32)
+}
+
+/// One mesh of a batch to draw; `lod_draw` is which of an LOD set's.
+@derive(Copy, Eq, Show)
+priv struct BatchDraw { shading: Shading, batch: u32, mesh: u32, merged: bool, retained: bool, lod_draw: u32 }
+
+/// Where a shading's draws come in the camera's view: solid, cheaply shaded occluders first (buildings, scans, plain
+/// meshes, bark, stone), then foliage, whose leaves cost dearly and are often hidden behind those, then the far
+/// cards, and the ground last of all: the dearest to shade, and most of it hidden behind the rest. The picture is
+/// the same in any order.
+priv fn Shading.draw_rank(s: Shading) -> u64 {
+    match s {
+        .Built => 0
+        .Textured => 1
+        .Layered => 2
+        .Plain => 3
+        .Bark => 4
+        .Stone => 5
+        .Foliage => 6
+        .Impostor => 7
+        .Ground => 8
+        .Water => 9
+        .Fall => 10
+    }
+}
+
+/// The camera's order: by shading, then as the caller has them.
+@inline
+priv fn BatchDraw.camera_key(d: BatchDraw) -> u64 {
+    d.shading.draw_rank() << 56 | d.batch.to_u64() << 24 | d.lod_draw.to_u64()
+}
+
+/// The depth views': by pipeline, then mesh, then where its instances are.
+@inline
+priv fn BatchDraw.mesh_key(d: BatchDraw) -> (u64, u64) {
+    let merged: u64 = if d.merged { 1 } else { 0 }
+    let retained: u64 = if d.retained { 1 } else { 0 }
+    (d.shading.draw_rank() << 40 | merged << 36 | d.mesh.to_u64() << 1 | retained, d.batch.to_u64() << 24
+        | d.lod_draw.to_u64())
+}
+
+/// The eye LOD sets pick from on the CPU and for the depth views, with the camera's at `eye`: where it was when it
+/// last moved [[LOD_STEP]] away, so every set picks again in the same frame, once a step.
+pub fn StaticMeshes.lod_anchor(mut s: StaticMeshes, eye: ig.math.Vec3) -> ig.math.Vec3 {
+    if s.anchor is .Some(anchor) {
+        if !(anchor.sub(eye).length_squared() >= LOD_STEP * LOD_STEP) { return anchor }
+    }
+    s.anchor = .Some(eye)
+    s.anchor_moves += 1
+    eye
+}
+
+/// Works out what `views` (the camera's first) draw of `batches`, whose transient ones name `placed`, and sends what
+/// that takes. True if the prepass is to be drawn: `needs_depth` asks for it, and so may culling on the GPU.
+pub fn StaticMeshes.prepare(
+    mut s: StaticMeshes, mut core: Core, batches: [MeshBatch], placed: [MeshInstance], views: [MeshView],
+    needs_depth: bool, camera: CullCamera,
+) -> bool requires views.len() > 0 && views.len() < MAX_CULL_SLOTS {
+    s.depth_eye = camera.depth_eye
+    // What earlier frames counted comes in before this one takes a reading of its own. The prepass's slot is held
+    // before anything is laid out: whether a set needs it is known only once all are in.
+    let held = needs_depth || camera.occlusion
+    s.culling.collect(mut core)
+    s.culling.begin(views.len() + (if held { 1 } else { 0 }), held, camera)
+    s.views.set(views)
+    s.packed.clear()
+    s.buckets.clear()
+    s.plans.clear()
+    s.next_draws.clear()
+    s.singles.spheres.clear()
+    for i in 0..batches.len() {
+        let plan = match batches[i] {
+            .Transient { mesh, first, count } => {
+                let instances: [MeshInstance] = placed[first.to_u64()..first.to_u64() + count.to_u64()]
+                s.plan_transient(i.to_u32(), mesh, instances)
+            }
+            .Retained(id) => if s.set_at(id) is .Some(set) {
+                if s.retained[set].lods.is_empty() {
+                    s.plan_retained(mut core, i.to_u32(), set)
+                } else {
+                    s.plan_levels(mut core, i.to_u32(), set, camera)
+                }
+            } else {
+                BatchPlan.Own
+            }
+        }
+        s.plans.push(plan)
+    }
+    s.singles.prepare(mut core, views)
+    let has_prepass = needs_depth || s.culling.needs_depth()
+    let chunks = has_prepass && s.lists_chunks(batches)
+    let tested = s.culling.test_chunks(chunks)
+    s.culling.finish(mut core, views, SWAY_MARGIN)
+    s.order_draws()
+
+    // The prepass's list last (the camera's, but what the GPU culls from its frustum alone), then its retry's.
+    s.listed = views.len() + 2
+    while s.draws.len() < s.listed { s.draws.push([]) }
+    for v in 0..s.listed { s.draws[v].clear() }
+    for v in 0..views.len() + (if has_prepass { 1 } else { 0 }) { s.list_view(v, batches, views) }
+    if s.culling.is_two_phase() { s.list_retry() }
+    s.prepare_chunks(mut core, tested)
+    let _ = s.instances.upload(mut core, s.packed)
+    has_prepass
+}
+
+/// The list the prepass draws, and its retry's (`draw`'s `view`).
+pub fn StaticMeshes.prepass_view(s: StaticMeshes) -> u64 { s.listed.saturating_sub(2) }
+pub fn StaticMeshes.retry_view(s: StaticMeshes) -> u64 { s.listed.saturating_sub(1) }
+
+// Plans ----------------------------------------------------------------------------------------------
+
+/// Whether mesh `i` is there with something to draw.
+@inline
+pub fn StaticMeshes.draws_any(s: StaticMeshes, i: u64) -> bool {
+    i < s.meshes.len() && s.meshes[i].live && s.meshes[i].geometry.count > 0
+}
+
+/// Every instance tested against all views at once and stored once, grouped by the views that see it. Water and falls
+/// are drawn in the camera's view only, the ground and impostors in no local light's.
+priv fn StaticMeshes.plan_transient(
+    mut s: StaticMeshes, batch: u32, mesh: MeshId, instances: [MeshInstance],
+) -> BatchPlan {
+    let i = mesh.index.to_u64()
+    if !s.draws_any(i) { return .Own }
+    let shading = s.meshes[i].shading
+    let bounds = s.meshes[i].bounds
+    let allowed: u16 = 0
+    for v: u16 in 0..s.views.list.len().to_u16() {
+        let drawn = s.views.list[v.to_u64()].draws(shading) && (v == 0 || !shading.blended())
+        if drawn { allowed = allowed | 1 << v }
+    }
+    let start = s.buckets.len().to_u32()
+    let _ = s.view_cull.cull(instances, s.views.list, allowed, mut s.packed, mut s.buckets, { p =>
+        instance_sphere(p, bounds)
+    })
+    s.next_draws.push(.{ shading, batch, mesh: mesh.index, merged: false, retained: false, lod_draw: 0 })
+    .Buckets(.{ start, end: s.buckets.len().to_u32() })
+}
+
+priv fn StaticMeshes.plan_retained(mut s: StaticMeshes, mut core: Core, batch: u32, set: u64) -> BatchPlan {
+    let mesh = s.retained[set].mesh
+    let i = mesh.index.to_u64()
+    if !s.draws_any(i) { return .Own }
+    let shading = s.meshes[i].shading
+    let water = shading.blended()
+    let merged = s.retained[set].merged.is_some()
+    let count = s.retained[set].set.len()
+    s.next_draws.push(.{ shading, batch, mesh: mesh.index, merged, retained: true, lod_draw: 0 })
+    if s.retained[set].set.single() is .Some(sphere) {
+        return .Single(s.singles.push(sphere, s.retained[set].set.data[0]))
+    }
+    if s.culling.on && !water && !merged && count >= MIN_GPU_INSTANCES {
+        s.level_draws.clear()
+        s.level_draws.push(.{ level: 0, indices: s.meshes[i].geometry.count })
+        let levels = CullLevels { bounds: [count.to_u32(), 0, 0, 0] }
+        if s.cull_set(mut core, set, levels) is .Some(at) { return .Gpu(at) }
+    }
+    s.retained[set].prepare(mut core, s.views, water, mut s.compacted)
+    .Own
+}
+
+priv fn buffer_of_some(b: Option<InstanceBuffer>) -> Option<ig.gpu.Buffer> {
+    if b is .Some(held) { Option.Some(held.buffer) } else { .None }
+}
+
+/// Retained set `set` handed to the GPU to cull, drawn as `level_draws` say.
+priv fn StaticMeshes.cull_set(mut s: StaticMeshes, mut core: Core, set: u64, levels: CullLevels) -> Option<u32> {
+    let buffer = buffer_of_some(s.retained[set].buffer) ?? return .None
+    let clusters = buffer_of_some(s.retained[set].clusters)
+    let state: Option<ig.gpu.Buffer> = if s.retained[set].lods.is_empty() { .None } else {
+        s.retained[set].lods[0].state
+    }
+    s.culling.add(mut core, set, buffer, clusters, state, s.retained[set].set, levels, s.level_draws)
+}
+
+/// An LOD set: its levels picked on the GPU as it culls, or on the CPU, each a set of its own. One whose levels draw
+/// no mesh draws nothing.
+priv fn StaticMeshes.plan_levels(
+    mut s: StaticMeshes, mut core: Core, batch: u32, set: u64, camera: CullCamera,
+) -> BatchPlan {
+    let draws = s.retained[set].lods[0].draws.len()
+    if draws == 0 { return .Own }
+    s.level_draws.clear()
+    for d in 0..draws {
+        let draw = s.retained[set].lods[0].draws[d]
+        let i = draw.mesh.index.to_u64()
+        let indices: u32 = if s.draws_any(i) { s.meshes[i].geometry.count } else { 0 }
+        s.level_draws.push(.{ level: draw.level, indices })
+        if indices == 0 { continue }
+        s.next_draws.push(.{
+            shading: s.meshes[i].shading, batch, mesh: draw.mesh.index, merged: false, retained: true
+            lod_draw: d.to_u32()
+        })
+    }
+    if s.culling.on && s.retained[set].set.len() >= LOD_GPU_MIN {
+        let bounds = s.retained[set].level_bounds([camera.eye, camera.depth_eye])
+        let levels = s.retained[set].lods[0].lods.told_as(bounds)
+        if s.cull_set(mut core, set, levels) is .Some(at) { return .Gpu(at) }
+    }
+    let triangles: [u64; 4] = [0; 4]
+    for draw in s.level_draws { triangles[draw.level.to_u64()] += draw.indices.to_u64() / 3 }
+    let moves = s.anchor_moves
+    if s.retained[set].pick_levels(mut core, camera.depth_eye, moves, s.views, triangles, mut s.lod_scratch) {
+        s.revision += 1
+    }
+    .Own
+}
+
+priv fn Retained.level_bounds(mut r: Retained, eyes: [ig.math.Vec3]) -> [u32; 4] { r.lods[0].bounds(r.set, eyes) }
+
+priv fn Retained.pick_levels(
+    mut r: Retained, mut core: Core, eye: ig.math.Vec3, moved: u64, views: FrameViews, triangles: [u64; 4],
+    mut scratch: LodScratch,
+) -> bool { r.lods[0].prepare(mut core, r.set, eye, moved, views, triangles, mut scratch) }
+
+/// The levels as cull.wgsl reads them, each drawing at most so many instances this frame.
+pub fn Lods.told_as(l: Lods, bounds: [u32; 4]) -> CullLevels {
+    let c = CullLevels {
+        levels: l.levels.len().to_u32(), bounds, near: vec4(told(l.gives_way), 0.0, 0.0, 0.0)
+        size: vec4(l.size.growth, l.size.least, l.size.most, told(l.reach))
+    }
+    for i in 0..l.levels.len() {
+        c.until[i] = vec4(told(l.levels[i].until), told(l.levels[i].within), l.levels[i].fade, 0.0)
+    }
+    c
+}
+
+/// Both orders, made again where the batches drew something else last frame.
+priv fn StaticMeshes.order_draws(mut s: StaticMeshes) {
+    if s.next_draws == s.batch_draws { return }
+    std.mem.swap(mut s.next_draws, mut s.batch_draws)
+    s.order.clear()
+    s.order.append_copy(s.batch_draws)
+    s.order.sort_unstable_by { a, b => a.camera_key().cmp(b.camera_key()) }
+    s.by_mesh.clear()
+    s.by_mesh.append_copy(s.batch_draws)
+    s.by_mesh.sort_unstable_by { a, b =>
+        let (a_mesh, a_batch) = a.mesh_key()
+        let (b_mesh, b_batch) = b.mesh_key()
+        if a_mesh == b_mesh { a_batch.cmp(b_batch) } else { a_mesh.cmp(b_mesh) }
+    }
+}
+
+// Lists ----------------------------------------------------------------------------------------------
+
+/// Whether a draw of mesh `i`, whose instances fade as `fades` says and lie in `sphere`, leaves out no fragment. Asked
+/// of the camera's draws, the only ones shaded.
+priv fn StaticMeshes.is_whole(s: StaticMeshes, i: u64, fades: Fades, sphere: ig.math.Vec4) -> bool {
+    match s.meshes[i].shading {
+        .Built => !s.leaving.hands_over(s.meshes[i].near, s.meshes[i].stand_in, sphere)
+        .Plain | .Bark | .Stone | .Textured | .Layered => !s.leaving.fades(fades, sphere)
+        _ => false
+    }
+}
+
+/// List `v`'s draws: view `v`'s, or past them the prepass's, which are the camera's.
+priv fn StaticMeshes.list_view(mut s: StaticMeshes, v: u64, batches: [MeshBatch], views: [MeshView]) {
+    let seen = if v == views.len() { 0 } else { v }
+    for at in 0..s.order.len() {
+        let d = if seen == 0 { s.order[at] } else { s.by_mesh[at] }
+        if (v > 0 && d.shading.blended()) || !views[seen].draws(d.shading) { continue }
+        // (A set that casts nothing is in the camera's views alone.)
+        if seen > 0 && batches[d.batch.to_u64()] is .Retained(id) && !s.casts(id.index.to_u64()) { continue }
+        match (batches[d.batch.to_u64()], s.plans[d.batch.to_u64()]) {
+            (.Transient { .. }, .Buckets(groups)) => s.list_transient(v, seen, d.mesh, groups)
+            (.Retained(id), .Single(slot)) => {
+                if s.singles.masks[slot.to_u64()] >> seen.to_u16() & 1 == 0 { continue }
+                let solid = v == 0 && s.set_is_whole(d.mesh, s.retained[id.index.to_u64()].set)
+                s.draws[v].push(.{
+                    mesh: d.mesh, source: .Single(id.index), range: .{ start: slot, end: slot + 1 }, solid
+                })
+            }
+            (.Retained(id), .Gpu(at)) => s.list_culled(v, d, id.index, at, views[seen])
+            (.Retained(id), _) => s.list_own(v, seen, d, id.index)
+            _ => {}
+        }
+    }
+}
+
+/// Whether a set is drawn in the depth views.
+@inline
+priv fn StaticMeshes.casts(s: StaticMeshes, set: u64) -> bool {
+    s.retained[set].lods.is_empty() || s.retained[set].lods[0].lods.casts
+}
+
+@inline
+priv fn StaticMeshes.set_is_whole(s: StaticMeshes, mesh: u32, set: InstanceSet) -> bool {
+    s.is_whole(mesh.to_u64(), set.fades, set.root)
+}
+
+/// The runs of these groups the view draws (the prepass: the camera's).
+priv fn StaticMeshes.list_transient(mut s: StaticMeshes, v: u64, seen: u64, mesh: u32, groups: Span) {
+    s.runs.clear()
+    let buckets: [Bucket] = s.buckets[groups.start.to_u64()..groups.end.to_u64()]
+    view_ranges(buckets, seen.to_u16(), mut s.packed, mut s.runs)
+    let i = mesh.to_u64()
+    for r in 0..s.runs.len() {
+        let range = s.runs[r]
+        let solid = v == 0
+        let at = range.start.to_u64()
+        while solid && at < range.end.to_u64() {
+            let one: [MeshInstance] = s.packed[at..at + 1]
+            solid = s.is_whole(i, Fades.of(one), instance_sphere(s.packed[at], s.meshes[i].bounds))
+            at += 1
+        }
+        s.draws[v].push(.{ mesh, source: .Transient, range, solid })
+    }
+}
+
+/// A set culled on the GPU: no draw where none of it can be (with the margin the GPU adds for sway), nor of a level
+/// none of it can be at.
+priv fn StaticMeshes.list_culled(mut s: StaticMeshes, v: u64, d: BatchDraw, set: u32, at: u32, view: MeshView) {
+    if s.culling.bound(at, d.lod_draw) == 0 { return }
+    let i = set.to_u64()
+    let leveled = !s.retained[i].lods.is_empty()
+    let seen = if leveled {
+        let level = s.retained[i].lods[0].draws[d.lod_draw.to_u64()].level
+        s.retained[i].lods[0].seen_at(s.retained[i].set, level, view, SWAY_MARGIN)
+    } else {
+        s.retained[i].set.clusters.any({ c =>
+            view.classify(extended(xyz(c.sphere), c.sphere.w + SWAY_MARGIN)).is_some()
+        })
+    }
+    if !seen { return }
+    // (The GPU dresses an LOD set's instances as it picks their levels.)
+    let solid = v == 0 && !leveled && s.set_is_whole(d.mesh, s.retained[i].set)
+    s.draws[v].push(.{
+        mesh: d.mesh, source: .Culled { set, at, slot: v.to_u32(), draw: d.lod_draw }, range: .{ start: 0, end: 0 }
+        solid
+    })
+}
+
+/// A set planned here, or one of its levels.
+priv fn StaticMeshes.list_own(mut s: StaticMeshes, v: u64, seen: u64, d: BatchDraw, set: u32) {
+    let i = set.to_u64()
+    if s.retained[i].lods.is_empty() {
+        let solid = v == 0 && s.set_is_whole(d.mesh, s.retained[i].set)
+        let source: DrawSource = .Retained { set, packed: s.retained[i].views[seen].packed }
+        for range in s.retained[i].views[seen].ranges { s.draws[v].push(.{ mesh: d.mesh, source, range, solid }) }
+        return
+    }
+    let level = s.retained[i].lods[0].draws[d.lod_draw.to_u64()].level
+    let l = level.to_u64()
+    if l >= s.retained[i].lods[0].subs.len() { return }
+    let solid = v == 0 && s.set_is_whole(d.mesh, s.retained[i].lods[0].subs[l].set)
+    let source: DrawSource = .Level { set, level, packed: s.retained[i].lods[0].subs[l].views[seen].packed }
+    for range in s.retained[i].lods[0].subs[l].views[seen].ranges {
+        s.draws[v].push(.{ mesh: d.mesh, source, range, solid })
+    }
+}
+
+/// What the prepass drew by the last frame's depth is drawn again where this frame's shows more.
+priv fn StaticMeshes.list_retry(mut s: StaticMeshes) {
+    let from = s.prepass_view()
+    for i in 0..s.draws[from].len() {
+        let draw = s.draws[from][i]
+        if draw.source is .Culled { set, at, slot, draw: d } {
+            s.draws[from + 1].push(Draw { source: .Culled { set, at, slot: slot + 1, draw: d }, solid: false, ..draw })
+        }
+    }
+}

@@ -1,0 +1,361 @@
+/// The connection to the server, for whatever the game commands ([[ig.protocol.ClientMsg]]): binary frames in and
+/// out, decoded into protocol messages. A browser that has WebTransport opens it when the server offers it
+/// (`transport.blood`), and the WebSocket otherwise, or when WebTransport fails to open (then for the rest of the
+/// page's life); everything above the connection is the same either way. Over WebTransport states may come out of
+/// order or not at all: one older than a state decoded already is dropped, and each one decoded is acknowledged
+/// ([[ig.protocol.ClientMsg.Ack]]), which the server's deltas reference.
+///
+/// What the page hears of a connection only queues what arrived; the frame loop drains the queue once a frame, so
+/// all game logic stays in one place and one order. Whatever a link does (it opens, a message arrives, it closes)
+/// reaches the connection's [[Received]], and is journaled on the way ([[Journal.delivered]]): a replay delivers the
+/// same at the same points. A client that is in no page keeps the same contract over a socket of its own: what its
+/// socket did is told to its [[Received]] when the frame loop comes to it.
+namespace ig.web
+
+@derive(Eq, Show)
+pub enum Status { Connecting, Open, Closed(str) }
+
+/// What a connection keeps for the frame loop, the same whatever carried it: messages decoded and queued with
+/// their [[ig.protocol.Arrival]] (when they reached the page, on its clock, and their bytes on the wire), the
+/// status, the last round trip and how long the server held its ping, and every byte that has come down the link.
+pub struct Received {
+    priv inbox: ig.protocol.StateInbox
+    /// What arrives, decoded; a resync asked for once when it cannot be.
+    priv inbound: ig.protocol.Inbound
+    /// Each state decoded is acknowledged (WebTransport): the newest, until sent.
+    priv acknowledges: bool = false
+    priv ack: Option<u64> = .None
+    priv status: Status = .Connecting
+    priv rtt_ms: Option<f64> = .None
+    priv pong_held_ms: Option<f64> = .None
+    priv received: u64 = 0
+    /// Warnings for the page's console.
+    priv notes: Vec<str> = []
+}
+
+/// What may wait unsent in the socket (the browser's `bufferedAmount`) before an input is sent: past it the link
+/// cannot carry even a hold's worth of inputs, and the connection ends rather than queue stale ones. The prediction
+/// holds once its commands unacknowledged are as many as it may be ahead (never more than
+/// [[ig.client.AHEAD_CEILING]]) and sends nothing more, so a link that stalls and recovers never reaches it: the
+/// inputs held up go out when it does, and the hold ends.
+pub const MAX_UNSENT: u64 = (ig.client.AHEAD_CEILING + 4) * ig.protocol.MAX_CLIENT_MESSAGE
+/// The same for words said: past it they are not.
+priv const MAX_UNSAID: u64 = 4096
+
+pub fn Received.new() -> Received {
+    .{ inbox: ig.protocol.StateInbox.default(), inbound: ig.protocol.Inbound.default() }
+}
+
+/// The link opened.
+pub fn Received.opened(mut r: Received) { if r.status == .Connecting { r.status = .Open } }
+
+/// A message arrived at `at`, on the page's clock: decoded into `nodes` and queued. Returns a resync to send when a
+/// delta could not be applied. Readers of a session can finish after another of them closed it: a closed
+/// connection keeps what it queued, and takes nothing more.
+pub fn Received.arrived(mut r: Received, at: f64, bytes: [u8], mut nodes: ig.kernel.Nodes) -> Option<Vec<u8>> {
+    if r.is_closed() { return .None }
+    r.received += bytes.len()
+    match r.inbound.take(bytes, mut nodes) {
+        // A state older than one decoded already came too late (only over WebTransport).
+        .Stale => (),
+        // Pings carry the page's clock at sending: timed as they arrive.
+        .Message(.Pong { client_time, held_ms }) => {
+            r.rtt_ms = .Some(at - client_time)
+            r.pong_held_ms = .Some(held_ms.to_f64())
+        },
+        .Message(message) => {
+            if message is .State(_) && r.acknowledges { r.ack = r.inbound.newest() }
+            r.inbox.push(message, .{ at, wire: bytes.len() }) catch {
+                ig.protocol.DecodeError { .. } => r.closed("too many pending server messages"),
+            }
+        },
+        .Failed { error, resync } => if resync {
+            r.notes.push("integra: $error; requesting a full state")
+            // A resync carries no command: its bytes are the same whatever the game's.
+            return .Some(ig.protocol.encode(ig.protocol.ClientMsg<u8>.Resync))
+        },
+    }
+    .None
+}
+
+/// The connection is closed, for `why`, unless it is already: what it says as it closes is no longer heard.
+pub fn Received.closed(mut r: Received, why: str) { if !r.is_closed() { r.status = .Closed(why.clone()) } }
+
+/// Everything received since the last call, in the order it came, with how each arrived.
+pub fn Received.drain(mut r: Received) -> Vec<(ig.protocol.ServerMsg, ig.protocol.Arrival)> { r.inbox.drain() }
+
+pub fn Received.status(r: Received) -> Status { r.status.clone() }
+pub fn Received.is_open(r: Received) -> bool { r.status == .Open }
+pub fn Received.is_closed(r: Received) -> bool { r.status is .Closed(_) }
+/// The last measured round trip to the server.
+pub fn Received.rtt_ms(r: Received) -> Option<f64> { r.rtt_ms }
+/// How long the server held the last ping answered.
+pub fn Received.pong_held_ms(r: Received) -> Option<f64> { r.pong_held_ms }
+/// Bytes received on the wire since the connection opened, every message counted.
+pub fn Received.received(r: Received) -> u64 { r.received }
+/// The warnings for the page's console since the last call.
+pub fn Received.take_notes(mut r: Received) -> Vec<str> { std.mem.take(mut r.notes) }
+
+// On a page ---------------------------------------------------------------------------------------------
+
+/// What a page's connections share: kept by the program as long as the page.
+pub struct Links {
+    /// How many it opened: which one an [[Ear]] is of.
+    priv opened: u32 = 0
+    /// WebTransport failed on this page once: every connection after goes straight to the WebSocket.
+    priv transport_failed: bool = false
+}
+
+pub fn Links.new() -> Links { .{} }
+
+/// What a connection goes over.
+@derive(Copy, Eq)
+priv enum Way { Trying, Socket, Transport, Gone }
+
+/// A page's connection to the server, saying the game's commands `C`.
+pub struct Connection<C> {
+    /// The journal's number for it, and the ears'.
+    priv id: u32
+    priv number: u32
+    priv url: str
+    priv hello: Vec<u8>
+    priv way: Way = .Trying
+    priv socket: Thing = WINDOW
+    priv transport: Transport<C>
+    /// What came of it.
+    pub received: Received
+}
+
+/// Why a connection cannot be opened.
+@derive(Eq, Show)
+pub struct CannotOpen { pub why: str }
+
+/// What a send came to (journaled: `sent`): not sent (the link is not open), sent, or refused (it cannot keep up,
+/// and the connection ends).
+priv const SKIPPED: u8 = 0
+priv const SENT: u8 = 1
+priv const REFUSED: u8 = 2
+/// `WebSocket.OPEN`.
+priv const SOCKET_OPEN: Js = .Number(1.0)
+
+/// Connects to `url`, saying `hello` as soon as the connection opens: over WebTransport if the browser has it and
+/// the server offers it, else (or if it fails to open) over the WebSocket.
+pub fn Connection.open<C: ig.kernel.Wire>(
+    mut links: Links, mut journal: Journal, url: str, hello: ig.protocol.ClientMsg<C>
+) -> Connection<C> needs { Page } fails { CannotOpen } {
+    let id = journal.connection()
+    if !(journal.tap("opened") { true }) { fail CannotOpen { why: "cannot open $url" } }
+    links.opened += 1
+    let number = links.opened % MAX_LINKS * EARS_PER_LINK
+    let c = Connection<C> {
+        id, number, url: url.clone(), hello: ig.protocol.encode(hello), transport: Transport.new(number), received: Received.new()
+    }
+    if links.transport_failed || Page.get(WINDOW, "WebTransport") is .Nothing {
+        c.open_socket()?
+    } else if c.transport.ask_offer(url) is .Some(why) {
+        c.fall_back(mut links, why)?
+    }
+    c
+}
+
+/// Hears what is this connection's. `bytes` are a message's, `nodes` the client's, which content goes into.
+pub fn Connection.hear<C: ig.kernel.Wire>(
+    mut c: Connection<C>, mut links: Links, mut journal: Journal, mut nodes: ig.kernel.Nodes, event: Event, bytes: [u8]
+) needs { Page } {
+    if event.ear.who != .Link || event.ear.number / EARS_PER_LINK != c.number / EARS_PER_LINK { return }
+    let step = event.ear.number % EARS_PER_LINK
+    match c.way {
+        .Gone => (),
+        .Socket => match event.ear.kind {
+            .Open => {
+                c.happened_open(mut journal)
+                if Page.call(c.socket, "send", [.Bytes(std.mem.take(mut c.hello))]) is .Threw(_) {
+                    c.happened_close(mut journal, "could not send handshake")
+                }
+            },
+            // Words are none of the server's, and no message of its is empty.
+            .Message => if !bytes.is_empty() { c.happened_message(mut journal, mut nodes, event.at, bytes) },
+            .Close => {
+                let why = Page.get(event.about, "reason").words() ?? ""
+                if why.is_empty() { why = "code ${plain_f64(Page.get(event.about, "code").number() ?? 0.0)}" }
+                c.happened_close(mut journal, why)
+            },
+            _ => (),
+        },
+        .Trying => match c.transport.proceed(step, event) {
+            .Goes => (),
+            .Fails(why) => try { c.fall_back(mut links, why)? } catch {
+                CannotOpen { why } => c.happened_close(mut journal, why),
+            },
+            .Ready => {
+                c.transport.start(std.mem.take(mut c.hello))
+                info("integra: playing over WebTransport")
+                c.way = .Transport
+                c.received.acknowledges = true
+                c.happened_open(mut journal)
+            },
+        },
+        .Transport => {
+            // A stream's bytes may hold many messages.
+            let heard = c.transport.read(step, event)
+            for message in heard.messages { c.happened_message(mut journal, mut nodes, event.at, message) }
+            if heard.ended is .Some(why) { c.happened_close(mut journal, why) }
+        },
+    }
+}
+
+priv fn Connection.open_socket<C>(mut c: Connection<C>) needs { Page } fails { CannotOpen } {
+    match Page.make("WebSocket", [.Words(c.url.clone())]) {
+        .Thing(socket) => {
+            Page.set(socket, "binaryType", .Words("arraybuffer"))
+            for kind in [EventKind.Open, .Message, .Close] { listen(socket, .{ who: .Link, number: c.number, kind }) }
+            c.socket = Page.keep(socket)
+            c.way = .Socket
+        },
+        .Threw(why) => fail CannotOpen { why: "cannot open ${c.url}: $why" },
+        _ => fail CannotOpen { why: "cannot open ${c.url}: the browser has no WebSocket" },
+    }
+}
+
+/// WebTransport did not work: from now on the page uses its WebSocket.
+priv fn Connection.fall_back<C>(mut c: Connection<C>, mut links: Links, why: str) needs { Page } fails { CannotOpen } {
+    info("integra: $why; playing over the WebSocket")
+    links.transport_failed = true
+    c.transport.close()
+    c.open_socket()?
+}
+
+// What the link did: journaled, then received; a resync it calls for is sent, and an acknowledgement, and
+// warnings go to the console.
+
+priv fn Connection.happened_open<C>(mut c: Connection<C>, mut journal: Journal) {
+    journal.opened(c.id)
+    c.received.opened()
+}
+
+priv fn Connection.happened_message<C: ig.kernel.Wire>(
+    mut c: Connection<C>, mut journal: Journal, mut nodes: ig.kernel.Nodes, came: f64, bytes: [u8]
+) needs { Page } {
+    if c.received.is_closed() { return }
+    // When the message reached the page: the event's own time stamp, taken when the browser queued it, not when a
+    // busy main thread got round to it, so neither a slow frame nor a starved CPU looks like a slow network (round
+    // trips, the timeline's arrival times). It is on the page's clock.
+    let at = journal.tap("clock") { came }
+    journal.delivered(c.id, at, bytes)
+    if c.received.arrived(at, bytes, mut nodes) is .Some(resync) { let _ = c.send_in_order(resync) }
+    if std.mem.replace(mut c.received.ack, .None) is .Some(state) && c.way == .Transport { c.transport.acknowledge(state) }
+    for note in c.received.take_notes() { warn(note) }
+    if c.received.is_closed() { c.let_go() }
+}
+
+priv fn Connection.happened_close<C>(mut c: Connection<C>, mut journal: Journal, why: str) needs { Page } {
+    if c.received.is_closed() { return }
+    journal.closed(c.id, why)
+    c.received.closed(why)
+    c.let_go()
+}
+
+/// Sends `bytes` in order with the rest (a resync, a word).
+priv fn Connection.send_in_order<C>(mut c: Connection<C>, move bytes: Vec<u8>) -> bool needs { Page } {
+    match c.way {
+        .Socket => !(Page.call(c.socket, "send", [.Bytes(bytes)]) is .Threw(_)),
+        .Transport => {
+            c.transport.send(bytes)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Closes the link: nothing it says from now on is heard.
+priv fn Connection.let_go<C>(mut c: Connection<C>) needs { Page } {
+    match std.mem.replace(mut c.way, .Gone) {
+        .Socket => {
+            let _ = Page.call(c.socket, "close", [])
+            Page.drop(c.socket)
+        },
+        .Trying | .Transport => c.transport.close(),
+        .Gone => (),
+    }
+}
+
+/// Closes the connection, if it is not: the page moves on. What it received may still be drained.
+pub fn Connection.close<C>(mut c: Connection<C>) needs { Page } {
+    // The status first: what the link says as it closes is no longer heard.
+    c.received.closed("closed")
+    c.let_go()
+}
+
+/// The bytes the socket has not sent, if it is open.
+priv fn Connection.unsent<C>(c: Connection<C>) -> Option<u64> needs { Page } {
+    if !c.received.is_open() || Page.get(c.socket, "readyState") != SOCKET_OPEN { return .None }
+    .Some((Page.get(c.socket, "bufferedAmount").number() ?? 0.0).to_u64())
+}
+
+/// Says `message` to the server, if the connection is open.
+pub fn Connection.send<C: ig.kernel.Wire>(
+    mut c: Connection<C>, mut journal: Journal, move message: ig.protocol.ClientMsg<C>
+) needs { Page } {
+    let live = if journal.is_replaying() { SKIPPED } else { c.put(message) }
+    let sent = journal.tap("sent") { live }
+    if sent == REFUSED {
+        c.received.closed("connection cannot keep up with inputs")
+        c.let_go()
+    }
+}
+
+priv fn Connection.put<C: ig.kernel.Wire>(mut c: Connection<C>, move message: ig.protocol.ClientMsg<C>) -> u8 needs { Page } {
+    match c.way {
+        .Socket => {
+            let .Some(unsent) = c.unsent() else { return SKIPPED }
+            let bytes = ig.protocol.encode(message)
+            // Old inputs cannot be replaced without changing their tick/action semantics: a link that cannot carry a
+            // hold's worth of them ends ([[MAX_UNSENT]]).
+            if unsent + bytes.len() > MAX_UNSENT || !c.send_in_order(bytes) { REFUSED } else { SENT }
+        },
+        .Transport => {
+            if !c.received.is_open() { return SKIPPED }
+            // Commands as datagrams, each with those before it; the rest in order.
+            match message {
+                .Input { epoch, seq, command } => c.transport.input(epoch, seq, command),
+                other => c.transport.send(ig.protocol.encode(other)),
+            }
+            SENT
+        },
+        _ => SKIPPED,
+    }
+}
+
+/// The server has applied this client's commands of `epoch` up to `seq`: over WebTransport they go in no more
+/// datagrams (each carries those it has not).
+pub fn Connection.acknowledged<C>(mut c: Connection<C>, epoch: u8, seq: u32) {
+    if c.way == .Transport { c.transport.acknowledged(epoch, seq) }
+}
+
+/// Says `text` (chat) to `to`. False if the connection is not open, or too backed up to take words now: unlike a
+/// stalled input, unsaid words are no reason to close the connection.
+pub fn Connection.say<C: ig.kernel.Wire>(
+    mut c: Connection<C>, mut journal: Journal, to: ig.protocol.Audience, text: str
+) -> bool needs { Page } {
+    journal.tap("said") {
+        let takes = if c.way == .Socket { (c.unsent() ?? std.u64.MAX) <= MAX_UNSAID } else { c.received.is_open() }
+        takes && c.send_in_order(ig.protocol.encode(ig.protocol.ClientMsg<C>.Say { to, text: text.clone() }))
+    }
+}
+
+/// Measures the round trip: the server echoes the page's clock at the moment of sending.
+pub fn Connection.ping<C: ig.kernel.Wire>(mut c: Connection<C>, mut journal: Journal) needs { Page } {
+    let client_time = page_time(mut journal)
+    c.send(mut journal, .Ping { client_time })
+}
+
+/// The page's clock, in ms: the one animation frames and events are stamped by. A replay reads what it read.
+pub fn page_time(mut journal: Journal) -> f64 needs { Page } {
+    journal.tap("clock") { Page.get(WINDOW, "performance.now()").number() ?? 0.0 }
+}
+
+/// `ws://<this page's host>/ws` (or `wss://` on https pages).
+pub fn server_url() -> str needs { Page } {
+    let scheme = if Page.get(WINDOW, "location.protocol") == .Words("https:") { "wss" } else { "ws" }
+    "$scheme://${Page.get(WINDOW, "location.host").words() ?? ""}/ws"
+}

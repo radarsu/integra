@@ -29,7 +29,8 @@
 //!
 //! **Same pixels as wgpu's WebGL backend.** Shaders are translated by the same naga GLSL writer
 //! with the same options and binding numbers (`shader`); adapter limits, features and format
-//! capabilities are probed as wgpu-hal probes them (`caps`); and the conventions that shape the
+//! capabilities are probed as wgpu-hal probes them (`caps`), but for the count and stride of vertex
+//! buffers, held to what this backend and WebGL2 take; and the conventions that shape the
 //! output are wgpu-hal's: render targets stored upside down (`ADJUST_COORDINATE_SPACE`) with the
 //! front face swapped to match, viewport and scissor not flipped, `first_instance` emulated by
 //! offsetting per-instance buffers plus a uniform, clears through `clearBuffer*`, multisampled
@@ -46,7 +47,9 @@
 //!
 //! **Not supported**, because WebGL2 lacks them or the renderer does not use them: compute,
 //! queries, indirect draws, ray tracing, mesh shaders, immediates, multiview, external textures,
-//! passthrough shaders, pipeline caches, copies out of compressed textures, and `clear_texture`
+//! passthrough shaders, pipeline caches, storage buffers and textures, cube views, colour targets
+//! blending differently from one another, copies into, out of and readbacks of BGRA textures, copies
+//! out of compressed ones, a base vertex where the shader reads the vertex's index, and `clear_texture`
 //! of a format WebGL2 cannot render to. Asking for one reports a validation error naming what is
 //! missing; an object asked for is a stand-in that does nothing (`unsupported`), a command is
 //! dropped. Panics are left for broken invariants and for what wgpu gives a custom backend no way

@@ -1,0 +1,369 @@
+/// The datagrams a QUIC connection sends: which packets go together (RFC 9000, section 12.2), what
+/// they say, and in what order.
+namespace ig.net
+
+/// Adds the next datagram that is to go to `out`, and tells where it goes. There is none now where it
+/// is none: when there may be again tells [[quic_clock]].
+priv fn quic_say(mut q: QuicLink, now: u64, mut desk: QuicDesk, mut out: std.bytes.Bytes) -> Option<QuicPlace> {
+    if q.phase is .Over { return .None }
+    if quic_say_aside(mut q, now, mut desk, mut out) is .Some(place) { return .Some(place) }
+    let start = out.len()
+    let is_said = if q.phase is .Closing { quic_say_end(mut q, mut desk, mut out) } else {
+        quic_say_packets(mut q, now, mut desk, mut out) || quic_try_larger(mut q, now, mut desk, mut out)
+    }
+    q.way.went += out.len() - start
+    if is_said { .Some(q.way.place) } else { .None }
+}
+
+/// How much of a datagram a packet of a space takes beside its frames: its head, as long as it
+/// gets, and its seal.
+priv fn quic_overhead(q: QuicLink, space: u64) -> u64 {
+    let names = q.theirs.length.to_u64()
+    match space {
+        DATA_SPACE => 1 + names + 4 + QUIC_TAG,
+        HANDSHAKE_SPACE => 7 + names + q.ours.length.to_u64() + 2 + 4 + QUIC_TAG,
+        _ => 7 + names + q.ours.length.to_u64() + 1 + 2 + 4 + QUIC_TAG,
+    }
+}
+
+/// Whether as much may go to who may be anyone yet as a packet of a space takes that says anything. One
+/// with a first packet is as large as those have to be, however little that says.
+priv fn quic_may_say(q: QuicLink, space: u64) -> bool {
+    way_room(q.way) >= if space == FIRST_SPACE { QUIC_LEAST } else { quic_overhead(q, space) + 32 }
+}
+
+/// Packets of every space that has something to say, in one datagram.
+priv fn quic_say_packets(mut q: QuicLink, now: u64, mut desk: QuicDesk, mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    // Who hears nothing any more may hear what is smaller: the way may have come to take less.
+    let is_asked = q.spaces[0].probes + q.spaces[1].probes + q.spaces[2].probes > 0
+    let room = std.num.min(if is_asked { QUIC_LEAST } else { q.way.size.bytes }, way_room(q.way))
+    let has_first = false
+    for space in 0..3u64 {
+        if q.spaces[space].ours.len() == 0 || !quic_may_say(q, space) { continue }
+        let used = out.len() - start
+        let overhead = quic_overhead(q, space)
+        if used + overhead + 32 > room { break }
+        let said_from = q.spaces[space].log.said.len()
+        desk.plain.clear()
+        let is_counted = quic_say_frames(mut q, space, room - used - overhead, now, mut desk.plain)
+        if desk.plain.len() == 0 { continue }
+        let is_first = space == FIRST_SPACE
+        has_first = has_first || is_first
+        // The last packet makes a datagram with a first packet as large as those have to be.
+        if has_first && !quic_has_more(q, space) {
+            quic_fill(q, space, used, mut desk.plain)
+        }
+        let said = q.spaces[space].log.said.len() - said_from
+        quic_seal_packet(mut q, space, now, said, is_counted, mut desk, mut out)
+        if q.is_client && space == HANDSHAKE_SPACE { quic_drop_space(mut q, FIRST_SPACE) }
+    }
+    out.len() > start
+}
+
+/// Fills the frames of a packet up until the datagram, `used` of which is there before it, is as
+/// large as one with a first packet has to be.
+priv fn quic_fill(q: QuicLink, space: u64, used: u64, mut plain: std.bytes.Bytes) {
+    let width = quic_number_width(q.spaces[space].log.next, q.spaces[space].log.settled)
+    while used + quic_overhead(q, space) - (4 - width) + plain.len() < QUIC_LEAST { plain.push_byte(0) }
+}
+
+/// Whether a space after `space` has something to say in the same datagram.
+priv fn quic_has_more(q: QuicLink, space: u64) -> bool {
+    for next in space + 1..3 {
+        if q.spaces[next].ours.len() > 0
+            && (outflow_next(q.spaces[next].out, 1, FOREVER) is .Some(_) || q.spaces[next].unsaid > 0) {
+            return true
+        }
+    }
+    false
+}
+
+/// Seals `desk.plain` as the next packet of a space.
+priv fn quic_seal_packet(
+    mut q: QuicLink, space: u64, now: u64, said: u64, is_counted: bool, mut desk: QuicDesk, mut out: std.bytes.Bytes,
+) {
+    let start = out.len()
+    let number = q.spaces[space].log.next
+    let width = quic_number_width(number, q.spaces[space].log.settled)
+    // The mask is made of what is sealed, which has to be long enough for that.
+    while desk.plain.len() + width < 4 { desk.plain.push_byte(0) }
+    desk.head.clear()
+    if space == DATA_SPACE {
+        desk.head.push_byte(0x40 | (if q.key_bit { 0x04 } else { 0 }) | (width - 1).to_u8())
+        put_quic_id(mut desk.head, q.theirs)
+    } else {
+        desk.head.push_byte((if space == HANDSHAKE_SPACE { 0xE0 } else { 0xC0 }) | (width - 1).to_u8())
+        desk.head.push_u32_be(QUIC_VERSION)
+        desk.head.push_byte(q.theirs.length)
+        put_quic_id(mut desk.head, q.theirs)
+        desk.head.push_byte(q.ours.length)
+        put_quic_id(mut desk.head, q.ours)
+        if space == FIRST_SPACE { desk.head.push_byte(0) }
+        desk.head.push_u16_be((0x4000 | (width + desk.plain.len() + QUIC_TAG)).to_u16())
+    }
+    for i in 0..width { desk.head.push_byte((number >> ((width - 1 - i) * 8)).to_u8()) }
+    quic_seal(q.spaces[space].ours[0], mut out, desk.head, width, number, desk.plain)
+    log_sent(mut q.spaces[space].log, now, out.len() - start, said, is_counted)
+    if is_counted {
+        q.ping_at = now + q.probe
+        q.way.pace.burst -= std.num.min(q.way.pace.burst, out.len() - start)
+    }
+    if space != DATA_SPACE { return }
+    q.key_is_unsaid = false
+    // Long before a key has sealed what it safely may, and once they are known to have this one.
+    if number - q.key_from > QUIC_KEY_PACKETS && q.spaces[space].log.settled > q.key_from && q.key_last.len() == 0
+        && q.is_confirmed {
+        quic_turn_keys(mut q)
+    }
+    if q.spaces[space].log.next == quic_skip(q) {
+        q.skipped = .Some(number + 1)
+        q.skips += 1
+        log_skip(mut q.spaces[space].log)
+    }
+}
+
+/// Writes what a space has to say into `plain`, at most `room` bytes. Returns whether it asks to
+/// be acknowledged.
+priv fn quic_say_frames(mut q: QuicLink, space: u64, room: u64, now: u64, mut plain: std.bytes.Bytes) -> bool {
+    let is_due = now >= q.spaces[space].say_at
+    if q.spaces[space].unsaid > 0 { quic_say_heard(mut q, space, room, now, mut plain) }
+    let acknowledged = plain.len()
+    let is_asked = q.spaces[space].probes > 0
+    let is_free = is_asked || quic_may_go(mut q, now)
+    if is_free {
+        while outflow_next(q.spaces[space].out, room - std.num.min(room, plain.len() + 12), FOREVER) is .Some(part) {
+            plain.push_byte(0x06)
+            put_varint(mut plain, part.from)
+            put_varint(mut plain, part.to - part.from)
+            plain.push_bytes(outflow_view(q.spaces[space].out, part))
+            outflow_sent(mut q.spaces[space].out, part)
+            q.spaces[space].log.said.push(.Handshake { part })
+        }
+        if space == DATA_SPACE && q.phase is .Open {
+            quic_say_owed(mut q, room, mut plain)
+            quic_say_datagrams(mut q, room, mut plain)
+            quic_say_streams(mut q, room, mut plain)
+        }
+        let is_quiet = plain.len() == acknowledged
+        let wants_ping = is_asked || (space == DATA_SPACE && q.wants_ping && q.phase is .Open)
+        if is_quiet && wants_ping && plain.len() < room { plain.push_byte(0x01) }
+    }
+    let is_counted = plain.len() > acknowledged
+    if is_counted {
+        if is_asked { q.spaces[space].probes -= 1 }
+        if space == DATA_SPACE { q.wants_ping = false }
+    }
+    if acknowledged > 0 {
+        // With something else, or by itself when it is time.
+        if !is_counted && !is_due {
+            plain.clear()
+            let _ = q.spaces[space].log.said.pop() ?? .Heard { below: 0 }
+            return false
+        }
+        q.spaces[space].unsaid = 0
+        q.spaces[space].say_at = FOREVER
+        // What only acknowledges is never acknowledged itself, so nothing is learnt from it.
+        if !is_counted { let _ = q.spaces[space].log.said.pop() ?? .Heard { below: 0 } }
+    }
+    is_counted
+}
+
+/// Whether the window and the pace let another packet go; if it is the pace that does not, when.
+priv fn quic_may_go(mut q: QuicLink, now: u64) -> bool {
+    let flying = quic_flying(q)
+    let size = q.way.size.bytes
+    if flying > 0 && flying + size > q.way.pace.window { return false }
+    if now < q.pace_at && q.pace_at != FOREVER { return false }
+    let wait = pace_wait(mut q.way.pace, now, size, size)
+    q.pace_at = if wait > 0 && quic_wants(q) { now + wait } else { FOREVER }
+    wait == 0
+}
+
+/// Whether there is anything that only waits for its turn.
+priv fn quic_wants(q: QuicLink) -> bool {
+    if q.owed.len() > 0 || q.datagrams.len() > 0 || q.wants_ping { return true }
+    for space in 0..3u64 { if outflow_next(q.spaces[space].out, 1, FOREVER) is .Some(_) { return true } }
+    for i in 0..q.streams.len() { if quic_stream_wants(q, i) { return true } }
+    false
+}
+
+/// Tells which packets were heard (RFC 9000, section 19.3), the latest first.
+priv fn quic_say_heard(mut q: QuicLink, space: u64, room: u64, now: u64, mut plain: std.bytes.Bytes) {
+    let count = q.spaces[space].heard.list.len()
+    let last = q.spaces[space].heard.list[count - 1]
+    // Each stretch takes two numbers of at most eight bytes; the first and the head no more than 40.
+    let most = std.num.min((room - std.num.min(room, 40)) / 16, 32)
+    let more = std.num.min(count - 1, most)
+    let delay = (now - std.num.min(q.spaces[space].highest_at, now)) / 1000 >> q.terms.ack_exponent
+    plain.push_byte(0x02)
+    put_varint(mut plain, last.to - 1)
+    put_varint(mut plain, delay)
+    put_varint(mut plain, more)
+    put_varint(mut plain, last.to - 1 - last.from)
+    let above = last.from
+    for i in 1..more + 1 {
+        let one = q.spaces[space].heard.list[count - 1 - i]
+        put_varint(mut plain, above - one.to - 1)
+        put_varint(mut plain, one.to - 1 - one.from)
+        above = one.from
+    }
+    q.spaces[space].log.said.push(.Heard { below: last.to })
+}
+
+/// Frames that carry one value each, as it is now.
+priv fn quic_say_owed(mut q: QuicLink, room: u64, mut plain: std.bytes.Bytes) {
+    // None is longer than a name with its number and token.
+    while q.owed.len() > 0 && plain.len() + 36 <= room {
+        let what = q.owed[0]
+        let _ = q.owed.swap_remove(0) ?? what
+        match what {
+            .Room => { plain.push_byte(0x10); put_varint(mut plain, q.come_most) },
+            .StreamRoom { id } => {
+                let .Some(i) = quic_find(q, id) else { continue }
+                if q.streams[i].come_end is .Some(_) || q.streams[i].is_heard { continue }
+                plain.push_byte(0x11)
+                put_varint(mut plain, id)
+                put_varint(mut plain, q.streams[i].come_most)
+            },
+            .Streams { is_one_way } => {
+                plain.push_byte(if is_one_way { 0x13 } else { 0x12 })
+                put_varint(mut plain, if is_one_way { q.theirs_openable[1] } else { q.theirs_openable[0] })
+            },
+            .Cut { id } => {
+                let .Some(i) = quic_find(q, id) else { continue }
+                plain.push_byte(0x04)
+                put_varint(mut plain, id)
+                put_varint(mut plain, q.streams[i].cut ?? 0)
+                put_varint(mut plain, q.streams[i].out.next)
+            },
+            .Stop { id } => {
+                let .Some(i) = quic_find(q, id) else { continue }
+                if q.streams[i].is_heard { continue }
+                plain.push_byte(0x05)
+                put_varint(mut plain, id)
+                put_varint(mut plain, q.streams[i].stop ?? 0)
+            },
+            .Done => plain.push_byte(0x1E),
+            .Retire { number } => { plain.push_byte(0x19); put_varint(mut plain, number) },
+            .Name { number } => {
+                let .Some(name) = quic_name(q, number) else { continue }
+                plain.push_byte(0x18)
+                put_varint(mut plain, number)
+                plain.push_byte(0)
+                plain.push_byte(name.id.length)
+                put_quic_id(mut plain, name.id)
+                plain.push_bytes(name.token)
+            },
+        }
+        q.spaces[DATA_SPACE].log.said.push(.Owed { what })
+    }
+}
+
+/// Our name `number`, unless they gave it back.
+priv fn quic_name(q: QuicLink, number: u64) -> Option<QuicName> {
+    for name in q.names { if name.number == number { return .Some(name) } }
+    .None
+}
+
+priv fn quic_say_datagrams(mut q: QuicLink, room: u64, mut plain: std.bytes.Bytes) {
+    while quic_datagram_next(q) is .Some(length) {
+        if plain.len() + 1 + varint_length(length) + length > room {
+            // One that fits no packet of its own any more, as the way takes less now, never will.
+            if length <= quic_datagram_room(q) { return }
+        } else {
+            plain.push_byte(0x31)
+            put_varint(mut plain, length)
+            plain.push_bytes(q.datagrams.view_range(q.datagrams_gone, q.datagrams_gone + length))
+        }
+        quic_datagram_gone(mut q, length)
+    }
+}
+
+/// How far the stream at `i` may be sent of now: as far as they let it, and all of them.
+priv fn quic_stream_most(q: QuicLink, i: u64) -> u64 {
+    std.num.min(q.streams[i].out_most, q.streams[i].out.next + (q.out_most - std.num.min(q.out_most, q.out_all)))
+}
+
+priv fn quic_stream_wants(q: QuicLink, i: u64) -> bool {
+    if q.streams[i].is_said || q.streams[i].cut is .Some(_) { return false }
+    if outflow_next(q.streams[i].out, 1, quic_stream_most(q, i)) is .Some(_) { return true }
+    q.streams[i].is_ending && !q.streams[i].end_said && q.streams[i].out.next == outflow_end(q.streams[i].out)
+}
+
+/// What the streams have to say, one after the other from where the last packet left off.
+priv fn quic_say_streams(mut q: QuicLink, room: u64, mut plain: std.bytes.Bytes) {
+    let count = q.streams.len()
+    for k in 0..count {
+        let i = (q.turn + k) % count
+        // A kind, and three numbers.
+        while plain.len() + 25 < room && quic_stream_wants(q, i) {
+            let left = room - plain.len() - 19
+            let id = q.streams[i].id
+            let place = q.streams[i].out.next
+            let part = outflow_next(
+                q.streams[i].out, left, quic_stream_most(q, i),
+            ) ?? Stretch { from: place, to: place }
+            let is_end = q.streams[i].is_ending && part.to == outflow_end(q.streams[i].out)
+            plain.push_byte(0x0E | (if is_end { 1 } else { 0 }))
+            put_varint(mut plain, id)
+            put_varint(mut plain, part.from)
+            put_varint(mut plain, part.to - part.from)
+            plain.push_bytes(outflow_view(q.streams[i].out, part))
+            q.out_all += part.to - std.num.min(part.to, std.num.max(place, part.from))
+            outflow_sent(mut q.streams[i].out, part)
+            if is_end { q.streams[i].end_said = true }
+            q.spaces[DATA_SPACE].log.said.push(.Stream { id, part, is_end })
+        }
+        if plain.len() + 25 >= room { q.turn = i; return }
+    }
+    q.turn = 0
+}
+
+/// A datagram larger than any that is known to arrive, which says nothing.
+priv fn quic_try_larger(mut q: QuicLink, now: u64, mut desk: QuicDesk, mut out: std.bytes.Bytes) -> bool {
+    if !(q.phase is .Open) || !q.is_confirmed || !q.way.is_valid { return false }
+    if quic_flying(q) + QUIC_MOST > q.way.pace.window { return false }
+    let number = q.spaces[DATA_SPACE].log.next
+    let .Some(size) = size_try(mut q.way.size, now, number, q.their.payload) else { return false }
+    desk.plain.clear()
+    desk.plain.push_byte(0x01)
+    let width = quic_number_width(q.spaces[DATA_SPACE].log.next, q.spaces[DATA_SPACE].log.settled)
+    while desk.plain.len() < size - (1 + q.theirs.length.to_u64() + width + QUIC_TAG) { desk.plain.push_byte(0) }
+    quic_seal_packet(mut q, DATA_SPACE, now, 0, true, mut desk, mut out)
+    true
+}
+
+/// Says that it is over, under every kind of keys that they may have.
+priv fn quic_say_end(mut q: QuicLink, mut desk: QuicDesk, mut out: std.bytes.Bytes) -> bool {
+    if !q.says_end { return false }
+    let .Some(end) = q.end else { return false }
+    let (code, is_app, reason) = (end.code, end.is_app, end.reason.clone())
+    let last = std.num.min(reason.len(), 512)
+    // As with all else, no more goes to who may be anyone yet than three times what came.
+    let least = if q.is_confirmed { quic_overhead(q, DATA_SPACE) + 12 + last } else { QUIC_LEAST }
+    if way_room(q.way) < least { return false }
+    q.says_end = false
+    let start = out.len()
+    for space in 0..3u64 {
+        if q.spaces[space].ours.len() == 0
+            || (space == DATA_SPACE && q.is_client && q.spaces[space].theirs.len() == 0) {
+            continue
+        }
+        // An application's word is for who has finished the handshake.
+        let is_bare = is_app && space != DATA_SPACE
+        desk.plain.clear()
+        desk.plain.push_byte(if is_app && !is_bare { 0x1D } else { 0x1C })
+        put_varint(mut desk.plain, if is_bare { APPLICATION_ERROR } else { code })
+        if !is_app || is_bare { desk.plain.push_byte(0) }
+        let most = if is_bare { 0 } else { last }
+        while !std.text.is_char_boundary(reason, most) { most -= 1 }
+        put_varint(mut desk.plain, most)
+        desk.plain.push_str(reason[0..most])
+        if space == FIRST_SPACE && q.is_client {
+            quic_fill(q, space, 0, mut desk.plain)
+        }
+        quic_seal_packet(mut q, space, 0, 0, false, mut desk, mut out)
+    }
+    out.len() > start
+}

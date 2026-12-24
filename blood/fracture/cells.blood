@@ -1,0 +1,178 @@
+/// Every Voronoi cell of a set of sites inside a [[Region]].
+///
+/// A cell starts as the region's own solid (worked out once, when the region is made) and is cut by its
+/// bisectors with its nearest sites only: the sites are binned in a grid of about one a cube, and the cubes
+/// visited ring by ring outward from the cell's own. A site `d` away can only cut the cell if `d < 2 r`, `r`
+/// the farthest the cell reaches from its site, so the rings stop once the next lies `2 r` away (Voro++'s
+/// rule). Every buffer is kept from cell to cell and break to break: nothing is allocated once they have
+/// grown.
+namespace ig.fracture
+
+/// A region of at most this many faces besides its box is where each cell starts; one of more is cut last,
+/// only by its faces near the cell (unless the sites are few).
+priv const FEW_FACES: u64 = 8
+/// Cells of at most this many sites start from the region's solid whatever its faces: big cells meet most of
+/// them anyway.
+priv const FEW_SITES: u64 = 16
+
+/// The cells of a set of sites, a cell each in the sites' order, every cell's faces and corners one run of
+/// `solid`'s.
+priv struct Cells {
+    solid: Solid = Solid {}
+    cells: Vec<Cell> = []
+    poly: Poly = Poly {}
+    grid: Grid = Grid {}
+    /// The sites of one ring, as [[near_key]]s.
+    near: Vec<u64> = []
+}
+
+/// One site's cell. With no faces it is empty (its site lies outside the region, or on another's).
+@derive(Copy)
+priv struct Cell {
+    faces: Run
+    corners: Run
+    bounds: ig.math.Aabb
+    volume: f32
+    centroid: ig.math.Vec3
+}
+
+@inline
+priv fn is_empty(c: Cell) -> bool { c.faces.from == c.faces.to }
+
+/// The cell of every site within `whole`.
+priv fn build_cells(mut c: Cells, whole: Region, sites: [ig.math.Vec3]) {
+    let eps = nearness(whole.bounds)
+    c.solid.corners.clear()
+    c.solid.loops.clear()
+    c.solid.faces.clear()
+    c.cells.clear()
+    bin(mut c.grid, sites, whole.bounds, sites.len())
+    for i in 0..sites.len() {
+        let corners = c.solid.corners.len().to_u32()
+        let faces = c.solid.faces.len().to_u32()
+        if cut_out(mut c.poly, mut c.near, c.grid, whole, sites, i, eps) {
+            squeeze(c.poly.solid, mut c.poly.numbers, mut c.solid)
+        }
+        let run = Run { from: faces, to: c.solid.faces.len().to_u32() }
+        let round = Run { from: corners, to: c.solid.corners.len().to_u32() }
+        let alone = ig.math.Aabb { min: sites[i], max: sites[i] }
+        let cell = Cell { faces: run, corners: round, bounds: alone, volume: 0.0, centroid: sites[i] }
+        if !is_empty(cell) {
+            cell.bounds = NOWHERE
+            for k in round.from..round.to { cell.bounds = stretched(cell.bounds, c.solid.corners[k.to_u64()]) }
+            let (volume, centroid) = measure(c.solid, c.solid.corners[round.from.to_u64()], run)
+            cell.volume = volume
+            cell.centroid = centroid
+        }
+        c.cells.push(cell)
+    }
+}
+
+/// Site `i`'s cell into `poly`; false if nothing of it is left.
+priv fn cut_out(
+    mut poly: Poly, mut near: Vec<u64>, grid: Grid, whole: Region, sites: [ig.math.Vec3], i: u64, eps: f32,
+) -> bool {
+    let site = sites[i]
+    // A region of few faces is where a cell starts; one of many (a mesh's hull) is cut last, by the faces
+    // near the cell, once the bisectors have made it small.
+    let few = whole.faces.len() <= FEW_FACES || sites.len() <= FEW_SITES
+    if few { load(mut poly, whole.solid) } else { load_box(mut poly, whole.bounds) }
+    if poly.solid.faces.len() == 0 { return false }
+    let reach = reach_squared(poly, site)
+    for k in 0..=rings(grid) {
+        if k > 0 && ring_nearness(grid, k) >= 4.0 * reach { break }
+        near.clear()
+        // Past twice its reach a site's bisector misses the cell.
+        around(grid, site, k) { j =>
+            let d = sites[j.to_u64()].sub(site).length_squared()
+            if j.to_u64() != i && d < 4.0 * reach { near.push(near_key(d, j)) }
+        }
+        sort_keys(mut near)
+        for key in near {
+            let d = std.f32.from_bits((key >> 32).to_u32())
+            let j = key & 0xffff_ffff
+            if d >= 4.0 * reach { break }
+            if d <= eps * eps {
+                // Two sites at one place: the lower keeps it.
+                if j < i { return false }
+                continue
+            }
+            match clip(mut poly, bisector(sites, i, j), j.to_u32(), eps) {
+                .Changed => { reach = reach_squared(poly, site) }
+                .Unchanged => {}
+                .Empty => { return false }
+            }
+        }
+    }
+    if few { return true }
+    let b = box_of(poly)
+    for face in whole.faces {
+        if boxes_meet(face.bounds, b, eps) && clip(mut poly, face.plane, OUTSIDE, eps) == .Empty { return false }
+    }
+    true
+}
+
+/// A key that orders sites by how far they are (`d >= 0`), then by index.
+@inline priv fn near_key(d: f32, site: u32) -> u64 { d.to_bits().to_u64() << 32 | site.to_u64() }
+
+/// `keys` in ascending order: a handful by insertion.
+priv fn sort_keys(mut keys: Vec<u64>) {
+    if keys.len() > 48 {
+        keys.sort_u64()
+        return
+    }
+    for i in 1..keys.len() {
+        let key = keys[i]
+        let k = i
+        while k > 0 && keys[k - 1] > key {
+            keys[k] = keys[k - 1]
+            k -= 1
+        }
+        keys[k] = key
+    }
+}
+
+/// The plane halfway between sites `a` and `b`, facing `b` (each pair's worked out one way and turned
+/// exactly about for the other, so both cells cut what lies on it alike).
+priv fn bisector(sites: [ig.math.Vec3], a: u64, b: u64) -> ig.spatial.Plane {
+    let p = sites[std.num.min(a, b)]
+    let q = sites[std.num.max(a, b)]
+    let normal = q.sub(p).normalize_or_zero()
+    let offset = normal.dot(p.add(q).scale(0.5))
+    if a < b { ig.spatial.Plane { normal, offset } } else { ig.spatial.Plane { normal: normal.neg(), offset: -offset } }
+}
+
+/// Whether the boxes `a` and `b` meet (to within `eps`).
+@inline
+priv fn boxes_meet(a: ig.math.Aabb, b: ig.math.Aabb, eps: f32) -> bool {
+    a.min.x <= b.max.x + eps && a.max.x >= b.min.x - eps && a.min.y <= b.max.y + eps && a.max.y >= b.min.y - eps
+        && a.min.z <= b.max.z + eps && a.max.z >= b.min.z - eps
+}
+
+/// The cell `p` lies in, behind or on every bisector of it, walked to from cell `from` ([[NONE]]: the first
+/// with faces) across the bisector `p` lies farthest beyond. `p` must lie within the region. [[NONE]] if the
+/// walk meets an empty cell or goes on too long.
+priv fn walk_to(c: Cells, from: u32, p: ig.math.Vec3) -> u32 {
+    let at = from
+    if at == NONE {
+        let .Some(first) = c.cells.find_index({ cell => !is_empty(cell) }) else { return NONE }
+        at = first.to_u32()
+    }
+    for _ in 0..c.cells.len() {
+        let cell = c.cells[at.to_u64()]
+        if is_empty(cell) { return NONE }
+        let worst: f32 = 0.0
+        let next = NONE
+        for k in cell.faces.from..cell.faces.to {
+            let f = c.solid.faces[k.to_u64()]
+            let d = f.plane.distance(p)
+            if d > worst && f.tag != OUTSIDE {
+                worst = d
+                next = f.tag
+            }
+        }
+        if next == NONE { return at }
+        at = next
+    }
+    NONE
+}

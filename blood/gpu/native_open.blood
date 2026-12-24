@@ -1,0 +1,382 @@
+/// The native backend, opening and closing: `Driver`'s functions on a computer, over wgpu-native (Vulkan,
+/// Metal, Direct3D 12).
+///
+/// What outlives a call lies in one block of C memory (`Memory`), because Blood keeps no globals: the
+/// device, a table from ids to the driver's pointers, and what is still awaited. `native.blood`
+/// carries the streams out.
+namespace ig.gpu
+
+/// Everything the backend keeps, at the address `Driver` hands round as `state`.
+@repr(C)
+@derive(Copy)
+priv struct Memory {
+    /// Addresses of the functions, by `Call`.
+    calls: u64
+    instance: u64
+    adapters: u64
+    adapter_count: u64
+    adapter: u64
+    device: u64
+    queue: u64
+    slots: u64
+    slot_count: u64
+    scratch: u64
+    answers: u64
+    /// The newest `Mapping` that is awaited; each names the one before it.
+    mappings: u64
+    /// Finished command buffers not handed over yet.
+    batch: u64
+    batch_count: u64
+    /// The most texels a side of anything, and so of a surface.
+    widest: u64
+}
+
+/// What an id stands for: the driver's pointer, and which use of the place it belongs to.
+@repr(C)
+@derive(Copy)
+priv struct NativeSlot { pointer: u64, more: u64, generation: u32, kind: u32 }
+
+/// A readback on its way.
+@repr(C)
+@derive(Copy)
+priv struct Mapping { status: u32, readback: u32, buffer: u64, offset: u64, size: u64, before: u64 }
+
+/// What a surface remembers between commands (`NativeSlot.more`).
+@repr(C)
+@derive(Copy)
+priv struct NativeSurface {
+    texture: u32
+    view: u32
+    view_format: u32
+    configured: u32
+    /// A frame of it could not be given back (`drop_frame`), and so it cannot be let go of either.
+    stays: u32
+}
+
+priv const MOST_BATCHED: u64 = 256
+
+// The four functions --------------------------------------------------------------------------------
+
+@c_fn("ig_gpu_native_start")
+@target(os: "linux", os: "macos", os: "windows")
+priv fn native_start(words: [u32], _bytes: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { C } { start_native(words) } }
+}
+
+@c_fn("ig_gpu_native_flush")
+@target(os: "linux", os: "macos", os: "windows")
+priv fn native_flush(state: u64, words: [u32], bytes: std.ffi.Ptr<u8>, size: std.ffi.CSize, wait: u32) -> u32 {
+    provide { std.Unsafe } { provide { C } { flush_native(state, words, bytes.raw(), size.to_u64(), wait == 1) } }
+}
+
+@c_fn("ig_gpu_native_take")
+@target(os: "linux", os: "macos", os: "windows")
+priv fn native_take(state: u64, mut out: [u8]) {
+    provide { std.Unsafe } {
+        provide { C } {
+            let block = at_address<Memory>(state).read().answers
+            let answers = at_address<Answers>(block).read()
+            let size = size_t(std.num.min(out.len(), answers.length))
+            let _ = C.load(mut out, std.ffi.Ptr.from_raw<u8>(answers.data), size)
+            answers.length = 0
+            at_address<Answers>(block).write(answers)
+        }
+    }
+}
+
+@c_fn("ig_gpu_native_stop")
+@target(os: "linux", os: "macos", os: "windows")
+priv fn native_stop(state: u64) { provide { std.Unsafe } { provide { C } { stop_native(state) } } }
+
+// Starting ------------------------------------------------------------------------------------------
+
+priv fn start_native(words: [u32]) -> u64 needs { C, std.Unsafe } {
+    if words[2] == 1 { prefer_software() }
+    let state = allocate(std.mem.size_of<Memory>())
+    let memory = Memory {
+        calls: allocate(std.Variants.count<Call>() * 8)
+        instance: 0, adapters: 0, adapter_count: 0, adapter: 0, device: 0, queue: 0
+        slots: allocate(1024 * std.mem.size_of<NativeSlot>())
+        slot_count: 1024
+        scratch: allocate(SCRATCH_BYTES)
+        answers: new_answers()
+        mappings: 0
+        batch: allocate(MOST_BATCHED * 8)
+        batch_count: 0
+        widest: 0
+    }
+    let library = open_library()
+    if library == 0 {
+        answer_text(memory.answers, .Refused, 0, 0, "no ${library_name()} was found: scripts/wgpu-native.sh fetches it")
+    } else {
+        for call in std.Variants.values<Call>() {
+            let address = provide { std.mem.Arena } {
+                C.dlsym(library, try { std.ffi.CStr.from_str(symbol_of(call))? } catch { std.Malformed { .. } => c"" })
+            }
+            at_address<u64>(memory.calls).write_at(call.index(), address)
+        }
+        let version = C.version(entry(memory, .GetVersion))
+        if version == WGPU_NATIVE_VERSION {
+            let backends = instance_backends(words[0])
+            memory.instance = make_instance(memory, backends, words[1] == 1)
+            find_adapters(mut memory, backends, words)
+        } else {
+            answer_text(memory.answers, .Refused, 0, 0, "wgpu-native $WGPU_NATIVE is needed, not version $version")
+        }
+    }
+    at_address<Memory>(state).write(memory)
+    state
+}
+
+/// The address of one of the driver's functions.
+@inline
+priv fn entry(memory: Memory, call: Call) -> u64 needs { std.Unsafe } {
+    at_address<u64>(memory.calls).read_at(call.index())
+}
+
+/// Points the Vulkan loader only at lavapipe and Mesa's OpenGL at llvmpipe, but for what the environment says
+/// already: the libraries of the computer's GPU are then never opened. (It writes the environment, so before other
+/// threads are started.)
+priv fn prefer_software() needs { C } {
+    let lavapipe = c"/usr/share/vulkan/icd.d/lvp_icd.json"
+    let _ = C.setenv(c"VK_ICD_FILENAMES", lavapipe, 0)
+    let _ = C.setenv(c"VK_DRIVER_FILES", lavapipe, 0)
+    let _ = C.setenv(c"LIBGL_ALWAYS_SOFTWARE", c"1", 0)
+    let _ = C.setenv(c"GALLIUM_DRIVER", c"llvmpipe", 0)
+}
+
+/// `WGPUInstanceBackend` bits for a `Backend`'s code, and Vulkan, Metal, Direct3D 12 and OpenGL for any.
+priv fn instance_backends(code: u32) -> u64 { match code { 1 => 1, 2 => 4, 3 => 8, 4 => 2, _ => 15 } }
+
+priv fn make_instance(memory: Memory, backends: u64, noncompliant: bool) -> u64 needs { C, std.Unsafe } {
+    let s = Scratch { base: memory.scratch, at: memory.scratch }
+    let extras = lay_start(mut s)
+    lay_next(mut s)
+    lay_u32(mut s, 0x0003_0004)
+    lay_u64(mut s, backends)
+    // `ValidationIndirectCall`: what a buffer says to draw is held to what there is to draw, as in a browser. And
+    // `AllowUnderlyingNoncompliantAdapter`.
+    lay_u64(mut s, if noncompliant { 32 | 8 } else { 32 })
+    for _ in 0..16 { lay_u64(mut s, 0) }
+    let desc = lay_start(mut s)
+    lay_u64(mut s, extras)
+    lay_u64(mut s, 0)
+    lay_u64(mut s, 0)
+    lay_u64(mut s, 0)
+    C.create_instance(entry(memory, .CreateInstance), desc)
+}
+
+/// Answers the adapters that `words` (`driver.blood`, `start`) ask for.
+priv fn find_adapters(mut memory: Memory, backends: u64, words: [u32]) needs { C, std.Unsafe } {
+    let answers = memory.answers
+    let s = Scratch { base: memory.scratch, at: memory.scratch }
+    let options = lay_start(mut s)
+    lay_next(mut s)
+    lay_u64(mut s, backends)
+    let enumerate = entry(memory, .InstanceEnumerateAdapters)
+    let count = C.enumerate(enumerate, memory.instance, options, 0)
+    memory.adapters = allocate((count + 1) * 8)
+    let offered = C.enumerate(enumerate, memory.instance, options, memory.adapters)
+    if offered == 0 {
+        answer_text(answers, .Refused, 0, 0, "this computer offers no GPU, nor a software renderer")
+        return
+    }
+    // (Asked for only now: with no backend to make it for, wgpu-native ends the program.)
+    let shows_on = make_surface(memory, mut s, words, 3)
+    for i in 0..offered {
+        s.at = s.base
+        let adapter = at_address<u64>(memory.adapters).read_at(i)
+        if shows_on != 0 && !can_show(memory, mut s, shows_on, adapter) {
+            C.end(entry(memory, .AdapterRelease), adapter)
+            continue
+        }
+        at_address<u64>(memory.adapters).write_at(memory.adapter_count, adapter)
+        memory.adapter_count += 1
+        let info = read_adapter(memory, mut s, adapter)
+        let (api, kind) = (info.backend.index().to_u32(), info.kind.index().to_u32())
+        answer_text(answers, .Adapter, api, kind, "${info.name}\n${info.driver}")
+    }
+    if shows_on != 0 { C.end(entry(memory, .SurfaceRelease), shows_on) }
+    if memory.adapter_count == 0 {
+        answer_text(answers, .Refused, 0, 0, "none of this computer's GPUs ($offered) can show on this window")
+    }
+}
+
+/// A surface on what `words` name from `i` on (`put_source`), 0 for a canvas and for none.
+priv fn make_surface(memory: Memory, mut s: Scratch, words: [u32], i: u64) -> u64 needs { C, std.Unsafe } {
+    // `WGPUSType_SurfaceSource*` for Wayland, Xlib, Xcb, Windows and Metal.
+    let kinds: [u32; 6] = [0, 7, 6, 9, 5, 4]
+    if words[i] == 0 { return 0 }
+    let source = lay_start(mut s)
+    lay_next(mut s)
+    lay_u32(mut s, kinds[words[i].to_u64()])
+    lay_u64(mut s, long(words, i + 1))
+    lay_u64(mut s, long(words, i + 3))
+    let desc = lay_start(mut s)
+    lay_u64(mut s, source)
+    for _ in 0..2 { lay_u64(mut s, 0) }
+    C.make(entry(memory, .InstanceCreateSurface), memory.instance, desc)
+}
+
+/// What `surface` can do on `adapter`; nothing where they do not go together. `free_caps` it.
+priv fn read_caps(
+    memory: Memory, mut s: Scratch, surface: u64, adapter: u64,
+) -> NativeSurfaceCaps needs { C, std.Unsafe } {
+    let place = at_address<NativeSurfaceCaps>(lay_start(mut s))
+    for _ in 0..8 { lay_u64(mut s, 0) }
+    let _ = C.surface_caps(entry(memory, .SurfaceGetCapabilities), surface, adapter, place.raw())
+    place.read()
+}
+
+priv fn can_show(memory: Memory, mut s: Scratch, surface: u64, adapter: u64) -> bool needs { C, std.Unsafe } {
+    let caps = read_caps(memory, mut s, surface, adapter)
+    let shows = caps.format_count > 0
+    C.free_caps(entry(memory, .SurfaceCapabilitiesFreeMembers), caps)
+    shows
+}
+
+priv fn read_adapter(memory: Memory, mut s: Scratch, adapter: u64) -> AdapterInfo needs { C, std.Unsafe } {
+    let place = at_address<NativeAdapterInfo>(lay_start(mut s))
+    for _ in 0..12 { lay_u64(mut s, 0) }
+    C.give(entry(memory, .AdapterGetInfo), adapter, place.raw())
+    let info = place.read()
+    let read = AdapterInfo {
+        name: read_view(info.device)
+        driver: read_view(info.description)
+        backend: match info.backend { 6 => .Vulkan, 5 => .Metal, 4 => .Dx12, 7 | 8 => .Gl, _ => .Other }
+        kind: match info.kind { 1 => .Discrete, 2 => .Integrated, 3 => .Cpu, _ => .Other }
+    }
+    C.free_info(entry(memory, .AdapterInfoFreeMembers), info)
+    read
+}
+
+priv fn read_view(view: StringView) -> str needs { C, std.Unsafe } {
+    let bytes = std.bytes.Bytes.zeroed(view.length)
+    if view.length > 0 {
+        let to = bytes.slice_mut(0, view.length)
+        let _ = C.load(mut to, view.data, size_t(view.length))
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// `WGPUFeatureName`s for `Feature`s: `Baseline` has none, nor do the last two, which every computer has.
+priv const NATIVE_FEATURES: [u32; 12] = [0, 4, 6, 7, 9, 10, 14, 11, 0x0003_0004, 0x0003_0028, 0, 0]
+
+/// Opens an adapter with all it offers, and answers what that is.
+priv fn open_device(mut memory: Memory, index: u64) needs { C, std.Unsafe } {
+    let answers = memory.answers
+    if index >= memory.adapter_count {
+        answer_text(answers, .Refused, 0, 0, "there is no adapter $index")
+        return
+    }
+    let adapter = at_address<u64>(memory.adapters).read_at(index)
+    memory.adapter = adapter
+    let s = Scratch { base: memory.scratch, at: memory.scratch }
+    let backend = read_adapter(memory, mut s, adapter).backend
+    let limits_at = lay_start(mut s)
+    lay_next(mut s)
+    for _ in 0..19 { lay_u64(mut s, 0) }
+    C.give(entry(memory, .AdapterGetLimits), adapter, limits_at)
+    let limits = read_limits(limits_at)
+    let features = Features { bits: 0 }.with(.Float16Renderable).with(.Float32Renderable)
+    let modern = !(backend is .Gl || backend is .Other)
+    if modern && limits.covers(Limits.WEBGPU) { features = features.with(.Baseline) }
+    let list = lay_start(mut s)
+    let count: u64 = 0
+    for feature in std.Variants.values<Feature>() {
+        let name = NATIVE_FEATURES[feature.index()]
+        // Draws together are of no use where each cannot have its own first instance.
+        if feature == .MultiDrawIndirect && !features.has(.IndirectFirstInstance) { continue }
+        if name != 0 && C.has_feature(entry(memory, .AdapterHasFeature), adapter, name) != 0 {
+            features = features.with(feature)
+            lay_u32(mut s, name)
+            count += 1
+        }
+    }
+    let device_at = lay_start(mut s)
+    lay_u64(mut s, 0)
+    let desc = lay_start(mut s)
+    lay_next(mut s)
+    for _ in 0..2 { lay_u64(mut s, 0) }
+    lay_u64(mut s, count)
+    lay_u64(mut s, list)
+    lay_u64(mut s, limits_at)
+    // The queue's `nextInChain` and label.
+    for _ in 0..3 { lay_u64(mut s, 0) }
+    lay_next(mut s)
+    lay_u32(mut s, SPONTANEOUS)
+    lay_u64(mut s, callback_at(.Lost))
+    lay_u64(mut s, answers)
+    lay_u64(mut s, 0)
+    lay_next(mut s)
+    lay_u64(mut s, callback_at(.Fault))
+    lay_u64(mut s, answers)
+    lay_u64(mut s, 0)
+    let callback = Callback {
+        next: 0, mode: SPONTANEOUS, callback: callback_at(.Device), user1: answers, user2: device_at
+    }
+    let _ = C.ask_device(entry(memory, .AdapterRequestDevice), adapter, desc, callback)
+    let device = at_address<u64>(device_at).read()
+    if device == 0 { return }
+    memory.device = device
+    memory.widest = limits.get(.MaxTextureDimension2d)
+    memory.queue = C.queue_of(entry(memory, .DeviceGetQueue), device)
+    let period = C.period(entry(memory, .QueueGetTimestampPeriod), memory.queue)
+    let body = answer_room(answers, .Opened, features.bits, period.to_bits(), LIMIT_COUNT * 8)
+    at_address<[u64; 31]>(body).write(limits.values)
+}
+
+/// `WGPULimits` as `Limits`: four of its fields are 64 bits wide.
+priv fn read_limits(at: u64) -> Limits needs { std.Unsafe } {
+    let limits = Limits { values: [0; 31] }
+    let from = at + 8
+    for i in 0..LIMIT_COUNT {
+        let limit: Limit = std.arena.Ordinal.of(i)
+        let wide = match limit {
+            .MaxUniformBufferBindingSize | .MaxStorageBufferBindingSize | .MaxBufferSize => true
+            _ => false
+        }
+        if wide {
+            from = (from + 7) & ~7
+            limits.values[i] = at_address<u64>(from).read()
+            from += 8
+        } else {
+            limits.values[i] = at_address<u32>(from).read().to_u64()
+            from += 4
+        }
+    }
+    // This version of wgpu-native has no such limit, and says 0.
+    let both = Limit.MaxBindGroupsPlusVertexBuffers.index()
+    if limits.values[both] == 0 { limits.values[both] = limits.get(.MaxBindGroups) + limits.get(.MaxVertexBuffers) }
+    limits
+}
+
+priv fn stop_native(state: u64) needs { C, std.Unsafe } {
+    let memory = at_address<Memory>(state).read()
+    let lost = is_lost(memory.answers)
+    // What the driver says of the device from here on is this package letting go of it.
+    at_address<Answers>(memory.answers).write(Answers { closing: 1, ..at_address<Answers>(memory.answers).read() })
+    // Surfaces first, with their frames.
+    for surfaces in [true, false] {
+        for i in 0..memory.slot_count {
+            let slot = at_address<NativeSlot>(memory.slots).read_at(i)
+            if slot.pointer == 0 || (slot.kind == Op.Surface.index().to_u32()) != surfaces { continue }
+            at_address<NativeSlot>(memory.slots).write_at(i, NativeSlot { pointer: 0, more: 0, generation: 0, kind: 0 })
+            if surfaces { drop_surface(memory, slot) } else { let_go(memory, slot) }
+        }
+    }
+    // (wgpu-native waits for a device it lets go of, and ends the program where that fails: a lost one stays.)
+    if memory.device != 0 && !lost {
+        C.end(entry(memory, .QueueRelease), memory.queue)
+        C.end(entry(memory, .DeviceRelease), memory.device)
+    }
+    for i in 0..memory.adapter_count {
+        C.end(entry(memory, .AdapterRelease), at_address<u64>(memory.adapters).read_at(i))
+    }
+    if memory.instance != 0 { C.end(entry(memory, .InstanceRelease), memory.instance) }
+    let answers = at_address<Answers>(memory.answers).read()
+    // (Where no library was found there is no list of adapters.)
+    for block in [
+        answers.data, memory.calls, memory.adapters, memory.slots, memory.scratch, memory.answers, memory.batch, state
+    ] { if block != 0 { C.free(at_address<u8>(block)) } }
+}

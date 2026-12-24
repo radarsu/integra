@@ -1,0 +1,385 @@
+/// Bridges and stairways: a road's bridge stretches are a deck on posts, each metre of it a slice of the deck drawn as
+/// itself (its top following the road, mitred to the next), with a railing along each side (a lattice slice over the
+/// deck, its rail and posts decor in it), open wherever another road comes onto the deck; an end standing out over the
+/// water is a jetty head (`jetty.blood`). Its stair stretches are steps drawn on the graded road, never above it. Rails
+/// and steps are the road's presentation, left as hooks.
+namespace ig.settlement
+
+/// A deck's thickness, a railing's height and depth across, metres.
+priv const DECK: f32 = 0.3
+priv const RAIL: f32 = 1.0
+priv const RAIL_DEPTH: f32 = 0.2
+/// How near the ground a deck's top may come before it is the ground's way, metres: below it a slab would only lie on
+/// the sand.
+priv const ON_LAND: f32 = 0.12
+/// How high a deck stands over the dry ground beside it before it is railed, metres.
+priv const RAIL_DROP: f32 = 0.5
+/// The shortest run of railing that stands, metres.
+priv const RAIL_RUN: f32 = 1.0
+/// Metres between the pairs of posts under a deck.
+priv const POSTS_EVERY: f32 = 3.0
+/// Where all of a deck's slice would run into something built, the part of it from a clear end that stands (what is cut
+/// off is on what it runs onto): the shortest, and the longer ones tried first (shares of its length).
+priv const CUT: f32 = 0.25
+priv const CUTS: [f32; 2] = [0.75, 0.5]
+/// Widest strip of a step across a stairway, metres: each strip keeps to the ground under it.
+priv const STRIP: f32 = 0.75
+
+/// A structure per road with bridges or stairs: decks on posts over the water (pieces), steps up the stairs (its
+/// presentation), and a kind's paving.
+priv fn build_bridges(mut p: Planner) { for r in 0..p.roads.len() { build_road(mut p, r.to_u32()) } }
+
+/// A railing slice along a side of a deck slice (`deck`), from `from` to `to` metres along its road: its lattice and
+/// its rail's top line, from `a` to `b`.
+priv struct Railing { from: f32, to: f32, hull: ig.spatial.Hull, deck: u16, a: ig.math.Vec3, b: ig.math.Vec3 }
+
+/// A road's structure while it is built.
+priv struct RoadWorks {
+    b: Builder
+    road: u32
+    half: f32
+    deck: u16
+    rail: u16
+    is_pier: bool
+    joins: Joins
+    /// The deck slices at the road's two ends, where it built them.
+    ends: [Option<u16>; 2] = [.None, .None]
+    /// The railings along each side (its right, its left), built once the decks stand.
+    railings: [Vec<Railing>; 2] = [[], []]
+    /// Whether the slice before stood (none: no deck before it).
+    stood: Option<bool> = .None
+    posts_since: f32 = POSTS_EVERY
+    last_post: Option<u16> = .None
+}
+
+/// Road `r`'s structure, if it has bridges, stairs or paving: what every road the town has is built, and each the
+/// planner lays after them.
+priv fn build_road(mut p: Planner, r: u32) {
+    let road = p.roads[r.to_u64()].clone()
+    let kind = p.recipe.roads[road.kind.to_u64()]
+    if (road.ways.all({ w => w is .Ground })) && kind.paving is .None { return }
+    let paving: Option<(PavingKind, u16)> = .None
+    if kind.paving is .Some(own) { paving = .Some((own.kind, material_of(p.recipe, own.material))) }
+    let deck: u16 = if kind.deck is .Some(name) { material_of(p.recipe, name) } else { 0 }
+    let rail = if kind.rail is .Some(name) { material_of(p.recipe, name) } else { deck }
+    let is_pier = kind.pier
+    let joins = joins_of(p, r.to_u64())
+    let b = p.build(.Bridge(r), NONE, Frame { origin: road.points[road.points.len() / 2], facing: 0 })
+    let works = RoadWorks { b, road: r, half: road.width * 0.5, deck, rail, is_pier, joins: move joins }
+    let along: f32 = 0.0
+    for s in 0..road.ways.len() {
+        if road.ways[s] is .Bridge {
+            lay_deck(mut p, mut works, road, s, along)
+        } else {
+            if road.ways[s] is .Stairs { lay_stairs(mut p, road, road.points[s], road.points[s + 1], deck) }
+            works.posts_since = POSTS_EVERY
+            works.stood = .None
+        }
+        along += across(road.points[s], road.points[s + 1])
+    }
+    raise_railings(mut p, works)
+    // An end out over the water that joins no other road: a jetty head.
+    let last = road.points.len() - 1
+    for (e, at, inward) in [(0u64, 0u64, 1u64), (1, last, last - 1)] {
+        let .Some(piece) = works.ends[e] else { continue }
+        let end = road.points[at]
+        if works.joins.is_joined[e] || !p.land.surface_at(end.x, end.z).on_water() { continue }
+        raise_jetty_head(mut p, works, e, end, road.points[inward], piece)
+    }
+    if paving is .Some(own) { pave(mut p, road, own.0, own.1) }
+    let _ = b.finish(mut p)
+}
+
+/// The way along a road's stretch `s`, level.
+@inline
+priv fn heading(road: Road, s: u64) -> ig.math.Vec3 { level_way(road.points[s], road.points[s + 1]) }
+
+/// The way from `a` to `c`, level, a unit.
+@inline
+priv fn level_way(a: ig.math.Vec3, c: ig.math.Vec3) -> ig.math.Vec3 {
+    ig.math.vec3(c.x - a.x, 0.0, c.z - a.z).normalize_or_zero()
+}
+
+/// A slice of a deck: from `a` to `c`, shares `k0` to `k1` of its road's stretch, its ends upright planes facing `back`
+/// and `ahead`.
+@derive(Copy)
+priv struct DeckPart { k0: f32, k1: f32, a: ig.math.Vec3, c: ig.math.Vec3, back: ig.math.Vec3, ahead: ig.math.Vec3 }
+
+/// The part of a deck slice from share `k0` to share `k1` of it, square where it is cut short, if it runs into nothing
+/// built (another road's bridge or a building's ground; a landing onto it is not in its way).
+priv fn clear_part(
+    p: Planner, works: RoadWorks, whole: DeckPart, here: ig.math.Vec3, k0: f32, k1: f32,
+) -> Option<DeckPart> {
+    let d = whole.c.sub(whole.a)
+    let part = DeckPart {
+        k0, k1, a: whole.a.add(d.scale(k0)), c: whole.a.add(d.scale(k1)),
+        back: if k0 > 0.0 { here.neg() } else { whole.back },
+        ahead: if k1 < 1.0 { here } else { whole.ahead },
+    }
+    let hull = slice(part, (-works.half, works.half), (-DECK, RAIL))?
+    if (p.hull_hits_built_but(hull, { q => is_landing_on(p, works.road, q) })) { return .None }
+    .Some(part)
+}
+
+/// The most of a deck slice from its start (else its stop) that is clear, where the shortest part of it is.
+priv fn longest_part(
+    p: Planner, works: RoadWorks, whole: DeckPart, here: ig.math.Vec3, is_from_start: bool,
+) -> Option<DeckPart> {
+    let shortest = part_from(p, works, whole, here, is_from_start, CUT)?
+    for share in CUTS {
+        if part_from(p, works, whole, here, is_from_start, share) is .Some(part) { return .Some(part) }
+    }
+    .Some(shortest)
+}
+
+@inline
+priv fn part_from(
+    p: Planner, works: RoadWorks, whole: DeckPart, here: ig.math.Vec3, is_from_start: bool, share: f32,
+) -> Option<DeckPart> {
+    if is_from_start {
+        clear_part(p, works, whole, here, 0.0, share)
+    } else {
+        clear_part(p, works, whole, here, 1.0 - share, 1.0)
+    }
+}
+
+/// Whether piece `q` is of a building's way in onto road `road` (the deck out to it, the steps down onto it, the posts
+/// under them): a landing on the road, which its deck runs on under, not something in its way. A frontage squared to
+/// the road would otherwise cut its deck away all along it.
+priv fn is_landing_on(p: Planner, road: u32, q: Piece) -> bool {
+    let b = p.buildings[q.building.to_u64()]
+    b.what is .Archetype(_) && q.role is .Deck | .Floor | .Post && b.lot.to_u64() < p.lots.len()
+        && p.lots[b.lot.to_u64()].road == road
+}
+
+/// Lay the deck over a road's bridge stretch `s`, `along` metres along it, with its posts and railings.
+priv fn lay_deck(mut p: Planner, mut works: RoadWorks, road: Road, s: u64, along: f32) {
+    let a = road.points[s]
+    let c = road.points[s + 1]
+    let len = ig.terrain.max(across(a, c), 1e-4)
+    let half = works.half
+    let n = ig.math.vec3(-(c.z - a.z) / len * half, 0.0, (c.x - a.x) / len * half)
+    if is_on_land(p, a, c, n) {
+        works.stood = .None
+        works.posts_since = POSTS_EVERY
+        return
+    }
+    // Mitred to the stretches either side.
+    let here = heading(road, s)
+    let back = here.neg()
+    let ahead = here
+    if s > 0 {
+        back = heading(road, s - 1).add(here).normalize_or_zero().neg()
+    } else if works.joins.on[0] is .Some(away) {
+        back = away.sub(here).normalize_or_zero()
+    }
+    if s + 1 < road.ways.len() {
+        ahead = here.add(heading(road, s + 1)).normalize_or_zero()
+    } else if works.joins.on[1] is .Some(away) {
+        ahead = here.add(away).normalize_or_zero()
+    }
+    // The whole slice, else (where an end of it is clear) the longest part from that end: its near end running onto
+    // something from a slice that stands, its far end coming off something its slice before could not stand on.
+    let whole = DeckPart { k0: 0.0, k1: 1.0, a, c, back, ahead }
+    let clear = clear_part(p, works, whole, here, 0.0, 1.0)
+    if clear is .None && !(works.stood is .Some(false)) { clear = longest_part(p, works, whole, here, true) }
+    if clear is .None && !(works.stood is .Some(true)) { clear = longest_part(p, works, whole, here, false) }
+    works.stood = .Some(clear is .Some(_))
+    let .Some(part) = clear else {
+        works.posts_since += len
+        return
+    }
+    if works.posts_since >= POSTS_EVERY { raise_posts(mut p, mut works, part.a, n) }
+    works.posts_since += len
+    let supports: Vec<u16> = if works.last_post is .Some(post) { [post] } else { [] }
+    let .Some(hull) = slice(part, (-half, half), (-DECK, 0.0)) else { return }
+    let deck = works.b.add(mut p, hull, works.deck, .Deck, supports)
+    if s == 0 && part.k0 == 0.0 { works.ends[0] = .Some(deck) }
+    if s + 1 == road.ways.len() && part.k1 == 1.0 { works.ends[1] = .Some(deck) }
+    let from = along + part.k0 * len
+    let span = len * (part.k1 - part.k0)
+    for side in [-1.0f32, 1.0] {
+        if railing_of(p, works, part, n, side, from, span, deck) is .Some(railing) {
+            works.railings[if side > 0.0 { 1u64 } else { 0 }].push(railing)
+        }
+    }
+}
+
+/// Whether a deck from `a` to `c`, `n` across half of it, has come down onto dry land: its top on the ground at every
+/// corner, and no water under its middle (a stream narrower than the road runs between its corners). The way is the
+/// ground's there: no slab of planks lies on the sand.
+priv fn is_on_land(p: Planner, a: ig.math.Vec3, c: ig.math.Vec3, n: ig.math.Vec3) -> bool {
+    let middle = ig.math.vec3((a.x + c.x) * 0.5, (a.y + c.y) * 0.5, (a.z + c.z) * 0.5)
+    for q in [a.sub(n), c.sub(n), a.add(n), c.add(n), a, middle, c] {
+        let under = p.land.surface_at(q.x, q.z)
+        if under.on_water() || q.y - under.ground > ON_LAND { return false }
+    }
+    true
+}
+
+/// Two posts under a deck at `a`, either side of it, where the deck is not on the ground.
+priv fn raise_posts(mut p: Planner, mut works: RoadWorks, a: ig.math.Vec3, n: ig.math.Vec3) {
+    let ground = p.land.ground.height_at(a.x, a.z)
+    works.posts_since = 0.0
+    let top = a.y - DECK - 0.05
+    if top < ground + 0.2 { return }
+    let first: Option<u16> = .None
+    for side in [-1.0f32, 1.0] {
+        let x = a.x + n.x * side * 0.9
+        let z = a.z + n.z * side * 0.9
+        let post = ig.spatial.Hull.boxed(ig.math.Aabb {
+            min: ig.math.vec3(x - 0.15, ground - 0.3, z - 0.15), max: ig.math.vec3(x + 0.15, top, z + 0.15),
+        })
+        let index = works.b.add(mut p, post, works.rail, .Post, [])
+        if first is .None { first = .Some(index) }
+    }
+    works.last_post = first
+}
+
+/// The railing on a side of a deck slice, where one is wanted: not where another road comes onto the deck, only over
+/// the water or where the deck stands high enough over the ground beside it for a fall to matter, and not where a
+/// landing comes to it.
+priv fn railing_of(
+    p: Planner, works: RoadWorks, part: DeckPart, n: ig.math.Vec3, side: f32, from: f32, span: f32, deck: u16,
+) -> Option<Railing> {
+    let half = works.half
+    // The rail along the middle of the railing, from mitre to mitre.
+    let off = side * (half - RAIL_DEPTH * 0.5)
+    let n3 = ig.math.vec3(n.x / half, 0.0, n.z / half)
+    let d = part.c.sub(part.a)
+    let t0 = -off * part.back.dot(n3) / part.back.dot(d)
+    let t1 = 1.0 - off * part.ahead.dot(n3) / part.ahead.dot(d)
+    if t1 - t0 < 0.1 { return .None }
+    let low = from + t0 * span
+    let high = from + t1 * span
+    for o in works.joins.open { if o.side == side && o.from < high && o.to > low { return .None } }
+    let ea = p.land.surface_at(part.a.x + n.x * side, part.a.z + n.z * side)
+    let ec = p.land.surface_at(part.c.x + n.x * side, part.c.z + n.z * side)
+    let fall = ig.terrain.max(part.a.y - ea.height, part.c.y - ec.height)
+    if !ea.on_water() && !ec.on_water() && fall < RAIL_DROP { return .None }
+    let depth = if side > 0.0 { (half - RAIL_DEPTH, half) } else { (-half, -half + RAIL_DEPTH) }
+    let hull = slice(part, depth, (0.0, RAIL))?
+    // A railing opens where a landing comes to it, at it from the deck's underside up: a pier's where anything else is
+    // built there, any other road's where a building's way in comes onto it (its deck, its steps).
+    let reach = ig.math.vec3(0.3, 0.0, 0.3)
+    let near = ig.math.Aabb {
+        min: hull.bounds.min.sub(reach).sub(ig.math.vec3(0.0, DECK, 0.0)), max: hull.bounds.max.add(reach),
+    }
+    let opens = if works.is_pier {
+        p.hits_other(near, works.b.building)
+    } else {
+        p.hits_built_of(near, { q => is_landing_on(p, works.road, q) })
+    }
+    if opens { return .None }
+    let up = ig.math.vec3(0.0, RAIL, 0.0)
+    let a = part.a.add(d.scale(t0 + 0.06)).add(n3.scale(off)).add(up)
+    let b = part.a.add(d.scale(t1 - 0.02)).add(n3.scale(off)).add(up)
+    .Some(Railing { from: low, to: high, hull, deck, a, b })
+}
+
+/// The railings, in runs along each side: a run shorter than [[RAIL_RUN]] guards nothing.
+priv fn raise_railings(mut p: Planner, works: RoadWorks) {
+    for index in 0..2u64 {
+        let side = works.railings[index]
+        let start: u64 = 0
+        for k in 1..=side.len() {
+            if k < side.len() && side[k].from - side[k - 1].to < 0.3 { continue }
+            if side[k - 1].to - side[start].from >= RAIL_RUN {
+                for i in start..k {
+                    let r = side[i]
+                    let railing = add_rail(mut p, works.b, r.hull, works.rail, r.deck)
+                    p.hooks.push(beam_hook(r.a, r.b, 0.1, 0.12, works.rail, .Some(railing)))
+                    p.hooks.push(
+                        beam_hook(r.a, r.a.sub(ig.math.vec3(0.0, RAIL, 0.0)), 0.1, 0.1, works.rail, .Some(railing)),
+                    )
+                }
+            }
+            start = k
+        }
+    }
+}
+
+/// A railing's lattice on a deck.
+priv fn add_rail(mut p: Planner, b: Builder, hull: ig.spatial.Hull, material: u16, deck: u16) -> u16 {
+    let index = b.add(mut p, hull, material, .Rail, [deck])
+    p.pieces[p.pieces.len() - 1].drawn = .Decor
+    index
+}
+
+/// Steps up a stair stretch of a road from `a` to `c`: three to the metre, each in strips across the way. A tread's
+/// front (downhill) edge is on the road and its top level from there, so all of it is at or under the road a walker
+/// stands on; where the graded ground beside the line lies lower (a stair turning, another road's grade), a strip sinks
+/// to within [[PROUD]] of it. Neighbouring strips at one top are one tread.
+priv fn lay_stairs(mut p: Planner, road: Road, a: ig.math.Vec3, c: ig.math.Vec3, material: u16) {
+    let low = if c.y >= a.y { a } else { c }
+    let high = if c.y >= a.y { c } else { a }
+    let width = road.width - 0.2
+    let len = ig.terrain.max(across(low, high), 1e-4)
+    let across_way = ig.math.vec2(-(high.z - low.z) / len, (high.x - low.x) / len)
+    let strips = ig.terrain.max((width / STRIP).ceil(), 1.0).to_u64()
+    let strip = width / strips.to_f32()
+    let rise = (high.y - low.y) / 3.0 + 0.2
+    for k in 0..3u64 {
+        let t0 = k.to_f32() / 3.0
+        let t1 = (k + 1).to_f32() / 3.0
+        let from = between(on_ground(low), on_ground(high), t0)
+        let to = between(on_ground(low), on_ground(high), t1)
+        let y = ig.terrain.lerp(low.y, high.y, t0)
+        let tops: Vec<f32> = Vec.from_fn(strips, { m =>
+            let ground = std.f32.MAX
+            for end in [from, to] {
+                for e in [m, m + 1] {
+                    let q = end.add(across_way.scale(-width * 0.5 + strip * e.to_f32()))
+                    ground = ground.min(p.land.ground.height_at(q.x, q.y))
+                }
+            }
+            y.min(ground + PROUD * 0.5)
+        })
+        let m: u64 = 0
+        while m < strips {
+            let after = m + 1
+            while after < strips && tops[after] == tops[m] { after += 1 }
+            let e0 = -width * 0.5 + strip * m.to_f32()
+            let e1 = -width * 0.5 + strip * after.to_f32()
+            let mid = across_way.scale((e0 + e1) * 0.5)
+            let p0 = from.add(mid)
+            let p1 = to.add(mid)
+            p.hooks.push(beam_hook(
+                ig.math.vec3(p0.x, tops[m], p0.y), ig.math.vec3(p1.x, tops[m], p1.y), e1 - e0, rise, material, .None,
+            ))
+            m = after
+        }
+    }
+}
+
+/// A slice of something laid along a deck's part (its centre line): across it from `sides.0` to `sides.1` (metres to
+/// the left of the line), from `heights.0` to `heights.1` over the line (measured upright, the slice sloping with the
+/// stretch), its ends the part's upright planes. Its box is its eight corners'; each face not along an axis is a cut.
+priv fn slice(part: DeckPart, sides: (f32, f32), heights: (f32, f32)) -> Option<ig.spatial.Hull> {
+    let d = part.c.sub(part.a)
+    let level = ig.math.vec3(d.x, 0.0, d.z)
+    if level.length_squared() < 1e-8 { return .None }
+    let n = ig.math.vec3(-level.z, 0.0, level.x).normalize_or_zero()
+    let up = ig.math.vec3(0.0, 1.0, 0.0)
+    let top = d.cross(n)
+    if top.y < 0.0 { top = top.neg() }
+    let low = ig.math.Vec3.splat(std.f32.MAX)
+    let high = ig.math.Vec3.splat(-std.f32.MAX)
+    for (end, m) in [(0.0f32, part.back), (1.0, part.ahead)] {
+        for side in [sides.0, sides.1] {
+            let t = end - side * m.dot(n) / m.dot(d)
+            for h in [heights.0, heights.1] {
+                let q = part.a.add(d.scale(t)).add(n.scale(side)).add(up.scale(h))
+                low = low.min(q)
+                high = high.max(q)
+            }
+        }
+    }
+    cut_by(ig.math.Aabb { min: low, max: high }, [
+        ig.spatial.Plane.through(part.a.add(up.scale(heights.1)), top),
+        ig.spatial.Plane.through(part.a.add(up.scale(heights.0)), top.neg()),
+        ig.spatial.Plane.through(part.a.add(n.scale(sides.1)), n),
+        ig.spatial.Plane.through(part.a.add(n.scale(sides.0)), n.neg()), ig.spatial.Plane.through(part.a, part.back),
+        ig.spatial.Plane.through(part.c, part.ahead),
+    ])
+}

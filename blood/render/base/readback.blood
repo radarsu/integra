@@ -1,0 +1,154 @@
+/// Reading a buffer back without waiting, the one way every reader does it (a frame's picture, a glance at it,
+/// the passes' timestamps, what culling kept).
+///
+/// A reader keeps a small ring of these: a frame that finds one free copies into its buffer as it is recorded
+/// (`recorded`); once the frame is submitted the buffer is asked for (`ask`); a later frame takes what has come
+/// back (`arrived`, then `done`) and it is free again. A frame that finds the ring full is not read, and a read
+/// that fails frees its buffer. What is copied and what it means stay each reader's.
+namespace ig.render
+
+@derive(Copy)
+priv enum ReadState {
+    Free
+    /// Held for the frame being recorded, which may yet not copy into it.
+    Reserved
+    /// Copied into by the frame being recorded: so many bytes.
+    Recorded(u64)
+    Asked(ig.gpu.Readback)
+}
+
+pub struct ReadSlot { buffer: ig.gpu.Buffer, priv state: ReadState = .Free }
+
+pub fn ReadSlot.new(mut core: Core, label: str, size: u64) -> ReadSlot {
+    let usage = ig.gpu.BufferUsage.MAP_READ | ig.gpu.BufferUsage.COPY_DST
+    ReadSlot { buffer: core.gpu.create_buffer(.{ label: label.clone(), size, usage }) }
+}
+
+pub fn ReadSlot.is_free(s: ReadSlot) -> bool { s.state is .Free }
+
+pub fn ReadSlot.reserve(mut s: ReadSlot) { s.state = .Reserved }
+
+/// Frees it if it was reserved and then not copied into.
+pub fn ReadSlot.release_unused(mut s: ReadSlot) { if s.state is .Reserved { s.state = .Free } }
+
+/// The frame being recorded copies `size` bytes into it.
+pub fn ReadSlot.recorded(mut s: ReadSlot, size: u64) { s.state = .Recorded(size) }
+
+/// The frame was submitted: asks for what it copied, if it did.
+pub fn ReadSlot.ask(mut s: ReadSlot, mut core: Core) {
+    if s.state is .Recorded(size) { s.state = .Asked(core.gpu.read_buffer(s.buffer, 0, size)) }
+}
+
+/// The bytes that came back, read with `Gpu.read_bytes`, after which it is `done`. A read that failed frees it.
+pub fn ReadSlot.arrived(mut s: ReadSlot, mut core: Core) -> Option<ig.gpu.Readback> {
+    let .Asked(readback) = s.state else { return .None }
+    match core.gpu.read_state(readback) {
+        .Waiting => .None
+        .Ready => .Some(readback)
+        .Failed => { s.done(mut core); .None }
+    }
+}
+
+/// The bytes it was asked for, waited for where they are `arrived` not yet: for tools and tests, never in a browser. A
+/// read that failed is refused, and the slot gone.
+pub fn ReadSlot.waited(mut s: ReadSlot, mut core: Core) -> ig.gpu.Readback
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    if s.arrived(mut core) is .Some(readback) { return readback }
+    core.gpu.wait()
+    if s.arrived(mut core) is .Some(readback) { return readback }
+    s.destroy(mut core)
+    if core.gpu.lost is .Some(why) { fail RenderFault.DeviceLost { why: why.clone() } }
+    fail RenderFault.Refused { message: "the picture could not be read back" }
+}
+
+/// Its bytes were read: it is free again.
+pub fn ReadSlot.done(mut s: ReadSlot, mut core: Core) {
+    if s.state is .Asked(readback) { core.gpu.release(readback) }
+    s.state = .Free
+}
+
+/// Lets go of the buffer, whatever is still on its way.
+pub fn ReadSlot.destroy(mut s: ReadSlot, mut core: Core) {
+    s.done(mut core)
+    core.gpu.destroy_buffer(s.buffer)
+}
+
+/// How far apart rows of an 8-bit RGBA or BGRA picture lie in a buffer they are copied into.
+pub fn picture_row_bytes(width: u32) -> u32 { (width * 4 + 255) / 256 * 256 }
+
+/// Copies row `y` of a picture `width` wide to be row `to` of `buffer`.
+pub fn copy_row(
+    mut encoder: ig.gpu.Encoder,
+    texture: ig.gpu.Texture,
+    width: u32,
+    y: u32,
+    buffer: ig.gpu.Buffer,
+    to: u32,
+) {
+    let bytes_per_row = picture_row_bytes(width)
+    let rows = ig.gpu.Rows { offset: to.to_u64() * bytes_per_row.to_u64(), bytes_per_row, rows_per_image: 1 }
+    encoder.copy_texture_to_buffer(.{ texture, y }, buffer, rows, .{ width })
+}
+
+/// Where red, green and blue are in a pixel of a picture that can be glanced at.
+pub fn picture_channels(format: ig.gpu.TextureFormat) -> Option<[u64; 3]> {
+    match format {
+        .Rgba8Unorm | .Rgba8UnormSrgb => .Some([0, 1, 2])
+        .Bgra8Unorm | .Bgra8UnormSrgb => .Some([2, 1, 0])
+        _ => .None
+    }
+}
+
+/// The picture's size, if it can be copied from and read.
+pub fn readable_picture(gpu: ig.gpu.Gpu, texture: ig.gpu.Texture) -> Option<Size> {
+    let info = gpu.texture_info(texture)?
+    if info.usage & ig.gpu.TextureUsage.COPY_SRC == 0 || picture_channels(info.format) is .None { return .None }
+    .Some(Size { width: info.width, height: info.height })
+}
+
+/// A whole picture on its way back.
+pub struct PictureRead { priv slot: ReadSlot, size: Size }
+
+/// Copies `texture`, of 8-bit RGBA texels, as it is now.
+pub fn Core.start_picture(mut core: Core, texture: ig.gpu.Texture) -> PictureRead {
+    let size = Size { width: 0, height: 0 }
+    if core.gpu.texture_info(texture) is .Some(info) { size = Size { width: info.width, height: info.height } }
+    let row = picture_row_bytes(size.width)
+    let bytes = row.to_u64() * size.height.to_u64()
+    let slot = ReadSlot.new(mut core, "picture", std.num.max(bytes, 4))
+    if bytes == 0 { return PictureRead { slot, size } }
+    let encoder = core.gpu.encoder("read picture")
+    let rows = ig.gpu.Rows { offset: 0, bytes_per_row: row, rows_per_image: size.height }
+    encoder.copy_texture_to_buffer(.{ texture }, slot.buffer, rows, .{ width: size.width, height: size.height })
+    core.gpu.submit(move encoder)
+    slot.recorded(bytes)
+    slot.ask(mut core)
+    PictureRead { slot, size }
+}
+
+/// Whether it is back, or never will be: to finish it does not wait then.
+pub fn PictureRead.is_back(read: PictureRead, core: Core) -> bool {
+    let .Asked(readback) = read.slot.state else { return true }
+    !(core.gpu.read_state(readback) is .Waiting)
+}
+
+/// Its texels, row by row from the top, waited for as [[ReadSlot.waited]] does. A read that failed is refused, and not
+/// a black picture.
+pub fn Core.finish_picture(mut core: Core, move read: PictureRead) -> Vec<u8>
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    let line = read.size.width.to_u64() * 4
+    let row = picture_row_bytes(read.size.width).to_u64()
+    let picture: Vec<u8> = Vec.filled(line * read.size.height.to_u64(), 0u8)
+    if !picture.is_empty() {
+        let bytes = core.gpu.read_bytes(read.slot.waited(mut core)?)
+        for y in 0..read.size.height.to_u64() { picture.copy_from_slice(y * line, bytes, y * row, line) }
+    }
+    read.slot.destroy(mut core)
+    picture
+}
+
+pub fn Core.read_picture(mut core: Core, texture: ig.gpu.Texture) -> Vec<u8>
+    needs { ig.gpu.Driver } fails { RenderFault } {
+    let read = core.start_picture(texture)
+    core.finish_picture(move read)?
+}

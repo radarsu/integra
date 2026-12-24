@@ -1,0 +1,261 @@
+/// What light and air decide from frame to frame: when a history is cut, where the pixel is sampled, what a moved
+/// camera and a moved model saw, the weather and what is overhead of it, the ground's windows. Hashes are the Rust's
+/// (`oracle-render light`).
+namespace ig.render
+
+priv fn temporal_seen() -> TemporalSeen {
+    TemporalSeen {
+        view_proj: ig.math.Mat4.perspective(1.0, 1.5, 0.1, 100.0), eye: ig.math.vec3(0.0, 2.0, 0.0)
+        forward: ig.math.vec3(0.0, 0.0, -1.0), settings: Settings {}, switches: Switches {}
+    }
+}
+
+priv fn turned_by(angle: f32) -> ig.math.Vec3 { ig.math.vec3(ig.math.sin(angle), 0.0, -ig.math.cos(angle)) }
+
+test "the jitter covers the pixel and more phases go to a larger upscale" {
+    let output = Size { width: 1920, height: 1080 }
+    let n = jitter_phases(output, output)
+    assert n == 8 && jitter_phases(.{ width: 1286, height: 724 }, output) > n
+    assert jitter_phases(.{ width: 960, height: 540 }, output) == MOST_PHASES
+    let quadrants: [bool; 4] = [false; 4]
+    let mean = ig.math.vec2(0.0, 0.0)
+    for i in 0..n {
+        let s = pixel_jitter(i)
+        assert s.x >= -0.5 && s.x < 0.5 && s.y >= -0.5 && s.y < 0.5
+        quadrants[(if s.x > 0.0 { 1u64 } else { 0 }) + (if s.y > 0.0 { 2 } else { 0 })] = true
+        mean = ig.math.vec2(mean.x + s.x / n.to_f32(), mean.y + s.y / n.to_f32())
+    }
+    for seen in quadrants { assert seen }
+    assert mean.x.abs() < 0.07 && mean.y.abs() < 0.07
+}
+
+test "a cut drops the resolved history and small moves keep it" {
+    let a = temporal_seen()
+    assert !a.cut(a)
+    assert !a.cut(.{ eye: ig.math.vec3(0.0, 2.0, -0.5), ..a })
+    assert a.cut(.{ eye: ig.math.vec3(0.0, 2.0, -(CUT_STEP_TEMPORAL + 0.1)), ..a })
+    assert a.cut(.{ forward: turned_by(CUT_TURN_TEMPORAL * 1.01), ..a })
+    assert a.cut(.{ settings: Settings { bloom: false }, ..a })
+    assert a.cut(.{ switches: Switches { shadow_cache: false }, ..a })
+    assert !a.cut(.{ settings: Settings { render_scale: 0.6 }, ..a })
+}
+
+priv fn seen_at(m: ig.math.Mat4, p: ig.math.Vec4) -> ig.math.Vec4 {
+    let c = vec4(m.row(0).dot(p), m.row(1).dot(p), m.row(2).dot(p), m.row(3).dot(p))
+    vec4(c.x / c.w, c.y / c.w, c.z / c.w, 1.0)
+}
+
+test "a still camera reprojects onto itself and a moved one where it saw the point" {
+    let projection = ig.math.Mat4.perspective(1.0, 1.5, 0.1, 100.0)
+    let from = ig.math.vec3(0.3, 1.0, 0.0)
+    let now = projection.mul(ig.math.Mat4.look_at(from, from.sub(ig.math.Vec3.Z), ig.math.Vec3.UP))
+    let before = projection.mul(ig.math.Mat4.look_at(ig.math.Vec3.UP, ig.math.vec3(0.0, 1.0, -1.0), ig.math.Vec3.UP))
+    let point = vec4(0.5, 1.2, -6.0, 1.0)
+    let here = seen_at(now, point)
+    let there = seen_at(before, point)
+    let carried = seen_at(reprojection(before, now), here)
+    assert xyz(carried).sub(xyz(there)).length() < 1e-5
+    assert xyz(seen_at(reprojection(now, now), here)).sub(xyz(here)).length() < 1e-6
+}
+
+test "a model moves from its own place only" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let m = MovedModels.new(mut core)
+        let body = MovedKey { model: 3, nth: 0 }
+        let twin = MovedKey { model: 3, nth: 1 }
+        m.begin()
+        m.skinned(body, 0, moved_at(0, 100, 0.0), true)
+        m.skinned(twin, 1, moved_at(100, 100, 5.0), true)
+        assert m.runs.is_empty()
+        // The twin is drawn first now, the other no longer.
+        m.begin()
+        m.skinned(twin, 0, moved_at(0, 100, 5.1), true)
+        m.skinned(.{ model: 4, nth: 0 }, 1, moved_at(100, 50, 0.0), true)
+        assert m.runs.len() == 1 && m.runs[0] == MovedRun {
+            slot: 0, now: .{ buffer: 0, first: 0 }, before: .{ buffer: 0, first: 100 }
+        }
+        // Too far to be the same one.
+        m.begin()
+        m.skinned(twin, 0, moved_at(0, 100, 5.1 + MOST_MOVE + 0.1), true)
+        assert m.runs.is_empty()
+        m.begin()
+        m.forget()
+        m.begin()
+        m.skinned(twin, 0, moved_at(0, 100, 5.1), true)
+        assert m.runs.is_empty()
+        close_core(move core)
+    }
+}
+
+priv fn moved_at(first: u32, count: u32, x: f32) -> MovedSpan {
+    MovedSpan { place: .{ first }, count, at: ig.math.vec3(x, 0.0, 0.0) }
+}
+
+test "clouds are marched whole after a cut and carried over small changes" {
+    let a = CloudsSeen {
+        view_proj: ig.math.Mat4 {}, eye: ig.math.vec3(0.0, 2.0, 0.0), forward: ig.math.vec3(0.0, 0.0, -1.0)
+        clouds: vec4(0.4, 1000.0, 1.0 / 1100.0, 0.4), sun: ig.math.Vec3.UP, flash: 0.0
+    }
+    assert !a.cut(a)
+    assert !a.cut(.{ forward: turned_by(CUT_TURN * 0.5), eye: ig.math.vec3(0.5, 2.0, 0.0), ..a })
+    assert !a.cut(.{ clouds: vec4(0.41, a.clouds.y, a.clouds.z, 0.2), ..a })
+    assert a.cut(.{ forward: turned_by(CUT_TURN * 1.5), ..a })
+    assert a.cut(.{ eye: ig.math.vec3(0.0, 2.0, CUT_STEP * 2.0), ..a })
+    assert a.cut(.{ clouds: vec4(0.4, 1200.0, a.clouds.z, 0.4), ..a })
+    assert a.cut(.{ sun: ig.math.vec3(ig.math.sin(CUT_SUN) * 2.0, 1.0, 0.0).normalize_or_zero(), ..a })
+    assert a.cut(.{ flash: 1.0, ..a })
+    // Over a cycle every pixel of a square of four is marched once.
+    let marched: [u32; 4] = [0; 4]
+    for phase in CLOUD_ORDER { marched[phase.to_u64()] += 1 }
+    for n in marched { assert n == 1 }
+}
+
+test "a uniform panorama lights every direction equally" {
+    let pixel: u32 = 17 << 27 | 256 << 18 | 128 << 9 | 32
+    let sh = panorama_harmonics(.{ width: 1, height: 1 }, [pixel])
+    assert (sh[0].x - 0.25).abs() < 0.005 && (sh[0].y - 1.0).abs() < 0.005 && (sh[0].z - 2.0).abs() < 0.005
+    for band in sh[1..] { assert xyz(band).length() < 0.01 }
+}
+
+test "the shaders have the ground's shape" {
+    let land = provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        std.sys.Fs.read_text("../crates/render/src/shaders/land.wgsl")?
+    }
+    assert land.contains("const LAND_TEXEL: f32 = ${LAND_TEXEL};")
+    assert land.contains("const LAND_NEAR: i32 = ${NEAR_LEVELS};")
+    assert land.contains("const LAND_LEVELS: i32 = ${LAND_LEVELS};")
+    assert land.contains("const LAND_NEAR_SIDE: f32 = ${NEAR_SIDE}.0;")
+    assert land.contains("const LAND_FAR_SIDE: f32 = ${FAR_SIDE}.0;")
+    assert ig.gpu.Packed.size<LandSample>() == 16
+}
+
+/// Fills a window 256 texels a side round `at` within `budget` a frame: the frames that took, and the texels baked.
+priv fn fill_window(mut baked: LandRect, x: f32, z: f32, budget: i64) -> (u64, i64) needs { std.r#test.Asserts } {
+    let window = land_window(x, z, 256)
+    let frames: u64 = 0
+    let drawn: i64 = 0
+    while baked != window {
+        let left = budget
+        let work: Vec<LandWork> = []
+        advance_land(mut baked, window, mut left, 0, mut work)
+        assert !work.is_empty()
+        let area: i64 = 0
+        for w in work {
+            area += w.rect.width().to_i64() * w.rect.depth().to_i64()
+            assert baked.meet(w.rect) == w.rect
+        }
+        assert area == budget - left
+        drawn += area
+        frames += 1
+    }
+    (frames, drawn)
+}
+
+/// Every texel of a window is baked once as it fills, and only what a move uncovers after.
+test "a window of the ground bakes each texel once" {
+    let baked = LandRect {}
+    assert fill_window(mut baked, 0.0, 0.0, 10000) == (7, 256 * 256)
+    assert fill_window(mut baked, 0.0, 0.0, 10000) == (0, 0)
+    assert fill_window(mut baked, 40.0, 0.0, 10000) == (1, 32 * 256)
+    // Two strips, their corner once.
+    assert fill_window(mut baked, 70.0, -33.0, 100000).1 == 32 * 256 + 32 * 224
+    // A cut starts again.
+    assert fill_window(mut baked, 9000.0, 0.0, 100000) == (1, 256 * 256)
+}
+
+test "the weather, what is overhead of it and its storms are the Rust's" {
+    let r = Lcg { state: 88 }
+    let weathers = ig.math.Fnv64 {}
+    let shelters = ig.math.Fnv64 {}
+    let storms = ig.math.Fnv64 {}
+    for k in 0..200 {
+        let rain = r.signed() * 1.5
+        let snow = r.signed() * 1.5
+        let wetness = r.signed() * 2.0
+        let cover = if k % 9 == 0 { std.f32.INFINITY } else { r.unit() }
+        let w = Weather { rain, snow, wetness, cover, flash: r.unit() * 1.2 }.clamped()
+        for v in [w.rain, w.snow, w.wetness, w.cover, w.flash] { weathers.write_f32(v) }
+        let (streaks, flakes) = w.counts()
+        weathers.write_u32(streaks)
+        weathers.write_u32(flakes)
+        weathers.write([if w.sheltered() { 1u8 } else { 0u8 }])
+        let eye = r.vec3(300.0)
+        let shelter = Shelter.around(eye, 256u32 << (k % 4).to_u32())
+        write_floats(mut shelters, [shelter.view_proj])
+        write_floats(mut shelters, shelter.planes())
+        write_floats(mut storms, storm_rows(oracle_storm(mut r, k)))
+    }
+    std.r#test.assert_eq("weathers", weathers.hash, 0xd1446be1bc3d5e56)
+    std.r#test.assert_eq("shelters", shelters.hash, 0xf4f01de3cfc3f2d1)
+    std.r#test.assert_eq("storms", storms.hash, 0x0a8c3c3c86dfa6e6)
+}
+
+priv fn oracle_storm(mut r: Lcg, k: u64) -> Storm {
+    let centre = ig.math.vec2(r.signed() * 3000.0, r.signed() * 3000.0)
+    let base = r.unit() * 900.0
+    let thickness = r.unit() * 900.0
+    let reach = r.signed() * 300.0 + 200.0
+    let hole = r.signed() * 300.0
+    let edge = r.unit() * 90.0
+    let relief = r.unit() - 0.2
+    let size = r.unit() * 600.0
+    let albedo = r.vec3(1.0)
+    let under = r.vec3(1.0)
+    let spin = r.signed()
+    let rain = r.signed() * 1.5
+    let above = r.vec3(1.0)
+    let heart = r.signed()
+    let sink = r.signed()
+    let heart_dark = r.signed() * 1.5
+    let glows: [Glow; 4] = [Glow {}; 4]
+    for i in 0..4 {
+        let at = ig.math.vec2(r.signed() * 500.0, r.signed() * 500.0)
+        let radius = r.signed() * 300.0
+        glows[i] = Glow { at, radius, intensity: r.signed() }
+    }
+    Storm {
+        centre, base, thickness, reach, hole: if k % 11 == 0 { reach } else { hole }, edge, relief, size, albedo, under
+        spin, rain, above, heart, sink, heart_dark, glows
+    }
+}
+
+test "what a frame takes from the one before it, and where it samples its pixels, are the Rust's" {
+    let r = Lcg { state: 5150 }
+    let cuts = ig.math.Fnv64 {}
+    let jitters = ig.math.Fnv64 {}
+    let temporal = TemporalSeen { eye: ig.math.Vec3.ZERO, view_proj: ig.math.Mat4 {}, ..temporal_seen() }
+    let clouds = CloudsSeen {
+        view_proj: ig.math.Mat4 {}, eye: ig.math.Vec3.ZERO, forward: temporal.forward, clouds: vec4(0.4, 1000.0, 0.001, 0.4)
+        sun: ig.math.Vec3.UP, flash: 0.0
+    }
+    for _ in 0..3000 {
+        let eye = r.vec3(3.0)
+        let turn = r.signed()
+        let forward = ig.math.vec3(turn, r.signed(), -1.0).normalize_or_zero()
+        let kind = r.next() >> 28
+        let settings = Settings { bloom: kind != 3, render_scale: 0.5 + r.unit() * 0.5 }
+        let next = TemporalSeen { eye, forward, settings, ..temporal }
+        cuts.write([if temporal.cut(next) { 1u8 } else { 0u8 }])
+        temporal = next
+        let coverage = 0.4 + r.unit() * 0.03
+        let cover = vec4(coverage, if kind == 1 { 1200.0 } else { 1000.0 }, 0.001, r.unit())
+        let sun = ig.math.vec3(r.signed() * 0.02, 1.0, 0.0).normalize_or_zero()
+        let seen = CloudsSeen {
+            view_proj: ig.math.Mat4 {}, eye, forward: ig.math.vec3(r.signed() * 0.3, 0.0, -1.0).normalize_or_zero()
+            clouds: cover, sun, flash: if kind == 2 { 1.0 } else { 0.0 }
+        }
+        cuts.write([if clouds.cut(seen) { 1u8 } else { 0u8 }])
+        clouds = seen
+        let width = 640 + (r.next() >> 21)
+        let output = Size { width, height: 360 + (r.next() >> 21) }
+        let across = output.width / 2 + (r.next() >> 23)
+        let phases = jitter_phases(.{ width: across, height: output.height / 2 + (r.next() >> 23) }, output)
+        jitters.write_u32(phases)
+        let jitter = pixel_jitter((r.next() >> 20) % phases)
+        jitters.write_f32(jitter.x)
+        jitters.write_f32(jitter.y)
+    }
+    std.r#test.assert_eq("cuts", cuts.hash, 0x775b4d0ff73c1d97)
+    std.r#test.assert_eq("jitters", jitters.hash, 0x3eca1135196f47d5)
+}

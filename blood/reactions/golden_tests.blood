@@ -1,0 +1,432 @@
+/// The same stories as `oracle/reactions`, which plays them on the Rust engine and prints a line of hashes for
+/// each (`golden.txt`): of the world's state after every tick, of its snapshots, of the signals raised, and of
+/// what was asked of it (influence, what lies underfoot, sight, statuses worked out).
+namespace ig.reactions
+
+priv const GAME_RULES: str = "../../shinobi-society/data/elements/rules.json"
+
+@derive(ig.kernel.Columns)
+priv struct Elemental { elements: State }
+
+/// Ground in three-metre patches: void, two lakes, platforms over a floor, seeps, steps and bare ground.
+@derive(Copy)
+priv struct Land { seed: u64, lake: Ref, pond: Ref, seep: Ref, bare: Ref }
+
+@inline priv fn patch_of(v: f32) -> u64 { (v / 3.0).floor().to_i32().to_u32().to_u64() }
+priv fn land_patch(l: Land, x: f32, z: f32) -> u64 { ig.math.keyed([l.seed, patch_of(x), patch_of(z)]) % 12 }
+priv fn is_plain(patch: u64, bare: bool) -> bool {
+    match patch { 0 | 7 => true, 1 | 2 | 3 | 5 => false, _ => bare }
+}
+
+impl Host for Land {
+    fn ground(l: Land, x: f32, z: f32, top: f32) -> Option<Ground> {
+        let patch = land_patch(l, x, z)
+        let g = match patch {
+            0 => return .None,
+            1 | 2 => Ground { height: -0.25, base: l.lake, basin: 3 },
+            3 => Ground { height: -0.5, base: l.pond, basin: 7 },
+            5 => Ground { height: 0.0, base: l.seep },
+            6 => Ground { height: 0.5, base: l.bare },
+            7 => Ground { height: 0.125 },
+            _ => if patch == 4 && top >= 2.0 { Ground { height: 2.0 } } else { Ground { height: 0.0, base: l.bare } },
+        }
+        if g.height <= top { .Some(g) } else { .None }
+    }
+    fn plain(l: Land, defs: Defs, low: ig.math.Vec2, high: ig.math.Vec2) -> bool {
+        let same = patch_of(low.x) == patch_of(high.x) && patch_of(low.y) == patch_of(high.y)
+        same && is_plain(land_patch(l, low.x, low.y), l.bare.is_none() || defs.is_bare(l.bare))
+    }
+}
+
+priv fn one_in(mut r: ig.math.Rng, n: u32) -> bool { r.below(n) == 0 }
+priv fn index_in(mut r: ig.math.Rng, n: u64) -> u64 { r.below(n.to_u32()).to_u64() }
+priv fn picked(mut r: ig.math.Rng, of: Vec<u64>) -> Ref {
+    if of.len() == 0 || one_in(mut r, 3) { return NO_REF }
+    Ref.to(of[index_in(mut r, of.len())])
+}
+priv fn drawn_effects(mut r: ig.math.Rng) -> Effects {
+    let harm = r.range(0.0, 50.0)
+    let move_scale = r.unit()
+    Effects { harm, move_scale, traction: r.unit() }
+}
+priv fn unnamed<T: ig.kernel.Pod + Copy>(def: T) -> Named<T> {
+    Named<T> { name: "", def: ig.kernel.Pod.own(def), look: .Null }
+}
+priv fn upto(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+/// What layer each material of a drawn table is for.
+priv struct Kinds { airs: Vec<u64>, surfaces: Vec<u64>, grounds: Vec<u64>, bares: Vec<u64> }
+
+priv fn kinds_of(materials: Vec<Named<Material>>) -> Kinds {
+    let k = Kinds { airs: [], surfaces: [], grounds: [], bares: [] }
+    for i in 0..materials.len() {
+        let def = materials[i].def
+        if def.layer == AIR {
+            k.airs.push(i)
+        } else {
+            k.surfaces.push(i)
+            if def.bare != 0 { k.bares.push(i) } else { k.grounds.push(i) }
+        }
+    }
+    k
+}
+
+priv fn drawn_layers(mut r: ig.math.Rng, count: u64) -> Vec<Named<Material>> {
+    let out: Vec<Named<Material>> = []
+    for _ in 0..count {
+        let air = one_in(mut r, 3)
+        let bare = one_in(mut r, 5) && !air
+        out.push(unnamed(Material { layer: if air { AIR } else { GROUND }, bare: if bare { 1 } else { 0 } }))
+    }
+    out
+}
+
+priv fn draw_materials(mut r: ig.math.Rng, stimuli: Vec<u64>, kinds: Kinds, mut out: Vec<Named<Material>>) {
+    for i in 0..out.len() {
+        let m = out[i].def
+        m.contact = picked(mut r, stimuli)
+        m.tags = 1 << r.below(4)
+        m.effects = drawn_effects(mut r)
+        if m.bare == 0 {
+            let long: u32 = [1u32, 40, 90, 300][index_in(mut r, 4)]
+            m.duration_ticks = if long == 1 { 0 } else { 1 + r.below(long) }
+            m.decays_to = if m.layer == AIR { picked(mut r, kinds.airs) } else { picked(mut r, kinds.grounds) }
+            if m.layer == GROUND { m.leaves = picked(mut r, kinds.airs) }
+            if one_in(mut r, 2) { m.emit = picked(mut r, stimuli) }
+            m.emit_every = 1 + r.below(12)
+            m.emit_chance = if one_in(mut r, 2) { 1.0 } else { r.unit() }
+            if m.duration_ticks > 0 && one_in(mut r, 3) { m.emit_for = 1 + r.below(20) }
+        }
+        out[i].def = m
+    }
+}
+
+priv fn drawn_status(mut r: ig.math.Rng, stimuli: Vec<u64>) -> Status {
+    let duration_ticks = r.below(200)
+    let emit = picked(mut r, stimuli)
+    let s = Status { duration_ticks, emit, tags: 1 << r.below(4) }
+    s.emit_every = 1 + r.below(20)
+    if one_in(mut r, 3) { s.emit_for = 1 + r.below(60) }
+    s.effects = drawn_effects(mut r)
+    s
+}
+
+priv fn drawn_outcomes(mut r: ig.math.Rng, stimuli: Vec<u64>, mut rule: Rule) {
+    if one_in(mut r, 3) { rule.duration_ticks = 1 + r.below(100) }
+    if one_in(mut r, 4) { rule.emit = picked(mut r, stimuli) }
+    rule.radius = r.range(0.0, 1.5)
+    if one_in(mut r, 4) { rule.signal = Ref { raw: 1 + r.below(4) } }
+    rule.magnitude = r.unit()
+}
+
+priv fn drawn_field_rule(mut r: ig.math.Rng, stimuli: Vec<u64>, kinds: Kinds) -> Rule {
+    let when = r.below(stimuli.len().to_u32())
+    let air = one_in(mut r, 3)
+    let rule = Rule { when, scope: if air { AIR } else { GROUND } }
+    rule.on_kind = [ONE, ONE, NOTHING, ANYTHING][index_in(mut r, 4)]
+    if rule.on_kind == ONE {
+        let on = if air { kinds.airs.clone() } else { kinds.surfaces.clone() }
+        if on.len() == 0 {
+            rule.on_kind = NOTHING
+        } else {
+            rule.on = Ref.to(on[index_in(mut r, on.len())])
+            rule.flood = if one_in(mut r, 3) { 1 } else { 0 }
+        }
+    }
+    match r.below(4) {
+        0 => rule.clear = 1,
+        1 | 2 => rule.becomes = if air { picked(mut r, kinds.airs) } else { picked(mut r, kinds.grounds) },
+        _ => (),
+    }
+    if !air && one_in(mut r, 3) { rule.air = picked(mut r, kinds.airs) }
+    drawn_outcomes(mut r, stimuli, mut rule)
+    rule
+}
+
+priv fn drawn_entity_rule(mut r: ig.math.Rng, stimuli: Vec<u64>, statuses: Vec<u64>) -> Rule {
+    let rule = Rule { when: r.below(stimuli.len().to_u32()), scope: ENTITY }
+    rule.on_kind = r.below(3)
+    if rule.on_kind == ONE { rule.on = Ref.to(index_in(mut r, statuses.len())) }
+    rule.add = picked(mut r, statuses)
+    rule.remove = picked(mut r, statuses)
+    rule.stop = if one_in(mut r, 4) { 1 } else { 0 }
+    drawn_outcomes(mut r, stimuli, mut rule)
+    rule
+}
+
+priv fn drawn_rules(mut r: ig.math.Rng) -> Rules {
+    let stimulus_count = 4 + r.below(5).to_u64()
+    let material_count = 4 + r.below(12).to_u64()
+    let status_count = 3 + r.below(6).to_u64()
+    let cell: f32 = [0.3f32, 0.5, 1.0, 1.7][index_in(mut r, 4)]
+    let cloud_height = r.range(0.6, 3.0)
+    let level_tolerance = r.range(0.2, 1.0)
+    let settings = Settings { cell, cloud_height, level_tolerance, chain_limit: r.below(120) }
+    let (all, afflictions) = (upto(stimulus_count), upto(status_count))
+    let materials = drawn_layers(mut r, material_count)
+    let kinds = kinds_of(materials)
+    let stimuli: Vec<Named<Stimulus>> = []
+    for _ in 0..stimulus_count {
+        let fallback = if one_in(mut r, 2) { picked(mut r, all) } else { NO_REF }
+        stimuli.push(unnamed(Stimulus { fallback }))
+    }
+    draw_materials(mut r, all, kinds, mut materials)
+    let statuses: Vec<Named<Status>> = []
+    for _ in 0..status_count { statuses.push(unnamed(drawn_status(mut r, all))) }
+    let rules: Vec<Rule> = []
+    for _ in 0..10 + r.below(30) { rules.push(drawn_field_rule(mut r, all, kinds)) }
+    for _ in 0..4 + r.below(14) { rules.push(drawn_entity_rule(mut r, all, afflictions)) }
+    Rules { name: "", settings, tags: [], stimuli, materials, statuses, signals: [], rules, game: .Null }
+}
+
+priv fn world_of(rules: Rules) -> ig.kernel.World<Elemental> {
+    let game: ig.kernel.Rules<Elemental, NoPress> = ig.kernel.Rules.new()
+    let w: ig.kernel.World<Elemental> = ig.kernel.World.new(game.layout())
+    rules.spawn(mut w) { mut s, settings => s.elements.begin_with(settings) }
+    w
+}
+
+/// Stories take no commands.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod)
+priv struct NoPress { buttons: u32 }
+
+priv fn apply_in<H: Host + Copy>(
+    mut w: ig.kernel.World<Elemental>, host: H, reactors: [Reactor], hits: [Application]
+) -> Vec<Signal> from {} {
+    let living = w.living()
+    let raised = w.state.elements.apply(Scene { tick: w.tick, host, reactors, living }, hits)
+    store(mut w) { mut s, mut births => s.elements.save(mut births) }
+    raised
+}
+
+priv fn step_in<H: Host + Copy>(
+    mut w: ig.kernel.World<Elemental>, host: H, reactors: [Reactor]
+) -> Vec<Signal> from {} {
+    let living = w.living()
+    let raised = w.state.elements.step(Scene { tick: w.tick, host, reactors, living })
+    store(mut w) { mut s, mut births => s.elements.save(mut births) }
+    raised
+}
+
+priv struct Hashes { state: ig.math.Fnv64, bytes: ig.math.Fnv64, signals: ig.math.Fnv64, asked: ig.math.Fnv64 }
+
+priv fn write_at(mut h: ig.math.Fnv64, at: ig.math.Vec3) { for axis in 0..3 { h.write_f32(at.axis(axis)) } }
+priv fn write_signals(mut h: ig.math.Fnv64, signals: Vec<Signal>) {
+    h.write_u32(signals.len().to_u32())
+    for s in signals {
+        h.write_u64(s.kind)
+        write_at(mut h, s.at)
+        h.write_f32(s.magnitude)
+        h.write_u64(s.source.raw)
+        h.write_u64(s.entity.raw)
+    }
+}
+priv fn write_statuses(mut h: ig.math.Fnv64, s: Statuses) {
+    for a in s.slots {
+        h.write_u64(a.source.raw)
+        h.write_u32(a.status.to_u32())
+        h.write_u32(a.ticks.to_u32())
+        h.write_u32(a.age)
+    }
+    h.write_u32(s.immune.to_u32())
+}
+
+@derive(Copy)
+priv struct Body { entity: ig.kernel.EntityId, at: ig.math.Vec3, half: ig.math.Vec3 }
+
+priv fn drawn_place(mut r: ig.math.Rng) -> ig.math.Vec3 {
+    let x = r.range(-12.0, 12.0)
+    let y: f32 = [0.0f32, 0.0, 0.1, 1.9][index_in(mut r, 4)]
+    ig.math.vec3(x, y, r.range(-12.0, 12.0))
+}
+
+priv fn drawn_body(mut w: ig.kernel.World<Elemental>, mut r: ig.math.Rng) -> Body {
+    let entity = w.spawn()
+    if !one_in(mut r, 8) {
+        let (some, others) = (r.below(256), r.below(256))
+        let _ = w.state.elements.statuses.insert(entity, Statuses { immune: (some & others).to_u64() })
+    }
+    let x = 0.15 + r.unit() * 1.2
+    let half = ig.math.vec3(x, 0.9, 0.15 + r.unit() * 1.2)
+    Body { entity, at: drawn_place(mut r), half }
+}
+
+/// Cells and floods set at random, as a game sets them itself.
+priv fn scatter(mut w: ig.kernel.World<Elemental>, mut r: ig.math.Rng, land: Land, kinds: Kinds) {
+    w.state.elements.load()
+    for _ in 0..12 {
+        let x = r.range(-12.0, 12.0)
+        let at = w.state.elements.field.coord(x, r.range(-12.0, 12.0))
+        let c = Cell { ground: picked(mut r, kinds.grounds).raw.to_u8() }
+        c.air = picked(mut r, kinds.airs).raw.to_u8()
+        c.height = [0i16, 0, -25, 50, 200][index_in(mut r, 5)]
+        if !one_in(mut r, 3) { c.ground_until = w.state.elements.field.until(1 + r.below(150)) }
+        if !one_in(mut r, 3) { c.air_until = w.state.elements.field.until(1 + r.below(150)) }
+        c.source = r.below(24)
+        w.state.elements.field.set(at, c)
+    }
+    let material = picked(mut r, kinds.grounds).raw.to_u8()
+    let until = w.state.elements.field.until(r.below(80))
+    let native = land.lake.raw.to_u8()
+    match r.below(4) {
+        0 => w.state.elements.field.drain(3),
+        1 => if material != 0 {
+            w.state.elements.field.set_flood(Flood { basin: 3, material, native, height: -25, until, source: 5 })
+        },
+        _ => (),
+    }
+    store(mut w) { mut s, mut births => s.elements.save(mut births) }
+}
+
+priv fn drawn_hits(mut r: ig.math.Rng, stimuli: u64, bodies: Vec<Body>) -> Vec<Application> {
+    let hits: Vec<Application> = []
+    for _ in 0..1 + r.below(3) {
+        let stimulus = index_in(mut r, stimuli)
+        let at = drawn_place(mut r)
+        let radius = r.range(0.0, 2.5)
+        let source = if one_in(mut r, 3) { ig.kernel.NOBODY } else { bodies[index_in(mut r, 16)].entity }
+        let field = !one_in(mut r, 6)
+        hits.push(Application { stimulus, at, radius, source, field, entities: !one_in(mut r, 6) })
+    }
+    hits
+}
+
+priv fn moved(mut b: Body, mut r: ig.math.Rng, land: Land) {
+    b.at.x = std.num.clamp(b.at.x + r.range(-0.4, 0.4), -12.0, 12.0)
+    b.at.z = std.num.clamp(b.at.z + r.range(-0.4, 0.4), -12.0, 12.0)
+    let floor: f32 = match Host.ground(land, b.at.x, b.at.z, 10.0) { .Some(g) => g.height, .None => 0.0 }
+    b.at.y = floor + b.half.y + if one_in(mut r, 10) { 1.5 } else { r.range(-0.2, 0.35) }
+}
+
+priv fn reactors_of(bodies: Vec<Body>) -> Vec<Reactor> {
+    [Reactor { entity: b.entity, bounds: ig.math.Aabb.from_center(b.at, b.half) } for b in bodies]
+}
+
+/// What is asked of a world, drawn with `r`.
+priv fn ask(e: State, mut r: ig.math.Rng, land: Land, bodies: Vec<Body>, stimuli: u64, mut h: ig.math.Fnv64) {
+    let tags: u32 = 1 << r.below(4)
+    let veil = e.field.veil(e.defs, tags)
+    let up = ig.math.vec3(0.0, 1.0, 0.0)
+    for _ in 0..3 {
+        let from = drawn_place(mut r).add(up)
+        let to = drawn_place(mut r).add(up)
+        let margin: f32 = [0.0f32, 0.5][index_in(mut r, 2)]
+        let sight = Sight { from, to, margin, depth: r.range(0.0, 2.0) }
+        h.write_u32(if e.field.blocks_line(e.defs, tags, sight) { 1 } else { 0 })
+        h.write_u32(if veil is .Some(v) && v.blocks_line(sight, e.field.now()) { 1 } else { 0 })
+    }
+    for b in reactors_of(bodies) {
+        let i = e.influence(land, b.entity, b.bounds)
+        h.write_f32(i.effects.harm)
+        h.write_f32(i.effects.move_scale)
+        h.write_f32(i.effects.traction)
+        h.write_u32(i.tags)
+        h.write_u32(i.ground.raw)
+        h.write_u32(i.air.raw)
+        let c = b.bounds.center()
+        if e.field.lying(land, e.field.coord(c.x, c.z), b.bounds.min.y, Window { below: 0.3, above: 0.6 }) is .Some(l) {
+            h.write_u32(l.material.raw)
+            h.write_u32(l.culprit)
+            h.write_f32(l.level)
+        }
+    }
+    let now = e.statuses.get(bodies[index_in(mut r, 16)].entity) ?? Statuses {}
+    if now.worst(e.defs) is .Some(worst) { h.write_u64(worst.source.raw) }
+    let first = index_in(mut r, stimuli)
+    write_statuses(mut h, e.defs.statuses_from([first, index_in(mut r, stimuli)], now))
+}
+
+priv fn story(rules: Rules, land: Land, mut r: ig.math.Rng, ticks: u64) -> str {
+    let w = world_of(rules)
+    let fresh = ig.math.Fnv64 {}
+    let h = Hashes { state: fresh, bytes: fresh, signals: fresh, asked: fresh }
+    let (stimuli, kinds) = (rules.stimuli.len(), kinds_of(rules.materials))
+    let bodies: Vec<Body> = []
+    for _ in 0..16 { bodies.push(drawn_body(mut w, mut r)) }
+    let early: Vec<u8> = []
+    for tick in 0..ticks {
+        for i in 0..16 { moved(mut bodies[i], mut r, land) }
+        if one_in(mut r, 40) {
+            let k = index_in(mut r, 16)
+            let _ = w.despawn(bodies[k].entity)
+            bodies[k] = drawn_body(mut w, mut r)
+        }
+        let reactors = reactors_of(bodies)
+        if tick % 16 == 3 { scatter(mut w, mut r, land, kinds) }
+        if one_in(mut r, 5) {
+            let hits = drawn_hits(mut r, stimuli, bodies)
+            write_signals(mut h.signals, apply_in(mut w, land, reactors, hits))
+        }
+        let raised = step_in(mut w, land, reactors)
+        write_signals(mut h.signals, raised)
+        write_signals(mut h.signals, merge(raised, 1.0))
+        h.state.write_u64(w.hash().raw)
+        ask(w.state.elements, mut r, land, bodies, stimuli, mut h.asked)
+        if tick % 20 == 0 { h.bytes.write(w.snapshot()) }
+        if tick == ticks / 2 { early = w.snapshot() }
+        if tick == ticks * 3 / 4 { w.rewind(early, { id => id.raw % 3 == 1 }) ?? () }
+        w.tick += 1
+    }
+    std.text.join([ig.kernel.hex16(x) for x in [h.state.hash, h.bytes.hash, h.signals.hash, h.asked.hash]], " ")
+}
+
+priv fn told(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("oracle/reactions/golden.txt")?.lines() {
+        if line.starts_with("$name ") { return line[name.len() + 1..].clone() }
+    }
+    "no such story"
+}
+
+priv fn ref_of(rules: Rules, name: str) -> Ref { match rules.material(name) { .Some(m) => Ref.to(m), .None => NO_REF } }
+
+priv fn game_land(rules: Rules) -> Land {
+    let water = ref_of(rules, "water")
+    Land { seed: 5, lake: water, pond: water, seep: ref_of(rules, "oil"), bare: ref_of(rules, "grass") }
+}
+
+/// Those of random elements on random ground, numbered `from` up to `to`, that go otherwise than in the Rust engine.
+priv fn astray(from: u64, to: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let wrong: Vec<u64> = []
+    for seed in from..to {
+        let r = ig.math.Rng.seeded(1000 + seed)
+        let rules = drawn_rules(mut r)
+        let kinds = kinds_of(rules.materials)
+        let lake = picked(mut r, kinds.grounds)
+        let pond = picked(mut r, kinds.grounds)
+        let seep = picked(mut r, kinds.grounds)
+        let land = Land { seed, lake, pond, seep, bare: picked(mut r, kinds.bares) }
+        let ticks: u64 = if seed == 2 || seed == 36 { 100 } else { 240 } // the fields of these two grow without end
+        if story(rules, land, mut r, ticks) != told("drawn$seed")? { wrong.push(seed) }
+    }
+    wrong
+}
+
+test "random elements on random ground go as in the Rust engine, the first eight" {
+    provide { std.sys.SystemFs } { assert astray(0, 8)? == [] }
+}
+
+test "random elements on random ground go as in the Rust engine, the second eight" {
+    provide { std.sys.SystemFs } { assert astray(8, 16)? == [] }
+}
+
+test "random elements on random ground go as in the Rust engine, the third eight" {
+    provide { std.sys.SystemFs } { assert astray(16, 24)? == [] }
+}
+
+test "random elements on random ground go as in the Rust engine, the fourth eight" {
+    provide { std.sys.SystemFs } { assert astray(24, 32)? == [] }
+}
+
+test "random elements on random ground go as in the Rust engine, the fifth eight" {
+    provide { std.sys.SystemFs } { assert astray(32, 40)? == [] }
+}
+
+test "the game's own elements go as in the Rust engine" {
+    provide { std.sys.SystemFs } {
+        let rules = Rules.parse(std.sys.Fs.read_text(GAME_RULES)?)?
+        for seed in 0..4 {
+            let r = ig.math.Rng.seeded(seed)
+            assert story(rules, game_land(rules), mut r, 600) == told("game$seed")?
+        }
+    }
+}

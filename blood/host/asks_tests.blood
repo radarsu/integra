@@ -1,0 +1,182 @@
+/// What a player asks once (`ig.kernel.Ask`), from a client's prediction to the tick that carries it out, however the
+/// commands it rides fare on the way.
+namespace ig.host
+
+/// A square with two players of records of their own.
+struct Pair {
+    game: ig.kernel.Game<ig.toy.Toy, ig.toy.Press>, a: Authority<ig.toy.Toy, ig.toy.Press>, giver: ig.kernel.ActorId,
+    taker: ig.kernel.ActorId
+}
+
+priv fn eight_bytes(n: u64) -> ig.kernel.Record {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(n)
+    ig.kernel.Record { bytes }
+}
+
+priv fn pair() -> Pair fails { ig.kernel.Unordered, ig.kernel.BadStart } {
+    let game = ig.toy.toy()?
+    let a = Authority.new(game, game.start(.None, 0)?)
+    let giver = a.join(ig.kernel.Join { identity: 11, record: eight_bytes(5) })
+    let taker = a.join(ig.kernel.Join { identity: 12, record: eight_bytes(0) })
+    let _ = a.step(game)
+    Pair { game, a, giver, taker }
+}
+
+priv fn gift(serial: u32, to: ig.kernel.ActorId, presses: u64) -> ig.kernel.Asked {
+    ig.kernel.Asked.new(serial, ig.toy.Gift { to: to.raw, presses })
+}
+
+fn Pair.submit(mut p: Pair, seq: u32, move asks: Vec<ig.kernel.Asked>) {
+    p.a.submit(p.game, p.giver, seq, ig.kernel.Sent<ig.toy.Press> { command: ig.toy.Press {}, asks }, 0.0)
+}
+
+/// The numbers of the asks the next tick carries out.
+fn Pair.step(mut p: Pair) -> Vec<u32> { [one.ask.serial for one in p.a.step(p.game).asks] }
+
+/// The presses each of the two has.
+priv fn Pair.held(p: Pair) -> (u64, u64) {
+    (p.a.world.state.state.get().presses.of[0], p.a.world.state.state.get().presses.of[1])
+}
+
+priv fn Pair.asked(p: Pair) -> Option<u32> { match p.a.state(p.giver) { .Some(s) => .Some(s.asked), .None => .None } }
+
+test "an ask is carried out once, however often it comes" {
+    let p = pair()?
+    p.submit(1, [gift(1, p.taker, 2)])
+    assert p.step() == [1u32] && p.held() == (3u64, 2u64) && p.asked() == .Some(1u32)
+    // The next command carries it again (the client had not heard yet), and then none comes and the last is repeated.
+    p.submit(2, [gift(1, p.taker, 2)])
+    for _ in 0u32..4 { assert p.step().is_empty() }
+    assert p.held() == (3u64, 2u64)
+}
+
+test "a backlog folded away keeps every ask, in order" {
+    let p = pair()?
+    for seq in 1u32..MAX_QUEUE.to_u32() + 2 {
+        p.submit(seq, if seq % 5 == 0 { [gift(seq / 5, p.taker, 1)] } else { [] })
+    }
+    let serials: Vec<u32> = []
+    for _ in 0..KEEP_AFTER_COLLAPSE { serials.append_move(p.step()) }
+    assert serials == [1u32, 2, 3] && p.held() == (2u64, 3u64) // None lost with the commands dropped, none twice.
+}
+
+test "what is no ask, or nobody's, does nothing and is taken" {
+    let p = pair()?
+    let (garbled, unknown) = (gift(1, p.taker, 1), gift(2, p.taker, 1))
+    garbled.body = [0xff, 0xff, 0xff]
+    unknown.kind = 7
+    p.submit(1, [garbled, unknown])
+    let _ = p.step()
+    assert p.asked() == .Some(2u32) // Taken, so the client stops sending them; and not answered.
+    assert p.a.world.signals.is_empty() && p.held() == (5u64, 0u64)
+}
+
+test "an answer is for whoever asked alone" {
+    let p = pair()?
+    p.submit(1, [gift(1, p.taker, 1)])
+    let _ = p.step()
+    let kinds = p.game.rules.signal_kinds()
+    let heard: Vec<u64> = []
+    for actor in [p.giver, p.taker] {
+        let own = p.a.world.signals.clone()
+        own.own_to(kinds, ig.toy.avatar_of(p.a.world, actor) ?? ig.kernel.NOBODY)
+        heard.push(own.len())
+    }
+    assert heard == [1u64, 0]
+    let answers = p.a.world.signals.answers<ig.toy.Gift, ig.toy.NotGiven>()
+    assert answers.len() == 1 && ig.toy.avatar_of(p.a.world, p.giver) == .Some(answers[0].0) && answers[0].1.is_ok()
+}
+
+/// A client and its server. Of its messages those `lost` says, by the number of their command, never arrive; the
+/// states made for it all do, two ticks later.
+priv struct Pairing {
+    p: Pair
+    client: ig.client.Predictor<ig.toy.Toy, ig.toy.Press>
+    replication: ig.kernel.Replication
+    viewers: Vec<ig.kernel.Viewer>
+    states: std.VecDeque<ig.protocol.StateMsg>
+    carried_out: Vec<u32> = []
+}
+
+priv fn paired() -> Pairing fails { ig.kernel.Unordered, ig.kernel.BadStart, ig.kernel.SnapshotError } {
+    let p = pair()?
+    let (client, replication) = (ig.client.Predictor.new(p.game, p.giver), ig.kernel.Replication.new(p.game))
+    let viewers: Vec<ig.kernel.Viewer> = [ig.kernel.Viewer.new(p.giver)]
+    let link = Pairing { p, client, replication, viewers, states: std.VecDeque.new() }
+    for _ in 0u32..4 { link.tick({ _ => false })? }
+    link
+}
+
+priv fn Pairing.tick(mut l: Pairing, lost: u32 -> bool) fails { ig.kernel.SnapshotError } {
+    if l.client.local_tick(
+        l.p.game, ig.toy.Press {}, { => 0.0 }
+    ) is .Some(sent) && sent is .Input { seq, command, .. } && !lost(seq) {
+        l.p.a.submit(l.p.game, l.p.giver, seq, command.clone(), 0.0)
+    }
+    l.carried_out.append_move(l.p.step())
+    let w = l.p.a.world.replica()
+    w.signals = l.p.a.world.signals.clone()
+    let batch = w.signals.clone()
+    provide { std.tasks.Tasks.Deterministic } {
+        l.replication.build(l.p.game, ig.kernel.Everything<ig.toy.Toy> {}, mut w, mut l.viewers, [batch])
+    }
+    let Some(s) = l.p.a.state(l.p.giver) else { return }
+    l.states.push_back(ig.protocol.StateMsg {
+        ack: s.acked, asked: s.asked, queued: s.queued, buffered_ms: 1.0, snapshot: l.viewers[0].snapshot.clone(),
+        signals: l.viewers[0].signals.clone(),
+    })
+    if l.states.len() > 2 && l.states.pop_front() is .Some(state) {
+        let _ = l.client.on_state(l.p.game, state, ig.kernel.Nodes.new(), { => 0.0 })?
+    }
+}
+
+priv fn Pairing.last(l: Pairing) -> Option<ig.client.Answer<ig.toy.NotGiven>> {
+    l.client.asks.last<ig.toy.Gift, ig.toy.NotGiven>()
+}
+priv fn Pairing.refused(l: Pairing) -> Option<ig.toy.NotGiven> { l.client.asks.refused<ig.toy.Gift, ig.toy.NotGiven>() }
+
+test "an ask is predicted at once and settled by the server" {
+    let l = paired()?
+    let serial = l.client.ask(ig.toy.Gift { to: l.p.taker.raw, presses: 2 })
+    assert l.last() == .Some(ig.client.Answer<ig.toy.NotGiven> { serial, outcome: .Unknown, settled: false })
+    l.tick({ _ => false })?
+    assert l.last() == .Some(ig.client.Answer<ig.toy.NotGiven> { serial, outcome: .Done, settled: false })
+        && l.client.asks.is_pending<ig.toy.Gift>()
+    for _ in 0u32..4 { l.tick({ _ => false })? }
+    assert l.last() == .Some(ig.client.Answer<ig.toy.NotGiven> { serial, outcome: .Done, settled: true })
+        && l.client.asks.unsettled() == 0
+    // Refused, with the reason itself; a refusal counts once the server said it.
+    let second = l.client.ask(ig.toy.Gift { to: l.p.taker.raw, presses: 9 })
+    l.tick({ _ => false })?
+    assert l.last() == .Some(ig.client.Answer<ig.toy.NotGiven> {
+        serial: second, outcome: .Refused(.TooFew { has: 3 }), settled: false
+    })
+    assert l.refused() is .None
+    for _ in 0u32..4 { l.tick({ _ => false })? }
+    assert l.refused() == .Some(ig.toy.NotGiven.TooFew { has: 3 })
+    l.client.asks.forget<ig.toy.Gift>()
+    assert l.last() is .None
+}
+
+/// Half the commands, scattered.
+priv fn half_lost(seq: u32) -> bool {
+    let random = ig.kernel.Random.seeded(seq.to_u64())
+    random.below(2) == 0
+}
+
+test "an ask whose command is lost goes with the next, and in order" {
+    let l = paired()?
+    for _ in 0u32..12 {
+        // Whether the giver has any left to give is its answer's business, not the link's.
+        let _ = l.client.ask(ig.toy.Gift { to: l.p.taker.raw, presses: 1 })
+        l.tick({ seq => half_lost(seq) })?
+    }
+    assert l.carried_out.len() < 12
+    for _ in 0u32..120 { l.tick({ seq => half_lost(seq) })? }
+    // Each once, in the order asked.
+    assert l.carried_out == [serial for serial in 1u32..13] && l.client.asks.unsettled() == 0
+    let .Some(last) = l.last() else { assert false; return }
+    // Five were given.
+    assert last.settled && last.outcome == ig.client.Outcome.Refused(ig.toy.NotGiven.TooFew { has: 0 })
+}

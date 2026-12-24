@@ -367,21 +367,21 @@ impl<G: Toolkit> Server<G> {
     }
 }
 
-/// The asks `value` says (`{ "<actor>": [{ "<kind's name>": <the ask> }] }`; null: none), each
-/// actor's numbered from 1.
+/// The asks `value` says (`{ "<actor>": [{ "<kind's name>": <the ask> }] }`; null: none), numbered
+/// from 1 through all of them: an answer says an ask's number and not who made it ([`answered`]).
 fn asks(schema: &Schema, value: &Value) -> Result<Vec<(ActorId, Asked)>, String> {
     let mut asks = Vec::new();
     for (actor, made) in value.as_object().into_iter().flatten() {
         let actor = ActorId(actor.parse().map_err(|_| format!("`{actor}` is not an actor id"))?);
         let made = made.as_array().ok_or("`asks` holds a list for each actor")?;
-        for (at, ask) in made.iter().enumerate() {
+        for ask in made {
             let one = ask.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next());
             let (name, ask) = one.ok_or_else(|| format!("an ask is `{{ \"<name>\": … }}`, not {ask}"))?;
             let kind = schema.asks().iter().find(|k| k.name == name).ok_or_else(|| {
                 let names: Vec<&str> = schema.asks().iter().map(|k| k.name).collect();
                 format!("no ask `{name}` (asks: {})", names.join(", "))
             })?;
-            asks.push((actor, kind.parse(at as u32 + 1, ask)?));
+            asks.push((actor, kind.parse(asks.len() as u32 + 1, ask)?));
         }
     }
     Ok(asks)
@@ -400,4 +400,27 @@ fn answered(world: &World, ask: &ActorAsk) -> Value {
 
 fn strings(value: &Value) -> Vec<String> {
     value.as_array().map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use integra_toy::Toy;
+
+    #[test]
+    fn what_two_players_ask_in_one_tick_is_answered_each_their_own() {
+        let mut server = Server::<Toy> { sessions: BTreeMap::new(), next_session: 1, snapshots: Vec::new() };
+        let session = server.call("open", &json!({})).expect("opened")["session"].clone();
+        for actor in [1, 2] {
+            server.call("join", &json!({ "session": session, "actor": actor, "identity": actor })).expect("joined");
+        }
+        server.call("step", &json!({ "session": session })).expect("stepped");
+        // The first has nothing to give; the second gives to nobody there is.
+        let asks = json!({ "1": [{ "toy.Gift": { "to": 1, "presses": 5 } }], "2": [{ "toy.Gift": { "to": 9, "presses": 5 } }] });
+        let stepped = server.call("step", &json!({ "session": session, "asks": asks })).expect("stepped");
+        let answers = stepped["answers"].as_array().expect("answered");
+        assert_eq!(answers.len(), 2, "{stepped}");
+        assert!(answers[0].to_string().contains("TooFew"), "{stepped}");
+        assert!(answers[1].to_string().contains("Nobody"), "{stepped}");
+    }
 }

@@ -1,0 +1,343 @@
+/// Deterministic navigation over plain geometry: where an agent can go, and how it gets there. A host
+/// hands it its solids and ground through a [[Source]] and its walkers as [[Profile]]s, keeps one [[Mesh]]
+/// for as long as it likes, and keeps what an agent is doing in a [[Route]] of its own state.
+///
+/// ```text
+/// Source (hulls · ground runs · inputs of an area)
+///   └► tile (a square of columns, each column's floors: the tops of its runs, with the room over them)
+///        └► layer (per Profile: clearance · steps, drops, climbs, jumps · entrances · costs between them)
+///             └► Mesh: path (HPA* over entrances, refined in tiles, string-pulled) · raycast · nearest · floor
+///                  · flow · beacon └► Route (plain data: the next corners, the goal, when it was planned)
+///                  · Budget (expansions a tick) · avoid
+/// ```
+///
+/// **A layered grid, not a polygon mesh.** The world is cut into upright columns [[Config.cell]] across (a
+/// quarter metre: so a wall as thin as a town's, 0.3 m, always stands on a column's middle and a doorway is
+/// found to within an eighth of a metre). Every column's floors are the tops of the runs of solid on its
+/// middle line, with the room over each (Recast's spans, used directly as the graph's nodes instead of
+/// being traced into polygons): a house's storeys, a bridge over a road, a dug pit's floor and the ground
+/// round it are floors of the same columns. Solids that are boxes and quarter turns, ground that is a
+/// heightfield and matter that is voxels lose nothing to a grid that matches them, and a grid rebuilds a
+/// tile in a fixed number of steps of integer and basic float arithmetic, the same on every target.
+///
+/// **Tiles, rebuilt only where the world changed.** Columns come in square tiles [[Config.tile]] across. A
+/// tile is a pure function of the words its [[Source]] gives for its window ([[Source.inputs]]), and is
+/// known by their hash: the same words are the same tile, whichever world and tick they come from, and a
+/// wall wrecked builds the tiles it stood in again and no other. A world as a whole is known by its
+/// [[Source.epoch]]: under one, a tile found is not asked about again.
+///
+/// **What is kept is only a memo.** Asking a [[Mesh]] gives the same answers as building everything anew
+/// every time; it only saves the time. So it is never state: a server and each of its clients keep their
+/// own, and what of it is let go ([[MOST_TILES]], [[MOST_LAYERS]]: the least lately used first) shows in
+/// nothing but the time. Everything it works in it keeps as well: a question whose tiles are known
+/// allocates nothing.
+///
+/// **Deterministic.** Integer costs, integer line walks, heaps ordered by cost then node, basic float
+/// operations and `sqrt`: a server and every client walk the same paths.
+namespace ig.navigation
+
+/// How the world is cut into columns and tiles.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// A column's width, metres.
+    pub cell: f32 = 0.25
+    /// A tile's width, in columns (more than `reach`).
+    pub tile: u32 = 32
+    /// How many rings of columns clearance is counted out to: the widest profile it serves is `reach *
+    /// cell` either way.
+    pub reach: u32 = 5
+}
+
+/// How many columns past a tile's core its window reaches: clearance's reach and two more, so the
+/// clearance of the columns on either side of a tile's edge is the same counted from either tile.
+@inline pub fn Config.margin(c: Config) -> u32 { c.reach + 2 }
+
+/// The most tiles and layers a [[Mesh]] keeps from one question to the next. Enough for a whole
+/// battlefield's (some 900 tiles: its beacons read every one) with room for other partitions' walkers.
+pub const MOST_TILES: u64 = 1536
+pub const MOST_LAYERS: u64 = 2048
+/// How many epochs' tiles are kept found (a server's partitions, a client's predictions).
+priv const EPOCHS: u64 = 16
+
+/// No floor, no slot, no cost: none.
+priv const NOWHERE: u32 = 0xffff_ffff
+/// What a grid of slots holds where one was let go.
+priv const GONE: u32 = 0xffff_fffe
+
+/// A floor anywhere: its column and which of the column's floors, bottom up.
+@derive(Copy, Eq, Ord, Default, Show)
+priv struct Spot { i: i32, k: i32, n: u32 }
+
+/// One number for it.
+@inline
+priv fn key_of(s: Spot) -> u64 {
+    (s.i.to_u32() & 0xff_ffff).to_u64() << 40 | (s.k.to_u32() & 0xff_ffff).to_u64() << 16 | s.n.to_u64()
+}
+@inline
+priv fn spot_of(key: u64) -> Spot {
+    Spot { i: wide(key >> 40), k: wide(key >> 16), n: (key & 0xff).to_u32() }
+}
+/// The low 24 bits of `v`, a signed number.
+@inline priv fn wide(v: u64) -> i32 { ((v & 0xff_ffff).to_u32() << 8).cast_signed() >> 8 }
+
+/// The spot window floor `f` of `t` is.
+@inline
+priv fn spot_in(t: Tile, f: u64) -> Spot {
+    let at = t.floors[f]
+    let u = at.u.to_i32()
+    let v = at.v.to_i32()
+    Spot { i: t.origin.i + u, k: t.origin.j + v, n: f.to_u32() - t.starts[column_of(t, u, v)] }
+}
+
+/// The window floor of `t` that `spot` is, [[NOWHERE]] if it is not in the window.
+@inline
+priv fn floor_in(t: Tile, spot: Spot) -> u32 {
+    let u = spot.i - t.origin.i
+    let v = spot.k - t.origin.j
+    if !in_window(t, u, v) { return NOWHERE }
+    let (first, last) = column(t, column_of(t, u, v))
+    let f = first + spot.n.to_u64()
+    if f < last { f.to_u32() } else { NOWHERE }
+}
+
+/// The octile distance across `(di, dk)` columns, in costs: never more than the cheapest way.
+@inline
+priv fn octile(di: i32, dk: i32) -> u32 {
+    let a = di.abs().to_u32()
+    let b = dk.abs().to_u32()
+    if a > b { a * STRAIGHT + b * (DIAGONAL - STRAIGHT) } else { b * STRAIGHT + a * (DIAGONAL - STRAIGHT) }
+}
+
+/// Navigation's memo for one [[Config]], and what it works in: the tiles built and the layers found, kept
+/// by what they were made from, shared by every world and every profile asked of it.
+pub struct Mesh {
+    pub config: Config
+    tiles: Vec<Tile> = []
+    free_tiles: Vec<u32> = []
+    layers: Vec<Layer> = []
+    free_layers: Vec<u32> = []
+    /// Per tile coordinates, the first tile kept there.
+    there: ig.math.Grid = ig.math.Grid {}
+    /// The tiles found for recent epochs (the oldest's place taken next, once there are [[EPOCHS]]).
+    epochs: Vec<Epoch> = []
+    oldest: u64 = 0
+    views: Vec<View> = []
+    /// Questions asked so far.
+    clock: u64 = 0
+    tiles_built: u64 = 0
+    layers_built: u64 = 0
+    quarry: Quarry = Quarry {}
+    words: Vec<u64> = []
+    walk: Walk = Walk {}
+    search: Search = Search {}
+    chain: Vec<u32> = []
+    cells: Vec<Cell> = []
+}
+
+/// The tiles found for an epoch, by coordinates.
+priv struct Epoch { stamp: u64, found: ig.math.Grid = ig.math.Grid {} }
+
+/// The layers found for an epoch and a profile, by coordinates.
+priv struct View { epoch: u64, profile: Profile, found: ig.math.Grid = ig.math.Grid {}, last: ig.math.Coord = ig.math.Coord {}, slot: u32 = GONE }
+
+/// What a [[Mesh]] has done, for benches and tests.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Tiles and layers built so far.
+    pub tiles_built: u64
+    pub layers_built: u64
+    /// Tiles and layers kept now.
+    pub tiles: u64
+    pub layers: u64
+}
+
+pub fn Mesh.new(config: Config) -> Mesh {
+    assert config.tile > config.reach && config.reach > 0 && config.tile + 2 * config.margin() < 256
+    Mesh { config }
+}
+
+/// What it has built and keeps.
+pub fn Mesh.stats(m: Mesh) -> Stats {
+    Stats {
+        tiles_built: m.tiles_built,
+        layers_built: m.layers_built,
+        tiles: m.tiles.len() - m.free_tiles.len(),
+        layers: m.layers.len() - m.free_layers.len(),
+    }
+}
+
+/// Forget everything (a cold start).
+pub fn Mesh.clear(mut m: Mesh) { m = Mesh.new(m.config) }
+
+/// Begin a question about the world `stamp` as `profile` walks it: its view. Only here is anything let go,
+/// so what a question has found stays where it is until it is answered.
+priv fn enter(mut m: Mesh, stamp: u64, profile: Profile) -> u64 {
+    while m.layers.len() - m.free_layers.len() > MOST_LAYERS { drop_oldest_layer(mut m) }
+    while m.tiles.len() - m.free_tiles.len() > MOST_TILES { drop_oldest_tile(mut m) }
+    m.clock += 1
+    let e: u64 = 0
+    while e < m.epochs.len() && m.epochs[e].stamp != stamp { e += 1 }
+    if e == m.epochs.len() {
+        if e < EPOCHS { m.epochs.push(Epoch { stamp }) } else {
+            e = m.oldest
+            m.oldest = (e + 1) % EPOCHS
+            m.epochs[e].stamp = stamp
+            m.epochs[e].found.clear()
+            for v in mut m.views {
+                if v.epoch == e { v.epoch = EPOCHS }
+            }
+        }
+    }
+    let free = m.views.len()
+    for v in 0..m.views.len() {
+        if m.views[v].epoch == e && m.views[v].profile == profile { return v }
+        if m.views[v].epoch == EPOCHS { free = v }
+    }
+    if free == m.views.len() { m.views.push(View { epoch: e, profile }) } else {
+        m.views[free].epoch = e
+        m.views[free].profile = profile
+        m.views[free].found.clear()
+        m.views[free].slot = GONE
+    }
+    free
+}
+
+/// The coordinates of the tile whose core holds global column `(i, k)`.
+@inline priv fn tile_of(c: Config, i: i32, k: i32) -> ig.math.Coord { ig.math.coord(floored(i, c.tile), floored(k, c.tile)) }
+@inline
+priv fn floored(i: i32, by: u32) -> i32 {
+    let b = by.to_i32()
+    if i % b < 0 { i / b - 1 } else { i / b }
+}
+
+/// The layer of the tile whose core holds global column `(i, k)`, for view `v` of `source`: its slot.
+@inline
+priv fn layer_at<S: Source>(mut m: Mesh, source: S, v: u64, i: i32, k: i32) -> u64 {
+    layer_of(mut m, source, v, tile_of(m.config, i, k))
+}
+
+/// The layer of the tile at `coord`, for view `v` of `source`: its slot.
+@inline
+priv fn layer_of<S: Source>(mut m: Mesh, source: S, v: u64, coord: ig.math.Coord) -> u64 {
+    if m.views[v].slot < GONE && m.views[v].last == coord { return m.views[v].slot.to_u64() }
+    let slot = m.views[v].found.slot(coord)
+    if slot >= GONE {
+        slot = find_layer(mut m, source, v, coord)
+        m.views[v].found.insert(coord, slot)
+    }
+    m.views[v].last = coord
+    m.views[v].slot = slot
+    m.layers[slot.to_u64()].used = m.clock
+    m.tiles[m.layers[slot.to_u64()].tile.to_u64()].used = m.clock
+    slot.to_u64()
+}
+
+/// The layer of the tile at `coord`: kept with the tile, else laid.
+priv fn find_layer<S: Source>(mut m: Mesh, source: S, v: u64, coord: ig.math.Coord) -> u32 {
+    let tile = tile_at(mut m, source, m.views[v].epoch, coord)
+    let profile = m.views[v].profile
+    let l = m.tiles[tile.to_u64()].layers
+    while l != NOWHERE {
+        if m.layers[l.to_u64()].profile == profile { return l }
+        l = m.layers[l.to_u64()].other
+    }
+    let made = lay(m.config, tile, m.tiles[tile.to_u64()], profile)
+    made.other = m.tiles[tile.to_u64()].layers
+    m.layers_built += 1
+    let slot = if m.free_layers.try_pop() is .Some(free) {
+        m.layers[free.to_u64()] = made
+        free
+    } else {
+        m.layers.push(made)
+        m.layers.len().to_u32() - 1
+    }
+    m.tiles[tile.to_u64()].layers = slot
+    slot
+}
+
+/// The tile at `coord` of `source` as it is now: found for its epoch, else kept with the same words, else
+/// built. Its slot.
+priv fn tile_at<S: Source>(mut m: Mesh, source: S, epoch: u64, coord: ig.math.Coord) -> u32 {
+    let found = m.epochs[epoch].found.slot(coord)
+    if found < GONE { return found }
+    m.words.clear()
+    Source.inputs(source, window(m.config, coord), mut m.words)
+    let id = m.words.len()
+    for w in m.words { id = ig.math.mix(id ^ w) }
+    let first = m.there.slot(coord)
+    if first == GONE { first = NOWHERE }
+    let slot = first
+    while slot != NOWHERE && m.tiles[slot.to_u64()].id != id { slot = m.tiles[slot.to_u64()].other }
+    if slot == NOWHERE {
+        let made = build(m.config, coord, source, id, mut m.quarry)
+        made.other = first
+        m.tiles_built += 1
+        slot = if m.free_tiles.try_pop() is .Some(free) {
+            m.tiles[free.to_u64()] = made
+            free
+        } else {
+            m.tiles.push(made)
+            m.tiles.len().to_u32() - 1
+        }
+        m.there.insert(coord, slot)
+    }
+    m.tiles[slot.to_u64()].used = m.clock
+    m.epochs[epoch].found.insert(coord, slot)
+    slot
+}
+
+/// Let the least lately used layer go.
+priv fn drop_oldest_layer(mut m: Mesh) {
+    let oldest = NOWHERE.to_u64()
+    for l in 0..m.layers.len() {
+        if m.layers[l].kept && (oldest == NOWHERE.to_u64() || m.layers[l].used < m.layers[oldest].used) { oldest = l }
+    }
+    let gone = oldest.to_u32()
+    let tile = m.layers[oldest].tile.to_u64()
+    if m.tiles[tile].layers == gone { m.tiles[tile].layers = m.layers[oldest].other } else {
+        let l = m.tiles[tile].layers.to_u64()
+        while m.layers[l].other != gone { l = m.layers[l].other.to_u64() }
+        m.layers[l].other = m.layers[oldest].other
+    }
+    drop_layer(mut m, oldest)
+}
+
+priv fn drop_layer(mut m: Mesh, l: u64) {
+    let coord = m.tiles[m.layers[l].tile.to_u64()].coord
+    for v in mut m.views {
+        if v.found.slot(coord) == l.to_u32() { v.found.insert(coord, GONE) }
+        if v.slot == l.to_u32() { v.slot = GONE }
+    }
+    m.layers[l] = Layer { tile: 0, profile: Profile {}, need: 1, lo: 0, hi: 0, kept: false }
+    m.free_layers.push(l.to_u32())
+}
+
+/// Let the least lately used tile go, with every layer of it.
+priv fn drop_oldest_tile(mut m: Mesh) {
+    let oldest = NOWHERE.to_u64()
+    for t in 0..m.tiles.len() {
+        if m.tiles[t].kept && (oldest == NOWHERE.to_u64() || m.tiles[t].used < m.tiles[oldest].used) { oldest = t }
+    }
+    let gone = oldest.to_u32()
+    let coord = m.tiles[oldest].coord
+    let l = m.tiles[oldest].layers
+    while l != NOWHERE {
+        let next = m.layers[l.to_u64()].other
+        drop_layer(mut m, l.to_u64())
+        l = next
+    }
+    let first = m.there.slot(coord)
+    if first == gone {
+        let other = m.tiles[oldest].other
+        m.there.insert(coord, if other == NOWHERE { GONE } else { other })
+    } else {
+        let t = first.to_u64()
+        while m.tiles[t].other != gone { t = m.tiles[t].other.to_u64() }
+        m.tiles[t].other = m.tiles[oldest].other
+    }
+    for e in mut m.epochs {
+        if e.found.slot(coord) == gone { e.found.insert(coord, GONE) }
+    }
+    m.tiles[oldest] = Tile { kept: false }
+    m.free_tiles.push(gone)
+}

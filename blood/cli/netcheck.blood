@@ -1,0 +1,301 @@
+/// `netcheck`: real network clients against a live server.
+///
+/// Each client is the same code as the browser's (handshake, `ig.client.Predictor`, one command per local tick, rate
+/// control), driven by the game's stand-in for a player instead of a keyboard. Latency and jitter are added in both
+/// directions, keeping the order of delivery as TCP does. The report says how often prediction had to be corrected,
+/// which is the number changes to netcode should be judged by, and how many states confirmed the prediction as it
+/// stood (`confirmed_states`: reconciled without a replay).
+///
+/// Corrections that come with a disturbance (a hit the client could not have known about) are counted apart;
+/// corrections are measured on where the game says an actor is (`ig.kernel.Play.position`). `late_ticks` counts the
+/// server's states that report a tick this client's command missed: one state may cover several, the server sending one
+/// every few ticks, and each is a misprediction of its own movement.
+///
+/// A client the server moves to another partition starts its prediction over as its new actor, and sends the new epoch
+/// from then on. One sent to another server (`Redirect`, while it signs in or later) connects there at
+/// once with its ticket, listing the content it holds, and carries on as a new actor (counted in `moves` and in
+/// `redirects`); a ticket that fails signs in again with its token at the address it was given first.
+///
+/// Each client plays its account's character: the one the server picks, else (a fresh account, told `Characters`) one
+/// it makes, named after the account and looking as the game's example profile. Where players found places, a character
+/// told `PlaceNeeded` joins the open place with the most room (the server's public `/partitions`), or, if there is none
+/// and founding is open, founds the game's example place; a founding beaten to its name by another client joins that
+/// place once it is listed.
+///
+/// Run it against a server that has a bad link of its own (its `--sim-latency-ms --sim-jitter-ms --sim-loss-percent
+/// --sim-kbps`) for what a browser on it would get too. Each client asks for its own rate of states
+/// (`--state-interval`) and follows the rate the server adapts it to, predicts in full or lite mode (`--lite`), with a
+/// budget for replays if asked (`--replay-budget-ms`), and can drop its connection midway and sign in again with its
+/// token (`--reconnect-after`), listing the content it holds, to show what a reconnect costs
+/// (`content_bytes_after_reconnect`).
+///
+/// With `--webtransport` the clients play over WebTransport as a browser that has it does: what must keep its order on
+/// one stream, each state off a datagram or a stream of its own (one older than a state decoded already is dropped),
+/// every state decoded acknowledged, commands as datagrams, each with those before it that the server has not
+/// acknowledged. Each client also draws the others through a timeline (`ig.client.Timeline`) as the browser does, and
+/// reports how far behind it draws them (`timeline_delay_ms`: the buffer the link's jitter and losses cost) and how
+/// late states come (`state_lateness_ms`: past the earliest any came, by tick).
+///
+/// All clients play in one loop, on one core: what one takes, the others wait for. A party of more than that core can
+/// step is split over several of these programs (`--account-prefix`).
+namespace ig.cli
+
+/// Connect bot clients to a live server and report how client prediction holds up.
+@derive(cli.Command)
+struct NetcheckArgs {
+    url: str = "ws://127.0.0.1:7878/ws"
+    clients: u32 = 4
+    seconds: u64 = 15
+    /// Added one-way latency, each direction.
+    latency_ms: u64 = 0
+    /// Random extra one-way latency, 0 to this (the order of delivery is kept, as on TCP).
+    jitter_ms: u64 = 0
+    /// The fewest ticks between states the clients ask for.
+    state_interval: u8 = 1
+    /// Predict in lite mode instead of full.
+    lite: bool
+    /// A budget for replays in ms, as the browser has one; 0 for none.
+    replay_budget_ms: f64 = 0.0
+    /// Drop each client's connection after this many seconds and sign in again with its token.
+    reconnect_after: Option<u64>
+    /// Play over WebTransport (the server's `GET /webtransport`) instead of the WebSocket.
+    webtransport: bool
+    /// Clients sign in as `<prefix>-0`, `<prefix>-1`... (registered on first use).
+    account_prefix: str = "netcheck"
+    /// The password of those accounts (default: netcheck-password) [env: INTEGRA_NETCHECK_PASSWORD]
+    password: Option<str>
+}
+
+priv const PASSWORD_VARIABLE: str = "INTEGRA_NETCHECK_PASSWORD"
+priv const PASSWORD: str = "netcheck-password"
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+/// How long after one client the next one comes.
+priv const APART: u64 = 50 * MS
+/// The longest the loop waits when nobody has anything to do.
+priv const IDLE_WAIT: u64 = 20 * MS
+/// The longest message taken from a server.
+priv const LONGEST_MESSAGE: u64 = 67_108_864
+
+/// `netcheck`.
+pub fn netcheck<
+    S: ig.kernel.Columns + std.Storable, C: Copy + std.Clone + std.Default + std.Storable + ig.kernel.Wire
+>(mut p: Program, d: Driven<S, C>) needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } {
+    p.offer<NetcheckArgs>("netcheck") { a => try d.check_net(a) }
+}
+
+/// What all clients of a run share.
+struct Party {
+    args: NetcheckArgs
+    password: str
+    /// The fingerprint of the game's data, which a client names.
+    data: u64
+    /// A place the game says players may found.
+    example_charter: Option<str>
+    /// The servers reached so far, each by its URL.
+    reached: Vec<Reach>
+    /// The certificates those servers offer.
+    hashes: Vec<str>
+}
+
+/// How a server is reached.
+struct Reach { url: str, at: std.sys.SocketAddr, host: str, path: str }
+
+priv fn Driven.check_net<
+    S: ig.kernel.Columns + std.Storable, C: Copy + std.Clone + std.Default + std.Storable + ig.kernel.Wire
+>(d: Driven<S, C>, a: NetcheckArgs) -> std.json.Value
+    needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Failed } {
+    let .Some(data) = d.build.data else {
+        fail Failed { why: "the game's data is not known (`ig.host.Build.data`): a client names it" }
+    }
+    let example_charter: Option<str> = match d.hosting.founding { .Some(f) => f.example.clone(), .None => .None }
+    let password = a.password.clone() ?? std.sys.Env.var_non_empty(PASSWORD_VARIABLE) ?? PASSWORD.clone()
+    let party = Party { args: a.clone(), password, data, example_charter, reached: [], hashes: [] }
+    let net = ig.net.Connections.open(ig.net.NetLimits { message: LONGEST_MESSAGE }) catch { why =>
+        fail Failed { why: "no connections: ${why.kind}" }
+    }
+    let reports = provide {
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+    } { try play_party(mut net, d, mut party) }
+    net.shut()
+    summed(a, reports?)
+}
+
+/// Every client's report, in their order.
+priv fn play_party<
+    S: ig.kernel.Columns + std.Storable, C: Copy + std.Clone + std.Default + std.Storable + ig.kernel.Wire
+>(mut net: ig.net.Connections, d: Driven<S, C>, mut party: Party) -> Vec<std.json.Value>
+    needs { std.sys.Host, http.Client, http.HostLookup } fails { Failed } {
+    let callers: Vec<Caller<S, C>> = []
+    let wanted = party.args.clients.to_u64()
+    let events = ig.net.NetEvents.new()
+    let start = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if callers.len() < wanted && now >= start + callers.len() * APART {
+            let c: Caller<S, C> = Caller.new(d, party, callers.len().to_u32())
+            c.sign_in(mut net, mut party)
+            callers.push(move c)
+        }
+        let next = now + IDLE_WAIT
+        let playing = callers.len() < wanted
+        for c in mut callers {
+            if c.report is .Some(_) { continue }
+            c.go_on(mut net, d, mut party)
+            next = std.num.min(next, c.wake())
+            playing = true
+        }
+        if !playing { break }
+        let now = std.sys.Clock.now()
+        net.wait(mut events, if next > now { next - now } else { 0 }) catch { why =>
+            fail Failed { why: "no longer listening: ${why.kind}" }
+        }
+        for event in events.list {
+            match event {
+                .Opened { id } => for c in mut callers { if c.is_on(id) { c.hello(mut net, d, party) } },
+                .Message { id, bytes } | .Datagram { id, bytes } => for c in mut callers {
+                    if c.is_on(id) { c.take(events.view(bytes), mut net, d, mut party) }
+                },
+                .Over { id, why } => for c in mut callers { if c.is_on(id) { c.ended = .Some(why.clone()) } },
+                .RoundTrip { .. } | .Asked { .. } => {},
+            }
+        }
+    }
+    let reports: Vec<std.json.Value> = []
+    for i in 0..callers.len() { if callers[i].report is .Some(_) { reports.push(report_of(callers[i].report)) } }
+    reports
+}
+
+priv fn report_of(report: Option<std.json.Value>) -> std.json.Value { report.clone() ?? .Null }
+
+// ---- reaching a server ----
+
+/// The host (with its port) and the path of a WebSocket's `url`: `ws://` alone.
+priv fn host_of(url: str) -> (str, str) fails { Failed } {
+    let rest: Option<str> = try url.strip_prefix("ws://")
+    let .Some(rest) = rest else {
+        fail Failed { why: "cannot reach `$url`: only ws:// is supported" }
+    }
+    let (host, path) = split_first(rest, "/") ?? (rest.clone(), "")
+    (host, "/$path")
+}
+
+/// The address of `host:port`, looked up where it is a name.
+priv fn address_of(host: str) -> std.sys.SocketAddr needs { http.HostLookup } fails { Failed } {
+    let known: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(host)
+    if known is .Some(at) { return at }
+    let .Some((name, port)) = split_last(host, ":") else { fail Failed { why: "`$host` names no port" } }
+    let found = http.HostLookup.resolve(name) catch { why => fail Failed { why: "connect $host: $why" } }
+    for ip in found {
+        let place = if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" }
+        let at: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(place)
+        if at is .Some(at) { return at }
+    }
+    fail Failed { why: "connect $host: no such host" }
+}
+
+/// `GET path` as JSON from the host of the WebSocket `url`.
+fn http_get(url: str, path: str) -> std.json.Value needs { http.Client } fails { Failed } {
+    let (host, _) = host_of(url)?
+    let said = http.Client.get("http://$host$path") catch { why => fail Failed { why: "connect $host: $why" } }
+    if said.status != 200 { fail Failed { why: "GET $path answered ${said.status}" } }
+    let body = said.text() catch { why => fail Failed { why: "GET $path is not JSON: $why" } }
+    ig.kernel.parse_json(body) catch { why => fail Failed { why: "GET $path is not JSON: $why" } }
+}
+
+/// How the server of `url` is reached; over WebTransport as its `GET /webtransport` offers it.
+fn Party.reach(mut p: Party, mut net: ig.net.Connections, url: str) -> Reach
+    needs { http.Client, http.HostLookup, std.sys.TlsRoots } fails { Failed } {
+    for known in p.reached { if known.url == url { return known.clone() } }
+    let (host, path) = host_of(url)?
+    let at = address_of(host)?
+    let reach = Reach { url: url.clone(), at, host: host.clone(), path }
+    if p.args.webtransport {
+        let offer = http_get(url, "/webtransport")?
+        let .Some(port) = field(offer, "port").as_u64() else {
+            fail Failed { why: "the server offers no WebTransport" }
+        }
+        reach.at = at.with_port(port.to_u16())
+        reach.path = field(offer, "path").as_str() ?? "/wt"
+        reach.host = "${(split_last(host, ":") ?? (host.clone(), "")).0}:$port"
+        if field(offer, "hashes") is .List { items } {
+            for i in 0..items.len() { if items.get(i).as_str() is .Some(hash) { p.hashes.push(hash) } }
+        }
+        if p.hashes.is_empty() {
+            let roots = tls.TrustStore.system() catch { _ => fail Failed { why: "no certificates to trust" } }
+            net.trust(.Roots { roots })
+        } else {
+            net.trust(.Hashes { sha256: p.hashes.clone() })
+        }
+    }
+    p.reached.push(reach.clone())
+    reach
+}
+
+// ---- the report ----
+
+fn json_f64_or_null(n: Option<f64>) -> std.json.Value { match n { .Some(n) => json_f64(n), .None => .Null } }
+
+/// How much a minute `n` in `seconds` is.
+fn a_minute(n: f64, seconds: u64) -> std.json.Value { json_f64(n * 60.0 / std.num.max(seconds, 1).to_f64()) }
+
+/// `key` of every report that has a number for it.
+priv fn numbers_of(reports: Vec<std.json.Value>, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in reports { if field(r, key).as_f64() is .Some(n) { out.push(n) } }
+    out
+}
+
+priv fn sum_of(values: [f64]) -> f64 {
+    let sum = 0.0f64
+    for v in values { sum += v }
+    sum
+}
+
+fn average(values: [f64]) -> Option<f64> {
+    if values.len == 0 { .None } else { .Some(sum_of(values) / values.len.to_f64()) }
+}
+
+/// The value `percent` of the way up `values`.
+fn percentile(mut values: Vec<f64>, percent: u64) -> Option<f64> {
+    if values.is_empty() { return .None }
+    std.slice.sort_f64(mut values)
+    .Some(values[(values.len() - 1) * percent / 100])
+}
+
+/// The totals a report has that are its clients' summed, and those that are their mean.
+priv const SUMMED: [str; 12] = [
+    "states", "confirmed_states", "comparable_states", "corrections", "corrections_from_hits", "late_ticks", "replays",
+    "stale_states", "full_states", "held_ticks", "content_bytes", "content_bytes_after_reconnect"
+]
+priv const AVERAGED: [str; 4] = [
+    "timeline_delay_ms", "timeline_delay_p95_ms", "state_lateness_ms", "state_lateness_p95_ms"
+]
+
+priv fn summed(a: NetcheckArgs, reports: Vec<std.json.Value>) -> std.json.Value {
+    let totals: Vec<(str, std.json.Value)> = []
+    for key in SUMMED { totals.push((key.clone(), json_f64(sum_of(numbers_of(reports, key))))) }
+    for key in AVERAGED { totals.push((key.clone(), json_f64_or_null(average(numbers_of(reports, key))))) }
+    let comparable = sum_of(numbers_of(reports, "comparable_states"))
+    let corrections = sum_of(numbers_of(reports, "corrections"))
+    totals.push(("replays_per_minute", a_minute(sum_of(numbers_of(reports, "replays")), a.seconds)))
+    totals.push(("corrections_per_minute", a_minute(corrections, a.seconds)))
+    totals.push(("correction_rate", json_f64(if comparable > 0.0 { corrections / comparable } else { 0.0 })))
+    totals.push(("kicked", json_u64(reports.count({ r => !(field(r, "refused") is .Null) }))))
+    ig.kernel.json_object([
+        ("ok", json_bool(!reports.any({ r => has(r, "error") }))), ("url", ig.kernel.json_str(a.url)),
+        ("clients", json_u64(a.clients.to_u64())), ("seconds", json_u64(a.seconds)),
+        ("latency_ms", json_u64(a.latency_ms)), ("jitter_ms", json_u64(a.jitter_ms)),
+        ("state_interval", json_u64(a.state_interval.to_u64())),
+        ("transport", ig.kernel.json_str(if a.webtransport { "webtransport" } else { "websocket" })),
+        ("prediction", ig.kernel.json_str(if a.lite { "lite" } else { "full" })),
+        ("replay_budget_ms", json_f64_or_null(a.budget_ms())),
+        ("reconnect_after", match a.reconnect_after { .Some(s) => json_u64(s), .None => .Null }),
+        ("totals", ig.kernel.json_object(totals)), ("per_client", ig.kernel.json_list(reports))
+    ])
+}
+
+fn NetcheckArgs.budget_ms(a: NetcheckArgs) -> Option<f64> {
+    if a.replay_budget_ms > 0.0 { .Some(a.replay_budget_ms) } else { .None }
+}

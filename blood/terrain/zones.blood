@@ -1,0 +1,168 @@
+/// What the ground is: moisture from water and terrain, then zones by first-matching rule, and the ramp that fades one
+/// end's look into another's.
+namespace ig.terrain
+
+/// Moisture, 0..1, per sample: wetter where more rain falls, if the recipe has a `climate`.
+pub fn Moisture.of(
+    m: Moisture, ground: Heightfield, slope: Grid<f32>, water: Hydrology, climate: Option<Climate>, seed: u64,
+) -> Grid<f32> {
+    let frame = ground.frame
+    let noise = noise_field(Fractal.fbm(derive(seed, salt("moisture")).to_u32(), 4), frame, m.noise.scale)
+    let rain: Option<Grid<f32>> = if climate is .Some(c) { .Some(c.rain_over(ground)) } else { .None }
+    let wet: Vec<f32> = Vec.with_capacity(noise.len())
+    for k in 0..noise.len() {
+        let v = m.base + m.flow.weight * min(1.0, (water.flow.data[k] / m.flow.reach).sqrt())
+        let near = if water.lake.data[k] != 0 { 1.0 } else { clamp01(1.0 - water.shore.data[k] / m.water.reach) }
+        v += m.water.weight * near
+        v += m.noise.amount * noise[k]
+        if climate is .Some(c) { if rain is .Some(r) { v += c.moisture_shift(r.data[k]) } }
+        v -= m.altitude.amount * ig.math.smoothstep(m.altitude.from, m.altitude.to, ground.heights.data[k])
+        v -= m.slope.amount * ig.math.smoothstep(m.slope.from, m.slope.to, slope.data[k])
+        wet.push(clamp01(v))
+    }
+    let out = Grid { nx: frame.nx, nz: frame.nz, data: wet }
+    for _ in 0..m.smooth { out = out.blurred() }
+    out
+}
+
+/// `noise` at every sample of `frame`, `scale` metres to a feature.
+priv fn noise_field(noise: Fractal, frame: Frame, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frame.nx * frame.nz, 0.0)
+    let xs = Vec.from_fn(frame.nx, { i => frame.position(i, 0).x / scale })
+    for j in 0..frame.nz {
+        let zs: Vec<f32> = Vec.filled(frame.nx, frame.position(0, j).y / scale)
+        noise.sample_many(xs, zs, mut out.slice_mut(j * frame.nx, (j + 1) * frame.nx))
+    }
+    out
+}
+
+/// One 3×3 box-blur pass (edges average what they have).
+pub fn Grid.blurred(g: Grid<f32>) -> Grid<f32> {
+    let nx = g.nx
+    let out: Vec<f32> = Vec.filled(g.len(), 0.0)
+    for j in 0..g.nz {
+        let inner = j > 0 && j + 1 < g.nz && !edges_over_nine()
+        for i in 0..nx {
+            let k = j * nx + i
+            out[k] = if inner && i > 0 && i + 1 < nx {
+                // The same sum, all nine on the grid.
+                let north = 0.0 + g.data[k - nx - 1] + g.data[k - nx] + g.data[k - nx + 1]
+                let middle = north + g.data[k - 1] + g.data[k] + g.data[k + 1]
+                (middle + g.data[k + nx - 1] + g.data[k + nx] + g.data[k + nx + 1]) / 9.0
+            } else {
+                g.mean_round(i, j)
+            }
+        }
+    }
+    Grid { nx, nz: g.nz, data: out }
+}
+
+/// The mean of a sample and those round it that are on the grid.
+priv fn Grid.mean_round(g: Grid<f32>, i: u64, j: u64) -> f32 {
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    for b in (if j > 0 { j - 1 } else { 0 })..=std.num.min(j + 1, g.nz - 1) {
+        for a in (if i > 0 { i - 1 } else { 0 })..=std.num.min(i + 1, g.nx - 1) {
+            sum += g.get(a, b)
+            count += 1.0
+        }
+    }
+    sum / (if edges_over_nine() { 9.0 } else { count })
+}
+
+/// What the rules ask of a sample.
+@derive(Copy)
+priv struct Sample { height: f32, slope: f32, moisture: f32, shore: f32, path: f32, water: bool }
+
+@inline priv fn asks(range: Option<Range>, x: f32) -> bool { match range { .Some(r) => r.holds(x), .None => true } }
+
+priv fn Zone.takes(z: Zone, s: Sample) -> bool {
+    !z.painted && (z.water ?? s.water) == s.water && asks(z.height, s.height) && asks(z.slope, s.slope)
+        && asks(z.moisture, s.moisture) && asks(z.shore, s.shore) && asks(z.path, s.path)
+}
+
+/// The zone index of every sample, `path` each one's distance to the path's line.
+pub fn Zones.classify(
+    z: Zones, ground: Heightfield, slope: Grid<f32>, moisture: Grid<f32>, water: Hydrology, path: Option<Grid<f32>>,
+    seed: u64,
+) -> Grid<u8> {
+    // Painted zones are a later stage's to write; the fallback is the last one the rules may pick.
+    let fallback: u64 = 0
+    for k in 0..z.rules.len() { if !z.rules[k].painted { fallback = k } }
+    let stray = z.jitter ?? Jitter { scale: 1.0 }
+    let jittered = z.jitter is .Some(_)
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    if jittered {
+        a = noise_field(Fractal.fbm(derive(seed, salt("zone jitter a")).to_u32(), 3), ground.frame, stray.scale)
+        b = noise_field(Fractal.fbm(derive(seed, salt("zone jitter b")).to_u32(), 3), ground.frame, stray.scale)
+    }
+    let zones: Vec<u8> = Vec.with_capacity(moisture.len())
+    for k in 0..moisture.len() {
+        let s = Sample {
+            height: ground.heights.data[k], slope: slope.data[k], moisture: moisture.data[k], shore: water.shore.data[k],
+            path: if path is .Some(p) { p.data[k] } else { std.f32.MAX }, water: water.lake.data[k] != 0,
+        }
+        if jittered {
+            s.height += stray.height * a[k]
+            s.slope += stray.slope * b[k]
+            s.moisture += stray.moisture * b[k]
+            // Only on land: the waterline itself stays where the water is.
+            if !s.water { s.shore = max(s.shore + stray.shore * a[k], 0.0) }
+        }
+        zones.push((z.rules.find_index({ rule => rule.takes(s) }) ?? fallback).to_u8())
+    }
+    Grid { nx: ground.frame.nx, nz: ground.frame.nz, data: zones }
+}
+
+/// `along` of row `j` without a course: 0 at the +Z edge to 1 at the -Z edge.
+pub fn Frame.along(f: Frame, j: u64) -> f32 { if f.nz < 2 { 0.0 } else { 1.0 - j.to_f32() / (f.nz - 1).to_f32() } }
+
+/// The ramp at every sample.
+pub fn RampSpec.over(r: RampSpec, frame: Frame, course: Option<Course>, seed: u64) -> Grid<f32> {
+    let along = Vec.from_fn(frame.nx * frame.nz, { k =>
+        if course is .Some(c) { c.along.data[k] } else { frame.along(k / frame.nx) }
+    })
+    let reach = (r.smooth / frame.cell).round().to_u64()
+    if reach > 0 {
+        // Twice over, rows then columns: near enough a bell, with no corner of a box in it.
+        for _ in 0..2 {
+            for j in 0..frame.nz { box_line(mut along, j * frame.nx, 1, frame.nx, reach) }
+            for i in 0..frame.nx { box_line(mut along, i, frame.nx, frame.nz, reach) }
+        }
+    }
+    let wander: Vec<f32> = []
+    let amount: f32 = 0.0
+    if r.noise is .Some(n) {
+        amount = n.amount
+        wander = noise_field(Fractal.fbm(derive(seed, salt("ramp")).to_u32(), 3), frame, n.scale)
+    }
+    let out = Vec.from_fn(along.len(), { k =>
+        let a = along[k] + (if wander.is_empty() { 0.0 } else { amount * wander[k] })
+        if r.to > r.from { ig.math.smoothstep(r.from, r.to, a) } else if a >= r.from { 1.0 } else { 0.0 }
+    })
+    Grid { nx: frame.nx, nz: frame.nz, data: out }
+}
+
+/// The `n` values of `data` from `start`, `stride` apart, each replaced by the mean of those within `reach` of it (cut
+/// at their ends).
+priv fn box_line(mut data: [f32], start: u64, stride: u64, n: u64, reach: u64) {
+    // Sums from the line's start in f64: each window's sum the difference of two, with no rounding carried along the
+    // line in f32.
+    let sums: Vec<f64> = Vec.with_capacity(n + 1)
+    let total: f64 = 0.0
+    sums.push(total)
+    for k in 0..n {
+        total += data[start + k * stride].to_f64()
+        sums.push(total)
+    }
+    for k in 0..n {
+        let a = if k > reach { k - reach } else { 0 }
+        let b = std.num.min(k + reach, n - 1)
+        data[start + k * stride] = ((sums[b + 1] - sums[a]) / (b - a + 1).to_f64()).to_f32()
+    }
+}
+
+/// The planted fault both ways through a blur meet.
+@inline
+priv fn edges_over_nine() -> bool { ig.math.fault("terrain.blur_edges_over_nine") }

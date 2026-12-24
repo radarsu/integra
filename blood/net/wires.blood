@@ -1,0 +1,314 @@
+/// WebTransport in [[Connections]]: the UDP sockets that all of its connections share, and which
+/// datagram is whose.
+namespace ig.net
+
+/// A UDP socket.
+priv struct Wire {
+    fd: i32
+    is_v4: bool
+    /// Whether whoever comes through it may ask to be let in.
+    is_door: bool
+    /// Set while the system takes no more: what it did not take, and whom that is for.
+    is_full: bool = false
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    held_for: std.sys.SocketAddr
+}
+
+/// The place of a WebTransport connection, from its [[ConnectionId]] on, is this much above it in
+/// `Connections.webs`.
+priv const WEB: u64 = 2_147_483_648
+/// The poller's tokens of wires.
+priv const WIRE: u64 = 4_398_046_511_104
+/// How many datagrams are taken from a wire before it is looked at who has something to say.
+priv const DATAGRAMS_AT_ONCE: u64 = 512
+/// How much may come on a stream before it is read: at least this, and any message. A client has
+/// one server, which may be far away and say much; a server has many clients.
+priv const LEAST_WINDOW: u64 = 65_536
+priv const LEAST_CLIENT_WINDOW: u64 = 1_048_576
+
+priv fn window_for(message: u64, is_client: bool) -> u64 {
+    std.num.max(message + 4, if is_client { LEAST_CLIENT_WINDOW } else { LEAST_WINDOW })
+}
+
+/// A UDP socket at `at`, waited for.
+priv fn net_open_wire(mut net: Connections, at: std.sys.SocketAddr, is_door: bool) -> u64
+    needs { NetHost } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(at)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let token = std.sys.Token { raw: WIRE + net.wires.len() }
+    std.sys.Poll.register_fd(mut net.poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    net.wires.push(Wire { fd: std.os.into_raw(move fd), is_v4: at.is_v4(), is_door, held_for: at })
+    net.wires.len() - 1
+}
+
+/// The wire through which servers at addresses like `to` are dialled.
+priv fn net_wire_to(mut net: Connections, to: std.sys.SocketAddr) -> u64 needs { NetHost } fails { std.sys.IoError } {
+    for i in 0..net.wires.len() { if !net.wires[i].is_door && net.wires[i].is_v4 == to.is_v4() { return i } }
+    let any = if to.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    net_open_wire(mut net, any, false)?
+}
+
+/// By which `Connections.names` knows a name. Clients choose some of them, so they are hashed under
+/// a key they do not know.
+priv fn net_name(net: Connections, id: QuicId) -> u64 { net.name_key.hash13(id.bytes[0..id.length.to_u64()]) }
+
+priv fn net_web_id(net: Connections, slot: u64) -> ConnectionId {
+    ConnectionId { slot: (WEB + slot).to_u32(), turn: net.webs[slot].turn }
+}
+
+/// A connection whose other side is not known to be where it says.
+@derive(Copy)
+priv struct Stranger { slot: u32, turn: u32 }
+
+/// How often at most someone is told that nobody here knows them.
+priv const RESET_REST: u64 = 20_000_000
+
+/// Gives a connection a place, and its datagrams the way there.
+priv fn net_seat_web(mut net: Connections, move link: WebLink) -> u64 {
+    let ours = net_name(net, link.quic.ours)
+    let original: Option<u64> = if link.quic.is_client { .None } else { .Some(net_name(net, link.quic.original)) }
+    let slot = take_last(mut net.vacant_webs) ?? net.webs.len()
+    if slot < net.webs.len() {
+        link.turn = net.webs[slot].turn
+        net.webs[slot] = move link
+    } else { net.webs.push(move link) }
+    net.names.insert(ours, slot.to_u32())
+    if original is .Some(name) { net.names.insert(name, slot.to_u32()) }
+    slot
+}
+
+/// Forgets a connection, and gives its place away.
+priv fn net_unseat_web(mut net: Connections, slot: u64) {
+    net_forget_name(mut net, slot, net_name(net, net.webs[slot].quic.original))
+    for i in 0..net.webs[slot].quic.names.len() {
+        net_forget_name(mut net, slot, net_name(net, net.webs[slot].quic.names[i].id))
+    }
+    if net.webs[slot].token is .Some(token) { net_forget_name(mut net, slot, token) }
+    web_let_go(mut net.webs[slot])
+    net.webs[slot].is_vacant = true
+    net.webs[slot].turn = net.webs[slot].turn.wrapping_add(1)
+    net.vacant_webs.push(slot.to_u32())
+}
+
+/// Datagrams that say `name` are not for this one any more.
+priv fn net_forget_name(mut net: Connections, slot: u64, name: u64) {
+    if net.names.get_cloned(name) == .Some(slot.to_u32()) { let _ = net.names.remove(name) }
+}
+
+/// Learns by which names this one is called now, and gives it others as it may have.
+priv fn net_note_names(mut net: Connections, slot: u64) {
+    let back = std.mem.replace(mut net.webs[slot].quic.names_back, [])
+    for id in back { net_forget_name(mut net, slot, net_name(net, id)) }
+    while quic_lacks_name(net.webs[slot].quic) {
+        let name = quic_new_name(net.token_key, mut net.chance)
+        quic_give_name(mut net.webs[slot].quic, name)
+        net.names.insert(net_name(net, name.id), slot.to_u32())
+    }
+    let token: Option<u64> = match net.webs[slot].quic.their_token {
+        .Some(token) => .Some(net.name_key.hash13(token)),
+        .None => .None,
+    }
+    if token == net.webs[slot].token { return }
+    if net.webs[slot].token is .Some(last) { net_forget_name(mut net, slot, last) }
+    net.webs[slot].token = token
+    if token is .Some(token) { net.names.insert(token, slot.to_u32()) }
+}
+
+priv fn net_touch_web(mut net: Connections, slot: u64) {
+    if net.webs[slot].is_dirty { return }
+    net.webs[slot].is_dirty = true
+    net.dirty.push((WEB + slot).to_u32())
+}
+
+/// After something happened: it may be over, or have something to say.
+priv fn net_go_on(mut net: Connections, slot: u64) {
+    if net.webs[slot].quic.phase is .Over { net_unseat_web(mut net, slot) } else { net_touch_web(mut net, slot) }
+}
+
+/// Reads what is in hand of this one again.
+priv fn net_look_inside_web(mut net: Connections, slot: u64) {
+    if net.webs[slot].is_waiting_inside { return }
+    net.webs[slot].is_waiting_inside = true
+    net.waiting_inside.push((WEB + slot).to_u32())
+}
+
+priv fn net_hear_inside_web(mut net: Connections, slot: u64, mut events: NetEvents) {
+    net.webs[slot].is_waiting_inside = false
+    if net.webs[slot].is_vacant { return }
+    let id = net_web_id(net, slot)
+    web_work(mut net.webs[slot], id, net.now, mut events)
+    net_go_on(mut net, slot)
+}
+
+/// A wire that is ready.
+priv fn net_attend_wire(
+    mut net: Connections, which: u64, ready: std.sys.PollEvent, mut events: NetEvents,
+) needs { NetHost } {
+    if net.wires[which].is_full && ready.writable {
+        if fd_say(net.wires[which].fd, net.wires[which].held_for, net.wires[which].held) {
+            net.wires[which].is_full = false
+            net_watch_wire(mut net, which)
+            while take_last(mut net.stuck) is .Some(slot) { net.dirty.push(slot.to_u32()) }
+        }
+    }
+    let wall = std.sys.Clock.wall()
+    for _ in 0..DATAGRAMS_AT_ONCE {
+        net.scratch.clear()
+        let .Some(from) = fd_hear(net.wires[which].fd, mut net.scratch) else { return }
+        net_hear_datagram(mut net, which, from, wall, mut events)
+    }
+}
+
+/// Asks the poller to say when a wire takes more, or no longer to.
+priv fn net_watch_wire(mut net: Connections, which: u64) needs { NetHost } {
+    let interest = std.sys.Interest.of(.Readable)
+    let interest = if net.wires[which].is_full { interest.with(.Writable) } else { interest }
+    std.sys.Poll.modify(mut net.poller, net.wires[which].fd, std.sys.Token { raw: WIRE + which }, interest) ?? {}
+}
+
+/// The datagram in `net.scratch`, which `from` sent.
+priv fn net_hear_datagram(
+    mut net: Connections, which: u64, from: std.sys.SocketAddr, wall: std.time.Timestamp, mut events: NetEvents,
+) needs { NetHost } {
+    let head = packet_head(net.scratch, 0) catch { QuicFault { .. } => return }
+    let place = QuicPlace { at: from, wire: which }
+    let known = net.names.get_cloned(net_name(net, head.to))
+    if known is .None && head.kind is .Short {
+        if !net_hear_reset(mut net, place, mut events) { net_reset(mut net, place, head) }
+        return
+    }
+    let slot = match known {
+        .Some(slot) => slot.to_u64(),
+        .None => { let .Some(slot) = net_meet(mut net, place, head) else { return }; slot },
+    }
+    quic_hear(mut net.webs[slot].quic, net.scratch, place, net.faith, net.now, wall, mut net.chance, mut net.desk)
+    // Nothing in it could be opened: that was no client.
+    if known is .None && net.webs[slot].quic.spaces[FIRST_SPACE].heard.list.len() == 0 {
+        net_unseat_web(mut net, slot)
+        return
+    }
+    net_note_names(mut net, slot)
+    let id = net_web_id(net, slot)
+    web_work(mut net.webs[slot], id, net.now, mut events)
+    net_go_on(mut net, slot)
+}
+
+/// Whether the datagram in `net.scratch`, under no name that is known, is one that only they could
+/// send who have forgotten a connection of ours: that is over then.
+priv fn net_hear_reset(mut net: Connections, place: QuicPlace, mut events: NetEvents) -> bool {
+    let length = net.scratch.len()
+    if length < LEAST_RESET { return false }
+    let token = net.name_key.hash13(net.scratch.view_range(length - 16, length))
+    let .Some(slot) = net.names.get_cloned(token) else { return false }
+    let slot = slot.to_u64()
+    let is_theirs = net.webs[slot].quic.way.place == place && quic_is_forgotten(net.webs[slot].quic, net.scratch)
+    if !is_theirs { return false }
+    quic_over(mut net.webs[slot].quic, QuicEnd { code: 0, is_theirs: true, is_app: false, reason: "" })
+    let id = net_web_id(net, slot)
+    web_work(mut net.webs[slot], id, net.now, mut events)
+    net_go_on(mut net, slot)
+    true
+}
+
+/// Tells who speaks to a connection that is not here any more that it is so, or they would go on
+/// until their patience ends.
+priv fn net_reset(mut net: Connections, place: QuicPlace, head: PacketHead) needs { NetHost } {
+    if !net.wires[place.wire].is_door || net.now < net.reset_at { return }
+    net.outgoing.clear()
+    let token = quic_token(net.token_key, head.to)
+    if !put_reset(mut net.outgoing, token, net.scratch.len(), mut net.chance) { return }
+    net.reset_at = net.now + RESET_REST
+    let _ = fd_say(net.wires[place.wire].fd, place.at, net.outgoing)
+}
+
+/// A datagram for nobody who is here: a new client's first, if it is one of those that are welcome.
+priv fn net_meet(mut net: Connections, place: QuicPlace, head: PacketHead) -> Option<u64> needs { NetHost } {
+    let which = place.wire
+    if !net.wires[which].is_door || net.scratch.len() < QUIC_LEAST || !(head.kind is .Initial) { return .None }
+    if head.version != QUIC_VERSION {
+        net.outgoing.clear()
+        put_negotiation(mut net.outgoing, head)
+        let _ = fd_say(net.wires[which].fd, place.at, net.outgoing)
+        return .None
+    }
+    if head.to.length < 8 || net.count() >= net.limits.connections { return .None }
+    let name = quic_new_name(net.token_key, mut net.chance)
+    let window = window_for(net.limits.message, false)
+    let quic = quic_answer(place, head, name, net.limits, window, net.now, mut net.chance)
+    let slot = net_seat_web(mut net, web_new(move quic, 1, "", "", net.limits, net.now))
+    net_make_way(mut net)
+    net.strangers.push_back(Stranger { slot: slot.to_u32(), turn: net.webs[slot].turn })
+    .Some(slot)
+}
+
+/// Lets go of the oldest stranger where there are as many as there may be: anyone can send first
+/// packets from addresses that are not theirs, and with those take every place there is for as long as
+/// a greeting may last. Who is there answers in the time of a round trip.
+priv fn net_make_way(mut net: Connections) {
+    while net.strangers.len() > std.num.max(net.limits.connections / 4, 16) {
+        let .Some(oldest) = net.strangers.pop_front() else { return }
+        let slot = oldest.slot.to_u64()
+        let is_there = net.webs[slot].turn == oldest.turn && !net.webs[slot].is_vacant
+        if is_there && !net.webs[slot].quic.is_confirmed { net_unseat_web(mut net, slot); return }
+    }
+}
+
+/// Sends what this one has to say and may, and lets go of it once it is over.
+priv fn net_write_web(mut net: Connections, slot: u64) needs { NetHost } {
+    net.webs[slot].is_dirty = false
+    if net.webs[slot].is_vacant { return }
+    web_go(mut net.webs[slot], net.now)
+    loop {
+        let which = net.webs[slot].quic.way.place.wire
+        if net.wires[which].is_full {
+            net.webs[slot].is_dirty = true
+            net.stuck.push((WEB + slot).to_u32())
+            break
+        }
+        net.outgoing.clear()
+        let .Some(to) = quic_say(mut net.webs[slot].quic, net.now, mut net.desk, mut net.outgoing) else { break }
+        if net.wires[to.wire].is_full || fd_say(net.wires[to.wire].fd, to.at, net.outgoing) { continue }
+        net.wires[to.wire].is_full = true
+        net.wires[to.wire].held.clear()
+        net.wires[to.wire].held.push_bytes(net.outgoing)
+        net.wires[to.wire].held_for = to.at
+        net_watch_wire(mut net, to.wire)
+    }
+    if net.webs[slot].quic.phase is .Over { net_unseat_web(mut net, slot); return }
+    net_set_web_clock(mut net, slot)
+}
+
+priv fn net_set_web_clock(mut net: Connections, slot: u64) {
+    let at = web_clock(net.webs[slot])
+    if at >= net.webs[slot].armed { return }
+    net.webs[slot].armed = at
+    timers_set(mut net.timers, at, WEB + slot, net.webs[slot].turn)
+}
+
+/// The time a connection waited for has come.
+priv fn net_look_at_web_clock(mut net: Connections, timer: Timer, mut events: NetEvents) {
+    let slot = timer.whose - WEB
+    if net.webs[slot].turn != timer.turn { return }
+    net.webs[slot].armed = FOREVER
+    if web_clock(net.webs[slot]) > net.now { net_set_web_clock(mut net, slot); return }
+    let id = net_web_id(net, slot)
+    web_tick(mut net.webs[slot], id, net.now, mut events)
+    net_go_on(mut net, slot)
+}
+
+/// Tells everyone on a wire that we are gone.
+priv fn net_leave_wires(mut net: Connections) needs { NetHost } {
+    for slot in 0..net.webs.len() {
+        if net.webs[slot].is_vacant { continue }
+        quic_close(mut net.webs[slot].quic, 0, false, "", net.now)
+        net_write_web(mut net, slot)
+    }
+}
+
+/// The name in a `Host` header without its port.
+priv fn name_of_host(host: str) -> str {
+    let last = std.text.find(host, "]") ?? 0
+    let end = std.text.find(host[last..], ":") ?? host.len() - last
+    std.text.from_utf8_lossy(host[0..last + end])
+}

@@ -1,0 +1,588 @@
+/// Rigid bodies: solids that fall, turn, tip over, slide, stack and come to rest, the same to the bit on
+/// every machine.
+///
+/// A body is a convex solid with a mass ([[Form]]: a hull, so a box, a wedge, a beam, an eight-sided drum)
+/// and how it stands and moves ([[Rigid]], plain data a game keeps in its world). [[Rigids.step]] moves
+/// every body of a world by a tick among what stands still ([[Around]]: hulls, and the ground as how far a
+/// point is above it) and among each other.
+///
+/// - **Contacts are found once a tick, before anything moves,** out to as far as a body can come in it:
+///   what would be passed through in a tick is met, however thin and fast. Two solids hold each other at
+///   up to four points ([[touch]]: separating axes, then one's face cut to the other's); the ground holds
+///   a body at points spread over its corners, edges and faces.
+/// - **Solved in small steps** ([[solve]]), soft where bodies overlap, so a stack neither sinks nor
+///   shakes, and nothing that a wall was built into is thrown out of it.
+/// - **What a contact pushed is remembered** ([[Grips]]) and started from in the next tick: that is what
+///   lets a tower stand. It is part of a body's state, or a restored world would go on otherwise than the
+///   one it was saved from. A game whose bodies never stack may leave it out (give an empty one every
+///   tick).
+/// - **At rest a body sleeps** ([[Rigid.asleep]]), with all it touches, and costs nothing: it is neither
+///   moved nor written. What strikes it wakes it; whatever else changes under it (ground dug away, a wall
+///   gone, a body taken out of the world) is the game's to say ([[wake]]).
+/// - **What a body struck hardest** is told ([[RigidBody.struck]]): where, how fast, how hard, for a game
+///   to break it, or whoever is there, and to sound it.
+///
+/// Nothing allocates once [[Rigids]] has grown to the bodies it moves; it holds scratch, no state.
+namespace ig.physics
+
+/// How a body stands and moves.
+@repr(C)
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Rigid {
+    /// The middle of its mass.
+    pub pos: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// How its form is turned about it.
+    pub turn: Turn = Turn.NONE
+    pub vel: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// An axis times radians a second.
+    pub spin: ig.math.Vec3 = ig.math.Vec3.ZERO
+    /// Ticks it has been still, up to [[Rigid.SLEEPS]].
+    pub still: u32 = 0
+}
+
+/// Ticks a body (and all it touches) is still before it sleeps.
+pub const Rigid.SLEEPS: u32 = 30
+
+pub fn Rigid.at(pos: ig.math.Vec3) -> Rigid { Rigid { pos } }
+
+@inline pub fn Rigid.asleep(r: Rigid) -> bool { r.still >= Rigid.SLEEPS }
+
+pub fn Rigid.wake(mut r: Rigid) { r.still = 0 }
+
+/// Where a point of its form (from the middle of its mass, along its own axes) is.
+pub fn Rigid.point(r: Rigid, own: ig.math.Vec3) -> ig.math.Vec3 { r.pos.add(r.turn.of(own)) }
+
+/// How fast what of it is at `at` moves.
+pub fn Rigid.speed_at(r: Rigid, at: ig.math.Vec3) -> ig.math.Vec3 { r.vel.add(r.spin.cross(at.sub(r.pos))) }
+
+priv fn Rigid.sound(r: Rigid) -> bool { (r.pos.length_squared() + r.vel.length_squared() + r.spin.length_squared()).is_finite() }
+
+/// What one contact of a body pushed it with in the last tick: where (along the body's own axes), and the
+/// push.
+@repr(C)
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Grip { pub at: ig.math.Vec3 = ig.math.Vec3.ZERO, pub push: ig.math.Vec3 = ig.math.Vec3.ZERO }
+
+/// What the contacts of a body pushed it with in the last tick, by where they are on it.
+@repr(C)
+@derive(Copy, Eq, Default, Show, ig.kernel.Pod)
+pub struct Grips { pub all: [Grip; 8] = [Grip {}; 8] }
+
+pub const Grips.MOST: u64 = 8
+
+/// Written as the array it is.
+impl std.Json for Grips {
+    fn to_json(g: Grips, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        for k in 0..Grips.MOST {
+            if k > 0 { std.json.put(mut out, mut at, ",") }
+            std.Json.to_json(g.all[k], mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Grips fails { std.json.Bad } {
+        let start = at
+        let read: Vec<Grip> = std.Json.from_json(bytes, mut at)?
+        if read.len() != Grips.MOST { fail std.json.Bad { at: start, field: .None, expected: "${Grips.MOST} grips", found: .Other } }
+        let g = Grips {}
+        for k in 0..Grips.MOST { g.all[k] = read[k] }
+        g
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Grips fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Grips fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "${Grips.MOST} grips", found: .Missing } }
+}
+
+/// The most points of a form the ground is asked about.
+priv const PROBES: u64 = 48
+
+/// What a body is: its solid about the middle of its mass, how heavy, how rough. Worked out once.
+@derive(Copy)
+pub struct Form {
+    block: Block
+    mass: f32
+    /// One over how hard it is to turn about each of its own axes.
+    loose: ig.math.Vec3
+    /// How far its furthest corner is from its middle.
+    radius: f32
+    probes: [ig.math.Vec3; 48]
+    probe_count: u64
+    /// From the hull's own origin to the middle of its mass.
+    middle: ig.math.Vec3
+    /// 0 slides like wet ice, 0.6 is wood on wood, 1 is rubber.
+    pub friction: f32
+    /// The share of its speed it keeps as it strikes something.
+    pub bounce: f32
+    /// The share of its speed (and spin) the air takes in a second.
+    pub drag: f32
+}
+
+/// `hull` of `density` kilograms a cubic metre throughout.
+pub fn Form.of(hull: ig.spatial.Hull, density: f32) -> Form {
+    let (volume, middle, inertia) = Block.of(hull).mass()
+    Form.weighed(hull, volume * density, middle, inertia)
+}
+
+/// `hull` whose mass (kilograms) lies otherwise than evenly in it: its `middle`, and per kilogram how hard
+/// it is to turn about each axis through that middle (square metres).
+pub fn Form.weighed(hull: ig.spatial.Hull, mass: f32, middle: ig.math.Vec3, inertia: ig.math.Vec3) -> Form {
+    let block = Block.of(hull).placed(Turn.NONE, middle.neg())
+    let heavy: f32 = if mass > 1e-3 { mass } else { 1e-3 }
+    let radius: f32 = 0.0
+    for k in 0..block.corner_count {
+        let l = block.corner(k).length()
+        if l > radius { radius = l }
+    }
+    // Nothing turns more easily than a rod a hundredth as thick as the body is long.
+    let least = radius * radius * 1e-4
+    let i = inertia.max(ig.math.Vec3.splat(least)).scale(heavy)
+    let form = Form {
+        block,
+        mass: heavy,
+        loose: ig.math.vec3(1.0 / i.x, 1.0 / i.y, 1.0 / i.z),
+        radius,
+        probes: [ig.math.Vec3.ZERO; 48],
+        probe_count: 0,
+        middle,
+        friction: 0.6,
+        bounce: 0.0,
+        drag: 0.05,
+    }
+    form.probe()
+    form
+}
+
+/// The points the ground is asked about: its corners, the middles of its faces, and points along its
+/// edges as close together as there is room for (half a metre at the closest).
+priv fn Form.probe(mut form: Form) {
+    let block = form.block
+    for k in 0..block.corner_count { form.ask(block.corner(k)) }
+    for s in 0..block.side_count {
+        let side = block.sides[s]
+        let sum = ig.math.Vec3.ZERO
+        for k in 0..side.count.to_u64() { sum = sum.add(block.corner(side.around[k].to_u64())) }
+        form.ask(sum.scale(1.0 / side.count.to_f32()))
+    }
+    let room = PROBES - block.corner_count - block.side_count
+    let gap: f32 = 0.5
+    while true {
+        let sum: u64 = 0
+        for k in 0..block.edge_count { sum += along(block, k, gap) }
+        if sum <= room { break }
+        gap *= 1.25
+    }
+    for k in 0..block.edge_count {
+        let edge = block.edges[k]
+        let (a, b) = (block.corner(edge.from.to_u64()), block.corner(edge.to.to_u64()))
+        let n = along(block, k, gap)
+        for i in 1..=n { form.ask(a.lerp(b, i.to_f32() / (n + 1).to_f32())) }
+    }
+}
+
+priv fn Form.ask(mut form: Form, p: ig.math.Vec3) {
+    if form.probe_count < PROBES {
+        form.probes[form.probe_count] = p
+        form.probe_count += 1
+    }
+}
+
+/// How many points `gap` apart there are along an edge.
+priv fn along(block: Block, k: u64, gap: f32) -> u64 {
+    let edge = block.edges[k]
+    (block.corner(edge.to.to_u64()).sub(block.corner(edge.from.to_u64())).length() / gap).floor().to_u64()
+}
+
+pub fn Form.mass(form: Form) -> f32 { form.mass }
+
+/// The middle of its mass, from the origin its hull was given about.
+pub fn Form.middle(form: Form) -> ig.math.Vec3 { form.middle }
+
+/// The box round it as it stands.
+pub fn Form.bounds(form: Form, state: Rigid) -> ig.math.Aabb { form.block.placed(state.turn, state.pos).bounds }
+
+/// Whether the box `bounds` overlaps it as it stands.
+pub fn Form.overlaps(form: Form, state: Rigid, bounds: ig.math.Aabb) -> bool {
+    let placed = form.block.placed(state.turn, state.pos)
+    placed.bounds.overlaps(bounds) && touch(placed, Block.boxed(bounds), 0.0).is_some()
+}
+
+/// A body as it is stepped.
+@derive(Copy)
+pub struct RigidBody {
+    pub state: Rigid
+    pub grips: Grips = Grips {}
+    /// What it is, by its place in the list of forms given with it.
+    pub form: u32
+    /// What it struck hardest in the last step (written by it).
+    pub struck: Option<Struck> = .None
+}
+
+/// A blow a body took: against what stands still, or another body.
+@derive(Copy, Eq, Show)
+pub struct Struck {
+    pub at: ig.math.Vec3
+    /// Out of what it struck, towards it.
+    pub normal: ig.math.Vec3
+    /// How fast the two met there, m/s.
+    pub speed: f32
+    /// The body it struck, by its place in the list.
+    pub body: Option<u32>
+}
+
+/// What stands still round the bodies.
+pub trait Around {
+    /// The solids whose boxes overlap `near`, added to `out` in an order that depends on the world
+    /// alone.
+    fn solids(w: Self, near: ig.math.Aabb, mut out: Vec<ig.spatial.Hull>)
+
+    /// How far the point `at` is above the ground (negative: how deep in it), and which way out of it is;
+    /// none where that is further than `reach`, or there is none.
+    fn ground(_w: Self, _at: ig.math.Vec3, _reach: f32) -> Option<(f32, ig.math.Vec3)> { .None }
+}
+
+/// How a step goes.
+@derive(Copy)
+pub struct RigidSettings {
+    /// Seconds.
+    pub dt: f32
+    pub gravity: ig.math.Vec3
+    /// Nothing moves faster, m/s.
+    pub terminal_speed: f32
+}
+
+/// Slower than this, m/s, a body is still.
+priv const STILL: f32 = 0.05
+/// A body that was not still so many ticks ago wakes what it touches.
+priv const LIVELY: u32 = 6
+/// How near counts as touching, metres.
+priv const TOUCHING: f32 = 0.02
+/// Nothing turns faster, radians a second.
+priv const FASTEST_SPIN: f32 = 40.0
+/// How near one of the last tick's pushes has to be to be this contact's, metres.
+priv const REMEMBERED: f32 = 0.05
+
+/// Wake those of `bodies` whose box, grown by a little, overlaps `near`: something under or beside them
+/// changed.
+pub fn wake(mut bodies: [RigidBody], forms: [Form], near: ig.math.Aabb) {
+    for k in 0..bodies.len() {
+        let state = bodies[k].state
+        if !state.asleep() { continue }
+        if swollen(forms[bodies[k].form.to_u64()].bounds(state), 0.1).overlaps(near) || ig.math.fault("physics.wake_wakes_all") {
+            bodies[k].state.wake()
+        }
+    }
+}
+
+@inline
+priv fn swollen(b: ig.math.Aabb, by: f32) -> ig.math.Aabb {
+    let much = ig.math.Vec3.splat(by)
+    ig.math.Aabb { min: b.min.sub(much), max: b.max.add(much) }
+}
+
+/// A probe that found the ground: where it is, how far above it, and the way out of it.
+@derive(Copy)
+priv struct Found { held: Held, normal: ig.math.Vec3 }
+
+/// Moves bodies (see the file's docs). Holds scratch only: a step from a new one is the same.
+@derive(Default)
+pub struct Rigids {
+    blocks: Vec<Block> = []
+    /// How far each could come this tick, and its box grown by that.
+    reach: Vec<f32> = []
+    boxes: Vec<ig.math.Aabb> = []
+    /// Bodies by where their boxes begin along x: that, in the order of numbers, over the body.
+    order: Vec<u64> = []
+    /// Two bodies each, the first over the second.
+    pairs: Vec<u64> = []
+    movers: Vec<Mover> = []
+    contacts: Vec<Contact> = []
+    hulls: Vec<ig.spatial.Hull> = []
+    /// Which group of bodies touching each other each is in (a union–find's parents).
+    groups: Vec<u32> = []
+    stillest: Vec<u32> = []
+}
+
+/// Move `bodies` by a tick, in place. The order they come in is part of the outcome: a world's own (by
+/// entity id).
+pub fn Rigids.step<A: Around>(mut r: Rigids, mut bodies: [RigidBody], forms: [Form], around: A, settings: RigidSettings) {
+    let awake = false
+    for k in 0..bodies.len() {
+        bodies[k].struck = .None
+        awake = awake || !bodies[k].state.asleep()
+    }
+    if !awake { return }
+    r.place(mut bodies, forms, settings)
+    r.pair(bodies)
+    if r.stir(mut bodies, settings) { r.pair(bodies) }
+    r.gather(bodies, forms, settings)
+    r.meet_each_other(bodies, forms)
+    r.meet_around(bodies, forms, around)
+    solve(mut r.movers, mut r.contacts, settings.dt)
+    r.finish(mut bodies, forms)
+}
+
+/// Where every body's solid is, and how far it could come.
+priv fn Rigids.place(mut r: Rigids, mut bodies: [RigidBody], forms: [Form], settings: RigidSettings) {
+    r.blocks.clear()
+    r.reach.clear()
+    r.boxes.clear()
+    let falls = settings.gravity.length() * settings.dt
+    for k in 0..bodies.len() {
+        let form = forms[bodies[k].form.to_u64()]
+        let s = bodies[k].state
+        if !s.sound() {
+            s.vel = ig.math.Vec3.ZERO
+            s.spin = ig.math.Vec3.ZERO
+            if !s.pos.length_squared().is_finite() { s.pos = ig.math.Vec3.ZERO }
+        }
+        s.turn = s.turn.normalized()
+        s.vel = shortened(s.vel, settings.terminal_speed)
+        s.spin = shortened(s.spin, FASTEST_SPIN)
+        bodies[k].state = s
+        let fast = if ig.math.fault("physics.reach_is_not_ahead") { 0.0 } else { s.vel.length() }
+        let reach = if s.asleep() { 0.0 } else { (fast + falls + s.spin.length() * form.radius) * settings.dt }
+        let block = form.block.placed(s.turn, s.pos)
+        r.boxes.push(swollen(block.bounds, reach + TOUCHING))
+        r.blocks.push(block)
+        r.reach.push(reach)
+    }
+}
+
+/// Every two bodies that could touch this tick, one of them awake, in order.
+priv fn Rigids.pair(mut r: Rigids, bodies: [RigidBody]) {
+    r.order.clear()
+    r.pairs.clear()
+    for k in 0..bodies.len() {
+        let rank = (ig.spatial.total_order(r.boxes[k].min.x).to_i64() + 0x8000_0000).to_u64()
+        r.order.push(rank << 32 | k)
+    }
+    r.order.sort_unstable()
+    for n in 0..r.order.len() {
+        let i = r.order[n] & 0xffff_ffff
+        let mine = r.boxes[i]
+        let asleep = bodies[i].state.asleep()
+        for m in n + 1..r.order.len() {
+            let j = r.order[m] & 0xffff_ffff
+            let other = r.boxes[j]
+            if other.min.x > mine.max.x { break }
+            if mine.overlaps(other) && !(asleep && bodies[j].state.asleep()) {
+                r.pairs.push(if i < j { i << 32 | j } else { j << 32 | i })
+            }
+        }
+    }
+    r.pairs.sort_unstable()
+}
+
+/// Wake what lively bodies touch; whether any was.
+priv fn Rigids.stir(r: Rigids, mut bodies: [RigidBody], settings: RigidSettings) -> bool {
+    let woke = false
+    for pair in r.pairs {
+        let (i, j) = (pair >> 32, pair & 0xffff_ffff)
+        let (up, down) = if bodies[i].state.asleep() { (j, i) } else { (i, j) }
+        if !bodies[down].state.asleep() || bodies[up].state.still >= LIVELY { continue }
+        let .Some(patch) = touch(r.blocks[up], r.blocks[down], r.reach[up] + TOUCHING) else { continue }
+        if ig.math.fault("physics.sleepers_never_struck_awake") { continue }
+        for k in 0..patch.count {
+            let point = patch.points[k]
+            let closing = -bodies[up].state.speed_at(point.at).dot(patch.normal) * settings.dt
+            if point.apart < TOUCHING + if closing > 0.0 { closing } else { 0.0 } {
+                // It has been still for a while: it wakes nothing else until something moves it.
+                bodies[down].state.still = LIVELY
+                woke = true
+                break
+            }
+        }
+    }
+    woke
+}
+
+/// The bodies as the solver moves them, after the one that never moves.
+priv fn Rigids.gather(mut r: Rigids, bodies: [RigidBody], forms: [Form], settings: RigidSettings) {
+    r.contacts.clear()
+    r.movers.clear()
+    r.movers.push(Mover {})
+    let small = settings.dt / STEPS.to_f32()
+    for body in bodies {
+        let s = body.state
+        if s.asleep() {
+            r.movers.push(Mover {})
+            continue
+        }
+        let form = forms[body.form.to_u64()]
+        r.movers.push(Mover {
+            vel: s.vel,
+            spin: s.spin,
+            light: 1.0 / form.mass,
+            loose: Rows.turned(form.loose, s.turn),
+            pull: settings.gravity.scale(small),
+            keeps: 1.0 / (1.0 + form.drag * small),
+        })
+    }
+}
+
+priv fn Rigids.meet_each_other(mut r: Rigids, bodies: [RigidBody], forms: [Form]) {
+    for n in 0..r.pairs.len() {
+        let (i, j) = (r.pairs[n] >> 32, r.pairs[n] & 0xffff_ffff)
+        let .Some(patch) = touch(r.blocks[i], r.blocks[j], r.reach[i] + r.reach[j] + TOUCHING) else { continue }
+        let (a, b) = (forms[bodies[i].form.to_u64()], forms[bodies[j].form.to_u64()])
+        let bounce = if a.bounce > b.bounce { a.bounce } else { b.bounce }
+        let contact = Contact.new(i + 1, j + 1, patch.normal, (a.friction * b.friction).sqrt(), bounce)
+        contact.held(r.movers, bodies[i], bodies[j].state.pos, patch)
+        r.contacts.push(contact)
+    }
+}
+
+priv fn Rigids.meet_around<A: Around>(mut r: Rigids, bodies: [RigidBody], forms: [Form], around: A) {
+    for k in 0..bodies.len() {
+        let state = bodies[k].state
+        if state.asleep() { continue }
+        let form = forms[bodies[k].form.to_u64()]
+        let reach = r.reach[k] + TOUCHING
+        let near = r.boxes[k]
+        r.hulls.clear()
+        Around.solids(around, near, mut r.hulls)
+        for h in 0..r.hulls.len() {
+            if !r.hulls[h].bounds.overlaps(near) { continue }
+            let .Some(patch) = touch(r.blocks[k], Block.of(r.hulls[h]), reach) else { continue }
+            let contact = Contact.new(k + 1, 0, patch.normal, form.friction, form.bounce)
+            contact.held(r.movers, bodies[k], state.pos, patch)
+            r.contacts.push(contact)
+        }
+        let found: [Found; 48] = [Found { held: Held {}, normal: ig.math.Vec3.ZERO }; 48]
+        let points: [Held; 48] = [Held {}; 48]
+        let count: u64 = 0
+        for p in 0..form.probe_count {
+            let at = state.point(form.probes[p])
+            let .Some((apart, normal)) = Around.ground(around, at, reach) else { continue }
+            points[count] = Held { at, apart }
+            found[count] = Found { held: points[count], normal }
+            count += 1
+        }
+        // The ground turns: a contact for each point that holds the body as well as all do.
+        let most = widest(points[0..count], ig.math.Vec3.UP)
+        for n in 0..most.count {
+            let point = most.points[n]
+            for f in 0..count {
+                if found[f].held.at != point.at { continue }
+                let normal = found[f].normal
+                let contact = Contact.new(k + 1, 0, normal, form.friction, form.bounce)
+                contact.held(r.movers, bodies[k], state.pos, Patch.one(normal, point.at, point.apart))
+                r.contacts.push(contact)
+                break
+            }
+        }
+    }
+}
+
+/// Where the bodies are after the step, what they struck, and which of them sleep.
+priv fn Rigids.finish(mut r: Rigids, mut bodies: [RigidBody], forms: [Form]) {
+    r.groups.clear()
+    for k in 0..bodies.len() {
+        r.groups.push(k.to_u32())
+        if !bodies[k].state.asleep() { bodies[k].grips = Grips {} }
+    }
+    for c in 0..r.contacts.len() {
+        let k = r.contacts[c].a - 1
+        let state = bodies[k].state
+        let hardest: Option<u64> = .None
+        for p in 0..r.contacts[c].count {
+            let point = r.contacts[c].points[p]
+            if !(point.given > 0.0) { continue }
+            if hardest is .Some(h) && !(point.met < r.contacts[c].points[h].met) {} else { hardest = .Some(p) }
+            if !state.asleep() {
+                bodies[k].grips.remember(Grip { at: state.turn.back(point.arm), push: r.contacts[c].push(point) })
+            }
+        }
+        let .Some(h) = hardest else { continue }
+        let normal = r.contacts[c].normal
+        let at = state.pos.add(r.contacts[c].points[h].arm)
+        let speed = -r.contacts[c].points[h].met
+        if r.contacts[c].b == 0 {
+            bodies[k].tell(Struck { at, normal, speed, body: .None })
+            continue
+        }
+        let j = r.contacts[c].b - 1
+        bodies[k].tell(Struck { at, normal, speed, body: .Some(j.to_u32()) })
+        bodies[j].tell(Struck { at, normal: normal.neg(), speed, body: .Some(k.to_u32()) })
+        if !state.asleep() && !bodies[j].state.asleep() {
+            let (a, b) = (root(r.groups, k), root(r.groups, j))
+            if a > b { r.groups[a] = b.to_u32() } else { r.groups[b] = a.to_u32() }
+        }
+    }
+    r.stillest.clear()
+    for _ in 0..bodies.len() { r.stillest.push(Rigid.SLEEPS) }
+    for k in 0..bodies.len() {
+        let s = bodies[k].state
+        if s.asleep() { continue }
+        let m = r.movers[k + 1]
+        s.vel = m.vel
+        s.spin = m.spin
+        s.pos = s.pos.add(m.moved)
+        s.turn = s.turn.then(m.turned).normalized()
+        let still = m.vel.length() < STILL && m.spin.length() * forms[bodies[k].form.to_u64()].radius < 2.0 * STILL
+        s.still = if still { s.still + 1 } else { 0 }
+        bodies[k].state = s
+        let group = root(r.groups, k)
+        if s.still < r.stillest[group] || ig.math.fault("physics.group_sleeps_by_its_last") { r.stillest[group] = s.still }
+    }
+    for k in 0..bodies.len() {
+        if r.stillest[root(r.groups, k)] >= Rigid.SLEEPS {
+            bodies[k].state.vel = ig.math.Vec3.ZERO
+            bodies[k].state.spin = ig.math.Vec3.ZERO
+            bodies[k].state.still = Rigid.SLEEPS
+        } else if bodies[k].state.asleep() {
+            bodies[k].state.still = Rigid.SLEEPS - 1
+        }
+    }
+}
+
+priv fn root(groups: [u32], of: u64) -> u64 {
+    let k = of
+    while groups[k].to_u64() != k { k = groups[k].to_u64() }
+    k
+}
+
+priv fn shortened(v: ig.math.Vec3, most: f32) -> ig.math.Vec3 {
+    let square = v.length_squared()
+    if square > most * most { v.scale(most / square.sqrt()) } else { v }
+}
+
+priv fn RigidBody.tell(mut body: RigidBody, blow: Struck) {
+    if body.struck is .Some(s) && !(blow.speed > s.speed) { return }
+    body.struck = .Some(blow)
+}
+
+/// Keep `grip`, in the place of the weakest if there is no room.
+priv fn Grips.remember(mut grips: Grips, grip: Grip) {
+    let weakest: u64 = 0
+    for k in 1..Grips.MOST {
+        if grips.all[k].push.length_squared() < grips.all[weakest].push.length_squared() { weakest = k }
+    }
+    if grip.push.length_squared() > grips.all[weakest].push.length_squared() { grips.all[weakest] = grip }
+}
+
+/// Make it hold `body` at the points of `patch` (`other`: the middle of the other's mass), each started
+/// from what was pushed there in the last tick.
+priv fn Contact.held(mut contact: Contact, movers: [Mover], body: RigidBody, other: ig.math.Vec3, patch: Patch) {
+    let used: [bool; 8] = [false; 8]
+    for p in 0..patch.count {
+        let point = patch.points[p]
+        let arm = point.at.sub(body.state.pos)
+        let own = body.state.turn.back(arm)
+        let nearest: Option<u64> = .None
+        let least = REMEMBERED * REMEMBERED
+        for k in 0..Grips.MOST {
+            let grip = body.grips.all[k]
+            let off = grip.at.sub(own).length_squared()
+            if !used[k] && off < least && grip.push.dot(patch.normal) > 0.0 {
+                least = off
+                nearest = .Some(k)
+            }
+        }
+        let push = ig.math.Vec3.ZERO
+        if nearest is .Some(k) && !ig.math.fault("physics.grips_forgotten") {
+            used[k] = true
+            push = body.grips.all[k].push
+        }
+        contact.hold(movers, arm, point.at.sub(other), point.apart, push)
+    }
+}

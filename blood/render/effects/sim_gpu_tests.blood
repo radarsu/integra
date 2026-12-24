@@ -1,0 +1,286 @@
+/// The GPU's steps of simulated particles held to the CPU's, and the depth buffer met.
+namespace ig.render
+
+/// The first `size` bytes of `buffer` as words, waited for.
+priv fn read_words(mut core: Core, buffer: ig.gpu.Buffer, size: u64) -> Vec<u32> needs { ig.gpu.Driver } {
+    let slot = ReadSlot.new(mut core, "words", size)
+    let encoder = core.gpu.encoder("read words")
+    encoder.copy_buffer(buffer, 0, slot.buffer, 0, size)
+    core.gpu.submit(move encoder)
+    slot.recorded(size)
+    slot.ask(mut core)
+    core.gpu.wait()
+    let words: Vec<u32> = []
+    if slot.arrived(mut core) is .Some(readback) { words = words_of(core.gpu.read_bytes(readback)) }
+    slot.destroy(mut core)
+    words
+}
+
+/// `buffer`'s first `count` particles.
+priv fn read_pool(mut core: Core, buffer: ig.gpu.Buffer, count: u64) -> Vec<u32> needs { ig.gpu.Driver } {
+    read_words(mut core, buffer, count * ig.gpu.Packed.size<VfxSimParticle>())
+}
+
+/// Words of a particle: where its fields are.
+priv const POOL_WORDS: u64 = 20
+priv fn pool_vec(pool: [u32], at: u64) -> ig.math.Vec3 {
+    ig.math.vec3(std.f32.from_bits(pool[at]), std.f32.from_bits(pool[at + 1]), std.f32.from_bits(pool[at + 2]))
+}
+
+/// Sparks thrown over a gentle slope (a grid of heights), bouncing, riding curl noise, a third of their hits chipping
+/// two children off the surface.
+priv fn sparks_and_chips() -> [VfxSimLayer; 2] {
+    let ground = vec4(-4.0, -4.0, 8.0 / (GROUND_CELLS - 1).to_f32(), GROUND_CELLS.to_f32())
+    let sparks = VfxSimLayer {
+        gravity: .{ x: 0.0, y: -12.0, z: 0.0 }, drag: 1.5, scale: 1.0, hit: .Bounce, bounce: 0.4, friction: 0.3
+        rest: 1.0, substeps: 2, on_hit: .{ layer: 1, count: 2, most: 64, hits: 1 }, chance: .{ x: 0.35, y: 0.0 }
+        seed: 77, first: 0, capacity: 128, ground
+    }
+    let _ = sparks.add_flow(.Curl { strength: 0.8, size: 0.6, evolve: 0.3 })
+    let chips = VfxSimLayer {
+        gravity: .{ x: 0.0, y: -12.0, z: 0.0 }, drag: 3.0, scale: 1.0, hit: .Bounce, bounce: 0.2, friction: 0.5
+        seed: 91, speed: .{ x: 0.5, y: 1.5 }, life: .{ x: 0.2, y: 0.4 }, spread: 1.2, inherit: 0.25, aim: .Normal
+        first: 128, capacity: 256, ground
+    }
+    [sparks, chips]
+}
+
+priv fn spark_births() -> Vec<SimBirth> {
+    let births: Vec<SimBirth> = []
+    for i: u32 in 0..96 {
+        let h: [f32; 12] = [0.0; 12]
+        for k: u32 in 1..12 { h[k.to_u64()] = emit_hash(5, k, i) }
+        births.push(.{ slot: i, particle: .{
+            id: i, born: h[4] * 0.1, life: 0.8 + h[5], position: ig.math.Vec3.UP
+            velocity: .{ x: h[1] * 6.0 - 3.0, y: 2.0 + h[2] * 4.0, z: h[3] * 6.0 - 3.0 }
+            rolls: [h[6], h[7], h[8], h[9], h[10], h[11]]
+        } })
+    }
+    births
+}
+
+/// A child to be born: into which layer, of what, which of it.
+priv struct Spawned { layer: u64, event: SimEvent, j: u32 }
+
+/// Steps `pools` (a layer's particles each) from `t0` to `t1` as the shader does, the children born after.
+priv fn step_pools(layers: [VfxSimLayer], heights: [f32], mut pools: [Vec<VfxSimParticle>; 2], t0: f32, t1: f32) {
+    let spawned: Vec<Spawned> = []
+    for l in 0..2 {
+        let layer = layers[l]
+        let events: Vec<SimEvent> = []
+        for i in 0..pools[l].len() {
+            let p = pools[l][i]
+            if !p.flags.alive || p.born >= t1 { continue }
+            let _ = layer.step(
+                mut p, t0.max(p.born), t1, mut events, |x, z| layers[0].grid_height(heights, x, z)
+            )
+            pools[l][i] = p
+        }
+        let fired: [u32; 2] = [0, 0]
+        for event in events {
+            if !layer.fires(event) { continue }
+            let spec = if event.hit { layer.on_hit } else { layer.on_death }
+            let k: u64 = if event.hit { 1 } else { 0 }
+            for j: u32 in 0..spec.count {
+                if fired[k] < spec.most {
+                    fired[k] += 1
+                    spawned.push(.{ layer: spec.layer.to_u64(), event, j })
+                }
+            }
+        }
+    }
+    for s in spawned {
+        let born = layers[s.layer].child(s.event, s.j, t1, |x, z| layers[0].grid_height(heights, x, z))
+        pools[s.layer].push(born)
+    }
+}
+
+priv fn near_vec(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
+    (a.x - b.x).abs() <= 2.0e-3 * (1.0 + b.x.abs()) && (a.y - b.y).abs() <= 2.0e-3 * (1.0 + b.y.abs())
+        && (a.z - b.z).abs() <= 2.0e-3 * (1.0 + b.z.abs())
+}
+
+/// A view down -z from the origin, for the layers' order.
+priv fn ahead() -> ig.math.View { ig.math.View.looking(.{}, ig.math.Vec3.Z.neg(), ig.math.Vec3.UP, 1.0, 1.0) }
+
+/// `frame` prepared and stepped.
+pub fn GpuSim.run(
+    mut sim: GpuSim, mut core: Core, mut profiler: Profiler, frame: VfxSimFrame, depth: Option<SimDepth>
+) {
+    sim.prepare(mut core, frame, depth, ahead(), 1.0)
+    let encoder = core.gpu.encoder("step")
+    sim.encode(mut core, mut encoder, mut profiler)
+    core.gpu.submit(move encoder)
+}
+
+test "simulated particles step on the gpu as on the cpu, and meet a wall the depth buffer holds" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: Settings { gpu_timing: true, ..plain_settings() } })?
+        let profiler = Profiler.new(mut core, true)
+        let sim = GpuSim.new(mut core)
+        let layers = sparks_and_chips()
+        let n = GROUND_CELLS
+        let heights: Vec<f32> = [0.04 * (i % n).to_f32() + 0.02 * (i / n).to_f32() for i in 0..n * n]
+        let births = spark_births()
+        let pools: [Vec<VfxSimParticle>; 2] = [[], []]
+        for b in births { pools[0].push(b.particle) }
+        let dt: f32 = 1.0 / 60.0
+        for f in 0..6 {
+            for l in mut layers { l.start = (f * 12).to_f32() * dt; l.steps = 12 }
+            // Several steps in a timed frame: the first writes the start, the last the end.
+            profiler.begin()
+            sim.prepare(mut core, VfxSimFrame {
+                layers, looks: [], rows: [], heights, births: births[0..if f == 0 { births.len() } else { 0 }]
+                clears: []
+                steps: 12, dt, serial: f + 1
+            }, .None, ahead(), 1.0)
+            let encoder = core.gpu.encoder("step")
+            sim.encode(mut core, mut encoder, mut profiler)
+            profiler.finish(mut encoder, FrameStats {})
+            core.gpu.submit(move encoder)
+            profiler.submitted(mut core)
+            for k in f * 12..f * 12 + 12 {
+                step_pools(layers, heights, mut pools, k.to_f32() * dt, (k + 1).to_f32() * dt)
+            }
+        }
+        let pool = read_pool(mut core, sim.particles, 384)
+        // The sparks, slot by slot: position, velocity and what each is doing.
+        let same: u64 = 0
+        let alive: u64 = 0
+        for i in 0..pools[0].len() {
+            let ours = pools[0][i]
+            let at = i * POOL_WORDS
+            let lives = pool[at + 11] >> 31 & 1 == 1
+            assert pool[at + 18] == ours.id
+            if lives != ours.flags.alive { continue }
+            if lives { alive += 1 }
+            let alike = pool[at + 11] & 15 == ours.flags.state.index().to_u32()
+            if alike && near_vec(pool_vec(pool, at), ours.position) && near_vec(pool_vec(pool, at + 4), ours.velocity) {
+                same += 1
+            }
+        }
+        assert alive > 10 && same.to_f32() >= 0.95 * pools[0].len().to_f32()
+        // Their children, by id (where the GPU put each is its atomics' business).
+        let found: u64 = 0
+        for c in pools[1] {
+            for i in 128..384 {
+                if pool[i * POOL_WORDS + 18] == c.id {
+                    if !c.flags.alive || near_vec(pool_vec(pool, i * POOL_WORDS), c.position) { found += 1 }
+                    break
+                }
+            }
+        }
+        assert pools[1].len() > 10 && found.to_f32() >= 0.9 * pools[1].len().to_f32()
+
+        // A wall facing the camera 4 m away, filling the picture: a depth buffer holding it.
+        let size = Size { width: 64, height: 64 }
+        let eye = ig.math.vec3(0.0, 1.0, 5.0)
+        let looking = ig.math.Mat4.look_at(eye, ig.math.Vec3.UP, ig.math.Vec3.UP)
+        let view_proj = ig.math.Mat4.perspective(1.0, 1.0, 0.1, 100.0).mul(looking)
+        let clip = view_proj.transform(vec4(0.0, 1.0, 1.0, 1.0))
+        let held = Held {}
+        let wall = held.target(mut core, "wall", size, DEPTH_FORMAT)
+        let encoder = core.gpu.encoder("wall")
+        let pass = encoder.render_pass(.{
+            label: "wall", color: [], depth: .Some(.{ view: wall.view, load: .Clear(clip.z / clip.w) })
+        })
+        pass.end(mut encoder)
+        sim.reset(mut encoder)
+        core.gpu.submit(move encoder)
+        // Thrown at the wall from in front of it, away from the camera.
+        let bounced = VfxSimLayer {
+            gravity: .{}, drag: 0.0, scale: 1.0, hit: .Bounce, bounce: 0.5, depth: 1, first: 0, capacity: 64, start: 0.0
+            steps: 16
+        }
+        let spark = VfxSimParticle {
+            id: 1, born: 0.0, life: 5.0, position: .{ x: 0.0, y: 1.0, z: 3.0 }, velocity: .{ x: 0.0, y: 0.0, z: -4.0 }
+            rolls: [0.0; 6]
+        }
+        sim.run(mut core, mut profiler, VfxSimFrame {
+            layers: [bounced], looks: [], rows: [], heights: [], births: [.{ slot: 0, particle: spark }], clears: []
+            steps: 16, dt: 1.0 / 16.0, serial: 100
+        }, .Some(.{ view: wall.view, view_proj, size }))
+        let one = read_pool(mut core, sim.particles, 1)
+        // It hit the wall once, never went through, and bounced back off it at half its speed.
+        assert one[11] >> 4 & 255 == 1
+        assert pool_vec(one, 0).z > 0.95 && pool_vec(one, 4).z > 1.5
+        close_core(move core)
+    }
+}
+
+/// A layer of 64 slots from `first`, one step from its start, nothing pulling at it.
+priv fn drifting(first: u32) -> VfxSimLayer {
+    VfxSimLayer { gravity: ig.math.Vec3.ZERO, drag: 0.0, scale: 1.0, first, capacity: 64, start: 0.0, steps: 1 }
+}
+
+/// How it is drawn, its particles about `z`.
+priv fn drifting_look(z: f32) -> VfxSimLook {
+    VfxSimLook {
+        age: 0.1, at: 1.0 / 60.0, curves: 0, colors: 1, count: 1.0, centre: ig.math.vec3(0.0, 0.0, z), size_mean: 0.1
+    }
+}
+
+/// One of them, of thinning rank `rank`, going along x at a metre a second.
+priv fn drifter(slot: u32, z: f32, rank: f32) -> SimBirth {
+    SimBirth { slot, particle: .{
+        id: slot + 1, born: 0.0, life: 5.0, position: ig.math.vec3(0.0, 0.0, z), velocity: ig.math.Vec3.X
+        rolls: [rank, 0.0, 0.0, 0.0, 0.0, 0.0]
+    } }
+}
+
+test "simulated layers are drawn farthest first, and a frame given again is drawn, not stepped" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let profiler = Profiler.new(mut core, false)
+        let sim = GpuSim.new(mut core)
+        let layers = [drifting(0), drifting(64)]
+        let looks = [drifting_look(-2.0), drifting_look(-10.0)]
+        let (curves, colors) = (vec4(0.1, 1.0, 1.0, 0.0), vec4(1.0, 0.5, 0.2, 1.0))
+        let rows = [VfxRow { samples: [curves; 32] }, VfxRow { samples: [colors; 32] }]
+        let births = [drifter(0, -2.0, 0.9), drifter(64, -10.0, 0.1)]
+        let frame = VfxSimFrame { layers, looks, rows, heights: [], births, clears: [], steps: 1, serial: 1 }
+        sim.run(mut core, mut profiler, frame, .None)
+        // The far layer's block first, then the near one's, each at its centre's depth.
+        assert sim.particle_depths.len() == 128 && sim.sprite_depths.is_empty()
+        assert sim.particle_depths[0..64].all(|d| (d - 10.0).abs() < 1.0e-4)
+        assert sim.particle_depths[64..128].all(|d| (d - 2.0).abs() < 1.0e-4)
+        let row = ig.gpu.Packed.size<Particle>() / 4
+        let drawn = read_words(mut core, sim.drawn, 128 * row * 4)
+        assert (pool_vec(drawn, 0).z + 10.0).abs() < 1.0e-3 && std.f32.from_bits(drawn[3]) > 0.0
+        assert (pool_vec(drawn, 64 * row).z + 2.0).abs() < 1.0e-3 && std.f32.from_bits(drawn[64 * row + 3]) > 0.0
+        // An empty slot draws nothing.
+        assert std.f32.from_bits(drawn[row + 3]) == 0.0
+        let once = read_pool(mut core, sim.particles, 128)
+        assert (pool_vec(once, 0).x - 1.0 / 60.0).abs() < 1.0e-5
+
+        // The same frame again, whatever it clears and brings: drawn in the order asked now, its pool as it was.
+        let clears = [SimClear { first: 0, count: 128 }]
+        let turned = [drifting_look(-20.0), looks[1]]
+        sim.run(mut core, mut profiler, VfxSimFrame {
+            births: [drifter(1, -3.0, 0.5)], clears, looks: turned, ..frame
+        }, .None)
+        assert read_pool(mut core, sim.particles, 128) == once
+        assert (sim.particle_depths[0] - 20.0).abs() < 1.0e-4 && (sim.particle_depths[127] - 10.0).abs() < 1.0e-4
+        let near_first = read_words(mut core, sim.drawn, row * 4)
+        assert (pool_vec(near_first, 0).z + 2.0).abs() < 1.0e-3
+
+        // The next is stepped, and clears before it brings.
+        let next = [VfxSimLayer { start: 1.0 / 60.0, ..layers[0] }, VfxSimLayer { start: 1.0 / 60.0, ..layers[1] }]
+        sim.run(mut core, mut profiler, VfxSimFrame {
+            layers: next, births: [drifter(64, -10.0, 0.1)], clears: [.{ first: 64, count: 64 }], serial: 2, ..frame
+        }, .None)
+        let after = read_pool(mut core, sim.particles, 128)
+        assert (pool_vec(after, 0).x - 2.0 / 60.0).abs() < 1.0e-5
+        assert (pool_vec(after, 64 * POOL_WORDS).x - 1.0 / 60.0).abs() < 1.0e-5
+
+        // Half of them for the fill budget: the one ranked past it is not drawn, the one within it is, for both.
+        sim.prepare(mut core, VfxSimFrame { layers: next, births: [], serial: 2, ..frame }, .None, ahead(), 0.5)
+        assert sim.shown.all(|look| look.keep == 0.5)
+        let encoder = core.gpu.encoder("half")
+        sim.encode(mut core, mut encoder, mut profiler)
+        core.gpu.submit(move encoder)
+        let half = read_words(mut core, sim.drawn, 128 * row * 4)
+        assert std.f32.from_bits(half[64 * row + 3]) == 0.0 && std.f32.from_bits(half[3]) > 0.0
+        close_core(move core)
+    }
+}

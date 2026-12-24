@@ -1,0 +1,320 @@
+/// The S3 client against the server of `s3_server_tests.blood`, its waits, and what it makes of
+/// answers that are broken or hostile. The Rust `object_store` meets the same server in
+/// `interop_tests.blood`.
+namespace ig.net
+
+/// What a test's requests go over: the live network, to literal addresses.
+priv layer LiveS3 = {
+    std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    http.LiteralLookup, std.tasks.PoolTasks
+}
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// What the test's body found, and how many requests the server saw.
+priv struct Served { fake: FakeS3, said: str }
+
+/// Runs `script` on a client of `fake` whose key has `secret`: its lines are requests, the answer
+/// their results in short.
+priv fn converse_as(secret: str, move fake: FakeS3, script: [str]) -> Served
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.Client, std.tasks.Tasks }
+    fails { std.sys.IoError, S3Error } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let key = AwsKey { id: FAKE_ID, secret: secret.clone() }
+    let bucket = S3.at(FAKE_BUCKET, "eu-central-1", move key, .Some("http://127.0.0.1:${port}"), true)?
+    scope {
+        let asking = fork {
+            let said: str = ""
+            for line in script {
+                said.push(perform(bucket, line))
+                said.push("\n")
+            }
+            fake_stop(port)?
+            said
+        }
+        let served: Result<FakeS3, std.sys.IoError> = try {
+            .Ok(fake_serve(listener, move fake)?)
+        } catch {
+            e => .Err(e),
+        }
+        match std.tasks.Task.join(move asking) {
+            .Ok(said) => match move served {
+                .Ok(after) => Served { fake: move after, said: move said },
+                .Err(e) => fail e,
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn converse_with(move fake: FakeS3, script: [str]) -> Served
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.Client, std.tasks.Tasks }
+    fails { std.sys.IoError, S3Error } {
+    converse_as(FAKE_SECRET, move fake, script)?
+}
+
+/// One request, said in words, and what came of it.
+priv fn perform(bucket: S3, line: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let words = std.text.split(line, " ")
+    let key = words[1].clone()
+    try {
+        match words[0] {
+            "get" => match bucket.get(key)? { .Some(found) => std.text.from_utf8_lossy(found), .None => "none" },
+            "put" => { bucket.put(key, bytes(words[2]))?; "put" },
+            "puts" => {
+                let count = std.num.parse_u64(words[2]) ?? 0
+                bucket.put_all([("${key}/${i}", bytes("${key} ${i}")) for i in 0..count])?
+                "put"
+            },
+            "create" => fate(bucket.put_if(key, bytes(words[2]), .Nothing)?),
+            "replace" => fate(bucket.put_if(key, bytes(words[2]), .Unchanged { etag: fake_etag(words[3]) })?),
+            "delete" => { bucket.delete(key)?; "deleted" },
+            "list" => std.text.join(bucket.list(key)?, " "),
+            _ => "?",
+        }
+    } catch { e => e.describe() }
+}
+
+priv fn fate(put: S3Put) -> str {
+    match put { .Stored { etag } => "stored ${etag}", .Conflict => "conflict" }
+}
+
+test "objects are put, read back, written over and removed" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let served = converse_with(FakeS3 {}, [
+                "get realm/a", "put realm/a one", "get realm/a", "put realm/a two", "get realm/a",
+                "delete realm/a", "get realm/a", "delete realm/a", "put realm/empty ", "get realm/empty",
+            ])?
+            assert served.said == "none\nput\none\nput\ntwo\ndeleted\nnone\ndeleted\nput\n\n"
+            assert served.fake.asked == 10
+        }
+    }
+}
+
+test "a key of any characters is the same key there" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let served = converse_with(FakeS3 {}, [
+                "put a%b+c&d='é'/?#[x]~ odd", "get a%b+c&d='é'/?#[x]~", "list a%b+c&",
+            ])?
+            assert served.said == "put\nodd\na%b+c&d='é'/?#[x]~\n"
+        }
+    }
+}
+
+test "a listing goes over as many pages as there are, and keeps to its prefix" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let fake = FakeS3 { page: 3 }
+            for i in 0..10u64 { let _ = fake.objects.insert("realm/<${i}>", []) }
+            let _ = fake.objects.insert("other", [])
+            let served = converse_with(move fake, ["list realm/", "list realm/<3", "list nothing", "list "])?
+            let all: str = ""
+            for i in 0..10u64 { all.push(if i > 0 { " realm/<${i}>" } else { "realm/<0>" }) }
+            assert served.said == "${all}\nrealm/<3>\n\nother ${all}\n"
+            assert served.fake.asked == 4 + 1 + 1 + 4
+        }
+    }
+}
+
+test "of two writers of one object one wins" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let served = converse_with(FakeS3 {}, [
+                "create head one", "create head two", "replace head two one", "replace head three one",
+                "replace gone new old", "get head",
+            ])?
+            assert served.said
+                == "stored ${fake_etag("one")}\nconflict\nstored ${fake_etag("two")}\nconflict\nconflict\ntwo\n"
+        }
+    }
+}
+
+test "a request goes again until the server is itself again" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let served = converse_with(FakeS3 { trouble: [408, 429, 503, 500] }, ["put a one", "get a"])?
+            assert served.said == "put\none\n"
+            assert served.fake.asked == 6
+        }
+    }
+}
+
+test "what a server refuses for good is not asked again" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let served = converse_with(FakeS3 { trouble: [400] }, ["put a one", "get a"])?
+            assert served.said == "S3 refused a: 400 SlowDown\nnone\n"
+            assert served.fake.asked == 2
+        }
+    }
+}
+
+test "a contended replacement goes again, a contended creation is lost" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let fake = FakeS3 { trouble: [409, 409] }
+            let _ = fake.objects.insert("a", bytes("one"))
+            let served = converse_with(move fake, ["replace a two one", "create b x"])?
+            assert served.said == "stored ${fake_etag("two")}\nstored ${fake_etag("x")}\n"
+            assert served.fake.asked == 4
+            let served = converse_with(FakeS3 { trouble: [409] }, ["create b x"])?
+            assert served.said == "conflict\n"
+        }
+    }
+}
+
+test "many puts go together, those in trouble again" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let served = converse_with(FakeS3 { trouble: [503, 500, 503] }, ["puts node 40"])?
+            assert served.said == "put\n"
+            let fake = served.fake
+            assert fake.asked == 43
+            assert fake.objects.len() == 40
+            let last = fake.objects.get("node/39")?
+            assert std.bytes.eq(last, "node 39")
+        }
+    }
+}
+
+test "a stranger's key is refused, and says why" {
+    provide { LiveS3 } {
+        provide { http.Client.Reactor(fake_bucket(1)?.client_config()) } {
+            let served = converse_as("another", FakeS3 {}, ["get a"])?
+            assert served.said == "S3 refused a: 403 SignatureDoesNotMatch\n"
+        }
+    }
+}
+
+test "the waits are object_store's: a tenth of a second, then up to twice the last, to fifteen seconds" {
+    let waits = Waits { started: 0 }
+    assert next_wait(mut waits, 1.0) == 100_000_000
+    assert next_wait(mut waits, 1.0) == 200_000_000
+    assert next_wait(mut waits, 0.0) == 400_000_000
+    assert next_wait(mut waits, 0.5) == 100_000_000
+    assert next_wait(mut waits, 1.0) == 150_000_000
+    for _ in 0..5u64 { let _ = next_wait(mut waits, 1.0) }
+    assert waits_are_over(waits, 0)
+    let long = Waits { started: 0 }
+    for _ in 0..9u64 { assert next_wait(mut long, 1.0) <= 15_000_000_000 }
+    assert next_wait(mut long, 1.0) == 15_000_000_000
+    assert !waits_are_over(Waits { started: 5 }, S3_RETRY_FOR + 5)
+    assert waits_are_over(Waits { started: 5 }, S3_RETRY_FOR + 6)
+}
+
+priv fn broken(move kind: http.RequestError) -> Result<http.ClientResponse, http.ClientError> {
+    .Err(http.ClientError.Request { method: .Put, url: "", kind })
+}
+
+test "what broke off goes again only where twice is once" {
+    let put = Again { method: .Put, repeats: true, contends: false }
+    let conditional = Again { method: .Put, repeats: false, contends: true }
+    for (kind, twice, once) in [
+        (http.RequestError.Connect { detail: "" }, true, true),
+        (http.RequestError.Dns { host: "", detail: "" }, true, true),
+        (http.RequestError.Transport { detail: "" }, true, false),
+        (http.RequestError.BodyRead { detail: "" }, true, false),
+        (http.RequestError.Timeout { phase: .Total }, true, false),
+        (http.RequestError.InvalidUrl { detail: "" }, false, false),
+        (http.RequestError.Insecure, false, false),
+    ] {
+        assert goes_again(put, broken(kind.clone())) == twice
+        assert goes_again(conditional, broken(kind.clone())) == once
+    }
+}
+
+test "the settings come from the environment every S3 tool reads" {
+    let map = std.sys.EnvMap.empty()
+    assert try { let _ = S3.from_env("worlds", map)?; false } catch { S3Error.Misconfigured { .. } => true, _ => ? }
+    for (name, value) in [
+        ("AWS_ACCESS_KEY_ID", "id"), ("AWS_SECRET_ACCESS_KEY", "secret"), ("AWS_DEFAULT_REGION", "auto"),
+        ("AWS_ENDPOINT_URL", "https://account.r2.example/under/"),
+    ] { map = std.sys.EnvMap.set(move map, name, value)? }
+    let s = S3.from_env("worlds", map)?
+    assert s.host == "account.r2.example" && s.base == "/under/worlds" && s.place == "auto"
+}
+
+test "without an endpoint the bucket is AWS's" {
+    let s = S3.at("worlds", "eu-central-1", AwsKey { id: "id", secret: "secret" }, .None, false)?
+    assert s.host == "s3.eu-central-1.amazonaws.com" && s.base == "/worlds"
+    let plain = S3.at(
+        "worlds", "eu-central-1", AwsKey { id: "id", secret: "secret" }, .Some("http://10.0.0.1:9000"), true,
+    )?
+    assert plain.host == "10.0.0.1:9000"
+    let refused = try {
+        let _ = S3.at("worlds", "x", AwsKey { id: "id", secret: "secret" }, .Some("http://10.0.0.1:9000"), false)?
+        false
+    } catch { S3Error.Misconfigured { .. } => true, _ => ? }
+    assert refused
+}
+
+test "a bucket's URL is a bucket and a prefix" {
+    assert s3_url("s3://worlds/a/b/") == .Some(("worlds", "a/b"))
+    assert s3_url("s3://worlds") == .Some(("worlds", ""))
+    assert s3_url("s3:///a") is .None
+    assert s3_url("file:///a") is .None
+}
+
+priv fn page(document: str) -> Option<(Vec<str>, Option<str>)> {
+    let keys: Vec<str> = []
+    try {
+        let next = s3_page(document, mut keys)?
+        .Some((move keys, move next))
+    } catch { S3Garbled { .. } => .None }
+}
+
+test "a page's keys and token are what its markup says" {
+    let document: str = "<?xml version='1.0'?><!-- x --><ListBucketResult a=\"b\"><IsTruncated> </IsTruncated>"
+    document.push("<Contents><Owner><Key>not this</Key></Owner>")
+    document.push("<Key>a&amp;b&#x2F;<![CDATA[<c>]]></Key><Size>1</Size></Contents>")
+    document.push("<CommonPrefixes/><Contents><Key></Key></Contents>")
+    document.push("<IsTruncated>true</IsTruncated><NextContinuationToken>t&gt;</NextContinuationToken>")
+    document.push("</ListBucketResult>")
+    let .Some((keys, next)) = page(document) else { assert false; return }
+    assert keys == ["a&b/<c>", ""]
+    assert next == .Some("t>")
+}
+
+test "a page that is none is refused" {
+    assert page("") is .None
+    assert page("not xml") is .None
+    assert page("<html><body>Bad gateway</body></html>") is .None
+    assert page("<ListBucketResult><Contents><Key>a</Key></Contents>") is .None
+    assert page("<ListBucketResult><Contents><Key>a</Contents></ListBucketResult>") is .None
+    assert page("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>") is .None
+    let long = "x".repeat(MAX_KEY + 1)
+    assert page("<ListBucketResult><Contents><Key>${long}</Key></Contents></ListBucketResult>") is .None
+    let deep = "<a>".repeat(100)
+    assert page(deep) is .None
+}
+
+test "an error's code is found, or said to be missing" {
+    assert s3_error_code("<Error><Code>NoSuchBucket</Code></Error>") == "NoSuchBucket"
+    assert s3_error_code("nope") == "without a reason"
+    assert s3_error_code("<Error></Error>") == "without a reason"
+}
+
+test "no page traps the reader" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pieces = [
+        "<ListBucketResult>", "</ListBucketResult>", "<Contents>", "</Contents>", "<Key>", "</Key>", "&amp;", "&#x",
+        "<![CDATA[", "]]>", "<!--", "-->", "<?", "?>", "\"", "a",
+    ]
+    let document = std.bytes.Bytes.new()
+    for _ in 0..24u64 {
+        let i = t.draw<u8>().to_u64()
+        if i < pieces.len() * 12 {
+            document.push_str(pieces[i % pieces.len()])
+        } else {
+            document.push_byte(t.draw<u8>())
+        }
+    }
+    let keys: Vec<str> = []
+    let is_page = try { let _ = s3_page(document, mut keys)?; true } catch { S3Garbled { at } => at > document.len() }
+    assert is_page == (is_page && keys.len() <= document.len())
+    assert s3_error_code(document).len() <= document.len() + 16
+}

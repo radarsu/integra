@@ -89,6 +89,9 @@ pub(crate) struct Plan {
     /// An inset's picture (`inset`): the scene cleared to nothing, no sky, its cover kept as the
     /// picture's alpha.
     pub(crate) transparent: bool,
+    /// The scene is the last frame's, still on the targets ([`Renderer::keeps`]): none of it is
+    /// drawn, only composited.
+    pub(crate) kept: bool,
     /// The scene resolved into the history at the output's size (`temporal`): what the eye, bloom
     /// and the composite read.
     pub(crate) temporal: Option<temporal::TemporalWork>,
@@ -157,6 +160,25 @@ impl Renderer {
             meshes,
             box_sets: frame.box_sets.to_vec(),
         })
+    }
+
+    /// Whether the scene `frame` draws is the last frame's, unchanged and retained, so its HDR image
+    /// is composited again as it is; remembers this one for the next. Not on the Flat path (what
+    /// it drew straight to the output is gone), nor under temporal anti-aliasing (`temporal`: its
+    /// samples move every frame), nor while there is more to draw of the same scene: `clouds`
+    /// carried over from the frames before until every pixel of them was marched for it
+    /// (clouds.rs), the map's ground until all of it in reach is baked (`ground_cache`).
+    fn keeps(&mut self, frame: &Frame, clouds: bool, temporal: bool) -> bool {
+        let key = self.scene_key(frame);
+        let drawn = match (&key, &self.scene_key) {
+            (Some(key), Some((last, drawn))) if key == last => *drawn,
+            _ => 0,
+        };
+        let enough = if clouds { clouds::CYCLE } else { 1 };
+        let baked = self.ground_cache.as_ref().is_none_or(ground_cache::GroundCache::settled);
+        let kept = drawn >= enough && baked && !self.pipelines.want.flat && !temporal;
+        self.scene_key = key.map(|key| (key, if kept { drawn } else { drawn.saturating_add(1) }));
+        kept
     }
 
     /// Everything decided on the CPU: matrices, cascades, lighting, culling; written to the GPU.
@@ -861,7 +883,12 @@ impl Renderer {
             }
         }
         self.profiler.mark("prepare shadow plan");
-        let shadow_work = self.plan_shadows(&cascades, &moving, &hero_lists, still);
+        // (Of a scene kept no shadow map is drawn: what each tile holds stays as it was.)
+        let kept = self.keeps(frame, clouds.is_some(), temporal_on);
+        let shadow_work = match kept {
+            true => shadow_cache::ShadowWork::default(),
+            false => self.plan_shadows(&cascades, &moving, &hero_lists, still),
+        };
         let receivers = (0..cascades.len()).map(|c| receivers.rect(c)).collect();
         self.profiler.mark("prepare draws");
         let (far, far_error) = self.upload_draws(&instances, &tags, &motion, camera.eye, tan_half, h);
@@ -939,6 +966,7 @@ impl Renderer {
                 && !accumulating
                 && self.render_size() == (self.width, self.height),
             transparent: self.transparent,
+            kept,
             temporal,
             shelter: shelter_list,
             rain: self.weather_count(weather.counts().0),
@@ -976,7 +1004,7 @@ impl Renderer {
         }
         // Last frame's skinning is not run again (its models may be released since).
         if let Some(skin) = &mut self.skin {
-            skin.jobs.clear();
+            skin.begin();
         }
         // The frame before's skinned models, for this frame's motion: only while motion is wanted
         // and every model was skinned in the compute pass.
@@ -995,15 +1023,13 @@ impl Renderer {
         self.draw_bytes.resize(models.len() * DRAW_STRIDE as usize, 0);
         // Compute skinning (skinning.rs) while its pipelines are the ones drawn with: each
         // instance's run of the skinned vertices.
-        let mut skinned = 0u64;
         for (slot, instance) in models.iter().enumerate() {
             let model = self.models[instance.model.0].as_ref().expect(UPLOADED);
-            let base = skinned;
+            let vertices = (model.vertices.size() / size_of::<ModelVertex>() as u64) as u32;
+            let mut place = skinning::Place::default();
             if let (true, Some(skin)) = (skinning, &mut self.skin) {
-                let vertices = (model.vertices.size() / size_of::<ModelVertex>() as u64) as u32;
                 skin.model(&self.device, instance.model.0, &model.vertices);
-                skin.jobs.push(skinning::Job { slot: slot as u32, model: instance.model.0, vertices });
-                skinned += vertices as u64;
+                place = skin.place(instance.model.0, vertices);
             }
             // Simulated cloth: this slot's posed vertices, if they fit the model.
             let posed = match &model.cloth {
@@ -1047,9 +1073,8 @@ impl Renderer {
             }
             self.cloth.live.push(posed.is_some());
             if let (true, Some(&(key, moves))) = (skinning, motion.get(slot)) {
-                let vertices = (model.vertices.size() / size_of::<ModelVertex>() as u64) as u32;
                 let at = [instance.transform[3][0], instance.transform[3][1], instance.transform[3][2]];
-                self.moved.skinned(key, slot as u32, base as u32, vertices, at, moves);
+                self.moved.skinned(key, slot as u32, place, vertices, at, moves);
             }
             let mut uniform = DrawUniform {
                 model: instance.transform,
@@ -1060,7 +1085,7 @@ impl Renderer {
                     model.surface.as_ref().map_or(0.0, |s| 1.0 + s.finest_bound()),
                     if posed.is_some() { 1.0 } else { 0.0 },
                     dissolve_uniform(instance.dissolve),
-                    base as f32,
+                    place.first as f32,
                 ],
                 strands: [0.0; 4],
                 recolor: [[1.0; 4]; MAX_MATERIALS],
@@ -1109,7 +1134,7 @@ impl Renderer {
         if let (true, Some(skin), Some(layout)) = (skinning, &mut self.skin, &self.layouts.draw_skinned) {
             // The frame before's skinned vertices kept under temporal anti-aliasing (its motion).
             let keep = self.temporal.is_some();
-            skin.prepare(&self.device, skinned, &self.draws.buffer, layout, size_of::<DrawUniform>() as u64, keep);
+            skin.prepare(&self.device, &self.draws.buffer, layout, size_of::<DrawUniform>() as u64, keep);
         }
         (far, far_error)
     }
