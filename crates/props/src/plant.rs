@@ -922,7 +922,7 @@ fn tube(
         for j in 0..sides {
             let a = first + i * ring + j;
             let (b0, c, d) = (a + 1, a + ring, a + ring + 1);
-            part.indices.extend_from_slice(&[a, c, b0, b0, c, d]);
+            part.indices.extend_from_slice(&[a, b0, c, b0, d, c]);
         }
     }
 }

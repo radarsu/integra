@@ -1,4 +1,5 @@
-use crate::{Detail, Recipe, build, order};
+use crate::math::v3;
+use crate::{Detail, Recipe, Shading, build, order};
 
 #[test]
 fn lod_tracks_focal_length_in_render_pixels() {
@@ -65,4 +66,24 @@ fn a_seed_grows_the_same_stream() {
     // gives must not move, or every plant and rock changes.
     let mut r = crate::math::seeded(7);
     assert_eq!([r.next_u64(), r.next_u64()], [0xDE18_BA9E_4BC6_EC06, 0x6B61_CC8A_E9EF_B8B4]);
+}
+
+#[test]
+fn solid_parts_face_outwards() {
+    let at = |[x, y, z]: [f32; 3]| v3(x, y, z);
+    for recipe in recipes() {
+        for detail in Detail::ALL {
+            let prop = build(&recipe, 3, detail);
+            // Back faces are culled but for leaves, which are drawn from both sides.
+            for part in prop.parts.iter().filter(|p| p.shading != Shading::Foliage) {
+                for t in part.indices.chunks_exact(3) {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| &part.vertices[i as usize]);
+                    let [p, q, r] = [a, b, c].map(|v| at(v.position));
+                    let normals = at(a.normal) + at(b.normal) + at(c.normal);
+                    let faces = (q - p).cross(r - p).dot(normals);
+                    assert!(faces >= 0.0, "{} {detail:?} {:?}: {t:?} faces inwards", recipe.name, part.shading);
+                }
+            }
+        }
+    }
 }
