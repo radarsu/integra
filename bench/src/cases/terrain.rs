@@ -272,7 +272,7 @@ impl Workload for Generate {
         let ground = match &self.erosion {
             Some(erosion) => {
                 let frame = Frame::centred(r.size, r.cell);
-                let course = r.shape.course.as_ref().map(|c| Course::new(c, frame, derive(SEED, salt("course"))));
+                let course = r.shape.course.as_ref().map(|c| Course::new(c, &r.shape, frame, derive(SEED, salt("course"))).0);
                 let mut ground = shape::shape(r, frame, derive(SEED, salt("shape")), course.as_ref());
                 erosion::erode(&mut ground, erosion, derive(SEED, salt("erosion")));
                 ground
