@@ -53,7 +53,11 @@ fn fall_full() -> f32 {
 /// (rise/run), `height` (a share of the land's range: 0 its lowest ground, 1 its highest),
 /// `above` (metres above the floor: the lowest ground within [`crate::habitat::FLOOR_REACH`]),
 /// `shore` (signed distance to the waterline, metres), `drained` (m² drained by the stream bed
-/// nearest within a few metres: washes, gullies, rivers).
+/// nearest within a few metres: washes, gullies, rivers), `path` (metres to the path's line, very far
+/// without one: what keeps back from a road or lines it), `floor` (metres out from the edge of the
+/// course's floor, negative on it: what crowds its walls and leaves its middle open), `light` (0..1,
+/// the share of the sky the crowns of the earlier layers' trees leave: 1 in the open, a little under
+/// a wood, half at its edges and under its gaps).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Niche {
@@ -71,10 +75,16 @@ pub struct Niche {
     pub shore: Option<Band>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drained: Option<Band>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<Band>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<Band>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<Band>,
 }
 
 impl Niche {
-    pub(crate) fn bands(&self) -> [(&'static str, Option<Band>); 6] {
+    pub(crate) fn bands(&self) -> [(&'static str, Option<Band>); 9] {
         [
             ("moisture", self.moisture),
             ("slope", self.slope),
@@ -82,6 +92,9 @@ impl Niche {
             ("above", self.above),
             ("shore", self.shore),
             ("drained", self.drained),
+            ("path", self.path),
+            ("floor", self.floor),
+            ("light", self.light),
         ]
     }
 }
@@ -90,7 +103,11 @@ impl Niche {
 /// `spacing` metres square, jittered, one in a cell with the chance `chance`, each a stand of
 /// lobes `radius` metres across (a range) whose density falls from full near its parent to none
 /// at its edge; outside every stand, `open` of the density (lone trees). Layers naming the same
-/// `group` share their stands (a look's layer and its far twin), given the same numbers.
+/// `group` share their stands (a look's layer and its far twin), given the same numbers. `taper`
+/// (0..1): how far a tree's place in its stand picks its size from the layer's `scale` range: the old
+/// ones in the middle, younger towards the edge where the stand is spreading, saplings outermost; a
+/// lone tree in the open grew with room and is of the larger half. The young stand as close as their
+/// size lets them (`spacing` is then two trees' at scale 1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Groves {
@@ -104,6 +121,8 @@ pub struct Groves {
     pub open: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub taper: f32,
 }
 
 fn groves_chance() -> f32 {
@@ -132,6 +151,52 @@ fn edge_boost() -> f32 {
 
 fn edge_tall() -> f32 {
     4.0
+}
+
+/// Placed beside its kin: instances of the earlier layers `of`, each with the chance `chance` having
+/// from `count[0]` to `count[1]` of this layer round it, their edges `away` metres from its own (a
+/// range; negative: tucked against it). With `end`, they stand off the end of a long thing (its
+/// model's -X end: the butt of a trunk that fell from here) rather than anywhere round it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kin {
+    #[serde(default, skip_serializing)]
+    pub note: Option<String>,
+    pub of: Vec<String>,
+    #[serde(default = "always")]
+    pub chance: f32,
+    pub count: [u32; 2],
+    pub away: [f32; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end: bool,
+}
+
+fn always() -> f32 {
+    1.0
+}
+
+/// How a rock or a dead trunk lies on ground that slopes: its base at the lowest ground under its
+/// foot (and `sink` below that), its uphill side let into the slope, so no edge of it hangs in the
+/// air. Never where the slope would bury more than `bury` of its height. `long`: it is a trunk
+/// reaching that many metres either way along its model's X at scale 1, and lies along the contour,
+/// where it would have rolled to a stop, give or take a twentieth of a turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rests {
+    #[serde(default, skip_serializing)]
+    pub note: Option<String>,
+    #[serde(default = "bury")]
+    pub bury: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub long: f32,
+}
+
+fn bury() -> f32 {
+    0.6
+}
+
+fn zero(x: &f32) -> bool {
+    *x == 0.0
 }
 
 /// Whether `layer`'s growth options make sense; why not if they do not.
@@ -182,6 +247,7 @@ pub(super) fn check(layer: &ScatterLayer) -> Result<(), String> {
         positive("groves.radius[0]", g.radius[0])?;
         fraction("groves.chance", g.chance)?;
         fraction("groves.open", g.open)?;
+        fraction("groves.taper", g.taper)?;
         if g.radius[1] > 4.0 * g.spacing {
             return Err(format!("{} must be at most 4 × groves.spacing", what("groves.radius")));
         }
@@ -194,6 +260,22 @@ pub(super) fn check(layer: &ScatterLayer) -> Result<(), String> {
         positive("edge.tall", e.tall)?;
         if e.trees[3] > 64.0 {
             return Err(format!("{} reaches at most 64 m", what("edge.trees")));
+        }
+    }
+    if let Some(k) = &layer.kin {
+        fraction("kin.chance", k.chance)?;
+        ordered("kin.away", k.away)?;
+        if k.count[0] > k.count[1] || k.count[1] == 0 || k.count[1] > 64 {
+            return Err(format!("{} must be [low, high] within 0..=64, is {:?}", what("kin.count"), k.count));
+        }
+        if k.of.is_empty() || layer.groves.is_some() || layer.fall.is_some() || layer.clumping.is_some() {
+            return Err(format!("{} names the earlier layers it stands by, and only they place it", what("kin.of")));
+        }
+    }
+    if let Some(r) = &layer.rests {
+        fraction("rests.bury", r.bury)?;
+        if !(r.long.is_finite() && r.long >= 0.0) {
+            return Err(format!("{} must be metres >= 0, is {}", what("rests.long"), r.long));
         }
     }
     if !(layer.settled.is_finite() && layer.settled >= 0.0) {

@@ -70,19 +70,25 @@ pub fn blur(grid: &Grid<f32>) -> Grid<f32> {
     out
 }
 
+/// The lay of the land: what zones' rules ask of every sample of it.
+pub struct Lay<'a> {
+    pub ground: &'a Heightfield,
+    pub slope: &'a Grid<f32>,
+    pub moisture: &'a Grid<f32>,
+    pub water: &'a Hydrology,
+    pub course: Option<&'a Course>,
+    /// How much of every sample is cut into terraces ([`crate::shape::late`]).
+    pub terraced: Option<&'a Grid<f32>>,
+}
+
 /// The zone index of every sample.
-pub fn classify(
-    recipe: &Recipe,
-    ground: &Heightfield,
-    slope: &Grid<f32>,
-    moisture: &Grid<f32>,
-    water: &Hydrology,
-    path: Option<&Grid<f32>>,
-    seed: u64,
-) -> Grid<u8> {
+pub fn classify(recipe: &Recipe, lay: &Lay, seed: u64) -> Grid<u8> {
+    let Lay { ground, slope, moisture, water, course, terraced } = *lay;
     let frame = ground.frame;
     let rules = &recipe.zones.rules;
     let jitter = recipe.zones.jitter.as_ref();
+    let path = course.and_then(|c| c.path_distance.as_ref());
+    let beyond = course.map(|c| &c.beyond);
     let a = Fractal::fbm(derive(seed, salt("zone jitter a")) as u32, 3);
     let b = Fractal::fbm(derive(seed, salt("zone jitter b")) as u32, 3);
     // Painted zones are a later stage's to write; the fallback is the last one the classifier
@@ -95,20 +101,24 @@ pub fn classify(
             let [x, z] = frame.position(i, j);
             let (mut height, mut steep, mut wet, mut shore) =
                 (ground.heights.data[index], slope.data[index], moisture.data[index], water.shore.data[index]);
+            let (mut off_path, mut waver) = (0.0, 0.0);
             if let Some(jitter) = jitter {
                 let (u, v) = (x / jitter.scale, z / jitter.scale);
                 let (na, nb) = (a.sample(u, v), b.sample(u, v));
                 height += jitter.height * na;
-                steep += jitter.slope * nb;
+                steep = max(steep + jitter.slope * nb, 0.0);
                 wet += jitter.moisture * nb;
+                (off_path, waver) = (jitter.path * nb, jitter.floor * na);
                 if water.lake.data[index] == 0 {
                     // Only on land: the waterline itself stays where the water is.
                     shore = max(shore + jitter.shore * na, 0.0);
                 }
             }
-            let trail = path.map_or(f32::MAX, |p| p.data[index]);
-            let sample =
-                Sample { height, slope: steep, moisture: wet, shore, path: trail, water: water.lake.data[index] != 0 };
+            let trail = path.map_or(f32::MAX, |p| max(p.data[index] + off_path, 0.0));
+            let floor = beyond.map_or(f32::MAX, |b| b.data[index]) + waver;
+            let terraced = terraced.map_or(0.0, |t| t.data[index]);
+            let water = water.lake.data[index] != 0;
+            let sample = Sample { height, slope: steep, moisture: wet, shore, path: trail, floor, terraced, water };
             let zone = rules.iter().position(|r| !r.painted && sample.matches(r)).unwrap_or(fallback);
             zones.data[index] = zone as u8;
         }
@@ -122,6 +132,8 @@ struct Sample {
     moisture: f32,
     shore: f32,
     path: f32,
+    floor: f32,
+    terraced: f32,
     water: bool,
 }
 
@@ -133,6 +145,8 @@ impl Sample {
             && zone.moisture.is_none_or(|r| within(self.moisture, r))
             && zone.shore.is_none_or(|r| within(self.shore, r))
             && zone.path.is_none_or(|r| within(self.path, r))
+            && zone.floor.is_none_or(|r| within(self.floor, r))
+            && zone.terraced.is_none_or(|r| within(self.terraced, r))
     }
 }
 

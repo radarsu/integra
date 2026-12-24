@@ -11,9 +11,10 @@ use integra_math::ease::smoothstep;
 
 use crate::course::Course;
 use crate::ecology::band;
-use crate::grid::{Frame, Heightfield};
+use crate::grid::{Frame, Grid, Heightfield};
 use crate::noise::{Fractal, Octaves, Warp};
 use crate::num::{clamp01, derive, lerp, max, min, salt, turns, within};
+use crate::pace::ByAlong;
 use crate::recipe::{Edges, Layer, Lobes, Mask, Op, Recipe, Terraces};
 use crate::water::drainage;
 
@@ -22,7 +23,7 @@ use crate::water::drainage;
 pub fn shape(recipe: &Recipe, frame: Frame, seed: u64, course: Option<&Course>) -> Heightfield {
     let shape = &recipe.shape;
     let mut field = Heightfield::flat(frame, shape.base);
-    let border = shape.edges.as_ref().map(|e| Border::new(e, frame, seed));
+    let border = shape.edges.as_ref().map(|e| Border::new(e, frame, seed, course));
     let layers: Vec<LayerField> = shape.layers.iter().map(|l| LayerField::new(l, seed)).collect();
     let mut row = Row::new(frame);
 
@@ -60,15 +61,17 @@ fn closeness_many(border: Option<&Border>, course: Option<&Course>, row: &mut Ro
     b.closeness_many(row);
     if let Some(c) = course {
         let n = row.x.len();
-        for (k, &beyond) in c.beyond.data[j * n..(j + 1) * n].iter().enumerate() {
-            row.edge[k] = max(row.edge[k], smoothstep(0.0, max(row.width[k], 1e-3), beyond));
+        let across = j * n..(j + 1) * n;
+        for (k, (&beyond, &along)) in c.beyond.data[across.clone()].iter().zip(&c.along.data[across]).enumerate() {
+            let width = row.width[k] * b.walls.as_ref().map_or(1.0, |w| w.at(along));
+            row.edge[k] = max(row.edge[k], smoothstep(0.0, max(width, 1e-3), beyond));
         }
     }
 }
 
 /// After weathering: the course's steps, the late layers and the terraces, in that order, so
-/// their edges stay sharp.
-pub fn late(field: &mut Heightfield, recipe: &Recipe, seed: u64, course: Option<&Course>) {
+/// their edges stay sharp. How much of every sample the terraces cut, 0..1, if there are any.
+pub fn late(field: &mut Heightfield, recipe: &Recipe, seed: u64, course: Option<&Course>) -> Option<Grid<f32>> {
     let shape = &recipe.shape;
     let frame = field.frame;
     if let Some(c) = course {
@@ -77,16 +80,14 @@ pub fn late(field: &mut Heightfield, recipe: &Recipe, seed: u64, course: Option<
         }
     }
     if shape.late.is_empty() && shape.terraces.is_empty() {
-        return;
+        return None;
     }
-    let border = shape.edges.as_ref().map(|e| Border::new(e, frame, seed));
+    let border = shape.edges.as_ref().map(|e| Border::new(e, frame, seed, course));
     let layers: Vec<LayerField> = shape.late.iter().map(|l| LayerField::new(l, seed)).collect();
-    let terraces: Vec<(&Terraces, Option<LayerField>)> = shape
-        .terraces
-        .iter()
-        .map(|t| (t, t.mask.as_ref().map(|m| LayerField::masked(&t.name, m, seed))))
-        .collect();
+    let terraces: Vec<(&Terraces, Option<LayerField>)> =
+        shape.terraces.iter().map(|t| (t, t.mask.as_ref().map(|m| LayerField::masked(&t.name, m, seed)))).collect();
     let before = field.clone();
+    let mut cut = (!shape.terraces.is_empty()).then(|| Grid::new(frame.nx, frame.nz, 0.0f32));
     // Where farmers would cut each terrace (its `tread` and `above`), read off the ground before
     // them; the floor found once for all of them.
     let mut floor = None;
@@ -124,10 +125,15 @@ pub fn late(field: &mut Heightfield, recipe: &Recipe, seed: u64, course: Option<
                 let stepped = terrace(t, h, before.slope(i, j));
                 let stepped = t.height.map_or(stepped, |[low, _]| max(stepped, low));
                 row.h[i] = lerp(h, stepped, m);
+                if let Some(cut) = &mut cut {
+                    let k = j * frame.nx + i;
+                    cut.data[k] = max(cut.data[k], m);
+                }
             }
         }
         field.heights.data[span].copy_from_slice(&row.h);
     }
+    cut
 }
 
 /// How much of each sample terrace `t` may cut, 0..1, where it has a `tread` or an `above` (see
@@ -415,16 +421,19 @@ struct Border {
     bounds: [f32; 4],
     sides: [f32; 4],
     wobble: Option<(Fractal, Warp, f32, f32)>,
+    /// What the width a course's walls rise over is multiplied by along it (its stretches).
+    walls: Option<ByAlong>,
 }
 
 impl Border {
-    fn new(edges: &Edges, frame: Frame, seed: u64) -> Self {
+    fn new(edges: &Edges, frame: Frame, seed: u64, course: Option<&Course>) -> Self {
         let seed = derive(seed, salt("edges"));
         Border {
             height: edges.height,
             width: edges.width,
             bounds: frame.bounds(),
             sides: edges.sides,
+            walls: course.filter(|c| !c.pace.laid.is_empty()).map(|c| ByAlong::new(&c.line, &c.pace.walls)),
             wobble: edges.wobble.as_ref().map(|w| {
                 let warp = Warp::new((seed >> 32) as u32, 3, w.scale, w.amount * edges.width * 0.5);
                 (Fractal::fbm(seed as u32, 3), warp, w.scale, w.amount)

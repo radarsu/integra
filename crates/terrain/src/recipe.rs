@@ -12,9 +12,11 @@ use serde_json::Value;
 use crate::noise::NoiseKind;
 
 mod growth;
+mod stretches;
 mod water;
 
-pub use self::growth::{Edge, Fall, Groves, Niche};
+pub use self::growth::{Edge, Fall, Groves, Kin, Niche, Rests};
+pub use self::stretches::{Mouths, Stretch, StretchRiver};
 pub use self::water::{Moisture, Water};
 
 /// A whole biome: map size, how the ground is shaped and weathered, where water settles, what
@@ -136,6 +138,13 @@ pub struct CourseSpec {
     /// end, eased out over `length` metres along the line, so the ends stand dry above the floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends: Option<[f32; 2]>,
+    /// The stretches it is made of, one after another ([`Stretch`]); with them the line bends once
+    /// in each instead of by `bends`, and its floor is as wide as they say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stretches: Vec<Stretch>,
+    /// Its valley going on beyond the map at both ends ([`Mouths`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouths: Option<Mouths>,
 }
 
 /// Steps along the course: the ground rises (or falls, for a negative height) by `height` across
@@ -204,7 +213,9 @@ pub struct Terraces {
 
 /// A trail along the course (its line `offset` and `meander`ing from the course's): the ground along its line, averaged over `smooth` metres and kept
 /// within `grade` (rise/run) so it climbs steps on ramps cut and filled into them, sunk `cut`
-/// metres, laid `width` wide and blended into the land over `shoulder` metres each side.
+/// metres, laid `width` wide and blended into the land over `shoulder` metres each side. Where it
+/// lies under the land or over it the land beside it is laid back at `lay` (rise/run) for a few
+/// metres, never a slot or a dam.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathSpec {
@@ -223,9 +234,12 @@ pub struct PathSpec {
     pub smooth: f32,
     #[serde(default = "path_grade")]
     pub grade: f32,
-    /// Level ground laid on the path, `[along, radius]` each: a disc `radius` metres round the
-    /// path's point `along` of the way (0..1), level at the path's height there (where a game sets
-    /// its camps and sites down).
+    #[serde(default = "path_lay")]
+    pub lay: f32,
+    /// Level ground laid on the path, `[along, radius]` each: at least `radius` metres round the
+    /// path's point `along` of the way (0..1), at the path's height there (where a game sets its
+    /// camps and sites down), its edge as uneven and its banks as gentle as ground that was level
+    /// already.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landings: Vec<[f32; 2]>,
 }
@@ -233,12 +247,14 @@ pub struct PathSpec {
 /// A river along the course: a channel `width` wide (varying along it) and `depth` deep, its
 /// water `sunk` metres below the lowest ground upstream of it, in pools that step down at least
 /// `step` metres each (falls where the ground drops), banks blending into the land over `bank`
-/// metres. It flows from the course's higher end to its lower. With `incision`, it cuts no deeper
-/// than that below the ground along its line: where it would (its lower end rising into the
-/// course's raised end), it ends in its last pool instead, a stream spreading into a marsh rather
-/// than cutting a ravine through its rim. With `pits` (metres), every hollow along its line shorter
+/// metres. It flows whichever way has it cut the least into the land, and the course's floor is let
+/// down with it: nowhere does it stand far over the lowest ground upstream along its line, a hump the
+/// river would lie in a trench through. With `pits` (metres), every hollow along its line shorter
 /// than that (a pool let into a marsh's floor) is one it fills and runs on out of at its lip,
-/// rather than a low point its water must sink to and then cut its way up from.
+/// rather than a low point its water must sink to and then cut its way up from. Ground higher than
+/// its banks is laid back from them at `lay` (rise/run), so it lies in a dale of its own and never
+/// in a trench. What it does along the way (broaden, part round an island, leave the road, cross it)
+/// its course's stretches say ([`StretchRiver`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiverSpec {
@@ -255,8 +271,8 @@ pub struct RiverSpec {
     pub sunk: f32,
     pub step: f32,
     pub bank: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incision: Option<f32>,
+    #[serde(default = "river_lay")]
+    pub lay: f32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pits: f32,
 }
@@ -311,6 +327,12 @@ fn path_smooth() -> f32 {
 }
 fn path_grade() -> f32 {
     0.35
+}
+fn path_lay() -> f32 {
+    0.38
+}
+fn river_lay() -> f32 {
+    0.55
 }
 
 /// One noise layer of the ground.
@@ -816,6 +838,11 @@ pub struct Jitter {
     /// Metres added to the distance to the waterline (beaches come and go along a shore).
     #[serde(default)]
     pub shore: f32,
+    /// Metres added to the distance to the path's line, and to that from the edge of the course's floor.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub path: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub floor: f32,
 }
 
 /// One kind of ground. Every condition given must hold; ranges are inclusive.
@@ -850,6 +877,15 @@ pub struct Zone {
     /// Distance to the path's line, metres (needs `shape.path`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<[f32; 2]>,
+    /// Distance out from the edge of the course's floor, metres, negative on it (needs
+    /// `shape.course`): `[-1000, -14]` is the open middle of its wide reaches, and no ground at all
+    /// where it narrows under 28.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<[f32; 2]>,
+    /// How much of it a terrace is cut into (`shape.terraces`), 0..1: `[0.5, 1]` is terraced ground
+    /// alone, its treads and risers, and `[0, 0.5]` all other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terraced: Option<[f32; 2]>,
     /// What the ground is made of, for drawing (not part of the fingerprint: it never changes
     /// what is generated).
     #[serde(default, skip_serializing)]
@@ -974,6 +1010,15 @@ pub struct ScatterLayer {
     /// Thicker along the edges of earlier tall layers, outside their crowns (an ecotone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge: Option<Edge>,
+    /// Grown beside instances of earlier layers instead of wherever its own chance falls (a stump by
+    /// its fallen trunk, small stones about a large one): how many and how near is `kin`'s, and
+    /// `density` only says in which zones it may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kin: Option<Kin>,
+    /// How it lies on sloping ground (a rock, a trunk). Without it, it stands with its middle on the
+    /// ground, as what is rooted there does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rests: Option<Rests>,
     /// Metres kept off anything a settlement built (the grid `Land::scatter_avoiding` is given),
     /// beyond its footprint: tended land is cleared of wild rocks and brush.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1508,6 +1553,8 @@ impl Recipe {
                     return Err(format!("`{n}`: shape.course.steps.skew must be metres, >= 0"));
                 }
             }
+            stretches::check(c, self.shape.river.is_some(), self.shape.path.is_some())
+                .map_err(|e| format!("`{n}`: {e}"))?;
             if let Some(p) = &c.pockets {
                 if p.count[0] > p.count[1] || p.count[1] > 8 {
                     return Err(format!("`{n}`: shape.course.pockets.count must be [low, high], high <= 8"));
@@ -1565,6 +1612,7 @@ impl Recipe {
             finite("shape.path.cut", p.cut)?;
             positive("shape.path.smooth", p.smooth)?;
             positive("shape.path.grade", p.grade)?;
+            positive("shape.path.lay", p.lay)?;
             for &[along, radius] in &p.landings {
                 fraction("shape.path.landings along", along)?;
                 positive("shape.path.landings radius", radius)?;
@@ -1584,9 +1632,7 @@ impl Recipe {
             }
             positive("shape.river.step", r.step)?;
             positive("shape.river.bank", r.bank)?;
-            if let Some(cut) = r.incision {
-                positive("shape.river.incision", cut)?;
-            }
+            positive("shape.river.lay", r.lay)?;
             if !(r.pits.is_finite() && (0.0..=200.0).contains(&r.pits)) {
                 return Err(format!("`{n}`: shape.river.pits must be 0..200 metres, is {}", r.pits));
             }
@@ -1789,8 +1835,11 @@ impl Recipe {
             if zone.path.is_some() && self.shape.path.is_none() {
                 return Err(format!("`{n}`: zone `{}` asks for a distance to a path the recipe has none of", zone.name));
             }
+            if zone.floor.is_some() && self.shape.course.is_none() {
+                return Err(format!("`{n}`: zone `{}` asks for a course's floor, and the recipe has no course", zone.name));
+            }
             for (what, range) in
-                [("height", zone.height), ("slope", zone.slope), ("moisture", zone.moisture), ("shore", zone.shore), ("path", zone.path)]
+                [("height", zone.height), ("slope", zone.slope), ("moisture", zone.moisture), ("shore", zone.shore), ("path", zone.path), ("floor", zone.floor), ("terraced", zone.terraced)]
             {
                 if let Some(r) = range {
                     ordered(&format!("zone `{}`.{what}", zone.name), r)?;
@@ -1823,6 +1872,11 @@ impl Recipe {
                 }
             }
             growth::check(layer).map_err(|e| format!("`{n}`: {e}"))?;
+            for of in layer.kin.iter().flat_map(|k| &k.of) {
+                if !self.scatter[..i].iter().any(|l| l.name == *of) {
+                    return Err(format!("`{n}`: {} names `{of}`, which is no earlier layer", what("kin.of")));
+                }
+            }
             if !(1..=8).contains(&layer.variants) {
                 return Err(format!("`{n}`: scatter `{}`.variants must be 1..=8", layer.name));
             }

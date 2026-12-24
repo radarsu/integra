@@ -11,10 +11,13 @@
 //! **Its hollow** has a natural shore: a disc `radius` metres across (a range, drawn per map)
 //! pushed about by noise, up to [`WARP`] of its radius in or out (its middle stays put), so it
 //! bays and juts. Where its middle has room for the disc (`clear` and all) but not for its shore
-//! pushed out that far, it is drawn smaller to fit, down to 1 / (1 + [`WARP`]) of its radius. Its water stands at the lowest ground round that shore, and its bed is deepest
-//! off to one side (the deep side, drawn per map), `depth` below that water, its middle as deep;
+//! pushed out that far, it is drawn smaller to fit, down to 1 / (1 + [`WARP`]) of its radius. Its
+//! water stands at the lowest ground round that shore, and its bed is deepest off to one side (the deep side, drawn per map), `depth` below that water, its middle as deep;
 //! towards the far shore it rises onto a shallow shelf before the bank, where reeds would stand.
 //! Its banks blend back into the land over `bank` metres. It only ever lowers the ground.
+//!
+//! It holds its water ([`Pool`]) whatever the map's `water` says a lake needs: the one pond of a dry
+//! land, whose other hollows stay dry.
 //!
 //! Where it lies is kept on the course ([`Course::pond`]), so what is laid on the land later knows.
 
@@ -22,7 +25,7 @@ use integra_kernel::Random;
 use integra_math::ease::smoothstep;
 
 use crate::course::Course;
-use crate::grid::Heightfield;
+use crate::grid::{Grid, Heightfield};
 use crate::noise::Fractal;
 use crate::num::{derive, lerp, min, salt};
 use crate::recipe::PondSpec;
@@ -36,12 +39,26 @@ const DEEP: f32 = 0.3;
 /// How deep its shelf is, as a share of its depth.
 const SHELF: f32 = 0.3;
 
+/// The pond's own water: the sample in its middle, how high it stands, and where (1 under it, else 0).
+pub struct Pool {
+    pub middle: usize,
+    pub level: f32,
+    pub under: Grid<u16>,
+}
+
 /// Carve the pond `spec` into `ground` along `course` (its path and river laid), keeping where it
-/// lies on the course; landings are `[along, radius]` on the path's line, as `shape.path` has them.
-pub fn carve(ground: &mut Heightfield, spec: &PondSpec, course: &mut Course, landings: &[[f32; 2]], seed: u64) {
+/// lies on the course; landings are `[along, radius]` on the path's line, as `shape.path` has them. Its
+/// water, if there is a pond.
+pub fn carve(
+    ground: &mut Heightfield,
+    spec: &PondSpec,
+    course: &mut Course,
+    landings: &[[f32; 2]],
+    seed: u64,
+) -> Option<Pool> {
     let mut rng = Random::seeded(derive(seed, salt("pond")));
     let drawn = rng.range(spec.radius[0], spec.radius[1]);
-    let Some(([cx, cz], room)) = site(ground, spec, course, landings, drawn, &mut rng) else { return };
+    let ([cx, cz], room) = site(ground, spec, course, landings, drawn, &mut rng)?;
     // As large as drawn where its shore, pushed out as far as it goes, keeps clear; smaller where not.
     let radius = min(drawn, room / (1.0 + WARP));
     // The deep side: a direction drawn in the square and kept to the ring round its middle (no trig).
@@ -70,8 +87,9 @@ pub fn carve(ground: &mut Heightfield, spec: &PondSpec, course: &mut Course, lan
     let reach = radius * (1.0 + WARP) + spec.bank;
     let (i0, j0) = frame.nearest(cx - reach, cz - reach);
     let (i1, j1) = frame.nearest(cx + reach, cz + reach);
-    // Its water stands at the lowest ground round its shore (a ring two samples thick).
-    let ring = frame.cell / radius;
+    // Its water stands at the lowest ground round its shore (a ring of samples closed however its bays
+    // stretch it).
+    let ring = 1.6 * frame.cell / radius;
     let mut rim = f32::INFINITY;
     for j in j0..=j1 {
         for i in i0..=i1 {
@@ -87,6 +105,7 @@ pub fn carve(ground: &mut Heightfield, spec: &PondSpec, course: &mut Course, lan
         rim = ground.height_at(cx, cz);
     }
     let bed = rim - spec.depth;
+    let mut under = Grid::new(frame.nx, frame.nz, 0u16);
     let (ox, oz) = (side[0] * DEEP * radius, side[1] * DEEP * radius);
     for j in j0..=j1 {
         for i in i0..=i1 {
@@ -114,9 +133,14 @@ pub fn carve(ground: &mut Heightfield, spec: &PondSpec, course: &mut Course, lan
                 continue;
             };
             ground.heights.set(i, j, min(h, surface));
+            if d < radius && min(h, surface) < rim {
+                under.set(i, j, 1);
+            }
         }
     }
     course.pond = Some([cx, cz, radius]);
+    let (i, j) = frame.nearest(cx, cz);
+    Some(Pool { middle: j * frame.nx + i, level: rim, under })
 }
 
 /// Where the pond's middle lies (see the module docs), if anywhere, and how far its shore may

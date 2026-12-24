@@ -15,15 +15,22 @@
 //!   (talus under cliffs, the most at the foot, fewer out to the runout) and along stream beds,
 //!   `stray` of the density anywhere else; `sort` grows the blocks that ran farthest the largest.
 //! - **`niche`**: bands of moisture, slope, height in the land's range, height above the floor,
-//!   distance to the shore and water drained (pines up the dry ridges, maples in the moist
-//!   hollows, reeds only in the wet, palms only near water, acacias along the washes).
+//!   distance to the shore, the path and the floor's edge, water drained and light (pines up the dry
+//!   ridges, maples in the moist hollows, undergrowth where the crowns let light through,
+//!   reeds only in the wet, palms only near water, acacias along the washes).
 //! - **`groves`**: stands round parents on a jittered grid, glades between them and `open` of
-//!   the density for lone trees; layers of one `group` share their stands.
+//!   the density for lone trees; layers of one `group` share their stands; `taper` stands the old trees
+//!   in the middle and the young at the edge.
 //! - **`edge`**: thicker along the edges of earlier tall layers, kept from under their crowns.
+//! - **`kin`**: beside instances of earlier layers rather than cell by cell: a stump by the trunk
+//!   that fell from it, small stones about a large one.
+//! - **`rests`**: laid on the lowest ground under its foot, its uphill side let into the slope, a
+//!   trunk along the contour: nothing hangs in the air.
 //! - **`settled`**: metres kept off whatever a settlement built (the grid `scatter_avoiding` is
 //!   given): no wild rocks in the yards.
 //!
-//! A layer that asks for none of them is placed exactly as before they existed.
+//! What is `solid` never stands on the course's path. A layer that asks for none of these is placed
+//! by its zones alone.
 
 use integra_kernel::Random;
 use integra_math::ease::smoothstep;
@@ -34,8 +41,9 @@ use crate::ecology::{band, bilinear};
 use crate::grid::{Frame, Grid};
 use crate::habitat::Habitat;
 use crate::noise::Fractal;
-use crate::num::{clamp01, derive, hash2, lerp, max, min, salt, within};
-use crate::recipe::{Groves, Niche, Recipe};
+use crate::num::{clamp, clamp01, derive, hash2, lerp, max, min, salt, sin_cos_turns, turns, within};
+use crate::recipe::{Band, Groves, Kin, Niche, Recipe, Rests, ScatterLayer};
+use crate::water::FAR;
 
 /// What a layer's instances are, for whoever uses them (rules collide, renderers draw).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -205,7 +213,13 @@ impl Props {
 /// Scatter every layer of `recipe` over `land`, keeping `keep_clear` free, and every sample
 /// `blocked` marks (a grid on the land's frame: roads, buildings), if given, out of every
 /// prop's footprint (and a layer's `settled` metres beyond it).
-pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing], blocked: Option<&Grid<bool>>) -> Props {
+pub fn scatter(
+    land: &Land,
+    recipe: &Recipe,
+    seed: u64,
+    keep_clear: &[Clearing],
+    blocked: Option<&Grid<bool>>,
+) -> Props {
     let habitat = Habitat::new(land, recipe, blocked);
     let mut props = Props::empty(land);
     props.layers = recipe
@@ -223,9 +237,8 @@ pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing],
             shadows: l.shadows,
         })
         .collect();
-    let frame = land.ground.frame;
-    let [x0, z0, x1, z1] = frame.bounds();
     let zone_blocks = ZoneBlocks::new(land);
+    let ground = Ground::new(land, recipe, &habitat, keep_clear, blocked);
 
     for (layer_index, layer) in recipe.scatter.iter().enumerate() {
         let layer_seed = derive(seed, salt(&layer.name));
@@ -234,17 +247,86 @@ pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing],
         if density.iter().all(|&d| d <= 0.0) {
             continue;
         }
+        let first = props.items.len();
+        let sky = layer.niche.as_ref().and_then(|n| n.light).map(|_| Sky::new(&props, land));
+        match &layer.kin {
+            Some(kin) => ground.beside(&mut props, layer_index, kin, layer_seed, &density, sky.as_ref()),
+            None => ground.over(&mut props, layer_index, seed, layer_seed, &density, sky.as_ref(), &zone_blocks),
+        }
+        debug_assert!(props.items[first..].iter().all(|p| p.layer as usize == layer_index));
+    }
+    props
+}
+
+/// How far beyond a trail's edge a solid prop's own must be, metres.
+const OFF_TRAIL: f32 = 0.3;
+/// The share of its footprint's radius a round thing's foot is taken to stand on.
+const FOOT: f32 = 0.7;
+/// How far the ground off the downhill side of a trunk that rests may lie under it, metres.
+const OFF_SIDE: f32 = 0.2;
+
+/// A place drawn for a prop: where, on which sample of the land's grid, how large and how turned
+/// (in turns), and the one it was drawn beside, if any (which does not crowd it).
+struct Spot {
+    x: f32,
+    z: f32,
+    index: usize,
+    scale: f32,
+    turn: f32,
+    host: Option<u32>,
+}
+
+/// The ground props are placed on: the land and all that keeps them off it.
+struct Ground<'a> {
+    land: &'a Land,
+    recipe: &'a Recipe,
+    habitat: &'a Habitat,
+    keep_clear: &'a [Clearing],
+    blocked: Option<&'a Grid<bool>>,
+    /// Every sample's distance to the path's line, and half the path's width.
+    trail: Option<(&'a Grid<f32>, f32)>,
+}
+
+impl<'a> Ground<'a> {
+    fn new(
+        land: &'a Land,
+        recipe: &'a Recipe,
+        habitat: &'a Habitat,
+        keep_clear: &'a [Clearing],
+        blocked: Option<&'a Grid<bool>>,
+    ) -> Ground<'a> {
+        let distance = land.course.as_ref().and_then(|c| c.path_distance.as_ref());
+        let trail = distance.zip(recipe.shape.path.as_ref()).map(|(d, p)| (d, p.width * 0.5));
+        Ground { land, recipe, habitat, keep_clear, blocked, trail }
+    }
+
+    /// Place layer `layer_index` cell by cell over the map (see the module docs).
+    #[allow(clippy::too_many_arguments)]
+    fn over(
+        &self,
+        props: &mut Props,
+        layer_index: usize,
+        seed: u64,
+        layer_seed: u64,
+        density: &[f32],
+        sky: Option<&Sky>,
+        zone_blocks: &ZoneBlocks,
+    ) {
+        let (land, habitat, layer) = (self.land, self.habitat, &self.recipe.scatter[layer_index]);
+        let frame = land.ground.frame;
+        let [x0, z0, x1, z1] = frame.bounds();
         let clump = layer.clumping.as_ref().map(|c| (Fractal::fbm(derive(layer_seed, salt("clumping")) as u32, 3), c));
         let stands = layer.groves.as_ref().map(|g| Stands::new(g, seed, &layer.name, [x0, z0, x1, z1]));
-        let trunks = layer.edge.as_ref().map(|e| Trunks::new(&props, land, e.tall));
+        let trunks = layer.edge.as_ref().map(|e| Trunks::new(props, land, e.tall));
         // The most the multipliers after the zone's density may raise it by (the others only
         // lower it): a cell whose roll misses this bound is passed over without asking them.
         let most = layer.clumping.as_ref().map_or(1.0, |c| 1.0 + c.amount)
             * layer.edge.as_ref().map_or(1.0, |e| 1.0 + (e.boost - 1.0));
-        let cell = layer.spacing;
+        let taper = layer.groves.as_ref().map_or(0.0, |g| g.taper);
+        // Cells close enough for the layer's smallest to stand as near each other as they may.
+        let cell = layer.spacing * if taper > 0.0 { clamp(layer.scale[0], 0.4, 1.0) } else { 1.0 };
         let cols = ((x1 - x0) / cell).ceil() as usize;
         let rows = ((z1 - z0) / cell).ceil() as usize;
-        let first = props.items.len();
         // The blocks each column and row of cells may find their nearest samples in, and which
         // blocks hold any zone the layer grows in: a cell with none is passed over unasked.
         let allowed = density.iter().enumerate().filter(|&(_, &d)| d > 0.0).fold(0u64, |m, (z, _)| m | zone_bit(z));
@@ -263,7 +345,7 @@ pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing],
                     continue;
                 }
                 let mut rng = Random::seeded(derive(layer_seed, (row * cols + col) as u64));
-                let (jx, jz, roll, scale, yaw) =
+                let (jx, jz, roll, scale, turn) =
                     (rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32());
                 let x = x0 + (col as f32 + jx) * cell;
                 let z = z0 + (row as f32 + jz) * cell;
@@ -272,19 +354,15 @@ pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing],
                 }
                 let (i, j) = frame.nearest(x, z);
                 let index = land.zones.index(i, j);
-                let mut p = density[land.zones.data[index] as usize] * cell * cell * land.ramp_weight(layer.ramp, index);
-                if p <= 0.0
-                    || land.slope.data[index] > layer.max_slope
-                    || layer.shore.is_some_and(|r| !within(land.hydrology.shore.data[index], r))
-                    || habitat.settled(index) < layer.settled
-                    || roll >= p * most
-                {
+                let mut p =
+                    density[land.zones.data[index] as usize] * cell * cell * land.ramp_weight(layer.ramp, index);
+                if p <= 0.0 || !self.allows(layer, index) || roll >= p * most {
                     continue;
                 }
                 // Each multiplier below is at most 1 but clumping's and the edge's (bounded by
                 // `most`): asked from the cheapest, each may end the cell's chance.
                 if let Some(niche) = &layer.niche {
-                    p *= suit(niche, land, &habitat, index, x, z);
+                    p *= self.suit(niche, sky, index, x, z);
                     if roll >= p * most {
                         continue;
                     }
@@ -303,10 +381,17 @@ pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing],
                         ran = Some(smoothstep(0.0, 1.5 * f.runout, travel));
                     }
                 }
+                let mut grown = None;
                 if let Some((stands, g)) = stands.as_ref().zip(layer.groves.as_ref()) {
-                    p *= min(g.open + (1.0 - g.open) * stands.at(x, z), 1.0);
+                    let deep = stands.at(x, z);
+                    // The young stand close out to the stand's very edge.
+                    let full = if g.taper > 0.0 { lerp(deep, smoothstep(0.0, 0.3, deep), g.taper) } else { deep };
+                    p *= min(g.open + (1.0 - g.open) * full, 1.0);
                     if roll >= p * most {
                         continue;
+                    }
+                    if g.taper > 0.0 {
+                        grown = Some(if deep > 0.0 { 0.8 * deep + 0.2 * scale } else { 0.5 + 0.5 * scale });
                     }
                 }
                 if let Some((noise, c)) = &clump {
@@ -322,65 +407,203 @@ pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing],
                 }
                 let scale = match (ran, &layer.fall) {
                     (Some(t), Some(f)) => lerp(scale, t, f.sort),
-                    _ => scale,
+                    _ => grown.map_or(scale, |g| lerp(scale, g, taper)),
                 };
                 let scale = lerp(layer.scale[0], layer.scale[1], scale);
-                let radius = layer.radius * scale;
-                let blocked_by_clearing = keep_clear.iter().any(|c| {
-                    let (dx, dz) = (c.x - x, c.z - z);
-                    let r = c.radius + radius;
-                    dx * dx + dz * dz < r * r
-                });
-                if blocked_by_clearing
-                    || blocked.is_some_and(|b| touches(b, frame, x, z, radius))
-                    || (layer.settled > 0.0 && habitat.settled(index) < layer.settled + radius)
-                {
-                    continue;
-                }
-                // Every prop it must keep its distance from lies within this of it (each test below
-                // is exact; which comes first does not matter).
-                let reach = radius + max(layer.clearance, layer.spacing) + props.largest;
-                let crowded = props.index.any(x, z, reach, |item| {
-                    let q = &props.items[item as usize];
-                    let (dx, dz) = (q.x - x, q.z - z);
-                    let d2 = dx * dx + dz * dz;
-                    if q.layer as usize == layer_index {
-                        d2 < layer.spacing * layer.spacing
-                    } else {
-                        let r = radius + props.radius(q) + layer.clearance;
-                        d2 < r * r
-                    }
-                });
-                if crowded {
-                    continue;
-                }
-                let y = land.ground.height_at(x, z) - layer.sink * scale;
-                props.push(Prop { layer: layer_index as u16, x, y, z, scale, yaw: yaw * std::f32::consts::TAU });
+                self.place(props, layer_index, Spot { x, z, index, scale, turn, host: None });
             }
         }
-        debug_assert!(props.items[first..].iter().all(|p| p.layer as usize == layer_index));
     }
-    props
-}
 
-/// How well a point (sample `index` of the land's grid) suits a niche, 0..1: the product of every
-/// band it asks for.
-fn suit(niche: &Niche, land: &Land, habitat: &Habitat, index: usize, x: f32, z: f32) -> f32 {
-    let mut s = 1.0;
-    let mut ask = |b: Option<crate::recipe::Band>, value: &dyn Fn() -> f32| {
-        if let Some(b) = b
-            && s > 0.0
-        {
-            s *= band(b, value());
+    /// Place layer `layer_index` beside its `kin`'s hosts, each host's drawn from a stream of its own.
+    fn beside(
+        &self,
+        props: &mut Props,
+        layer_index: usize,
+        kin: &Kin,
+        layer_seed: u64,
+        density: &[f32],
+        sky: Option<&Sky>,
+    ) {
+        let (land, layer) = (self.land, &self.recipe.scatter[layer_index]);
+        let frame = land.ground.frame;
+        let [x0, z0, x1, z1] = frame.bounds();
+        let hosts: Vec<bool> = self.recipe.scatter.iter().map(|l| kin.of.contains(&l.name)).collect();
+        for host in 0..props.items.len() {
+            let h = props.items[host];
+            if !hosts[h.layer as usize] {
+                continue;
+            }
+            let own = (u64::from(h.x.to_bits()) << 32) | u64::from(h.z.to_bits());
+            let mut rng = Random::seeded(derive(layer_seed, own));
+            if rng.next_f32() >= kin.chance {
+                continue;
+            }
+            let theirs = &self.recipe.scatter[h.layer as usize];
+            for _ in 0..kin.count[0] + rng.below(kin.count[1] - kin.count[0] + 1) {
+                let (bearing, away, roll, scale, turn) =
+                    (rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32());
+                let scale = lerp(layer.scale[0], layer.scale[1], scale);
+                let away = lerp(kin.away[0], kin.away[1], away) + layer.radius * scale;
+                // Off its butt (its -X end), a little to either side of straight, or anywhere round it.
+                let (bearing, reach) = if kin.end {
+                    let long = theirs.rests.as_ref().map_or(0.0, |r| r.long);
+                    let long = if long > 0.0 { long } else { theirs.radius };
+                    (h.yaw / std::f32::consts::TAU + 0.5 + 0.1 * (bearing - 0.5), long * h.scale)
+                } else {
+                    (bearing, theirs.radius * h.scale)
+                };
+                let (sin, cos) = sin_cos_turns(bearing);
+                let (x, z) = (h.x + cos * (reach + away), h.z - sin * (reach + away));
+                if x < x0 || x > x1 || z < z0 || z > z1 {
+                    continue;
+                }
+                let (i, j) = frame.nearest(x, z);
+                let index = land.zones.index(i, j);
+                let mut p = land.ramp_weight(layer.ramp, index);
+                if density[land.zones.data[index] as usize] <= 0.0 || roll >= p || !self.allows(layer, index) {
+                    continue;
+                }
+                if let Some(niche) = &layer.niche {
+                    p *= self.suit(niche, sky, index, x, z);
+                }
+                if roll < p {
+                    self.place(props, layer_index, Spot { x, z, index, scale, turn, host: Some(host as u32) });
+                }
+            }
         }
-    };
-    ask(niche.moisture, &|| land.moisture.data[index]);
-    ask(niche.slope, &|| land.slope.data[index]);
-    ask(niche.shore, &|| land.hydrology.shore.data[index]);
-    ask(niche.height, &|| habitat.height_share(land.ground.heights.data[index]));
-    ask(niche.above, &|| habitat.above(x, z));
-    ask(niche.drained, &|| habitat.drained(x, z));
-    s
+    }
+
+    /// Whether `layer` may stand on sample `index` at all.
+    fn allows(&self, layer: &ScatterLayer, index: usize) -> bool {
+        let land = self.land;
+        land.slope.data[index] <= layer.max_slope
+            && layer.shore.is_none_or(|r| within(land.hydrology.shore.data[index], r))
+            && self.habitat.settled(index) >= layer.settled
+    }
+
+    /// Put a prop of layer `layer_index` down at `spot`, unless something is in its way or the
+    /// ground will not have it.
+    fn place(&self, props: &mut Props, layer_index: usize, spot: Spot) {
+        let (land, layer) = (self.land, &self.recipe.scatter[layer_index]);
+        let Spot { x, z, index, scale, turn, host } = spot;
+        let radius = layer.radius * scale;
+        let blocked_by_clearing = self.keep_clear.iter().any(|c| {
+            let (dx, dz) = (c.x - x, c.z - z);
+            let r = c.radius + radius;
+            dx * dx + dz * dz < r * r
+        });
+        if blocked_by_clearing
+            || self.blocked.is_some_and(|b| touches(b, land.ground.frame, x, z, radius))
+            || (layer.settled > 0.0 && self.habitat.settled(index) < layer.settled + radius)
+            || (layer.solid && self.trail.is_some_and(|(d, half)| d.data[index] < half + radius + OFF_TRAIL))
+        {
+            return;
+        }
+        // Every prop it must keep its distance from lies within this of it (each test below
+        // is exact; which comes first does not matter).
+        let sized = layer.groves.as_ref().is_some_and(|g| g.taper > 0.0);
+        let widest = if sized { layer.spacing * layer.scale[1] } else { layer.spacing };
+        let reach = radius + max(layer.clearance, widest) + props.largest;
+        let crowded = props.index.any(x, z, reach, |item| {
+            let q = &props.items[item as usize];
+            let (dx, dz) = (q.x - x, q.z - z);
+            let d2 = dx * dx + dz * dz;
+            if q.layer as usize == layer_index {
+                let apart = if sized { layer.spacing * 0.5 * (scale + q.scale) } else { layer.spacing };
+                d2 < apart * apart
+            } else if host == Some(item) {
+                false
+            } else {
+                let r = radius + props.radius(q) + layer.clearance;
+                d2 < r * r
+            }
+        });
+        if crowded {
+            return;
+        }
+        let (base, turn) = match &layer.rests {
+            None => (land.ground.height_at(x, z), turn),
+            Some(rests) => match self.rest(rests, layer, x, z, scale, turn) {
+                Some(lain) => lain,
+                None => return,
+            },
+        };
+        let y = base - layer.sink * scale;
+        props.push(Prop { layer: layer_index as u16, x, y, z, scale, yaw: turn * std::f32::consts::TAU });
+    }
+
+    /// The ground a thing that `rests` is let down to at `(x, z)`, and how it is turned there; none
+    /// where the slope would bury too much of it.
+    fn rest(&self, rests: &Rests, layer: &ScatterLayer, x: f32, z: f32, scale: f32, turn: f32) -> Option<(f32, f32)> {
+        let ground = &self.land.ground;
+        let foot = layer.radius * scale * FOOT;
+        // The lowest and the highest ground under what of it has been looked at.
+        let mut span = (f32::MAX, f32::MIN);
+        let under = |(low, high): (f32, f32), dx: f32, dz: f32| {
+            let h = ground.height_at(x + dx, z + dz);
+            (min(low, h), max(high, h))
+        };
+        let turn = if rests.long > 0.0 {
+            // Along the contour, one way or the other: its slope across the length of its foot.
+            let (gx, gz) = (
+                ground.height_at(x + foot, z) - ground.height_at(x - foot, z),
+                ground.height_at(x, z + foot) - ground.height_at(x, z - foot),
+            );
+            let lain = if gx * gx + gz * gz < 0.0025 * foot * foot {
+                turn
+            } else {
+                let half = if turn < 0.5 { 0.0 } else { 0.5 };
+                turns(-gz, -gx) + half + 0.1 * (2.0 * (turn - half) - 0.5)
+            };
+            let lain = lain - lain.floor();
+            let (sin, cos) = sin_cos_turns(lain);
+            let (long, wide) = (rests.long * scale, foot * 0.3);
+            for along in [-0.85, -0.4, 0.0, 0.4, 0.85] {
+                for across in [-wide, 0.0, wide] {
+                    span = under(span, cos * along * long + sin * across, cos * across - sin * along * long);
+                }
+            }
+            lain
+        } else {
+            span = under(span, 0.0, 0.0);
+            turn
+        };
+        // It lies on the lowest ground under it: what is long under its length, and no more than
+        // [`OFF_SIDE`] over the ground off its side.
+        let bed = span.0;
+        for k in 0..8 {
+            let (sin, cos) = sin_cos_turns(k as f32 / 8.0);
+            span = under(span, cos * foot, sin * foot);
+        }
+        let (low, high) = span;
+        let bed = if rests.long > 0.0 { min(bed, low + OFF_SIDE) } else { low };
+        (high - bed <= rests.bury * layer.height * scale).then_some((bed, turn))
+    }
+
+    /// How well a point (sample `index` of the land's grid) suits a niche, 0..1: the product of every
+    /// band it asks for.
+    fn suit(&self, niche: &Niche, sky: Option<&Sky>, index: usize, x: f32, z: f32) -> f32 {
+        let (land, habitat) = (self.land, self.habitat);
+        let mut s = 1.0;
+        let mut ask = |b: Option<Band>, value: &dyn Fn() -> f32| {
+            if let Some(b) = b
+                && s > 0.0
+            {
+                s *= band(b, value());
+            }
+        };
+        ask(niche.moisture, &|| land.moisture.data[index]);
+        ask(niche.slope, &|| land.slope.data[index]);
+        ask(niche.shore, &|| land.hydrology.shore.data[index]);
+        ask(niche.path, &|| self.trail.map_or(FAR, |(d, _)| d.data[index]));
+        ask(niche.floor, &|| land.course.as_ref().map_or(FAR, |c| c.beyond.data[index]));
+        ask(niche.height, &|| habitat.height_share(land.ground.heights.data[index]));
+        ask(niche.above, &|| habitat.above(x, z));
+        ask(niche.drained, &|| habitat.drained(x, z));
+        ask(niche.light, &|| sky.map_or(1.0, |s| s.at(x, z)));
+        s
+    }
 }
 
 /// Lobes a stand is made of, round its parent.
@@ -554,6 +777,47 @@ impl Trunks {
     /// Distance from a point to the nearest trunk, metres.
     fn at(&self, x: f32, z: f32) -> f32 {
         bilinear(&self.frame, &self.distance, x, z)
+    }
+}
+
+/// Side of [`Sky`]'s cells, metres.
+const SKY_CELL: f32 = 2.0;
+/// How tall what shades the ground is at least, metres; how far its crown reaches, as a share of its
+/// height; and how much of the sky one crown takes.
+const SHADES: f32 = 3.0;
+const CROWN: f32 = 0.3;
+const TAKES: f32 = 0.8;
+
+/// How much of the sky the crowns of the props placed so far leave the ground, 0..1 (1 in the open),
+/// on a grid of [`SKY_CELL`] metres: what is under one crown has a fifth of it, under two a twenty-fifth.
+struct Sky {
+    frame: Frame,
+    open: Grid<f32>,
+}
+
+impl Sky {
+    fn new(props: &Props, land: &Land) -> Sky {
+        let frame = Frame::centred(land.recipe.size, SKY_CELL);
+        let mut open = Grid::new(frame.nx, frame.nz, 1.0f32);
+        for p in props.items.iter().filter(|p| props.height(p) >= SHADES) {
+            let crown = CROWN * props.height(p);
+            let reach = 1.3 * crown;
+            let (i0, j0) = frame.nearest(p.x - reach, p.z - reach);
+            let (i1, j1) = frame.nearest(p.x + reach, p.z + reach);
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let [x, z] = frame.position(i, j);
+                    let d = ((x - p.x) * (x - p.x) + (z - p.z) * (z - p.z)).sqrt();
+                    let k = open.index(i, j);
+                    open.data[k] *= 1.0 - TAKES * (1.0 - smoothstep(0.6 * crown, reach, d));
+                }
+            }
+        }
+        Sky { frame, open }
+    }
+
+    fn at(&self, x: f32, z: f32) -> f32 {
+        bilinear(&self.frame, &self.open, x, z)
     }
 }
 

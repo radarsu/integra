@@ -12,6 +12,10 @@
 //! - **beyond**: how far it lies outside the floor (negative inside it), the floor being the
 //!   line's own width and any side pockets'.
 //!
+//! Off a bending line the nearest point of it leaps from one leg to the next. Out from the floor how
+//! far along and how wide the floor is give way to the sample's own row's, which never leap, so
+//! nothing that follows them (a height, a look) breaks along a hard line across the walls.
+//!
 //! The nearest point of a line is found by descent from a neighbour's answer (the sample before
 //! it in its row, and the one before it in its column), so the whole map costs a few segment
 //! tests per sample, not a search of the line.
@@ -24,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::grid::{Frame, Grid, Heightfield};
 use crate::noise::Fractal;
 use crate::num::{clamp, clamp01, derive, lerp, max, min, salt};
-use crate::recipe::{CourseSpec, NoiseAmount};
+use crate::pace::Pace;
+use crate::recipe::{CourseSpec, NoiseAmount, Shape};
 
 /// A line through the map with one point per grid row, in row order (z ascending, so from the
 /// -Z end to the +Z end), and the arc length to each point from the first.
@@ -164,16 +169,17 @@ impl Line {
         out
     }
 
-    /// A line following this one at every row, `offset` metres to its +X side plus `meander`
-    /// (an fBm of arc length), kept `inset` metres inside the map.
-    pub fn offset(&self, frame: Frame, offset: f32, meander: Option<&NoiseAmount>, seed: u64, inset: f32) -> Line {
+    /// A line following this one at every row, `offsets` metres to its +X side there plus
+    /// `meander` (an fBm of arc length), kept `inset` metres inside the map.
+    pub fn beside(&self, frame: Frame, offsets: &[f32], meander: Option<&NoiseAmount>, seed: u64, inset: f32) -> Line {
         let noise = Fractal::fbm(derive(seed, salt("meander")) as u32, 3);
         let [x0, _, x1, _] = frame.bounds();
         let xs = self
             .points
             .iter()
             .zip(&self.s)
-            .map(|(p, &s)| {
+            .zip(offsets)
+            .map(|((p, &s), offset)| {
                 let wander = meander.map_or(0.0, |m| m.amount * noise.sample(s / m.scale, 0.37));
                 clamp(p[0] + offset + wander, x0 + inset, x1 - inset)
             })
@@ -211,6 +217,8 @@ pub struct Course {
     /// sample, metres.
     pub profile: Grid<f32>,
     pub steps: Grid<f32>,
+    /// What it is like at every row of the map, and the stretches that make it so.
+    pub pace: Pace,
     /// The path's line and every sample's distance to it, once the path is laid.
     pub path: Option<Line>,
     pub path_distance: Option<Grid<f32>>,
@@ -231,43 +239,52 @@ pub struct River {
     pub surface: Vec<f32>,
 }
 
+/// A way along a course (its path, its river) as laid out with it: its line, how far its own
+/// ground reaches either side of that at every point of it, and every sample's nearest point of it.
+/// [`crate::path`] and [`crate::river`] lay the ground to it.
+pub struct Way {
+    pub line: Line,
+    /// The path's half width, or the river's (its island within it), metres.
+    pub half: Vec<f32>,
+    pub near: Vec<Nearest>,
+}
+
+/// The ways along a course, until the ground is laid to them.
+#[derive(Default)]
+pub struct Ways {
+    pub path: Option<Way>,
+    pub river: Option<Way>,
+}
+
+/// How far beyond the path's edges and the river's banks ground is floor whatever the course's own
+/// width there, metres.
+const PATH_FLOOR: f32 = 4.0;
+const RIVER_FLOOR: f32 = 1.5;
+/// How far out from the floor what the nearest point of the line says has given way to the row's own,
+/// metres.
+const ROWS: f32 = 26.0;
+/// The least metres between the path's edge and the river's, but where they cross.
+const APART: f32 = 3.0;
+
 impl Course {
-    pub fn new(spec: &CourseSpec, frame: Frame, seed: u64) -> Course {
+    /// The course of `shape` (its `course`) on `frame`: its line and floor, and where its path and its
+    /// river run ([`Ways`]: the ground is laid to them later).
+    pub fn new(spec: &CourseSpec, shape: &Shape, frame: Frame, seed: u64) -> (Course, Ways) {
         let mut rng = Random::seeded(derive(seed, salt("course")));
         let [x0, z0, x1, z1] = frame.bounds();
-        let half_map = (x1 - x0) * 0.5;
-        let centre = (x0 + x1) * 0.5;
-        let room = max(0.0, half_map - spec.width[1] * 0.5 - spec.margin);
-
-        // Control points from the +Z end (k = 0) to the -Z end, x swaying to alternate sides.
-        let bends = spec.bends[0] + rng.below(spec.bends[1] - spec.bends[0] + 1);
-        let n = bends as usize + 2;
-        let mut side = if rng.next_f32() < 0.5 { -1.0 } else { 1.0 };
-        let mut control = vec![centre; n];
-        for c in control.iter_mut().take(n - 1).skip(1) {
-            *c = centre + side * room * spec.sway * rng.range(0.55, 1.0);
-            side = -side;
-        }
-        let xs: Vec<f32> = (0..frame.nz)
-            .map(|j| {
-                let z = frame.position(0, j)[1];
-                let u = clamp((z1 - z) / max(z1 - z0, 1e-6), 0.0, 1.0) * (n - 1) as f32;
-                let k = min(u.floor(), (n - 2) as f32) as usize;
-                let t = u - k as f32;
-                let p = |m: isize| control[m.clamp(0, n as isize - 1) as usize];
-                let k = k as isize;
-                let x = catmull_rom(p(k - 1), p(k), p(k + 1), p(k + 2), t);
-                clamp(x, centre - room, centre + room)
-            })
-            .collect();
+        let (pace, xs, width) = if spec.stretches.is_empty() {
+            let xs = bends(spec, frame, &mut rng);
+            (Pace::even(frame.nz), xs, None)
+        } else {
+            let (pace, xs, width) = Pace::new(spec, shape.path.as_ref(), frame, seed);
+            (pace, xs, Some(width))
+        };
         let line = Line::from_rows(frame, xs);
-
-        let width_noise = Fractal::fbm(derive(seed, salt("course width")) as u32, 3);
-        let width: Vec<f32> = line
-            .s
-            .iter()
-            .map(|&s| lerp(spec.width[0], spec.width[1], clamp01(0.5 + 0.6 * width_noise.sample(s / spec.width_scale, 0.5))))
-            .collect();
+        let width = width.unwrap_or_else(|| {
+            let noise = Fractal::fbm(derive(seed, salt("course width")) as u32, 3);
+            let wide = |&s: &f32| clamp01(0.5 + 0.6 * noise.sample(s / spec.width_scale, 0.5));
+            line.s.iter().map(|s| lerp(spec.width[0], spec.width[1], wide(s))).collect()
+        });
 
         let mut pockets = Vec::new();
         if let Some(p) = &spec.pockets {
@@ -313,7 +330,9 @@ impl Course {
         for (k, n) in nearest.iter().enumerate() {
             along.data[k] = n.along;
             across.data[k] = n.across;
-            beyond.data[k] = n.distance - line.interpolate(&width, n) * 0.5;
+            let out = n.distance - line.interpolate(&width, n) * 0.5;
+            let own = n.distance - width[k / nx] * 0.5;
+            beyond.data[k] = lerp(out, own, smoothstep(0.0, ROWS, out));
         }
         let reach = spec.width[1] + spec.margin;
         for pocket in &pockets {
@@ -335,6 +354,22 @@ impl Course {
                     beyond.data[k] = min(beyond.data[k], out);
                 }
             }
+        }
+
+        // Its path and its river, each on its own side, and the floor going round with them wherever
+        // they leave it: neither is ever cut through a wall.
+        let ways = Ways::new(shape, &line, &pace, frame, seed);
+        let banks = shape.river.as_ref().map_or(0.0, |r| r.bank) + RIVER_FLOOR;
+        for (way, verge) in [(&ways.path, PATH_FLOOR), (&ways.river, banks)] {
+            let Some(way) = way else { continue };
+            for (b, n) in beyond.data.iter_mut().zip(&way.near) {
+                *b = min(*b, n.distance - way.line.interpolate(&way.half, n) - verge);
+            }
+        }
+
+        for k in 0..along.len() {
+            let own = line.along_of(line.s[k / nx]);
+            along.data[k] = lerp(along.data[k], own, smoothstep(0.0, ROWS, beyond.data[k]));
         }
 
         // Heights along it: the profile's points drawn from their ranges, the steps' places,
@@ -373,7 +408,7 @@ impl Course {
             }
         }
 
-        Course {
+        let course = Course {
             line,
             width,
             pockets,
@@ -384,10 +419,87 @@ impl Course {
             steps,
             path: None,
             path_distance: None,
+            pace,
             river: None,
             pond: None,
-        }
+        };
+        (course, ways)
     }
+}
+
+impl Ways {
+    /// The path and the river of `shape` along `line`, keeping to the sides `pace` has them on, the
+    /// river clear of the path and of its landings but where they cross.
+    fn new(shape: &Shape, line: &Line, pace: &Pace, frame: Frame, seed: u64) -> Ways {
+        let way = |line: Line, half: Vec<f32>| Way { near: line.field(frame), line, half };
+        let path = shape.path.as_ref().map(|p| {
+            let offsets: Vec<f32> = pace.side.iter().map(|side| side * p.offset).collect();
+            let seed = derive(seed, salt("path"));
+            let line = line.beside(frame, &offsets, p.meander.as_ref(), seed, p.width * 0.5 + p.shoulder);
+            way(line, vec![p.width * 0.5; frame.nz])
+        });
+        let river = shape.river.as_ref().map(|r| {
+            let seed = derive(seed, salt("river"));
+            let offsets: Vec<f32> =
+                pace.side.iter().zip(&pace.away).map(|(side, away)| side * away * r.offset).collect();
+            let along = line.beside(frame, &offsets, r.meander.as_ref(), seed, r.width[1]);
+            let half = crate::river::half_widths(r, pace, &along, seed);
+            let along = match (&path, &shape.path) {
+                (Some(path), Some(spec)) => {
+                    let side = if r.offset < 0.0 { -1.0 } else { 1.0 };
+                    let landings: Vec<[f32; 2]> =
+                        spec.landings.iter().map(|&[at, radius]| [path.line.at(at).0[1], radius]).collect();
+                    let xs = along.points.iter().enumerate().map(|(k, &[x, z])| {
+                        let mut clear = path.half[k] + APART;
+                        for &[at, radius] in &landings {
+                            let d = if z < at { at - z } else { z - at };
+                            clear = max(clear, 1.3 * radius * (1.0 - smoothstep(radius, 2.2 * radius, d)));
+                        }
+                        // Out to its own side, as far as it is on it: not at all where they cross.
+                        let side = side * pace.side[k];
+                        let out = side * side * (clear + half[k]);
+                        let beside = path.line.points[k][0];
+                        if side < 0.0 { min(x, beside - out) } else { max(x, beside + out) }
+                    });
+                    let [x0, _, x1, _] = frame.bounds();
+                    Line::from_rows(frame, xs.map(|x| clamp(x, x0 + r.width[1], x1 - r.width[1])).collect())
+                }
+                _ => along,
+            };
+            way(along, half)
+        });
+        Ways { path, river }
+    }
+}
+
+/// The line's `x` at every row through `bends` control points at evenly spaced z, swaying to
+/// alternate sides (a course without stretches).
+fn bends(spec: &CourseSpec, frame: Frame, rng: &mut Random) -> Vec<f32> {
+    let [x0, z0, x1, z1] = frame.bounds();
+    let half_map = (x1 - x0) * 0.5;
+    let centre = (x0 + x1) * 0.5;
+    let room = max(0.0, half_map - spec.width[1] * 0.5 - spec.margin);
+    // Control points from the +Z end (k = 0) to the -Z end, x swaying to alternate sides.
+    let bends = spec.bends[0] + rng.below(spec.bends[1] - spec.bends[0] + 1);
+    let n = bends as usize + 2;
+    let mut side = if rng.next_f32() < 0.5 { -1.0 } else { 1.0 };
+    let mut control = vec![centre; n];
+    for c in control.iter_mut().take(n - 1).skip(1) {
+        *c = centre + side * room * spec.sway * rng.range(0.55, 1.0);
+        side = -side;
+    }
+    (0..frame.nz)
+        .map(|j| {
+            let z = frame.position(0, j)[1];
+            let u = clamp((z1 - z) / max(z1 - z0, 1e-6), 0.0, 1.0) * (n - 1) as f32;
+            let k = min(u.floor(), (n - 2) as f32) as usize;
+            let t = u - k as f32;
+            let p = |m: isize| control[m.clamp(0, n as isize - 1) as usize];
+            let k = k as isize;
+            let x = catmull_rom(p(k - 1), p(k), p(k + 1), p(k + 2), t);
+            clamp(x, centre - room, centre + room)
+        })
+        .collect()
 }
 
 /// How far `(x, z)` lies outside a pocket (negative inside).
@@ -428,8 +540,12 @@ fn eased(points: &[[f32; 2]], along: f32) -> f32 {
 /// side (twice, a triangle filter).
 pub fn profile(ground: &Heightfield, line: &Line, window: usize) -> Vec<f32> {
     let raw: Vec<f32> = line.points.iter().map(|p| ground.height_at(p[0], p[1])).collect();
-    let once = box_filter(&raw, window);
-    box_filter(&once, window)
+    averaged(&raw, window)
+}
+
+/// `values` averaged over `window` either side, twice (a triangle filter).
+pub fn averaged(values: &[f32], window: usize) -> Vec<f32> {
+    box_filter(&box_filter(values, window), window)
 }
 
 fn box_filter(values: &[f32], window: usize) -> Vec<f32> {
@@ -450,6 +566,14 @@ fn box_filter(values: &[f32], window: usize) -> Vec<f32> {
 mod tests {
     use super::*;
 
+    /// A course of `bends` alone on `frame`: no path, no river.
+    fn laid(bends: u32, frame: Frame, seed: u64) -> Course {
+        let spec = spec(bends);
+        let mut shape: Shape = serde_json::from_value(serde_json::json!({ "layers": [] })).expect("a shape");
+        shape.course = Some(spec.clone());
+        Course::new(&spec, &shape, frame, seed).0
+    }
+
     fn spec(bends: u32) -> CourseSpec {
         CourseSpec {
             note: None,
@@ -461,14 +585,21 @@ mod tests {
             profile: vec![[0.0, 0.0, 0.0], [1.0, -10.0, -10.0]],
             steps: None,
             ends: None,
-            pockets: Some(crate::recipe::Pockets { note: None, count: [2, 2], length: [20.0, 30.0], width: [10.0, 14.0] }),
+            pockets: Some(crate::recipe::Pockets {
+                note: None,
+                count: [2, 2],
+                length: [20.0, 30.0],
+                width: [10.0, 14.0],
+            }),
+            stretches: Vec::new(),
+            mouths: None,
         }
     }
 
     #[test]
     fn the_line_runs_end_to_end_bending_and_every_sample_knows_where_it_is_on_it() {
         let frame = Frame::centred([160.0, 400.0], 1.0);
-        let c = Course::new(&spec(3), frame, 7);
+        let c = laid(3, frame, 7);
         let [x0, _, x1, _] = frame.bounds();
         let xs: Vec<f32> = c.line.points.iter().map(|p| p[0]).collect();
         let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
@@ -499,7 +630,7 @@ mod tests {
     #[test]
     fn the_same_seed_lays_the_same_course_and_another_a_different_one() {
         let frame = Frame::centred([120.0, 300.0], 1.0);
-        assert_eq!(Course::new(&spec(2), frame, 3), Course::new(&spec(2), frame, 3));
-        assert_ne!(Course::new(&spec(2), frame, 3).line, Course::new(&spec(2), frame, 4).line);
+        assert_eq!(laid(2, frame, 3), laid(2, frame, 3));
+        assert_ne!(laid(2, frame, 3).line, laid(2, frame, 4).line);
     }
 }

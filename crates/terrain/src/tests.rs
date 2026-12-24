@@ -130,7 +130,12 @@ fn a_course_bends_the_valley_and_its_floor_and_walls_follow_it() {
             let (wx, wz) = (x + side * tz * reach, z - side * tx * reach);
             if frame.contains(wx, wz) { land.ground.height_at(wx, wz) } else { f32::MAX }
         };
-        assert!(wall(1.0).min(wall(-1.0)) > floor + 6.0, "at {along}: floor {floor}, walls {} {}", wall(1.0), wall(-1.0));
+        assert!(
+            wall(1.0).min(wall(-1.0)) > floor + 6.0,
+            "at {along}: floor {floor}, walls {} {}",
+            wall(1.0),
+            wall(-1.0)
+        );
     }
 }
 
@@ -164,7 +169,11 @@ fn a_river_runs_downhill_in_pools_that_stand_in_their_channel() {
                 let n = &near[land.zones.index(a, b)];
                 let falls = n.distance < 6.0 && river.surface[n.index] < level - 1e-3;
                 if land.hydrology.lake.get(a, b) == 0 && !falls {
-                    assert!(land.ground.heights.get(a, b) >= level - 0.05, "water at {level} beside ground {}", land.ground.heights.get(a, b));
+                    assert!(
+                        land.ground.heights.get(a, b) >= level - 0.05,
+                        "water at {level} beside ground {}",
+                        land.ground.heights.get(a, b)
+                    );
                 }
             }
         }
@@ -237,7 +246,7 @@ fn terraces_never_cut_below_the_lowest_ground_they_step() {
     let mut cut = 0;
     for (k, &h) in plain.ground.heights.data.iter().enumerate() {
         let stepped = land.ground.heights.data[k];
-        if h >= 6.5 && h < 10.0 {
+        if (6.5..10.0).contains(&h) {
             cut += 1;
             assert!(stepped >= 6.0 - 0.6, "ground at {h} cut down to {stepped}");
         }
@@ -311,7 +320,11 @@ fn the_ramp_blends_one_end_into_the_other() {
         let away = |p: &&&Prop| (land.along_at(p.x, p.z) - own).abs();
         let half = all.iter().filter(|p| away(p) < 0.5).count();
         let past = all.iter().filter(|p| away(p) > 0.8).count();
-        assert!(all.len() > 20 && half * 4 > all.len() * 3 && past * 50 < all.len(), "layer {layer}: {half}, {past} of {}", all.len());
+        assert!(
+            all.len() > 20 && half * 4 > all.len() * 3 && past * 50 < all.len(),
+            "layer {layer}: {half}, {past} of {}",
+            all.len()
+        );
     }
     let colors = mesh::colors(land);
     let meadow = recipe.zone("meadow").unwrap() as u8;
@@ -367,7 +380,11 @@ fn every_noise_of_the_ground_has_a_bounded_number_of_octaves() {
     for octaves in [0, 1, 12, 13] {
         for (list, stage, at) in [
             ("layers", json!([{ "name": "a", "scale": 9, "amplitude": 1, "octaves": octaves }]), "(`a`).octaves"),
-            ("layers", json!([{ "name": "a", "scale": 9, "amplitude": 1, "warp": warp(octaves) }]), "(`a`).warp.octaves"),
+            (
+                "layers",
+                json!([{ "name": "a", "scale": 9, "amplitude": 1, "warp": warp(octaves) }]),
+                "(`a`).warp.octaves",
+            ),
             ("late", late(json!({ "scale": 20, "octaves": octaves })), "(`rim`).mask.octaves"),
             ("terraces", steps(json!({ "scale": 20, "octaves": octaves })), "(`steps`).mask.octaves"),
             ("terraces", steps(json!({ "scale": 20, "warp": warp(octaves) })), "(`steps`).mask.warp.octaves"),
@@ -449,9 +466,18 @@ fn a_ray_under_the_ground_meets_it_at_once_or_passes_as_it_asks() {
 
 #[test]
 fn a_march_by_the_tops_is_the_march() {
+    a_march_by_the_tops_of(&Land::shape(&valley(), 1));
+}
+
+/// The same along a road, whose river falls from pool to pool.
+#[test]
+fn a_march_by_the_tops_of_a_road_is_the_march() {
+    a_march_by_the_tops_of(&Land::shape(&tests_road::road(), 1));
+}
+
+fn a_march_by_the_tops_of(land: &Land) {
     use grid::{Start, march};
-    let land = Land::shape(&valley(), 1);
-    let tops = tops::Tops::of(&land);
+    let tops = tops::Tops::of(land);
     let step = land.frame().cell * 0.5;
     let above = |p: Vec3| p.y - land.surface_at(p.x, p.z).height;
     let [x0, z0, x1, z1] = land.frame().bounds();
@@ -488,7 +514,7 @@ fn a_march_by_the_tops_is_the_march() {
         let max_t = if k % 7 == 0 { 1.0 / 0.37 } else { length };
         for start in [Start::Meets, Start::Passes] {
             let slow = march(from, dir, max_t, |_| step, start, above);
-            let fast = tops.march(&land, from, dir, max_t, step, start);
+            let fast = tops.march(land, from, dir, max_t, step, start);
             assert_eq!(slow.map(f32::to_bits), fast.map(f32::to_bits), "ray {k} from {from:?} along {dir:?}");
             match slow {
                 Some(0.0) => buried += 1,
@@ -501,8 +527,8 @@ fn a_march_by_the_tops_is_the_march() {
     assert!(met > 5_000 && clear > 5_000 && buried > 1_000, "{met} met, {clear} clear, {buried} buried");
     // What is not a number, and what would not end, go the way they went.
     let nowhere = Vec3::new(f32::NAN, 5.0, 0.0);
-    assert_eq!(tops.march(&land, nowhere, Vec3::new(1.0, 0.0, 0.0), 10.0, step, Start::Meets), None);
-    assert_eq!(tops.march(&land, Vec3::new(0.0, high + 5.0, 0.0), Vec3::ZERO, 10.0, step, Start::Meets), None);
+    assert_eq!(tops.march(land, nowhere, Vec3::new(1.0, 0.0, 0.0), 10.0, step, Start::Meets), None);
+    assert_eq!(tops.march(land, Vec3::new(0.0, high + 5.0, 0.0), Vec3::ZERO, 10.0, step, Start::Meets), None);
 }
 
 /// A border with `sides` rises only where they ask: the valley opens on the side its water leaves.
@@ -577,7 +603,7 @@ fn a_kept_course_floor_is_as_shaped_and_the_walls_grow() {
     let recipe = Recipe::from_value(course_json()).unwrap();
     let frame = grid::Frame::centred(recipe.size, recipe.cell);
     let spec = recipe.shape.course.as_ref().unwrap();
-    let course = course::Course::new(spec, frame, 7);
+    let (course, _) = course::Course::new(spec, &recipe.shape, frame, 7);
     let shaped = shape::shape(&recipe, frame, 7, Some(&course));
     let evolve: recipe::Evolve =
         serde_json::from_value(json!({ "coarse": 3, "steps": 40, "erodibility": 6, "floor": 3 })).unwrap();
@@ -848,7 +874,7 @@ fn growth_options_refuse_what_makes_no_sense() {
 }
 
 #[test]
-fn a_smoothed_ramp_draws_no_hard_line_where_the_course_bends() {
+fn a_ramp_draws_no_hard_line_where_the_course_bends() {
     // The ramp's steepest change between neighbouring samples, a metre.
     let steepest = |v: Value| {
         let land = Land::shape(&Recipe::from_value(v).unwrap(), 5);
@@ -867,14 +893,14 @@ fn a_smoothed_ramp_draws_no_hard_line_where_the_course_bends() {
         }
         (most, land)
     };
+    // Off the bends the nearest point of the line leaps between legs, and the blend must not with it:
+    // the whole change takes ten metres or more wherever it is steepest, twenty where it is evened out.
     let (sharp, _) = steepest(course_json());
+    assert!(sharp < 0.1, "the ramp changes by {sharp} a metre");
     let mut v = course_json();
     v["ramp"]["smooth"] = json!(20);
     let (soft, land) = steepest(v);
-    // Off the bends the nearest point of the line leaps between legs, and the blend with it; evened
-    // out over 20 m, the whole change takes twenty metres or more wherever it is steepest.
-    assert!(sharp > 0.1, "this course draws no hard line to soften: {sharp} a metre");
-    assert!(soft < 0.05, "the ramp changes by {soft} a metre");
+    assert!(soft < 0.05 && soft < sharp, "evened out, by {soft} a metre");
     let course = land.course.as_ref().unwrap();
     let (start, end) = (course.line.at(0.05).0, course.line.at(0.95).0);
     assert!(land.ramp_at(start[0], start[1]) < 0.01 && land.ramp_at(end[0], end[1]) > 0.99);
@@ -974,6 +1000,29 @@ fn lobed_basins_are_hollows_run_together_that_only_lower_the_ground() {
 }
 
 #[test]
+fn a_pond_is_the_one_water_of_a_dry_land() {
+    let mut v = course_json();
+    v["shape"]["river"] = Value::Null;
+    v["shape"]["pond"] = json!({ "radius": [8, 8], "depth": 1.6, "along": [0.2, 0.8], "inside": -4, "clear": 3, "max_slope": 0.6, "bank": 3.5 });
+    v["water"] = json!({ "min_area": 1e9, "min_depth": 0.4, "max_fraction": 0.001 });
+    let land = Land::shape(&Recipe::from_value(v).unwrap(), 5);
+    let [cx, cz, radius] = land.course.as_ref().unwrap().pond.expect("a pond");
+    assert_eq!(land.hydrology.lakes.len(), 1, "no other hollow holds water");
+    let lake = &land.hydrology.lakes[0];
+    assert!(lake.depth > 1.5 && lake.area > 2.0 * radius * radius, "{lake:?}");
+    let s = land.surface_at(cx, cz);
+    assert!(s.water.is_some_and(|w| w - s.ground > 1.0), "deep in its middle");
+    // What it holds stands no higher than the land round it.
+    for (k, &l) in land.hydrology.lake.data.iter().enumerate() {
+        if l != 0 {
+            assert!(land.ground.heights.neighbours8(k).all(|(n, _)| {
+                land.hydrology.lake.data[n] != 0 || land.ground.heights.data[n] >= lake.level - 1e-3
+            }));
+        }
+    }
+}
+
+#[test]
 fn a_pond_has_a_natural_shore_a_shallow_shelf_and_a_deep_side() {
     // The river out of its way: the floor has room for it beside the path.
     let mut plain = course_json();
@@ -1020,39 +1069,6 @@ fn a_pond_has_a_natural_shore_a_shallow_shelf_and_a_deep_side() {
     }
     let (near, far) = reach.iter().fold((f32::MAX, 0.0f32), |(a, b), &r| (a.min(r), b.max(r)));
     assert!(near > 0.4 * radius && far > near * 1.25, "the shore reaches {near}..{far} m from the middle");
-}
-
-#[test]
-fn a_river_cuts_no_deeper_than_its_incision_and_ends_where_it_would() {
-    let with = |river: Value| {
-        let mut v = course_json();
-        v["shape"]["river"] = river;
-        Land::shape(&Recipe::from_value(v).unwrap(), 5)
-    };
-    let spec = course_json()["shape"]["river"].clone();
-    let sunk = spec["sunk"].as_f64().unwrap() as f32;
-    let before = with(Value::Null);
-    let whole = with(spec.clone());
-    let river = whole.course.as_ref().unwrap().river.as_ref().unwrap();
-    let ground = course::profile(&before.ground, &river.line, 1);
-    let sunk_by = |surface: &[f32], off: usize| {
-        surface.iter().enumerate().map(|(k, s)| ground[k + off] - s).fold(0.0f32, f32::max)
-    };
-    // Uncut, its water lies somewhere well below the ground along its line.
-    let deepest = sunk_by(&river.surface, 0) - sunk;
-    assert!(deepest > 1.0, "the river cuts {deepest} m below its line at most: nothing to limit");
-    let cut = deepest * 0.5;
-    let mut limited = spec;
-    limited["incision"] = json!(cut);
-    let land = with(limited);
-    let short = land.course.as_ref().unwrap().river.as_ref().unwrap();
-    let n = short.line.points.len();
-    assert!(n >= 2 && n < river.line.points.len(), "{n} of {} points kept", river.line.points.len());
-    // The same line from its source, as far as it goes.
-    let off = if short.line.points[0] == river.line.points[0] { 0 } else { river.line.points.len() - n };
-    assert_eq!(short.line.points[..], river.line.points[off..off + n]);
-    assert!(sunk_by(&short.surface, off) <= cut + sunk + 1e-4, "cut {} m deep", sunk_by(&short.surface, off) - sunk);
-    assert!(short.levels.len() <= river.levels.len());
 }
 
 #[test]

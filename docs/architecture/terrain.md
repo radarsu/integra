@@ -161,12 +161,25 @@ Land + Props + hero sun ─► Details ─► pieces of any square, on demand (s
   farmers would cut them (`shape.terraces`: `tread`, where a step's tread stays wide enough;
   `above`, a band of height over the floor), so they lie in blocks over the valley floor with the
   woods above; a basin may be several hollows run together (`shape.basins.lobes`), so a marsh's
-  pools are lobed and ragged; a river may be held to an `incision`, ending in its last pool rather
-  than cutting a ravine through ground rising ahead of it; a pond's shore bays and juts, its bed
+  pools are lobed and ragged; a river runs whichever way cuts the least into the land, and the
+  valley's floor is let down with it wherever it would hump over its water, so no road beside it is
+  cut off by its banks; a pond's shore bays and juts, its bed
   deepest to one side; and the ramp a territory's two looks blend by is evened out over
-  `smooth` metres, so a bend in the road draws no hard line across the walls. On the dev profile
-  the terraces' fit costs about 1.5 ms a territory (and spares the water as much), the lobes
-  about 3.5 ms on a marsh, the ramp's smoothing about 1.4 ms.
+  `smooth` metres. On the dev profile the terraces' fit costs about 1.5 ms a territory (and spares
+  the water as much), the lobes about 3.5 ms on a marsh, the ramp's smoothing about 1.4 ms.
+- **A course has pace.** A course may be told in `stretches` (`integra_terrain::pace`): kinds of
+  reach, each so long, so open, so closely walled, with what its river does there (broader, away
+  from the road, parted round an island, across the road at a ford), laid as a ring that a map
+  begins at any of and goes round either way. So every road keeps the order its author gave it (a
+  narrows, and the view it opens on) and no two are alike. It leaves the map as a valley leaves a
+  picture (`mouths`): round a last bend, behind the shoulder of its own wall, between borders left
+  open (`edges.sides`). Nothing closes the end, so what lies beyond has to be drawn: a backdrop.
+- **Ways are laid, not cut.** A path and a river find their lines and widths before the land is
+  shaped (`course::Ways`), the river clear of the path but at its fords, and the course's floor goes
+  round with both, so neither ever runs into a wall it would have to slot through. The ground is
+  laid to them after: banks that lean back at `lay` and steepen beyond into whatever stands there;
+  landings level as far as a game needs and uneven past it, so a camp's ground reads as a piece
+  of the floor; a causeway where standing water came up over the path.
 - **Configurable by patch.** A level or a tool changes a biome with a JSON merge patch, where
   arrays of named objects merge by name: `{"size": [384, 384]}`,
   `{"scatter": [{"name": "pine", "density": {"forest": 0.03}}]}`. A level's patch is game data
@@ -180,7 +193,13 @@ Land + Props + hero sun ─► Details ─► pieces of any square, on demand (s
   water's edge, mesa tops stay sparse), for stands (`groves`: a cluster process, parents on a
   jittered grid and the young round them, glades between, a few lone trees), for an edge
   (`edge`: thicker along a wood's edge, outside its crowns) and for distance off what a town built
-  (`settled`: no wild rocks in the yards). The habitat is read once per land on a 4 m grid and
+  (`settled`: no wild rocks in the yards). Layers know what grew before them: `niche.light` is the
+  sky the crowns leave (undergrowth in the gaps and along the margins, none in the dark), `kin`
+  sets a layer about what already stands (the small stones round the large one they split off,
+  the stump at its trunk's butt), and a stand's `taper` sizes its trees by their place in it: old
+  and wide apart in the middle, young and close where it is spreading. What `rests` (stones, dead
+  wood) lies on the ground under all of its foot, along the contour if it is long, and is not set
+  down where that would bury it. The habitat is read once per land on a 4 m grid and
   only for what the layers ask; on the dev profile the valleys' and territories' scatter costs
   1.15 to 1.35 times what it did before (about 1.6 ms for a Shinobi Society village's valley, 3 to 4 ms for one
   of its territories). A layer asking for none of it is placed exactly as before.

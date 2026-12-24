@@ -13,7 +13,8 @@
 //! sample by sample, always over the lowest edge of what it covers, until the next step would
 //! run downhill (it spills there) or off the map. A lake that rises into another at the same
 //! level merges with it. A lake reaching its share of the map (`max_fraction`) stops rising, the
-//! way a closed basin evaporates below its rim. Lakes too small or shallow to keep water dry out.
+//! way a closed basin evaporates below its rim. Lakes too small or shallow to keep water dry out,
+//! but for the one pond a course may have (`shape.pond`), which is laid to hold it.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::course::River;
 use crate::grid::{Grid, Heightfield};
 use crate::num::{max, min, order_key};
-use crate::recipe::Water;
+use crate::recipe::{PathSpec, Water};
 
 /// One body of standing water.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,23 +57,34 @@ pub const FAR: f32 = 1e6;
 
 /// Where water goes and stays on `ground`: its hollows' lakes, its sea, a river's pools and the
 /// streams' (`river`, `streams`: each pool one more lake, taking its samples from any lake filled
-/// there).
+/// there). Where standing water has come up over the course's path (`trail`) the path is raised out of
+/// it on a causeway ([`crate::path::raise`]).
 pub fn hydrology(
-    ground: &Heightfield,
+    ground: &mut Heightfield,
     water: &Water,
     river: Option<&River>,
     streams: Option<&crate::streams::Network>,
+    pond: Option<&crate::pond::Pool>,
+    trail: Option<(&PathSpec, &crate::path::Laid)>,
 ) -> Hydrology {
-    let heights = &ground.heights;
-    let (nx, nz, n) = (heights.nx, heights.nz, heights.len());
+    let (nx, nz, n) = (ground.heights.nx, ground.heights.nz, ground.heights.len());
     let cell = ground.frame.cell;
     let cell_area = cell * cell;
 
-    let flow = drainage(heights, cell_area, None).flow;
+    let flow = drainage(&ground.heights, cell_area, None).flow;
 
     let (mut lake, mut lakes, _) = fill_and_spill(ground, water);
     if let Some(level) = water.sea {
         sea(ground, level, &mut lake, &mut lakes);
+    }
+    if let Some(p) = pond.filter(|p| lake.data[p.middle] == 0) {
+        (lake, lakes) = with_pools(ground, &lake, &lakes, &p.under, &[p.level]);
+    }
+    let runs = |k: usize| river.is_some_and(|r| r.pools.data[k] != 0) || streams.is_some_and(|s| s.pools.data[k] != 0);
+    if let Some((spec, laid)) = trail
+        && crate::path::raise(ground, laid, spec, &mut lake, &lakes, &runs)
+    {
+        (lake, lakes) = with_pools(ground, &lake, &lakes, &Grid::new(nx, nz, 0), &[]);
     }
     if let Some(river) = river {
         (lake, lakes) = with_pools(ground, &lake, &lakes, &river.pools, &river.levels);
@@ -133,7 +145,7 @@ fn sea(ground: &Heightfield, level: f32, lake: &mut Grid<u16>, lakes: &mut Vec<L
     }
 }
 
-/// `lake` and `lakes` with a river's or the streams' pools (`pools`: per sample, 0 or a pool's index + 1
+/// `lake` and `lakes` with a river's, the streams' or the pond's pools (`pools`: per sample, 0 or a pool's index + 1
 /// into `levels`) laid over them: every sample of a pool is that pool's,
 /// lakes left with no samples are dropped, and every lake is measured again.
 fn with_pools(
