@@ -254,7 +254,7 @@ pub fn check_name(name: &str) -> Result<(), String> {
         return Err(format!("a name needs {} to {} characters", NAME_LENGTH.start(), NAME_LENGTH.end()));
     }
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err("a name may use only letters, digits, underscores and hyphens".into());
+        return Err("use only letters, digits, _ and -".into());
     }
     if !name.as_bytes()[0].is_ascii_alphanumeric() {
         return Err("a name must start with a letter or a digit".into());

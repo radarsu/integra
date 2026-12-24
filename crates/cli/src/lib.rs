@@ -403,6 +403,9 @@ enum ModelCommand {
         /// and side, for judging faces, eyes, skin and hair.
         #[arg(long)]
         portrait: bool,
+        /// Metres more of a portrait's view over the head, for tall hair or a crown.
+        #[arg(long, default_value_t = 0.0, requires = "portrait")]
+        headroom: f32,
         /// Seconds of the motion leading into the pose to simulate cloth over, so stills show
         /// it moving (0: cloth skinned like the body).
         #[arg(long, default_value_t = 1.5)]
@@ -686,6 +689,7 @@ fn run<G: Observed + Hosting + Toolkit, P: Presenter<Game = G>>(cli: Cli) -> Exi
                     views,
                     outlines,
                     portrait,
+                    headroom,
                     settle,
                     focus,
                     frame,
@@ -712,7 +716,7 @@ fn run<G: Observed + Hosting + Toolkit, P: Presenter<Game = G>>(cli: Cli) -> Exi
                 speed,
                 frames: frames.clamp(1, 240),
                 views,
-                portrait,
+                portrait: portrait.then_some(headroom.clamp(0.0, 1.0)),
                 settle: settle.clamp(0.0, 30.0),
             },
             outlines,
@@ -732,7 +736,7 @@ fn run<G: Observed + Hosting + Toolkit, P: Presenter<Game = G>>(cli: Cli) -> Exi
                 speed: None,
                 frames: 1,
                 views: Vec::new(),
-                portrait: false,
+                portrait: None,
                 settle: settle.clamp(0.0, 30.0),
             };
             model::pose(&recipe, choice, obj.as_deref())

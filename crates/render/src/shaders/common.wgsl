@@ -1012,6 +1012,10 @@ const DECK_FADE: f32 = 45.0;
 const DECK_ALBEDO: f32 = 0.9;
 // How far into it (in its relief, straight down) what stands through it fades from sight.
 const DECK_SOFT: f32 = 0.35;
+// Where its billows are too far off to tell apart: how high they stand on the whole (in its
+// relief), and how much of the key light they let by.
+const DECK_MEAN: f32 = 0.4;
+const DECK_LIT: f32 = 0.62;
 
 // Two numbers 0..1 for an integer lattice point.
 fn deck_hash(p: vec2<f32>) -> vec2<f32> {
@@ -1095,11 +1099,12 @@ fn deck_top(xz: vec2<f32>, v: f32) -> f32 {
 
 // Where the ray from the eye towards `world` meets the deck's top (w: 1 if it does), and how
 // much of what lies at `world` it hides (`cover`), with how much of its smallest heaps a pixel
-// there sees (`fine`).
+// there sees (`fine`) and how much of the broad ones' relief (`broad`).
 struct DeckMeet {
     at: vec4<f32>,
     cover: f32,
     fine: f32,
+    broad: f32,
 };
 
 // Marched down through the billows' height in `DECK_STEPS` on the broad heaps, the crossing found
@@ -1110,6 +1115,7 @@ fn deck_meet(world: vec3<f32>) -> DeckMeet {
     out.at = vec4<f32>(world, 0.0);
     out.cover = 0.0;
     out.fine = 0.0;
+    out.broad = 0.0;
     let eye = view.eye.xyz;
     let crowns = scene.deck.x + scene.deck.y;
     if (scene.deck.w <= 0.0 || world.y >= crowns || eye.y <= crowns) {
@@ -1133,6 +1139,9 @@ fn deck_meet(world: vec3<f32>) -> DeckMeet {
     // enters the billows.
     let pixel = 2.0 * view.viewport.w / max(view.viewport.y, 1.0);
     let fine = 1.0 - smoothstep(0.25, 0.6, t0 * pixel * scene.deck.z * 2.7);
+    // Far off a pixel spans many heaps, all the more seen along the deck: there it lies level, at
+    // their mean, rather than sparkle.
+    let broad = 1.0 - smoothstep(0.2, 1.4, t0 * pixel * scene.deck.z / sqrt(max(down, 0.002)));
     var t_before = t0;
     var gap_before = 0.0;
     var t_hit = -1.0;
@@ -1140,7 +1149,7 @@ fn deck_meet(world: vec3<f32>) -> DeckMeet {
     for (var k = 1; k <= DECK_STEPS + 2; k = k + 1) {
         let t = select(mix(t_feet, t_low, f32(k - DECK_STEPS) * 0.5), mix(t0, t_feet, f32(k) / f32(DECK_STEPS)), k <= DECK_STEPS);
         let p = eye + d * t;
-        let gap = p.y - deck_top(p.xz, deck_field(p.xz, 0.0).x);
+        let gap = p.y - deck_top(p.xz, mix(DECK_MEAN, deck_field(p.xz, 0.0).x, broad));
         if (gap < 0.0) {
             t_hit = mix(t_before, t, gap_before / max(gap_before - gap, 1e-4));
             break;
@@ -1153,17 +1162,19 @@ fn deck_meet(world: vec3<f32>) -> DeckMeet {
     }
     // Once more on all the heaps, from the crossing found.
     let p = eye + d * t_hit;
-    let gap = p.y - deck_top(p.xz, deck_field(p.xz, fine).x);
+    let gap = p.y - deck_top(p.xz, mix(DECK_MEAN, deck_field(p.xz, fine).x, broad));
     t_hit = clamp(t_hit + gap / max(down, 0.05) * 0.5, t0, t_low);
     out.at = vec4<f32>(eye + d * t_hit, 1.0);
     out.cover = 1.0 - exp(-(reach - t_hit) * down / max(DECK_SOFT * scene.deck.y, 0.1));
     out.fine = fine;
+    out.broad = broad;
     return out;
 }
 
-// The light the deck's top at `at` sends towards the eye along `d`.
-fn deck_light(at: vec3<f32>, d: vec3<f32>, fine: f32) -> vec3<f32> {
-    let f = deck_field(at.xz, fine);
+// The light the deck's top at `at` sends towards the eye along `d`, `broad` of its relief told
+// apart there.
+fn deck_light(at: vec3<f32>, d: vec3<f32>, fine: f32, broad: f32) -> vec3<f32> {
+    let f = mix(vec3<f32>(DECK_MEAN, 0.0, 0.0), deck_field(at.xz, fine), broad);
     let relief = scene.deck.y * deck_stands(at.xz);
     let n = normalize(vec3<f32>(-f.y * relief, 1.0, -f.z * relief));
     let l = scene.sun_dir.xyz;
@@ -1175,7 +1186,7 @@ fn deck_light(at: vec3<f32>, d: vec3<f32>, fine: f32) -> vec3<f32> {
         let over = deck_top(p.xz, deck_field(p.xz, 0.0).x) - p.y;
         lit = min(lit, 1.0 - 0.85 * smoothstep(0.0, 0.3 * scene.deck.y, over));
     }
-    lit = lit * smoothstep(-0.05, 0.05, l.y);
+    lit = mix(DECK_LIT, lit, broad) * smoothstep(-0.05, 0.05, l.y);
     let wrap = clamp((dot(n, l) + 0.25) / 1.25, 0.0, 1.0);
     // Down in the troughs it sees less of the sky.
     let sky = sh_irradiance(n) * mix(0.35, 1.0, clamp(f.x * 1.3, 0.0, 1.0));
@@ -1238,7 +1249,7 @@ fn fog_at(surface: vec3<f32>, at: vec3<f32>) -> Fog {
     if (scene.deck.w > 0.0) {
         let deck = deck_meet(at);
         if (deck.at.w > 0.0) {
-            color = mix(color, deck_light(deck.at.xyz, normalize(at - view.eye.xyz), deck.fine), deck.cover);
+            color = mix(color, deck_light(deck.at.xyz, normalize(at - view.eye.xyz), deck.fine, deck.broad), deck.cover);
             world = deck.at.xyz;
             covered = deck.cover;
         }

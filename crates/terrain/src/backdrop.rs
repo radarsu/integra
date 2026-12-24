@@ -632,12 +632,19 @@ fn chunks(frame: Frame) -> Vec<(usize, usize, usize, usize)> {
     out
 }
 
-/// How far a chunk is from the play space (its bounds, else the origin), metres.
-fn chunk_distance(frame: Frame, inner: Option<[f32; 4]>, chunk: (usize, usize, usize, usize)) -> f32 {
+/// Where a backdrop is seen from, in its own coordinates (`[x0, z0, x1, z1]`): the map it meets,
+/// else the level's origin.
+fn seen_from(generated: &Generated, backdrop: &Backdrop) -> [f32; 4] {
+    let [x, _, z] = backdrop.offset.into_array();
+    generated.inner.unwrap_or([-x, -z, -x, -z])
+}
+
+/// How far a chunk is from where it is `seen_from`, metres.
+fn chunk_distance(frame: Frame, seen_from: [f32; 4], chunk: (usize, usize, usize, usize)) -> f32 {
     let (cx, cz, wx, wz) = chunk;
     let [x0, z0] = frame.position(cx, cz);
     let [x1, z1] = frame.position(cx + wx, cz + wz);
-    let [a0, b0, a1, b1] = inner.unwrap_or([0.0; 4]);
+    let [a0, b0, a1, b1] = seen_from;
     let dx = (x0 - a1).max(a0 - x1).max(0.0);
     let dz = (z0 - b1).max(b0 - z1).max(0.0);
     (dx * dx + dz * dz).sqrt()
@@ -686,7 +693,7 @@ pub fn ground(generated: &Generated, backdrop: &Backdrop, coarse: usize) -> Vec<
     let hidden = |corners: &[(usize, usize)]| corners.iter().all(|&(i, j)| land.ground.heights.get(i, j) < covered);
     let mut out = Vec::new();
     for chunk in chunks(frame) {
-        let s = stride(chunk_distance(frame, generated.inner, chunk), backdrop.coarser, coarse);
+        let s = stride(chunk_distance(frame, seen_from(generated, backdrop), chunk), backdrop.coarser, coarse);
         let (cx, cz, wx, wz) = chunk;
         let (xs, zs) = (steps(cx, wx, s), steps(cz, wz, s));
         let mut m = Mesh::default();
@@ -774,7 +781,7 @@ pub fn water(generated: &Generated, backdrop: &Backdrop, coarse: usize) -> Vec<M
     let mut out = Vec::new();
     for chunk in chunks(frame) {
         // Twice the ground's cells: a flat surface needs no more, the ground hides its edges.
-        let s = (2 * stride(chunk_distance(frame, generated.inner, chunk), backdrop.coarser, coarse)).min(CHUNK);
+        let s = (2 * stride(chunk_distance(frame, seen_from(generated, backdrop), chunk), backdrop.coarser, coarse)).min(CHUNK);
         let (cx, cz, wx, wz) = chunk;
         let (xs, zs) = (steps(cx, wx, s), steps(cz, wz, s));
         let mut m = Mesh::default();

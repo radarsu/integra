@@ -40,7 +40,7 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
 
 - **Feedback is part of the format.** Baking reports parts that decide no visible surface and decals
   that land on nothing; `integra model turnaround` renders front, three-quarter, side, back and face
-  into one PNG (`--portrait`: the head and shoulders close up from three sides), under portrait
+  into one PNG (`--portrait`: the head and shoulders close up from three sides, `--headroom` for tall hair), under portrait
   lighting (`Lighting::portrait`: key, fill, two rims, catchlights), so an agent can look at what it
   wrote and fix it. Each sheet comes with `<name>.regions.json` (`crates/cli/src/regions.rs`): every
   cell's rect and the body regions in it (head, face, torso, hands, feet, arms, legs, each side),

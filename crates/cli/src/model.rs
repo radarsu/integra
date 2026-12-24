@@ -195,8 +195,9 @@ pub struct PoseChoice {
     pub frames: u32,
     /// Views for a multi-frame sheet.
     pub views: Vec<String>,
-    /// Face close-ups (front, three-quarter, side) instead of the turnaround's views.
-    pub portrait: bool,
+    /// Face close-ups (front, three-quarter, side) instead of the turnaround's views, with this
+    /// many metres more over the head.
+    pub portrait: Option<f32>,
     /// Seconds of the motion leading into the pose to simulate cloth over (0: cloth skinned).
     pub settle: f32,
 }
@@ -759,7 +760,7 @@ fn render_turnaround(
     };
     let frames = if overview { names.len() as u32 } else { choice.frames.max(1) };
     let focused = context.shot.focus.is_some();
-    let views: Vec<(&str, f32, bool)> = if choice.portrait && frames == 1 {
+    let views: Vec<(&str, f32, bool)> = if choice.portrait.is_some() && frames == 1 {
         PORTRAIT_VIEWS.to_vec()
     } else if frames == 1 && !(focused && !choice.views.is_empty()) {
         // Focused on a region, the head close-up says nothing more: the four sides.
@@ -922,9 +923,11 @@ fn render_turnaround(
                 f
             } else {
                 // A portrait frames the face from brow to collarbones, centred a little above the eyes.
-                let (focus, frame_height) = match (close_up, head) {
-                    (true, Some(h)) if choice.portrait => (V3::new(h.x, h.y + 0.075, h.z) + lift, 0.36),
-                    (true, Some(h)) => (V3::new(h.x, h.y + 0.1, h.z) + lift, 0.42),
+                let (focus, frame_height) = match (close_up, head, choice.portrait) {
+                    (true, Some(h), Some(headroom)) => {
+                        (V3::new(h.x, h.y + 0.075 + headroom * 0.5, h.z) + lift, 0.36 + headroom)
+                    }
+                    (true, Some(h), None) => (V3::new(h.x, h.y + 0.1, h.z) + lift, 0.42),
                     _ => (standing(0.0).focus + lift, height * 1.12),
                 };
                 regions::Framing { focus, distance: frame_height * 0.5 / (fov * 0.5).tan() }
@@ -1479,7 +1482,7 @@ pub(crate) fn standing(recipe: &Path, style: Option<PathBuf>) -> Result<(Baked, 
         speed: None,
         frames: 1,
         views: Vec::new(),
-        portrait: false,
+        portrait: None,
         settle: 0.0,
     };
     let (pose, _, _) = settled(&baked, &choice, choice.phase)?;
