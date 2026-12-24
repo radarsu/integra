@@ -24,7 +24,7 @@ fn lod_tracks_focal_length_in_render_pixels() {
     assert_eq!(Detail::at(25.0 / reference, 8.0), Detail::Full);
 }
 
-/// A boulder and a shrub, as a game writes them.
+/// A boulder, a shrub, a stand of bamboo and a bed of ripe rice, as a game writes them.
 fn recipes() -> Vec<Recipe> {
     let rock = r##"{ "name": "boulder", "rock": { "size": [2.1, 1.6, 1.7], "colors": ["#5d5b56", "#6d6a63"],
         "moss": { "color": "#46552a", "amount": 0.6 } } }"##;
@@ -37,7 +37,22 @@ fn recipes() -> Vec<Recipe> {
         ],
         "leaves": { "pattern": "broad", "size": [0.28, 0.25], "density": 18, "levels": [1, 2], "angle": [30, 75],
           "colors": ["#38521f"] } } }"##;
-    [rock, tree].map(|t| Recipe::from_json(t).expect("a prop recipe")).to_vec()
+    let stand = r##"{ "name": "bamboo", "plant": {
+        "height": [8, 10],
+        "culms": { "count": [4, 6], "radius": 0.9, "gap": 0.3, "thick": [0.04, 0.06], "lean": 5, "nod": [0.4, 1.5],
+          "sections": [0.15, 0.35], "scar": "#444433", "wax": "#c3cbb4", "ages": [
+            { "weight": 3, "colors": ["#66803a", "#5d7834"], "wax": 0.5 },
+            { "weight": 1, "height": [0.5, 0.7], "colors": ["#a08a5c"], "leafy": false } ] },
+        "branches": [
+          { "count": [16, 20], "from": 0.45, "whorls": 2, "angle": [40, 60], "length": [1.0, 1.6], "droop": 0.3, "radius": 0.2, "sides": 3 } ],
+        "leaves": { "pattern": "broad", "size": [0.6, 0.25], "density": 4, "tips": true, "angle": [20, 60],
+          "colors": ["#4f6d2a"] } } }"##;
+    let rice = r##"{ "name": "rice", "plant": {
+        "height": [0.6, 0.7],
+        "blades": { "count": [9, 12], "width": [0.012, 0.02], "bend": 0.3, "radius": 0.04, "colors": ["#a5964a"],
+          "ears": { "count": [5, 8], "length": 0.2, "width": 0.05, "droop": 0.8, "colors": ["#c9a24c"] },
+          "planted": { "rows": [5, 6], "spacing": [0.3, 0.22], "stray": 0.02 } } } }"##;
+    [rock, tree, stand, rice].map(|t| Recipe::from_json(t).expect("a prop recipe")).to_vec()
 }
 
 #[test]
@@ -85,5 +100,47 @@ fn solid_parts_face_outwards() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_stand_of_culms_stands_in_its_patch_at_every_detail() {
+    let recipe = recipes().remove(2);
+    let culms = recipe.plant.as_ref().unwrap().culms.as_ref().unwrap();
+    for seed in 1..6 {
+        // Where the stems meet the ground, and how wide the stand reaches there.
+        let foot = |detail| {
+            let prop = build(&recipe, seed, detail);
+            let stems = prop.parts.iter().find(|p| p.shading == Shading::Plain).expect("stems");
+            let low: Vec<_> = stems.vertices.iter().filter(|v| v.position[1] < 0.02).map(|v| v.position).collect();
+            assert!(!low.is_empty(), "stems reach the ground at {detail:?}");
+            low.iter().map(|p| p[0].hypot(p[2])).fold(0.0, f32::max)
+        };
+        let reach = foot(Detail::Full);
+        assert!(reach < culms.radius + 0.2, "seed {seed}: {reach}");
+        for detail in Detail::ALL {
+            assert!((foot(detail) - reach).abs() < 0.12, "seed {seed} {detail:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bed_keeps_every_tuft_at_every_detail() {
+    let recipe = recipes().remove(3);
+    let bed = recipe.plant.as_ref().unwrap().blades.as_ref().unwrap().planted.clone().unwrap();
+    for detail in Detail::ALL {
+        let prop = build(&recipe, 4, detail);
+        let blades = &prop.parts[0];
+        // The crossing nearest each blade's foot: every one of them has some.
+        let mut found = std::collections::BTreeSet::new();
+        for v in blades.vertices.iter().filter(|v| v.position[1] < 0.0) {
+            let cell = |x: f32, n: u32, step: f32| (x / step + (n - 1) as f32 * 0.5).round() as i32;
+            found.insert((
+                cell(v.position[0], bed.rows[0], bed.spacing[0]),
+                cell(v.position[2], bed.rows[1], bed.spacing[1]),
+            ));
+        }
+        let inside = found.iter().filter(|(x, z)| (0..5).contains(x) && (0..6).contains(z)).count();
+        assert_eq!(inside, 30, "{detail:?}");
     }
 }

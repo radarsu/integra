@@ -24,12 +24,14 @@
 pub mod math;
 use integra_math::color::{MISSING, hex_linear};
 use integra_mesh::order;
+mod culm;
 mod plant;
 mod rock;
 
 use serde::Deserialize;
 use serde_json::Value;
 
+pub use crate::culm::{Age, Culms};
 pub use crate::plant::{Blades, Leaves, Level, Pattern, Plant, Trunk};
 pub use crate::rock::{Moss, Rock};
 

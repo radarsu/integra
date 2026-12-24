@@ -12,6 +12,7 @@ use integra_math::ease::smoothstep;
 use integra_math::random::Rng;
 use serde::Deserialize;
 
+use crate::culm::{self, Culm, Culms};
 use crate::math::{UP, V3, lerp, min, seeded, sin_cos, sin_cos_near, v3};
 use crate::{Bounds, Detail, Part, Shading, Vertex, check_colors, check_positive, check_range, colors};
 
@@ -24,6 +25,9 @@ pub struct Plant {
     pub height: [f32; 2],
     #[serde(default)]
     pub trunk: Option<Trunk>,
+    /// Several stems grown in sections (bamboo) instead of one trunk; the branches grow from each.
+    #[serde(default)]
+    pub culms: Option<Culms>,
     /// Levels of branches: the first grows from the trunk, each next one from the one before.
     #[serde(default)]
     pub branches: Vec<Level>,
@@ -152,6 +156,10 @@ pub struct Leaves {
     /// How far a card's tip sags, as a share of its length.
     #[serde(default)]
     pub droop: f32,
+    /// Up close, rows of quads along a card for its sag to bend at (1: a flat card at half the
+    /// triangles, for small ones by the thousand).
+    #[serde(default = "two")]
+    pub rows: u32,
     /// 0: cards turn any way round their twig; 1: they lie flat, facing up.
     #[serde(default)]
     pub flat: f32,
@@ -184,6 +192,38 @@ pub struct Blades {
     pub colors: Vec<String>,
     #[serde(default)]
     pub heads: Option<Heads>,
+    #[serde(default)]
+    pub ears: Option<Ears>,
+    /// The tuft stands at every crossing of a grid instead of once: a crop set out by hand.
+    #[serde(default)]
+    pub planted: Option<Planted>,
+}
+
+/// Ears of grain among a tuft's blades: each a ribbon of grain that leaves them at their tops and bows
+/// over under its weight.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ears {
+    pub count: [u32; 2],
+    /// An ear's length and width, metres.
+    pub length: f32,
+    pub width: f32,
+    /// How far over the ear hangs: 0 upright, 1 bowed right down.
+    pub droop: f32,
+    pub colors: Vec<String>,
+}
+
+/// A bed of tufts in rows, the middle of it at the origin.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Planted {
+    /// How many tufts along x and along z.
+    pub rows: [u32; 2],
+    /// Metres between two of them, along x and along z.
+    pub spacing: [f32; 2],
+    /// How far each strays from its crossing, metres.
+    #[serde(default)]
+    pub stray: f32,
 }
 
 /// Stalks standing out of a tuft, each with a seed head (bulrush, grass panicle).
@@ -198,7 +238,7 @@ pub struct Heads {
     pub stalk: String,
 }
 
-fn one() -> f32 {
+pub(crate) fn one() -> f32 {
     1.0
 }
 fn half() -> f32 {
@@ -225,6 +265,9 @@ fn size_range() -> [f32; 2] {
 fn eight() -> u32 {
     8
 }
+fn two() -> u32 {
+    2
+}
 fn five() -> u32 {
     5
 }
@@ -233,8 +276,14 @@ impl Plant {
     pub(crate) fn validate(&self) -> Result<(), String> {
         check_range("height", self.height)?;
         check_positive("height", self.height[0])?;
-        if self.trunk.is_none() && self.blades.is_none() {
-            return Err("needs a `trunk` or `blades`".into());
+        if self.trunk.is_none() && self.culms.is_none() && self.blades.is_none() {
+            return Err("needs a `trunk`, `culms` or `blades`".into());
+        }
+        if let Some(c) = &self.culms {
+            if self.trunk.is_some() {
+                return Err("either a `trunk` or `culms`".into());
+            }
+            c.validate()?;
         }
         if let Some(t) = &self.trunk {
             check_positive("trunk.radius", t.radius)?;
@@ -243,8 +292,8 @@ impl Plant {
                 return Err("trunk.sides: at least 3".into());
             }
         }
-        if !self.branches.is_empty() && self.trunk.is_none() {
-            return Err("branches need a trunk".into());
+        if !self.branches.is_empty() && self.trunk.is_none() && self.culms.is_none() {
+            return Err("branches need a trunk or culms".into());
         }
         for (i, l) in self.branches.iter().enumerate() {
             let what = |f: &str| format!("branches[{i}].{f}");
@@ -274,6 +323,9 @@ impl Plant {
             if self.branches.is_empty() {
                 return Err("leaves grow on branches: add a level".into());
             }
+            if leaves.rows == 0 {
+                return Err("leaves.rows: at least 1".into());
+            }
             if leaves.levels.iter().any(|&l| l == 0 || l > self.branches.len()) {
                 return Err(format!("leaves.levels: 1 to {}", self.branches.len()));
             }
@@ -285,6 +337,19 @@ impl Plant {
             if b.count[0] > b.count[1] || b.count[1] > 500 {
                 return Err("blades.count: [low, high], at most 500".into());
             }
+            if let Some(e) = &b.ears {
+                check_colors("blades.ears.colors", &e.colors)?;
+                check_positive("blades.ears.length", e.length.min(e.width))?;
+                if e.count[0] > e.count[1] || e.count[1] > 100 {
+                    return Err("blades.ears.count: [low, high], at most 100".into());
+                }
+            }
+            if let Some(p) = &b.planted {
+                check_positive("blades.planted.spacing", p.spacing[0].min(p.spacing[1]))?;
+                if p.rows.contains(&0) || p.rows[0] * p.rows[1] > 200 {
+                    return Err("blades.planted.rows: 1 to 200 tufts in all".into());
+                }
+            }
             if let Some(h) = &b.heads {
                 check_colors("blades.heads.color", std::slice::from_ref(&h.color))?;
                 check_colors("blades.heads.stalk", std::slice::from_ref(&h.stalk))?;
@@ -295,18 +360,18 @@ impl Plant {
 }
 
 /// The most points a branch has: a trunk of 18 sections.
-const MAX_POINTS: usize = 19;
+pub(crate) const MAX_POINTS: usize = 19;
 
 /// Up to [`MAX_POINTS`] values kept in place (a plant has hundreds of branches: three heap
 /// allocations each cost more than building them), read as a slice.
 #[derive(Clone, Copy)]
-struct Points<T> {
+pub(crate) struct Points<T> {
     len: usize,
     items: [T; MAX_POINTS],
 }
 
 impl<T: Copy + Default> Points<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Points { len: 0, items: [T::default(); MAX_POINTS] }
     }
 
@@ -318,7 +383,7 @@ impl<T: Copy + Default> Points<T> {
         out
     }
 
-    fn push(&mut self, item: T) {
+    pub(crate) fn push(&mut self, item: T) {
         assert!(self.len < MAX_POINTS, "a branch has at most {MAX_POINTS} points");
         self.items[self.len] = item;
         self.len += 1;
@@ -335,14 +400,14 @@ impl<T> std::ops::Deref for Points<T> {
 
 /// A branch (or the trunk) as built: a polyline with radius and sway at every point.
 #[derive(Clone, Copy)]
-struct Branch {
-    level: usize,
-    points: Points<V3>,
-    radii: Points<f32>,
-    sway: Points<f32>,
-    length: f32,
+pub(crate) struct Branch {
+    pub(crate) level: usize,
+    pub(crate) points: Points<V3>,
+    pub(crate) radii: Points<f32>,
+    pub(crate) sway: Points<f32>,
+    pub(crate) length: f32,
     /// Its length over the longest its level grows (how much room its own branches get).
-    share: f32,
+    pub(crate) share: f32,
 }
 
 impl Branch {
@@ -419,12 +484,20 @@ pub(crate) fn build(plant: &Plant, seed: u64, detail: Detail) -> Vec<(Part, Opti
     // The shape: every branch of every level.
     let mut branches: Vec<Branch> = Vec::new();
     let mut bark_color = [0.3, 0.25, 0.2];
+    let mut culms: Vec<Culm> = Vec::new();
+    let mut parents: Vec<usize> = Vec::new();
     if let Some(trunk) = &plant.trunk {
         let mut r = rng.fork(2);
         let palette = colors(&trunk.colors);
         bark_color = mix(&palette, &mut r);
         branches.push(grow_trunk(trunk, height, &mut r));
-        let mut parents = vec![0usize];
+        parents.push(0);
+    } else if let Some(stand) = &plant.culms {
+        culms = culm::grow(stand, plant.height, &mut rng.fork(6));
+        branches.extend(culms.iter().filter(|c| c.leafy).map(Culm::branch));
+        parents.extend(0..branches.len());
+    }
+    if !parents.is_empty() {
         for (index, level) in plant.branches.iter().enumerate() {
             let mut r = rng.fork(100 + index as u64);
             let mut next = Vec::new();
@@ -452,7 +525,7 @@ pub(crate) fn build(plant: &Plant, seed: u64, detail: Detail) -> Vec<(Part, Opti
             .filter(|b| levels.contains(&b.level))
             .map(|b| (b.length * (1.0 - leaves.from) * leaves.density * lod.cards) as usize + 2)
             .sum();
-        let rows = lod.card_rows as usize;
+        let rows = lod.card_rows.min(leaves.rows) as usize;
         foliage.vertices.reserve(cards * (rows + 1) * 2);
         foliage.indices.reserve(cards * rows * 6);
         for b in branches.iter().filter(|b| levels.contains(&b.level)) {
@@ -500,9 +573,44 @@ pub(crate) fn build(plant: &Plant, seed: u64, detail: Detail) -> Vec<(Part, Opti
         }
     }
 
+    if let Some(stand) = &plant.culms {
+        let shade = |p: V3| crown.map_or(1.0, |c| lerp(0.55, 1.0, smoothstep(0.3, 1.1, c.depth(p).length())));
+        for c in &culms {
+            culm::build(&mut plain, stand, c, detail, plant.sway, &shade);
+        }
+    }
+
     if let Some(blades) = &plant.blades {
         let mut r = rng.fork(4);
-        add_blades(&mut foliage, &mut plain, blades, height, &lod, &mut r, plant.sway);
+        match &blades.planted {
+            None => add_blades(
+                &mut foliage,
+                &mut plain,
+                blades,
+                V3::default(),
+                height,
+                &lod,
+                lod.cards.max(0.35),
+                &mut r,
+                plant.sway,
+            ),
+            Some(bed) => {
+                // Dozens of tufts to a bed: far off, a few wide blades stand for each.
+                let share = match detail {
+                    Detail::Full => 1.0,
+                    Detail::Far => 0.3,
+                    Detail::Distant => 0.12,
+                    Detail::Horizon => 0.06,
+                };
+                for k in 0..bed.rows[0] * bed.rows[1] {
+                    let across = |i: u32, n: u32, step: f32| (i as f32 - (n - 1) as f32 * 0.5) * step;
+                    let x = across(k % bed.rows[0], bed.rows[0], bed.spacing[0]) + r.signed() * bed.stray;
+                    let z = across(k / bed.rows[0], bed.rows[1], bed.spacing[1]) + r.signed() * bed.stray;
+                    let tall = height * r.range(0.9, 1.08);
+                    add_blades(&mut foliage, &mut plain, blades, v3(x, 0.0, z), tall, &lod, share, &mut r, plant.sway);
+                }
+            }
+        }
         foliage_bounds = None;
     }
 
@@ -510,7 +618,7 @@ pub(crate) fn build(plant: &Plant, seed: u64, detail: Detail) -> Vec<(Part, Opti
 }
 
 /// A colour mixed from two of `palette`'s, varied a little in brightness.
-fn mix(palette: &[[f32; 3]], r: &mut Rng) -> [f32; 3] {
+pub(crate) fn mix(palette: &[[f32; 3]], r: &mut Rng) -> [f32; 3] {
     let a = palette[(r.next_u64() % palette.len() as u64) as usize];
     let b = palette[(r.next_u64() % palette.len() as u64) as usize];
     let t = r.unit();
@@ -670,9 +778,9 @@ fn add_cards(
     if tip {
         count += 1;
     }
-    let rows = lod.card_rows as usize;
-    part.vertices.reserve(count * (rows + 1) * 2);
-    part.indices.reserve(count * rows * 6);
+    let rows = lod.card_rows.min(leaves.rows);
+    part.vertices.reserve(count * (rows as usize + 1) * 2);
+    part.indices.reserve(count * rows as usize * 6);
     // Each segment's direction and a side square to it (what `Branch::at` and
     // `any_perpendicular` give every card on it), once per segment rather than per card.
     let mut frames = [(UP, UP); MAX_POINTS - 1];
@@ -736,8 +844,8 @@ fn add_cards(
         let seed = (*card % 61) as f32;
         let seed_v = ((*card / 61) % 61) as f32;
         let start = base - dir * (0.02 + back);
-        for row in 0..=lod.card_rows {
-            let v = row as f32 / lod.card_rows as f32;
+        for row in 0..=rows {
+            let v = row as f32 / rows as f32;
             let along = start + dir * (length * v) - UP * (leaves.droop * length * v * v);
             for u in [0.0f32, 1.0] {
                 part.vertices.push(Vertex {
@@ -757,7 +865,7 @@ fn add_cards(
                 v.position[1] -= lowest;
             }
         }
-        for row in 0..lod.card_rows {
+        for row in 0..rows {
             let a = first + row * 2;
             part.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
         }
@@ -927,21 +1035,41 @@ fn tube(
     }
 }
 
-/// A tuft of blades, and stalks with seed heads among them.
-fn add_blades(foliage: &mut Part, plain: &mut Part, blades: &Blades, height: f32, lod: &Lod, r: &mut Rng, sway: f32) {
+/// A tuft of blades standing at `at`, and stalks with seed heads or ears among them; `share` of
+/// them are drawn, each wider for it.
+#[allow(clippy::too_many_arguments)]
+fn add_blades(
+    foliage: &mut Part,
+    plain: &mut Part,
+    blades: &Blades,
+    at: V3,
+    height: f32,
+    lod: &Lod,
+    share: f32,
+    r: &mut Rng,
+    sway: f32,
+) {
     let palette = colors(&blades.colors);
     let full = r.range_u32(blades.count[0], blades.count[1]);
     // Less detail keeps an even share of the same blades (each drawn wider), so the tuft is the
     // same at every distance.
-    let share = lod.cards.max(0.35);
-    let widen = 1.0 + (1.0 - share) * 0.8;
-    let rows = if lod.card_rows >= 2 { 4 } else { 2 };
+    let planted = blades.planted.is_some();
+    let widen = if planted { 1.0 + 0.55 * (1.0 / share - 1.0).min(6.0) } else { 1.0 + (1.0 - share) * 0.8 };
+    let rows = match (lod.card_rows >= 2, planted) {
+        (true, false) => 4,
+        (true, true) => 2,
+        (false, false) => 2,
+        (false, true) => 1,
+    };
+    // One in so many, whichever comes first: a tuft in a bed is never left without a blade.
+    let start = if planted { 1.0 - share } else { 0.0 };
     let mut heads_rng = r.fork(5);
+    let mut ears_rng = r.fork(6);
     for k in 0..full {
-        let keep = (k as f32 * share).floor() != ((k + 1) as f32 * share).floor();
+        let keep = (k as f32 * share + start).floor() != ((k + 1) as f32 * share + start).floor();
         let a = r.unit() * std::f32::consts::TAU;
         let d = r.unit().sqrt() * blades.radius;
-        let base = v3(a.cos() * d, -0.05, a.sin() * d);
+        let base = at + v3(a.cos() * d, -0.05, a.sin() * d);
         let tall = height * r.range(blades.height[0], blades.height[1]);
         let lean = r.unit() * blades.spread.to_radians();
         let out = v3(a.cos(), 0.0, a.sin());
@@ -974,6 +1102,9 @@ fn add_blades(foliage: &mut Part, plain: &mut Part, blades: &Blades, height: f32
             foliage.indices.extend_from_slice(&[i, i + 1, i + 3, i, i + 3, i + 2]);
         }
     }
+    if let Some(ears) = &blades.ears {
+        add_ears(foliage, ears, blades, at, height, share, &mut ears_rng, sway);
+    }
     let Some(heads) = &blades.heads else { return };
     let (head_color, stalk_color) =
         (hex_linear(&heads.color).unwrap_or([0.3; 3]), hex_linear(&heads.stalk).unwrap_or([0.3; 3]));
@@ -984,7 +1115,7 @@ fn add_blades(foliage: &mut Part, plain: &mut Part, blades: &Blades, height: f32
         let tall = height * heads_rng.range(1.0, 1.25);
         let lean = (heads_rng.unit() * 8.0).to_radians();
         let dir = UP.rotate(v3(a.sin(), 0.0, -a.cos()), lean);
-        let base = v3(a.cos() * d, -0.05, a.sin() * d);
+        let base = at + v3(a.cos() * d, -0.05, a.sin() * d);
         let top = base + dir * tall;
         let stalk = Branch {
             level: 0,
@@ -1010,5 +1141,57 @@ fn add_blades(foliage: &mut Part, plain: &mut Part, blades: &Blades, height: f32
             share: 1.0,
         };
         tube(plain, &mut ring, &head, 5, head_color, 0.0, None, 1.0);
+    }
+}
+
+/// The ears of a tuft at `at`: each a ribbon of grain bowed over the leaves, lighter and darker along
+/// it. Blades, as the leaves are: a renderer clears leaf cards from round what the camera looks at, and
+/// ears that went while their leaves stayed would leave a bald ring round whoever walks by.
+#[allow(clippy::too_many_arguments)]
+fn add_ears(foliage: &mut Part, ears: &Ears, blades: &Blades, at: V3, height: f32, share: f32, r: &mut Rng, sway: f32) {
+    let palette = colors(&ears.colors);
+    let widen = 1.0 + 0.5 * (1.0 / share.max(0.2) - 1.0);
+    let rows = if share >= 0.99 { 3u32 } else { 2 };
+    for k in 0..r.range_u32(ears.count[0], ears.count[1]) {
+        let a = r.unit() * std::f32::consts::TAU;
+        let d = r.unit().sqrt() * blades.radius;
+        let (sin, cos) = sin_cos(a);
+        let out = v3(cos, 0.0, sin);
+        let color = mix(&palette, r);
+        let (tall, turn, bow) = (height * r.range(0.86, 1.04), r.signed() * 0.9, ears.droop * r.range(0.75, 1.15));
+        let seed = r.below(61) as f32;
+        if (k as f32 * share + 1.0 - share).floor() == ((k + 1) as f32 * share + 1.0 - share).floor() {
+            continue;
+        }
+        // From where the spray leaves the blades it bends over, a little more with every step.
+        let mut p = at + out * (d + 0.12 * height) + UP * (tall - ears.length * 0.35);
+        let side = out.cross(UP).normalize_or(UP).rotate(UP, turn);
+        let mut heading = (UP + out * 0.35).normalize_or(UP);
+        let ahead = UP.cross(side).normalize_or(out);
+        let ahead = if ahead.dot(out) < 0.0 { ahead * -1.0 } else { ahead };
+        let first = foliage.vertices.len() as u32;
+        let step = ears.length / rows as f32;
+        for row in 0..=rows {
+            let v = row as f32 / rows as f32;
+            if row > 0 {
+                heading =
+                    (heading - UP * (2.1 * bow / rows as f32) + ahead * (0.5 * bow / rows as f32)).normalize_or(UP);
+                p = p + heading * step;
+            }
+            for u in [0.0f32, 1.0] {
+                foliage.vertices.push(Vertex {
+                    position: (p + side * (ears.width * widen * (u - 0.5))).array(),
+                    normal: (out * 0.5 + UP * 0.85).normalize_or(UP).array(),
+                    color: color.map(|c| c * if row % 2 == 0 { 0.78 } else { 1.12 }),
+                    occlusion: lerp(0.7, 1.0, (2.0 * v).min(1.0)),
+                    sway: (0.75 + 0.35 * v) * (tall / 1.5).min(1.2) * sway,
+                    params: [u + seed, v + 7.0, Pattern::Blade.code()],
+                });
+            }
+        }
+        for row in 0..rows {
+            let i = first + row * 2;
+            foliage.indices.extend_from_slice(&[i, i + 1, i + 3, i, i + 3, i + 2]);
+        }
     }
 }
